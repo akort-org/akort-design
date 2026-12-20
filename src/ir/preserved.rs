@@ -88,30 +88,45 @@ pub struct PreservedFigData {
 
 impl PreservedFigData {
     pub fn estimated_heap_bytes(&self) -> usize {
-        let mut total = self.schema_blob.len();
+        const BTREE_FIRST_LEAF_BYTES: usize = 640;
+        const BTREE_SET_FIRST_LEAF_BYTES: usize = 320;
+        let btree_base = |is_empty: bool| if is_empty { 0 } else { BTREE_FIRST_LEAF_BYTES };
+        let btree_set_base = |is_empty: bool| {
+            if is_empty {
+                0
+            } else {
+                BTREE_SET_FIRST_LEAF_BYTES
+            }
+        };
 
+        let mut total = self.schema_blob.capacity();
+
+        total = total.saturating_add(btree_base(self.node_unmodeled_fields.is_empty()));
         for fields in self.node_unmodeled_fields.values() {
-            total = total.saturating_add(64);
+            total = total
+                .saturating_add(btree_base(fields.is_empty()))
+                .saturating_add(64);
             for (k, v) in fields {
                 total = total
-                    .saturating_add(k.len())
-                    .saturating_add(64)
+                    .saturating_add(k.capacity())
+                    .saturating_add(96)
                     .saturating_add(estimate_json_value_bytes(v));
             }
         }
 
+        total = total.saturating_add(btree_base(self.node_field_presence.is_empty()));
         for mask in self.node_field_presence.values() {
-            total = total.saturating_add(64);
+            total = total
+                .saturating_add(64)
+                .saturating_add(btree_set_base(mask.present_fields.is_empty()))
+                .saturating_add(btree_set_base(mask.omitted_fields.is_empty()));
             for field in &mask.present_fields {
-                total = total.saturating_add(field.len()).saturating_add(32);
+                total = total.saturating_add(field.capacity()).saturating_add(48);
             }
             for field in &mask.omitted_fields {
-                total = total.saturating_add(field.len()).saturating_add(32);
+                total = total.saturating_add(field.capacity()).saturating_add(48);
             }
         }
-
-        const BTREE_FIRST_LEAF_BYTES: usize = 640;
-        let btree_base = |is_empty: bool| if is_empty { 0 } else { BTREE_FIRST_LEAF_BYTES };
 
         total = total.saturating_add(btree_base(self.derived_text.is_empty()));
         for snapshot in self.derived_text.values() {

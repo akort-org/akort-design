@@ -350,3 +350,55 @@ fn f175_compiler_version_r3_invalidates_r2_cache() {
     wf(d.path(), &cache_rel_path(&r2_key), b"stale-r2-artifact");
     assert!(lookup_cached_fig(&fs, &r3_key).unwrap().is_none());
 }
+
+#[test]
+fn f176_retained_estimate_covers_unmodeled_fields_and_field_presence_leaves() {
+    let dir = TempDir::new().unwrap();
+    let fs = JailedFs::new(dir.path()).unwrap();
+
+    // 250 nodes with 1-entry node_unmodeled_fields maps (~632B first leaf each)
+    // and non-empty present_fields + omitted_fields sets (~280B first leaf each).
+    let mut unmodeled = Vec::with_capacity(250);
+    let mut presence = Vec::with_capacity(250);
+    for i in 0..250u32 {
+        unmodeled.push(format!(r#""1:{i}":{{"a":1}}"#));
+        presence.push(format!(
+            r#""1:{i}":{{"present_fields":["x"],"omitted_fields":["y"]}}"#
+        ));
+    }
+    let json = format!(
+        r#"{{"node_unmodeled_fields":{{{}}},"node_field_presence":{{{}}}}}"#,
+        unmodeled.join(","),
+        presence.join(",")
+    );
+    let bytes = json.as_bytes();
+    let parsed: PreservedFigData = serde_json::from_slice(bytes).unwrap();
+    let retained = parsed.estimated_heap_bytes();
+    let preflight = estimate_sidecar_json_parse_peak_bytes(bytes);
+
+    // Must cover 250 * 632B map leaves + 500 * 280B set leaves = 298_000B minimum.
+    let min_leaves = 250 * 632 + 500 * 280;
+    assert!(
+        retained >= min_leaves,
+        "retained estimate ({retained}) must cover unmodeled map and field-presence set leaves ({min_leaves})"
+    );
+    assert!(
+        preflight >= retained as u64,
+        "preflight ({preflight}) must bound retained estimate ({retained})"
+    );
+
+    let sc_rel = single_file_sidecar_path("presence.akdesign");
+    wf(dir.path(), &sc_rel, bytes);
+    let budget = Rmb::new(2 << 20);
+    let (loaded, _digest, _len) =
+        load_preservation_sidecar_with_budget(&fs, &sc_rel, Some(&budget))
+            .unwrap()
+            .unwrap();
+    assert!(
+        budget.current_bytes() >= min_leaves,
+        "post-resize retained charge ({}) must keep leaf footprint ({min_leaves}) reserved",
+        budget.current_bytes()
+    );
+    drop(loaded);
+    assert_eq!(budget.current_bytes(), 0);
+}

@@ -22,7 +22,7 @@ pub fn estimate_sidecar_json_parse_peak_bytes(raw: &[u8]) -> u64 {
     const BYTES_PER_ELEMENT: u64 = 160;
     const BYTES_PER_NON_EMPTY_OBJECT: u64 = 1024;
     const BYTES_PER_EMPTY_OBJECT: u64 = 64;
-    const BYTES_PER_ARRAY: u64 = 256;
+    const BYTES_PER_ARRAY: u64 = 384;
     const BYTES_PER_STRING_HEADER: u64 = 64;
     const BYTES_PER_PLAIN_STRING_BYTE: u64 = 2;
     const BYTES_PER_ESCAPED_STRING_BYTE: u64 = 4;

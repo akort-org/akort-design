@@ -467,11 +467,22 @@ fn f177_retained_estimate_charges_vec_and_string_backing_capacity() {
         value: "v".to_owned(),
     });
     cap_doc.plugin_data.insert(WireGuid::new(1, 2), recs);
+    let mut json_obj = serde_json::Map::new();
+    let mut json_key = String::with_capacity(16 << 10);
+    json_key.push('k');
+    let mut json_val = String::with_capacity(16 << 10);
+    json_val.push('v');
+    json_obj.insert(json_key, serde_json::Value::String(json_val));
+    cap_doc
+        .raw_node_changes
+        .insert(WireGuid::new(1, 3), serde_json::Value::Object(json_obj));
     let expected_min = (64 << 10)
         + (64 << 10)
         + (32 << 10)
         + (16 << 10)
         + (8 << 10)
+        + (16 << 10)
+        + (16 << 10)
         + 1024 * std::mem::size_of::<String>()
         + 256 * std::mem::size_of::<PluginDataRecord>();
     assert!(

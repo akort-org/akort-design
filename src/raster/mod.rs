@@ -1926,6 +1926,7 @@ impl<'a> RenderSession<'a> {
                             let path_est = cmd
                                 .len()
                                 .checked_mul(4)?
+                                .max(64)
                                 .checked_add(std::mem::size_of::<(Path, FillRule)>())?;
                             acc.checked_add(path_est)
                         })

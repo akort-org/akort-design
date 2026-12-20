@@ -1,12 +1,13 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::sync::OnceLock;
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::ir::{
-    AkDesignDocument, AutoLayout, BlendMode, ColorRgba, CornerRadii, ExpandedInstance, LayoutBox,
-    LayoutMode, LintIssue, LintSeverity, NodeId, NodeKind, NodeRecord, OccurrenceId, OverlapReport,
+    AkDesignDocument, AutoLayout, BlendMode, ColorRgba, CornerRadii, LayoutBox, LayoutMode,
+    LintIssue, LintSeverity, NodeId, NodeKind, NodeRecord, OccurrenceId, OverlapReport,
     ProjectSourceIndex, ResolvedView, SharedStyle, SharedStyleKind, TextRun, TextStyle,
     VariableValue,
 };
@@ -179,6 +180,35 @@ struct SiblingInterval<'a> {
     in_scope: bool,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct SweepExpiry {
+    max_x: f32,
+    idx: usize,
+}
+
+impl PartialEq for SweepExpiry {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for SweepExpiry {}
+
+impl PartialOrd for SweepExpiry {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for SweepExpiry {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .max_x
+            .total_cmp(&self.max_x)
+            .then_with(|| other.idx.cmp(&self.idx))
+    }
+}
+
 fn child_bounds_for_parent(
     parent_bx: LayoutBox,
     child_bx: LayoutBox,
@@ -330,14 +360,8 @@ pub(crate) fn spacing_fields_for(al: &AutoLayout) -> Vec<(SpacingFieldSpec, f32)
     fields
 }
 
-fn occ_in_scope(occ_id: &OccurrenceId, inst: &ExpandedInstance, keys: &BTreeSet<String>) -> bool {
+fn occ_in_scope(occ_id: &OccurrenceId, keys: &BTreeSet<String>) -> bool {
     keys.contains(occ_id.as_str())
-        || keys.contains(inst.source_node_id.0.as_str())
-        || inst
-            .effective_node
-            .source_id
-            .as_ref()
-            .is_some_and(|s| keys.contains(s.as_str()))
 }
 
 pub fn detect_overlaps(
@@ -386,16 +410,12 @@ pub fn detect_overlaps_scoped(
         ) {
             continue;
         }
-        let parent_in_scope =
-            scope_keys.is_none_or(|keys| occ_in_scope(parent_occ, parent_inst, keys));
+        let parent_in_scope = scope_keys.is_none_or(|keys| occ_in_scope(parent_occ, keys));
         if let Some(keys) = scope_keys
             && !parent_in_scope
-            && !child_occs.iter().any(|child_occ| {
-                resolved
-                    .instances
-                    .get(*child_occ)
-                    .is_some_and(|inst| occ_in_scope(child_occ, inst, keys))
-            })
+            && !child_occs
+                .iter()
+                .any(|child_occ| occ_in_scope(child_occ, keys))
         {
             continue;
         }
@@ -429,8 +449,8 @@ pub fn detect_overlaps_scoped(
             {
                 continue;
             }
-            let child_in_scope = parent_in_scope
-                || scope_keys.is_none_or(|keys| occ_in_scope(child_occ, child_inst, keys));
+            let child_in_scope =
+                parent_in_scope || scope_keys.is_none_or(|keys| occ_in_scope(child_occ, keys));
 
             if check_overflow
                 && child_in_scope
@@ -486,32 +506,33 @@ pub fn detect_overlaps_scoped(
             continue;
         }
 
-        // Sweep siblings sorted by min_x and prune expired intervals to avoid quadratic scans.
+        // Sweep sorted siblings with a min-heap expiry queue so only in-scope pairs are visited.
         intervals.sort_by(|a, b| {
             a.min_x
                 .total_cmp(&b.min_x)
                 .then_with(|| a.occ_id.cmp(b.occ_id))
         });
 
-        let mut active: Vec<SiblingInterval<'_>> = Vec::new();
-        for cur in intervals {
-            active.retain(|item| item.max_x > cur.min_x + eps);
-            for prev in &active {
-                if !prev.in_scope && !cur.in_scope {
-                    continue;
-                }
+        let mut active_scoped: BTreeSet<usize> = BTreeSet::new();
+        let mut active_other: BTreeSet<usize> = BTreeSet::new();
+        let mut expirations: BinaryHeap<SweepExpiry> = BinaryHeap::new();
+
+        let check_pair =
+            |analysis: &mut OverlapAnalysis, prev_idx: usize, cur_idx: usize| -> bool {
                 if analysis.checks_performed >= max_checks {
                     analysis.truncated = true;
-                    return analysis;
+                    return false;
                 }
                 analysis.checks_performed += 1;
 
+                let prev = &intervals[prev_idx];
+                let cur = &intervals[cur_idx];
                 let ix = prev.max_x.min(cur.max_x) - prev.min_x.max(cur.min_x);
                 let iy = prev.max_y.min(cur.max_y) - prev.min_y.max(cur.min_y);
                 if ix > eps && iy > eps {
                     if analysis.reports.len() >= max_reports {
                         analysis.truncated = true;
-                        return analysis;
+                        return false;
                     }
                     let (a, b) = if prev.occ_id <= cur.occ_id {
                         (prev.occ_id.clone(), cur.occ_id.clone())
@@ -527,8 +548,57 @@ pub fn detect_overlaps_scoped(
                     report.normalize();
                     analysis.reports.push(report);
                 }
+                true
+            };
+
+        for (cur_idx, cur) in intervals.iter().enumerate() {
+            while let Some(top) = expirations.peek().copied() {
+                if top.max_x > cur.min_x + eps {
+                    break;
+                }
+                expirations.pop();
+                if intervals[top.idx].in_scope {
+                    active_scoped.remove(&top.idx);
+                } else {
+                    active_other.remove(&top.idx);
+                }
             }
-            active.push(cur);
+
+            if cur.in_scope {
+                let mut scoped_it = active_scoped.iter().copied().peekable();
+                let mut other_it = active_other.iter().copied().peekable();
+                loop {
+                    let prev_idx = match (scoped_it.peek().copied(), other_it.peek().copied()) {
+                        (Some(s), Some(o)) if s < o => scoped_it.next(),
+                        (Some(_), Some(_)) => other_it.next(),
+                        (Some(_), None) => scoped_it.next(),
+                        (None, Some(_)) => other_it.next(),
+                        (None, None) => None,
+                    };
+                    let Some(prev_idx) = prev_idx else {
+                        break;
+                    };
+                    if !check_pair(&mut analysis, prev_idx, cur_idx) {
+                        return analysis;
+                    }
+                }
+            } else {
+                for &prev_idx in &active_scoped {
+                    if !check_pair(&mut analysis, prev_idx, cur_idx) {
+                        return analysis;
+                    }
+                }
+            }
+
+            if cur.in_scope {
+                active_scoped.insert(cur_idx);
+            } else {
+                active_other.insert(cur_idx);
+            }
+            expirations.push(SweepExpiry {
+                max_x: cur.max_x,
+                idx: cur_idx,
+            });
         }
     }
 
@@ -1852,5 +1922,168 @@ mod tests {
         let analysis = detect_overlaps(&doc, &res, &cfg);
         assert!(analysis.truncated);
         assert_eq!(analysis.reports.len(), MAX_OVERLAP_REPORTS);
+    }
+
+    #[test]
+    fn scoped_overlap_matches_only_canonical_occurrence_id() {
+        let (mut doc, mut res) = make_doc_with_page();
+        insert_node(
+            &mut doc,
+            &mut res,
+            NodeRecord {
+                id: NodeId::new("parent"),
+                name: "Parent".to_owned(),
+                kind: NodeKind::Frame,
+                clips_content: true,
+                width: 200.0,
+                height: 100.0,
+                ..NodeRecord::default()
+            },
+            Some("page-1"),
+            Some(LayoutBox {
+                x: 0.0,
+                y: 0.0,
+                width: 200.0,
+                height: 100.0,
+                ..LayoutBox::default()
+            }),
+        );
+        for (occ_name, x) in [("occ-a", 0.0), ("occ-b", 100.0), ("occ-c", 110.0)] {
+            let occ = OccurrenceId::new(occ_name);
+            let node = NodeRecord {
+                id: NodeId::new("shared-src"),
+                source_id: Some(crate::ir::SourceId::new_unchecked("shared-origin")),
+                name: occ_name.to_owned(),
+                kind: NodeKind::Rectangle,
+                width: 40.0,
+                height: 40.0,
+                ..NodeRecord::default()
+            };
+            res.instances
+                .get_mut(&OccurrenceId::new("parent"))
+                .expect("parent in resolved")
+                .children
+                .push(occ.clone());
+            res.instances.insert(
+                occ.clone(),
+                ExpandedInstance {
+                    occurrence_id: occ.clone(),
+                    source_node_id: NodeId::new("shared-src"),
+                    component_id: None,
+                    parent: Some(OccurrenceId::new("parent")),
+                    children: Vec::new(),
+                    effective_node: node,
+                },
+            );
+            res.layout.insert(
+                occ,
+                LayoutBox {
+                    x,
+                    y: 0.0,
+                    width: 40.0,
+                    height: 40.0,
+                    ..LayoutBox::default()
+                },
+            );
+        }
+
+        let cfg = LintConfig::default();
+        let source_keys = BTreeSet::from(["shared-src".to_owned(), "shared-origin".to_owned()]);
+        let by_source = detect_overlaps_scoped(&doc, &res, &cfg, Some(&source_keys));
+        assert!(!by_source.truncated);
+        assert_eq!(by_source.checks_performed, 0);
+        assert!(by_source.reports.is_empty());
+
+        let occ_a_keys = BTreeSet::from(["occ-a".to_owned()]);
+        let for_a = detect_overlaps_scoped(&doc, &res, &cfg, Some(&occ_a_keys));
+        assert!(!for_a.truncated);
+        assert_eq!(for_a.checks_performed, 0);
+        assert!(for_a.reports.is_empty());
+
+        let occ_b_keys = BTreeSet::from(["occ-b".to_owned()]);
+        let for_b = detect_overlaps_scoped(&doc, &res, &cfg, Some(&occ_b_keys));
+        assert!(!for_b.truncated);
+        assert_eq!(for_b.checks_performed, 1);
+        assert_eq!(for_b.reports.len(), 1);
+    }
+
+    #[test]
+    fn scoped_overlap_checks_only_pairs_touching_scope() {
+        for target_id in ["aaa-target", "zzz-target"] {
+            let (mut doc, mut res) = make_doc_with_page();
+            insert_node(
+                &mut doc,
+                &mut res,
+                NodeRecord {
+                    id: NodeId::new("parent"),
+                    name: "Parent".to_owned(),
+                    kind: NodeKind::Frame,
+                    clips_content: true,
+                    width: 100.0,
+                    height: 100.0,
+                    ..NodeRecord::default()
+                },
+                Some("page-1"),
+                Some(LayoutBox {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 100.0,
+                    height: 100.0,
+                    ..LayoutBox::default()
+                }),
+            );
+            insert_node(
+                &mut doc,
+                &mut res,
+                NodeRecord {
+                    id: NodeId::new(target_id),
+                    name: target_id.to_owned(),
+                    kind: NodeKind::Rectangle,
+                    width: 50.0,
+                    height: 50.0,
+                    ..NodeRecord::default()
+                },
+                Some("parent"),
+                Some(LayoutBox {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 50.0,
+                    height: 50.0,
+                    ..LayoutBox::default()
+                }),
+            );
+            for i in 0..200 {
+                insert_node(
+                    &mut doc,
+                    &mut res,
+                    NodeRecord {
+                        id: NodeId::new(format!("other-{i:03}")),
+                        name: format!("Other{i}"),
+                        kind: NodeKind::Rectangle,
+                        width: 50.0,
+                        height: 50.0,
+                        ..NodeRecord::default()
+                    },
+                    Some("parent"),
+                    Some(LayoutBox {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 50.0,
+                        height: 50.0,
+                        ..LayoutBox::default()
+                    }),
+                );
+            }
+
+            let cfg = LintConfig {
+                max_overlap_checks: 200,
+                ..LintConfig::default()
+            };
+            let keys = BTreeSet::from([target_id.to_owned()]);
+            let analysis = detect_overlaps_scoped(&doc, &res, &cfg, Some(&keys));
+            assert!(!analysis.truncated);
+            assert_eq!(analysis.checks_performed, 200);
+            assert_eq!(analysis.reports.len(), 200);
+        }
     }
 }

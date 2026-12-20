@@ -6,7 +6,7 @@ pub mod validate;
 
 pub use png_budget::{
     decode_png_rgba_budgeted, decode_png_rgba_budgeted_precharged, enforce_budget_ceiling,
-    read_and_decode_png_budgeted, read_bytes_budgeted, validate_png_stream,
+    png_decoder_limits, read_and_decode_png_budgeted, read_bytes_budgeted, validate_png_stream,
 };
 
 pub use store::{

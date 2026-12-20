@@ -11,6 +11,7 @@ use crate::limits::{
 
 pub const MANIFEST_FILE: &str = "akdesign.toml";
 pub const PRESERVATION_SIDECAR_PATH: &str = "preservation/fig-envelope.json";
+pub const SIDECAR_PARSE_EXPANSION_FACTOR: usize = 6;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LoadedManifest {
@@ -141,7 +142,15 @@ pub fn load_preservation_sidecar_with_budget(
             crate::assets::read_bytes_budgeted(fs, rel_path, MAX_PROJECT_TOTAL_BYTES, budget)?;
         let byte_len = bytes.len();
         let digest = sha256_hex(&bytes);
-        let mut parsed_res = budget.try_reserve(byte_len)?;
+        let parse_ceiling = byte_len
+            .checked_mul(SIDECAR_PARSE_EXPANSION_FACTOR)
+            .ok_or_else(|| DesignError::LimitExceeded {
+                limit: "MAX_PEAK_REQUEST_BYTES",
+                actual: u64::MAX,
+                max: budget.limit_bytes() as u64,
+            })?
+            .max(byte_len);
+        let mut parsed_res = budget.try_reserve(parse_ceiling)?;
         let preserved: PreservedFigData = serde_json::from_slice(&bytes).map_err(|err| {
             DesignError::Validation(format!("invalid preservation sidecar `{rel_path}`: {err}"))
         })?;

@@ -475,7 +475,13 @@ fn token_budgets_enforced_on_real_serialized_schemas() {
         let expected_modes: Vec<_> = spec
             .verify_modes
             .iter()
-            .filter(|m| !m.required_params.is_empty())
+            .filter(|m| {
+                !m.required_params.is_empty()
+                    || spec
+                        .params
+                        .iter()
+                        .any(|p| !p.required && !m.allowed_params.contains(&p.name))
+            })
             .collect();
         if expected_modes.is_empty() {
             assert!(
@@ -494,7 +500,44 @@ fn token_budgets_enforced_on_real_serialized_schemas() {
                     json!(mode_spec.mode)
                 );
                 assert_eq!(rule["if"]["required"], json!(["mode"]));
-                assert_eq!(rule["then"]["required"], json!(mode_spec.required_params));
+                let then_obj = rule["then"].as_object().expect("then object");
+                if mode_spec.required_params.is_empty() {
+                    assert!(
+                        then_obj.get("required").is_none(),
+                        "unexpected required params for mode `{}`",
+                        mode_spec.mode
+                    );
+                } else {
+                    assert_eq!(
+                        then_obj.get("required"),
+                        Some(&json!(mode_spec.required_params))
+                    );
+                }
+                let expected_disallowed: Vec<&str> = spec
+                    .params
+                    .iter()
+                    .filter(|p| !p.required && !mode_spec.allowed_params.contains(&p.name))
+                    .map(|p| p.name)
+                    .collect();
+                let disallowed_props = then_obj["properties"]
+                    .as_object()
+                    .expect("then.properties object");
+                assert_eq!(disallowed_props.len(), expected_disallowed.len());
+                for name in &expected_disallowed {
+                    assert_eq!(
+                        disallowed_props.get(*name),
+                        Some(&json!(false)),
+                        "param `{name}` must be disallowed for mode `{}`",
+                        mode_spec.mode
+                    );
+                }
+                for name in mode_spec.allowed_params {
+                    assert!(
+                        !disallowed_props.contains_key(*name),
+                        "allowed param `{name}` must not be disallowed for mode `{}`",
+                        mode_spec.mode
+                    );
+                }
             }
         }
     }
@@ -510,17 +553,77 @@ fn token_budgets_enforced_on_real_serialized_schemas() {
         &[
             json!({
                 "if": {
+                    "properties": { "mode": { "const": "lint" } },
+                    "required": ["mode"]
+                },
+                "then": {
+                    "properties": {
+                        "size": false,
+                        "target": false,
+                        "scale": false,
+                        "threshold": false,
+                        "ignoreAa": false,
+                        "base": false,
+                        "visual": false
+                    }
+                }
+            }),
+            json!({
+                "if": {
+                    "properties": { "mode": { "const": "overlaps" } },
+                    "required": ["mode"]
+                },
+                "then": {
+                    "properties": {
+                        "preset": false,
+                        "themeMode": false,
+                        "allModes": false,
+                        "target": false,
+                        "scale": false,
+                        "threshold": false,
+                        "ignoreAa": false,
+                        "base": false,
+                        "visual": false
+                    }
+                }
+            }),
+            json!({
+                "if": {
                     "properties": { "mode": { "const": "diff_pixels" } },
                     "required": ["mode"]
                 },
-                "then": { "required": ["target"] }
+                "then": {
+                    "required": ["target"],
+                    "properties": {
+                        "preset": false,
+                        "themeMode": false,
+                        "allModes": false,
+                        "allViewports": false,
+                        "size": false,
+                        "base": false,
+                        "visual": false
+                    }
+                }
             }),
             json!({
                 "if": {
                     "properties": { "mode": { "const": "diff_design" } },
                     "required": ["mode"]
                 },
-                "then": { "required": ["base"] }
+                "then": {
+                    "required": ["base"],
+                    "properties": {
+                        "preset": false,
+                        "themeMode": false,
+                        "allModes": false,
+                        "allViewports": false,
+                        "size": false,
+                        "target": false,
+                        "scale": false,
+                        "threshold": false,
+                        "ignoreAa": false
+                    }
+                }
             }),
         ]
     );

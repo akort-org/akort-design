@@ -963,7 +963,14 @@ impl DesignEngine {
         opts: &MatrixSweepOptions,
     ) -> DesignResult<MatrixSweepReport> {
         self.tx.with_read_lock(|| {
-            let linked = self.load_and_link(file, ParseMode::LosslessImport)?;
+            let budget = RequestMemoryBudget::new(
+                self.config
+                    .limits
+                    .max_peak_request_bytes
+                    .min(MAX_PEAK_REQUEST_BYTES),
+            );
+            let linked =
+                self.load_and_link_with_budget(file, ParseMode::LosslessImport, Some(&budget))?;
             let (base_overlay, base_theme_sha256) =
                 self.resolve_effective_overlay(&linked.document, opts.overlay.as_ref())?;
             self.sweep_matrix_for_linked(
@@ -972,6 +979,7 @@ impl DesignEngine {
                 base_theme_sha256.as_deref(),
                 opts,
                 None,
+                &budget,
             )
         })
     }
@@ -1080,11 +1088,19 @@ impl DesignEngine {
             return Ok(Some(id.clone()));
         }
         let resolved = self.resolve_linked_view(doc, None, None)?;
-        match resolve_metadata_root_id(doc, &resolved, raw_id) {
-            Ok(id) => Ok(Some(id)),
-            Err(DesignError::NotFound(_)) => Ok(None),
-            Err(err) => Err(err),
+        if resolved.instances.contains_key(&OccurrenceId::new(raw_id))
+            || resolved.instances.values().any(|inst| {
+                inst.effective_node
+                    .source_id
+                    .as_ref()
+                    .is_some_and(|sid| sid.as_str() == raw_id)
+            })
+        {
+            return Err(DesignError::UnsupportedFeature(format!(
+                "semantic diff targets authored nodes or component instances, not expanded instance occurrence `{raw_id}`"
+            )));
         }
+        Ok(None)
     }
 
     fn compile_fig_bytes_internal(
@@ -1296,6 +1312,7 @@ impl DesignEngine {
         base_theme_sha256: Option<&str>,
         opts: &MatrixSweepOptions,
         overlap_scope_node_id: Option<&str>,
+        budget: &RequestMemoryBudget,
     ) -> DesignResult<MatrixSweepReport> {
         let max_matrix = opts.max_matrix.unwrap_or(self.config.max_matrix);
 
@@ -1369,8 +1386,6 @@ impl DesignEngine {
                     vp.as_ref(),
                 )?;
                 let artifact = if opts.compile_fig {
-                    let budget =
-                        RequestMemoryBudget::new(self.config.limits.max_peak_request_bytes);
                     let CompiledFigBytes {
                         artifact,
                         fig_bytes,
@@ -1384,7 +1399,7 @@ impl DesignEngine {
                             precomputed_resolved: Some(&resolved),
                             persist_cache: true,
                         },
-                        &budget,
+                        budget,
                     )?;
                     drop((fig_bytes, guard));
                     Some(artifact)
@@ -1397,8 +1412,11 @@ impl DesignEngine {
                 let overlaps = if opts.check_overlaps {
                     let overlap_cfg = opts.lint_config.clone().unwrap_or_default();
                     if let Some(target_raw) = overlap_scope_node_id {
-                        let scope_keys =
-                            collect_subtree_filter_keys(&linked.document, &resolved, target_raw)?;
+                        let scope_keys = collect_overlap_scope_occurrence_ids(
+                            &linked.document,
+                            &resolved,
+                            target_raw,
+                        )?;
                         Some(detect_overlaps_scoped(
                             &linked.document,
                             &resolved,
@@ -1585,7 +1603,14 @@ impl DesignEngine {
                 .unwrap_or(false);
             let max_matrix = optional_usize_param(params, "maxMatrix")?;
 
-            let linked = self.load_and_link(file, ParseMode::LosslessImport)?;
+            let budget = RequestMemoryBudget::new(
+                self.config
+                    .limits
+                    .max_peak_request_bytes
+                    .min(MAX_PEAK_REQUEST_BYTES),
+            );
+            let linked =
+                self.load_and_link_with_budget(file, ParseMode::LosslessImport, Some(&budget))?;
             let overlay = match theme_mode {
                 Some(raw) => Some(ThemeOverlay {
                     active_modes: parse_mode_string_for_doc(&linked.document, raw)?,
@@ -1614,14 +1639,20 @@ impl DesignEngine {
                     theme_sha256.as_deref(),
                     &sweep_opts,
                     None,
+                    &budget,
                 )?;
                 if let Some(target_raw) = node_id {
                     let resolved_base = self.resolve_linked_view(&linked.document, None, None)?;
-                    let keys =
+                    let lint_keys =
                         collect_subtree_filter_keys(&linked.document, &resolved_base, target_raw)?;
+                    let overlap_keys = collect_overlap_scope_occurrence_ids(
+                        &linked.document,
+                        &resolved_base,
+                        target_raw,
+                    )?;
                     for cell in &mut report.cells {
                         if let Some(lint) = &mut cell.lint {
-                            filter_lint_report(lint, &keys);
+                            filter_lint_report(lint, &lint_keys, &overlap_keys);
                         }
                     }
                 }
@@ -1664,8 +1695,11 @@ impl DesignEngine {
                 &lint_config,
             );
             if let Some(target_raw) = node_id {
-                let keys = collect_subtree_filter_keys(&linked.document, &resolved, target_raw)?;
-                filter_lint_report(&mut lint, &keys);
+                let lint_keys =
+                    collect_subtree_filter_keys(&linked.document, &resolved, target_raw)?;
+                let overlap_keys =
+                    collect_overlap_scope_occurrence_ids(&linked.document, &resolved, target_raw)?;
+                filter_lint_report(&mut lint, &lint_keys, &overlap_keys);
             }
             let summary = format!(
                 "Lint `{file}`: {} error(s), {} warning(s), {} info",
@@ -1699,7 +1733,14 @@ impl DesignEngine {
                 .unwrap_or(false);
             let max_matrix = optional_usize_param(params, "maxMatrix")?;
 
-            let linked = self.load_and_link(file, ParseMode::LosslessImport)?;
+            let budget = RequestMemoryBudget::new(
+                self.config
+                    .limits
+                    .max_peak_request_bytes
+                    .min(MAX_PEAK_REQUEST_BYTES),
+            );
+            let linked =
+                self.load_and_link_with_budget(file, ParseMode::LosslessImport, Some(&budget))?;
             if all_viewports {
                 let sweep_opts = MatrixSweepOptions {
                     all_modes: false,
@@ -1711,8 +1752,14 @@ impl DesignEngine {
                     check_overlaps: true,
                     compile_fig: false,
                 };
-                let report =
-                    self.sweep_matrix_for_linked(&linked, None, None, &sweep_opts, node_id)?;
+                let report = self.sweep_matrix_for_linked(
+                    &linked,
+                    None,
+                    None,
+                    &sweep_opts,
+                    node_id,
+                    &budget,
+                )?;
                 let total_overlaps: usize = report
                     .cells
                     .iter()
@@ -1744,7 +1791,7 @@ impl DesignEngine {
 
             let resolved = self.resolve_linked_view(&linked.document, None, size_vp.as_ref())?;
             let scope_keys = match node_id {
-                Some(target_raw) => Some(collect_subtree_filter_keys(
+                Some(target_raw) => Some(collect_overlap_scope_occurrence_ids(
                     &linked.document,
                     &resolved,
                     target_raw,
@@ -2529,6 +2576,20 @@ fn apply_effective_theme_to_doc(
     resolved: &ResolvedView,
 ) {
     for (col_key, col) in &mut doc.collections {
+        let prev_default_id = col
+            .modes
+            .iter()
+            .find(|m| m.id == col.default_mode || m.name == col.default_mode)
+            .map(|m| m.id.clone())
+            .unwrap_or_else(|| {
+                if !col.default_mode.is_empty() {
+                    col.default_mode.clone()
+                } else if let Some(first) = col.modes.first() {
+                    first.id.clone()
+                } else {
+                    "default".to_owned()
+                }
+            });
         let requested_mode = overlay
             .active_modes
             .get(col_key)
@@ -2536,7 +2597,21 @@ fn apply_effective_theme_to_doc(
         if let Some(req) = requested_mode
             && let Some(matched) = col.modes.iter().find(|m| m.id == *req || m.name == *req)
         {
-            col.default_mode = matched.id.clone();
+            let target_mode = matched.id.clone();
+            if target_mode != prev_default_id {
+                for var_def in col.variables.values_mut() {
+                    if !var_def.values_by_mode.contains_key(&target_mode)
+                        && let Some(fallback) = var_def
+                            .values_by_mode
+                            .get(&prev_default_id)
+                            .or_else(|| var_def.values_by_mode.get(&col.default_mode))
+                            .cloned()
+                    {
+                        var_def.values_by_mode.insert(target_mode.clone(), fallback);
+                    }
+                }
+            }
+            col.default_mode = target_mode;
         }
 
         let active_mode_id = if !col.default_mode.is_empty() {
@@ -2885,14 +2960,113 @@ fn collect_subtree_filter_keys(
     Ok(keys)
 }
 
-fn filter_lint_report(report: &mut LintReport, keys: &BTreeSet<String>) {
+fn collect_overlap_scope_occurrence_ids(
+    doc: &AkDesignDocument,
+    resolved: &ResolvedView,
+    raw_id: &str,
+) -> DesignResult<BTreeSet<String>> {
+    let mut children_by_parent: BTreeMap<&OccurrenceId, Vec<&OccurrenceId>> = BTreeMap::new();
+    for (occ_id, inst) in &resolved.instances {
+        if let Some(parent) = inst.parent.as_ref() {
+            children_by_parent.entry(parent).or_default().push(occ_id);
+        }
+    }
+
+    let mut root_occs: Vec<OccurrenceId> = Vec::new();
+    let direct_occ = OccurrenceId::new(raw_id);
+    if resolved.instances.contains_key(&direct_occ) {
+        root_occs.push(direct_occ);
+    } else if let Some(page) = doc.pages.iter().find(|p| p.id.as_str() == raw_id) {
+        let mut seen = BTreeSet::new();
+        for child in &page.root_children {
+            let occ = OccurrenceId::new(child.as_str());
+            if resolved.instances.contains_key(&occ) && seen.insert(occ.clone()) {
+                root_occs.push(occ);
+            }
+        }
+        for (occ_id, inst) in &resolved.instances {
+            if inst
+                .parent
+                .as_ref()
+                .is_some_and(|pid| pid.as_str() == raw_id)
+                && seen.insert(occ_id.clone())
+            {
+                root_occs.push(occ_id.clone());
+            }
+        }
+    } else if let Some((authored_id, _)) =
+        doc.nodes.get_key_value(&NodeId::new(raw_id)).or_else(|| {
+            doc.nodes.iter().find(|(_, node)| {
+                node.source_id
+                    .as_ref()
+                    .is_some_and(|sid| sid.as_str() == raw_id)
+            })
+        })
+    {
+        let authored_occ = OccurrenceId::new(authored_id.as_str());
+        if resolved.instances.contains_key(&authored_occ) {
+            root_occs.push(authored_occ);
+        } else {
+            for (occ_id, inst) in &resolved.instances {
+                if occ_id.as_str() == authored_id.as_str()
+                    || inst
+                        .effective_node
+                        .source_id
+                        .as_ref()
+                        .is_some_and(|sid| sid.as_str() == raw_id)
+                {
+                    root_occs.push(occ_id.clone());
+                }
+            }
+        }
+    } else {
+        for (occ_id, inst) in &resolved.instances {
+            if inst
+                .effective_node
+                .source_id
+                .as_ref()
+                .is_some_and(|sid| sid.as_str() == raw_id)
+            {
+                root_occs.push(occ_id.clone());
+            }
+        }
+    }
+
+    if root_occs.is_empty() {
+        resolve_target_node_id(doc, resolved, raw_id)?;
+        return Ok(BTreeSet::new());
+    }
+
+    let mut keys = BTreeSet::new();
+    let mut stack = root_occs;
+    while let Some(occ) = stack.pop() {
+        if !keys.insert(occ.as_str().to_owned()) {
+            continue;
+        }
+        if let Some(children) = children_by_parent.get(&occ) {
+            for child in children {
+                if !keys.contains(child.as_str()) {
+                    stack.push((*child).clone());
+                }
+            }
+        }
+    }
+
+    Ok(keys)
+}
+
+fn filter_lint_report(
+    report: &mut LintReport,
+    lint_keys: &BTreeSet<String>,
+    overlap_keys: &BTreeSet<String>,
+) {
     report.issues.retain(|issue| {
         issue
             .node_id
             .as_deref()
-            .is_some_and(|nid| keys.contains(nid))
+            .is_some_and(|nid| lint_keys.contains(nid))
     });
-    filter_overlap_analysis(&mut report.overlaps, keys);
+    filter_overlap_analysis(&mut report.overlaps, overlap_keys);
 
     let mut errors = 0usize;
     let mut warnings = 0usize;

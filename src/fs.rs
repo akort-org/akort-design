@@ -44,6 +44,17 @@ pub struct DirEntryMeta {
 pub trait WorkspaceFs: Send + Sync {
     fn root_display(&self) -> String;
     fn read_bytes(&self, rel_path: &str, max_bytes: usize) -> DesignResult<Vec<u8>>;
+    fn read_bytes_fixed_cap(&self, rel_path: &str, cap: usize) -> DesignResult<Vec<u8>> {
+        let bytes = self.read_bytes(rel_path, cap)?;
+        if bytes.len() > cap {
+            return Err(DesignError::LimitExceeded {
+                limit: "read_bytes_fixed_cap",
+                actual: bytes.len() as u64,
+                max: cap as u64,
+            });
+        }
+        Ok(bytes)
+    }
     fn read_to_string(&self, rel_path: &str, max_bytes: usize) -> DesignResult<String>;
     fn exists(&self, rel_path: &str) -> DesignResult<bool>;
     fn list_dir(&self, rel_path: &str) -> DesignResult<Vec<DirEntryMeta>>;
@@ -286,6 +297,16 @@ impl JailedFs {
 }
 
 #[cfg(unix)]
+fn validated_file_size(rel_path: &str, st: &Stat) -> DesignResult<u64> {
+    u64::try_from(st.st_size).map_err(|_| {
+        DesignError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("negative file size for `{rel_path}`: {}", st.st_size),
+        ))
+    })
+}
+
+#[cfg(unix)]
 fn read_probe_byte(file: &mut std::fs::File) -> std::io::Result<Option<u8>> {
     let mut probe = [0u8; 1];
     loop {
@@ -306,12 +327,7 @@ impl WorkspaceFs for JailedFs {
 
     fn read_bytes(&self, rel_path: &str, max_bytes: usize) -> DesignResult<Vec<u8>> {
         let (fd, st) = self.open_regular_file(rel_path)?;
-        let size = u64::try_from(st.st_size).map_err(|_| {
-            DesignError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("negative file size for `{rel_path}`: {}", st.st_size),
-            ))
-        })?;
+        let size = validated_file_size(rel_path, &st)?;
         if size > max_bytes as u64 {
             return Err(DesignError::LimitExceeded {
                 limit: "read_bytes",
@@ -364,6 +380,39 @@ impl WorkspaceFs for JailedFs {
                     max: max_bytes as u64,
                 });
             }
+        }
+        Ok(buf)
+    }
+
+    fn read_bytes_fixed_cap(&self, rel_path: &str, cap: usize) -> DesignResult<Vec<u8>> {
+        let (fd, st) = self.open_regular_file(rel_path)?;
+        let size = validated_file_size(rel_path, &st)?;
+        if size > cap as u64 {
+            return Err(DesignError::LimitExceeded {
+                limit: "read_bytes_fixed_cap",
+                actual: size,
+                max: cap as u64,
+            });
+        }
+        let mut file = std::fs::File::from(fd);
+        // Single upfront allocation so concurrent growth can never trigger reallocation past the reservation.
+        let mut buf = vec![0; cap];
+        let mut filled = 0usize;
+        while filled < cap {
+            match file.read(&mut buf[filled..cap]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err.into()),
+            }
+        }
+        buf.truncate(filled);
+        if filled == cap && read_probe_byte(&mut file)?.is_some() {
+            return Err(DesignError::LimitExceeded {
+                limit: "read_bytes_fixed_cap",
+                actual: (cap as u64).saturating_add(1),
+                max: cap as u64,
+            });
         }
         Ok(buf)
     }
@@ -616,6 +665,10 @@ impl WorkspaceFs for JailedFs {
     }
 
     fn read_bytes(&self, _rel_path: &str, _max_bytes: usize) -> DesignResult<Vec<u8>> {
+        Err(DesignError::UnsupportedPlatformJail)
+    }
+
+    fn read_bytes_fixed_cap(&self, _rel_path: &str, _cap: usize) -> DesignResult<Vec<u8>> {
         Err(DesignError::UnsupportedPlatformJail)
     }
 

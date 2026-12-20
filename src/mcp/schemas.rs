@@ -61,19 +61,19 @@ const GET_METADATA_PARAMS: &[ParamSpec] = &[
         name: "file",
         param_type: ParamType::String,
         required: true,
-        description: "Design path",
+        description: "",
     },
     ParamSpec {
         name: "nodeId",
         param_type: ParamType::String,
         required: false,
-        description: "Subtree ID",
+        description: "",
     },
     ParamSpec {
         name: "maxDepth",
         param_type: ParamType::Integer,
         required: false,
-        description: "Max depth",
+        description: "",
     },
 ];
 
@@ -82,25 +82,25 @@ const GET_DESIGN_CONTEXT_PARAMS: &[ParamSpec] = &[
         name: "file",
         param_type: ParamType::String,
         required: true,
-        description: "Design path",
+        description: "",
     },
     ParamSpec {
         name: "nodeId",
         param_type: ParamType::String,
         required: true,
-        description: "Node ID",
+        description: "",
     },
     ParamSpec {
         name: "clientFrameworks",
         param_type: ParamType::String,
         required: false,
-        description: "Framework",
+        description: "",
     },
     ParamSpec {
         name: "clientLanguages",
         param_type: ParamType::String,
         required: false,
-        description: "Language",
+        description: "",
     },
     ParamSpec {
         name: "mode",
@@ -127,13 +127,13 @@ const GET_VARIABLE_DEFS_PARAMS: &[ParamSpec] = &[
         name: "file",
         param_type: ParamType::String,
         required: true,
-        description: "Design path",
+        description: "",
     },
     ParamSpec {
         name: "nodeId",
         param_type: ParamType::String,
         required: false,
-        description: "Node ID",
+        description: "",
     },
     ParamSpec {
         name: "mode",
@@ -151,7 +151,7 @@ const GET_VARIABLE_DEFS_PARAMS: &[ParamSpec] = &[
         name: "format",
         param_type: ParamType::StringEnum(VARIABLE_FORMATS),
         required: false,
-        description: "Format",
+        description: "",
     },
 ];
 
@@ -161,25 +161,25 @@ const GET_SCREENSHOT_PARAMS: &[ParamSpec] = &[
         name: "file",
         param_type: ParamType::String,
         required: true,
-        description: "Design path",
+        description: "",
     },
     ParamSpec {
         name: "nodeId",
         param_type: ParamType::String,
         required: false,
-        description: "Node ID",
+        description: "",
     },
     ParamSpec {
         name: "scale",
         param_type: ParamType::Number,
         required: false,
-        description: "Scale",
+        description: "",
     },
     ParamSpec {
         name: "maxEdge",
         param_type: ParamType::Integer,
         required: false,
-        description: "Max edge px",
+        description: "",
     },
     ParamSpec {
         name: "mode",
@@ -206,13 +206,13 @@ const GET_CODE_CONNECT_MAP_PARAMS: &[ParamSpec] = &[
         name: "file",
         param_type: ParamType::String,
         required: true,
-        description: "Design path",
+        description: "",
     },
     ParamSpec {
         name: "nodeIds",
         param_type: ParamType::StringArray,
         required: false,
-        description: "Node IDs",
+        description: "",
     },
 ];
 
@@ -221,43 +221,43 @@ const VERIFY_DESIGN_PARAMS: &[ParamSpec] = &[
         name: "file",
         param_type: ParamType::String,
         required: true,
-        description: "Design path",
+        description: "",
     },
     ParamSpec {
         name: "mode",
         param_type: ParamType::StringEnum(VERIFY_MODE_NAMES),
         required: true,
-        description: "Mode",
+        description: "",
     },
     ParamSpec {
         name: "nodeId",
         param_type: ParamType::String,
         required: false,
-        description: "Node ID",
+        description: "",
     },
     ParamSpec {
         name: "preset",
         param_type: ParamType::String,
         required: false,
-        description: "Lint preset",
+        description: "",
     },
     ParamSpec {
         name: "themeMode",
         param_type: ParamType::String,
         required: false,
-        description: "Lint mode",
+        description: "",
     },
     ParamSpec {
         name: "allModes",
         param_type: ParamType::Boolean,
         required: false,
-        description: "All modes",
+        description: "",
     },
     ParamSpec {
         name: "allViewports",
         param_type: ParamType::Boolean,
         required: false,
-        description: "All viewports",
+        description: "",
     },
     ParamSpec {
         name: "size",
@@ -275,19 +275,19 @@ const VERIFY_DESIGN_PARAMS: &[ParamSpec] = &[
         name: "scale",
         param_type: ParamType::Number,
         required: false,
-        description: "Scale",
+        description: "",
     },
     ParamSpec {
         name: "threshold",
         param_type: ParamType::Number,
         required: false,
-        description: "Threshold",
+        description: "",
     },
     ParamSpec {
         name: "ignoreAa",
         param_type: ParamType::Boolean,
         required: false,
-        description: "Ignore AA",
+        description: "",
     },
     ParamSpec {
         name: "base",
@@ -299,7 +299,7 @@ const VERIFY_DESIGN_PARAMS: &[ParamSpec] = &[
         name: "visual",
         param_type: ParamType::Boolean,
         required: false,
-        description: "Visual diff",
+        description: "",
     },
 ];
 
@@ -498,7 +498,9 @@ fn param_schema(param: &ParamSpec) -> Value {
             obj.insert("enum".to_owned(), json!(variants));
         }
     }
-    obj.insert("description".to_owned(), json!(param.description));
+    if !param.description.is_empty() {
+        obj.insert("description".to_owned(), json!(param.description));
+    }
     Value::Object(obj)
 }
 
@@ -520,19 +522,32 @@ pub fn tool_schema(spec: &ToolSpec) -> Value {
     let all_of: Vec<Value> = spec
         .verify_modes
         .iter()
-        .filter(|m| !m.required_params.is_empty())
-        .map(|m| {
-            json!({
+        .filter_map(|m| {
+            let mut then_obj = Map::new();
+            if !m.required_params.is_empty() {
+                then_obj.insert("required".to_owned(), json!(m.required_params));
+            }
+            let disallowed: Map<String, Value> = spec
+                .params
+                .iter()
+                .filter(|p| !p.required && !m.allowed_params.contains(&p.name))
+                .map(|p| (p.name.to_owned(), Value::Bool(false)))
+                .collect();
+            if !disallowed.is_empty() {
+                then_obj.insert("properties".to_owned(), Value::Object(disallowed));
+            }
+            if then_obj.is_empty() {
+                return None;
+            }
+            Some(json!({
                 "if": {
                     "properties": {
                         "mode": { "const": m.mode }
                     },
                     "required": ["mode"]
                 },
-                "then": {
-                    "required": m.required_params
-                }
-            })
+                "then": Value::Object(then_obj)
+            }))
         })
         .collect();
     if !all_of.is_empty() {

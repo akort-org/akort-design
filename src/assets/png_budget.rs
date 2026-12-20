@@ -55,10 +55,10 @@ pub fn read_bytes_budgeted(
     let expected_len = usize::try_from(digest.len)
         .map_err(|_| limit_err("read_bytes", digest.len, max_bytes as u64))?;
     let mut res = budget.try_reserve(expected_len)?;
-    let bytes = match fs.read_bytes(rel_path, expected_len) {
+    let bytes = match fs.read_bytes_fixed_cap(rel_path, expected_len) {
         Ok(bytes) => bytes,
         Err(DesignError::LimitExceeded {
-            limit: "read_bytes",
+            limit: "read_bytes_fixed_cap" | "read_bytes",
             ..
         }) if expected_len < max_bytes => {
             return Err(DesignError::Merge(format!(
@@ -247,6 +247,16 @@ fn map_image_err(err: ImageError, budget: &RequestMemoryBudget) -> DesignError {
     }
 }
 
+/// Builds image limits binding `max_alloc` strictly to `scratch_bytes` so decoder scratch and output buffers stay separate.
+pub fn png_decoder_limits(max_edge: u32, scratch_bytes: usize) -> Limits {
+    let eff_max_edge = max_edge.min(MAX_IMAGE_EDGE);
+    let mut img_limits = Limits::default();
+    img_limits.max_image_width = Some(eff_max_edge);
+    img_limits.max_image_height = Some(eff_max_edge);
+    img_limits.max_alloc = Some(u64::try_from(scratch_bytes).unwrap_or(u64::MAX));
+    img_limits
+}
+
 pub fn decode_png_rgba_budgeted_precharged(
     png_bytes: &[u8],
     limits: &DesignLimits,
@@ -286,21 +296,16 @@ pub fn decode_png_rgba_budgeted_precharged(
     if ihdr_native > eff_max_decoded {
         return Err(dec_err(ihdr_native as u64));
     }
-    let decoder_alloc = scratch_bytes
-        .checked_add(ihdr_native)
-        .ok_or_else(peak_err)?;
+    let scratch_res = budget.try_reserve(scratch_bytes)?;
     let conv_extra = if color_type == 6 && bit_depth == 8 {
         0
     } else {
         rgba_bytes
     };
-    let mut res =
-        budget.try_reserve(decoder_alloc.checked_add(conv_extra).ok_or_else(peak_err)?)?;
+    let mut output_res =
+        budget.try_reserve(ihdr_native.checked_add(conv_extra).ok_or_else(peak_err)?)?;
 
-    let mut img_limits = Limits::default();
-    img_limits.max_image_width = Some(eff_max_edge);
-    img_limits.max_image_height = Some(eff_max_edge);
-    img_limits.max_alloc = Some(u64::try_from(decoder_alloc).unwrap_or(u64::MAX));
+    let img_limits = png_decoder_limits(eff_max_edge, scratch_bytes);
     let mut reader = ImageReader::with_format(Cursor::new(png_bytes), ImageFormat::Png);
     reader.limits(img_limits);
     let decoder = reader
@@ -321,15 +326,13 @@ pub fn decode_png_rgba_budgeted_precharged(
     } else {
         rgba_bytes
     };
-    let needed = scratch_bytes
-        .checked_add(native_bytes.max(ihdr_native))
-        .and_then(|v| v.checked_add(actual_conv))
-        .ok_or_else(peak_err)?;
-    if needed > res.bytes() {
-        res.resize(needed)?;
+    let output_needed = native_bytes.checked_add(actual_conv).ok_or_else(peak_err)?;
+    if output_needed > output_res.bytes() {
+        output_res.resize(output_needed)?;
     }
 
     let decoded = DynamicImage::from_decoder(decoder).map_err(|e| map_image_err(e, budget))?;
+    drop(scratch_res);
     if (decoded.width(), decoded.height()) != (width, height) {
         return Err(val_err(format!(
             "decoded PNG dimensions {}x{} do not match IHDR {width}x{height}",
@@ -344,12 +347,12 @@ pub fn decode_png_rgba_budgeted_precharged(
             pixels.len()
         )));
     }
-    res.resize(pixels.capacity().max(rgba_bytes))?;
+    output_res.resize(pixels.capacity().max(rgba_bytes))?;
     Ok(RgbaImage {
         width,
         height,
         pixels,
-        budget_guard: ReservationHandle::from_reservation(res),
+        budget_guard: ReservationHandle::from_reservation(output_res),
     })
 }
 

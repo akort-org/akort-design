@@ -8,6 +8,8 @@ mod cmd_author;
 mod cmd_vcs_mcp;
 #[path = "akort_design/io_util.rs"]
 mod io_util;
+#[path = "akort_design/subproc.rs"]
+mod subproc;
 
 use std::ffi::OsString;
 use std::fs;

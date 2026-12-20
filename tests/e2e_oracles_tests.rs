@@ -794,7 +794,6 @@ fn oracle_a_skia_exact_zero_rgba_single_split_overrides_and_mutation() {
         &tb,
         "mut",
     );
-    tb.check("after compare mut");
     let mem = RequestMemoryBudget::default();
     let a = decode_png_to_rgba(&mut_png, &mem).expect("decode mut");
     let b =
@@ -803,6 +802,7 @@ fn oracle_a_skia_exact_zero_rgba_single_split_overrides_and_mutation() {
         changed_rgba(&a, &b) > 0,
         "1-px mutation must yield changed_pixels > 0"
     );
+    tb.check("after compare mut");
 }
 
 #[test]

@@ -8,13 +8,15 @@ use std::{
     time::{Duration, Instant},
 };
 
+use akort_design::assets::WorkspaceAssetStore;
 use akort_design::engine::{DesignEngine, RenderRequest, compute_invalidation_closure};
 use akort_design::error::DesignError;
 use akort_design::fixtures::KIWI_SCHEMA_BIN;
 use akort_design::fs::WorkspaceFs as _;
 use akort_design::ir::{
-    AkDesignDocument, BlendMode, ColorRgba, NodeKind, NodeRecord, Paint, PaintKind, ParseMode,
-    PreservedFigData, SharedPreservedFigData, SharedStyle, SharedStyleKind, TextStyle, WireGuid,
+    AkDesignDocument, BlendMode, ColorRgba, NodeId, NodeKind, NodeRecord, Paint, PaintKind,
+    ParseMode, PreservedFigData, SharedPreservedFigData, SharedStyle, SharedStyleKind, TextStyle,
+    WireGuid,
 };
 use akort_design::kiwi::convert::decode_commands_blob_with_budget;
 use akort_design::kiwi::{
@@ -24,6 +26,7 @@ use akort_design::kiwi::{
 use akort_design::lang::parse_source;
 use akort_design::limits::{MAX_FIG_INPUT_BYTES, RequestMemoryBudget};
 use akort_design::parity::decode_png_to_rgba;
+use akort_design::raster::{RasterOptions, Rasterizer};
 use akort_design::split_io::compute_legacy_baseline_digests;
 use serde_json::json;
 use tempfile::TempDir;
@@ -251,9 +254,24 @@ fn f215_f218_baked_stroke_outline_and_open_centerline_parity() {
         "fill=#e51a1a stroke=#1a4de5 stroke-weight=6 stroke-align=center\n}\n"
     );
     wf(wp, "mixed.akdesign", mixed.as_bytes());
-    let rust = eng
-        .render("mixed.akdesign", Some("board"), &req)
-        .expect("rust");
+    let mixed_doc = parse_source(mixed, Some("mixed.akdesign"), ParseMode::Strict)
+        .expect("parse mixed")
+        .document;
+    let mixed_vd = vec_node(&mixed_doc).vector.as_ref().expect("mixed vd");
+    assert!(mixed_vd.baked_stroke_paths.is_empty());
+    assert!(!mixed_vd.stroke_path_commands.is_empty());
+    let mixed_resolved = eng
+        .resolve_linked_view(&mixed_doc, None, None)
+        .expect("resolve mixed");
+    let rust = Rasterizer::new_with_cosmic_shaper(
+        &mixed_doc,
+        &mixed_resolved,
+        &WorkspaceAssetStore::new(),
+        eng.shaper(),
+        eng.icons(),
+    )
+    .render_node(&NodeId::from("board"), &RasterOptions::default())
+    .expect("rust direct unbaked render");
     let art = eng
         .compile_to_fig("mixed.akdesign", None, None)
         .expect("compile");
@@ -279,7 +297,7 @@ fn f215_f218_baked_stroke_outline_and_open_centerline_parity() {
     assert!(st.success(), "op stderr: {err}");
     let op_img = decode_png_to_rgba(&fs::read(&op_png).expect("png"), &mem).expect("decode");
 
-    for (tag, im) in [("rust", &rust.output.image), ("openpencil", &op_img)] {
+    for (tag, im) in [("rust", &rust.image), ("openpencil", &op_img)] {
         assert_eq!((im.width, im.height), (120, 100), "{tag} dims");
         let p = |x, y| px(&im.pixels, im.width, x, y);
         let (on, up, dn) = (p(60, 80), p(60, 68), p(60, 92));

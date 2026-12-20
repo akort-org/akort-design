@@ -1400,17 +1400,32 @@ fn extract_open_subpath_endpoints(path: &Path) -> Vec<(Point, (f32, f32))> {
     endpoints
 }
 
-fn build_arrow_caps_path(path: &Path, stroke: &Stroke, res_scale: f32) -> Option<Path> {
+pub(crate) fn build_arrow_caps_path_budgeted(
+    path: &Path,
+    stroke: &Stroke,
+    res_scale: f32,
+    budget: &RequestMemoryBudget,
+) -> DesignResult<Option<(Path, MemoryReservation)>> {
     if !matches!(stroke.cap, StrokeCap::LineArrow | StrokeCap::TriangleArrow)
         || !stroke.weight.is_finite()
         || stroke.weight <= 0.0
     {
-        return None;
+        return Ok(None);
     }
     let endpoints = extract_open_subpath_endpoints(path);
     if endpoints.is_empty() {
-        return None;
+        return Ok(None);
     }
+    let est_bytes = endpoints
+        .len()
+        .checked_mul(4)
+        .and_then(|n| n.checked_mul(STROKE_PLAIN_SEGMENT_EST_BYTES))
+        .ok_or(DesignError::LimitExceeded {
+            limit: "MAX_PEAK_REQUEST_BYTES",
+            actual: u64::MAX,
+            max: budget.limit_bytes() as u64,
+        })?;
+    let raw_res = budget.try_reserve(est_bytes)?;
     let w = stroke.weight.max(1.0);
     let arrow_len = w * 3.0;
     let arrow_half_w = w * 1.5;
@@ -1442,20 +1457,26 @@ fn build_arrow_caps_path(path: &Path, stroke: &Stroke, res_scale: f32) -> Option
         }
     }
 
-    let raw = pb.finish()?;
+    let Some(raw) = pb.finish() else {
+        return Ok(None);
+    };
     match stroke.cap {
-        StrokeCap::TriangleArrow => Some(raw),
+        StrokeCap::TriangleArrow => Ok(Some((raw, raw_res))),
         StrokeCap::LineArrow => {
-            let chevron_stroke = SkiaStroke {
+            let mut chevron_stroke = SkiaStroke {
                 width: stroke.weight,
                 line_cap: LineCap::Round,
                 line_join: LineJoin::Miter,
                 miter_limit: stroke.miter_limit.max(4.0),
                 dash: None,
             };
-            raw.stroke(&chevron_stroke, res_scale)
+            let stroked =
+                dash_and_stroke_budgeted(&raw, &[], &mut chevron_stroke, res_scale, budget)?;
+            drop(raw);
+            drop(raw_res);
+            Ok(stroked)
         }
-        _ => None,
+        _ => Ok(None),
     }
 }
 
@@ -1892,7 +1913,9 @@ pub(crate) fn paint_single_stroke(
         }
     }
 
-    if let Some(arrow_path) = build_arrow_caps_path(target.path, stroke, res_scale) {
+    if let Some((arrow_path, _arrow_res)) =
+        build_arrow_caps_path_budgeted(target.path, stroke, res_scale, target.budget)?
+    {
         let mut arrow_target = FillTarget {
             pixmap: target.pixmap,
             path: &arrow_path,

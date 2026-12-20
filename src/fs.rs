@@ -173,6 +173,16 @@ fn map_leaf_open_err(err: Errno, rel_path: &str) -> DesignError {
 
 impl JailedFs {
     #[cfg(unix)]
+    pub fn from_root_fd(root_display: String, root_fd: OwnedFd) -> DesignResult<Self> {
+        Self::from_dir_fd(root_fd, root_display)
+    }
+
+    #[cfg(unix)]
+    pub fn clone_root_fd(&self) -> DesignResult<OwnedFd> {
+        self.root_fd.try_clone().map_err(DesignError::Io)
+    }
+
+    #[cfg(unix)]
     pub fn from_dir_fd(
         root_fd: rustix::fd::OwnedFd,
         root_display: impl Into<String>,

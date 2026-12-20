@@ -225,6 +225,29 @@ pub struct TxManager {
 
 impl TxManager {
     #[cfg(unix)]
+    pub fn from_root_fd(root_fd: OwnedFd) -> DesignResult<Self> {
+        Self::from_root_fd_with_display("<fd>".to_owned(), root_fd)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn from_root_fd_with_display(
+        root_display: String,
+        root_fd: OwnedFd,
+    ) -> DesignResult<Self> {
+        let st = fstat(&root_fd).map_err(io_err)?;
+        if FileType::from_raw_mode(st.st_mode) != FileType::Directory {
+            return Err(path_outside(
+                &root_display,
+                "root file descriptor is not a directory",
+            ));
+        }
+        Ok(Self {
+            root_display,
+            root_fd,
+        })
+    }
+
+    #[cfg(unix)]
     pub fn new(root: impl AsRef<Path>) -> DesignResult<Self> {
         let (root_display, root_fd) = open_canonical_root(root.as_ref())?;
         Ok(Self {

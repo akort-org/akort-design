@@ -18,6 +18,8 @@ pub use watch::{WatchChanges, WatchConfig, WatchTickResult, WorkspaceWatcher};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+#[cfg(unix)]
+use std::os::fd::OwnedFd;
 use std::path::Path;
 
 use base64::Engine as _;
@@ -229,6 +231,31 @@ impl DesignEngine {
         let root = root.as_ref();
         let fs = JailedFs::new(root)?;
         let tx = TxManager::new(root)?;
+        Ok(Self {
+            fs,
+            tx,
+            shaper: CosmicTextShaper::new(),
+            icons: LucideIconResolver::new(),
+            config,
+        })
+    }
+
+    #[cfg(unix)]
+    pub fn from_verified_root_fd(
+        root_display: String,
+        root_fd: OwnedFd,
+        config: DesignEngineConfig,
+    ) -> DesignResult<Self> {
+        if config.limits.max_peak_request_bytes > MAX_PEAK_REQUEST_BYTES {
+            return Err(DesignError::LimitExceeded {
+                limit: "MAX_PEAK_REQUEST_BYTES",
+                actual: config.limits.max_peak_request_bytes as u64,
+                max: MAX_PEAK_REQUEST_BYTES as u64,
+            });
+        }
+        let tx_fd = root_fd.try_clone()?;
+        let fs = JailedFs::from_root_fd(root_display.clone(), root_fd)?;
+        let tx = TxManager::from_root_fd_with_display(root_display, tx_fd)?;
         Ok(Self {
             fs,
             tx,

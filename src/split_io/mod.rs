@@ -104,6 +104,17 @@ fn compute_baseline_digests_inner(
     }
 
     let mut styles = BTreeMap::new();
+    let raw_style_paints = (!canonicalize_refs
+        && doc
+            .styles
+            .values()
+            .any(|s| s.kind == crate::ir::SharedStyleKind::Text && s.paints.is_empty()))
+    .then(|| {
+        doc.preserved
+            .as_deref()
+            .map(crate::kiwi::convert::RawStylePaintDecoder::new)
+    })
+    .flatten();
     for (style_name, style) in &doc.styles {
         let mut canonical_style = style.clone();
         if canonicalize_refs {
@@ -121,10 +132,9 @@ fn compute_baseline_digests_inner(
         } else if canonical_style.kind == crate::ir::SharedStyleKind::Text
             && canonical_style.paints.is_empty()
         {
-            if let Some(raw_paints) = doc
-                .preserved
+            if let Some(raw_paints) = raw_style_paints
                 .as_ref()
-                .and_then(|p| crate::kiwi::convert::decode_raw_style_fill_paints(style_name, p))
+                .and_then(|d| d.decode_fill_paints(style_name))
             {
                 canonical_style.paints = raw_paints;
             } else if let Some(ts) = &canonical_style.text_style

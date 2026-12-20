@@ -236,6 +236,14 @@ impl MemoryReservation {
         }
     }
 
+    pub fn absorb(&mut self, mut other: Self) {
+        debug_assert!(Arc::ptr_eq(&self.inner, &other.inner));
+        if other.bytes > 0 {
+            self.bytes = self.bytes.saturating_add(other.bytes);
+            other.bytes = 0;
+        }
+    }
+
     pub fn release(mut self) {
         if self.bytes > 0 {
             self.inner

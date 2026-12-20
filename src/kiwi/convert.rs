@@ -921,6 +921,12 @@ fn decode_vector_network_blob_inner(
     reserve_additional(budget, retained_res, fill_regions_backing)?;
     let mut used_in_region = vec![false; segments.len()];
     let mut fill_regions = Vec::with_capacity(num_regions);
+    if fill_regions.capacity() > num_regions {
+        let extra = (fill_regions.capacity() - num_regions)
+            .checked_mul(std::mem::size_of::<(String, String)>())
+            .ok_or_else(limit_overflow)?;
+        reserve_additional(budget, retained_res, extra)?;
+    }
     for _ in 0..num_regions {
         let Some(wr) = read_u32(blob, &mut pos) else {
             return Ok(None);
@@ -1063,6 +1069,12 @@ fn decode_vector_network_blob_inner(
                 reserve_additional(budget, retained_res, actual_retained - pre_retained)?;
             }
             stroke_paths = vec![path_str];
+            if stroke_paths.capacity() > 1 {
+                let extra = (stroke_paths.capacity() - 1)
+                    .checked_mul(std::mem::size_of::<String>())
+                    .ok_or_else(limit_overflow)?;
+                reserve_additional(budget, retained_res, extra)?;
+            }
         }
         drop(parts);
         drop(stroke_scratch_res);
@@ -1178,26 +1190,44 @@ fn expand_stroke_centerline_to_commands_blob(
         return Ok(None);
     };
     let mut ts_stroke = build_skia_stroke_for_export(stroke);
-    let Some((stroked_path, _stroked_res)) = crate::raster::paint::dash_and_stroke_budgeted(
+    let stroked = crate::raster::paint::dash_and_stroke_budgeted(
         &path,
         &stroke.dash_pattern,
         &mut ts_stroke,
         1.0,
         budget,
-    )?
-    else {
-        return Ok(None);
+    )?;
+    let arrow = crate::raster::paint::build_arrow_caps_path_budgeted(&path, stroke, 1.0, budget)?;
+    let count_bytes = |p: &tiny_skia::Path| -> DesignResult<usize> {
+        let mut n = 0_usize;
+        for seg in p.segments() {
+            let seg_bytes = match seg {
+                PathSegment::MoveTo(_) | PathSegment::LineTo(_) => 9,
+                PathSegment::QuadTo(_, _) => 17,
+                PathSegment::CubicTo(_, _, _) => 25,
+                PathSegment::Close => 1,
+            };
+            n = n.checked_add(seg_bytes).ok_or(DesignError::LimitExceeded {
+                limit: "MAX_PEAK_REQUEST_BYTES",
+                actual: u64::MAX,
+                max: budget.limit_bytes() as u64,
+            })?;
+        }
+        Ok(n)
     };
     let mut byte_len = 0_usize;
-    for seg in stroked_path.segments() {
-        let seg_bytes = match seg {
-            PathSegment::MoveTo(_) | PathSegment::LineTo(_) => 9,
-            PathSegment::QuadTo(_, _) => 17,
-            PathSegment::CubicTo(_, _, _) => 25,
-            PathSegment::Close => 1,
-        };
+    if let Some((ref p, _)) = stroked {
         byte_len = byte_len
-            .checked_add(seg_bytes)
+            .checked_add(count_bytes(p)?)
+            .ok_or(DesignError::LimitExceeded {
+                limit: "MAX_PEAK_REQUEST_BYTES",
+                actual: u64::MAX,
+                max: budget.limit_bytes() as u64,
+            })?;
+    }
+    if let Some((ref p, _)) = arrow {
+        byte_len = byte_len
+            .checked_add(count_bytes(p)?)
             .ok_or(DesignError::LimitExceeded {
                 limit: "MAX_PEAK_REQUEST_BYTES",
                 actual: u64::MAX,
@@ -1209,35 +1239,151 @@ fn expand_stroke_centerline_to_commands_blob(
     }
     let _blob_scratch_res = budget.try_reserve(byte_len)?;
     let mut out = Vec::with_capacity(byte_len);
-    let push_pt = |buf: &mut Vec<u8>, p: tiny_skia::Point| {
-        buf.extend_from_slice(&p.x.to_le_bytes());
-        buf.extend_from_slice(&p.y.to_le_bytes());
-    };
-    for seg in stroked_path.segments() {
-        match seg {
-            PathSegment::MoveTo(p) => {
-                out.push(1);
-                push_pt(&mut out, p);
+    let encode_path = |buf: &mut Vec<u8>, p: &tiny_skia::Path| {
+        let push_pt = |b: &mut Vec<u8>, pt: tiny_skia::Point| {
+            b.extend_from_slice(&pt.x.to_le_bytes());
+            b.extend_from_slice(&pt.y.to_le_bytes());
+        };
+        for seg in p.segments() {
+            match seg {
+                PathSegment::MoveTo(pt) => {
+                    buf.push(1);
+                    push_pt(buf, pt);
+                }
+                PathSegment::LineTo(pt) => {
+                    buf.push(2);
+                    push_pt(buf, pt);
+                }
+                PathSegment::QuadTo(c, pt) => {
+                    buf.push(3);
+                    push_pt(buf, c);
+                    push_pt(buf, pt);
+                }
+                PathSegment::CubicTo(c1, c2, pt) => {
+                    buf.push(4);
+                    push_pt(buf, c1);
+                    push_pt(buf, c2);
+                    push_pt(buf, pt);
+                }
+                PathSegment::Close => buf.push(0),
             }
-            PathSegment::LineTo(p) => {
-                out.push(2);
-                push_pt(&mut out, p);
-            }
-            PathSegment::QuadTo(c, p) => {
-                out.push(3);
-                push_pt(&mut out, c);
-                push_pt(&mut out, p);
-            }
-            PathSegment::CubicTo(c1, c2, p) => {
-                out.push(4);
-                push_pt(&mut out, c1);
-                push_pt(&mut out, c2);
-                push_pt(&mut out, p);
-            }
-            PathSegment::Close => out.push(0),
         }
+    };
+    if let Some((ref p, _)) = stroked {
+        encode_path(&mut out, p);
+    }
+    if let Some((ref p, _)) = arrow {
+        encode_path(&mut out, p);
     }
     Ok(Some(out))
+}
+
+fn push_budgeted_vec<T>(
+    vec: &mut Vec<T>,
+    value: T,
+    budget: &RequestMemoryBudget,
+    res: &mut MemoryReservation,
+) -> DesignResult<()> {
+    let limit_overflow = || DesignError::LimitExceeded {
+        limit: "MAX_PEAK_REQUEST_BYTES",
+        actual: u64::MAX,
+        max: budget.limit_bytes() as u64,
+    };
+    let old_cap = vec.capacity();
+    if vec.len() == old_cap {
+        let next_cap = if old_cap == 0 {
+            4
+        } else {
+            old_cap.checked_mul(2).ok_or_else(limit_overflow)?
+        };
+        let delta = (next_cap - old_cap)
+            .checked_mul(std::mem::size_of::<T>())
+            .ok_or_else(limit_overflow)?;
+        reserve_additional(budget, res, delta)?;
+        vec.reserve_exact(next_cap - vec.len());
+        if vec.capacity() > next_cap {
+            let extra = (vec.capacity() - next_cap)
+                .checked_mul(std::mem::size_of::<T>())
+                .ok_or_else(limit_overflow)?;
+            reserve_additional(budget, res, extra)?;
+        }
+    }
+    vec.push(value);
+    Ok(())
+}
+
+fn push_budgeted_rule(
+    vec: &mut Vec<String>,
+    rule: &str,
+    budget: &RequestMemoryBudget,
+    res: &mut MemoryReservation,
+) -> DesignResult<()> {
+    reserve_additional(budget, res, rule.len())?;
+    let mut owned = String::with_capacity(rule.len());
+    owned.push_str(rule);
+    if owned.capacity() > rule.len() {
+        reserve_additional(budget, res, owned.capacity() - rule.len())?;
+    }
+    push_budgeted_vec(vec, owned, budget, res)
+}
+
+fn match_preserved_stroke_geometry(
+    preserved: Option<&PreservedFigData>,
+    guid: WireGuid,
+    blobs: &BlobTable,
+    stroke_path_commands: &[String],
+    budget: &RequestMemoryBudget,
+) -> DesignResult<Option<Vec<(String, u32)>>> {
+    let Some(raw_sg) = preserved
+        .and_then(|p| p.raw_node_changes.get(&guid))
+        .and_then(primary_raw_nc)
+        .and_then(|raw| raw.get("strokeGeometry"))
+        .and_then(serde_json::Value::as_array)
+    else {
+        return Ok(None);
+    };
+    if raw_sg.is_empty() {
+        return Ok(None);
+    }
+    let mut scratch_res = budget.try_reserve(0)?;
+    let mut matched = Vec::with_capacity(stroke_path_commands.len());
+    let mut decoded_idx = 0_usize;
+    for entry in raw_sg {
+        let Some(bidx) = entry
+            .get("commandsBlob")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+        else {
+            continue;
+        };
+        let Some(blob) = blobs.blobs.get(bidx as usize).filter(|b| !b.is_empty()) else {
+            return Ok(None);
+        };
+        let decoded = decode_commands_blob_with_budget(blob, budget, &mut scratch_res)?;
+        let Some(cmd) = decoded else {
+            continue;
+        };
+        let same = stroke_path_commands
+            .get(decoded_idx)
+            .is_some_and(|expected| expected == &cmd);
+        drop(cmd);
+        scratch_res.resize(0)?;
+        if !same {
+            return Ok(None);
+        }
+        let rule = entry
+            .get("windingRule")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("NONZERO")
+            .to_owned();
+        matched.push((rule, bidx));
+        decoded_idx += 1;
+    }
+    if decoded_idx == stroke_path_commands.len() && !matched.is_empty() {
+        Ok(Some(matched))
+    } else {
+        Ok(None)
+    }
 }
 
 fn variable_field_to_ir(vf: &str) -> String {
@@ -2982,40 +3128,59 @@ fn primary_raw_nc(val: &serde_json::Value) -> Option<&serde_json::Value> {
     }
 }
 
-pub(crate) fn decode_raw_style_fill_paints(
-    style_name: &str,
-    preserved: &PreservedFigData,
-) -> Option<Vec<Paint>> {
-    let guid = preserved
-        .resource_guids
-        .get(&format!("style:{style_name}"))?;
-    let raw_json = preserved
-        .raw_node_changes
-        .get(guid)
-        .and_then(primary_raw_nc)?;
-    let mut var_guid_to_token: BTreeMap<WireGuid, String> = BTreeMap::new();
-    for (k, &vg) in &preserved.resource_guids {
-        if let Some(rest) = k
-            .strip_prefix("variable:")
-            .or_else(|| k.strip_prefix("var:"))
-        {
-            let token = match rest.split_once(':') {
-                Some((col, name)) => format!("{col}/{name}"),
-                None => rest.to_owned(),
-            };
-            var_guid_to_token.insert(vg, token);
+pub(crate) struct RawStylePaintDecoder<'a> {
+    preserved: &'a PreservedFigData,
+    var_guid_to_token: BTreeMap<WireGuid, String>,
+}
+
+impl<'a> RawStylePaintDecoder<'a> {
+    pub(crate) fn new(preserved: &'a PreservedFigData) -> Self {
+        let mut var_guid_to_token: BTreeMap<WireGuid, String> = BTreeMap::new();
+        for (k, &vg) in &preserved.resource_guids {
+            if let Some(rest) = k
+                .strip_prefix("variable:")
+                .or_else(|| k.strip_prefix("var:"))
+            {
+                let token = match rest.split_once(':') {
+                    Some((col, name)) => format!("{col}/{name}"),
+                    None => rest.to_owned(),
+                };
+                var_guid_to_token.insert(vg, token);
+            }
+        }
+        Self {
+            preserved,
+            var_guid_to_token,
         }
     }
-    let Some(raw_paints) = raw_json.get("fillPaints").filter(|v| !v.is_null()) else {
-        return Some(Vec::new());
-    };
-    let kiwi_paints = json_to_kiwi(raw_paints).ok()?;
-    let paints = kiwi_paints
-        .as_array()?
-        .iter()
-        .map(|p| paint_from_kiwi(p, &var_guid_to_token, &preserved.asset_wire_to_sha256))
-        .collect();
-    Some(paints)
+
+    pub(crate) fn decode_fill_paints(&self, style_name: &str) -> Option<Vec<Paint>> {
+        let guid = self
+            .preserved
+            .resource_guids
+            .get(&format!("style:{style_name}"))?;
+        let raw_json = self
+            .preserved
+            .raw_node_changes
+            .get(guid)
+            .and_then(primary_raw_nc)?;
+        let Some(raw_paints) = raw_json.get("fillPaints").filter(|v| !v.is_null()) else {
+            return Some(Vec::new());
+        };
+        let kiwi_paints = json_to_kiwi(raw_paints).ok()?;
+        let paints = kiwi_paints
+            .as_array()?
+            .iter()
+            .map(|p| {
+                paint_from_kiwi(
+                    p,
+                    &self.var_guid_to_token,
+                    &self.preserved.asset_wire_to_sha256,
+                )
+            })
+            .collect();
+        Some(paints)
+    }
 }
 
 fn emit_raw_records_for_guid(
@@ -3756,74 +3921,69 @@ fn project_node_record_from_nc(
         };
         if let Some(fg) = nc.field("fillGeometry").and_then(KiwiValue::as_array) {
             let mut fg_rules: Vec<String> = Vec::new();
+            let mut fg_rules_scratch = budget.try_reserve(0)?;
             for p in fg {
-                let entry_rule = p
-                    .field("windingRule")
-                    .and_then(KiwiValue::as_str)
-                    .map(str::to_owned);
-                if winding_rule.is_none() {
-                    winding_rule = entry_rule.clone();
+                let entry_rule = p.field("windingRule").and_then(KiwiValue::as_str);
+                if winding_rule.is_none()
+                    && let Some(r) = entry_rule
+                {
+                    reserve_additional(budget, retained_vector_res, r.len())?;
+                    let mut owned = String::with_capacity(r.len());
+                    owned.push_str(r);
+                    if owned.capacity() > r.len() {
+                        reserve_additional(
+                            budget,
+                            retained_vector_res,
+                            owned.capacity() - r.len(),
+                        )?;
+                    }
+                    winding_rule = Some(owned);
                 }
                 if let Some(bidx) = p.field("commandsBlob").and_then(KiwiValue::as_u32) {
-                    fill_geometry_blobs.push(bidx);
+                    push_budgeted_vec(&mut fill_geometry_blobs, bidx, budget, retained_vector_res)?;
                     if let Some(blob) = blobs.get(bidx as usize)
                         && let Some(cmd) =
                             decode_commands_blob_with_budget(blob, budget, retained_vector_res)?
                     {
-                        reserve_additional(
-                            budget,
-                            retained_vector_res,
-                            std::mem::size_of::<String>(),
-                        )?;
-                        fg_rules.push(
-                            entry_rule
-                                .or_else(|| winding_rule.clone())
-                                .unwrap_or_else(|| "NONZERO".to_owned()),
-                        );
-                        path_commands.push(cmd);
+                        let rule = entry_rule.or(winding_rule.as_deref()).unwrap_or("NONZERO");
+                        push_budgeted_rule(&mut fg_rules, rule, budget, &mut fg_rules_scratch)?;
+                        push_budgeted_vec(&mut path_commands, cmd, budget, retained_vector_res)?;
                     }
                 }
             }
             if fg_rules.len() > 1 && fg_rules.iter().any(|r| r != &fg_rules[0]) {
-                let rules_bytes = fg_rules
-                    .len()
-                    .checked_mul(std::mem::size_of::<String>())
-                    .and_then(|n| {
-                        fg_rules
-                            .iter()
-                            .map(String::capacity)
-                            .try_fold(n, usize::checked_add)
-                    })
-                    .ok_or_else(limit_overflow)?;
-                reserve_additional(budget, retained_vector_res, rules_bytes)?;
+                retained_vector_res.absorb(fg_rules_scratch);
                 path_winding_rules = fg_rules;
+            } else {
+                drop(fg_rules);
+                drop(fg_rules_scratch);
             }
         }
         let mut stroke_geometry_blobs = Vec::new();
         if let Some(sg) = nc.field("strokeGeometry").and_then(KiwiValue::as_array) {
             let mut sg_rules: Vec<String> = Vec::new();
+            let mut sg_rules_scratch = budget.try_reserve(0)?;
             for p in sg {
-                let entry_rule = p
-                    .field("windingRule")
-                    .and_then(KiwiValue::as_str)
-                    .map(str::to_owned);
+                let entry_rule = p.field("windingRule").and_then(KiwiValue::as_str);
                 if let Some(bidx) = p.field("commandsBlob").and_then(KiwiValue::as_u32) {
-                    stroke_geometry_blobs.push(bidx);
+                    push_budgeted_vec(
+                        &mut stroke_geometry_blobs,
+                        bidx,
+                        budget,
+                        retained_vector_res,
+                    )?;
                     if let Some(blob) = blobs.get(bidx as usize)
                         && let Some(cmd) =
                             decode_commands_blob_with_budget(blob, budget, retained_vector_res)?
                     {
-                        reserve_additional(
+                        let rule = entry_rule.or(winding_rule.as_deref()).unwrap_or("NONZERO");
+                        push_budgeted_rule(&mut sg_rules, rule, budget, &mut sg_rules_scratch)?;
+                        push_budgeted_vec(
+                            &mut baked_stroke_paths,
+                            cmd,
                             budget,
                             retained_vector_res,
-                            std::mem::size_of::<String>(),
                         )?;
-                        sg_rules.push(
-                            entry_rule
-                                .or_else(|| winding_rule.clone())
-                                .unwrap_or_else(|| "NONZERO".to_owned()),
-                        );
-                        baked_stroke_paths.push(cmd);
                     }
                 }
             }
@@ -3832,18 +3992,11 @@ fn project_node_record_from_nc(
                 && (sg_rules.iter().any(|r| r != default_winding)
                     || (sg_rules.len() > 1 && sg_rules.iter().any(|r| r != &sg_rules[0])))
             {
-                let rules_bytes = sg_rules
-                    .len()
-                    .checked_mul(std::mem::size_of::<String>())
-                    .and_then(|n| {
-                        sg_rules
-                            .iter()
-                            .map(String::capacity)
-                            .try_fold(n, usize::checked_add)
-                    })
-                    .ok_or_else(limit_overflow)?;
-                reserve_additional(budget, retained_vector_res, rules_bytes)?;
+                retained_vector_res.absorb(sg_rules_scratch);
                 baked_stroke_windings = sg_rules;
+            } else {
+                drop(sg_rules);
+                drop(sg_rules_scratch);
             }
         }
         if path_commands.is_empty()
@@ -3884,11 +4037,29 @@ fn project_node_record_from_nc(
                     if has_mixed_winding {
                         path_winding_rules = Vec::with_capacity(region_count);
                     }
+                    let unpack_cap_slots = path_commands.capacity() + path_winding_rules.capacity();
+                    let covered_slots = region_count.saturating_mul(2);
+                    if unpack_cap_slots > covered_slots {
+                        let extra = (unpack_cap_slots - covered_slots)
+                            .checked_mul(std::mem::size_of::<String>())
+                            .ok_or_else(limit_overflow)?;
+                        reserve_additional(budget, retained_vector_res, extra)?;
+                    }
                     for (w, p) in net.fill_regions {
                         path_commands.push(p);
                         if has_mixed_winding {
                             if winding_rule.is_none() {
-                                winding_rule = Some(w.clone());
+                                reserve_additional(budget, retained_vector_res, w.len())?;
+                                let mut cloned = String::with_capacity(w.len());
+                                cloned.push_str(&w);
+                                if cloned.capacity() > w.len() {
+                                    reserve_additional(
+                                        budget,
+                                        retained_vector_res,
+                                        cloned.capacity() - w.len(),
+                                    )?;
+                                }
+                                winding_rule = Some(cloned);
                             }
                             path_winding_rules.push(w);
                         } else if winding_rule.is_none() {
@@ -7787,32 +7958,59 @@ pub fn compile_fig_with_budget(
                             sg.push(KiwiValue::Object(pm));
                         }
                         nc.insert("strokeGeometry".to_owned(), KiwiValue::Array(sg));
-                    } else if !vec_data.stroke_path_commands.is_empty()
-                        && let Some(active_stroke) = node.strokes.iter().find(|s| {
+                    } else if !vec_data.stroke_path_commands.is_empty() {
+                        if let Some(preserved_sg) = match_preserved_stroke_geometry(
+                            preserved,
+                            guid,
+                            &blobs,
+                            &vec_data.stroke_path_commands,
+                            budget,
+                        )? {
+                            let sg: Vec<KiwiValue> = preserved_sg
+                                .into_iter()
+                                .map(|(rule, idx)| {
+                                    let mut pm = BTreeMap::new();
+                                    pm.insert(
+                                        "windingRule".to_owned(),
+                                        KiwiValue::enum_named(
+                                            normalize_wire_winding(&rule).unwrap_or(winding),
+                                        ),
+                                    );
+                                    pm.insert("commandsBlob".to_owned(), KiwiValue::Uint(idx));
+                                    KiwiValue::Object(pm)
+                                })
+                                .collect();
+                            nc.insert("strokeGeometry".to_owned(), KiwiValue::Array(sg));
+                        } else if let Some(active_stroke) = node.strokes.iter().find(|s| {
                             s.paint.visible
                                 && s.paint.opacity > 0.0
                                 && s.weight.is_finite()
                                 && s.weight > 0.0
-                        })
-                    {
-                        let mut sg = Vec::with_capacity(vec_data.stroke_path_commands.len());
-                        for cmd in &vec_data.stroke_path_commands {
-                            let Some(expanded_blob) = expand_stroke_centerline_to_commands_blob(
-                                cmd,
-                                active_stroke,
-                                budget,
-                            )?
-                            else {
-                                continue;
-                            };
-                            let idx = blobs.add(expanded_blob, budget, &mut blobs_reservation)?;
-                            let mut pm = BTreeMap::new();
-                            pm.insert("windingRule".to_owned(), KiwiValue::enum_named("NONZERO"));
-                            pm.insert("commandsBlob".to_owned(), KiwiValue::Uint(idx));
-                            sg.push(KiwiValue::Object(pm));
-                        }
-                        if !sg.is_empty() {
-                            nc.insert("strokeGeometry".to_owned(), KiwiValue::Array(sg));
+                        }) {
+                            let mut sg = Vec::with_capacity(vec_data.stroke_path_commands.len());
+                            for cmd in &vec_data.stroke_path_commands {
+                                let Some(expanded_blob) =
+                                    expand_stroke_centerline_to_commands_blob(
+                                        cmd,
+                                        active_stroke,
+                                        budget,
+                                    )?
+                                else {
+                                    continue;
+                                };
+                                let idx =
+                                    blobs.add(expanded_blob, budget, &mut blobs_reservation)?;
+                                let mut pm = BTreeMap::new();
+                                pm.insert(
+                                    "windingRule".to_owned(),
+                                    KiwiValue::enum_named("NONZERO"),
+                                );
+                                pm.insert("commandsBlob".to_owned(), KiwiValue::Uint(idx));
+                                sg.push(KiwiValue::Object(pm));
+                            }
+                            if !sg.is_empty() {
+                                nc.insert("strokeGeometry".to_owned(), KiwiValue::Array(sg));
+                            }
                         }
                     }
                 }

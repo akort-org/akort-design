@@ -279,36 +279,54 @@ fn run_import_with_root(
             None
         };
 
-    let (dest_dir, dest_is_root) = match dest_plan {
-        RootImportDest::Root => (root_path.to_path_buf(), true),
+    let (dest_dir, dest_engine) = match dest_plan {
+        RootImportDest::Root => (root_path.to_path_buf(), None),
         RootImportDest::JailedSubdir(parts) => {
-            (io_util::ensure_jailed_subdir(&canon_root, &parts)?, false)
+            #[cfg(unix)]
+            {
+                let v = io_util::ensure_jailed_subdir(
+                    root_engine.fs().clone_root_fd()?,
+                    &canon_root,
+                    &parts,
+                )?;
+                let eng = DesignEngine::from_verified_root_fd(
+                    v.path.display().to_string(),
+                    v.fd,
+                    root_engine.config().clone(),
+                )?;
+                (v.path, Some(eng))
+            }
+            #[cfg(not(unix))]
+            {
+                let v = io_util::ensure_jailed_subdir(&canon_root, &parts)?;
+                let eng = DesignEngine::new(&v.path)?;
+                (v.path, Some(eng))
+            }
         }
         RootImportDest::ExternalDir(dir) => {
             fs::create_dir_all(&dir)?;
             let is_root = fs::canonicalize(&dir).ok().as_deref() == Some(canon_root.as_path());
-            (dir, is_root)
+            let eng = if is_root {
+                None
+            } else {
+                Some(DesignEngine::new(&dir)?)
+            };
+            (dir, eng)
         }
     };
 
     if let Some((fig_bytes, fig_res)) = preloaded_fig {
-        return if dest_is_root {
-            commit_imported_fig_bytes(&root_engine, fig_bytes, fig_res, &budget, stem.as_deref())
-        } else {
-            let dest_engine = DesignEngine::new(&dest_dir)?;
-            commit_imported_fig_bytes(&dest_engine, fig_bytes, fig_res, &budget, stem.as_deref())
-        };
+        let target = dest_engine.as_ref().unwrap_or(&root_engine);
+        return commit_imported_fig_bytes(target, fig_bytes, fig_res, &budget, stem.as_deref());
     }
 
     let abs_fig = Path::new(fig);
-    if dest_is_root {
+    let Some(dest_engine) = dest_engine else {
         return match try_rel_inside(root_path, abs_fig) {
             Some(rel) => import_from_jailed_root(&root_engine, &rel, &root_engine, stem.as_deref()),
             None => import_external(&root_engine, abs_fig, stem.as_deref()),
         };
-    }
-
-    let dest_engine = DesignEngine::new(&dest_dir)?;
+    };
     if let Some(rel) = try_rel_inside(&dest_dir, abs_fig) {
         import_from_jailed_root(&dest_engine, &rel, &dest_engine, stem.as_deref())
     } else if let Some(rel) = try_rel_inside(root_path, abs_fig) {

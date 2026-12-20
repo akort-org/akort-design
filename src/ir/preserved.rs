@@ -136,7 +136,7 @@ impl PreservedFigData {
                 .saturating_add(
                     snapshot
                         .glyph_blobs
-                        .len()
+                        .capacity()
                         .saturating_mul(std::mem::size_of::<u32>()),
                 );
         }
@@ -148,32 +148,43 @@ impl PreservedFigData {
         total = total.saturating_add(btree_base(self.blobs.is_empty()));
         for blob in self.blobs.values() {
             total = total
-                .saturating_add(blob.sha256.len())
-                .saturating_add(blob.bytes_b64.len())
+                .saturating_add(blob.sha256.capacity())
+                .saturating_add(blob.bytes_b64.capacity())
                 .saturating_add(64);
         }
 
         total = total.saturating_add(btree_base(self.resource_guids.is_empty()));
         for key in self.resource_guids.keys() {
-            total = total.saturating_add(key.len()).saturating_add(48);
+            total = total.saturating_add(key.capacity()).saturating_add(48);
         }
 
         total = total.saturating_add(btree_base(self.mode_order.is_empty()));
         for (k, modes) in &self.mode_order {
-            total = total.saturating_add(k.len()).saturating_add(64);
+            total = total
+                .saturating_add(k.capacity())
+                .saturating_add(64)
+                .saturating_add(
+                    modes
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<String>()),
+                );
             for mode in modes {
-                total = total.saturating_add(mode.len()).saturating_add(32);
+                total = total.saturating_add(mode.capacity()).saturating_add(32);
             }
         }
 
         total = total.saturating_add(btree_base(self.plugin_data.is_empty()));
         for records in self.plugin_data.values() {
-            total = total.saturating_add(48);
+            total = total.saturating_add(48).saturating_add(
+                records
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<PluginDataRecord>()),
+            );
             for rec in records {
                 total = total
-                    .saturating_add(rec.plugin_id.len())
-                    .saturating_add(rec.key.len())
-                    .saturating_add(rec.value.len())
+                    .saturating_add(rec.plugin_id.capacity())
+                    .saturating_add(rec.key.capacity())
+                    .saturating_add(rec.value.capacity())
                     .saturating_add(72);
             }
         }
@@ -185,7 +196,7 @@ impl PreservedFigData {
                 .saturating_add(64);
             for (ns, entries) in namespaces {
                 total = total
-                    .saturating_add(ns.len())
+                    .saturating_add(ns.capacity())
                     .saturating_add(64)
                     .saturating_add(estimate_string_map_bytes(entries));
             }
@@ -211,7 +222,7 @@ impl PreservedFigData {
         for (k, v) in &self.baseline_node_digests {
             total = total
                 .saturating_add(k.as_str().len())
-                .saturating_add(v.len())
+                .saturating_add(v.capacity())
                 .saturating_add(64);
         }
 
@@ -231,8 +242,8 @@ fn estimate_string_map_bytes(map: &BTreeMap<String, String>) -> usize {
     let mut total: usize = BTREE_FIRST_LEAF_BYTES;
     for (k, v) in map {
         total = total
-            .saturating_add(k.len())
-            .saturating_add(v.len())
+            .saturating_add(k.capacity())
+            .saturating_add(v.capacity())
             .saturating_add(96);
     }
     total
@@ -243,9 +254,12 @@ fn estimate_json_value_bytes(value: &serde_json::Value) -> usize {
     match value {
         serde_json::Value::Null | serde_json::Value::Bool(_) => 16,
         serde_json::Value::Number(_) => 24,
-        serde_json::Value::String(s) => s.len().saturating_add(32),
+        serde_json::Value::String(s) => s.capacity().saturating_add(32),
         serde_json::Value::Array(items) => {
-            let mut total = items.len().saturating_mul(24).saturating_add(32);
+            let mut total = items
+                .capacity()
+                .saturating_mul(std::mem::size_of::<serde_json::Value>())
+                .saturating_add(32);
             for item in items {
                 total = total.saturating_add(estimate_json_value_bytes(item));
             }
@@ -260,7 +274,7 @@ fn estimate_json_value_bytes(value: &serde_json::Value) -> usize {
             let mut total = map.len().saturating_mul(96).saturating_add(base);
             for (k, v) in map {
                 total = total
-                    .saturating_add(k.len())
+                    .saturating_add(k.capacity())
                     .saturating_add(estimate_json_value_bytes(v));
             }
             total

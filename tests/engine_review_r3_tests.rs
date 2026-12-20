@@ -402,3 +402,44 @@ fn f176_retained_estimate_covers_unmodeled_fields_and_field_presence_leaves() {
     drop(loaded);
     assert_eq!(budget.current_bytes(), 0);
 }
+
+#[test]
+fn f177_retained_estimate_charges_vec_and_string_backing_capacity() {
+    let dir = TempDir::new().unwrap();
+    let fs = JailedFs::new(dir.path()).unwrap();
+
+    // 1,000 one-element JSON arrays [null]: each Vec<Value> retains capacity(>=4) * size_of::<Value>() (>=128B).
+    let arrs = std::iter::repeat_n("[null]", 1_000)
+        .collect::<Vec<_>>()
+        .join(",");
+    let json = format!(r#"{{"raw_node_changes":{{"0:1":[{arrs}]}}}}"#);
+    let bytes = json.as_bytes();
+    let parsed: PreservedFigData = serde_json::from_slice(bytes).unwrap();
+    let retained = parsed.estimated_heap_bytes();
+    let preflight = estimate_sidecar_json_parse_peak_bytes(bytes);
+
+    let min_backing = 1_000 * 4 * std::mem::size_of::<serde_json::Value>();
+    assert!(
+        retained >= min_backing,
+        "retained estimate ({retained}) must cover 1,000 array backing capacities ({min_backing})"
+    );
+    assert!(
+        preflight >= retained as u64,
+        "preflight ({preflight}) must bound retained estimate ({retained})"
+    );
+
+    let sc_rel = single_file_sidecar_path("arrays.akdesign");
+    wf(dir.path(), &sc_rel, bytes);
+    let budget = Rmb::new(2 << 20);
+    let (loaded, _digest, _len) =
+        load_preservation_sidecar_with_budget(&fs, &sc_rel, Some(&budget))
+            .unwrap()
+            .unwrap();
+    assert!(
+        budget.current_bytes() >= min_backing,
+        "post-resize retained charge ({}) must cover array backing capacity ({min_backing})",
+        budget.current_bytes()
+    );
+    drop(loaded);
+    assert_eq!(budget.current_bytes(), 0);
+}

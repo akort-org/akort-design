@@ -214,14 +214,14 @@ impl PreservedFigData {
 
         total = total.saturating_add(btree_base(self.source_to_wire.is_empty()));
         for key in self.source_to_wire.keys() {
-            total = total.saturating_add(key.as_str().len()).saturating_add(48);
+            total = total.saturating_add(key.capacity()).saturating_add(48);
         }
 
         total = total.saturating_add(btree_base(self.baseline_node_digests.is_empty()));
 
         for (k, v) in &self.baseline_node_digests {
             total = total
-                .saturating_add(k.as_str().len())
+                .saturating_add(k.capacity())
                 .saturating_add(v.capacity())
                 .saturating_add(64);
         }

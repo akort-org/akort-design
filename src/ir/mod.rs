@@ -108,6 +108,10 @@ impl SourceId {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    pub fn capacity(&self) -> usize {
+        self.0.capacity()
+    }
 }
 
 impl fmt::Display for SourceId {
@@ -138,6 +142,10 @@ impl OccurrenceId {
 
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.0.capacity()
     }
 }
 
@@ -180,6 +188,10 @@ impl NodeId {
 
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.0.capacity()
     }
 }
 

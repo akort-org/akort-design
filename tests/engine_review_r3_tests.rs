@@ -442,4 +442,41 @@ fn f177_retained_estimate_charges_vec_and_string_backing_capacity() {
     );
     drop(loaded);
     assert_eq!(budget.current_bytes(), 0);
+
+    // Also verify NodeId key capacity in source_to_wire & baseline_node_digests, plus spare Vec/String capacities.
+    let mut cap_doc = PreservedFigData::default();
+    let mut s2w_key = String::with_capacity(64 << 10);
+    s2w_key.push('a');
+    cap_doc
+        .source_to_wire
+        .insert(NodeId::new(s2w_key), WireGuid::new(1, 1));
+    let mut bnd_key = String::with_capacity(64 << 10);
+    bnd_key.push('b');
+    let mut bnd_val = String::with_capacity(32 << 10);
+    bnd_val.push('c');
+    cap_doc
+        .baseline_node_digests
+        .insert(NodeId::new(bnd_key), bnd_val);
+    let mut modes = Vec::with_capacity(1024);
+    modes.push(String::with_capacity(16 << 10));
+    cap_doc.mode_order.insert("col".to_owned(), modes);
+    let mut recs = Vec::with_capacity(256);
+    recs.push(PluginDataRecord {
+        plugin_id: String::with_capacity(8 << 10),
+        key: "k".to_owned(),
+        value: "v".to_owned(),
+    });
+    cap_doc.plugin_data.insert(WireGuid::new(1, 2), recs);
+    let expected_min = (64 << 10)
+        + (64 << 10)
+        + (32 << 10)
+        + (16 << 10)
+        + (8 << 10)
+        + 1024 * std::mem::size_of::<String>()
+        + 256 * std::mem::size_of::<PluginDataRecord>();
+    assert!(
+        cap_doc.estimated_heap_bytes() >= expected_min,
+        "estimated_heap_bytes ({}) must charge NodeId key, Vec, and String backing capacities (>= {expected_min})",
+        cap_doc.estimated_heap_bytes()
+    );
 }

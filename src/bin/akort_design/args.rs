@@ -1,0 +1,542 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::str::FromStr;
+
+use akort_design::error::{DesignError, DesignResult};
+use akort_design::ir::{ThemeOverlay, ViewportSpec};
+use akort_design::parity::parse_size_spec;
+use akort_design::variables::parse_token_override_value;
+use serde::Serialize;
+use serde_json::json;
+
+#[derive(Debug, Clone, Default)]
+pub struct ThemeFlags {
+    pub modes: Vec<String>,
+    pub theme: Option<String>,
+    pub sets: Vec<String>,
+    pub viewport: Option<String>,
+    pub all_modes: bool,
+    pub all_viewports: bool,
+    pub max_matrix: Option<usize>,
+}
+
+impl ThemeFlags {
+    pub fn is_matrix(&self) -> bool {
+        self.all_modes || self.all_viewports
+    }
+
+    pub fn has_overrides(&self) -> bool {
+        !self.modes.is_empty()
+            || self.theme.is_some()
+            || !self.sets.is_empty()
+            || self.viewport.is_some()
+    }
+
+    pub fn to_overlay(&self) -> DesignResult<Option<ThemeOverlay>> {
+        if self.modes.is_empty() && self.theme.is_none() && self.sets.is_empty() {
+            return Ok(None);
+        }
+        let mut active_modes = BTreeMap::new();
+        for raw in &self.modes {
+            for seg in raw.split(',') {
+                let entry = seg.trim();
+                if entry.is_empty() {
+                    return Err(invalid_param(format!("invalid --mode `{raw}`")));
+                }
+                if let Some((col, val)) = entry.split_once('=') {
+                    let (col, val) = (col.trim(), val.trim());
+                    if col.is_empty() || val.is_empty() || val.contains('=') {
+                        return Err(invalid_param(format!("invalid --mode `{entry}`")));
+                    }
+                    active_modes.insert(col.to_owned(), val.to_owned());
+                } else {
+                    active_modes.insert("Theme".to_owned(), entry.to_owned());
+                }
+            }
+        }
+        let mut token_overrides = BTreeMap::new();
+        for raw in &self.sets {
+            let Some((k, v)) = raw.split_once('=') else {
+                return Err(invalid_param(format!("invalid --set `{raw}`")));
+            };
+            let k = k.trim();
+            if k.is_empty() {
+                return Err(invalid_param(format!("invalid --set `{raw}`: empty key")));
+            }
+            token_overrides.insert(k.to_owned(), parse_token_override_value(v.trim(), None)?);
+        }
+        let theme_file = self
+            .theme
+            .as_deref()
+            .map(|r| {
+                let t = r.trim();
+                if t.is_empty() {
+                    Err(invalid_param("--theme path must not be empty"))
+                } else {
+                    Ok(t.to_owned())
+                }
+            })
+            .transpose()?;
+        let mut ov = ThemeOverlay {
+            active_modes,
+            token_overrides,
+            theme_file,
+        };
+        ov.normalize();
+        Ok(Some(ov))
+    }
+
+    pub fn to_viewport(&self) -> DesignResult<Option<ViewportSpec>> {
+        self.viewport
+            .as_deref()
+            .map(|raw| {
+                parse_size_spec(&raw.trim().to_ascii_lowercase(), 1.0)
+                    .map_err(|e| invalid_param(e.to_string()))
+            })
+            .transpose()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum CliAction {
+    Help(Option<String>),
+    Version,
+    Run(Box<ParsedCmd>),
+}
+
+#[derive(Debug, Clone)]
+pub struct ParsedCmd {
+    pub name: &'static str,
+    pub root: Option<String>,
+    pub json: bool,
+    pub pos: Vec<String>,
+    pub vals: BTreeMap<String, Vec<String>>,
+    pub bools: BTreeSet<String>,
+    pub theme: ThemeFlags,
+}
+
+impl ParsedCmd {
+    pub fn pos(&self, idx: usize) -> &str {
+        self.pos.get(idx).map_or("", String::as_str)
+    }
+
+    pub fn has(&self, key: &str) -> bool {
+        self.bools.contains(key)
+    }
+
+    pub fn opt(&self, key: &str) -> Option<&str> {
+        self.vals
+            .get(key)
+            .and_then(|v| v.last())
+            .map(String::as_str)
+    }
+
+    pub fn list(&self, key: &str) -> Vec<String> {
+        self.vals.get(key).cloned().unwrap_or_default()
+    }
+
+    pub fn opt_num<T: FromStr>(&self, key: &str) -> DesignResult<Option<T>> {
+        self.opt(key)
+            .map(|r| {
+                r.parse::<T>()
+                    .map_err(|_| invalid_param(format!("invalid `{key}`: `{r}`")))
+            })
+            .transpose()
+    }
+
+    pub fn opt_f32(&self, key: &str) -> DesignResult<Option<f32>> {
+        let v: Option<f32> = self.opt_num(key)?;
+        if v.is_some_and(|n| !n.is_finite()) {
+            return Err(invalid_param(format!("non-finite `{key}`")));
+        }
+        Ok(v)
+    }
+
+    pub fn opt_f64(&self, key: &str) -> DesignResult<Option<f64>> {
+        let v: Option<f64> = self.opt_num(key)?;
+        if v.is_some_and(|n| !n.is_finite()) {
+            return Err(invalid_param(format!("non-finite `{key}`")));
+        }
+        Ok(v)
+    }
+
+    pub fn opt_bool(&self, key: &str) -> DesignResult<Option<bool>> {
+        self.opt(key)
+            .map(|r| match r.to_ascii_lowercase().as_str() {
+                "true" | "1" | "yes" => Ok(true),
+                "false" | "0" | "no" => Ok(false),
+                _ => Err(invalid_param(format!("invalid boolean `{key}`: `{r}`"))),
+            })
+            .transpose()
+    }
+}
+
+// Tuple fields: (name, aliases, allow_theme, min_pos, max_pos, pos_hint, val_flags, bool_flags).
+type SpecRow = (
+    &'static str,
+    &'static str,
+    bool,
+    usize,
+    usize,
+    &'static str,
+    &'static str,
+    &'static str,
+);
+
+const SPECS: &[SpecRow] = &[
+    ("check", "", false, 1, 1, "<file>", "", "--lossless"),
+    (
+        "build",
+        "compile",
+        true,
+        1,
+        1,
+        "<file>",
+        "-o=--out --out",
+        "",
+    ),
+    (
+        "import",
+        "",
+        false,
+        1,
+        1,
+        "<file.fig>",
+        "-o=--out --out",
+        "--split",
+    ),
+    ("sync-back", "", false, 1, 1, "<file.fig>", "", ""),
+    (
+        "extract",
+        "",
+        false,
+        1,
+        1,
+        "<node-id>",
+        "--to -o=--to --out=--to --name",
+        "",
+    ),
+    (
+        "tokens",
+        "",
+        true,
+        1,
+        1,
+        "<file>",
+        "-f=--format --format -o=--out --out",
+        "",
+    ),
+    ("fmt", "", false, 1, 1, "<file>", "", "--check --assign-ids"),
+    ("lint", "", true, 1, 1, "<file>", "--preset", "--fix"),
+    (
+        "render",
+        "export",
+        true,
+        1,
+        1,
+        "<file>",
+        "--node -f=--format --format -s=--scale --scale --max-edge -o=--out --out",
+        "",
+    ),
+    (
+        "diff",
+        "",
+        true,
+        2,
+        2,
+        "<base> <head>",
+        "--node --threshold --ignore-aa -f=--format --format",
+        "--visual --no-ignore-aa",
+    ),
+    (
+        "watch",
+        "",
+        true,
+        1,
+        1,
+        "<file>",
+        "--interval-ms --max-ticks",
+        "--once",
+    ),
+    ("mcp", "", false, 0, 0, "", "", ""),
+    (
+        "parity",
+        "",
+        false,
+        0,
+        1,
+        "[manifest]",
+        "--manifest --engine --target --scale --max-diff-pct --threshold --color-threshold=--threshold --min-ssim --ignore-aa --openpencil-bin --font-dir --font-policy --timeout-secs",
+        "--fail-fast --no-ignore-aa",
+    ),
+    ("vcs textconv", "", false, 1, 1, "<path>", "", ""),
+    (
+        "vcs merge",
+        "",
+        false,
+        3,
+        3,
+        "<base> <ours> <theirs>",
+        "--path -o=--out --out",
+        "",
+    ),
+    ("vcs recover", "", false, 0, 0, "", "", ""),
+    ("vcs install-git-drivers", "", false, 0, 0, "", "--bin", ""),
+];
+
+struct Cursor {
+    items: Vec<String>,
+    pos: usize,
+    pending: Option<String>,
+}
+
+impl Cursor {
+    fn new(raw: impl IntoIterator<Item = String>) -> Self {
+        Self {
+            items: raw.into_iter().collect(),
+            pos: 0,
+            pending: None,
+        }
+    }
+
+    fn next_raw(&mut self) -> Option<String> {
+        if let Some(v) = self.pending.take() {
+            return Some(v);
+        }
+        let item = self.items.get(self.pos)?.clone();
+        self.pos += 1;
+        Some(item)
+    }
+
+    fn next_tok(&mut self) -> Option<String> {
+        let tok = self.next_raw()?;
+        if tok.starts_with("--")
+            && let Some((flag, val)) = tok.split_once('=')
+        {
+            self.pending = Some(val.to_owned());
+            return Some(flag.to_owned());
+        }
+        Some(tok)
+    }
+
+    fn val(&mut self, flag: &str) -> DesignResult<String> {
+        self.next_raw()
+            .ok_or_else(|| invalid_param(format!("flag `{flag}` requires a value")))
+    }
+}
+
+pub fn invalid_param(msg: impl Into<String>) -> DesignError {
+    DesignError::InvalidParams(msg.into())
+}
+
+fn take_global(
+    flag: &str,
+    cur: &mut Cursor,
+    root: &mut Option<String>,
+    json: &mut bool,
+) -> DesignResult<bool> {
+    match flag {
+        "--root" => {
+            *root = Some(cur.val("--root")?);
+            Ok(true)
+        }
+        "--json" => {
+            *json = true;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn match_val_flag<'a>(spec_str: &'a str, flag: &str) -> Option<&'a str> {
+    for entry in spec_str.split_whitespace() {
+        if let Some((alias, canon)) = entry.split_once('=') {
+            if alias == flag {
+                return Some(canon);
+            }
+        } else if entry == flag {
+            return Some(entry);
+        }
+    }
+    None
+}
+
+pub fn parse_args(raw: impl IntoIterator<Item = String>) -> DesignResult<CliAction> {
+    let mut cur = Cursor::new(raw);
+    let (mut root, mut json, mut cmd_name) = (None, false, None);
+
+    while let Some(tok) = cur.next_tok() {
+        if take_global(&tok, &mut cur, &mut root, &mut json)? {
+            continue;
+        }
+        match tok.as_str() {
+            "-h" | "--help" => return Ok(CliAction::Help(None)),
+            "-V" | "--version" => return Ok(CliAction::Version),
+            "help" => return Ok(CliAction::Help(cur.next_raw())),
+            s if s.starts_with('-') => return Err(invalid_param(format!("unknown flag `{s}`"))),
+            "vcs" => {
+                let sub = loop {
+                    let Some(t) = cur.next_tok() else {
+                        return Err(invalid_param(
+                            "`vcs` requires: textconv, merge, recover, install-git-drivers",
+                        ));
+                    };
+                    if take_global(&t, &mut cur, &mut root, &mut json)? {
+                        continue;
+                    }
+                    if matches!(t.as_str(), "-h" | "--help") {
+                        return Ok(CliAction::Help(Some("vcs".to_owned())));
+                    }
+                    if t.starts_with('-') {
+                        return Err(invalid_param(format!("unknown flag `{t}` for `vcs`")));
+                    }
+                    break t;
+                };
+                cmd_name = Some(format!("vcs {sub}"));
+                break;
+            }
+            other => {
+                cmd_name = Some(other.to_owned());
+                break;
+            }
+        }
+    }
+
+    let Some(name) = cmd_name else {
+        return Ok(CliAction::Help(None));
+    };
+    let Some(&(spec_name, _, allow_theme, min_pos, max_pos, pos_hint, val_flags, bool_flags)) =
+        SPECS
+            .iter()
+            .find(|s| s.0 == name || s.1.split_whitespace().any(|alias| alias == name))
+    else {
+        return Err(invalid_param(format!(
+            "unknown command `{name}` (run `akort-design --help`)"
+        )));
+    };
+
+    let (mut pos, mut vals, mut bools, mut theme) = (
+        Vec::new(),
+        BTreeMap::<String, Vec<String>>::new(),
+        BTreeSet::new(),
+        ThemeFlags::default(),
+    );
+
+    while let Some(tok) = cur.next_tok() {
+        if take_global(&tok, &mut cur, &mut root, &mut json)? {
+            continue;
+        }
+        if matches!(tok.as_str(), "-h" | "--help") {
+            return Ok(CliAction::Help(Some(spec_name.to_owned())));
+        }
+        if allow_theme && take_theme_flag(&tok, &mut cur, &mut theme)? {
+            continue;
+        }
+        if let Some(canon) = match_val_flag(val_flags, &tok) {
+            vals.entry(canon.to_owned())
+                .or_default()
+                .push(cur.val(&tok)?);
+            continue;
+        }
+        if bool_flags.split_whitespace().any(|b| b == tok) {
+            bools.insert(tok);
+            continue;
+        }
+        if tok.starts_with('-') {
+            return Err(invalid_param(format!(
+                "unknown flag `{tok}` for `{spec_name}`"
+            )));
+        }
+        pos.push(tok);
+    }
+
+    if pos.len() < min_pos {
+        return Err(invalid_param(format!("`{spec_name}` requires {pos_hint}")));
+    }
+    if pos.len() > max_pos {
+        return Err(invalid_param(format!(
+            "`{spec_name}` received unexpected argument `{}`",
+            pos[max_pos]
+        )));
+    }
+
+    Ok(CliAction::Run(Box::new(ParsedCmd {
+        name: spec_name,
+        root,
+        json,
+        pos,
+        vals,
+        bools,
+        theme,
+    })))
+}
+
+fn take_theme_flag(tok: &str, cur: &mut Cursor, theme: &mut ThemeFlags) -> DesignResult<bool> {
+    match tok {
+        "--mode" => theme.modes.push(cur.val("--mode")?),
+        "--theme" => theme.theme = Some(cur.val("--theme")?),
+        "--set" => theme.sets.push(cur.val("--set")?),
+        "--viewport" | "--size" => theme.viewport = Some(cur.val(tok)?),
+        "--all-modes" => theme.all_modes = true,
+        "--all-viewports" => theme.all_viewports = true,
+        "--matrix" => {
+            theme.all_modes = true;
+            theme.all_viewports = true;
+        }
+        "--max-matrix" => {
+            let raw = cur.val("--max-matrix")?;
+            let n = raw
+                .parse::<usize>()
+                .map_err(|_| invalid_param(format!("invalid --max-matrix `{raw}`")))?;
+            theme.max_matrix = Some(n);
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+pub fn exit_code_for_error(err: &DesignError) -> u8 {
+    match err {
+        DesignError::Validation(_) | DesignError::Merge(_) => 1,
+        DesignError::InvalidParams(_) => 2,
+        DesignError::Parse(_) | DesignError::Link(_) | DesignError::Codec(_) => 3,
+        DesignError::NotFound(_) | DesignError::PathOutsideRoot { .. } => 4,
+        DesignError::LimitExceeded { .. } | DesignError::ResponseTooLarge { .. } => 5,
+        DesignError::InterruptedTransactionPending { .. } | DesignError::ReadOnlyViolation(_) => 6,
+        DesignError::UnsupportedFeature(_)
+        | DesignError::UnsupportedPlatformJail
+        | DesignError::UnsupportedFilesystemAtomics(_) => 7,
+        DesignError::Layout(_) | DesignError::Render(_) => 8,
+        DesignError::Io(_) | DesignError::Internal(_) => 9,
+    }
+}
+
+pub fn print_json<T: Serialize>(value: &T) -> DesignResult<()> {
+    let out = serde_json::to_string_pretty(value)
+        .map_err(|err| DesignError::Internal(format!("failed to serialize JSON: {err}")))?;
+    println!("{out}");
+    Ok(())
+}
+
+pub fn print_error(err: &DesignError, json_mode: bool, is_mcp: bool) {
+    if json_mode && !is_mcp {
+        let payload = json!({ "error": { "code": err.code(), "message": err.to_string() } });
+        if let Ok(s) = serde_json::to_string_pretty(&payload) {
+            eprintln!("{s}");
+            return;
+        }
+    }
+    eprintln!("error[{:?}]: {err}", err.code());
+}
+
+pub fn usage_text(topic: Option<&str>) -> &'static str {
+    match topic {
+        Some(t) if t.starts_with("vcs") => {
+            "Usage: akort-design vcs <textconv|merge|recover|install-git-drivers> [options]\n"
+        }
+        _ => {
+            "Usage: akort-design [--root DIR] [--json] <command> [options]\n\
+Commands: check, build|compile, import, sync-back, extract, tokens, fmt, lint,\n\
+          render|export, diff, watch, mcp, parity, vcs\n"
+        }
+    }
+}

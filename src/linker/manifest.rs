@@ -14,32 +14,54 @@ pub const PRESERVATION_SIDECAR_PATH: &str = "preservation/fig-envelope.json";
 
 /// Estimates the conservative parse-time heap peak in bytes for a JSON preservation sidecar in one zero-allocation pass.
 pub fn estimate_sidecar_json_parse_peak_bytes(raw: &[u8]) -> u64 {
+    // Rust's BTreeMap allocates ~632 bytes for its first leaf node (11-entry leaf);
+    // charge 1024 bytes per JSON object container to cover the leaf + map/node slack,
+    // 256 bytes per JSON array container, 160 bytes per element slot, 64 bytes per
+    // string header, 2x bytes for plain strings, and 4x bytes for escaped strings
+    // (where serde_json's scratch Vec<u8> and owned String coexist during unescaping).
     const BYTES_PER_ELEMENT: u64 = 160;
-    const BYTES_PER_CONTAINER: u64 = 128;
-    const BYTES_PER_STRING_HEADER: u64 = 48;
-    const BYTES_PER_STRING_BYTE: u64 = 2;
+    const BYTES_PER_NON_EMPTY_OBJECT: u64 = 1024;
+    const BYTES_PER_EMPTY_OBJECT: u64 = 64;
+    const BYTES_PER_ARRAY: u64 = 256;
+    const BYTES_PER_STRING_HEADER: u64 = 64;
+    const BYTES_PER_PLAIN_STRING_BYTE: u64 = 2;
+    const BYTES_PER_ESCAPED_STRING_BYTE: u64 = 4;
 
     let mut in_string = false;
     let mut escaped = false;
     let mut has_content = false;
     let mut expect_container_first = false;
-    let mut string_bytes: u64 = 0;
+    let mut prev_was_lbrace = false;
+    let mut cur_string_bytes: u64 = 0;
+    let mut cur_string_has_escape = false;
+    let mut plain_string_bytes: u64 = 0;
+    let mut escaped_string_bytes: u64 = 0;
     let mut string_count: u64 = 0;
-    let mut containers: u64 = 0;
+    let mut non_empty_objects: u64 = 0;
+    let mut empty_objects: u64 = 0;
+    let mut arrays: u64 = 0;
     let mut elements: u64 = 0;
 
     for &b in raw {
         if in_string {
             if escaped {
                 escaped = false;
-                string_bytes = string_bytes.saturating_add(1);
+                cur_string_bytes = cur_string_bytes.saturating_add(1);
             } else if b == b'\\' {
                 escaped = true;
-                string_bytes = string_bytes.saturating_add(1);
+                cur_string_has_escape = true;
+                cur_string_bytes = cur_string_bytes.saturating_add(1);
             } else if b == b'"' {
                 in_string = false;
+                if cur_string_has_escape {
+                    escaped_string_bytes = escaped_string_bytes.saturating_add(cur_string_bytes);
+                } else {
+                    plain_string_bytes = plain_string_bytes.saturating_add(cur_string_bytes);
+                }
+                cur_string_bytes = 0;
+                cur_string_has_escape = false;
             } else {
-                string_bytes = string_bytes.saturating_add(1);
+                cur_string_bytes = cur_string_bytes.saturating_add(1);
             }
             continue;
         }
@@ -49,6 +71,15 @@ pub fn estimate_sidecar_json_parse_peak_bytes(raw: &[u8]) -> u64 {
         }
         has_content = true;
 
+        if prev_was_lbrace {
+            if b == b'}' {
+                empty_objects = empty_objects.saturating_add(1);
+            } else {
+                non_empty_objects = non_empty_objects.saturating_add(1);
+            }
+            prev_was_lbrace = false;
+        }
+
         if expect_container_first && !matches!(b, b']' | b'}') {
             elements = elements.saturating_add(1);
             expect_container_first = false;
@@ -57,10 +88,16 @@ pub fn estimate_sidecar_json_parse_peak_bytes(raw: &[u8]) -> u64 {
         match b {
             b'"' => {
                 in_string = true;
+                cur_string_bytes = 0;
+                cur_string_has_escape = false;
                 string_count = string_count.saturating_add(1);
             }
-            b'[' | b'{' => {
-                containers = containers.saturating_add(1);
+            b'{' => {
+                prev_was_lbrace = true;
+                expect_container_first = true;
+            }
+            b'[' => {
+                arrays = arrays.saturating_add(1);
                 expect_container_first = true;
             }
             b']' | b'}' => {
@@ -73,15 +110,30 @@ pub fn estimate_sidecar_json_parse_peak_bytes(raw: &[u8]) -> u64 {
         }
     }
 
+    if prev_was_lbrace {
+        non_empty_objects = non_empty_objects.saturating_add(1);
+    }
+
+    if in_string {
+        if cur_string_has_escape {
+            escaped_string_bytes = escaped_string_bytes.saturating_add(cur_string_bytes);
+        } else {
+            plain_string_bytes = plain_string_bytes.saturating_add(cur_string_bytes);
+        }
+    }
+
     if has_content {
         elements = elements.saturating_add(1);
     }
 
     elements
         .saturating_mul(BYTES_PER_ELEMENT)
-        .saturating_add(containers.saturating_mul(BYTES_PER_CONTAINER))
+        .saturating_add(non_empty_objects.saturating_mul(BYTES_PER_NON_EMPTY_OBJECT))
+        .saturating_add(empty_objects.saturating_mul(BYTES_PER_EMPTY_OBJECT))
+        .saturating_add(arrays.saturating_mul(BYTES_PER_ARRAY))
         .saturating_add(string_count.saturating_mul(BYTES_PER_STRING_HEADER))
-        .saturating_add(string_bytes.saturating_mul(BYTES_PER_STRING_BYTE))
+        .saturating_add(plain_string_bytes.saturating_mul(BYTES_PER_PLAIN_STRING_BYTE))
+        .saturating_add(escaped_string_bytes.saturating_mul(BYTES_PER_ESCAPED_STRING_BYTE))
         .max(raw.len() as u64)
 }
 

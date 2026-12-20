@@ -110,6 +110,10 @@ impl PreservedFigData {
             }
         }
 
+        const BTREE_FIRST_LEAF_BYTES: usize = 640;
+        let btree_base = |is_empty: bool| if is_empty { 0 } else { BTREE_FIRST_LEAF_BYTES };
+
+        total = total.saturating_add(btree_base(self.derived_text.is_empty()));
         for snapshot in self.derived_text.values() {
             total = total
                 .saturating_add(64)
@@ -122,8 +126,11 @@ impl PreservedFigData {
                 );
         }
 
-        total = total.saturating_add(self.saved_geometry.len().saturating_mul(64));
+        total = total
+            .saturating_add(btree_base(self.saved_geometry.is_empty()))
+            .saturating_add(self.saved_geometry.len().saturating_mul(64));
 
+        total = total.saturating_add(btree_base(self.blobs.is_empty()));
         for blob in self.blobs.values() {
             total = total
                 .saturating_add(blob.sha256.len())
@@ -131,10 +138,12 @@ impl PreservedFigData {
                 .saturating_add(64);
         }
 
+        total = total.saturating_add(btree_base(self.resource_guids.is_empty()));
         for key in self.resource_guids.keys() {
             total = total.saturating_add(key.len()).saturating_add(48);
         }
 
+        total = total.saturating_add(btree_base(self.mode_order.is_empty()));
         for (k, modes) in &self.mode_order {
             total = total.saturating_add(k.len()).saturating_add(64);
             for mode in modes {
@@ -142,6 +151,7 @@ impl PreservedFigData {
             }
         }
 
+        total = total.saturating_add(btree_base(self.plugin_data.is_empty()));
         for records in self.plugin_data.values() {
             total = total.saturating_add(48);
             for rec in records {
@@ -153,8 +163,11 @@ impl PreservedFigData {
             }
         }
 
+        total = total.saturating_add(btree_base(self.shared_plugin_data.is_empty()));
         for namespaces in self.shared_plugin_data.values() {
-            total = total.saturating_add(64);
+            total = total
+                .saturating_add(btree_base(namespaces.is_empty()))
+                .saturating_add(64);
             for (ns, entries) in namespaces {
                 total = total
                     .saturating_add(ns.len())
@@ -163,6 +176,7 @@ impl PreservedFigData {
             }
         }
 
+        total = total.saturating_add(btree_base(self.raw_node_changes.is_empty()));
         for value in self.raw_node_changes.values() {
             total = total
                 .saturating_add(64)
@@ -172,9 +186,12 @@ impl PreservedFigData {
         total = total.saturating_add(estimate_string_map_bytes(&self.preserved_videos));
         total = total.saturating_add(estimate_string_map_bytes(&self.asset_wire_to_sha256));
 
+        total = total.saturating_add(btree_base(self.source_to_wire.is_empty()));
         for key in self.source_to_wire.keys() {
             total = total.saturating_add(key.as_str().len()).saturating_add(48);
         }
+
+        total = total.saturating_add(btree_base(self.baseline_node_digests.is_empty()));
 
         for (k, v) in &self.baseline_node_digests {
             total = total
@@ -192,17 +209,22 @@ impl PreservedFigData {
 }
 
 fn estimate_string_map_bytes(map: &BTreeMap<String, String>) -> usize {
-    let mut total: usize = 0;
+    const BTREE_FIRST_LEAF_BYTES: usize = 640;
+    if map.is_empty() {
+        return 0;
+    }
+    let mut total: usize = BTREE_FIRST_LEAF_BYTES;
     for (k, v) in map {
         total = total
             .saturating_add(k.len())
             .saturating_add(v.len())
-            .saturating_add(64);
+            .saturating_add(96);
     }
     total
 }
 
 fn estimate_json_value_bytes(value: &serde_json::Value) -> usize {
+    const BTREE_FIRST_LEAF_BYTES: usize = 640;
     match value {
         serde_json::Value::Null | serde_json::Value::Bool(_) => 16,
         serde_json::Value::Number(_) => 24,
@@ -215,7 +237,12 @@ fn estimate_json_value_bytes(value: &serde_json::Value) -> usize {
             total
         }
         serde_json::Value::Object(map) => {
-            let mut total = map.len().saturating_mul(64).saturating_add(32);
+            let base = if map.is_empty() {
+                32
+            } else {
+                BTREE_FIRST_LEAF_BYTES
+            };
+            let mut total = map.len().saturating_mul(96).saturating_add(base);
             for (k, v) in map {
                 total = total
                     .saturating_add(k.len())

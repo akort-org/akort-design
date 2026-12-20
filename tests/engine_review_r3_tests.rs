@@ -274,3 +274,79 @@ fn f173_default_fixed_cap_preflights_metadata_before_read() {
     assert!(buf.capacity() <= 1024);
     assert_eq!(spare_cap.read_calls(), 1);
 }
+
+#[test]
+fn f174_sidecar_preflight_and_retained_cover_btree_leaves_and_escaped_strings() {
+    let dir = TempDir::new().unwrap();
+    let fs = JailedFs::new(dir.path()).unwrap();
+    let sc_rel = single_file_sidecar_path("objs.akdesign");
+
+    // Array of 1-field JSON objects: each allocates a ~632B BTreeMap leaf in Rust 1.100.1.
+    let obj_elems = std::iter::repeat_n(r#"{"a":1}"#, 400)
+        .collect::<Vec<_>>()
+        .join(",");
+    let obj_json = format!(r#"{{"raw_node_changes":{{"0:1":[{obj_elems}]}}}}"#);
+    let obj_bytes = obj_json.as_bytes();
+    let parsed_objs: PreservedFigData = serde_json::from_slice(obj_bytes).unwrap();
+    let retained_objs = parsed_objs.estimated_heap_bytes();
+    let preflight_objs = estimate_sidecar_json_parse_peak_bytes(obj_bytes);
+    assert!(
+        retained_objs >= 400 * 632,
+        "retained estimate ({retained_objs}) must cover 400 BTreeMap first leaves"
+    );
+    assert!(
+        preflight_objs >= retained_objs as u64,
+        "preflight ({preflight_objs}) must bound retained estimate ({retained_objs})"
+    );
+
+    // Budget sized below the 400-object BTreeMap leaf footprint rejects in preflight.
+    let tight = Rmb::new(260 << 10);
+    wf(dir.path(), &sc_rel, obj_bytes);
+    let err = load_preservation_sidecar_with_budget(&fs, &sc_rel, Some(&tight)).unwrap_err();
+    assert!(matches!(
+        err,
+        DE::LimitExceeded {
+            limit: "MAX_PEAK_REQUEST_BYTES",
+            ..
+        }
+    ));
+    assert_eq!(tight.current_bytes(), 0);
+
+    // Escaped string charges 4x bytes (scratch Vec + owned String coexistence) vs 2x for plain.
+    let plain_json = format!(r#"{{"raw_node_changes":{{"0:1":"{}"}}}}"#, "x".repeat(4096));
+    let escaped_json = format!(
+        r#"{{"raw_node_changes":{{"0:1":"{}"}}}}"#,
+        r#"\n"#.repeat(2048)
+    );
+    let preflight_plain = estimate_sidecar_json_parse_peak_bytes(plain_json.as_bytes());
+    let preflight_escaped = estimate_sidecar_json_parse_peak_bytes(escaped_json.as_bytes());
+    assert!(
+        preflight_escaped >= preflight_plain + 4096,
+        "escaped string preflight ({preflight_escaped}) must reserve scratch+owned headroom above plain ({preflight_plain})"
+    );
+}
+
+#[test]
+fn f175_compiler_version_r3_invalidates_r2_cache() {
+    use akort_design::lang::AkDesignParser;
+    use akort_design::linker::{
+        build_cache_key_for_project, link_project, load_project_graph_with_budget,
+    };
+
+    assert!(COMPILER_VERSION.ends_with("-r3"));
+    let d = TempDir::new().unwrap();
+    let src = br##"design "K" version=1 { page "P" id="p" { frame "F" id="f" w=32 h=32 fill=#123456 {} } }"##;
+    wf(d.path(), "a.akdesign", src);
+    let fs = JailedFs::new(d.path()).unwrap();
+    let p = AkDesignParser::new();
+    let g = load_project_graph_with_budget(&fs, &p, "a.akdesign", ParseMode::LosslessImport, None)
+        .unwrap();
+    let linked = link_project(g).unwrap();
+    let r3_key = compute_project_cache_key(&linked, None, None, None).unwrap();
+    let r2_ver = concat!("akort-design-", env!("CARGO_PKG_VERSION"), "-r2");
+    let r2_key =
+        build_cache_key_for_project(&linked, r2_ver, SCHEMA_VERSION, None, None, None).unwrap();
+    assert_ne!(r3_key, r2_key);
+    wf(d.path(), &cache_rel_path(&r2_key), b"stale-r2-artifact");
+    assert!(lookup_cached_fig(&fs, &r3_key).unwrap().is_none());
+}

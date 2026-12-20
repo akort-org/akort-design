@@ -403,12 +403,24 @@ fn e2e_mcp_stdio_full_lifecycle_errors_and_screenshot_wire_cap() {
         b"design \"Small\" version=1 {\n  artboard \"Small\" id=\"small\" w=64 h=64 fill=#2563eb {\n    rect \"Badge\" id=\"small.badge\" w=32 h=32 fill=#f8fafc\n  }\n}\n",
     );
 
-    // 1088x1088 incompressible RGB guarantees >3.39 MiB PNG (>4.52 MiB base64 > 4 MiB wire cap).
-    let noise_png = make_high_entropy_png(1088, 1088);
+    // 960x960 incompressible RGBA guarantees ~3.52 MiB PNG (<4 MiB raw, ~4.69 MiB base64 > 4 MiB wire cap).
+    let noise_png = make_high_entropy_png(960, 960);
+    assert!(
+        noise_png.len() > 3 * 1024 * 1024 && noise_png.len() < MAX_MCP_RESPONSE_BYTES,
+        "expected raw PNG in (3 MiB, 4 MiB), got {} bytes",
+        noise_png.len()
+    );
+    let noise_b64_len = base64::engine::general_purpose::STANDARD
+        .encode(&noise_png)
+        .len();
+    assert!(
+        noise_b64_len > MAX_MCP_RESPONSE_BYTES,
+        "expected base64 wire payload > 4 MiB, got {noise_b64_len} bytes"
+    );
     let noise_rel = format!("assets/{}.png", sha256_hex(&noise_png));
     write_file(dir.path(), &noise_rel, &noise_png);
     let huge_src = format!(
-        "design \"Huge\" version=1 {{\n  artboard \"Huge\" id=\"huge\" w=1088 h=1088 fill=#111827 {{\n    image \"{noise_rel}\" id=\"huge.noise\" w=1088 h=1088\n  }}\n}}\n"
+        "design \"Huge\" version=1 {{\n  artboard \"Huge\" id=\"huge\" w=960 h=960 fill=#111827 {{\n    image \"{noise_rel}\" id=\"huge.noise\" w=960 h=960\n  }}\n}}\n"
     );
     write_file(dir.path(), "huge.akdesign", huge_src.as_bytes());
     assert!(!dir.path().join(".akort").exists());
@@ -521,7 +533,16 @@ fn e2e_mcp_stdio_full_lifecycle_errors_and_screenshot_wire_cap() {
     let huge_text = huge_shot["result"]["content"][0]["text"]
         .as_str()
         .expect("text");
-    assert!(huge_text.contains("scale") && huge_text.contains("maxEdge"));
+    let cap_str = MAX_MCP_RESPONSE_BYTES.to_string();
+    assert!(
+        huge_text.contains(&cap_str)
+            && (huge_text.contains("response too large")
+                || huge_text.contains("Serialized response")
+                || huge_text.contains("MAX_MCP_RESPONSE_BYTES"))
+            && huge_text.contains("scale")
+            && huge_text.contains("maxEdge"),
+        "unexpected wire-cap diagnostic: {huge_text}"
+    );
 
     client.finish_ok();
     assert!(!dir.path().join(".akort").exists());
@@ -741,7 +762,46 @@ fn e2e_real_git_merge_driver_akdesign_and_fig_clean_and_conflict() {
     assert_clean_merged("akdesign", &ak_doc);
     assert_clean_merged("fig", &fig_doc);
 
-    // Conflicting 3-way merge: both branches diverge on home.left fill and title text.
+    let diff_ak = run_git_ok(
+        repo,
+        &[
+            "diff",
+            &format!("{base}..ours-clean"),
+            "--",
+            "design.akdesign",
+        ],
+    )
+    .stdout;
+    let diff_fig = run_git_ok(
+        repo,
+        &["diff", &format!("{base}..ours-clean"), "--", "design.fig"],
+    )
+    .stdout;
+    let show_fig = run_git_ok(repo, &["show", "--textconv", &base, "--", "design.fig"]).stdout;
+    for (lbl, txt) in [
+        ("git diff akdesign", &diff_ak),
+        ("git diff fig", &diff_fig),
+        ("git show base fig", &show_fig),
+    ] {
+        assert!(
+            !txt.contains("Binary files"),
+            "{lbl} fell back to binary: {txt}"
+        );
+    }
+    assert!(
+        diff_ak.contains("Ours Left") && diff_ak.contains("Base Left"),
+        "ak textconv missing semantic summary: {diff_ak}"
+    );
+    assert!(
+        diff_fig.contains("Ours Left") && diff_fig.contains("Base Left"),
+        "fig textconv missing semantic summary: {diff_fig}"
+    );
+    assert!(
+        show_fig.contains("Base Left"),
+        "show textconv missing Base Left: {show_fig}"
+    );
+
+    // Conflicting 3-way merge: both diverge on home.left; theirs also edits home.right cleanly.
     run_git_ok(repo, &["checkout", "-b", "ours-conflict", &base]);
     write_pair(&make_src(
         200,
@@ -757,16 +817,18 @@ fn e2e_real_git_merge_driver_akdesign_and_fig_clean_and_conflict() {
         200,
         "#f59e0b",
         "Conflict Theirs",
-        200,
+        360,
         "#334155",
-        "Base Right",
+        "Theirs Right Preserved",
     ));
     run_git_ok(repo, &["commit", "-am", "theirs-conflict"]);
     run_git_ok(repo, &["checkout", "ours-conflict"]);
+    let conflict_out = run_git(repo, &["merge", "--no-edit", "theirs-conflict"]);
+    assert!(!conflict_out.status.success(), "expected merge conflict");
+    let conflict_diag = format!("{}{}", conflict_out.stdout, conflict_out.stderr);
     assert!(
-        !run_git(repo, &["merge", "--no-edit", "theirs-conflict"])
-            .status
-            .success()
+        conflict_diag.contains("CONFLICT") && conflict_diag.contains("home.left"),
+        "missing semantic conflict diagnostic: {conflict_diag}"
     );
 
     let porcelain = run_git_ok(repo, &["status", "--porcelain"]).stdout;
@@ -774,6 +836,23 @@ fn e2e_real_git_merge_driver_akdesign_and_fig_clean_and_conflict() {
     assert!(porcelain.lines().any(|l| l == "UU design.fig"));
     let conflicted = fs::read_to_string(repo.join("design.akdesign")).expect("conflict ak");
     assert!(conflicted.contains("<<<<<<<") && conflicted.contains(">>>>>>>"));
+    let conflict_fig_bytes = fs::read(repo.join("design.fig")).expect("conflict fig");
+    let (conflict_fig_doc, _) =
+        import_fig_with_budget(&conflict_fig_bytes, &RequestMemoryBudget::default())
+            .expect("import conflicted fig");
+    let preserved_right = find_node(&conflict_fig_doc, "home.right");
+    assert!(
+        (preserved_right.width - 360.0).abs() < 0.01,
+        "expected preserved home.right width 360, got {}",
+        preserved_right.width
+    );
+    assert_eq!(
+        find_node(&conflict_fig_doc, "home.right.title")
+            .text
+            .as_ref()
+            .map(|t| t.content.as_str()),
+        Some("Theirs Right Preserved")
+    );
 }
 
 #[test]

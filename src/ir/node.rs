@@ -91,6 +91,10 @@ pub struct Constraints {
 pub struct VectorData {
     pub winding_rule: Option<String>,
     pub path_commands: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub path_winding_rules: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stroke_path_commands: Vec<String>,
     pub network_blob_index: Option<u32>,
     pub fill_geometry_blobs: Vec<u32>,
     pub stroke_geometry_blobs: Vec<u32>,

@@ -32,14 +32,32 @@ pub struct BaselineDigests {
 }
 
 pub fn compute_baseline_digests(doc: &AkDesignDocument) -> BaselineDigests {
+    compute_baseline_digests_inner(doc, true)
+}
+
+pub fn compute_legacy_baseline_digests(doc: &AkDesignDocument) -> BaselineDigests {
+    compute_baseline_digests_inner(doc, false)
+}
+
+fn compute_baseline_digests_inner(
+    doc: &AkDesignDocument,
+    canonicalize_refs: bool,
+) -> BaselineDigests {
     let mut nodes = BTreeMap::new();
     for (node_id, node) in &doc.nodes {
         let mut canonical = node.clone();
-        canonicalize_node_token_refs(&mut canonical, &doc.collections);
+        if canonicalize_refs {
+            canonicalize_node_token_refs(&mut canonical, &doc.collections);
+        }
         canonical.normalize();
         canonical.order_key = String::new();
         canonical.wire_guid = None;
         canonical.source_id = None;
+        if let Some(vec_data) = &mut canonical.vector {
+            // Derived during .fig import (not emitted to .akdesign); clear to avoid spurious invalidation.
+            vec_data.path_winding_rules.clear();
+            vec_data.stroke_path_commands.clear();
+        }
         if canonical
             .parent
             .as_ref()
@@ -87,16 +105,18 @@ pub fn compute_baseline_digests(doc: &AkDesignDocument) -> BaselineDigests {
     let mut styles = BTreeMap::new();
     for (style_name, style) in &doc.styles {
         let mut canonical_style = style.clone();
-        if canonical_style.kind == crate::ir::SharedStyleKind::Text {
-            canonical_style.paints.clear();
-        }
-        for paint in &mut canonical_style.paints {
-            canonicalize_paint_token_refs(paint, &doc.collections);
-        }
-        if let Some(ts) = &mut canonical_style.text_style
-            && let Some(tok) = &mut ts.color_token
-        {
-            canonicalize_token_ref_str(tok, &doc.collections);
+        if canonicalize_refs {
+            if canonical_style.kind == crate::ir::SharedStyleKind::Text {
+                canonical_style.paints.clear();
+            }
+            for paint in &mut canonical_style.paints {
+                canonicalize_paint_token_refs(paint, &doc.collections);
+            }
+            if let Some(ts) = &mut canonical_style.text_style
+                && let Some(tok) = &mut ts.color_token
+            {
+                canonicalize_token_ref_str(tok, &doc.collections);
+            }
         }
         canonical_style.normalize();
         styles.insert(style_name.clone(), sha256_canonical_json(&canonical_style));

@@ -842,6 +842,7 @@ fn build_comprehensive_document() -> (AkDesignDocument, AssetStore) {
                 network_blob_index: None,
                 fill_geometry_blobs: Vec::new(),
                 stroke_geometry_blobs: Vec::new(),
+                ..VectorData::default()
             }),
             ..Default::default()
         },

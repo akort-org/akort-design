@@ -619,44 +619,108 @@ pub fn decode_commands_blob(blob: &[u8]) -> Option<String> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedVectorNetwork {
+    pub fill_regions: Vec<(String, String)>,
+    pub stroke_paths: Vec<String>,
+}
+
 pub fn decode_vector_network_blob(
     blob: &[u8],
     scale_x: f32,
     scale_y: f32,
 ) -> Option<(Option<String>, Vec<String>)> {
+    let budget = RequestMemoryBudget::default();
+    let decoded = decode_vector_network_blob_with_budget(blob, scale_x, scale_y, &budget)
+        .ok()
+        .flatten()?;
+    if !decoded.fill_regions.is_empty() {
+        let winding_rule = decoded.fill_regions.first().map(|(w, _)| w.clone());
+        let paths = decoded.fill_regions.into_iter().map(|(_, p)| p).collect();
+        Some((winding_rule, paths))
+    } else if !decoded.stroke_paths.is_empty() {
+        Some((None, decoded.stroke_paths))
+    } else {
+        None
+    }
+}
+
+pub fn decode_vector_network_blob_with_budget(
+    blob: &[u8],
+    scale_x: f32,
+    scale_y: f32,
+    budget: &RequestMemoryBudget,
+) -> DesignResult<Option<DecodedVectorNetwork>> {
+    let mut retained_res = budget.try_reserve(0)?;
+    decode_vector_network_blob_into_reservation(blob, scale_x, scale_y, budget, &mut retained_res)
+}
+
+fn decode_vector_network_blob_into_reservation(
+    blob: &[u8],
+    scale_x: f32,
+    scale_y: f32,
+    budget: &RequestMemoryBudget,
+    retained_res: &mut MemoryReservation,
+) -> DesignResult<Option<DecodedVectorNetwork>> {
+    let initial_retained = retained_res.bytes();
+    let result = decode_vector_network_blob_inner(blob, scale_x, scale_y, budget, retained_res);
+    if !matches!(result, Ok(Some(_))) {
+        let _ = retained_res.resize(initial_retained);
+    }
+    result
+}
+
+fn decode_vector_network_blob_inner(
+    blob: &[u8],
+    scale_x: f32,
+    scale_y: f32,
+    budget: &RequestMemoryBudget,
+    retained_res: &mut MemoryReservation,
+) -> DesignResult<Option<DecodedVectorNetwork>> {
+    let limit_overflow = || DesignError::LimitExceeded {
+        limit: "MAX_PEAK_REQUEST_BYTES",
+        actual: u64::MAX,
+        max: budget.limit_bytes() as u64,
+    };
     let mut pos = 0_usize;
     let read_u32 = |buf: &[u8], off: &mut usize| -> Option<u32> {
-        let s = buf.get(*off..(*off + 4))?;
-        *off += 4;
+        let end = off.checked_add(4)?;
+        let s = buf.get(*off..end)?;
+        *off = end;
         Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
     };
     let read_f32 = |buf: &[u8], off: &mut usize| -> Option<f32> {
-        let s = buf.get(*off..(*off + 4))?;
-        *off += 4;
+        let end = off.checked_add(4)?;
+        let s = buf.get(*off..end)?;
+        *off = end;
         let v = f32::from_le_bytes([s[0], s[1], s[2], s[3]]);
         v.is_finite().then_some(v)
     };
 
-    let num_vertices = read_u32(blob, &mut pos)? as usize;
-    let num_segments = read_u32(blob, &mut pos)? as usize;
-    let num_regions = read_u32(blob, &mut pos)? as usize;
+    let Some(num_vertices) = read_u32(blob, &mut pos).map(|v| v as usize) else {
+        return Ok(None);
+    };
+    let Some(num_segments) = read_u32(blob, &mut pos).map(|v| v as usize) else {
+        return Ok(None);
+    };
+    let Some(num_regions) = read_u32(blob, &mut pos).map(|v| v as usize) else {
+        return Ok(None);
+    };
     if num_vertices == 0 || num_segments == 0 {
-        return None;
+        return Ok(None);
     }
-    let min_bytes = num_vertices
-        .checked_mul(12)?
-        .checked_add(num_segments.checked_mul(28)?)?
-        .checked_add(num_regions.checked_mul(8)?)?;
-    if pos.checked_add(min_bytes)? > blob.len() {
-        return None;
-    }
-
-    let mut vertices = Vec::with_capacity(num_vertices);
-    for _ in 0..num_vertices {
-        let _style_idx = read_u32(blob, &mut pos)?;
-        let x = read_f32(blob, &mut pos)? * scale_x;
-        let y = read_f32(blob, &mut pos)? * scale_y;
-        vertices.push((x, y));
+    let Some(min_bytes) = num_vertices
+        .checked_mul(12)
+        .and_then(|v| num_segments.checked_mul(28).and_then(|s| v.checked_add(s)))
+        .and_then(|vs| num_regions.checked_mul(8).and_then(|r| vs.checked_add(r)))
+    else {
+        return Ok(None);
+    };
+    if pos
+        .checked_add(min_bytes)
+        .is_none_or(|end| end > blob.len())
+    {
+        return Ok(None);
     }
 
     #[derive(Clone, Copy)]
@@ -666,17 +730,58 @@ pub fn decode_vector_network_blob(
         end: usize,
         te: (f32, f32),
     }
+
+    let verts_bytes = num_vertices
+        .checked_mul(std::mem::size_of::<(f32, f32)>())
+        .ok_or_else(limit_overflow)?;
+    let segs_bytes = num_segments
+        .checked_mul(std::mem::size_of::<NetSeg>())
+        .ok_or_else(limit_overflow)?;
+    let tables_bytes = verts_bytes
+        .checked_add(segs_bytes)
+        .and_then(|n| n.checked_add(num_segments))
+        .ok_or_else(limit_overflow)?;
+    let tables_res = budget.try_reserve(tables_bytes)?;
+
+    let mut vertices = Vec::with_capacity(num_vertices);
+    for _ in 0..num_vertices {
+        let Some(_style_idx) = read_u32(blob, &mut pos) else {
+            return Ok(None);
+        };
+        let Some(x) = read_f32(blob, &mut pos).map(|v| v * scale_x) else {
+            return Ok(None);
+        };
+        let Some(y) = read_f32(blob, &mut pos).map(|v| v * scale_y) else {
+            return Ok(None);
+        };
+        vertices.push((x, y));
+    }
+
     let mut segments = Vec::with_capacity(num_segments);
     for _ in 0..num_segments {
-        let _style_idx = read_u32(blob, &mut pos)?;
-        let start = read_u32(blob, &mut pos)? as usize;
-        let ts_x = read_f32(blob, &mut pos)? * scale_x;
-        let ts_y = read_f32(blob, &mut pos)? * scale_y;
-        let end = read_u32(blob, &mut pos)? as usize;
-        let te_x = read_f32(blob, &mut pos)? * scale_x;
-        let te_y = read_f32(blob, &mut pos)? * scale_y;
+        let Some(_style_idx) = read_u32(blob, &mut pos) else {
+            return Ok(None);
+        };
+        let Some(start) = read_u32(blob, &mut pos).map(|v| v as usize) else {
+            return Ok(None);
+        };
+        let Some(ts_x) = read_f32(blob, &mut pos).map(|v| v * scale_x) else {
+            return Ok(None);
+        };
+        let Some(ts_y) = read_f32(blob, &mut pos).map(|v| v * scale_y) else {
+            return Ok(None);
+        };
+        let Some(end) = read_u32(blob, &mut pos).map(|v| v as usize) else {
+            return Ok(None);
+        };
+        let Some(te_x) = read_f32(blob, &mut pos).map(|v| v * scale_x) else {
+            return Ok(None);
+        };
+        let Some(te_y) = read_f32(blob, &mut pos).map(|v| v * scale_y) else {
+            return Ok(None);
+        };
         if start >= vertices.len() || end >= vertices.len() {
-            return None;
+            return Ok(None);
         }
         segments.push(NetSeg {
             start,
@@ -707,31 +812,54 @@ pub fn decode_vector_network_blob(
         }
     };
 
-    let mut winding_rule: Option<String> = None;
-    let mut paths = Vec::new();
+    const PER_CMD_SCRATCH_BYTES: usize = 96;
+    let mut used_in_region = vec![false; segments.len()];
+    let mut fill_regions = Vec::new();
     for _ in 0..num_regions {
-        let wr = read_u32(blob, &mut pos)?;
-        let num_loops = read_u32(blob, &mut pos)? as usize;
-        if winding_rule.is_none() {
-            winding_rule = Some(if wr == 0 { "ODD" } else { "NONZERO" }.to_owned());
-        }
+        let Some(wr) = read_u32(blob, &mut pos) else {
+            return Ok(None);
+        };
+        let Some(num_loops) = read_u32(blob, &mut pos).map(|v| v as usize) else {
+            return Ok(None);
+        };
+        let wr_str = if wr == 0 { "ODD" } else { "NONZERO" }.to_owned();
+        let mut region_scratch_res = budget.try_reserve(0)?;
         let mut parts = Vec::new();
         for _ in 0..num_loops {
-            let nseg = read_u32(blob, &mut pos)? as usize;
-            if pos.checked_add(nseg.checked_mul(4)?)? > blob.len() {
-                return None;
+            let Some(nseg) = read_u32(blob, &mut pos).map(|v| v as usize) else {
+                return Ok(None);
+            };
+            if nseg
+                .checked_mul(4)
+                .and_then(|b| pos.checked_add(b))
+                .is_none_or(|end| end > blob.len())
+            {
+                return Ok(None);
             }
+            let loop_segs_bytes = nseg
+                .checked_mul(std::mem::size_of::<usize>())
+                .ok_or_else(limit_overflow)?;
+            let loop_segs_res = budget.try_reserve(loop_segs_bytes)?;
             let mut loop_segs = Vec::with_capacity(nseg);
             for _ in 0..nseg {
-                let sidx = read_u32(blob, &mut pos)? as usize;
+                let Some(sidx) = read_u32(blob, &mut pos).map(|v| v as usize) else {
+                    return Ok(None);
+                };
                 if sidx >= segments.len() {
-                    return None;
+                    return Ok(None);
                 }
                 loop_segs.push(sidx);
             }
             if loop_segs.is_empty() {
+                drop(loop_segs);
+                drop(loop_segs_res);
                 continue;
             }
+            let parts_est = nseg
+                .checked_add(2)
+                .and_then(|n| n.checked_mul(PER_CMD_SCRATCH_BYTES))
+                .ok_or_else(limit_overflow)?;
+            reserve_additional(budget, &mut region_scratch_res, parts_est)?;
             let first = segments[loop_segs[0]];
             let first_rev = if loop_segs.len() >= 2 {
                 let next = segments[loop_segs[1]];
@@ -744,19 +872,42 @@ pub fn decode_vector_network_blob(
             parts.push(format!("M {sx} {sy}"));
             let mut cur_v = start_v;
             for sidx in loop_segs {
+                used_in_region[sidx] = true;
                 let seg = segments[sidx];
                 let rev = seg.start != cur_v && seg.end == cur_v;
                 emit_seg(&mut parts, seg, rev);
                 cur_v = if rev { seg.start } else { seg.end };
             }
             parts.push("Z".to_owned());
+            drop(loop_segs_res);
         }
         if !parts.is_empty() {
-            paths.push(parts.join(" "));
+            let joined_len = parts
+                .iter()
+                .map(String::len)
+                .try_fold(0usize, usize::checked_add)
+                .and_then(|n| n.checked_add(parts.len().saturating_sub(1)))
+                .ok_or_else(limit_overflow)?;
+            let retained_add = joined_len
+                .checked_add(wr_str.len())
+                .and_then(|n| n.checked_add(std::mem::size_of::<(String, String)>()))
+                .ok_or_else(limit_overflow)?;
+            reserve_additional(budget, retained_res, retained_add)?;
+            let path_str = parts.join(" ");
+            fill_regions.push((wr_str, path_str));
         }
+        drop(parts);
+        drop(region_scratch_res);
     }
 
-    if paths.is_empty() {
+    let mut stroke_paths = Vec::new();
+    if fill_regions.is_empty() || used_in_region.iter().any(|&u| !u) {
+        let stroke_scratch_est = segments
+            .len()
+            .checked_mul(2)
+            .and_then(|n| n.checked_mul(PER_CMD_SCRATCH_BYTES))
+            .ok_or_else(limit_overflow)?;
+        let stroke_scratch_res = budget.try_reserve(stroke_scratch_est)?;
         let mut parts = Vec::new();
         let mut cur_v: Option<usize> = None;
         for &seg in &segments {
@@ -768,14 +919,33 @@ pub fn decode_vector_network_blob(
             cur_v = Some(seg.end);
         }
         if !parts.is_empty() {
-            paths.push(parts.join(" "));
+            let joined_len = parts
+                .iter()
+                .map(String::len)
+                .try_fold(0usize, usize::checked_add)
+                .and_then(|n| n.checked_add(parts.len().saturating_sub(1)))
+                .ok_or_else(limit_overflow)?;
+            let retained_add = joined_len
+                .checked_add(std::mem::size_of::<String>())
+                .ok_or_else(limit_overflow)?;
+            reserve_additional(budget, retained_res, retained_add)?;
+            stroke_paths.push(parts.join(" "));
         }
+        drop(parts);
+        drop(stroke_scratch_res);
     }
+    drop(used_in_region);
+    drop(segments);
+    drop(vertices);
+    drop(tables_res);
 
-    if paths.is_empty() {
-        None
+    if fill_regions.is_empty() && stroke_paths.is_empty() {
+        Ok(None)
     } else {
-        Some((winding_rule, paths))
+        Ok(Some(DecodedVectorNetwork {
+            fill_regions,
+            stroke_paths,
+        }))
     }
 }
 
@@ -2880,7 +3050,9 @@ fn project_node_record_from_nc(
     children: Vec<NodeId>,
     ctx: &NodeProjectionCtx<'_>,
     blobs: BlobBytesLookup<'_>,
-) -> NodeRecord {
+    budget: &RequestMemoryBudget,
+    retained_vector_res: &mut MemoryReservation,
+) -> DesignResult<NodeRecord> {
     let plugins = plugin_data_from_nc(nc);
     let source_id =
         read_akort_plugin(&plugins, AKORT_SEMANTIC_ID_KEY).and_then(|s| SourceId::new(s).ok());
@@ -3297,42 +3469,35 @@ fn project_node_record_from_nc(
             .and_then(KiwiValue::as_u32);
         let mut winding_rule = None;
         let mut path_commands = Vec::new();
+        let mut path_winding_rules = Vec::new();
+        let mut stroke_path_commands = Vec::new();
         let mut fill_geometry_blobs = Vec::new();
         if let Some(fg) = nc.field("fillGeometry").and_then(KiwiValue::as_array) {
+            let mut fg_rules: Vec<String> = Vec::new();
             for p in fg {
+                let entry_rule = p
+                    .field("windingRule")
+                    .and_then(KiwiValue::as_str)
+                    .map(str::to_owned);
                 if winding_rule.is_none() {
-                    winding_rule = p
-                        .field("windingRule")
-                        .and_then(KiwiValue::as_str)
-                        .map(str::to_owned);
+                    winding_rule = entry_rule.clone();
                 }
                 if let Some(bidx) = p.field("commandsBlob").and_then(KiwiValue::as_u32) {
                     fill_geometry_blobs.push(bidx);
                     if let Some(blob) = blobs.get(bidx as usize)
                         && let Some(cmd) = decode_commands_blob(blob)
                     {
+                        fg_rules.push(
+                            entry_rule
+                                .or_else(|| winding_rule.clone())
+                                .unwrap_or_else(|| "NONZERO".to_owned()),
+                        );
                         path_commands.push(cmd);
                     }
                 }
             }
-        }
-        if path_commands.is_empty()
-            && let Some(net_idx) = network_blob_index
-            && let Some(blob) = blobs.get(net_idx as usize)
-        {
-            let (scale_x, scale_y) = nc
-                .field("vectorData")
-                .and_then(|vd| vd.field("normalizedSize"))
-                .and_then(vector_from_kiwi)
-                .filter(|(nx, ny)| *nx > 0.0 && *ny > 0.0 && width > 0.0 && height > 0.0)
-                .map_or((1.0, 1.0), |(nx, ny)| (width / nx, height / ny));
-            if let Some((net_winding, net_paths)) =
-                decode_vector_network_blob(blob, scale_x, scale_y)
-            {
-                if winding_rule.is_none() {
-                    winding_rule = net_winding;
-                }
-                path_commands = net_paths;
+            if fg_rules.len() > 1 && fg_rules.iter().any(|r| r != &fg_rules[0]) {
+                path_winding_rules = fg_rules;
             }
         }
         let stroke_geometry_blobs: Vec<u32> = nc
@@ -3344,9 +3509,50 @@ fn project_node_record_from_nc(
                     .collect()
             })
             .unwrap_or_default();
+        if path_commands.is_empty()
+            && let Some(net_idx) = network_blob_index
+            && let Some(blob) = blobs.get(net_idx as usize)
+        {
+            let (scale_x, scale_y) = nc
+                .field("vectorData")
+                .and_then(|vd| vd.field("normalizedSize"))
+                .and_then(vector_from_kiwi)
+                .filter(|(nx, ny)| *nx > 0.0 && *ny > 0.0 && width > 0.0 && height > 0.0)
+                .map_or((1.0, 1.0), |(nx, ny)| (width / nx, height / ny));
+            if let Some(net) = decode_vector_network_blob_into_reservation(
+                blob,
+                scale_x,
+                scale_y,
+                budget,
+                retained_vector_res,
+            )? {
+                if !net.fill_regions.is_empty() {
+                    if winding_rule.is_none() {
+                        winding_rule = Some(net.fill_regions[0].0.clone());
+                    }
+                    if net.fill_regions.len() > 1
+                        && net
+                            .fill_regions
+                            .iter()
+                            .any(|(w, _)| w != &net.fill_regions[0].0)
+                    {
+                        path_winding_rules =
+                            net.fill_regions.iter().map(|(w, _)| w.clone()).collect();
+                    }
+                    path_commands = net.fill_regions.into_iter().map(|(_, p)| p).collect();
+                    if stroke_geometry_blobs.is_empty() && !net.stroke_paths.is_empty() {
+                        stroke_path_commands = net.stroke_paths;
+                    }
+                } else {
+                    path_commands = net.stroke_paths;
+                }
+            }
+        }
         Some(VectorData {
             winding_rule,
             path_commands,
+            path_winding_rules,
+            stroke_path_commands,
             network_blob_index,
             fill_geometry_blobs,
             stroke_geometry_blobs,
@@ -3612,7 +3818,7 @@ fn project_node_record_from_nc(
         });
     let slot_name = read_akort_plugin(&plugins, AKORT_SLOT_NAME_KEY).map(str::to_owned);
 
-    NodeRecord {
+    Ok(NodeRecord {
         id: node_id,
         source_id,
         wire_guid: Some(guid),
@@ -3692,7 +3898,7 @@ fn project_node_record_from_nc(
         variable_bindings,
         pinned_modes,
         style_refs,
-    }
+    })
 }
 
 pub fn import_fig(fig_bytes: &[u8]) -> DesignResult<(AkDesignDocument, AssetStore)> {
@@ -4397,7 +4603,9 @@ pub fn import_fig_with_budget(
             children,
             &proj_ctx,
             blob_lookup,
-        );
+            budget,
+            &mut preserved_reservation,
+        )?;
         if let Some(resolved_sid) = guid_to_source_id.get(&guid) {
             record.source_id = resolved_sid.clone();
         }
@@ -5846,6 +6054,7 @@ struct ExportStackItem {
     parent_node_id: Option<NodeId>,
     parent_occ: Option<OccurrenceId>,
     parent_world_origin: (f32, f32),
+    parent_resized: (bool, bool),
     sibling_idx: usize,
     keep_raw_positions: bool,
 }
@@ -6302,6 +6511,7 @@ pub fn compile_fig_with_budget(
                     parent_node_id: None,
                     parent_occ: None,
                     parent_world_origin: (0.0, 0.0),
+                    parent_resized: (false, false),
                     sibling_idx: idx,
                     keep_raw_positions: keep_root_positions,
                 });
@@ -6339,13 +6549,96 @@ pub fn compile_fig_with_budget(
                             LayoutMode::None => None,
                         });
 
+                let (parent_x, parent_y) = item.parent_world_origin;
                 let raw_nc_opt = raw_node_change_for(schema, preserved, guid);
-                let matches_raw = if !is_invalidated && let Some(raw_nc) = raw_nc_opt.as_ref() {
+                let raw_size_opt = raw_nc_opt
+                    .as_ref()
+                    .and_then(|raw| raw.field("size").and_then(vector_from_kiwi))
+                    .or_else(|| {
+                        preserved
+                            .and_then(|p| p.saved_geometry.get(&guid))
+                            .map(|sg| (sg.size_x, sg.size_y))
+                    });
+                let raw_tf_opt = raw_nc_opt
+                    .as_ref()
+                    .and_then(|raw| raw.field("transform").and_then(matrix_from_kiwi))
+                    .or_else(|| {
+                        preserved
+                            .and_then(|p| p.saved_geometry.get(&guid))
+                            .map(|sg| sg.transform)
+                    });
+                let text_raw_shaping_matches = node.text.is_some()
+                    && parent_stack_mode.is_none()
+                    && raw_nc_opt.as_ref().is_some_and(|raw| {
+                        text_shaping_matches_raw_nc(node, raw, &var_guid_to_token, wire_to_sha256)
+                    });
+                let compiled_layout_matches_raw = match (compiled_geom, raw_size_opt, raw_tf_opt) {
+                    (Some(cg), Some((raw_w, raw_h)), Some(raw_tf)) => {
+                        let (auto_w_unconstrained, auto_h_unconstrained) = if let Some(text) =
+                            &node.text
+                            && !node.is_artboard
+                            && text_raw_shaping_matches
+                        {
+                            (
+                                (text.auto_resize == TextAutoResize::WidthAndHeight
+                                    || node.layout_sizing_h == SizingMode::Hug)
+                                    && !(item.parent_resized.0
+                                        && matches!(
+                                            node.constraints.horizontal,
+                                            ConstraintAxis::Stretch | ConstraintAxis::Scale
+                                        )),
+                                (matches!(
+                                    text.auto_resize,
+                                    TextAutoResize::WidthAndHeight | TextAutoResize::Height
+                                ) || node.layout_sizing_v == SizingMode::Hug)
+                                    && !(item.parent_resized.1
+                                        && matches!(
+                                            node.constraints.vertical,
+                                            ConstraintAxis::Stretch | ConstraintAxis::Scale
+                                        )),
+                            )
+                        } else {
+                            (false, false)
+                        };
+                        let width_matches =
+                            auto_w_unconstrained || (cg.layout.width - raw_w).abs() <= 1e-3;
+                        let height_matches =
+                            auto_h_unconstrained || (cg.layout.height - raw_h).abs() <= 1e-3;
+                        let rel_x = cg.layout.x - parent_x;
+                        let rel_y = cg.layout.y - parent_y;
+                        let check_w = if auto_w_unconstrained {
+                            raw_w
+                        } else {
+                            cg.layout.width
+                        };
+                        let check_h = if auto_h_unconstrained {
+                            raw_h
+                        } else {
+                            cg.layout.height
+                        };
+                        let compiled_tf =
+                            compose_export_transform(node, rel_x, rel_y, check_w, check_h);
+                        let tf_matches = (compiled_tf.m00 - raw_tf.m00).abs() <= 1e-3
+                            && (compiled_tf.m01 - raw_tf.m01).abs() <= 1e-3
+                            && (compiled_tf.m02 - raw_tf.m02).abs() <= 1e-3
+                            && (compiled_tf.m10 - raw_tf.m10).abs() <= 1e-3
+                            && (compiled_tf.m11 - raw_tf.m11).abs() <= 1e-3
+                            && (compiled_tf.m12 - raw_tf.m12).abs() <= 1e-3;
+                        width_matches && height_matches && tf_matches
+                    }
+                    (Some(_), None, _) | (Some(_), _, None) if raw_nc_opt.is_some() => false,
+                    _ => true,
+                };
+                let matches_raw = if !is_invalidated
+                    && compiled_layout_matches_raw
+                    && let Some(raw_nc) = raw_nc_opt.as_ref()
+                {
                     let raw_parent_guid = raw_nc
                         .field("parentIndex")
                         .and_then(|pi| pi.field("guid"))
                         .and_then(guid_from_kiwi)
                         .or(Some(parent_guid));
+                    let mut raw_match_vec_res = budget.try_reserve(0)?;
                     let mut projected = project_node_record_from_nc(
                         raw_nc,
                         guid,
@@ -6358,7 +6651,9 @@ pub fn compile_fig_with_budget(
                         Vec::new(),
                         &proj_ctx,
                         BlobBytesLookup::Owned(&blobs.blobs),
-                    );
+                        budget,
+                        &mut raw_match_vec_res,
+                    )?;
                     canonicalize_node_for_raw_match(
                         &mut projected,
                         &resolve_var_guid,
@@ -6441,6 +6736,7 @@ pub fn compile_fig_with_budget(
                             parent_node_id: Some(nid.clone()),
                             parent_occ: Some(occ_id.clone()),
                             parent_world_origin: next_parent_world_origin,
+                            parent_resized: (false, false),
                             sibling_idx: cidx,
                             keep_raw_positions: keep_child_positions,
                         });
@@ -6526,18 +6822,8 @@ pub fn compile_fig_with_budget(
                 }
 
                 // Geometry: prefer PreparedRenderData when modified or newly authored without saved geometry.
-                let text_shaping_unchanged = !is_modified
-                    || (node.text.is_some()
-                        && parent_stack_mode.is_none()
-                        && raw_nc_opt.as_ref().is_some_and(|raw| {
-                            text_shaping_matches_raw_nc(
-                                node,
-                                raw,
-                                &var_guid_to_token,
-                                wire_to_sha256,
-                            )
-                        }));
-                let (parent_x, parent_y) = item.parent_world_origin;
+                let text_shaping_unchanged =
+                    compiled_layout_matches_raw && (!is_modified || text_raw_shaping_matches);
                 let expected_transform = compose_export_transform(
                     node,
                     node.transform.m02,
@@ -6546,7 +6832,8 @@ pub fn compile_fig_with_budget(
                     node.height,
                 );
                 let use_compiled_geom = compiled_geom.is_some()
-                    && ((is_modified && !(node.text.is_some() && text_shaping_unchanged))
+                    && (!compiled_layout_matches_raw
+                        || (is_modified && !(node.text.is_some() && text_shaping_unchanged))
                         || preserved
                             .and_then(|p| p.saved_geometry.get(&guid))
                             .is_none());
@@ -7039,18 +7326,38 @@ pub fn compile_fig_with_budget(
                         );
                         nc.insert("vectorData".to_owned(), KiwiValue::Object(vd));
                     }
+                    let normalize_wire_winding = |raw: &str| -> Option<&'static str> {
+                        if raw.eq_ignore_ascii_case("odd") || raw.eq_ignore_ascii_case("evenodd") {
+                            Some("ODD")
+                        } else if raw.eq_ignore_ascii_case("nonzero") {
+                            Some("NONZERO")
+                        } else {
+                            None
+                        }
+                    };
                     let winding = vec_data
                         .winding_rule
                         .as_deref()
-                        .filter(|w| *w == "ODD" || *w == "NONZERO")
+                        .and_then(normalize_wire_winding)
                         .unwrap_or("NONZERO");
+                    let rule_for_idx = |i: usize| -> &'static str {
+                        vec_data
+                            .path_winding_rules
+                            .get(i)
+                            .and_then(|w| normalize_wire_winding(w.as_str()))
+                            .unwrap_or(winding)
+                    };
                     if !vec_data.fill_geometry_blobs.is_empty() {
                         let fg: Vec<KiwiValue> = vec_data
                             .fill_geometry_blobs
                             .iter()
-                            .map(|&idx| {
+                            .enumerate()
+                            .map(|(i, &idx)| {
                                 let mut pm = BTreeMap::new();
-                                pm.insert("windingRule".to_owned(), KiwiValue::enum_named(winding));
+                                pm.insert(
+                                    "windingRule".to_owned(),
+                                    KiwiValue::enum_named(rule_for_idx(i)),
+                                );
                                 pm.insert("commandsBlob".to_owned(), KiwiValue::Uint(idx));
                                 KiwiValue::Object(pm)
                             })
@@ -7058,14 +7365,17 @@ pub fn compile_fig_with_budget(
                         nc.insert("fillGeometry".to_owned(), KiwiValue::Array(fg));
                     } else if !vec_data.path_commands.is_empty() {
                         let mut fg = Vec::with_capacity(vec_data.path_commands.len());
-                        for cmd in &vec_data.path_commands {
+                        for (i, cmd) in vec_data.path_commands.iter().enumerate() {
                             let idx = blobs.add(
                                 encode_commands_blob(cmd),
                                 budget,
                                 &mut blobs_reservation,
                             )?;
                             let mut pm = BTreeMap::new();
-                            pm.insert("windingRule".to_owned(), KiwiValue::enum_named(winding));
+                            pm.insert(
+                                "windingRule".to_owned(),
+                                KiwiValue::enum_named(rule_for_idx(i)),
+                            );
                             pm.insert("commandsBlob".to_owned(), KiwiValue::Uint(idx));
                             fg.push(KiwiValue::Object(pm));
                         }
@@ -7082,6 +7392,20 @@ pub fn compile_fig_with_budget(
                                 KiwiValue::Object(pm)
                             })
                             .collect();
+                        nc.insert("strokeGeometry".to_owned(), KiwiValue::Array(sg));
+                    } else if !vec_data.stroke_path_commands.is_empty() {
+                        let mut sg = Vec::with_capacity(vec_data.stroke_path_commands.len());
+                        for cmd in &vec_data.stroke_path_commands {
+                            let idx = blobs.add(
+                                encode_commands_blob(cmd),
+                                budget,
+                                &mut blobs_reservation,
+                            )?;
+                            let mut pm = BTreeMap::new();
+                            pm.insert("windingRule".to_owned(), KiwiValue::enum_named(winding));
+                            pm.insert("commandsBlob".to_owned(), KiwiValue::Uint(idx));
+                            sg.push(KiwiValue::Object(pm));
+                        }
                         nc.insert("strokeGeometry".to_owned(), KiwiValue::Array(sg));
                     }
                 }
@@ -7468,6 +7792,12 @@ pub fn compile_fig_with_budget(
                         item.parent_world_origin.1 + node.transform.m12,
                     ),
                 };
+                let next_parent_resized = (
+                    (out_w - node.width).abs() > 1e-3
+                        || raw_size_opt.is_some_and(|(rw, _)| (out_w - rw).abs() > 1e-3),
+                    (out_h - node.height).abs() > 1e-3
+                        || raw_size_opt.is_some_and(|(_, rh)| (out_h - rh).abs() > 1e-3),
+                );
                 let keep_child_positions =
                     children_raw_positions_valid(&node.children, guid, &node_id_to_guid, preserved);
                 for (cidx, child_id) in node.children.iter().enumerate().rev() {
@@ -7477,6 +7807,7 @@ pub fn compile_fig_with_budget(
                         parent_node_id: Some(nid.clone()),
                         parent_occ: Some(occ_id.clone()),
                         parent_world_origin: next_parent_world_origin,
+                        parent_resized: next_parent_resized,
                         sibling_idx: cidx,
                         keep_raw_positions: keep_child_positions,
                     });

@@ -1,14 +1,13 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Read;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
+use akort_design::assets::read_bytes_budgeted;
 use akort_design::engine::DesignEngine;
 use akort_design::error::{DesignError, DesignResult};
-use akort_design::fs::WorkspaceFs;
 use akort_design::ir::{
     AkDesignDocument, AssetStore, ParityReport, ParityTarget, ParseMode, ThemeOverlay,
 };
@@ -24,17 +23,17 @@ use akort_design::parity::{
     OpenPencilConfig, ParityEngine, ParityRunOptions, ParityRunner, compare_png_bytes_with_budget,
 };
 use akort_design::traits::{DesignFormatter as _, RenderAndCompare};
-use akort_design::vcs::{
-    format_textconv_summary, gitattributes_snippet, gitconfig_snippet, merge_scenes,
-};
+use akort_design::vcs::{format_textconv_summary, gitattributes_snippet, merge_scenes};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 
 use crate::args::{ParsedCmd, invalid_param, print_json};
-use crate::{
-    normalize_under_root, read_bounded_file, resolve_workspace_and_file, write_file_atomic,
-};
+use crate::io_util::{self, PrivateTempDir, write_file_atomic};
+use crate::{normalize_under_root, resolve_workspace_and_file};
 
-static OP_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+const MAX_OPENPENCIL_TIMEOUT_SECS: u64 = 86_400;
+const GIT_CMD_TIMEOUT_SECS: u64 = 15;
+const SUBPROCESS_LOG_CAP_BYTES: usize = 64 * 1024;
 
 pub fn dispatch(cmd: &ParsedCmd) -> DesignResult<u8> {
     match cmd.name {
@@ -136,6 +135,45 @@ fn run_parity(cmd: &ParsedCmd) -> DesignResult<u8> {
     Ok(report.exit_code() as u8)
 }
 
+fn validate_timeout_secs(timeout_secs: u64) -> DesignResult<Instant> {
+    if !(1..=MAX_OPENPENCIL_TIMEOUT_SECS).contains(&timeout_secs) {
+        return Err(invalid_param(format!(
+            "invalid --timeout-secs `{timeout_secs}`: must be in 1..={MAX_OPENPENCIL_TIMEOUT_SECS}"
+        )));
+    }
+    Instant::now()
+        .checked_add(Duration::from_secs(timeout_secs))
+        .ok_or_else(|| {
+            invalid_param(format!(
+                "invalid --timeout-secs `{timeout_secs}`: deadline overflow"
+            ))
+        })
+}
+
+fn wait_child_bounded(
+    child: &mut Child,
+    deadline: Instant,
+    timeout_err: impl FnOnce() -> DesignError,
+) -> DesignResult<ExitStatus> {
+    let mut poll_ms = 5_u64;
+    loop {
+        match child.try_wait()? {
+            Some(status) => return Ok(status),
+            None => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(timeout_err());
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                std::thread::sleep(Duration::from_millis(poll_ms).min(remaining));
+                poll_ms = (poll_ms * 2).min(50);
+            }
+        }
+    }
+}
+
 fn resolve_openpencil_config(ws_root: &Path, cmd: &ParsedCmd) -> DesignResult<OpenPencilConfig> {
     let env_val = |k: &str| {
         std::env::var(k)
@@ -154,11 +192,13 @@ fn resolve_openpencil_config(ws_root: &Path, cmd: &ParsedCmd) -> DesignResult<Op
         .map(str::to_owned)
         .or_else(|| env_val("OPENPENCIL_FONT_DIRS"))
         .unwrap_or_else(|| default_font_dir(ws_root));
+    let timeout_secs = cmd.opt_num("--timeout-secs")?.unwrap_or(60);
+    validate_timeout_secs(timeout_secs)?;
     Ok(OpenPencilConfig {
         bin: Some(bin),
         font_dir: Some(font_dir),
         font_policy: cmd.opt("--font-policy").unwrap_or("strict").to_owned(),
-        timeout_secs: cmd.opt_num("--timeout-secs")?.unwrap_or(60),
+        timeout_secs,
     })
 }
 
@@ -179,13 +219,6 @@ fn default_font_dir(ws_root: &Path) -> String {
     ws_fonts.to_string_lossy().into_owned()
 }
 
-struct TempFileGuard(PathBuf);
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
-}
-
 struct OpenPencilProcessRenderer<'a> {
     engine: &'a DesignEngine,
     ws_root: PathBuf,
@@ -201,34 +234,33 @@ impl<'a> OpenPencilProcessRenderer<'a> {
         }
     }
 
-    fn resolve_fig(&self, target: &ParityTarget) -> DesignResult<(String, String, PathBuf)> {
+    fn resolve_fig(&self, target: &ParityTarget) -> DesignResult<String> {
         if target.source.to_ascii_lowercase().ends_with(".fig") {
-            let d = self.engine.fs().stat_digest(&target.source)?;
-            return Ok((
-                target.source.clone(),
-                d.sha256,
-                self.ws_root.join(&target.source),
-            ));
+            return Ok(target.source.clone());
         }
         let ov = build_target_overlay(target);
         let art =
             self.engine
                 .compile_to_fig(&target.source, ov.as_ref(), target.viewport.as_ref())?;
-        Ok((art.path.clone(), art.sha256, self.ws_root.join(&art.path)))
+        Ok(art.path)
     }
 
     fn invoke_export(
         &self,
         target: &ParityTarget,
+        tmp: &PrivateTempDir,
         abs_fig: &Path,
         out_png: &Path,
     ) -> DesignResult<()> {
+        let deadline = validate_timeout_secs(self.config.timeout_secs)?;
         let bin = self.config.bin.as_deref().unwrap_or("openpencil");
         let font_dir = self
             .config
             .font_dir
             .clone()
             .unwrap_or_else(|| default_font_dir(&self.ws_root));
+        let (_stdout_path, stdout_file) = tmp.create_new_file("stdout.log")?;
+        let (stderr_path, stderr_file) = tmp.create_new_file("stderr.log")?;
         let mut cmd = Command::new(bin);
         cmd.arg("export").arg(abs_fig);
         if let Some(nid) = target.node_id.as_deref() {
@@ -242,39 +274,20 @@ impl<'a> OpenPencilProcessRenderer<'a> {
             .arg(&self.config.font_policy)
             .env("OPENPENCIL_FONT_DIRS", &font_dir)
             .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stdout(Stdio::from(stdout_file))
+            .stderr(Stdio::from(stderr_file));
 
         let mut child = cmd
             .spawn()
             .map_err(|e| DesignError::Render(format!("spawn `{bin}` failed: {e}")))?;
-        let out_h = child.stdout.take().map(drain_pipe);
-        let err_h = child.stderr.take().map(drain_pipe);
-        let deadline = Instant::now() + Duration::from_secs(self.config.timeout_secs);
-        let mut poll_ms = 10_u64;
-        let status = loop {
-            match child.try_wait()? {
-                Some(s) => break s,
-                None if Instant::now() >= deadline => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(DesignError::Render(format!(
-                        "OpenPencil export timed out after {}s for `{}`",
-                        self.config.timeout_secs, target.name
-                    )));
-                }
-                None => {
-                    std::thread::sleep(
-                        Duration::from_millis(poll_ms)
-                            .min(deadline.saturating_duration_since(Instant::now())),
-                    );
-                    poll_ms = (poll_ms * 2).min(50);
-                }
-            }
-        };
-        let _ = out_h.and_then(|h| h.join().ok());
-        let stderr = err_h.and_then(|h| h.join().ok()).unwrap_or_default();
+        let status = wait_child_bounded(&mut child, deadline, || {
+            DesignError::Render(format!(
+                "OpenPencil export timed out after {}s for `{}`",
+                self.config.timeout_secs, target.name
+            ))
+        })?;
         if !status.success() {
+            let stderr = io_util::read_file_capped_lossy(&stderr_path, SUBPROCESS_LOG_CAP_BYTES);
             let detail = stderr.trim();
             return Err(DesignError::Render(format!(
                 "OpenPencil export failed for `{}` ({status}){}",
@@ -302,33 +315,38 @@ impl RenderAndCompare for OpenPencilProcessRenderer<'_> {
                     target.name
                 ))
             })?;
-        let (fig_rel, fig_sha, abs_fig) = self.resolve_fig(target)?;
-        let seq = OP_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let out_png =
-            std::env::temp_dir().join(format!("akort-op-{}-{seq}.png", std::process::id()));
-        let _guard = TempFileGuard(out_png.clone());
-        self.invoke_export(target, &abs_fig, &out_png)?;
-
-        let rendered = read_bounded_file(&out_png, MAX_IMAGE_ENCODED_BYTES)?;
-        let expected = self
-            .engine
-            .fs()
-            .read_bytes(target_png_rel, MAX_IMAGE_ENCODED_BYTES)?;
+        let fig_rel = self.resolve_fig(target)?;
         let budget = RequestMemoryBudget::new(self.engine.limits().max_peak_request_bytes);
+        let tmp = io_util::create_private_temp_dir("akort-op")?;
+
+        let (fig_bytes, fig_res) =
+            read_bytes_budgeted(self.engine.fs(), &fig_rel, MAX_FIG_INPUT_BYTES, &budget)?;
+        let fig_sha = hex::encode(Sha256::digest(&fig_bytes));
+        let (staged_fig, mut staged_file) = tmp.create_new_file("input.fig")?;
+        staged_file.write_all(&fig_bytes)?;
+        staged_file.flush()?;
+        drop(staged_file);
+        drop(fig_bytes);
+        drop(fig_res);
+
+        let out_png = tmp.path().join("out.png");
+        self.invoke_export(target, &tmp, &staged_fig, &out_png)?;
+
+        let (rendered, rendered_res) =
+            io_util::read_regular_file_budgeted(&out_png, MAX_IMAGE_ENCODED_BYTES, &budget)?;
+        let (expected, expected_res) = read_bytes_budgeted(
+            self.engine.fs(),
+            target_png_rel,
+            MAX_IMAGE_ENCODED_BYTES,
+            &budget,
+        )?;
         let mut report =
             compare_png_bytes_with_budget(&rendered, &expected, target, false, &budget)?;
+        drop((rendered, rendered_res, expected, expected_res));
         report.compiled_fig_path = Some(fig_rel);
         report.compiled_fig_sha256 = Some(fig_sha);
         Ok(report)
     }
-}
-
-fn drain_pipe<R: Read + Send + 'static>(reader: R) -> std::thread::JoinHandle<String> {
-    std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = reader.take(64 * 1024).read_to_end(&mut buf);
-        String::from_utf8_lossy(&buf).into_owned()
-    })
 }
 
 fn build_target_overlay(target: &ParityTarget) -> Option<ThemeOverlay> {
@@ -370,12 +388,15 @@ fn is_fig_bytes(bytes: &[u8]) -> bool {
 }
 
 fn run_vcs_textconv(path_str: &str) -> DesignResult<u8> {
-    let bytes = read_bounded_file(Path::new(path_str), MAX_FIG_INPUT_BYTES)?;
+    let budget = RequestMemoryBudget::default();
+    let (bytes, res) =
+        io_util::read_regular_file_budgeted(Path::new(path_str), MAX_FIG_INPUT_BYTES, &budget)?;
     let doc = if is_fig_bytes(&bytes) {
-        import_fig_with_budget(&bytes, &RequestMemoryBudget::default())?.0
+        import_fig_with_budget(&bytes, &budget)?.0
     } else {
         decode_akdesign_or_empty(&bytes, path_str)?
     };
+    drop((bytes, res));
     print!("{}", format_textconv_summary(&doc));
     Ok(0)
 }
@@ -388,41 +409,53 @@ fn run_vcs_merge(
     out_path: Option<&str>,
     json_mode: bool,
 ) -> DesignResult<u8> {
-    let base_b = read_bounded_file(Path::new(base_p), MAX_FIG_INPUT_BYTES)?;
-    let ours_b = read_bounded_file(Path::new(ours_p), MAX_FIG_INPUT_BYTES)?;
-    let theirs_b = read_bounded_file(Path::new(theirs_p), MAX_FIG_INPUT_BYTES)?;
-
-    let is_fig = [ours_b.as_slice(), theirs_b.as_slice(), base_b.as_slice()]
-        .into_iter()
-        .find(|s| !s.is_empty())
-        .map(is_fig_bytes)
-        .unwrap_or_else(|| orig_path.is_some_and(|p| p.to_ascii_lowercase().ends_with(".fig")));
-    let target_out = Path::new(out_path.unwrap_or(ours_p));
     let budget = RequestMemoryBudget::default();
-
-    let (merged, merged_assets) = if is_fig {
-        let dec = |b: &[u8]| -> DesignResult<(AkDesignDocument, AssetStore)> {
-            if b.is_empty() {
-                Ok((AkDesignDocument::default(), AssetStore::new()))
+    let mut detected_fig: Option<bool> = None;
+    let mut load_one = |p: &str| -> DesignResult<(AkDesignDocument, Option<AssetStore>)> {
+        let (bytes, res) =
+            io_util::read_regular_file_budgeted(Path::new(p), MAX_FIG_INPUT_BYTES, &budget)?;
+        let decoded = if bytes.is_empty() {
+            (AkDesignDocument::default(), None)
+        } else {
+            let file_is_fig = match detected_fig {
+                Some(flag) => flag,
+                None => {
+                    let flag = is_fig_bytes(&bytes);
+                    detected_fig = Some(flag);
+                    flag
+                }
+            };
+            if file_is_fig {
+                let (doc, assets) = import_fig_with_budget(&bytes, &budget)?;
+                (doc, Some(assets))
             } else {
-                import_fig_with_budget(b, &budget)
+                (decode_akdesign_or_empty(&bytes, p)?, None)
             }
         };
-        let ((bd, ba), (od, oa), (td, ta)) = (dec(&base_b)?, dec(&ours_b)?, dec(&theirs_b)?);
-        let merged = merge_scenes(&bd, &od, &td)?;
+        drop((bytes, res));
+        Ok(decoded)
+    };
+
+    let (od, oa) = load_one(ours_p)?;
+    let (td, ta) = load_one(theirs_p)?;
+    let (bd, ba) = load_one(base_p)?;
+    let is_fig = detected_fig
+        .unwrap_or_else(|| orig_path.is_some_and(|p| p.to_ascii_lowercase().ends_with(".fig")));
+    let target_out = Path::new(out_path.unwrap_or(ours_p));
+
+    let merged = merge_scenes(&bd, &od, &td)?;
+    drop((bd, od, td));
+    let merged_assets = if is_fig {
         let mut combined = AssetStore::new();
-        for store in [ba, ta, oa] {
+        for store in [ba, ta, oa].into_iter().flatten() {
             for (h, blob) in store.blobs {
                 let meta = store.meta.get(&h).cloned().unwrap_or_default();
                 combined.insert(h, blob, meta);
             }
         }
-        (merged, Some(combined))
+        Some(combined)
     } else {
-        let bd = decode_akdesign_or_empty(&base_b, base_p)?;
-        let od = decode_akdesign_or_empty(&ours_b, ours_p)?;
-        let td = decode_akdesign_or_empty(&theirs_b, theirs_p)?;
-        (merge_scenes(&bd, &od, &td)?, None)
+        None
     };
 
     if let Some(assets) = merged_assets {
@@ -478,12 +511,44 @@ fn decode_akdesign_or_empty(bytes: &[u8], label: &str) -> DesignResult<AkDesignD
             max: MAX_SOURCE_BYTES as u64,
         });
     }
-    let text = String::from_utf8(bytes.to_vec())
+    let text = std::str::from_utf8(bytes)
         .map_err(|e| DesignError::Codec(format!("`{label}` is not valid UTF-8 .akdesign: {e}")))?;
     if text.trim().is_empty() {
         return Ok(AkDesignDocument::default());
     }
-    Ok(parse_source(&text, Some(label), ParseMode::LosslessImport)?.document)
+    Ok(parse_source(text, Some(label), ParseMode::LosslessImport)?.document)
+}
+
+fn run_git_bounded(ws: &Path, args: &[&str]) -> DesignResult<(ExitStatus, String, String)> {
+    let deadline = Instant::now()
+        .checked_add(Duration::from_secs(GIT_CMD_TIMEOUT_SECS))
+        .ok_or_else(|| DesignError::Internal("git timeout deadline overflow".to_owned()))?;
+    let tmp = io_util::create_private_temp_dir("akort-git")?;
+    let (stdout_path, stdout_file) = tmp.create_new_file("stdout.log")?;
+    let (stderr_path, stderr_file) = tmp.create_new_file("stderr.log")?;
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
+        .arg(ws)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file));
+    let mut child = cmd.spawn().map_err(|e| {
+        DesignError::Io(std::io::Error::new(
+            e.kind(),
+            format!("spawn `git` failed: {e}"),
+        ))
+    })?;
+    let status = wait_child_bounded(&mut child, deadline, || {
+        DesignError::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("git command timed out after {GIT_CMD_TIMEOUT_SECS}s"),
+        ))
+    })?;
+    let stdout = io_util::read_file_capped_lossy(&stdout_path, SUBPROCESS_LOG_CAP_BYTES);
+    let stderr = io_util::read_file_capped_lossy(&stderr_path, SUBPROCESS_LOG_CAP_BYTES);
+    Ok((status, stdout, stderr))
 }
 
 fn run_vcs_install_git_drivers(
@@ -492,7 +557,27 @@ fn run_vcs_install_git_drivers(
     json_mode: bool,
 ) -> DesignResult<u8> {
     let ws = PathBuf::from(root.unwrap_or("."));
-    let git_cfg_path = resolve_git_config_path(&ws)?;
+    let (rev_status, rev_out, rev_err) = run_git_bounded(&ws, &["rev-parse", "--git-common-dir"])?;
+    let common_raw = rev_out.trim();
+    if !rev_status.success() || common_raw.is_empty() {
+        let detail = rev_err.trim();
+        return Err(DesignError::NotFound(format!(
+            "git repository not found under `{}`{}",
+            ws.display(),
+            if detail.is_empty() {
+                String::new()
+            } else {
+                format!(" ({detail})")
+            }
+        )));
+    }
+    let common_dir = if Path::new(common_raw).is_absolute() {
+        PathBuf::from(common_raw)
+    } else {
+        ws.join(common_raw)
+    };
+    let git_cfg_path = common_dir.join("config");
+
     let bin_path = match explicit_bin {
         Some(b) => b.to_owned(),
         None => std::env::current_exe()
@@ -511,32 +596,64 @@ fn run_vcs_install_git_drivers(
     };
 
     let attrs_path = ws.join(".gitattributes");
-    let prev_attrs = if attrs_path.exists() {
-        fs::read_to_string(&attrs_path)?
-    } else {
-        String::new()
+    let prev_attrs = match io_util::read_regular_file_budgeted(
+        &attrs_path,
+        MAX_SOURCE_BYTES,
+        &RequestMemoryBudget::default(),
+    ) {
+        Ok((bytes, _res)) => String::from_utf8(bytes).map_err(|e| {
+            DesignError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("`.gitattributes` is not valid UTF-8: {e}"),
+            ))
+        })?,
+        Err(DesignError::NotFound(_)) => String::new(),
+        Err(err) => return Err(err),
     };
     let next_attrs = merge_gitattributes(&prev_attrs, gitattributes_snippet());
     if next_attrs != prev_attrs {
         write_file_atomic(&attrs_path, next_attrs.as_bytes())?;
     }
 
-    let prev_cfg = if git_cfg_path.exists() {
-        fs::read_to_string(&git_cfg_path)?
-    } else {
-        String::new()
-    };
-    let snippet = gitconfig_snippet().replace("akort-design vcs ", &format!("{quoted_bin} vcs "));
-    let next_cfg = merge_gitconfig(&prev_cfg, &snippet);
-    if next_cfg != prev_cfg {
-        write_file_atomic(&git_cfg_path, next_cfg.as_bytes())?;
+    let entries: [(&str, String); 4] = [
+        (
+            "diff.akort-design.textconv",
+            format!("{quoted_bin} vcs textconv"),
+        ),
+        ("diff.akort-design.cachetextconv", "true".to_owned()),
+        (
+            "merge.akort-design.name",
+            "akort-design semantic 3-way merge driver".to_owned(),
+        ),
+        (
+            "merge.akort-design.driver",
+            format!("{quoted_bin} vcs merge %O %A %B -o %A"),
+        ),
+    ];
+    let mut updated_git_config = false;
+    for (key, desired) in &entries {
+        let (get_status, get_out, _) =
+            run_git_bounded(&ws, &["config", "--local", "--get-all", key])?;
+        let trimmed = get_out.trim_end_matches(['\r', '\n']);
+        if get_status.success() && !trimmed.contains('\n') && trimmed == desired.as_str() {
+            continue;
+        }
+        let (set_status, _, set_err) =
+            run_git_bounded(&ws, &["config", "--local", "--replace-all", key, desired])?;
+        if !set_status.success() {
+            return Err(DesignError::Io(std::io::Error::other(format!(
+                "git config --local {key} failed: {}",
+                set_err.trim()
+            ))));
+        }
+        updated_git_config = true;
     }
 
     if json_mode {
         print_json(&json!({
             "root": ws.to_string_lossy(), "bin": bin_path,
             "gitattributes": attrs_path.to_string_lossy(), "git_config": git_cfg_path.to_string_lossy(),
-            "updated_gitattributes": next_attrs != prev_attrs, "updated_git_config": next_cfg != prev_cfg,
+            "updated_gitattributes": next_attrs != prev_attrs, "updated_git_config": updated_git_config,
         }))?;
     } else {
         println!(
@@ -545,29 +662,6 @@ fn run_vcs_install_git_drivers(
         );
     }
     Ok(0)
-}
-
-fn resolve_git_config_path(ws: &Path) -> DesignResult<PathBuf> {
-    let dot_git = ws.join(".git");
-    if dot_git.is_dir() {
-        return Ok(dot_git.join("config"));
-    }
-    if dot_git.is_file() {
-        let content = fs::read_to_string(&dot_git)?;
-        if let Some(raw) = content.trim().strip_prefix("gitdir:") {
-            let dir = Path::new(raw.trim());
-            return Ok((if dir.is_absolute() {
-                dir.to_path_buf()
-            } else {
-                ws.join(dir)
-            })
-            .join("config"));
-        }
-    }
-    Err(DesignError::NotFound(format!(
-        "git repository not found under `{}` (.git missing)",
-        ws.display()
-    )))
 }
 
 fn merge_gitattributes(existing: &str, snippet: &str) -> String {
@@ -580,32 +674,6 @@ fn merge_gitattributes(existing: &str, snippet: &str) -> String {
             out.push_str(line);
             out.push('\n');
         }
-    }
-    out
-}
-
-fn merge_gitconfig(existing: &str, snippet: &str) -> String {
-    let mut kept = Vec::new();
-    let mut skip = false;
-    for line in existing.lines() {
-        let t = line.trim();
-        if t.starts_with('[') && t.ends_with(']') {
-            skip = t == "[diff \"akort-design\"]" || t == "[merge \"akort-design\"]";
-        }
-        if !skip {
-            kept.push(line);
-        }
-    }
-    while kept.last().is_some_and(|l| l.trim().is_empty()) {
-        kept.pop();
-    }
-    let mut out = kept.join("\n");
-    if !out.is_empty() {
-        out.push_str("\n\n");
-    }
-    out.push_str(snippet);
-    if !out.ends_with('\n') {
-        out.push('\n');
     }
     out
 }

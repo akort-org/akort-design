@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
@@ -112,14 +112,10 @@ impl PassBudget {
         }
     }
 
-    fn remaining(&self, stage: &str) -> Duration {
+    fn check(&self, stage: &str) -> Duration {
         let now = Instant::now();
         let s = self.total.as_secs();
-        assert!(
-            now < self.deadline,
-            "`{}` > {s}s before `{stage}`",
-            self.label
-        );
+        assert!(now < self.deadline, "`{}` > {s}s at `{stage}`", self.label);
         self.deadline.saturating_duration_since(now)
     }
 }
@@ -141,6 +137,15 @@ impl OracleEnv {
     fn stage_budget(&self, n: usize) -> Duration {
         let m = &self.manifest;
         Duration::from_secs(m.timeout_base_secs + m.timeout_per_target_secs * (n.max(1) as u64))
+    }
+
+    fn target_slice(&self) -> Duration {
+        Duration::from_secs(self.manifest.timeout_per_target_secs.max(1))
+    }
+
+    fn build_slice(&self) -> Duration {
+        let m = &self.manifest;
+        Duration::from_secs(m.timeout_base_secs + m.timeout_per_target_secs)
     }
 
     fn op_render(
@@ -169,7 +174,8 @@ impl OracleEnv {
             "strict",
         ];
         let env = Some(("OPENPENCIL_FONT_DIRS", self.font_dir.as_path()));
-        let res = run_cmd(&self.op_bin, &args, env, b.remaining(lbl), lbl);
+        let max = self.target_slice().min(b.check(lbl));
+        let res = run_cmd(&self.op_bin, &args, env, max, lbl);
         assert!(
             res.status.success(),
             "openpencil `{lbl}` ({}): {}",
@@ -197,12 +203,13 @@ fn pstr(p: &Path) -> String {
     p.to_string_lossy().into_owned()
 }
 
-fn drain<R: Read + Send + 'static>(r: R) -> std::thread::JoinHandle<String> {
-    std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = r.take(MAX_PIPE_BYTES).read_to_end(&mut buf);
-        String::from_utf8_lossy(&buf).into_owned()
-    })
+fn read_bounded(path: &Path) -> String {
+    let Ok(f) = File::open(path) else {
+        return String::new();
+    };
+    let mut buf = Vec::new();
+    let _ = f.take(MAX_PIPE_BYTES).read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).into_owned()
 }
 
 fn run_cmd(
@@ -212,17 +219,19 @@ fn run_cmd(
     max: Duration,
     lbl: &str,
 ) -> CmdOutput {
+    let io_dir = TempDir::new().expect("io tempdir");
+    let (out_p, err_p) = (io_dir.path().join("stdout"), io_dir.path().join("stderr"));
+    let out_f = File::create(&out_p).expect("create stdout");
+    let err_f = File::create(&err_p).expect("create stderr");
     let mut cmd = Command::new(prog);
     cmd.args(args)
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stdout(Stdio::from(out_f))
+        .stderr(Stdio::from(err_f));
     if let Some((k, v)) = env {
         cmd.env(k, v);
     }
     let mut child = cmd.spawn().unwrap_or_else(|e| panic!("spawn `{lbl}`: {e}"));
-    let out_h = child.stdout.take().map(drain);
-    let err_h = child.stderr.take().map(drain);
     let deadline = Instant::now() + max;
     let mut poll_ms = 5_u64;
     let status = loop {
@@ -234,11 +243,11 @@ fn run_cmd(
             None if Instant::now() >= deadline => {
                 let _ = child.kill();
                 let _ = child.wait();
-                let out = out_h.and_then(|h| h.join().ok()).unwrap_or_default();
-                let err = err_h.and_then(|h| h.join().ok()).unwrap_or_default();
                 panic!(
-                    "`{lbl}` timed out ({:.1}s)\nstdout:{out}\nstderr:{err}",
-                    max.as_secs_f64()
+                    "`{lbl}` timed out ({:.1}s)\nstdout:{}\nstderr:{}",
+                    max.as_secs_f64(),
+                    read_bounded(&out_p),
+                    read_bounded(&err_p)
                 );
             }
             None => {
@@ -248,17 +257,15 @@ fn run_cmd(
             }
         }
     };
-    let stdout = out_h.and_then(|h| h.join().ok()).unwrap_or_default();
-    let stderr = err_h.and_then(|h| h.join().ok()).unwrap_or_default();
     CmdOutput {
         status,
-        stdout,
-        stderr,
+        stdout: read_bounded(&out_p),
+        stderr: read_bounded(&err_p),
     }
 }
 
-fn run_akort(args: &[&str], b: &PassBudget, lbl: &str) -> CmdOutput {
-    let out = run_cmd(Path::new(AKORT_BIN), args, None, b.remaining(lbl), lbl);
+fn run_akort(args: &[&str], cap: Duration, b: &PassBudget, lbl: &str) -> CmdOutput {
+    let out = run_cmd(Path::new(AKORT_BIN), args, None, cap.min(b.check(lbl)), lbl);
     assert!(
         out.status.success(),
         "akort `{lbl}` ({}): {}",
@@ -431,6 +438,7 @@ fn build_ws(
     entry: &str,
     out_fig: &Path,
     extra: &[&str],
+    cap: Duration,
     b: &PassBudget,
     lbl: &str,
 ) -> String {
@@ -440,7 +448,7 @@ fn build_ws(
     let (rs, os) = (pstr(dir), pstr(out_fig));
     let mut args = vec!["--root", &rs, "build", entry, "-o", &os];
     args.extend_from_slice(extra);
-    run_akort(&args, b, lbl);
+    run_akort(&args, cap, b, lbl);
     let bytes = fs::read(out_fig).unwrap_or_else(|e| panic!("missing `{lbl}` .fig: {e}"));
     assert!(!bytes.is_empty(), "empty .fig `{lbl}`");
     sha256_hex(&bytes)
@@ -452,6 +460,7 @@ fn import_and_build(
     suite: &str,
     dir: &Path,
     out: &Path,
+    cap: Duration,
     b: &PassBudget,
 ) -> CompiledSuite {
     fs::create_dir_all(dir).expect("mkdir ws");
@@ -462,6 +471,7 @@ fn import_and_build(
             let os = pstr(&dir.join(&e));
             run_akort(
                 &["import", &fp, "-o", &os],
+                cap,
                 b,
                 &format!("import single {suite}"),
             );
@@ -471,6 +481,7 @@ fn import_and_build(
             let ds = pstr(dir);
             run_akort(
                 &["import", "--split", &fp, "-o", &ds],
+                cap,
                 b,
                 &format!("import split {suite}"),
             );
@@ -482,6 +493,7 @@ fn import_and_build(
         &entry,
         out,
         &[],
+        cap,
         b,
         &format!("build {} {suite}", layout.tag()),
     );
@@ -665,7 +677,7 @@ fn oracle_a_skia_exact_zero_rgba_single_split_overrides_and_mutation() {
             let out = tmp.path().join(format!("{}_{suite}.fig", layout.tag()));
             compiled.insert(
                 (layout, suite.clone()),
-                import_and_build(layout, fig, suite, &dir, &out, &b),
+                import_and_build(layout, fig, suite, &dir, &out, env.build_slice(), &b),
             );
         }
         for (i, t) in env.targets.iter().enumerate() {
@@ -676,6 +688,7 @@ fn oracle_a_skia_exact_zero_rgba_single_split_overrides_and_mutation() {
             let lbl = format!("{} {}/{}", layout.tag(), t.suite, t.name);
             let got = env.op_render(&cs.fig, &t.node_id, (t.width, t.height), &out, &b, &lbl);
             assert_zero_rgba(&got, &refs[&(t.suite.clone(), t.name.clone())], &lbl);
+            b.check(&format!("after compare {lbl}"));
         }
     }
 
@@ -705,6 +718,7 @@ fn oracle_a_skia_exact_zero_rgba_single_split_overrides_and_mutation() {
                     &base.entry,
                     &out_fig,
                     &["--mode", &m_arg],
+                    env.build_slice(),
                     &app_b,
                     &lbl,
                 );
@@ -717,7 +731,15 @@ fn oracle_a_skia_exact_zero_rgba_single_split_overrides_and_mutation() {
                 copy_ws(&base.work_dir, &edit);
                 apply_override_edit(&edit, layout, in_id, ot, of, ox);
                 let lbl = format!("override {} {}", layout.tag(), t.name);
-                build_ws(&edit, &base.entry, &out_fig, &[], &app_b, &lbl);
+                build_ws(
+                    &edit,
+                    &base.entry,
+                    &out_fig,
+                    &[],
+                    env.build_slice(),
+                    &app_b,
+                    &lbl,
+                );
             } else {
                 panic!(
                     "mode_override_ref `{}` missing mode/override fields",
@@ -732,6 +754,7 @@ fn oracle_a_skia_exact_zero_rgba_single_split_overrides_and_mutation() {
             );
             let got = env.op_render(&out_fig, in_id, (t.width, t.height), &out_png, &app_b, &lbl);
             assert_zero_rgba(&got, &refs[&(t.suite.clone(), t.name.clone())], &lbl);
+            app_b.check(&format!("after compare {lbl}"));
         }
     }
 
@@ -751,6 +774,7 @@ fn oracle_a_skia_exact_zero_rgba_single_split_overrides_and_mutation() {
         &base_ks.entry,
         &mut_fig,
         &[],
+        env.build_slice(),
         &mut_b,
         "build 1px mutation",
     );
@@ -777,31 +801,34 @@ fn oracle_a_skia_exact_zero_rgba_single_split_overrides_and_mutation() {
 fn oracle_b_second_roundtrip_sha256_and_canonical_tree_determinism() {
     let env = load_env();
     let tmp = TempDir::new().expect("tempdir");
-    let b_single = PassBudget::start("oracle-b-single", env.pass_budget());
-    let b_split = PassBudget::start("oracle-b-split", env.pass_budget());
-
-    for (suite, orig) in &env.suites {
-        let p = tmp.path();
-        let s1 = import_and_build(
-            Layout::Single,
+    let p = tmp.path();
+    let run_pair = |layout: Layout, orig: &Path, suite: &str, pfx: &str, b: &PassBudget| {
+        let first = import_and_build(
+            layout,
             orig,
             suite,
-            &p.join(format!("s1_{suite}")),
-            &p.join(format!("s1_{suite}.fig")),
-            &b_single,
+            &p.join(format!("{pfx}1_{suite}")),
+            &p.join(format!("{pfx}1_{suite}.fig")),
+            env.build_slice(),
+            b,
         );
-        let s2 = import_and_build(
-            Layout::Single,
-            &s1.fig,
+        let second = import_and_build(
+            layout,
+            &first.fig,
             suite,
-            &p.join(format!("s2_{suite}")),
-            &p.join(format!("s2_{suite}.fig")),
-            &b_single,
+            &p.join(format!("{pfx}2_{suite}")),
+            &p.join(format!("{pfx}2_{suite}.fig")),
+            env.build_slice(),
+            b,
         );
-        let (src, env_f) = (
-            format!("{suite}.akdesign"),
-            format!("{suite}.akdesign.fig-envelope.json"),
-        );
+        (first, second)
+    };
+
+    let b_single = PassBudget::start("oracle-b-single", env.pass_budget());
+    for (suite, orig) in &env.suites {
+        let (s1, s2) = run_pair(Layout::Single, orig, suite, "s", &b_single);
+        let src = format!("{suite}.akdesign");
+        let env_f = format!("{suite}.akdesign.fig-envelope.json");
         let (t1, t2) = (collect_tree(&s1.work_dir), collect_tree(&s2.work_dir));
         assert!(
             t1.get(&src).is_some_and(|b| !b.is_empty()),
@@ -819,23 +846,12 @@ fn oracle_b_second_roundtrip_sha256_and_canonical_tree_determinism() {
         );
         assert_eq!(t1, t2, "single tree drift `{suite}`");
         assert_eq!(s1.sha256, s2.sha256, "single .fig SHA-256 drift `{suite}`");
+        b_single.check(&format!("after compare single {suite}"));
+    }
 
-        let d1 = import_and_build(
-            Layout::Split,
-            orig,
-            suite,
-            &p.join(format!("d1_{suite}")),
-            &p.join(format!("d1_{suite}.fig")),
-            &b_split,
-        );
-        let d2 = import_and_build(
-            Layout::Split,
-            &d1.fig,
-            suite,
-            &p.join(format!("d2_{suite}")),
-            &p.join(format!("d2_{suite}.fig")),
-            &b_split,
-        );
+    let b_split = PassBudget::start("oracle-b-split", env.pass_budget());
+    for (suite, orig) in &env.suites {
+        let (d1, d2) = run_pair(Layout::Split, orig, suite, "d", &b_split);
         let (dt1, dt2) = (collect_tree(&d1.work_dir), collect_tree(&d2.work_dir));
         assert!(
             dt1.get("akdesign.toml").is_some_and(|b| !b.is_empty()),
@@ -856,6 +872,7 @@ fn oracle_b_second_roundtrip_sha256_and_canonical_tree_determinism() {
         );
         assert_eq!(dt1, dt2, "split file bytes drift `{suite}`");
         assert_eq!(d1.sha256, d2.sha256, "split .fig SHA-256 drift `{suite}`");
+        b_split.check(&format!("after compare split {suite}"));
     }
 }
 
@@ -877,7 +894,7 @@ fn oracle_c_pure_rust_raster_vs_openpencil_skia_parity() {
             let out = tmp.path().join(format!("{}_{suite}.fig", layout.tag()));
             suites.insert(
                 suite.clone(),
-                import_and_build(layout, orig, suite, &dir, &out, &b),
+                import_and_build(layout, orig, suite, &dir, &out, env.build_slice(), &b),
             );
         }
         for (i, t) in env.targets.iter().enumerate() {
@@ -892,6 +909,7 @@ fn oracle_c_pure_rust_raster_vs_openpencil_skia_parity() {
             ];
             let out = run_akort(
                 &args,
+                env.target_slice(),
                 &b,
                 &format!("rust {} {}/{}", layout.tag(), t.suite, t.name),
             );
@@ -948,6 +966,7 @@ fn oracle_c_pure_rust_raster_vs_openpencil_skia_parity() {
                 d.ssim,
                 rep.diagnostics
             );
+            b.check(&format!("after compare {}", pt.name));
         }
     }
     eprintln!(

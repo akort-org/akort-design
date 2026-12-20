@@ -574,6 +574,7 @@ struct ParagraphLayoutCtx<'a, 'b> {
     styles: &'b [&'a TextStyle],
     fallback_cluster: usize,
     para_text_idx: usize,
+    para_str: &'b str,
 }
 
 #[derive(Clone, Copy)]
@@ -598,6 +599,8 @@ struct VisualLinePlacement<'b> {
     y_base: f32,
     indent: f32,
     src_offset: usize,
+    max_width: Option<f32>,
+    is_last_line_of_para: bool,
 }
 
 fn layout_line_vertical_metrics(
@@ -682,7 +685,15 @@ fn build_kept_visual_line<'a>(
         .get(last_style_idx)
         .copied()
         .unwrap_or(&para.text.default_style);
-    let opsz_dx = apply_opsz_advance_deltas(state.font_system.db(), &mut glyphs, para.text.align);
+    let opsz_dx = apply_opsz_advance_deltas(
+        state.font_system.db(),
+        &mut glyphs,
+        para.para_str,
+        para.text.align,
+        placement.is_rtl,
+        placement.max_width,
+        placement.is_last_line_of_para,
+    );
     let line_w = (layout_line.w + opsz_dx + placement.indent.max(0.0)).max(0.0);
 
     Ok(KeptVisualLine {
@@ -702,9 +713,18 @@ fn build_kept_visual_line<'a>(
 fn apply_opsz_advance_deltas(
     db: &fontdb::Database,
     glyphs: &mut [LineGlyphItem],
+    para_str: &str,
     align: TextAlign,
+    is_rtl: bool,
+    max_width: Option<f32>,
+    is_last_line_of_para: bool,
 ) -> f32 {
-    let mut dx = 0.0_f32;
+    if glyphs.is_empty() {
+        return 0.0;
+    }
+
+    let mut deltas = vec![0.0_f32; glyphs.len()];
+    let mut any_delta = false;
     let mut i = 0;
     while i < glyphs.len() {
         let font_id = glyphs[i].font_id;
@@ -719,53 +739,175 @@ fn apply_opsz_advance_deltas(
         {
             j += 1;
         }
-        let run_dx = db
-            .with_face_data(font_id, |bytes, face_index| -> Option<f32> {
-                let font_ref = FontRef::from_index(bytes, face_index).ok()?;
-                let axes = font_ref.axes();
-                let opsz_axis = axes.get_by_tag(Tag::new(b"opsz"))?;
-                let clamped = font_size.clamp(opsz_axis.min_value(), opsz_axis.max_value());
-                if (clamped - opsz_axis.default_value()).abs() < 1e-3 {
-                    return None;
-                }
-                let loc_base = axes.location([(Tag::new(b"wght"), f32::from(font_weight))]);
-                let loc_opsz = axes.location([
-                    (Tag::new(b"wght"), f32::from(font_weight)),
-                    (Tag::new(b"opsz"), font_size),
-                ]);
-                let sk_size = SkrifaSize::new(font_size);
-                let gm_base = font_ref.glyph_metrics(sk_size, &loc_base);
-                let gm_opsz = font_ref.glyph_metrics(sk_size, &loc_opsz);
-                let mut local_dx = 0.0_f32;
-                for g in &mut glyphs[i..j] {
-                    g.x += dx + local_dx;
-                    let gid = GlyphId::from(g.glyph_id);
-                    if let (Some(a_base), Some(a_opsz)) =
-                        (gm_base.advance_width(gid), gm_opsz.advance_width(gid))
-                    {
-                        let delta = a_opsz - a_base;
-                        if delta.is_finite() {
-                            g.x_advance = (g.x_advance + delta).max(0.0);
-                            local_dx += delta;
+        let _ = db.with_face_data(font_id, |bytes, face_index| {
+            let Ok(font_ref) = FontRef::from_index(bytes, face_index) else {
+                return;
+            };
+            let axes = font_ref.axes();
+            let Some(opsz_axis) = axes.get_by_tag(Tag::new(b"opsz")) else {
+                return;
+            };
+            let clamped = font_size.clamp(opsz_axis.min_value(), opsz_axis.max_value());
+            if (clamped - opsz_axis.default_value()).abs() < 1e-3 {
+                return;
+            }
+            let loc_base = axes.location([(Tag::new(b"wght"), f32::from(font_weight))]);
+            let loc_opsz = axes.location([
+                (Tag::new(b"wght"), f32::from(font_weight)),
+                (Tag::new(b"opsz"), font_size),
+            ]);
+            let sk_size = SkrifaSize::new(font_size);
+            let gm_base = font_ref.glyph_metrics(sk_size, &loc_base);
+            let gm_opsz = font_ref.glyph_metrics(sk_size, &loc_opsz);
+            for (g, delta_slot) in glyphs[i..j].iter().zip(&mut deltas[i..j]) {
+                let gid = GlyphId::from(g.glyph_id);
+                if let (Some(a_base), Some(a_opsz)) =
+                    (gm_base.advance_width(gid), gm_opsz.advance_width(gid))
+                {
+                    let raw_delta = a_opsz - a_base;
+                    if raw_delta.is_finite() {
+                        let new_adv = (g.x_advance + raw_delta).max(0.0);
+                        let eff_delta = new_adv - g.x_advance;
+                        if eff_delta.abs() > 1e-6 {
+                            *delta_slot = eff_delta;
+                            any_delta = true;
                         }
                     }
                 }
-                Some(local_dx)
-            })
-            .flatten();
-        if let Some(local_dx) = run_dx {
-            dx += local_dx;
-        } else if dx != 0.0 {
-            for g in &mut glyphs[i..j] {
-                g.x += dx;
             }
-        }
+        });
         i = j;
     }
-    if dx.abs() > 1e-5 {
+
+    if !any_delta {
+        return 0.0;
+    }
+
+    let (orig_min_x, orig_max_x) = glyphs_x_bounds(glyphs);
+
+    // Accumulate horizontal shifts in visual left-to-right order so RTL runs never overlap.
+    let mut visual_order: Vec<usize> = (0..glyphs.len()).collect();
+    visual_order.sort_by(|&a, &b| {
+        glyphs[a]
+            .x
+            .total_cmp(&glyphs[b].x)
+            .then_with(|| glyphs[a].x_advance.total_cmp(&glyphs[b].x_advance))
+            .then_with(|| a.cmp(&b))
+    });
+
+    let mut total_dx = 0.0_f32;
+    for &idx in &visual_order {
+        glyphs[idx].x += total_dx;
+        let d = deltas[idx];
+        if d != 0.0 {
+            glyphs[idx].x_advance = (glyphs[idx].x_advance + d).max(0.0);
+            total_dx += d;
+        }
+    }
+
+    if align == TextAlign::Justified
+        && !is_last_line_of_para
+        && let Some(mw) = max_width
+        && mw.is_finite()
+        && mw > 0.0
+    {
+        let is_ws_glyph = |g: &LineGlyphItem| -> bool {
+            para_str
+                .get(g.src_start..g.src_end)
+                .is_some_and(|s| !s.is_empty() && s.chars().all(char::is_whitespace))
+        };
+        if let (Some(first_non_ws), Some(last_non_ws)) = (
+            visual_order
+                .iter()
+                .position(|&idx| !is_ws_glyph(&glyphs[idx])),
+            visual_order
+                .iter()
+                .rposition(|&idx| !is_ws_glyph(&glyphs[idx])),
+        ) && first_non_ws < last_non_ws
+        {
+            let mut content_max_x = f32::NEG_INFINITY;
+            for &idx in &visual_order[first_non_ws..=last_non_ws] {
+                content_max_x = content_max_x.max(glyphs[idx].x + glyphs[idx].x_advance);
+            }
+            let mut gaps: Vec<(usize, bool, f32, f32, f32)> = Vec::new();
+            for pos in first_non_ws..last_non_ws {
+                let cur = &glyphs[visual_order[pos]];
+                let nxt = &glyphs[visual_order[pos + 1]];
+                let cur_is_ws = is_ws_glyph(cur);
+                let raw_gap = (nxt.x - (cur.x + cur.x_advance)).max(0.0);
+                if cur_is_ws {
+                    gaps.push((pos, true, cur.x_advance, raw_gap, cur.font_size));
+                } else if !is_ws_glyph(nxt) && raw_gap > 0.5 {
+                    gaps.push((pos, false, 0.0, raw_gap, cur.font_size));
+                }
+            }
+            let slack = mw - content_max_x;
+            if !gaps.is_empty() && slack > 1e-4 {
+                let extra = slack / (gaps.len() as f32);
+                let mut gap_cursor = 0usize;
+                let mut cum_shift = 0.0_f32;
+                for (pos, &idx) in visual_order.iter().enumerate() {
+                    glyphs[idx].x += cum_shift;
+                    if gap_cursor < gaps.len() && gaps[gap_cursor].0 == pos {
+                        if gaps[gap_cursor].1 {
+                            glyphs[idx].x_advance += extra;
+                        }
+                        cum_shift += extra;
+                        gap_cursor += 1;
+                    }
+                }
+                return total_dx + cum_shift;
+            } else if !gaps.is_empty() && slack < -1e-4 {
+                let excess = -slack;
+                let avails: Vec<f32> = gaps
+                    .iter()
+                    .map(|&(_, is_ws, adv, raw_gap, fs)| {
+                        let min_space = (fs * 0.25).max(1.0);
+                        if is_ws {
+                            (adv + raw_gap - min_space).max(0.0)
+                        } else {
+                            (raw_gap - min_space).max(0.0)
+                        }
+                    })
+                    .collect();
+                let total_avail: f32 = avails.iter().copied().sum();
+                if total_avail > 1e-4 {
+                    let factor = (excess / total_avail).min(1.0);
+                    let mut gap_cursor = 0usize;
+                    let mut cum_shrink = 0.0_f32;
+                    for (pos, &idx) in visual_order.iter().enumerate() {
+                        glyphs[idx].x -= cum_shrink;
+                        if gap_cursor < gaps.len() && gaps[gap_cursor].0 == pos {
+                            let shrink = avails[gap_cursor] * factor;
+                            if gaps[gap_cursor].1 {
+                                let adv_shrink = (shrink - gaps[gap_cursor].3).max(0.0);
+                                glyphs[idx].x_advance =
+                                    (glyphs[idx].x_advance - adv_shrink).max(0.0);
+                            }
+                            cum_shrink += shrink;
+                            gap_cursor += 1;
+                        }
+                    }
+                    return total_dx - cum_shrink;
+                }
+            }
+        }
+        return total_dx;
+    }
+
+    if total_dx.abs() > 1e-5 {
         let align_shift = match align {
-            TextAlign::Center => -dx * 0.5,
-            TextAlign::Right => -dx,
+            TextAlign::Center => -total_dx * 0.5,
+            TextAlign::Right => -total_dx,
+            TextAlign::Justified if is_rtl => -total_dx,
+            TextAlign::Left
+                if is_rtl
+                    && max_width.is_some_and(|mw| {
+                        mw.is_finite() && (mw - orig_max_x).abs() <= 1.0 && orig_min_x > 1.0
+                    }) =>
+            {
+                -total_dx
+            }
             TextAlign::Left | TextAlign::Justified => 0.0,
         };
         if align_shift != 0.0 {
@@ -774,7 +916,7 @@ fn apply_opsz_advance_deltas(
             }
         }
     }
-    dx
+    total_dx
 }
 
 fn shape_with_state(
@@ -907,6 +1049,7 @@ fn shape_with_state(
                 styles: &all_styles,
                 fallback_cluster,
                 para_text_idx,
+                para_str: para_texts[para_text_idx].as_str(),
             };
             let para_feature_boundaries = collect_feature_boundaries(
                 &spans,
@@ -966,24 +1109,6 @@ fn shape_with_state(
                             break 'outer;
                         }
 
-                        reserve_vec_push(&mut kept_lines, &mut kept_tracker)?;
-                        let kept0 = build_kept_visual_line(
-                            state,
-                            &para_ctx,
-                            VisualLinePlacement {
-                                layout_line: first_line,
-                                vmetrics: first_vmetrics,
-                                is_rtl: first_rtl,
-                                y_base: y_cursor,
-                                indent: paragraph_indent,
-                                src_offset: 0,
-                            },
-                            &mut kept_tracker,
-                        )?;
-                        let tail_y_cursor = kept0.line_top + kept0.line_height;
-                        kept_lines.push(kept0);
-                        last_kept_para_idx = Some(para_idx);
-
                         let para_str = para_texts[para_text_idx].as_str();
                         let end_byte = first_line.glyphs.iter().map(|g| g.end).max().unwrap_or(0);
                         let end_byte = floor_char_boundary(para_str, end_byte);
@@ -1015,6 +1140,27 @@ fn shape_with_state(
                         } else {
                             None
                         };
+
+                        reserve_vec_push(&mut kept_lines, &mut kept_tracker)?;
+                        let kept0 = build_kept_visual_line(
+                            state,
+                            &para_ctx,
+                            VisualLinePlacement {
+                                layout_line: first_line,
+                                vmetrics: first_vmetrics,
+                                is_rtl: first_rtl,
+                                y_base: y_cursor,
+                                indent: paragraph_indent,
+                                src_offset: 0,
+                                max_width: Some(max_w),
+                                is_last_line_of_para: tail_start_opt.is_none(),
+                            },
+                            &mut kept_tracker,
+                        )?;
+                        let tail_y_cursor = kept0.line_top + kept0.line_height;
+                        kept_lines.push(kept0);
+                        last_kept_para_idx = Some(para_idx);
+
                         Some((tail_y_cursor, tail_start_opt))
                     } else {
                         None
@@ -1070,7 +1216,8 @@ fn shape_with_state(
                     );
 
                     let mut local_line_top = 0.0_f32;
-                    for tail_line in &tail_layout_lines {
+                    let tail_total = tail_layout_lines.len();
+                    for (tail_idx, tail_line) in tail_layout_lines.iter().enumerate() {
                         let Some(tail_vmetrics) = layout_line_vertical_metrics(
                             tail_line,
                             &mut local_line_top,
@@ -1106,6 +1253,8 @@ fn shape_with_state(
                                 y_base: tail_y_cursor,
                                 indent: 0.0,
                                 src_offset: tail_start,
+                                max_width: Some(max_w),
+                                is_last_line_of_para: tail_idx + 1 == tail_total,
                             },
                             &mut kept_tracker,
                         )?;
@@ -1132,7 +1281,8 @@ fn shape_with_state(
 
                 let mut local_line_top = 0.0_f32;
                 let mut local_line_idx = 0usize;
-                for layout_line in &layout_lines {
+                let total_lines = layout_lines.len();
+                for (line_idx, layout_line) in layout_lines.iter().enumerate() {
                     let Some(vmetrics) = layout_line_vertical_metrics(
                         layout_line,
                         &mut local_line_top,
@@ -1175,6 +1325,8 @@ fn shape_with_state(
                             y_base: y_cursor,
                             indent,
                             src_offset: 0,
+                            max_width: width_opt,
+                            is_last_line_of_para: line_idx + 1 == total_lines,
                         },
                         &mut kept_tracker,
                     )?;
@@ -2228,6 +2380,87 @@ fn split_shape_line_on_feature_boundaries(
     }
 }
 
+fn estimate_layout_line_opsz_delta(db: &fontdb::Database, glyphs: &[LayoutGlyph]) -> f32 {
+    let mut total_delta = 0.0_f32;
+    let mut i = 0;
+    while i < glyphs.len() {
+        let font_id = glyphs[i].font_id;
+        let font_weight = glyphs[i].font_weight.0;
+        let font_size = glyphs[i].font_size;
+        let fs_bits = font_size.to_bits();
+        let mut j = i + 1;
+        while j < glyphs.len()
+            && glyphs[j].font_id == font_id
+            && glyphs[j].font_weight.0 == font_weight
+            && glyphs[j].font_size.to_bits() == fs_bits
+        {
+            j += 1;
+        }
+        if let Some(run_delta) = db
+            .with_face_data(font_id, |bytes, face_index| -> Option<f32> {
+                let font_ref = FontRef::from_index(bytes, face_index).ok()?;
+                let axes = font_ref.axes();
+                let opsz_axis = axes.get_by_tag(Tag::new(b"opsz"))?;
+                let clamped = font_size.clamp(opsz_axis.min_value(), opsz_axis.max_value());
+                if (clamped - opsz_axis.default_value()).abs() < 1e-3 {
+                    return None;
+                }
+                let loc_base = axes.location([(Tag::new(b"wght"), f32::from(font_weight))]);
+                let loc_opsz = axes.location([
+                    (Tag::new(b"wght"), f32::from(font_weight)),
+                    (Tag::new(b"opsz"), font_size),
+                ]);
+                let sk_size = SkrifaSize::new(font_size);
+                let gm_base = font_ref.glyph_metrics(sk_size, &loc_base);
+                let gm_opsz = font_ref.glyph_metrics(sk_size, &loc_opsz);
+                let mut local = 0.0_f32;
+                for g in &glyphs[i..j] {
+                    let gid = GlyphId::from(g.glyph_id);
+                    if let (Some(a_base), Some(a_opsz)) =
+                        (gm_base.advance_width(gid), gm_opsz.advance_width(gid))
+                    {
+                        let raw_delta = a_opsz - a_base;
+                        if raw_delta.is_finite() {
+                            let new_adv = (g.w + raw_delta).max(0.0);
+                            local += new_adv - g.w;
+                        }
+                    }
+                }
+                Some(local)
+            })
+            .flatten()
+        {
+            total_delta += run_delta;
+        }
+        i = j;
+    }
+    total_delta
+}
+
+fn line_has_wrappable_breakpoint(line_str: &str, glyphs: &[LayoutGlyph]) -> bool {
+    if glyphs.len() <= 1 {
+        return false;
+    }
+    let mut min_start = usize::MAX;
+    let mut max_end = 0usize;
+    let first_start = glyphs[0].start;
+    let mut multiple_clusters = false;
+    for g in glyphs {
+        min_start = min_start.min(g.start);
+        max_end = max_end.max(g.end);
+        if g.start != first_start {
+            multiple_clusters = true;
+        }
+    }
+    if min_start < max_end
+        && let Some(slice) = line_str.get(min_start..max_end)
+        && slice.chars().any(char::is_whitespace)
+    {
+        return true;
+    }
+    multiple_clusters
+}
+
 fn shape_and_layout_paragraph(
     font_system: &mut FontSystem,
     line_str: &str,
@@ -2245,7 +2478,7 @@ fn shape_and_layout_paragraph(
         feature_boundaries,
     );
     let rtl = shape_line.rtl;
-    let layout_lines = shape_line.layout(
+    let mut layout_lines = shape_line.layout(
         opts.font_size,
         opts.width_opt,
         opts.wrap,
@@ -2253,6 +2486,58 @@ fn shape_and_layout_paragraph(
         None,
         Hinting::Disabled,
     );
+    if opts.wrap != Wrap::None
+        && let Some(mw) = opts.width_opt
+        && mw.is_finite()
+        && mw > 0.0
+    {
+        let db = font_system.db();
+        let mut worst_opsz_line_w: Option<f32> = None;
+        for line in &layout_lines {
+            let opsz_dx = estimate_layout_line_opsz_delta(db, &line.glyphs);
+            if opsz_dx <= 0.0 {
+                continue;
+            }
+            let adjusted_w = line.w + opsz_dx;
+            if adjusted_w <= mw + 0.5 {
+                continue;
+            }
+            if line_has_wrappable_breakpoint(line_str, &line.glyphs) {
+                worst_opsz_line_w =
+                    Some(worst_opsz_line_w.map_or(adjusted_w, |w| w.max(adjusted_w)));
+            }
+        }
+        if let Some(worst_w) = worst_opsz_line_w {
+            let ratio = (mw / worst_w).clamp(0.5, 0.995);
+            let wrap_w = (mw * ratio).max(1.0);
+            layout_lines = shape_line.layout(
+                opts.font_size,
+                Some(wrap_w),
+                opts.wrap,
+                Some(opts.align),
+                None,
+                Hinting::Disabled,
+            );
+            let width_diff = mw - wrap_w;
+            if width_diff.abs() > 1e-5 {
+                let line_count = layout_lines.len();
+                for (li, line) in layout_lines.iter_mut().enumerate() {
+                    let is_last = li + 1 == line_count;
+                    let align_shift = match opts.align {
+                        Align::Right => width_diff,
+                        Align::Center => width_diff * 0.5,
+                        Align::Justified if is_last && rtl => width_diff,
+                        _ => 0.0,
+                    };
+                    if align_shift != 0.0 {
+                        for g in &mut line.glyphs {
+                            g.x += align_shift;
+                        }
+                    }
+                }
+            }
+        }
+    }
     (rtl, layout_lines)
 }
 

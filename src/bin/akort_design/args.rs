@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::str::FromStr;
 
 use akort_design::error::{DesignError, DesignResult};
@@ -360,6 +361,17 @@ fn match_val_flag<'a>(spec_str: &'a str, flag: &str) -> Option<&'a str> {
     None
 }
 
+pub fn parse_args_os(raw: impl IntoIterator<Item = OsString>) -> DesignResult<CliAction> {
+    let mut utf8 = Vec::new();
+    for arg in raw {
+        let s = arg.into_string().map_err(|os| {
+            invalid_param(format!("non-UTF-8 argument `{}`", os.to_string_lossy()))
+        })?;
+        utf8.push(s);
+    }
+    parse_args(utf8)
+}
+
 pub fn parse_args(raw: impl IntoIterator<Item = String>) -> DesignResult<CliAction> {
     let mut cur = Cursor::new(raw);
     let (mut root, mut json, mut cmd_name) = (None, false, None);
@@ -457,6 +469,34 @@ pub fn parse_args(raw: impl IntoIterator<Item = String>) -> DesignResult<CliActi
             "`{spec_name}` received unexpected argument `{}`",
             pos[max_pos]
         )));
+    }
+
+    let has_matrix_flag = theme.all_modes || theme.all_viewports || theme.max_matrix.is_some();
+    if has_matrix_flag {
+        let matrix_allowed = matches!(spec_name, "build" | "render")
+            || (spec_name == "lint" && !bools.contains("--fix"));
+        if !matrix_allowed {
+            let context = if spec_name == "lint" {
+                "lint --fix"
+            } else {
+                spec_name
+            };
+            return Err(invalid_param(format!(
+                "matrix flags (--all-modes, --all-viewports, --matrix, --max-matrix) are not supported by `{context}`"
+            )));
+        }
+    }
+    if theme.viewport.is_some() {
+        if spec_name == "tokens" {
+            return Err(invalid_param(
+                "`--viewport`/`--size` is not supported by `tokens`",
+            ));
+        }
+        if spec_name == "diff" && !bools.contains("--visual") {
+            return Err(invalid_param(
+                "`--viewport`/`--size` on `diff` requires `--visual`",
+            ));
+        }
     }
 
     Ok(CliAction::Run(Box::new(ParsedCmd {

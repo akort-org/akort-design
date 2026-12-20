@@ -11,7 +11,7 @@ use crate::ir::{
 use crate::layout::materialize_node_bindings;
 use crate::limits::{MAX_FIG_INPUT_BYTES, RequestMemoryBudget};
 use crate::linker::{LinkedProject, build_cache_key_for_project, sha256_hex};
-use crate::split_io::compute_baseline_digests;
+use crate::split_io::{compute_baseline_digests, compute_legacy_baseline_digests};
 use crate::text_icons::CosmicTextShaper;
 
 pub const COMPILER_VERSION: &str = concat!("akort-design-", env!("CARGO_PKG_VERSION"), "-r3");
@@ -121,23 +121,27 @@ pub fn compute_invalidation_closure(
     };
 
     let current = compute_baseline_digests(doc);
+    let legacy = compute_legacy_baseline_digests(doc);
     let mut invalidated_collections = BTreeSet::new();
     let mut diffed_variables = BTreeSet::new();
     let mut invalidated_styles = BTreeSet::new();
     let mut whole_collection_invalidated = BTreeSet::new();
 
-    diff_digest_maps(
+    diff_digest_maps_with_legacy(
         &current.collections,
+        &legacy.collections,
         &preserved.baseline_collection_digests,
         &mut invalidated_collections,
     );
-    diff_digest_maps(
+    diff_digest_maps_with_legacy(
         &current.variables,
+        &legacy.variables,
         &preserved.baseline_variable_digests,
         &mut diffed_variables,
     );
-    diff_digest_maps(
+    diff_digest_maps_with_legacy(
         &current.styles,
+        &legacy.styles,
         &preserved.baseline_style_digests,
         &mut invalidated_styles,
     );
@@ -216,7 +220,10 @@ pub fn compute_invalidation_closure(
         }
     } else {
         for (nid, cur_digest) in &current.nodes {
-            if preserved.baseline_node_digests.get(nid) != Some(cur_digest) {
+            let matches_baseline = preserved.baseline_node_digests.get(nid).is_some_and(|b| {
+                b == cur_digest || legacy.nodes.get(nid).is_some_and(|leg| b == leg)
+            });
+            if !matches_baseline {
                 enqueue_node(nid, doc, &mut invalidated_nodes, &mut queue);
             }
         }
@@ -446,13 +453,17 @@ struct TokenInvalidationCtx<'a> {
     invalidated_variables: &'a BTreeSet<String>,
 }
 
-fn diff_digest_maps<K: Ord + Clone>(
+fn diff_digest_maps_with_legacy<K: Ord + Clone>(
     current: &BTreeMap<K, String>,
+    legacy: &BTreeMap<K, String>,
     baseline: &BTreeMap<K, String>,
     out: &mut BTreeSet<K>,
 ) {
     for (k, cur_digest) in current {
-        if baseline.get(k) != Some(cur_digest) {
+        let matches_baseline = baseline
+            .get(k)
+            .is_some_and(|b| b == cur_digest || legacy.get(k).is_some_and(|leg| b == leg));
+        if !matches_baseline {
             out.insert(k.clone());
         }
     }

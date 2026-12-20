@@ -1056,6 +1056,7 @@ design "Vector Blobs" version=1 {
             network_blob_index: Some(7),
             fill_geometry_blobs: vec![8, 9],
             stroke_geometry_blobs: vec![10],
+            ..VectorData::default()
         })
     );
     assert_eq!(
@@ -1066,6 +1067,7 @@ design "Vector Blobs" version=1 {
             network_blob_index: Some(11),
             fill_geometry_blobs: vec![12],
             stroke_geometry_blobs: vec![13, 14],
+            ..VectorData::default()
         })
     );
     assert_eq!(

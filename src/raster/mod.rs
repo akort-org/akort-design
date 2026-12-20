@@ -1881,56 +1881,116 @@ impl<'a> RenderSession<'a> {
                 self.render_icon(target, node, w, h, world_ts, clip_mask)?;
             }
             _ => {
-                if let Some(path) = &shape_path {
-                    for fill in &node.fills {
-                        self.dispatch_paint_fill(
-                            target,
-                            path,
-                            fill_rule,
-                            world_ts,
-                            w,
-                            h,
-                            clip_mask,
-                            fill,
-                            node.id.as_str(),
+                let vector_stroke_path = if node.kind == NodeKind::Vector {
+                    node.vector
+                        .as_ref()
+                        .filter(|v| !v.stroke_path_commands.is_empty())
+                        .and_then(|v| build_vector_path(&v.stroke_path_commands))
+                } else {
+                    None
+                };
+                if shape_path.is_some() || vector_stroke_path.is_some() {
+                    if let Some(path) = &shape_path {
+                        let mixed_fill_paths: Option<Vec<(Path, FillRule)>> = if node.kind
+                            == NodeKind::Vector
+                            && let Some(vec_data) = node.vector.as_ref()
+                            && !vec_data.path_winding_rules.is_empty()
+                            && vec_data.path_winding_rules.len() == vec_data.path_commands.len()
+                        {
+                            Some(
+                                vec_data
+                                    .path_commands
+                                    .iter()
+                                    .zip(vec_data.path_winding_rules.iter())
+                                    .filter_map(|(cmd, rule)| {
+                                        build_vector_path(std::slice::from_ref(cmd))
+                                            .map(|p| (p, fill_rule_from_str(rule)))
+                                    })
+                                    .collect(),
+                            )
+                        } else {
+                            None
+                        };
+                        for fill in &node.fills {
+                            if let Some(sub_paths) = &mixed_fill_paths {
+                                for (sub_path, sub_rule) in sub_paths {
+                                    self.dispatch_paint_fill(
+                                        target,
+                                        sub_path,
+                                        *sub_rule,
+                                        world_ts,
+                                        w,
+                                        h,
+                                        clip_mask,
+                                        fill,
+                                        node.id.as_str(),
+                                    )?;
+                                }
+                            } else {
+                                self.dispatch_paint_fill(
+                                    target,
+                                    path,
+                                    fill_rule,
+                                    world_ts,
+                                    w,
+                                    h,
+                                    clip_mask,
+                                    fill,
+                                    node.id.as_str(),
+                                )?;
+                            }
+                        }
+                        if node.kind == NodeKind::Image
+                            && node.fills.is_empty()
+                            && let Some(asset_hash) = &node.image_asset
+                        {
+                            self.ensure_image_decoded(asset_hash, node.id.as_str())?;
+                            if self.decoded_images.contains_key(asset_hash) {
+                                let synthetic = Paint {
+                                    visible: true,
+                                    opacity: 1.0,
+                                    blend_mode: BlendMode::Normal,
+                                    kind: PaintKind::Image {
+                                        asset_hash: asset_hash.clone(),
+                                        scale_mode: crate::ir::ImageScaleMode::Fill,
+                                        image_transform: None,
+                                        scaling_factor: 1.0,
+                                        filters: None,
+                                    },
+                                };
+                                self.dispatch_paint_fill(
+                                    target,
+                                    path,
+                                    fill_rule,
+                                    world_ts,
+                                    w,
+                                    h,
+                                    clip_mask,
+                                    &synthetic,
+                                    node.id.as_str(),
+                                )?;
+                            }
+                        }
+                        self.apply_inner_shadows(
+                            target, node, path, fill_rule, world_ts, clip_mask,
                         )?;
+                    } else {
+                        collect_node_paint_diagnostics(node, true, false, &mut self.diagnostics);
                     }
-                    if node.kind == NodeKind::Image
-                        && node.fills.is_empty()
-                        && let Some(asset_hash) = &node.image_asset
-                    {
-                        self.ensure_image_decoded(asset_hash, node.id.as_str())?;
-                        if self.decoded_images.contains_key(asset_hash) {
-                            let synthetic = Paint {
-                                visible: true,
-                                opacity: 1.0,
-                                blend_mode: BlendMode::Normal,
-                                kind: PaintKind::Image {
-                                    asset_hash: asset_hash.clone(),
-                                    scale_mode: crate::ir::ImageScaleMode::Fill,
-                                    image_transform: None,
-                                    scaling_factor: 1.0,
-                                    filters: None,
-                                },
-                            };
-                            self.dispatch_paint_fill(
+                    if let Some(stroke_path) = vector_stroke_path.as_ref().or(shape_path.as_ref()) {
+                        for stroke in &node.strokes {
+                            self.dispatch_paint_stroke(
                                 target,
-                                path,
+                                stroke_path,
                                 fill_rule,
                                 world_ts,
                                 w,
                                 h,
                                 clip_mask,
-                                &synthetic,
-                                node.id.as_str(),
+                                node,
+                                stroke,
                             )?;
                         }
-                    }
-                    self.apply_inner_shadows(target, node, path, fill_rule, world_ts, clip_mask)?;
-                    for stroke in &node.strokes {
-                        self.dispatch_paint_stroke(
-                            target, path, fill_rule, world_ts, w, h, clip_mask, node, stroke,
-                        )?;
                     }
                 } else {
                     collect_node_paint_diagnostics(node, true, true, &mut self.diagnostics);
@@ -4074,11 +4134,17 @@ pub(crate) fn is_identity_transform2d(t: Transform2D) -> bool {
         && t.m12.abs() <= 1e-4
 }
 
+pub(crate) fn fill_rule_from_str(rule: &str) -> FillRule {
+    if rule.eq_ignore_ascii_case("evenodd") || rule.eq_ignore_ascii_case("odd") {
+        FillRule::EvenOdd
+    } else {
+        FillRule::Winding
+    }
+}
+
 pub(crate) fn resolve_fill_rule(node: &NodeRecord) -> FillRule {
-    if let Some(rule) = node.vector.as_ref().and_then(|v| v.winding_rule.as_deref())
-        && rule.eq_ignore_ascii_case("evenodd")
-    {
-        return FillRule::EvenOdd;
+    if let Some(rule) = node.vector.as_ref().and_then(|v| v.winding_rule.as_deref()) {
+        return fill_rule_from_str(rule);
     }
     FillRule::Winding
 }

@@ -8,7 +8,7 @@ use tiny_skia::{
     RadialGradient, Rect, Shader, SpreadMode, Stroke as SkiaStroke, StrokeDash, Transform,
 };
 
-use crate::error::DesignResult;
+use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     BlendMode, CapabilityDiagnostic, ColorRgba, CornerRadii, GradientStop, ImageFilters,
     ImageScaleMode, NodeKind, NodeRecord, Paint, PaintKind, Stroke, StrokeAlign, StrokeCap,
@@ -1540,6 +1540,147 @@ fn build_skia_order_rrect(
     pb.finish()
 }
 
+const MAX_STROKE_DASH_REPEATS: f64 = 1_000_000.0;
+const STROKE_SEGMENT_EST_BYTES: usize = 160;
+const STROKE_PLAIN_SEGMENT_EST_BYTES: usize = 128;
+
+fn estimate_path_upper_length_and_count(path: &Path) -> (f64, usize) {
+    let dist = |a: Point, b: Point| -> f64 {
+        let dx = f64::from(b.x) - f64::from(a.x);
+        let dy = f64::from(b.y) - f64::from(a.y);
+        dx.hypot(dy)
+    };
+    let mut total_len = 0.0_f64;
+    let mut seg_count = 0_usize;
+    let mut contour_start: Option<Point> = None;
+    let mut cur: Option<Point> = None;
+    for seg in path.segments() {
+        seg_count = seg_count.saturating_add(1);
+        match seg {
+            PathSegment::MoveTo(p) => {
+                contour_start = Some(p);
+                cur = Some(p);
+            }
+            PathSegment::LineTo(p) => {
+                if let Some(prev) = cur {
+                    total_len += dist(prev, p);
+                }
+                cur = Some(p);
+            }
+            PathSegment::QuadTo(c, p) => {
+                if let Some(prev) = cur {
+                    total_len += dist(prev, c) + dist(c, p);
+                }
+                cur = Some(p);
+            }
+            PathSegment::CubicTo(c1, c2, p) => {
+                if let Some(prev) = cur {
+                    total_len += dist(prev, c1) + dist(c1, c2) + dist(c2, p);
+                }
+                cur = Some(p);
+            }
+            PathSegment::Close => {
+                if let (Some(prev), Some(start)) = (cur, contour_start) {
+                    total_len += dist(prev, start);
+                }
+                cur = contour_start;
+            }
+        }
+    }
+    (total_len, seg_count)
+}
+
+fn dash_and_stroke_budgeted(
+    path: &Path,
+    dash_pattern: &[f32],
+    skia_stroke: &mut SkiaStroke,
+    res_scale: f32,
+    budget: &RequestMemoryBudget,
+) -> DesignResult<Option<Path>> {
+    let (total_len, seg_count) = estimate_path_upper_length_and_count(path);
+    if seg_count == 0 {
+        return Ok(None);
+    }
+
+    if let Some(dash) = skia_stroke.dash.take() {
+        if !total_len.is_finite() {
+            return Err(DesignError::LimitExceeded {
+                limit: "stroke_dash_segments",
+                actual: u64::MAX,
+                max: MAX_STROKE_DASH_REPEATS as u64,
+            });
+        }
+        if total_len <= 1e-6 {
+            return Ok(None);
+        }
+        let finite_pattern: Vec<f64> = dash_pattern
+            .iter()
+            .copied()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(f64::from)
+            .collect();
+        let raw_period: f64 = finite_pattern.iter().copied().sum();
+        let is_odd = finite_pattern.len() & 1 == 1;
+        let cycle_entries = if is_odd {
+            finite_pattern.len().saturating_mul(2)
+        } else {
+            finite_pattern.len()
+        };
+        let dash_period = if is_odd { raw_period * 2.0 } else { raw_period };
+        if !dash_period.is_finite() || dash_period <= 0.0 {
+            return Err(DesignError::LimitExceeded {
+                limit: "stroke_dash_segments",
+                actual: u64::MAX,
+                max: MAX_STROKE_DASH_REPEATS as u64,
+            });
+        }
+        let repeat_count = (total_len / dash_period).ceil();
+        if !repeat_count.is_finite() || repeat_count > MAX_STROKE_DASH_REPEATS {
+            return Err(DesignError::LimitExceeded {
+                limit: "stroke_dash_segments",
+                actual: if repeat_count.is_finite() && repeat_count >= 0.0 {
+                    repeat_count as u64
+                } else {
+                    u64::MAX
+                },
+                max: MAX_STROKE_DASH_REPEATS as u64,
+            });
+        }
+        let overflow_err = || DesignError::LimitExceeded {
+            limit: "MAX_PEAK_REQUEST_BYTES",
+            actual: u64::MAX,
+            max: budget.limit_bytes() as u64,
+        };
+        let est_segments = (repeat_count as usize)
+            .checked_mul(cycle_entries.max(1))
+            .and_then(|n| n.checked_add(seg_count))
+            .ok_or_else(overflow_err)?;
+        let est_bytes = est_segments
+            .checked_mul(STROKE_SEGMENT_EST_BYTES)
+            .ok_or_else(overflow_err)?;
+        let _dash_stroke_res = budget.try_reserve(est_bytes)?;
+
+        let Some(dashed_path) = path.dash(&dash, res_scale) else {
+            return Err(DesignError::LimitExceeded {
+                limit: "stroke_dash_expansion",
+                actual: est_segments as u64,
+                max: budget.limit_bytes() as u64,
+            });
+        };
+        Ok(dashed_path.stroke(skia_stroke, res_scale))
+    } else {
+        let est_bytes = seg_count
+            .checked_mul(STROKE_PLAIN_SEGMENT_EST_BYTES)
+            .ok_or(DesignError::LimitExceeded {
+                limit: "MAX_PEAK_REQUEST_BYTES",
+                actual: u64::MAX,
+                max: budget.limit_bytes() as u64,
+            })?;
+        let _stroke_res = budget.try_reserve(est_bytes)?;
+        Ok(path.stroke(skia_stroke, res_scale))
+    }
+}
+
 pub(crate) fn paint_single_stroke(
     target: &mut FillTarget<'_>,
     node: &NodeRecord,
@@ -1642,12 +1783,13 @@ pub(crate) fn paint_single_stroke(
             let mut skia_stroke = build_skia_stroke(stroke, stroke.weight);
             let (sx, sy) = target.transform.get_scale();
             let res_scale = sx.max(sy).max(1.0);
-            let dashed = skia_stroke
-                .dash
-                .take()
-                .and_then(|dash| centerline.dash(&dash, res_scale));
-            let path_to_stroke = dashed.as_ref().unwrap_or(&centerline);
-            if let Some(stroked_path) = path_to_stroke.stroke(&skia_stroke, res_scale) {
+            if let Some(stroked_path) = dash_and_stroke_budgeted(
+                &centerline,
+                &stroke.dash_pattern,
+                &mut skia_stroke,
+                res_scale,
+                target.budget,
+            )? {
                 let mut sub_target = FillTarget {
                     pixmap: target.pixmap,
                     path: &stroked_path,
@@ -1676,12 +1818,14 @@ pub(crate) fn paint_single_stroke(
     let mut skia_stroke = build_skia_stroke(stroke, stroke_width);
     let (sx, sy) = target.transform.get_scale();
     let res_scale = sx.max(sy).max(1.0);
-    let dashed_path = skia_stroke
-        .dash
-        .take()
-        .and_then(|dash| target.path.dash(&dash, res_scale));
-    let path_to_stroke = dashed_path.as_ref().unwrap_or(target.path);
-    let Some(stroked_path) = path_to_stroke.stroke(&skia_stroke, res_scale) else {
+    let Some(stroked_path) = dash_and_stroke_budgeted(
+        target.path,
+        &stroke.dash_pattern,
+        &mut skia_stroke,
+        res_scale,
+        target.budget,
+    )?
+    else {
         return Ok(());
     };
 

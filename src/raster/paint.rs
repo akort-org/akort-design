@@ -1304,31 +1304,29 @@ fn unit_vec(dx: f32, dy: f32) -> Option<(f32, f32)> {
     Some((dx * inv, dy * inv))
 }
 
-fn extract_open_subpath_endpoints(path: &Path) -> Vec<(Point, (f32, f32))> {
-    let mut endpoints = Vec::new();
+fn for_each_open_subpath_endpoint(path: &Path, mut visit: impl FnMut(Point, (f32, f32))) {
     let mut start: Option<Point> = None;
     let mut curr = Point::from_xy(0.0, 0.0);
     let mut first_dir: Option<(f32, f32)> = None;
     let mut last_dir: Option<(f32, f32)> = None;
     let mut closed = false;
 
-    let flush = |endpoints: &mut Vec<(Point, (f32, f32))>,
-                 start: Option<Point>,
-                 curr: Point,
-                 first_dir: Option<(f32, f32)>,
-                 last_dir: Option<(f32, f32)>,
-                 closed: bool| {
+    let mut flush = |start: Option<Point>,
+                     curr: Point,
+                     first_dir: Option<(f32, f32)>,
+                     last_dir: Option<(f32, f32)>,
+                     closed: bool| {
         if !closed && let (Some(p_start), Some(d_start), Some(d_end)) = (start, first_dir, last_dir)
         {
-            endpoints.push((p_start, d_start));
-            endpoints.push((curr, d_end));
+            visit(p_start, d_start);
+            visit(curr, d_end);
         }
     };
 
     for seg in path.segments() {
         match seg {
             PathSegment::MoveTo(p) => {
-                flush(&mut endpoints, start, curr, first_dir, last_dir, closed);
+                flush(start, curr, first_dir, last_dir, closed);
                 start = Some(p);
                 curr = p;
                 first_dir = None;
@@ -1396,8 +1394,7 @@ fn extract_open_subpath_endpoints(path: &Path) -> Vec<(Point, (f32, f32))> {
             }
         }
     }
-    flush(&mut endpoints, start, curr, first_dir, last_dir, closed);
-    endpoints
+    flush(start, curr, first_dir, last_dir, closed);
 }
 
 pub(crate) fn build_arrow_caps_path_budgeted(
@@ -1412,12 +1409,14 @@ pub(crate) fn build_arrow_caps_path_budgeted(
     {
         return Ok(None);
     }
-    let endpoints = extract_open_subpath_endpoints(path);
-    if endpoints.is_empty() {
+    let mut endpoint_count = 0_usize;
+    for_each_open_subpath_endpoint(path, |_, _| {
+        endpoint_count = endpoint_count.saturating_add(1);
+    });
+    if endpoint_count == 0 {
         return Ok(None);
     }
-    let est_bytes = endpoints
-        .len()
+    let est_bytes = endpoint_count
         .checked_mul(4)
         .and_then(|n| n.checked_mul(STROKE_PLAIN_SEGMENT_EST_BYTES))
         .ok_or(DesignError::LimitExceeded {
@@ -1431,7 +1430,7 @@ pub(crate) fn build_arrow_caps_path_budgeted(
     let arrow_half_w = w * 1.5;
 
     let mut pb = PathBuilder::new();
-    for (tip, (dx, dy)) in endpoints {
+    for_each_open_subpath_endpoint(path, |tip, (dx, dy)| {
         let perp_x = -dy;
         let perp_y = dx;
         let base_x = tip.x - dx * arrow_len;
@@ -1455,7 +1454,7 @@ pub(crate) fn build_arrow_caps_path_budgeted(
             }
             _ => {}
         }
-    }
+    });
 
     let Some(raw) = pb.finish() else {
         return Ok(None);

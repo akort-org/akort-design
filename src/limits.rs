@@ -237,7 +237,10 @@ impl MemoryReservation {
     }
 
     pub fn absorb(&mut self, mut other: Self) {
-        debug_assert!(Arc::ptr_eq(&self.inner, &other.inner));
+        assert!(
+            Arc::ptr_eq(&self.inner, &other.inner),
+            "MemoryReservation::absorb requires reservations from the same RequestMemoryBudget"
+        );
         if other.bytes > 0 {
             self.bytes = self.bytes.saturating_add(other.bytes);
             other.bytes = 0;

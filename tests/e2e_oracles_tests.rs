@@ -199,6 +199,7 @@ impl OracleEnv {
         assert!(!png.is_empty(), "empty PNG `{lbl}`");
         let img = decode_png_to_rgba(&png, &RequestMemoryBudget::default()).expect("decode PNG");
         assert_eq!((img.width, img.height), dims, "PNG dims mismatch `{lbl}`");
+        b.check(&format!("after render {lbl}"));
         png
     }
 }

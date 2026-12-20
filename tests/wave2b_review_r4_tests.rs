@@ -341,6 +341,28 @@ fn f224_fd_pinned_engine_survives_rename_and_rejects_non_dir() {
     );
     assert!(!ep.join("pinned.txt").exists(), "escaped to symlink target");
 
+    // F234: exercise transactional commit via TxManager after rename+symlink swap.
+    let tx_plan = akort_design::ir::EditPlan {
+        description: "pinned fd tx".to_owned(),
+        writes: vec![akort_design::ir::PlannedFileWrite {
+            rel_path: "tx_pinned.akdesign".to_owned(),
+            contents: b"artboard \"T\" id=\"t\" w=10 h=10\n".to_vec(),
+            precondition: akort_design::ir::FilePrecondition::Absent,
+        }],
+        deletes: Vec::new(),
+    };
+    eng.tx()
+        .commit_edit_plan(&tx_plan)
+        .expect("tx commit via pinned fd");
+    assert_eq!(
+        fs::read(moved.join("tx_pinned.akdesign")).expect("read tx moved"),
+        b"artboard \"T\" id=\"t\" w=10 h=10\n"
+    );
+    assert!(
+        !ep.join("tx_pinned.akdesign").exists() && !ep.join(".akort").exists(),
+        "transactional commit escaped to symlink target"
+    );
+
     let reg = wp.join("regular.txt");
     fs::write(&reg, b"not a dir").expect("write reg");
     let reg_fd =
@@ -396,30 +418,54 @@ fn f225_geometry_projection_backing_capacity_budget_and_retention() {
     assert_eq!(vd.path_winding_rules.len(), 512);
     assert_eq!(vd.baked_stroke_windings.len(), 512);
 
-    let vec_backing = (vd.fill_geometry_blobs.capacity() + vd.stroke_geometry_blobs.capacity())
-        * size_of::<u32>()
-        + (vd.path_commands.capacity()
-            + vd.baked_stroke_paths.capacity()
-            + vd.path_winding_rules.capacity()
-            + vd.baked_stroke_windings.capacity())
-            * size_of::<String>();
-    let str_backing: usize = vd
-        .path_commands
-        .iter()
-        .chain(&vd.baked_stroke_paths)
-        .chain(&vd.path_winding_rules)
-        .chain(&vd.baked_stroke_windings)
-        .chain(vd.winding_rule.iter())
-        .map(String::capacity)
-        .sum();
-    let total_backing = vec_backing + str_backing;
+    let baseline_fig =
+        build_multi_geom_fig(&[("ODD", tiny.clone())], &[("NONZERO", tiny.clone())], 2.0);
+    let base_budget = RequestMemoryBudget::new(32 * 1024 * 1024);
+    let (base_doc, base_assets) =
+        import_fig_with_budget(&baseline_fig, &base_budget).expect("base");
+    drop(base_assets);
+    let base_retained = base_budget.current_bytes();
+    let base_vd = vec_node(&base_doc).vector.as_ref().expect("base_vd");
+    let backing_of = |v: &akort_design::ir::VectorData| {
+        (v.fill_geometry_blobs.capacity() + v.stroke_geometry_blobs.capacity()) * size_of::<u32>()
+            + (v.path_commands.capacity()
+                + v.baked_stroke_paths.capacity()
+                + v.path_winding_rules.capacity()
+                + v.baked_stroke_windings.capacity())
+                * size_of::<String>()
+            + v.path_commands
+                .iter()
+                .chain(&v.baked_stroke_paths)
+                .chain(&v.path_winding_rules)
+                .chain(&v.baked_stroke_windings)
+                .chain(v.winding_rule.iter())
+                .map(String::capacity)
+                .sum::<usize>()
+    };
+    let base_backing = backing_of(base_vd);
+    drop(base_doc);
+
+    let total_backing = backing_of(vd);
+    let delta_backing = total_backing.saturating_sub(base_backing);
+    let delta_retained = roomy.current_bytes().saturating_sub(base_retained);
     assert!(
-        roomy.current_bytes() >= total_backing,
-        "retained {} < backing {total_backing}",
+        roomy.current_bytes() >= total_backing && delta_retained >= delta_backing,
+        "retained {} (delta {delta_retained}) < backing {total_backing} (delta {delta_backing})",
         roomy.current_bytes()
     );
     drop(doc);
     assert_eq!(roomy.current_bytes(), 0);
+
+    // F233: cross-budget absorb must panic even outside debug builds.
+    let b1 = RequestMemoryBudget::new(4096);
+    let b2 = RequestMemoryBudget::new(4096);
+    let cross_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut r1 = b1.try_reserve(16).expect("r1");
+        let r2 = b2.try_reserve(16).expect("r2");
+        r1.absorb(r2);
+    }));
+    assert!(cross_panic.is_err(), "cross-budget absorb must panic");
+    assert_eq!((b1.current_bytes(), b2.current_bytes()), (0, 0));
 
     let tight = RequestMemoryBudget::new(total_backing / 2);
     let err = import_fig_with_budget(&fig, &tight).unwrap_err();
@@ -538,6 +584,32 @@ fn f229_legacy_lossless_stroke_path_preserved_no_double_stroke() {
     vd.baked_stroke_windings.clear();
     vd.stroke_geometry_blobs.clear();
 
+    // F229: direct Rust rasterization of the legacy lossless doc must also not double-stroke.
+    let direct_ws = TempDir::new().expect("direct_ws");
+    let direct_eng = DesignEngine::new(direct_ws.path()).expect("direct_eng");
+    let direct_resolved = direct_eng
+        .resolve_linked_view(&doc, None, None)
+        .expect("resolve legacy");
+    let direct = akort_design::raster::Rasterizer::new_with_cosmic_shaper(
+        &doc,
+        &direct_resolved,
+        &akort_design::assets::WorkspaceAssetStore::new(),
+        direct_eng.shaper(),
+        direct_eng.icons(),
+    )
+    .render_node(&vn_id, &akort_design::raster::RasterOptions::default())
+    .expect("direct legacy render");
+    let dim = &direct.image;
+    let (ddx, ddy) = ((dim.width - 120) / 2, (dim.height - 100) / 2);
+    let dp = |x, y| px(&dim.pixels, dim.width, x + ddx, y + ddy);
+    let dc = dp(60, 50);
+    assert!(dc[2] > 200 && dc[0] < 60 && dc[3] > 200, "direct={dc:?}");
+    assert_eq!(
+        (dp(53, 50)[3], dp(67, 50)[3]),
+        (0, 0),
+        "direct rasterizer double-stroked legacy stroke-path"
+    );
+
     let compiled = compile_fig_with_budget(&doc, &assets, None, &mem).expect("compile");
     let (reimp, _) = import_fig_with_budget(&compiled, &mem).expect("reimp");
     let reimp_vd = vec_node(&reimp).vector.as_ref().expect("reimp vd");
@@ -589,7 +661,10 @@ fn f230_raw_style_paint_decoder_multi_text_styles() {
         );
     }
     let mut expected_doc = doc.clone();
-    for (name, color, tok) in [("S1", c1, "Brand/Primary"), ("S2", c2, "Brand/Secondary")] {
+    for (name, color, tok) in [
+        ("S1", c1, "Brand:Core/Primary"),
+        ("S2", c2, "Brand:Core/Secondary"),
+    ] {
         expected_doc.styles.get_mut(name).unwrap().paints = vec![Paint {
             visible: true,
             opacity: 0.6,
@@ -612,9 +687,11 @@ fn f230_raw_style_paint_decoder_multi_text_styles() {
         ..PreservedFigData::default()
     };
     p.resource_guids
-        .insert("variable:Brand:Primary".into(), vg1);
+        .insert("collection:Brand:Core".into(), WireGuid::new(2, 1));
     p.resource_guids
-        .insert("variable:Brand:Secondary".into(), vg2);
+        .insert("variable:Brand:Core:Primary".into(), vg1);
+    p.resource_guids
+        .insert("variable:Brand:Core:Secondary".into(), vg2);
     p.resource_guids.insert("style:S1".into(), sg1);
     p.resource_guids.insert("style:S2".into(), sg2);
     for (sg, vg, c) in [(sg1, vg1, c1), (sg2, vg2, c2)] {

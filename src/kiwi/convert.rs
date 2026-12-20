@@ -1327,13 +1327,31 @@ fn push_budgeted_rule(
     push_budgeted_vec(vec, owned, budget, res)
 }
 
+fn push_budgeted_string_pair(
+    vec: &mut Vec<(String, u32)>,
+    rule: &str,
+    bidx: u32,
+    budget: &RequestMemoryBudget,
+    res: &mut MemoryReservation,
+) -> DesignResult<()> {
+    reserve_additional(budget, res, rule.len())?;
+    let mut owned = String::with_capacity(rule.len());
+    owned.push_str(rule);
+    if owned.capacity() > rule.len() {
+        reserve_additional(budget, res, owned.capacity() - rule.len())?;
+    }
+    push_budgeted_vec(vec, (owned, bidx), budget, res)
+}
+
+pub(crate) type MatchedStrokeGeometry = (Vec<(String, u32)>, MemoryReservation);
+
 fn match_preserved_stroke_geometry(
     preserved: Option<&PreservedFigData>,
     guid: WireGuid,
     blobs: &BlobTable,
     stroke_path_commands: &[String],
     budget: &RequestMemoryBudget,
-) -> DesignResult<Option<Vec<(String, u32)>>> {
+) -> DesignResult<Option<MatchedStrokeGeometry>> {
     let Some(raw_sg) = preserved
         .and_then(|p| p.raw_node_changes.get(&guid))
         .and_then(primary_raw_nc)
@@ -1346,7 +1364,8 @@ fn match_preserved_stroke_geometry(
         return Ok(None);
     }
     let mut scratch_res = budget.try_reserve(0)?;
-    let mut matched = Vec::with_capacity(stroke_path_commands.len());
+    let mut matched_res = budget.try_reserve(0)?;
+    let mut matched: Vec<(String, u32)> = Vec::new();
     let mut decoded_idx = 0_usize;
     for entry in raw_sg {
         let Some(bidx) = entry
@@ -1374,13 +1393,86 @@ fn match_preserved_stroke_geometry(
         let rule = entry
             .get("windingRule")
             .and_then(serde_json::Value::as_str)
-            .unwrap_or("NONZERO")
-            .to_owned();
-        matched.push((rule, bidx));
+            .unwrap_or("NONZERO");
+        push_budgeted_string_pair(&mut matched, rule, bidx, budget, &mut matched_res)?;
         decoded_idx += 1;
     }
     if decoded_idx == stroke_path_commands.len() && !matched.is_empty() {
-        Ok(Some(matched))
+        Ok(Some((matched, matched_res)))
+    } else {
+        Ok(None)
+    }
+}
+
+pub(crate) fn match_preserved_stroke_geometry_from_preserved(
+    preserved: &PreservedFigData,
+    guid: WireGuid,
+    stroke_path_commands: &[String],
+    budget: &RequestMemoryBudget,
+) -> DesignResult<Option<MatchedStrokeGeometry>> {
+    let Some(raw_sg) = preserved
+        .raw_node_changes
+        .get(&guid)
+        .and_then(primary_raw_nc)
+        .and_then(|raw| raw.get("strokeGeometry"))
+        .and_then(serde_json::Value::as_array)
+    else {
+        return Ok(None);
+    };
+    if raw_sg.is_empty() {
+        return Ok(None);
+    }
+    let mut scratch_res = budget.try_reserve(0)?;
+    let mut matched_res = budget.try_reserve(0)?;
+    let mut matched: Vec<(String, u32)> = Vec::new();
+    let mut decoded_idx = 0_usize;
+    for entry in raw_sg {
+        let Some(bidx) = entry
+            .get("commandsBlob")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+        else {
+            continue;
+        };
+        let Some(raw_blob) = preserved.blobs.get(&bidx) else {
+            return Ok(None);
+        };
+        let est_decoded = (raw_blob.bytes_b64.len() / 4)
+            .saturating_mul(3)
+            .saturating_add(3);
+        let mut blob_res = budget.try_reserve(est_decoded)?;
+        let Ok(blob) = BASE64_STANDARD.decode(&raw_blob.bytes_b64) else {
+            return Ok(None);
+        };
+        if blob.capacity() > est_decoded {
+            reserve_additional(budget, &mut blob_res, blob.capacity() - est_decoded)?;
+        }
+        if blob.is_empty() {
+            return Ok(None);
+        }
+        let decoded = decode_commands_blob_with_budget(&blob, budget, &mut scratch_res)?;
+        drop(blob);
+        drop(blob_res);
+        let Some(cmd) = decoded else {
+            continue;
+        };
+        let same = stroke_path_commands
+            .get(decoded_idx)
+            .is_some_and(|expected| expected == &cmd);
+        drop(cmd);
+        scratch_res.resize(0)?;
+        if !same {
+            return Ok(None);
+        }
+        let rule = entry
+            .get("windingRule")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("NONZERO");
+        push_budgeted_string_pair(&mut matched, rule, bidx, budget, &mut matched_res)?;
+        decoded_idx += 1;
+    }
+    if decoded_idx == stroke_path_commands.len() && !matched.is_empty() {
+        Ok(Some((matched, matched_res)))
     } else {
         Ok(None)
     }
@@ -3133,18 +3225,87 @@ pub(crate) struct RawStylePaintDecoder<'a> {
     var_guid_to_token: BTreeMap<WireGuid, String>,
 }
 
+fn guid_from_json(val: &serde_json::Value) -> Option<WireGuid> {
+    let s = val
+        .get("sessionID")?
+        .as_u64()
+        .and_then(|v| u32::try_from(v).ok())?;
+    let l = val
+        .get("localID")?
+        .as_u64()
+        .and_then(|v| u32::try_from(v).ok())?;
+    Some(WireGuid::new(s, l))
+}
+
 impl<'a> RawStylePaintDecoder<'a> {
     pub(crate) fn new(preserved: &'a PreservedFigData) -> Self {
+        let mut col_guid_to_name: BTreeMap<WireGuid, String> = BTreeMap::new();
+        for (&guid, raw) in &preserved.raw_node_changes {
+            let Some(nc) = primary_raw_nc(raw) else {
+                continue;
+            };
+            if nc.get("type").and_then(serde_json::Value::as_str) == Some("VARIABLE_SET") {
+                let name = nc
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("Variables");
+                col_guid_to_name.insert(guid, name.to_owned());
+            }
+        }
+        let mut known_cols: Vec<&str> = preserved
+            .resource_guids
+            .keys()
+            .filter_map(|k| k.strip_prefix("collection:"))
+            .collect();
+        known_cols.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        known_cols.dedup();
+
         let mut var_guid_to_token: BTreeMap<WireGuid, String> = BTreeMap::new();
+        for (&guid, raw) in &preserved.raw_node_changes {
+            let Some(nc) = primary_raw_nc(raw) else {
+                continue;
+            };
+            if nc.get("type").and_then(serde_json::Value::as_str) != Some("VARIABLE") {
+                continue;
+            }
+            let col_guid = nc
+                .get("variableSetID")
+                .and_then(|vs| vs.get("guid"))
+                .and_then(guid_from_json)
+                .or_else(|| {
+                    nc.get("parentIndex")
+                        .and_then(|pi| pi.get("guid"))
+                        .and_then(guid_from_json)
+                });
+            let Some(col_name) = col_guid.and_then(|cg| col_guid_to_name.get(&cg)) else {
+                continue;
+            };
+            let var_name = nc
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("variable");
+            var_guid_to_token.insert(guid, format!("{col_name}/{var_name}"));
+        }
+
         for (k, &vg) in &preserved.resource_guids {
+            if var_guid_to_token.contains_key(&vg) {
+                continue;
+            }
             if let Some(rest) = k
                 .strip_prefix("variable:")
                 .or_else(|| k.strip_prefix("var:"))
             {
-                let token = match rest.split_once(':') {
-                    Some((col, name)) => format!("{col}/{name}"),
-                    None => rest.to_owned(),
-                };
+                let token = known_cols
+                    .iter()
+                    .find_map(|col| {
+                        rest.strip_prefix(col)
+                            .and_then(|tail| tail.strip_prefix(':'))
+                            .map(|var| format!("{col}/{var}"))
+                    })
+                    .unwrap_or_else(|| match rest.split_once(':') {
+                        Some((col, name)) => format!("{col}/{name}"),
+                        None => rest.to_owned(),
+                    });
                 var_guid_to_token.insert(vg, token);
             }
         }
@@ -7959,13 +8120,15 @@ pub fn compile_fig_with_budget(
                         }
                         nc.insert("strokeGeometry".to_owned(), KiwiValue::Array(sg));
                     } else if !vec_data.stroke_path_commands.is_empty() {
-                        if let Some(preserved_sg) = match_preserved_stroke_geometry(
-                            preserved,
-                            guid,
-                            &blobs,
-                            &vec_data.stroke_path_commands,
-                            budget,
-                        )? {
+                        if let Some((preserved_sg, _preserved_sg_res)) =
+                            match_preserved_stroke_geometry(
+                                preserved,
+                                guid,
+                                &blobs,
+                                &vec_data.stroke_path_commands,
+                                budget,
+                            )?
+                        {
                             let sg: Vec<KiwiValue> = preserved_sg
                                 .into_iter()
                                 .map(|(rule, idx)| {

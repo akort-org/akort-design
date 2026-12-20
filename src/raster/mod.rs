@@ -1881,7 +1881,7 @@ impl<'a> RenderSession<'a> {
                 self.render_icon(target, node, w, h, world_ts, clip_mask)?;
             }
             _ => {
-                let baked_stroke_paths: Option<Vec<(Path, FillRule)>> = if node.kind
+                let mut baked_stroke_paths: Option<Vec<(Path, FillRule)>> = if node.kind
                     == NodeKind::Vector
                     && let Some(vec_data) = node.vector.as_ref()
                     && !vec_data.baked_stroke_paths.is_empty()
@@ -1902,6 +1902,35 @@ impl<'a> RenderSession<'a> {
                 } else {
                     None
                 };
+                if baked_stroke_paths.is_none()
+                    && node.kind == NodeKind::Vector
+                    && let Some(vec_data) = node.vector.as_ref()
+                    && !vec_data.stroke_path_commands.is_empty()
+                    && let Some(preserved) = self.rasterizer.doc.preserved.as_ref()
+                    && let Some(guid) = node
+                        .wire_guid
+                        .or_else(|| preserved.source_to_wire.get(&node.id).copied())
+                    && let Some((matched, _matched_res)) =
+                        crate::kiwi::convert::match_preserved_stroke_geometry_from_preserved(
+                            preserved,
+                            guid,
+                            &vec_data.stroke_path_commands,
+                            &self.budget,
+                        )?
+                {
+                    let paths: Vec<(Path, FillRule)> = vec_data
+                        .stroke_path_commands
+                        .iter()
+                        .zip(matched.iter())
+                        .filter_map(|(cmd, (rule, _))| {
+                            build_vector_path(std::slice::from_ref(cmd))
+                                .map(|p| (p, fill_rule_from_str(rule)))
+                        })
+                        .collect();
+                    if !paths.is_empty() {
+                        baked_stroke_paths = Some(paths);
+                    }
+                }
                 let vector_stroke_path =
                     if node.kind == NodeKind::Vector && baked_stroke_paths.is_none() {
                         node.vector

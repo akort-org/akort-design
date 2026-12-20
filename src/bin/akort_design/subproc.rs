@@ -303,20 +303,25 @@ pub fn run_bounded_command(
                 guard.reaped = true;
                 guard.kill_pgroup_now();
                 exit_status = Some(status);
+                if Instant::now() >= opts.deadline {
+                    guard.kill_now();
+                    drop((stdout_pipe, stderr_pipe));
+                    return Err(timeout_err());
+                }
                 poll_ms = 5;
                 continue;
-            }
-            if let Some(status) = exit_status
-                && out_cap.eof
-                && err_cap.eof
-            {
-                return Ok((status, out_cap.retained, err_cap.retained));
             }
             let now = Instant::now();
             if now >= opts.deadline {
                 guard.kill_now();
                 drop((stdout_pipe, stderr_pipe));
                 return Err(timeout_err());
+            }
+            if let Some(status) = exit_status
+                && out_cap.eof
+                && err_cap.eof
+            {
+                return Ok((status, out_cap.retained, err_cap.retained));
             }
             if made_progress {
                 poll_ms = 5;

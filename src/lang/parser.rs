@@ -1944,6 +1944,21 @@ impl<'a> Parser<'a> {
                 let v = node.vector.get_or_insert_with(VectorData::default);
                 v.stroke_path_commands = cmds;
             }
+            "baked-stroke-path" => {
+                let cmd = self.expect_string("vector baked stroke path")?;
+                let v = node.vector.get_or_insert_with(VectorData::default);
+                v.baked_stroke_paths.push(cmd);
+            }
+            "baked-stroke-paths" => {
+                let cmds = self.parse_string_array("vector baked stroke paths")?;
+                let v = node.vector.get_or_insert_with(VectorData::default);
+                v.baked_stroke_paths = cmds;
+            }
+            "baked-stroke-windings" => {
+                let rules = self.parse_string_array("vector baked stroke windings")?;
+                let v = node.vector.get_or_insert_with(VectorData::default);
+                v.baked_stroke_windings = rules;
+            }
             "winding" => {
                 let w = self.expect_ident_or_string("winding rule")?;
                 let v = node.vector.get_or_insert_with(VectorData::default);

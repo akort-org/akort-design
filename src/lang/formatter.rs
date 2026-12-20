@@ -880,6 +880,8 @@ fn format_node(
         if vec_data.path_commands.is_empty()
             && vec_data.path_winding_rules.is_empty()
             && vec_data.stroke_path_commands.is_empty()
+            && vec_data.baked_stroke_paths.is_empty()
+            && vec_data.baked_stroke_windings.is_empty()
             && vec_data.winding_rule.is_none()
             && vec_data.network_blob_index.is_none()
             && vec_data.fill_geometry_blobs.is_empty()
@@ -921,6 +923,32 @@ fn format_node(
                     out.push_str(", ");
                 }
                 let _ = write!(out, "\"{}\"", escape_str(cmd));
+            }
+            out.push(']');
+        }
+        if vec_data.baked_stroke_paths.len() == 1 {
+            let _ = write!(
+                out,
+                " baked-stroke-path=\"{}\"",
+                escape_str(&vec_data.baked_stroke_paths[0])
+            );
+        } else if !vec_data.baked_stroke_paths.is_empty() {
+            out.push_str(" baked-stroke-paths=[");
+            for (i, cmd) in vec_data.baked_stroke_paths.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                let _ = write!(out, "\"{}\"", escape_str(cmd));
+            }
+            out.push(']');
+        }
+        if !vec_data.baked_stroke_windings.is_empty() {
+            out.push_str(" baked-stroke-windings=[");
+            for (i, rule) in vec_data.baked_stroke_windings.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                let _ = write!(out, "\"{}\"", escape_str(rule));
             }
             out.push(']');
         }

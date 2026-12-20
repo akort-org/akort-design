@@ -118,6 +118,14 @@ impl PassBudget {
         assert!(now < self.deadline, "`{}` > {s}s at `{stage}`", self.label);
         self.deadline.saturating_duration_since(now)
     }
+
+    fn sub(&self, slice: Duration) -> Self {
+        Self {
+            label: self.label,
+            deadline: (Instant::now() + slice).min(self.deadline),
+            total: slice,
+        }
+    }
 }
 
 struct OracleEnv {
@@ -655,14 +663,16 @@ fn mutate_one_px(dir: &Path, entry: &str, root_id: &str) {
 fn oracle_a_skia_exact_zero_rgba_single_split_overrides_and_mutation() {
     let env = load_env();
     let tmp = TempDir::new().expect("tempdir");
+    let p = tmp.path();
 
     let ref_b = PassBudget::start("oracle-a-ref", env.pass_budget());
     let mut refs = BTreeMap::new();
     for (i, t) in env.targets.iter().enumerate() {
+        let tb = ref_b.sub(env.target_slice());
         let fig = env.repo_root.join(&t.file);
-        let out = tmp.path().join(format!("ref_{i}_{}.png", t.name));
+        let out = p.join(format!("ref_{i}_{}.png", t.name));
         let lbl = format!("ref {}/{}", t.suite, t.name);
-        let png = env.op_render(&fig, &t.node_id, (t.width, t.height), &out, &ref_b, &lbl);
+        let png = env.op_render(&fig, &t.node_id, (t.width, t.height), &out, &tb, &lbl);
         refs.insert((t.suite.clone(), t.name.clone()), png);
     }
 
@@ -673,22 +683,21 @@ fn oracle_a_skia_exact_zero_rgba_single_split_overrides_and_mutation() {
     ] {
         let b = PassBudget::start(plbl, env.pass_budget());
         for (suite, fig) in &env.suites {
-            let dir = tmp.path().join(format!("{}_{suite}", layout.tag()));
-            let out = tmp.path().join(format!("{}_{suite}.fig", layout.tag()));
+            let dir = p.join(format!("{}_{suite}", layout.tag()));
+            let out = p.join(format!("{}_{suite}.fig", layout.tag()));
             compiled.insert(
                 (layout, suite.clone()),
                 import_and_build(layout, fig, suite, &dir, &out, env.build_slice(), &b),
             );
         }
         for (i, t) in env.targets.iter().enumerate() {
+            let tb = b.sub(env.target_slice());
             let cs = &compiled[&(layout, t.suite.clone())];
-            let out = tmp
-                .path()
-                .join(format!("{}_{i}_{}.png", layout.tag(), t.name));
+            let out = p.join(format!("{}_{i}_{}.png", layout.tag(), t.name));
             let lbl = format!("{} {}/{}", layout.tag(), t.suite, t.name);
-            let got = env.op_render(&cs.fig, &t.node_id, (t.width, t.height), &out, &b, &lbl);
+            let got = env.op_render(&cs.fig, &t.node_id, (t.width, t.height), &out, &tb, &lbl);
             assert_zero_rgba(&got, &refs[&(t.suite.clone(), t.name.clone())], &lbl);
-            b.check(&format!("after compare {lbl}"));
+            tb.check(&format!("after compare {lbl}"));
         }
     }
 
@@ -702,14 +711,11 @@ fn oracle_a_skia_exact_zero_rgba_single_split_overrides_and_mutation() {
     for layout in [Layout::Single, Layout::Split] {
         let base = &compiled[&(layout, "mode_override_ref".to_owned())];
         for t in &mor {
+            let tb = app_b.sub(env.target_slice());
             let in_id = t.input_node_id.as_deref().expect("input_node_id");
             assert_ne!(in_id, t.node_id);
-            let out_fig = tmp
-                .path()
-                .join(format!("app_{}_{}.fig", layout.tag(), t.name));
-            let out_png = tmp
-                .path()
-                .join(format!("app_{}_{}.png", layout.tag(), t.name));
+            let out_fig = p.join(format!("app_{}_{}.fig", layout.tag(), t.name));
+            let out_png = p.join(format!("app_{}_{}.png", layout.tag(), t.name));
             if let (Some(col), Some(mode)) = (t.mode_collection.as_deref(), t.mode.as_deref()) {
                 let m_arg = format!("{col}={mode}");
                 let lbl = format!("mode {} {} ({m_arg})", layout.tag(), t.name);
@@ -719,7 +725,7 @@ fn oracle_a_skia_exact_zero_rgba_single_split_overrides_and_mutation() {
                     &out_fig,
                     &["--mode", &m_arg],
                     env.build_slice(),
-                    &app_b,
+                    &tb,
                     &lbl,
                 );
             } else if let (Some(ot), Some(of), Some(ox)) = (
@@ -727,7 +733,7 @@ fn oracle_a_skia_exact_zero_rgba_single_split_overrides_and_mutation() {
                 t.override_fill.as_deref(),
                 t.override_text.as_deref(),
             ) {
-                let edit = tmp.path().join(format!("ov_{}_{}", layout.tag(), t.name));
+                let edit = p.join(format!("ov_{}_{}", layout.tag(), t.name));
                 copy_ws(&base.work_dir, &edit);
                 apply_override_edit(&edit, layout, in_id, ot, of, ox);
                 let lbl = format!("override {} {}", layout.tag(), t.name);
@@ -737,7 +743,7 @@ fn oracle_a_skia_exact_zero_rgba_single_split_overrides_and_mutation() {
                     &out_fig,
                     &[],
                     env.build_slice(),
-                    &app_b,
+                    &tb,
                     &lbl,
                 );
             } else {
@@ -752,41 +758,43 @@ fn oracle_a_skia_exact_zero_rgba_single_split_overrides_and_mutation() {
                 t.name,
                 t.node_id
             );
-            let got = env.op_render(&out_fig, in_id, (t.width, t.height), &out_png, &app_b, &lbl);
+            let got = env.op_render(&out_fig, in_id, (t.width, t.height), &out_png, &tb, &lbl);
             assert_zero_rgba(&got, &refs[&(t.suite.clone(), t.name.clone())], &lbl);
-            app_b.check(&format!("after compare {lbl}"));
+            tb.check(&format!("after compare {lbl}"));
         }
     }
 
     let mut_b = PassBudget::start("oracle-a-mutation", env.stage_budget(1));
+    let tb = mut_b.sub(env.target_slice());
     let ks = env
         .targets
         .iter()
         .find(|t| t.suite == "kitchen_sink")
         .expect("ks target");
     let base_ks = &compiled[&(Layout::Single, "kitchen_sink".to_owned())];
-    let mut_dir = tmp.path().join("mut_single_ks");
+    let mut_dir = p.join("mut_single_ks");
     copy_ws(&base_ks.work_dir, &mut_dir);
     mutate_one_px(&mut_dir, &base_ks.entry, &ks.node_id);
-    let mut_fig = tmp.path().join("mut_ks.fig");
+    let mut_fig = p.join("mut_ks.fig");
     build_ws(
         &mut_dir,
         &base_ks.entry,
         &mut_fig,
         &[],
         env.build_slice(),
-        &mut_b,
+        &tb,
         "build 1px mutation",
     );
-    let out_p = tmp.path().join("mut_ks.png");
+    let out_p = p.join("mut_ks.png");
     let mut_png = env.op_render(
         &mut_fig,
         &ks.node_id,
         (ks.width, ks.height),
         &out_p,
-        &mut_b,
+        &tb,
         "mut",
     );
+    tb.check("after compare mut");
     let mem = RequestMemoryBudget::default();
     let a = decode_png_to_rgba(&mut_png, &mem).expect("decode mut");
     let b =
@@ -880,6 +888,7 @@ fn oracle_b_second_roundtrip_sha256_and_canonical_tree_determinism() {
 fn oracle_c_pure_rust_raster_vs_openpencil_skia_parity() {
     let env = load_env();
     let tmp = TempDir::new().expect("tempdir");
+    let p = tmp.path();
     let mut worst_diff: (f64, String) = (-1.0, String::new());
     let mut lowest_ssim: (f64, String) = (2.0, String::new());
 
@@ -890,8 +899,8 @@ fn oracle_c_pure_rust_raster_vs_openpencil_skia_parity() {
         let b = PassBudget::start(plbl, env.pass_budget());
         let mut suites = BTreeMap::new();
         for (suite, orig) in &env.suites {
-            let dir = tmp.path().join(format!("{}_{suite}", layout.tag()));
-            let out = tmp.path().join(format!("{}_{suite}.fig", layout.tag()));
+            let dir = p.join(format!("{}_{suite}", layout.tag()));
+            let out = p.join(format!("{}_{suite}.fig", layout.tag()));
             suites.insert(
                 suite.clone(),
                 import_and_build(layout, orig, suite, &dir, &out, env.build_slice(), &b),
@@ -899,25 +908,15 @@ fn oracle_c_pure_rust_raster_vs_openpencil_skia_parity() {
         }
         for (i, t) in env.targets.iter().enumerate() {
             let cs = &suites[&t.suite];
-            let target_b = PassBudget {
-                label: plbl,
-                deadline: (Instant::now() + env.target_slice()).min(b.deadline),
-                total: env.target_slice(),
-            };
-            let rust_p = tmp
-                .path()
-                .join(format!("rust_{}_{i}_{}.png", layout.tag(), t.name));
+            let tb = b.sub(env.target_slice());
+            let rust_p = p.join(format!("rust_{}_{i}_{}.png", layout.tag(), t.name));
             let (rs, rp) = (pstr(&cs.work_dir), pstr(&rust_p));
             let args = [
                 "--root", &rs, "--json", "render", &cs.entry, "--node", &t.node_id, "-f", "png",
                 "-o", &rp,
             ];
-            let out = run_akort(
-                &args,
-                env.target_slice(),
-                &target_b,
-                &format!("rust {} {}/{}", layout.tag(), t.suite, t.name),
-            );
+            let rlbl = format!("rust {} {}/{}", layout.tag(), t.suite, t.name);
+            let out = run_akort(&args, env.target_slice(), &tb, &rlbl);
             let meta: Value = serde_json::from_str(&out.stdout).expect("render JSON");
             assert_eq!(
                 meta.get("compiled_fig_sha256").and_then(Value::as_str),
@@ -926,18 +925,10 @@ fn oracle_c_pure_rust_raster_vs_openpencil_skia_parity() {
             let rust_png = fs::read(&rust_p).expect("read rust PNG");
             assert!(!rust_png.is_empty(), "empty rust PNG");
 
-            let skia_p = tmp
-                .path()
-                .join(format!("skia_{}_{i}_{}.png", layout.tag(), t.name));
+            let skia_p = p.join(format!("skia_{}_{i}_{}.png", layout.tag(), t.name));
             let lbl = format!("skia {} {}/{}", layout.tag(), t.suite, t.name);
-            let skia_png = env.op_render(
-                &cs.fig,
-                &t.node_id,
-                (t.width, t.height),
-                &skia_p,
-                &target_b,
-                &lbl,
-            );
+            let skia_png =
+                env.op_render(&cs.fig, &t.node_id, (t.width, t.height), &skia_p, &tb, &lbl);
 
             let pt = ParityTarget {
                 name: format!("{}__{}__{}", layout.tag(), t.suite, t.name),
@@ -977,7 +968,7 @@ fn oracle_c_pure_rust_raster_vs_openpencil_skia_parity() {
                 d.ssim,
                 rep.diagnostics
             );
-            target_b.check(&format!("after compare {}", pt.name));
+            tb.check(&format!("after compare {}", pt.name));
         }
     }
     eprintln!(

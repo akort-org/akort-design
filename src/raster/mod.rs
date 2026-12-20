@@ -1881,15 +1881,40 @@ impl<'a> RenderSession<'a> {
                 self.render_icon(target, node, w, h, world_ts, clip_mask)?;
             }
             _ => {
-                let vector_stroke_path = if node.kind == NodeKind::Vector {
-                    node.vector
-                        .as_ref()
-                        .filter(|v| !v.stroke_path_commands.is_empty())
-                        .and_then(|v| build_vector_path(&v.stroke_path_commands))
+                let baked_stroke_paths: Option<Vec<(Path, FillRule)>> = if node.kind
+                    == NodeKind::Vector
+                    && let Some(vec_data) = node.vector.as_ref()
+                    && !vec_data.baked_stroke_paths.is_empty()
+                {
+                    let paths: Vec<(Path, FillRule)> = vec_data
+                        .baked_stroke_paths
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, cmd)| {
+                            let rule = vec_data
+                                .baked_stroke_windings
+                                .get(i)
+                                .map_or(fill_rule, |w| fill_rule_from_str(w));
+                            build_vector_path(std::slice::from_ref(cmd)).map(|p| (p, rule))
+                        })
+                        .collect();
+                    (!paths.is_empty()).then_some(paths)
                 } else {
                     None
                 };
-                if shape_path.is_some() || vector_stroke_path.is_some() {
+                let vector_stroke_path =
+                    if node.kind == NodeKind::Vector && baked_stroke_paths.is_none() {
+                        node.vector
+                            .as_ref()
+                            .filter(|v| !v.stroke_path_commands.is_empty())
+                            .and_then(|v| build_vector_path(&v.stroke_path_commands))
+                    } else {
+                        None
+                    };
+                if shape_path.is_some()
+                    || baked_stroke_paths.is_some()
+                    || vector_stroke_path.is_some()
+                {
                     if let Some(path) = &shape_path {
                         let mixed_fill_paths: Option<Vec<(Path, FillRule)>> = if node.kind
                             == NodeKind::Vector
@@ -1977,19 +2002,60 @@ impl<'a> RenderSession<'a> {
                     } else {
                         collect_node_paint_diagnostics(node, true, false, &mut self.diagnostics);
                     }
-                    if let Some(stroke_path) = vector_stroke_path.as_ref().or(shape_path.as_ref()) {
+                    if let Some(baked) = &baked_stroke_paths {
                         for stroke in &node.strokes {
-                            self.dispatch_paint_stroke(
-                                target,
-                                stroke_path,
-                                fill_rule,
-                                world_ts,
-                                w,
-                                h,
-                                clip_mask,
-                                node,
-                                stroke,
-                            )?;
+                            if !stroke.paint.visible || stroke.paint.opacity <= 0.0 {
+                                continue;
+                            }
+                            for (sub_path, sub_rule) in baked {
+                                self.dispatch_paint_fill(
+                                    target,
+                                    sub_path,
+                                    *sub_rule,
+                                    world_ts,
+                                    w,
+                                    h,
+                                    clip_mask,
+                                    &stroke.paint,
+                                    node.id.as_str(),
+                                )?;
+                            }
+                        }
+                    } else if let Some(stroke_path) =
+                        vector_stroke_path.as_ref().or(shape_path.as_ref())
+                    {
+                        let force_center = vector_stroke_path.is_some()
+                            && !stroke_path
+                                .segments()
+                                .any(|s| matches!(s, PathSegment::Close));
+                        for stroke in &node.strokes {
+                            if force_center && stroke.align != StrokeAlign::Center {
+                                let mut centered = stroke.clone();
+                                centered.align = StrokeAlign::Center;
+                                self.dispatch_paint_stroke(
+                                    target,
+                                    stroke_path,
+                                    fill_rule,
+                                    world_ts,
+                                    w,
+                                    h,
+                                    clip_mask,
+                                    node,
+                                    &centered,
+                                )?;
+                            } else {
+                                self.dispatch_paint_stroke(
+                                    target,
+                                    stroke_path,
+                                    fill_rule,
+                                    world_ts,
+                                    w,
+                                    h,
+                                    clip_mask,
+                                    node,
+                                    stroke,
+                                )?;
+                            }
                         }
                     }
                 } else {

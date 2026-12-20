@@ -8,6 +8,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use std::fs::OpenOptions;
 #[cfg(unix)]
 use std::os::fd::OwnedFd;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 
 #[cfg(unix)]
 use rustix::fs::{AtFlags, FileType, Mode, OFlags};
@@ -356,15 +358,6 @@ pub fn create_private_temp_dir(prefix: &str) -> DesignResult<PrivateTempDir> {
     )))
 }
 
-pub fn read_file_capped_lossy(path: &Path, max_bytes: usize) -> String {
-    let Ok((file, _)) = open_regular_nonblock(path) else {
-        return String::new();
-    };
-    let mut buf = Vec::new();
-    let _ = file.take(max_bytes as u64).read_to_end(&mut buf);
-    String::from_utf8_lossy(&buf).into_owned()
-}
-
 fn path_outside_root(path: &str, reason: &str) -> DesignError {
     DesignError::PathOutsideRoot {
         path: path.to_owned(),
@@ -401,54 +394,178 @@ pub fn validate_jailed_rel_components(raw: &str) -> DesignResult<Vec<String>> {
     Ok(parts)
 }
 
-pub fn ensure_jailed_subdir(canon_root: &Path, parts: &[String]) -> DesignResult<PathBuf> {
-    let mut cur = canon_root.to_path_buf();
-    for seg in parts {
-        cur.push(seg);
-        match fs::symlink_metadata(&cur) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(path_outside_root(
-                        &cur.to_string_lossy(),
-                        "symlink directory component inside --root is forbidden",
-                    ));
-                }
-                if !meta.file_type().is_dir() {
-                    return Err(DesignError::InvalidParams(format!(
-                        "output path component `{}` is not a directory",
-                        cur.display()
-                    )));
-                }
-            }
-            Err(err) if err.kind() == ErrorKind::NotFound => {
-                match fs::create_dir(&cur) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
-                    Err(e) => return Err(DesignError::Io(e)),
-                }
-                let meta = fs::symlink_metadata(&cur)?;
-                if meta.file_type().is_symlink() {
-                    return Err(path_outside_root(
-                        &cur.to_string_lossy(),
-                        "symlink directory component inside --root is forbidden",
-                    ));
-                }
-                if !meta.file_type().is_dir() {
-                    return Err(DesignError::InvalidParams(format!(
-                        "output path component `{}` is not a directory",
-                        cur.display()
-                    )));
-                }
-            }
-            Err(err) => return Err(DesignError::Io(err)),
+pub fn is_existing_jailed_dir(root: &Path, parts: &[String]) -> bool {
+    #[cfg(unix)]
+    {
+        let Ok(mut cur_fd) = retry_on_intr(|| {
+            rustix::fs::open(
+                root,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+        }) else {
+            return false;
+        };
+        let step_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        for seg in parts {
+            let Ok(next_fd) = retry_on_intr(|| {
+                rustix::fs::openat(&cur_fd, seg.as_str(), step_flags, Mode::empty())
+            }) else {
+                return false;
+            };
+            cur_fd = next_fd;
         }
+        true
     }
-    let canon_dest = fs::canonicalize(&cur)?;
-    if canon_dest.strip_prefix(canon_root).is_err() {
-        return Err(path_outside_root(
-            &cur.to_string_lossy(),
-            "resolved output directory escapes --root",
-        ));
+    #[cfg(not(unix))]
+    {
+        let mut cur = root.to_path_buf();
+        if !cur.is_dir() {
+            return false;
+        }
+        for seg in parts {
+            cur.push(seg);
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) if !meta.file_type().is_symlink() && meta.file_type().is_dir() => {}
+                _ => return false,
+            }
+        }
+        true
     }
-    Ok(canon_dest)
+}
+
+#[cfg(unix)]
+fn map_subdir_err(err: Errno, parent_fd: &OwnedFd, seg: &str, path: &Path) -> DesignError {
+    match err {
+        Errno::LOOP | Errno::MLINK => path_outside_root(
+            &path.to_string_lossy(),
+            "symlink directory component inside --root is forbidden",
+        ),
+        Errno::NOTDIR => {
+            if rustix::fs::statat(parent_fd, seg, AtFlags::SYMLINK_NOFOLLOW)
+                .is_ok_and(|st| FileType::from_raw_mode(st.st_mode) == FileType::Symlink)
+            {
+                path_outside_root(
+                    &path.to_string_lossy(),
+                    "symlink directory component inside --root is forbidden",
+                )
+            } else {
+                DesignError::InvalidParams(format!(
+                    "output path component `{}` is not a directory",
+                    path.display()
+                ))
+            }
+        }
+        other => DesignError::Io(other.into()),
+    }
+}
+
+pub fn ensure_jailed_subdir(canon_root: &Path, parts: &[String]) -> DesignResult<PathBuf> {
+    #[cfg(unix)]
+    {
+        let mut cur_fd = retry_on_intr(|| {
+            rustix::fs::open(
+                canon_root,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+        })
+        .map_err(|err| DesignError::Io(err.into()))?;
+        let step_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let dir_mode = Mode::RWXU | Mode::RGRP | Mode::XGRP | Mode::ROTH | Mode::XOTH;
+        let mut cur_path = canon_root.to_path_buf();
+        for seg in parts {
+            cur_path.push(seg);
+            let next_fd = match retry_on_intr(|| {
+                rustix::fs::openat(&cur_fd, seg.as_str(), step_flags, Mode::empty())
+            }) {
+                Ok(fd) => fd,
+                Err(Errno::NOENT) => {
+                    match retry_on_intr(|| rustix::fs::mkdirat(&cur_fd, seg.as_str(), dir_mode)) {
+                        Ok(()) | Err(Errno::EXIST) => {}
+                        Err(err) => return Err(map_subdir_err(err, &cur_fd, seg, &cur_path)),
+                    }
+                    retry_on_intr(|| {
+                        rustix::fs::openat(&cur_fd, seg.as_str(), step_flags, Mode::empty())
+                    })
+                    .map_err(|err| map_subdir_err(err, &cur_fd, seg, &cur_path))?
+                }
+                Err(err) => return Err(map_subdir_err(err, &cur_fd, seg, &cur_path)),
+            };
+            cur_fd = next_fd;
+        }
+        let canon_dest = fs::canonicalize(&cur_path)?;
+        if canon_dest.strip_prefix(canon_root).is_err() {
+            return Err(path_outside_root(
+                &cur_path.to_string_lossy(),
+                "resolved output directory escapes --root",
+            ));
+        }
+        let fd_st = rustix::fs::fstat(&cur_fd).map_err(|err| DesignError::Io(err.into()))?;
+        let dest_meta = fs::symlink_metadata(&canon_dest)?;
+        if FileType::from_raw_mode(fd_st.st_mode) != FileType::Directory
+            || !dest_meta.file_type().is_dir()
+            || i128::from(fd_st.st_dev) != i128::from(dest_meta.dev())
+            || i128::from(fd_st.st_ino) != i128::from(dest_meta.ino())
+        {
+            return Err(path_outside_root(
+                &cur_path.to_string_lossy(),
+                "resolved output directory changed during verification",
+            ));
+        }
+        Ok(canon_dest)
+    }
+
+    #[cfg(not(unix))]
+    {
+        let mut cur = canon_root.to_path_buf();
+        for seg in parts {
+            cur.push(seg);
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(path_outside_root(
+                            &cur.to_string_lossy(),
+                            "symlink directory component inside --root is forbidden",
+                        ));
+                    }
+                    if !meta.file_type().is_dir() {
+                        return Err(DesignError::InvalidParams(format!(
+                            "output path component `{}` is not a directory",
+                            cur.display()
+                        )));
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::NotFound => {
+                    match fs::create_dir(&cur) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+                        Err(e) => return Err(DesignError::Io(e)),
+                    }
+                    let meta = fs::symlink_metadata(&cur)?;
+                    if meta.file_type().is_symlink() {
+                        return Err(path_outside_root(
+                            &cur.to_string_lossy(),
+                            "symlink directory component inside --root is forbidden",
+                        ));
+                    }
+                    if !meta.file_type().is_dir() {
+                        return Err(DesignError::InvalidParams(format!(
+                            "output path component `{}` is not a directory",
+                            cur.display()
+                        )));
+                    }
+                }
+                Err(err) => return Err(DesignError::Io(err)),
+            }
+        }
+        let canon_dest = fs::canonicalize(&cur)?;
+        if canon_dest.strip_prefix(canon_root).is_err() {
+            return Err(path_outside_root(
+                &cur.to_string_lossy(),
+                "resolved output directory escapes --root",
+            ));
+        }
+        Ok(canon_dest)
+    }
 }

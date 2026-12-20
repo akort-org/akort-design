@@ -1,8 +1,11 @@
 use std::collections::BTreeMap;
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use akort_design::assets::read_bytes_budgeted;
@@ -28,7 +31,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::args::{ParsedCmd, invalid_param, print_json};
-use crate::io_util::{self, PrivateTempDir, write_file_atomic};
+use crate::io_util::{self, write_file_atomic};
 use crate::{normalize_under_root, resolve_workspace_and_file};
 
 const MAX_OPENPENCIL_TIMEOUT_SECS: u64 = 86_400;
@@ -206,35 +209,41 @@ fn kill_pgroup_bounded(pid: u32) {
     }
 }
 
-fn kill_child_and_group(child: &mut Child, in_own_pgroup: bool) {
-    #[cfg(unix)]
-    if in_own_pgroup {
-        kill_pgroup_bounded(child.id());
-    }
-    #[cfg(not(unix))]
-    let _ = in_own_pgroup;
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
 struct ChildGuard {
     child: Child,
+    pgid: u32,
     in_own_pgroup: bool,
+    pgroup_killed: bool,
     reaped: bool,
 }
 
 impl ChildGuard {
     fn new(child: Child, in_own_pgroup: bool) -> Self {
+        let pgid = child.id();
         Self {
             child,
+            pgid,
             in_own_pgroup,
+            pgroup_killed: false,
             reaped: false,
         }
     }
 
+    fn kill_pgroup_now(&mut self) {
+        if self.in_own_pgroup && !self.pgroup_killed {
+            self.pgroup_killed = true;
+            #[cfg(unix)]
+            kill_pgroup_bounded(self.pgid);
+            #[cfg(not(unix))]
+            let _ = self.pgid;
+        }
+    }
+
     fn kill_now(&mut self) {
+        self.kill_pgroup_now();
         if !self.reaped {
-            kill_child_and_group(&mut self.child, self.in_own_pgroup);
+            let _ = self.child.kill();
+            let _ = self.child.wait();
             self.reaped = true;
         }
     }
@@ -246,18 +255,43 @@ impl Drop for ChildGuard {
     }
 }
 
-fn check_log_cap(stdout_probe: &File, stderr_probe: &File, max_log_bytes: u64) -> Option<u64> {
-    let log_bytes = stdout_probe
-        .metadata()
-        .map_or(0, |m| m.len())
-        .saturating_add(stderr_probe.metadata().map_or(0, |m| m.len()));
-    (log_bytes > max_log_bytes).then_some(log_bytes)
+fn spawn_bounded_pipe_reader<R: Read + Send + 'static>(
+    mut reader: R,
+    total_bytes: Arc<AtomicUsize>,
+    overflow: Arc<AtomicBool>,
+    max_bytes: usize,
+    retain_cap: usize,
+) -> JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut retained = Vec::new();
+        let mut buf = [0_u8; 8192];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let prev = total_bytes.fetch_add(n, Ordering::AcqRel);
+                    if prev.saturating_add(n) > max_bytes {
+                        overflow.store(true, Ordering::Release);
+                        drop(reader);
+                        break;
+                    }
+                    if retained.len() < retain_cap {
+                        let take = n.min(retain_cap - retained.len());
+                        retained.extend_from_slice(&buf[..take]);
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        retained
+    })
 }
 
 fn wait_child_bounded(
     guard: &mut ChildGuard,
-    stdout_probe: &File,
-    stderr_probe: &File,
+    total_log_bytes: &AtomicUsize,
+    log_overflow: &AtomicBool,
     max_log_bytes: u64,
     deadline: Instant,
     timeout_err: impl FnOnce() -> DesignError,
@@ -266,23 +300,16 @@ fn wait_child_bounded(
     loop {
         match guard.child.try_wait()? {
             Some(status) => {
-                if let Some(log_bytes) = check_log_cap(stdout_probe, stderr_probe, max_log_bytes) {
-                    guard.kill_now();
-                    return Err(DesignError::LimitExceeded {
-                        limit: "MAX_OPENPENCIL_LOG_BYTES",
-                        actual: log_bytes,
-                        max: max_log_bytes,
-                    });
-                }
                 guard.reaped = true;
+                guard.kill_pgroup_now();
                 return Ok(status);
             }
             None => {
-                if let Some(log_bytes) = check_log_cap(stdout_probe, stderr_probe, max_log_bytes) {
+                if log_overflow.load(Ordering::Acquire) {
                     guard.kill_now();
                     return Err(DesignError::LimitExceeded {
                         limit: "MAX_OPENPENCIL_LOG_BYTES",
-                        actual: log_bytes,
+                        actual: total_log_bytes.load(Ordering::Acquire) as u64,
                         max: max_log_bytes,
                     });
                 }
@@ -297,6 +324,75 @@ fn wait_child_bounded(
             }
         }
     }
+}
+
+struct BoundedRunOpts {
+    in_own_pgroup: bool,
+    max_log_bytes: u64,
+    retain_stdout_cap: usize,
+    retain_stderr_cap: usize,
+    deadline: Instant,
+}
+
+fn run_bounded_command(
+    mut cmd: Command,
+    opts: BoundedRunOpts,
+    spawn_err: impl FnOnce(std::io::Error) -> DesignError,
+    timeout_err: impl FnOnce() -> DesignError,
+) -> DesignResult<(ExitStatus, Vec<u8>, Vec<u8>)> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let child = cmd.spawn().map_err(spawn_err)?;
+    let mut guard = ChildGuard::new(child, opts.in_own_pgroup);
+    let stdout_pipe =
+        guard.child.stdout.take().ok_or_else(|| {
+            DesignError::Internal("subprocess stdout pipe unavailable".to_owned())
+        })?;
+    let stderr_pipe =
+        guard.child.stderr.take().ok_or_else(|| {
+            DesignError::Internal("subprocess stderr pipe unavailable".to_owned())
+        })?;
+
+    let total_log_bytes = Arc::new(AtomicUsize::new(0));
+    let log_overflow = Arc::new(AtomicBool::new(false));
+    let max_bytes = usize::try_from(opts.max_log_bytes).unwrap_or(usize::MAX);
+    let stdout_handle = spawn_bounded_pipe_reader(
+        stdout_pipe,
+        Arc::clone(&total_log_bytes),
+        Arc::clone(&log_overflow),
+        max_bytes,
+        opts.retain_stdout_cap,
+    );
+    let stderr_handle = spawn_bounded_pipe_reader(
+        stderr_pipe,
+        Arc::clone(&total_log_bytes),
+        Arc::clone(&log_overflow),
+        max_bytes,
+        opts.retain_stderr_cap,
+    );
+
+    let wait_res = wait_child_bounded(
+        &mut guard,
+        &total_log_bytes,
+        &log_overflow,
+        opts.max_log_bytes,
+        opts.deadline,
+        timeout_err,
+    );
+    guard.kill_now();
+    let stdout_bytes = stdout_handle.join().unwrap_or_default();
+    let stderr_bytes = stderr_handle.join().unwrap_or_default();
+
+    let status = wait_res?;
+    if log_overflow.load(Ordering::Acquire) {
+        return Err(DesignError::LimitExceeded {
+            limit: "MAX_OPENPENCIL_LOG_BYTES",
+            actual: total_log_bytes.load(Ordering::Acquire) as u64,
+            max: opts.max_log_bytes,
+        });
+    }
+    Ok((status, stdout_bytes, stderr_bytes))
 }
 
 fn resolve_openpencil_config(ws_root: &Path, cmd: &ParsedCmd) -> DesignResult<OpenPencilConfig> {
@@ -373,7 +469,6 @@ impl<'a> OpenPencilProcessRenderer<'a> {
     fn invoke_export(
         &self,
         target: &ParityTarget,
-        tmp: &PrivateTempDir,
         abs_fig: &Path,
         out_png: &Path,
     ) -> DesignResult<()> {
@@ -384,10 +479,6 @@ impl<'a> OpenPencilProcessRenderer<'a> {
             .font_dir
             .clone()
             .unwrap_or_else(|| default_font_dir(&self.ws_root));
-        let (_stdout_path, stdout_file) = tmp.create_new_file("stdout.log")?;
-        let (stderr_path, stderr_file) = tmp.create_new_file("stderr.log")?;
-        let stdout_probe = stdout_file.try_clone()?;
-        let stderr_probe = stderr_file.try_clone()?;
         let (mut cmd, in_own_pgroup) = command_in_own_pgroup(bin);
         cmd.arg("export").arg(abs_fig);
         if let Some(nid) = target.node_id.as_deref() {
@@ -399,21 +490,18 @@ impl<'a> OpenPencilProcessRenderer<'a> {
         }
         cmd.arg("--font-policy")
             .arg(&self.config.font_policy)
-            .env("OPENPENCIL_FONT_DIRS", &font_dir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(stdout_file))
-            .stderr(Stdio::from(stderr_file));
+            .env("OPENPENCIL_FONT_DIRS", &font_dir);
 
-        let child = cmd
-            .spawn()
-            .map_err(|e| DesignError::Render(format!("spawn `{bin}` failed: {e}")))?;
-        let mut guard = ChildGuard::new(child, in_own_pgroup);
-        let status = wait_child_bounded(
-            &mut guard,
-            &stdout_probe,
-            &stderr_probe,
-            MAX_OPENPENCIL_LOG_BYTES,
-            deadline,
+        let (status, _stdout_bytes, stderr_bytes) = run_bounded_command(
+            cmd,
+            BoundedRunOpts {
+                in_own_pgroup,
+                max_log_bytes: MAX_OPENPENCIL_LOG_BYTES,
+                retain_stdout_cap: 0,
+                retain_stderr_cap: SUBPROCESS_LOG_CAP_BYTES,
+                deadline,
+            },
+            |e| DesignError::Render(format!("spawn `{bin}` failed: {e}")),
             || {
                 DesignError::Render(format!(
                     "OpenPencil export timed out after {}s for `{}`",
@@ -422,7 +510,7 @@ impl<'a> OpenPencilProcessRenderer<'a> {
             },
         )?;
         if !status.success() {
-            let stderr = io_util::read_file_capped_lossy(&stderr_path, SUBPROCESS_LOG_CAP_BYTES);
+            let stderr = String::from_utf8_lossy(&stderr_bytes);
             let detail = stderr.trim();
             return Err(DesignError::Render(format!(
                 "OpenPencil export failed for `{}` ({status}){}",
@@ -465,7 +553,7 @@ impl RenderAndCompare for OpenPencilProcessRenderer<'_> {
         drop(fig_res);
 
         let out_png = tmp.path().join("out.png");
-        self.invoke_export(target, &tmp, &staged_fig, &out_png)?;
+        self.invoke_export(target, &staged_fig, &out_png)?;
 
         let (rendered, rendered_res) =
             io_util::read_regular_file_budgeted(&out_png, MAX_IMAGE_ENCODED_BYTES, &budget)?;
@@ -655,32 +743,26 @@ fn run_git_bounded(ws: &Path, args: &[&str]) -> DesignResult<(ExitStatus, String
     let deadline = Instant::now()
         .checked_add(Duration::from_secs(GIT_CMD_TIMEOUT_SECS))
         .ok_or_else(|| DesignError::Internal("git timeout deadline overflow".to_owned()))?;
-    let tmp = io_util::create_private_temp_dir("akort-git")?;
-    let (stdout_path, stdout_file) = tmp.create_new_file("stdout.log")?;
-    let (stderr_path, stderr_file) = tmp.create_new_file("stderr.log")?;
-    let stdout_probe = stdout_file.try_clone()?;
-    let stderr_probe = stderr_file.try_clone()?;
-    let mut cmd = Command::new("git");
+    let (mut cmd, in_own_pgroup) = command_in_own_pgroup("git");
     cmd.arg("-C")
         .arg(ws)
         .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(stdout_file))
-        .stderr(Stdio::from(stderr_file));
-    let child = cmd.spawn().map_err(|e| {
-        DesignError::Io(std::io::Error::new(
-            e.kind(),
-            format!("spawn `git` failed: {e}"),
-        ))
-    })?;
-    let mut guard = ChildGuard::new(child, false);
-    let status = wait_child_bounded(
-        &mut guard,
-        &stdout_probe,
-        &stderr_probe,
-        MAX_OPENPENCIL_LOG_BYTES,
-        deadline,
+        .env("GIT_TERMINAL_PROMPT", "0");
+    let (status, stdout_bytes, stderr_bytes) = run_bounded_command(
+        cmd,
+        BoundedRunOpts {
+            in_own_pgroup,
+            max_log_bytes: MAX_OPENPENCIL_LOG_BYTES,
+            retain_stdout_cap: SUBPROCESS_LOG_CAP_BYTES,
+            retain_stderr_cap: SUBPROCESS_LOG_CAP_BYTES,
+            deadline,
+        },
+        |e| {
+            DesignError::Io(std::io::Error::new(
+                e.kind(),
+                format!("spawn `git` failed: {e}"),
+            ))
+        },
         || {
             DesignError::Io(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
@@ -688,8 +770,8 @@ fn run_git_bounded(ws: &Path, args: &[&str]) -> DesignResult<(ExitStatus, String
             ))
         },
     )?;
-    let stdout = io_util::read_file_capped_lossy(&stdout_path, SUBPROCESS_LOG_CAP_BYTES);
-    let stderr = io_util::read_file_capped_lossy(&stderr_path, SUBPROCESS_LOG_CAP_BYTES);
+    let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
+    let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
     Ok((status, stdout, stderr))
 }
 

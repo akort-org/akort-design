@@ -3,16 +3,18 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
-use akort_design::assets::{ValidationMode, read_bytes_budgeted};
+use akort_design::assets::{ValidationMode, enforce_budget_ceiling};
 use akort_design::engine::{
     CommitReport, DesignEngine, MatrixSweepOptions, RenderRequest, WatchConfig,
 };
-use akort_design::error::DesignResult;
+use akort_design::error::{DesignError, DesignResult};
 use akort_design::fs::WorkspaceFs;
-use akort_design::ir::{DiffOptions, ParityTarget, ThemeOverlay, ViewportSpec};
+use akort_design::ir::{DiffOptions, FilePrecondition, ParityTarget, ThemeOverlay, ViewportSpec};
 use akort_design::kiwi::import_fig_with_budget;
 use akort_design::lang::AkDesignFormatter;
-use akort_design::limits::{MAX_FIG_INPUT_BYTES, MAX_SOURCE_BYTES, RequestMemoryBudget};
+use akort_design::limits::{
+    MAX_FIG_INPUT_BYTES, MAX_SOURCE_BYTES, MemoryReservation, RequestMemoryBudget,
+};
 use akort_design::lint::{LintConfig, LintPreset};
 use akort_design::parity::{SSIM_CHECK_DISABLED, compare_png_bytes_with_budget};
 use akort_design::split_io::{plan_single_file_import, split_import_with_digests};
@@ -125,8 +127,9 @@ fn run_import(cmd: &ParsedCmd) -> DesignResult<u8> {
                     if pp.is_absolute() {
                         pp.is_dir()
                     } else {
-                        io_util::validate_jailed_rel_components(p).is_ok()
-                            && Path::new(r).join(p).is_dir()
+                        io_util::validate_jailed_rel_components(p).is_ok_and(|parts| {
+                            io_util::is_existing_jailed_dir(Path::new(r), &parts)
+                        })
                     }
                 } else {
                     pp.is_dir()
@@ -261,10 +264,20 @@ fn run_import_with_root(
     let fig_is_abs = Path::new(fig).is_absolute();
     let fig_rel = fig.strip_prefix("./").unwrap_or(fig);
 
-    if !fig_is_abs {
-        // Pre-validate relative input strictly inside --root before creating any output directory.
-        root_engine.fs().stat_digest(fig_rel)?;
-    }
+    let budget = RequestMemoryBudget::new(root_engine.limits().max_peak_request_bytes);
+    let max_fig = root_engine
+        .limits()
+        .max_fig_input_bytes
+        .min(MAX_FIG_INPUT_BYTES);
+    let preloaded_fig =
+        if !fig_is_abs {
+            // Single capped jailed read before creating any output dir avoids stat_digest double-read.
+            Some(root_engine.tx().with_read_lock(|| {
+                read_jailed_fig_once(root_engine.fs(), fig_rel, max_fig, &budget)
+            })?)
+        } else {
+            None
+        };
 
     let (dest_dir, dest_is_root) = match dest_plan {
         RootImportDest::Root => (root_path.to_path_buf(), true),
@@ -278,34 +291,26 @@ fn run_import_with_root(
         }
     };
 
-    if !fig_is_abs {
-        if dest_is_root {
-            return match stem.as_deref() {
-                Some(s) => root_engine.import(fig_rel, s),
-                None => root_engine.split_import(fig_rel),
-            };
-        }
-        let dest_engine = DesignEngine::new(&dest_dir)?;
-        return import_from_jailed_root(&root_engine, fig_rel, &dest_engine, stem.as_deref());
+    if let Some((fig_bytes, fig_res)) = preloaded_fig {
+        return if dest_is_root {
+            commit_imported_fig_bytes(&root_engine, fig_bytes, fig_res, &budget, stem.as_deref())
+        } else {
+            let dest_engine = DesignEngine::new(&dest_dir)?;
+            commit_imported_fig_bytes(&dest_engine, fig_bytes, fig_res, &budget, stem.as_deref())
+        };
     }
 
     let abs_fig = Path::new(fig);
     if dest_is_root {
         return match try_rel_inside(root_path, abs_fig) {
-            Some(rel) => match stem.as_deref() {
-                Some(s) => root_engine.import(&rel, s),
-                None => root_engine.split_import(&rel),
-            },
+            Some(rel) => import_from_jailed_root(&root_engine, &rel, &root_engine, stem.as_deref()),
             None => import_external(&root_engine, abs_fig, stem.as_deref()),
         };
     }
 
     let dest_engine = DesignEngine::new(&dest_dir)?;
     if let Some(rel) = try_rel_inside(&dest_dir, abs_fig) {
-        match stem.as_deref() {
-            Some(s) => dest_engine.import(&rel, s),
-            None => dest_engine.split_import(&rel),
-        }
+        import_from_jailed_root(&dest_engine, &rel, &dest_engine, stem.as_deref())
     } else if let Some(rel) = try_rel_inside(root_path, abs_fig) {
         import_from_jailed_root(&root_engine, &rel, &dest_engine, stem.as_deref())
     } else {
@@ -770,6 +775,51 @@ fn emit_commit(json_mode: bool, label: &str, c: &CommitReport) -> DesignResult<(
     }
 }
 
+fn read_jailed_fig_once(
+    fs: &dyn WorkspaceFs,
+    rel_path: &str,
+    max_bytes: usize,
+    budget: &RequestMemoryBudget,
+) -> DesignResult<(Vec<u8>, MemoryReservation)> {
+    enforce_budget_ceiling(budget)?;
+    let cap = max_bytes.min(budget.limit_bytes());
+    let mut reservation = budget.try_reserve(cap)?;
+    let bytes = fs.read_bytes(rel_path, cap)?;
+    let resident = bytes.capacity().max(bytes.len());
+    if resident != reservation.bytes() {
+        reservation.resize(resident)?;
+    }
+    Ok((bytes, reservation))
+}
+
+fn commit_imported_fig_bytes(
+    dest_engine: &DesignEngine,
+    fig_bytes: Vec<u8>,
+    fig_res: MemoryReservation,
+    budget: &RequestMemoryBudget,
+    stem: Option<&str>,
+) -> DesignResult<CommitReport> {
+    let (doc, assets) = import_fig_with_budget(&fig_bytes, budget)?;
+    drop((fig_bytes, fig_res));
+    let (fmt, empty) = (AkDesignFormatter::new(), BTreeMap::new());
+    let mut plan = match stem {
+        Some(s) => plan_single_file_import(s, &doc, &assets, &empty, &fmt)?,
+        None => split_import_with_digests(&doc, &assets, &empty, &fmt)?,
+    };
+    drop((doc, assets));
+    dest_engine.tx().with_read_lock(|| {
+        for write in &mut plan.writes {
+            write.precondition = match dest_engine.fs().stat_digest(&write.rel_path) {
+                Ok(digest) => FilePrecondition::from_digest(&digest),
+                Err(DesignError::NotFound(_)) => FilePrecondition::Absent,
+                Err(err) => return Err(err),
+            };
+        }
+        Ok(())
+    })?;
+    dest_engine.tx().commit_edit_plan(&plan)
+}
+
 fn import_from_jailed_root(
     root_engine: &DesignEngine,
     fig_rel: &str,
@@ -782,16 +832,14 @@ fn import_from_jailed_root(
             .max_peak_request_bytes
             .min(dest_engine.limits().max_peak_request_bytes),
     );
-    let (bytes, bytes_res) =
-        read_bytes_budgeted(root_engine.fs(), fig_rel, MAX_FIG_INPUT_BYTES, &budget)?;
-    let (doc, assets) = import_fig_with_budget(&bytes, &budget)?;
-    drop((bytes, bytes_res));
-    let (fmt, empty) = (AkDesignFormatter::new(), BTreeMap::new());
-    let plan = match stem {
-        Some(s) => plan_single_file_import(s, &doc, &assets, &empty, &fmt)?,
-        None => split_import_with_digests(&doc, &assets, &empty, &fmt)?,
-    };
-    dest_engine.tx().commit_edit_plan(&plan)
+    let max_fig = root_engine
+        .limits()
+        .max_fig_input_bytes
+        .min(MAX_FIG_INPUT_BYTES);
+    let (bytes, bytes_res) = root_engine
+        .tx()
+        .with_read_lock(|| read_jailed_fig_once(root_engine.fs(), fig_rel, max_fig, &budget))?;
+    commit_imported_fig_bytes(dest_engine, bytes, bytes_res, &budget, stem)
 }
 
 fn import_external(
@@ -802,15 +850,7 @@ fn import_external(
     let budget = RequestMemoryBudget::new(engine.limits().max_peak_request_bytes);
     let (bytes, bytes_res) =
         io_util::read_regular_file_budgeted(fig, MAX_FIG_INPUT_BYTES, &budget)?;
-    let (doc, assets) = import_fig_with_budget(&bytes, &budget)?;
-    drop(bytes);
-    drop(bytes_res);
-    let (fmt, empty) = (AkDesignFormatter::new(), BTreeMap::new());
-    let plan = match stem {
-        Some(s) => plan_single_file_import(s, &doc, &assets, &empty, &fmt)?,
-        None => split_import_with_digests(&doc, &assets, &empty, &fmt)?,
-    };
-    engine.tx().commit_edit_plan(&plan)
+    commit_imported_fig_bytes(engine, bytes, bytes_res, &budget, stem)
 }
 
 fn try_rel_under_root(root_path: &Path, canon_root: &Path, abs_path: &Path) -> Option<String> {

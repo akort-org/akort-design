@@ -1117,7 +1117,8 @@ fn single_file_fallback_loads_sidecar_and_invalidates_cache_key() {
             .container_version,
         18
     );
-    let key1 = build_cache_key_for_project(&linked1, "0.1.0", "v1", None, None, None);
+    let key1 =
+        build_cache_key_for_project(&linked1, "0.1.0", "v1", None, None, None).expect("cache key");
 
     let sidecar_v2 = PreservedFigData {
         container_version: 19,
@@ -1133,7 +1134,8 @@ fn single_file_fallback_loads_sidecar_and_invalidates_cache_key() {
     let graph2 =
         load_project_graph(&fs, &parser, entry, ParseMode::Strict).expect("reload single-file");
     let linked2 = link_project(graph2).expect("relink single-file");
-    let key2 = build_cache_key_for_project(&linked2, "0.1.0", "v1", None, None, None);
+    let key2 =
+        build_cache_key_for_project(&linked2, "0.1.0", "v1", None, None, None).expect("cache key");
     assert_ne!(key1, key2);
 }
 
@@ -1569,8 +1571,10 @@ fn transitive_cache_key_invalidation_and_determinism() {
     };
 
     let base_linked = link_home(&fs);
-    let base_key = build_cache_key_for_project(&base_linked, "0.1.0", "v1", None, None, None);
-    let repeat_key = build_cache_key_for_project(&base_linked, "0.1.0", "v1", None, None, None);
+    let base_key = build_cache_key_for_project(&base_linked, "0.1.0", "v1", None, None, None)
+        .expect("base cache key");
+    let repeat_key = build_cache_key_for_project(&base_linked, "0.1.0", "v1", None, None, None)
+        .expect("repeat cache key");
     assert_eq!(base_key, repeat_key);
     assert_eq!(base_key.len(), 64);
 
@@ -1586,9 +1590,11 @@ fn transitive_cache_key_invalidation_and_determinism() {
         ..vp_pos.clone()
     };
     let key_pos_zero =
-        build_cache_key_for_project(&base_linked, "0.1.0", "v1", None, None, Some(&vp_pos));
+        build_cache_key_for_project(&base_linked, "0.1.0", "v1", None, None, Some(&vp_pos))
+            .expect("pos zero cache key");
     let key_neg_zero =
-        build_cache_key_for_project(&base_linked, "0.1.0", "v1", None, None, Some(&vp_neg));
+        build_cache_key_for_project(&base_linked, "0.1.0", "v1", None, None, Some(&vp_neg))
+            .expect("neg zero cache key");
     assert_eq!(key_pos_zero, key_neg_zero);
 
     let mut distinct_keys: BTreeSet<String> = BTreeSet::from([base_key]);
@@ -1601,42 +1607,57 @@ fn transitive_cache_key_invalidation_and_determinism() {
         )]),
         ..Default::default()
     };
-    assert!(distinct_keys.insert(build_cache_key_for_project(
-        &base_linked,
-        "0.1.0",
-        "v1",
-        Some(&set_overlay),
-        None,
-        None,
-    )));
+    assert!(
+        distinct_keys.insert(
+            build_cache_key_for_project(
+                &base_linked,
+                "0.1.0",
+                "v1",
+                Some(&set_overlay),
+                None,
+                None
+            )
+            .expect("set overlay cache key")
+        )
+    );
 
     // 2. --theme overlay
     let theme_overlay = ThemeOverlay {
         theme_file: Some("themes/dark.akdesign".to_owned()),
         ..Default::default()
     };
-    assert!(distinct_keys.insert(build_cache_key_for_project(
-        &base_linked,
-        "0.1.0",
-        "v1",
-        Some(&theme_overlay),
-        Some("deadbeef"),
-        None,
-    )));
+    assert!(
+        distinct_keys.insert(
+            build_cache_key_for_project(
+                &base_linked,
+                "0.1.0",
+                "v1",
+                Some(&theme_overlay),
+                Some("deadbeef"),
+                None,
+            )
+            .expect("theme overlay cache key")
+        )
+    );
 
     // 3. active mode
     let mode_overlay = ThemeOverlay {
         active_modes: BTreeMap::from([("brand".to_owned(), "dark".to_owned())]),
         ..Default::default()
     };
-    assert!(distinct_keys.insert(build_cache_key_for_project(
-        &base_linked,
-        "0.1.0",
-        "v1",
-        Some(&mode_overlay),
-        None,
-        None,
-    )));
+    assert!(
+        distinct_keys.insert(
+            build_cache_key_for_project(
+                &base_linked,
+                "0.1.0",
+                "v1",
+                Some(&mode_overlay),
+                None,
+                None
+            )
+            .expect("mode overlay cache key")
+        )
+    );
 
     // 4. viewport
     let vp = ViewportSpec {
@@ -1645,14 +1666,12 @@ fn transitive_cache_key_invalidation_and_determinism() {
         height: 844,
         scale: 2.0,
     };
-    assert!(distinct_keys.insert(build_cache_key_for_project(
-        &base_linked,
-        "0.1.0",
-        "v1",
-        None,
-        None,
-        Some(&vp),
-    )));
+    assert!(
+        distinct_keys.insert(
+            build_cache_key_for_project(&base_linked, "0.1.0", "v1", None, None, Some(&vp))
+                .expect("viewport cache key")
+        )
+    );
 
     // 5. Mutate imported token file
     let mut mutated_tokens = make_tokens_module();
@@ -1667,7 +1686,8 @@ fn transitive_cache_key_invalidation_and_determinism() {
         .values_by_mode
         .insert("light".to_owned(), VariableValue::Float(20.0));
     write_module(&fs, "tokens/base.akdesign", &mutated_tokens);
-    let key_tok = build_cache_key_for_project(&link_home(&fs), "0.1.0", "v1", None, None, None);
+    let key_tok = build_cache_key_for_project(&link_home(&fs), "0.1.0", "v1", None, None, None)
+        .expect("tok cache key");
     assert!(distinct_keys.insert(key_tok));
 
     // 6. Mutate transitively imported component file
@@ -1682,7 +1702,8 @@ fn transitive_cache_key_invalidation_and_determinism() {
         .expect("text")
         .content = "Continue".to_owned();
     write_module(&fs, "components/button.akdesign", &mutated_btn);
-    let key_comp = build_cache_key_for_project(&link_home(&fs), "0.1.0", "v1", None, None, None);
+    let key_comp = build_cache_key_for_project(&link_home(&fs), "0.1.0", "v1", None, None, None)
+        .expect("comp cache key");
     assert!(distinct_keys.insert(key_comp));
 
     // 7. Mutate preservation sidecar
@@ -1696,13 +1717,15 @@ fn transitive_cache_key_invalidation_and_determinism() {
         &serde_json::to_vec(&mutated_sidecar).expect("serialize sidecar"),
     )
     .expect("write sidecar");
-    let key_sidecar = build_cache_key_for_project(&link_home(&fs), "0.1.0", "v1", None, None, None);
+    let key_sidecar = build_cache_key_for_project(&link_home(&fs), "0.1.0", "v1", None, None, None)
+        .expect("sidecar cache key");
     assert!(distinct_keys.insert(key_sidecar));
 
     // 8. Mutate referenced asset
     fs.write_atomic("assets/hero.png", b"\x89PNG\r\n\x1a\nmutated-hero-bytes")
         .expect("mutate asset");
-    let key_asset = build_cache_key_for_project(&link_home(&fs), "0.1.0", "v1", None, None, None);
+    let key_asset = build_cache_key_for_project(&link_home(&fs), "0.1.0", "v1", None, None, None)
+        .expect("asset cache key");
     assert!(distinct_keys.insert(key_asset));
 
     // 9. Image fill PaintKind::Image asset_hash discovery in cache key
@@ -1740,7 +1763,8 @@ fn transitive_cache_key_invalidation_and_determinism() {
         None,
         None,
         None,
-    );
+    )
+    .expect("img v1 cache key");
     fs.write_atomic("assets/bg_hash_01.png", b"img-v2")
         .expect("write hash asset v2");
     let g_img2 = load_project_graph(&fs, &parser, "screens/img.akdesign", ParseMode::Strict)
@@ -1752,7 +1776,8 @@ fn transitive_cache_key_invalidation_and_determinism() {
         None,
         None,
         None,
-    );
+    )
+    .expect("img v2 cache key");
     assert_ne!(k_img1, k_img2);
 
     // Direct compute_build_cache_key check for length-prefix boundary safety
@@ -3672,4 +3697,167 @@ fn empty_slot_declared_in_nested_frame_anchors_position_and_expands_in_container
             ),
         ]
     );
+}
+
+#[test]
+fn cache_key_resolves_normalized_and_wire_asset_forms() {
+    let dir = TempDir::new().expect("temp dir");
+    let fs = JailedFs::new(dir.path()).expect("jailed fs");
+    let parser = JsonMockParser;
+
+    fs.write_atomic(MANIFEST_FILE, b"name = \"asset-forms\"\n")
+        .expect("manifest");
+
+    let lower_hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let upper_hash = lower_hash.to_ascii_uppercase();
+    let wire_hash = "deadbeefwire0001";
+    let disk_path = format!("assets/{lower_hash}.png");
+
+    let sidecar = PreservedFigData {
+        asset_wire_to_sha256: BTreeMap::from([(wire_hash.to_owned(), upper_hash.clone())]),
+        ..Default::default()
+    };
+    fs.write_atomic(
+        PRESERVATION_SIDECAR_PATH,
+        &serde_json::to_vec(&sidecar).expect("serialize sidecar"),
+    )
+    .expect("write sidecar");
+
+    let cases = [
+        ("no_ext", format!("assets/{lower_hash}")),
+        ("upper_bare", upper_hash.clone()),
+        ("upper_prefixed_ext", format!("assets/{upper_hash}.PNG")),
+        ("ext_fallback", format!("assets/{lower_hash}.jpg")),
+        ("wire_prefixed", format!("assets/{wire_hash}")),
+    ];
+
+    for (name, asset_ref) in cases {
+        let mut board = make_artboard("home.artboard", "Home");
+        board.image_asset = Some(asset_ref.clone());
+        let screen = ParsedModule {
+            kind: ModuleKind::Screen,
+            document: AkDesignDocument {
+                nodes: BTreeMap::from([(board.id.clone(), board)]),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let screen_path = format!("screens/{name}.akdesign");
+        write_module(&fs, &screen_path, &screen);
+
+        fs.write_atomic(&disk_path, b"asset-bytes-v1")
+            .expect("write v1 asset");
+        let g1 = load_project_graph(&fs, &parser, &screen_path, ParseMode::Strict)
+            .expect("load graph v1");
+        assert!(
+            g1.asset_digests.contains_key(&disk_path),
+            "case `{name}` ({asset_ref}) must hash `{disk_path}`"
+        );
+        let k1 = build_cache_key_for_project(
+            &link_project(g1).expect("link v1"),
+            "0.1.0",
+            "v1",
+            None,
+            None,
+            None,
+        )
+        .expect("cache key v1");
+
+        fs.write_atomic(&disk_path, b"asset-bytes-v2")
+            .expect("write v2 asset");
+        let g2 = load_project_graph(&fs, &parser, &screen_path, ParseMode::Strict)
+            .expect("load graph v2");
+        assert!(
+            g2.asset_digests.contains_key(&disk_path),
+            "case `{name}` ({asset_ref}) must hash `{disk_path}` after mutation"
+        );
+        let k2 = build_cache_key_for_project(
+            &link_project(g2).expect("link v2"),
+            "0.1.0",
+            "v1",
+            None,
+            None,
+            None,
+        )
+        .expect("cache key v2");
+
+        assert_ne!(
+            k1, k2,
+            "case `{name}` ({asset_ref}) must invalidate cache key"
+        );
+    }
+}
+
+#[test]
+fn cache_key_requires_consistent_theme_file_and_digest() {
+    let dir = TempDir::new().expect("temp dir");
+    let fs = setup_valid_split_project(&dir);
+    let parser = JsonMockParser;
+    let graph = load_project_graph(&fs, &parser, "screens/home.akdesign", ParseMode::Strict)
+        .expect("load graph");
+    let linked = link_project(graph).expect("link project");
+
+    let theme_overlay = ThemeOverlay {
+        theme_file: Some("themes/dark.akdesign".to_owned()),
+        ..Default::default()
+    };
+    let empty_theme_overlay = ThemeOverlay {
+        theme_file: Some("   ".to_owned()),
+        ..Default::default()
+    };
+
+    assert!(matches!(
+        build_cache_key_for_project(&linked, "0.1.0", "v1", Some(&theme_overlay), None, None),
+        Err(DesignError::Validation(_))
+    ));
+    assert!(matches!(
+        build_cache_key_for_project(&linked, "0.1.0", "v1", Some(&theme_overlay), Some(""), None),
+        Err(DesignError::Validation(_))
+    ));
+    assert!(matches!(
+        build_cache_key_for_project(
+            &linked,
+            "0.1.0",
+            "v1",
+            Some(&theme_overlay),
+            Some("   "),
+            None
+        ),
+        Err(DesignError::Validation(_))
+    ));
+    assert!(matches!(
+        build_cache_key_for_project(
+            &linked,
+            "0.1.0",
+            "v1",
+            Some(&empty_theme_overlay),
+            Some("deadbeef"),
+            None
+        ),
+        Err(DesignError::Validation(_))
+    ));
+    assert!(matches!(
+        build_cache_key_for_project(&linked, "0.1.0", "v1", None, Some("deadbeef"), None),
+        Err(DesignError::Validation(_))
+    ));
+
+    let k1 = build_cache_key_for_project(
+        &linked,
+        "0.1.0",
+        "v1",
+        Some(&theme_overlay),
+        Some("digest-v1"),
+        None,
+    )
+    .expect("cache key with digest-v1");
+    let k2 = build_cache_key_for_project(
+        &linked,
+        "0.1.0",
+        "v1",
+        Some(&theme_overlay),
+        Some("digest-v2"),
+        None,
+    )
+    .expect("cache key with digest-v2");
+    assert_ne!(k1, k2);
 }

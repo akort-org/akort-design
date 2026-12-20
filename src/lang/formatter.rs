@@ -310,7 +310,9 @@ fn format_inner(
     });
 
     for u in &sorted_uses {
-        let _ = writeln!(out, "use \"{}\" as {}", escape_str(&u.module_path), u.alias);
+        let _ = write!(out, "use \"{}\" as ", escape_str(&u.module_path));
+        write_ident_or_string(&mut out, &u.alias);
+        out.push('\n');
     }
 
     let wrap_in_design = kind == ModuleKind::SingleFile
@@ -700,7 +702,7 @@ fn format_styles(out: &mut String, styles: &BTreeMap<String, SharedStyle>, inden
             SharedStyleKind::Text => {
                 let _ = write!(out, "text \"{}\"", escape_str(&style.name));
                 if let Some(ts) = &style.text_style {
-                    format_text_style_attrs(out, ts, true);
+                    format_text_style_attrs(out, ts, true, true);
                 }
                 out.push('\n');
             }
@@ -1015,7 +1017,18 @@ fn format_node(
     let mut emitted_bindings: BTreeSet<&str> = BTreeSet::new();
 
     let inline_fill = if node.fills.len() == 1 {
-        inline_solid_paint(&node.fills[0])
+        let can_inline = match &node.fills[0].kind {
+            PaintKind::Solid {
+                token_ref: Some(tok),
+                ..
+            } => node.variable_bindings.fields.get("fill") == Some(tok),
+            _ => true,
+        };
+        if can_inline {
+            inline_solid_paint(&node.fills[0])
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -1177,7 +1190,7 @@ fn format_node(
     for run in text_runs {
         push_indent(out, child_indent);
         let _ = write!(out, "span start={} end={}", run.start, run.end);
-        format_text_style_attrs(out, &run.style, true);
+        format_text_style_attrs(out, &run.style, true, true);
         out.push('\n');
     }
     let mut emitted = vec![false; node.children.len()];
@@ -1751,12 +1764,18 @@ fn format_text_attrs<'a>(
     emitted_bindings: &mut BTreeSet<&'a str>,
 ) {
     let ts = &text.default_style;
-    format_text_style_attrs(out, ts, false);
-    if ts.color.is_none()
-        && let Some(tok) = &ts.color_token
-        && is_valid_ref_name(tok)
-        && node.variable_bindings.fields.get("text.color") == Some(tok)
-    {
+    let bind_text_color = ts.color.is_none()
+        && ts.color_token.as_deref().is_some_and(|tok| {
+            is_valid_ref_name(tok)
+                && node
+                    .variable_bindings
+                    .fields
+                    .get("text.color")
+                    .map(String::as_str)
+                    == Some(tok)
+        });
+    format_text_style_attrs(out, ts, false, bind_text_color);
+    if bind_text_color {
         emitted_bindings.insert("text.color");
     }
     if text.align != TextAlign::Left {
@@ -1794,7 +1813,12 @@ fn format_text_attrs<'a>(
     }
 }
 
-fn format_text_style_attrs(out: &mut String, ts: &TextStyle, emit_defaults: bool) {
+fn format_text_style_attrs(
+    out: &mut String,
+    ts: &TextStyle,
+    emit_defaults: bool,
+    allow_color_token_shorthand: bool,
+) {
     let def_font = FontSpec::default();
     let _ = write!(out, " font=\"{}\"", escape_str(&ts.font.family));
     if ts.font.style != def_font.style {
@@ -1827,23 +1851,17 @@ fn format_text_style_attrs(out: &mut String, ts: &TextStyle, emit_defaults: bool
             let _ = write!(out, " letter-spacing={}%", fmt_f32(pct));
         }
     }
-    match (&ts.color, &ts.color_token) {
-        (None, Some(tok)) if is_valid_ref_name(tok) => {
+    if let Some(c) = ts.color {
+        let _ = write!(out, " color={}", format_color(c));
+    }
+    if let Some(tok) = &ts.color_token {
+        if ts.color.is_none() && allow_color_token_shorthand && is_valid_ref_name(tok) {
             let _ = write!(out, " color=${tok}");
-        }
-        (Some(c), None) => {
-            let _ = write!(out, " color={}", format_color(*c));
-        }
-        (Some(c), Some(tok)) => {
-            let _ = write!(out, " color={}", format_color(*c));
-            if is_valid_ref_name(tok) {
-                let _ = write!(out, " color-token=${tok}");
-            }
-        }
-        (None, Some(tok)) => {
+        } else if is_valid_ref_name(tok) {
+            let _ = write!(out, " color-token=${tok}");
+        } else {
             let _ = write!(out, " color-token=\"{}\"", escape_str(tok));
         }
-        (None, None) => {}
     }
     if ts.text_case != TextCase::Original {
         let _ = write!(out, " case={}", fmt_text_case(ts.text_case));

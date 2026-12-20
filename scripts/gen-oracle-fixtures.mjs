@@ -1937,6 +1937,9 @@ function parsePngIhdr(buf) {
 }
 
 function runCommand(bin, args, opts = {}) {
+  if (opts.timeoutMs !== undefined && (!Number.isFinite(opts.timeoutMs) || opts.timeoutMs <= 0)) {
+    throw new Error(`Invalid timeoutMs (${opts.timeoutMs}) for command (${bin} ${args.join(' ')})`);
+  }
   const res = spawnSync(bin, args, {
     encoding: 'utf8',
     timeout: opts.timeoutMs,
@@ -1944,7 +1947,8 @@ function runCommand(bin, args, opts = {}) {
     maxBuffer: 16 * 1024 * 1024,
   });
   if (res.error) {
-    throw new Error(`Command failed (${bin} ${args.join(' ')}): ${res.error.message}`);
+    const suffix = res.error.code === 'ETIMEDOUT' ? ` (timed out after ${opts.timeoutMs}ms)` : '';
+    throw new Error(`Command failed (${bin} ${args.join(' ')})${suffix}: ${res.error.message}`);
   }
   return res;
 }
@@ -2449,8 +2453,9 @@ function exportAndVerifyPng(bin, figPath, nodeId, expectedW, expectedH, outPng, 
   );
   const elapsedMs = Date.now() - startMs;
   if (exportRes.status !== 0) {
+    const sigPart = exportRes.signal ? ` signal=${exportRes.signal}` : '';
     throw new Error(
-      `Export failed for ${label} (${nodeId}) exit=${exportRes.status}\nstdout: ${exportRes.stdout}\nstderr: ${exportRes.stderr}`,
+      `Export failed for ${label} (${nodeId}) exit=${exportRes.status}${sigPart}\nstdout: ${exportRes.stdout}\nstderr: ${exportRes.stderr}`,
     );
   }
   if (!fs.existsSync(outPng)) {
@@ -2636,18 +2641,48 @@ function applyBoundVariablesForSubtree(graph, rootId) {
 }
 
 async function verifyFixtures() {
+  const verifyStartMs = Date.now();
   if (!fs.existsSync(MANIFEST_PATH)) {
     throw new Error(`Manifest missing: ${MANIFEST_PATH}`);
   }
   const manifest = parseManifestToml(fs.readFileSync(MANIFEST_PATH, 'utf8'));
   verifyManifestStructure(manifest);
 
+  const blockingTargets = manifest.targets.filter((t) => t.blocking);
+  if (blockingTargets.length === 0) {
+    throw new Error('Manifest has zero blocking targets');
+  }
+  for (const [suiteName, suite] of Object.entries(manifest.suites)) {
+    if (!suite.blocking) continue;
+    const suiteBlockingCount = blockingTargets.filter((t) => t.suite === suiteName).length;
+    if (suiteBlockingCount === 0) {
+      throw new Error(`Blocking suite "${suiteName}" has zero verified blocking targets`);
+    }
+  }
+  const morInputTargets = blockingTargets.filter((t) => t.suite === 'mode_override_ref');
+
+  const baseSecs = Number.isInteger(manifest.timeout_base_secs) ? manifest.timeout_base_secs : TIMEOUT_BASE_SECS;
+  const perTargetSecs = Number.isInteger(manifest.timeout_per_target_secs)
+    ? manifest.timeout_per_target_secs
+    : TIMEOUT_PER_TARGET_SECS;
+  const totalBudgetMs = (baseSecs + perTargetSecs * (blockingTargets.length + morInputTargets.length)) * 1000;
+  const deadlineMs = verifyStartMs + totalBudgetMs;
+  const assertRemainingMs = (stageLabel) => {
+    const remainingMs = deadlineMs - Date.now();
+    if (remainingMs <= 0) {
+      throw new Error(`Exceeded total verification timeout budget (${totalBudgetMs / 1000}s) before ${stageLabel}`);
+    }
+    return remainingMs;
+  };
+
   const { bin, real } = resolveOpenPencilBin();
-  const verRes = runCommand(bin, ['--version'], { timeoutMs: 15_000 });
+  const verTimeoutMs = Math.min(assertRemainingMs('openpencil --version'), 15_000);
+  const verRes = runCommand(bin, ['--version'], { timeoutMs: verTimeoutMs });
   const actualVersion = (verRes.stdout || '').trim();
   if (verRes.status !== 0 || actualVersion !== REQUIRED_OPENPENCIL_VERSION) {
+    const sigPart = verRes.signal ? ` signal=${verRes.signal}` : '';
     throw new Error(
-      `openpencil version mismatch: expected ${REQUIRED_OPENPENCIL_VERSION}, got "${actualVersion}" (exit ${verRes.status})`,
+      `openpencil version mismatch: expected ${REQUIRED_OPENPENCIL_VERSION}, got "${actualVersion}" (exit ${verRes.status}${sigPart})`,
     );
   }
   if (manifest.openpencil_version !== REQUIRED_OPENPENCIL_VERSION) {
@@ -2656,7 +2691,9 @@ async function verifyFixtures() {
     );
   }
 
+  assertRemainingMs('loading openpencil modules');
   const { figIo, kiwiCodec, kiwiParse } = await loadOpenPencilModules(real);
+  assertRemainingMs('reading fixture suites');
   const suiteBytesByName = new Map();
   const parsedGraphs = new Map();
 
@@ -2676,6 +2713,7 @@ async function verifyFixtures() {
       console.log(`SKIP suite=${suiteName} provenance=${suite.provenance} blocking=false`);
       continue;
     }
+    assertRemainingMs(`reading suite ${suiteName}`);
     const suitePath = path.join(REPO_ROOT, suite.file);
     if (!fs.existsSync(suitePath)) {
       throw new Error(`Blocking suite "${suiteName}" missing file: ${suite.file}`);
@@ -2696,16 +2734,20 @@ async function verifyFixtures() {
       }
     }
     suiteBytesByName.set(suiteName, suiteBuf);
+    assertRemainingMs(`parsing suite ${suiteName}`);
     const parsedGraph = await figIo.parseFigFile(new Uint8Array(suiteBuf));
     parsedGraphs.set(suiteName, parsedGraph);
     console.log(`OK   suite=${suiteName} file=${suite.file} sha256=${actualSha}`);
     if (suiteName === 'kitchen_sink') {
+      assertRemainingMs('verifying kitchen_sink images');
       verifyKitchenSinkImages(suiteBuf, suite.file);
+      assertRemainingMs('verifying kitchen_sink grid');
       await verifyKitchenSinkGrid(suiteBuf, parsedGraph, suite.file, kiwiCodec, kiwiParse);
     }
   }
 
   if (akortSuite?.blocking === true) {
+    assertRemainingMs('validating akort_suite targets');
     const discovered = extractAkortSuiteTargets(parsedGraphs.get('akort_suite'));
     const manifestAkort = manifest.targets.filter((t) => t.suite === 'akort_suite');
     const manifestById = new Map(manifestAkort.map((t) => [t.node_id, t]));
@@ -2736,18 +2778,7 @@ async function verifyFixtures() {
     }
   }
 
-  const blockingTargets = manifest.targets.filter((t) => t.blocking);
-  if (blockingTargets.length === 0) {
-    throw new Error('Manifest has zero blocking targets');
-  }
-  for (const [suiteName, suite] of Object.entries(manifest.suites)) {
-    if (!suite.blocking) continue;
-    const suiteBlockingCount = blockingTargets.filter((t) => t.suite === suiteName).length;
-    if (suiteBlockingCount === 0) {
-      throw new Error(`Blocking suite "${suiteName}" has zero verified blocking targets`);
-    }
-  }
-
+  assertRemainingMs('validating blocking target nodes');
   for (const target of blockingTargets) {
     const graph = parsedGraphs.get(target.suite);
     if (!graph) {
@@ -2779,15 +2810,6 @@ async function verifyFixtures() {
     console.log(`OK   node=${target.suite}/${target.name} id=${target.node_id} name="${node.name}" ${nodeW}x${nodeH}`);
   }
 
-  const morInputTargets = blockingTargets.filter((t) => t.suite === 'mode_override_ref');
-
-  const baseSecs = Number.isInteger(manifest.timeout_base_secs) ? manifest.timeout_base_secs : TIMEOUT_BASE_SECS;
-  const perTargetSecs = Number.isInteger(manifest.timeout_per_target_secs)
-    ? manifest.timeout_per_target_secs
-    : TIMEOUT_PER_TARGET_SECS;
-  const totalBudgetMs = (baseSecs + perTargetSecs * (blockingTargets.length + morInputTargets.length)) * 1000;
-  const deadlineMs = Date.now() + totalBudgetMs;
-
   console.log(
     `Verifying ${blockingTargets.length} blocking targets + ${morInputTargets.length} applied mode/override inputs (openpencil ${actualVersion}, font-policy=${manifest.font_policy}, budget=${totalBudgetMs / 1000}s)`,
   );
@@ -2797,10 +2819,7 @@ async function verifyFixtures() {
   try {
     for (let i = 0; i < blockingTargets.length; i++) {
       const target = blockingTargets[i];
-      const remainingMs = deadlineMs - Date.now();
-      if (remainingMs <= 0) {
-        throw new Error(`Exceeded total verification timeout budget (${totalBudgetMs / 1000}s) before ${target.name}`);
-      }
+      assertRemainingMs(target.name);
       const figPath = path.join(REPO_ROOT, target.file);
       if (!fs.existsSync(figPath)) {
         throw new Error(`Blocking target "${target.name}" missing file: ${target.file}`);
@@ -2814,7 +2833,8 @@ async function verifyFixtures() {
 
       const safeName = `${i}_${target.suite}__${target.name}`.replace(/[^A-Za-z0-9._-]/g, '_');
       const outPng = path.join(tmpDir, `${safeName}.png`);
-      const sliceTimeoutMs = Math.min(remainingMs, Math.max(10_000, perTargetSecs * 1000));
+      const exportRemainingMs = assertRemainingMs(`exporting target ${target.suite}/${target.name}`);
+      const sliceTimeoutMs = Math.min(exportRemainingMs, Math.max(10_000, perTargetSecs * 1000));
       const res = exportAndVerifyPng(
         bin,
         figPath,
@@ -2833,12 +2853,7 @@ async function verifyFixtures() {
 
     const morBytes = suiteBytesByName.get('mode_override_ref');
     for (const target of morInputTargets) {
-      const remainingMs = deadlineMs - Date.now();
-      if (remainingMs <= 0) {
-        throw new Error(
-          `Exceeded total verification timeout budget (${totalBudgetMs / 1000}s) before applied input ${target.name}`,
-        );
-      }
+      assertRemainingMs(`applied input ${target.name}`);
       const inputGraph = await figIo.parseFigFile(new Uint8Array(morBytes));
       const inputNode = findNodeById(inputGraph, target.input_node_id);
       if (!inputNode) {
@@ -2913,13 +2928,15 @@ async function verifyFixtures() {
       }
 
       const appliedFig = path.join(tmpDir, `${target.suite}__applied__${target.name}.fig`);
+      assertRemainingMs(`exporting applied input fig ${target.name}`);
       const appliedBytes = Buffer.from(
         await figIo.exportFigFile(inputGraph, { documentName: `applied_${target.name}` }),
       );
       fs.writeFileSync(appliedFig, appliedBytes);
 
       const appliedPng = path.join(tmpDir, `${target.suite}__applied__${target.name}.png`);
-      const sliceTimeoutMs = Math.min(remainingMs, Math.max(10_000, perTargetSecs * 1000));
+      const exportRemainingMs = assertRemainingMs(`exporting applied input PNG ${target.name}`);
+      const sliceTimeoutMs = Math.min(exportRemainingMs, Math.max(10_000, perTargetSecs * 1000));
       const res = exportAndVerifyPng(
         bin,
         appliedFig,
@@ -2947,6 +2964,7 @@ async function verifyFixtures() {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 
+  assertRemainingMs('completing verification');
   console.log(
     `ALL PASS: ${blockingTargets.length}/${blockingTargets.length} blocking targets and ${morInputTargets.length}/${morInputTargets.length} applied mode/override inputs verified.`,
   );

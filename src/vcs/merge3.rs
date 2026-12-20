@@ -10,6 +10,8 @@ use crate::ir::{
     ProjectProvenance, SharedStyle, VariableBindings, VariableCollection, VariableDef,
     VariableMode, VariableValue, WireGuid, normalize_f32, normalize_json_value,
 };
+use crate::limits::{MAX_EXPANDED_INSTANCES, MAX_INSTANCE_DEPTH};
+use crate::scene::tree::SLOT_ANCHOR_OVERRIDE_PREFIX;
 use crate::scene::{generate_order_keys, is_valid_order_key, mint_wire_guid, order_key_between};
 use crate::vcs::semantic_diff::{collect_ambiguous_source_ids, disambiguated_node_key};
 use crate::vcs::{MergeEntityKey, node_summary_json, to_normalized_json};
@@ -305,6 +307,9 @@ impl MergeState {
         } else if t_common == b_filt {
             self.auto_merged_count += 1;
             o_common
+        } else if let Some(merged_common) = merge_common_order(&b_filt, &o_common, &t_common) {
+            self.auto_merged_count += 1;
+            merged_common
         } else {
             let b_labels: Vec<String> = b_filt.iter().map(ToString::to_string).collect();
             let o_labels: Vec<String> = o_common.iter().map(ToString::to_string).collect();
@@ -390,6 +395,68 @@ impl MergeState {
 
 fn opt_json<T: Serialize>(val: Option<&T>) -> serde_json::Value {
     val.map_or(serde_json::Value::Null, to_normalized_json)
+}
+
+const MAX_CONSTRAINT_ORDER_MERGE_LEN: usize = 8_192;
+
+fn merge_common_order<K: Clone + Ord>(base: &[K], ours: &[K], theirs: &[K]) -> Option<Vec<K>> {
+    let n = base.len();
+    if !(2..=MAX_CONSTRAINT_ORDER_MERGE_LEN).contains(&n) || ours.len() != n || theirs.len() != n {
+        return None;
+    }
+
+    let base_pos: BTreeMap<&K, usize> = base.iter().enumerate().map(|(i, k)| (k, i)).collect();
+    if base_pos.len() != n {
+        return None;
+    }
+
+    let mut pos_o = vec![usize::MAX; n];
+    for (idx, item) in ours.iter().enumerate() {
+        let &b_idx = base_pos.get(item)?;
+        if pos_o[b_idx] != usize::MAX {
+            return None;
+        }
+        pos_o[b_idx] = idx;
+    }
+
+    let mut pos_t = vec![usize::MAX; n];
+    for (idx, item) in theirs.iter().enumerate() {
+        let &b_idx = base_pos.get(item)?;
+        if pos_t[b_idx] != usize::MAX {
+            return None;
+        }
+        pos_t[b_idx] = idx;
+    }
+
+    // Complete tournament over base pairs: an edge flips iff either branch inverted it.
+    let mut in_deg = vec![0usize; n];
+    for i in 0..n {
+        let oi = pos_o[i];
+        let ti = pos_t[i];
+        for j in (i + 1)..n {
+            if oi < pos_o[j] && ti < pos_t[j] {
+                in_deg[j] += 1;
+            } else {
+                in_deg[i] += 1;
+            }
+        }
+    }
+
+    // A tournament is acyclic iff its in-degrees form a permutation of 0..n.
+    let mut ordered = vec![usize::MAX; n];
+    for (b_idx, &deg) in in_deg.iter().enumerate() {
+        if deg >= n || ordered[deg] != usize::MAX {
+            return None;
+        }
+        ordered[deg] = b_idx;
+    }
+
+    Some(
+        ordered
+            .into_iter()
+            .map(|b_idx| base[b_idx].clone())
+            .collect(),
+    )
 }
 
 fn filter_dedup<K: Clone + Ord>(items: &[K], allowed: &BTreeSet<K>) -> Vec<K> {
@@ -3652,13 +3719,93 @@ fn reconcile_wire_guids(
     (plan, surviving_meta)
 }
 
-fn compute_surviving_keys(
+struct SurvivingNodeDep<'a> {
+    parent: ParentRef,
+    component: Option<MergeEntityKey>,
+    kind: NodeKind,
+    prefer_theirs: bool,
+    overrides: &'a [InstanceOverride],
+}
+
+fn lookup_resurrection_source<'a, 'b>(
+    key: &MergeEntityKey,
+    base_idx: &'b MergeDocIndex<'a>,
+    ours_idx: &'b MergeDocIndex<'a>,
+    theirs_idx: &'b MergeDocIndex<'a>,
+) -> Option<(&'b MergeDocIndex<'a>, &'a NodeRecord, EntityOrigin)> {
+    if let Some(&n) = ours_idx.by_key.get(key) {
+        Some((ours_idx, n, EntityOrigin::Ours))
+    } else if let Some(&n) = theirs_idx.by_key.get(key) {
+        Some((theirs_idx, n, EntityOrigin::Theirs))
+    } else if let Some(&n) = base_idx.by_key.get(key) {
+        Some((base_idx, n, EntityOrigin::Base))
+    } else {
+        None
+    }
+}
+
+fn find_resurrectable_variant_key<'a>(
+    comp_set_key: &MergeEntityKey,
+    inst_overrides: &[InstanceOverride],
+    prefer_theirs: bool,
+    base_idx: &MergeDocIndex<'a>,
+    ours_idx: &MergeDocIndex<'a>,
+    theirs_idx: &MergeDocIndex<'a>,
+    is_present: impl Fn(&MergeEntityKey) -> bool,
+) -> Option<MergeEntityKey> {
+    let expected_parent = LogicalParent::Node(comp_set_key.clone());
+    let is_valid_candidate = |v_key: &MergeEntityKey| -> bool {
+        if is_present(v_key) {
+            return false;
+        }
+        lookup_resurrection_source(v_key, base_idx, ours_idx, theirs_idx).is_some_and(
+            |(res_idx, res_node, _)| {
+                res_node.kind == NodeKind::Component
+                    && res_idx.parent_ref(res_node).logical() == expected_parent
+            },
+        )
+    };
+
+    let branch_order = if prefer_theirs {
+        [theirs_idx, ours_idx, base_idx]
+    } else {
+        [ours_idx, theirs_idx, base_idx]
+    };
+
+    for idx in branch_order {
+        let Some(&set_node) = idx.by_key.get(comp_set_key) else {
+            continue;
+        };
+        if set_node.kind != NodeKind::ComponentSet {
+            continue;
+        }
+        if let Some(variant) = select_component_variant(idx.doc, set_node, inst_overrides) {
+            let v_key = idx.resolve_node_key(&variant.id);
+            if is_valid_candidate(&v_key) {
+                return Some(v_key);
+            }
+        }
+        for child_id in &set_node.children {
+            if let Some(child) = idx.doc.nodes.get(child_id)
+                && child.kind == NodeKind::Component
+            {
+                let v_key = idx.resolve_node_key(child_id);
+                if is_valid_candidate(&v_key) {
+                    return Some(v_key);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn compute_surviving_keys<'a>(
     all_node_keys: &BTreeSet<MergeEntityKey>,
-    base_idx: &MergeDocIndex<'_>,
-    ours_idx: &MergeDocIndex<'_>,
-    theirs_idx: &MergeDocIndex<'_>,
+    base_idx: &MergeDocIndex<'a>,
+    ours_idx: &MergeDocIndex<'a>,
+    theirs_idx: &MergeDocIndex<'a>,
 ) -> BTreeSet<MergeEntityKey> {
-    let mut deps: BTreeMap<MergeEntityKey, (ParentRef, Option<MergeEntityKey>)> = BTreeMap::new();
+    let mut deps: BTreeMap<MergeEntityKey, SurvivingNodeDep<'a>> = BTreeMap::new();
 
     for key in all_node_keys {
         let b = base_idx.by_key.get(key).copied();
@@ -3673,7 +3820,16 @@ fn compute_surviving_keys(
                             .map(|id| ours_idx.resolve_node_key(id))
                     })
                     .flatten();
-                deps.insert(key.clone(), (ours_idx.parent_ref(on), comp));
+                deps.insert(
+                    key.clone(),
+                    SurvivingNodeDep {
+                        parent: ours_idx.parent_ref(on),
+                        component: comp,
+                        kind: on.kind,
+                        prefer_theirs: false,
+                        overrides: &on.instance_overrides,
+                    },
+                );
             }
             (None, None, Some(tn)) => {
                 let comp = (tn.kind == NodeKind::Instance)
@@ -3683,7 +3839,16 @@ fn compute_surviving_keys(
                             .map(|id| theirs_idx.resolve_node_key(id))
                     })
                     .flatten();
-                deps.insert(key.clone(), (theirs_idx.parent_ref(tn), comp));
+                deps.insert(
+                    key.clone(),
+                    SurvivingNodeDep {
+                        parent: theirs_idx.parent_ref(tn),
+                        component: comp,
+                        kind: tn.kind,
+                        prefer_theirs: true,
+                        overrides: &tn.instance_overrides,
+                    },
+                );
             }
             (Some(bn), Some(on), None) => {
                 if !node_semantically_equal(base_idx, bn, ours_idx, on) {
@@ -3694,7 +3859,16 @@ fn compute_surviving_keys(
                                 .map(|id| ours_idx.resolve_node_key(id))
                         })
                         .flatten();
-                    deps.insert(key.clone(), (ours_idx.parent_ref(on), comp));
+                    deps.insert(
+                        key.clone(),
+                        SurvivingNodeDep {
+                            parent: ours_idx.parent_ref(on),
+                            component: comp,
+                            kind: on.kind,
+                            prefer_theirs: false,
+                            overrides: &on.instance_overrides,
+                        },
+                    );
                 }
             }
             (Some(bn), Some(on), Some(tn)) => {
@@ -3738,17 +3912,39 @@ fn compute_surviving_keys(
                 } else {
                     None
                 };
-                deps.insert(key.clone(), (parent, comp));
+                let overrides = if on.instance_overrides == bn.instance_overrides {
+                    &tn.instance_overrides
+                } else {
+                    &on.instance_overrides
+                };
+                deps.insert(
+                    key.clone(),
+                    SurvivingNodeDep {
+                        parent,
+                        component: comp,
+                        kind,
+                        prefer_theirs: false,
+                        overrides,
+                    },
+                );
             }
             _ => {}
         }
     }
 
-    // Close surviving set over resurrected parent/component dependencies before ID allocation.
+    // Close surviving set over resurrected parent, component, and ComponentSet variant dependencies before ID allocation.
     loop {
+        let mut sets_with_variant: BTreeSet<MergeEntityKey> = BTreeSet::new();
+        for dep in deps.values() {
+            if dep.kind == NodeKind::Component
+                && let LogicalParent::Node(p_key) = dep.parent.logical()
+            {
+                sets_with_variant.insert(p_key);
+            }
+        }
         let mut newly_needed: BTreeSet<MergeEntityKey> = BTreeSet::new();
-        for (parent, comp_opt) in deps.values() {
-            if let ParentRef::Node(p_key) = parent
+        for dep in deps.values() {
+            if let ParentRef::Node(p_key) = &dep.parent
                 && !deps.contains_key(p_key)
                 && (ours_idx.by_key.contains_key(p_key)
                     || theirs_idx.by_key.contains_key(p_key)
@@ -3756,26 +3952,39 @@ fn compute_surviving_keys(
             {
                 newly_needed.insert(p_key.clone());
             }
-            if let Some(comp_key) = comp_opt
-                && !deps.contains_key(comp_key)
-                && (ours_idx.by_key.contains_key(comp_key)
-                    || theirs_idx.by_key.contains_key(comp_key)
-                    || base_idx.by_key.contains_key(comp_key))
-            {
-                newly_needed.insert(comp_key.clone());
+            if let Some(comp_key) = &dep.component {
+                if !deps.contains_key(comp_key)
+                    && (ours_idx.by_key.contains_key(comp_key)
+                        || theirs_idx.by_key.contains_key(comp_key)
+                        || base_idx.by_key.contains_key(comp_key))
+                {
+                    newly_needed.insert(comp_key.clone());
+                } else if dep.kind == NodeKind::Instance
+                    && deps
+                        .get(comp_key)
+                        .is_some_and(|target| target.kind == NodeKind::ComponentSet)
+                    && !sets_with_variant.contains(comp_key)
+                    && let Some(variant_key) = find_resurrectable_variant_key(
+                        comp_key,
+                        dep.overrides,
+                        dep.prefer_theirs,
+                        base_idx,
+                        ours_idx,
+                        theirs_idx,
+                        |k| deps.contains_key(k),
+                    )
+                {
+                    newly_needed.insert(variant_key);
+                }
             }
         }
         if newly_needed.is_empty() {
             break;
         }
         for dep_key in newly_needed {
-            let (src_idx, src_node) = if let Some(n) = ours_idx.by_key.get(&dep_key) {
-                (ours_idx, *n)
-            } else if let Some(n) = theirs_idx.by_key.get(&dep_key) {
-                (theirs_idx, *n)
-            } else if let Some(n) = base_idx.by_key.get(&dep_key) {
-                (base_idx, *n)
-            } else {
+            let Some((src_idx, src_node, origin)) =
+                lookup_resurrection_source(&dep_key, base_idx, ours_idx, theirs_idx)
+            else {
                 continue;
             };
             let comp = (src_node.kind == NodeKind::Instance)
@@ -3786,7 +3995,16 @@ fn compute_surviving_keys(
                         .map(|id| src_idx.resolve_node_key(id))
                 })
                 .flatten();
-            deps.insert(dep_key, (src_idx.parent_ref(src_node), comp));
+            deps.insert(
+                dep_key,
+                SurvivingNodeDep {
+                    parent: src_idx.parent_ref(src_node),
+                    component: comp,
+                    kind: src_node.kind,
+                    prefer_theirs: origin == EntityOrigin::Theirs,
+                    overrides: &src_node.instance_overrides,
+                },
+            );
         }
     }
 
@@ -4081,8 +4299,18 @@ pub fn merge_scenes(
         }
     }
 
-    // Resurrect deleted ancestor/component nodes still required by surviving descendants or instances.
+    // Resurrect deleted ancestor, component, or ComponentSet variant nodes required by surviving nodes.
+    let output_id_to_key: BTreeMap<&NodeId, &MergeEntityKey> =
+        key_to_output_id.iter().map(|(key, id)| (id, key)).collect();
     loop {
+        let mut sets_with_variant: BTreeSet<MergeEntityKey> = BTreeSet::new();
+        for entry in merged_nodes.values() {
+            if entry.record.kind == NodeKind::Component
+                && let LogicalParent::Node(p_key) = entry.parent.logical()
+            {
+                sets_with_variant.insert(p_key);
+            }
+        }
         let mut needed: BTreeSet<MergeEntityKey> = BTreeSet::new();
         for entry in merged_nodes.values() {
             if let ParentRef::Node(p_key) = &entry.parent
@@ -4095,31 +4323,46 @@ pub fn merge_scenes(
             }
             if entry.record.kind == NodeKind::Instance
                 && let Some(cid) = &entry.record.component_id
-                && let Some(comp_key) = key_to_output_id
-                    .iter()
-                    .find_map(|(k, id)| (id == cid).then(|| k.clone()))
-                && !merged_nodes.contains_key(&comp_key)
-                && (ours_idx.by_key.contains_key(&comp_key)
-                    || theirs_idx.by_key.contains_key(&comp_key)
-                    || base_idx.by_key.contains_key(&comp_key))
+                && let Some(&comp_key) = output_id_to_key.get(cid)
             {
-                needed.insert(comp_key);
+                if !merged_nodes.contains_key(comp_key)
+                    && (ours_idx.by_key.contains_key(comp_key)
+                        || theirs_idx.by_key.contains_key(comp_key)
+                        || base_idx.by_key.contains_key(comp_key))
+                {
+                    needed.insert(comp_key.clone());
+                } else if merged_nodes
+                    .get(comp_key)
+                    .is_some_and(|target| target.record.kind == NodeKind::ComponentSet)
+                    && !sets_with_variant.contains(comp_key)
+                    && let Some(variant_key) = find_resurrectable_variant_key(
+                        comp_key,
+                        &entry.record.instance_overrides,
+                        entry.origin == EntityOrigin::Theirs,
+                        &base_idx,
+                        &ours_idx,
+                        &theirs_idx,
+                        |k| merged_nodes.contains_key(k),
+                    )
+                {
+                    needed.insert(variant_key);
+                }
             }
         }
         if needed.is_empty() {
             break;
         }
         for dep_key in needed {
-            let (src_idx, src_node, src_remap, origin) =
-                if let Some(n) = ours_idx.by_key.get(&dep_key) {
-                    (&ours_idx, *n, &ours_remap, EntityOrigin::Ours)
-                } else if let Some(n) = theirs_idx.by_key.get(&dep_key) {
-                    (&theirs_idx, *n, &theirs_remap, EntityOrigin::Theirs)
-                } else if let Some(n) = base_idx.by_key.get(&dep_key) {
-                    (&base_idx, *n, &base_remap, EntityOrigin::Base)
-                } else {
-                    continue;
-                };
+            let Some((src_idx, src_node, origin)) =
+                lookup_resurrection_source(&dep_key, &base_idx, &ours_idx, &theirs_idx)
+            else {
+                continue;
+            };
+            let src_remap = match origin {
+                EntityOrigin::Ours => &ours_remap,
+                EntityOrigin::Theirs => &theirs_remap,
+                EntityOrigin::Base | EntityOrigin::Merged => &base_remap,
+            };
             let out_id = key_to_output_id[&dep_key].clone();
             let p_ref = src_idx.parent_ref(src_node);
             merged_nodes.insert(
@@ -4639,6 +4882,24 @@ fn parse_variant_pairs(name: &str) -> BTreeMap<String, String> {
     map
 }
 
+const EMPTY_SLOT_OVERRIDE_PREFIX: &str = "__akort_empty_slot__:";
+
+fn is_internal_slot_override(target_path: &str, value: &OverrideValue) -> bool {
+    if let Some(slot_name) = target_path.strip_prefix(EMPTY_SLOT_OVERRIDE_PREFIX)
+        && !slot_name.is_empty()
+        && matches!(value, OverrideValue::Property(serde_json::Value::Array(arr)) if arr.is_empty())
+    {
+        return true;
+    }
+    if let Some(slot_name) = target_path.strip_prefix(SLOT_ANCHOR_OVERRIDE_PREFIX)
+        && !slot_name.is_empty()
+        && matches!(value, OverrideValue::Property(serde_json::Value::String(_)))
+    {
+        return true;
+    }
+    false
+}
+
 fn select_component_variant<'a>(
     doc: &'a AkDesignDocument,
     set_node: &'a NodeRecord,
@@ -4646,6 +4907,9 @@ fn select_component_variant<'a>(
 ) -> Option<&'a NodeRecord> {
     let mut requested: BTreeMap<String, String> = BTreeMap::new();
     for ov in overrides {
+        if is_internal_slot_override(&ov.target_path, &ov.value) {
+            continue;
+        }
         if let OverrideValue::Property(val) = &ov.value {
             match val {
                 serde_json::Value::Object(obj) => {
@@ -4762,52 +5026,246 @@ fn resolve_instance_target_component<'a>(
     }
 }
 
-fn check_instance_expansion_cycles(
-    doc: &AkDesignDocument,
-    inst: &NodeRecord,
-    outer_overrides: &[InstanceOverride],
-    component_stack: &mut Vec<NodeId>,
-) -> DesignResult<()> {
-    let Some(resolved_comp) = resolve_instance_target_component(doc, inst, outer_overrides) else {
-        return Ok(());
-    };
-    if component_stack.iter().any(|c| c == &resolved_comp.id) {
-        return Err(DesignError::Validation(format!(
-            "component instancing cycle detected involving `{}`",
-            resolved_comp.id
-        )));
-    }
-    let mut combined = inst.instance_overrides.clone();
-    combined.extend(outer_overrides.iter().cloned());
+#[derive(Clone)]
+struct CompBitSet {
+    words: Vec<u64>,
+}
 
-    component_stack.push(resolved_comp.id.clone());
-    let mut stack: Vec<(&NodeId, Vec<InstanceOverride>)> = resolved_comp
+impl CompBitSet {
+    fn new(num_comps: usize) -> Self {
+        Self {
+            words: vec![0; num_comps.div_ceil(64)],
+        }
+    }
+
+    fn insert(&mut self, idx: usize) {
+        self.words[idx / 64] |= 1u64 << (idx % 64);
+    }
+
+    fn contains(&self, idx: usize) -> bool {
+        (self.words[idx / 64] & (1u64 << (idx % 64))) != 0
+    }
+
+    fn union_with(&mut self, other: &Self) {
+        for (dst, src) in self.words.iter_mut().zip(&other.words) {
+            *dst |= *src;
+        }
+    }
+}
+
+fn collect_relevant_property_overrides(
+    doc: &AkDesignDocument,
+    comp: &NodeRecord,
+    local_overrides: &[InstanceOverride],
+    outer_overrides: &[InstanceOverride],
+) -> Vec<InstanceOverride> {
+    if local_overrides.is_empty() && outer_overrides.is_empty() {
+        return Vec::new();
+    }
+    let direct_children: Vec<&NodeRecord> = comp
         .children
         .iter()
-        .map(|cid| (cid, combined.clone()))
+        .filter_map(|cid| doc.nodes.get(cid))
         .collect();
-    let mut seen: BTreeSet<&NodeId> = BTreeSet::new();
-    while let Some((nid, cur_outer)) = stack.pop() {
-        if !seen.insert(nid) {
-            continue;
-        }
-        let Some(node) = doc.nodes.get(nid) else {
-            continue;
-        };
-        let child_outer = scope_overrides_for_child(node, &cur_outer);
-        if node.kind == NodeKind::Instance
-            && let Err(err) =
-                check_instance_expansion_cycles(doc, node, &child_outer, component_stack)
+    if direct_children.is_empty() {
+        return Vec::new();
+    }
+    let mut relevant = Vec::new();
+    for ov in local_overrides.iter().chain(outer_overrides.iter()) {
+        if !matches!(ov.value, OverrideValue::Property(_))
+            || is_internal_slot_override(&ov.target_path, &ov.value)
+            || ov.target_path.is_empty()
         {
-            component_stack.pop();
-            return Err(err);
+            continue;
         }
-        for child_id in &node.children {
-            stack.push((child_id, child_outer.clone()));
+        let first_seg = ov
+            .target_path
+            .split_once('/')
+            .map_or(ov.target_path.as_str(), |(first, _)| first);
+        if direct_children
+            .iter()
+            .any(|child| node_matches_override_segment(child, first_seg))
+        {
+            relevant.push(ov.clone());
         }
     }
-    component_stack.pop();
-    Ok(())
+    relevant
+}
+
+fn canonical_property_override_key(overrides: &[InstanceOverride]) -> Vec<(String, String)> {
+    if overrides.is_empty() {
+        return Vec::new();
+    }
+    overrides
+        .iter()
+        .filter_map(|ov| match &ov.value {
+            OverrideValue::Property(val) => {
+                let norm = to_normalized_json(val);
+                let serialized = serde_json::to_string(&norm).unwrap_or_default();
+                Some((ov.target_path.clone(), serialized))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+type InstanceStateKey = (usize, Vec<(String, String)>);
+
+struct MemoizedInstanceState {
+    max_depth: usize,
+    reachable: CompBitSet,
+}
+
+struct InstanceCycleCheckCtx<'a> {
+    doc: &'a AkDesignDocument,
+    comp_to_idx: BTreeMap<&'a NodeId, usize>,
+    comp_ids: Vec<&'a NodeId>,
+    memo: BTreeMap<InstanceStateKey, MemoizedInstanceState>,
+    steps_remaining: usize,
+}
+
+impl<'a> InstanceCycleCheckCtx<'a> {
+    fn new(doc: &'a AkDesignDocument) -> Self {
+        let mut comp_to_idx = BTreeMap::new();
+        let mut comp_ids = Vec::new();
+        for (id, node) in &doc.nodes {
+            if node.kind == NodeKind::Component {
+                comp_to_idx.insert(id, comp_ids.len());
+                comp_ids.push(id);
+            }
+        }
+        Self {
+            doc,
+            comp_to_idx,
+            comp_ids,
+            memo: BTreeMap::new(),
+            steps_remaining: MAX_EXPANDED_INSTANCES,
+        }
+    }
+
+    fn consume_step(&mut self) -> DesignResult<()> {
+        if self.steps_remaining == 0 {
+            return Err(DesignError::LimitExceeded {
+                limit: "MAX_EXPANDED_INSTANCES",
+                actual: (MAX_EXPANDED_INSTANCES + 1) as u64,
+                max: MAX_EXPANDED_INSTANCES as u64,
+            });
+        }
+        self.steps_remaining -= 1;
+        Ok(())
+    }
+
+    fn check_instance(
+        &mut self,
+        inst: &NodeRecord,
+        outer_overrides: &[InstanceOverride],
+        current_depth: usize,
+        component_stack: &mut Vec<usize>,
+    ) -> DesignResult<Option<(usize, CompBitSet)>> {
+        let Some(resolved_comp) =
+            resolve_instance_target_component(self.doc, inst, outer_overrides)
+        else {
+            return Ok(None);
+        };
+        let Some(&comp_idx) = self.comp_to_idx.get(&resolved_comp.id) else {
+            return Ok(None);
+        };
+        if component_stack.contains(&comp_idx) {
+            return Err(DesignError::Validation(format!(
+                "component instancing cycle detected involving `{}`",
+                resolved_comp.id
+            )));
+        }
+        if current_depth > MAX_INSTANCE_DEPTH {
+            return Err(DesignError::LimitExceeded {
+                limit: "MAX_INSTANCE_DEPTH",
+                actual: current_depth as u64,
+                max: MAX_INSTANCE_DEPTH as u64,
+            });
+        }
+
+        let scoped_props = collect_relevant_property_overrides(
+            self.doc,
+            resolved_comp,
+            &inst.instance_overrides,
+            outer_overrides,
+        );
+        let state_key = (comp_idx, canonical_property_override_key(&scoped_props));
+
+        // Reuse verified acyclic state after checking caller stack cycles and combined depth.
+        if let Some(cached) = self.memo.get(&state_key) {
+            for &anc_idx in &*component_stack {
+                if cached.reachable.contains(anc_idx) {
+                    return Err(DesignError::Validation(format!(
+                        "component instancing cycle detected involving `{}`",
+                        self.comp_ids[anc_idx]
+                    )));
+                }
+            }
+            let total_depth = current_depth.saturating_add(cached.max_depth);
+            if total_depth > MAX_INSTANCE_DEPTH {
+                return Err(DesignError::LimitExceeded {
+                    limit: "MAX_INSTANCE_DEPTH",
+                    actual: total_depth as u64,
+                    max: MAX_INSTANCE_DEPTH as u64,
+                });
+            }
+            return Ok(Some((cached.max_depth, cached.reachable.clone())));
+        }
+
+        self.consume_step()?;
+
+        component_stack.push(comp_idx);
+        let mut max_subtree_depth = 0usize;
+        let mut reachable = CompBitSet::new(self.comp_ids.len());
+        reachable.insert(comp_idx);
+
+        let mut stack: Vec<(&NodeId, Vec<InstanceOverride>)> = resolved_comp
+            .children
+            .iter()
+            .map(|cid| (cid, scoped_props.clone()))
+            .collect();
+        let mut seen: BTreeSet<&NodeId> = BTreeSet::new();
+        while let Some((nid, cur_outer)) = stack.pop() {
+            if !seen.insert(nid) {
+                continue;
+            }
+            if let Err(err) = self.consume_step() {
+                component_stack.pop();
+                return Err(err);
+            }
+            let Some(node) = self.doc.nodes.get(nid) else {
+                continue;
+            };
+            let child_outer = scope_overrides_for_child(node, &cur_outer);
+            if node.kind == NodeKind::Instance {
+                match self.check_instance(node, &child_outer, current_depth + 1, component_stack) {
+                    Ok(Some((child_depth, child_reachable))) => {
+                        max_subtree_depth = max_subtree_depth.max(1 + child_depth);
+                        reachable.union_with(&child_reachable);
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        component_stack.pop();
+                        return Err(err);
+                    }
+                }
+            }
+            for child_id in &node.children {
+                stack.push((child_id, child_outer.clone()));
+            }
+        }
+        component_stack.pop();
+
+        self.memo.insert(
+            state_key,
+            MemoizedInstanceState {
+                max_depth: max_subtree_depth,
+                reachable: reachable.clone(),
+            },
+        );
+        Ok(Some((max_subtree_depth, reachable)))
+    }
 }
 
 fn check_component_instancing_cycles(doc: &AkDesignDocument) -> DesignResult<()> {
@@ -4873,11 +5331,12 @@ fn check_component_instancing_cycles(doc: &AkDesignDocument) -> DesignResult<()>
         }
     }
 
-    // Also detect cycles induced by outer Property overrides redirecting a nested ComponentSet instance.
+    // Check runtime expansion depth and override-induced cycles across all instances with memoization.
+    let mut ctx = InstanceCycleCheckCtx::new(doc);
     for node in doc.nodes.values() {
-        if node.kind == NodeKind::Instance && !node.instance_overrides.is_empty() {
+        if node.kind == NodeKind::Instance {
             let mut component_stack = Vec::new();
-            check_instance_expansion_cycles(doc, node, &[], &mut component_stack)?;
+            ctx.check_instance(node, &[], 1, &mut component_stack)?;
         }
     }
 
@@ -4931,18 +5390,26 @@ fn override_target_exists_in_component(
         return false;
     }
 
+    let initial_props =
+        collect_relevant_property_overrides(doc, selected_comp, inst_overrides, &[]);
+    let mut steps_remaining = MAX_EXPANDED_INSTANCES;
+
     if segments.len() == 1 {
         let seg = segments[0];
-        let mut stack: Vec<(&NodeId, Vec<InstanceOverride>)> = selected_comp
+        let mut stack: Vec<(&NodeId, Vec<InstanceOverride>, usize)> = selected_comp
             .children
             .iter()
-            .map(|cid| (cid, inst_overrides.to_vec()))
+            .map(|cid| (cid, initial_props.clone(), 1usize))
             .collect();
         let mut visited: BTreeSet<&NodeId> = BTreeSet::new();
-        while let Some((nid, cur_outer)) = stack.pop() {
+        while let Some((nid, cur_outer, depth)) = stack.pop() {
             if !visited.insert(nid) {
                 continue;
             }
+            if steps_remaining == 0 {
+                return false;
+            }
+            steps_remaining -= 1;
             let Some(node) = doc.nodes.get(nid) else {
                 continue;
             };
@@ -4951,37 +5418,46 @@ fn override_target_exists_in_component(
             }
             let child_outer = scope_overrides_for_child(node, &cur_outer);
             for child_id in &node.children {
-                stack.push((child_id, child_outer.clone()));
+                stack.push((child_id, child_outer.clone(), depth));
             }
             if node.kind == NodeKind::Instance
+                && depth < MAX_INSTANCE_DEPTH
                 && let Some(sub_comp) = resolve_instance_target_component(doc, node, &child_outer)
             {
-                let mut combined = node.instance_overrides.clone();
-                combined.extend(child_outer);
+                let combined = collect_relevant_property_overrides(
+                    doc,
+                    sub_comp,
+                    &node.instance_overrides,
+                    &child_outer,
+                );
                 for child_id in &sub_comp.children {
-                    stack.push((child_id, combined.clone()));
+                    stack.push((child_id, combined.clone(), depth + 1));
                 }
             }
         }
         return false;
     }
 
-    let mut candidates: Vec<(&NodeId, Vec<InstanceOverride>)> = selected_comp
+    let mut candidates: Vec<(&NodeId, Vec<InstanceOverride>, usize)> = selected_comp
         .children
         .iter()
-        .map(|cid| (cid, inst_overrides.to_vec()))
+        .map(|cid| (cid, initial_props.clone(), 1usize))
         .collect();
     for (idx, seg) in segments.iter().enumerate() {
-        let mut matched: Vec<(&NodeRecord, Vec<InstanceOverride>)> = Vec::new();
+        let mut matched: Vec<(&NodeRecord, Vec<InstanceOverride>, usize)> = Vec::new();
         let mut seen: BTreeSet<&NodeId> = BTreeSet::new();
-        for (cid, cur_outer) in candidates {
+        for (cid, cur_outer, depth) in candidates {
             if !seen.insert(cid) {
                 continue;
             }
+            if steps_remaining == 0 {
+                return false;
+            }
+            steps_remaining -= 1;
             if let Some(node) = doc.nodes.get(cid)
                 && node_matches_override_segment(node, seg)
             {
-                matched.push((node, cur_outer));
+                matched.push((node, cur_outer, depth));
             }
         }
         if matched.is_empty() {
@@ -4992,7 +5468,7 @@ fn override_target_exists_in_component(
         }
         if is_property_override && idx + 2 == segments.len() {
             let prop_seg = segments[idx + 1];
-            for (node, _) in &matched {
+            for (node, _, _) in &matched {
                 if node.kind == NodeKind::Instance
                     && let Some(sub_cid) = &node.component_id
                     && let Some(sub_target) = doc.nodes.get(sub_cid)
@@ -5003,18 +5479,23 @@ fn override_target_exists_in_component(
             }
         }
         let mut next_candidates = Vec::new();
-        for (node, cur_outer) in matched {
+        for (node, cur_outer, depth) in matched {
             let child_outer = scope_overrides_for_child(node, &cur_outer);
             for child_id in &node.children {
-                next_candidates.push((child_id, child_outer.clone()));
+                next_candidates.push((child_id, child_outer.clone(), depth));
             }
             if node.kind == NodeKind::Instance
+                && depth < MAX_INSTANCE_DEPTH
                 && let Some(sub_comp) = resolve_instance_target_component(doc, node, &child_outer)
             {
-                let mut combined = node.instance_overrides.clone();
-                combined.extend(child_outer);
+                let combined = collect_relevant_property_overrides(
+                    doc,
+                    sub_comp,
+                    &node.instance_overrides,
+                    &child_outer,
+                );
                 for child_id in &sub_comp.children {
-                    next_candidates.push((child_id, combined.clone()));
+                    next_candidates.push((child_id, combined.clone(), depth + 1));
                 }
             }
         }
@@ -5427,13 +5908,19 @@ pub fn validate_document_invariants(doc: &AkDesignDocument) -> DesignResult<()> 
                     node.id
                 )));
             };
-            if node.kind == NodeKind::Instance
-                && !matches!(target.kind, NodeKind::Component | NodeKind::ComponentSet)
-            {
-                return Err(DesignError::Validation(format!(
-                    "instance `{}` references node `{comp_id}` of kind `{:?}` instead of Component or ComponentSet",
-                    node.id, target.kind
-                )));
+            if node.kind == NodeKind::Instance {
+                if !matches!(target.kind, NodeKind::Component | NodeKind::ComponentSet) {
+                    return Err(DesignError::Validation(format!(
+                        "instance `{}` references node `{comp_id}` of kind `{:?}` instead of Component or ComponentSet",
+                        node.id, target.kind
+                    )));
+                }
+                if resolve_instance_target_component(doc, node, &[]).is_none() {
+                    return Err(DesignError::Validation(format!(
+                        "instance `{}` component set `{comp_id}` contains no Component variants",
+                        node.id
+                    )));
+                }
             }
         }
     }

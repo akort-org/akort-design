@@ -21,7 +21,7 @@ use crate::split_io::split_import::{
 };
 use crate::split_io::{
     check_source_size, disambiguate_filename, precondition_for, require_existing_precondition,
-    serialize_fig_envelope_sidecar,
+    serialize_sync_back_fig_envelope_sidecar,
 };
 use crate::traits::DesignFormatter;
 
@@ -600,13 +600,8 @@ pub fn sync_back_with_assets(
         });
     }
 
-    if let Some(preserved) = edited_doc
-        .preserved
-        .as_ref()
-        .or(project.preservation.as_ref())
-    {
+    if let Some(sidecar_bytes) = serialize_sync_back_fig_envelope_sidecar(edited_doc, project)? {
         let sidecar_rel = "preservation/fig-envelope.json";
-        let sidecar_bytes = serialize_fig_envelope_sidecar(preserved, edited_doc)?;
         let precondition = if project.preservation.is_some() {
             require_existing_precondition(sidecar_rel, existing_digests)?
         } else {

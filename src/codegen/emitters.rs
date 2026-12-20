@@ -540,6 +540,63 @@ fn identifier_parts(raw: &str, fallback: &str) -> Vec<String> {
     parts
 }
 
+fn is_rust_keyword(ident: &str) -> bool {
+    matches!(
+        ident,
+        "as" | "async"
+            | "await"
+            | "break"
+            | "const"
+            | "continue"
+            | "crate"
+            | "dyn"
+            | "else"
+            | "enum"
+            | "extern"
+            | "false"
+            | "fn"
+            | "for"
+            | "if"
+            | "impl"
+            | "in"
+            | "let"
+            | "loop"
+            | "match"
+            | "mod"
+            | "move"
+            | "mut"
+            | "pub"
+            | "ref"
+            | "return"
+            | "self"
+            | "Self"
+            | "static"
+            | "struct"
+            | "super"
+            | "trait"
+            | "true"
+            | "type"
+            | "unsafe"
+            | "use"
+            | "where"
+            | "while"
+            | "abstract"
+            | "become"
+            | "box"
+            | "do"
+            | "final"
+            | "gen"
+            | "macro"
+            | "override"
+            | "priv"
+            | "try"
+            | "typeof"
+            | "unsized"
+            | "virtual"
+            | "yield"
+    )
+}
+
 fn to_pascal_ident(raw: &str, fallback: &str) -> String {
     let parts = identifier_parts(raw, fallback);
     if parts.is_empty() {
@@ -556,6 +613,9 @@ fn to_pascal_ident(raw: &str, fallback: &str) -> String {
     if out.as_bytes().first().is_some_and(u8::is_ascii_digit) {
         out.insert_str(0, "Node");
     }
+    if out == "Self" {
+        out.push_str("Node");
+    }
     out
 }
 
@@ -571,6 +631,9 @@ fn to_snake_ident(raw: &str, fallback: &str) -> String {
         .join("_");
     if out.as_bytes().first().is_some_and(u8::is_ascii_digit) {
         out.insert_str(0, "node_");
+    }
+    if is_rust_keyword(&out) {
+        out.push_str("_node");
     }
     out
 }
@@ -1154,6 +1217,53 @@ fn format_layout_summary(layout: &LayoutBox) -> String {
     )
 }
 
+fn sanitize_line_comment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\r' => out.push_str("\\r"),
+            '\n' => out.push_str("\\n"),
+            '\u{2028}' => out.push_str("\\u{2028}"),
+            '\u{2029}' => out.push_str("\\u{2029}"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn sanitize_jsx_comment(raw: &str) -> String {
+    sanitize_line_comment(raw)
+        .replace("*/", "*\\/")
+        .replace("/*", "/\\*")
+}
+
+fn container_uses_absolute_children(node: &NodeRecord) -> bool {
+    node.auto_layout
+        .as_ref()
+        .is_none_or(|al| al.mode == LayoutMode::None)
+}
+
+fn child_needs_absolute_placement(parent: &NodeRecord, child: &NodeRecord) -> bool {
+    container_uses_absolute_children(parent) || child.layout_positioning_absolute
+}
+
+fn child_relative_offset(parent: &RenderNode, child: &RenderNode) -> Option<(f32, f32)> {
+    if child_needs_absolute_placement(&parent.node, &child.node) {
+        let dx = normalize_f32(child.layout.x - parent.layout.x);
+        let dy = normalize_f32(child.layout.y - parent.layout.y);
+        Some((dx, dy))
+    } else {
+        None
+    }
+}
+
+fn has_positioned_child(rnode: &RenderNode) -> bool {
+    rnode
+        .children
+        .iter()
+        .any(|c| c.node.visible && child_needs_absolute_placement(&rnode.node, &c.node))
+}
+
 fn write_header_comments(
     out: &mut String,
     root: &RenderNode,
@@ -1162,16 +1272,17 @@ fn write_header_comments(
     let _ = writeln!(
         out,
         "// node: {} | layout: {}",
-        root.key,
+        sanitize_line_comment(&root.key),
         format_layout_summary(&root.layout)
     );
     for (id, entry) in code_connect_hints {
         let _ = writeln!(
             out,
-            "// code-connect: {id} -> {} ({}) [{}]",
-            entry.component_name,
-            entry.source,
-            format_code_connect_label(&entry.label)
+            "// code-connect: {} -> {} ({}) [{}]",
+            sanitize_line_comment(id),
+            sanitize_line_comment(&entry.component_name),
+            sanitize_line_comment(&entry.source),
+            sanitize_line_comment(format_code_connect_label(&entry.label))
         );
     }
 }
@@ -1181,24 +1292,40 @@ fn emit_gpui(root: &RenderNode, ctx: &mut EmitCtx<'_>) -> String {
     write_header_comments(&mut out, root, ctx.code_connect_hints);
     let fn_name = to_snake_ident(&root.node.name, &root.source_node_id);
     let _ = writeln!(out, "pub fn {fn_name}() -> impl IntoElement {{");
-    emit_gpui_node(&mut out, root, ctx, 1);
+    if !root.node.visible {
+        let _ = writeln!(out, "    // hidden: {}", sanitize_line_comment(&root.key));
+        out.push_str("    gpui::Empty\n");
+    } else {
+        emit_gpui_node(&mut out, root, ctx, 1, None);
+    }
     out.push('}');
     out
 }
 
-fn emit_gpui_node(out: &mut String, rnode: &RenderNode, ctx: &mut EmitCtx<'_>, depth: usize) {
+fn emit_gpui_node(
+    out: &mut String,
+    rnode: &RenderNode,
+    ctx: &mut EmitCtx<'_>,
+    depth: usize,
+    parent_offset: Option<(f32, f32)>,
+) {
     let indent = "    ".repeat(depth);
     let node = &rnode.node;
     let occ_id = OccurrenceId::new(rnode.key.as_str());
     if !node.visible {
-        let _ = writeln!(out, "{indent}// hidden: {}", rnode.key);
+        let _ = writeln!(
+            out,
+            "{indent}// hidden: {}",
+            sanitize_line_comment(&rnode.key)
+        );
         return;
     }
     if let Some(entry) = ctx.node_code_connect(rnode) {
         let _ = writeln!(
             out,
             "{indent}// code-connect: {} ({})",
-            entry.component_name, entry.source
+            sanitize_line_comment(&entry.component_name),
+            sanitize_line_comment(&entry.source)
         );
     }
     let _ = writeln!(
@@ -1209,6 +1336,13 @@ fn emit_gpui_node(out: &mut String, rnode: &RenderNode, ctx: &mut EmitCtx<'_>, d
     let _ = writeln!(out, "{indent}div()");
     let prop = "    ".repeat(depth + 1);
     let _ = writeln!(out, "{prop}.id(\"{}\")", escape_string_literal(&rnode.key));
+    if let Some((dx, dy)) = parent_offset {
+        let _ = writeln!(out, "{prop}.absolute()");
+        let _ = writeln!(out, "{prop}.left(px({}))", fmt_num(dx));
+        let _ = writeln!(out, "{prop}.top(px({}))", fmt_num(dy));
+    } else if node.kind != NodeKind::Text && has_positioned_child(rnode) {
+        let _ = writeln!(out, "{prop}.relative()");
+    }
 
     if let Some(al) = &node.auto_layout {
         match al.mode {
@@ -1387,11 +1521,16 @@ fn emit_gpui_node(out: &mut String, rnode: &RenderNode, ctx: &mut EmitCtx<'_>, d
 
     for child in &rnode.children {
         if !child.node.visible {
-            let _ = writeln!(out, "{prop}// hidden: {}", child.key);
+            let _ = writeln!(
+                out,
+                "{prop}// hidden: {}",
+                sanitize_line_comment(&child.key)
+            );
             continue;
         }
+        let offset = child_relative_offset(rnode, child);
         let _ = writeln!(out, "{prop}.child(");
-        emit_gpui_node(out, child, ctx, depth + 2);
+        emit_gpui_node(out, child, ctx, depth + 2, offset);
         let _ = writeln!(out, "{prop})");
     }
 }
@@ -1403,13 +1542,13 @@ fn emit_react_tailwind(root: &RenderNode, ctx: &mut EmitCtx<'_>) -> String {
     let _ = writeln!(out, "export function {component}() {{");
     let _ = writeln!(out, "  // layout: {}", format_layout_summary(&root.layout));
     if !root.node.visible {
-        let _ = writeln!(out, "  // hidden: {}", root.key);
+        let _ = writeln!(out, "  // hidden: {}", sanitize_line_comment(&root.key));
         out.push_str("  return null;\n");
         out.push('}');
         return out;
     }
     out.push_str("  return (\n");
-    emit_react_node(&mut out, root, ctx, 2, true);
+    emit_react_node(&mut out, root, ctx, 2, true, None);
     out.push_str("  );\n");
     out.push('}');
     out
@@ -1421,13 +1560,18 @@ fn emit_react_node(
     ctx: &mut EmitCtx<'_>,
     depth: usize,
     is_root: bool,
+    parent_offset: Option<(f32, f32)>,
 ) {
     let indent = "  ".repeat(depth);
     let node = &rnode.node;
     let occ_id = OccurrenceId::new(rnode.key.as_str());
     if !node.visible {
         if !is_root {
-            let _ = writeln!(out, "{indent}{{/* hidden: {} */}}", rnode.key);
+            let _ = writeln!(
+                out,
+                "{indent}{{/* hidden: {} */}}",
+                sanitize_jsx_comment(&rnode.key)
+            );
         }
         return;
     }
@@ -1436,7 +1580,8 @@ fn emit_react_node(
             let _ = writeln!(
                 out,
                 "{indent}{{/* code-connect: {} ({}) */}}",
-                entry.component_name, entry.source
+                sanitize_jsx_comment(&entry.component_name),
+                sanitize_jsx_comment(&entry.source)
             );
         }
         let _ = writeln!(
@@ -1447,6 +1592,13 @@ fn emit_react_node(
     }
 
     let mut classes = Vec::new();
+    if let Some((dx, dy)) = parent_offset {
+        classes.push("absolute".to_owned());
+        classes.push(format!("left-[{}px]", fmt_num(dx)));
+        classes.push(format!("top-[{}px]", fmt_num(dy)));
+    } else if node.kind != NodeKind::Text && has_positioned_child(rnode) {
+        classes.push("relative".to_owned());
+    }
     if let Some(al) = &node.auto_layout {
         match al.mode {
             LayoutMode::Horizontal => {
@@ -1620,7 +1772,8 @@ fn emit_react_node(
             classes.join(" ")
         );
         for child in &rnode.children {
-            emit_react_node(out, child, ctx, depth + 1, false);
+            let offset = child_relative_offset(rnode, child);
+            emit_react_node(out, child, ctx, depth + 1, false, offset);
         }
         let _ = writeln!(out, "{indent}</div>");
     }
@@ -1632,25 +1785,45 @@ fn emit_swiftui(root: &RenderNode, ctx: &mut EmitCtx<'_>) -> String {
     let view_name = to_pascal_ident(&root.node.name, &root.source_node_id);
     let _ = writeln!(out, "struct {view_name}: View {{");
     out.push_str("    var body: some View {\n");
-    emit_swiftui_node(&mut out, root, ctx, 2);
+    if !root.node.visible {
+        let _ = writeln!(
+            out,
+            "        // hidden: {}",
+            sanitize_line_comment(&root.key)
+        );
+        out.push_str("        EmptyView()\n");
+    } else {
+        emit_swiftui_node(&mut out, root, ctx, 2, None);
+    }
     out.push_str("    }\n");
     out.push('}');
     out
 }
 
-fn emit_swiftui_node(out: &mut String, rnode: &RenderNode, ctx: &mut EmitCtx<'_>, depth: usize) {
+fn emit_swiftui_node(
+    out: &mut String,
+    rnode: &RenderNode,
+    ctx: &mut EmitCtx<'_>,
+    depth: usize,
+    parent_offset: Option<(f32, f32)>,
+) {
     let indent = "    ".repeat(depth);
     let node = &rnode.node;
     let occ_id = OccurrenceId::new(rnode.key.as_str());
     if !node.visible {
-        let _ = writeln!(out, "{indent}// hidden: {}", rnode.key);
+        let _ = writeln!(
+            out,
+            "{indent}// hidden: {}",
+            sanitize_line_comment(&rnode.key)
+        );
         return;
     }
     if let Some(entry) = ctx.node_code_connect(rnode) {
         let _ = writeln!(
             out,
             "{indent}// code-connect: {} ({})",
-            entry.component_name, entry.source
+            sanitize_line_comment(&entry.component_name),
+            sanitize_line_comment(&entry.source)
         );
     }
     let _ = writeln!(
@@ -1684,6 +1857,14 @@ fn emit_swiftui_node(out: &mut String, rnode: &RenderNode, ctx: &mut EmitCtx<'_>
                 let expr = format_color_spec(ctx, &occ_id, &spec);
                 let _ = writeln!(out, "{indent}    .foregroundStyle({expr})");
             }
+            if let Some((dx, dy)) = parent_offset {
+                let _ = writeln!(
+                    out,
+                    "{indent}    .offset(x: {}, y: {})",
+                    fmt_num(dx),
+                    fmt_num(dy)
+                );
+            }
         }
         return;
     }
@@ -1709,11 +1890,14 @@ fn emit_swiftui_node(out: &mut String, rnode: &RenderNode, ctx: &mut EmitCtx<'_>
             let expr = format_color_spec(ctx, &occ_id, &spec);
             let _ = writeln!(out, "{indent}    .fill({expr})");
         }
-        emit_swiftui_size_and_effects(out, &occ_id, node, ctx, depth + 1, false);
+        emit_swiftui_size_and_effects(out, &occ_id, node, ctx, depth + 1, false, parent_offset);
         return;
     }
 
     let mut args = Vec::new();
+    if container == "ZStack" && has_positioned_child(rnode) {
+        args.push("alignment: .topLeading".to_owned());
+    }
     if let Some(al) = &node.auto_layout
         && matches!(al.mode, LayoutMode::Vertical | LayoutMode::Horizontal)
     {
@@ -1730,7 +1914,8 @@ fn emit_swiftui_node(out: &mut String, rnode: &RenderNode, ctx: &mut EmitCtx<'_>
         let _ = writeln!(out, "{indent}{container}({}) {{", args.join(", "));
     }
     for child in &rnode.children {
-        emit_swiftui_node(out, child, ctx, depth + 1);
+        let offset = child_relative_offset(rnode, child);
+        emit_swiftui_node(out, child, ctx, depth + 1, offset);
     }
     let _ = writeln!(out, "{indent}}}");
 
@@ -1754,7 +1939,7 @@ fn emit_swiftui_node(out: &mut String, rnode: &RenderNode, ctx: &mut EmitCtx<'_>
             }
         }
     }
-    emit_swiftui_size_and_effects(out, &occ_id, node, ctx, depth, true);
+    emit_swiftui_size_and_effects(out, &occ_id, node, ctx, depth, true, parent_offset);
 }
 
 fn emit_swiftui_size_and_effects(
@@ -1764,6 +1949,7 @@ fn emit_swiftui_size_and_effects(
     ctx: &mut EmitCtx<'_>,
     depth: usize,
     emit_background: bool,
+    parent_offset: Option<(f32, f32)>,
 ) {
     let indent = "    ".repeat(depth);
     let mut frame_args = Vec::new();
@@ -1821,6 +2007,14 @@ fn emit_swiftui_size_and_effects(
     if node.opacity < 1.0 {
         let _ = writeln!(out, "{indent}.opacity({})", fmt_num(node.opacity));
     }
+    if let Some((dx, dy)) = parent_offset {
+        let _ = writeln!(
+            out,
+            "{indent}.offset(x: {}, y: {})",
+            fmt_num(dx),
+            fmt_num(dy)
+        );
+    }
 }
 
 fn emit_kotlin_compose(root: &RenderNode, ctx: &mut EmitCtx<'_>) -> String {
@@ -1829,24 +2023,35 @@ fn emit_kotlin_compose(root: &RenderNode, ctx: &mut EmitCtx<'_>) -> String {
     let fn_name = to_pascal_ident(&root.node.name, &root.source_node_id);
     out.push_str("@Composable\n");
     let _ = writeln!(out, "fun {fn_name}() {{");
-    emit_compose_node(&mut out, root, ctx, 1);
+    emit_compose_node(&mut out, root, ctx, 1, None);
     out.push('}');
     out
 }
 
-fn emit_compose_node(out: &mut String, rnode: &RenderNode, ctx: &mut EmitCtx<'_>, depth: usize) {
+fn emit_compose_node(
+    out: &mut String,
+    rnode: &RenderNode,
+    ctx: &mut EmitCtx<'_>,
+    depth: usize,
+    parent_offset: Option<(f32, f32)>,
+) {
     let indent = "    ".repeat(depth);
     let node = &rnode.node;
     let occ_id = OccurrenceId::new(rnode.key.as_str());
     if !node.visible {
-        let _ = writeln!(out, "{indent}// hidden: {}", rnode.key);
+        let _ = writeln!(
+            out,
+            "{indent}// hidden: {}",
+            sanitize_line_comment(&rnode.key)
+        );
         return;
     }
     if let Some(entry) = ctx.node_code_connect(rnode) {
         let _ = writeln!(
             out,
             "{indent}// code-connect: {} ({})",
-            entry.component_name, entry.source
+            sanitize_line_comment(&entry.component_name),
+            sanitize_line_comment(&entry.source)
         );
     }
     let _ = writeln!(
@@ -1877,6 +2082,13 @@ fn emit_compose_node(out: &mut String, rnode: &RenderNode, ctx: &mut EmitCtx<'_>
             if text.default_style.font.weight >= 600 {
                 args.push("fontWeight = FontWeight.SemiBold".to_owned());
             }
+            if let Some((dx, dy)) = parent_offset {
+                args.push(format!(
+                    "modifier = Modifier.offset(x = {}.dp, y = {}.dp)",
+                    fmt_num(dx),
+                    fmt_num(dy)
+                ));
+            }
             let _ = writeln!(out, "{indent}Text({})", args.join(", "));
         }
         return;
@@ -1889,6 +2101,13 @@ fn emit_compose_node(out: &mut String, rnode: &RenderNode, ctx: &mut EmitCtx<'_>
     };
 
     let mut modifiers = Vec::new();
+    if let Some((dx, dy)) = parent_offset {
+        modifiers.push(format!(
+            ".offset(x = {}.dp, y = {}.dp)",
+            fmt_num(dx),
+            fmt_num(dy)
+        ));
+    }
     if let Some((key, tok)) = resolve_width_token(node) {
         let expr = ctx.format_dim_token_and_record(&occ_id, key, tok);
         modifiers.push(format!(".width({expr})"));
@@ -1998,7 +2217,8 @@ fn emit_compose_node(out: &mut String, rnode: &RenderNode, ctx: &mut EmitCtx<'_>
     } else {
         let _ = writeln!(out, "{indent}{container}({}) {{", params.join(", "));
         for child in &rnode.children {
-            emit_compose_node(out, child, ctx, depth + 1);
+            let offset = child_relative_offset(rnode, child);
+            emit_compose_node(out, child, ctx, depth + 1, offset);
         }
         let _ = writeln!(out, "{indent}}}");
     }

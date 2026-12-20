@@ -40,18 +40,19 @@ fn push_order_key_above(out: &mut Vec<u8>, lower_tail: &[u8]) {
 }
 
 fn push_order_key_below(out: &mut Vec<u8>, upper_tail: &[u8]) -> DesignResult<()> {
-    for &b in upper_tail {
-        if b == ORDER_KEY_MIN {
-            out.push(ORDER_KEY_MIN);
-            continue;
-        }
-        let diff = b - ORDER_KEY_MIN;
+    if let Some(pos) = upper_tail.iter().position(|&b| b > ORDER_KEY_MIN) {
+        out.extend(std::iter::repeat_n(ORDER_KEY_MIN, pos));
+        let diff = upper_tail[pos] - ORDER_KEY_MIN;
         if diff > 1 {
             out.push(ORDER_KEY_MIN + diff / 2);
         } else {
             out.push(ORDER_KEY_MIN);
             out.push(ORDER_KEY_MID);
         }
+        return Ok(());
+    }
+    if upper_tail.len() >= 2 {
+        out.extend(std::iter::repeat_n(ORDER_KEY_MIN, upper_tail.len() / 2));
         return Ok(());
     }
     Err(DesignError::Validation(
@@ -61,8 +62,8 @@ fn push_order_key_below(out: &mut Vec<u8>, upper_tail: &[u8]) -> DesignResult<()
 
 /// Computes a deterministic fractional ASCII order key strictly between `lower` and `upper`.
 ///
-/// Generated keys use printable ASCII bytes in `'!'..='~'` and never end in `'!'`, guaranteeing
-/// arbitrary-depth monotonic insertion at the front, back, or between any two generated keys.
+/// Generated keys use printable ASCII bytes in `'!'..='~'` and never end in `'!'` unless
+/// only `'!'`-repeated boundary keys exist strictly below `upper`.
 pub fn order_key_between(lower: Option<&str>, upper: Option<&str>) -> DesignResult<String> {
     if let Some(l) = lower
         && !is_valid_order_key(l)
@@ -1048,7 +1049,7 @@ impl<'a> ExpandCtx<'a> {
             }
         };
 
-        if !inst_slot_fills.is_empty() {
+        if !input.inst_node.children.is_empty() {
             let mut empty_consumed = BTreeSet::new();
             let fill_scope = ExpandScope {
                 parent_occ: Some(&occ_id),
@@ -1064,17 +1065,18 @@ impl<'a> ExpandCtx<'a> {
                 outer_rel_prefix: input.rel_path,
                 outer_source_rel_prefix: input.source_rel_path,
             };
-            for (slot_name, filled_ids) in &inst_slot_fills {
-                if consumed_slots.contains(slot_name) {
+            for child_id in &input.inst_node.children {
+                if let Some(child_node) = self.doc.nodes.get(child_id)
+                    && let Some(slot_name) = &child_node.slot_name
+                    && consumed_slots.contains(slot_name)
+                {
                     continue;
                 }
-                for fill_child_id in filled_ids {
-                    match self.expand_node(fill_child_id, &fill_scope, &mut empty_consumed) {
-                        Ok(fill_occ) => child_occs.push(fill_occ),
-                        Err(err) => {
-                            self.node_stack.remove(&inst_id);
-                            return Err(err);
-                        }
+                match self.expand_node(child_id, &fill_scope, &mut empty_consumed) {
+                    Ok(child_occ) => child_occs.push(child_occ),
+                    Err(err) => {
+                        self.node_stack.remove(&inst_id);
+                        return Err(err);
                     }
                 }
             }

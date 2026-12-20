@@ -21,7 +21,7 @@ use crate::ir::{
 };
 use crate::layout::bounds::{
     apply_constraints, build_local_transform2d, compose_transform2d,
-    compute_transformed_render_bounds, layout_border_weights,
+    compute_transformed_render_bounds, layout_border_weights, transform_point_2d,
 };
 use crate::limits::MAX_AST_DEPTH;
 use crate::traits::{LayoutEngine, TextShaper};
@@ -134,6 +134,45 @@ pub fn compute_world_transforms(
     Ok(ctx.transforms)
 }
 
+fn invert_transform2d(t: Transform2D) -> Option<Transform2D> {
+    let m00 = f64::from(t.m00);
+    let m01 = f64::from(t.m01);
+    let m02 = f64::from(t.m02);
+    let m10 = f64::from(t.m10);
+    let m11 = f64::from(t.m11);
+    let m12 = f64::from(t.m12);
+    let det = m00 * m11 - m01 * m10;
+    if !det.is_finite() || det.abs() <= 1e-6 {
+        return None;
+    }
+    let inv_det = 1.0 / det;
+    let i00 = m11 * inv_det;
+    let i01 = -m01 * inv_det;
+    let i10 = -m10 * inv_det;
+    let i11 = m00 * inv_det;
+    let i02 = -(i00 * m02 + i01 * m12);
+    let i12 = -(i10 * m02 + i11 * m12);
+    let mut out = Transform2D {
+        m00: i00 as f32,
+        m01: i01 as f32,
+        m02: i02 as f32,
+        m10: i10 as f32,
+        m11: i11 as f32,
+        m12: i12 as f32,
+    };
+    if !(out.m00.is_finite()
+        && out.m01.is_finite()
+        && out.m02.is_finite()
+        && out.m10.is_finite()
+        && out.m11.is_finite()
+        && out.m12.is_finite())
+    {
+        return None;
+    }
+    out.normalize();
+    Some(out)
+}
+
 struct WorldTransformCtx<'a> {
     doc: &'a AkDesignDocument,
     resolved: &'a ResolvedView,
@@ -176,20 +215,24 @@ impl WorldTransformCtx<'_> {
             if let Some(bx) = self.layouts.get(occ_id) {
                 let ox = sanitize_coord(bx.x);
                 let oy = sanitize_coord(bx.y);
+                let (lx, ly) = invert_transform2d(parent_world_ts)
+                    .map(|inv| transform_point_2d(inv, ox, oy))
+                    .unwrap_or((ox - parent_origin.0, oy - parent_origin.1));
                 (
                     ox,
                     oy,
-                    ox - parent_origin.0,
-                    oy - parent_origin.1,
+                    lx,
+                    ly,
                     sanitize_non_neg(bx.width),
                     sanitize_non_neg(bx.height),
                 )
             } else {
                 let lx = sanitize_coord(node.transform.m02);
                 let ly = sanitize_coord(node.transform.m12);
+                let (ox, oy) = transform_point_2d(parent_world_ts, lx, ly);
                 (
-                    parent_origin.0 + lx,
-                    parent_origin.1 + ly,
+                    ox,
+                    oy,
                     lx,
                     ly,
                     sanitize_non_neg(node.width),
@@ -234,8 +277,6 @@ struct NodePlacement {
 
 #[derive(Clone, Copy)]
 struct ParentFrame {
-    world_x: f32,
-    world_y: f32,
     world_ts: Transform2D,
     orig_w: f32,
     orig_h: f32,
@@ -364,8 +405,6 @@ impl<'a> LayoutContext<'a> {
         let world_ts = compose_transform2d(placement.parent_world_ts, local_ts);
 
         let parent_frame = ParentFrame {
-            world_x: placement.world_x,
-            world_y: placement.world_y,
             world_ts,
             orig_w: node.width,
             orig_h: node.height,
@@ -456,12 +495,13 @@ impl<'a> LayoutContext<'a> {
                 (Some(cw), Some(ch))
             };
 
+            let (abs_x, abs_y) = transform_point_2d(parent.world_ts, cx, cy);
             let bounds = self.layout_standalone_node(
                 &child_resolved.occ_id,
                 &child_resolved.source_id,
                 NodePlacement {
-                    world_x: parent.world_x + cx,
-                    world_y: parent.world_y + cy,
+                    world_x: abs_x,
+                    world_y: abs_y,
                     local_x: cx,
                     local_y: cy,
                     parent_world_ts: parent.world_ts,
@@ -533,7 +573,6 @@ impl<'a> LayoutContext<'a> {
         self.extract_taffy_node(
             &taffy,
             &root_meta,
-            (placement.world_x, placement.world_y),
             placement.parent_world_ts,
             Some((placement.local_x, placement.local_y)),
         )
@@ -579,7 +618,7 @@ impl<'a> LayoutContext<'a> {
             };
             let node = &resolved_occ.node;
 
-            let style = build_node_style(node, parent_ctx, root_placement.as_ref());
+            let style = build_node_style(node, parent_ctx, root_placement.as_ref())?;
 
             if let Some(al) = node
                 .auto_layout
@@ -692,33 +731,34 @@ impl<'a> LayoutContext<'a> {
         &mut self,
         taffy: &TaffyTree<TextLeafContext>,
         meta: &TaffyNodeMeta,
-        parent_world_origin: (f32, f32),
         parent_world_ts: Transform2D,
         root_local_pos: Option<(f32, f32)>,
     ) -> DesignResult<(f32, f32, f32, f32)> {
         let Some(resolved_occ) =
             resolve_occurrence(self.doc, self.resolved, &meta.occ_id, &meta.source_id)
         else {
-            return Ok((parent_world_origin.0, parent_world_origin.1, 0.0, 0.0));
+            let (fallback_x, fallback_y) = match root_local_pos {
+                Some((lx, ly)) => transform_point_2d(parent_world_ts, lx, ly),
+                None => (
+                    sanitize_coord(parent_world_ts.m02),
+                    sanitize_coord(parent_world_ts.m12),
+                ),
+            };
+            return Ok((fallback_x, fallback_y, 0.0, 0.0));
         };
         let node = &resolved_occ.node;
         let taffy_layout = taffy
             .layout(meta.taffy_id)
             .map_err(|e| DesignError::Layout(e.to_string()))?;
 
-        let (world_x, world_y, local_x, local_y) = match root_local_pos {
-            Some((lx, ly)) => (parent_world_origin.0, parent_world_origin.1, lx, ly),
-            None => {
-                let lx = sanitize_coord(taffy_layout.location.x);
-                let ly = sanitize_coord(taffy_layout.location.y);
-                (
-                    parent_world_origin.0 + lx,
-                    parent_world_origin.1 + ly,
-                    lx,
-                    ly,
-                )
-            }
+        let (local_x, local_y) = match root_local_pos {
+            Some((lx, ly)) => (lx, ly),
+            None => (
+                sanitize_coord(taffy_layout.location.x),
+                sanitize_coord(taffy_layout.location.y),
+            ),
         };
+        let (abs_x, abs_y) = transform_point_2d(parent_world_ts, local_x, local_y);
         let width = sanitize_non_neg(taffy_layout.size.width);
         let height = sanitize_non_neg(taffy_layout.size.height);
 
@@ -739,13 +779,10 @@ impl<'a> LayoutContext<'a> {
                     + meta.absolute_children.len(),
             );
             for child_meta in &meta.in_flow_children {
-                let bounds =
-                    self.extract_taffy_node(taffy, child_meta, (world_x, world_y), world_ts, None)?;
+                let bounds = self.extract_taffy_node(taffy, child_meta, world_ts, None)?;
                 child_render_bounds.push(bounds);
             }
             let parent_frame = ParentFrame {
-                world_x,
-                world_y,
                 world_ts,
                 orig_w: node.width,
                 orig_h: node.height,
@@ -773,8 +810,8 @@ impl<'a> LayoutContext<'a> {
             compute_transformed_render_bounds(node, world_ts, width, height, &child_render_bounds);
 
         let mut bx = LayoutBox {
-            x: world_x,
-            y: world_y,
+            x: abs_x,
+            y: abs_y,
             width,
             height,
             render_x,
@@ -1639,7 +1676,7 @@ fn build_node_style(
     node: &NodeRecord,
     parent_ctx: Option<ParentFlexContext>,
     root_placement: Option<&NodePlacement>,
-) -> Style {
+) -> DesignResult<Style> {
     let mut style = Style {
         // Taffy 0.16 defaults Position::Static which does not establish a containing block.
         position: Position::Relative,
@@ -1795,8 +1832,8 @@ fn build_node_style(
                 }
             }
             if let Some(gp) = node.grid_placement {
-                style.grid_row = map_grid_placement(gp.row, gp.row_span);
-                style.grid_column = map_grid_placement(gp.col, gp.col_span);
+                style.grid_row = map_grid_placement("row", gp.row, gp.row_span)?;
+                style.grid_column = map_grid_placement("column", gp.col, gp.col_span)?;
             }
         }
         Some(ParentFlexContext {
@@ -1852,7 +1889,7 @@ fn build_node_style(
         };
     }
 
-    style
+    Ok(style)
 }
 
 fn apply_container_auto_layout(style: &mut Style, node: &NodeRecord, al: &AutoLayout) {
@@ -1983,34 +2020,58 @@ fn map_grid_track(track: GridTrack) -> GridTemplateComponent<String> {
 }
 
 fn map_grid_placement(
+    axis: &str,
     start_line: Option<u32>,
     span_count: u32,
-) -> Line<TaffyGridPlacement<String>> {
-    let span_u16 = span_count.clamp(1, u16::MAX as u32) as u16;
+) -> DesignResult<Line<TaffyGridPlacement<String>>> {
+    let max_line = i16::MAX as u32;
+    if span_count == 0 || span_count > max_line {
+        return Err(DesignError::Layout(format!(
+            "grid {axis} span {span_count} out of valid range 1..={max_line}"
+        )));
+    }
+    let span_i16 = i16::try_from(span_count).map_err(|_| {
+        DesignError::Layout(format!(
+            "grid {axis} span {span_count} out of valid range 1..={max_line}"
+        ))
+    })?;
+    let span_u16 = span_count as u16;
     match start_line {
         Some(idx) => {
-            let line_i16 = idx.clamp(1, i16::MAX as u32) as i16;
-            Line {
+            if idx == 0 || idx > max_line {
+                return Err(DesignError::Layout(format!(
+                    "grid {axis} start line {idx} out of valid range 1..={max_line}"
+                )));
+            }
+            let line_i16 = i16::try_from(idx).map_err(|_| {
+                DesignError::Layout(format!(
+                    "grid {axis} start line {idx} out of valid range 1..={max_line}"
+                ))
+            })?;
+            if line_i16.checked_add(span_i16).is_none() {
+                return Err(DesignError::Layout(format!(
+                    "grid {axis} placement start {idx} + span {span_count} exceeds {max_line}"
+                )));
+            }
+            Ok(Line {
                 start: line(line_i16),
                 end: if span_u16 > 1 {
                     span(span_u16)
                 } else {
                     TaffyGridPlacement::Auto
                 },
-            }
+            })
         }
-        None => {
-            if span_u16 > 1 {
-                Line {
-                    start: span(span_u16),
-                    end: TaffyGridPlacement::Auto,
-                }
-            } else {
-                Line {
-                    start: TaffyGridPlacement::Auto,
-                    end: TaffyGridPlacement::Auto,
-                }
+        None => Ok(if span_u16 > 1 {
+            Line {
+                start: span(span_u16),
+                end: TaffyGridPlacement::Auto,
             }
-        }
+        } else {
+            Line {
+                start: TaffyGridPlacement::Auto,
+                end: TaffyGridPlacement::Auto,
+            }
+        }),
     }
 }

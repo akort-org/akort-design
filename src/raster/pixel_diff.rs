@@ -1,5 +1,6 @@
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{DiffOptions, PixelDiffReport, RgbaImage};
+use crate::limits::{MAX_IMAGE_DECODED_BYTES, MAX_IMAGE_EDGE, ReservationHandle};
 use crate::raster::{RequestMemoryBudget, encode_rgba_png_deterministic_budgeted};
 use crate::traits::PixelComparator;
 
@@ -47,6 +48,17 @@ pub fn diff_rgba_with_bounds(
     opts: DiffOptions,
     budget: &RequestMemoryBudget,
 ) -> DesignResult<(PixelDiffReport, Option<DiffBounds>)> {
+    diff_rgba_with_bounds_precharged(a, b, false, false, opts, budget)
+}
+
+pub fn diff_rgba_with_bounds_precharged(
+    a: &RgbaImage,
+    b: &RgbaImage,
+    a_precharged: bool,
+    b_precharged: bool,
+    opts: DiffOptions,
+    budget: &RequestMemoryBudget,
+) -> DesignResult<(PixelDiffReport, Option<DiffBounds>)> {
     if a.width != b.width || a.height != b.height {
         return Err(DesignError::InvalidParams(format!(
             "image dimensions mismatch: {}x{} vs {}x{}",
@@ -67,6 +79,13 @@ pub fn diff_rgba_with_bounds(
 
     let w = a.width;
     let h = a.height;
+    if w > MAX_IMAGE_EDGE || h > MAX_IMAGE_EDGE {
+        return Err(DesignError::LimitExceeded {
+            limit: "MAX_IMAGE_EDGE",
+            actual: u64::from(w.max(h)),
+            max: u64::from(MAX_IMAGE_EDGE),
+        });
+    }
     let total_pixels = u64::from(w) * u64::from(h);
     let expected_bytes = usize::try_from(total_pixels)
         .ok()
@@ -74,6 +93,13 @@ pub fn diff_rgba_with_bounds(
         .ok_or_else(|| {
             DesignError::InvalidParams("image byte length overflows usize".to_owned())
         })?;
+    if expected_bytes > MAX_IMAGE_DECODED_BYTES {
+        return Err(DesignError::LimitExceeded {
+            limit: "MAX_IMAGE_DECODED_BYTES",
+            actual: expected_bytes as u64,
+            max: MAX_IMAGE_DECODED_BYTES as u64,
+        });
+    }
     if a.pixels.len() != expected_bytes || b.pixels.len() != expected_bytes {
         return Err(DesignError::InvalidParams(format!(
             "invalid RGBA buffer lengths: expected {expected_bytes}, got {} and {}",
@@ -82,8 +108,16 @@ pub fn diff_rgba_with_bounds(
         )));
     }
 
-    let _src_a_res = budget.try_reserve(expected_bytes)?;
-    let _src_b_res = budget.try_reserve(expected_bytes)?;
+    let _src_a_res = if a_precharged && a.budget_guard.reserved_bytes() >= expected_bytes {
+        None
+    } else {
+        Some(budget.try_reserve(expected_bytes)?)
+    };
+    let _src_b_res = if b_precharged && b.budget_guard.reserved_bytes() >= expected_bytes {
+        None
+    } else {
+        Some(budget.try_reserve(expected_bytes)?)
+    };
     let _diff_out_res = if opts.include_diff_image {
         Some(budget.try_reserve(expected_bytes)?)
     } else {
@@ -168,12 +202,12 @@ pub fn diff_rgba_with_bounds(
         compute_ssim_integral_11x11(a, b, budget)?
     };
 
-    let (diff_png, _diff_png_res) = if opts.include_diff_image {
+    let (diff_png, diff_png_res) = if opts.include_diff_image {
         let diff_img = RgbaImage {
             width: w,
             height: h,
             pixels: diff_pixels,
-            budget_guard: crate::limits::ReservationHandle::default(),
+            budget_guard: ReservationHandle::default(),
         };
         let (bytes, res) = encode_rgba_png_deterministic_budgeted(&diff_img, budget)?;
         (Some(bytes), Some(res))
@@ -195,8 +229,11 @@ pub fn diff_rgba_with_bounds(
         diff_pct,
         ssim,
         diff_png,
-        budget_guard: crate::limits::ReservationHandle::default(),
+        budget_guard: ReservationHandle::default(),
     };
+    if let Some(res) = diff_png_res {
+        report.budget_guard.push(res);
+    }
     report.normalize();
     Ok((report, bounds))
 }
@@ -246,14 +283,16 @@ fn yiq_delta_at(img1: &[u8], img2: &[u8], k1: usize, k2: usize, y_only: bool) ->
         )
     };
 
-    let y = dr * LUMA_R + dg * LUMA_G + db * LUMA_B;
+    let y = (dr * LUMA_R + dg * LUMA_G) + db * LUMA_B;
     if y_only {
         return y;
     }
-    let i = dr * 0.59597799 - dg * 0.27417610 - db * 0.32180189;
-    let q = dr * 0.21147017 - dg * 0.52261711 + db * 0.31114694;
-    let delta = 0.5053 * y * y + 0.299 * i * i + 0.1957 * q * q;
-    if y > 0.0 { -delta } else { delta }
+    let i = (dr * 0.59597799 - dg * 0.27417610) - db * 0.32180189;
+    let mut acc = (i * i) * 0.299;
+    let q = (dr * 0.21147017 - dg * 0.52261711) + db * 0.31114694;
+    acc += (q * q) * 0.1957;
+    acc += (y * y) * 0.5053;
+    if y > 0.0 { -acc } else { acc }
 }
 
 fn is_antialiased(img: &[u8], x1: u32, y1: u32, width: u32, height: u32, img2: &[u8]) -> bool {
@@ -333,12 +372,12 @@ fn has_many_siblings(img: &[u8], x1: u32, y1: u32, width: u32, height: u32) -> b
 fn pixel_luminance(px: &[u8]) -> f64 {
     let a = px[3];
     if a == 255 {
-        return f64::from(px[0]) * LUMA_R + f64::from(px[1]) * LUMA_G + f64::from(px[2]) * LUMA_B;
+        return (f64::from(px[0]) * LUMA_R + f64::from(px[1]) * LUMA_G) + f64::from(px[2]) * LUMA_B;
     }
     let r = f64::from(blend_white_num(px[0], a)) / 255.0;
     let g = f64::from(blend_white_num(px[1], a)) / 255.0;
     let b = f64::from(blend_white_num(px[2], a)) / 255.0;
-    r * LUMA_R + g * LUMA_G + b * LUMA_B
+    (r * LUMA_R + g * LUMA_G) + b * LUMA_B
 }
 
 fn compute_ssim_integral_11x11(
@@ -347,6 +386,7 @@ fn compute_ssim_integral_11x11(
     budget: &RequestMemoryBudget,
 ) -> DesignResult<f64> {
     const RING_ROWS: usize = 13;
+    const STRIP_OUT_MAX: usize = 64;
     const C1: f64 = (0.01 * 255.0) * (0.01 * 255.0);
     const C2: f64 = (0.03 * 255.0) * (0.03 * 255.0);
 
@@ -358,8 +398,45 @@ fn compute_ssim_integral_11x11(
     }
     let oh_total = h - win + 1;
     let ow = w - win + 1;
-    let inv_n = 1.0 / ((win * win) as f64);
+    let strip_out = STRIP_OUT_MAX.min(oh_total);
+    let row_bytes = w * 4;
+    let mut total_sum = 0.0_f64;
 
+    if win == 1 {
+        for y0 in (0..oh_total).step_by(strip_out) {
+            let oh = strip_out.min(oh_total - y0);
+            let strip_start = y0 * row_bytes;
+            let strip_end = (y0 + oh) * row_bytes;
+            if a.pixels[strip_start..strip_end] == b.pixels[strip_start..strip_end] {
+                total_sum += (oh * ow) as f64;
+                continue;
+            }
+            let mut strip_any_luma_diff = false;
+            let mut strip_sum = 0.0_f64;
+            for local_row in 0..oh {
+                let px_row_offset = (y0 + local_row) * row_bytes;
+                for x in 0..w {
+                    let pos = px_row_offset + x * 4;
+                    let la = pixel_luminance(&a.pixels[pos..pos + 4]);
+                    let lb = pixel_luminance(&b.pixels[pos..pos + 4]);
+                    if la != lb {
+                        strip_any_luma_diff = true;
+                    }
+                    let num = ((la * lb) * 2.0 + C1) * C2;
+                    let den = ((la * la + lb * lb) + C1) * C2;
+                    strip_sum += if den > 0.0 { num / den } else { 1.0 };
+                }
+            }
+            total_sum += if strip_any_luma_diff {
+                strip_sum
+            } else {
+                (oh * ow) as f64
+            };
+        }
+        return Ok((total_sum / ((oh_total * ow) as f64)).clamp(-1.0, 1.0));
+    }
+
+    let inv_n = 1.0 / ((win * win) as f64);
     let stride = w + 1;
     let sat_bytes = RING_ROWS
         .checked_mul(stride)
@@ -367,73 +444,94 @@ fn compute_ssim_integral_11x11(
         .unwrap_or(usize::MAX);
     let _sat_res = budget.try_reserve(sat_bytes)?;
 
-    // Rolling 13-row 2D summed-area table keeps O(W*H) time and O(W) memory within request budget.
+    // Resetting the 13-row SAT ring every 64 output rows matches compare.py bitwise in O(W) memory.
     let mut ring = vec![[0.0_f64; 5]; RING_ROWS * stride];
-    let mut ssim_sum = 0.0_f64;
-    let mut any_luma_diff = false;
 
-    for row_in in 0..h {
-        let r = row_in + 1;
-        let cur_row = (r % RING_ROWS) * stride;
-        let prev_row = ((r - 1) % RING_ROWS) * stride;
-        ring[cur_row] = [0.0; 5];
-        let mut prefix = [0.0_f64; 5];
-        let px_row_offset = row_in * w * 4;
-        for x in 0..w {
-            let pos = px_row_offset + x * 4;
-            let la = pixel_luminance(&a.pixels[pos..pos + 4]);
-            let lb = pixel_luminance(&b.pixels[pos..pos + 4]);
-            if la != lb {
-                any_luma_diff = true;
-            }
-            prefix[0] += la;
-            prefix[1] += lb;
-            prefix[2] += la * la;
-            prefix[3] += lb * lb;
-            prefix[4] += la * lb;
-            let above = ring[prev_row + x + 1];
-            ring[cur_row + x + 1] = [
-                above[0] + prefix[0],
-                above[1] + prefix[1],
-                above[2] + prefix[2],
-                above[3] + prefix[3],
-                above[4] + prefix[4],
-            ];
+    for y0 in (0..oh_total).step_by(strip_out) {
+        let oh = strip_out.min(oh_total - y0);
+        let sh = oh + win - 1;
+        let strip_start = y0 * row_bytes;
+        let strip_end = (y0 + sh) * row_bytes;
+        if a.pixels[strip_start..strip_end] == b.pixels[strip_start..strip_end] {
+            total_sum += (oh * ow) as f64;
+            continue;
         }
 
-        if r >= win {
-            let y0 = r - win;
-            let row0 = (y0 % RING_ROWS) * stride;
-            let row1 = (r % RING_ROWS) * stride;
-            for x0 in 0..ow {
-                let x1 = x0 + win;
-                let s11 = ring[row1 + x1];
-                let s01 = ring[row0 + x1];
-                let s10 = ring[row1 + x0];
-                let s00 = ring[row0 + x0];
+        ring[..stride].fill([0.0; 5]);
+        let mut strip_any_luma_diff = false;
+        let mut strip_sum = 0.0_f64;
 
-                let sum_a = s11[0] - s01[0] - s10[0] + s00[0];
-                let sum_b = s11[1] - s01[1] - s10[1] + s00[1];
-                let sum_a2 = s11[2] - s01[2] - s10[2] + s00[2];
-                let sum_b2 = s11[3] - s01[3] - s10[3] + s00[3];
-                let sum_ab = s11[4] - s01[4] - s10[4] + s00[4];
+        for local_row in 0..sh {
+            let r = local_row + 1;
+            let cur_row = (r % RING_ROWS) * stride;
+            let prev_row = ((r - 1) % RING_ROWS) * stride;
+            ring[cur_row] = [0.0; 5];
+            let mut prefix = [0.0_f64; 5];
+            let px_row_offset = (y0 + local_row) * row_bytes;
+            for x in 0..w {
+                let pos = px_row_offset + x * 4;
+                let la = pixel_luminance(&a.pixels[pos..pos + 4]);
+                let lb = pixel_luminance(&b.pixels[pos..pos + 4]);
+                if la != lb {
+                    strip_any_luma_diff = true;
+                }
+                prefix[0] += la;
+                prefix[1] += lb;
+                prefix[2] += la * la;
+                prefix[3] += lb * lb;
+                prefix[4] += la * lb;
+                let above = ring[prev_row + x + 1];
+                ring[cur_row + x + 1] = [
+                    above[0] + prefix[0],
+                    above[1] + prefix[1],
+                    above[2] + prefix[2],
+                    above[3] + prefix[3],
+                    above[4] + prefix[4],
+                ];
+            }
 
-                let mu_a = sum_a * inv_n;
-                let mu_b = sum_b * inv_n;
-                let var_a = (sum_a2 * inv_n - mu_a * mu_a).max(0.0);
-                let var_b = (sum_b2 * inv_n - mu_b * mu_b).max(0.0);
-                let cov_ab = sum_ab * inv_n - mu_a * mu_b;
+            if r >= win {
+                let row0 = ((r - win) % RING_ROWS) * stride;
+                let row1 = cur_row;
+                for x0 in 0..ow {
+                    let x1 = x0 + win;
+                    let s11 = ring[row1 + x1];
+                    let s01 = ring[row0 + x1];
+                    let s10 = ring[row1 + x0];
+                    let s00 = ring[row0 + x0];
 
-                let num = (2.0 * mu_a * mu_b + C1) * (2.0 * cov_ab + C2);
-                let den = (mu_a * mu_a + mu_b * mu_b + C1) * (var_a + var_b + C2);
-                ssim_sum += if den > 0.0 { num / den } else { 1.0 };
+                    let m1 = (((s11[0] - s01[0]) - s10[0]) + s00[0]) * inv_n;
+                    let m2 = (((s11[1] - s01[1]) - s10[1]) + s00[1]) * inv_n;
+                    let mut v1 = (((s11[2] - s01[2]) - s10[2]) + s00[2]) * inv_n;
+                    let mut v2 = (((s11[3] - s01[3]) - s10[3]) + s00[3]) * inv_n;
+                    let mut c12 = (((s11[4] - s01[4]) - s10[4]) + s00[4]) * inv_n;
+
+                    let mut m12 = m1 * m2;
+                    c12 -= m12;
+                    let mut m1_sq = m1 * m1;
+                    let m2_sq = m2 * m2;
+                    v1 = (v1 - m1_sq).max(0.0);
+                    v2 = (v2 - m2_sq).max(0.0);
+
+                    m12 = m12 * 2.0 + C1;
+                    c12 = c12 * 2.0 + C2;
+                    m12 *= c12;
+
+                    m1_sq = (m1_sq + m2_sq) + C1;
+                    v1 = (v1 + v2) + C2;
+                    m1_sq *= v1;
+
+                    strip_sum += if m1_sq > 0.0 { m12 / m1_sq } else { 1.0 };
+                }
             }
         }
+
+        total_sum += if strip_any_luma_diff {
+            strip_sum
+        } else {
+            (oh * ow) as f64
+        };
     }
 
-    if !any_luma_diff {
-        return Ok(1.0);
-    }
-
-    Ok((ssim_sum / ((oh_total * ow) as f64)).clamp(-1.0, 1.0))
+    Ok((total_sum / ((oh_total * ow) as f64)).clamp(-1.0, 1.0))
 }

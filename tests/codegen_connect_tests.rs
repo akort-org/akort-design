@@ -1537,3 +1537,499 @@ fn f20_gpui_wraps_color_and_dimension_tokens_matching_theme_rs() {
         );
     }
 }
+
+#[test]
+fn f27_code_connect_and_hidden_comments_escape_newlines_and_jsx_delimiters() {
+    let (mut doc, mut resolved) = build_card_fixture();
+    if let Some(card_cc) = doc.code_connect.get_mut("card") {
+        card_cc.component_name =
+            "StatusCard\nconst evil = 1;\r// tail\u{2028}u2029\u{2029}".to_owned();
+        card_cc.source = "src/components/card*/open/*path\n\r.tsx".to_owned();
+        card_cc.label = CodeConnectLabel::Custom("gpui\n\r\u{2028}\u{2029}*/label".to_owned());
+    }
+    if let Some(title_cc) = doc.code_connect.get_mut("card.title") {
+        title_cc.component_name = "Heading */ evil /*\n\r\u{2028}".to_owned();
+        title_cc.source = "src/components/heading*/\n.tsx".to_owned();
+    }
+
+    for framework in ["gpui", "react-tailwind", "swiftui", "kotlin-compose"] {
+        let out = get_design_context(&doc, &resolved, "card", Some(framework), None)
+            .expect("codegen with hostile code connect metadata");
+        assert!(
+            !out.code.contains('\r'),
+            "{framework}: raw CR leaked:\n{}",
+            out.code
+        );
+        assert!(
+            !out.code.contains('\u{2028}') && !out.code.contains('\u{2029}'),
+            "{framework}: raw line/paragraph separator leaked:\n{}",
+            out.code
+        );
+        for line in out.code.lines() {
+            assert!(
+                !line.trim_start().starts_with("const evil"),
+                "{framework}: comment breakout leaked executable line `{line}`"
+            );
+        }
+        assert!(
+            out.code
+                .contains("StatusCard\\nconst evil = 1;\\r// tail\\u{2028}u2029\\u{2029}"),
+            "{framework}: expected escaped component_name:\n{}",
+            out.code
+        );
+        assert!(
+            out.code.contains("[gpui\\n\\r\\u{2028}\\u{2029}*/label]"),
+            "{framework}: expected escaped label:\n{}",
+            out.code
+        );
+
+        if framework == "react-tailwind" {
+            let jsx_lines: Vec<&str> = out
+                .code
+                .lines()
+                .filter(|line| line.trim_start().starts_with("{/* code-connect:"))
+                .collect();
+            assert_eq!(
+                jsx_lines.len(),
+                1,
+                "expected one JSX code-connect comment:\n{}",
+                out.code
+            );
+            let trimmed = jsx_lines[0].trim();
+            let inner = trimmed
+                .strip_prefix("{/* ")
+                .and_then(|s| s.strip_suffix(" */}"))
+                .expect("JSX comment must remain balanced on one line");
+            assert!(
+                !inner.contains("*/") && !inner.contains("/*"),
+                "JSX comment inner body must not contain raw /* or */: {inner}"
+            );
+            assert!(
+                inner.contains("Heading *\\/ evil /\\*\\n\\r\\u{2028}"),
+                "expected escaped JSX component_name: {inner}"
+            );
+            assert!(
+                inner.contains("src/components/heading*\\/\\n.tsx"),
+                "expected escaped JSX source: {inner}"
+            );
+        }
+    }
+
+    let hidden_key = "card/hidden*/\n\r\u{2028}";
+    let hidden_child = NodeRecord {
+        id: NodeId::new("card.hidden"),
+        parent: Some(NodeId::new("card")),
+        kind: NodeKind::Frame,
+        name: "Hidden".to_owned(),
+        visible: false,
+        width: 10.0,
+        height: 10.0,
+        ..NodeRecord::default()
+    };
+    let hidden_occ = OccurrenceId::new(hidden_key);
+    resolved.instances.insert(
+        hidden_occ.clone(),
+        ExpandedInstance {
+            occurrence_id: hidden_occ.clone(),
+            source_node_id: NodeId::new("card.hidden"),
+            component_id: None,
+            parent: Some(OccurrenceId::new("card")),
+            children: Vec::new(),
+            effective_node: hidden_child,
+        },
+    );
+    if let Some(card_inst) = resolved.instances.get_mut(&OccurrenceId::new("card")) {
+        card_inst.children.push(hidden_occ);
+    }
+
+    for framework in ["gpui", "swiftui", "kotlin-compose"] {
+        let out = get_design_context(&doc, &resolved, "card", Some(framework), None).unwrap();
+        assert!(
+            out.code.contains("// hidden: card/hidden*/\\n\\r\\u{2028}"),
+            "{framework}: expected escaped hidden line comment:\n{}",
+            out.code
+        );
+    }
+    let react = get_design_context(&doc, &resolved, "card", Some("react-tailwind"), None).unwrap();
+    assert!(
+        react
+            .code
+            .contains("{/* hidden: card/hidden*\\/\\n\\r\\u{2028} */}"),
+        "react: expected escaped hidden JSX comment:\n{}",
+        react.code
+    );
+}
+
+#[test]
+fn f28_absolute_and_non_auto_layout_children_emit_computed_offsets() {
+    let mut doc = AkDesignDocument::default();
+    let badge = NodeRecord {
+        id: NodeId::new("canvas.badge"),
+        parent: Some(NodeId::new("canvas")),
+        kind: NodeKind::Frame,
+        name: "Badge".to_owned(),
+        width: 40.0,
+        height: 20.0,
+        corner_radii: CornerRadii::uniform(4.0),
+        fills: vec![Paint {
+            kind: PaintKind::Solid {
+                color: ColorRgba::from_hex("#22c55e").unwrap(),
+                token_ref: None,
+            },
+            ..Paint::default()
+        }],
+        ..NodeRecord::default()
+    };
+    let label = NodeRecord {
+        id: NodeId::new("canvas.label"),
+        parent: Some(NodeId::new("canvas")),
+        kind: NodeKind::Text,
+        name: "Label".to_owned(),
+        width: 60.0,
+        height: 18.0,
+        text: Some(TextData {
+            content: "Hi".to_owned(),
+            default_style: TextStyle {
+                font_size: 14.0,
+                ..TextStyle::default()
+            },
+            ..TextData::default()
+        }),
+        ..NodeRecord::default()
+    };
+    let canvas = NodeRecord {
+        id: NodeId::new("canvas"),
+        children: vec![NodeId::new("canvas.badge"), NodeId::new("canvas.label")],
+        kind: NodeKind::Frame,
+        name: "Canvas".to_owned(),
+        width: 200.0,
+        height: 120.0,
+        auto_layout: None,
+        ..NodeRecord::default()
+    };
+    doc.nodes.insert(NodeId::new("canvas"), canvas.clone());
+    doc.nodes.insert(NodeId::new("canvas.badge"), badge.clone());
+    doc.nodes.insert(NodeId::new("canvas.label"), label.clone());
+
+    let mut resolved = ResolvedView::default();
+    let canvas_occ = OccurrenceId::new("canvas");
+    let badge_occ = OccurrenceId::new("canvas/badge");
+    let label_occ = OccurrenceId::new("canvas/label");
+    resolved.instances.insert(
+        canvas_occ.clone(),
+        ExpandedInstance {
+            occurrence_id: canvas_occ.clone(),
+            source_node_id: NodeId::new("canvas"),
+            component_id: None,
+            parent: None,
+            children: vec![badge_occ.clone(), label_occ.clone()],
+            effective_node: canvas,
+        },
+    );
+    resolved.instances.insert(
+        badge_occ.clone(),
+        ExpandedInstance {
+            occurrence_id: badge_occ.clone(),
+            source_node_id: NodeId::new("canvas.badge"),
+            component_id: None,
+            parent: Some(canvas_occ.clone()),
+            children: Vec::new(),
+            effective_node: badge,
+        },
+    );
+    resolved.instances.insert(
+        label_occ.clone(),
+        ExpandedInstance {
+            occurrence_id: label_occ.clone(),
+            source_node_id: NodeId::new("canvas.label"),
+            component_id: None,
+            parent: Some(canvas_occ.clone()),
+            children: Vec::new(),
+            effective_node: label,
+        },
+    );
+    resolved.layout.insert(
+        canvas_occ.clone(),
+        LayoutBox {
+            x: 100.0,
+            y: 200.0,
+            width: 200.0,
+            height: 120.0,
+            render_x: 100.0,
+            render_y: 200.0,
+            render_width: 200.0,
+            render_height: 120.0,
+        },
+    );
+    resolved.layout.insert(
+        badge_occ,
+        LayoutBox {
+            x: 112.0,
+            y: 224.0,
+            width: 40.0,
+            height: 20.0,
+            render_x: 112.0,
+            render_y: 224.0,
+            render_width: 40.0,
+            render_height: 20.0,
+        },
+    );
+    resolved.layout.insert(
+        label_occ,
+        LayoutBox {
+            x: 140.0,
+            y: 208.0,
+            width: 60.0,
+            height: 18.0,
+            render_x: 140.0,
+            render_y: 208.0,
+            render_width: 60.0,
+            render_height: 18.0,
+        },
+    );
+
+    let gpui = get_design_context(&doc, &resolved, "canvas", Some("gpui"), None).unwrap();
+    assert!(gpui.code.contains(".relative()"), "{}", gpui.code);
+    assert_eq!(gpui.code.matches(".absolute()").count(), 2, "{}", gpui.code);
+    assert!(gpui.code.contains(".left(px(12))"), "{}", gpui.code);
+    assert!(gpui.code.contains(".top(px(24))"), "{}", gpui.code);
+    assert!(gpui.code.contains(".left(px(40))"), "{}", gpui.code);
+    assert!(gpui.code.contains(".top(px(8))"), "{}", gpui.code);
+
+    let react =
+        get_design_context(&doc, &resolved, "canvas", Some("react-tailwind"), None).unwrap();
+    assert!(
+        react
+            .code
+            .contains("className=\"relative w-[200px] h-[120px]\""),
+        "{}",
+        react.code
+    );
+    assert!(
+        react.code.contains("absolute left-[12px] top-[24px]"),
+        "{}",
+        react.code
+    );
+    assert!(
+        react.code.contains("absolute left-[40px] top-[8px]"),
+        "{}",
+        react.code
+    );
+
+    let swift = get_design_context(&doc, &resolved, "canvas", Some("swiftui"), None).unwrap();
+    assert!(
+        swift.code.contains("ZStack(alignment: .topLeading) {"),
+        "{}",
+        swift.code
+    );
+    assert!(
+        swift.code.contains(".offset(x: 12, y: 24)"),
+        "{}",
+        swift.code
+    );
+    assert!(
+        swift.code.contains(".offset(x: 40, y: 8)"),
+        "{}",
+        swift.code
+    );
+
+    let compose =
+        get_design_context(&doc, &resolved, "canvas", Some("kotlin-compose"), None).unwrap();
+    assert!(
+        compose.code.contains(".offset(x = 12.dp, y = 24.dp)"),
+        "{}",
+        compose.code
+    );
+    assert!(
+        compose
+            .code
+            .contains("modifier = Modifier.offset(x = 40.dp, y = 8.dp)"),
+        "{}",
+        compose.code
+    );
+
+    if let Some(inst) = resolved.instances.get_mut(&canvas_occ) {
+        inst.effective_node.auto_layout = Some(AutoLayout {
+            mode: LayoutMode::None,
+            ..AutoLayout::default()
+        });
+    }
+    let gpui_none = get_design_context(&doc, &resolved, "canvas", Some("gpui"), None).unwrap();
+    assert!(gpui_none.code.contains(".relative()"), "{}", gpui_none.code);
+    assert_eq!(
+        gpui_none.code.matches(".absolute()").count(),
+        2,
+        "{}",
+        gpui_none.code
+    );
+
+    let (mut card_doc, mut card_resolved) = build_card_fixture();
+    let pin = NodeRecord {
+        id: NodeId::new("card.pin"),
+        parent: Some(NodeId::new("card")),
+        kind: NodeKind::Frame,
+        name: "Pin".to_owned(),
+        width: 16.0,
+        height: 16.0,
+        layout_positioning_absolute: true,
+        ..NodeRecord::default()
+    };
+    card_doc.nodes.insert(NodeId::new("card.pin"), pin.clone());
+    let pin_occ = OccurrenceId::new("card/pin");
+    card_resolved.instances.insert(
+        pin_occ.clone(),
+        ExpandedInstance {
+            occurrence_id: pin_occ.clone(),
+            source_node_id: NodeId::new("card.pin"),
+            component_id: None,
+            parent: Some(OccurrenceId::new("card")),
+            children: Vec::new(),
+            effective_node: pin,
+        },
+    );
+    if let Some(card_inst) = card_resolved.instances.get_mut(&OccurrenceId::new("card")) {
+        card_inst.children.push(pin_occ.clone());
+    }
+    card_resolved.layout.insert(
+        pin_occ,
+        LayoutBox {
+            x: 25.0,
+            y: 35.0,
+            width: 16.0,
+            height: 16.0,
+            render_x: 25.0,
+            render_y: 35.0,
+            render_width: 16.0,
+            render_height: 16.0,
+        },
+    );
+
+    let auto_gpui =
+        get_design_context(&card_doc, &card_resolved, "card", Some("gpui"), None).unwrap();
+    assert!(auto_gpui.code.contains(".relative()"), "{}", auto_gpui.code);
+    assert_eq!(
+        auto_gpui.code.matches(".absolute()").count(),
+        1,
+        "{}",
+        auto_gpui.code
+    );
+    assert!(
+        auto_gpui.code.contains(".left(px(15))"),
+        "{}",
+        auto_gpui.code
+    );
+    assert!(
+        auto_gpui.code.contains(".top(px(15))"),
+        "{}",
+        auto_gpui.code
+    );
+
+    let auto_react = get_design_context(
+        &card_doc,
+        &card_resolved,
+        "card",
+        Some("react-tailwind"),
+        None,
+    )
+    .unwrap();
+    assert!(auto_react.code.contains("relative"), "{}", auto_react.code);
+    assert_eq!(
+        auto_react.code.matches("absolute left-[").count(),
+        1,
+        "{}",
+        auto_react.code
+    );
+    assert!(
+        auto_react.code.contains("absolute left-[15px] top-[15px]"),
+        "{}",
+        auto_react.code
+    );
+
+    let auto_swift =
+        get_design_context(&card_doc, &card_resolved, "card", Some("swiftui"), None).unwrap();
+    assert_eq!(
+        auto_swift.code.matches(".offset(x:").count(),
+        1,
+        "{}",
+        auto_swift.code
+    );
+    assert!(
+        auto_swift.code.contains(".offset(x: 15, y: 15)"),
+        "{}",
+        auto_swift.code
+    );
+
+    let auto_compose = get_design_context(
+        &card_doc,
+        &card_resolved,
+        "card",
+        Some("kotlin-compose"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        auto_compose.code.matches(".offset(x =").count(),
+        1,
+        "{}",
+        auto_compose.code
+    );
+    assert!(
+        auto_compose.code.contains(".offset(x = 15.dp, y = 15.dp)"),
+        "{}",
+        auto_compose.code
+    );
+}
+
+#[test]
+fn f46_gpui_escapes_rust_keyword_fn_names_and_emits_empty_for_hidden_root() {
+    let (doc, mut resolved) = build_card_fixture();
+
+    for (layer_name, expected_fn) in [
+        ("Type", "type_node"),
+        ("Self", "self_node"),
+        ("Match", "match_node"),
+        ("Gen", "gen_node"),
+    ] {
+        if let Some(inst) = resolved.instances.get_mut(&OccurrenceId::new("card")) {
+            inst.effective_node.name = layer_name.to_owned();
+        }
+        let gpui = get_design_context(&doc, &resolved, "card", Some("gpui"), None).unwrap();
+        let expected_sig = format!("pub fn {expected_fn}() -> impl IntoElement {{");
+        assert!(
+            gpui.code.contains(&expected_sig),
+            "expected `{expected_sig}` for layer `{layer_name}`, got:\n{}",
+            gpui.code
+        );
+        let bad_sig = format!("pub fn {}()", layer_name.to_ascii_lowercase());
+        assert!(
+            !gpui.code.contains(&bad_sig),
+            "must not emit keyword fn `{bad_sig}`:\n{}",
+            gpui.code
+        );
+        if layer_name == "Self" {
+            let swift = get_design_context(&doc, &resolved, "card", Some("swiftui"), None).unwrap();
+            assert!(
+                swift.code.contains("struct SelfNode: View {"),
+                "{}",
+                swift.code
+            );
+            assert!(!swift.code.contains("struct Self:"), "{}", swift.code);
+        }
+    }
+
+    if let Some(inst) = resolved.instances.get_mut(&OccurrenceId::new("card")) {
+        inst.effective_node.name = "Status Card".to_owned();
+        inst.effective_node.visible = false;
+    }
+    let gpui = get_design_context(&doc, &resolved, "card", Some("gpui"), None).unwrap();
+    assert!(gpui.code.contains("// hidden: card"), "{}", gpui.code);
+    assert!(gpui.code.contains("    gpui::Empty\n}"), "{}", gpui.code);
+
+    let swift = get_design_context(&doc, &resolved, "card", Some("swiftui"), None).unwrap();
+    assert!(swift.code.contains("// hidden: card"), "{}", swift.code);
+    assert!(
+        swift.code.contains("        EmptyView()\n    }\n}"),
+        "{}",
+        swift.code
+    );
+}

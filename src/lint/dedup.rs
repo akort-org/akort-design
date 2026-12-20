@@ -8,10 +8,12 @@ use crate::ir::{
     ImageFilters, InstanceOverride, LetterSpacing, LineHeight, LintIssue, LintSeverity, NodeId,
     NodeKind, NodeRecord, OccurrenceId, OverrideValue, Paint, PaintKind, ProjectSourceIndex,
     ResolvedView, Stroke, StrokeWeights, TextData, TextStyle, Transform2D, normalize_f32,
+    normalize_f64,
 };
 use crate::limits::MAX_NODES;
 use crate::lint::rules::{
     LintConfig, RULE_NO_DUPLICATE_SUBTREE, RULE_PREFER_EXISTING_COMPONENT, make_issue,
+    node_location,
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -24,8 +26,11 @@ struct ArenaNode<'a> {
     node: &'a NodeRecord,
     occ_id: Option<&'a OccurrenceId>,
     source_id: Option<&'a NodeId>,
+    effective_component_id: Option<&'a NodeId>,
+    slot_fills_digest: Option<String>,
     children: Vec<usize>,
     subtree_size: usize,
+    complete: bool,
     merkle_hash: String,
     child_merkle_hash: String,
     skeleton_hash: String,
@@ -37,9 +42,17 @@ struct SubtreeArena<'a> {
 
 impl<'a> SubtreeArena<'a> {
     fn from_doc_root(doc: &'a AkDesignDocument, root_id: &'a NodeId) -> Option<Self> {
+        Self::from_doc_root_with_budget(doc, root_id, MAX_NODES)
+    }
+
+    fn from_doc_root_with_budget(
+        doc: &'a AkDesignDocument,
+        root_id: &'a NodeId,
+        budget: usize,
+    ) -> Option<Self> {
         let mut arena = Self { nodes: Vec::new() };
         let mut visiting = BTreeSet::new();
-        arena.build_from_doc(doc, root_id, &mut visiting, MAX_NODES)?;
+        arena.build_from_doc(doc, root_id, &mut visiting, budget)?;
         Some(arena)
     }
 
@@ -53,23 +66,49 @@ impl<'a> SubtreeArena<'a> {
         if self.nodes.len() >= budget || !visiting.insert(node_id) {
             return None;
         }
-        let node = doc.nodes.get(node_id)?;
+        let Some(node) = doc.nodes.get(node_id) else {
+            visiting.remove(node_id);
+            return None;
+        };
+        let is_instance = node.kind == NodeKind::Instance;
+        let effective_component_id = is_instance.then_some(node.component_id.as_ref()).flatten();
         let idx = self.nodes.len();
         self.nodes.push(ArenaNode {
             node,
             occ_id: None,
             source_id: None,
+            effective_component_id,
+            slot_fills_digest: None,
             children: Vec::new(),
             subtree_size: 1,
+            complete: true,
             merkle_hash: String::new(),
             child_merkle_hash: String::new(),
             skeleton_hash: String::new(),
         });
 
-        let mut child_indices = Vec::with_capacity(node.children.len());
-        for child_id in &node.children {
-            if let Some(child_idx) = self.build_from_doc(doc, child_id, visiting, budget) {
-                child_indices.push(child_idx);
+        let mut complete = true;
+        let mut child_indices = Vec::new();
+        let mut slot_fills_digest = None;
+        if is_instance {
+            let mut slot_budget = budget.saturating_sub(self.nodes.len());
+            let (digest, slots_ok) =
+                hash_authored_slot_fills(doc, node, visiting, &mut slot_budget);
+            slot_fills_digest = digest;
+            if !slots_ok {
+                complete = false;
+            }
+        } else {
+            child_indices.reserve(node.children.len());
+            for child_id in &node.children {
+                if let Some(child_idx) = self.build_from_doc(doc, child_id, visiting, budget) {
+                    if !self.nodes[child_idx].complete {
+                        complete = false;
+                    }
+                    child_indices.push(child_idx);
+                } else {
+                    complete = false;
+                }
             }
         }
         visiting.remove(node_id);
@@ -87,27 +126,55 @@ impl<'a> SubtreeArena<'a> {
             .map(|&i| self.nodes[i].subtree_size)
             .sum::<usize>();
 
-        let merkle_hash = hash_node_merkle(node, &child_merkle, false);
-        let child_merkle_hash = hash_node_merkle(node, &child_merkle, true);
-        let skeleton_hash = hash_node_skeleton(node, &child_skel);
+        let merkle_hash = hash_node_merkle(
+            node,
+            effective_component_id,
+            slot_fills_digest.as_deref(),
+            &child_merkle,
+            false,
+        );
+        let child_merkle_hash = hash_node_merkle(
+            node,
+            effective_component_id,
+            slot_fills_digest.as_deref(),
+            &child_merkle,
+            true,
+        );
+        let skeleton_hash = hash_node_skeleton(node, effective_component_id, &child_skel);
         let entry = &mut self.nodes[idx];
+        entry.slot_fills_digest = slot_fills_digest;
         entry.children = child_indices;
         entry.subtree_size = size;
+        entry.complete = complete;
         entry.merkle_hash = merkle_hash;
         entry.child_merkle_hash = child_merkle_hash;
         entry.skeleton_hash = skeleton_hash;
         Some(idx)
     }
 
-    fn from_resolved_root(resolved: &'a ResolvedView, root_occ: &'a OccurrenceId) -> Option<Self> {
+    fn from_resolved_root(
+        doc: &'a AkDesignDocument,
+        resolved: &'a ResolvedView,
+        root_occ: &'a OccurrenceId,
+    ) -> Option<Self> {
+        Self::from_resolved_root_with_budget(doc, resolved, root_occ, MAX_NODES)
+    }
+
+    fn from_resolved_root_with_budget(
+        doc: &'a AkDesignDocument,
+        resolved: &'a ResolvedView,
+        root_occ: &'a OccurrenceId,
+        budget: usize,
+    ) -> Option<Self> {
         let mut arena = Self { nodes: Vec::new() };
         let mut visiting = BTreeSet::new();
-        arena.build_from_resolved(resolved, root_occ, &mut visiting, MAX_NODES)?;
+        arena.build_from_resolved(doc, resolved, root_occ, &mut visiting, budget)?;
         Some(arena)
     }
 
     fn build_from_resolved(
         &mut self,
+        doc: &'a AkDesignDocument,
         resolved: &'a ResolvedView,
         occ_id: &'a OccurrenceId,
         visiting: &mut BTreeSet<&'a OccurrenceId>,
@@ -116,25 +183,69 @@ impl<'a> SubtreeArena<'a> {
         if self.nodes.len() >= budget || !visiting.insert(occ_id) {
             return None;
         }
-        let inst = resolved.instances.get(occ_id)?;
-        let node = &inst.effective_node;
+        let Some(inst) = resolved.instances.get(occ_id) else {
+            visiting.remove(occ_id);
+            return None;
+        };
+        let source_node = doc.nodes.get(&inst.source_node_id);
+        let is_instance = inst.effective_node.kind == NodeKind::Instance
+            || source_node.is_some_and(|s| s.kind == NodeKind::Instance);
+        // Use the authored Instance record so inherited component defaults match doc-built arenas.
+        let node = if is_instance {
+            source_node
+                .filter(|s| s.kind == NodeKind::Instance)
+                .unwrap_or(&inst.effective_node)
+        } else {
+            &inst.effective_node
+        };
+        let effective_component_id = if is_instance {
+            node.component_id
+                .as_ref()
+                .or(inst.effective_node.component_id.as_ref())
+                .or(inst.component_id.as_ref())
+        } else {
+            None
+        };
         let idx = self.nodes.len();
         self.nodes.push(ArenaNode {
             node,
             occ_id: Some(occ_id),
             source_id: Some(&inst.source_node_id),
+            effective_component_id,
+            slot_fills_digest: None,
             children: Vec::new(),
             subtree_size: 1,
+            complete: true,
             merkle_hash: String::new(),
             child_merkle_hash: String::new(),
             skeleton_hash: String::new(),
         });
 
-        let mut child_indices = Vec::with_capacity(inst.children.len());
-        for child_occ in &inst.children {
-            if let Some(child_idx) = self.build_from_resolved(resolved, child_occ, visiting, budget)
-            {
-                child_indices.push(child_idx);
+        let mut complete = true;
+        let mut child_indices = Vec::new();
+        let mut slot_fills_digest = None;
+        if is_instance {
+            let mut slot_budget = budget.saturating_sub(self.nodes.len());
+            let mut slot_visiting = BTreeSet::from([&node.id]);
+            let (digest, slots_ok) =
+                hash_authored_slot_fills(doc, node, &mut slot_visiting, &mut slot_budget);
+            slot_fills_digest = digest;
+            if !slots_ok {
+                complete = false;
+            }
+        } else {
+            child_indices.reserve(inst.children.len());
+            for child_occ in &inst.children {
+                if let Some(child_idx) =
+                    self.build_from_resolved(doc, resolved, child_occ, visiting, budget)
+                {
+                    if !self.nodes[child_idx].complete {
+                        complete = false;
+                    }
+                    child_indices.push(child_idx);
+                } else {
+                    complete = false;
+                }
             }
         }
         visiting.remove(occ_id);
@@ -152,12 +263,26 @@ impl<'a> SubtreeArena<'a> {
             .map(|&i| self.nodes[i].subtree_size)
             .sum::<usize>();
 
-        let merkle_hash = hash_node_merkle(node, &child_merkle, false);
-        let child_merkle_hash = hash_node_merkle(node, &child_merkle, true);
-        let skeleton_hash = hash_node_skeleton(node, &child_skel);
+        let merkle_hash = hash_node_merkle(
+            node,
+            effective_component_id,
+            slot_fills_digest.as_deref(),
+            &child_merkle,
+            false,
+        );
+        let child_merkle_hash = hash_node_merkle(
+            node,
+            effective_component_id,
+            slot_fills_digest.as_deref(),
+            &child_merkle,
+            true,
+        );
+        let skeleton_hash = hash_node_skeleton(node, effective_component_id, &child_skel);
         let entry = &mut self.nodes[idx];
+        entry.slot_fills_digest = slot_fills_digest;
         entry.children = child_indices;
         entry.subtree_size = size;
+        entry.complete = complete;
         entry.merkle_hash = merkle_hash;
         entry.child_merkle_hash = child_merkle_hash;
         entry.skeleton_hash = skeleton_hash;
@@ -202,6 +327,181 @@ fn feed_f32(h: &mut Sha256, v: f32) {
         normalize_f32(v).to_bits()
     };
     h.update(bits.to_le_bytes());
+}
+
+fn feed_f64(h: &mut Sha256, v: f64) {
+    let bits = if v.is_nan() {
+        0x7ff8_0000_0000_0000_u64
+    } else {
+        normalize_f64(v).to_bits()
+    };
+    h.update(bits.to_le_bytes());
+}
+
+fn feed_json_value(h: &mut Sha256, val: &serde_json::Value) {
+    match val {
+        serde_json::Value::Null => feed_str(h, "Null"),
+        serde_json::Value::Bool(b) => {
+            feed_str(h, "Bool");
+            feed_bool(h, *b);
+        }
+        serde_json::Value::Number(n) => {
+            feed_str(h, "Number");
+            if let Some(f) = n.as_f64() {
+                feed_f64(h, f);
+            } else {
+                feed_str(h, &n.to_string());
+            }
+        }
+        serde_json::Value::String(s) => {
+            feed_str(h, "String");
+            feed_str(h, s);
+        }
+        serde_json::Value::Array(items) => {
+            feed_str(h, "Array");
+            feed_u64(h, items.len() as u64);
+            for item in items {
+                feed_json_value(h, item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            feed_str(h, "Object");
+            let mut entries: Vec<(&String, &serde_json::Value)> = map.iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(b.0));
+            feed_u64(h, entries.len() as u64);
+            for (k, v) in entries {
+                feed_str(h, k);
+                feed_json_value(h, v);
+            }
+        }
+    }
+}
+
+fn feed_instance_override(h: &mut Sha256, ov: &InstanceOverride) {
+    feed_str(h, &ov.target_path);
+    match &ov.value {
+        OverrideValue::Text(s) => {
+            feed_str(h, "Text");
+            feed_str(h, s);
+        }
+        OverrideValue::Icon(s) => {
+            feed_str(h, "Icon");
+            feed_str(h, s);
+        }
+        OverrideValue::ImageAsset(s) => {
+            feed_str(h, "ImageAsset");
+            feed_str(h, s);
+        }
+        OverrideValue::Visible(b) => {
+            feed_str(h, "Visible");
+            feed_bool(h, *b);
+        }
+        OverrideValue::Fills(paints) => {
+            feed_str(h, "Fills");
+            feed_u64(h, paints.len() as u64);
+            for paint in paints {
+                feed_paint_structure(h, paint, false);
+            }
+        }
+        OverrideValue::Property(val) => {
+            feed_str(h, "Property");
+            feed_json_value(h, val);
+        }
+    }
+}
+
+fn hash_authored_slot_fills<'a>(
+    doc: &'a AkDesignDocument,
+    inst_node: &'a NodeRecord,
+    visiting: &mut BTreeSet<&'a NodeId>,
+    budget_remaining: &mut usize,
+) -> (Option<String>, bool) {
+    let mut complete = true;
+    let mut by_slot: BTreeMap<&'a str, Vec<&'a NodeId>> = BTreeMap::new();
+    for child_id in &inst_node.children {
+        if let Some(child_node) = doc.nodes.get(child_id) {
+            if let Some(slot_name) = child_node.slot_name.as_deref() {
+                by_slot.entry(slot_name).or_default().push(child_id);
+            }
+        } else {
+            complete = false;
+        }
+    }
+    if by_slot.is_empty() {
+        return (None, complete);
+    }
+
+    let mut h = Sha256::new();
+    feed_str(&mut h, "slot_fills:v1");
+    feed_u64(&mut h, by_slot.len() as u64);
+    for (slot_name, fill_ids) in by_slot {
+        feed_str(&mut h, slot_name);
+        feed_u64(&mut h, fill_ids.len() as u64);
+        for fill_id in fill_ids {
+            if !feed_exact_authored_subtree(doc, fill_id, visiting, budget_remaining, &mut h) {
+                complete = false;
+            }
+        }
+    }
+    (Some(hex::encode(h.finalize())), complete)
+}
+
+fn feed_exact_authored_subtree<'a>(
+    doc: &'a AkDesignDocument,
+    node_id: &'a NodeId,
+    visiting: &mut BTreeSet<&'a NodeId>,
+    budget_remaining: &mut usize,
+    h: &mut Sha256,
+) -> bool {
+    if *budget_remaining == 0 || !visiting.insert(node_id) {
+        return false;
+    }
+    let Some(node) = doc.nodes.get(node_id) else {
+        visiting.remove(node_id);
+        return false;
+    };
+    *budget_remaining -= 1;
+
+    let mut complete = true;
+    let mut child_hashes = Vec::new();
+    let mut nested_slot_digest = None;
+    if node.kind == NodeKind::Instance {
+        let (digest, slots_ok) = hash_authored_slot_fills(doc, node, visiting, budget_remaining);
+        nested_slot_digest = digest;
+        if !slots_ok {
+            complete = false;
+        }
+    } else {
+        for child_id in &node.children {
+            let mut ch = Sha256::new();
+            if !feed_exact_authored_subtree(doc, child_id, visiting, budget_remaining, &mut ch) {
+                complete = false;
+            }
+            child_hashes.push(hex::encode(ch.finalize()));
+        }
+    }
+    visiting.remove(node_id);
+
+    let child_refs: Vec<&str> = child_hashes.iter().map(String::as_str).collect();
+    let base_merkle = hash_node_merkle(
+        node,
+        (node.kind == NodeKind::Instance)
+            .then_some(node.component_id.as_ref())
+            .flatten(),
+        nested_slot_digest.as_deref(),
+        &child_refs,
+        true,
+    );
+    feed_str(h, &base_merkle);
+    feed_bool(h, node.visible);
+    feed_opt_str(h, node.icon_name.as_deref());
+    feed_opt_str(h, node.image_asset.as_deref());
+    feed_opt_str(h, node.text.as_ref().map(|t| t.content.as_str()));
+    feed_u64(h, node.fills.len() as u64);
+    for fill in &node.fills {
+        feed_paint_structure(h, fill, false);
+    }
+    complete
 }
 
 fn feed_opt_f32(h: &mut Sha256, v: Option<f32>) {
@@ -542,10 +842,27 @@ fn merkle_kind_tag(kind: NodeKind) -> NodeKind {
     }
 }
 
-fn hash_node_skeleton(node: &NodeRecord, child_hashes: &[&str]) -> String {
+fn hash_node_skeleton(
+    node: &NodeRecord,
+    effective_component_id: Option<&NodeId>,
+    child_hashes: &[&str],
+) -> String {
     let mut h = Sha256::new();
-    feed_str(&mut h, "skel:v1");
+    feed_str(&mut h, "skel:v2");
     feed_str(&mut h, &format!("{:?}", merkle_kind_tag(node.kind)));
+    feed_opt_str(&mut h, node.slot_name.as_deref());
+    if node.kind == NodeKind::Instance {
+        feed_opt_str(&mut h, effective_component_id.map(NodeId::as_str));
+        let prop_overrides: Vec<&InstanceOverride> = node
+            .instance_overrides
+            .iter()
+            .filter(|ov| matches!(ov.value, OverrideValue::Property(_)))
+            .collect();
+        feed_u64(&mut h, prop_overrides.len() as u64);
+        for ov in prop_overrides {
+            feed_instance_override(&mut h, ov);
+        }
+    }
     feed_u64(&mut h, child_hashes.len() as u64);
     for ch in child_hashes {
         feed_str(&mut h, ch);
@@ -560,10 +877,25 @@ fn feed_linear_transform(h: &mut Sha256, t: Transform2D) {
     feed_f32(h, t.m11);
 }
 
-fn hash_node_merkle(node: &NodeRecord, child_hashes: &[&str], include_translation: bool) -> String {
+fn hash_node_merkle(
+    node: &NodeRecord,
+    effective_component_id: Option<&NodeId>,
+    slot_fills_digest: Option<&str>,
+    child_hashes: &[&str],
+    include_translation: bool,
+) -> String {
     let mut h = Sha256::new();
-    feed_str(&mut h, "merkle:v2");
+    feed_str(&mut h, "merkle:v3");
     feed_str(&mut h, &format!("{:?}", merkle_kind_tag(node.kind)));
+    feed_opt_str(&mut h, node.slot_name.as_deref());
+    if node.kind == NodeKind::Instance {
+        feed_opt_str(&mut h, effective_component_id.map(NodeId::as_str));
+        feed_opt_str(&mut h, slot_fills_digest);
+    }
+    feed_u64(&mut h, node.instance_overrides.len() as u64);
+    for ov in &node.instance_overrides {
+        feed_instance_override(&mut h, ov);
+    }
     feed_f32(&mut h, node.width);
     feed_f32(&mut h, node.height);
     if include_translation {
@@ -695,7 +1027,8 @@ fn hash_node_merkle(node: &NodeRecord, child_hashes: &[&str], include_translatio
 
 pub fn compute_subtree_merkle_hash(doc: &AkDesignDocument, root_id: &NodeId) -> Option<String> {
     let arena = SubtreeArena::from_doc_root(doc, root_id)?;
-    arena.nodes.first().map(|n| n.merkle_hash.clone())
+    let root = arena.nodes.first()?;
+    root.complete.then(|| root.merkle_hash.clone())
 }
 
 fn fills_are_compatible_solid_override(tmpl: &[Paint], cand: &[Paint]) -> Result<(), String> {
@@ -754,6 +1087,12 @@ fn check_text_override(
                 return Err("text layout/formatting differs".to_owned());
             }
             if t.content != c.content {
+                if target_path.is_empty() {
+                    return Err(
+                        "root-level text differs (instance overrides apply to child paths only)"
+                            .to_owned(),
+                    );
+                }
                 overrides.push(InstanceOverride {
                     target_path: target_path.to_owned(),
                     value: OverrideValue::Text(c.content.clone()),
@@ -773,8 +1112,12 @@ fn f32_eq(a: f32, b: f32) -> bool {
 }
 
 fn child_path_segment(tmpl: &NodeRecord, idx: usize) -> String {
-    if let Some(sid) = &tmpl.source_id {
+    if let Some(sid) = &tmpl.source_id
+        && !sid.as_str().is_empty()
+    {
         sid.as_str().to_owned()
+    } else if !tmpl.id.as_str().is_empty() {
+        tmpl.id.as_str().to_owned()
     } else if !tmpl.name.is_empty() {
         tmpl.name.clone()
     } else {
@@ -883,8 +1226,31 @@ fn check_arena_pair(
     {
         return Err(format!("{loc}: token/style bindings differ"));
     }
+    if t.slot_name != c.slot_name {
+        return Err(format!(
+            "{loc}: slot_name differs ({:?} vs {:?})",
+            t.slot_name, c.slot_name
+        ));
+    }
+    if t_entry.effective_component_id != c_entry.effective_component_id {
+        return Err(format!(
+            "{loc}: component_id differs ({:?} vs {:?})",
+            t_entry.effective_component_id, c_entry.effective_component_id
+        ));
+    }
+    if t.instance_overrides != c.instance_overrides {
+        return Err(format!("{loc}: instance_overrides differ"));
+    }
+    if t_entry.slot_fills_digest != c_entry.slot_fills_digest {
+        return Err(format!("{loc}: slot_fills differ"));
+    }
 
     if t.fills != c.fills {
+        if path.is_empty() {
+            return Err(format!(
+                "{loc}: root-level fills differ (instance overrides apply to child paths only)"
+            ));
+        }
         if let Err(reason) = fills_are_compatible_solid_override(&t.fills, &c.fills) {
             return Err(format!("{loc}: {reason}"));
         }
@@ -899,6 +1265,11 @@ fn check_arena_pair(
     }
 
     if t.visible != c.visible {
+        if path.is_empty() {
+            return Err(format!(
+                "{loc}: root-level visible differs (instance overrides apply to child paths only)"
+            ));
+        }
         overrides.push(InstanceOverride {
             target_path: path.to_owned(),
             value: OverrideValue::Visible(c.visible),
@@ -906,6 +1277,11 @@ fn check_arena_pair(
     }
 
     if t.icon_name != c.icon_name {
+        if path.is_empty() {
+            return Err(format!(
+                "{loc}: root-level icon_name differs (instance overrides apply to child paths only)"
+            ));
+        }
         match &c.icon_name {
             Some(icon) if t.kind == NodeKind::Icon || t.icon_name.is_some() => {
                 overrides.push(InstanceOverride {
@@ -918,6 +1294,11 @@ fn check_arena_pair(
     }
 
     if t.image_asset != c.image_asset {
+        if path.is_empty() {
+            return Err(format!(
+                "{loc}: root-level image_asset differs (instance overrides apply to child paths only)"
+            ));
+        }
         match &c.image_asset {
             Some(asset) if t.kind == NodeKind::Image || t.image_asset.is_some() => {
                 overrides.push(InstanceOverride {
@@ -960,6 +1341,16 @@ fn check_arena_eligibility(
     cand_arena: &SubtreeArena<'_>,
     cand_root: usize,
 ) -> OverrideEligibility {
+    if !tmpl_arena.nodes[tmpl_root].complete {
+        return OverrideEligibility::Ineligible {
+            reason: "template subtree was truncated or incomplete".to_owned(),
+        };
+    }
+    if !cand_arena.nodes[cand_root].complete {
+        return OverrideEligibility::Ineligible {
+            reason: "candidate subtree was truncated or incomplete".to_owned(),
+        };
+    }
     let mut overrides = Vec::new();
     match check_arena_pair(
         tmpl_arena,
@@ -969,7 +1360,10 @@ fn check_arena_eligibility(
         "",
         &mut overrides,
     ) {
-        Ok(()) => OverrideEligibility::Eligible { overrides },
+        Ok(()) => {
+            debug_assert!(overrides.iter().all(|ov| !ov.target_path.is_empty()));
+            OverrideEligibility::Eligible { overrides }
+        }
         Err(reason) => OverrideEligibility::Ineligible { reason },
     }
 }
@@ -985,7 +1379,7 @@ pub fn check_override_eligibility(
             reason: format!("template `{template_id}` not found in document"),
         };
     };
-    let Some(cand_arena) = SubtreeArena::from_resolved_root(resolved, candidate_occ) else {
+    let Some(cand_arena) = SubtreeArena::from_resolved_root(doc, resolved, candidate_occ) else {
         return OverrideEligibility::Ineligible {
             reason: format!("candidate `{candidate_occ}` not found in resolved view"),
         };
@@ -1157,6 +1551,7 @@ pub fn lint_duplicates(
     for (node_id, node) in &doc.nodes {
         if node.kind == NodeKind::Component
             && let Some(arena) = SubtreeArena::from_doc_root(doc, node_id)
+            && arena.nodes[0].complete
             && arena.nodes[0].subtree_size >= min_nodes
         {
             components.push((node_id, arena));
@@ -1198,7 +1593,7 @@ pub fn lint_duplicates(
 
     let mut resolved_arenas: Vec<SubtreeArena<'_>> = Vec::with_capacity(top_roots.len());
     for root in top_roots {
-        if let Some(arena) = SubtreeArena::from_resolved_root(resolved, root) {
+        if let Some(arena) = SubtreeArena::from_resolved_root(doc, resolved, root) {
             resolved_arenas.push(arena);
         }
     }
@@ -1218,9 +1613,9 @@ pub fn lint_duplicates(
                     kind,
                     NodeKind::Instance | NodeKind::Component | NodeKind::ComponentSet
                 );
-            // Artboard roots are never suggested for extraction/instance replacement,
-            // though duplicated subtrees inside artboards are still traversed.
+            // Artboard roots and incomplete/truncated subtrees are never suggested as candidates.
             if !exclude_here
+                && entry.complete
                 && !matches!(kind, NodeKind::Document | NodeKind::Canvas)
                 && !entry.node.is_artboard
                 && entry.subtree_size >= min_nodes
@@ -1425,6 +1820,18 @@ pub fn lint_duplicates(
                 ),
             };
 
+            let locations: Vec<String> = active
+                .iter()
+                .map(|&member_idx| {
+                    let member = &candidates[member_idx];
+                    match node_location(doc, member.source_id, source_index) {
+                        (Some(file), Some(line)) => format!("{file}:{line}"),
+                        (Some(file), None) => file,
+                        (None, _) => member.source_id.as_str().to_owned(),
+                    }
+                })
+                .collect();
+
             issues.push(make_issue(
                 RULE_NO_DUPLICATE_SUBTREE,
                 severity,
@@ -1432,10 +1839,11 @@ pub fn lint_duplicates(
                 doc,
                 source_index,
                 format!(
-                    "Duplicate {}-node subtree `{}` appears {} times {scope_label}",
+                    "Duplicate {}-node subtree `{}` appears {} times {scope_label} at [{}]",
                     tmpl.node_count,
                     tmpl_node.name,
-                    active.len()
+                    active.len(),
+                    locations.join(", ")
                 ),
                 Some(fix_hint),
             ));

@@ -1,5 +1,6 @@
 use crate::ir::{
-    ConstraintAxis, Constraints, EffectKind, NodeRecord, StrokeAlign, Transform2D, normalize_f32,
+    ConstraintAxis, Constraints, EffectKind, NodeKind, NodeRecord, StrokeAlign, StrokeCap,
+    StrokeJoin, Transform2D, normalize_f32,
 };
 
 fn sanitize_non_neg(v: f32) -> f32 {
@@ -212,6 +213,28 @@ fn rotated_rect_around(
     (out_min_x, out_min_y, out_max_x, out_max_y)
 }
 
+fn is_open_stroked_path(node: &NodeRecord, width: f32, height: f32) -> bool {
+    match node.kind {
+        NodeKind::Line => true,
+        NodeKind::Vector => {
+            width <= 0.0
+                || height <= 0.0
+                || node.vector.as_ref().is_some_and(|v| {
+                    !v.path_commands.is_empty()
+                        && v.path_commands.iter().any(|cmd| !cmd.contains(['Z', 'z']))
+                })
+        }
+        _ => false,
+    }
+}
+
+fn may_have_acute_miter_joins(kind: NodeKind) -> bool {
+    matches!(
+        kind,
+        NodeKind::Polygon | NodeKind::Star | NodeKind::Vector | NodeKind::BooleanOperation
+    )
+}
+
 pub fn compute_transformed_render_bounds(
     node: &NodeRecord,
     world_transform: Transform2D,
@@ -221,6 +244,8 @@ pub fn compute_transformed_render_bounds(
 ) -> (f32, f32, f32, f32) {
     let w = sanitize_non_neg(width);
     let h = sanitize_non_neg(height);
+    let is_open_path = is_open_stroked_path(node, w, h);
+    let acute_miter = may_have_acute_miter_joins(node.kind);
 
     let mut expand_top = 0.0_f32;
     let mut expand_right = 0.0_f32;
@@ -228,14 +253,16 @@ pub fn compute_transformed_render_bounds(
     let mut expand_left = 0.0_f32;
 
     for stroke in node.strokes.iter().filter(|s| s.paint.visible) {
-        let mult = match stroke.align {
+        let effective_align = if stroke.align == StrokeAlign::Inside && is_open_path {
+            StrokeAlign::Center
+        } else {
+            stroke.align
+        };
+        let mult = match effective_align {
             StrokeAlign::Outside => 1.0,
             StrokeAlign::Center => 0.5,
             StrokeAlign::Inside => 0.0,
         };
-        if mult == 0.0 {
-            continue;
-        }
         let (wt, wr, wb, wl) = if let Some(sw) = node.stroke_weights {
             (
                 sanitize_non_neg(sw.top),
@@ -247,10 +274,45 @@ pub fn compute_transformed_render_bounds(
             let sw = sanitize_non_neg(stroke.weight);
             (sw, sw, sw, sw)
         };
-        expand_top = expand_top.max(wt * mult);
-        expand_right = expand_right.max(wr * mult);
-        expand_bottom = expand_bottom.max(wb * mult);
-        expand_left = expand_left.max(wl * mult);
+        let max_sw = wt.max(wr).max(wb).max(wl);
+        if max_sw <= 0.0 {
+            continue;
+        }
+        if mult > 0.0 {
+            expand_top = expand_top.max(wt * mult);
+            expand_right = expand_right.max(wr * mult);
+            expand_bottom = expand_bottom.max(wb * mult);
+            expand_left = expand_left.max(wl * mult);
+
+            if acute_miter && stroke.join == StrokeJoin::Miter {
+                let miter = if stroke.miter_limit.is_finite() {
+                    stroke.miter_limit.max(1.0)
+                } else {
+                    1.0
+                };
+                if miter > 1.0 {
+                    let miter_pad = max_sw * mult * miter;
+                    expand_top = expand_top.max(miter_pad);
+                    expand_right = expand_right.max(miter_pad);
+                    expand_bottom = expand_bottom.max(miter_pad);
+                    expand_left = expand_left.max(miter_pad);
+                }
+            }
+        }
+        if is_open_path || node.kind == NodeKind::Vector {
+            let cap_pad = match stroke.cap {
+                StrokeCap::None => 0.0,
+                StrokeCap::Round | StrokeCap::Square if is_open_path => max_sw * 0.5,
+                StrokeCap::Round | StrokeCap::Square => 0.0,
+                StrokeCap::LineArrow | StrokeCap::TriangleArrow => max_sw.max(1.0) * 3.0,
+            };
+            if cap_pad > 0.0 {
+                expand_top = expand_top.max(cap_pad);
+                expand_right = expand_right.max(cap_pad);
+                expand_bottom = expand_bottom.max(cap_pad);
+                expand_left = expand_left.max(cap_pad);
+            }
+        }
     }
 
     let (base_min_x, base_min_y, base_max_x, base_max_y) = transformed_rect_aabb(
@@ -294,13 +356,6 @@ pub fn compute_transformed_render_bounds(
         }
     }
 
-    if max_layer_blur > 0.0 {
-        r_min_x -= max_layer_blur;
-        r_min_y -= max_layer_blur;
-        r_max_x += max_layer_blur;
-        r_max_y += max_layer_blur;
-    }
-
     if !node.clips_content {
         for &(cx, cy, cw, ch) in child_render_bounds {
             if cx.is_finite() && cy.is_finite() && cw.is_finite() && ch.is_finite() {
@@ -310,6 +365,13 @@ pub fn compute_transformed_render_bounds(
                 r_max_y = r_max_y.max(cy + ch.max(0.0));
             }
         }
+    }
+
+    if max_layer_blur > 0.0 {
+        r_min_x -= max_layer_blur;
+        r_min_y -= max_layer_blur;
+        r_max_x += max_layer_blur;
+        r_max_y += max_layer_blur;
     }
 
     (

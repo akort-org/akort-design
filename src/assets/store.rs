@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::io::Cursor;
 
 use image::{ImageError, ImageFormat, ImageReader, Limits};
@@ -10,8 +10,9 @@ use crate::ir::{
     AkDesignDocument, AssetSnapshot, AssetStore, NodeId, OverrideValue, Paint, PaintKind,
 };
 use crate::limits::{
-    DesignLimits, MAX_IMAGE_DECODED_BYTES, MAX_IMAGE_ENCODED_BYTES, MemoryReservation,
-    RequestMemoryBudget,
+    DesignLimits, ImageDecodeFormat, MAX_IMAGE_DECODED_BYTES, MAX_IMAGE_EDGE,
+    MAX_IMAGE_ENCODED_BYTES, MemoryReservation, RequestMemoryBudget,
+    estimate_image_decode_total_bytes,
 };
 use crate::traits::AssetLookup;
 
@@ -39,7 +40,7 @@ pub fn strict_asset_limits() -> DesignLimits {
 #[derive(Debug, Default)]
 pub struct WorkspaceAssetStore {
     inner: AssetStore,
-    retained_reservations: BTreeMap<String, MemoryReservation>,
+    default_budget: Option<RequestMemoryBudget>,
 }
 
 impl PartialEq for WorkspaceAssetStore {
@@ -58,7 +59,7 @@ impl WorkspaceAssetStore {
     pub fn from_asset_store(inner: AssetStore) -> Self {
         Self {
             inner,
-            retained_reservations: BTreeMap::new(),
+            default_budget: None,
         }
     }
 
@@ -66,11 +67,12 @@ impl WorkspaceAssetStore {
         &self.inner
     }
 
+    pub fn into_inner(self) -> AssetStore {
+        self.inner
+    }
+
     pub fn into_parts(self) -> (AssetStore, Vec<MemoryReservation>) {
-        (
-            self.inner,
-            self.retained_reservations.into_values().collect(),
-        )
+        (self.inner, Vec::new())
     }
 
     pub fn put_asset(
@@ -79,12 +81,11 @@ impl WorkspaceAssetStore {
         bytes: &[u8],
         limits: &DesignLimits,
     ) -> DesignResult<AssetSnapshot> {
-        let snapshot = verify_image_bytes(bytes, None, limits)?;
-        let rel_path = format!("assets/{}.{}", snapshot.sha256, snapshot.ext);
-        fs.write_atomic(&rel_path, bytes)?;
-        self.inner
-            .insert(snapshot.sha256.clone(), bytes.to_vec(), snapshot.clone());
-        Ok(snapshot)
+        let budget = self
+            .default_budget
+            .get_or_insert_with(|| RequestMemoryBudget::new(limits.max_peak_request_bytes))
+            .clone();
+        self.put_asset_with_budget(fs, bytes, limits, &budget)
     }
 
     pub fn put_asset_with_budget(
@@ -102,19 +103,54 @@ impl WorkspaceAssetStore {
             });
         }
         let snapshot = verify_image_bytes_with_budget(bytes, None, limits, budget)?;
-        let reservation = if self.inner.blobs.contains_key(&snapshot.sha256) {
-            None
-        } else {
-            Some(budget.try_reserve(bytes.len())?)
-        };
         let rel_path = format!("assets/{}.{}", snapshot.sha256, snapshot.ext);
-        fs.write_atomic(&rel_path, bytes)?;
-        if let Some(res) = reservation {
-            self.retained_reservations
-                .insert(snapshot.sha256.clone(), res);
+        if self.inner.blobs.contains_key(&snapshot.sha256) {
+            fs.write_atomic(&rel_path, bytes)?;
+            self.inner
+                .meta
+                .entry(snapshot.sha256.clone())
+                .or_insert_with(|| snapshot.clone());
+            return Ok(snapshot);
         }
-        self.inner
-            .insert(snapshot.sha256.clone(), bytes.to_vec(), snapshot.clone());
+
+        let existing_retained_bytes = self
+            .inner
+            .blobs
+            .values()
+            .fold(0usize, |acc, blob| acc.saturating_add(blob.len()));
+        let projected_total = (existing_retained_bytes as u64).saturating_add(bytes.len() as u64);
+        if projected_total > limits.max_project_total_bytes as u64 {
+            return Err(DesignError::LimitExceeded {
+                limit: "max_project_total_bytes",
+                actual: projected_total,
+                max: limits.max_project_total_bytes as u64,
+            });
+        }
+        if projected_total > limits.max_peak_request_bytes as u64 {
+            return Err(DesignError::LimitExceeded {
+                limit: "MAX_PEAK_REQUEST_BYTES",
+                actual: projected_total,
+                max: limits.max_peak_request_bytes as u64,
+            });
+        }
+
+        let reservation = budget.try_reserve(bytes.len())?;
+        let mut owned = Vec::new();
+        owned
+            .try_reserve_exact(bytes.len())
+            .map_err(|_| DesignError::LimitExceeded {
+                limit: "MAX_PEAK_REQUEST_BYTES",
+                actual: bytes.len() as u64,
+                max: budget.limit_bytes() as u64,
+            })?;
+        owned.extend_from_slice(bytes);
+        fs.write_atomic(&rel_path, &owned)?;
+        self.inner.insert_with_reservation(
+            snapshot.sha256.clone(),
+            owned,
+            snapshot.clone(),
+            reservation,
+        );
         Ok(snapshot)
     }
 
@@ -181,9 +217,8 @@ impl WorkspaceAssetStore {
             limits,
             budget,
         )?;
-        self.retained_reservations
-            .insert(snapshot.sha256.clone(), reservation);
-        self.inner.insert(snapshot.sha256.clone(), bytes, snapshot);
+        self.inner
+            .insert_with_reservation(snapshot.sha256.clone(), bytes, snapshot, reservation);
         Ok(self.inner.get(&hash))
     }
 }
@@ -268,12 +303,13 @@ pub fn verify_image_bytes_with_budget(
             "image dimensions must be non-zero, got {width}x{height}"
         )));
     }
+    let max_image_edge = limits.max_image_edge.min(MAX_IMAGE_EDGE);
     let max_dim = width.max(height);
-    if max_dim > limits.max_image_edge {
+    if max_dim > max_image_edge {
         return Err(DesignError::LimitExceeded {
             limit: "max_image_edge",
             actual: u64::from(max_dim),
-            max: u64::from(limits.max_image_edge),
+            max: u64::from(max_image_edge),
         });
     }
 
@@ -294,26 +330,31 @@ pub fn verify_image_bytes_with_budget(
         });
     }
 
-    let transient_pixel_bytes = u64::from(width)
+    let base_total =
+        estimate_image_decode_total_bytes(header.decode_format, width, height, bytes.len()).ok_or(
+            DesignError::LimitExceeded {
+                limit: "MAX_PEAK_REQUEST_BYTES",
+                actual: u64::MAX,
+                max: budget.limit_bytes() as u64,
+            },
+        )?;
+    let rgba_output = u64::from(width)
         .checked_mul(u64::from(height))
-        .and_then(|px| px.checked_mul(header.transient_decode_bytes_per_pixel))
+        .and_then(|px| px.checked_mul(4))
         .ok_or(DesignError::LimitExceeded {
             limit: "MAX_PEAK_REQUEST_BYTES",
             actual: u64::MAX,
             max: budget.limit_bytes() as u64,
         })?;
-    // Account for zune-jpeg copying the encoded input buffer alongside decoded output.
-    let transient_bytes = if format == ImageFormat::Jpeg {
-        transient_pixel_bytes
-            .checked_add(bytes.len() as u64)
+    let extra_output = decoded_bytes.saturating_sub(rgba_output);
+    let transient_bytes =
+        (base_total as u64)
+            .checked_add(extra_output)
             .ok_or(DesignError::LimitExceeded {
                 limit: "MAX_PEAK_REQUEST_BYTES",
                 actual: u64::MAX,
                 max: budget.limit_bytes() as u64,
-            })?
-    } else {
-        transient_pixel_bytes
-    };
+            })?;
     let transient_bytes_usize =
         usize::try_from(transient_bytes).map_err(|_| DesignError::LimitExceeded {
             limit: "MAX_PEAK_REQUEST_BYTES",
@@ -323,8 +364,8 @@ pub fn verify_image_bytes_with_budget(
     let _decode_reservation = budget.try_reserve(transient_bytes_usize)?;
 
     let mut img_limits = Limits::no_limits();
-    img_limits.max_image_width = Some(limits.max_image_edge);
-    img_limits.max_image_height = Some(limits.max_image_edge);
+    img_limits.max_image_width = Some(max_image_edge);
+    img_limits.max_image_height = Some(max_image_edge);
     img_limits.max_alloc = Some(max_decoded_bytes as u64);
     let mut decode_reader = ImageReader::with_format(Cursor::new(bytes), format);
     decode_reader.limits(img_limits);
@@ -466,30 +507,79 @@ pub fn collect_referenced_asset_hashes(doc: &AkDesignDocument) -> BTreeSet<Strin
         .collect()
 }
 
-pub fn find_orphan_assets(
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MalformedAssetEntry {
+    pub rel_path: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AssetInventory {
+    pub orphans: Vec<String>,
+    pub malformed_entries: Vec<MalformedAssetEntry>,
+}
+
+pub fn inspect_asset_inventory(
     fs: &dyn WorkspaceFs,
     doc: &AkDesignDocument,
-) -> DesignResult<Vec<String>> {
+) -> DesignResult<AssetInventory> {
     let entries = match fs.list_dir("assets") {
         Ok(entries) => entries,
-        Err(DesignError::NotFound(_)) => return Ok(Vec::new()),
+        Err(DesignError::NotFound(_)) => return Ok(AssetInventory::default()),
         Err(err) => return Err(err),
     };
     let referenced = collect_referenced_asset_hashes(doc);
     let mut orphans = Vec::new();
+    let mut malformed_entries = Vec::new();
     for entry in entries {
         if entry.is_dir {
+            malformed_entries.push(MalformedAssetEntry {
+                rel_path: entry.rel_path,
+                reason: "unexpected subdirectory in `assets/`: only flat `<64-hex>.<ext>` image files are allowed".to_owned(),
+            });
             continue;
         }
         let Some(filename) = entry.rel_path.strip_prefix("assets/") else {
+            malformed_entries.push(MalformedAssetEntry {
+                rel_path: entry.rel_path,
+                reason: "unexpected asset entry path outside `assets/`".to_owned(),
+            });
             continue;
         };
-        if let Ok((stem, _ext)) = parse_asset_filename(filename)
-            && !referenced.contains(stem)
-        {
-            orphans.push(entry.rel_path);
+        match parse_asset_filename(filename) {
+            Ok((stem, _ext)) => {
+                if !referenced.contains(stem) {
+                    orphans.push(entry.rel_path);
+                }
+            }
+            Err(err) => {
+                malformed_entries.push(MalformedAssetEntry {
+                    rel_path: entry.rel_path,
+                    reason: err.to_string(),
+                });
+            }
         }
     }
+    orphans.sort();
+    malformed_entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    Ok(AssetInventory {
+        orphans,
+        malformed_entries,
+    })
+}
+
+pub fn find_orphan_assets(
+    fs: &dyn WorkspaceFs,
+    doc: &AkDesignDocument,
+) -> DesignResult<Vec<String>> {
+    let inventory = inspect_asset_inventory(fs, doc)?;
+    let mut orphans = inventory.orphans;
+    orphans.extend(
+        inventory
+            .malformed_entries
+            .into_iter()
+            .map(|entry| entry.rel_path),
+    );
     orphans.sort();
     Ok(orphans)
 }
@@ -527,8 +617,8 @@ pub fn canonical_assets_digest(store: &AssetStore) -> String {
 struct ImageHeaderInfo {
     width: u32,
     height: u32,
+    decode_format: ImageDecodeFormat,
     decoded_bytes_per_pixel: u64,
-    transient_decode_bytes_per_pixel: u64,
 }
 
 fn probe_image_header(bytes: &[u8], format: ImageFormat) -> DesignResult<ImageHeaderInfo> {
@@ -590,8 +680,8 @@ fn probe_png_header(bytes: &[u8]) -> DesignResult<ImageHeaderInfo> {
     Ok(ImageHeaderInfo {
         width: info.width,
         height: info.height,
+        decode_format: ImageDecodeFormat::Png,
         decoded_bytes_per_pixel,
-        transient_decode_bytes_per_pixel: decoded_bytes_per_pixel,
     })
 }
 
@@ -656,11 +746,12 @@ fn probe_jpeg_header(bytes: &[u8]) -> DesignResult<ImageHeaderInfo> {
             }
             let height = u32::from(u16::from_be_bytes([seg[3], seg[4]]));
             let width = u32::from(u16::from_be_bytes([seg[5], seg[6]]));
+            let progressive = matches!(marker, 0xC2 | 0xC6 | 0xCA | 0xCE);
             return Ok(ImageHeaderInfo {
                 width,
                 height,
+                decode_format: ImageDecodeFormat::Jpeg { progressive },
                 decoded_bytes_per_pixel: 4,
-                transient_decode_bytes_per_pixel: 4,
             });
         }
         i = seg_end;
@@ -670,7 +761,7 @@ fn probe_jpeg_header(bytes: &[u8]) -> DesignResult<ImageHeaderInfo> {
     ))
 }
 
-fn webp_vp8x_has_vp8l_chunk(bytes: &[u8], first_chunk_size: usize) -> bool {
+fn webp_vp8x_has_alpha_chunk(bytes: &[u8], first_chunk_size: usize) -> bool {
     let Some(padded_first) = first_chunk_size.checked_add(first_chunk_size & 1) else {
         return false;
     };
@@ -685,15 +776,33 @@ fn webp_vp8x_has_vp8l_chunk(bytes: &[u8], first_chunk_size: usize) -> bool {
             bytes[pos + 6],
             bytes[pos + 7],
         ]) as usize;
-        if fourcc == b"VP8L" {
-            return true;
-        }
+        let Some(payload_start) = pos.checked_add(8) else {
+            return false;
+        };
         let Some(padded_size) = chunk_size.checked_add(chunk_size & 1) else {
             return false;
         };
-        let Some(next) = pos.checked_add(8).and_then(|p| p.checked_add(padded_size)) else {
+        let Some(next) = payload_start.checked_add(padded_size) else {
             return false;
         };
+        if fourcc == b"ALPH" {
+            return true;
+        }
+        if fourcc == b"VP8L" {
+            let available = bytes.len().saturating_sub(payload_start);
+            let vp8l_payload = &bytes[payload_start..payload_start + chunk_size.min(available)];
+            if vp8l_payload.len() >= 5 && vp8l_payload[0] == 0x2f {
+                let header = u32::from_le_bytes([
+                    vp8l_payload[1],
+                    vp8l_payload[2],
+                    vp8l_payload[3],
+                    vp8l_payload[4],
+                ]);
+                if (header >> 29) == 0 && ((header >> 28) & 1) != 0 {
+                    return true;
+                }
+            }
+        }
         pos = next;
     }
     false
@@ -715,7 +824,7 @@ fn probe_webp_header(bytes: &[u8]) -> DesignResult<ImageHeaderInfo> {
     let available = bytes.len() - 20;
     let payload = &bytes[20..20 + chunk_size.min(available)];
 
-    let (width, height, transient_decode_bytes_per_pixel) = match chunk_fourcc {
+    let (width, height, decode_format) = match chunk_fourcc {
         b"VP8 " => {
             if payload.len() < 10 {
                 return Err(DesignError::Validation(
@@ -734,7 +843,7 @@ fn probe_webp_header(bytes: &[u8]) -> DesignResult<ImageHeaderInfo> {
             }
             let width = u32::from(u16::from_le_bytes([payload[6], payload[7]]) & 0x3FFF);
             let height = u32::from(u16::from_le_bytes([payload[8], payload[9]]) & 0x3FFF);
-            (width, height, 6)
+            (width, height, ImageDecodeFormat::WebP { has_alpha: false })
         }
         b"VP8L" => {
             if payload.len() < 5 || payload[0] != 0x2f {
@@ -751,8 +860,7 @@ fn probe_webp_header(bytes: &[u8]) -> DesignResult<ImageHeaderInfo> {
             let width = (header & 0x3FFF) + 1;
             let height = ((header >> 14) & 0x3FFF) + 1;
             let has_alpha = ((header >> 28) & 1) != 0;
-            let transient_bpp = if has_alpha { 4 } else { 7 };
-            (width, height, transient_bpp)
+            (width, height, ImageDecodeFormat::WebP { has_alpha })
         }
         b"VP8X" => {
             if payload.len() < 10 {
@@ -762,15 +870,9 @@ fn probe_webp_header(bytes: &[u8]) -> DesignResult<ImageHeaderInfo> {
             }
             let width = u32::from_le_bytes([payload[4], payload[5], payload[6], 0]) + 1;
             let height = u32::from_le_bytes([payload[7], payload[8], payload[9], 0]) + 1;
-            let has_alpha = (payload[0] & 0x10) != 0;
-            let transient_bpp = if has_alpha {
-                4
-            } else if webp_vp8x_has_vp8l_chunk(bytes, chunk_size) {
-                7
-            } else {
-                6
-            };
-            (width, height, transient_bpp)
+            let has_alpha =
+                (payload[0] & 0x10) != 0 || webp_vp8x_has_alpha_chunk(bytes, chunk_size);
+            (width, height, ImageDecodeFormat::WebP { has_alpha })
         }
         _ => {
             return Err(DesignError::Validation(
@@ -782,8 +884,8 @@ fn probe_webp_header(bytes: &[u8]) -> DesignResult<ImageHeaderInfo> {
     Ok(ImageHeaderInfo {
         width,
         height,
+        decode_format,
         decoded_bytes_per_pixel: 4,
-        transient_decode_bytes_per_pixel,
     })
 }
 
@@ -881,7 +983,6 @@ fn load_from_fs_core(
     };
 
     let mut inner = AssetStore::new();
-    let mut retained_reservations: BTreeMap<String, MemoryReservation> = BTreeMap::new();
     let mut invalid = Vec::new();
     let mut file_count: usize = 0;
     let mut physical_bytes: usize = 0;
@@ -925,8 +1026,12 @@ fn load_from_fs_core(
         ) {
             Ok((bytes, snapshot, reservation)) => {
                 if !inner.blobs.contains_key(&snapshot.sha256) {
-                    retained_reservations.insert(snapshot.sha256.clone(), reservation);
-                    inner.insert(snapshot.sha256.clone(), bytes, snapshot);
+                    inner.insert_with_reservation(
+                        snapshot.sha256.clone(),
+                        bytes,
+                        snapshot,
+                        reservation,
+                    );
                 }
             }
             Err(err @ (DesignError::Validation(_) | DesignError::UnsupportedFeature(_)))
@@ -945,10 +1050,15 @@ fn load_from_fs_core(
     Ok((
         WorkspaceAssetStore {
             inner,
-            retained_reservations,
+            default_budget: None,
         },
         invalid,
     ))
+}
+
+pub fn read_to_end_peak_capacity(max_bytes: usize) -> Option<usize> {
+    let with_probe = max_bytes.checked_add(1)?;
+    with_probe.max(32).checked_next_power_of_two()
 }
 
 fn load_single_asset_from_fs(
@@ -996,8 +1106,14 @@ fn load_single_asset_from_fs(
         .saturating_sub(current_physical);
     let cap = expected_len.min(MAX_IMAGE_ENCODED_BYTES).min(remaining);
 
-    let mut reservation = budget.try_reserve(cap)?;
-    let bytes = match fs.read_bytes(rel_path, cap) {
+    // Reserve read_to_end's power-of-two doubling peak plus its +1 probe byte.
+    let read_reserve = read_to_end_peak_capacity(cap).ok_or(DesignError::LimitExceeded {
+        limit: "MAX_PEAK_REQUEST_BYTES",
+        actual: u64::MAX,
+        max: budget.limit_bytes() as u64,
+    })?;
+    let mut reservation = budget.try_reserve(read_reserve)?;
+    let mut bytes = match fs.read_bytes(rel_path, cap) {
         Ok(bytes) => bytes,
         Err(DesignError::LimitExceeded { actual, .. }) => {
             if actual > MAX_IMAGE_ENCODED_BYTES as u64 {
@@ -1024,7 +1140,25 @@ fn load_single_asset_from_fs(
         Err(err) => return Err(err),
     };
 
-    reservation.resize(bytes.len())?;
+    if bytes.capacity() > reservation.bytes() {
+        reservation.resize(bytes.capacity())?;
+    }
+    if bytes.capacity() > bytes.len() {
+        let mut compacted = false;
+        if let Ok(exact_res) = budget.try_reserve(bytes.len()) {
+            let mut exact = Vec::new();
+            if exact.try_reserve_exact(bytes.len()).is_ok() {
+                exact.extend_from_slice(&bytes);
+                bytes = exact;
+                reservation = exact_res;
+                compacted = true;
+            }
+        }
+        if !compacted {
+            bytes.shrink_to_fit();
+        }
+    }
+    reservation.resize(bytes.capacity())?;
 
     *physical_bytes = current_physical.saturating_add(bytes.len());
     if *physical_bytes > limits.max_project_total_bytes {

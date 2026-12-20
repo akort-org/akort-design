@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
+use crate::assets::{collect_asset_references, normalize_asset_hash};
 use crate::error::{DesignError, DesignResult};
 use crate::fs::WorkspaceFs;
 use crate::ir::{
@@ -376,10 +377,10 @@ pub fn load_project_graph(
     let mut asset_digests: BTreeMap<String, String> = BTreeMap::new();
     let asset_refs = collect_referenced_assets(&modules, &topo_order)?;
     if !asset_refs.is_empty() {
-        let assets_by_stem = index_assets_directory(fs)?;
+        let asset_index = index_assets_directory(fs)?;
         for asset_ref in asset_refs {
             let resolved_paths =
-                resolve_asset_paths(fs, &asset_ref, &assets_by_stem, preservation.as_ref())?;
+                resolve_asset_paths(fs, &asset_ref, &asset_index, preservation.as_ref())?;
             for asset_path in resolved_paths {
                 if asset_digests.contains_key(&asset_path) {
                     continue;
@@ -705,67 +706,41 @@ fn collect_referenced_assets(
             continue;
         };
         let doc = &module.parsed.document;
+        for reference in collect_asset_references(doc) {
+            record_asset_ref(&mut refs, &reference.raw, rel_path)?;
+        }
+        // `collect_asset_references` omits `video_hash`, which still affects project outputs.
         for node in doc.nodes.values() {
-            if let Some(asset) = &node.image_asset {
-                record_asset_ref(&mut refs, asset, rel_path)?;
-            }
             for paint in &node.fills {
-                collect_paint_assets(&mut refs, paint, rel_path)?;
+                collect_video_assets(&mut refs, paint, rel_path)?;
             }
             for stroke in &node.strokes {
-                collect_paint_assets(&mut refs, &stroke.paint, rel_path)?;
+                collect_video_assets(&mut refs, &stroke.paint, rel_path)?;
             }
             for ov in &node.instance_overrides {
-                match &ov.value {
-                    OverrideValue::ImageAsset(asset) => {
-                        record_asset_ref(&mut refs, asset, rel_path)?;
+                if let OverrideValue::Fills(paints) = &ov.value {
+                    for paint in paints {
+                        collect_video_assets(&mut refs, paint, rel_path)?;
                     }
-                    OverrideValue::Fills(paints) => {
-                        for paint in paints {
-                            collect_paint_assets(&mut refs, paint, rel_path)?;
-                        }
-                    }
-                    OverrideValue::Text(_)
-                    | OverrideValue::Icon(_)
-                    | OverrideValue::Visible(_)
-                    | OverrideValue::Property(_) => {}
                 }
             }
         }
         for style in doc.styles.values() {
             for paint in &style.paints {
-                collect_paint_assets(&mut refs, paint, rel_path)?;
+                collect_video_assets(&mut refs, paint, rel_path)?;
             }
         }
     }
     Ok(refs)
 }
 
-fn collect_paint_assets(
+fn collect_video_assets(
     refs: &mut BTreeSet<String>,
     paint: &Paint,
     module_path: &str,
 ) -> DesignResult<()> {
-    match &paint.kind {
-        PaintKind::Image { asset_hash, .. } => {
-            record_asset_ref(refs, asset_hash, module_path)?;
-        }
-        PaintKind::Video {
-            video_hash,
-            poster_hash,
-        } => {
-            record_asset_ref(refs, video_hash, module_path)?;
-            if let Some(poster) = poster_hash {
-                record_asset_ref(refs, poster, module_path)?;
-            }
-        }
-        PaintKind::Solid { .. }
-        | PaintKind::GradientLinear { .. }
-        | PaintKind::GradientRadial { .. }
-        | PaintKind::GradientAngular { .. }
-        | PaintKind::GradientDiamond { .. }
-        | PaintKind::Pattern { .. }
-        | PaintKind::Custom { .. } => {}
+    if let PaintKind::Video { video_hash, .. } = &paint.kind {
+        record_asset_ref(refs, video_hash, module_path)?;
     }
     Ok(())
 }
@@ -789,10 +764,33 @@ fn record_asset_ref(refs: &mut BTreeSet<String>, raw: &str, module_path: &str) -
     Ok(())
 }
 
-fn index_assets_directory(fs: &dyn WorkspaceFs) -> DesignResult<BTreeMap<String, Vec<String>>> {
-    let mut by_stem: BTreeMap<String, Vec<String>> = BTreeMap::new();
+const SUPPORTED_ASSET_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp"];
+
+fn strip_supported_asset_extension(s: &str) -> &str {
+    if let Some((stem, ext)) = s.rsplit_once('.')
+        && SUPPORTED_ASSET_EXTENSIONS
+            .iter()
+            .any(|&allowed| ext.eq_ignore_ascii_case(allowed))
+    {
+        stem
+    } else {
+        s
+    }
+}
+
+struct AssetIndex {
+    by_exact_stem: BTreeMap<String, Vec<String>>,
+    by_normalized_hash: BTreeMap<String, Vec<String>>,
+}
+
+fn index_assets_directory(fs: &dyn WorkspaceFs) -> DesignResult<AssetIndex> {
+    let mut by_exact_stem: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut by_normalized_hash: BTreeMap<String, Vec<String>> = BTreeMap::new();
     if !fs.exists("assets")? {
-        return Ok(by_stem);
+        return Ok(AssetIndex {
+            by_exact_stem,
+            by_normalized_hash,
+        });
     }
     let mut queue: VecDeque<String> = VecDeque::from(["assets".to_owned()]);
     while let Some(dir) = queue.pop_front() {
@@ -808,58 +806,105 @@ fn index_assets_directory(fs: &dyn WorkspaceFs) -> DesignResult<BTreeMap<String,
                 let stem = file_name
                     .rsplit_once('.')
                     .map_or(file_name, |(prefix, _)| prefix);
-                by_stem
+                by_exact_stem
                     .entry(stem.to_owned())
                     .or_default()
-                    .push(entry.rel_path);
+                    .push(entry.rel_path.clone());
+                if let Some(hash) = normalize_asset_hash(&entry.rel_path) {
+                    by_normalized_hash
+                        .entry(hash)
+                        .or_default()
+                        .push(entry.rel_path);
+                }
             }
         }
     }
-    for paths in by_stem.values_mut() {
+    for paths in by_exact_stem.values_mut() {
         paths.sort();
+        paths.dedup();
     }
-    Ok(by_stem)
+    for paths in by_normalized_hash.values_mut() {
+        paths.sort();
+        paths.dedup();
+    }
+    Ok(AssetIndex {
+        by_exact_stem,
+        by_normalized_hash,
+    })
+}
+
+fn lookup_wire_sha256<'a>(
+    asset_ref: &str,
+    preservation: Option<&'a PreservedFigData>,
+) -> Option<&'a str> {
+    let map = &preservation?.asset_wire_to_sha256;
+    if let Some(val) = map.get(asset_ref) {
+        return Some(val.as_str());
+    }
+    let stripped = asset_ref.strip_prefix("assets/").unwrap_or(asset_ref);
+    if let Some(val) = map.get(stripped) {
+        return Some(val.as_str());
+    }
+    let stem = strip_supported_asset_extension(stripped);
+    if let Some(val) = map.get(stem) {
+        return Some(val.as_str());
+    }
+    let lower_stripped = stripped.to_ascii_lowercase();
+    if let Some(val) = map.get(&lower_stripped) {
+        return Some(val.as_str());
+    }
+    let lower_stem = stem.to_ascii_lowercase();
+    if let Some(val) = map.get(&lower_stem) {
+        return Some(val.as_str());
+    }
+    None
+}
+
+fn resolve_target_into(
+    fs: &dyn WorkspaceFs,
+    target: &str,
+    asset_index: &AssetIndex,
+    resolved: &mut BTreeSet<String>,
+) -> DesignResult<()> {
+    let mut found_direct = false;
+    if target.contains('/') && validate_rel_module_path(target).is_ok() && fs.exists(target)? {
+        resolved.insert(target.to_owned());
+        found_direct = true;
+    }
+
+    let candidate = target.strip_prefix("assets/").unwrap_or(target);
+    if !candidate.contains('/') {
+        let under_assets = format!("assets/{candidate}");
+        if under_assets != target
+            && validate_rel_module_path(&under_assets).is_ok()
+            && fs.exists(&under_assets)?
+        {
+            resolved.insert(under_assets);
+            found_direct = true;
+        }
+        if !found_direct && let Some(matches) = asset_index.by_exact_stem.get(candidate) {
+            resolved.extend(matches.iter().cloned());
+        }
+    }
+
+    if let Some(hash) = normalize_asset_hash(target)
+        && let Some(matches) = asset_index.by_normalized_hash.get(&hash)
+    {
+        resolved.extend(matches.iter().cloned());
+    }
+    Ok(())
 }
 
 fn resolve_asset_paths(
     fs: &dyn WorkspaceFs,
     asset_ref: &str,
-    assets_by_stem: &BTreeMap<String, Vec<String>>,
+    asset_index: &AssetIndex,
     preservation: Option<&PreservedFigData>,
 ) -> DesignResult<Vec<String>> {
-    if asset_ref.starts_with("assets/")
-        && validate_rel_module_path(asset_ref).is_ok()
-        && fs.exists(asset_ref)?
-    {
-        return Ok(vec![asset_ref.to_owned()]);
+    let mut resolved: BTreeSet<String> = BTreeSet::new();
+    resolve_target_into(fs, asset_ref, asset_index, &mut resolved)?;
+    if let Some(canonical_sha) = lookup_wire_sha256(asset_ref, preservation) {
+        resolve_target_into(fs, canonical_sha, asset_index, &mut resolved)?;
     }
-    if !asset_ref.contains('/') {
-        let direct_under_assets = format!("assets/{asset_ref}");
-        if validate_rel_module_path(&direct_under_assets).is_ok()
-            && fs.exists(&direct_under_assets)?
-        {
-            return Ok(vec![direct_under_assets]);
-        }
-        if let Some(matches) = assets_by_stem.get(asset_ref) {
-            return Ok(matches.clone());
-        }
-        if let Some(canonical_sha) =
-            preservation.and_then(|p| p.asset_wire_to_sha256.get(asset_ref))
-        {
-            let sha_under_assets = format!("assets/{canonical_sha}");
-            if validate_rel_module_path(&sha_under_assets).is_ok()
-                && fs.exists(&sha_under_assets)?
-            {
-                return Ok(vec![sha_under_assets]);
-            }
-            if let Some(matches) = assets_by_stem.get(canonical_sha) {
-                return Ok(matches.clone());
-            }
-        }
-        return Ok(Vec::new());
-    }
-    if validate_rel_module_path(asset_ref).is_ok() && fs.exists(asset_ref)? {
-        return Ok(vec![asset_ref.to_owned()]);
-    }
-    Ok(Vec::new())
+    Ok(resolved.into_iter().collect())
 }

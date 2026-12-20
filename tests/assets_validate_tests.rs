@@ -1,22 +1,27 @@
 #![forbid(unsafe_code)]
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use akort_design::assets::store::read_to_end_peak_capacity;
 use akort_design::assets::{
     RECOMMENDED_MAX_IMAGE_DECODED_BYTES, ValidationMode, WorkspaceAssetStore,
-    canonical_assets_digest, check_document, collect_asset_references, find_orphan_assets,
-    find_orphan_assets_in_store, is_placeholder_name, is_valid_kebab_filename,
-    is_valid_pascal_case, strict_asset_limits, validate_document, validate_filename,
-    validate_project_assets, validate_project_assets_with_budget, verify_image_bytes,
+    canonical_assets_digest, check_document, check_project_strict, collect_asset_references,
+    find_orphan_assets, find_orphan_assets_in_store, inspect_asset_inventory, is_placeholder_name,
+    is_valid_kebab_filename, is_valid_pascal_case, strict_asset_limits, validate_document,
+    validate_filename, validate_module_filenames, validate_project_assets,
+    validate_project_assets_with_budget, validate_project_strict, verify_image_bytes,
     verify_image_bytes_with_budget,
 };
-use akort_design::error::DesignError;
-use akort_design::fs::{JailedFs, WorkspaceFs};
+use akort_design::error::{DesignError, DesignResult};
+use akort_design::fs::{DirEntryMeta, FileDigest, JailedFs, WorkspaceFs};
 use akort_design::ir::{
     AkDesignDocument, AssetStore, ColorRgba, ImageScaleMode, InstanceOverride, LintSeverity,
     ModuleKind, NodeId, NodeKind, NodeRecord, OverrideValue, PageMeta, Paint, PaintKind,
     SharedStyle, SourceId, Stroke, VariableCollection, VariableDef, VariableType,
 };
 use akort_design::limits::{
-    DesignLimits, MAX_IMAGE_DECODED_BYTES, MAX_IMAGE_ENCODED_BYTES, RequestMemoryBudget,
+    DesignLimits, ImageDecodeFormat, MAX_IMAGE_DECODED_BYTES, MAX_IMAGE_ENCODED_BYTES,
+    RequestMemoryBudget, estimate_image_decode_total_bytes,
 };
 use akort_design::traits::AssetLookup;
 use crc32fast::hash as crc32_hash;
@@ -569,37 +574,46 @@ fn budget_exhaustion_fails_closed_for_encoded_and_decoded_assets() {
     let limits = strict_asset_limits();
     let png_a = encode_png_rgba(16, 16);
     let webp_b = encode_webp_rgba(16, 16);
-    let decoded_rgba_bytes = 16 * 16 * 4;
+    let png_a_decode_total =
+        estimate_image_decode_total_bytes(ImageDecodeFormat::Png, 16, 16, png_a.len())
+            .expect("png decode total");
+    let webp_b_decode_total = estimate_image_decode_total_bytes(
+        ImageDecodeFormat::WebP { has_alpha: true },
+        16,
+        16,
+        webp_b.len(),
+    )
+    .expect("webp decode total");
 
-    let tight_decode_budget = RequestMemoryBudget::new(decoded_rgba_bytes - 1);
+    let tight_decode_budget = RequestMemoryBudget::new(png_a_decode_total - 1);
     let err = verify_image_bytes_with_budget(&png_a, None, &limits, &tight_decode_budget)
-        .expect_err("decoded RGBA exceeding shared budget must fail closed");
+        .expect_err("decoded RGBA + scratch exceeding shared budget must fail closed");
     assert!(matches!(
         err,
         DesignError::LimitExceeded {
             limit: "MAX_PEAK_REQUEST_BYTES",
-            actual: 1024,
-            max: 1023,
-        }
+            actual,
+            max,
+        } if actual == png_a_decode_total as u64 && max == (png_a_decode_total - 1) as u64
     ));
     assert_eq!(tight_decode_budget.current_bytes(), 0);
 
-    let exact_decode_budget = RequestMemoryBudget::new(decoded_rgba_bytes);
+    let exact_decode_budget = RequestMemoryBudget::new(png_a_decode_total);
     verify_image_bytes_with_budget(&png_a, None, &limits, &exact_decode_budget)
         .expect("exact decode budget should succeed");
     assert_eq!(exact_decode_budget.current_bytes(), 0);
-    assert_eq!(exact_decode_budget.peak_bytes(), decoded_rgba_bytes);
+    assert_eq!(exact_decode_budget.peak_bytes(), png_a_decode_total);
 
     let dir = tempfile::tempdir().expect("tempdir");
     let fs = JailedFs::new(dir.path()).expect("jailed fs");
 
-    let put_budget = RequestMemoryBudget::new(64 * 1024);
+    let put_budget = RequestMemoryBudget::new(512 * 1024);
     let mut put_store = WorkspaceAssetStore::new();
     let snap_a = put_store
         .put_asset_with_budget(&fs, &png_a, &limits, &put_budget)
         .expect("put png_a with budget");
     assert_eq!(put_budget.current_bytes(), png_a.len());
-    let _snap_b = put_store
+    let snap_b = put_store
         .put_asset_with_budget(&fs, &webp_b, &limits, &put_budget)
         .expect("put webp_b with budget");
     let total_encoded = png_a.len() + webp_b.len();
@@ -607,10 +621,20 @@ fn budget_exhaustion_fails_closed_for_encoded_and_decoded_assets() {
     drop(put_store);
     assert_eq!(put_budget.current_bytes(), 0);
 
-    let encoded_too_small = RequestMemoryBudget::new(png_a.len().min(webp_b.len()) - 1);
+    let mut load_order = [
+        (&snap_a.sha256, png_a.len(), png_a_decode_total),
+        (&snap_b.sha256, webp_b.len(), webp_b_decode_total),
+    ];
+    load_order.sort_by_key(|(sha, _, _)| *sha);
+    let (first_len, first_decode_total) = (load_order[0].1, load_order[0].2);
+    let (second_len, second_decode_total) = (load_order[1].1, load_order[1].2);
+    let first_read_peak = read_to_end_peak_capacity(first_len).expect("first read peak");
+    let second_read_peak = read_to_end_peak_capacity(second_len).expect("second read peak");
+
+    let encoded_too_small = RequestMemoryBudget::new(first_read_peak - 1);
     let encoded_err =
         WorkspaceAssetStore::load_from_fs_with_budget(&fs, &limits, &encoded_too_small)
-            .expect_err("encoded reservation exceeding shared budget must fail closed");
+            .expect_err("read_to_end reservation exceeding shared budget must fail closed");
     assert!(matches!(
         encoded_err,
         DesignError::LimitExceeded {
@@ -620,7 +644,10 @@ fn budget_exhaustion_fails_closed_for_encoded_and_decoded_assets() {
     ));
     assert_eq!(encoded_too_small.current_bytes(), 0);
 
-    let peak_needed = total_encoded + decoded_rgba_bytes;
+    let first_peak = first_read_peak.max(first_len + first_decode_total);
+    let second_peak =
+        (first_len + second_read_peak).max(first_len + second_len + second_decode_total);
+    let peak_needed = first_peak.max(second_peak);
     let combined_too_small = RequestMemoryBudget::new(peak_needed - 1);
     let combined_err =
         WorkspaceAssetStore::load_from_fs_with_budget(&fs, &limits, &combined_too_small)
@@ -649,12 +676,13 @@ fn budget_exhaustion_fails_closed_for_encoded_and_decoded_assets() {
     assert_eq!(into_parts_budget.current_bytes(), total_encoded);
     let (inner_store, reservations) = loaded_again.into_parts();
     assert_eq!(inner_store.blobs.len(), 2);
-    assert_eq!(reservations.len(), 2);
+    assert!(reservations.is_empty());
+    assert_eq!(inner_store.budget_guard.reserved_bytes(), total_encoded);
     assert_eq!(into_parts_budget.current_bytes(), total_encoded);
-    drop(reservations);
+    drop(inner_store);
     assert_eq!(into_parts_budget.current_bytes(), 0);
 
-    let demand_budget = RequestMemoryBudget::new(png_a.len() + decoded_rgba_bytes);
+    let demand_budget = RequestMemoryBudget::new(png_a.len() + png_a_decode_total);
     let mut demand_store = WorkspaceAssetStore::new();
     let loaded_bytes = demand_store
         .load_asset_on_demand(&fs, &snap_a.sha256, &limits, &demand_budget)
@@ -747,7 +775,7 @@ fn load_referenced_from_fs_skips_corrupt_orphan_files() {
 
     assert!(WorkspaceAssetStore::load_from_fs(&fs, &limits).is_err());
 
-    let budget = RequestMemoryBudget::new(64 * 1024);
+    let budget = RequestMemoryBudget::new(512 * 1024);
     let loaded = WorkspaceAssetStore::load_referenced_from_fs(&fs, &doc, &limits, &budget)
         .expect("load_referenced_from_fs must skip corrupt and non-image orphans");
     assert_eq!(loaded.as_asset_store().blobs.len(), 1);
@@ -759,13 +787,20 @@ fn load_referenced_from_fs_skips_corrupt_orphan_files() {
     drop(loaded);
     assert_eq!(budget.current_bytes(), 0);
 
-    let validate_budget = RequestMemoryBudget::new(64 * 1024);
+    let validate_budget = RequestMemoryBudget::new(512 * 1024);
     let issues = validate_project_assets_with_budget(&fs, &doc, true, &limits, &validate_budget)
         .expect("validate_project_assets_with_budget should not decode corrupt orphans");
-    assert_eq!(issues.len(), 1);
-    assert_eq!(issues[0].rule, "orphan-asset");
-    assert_eq!(issues[0].severity, LintSeverity::Warning);
-    assert_eq!(issues[0].file.as_deref(), Some(corrupt_orphan.as_str()));
+    assert_eq!(issues.len(), 2);
+    assert!(issues.iter().any(|issue| {
+        issue.rule == "malformed-asset-filename"
+            && issue.severity == LintSeverity::Error
+            && issue.file.as_deref() == Some("assets/stray-notes.txt")
+    }));
+    assert!(issues.iter().any(|issue| {
+        issue.rule == "orphan-asset"
+            && issue.severity == LintSeverity::Warning
+            && issue.file.as_deref() == Some(corrupt_orphan.as_str())
+    }));
 }
 
 #[test]
@@ -1066,12 +1101,17 @@ fn document_validation_rejects_shared_children_bad_parent_pointers_and_missing_s
 fn jpeg_budget_accounts_for_input_copy_and_decoded_bytes() {
     let limits = strict_asset_limits();
     let jpg = encode_jpeg_rgb(16, 16);
-    let decoded_rgba_bytes = 16 * 16 * 4;
-    let transient_needed = decoded_rgba_bytes + jpg.len();
+    let transient_needed = estimate_image_decode_total_bytes(
+        ImageDecodeFormat::Jpeg { progressive: false },
+        16,
+        16,
+        jpg.len(),
+    )
+    .expect("baseline jpeg decode total");
 
     let tight_budget = RequestMemoryBudget::new(transient_needed - 1);
     let err = verify_image_bytes_with_budget(&jpg, None, &limits, &tight_budget)
-        .expect_err("JPEG decode + input copy exceeding shared budget must fail closed");
+        .expect_err("JPEG decode + scratch + input copy exceeding shared budget must fail closed");
     assert!(matches!(
         err,
         DesignError::LimitExceeded {
@@ -1097,6 +1137,10 @@ fn jpeg_budget_accounts_for_input_copy_and_decoded_bytes() {
 fn rgba16_png_enforces_eight_bytes_per_pixel_against_limits_and_budget() {
     let png16 = encode_png_rgba16(16, 16);
     let expected_decoded_bytes = 16 * 16 * 8;
+    let expected_budget =
+        estimate_image_decode_total_bytes(ImageDecodeFormat::Png, 16, 16, png16.len())
+            .expect("png decode total")
+            + (expected_decoded_bytes - 16 * 16 * 4);
 
     let tight_limits = DesignLimits {
         max_image_decoded_bytes: expected_decoded_bytes - 1,
@@ -1117,26 +1161,26 @@ fn rgba16_png_enforces_eight_bytes_per_pixel_against_limits_and_budget() {
         max_image_decoded_bytes: expected_decoded_bytes,
         ..strict_asset_limits()
     };
-    let tight_budget = RequestMemoryBudget::new(expected_decoded_bytes - 1);
+    let tight_budget = RequestMemoryBudget::new(expected_budget - 1);
     let budget_err = verify_image_bytes_with_budget(&png16, None, &exact_limits, &tight_budget)
-        .expect_err("RGBA16 PNG must reserve 8 bytes/px against RequestMemoryBudget");
+        .expect_err("RGBA16 PNG must reserve 8 bytes/px + scratch against RequestMemoryBudget");
     assert!(matches!(
         budget_err,
         DesignError::LimitExceeded {
             limit: "MAX_PEAK_REQUEST_BYTES",
             actual,
             max,
-        } if actual == expected_decoded_bytes as u64 && max == (expected_decoded_bytes - 1) as u64
+        } if actual == expected_budget as u64 && max == (expected_budget - 1) as u64
     ));
     assert_eq!(tight_budget.current_bytes(), 0);
 
-    let exact_budget = RequestMemoryBudget::new(expected_decoded_bytes);
+    let exact_budget = RequestMemoryBudget::new(expected_budget);
     let snap = verify_image_bytes_with_budget(&png16, None, &exact_limits, &exact_budget)
         .expect("exact 8 bytes/px limit and budget should succeed for RGBA16 PNG");
     assert_eq!(snap.ext, "png");
     assert_eq!(snap.width, Some(16));
     assert_eq!(snap.height, Some(16));
-    assert_eq!(exact_budget.peak_bytes(), expected_decoded_bytes);
+    assert_eq!(exact_budget.peak_bytes(), expected_budget);
     assert_eq!(exact_budget.current_bytes(), 0);
 }
 
@@ -1149,8 +1193,8 @@ fn multi_budget_store_and_into_parts_preserve_per_budget_accounting() {
     let png_a = encode_png_rgba(4, 4);
     let webp_b = encode_webp_rgba(5, 4);
 
-    let budget_a = RequestMemoryBudget::new(64 * 1024);
-    let budget_b = RequestMemoryBudget::new(64 * 1024);
+    let budget_a = RequestMemoryBudget::new(512 * 1024);
+    let budget_b = RequestMemoryBudget::new(512 * 1024);
     let mut put_store = WorkspaceAssetStore::new();
     let snap_a = put_store
         .put_asset_with_budget(&fs, &png_a, &limits, &budget_a)
@@ -1164,8 +1208,8 @@ fn multi_budget_store_and_into_parts_preserve_per_budget_accounting() {
     assert_eq!(budget_a.current_bytes(), 0);
     assert_eq!(budget_b.current_bytes(), 0);
 
-    let demand_a = RequestMemoryBudget::new(64 * 1024);
-    let demand_b = RequestMemoryBudget::new(64 * 1024);
+    let demand_a = RequestMemoryBudget::new(512 * 1024);
+    let demand_b = RequestMemoryBudget::new(512 * 1024);
     let mut demand_store = WorkspaceAssetStore::new();
     assert_eq!(
         demand_store
@@ -1184,11 +1228,15 @@ fn multi_budget_store_and_into_parts_preserve_per_budget_accounting() {
 
     let (raw_store, reservations) = demand_store.into_parts();
     assert_eq!(raw_store.blobs.len(), 2);
-    assert_eq!(reservations.len(), 2);
+    assert!(reservations.is_empty());
+    assert_eq!(
+        raw_store.budget_guard.reserved_bytes(),
+        png_a.len() + webp_b.len()
+    );
     assert_eq!(demand_a.current_bytes(), png_a.len());
     assert_eq!(demand_b.current_bytes(), webp_b.len());
 
-    drop(reservations);
+    drop(raw_store);
     assert_eq!(demand_a.current_bytes(), 0);
     assert_eq!(demand_b.current_bytes(), 0);
 }
@@ -1386,7 +1434,7 @@ fn validate_project_assets_preserves_malformed_diagnostics_alongside_corrupt_ref
         vec!["img.malformed", "img.corrupt", "img.missing", "img.good"],
     );
 
-    let budget = RequestMemoryBudget::new(64 * 1024);
+    let budget = RequestMemoryBudget::new(512 * 1024);
     let issues = validate_project_assets_with_budget(&fs, &doc, false, &limits, &budget).expect(
         "corrupt referenced image must become invalid-asset instead of dropping diagnostics",
     );
@@ -1449,7 +1497,7 @@ fn duplicate_jpeg_extensions_count_physical_bytes_against_project_total() {
         max_project_total_bytes: physical_total,
         ..base_limits
     };
-    let budget = RequestMemoryBudget::new(64 * 1024);
+    let budget = RequestMemoryBudget::new(512 * 1024);
     let loaded = WorkspaceAssetStore::load_from_fs_with_budget(&fs, &exact_limits, &budget)
         .expect("exact physical total limit should succeed");
     assert_eq!(loaded.as_asset_store().blobs.len(), 1);
@@ -1463,6 +1511,10 @@ fn rgb16_png_with_trns_enforces_eight_bytes_per_pixel_against_limits_and_budget(
     let png_rgb16_trns = encode_png_rgb16_with_trns(16, 16);
     let rgb16_bytes = 16 * 16 * 6;
     let rgba16_bytes = 16 * 16 * 8;
+    let expected_budget =
+        estimate_image_decode_total_bytes(ImageDecodeFormat::Png, 16, 16, png_rgb16_trns.len())
+            .expect("png decode total")
+            + (rgba16_bytes - 16 * 16 * 4);
 
     let rgb16_limits = DesignLimits {
         max_image_decoded_bytes: rgb16_bytes,
@@ -1483,28 +1535,30 @@ fn rgb16_png_with_trns_enforces_eight_bytes_per_pixel_against_limits_and_budget(
         max_image_decoded_bytes: rgba16_bytes,
         ..strict_asset_limits()
     };
-    let tight_budget = RequestMemoryBudget::new(rgba16_bytes - 1);
+    let tight_budget = RequestMemoryBudget::new(expected_budget - 1);
     let budget_err =
         verify_image_bytes_with_budget(&png_rgb16_trns, None, &rgba16_limits, &tight_budget)
-            .expect_err("RGB16 + tRNS PNG must reserve 8 bytes/px against RequestMemoryBudget");
+            .expect_err(
+                "RGB16 + tRNS PNG must reserve 8 bytes/px + scratch against RequestMemoryBudget",
+            );
     assert!(matches!(
         budget_err,
         DesignError::LimitExceeded {
             limit: "MAX_PEAK_REQUEST_BYTES",
             actual,
             max,
-        } if actual == rgba16_bytes as u64 && max == (rgba16_bytes - 1) as u64
+        } if actual == expected_budget as u64 && max == (expected_budget - 1) as u64
     ));
     assert_eq!(tight_budget.current_bytes(), 0);
     assert_eq!(tight_budget.peak_bytes(), 0);
 
-    let exact_budget = RequestMemoryBudget::new(rgba16_bytes);
+    let exact_budget = RequestMemoryBudget::new(expected_budget);
     let snap = verify_image_bytes_with_budget(&png_rgb16_trns, None, &rgba16_limits, &exact_budget)
         .expect("exact 8 bytes/px limit and budget should succeed for RGB16 + tRNS PNG");
     assert_eq!(snap.ext, "png");
     assert_eq!(snap.width, Some(16));
     assert_eq!(snap.height, Some(16));
-    assert_eq!(exact_budget.peak_bytes(), rgba16_bytes);
+    assert_eq!(exact_budget.peak_bytes(), expected_budget);
     assert_eq!(exact_budget.current_bytes(), 0);
 }
 
@@ -1517,7 +1571,13 @@ fn opaque_lossless_webp_reserves_seven_bytes_per_pixel_for_intermediate_and_outp
     assert_eq!((vp8l_header >> 28) & 1, 0);
 
     let four_bpp = 16 * 16 * 4;
-    let seven_bpp = 16 * 16 * 7;
+    let expected_budget = estimate_image_decode_total_bytes(
+        ImageDecodeFormat::WebP { has_alpha: false },
+        16,
+        16,
+        webp.len(),
+    )
+    .expect("opaque webp decode total");
 
     let four_bpp_budget = RequestMemoryBudget::new(four_bpp);
     let four_err = verify_image_bytes_with_budget(&webp, None, &limits, &four_bpp_budget)
@@ -1528,31 +1588,640 @@ fn opaque_lossless_webp_reserves_seven_bytes_per_pixel_for_intermediate_and_outp
             limit: "MAX_PEAK_REQUEST_BYTES",
             actual,
             max,
-        } if actual == seven_bpp as u64 && max == four_bpp as u64
+        } if actual == expected_budget as u64 && max == four_bpp as u64
     ));
     assert_eq!(four_bpp_budget.current_bytes(), 0);
     assert_eq!(four_bpp_budget.peak_bytes(), 0);
 
-    let tight_budget = RequestMemoryBudget::new(seven_bpp - 1);
+    let tight_budget = RequestMemoryBudget::new(expected_budget - 1);
     let tight_err = verify_image_bytes_with_budget(&webp, None, &limits, &tight_budget)
-        .expect_err("opaque lossless WebP must fail closed at 7 bytes/px - 1");
+        .expect_err("opaque lossless WebP must fail closed at expected decode total - 1");
     assert!(matches!(
         tight_err,
         DesignError::LimitExceeded {
             limit: "MAX_PEAK_REQUEST_BYTES",
             actual,
             max,
-        } if actual == seven_bpp as u64 && max == (seven_bpp - 1) as u64
+        } if actual == expected_budget as u64 && max == (expected_budget - 1) as u64
     ));
     assert_eq!(tight_budget.current_bytes(), 0);
     assert_eq!(tight_budget.peak_bytes(), 0);
 
-    let exact_budget = RequestMemoryBudget::new(seven_bpp);
+    let exact_budget = RequestMemoryBudget::new(expected_budget);
     let snap = verify_image_bytes_with_budget(&webp, None, &limits, &exact_budget)
-        .expect("exact 7 bytes/px budget should succeed for opaque lossless WebP");
+        .expect("exact decode budget should succeed for opaque lossless WebP");
     assert_eq!(snap.ext, "webp");
     assert_eq!(snap.width, Some(16));
     assert_eq!(snap.height, Some(16));
-    assert_eq!(exact_budget.peak_bytes(), seven_bpp);
+    assert_eq!(exact_budget.peak_bytes(), expected_budget);
     assert_eq!(exact_budget.current_bytes(), 0);
+}
+
+struct CountingFs<'a> {
+    inner: &'a JailedFs,
+    read_calls: AtomicUsize,
+}
+
+impl<'a> CountingFs<'a> {
+    fn new(inner: &'a JailedFs) -> Self {
+        Self {
+            inner,
+            read_calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn read_calls(&self) -> usize {
+        self.read_calls.load(Ordering::SeqCst)
+    }
+}
+
+impl WorkspaceFs for CountingFs<'_> {
+    fn root_display(&self) -> String {
+        self.inner.root_display()
+    }
+
+    fn read_bytes(&self, rel_path: &str, max_bytes: usize) -> DesignResult<Vec<u8>> {
+        self.read_calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.read_bytes(rel_path, max_bytes)
+    }
+
+    fn read_to_string(&self, rel_path: &str, max_bytes: usize) -> DesignResult<String> {
+        self.inner.read_to_string(rel_path, max_bytes)
+    }
+
+    fn exists(&self, rel_path: &str) -> DesignResult<bool> {
+        self.inner.exists(rel_path)
+    }
+
+    fn list_dir(&self, rel_path: &str) -> DesignResult<Vec<DirEntryMeta>> {
+        self.inner.list_dir(rel_path)
+    }
+
+    fn write_atomic(&self, rel_path: &str, contents: &[u8]) -> DesignResult<()> {
+        self.inner.write_atomic(rel_path, contents)
+    }
+
+    fn stat_digest(&self, rel_path: &str) -> DesignResult<FileDigest> {
+        self.inner.stat_digest(rel_path)
+    }
+}
+
+fn crafted_progressive_jpeg_header(width: u16, height: u16) -> Vec<u8> {
+    let mut out = vec![0xFF, 0xD8, 0xFF, 0xC2];
+    out.extend_from_slice(&17_u16.to_be_bytes());
+    out.push(8);
+    out.extend_from_slice(&height.to_be_bytes());
+    out.extend_from_slice(&width.to_be_bytes());
+    out.push(3);
+    out.extend_from_slice(&[1, 0x11, 0, 2, 0x11, 1, 3, 0x11, 1]);
+    out
+}
+
+fn crafted_vp8x_alpha_webp_header(width: u32, height: u32, set_alpha_flag: bool) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(b"VP8X");
+    body.extend_from_slice(&10_u32.to_le_bytes());
+    let flags: u8 = if set_alpha_flag { 0x10 } else { 0x00 };
+    body.extend_from_slice(&[flags, 0, 0, 0]);
+    let w_minus_1 = (width - 1).to_le_bytes();
+    let h_minus_1 = (height - 1).to_le_bytes();
+    body.extend_from_slice(&w_minus_1[..3]);
+    body.extend_from_slice(&h_minus_1[..3]);
+    body.extend_from_slice(b"ALPH");
+    body.extend_from_slice(&4_u32.to_le_bytes());
+    body.extend_from_slice(&[0, 0, 0, 0]);
+    body.extend_from_slice(b"VP8 ");
+    body.extend_from_slice(&10_u32.to_le_bytes());
+    body.extend_from_slice(&[0x10, 0x00, 0x00, 0x9d, 0x01, 0x2a]);
+    body.extend_from_slice(&(width as u16).to_le_bytes());
+    body.extend_from_slice(&(height as u16).to_le_bytes());
+
+    let riff_size = (4 + body.len()) as u32;
+    let mut out = Vec::with_capacity(8 + riff_size as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_size.to_le_bytes());
+    out.extend_from_slice(b"WEBP");
+    out.extend_from_slice(&body);
+    out
+}
+
+#[test]
+fn progressive_jpeg_and_lossy_alpha_webp_reserve_codec_scratch() {
+    let limits = strict_asset_limits();
+
+    let prog_jpg = crafted_progressive_jpeg_header(16, 16);
+    let baseline_est = estimate_image_decode_total_bytes(
+        ImageDecodeFormat::Jpeg { progressive: false },
+        16,
+        16,
+        prog_jpg.len(),
+    )
+    .expect("baseline jpeg estimate");
+    let prog_est = estimate_image_decode_total_bytes(
+        ImageDecodeFormat::Jpeg { progressive: true },
+        16,
+        16,
+        prog_jpg.len(),
+    )
+    .expect("progressive jpeg estimate");
+    assert!(prog_est > baseline_est);
+
+    for max in [baseline_est, prog_est - 1] {
+        let budget = RequestMemoryBudget::new(max);
+        let err = verify_image_bytes_with_budget(&prog_jpg, None, &limits, &budget)
+            .expect_err("progressive JPEG must fail closed below progressive scratch estimate");
+        assert!(matches!(
+            err,
+            DesignError::LimitExceeded {
+                limit: "MAX_PEAK_REQUEST_BYTES",
+                actual,
+                max: err_max,
+            } if actual == prog_est as u64 && err_max == max as u64
+        ));
+        assert_eq!(budget.current_bytes(), 0);
+        assert_eq!(budget.peak_bytes(), 0);
+    }
+
+    for set_alpha_flag in [true, false] {
+        let webp = crafted_vp8x_alpha_webp_header(16, 16, set_alpha_flag);
+        let opaque_est = estimate_image_decode_total_bytes(
+            ImageDecodeFormat::WebP { has_alpha: false },
+            16,
+            16,
+            webp.len(),
+        )
+        .expect("opaque webp estimate");
+        let alpha_est = estimate_image_decode_total_bytes(
+            ImageDecodeFormat::WebP { has_alpha: true },
+            16,
+            16,
+            webp.len(),
+        )
+        .expect("alpha webp estimate");
+        assert!(alpha_est > opaque_est);
+
+        for max in [opaque_est, alpha_est - 1] {
+            let budget = RequestMemoryBudget::new(max);
+            let err = verify_image_bytes_with_budget(&webp, None, &limits, &budget)
+                .expect_err("lossy alpha WebP must fail closed below alpha scratch estimate");
+            assert!(matches!(
+                err,
+                DesignError::LimitExceeded {
+                    limit: "MAX_PEAK_REQUEST_BYTES",
+                    actual,
+                    max: err_max,
+                } if actual == alpha_est as u64 && err_max == max as u64
+            ));
+            assert_eq!(budget.current_bytes(), 0);
+            assert_eq!(budget.peak_bytes(), 0);
+        }
+    }
+
+    let valid_jpg = encode_jpeg_rgb(16, 16);
+    let valid_jpg_est = estimate_image_decode_total_bytes(
+        ImageDecodeFormat::Jpeg { progressive: false },
+        16,
+        16,
+        valid_jpg.len(),
+    )
+    .expect("valid baseline jpeg estimate");
+    let tight_jpg_budget = RequestMemoryBudget::new(valid_jpg_est - 1);
+    assert!(matches!(
+        verify_image_bytes_with_budget(&valid_jpg, None, &limits, &tight_jpg_budget),
+        Err(DesignError::LimitExceeded {
+            limit: "MAX_PEAK_REQUEST_BYTES",
+            ..
+        })
+    ));
+    let exact_jpg_budget = RequestMemoryBudget::new(valid_jpg_est);
+    verify_image_bytes_with_budget(&valid_jpg, None, &limits, &exact_jpg_budget)
+        .expect("valid baseline JPEG should succeed at exact estimate");
+    assert_eq!(exact_jpg_budget.current_bytes(), 0);
+    assert_eq!(exact_jpg_budget.peak_bytes(), valid_jpg_est);
+
+    let alpha_webp = encode_webp_rgba(16, 16);
+    let alpha_webp_est = estimate_image_decode_total_bytes(
+        ImageDecodeFormat::WebP { has_alpha: true },
+        16,
+        16,
+        alpha_webp.len(),
+    )
+    .expect("valid alpha webp estimate");
+    let tight_webp_budget = RequestMemoryBudget::new(alpha_webp_est - 1);
+    assert!(matches!(
+        verify_image_bytes_with_budget(&alpha_webp, None, &limits, &tight_webp_budget),
+        Err(DesignError::LimitExceeded {
+            limit: "MAX_PEAK_REQUEST_BYTES",
+            ..
+        })
+    ));
+    let exact_webp_budget = RequestMemoryBudget::new(alpha_webp_est);
+    verify_image_bytes_with_budget(&alpha_webp, None, &limits, &exact_webp_budget)
+        .expect("valid alpha WebP should succeed at exact estimate");
+    assert_eq!(exact_webp_budget.current_bytes(), 0);
+    assert_eq!(exact_webp_budget.peak_bytes(), alpha_webp_est);
+}
+
+#[test]
+fn put_asset_routes_through_budget_and_duplicate_write_does_not_clone() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fs = JailedFs::new(dir.path()).expect("jailed fs");
+    let limits = strict_asset_limits();
+
+    let img1 = encode_png_rgba(8, 8);
+    let img2 = encode_png_rgba(9, 8);
+    let img3 = encode_png_rgba(10, 8);
+
+    let mut store = WorkspaceAssetStore::new();
+    store.put_asset(&fs, &img1, &limits).expect("put img1");
+    store.put_asset(&fs, &img2, &limits).expect("put img2");
+    let retained = img1.len() + img2.len();
+    assert_eq!(
+        store.as_asset_store().budget_guard.reserved_bytes(),
+        retained
+    );
+
+    let tight_total_limits = DesignLimits {
+        max_project_total_bytes: retained + img3.len() - 1,
+        ..limits
+    };
+    let total_err = store
+        .put_asset(&fs, &img3, &tight_total_limits)
+        .expect_err("put_asset over max_project_total_bytes must fail closed");
+    assert!(matches!(
+        total_err,
+        DesignError::LimitExceeded {
+            limit: "max_project_total_bytes",
+            ..
+        }
+    ));
+    assert_eq!(
+        store.as_asset_store().budget_guard.reserved_bytes(),
+        retained
+    );
+    assert_eq!(store.as_asset_store().blobs.len(), 2);
+
+    let tight_peak_limits = DesignLimits {
+        max_peak_request_bytes: retained + img3.len() - 1,
+        ..limits
+    };
+    let peak_err = store
+        .put_asset(&fs, &img3, &tight_peak_limits)
+        .expect_err("put_asset over max_peak_request_bytes must fail closed");
+    assert!(matches!(
+        peak_err,
+        DesignError::LimitExceeded {
+            limit: "MAX_PEAK_REQUEST_BYTES",
+            ..
+        }
+    ));
+    assert_eq!(
+        store.as_asset_store().budget_guard.reserved_bytes(),
+        retained
+    );
+    assert_eq!(store.as_asset_store().blobs.len(), 2);
+
+    let img = encode_png_rgba(16, 16);
+    let decode_total = estimate_image_decode_total_bytes(ImageDecodeFormat::Png, 16, 16, img.len())
+        .expect("png decode total");
+    let budget = RequestMemoryBudget::new(img.len() + decode_total);
+    let mut dup_store = WorkspaceAssetStore::new();
+    let snap = dup_store
+        .put_asset_with_budget(&fs, &img, &limits, &budget)
+        .expect("initial put");
+    let orig_ptr = dup_store
+        .get_asset(&snap.sha256)
+        .expect("stored asset")
+        .as_ptr();
+    assert_eq!(budget.current_bytes(), img.len());
+    assert_eq!(
+        dup_store.as_asset_store().budget_guard.reserved_bytes(),
+        img.len()
+    );
+
+    let dup_snap = dup_store
+        .put_asset_with_budget(&fs, &img, &limits, &budget)
+        .expect("duplicate put should reuse existing blob");
+    assert_eq!(dup_snap.sha256, snap.sha256);
+    assert_eq!(budget.current_bytes(), img.len());
+    assert_eq!(
+        dup_store.as_asset_store().budget_guard.reserved_bytes(),
+        img.len()
+    );
+    assert_eq!(
+        dup_store
+            .get_asset(&snap.sha256)
+            .expect("stored asset")
+            .as_ptr(),
+        orig_ptr
+    );
+
+    let inner = dup_store.into_inner();
+    assert_eq!(budget.current_bytes(), img.len());
+    assert_eq!(inner.budget_guard.reserved_bytes(), img.len());
+    drop(inner);
+    assert_eq!(budget.current_bytes(), 0);
+}
+
+#[test]
+fn strict_inventory_reports_malformed_and_stray_asset_entries_without_reading_bytes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fs = JailedFs::new(dir.path()).expect("jailed fs");
+    let limits = strict_asset_limits();
+
+    let mut writer = WorkspaceAssetStore::new();
+    let ref_snap = writer
+        .put_asset(&fs, &encode_png_rgba(2, 2), &limits)
+        .expect("put referenced png");
+    let orphan_snap = writer
+        .put_asset(&fs, &encode_png_rgba(3, 2), &limits)
+        .expect("put orphan png");
+    let expected_orphan = format!("assets/{}.png", orphan_snap.sha256);
+
+    let uppercase_entry = format!("assets/{}.png", "A".repeat(64));
+    fs.write_atomic("assets/logo.png", b"renamed")
+        .expect("write renamed image");
+    fs.write_atomic("assets/notes.txt", b"stray text")
+        .expect("write stray file");
+    fs.write_atomic(&uppercase_entry, b"uppercase")
+        .expect("write uppercase hash");
+    fs.write_atomic("assets/sub/nested.png", b"nested")
+        .expect("write nested file");
+
+    let mut img_node = node("img.hero", "HeroImage", NodeKind::Image);
+    img_node.image_asset = Some(format!("assets/{}.png", ref_snap.sha256));
+    let doc = simple_doc(vec![img_node], vec!["img.hero"]);
+
+    let counting_fs = CountingFs::new(&fs);
+    let expected_malformed = vec![
+        uppercase_entry.clone(),
+        "assets/logo.png".to_owned(),
+        "assets/notes.txt".to_owned(),
+        "assets/sub".to_owned(),
+    ];
+
+    let inventory = inspect_asset_inventory(&counting_fs, &doc).expect("inspect inventory");
+    assert_eq!(counting_fs.read_calls(), 0);
+    assert_eq!(inventory.orphans, vec![expected_orphan.clone()]);
+    let malformed_paths: Vec<String> = inventory
+        .malformed_entries
+        .iter()
+        .map(|entry| entry.rel_path.clone())
+        .collect();
+    assert_eq!(malformed_paths, expected_malformed);
+
+    let mut all_expected = expected_malformed.clone();
+    all_expected.push(expected_orphan.clone());
+    all_expected.sort();
+    let orphans = find_orphan_assets(&counting_fs, &doc).expect("find orphans");
+    assert_eq!(counting_fs.read_calls(), 0);
+    assert_eq!(orphans, all_expected);
+
+    let budget = RequestMemoryBudget::new(512 * 1024);
+    let issues = validate_project_assets_with_budget(&counting_fs, &doc, true, &limits, &budget)
+        .expect("validate project assets");
+    assert_eq!(counting_fs.read_calls(), 1);
+    assert_eq!(issues.len(), 5);
+    for path in &expected_malformed {
+        assert!(issues.iter().any(|issue| {
+            issue.rule == "malformed-asset-filename"
+                && issue.severity == LintSeverity::Error
+                && issue.file.as_deref() == Some(path.as_str())
+        }));
+    }
+    assert!(issues.iter().any(|issue| {
+        issue.rule == "orphan-asset"
+            && issue.severity == LintSeverity::Warning
+            && issue.file.as_deref() == Some(expected_orphan.as_str())
+    }));
+}
+
+#[test]
+fn load_single_asset_reserves_read_to_end_capacity_and_compacts_buffer() {
+    assert_eq!(read_to_end_peak_capacity(1024), Some(2048));
+
+    let limits = strict_asset_limits();
+    let raw_dir = tempfile::tempdir().expect("raw tempdir");
+    let raw_fs = JailedFs::new(raw_dir.path()).expect("raw jailed fs");
+    let raw_path = format!("assets/{}.png", "d".repeat(64));
+    raw_fs
+        .write_atomic(&raw_path, &vec![0_u8; 1024])
+        .expect("write 1024-byte file");
+
+    let counting_fs = CountingFs::new(&raw_fs);
+    let small_budget = RequestMemoryBudget::new(1024);
+    let err = WorkspaceAssetStore::load_from_fs_with_budget(&counting_fs, &limits, &small_budget)
+        .expect_err("read_to_end peak capacity must fail closed before reading bytes");
+    assert!(matches!(
+        err,
+        DesignError::LimitExceeded {
+            limit: "MAX_PEAK_REQUEST_BYTES",
+            actual: 2048,
+            max: 1024,
+        }
+    ));
+    assert_eq!(counting_fs.read_calls(), 0);
+    assert_eq!(small_budget.current_bytes(), 0);
+
+    let png_dir = tempfile::tempdir().expect("png tempdir");
+    let png_fs = JailedFs::new(png_dir.path()).expect("png jailed fs");
+    let png = encode_png_rgba(16, 16);
+    let mut writer = WorkspaceAssetStore::new();
+    let snap = writer.put_asset(&png_fs, &png, &limits).expect("put png");
+
+    let budget = RequestMemoryBudget::default();
+    let loaded = WorkspaceAssetStore::load_from_fs_with_budget(&png_fs, &limits, &budget)
+        .expect("load valid png");
+    let blob = loaded
+        .as_asset_store()
+        .blobs
+        .get(&snap.sha256)
+        .expect("loaded blob");
+    assert_eq!(blob.capacity(), blob.len());
+    assert_eq!(budget.current_bytes(), blob.capacity());
+    assert_eq!(
+        loaded.as_asset_store().budget_guard.reserved_bytes(),
+        blob.capacity()
+    );
+    drop(loaded);
+    assert_eq!(budget.current_bytes(), 0);
+}
+
+#[test]
+fn strict_project_validation_enforces_module_filenames_and_preserves_lossless_import() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fs = JailedFs::new(dir.path()).expect("jailed fs");
+    let limits = strict_asset_limits();
+    let budget = RequestMemoryBudget::default();
+
+    let mut writer = WorkspaceAssetStore::new();
+    let snap = writer
+        .put_asset(&fs, &encode_png_rgba(4, 4), &limits)
+        .expect("put referenced png");
+
+    let mut img_node = node("img.hero", "HeroImage", NodeKind::Image);
+    img_node.source_id = Some(SourceId::new("img.hero").expect("valid source id"));
+    img_node.image_asset = Some(format!("assets/{}.png", snap.sha256));
+    let doc = simple_doc(vec![img_node], vec!["img.hero"]);
+
+    let bad_modules = &[("components/PrimaryButton.akdesign", ModuleKind::Component)];
+    let strict_fn_issues = validate_module_filenames(bad_modules, ValidationMode::StrictAuthoring);
+    assert_eq!(strict_fn_issues.len(), 1);
+    assert_eq!(strict_fn_issues[0].rule, "module-filename");
+    assert_eq!(strict_fn_issues[0].severity, LintSeverity::Error);
+    assert_eq!(
+        strict_fn_issues[0].file.as_deref(),
+        Some("components/PrimaryButton.akdesign")
+    );
+
+    let strict_res = validate_project_strict(
+        &fs,
+        &doc,
+        bad_modules,
+        ValidationMode::StrictAuthoring,
+        false,
+        &limits,
+        &budget,
+    )
+    .expect("strict project validation");
+    assert!(strict_res.has_errors());
+    assert_eq!(strict_res.error_count(), 1);
+    assert!(
+        strict_res.issues.iter().any(|issue| {
+            issue.rule == "module-filename" && issue.severity == LintSeverity::Error
+        })
+    );
+
+    let strict_err = check_project_strict(
+        &fs,
+        &doc,
+        bad_modules,
+        ValidationMode::StrictAuthoring,
+        false,
+        &limits,
+        &budget,
+    )
+    .expect_err("strict project check must reject non-kebab module filename");
+    assert!(matches!(strict_err, DesignError::Validation(_)));
+
+    assert!(validate_module_filenames(bad_modules, ValidationMode::LosslessImport).is_empty());
+    let lossless_res = validate_project_strict(
+        &fs,
+        &doc,
+        bad_modules,
+        ValidationMode::LosslessImport,
+        false,
+        &limits,
+        &budget,
+    )
+    .expect("lossless project validation");
+    assert!(!lossless_res.has_errors());
+    assert!(
+        check_project_strict(
+            &fs,
+            &doc,
+            bad_modules,
+            ValidationMode::LosslessImport,
+            false,
+            &limits,
+            &budget,
+        )
+        .is_ok()
+    );
+
+    let good_modules = &[("components/primary-button.akdesign", ModuleKind::Component)];
+    assert!(
+        check_project_strict(
+            &fs,
+            &doc,
+            good_modules,
+            ValidationMode::StrictAuthoring,
+            false,
+            &limits,
+            &budget,
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn validation_rejects_node_record_id_mismatch_against_map_key() {
+    let limits = DesignLimits::default();
+
+    let mut mismatched = node("card.other", "HeroCard", NodeKind::Frame);
+    mismatched.source_id = Some(SourceId::new("card.root").expect("valid source id"));
+    let mut doc = simple_doc(vec![], vec!["card.root"]);
+    doc.nodes.insert(NodeId::new("card.root"), mismatched);
+
+    assert!(matches!(
+        validate_document(&doc, ValidationMode::StrictAuthoring, &limits),
+        Err(DesignError::Validation(_))
+    ));
+    assert!(matches!(
+        validate_document(&doc, ValidationMode::LosslessImport, &limits),
+        Err(DesignError::Validation(_))
+    ));
+    assert!(matches!(
+        check_document(&doc, ValidationMode::StrictAuthoring, &limits),
+        Err(DesignError::Validation(_))
+    ));
+    assert!(matches!(
+        check_document(&doc, ValidationMode::LosslessImport, &limits),
+        Err(DesignError::Validation(_))
+    ));
+
+    let mut source_mismatch = node("card.root", "HeroCard", NodeKind::Frame);
+    source_mismatch.source_id = Some(SourceId::new("card.other").expect("valid source id"));
+    let source_mismatch_doc = simple_doc(vec![source_mismatch], vec!["card.root"]);
+    let strict_issues = validate_document(
+        &source_mismatch_doc,
+        ValidationMode::StrictAuthoring,
+        &limits,
+    )
+    .expect("strict validation should report source-id-mismatch");
+    assert!(strict_issues.iter().any(|issue| {
+        issue.rule == "source-id-mismatch"
+            && issue.severity == LintSeverity::Error
+            && issue.node_id.as_deref() == Some("card.root")
+    }));
+
+    let mut matching = node("card.root", "HeroCard", NodeKind::Frame);
+    matching.source_id = Some(SourceId::new("card.root").expect("valid source id"));
+    let matching_doc = simple_doc(vec![matching], vec!["card.root"]);
+    assert!(check_document(&matching_doc, ValidationMode::StrictAuthoring, &limits).is_ok());
+}
+
+#[test]
+fn caller_image_edge_above_hard_cap_still_enforces_8192_ceiling() {
+    let png_8193 = crafted_png_header(8_193, 1);
+    let high_edge_limits = DesignLimits {
+        max_image_edge: 16_384,
+        ..strict_asset_limits()
+    };
+    let ceiling_err = verify_image_bytes(&png_8193, None, &high_edge_limits)
+        .expect_err("caller max_image_edge above 8192 must still enforce hard cap");
+    assert!(matches!(
+        ceiling_err,
+        DesignError::LimitExceeded {
+            limit: "max_image_edge",
+            actual: 8_193,
+            max: 8_192,
+        }
+    ));
+
+    let png_65 = crafted_png_header(65, 1);
+    let low_edge_limits = DesignLimits {
+        max_image_edge: 64,
+        ..strict_asset_limits()
+    };
+    let low_err = verify_image_bytes(&png_65, None, &low_edge_limits)
+        .expect_err("caller max_image_edge below 8192 must still be enforced");
+    assert!(matches!(
+        low_err,
+        DesignError::LimitExceeded {
+            limit: "max_image_edge",
+            actual: 65,
+            max: 64,
+        }
+    ));
 }

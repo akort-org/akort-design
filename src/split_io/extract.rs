@@ -7,10 +7,11 @@ use crate::ir::{
     NodeRecord, OverrideValue, Paint, PaintKind, ParsedModule, PlannedFileWrite, SourceId,
     SplitProject, Transform2D, UseDecl,
 };
+use crate::linker::graph::{classify_module_path, validate_folder_dag_edge};
 use crate::split_io::split_import::disambiguate_alias;
 use crate::split_io::{
     check_source_size, disambiguate_source_id, is_kebab_case, is_pascal_case,
-    node_uses_tokens_or_styles, require_existing_precondition,
+    require_existing_precondition,
 };
 use crate::traits::DesignFormatter;
 
@@ -76,6 +77,13 @@ pub fn extract_component(
     }
 
     let owner_precondition = require_existing_precondition(&owner_rel_path, existing_digests)?;
+    validate_owner_can_import_component(
+        node_id,
+        &owner_rel_path,
+        owner_module.kind,
+        target_kebab_path,
+    )?;
+    validate_use_aliases(&owner_rel_path, &owner_module.uses)?;
 
     let subtree_ids = collect_owner_subtree(owner_module, node_id)?;
     let descendant_ids: BTreeSet<NodeId> = subtree_ids.iter().skip(1).cloned().collect();
@@ -219,7 +227,14 @@ pub fn extract_component(
         }
     }
 
-    let extracted_uses = collect_referenced_uses(project, owner_module, &extracted_nodes);
+    let extracted_uses = collect_and_validate_extracted_uses(
+        project,
+        node_id,
+        &owner_rel_path,
+        owner_module,
+        &extracted_nodes,
+        target_kebab_path,
+    )?;
 
     let new_component_module = ParsedModule {
         kind: ModuleKind::Component,
@@ -263,9 +278,12 @@ pub fn extract_component(
         alias: alias.clone(),
         span: None,
     });
-    updated_owner
-        .uses
-        .sort_by(|a, b| a.module_path.cmp(&b.module_path));
+    updated_owner.uses.sort_by(|a, b| {
+        a.module_path
+            .cmp(&b.module_path)
+            .then_with(|| a.alias.cmp(&b.alias))
+    });
+    validate_use_aliases(&owner_rel_path, &updated_owner.uses)?;
 
     let instance_node = NodeRecord {
         id: root_node.id.clone(),
@@ -443,53 +461,14 @@ fn validate_no_unresolved_local_dependencies(
         }
         local_styles.contains(clean)
     };
-    let paint_has_local_token = |paint: &Paint| -> bool {
-        match &paint.kind {
-            PaintKind::Solid {
-                token_ref: Some(tok),
-                ..
-            } => is_local_token(tok),
-            PaintKind::GradientLinear { stops, .. }
-            | PaintKind::GradientRadial { stops, .. }
-            | PaintKind::GradientAngular { stops, .. }
-            | PaintKind::GradientDiamond { stops, .. } => stops
-                .iter()
-                .any(|s| s.token_ref.as_deref().is_some_and(&is_local_token)),
-            PaintKind::Solid {
-                token_ref: None, ..
-            }
-            | PaintKind::Image { .. }
-            | PaintKind::Pattern { .. }
-            | PaintKind::Video { .. }
-            | PaintKind::Custom { .. } => false,
-        }
-    };
-
     for node in extracted_nodes.values() {
-        let uses_local_tok = node
-            .variable_bindings
-            .fields
-            .values()
-            .any(|v| is_local_token(v))
-            || node.fills.iter().any(&paint_has_local_token)
-            || node.strokes.iter().any(|s| paint_has_local_token(&s.paint))
-            || node.text.as_ref().is_some_and(|t| {
-                t.default_style
-                    .color_token
-                    .as_deref()
-                    .is_some_and(&is_local_token)
-                    || t.runs
-                        .iter()
-                        .any(|r| r.style.color_token.as_deref().is_some_and(&is_local_token))
-            })
-            || node.instance_overrides.iter().any(|ov| match &ov.value {
-                OverrideValue::Fills(paints) => paints.iter().any(&paint_has_local_token),
-                OverrideValue::Text(_)
-                | OverrideValue::Icon(_)
-                | OverrideValue::ImageAsset(_)
-                | OverrideValue::Visible(_)
-                | OverrideValue::Property(_) => false,
-            })
+        let mut uses_local_tok = false;
+        visit_node_token_refs(node, &mut |raw| {
+            if is_local_token(raw) {
+                uses_local_tok = true;
+            }
+        });
+        uses_local_tok = uses_local_tok
             || node
                 .pinned_modes
                 .keys()
@@ -794,12 +773,140 @@ fn collect_project_ids(project: &SplitProject) -> BTreeSet<String> {
     ids
 }
 
-fn collect_referenced_uses(
+fn visit_paint_token_refs(paint: &Paint, f: &mut impl FnMut(&str)) {
+    match &paint.kind {
+        PaintKind::Solid {
+            token_ref: Some(tok),
+            ..
+        } => f(tok),
+        PaintKind::GradientLinear { stops, .. }
+        | PaintKind::GradientRadial { stops, .. }
+        | PaintKind::GradientAngular { stops, .. }
+        | PaintKind::GradientDiamond { stops, .. } => {
+            for stop in stops {
+                if let Some(tok) = &stop.token_ref {
+                    f(tok);
+                }
+            }
+        }
+        PaintKind::Solid {
+            token_ref: None, ..
+        }
+        | PaintKind::Image { .. }
+        | PaintKind::Pattern { .. }
+        | PaintKind::Video { .. }
+        | PaintKind::Custom { .. } => {}
+    }
+}
+
+fn visit_node_token_refs(node: &NodeRecord, f: &mut impl FnMut(&str)) {
+    for val in node.variable_bindings.fields.values() {
+        f(val);
+    }
+    for paint in &node.fills {
+        visit_paint_token_refs(paint, f);
+    }
+    for stroke in &node.strokes {
+        visit_paint_token_refs(&stroke.paint, f);
+    }
+    if let Some(text) = &node.text {
+        if let Some(tok) = &text.default_style.color_token {
+            f(tok);
+        }
+        for run in &text.runs {
+            if let Some(tok) = &run.style.color_token {
+                f(tok);
+            }
+        }
+    }
+    for ov in &node.instance_overrides {
+        if let OverrideValue::Fills(paints) = &ov.value {
+            for paint in paints {
+                visit_paint_token_refs(paint, f);
+            }
+        }
+    }
+}
+
+fn classify_validated_module_path(node_id: &NodeId, rel_path: &str) -> DesignResult<ModuleKind> {
+    if !rel_path.ends_with(".akdesign") {
+        return Err(DesignError::Validation(format!(
+            "cannot extract `{node_id}`: module path `{rel_path}` must end with `.akdesign`"
+        )));
+    }
+    classify_module_path(rel_path, false).map_err(|err| {
+        DesignError::Validation(format!(
+            "cannot extract `{node_id}`: invalid module path `{rel_path}`: {err}"
+        ))
+    })
+}
+
+fn validate_extraction_dag_edge(
+    node_id: &NodeId,
+    from_kind: ModuleKind,
+    to_kind: ModuleKind,
+    from_path: &str,
+    to_path: &str,
+) -> DesignResult<()> {
+    validate_folder_dag_edge(from_kind, to_kind, from_path, to_path)
+        .map_err(|err| DesignError::Validation(format!("cannot extract `{node_id}`: {err}")))
+}
+
+fn validate_owner_can_import_component(
+    node_id: &NodeId,
+    owner_rel_path: &str,
+    owner_kind: ModuleKind,
+    target_kebab_path: &str,
+) -> DesignResult<()> {
+    let path_kind = classify_validated_module_path(node_id, owner_rel_path)?;
+    validate_extraction_dag_edge(
+        node_id,
+        path_kind,
+        ModuleKind::Component,
+        owner_rel_path,
+        target_kebab_path,
+    )?;
+    if owner_kind != path_kind {
+        validate_extraction_dag_edge(
+            node_id,
+            owner_kind,
+            ModuleKind::Component,
+            owner_rel_path,
+            target_kebab_path,
+        )?;
+    }
+    Ok(())
+}
+
+fn validate_use_aliases(module_path: &str, uses: &[UseDecl]) -> DesignResult<()> {
+    let mut seen_aliases: BTreeSet<&str> = BTreeSet::new();
+    for decl in uses {
+        if decl.alias.trim().is_empty() {
+            return Err(DesignError::Validation(format!(
+                "module `{module_path}` has a `use` declaration with an empty alias"
+            )));
+        }
+        if !seen_aliases.insert(decl.alias.as_str()) {
+            return Err(DesignError::Validation(format!(
+                "module `{module_path}` declares duplicate import alias `{}`",
+                decl.alias
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn collect_and_validate_extracted_uses(
     project: &SplitProject,
+    node_id: &NodeId,
+    owner_rel_path: &str,
     owner_module: &ParsedModule,
     extracted_nodes: &BTreeMap<NodeId, NodeRecord>,
-) -> Vec<UseDecl> {
-    let needs_tokens = extracted_nodes.values().any(node_uses_tokens_or_styles);
+    target_kebab_path: &str,
+) -> DesignResult<Vec<UseDecl>> {
+    let owner_aliases: BTreeSet<&str> =
+        owner_module.uses.iter().map(|u| u.alias.as_str()).collect();
+    let mut needs_unqualified_tokens = false;
     let mut referenced_aliases: BTreeSet<&str> = BTreeSet::new();
     let mut referenced_comp_ids: BTreeSet<&NodeId> = BTreeSet::new();
 
@@ -812,16 +919,48 @@ fn collect_referenced_uses(
                 .as_str()
                 .split_once("::")
                 .or_else(|| comp_id.as_str().split_once('.'));
-            if let Some((alias, _)) = qualified {
-                referenced_aliases.insert(alias);
+            if let Some((alias, _)) = qualified
+                && let Some(&owner_alias) = owner_aliases.get(alias)
+            {
+                referenced_aliases.insert(owner_alias);
             }
+        }
+        visit_node_token_refs(node, &mut |raw| {
+            let clean = raw.strip_prefix('$').unwrap_or(raw);
+            if clean.is_empty() {
+                return;
+            }
+            if let Some((prefix, _)) = clean.split_once('.')
+                && let Some(&owner_alias) = owner_aliases.get(prefix)
+            {
+                referenced_aliases.insert(owner_alias);
+            } else {
+                needs_unqualified_tokens = true;
+            }
+        });
+        for style_ref in node.style_refs.values() {
+            let clean = style_ref.strip_prefix('@').unwrap_or(style_ref.as_str());
+            if clean.is_empty() {
+                continue;
+            }
+            if let Some((prefix, _)) = clean.split_once('.')
+                && let Some(&owner_alias) = owner_aliases.get(prefix)
+            {
+                referenced_aliases.insert(owner_alias);
+            } else {
+                needs_unqualified_tokens = true;
+            }
+        }
+        if !node.pinned_modes.is_empty() {
+            needs_unqualified_tokens = true;
         }
     }
 
     let mut out = Vec::new();
-    let mut seen_paths = BTreeSet::new();
+    let mut selected_aliases = BTreeSet::new();
+    let mut selected_paths = BTreeSet::new();
+
     for decl in &owner_module.uses {
-        let is_token_use = decl.module_path.starts_with("tokens/") || decl.alias == "tokens";
         let alias_used = referenced_aliases.contains(decl.alias.as_str());
         let direct_target_used = project
             .modules
@@ -834,12 +973,126 @@ fn collect_referenced_uses(
                         })
                 })
             });
-        if ((is_token_use && needs_tokens) || alias_used || direct_target_used)
-            && seen_paths.insert(decl.module_path.clone())
-        {
+        if (alias_used || direct_target_used) && selected_aliases.insert(decl.alias.as_str()) {
+            selected_paths.insert(decl.module_path.as_str());
             out.push(decl.clone());
         }
     }
-    out.sort_by(|a, b| a.module_path.cmp(&b.module_path));
-    out
+
+    if needs_unqualified_tokens {
+        for decl in &owner_module.uses {
+            let is_token_use = decl.module_path.starts_with("tokens/") || decl.alias == "tokens";
+            if is_token_use
+                && !selected_paths.contains(decl.module_path.as_str())
+                && selected_aliases.insert(decl.alias.as_str())
+            {
+                selected_paths.insert(decl.module_path.as_str());
+                out.push(decl.clone());
+            }
+        }
+    }
+
+    out.sort_by(|a, b| {
+        a.module_path
+            .cmp(&b.module_path)
+            .then_with(|| a.alias.cmp(&b.alias))
+    });
+
+    for decl in &out {
+        let path_kind = classify_validated_module_path(node_id, &decl.module_path)?;
+        validate_extraction_dag_edge(
+            node_id,
+            ModuleKind::Component,
+            path_kind,
+            target_kebab_path,
+            &decl.module_path,
+        )?;
+        if let Some(target_mod) = project.modules.get(&decl.module_path)
+            && target_mod.kind != ModuleKind::SingleFile
+            && target_mod.kind != path_kind
+        {
+            validate_extraction_dag_edge(
+                node_id,
+                ModuleKind::Component,
+                target_mod.kind,
+                target_kebab_path,
+                &decl.module_path,
+            )?;
+        }
+    }
+
+    validate_use_aliases(target_kebab_path, &out)?;
+    validate_no_import_cycle(project, node_id, owner_rel_path, target_kebab_path, &out)?;
+
+    Ok(out)
+}
+
+fn validate_no_import_cycle<'a>(
+    project: &'a SplitProject,
+    node_id: &NodeId,
+    owner_rel_path: &'a str,
+    target_kebab_path: &'a str,
+    extracted_uses: &'a [UseDecl],
+) -> DesignResult<()> {
+    let mut visited: BTreeSet<&'a str> = BTreeSet::new();
+    let mut stack: Vec<&'a str> = vec![owner_rel_path, target_kebab_path];
+    for decl in extracted_uses {
+        let dep = decl.module_path.as_str();
+        if dep == owner_rel_path || dep == target_kebab_path {
+            stack.push(dep);
+            return Err(DesignError::Validation(format!(
+                "cannot extract `{node_id}`: extracting to `{target_kebab_path}` would introduce a module import cycle: {}",
+                stack.join(" -> ")
+            )));
+        }
+        if dfs_finds_cycle_target(
+            project,
+            dep,
+            owner_rel_path,
+            target_kebab_path,
+            &mut visited,
+            &mut stack,
+        ) {
+            return Err(DesignError::Validation(format!(
+                "cannot extract `{node_id}`: extracting to `{target_kebab_path}` would introduce a module import cycle: {}",
+                stack.join(" -> ")
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn dfs_finds_cycle_target<'a>(
+    project: &'a SplitProject,
+    current: &'a str,
+    owner_rel_path: &'a str,
+    target_kebab_path: &'a str,
+    visited: &mut BTreeSet<&'a str>,
+    stack: &mut Vec<&'a str>,
+) -> bool {
+    if !visited.insert(current) {
+        return false;
+    }
+    stack.push(current);
+    if let Some(module) = project.modules.get(current) {
+        for decl in &module.uses {
+            let next = decl.module_path.as_str();
+            if next == owner_rel_path || next == target_kebab_path {
+                stack.push(next);
+                return true;
+            }
+            if dfs_finds_cycle_target(
+                project,
+                next,
+                owner_rel_path,
+                target_kebab_path,
+                visited,
+                stack,
+            ) {
+                return true;
+            }
+        }
+    }
+    stack.pop();
+    false
 }

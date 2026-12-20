@@ -109,7 +109,7 @@ pub fn build_cache_key_for_project(
     overlay: Option<&ThemeOverlay>,
     theme_sha256: Option<&str>,
     viewport: Option<&ViewportSpec>,
-) -> String {
+) -> DesignResult<String> {
     let mut linked_files: BTreeMap<String, String> = BTreeMap::new();
     if let (Some(path), Some(sha)) = (
         &linked.graph.manifest.manifest_path,
@@ -126,9 +126,34 @@ pub fn build_cache_key_for_project(
         .map(|o| o.token_overrides.clone())
         .unwrap_or_default();
     let theme_file = match (overlay.and_then(|o| o.theme_file.as_ref()), theme_sha256) {
-        (Some(path), Some(sha)) => Some((path.clone(), sha.to_owned())),
-        (Some(path), None) => Some((path.clone(), String::new())),
-        (None, Some(sha)) => Some((String::new(), sha.to_owned())),
+        (Some(path), Some(sha)) => {
+            if path.trim().is_empty() {
+                return Err(DesignError::Validation(
+                    "theme_file must not be empty or whitespace".to_owned(),
+                ));
+            }
+            if sha.trim().is_empty() {
+                return Err(DesignError::Validation(format!(
+                    "theme_sha256 must not be empty or whitespace for theme_file `{path}`"
+                )));
+            }
+            Some((path.clone(), sha.to_owned()))
+        }
+        (Some(path), None) => {
+            if path.trim().is_empty() {
+                return Err(DesignError::Validation(
+                    "theme_file must not be empty or whitespace".to_owned(),
+                ));
+            }
+            return Err(DesignError::Validation(format!(
+                "missing theme_sha256 for theme_file `{path}`"
+            )));
+        }
+        (None, Some(_)) => {
+            return Err(DesignError::Validation(
+                "theme_sha256 provided without an active overlay.theme_file".to_owned(),
+            ));
+        }
         (None, None) => None,
     };
 
@@ -144,7 +169,7 @@ pub fn build_cache_key_for_project(
         preservation_sidecars: linked.graph.sidecar_digests.clone(),
         referenced_assets: linked.graph.asset_digests.clone(),
     };
-    compute_build_cache_key(&input)
+    Ok(compute_build_cache_key(&input))
 }
 
 pub fn link_project(graph: ProjectGraph) -> DesignResult<LinkedProject> {

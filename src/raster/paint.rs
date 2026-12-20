@@ -1,18 +1,18 @@
-use std::collections::BTreeMap;
+use std::collections::VecDeque;
 use std::f32::consts::TAU;
 
 use tiny_skia::{
     BlendMode as SkiaBlendMode, Color, ColorU8, FillRule, FilterQuality,
     GradientStop as SkiaGradientStop, LineCap, LineJoin, LinearGradient, Mask, Paint as SkiaPaint,
-    Path, PathBuilder, Pixmap, PixmapPaint, Point, PremultipliedColorU8, RadialGradient, Rect,
-    Shader, SpreadMode, Stroke as SkiaStroke, StrokeDash, Transform,
+    Path, PathBuilder, PathSegment, Pixmap, PixmapPaint, Point, PremultipliedColorU8,
+    RadialGradient, Rect, Shader, SpreadMode, Stroke as SkiaStroke, StrokeDash, Transform,
 };
 
 use crate::error::DesignResult;
 use crate::ir::{
-    BlendMode, CapabilityDiagnostic, ColorRgba, GradientStop, ImageFilters, ImageScaleMode,
-    NodeKind, NodeRecord, Paint, PaintKind, Stroke, StrokeAlign, StrokeCap, StrokeJoin,
-    StrokeWeights, Transform2D,
+    BlendMode, CapabilityDiagnostic, ColorRgba, CornerRadii, GradientStop, ImageFilters,
+    ImageScaleMode, NodeKind, NodeRecord, Paint, PaintKind, Stroke, StrokeAlign, StrokeCap,
+    StrokeJoin, StrokeWeights, Transform2D,
 };
 use crate::raster::{
     MemoryReservation, RequestMemoryBudget, alloc_budgeted_mask, alloc_budgeted_pixmap,
@@ -374,6 +374,67 @@ pub fn gaussian_blur_alpha(
     Ok(())
 }
 
+fn sliding_extrema_1d(
+    len: usize,
+    radius: usize,
+    dilate: bool,
+    deque: &mut VecDeque<(usize, u8)>,
+    mut get: impl FnMut(usize) -> u8,
+    mut set: impl FnMut(usize, u8),
+) {
+    if len == 0 {
+        return;
+    }
+    if radius >= len - 1 {
+        let mut best = if dilate { 0_u8 } else { 255_u8 };
+        for i in 0..len {
+            let v = get(i);
+            best = if dilate { best.max(v) } else { best.min(v) };
+        }
+        for i in 0..len {
+            set(i, best);
+        }
+        return;
+    }
+    deque.clear();
+    for j in 0..radius {
+        let v = get(j);
+        while let Some(&(_, back)) = deque.back() {
+            if (dilate && back <= v) || (!dilate && back >= v) {
+                deque.pop_back();
+            } else {
+                break;
+            }
+        }
+        deque.push_back((j, v));
+    }
+    for i in 0..len {
+        let right = i + radius;
+        if right < len {
+            let v = get(right);
+            while let Some(&(_, back)) = deque.back() {
+                if (dilate && back <= v) || (!dilate && back >= v) {
+                    deque.pop_back();
+                } else {
+                    break;
+                }
+            }
+            deque.push_back((right, v));
+        }
+        let left = i.saturating_sub(radius);
+        while let Some(&(front_idx, _)) = deque.front() {
+            if front_idx < left {
+                deque.pop_front();
+            } else {
+                break;
+            }
+        }
+        if let Some(&(_, v)) = deque.front() {
+            set(i, v);
+        }
+    }
+}
+
 pub fn dilate_or_erode_alpha(
     alpha: &mut [u8],
     width: u32,
@@ -384,40 +445,49 @@ pub fn dilate_or_erode_alpha(
     if spread_px == 0 {
         return Ok(());
     }
-    let radius = spread_px.unsigned_abs().min(128) as isize;
-    let dilate = spread_px > 0;
     let w = width as usize;
     let h = height as usize;
+    if w == 0 || h == 0 {
+        return Ok(());
+    }
     let len = w.saturating_mul(h);
     if alpha.len() < len {
         return Ok(());
     }
+    let radius = spread_px.unsigned_abs() as usize;
+    let dilate = spread_px > 0;
     let _res = budget.try_reserve(len)?;
     let mut tmp = vec![0_u8; len];
+    let need_deque = radius < w - 1 || radius < h - 1;
+    let mut deque = if need_deque {
+        let cap = radius.saturating_mul(2).saturating_add(1).min(w.max(h));
+        VecDeque::with_capacity(cap)
+    } else {
+        VecDeque::new()
+    };
 
     for y in 0..h {
         let row = y * w;
-        for x in 0..w {
-            let mut best = if dilate { 0_u8 } else { 255_u8 };
-            for dx in -radius..=radius {
-                let sx = (x as isize + dx).clamp(0, w as isize - 1) as usize;
-                let v = alpha[row + sx];
-                best = if dilate { best.max(v) } else { best.min(v) };
-            }
-            tmp[row + x] = best;
-        }
+        let src_row = &alpha[row..row + w];
+        let dst_row = &mut tmp[row..row + w];
+        sliding_extrema_1d(
+            w,
+            radius,
+            dilate,
+            &mut deque,
+            |x| src_row[x],
+            |x, v| dst_row[x] = v,
+        );
     }
-    for y in 0..h {
-        let row = y * w;
-        for x in 0..w {
-            let mut best = if dilate { 0_u8 } else { 255_u8 };
-            for dy in -radius..=radius {
-                let sy = (y as isize + dy).clamp(0, h as isize - 1) as usize;
-                let v = tmp[sy * w + x];
-                best = if dilate { best.max(v) } else { best.min(v) };
-            }
-            alpha[row + x] = best;
-        }
+    for x in 0..w {
+        sliding_extrema_1d(
+            h,
+            radius,
+            dilate,
+            &mut deque,
+            |y| tmp[y * w + x],
+            |y, v| alpha[y * w + x] = v,
+        );
     }
     Ok(())
 }
@@ -966,74 +1036,422 @@ fn has_distinct_per_side_weights(sw: StrokeWeights, base: f32) -> bool {
         || (sw.left - base).abs() > eps
 }
 
+#[allow(clippy::too_many_arguments)]
+fn push_elliptical_rounded_rect(
+    pb: &mut PathBuilder,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    rx_tl: f32,
+    ry_tl: f32,
+    rx_tr: f32,
+    ry_tr: f32,
+    rx_br: f32,
+    ry_br: f32,
+    rx_bl: f32,
+    ry_bl: f32,
+    smoothing: f32,
+) {
+    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    let clean_pair = |rx: f32, ry: f32| -> (f32, f32) {
+        let rx = if rx.is_finite() { rx.max(0.0) } else { 0.0 };
+        let ry = if ry.is_finite() { ry.max(0.0) } else { 0.0 };
+        if rx <= 1e-4 || ry <= 1e-4 {
+            (0.0, 0.0)
+        } else {
+            (rx, ry)
+        }
+    };
+    let (mut rx_tl, mut ry_tl) = clean_pair(rx_tl, ry_tl);
+    let (mut rx_tr, mut ry_tr) = clean_pair(rx_tr, ry_tr);
+    let (mut rx_br, mut ry_br) = clean_pair(rx_br, ry_br);
+    let (mut rx_bl, mut ry_bl) = clean_pair(rx_bl, ry_bl);
+
+    if rx_tl <= 1e-4 && rx_tr <= 1e-4 && rx_br <= 1e-4 && rx_bl <= 1e-4 {
+        if let Some(rect) = Rect::from_xywh(x, y, w, h) {
+            pb.push_rect(rect);
+        }
+        return;
+    }
+
+    let mut scale = 1.0_f32;
+    if rx_tl + rx_tr > w {
+        scale = scale.min(w / (rx_tl + rx_tr));
+    }
+    if rx_bl + rx_br > w {
+        scale = scale.min(w / (rx_bl + rx_br));
+    }
+    if ry_tl + ry_bl > h {
+        scale = scale.min(h / (ry_tl + ry_bl));
+    }
+    if ry_tr + ry_br > h {
+        scale = scale.min(h / (ry_tr + ry_br));
+    }
+    rx_tl *= scale;
+    ry_tl *= scale;
+    rx_tr *= scale;
+    ry_tr *= scale;
+    rx_br *= scale;
+    ry_br *= scale;
+    rx_bl *= scale;
+    ry_bl *= scale;
+
+    let s = if smoothing.is_finite() {
+        smoothing.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let kappa = 0.552_284_8_f32;
+    let ext_factor = 1.0 + s * 0.52;
+    let handle_ratio = kappa + s * 0.12;
+
+    let clamp_ext = |r: f32, other: f32, edge: f32| -> f32 {
+        let max_shoulder = (edge - other).max(r);
+        (r * ext_factor).min(max_shoulder).min(edge * 0.5)
+    };
+
+    let tl_x = clamp_ext(rx_tl, rx_tr, w);
+    let tr_x = clamp_ext(rx_tr, rx_tl, w);
+    let tr_y = clamp_ext(ry_tr, ry_br, h);
+    let br_y = clamp_ext(ry_br, ry_tr, h);
+    let br_x = clamp_ext(rx_br, rx_bl, w);
+    let bl_x = clamp_ext(rx_bl, rx_br, w);
+    let bl_y = clamp_ext(ry_bl, ry_tl, h);
+    let tl_y = clamp_ext(ry_tl, ry_bl, h);
+
+    let x1 = x + w;
+    let y1 = y + h;
+    pb.move_to(x + tl_x, y);
+    pb.line_to(x1 - tr_x, y);
+    if rx_tr > 1e-4 && ry_tr > 1e-4 {
+        pb.cubic_to(
+            x1 - tr_x + tr_x * handle_ratio,
+            y,
+            x1,
+            y + tr_y - tr_y * handle_ratio,
+            x1,
+            y + tr_y,
+        );
+    }
+    pb.line_to(x1, y1 - br_y);
+    if rx_br > 1e-4 && ry_br > 1e-4 {
+        pb.cubic_to(
+            x1,
+            y1 - br_y + br_y * handle_ratio,
+            x1 - br_x + br_x * handle_ratio,
+            y1,
+            x1 - br_x,
+            y1,
+        );
+    }
+    pb.line_to(x + bl_x, y1);
+    if rx_bl > 1e-4 && ry_bl > 1e-4 {
+        pb.cubic_to(
+            x + bl_x - bl_x * handle_ratio,
+            y1,
+            x,
+            y1 - bl_y + bl_y * handle_ratio,
+            x,
+            y1 - bl_y,
+        );
+    }
+    pb.line_to(x, y + tl_y);
+    if rx_tl > 1e-4 && ry_tl > 1e-4 {
+        pb.cubic_to(
+            x,
+            y + tl_y - tl_y * handle_ratio,
+            x + tl_x - tl_x * handle_ratio,
+            y,
+            x + tl_x,
+            y,
+        );
+    }
+    pb.close();
+}
+
 fn build_per_side_stroke_path(
     w: f32,
     h: f32,
+    radii: CornerRadii,
+    smoothing: f32,
     sw: StrokeWeights,
     align: StrokeAlign,
-) -> Option<Path> {
-    let mut pb = PathBuilder::new();
-    let push_bar = |pb: &mut PathBuilder, x: f32, y: f32, bw: f32, bh: f32| {
-        if bw > 0.0
-            && bh > 0.0
-            && let Some(rect) = Rect::from_xywh(x, y, bw, bh)
-        {
-            pb.push_rect(rect);
-        }
-    };
-    match align {
-        StrokeAlign::Inside => {
-            push_bar(&mut pb, 0.0, 0.0, w, sw.top.min(h));
-            push_bar(&mut pb, 0.0, (h - sw.bottom).max(0.0), w, sw.bottom.min(h));
-            push_bar(&mut pb, 0.0, 0.0, sw.left.min(w), h);
-            push_bar(&mut pb, (w - sw.right).max(0.0), 0.0, sw.right.min(w), h);
-        }
-        StrokeAlign::Center => {
-            push_bar(
-                &mut pb,
-                -sw.left * 0.5,
-                -sw.top * 0.5,
-                w + (sw.left + sw.right) * 0.5,
-                sw.top,
-            );
-            push_bar(
-                &mut pb,
-                -sw.left * 0.5,
-                h - sw.bottom * 0.5,
-                w + (sw.left + sw.right) * 0.5,
-                sw.bottom,
-            );
-            push_bar(
-                &mut pb,
-                -sw.left * 0.5,
-                -sw.top * 0.5,
-                sw.left,
-                h + (sw.top + sw.bottom) * 0.5,
-            );
-            push_bar(
-                &mut pb,
-                w - sw.right * 0.5,
-                -sw.top * 0.5,
-                sw.right,
-                h + (sw.top + sw.bottom) * 0.5,
-            );
-        }
-        StrokeAlign::Outside => {
-            push_bar(&mut pb, -sw.left, -sw.top, w + sw.left + sw.right, sw.top);
-            push_bar(&mut pb, -sw.left, h, w + sw.left + sw.right, sw.bottom);
-            push_bar(&mut pb, -sw.left, -sw.top, sw.left, h + sw.top + sw.bottom);
-            push_bar(&mut pb, w, -sw.top, sw.right, h + sw.top + sw.bottom);
-        }
+) -> Option<(Path, FillRule)> {
+    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+        return None;
     }
-    pb.finish()
+    let clean = |v: f32| if v.is_finite() { v.max(0.0) } else { 0.0 };
+    let top = clean(sw.top);
+    let right = clean(sw.right);
+    let bottom = clean(sw.bottom);
+    let left = clean(sw.left);
+    if top <= 0.0 && right <= 0.0 && bottom <= 0.0 && left <= 0.0 {
+        return None;
+    }
+
+    let mut tl = clean(radii.top_left);
+    let mut tr = clean(radii.top_right);
+    let mut br = clean(radii.bottom_right);
+    let mut bl = clean(radii.bottom_left);
+    let mut base_scale = 1.0_f32;
+    if tl + tr > w {
+        base_scale = base_scale.min(w / (tl + tr));
+    }
+    if bl + br > w {
+        base_scale = base_scale.min(w / (bl + br));
+    }
+    if tl + bl > h {
+        base_scale = base_scale.min(h / (tl + bl));
+    }
+    if tr + br > h {
+        base_scale = base_scale.min(h / (tr + br));
+    }
+    tl *= base_scale;
+    tr *= base_scale;
+    br *= base_scale;
+    bl *= base_scale;
+
+    let (ot, or_, ob, ol, it, ir, ib, il) = match align {
+        StrokeAlign::Inside => (0.0, 0.0, 0.0, 0.0, top, right, bottom, left),
+        StrokeAlign::Center => (
+            top * 0.5,
+            right * 0.5,
+            bottom * 0.5,
+            left * 0.5,
+            top * 0.5,
+            right * 0.5,
+            bottom * 0.5,
+            left * 0.5,
+        ),
+        StrokeAlign::Outside => (top, right, bottom, left, 0.0, 0.0, 0.0, 0.0),
+    };
+
+    let ow = w + ol + or_;
+    let oh = h + ot + ob;
+    if ow <= 0.0 || oh <= 0.0 {
+        return None;
+    }
+    let out_r = |r: f32, offset: f32| if r > 1e-4 { r + offset } else { 0.0 };
+    let mut pb = PathBuilder::new();
+    push_elliptical_rounded_rect(
+        &mut pb,
+        -ol,
+        -ot,
+        ow,
+        oh,
+        out_r(tl, ol),
+        out_r(tl, ot),
+        out_r(tr, or_),
+        out_r(tr, ot),
+        out_r(br, or_),
+        out_r(br, ob),
+        out_r(bl, ol),
+        out_r(bl, ob),
+        smoothing,
+    );
+
+    let iw = (w - il - ir).max(0.0);
+    let ih = (h - it - ib).max(0.0);
+    if iw > 0.0 && ih > 0.0 {
+        push_elliptical_rounded_rect(
+            &mut pb,
+            il,
+            it,
+            iw,
+            ih,
+            (tl - il).max(0.0),
+            (tl - it).max(0.0),
+            (tr - ir).max(0.0),
+            (tr - it).max(0.0),
+            (br - ir).max(0.0),
+            (br - ib).max(0.0),
+            (bl - il).max(0.0),
+            (bl - ib).max(0.0),
+            smoothing,
+        );
+        pb.finish().map(|p| (p, FillRule::EvenOdd))
+    } else {
+        pb.finish().map(|p| (p, FillRule::Winding))
+    }
 }
 
-pub(crate) fn paint_strokes(
+fn unit_vec(dx: f32, dy: f32) -> Option<(f32, f32)> {
+    let len_sq = dx * dx + dy * dy;
+    if !len_sq.is_finite() || len_sq <= 1e-12 {
+        return None;
+    }
+    let inv = 1.0 / len_sq.sqrt();
+    Some((dx * inv, dy * inv))
+}
+
+fn extract_open_subpath_endpoints(path: &Path) -> Vec<(Point, (f32, f32))> {
+    let mut endpoints = Vec::new();
+    let mut start: Option<Point> = None;
+    let mut curr = Point::from_xy(0.0, 0.0);
+    let mut first_dir: Option<(f32, f32)> = None;
+    let mut last_dir: Option<(f32, f32)> = None;
+    let mut closed = false;
+
+    let flush = |endpoints: &mut Vec<(Point, (f32, f32))>,
+                 start: Option<Point>,
+                 curr: Point,
+                 first_dir: Option<(f32, f32)>,
+                 last_dir: Option<(f32, f32)>,
+                 closed: bool| {
+        if !closed && let (Some(p_start), Some(d_start), Some(d_end)) = (start, first_dir, last_dir)
+        {
+            endpoints.push((p_start, d_start));
+            endpoints.push((curr, d_end));
+        }
+    };
+
+    for seg in path.segments() {
+        match seg {
+            PathSegment::MoveTo(p) => {
+                flush(&mut endpoints, start, curr, first_dir, last_dir, closed);
+                start = Some(p);
+                curr = p;
+                first_dir = None;
+                last_dir = None;
+                closed = false;
+            }
+            PathSegment::LineTo(p) => {
+                if start.is_none() || closed {
+                    start = Some(curr);
+                    first_dir = None;
+                    last_dir = None;
+                    closed = false;
+                }
+                if first_dir.is_none() {
+                    first_dir = unit_vec(curr.x - p.x, curr.y - p.y);
+                }
+                if let Some(d) = unit_vec(p.x - curr.x, p.y - curr.y) {
+                    last_dir = Some(d);
+                }
+                curr = p;
+            }
+            PathSegment::QuadTo(c, p) => {
+                if start.is_none() || closed {
+                    start = Some(curr);
+                    first_dir = None;
+                    last_dir = None;
+                    closed = false;
+                }
+                if first_dir.is_none() {
+                    first_dir = unit_vec(curr.x - c.x, curr.y - c.y)
+                        .or_else(|| unit_vec(curr.x - p.x, curr.y - p.y));
+                }
+                if let Some(d) =
+                    unit_vec(p.x - c.x, p.y - c.y).or_else(|| unit_vec(p.x - curr.x, p.y - curr.y))
+                {
+                    last_dir = Some(d);
+                }
+                curr = p;
+            }
+            PathSegment::CubicTo(c1, c2, p) => {
+                if start.is_none() || closed {
+                    start = Some(curr);
+                    first_dir = None;
+                    last_dir = None;
+                    closed = false;
+                }
+                if first_dir.is_none() {
+                    first_dir = unit_vec(curr.x - c1.x, curr.y - c1.y)
+                        .or_else(|| unit_vec(curr.x - c2.x, curr.y - c2.y))
+                        .or_else(|| unit_vec(curr.x - p.x, curr.y - p.y));
+                }
+                if let Some(d) = unit_vec(p.x - c2.x, p.y - c2.y)
+                    .or_else(|| unit_vec(p.x - c1.x, p.y - c1.y))
+                    .or_else(|| unit_vec(p.x - curr.x, p.y - curr.y))
+                {
+                    last_dir = Some(d);
+                }
+                curr = p;
+            }
+            PathSegment::Close => {
+                closed = true;
+                if let Some(s) = start {
+                    curr = s;
+                }
+            }
+        }
+    }
+    flush(&mut endpoints, start, curr, first_dir, last_dir, closed);
+    endpoints
+}
+
+fn build_arrow_caps_path(path: &Path, stroke: &Stroke, res_scale: f32) -> Option<Path> {
+    if !matches!(stroke.cap, StrokeCap::LineArrow | StrokeCap::TriangleArrow)
+        || !stroke.weight.is_finite()
+        || stroke.weight <= 0.0
+    {
+        return None;
+    }
+    let endpoints = extract_open_subpath_endpoints(path);
+    if endpoints.is_empty() {
+        return None;
+    }
+    let w = stroke.weight.max(1.0);
+    let arrow_len = w * 3.0;
+    let arrow_half_w = w * 1.5;
+
+    let mut pb = PathBuilder::new();
+    for (tip, (dx, dy)) in endpoints {
+        let perp_x = -dy;
+        let perp_y = dx;
+        let base_x = tip.x - dx * arrow_len;
+        let base_y = tip.y - dy * arrow_len;
+        let w1_x = base_x + perp_x * arrow_half_w;
+        let w1_y = base_y + perp_y * arrow_half_w;
+        let w2_x = base_x - perp_x * arrow_half_w;
+        let w2_y = base_y - perp_y * arrow_half_w;
+
+        match stroke.cap {
+            StrokeCap::TriangleArrow => {
+                pb.move_to(tip.x, tip.y);
+                pb.line_to(w1_x, w1_y);
+                pb.line_to(w2_x, w2_y);
+                pb.close();
+            }
+            StrokeCap::LineArrow => {
+                pb.move_to(w1_x, w1_y);
+                pb.line_to(tip.x, tip.y);
+                pb.line_to(w2_x, w2_y);
+            }
+            _ => {}
+        }
+    }
+
+    let raw = pb.finish()?;
+    match stroke.cap {
+        StrokeCap::TriangleArrow => Some(raw),
+        StrokeCap::LineArrow => {
+            let chevron_stroke = SkiaStroke {
+                width: stroke.weight,
+                line_cap: LineCap::Round,
+                line_join: LineJoin::Miter,
+                miter_limit: stroke.miter_limit.max(4.0),
+                dash: None,
+            };
+            raw.stroke(&chevron_stroke, res_scale)
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn paint_single_stroke(
     target: &mut FillTarget<'_>,
     node: &NodeRecord,
-    decoded_images: &BTreeMap<String, (Pixmap, MemoryReservation)>,
+    stroke: &Stroke,
+    decoded_image: Option<&Pixmap>,
     diagnostics: &mut Vec<CapabilityDiagnostic>,
 ) -> DesignResult<()> {
+    if !stroke.paint.visible || stroke.paint.opacity <= 0.0 {
+        return Ok(());
+    }
     let is_open_shape = node.kind == NodeKind::Line;
     let is_rect_like = matches!(
         node.kind,
@@ -1047,156 +1465,130 @@ pub(crate) fn paint_strokes(
             | NodeKind::Image
     );
 
-    for stroke in &node.strokes {
-        if !stroke.paint.visible || stroke.paint.opacity <= 0.0 {
-            continue;
+    if is_rect_like
+        && let Some(sw) = node.stroke_weights
+        && has_distinct_per_side_weights(sw, stroke.weight)
+    {
+        if let Some((contour_path, fill_rule)) = build_per_side_stroke_path(
+            target.node_w,
+            target.node_h,
+            node.corner_radii,
+            node.corner_smoothing,
+            sw,
+            stroke.align,
+        ) {
+            let mut sub_target = FillTarget {
+                pixmap: target.pixmap,
+                path: &contour_path,
+                fill_rule,
+                transform: target.transform,
+                node_w: target.node_w,
+                node_h: target.node_h,
+                clip_mask: target.clip_mask,
+                budget: target.budget,
+            };
+            paint_fill(
+                &mut sub_target,
+                &stroke.paint,
+                node.id.as_str(),
+                decoded_image,
+                diagnostics,
+            )?;
         }
-        let img_ref = match &stroke.paint.kind {
-            PaintKind::Image { asset_hash, .. } => decoded_images.get(asset_hash).map(|(p, _)| p),
-            PaintKind::Video {
-                poster_hash: Some(hash),
-                ..
-            } => decoded_images.get(hash).map(|(p, _)| p),
-            _ => None,
-        };
+        return Ok(());
+    }
 
-        if is_rect_like
-            && let Some(sw) = node.stroke_weights
-            && has_distinct_per_side_weights(sw, stroke.weight)
-        {
-            if let Some(bars_path) =
-                build_per_side_stroke_path(target.node_w, target.node_h, sw, stroke.align)
-            {
-                if stroke.align == StrokeAlign::Inside {
-                    let (mut inside_mask, _res) = alloc_budgeted_mask(
-                        target.budget,
-                        target.pixmap.width(),
-                        target.pixmap.height(),
-                    )?;
-                    inside_mask.fill_path(target.path, target.fill_rule, true, target.transform);
-                    if let Some(existing) = target.clip_mask {
-                        for (a, b) in inside_mask
-                            .data_mut()
-                            .iter_mut()
-                            .zip(existing.data().iter())
-                        {
-                            *a = ((u16::from(*a) * u16::from(*b) + 127) / 255) as u8;
-                        }
-                    }
-                    let mut sub_target = FillTarget {
-                        pixmap: target.pixmap,
-                        path: &bars_path,
-                        fill_rule: FillRule::Winding,
-                        transform: target.transform,
-                        node_w: target.node_w,
-                        node_h: target.node_h,
-                        clip_mask: Some(&inside_mask),
-                        budget: target.budget,
-                    };
-                    paint_fill(
-                        &mut sub_target,
-                        &stroke.paint,
-                        node.id.as_str(),
-                        img_ref,
-                        diagnostics,
-                    )?;
-                } else {
-                    let mut sub_target = FillTarget {
-                        pixmap: target.pixmap,
-                        path: &bars_path,
-                        fill_rule: FillRule::Winding,
-                        transform: target.transform,
-                        node_w: target.node_w,
-                        node_h: target.node_h,
-                        clip_mask: target.clip_mask,
-                        budget: target.budget,
-                    };
-                    paint_fill(
-                        &mut sub_target,
-                        &stroke.paint,
-                        node.id.as_str(),
-                        img_ref,
-                        diagnostics,
-                    )?;
+    if stroke.weight <= 0.0 {
+        return Ok(());
+    }
+
+    let effective_align = if is_open_shape {
+        StrokeAlign::Center
+    } else {
+        stroke.align
+    };
+    let stroke_width = match effective_align {
+        StrokeAlign::Center => stroke.weight,
+        StrokeAlign::Inside | StrokeAlign::Outside => stroke.weight * 2.0,
+    };
+    let skia_stroke = build_skia_stroke(stroke, stroke_width);
+    let (sx, sy) = target.transform.get_scale();
+    let res_scale = sx.max(sy).max(1.0);
+    let Some(stroked_path) = target.path.stroke(&skia_stroke, res_scale) else {
+        return Ok(());
+    };
+
+    match effective_align {
+        StrokeAlign::Center => {
+            let mut sub_target = FillTarget {
+                pixmap: target.pixmap,
+                path: &stroked_path,
+                fill_rule: FillRule::Winding,
+                transform: target.transform,
+                node_w: target.node_w,
+                node_h: target.node_h,
+                clip_mask: target.clip_mask,
+                budget: target.budget,
+            };
+            paint_fill(
+                &mut sub_target,
+                &stroke.paint,
+                node.id.as_str(),
+                decoded_image,
+                diagnostics,
+            )?;
+        }
+        StrokeAlign::Inside | StrokeAlign::Outside => {
+            let (mut align_mask, _res) =
+                alloc_budgeted_mask(target.budget, target.pixmap.width(), target.pixmap.height())?;
+            align_mask.fill_path(target.path, target.fill_rule, true, target.transform);
+            if effective_align == StrokeAlign::Outside {
+                align_mask.invert();
+            }
+            if let Some(existing) = target.clip_mask {
+                for (a, b) in align_mask.data_mut().iter_mut().zip(existing.data().iter()) {
+                    *a = ((u16::from(*a) * u16::from(*b) + 127) / 255) as u8;
                 }
             }
-            continue;
-        }
-
-        if stroke.weight <= 0.0 {
-            continue;
-        }
-
-        let effective_align = if is_open_shape {
-            StrokeAlign::Center
-        } else {
-            stroke.align
-        };
-        let stroke_width = match effective_align {
-            StrokeAlign::Center => stroke.weight,
-            StrokeAlign::Inside | StrokeAlign::Outside => stroke.weight * 2.0,
-        };
-        let skia_stroke = build_skia_stroke(stroke, stroke_width);
-        let (sx, sy) = target.transform.get_scale();
-        let res_scale = sx.max(sy).max(1.0);
-        let Some(stroked_path) = target.path.stroke(&skia_stroke, res_scale) else {
-            continue;
-        };
-
-        match effective_align {
-            StrokeAlign::Center => {
-                let mut sub_target = FillTarget {
-                    pixmap: target.pixmap,
-                    path: &stroked_path,
-                    fill_rule: FillRule::Winding,
-                    transform: target.transform,
-                    node_w: target.node_w,
-                    node_h: target.node_h,
-                    clip_mask: target.clip_mask,
-                    budget: target.budget,
-                };
-                paint_fill(
-                    &mut sub_target,
-                    &stroke.paint,
-                    node.id.as_str(),
-                    img_ref,
-                    diagnostics,
-                )?;
-            }
-            StrokeAlign::Inside | StrokeAlign::Outside => {
-                let (mut align_mask, _res) = alloc_budgeted_mask(
-                    target.budget,
-                    target.pixmap.width(),
-                    target.pixmap.height(),
-                )?;
-                align_mask.fill_path(target.path, target.fill_rule, true, target.transform);
-                if effective_align == StrokeAlign::Outside {
-                    align_mask.invert();
-                }
-                if let Some(existing) = target.clip_mask {
-                    for (a, b) in align_mask.data_mut().iter_mut().zip(existing.data().iter()) {
-                        *a = ((u16::from(*a) * u16::from(*b) + 127) / 255) as u8;
-                    }
-                }
-                let mut sub_target = FillTarget {
-                    pixmap: target.pixmap,
-                    path: &stroked_path,
-                    fill_rule: FillRule::Winding,
-                    transform: target.transform,
-                    node_w: target.node_w,
-                    node_h: target.node_h,
-                    clip_mask: Some(&align_mask),
-                    budget: target.budget,
-                };
-                paint_fill(
-                    &mut sub_target,
-                    &stroke.paint,
-                    node.id.as_str(),
-                    img_ref,
-                    diagnostics,
-                )?;
-            }
+            let mut sub_target = FillTarget {
+                pixmap: target.pixmap,
+                path: &stroked_path,
+                fill_rule: FillRule::Winding,
+                transform: target.transform,
+                node_w: target.node_w,
+                node_h: target.node_h,
+                clip_mask: Some(&align_mask),
+                budget: target.budget,
+            };
+            paint_fill(
+                &mut sub_target,
+                &stroke.paint,
+                node.id.as_str(),
+                decoded_image,
+                diagnostics,
+            )?;
         }
     }
+
+    if let Some(arrow_path) = build_arrow_caps_path(target.path, stroke, res_scale) {
+        let mut arrow_target = FillTarget {
+            pixmap: target.pixmap,
+            path: &arrow_path,
+            fill_rule: FillRule::Winding,
+            transform: target.transform,
+            node_w: target.node_w,
+            node_h: target.node_h,
+            clip_mask: target.clip_mask,
+            budget: target.budget,
+        };
+        paint_fill(
+            &mut arrow_target,
+            &stroke.paint,
+            node.id.as_str(),
+            decoded_image,
+            diagnostics,
+        )?;
+    }
+
     Ok(())
 }

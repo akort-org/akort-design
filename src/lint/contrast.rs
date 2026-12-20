@@ -251,19 +251,11 @@ fn resolve_fill_layer_color(
     solid_paint_color(fill, Some(resolved))
 }
 
-fn composite_node_layer(
+fn resolve_node_fill_stack(
     occ_id: &OccurrenceId,
     node: &NodeRecord,
-    backdrop: ColorRgba,
     resolved: &ResolvedView,
-) -> ColorRgba {
-    if !node.visible {
-        return backdrop;
-    }
-    let node_opacity = node.opacity.clamp(0.0, 1.0);
-    if node_opacity <= 0.0 {
-        return backdrop;
-    }
+) -> Option<ColorRgba> {
     let mut layer = ColorRgba::new(0.0, 0.0, 0.0, 0.0);
     let mut has_fill = false;
     for (idx, fill) in node.fills.iter().enumerate() {
@@ -296,17 +288,16 @@ fn composite_node_layer(
         layer = bound;
         has_fill = true;
     }
-    if !has_fill {
-        return backdrop;
-    }
-    // Apply node opacity to the flattened fill stack to match group opacity compositing.
-    let grouped = ColorRgba::new(
-        layer.r,
-        layer.g,
-        layer.b,
-        layer.a.clamp(0.0, 1.0) * node_opacity,
-    );
-    composite_over(grouped, backdrop)
+    has_fill.then_some(layer)
+}
+
+fn scale_alpha(color: ColorRgba, factor: f32) -> ColorRgba {
+    ColorRgba::new(
+        color.r,
+        color.g,
+        color.b,
+        (color.a.clamp(0.0, 1.0) * factor).clamp(0.0, 1.0),
+    )
 }
 
 fn page_backdrop(doc: &AkDesignDocument, root_source_id: &NodeId) -> ColorRgba {
@@ -362,11 +353,11 @@ fn parent_step<'a>(
     Some((parent_occ, parent_id, parent_node))
 }
 
-pub fn resolve_effective_background(
+fn collect_ancestors_and_backdrop<'a>(
     occ_id: &OccurrenceId,
-    doc: &AkDesignDocument,
-    resolved: &ResolvedView,
-) -> ColorRgba {
+    doc: &'a AkDesignDocument,
+    resolved: &'a ResolvedView,
+) -> (Vec<(OccurrenceId, &'a NodeRecord)>, ColorRgba) {
     let mut visited = BTreeSet::new();
     visited.insert(occ_id.clone());
 
@@ -374,7 +365,10 @@ pub fn resolve_effective_background(
     let mut cur_source: &NodeId = match resolved.instances.get(occ_id) {
         Some(inst) => &inst.source_node_id,
         None => {
-            return page_backdrop(doc, &NodeId::new(occ_id.as_str()));
+            return (
+                Vec::new(),
+                page_backdrop(doc, &NodeId::new(occ_id.as_str())),
+            );
         }
     };
 
@@ -392,11 +386,72 @@ pub fn resolve_effective_background(
         cur_source = parent_source;
     }
 
-    let mut bg = page_backdrop(doc, root_source);
-    for (anc_occ, anc_node) in ancestors.into_iter().rev() {
-        bg = composite_node_layer(&anc_occ, anc_node, bg, resolved);
+    (ancestors, page_backdrop(doc, root_source))
+}
+
+pub fn has_visible_ancestor_chain(
+    occ_id: &OccurrenceId,
+    doc: &AkDesignDocument,
+    resolved: &ResolvedView,
+) -> bool {
+    let (ancestors, _) = collect_ancestors_and_backdrop(occ_id, doc, resolved);
+    ancestors
+        .iter()
+        .all(|(_, anc_node)| anc_node.visible && anc_node.opacity > 0.0)
+}
+
+pub fn resolve_effective_text_pair(
+    occ_id: &OccurrenceId,
+    text_fg: ColorRgba,
+    doc: &AkDesignDocument,
+    resolved: &ResolvedView,
+) -> (ColorRgba, ColorRgba) {
+    let (ancestors, page_bg) = collect_ancestors_and_backdrop(occ_id, doc, resolved);
+    let mut fg_layer = text_fg;
+    let mut bg_layer = ColorRgba::new(0.0, 0.0, 0.0, 0.0);
+
+    // Composite innermost-to-outermost to match isolated group opacity rendering.
+    for (anc_occ, anc_node) in &ancestors {
+        let op = if anc_node.visible {
+            anc_node.opacity.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if let Some(fill) = resolve_node_fill_stack(anc_occ, anc_node, resolved) {
+            fg_layer = composite_over(fg_layer, fill);
+            bg_layer = composite_over(bg_layer, fill);
+        }
+        fg_layer = scale_alpha(fg_layer, op);
+        bg_layer = scale_alpha(bg_layer, op);
     }
-    bg
+
+    (
+        composite_over(fg_layer, page_bg),
+        composite_over(bg_layer, page_bg),
+    )
+}
+
+pub fn resolve_effective_background(
+    occ_id: &OccurrenceId,
+    doc: &AkDesignDocument,
+    resolved: &ResolvedView,
+) -> ColorRgba {
+    let (ancestors, page_bg) = collect_ancestors_and_backdrop(occ_id, doc, resolved);
+    let mut bg_layer = ColorRgba::new(0.0, 0.0, 0.0, 0.0);
+
+    for (anc_occ, anc_node) in &ancestors {
+        let op = if anc_node.visible {
+            anc_node.opacity.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if let Some(fill) = resolve_node_fill_stack(anc_occ, anc_node, resolved) {
+            bg_layer = composite_over(bg_layer, fill);
+        }
+        bg_layer = scale_alpha(bg_layer, op);
+    }
+
+    composite_over(bg_layer, page_bg)
 }
 
 fn resolve_text_foreground_base(
@@ -485,4 +540,265 @@ pub fn resolve_run_foreground(
         base_color.b,
         base_color.a.clamp(0.0, 1.0) * node_opacity,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{
+        BlendMode, ExpandedInstance, FontSpec, LintSeverity, NodeKind, PageMeta, TextData,
+        TextStyle,
+    };
+    use crate::lint::rules::LintConfig;
+    use crate::lint::{RULE_WCAG_CONTRAST, lint_view};
+
+    fn make_doc_with_white_page() -> (AkDesignDocument, ResolvedView) {
+        let mut doc = AkDesignDocument {
+            name: "contrast-test".to_owned(),
+            version: 1,
+            pages: vec![PageMeta {
+                id: NodeId::new("page-1"),
+                name: "Main".to_owned(),
+                background: Some(OPAQUE_WHITE),
+                root_children: Vec::new(),
+            }],
+            ..AkDesignDocument::default()
+        };
+        let mut resolved = ResolvedView::default();
+        let page = NodeRecord {
+            id: NodeId::new("page-1"),
+            name: "Main".to_owned(),
+            kind: NodeKind::Canvas,
+            ..NodeRecord::default()
+        };
+        insert_node(&mut doc, &mut resolved, page, None);
+        (doc, resolved)
+    }
+
+    fn insert_node(
+        doc: &mut AkDesignDocument,
+        resolved: &mut ResolvedView,
+        node: NodeRecord,
+        parent: Option<&str>,
+    ) {
+        let id = node.id.clone();
+        let occ = OccurrenceId::new(id.as_str());
+        let mut stored = node;
+        stored.parent = parent.map(NodeId::new);
+        if let Some(pid) = parent {
+            doc.nodes
+                .get_mut(&NodeId::new(pid))
+                .expect("parent in doc")
+                .children
+                .push(id.clone());
+            resolved
+                .instances
+                .get_mut(&OccurrenceId::new(pid))
+                .expect("parent in resolved")
+                .children
+                .push(occ.clone());
+        }
+        let inst = ExpandedInstance {
+            occurrence_id: occ.clone(),
+            source_node_id: id.clone(),
+            component_id: stored.component_id.clone(),
+            parent: parent.map(OccurrenceId::new),
+            children: Vec::new(),
+            effective_node: stored.clone(),
+        };
+        doc.nodes.insert(id, stored);
+        resolved.instances.insert(occ, inst);
+    }
+
+    fn make_text(id: &str, color: ColorRgba) -> NodeRecord {
+        NodeRecord {
+            id: NodeId::new(id),
+            name: id.to_owned(),
+            kind: NodeKind::Text,
+            width: 120.0,
+            height: 24.0,
+            text: Some(TextData {
+                content: "Hello".to_owned(),
+                default_style: TextStyle {
+                    font: FontSpec {
+                        family: "Inter".to_owned(),
+                        style: "Regular".to_owned(),
+                        weight: 400,
+                        italic: false,
+                    },
+                    font_size: 14.0,
+                    color: Some(color),
+                    ..TextStyle::default()
+                },
+                ..TextData::default()
+            }),
+            ..NodeRecord::default()
+        }
+    }
+
+    fn solid_paint(color: ColorRgba) -> Paint {
+        Paint {
+            visible: true,
+            opacity: 1.0,
+            blend_mode: BlendMode::Normal,
+            kind: PaintKind::Solid {
+                color,
+                token_ref: None,
+            },
+        }
+    }
+
+    #[test]
+    fn fillless_low_opacity_group_dims_text_and_fails_wcag() {
+        let (mut doc, mut resolved) = make_doc_with_white_page();
+        let group = NodeRecord {
+            id: NodeId::new("faded-group"),
+            name: "FadedGroup".to_owned(),
+            kind: NodeKind::Group,
+            opacity: 0.1,
+            width: 200.0,
+            height: 60.0,
+            ..NodeRecord::default()
+        };
+        insert_node(&mut doc, &mut resolved, group, Some("page-1"));
+        let text = make_text("faded-text", ColorRgba::new(0.0, 0.0, 0.0, 1.0));
+        insert_node(&mut doc, &mut resolved, text, Some("faded-group"));
+
+        let occ = OccurrenceId::new("faded-text");
+        let node = &resolved.instances.get(&occ).expect("text").effective_node;
+        let fg = resolve_text_foreground(&occ, node, &resolved).expect("fg");
+        let (eff_fg, eff_bg) = resolve_effective_text_pair(&occ, fg, &doc, &resolved);
+        assert!((eff_fg.r - 0.9).abs() < 1e-3 && (eff_fg.a - 1.0).abs() < 1e-4);
+        assert!((eff_bg.r - 1.0).abs() < 1e-4 && (eff_bg.a - 1.0).abs() < 1e-4);
+        let ratio = contrast_ratio(eff_fg, eff_bg);
+        assert!(ratio < WCAG_NORMAL_THRESHOLD, "expected < 4.5, got {ratio}");
+
+        let report = lint_view(&doc, &resolved, None, &LintConfig::default());
+        assert!(report.issues.iter().any(|i| {
+            i.rule == RULE_WCAG_CONTRAST
+                && i.severity == LintSeverity::Error
+                && i.node_id.as_deref() == Some("faded-text")
+        }));
+    }
+
+    #[test]
+    fn filled_low_opacity_group_composites_before_group_alpha() {
+        let (mut doc, mut resolved) = make_doc_with_white_page();
+        let panel = NodeRecord {
+            id: NodeId::new("faded-panel"),
+            name: "FadedPanel".to_owned(),
+            kind: NodeKind::Frame,
+            opacity: 0.1,
+            fills: vec![solid_paint(ColorRgba::new(0.0, 0.0, 0.0, 1.0))],
+            width: 200.0,
+            height: 60.0,
+            ..NodeRecord::default()
+        };
+        insert_node(&mut doc, &mut resolved, panel, Some("page-1"));
+        let text = make_text("white-on-faded", ColorRgba::new(1.0, 1.0, 1.0, 1.0));
+        insert_node(&mut doc, &mut resolved, text, Some("faded-panel"));
+
+        let occ = OccurrenceId::new("white-on-faded");
+        let node = &resolved.instances.get(&occ).expect("text").effective_node;
+        let fg = resolve_text_foreground(&occ, node, &resolved).expect("fg");
+        let (eff_fg, eff_bg) = resolve_effective_text_pair(&occ, fg, &doc, &resolved);
+        assert!((eff_fg.r - 1.0).abs() < 1e-4 && (eff_fg.a - 1.0).abs() < 1e-4);
+        assert!((eff_bg.r - 0.9).abs() < 1e-3 && (eff_bg.a - 1.0).abs() < 1e-4);
+        let ratio = contrast_ratio(eff_fg, eff_bg);
+        assert!(ratio < WCAG_NORMAL_THRESHOLD, "expected < 4.5, got {ratio}");
+
+        let report = lint_view(&doc, &resolved, None, &LintConfig::default());
+        assert!(report.issues.iter().any(|i| {
+            i.rule == RULE_WCAG_CONTRAST
+                && i.severity == LintSeverity::Error
+                && i.node_id.as_deref() == Some("white-on-faded")
+        }));
+    }
+
+    #[test]
+    fn opaque_fillless_group_preserves_full_contrast() {
+        let (mut doc, mut resolved) = make_doc_with_white_page();
+        let group = NodeRecord {
+            id: NodeId::new("opaque-group"),
+            name: "OpaqueGroup".to_owned(),
+            kind: NodeKind::Group,
+            opacity: 1.0,
+            width: 200.0,
+            height: 60.0,
+            ..NodeRecord::default()
+        };
+        insert_node(&mut doc, &mut resolved, group, Some("page-1"));
+        let text = make_text("crisp-text", ColorRgba::new(0.0, 0.0, 0.0, 1.0));
+        insert_node(&mut doc, &mut resolved, text, Some("opaque-group"));
+
+        let occ = OccurrenceId::new("crisp-text");
+        let node = &resolved.instances.get(&occ).expect("text").effective_node;
+        let fg = resolve_text_foreground(&occ, node, &resolved).expect("fg");
+        let (eff_fg, eff_bg) = resolve_effective_text_pair(&occ, fg, &doc, &resolved);
+        let ratio = contrast_ratio(eff_fg, eff_bg);
+        assert!((ratio - 21.0).abs() < 1e-3, "expected 21.0, got {ratio}");
+
+        let report = lint_view(&doc, &resolved, None, &LintConfig::default());
+        assert!(!report.issues.iter().any(|i| {
+            i.rule == RULE_WCAG_CONTRAST && i.node_id.as_deref() == Some("crisp-text")
+        }));
+    }
+
+    #[test]
+    fn nested_fillless_groups_and_hidden_ancestors() {
+        let (mut doc, mut resolved) = make_doc_with_white_page();
+        let outer = NodeRecord {
+            id: NodeId::new("outer"),
+            name: "Outer".to_owned(),
+            kind: NodeKind::Group,
+            opacity: 0.5,
+            width: 200.0,
+            height: 60.0,
+            ..NodeRecord::default()
+        };
+        let inner = NodeRecord {
+            id: NodeId::new("inner"),
+            name: "Inner".to_owned(),
+            kind: NodeKind::Group,
+            opacity: 0.5,
+            width: 200.0,
+            height: 60.0,
+            ..NodeRecord::default()
+        };
+        insert_node(&mut doc, &mut resolved, outer, Some("page-1"));
+        insert_node(&mut doc, &mut resolved, inner, Some("outer"));
+        insert_node(
+            &mut doc,
+            &mut resolved,
+            make_text("nested-text", ColorRgba::new(0.0, 0.0, 0.0, 1.0)),
+            Some("inner"),
+        );
+
+        let occ = OccurrenceId::new("nested-text");
+        let node = &resolved.instances.get(&occ).expect("text").effective_node;
+        let fg = resolve_text_foreground(&occ, node, &resolved).expect("fg");
+        let (eff_fg, eff_bg) = resolve_effective_text_pair(&occ, fg, &doc, &resolved);
+        assert!((eff_fg.r - 0.75).abs() < 1e-3);
+        assert!(contrast_ratio(eff_fg, eff_bg) < WCAG_NORMAL_THRESHOLD);
+
+        let hidden = NodeRecord {
+            id: NodeId::new("hidden-group"),
+            name: "HiddenGroup".to_owned(),
+            kind: NodeKind::Group,
+            visible: false,
+            opacity: 1.0,
+            ..NodeRecord::default()
+        };
+        insert_node(&mut doc, &mut resolved, hidden, Some("page-1"));
+        insert_node(
+            &mut doc,
+            &mut resolved,
+            make_text("hidden-child", ColorRgba::new(0.0, 0.0, 0.0, 1.0)),
+            Some("hidden-group"),
+        );
+        let report = lint_view(&doc, &resolved, None, &LintConfig::default());
+        assert!(!report.issues.iter().any(|i| {
+            i.rule == RULE_WCAG_CONTRAST && i.node_id.as_deref() == Some("hidden-child")
+        }));
+    }
 }

@@ -5,9 +5,10 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::ir::{
-    AkDesignDocument, BlendMode, ColorRgba, LayoutBox, LayoutMode, LintIssue, LintSeverity, NodeId,
-    NodeKind, NodeRecord, OccurrenceId, OverlapReport, ProjectSourceIndex, ResolvedView,
-    SharedStyle, SharedStyleKind, TextRun, TextStyle, VariableValue,
+    AkDesignDocument, AutoLayout, BlendMode, ColorRgba, CornerRadii, LayoutBox, LayoutMode,
+    LintIssue, LintSeverity, NodeId, NodeKind, NodeRecord, OccurrenceId, OverlapReport,
+    ProjectSourceIndex, ResolvedView, SharedStyle, SharedStyleKind, TextRun, TextStyle,
+    VariableValue,
 };
 use crate::limits::{MAX_OVERLAP_CHECKS, MAX_OVERLAP_REPORTS};
 use crate::lint::contrast;
@@ -195,12 +196,153 @@ fn child_bounds_for_parent(
     )
 }
 
+pub(crate) const RADIUS_SHORTHAND_BINDING_KEYS: &[&str] =
+    &["corner_radii", "corner_radius", "cornerRadius", "radius"];
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RadiusFieldSpec {
+    pub(crate) bind_key: &'static str,
+    pub(crate) field_prop: &'static str,
+    pub(crate) accepted_keys: &'static [&'static str],
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SpacingFieldSpec {
+    pub(crate) bind_key: &'static str,
+    pub(crate) field_prop: &'static str,
+    pub(crate) accepted_keys: &'static [&'static str],
+}
+
+pub(crate) const RADIUS_FIELD_SPECS: [RadiusFieldSpec; 4] = [
+    RadiusFieldSpec {
+        bind_key: "corner_radius.top_left",
+        field_prop: "corner_radii.top_left",
+        accepted_keys: &[
+            "corner_radius.top_left",
+            "topLeftRadius",
+            "corner_radii.top_left",
+        ],
+    },
+    RadiusFieldSpec {
+        bind_key: "corner_radius.top_right",
+        field_prop: "corner_radii.top_right",
+        accepted_keys: &[
+            "corner_radius.top_right",
+            "topRightRadius",
+            "corner_radii.top_right",
+        ],
+    },
+    RadiusFieldSpec {
+        bind_key: "corner_radius.bottom_right",
+        field_prop: "corner_radii.bottom_right",
+        accepted_keys: &[
+            "corner_radius.bottom_right",
+            "bottomRightRadius",
+            "corner_radii.bottom_right",
+        ],
+    },
+    RadiusFieldSpec {
+        bind_key: "corner_radius.bottom_left",
+        field_prop: "corner_radii.bottom_left",
+        accepted_keys: &[
+            "corner_radius.bottom_left",
+            "bottomLeftRadius",
+            "corner_radii.bottom_left",
+        ],
+    },
+];
+
+pub(crate) fn radius_fields_for(radii: &CornerRadii) -> [(RadiusFieldSpec, f32); 4] {
+    [
+        (RADIUS_FIELD_SPECS[0], radii.top_left),
+        (RADIUS_FIELD_SPECS[1], radii.top_right),
+        (RADIUS_FIELD_SPECS[2], radii.bottom_right),
+        (RADIUS_FIELD_SPECS[3], radii.bottom_left),
+    ]
+}
+
+const SPACING_GAP_SPEC: SpacingFieldSpec = SpacingFieldSpec {
+    bind_key: "gap",
+    field_prop: "auto_layout.gap",
+    accepted_keys: &["gap", "item_spacing", "itemSpacing", "auto_layout.gap"],
+};
+const SPACING_PADDING_TOP_SPEC: SpacingFieldSpec = SpacingFieldSpec {
+    bind_key: "padding.top",
+    field_prop: "auto_layout.padding.top",
+    accepted_keys: &[
+        "padding",
+        "padding.top",
+        "paddingTop",
+        "auto_layout.padding.top",
+    ],
+};
+const SPACING_PADDING_RIGHT_SPEC: SpacingFieldSpec = SpacingFieldSpec {
+    bind_key: "padding.right",
+    field_prop: "auto_layout.padding.right",
+    accepted_keys: &[
+        "padding",
+        "padding.right",
+        "paddingRight",
+        "auto_layout.padding.right",
+    ],
+};
+const SPACING_PADDING_BOTTOM_SPEC: SpacingFieldSpec = SpacingFieldSpec {
+    bind_key: "padding.bottom",
+    field_prop: "auto_layout.padding.bottom",
+    accepted_keys: &[
+        "padding",
+        "padding.bottom",
+        "paddingBottom",
+        "auto_layout.padding.bottom",
+    ],
+};
+const SPACING_PADDING_LEFT_SPEC: SpacingFieldSpec = SpacingFieldSpec {
+    bind_key: "padding.left",
+    field_prop: "auto_layout.padding.left",
+    accepted_keys: &[
+        "padding",
+        "padding.left",
+        "paddingLeft",
+        "auto_layout.padding.left",
+    ],
+};
+const SPACING_COUNTER_AXIS_SPEC: SpacingFieldSpec = SpacingFieldSpec {
+    bind_key: "counter_axis_spacing",
+    field_prop: "auto_layout.counter_axis_spacing",
+    accepted_keys: &[
+        "counter_axis_spacing",
+        "counterAxisSpacing",
+        "auto_layout.counter_axis_spacing",
+    ],
+};
+
+pub(crate) fn spacing_fields_for(al: &AutoLayout) -> Vec<(SpacingFieldSpec, f32)> {
+    let mut fields = Vec::with_capacity(6);
+    fields.push((SPACING_GAP_SPEC, al.gap));
+    fields.push((SPACING_PADDING_TOP_SPEC, al.padding.top));
+    fields.push((SPACING_PADDING_RIGHT_SPEC, al.padding.right));
+    fields.push((SPACING_PADDING_BOTTOM_SPEC, al.padding.bottom));
+    fields.push((SPACING_PADDING_LEFT_SPEC, al.padding.left));
+    if let Some(cas) = al.counter_axis_spacing {
+        fields.push((SPACING_COUNTER_AXIS_SPEC, cas));
+    }
+    fields
+}
+
 pub fn detect_overlaps(
     _doc: &AkDesignDocument,
     resolved: &ResolvedView,
     config: &LintConfig,
 ) -> OverlapAnalysis {
     let mut analysis = OverlapAnalysis::default();
+    let enabled_sibling = config.is_rule_enabled(RULE_NO_OVERLAPPING_SIBLINGS);
+    let enabled_overflow = config.is_rule_enabled(RULE_NO_PARENT_OVERFLOW);
+    if !enabled_sibling && !enabled_overflow {
+        return analysis;
+    }
+
+    let max_checks = config.max_overlap_checks.min(MAX_OVERLAP_CHECKS);
+    let max_reports = config.max_overlap_reports.min(MAX_OVERLAP_REPORTS);
     let eps = config.overlap_epsilon.max(0.0);
     let overflow_tol = config.overflow_tolerance.max(0.0);
 
@@ -225,9 +367,16 @@ pub fn detect_overlaps(
             continue;
         }
         let parent_bx = resolved.layout.get(parent_occ).copied();
-        let check_overflow = !parent_inst.effective_node.clips_content;
+        let check_overflow = enabled_overflow && !parent_inst.effective_node.clips_content;
+        if !check_overflow && !enabled_sibling {
+            continue;
+        }
 
-        let mut intervals: Vec<SiblingInterval<'_>> = Vec::with_capacity(child_occs.len());
+        let mut intervals: Vec<SiblingInterval<'_>> = if enabled_sibling {
+            Vec::with_capacity(child_occs.len())
+        } else {
+            Vec::new()
+        };
         for child_occ in child_occs {
             let Some(child_inst) = resolved.instances.get(child_occ) else {
                 continue;
@@ -253,7 +402,7 @@ pub fn detect_overlaps(
                 && pbx.width > 0.0
                 && pbx.height > 0.0
             {
-                if analysis.checks_performed >= config.max_overlap_checks {
+                if analysis.checks_performed >= max_checks {
                     analysis.truncated = true;
                     return analysis;
                 }
@@ -266,7 +415,7 @@ pub fn detect_overlaps(
                     || c_max_x > p_max_x + overflow_tol
                     || c_max_y > p_max_y + overflow_tol;
                 if overflows {
-                    if analysis.reports.len() >= config.max_overlap_reports {
+                    if analysis.reports.len() >= max_reports {
                         analysis.truncated = true;
                         return analysis;
                     }
@@ -285,13 +434,19 @@ pub fn detect_overlaps(
                 }
             }
 
-            intervals.push(SiblingInterval {
-                occ_id: child_occ,
-                min_x: bx.x,
-                min_y: bx.y,
-                max_x: bx.x + bx.width,
-                max_y: bx.y + bx.height,
-            });
+            if enabled_sibling {
+                intervals.push(SiblingInterval {
+                    occ_id: child_occ,
+                    min_x: bx.x,
+                    min_y: bx.y,
+                    max_x: bx.x + bx.width,
+                    max_y: bx.y + bx.height,
+                });
+            }
+        }
+
+        if !enabled_sibling {
+            continue;
         }
 
         // Sweep siblings sorted by min_x and prune expired intervals to avoid quadratic scans.
@@ -305,7 +460,7 @@ pub fn detect_overlaps(
         for cur in intervals {
             active.retain(|item| item.max_x > cur.min_x + eps);
             for prev in &active {
-                if analysis.checks_performed >= config.max_overlap_checks {
+                if analysis.checks_performed >= max_checks {
                     analysis.truncated = true;
                     return analysis;
                 }
@@ -314,7 +469,7 @@ pub fn detect_overlaps(
                 let ix = prev.max_x.min(cur.max_x) - prev.min_x.max(cur.min_x);
                 let iy = prev.max_y.min(cur.max_y) - prev.min_y.max(cur.min_y);
                 if ix > eps && iy > eps {
-                    if analysis.reports.len() >= config.max_overlap_reports {
+                    if analysis.reports.len() >= max_reports {
                         analysis.truncated = true;
                         return analysis;
                     }
@@ -933,40 +1088,11 @@ pub(crate) fn run_rules(
             && al.mode != LayoutMode::None
             && config.spacing_grid > 0.0
         {
-            let mut checks: Vec<(&str, f32, &[&str])> = vec![
-                ("gap", al.gap, &["gap", "auto_layout.gap"]),
-                (
-                    "padding.top",
-                    al.padding.top,
-                    &["padding", "padding.top", "auto_layout.padding.top"],
-                ),
-                (
-                    "padding.right",
-                    al.padding.right,
-                    &["padding", "padding.right", "auto_layout.padding.right"],
-                ),
-                (
-                    "padding.bottom",
-                    al.padding.bottom,
-                    &["padding", "padding.bottom", "auto_layout.padding.bottom"],
-                ),
-                (
-                    "padding.left",
-                    al.padding.left,
-                    &["padding", "padding.left", "auto_layout.padding.left"],
-                ),
-            ];
-            if let Some(cas) = al.counter_axis_spacing {
-                checks.push((
-                    "counter_axis_spacing",
-                    cas,
-                    &["counter_axis_spacing", "auto_layout.counter_axis_spacing"],
-                ));
-            }
-            for (label, val, binding_keys) in checks {
-                if val <= 0.0 || has_binding(node, binding_keys) {
+            for (spec, val) in spacing_fields_for(al) {
+                if val <= 0.0 || has_binding(node, spec.accepted_keys) {
                     continue;
                 }
+                let label = spec.bind_key;
                 if !is_on_grid(val, config.spacing_grid, 1e-2) {
                     let hint = if let Some((tok_name, _)) =
                         find_matching_float_token(val, &spacing_tokens, 1e-2)
@@ -996,32 +1122,10 @@ pub(crate) fn run_rules(
         }
 
         if config.is_rule_enabled(RULE_CONSISTENT_RADIUS)
-            && !has_binding(node, &["corner_radii", "corner_radius", "radius"])
+            && !has_binding(node, RADIUS_SHORTHAND_BINDING_KEYS)
         {
-            let corners: [(&str, f32, &[&str]); 4] = [
-                (
-                    "top_left",
-                    node.corner_radii.top_left,
-                    &["corner_radii.top_left"],
-                ),
-                (
-                    "top_right",
-                    node.corner_radii.top_right,
-                    &["corner_radii.top_right"],
-                ),
-                (
-                    "bottom_right",
-                    node.corner_radii.bottom_right,
-                    &["corner_radii.bottom_right"],
-                ),
-                (
-                    "bottom_left",
-                    node.corner_radii.bottom_left,
-                    &["corner_radii.bottom_left"],
-                ),
-            ];
-            for (corner, radius, keys) in corners {
-                if radius <= 0.0 || has_binding(node, keys) {
+            for (spec, radius) in radius_fields_for(&node.corner_radii) {
+                if radius <= 0.0 || has_binding(node, spec.accepted_keys) {
                     continue;
                 }
                 let tok_match = find_matching_float_token(
@@ -1041,14 +1145,17 @@ pub(crate) fn run_rules(
                         doc,
                         source_index,
                         format!(
-                            "Node `{}` corner `{corner}` radius {radius:.1}px is unbound and matches token `{tok_name}`",
-                            node.name
+                            "Node `{}` corner `{}` radius {radius:.1}px is unbound and matches token `{tok_name}`",
+                            node.name,
+                            spec.bind_key
+                                .strip_prefix("corner_radius.")
+                                .unwrap_or(spec.bind_key)
                         ),
-                        Some(format!("Bind `corner_radii.{corner}` to token `{tok_name}`")),
+                        Some(format!("Bind `{}` to token `{tok_name}`", spec.bind_key)),
                     ));
                 } else if !on_scale {
                     let hint = nearest_scale_value(radius, &config.radius_scale).map(|s| {
-                        format!("Snap `corner_radii.{corner}` to nearest scale value {s:.0}px")
+                        format!("Snap `{}` to nearest scale value {s:.0}px", spec.bind_key)
                     });
                     issues.push(make_issue(
                         RULE_CONSISTENT_RADIUS,
@@ -1057,8 +1164,11 @@ pub(crate) fn run_rules(
                         doc,
                         source_index,
                         format!(
-                            "Node `{}` corner `{corner}` radius {radius:.1}px is off the radius scale",
-                            node.name
+                            "Node `{}` corner `{}` radius {radius:.1}px is off the radius scale",
+                            node.name,
+                            spec.bind_key
+                                .strip_prefix("corner_radius.")
+                                .unwrap_or(spec.bind_key)
                         ),
                         hint,
                     ));
@@ -1223,13 +1333,15 @@ pub(crate) fn run_rules(
             if config.is_rule_enabled(RULE_WCAG_CONTRAST)
                 && node.opacity > 0.0
                 && !text.content.trim().is_empty()
+                && contrast::has_visible_ancestor_chain(occ_id, doc, resolved)
             {
-                let bg = contrast::resolve_effective_background(occ_id, doc, resolved);
                 let has_uncovered = has_uncovered_text(&text.content, &text.runs, true);
                 if has_uncovered
                     && let Some(fg) = contrast::resolve_text_foreground(occ_id, node, resolved)
                 {
-                    let ratio = contrast::contrast_ratio(fg, bg);
+                    let (eff_fg, eff_bg) =
+                        contrast::resolve_effective_text_pair(occ_id, fg, doc, resolved);
+                    let ratio = contrast::contrast_ratio(eff_fg, eff_bg);
                     let font_size = text.default_style.font_size;
                     let weight = text.default_style.font.weight;
                     let threshold = contrast::required_contrast_ratio(font_size, weight);
@@ -1248,8 +1360,8 @@ pub(crate) fn run_rules(
                             format!(
                                 "Text node `{}` contrast ratio {ratio:.2}:1 is below WCAG AA {threshold:.1}:1 ({size_label} text, fg {}, bg {})",
                                 node.name,
-                                fg.to_hex_string(),
-                                bg.to_hex_string()
+                                eff_fg.to_hex_string(),
+                                eff_bg.to_hex_string()
                             ),
                             Some(format!(
                                 "Adjust foreground or background color to achieve at least {threshold:.1}:1 contrast"
@@ -1275,7 +1387,9 @@ pub(crate) fn run_rules(
                         } else {
                             text.default_style.font.weight
                         };
-                        let ratio = contrast::contrast_ratio(run_fg, bg);
+                        let (eff_fg, eff_bg) =
+                            contrast::resolve_effective_text_pair(occ_id, run_fg, doc, resolved);
+                        let ratio = contrast::contrast_ratio(eff_fg, eff_bg);
                         let threshold = contrast::required_contrast_ratio(font_size, weight);
                         if ratio < threshold {
                             let size_label = if contrast::is_large_text(font_size, weight) {
@@ -1294,8 +1408,8 @@ pub(crate) fn run_rules(
                                     node.name,
                                     run.start,
                                     run.end,
-                                    run_fg.to_hex_string(),
-                                    bg.to_hex_string()
+                                    eff_fg.to_hex_string(),
+                                    eff_bg.to_hex_string()
                                 ),
                                 Some(format!(
                                     "Adjust foreground or background color of span[{run_idx}] to achieve at least {threshold:.1}:1 contrast"
@@ -1355,4 +1469,348 @@ pub(crate) fn run_rules(
     }
 
     (issues, overlaps)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{ExpandedInstance, PageMeta};
+
+    fn make_doc_with_page() -> (AkDesignDocument, ResolvedView) {
+        let mut doc = AkDesignDocument {
+            name: "rules-test".to_owned(),
+            version: 1,
+            pages: vec![PageMeta {
+                id: NodeId::new("page-1"),
+                name: "Main".to_owned(),
+                background: Some(ColorRgba::new(1.0, 1.0, 1.0, 1.0)),
+                root_children: Vec::new(),
+            }],
+            ..AkDesignDocument::default()
+        };
+        let mut resolved = ResolvedView::default();
+        insert_node(
+            &mut doc,
+            &mut resolved,
+            NodeRecord {
+                id: NodeId::new("page-1"),
+                name: "Main".to_owned(),
+                kind: NodeKind::Canvas,
+                ..NodeRecord::default()
+            },
+            None,
+            None,
+        );
+        (doc, resolved)
+    }
+
+    fn insert_node(
+        doc: &mut AkDesignDocument,
+        resolved: &mut ResolvedView,
+        node: NodeRecord,
+        parent: Option<&str>,
+        layout: Option<LayoutBox>,
+    ) {
+        let id = node.id.clone();
+        let occ = OccurrenceId::new(id.as_str());
+        let mut stored = node;
+        stored.parent = parent.map(NodeId::new);
+        if let Some(pid) = parent {
+            doc.nodes
+                .get_mut(&NodeId::new(pid))
+                .expect("parent in doc")
+                .children
+                .push(id.clone());
+            resolved
+                .instances
+                .get_mut(&OccurrenceId::new(pid))
+                .expect("parent in resolved")
+                .children
+                .push(occ.clone());
+        }
+        let inst = ExpandedInstance {
+            occurrence_id: occ.clone(),
+            source_node_id: id.clone(),
+            component_id: stored.component_id.clone(),
+            parent: parent.map(OccurrenceId::new),
+            children: Vec::new(),
+            effective_node: stored.clone(),
+        };
+        doc.nodes.insert(id, stored);
+        resolved.instances.insert(occ.clone(), inst);
+        if let Some(bx) = layout {
+            resolved.layout.insert(occ, bx);
+        }
+    }
+
+    #[test]
+    fn disabled_overlap_rule_does_not_starve_enabled_rule() {
+        let (mut doc, mut res) = make_doc_with_page();
+        insert_node(
+            &mut doc,
+            &mut res,
+            NodeRecord {
+                id: NodeId::new("parent-a"),
+                name: "OverflowParent".to_owned(),
+                kind: NodeKind::Frame,
+                clips_content: false,
+                width: 50.0,
+                height: 50.0,
+                ..NodeRecord::default()
+            },
+            Some("page-1"),
+            Some(LayoutBox {
+                x: 0.0,
+                y: 0.0,
+                width: 50.0,
+                height: 50.0,
+                ..LayoutBox::default()
+            }),
+        );
+        for i in 0..600 {
+            let x = 100.0 + (i as f32) * 60.0;
+            insert_node(
+                &mut doc,
+                &mut res,
+                NodeRecord {
+                    id: NodeId::new(format!("ov-{i:03}")),
+                    name: format!("OverflowChild{i}"),
+                    kind: NodeKind::Rectangle,
+                    width: 50.0,
+                    height: 50.0,
+                    ..NodeRecord::default()
+                },
+                Some("parent-a"),
+                Some(LayoutBox {
+                    x,
+                    y: 0.0,
+                    width: 50.0,
+                    height: 50.0,
+                    ..LayoutBox::default()
+                }),
+            );
+        }
+        insert_node(
+            &mut doc,
+            &mut res,
+            NodeRecord {
+                id: NodeId::new("parent-b"),
+                name: "SiblingParent".to_owned(),
+                kind: NodeKind::Frame,
+                clips_content: true,
+                width: 100.0,
+                height: 100.0,
+                ..NodeRecord::default()
+            },
+            Some("page-1"),
+            Some(LayoutBox {
+                x: 0.0,
+                y: 200.0,
+                width: 100.0,
+                height: 100.0,
+                ..LayoutBox::default()
+            }),
+        );
+        for id in ["sib-1", "sib-2"] {
+            insert_node(
+                &mut doc,
+                &mut res,
+                NodeRecord {
+                    id: NodeId::new(id),
+                    name: id.to_owned(),
+                    kind: NodeKind::Rectangle,
+                    width: 50.0,
+                    height: 50.0,
+                    ..NodeRecord::default()
+                },
+                Some("parent-b"),
+                Some(LayoutBox {
+                    x: 10.0,
+                    y: 210.0,
+                    width: 50.0,
+                    height: 50.0,
+                    ..LayoutBox::default()
+                }),
+            );
+        }
+
+        let mut cfg = LintConfig::default();
+        cfg.disabled_rules
+            .insert(RULE_NO_PARENT_OVERFLOW.to_owned());
+        let analysis = detect_overlaps(&doc, &res, &cfg);
+        assert!(!analysis.truncated);
+        assert!(analysis.reports.iter().all(|r| r.kind == "sibling-overlap"));
+        assert_eq!(analysis.reports.len(), 1);
+        let (issues, _) = run_rules(&doc, &res, None, &cfg);
+        assert!(!issues.iter().any(|i| i.rule == RULE_NO_PARENT_OVERFLOW));
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.rule == RULE_NO_OVERLAPPING_SIBLINGS)
+        );
+
+        let (mut doc2, mut res2) = make_doc_with_page();
+        insert_node(
+            &mut doc2,
+            &mut res2,
+            NodeRecord {
+                id: NodeId::new("parent-c"),
+                name: "StackedSiblings".to_owned(),
+                kind: NodeKind::Frame,
+                clips_content: true,
+                width: 100.0,
+                height: 100.0,
+                ..NodeRecord::default()
+            },
+            Some("page-1"),
+            Some(LayoutBox {
+                x: 0.0,
+                y: 0.0,
+                width: 100.0,
+                height: 100.0,
+                ..LayoutBox::default()
+            }),
+        );
+        for i in 0..600 {
+            insert_node(
+                &mut doc2,
+                &mut res2,
+                NodeRecord {
+                    id: NodeId::new(format!("stack-{i:03}")),
+                    name: format!("Stacked{i}"),
+                    kind: NodeKind::Rectangle,
+                    width: 50.0,
+                    height: 50.0,
+                    ..NodeRecord::default()
+                },
+                Some("parent-c"),
+                Some(LayoutBox {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 50.0,
+                    height: 50.0,
+                    ..LayoutBox::default()
+                }),
+            );
+        }
+        insert_node(
+            &mut doc2,
+            &mut res2,
+            NodeRecord {
+                id: NodeId::new("parent-d"),
+                name: "OverflowParentD".to_owned(),
+                kind: NodeKind::Frame,
+                clips_content: false,
+                width: 50.0,
+                height: 50.0,
+                ..NodeRecord::default()
+            },
+            Some("page-1"),
+            Some(LayoutBox {
+                x: 0.0,
+                y: 200.0,
+                width: 50.0,
+                height: 50.0,
+                ..LayoutBox::default()
+            }),
+        );
+        insert_node(
+            &mut doc2,
+            &mut res2,
+            NodeRecord {
+                id: NodeId::new("child-d"),
+                name: "OverflowChildD".to_owned(),
+                kind: NodeKind::Rectangle,
+                width: 50.0,
+                height: 50.0,
+                ..NodeRecord::default()
+            },
+            Some("parent-d"),
+            Some(LayoutBox {
+                x: 100.0,
+                y: 200.0,
+                width: 50.0,
+                height: 50.0,
+                ..LayoutBox::default()
+            }),
+        );
+
+        let mut cfg_no_sib = LintConfig::default();
+        cfg_no_sib
+            .disabled_rules
+            .insert(RULE_NO_OVERLAPPING_SIBLINGS.to_owned());
+        let analysis2 = detect_overlaps(&doc2, &res2, &cfg_no_sib);
+        assert!(!analysis2.truncated);
+        assert!(
+            analysis2
+                .reports
+                .iter()
+                .all(|r| r.kind == "parent-overflow")
+        );
+        assert_eq!(analysis2.reports.len(), 1);
+        let (issues2, _) = run_rules(&doc2, &res2, None, &cfg_no_sib);
+        assert!(
+            !issues2
+                .iter()
+                .any(|i| i.rule == RULE_NO_OVERLAPPING_SIBLINGS)
+        );
+        assert!(issues2.iter().any(|i| i.rule == RULE_NO_PARENT_OVERFLOW));
+    }
+
+    #[test]
+    fn overlap_caps_clamp_to_fixed_maxima() {
+        let (mut doc, mut res) = make_doc_with_page();
+        insert_node(
+            &mut doc,
+            &mut res,
+            NodeRecord {
+                id: NodeId::new("grid"),
+                name: "Grid".to_owned(),
+                kind: NodeKind::Frame,
+                clips_content: true,
+                width: 100.0,
+                height: 100.0,
+                ..NodeRecord::default()
+            },
+            Some("page-1"),
+            Some(LayoutBox {
+                x: 0.0,
+                y: 0.0,
+                width: 100.0,
+                height: 100.0,
+                ..LayoutBox::default()
+            }),
+        );
+        for i in 0..600 {
+            insert_node(
+                &mut doc,
+                &mut res,
+                NodeRecord {
+                    id: NodeId::new(format!("tile-{i:03}")),
+                    name: format!("Tile{i}"),
+                    kind: NodeKind::Rectangle,
+                    width: 50.0,
+                    height: 50.0,
+                    ..NodeRecord::default()
+                },
+                Some("grid"),
+                Some(LayoutBox {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 50.0,
+                    height: 50.0,
+                    ..LayoutBox::default()
+                }),
+            );
+        }
+
+        let cfg = LintConfig {
+            max_overlap_checks: MAX_OVERLAP_CHECKS * 10,
+            max_overlap_reports: MAX_OVERLAP_REPORTS * 10,
+            ..LintConfig::default()
+        };
+        let analysis = detect_overlaps(&doc, &res, &cfg);
+        assert!(analysis.truncated);
+        assert_eq!(analysis.reports.len(), MAX_OVERLAP_REPORTS);
+    }
 }

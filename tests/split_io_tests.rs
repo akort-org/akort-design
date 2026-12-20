@@ -8,12 +8,15 @@ use akort_design::ir::{
     FilePrecondition, GridPlacement, InstanceOverride, LayoutMode, ModuleKind, NodeId, NodeKind,
     NodeRecord, OccurrenceId, OverrideValue, Padding, PageMeta, Paint, PaintKind, ParseMode,
     ParsedModule, PreservedFigData, ProjectManifest, RawBlobRef, SharedStyle, SharedStyleKind,
-    SizingMode, SourceId, SplitProject, TextData, TextStyle, Transform2D, UseDecl,
+    SizingMode, SourceId, SplitProject, Stroke, TextData, TextStyle, Transform2D, UseDecl,
     VariableBindings, VariableCollection, VariableDef, VariableMode, VariableType, VariableValue,
     VectorData, WireGuid,
 };
 use akort_design::lang::{AkDesignFormatter, AkDesignParser};
-use akort_design::limits::MAX_SOURCE_BYTES;
+use akort_design::limits::{
+    MAX_ARTBOARDS, MAX_AST_DEPTH, MAX_IMAGE_ENCODED_BYTES, MAX_NODES, MAX_PROJECT_FILES,
+    MAX_PROJECT_TOTAL_BYTES, MAX_SOURCE_BYTES,
+};
 use akort_design::linker::{link_project, load_project_graph, parse_manifest_toml};
 use akort_design::scene::expand_scene;
 use akort_design::split_io::{
@@ -21,7 +24,7 @@ use akort_design::split_io::{
     populate_baseline_digests, split_import, sync_back, sync_back_with_assets,
     validate_merged_modules,
 };
-use akort_design::traits::DesignFormatter;
+use akort_design::traits::{DesignFormatter, DesignParser};
 use tempfile::TempDir;
 
 struct MockFormatter {
@@ -779,13 +782,59 @@ fn sync_back_routes_by_source_id_and_wire_guid_with_preconditions() {
     );
     let refreshed_sidecar: PreservedFigData =
         serde_json::from_slice(&refreshed_sidecar_write.contents).expect("parse refreshed");
-    assert_ne!(
+    let edited_digests = compute_baseline_digests(&edited);
+    let hero_title_id = NodeId::new("screen.home.hero.title");
+    assert!(
         refreshed_sidecar
             .baseline_node_digests
-            .get(&NodeId::new("screen.home.hero.title")),
+            .contains_key(&hero_title_id)
+    );
+    assert_eq!(
+        refreshed_sidecar.baseline_node_digests.get(&hero_title_id),
+        initial_sidecar.baseline_node_digests.get(&hero_title_id)
+    );
+    assert_ne!(
+        refreshed_sidecar.baseline_node_digests.get(&hero_title_id),
+        edited_digests.nodes.get(&hero_title_id)
+    );
+    assert_eq!(
+        refreshed_sidecar
+            .baseline_node_digests
+            .get(&NodeId::new("wire-4-1")),
         initial_sidecar
             .baseline_node_digests
-            .get(&NodeId::new("screen.home.hero.title"))
+            .get(&NodeId::new("note.scratch"))
+    );
+    assert_eq!(
+        refreshed_sidecar
+            .source_to_wire
+            .get(&NodeId::new("wire-4-1")),
+        Some(&WireGuid::new(4, 1))
+    );
+    assert!(
+        !refreshed_sidecar
+            .baseline_node_digests
+            .contains_key(&NodeId::new("note.scratch"))
+    );
+    assert!(
+        !refreshed_sidecar
+            .source_to_wire
+            .contains_key(&NodeId::new("note.scratch"))
+    );
+    assert!(
+        !refreshed_sidecar
+            .baseline_node_digests
+            .contains_key(&NodeId::new("screen.settings"))
+    );
+    assert!(
+        !refreshed_sidecar
+            .baseline_node_digests
+            .contains_key(&NodeId::new("screen.profile"))
+    );
+    assert!(
+        !refreshed_sidecar
+            .source_to_wire
+            .contains_key(&NodeId::new("screen.profile"))
     );
 
     // Missing existing digest for modified module must fail validation.
@@ -1665,9 +1714,37 @@ fn extract_component_prevents_id_collision_preserves_layout_and_validates_overri
     colliding_desc.parent = Some(hero_id.clone());
     doc.nodes.insert(colliding_desc_id.clone(), colliding_desc);
 
-    let formatter = MockFormatter::new();
+    let formatter = AkDesignFormatter::new();
+    let parser = AkDesignParser::new();
     let initial_plan = split_import(&doc, &assets, &formatter).expect("split import");
-    let (mut project, digests) = plan_to_split_project(&initial_plan, assets);
+    let temp = TempDir::new().expect("tempdir");
+    for write in &initial_plan.writes {
+        let full = temp.path().join(&write.rel_path);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).expect("mkdir");
+        }
+        std::fs::write(&full, &write.contents).expect("write initial");
+    }
+    let jailed = JailedFs::new(temp.path()).expect("jailed fs");
+    let initial_graph = load_project_graph(&jailed, &parser, "akdesign.toml", ParseMode::Strict)
+        .expect("load initial graph");
+    let mut project = SplitProject {
+        manifest: initial_graph.manifest.manifest.clone(),
+        modules: initial_graph
+            .modules
+            .iter()
+            .map(|(k, v)| (k.clone(), v.parsed.clone()))
+            .collect(),
+        preservation: initial_graph.preservation.clone(),
+        assets,
+    };
+    let mut digests = BTreeMap::new();
+    for rel_path in initial_graph.modules.keys() {
+        digests.insert(
+            rel_path.clone(),
+            jailed.stat_digest(rel_path).expect("stat initial module"),
+        );
+    }
 
     // 1. Extracting a bare Instance node must be rejected cleanly.
     assert!(matches!(
@@ -1716,7 +1793,7 @@ fn extract_component_prevents_id_collision_preserves_layout_and_validates_overri
     )
     .expect("extract component without collision");
 
-    let comp_mod: ParsedModule = serde_json::from_slice(
+    let comp_src = std::str::from_utf8(
         &plan
             .writes
             .iter()
@@ -1724,8 +1801,8 @@ fn extract_component_prevents_id_collision_preserves_layout_and_validates_overri
             .expect("comp write")
             .contents,
     )
-    .expect("parse comp");
-    let updated_home: ParsedModule = serde_json::from_slice(
+    .expect("utf8 comp");
+    let home_src = std::str::from_utf8(
         &plan
             .writes
             .iter()
@@ -1733,7 +1810,36 @@ fn extract_component_prevents_id_collision_preserves_layout_and_validates_overri
             .expect("home write")
             .contents,
     )
-    .expect("parse home");
+    .expect("utf8 home");
+    let comp_mod = parser
+        .parse(comp_src, ParseMode::Strict)
+        .expect("strict parse comp");
+    let updated_home = parser
+        .parse(home_src, ParseMode::Strict)
+        .expect("strict parse home");
+
+    for write in &plan.writes {
+        let full = temp.path().join(&write.rel_path);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).expect("mkdir");
+        }
+        std::fs::write(&full, &write.contents).expect("write extracted");
+    }
+    let extracted_graph = load_project_graph(&jailed, &parser, "akdesign.toml", ParseMode::Strict)
+        .expect("load extracted graph");
+    let linked = link_project(extracted_graph).expect("link extracted project");
+    assert_eq!(
+        linked.document.nodes[&NodeId::new("hero-card-2")].kind,
+        NodeKind::Component
+    );
+    assert_eq!(
+        linked.document.nodes[&colliding_desc_id].parent,
+        Some(NodeId::new("hero-card-2"))
+    );
+    assert_eq!(
+        linked.document.nodes[&hero_id].component_id,
+        Some(NodeId::new("hero-card-2"))
+    );
 
     // Descendant "hero-card" is preserved and root got disambiguated ID "hero-card-2".
     assert!(comp_mod.document.nodes.contains_key(&colliding_desc_id));
@@ -4750,4 +4856,1701 @@ fn f36_extract_component_wraps_drawable_non_container_nodes() {
             .map(|v| v.path_commands.as_slice()),
         Some(&["M 0 12 L 8 20 L 24 4".to_owned()][..])
     );
+}
+
+fn minimal_f37_project_with_owner(
+    owner_path: &str,
+    owner_kind: ModuleKind,
+    owner_uses: Vec<UseDecl>,
+    owner_nodes: BTreeMap<NodeId, NodeRecord>,
+    extra_modules: BTreeMap<String, ParsedModule>,
+) -> (SplitProject, BTreeMap<String, FileDigest>) {
+    let mut modules = extra_modules;
+    modules.insert(
+        owner_path.to_owned(),
+        ParsedModule {
+            kind: owner_kind,
+            rel_path: owner_path.to_owned(),
+            uses: owner_uses,
+            slots: BTreeMap::new(),
+            slot_fills: BTreeMap::new(),
+            document: AkDesignDocument {
+                name: "F37 Test".to_owned(),
+                version: 1,
+                color_profile: DocumentColorProfile::Srgb,
+                nodes: owner_nodes,
+                ..Default::default()
+            },
+            spans: BTreeMap::new(),
+            preservation_ref: None,
+        },
+    );
+    let mut digests = BTreeMap::new();
+    for (idx, path) in modules.keys().enumerate() {
+        digests.insert(
+            path.clone(),
+            make_digest((idx as u8) + 1, 1_700_000_000_000_000_000 + idx as i128),
+        );
+    }
+    (
+        SplitProject {
+            manifest: ProjectManifest {
+                name: "F37 Test".to_owned(),
+                ..Default::default()
+            },
+            modules,
+            preservation: None,
+            assets: AssetStore::new(),
+        },
+        digests,
+    )
+}
+
+#[test]
+fn f13_sync_back_binds_baselines_to_retained_figma_records() {
+    let (mut doc, assets) = build_rich_document();
+    doc.collections.insert(
+        "spacing".to_owned(),
+        VariableCollection {
+            name: "spacing".to_owned(),
+            default_mode: "default".to_owned(),
+            modes: vec![VariableMode {
+                id: "m1".to_owned(),
+                name: "default".to_owned(),
+            }],
+            variables: BTreeMap::from([(
+                "sm".to_owned(),
+                VariableDef {
+                    name: "sm".to_owned(),
+                    var_type: VariableType::Float,
+                    values_by_mode: BTreeMap::from([(
+                        "default".to_owned(),
+                        VariableValue::Float(8.0),
+                    )]),
+                    description: None,
+                },
+            )]),
+        },
+    );
+    doc.styles.insert(
+        "surface.muted".to_owned(),
+        SharedStyle {
+            name: "surface.muted".to_owned(),
+            kind: SharedStyleKind::Paint,
+            paints: vec![Paint {
+                kind: PaintKind::Solid {
+                    color: ColorRgba::new(0.8, 0.8, 0.8, 1.0),
+                    token_ref: None,
+                },
+                ..Paint::default()
+            }],
+            text_style: None,
+            effects: Vec::new(),
+        },
+    );
+
+    let retained_guids = [
+        WireGuid::new(0, 1),
+        WireGuid::new(3, 1),
+        WireGuid::new(3, 3),
+        WireGuid::new(4, 1),
+        WireGuid::new(5, 1),
+        WireGuid::new(10, 1),
+        WireGuid::new(10, 2),
+        WireGuid::new(10, 3),
+        WireGuid::new(11, 1),
+        WireGuid::new(11, 2),
+        WireGuid::new(11, 3),
+    ];
+    let preserved = doc.preserved.as_mut().expect("preserved");
+    preserved
+        .source_to_wire
+        .insert(NodeId::new("page.app"), WireGuid::new(0, 1));
+    preserved
+        .source_to_wire
+        .insert(NodeId::new("screen.home.hero.title"), WireGuid::new(3, 3));
+    preserved
+        .source_to_wire
+        .insert(NodeId::new("note.scratch"), WireGuid::new(4, 1));
+    preserved
+        .source_to_wire
+        .insert(NodeId::new("screen.settings"), WireGuid::new(5, 1));
+    preserved
+        .resource_guids
+        .insert("collection:colors".to_owned(), WireGuid::new(10, 1));
+    preserved.resource_guids.insert(
+        "variable:colors:brand.primary".to_owned(),
+        WireGuid::new(10, 2),
+    );
+    preserved
+        .resource_guids
+        .insert("style:surface.card".to_owned(), WireGuid::new(10, 3));
+    preserved
+        .resource_guids
+        .insert("collection:spacing".to_owned(), WireGuid::new(11, 1));
+    preserved
+        .resource_guids
+        .insert("variable:spacing:sm".to_owned(), WireGuid::new(11, 2));
+    preserved
+        .resource_guids
+        .insert("style:surface.muted".to_owned(), WireGuid::new(11, 3));
+    for wg in retained_guids {
+        preserved
+            .raw_node_changes
+            .insert(wg, serde_json::json!({"type": "FRAME"}));
+    }
+
+    let formatter = MockFormatter::new();
+    let initial_plan = split_import(&doc, &assets, &formatter).expect("split import");
+    let initial_sidecar: PreservedFigData = serde_json::from_slice(
+        &initial_plan
+            .writes
+            .iter()
+            .find(|w| w.rel_path == "preservation/fig-envelope.json")
+            .expect("initial sidecar")
+            .contents,
+    )
+    .expect("parse initial sidecar");
+    let (project, digests) = plan_to_split_project(&initial_plan, assets);
+
+    let mut edited = doc;
+    edited
+        .nodes
+        .get_mut(&NodeId::new("screen.home.hero.title"))
+        .expect("title")
+        .text
+        .as_mut()
+        .expect("text")
+        .content = "Edited Headline".to_owned();
+    edited
+        .collections
+        .get_mut("colors")
+        .expect("colors")
+        .variables
+        .get_mut("brand.primary")
+        .expect("brand.primary")
+        .values_by_mode
+        .insert(
+            "light".to_owned(),
+            VariableValue::Color(ColorRgba::new(0.9, 0.2, 0.1, 1.0)),
+        );
+    edited
+        .styles
+        .get_mut("surface.card")
+        .expect("surface.card")
+        .paints = vec![Paint {
+        kind: PaintKind::Solid {
+            color: ColorRgba::new(0.2, 0.2, 0.2, 1.0),
+            token_ref: None,
+        },
+        ..Paint::default()
+    }];
+
+    let mut renamed_note = edited
+        .nodes
+        .remove(&NodeId::new("note.scratch"))
+        .expect("note");
+    renamed_note.id = NodeId::new("note.renamed");
+    renamed_note.source_id = Some(SourceId::new("note.renamed").expect("valid source_id"));
+    edited.nodes.insert(renamed_note.id.clone(), renamed_note);
+    edited.pages[0].root_children = vec![
+        NodeId::new("sec.flows"),
+        NodeId::new("screen.home"),
+        NodeId::new("note.renamed"),
+        NodeId::new("screen.profile"),
+    ];
+
+    edited.nodes.remove(&NodeId::new("screen.settings"));
+    edited.collections.remove("spacing");
+    edited.styles.remove("surface.muted");
+
+    let mut profile = make_node(
+        "screen.profile",
+        "screen.profile",
+        NodeKind::Frame,
+        "Profile",
+    );
+    profile.is_artboard = true;
+    profile.width = 1440.0;
+    profile.height = 900.0;
+    edited.nodes.insert(profile.id.clone(), profile);
+    edited.collections.insert(
+        "radii".to_owned(),
+        VariableCollection {
+            name: "radii".to_owned(),
+            default_mode: "default".to_owned(),
+            modes: vec![VariableMode {
+                id: "m1".to_owned(),
+                name: "default".to_owned(),
+            }],
+            variables: BTreeMap::from([(
+                "md".to_owned(),
+                VariableDef {
+                    name: "md".to_owned(),
+                    var_type: VariableType::Float,
+                    values_by_mode: BTreeMap::from([(
+                        "default".to_owned(),
+                        VariableValue::Float(12.0),
+                    )]),
+                    description: None,
+                },
+            )]),
+        },
+    );
+    edited.styles.insert(
+        "surface.accent".to_owned(),
+        SharedStyle {
+            name: "surface.accent".to_owned(),
+            kind: SharedStyleKind::Paint,
+            paints: vec![Paint {
+                kind: PaintKind::Solid {
+                    color: ColorRgba::new(0.1, 0.7, 0.3, 1.0),
+                    token_ref: None,
+                },
+                ..Paint::default()
+            }],
+            text_style: None,
+            effects: Vec::new(),
+        },
+    );
+
+    let plan = sync_back(&edited, &project, &digests, &formatter).expect("sync back");
+    let refreshed: PreservedFigData = serde_json::from_slice(
+        &plan
+            .writes
+            .iter()
+            .find(|w| w.rel_path == "preservation/fig-envelope.json")
+            .expect("refreshed sidecar")
+            .contents,
+    )
+    .expect("parse refreshed sidecar");
+    let edited_digests = compute_baseline_digests(&edited);
+
+    let title_id = NodeId::new("screen.home.hero.title");
+    assert_eq!(
+        refreshed.baseline_node_digests.get(&title_id),
+        initial_sidecar.baseline_node_digests.get(&title_id)
+    );
+    assert_ne!(
+        refreshed.baseline_node_digests.get(&title_id),
+        edited_digests.nodes.get(&title_id)
+    );
+    assert_eq!(
+        refreshed.baseline_collection_digests.get("colors"),
+        initial_sidecar.baseline_collection_digests.get("colors")
+    );
+    assert_ne!(
+        refreshed.baseline_collection_digests.get("colors"),
+        edited_digests.collections.get("colors")
+    );
+    assert_eq!(
+        refreshed
+            .baseline_variable_digests
+            .get("colors.brand.primary"),
+        initial_sidecar
+            .baseline_variable_digests
+            .get("colors.brand.primary")
+    );
+    assert_ne!(
+        refreshed
+            .baseline_variable_digests
+            .get("colors.brand.primary"),
+        edited_digests.variables.get("colors.brand.primary")
+    );
+    assert_eq!(
+        refreshed.baseline_style_digests.get("surface.card"),
+        initial_sidecar.baseline_style_digests.get("surface.card")
+    );
+    assert_ne!(
+        refreshed.baseline_style_digests.get("surface.card"),
+        edited_digests.styles.get("surface.card")
+    );
+
+    assert_eq!(
+        refreshed
+            .baseline_node_digests
+            .get(&NodeId::new("note.renamed")),
+        initial_sidecar
+            .baseline_node_digests
+            .get(&NodeId::new("note.scratch"))
+    );
+    assert_eq!(
+        refreshed.source_to_wire.get(&NodeId::new("note.renamed")),
+        Some(&WireGuid::new(4, 1))
+    );
+    assert!(
+        !refreshed
+            .baseline_node_digests
+            .contains_key(&NodeId::new("note.scratch"))
+    );
+    assert!(
+        !refreshed
+            .source_to_wire
+            .contains_key(&NodeId::new("note.scratch"))
+    );
+    assert!(
+        !refreshed
+            .baseline_node_digests
+            .contains_key(&NodeId::new("screen.settings"))
+    );
+    assert!(
+        !refreshed
+            .baseline_collection_digests
+            .contains_key("spacing")
+    );
+    assert!(
+        !refreshed
+            .baseline_variable_digests
+            .contains_key("spacing.sm")
+    );
+    assert!(
+        !refreshed
+            .baseline_style_digests
+            .contains_key("surface.muted")
+    );
+
+    assert!(
+        !refreshed
+            .baseline_node_digests
+            .contains_key(&NodeId::new("screen.profile"))
+    );
+    assert!(
+        !refreshed
+            .source_to_wire
+            .contains_key(&NodeId::new("screen.profile"))
+    );
+    assert!(!refreshed.baseline_collection_digests.contains_key("radii"));
+    assert!(!refreshed.baseline_variable_digests.contains_key("radii.md"));
+    assert!(
+        !refreshed
+            .baseline_style_digests
+            .contains_key("surface.accent")
+    );
+    assert_eq!(
+        refreshed.source_to_wire.get(&NodeId::new("page.app")),
+        Some(&WireGuid::new(0, 1))
+    );
+}
+
+#[test]
+fn f13_sync_back_unpopulated_baselines_derive_from_pre_edit_project_only() {
+    let (mut doc, assets) = build_rich_document();
+    let preserved = doc.preserved.as_mut().expect("preserved");
+    preserved
+        .source_to_wire
+        .insert(NodeId::new("screen.home.hero.title"), WireGuid::new(3, 3));
+    preserved
+        .resource_guids
+        .insert("collection:colors".to_owned(), WireGuid::new(10, 1));
+    preserved.resource_guids.insert(
+        "variable:colors:brand.primary".to_owned(),
+        WireGuid::new(10, 2),
+    );
+    preserved
+        .resource_guids
+        .insert("style:surface.card".to_owned(), WireGuid::new(10, 3));
+    for wg in [
+        WireGuid::new(3, 1),
+        WireGuid::new(3, 3),
+        WireGuid::new(10, 1),
+        WireGuid::new(10, 2),
+        WireGuid::new(10, 3),
+    ] {
+        preserved
+            .raw_node_changes
+            .insert(wg, serde_json::json!({"type": "FRAME"}));
+    }
+
+    let formatter = MockFormatter::new();
+    let initial_plan = split_import(&doc, &assets, &formatter).expect("split import");
+    let (mut project, digests) = plan_to_split_project(&initial_plan, assets);
+    if let Some(pp) = project.preservation.as_mut() {
+        pp.baseline_node_digests.clear();
+        pp.baseline_collection_digests.clear();
+        pp.baseline_variable_digests.clear();
+        pp.baseline_style_digests.clear();
+    }
+
+    let pre_edit_digests = compute_baseline_digests(&doc);
+    let mut edited = doc;
+    if let Some(ep) = edited.preserved.as_mut() {
+        ep.baseline_node_digests.clear();
+        ep.baseline_collection_digests.clear();
+        ep.baseline_variable_digests.clear();
+        ep.baseline_style_digests.clear();
+    }
+    edited
+        .nodes
+        .get_mut(&NodeId::new("screen.home.hero.title"))
+        .expect("title")
+        .text
+        .as_mut()
+        .expect("text")
+        .content = "Post-edit Headline".to_owned();
+    let mut profile = make_node(
+        "screen.profile",
+        "screen.profile",
+        NodeKind::Frame,
+        "Profile",
+    );
+    profile.is_artboard = true;
+    profile.width = 1440.0;
+    profile.height = 900.0;
+    edited.nodes.insert(profile.id.clone(), profile);
+    edited.pages[0]
+        .root_children
+        .push(NodeId::new("screen.profile"));
+    edited.collections.insert(
+        "newcol".to_owned(),
+        VariableCollection {
+            name: "newcol".to_owned(),
+            default_mode: "default".to_owned(),
+            modes: vec![VariableMode {
+                id: "m1".to_owned(),
+                name: "default".to_owned(),
+            }],
+            variables: BTreeMap::from([(
+                "tok".to_owned(),
+                VariableDef {
+                    name: "tok".to_owned(),
+                    var_type: VariableType::Float,
+                    values_by_mode: BTreeMap::from([(
+                        "default".to_owned(),
+                        VariableValue::Float(4.0),
+                    )]),
+                    description: None,
+                },
+            )]),
+        },
+    );
+    edited.styles.insert(
+        "new.style".to_owned(),
+        SharedStyle {
+            name: "new.style".to_owned(),
+            kind: SharedStyleKind::Paint,
+            paints: vec![Paint::default()],
+            text_style: None,
+            effects: Vec::new(),
+        },
+    );
+
+    let plan = sync_back(&edited, &project, &digests, &formatter).expect("sync back");
+    let refreshed: PreservedFigData = serde_json::from_slice(
+        &plan
+            .writes
+            .iter()
+            .find(|w| w.rel_path == "preservation/fig-envelope.json")
+            .expect("refreshed sidecar")
+            .contents,
+    )
+    .expect("parse refreshed sidecar");
+    let edited_digests = compute_baseline_digests(&edited);
+
+    let title_id = NodeId::new("screen.home.hero.title");
+    assert_eq!(
+        refreshed.baseline_node_digests.get(&title_id),
+        pre_edit_digests.nodes.get(&title_id)
+    );
+    assert_ne!(
+        refreshed.baseline_node_digests.get(&title_id),
+        edited_digests.nodes.get(&title_id)
+    );
+    assert_eq!(
+        refreshed.baseline_collection_digests.get("colors"),
+        pre_edit_digests.collections.get("colors")
+    );
+    assert_eq!(
+        refreshed
+            .baseline_variable_digests
+            .get("colors.brand.primary"),
+        pre_edit_digests.variables.get("colors.brand.primary")
+    );
+    assert_eq!(
+        refreshed.baseline_style_digests.get("surface.card"),
+        pre_edit_digests.styles.get("surface.card")
+    );
+
+    assert!(
+        !refreshed
+            .baseline_node_digests
+            .contains_key(&NodeId::new("note.scratch"))
+    );
+    assert!(
+        !refreshed
+            .baseline_node_digests
+            .contains_key(&NodeId::new("screen.profile"))
+    );
+    assert!(!refreshed.baseline_collection_digests.contains_key("newcol"));
+    assert!(
+        !refreshed
+            .baseline_variable_digests
+            .contains_key("newcol.tok")
+    );
+    assert!(!refreshed.baseline_style_digests.contains_key("new.style"));
+}
+
+#[test]
+fn f13_split_import_preserves_existing_retained_baselines() {
+    let (mut doc, assets) = build_rich_document();
+    {
+        let preserved = doc.preserved.as_mut().expect("preserved");
+        preserved
+            .source_to_wire
+            .insert(NodeId::new("screen.home.hero.title"), WireGuid::new(3, 3));
+        preserved
+            .resource_guids
+            .insert("collection:colors".to_owned(), WireGuid::new(10, 1));
+        preserved.resource_guids.insert(
+            "variable:colors:brand.primary".to_owned(),
+            WireGuid::new(10, 2),
+        );
+        preserved
+            .resource_guids
+            .insert("style:surface.card".to_owned(), WireGuid::new(10, 3));
+        for wg in [
+            WireGuid::new(3, 1),
+            WireGuid::new(3, 3),
+            WireGuid::new(10, 1),
+            WireGuid::new(10, 2),
+            WireGuid::new(10, 3),
+        ] {
+            preserved
+                .raw_node_changes
+                .insert(wg, serde_json::json!({"type": "FRAME"}));
+        }
+    }
+    let mut initial_preserved = doc.preserved.clone().expect("preserved");
+    populate_baseline_digests(&mut initial_preserved, &doc);
+    doc.preserved = Some(initial_preserved.clone());
+
+    doc.nodes
+        .get_mut(&NodeId::new("screen.home.hero.title"))
+        .expect("title")
+        .text
+        .as_mut()
+        .expect("text")
+        .content = "Edited After Import".to_owned();
+    doc.collections
+        .get_mut("colors")
+        .expect("colors")
+        .variables
+        .get_mut("brand.primary")
+        .expect("var")
+        .values_by_mode
+        .insert(
+            "light".to_owned(),
+            VariableValue::Color(ColorRgba::new(0.8, 0.1, 0.2, 1.0)),
+        );
+    doc.styles.get_mut("surface.card").expect("style").paints = vec![Paint {
+        kind: PaintKind::Solid {
+            color: ColorRgba::new(0.3, 0.3, 0.3, 1.0),
+            token_ref: None,
+        },
+        ..Paint::default()
+    }];
+    let mut new_node = make_node(
+        "screen.profile",
+        "screen.profile",
+        NodeKind::Frame,
+        "Profile",
+    );
+    new_node.is_artboard = true;
+    doc.nodes.insert(new_node.id.clone(), new_node);
+    doc.collections.insert(
+        "newcol".to_owned(),
+        VariableCollection {
+            name: "newcol".to_owned(),
+            default_mode: "default".to_owned(),
+            modes: vec![VariableMode {
+                id: "m1".to_owned(),
+                name: "default".to_owned(),
+            }],
+            variables: BTreeMap::from([(
+                "tok".to_owned(),
+                VariableDef {
+                    name: "tok".to_owned(),
+                    var_type: VariableType::Float,
+                    values_by_mode: BTreeMap::from([(
+                        "default".to_owned(),
+                        VariableValue::Float(2.0),
+                    )]),
+                    description: None,
+                },
+            )]),
+        },
+    );
+    doc.styles.insert(
+        "new.style".to_owned(),
+        SharedStyle {
+            name: "new.style".to_owned(),
+            kind: SharedStyleKind::Paint,
+            paints: vec![Paint::default()],
+            text_style: None,
+            effects: Vec::new(),
+        },
+    );
+
+    let edited_digests = compute_baseline_digests(&doc);
+    let formatter = MockFormatter::new();
+    let split_plan = split_import(&doc, &assets, &formatter).expect("split import");
+    let single_plan =
+        plan_single_file_import("edited", &doc, &assets, &BTreeMap::new(), &formatter)
+            .expect("single file import");
+
+    let title_id = NodeId::new("screen.home.hero.title");
+    for (plan, sidecar_path) in [
+        (&split_plan, "preservation/fig-envelope.json"),
+        (&single_plan, "edited.akdesign.fig-envelope.json"),
+    ] {
+        let sidecar: PreservedFigData = serde_json::from_slice(
+            &plan
+                .writes
+                .iter()
+                .find(|w| w.rel_path == sidecar_path)
+                .expect("sidecar write")
+                .contents,
+        )
+        .expect("parse sidecar");
+        assert_eq!(
+            sidecar.baseline_node_digests.get(&title_id),
+            initial_preserved.baseline_node_digests.get(&title_id)
+        );
+        assert_ne!(
+            sidecar.baseline_node_digests.get(&title_id),
+            edited_digests.nodes.get(&title_id)
+        );
+        assert_eq!(
+            sidecar.baseline_collection_digests.get("colors"),
+            initial_preserved.baseline_collection_digests.get("colors")
+        );
+        assert_eq!(
+            sidecar
+                .baseline_variable_digests
+                .get("colors.brand.primary"),
+            initial_preserved
+                .baseline_variable_digests
+                .get("colors.brand.primary")
+        );
+        assert_eq!(
+            sidecar.baseline_style_digests.get("surface.card"),
+            initial_preserved.baseline_style_digests.get("surface.card")
+        );
+        assert!(
+            !sidecar
+                .baseline_node_digests
+                .contains_key(&NodeId::new("screen.profile"))
+        );
+        assert!(!sidecar.baseline_collection_digests.contains_key("newcol"));
+        assert!(!sidecar.baseline_variable_digests.contains_key("newcol.tok"));
+        assert!(!sidecar.baseline_style_digests.contains_key("new.style"));
+    }
+}
+
+#[test]
+fn f37_extract_rejects_theme_token_and_invalid_owners() {
+    let formatter = MockFormatter::new();
+    for (owner_path, owner_kind) in [
+        ("themes/dark.akdesign", ModuleKind::Theme),
+        ("tokens/base.akdesign", ModuleKind::Token),
+        ("misc/home.akdesign", ModuleKind::Screen),
+    ] {
+        let node = make_node("target.frame", "target.frame", NodeKind::Frame, "Target");
+        let (project, digests) = minimal_f37_project_with_owner(
+            owner_path,
+            owner_kind,
+            Vec::new(),
+            BTreeMap::from([(node.id.clone(), node)]),
+            BTreeMap::new(),
+        );
+        assert!(matches!(
+            extract_component(
+                &project,
+                &NodeId::new("target.frame"),
+                "components/extracted.akdesign",
+                "Extracted",
+                &digests,
+                &formatter,
+            ),
+            Err(DesignError::Validation(_))
+        ));
+    }
+}
+
+#[test]
+fn f37_extract_rejects_forbidden_screen_or_page_refs_but_ignores_unreferenced_uses() {
+    let formatter = MockFormatter::new();
+    let owner_uses = vec![
+        UseDecl {
+            module_path: "screens/other.akdesign".to_owned(),
+            alias: "other".to_owned(),
+            span: None,
+        },
+        UseDecl {
+            module_path: "pages/shared.akdesign".to_owned(),
+            alias: "shared".to_owned(),
+            span: None,
+        },
+        UseDecl {
+            module_path: "themes/dark.akdesign".to_owned(),
+            alias: "dark".to_owned(),
+            span: None,
+        },
+    ];
+
+    let mut plain_frame = make_node("app.plain", "app.plain", NodeKind::Frame, "Plain");
+    plain_frame.width = 100.0;
+    plain_frame.height = 100.0;
+    let (plain_project, plain_digests) = minimal_f37_project_with_owner(
+        "pages/app.akdesign",
+        ModuleKind::Page,
+        owner_uses.clone(),
+        BTreeMap::from([(plain_frame.id.clone(), plain_frame)]),
+        BTreeMap::new(),
+    );
+    extract_component(
+        &plain_project,
+        &NodeId::new("app.plain"),
+        "components/plain-card.akdesign",
+        "PlainCard",
+        &plain_digests,
+        &formatter,
+    )
+    .expect("unreferenced screen/page/theme imports must not block extraction");
+
+    for comp_ref in ["other.OtherComp", "shared.SharedComp"] {
+        let mut frame = make_node("app.wrap", "app.wrap", NodeKind::Frame, "Wrap");
+        let inst_id = NodeId::new("app.wrap.inst");
+        frame.children = vec![inst_id.clone()];
+        let mut inst = make_node("app.wrap.inst", "app.wrap.inst", NodeKind::Instance, "Inst");
+        inst.parent = Some(frame.id.clone());
+        inst.component_id = Some(NodeId::new(comp_ref));
+        let (project, digests) = minimal_f37_project_with_owner(
+            "pages/app.akdesign",
+            ModuleKind::Page,
+            owner_uses.clone(),
+            BTreeMap::from([(frame.id.clone(), frame), (inst_id, inst)]),
+            BTreeMap::new(),
+        );
+        assert!(matches!(
+            extract_component(
+                &project,
+                &NodeId::new("app.wrap"),
+                "components/wrap-card.akdesign",
+                "WrapCard",
+                &digests,
+                &formatter,
+            ),
+            Err(DesignError::Validation(_))
+        ));
+    }
+}
+
+#[test]
+fn f37_extract_rejects_forbidden_theme_and_non_project_token_or_style_aliases() {
+    let formatter = MockFormatter::new();
+    let theme_use = UseDecl {
+        module_path: "themes/dark.akdesign".to_owned(),
+        alias: "dark".to_owned(),
+        span: None,
+    };
+    let theme_mod = ParsedModule {
+        kind: ModuleKind::Theme,
+        rel_path: "themes/dark.akdesign".to_owned(),
+        uses: Vec::new(),
+        slots: BTreeMap::new(),
+        slot_fills: BTreeMap::new(),
+        document: AkDesignDocument::default(),
+        spans: BTreeMap::new(),
+        preservation_ref: None,
+    };
+
+    let mut via_binding = make_node("card.bind", "card.bind", NodeKind::Frame, "Bind");
+    via_binding.variable_bindings = VariableBindings {
+        fields: BTreeMap::from([("fills[0]".to_owned(), "$dark.bg".to_owned())]),
+    };
+
+    let mut via_fill = make_node("card.fill", "card.fill", NodeKind::Frame, "Fill");
+    via_fill.fills = vec![Paint {
+        kind: PaintKind::Solid {
+            color: ColorRgba::new(0.0, 0.0, 0.0, 1.0),
+            token_ref: Some("$dark.bg".to_owned()),
+        },
+        ..Paint::default()
+    }];
+
+    let mut via_stroke = make_node("card.stroke", "card.stroke", NodeKind::Frame, "Stroke");
+    via_stroke.strokes = vec![Stroke {
+        paint: Paint {
+            kind: PaintKind::Solid {
+                color: ColorRgba::new(0.0, 0.0, 0.0, 1.0),
+                token_ref: Some("$dark.bg".to_owned()),
+            },
+            ..Paint::default()
+        },
+        ..Stroke::default()
+    }];
+
+    let mut via_text = make_node("card.text", "card.text", NodeKind::Frame, "TextWrap");
+    let mut text_child = make_node(
+        "card.text.label",
+        "card.text.label",
+        NodeKind::Text,
+        "Label",
+    );
+    text_child.parent = Some(via_text.id.clone());
+    text_child.text = Some(TextData {
+        content: "Hi".to_owned(),
+        default_style: TextStyle {
+            color_token: Some("$dark.bg".to_owned()),
+            ..TextStyle::default()
+        },
+        ..TextData::default()
+    });
+    via_text.children = vec![text_child.id.clone()];
+
+    let mut via_override = make_node("card.ov", "card.ov", NodeKind::Frame, "Override");
+    via_override.instance_overrides = vec![InstanceOverride {
+        target_path: "inner".to_owned(),
+        value: OverrideValue::Fills(vec![Paint {
+            kind: PaintKind::Solid {
+                color: ColorRgba::new(0.0, 0.0, 0.0, 1.0),
+                token_ref: Some("$dark.bg".to_owned()),
+            },
+            ..Paint::default()
+        }]),
+    }];
+
+    let mut via_style = make_node("card.style", "card.style", NodeKind::Frame, "Style");
+    via_style
+        .style_refs
+        .insert("fill".to_owned(), "@dark.surface".to_owned());
+
+    for (root_id, nodes) in [
+        (
+            NodeId::new("card.bind"),
+            BTreeMap::from([(via_binding.id.clone(), via_binding)]),
+        ),
+        (
+            NodeId::new("card.fill"),
+            BTreeMap::from([(via_fill.id.clone(), via_fill)]),
+        ),
+        (
+            NodeId::new("card.stroke"),
+            BTreeMap::from([(via_stroke.id.clone(), via_stroke)]),
+        ),
+        (
+            NodeId::new("card.text"),
+            BTreeMap::from([
+                (via_text.id.clone(), via_text),
+                (text_child.id.clone(), text_child),
+            ]),
+        ),
+        (
+            NodeId::new("card.ov"),
+            BTreeMap::from([(via_override.id.clone(), via_override)]),
+        ),
+        (
+            NodeId::new("card.style"),
+            BTreeMap::from([(via_style.id.clone(), via_style)]),
+        ),
+    ] {
+        let (project, digests) = minimal_f37_project_with_owner(
+            "screens/home.akdesign",
+            ModuleKind::Screen,
+            vec![theme_use.clone()],
+            nodes,
+            BTreeMap::from([("themes/dark.akdesign".to_owned(), theme_mod.clone())]),
+        );
+        assert!(matches!(
+            extract_component(
+                &project,
+                &root_id,
+                "components/bad-theme.akdesign",
+                "BadTheme",
+                &digests,
+                &formatter,
+            ),
+            Err(DesignError::Validation(_))
+        ));
+    }
+
+    let mut via_misc = make_node("card.misc", "card.misc", NodeKind::Frame, "Misc");
+    via_misc.variable_bindings = VariableBindings {
+        fields: BTreeMap::from([("fills[0]".to_owned(), "$misc.bg".to_owned())]),
+    };
+    let (misc_project, misc_digests) = minimal_f37_project_with_owner(
+        "screens/home.akdesign",
+        ModuleKind::Screen,
+        vec![UseDecl {
+            module_path: "misc/tokens.akdesign".to_owned(),
+            alias: "misc".to_owned(),
+            span: None,
+        }],
+        BTreeMap::from([(via_misc.id.clone(), via_misc)]),
+        BTreeMap::new(),
+    );
+    assert!(matches!(
+        extract_component(
+            &misc_project,
+            &NodeId::new("card.misc"),
+            "components/bad-misc.akdesign",
+            "BadMisc",
+            &misc_digests,
+            &formatter,
+        ),
+        Err(DesignError::Validation(_))
+    ));
+}
+
+#[test]
+fn f37_extract_preserves_legal_custom_token_alias_and_round_trips_strict() {
+    let formatter = AkDesignFormatter::new();
+    let parser = AkDesignParser::new();
+
+    let mut brand_doc = AkDesignDocument {
+        name: "BrandTokens".to_owned(),
+        version: 1,
+        color_profile: DocumentColorProfile::Srgb,
+        ..Default::default()
+    };
+    brand_doc.collections.insert(
+        "colors".to_owned(),
+        VariableCollection {
+            name: "colors".to_owned(),
+            default_mode: "light".to_owned(),
+            modes: vec![VariableMode {
+                id: "m1".to_owned(),
+                name: "light".to_owned(),
+            }],
+            variables: BTreeMap::from([(
+                "primary".to_owned(),
+                VariableDef {
+                    name: "primary".to_owned(),
+                    var_type: VariableType::Color,
+                    values_by_mode: BTreeMap::from([(
+                        "light".to_owned(),
+                        VariableValue::Color(ColorRgba::new(0.2, 0.5, 0.9, 1.0)),
+                    )]),
+                    description: None,
+                },
+            )]),
+        },
+    );
+    brand_doc.styles.insert(
+        "heading".to_owned(),
+        SharedStyle {
+            name: "heading".to_owned(),
+            kind: SharedStyleKind::Paint,
+            paints: vec![Paint {
+                kind: PaintKind::Solid {
+                    color: ColorRgba::new(1.0, 1.0, 1.0, 1.0),
+                    token_ref: None,
+                },
+                ..Paint::default()
+            }],
+            text_style: None,
+            effects: Vec::new(),
+        },
+    );
+    let brand_mod = ParsedModule {
+        kind: ModuleKind::Token,
+        rel_path: "tokens/brand.akdesign".to_owned(),
+        uses: Vec::new(),
+        slots: BTreeMap::new(),
+        slot_fills: BTreeMap::new(),
+        document: brand_doc,
+        spans: BTreeMap::new(),
+        preservation_ref: None,
+    };
+
+    let mut screen = make_node("screen.home", "screen.home", NodeKind::Frame, "Home");
+    screen.is_artboard = true;
+    screen.width = 1440.0;
+    screen.height = 900.0;
+    screen.children = vec![NodeId::new("screen.home.card")];
+
+    let mut card = make_node(
+        "screen.home.card",
+        "screen.home.card",
+        NodeKind::Frame,
+        "Card",
+    );
+    card.parent = Some(screen.id.clone());
+    card.width = 320.0;
+    card.height = 120.0;
+    card.style_refs
+        .insert("fill".to_owned(), "brand.heading".to_owned());
+    card.children = vec![NodeId::new("screen.home.card.swatch")];
+
+    let mut swatch = make_node(
+        "screen.home.card.swatch",
+        "screen.home.card.swatch",
+        NodeKind::Rectangle,
+        "Swatch",
+    );
+    swatch.parent = Some(card.id.clone());
+    swatch.width = 40.0;
+    swatch.height = 40.0;
+    swatch.fills = vec![Paint {
+        kind: PaintKind::Solid {
+            color: ColorRgba::new(0.2, 0.5, 0.9, 1.0),
+            token_ref: Some("brand.primary".to_owned()),
+        },
+        ..Paint::default()
+    }];
+
+    let home_mod = ParsedModule {
+        kind: ModuleKind::Screen,
+        rel_path: "screens/home.akdesign".to_owned(),
+        uses: vec![UseDecl {
+            module_path: "tokens/brand.akdesign".to_owned(),
+            alias: "brand".to_owned(),
+            span: None,
+        }],
+        slots: BTreeMap::new(),
+        slot_fills: BTreeMap::new(),
+        document: AkDesignDocument {
+            name: "BrandTokens".to_owned(),
+            version: 1,
+            color_profile: DocumentColorProfile::Srgb,
+            nodes: BTreeMap::from([
+                (screen.id.clone(), screen),
+                (card.id.clone(), card),
+                (swatch.id.clone(), swatch),
+            ]),
+            ..Default::default()
+        },
+        spans: BTreeMap::new(),
+        preservation_ref: None,
+    };
+
+    let page_mod = ParsedModule {
+        kind: ModuleKind::Page,
+        rel_path: "pages/app.akdesign".to_owned(),
+        uses: vec![UseDecl {
+            module_path: "screens/home.akdesign".to_owned(),
+            alias: "home".to_owned(),
+            span: None,
+        }],
+        slots: BTreeMap::new(),
+        slot_fills: BTreeMap::new(),
+        document: AkDesignDocument {
+            name: "BrandTokens".to_owned(),
+            version: 1,
+            color_profile: DocumentColorProfile::Srgb,
+            pages: vec![PageMeta {
+                id: NodeId::new("page.app"),
+                name: "App".to_owned(),
+                background: None,
+                root_children: vec![NodeId::new("screen.home")],
+            }],
+            ..Default::default()
+        },
+        spans: BTreeMap::new(),
+        preservation_ref: None,
+    };
+
+    let manifest = ProjectManifest {
+        name: "BrandTokens".to_owned(),
+        pages: vec!["pages/app.akdesign".to_owned()],
+        page_root_order: BTreeMap::from([(
+            "pages/app.akdesign".to_owned(),
+            vec!["screen.home".to_owned()],
+        )]),
+        ..Default::default()
+    };
+
+    let temp = TempDir::new().expect("tempdir");
+    for (rel_path, module) in [
+        ("tokens/brand.akdesign", &brand_mod),
+        ("screens/home.akdesign", &home_mod),
+        ("pages/app.akdesign", &page_mod),
+    ] {
+        let full = temp.path().join(rel_path);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).expect("mkdir");
+        }
+        std::fs::write(&full, formatter.format_module(module).expect("format")).expect("write");
+    }
+    std::fs::write(
+        temp.path().join("akdesign.toml"),
+        toml::to_string_pretty(&manifest).expect("manifest toml"),
+    )
+    .expect("write manifest");
+
+    let jailed = JailedFs::new(temp.path()).expect("jailed fs");
+    let graph = load_project_graph(&jailed, &parser, "akdesign.toml", ParseMode::Strict)
+        .expect("load graph");
+    let project = SplitProject {
+        manifest: graph.manifest.manifest.clone(),
+        modules: graph
+            .modules
+            .iter()
+            .map(|(k, v)| (k.clone(), v.parsed.clone()))
+            .collect(),
+        preservation: graph.preservation.clone(),
+        assets: AssetStore::new(),
+    };
+    let mut digests = BTreeMap::new();
+    for rel_path in graph.modules.keys() {
+        digests.insert(
+            rel_path.clone(),
+            jailed.stat_digest(rel_path).expect("stat"),
+        );
+    }
+
+    let extract_plan = extract_component(
+        &project,
+        &NodeId::new("screen.home.card"),
+        "components/brand-card.akdesign",
+        "BrandCard",
+        &digests,
+        &formatter,
+    )
+    .expect("extract with custom token alias");
+
+    let comp_src = std::str::from_utf8(
+        &extract_plan
+            .writes
+            .iter()
+            .find(|w| w.rel_path == "components/brand-card.akdesign")
+            .expect("comp write")
+            .contents,
+    )
+    .expect("utf8 comp");
+    let home_src = std::str::from_utf8(
+        &extract_plan
+            .writes
+            .iter()
+            .find(|w| w.rel_path == "screens/home.akdesign")
+            .expect("home write")
+            .contents,
+    )
+    .expect("utf8 home");
+    let comp_mod = parser
+        .parse(comp_src, ParseMode::Strict)
+        .expect("strict parse comp");
+    let _updated_home = parser
+        .parse(home_src, ParseMode::Strict)
+        .expect("strict parse home");
+    assert!(
+        comp_mod
+            .uses
+            .iter()
+            .any(|u| u.module_path == "tokens/brand.akdesign" && u.alias == "brand")
+    );
+
+    for write in &extract_plan.writes {
+        let full = temp.path().join(&write.rel_path);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).expect("mkdir");
+        }
+        std::fs::write(&full, &write.contents).expect("write extracted");
+    }
+    let final_graph = load_project_graph(&jailed, &parser, "akdesign.toml", ParseMode::Strict)
+        .expect("reload extracted graph");
+    let linked = link_project(final_graph).expect("link extracted project");
+    assert!(
+        linked
+            .document
+            .nodes
+            .contains_key(&NodeId::new("brand-card"))
+    );
+}
+
+#[test]
+fn f37_extract_rejects_cycles_and_invalid_use_aliases() {
+    let formatter = MockFormatter::new();
+
+    let mut comp_a = make_node("comp.a", "comp.a", NodeKind::Component, "CompA");
+    let mut inner = make_node("comp.a.inner", "comp.a.inner", NodeKind::Frame, "Inner");
+    inner.parent = Some(comp_a.id.clone());
+    let mut inst_self = make_node(
+        "comp.a.inner.self",
+        "comp.a.inner.self",
+        NodeKind::Instance,
+        "SelfRef",
+    );
+    inst_self.parent = Some(inner.id.clone());
+    inst_self.component_id = Some(NodeId::new("self_a.CompA"));
+    inner.children = vec![inst_self.id.clone()];
+    comp_a.children = vec![inner.id.clone()];
+    let (direct_project, direct_digests) = minimal_f37_project_with_owner(
+        "components/a.akdesign",
+        ModuleKind::Component,
+        vec![UseDecl {
+            module_path: "components/a.akdesign".to_owned(),
+            alias: "self_a".to_owned(),
+            span: None,
+        }],
+        BTreeMap::from([
+            (comp_a.id.clone(), comp_a.clone()),
+            (inner.id.clone(), inner.clone()),
+            (inst_self.id.clone(), inst_self),
+        ]),
+        BTreeMap::new(),
+    );
+    assert!(matches!(
+        extract_component(
+            &direct_project,
+            &NodeId::new("comp.a.inner"),
+            "components/new-comp.akdesign",
+            "NewComp",
+            &direct_digests,
+            &formatter,
+        ),
+        Err(DesignError::Validation(_))
+    ));
+
+    let mut inst_b = make_node(
+        "comp.a.inner.b",
+        "comp.a.inner.b",
+        NodeKind::Instance,
+        "BRef",
+    );
+    inst_b.parent = Some(inner.id.clone());
+    inst_b.component_id = Some(NodeId::new("b.CompB"));
+    inner.children = vec![inst_b.id.clone()];
+    let comp_b_node = make_node("comp.b", "comp.b", NodeKind::Component, "CompB");
+    let comp_b_mod = ParsedModule {
+        kind: ModuleKind::Component,
+        rel_path: "components/b.akdesign".to_owned(),
+        uses: vec![UseDecl {
+            module_path: "components/a.akdesign".to_owned(),
+            alias: "a".to_owned(),
+            span: None,
+        }],
+        slots: BTreeMap::new(),
+        slot_fills: BTreeMap::new(),
+        document: AkDesignDocument {
+            name: "F37 Test".to_owned(),
+            version: 1,
+            color_profile: DocumentColorProfile::Srgb,
+            nodes: BTreeMap::from([(comp_b_node.id.clone(), comp_b_node)]),
+            ..Default::default()
+        },
+        spans: BTreeMap::new(),
+        preservation_ref: None,
+    };
+    let (trans_project, trans_digests) = minimal_f37_project_with_owner(
+        "components/a.akdesign",
+        ModuleKind::Component,
+        vec![UseDecl {
+            module_path: "components/b.akdesign".to_owned(),
+            alias: "b".to_owned(),
+            span: None,
+        }],
+        BTreeMap::from([
+            (comp_a.id.clone(), comp_a),
+            (inner.id.clone(), inner),
+            (inst_b.id.clone(), inst_b),
+        ]),
+        BTreeMap::from([("components/b.akdesign".to_owned(), comp_b_mod)]),
+    );
+    assert!(matches!(
+        extract_component(
+            &trans_project,
+            &NodeId::new("comp.a.inner"),
+            "components/new-comp.akdesign",
+            "NewComp",
+            &trans_digests,
+            &formatter,
+        ),
+        Err(DesignError::Validation(_))
+    ));
+
+    let dup_frame = make_node("dup.frame", "dup.frame", NodeKind::Frame, "Dup");
+    let (dup_project, dup_digests) = minimal_f37_project_with_owner(
+        "screens/home.akdesign",
+        ModuleKind::Screen,
+        vec![
+            UseDecl {
+                module_path: "tokens/a.akdesign".to_owned(),
+                alias: "shared".to_owned(),
+                span: None,
+            },
+            UseDecl {
+                module_path: "tokens/b.akdesign".to_owned(),
+                alias: "shared".to_owned(),
+                span: None,
+            },
+        ],
+        BTreeMap::from([(dup_frame.id.clone(), dup_frame)]),
+        BTreeMap::new(),
+    );
+    assert!(matches!(
+        extract_component(
+            &dup_project,
+            &NodeId::new("dup.frame"),
+            "components/dup-card.akdesign",
+            "DupCard",
+            &dup_digests,
+            &formatter,
+        ),
+        Err(DesignError::Validation(_))
+    ));
+
+    let empty_frame = make_node("empty.frame", "empty.frame", NodeKind::Frame, "Empty");
+    let (empty_project, empty_digests) = minimal_f37_project_with_owner(
+        "screens/home.akdesign",
+        ModuleKind::Screen,
+        vec![UseDecl {
+            module_path: "tokens/a.akdesign".to_owned(),
+            alias: "   ".to_owned(),
+            span: None,
+        }],
+        BTreeMap::from([(empty_frame.id.clone(), empty_frame)]),
+        BTreeMap::new(),
+    );
+    assert!(matches!(
+        extract_component(
+            &empty_project,
+            &NodeId::new("empty.frame"),
+            "components/empty-card.akdesign",
+            "EmptyCard",
+            &empty_digests,
+            &formatter,
+        ),
+        Err(DesignError::Validation(_))
+    ));
+}
+
+#[test]
+fn f73_import_rejects_max_nodes_and_promoted_component_overflow() {
+    let formatter = MockFormatter::new();
+    let empty_assets = AssetStore::new();
+
+    let mut too_many = AkDesignDocument::default();
+    for i in 0..=MAX_NODES {
+        let id = format!("n{i}");
+        too_many.nodes.insert(
+            NodeId::new(&id),
+            make_node(&id, &id, NodeKind::Rectangle, &id),
+        );
+    }
+    assert!(matches!(
+        split_import(&too_many, &empty_assets, &formatter),
+        Err(DesignError::LimitExceeded {
+            limit: "MAX_NODES",
+            ..
+        })
+    ));
+    assert!(matches!(
+        plan_single_file_import(
+            "too-many",
+            &too_many,
+            &empty_assets,
+            &BTreeMap::new(),
+            &formatter
+        ),
+        Err(DesignError::LimitExceeded {
+            limit: "MAX_NODES",
+            ..
+        })
+    ));
+
+    let mut promoted = AkDesignDocument::default();
+    let mut home = make_node("screen.home", "screen.home", NodeKind::Frame, "Home");
+    home.is_artboard = true;
+    home.children = vec![NodeId::new("comp.nested")];
+
+    let mut nested_comp = make_node(
+        "comp.nested",
+        "comp.nested",
+        NodeKind::Component,
+        "NestedComp",
+    );
+    nested_comp.parent = Some(home.id.clone());
+
+    let mut other = make_node("screen.other", "screen.other", NodeKind::Frame, "Other");
+    other.is_artboard = true;
+    let mut ext_inst = make_node("inst.ext", "inst.ext", NodeKind::Instance, "ExtInst");
+    ext_inst.parent = Some(other.id.clone());
+    ext_inst.component_id = Some(NodeId::new("comp.nested"));
+    other.children.push(ext_inst.id.clone());
+
+    for i in 0..(MAX_NODES - 4) {
+        let id = format!("r{i}");
+        let mut rect = make_node(&id, &id, NodeKind::Rectangle, &id);
+        rect.parent = Some(other.id.clone());
+        other.children.push(rect.id.clone());
+        promoted.nodes.insert(rect.id.clone(), rect);
+    }
+    promoted.nodes.insert(home.id.clone(), home);
+    promoted.nodes.insert(nested_comp.id.clone(), nested_comp);
+    promoted.nodes.insert(other.id.clone(), other);
+    promoted.nodes.insert(ext_inst.id.clone(), ext_inst);
+    promoted.pages = vec![PageMeta {
+        id: NodeId::new("page.app"),
+        name: "App".to_owned(),
+        background: None,
+        root_children: vec![NodeId::new("screen.home"), NodeId::new("screen.other")],
+    }];
+
+    assert_eq!(promoted.nodes.len(), MAX_NODES);
+    assert!(matches!(
+        split_import(&promoted, &empty_assets, &formatter),
+        Err(DesignError::LimitExceeded {
+            limit: "MAX_NODES",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn f73_import_rejects_max_artboards_overflow() {
+    let formatter = MockFormatter::new();
+    let empty_assets = AssetStore::new();
+    let mut doc = AkDesignDocument::default();
+    for i in 0..=MAX_ARTBOARDS {
+        let id = format!("ab{i}");
+        let mut ab = make_node(&id, &id, NodeKind::Frame, &id);
+        ab.is_artboard = true;
+        doc.nodes.insert(ab.id.clone(), ab);
+    }
+    assert!(matches!(
+        split_import(&doc, &empty_assets, &formatter),
+        Err(DesignError::LimitExceeded {
+            limit: "MAX_ARTBOARDS",
+            ..
+        })
+    ));
+    assert!(matches!(
+        plan_single_file_import(
+            "artboards",
+            &doc,
+            &empty_assets,
+            &BTreeMap::new(),
+            &formatter
+        ),
+        Err(DesignError::LimitExceeded {
+            limit: "MAX_ARTBOARDS",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn f73_import_enforces_max_ast_depth_for_children_and_parent_chains() {
+    let formatter = MockFormatter::new();
+    let empty_assets = AssetStore::new();
+
+    let build_children_chain = |count: usize| -> AkDesignDocument {
+        let mut doc = AkDesignDocument::default();
+        for i in 0..count {
+            let id = format!("c{i}");
+            let mut node = make_node(&id, &id, NodeKind::Frame, &id);
+            if i + 1 < count {
+                node.children = vec![NodeId::new(format!("c{}", i + 1))];
+            }
+            doc.nodes.insert(node.id.clone(), node);
+        }
+        doc
+    };
+
+    let build_parent_only_chain = |count: usize| -> AkDesignDocument {
+        let mut doc = AkDesignDocument::default();
+        for i in 0..count {
+            let id = format!("p{i}");
+            let mut node = make_node(&id, &id, NodeKind::Frame, &id);
+            if i > 0 {
+                node.parent = Some(NodeId::new(format!("p{}", i - 1)));
+            }
+            doc.nodes.insert(node.id.clone(), node);
+        }
+        doc
+    };
+
+    let ok_children = build_children_chain(MAX_AST_DEPTH + 1);
+    let ok_parents = build_parent_only_chain(MAX_AST_DEPTH + 1);
+    split_import(&ok_children, &empty_assets, &formatter).expect("depth MAX_AST_DEPTH succeeds");
+    plan_single_file_import(
+        "ok-c",
+        &ok_children,
+        &empty_assets,
+        &BTreeMap::new(),
+        &formatter,
+    )
+    .expect("single-file depth MAX_AST_DEPTH succeeds");
+    split_import(&ok_parents, &empty_assets, &formatter)
+        .expect("parent-only depth MAX_AST_DEPTH succeeds");
+    plan_single_file_import(
+        "ok-p",
+        &ok_parents,
+        &empty_assets,
+        &BTreeMap::new(),
+        &formatter,
+    )
+    .expect("single-file parent-only depth MAX_AST_DEPTH succeeds");
+
+    let deep_children = build_children_chain(MAX_AST_DEPTH + 2);
+    let deep_parents = build_parent_only_chain(MAX_AST_DEPTH + 2);
+    for doc in [&deep_children, &deep_parents] {
+        assert!(matches!(
+            split_import(doc, &empty_assets, &formatter),
+            Err(DesignError::LimitExceeded {
+                limit: "MAX_AST_DEPTH",
+                ..
+            })
+        ));
+        assert!(matches!(
+            plan_single_file_import("deep", doc, &empty_assets, &BTreeMap::new(), &formatter),
+            Err(DesignError::LimitExceeded {
+                limit: "MAX_AST_DEPTH",
+                ..
+            })
+        ));
+    }
+}
+
+#[test]
+fn f73_split_import_rejects_oversized_manifest() {
+    let formatter = MockFormatter::new();
+    let doc = AkDesignDocument {
+        name: "a".repeat(MAX_SOURCE_BYTES + 1),
+        ..Default::default()
+    };
+    assert!(matches!(
+        split_import(&doc, &AssetStore::new(), &formatter),
+        Err(DesignError::LimitExceeded {
+            limit: "MAX_SOURCE_BYTES",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn f73_split_import_rejects_max_project_files_early_and_via_assets() {
+    let formatter = MockFormatter::new();
+
+    let mut many_pages = AkDesignDocument::default();
+    for i in 0..MAX_PROJECT_FILES {
+        many_pages.pages.push(PageMeta {
+            id: NodeId::new(format!("page.{i}")),
+            name: format!("Page {i}"),
+            background: None,
+            root_children: Vec::new(),
+        });
+    }
+    assert!(matches!(
+        split_import(&many_pages, &AssetStore::new(), &formatter),
+        Err(DesignError::LimitExceeded {
+            limit: "MAX_PROJECT_FILES",
+            ..
+        })
+    ));
+
+    let single_page = AkDesignDocument {
+        pages: vec![PageMeta {
+            id: NodeId::new("page.0"),
+            name: "Main".to_owned(),
+            background: None,
+            root_children: Vec::new(),
+        }],
+        ..Default::default()
+    };
+    let mut many_assets = AssetStore::new();
+    for i in 0..(MAX_PROJECT_FILES - 1) {
+        let sha = format!("{i:064x}");
+        let bytes = (i as u32).to_le_bytes().to_vec();
+        many_assets.insert(
+            sha.clone(),
+            bytes,
+            AssetSnapshot {
+                sha256: sha,
+                ext: "png".to_owned(),
+                width: Some(1),
+                height: Some(1),
+                byte_len: 4,
+            },
+        );
+    }
+    assert!(matches!(
+        split_import(&single_page, &many_assets, &formatter),
+        Err(DesignError::LimitExceeded {
+            limit: "MAX_PROJECT_FILES",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn f73_import_rejects_oversized_asset_and_total_project_bytes() {
+    let formatter = MockFormatter::new();
+    let doc = AkDesignDocument {
+        pages: vec![PageMeta {
+            id: NodeId::new("page.0"),
+            name: "Main".to_owned(),
+            background: None,
+            root_children: Vec::new(),
+        }],
+        ..Default::default()
+    };
+
+    let mut oversized_assets = AssetStore::new();
+    let big_sha = format!("{:064x}", 1);
+    oversized_assets.insert(
+        big_sha.clone(),
+        vec![0u8; MAX_IMAGE_ENCODED_BYTES + 1],
+        AssetSnapshot {
+            sha256: big_sha,
+            ext: "bin".to_owned(),
+            width: None,
+            height: None,
+            byte_len: MAX_IMAGE_ENCODED_BYTES + 1,
+        },
+    );
+    assert!(matches!(
+        split_import(&doc, &oversized_assets, &formatter),
+        Err(DesignError::LimitExceeded {
+            limit: "MAX_IMAGE_ENCODED_BYTES",
+            ..
+        })
+    ));
+    assert!(matches!(
+        plan_single_file_import("big", &doc, &oversized_assets, &BTreeMap::new(), &formatter),
+        Err(DesignError::LimitExceeded {
+            limit: "MAX_IMAGE_ENCODED_BYTES",
+            ..
+        })
+    ));
+
+    let mut total_overflow_assets = AssetStore::new();
+    for seed in [1u8, 2u8] {
+        let sha = format!("{seed:064x}");
+        let mut blob = vec![0u8; MAX_IMAGE_ENCODED_BYTES];
+        blob[0] = seed;
+        total_overflow_assets.insert(
+            sha.clone(),
+            blob,
+            AssetSnapshot {
+                sha256: sha,
+                ext: "bin".to_owned(),
+                width: None,
+                height: None,
+                byte_len: MAX_IMAGE_ENCODED_BYTES,
+            },
+        );
+    }
+    const { assert!(2 * MAX_IMAGE_ENCODED_BYTES <= MAX_PROJECT_TOTAL_BYTES) };
+    assert!(matches!(
+        split_import(&doc, &total_overflow_assets, &formatter),
+        Err(DesignError::LimitExceeded {
+            limit: "MAX_PROJECT_TOTAL_BYTES",
+            ..
+        })
+    ));
+    assert!(matches!(
+        plan_single_file_import(
+            "total",
+            &doc,
+            &total_overflow_assets,
+            &BTreeMap::new(),
+            &formatter
+        ),
+        Err(DesignError::LimitExceeded {
+            limit: "MAX_PROJECT_TOTAL_BYTES",
+            ..
+        })
+    ));
 }

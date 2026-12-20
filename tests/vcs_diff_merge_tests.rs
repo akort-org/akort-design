@@ -3583,3 +3583,590 @@ fn duplicate_source_id_does_not_silently_drop_nodes_in_diff_or_merge() {
     );
     validate_document_invariants(&repaired.document).expect("repaired merge must be valid");
 }
+
+#[test]
+fn merge_and_validate_reject_empty_component_set_referenced_by_plain_instance() {
+    let mut base = sample_base_document();
+    let mut btn_set = make_node(
+        "btn-set",
+        Some("components.btn-set"),
+        NodeKind::ComponentSet,
+        "Button",
+        None,
+        120.0,
+        40.0,
+    );
+    btn_set.order_key = "b0".to_owned();
+    btn_set.children = vec![NodeId::new("btn-default")];
+
+    let mut btn_default = make_node(
+        "btn-default",
+        Some("components.btn-set.default"),
+        NodeKind::Component,
+        "State=Default",
+        Some("btn-set"),
+        120.0,
+        40.0,
+    );
+    btn_default.order_key = "a0".to_owned();
+
+    base.pages[0].root_children.push(btn_set.id.clone());
+    base.nodes.insert(btn_set.id.clone(), btn_set);
+    base.nodes.insert(btn_default.id.clone(), btn_default);
+    validate_document_invariants(&base).expect("base with unused ComponentSet must be valid");
+
+    let mut ours = base.clone();
+    ours.nodes.remove(&NodeId::new("btn-default"));
+    ours.nodes
+        .get_mut(&NodeId::new("btn-set"))
+        .expect("btn-set")
+        .children
+        .clear();
+    validate_document_invariants(&ours).expect("unused empty ComponentSet has no instances");
+
+    let mut theirs = base.clone();
+    let mut plain_inst = make_node(
+        "btn-inst",
+        Some("dashboard.btn-inst"),
+        NodeKind::Instance,
+        "Plain Button Instance",
+        Some("body"),
+        120.0,
+        40.0,
+    );
+    plain_inst.order_key = "a0".to_owned();
+    plain_inst.component_id = Some(NodeId::new("btn-set"));
+    theirs
+        .nodes
+        .get_mut(&NodeId::new("body"))
+        .expect("body")
+        .children
+        .push(plain_inst.id.clone());
+    theirs.nodes.insert(plain_inst.id.clone(), plain_inst);
+    validate_document_invariants(&theirs).expect("branch with plain instance must be valid");
+
+    let mut broken = theirs.clone();
+    broken.nodes.remove(&NodeId::new("btn-default"));
+    broken
+        .nodes
+        .get_mut(&NodeId::new("btn-set"))
+        .expect("btn-set")
+        .children
+        .clear();
+    assert!(
+        matches!(
+            validate_document_invariants(&broken),
+            Err(DesignError::Validation(_))
+        ),
+        "override-free instance targeting an empty ComponentSet must fail validation"
+    );
+
+    let forward = merge_scenes(&base, &ours, &theirs)
+        .expect("merge must resurrect variant and report conflict instead of invalid IR");
+    assert!(
+        forward
+            .conflicts
+            .iter()
+            .any(|c| c.node_id == "source:components.btn-set.default" && c.property == "existence"),
+        "forward merge must record existence conflict for deleted ComponentSet variant"
+    );
+    validate_document_invariants(&forward.document).expect("forward candidate IR must be valid");
+    akort_design::scene::expand_scene(&forward.document, &NodeId::new("page-1"))
+        .expect("forward candidate IR must expand cleanly");
+
+    let reverse = merge_scenes(&base, &theirs, &ours)
+        .expect("symmetric merge must resurrect variant and report conflict");
+    assert!(
+        reverse
+            .conflicts
+            .iter()
+            .any(|c| c.node_id == "source:components.btn-set.default" && c.property == "existence"),
+        "symmetric merge must record existence conflict for deleted ComponentSet variant"
+    );
+    validate_document_invariants(&reverse.document).expect("reverse candidate IR must be valid");
+    akort_design::scene::expand_scene(&reverse.document, &NodeId::new("page-1"))
+        .expect("reverse candidate IR must expand cleanly");
+}
+
+#[test]
+fn validate_and_merge_memoize_diamond_instances_and_enforce_depth_and_override_cycles() {
+    let build_diamond_doc = |levels: usize| -> AkDesignDocument {
+        let mut doc = sample_base_document();
+        for i in 0..levels {
+            let comp_id = format!("c-{i}");
+            let mut comp = make_node(
+                &comp_id,
+                Some(&format!("components.dag.c{i}")),
+                NodeKind::Component,
+                &format!("Comp {i}"),
+                None,
+                100.0,
+                40.0,
+            );
+            comp.order_key = format!("b{i:02}");
+            if i + 1 < levels {
+                let next_comp_id = NodeId::new(format!("c-{}", i + 1));
+                let left_id = format!("c-{i}-left");
+                let right_id = format!("c-{i}-right");
+                comp.children = vec![
+                    NodeId::new(left_id.as_str()),
+                    NodeId::new(right_id.as_str()),
+                ];
+
+                let mut left = make_node(
+                    &left_id,
+                    Some(&format!("components.dag.c{i}-left")),
+                    NodeKind::Instance,
+                    "Left",
+                    Some(&comp_id),
+                    50.0,
+                    40.0,
+                );
+                left.order_key = "a0".to_owned();
+                left.component_id = Some(next_comp_id.clone());
+
+                let mut right = make_node(
+                    &right_id,
+                    Some(&format!("components.dag.c{i}-right")),
+                    NodeKind::Instance,
+                    "Right",
+                    Some(&comp_id),
+                    50.0,
+                    40.0,
+                );
+                right.order_key = "a1".to_owned();
+                right.component_id = Some(next_comp_id);
+
+                doc.nodes.insert(left.id.clone(), left);
+                doc.nodes.insert(right.id.clone(), right);
+            } else {
+                let mut leaf = make_node(
+                    "leaf-label",
+                    Some("leaf-label"),
+                    NodeKind::Text,
+                    "Label",
+                    Some(&comp_id),
+                    80.0,
+                    20.0,
+                );
+                leaf.order_key = "a0".to_owned();
+                comp.children = vec![leaf.id.clone()];
+                doc.nodes.insert(leaf.id.clone(), leaf);
+            }
+            doc.pages[0].root_children.push(comp.id.clone());
+            doc.nodes.insert(comp.id.clone(), comp);
+        }
+
+        let mut root_inst = make_node(
+            "dag-root",
+            Some("dashboard.dag-root"),
+            NodeKind::Instance,
+            "DAG Root",
+            Some("body"),
+            100.0,
+            40.0,
+        );
+        root_inst.order_key = "a0".to_owned();
+        root_inst.component_id = Some(NodeId::new("c-0"));
+        root_inst.instance_overrides = vec![InstanceOverride {
+            target_path: "Label".to_owned(),
+            value: OverrideValue::Text("Memoized".to_owned()),
+        }];
+        doc.nodes
+            .get_mut(&NodeId::new("body"))
+            .expect("body")
+            .children
+            .push(root_inst.id.clone());
+        doc.nodes.insert(root_inst.id.clone(), root_inst);
+        doc
+    };
+
+    // 26 levels with 2 instances per level represents 2^25 expanded occurrences within MAX_INSTANCE_DEPTH.
+    let doc26 = build_diamond_doc(26);
+    validate_document_invariants(&doc26)
+        .expect("26-level acyclic diamond DAG must validate rapidly via memoization");
+    let merged26 = merge_scenes(&doc26, &doc26, &doc26)
+        .expect("3-way merge of 26-level diamond DAG must finish cleanly");
+    assert!(merged26.conflicts.is_empty());
+
+    let doc33 = build_diamond_doc(33);
+    assert!(
+        matches!(
+            validate_document_invariants(&doc33),
+            Err(DesignError::LimitExceeded {
+                limit: "MAX_INSTANCE_DEPTH",
+                ..
+            })
+        ),
+        "instance nesting deeper than MAX_INSTANCE_DEPTH must be rejected"
+    );
+
+    // Override-induced cycle must still be caught even when the target variant was memoized acyclic earlier.
+    let mut cycle_doc = sample_base_document();
+    let mut set_cycle = make_node(
+        "set-cycle",
+        Some("components.set-cycle"),
+        NodeKind::ComponentSet,
+        "CycleSet",
+        None,
+        120.0,
+        40.0,
+    );
+    set_cycle.order_key = "b0".to_owned();
+    set_cycle.children = vec![NodeId::new("var-default"), NodeId::new("var-back")];
+
+    let mut var_default = make_node(
+        "var-default",
+        Some("components.set-cycle.default"),
+        NodeKind::Component,
+        "State=Default",
+        Some("set-cycle"),
+        120.0,
+        40.0,
+    );
+    var_default.order_key = "a0".to_owned();
+
+    let mut var_back = make_node(
+        "var-back",
+        Some("components.set-cycle.back"),
+        NodeKind::Component,
+        "State=Back",
+        Some("set-cycle"),
+        120.0,
+        40.0,
+    );
+    var_back.order_key = "a1".to_owned();
+    var_back.children = vec![NodeId::new("inst-to-outer")];
+
+    let mut inst_to_outer = make_node(
+        "inst-to-outer",
+        Some("components.set-cycle.back-inst"),
+        NodeKind::Instance,
+        "To Outer",
+        Some("var-back"),
+        100.0,
+        30.0,
+    );
+    inst_to_outer.order_key = "a0".to_owned();
+    inst_to_outer.component_id = Some(NodeId::new("comp-outer"));
+
+    let mut comp_outer = make_node(
+        "comp-outer",
+        Some("components.comp-outer"),
+        NodeKind::Component,
+        "Outer",
+        None,
+        140.0,
+        50.0,
+    );
+    comp_outer.order_key = "b1".to_owned();
+    comp_outer.children = vec![NodeId::new("inst-inner")];
+
+    let mut inst_inner = make_node(
+        "inst-inner",
+        Some("inner"),
+        NodeKind::Instance,
+        "Inner",
+        Some("comp-outer"),
+        120.0,
+        40.0,
+    );
+    inst_inner.order_key = "a0".to_owned();
+    inst_inner.component_id = Some(NodeId::new("set-cycle"));
+
+    let mut inst_prime = make_node(
+        "inst-0-prime",
+        Some("dashboard.inst-prime"),
+        NodeKind::Instance,
+        "Prime Memo",
+        Some("body"),
+        120.0,
+        40.0,
+    );
+    inst_prime.order_key = "a0".to_owned();
+    inst_prime.component_id = Some(NodeId::new("var-back"));
+
+    let mut inst_cycle = make_node(
+        "inst-1-cycle",
+        Some("dashboard.inst-cycle"),
+        NodeKind::Instance,
+        "Trigger Cycle",
+        Some("body"),
+        140.0,
+        50.0,
+    );
+    inst_cycle.order_key = "a1".to_owned();
+    inst_cycle.component_id = Some(NodeId::new("comp-outer"));
+
+    cycle_doc.pages[0].root_children.push(set_cycle.id.clone());
+    cycle_doc.pages[0].root_children.push(comp_outer.id.clone());
+    cycle_doc
+        .nodes
+        .get_mut(&NodeId::new("body"))
+        .expect("body")
+        .children = vec![inst_prime.id.clone(), inst_cycle.id.clone()];
+    for node in [
+        set_cycle,
+        var_default,
+        var_back,
+        inst_to_outer,
+        comp_outer,
+        inst_inner,
+        inst_prime,
+        inst_cycle,
+    ] {
+        cycle_doc.nodes.insert(node.id.clone(), node);
+    }
+
+    validate_document_invariants(&cycle_doc)
+        .expect("without redirecting override, var-back -> comp-outer -> var-default is acyclic");
+
+    cycle_doc
+        .nodes
+        .get_mut(&NodeId::new("inst-1-cycle"))
+        .expect("inst-1-cycle")
+        .instance_overrides = vec![InstanceOverride {
+        target_path: "inner/State".to_owned(),
+        value: OverrideValue::Property(serde_json::json!("Back")),
+    }];
+    assert!(
+        matches!(
+            validate_document_invariants(&cycle_doc),
+            Err(DesignError::Validation(_))
+        ),
+        "override-induced cycle through memoized variant state must be rejected"
+    );
+}
+
+#[test]
+fn merge_independent_sibling_reorders_cleanly_and_conflicts_on_overlapping_reorders() {
+    let mut base = sample_base_document();
+    for (id, sid, key) in [
+        ("item-a", "dashboard.body.item-a", "a0"),
+        ("item-b", "dashboard.body.item-b", "a1"),
+        ("item-c", "dashboard.body.item-c", "a2"),
+        ("item-d", "dashboard.body.item-d", "a3"),
+    ] {
+        let mut item = make_node(
+            id,
+            Some(sid),
+            NodeKind::Frame,
+            id,
+            Some("body"),
+            100.0,
+            40.0,
+        );
+        item.order_key = key.to_owned();
+        base.nodes
+            .get_mut(&NodeId::new("body"))
+            .expect("body")
+            .children
+            .push(item.id.clone());
+        base.nodes.insert(item.id.clone(), item);
+    }
+    validate_document_invariants(&base).expect("base with 4 siblings must be valid");
+
+    let mut ours = base.clone();
+    ours.nodes
+        .get_mut(&NodeId::new("body"))
+        .expect("body")
+        .children = vec![
+        NodeId::new("item-b"),
+        NodeId::new("item-a"),
+        NodeId::new("item-c"),
+        NodeId::new("item-d"),
+    ];
+    ours.nodes
+        .get_mut(&NodeId::new("item-b"))
+        .expect("item-b")
+        .order_key = "a0".to_owned();
+    ours.nodes
+        .get_mut(&NodeId::new("item-a"))
+        .expect("item-a")
+        .order_key = "a1".to_owned();
+    validate_document_invariants(&ours).expect("ours swap valid");
+
+    let mut theirs = base.clone();
+    theirs
+        .nodes
+        .get_mut(&NodeId::new("body"))
+        .expect("body")
+        .children = vec![
+        NodeId::new("item-a"),
+        NodeId::new("item-b"),
+        NodeId::new("item-d"),
+        NodeId::new("item-c"),
+    ];
+    theirs
+        .nodes
+        .get_mut(&NodeId::new("item-d"))
+        .expect("item-d")
+        .order_key = "a2".to_owned();
+    theirs
+        .nodes
+        .get_mut(&NodeId::new("item-c"))
+        .expect("item-c")
+        .order_key = "a3".to_owned();
+    validate_document_invariants(&theirs).expect("theirs swap valid");
+
+    let forward = merge_scenes(&base, &ours, &theirs)
+        .expect("independent sibling reorders must merge cleanly");
+    let reverse = merge_scenes(&base, &theirs, &ours)
+        .expect("symmetric independent sibling reorders must merge cleanly");
+    assert!(forward.conflicts.is_empty());
+    assert!(reverse.conflicts.is_empty());
+    validate_document_invariants(&forward.document).expect("forward merged doc valid");
+    validate_document_invariants(&reverse.document).expect("reverse merged doc valid");
+
+    let expected_order = vec![
+        NodeId::new("item-b"),
+        NodeId::new("item-a"),
+        NodeId::new("item-d"),
+        NodeId::new("item-c"),
+    ];
+    let forward_children = &forward.document.nodes[&NodeId::new("body")].children;
+    let reverse_children = &reverse.document.nodes[&NodeId::new("body")].children;
+    assert_eq!(forward_children, &expected_order);
+    assert_eq!(reverse_children, &expected_order);
+    let forward_keys: Vec<&str> = forward_children
+        .iter()
+        .map(|id| forward.document.nodes[id].order_key.as_str())
+        .collect();
+    assert!(forward_keys.iter().all(|k| !k.is_empty()));
+    assert!(forward_keys.windows(2).all(|w| w[0] < w[1]));
+
+    // Independent reorders combined with disjoint sibling insertions also merge cleanly.
+    let mut ours_ins = ours.clone();
+    let mut new_x = make_node(
+        "new-x",
+        Some("dashboard.body.new-x"),
+        NodeKind::Frame,
+        "new-x",
+        Some("body"),
+        100.0,
+        40.0,
+    );
+    new_x.order_key = "a0P".to_owned();
+    ours_ins
+        .nodes
+        .get_mut(&NodeId::new("body"))
+        .expect("body")
+        .children
+        .insert(1, new_x.id.clone());
+    ours_ins.nodes.insert(new_x.id.clone(), new_x);
+
+    let mut theirs_ins = theirs.clone();
+    let mut new_y = make_node(
+        "new-y",
+        Some("dashboard.body.new-y"),
+        NodeKind::Frame,
+        "new-y",
+        Some("body"),
+        100.0,
+        40.0,
+    );
+    new_y.order_key = "a2P".to_owned();
+    theirs_ins
+        .nodes
+        .get_mut(&NodeId::new("body"))
+        .expect("body")
+        .children
+        .insert(3, new_y.id.clone());
+    theirs_ins.nodes.insert(new_y.id.clone(), new_y);
+
+    let merged_ins = merge_scenes(&base, &ours_ins, &theirs_ins)
+        .expect("independent reorders plus insertions must merge cleanly");
+    assert!(merged_ins.conflicts.is_empty());
+    validate_document_invariants(&merged_ins.document).expect("merged_ins valid");
+    assert_eq!(
+        merged_ins.document.nodes[&NodeId::new("body")].children,
+        vec![
+            NodeId::new("item-b"),
+            NodeId::new("new-x"),
+            NodeId::new("item-a"),
+            NodeId::new("item-d"),
+            NodeId::new("new-y"),
+            NodeId::new("item-c"),
+        ]
+    );
+
+    // Overlapping cyclic reorders ([A,B,C] -> [B,A,C] vs [A,C,B]) must still emit a conflict.
+    let mut base3 = sample_base_document();
+    for (id, sid, key) in [
+        ("item-a", "dashboard.body.item-a", "a0"),
+        ("item-b", "dashboard.body.item-b", "a1"),
+        ("item-c", "dashboard.body.item-c", "a2"),
+    ] {
+        let mut item = make_node(
+            id,
+            Some(sid),
+            NodeKind::Frame,
+            id,
+            Some("body"),
+            100.0,
+            40.0,
+        );
+        item.order_key = key.to_owned();
+        base3
+            .nodes
+            .get_mut(&NodeId::new("body"))
+            .expect("body")
+            .children
+            .push(item.id.clone());
+        base3.nodes.insert(item.id.clone(), item);
+    }
+
+    let mut ours3 = base3.clone();
+    ours3
+        .nodes
+        .get_mut(&NodeId::new("body"))
+        .expect("body")
+        .children = vec![
+        NodeId::new("item-b"),
+        NodeId::new("item-a"),
+        NodeId::new("item-c"),
+    ];
+    ours3
+        .nodes
+        .get_mut(&NodeId::new("item-b"))
+        .expect("item-b")
+        .order_key = "a0".to_owned();
+    ours3
+        .nodes
+        .get_mut(&NodeId::new("item-a"))
+        .expect("item-a")
+        .order_key = "a1".to_owned();
+
+    let mut theirs3 = base3.clone();
+    theirs3
+        .nodes
+        .get_mut(&NodeId::new("body"))
+        .expect("body")
+        .children = vec![
+        NodeId::new("item-a"),
+        NodeId::new("item-c"),
+        NodeId::new("item-b"),
+    ];
+    theirs3
+        .nodes
+        .get_mut(&NodeId::new("item-c"))
+        .expect("item-c")
+        .order_key = "a1".to_owned();
+    theirs3
+        .nodes
+        .get_mut(&NodeId::new("item-b"))
+        .expect("item-b")
+        .order_key = "a2".to_owned();
+
+    let conflict_res = merge_scenes(&base3, &ours3, &theirs3)
+        .expect("overlapping sibling reorder conflict must still return valid IR");
+    assert!(
+        conflict_res
+            .conflicts
+            .iter()
+            .any(|c| c.node_id == "source:dashboard.body" && c.property == "children"),
+        "overlapping cyclic sibling reorders must report a children conflict"
+    );
+    validate_document_invariants(&conflict_res.document)
+        .expect("conflicting reorder candidate IR must remain valid");
+}

@@ -7,10 +7,11 @@ use quick_xml::events::{BytesEnd, BytesStart, Event};
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    AkDesignDocument, LayoutBox, NodeId, NodeKind, NodeRecord, OccurrenceId, PageMeta, SourceId,
-    normalize_f32,
+    AkDesignDocument, ExpandedInstance, LayoutBox, NodeId, NodeKind, NodeRecord, OccurrenceId,
+    PageMeta, SourceId, normalize_f32,
 };
 use crate::limits::MAX_AST_DEPTH;
+use crate::scene::tree::expand_subtree;
 
 fn node_kind_tag(kind: NodeKind) -> &'static str {
     match kind {
@@ -193,22 +194,25 @@ fn resolve_geometry(
     occ_id: &OccurrenceId,
     layout: &BTreeMap<OccurrenceId, LayoutBox>,
     suffix_index: &BTreeMap<&str, Vec<&OccurrenceId>>,
+    allow_suffix_fallback: bool,
 ) -> (f32, f32, f32, f32) {
     if let Some(bx) = layout.get(occ_id) {
         return (bx.x, bx.y, bx.width, bx.height);
     }
-    let ancestor_segments: Vec<&str> = match occ_id.as_str().rsplit_once('/') {
-        Some((parent_path, _)) if !parent_path.is_empty() => parent_path.split('/').collect(),
-        _ => Vec::new(),
-    };
-    if let Some(matched_occ) =
-        find_best_suffix_occ(node.id.as_str(), &ancestor_segments, suffix_index)
-        && let Some(bx) = layout.get(matched_occ)
-    {
-        return (bx.x, bx.y, bx.width, bx.height);
-    }
-    if let Some(bx) = layout.get(&OccurrenceId::new(node.id.as_str())) {
-        return (bx.x, bx.y, bx.width, bx.height);
+    if allow_suffix_fallback {
+        let ancestor_segments: Vec<&str> = match occ_id.as_str().rsplit_once('/') {
+            Some((parent_path, _)) if !parent_path.is_empty() => parent_path.split('/').collect(),
+            _ => Vec::new(),
+        };
+        if let Some(matched_occ) =
+            find_best_suffix_occ(node.id.as_str(), &ancestor_segments, suffix_index)
+            && let Some(bx) = layout.get(matched_occ)
+        {
+            return (bx.x, bx.y, bx.width, bx.height);
+        }
+        if let Some(bx) = layout.get(&OccurrenceId::new(node.id.as_str())) {
+            return (bx.x, bx.y, bx.width, bx.height);
+        }
     }
     (
         node.transform.m02,
@@ -243,41 +247,14 @@ impl<'a> XmlEmitCtx<'a> {
         }
     }
 
-    fn write_node(
+    fn write_node_start(
         &mut self,
-        node_id: &NodeId,
-        parent_occ: Option<&OccurrenceId>,
-        depth: u32,
-    ) -> DesignResult<()> {
-        if depth as usize > MAX_AST_DEPTH {
-            return Err(DesignError::LimitExceeded {
-                limit: "MAX_AST_DEPTH",
-                actual: u64::from(depth),
-                max: MAX_AST_DEPTH as u64,
-            });
-        }
-        if !self.active.insert(node_id.clone()) {
-            return Err(DesignError::Validation(format!(
-                "cycle detected while emitting metadata XML at node `{node_id}`"
-            )));
-        }
-        let node = self
-            .doc
-            .nodes
-            .get(node_id)
-            .ok_or_else(|| DesignError::NotFound(format!("node `{node_id}` not found")))?;
-
-        let display_id = node
-            .source_id
-            .as_ref()
-            .map(SourceId::as_str)
-            .unwrap_or_else(|| node.id.as_str());
-        let occ_id = match parent_occ {
-            Some(parent) => parent.child(node.id.as_str()),
-            None => OccurrenceId::new(node.id.as_str()),
-        };
-        let (x, y, w, h) = resolve_geometry(node, &occ_id, self.layout, &self.suffix_index);
-
+        node: &NodeRecord,
+        display_id: &str,
+        geom: (f32, f32, f32, f32),
+        is_empty: bool,
+    ) -> DesignResult<&'static str> {
+        let (x, y, w, h) = geom;
         let attr_id = sanitize_xml_attr(display_id);
         let attr_name = sanitize_xml_attr(&node.name);
         let x_str = format_coord(x);
@@ -296,26 +273,138 @@ impl<'a> XmlEmitCtx<'a> {
         if !node.visible {
             elem.push_attribute(("visible", "false"));
         }
+        let event = if is_empty {
+            Event::Empty(elem)
+        } else {
+            Event::Start(elem)
+        };
+        self.writer
+            .write_event(event)
+            .map_err(|err| DesignError::Internal(format!("xml write error: {err}")))?;
+        Ok(tag)
+    }
+
+    fn write_expanded_node(
+        &mut self,
+        expanded: &BTreeMap<OccurrenceId, ExpandedInstance>,
+        exp_occ: &OccurrenceId,
+        parent_occ: Option<&OccurrenceId>,
+        depth: u32,
+        is_expanded_descendant: bool,
+    ) -> DesignResult<()> {
+        if depth as usize > MAX_AST_DEPTH {
+            return Err(DesignError::LimitExceeded {
+                limit: "MAX_AST_DEPTH",
+                actual: u64::from(depth),
+                max: MAX_AST_DEPTH as u64,
+            });
+        }
+        let entry = expanded.get(exp_occ).ok_or_else(|| {
+            DesignError::NotFound(format!("expanded occurrence `{exp_occ}` not found"))
+        })?;
+        let full_occ = match parent_occ {
+            Some(parent) => parent.child(exp_occ.as_str()),
+            None => exp_occ.clone(),
+        };
+        let node = &entry.effective_node;
+        let display_id = if is_expanded_descendant {
+            full_occ.as_str()
+        } else {
+            node.source_id
+                .as_ref()
+                .map(SourceId::as_str)
+                .unwrap_or_else(|| node.id.as_str())
+        };
+        let geom = resolve_geometry(
+            node,
+            &full_occ,
+            self.layout,
+            &self.suffix_index,
+            !is_expanded_descendant,
+        );
 
         let can_descend = self.max_depth.is_none_or(|limit| depth < limit);
-        if !can_descend || node.children.is_empty() {
-            self.writer
-                .write_event(Event::Empty(elem))
-                .map_err(|err| DesignError::Internal(format!("xml write error: {err}")))?;
+        if !can_descend || entry.children.is_empty() {
+            self.write_node_start(node, display_id, geom, true)?;
         } else {
-            self.writer
-                .write_event(Event::Start(elem))
-                .map_err(|err| DesignError::Internal(format!("xml write error: {err}")))?;
-            for child_id in &node.children {
-                self.write_node(child_id, Some(&occ_id), depth.saturating_add(1))?;
+            let tag = self.write_node_start(node, display_id, geom, false)?;
+            for child_occ in &entry.children {
+                self.write_expanded_node(
+                    expanded,
+                    child_occ,
+                    parent_occ,
+                    depth.saturating_add(1),
+                    true,
+                )?;
             }
             self.writer
                 .write_event(Event::End(BytesEnd::new(tag)))
                 .map_err(|err| DesignError::Internal(format!("xml write error: {err}")))?;
         }
+        Ok(())
+    }
+
+    fn write_node(
+        &mut self,
+        node_id: &NodeId,
+        parent_occ: Option<&OccurrenceId>,
+        depth: u32,
+    ) -> DesignResult<()> {
+        if depth as usize > MAX_AST_DEPTH {
+            return Err(DesignError::LimitExceeded {
+                limit: "MAX_AST_DEPTH",
+                actual: u64::from(depth),
+                max: MAX_AST_DEPTH as u64,
+            });
+        }
+        if !self.active.insert(node_id.clone()) {
+            return Err(DesignError::Validation(format!(
+                "cycle detected while emitting metadata XML at node `{node_id}`"
+            )));
+        }
+        let Some(node) = self.doc.nodes.get(node_id) else {
+            self.active.remove(node_id);
+            return Err(DesignError::NotFound(format!("node `{node_id}` not found")));
+        };
+
+        if node.kind == NodeKind::Instance && node.component_id.is_some() {
+            let res = expand_subtree(self.doc, node_id).and_then(|expanded| {
+                let root_exp_occ = OccurrenceId::new(node.id.as_str());
+                self.write_expanded_node(&expanded, &root_exp_occ, parent_occ, depth, false)
+            });
+            self.active.remove(node_id);
+            return res;
+        }
+
+        let display_id = node
+            .source_id
+            .as_ref()
+            .map(SourceId::as_str)
+            .unwrap_or_else(|| node.id.as_str());
+        let occ_id = match parent_occ {
+            Some(parent) => parent.child(node.id.as_str()),
+            None => OccurrenceId::new(node.id.as_str()),
+        };
+        let geom = resolve_geometry(node, &occ_id, self.layout, &self.suffix_index, true);
+
+        let can_descend = self.max_depth.is_none_or(|limit| depth < limit);
+        let res = if !can_descend || node.children.is_empty() {
+            self.write_node_start(node, display_id, geom, true)
+                .map(|_| ())
+        } else {
+            self.write_node_start(node, display_id, geom, false)
+                .and_then(|tag| {
+                    for child_id in &node.children {
+                        self.write_node(child_id, Some(&occ_id), depth.saturating_add(1))?;
+                    }
+                    self.writer
+                        .write_event(Event::End(BytesEnd::new(tag)))
+                        .map_err(|err| DesignError::Internal(format!("xml write error: {err}")))
+                })
+        };
 
         self.active.remove(node_id);
-        Ok(())
+        res
     }
 
     fn write_page(&mut self, page: &PageMeta, depth: u32) -> DesignResult<()> {

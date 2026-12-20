@@ -29,6 +29,11 @@ const FIXED_DOS_TIME: u16 = 0x0000;
 const FIXED_DOS_DATE: u16 = 0x0021;
 const ZSTD_SKIPPABLE_MIN: u32 = 0x184d_2a50;
 const ZSTD_SKIPPABLE_MAX: u32 = 0x184d_2a5f;
+pub(crate) const ZIP_EOCD_BYTES: usize = 22;
+
+pub(crate) fn zip_entry_framing_bytes(name_len: usize) -> Option<usize> {
+    76_usize.checked_add(name_len.checked_mul(2)?)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FigContainerKind {
@@ -588,11 +593,17 @@ pub fn decompress_raw_deflate(
     decompress_raw_deflate_into_reservation(input, max_bytes, limit_name, &budget, &mut reservation)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ZstdFramePreflight {
+    window_bytes: usize,
+    content_size: Option<u64>,
+}
+
 fn parse_zstd_frame_header(
     input: &[u8],
     max_window: usize,
     max_output: usize,
-) -> DesignResult<Option<u64>> {
+) -> DesignResult<ZstdFramePreflight> {
     if input.len() < 5 {
         return Err(DesignError::Codec("truncated Zstd frame header".to_owned()));
     }
@@ -613,6 +624,7 @@ fn parse_zstd_frame_header(
         ));
     }
     let mut pos = 5_usize;
+    let mut window_bytes = 0_usize;
     if !single_segment {
         let Some(&wd) = input.get(pos) else {
             return Err(DesignError::Codec(
@@ -639,6 +651,7 @@ fn parse_zstd_frame_header(
                 max: max_window as u64,
             });
         }
+        window_bytes = window_size as usize;
     }
     let dict_id_len = match dict_id_flag {
         0 => 0_usize,
@@ -660,6 +673,7 @@ fn parse_zstd_frame_header(
         2 => 4,
         _ => 8,
     };
+    let mut content_size = None;
     if fcs_len > 0 {
         let end = pos
             .checked_add(fcs_len)
@@ -683,16 +697,22 @@ fn parse_zstd_frame_header(
                 max: max_output as u64,
             });
         }
-        if single_segment && fcs > max_window as u64 {
-            return Err(DesignError::LimitExceeded {
-                limit: "MAX_ZSTD_WINDOW_BYTES",
-                actual: fcs,
-                max: max_window as u64,
-            });
+        if single_segment {
+            if fcs > max_window as u64 {
+                return Err(DesignError::LimitExceeded {
+                    limit: "MAX_ZSTD_WINDOW_BYTES",
+                    actual: fcs,
+                    max: max_window as u64,
+                });
+            }
+            window_bytes = fcs as usize;
         }
-        return Ok(Some(fcs));
+        content_size = Some(fcs);
     }
-    Ok(None)
+    Ok(ZstdFramePreflight {
+        window_bytes,
+        content_size,
+    })
 }
 
 pub fn validate_zstd_frame_header(
@@ -740,7 +760,8 @@ fn decompress_zstd_into_reservation(
                     continue;
                 }
             }
-            if let Some(fcs) = parse_zstd_frame_header(rem, max_window, max_bytes)? {
+            let preflight = parse_zstd_frame_header(rem, max_window, max_bytes)?;
+            if let Some(fcs) = preflight.content_size {
                 let projected_out = (out.len() as u64).saturating_add(fcs);
                 if projected_out > max_bytes as u64 {
                     return Err(DesignError::LimitExceeded {
@@ -749,6 +770,10 @@ fn decompress_zstd_into_reservation(
                         max: max_bytes as u64,
                     });
                 }
+            }
+            // Reserve ruzstd's independent decoding window workspace before initializing the decoder.
+            let window_reservation = budget.try_reserve(preflight.window_bytes)?;
+            if let Some(fcs) = preflight.content_size {
                 let spare_cap = out.capacity().saturating_sub(out.len()) as u64;
                 let additional_needed = fcs.saturating_sub(spare_cap);
                 let projected_budget =
@@ -780,6 +805,8 @@ fn decompress_zstd_into_reservation(
                 }
                 append_budgeted_chunk(&mut out, &chunk[..n], max_bytes, base, budget, reservation)?;
             }
+            drop(decoder);
+            drop(window_reservation);
         }
         finalize_budgeted_vec(&mut out, base, budget, reservation)?;
         Ok(out)
@@ -1290,6 +1317,14 @@ pub fn write_zip_archive_with_budget(
     entries: &BTreeMap<String, ZipWriteEntry>,
     budget: &RequestMemoryBudget,
 ) -> DesignResult<Vec<u8>> {
+    write_zip_archive_with_budget_and_limit(entries, budget, None)
+}
+
+pub fn write_zip_archive_with_budget_and_limit(
+    entries: &BTreeMap<String, ZipWriteEntry>,
+    budget: &RequestMemoryBudget,
+    max_archive_bytes: Option<usize>,
+) -> DesignResult<Vec<u8>> {
     if entries.len() > MAX_ZIP_ENTRIES {
         return Err(DesignError::LimitExceeded {
             limit: "MAX_ZIP_ENTRIES",
@@ -1299,6 +1334,21 @@ pub fn write_zip_archive_with_budget(
     }
     let entry_count = u16::try_from(entries.len())
         .map_err(|_| DesignError::Codec("ZIP entry count exceeds u16::MAX".to_owned()))?;
+    let archive_overflow_err = || {
+        if let Some(max_bytes) = max_archive_bytes {
+            DesignError::LimitExceeded {
+                limit: "MAX_FIG_INPUT_BYTES",
+                actual: u64::MAX,
+                max: max_bytes as u64,
+            }
+        } else {
+            DesignError::LimitExceeded {
+                limit: "MAX_PEAK_REQUEST_BYTES",
+                actual: u64::MAX,
+                max: budget.limit_bytes() as u64,
+            }
+        }
+    };
 
     struct PreparedEntry<'a> {
         name: &'a [u8],
@@ -1370,19 +1420,24 @@ pub fn write_zip_archive_with_budget(
             .checked_add(30)
             .and_then(|v| v.checked_add(name_bytes.len()))
             .and_then(|v| v.checked_add(payload.len()))
-            .ok_or(DesignError::LimitExceeded {
-                limit: "MAX_PEAK_REQUEST_BYTES",
-                actual: u64::MAX,
-                max: budget.limit_bytes() as u64,
-            })?;
+            .ok_or_else(archive_overflow_err)?;
         cd_total = cd_total
             .checked_add(46)
             .and_then(|v| v.checked_add(name_bytes.len()))
-            .ok_or(DesignError::LimitExceeded {
-                limit: "MAX_PEAK_REQUEST_BYTES",
-                actual: u64::MAX,
-                max: budget.limit_bytes() as u64,
-            })?;
+            .ok_or_else(archive_overflow_err)?;
+        if let Some(max_bytes) = max_archive_bytes {
+            let running_total = local_total
+                .checked_add(cd_total)
+                .and_then(|v| v.checked_add(ZIP_EOCD_BYTES))
+                .ok_or_else(archive_overflow_err)?;
+            if running_total > max_bytes {
+                return Err(DesignError::LimitExceeded {
+                    limit: "MAX_FIG_INPUT_BYTES",
+                    actual: running_total as u64,
+                    max: max_bytes as u64,
+                });
+            }
+        }
 
         prepared.push(PreparedEntry {
             name: name_bytes,
@@ -1404,12 +1459,17 @@ pub fn write_zip_archive_with_budget(
     })?;
     let total_archive_bytes = local_total
         .checked_add(cd_total)
-        .and_then(|v| v.checked_add(22))
-        .ok_or(DesignError::LimitExceeded {
-            limit: "MAX_PEAK_REQUEST_BYTES",
-            actual: u64::MAX,
-            max: budget.limit_bytes() as u64,
-        })?;
+        .and_then(|v| v.checked_add(ZIP_EOCD_BYTES))
+        .ok_or_else(archive_overflow_err)?;
+    if let Some(max_bytes) = max_archive_bytes
+        && total_archive_bytes > max_bytes
+    {
+        return Err(DesignError::LimitExceeded {
+            limit: "MAX_FIG_INPUT_BYTES",
+            actual: total_archive_bytes as u64,
+            max: max_bytes as u64,
+        });
+    }
 
     reserve_additional(budget, &mut reservation, total_archive_bytes)?;
     let mut out = Vec::new();

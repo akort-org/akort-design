@@ -12,10 +12,15 @@ use akort_design::ir::{
     TextRun, TextStyle, ThemeOverlay, Transform2D, VariableCollection, VariableDef, VariableMode,
     VariableType, VariableValue, VectorData, WireGuid,
 };
+use akort_design::limits::{
+    ImageDecodeFormat, MAX_IMAGE_DECODED_BYTES, MAX_IMAGE_EDGE, MAX_PEAK_REQUEST_BYTES,
+    ReservationHandle, estimate_image_decode_total_bytes,
+};
 use akort_design::raster::{
     ArtboardRender, DefaultPixelComparator, DiffBounds, RasterOptions, Rasterizer,
-    RequestMemoryBudget, diff_rgba_with_bounds, diff_rgba_with_budget,
-    encode_rgba_png_deterministic, export_svg, export_svg_with_assets,
+    RequestMemoryBudget, diff_rgba_with_bounds, diff_rgba_with_bounds_precharged,
+    diff_rgba_with_budget, encode_rgba_png_deterministic, export_svg, export_svg_with_assets,
+    export_svg_with_budget,
 };
 use akort_design::scene::expand_scene;
 use akort_design::text_icons::CosmicTextShaper;
@@ -604,12 +609,21 @@ fn deterministic_png_sha256_comprehensive_scene() {
     assert_eq!(out1.png_bytes, out2.png_bytes);
     assert_eq!(out1.png_sha256, out2.png_sha256);
     assert!(out1.png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
-    assert_eq!(opts.budget.current_bytes(), 0);
 
-    let codes: Vec<&str> = out1.diagnostics.iter().map(|d| d.code.as_str()).collect();
-    assert!(codes.contains(&"TextPathFallback"));
-    assert!(codes.contains(&"UnsupportedEffectDiagnostic"));
-    assert!(codes.contains(&"UnsupportedPaintDiagnostic"));
+    let codes: Vec<String> = out1.diagnostics.iter().map(|d| d.code.clone()).collect();
+    assert!(codes.iter().any(|c| c == "TextPathFallback"));
+    assert!(codes.iter().any(|c| c == "UnsupportedEffectDiagnostic"));
+    assert!(codes.iter().any(|c| c == "UnsupportedPaintDiagnostic"));
+
+    let expected_reserved = out1.image.budget_guard.reserved_bytes()
+        + out1.budget_guard.reserved_bytes()
+        + out2.image.budget_guard.reserved_bytes()
+        + out2.budget_guard.reserved_bytes();
+    assert!(expected_reserved >= 2 * 240 * 180 * 4);
+    assert_eq!(opts.budget.current_bytes(), expected_reserved);
+    drop(out1);
+    drop(out2);
+    assert_eq!(opts.budget.current_bytes(), 0);
 }
 
 #[test]
@@ -829,8 +843,12 @@ fn pixel_diff_exact_zero_tolerance_catches_1lsb_alpha() {
             max_y: 3,
         })
     );
-    let diff_png = report.diff_png.expect("diff png present");
+    let diff_png = report.diff_png.as_deref().expect("diff png present");
     assert!(diff_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    let reserved = report.budget_guard.reserved_bytes();
+    assert!(reserved >= diff_png.len());
+    assert_eq!(budget.current_bytes(), reserved);
+    drop(report);
     assert_eq!(budget.current_bytes(), 0);
 }
 
@@ -1191,6 +1209,10 @@ fn budget_24mib_resident_plus_48mib_diff_fails_closed() {
     let mut streamed: Vec<(NodeId, u32, u32)> = Vec::new();
     rasterizer
         .render_artboards_streaming(&NodeId::new("page-stream"), &opts, |ab: ArtboardRender| {
+            let live = ab.output().image.budget_guard.reserved_bytes()
+                + ab.output().budget_guard.reserved_bytes();
+            assert!(live >= 256 * 256 * 4);
+            assert!(tight_budget.current_bytes() >= live);
             streamed.push((
                 ab.node_id().clone(),
                 ab.output().image.width,
@@ -1216,6 +1238,7 @@ fn budget_24mib_resident_plus_48mib_diff_fails_closed() {
             ..
         }
     ));
+    assert!(tight_budget.current_bytes() > 0);
     drop(hoarded_stream);
     assert_eq!(tight_budget.current_bytes(), 0);
 
@@ -2329,6 +2352,10 @@ fn cosmic_shaper_adapter_enforces_budget_before_font_alloc() {
         count
     };
     assert!(count_red_in_x(&out.image, 0, out.image.width) > 10);
+    let reserved = out.image.budget_guard.reserved_bytes() + out.budget_guard.reserved_bytes();
+    assert!(reserved > 0);
+    assert_eq!(default_budget.current_bytes(), reserved);
+    drop(out);
     assert_eq!(default_budget.current_bytes(), 0);
 
     let mut prep_doc = AkDesignDocument::default();
@@ -3012,7 +3039,10 @@ fn f75_mode_bindings_and_shared_styles_change_png_and_svg_colors() {
         "#22c55e",
         "#0f766e",
         "#111827",
-        "feDropShadow",
+        "feOffset",
+        "feGaussianBlur",
+        "operator=\"out\"",
+        "flood-opacity=\"0.35\"",
     ] {
         assert!(
             light_svg.contains(expected),
@@ -3025,7 +3055,10 @@ fn f75_mode_bindings_and_shared_styles_change_png_and_svg_colors() {
         "#ef4444",
         "#f472b6",
         "#f9fafb",
-        "feDropShadow",
+        "feOffset",
+        "feGaussianBlur",
+        "operator=\"out\"",
+        "flood-opacity=\"0.35\"",
     ] {
         assert!(
             dark_svg.contains(expected),
@@ -3544,4 +3577,1965 @@ fn f59_boolean_layer_blur_does_not_clip_offset_drop_shadow_in_svg() {
     roxmltree::Document::parse(&svg).expect("exported blurred boolean SVG must be valid XML");
     let svg_img = render_svg_to_rgba(&svg);
     assert_shadow(&svg_img, "SVG");
+}
+
+#[test]
+fn f44_progressive_jpeg_decode_reserves_codec_scratch() {
+    const PROG_JPEG_64X64_B64: &str = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wgARCABAAEADASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAT/xAAWAQEBAQAAAAAAAAAAAAAAAAAABQb/2gAMAwEAAhADEAAAAYxoogAAAAAAAAAAAAAAH//EABQQAQAAAAAAAAAAAAAAAAAAAGD/2gAIAQEAAQUCAf/EABQRAQAAAAAAAAAAAAAAAAAAAED/2gAIAQMBAT8BB//EABQRAQAAAAAAAAAAAAAAAAAAAED/2gAIAQIBAT8BB//EABQQAQAAAAAAAAAAAAAAAAAAAGD/2gAIAQEABj8CAf/EABQQAQAAAAAAAAAAAAAAAAAAAGD/2gAIAQEAAT8hAf/aAAwDAQACAAMAAAAQBBBBBBBBBBBBBBBB/8QAFBEBAAAAAAAAAAAAAAAAAAAAQP/aAAgBAwEBPxAH/8QAFBEBAAAAAAAAAAAAAAAAAAAAQP/aAAgBAgEBPxAH/8QAFBABAAAAAAAAAAAAAAAAAAAAYP/aAAgBAQABPxAB/9k=";
+    let jpg_bytes = base64::engine::general_purpose::STANDARD
+        .decode(PROG_JPEG_64X64_B64)
+        .expect("decode progressive jpeg fixture");
+    assert!(jpg_bytes.windows(2).any(|w| w == [0xFF, 0xC2]));
+
+    let png_bytes = make_solid_png(64, 64, [20, 120, 240, 255]);
+    let mut assets = MockAssets::new();
+    assets.insert("prog-64", jpg_bytes.clone());
+    assets.insert("png-64", png_bytes.clone());
+
+    let shaper = MockTextShaper::new();
+    let icons = MockIcons;
+    let resolved = ResolvedView::default();
+
+    let build_doc = |asset_hash: &str| {
+        let mut doc = AkDesignDocument::default();
+        let mut node = make_node("pic", NodeKind::Rectangle, 0.0, 0.0, 16.0, 16.0);
+        node.fills.push(Paint {
+            visible: true,
+            opacity: 1.0,
+            blend_mode: BlendMode::Normal,
+            kind: PaintKind::Image {
+                asset_hash: asset_hash.to_owned(),
+                scale_mode: ImageScaleMode::Fill,
+                image_transform: None,
+                scaling_factor: 1.0,
+                filters: None,
+            },
+        });
+        doc.nodes.insert(node.id.clone(), node);
+        doc
+    };
+
+    let canvas_bytes = 16 * 16 * 4;
+    let decoded_bytes = 64 * 64 * 4;
+
+    let prog_doc = build_doc("prog-64");
+    let tight_prog_budget =
+        RequestMemoryBudget::new(canvas_bytes + jpg_bytes.len() + decoded_bytes + 1024);
+    let err = Rasterizer::new(&prog_doc, &resolved, &assets, &shaper, &icons)
+        .render_node(
+            &NodeId::new("pic"),
+            &RasterOptions {
+                budget: tight_prog_budget.clone(),
+                ..RasterOptions::default()
+            },
+        )
+        .expect_err("progressive JPEG without codec scratch headroom must fail");
+    assert!(matches!(
+        err,
+        DesignError::LimitExceeded {
+            limit: "MAX_PEAK_REQUEST_BYTES",
+            ..
+        }
+    ));
+    assert_eq!(tight_prog_budget.current_bytes(), 0);
+
+    let prog_total = estimate_image_decode_total_bytes(
+        ImageDecodeFormat::Jpeg { progressive: true },
+        64,
+        64,
+        jpg_bytes.len(),
+    )
+    .expect("progressive jpeg total estimate");
+    let ok_prog_budget = RequestMemoryBudget::new(canvas_bytes + prog_total + 640 * 1024);
+    let out = Rasterizer::new(&prog_doc, &resolved, &assets, &shaper, &icons)
+        .render_node(
+            &NodeId::new("pic"),
+            &RasterOptions {
+                budget: ok_prog_budget.clone(),
+                ..RasterOptions::default()
+            },
+        )
+        .expect("progressive JPEG with codec scratch budget must succeed");
+    assert!(ok_prog_budget.peak_bytes() >= canvas_bytes + prog_total);
+    let px = pixel_at(&out.image, 8, 8);
+    assert!(px[2] > 180 && px[3] == 255);
+    drop(out);
+    assert_eq!(ok_prog_budget.current_bytes(), 0);
+
+    let png_doc = build_doc("png-64");
+    let tight_png_budget =
+        RequestMemoryBudget::new(canvas_bytes + png_bytes.len() + decoded_bytes + 1024);
+    let png_err = Rasterizer::new(&png_doc, &resolved, &assets, &shaper, &icons)
+        .render_node(
+            &NodeId::new("pic"),
+            &RasterOptions {
+                budget: tight_png_budget.clone(),
+                ..RasterOptions::default()
+            },
+        )
+        .expect_err("PNG without codec scratch headroom must fail");
+    assert!(matches!(
+        png_err,
+        DesignError::LimitExceeded {
+            limit: "MAX_PEAK_REQUEST_BYTES",
+            ..
+        }
+    ));
+    assert_eq!(tight_png_budget.current_bytes(), 0);
+}
+
+#[test]
+fn f47_outputs_retain_budget_guards_and_precharged_diff_borrows_without_double_charge() {
+    let shaper = MockTextShaper::new();
+    let assets = MockAssets::new();
+    let icons = MockIcons;
+    let resolved = ResolvedView::default();
+
+    let mut doc = AkDesignDocument::default();
+    let mut rect = make_node("tile", NodeKind::Rectangle, 0.0, 0.0, 256.0, 256.0);
+    rect.fills.push(solid_paint(0.9, 0.2, 0.1, 1.0));
+    doc.nodes.insert(rect.id.clone(), rect);
+
+    let budget = RequestMemoryBudget::new(1200 * 1024);
+    let out = Rasterizer::new(&doc, &resolved, &assets, &shaper, &icons)
+        .render_node(
+            &NodeId::new("tile"),
+            &RasterOptions {
+                budget: budget.clone(),
+                ..RasterOptions::default()
+            },
+        )
+        .expect("render 256x256 tile");
+
+    let img_reserved = out.image.budget_guard.reserved_bytes();
+    let png_reserved = out.budget_guard.reserved_bytes();
+    assert_eq!(img_reserved, 256 * 256 * 4);
+    assert!(png_reserved >= out.png_bytes.len());
+    let out_reserved = img_reserved + png_reserved;
+    assert_eq!(budget.current_bytes(), out_reserved);
+
+    let uncharged_err = diff_rgba_with_bounds(
+        &out.image,
+        &out.image,
+        DiffOptions {
+            include_diff_image: true,
+            ..DiffOptions::default()
+        },
+        &budget,
+    )
+    .expect_err("double-charging live inputs plus diff output must exceed tight budget");
+    assert!(matches!(
+        uncharged_err,
+        DesignError::LimitExceeded {
+            limit: "MAX_PEAK_REQUEST_BYTES",
+            ..
+        }
+    ));
+    assert_eq!(budget.current_bytes(), out_reserved);
+
+    let (report, bounds) = diff_rgba_with_bounds_precharged(
+        &out.image,
+        &out.image,
+        true,
+        true,
+        DiffOptions {
+            include_diff_image: true,
+            ..DiffOptions::default()
+        },
+        &budget,
+    )
+    .expect("precharged diff must borrow live input reservations without double-charging");
+    assert_eq!(report.changed_pixels, 0);
+    assert_eq!(bounds, None);
+    let report_reserved = report.budget_guard.reserved_bytes();
+    assert!(report_reserved > 0);
+    assert_eq!(budget.current_bytes(), out_reserved + report_reserved);
+
+    drop(report);
+    assert_eq!(budget.current_bytes(), out_reserved);
+    drop(out);
+    assert_eq!(budget.current_bytes(), 0);
+}
+
+#[test]
+fn f48_svg_export_budget_and_image_deduplication_and_boolean_budget() {
+    let shaper = MockTextShaper::new();
+    let icons = MockIcons;
+    let resolved = ResolvedView::default();
+
+    let mut assets = MockAssets::new();
+    assets.insert("shared-img", make_solid_png(8, 8, [30, 140, 210, 255]));
+
+    let mut doc = AkDesignDocument::default();
+    let mut root_children = Vec::new();
+    for i in 0..4_u32 {
+        let id = format!("img-{i}");
+        let mut rect = make_node(&id, NodeKind::Rectangle, (i * 20) as f32, 0.0, 16.0, 16.0);
+        rect.fills.push(Paint {
+            visible: true,
+            opacity: 1.0,
+            blend_mode: BlendMode::Normal,
+            kind: PaintKind::Image {
+                asset_hash: "shared-img".to_owned(),
+                scale_mode: ImageScaleMode::Fill,
+                image_transform: None,
+                scaling_factor: 1.0,
+                filters: None,
+            },
+        });
+        root_children.push(rect.id.clone());
+        doc.nodes.insert(rect.id.clone(), rect);
+    }
+    doc.pages.push(PageMeta {
+        id: NodeId::new("page-svg-dedup"),
+        name: "Dedup".to_owned(),
+        background: None,
+        root_children,
+    });
+
+    let budget = RequestMemoryBudget::default();
+    let out = export_svg_with_budget(
+        &doc,
+        &NodeId::new("page-svg-dedup"),
+        &resolved,
+        &assets,
+        &shaper,
+        &icons,
+        &budget,
+    )
+    .expect("deduplicated SVG export");
+
+    let parsed = roxmltree::Document::parse(&out.svg).expect("valid SVG XML");
+    assert_eq!(out.svg.matches("data:image/png;base64,").count(), 1);
+    let defs_node = parsed
+        .descendants()
+        .find(|n| n.has_tag_name("defs"))
+        .expect("defs block present");
+    let embedded_images = defs_node
+        .descendants()
+        .filter(|n| n.has_tag_name("image"))
+        .count();
+    assert_eq!(embedded_images, 1);
+    let use_refs = parsed
+        .descendants()
+        .filter(|n| {
+            n.has_tag_name("use")
+                && n.attribute("href")
+                    .is_some_and(|href| href.starts_with("#img-asset-"))
+        })
+        .count();
+    assert_eq!(use_refs, 4);
+
+    let reserved = out.budget_guard.reserved_bytes();
+    assert!(reserved >= out.svg.len());
+    assert_eq!(budget.current_bytes(), reserved);
+    drop(out);
+    assert_eq!(budget.current_bytes(), 0);
+
+    let tiny_budget = RequestMemoryBudget::new(128);
+    let tiny_err = export_svg_with_budget(
+        &doc,
+        &NodeId::new("page-svg-dedup"),
+        &resolved,
+        &assets,
+        &shaper,
+        &icons,
+        &tiny_budget,
+    )
+    .expect_err("128-byte budget must reject SVG export");
+    assert!(matches!(
+        tiny_err,
+        DesignError::LimitExceeded {
+            limit: "MAX_PEAK_REQUEST_BYTES",
+            ..
+        }
+    ));
+    assert_eq!(tiny_budget.current_bytes(), 0);
+
+    let mut bool_doc = AkDesignDocument::default();
+    let mut bool_node = make_node(
+        "bool-tight",
+        NodeKind::BooleanOperation,
+        0.0,
+        0.0,
+        40.0,
+        40.0,
+    );
+    bool_node.boolean_op = Some(BooleanOp::Union);
+    bool_node.fills.push(solid_paint(1.0, 0.0, 0.0, 1.0));
+    let mut a = make_node("ba", NodeKind::Rectangle, 0.0, 0.0, 24.0, 24.0);
+    a.parent = Some(bool_node.id.clone());
+    let mut b = make_node("bb", NodeKind::Rectangle, 12.0, 12.0, 24.0, 24.0);
+    b.parent = Some(bool_node.id.clone());
+    bool_node.children = vec![a.id.clone(), b.id.clone()];
+    for n in [bool_node, a, b] {
+        bool_doc.nodes.insert(n.id.clone(), n);
+    }
+
+    let bool_budget = RequestMemoryBudget::new(512);
+    let bool_err = export_svg_with_budget(
+        &bool_doc,
+        &NodeId::new("bool-tight"),
+        &resolved,
+        &assets,
+        &shaper,
+        &icons,
+        &bool_budget,
+    )
+    .expect_err("boolean SVG export under tight budget must fail cleanly");
+    assert!(matches!(
+        bool_err,
+        DesignError::LimitExceeded {
+            limit: "MAX_PEAK_REQUEST_BYTES",
+            ..
+        }
+    ));
+    assert_eq!(bool_budget.current_bytes(), 0);
+}
+
+#[test]
+fn f50_pixel_diff_rejects_images_exceeding_16mib_or_max_edge() {
+    let budget = RequestMemoryBudget::default();
+
+    let wide = RgbaImage {
+        width: MAX_IMAGE_EDGE + 1,
+        height: 1,
+        pixels: Vec::new(),
+        budget_guard: ReservationHandle::default(),
+    };
+    let edge_err = diff_rgba_with_bounds(&wide, &wide, DiffOptions::default(), &budget)
+        .expect_err("width > MAX_IMAGE_EDGE must be rejected");
+    assert!(matches!(
+        edge_err,
+        DesignError::LimitExceeded {
+            limit: "MAX_IMAGE_EDGE",
+            ..
+        }
+    ));
+
+    let oversized = RgbaImage {
+        width: 4096,
+        height: 2048,
+        pixels: Vec::new(),
+        budget_guard: ReservationHandle::default(),
+    };
+    const { assert!(4096 * 2048 * 4 > MAX_IMAGE_DECODED_BYTES) };
+    let bytes_err = diff_rgba_with_bounds(&oversized, &oversized, DiffOptions::default(), &budget)
+        .expect_err("32 MiB RGBA dimensions must be rejected before checking pixels or allocating");
+    assert!(matches!(
+        bytes_err,
+        DesignError::LimitExceeded {
+            limit: "MAX_IMAGE_DECODED_BYTES",
+            ..
+        }
+    ));
+    assert_eq!(budget.current_bytes(), 0);
+    assert_eq!(budget.peak_bytes(), 0);
+}
+
+#[test]
+fn f56_invalidated_text_path_skips_stale_glyphs_and_emits_fallback_diagnostic() {
+    let shaper = MockTextShaper::new();
+    let assets = MockAssets::new();
+    let icons = MockIcons;
+    let resolved = ResolvedView::default();
+
+    let mut blob = Vec::new();
+    let push_pt = |buf: &mut Vec<u8>, cmd: u8, x: f32, y: f32| {
+        buf.push(cmd);
+        buf.extend_from_slice(&x.to_le_bytes());
+        buf.extend_from_slice(&y.to_le_bytes());
+    };
+    push_pt(&mut blob, 1, 8.0, 8.0);
+    push_pt(&mut blob, 2, 32.0, 8.0);
+    push_pt(&mut blob, 2, 32.0, 32.0);
+    push_pt(&mut blob, 2, 8.0, 32.0);
+    blob.push(0);
+
+    let guid = WireGuid::new(9, 56);
+    let mut preserved = PreservedFigData::default();
+    preserved.blobs.insert(
+        0,
+        RawBlobRef {
+            index: 0,
+            sha256: "stale-tp-blob".to_owned(),
+            bytes_b64: base64::engine::general_purpose::STANDARD.encode(&blob),
+        },
+    );
+    preserved.derived_text.insert(
+        guid,
+        DerivedTextSnapshot {
+            raw_json: serde_json::json!({ "glyphs": [{ "commandsBlob": 0 }] }),
+            glyph_blobs: vec![0],
+        },
+    );
+
+    let text_data = TextData {
+        content: "AgM".to_owned(),
+        default_style: TextStyle {
+            font: FontSpec {
+                family: "Inter".to_owned(),
+                style: "Regular".to_owned(),
+                weight: 400,
+                italic: false,
+            },
+            font_size: 20.0,
+            color: Some(ColorRgba::new(1.0, 0.0, 0.0, 1.0)),
+            ..TextStyle::default()
+        },
+        ..TextData::default()
+    };
+    let shaped = shaper
+        .shape_text(&text_data, Some(80.0), Some(40.0))
+        .expect("shape text path");
+
+    let mut doc = AkDesignDocument {
+        preserved: Some(preserved),
+        ..AkDesignDocument::default()
+    };
+    let mut tp = make_node("tp-inval", NodeKind::TextPath, 0.0, 0.0, 80.0, 40.0);
+    tp.wire_guid = Some(guid);
+    tp.text = Some(text_data);
+    doc.nodes.insert(tp.id.clone(), tp);
+
+    let mut prepared = PreparedRenderData::default();
+    prepared.geometries.insert(
+        OccurrenceId::new("tp-inval"),
+        CompiledGeometry {
+            node_id: OccurrenceId::new("tp-inval"),
+            layout: LayoutBox {
+                width: 80.0,
+                height: 40.0,
+                ..LayoutBox::default()
+            },
+            derived_text: Some(shaped),
+        },
+    );
+    prepared.font_faces.insert(
+        "inter#0".to_owned(),
+        FontFaceData {
+            face_id: "inter#0".to_owned(),
+            family: "Inter".to_owned(),
+            face_index: 0,
+            bytes: INTER_FONT_TTF.to_vec(),
+        },
+    );
+
+    let out_stale = Rasterizer::new(&doc, &resolved, &assets, &shaper, &icons)
+        .with_prepared(&prepared)
+        .render_node(&NodeId::new("tp-inval"), &RasterOptions::default())
+        .expect("render preserved text path");
+    assert!(
+        !out_stale
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "TextPathFallback")
+    );
+    assert_eq!(pixel_at(&out_stale.image, 20, 20), [255, 0, 0, 255]);
+
+    prepared.invalidated_nodes.insert(NodeId::new("tp-inval"));
+    let out_inval = Rasterizer::new(&doc, &resolved, &assets, &shaper, &icons)
+        .with_prepared(&prepared)
+        .render_node(&NodeId::new("tp-inval"), &RasterOptions::default())
+        .expect("render invalidated text path");
+    assert!(
+        out_inval
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "TextPathFallback")
+    );
+    assert_ne!(out_inval.png_sha256, out_stale.png_sha256);
+    let red_pixels = out_inval
+        .image
+        .pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[0] > 180 && px[3] > 100)
+        .count();
+    assert!(red_pixels > 10);
+}
+
+#[test]
+fn f57_normal_node_opacity_scales_backdrop_blur_smoothly() {
+    let shaper = MockTextShaper::new();
+    let assets = MockAssets::new();
+    let icons = MockIcons;
+    let resolved = ResolvedView::default();
+
+    let render_at = |glass_opacity: Option<f32>| {
+        let mut doc = AkDesignDocument::default();
+        let mut root = make_node("root", NodeKind::Frame, 0.0, 0.0, 40.0, 40.0);
+        let mut left = make_node("left", NodeKind::Rectangle, 0.0, 0.0, 20.0, 40.0);
+        left.fills.push(solid_paint(1.0, 0.0, 0.0, 1.0));
+        let mut right = make_node("right", NodeKind::Rectangle, 20.0, 0.0, 20.0, 40.0);
+        right.fills.push(solid_paint(0.0, 0.0, 1.0, 1.0));
+        root.children = vec![left.id.clone(), right.id.clone()];
+        doc.nodes.insert(left.id.clone(), left);
+        doc.nodes.insert(right.id.clone(), right);
+
+        if let Some(op) = glass_opacity {
+            let mut glass = make_node("glass", NodeKind::Rectangle, 10.0, 10.0, 20.0, 20.0);
+            glass.blend_mode = BlendMode::Normal;
+            glass.opacity = op;
+            glass.effects.push(Effect {
+                visible: true,
+                blend_mode: BlendMode::Normal,
+                kind: EffectKind::BackgroundBlur { radius: 8.0 },
+            });
+            root.children.push(glass.id.clone());
+            doc.nodes.insert(glass.id.clone(), glass);
+        }
+        doc.nodes.insert(root.id.clone(), root);
+
+        Rasterizer::new(&doc, &resolved, &assets, &shaper, &icons)
+            .render_node(&NodeId::new("root"), &RasterOptions::default())
+            .expect("render backdrop blur opacity")
+    };
+
+    let base = render_at(None);
+    let low = render_at(Some(0.01));
+    let mid = render_at(Some(0.5));
+    let full = render_at(Some(1.0));
+
+    let base_px = pixel_at(&base.image, 19, 20);
+    let low_px = pixel_at(&low.image, 19, 20);
+    let mid_px = pixel_at(&mid.image, 19, 20);
+    let full_px = pixel_at(&full.image, 19, 20);
+
+    assert_eq!(base_px, [255, 0, 0, 255]);
+    assert!(low_px[2] <= 5 && low_px[0] >= 250);
+    assert!(full_px[2] >= 60);
+    assert!(low_px[2] < mid_px[2] && mid_px[2] < full_px[2]);
+}
+
+#[test]
+fn f58_standalone_inside_stroked_line_and_blurred_overflowing_child_not_clipped() {
+    let shaper = MockTextShaper::new();
+    let assets = MockAssets::new();
+    let icons = MockIcons;
+    let resolved = ResolvedView::default();
+
+    let mut line_doc = AkDesignDocument::default();
+    let mut line = make_node("hline", NodeKind::Line, 0.0, 0.0, 80.0, 0.0);
+    line.strokes.push(Stroke {
+        paint: solid_paint(1.0, 0.0, 0.0, 1.0),
+        weight: 8.0,
+        align: StrokeAlign::Inside,
+        ..Stroke::default()
+    });
+    line_doc.nodes.insert(line.id.clone(), line);
+
+    let line_out = Rasterizer::new(&line_doc, &resolved, &assets, &shaper, &icons)
+        .render_node(&NodeId::new("hline"), &RasterOptions::default())
+        .expect("render standalone inside-stroked line");
+    assert!(line_out.image.height >= 8);
+    let painted_red = line_out
+        .image
+        .pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[0] > 180 && px[3] > 180)
+        .count();
+    assert!(painted_red > 200);
+
+    let mut blur_doc = AkDesignDocument::default();
+    let mut frame = make_node("blur-frame", NodeKind::Frame, 0.0, 0.0, 40.0, 40.0);
+    frame.clips_content = false;
+    frame.blend_mode = BlendMode::Normal;
+    frame.effects.push(Effect {
+        visible: true,
+        blend_mode: BlendMode::Normal,
+        kind: EffectKind::LayerBlur { radius: 6.0 },
+    });
+    let mut child = make_node(
+        "overflow-child",
+        NodeKind::Rectangle,
+        60.0,
+        10.0,
+        20.0,
+        20.0,
+    );
+    child.parent = Some(frame.id.clone());
+    child.fills.push(solid_paint(0.0, 1.0, 0.0, 1.0));
+    frame.children = vec![child.id.clone()];
+    blur_doc.nodes.insert(frame.id.clone(), frame);
+    blur_doc.nodes.insert(child.id.clone(), child);
+
+    let blur_out = Rasterizer::new(&blur_doc, &resolved, &assets, &shaper, &icons)
+        .render_node(&NodeId::new("blur-frame"), &RasterOptions::default())
+        .expect("render unclipped blurred frame with overflowing child");
+    assert!(blur_out.image.width >= 90);
+    let child_right_canvas_x = blur_out.image.width - 6;
+    let halo_pixels = (child_right_canvas_x..blur_out.image.width)
+        .flat_map(|x| (0..blur_out.image.height).map(move |y| (x, y)))
+        .filter(|&(x, y)| {
+            let px = pixel_at(&blur_out.image, x, y);
+            px[1] > 0 && px[3] > 0
+        })
+        .count();
+    assert!(halo_pixels > 0);
+}
+
+#[test]
+fn f60_svg_export_parity_and_explicit_capability_diagnostics() {
+    let cosmic = CosmicTextShaper::new();
+    let icons = MockIcons;
+    let resolved = ResolvedView::default();
+
+    let mut assets = MockAssets::new();
+    assets.insert("crop-img", make_solid_png(16, 16, [40, 200, 100, 255]));
+
+    let mut doc = AkDesignDocument::default();
+    let mut root = make_node("root", NodeKind::Frame, 0.0, 0.0, 200.0, 200.0);
+    root.is_artboard = true;
+    root.clips_content = true;
+
+    let mut rad = make_node("rad-noncentral", NodeKind::Rectangle, 0.0, 0.0, 40.0, 40.0);
+    rad.fills.push(Paint {
+        visible: true,
+        opacity: 1.0,
+        blend_mode: BlendMode::Normal,
+        kind: PaintKind::GradientRadial {
+            stops: vec![
+                GradientStop {
+                    position: 0.0,
+                    color: ColorRgba::new(1.0, 0.0, 0.0, 1.0),
+                    token_ref: None,
+                },
+                GradientStop {
+                    position: 1.0,
+                    color: ColorRgba::new(0.0, 0.0, 1.0, 1.0),
+                    token_ref: None,
+                },
+            ],
+            transform: Transform2D {
+                m00: 1.0,
+                m01: 0.0,
+                m02: 0.25,
+                m10: 0.0,
+                m11: 0.5,
+                m12: 0.1,
+            },
+        },
+    });
+
+    let mut crop = make_node("img-crop", NodeKind::Rectangle, 45.0, 0.0, 40.0, 40.0);
+    crop.fills.push(Paint {
+        visible: true,
+        opacity: 1.0,
+        blend_mode: BlendMode::Normal,
+        kind: PaintKind::Image {
+            asset_hash: "crop-img".to_owned(),
+            scale_mode: ImageScaleMode::Crop,
+            image_transform: Some(Transform2D {
+                m00: 0.5,
+                m01: 0.0,
+                m02: 0.25,
+                m10: 0.0,
+                m11: 0.5,
+                m12: 0.25,
+            }),
+            scaling_factor: 1.0,
+            filters: None,
+        },
+    });
+
+    let mut asym = make_node("asym-stroke", NodeKind::Rectangle, 90.0, 0.0, 40.0, 40.0);
+    asym.corner_radii = CornerRadii::uniform(8.0);
+    asym.stroke_weights = Some(StrokeWeights {
+        top: 6.0,
+        right: 2.0,
+        bottom: 6.0,
+        left: 2.0,
+    });
+    asym.strokes.push(Stroke {
+        paint: solid_paint(0.1, 0.2, 0.3, 1.0),
+        weight: 4.0,
+        align: StrokeAlign::Inside,
+        ..Stroke::default()
+    });
+
+    let mut stroke_in = make_node("stroke-in", NodeKind::Rectangle, 0.0, 50.0, 30.0, 30.0);
+    stroke_in.strokes.push(Stroke {
+        paint: solid_paint(1.0, 0.0, 0.0, 1.0),
+        weight: 4.0,
+        align: StrokeAlign::Inside,
+        ..Stroke::default()
+    });
+
+    let mut stroke_out = make_node("stroke-out", NodeKind::Rectangle, 45.0, 50.0, 30.0, 30.0);
+    stroke_out.strokes.push(Stroke {
+        paint: solid_paint(0.0, 1.0, 0.0, 1.0),
+        weight: 4.0,
+        align: StrokeAlign::Outside,
+        ..Stroke::default()
+    });
+
+    let mut txt_alpha = make_node("txt-alpha", NodeKind::Text, 0.0, 100.0, 120.0, 30.0);
+    txt_alpha.text = Some(TextData {
+        content: "HiThere".to_owned(),
+        default_style: TextStyle {
+            font: FontSpec {
+                family: "Inter".to_owned(),
+                style: "Regular".to_owned(),
+                weight: 400,
+                italic: false,
+            },
+            font_size: 16.0,
+            color: Some(ColorRgba::new(0.0, 0.0, 0.0, 0.5)),
+            ..TextStyle::default()
+        },
+        runs: vec![TextRun {
+            start: 0,
+            end: 2,
+            style: TextStyle {
+                font_size: 16.0,
+                color: Some(ColorRgba::new(1.0, 0.0, 0.0, 1.0)),
+                ..TextStyle::default()
+            },
+        }],
+        ..TextData::default()
+    });
+
+    let mut txt_zero = make_node("txt-zero", NodeKind::Text, 0.0, 140.0, 120.0, 30.0);
+    txt_zero.text = Some(TextData {
+        content: "HIDDEN_MAX_LINES_ZERO".to_owned(),
+        default_style: TextStyle {
+            font: FontSpec {
+                family: "Inter".to_owned(),
+                style: "Regular".to_owned(),
+                weight: 400,
+                italic: false,
+            },
+            font_size: 14.0,
+            color: Some(ColorRgba::new(0.0, 0.0, 0.0, 1.0)),
+            ..TextStyle::default()
+        },
+        max_lines: Some(0),
+        ..TextData::default()
+    });
+
+    let mut diag_node = make_node("diag-node", NodeKind::Rectangle, 140.0, 50.0, 40.0, 40.0);
+    diag_node.blend_mode = BlendMode::LinearBurn;
+    diag_node.fills.push(solid_paint(0.5, 0.5, 0.5, 1.0));
+    diag_node.effects.push(Effect {
+        visible: true,
+        blend_mode: BlendMode::Normal,
+        kind: EffectKind::BackgroundBlur { radius: 4.0 },
+    });
+
+    root.children = vec![
+        rad.id.clone(),
+        crop.id.clone(),
+        asym.id.clone(),
+        stroke_in.id.clone(),
+        stroke_out.id.clone(),
+        txt_alpha.id.clone(),
+        txt_zero.id.clone(),
+        diag_node.id.clone(),
+    ];
+    for n in [
+        root, rad, crop, asym, stroke_in, stroke_out, txt_alpha, txt_zero, diag_node,
+    ] {
+        doc.nodes.insert(n.id.clone(), n);
+    }
+
+    let budget = RequestMemoryBudget::default();
+    let out = export_svg_with_budget(
+        &doc,
+        &NodeId::new("root"),
+        &resolved,
+        &assets,
+        &cosmic,
+        &icons,
+        &budget,
+    )
+    .expect("export parity SVG");
+
+    let parsed = roxmltree::Document::parse(&out.svg).expect("valid SVG XML");
+    assert!(parsed.descendants().any(|n| {
+        n.has_tag_name("radialGradient") && n.attribute("gradientTransform").is_some()
+    }));
+    assert!(parsed.descendants().any(|n| {
+        n.has_tag_name("g")
+            && n.attribute("clip-path").is_some()
+            && n.descendants()
+                .any(|c| c.has_tag_name("use") && c.attribute("transform").is_some())
+    }));
+    assert!(
+        parsed
+            .descendants()
+            .any(|n| n.has_tag_name("path") && n.attribute("fill-rule") == Some("evenodd"))
+    );
+    assert!(parsed.descendants().any(|n| {
+        n.has_tag_name("rect")
+            && n.attribute("stroke") == Some("#ff0000")
+            && n.attribute("clip-path").is_some()
+    }));
+    assert!(parsed.descendants().any(|n| {
+        n.has_tag_name("rect")
+            && n.attribute("stroke") == Some("#00ff00")
+            && n.attribute("mask").is_some()
+    }));
+    assert!(parsed.descendants().any(|n| {
+        n.has_tag_name("tspan")
+            && n.attribute("fill") == Some("#ff0000")
+            && n.attribute("fill-opacity") == Some("1")
+    }));
+    assert!(!out.svg.contains("HIDDEN_MAX_LINES_ZERO"));
+    assert!(
+        out.diagnostics
+            .iter()
+            .any(|d| d.code == "SvgUnsupportedBackgroundBlur")
+    );
+    assert!(
+        out.diagnostics
+            .iter()
+            .any(|d| d.code == "SvgBlendModeApproximation")
+    );
+}
+
+#[test]
+fn f61_multi_image_stack_decodes_on_demand_without_pinning_over_16mib() {
+    let shaper = MockTextShaper::new();
+    let icons = MockIcons;
+    let resolved = ResolvedView::default();
+
+    let mut assets = MockAssets::new();
+    assets.insert("img-a", make_solid_png(512, 512, [240, 20, 20, 255]));
+    assets.insert("img-b", make_solid_png(512, 512, [20, 20, 240, 255]));
+
+    let mut doc = AkDesignDocument::default();
+    let mut node = make_node("stack", NodeKind::Rectangle, 0.0, 0.0, 64.0, 64.0);
+    node.fills.push(Paint {
+        visible: true,
+        opacity: 1.0,
+        blend_mode: BlendMode::Normal,
+        kind: PaintKind::Image {
+            asset_hash: "img-a".to_owned(),
+            scale_mode: ImageScaleMode::Fill,
+            image_transform: None,
+            scaling_factor: 1.0,
+            filters: None,
+        },
+    });
+    node.fills.push(Paint {
+        visible: true,
+        opacity: 0.5,
+        blend_mode: BlendMode::Normal,
+        kind: PaintKind::Image {
+            asset_hash: "img-b".to_owned(),
+            scale_mode: ImageScaleMode::Fill,
+            image_transform: None,
+            scaling_factor: 1.0,
+            filters: None,
+        },
+    });
+    doc.nodes.insert(node.id.clone(), node);
+
+    // Fits canvas + 1 decoded 512x512 PNG (~2.08 MiB peak), but cannot pin both (~3.08 MiB).
+    let tight_budget = RequestMemoryBudget::new(2600 * 1024);
+    let out = Rasterizer::new(&doc, &resolved, &assets, &shaper, &icons)
+        .render_node(
+            &NodeId::new("stack"),
+            &RasterOptions {
+                budget: tight_budget.clone(),
+                ..RasterOptions::default()
+            },
+        )
+        .expect("multi-image stack must evict prior decoded image on demand");
+    let px = pixel_at(&out.image, 32, 32);
+    assert!(px[0] > 100 && px[2] > 100 && px[3] == 255);
+    assert!(tight_budget.peak_bytes() <= 2600 * 1024);
+    drop(out);
+    assert_eq!(tight_budget.current_bytes(), 0);
+}
+
+#[test]
+fn f62_standalone_nested_occurrence_path_and_descendant_world_transforms() {
+    let shaper = MockTextShaper::new();
+    let assets = MockAssets::new();
+    let icons = MockIcons;
+
+    let mut inst_doc = AkDesignDocument::default();
+    let mut comp = make_node("comp", NodeKind::Component, 0.0, 0.0, 40.0, 40.0);
+    let mut inner = make_node("inner", NodeKind::Rectangle, 4.0, 6.0, 24.0, 16.0);
+    inner.parent = Some(comp.id.clone());
+    inner.fills.push(solid_paint(1.0, 0.0, 0.0, 1.0));
+    comp.children = vec![inner.id.clone()];
+
+    let mut inst = make_node("inst-1", NodeKind::Instance, 10.0, 10.0, 40.0, 40.0);
+    inst.component_id = Some(comp.id.clone());
+    inst_doc.nodes.insert(comp.id.clone(), comp);
+    inst_doc.nodes.insert(inner.id.clone(), inner);
+    inst_doc.nodes.insert(inst.id.clone(), inst);
+    inst_doc.pages.push(PageMeta {
+        id: NodeId::new("page-inst"),
+        name: "Instances".to_owned(),
+        background: None,
+        root_children: vec![NodeId::new("inst-1")],
+    });
+
+    let instances = expand_scene(&inst_doc, &NodeId::new("page-inst")).expect("expand instance");
+    assert!(!inst_doc.nodes.contains_key(&NodeId::new("inst-1/inner")));
+    assert!(instances.contains_key(&OccurrenceId::new("inst-1/inner")));
+    let inst_resolved = ResolvedView {
+        instances,
+        ..ResolvedView::default()
+    };
+
+    let png_occ = Rasterizer::new(&inst_doc, &inst_resolved, &assets, &shaper, &icons)
+        .render_node(&NodeId::new("inst-1/inner"), &RasterOptions::default())
+        .expect("render standalone nested instance occurrence");
+    assert_eq!(png_occ.image.width, 24);
+    assert_eq!(png_occ.image.height, 16);
+    assert_eq!(pixel_at(&png_occ.image, 12, 8), [255, 0, 0, 255]);
+
+    let svg_occ = export_svg(
+        &inst_doc,
+        &NodeId::new("inst-1/inner"),
+        &inst_resolved,
+        &shaper,
+        &icons,
+    )
+    .expect("export standalone nested instance occurrence svg");
+    let svg_occ_img = render_svg_to_rgba(&svg_occ);
+    assert_eq!(svg_occ_img.width, 24);
+    assert_eq!(svg_occ_img.height, 16);
+    assert_eq!(pixel_at(&svg_occ_img, 12, 8), [255, 0, 0, 255]);
+
+    let mut desc_doc = AkDesignDocument::default();
+    let mut board = make_node("board", NodeKind::Frame, 0.0, 0.0, 100.0, 100.0);
+    board.is_artboard = true;
+    board.clips_content = true;
+    let mut leaf = make_node("leaf", NodeKind::Rectangle, 0.0, 0.0, 20.0, 10.0);
+    leaf.parent = Some(board.id.clone());
+    leaf.fills.push(solid_paint(0.0, 0.0, 1.0, 1.0));
+    board.children = vec![leaf.id.clone()];
+    desc_doc.nodes.insert(board.id.clone(), board);
+    desc_doc.nodes.insert(leaf.id.clone(), leaf);
+    desc_doc.pages.push(PageMeta {
+        id: NodeId::new("page-desc-wt"),
+        name: "DescWT".to_owned(),
+        background: None,
+        root_children: vec![NodeId::new("board")],
+    });
+
+    let mut desc_resolved = ResolvedView::default();
+    desc_resolved.world_transforms.insert(
+        OccurrenceId::new("board/leaf"),
+        Transform2D {
+            m00: 0.0,
+            m01: -1.0,
+            m02: 70.0,
+            m10: 1.0,
+            m11: 0.0,
+            m12: 30.0,
+        },
+    );
+
+    let desc_png = Rasterizer::new(&desc_doc, &desc_resolved, &assets, &shaper, &icons)
+        .render_node(&NodeId::new("page-desc-wt"), &RasterOptions::default())
+        .expect("render page with descendant world transform");
+    let desc_svg_img = render_svg_to_rgba(
+        &export_svg(
+            &desc_doc,
+            &NodeId::new("page-desc-wt"),
+            &desc_resolved,
+            &shaper,
+            &icons,
+        )
+        .expect("export page svg with descendant world transform"),
+    );
+
+    for (img, label) in [(&desc_png.image, "PNG"), (&desc_svg_img, "SVG")] {
+        assert_eq!(
+            pixel_at(img, 65, 40),
+            [0, 0, 255, 255],
+            "{label}: descendant must render at stored rotated/shifted world transform"
+        );
+        assert_eq!(
+            pixel_at(img, 10, 5)[3],
+            0,
+            "{label}: original unshifted position must stay transparent"
+        );
+    }
+}
+
+#[test]
+fn f63_clipped_passthrough_effect_applies_antialiased_edge_coverage_once() {
+    let shaper = MockTextShaper::new();
+    let assets = MockAssets::new();
+    let icons = MockIcons;
+    let resolved = ResolvedView::default();
+
+    let render_scene = |passthrough: bool| {
+        let mut doc = AkDesignDocument::default();
+        let mut root = make_node("root", NodeKind::Frame, 0.0, 0.0, 64.0, 64.0);
+        root.is_artboard = true;
+        root.clips_content = true;
+        root.fills.push(solid_paint(0.0, 0.0, 0.0, 1.0));
+
+        let mut clip_parent = make_node("clip", NodeKind::Frame, 12.0, 12.0, 40.0, 40.0);
+        clip_parent.parent = Some(root.id.clone());
+        clip_parent.clips_content = true;
+        clip_parent.rotation = 30.0;
+
+        let mut child = make_node("child", NodeKind::Rectangle, 0.0, 0.0, 40.0, 40.0);
+        child.parent = Some(clip_parent.id.clone());
+        if passthrough {
+            child.blend_mode = BlendMode::PassThrough;
+            child.opacity = 0.5;
+            child.fills.push(solid_paint(1.0, 1.0, 1.0, 1.0));
+        } else {
+            child.blend_mode = BlendMode::Normal;
+            child.opacity = 1.0;
+            child.fills.push(solid_paint(1.0, 1.0, 1.0, 0.5));
+        }
+
+        clip_parent.children = vec![child.id.clone()];
+        root.children = vec![clip_parent.id.clone()];
+        for n in [root, clip_parent, child] {
+            doc.nodes.insert(n.id.clone(), n);
+        }
+
+        Rasterizer::new(&doc, &resolved, &assets, &shaper, &icons)
+            .render_node(&NodeId::new("root"), &RasterOptions::default())
+            .expect("render clipped edge scene")
+    };
+
+    let pt = render_scene(true);
+    let baseline = render_scene(false);
+
+    let mut checked_edge_pixels = 0_usize;
+    for y in 0..64 {
+        for x in 0..64 {
+            let bpx = pixel_at(&baseline.image, x, y);
+            if bpx[0] >= 20 && bpx[0] <= 110 {
+                let ppx = pixel_at(&pt.image, x, y);
+                let diff = (i32::from(ppx[0]) - i32::from(bpx[0])).abs();
+                assert!(
+                    diff <= 2,
+                    "antialiased clip pixel ({x}, {y}) squared coverage: pt={ppx:?} vs baseline={bpx:?}"
+                );
+                checked_edge_pixels += 1;
+            }
+        }
+    }
+    assert!(checked_edge_pixels >= 20);
+}
+
+#[test]
+fn f64_asymmetric_per_side_strokes_preserve_rounded_corner_continuity() {
+    let shaper = MockTextShaper::new();
+    let assets = MockAssets::new();
+    let icons = MockIcons;
+    let resolved = ResolvedView::default();
+
+    let render_align = |align: StrokeAlign| {
+        let mut doc = AkDesignDocument::default();
+        let mut board = make_node("board", NodeKind::Frame, 0.0, 0.0, 100.0, 100.0);
+        board.is_artboard = true;
+        board.clips_content = true;
+
+        let mut rect = make_node("rrect", NodeKind::Rectangle, 10.0, 10.0, 80.0, 80.0);
+        rect.parent = Some(board.id.clone());
+        rect.corner_radii = CornerRadii::uniform(20.0);
+        rect.stroke_weights = Some(StrokeWeights {
+            top: 10.0,
+            right: 4.0,
+            bottom: 10.0,
+            left: 4.0,
+        });
+        rect.strokes.push(Stroke {
+            paint: solid_paint(1.0, 0.0, 0.0, 1.0),
+            weight: 4.0,
+            align,
+            ..Stroke::default()
+        });
+        board.children = vec![rect.id.clone()];
+        doc.nodes.insert(board.id.clone(), board);
+        doc.nodes.insert(rect.id.clone(), rect);
+
+        let png = Rasterizer::new(&doc, &resolved, &assets, &shaper, &icons)
+            .render_node(&NodeId::new("board"), &RasterOptions::default())
+            .expect("render asymmetric per-side stroke png");
+        let svg = export_svg(&doc, &NodeId::new("board"), &resolved, &shaper, &icons)
+            .expect("export asymmetric per-side stroke svg");
+        let svg_img = render_svg_to_rgba(&svg);
+        (png, svg_img)
+    };
+
+    let (inside_png, inside_svg) = render_align(StrokeAlign::Inside);
+    for (img, label) in [(&inside_png.image, "PNG"), (&inside_svg, "SVG")] {
+        let corner_red = (15..22)
+            .filter(|&d| {
+                let px = pixel_at(img, d, d);
+                px[0] > 180 && px[3] > 180
+            })
+            .count();
+        assert!(
+            corner_red >= 2,
+            "{label}: inside corner must not have a gap"
+        );
+        assert_eq!(pixel_at(img, 11, 11)[3], 0);
+    }
+
+    let (center_png, center_svg) = render_align(StrokeAlign::Center);
+    for (img, label) in [(&center_png.image, "PNG"), (&center_svg, "SVG")] {
+        let corner_red = (13..20)
+            .filter(|&d| {
+                let px = pixel_at(img, d, d);
+                px[0] > 180 && px[3] > 180
+            })
+            .count();
+        assert!(
+            corner_red >= 2,
+            "{label}: center corner must stay continuous"
+        );
+        assert_eq!(pixel_at(img, 8, 8)[3], 0);
+    }
+
+    let (outside_png, outside_svg) = render_align(StrokeAlign::Outside);
+    for (img, label) in [(&outside_png.image, "PNG"), (&outside_svg, "SVG")] {
+        let corner_red = (11..18)
+            .filter(|&d| {
+                let px = pixel_at(img, d, d);
+                px[0] > 180 && px[3] > 180
+            })
+            .count();
+        assert!(
+            corner_red >= 2,
+            "{label}: outside corner must stay continuous"
+        );
+        assert_eq!(
+            pixel_at(img, 7, 1)[3],
+            0,
+            "{label}: outside rounded stroke must not leave square corner artifacts"
+        );
+    }
+}
+
+#[test]
+fn f65_generic_shaper_and_prepared_fonts_share_request_budget() {
+    let shaper = MockTextShaper::new();
+    let assets = MockAssets::new();
+    let icons = MockIcons;
+    let resolved = ResolvedView::default();
+
+    let mut doc = AkDesignDocument::default();
+    let mut txt = make_node("txt-gen", NodeKind::Text, 0.0, 0.0, 32.0, 32.0);
+    let text_data = TextData {
+        content: "BudgetCheck".to_owned(),
+        default_style: TextStyle {
+            font: FontSpec {
+                family: "Inter".to_owned(),
+                style: "Regular".to_owned(),
+                weight: 400,
+                italic: false,
+            },
+            font_size: 14.0,
+            color: Some(ColorRgba::new(0.0, 0.0, 0.0, 1.0)),
+            ..TextStyle::default()
+        },
+        ..TextData::default()
+    };
+    let shaped = shaper
+        .shape_text(&text_data, Some(32.0), Some(32.0))
+        .expect("shape generic text");
+    txt.text = Some(text_data);
+    doc.nodes.insert(txt.id.clone(), txt);
+
+    let shaped_tight_budget = RequestMemoryBudget::new(32 * 32 * 4 + 8);
+    let shaped_err = Rasterizer::new(&doc, &resolved, &assets, &shaper, &icons)
+        .render_node(
+            &NodeId::new("txt-gen"),
+            &RasterOptions {
+                budget: shaped_tight_budget.clone(),
+                ..RasterOptions::default()
+            },
+        )
+        .expect_err("generic shaper output must be charged to request budget");
+    assert!(matches!(
+        shaped_err,
+        DesignError::LimitExceeded {
+            limit: "MAX_PEAK_REQUEST_BYTES",
+            ..
+        }
+    ));
+    assert_eq!(shaped_tight_budget.current_bytes(), 0);
+
+    let mut prepared = PreparedRenderData::default();
+    prepared.geometries.insert(
+        OccurrenceId::new("txt-gen"),
+        CompiledGeometry {
+            node_id: OccurrenceId::new("txt-gen"),
+            layout: LayoutBox {
+                width: 32.0,
+                height: 32.0,
+                ..LayoutBox::default()
+            },
+            derived_text: Some(shaped),
+        },
+    );
+    prepared.font_faces.insert(
+        "inter#0".to_owned(),
+        FontFaceData {
+            face_id: "inter#0".to_owned(),
+            family: "Inter".to_owned(),
+            face_index: 0,
+            bytes: INTER_FONT_TTF.to_vec(),
+        },
+    );
+    assert!(prepared.budget_guard.is_empty());
+
+    let prep_tight_budget = RequestMemoryBudget::new(16 * 1024);
+    assert!(INTER_FONT_TTF.len() > prep_tight_budget.limit_bytes());
+    let prep_err = Rasterizer::new(&doc, &resolved, &assets, &shaper, &icons)
+        .with_prepared(&prepared)
+        .render_node(
+            &NodeId::new("txt-gen"),
+            &RasterOptions {
+                budget: prep_tight_budget.clone(),
+                ..RasterOptions::default()
+            },
+        )
+        .expect_err("unbudgeted prepared font faces must be charged to request budget");
+    assert!(matches!(
+        prep_err,
+        DesignError::LimitExceeded {
+            limit: "MAX_PEAK_REQUEST_BYTES",
+            ..
+        }
+    ));
+    assert_eq!(prep_tight_budget.current_bytes(), 0);
+
+    let ok_budget = RequestMemoryBudget::default();
+    let out = Rasterizer::new(&doc, &resolved, &assets, &shaper, &icons)
+        .with_prepared(&prepared)
+        .render_node(
+            &NodeId::new("txt-gen"),
+            &RasterOptions {
+                budget: ok_budget.clone(),
+                ..RasterOptions::default()
+            },
+        )
+        .expect("prepared render succeeds under sufficient budget");
+    let live_reserved = out.image.budget_guard.reserved_bytes() + out.budget_guard.reserved_bytes();
+    assert!(live_reserved > 0);
+    assert_eq!(ok_budget.current_bytes(), live_reserved);
+    drop(out);
+    assert_eq!(ok_budget.current_bytes(), 0);
+}
+
+#[test]
+fn f66_diff_output_allocation_budget_and_gradient_pixel_accuracy() {
+    let bytes = 32 * 32 * 4;
+    let img = RgbaImage {
+        width: 32,
+        height: 32,
+        pixels: vec![128_u8; bytes],
+        budget_guard: ReservationHandle::default(),
+    };
+    let tight_budget = RequestMemoryBudget::new(2 * bytes + 1024);
+    let report = diff_rgba_with_budget(
+        &img,
+        &img,
+        DiffOptions {
+            threshold: 0.0,
+            ignore_aa: false,
+            include_diff_image: false,
+        },
+        &tight_budget,
+    )
+    .expect("include_diff_image=false fits 2*bytes + margin");
+    assert_eq!(report.changed_pixels, 0);
+    drop(report);
+    assert_eq!(tight_budget.current_bytes(), 0);
+
+    let diff_err = diff_rgba_with_budget(
+        &img,
+        &img,
+        DiffOptions {
+            threshold: 0.0,
+            ignore_aa: false,
+            include_diff_image: true,
+        },
+        &tight_budget,
+    )
+    .expect_err("include_diff_image=true must fail when budget cannot fit diff_pixels");
+    assert!(matches!(
+        diff_err,
+        DesignError::LimitExceeded {
+            limit: "MAX_PEAK_REQUEST_BYTES",
+            ..
+        }
+    ));
+    assert_eq!(tight_budget.current_bytes(), 0);
+
+    let shaper = MockTextShaper::new();
+    let assets = MockAssets::new();
+    let icons = MockIcons;
+    let resolved = ResolvedView::default();
+    let stops = vec![
+        GradientStop {
+            position: 0.0,
+            color: ColorRgba::new(1.0, 0.0, 0.0, 1.0),
+            token_ref: None,
+        },
+        GradientStop {
+            position: 1.0,
+            color: ColorRgba::new(0.0, 0.0, 1.0, 1.0),
+            token_ref: None,
+        },
+    ];
+    let render_grad = |kind: PaintKind| {
+        let mut doc = AkDesignDocument::default();
+        let mut rect = make_node("g", NodeKind::Rectangle, 0.0, 0.0, 64.0, 64.0);
+        rect.fills.push(Paint {
+            visible: true,
+            opacity: 1.0,
+            blend_mode: BlendMode::Normal,
+            kind,
+        });
+        doc.nodes.insert(rect.id.clone(), rect);
+        Rasterizer::new(&doc, &resolved, &assets, &shaper, &icons)
+            .render_node(&NodeId::new("g"), &RasterOptions::default())
+            .expect("render gradient")
+    };
+
+    let lin = render_grad(PaintKind::GradientLinear {
+        stops: stops.clone(),
+        transform: Transform2D::identity(),
+    });
+    let lin_left = pixel_at(&lin.image, 2, 32);
+    let lin_mid = pixel_at(&lin.image, 32, 32);
+    let lin_right = pixel_at(&lin.image, 61, 32);
+    assert!(lin_left[0] > 230 && lin_left[2] < 25 && lin_left[3] == 255);
+    assert!(lin_mid[0] > 105 && lin_mid[0] < 150 && lin_mid[2] > 105 && lin_mid[2] < 150);
+    assert!(lin_right[2] > 230 && lin_right[0] < 25 && lin_right[3] == 255);
+
+    let rad = render_grad(PaintKind::GradientRadial {
+        stops: stops.clone(),
+        transform: Transform2D::identity(),
+    });
+    let rad_center = pixel_at(&rad.image, 32, 32);
+    let rad_mid = pixel_at(&rad.image, 48, 32);
+    let rad_corner = pixel_at(&rad.image, 2, 2);
+    assert!(rad_center[0] > 230 && rad_center[2] < 25);
+    assert!(rad_mid[0] > 80 && rad_mid[2] > 80);
+    assert!(rad_corner[2] > 230 && rad_corner[0] < 25);
+
+    let ang = render_grad(PaintKind::GradientAngular {
+        stops: stops.clone(),
+        transform: Transform2D::identity(),
+    });
+    let ang_start = pixel_at(&ang.image, 60, 32);
+    let ang_half = pixel_at(&ang.image, 4, 32);
+    let ang_end = pixel_at(&ang.image, 60, 30);
+    assert!(ang_start[0] > 235 && ang_start[2] < 20);
+    assert!(ang_half[0] > 105 && ang_half[0] < 150 && ang_half[2] > 105 && ang_half[2] < 150);
+    assert!(ang_end[2] > 235 && ang_end[0] < 20);
+
+    let dia = render_grad(PaintKind::GradientDiamond {
+        stops,
+        transform: Transform2D::identity(),
+    });
+    let dia_center = pixel_at(&dia.image, 32, 32);
+    let dia_mid = pixel_at(&dia.image, 48, 32);
+    let dia_corner = pixel_at(&dia.image, 2, 2);
+    assert!(dia_center[0] > 235 && dia_center[2] < 20);
+    assert!(dia_mid[0] > 100 && dia_mid[0] < 150 && dia_mid[2] > 100 && dia_mid[2] < 155);
+    assert_eq!(dia_corner, [0, 0, 255, 255]);
+}
+
+#[test]
+fn f67_unsupported_paint_diagnostics_on_text_icon_and_video_poster_variants() {
+    let shaper = MockTextShaper::new();
+    let icons = MockIcons;
+    let resolved = ResolvedView::default();
+
+    let mut assets = MockAssets::new();
+    assets.insert("poster-ok", make_solid_png(8, 8, [40, 200, 120, 255]));
+
+    let mut doc = AkDesignDocument::default();
+    let mut txt = make_node("txt-custom", NodeKind::Text, 0.0, 0.0, 80.0, 32.0);
+    txt.text = Some(TextData {
+        content: "Hi".to_owned(),
+        default_style: TextStyle {
+            font: FontSpec {
+                family: "Inter".to_owned(),
+                style: "Regular".to_owned(),
+                weight: 400,
+                italic: false,
+            },
+            font_size: 16.0,
+            color: Some(ColorRgba::new(0.0, 0.0, 0.0, 1.0)),
+            ..TextStyle::default()
+        },
+        ..TextData::default()
+    });
+    txt.fills.push(Paint {
+        visible: true,
+        opacity: 1.0,
+        blend_mode: BlendMode::Normal,
+        kind: PaintKind::Custom {
+            kind: "MESH".to_owned(),
+            raw: serde_json::json!({}),
+        },
+    });
+
+    let mut ico = make_node("ico-pattern", NodeKind::Icon, 0.0, 0.0, 24.0, 24.0);
+    ico.icon_name = Some("check".to_owned());
+    ico.fills.push(Paint {
+        visible: true,
+        opacity: 1.0,
+        blend_mode: BlendMode::Normal,
+        kind: PaintKind::Pattern {
+            raw: serde_json::json!({ "tile": "dots" }),
+        },
+    });
+
+    let mut vid_poster = make_node("vid-poster", NodeKind::Rectangle, 0.0, 0.0, 16.0, 16.0);
+    vid_poster.fills.push(Paint {
+        visible: true,
+        opacity: 1.0,
+        blend_mode: BlendMode::Normal,
+        kind: PaintKind::Video {
+            video_hash: "v1".to_owned(),
+            poster_hash: Some("poster-ok".to_owned()),
+        },
+    });
+
+    let mut vid_none = make_node("vid-none", NodeKind::Rectangle, 0.0, 0.0, 16.0, 16.0);
+    vid_none.fills.push(Paint {
+        visible: true,
+        opacity: 1.0,
+        blend_mode: BlendMode::Normal,
+        kind: PaintKind::Video {
+            video_hash: "v2".to_owned(),
+            poster_hash: None,
+        },
+    });
+
+    for n in [txt, ico, vid_poster, vid_none] {
+        doc.nodes.insert(n.id.clone(), n);
+    }
+
+    let r = Rasterizer::new(&doc, &resolved, &assets, &shaper, &icons);
+    let txt_out = r
+        .render_node(&NodeId::new("txt-custom"), &RasterOptions::default())
+        .expect("render text with custom fill");
+    assert!(txt_out.diagnostics.iter().any(|d| {
+        d.code == "UnsupportedPaintDiagnostic" && d.node_id.as_deref() == Some("txt-custom")
+    }));
+
+    let ico_out = r
+        .render_node(&NodeId::new("ico-pattern"), &RasterOptions::default())
+        .expect("render icon with pattern fill");
+    assert!(ico_out.diagnostics.iter().any(|d| {
+        d.code == "UnsupportedPaintDiagnostic" && d.node_id.as_deref() == Some("ico-pattern")
+    }));
+
+    let vp_out = r
+        .render_node(&NodeId::new("vid-poster"), &RasterOptions::default())
+        .expect("render video with poster");
+    let vn_out = r
+        .render_node(&NodeId::new("vid-none"), &RasterOptions::default())
+        .expect("render video without poster");
+
+    let vp_msg = vp_out
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "UnsupportedPaintDiagnostic")
+        .map(|d| d.message.as_str())
+        .expect("video with poster must emit diagnostic");
+    let vn_msg = vn_out
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "UnsupportedPaintDiagnostic")
+        .map(|d| d.message.as_str())
+        .expect("video without poster must emit diagnostic");
+    assert_ne!(vp_msg, vn_msg);
+    assert!(vp_msg.contains("poster fallback"));
+    assert!(vn_msg.contains("no decodable poster"));
+    assert_eq!(pixel_at(&vp_out.image, 8, 8), [40, 200, 120, 255]);
+    assert_eq!(pixel_at(&vn_out.image, 8, 8)[3], 0);
+}
+
+#[test]
+fn f68_huge_effect_parameters_do_not_overflow_or_panic() {
+    let shaper = MockTextShaper::new();
+    let assets = MockAssets::new();
+    let icons = MockIcons;
+    let resolved = ResolvedView::default();
+
+    let mut doc = AkDesignDocument::default();
+    let mut board = make_node("board", NodeKind::Frame, 0.0, 0.0, 32.0, 32.0);
+    board.is_artboard = true;
+    board.clips_content = true;
+
+    let mut rect = make_node("huge-fx", NodeKind::Rectangle, 4.0, 4.0, 24.0, 24.0);
+    rect.parent = Some(board.id.clone());
+    rect.fills.push(solid_paint(1.0, 0.2, 0.2, 1.0));
+    rect.effects.push(Effect {
+        visible: true,
+        blend_mode: BlendMode::Normal,
+        kind: EffectKind::DropShadow {
+            color: ColorRgba::new(0.0, 0.0, 0.0, 0.5),
+            offset_x: 1e30,
+            offset_y: -1e30,
+            radius: 1e30,
+            spread: 1e30,
+            show_shadow_behind_node: true,
+        },
+    });
+    rect.effects.push(Effect {
+        visible: true,
+        blend_mode: BlendMode::Normal,
+        kind: EffectKind::InnerShadow {
+            color: ColorRgba::new(1.0, 1.0, 1.0, 0.5),
+            offset_x: -1e30,
+            offset_y: 1e30,
+            radius: 1e30,
+            spread: -1e30,
+        },
+    });
+    rect.effects.push(Effect {
+        visible: true,
+        blend_mode: BlendMode::Normal,
+        kind: EffectKind::LayerBlur { radius: 1e30 },
+    });
+    board.children = vec![rect.id.clone()];
+    doc.nodes.insert(board.id.clone(), board);
+    doc.nodes.insert(rect.id.clone(), rect);
+
+    let out = Rasterizer::new(&doc, &resolved, &assets, &shaper, &icons)
+        .render_node(&NodeId::new("board"), &RasterOptions::default())
+        .expect("huge effect parameters must not overflow or panic");
+    assert_eq!(out.image.width, 32);
+    assert_eq!(out.image.height, 32);
+}
+
+#[test]
+fn f70_asymmetric_rounded_corner_not_clamped_to_half_edge() {
+    let shaper = MockTextShaper::new();
+    let assets = MockAssets::new();
+    let icons = MockIcons;
+    let resolved = ResolvedView::default();
+
+    let mut doc = AkDesignDocument::default();
+    let mut rect = make_node("asym-r", NodeKind::Rectangle, 0.0, 0.0, 100.0, 100.0);
+    rect.corner_radii = CornerRadii {
+        top_left: 80.0,
+        top_right: 0.0,
+        bottom_right: 0.0,
+        bottom_left: 0.0,
+    };
+    rect.corner_smoothing = 0.0;
+    rect.fills.push(solid_paint(1.0, 0.0, 0.0, 1.0));
+    doc.nodes.insert(rect.id.clone(), rect);
+
+    let png = Rasterizer::new(&doc, &resolved, &assets, &shaper, &icons)
+        .render_node(&NodeId::new("asym-r"), &RasterOptions::default())
+        .expect("render asymmetric rounded rect png");
+    assert_eq!(pixel_at(&png.image, 18, 18)[3], 0);
+    assert_eq!(pixel_at(&png.image, 50, 50), [255, 0, 0, 255]);
+    assert_eq!(pixel_at(&png.image, 95, 5), [255, 0, 0, 255]);
+
+    let svg = export_svg(&doc, &NodeId::new("asym-r"), &resolved, &shaper, &icons)
+        .expect("export asymmetric rounded rect svg");
+    assert!(svg.contains("M 80 0"), "expected M 80 0 in SVG:\n{svg}");
+    assert!(
+        !svg.contains("M 50 0"),
+        "radius must not clamp to 50:\n{svg}"
+    );
+
+    let svg_img = render_svg_to_rgba(&svg);
+    assert_eq!(pixel_at(&svg_img, 18, 18)[3], 0);
+    assert_eq!(pixel_at(&svg_img, 50, 50), [255, 0, 0, 255]);
+    assert_eq!(pixel_at(&svg_img, 95, 5), [255, 0, 0, 255]);
+}
+
+#[test]
+fn f72_small_passthrough_blur_on_2048_artboard_fits_64mib_budget() {
+    let shaper = MockTextShaper::new();
+    let assets = MockAssets::new();
+    let icons = MockIcons;
+    let resolved = ResolvedView::default();
+
+    let mut doc = AkDesignDocument::default();
+    let mut board = make_node("board-2k", NodeKind::Frame, 0.0, 0.0, 2048.0, 2048.0);
+    board.is_artboard = true;
+    board.clips_content = true;
+    board.fills.push(solid_paint(1.0, 1.0, 1.0, 1.0));
+
+    let mut child = make_node("pt-blur", NodeKind::Rectangle, 200.0, 200.0, 80.0, 80.0);
+    child.parent = Some(board.id.clone());
+    child.blend_mode = BlendMode::PassThrough;
+    child.fills.push(solid_paint(1.0, 0.0, 0.0, 1.0));
+    child.effects.push(Effect {
+        visible: true,
+        blend_mode: BlendMode::Normal,
+        kind: EffectKind::LayerBlur { radius: 6.0 },
+    });
+    board.children = vec![child.id.clone()];
+    doc.nodes.insert(board.id.clone(), board);
+    doc.nodes.insert(child.id.clone(), child);
+
+    let opts = RasterOptions::default();
+    let out = Rasterizer::new(&doc, &resolved, &assets, &shaper, &icons)
+        .render_node(&NodeId::new("board-2k"), &opts)
+        .expect("small passthrough blur on 2048x2048 artboard must fit 64 MiB budget");
+    assert!(opts.budget.peak_bytes() <= MAX_PEAK_REQUEST_BYTES);
+
+    let halo = pixel_at(&out.image, 198, 240);
+    assert!(halo[0] > halo[1] && halo[1] < 250 && halo[2] < 250);
+    assert_eq!(pixel_at(&out.image, 10, 10), [255, 255, 255, 255]);
+
+    drop(out);
+    assert_eq!(opts.budget.current_bytes(), 0);
+}
+
+#[test]
+fn f76_line_and_triangle_arrow_caps_render_in_png_and_svg() {
+    let shaper = MockTextShaper::new();
+    let assets = MockAssets::new();
+    let icons = MockIcons;
+    let resolved = ResolvedView::default();
+
+    let render_cap = |cap: StrokeCap| {
+        let mut doc = AkDesignDocument::default();
+        let mut board = make_node("board", NodeKind::Frame, 0.0, 0.0, 140.0, 40.0);
+        board.is_artboard = true;
+        board.clips_content = true;
+
+        let mut line = make_node("arrow-line", NodeKind::Line, 20.0, 20.0, 100.0, 0.0);
+        line.parent = Some(board.id.clone());
+        line.strokes.push(Stroke {
+            paint: solid_paint(1.0, 0.0, 0.0, 1.0),
+            weight: 4.0,
+            align: StrokeAlign::Center,
+            cap,
+            ..Stroke::default()
+        });
+        board.children = vec![line.id.clone()];
+        doc.nodes.insert(board.id.clone(), board);
+        doc.nodes.insert(line.id.clone(), line);
+
+        let png = Rasterizer::new(&doc, &resolved, &assets, &shaper, &icons)
+            .render_node(&NodeId::new("board"), &RasterOptions::default())
+            .expect("render arrow line png");
+        let svg = export_svg(&doc, &NodeId::new("board"), &resolved, &shaper, &icons)
+            .expect("export arrow line svg");
+        (png, svg)
+    };
+
+    let (none_png, none_svg) = render_cap(StrokeCap::None);
+    let (line_png, line_svg) = render_cap(StrokeCap::LineArrow);
+    let (tri_png, tri_svg) = render_cap(StrokeCap::TriangleArrow);
+
+    let count_wing_pixels = |img: &RgbaImage| -> usize {
+        let mut count = 0;
+        for y in 12..17 {
+            for x in 105..125 {
+                let px = pixel_at(img, x, y);
+                if px[0] > 150 && px[3] > 50 {
+                    count += 1;
+                }
+            }
+        }
+        count
+    };
+
+    assert_eq!(count_wing_pixels(&none_png.image), 0);
+    assert!(count_wing_pixels(&line_png.image) > 10);
+    assert!(count_wing_pixels(&tri_png.image) > 10);
+    assert_ne!(line_png.png_sha256, tri_png.png_sha256);
+
+    let count_svg_paths = |svg: &str| -> usize {
+        let parsed = roxmltree::Document::parse(svg).expect("valid arrow SVG XML");
+        usvg::Tree::from_str(svg, &usvg::Options::default()).expect("valid usvg arrow tree");
+        parsed
+            .descendants()
+            .filter(|n| n.has_tag_name("path"))
+            .count()
+    };
+    assert_eq!(count_svg_paths(&none_svg), 0);
+    assert!(count_svg_paths(&line_svg) >= 1);
+    assert!(count_svg_paths(&tri_svg) >= 1);
+}
+
+#[test]
+fn f104_pixel_diff_yiq_and_multistrip_ssim_match_python_order() {
+    let w = 24_u32;
+    let h = 140_u32;
+    let mut a_px = vec![0_u8; (w * h * 4) as usize];
+    let mut b_px = vec![0_u8; (w * h * 4) as usize];
+
+    for y in 0..h {
+        for x in 0..w {
+            let idx = ((y * w + x) * 4) as usize;
+            let r1 = ((x * 11 + y * 3) & 0xFF) as u8;
+            let g1 = ((x * 5 + y * 7) & 0xFF) as u8;
+            let b1 = ((x * 13 + y * 2) & 0xFF) as u8;
+            let a1 = if !(x + y).is_multiple_of(3) {
+                255_u8
+            } else {
+                (64 + ((x * 17 + y * 9) % 191)) as u8
+            };
+            a_px[idx..idx + 4].copy_from_slice(&[r1, g1, b1, a1]);
+            if (x + y).is_multiple_of(5) {
+                let r2 = r1.wrapping_add(40);
+                let g2 = g1.wrapping_add(20);
+                let b2 = b1.wrapping_add(15);
+                let a2 = if a1 == 255 {
+                    255
+                } else {
+                    a1.saturating_sub(32)
+                };
+                b_px[idx..idx + 4].copy_from_slice(&[r2, g2, b2, a2]);
+            } else {
+                b_px[idx..idx + 4].copy_from_slice(&[r1, g1, b1, a1]);
+            }
+        }
+    }
+
+    let a = RgbaImage {
+        width: w,
+        height: h,
+        pixels: a_px,
+        budget_guard: ReservationHandle::default(),
+    };
+    let b = RgbaImage {
+        width: w,
+        height: h,
+        pixels: b_px,
+        budget_guard: ReservationHandle::default(),
+    };
+
+    let expected_ssim = 0.908_632_785_429_613_7_f64;
+    let budget = RequestMemoryBudget::default();
+
+    let (report, _) = diff_rgba_with_bounds(
+        &a,
+        &b,
+        DiffOptions {
+            threshold: 0.1,
+            ignore_aa: false,
+            include_diff_image: false,
+        },
+        &budget,
+    )
+    .expect("perceptual multistrip diff");
+    assert_eq!(report.changed_pixels, 608);
+    assert!(report.ssim > 0.0 && report.ssim < 1.0);
+    assert!(
+        (report.ssim - expected_ssim).abs() < 1e-12,
+        "expected golden Python compare.py SSIM {expected_ssim:.15}, got {:.15}",
+        report.ssim
+    );
+
+    let (exact_report, _) = diff_rgba_with_bounds(
+        &a,
+        &b,
+        DiffOptions {
+            threshold: 0.0,
+            ignore_aa: false,
+            include_diff_image: false,
+        },
+        &budget,
+    )
+    .expect("exact multistrip diff");
+    assert_eq!(exact_report.changed_pixels, 672);
+    assert!((exact_report.ssim - expected_ssim).abs() < 1e-12);
+    assert_eq!(budget.current_bytes(), 0);
+}
+
+#[test]
+fn f107_boolean_stroke_scaled_and_gradient_parity_png_vs_svg() {
+    let shaper = MockTextShaper::new();
+    let assets = MockAssets::new();
+    let icons = MockIcons;
+    let resolved = ResolvedView::default();
+
+    let mut doc = AkDesignDocument::default();
+    let mut board = make_node("board-bgrad", NodeKind::Frame, 0.0, 0.0, 100.0, 80.0);
+    board.is_artboard = true;
+    board.clips_content = true;
+
+    let mut bool_node = make_node(
+        "bool-grad",
+        NodeKind::BooleanOperation,
+        10.0,
+        10.0,
+        80.0,
+        40.0,
+    );
+    bool_node.parent = Some(board.id.clone());
+    bool_node.boolean_op = Some(BooleanOp::Union);
+    bool_node.strokes.push(Stroke {
+        paint: Paint {
+            visible: true,
+            opacity: 1.0,
+            blend_mode: BlendMode::Normal,
+            kind: PaintKind::GradientLinear {
+                stops: vec![
+                    GradientStop {
+                        position: 0.0,
+                        color: ColorRgba::new(1.0, 0.0, 0.0, 1.0),
+                        token_ref: None,
+                    },
+                    GradientStop {
+                        position: 1.0,
+                        color: ColorRgba::new(0.0, 0.0, 1.0, 1.0),
+                        token_ref: None,
+                    },
+                ],
+                transform: Transform2D::identity(),
+            },
+        },
+        weight: 8.0,
+        align: StrokeAlign::Outside,
+        ..Stroke::default()
+    });
+
+    let mut left = make_node("bg-l", NodeKind::Rectangle, 0.0, 0.0, 48.0, 40.0);
+    left.parent = Some(bool_node.id.clone());
+    let mut right = make_node("bg-r", NodeKind::Rectangle, 32.0, 0.0, 48.0, 40.0);
+    right.parent = Some(bool_node.id.clone());
+    bool_node.children = vec![left.id.clone(), right.id.clone()];
+    board.children = vec![bool_node.id.clone()];
+    for n in [board, bool_node, left, right] {
+        doc.nodes.insert(n.id.clone(), n);
+    }
+
+    let r = Rasterizer::new(&doc, &resolved, &assets, &shaper, &icons);
+    let png_1x = r
+        .render_node(&NodeId::new("board-bgrad"), &RasterOptions::default())
+        .expect("render 1x boolean gradient stroke");
+    let png_2x = r
+        .render_node(
+            &NodeId::new("board-bgrad"),
+            &RasterOptions {
+                scale: 2.0,
+                ..RasterOptions::default()
+            },
+        )
+        .expect("render 2x boolean gradient stroke");
+    let svg = export_svg(
+        &doc,
+        &NodeId::new("board-bgrad"),
+        &resolved,
+        &shaper,
+        &icons,
+    )
+    .expect("export boolean gradient stroke svg");
+    let svg_img = render_svg_to_rgba(&svg);
+
+    for (img, label) in [(&png_1x.image, "PNG 1x"), (&svg_img, "SVG 1x")] {
+        let left_px = pixel_at(img, 5, 30);
+        let mid_px = pixel_at(img, 50, 6);
+        let right_px = pixel_at(img, 94, 30);
+        assert!(
+            left_px[0] > 200 && left_px[2] < 60 && left_px[3] > 200,
+            "{label}: expected red left stroke, got {left_px:?}"
+        );
+        assert!(
+            mid_px[0] > 90 && mid_px[2] > 90 && mid_px[3] > 200,
+            "{label}: expected blended purple mid stroke, got {mid_px:?}"
+        );
+        assert!(
+            right_px[2] > 200 && right_px[0] < 60 && right_px[3] > 200,
+            "{label}: expected blue right stroke, got {right_px:?}"
+        );
+    }
+
+    let left_2x = pixel_at(&png_2x.image, 10, 60);
+    let right_2x = pixel_at(&png_2x.image, 188, 60);
+    assert!(
+        left_2x[0] > 200 && left_2x[2] < 60 && left_2x[3] > 200,
+        "PNG 2x: expected red left stroke, got {left_2x:?}"
+    );
+    assert!(
+        right_2x[2] > 200 && right_2x[0] < 60 && right_2x[3] > 200,
+        "PNG 2x: expected blue right stroke, got {right_2x:?}"
+    );
+}
+
+#[test]
+fn f117_boolean_vector_fallback_sharp_miter_tip_not_clipped_by_layer_blur() {
+    let shaper = MockTextShaper::new();
+    let icons = MockIcons;
+    let resolved = ResolvedView::default();
+
+    let mut doc = AkDesignDocument::default();
+    let mut bool_node = make_node(
+        "bool-miter",
+        NodeKind::BooleanOperation,
+        0.0,
+        0.0,
+        60.0,
+        60.0,
+    );
+    bool_node.boolean_op = Some(BooleanOp::Union);
+    bool_node.vector = Some(VectorData {
+        path_commands: vec!["M 20 55 L 30 10 L 40 55 Z".to_owned()],
+        ..VectorData::default()
+    });
+    bool_node.strokes.push(Stroke {
+        paint: solid_paint(1.0, 0.0, 0.0, 1.0),
+        weight: 16.0,
+        align: StrokeAlign::Center,
+        join: StrokeJoin::Miter,
+        miter_limit: 4.0,
+        ..Stroke::default()
+    });
+    bool_node.effects.push(Effect {
+        visible: true,
+        blend_mode: BlendMode::Normal,
+        kind: EffectKind::LayerBlur { radius: 2.0 },
+    });
+    doc.nodes.insert(bool_node.id.clone(), bool_node);
+
+    let svg = export_svg(&doc, &NodeId::new("bool-miter"), &resolved, &shaper, &icons)
+        .expect("export blurred boolean vector fallback svg");
+    let parsed = roxmltree::Document::parse(&svg).expect("valid SVG XML");
+    let filter = parsed
+        .descendants()
+        .find(|n| n.has_tag_name("filter"))
+        .expect("layer blur filter element present");
+    let parse_attr = |name: &str| -> f32 {
+        filter
+            .attribute(name)
+            .unwrap_or_else(|| panic!("missing filter attr `{name}`"))
+            .parse::<f32>()
+            .unwrap_or_else(|e| panic!("invalid filter attr `{name}`: {e}"))
+    };
+    let fx = parse_attr("x");
+    let fy = parse_attr("y");
+    let fw = parse_attr("width");
+    let fh = parse_attr("height");
+
+    let (geom_min_x, geom_min_y, geom_max_x, geom_max_y) = (20.0_f32, 10.0_f32, 40.0_f32, 55.0_f32);
+    assert!(
+        fx <= geom_min_x - 32.0,
+        "filter x={fx} must pad >= 32px left of {geom_min_x}"
+    );
+    assert!(
+        fy <= geom_min_y - 32.0,
+        "filter y={fy} must pad >= 32px above {geom_min_y}"
+    );
+    assert!(
+        fx + fw >= geom_max_x + 32.0,
+        "filter right={} must pad >= 32px right of {geom_max_x}",
+        fx + fw
+    );
+    assert!(
+        fy + fh >= geom_max_y + 32.0,
+        "filter bottom={} must pad >= 32px below {geom_max_y}",
+        fy + fh
+    );
 }

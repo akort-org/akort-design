@@ -205,6 +205,7 @@ impl IdRegistry {
 struct TokenTable {
     tokens: TokensJson,
     color_ref_to_key: BTreeMap<String, String>,
+    color_key_to_alpha: BTreeMap<String, f32>,
 }
 
 impl TokenTable {
@@ -225,6 +226,12 @@ impl TokenTable {
                 .map(|(k, _)| k.as_str());
         }
         self.color_ref_to_key.get(&sanitized).map(String::as_str)
+    }
+
+    fn lookup_color_with_alpha(&self, raw_ref: &str) -> Option<(&str, f32)> {
+        let key = self.lookup_color_key(raw_ref)?;
+        let alpha = self.color_key_to_alpha.get(key).copied()?;
+        Some((key, alpha))
     }
 }
 
@@ -2618,6 +2625,34 @@ impl<'a> Projector<'a> {
         None
     }
 
+    fn resolve_valid_fallback_asset(
+        &self,
+        node: &NodeRecord,
+        source_node_id: &NodeId,
+    ) -> Option<&str> {
+        self.opts
+            .fallback_png_assets
+            .get(&node.id)
+            .map(String::as_str)
+            .filter(|path| is_valid_asset_path(path))
+            .or_else(|| {
+                self.opts
+                    .fallback_png_assets
+                    .get(source_node_id)
+                    .map(String::as_str)
+                    .filter(|path| is_valid_asset_path(path))
+            })
+            .or_else(|| {
+                let sid = node.source_id.as_ref()?;
+                let key = NodeId::new(sid.as_str());
+                self.opts
+                    .fallback_png_assets
+                    .get(&key)
+                    .map(String::as_str)
+                    .filter(|path| is_valid_asset_path(path))
+            })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn project_leaf_layer(
         &mut self,
@@ -2660,9 +2695,21 @@ impl<'a> Projector<'a> {
                         .default_style
                         .color_token
                         .as_deref()
-                        .and_then(|tok| self.tokens.lookup_color_key(tok))
-                        .map(|key| format!("${key}"))
-                        .or_else(|| text_data.default_style.color.and_then(color_to_valid_hex))
+                        .and_then(|tok| self.tokens.lookup_color_with_alpha(tok))
+                        .map(|(key, alpha)| {
+                            if alpha.is_finite() && alpha > 0.0 {
+                                Some(format!("${key}"))
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or_else(|| {
+                            text_data
+                                .default_style
+                                .color
+                                .filter(|c| c.a.is_finite() && c.a > 0.0)
+                                .and_then(color_to_valid_hex)
+                        })
                         .or_else(|| flatten_fills(&node.fills, self.tokens));
                     LayerJson::Text {
                         id,
@@ -2688,14 +2735,12 @@ impl<'a> Projector<'a> {
                 }
             }
             NodeKind::Image => {
-                let candidate = node.image_asset.as_deref().or_else(|| {
-                    self.opts
-                        .fallback_png_assets
-                        .get(&node.id)
-                        .or_else(|| self.opts.fallback_png_assets.get(source_node_id))
-                        .map(String::as_str)
-                });
-                if let Some(asset) = candidate.filter(|path| is_valid_asset_path(path)) {
+                let valid_asset = node
+                    .image_asset
+                    .as_deref()
+                    .filter(|path| is_valid_asset_path(path))
+                    .or_else(|| self.resolve_valid_fallback_asset(node, source_node_id));
+                if let Some(asset) = valid_asset {
                     LayerJson::Image {
                         id,
                         x,
@@ -2726,20 +2771,14 @@ impl<'a> Projector<'a> {
             | NodeKind::Line
             | NodeKind::BooleanOperation
             | NodeKind::Icon => {
-                if let Some(asset) = self
-                    .opts
-                    .fallback_png_assets
-                    .get(&node.id)
-                    .or_else(|| self.opts.fallback_png_assets.get(source_node_id))
-                    .filter(|path| is_valid_asset_path(path))
-                {
+                if let Some(asset) = self.resolve_valid_fallback_asset(node, source_node_id) {
                     LayerJson::Image {
                         id,
                         x,
                         y,
                         width,
                         height,
-                        asset: asset.clone(),
+                        asset: asset.to_owned(),
                     }
                 } else {
                     let radius = if node.kind == NodeKind::Ellipse {
@@ -3153,6 +3192,7 @@ fn extract_tokens(
     let mut table = TokenTable {
         tokens: TokensJson::default(),
         color_ref_to_key: BTreeMap::new(),
+        color_key_to_alpha: BTreeMap::new(),
     };
     let mut color_ids = IdRegistry::new();
     let mut spacing_ids = IdRegistry::new();
@@ -3203,6 +3243,9 @@ fn extract_tokens(
                     };
                     let emitted_key = color_ids.allocate(raw_name);
                     table.tokens.colors.insert(emitted_key.clone(), hex);
+                    table
+                        .color_key_to_alpha
+                        .insert(emitted_key.clone(), color.a);
                     record_color_aliases(
                         &mut table.color_ref_to_key,
                         col_key,
@@ -3395,8 +3438,12 @@ fn flatten_fills(fills: &[Paint], tokens: &TokenTable) -> Option<String> {
         }
         if let PaintKind::Solid { color, token_ref } = &paint.kind {
             if let Some(tok) = token_ref.as_deref()
-                && let Some(key) = tokens.lookup_color_key(tok)
+                && let Some((key, resolved_alpha)) = tokens.lookup_color_with_alpha(tok)
             {
+                let effective_a = resolved_alpha.clamp(0.0, 1.0) * paint.opacity.clamp(0.0, 1.0);
+                if !resolved_alpha.is_finite() || effective_a <= 0.0 {
+                    continue;
+                }
                 return Some(format!("${key}"));
             }
             if !color.r.is_finite()
@@ -3407,6 +3454,9 @@ fn flatten_fills(fills: &[Paint], tokens: &TokenTable) -> Option<String> {
                 continue;
             }
             let combined_a = color.a.clamp(0.0, 1.0) * paint.opacity.clamp(0.0, 1.0);
+            if combined_a <= 0.0 {
+                continue;
+            }
             let combined = ColorRgba::new(color.r, color.g, color.b, combined_a);
             return Some(combined.to_hex_string());
         }

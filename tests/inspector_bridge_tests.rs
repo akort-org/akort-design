@@ -864,6 +864,171 @@ fn validator_rejects_every_schema_violation() {
         validate_inspector_v1_json(&oversized),
         Err(DesignError::LimitExceeded { .. })
     ));
+
+    // Invalid schema_version: wrong, non-integer, and missing.
+    assert_invalid(json!({
+        "schema_version": 2,
+        "artboards": [{ "id": "a", "width": 10, "height": 10 }]
+    }));
+    assert_invalid(json!({
+        "schema_version": 0,
+        "artboards": [{ "id": "a", "width": 10, "height": 10 }]
+    }));
+    assert_invalid(json!({
+        "schema_version": "1",
+        "artboards": [{ "id": "a", "width": 10, "height": 10 }]
+    }));
+    assert_invalid(json!({
+        "schema_version": 1.5,
+        "artboards": [{ "id": "a", "width": 10, "height": 10 }]
+    }));
+    assert_invalid(json!({
+        "artboards": [{ "id": "a", "width": 10, "height": 10 }]
+    }));
+
+    // Token-group count, type, range, and key boundaries.
+    let mut colors_max = serde_json::Map::new();
+    let mut spacing_max = serde_json::Map::new();
+    let mut font_sizes_max = serde_json::Map::new();
+    for i in 0..256 {
+        colors_max.insert(format!("c{i}"), json!("#112233"));
+        spacing_max.insert(format!("s{i}"), json!(i as f64));
+        font_sizes_max.insert(format!("f{i}"), json!((i + 1) as f64));
+    }
+    let at_token_max = serde_json::to_vec(&json!({
+        "schema_version": 1,
+        "tokens": {
+            "colors": colors_max.clone(),
+            "spacing": spacing_max.clone(),
+            "font_sizes": font_sizes_max.clone()
+        },
+        "artboards": [{ "id": "a", "width": 10, "height": 10 }]
+    }))
+    .expect("serialize");
+    validate_inspector_v1_json(&at_token_max).expect("exact token-group max is valid");
+
+    colors_max.insert("c256".to_owned(), json!("#112233"));
+    assert_invalid(json!({
+        "schema_version": 1,
+        "tokens": { "colors": colors_max },
+        "artboards": [{ "id": "a", "width": 10, "height": 10 }]
+    }));
+    spacing_max.insert("s256".to_owned(), json!(1.0));
+    assert_invalid(json!({
+        "schema_version": 1,
+        "tokens": { "spacing": spacing_max },
+        "artboards": [{ "id": "a", "width": 10, "height": 10 }]
+    }));
+    font_sizes_max.insert("f256".to_owned(), json!(12.0));
+    assert_invalid(json!({
+        "schema_version": 1,
+        "tokens": { "font_sizes": font_sizes_max },
+        "artboards": [{ "id": "a", "width": 10, "height": 10 }]
+    }));
+
+    for bad_tokens in [
+        json!({ "colors": [] }),
+        json!({ "spacing": [] }),
+        json!({ "font_sizes": [] }),
+        json!({ "colors": { "bg": 123 } }),
+        json!({ "colors": { "bg": "#12" } }),
+        json!({ "colors": { "bg": "blue" } }),
+        json!({ "colors": { "bg": "#12345" } }),
+        json!({ "colors": { "bad key!": "#fff" } }),
+        json!({ "spacing": { "sm": "8" } }),
+        json!({ "spacing": { "neg": -1 } }),
+        json!({ "spacing": { "huge": 1_000_001 } }),
+        json!({ "spacing": { "bad key!": 8 } }),
+        json!({ "font_sizes": { "body": "14" } }),
+        json!({ "font_sizes": { "zero": 0 } }),
+        json!({ "font_sizes": { "neg": -1 } }),
+        json!({ "font_sizes": { "huge": 1_001 } }),
+        json!({ "font_sizes": { "bad key!": 14 } }),
+    ] {
+        assert_invalid(json!({
+            "schema_version": 1,
+            "tokens": bad_tokens,
+            "artboards": [{ "id": "a", "width": 10, "height": 10 }]
+        }));
+    }
+
+    // Extents, coordinates, spacing, radius, and font_size boundaries.
+    for bad_artboard in [
+        json!({ "id": "a", "width": 0, "height": 10 }),
+        json!({ "id": "a", "width": -5, "height": 10 }),
+        json!({ "id": "a", "width": 1_000_001, "height": 10 }),
+        json!({ "id": "a", "width": 10, "height": 0 }),
+        json!({ "id": "a", "width": 10, "height": -5 }),
+        json!({ "id": "a", "width": 10, "height": 1_000_001 }),
+        json!({ "id": "a", "x": -1_000_001, "width": 10, "height": 10 }),
+        json!({ "id": "a", "x": 1_000_001, "width": 10, "height": 10 }),
+        json!({ "id": "a", "y": -1_000_001, "width": 10, "height": 10 }),
+        json!({ "id": "a", "y": 1_000_001, "width": 10, "height": 10 }),
+        json!({ "id": "a", "gap": -1, "width": 10, "height": 10 }),
+        json!({ "id": "a", "gap": 1_000_001, "width": 10, "height": 10 }),
+        json!({ "id": "a", "padding": -1, "width": 10, "height": 10 }),
+        json!({ "id": "a", "padding": 1_000_001, "width": 10, "height": 10 }),
+    ] {
+        assert_invalid(json!({ "schema_version": 1, "artboards": [bad_artboard] }));
+    }
+
+    for bad_child in [
+        json!({ "type": "frame", "id": "f", "width": -1, "height": 10 }),
+        json!({ "type": "frame", "id": "f", "width": 1_000_001, "height": 10 }),
+        json!({ "type": "frame", "id": "f", "width": 10, "height": -1 }),
+        json!({ "type": "frame", "id": "f", "width": 10, "height": 1_000_001 }),
+        json!({ "type": "frame", "id": "f", "x": -1_000_001, "width": 10, "height": 10 }),
+        json!({ "type": "frame", "id": "f", "y": 1_000_001, "width": 10, "height": 10 }),
+        json!({ "type": "frame", "id": "f", "width": 10, "height": 10, "gap": -1 }),
+        json!({ "type": "frame", "id": "f", "width": 10, "height": 10, "gap": 1_000_001 }),
+        json!({ "type": "frame", "id": "f", "width": 10, "height": 10, "padding": -1 }),
+        json!({ "type": "frame", "id": "f", "width": 10, "height": 10, "padding": 1_000_001 }),
+        json!({ "type": "frame", "id": "f", "width": 10, "height": 10, "radius": -1 }),
+        json!({ "type": "frame", "id": "f", "width": 10, "height": 10, "radius": 1_000_001 }),
+        json!({ "type": "rect", "id": "r", "width": -1, "height": 10 }),
+        json!({ "type": "rect", "id": "r", "width": 10, "height": 1_000_001 }),
+        json!({ "type": "rect", "id": "r", "width": 10, "height": 10, "radius": -1 }),
+        json!({ "type": "rect", "id": "r", "width": 10, "height": 10, "radius": 1_000_001 }),
+        json!({ "type": "text", "id": "t", "text": "ok", "font_size": 1_001 }),
+        json!({ "type": "text", "id": "t", "text": "a".repeat(4_097), "font_size": 12 }),
+    ] {
+        assert_invalid(json!({
+            "schema_version": 1,
+            "artboards": [{ "id": "a", "width": 10, "height": 10, "children": [bad_child] }]
+        }));
+    }
+
+    let valid_exact_bounds = serde_json::to_vec(&json!({
+        "schema_version": 1,
+        "artboards": [{
+            "id": "a",
+            "x": -1_000_000,
+            "y": 1_000_000,
+            "width": 1_000_000,
+            "height": 1_000_000,
+            "gap": 0,
+            "padding": 1_000_000,
+            "children": [
+                {
+                    "type": "rect",
+                    "id": "r",
+                    "x": -1_000_000,
+                    "y": 1_000_000,
+                    "width": 0,
+                    "height": 1_000_000,
+                    "radius": 1_000_000
+                },
+                {
+                    "type": "text",
+                    "id": "t",
+                    "text": "a".repeat(4_096),
+                    "font_size": 1_000
+                }
+            ]
+        }]
+    }))
+    .expect("serialize");
+    validate_inspector_v1_json(&valid_exact_bounds).expect("exact numeric/text bounds are valid");
 }
 
 #[test]
@@ -2516,4 +2681,374 @@ fn wide_component_set_variant_scan_bounded_by_work_budget() {
     assert_eq!(result.artboard_count, 1);
     assert!(result.warnings.iter().any(|w| w.contains("work budget")));
     validate_inspector_v1_json(result.json.as_bytes()).expect("valid");
+}
+
+#[test]
+fn zero_alpha_literal_and_token_fills_do_not_mask_lower_fills() {
+    let mut board = make_artboard("board-main", "Alpha Fills", 300.0, 300.0);
+    board.children = vec![
+        NodeId::new("literal-alpha-rect"),
+        NodeId::new("literal-alpha-frame"),
+        NodeId::new("literal-alpha-fallback"),
+        NodeId::new("token-alpha-rect"),
+        NodeId::new("token-alpha-fallback"),
+        NodeId::new("text-zero-token"),
+        NodeId::new("text-zero-literal"),
+        NodeId::new("opaque-token-rect"),
+    ];
+
+    let lower_green = solid_paint(0.0, 1.0, 0.0, 1.0, 1.0, None);
+    let upper_zero_literal = solid_paint(1.0, 0.0, 0.0, 0.0, 1.0, None);
+    let upper_zero_token = solid_paint(1.0, 0.0, 0.0, 1.0, 1.0, Some("clear"));
+    let upper_opaque_token = solid_paint(1.0, 0.0, 0.0, 1.0, 1.0, Some("opaque"));
+
+    let mut board_alpha = make_artboard("board-alpha", "Alpha Board", 100.0, 100.0);
+    board_alpha.fills = vec![lower_green.clone(), upper_zero_token.clone()];
+
+    let nodes = vec![
+        board,
+        NodeRecord {
+            id: NodeId::new("literal-alpha-rect"),
+            parent: Some(NodeId::new("board-main")),
+            kind: NodeKind::Rectangle,
+            width: 40.0,
+            height: 40.0,
+            fills: vec![lower_green.clone(), upper_zero_literal.clone()],
+            ..NodeRecord::default()
+        },
+        NodeRecord {
+            id: NodeId::new("literal-alpha-frame"),
+            parent: Some(NodeId::new("board-main")),
+            kind: NodeKind::Frame,
+            width: 40.0,
+            height: 40.0,
+            fills: vec![lower_green.clone(), upper_zero_literal.clone()],
+            ..NodeRecord::default()
+        },
+        NodeRecord {
+            id: NodeId::new("literal-alpha-fallback"),
+            parent: Some(NodeId::new("board-main")),
+            kind: NodeKind::Vector,
+            width: 40.0,
+            height: 40.0,
+            fills: vec![lower_green.clone(), upper_zero_literal],
+            ..NodeRecord::default()
+        },
+        NodeRecord {
+            id: NodeId::new("token-alpha-rect"),
+            parent: Some(NodeId::new("board-main")),
+            kind: NodeKind::Rectangle,
+            width: 40.0,
+            height: 40.0,
+            fills: vec![lower_green.clone(), upper_zero_token.clone()],
+            ..NodeRecord::default()
+        },
+        NodeRecord {
+            id: NodeId::new("token-alpha-fallback"),
+            parent: Some(NodeId::new("board-main")),
+            kind: NodeKind::Vector,
+            width: 40.0,
+            height: 40.0,
+            fills: vec![lower_green.clone(), upper_zero_token],
+            ..NodeRecord::default()
+        },
+        NodeRecord {
+            id: NodeId::new("text-zero-token"),
+            parent: Some(NodeId::new("board-main")),
+            kind: NodeKind::Text,
+            text: Some(TextData {
+                content: "Token".to_owned(),
+                default_style: TextStyle {
+                    font_size: 14.0,
+                    color_token: Some("clear".to_owned()),
+                    color: Some(ColorRgba::new(1.0, 0.0, 0.0, 1.0)),
+                    ..TextStyle::default()
+                },
+                ..TextData::default()
+            }),
+            fills: vec![lower_green.clone()],
+            ..NodeRecord::default()
+        },
+        NodeRecord {
+            id: NodeId::new("text-zero-literal"),
+            parent: Some(NodeId::new("board-main")),
+            kind: NodeKind::Text,
+            text: Some(TextData {
+                content: "Literal".to_owned(),
+                default_style: TextStyle {
+                    font_size: 14.0,
+                    color_token: None,
+                    color: Some(ColorRgba::new(1.0, 0.0, 0.0, 0.0)),
+                    ..TextStyle::default()
+                },
+                ..TextData::default()
+            }),
+            fills: vec![lower_green.clone()],
+            ..NodeRecord::default()
+        },
+        NodeRecord {
+            id: NodeId::new("opaque-token-rect"),
+            parent: Some(NodeId::new("board-main")),
+            kind: NodeKind::Rectangle,
+            width: 40.0,
+            height: 40.0,
+            fills: vec![lower_green, upper_opaque_token],
+            ..NodeRecord::default()
+        },
+        board_alpha,
+    ];
+
+    let mut doc = make_doc_with_page(
+        "Alpha Fills",
+        vec![NodeId::new("board-main"), NodeId::new("board-alpha")],
+        nodes,
+    );
+    let mut variables = BTreeMap::new();
+    variables.insert(
+        "clear".to_owned(),
+        VariableDef {
+            name: "clear".to_owned(),
+            var_type: VariableType::Color,
+            values_by_mode: BTreeMap::from([(
+                "default".to_owned(),
+                VariableValue::Color(ColorRgba::new(1.0, 0.0, 0.0, 0.0)),
+            )]),
+            description: None,
+        },
+    );
+    variables.insert(
+        "opaque".to_owned(),
+        VariableDef {
+            name: "opaque".to_owned(),
+            var_type: VariableType::Color,
+            values_by_mode: BTreeMap::from([(
+                "default".to_owned(),
+                VariableValue::Color(ColorRgba::new(0.0, 0.0, 1.0, 1.0)),
+            )]),
+            description: None,
+        },
+    );
+    doc.collections.insert(
+        "theme".to_owned(),
+        VariableCollection {
+            name: "Theme".to_owned(),
+            default_mode: "default".to_owned(),
+            modes: vec![VariableMode {
+                id: "default".to_owned(),
+                name: "Default".to_owned(),
+            }],
+            variables,
+        },
+    );
+
+    let result =
+        project_to_inspector_v1(&doc, &BTreeMap::new(), &ProjectionOptions::default()).expect("ok");
+    validate_inspector_v1_json(result.json.as_bytes()).expect("valid");
+    let parsed: Value = serde_json::from_str(&result.json).expect("json");
+    let children = parsed["artboards"][0]["children"].as_array().expect("arr");
+    assert_eq!(children[0]["fill"], "#00ff00");
+    assert_eq!(children[1]["fill"], "#00ff00");
+    assert_eq!(children[2]["type"], "rect");
+    assert_eq!(children[2]["fill"], "#00ff00");
+    assert_eq!(children[3]["fill"], "#00ff00");
+    assert_eq!(children[4]["type"], "rect");
+    assert_eq!(children[4]["fill"], "#00ff00");
+    assert_eq!(children[5]["fill"], "#00ff00");
+    assert_eq!(children[6]["fill"], "#00ff00");
+    assert_eq!(children[7]["fill"], "$opaque");
+    assert_eq!(parsed["artboards"][1]["fill"], "#00ff00");
+}
+
+#[test]
+fn image_bare_hash_uses_valid_fallback_png_and_validates_per_candidate() {
+    let mut board = make_artboard("board-img", "Image Fallbacks", 300.0, 300.0);
+    board.children = vec![
+        NodeId::new("img-by-node"),
+        NodeId::new("img-by-source"),
+        NodeId::new("img-no-fallback"),
+        NodeId::new("vec-by-source"),
+    ];
+
+    let nodes = vec![
+        board,
+        NodeRecord {
+            id: NodeId::new("img-by-node"),
+            parent: Some(NodeId::new("board-img")),
+            kind: NodeKind::Image,
+            width: 80.0,
+            height: 60.0,
+            image_asset: Some("deadbeef0123456789abcdef01234567".to_owned()),
+            ..NodeRecord::default()
+        },
+        NodeRecord {
+            id: NodeId::new("img-by-source"),
+            source_id: Some(SourceId::new_unchecked("src-img")),
+            parent: Some(NodeId::new("board-img")),
+            kind: NodeKind::Image,
+            width: 80.0,
+            height: 60.0,
+            image_asset: Some("deadbeef0123456789abcdef01234567".to_owned()),
+            ..NodeRecord::default()
+        },
+        NodeRecord {
+            id: NodeId::new("img-no-fallback"),
+            parent: Some(NodeId::new("board-img")),
+            kind: NodeKind::Image,
+            width: 80.0,
+            height: 60.0,
+            image_asset: Some("deadbeef0123456789abcdef01234567".to_owned()),
+            ..NodeRecord::default()
+        },
+        NodeRecord {
+            id: NodeId::new("vec-by-source"),
+            source_id: Some(SourceId::new_unchecked("src-vec")),
+            parent: Some(NodeId::new("board-img")),
+            kind: NodeKind::Vector,
+            width: 40.0,
+            height: 40.0,
+            ..NodeRecord::default()
+        },
+    ];
+    let doc = make_doc_with_page("Image Fallbacks", vec![NodeId::new("board-img")], nodes);
+
+    let mut fallback_png_assets = BTreeMap::new();
+    fallback_png_assets.insert(NodeId::new("img-by-node"), "renders/node.png".to_owned());
+    fallback_png_assets.insert(NodeId::new("img-by-source"), "../invalid.png".to_owned());
+    fallback_png_assets.insert(NodeId::new("src-img"), "renders/source.png".to_owned());
+    fallback_png_assets.insert(NodeId::new("vec-by-source"), "not-a-png.jpg".to_owned());
+    fallback_png_assets.insert(NodeId::new("src-vec"), "renders/vec-source.png".to_owned());
+    let opts = ProjectionOptions {
+        fallback_png_assets,
+        ..ProjectionOptions::default()
+    };
+
+    let result = project_to_inspector_v1(&doc, &BTreeMap::new(), &opts).expect("ok");
+    validate_inspector_v1_json(result.json.as_bytes()).expect("valid");
+    let parsed: Value = serde_json::from_str(&result.json).expect("json");
+    let children = parsed["artboards"][0]["children"].as_array().expect("arr");
+    assert_eq!(children[0]["type"], "image");
+    assert_eq!(children[0]["asset"], "renders/node.png");
+    assert_eq!(children[1]["type"], "image");
+    assert_eq!(children[1]["asset"], "renders/source.png");
+    assert_eq!(children[2]["type"], "rect");
+    assert_eq!(children[3]["type"], "image");
+    assert_eq!(children[3]["asset"], "renders/vec-source.png");
+    assert!(
+        result
+            .warnings
+            .iter()
+            .any(|w| w.contains("img-no-fallback"))
+    );
+}
+
+#[test]
+fn project_to_inspector_v1_compacts_pretty_output_exceeding_byte_cap() {
+    let count = 256usize;
+    let body = "a".repeat(4_000);
+    let mut board = make_artboard("b", "B", 100.0, 100.0);
+    board.auto_layout = Some(AutoLayout {
+        mode: LayoutMode::Vertical,
+        ..AutoLayout::default()
+    });
+    let mut nodes = Vec::with_capacity(count + 1);
+    for i in 0..count {
+        let id = NodeId::new(format!("t{i:03}"));
+        board.children.push(id.clone());
+        nodes.push(NodeRecord {
+            id,
+            parent: Some(board.id.clone()),
+            kind: NodeKind::Text,
+            text: Some(TextData {
+                content: body.clone(),
+                default_style: TextStyle {
+                    font_size: 14.0,
+                    color: Some(ColorRgba::new(
+                        17.0 / 255.0,
+                        34.0 / 255.0,
+                        51.0 / 255.0,
+                        1.0,
+                    )),
+                    ..TextStyle::default()
+                },
+                ..TextData::default()
+            }),
+            ..NodeRecord::default()
+        });
+    }
+    let board_id = board.id.clone();
+    nodes.push(board);
+    let doc = make_doc_with_page("Compact", vec![board_id], nodes);
+
+    let opts = ProjectionOptions {
+        pretty: true,
+        ..ProjectionOptions::default()
+    };
+    let result = project_to_inspector_v1(&doc, &BTreeMap::new(), &opts).expect("compacts cleanly");
+    assert!(result.json.len() <= MAX_INSPECTOR_JSON_BYTES);
+    assert!(!result.json.contains('\n'));
+    assert_eq!(result.truncated_layers, 0);
+    assert_eq!(result.layer_count, count);
+    assert!(
+        result
+            .warnings
+            .iter()
+            .any(|w| w.contains("emitted compact JSON instead"))
+    );
+    let parsed: Value = serde_json::from_str(&result.json).expect("json");
+    let pretty_len = serde_json::to_string_pretty(&parsed).expect("pretty").len();
+    assert!(pretty_len > MAX_INSPECTOR_JSON_BYTES);
+    validate_inspector_v1_json(result.json.as_bytes()).expect("valid");
+}
+
+#[test]
+fn project_to_inspector_v1_prunes_deterministically_over_byte_cap() {
+    let count = 270usize;
+    let body = "a".repeat(4_096);
+    let mut board = make_artboard("b", "B", 100.0, 100.0);
+    board.auto_layout = Some(AutoLayout {
+        mode: LayoutMode::Vertical,
+        ..AutoLayout::default()
+    });
+    let mut nodes = Vec::with_capacity(count + 1);
+    for i in 0..count {
+        let id = NodeId::new(format!("p{i:03}"));
+        board.children.push(id.clone());
+        nodes.push(NodeRecord {
+            id,
+            parent: Some(board.id.clone()),
+            kind: NodeKind::Text,
+            text: Some(TextData {
+                content: body.clone(),
+                default_style: TextStyle {
+                    font_size: 14.0,
+                    ..TextStyle::default()
+                },
+                ..TextData::default()
+            }),
+            ..NodeRecord::default()
+        });
+    }
+    let board_id = board.id.clone();
+    nodes.push(board);
+    let doc = make_doc_with_page("Prune", vec![board_id], nodes);
+
+    let res1 = project_to_inspector_v1(&doc, &BTreeMap::new(), &ProjectionOptions::default())
+        .expect("prunes cleanly");
+    let res2 = project_to_inspector_v1(&doc, &BTreeMap::new(), &ProjectionOptions::default())
+        .expect("prunes deterministically");
+
+    assert!(res1.json.len() <= MAX_INSPECTOR_JSON_BYTES);
+    assert!(res1.truncated_layers > 0);
+    assert!(res1.layer_count < count);
+    assert_eq!(res1.layer_count + res1.truncated_layers, count);
+    assert!(
+        res1.warnings
+            .iter()
+            .any(|w| w.contains("pruned") && w.contains("byte limit"))
+    );
+    validate_inspector_v1_json(res1.json.as_bytes()).expect("valid");
+    assert_eq!(res1.json, res2.json);
+    assert_eq!(res1.truncated_layers, res2.truncated_layers);
+    assert_eq!(res1.layer_count, res2.layer_count);
+    assert_eq!(res1.warnings, res2.warnings);
 }

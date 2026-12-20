@@ -23,10 +23,11 @@ use akort_design::ir::{
 };
 use akort_design::kiwi::{
     ByteReader, ByteWriter, FIG_KIWI_DEFAULT_VERSION, FigContainerKind, KiwiDef, KiwiDefKind,
-    KiwiField, KiwiFieldType, KiwiFigCompiler, KiwiValue, ZipWriteEntry, compile_fig_with_budget,
-    compress_raw_deflate, decode_binary_schema, decode_binary_schema_with_budget,
-    decode_commands_blob, decode_fig_container, decode_fig_container_with_budget, decode_message,
-    decode_message_with_budget, default_fig_schema, encode_binary_schema, encode_fig_container,
+    KiwiField, KiwiFieldType, KiwiFigCompiler, KiwiSchema, KiwiValue, ZipWriteEntry,
+    compile_fig_with_budget, compress_raw_deflate, decode_binary_schema,
+    decode_binary_schema_with_budget, decode_commands_blob, decode_fig_container,
+    decode_fig_container_with_budget, decode_message, decode_message_with_budget,
+    decompress_zstd_with_budget, default_fig_schema, encode_binary_schema, encode_fig_container,
     encode_message, import_fig_with_budget, kiwi_to_json, read_zip_archive, utf8_offset_to_utf16,
     utf16_offset_to_utf8, validate_zstd_frame_header, write_zip_archive,
 };
@@ -1894,9 +1895,67 @@ fn untouched_fig_preserves_verbatim_node_changes_and_videos() {
     assert_eq!(comp_zip.get(video_path), Some(&video_bytes));
 }
 
+fn schema_with_shared_plugin_data() -> (KiwiSchema, Vec<u8>) {
+    let mut ext_schema = default_fig_schema().clone();
+    let entry_def_idx = ext_schema.defs.len();
+    let entry_fields = vec![
+        KiwiField {
+            name: "namespace".to_owned(),
+            field_type: Some(KiwiFieldType::String),
+            is_array: false,
+            value: 1,
+        },
+        KiwiField {
+            name: "key".to_owned(),
+            field_type: Some(KiwiFieldType::String),
+            is_array: false,
+            value: 2,
+        },
+        KiwiField {
+            name: "value".to_owned(),
+            field_type: Some(KiwiFieldType::String),
+            is_array: false,
+            value: 3,
+        },
+    ];
+    ext_schema.defs.push(KiwiDef {
+        name: "SharedPluginDataEntry".to_owned(),
+        kind: KiwiDefKind::Message,
+        fields: entry_fields,
+        fields_by_id: BTreeMap::from([(1, 0), (2, 1), (3, 2)]),
+        fields_by_name: BTreeMap::from([
+            ("namespace".to_owned(), 0),
+            ("key".to_owned(), 1),
+            ("value".to_owned(), 2),
+        ]),
+        enum_by_value: BTreeMap::new(),
+        enum_by_name: BTreeMap::new(),
+    });
+    ext_schema
+        .defs_by_name
+        .insert("SharedPluginDataEntry".to_owned(), entry_def_idx);
+    let nc_def_idx = ext_schema.defs_by_name["NodeChange"];
+    let nc_def = &mut ext_schema.defs[nc_def_idx];
+    let next_fid = nc_def.fields_by_id.keys().next_back().copied().unwrap_or(0) + 1;
+    let new_field_idx = nc_def.fields.len();
+    nc_def.fields.push(KiwiField {
+        name: "sharedPluginData".to_owned(),
+        field_type: Some(KiwiFieldType::Named("SharedPluginDataEntry".to_owned())),
+        is_array: true,
+        value: next_fid,
+    });
+    nc_def.fields_by_id.insert(next_fid, new_field_idx);
+    nc_def
+        .fields_by_name
+        .insert("sharedPluginData".to_owned(), new_field_idx);
+    let ext_schema_raw = encode_binary_schema(&ext_schema).expect("encode extended schema");
+    (ext_schema, ext_schema_raw)
+}
+
 #[test]
 fn foreign_plugin_data_and_shared_plugin_data_survive_roundtrip_and_edits() {
     let compiler = KiwiFigCompiler::new();
+    let (ext_schema, ext_schema_raw) = schema_with_shared_plugin_data();
     let doc_guid = WireGuid::new(0, 0);
     let page_guid = WireGuid::new(1, 1);
     let rect_guid = WireGuid::new(1, 2);
@@ -1908,7 +1967,10 @@ fn foreign_plugin_data_and_shared_plugin_data_survive_roundtrip_and_edits() {
     let rect_sid = SourceId::new("card.primary").expect("sid");
     let rect_id = NodeId::from(rect_sid.clone());
 
-    let mut preserved = PreservedFigData::default();
+    let mut preserved = PreservedFigData {
+        schema_blob: ext_schema_raw.clone(),
+        ..PreservedFigData::default()
+    };
     preserved
         .resource_guids
         .insert("document".to_owned(), doc_guid);
@@ -2204,7 +2266,7 @@ fn foreign_plugin_data_and_shared_plugin_data_survive_roundtrip_and_edits() {
         "ready"
     );
 
-    // Verify repeated `shared_plugin_data_<ns>` entries with the same (ns, key) are not collapsed.
+    // Verify repeated `shared_plugin_data_<ns>` pluginData entries stay verbatim in plugin_data in wire order.
     let mut rep_preserved = PreservedFigData::default();
     rep_preserved
         .source_to_wire
@@ -2212,21 +2274,21 @@ fn foreign_plugin_data_and_shared_plugin_data_survive_roundtrip_and_edits() {
     rep_preserved
         .source_to_wire
         .insert(NodeId::new("r1"), rect_guid);
-    rep_preserved.plugin_data.insert(
-        rect_guid,
-        vec![
-            PluginDataRecord {
-                plugin_id: "shared_plugin_data_dupns".to_owned(),
-                key: "same_key".to_owned(),
-                value: "first_val".to_owned(),
-            },
-            PluginDataRecord {
-                plugin_id: "shared_plugin_data_dupns".to_owned(),
-                key: "same_key".to_owned(),
-                value: "second_val".to_owned(),
-            },
-        ],
-    );
+    let rep_records = vec![
+        PluginDataRecord {
+            plugin_id: "shared_plugin_data_dupns".to_owned(),
+            key: "same_key".to_owned(),
+            value: "first_val".to_owned(),
+        },
+        PluginDataRecord {
+            plugin_id: "shared_plugin_data_dupns".to_owned(),
+            key: "same_key".to_owned(),
+            value: "second_val".to_owned(),
+        },
+    ];
+    rep_preserved
+        .plugin_data
+        .insert(rect_guid, rep_records.clone());
     let mut rep_doc = AkDesignDocument {
         name: "Repeated Shared".to_owned(),
         version: 1,
@@ -2259,18 +2321,11 @@ fn foreign_plugin_data_and_shared_plugin_data_survive_roundtrip_and_edits() {
         .import_fig(&rep_fig1)
         .expect("import repeated shared");
     let rep_p1 = rep_rt1.preserved.as_ref().expect("rep preserved 1");
-    assert_eq!(
-        rep_p1.shared_plugin_data[&rect_guid]["dupns"]["same_key"],
-        "first_val"
-    );
     assert!(
-        rep_p1.plugin_data[&rect_guid]
-            .iter()
-            .any(|r| r.plugin_id == "shared_plugin_data_dupns"
-                && r.key == "same_key"
-                && r.value == "second_val"),
-        "repeated shared_plugin_data_<ns> entry must be retained in plugin_data"
+        !rep_p1.shared_plugin_data.contains_key(&rect_guid),
+        "shared_plugin_data_<ns> pluginData entries must not be reclassified into shared_plugin_data"
     );
+    assert_eq!(rep_p1.plugin_data[&rect_guid], rep_records);
     let rep_r1_id = rep_rt1
         .nodes
         .values()
@@ -2286,73 +2341,11 @@ fn foreign_plugin_data_and_shared_plugin_data_survive_roundtrip_and_edits() {
         .import_fig(&rep_fig2)
         .expect("reimport repeated shared");
     let rep_p2 = rep_rt2.preserved.as_ref().expect("rep preserved 2");
-    assert_eq!(
-        rep_p2.shared_plugin_data[&rect_guid]["dupns"]["same_key"],
-        "first_val"
-    );
-    assert!(
-        rep_p2.plugin_data[&rect_guid]
-            .iter()
-            .any(|r| r.plugin_id == "shared_plugin_data_dupns"
-                && r.key == "same_key"
-                && r.value == "second_val")
-    );
+    assert!(!rep_p2.shared_plugin_data.contains_key(&rect_guid));
+    assert_eq!(rep_p2.plugin_data[&rect_guid], rep_records);
 
     // Also verify dedicated schema-level `sharedPluginData` field (both array AND non-array wrapper) round-trips.
-    let mut ext_schema = default_fig_schema().clone();
-    let entry_def_idx = ext_schema.defs.len();
-    let entry_fields = vec![
-        KiwiField {
-            name: "namespace".to_owned(),
-            field_type: Some(KiwiFieldType::String),
-            is_array: false,
-            value: 1,
-        },
-        KiwiField {
-            name: "key".to_owned(),
-            field_type: Some(KiwiFieldType::String),
-            is_array: false,
-            value: 2,
-        },
-        KiwiField {
-            name: "value".to_owned(),
-            field_type: Some(KiwiFieldType::String),
-            is_array: false,
-            value: 3,
-        },
-    ];
-    ext_schema.defs.push(KiwiDef {
-        name: "SharedPluginDataEntry".to_owned(),
-        kind: KiwiDefKind::Message,
-        fields: entry_fields,
-        fields_by_id: BTreeMap::from([(1, 0), (2, 1), (3, 2)]),
-        fields_by_name: BTreeMap::from([
-            ("namespace".to_owned(), 0),
-            ("key".to_owned(), 1),
-            ("value".to_owned(), 2),
-        ]),
-        enum_by_value: BTreeMap::new(),
-        enum_by_name: BTreeMap::new(),
-    });
-    ext_schema
-        .defs_by_name
-        .insert("SharedPluginDataEntry".to_owned(), entry_def_idx);
     let nc_def_idx = ext_schema.defs_by_name["NodeChange"];
-    let nc_def = &mut ext_schema.defs[nc_def_idx];
-    let next_fid = nc_def.fields_by_id.keys().next_back().copied().unwrap_or(0) + 1;
-    let new_field_idx = nc_def.fields.len();
-    nc_def.fields.push(KiwiField {
-        name: "sharedPluginData".to_owned(),
-        field_type: Some(KiwiFieldType::Named("SharedPluginDataEntry".to_owned())),
-        is_array: true,
-        value: next_fid,
-    });
-    nc_def.fields_by_id.insert(next_fid, new_field_idx);
-    nc_def
-        .fields_by_name
-        .insert("sharedPluginData".to_owned(), new_field_idx);
-
-    let ext_schema_raw = encode_binary_schema(&ext_schema).expect("encode extended schema");
     let make_guid = |s: u32, l: u32| {
         KiwiValue::Object(BTreeMap::from([
             ("sessionID".to_owned(), KiwiValue::Uint(s)),
@@ -5232,4 +5225,508 @@ fn wrapped_auto_layout_space_between_align_content_roundtrips() {
             .align_content,
         Some(Align::SpaceBetween)
     );
+}
+
+#[test]
+fn foreign_plugin_data_with_shared_prefix_keeps_exact_order_across_edits() {
+    let compiler = KiwiFigCompiler::new();
+    let (_, ext_schema_raw) = schema_with_shared_plugin_data();
+    let page_guid = WireGuid::new(1, 1);
+    let rect_guid = WireGuid::new(1, 2);
+    let page_id = NodeId::new("page-order");
+    let rect_sid = SourceId::new("card.order").expect("sid");
+    let rect_id = NodeId::from(rect_sid.clone());
+
+    let expected_foreign = vec![
+        PluginDataRecord {
+            plugin_id: "com.z.first".to_owned(),
+            key: "z".to_owned(),
+            value: "1".to_owned(),
+        },
+        PluginDataRecord {
+            plugin_id: "shared_plugin_data_zeta".to_owned(),
+            key: "k2".to_owned(),
+            value: "v2".to_owned(),
+        },
+        PluginDataRecord {
+            plugin_id: "com.a.middle".to_owned(),
+            key: "m".to_owned(),
+            value: "2".to_owned(),
+        },
+        PluginDataRecord {
+            plugin_id: "shared_plugin_data_alpha".to_owned(),
+            key: "k1".to_owned(),
+            value: "v1".to_owned(),
+        },
+        PluginDataRecord {
+            plugin_id: "com.m.last".to_owned(),
+            key: "a".to_owned(),
+            value: "3".to_owned(),
+        },
+    ];
+
+    for schema_blob in [Vec::new(), ext_schema_raw] {
+        let mut preserved = PreservedFigData {
+            schema_blob,
+            ..PreservedFigData::default()
+        };
+        preserved.source_to_wire.insert(page_id.clone(), page_guid);
+        preserved.source_to_wire.insert(rect_id.clone(), rect_guid);
+        preserved
+            .plugin_data
+            .insert(rect_guid, expected_foreign.clone());
+
+        let mut doc = AkDesignDocument {
+            name: "Mixed Plugin Order".to_owned(),
+            version: 1,
+            pages: vec![PageMeta {
+                id: page_id.clone(),
+                name: "Page 1".to_owned(),
+                background: None,
+                root_children: vec![rect_id.clone()],
+            }],
+            preserved: Some(preserved),
+            ..Default::default()
+        };
+        doc.nodes.insert(
+            rect_id.clone(),
+            NodeRecord {
+                id: rect_id.clone(),
+                source_id: Some(rect_sid.clone()),
+                wire_guid: Some(rect_guid),
+                parent: Some(page_id.clone()),
+                kind: NodeKind::Rectangle,
+                name: "MixedCard".to_owned(),
+                width: 100.0,
+                height: 60.0,
+                ..Default::default()
+            },
+        );
+
+        let fig1 = compiler
+            .compile_fig(&doc, &AssetStore::new(), None)
+            .expect("compile mixed pluginData");
+        let (mut rt1, _) = compiler.import_fig(&fig1).expect("import mixed pluginData");
+        let p1 = rt1.preserved.as_ref().expect("preserved 1");
+        assert!(!p1.shared_plugin_data.contains_key(&rect_guid));
+        let rt1_foreign: Vec<PluginDataRecord> = p1.plugin_data[&rect_guid]
+            .iter()
+            .filter(|r| r.plugin_id != "akort.design")
+            .cloned()
+            .collect();
+        assert_eq!(rt1_foreign, expected_foreign);
+
+        {
+            let rect = rt1.nodes.get_mut(&rect_id).expect("rect");
+            rect.width = 210.0;
+            rect.name = "EditedMixedCard".to_owned();
+        }
+        let fig2 = compiler
+            .compile_fig(&rt1, &AssetStore::new(), None)
+            .expect("compile edited mixed pluginData");
+        let (wire_ncs, _) = decode_fig_message_parts(&fig2);
+        let wire_rect = wire_ncs[&(rect_guid.session_id, rect_guid.local_id)]
+            .last()
+            .expect("wire rect");
+        assert!(
+            wire_rect.get("sharedPluginData").is_none(),
+            "foreign shared_plugin_data_* pluginData must not be moved to sharedPluginData"
+        );
+        let wire_foreign: Vec<PluginDataRecord> = wire_rect["pluginData"]
+            .as_array()
+            .expect("wire pluginData")
+            .iter()
+            .filter(|item| item["pluginID"].as_str() != Some("akort.design"))
+            .map(|item| PluginDataRecord {
+                plugin_id: item["pluginID"].as_str().unwrap_or("").to_owned(),
+                key: item["key"].as_str().unwrap_or("").to_owned(),
+                value: item["value"].as_str().unwrap_or("").to_owned(),
+            })
+            .collect();
+        assert_eq!(wire_foreign, expected_foreign);
+
+        let (rt2, _) = compiler
+            .import_fig(&fig2)
+            .expect("reimport edited mixed pluginData");
+        let p2 = rt2.preserved.as_ref().expect("preserved 2");
+        assert!(!p2.shared_plugin_data.contains_key(&rect_guid));
+        let rt2_foreign: Vec<PluginDataRecord> = p2.plugin_data[&rect_guid]
+            .iter()
+            .filter(|r| r.plugin_id != "akort.design")
+            .cloned()
+            .collect();
+        assert_eq!(rt2_foreign, expected_foreign);
+    }
+}
+
+#[test]
+fn plugin_data_shared_prefix_and_native_shared_plugin_data_coexist_without_overwrite() {
+    let compiler = KiwiFigCompiler::new();
+    let (ext_schema, ext_schema_raw) = schema_with_shared_plugin_data();
+    let rect_guid = WireGuid::new(1, 2);
+    let make_guid = |s: u32, l: u32| {
+        KiwiValue::Object(BTreeMap::from([
+            ("sessionID".to_owned(), KiwiValue::Uint(s)),
+            ("localID".to_owned(), KiwiValue::Uint(l)),
+        ]))
+    };
+    let doc_nc = KiwiValue::Object(BTreeMap::from([
+        ("guid".to_owned(), make_guid(0, 0)),
+        ("phase".to_owned(), KiwiValue::enum_named("CREATED")),
+        ("type".to_owned(), KiwiValue::enum_named("DOCUMENT")),
+        ("name".to_owned(), KiwiValue::String("Document".to_owned())),
+    ]));
+    let page_nc = KiwiValue::Object(BTreeMap::from([
+        ("guid".to_owned(), make_guid(1, 1)),
+        ("phase".to_owned(), KiwiValue::enum_named("CREATED")),
+        ("type".to_owned(), KiwiValue::enum_named("CANVAS")),
+        ("name".to_owned(), KiwiValue::String("Page 1".to_owned())),
+        (
+            "parentIndex".to_owned(),
+            KiwiValue::Object(BTreeMap::from([
+                ("guid".to_owned(), make_guid(0, 0)),
+                ("position".to_owned(), KiwiValue::String("!".to_owned())),
+            ])),
+        ),
+    ]));
+    let rect_nc = KiwiValue::Object(BTreeMap::from([
+        ("guid".to_owned(), make_guid(1, 2)),
+        ("phase".to_owned(), KiwiValue::enum_named("CREATED")),
+        ("type".to_owned(), KiwiValue::enum_named("RECTANGLE")),
+        (
+            "name".to_owned(),
+            KiwiValue::String("CoexistRect".to_owned()),
+        ),
+        (
+            "parentIndex".to_owned(),
+            KiwiValue::Object(BTreeMap::from([
+                ("guid".to_owned(), make_guid(1, 1)),
+                ("position".to_owned(), KiwiValue::String("!".to_owned())),
+            ])),
+        ),
+        (
+            "size".to_owned(),
+            KiwiValue::Object(BTreeMap::from([
+                ("x".to_owned(), KiwiValue::Float(80.0)),
+                ("y".to_owned(), KiwiValue::Float(40.0)),
+            ])),
+        ),
+        (
+            "pluginData".to_owned(),
+            KiwiValue::Array(vec![
+                KiwiValue::Object(BTreeMap::from([
+                    (
+                        "pluginID".to_owned(),
+                        KiwiValue::String("com.before".to_owned()),
+                    ),
+                    ("key".to_owned(), KiwiValue::String("b".to_owned())),
+                    ("value".to_owned(), KiwiValue::String("1".to_owned())),
+                ])),
+                KiwiValue::Object(BTreeMap::from([
+                    (
+                        "pluginID".to_owned(),
+                        KiwiValue::String("shared_plugin_data_ns".to_owned()),
+                    ),
+                    ("key".to_owned(), KiwiValue::String("k".to_owned())),
+                    (
+                        "value".to_owned(),
+                        KiwiValue::String("from_plugin".to_owned()),
+                    ),
+                ])),
+                KiwiValue::Object(BTreeMap::from([
+                    (
+                        "pluginID".to_owned(),
+                        KiwiValue::String("com.after".to_owned()),
+                    ),
+                    ("key".to_owned(), KiwiValue::String("a".to_owned())),
+                    ("value".to_owned(), KiwiValue::String("2".to_owned())),
+                ])),
+            ]),
+        ),
+        (
+            "sharedPluginData".to_owned(),
+            KiwiValue::Array(vec![KiwiValue::Object(BTreeMap::from([
+                ("namespace".to_owned(), KiwiValue::String("ns".to_owned())),
+                ("key".to_owned(), KiwiValue::String("k".to_owned())),
+                (
+                    "value".to_owned(),
+                    KiwiValue::String("from_shared".to_owned()),
+                ),
+            ]))]),
+        ),
+    ]));
+    let msg = KiwiValue::Object(BTreeMap::from([
+        ("type".to_owned(), KiwiValue::enum_named("NODE_CHANGES")),
+        ("sessionID".to_owned(), KiwiValue::Uint(0)),
+        ("ackID".to_owned(), KiwiValue::Uint(0)),
+        (
+            "nodeChanges".to_owned(),
+            KiwiValue::Array(vec![doc_nc, page_nc, rect_nc]),
+        ),
+    ]));
+    let data = encode_message(&ext_schema, "Message", &msg).expect("encode coexist msg");
+    let container = encode_fig_container(
+        FigContainerKind::Design,
+        FIG_KIWI_DEFAULT_VERSION,
+        &ext_schema_raw,
+        &data,
+    )
+    .expect("encode coexist container");
+
+    let expected_plugins = vec![
+        PluginDataRecord {
+            plugin_id: "com.before".to_owned(),
+            key: "b".to_owned(),
+            value: "1".to_owned(),
+        },
+        PluginDataRecord {
+            plugin_id: "shared_plugin_data_ns".to_owned(),
+            key: "k".to_owned(),
+            value: "from_plugin".to_owned(),
+        },
+        PluginDataRecord {
+            plugin_id: "com.after".to_owned(),
+            key: "a".to_owned(),
+            value: "2".to_owned(),
+        },
+    ];
+
+    let (mut doc, assets) = compiler
+        .import_fig(&container)
+        .expect("import coexist container");
+    let p1 = doc.preserved.as_ref().expect("preserved 1");
+    assert_eq!(p1.plugin_data[&rect_guid], expected_plugins);
+    assert_eq!(p1.shared_plugin_data[&rect_guid]["ns"]["k"], "from_shared");
+
+    let rect_id = doc
+        .nodes
+        .values()
+        .find(|n| n.name == "CoexistRect")
+        .expect("CoexistRect")
+        .id
+        .clone();
+    doc.nodes.get_mut(&rect_id).expect("rect").width = 180.0;
+    let recompiled = compiler
+        .compile_fig(&doc, &assets, None)
+        .expect("recompile coexist after edit");
+    let (rt, _) = compiler.import_fig(&recompiled).expect("reimport coexist");
+    let p2 = rt.preserved.as_ref().expect("preserved 2");
+    let rt_foreign: Vec<PluginDataRecord> = p2.plugin_data[&rect_guid]
+        .iter()
+        .filter(|r| r.plugin_id != "akort.design")
+        .cloned()
+        .collect();
+    assert_eq!(rt_foreign, expected_plugins);
+    assert_eq!(p2.shared_plugin_data[&rect_guid]["ns"]["k"], "from_shared");
+
+    // Fallback into a schema lacking sharedPluginData must append non-colliding entries without reordering or overwriting.
+    let mut fallback_doc = doc.clone();
+    let fb_preserved = fallback_doc.preserved.as_mut().expect("fb preserved");
+    fb_preserved.schema_blob.clear();
+    fb_preserved
+        .shared_plugin_data
+        .entry(rect_guid)
+        .or_default()
+        .entry("ns2".to_owned())
+        .or_default()
+        .insert("k2".to_owned(), "fallback_val".to_owned());
+    fallback_doc.nodes.get_mut(&rect_id).expect("rect").width = 195.0;
+    let fallback_fig = compiler
+        .compile_fig(&fallback_doc, &assets, None)
+        .expect("compile fallback");
+    let (fb_wire, _) = decode_fig_message_parts(&fallback_fig);
+    let fb_rect = fb_wire[&(rect_guid.session_id, rect_guid.local_id)]
+        .last()
+        .expect("fb rect");
+    let fb_foreign: Vec<PluginDataRecord> = fb_rect["pluginData"]
+        .as_array()
+        .expect("fb pluginData")
+        .iter()
+        .filter(|item| item["pluginID"].as_str() != Some("akort.design"))
+        .map(|item| PluginDataRecord {
+            plugin_id: item["pluginID"].as_str().unwrap_or("").to_owned(),
+            key: item["key"].as_str().unwrap_or("").to_owned(),
+            value: item["value"].as_str().unwrap_or("").to_owned(),
+        })
+        .collect();
+    let mut expected_fallback = expected_plugins;
+    expected_fallback.push(PluginDataRecord {
+        plugin_id: "shared_plugin_data_ns2".to_owned(),
+        key: "k2".to_owned(),
+        value: "fallback_val".to_owned(),
+    });
+    assert_eq!(fb_foreign, expected_fallback);
+}
+
+#[test]
+fn zstd_decoder_window_is_reserved_against_request_memory_budget() {
+    let payload = b"small-zstd-payload";
+    let window_bytes = 4 * 1024 * 1024_usize;
+    let mut frame = vec![0x28_u8, 0xb5, 0x2f, 0xfd, 0x00, 12 << 3];
+    let block_hdr = 1_u32 | ((payload.len() as u32) << 3);
+    frame.extend_from_slice(&[
+        block_hdr as u8,
+        (block_hdr >> 8) as u8,
+        (block_hdr >> 16) as u8,
+    ]);
+    frame.extend_from_slice(payload);
+
+    let tight_budget = RequestMemoryBudget::new(2 * 1024 * 1024);
+    assert!(matches!(
+        decompress_zstd_with_budget(
+            &frame,
+            MAX_ZSTD_WINDOW_BYTES,
+            MAX_KIWI_DECOMPRESSED_BYTES,
+            &tight_budget,
+        ),
+        Err(DesignError::LimitExceeded {
+            limit: "MAX_PEAK_REQUEST_BYTES",
+            ..
+        })
+    ));
+    assert_eq!(tight_budget.current_bytes(), 0);
+
+    let ok_budget = RequestMemoryBudget::new(8 * 1024 * 1024);
+    let decoded = decompress_zstd_with_budget(
+        &frame,
+        MAX_ZSTD_WINDOW_BYTES,
+        MAX_KIWI_DECOMPRESSED_BYTES,
+        &ok_budget,
+    )
+    .expect("zstd decompress under sufficient budget");
+    assert_eq!(decoded, payload);
+    assert!(
+        ok_budget.peak_bytes() >= window_bytes,
+        "peak_bytes ({}) must include Zstd decoder window ({})",
+        ok_budget.peak_bytes(),
+        window_bytes
+    );
+    assert_eq!(ok_budget.current_bytes(), 0);
+
+    // Single-segment frame with 4 MiB FCS requires 4 MiB window + 4 MiB output (> 5 MiB budget).
+    let mut single_seg_frame = vec![0x28_u8, 0xb5, 0x2f, 0xfd, (2 << 6) | (1 << 5)];
+    single_seg_frame.extend_from_slice(&(window_bytes as u32).to_le_bytes());
+    let combined_tight = RequestMemoryBudget::new(5 * 1024 * 1024);
+    assert!(matches!(
+        decompress_zstd_with_budget(
+            &single_seg_frame,
+            MAX_ZSTD_WINDOW_BYTES,
+            MAX_KIWI_DECOMPRESSED_BYTES,
+            &combined_tight,
+        ),
+        Err(DesignError::LimitExceeded {
+            limit: "MAX_PEAK_REQUEST_BYTES",
+            ..
+        })
+    ));
+    assert_eq!(combined_tight.current_bytes(), 0);
+}
+
+#[test]
+fn import_fig_with_budget_keeps_asset_reservation_alive_until_drop() {
+    let budget = RequestMemoryBudget::default();
+    let (doc, assets) = import_fig_with_budget(KITCHEN_SINK_FIG_BYTES, &budget)
+        .expect("import kitchen_sink with budget");
+    let total_asset_bytes: usize = assets.blobs.values().map(Vec::len).sum();
+    assert!(
+        total_asset_bytes > 0,
+        "kitchen_sink fixture must contain embedded image assets"
+    );
+    assert!(
+        budget.current_bytes() >= total_asset_bytes,
+        "live AssetStore must keep resident media bytes ({}) reserved in budget (current: {})",
+        total_asset_bytes,
+        budget.current_bytes()
+    );
+    drop((doc, assets));
+    assert_eq!(
+        budget.current_bytes(),
+        0,
+        "dropping imported doc and assets must release reservation"
+    );
+}
+
+#[test]
+fn compile_fig_with_budget_rejects_archive_exceeding_max_fig_input_bytes() {
+    let page_id = NodeId::new("page-1");
+    let rect_id = NodeId::new("rect-1");
+    let mut doc = AkDesignDocument {
+        name: "Oversized Archive".to_owned(),
+        version: 1,
+        pages: vec![PageMeta {
+            id: page_id.clone(),
+            name: "Page 1".to_owned(),
+            background: None,
+            root_children: vec![rect_id.clone()],
+        }],
+        ..Default::default()
+    };
+    doc.nodes.insert(
+        rect_id.clone(),
+        NodeRecord {
+            id: rect_id,
+            parent: Some(page_id),
+            kind: NodeKind::Rectangle,
+            name: "Rect".to_owned(),
+            width: 100.0,
+            height: 100.0,
+            ..Default::default()
+        },
+    );
+
+    // 3 individually valid 6 MiB blobs exceed MAX_FIG_INPUT_BYTES (16 MiB) while staying under 64 MiB request budget.
+    let mut assets = AssetStore::new();
+    let blob_len = 6 * 1024 * 1024_usize;
+    for tag in [1_u8, 2_u8, 3_u8] {
+        let blob = vec![tag; blob_len];
+        let sha = sha256_hex(&blob);
+        assets.insert(
+            sha.clone(),
+            blob,
+            AssetSnapshot {
+                sha256: sha,
+                ext: "png".to_owned(),
+                width: Some(1),
+                height: Some(1),
+                byte_len: blob_len,
+            },
+        );
+    }
+    let budget = RequestMemoryBudget::default();
+    assert!(matches!(
+        compile_fig_with_budget(&doc, &assets, None, &budget),
+        Err(DesignError::LimitExceeded {
+            limit: "MAX_FIG_INPUT_BYTES",
+            ..
+        })
+    ));
+    assert_eq!(budget.current_bytes(), 0);
+
+    // Boundary case: stored blobs alone sit just under MAX_FIG_INPUT_BYTES, pushed over by compressed canvas.fig + meta.json.
+    let mut boundary_assets = AssetStore::new();
+    let half_len = (MAX_FIG_INPUT_BYTES - 4096) / 2;
+    for tag in [4_u8, 5_u8] {
+        let blob = vec![tag; half_len];
+        let sha = sha256_hex(&blob);
+        boundary_assets.insert(
+            sha.clone(),
+            blob,
+            AssetSnapshot {
+                sha256: sha,
+                ext: "png".to_owned(),
+                width: Some(1),
+                height: Some(1),
+                byte_len: half_len,
+            },
+        );
+    }
+    let boundary_budget = RequestMemoryBudget::default();
+    assert!(matches!(
+        compile_fig_with_budget(&doc, &boundary_assets, None, &boundary_budget),
+        Err(DesignError::LimitExceeded {
+            limit: "MAX_FIG_INPUT_BYTES",
+            ..
+        })
+    ));
+    assert_eq!(boundary_budget.current_bytes(), 0);
 }

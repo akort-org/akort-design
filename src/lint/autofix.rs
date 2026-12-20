@@ -9,10 +9,11 @@ use crate::ir::{
 };
 use crate::linker::LinkedProject;
 use crate::lint::rules::{
-    LintConfig, RULE_CONSISTENT_RADIUS, RULE_CONSISTENT_SPACING, RULE_CONSISTENT_TYPOGRAPHY,
-    RULE_NO_DETACHED_OPACITY, RULE_NO_HARDCODED_COLORS, RULE_PIXEL_PERFECT, collect_color_tokens,
-    collect_float_tokens_by_keyword, find_matching_color_token, find_matching_float_token,
-    find_matching_text_style, has_binding, is_on_grid, nearest_grid_value, nearest_scale_value,
+    LintConfig, RADIUS_SHORTHAND_BINDING_KEYS, RULE_CONSISTENT_RADIUS, RULE_CONSISTENT_SPACING,
+    RULE_CONSISTENT_TYPOGRAPHY, RULE_NO_DETACHED_OPACITY, RULE_NO_HARDCODED_COLORS,
+    RULE_PIXEL_PERFECT, collect_color_tokens, collect_float_tokens_by_keyword,
+    find_matching_color_token, find_matching_float_token, find_matching_text_style, has_binding,
+    is_on_grid, nearest_grid_value, nearest_scale_value, radius_fields_for, spacing_fields_for,
 };
 
 fn is_fractional(v: f32) -> bool {
@@ -406,33 +407,11 @@ fn plan_radius_fixes(
     module_scope: Option<ModuleScope<'_>>,
     ops: &mut Vec<LintFixOp>,
 ) {
-    if has_binding(node, &["corner_radii", "corner_radius", "radius"]) {
+    if has_binding(node, RADIUS_SHORTHAND_BINDING_KEYS) {
         return;
     }
-    let corners: [(&str, f32, &str); 4] = [
-        (
-            "top_left",
-            node.corner_radii.top_left,
-            "corner_radii.top_left",
-        ),
-        (
-            "top_right",
-            node.corner_radii.top_right,
-            "corner_radii.top_right",
-        ),
-        (
-            "bottom_right",
-            node.corner_radii.bottom_right,
-            "corner_radii.bottom_right",
-        ),
-        (
-            "bottom_left",
-            node.corner_radii.bottom_left,
-            "corner_radii.bottom_left",
-        ),
-    ];
-    for (_, val, prop) in corners {
-        if val <= 0.0 || has_binding(node, &[prop]) {
+    for (spec, val) in radius_fields_for(&node.corner_radii) {
+        if val <= 0.0 || has_binding(node, spec.accepted_keys) {
             continue;
         }
         if let Some((tok_name, tok_val)) =
@@ -441,17 +420,17 @@ fn plan_radius_fixes(
         {
             ops.push(LintFixOp {
                 node_id: node_id.clone(),
-                property: format!("variable_bindings.fields.{prop}"),
+                property: format!("variable_bindings.fields.{}", spec.bind_key),
                 replacement: json!(rewritten),
             });
-            push_float_op_if_changed(ops, node_id, prop, val, tok_val);
+            push_float_op_if_changed(ops, node_id, spec.field_prop, val, tok_val);
         } else if !config
             .radius_scale
             .iter()
             .any(|&s| (val - s).abs() <= config.radius_match_tolerance)
             && let Some(nearest) = nearest_scale_value(val, &config.radius_scale)
         {
-            push_float_op_if_changed(ops, node_id, prop, val, nearest);
+            push_float_op_if_changed(ops, node_id, spec.field_prop, val, nearest);
         }
     }
 }
@@ -471,38 +450,11 @@ fn plan_spacing_fixes(
     if al.mode == LayoutMode::None || config.spacing_grid <= 0.0 {
         return;
     }
-    let mut fields: Vec<(&str, f32, &[&str])> = vec![
-        ("auto_layout.gap", al.gap, &["gap", "auto_layout.gap"]),
-        (
-            "auto_layout.padding.top",
-            al.padding.top,
-            &["padding", "padding.top", "auto_layout.padding.top"],
-        ),
-        (
-            "auto_layout.padding.right",
-            al.padding.right,
-            &["padding", "padding.right", "auto_layout.padding.right"],
-        ),
-        (
-            "auto_layout.padding.bottom",
-            al.padding.bottom,
-            &["padding", "padding.bottom", "auto_layout.padding.bottom"],
-        ),
-        (
-            "auto_layout.padding.left",
-            al.padding.left,
-            &["padding", "padding.left", "auto_layout.padding.left"],
-        ),
-    ];
-    if let Some(cas) = al.counter_axis_spacing {
-        fields.push((
-            "auto_layout.counter_axis_spacing",
-            cas,
-            &["counter_axis_spacing", "auto_layout.counter_axis_spacing"],
-        ));
-    }
-    for (prop, val, keys) in fields {
-        if val <= 0.0 || has_binding(node, keys) || is_on_grid(val, config.spacing_grid, 1e-2) {
+    for (spec, val) in spacing_fields_for(al) {
+        if val <= 0.0
+            || has_binding(node, spec.accepted_keys)
+            || is_on_grid(val, config.spacing_grid, 1e-2)
+        {
             continue;
         }
         if let Some((tok_name, tok_val)) = find_matching_float_token(val, spacing_tokens, 1e-2)
@@ -510,13 +462,13 @@ fn plan_spacing_fixes(
         {
             ops.push(LintFixOp {
                 node_id: node_id.clone(),
-                property: format!("variable_bindings.fields.{prop}"),
+                property: format!("variable_bindings.fields.{}", spec.bind_key),
                 replacement: json!(rewritten),
             });
-            push_float_op_if_changed(ops, node_id, prop, val, tok_val);
+            push_float_op_if_changed(ops, node_id, spec.field_prop, val, tok_val);
         } else {
             let snapped = nearest_grid_value(val, config.spacing_grid);
-            push_float_op_if_changed(ops, node_id, prop, val, snapped);
+            push_float_op_if_changed(ops, node_id, spec.field_prop, val, snapped);
         }
     }
 }
@@ -901,4 +853,187 @@ pub fn apply_fix_plan_to_modules(
         }
     }
     applied
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{
+        AutoLayout, CornerRadii, ExpandedInstance, LayoutBox, NodeKind, OccurrenceId, Padding,
+        PageMeta, VariableValue,
+    };
+    use crate::layout::materialize_node_bindings;
+    use crate::lint::lint_view;
+
+    #[test]
+    fn layout_binding_fixes_use_canonical_materializer_keys_and_are_idempotent() {
+        let mut doc = AkDesignDocument {
+            name: "autofix-canonical-keys".to_owned(),
+            version: 1,
+            pages: vec![PageMeta {
+                id: NodeId::new("page-1"),
+                name: "Main".to_owned(),
+                background: None,
+                root_children: vec![NodeId::new("card")],
+            }],
+            ..AkDesignDocument::default()
+        };
+        let mut res = ResolvedView::default();
+        res.tokens
+            .values
+            .insert("radius.md".to_owned(), VariableValue::Float(8.0));
+        res.tokens
+            .values
+            .insert("space.gap".to_owned(), VariableValue::Float(7.0));
+        res.tokens
+            .values
+            .insert("space.pad".to_owned(), VariableValue::Float(10.0));
+        res.tokens
+            .values
+            .insert("space.row".to_owned(), VariableValue::Float(6.0));
+
+        let page_id = NodeId::new("page-1");
+        let page_occ = OccurrenceId::new("page-1");
+        let page = NodeRecord {
+            id: page_id.clone(),
+            name: "Main".to_owned(),
+            kind: NodeKind::Canvas,
+            children: vec![NodeId::new("card")],
+            ..NodeRecord::default()
+        };
+        res.instances.insert(
+            page_occ.clone(),
+            ExpandedInstance {
+                occurrence_id: page_occ.clone(),
+                source_node_id: page_id.clone(),
+                component_id: None,
+                parent: None,
+                children: vec![OccurrenceId::new("card")],
+                effective_node: page.clone(),
+            },
+        );
+        doc.nodes.insert(page_id.clone(), page);
+
+        let card_id = NodeId::new("card");
+        let card_occ = OccurrenceId::new("card");
+        let card = NodeRecord {
+            id: card_id.clone(),
+            name: "Card".to_owned(),
+            kind: NodeKind::Frame,
+            parent: Some(page_id),
+            width: 120.0,
+            height: 80.0,
+            corner_radii: CornerRadii::uniform(8.0),
+            auto_layout: Some(AutoLayout {
+                mode: LayoutMode::Vertical,
+                gap: 7.0,
+                counter_axis_spacing: Some(6.0),
+                padding: Padding::uniform(10.0),
+                ..AutoLayout::default()
+            }),
+            ..NodeRecord::default()
+        };
+        res.instances.insert(
+            card_occ.clone(),
+            ExpandedInstance {
+                occurrence_id: card_occ.clone(),
+                source_node_id: card_id.clone(),
+                component_id: None,
+                parent: Some(page_occ),
+                children: Vec::new(),
+                effective_node: card.clone(),
+            },
+        );
+        res.layout.insert(
+            card_occ.clone(),
+            LayoutBox {
+                x: 0.0,
+                y: 0.0,
+                width: 120.0,
+                height: 80.0,
+                ..LayoutBox::default()
+            },
+        );
+        doc.nodes.insert(card_id.clone(), card);
+
+        let cfg = LintConfig::default();
+        let issues_1 = lint_view(&doc, &res, None, &cfg).issues;
+        let plan = generate_fix_plan(&doc, &res, &issues_1);
+        let applied = apply_fix_plan(&mut doc, &plan);
+        assert_eq!(applied, 10);
+
+        let updated = doc.nodes.get(&card_id).expect("card");
+        let expected_keys = [
+            ("corner_radius.top_left", "radius.md"),
+            ("corner_radius.top_right", "radius.md"),
+            ("corner_radius.bottom_right", "radius.md"),
+            ("corner_radius.bottom_left", "radius.md"),
+            ("gap", "space.gap"),
+            ("padding.top", "space.pad"),
+            ("padding.right", "space.pad"),
+            ("padding.bottom", "space.pad"),
+            ("padding.left", "space.pad"),
+            ("counter_axis_spacing", "space.row"),
+        ];
+        for (key, tok) in expected_keys {
+            assert_eq!(
+                updated
+                    .variable_bindings
+                    .fields
+                    .get(key)
+                    .map(String::as_str),
+                Some(tok),
+                "expected binding {key} -> {tok}"
+            );
+        }
+        assert!(
+            updated
+                .variable_bindings
+                .fields
+                .keys()
+                .all(|k| !k.starts_with("corner_radii.") && !k.starts_with("auto_layout."))
+        );
+
+        let mut bound_vals = BTreeMap::new();
+        for (key, tok) in &updated.variable_bindings.fields {
+            if let Some(val) = res.tokens.values.get(tok) {
+                bound_vals.insert(key.clone(), val.clone());
+            }
+        }
+        res.bindings
+            .node_values
+            .insert(card_occ.clone(), bound_vals);
+        let probe = NodeRecord {
+            id: card_id.clone(),
+            name: "Card".to_owned(),
+            kind: NodeKind::Frame,
+            corner_radii: CornerRadii::uniform(0.0),
+            auto_layout: Some(AutoLayout {
+                mode: LayoutMode::Vertical,
+                gap: 0.0,
+                counter_axis_spacing: Some(0.0),
+                padding: Padding::uniform(0.0),
+                ..AutoLayout::default()
+            }),
+            ..NodeRecord::default()
+        };
+        let materialized = materialize_node_bindings(&probe, &card_occ, Some(&card_id), &res);
+        assert_eq!(materialized.corner_radii, CornerRadii::uniform(8.0));
+        let mat_al = materialized.auto_layout.as_ref().expect("auto_layout");
+        assert!((mat_al.gap - 7.0).abs() < 1e-4);
+        assert_eq!(mat_al.padding, Padding::uniform(10.0));
+        assert_eq!(mat_al.counter_axis_spacing, Some(6.0));
+
+        res.instances
+            .get_mut(&card_occ)
+            .expect("inst")
+            .effective_node = updated.clone();
+        let issues_2 = lint_view(&doc, &res, None, &cfg).issues;
+        let plan_2 = generate_fix_plan(&doc, &res, &issues_2);
+        assert!(
+            plan_2.ops.is_empty(),
+            "expected 0 ops, got {:?}",
+            plan_2.ops
+        );
+    }
 }

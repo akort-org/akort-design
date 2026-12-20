@@ -2194,3 +2194,230 @@ design "No Invented Refs" version=1 {
     assert_eq!(reparsed.document, parsed.document);
     assert_eq!(formatter.format_module(&reparsed).unwrap(), fmt_mod);
 }
+
+#[test]
+fn use_alias_quotes_non_ident_and_rejects_bare_number() {
+    let parser = AkDesignParser::new();
+    let formatter = AkDesignFormatter::new();
+    let src = r#"
+use "components/1card.akdesign"
+use "legacy/My Card.akdesign"
+use "components/card.akdesign"
+instance "1card.Button" id="btn"
+"#;
+
+    let parsed = parser
+        .parse(src, ParseMode::Strict)
+        .expect("use declarations with derived non-ident aliases must parse");
+    assert_eq!(parsed.uses.len(), 3);
+    assert_eq!(parsed.uses[0].alias, "1card");
+    assert_eq!(parsed.uses[1].alias, "My Card");
+    assert_eq!(parsed.uses[2].alias, "card");
+
+    let formatted = formatter.format_module(&parsed).unwrap();
+    assert!(formatted.contains("use \"components/1card.akdesign\" as \"1card\"\n"));
+    assert!(formatted.contains("use \"legacy/My Card.akdesign\" as \"My Card\"\n"));
+    assert!(formatted.contains("use \"components/card.akdesign\" as card\n"));
+    assert!(formatted.contains("instance \"1card.Button\" id=\"btn\""));
+
+    let reparsed = parser
+        .parse(&formatted, ParseMode::Strict)
+        .expect("formatted use declarations with quoted aliases must reparse");
+    let orig_uses: Vec<(&str, &str)> = parsed
+        .uses
+        .iter()
+        .map(|u| (u.module_path.as_str(), u.alias.as_str()))
+        .collect();
+    let reparsed_uses: Vec<(&str, &str)> = reparsed
+        .uses
+        .iter()
+        .map(|u| (u.module_path.as_str(), u.alias.as_str()))
+        .collect();
+    assert_eq!(reparsed_uses, orig_uses);
+    assert_eq!(reparsed.document, parsed.document);
+    assert_eq!(formatter.format_module(&reparsed).unwrap(), formatted);
+
+    match parser.parse("use \"x.akdesign\" as 123\n", ParseMode::Strict) {
+        Err(DesignError::Parse(diag)) => {
+            assert!(diag.message.contains("module alias after `as`"));
+        }
+        other => panic!("expected Parse error for numeric alias, got {other:?}"),
+    }
+}
+
+#[test]
+fn body_token_fill_and_text_color_token_do_not_invent_bindings() {
+    let parser = AkDesignParser::new();
+    let formatter = AkDesignFormatter::new();
+    let src = r#"
+design "Token Paint Bindings" version=1 {
+  styles {
+    text "Body" color=$palette.ink
+  }
+  artboard "Screen" id="screen" w=400 h=300 {
+    rect "r-body" id="r.body" {
+      fill $palette.primary
+    }
+    rect "r-hdr" id="r.hdr" fill=$palette.primary
+    rect "r-diff" id="r.diff" {
+      fill $palette.primary
+      bind fill = $palette.secondary
+    }
+    icon "star" id="ico.body" {
+      fill $palette.primary
+    }
+    icon "star" id="ico.hdr" color=$palette.primary
+    text "hi" id="t.tok" color-token=$palette.ink
+    text "hi" id="t.hdr" color=$palette.ink
+    text "hi" id="t.diff" color-token=$palette.ink {
+      bind text.color = $palette.muted
+    }
+    text "hi" id="t.both" color=#112233 color-token="bad name"
+  }
+}
+"#;
+
+    let parsed = parser
+        .parse(src, ParseMode::Strict)
+        .expect("token paint and text color-token source must parse");
+    assert!(
+        parsed.document.nodes[&NodeId::new("r.body")]
+            .variable_bindings
+            .fields
+            .is_empty()
+    );
+    assert_eq!(
+        parsed.document.nodes[&NodeId::new("r.hdr")]
+            .variable_bindings
+            .fields
+            .get("fill")
+            .map(String::as_str),
+        Some("palette.primary")
+    );
+    assert!(
+        parsed.document.nodes[&NodeId::new("ico.body")]
+            .variable_bindings
+            .fields
+            .is_empty()
+    );
+    assert_eq!(
+        parsed.document.nodes[&NodeId::new("ico.hdr")]
+            .variable_bindings
+            .fields
+            .get("fill")
+            .map(String::as_str),
+        Some("palette.primary")
+    );
+    assert!(
+        parsed.document.nodes[&NodeId::new("t.tok")]
+            .variable_bindings
+            .fields
+            .is_empty()
+    );
+    assert_eq!(
+        parsed.document.nodes[&NodeId::new("t.hdr")]
+            .variable_bindings
+            .fields
+            .get("text.color")
+            .map(String::as_str),
+        Some("palette.ink")
+    );
+
+    let formatted = formatter.format_module(&parsed).unwrap();
+    assert!(
+        formatted.contains("text \"Body\" font=\"Inter\" weight=400 size=14 color=$palette.ink")
+    );
+    assert!(formatted.contains("rect \"r-body\" id=\"r.body\" {\n"));
+    assert!(!formatted.contains("rect \"r-body\" id=\"r.body\" fill=$palette.primary"));
+    assert!(formatted.contains("rect \"r-hdr\" id=\"r.hdr\" fill=$palette.primary\n"));
+    assert!(formatted.contains("rect \"r-diff\" id=\"r.diff\" {\n"));
+    assert!(formatted.contains("bind fill = $palette.secondary\n"));
+    assert!(formatted.contains("icon \"star\" id=\"ico.body\" {\n"));
+    assert!(!formatted.contains("icon \"star\" id=\"ico.body\" color=$palette.primary"));
+    assert!(formatted.contains("icon \"star\" id=\"ico.hdr\" color=$palette.primary\n"));
+    assert!(
+        formatted.contains("text \"hi\" id=\"t.tok\" font=\"Inter\" color-token=$palette.ink\n")
+    );
+    assert!(formatted.contains("text \"hi\" id=\"t.hdr\" font=\"Inter\" color=$palette.ink\n"));
+    assert!(
+        formatted.contains("text \"hi\" id=\"t.diff\" font=\"Inter\" color-token=$palette.ink {\n")
+    );
+    assert!(formatted.contains("bind text.color = $palette.muted\n"));
+    assert!(formatted.contains("color=#112233 color-token=\"bad name\""));
+
+    let reparsed = parser
+        .parse(&formatted, ParseMode::Strict)
+        .expect("formatted token paint and text color-token source must reparse");
+    assert!(
+        reparsed.document.nodes[&NodeId::new("r.body")]
+            .variable_bindings
+            .fields
+            .is_empty()
+    );
+    assert!(
+        reparsed.document.nodes[&NodeId::new("ico.body")]
+            .variable_bindings
+            .fields
+            .is_empty()
+    );
+    assert!(
+        reparsed.document.nodes[&NodeId::new("t.tok")]
+            .variable_bindings
+            .fields
+            .is_empty()
+    );
+    assert_eq!(reparsed.document, parsed.document);
+    assert_eq!(formatter.format_module(&reparsed).unwrap(), formatted);
+}
+
+#[test]
+fn max_ast_depth_aligns_wrapped_and_unwrapped_single_file_trees() {
+    let parser = AkDesignParser::new();
+    let formatter = AkDesignFormatter::new();
+
+    let build_nested = |frames: usize, with_leaf: bool, wrap_design: bool| {
+        let mut src = String::new();
+        if wrap_design {
+            src.push_str("design \"Depth\" version=1 {\n");
+        }
+        for i in 0..frames {
+            let _ = writeln!(src, "frame \"f\" id=\"f-{i}\" {{");
+        }
+        if with_leaf {
+            src.push_str("rect \"leaf\" id=\"leaf\"\n");
+        }
+        for _ in 0..frames {
+            src.push_str("}\n");
+        }
+        if wrap_design {
+            src.push_str("}\n");
+        }
+        src
+    };
+
+    for wrap in [false, true] {
+        let too_deep = build_nested(MAX_AST_DEPTH, true, wrap);
+        match parser.parse(&too_deep, ParseMode::Strict).unwrap_err() {
+            DesignError::LimitExceeded { limit, actual, max } => {
+                assert_eq!(limit, "MAX_AST_DEPTH");
+                assert_eq!(actual, MAX_AST_DEPTH as u64 + 1);
+                assert_eq!(max, MAX_AST_DEPTH as u64);
+            }
+            other => panic!("expected LimitExceeded(MAX_AST_DEPTH), got {other:?}"),
+        }
+    }
+
+    for (frames, with_leaf) in [(MAX_AST_DEPTH - 1, true), (MAX_AST_DEPTH, false)] {
+        let src = build_nested(frames, with_leaf, false);
+        let parsed = parser
+            .parse(&src, ParseMode::Strict)
+            .expect("depth-128 unwrapped single-file tree must parse");
+        let formatted = formatter.format_module(&parsed).unwrap();
+        assert!(formatted.starts_with("design \"\" version=0 {\n"));
+        let reparsed = parser
+            .parse(&formatted, ParseMode::Strict)
+            .expect("formatted depth-128 tree with design wrapper must reparse");
+        assert_eq!(reparsed.document, parsed.document);
+        assert_eq!(formatter.format_module(&reparsed).unwrap(), formatted);
+    }
+}

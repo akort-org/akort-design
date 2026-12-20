@@ -7,6 +7,10 @@ use crate::ir::{
     NodeRecord, OverrideValue, PageMeta, Paint, PaintKind, ParsedModule, PlannedFileWrite,
     PreservedFigData, ProjectManifest, SourceId, Transform2D, UseDecl,
 };
+use crate::limits::{
+    MAX_ARTBOARDS, MAX_AST_DEPTH, MAX_IMAGE_ENCODED_BYTES, MAX_NODES, MAX_PROJECT_FILES,
+    MAX_PROJECT_TOTAL_BYTES,
+};
 use crate::split_io::{
     check_source_size, disambiguate_filename, disambiguate_source_id, module_alias_from_path,
     node_uses_tokens_or_styles, precondition_for, serialize_fig_envelope_sidecar,
@@ -24,26 +28,35 @@ pub fn plan_single_file_import(
     formatter: &dyn DesignFormatter,
 ) -> DesignResult<EditPlan> {
     validate_file_stem(stem)?;
+    validate_document_budgets(doc)?;
 
     let formatted = formatter.format(doc);
     check_source_size(formatted.len(), SINGLE_FILE_SIZE_LIMIT_LABEL)?;
 
     let mut writes = Vec::new();
+    let mut total_files = 0usize;
+    let mut total_bytes = 0usize;
     let main_rel = format!("{stem}.akdesign");
-    writes.push(PlannedFileWrite {
-        precondition: precondition_for(&main_rel, existing_digests),
-        rel_path: main_rel,
-        contents: formatted.into_bytes(),
-    });
+    push_planned_write(
+        &mut writes,
+        &mut total_files,
+        &mut total_bytes,
+        existing_digests,
+        main_rel,
+        formatted.into_bytes(),
+    )?;
 
     if let Some(preserved) = &doc.preserved {
         let sidecar_rel = format!("{stem}.akdesign.fig-envelope.json");
         let sidecar_bytes = serialize_fig_envelope_sidecar(preserved, doc)?;
-        writes.push(PlannedFileWrite {
-            precondition: precondition_for(&sidecar_rel, existing_digests),
-            rel_path: sidecar_rel,
-            contents: sidecar_bytes,
-        });
+        push_planned_write(
+            &mut writes,
+            &mut total_files,
+            &mut total_bytes,
+            existing_digests,
+            sidecar_rel,
+            sidecar_bytes,
+        )?;
     }
 
     append_asset_writes(
@@ -51,6 +64,8 @@ pub fn plan_single_file_import(
         doc.preserved.as_ref(),
         existing_digests,
         &mut writes,
+        &mut total_files,
+        &mut total_bytes,
     )?;
     writes.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
 
@@ -75,6 +90,8 @@ pub fn split_import_with_digests(
     existing_digests: &BTreeMap<String, FileDigest>,
     formatter: &dyn DesignFormatter,
 ) -> DesignResult<EditPlan> {
+    validate_document_budgets(doc)?;
+
     let preservation_ref = doc
         .preserved
         .is_some()
@@ -106,7 +123,7 @@ pub fn split_import_with_digests(
         );
     }
 
-    let ordered_node_ids = discover_traversal_order(doc);
+    let ordered_node_ids = discover_traversal_order(doc)?;
     let mut component_roots = Vec::new();
     let mut artboard_roots = Vec::new();
     let mut promoted_section_components: BTreeMap<NodeId, NodeId> = BTreeMap::new();
@@ -114,7 +131,8 @@ pub fn split_import_with_digests(
         let Some(node) = doc.nodes.get(node_id) else {
             continue;
         };
-        if !has_extracted_component_ancestor(doc, node_id) && should_extract_component(doc, node_id)
+        if !has_extracted_component_ancestor_checked(doc, node_id)?
+            && should_extract_component_checked(doc, node_id)?
         {
             if !is_top_level_on_page(doc, node_id)
                 && let Some(parent_id) = &node.parent
@@ -123,7 +141,7 @@ pub fn split_import_with_digests(
                 promoted_section_components.insert(node_id.clone(), parent_id.clone());
             }
             component_roots.push(node_id.clone());
-        } else if !has_extracted_ancestor(doc, node_id)
+        } else if !has_extracted_ancestor_checked(doc, node_id)?
             && node.is_artboard
             && is_top_level_on_page(doc, node_id)
         {
@@ -150,7 +168,7 @@ pub fn split_import_with_digests(
         };
         let kebab = disambiguate_filename(label, &mut used_component_names);
         let rel_path = format!("components/{kebab}.akdesign");
-        let subtree_ids = collect_subtree_ids(doc, &root_id, &claimed);
+        let subtree_ids = collect_subtree_ids(doc, &root_id, &claimed)?;
         let mut mod_nodes = BTreeMap::new();
         for id in subtree_ids {
             if let Some(node) = doc.nodes.get(&id) {
@@ -202,7 +220,7 @@ pub fn split_import_with_digests(
         };
         let kebab = disambiguate_filename(label, &mut used_screen_names);
         let rel_path = format!("screens/{kebab}.akdesign");
-        let subtree_ids = collect_subtree_ids(doc, &root_id, &claimed);
+        let subtree_ids = collect_subtree_ids(doc, &root_id, &claimed)?;
         let mut mod_nodes = BTreeMap::new();
         for id in subtree_ids {
             if let Some(node) = doc.nodes.get(&id) {
@@ -274,7 +292,7 @@ pub fn split_import_with_digests(
         );
     }
 
-    let node_to_page_path = map_nodes_to_pages(doc, &page_paths, &page_id_to_path);
+    let node_to_page_path = map_nodes_to_pages(doc, &page_paths, &page_id_to_path)?;
     let unclaimed_ids: Vec<NodeId> = doc
         .nodes
         .keys()
@@ -344,6 +362,18 @@ pub fn split_import_with_digests(
         &mut source_to_module,
     );
 
+    let emitted_node_count: usize = modules
+        .values()
+        .map(|module| module.document.nodes.len())
+        .fold(0usize, usize::saturating_add);
+    if emitted_node_count > MAX_NODES {
+        return Err(DesignError::LimitExceeded {
+            limit: "MAX_NODES",
+            actual: emitted_node_count as u64,
+            max: MAX_NODES as u64,
+        });
+    }
+
     for (key, entry) in &doc.code_connect {
         let target_path = node_to_module
             .get(&NodeId::new(entry.node_id.clone()))
@@ -381,7 +411,20 @@ pub fn split_import_with_digests(
         }
     }
 
+    let planned_min_files = 1usize
+        .saturating_add(modules.len())
+        .saturating_add(usize::from(doc.preserved.is_some()));
+    if planned_min_files > MAX_PROJECT_FILES {
+        return Err(DesignError::LimitExceeded {
+            limit: "MAX_PROJECT_FILES",
+            actual: planned_min_files as u64,
+            max: MAX_PROJECT_FILES as u64,
+        });
+    }
+
     let mut writes = Vec::new();
+    let mut total_files = 0usize;
+    let mut total_bytes = 0usize;
     let manifest = ProjectManifest {
         name: if doc.name.trim().is_empty() {
             "untitled".to_owned()
@@ -395,30 +438,40 @@ pub fn split_import_with_digests(
     };
     let manifest_toml = toml::to_string_pretty(&manifest)
         .map_err(|err| DesignError::Codec(format!("failed to serialize akdesign.toml: {err}")))?;
-    writes.push(PlannedFileWrite {
-        precondition: precondition_for("akdesign.toml", existing_digests),
-        rel_path: "akdesign.toml".to_owned(),
-        contents: manifest_toml.into_bytes(),
-    });
+    check_source_size(manifest_toml.len(), "MAX_SOURCE_BYTES")?;
+    push_planned_write(
+        &mut writes,
+        &mut total_files,
+        &mut total_bytes,
+        existing_digests,
+        "akdesign.toml".to_owned(),
+        manifest_toml.into_bytes(),
+    )?;
 
     for (rel_path, module) in &modules {
         let formatted = formatter.format_module(module)?;
         check_source_size(formatted.len(), "MAX_SOURCE_BYTES")?;
-        writes.push(PlannedFileWrite {
-            precondition: precondition_for(rel_path, existing_digests),
-            rel_path: rel_path.clone(),
-            contents: formatted.into_bytes(),
-        });
+        push_planned_write(
+            &mut writes,
+            &mut total_files,
+            &mut total_bytes,
+            existing_digests,
+            rel_path.clone(),
+            formatted.into_bytes(),
+        )?;
     }
 
     if let Some(preserved) = &doc.preserved {
         let sidecar_rel = "preservation/fig-envelope.json".to_owned();
         let sidecar_bytes = serialize_fig_envelope_sidecar(preserved, doc)?;
-        writes.push(PlannedFileWrite {
-            precondition: precondition_for(&sidecar_rel, existing_digests),
-            rel_path: sidecar_rel,
-            contents: sidecar_bytes,
-        });
+        push_planned_write(
+            &mut writes,
+            &mut total_files,
+            &mut total_bytes,
+            existing_digests,
+            sidecar_rel,
+            sidecar_bytes,
+        )?;
     }
 
     append_asset_writes(
@@ -426,6 +479,8 @@ pub fn split_import_with_digests(
         doc.preserved.as_ref(),
         existing_digests,
         &mut writes,
+        &mut total_files,
+        &mut total_bytes,
     )?;
     writes.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
 
@@ -434,6 +489,168 @@ pub fn split_import_with_digests(
         writes,
         deletes: Vec::new(),
     })
+}
+
+fn max_ast_depth_error(actual: usize) -> DesignError {
+    DesignError::LimitExceeded {
+        limit: "MAX_AST_DEPTH",
+        actual: actual as u64,
+        max: MAX_AST_DEPTH as u64,
+    }
+}
+
+fn validate_document_budgets(doc: &AkDesignDocument) -> DesignResult<()> {
+    if doc.nodes.len() > MAX_NODES {
+        return Err(DesignError::LimitExceeded {
+            limit: "MAX_NODES",
+            actual: doc.nodes.len() as u64,
+            max: MAX_NODES as u64,
+        });
+    }
+    let artboard_count = doc.nodes.values().filter(|n| n.is_artboard).count();
+    if artboard_count > MAX_ARTBOARDS {
+        return Err(DesignError::LimitExceeded {
+            limit: "MAX_ARTBOARDS",
+            actual: artboard_count as u64,
+            max: MAX_ARTBOARDS as u64,
+        });
+    }
+
+    let mut has_child_parent: BTreeSet<&NodeId> = BTreeSet::new();
+    for node in doc.nodes.values() {
+        for child_id in &node.children {
+            has_child_parent.insert(child_id);
+        }
+    }
+
+    let mut visited: BTreeSet<&NodeId> = BTreeSet::new();
+    let mut stack: Vec<(&NodeId, usize)> = Vec::new();
+    for node_id in doc.nodes.keys() {
+        if !has_child_parent.contains(node_id) {
+            validate_children_depth(doc, node_id, &mut visited, &mut stack)?;
+        }
+    }
+    for page in &doc.pages {
+        for root_id in &page.root_children {
+            if !visited.contains(root_id) {
+                validate_children_depth(doc, root_id, &mut visited, &mut stack)?;
+            }
+        }
+    }
+    for node_id in doc.nodes.keys() {
+        if !visited.contains(node_id) {
+            validate_children_depth(doc, node_id, &mut visited, &mut stack)?;
+        }
+    }
+
+    let mut parent_depth_memo: BTreeMap<&NodeId, usize> = BTreeMap::new();
+    let mut chain: Vec<&NodeId> = Vec::new();
+    let mut seen: BTreeSet<&NodeId> = BTreeSet::new();
+    for start_id in doc.nodes.keys() {
+        if parent_depth_memo.contains_key(start_id) {
+            continue;
+        }
+        chain.clear();
+        seen.clear();
+        let mut cursor = Some(start_id);
+        let mut base_depth = 0usize;
+        while let Some(cur) = cursor {
+            if let Some(&known_depth) = parent_depth_memo.get(cur) {
+                base_depth = known_depth.saturating_add(1);
+                break;
+            }
+            if !seen.insert(cur) {
+                break;
+            }
+            chain.push(cur);
+            if chain.len() - 1 > MAX_AST_DEPTH {
+                return Err(max_ast_depth_error(chain.len() - 1));
+            }
+            cursor = doc
+                .nodes
+                .get(cur)
+                .and_then(|n| n.parent.as_ref())
+                .filter(|&p| doc.nodes.contains_key(p));
+        }
+        for (offset, &node_id) in chain.iter().rev().enumerate() {
+            let depth = base_depth.saturating_add(offset);
+            if depth > MAX_AST_DEPTH {
+                return Err(max_ast_depth_error(depth));
+            }
+            parent_depth_memo.insert(node_id, depth);
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_children_depth<'a>(
+    doc: &'a AkDesignDocument,
+    root_id: &'a NodeId,
+    visited: &mut BTreeSet<&'a NodeId>,
+    stack: &mut Vec<(&'a NodeId, usize)>,
+) -> DesignResult<()> {
+    stack.clear();
+    stack.push((root_id, 0));
+    while let Some((node_id, depth)) = stack.pop() {
+        let Some(node) = doc.nodes.get(node_id) else {
+            continue;
+        };
+        if depth > MAX_AST_DEPTH {
+            return Err(max_ast_depth_error(depth));
+        }
+        if !visited.insert(node_id) {
+            continue;
+        }
+        let next_depth = depth.saturating_add(1);
+        for child_id in node.children.iter().rev() {
+            stack.push((child_id, next_depth));
+        }
+    }
+    Ok(())
+}
+
+fn record_project_output(
+    total_files: &mut usize,
+    total_bytes: &mut usize,
+    byte_len: usize,
+) -> DesignResult<()> {
+    let next_files = total_files.saturating_add(1);
+    if next_files > MAX_PROJECT_FILES {
+        return Err(DesignError::LimitExceeded {
+            limit: "MAX_PROJECT_FILES",
+            actual: next_files as u64,
+            max: MAX_PROJECT_FILES as u64,
+        });
+    }
+    let next_bytes = total_bytes.saturating_add(byte_len);
+    if next_bytes > MAX_PROJECT_TOTAL_BYTES {
+        return Err(DesignError::LimitExceeded {
+            limit: "MAX_PROJECT_TOTAL_BYTES",
+            actual: next_bytes as u64,
+            max: MAX_PROJECT_TOTAL_BYTES as u64,
+        });
+    }
+    *total_files = next_files;
+    *total_bytes = next_bytes;
+    Ok(())
+}
+
+fn push_planned_write(
+    writes: &mut Vec<PlannedFileWrite>,
+    total_files: &mut usize,
+    total_bytes: &mut usize,
+    existing_digests: &BTreeMap<String, FileDigest>,
+    rel_path: String,
+    contents: Vec<u8>,
+) -> DesignResult<()> {
+    record_project_output(total_files, total_bytes, contents.len())?;
+    writes.push(PlannedFileWrite {
+        precondition: precondition_for(&rel_path, existing_digests),
+        rel_path,
+        contents,
+    });
+    Ok(())
 }
 
 fn validate_file_stem(stem: &str) -> DesignResult<()> {
@@ -465,28 +682,34 @@ pub(crate) fn is_top_level_on_page(doc: &AkDesignDocument, node_id: &NodeId) -> 
     }
 }
 
-pub(crate) fn is_instanced_outside_page_container(
+fn is_instanced_outside_page_container_checked(
     doc: &AkDesignDocument,
     comp_root_id: &NodeId,
-) -> bool {
+) -> DesignResult<bool> {
     let Some(comp_root) = doc.nodes.get(comp_root_id) else {
-        return false;
+        return Ok(false);
     };
     let mut target_ids: BTreeSet<&NodeId> = BTreeSet::from([comp_root_id]);
     if comp_root.kind == NodeKind::ComponentSet {
-        let mut stack: Vec<&NodeId> = comp_root.children.iter().collect();
+        let mut stack: Vec<(&NodeId, usize)> =
+            comp_root.children.iter().map(|id| (id, 1)).collect();
         let mut seen: BTreeSet<&NodeId> = BTreeSet::from([comp_root_id]);
-        while let Some(desc_id) = stack.pop() {
+        while let Some((desc_id, depth)) = stack.pop() {
+            let Some(desc) = doc.nodes.get(desc_id) else {
+                continue;
+            };
+            if depth > MAX_AST_DEPTH {
+                return Err(max_ast_depth_error(depth));
+            }
             if !seen.insert(desc_id) {
                 continue;
             }
-            if let Some(desc) = doc.nodes.get(desc_id) {
-                if desc.kind == NodeKind::Component {
-                    target_ids.insert(desc_id);
-                }
-                for child_id in &desc.children {
-                    stack.push(child_id);
-                }
+            if desc.kind == NodeKind::Component {
+                target_ids.insert(desc_id);
+            }
+            let next_depth = depth.saturating_add(1);
+            for child_id in &desc.children {
+                stack.push((child_id, next_depth));
             }
         }
     }
@@ -508,21 +731,25 @@ pub(crate) fn is_instanced_outside_page_container(
     let mut owner_top_level_artboard: Option<&NodeId> = None;
     {
         let mut cur = comp_root.parent.as_ref();
+        let mut depth = 0usize;
         while let Some(anc_id) = cur {
             if anc_id == comp_root_id || !comp_ancestors.insert(anc_id) {
                 break;
             }
-            if let Some(anc) = doc.nodes.get(anc_id) {
-                if owner_top_level_artboard.is_none()
-                    && anc.is_artboard
-                    && is_top_level_on_page(doc, anc_id)
-                {
-                    owner_top_level_artboard = Some(anc_id);
-                }
-                cur = anc.parent.as_ref();
-            } else {
+            let Some(anc) = doc.nodes.get(anc_id) else {
                 break;
+            };
+            depth = depth.saturating_add(1);
+            if depth > MAX_AST_DEPTH {
+                return Err(max_ast_depth_error(depth));
             }
+            if owner_top_level_artboard.is_none()
+                && anc.is_artboard
+                && is_top_level_on_page(doc, anc_id)
+            {
+                owner_top_level_artboard = Some(anc_id);
+            }
+            cur = anc.parent.as_ref();
         }
     }
 
@@ -546,6 +773,7 @@ pub(crate) fn is_instanced_outside_page_container(
         let mut ancestors: Vec<&NodeId> = Vec::new();
         let mut visited: BTreeSet<&NodeId> = BTreeSet::from([inst_id]);
         let mut cur = inst.parent.as_ref();
+        let mut depth = 0usize;
         let mut inside_self = false;
         while let Some(anc_id) = cur {
             if anc_id == comp_root_id {
@@ -555,8 +783,15 @@ pub(crate) fn is_instanced_outside_page_container(
             if !visited.insert(anc_id) {
                 break;
             }
+            let Some(anc) = doc.nodes.get(anc_id) else {
+                break;
+            };
+            depth = depth.saturating_add(1);
+            if depth > MAX_AST_DEPTH {
+                return Err(max_ast_depth_error(depth));
+            }
             ancestors.push(anc_id);
-            cur = doc.nodes.get(anc_id).and_then(|n| n.parent.as_ref());
+            cur = anc.parent.as_ref();
         }
         if inside_self {
             continue;
@@ -580,21 +815,31 @@ pub(crate) fn is_instanced_outside_page_container(
             })
         };
         if external_container {
-            return true;
+            return Ok(true);
         }
     }
 
-    false
+    Ok(false)
 }
 
 pub(crate) fn should_extract_component(doc: &AkDesignDocument, node_id: &NodeId) -> bool {
+    should_extract_component_checked(doc, node_id).unwrap_or(false)
+}
+
+fn should_extract_component_checked(
+    doc: &AkDesignDocument,
+    node_id: &NodeId,
+) -> DesignResult<bool> {
     let Some(node) = doc.nodes.get(node_id) else {
-        return false;
+        return Ok(false);
     };
     if !matches!(node.kind, NodeKind::Component | NodeKind::ComponentSet) {
-        return false;
+        return Ok(false);
     }
-    is_top_level_on_page(doc, node_id) || is_instanced_outside_page_container(doc, node_id)
+    if is_top_level_on_page(doc, node_id) {
+        return Ok(true);
+    }
+    is_instanced_outside_page_container_checked(doc, node_id)
 }
 
 pub(crate) fn is_canonical_sha256(s: &str) -> bool {
@@ -651,22 +896,32 @@ fn append_asset_writes(
     preserved: Option<&PreservedFigData>,
     existing_digests: &BTreeMap<String, FileDigest>,
     writes: &mut Vec<PlannedFileWrite>,
+    total_files: &mut usize,
+    total_bytes: &mut usize,
 ) -> DesignResult<()> {
-    let mut seen_paths: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut seen_paths: BTreeMap<String, &[u8]> = BTreeMap::new();
     for (key, bytes) in &assets.blobs {
+        if bytes.len() > MAX_IMAGE_ENCODED_BYTES {
+            return Err(DesignError::LimitExceeded {
+                limit: "MAX_IMAGE_ENCODED_BYTES",
+                actual: bytes.len() as u64,
+                max: MAX_IMAGE_ENCODED_BYTES as u64,
+            });
+        }
         let meta = assets.meta.get(key);
         let canonical_sha = resolve_canonical_asset_sha256(key, bytes, meta, preserved)?;
         let ext = sanitized_asset_ext(meta);
         let rel_path = format!("assets/{canonical_sha}.{ext}");
-        if let Some(prev) = seen_paths.get(&rel_path) {
-            if prev != bytes {
+        if let Some(&prev) = seen_paths.get(&rel_path) {
+            if prev != bytes.as_slice() {
                 return Err(DesignError::Validation(format!(
                     "conflicting assets map to canonical path `{rel_path}`"
                 )));
             }
             continue;
         }
-        seen_paths.insert(rel_path.clone(), bytes.clone());
+        record_project_output(total_files, total_bytes, bytes.len())?;
+        seen_paths.insert(rel_path.clone(), bytes.as_slice());
         writes.push(PlannedFileWrite {
             precondition: precondition_for(&rel_path, existing_digests),
             rel_path,
@@ -676,74 +931,94 @@ fn append_asset_writes(
     Ok(())
 }
 
-fn discover_traversal_order(doc: &AkDesignDocument) -> Vec<NodeId> {
+fn discover_traversal_order(doc: &AkDesignDocument) -> DesignResult<Vec<NodeId>> {
     let mut order = Vec::with_capacity(doc.nodes.len());
     let mut visited = BTreeSet::new();
     for page in &doc.pages {
         for root_id in &page.root_children {
-            dfs_order(doc, root_id, &mut visited, &mut order);
+            dfs_order_iterative(doc, root_id, &mut visited, &mut order)?;
         }
     }
     for id in doc.nodes.keys() {
-        dfs_order(doc, id, &mut visited, &mut order);
+        dfs_order_iterative(doc, id, &mut visited, &mut order)?;
     }
-    order
+    Ok(order)
 }
 
-fn dfs_order(
+fn dfs_order_iterative(
     doc: &AkDesignDocument,
-    node_id: &NodeId,
+    root_id: &NodeId,
     visited: &mut BTreeSet<NodeId>,
     order: &mut Vec<NodeId>,
-) {
-    if !visited.insert(node_id.clone()) {
-        return;
+) -> DesignResult<()> {
+    let mut stack: Vec<(&NodeId, usize)> = vec![(root_id, 0)];
+    while let Some((node_id, depth)) = stack.pop() {
+        let Some(node) = doc.nodes.get(node_id) else {
+            continue;
+        };
+        if depth > MAX_AST_DEPTH {
+            return Err(max_ast_depth_error(depth));
+        }
+        if !visited.insert(node_id.clone()) {
+            continue;
+        }
+        order.push(node_id.clone());
+        let next_depth = depth.saturating_add(1);
+        for child_id in node.children.iter().rev() {
+            stack.push((child_id, next_depth));
+        }
     }
-    let Some(node) = doc.nodes.get(node_id) else {
-        return;
-    };
-    order.push(node_id.clone());
-    for child_id in &node.children {
-        dfs_order(doc, child_id, visited, order);
+    Ok(())
+}
+
+fn has_matching_ancestor_checked(
+    doc: &AkDesignDocument,
+    node_id: &NodeId,
+    include_top_level_artboards: bool,
+) -> DesignResult<bool> {
+    let mut visited = BTreeSet::new();
+    let mut current = doc.nodes.get(node_id).and_then(|n| n.parent.as_ref());
+    let mut depth = 0usize;
+    while let Some(parent_id) = current {
+        if !visited.insert(parent_id.clone()) {
+            break;
+        }
+        let Some(parent_node) = doc.nodes.get(parent_id) else {
+            break;
+        };
+        depth = depth.saturating_add(1);
+        if depth > MAX_AST_DEPTH {
+            return Err(max_ast_depth_error(depth));
+        }
+        if (include_top_level_artboards
+            && parent_node.is_artboard
+            && is_top_level_on_page(doc, parent_id))
+            || should_extract_component_checked(doc, parent_id)?
+        {
+            return Ok(true);
+        }
+        current = parent_node.parent.as_ref();
     }
+    Ok(false)
+}
+
+fn has_extracted_component_ancestor_checked(
+    doc: &AkDesignDocument,
+    node_id: &NodeId,
+) -> DesignResult<bool> {
+    has_matching_ancestor_checked(doc, node_id, false)
+}
+
+fn has_extracted_ancestor_checked(doc: &AkDesignDocument, node_id: &NodeId) -> DesignResult<bool> {
+    has_matching_ancestor_checked(doc, node_id, true)
 }
 
 pub(crate) fn has_extracted_component_ancestor(doc: &AkDesignDocument, node_id: &NodeId) -> bool {
-    let mut visited = BTreeSet::new();
-    let mut current = doc.nodes.get(node_id).and_then(|n| n.parent.as_ref());
-    while let Some(parent_id) = current {
-        if !visited.insert(parent_id.clone()) {
-            break;
-        }
-        let Some(parent_node) = doc.nodes.get(parent_id) else {
-            break;
-        };
-        if should_extract_component(doc, parent_id) {
-            return true;
-        }
-        current = parent_node.parent.as_ref();
-    }
-    false
+    has_extracted_component_ancestor_checked(doc, node_id).unwrap_or(false)
 }
 
 pub(crate) fn has_extracted_ancestor(doc: &AkDesignDocument, node_id: &NodeId) -> bool {
-    let mut visited = BTreeSet::new();
-    let mut current = doc.nodes.get(node_id).and_then(|n| n.parent.as_ref());
-    while let Some(parent_id) = current {
-        if !visited.insert(parent_id.clone()) {
-            break;
-        }
-        let Some(parent_node) = doc.nodes.get(parent_id) else {
-            break;
-        };
-        if (parent_node.is_artboard && is_top_level_on_page(doc, parent_id))
-            || should_extract_component(doc, parent_id)
-        {
-            return true;
-        }
-        current = parent_node.parent.as_ref();
-    }
-    false
+    has_extracted_ancestor_checked(doc, node_id).unwrap_or(false)
 }
 
 pub(crate) fn apply_promoted_components(
@@ -903,45 +1178,61 @@ fn collect_subtree_ids(
     doc: &AkDesignDocument,
     root_id: &NodeId,
     already_claimed: &BTreeSet<NodeId>,
-) -> Vec<NodeId> {
+) -> DesignResult<Vec<NodeId>> {
     let mut out = Vec::new();
     let mut visited = BTreeSet::new();
-    let mut stack = vec![root_id.clone()];
-    while let Some(id) = stack.pop() {
-        if already_claimed.contains(&id) || !visited.insert(id.clone()) {
+    let mut stack = vec![(root_id.clone(), 0usize)];
+    while let Some((id, depth)) = stack.pop() {
+        if already_claimed.contains(&id) {
             continue;
         }
         let Some(node) = doc.nodes.get(&id) else {
             continue;
         };
+        if depth > MAX_AST_DEPTH {
+            return Err(max_ast_depth_error(depth));
+        }
+        if !visited.insert(id.clone()) {
+            continue;
+        }
         out.push(id);
+        let next_depth = depth.saturating_add(1);
         for child_id in node.children.iter().rev() {
-            stack.push(child_id.clone());
+            stack.push((child_id.clone(), next_depth));
         }
     }
-    out
+    Ok(out)
 }
 
 fn map_nodes_to_pages(
     doc: &AkDesignDocument,
     page_paths: &[String],
     page_id_to_path: &BTreeMap<NodeId, String>,
-) -> BTreeMap<NodeId, String> {
+) -> DesignResult<BTreeMap<NodeId, String>> {
     let mut out = BTreeMap::new();
     for (idx, page) in doc.pages.iter().enumerate() {
         let Some(path) = page_paths.get(idx) else {
             continue;
         };
         out.insert(page.id.clone(), path.clone());
-        let mut stack: Vec<NodeId> = page.root_children.clone();
-        while let Some(id) = stack.pop() {
+        let mut stack: Vec<(NodeId, usize)> = page
+            .root_children
+            .iter()
+            .map(|id| (id.clone(), 0))
+            .collect();
+        while let Some((id, depth)) = stack.pop() {
             if out.contains_key(&id) {
                 continue;
             }
-            out.insert(id.clone(), path.clone());
-            if let Some(node) = doc.nodes.get(&id) {
+            let node = doc.nodes.get(&id);
+            if node.is_some() && depth > MAX_AST_DEPTH {
+                return Err(max_ast_depth_error(depth));
+            }
+            out.insert(id, path.clone());
+            if let Some(node) = node {
+                let next_depth = depth.saturating_add(1);
                 for child_id in &node.children {
-                    stack.push(child_id.clone());
+                    stack.push((child_id.clone(), next_depth));
                 }
             }
         }
@@ -953,10 +1244,17 @@ fn map_nodes_to_pages(
         }
         let mut chain = BTreeSet::new();
         let mut cur = doc.nodes.get(id).and_then(|n| n.parent.as_ref());
+        let mut depth = 0usize;
         let mut resolved = None;
         while let Some(parent_id) = cur {
             if !chain.insert(parent_id.clone()) {
                 break;
+            }
+            if doc.nodes.contains_key(parent_id) {
+                depth = depth.saturating_add(1);
+                if depth > MAX_AST_DEPTH {
+                    return Err(max_ast_depth_error(depth));
+                }
             }
             if let Some(path) = out
                 .get(parent_id)
@@ -971,7 +1269,7 @@ fn map_nodes_to_pages(
             out.insert(id.clone(), path);
         }
     }
-    out
+    Ok(out)
 }
 
 pub(crate) const SYMBOL_ONLY_PAGE_ALIAS_PREFIX: &str = "ref_";

@@ -135,12 +135,17 @@ impl<'a> ResolveCtx<'a> {
                 collection: target_col,
                 name: target_name,
             } => {
-                if target_col.is_empty() {
-                    let (resolved_col, resolved_name) = find_bare_variable(self.doc, &target_name)?;
-                    self.resolve_variable_inner(&resolved_col, &resolved_name, active_modes, chain)?
-                } else {
-                    self.resolve_variable_inner(&target_col, &target_name, active_modes, chain)?
-                }
+                let (resolved_col, resolved_name) =
+                    resolve_alias_target(self.doc, &target_col, &target_name).map_err(|err| {
+                        match err {
+                            DesignError::Validation(msg) => DesignError::Validation(format!(
+                                "{msg} referenced from `{}`",
+                                chain.join(" -> ")
+                            )),
+                            other => other,
+                        }
+                    })?;
+                self.resolve_variable_inner(&resolved_col, &resolved_name, active_modes, chain)?
             }
             mut concrete => {
                 concrete.normalize();
@@ -428,26 +433,20 @@ pub fn parse_token_override_value(
 ) -> DesignResult<VariableValue> {
     let trimmed = raw.trim();
     if let Some(rest) = trimmed.strip_prefix('$') {
-        if rest.is_empty() {
+        let target = rest.trim();
+        if target.is_empty() {
             return Err(DesignError::Validation(
                 "empty alias reference `$` in token override".to_owned(),
             ));
         }
-        let (collection, name) = if let Some((c, n)) = rest.split_once('.') {
-            (c.trim(), n.trim())
-        } else if let Some((c, n)) = rest.split_once('/') {
-            (c.trim(), n.trim())
-        } else {
-            ("", rest.trim())
-        };
-        if name.is_empty() {
+        if target.split(['.', '/']).any(|seg| seg.trim().is_empty()) {
             return Err(DesignError::Validation(format!(
                 "invalid alias reference `{trimmed}` in token override"
             )));
         }
         return Ok(VariableValue::Alias {
-            collection: collection.to_owned(),
-            name: name.to_owned(),
+            collection: String::new(),
+            name: target.to_owned(),
         });
     }
 
@@ -505,6 +504,32 @@ pub fn merge_theme_overlays(overlays: &[ThemeOverlay]) -> ThemeOverlay {
     }
     merged.normalize();
     merged
+}
+
+pub fn merge_theme_overlays_for_doc(
+    doc: &AkDesignDocument,
+    overlays: &[ThemeOverlay],
+) -> DesignResult<ThemeOverlay> {
+    let mut merged = ThemeOverlay::default();
+    for ov in overlays {
+        apply_mode_map(
+            doc,
+            &ov.active_modes,
+            &mut merged.active_modes,
+            "theme overlay",
+        )?;
+        let canonical_overrides = build_override_map(doc, ov)?;
+        for ((col_key, var_name), val) in canonical_overrides {
+            merged
+                .token_overrides
+                .insert(format!("{col_key}.{var_name}"), val);
+        }
+        if ov.theme_file.is_some() {
+            merged.theme_file.clone_from(&ov.theme_file);
+        }
+    }
+    merged.normalize();
+    Ok(merged)
 }
 
 pub fn enumerate_mode_matrices(
@@ -1143,33 +1168,20 @@ pub fn get_variable_defs(
                         .entry(key.clone())
                         .or_insert_with(|| item_modes.clone());
                     if let Ok((col_key, var_name)) = parse_token_ref_target(doc, &key)
-                        && let Some((_, col)) = find_collection(doc, &col_key)
-                        && let Some(var_def) = col.variables.get(&var_name)
+                        && let Some(VariableValue::Alias { collection, name }) =
+                            lookup_effective_raw_value(
+                                doc,
+                                &col_key,
+                                &var_name,
+                                &item_modes,
+                                &ctx.overrides,
+                            )
+                        && let Ok((tc, tn)) = resolve_alias_target(doc, &collection, &name)
                     {
-                        let raw_val = ctx
-                            .overrides
-                            .get(&(col_key.clone(), var_name.clone()))
-                            .cloned()
-                            .or_else(|| {
-                                let mode_key = item_modes
-                                    .get(&col_key)
-                                    .map(String::as_str)
-                                    .unwrap_or(col.default_mode.as_str());
-                                lookup_mode_value(&col_key, col, &var_name, var_def, mode_key).ok()
-                            });
-                        if let Some(VariableValue::Alias { collection, name }) = raw_val {
-                            let target_col = if collection.is_empty() {
-                                find_bare_variable(doc, &name).map(|(c, _)| c).ok()
-                            } else {
-                                find_collection(doc, &collection).map(|(c, _)| c.to_owned())
-                            };
-                            if let Some(tc) = target_col {
-                                let target_key = format!("{tc}.{name}");
-                                let next_state = (target_key, item_modes);
-                                if !seen_states.contains(&next_state) {
-                                    queue.push_back(next_state);
-                                }
-                            }
+                        let target_key = format!("{tc}.{tn}");
+                        let next_state = (target_key, item_modes);
+                        if !seen_states.contains(&next_state) {
+                            queue.push_back(next_state);
                         }
                     }
                 }
@@ -1573,7 +1585,7 @@ fn find_value_in_mode<'a>(
     None
 }
 
-fn build_override_map(
+pub(crate) fn build_override_map(
     doc: &AkDesignDocument,
     overlay: &ThemeOverlay,
 ) -> DesignResult<BTreeMap<(String, String), VariableValue>> {
@@ -1650,6 +1662,55 @@ fn match_override_key(
     }
     let (col_key, var_name) = find_bare_variable(doc, stripped)?;
     Ok(((col_key, var_name), 1))
+}
+
+pub(crate) fn lookup_effective_raw_value(
+    doc: &AkDesignDocument,
+    col_key: &str,
+    var_name: &str,
+    active_modes: &BTreeMap<String, String>,
+    overrides: &BTreeMap<(String, String), VariableValue>,
+) -> Option<VariableValue> {
+    if let Some(ov_val) = overrides.get(&(col_key.to_owned(), var_name.to_owned())) {
+        return Some(ov_val.clone());
+    }
+    let col = doc.collections.get(col_key)?;
+    let var_def = col.variables.get(var_name)?;
+    let mode_key = active_modes
+        .get(col_key)
+        .map(String::as_str)
+        .unwrap_or(col.default_mode.as_str());
+    lookup_mode_value(col_key, col, var_name, var_def, mode_key).ok()
+}
+
+pub(crate) fn resolve_alias_target(
+    doc: &AkDesignDocument,
+    collection: &str,
+    name: &str,
+) -> DesignResult<(String, String)> {
+    let col_trimmed = collection.trim();
+    let name_trimmed = name.trim();
+    if col_trimmed.is_empty() {
+        return parse_token_ref_target(doc, name_trimmed);
+    }
+    if let Some((col_key, col)) = find_collection(doc, col_trimmed)
+        && col.variables.contains_key(name_trimmed)
+    {
+        return Ok((col_key.to_owned(), name_trimmed.to_owned()));
+    }
+    if let Some(found) =
+        match_qualified_collection_key(doc, &format!("{col_trimmed}.{name_trimmed}"))
+    {
+        return Ok(found);
+    }
+    if let Some(found) =
+        match_qualified_collection_key(doc, &format!("{col_trimmed}/{name_trimmed}"))
+    {
+        return Ok(found);
+    }
+    Err(DesignError::Validation(format!(
+        "unresolved alias `{col_trimmed}.{name_trimmed}`"
+    )))
 }
 
 fn parse_token_ref_target(doc: &AkDesignDocument, raw_ref: &str) -> DesignResult<(String, String)> {

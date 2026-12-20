@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::assets::store::{
-    collect_asset_references, find_orphan_assets, load_referenced_from_fs_with_diagnostics,
+    collect_asset_references, inspect_asset_inventory, load_referenced_from_fs_with_diagnostics,
 };
 use crate::error::{DesignError, DesignResult};
 use crate::fs::WorkspaceFs;
@@ -199,6 +199,7 @@ pub fn validate_document(
     let mut issues = Vec::new();
     for (node_id, node) in &doc.nodes {
         let id_str = node_id.as_str();
+        let record_id_str = node.id.as_str();
         if !is_valid_source_id(id_str) {
             issues.push(LintIssue {
                 rule: "strict-node-id".to_owned(),
@@ -224,7 +225,9 @@ pub fn validate_document(
                     fix_hint: Some(format!("assign `source_id = \"{id_str}\"`")),
                 });
             }
-            Some(source_id) if source_id.as_str() != id_str => {
+            Some(source_id)
+                if source_id.as_str() != id_str || source_id.as_str() != record_id_str =>
+            {
                 issues.push(LintIssue {
                     rule: "source-id-mismatch".to_owned(),
                     severity: LintSeverity::Error,
@@ -232,10 +235,10 @@ pub fn validate_document(
                     file: None,
                     line: None,
                     message: format!(
-                        "node `{id_str}` has mismatched source_id `{}`",
+                        "node `{id_str}` (record id `{record_id_str}`) has mismatched source_id `{}`",
                         source_id.as_str()
                     ),
-                    fix_hint: Some("align node.source_id with node.id".to_owned()),
+                    fix_hint: Some("align node map key, node.id, and node.source_id".to_owned()),
                 });
             }
             Some(_) => {}
@@ -345,6 +348,75 @@ pub fn check_document(
     AssetValidationResult { issues }.into_result()
 }
 
+pub fn validate_module_filenames(
+    module_files: &[(&str, ModuleKind)],
+    mode: ValidationMode,
+) -> Vec<LintIssue> {
+    if mode == ValidationMode::LosslessImport {
+        return Vec::new();
+    }
+    let mut issues = Vec::new();
+    for (rel_path, kind) in module_files {
+        if let Err(err) = validate_filename(rel_path, *kind) {
+            issues.push(LintIssue {
+                rule: "module-filename".to_owned(),
+                severity: LintSeverity::Error,
+                node_id: None,
+                file: Some((*rel_path).to_owned()),
+                line: None,
+                message: err.to_string(),
+                fix_hint: Some(
+                    "use kebab-case `.akdesign` filenames under the matching module directory"
+                        .to_owned(),
+                ),
+            });
+        }
+    }
+    issues
+}
+
+pub fn validate_project_strict(
+    fs: &dyn WorkspaceFs,
+    doc: &AkDesignDocument,
+    module_files: &[(&str, ModuleKind)],
+    mode: ValidationMode,
+    allow_orphan_assets: bool,
+    limits: &DesignLimits,
+    budget: &RequestMemoryBudget,
+) -> DesignResult<AssetValidationResult> {
+    let mut issues = validate_module_filenames(module_files, mode);
+    issues.extend(validate_document(doc, mode, limits)?);
+    issues.extend(validate_project_assets_with_budget(
+        fs,
+        doc,
+        allow_orphan_assets,
+        limits,
+        budget,
+    )?);
+    Ok(AssetValidationResult { issues })
+}
+
+pub fn check_project_strict(
+    fs: &dyn WorkspaceFs,
+    doc: &AkDesignDocument,
+    module_files: &[(&str, ModuleKind)],
+    mode: ValidationMode,
+    allow_orphan_assets: bool,
+    limits: &DesignLimits,
+    budget: &RequestMemoryBudget,
+) -> DesignResult<()> {
+    validate_project_strict(
+        fs,
+        doc,
+        module_files,
+        mode,
+        allow_orphan_assets,
+        limits,
+        budget,
+    )?
+    .into_result()
+}
+
 pub fn validate_project_assets(
     fs: &dyn WorkspaceFs,
     doc: &AkDesignDocument,
@@ -435,12 +507,32 @@ pub fn validate_project_assets_with_budget(
         }
     }
 
+    let inventory = inspect_asset_inventory(fs, doc)?;
+    for entry in inventory.malformed_entries {
+        let message = format!(
+            "invalid entry `{}` in `assets/`: {}",
+            entry.rel_path, entry.reason
+        );
+        issues.push(LintIssue {
+            rule: "malformed-asset-filename".to_owned(),
+            severity: LintSeverity::Error,
+            node_id: None,
+            file: Some(entry.rel_path),
+            line: None,
+            message,
+            fix_hint: Some(
+                "store only content-addressed `<sha256>.<png|jpg|jpeg|webp>` files directly in `assets/`"
+                    .to_owned(),
+            ),
+        });
+    }
+
     let orphan_severity = if allow_orphan_assets {
         LintSeverity::Warning
     } else {
         LintSeverity::Error
     };
-    for orphan in find_orphan_assets(fs, doc)? {
+    for orphan in inventory.orphans {
         issues.push(LintIssue {
             rule: "orphan-asset".to_owned(),
             severity: orphan_severity,
@@ -527,6 +619,12 @@ fn validate_structural_and_limits(
 
     let mut artboard_count: usize = 0;
     for (node_id, node) in &doc.nodes {
+        if node.id != *node_id {
+            return Err(DesignError::Validation(format!(
+                "node map key `{node_id}` does not match record id `{}`",
+                node.id
+            )));
+        }
         if node.is_artboard || (node.kind == NodeKind::Frame && page_roots.contains(node_id)) {
             artboard_count = artboard_count.saturating_add(1);
         }

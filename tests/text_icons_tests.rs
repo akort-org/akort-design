@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use akort_design::error::DesignError;
 use akort_design::fixtures::{INTER_FONT_TTF, JETBRAINS_MONO_FONT_TTF};
 use akort_design::ir::{
@@ -333,7 +335,8 @@ fn narrow_wrap_32kib_paragraph_bounded_memory_and_fast() {
         "expected peak bytes in [4 MiB, 24 MiB), got {}",
         budget.peak_bytes()
     );
-    assert_eq!(budget.current_bytes(), 0);
+    assert!(shaped.budget_guard.reserved_bytes() > 0);
+    assert_eq!(budget.current_bytes(), shaped.budget_guard.reserved_bytes());
     assert!(
         shaped.metrics.line_count > 1_000,
         "expected > 1000 wrapped lines, got {}",
@@ -345,6 +348,8 @@ fn narrow_wrap_32kib_paragraph_bounded_memory_and_fast() {
         "expected O(N) run text bytes <= 64 KiB, got {total_run_text_bytes}"
     );
     assert_eq!(total_run_text_bytes, 32 * 1024);
+    drop(shaped);
+    assert_eq!(budget.current_bytes(), 0);
 
     for cap in [64 * 1024, 2 * 1024 * 1024] {
         let tight_budget = RequestMemoryBudget::new(cap);
@@ -475,7 +480,8 @@ fn overlapping_cross_paragraph_style_runs_flatten_once() {
     let shaped = shaper
         .shape_text_with_budget(&text, None, None, &budget)
         .unwrap();
-    assert_eq!(budget.current_bytes(), 0);
+    assert!(shaped.budget_guard.reserved_bytes() > 0);
+    assert_eq!(budget.current_bytes(), shaped.budget_guard.reserved_bytes());
     assert!(budget.peak_bytes() > 0 && budget.peak_bytes() < 16 * 1024 * 1024);
     assert_eq!(shaped.metrics.line_count, para_count);
     assert_eq!(shaped.runs.len(), para_count);
@@ -489,6 +495,8 @@ fn overlapping_cross_paragraph_style_runs_flatten_once() {
             assert_eq!(run.font_weight, 700);
         }
     }
+    drop(shaped);
+    assert_eq!(budget.current_bytes(), 0);
 }
 
 #[test]
@@ -802,25 +810,29 @@ fn shaper_budget_tracks_and_enforces_retained_font_bytes() {
 
         let text = text_with_font("Budgeted", "Inter", 400, 14.0);
         let shaped = shaper.shape_text(&text, None, None).unwrap();
-        let face_id = &shaped.runs[0].face_id;
-        assert_eq!(budget.current_bytes(), embedded_bytes);
+        let shaped_bytes = shaped.budget_guard.reserved_bytes();
+        assert!(shaped_bytes > 0);
+        let face_id = shaped.runs[0].face_id.clone();
+        assert_eq!(budget.current_bytes(), embedded_bytes + shaped_bytes);
 
         {
             let (face, _reservation) = shaper
-                .font_face_with_budget(face_id, &budget)
+                .font_face_with_budget(&face_id, &budget)
                 .unwrap()
                 .expect("expected Inter face");
             assert_eq!(face.bytes.as_slice(), INTER_FONT_TTF);
             assert_eq!(
                 budget.current_bytes(),
-                embedded_bytes + INTER_FONT_TTF.len()
+                embedded_bytes + shaped_bytes + INTER_FONT_TTF.len()
             );
         }
+        assert_eq!(budget.current_bytes(), embedded_bytes + shaped_bytes);
+        drop(shaped);
         assert_eq!(budget.current_bytes(), embedded_bytes);
 
         let tiny_face_budget = RequestMemoryBudget::new(1024);
         assert!(matches!(
-            shaper.font_face_with_budget(face_id, &tiny_face_budget),
+            shaper.font_face_with_budget(&face_id, &tiny_face_budget),
             Err(DesignError::LimitExceeded {
                 limit: "MAX_PEAK_REQUEST_BYTES",
                 ..
@@ -891,4 +903,425 @@ fn shaper_budget_tracks_and_enforces_retained_font_bytes() {
         })
     ));
     assert_eq!(too_small_custom.current_bytes(), 0);
+}
+
+#[test]
+fn f54_f66_same_font_inline_opentype_feature_change_mid_word() {
+    let shaper = CosmicTextShaper::new();
+
+    let style_with_features = |family: &str, feats: &[(&str, u32)]| -> TextStyle {
+        let mut style = TextStyle {
+            font: FontSpec {
+                family: family.to_owned(),
+                style: "Regular".to_owned(),
+                weight: 400,
+                italic: false,
+            },
+            font_size: 16.0,
+            ..TextStyle::default()
+        };
+        style.opentype_features = feats
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), *v))
+            .collect::<BTreeMap<_, _>>();
+        style
+    };
+
+    // JetBrains Mono "00": zero=0 vs zero=1 mid-word on the exact same font.
+    let solo_zero_off = TextData {
+        content: "0".to_owned(),
+        default_style: style_with_features("JetBrains Mono", &[("zero", 0)]),
+        ..TextData::default()
+    };
+    let solo_zero_on = TextData {
+        content: "0".to_owned(),
+        default_style: style_with_features("JetBrains Mono", &[("zero", 1)]),
+        ..TextData::default()
+    };
+    let gid_zero_off =
+        shaper.shape_text(&solo_zero_off, None, None).unwrap().runs[0].glyphs[0].glyph_id;
+    let gid_zero_on =
+        shaper.shape_text(&solo_zero_on, None, None).unwrap().runs[0].glyphs[0].glyph_id;
+    assert_ne!(gid_zero_off, gid_zero_on);
+
+    let jb_inline = TextData {
+        content: "00".to_owned(),
+        default_style: style_with_features("JetBrains Mono", &[("zero", 0)]),
+        runs: vec![
+            TextRun {
+                start: 0,
+                end: 1,
+                style: style_with_features("JetBrains Mono", &[("zero", 0)]),
+            },
+            TextRun {
+                start: 1,
+                end: 2,
+                style: style_with_features("JetBrains Mono", &[("zero", 1)]),
+            },
+        ],
+        ..TextData::default()
+    };
+    let jb_shaped = shaper.shape_text(&jb_inline, None, None).unwrap();
+    let jb_glyphs: Vec<_> = jb_shaped.runs.iter().flat_map(|r| &r.glyphs).collect();
+    assert_eq!(jb_glyphs.len(), 2);
+    assert_eq!(jb_glyphs[0].cluster, 0);
+    assert_eq!(jb_glyphs[1].cluster, 1);
+    assert_eq!(jb_glyphs[0].glyph_id, gid_zero_off);
+    assert_eq!(jb_glyphs[1].glyph_id, gid_zero_on);
+    assert_ne!(jb_glyphs[0].glyph_id, jb_glyphs[1].glyph_id);
+    assert!(jb_glyphs[1].x > jb_glyphs[0].x);
+
+    // Inter "11": tnum=0 vs tnum=1 mid-word on the exact same font.
+    let solo_tnum_off = TextData {
+        content: "1".to_owned(),
+        default_style: style_with_features("Inter", &[("tnum", 0)]),
+        ..TextData::default()
+    };
+    let solo_tnum_on = TextData {
+        content: "1".to_owned(),
+        default_style: style_with_features("Inter", &[("tnum", 1)]),
+        ..TextData::default()
+    };
+    let gid_tnum_off =
+        shaper.shape_text(&solo_tnum_off, None, None).unwrap().runs[0].glyphs[0].glyph_id;
+    let gid_tnum_on =
+        shaper.shape_text(&solo_tnum_on, None, None).unwrap().runs[0].glyphs[0].glyph_id;
+    assert_ne!(gid_tnum_off, gid_tnum_on);
+
+    let inter_tnum = TextData {
+        content: "11".to_owned(),
+        default_style: style_with_features("Inter", &[("tnum", 0)]),
+        runs: vec![TextRun {
+            start: 1,
+            end: 2,
+            style: style_with_features("Inter", &[("tnum", 1)]),
+        }],
+        ..TextData::default()
+    };
+    let tnum_shaped = shaper.shape_text(&inter_tnum, None, None).unwrap();
+    let tnum_glyphs: Vec<_> = tnum_shaped.runs.iter().flat_map(|r| &r.glyphs).collect();
+    assert_eq!(tnum_glyphs.len(), 2);
+    assert_eq!(tnum_glyphs[0].glyph_id, gid_tnum_off);
+    assert_eq!(tnum_glyphs[1].glyph_id, gid_tnum_on);
+    assert_ne!(tnum_glyphs[0].glyph_id, tnum_glyphs[1].glyph_id);
+
+    // Inter "!?!?": dlig=0 (2 glyphs) then dlig=1 (1 ligature glyph) inside one word.
+    let inter_dlig = TextData {
+        content: "!?!?".to_owned(),
+        default_style: style_with_features("Inter", &[("dlig", 0)]),
+        runs: vec![
+            TextRun {
+                start: 0,
+                end: 2,
+                style: style_with_features("Inter", &[("dlig", 0)]),
+            },
+            TextRun {
+                start: 2,
+                end: 4,
+                style: style_with_features("Inter", &[("dlig", 1)]),
+            },
+        ],
+        ..TextData::default()
+    };
+    let dlig_shaped = shaper.shape_text(&inter_dlig, None, None).unwrap();
+    let dlig_glyphs: Vec<_> = dlig_shaped.runs.iter().flat_map(|r| &r.glyphs).collect();
+    let dlig_first = dlig_glyphs.iter().filter(|g| g.cluster < 2).count();
+    let dlig_second = dlig_glyphs.iter().filter(|g| g.cluster >= 2).count();
+    assert_eq!(
+        dlig_first, 2,
+        "dlig=0 half must stay 2 glyphs: {dlig_glyphs:?}"
+    );
+    assert_eq!(
+        dlig_second, 1,
+        "dlig=1 half must form 1 ligature glyph: {dlig_glyphs:?}"
+    );
+
+    // Inter "->->": calt=0 (2 glyphs) then calt=1 (1 arrow ligature) inside one paragraph.
+    let inter_calt = TextData {
+        content: "->->".to_owned(),
+        default_style: style_with_features("Inter", &[("calt", 0)]),
+        runs: vec![
+            TextRun {
+                start: 0,
+                end: 2,
+                style: style_with_features("Inter", &[("calt", 0)]),
+            },
+            TextRun {
+                start: 2,
+                end: 4,
+                style: style_with_features("Inter", &[("calt", 1)]),
+            },
+        ],
+        ..TextData::default()
+    };
+    let calt_shaped = shaper.shape_text(&inter_calt, None, None).unwrap();
+    let calt_glyphs: Vec<_> = calt_shaped.runs.iter().flat_map(|r| &r.glyphs).collect();
+    let calt_first = calt_glyphs.iter().filter(|g| g.cluster < 2).count();
+    let calt_second = calt_glyphs.iter().filter(|g| g.cluster >= 2).count();
+    assert_eq!(
+        calt_first, 2,
+        "calt=0 half must stay 2 glyphs: {calt_glyphs:?}"
+    );
+    assert_eq!(
+        calt_second, 1,
+        "calt=1 half must form 1 arrow ligature: {calt_glyphs:?}"
+    );
+
+    // Ligatures must never cross a feature-change boundary even when both sides enable the feature.
+    let cross_boundary_arrow = TextData {
+        content: "->".to_owned(),
+        default_style: style_with_features("Inter", &[("calt", 1)]),
+        runs: vec![
+            TextRun {
+                start: 0,
+                end: 1,
+                style: style_with_features("Inter", &[("calt", 1)]),
+            },
+            TextRun {
+                start: 1,
+                end: 2,
+                style: style_with_features("Inter", &[("calt", 1), ("zero", 1)]),
+            },
+        ],
+        ..TextData::default()
+    };
+    let cross_arrow_shaped = shaper
+        .shape_text(&cross_boundary_arrow, None, None)
+        .unwrap();
+    let cross_arrow_glyphs: Vec<_> = cross_arrow_shaped
+        .runs
+        .iter()
+        .flat_map(|r| &r.glyphs)
+        .collect();
+    assert_eq!(
+        cross_arrow_glyphs.len(),
+        2,
+        "arrow ligature must not cross feature boundary: {cross_arrow_glyphs:?}"
+    );
+    assert_eq!(cross_arrow_glyphs[0].cluster, 0);
+    assert_eq!(cross_arrow_glyphs[1].cluster, 1);
+
+    let cross_boundary_dlig = TextData {
+        content: "!?".to_owned(),
+        default_style: style_with_features("Inter", &[("dlig", 1)]),
+        runs: vec![
+            TextRun {
+                start: 0,
+                end: 1,
+                style: style_with_features("Inter", &[("dlig", 1)]),
+            },
+            TextRun {
+                start: 1,
+                end: 2,
+                style: style_with_features("Inter", &[("dlig", 1), ("zero", 1)]),
+            },
+        ],
+        ..TextData::default()
+    };
+    let cross_dlig_shaped = shaper.shape_text(&cross_boundary_dlig, None, None).unwrap();
+    let cross_dlig_glyphs: Vec<_> = cross_dlig_shaped
+        .runs
+        .iter()
+        .flat_map(|r| &r.glyphs)
+        .collect();
+    assert_eq!(
+        cross_dlig_glyphs.len(),
+        2,
+        "dlig ligature must not cross feature boundary: {cross_dlig_glyphs:?}"
+    );
+    assert_eq!(cross_dlig_glyphs[0].cluster, 0);
+    assert_eq!(cross_dlig_glyphs[1].cluster, 1);
+}
+
+#[test]
+fn f65_shaped_text_retains_budget_reservation_until_dropped() {
+    let shaper = CosmicTextShaper::new();
+    let budget = RequestMemoryBudget::new(4 * 1024 * 1024);
+    assert_eq!(budget.current_bytes(), 0);
+
+    let text = text_with_font("Budget reservation lifetime check", "Inter", 400, 16.0);
+    let shaped = shaper
+        .shape_text_with_budget(&text, Some(200.0), None, &budget)
+        .unwrap();
+
+    let reserved = shaped.budget_guard.reserved_bytes();
+    assert!(reserved > 0, "expected non-zero budget_guard reservation");
+    assert_eq!(
+        budget.current_bytes(),
+        reserved,
+        "budget current_bytes must remain elevated while ShapedText is live"
+    );
+    assert!(budget.peak_bytes() >= reserved);
+
+    drop(shaped);
+    assert_eq!(
+        budget.current_bytes(),
+        0,
+        "budget current_bytes must drop back to 0 when ShapedText is dropped"
+    );
+
+    let mut zero_lines = text;
+    zero_lines.max_lines = Some(0);
+    let empty_shaped = shaper
+        .shape_text_with_budget(&zero_lines, Some(200.0), None, &budget)
+        .unwrap();
+    assert!(empty_shaped.truncated);
+    assert_eq!(empty_shaped.budget_guard.reserved_bytes(), 0);
+    assert_eq!(budget.current_bytes(), 0);
+    drop(empty_shaped);
+    assert_eq!(budget.current_bytes(), 0);
+}
+
+#[test]
+fn f71_ellipsis_preserves_clusters_and_handles_rtl_and_narrow_box() {
+    let shaper = CosmicTextShaper::new();
+
+    // Multi-glyph combining-mark cluster ("x\u{0301}" stays decomposed under NFC).
+    let cluster_sample = "ax\u{0301}bcdefgh";
+    let mut cluster_text = text_with_font(cluster_sample, "Inter", 400, 16.0);
+    let full_cluster = shaper.shape_text(&cluster_text, None, None).unwrap();
+    let cluster1_count = full_cluster
+        .runs
+        .iter()
+        .flat_map(|r| &r.glyphs)
+        .filter(|g| g.cluster == 1)
+        .count();
+    assert!(
+        cluster1_count >= 2,
+        "expected multi-glyph cluster at byte 1 for x+U+0301, got {cluster1_count}"
+    );
+
+    cluster_text.auto_resize = TextAutoResize::Height;
+    cluster_text.max_lines = Some(1);
+    let mut saw_whole_cluster_kept = false;
+    let mut saw_whole_cluster_removed = false;
+    let max_sweep = full_cluster.metrics.width.ceil() as usize;
+    for w in 12..max_sweep {
+        let max_w = w as f32;
+        let shaped = shaper.shape_text(&cluster_text, Some(max_w), None).unwrap();
+        if !shaped.truncated {
+            continue;
+        }
+        let non_ell_cluster1 = shaped
+            .runs
+            .iter()
+            .filter(|r| r.text != "…")
+            .flat_map(|r| &r.glyphs)
+            .filter(|g| g.cluster == 1)
+            .count();
+        assert!(
+            non_ell_cluster1 == 0 || non_ell_cluster1 == cluster1_count,
+            "multi-glyph cluster split at max_w={max_w}: kept {non_ell_cluster1} of {cluster1_count}"
+        );
+        if non_ell_cluster1 == cluster1_count {
+            saw_whole_cluster_kept = true;
+        } else {
+            saw_whole_cluster_removed = true;
+        }
+        for g in shaped.runs.iter().flat_map(|r| &r.glyphs) {
+            assert!(
+                g.x + g.x_advance <= max_w + 0.5,
+                "truncated glyph exceeded max_w={max_w}: {g:?}"
+            );
+        }
+    }
+    assert!(
+        saw_whole_cluster_kept && saw_whole_cluster_removed,
+        "sweep must exercise both keeping and dropping the multi-glyph cluster"
+    );
+
+    // RTL truncation places "…" on the visual left and trims logical trailing clusters.
+    let rtl_content = "مرحبا بالعالم الطويل";
+    let mut rtl_text = text_with_font(rtl_content, "Inter", 400, 16.0);
+    rtl_text.auto_resize = TextAutoResize::Height;
+    rtl_text.max_lines = Some(1);
+    let rtl_full_w = shaper.measure_text(&rtl_text, None, None).unwrap().width;
+    let ell_w = shaper
+        .measure_text(&text_with_font("…", "Inter", 400, 16.0), None, None)
+        .unwrap()
+        .width;
+    assert!(ell_w > 2.0);
+    let rtl_widths = [
+        (rtl_full_w * 0.45).max(40.0),
+        (rtl_full_w * 0.25).max(ell_w + 25.0),
+    ];
+
+    for rtl_max_w in rtl_widths {
+        for align in [TextAlign::Left, TextAlign::Right] {
+            rtl_text.align = align;
+            let rtl_shaped = shaper.shape_text(&rtl_text, Some(rtl_max_w), None).unwrap();
+            assert!(rtl_shaped.truncated);
+            assert_eq!(rtl_shaped.metrics.line_count, 1);
+
+            let ell_run = rtl_shaped
+                .runs
+                .iter()
+                .find(|r| r.text == "…")
+                .expect("expected ellipsis run on truncated RTL line");
+            assert!(!ell_run.glyphs.is_empty());
+            let content_glyphs: Vec<_> = rtl_shaped
+                .runs
+                .iter()
+                .filter(|r| r.text != "…")
+                .flat_map(|r| &r.glyphs)
+                .collect();
+            assert!(
+                !content_glyphs.is_empty(),
+                "expected preserved logical prefix glyphs on RTL line"
+            );
+
+            let ell_min_x = ell_run
+                .glyphs
+                .iter()
+                .map(|g| g.x)
+                .fold(f32::INFINITY, f32::min);
+            let ell_max_x = ell_run
+                .glyphs
+                .iter()
+                .map(|g| g.x + g.x_advance)
+                .fold(f32::NEG_INFINITY, f32::max);
+            let content_min_x = content_glyphs
+                .iter()
+                .map(|g| g.x)
+                .fold(f32::INFINITY, f32::min);
+            assert!(
+                ell_min_x <= content_min_x + 0.01 && ell_max_x <= content_min_x + 0.01,
+                "expected RTL ellipsis on visual left ({ell_min_x}..{ell_max_x}) <= content_min_x ({content_min_x}) for align={align:?}"
+            );
+            assert!(
+                content_glyphs.iter().any(|g| g.cluster == 0),
+                "expected RTL logical prefix (cluster 0) preserved"
+            );
+            let max_kept_cluster = content_glyphs
+                .iter()
+                .map(|g| g.cluster as usize)
+                .max()
+                .unwrap();
+            assert!(
+                max_kept_cluster < rtl_content.len() - "ل".len(),
+                "expected RTL logical trailing clusters trimmed, got max_kept_cluster={max_kept_cluster}"
+            );
+            for g in rtl_shaped.runs.iter().flat_map(|r| &r.glyphs) {
+                assert!(g.x >= -0.01, "negative glyph x on RTL line: {g:?}");
+                assert!(
+                    g.x + g.x_advance <= rtl_max_w + 0.5,
+                    "RTL glyph exceeded rtl_max_w={rtl_max_w}: {g:?}"
+                );
+            }
+        }
+    }
+
+    // Narrow box smaller than "…": explicit deterministic empty-line policy.
+    for tiny_w in [0.0_f32, (ell_w * 0.5).max(1.0)] {
+        let mut narrow = text_with_font("Hello world", "Inter", 400, 16.0);
+        narrow.auto_resize = TextAutoResize::Height;
+        narrow.max_lines = Some(1);
+        let shaped = shaper.shape_text(&narrow, Some(tiny_w), None).unwrap();
+        assert!(shaped.truncated);
+        assert!(
+            shaped.runs.is_empty(),
+            "expected empty runs when max_width ({tiny_w}) < ellipsis width ({ell_w})"
+        );
+        assert!(shaped.metrics.width >= 0.0 && shaped.metrics.width <= tiny_w);
+    }
 }

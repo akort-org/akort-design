@@ -3,9 +3,9 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
 use cosmic_text::{
-    Align, Attrs, AttrsList, BufferLine, Ellipsize, Family, FeatureTag, FontFeatures, FontSystem,
-    Hinting, LayoutGlyph, LayoutRun, LineEnding, Metrics, Shaping, Style, UnderlineStyle, Weight,
-    Wrap, fontdb,
+    Align, Attrs, AttrsList, Family, FeatureTag, FontFeatures, FontSystem, Hinting, LayoutGlyph,
+    LayoutLine, Metrics, ShapeLine, ShapeWord, Shaping, Style, UnderlineStyle, Weight, Wrap,
+    fontdb,
 };
 
 use crate::error::{DesignError, DesignResult};
@@ -15,7 +15,7 @@ use crate::ir::{
     ShapedText, TextAlign, TextAlignVertical, TextAutoResize, TextCase, TextData, TextDecoration,
     TextMetrics, TextStyle,
 };
-use crate::limits::{MemoryReservation, RequestMemoryBudget};
+use crate::limits::{MemoryReservation, RequestMemoryBudget, ReservationHandle};
 use crate::traits::TextShaper;
 
 #[derive(Debug, Clone)]
@@ -491,6 +491,10 @@ impl<'a> BudgetTracker<'a> {
             .ok_or_else(|| self.overflow_err())?;
         self.reservation.resize(next)
     }
+
+    fn into_reservation(self) -> MemoryReservation {
+        self.reservation
+    }
 }
 
 type DisjointStyleSpan = (usize, usize, usize);
@@ -552,6 +556,7 @@ fn reserve_vec_push<T>(vec: &mut Vec<T>, tracker: &mut BudgetTracker<'_>) -> Des
 
 struct KeptVisualLine<'a> {
     para_idx: usize,
+    is_rtl: bool,
     line_y: f32,
     line_top: f32,
     line_height: f32,
@@ -570,29 +575,72 @@ struct ParagraphLayoutCtx<'a, 'b> {
     para_text_idx: usize,
 }
 
-fn build_kept_visual_line<'a>(
-    state: &ShaperState,
-    para: &ParagraphLayoutCtx<'a, '_>,
-    layout_run: &LayoutRun<'_>,
+#[derive(Clone, Copy)]
+struct ParagraphLayoutOpts {
+    font_size: f32,
+    width_opt: Option<f32>,
+    wrap: Wrap,
+    align: Align,
+}
+
+#[derive(Clone, Copy)]
+struct LineVerticalMetrics {
+    line_top: f32,
+    line_y: f32,
+    line_height: f32,
+}
+
+struct VisualLinePlacement<'b> {
+    layout_line: &'b LayoutLine,
+    vmetrics: LineVerticalMetrics,
+    is_rtl: bool,
     y_base: f32,
     indent: f32,
     src_offset: usize,
+}
+
+fn layout_line_vertical_metrics(
+    layout_line: &LayoutLine,
+    local_line_top: &mut f32,
+    default_line_height: f32,
+) -> Option<LineVerticalMetrics> {
+    let line_height = layout_line.line_height_opt.unwrap_or(default_line_height);
+    let line_top = *local_line_top;
+    let glyph_height = layout_line.max_ascent + layout_line.max_descent;
+    let centering_offset = (line_height - glyph_height) * 0.5;
+    let line_y = line_top + centering_offset + layout_line.max_ascent;
+    *local_line_top += line_height;
+    if line_y + layout_line.max_descent < 0.0 {
+        return None;
+    }
+    Some(LineVerticalMetrics {
+        line_top,
+        line_y,
+        line_height,
+    })
+}
+
+fn build_kept_visual_line<'a>(
+    state: &ShaperState,
+    para: &ParagraphLayoutCtx<'a, '_>,
+    placement: VisualLinePlacement<'_>,
     kept_tracker: &mut BudgetTracker<'_>,
 ) -> DesignResult<KeptVisualLine<'a>> {
+    let layout_line = placement.layout_line;
     let glyphs_bytes = kept_tracker.checked_mul(
-        layout_run.glyphs.len(),
+        layout_line.glyphs.len(),
         std::mem::size_of::<LineGlyphItem>(),
     )?;
     kept_tracker.reserve_additional(glyphs_bytes)?;
 
-    let line_top = y_base + layout_run.line_top;
-    let line_height = layout_run.line_height;
-    let line_y = y_base + layout_run.line_y;
-    let mut glyphs = Vec::with_capacity(layout_run.glyphs.len());
+    let line_top = placement.y_base + placement.vmetrics.line_top;
+    let line_height = placement.vmetrics.line_height;
+    let line_y = placement.y_base + placement.vmetrics.line_y;
+    let mut glyphs = Vec::with_capacity(layout_line.glyphs.len());
     let mut last_cluster = para.fallback_cluster;
     let mut last_style_idx = 0usize;
 
-    for g in layout_run.glyphs {
+    for g in &layout_line.glyphs {
         let style_idx = g.metadata;
         let span_style = para
             .styles
@@ -603,13 +651,13 @@ fn build_kept_visual_line<'a>(
             .faces_by_db_id
             .get(&g.font_id)
             .is_some_and(|e| e.italic);
-        let src_start = g.start + src_offset;
-        let src_end = g.end + src_offset;
+        let src_start = g.start + placement.src_offset;
+        let src_end = g.end + placement.src_offset;
         let cluster = map_cluster(para.byte_map, src_start, para.fallback_cluster);
         last_cluster = cluster;
         last_style_idx = style_idx;
 
-        let gx = g.x + indent + g.font_size * g.x_offset;
+        let gx = g.x + placement.indent + g.font_size * g.x_offset;
         let gy = line_y - g.font_size * g.y_offset;
         glyphs.push(LineGlyphItem {
             font_id: g.font_id,
@@ -633,15 +681,16 @@ fn build_kept_visual_line<'a>(
         .get(last_style_idx)
         .copied()
         .unwrap_or(&para.text.default_style);
-    let line_w = (layout_run.line_w + indent.max(0.0)).max(0.0);
+    let line_w = (layout_line.w + placement.indent.max(0.0)).max(0.0);
 
     Ok(KeptVisualLine {
         para_idx: para.para_text_idx,
+        is_rtl: placement.is_rtl,
         line_y,
         line_top,
         line_height,
         line_w,
-        first_line_indent: indent,
+        first_line_indent: placement.indent,
         glyphs,
         last_cluster,
         last_style,
@@ -691,7 +740,7 @@ fn shape_with_state(
             },
             runs: Vec::new(),
             truncated: !text.content.is_empty(),
-            budget_guard: crate::limits::ReservationHandle::default(),
+            budget_guard: ReservationHandle::default(),
         });
     }
 
@@ -779,6 +828,13 @@ fn shape_with_state(
                 fallback_cluster,
                 para_text_idx,
             };
+            let para_feature_boundaries = collect_feature_boundaries(
+                &spans,
+                0,
+                para_texts[para_text_idx].len(),
+                &all_styles,
+                &text.default_style,
+            );
 
             if paragraph_indent != 0.0
                 && let Some(max_w) = width_opt
@@ -790,34 +846,37 @@ fn shape_with_state(
                     let first_scratch_bytes =
                         layout_scratch_estimate(budget, para_texts[para_text_idx].len())?;
                     let _first_layout_scratch = budget.try_reserve(first_scratch_bytes)?;
-                    let mut buffer_line = BufferLine::new(
-                        para_texts[para_text_idx].as_str(),
-                        LineEnding::None,
-                        attrs_list,
-                        Shaping::Advanced,
-                    );
-                    buffer_line.set_align(Some(align));
-                    let _ = buffer_line.layout(
+                    let (first_rtl, first_layout_lines) = shape_and_layout_paragraph(
                         &mut state.font_system,
-                        default_font_size,
-                        Some(first_line_w),
-                        wrap,
-                        Ellipsize::None,
-                        None,
-                        8,
-                        Hinting::Disabled,
+                        para_texts[para_text_idx].as_str(),
+                        &attrs_list,
+                        &para_feature_boundaries,
+                        ParagraphLayoutOpts {
+                            font_size: default_font_size,
+                            width_opt: Some(first_line_w),
+                            wrap,
+                            align,
+                        },
                     );
 
-                    let mut runs_iter = buffer_line.layout_runs(None, default_line_height);
-                    if let Some(first_run) = runs_iter.next() {
+                    let mut local_line_top = 0.0_f32;
+                    let mut runs_iter = first_layout_lines.iter().filter_map(|layout_line| {
+                        layout_line_vertical_metrics(
+                            layout_line,
+                            &mut local_line_top,
+                            default_line_height,
+                        )
+                        .map(|vmetrics| (layout_line, vmetrics))
+                    });
+                    if let Some((first_line, first_vmetrics)) = runs_iter.next() {
                         if let Some(limit) = max_lines
                             && kept_lines.len() >= limit
                         {
                             truncated = true;
                             break 'outer;
                         }
-                        let line_top = y_cursor + first_run.line_top;
-                        let line_height = first_run.line_height;
+                        let line_top = y_cursor + first_vmetrics.line_top;
+                        let line_height = first_vmetrics.line_height;
                         if height_truncates
                             && let Some(max_h) = height_opt
                             && !kept_lines.is_empty()
@@ -831,10 +890,14 @@ fn shape_with_state(
                         let kept0 = build_kept_visual_line(
                             state,
                             &para_ctx,
-                            &first_run,
-                            y_cursor,
-                            paragraph_indent,
-                            0,
+                            VisualLinePlacement {
+                                layout_line: first_line,
+                                vmetrics: first_vmetrics,
+                                is_rtl: first_rtl,
+                                y_base: y_cursor,
+                                indent: paragraph_indent,
+                                src_offset: 0,
+                            },
                             &mut kept_tracker,
                         )?;
                         let tail_y_cursor = kept0.line_top + kept0.line_height;
@@ -842,9 +905,9 @@ fn shape_with_state(
                         last_kept_para_idx = Some(para_idx);
 
                         let para_str = para_texts[para_text_idx].as_str();
-                        let end_byte = first_run.glyphs.iter().map(|g| g.end).max().unwrap_or(0);
+                        let end_byte = first_line.glyphs.iter().map(|g| g.end).max().unwrap_or(0);
                         let end_byte = floor_char_boundary(para_str, end_byte);
-                        let next_run_opt = runs_iter.next();
+                        let next_run_opt = runs_iter.next().map(|(line, _)| line);
 
                         let tail_start_opt = if next_run_opt.is_some() || end_byte < para_str.len()
                         {
@@ -906,29 +969,43 @@ fn shape_with_state(
                         }
                     }
 
-                    let mut tail_line =
-                        BufferLine::new(tail_str, LineEnding::None, tail_attrs, Shaping::Advanced);
-                    tail_line.set_align(Some(align));
-                    let _ = tail_line.layout(
+                    let tail_feature_boundaries = collect_feature_boundaries(
+                        &spans,
+                        tail_start,
+                        tail_str.len(),
+                        &all_styles,
+                        &text.default_style,
+                    );
+                    let (tail_rtl, tail_layout_lines) = shape_and_layout_paragraph(
                         &mut state.font_system,
-                        default_font_size,
-                        Some(max_w),
-                        wrap,
-                        Ellipsize::None,
-                        None,
-                        8,
-                        Hinting::Disabled,
+                        tail_str,
+                        &tail_attrs,
+                        &tail_feature_boundaries,
+                        ParagraphLayoutOpts {
+                            font_size: default_font_size,
+                            width_opt: Some(max_w),
+                            wrap,
+                            align,
+                        },
                     );
 
-                    for tail_run in tail_line.layout_runs(None, default_line_height) {
+                    let mut local_line_top = 0.0_f32;
+                    for tail_line in &tail_layout_lines {
+                        let Some(tail_vmetrics) = layout_line_vertical_metrics(
+                            tail_line,
+                            &mut local_line_top,
+                            default_line_height,
+                        ) else {
+                            continue;
+                        };
                         if let Some(limit) = max_lines
                             && kept_lines.len() >= limit
                         {
                             truncated = true;
                             break 'outer;
                         }
-                        let t_line_top = tail_y_cursor + tail_run.line_top;
-                        let t_line_height = tail_run.line_height;
+                        let t_line_top = tail_y_cursor + tail_vmetrics.line_top;
+                        let t_line_height = tail_vmetrics.line_height;
                         if height_truncates
                             && let Some(max_h) = height_opt
                             && !kept_lines.is_empty()
@@ -942,10 +1019,14 @@ fn shape_with_state(
                         let kept_tail = build_kept_visual_line(
                             state,
                             &para_ctx,
-                            &tail_run,
-                            tail_y_cursor,
-                            0.0,
-                            tail_start,
+                            VisualLinePlacement {
+                                layout_line: tail_line,
+                                vmetrics: tail_vmetrics,
+                                is_rtl: tail_rtl,
+                                y_base: tail_y_cursor,
+                                indent: 0.0,
+                                src_offset: tail_start,
+                            },
                             &mut kept_tracker,
                         )?;
                         kept_lines.push(kept_tail);
@@ -956,28 +1037,29 @@ fn shape_with_state(
                 let layout_scratch_bytes =
                     layout_scratch_estimate(budget, para_texts[para_text_idx].len())?;
                 let _layout_scratch = budget.try_reserve(layout_scratch_bytes)?;
-                let mut buffer_line = BufferLine::new(
-                    para_texts[para_text_idx].as_str(),
-                    LineEnding::None,
-                    attrs_list,
-                    Shaping::Advanced,
-                );
-                buffer_line.set_align(Some(align));
-                let _ = buffer_line.layout(
+                let (para_rtl, layout_lines) = shape_and_layout_paragraph(
                     &mut state.font_system,
-                    default_font_size,
-                    width_opt,
-                    wrap,
-                    Ellipsize::None,
-                    None,
-                    8,
-                    Hinting::Disabled,
+                    para_texts[para_text_idx].as_str(),
+                    &attrs_list,
+                    &para_feature_boundaries,
+                    ParagraphLayoutOpts {
+                        font_size: default_font_size,
+                        width_opt,
+                        wrap,
+                        align,
+                    },
                 );
 
-                for (local_line_idx, layout_run) in buffer_line
-                    .layout_runs(None, default_line_height)
-                    .enumerate()
-                {
+                let mut local_line_top = 0.0_f32;
+                let mut local_line_idx = 0usize;
+                for layout_line in &layout_lines {
+                    let Some(vmetrics) = layout_line_vertical_metrics(
+                        layout_line,
+                        &mut local_line_top,
+                        default_line_height,
+                    ) else {
+                        continue;
+                    };
                     if let Some(limit) = max_lines
                         && kept_lines.len() >= limit
                     {
@@ -985,8 +1067,8 @@ fn shape_with_state(
                         break 'outer;
                     }
 
-                    let line_top = y_cursor + layout_run.line_top;
-                    let line_height = layout_run.line_height;
+                    let line_top = y_cursor + vmetrics.line_top;
+                    let line_height = vmetrics.line_height;
                     if height_truncates
                         && let Some(max_h) = height_opt
                         && !kept_lines.is_empty()
@@ -1001,14 +1083,19 @@ fn shape_with_state(
                     } else {
                         0.0
                     };
+                    local_line_idx += 1;
                     reserve_vec_push(&mut kept_lines, &mut kept_tracker)?;
                     let kept = build_kept_visual_line(
                         state,
                         &para_ctx,
-                        &layout_run,
-                        y_cursor,
-                        indent,
-                        0,
+                        VisualLinePlacement {
+                            layout_line,
+                            vmetrics,
+                            is_rtl: para_rtl,
+                            y_base: y_cursor,
+                            indent,
+                            src_offset: 0,
+                        },
                         &mut kept_tracker,
                     )?;
                     kept_lines.push(kept);
@@ -1083,10 +1170,94 @@ fn shape_with_state(
         },
         runs,
         truncated,
-        budget_guard: crate::limits::ReservationHandle::default(),
+        budget_guard: ReservationHandle::default(),
     };
+    shaped.budget_guard.push(output_tracker.into_reservation());
     shaped.normalize();
     Ok(shaped)
+}
+
+struct LogicalCluster {
+    glyph_indices: Vec<usize>,
+    min_src_start: usize,
+    max_src_end: usize,
+    cluster: usize,
+}
+
+fn detect_line_is_rtl(line: &KeptVisualLine<'_>) -> bool {
+    if line.is_rtl {
+        return true;
+    }
+    let mut leftmost: Option<(f32, usize)> = None;
+    let mut rightmost: Option<(f32, usize)> = None;
+    for g in &line.glyphs {
+        if g.is_ellipsis {
+            continue;
+        }
+        let lx = g.x;
+        let rx = g.x + g.x_advance;
+        if leftmost.is_none_or(|(best_x, _)| lx < best_x) {
+            leftmost = Some((lx, g.src_start));
+        }
+        if rightmost.is_none_or(|(best_x, _)| rx > best_x) {
+            rightmost = Some((rx, g.src_start));
+        }
+    }
+    matches!((leftmost, rightmost), (Some((_, l_src)), Some((_, r_src))) if l_src > r_src)
+}
+
+fn group_logical_clusters(glyphs: &[LineGlyphItem]) -> Vec<LogicalCluster> {
+    if glyphs.is_empty() {
+        return Vec::new();
+    }
+    let mut order: Vec<usize> = (0..glyphs.len()).collect();
+    order.sort_by_key(|&idx| {
+        let g = &glyphs[idx];
+        (g.src_start, g.cluster, g.src_end, idx)
+    });
+
+    let mut clusters: Vec<LogicalCluster> = Vec::new();
+    for idx in order {
+        let g = &glyphs[idx];
+        let g_cluster = g.cluster as usize;
+        let joins_prev = clusters.last().is_some_and(|prev| {
+            g.src_start < prev.max_src_end
+                || (g.src_start == prev.min_src_start && g.src_end == prev.max_src_end)
+        });
+        if joins_prev && let Some(prev) = clusters.last_mut() {
+            prev.glyph_indices.push(idx);
+            prev.min_src_start = prev.min_src_start.min(g.src_start);
+            prev.max_src_end = prev.max_src_end.max(g.src_end);
+            prev.cluster = prev.cluster.min(g_cluster);
+        } else {
+            clusters.push(LogicalCluster {
+                glyph_indices: vec![idx],
+                min_src_start: g.src_start,
+                max_src_end: g.src_end,
+                cluster: g_cluster,
+            });
+        }
+    }
+    clusters
+}
+
+fn kept_glyphs_x_bounds(glyphs: &[LineGlyphItem], kept: &[bool]) -> (f32, f32, bool) {
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut any = false;
+    for (g, &is_kept) in glyphs.iter().zip(kept.iter()) {
+        if !is_kept {
+            continue;
+        }
+        any = true;
+        min_x = min_x.min(g.x);
+        max_x = max_x.max(g.x + g.x_advance);
+    }
+    if any && min_x.is_finite() && max_x.is_finite() {
+        (min_x, max_x, true)
+    } else {
+        (0.0, 0.0, false)
+    }
 }
 
 fn append_ellipsis(
@@ -1103,61 +1274,104 @@ fn append_ellipsis(
     let fs = sanitize_font_size(line.last_style.font_size);
     let lh = effective_line_height(line.last_style, fs);
     let attrs = build_attrs(line.last_style, 0, fs, lh);
-    let mut ell_line = BufferLine::new(
-        "…",
-        LineEnding::None,
-        AttrsList::new(&attrs),
-        Shaping::Advanced,
-    );
-    let _ = ell_line.layout(
+    let ell_attrs = AttrsList::new(&attrs);
+    let ell_shape = ShapeLine::new(
         &mut state.font_system,
-        fs,
-        None,
-        Wrap::None,
-        Ellipsize::None,
-        None,
+        "…",
+        &ell_attrs,
+        Shaping::Advanced,
         8,
-        Hinting::Disabled,
     );
+    let ell_lines = ell_shape.layout(fs, None, Wrap::None, None, None, Hinting::Disabled);
 
-    let Some(ell_run) = ell_line.layout_runs(None, lh).next() else {
+    let Some(ell_run) = ell_lines.first() else {
         return Ok(());
     };
-    let ell_glyphs: Vec<LayoutGlyph> = ell_run.glyphs.to_vec();
+    let ell_glyphs: &[LayoutGlyph] = &ell_run.glyphs;
     if ell_glyphs.is_empty() {
         return Ok(());
     }
-    let ell_w = ell_run.line_w.max(0.0);
-
+    let ell_w = ell_run.w.max(0.0);
+    let line_is_rtl = detect_line_is_rtl(line);
     let content_left = first_line_indent;
+
+    // Omit content and ellipsis when even "…" exceeds the available line width.
+    if let Some(max_w) = width_opt {
+        let avail_w = (max_w - content_left).max(0.0);
+        if avail_w <= 0.0 || ell_w > avail_w {
+            line.glyphs.clear();
+            line.line_w = 0.0;
+            return Ok(());
+        }
+    }
+
     let mut trunc_cluster = floor_char_boundary(full_content, line.last_cluster);
     if let Some(max_w) = width_opt {
         let avail_w = (max_w - content_left).max(0.0);
-        let (orig_min_x, _) = glyphs_x_bounds(&line.glyphs);
-        while let Some(last) = line.glyphs.last() {
-            let used_w = (last.x + last.x_advance - orig_min_x).max(0.0);
+        let mut clusters = group_logical_clusters(&line.glyphs);
+        let mut kept = vec![true; line.glyphs.len()];
+
+        loop {
+            let (min_x, max_x, any_kept) = kept_glyphs_x_bounds(&line.glyphs, &kept);
+            if !any_kept {
+                break;
+            }
+            let used_w = (max_x - min_x).max(0.0);
             if used_w + ell_w <= avail_w {
                 break;
             }
-            trunc_cluster = floor_char_boundary(full_content, last.cluster as usize);
-            line.glyphs.pop();
+            let Some(popped) = clusters.pop() else {
+                break;
+            };
+            trunc_cluster = floor_char_boundary(full_content, popped.cluster);
+
+            let mut rem_min = f32::INFINITY;
+            let mut rem_max = f32::NEG_INFINITY;
+            let mut rem_adv = 0.0_f32;
+            for &gi in &popped.glyph_indices {
+                kept[gi] = false;
+                let g = &line.glyphs[gi];
+                rem_min = rem_min.min(g.x);
+                rem_max = rem_max.max(g.x + g.x_advance);
+                rem_adv += g.x_advance;
+            }
+            if rem_min.is_finite()
+                && rem_max.is_finite()
+                && rem_adv > 0.0
+                && rem_min > min_x
+                && rem_max < max_x
+            {
+                for (gi, g) in line.glyphs.iter_mut().enumerate() {
+                    if kept[gi] && g.x >= rem_max - 1e-4 {
+                        g.x -= rem_adv;
+                    }
+                }
+            }
         }
+
+        let mut keep_iter = kept.into_iter();
+        line.glyphs.retain(|_| keep_iter.next().unwrap_or(false));
     }
 
     let ell_bytes =
         kept_tracker.checked_mul(ell_glyphs.len(), std::mem::size_of::<LineGlyphItem>())?;
     kept_tracker.reserve_additional(ell_bytes)?;
 
-    let insert_x = line.glyphs.last().map_or_else(
-        || {
-            if matches!(align, TextAlign::Left | TextAlign::Justified) {
-                content_left
-            } else {
-                0.0
-            }
-        },
-        |last| last.x + last.x_advance,
-    );
+    let insert_x = if line.glyphs.is_empty() {
+        if matches!(align, TextAlign::Left | TextAlign::Justified) {
+            content_left
+        } else {
+            0.0
+        }
+    } else {
+        let (rem_min_x, rem_max_x) = glyphs_x_bounds(&line.glyphs);
+        if line_is_rtl {
+            rem_min_x - ell_w
+        } else {
+            rem_max_x
+        }
+    };
+
     for g in ell_glyphs {
         let entry_italic = state
             .faces_by_db_id
@@ -1182,14 +1396,18 @@ fn append_ellipsis(
 
     let (cur_min_x, cur_max_x) = glyphs_x_bounds(&line.glyphs);
     let new_w = (cur_max_x - cur_min_x).max(0.0);
-    if let Some(max_w) = width_opt
-        && !line.glyphs.is_empty()
-    {
-        let avail_w = (max_w - content_left).max(0.0);
-        let desired_min_x = match align {
-            TextAlign::Center => Some(content_left + ((avail_w - new_w) * 0.5).max(0.0)),
-            TextAlign::Right => Some(content_left + (avail_w - new_w).max(0.0)),
-            TextAlign::Left | TextAlign::Justified => None,
+    if !line.glyphs.is_empty() {
+        let desired_min_x = if let Some(max_w) = width_opt {
+            let avail_w = (max_w - content_left).max(0.0);
+            match align {
+                TextAlign::Center => Some(content_left + ((avail_w - new_w) * 0.5).max(0.0)),
+                TextAlign::Right => Some(content_left + (avail_w - new_w).max(0.0)),
+                TextAlign::Left | TextAlign::Justified => line_is_rtl.then_some(content_left),
+            }
+        } else if line_is_rtl && cur_min_x < content_left {
+            Some(content_left)
+        } else {
+            None
         };
         if let Some(target_min_x) = desired_min_x {
             let dx = target_min_x - cur_min_x;
@@ -1653,28 +1871,309 @@ fn build_attrs<'a>(
     attrs
 }
 
-fn build_font_features(map: &BTreeMap<String, u32>, text_case: TextCase) -> FontFeatures {
-    let mut features = FontFeatures::new();
+fn normalize_font_features(
+    map: &BTreeMap<String, u32>,
+    text_case: TextCase,
+) -> Vec<([u8; 4], u32)> {
+    let mut normalized = BTreeMap::new();
     match text_case {
         TextCase::SmallCaps => {
-            features.enable(FeatureTag::SMALL_CAPS);
+            normalized.insert(*b"smcp", 1);
         }
         TextCase::SmallCapsForced => {
-            features.enable(FeatureTag::SMALL_CAPS);
-            features.enable(FeatureTag::ALL_SMALL_CAPS);
+            normalized.insert(*b"smcp", 1);
+            normalized.insert(*b"c2sc", 1);
         }
         TextCase::Original | TextCase::Upper | TextCase::Lower | TextCase::Title => {}
     }
     for (tag, &value) in map {
         let bytes = tag.as_bytes();
         if bytes.len() == 4 {
-            features.set(
-                FeatureTag::new(&[bytes[0], bytes[1], bytes[2], bytes[3]]),
-                value,
-            );
+            normalized.insert([bytes[0], bytes[1], bytes[2], bytes[3]], value);
         }
     }
+    normalized.into_iter().collect()
+}
+
+fn build_font_features(map: &BTreeMap<String, u32>, text_case: TextCase) -> FontFeatures {
+    let mut features = FontFeatures::new();
+    for (tag, value) in normalize_font_features(map, text_case) {
+        features.set(FeatureTag::new(&tag), value);
+    }
     features
+}
+
+fn style_has_explicit_features(style: &TextStyle) -> bool {
+    !style.opentype_features.is_empty()
+        || matches!(
+            style.text_case,
+            TextCase::SmallCaps | TextCase::SmallCapsForced
+        )
+}
+
+fn style_features_equal(a: &TextStyle, b: &TextStyle) -> bool {
+    if !style_has_explicit_features(a) && !style_has_explicit_features(b) {
+        return true;
+    }
+    normalize_font_features(&a.opentype_features, a.text_case)
+        == normalize_font_features(&b.opentype_features, b.text_case)
+}
+
+fn collect_feature_boundaries(
+    spans: &[(Range<usize>, usize)],
+    slice_offset: usize,
+    slice_len: usize,
+    all_styles: &[&TextStyle],
+    default_style: &TextStyle,
+) -> Vec<usize> {
+    if slice_len <= 1 || all_styles.len() <= 1 {
+        return Vec::new();
+    }
+    let mut boundaries = Vec::new();
+    let mut prev_end = 0usize;
+    let mut prev_style: Option<&TextStyle> = None;
+
+    for (range, style_idx) in spans {
+        let s = range.start.saturating_sub(slice_offset).min(slice_len);
+        let e = range.end.saturating_sub(slice_offset).min(slice_len);
+        if s >= e {
+            continue;
+        }
+        if prev_end < s {
+            if let Some(prev) = prev_style
+                && prev_end > 0
+                && !style_features_equal(prev, default_style)
+            {
+                boundaries.push(prev_end);
+            }
+            prev_style = Some(default_style);
+        }
+        let style = all_styles.get(*style_idx).copied().unwrap_or(default_style);
+        if let Some(prev) = prev_style
+            && s > 0
+            && !style_features_equal(prev, style)
+        {
+            boundaries.push(s);
+        }
+        prev_style = Some(style);
+        prev_end = e;
+    }
+    if prev_end < slice_len
+        && let Some(prev) = prev_style
+        && prev_end > 0
+        && !style_features_equal(prev, default_style)
+    {
+        boundaries.push(prev_end);
+    }
+    boundaries
+}
+
+fn word_byte_range(word: &ShapeWord) -> Option<Range<usize>> {
+    if word.blank || word.glyphs.is_empty() {
+        return None;
+    }
+    let mut start = usize::MAX;
+    let mut end = 0usize;
+    for g in &word.glyphs {
+        start = start.min(g.start);
+        end = end.max(g.end);
+    }
+    (start < end).then_some(start..end)
+}
+
+fn split_shape_line_on_feature_boundaries(
+    font_system: &mut FontSystem,
+    line_str: &str,
+    attrs_list: &AttrsList,
+    shape_line: &mut ShapeLine,
+    feature_boundaries: &[usize],
+) {
+    if feature_boundaries.is_empty() || line_str.is_empty() {
+        return;
+    }
+    let line_rtl = shape_line.rtl;
+    let first_features = attrs_list.get_span(0).font_features;
+
+    for span in &mut shape_line.spans {
+        let level = span.level;
+        let span_rtl = level.is_rtl();
+        let words_reversed = line_rtl != span_rtl;
+        if words_reversed {
+            span.words.reverse();
+        }
+
+        let mut merged_words = Vec::with_capacity(span.words.len());
+        let mut idx = 0usize;
+        while idx < span.words.len() {
+            let mut word = std::mem::replace(
+                &mut span.words[idx],
+                ShapeWord {
+                    blank: true,
+                    glyphs: Vec::new(),
+                },
+            );
+            if let Some(mut cur_range) = word_byte_range(&word) {
+                let mut merged = false;
+                while idx + 1 < span.words.len() {
+                    let Some(next_range) = word_byte_range(&span.words[idx + 1]) else {
+                        break;
+                    };
+                    if cur_range.end != next_range.start
+                        || feature_boundaries.binary_search(&next_range.start).is_ok()
+                    {
+                        break;
+                    }
+                    let join = next_range.start;
+                    let pre_char = line_str.get(..join).and_then(|s| s.chars().next_back());
+                    let post_char = line_str.get(join..).and_then(|s| s.chars().next());
+                    let Some((c1, c2)) = pre_char.zip(post_char) else {
+                        break;
+                    };
+                    if !c1.is_ascii_punctuation() || !c2.is_ascii_punctuation() {
+                        break;
+                    }
+                    let join_attrs = attrs_list.get_span(join);
+                    if join_attrs.font_features == first_features {
+                        break;
+                    }
+                    let probe_text = format!("{c1}{c2}");
+                    let probe_attrs = AttrsList::new(&join_attrs);
+                    let combined = ShapeWord::new(
+                        font_system,
+                        &probe_text,
+                        &probe_attrs,
+                        0..probe_text.len(),
+                        level,
+                        false,
+                        Shaping::Advanced,
+                    );
+                    let should_merge = if combined.glyphs.len() < 2 {
+                        true
+                    } else if combined.glyphs.len() == 2 {
+                        let g1 = ShapeWord::new(
+                            font_system,
+                            &probe_text,
+                            &probe_attrs,
+                            0..1,
+                            level,
+                            false,
+                            Shaping::Advanced,
+                        );
+                        let g2 = ShapeWord::new(
+                            font_system,
+                            &probe_text,
+                            &probe_attrs,
+                            1..2,
+                            level,
+                            false,
+                            Shaping::Advanced,
+                        );
+                        g1.glyphs.len() == 1
+                            && g2.glyphs.len() == 1
+                            && if span_rtl {
+                                combined.glyphs[0].glyph_id != g2.glyphs[0].glyph_id
+                                    || combined.glyphs[1].glyph_id != g1.glyphs[0].glyph_id
+                            } else {
+                                combined.glyphs[0].glyph_id != g1.glyphs[0].glyph_id
+                                    || combined.glyphs[1].glyph_id != g2.glyphs[0].glyph_id
+                            }
+                    } else {
+                        false
+                    };
+                    if !should_merge {
+                        break;
+                    }
+                    cur_range.end = next_range.end;
+                    merged = true;
+                    idx += 1;
+                }
+
+                let first_b = feature_boundaries.partition_point(|&b| b <= cur_range.start);
+                let end_b = feature_boundaries.partition_point(|&b| b < cur_range.end);
+                if merged || first_b < end_b {
+                    let mut segments = Vec::with_capacity(end_b.saturating_sub(first_b) + 1);
+                    let mut cursor = cur_range.start;
+                    for &b in &feature_boundaries[first_b..end_b] {
+                        if cursor < b {
+                            segments.push(cursor..b);
+                            cursor = b;
+                        }
+                    }
+                    if cursor < cur_range.end {
+                        segments.push(cursor..cur_range.end);
+                    }
+
+                    let mut rebuilt = Vec::new();
+                    if span_rtl {
+                        for seg in segments.into_iter().rev() {
+                            let shaped = ShapeWord::new(
+                                font_system,
+                                line_str,
+                                attrs_list,
+                                seg,
+                                level,
+                                false,
+                                Shaping::Advanced,
+                            );
+                            rebuilt.extend(shaped.glyphs);
+                        }
+                    } else {
+                        for seg in segments {
+                            let shaped = ShapeWord::new(
+                                font_system,
+                                line_str,
+                                attrs_list,
+                                seg,
+                                level,
+                                false,
+                                Shaping::Advanced,
+                            );
+                            rebuilt.extend(shaped.glyphs);
+                        }
+                    }
+                    if line_rtl {
+                        rebuilt.reverse();
+                    }
+                    word.glyphs = rebuilt;
+                }
+            }
+            merged_words.push(word);
+            idx += 1;
+        }
+        span.words = merged_words;
+
+        if words_reversed {
+            span.words.reverse();
+        }
+    }
+}
+
+fn shape_and_layout_paragraph(
+    font_system: &mut FontSystem,
+    line_str: &str,
+    attrs_list: &AttrsList,
+    feature_boundaries: &[usize],
+    opts: ParagraphLayoutOpts,
+) -> (bool, Vec<LayoutLine>) {
+    let mut shape_line = ShapeLine::new(font_system, line_str, attrs_list, Shaping::Advanced, 8);
+    // Split runs across OpenType feature changes since cosmic-text 0.19 ignores font_features in Attrs::compatible.
+    split_shape_line_on_feature_boundaries(
+        font_system,
+        line_str,
+        attrs_list,
+        &mut shape_line,
+        feature_boundaries,
+    );
+    let rtl = shape_line.rtl;
+    let layout_lines = shape_line.layout(
+        opts.font_size,
+        opts.width_opt,
+        opts.wrap,
+        Some(opts.align),
+        None,
+        Hinting::Disabled,
+    );
+    (rtl, layout_lines)
 }
 
 fn map_align(align: TextAlign) -> Align {

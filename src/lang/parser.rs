@@ -292,11 +292,9 @@ impl<'a> Parser<'a> {
         }
 
         self.expect_token(TokenKind::LBrace, "`{`")?;
-        self.enter_depth()?;
         while !self.is_eof() && self.peek().kind != TokenKind::RBrace {
             self.parse_top_level_item()?;
         }
-        self.leave_depth();
         self.expect_token(TokenKind::RBrace, "`}`")?;
         Ok(())
     }
@@ -362,7 +360,7 @@ impl<'a> Parser<'a> {
         let module_path = self.expect_string("module path after `use`")?;
         let alias = if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "as") {
             self.advance();
-            self.expect_ident("module alias after `as`")?
+            self.expect_ident_or_string("module alias after `as`")?
         } else {
             derive_alias_from_path(&module_path)
         };
@@ -1006,17 +1004,20 @@ impl<'a> Parser<'a> {
         order_idx: usize,
         slot_name: Option<String>,
     ) -> DesignResult<NodeId> {
-        let (mut node, start_tok) = self.parse_node_header(parent, order_idx, slot_name)?;
+        self.enter_depth()?;
+        let res = (|| {
+            let (mut node, start_tok) = self.parse_node_header(parent, order_idx, slot_name)?;
 
-        if self.peek().kind == TokenKind::LBrace {
-            self.advance();
-            self.enter_depth()?;
-            self.parse_node_body(&mut node)?;
-            self.leave_depth();
-            self.expect_token(TokenKind::RBrace, "`}`")?;
-        }
+            if self.peek().kind == TokenKind::LBrace {
+                self.advance();
+                self.parse_node_body(&mut node)?;
+                self.expect_token(TokenKind::RBrace, "`}`")?;
+            }
 
-        Ok(self.finish_node(node, start_tok))
+            Ok(self.finish_node(node, start_tok))
+        })();
+        self.leave_depth();
+        res
     }
 
     #[inline(never)]
@@ -1161,7 +1162,6 @@ impl<'a> Parser<'a> {
                 let mut slot_children = Vec::new();
                 if self.peek().kind == TokenKind::LBrace {
                     self.advance();
-                    self.enter_depth()?;
                     while !self.is_eof() && self.peek().kind != TokenKind::RBrace {
                         let idx = node.children.len();
                         let child_id =
@@ -1169,7 +1169,6 @@ impl<'a> Parser<'a> {
                         node.children.push(child_id.clone());
                         slot_children.push(child_id);
                     }
-                    self.leave_depth();
                     self.expect_token(TokenKind::RBrace, "`}`")?;
                 }
                 if node.kind == NodeKind::Instance {

@@ -14,9 +14,9 @@ use akort_design::scene::expand_scene;
 use akort_design::variables::{
     MAX_ALIAS_HOPS, TokenExportFormat, effective_modes_for_node, enumerate_mode_matrices,
     export_tokens, export_tokens_with_overlay, get_variable_defs, get_variable_defs_mcp,
-    merge_theme_overlays, parse_token_override_value, resolve_document_bindings,
-    resolve_node_value, resolve_shared_style, resolve_tokens, resolve_view_bindings,
-    tailwind_css_var_name,
+    merge_theme_overlays, merge_theme_overlays_for_doc, parse_token_override_value,
+    resolve_document_bindings, resolve_node_value, resolve_shared_style, resolve_tokens,
+    resolve_view_bindings, tailwind_css_var_name,
 };
 
 fn hex(s: &str) -> ColorRgba {
@@ -1879,5 +1879,375 @@ fn resolve_view_bindings_applies_component_root_pinned_modes_without_clobbering_
             .get(&override_occ)
             .and_then(|m| m.get("text.color")),
         Some(&VariableValue::Color(hex("#0f172a")))
+    );
+}
+
+fn multi_axis_alias_doc() -> AkDesignDocument {
+    let palette = make_collection(
+        "Palette",
+        "light",
+        vec![("light", "Light"), ("dark", "Dark")],
+        vec![
+            make_var(
+                "a",
+                VariableType::Color,
+                vec![
+                    ("light", VariableValue::Color(hex("#111111"))),
+                    ("dark", VariableValue::Color(hex("#222222"))),
+                ],
+                None,
+            ),
+            make_var(
+                "b",
+                VariableType::Color,
+                vec![
+                    ("light", VariableValue::Color(hex("#333333"))),
+                    ("dark", VariableValue::Color(hex("#444444"))),
+                ],
+                None,
+            ),
+        ],
+    );
+
+    let semantic = make_collection(
+        "Semantic",
+        "light",
+        vec![("light", "Light"), ("dark", "Dark")],
+        vec![make_var(
+            "bg",
+            VariableType::Color,
+            vec![
+                (
+                    "light",
+                    VariableValue::Alias {
+                        collection: "Palette".to_owned(),
+                        name: "a".to_owned(),
+                    },
+                ),
+                (
+                    "dark",
+                    VariableValue::Alias {
+                        collection: "Palette".to_owned(),
+                        name: "b".to_owned(),
+                    },
+                ),
+            ],
+            None,
+        )],
+    );
+
+    AkDesignDocument {
+        name: "MultiAxisAliases".to_owned(),
+        collections: BTreeMap::from([palette, semantic]),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn css_export_preserves_multi_axis_alias_dependencies() {
+    let doc = multi_axis_alias_doc();
+    let resolved = resolve_tokens(&doc, None).expect("resolve multi-axis doc");
+    let css = export_tokens(&doc, &resolved, TokenExportFormat::Css).expect("export css");
+
+    assert_eq!(
+        css,
+        concat!(
+            ":root {\n",
+            "  --palette-a: #111111;\n",
+            "  --palette-b: #333333;\n",
+            "  --semantic-bg: var(--palette-a);\n",
+            "}\n",
+            "\n",
+            "[data-mode-palette=\"dark\"] {\n",
+            "  --palette-a: #222222;\n",
+            "  --palette-b: #444444;\n",
+            "}\n",
+            "\n",
+            "[data-mode-semantic=\"dark\"] {\n",
+            "  --semantic-bg: var(--palette-b);\n",
+            "}\n"
+        )
+    );
+
+    let alias_overlay = ThemeOverlay {
+        token_overrides: BTreeMap::from([(
+            "Semantic.bg".to_owned(),
+            parse_token_override_value("$Palette/b", None).expect("parse alias override"),
+        )]),
+        ..Default::default()
+    };
+    let alias_resolved =
+        resolve_tokens(&doc, Some(&alias_overlay)).expect("resolve with alias override");
+    let alias_css = export_tokens_with_overlay(
+        &doc,
+        &alias_resolved,
+        Some(&alias_overlay),
+        TokenExportFormat::Css,
+    )
+    .expect("export css with alias override");
+    assert_eq!(
+        alias_css,
+        concat!(
+            ":root {\n",
+            "  --palette-a: #111111;\n",
+            "  --palette-b: #333333;\n",
+            "  --semantic-bg: var(--palette-b);\n",
+            "}\n",
+            "\n",
+            "[data-mode-palette=\"dark\"] {\n",
+            "  --palette-a: #222222;\n",
+            "  --palette-b: #444444;\n",
+            "}\n"
+        )
+    );
+}
+
+#[test]
+fn css_export_implicit_overlay_does_not_freeze_dependent_aliases() {
+    let doc = multi_axis_alias_doc();
+    let overlay = ThemeOverlay {
+        token_overrides: BTreeMap::from([(
+            "Palette.a".to_owned(),
+            VariableValue::Color(hex("#ff00aa")),
+        )]),
+        ..Default::default()
+    };
+    let resolved = resolve_tokens(&doc, Some(&overlay)).expect("resolve with palette override");
+    let css = export_tokens(&doc, &resolved, TokenExportFormat::Css)
+        .expect("export css with implicit overlay");
+
+    assert_eq!(
+        css,
+        concat!(
+            ":root {\n",
+            "  --palette-a: #ff00aa;\n",
+            "  --palette-b: #333333;\n",
+            "  --semantic-bg: var(--palette-a);\n",
+            "}\n",
+            "\n",
+            "[data-mode-palette=\"dark\"] {\n",
+            "  --palette-b: #444444;\n",
+            "}\n",
+            "\n",
+            "[data-mode-semantic=\"dark\"] {\n",
+            "  --semantic-bg: var(--palette-b);\n",
+            "}\n"
+        )
+    );
+}
+
+#[test]
+fn parse_and_resolve_slash_and_dotted_alias_overrides() {
+    let palette_col = VariableCollection {
+        name: "Color Palette".to_owned(),
+        default_mode: "light".to_owned(),
+        modes: vec![
+            VariableMode {
+                id: "light".to_owned(),
+                name: "Light".to_owned(),
+            },
+            VariableMode {
+                id: "dark".to_owned(),
+                name: "Dark".to_owned(),
+            },
+        ],
+        variables: BTreeMap::from([make_var(
+            "blue.500",
+            VariableType::Color,
+            vec![
+                ("light", VariableValue::Color(hex("#3b82f6"))),
+                ("dark", VariableValue::Color(hex("#60a5fa"))),
+            ],
+            None,
+        )]),
+    };
+    let dotted_col = make_collection(
+        "Design.Colors",
+        "base",
+        vec![("base", "Base")],
+        vec![make_var(
+            "primary",
+            VariableType::Color,
+            vec![("base", VariableValue::Color(hex("#10b981")))],
+            None,
+        )],
+    );
+    let semantic_col = make_collection(
+        "Semantic",
+        "light",
+        vec![("light", "Light")],
+        vec![
+            make_var(
+                "accent",
+                VariableType::Color,
+                vec![("light", VariableValue::Color(hex("#000000")))],
+                None,
+            ),
+            make_var(
+                "brand",
+                VariableType::Color,
+                vec![("light", VariableValue::Color(hex("#000000")))],
+                None,
+            ),
+            make_var(
+                "display_ref",
+                VariableType::Color,
+                vec![("light", VariableValue::Color(hex("#000000")))],
+                None,
+            ),
+        ],
+    );
+
+    let doc = AkDesignDocument {
+        name: "SlashAndDottedAliases".to_owned(),
+        collections: BTreeMap::from([
+            ("Palette".to_owned(), palette_col),
+            dotted_col,
+            semantic_col,
+        ]),
+        ..Default::default()
+    };
+
+    let overlay = ThemeOverlay {
+        token_overrides: BTreeMap::from([
+            (
+                "Semantic.accent".to_owned(),
+                parse_token_override_value("$Palette/blue.500", None)
+                    .expect("parse slash + dotted var alias"),
+            ),
+            (
+                "Semantic.brand".to_owned(),
+                parse_token_override_value("$Design.Colors/primary", None)
+                    .expect("parse dotted collection + slash alias"),
+            ),
+            (
+                "Semantic.display_ref".to_owned(),
+                parse_token_override_value("$Color Palette/blue.500", None)
+                    .expect("parse display-name + slash + dotted var alias"),
+            ),
+        ]),
+        ..Default::default()
+    };
+
+    let resolved = resolve_tokens(&doc, Some(&overlay)).expect("resolve dotted/slash aliases");
+    assert_eq!(
+        resolved.values.get("Semantic.accent"),
+        Some(&VariableValue::Color(hex("#3b82f6")))
+    );
+    assert_eq!(
+        resolved.values.get("Semantic.brand"),
+        Some(&VariableValue::Color(hex("#10b981")))
+    );
+    assert_eq!(
+        resolved.values.get("Semantic.display_ref"),
+        Some(&VariableValue::Color(hex("#3b82f6")))
+    );
+
+    for bad in [
+        "$",
+        "$   ",
+        "$.blue",
+        "$/blue",
+        "$Palette.",
+        "$Palette/",
+        "$Palette..blue",
+        "$Palette/.blue",
+    ] {
+        let err = parse_token_override_value(bad, None).expect_err("malformed alias must fail");
+        assert_eq!(
+            err.code(),
+            ErrorCode::ValidationError,
+            "malformed alias `{bad}` must fail with validation error"
+        );
+    }
+}
+
+#[test]
+fn merge_theme_overlays_for_doc_canonicalizes_precedence() {
+    let palette_col = VariableCollection {
+        name: "Color Palette".to_owned(),
+        default_mode: "light".to_owned(),
+        modes: vec![
+            VariableMode {
+                id: "light".to_owned(),
+                name: "Light".to_owned(),
+            },
+            VariableMode {
+                id: "dark".to_owned(),
+                name: "Dark".to_owned(),
+            },
+        ],
+        variables: BTreeMap::from([make_var(
+            "blue.500",
+            VariableType::Color,
+            vec![
+                ("light", VariableValue::Color(hex("#3b82f6"))),
+                ("dark", VariableValue::Color(hex("#60a5fa"))),
+            ],
+            None,
+        )]),
+    };
+    let doc = AkDesignDocument {
+        name: "OverlayPrecedence".to_owned(),
+        collections: BTreeMap::from([("Palette".to_owned(), palette_col)]),
+        ..Default::default()
+    };
+
+    let qualified_overlay = ThemeOverlay {
+        active_modes: BTreeMap::from([("Palette".to_owned(), "light".to_owned())]),
+        token_overrides: BTreeMap::from([(
+            "Palette.blue.500".to_owned(),
+            VariableValue::Color(hex("#111111")),
+        )]),
+        ..Default::default()
+    };
+    let bare_overlay = ThemeOverlay {
+        active_modes: BTreeMap::from([("Color Palette".to_owned(), "Dark".to_owned())]),
+        token_overrides: BTreeMap::from([(
+            "blue.500".to_owned(),
+            VariableValue::Color(hex("#222222")),
+        )]),
+        ..Default::default()
+    };
+
+    let merged_bare =
+        merge_theme_overlays_for_doc(&doc, &[qualified_overlay.clone(), bare_overlay])
+            .expect("later unique bare override wins");
+    assert_eq!(merged_bare.token_overrides.len(), 1);
+    assert_eq!(
+        merged_bare.token_overrides.get("Palette.blue.500"),
+        Some(&VariableValue::Color(hex("#222222")))
+    );
+    assert_eq!(
+        merged_bare.active_modes.get("Palette").map(String::as_str),
+        Some("dark")
+    );
+    let resolved_bare =
+        resolve_tokens(&doc, Some(&merged_bare)).expect("merged bare overlay resolves");
+    assert_eq!(
+        resolved_bare.values.get("Palette.blue.500"),
+        Some(&VariableValue::Color(hex("#222222")))
+    );
+
+    let display_name_overlay = ThemeOverlay {
+        token_overrides: BTreeMap::from([(
+            "Color Palette/blue.500".to_owned(),
+            VariableValue::Color(hex("#333333")),
+        )]),
+        ..Default::default()
+    };
+    let merged_display =
+        merge_theme_overlays_for_doc(&doc, &[qualified_overlay, display_name_overlay])
+            .expect("later display-name override wins without conflict");
+    assert_eq!(merged_display.token_overrides.len(), 1);
+    assert_eq!(
+        merged_display.token_overrides.get("Palette.blue.500"),
+        Some(&VariableValue::Color(hex("#333333")))
+    );
+    let resolved_display =
+        resolve_tokens(&doc, Some(&merged_display)).expect("merged display overlay resolves");
+    assert_eq!(
+        resolved_display.values.get("Palette.blue.500"),
+        Some(&VariableValue::Color(hex("#333333")))
     );
 }

@@ -1,34 +1,151 @@
 use std::collections::BTreeMap;
-use std::f32::consts::TAU;
+use std::f32::consts::{SQRT_2, TAU};
 use std::fmt::Write as _;
 use std::io::Cursor;
 
 use base64::Engine as _;
 use image::ImageReader;
-use tiny_skia::FillRule;
+use tiny_skia::{FillRule, Path, PathSegment, Point, Transform};
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    AkDesignDocument, BlendMode, BooleanOp, ColorRgba, EffectKind, GradientStop, ImageScaleMode,
-    MaskKind, NodeId, NodeKind, NodeRecord, OccurrenceId, Paint, PaintKind, ResolvedView, Stroke,
-    StrokeAlign, StrokeCap, StrokeJoin, TextData, TextDecoration, Transform2D,
+    AkDesignDocument, BlendMode, BooleanOp, CapabilityDiagnostic, ColorRgba, CornerRadii,
+    EffectKind, GradientStop, ImageFilters, ImageScaleMode, MaskKind, NodeId, NodeKind, NodeRecord,
+    OccurrenceId, Paint, PaintKind, ResolvedView, Stroke, StrokeAlign, StrokeCap, StrokeJoin,
+    StrokeWeights, TextData, TextDecoration, Transform2D,
 };
 use crate::layout::{
     ResolvedOccurrence, build_local_transform2d, compose_transform2d, resolve_occurrence,
-    resolve_root_occurrence, transformed_rect_aabb,
+    resolve_root_occurrence, transform_point_2d, transformed_rect_aabb,
 };
-use crate::limits::MAX_AST_DEPTH;
+use crate::limits::{MAX_AST_DEPTH, MemoryReservation};
 use crate::raster::paint::{sample_sorted_gradient_stops, sort_gradient_stops};
 use crate::raster::{
-    RequestMemoryBudget, build_node_path, build_vector_path, compute_page_crop_bounds,
-    is_active_sibling_mask, is_identity_transform2d, path_to_svg_d,
+    RequestMemoryBudget, build_node_path, build_rounded_rect_path, build_vector_path,
+    compute_page_crop_bounds, is_active_sibling_mask, is_identity_transform2d, path_to_svg_d,
     rasterize_boolean_mask_coverage, resolve_fill_rule, resolve_occurrence_box,
     resolve_standalone_target, tint_svg_current_color,
 };
 use crate::traits::{AssetLookup, IconResolver, TextShaper};
 
 type BooleanMaskResult = (String, (f32, f32, f32, f32));
-type BooleanOperand<'a> = (ResolvedOccurrence<'a>, (f32, f32), f32, f32, f32, f32);
+type BooleanOperand<'a> = (
+    ResolvedOccurrence<'a>,
+    (f32, f32),
+    Transform2D,
+    Option<String>,
+    f32,
+    f32,
+);
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SvgExportOutput {
+    pub svg: String,
+    pub diagnostics: Vec<CapabilityDiagnostic>,
+    pub budget_guard: crate::limits::ReservationHandle,
+}
+
+#[derive(Clone)]
+struct EmbeddedImageRef {
+    def_id: String,
+    dims: Option<(u32, u32)>,
+}
+
+struct ResolvedNodeTransforms {
+    world_ts: Transform2D,
+    local_ts: Transform2D,
+    svg_transform: Option<String>,
+}
+
+struct BudgetedStringBuf<'a> {
+    budget: &'a RequestMemoryBudget,
+    buf: String,
+    res: MemoryReservation,
+}
+
+impl<'a> BudgetedStringBuf<'a> {
+    fn new(budget: &'a RequestMemoryBudget) -> DesignResult<Self> {
+        let res = budget.try_reserve(0)?;
+        Ok(Self {
+            budget,
+            buf: String::new(),
+            res,
+        })
+    }
+
+    fn with_exact_capacity(budget: &'a RequestMemoryBudget, cap: usize) -> DesignResult<Self> {
+        let mut res = budget.try_reserve(cap)?;
+        let mut buf = String::new();
+        buf.reserve_exact(cap);
+        if buf.capacity() != res.bytes() {
+            res.resize(buf.capacity())?;
+        }
+        Ok(Self { budget, buf, res })
+    }
+
+    fn reserve_for_append(&mut self, additional: usize) -> DesignResult<()> {
+        if additional == 0 {
+            return Ok(());
+        }
+        let needed = self
+            .buf
+            .len()
+            .checked_add(additional)
+            .ok_or(DesignError::LimitExceeded {
+                limit: "MAX_PEAK_REQUEST_BYTES",
+                actual: u64::MAX,
+                max: self.budget.limit_bytes() as u64,
+            })?;
+        let old_cap = self.buf.capacity();
+        if needed > old_cap {
+            let _copy_overlap = if old_cap > 0 {
+                Some(self.budget.try_reserve(old_cap)?)
+            } else {
+                None
+            };
+            let grown = needed.max(old_cap.saturating_mul(2)).max(256);
+            let target_cap = if self.res.resize(grown).is_ok() {
+                grown
+            } else {
+                self.res.resize(needed)?;
+                needed
+            };
+            self.buf.reserve_exact(target_cap - self.buf.len());
+            if self.buf.capacity() != self.res.bytes() {
+                self.res.resize(self.buf.capacity())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn push_str(&mut self, s: &str) -> DesignResult<()> {
+        self.reserve_for_append(s.len())?;
+        self.buf.push_str(s);
+        Ok(())
+    }
+
+    fn push(&mut self, ch: char) -> DesignResult<()> {
+        self.reserve_for_append(ch.len_utf8())?;
+        self.buf.push(ch);
+        Ok(())
+    }
+
+    fn as_str(&self) -> &str {
+        self.buf.as_str()
+    }
+
+    fn len(&self) -> usize {
+        self.buf.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+
+    fn into_parts(self) -> (String, MemoryReservation) {
+        (self.buf, self.res)
+    }
+}
 
 enum BooleanRenderSource {
     Mask {
@@ -76,8 +193,22 @@ pub fn export_svg_with_assets(
     shaper: &dyn TextShaper,
     icons: &dyn IconResolver,
 ) -> DesignResult<String> {
+    let budget = RequestMemoryBudget::default();
+    let out = export_svg_with_budget(doc, node_id, resolved, assets, shaper, icons, &budget)?;
+    Ok(out.svg)
+}
+
+pub fn export_svg_with_budget(
+    doc: &AkDesignDocument,
+    node_id: &NodeId,
+    resolved: &ResolvedView,
+    assets: &dyn AssetLookup,
+    shaper: &dyn TextShaper,
+    icons: &dyn IconResolver,
+    budget: &RequestMemoryBudget,
+) -> DesignResult<SvgExportOutput> {
     if let Some(page) = doc.pages.iter().find(|p| &p.id == node_id) {
-        return export_page_svg(doc, page, resolved, assets, shaper, icons);
+        return export_page_svg(doc, page, resolved, assets, shaper, icons, budget);
     }
 
     let target = resolve_standalone_target(doc, resolved, node_id)
@@ -92,29 +223,31 @@ pub fn export_svg_with_assets(
         assets,
         shaper,
         icons,
-        defs: Vec::new(),
+        budget,
+        defs: BudgetedStringBuf::new(budget)?,
+        embedded_images: BTreeMap::new(),
+        diagnostics: Vec::new(),
         next_id: 1,
     };
-    let mut body = String::new();
-    let override_root_transform = compose_transform2d(
-        Transform2D {
-            m02: -crop_x,
-            m12: -crop_y,
-            ..Transform2D::identity()
-        },
-        target.root_world_ts,
-    );
+    let mut body = BudgetedStringBuf::new(budget)?;
     ctx.emit_occurrence(
         &target.occ.occ_id,
         &target.occ.source_id,
         target.parent_origin,
+        None,
         (crop_x, crop_y),
-        Some(override_root_transform),
+        Some(target.root_world_ts),
         &mut body,
         1,
     )?;
 
-    Ok(assemble_svg_document(width, height, &ctx.defs, &body))
+    let diagnostics = ctx.diagnostics;
+    let (svg, res) = assemble_svg_document(width, height, ctx.defs, body, budget)?;
+    Ok(SvgExportOutput {
+        svg,
+        diagnostics,
+        budget_guard: crate::limits::ReservationHandle::from_reservation(res),
+    })
 }
 
 fn export_page_svg(
@@ -124,7 +257,8 @@ fn export_page_svg(
     assets: &dyn AssetLookup,
     shaper: &dyn TextShaper,
     icons: &dyn IconResolver,
-) -> DesignResult<String> {
+    budget: &RequestMemoryBudget,
+) -> DesignResult<SvgExportOutput> {
     let (crop_x, crop_y, raw_w, raw_h) = compute_page_crop_bounds(doc, resolved, page);
     let width = raw_w.max(1.0);
     let height = raw_h.max(1.0);
@@ -135,23 +269,27 @@ fn export_page_svg(
         assets,
         shaper,
         icons,
-        defs: Vec::new(),
+        budget,
+        defs: BudgetedStringBuf::new(budget)?,
+        embedded_images: BTreeMap::new(),
+        diagnostics: Vec::new(),
         next_id: 1,
     };
-    let mut body = String::new();
+    let mut body = BudgetedStringBuf::new(budget)?;
     if let Some(bg) = page.background {
         let mut attrs = BTreeMap::new();
         attrs.insert("fill", color_hex_rgb(bg));
-        if bg.a < 1.0 {
-            attrs.insert("fill-opacity", fmt_f32(bg.a));
+        let alpha = bg.a.clamp(0.0, 1.0);
+        if (alpha - 1.0).abs() > 1e-4 {
+            attrs.insert("fill-opacity", fmt_f32(alpha));
         }
         attrs.insert("height", fmt_f32(height));
         attrs.insert("width", fmt_f32(width));
         attrs.insert("x", "0".to_owned());
         attrs.insert("y", "0".to_owned());
-        write_indent(&mut body, 1);
-        write_tag(&mut body, "rect", &attrs, true);
-        body.push('\n');
+        write_indent(&mut body, 1)?;
+        write_tag(&mut body, "rect", &attrs, true)?;
+        body.push('\n')?;
     }
 
     let ordered: Vec<(OccurrenceId, NodeId)> = page
@@ -161,13 +299,25 @@ fn export_page_svg(
             resolve_root_occurrence(doc, resolved, child_id).map(|occ| (occ.occ_id, occ.source_id))
         })
         .collect();
-    ctx.emit_children_with_masks(&ordered, None, (crop_x, crop_y), &mut body, 1)?;
+    ctx.emit_children_with_masks(&ordered, None, None, (crop_x, crop_y), &mut body, 1)?;
 
-    Ok(assemble_svg_document(width, height, &ctx.defs, &body))
+    let diagnostics = ctx.diagnostics;
+    let (svg, res) = assemble_svg_document(width, height, ctx.defs, body, budget)?;
+    Ok(SvgExportOutput {
+        svg,
+        diagnostics,
+        budget_guard: crate::limits::ReservationHandle::from_reservation(res),
+    })
 }
 
-fn assemble_svg_document(width: f32, height: f32, defs: &[String], body: &str) -> String {
-    let mut out = String::new();
+fn assemble_svg_document(
+    width: f32,
+    height: f32,
+    defs: BudgetedStringBuf<'_>,
+    body: BudgetedStringBuf<'_>,
+    budget: &RequestMemoryBudget,
+) -> DesignResult<(String, MemoryReservation)> {
+    let mut header = String::new();
     let mut root_attrs = BTreeMap::new();
     root_attrs.insert("height", fmt_f32(height));
     root_attrs.insert(
@@ -176,20 +326,39 @@ fn assemble_svg_document(width: f32, height: f32, defs: &[String], body: &str) -
     );
     root_attrs.insert("width", fmt_f32(width));
     root_attrs.insert("xmlns", "http://www.w3.org/2000/svg".to_owned());
-    write_tag(&mut out, "svg", &root_attrs, false);
-    out.push('\n');
+    write_tag_to_string(&mut header, "svg", &root_attrs, false);
+    header.push('\n');
 
+    let defs_overhead = if defs.is_empty() {
+        0
+    } else {
+        "  <defs>\n".len() + "  </defs>\n".len()
+    };
+    let footer = "</svg>\n";
+    let total_len = header
+        .len()
+        .checked_add(defs_overhead)
+        .and_then(|v| v.checked_add(defs.len()))
+        .and_then(|v| v.checked_add(body.len()))
+        .and_then(|v| v.checked_add(footer.len()))
+        .ok_or(DesignError::LimitExceeded {
+            limit: "MAX_PEAK_REQUEST_BYTES",
+            actual: u64::MAX,
+            max: budget.limit_bytes() as u64,
+        })?;
+
+    let mut out = BudgetedStringBuf::with_exact_capacity(budget, total_len)?;
+    out.push_str(&header)?;
     if !defs.is_empty() {
-        out.push_str("  <defs>\n");
-        for def in defs {
-            out.push_str(def);
-        }
-        out.push_str("  </defs>\n");
+        out.push_str("  <defs>\n")?;
+        out.push_str(defs.as_str())?;
+        out.push_str("  </defs>\n")?;
     }
-
-    out.push_str(body);
-    out.push_str("</svg>\n");
-    out
+    drop(defs);
+    out.push_str(body.as_str())?;
+    drop(body);
+    out.push_str(footer)?;
+    Ok(out.into_parts())
 }
 
 struct SvgExportContext<'a> {
@@ -198,7 +367,10 @@ struct SvgExportContext<'a> {
     assets: &'a dyn AssetLookup,
     shaper: &'a dyn TextShaper,
     icons: &'a dyn IconResolver,
-    defs: Vec<String>,
+    budget: &'a RequestMemoryBudget,
+    defs: BudgetedStringBuf<'a>,
+    embedded_images: BTreeMap<String, EmbeddedImageRef>,
+    diagnostics: Vec<CapabilityDiagnostic>,
     next_id: usize,
 }
 
@@ -209,15 +381,166 @@ impl<'a> SvgExportContext<'a> {
         id
     }
 
+    fn blend_mode_to_css_with_diag(
+        &mut self,
+        mode: BlendMode,
+        node_id: &NodeId,
+    ) -> Option<&'static str> {
+        match mode {
+            BlendMode::LinearBurn => {
+                self.diagnostics.push(CapabilityDiagnostic {
+                    code: "SvgBlendModeApproximation".to_owned(),
+                    node_id: Some(node_id.as_str().to_owned()),
+                    message: "BlendMode::LinearBurn approximated as color-burn in SVG export"
+                        .to_owned(),
+                });
+            }
+            BlendMode::LinearDodge => {
+                self.diagnostics.push(CapabilityDiagnostic {
+                    code: "SvgBlendModeApproximation".to_owned(),
+                    node_id: Some(node_id.as_str().to_owned()),
+                    message: "BlendMode::LinearDodge approximated as color-dodge in SVG export"
+                        .to_owned(),
+                });
+            }
+            _ => {}
+        }
+        blend_mode_to_css(mode)
+    }
+
+    fn record_unsupported_effects(&mut self, node: &NodeRecord) {
+        for effect in &node.effects {
+            if !effect.visible {
+                continue;
+            }
+            match &effect.kind {
+                EffectKind::BackgroundBlur { .. } => {
+                    self.diagnostics.push(CapabilityDiagnostic {
+                        code: "SvgUnsupportedBackgroundBlur".to_owned(),
+                        node_id: Some(node.id.as_str().to_owned()),
+                        message:
+                            "BackgroundBlur effect is not supported in SVG export and was skipped"
+                                .to_owned(),
+                    });
+                }
+                EffectKind::Exotic { kind, .. } => {
+                    self.diagnostics.push(CapabilityDiagnostic {
+                        code: "UnsupportedEffectDiagnostic".to_owned(),
+                        node_id: Some(node.id.as_str().to_owned()),
+                        message: format!(
+                            "unsupported exotic effect `{kind}` skipped during SVG export"
+                        ),
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_occurrence_transforms(
+        &self,
+        occ_id: &OccurrenceId,
+        node: &NodeRecord,
+        abs_x: f32,
+        abs_y: f32,
+        w: f32,
+        h: f32,
+        parent_origin: Option<(f32, f32)>,
+        parent_world_ts: Option<Transform2D>,
+        crop_shift: (f32, f32),
+        override_root_world_ts: Option<Transform2D>,
+    ) -> ResolvedNodeTransforms {
+        let crop_ts = Transform2D {
+            m02: -crop_shift.0,
+            m12: -crop_shift.1,
+            ..Transform2D::identity()
+        };
+
+        if let Some(forced_world_ts) = override_root_world_ts {
+            let svg_ts = compose_transform2d(crop_ts, forced_world_ts);
+            return ResolvedNodeTransforms {
+                world_ts: forced_world_ts,
+                local_ts: forced_world_ts,
+                svg_transform: format_svg_transform2d(svg_ts),
+            };
+        }
+
+        if let Some(stored_world_ts) = self.resolved.world_transforms.get(occ_id).copied() {
+            if let Some(p_world_ts) = parent_world_ts {
+                if let Some(inv_p) = invert_transform2d(p_world_ts) {
+                    let local_ts = compose_transform2d(inv_p, stored_world_ts);
+                    return ResolvedNodeTransforms {
+                        world_ts: stored_world_ts,
+                        local_ts,
+                        svg_transform: format_svg_transform2d(local_ts),
+                    };
+                }
+                let (lx, ly) = match parent_origin {
+                    Some((px, py)) => (abs_x - px, abs_y - py),
+                    None => (abs_x, abs_y),
+                };
+                let local_ts = build_local_transform2d(lx, ly, w, h, node);
+                return ResolvedNodeTransforms {
+                    world_ts: stored_world_ts,
+                    local_ts,
+                    svg_transform: build_svg_node_transform(lx, ly, w, h, node),
+                };
+            }
+            let svg_ts = compose_transform2d(crop_ts, stored_world_ts);
+            return ResolvedNodeTransforms {
+                world_ts: stored_world_ts,
+                local_ts: stored_world_ts,
+                svg_transform: format_svg_transform2d(svg_ts),
+            };
+        }
+
+        if let Some(p_world_ts) = parent_world_ts {
+            // LayoutBox.x/y is ancestor-transformed, whereas raw node fallback offsets are parent-local.
+            let (lx, ly) = if has_layout_box(self.resolved, occ_id, node)
+                && !is_identity_transform2d(p_world_ts)
+                && let Some(inv_p) = invert_transform2d(p_world_ts)
+            {
+                transform_point_2d(inv_p, abs_x, abs_y)
+            } else {
+                match parent_origin {
+                    Some((px, py)) => (abs_x - px, abs_y - py),
+                    None => (abs_x, abs_y),
+                }
+            };
+            let local_ts = build_local_transform2d(lx, ly, w, h, node);
+            let world_ts = compose_transform2d(p_world_ts, local_ts);
+            return ResolvedNodeTransforms {
+                world_ts,
+                local_ts,
+                svg_transform: build_svg_node_transform(lx, ly, w, h, node),
+            };
+        }
+
+        let local_ts = build_local_transform2d(abs_x, abs_y, w, h, node);
+        ResolvedNodeTransforms {
+            world_ts: local_ts,
+            local_ts,
+            svg_transform: build_svg_node_transform(
+                abs_x - crop_shift.0,
+                abs_y - crop_shift.1,
+                w,
+                h,
+                node,
+            ),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn emit_occurrence(
         &mut self,
         occ_id: &OccurrenceId,
         source_id: &NodeId,
         parent_origin: Option<(f32, f32)>,
-        origin_shift: (f32, f32),
-        override_root_transform: Option<Transform2D>,
-        out: &mut String,
+        parent_world_ts: Option<Transform2D>,
+        crop_shift: (f32, f32),
+        override_root_world_ts: Option<Transform2D>,
+        out: &mut BudgetedStringBuf<'a>,
         depth: usize,
     ) -> DesignResult<()> {
         let Some(resolved_occ) = resolve_occurrence(self.doc, self.resolved, occ_id, source_id)
@@ -231,26 +554,42 @@ impl<'a> SvgExportContext<'a> {
 
         let (abs_x, abs_y, w, h) =
             resolve_occurrence_box(self.resolved, &resolved_occ.occ_id, node, parent_origin);
-        let local_x = abs_x - origin_shift.0;
-        let local_y = abs_y - origin_shift.1;
+        let transforms = self.resolve_occurrence_transforms(
+            &resolved_occ.occ_id,
+            node,
+            abs_x,
+            abs_y,
+            w,
+            h,
+            parent_origin,
+            parent_world_ts,
+            crop_shift,
+            override_root_world_ts,
+        );
+
+        self.record_unsupported_effects(node);
 
         let boolean_source = if node.kind == NodeKind::BooleanOperation {
-            self.prepare_boolean_operation(&resolved_occ, (abs_x, abs_y), w, h)?
+            self.prepare_boolean_operation(
+                &resolved_occ,
+                (abs_x, abs_y),
+                transforms.world_ts,
+                crop_shift,
+                w,
+                h,
+            )?
         } else {
             None
         };
 
         let filter_id = if node.kind == NodeKind::BooleanOperation {
-            boolean_source
-                .as_ref()
-                .and_then(|src| self.register_boolean_layer_blur_filter(node, src.bounds()))
+            if let Some(src) = boolean_source.as_ref() {
+                self.register_boolean_layer_blur_filter(node, src.bounds())?
+            } else {
+                None
+            }
         } else {
-            self.register_effects_filter(node, w, h)
-        };
-        let transform_attr = if let Some(forced) = override_root_transform {
-            format_svg_transform2d(forced)
-        } else {
-            build_svg_node_transform(local_x, local_y, w, h, node)
+            self.register_effects_filter(node, w, h)?
         };
 
         let mut g_attrs = BTreeMap::new();
@@ -258,31 +597,38 @@ impl<'a> SvgExportContext<'a> {
         if !node.name.is_empty() {
             g_attrs.insert("data-name", node.name.clone());
         }
-        if let Some(ts) = transform_attr {
+        if let Some(ts) = transforms.svg_transform {
             g_attrs.insert("transform", ts);
         }
         if (node.opacity - 1.0).abs() > 1e-4 {
             g_attrs.insert("opacity", fmt_f32(node.opacity.clamp(0.0, 1.0)));
         }
-        if let Some(css_blend) = blend_mode_to_css(node.blend_mode) {
+        if let Some(css_blend) = self.blend_mode_to_css_with_diag(node.blend_mode, &node.id) {
             g_attrs.insert("style", format!("mix-blend-mode:{css_blend}"));
         }
         if let Some(fid) = filter_id {
             g_attrs.insert("filter", format!("url(#{fid})"));
         }
 
-        write_indent(out, depth);
-        write_tag(out, "g", &g_attrs, false);
-        out.push('\n');
+        write_indent(out, depth)?;
+        write_tag(out, "g", &g_attrs, false)?;
+        out.push('\n')?;
 
         match node.kind {
             NodeKind::Text | NodeKind::TextPath => {
+                if node.kind == NodeKind::TextPath {
+                    self.diagnostics.push(CapabilityDiagnostic {
+                        code: "TextPathFallback".to_owned(),
+                        node_id: Some(node.id.as_str().to_owned()),
+                        message: "TextPath exported using linear text fallback".to_owned(),
+                    });
+                }
                 if let Some(text) = &node.text {
                     self.emit_text(node, text, w, h, out, depth + 1)?;
                 }
             }
             NodeKind::Icon => {
-                self.emit_icon(node, w, h, out, depth + 1);
+                self.emit_icon(node, w, h, out, depth + 1)?;
             }
             NodeKind::BooleanOperation => {
                 if let Some(source) = boolean_source {
@@ -314,9 +660,9 @@ impl<'a> SvgExportContext<'a> {
                 let child_depth = if let Some(cid) = &clip_id {
                     let mut clip_attrs = BTreeMap::new();
                     clip_attrs.insert("clip-path", format!("url(#{cid})"));
-                    write_indent(out, depth + 1);
-                    write_tag(out, "g", &clip_attrs, false);
-                    out.push('\n');
+                    write_indent(out, depth + 1)?;
+                    write_tag(out, "g", &clip_attrs, false)?;
+                    out.push('\n')?;
                     depth + 2
                 } else {
                     depth + 1
@@ -325,29 +671,32 @@ impl<'a> SvgExportContext<'a> {
                 self.emit_children_with_masks(
                     &ordered,
                     Some((abs_x, abs_y)),
-                    (abs_x, abs_y),
+                    Some(transforms.world_ts),
+                    crop_shift,
                     out,
                     child_depth,
                 )?;
 
                 if clip_id.is_some() {
-                    write_indent(out, depth + 1);
-                    out.push_str("</g>\n");
+                    write_indent(out, depth + 1)?;
+                    out.push_str("</g>\n")?;
                 }
             }
         }
 
-        write_indent(out, depth);
-        out.push_str("</g>\n");
+        write_indent(out, depth)?;
+        out.push_str("</g>\n")?;
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_children_with_masks(
         &mut self,
         ordered: &[(OccurrenceId, NodeId)],
         parent_origin: Option<(f32, f32)>,
-        origin_shift: (f32, f32),
-        out: &mut String,
+        parent_world_ts: Option<Transform2D>,
+        crop_shift: (f32, f32),
+        out: &mut BudgetedStringBuf<'a>,
         depth: usize,
     ) -> DesignResult<()> {
         let mut active_mask = false;
@@ -363,21 +712,22 @@ impl<'a> SvgExportContext<'a> {
             }
             if is_active_sibling_mask(child_node) {
                 if active_mask {
-                    write_indent(out, depth);
-                    out.push_str("</g>\n");
+                    write_indent(out, depth)?;
+                    out.push_str("</g>\n")?;
                 }
                 let mask_id = self.register_sibling_mask(
                     &child_resolved.occ_id,
                     &child_resolved.source_id,
                     child_node,
                     parent_origin,
-                    origin_shift,
+                    parent_world_ts,
+                    crop_shift,
                 )?;
                 let mut mask_attrs = BTreeMap::new();
                 mask_attrs.insert("mask", format!("url(#{mask_id})"));
-                write_indent(out, depth);
-                write_tag(out, "g", &mask_attrs, false);
-                out.push('\n');
+                write_indent(out, depth)?;
+                write_tag(out, "g", &mask_attrs, false)?;
+                out.push('\n')?;
                 active_mask = true;
                 continue;
             }
@@ -385,87 +735,59 @@ impl<'a> SvgExportContext<'a> {
                 continue;
             }
             let cur_depth = if active_mask { depth + 1 } else { depth };
-            let child_override = if parent_origin.is_none() {
-                self.resolved
-                    .world_transforms
-                    .get(&child_resolved.occ_id)
-                    .copied()
-                    .map(|wt| {
-                        compose_transform2d(
-                            Transform2D {
-                                m02: -origin_shift.0,
-                                m12: -origin_shift.1,
-                                ..Transform2D::identity()
-                            },
-                            wt,
-                        )
-                    })
-            } else {
-                None
-            };
             self.emit_occurrence(
                 child_occ,
                 child_source,
                 parent_origin,
-                origin_shift,
-                child_override,
+                parent_world_ts,
+                crop_shift,
+                None,
                 out,
                 cur_depth,
             )?;
         }
         if active_mask {
-            write_indent(out, depth);
-            out.push_str("</g>\n");
+            write_indent(out, depth)?;
+            out.push_str("</g>\n")?;
         }
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn register_sibling_mask(
         &mut self,
         mask_occ: &OccurrenceId,
         mask_src: &NodeId,
         mask_node: &NodeRecord,
         parent_origin: Option<(f32, f32)>,
-        origin_shift: (f32, f32),
+        parent_world_ts: Option<Transform2D>,
+        crop_shift: (f32, f32),
     ) -> DesignResult<String> {
-        let mask_override = if parent_origin.is_none() {
-            self.resolved
-                .world_transforms
-                .get(mask_occ)
-                .copied()
-                .map(|wt| {
-                    compose_transform2d(
-                        Transform2D {
-                            m02: -origin_shift.0,
-                            m12: -origin_shift.1,
-                            ..Transform2D::identity()
-                        },
-                        wt,
-                    )
-                })
-        } else {
-            None
-        };
         let mask_kind = mask_node.mask_kind.unwrap_or(MaskKind::Alpha);
         let id = self.alloc_id("mask");
-        let mut inner = String::new();
+        let mut inner = BudgetedStringBuf::new(self.budget)?;
         let mask_type = match mask_kind {
             MaskKind::Vector => {
                 let (ax, ay, w, h) =
                     resolve_occurrence_box(self.resolved, mask_occ, mask_node, parent_origin);
-                let lx = ax - origin_shift.0;
-                let ly = ay - origin_shift.1;
+                let transforms = self.resolve_occurrence_transforms(
+                    mask_occ,
+                    mask_node,
+                    ax,
+                    ay,
+                    w,
+                    h,
+                    parent_origin,
+                    parent_world_ts,
+                    crop_shift,
+                    None,
+                );
                 let mut shape_attrs = BTreeMap::new();
                 shape_attrs.insert("fill", "#ffffff".to_owned());
                 if resolve_fill_rule(mask_node) == FillRule::EvenOdd {
                     shape_attrs.insert("fill-rule", "evenodd".to_owned());
                 }
-                let ts_opt = if let Some(forced) = mask_override {
-                    format_svg_transform2d(forced)
-                } else {
-                    build_svg_node_transform(lx, ly, w, h, mask_node)
-                };
-                if let Some(ts) = ts_opt {
+                if let Some(ts) = transforms.svg_transform {
                     shape_attrs.insert("transform", ts);
                 }
                 let _ = emit_geometry_element(mask_node, w, h, shape_attrs, &mut inner, 3)?;
@@ -477,8 +799,9 @@ impl<'a> SvgExportContext<'a> {
                         mask_occ,
                         mask_src,
                         parent_origin,
-                        origin_shift,
-                        mask_override,
+                        parent_world_ts,
+                        crop_shift,
+                        None,
                         &mut inner,
                         3,
                     )?;
@@ -493,31 +816,29 @@ impl<'a> SvgExportContext<'a> {
 
         let (final_type, final_inner) = if inner.is_empty() {
             // Non-empty black luminance rect keeps usvg from discarding an empty mask.
-            let mut empty_inner = String::new();
+            let mut empty_inner = BudgetedStringBuf::new(self.budget)?;
             let mut r_attrs = BTreeMap::new();
             r_attrs.insert("fill", "#000000".to_owned());
             r_attrs.insert("height", "1".to_owned());
             r_attrs.insert("width", "1".to_owned());
             r_attrs.insert("x", "0".to_owned());
             r_attrs.insert("y", "0".to_owned());
-            write_indent(&mut empty_inner, 3);
-            write_tag(&mut empty_inner, "rect", &r_attrs, true);
-            empty_inner.push('\n');
+            write_indent(&mut empty_inner, 3)?;
+            write_tag(&mut empty_inner, "rect", &r_attrs, true)?;
+            empty_inner.push('\n')?;
             ("luminance", empty_inner)
         } else {
             (mask_type, inner)
         };
 
-        let mut def = String::new();
         let mut attrs = BTreeMap::new();
         attrs.insert("id", id.clone());
         attrs.insert("style", format!("mask-type:{final_type}"));
-        def.push_str("    ");
-        write_tag(&mut def, "mask", &attrs, false);
-        def.push('\n');
-        def.push_str(&final_inner);
-        def.push_str("    </mask>\n");
-        self.defs.push(def);
+        self.defs.push_str("    ")?;
+        write_tag(&mut self.defs, "mask", &attrs, false)?;
+        self.defs.push('\n')?;
+        self.defs.push_str(final_inner.as_str())?;
+        self.defs.push_str("    </mask>\n")?;
         Ok(id)
     }
 
@@ -527,41 +848,127 @@ impl<'a> SvgExportContext<'a> {
         w: f32,
         h: f32,
     ) -> DesignResult<Option<String>> {
-        let mut inner = String::new();
+        let mut inner = BudgetedStringBuf::new(self.budget)?;
         if !emit_geometry_element(node, w, h, BTreeMap::new(), &mut inner, 3)? {
             return Ok(None);
         }
         let id = self.alloc_id("clip");
-        let mut def = String::new();
         let mut attrs = BTreeMap::new();
         attrs.insert("id", id.clone());
-        def.push_str("    ");
-        write_tag(&mut def, "clipPath", &attrs, false);
-        def.push('\n');
-        def.push_str(&inner);
-        def.push_str("    </clipPath>\n");
-        self.defs.push(def);
+        self.defs.push_str("    ")?;
+        write_tag(&mut self.defs, "clipPath", &attrs, false)?;
+        self.defs.push('\n')?;
+        self.defs.push_str(inner.as_str())?;
+        self.defs.push_str("    </clipPath>\n")?;
         Ok(Some(id))
+    }
+
+    fn register_path_clip(&mut self, d: &str, is_evenodd: bool) -> DesignResult<String> {
+        let id = self.alloc_id("clip");
+        let mut c_attrs = BTreeMap::new();
+        c_attrs.insert("id", id.clone());
+        self.defs.push_str("    ")?;
+        write_tag(&mut self.defs, "clipPath", &c_attrs, false)?;
+        self.defs.push('\n')?;
+        let mut p_attrs = BTreeMap::new();
+        p_attrs.insert("d", d.to_owned());
+        if is_evenodd {
+            p_attrs.insert("clip-rule", "evenodd".to_owned());
+        }
+        write_indent(&mut self.defs, 3)?;
+        write_tag(&mut self.defs, "path", &p_attrs, true)?;
+        self.defs.push('\n')?;
+        self.defs.push_str("    </clipPath>\n")?;
+        Ok(id)
+    }
+
+    fn register_outside_stroke_mask(
+        &mut self,
+        node: &NodeRecord,
+        w: f32,
+        h: f32,
+        stroke: &Stroke,
+        cached_path: Option<&Path>,
+    ) -> DesignResult<Option<String>> {
+        let mut min_x = 0.0_f32;
+        let mut min_y = 0.0_f32;
+        let mut max_x = w.max(0.0);
+        let mut max_y = h.max(0.0);
+        if let Some(path) = cached_path {
+            let b = path.bounds();
+            if b.left().is_finite()
+                && b.top().is_finite()
+                && b.right().is_finite()
+                && b.bottom().is_finite()
+            {
+                min_x = min_x.min(b.left());
+                min_y = min_y.min(b.top());
+                max_x = max_x.max(b.right());
+                max_y = max_y.max(b.bottom());
+            }
+        }
+        let pad = stroke_outer_pad(stroke).max(stroke.weight.ceil() + 2.0) + 2.0;
+        let mx = min_x - pad;
+        let my = min_y - pad;
+        let mw = (max_x - min_x + 2.0 * pad).max(1.0);
+        let mh = (max_y - min_y + 2.0 * pad).max(1.0);
+
+        let mut knockout = BudgetedStringBuf::new(self.budget)?;
+        let mut shape_attrs = BTreeMap::new();
+        shape_attrs.insert("fill", "#000000".to_owned());
+        if resolve_fill_rule(node) == FillRule::EvenOdd {
+            shape_attrs.insert("fill-rule", "evenodd".to_owned());
+        }
+        if !emit_geometry_element(node, w, h, shape_attrs, &mut knockout, 3)? {
+            return Ok(None);
+        }
+
+        let mask_id = self.alloc_id("stroke-out-mask");
+        let mut m_attrs = BTreeMap::new();
+        m_attrs.insert("height", fmt_f32(mh));
+        m_attrs.insert("id", mask_id.clone());
+        m_attrs.insert("maskUnits", "userSpaceOnUse".to_owned());
+        m_attrs.insert("style", "mask-type:luminance".to_owned());
+        m_attrs.insert("width", fmt_f32(mw));
+        m_attrs.insert("x", fmt_f32(mx));
+        m_attrs.insert("y", fmt_f32(my));
+        self.defs.push_str("    ")?;
+        write_tag(&mut self.defs, "mask", &m_attrs, false)?;
+        self.defs.push('\n')?;
+
+        let mut bg_attrs = BTreeMap::new();
+        bg_attrs.insert("fill", "#ffffff".to_owned());
+        bg_attrs.insert("height", fmt_f32(mh));
+        bg_attrs.insert("width", fmt_f32(mw));
+        bg_attrs.insert("x", fmt_f32(mx));
+        bg_attrs.insert("y", fmt_f32(my));
+        write_indent(&mut self.defs, 3)?;
+        write_tag(&mut self.defs, "rect", &bg_attrs, true)?;
+        self.defs.push('\n')?;
+
+        self.defs.push_str(knockout.as_str())?;
+        self.defs.push_str("    </mask>\n")?;
+        Ok(Some(mask_id))
     }
 
     fn register_boolean_layer_blur_filter(
         &mut self,
         node: &NodeRecord,
         bounds: (f32, f32, f32, f32),
-    ) -> Option<String> {
-        let mut primitives = String::new();
+    ) -> DesignResult<Option<String>> {
+        let mut primitives = BudgetedStringBuf::new(self.budget)?;
         let mut cur_in = "SourceGraphic".to_owned();
         let mut step_idx = 0_usize;
-        let mut max_pad = 0.0_f32;
+        let mut blur_pad = 0.0_f32;
         append_layer_blur_primitives(
             node,
             &mut primitives,
             &mut cur_in,
             &mut step_idx,
-            &mut max_pad,
-        );
+            &mut blur_pad,
+        )?;
         if primitives.is_empty() {
-            return None;
+            return Ok(None);
         }
 
         let (bx, by, bw, bh) = bounds;
@@ -574,7 +981,7 @@ impl<'a> SvgExportContext<'a> {
             .strokes
             .iter()
             .filter(|s| s.paint.visible && s.paint.opacity > 0.0 && s.weight > 0.0)
-            .map(|s| s.weight.ceil() + 2.0)
+            .map(stroke_outer_pad)
             .filter(|pad| pad.is_finite())
             .fold(0.0_f32, f32::max);
         if max_stroke_pad > 0.0 {
@@ -618,14 +1025,13 @@ impl<'a> SvgExportContext<'a> {
                 _ => None,
             })
             .sum::<f32>()
-            .max(max_pad);
+            .max(blur_pad);
         min_x -= total_blur_pad;
         min_y -= total_blur_pad;
         max_x += total_blur_pad;
         max_y += total_blur_pad;
 
         let id = self.alloc_id("filter");
-        let mut def = String::new();
         let mut attrs = BTreeMap::new();
         attrs.insert("color-interpolation-filters", "sRGB".to_owned());
         attrs.insert("filterUnits", "userSpaceOnUse".to_owned());
@@ -634,52 +1040,55 @@ impl<'a> SvgExportContext<'a> {
         attrs.insert("width", fmt_f32((max_x - min_x).max(1.0)));
         attrs.insert("x", fmt_f32(min_x));
         attrs.insert("y", fmt_f32(min_y));
-        def.push_str("    ");
-        write_tag(&mut def, "filter", &attrs, false);
-        def.push('\n');
-        def.push_str(&primitives);
-        def.push_str("    </filter>\n");
-        self.defs.push(def);
-        Some(id)
+        self.defs.push_str("    ")?;
+        write_tag(&mut self.defs, "filter", &attrs, false)?;
+        self.defs.push('\n')?;
+        self.defs.push_str(primitives.as_str())?;
+        self.defs.push_str("    </filter>\n")?;
+        Ok(Some(id))
     }
 
     fn finish_effects_filter(
         &mut self,
-        primitives: String,
+        primitives: &BudgetedStringBuf<'_>,
         max_pad: f32,
         w: f32,
         h: f32,
-    ) -> Option<String> {
+    ) -> DesignResult<Option<String>> {
         if primitives.is_empty() {
-            return None;
+            return Ok(None);
         }
         let id = self.alloc_id("filter");
-        let mut def = String::new();
         let mut attrs = BTreeMap::new();
         attrs.insert("color-interpolation-filters", "sRGB".to_owned());
         attrs.insert("id", id.clone());
         if max_pad > 0.0 {
             let min_dim = w.min(h).max(1.0);
-            let pct = ((max_pad / min_dim) * 100.0).ceil().clamp(10.0, 500.0);
+            let pct = ((max_pad / min_dim) * 100.0).ceil().clamp(10.0, 2000.0);
             attrs.insert("height", format!("{}%", fmt_f32(100.0 + 2.0 * pct)));
             attrs.insert("width", format!("{}%", fmt_f32(100.0 + 2.0 * pct)));
             attrs.insert("x", format!("-{}%", fmt_f32(pct)));
             attrs.insert("y", format!("-{}%", fmt_f32(pct)));
         }
-        def.push_str("    ");
-        write_tag(&mut def, "filter", &attrs, false);
-        def.push('\n');
-        def.push_str(&primitives);
-        def.push_str("    </filter>\n");
-        self.defs.push(def);
-        Some(id)
+        self.defs.push_str("    ")?;
+        write_tag(&mut self.defs, "filter", &attrs, false)?;
+        self.defs.push('\n')?;
+        self.defs.push_str(primitives.as_str())?;
+        self.defs.push_str("    </filter>\n")?;
+        Ok(Some(id))
     }
 
-    fn register_effects_filter(&mut self, node: &NodeRecord, w: f32, h: f32) -> Option<String> {
-        let mut primitives = String::new();
+    fn register_effects_filter(
+        &mut self,
+        node: &NodeRecord,
+        w: f32,
+        h: f32,
+    ) -> DesignResult<Option<String>> {
+        let mut primitives = BudgetedStringBuf::new(self.budget)?;
         let mut cur_in = "SourceGraphic".to_owned();
         let mut step_idx = 0_usize;
-        let mut max_pad = 0.0_f32;
+        let mut shadow_pad = 0.0_f32;
+        let mut blur_pad = 0.0_f32;
 
         // Apply inner shadows before drop shadows so inner shadows clip to the node silhouette only.
         for effect in &node.effects {
@@ -703,18 +1112,18 @@ impl<'a> SvgExportContext<'a> {
                 off_attrs.insert("dy", fmt_f32(*offset_y));
                 off_attrs.insert("in", cur_in.clone());
                 off_attrs.insert("result", off_id.clone());
-                primitives.push_str("      ");
-                write_tag(&mut primitives, "feOffset", &off_attrs, true);
-                primitives.push('\n');
+                primitives.push_str("      ")?;
+                write_tag(&mut primitives, "feOffset", &off_attrs, true)?;
+                primitives.push('\n')?;
 
                 let bg_id = format!("is_bg_{i}");
                 let mut bg_attrs = BTreeMap::new();
                 bg_attrs.insert("flood-color", "#000000".to_owned());
                 bg_attrs.insert("flood-opacity", "1".to_owned());
                 bg_attrs.insert("result", bg_id.clone());
-                primitives.push_str("      ");
-                write_tag(&mut primitives, "feFlood", &bg_attrs, true);
-                primitives.push('\n');
+                primitives.push_str("      ")?;
+                write_tag(&mut primitives, "feFlood", &bg_attrs, true)?;
+                primitives.push('\n')?;
 
                 let inv_id = format!("is_inv_{i}");
                 let mut inv_attrs = BTreeMap::new();
@@ -722,9 +1131,9 @@ impl<'a> SvgExportContext<'a> {
                 inv_attrs.insert("in2", off_id);
                 inv_attrs.insert("operator", "out".to_owned());
                 inv_attrs.insert("result", inv_id.clone());
-                primitives.push_str("      ");
-                write_tag(&mut primitives, "feComposite", &inv_attrs, true);
-                primitives.push('\n');
+                primitives.push_str("      ")?;
+                write_tag(&mut primitives, "feComposite", &inv_attrs, true)?;
+                primitives.push('\n')?;
 
                 let blur_in = if spread.abs() > 1e-4 {
                     let spread_id = format!("is_spread_{i}");
@@ -740,9 +1149,9 @@ impl<'a> SvgExportContext<'a> {
                     );
                     sp_attrs.insert("radius", fmt_f32(spread.abs()));
                     sp_attrs.insert("result", spread_id.clone());
-                    primitives.push_str("      ");
-                    write_tag(&mut primitives, "feMorphology", &sp_attrs, true);
-                    primitives.push('\n');
+                    primitives.push_str("      ")?;
+                    write_tag(&mut primitives, "feMorphology", &sp_attrs, true)?;
+                    primitives.push('\n')?;
                     spread_id
                 } else {
                     inv_id
@@ -753,18 +1162,18 @@ impl<'a> SvgExportContext<'a> {
                 blur_attrs.insert("in", blur_in);
                 blur_attrs.insert("result", blur_id.clone());
                 blur_attrs.insert("stdDeviation", fmt_f32((radius * 0.5).max(0.0)));
-                primitives.push_str("      ");
-                write_tag(&mut primitives, "feGaussianBlur", &blur_attrs, true);
-                primitives.push('\n');
+                primitives.push_str("      ")?;
+                write_tag(&mut primitives, "feGaussianBlur", &blur_attrs, true)?;
+                primitives.push('\n')?;
 
                 let col_id = format!("is_col_{i}");
                 let mut col_attrs = BTreeMap::new();
                 col_attrs.insert("flood-color", color_hex_rgb(*color));
                 col_attrs.insert("flood-opacity", fmt_f32(color.a.clamp(0.0, 1.0)));
                 col_attrs.insert("result", col_id.clone());
-                primitives.push_str("      ");
-                write_tag(&mut primitives, "feFlood", &col_attrs, true);
-                primitives.push('\n');
+                primitives.push_str("      ")?;
+                write_tag(&mut primitives, "feFlood", &col_attrs, true)?;
+                primitives.push('\n')?;
 
                 let tinted_id = format!("is_tinted_{i}");
                 let mut tint_attrs = BTreeMap::new();
@@ -772,9 +1181,9 @@ impl<'a> SvgExportContext<'a> {
                 tint_attrs.insert("in2", blur_id);
                 tint_attrs.insert("operator", "in".to_owned());
                 tint_attrs.insert("result", tinted_id.clone());
-                primitives.push_str("      ");
-                write_tag(&mut primitives, "feComposite", &tint_attrs, true);
-                primitives.push('\n');
+                primitives.push_str("      ")?;
+                write_tag(&mut primitives, "feComposite", &tint_attrs, true)?;
+                primitives.push('\n')?;
 
                 let out_id = format!("is_out_{i}");
                 let mut out_attrs = BTreeMap::new();
@@ -782,9 +1191,17 @@ impl<'a> SvgExportContext<'a> {
                 out_attrs.insert("in2", cur_in);
                 out_attrs.insert("operator", "atop".to_owned());
                 out_attrs.insert("result", out_id.clone());
-                primitives.push_str("      ");
-                write_tag(&mut primitives, "feComposite", &out_attrs, true);
-                primitives.push('\n');
+                primitives.push_str("      ")?;
+                write_tag(&mut primitives, "feComposite", &out_attrs, true)?;
+                primitives.push('\n')?;
+
+                let pad = offset_x.abs().max(offset_y.abs())
+                    + (radius * 1.5).max(0.0)
+                    + spread.abs()
+                    + 4.0;
+                if pad.is_finite() {
+                    shadow_pad = shadow_pad.max(pad);
+                }
 
                 cur_in = out_id;
             }
@@ -814,7 +1231,10 @@ impl<'a> SvgExportContext<'a> {
             })
             .collect();
 
-        if drop_shadows.len() == 1 {
+        if drop_shadows.len() == 1
+            && drop_shadows[0].spread.abs() <= 1e-4
+            && drop_shadows[0].show_shadow_behind_node
+        {
             let ds = &drop_shadows[0];
             let i = step_idx;
             step_idx += 1;
@@ -827,18 +1247,18 @@ impl<'a> SvgExportContext<'a> {
             attrs.insert("in", cur_in);
             attrs.insert("result", out_id.clone());
             attrs.insert("stdDeviation", fmt_f32((ds.radius * 0.5).max(0.0)));
-            primitives.push_str("      ");
-            write_tag(&mut primitives, "feDropShadow", &attrs, true);
-            primitives.push('\n');
+            primitives.push_str("      ")?;
+            write_tag(&mut primitives, "feDropShadow", &attrs, true)?;
+            primitives.push('\n')?;
             cur_in = out_id;
             let pad = ds.offset_x.abs().max(ds.offset_y.abs())
                 + (ds.radius * 1.5).max(0.0)
                 + ds.spread.abs()
-                + 2.0;
+                + 4.0;
             if pad.is_finite() {
-                max_pad = max_pad.max(pad);
+                shadow_pad = shadow_pad.max(pad);
             }
-        } else if drop_shadows.len() > 1 {
+        } else if !drop_shadows.is_empty() {
             let base_in = cur_in;
             let mut shadow_results = Vec::with_capacity(drop_shadows.len());
             for ds in &drop_shadows {
@@ -852,14 +1272,14 @@ impl<'a> SvgExportContext<'a> {
                     &prefix,
                     Some(&out_id),
                     ds,
-                );
+                )?;
                 shadow_results.push(out_id);
                 let pad = ds.offset_x.abs().max(ds.offset_y.abs())
                     + (ds.radius * 1.5).max(0.0)
                     + ds.spread.abs()
-                    + 2.0;
+                    + 4.0;
                 if pad.is_finite() {
-                    max_pad = max_pad.max(pad);
+                    shadow_pad = shadow_pad.max(pad);
                 }
             }
             let merge_idx = step_idx;
@@ -867,22 +1287,22 @@ impl<'a> SvgExportContext<'a> {
             let merge_id = format!("ds_merge_{merge_idx}");
             let mut m_attrs = BTreeMap::new();
             m_attrs.insert("result", merge_id.clone());
-            primitives.push_str("      ");
-            write_tag(&mut primitives, "feMerge", &m_attrs, false);
-            primitives.push('\n');
+            primitives.push_str("      ")?;
+            write_tag(&mut primitives, "feMerge", &m_attrs, false)?;
+            primitives.push('\n')?;
             for sh_id in shadow_results {
                 let mut mn_attrs = BTreeMap::new();
                 mn_attrs.insert("in", sh_id);
-                primitives.push_str("        ");
-                write_tag(&mut primitives, "feMergeNode", &mn_attrs, true);
-                primitives.push('\n');
+                primitives.push_str("        ")?;
+                write_tag(&mut primitives, "feMergeNode", &mn_attrs, true)?;
+                primitives.push('\n')?;
             }
             let mut base_mn_attrs = BTreeMap::new();
             base_mn_attrs.insert("in", base_in);
-            primitives.push_str("        ");
-            write_tag(&mut primitives, "feMergeNode", &base_mn_attrs, true);
-            primitives.push('\n');
-            primitives.push_str("      </feMerge>\n");
+            primitives.push_str("        ")?;
+            write_tag(&mut primitives, "feMergeNode", &base_mn_attrs, true)?;
+            primitives.push('\n')?;
+            primitives.push_str("      </feMerge>\n")?;
             cur_in = merge_id;
         }
 
@@ -891,63 +1311,260 @@ impl<'a> SvgExportContext<'a> {
             &mut primitives,
             &mut cur_in,
             &mut step_idx,
-            &mut max_pad,
-        );
+            &mut blur_pad,
+        )?;
 
-        self.finish_effects_filter(primitives, max_pad, w, h)
+        self.finish_effects_filter(&primitives, shadow_pad + blur_pad, w, h)
     }
 
-    fn image_data_uri(&self, asset_hash: &str) -> Option<(String, Option<(u32, u32)>)> {
-        let bytes = self.assets.get_asset(asset_hash)?;
-        let mime = detect_image_mime(bytes)?;
-        let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+    fn register_embedded_image(
+        &mut self,
+        asset_hash: &str,
+        node_id: &str,
+    ) -> DesignResult<Option<EmbeddedImageRef>> {
+        if let Some(existing) = self.embedded_images.get(asset_hash) {
+            return Ok(Some(existing.clone()));
+        }
+        let Some(bytes) = self.assets.get_asset(asset_hash) else {
+            return Ok(None);
+        };
+        let Some(mime) = detect_image_mime(bytes) else {
+            self.diagnostics.push(CapabilityDiagnostic {
+                code: "UnsupportedImageFormat".to_owned(),
+                node_id: Some(node_id.to_owned()),
+                message: format!("unrecognized image format for asset `{asset_hash}`"),
+            });
+            return Ok(None);
+        };
         let dims = ImageReader::new(Cursor::new(bytes))
             .with_guessed_format()
             .ok()
-            .and_then(|r| r.into_dimensions().ok());
-        Some((format!("data:{mime};base64,{b64}"), dims))
+            .and_then(|r| r.into_dimensions().ok())
+            .filter(|&(iw, ih)| iw > 0 && ih > 0);
+
+        let b64_len = bytes
+            .len()
+            .div_ceil(3)
+            .checked_mul(4)
+            .ok_or(DesignError::LimitExceeded {
+                limit: "MAX_PEAK_REQUEST_BYTES",
+                actual: u64::MAX,
+                max: self.budget.limit_bytes() as u64,
+            })?;
+        let mut b64_res = self.budget.try_reserve(b64_len)?;
+        let mut b64 = String::new();
+        b64.reserve_exact(b64_len);
+        if b64.capacity() != b64_res.bytes() {
+            b64_res.resize(b64.capacity())?;
+        }
+        base64::engine::general_purpose::STANDARD.encode_string(bytes, &mut b64);
+        if b64.capacity() != b64_res.bytes() {
+            b64_res.resize(b64.capacity())?;
+        }
+
+        let def_id = self.alloc_id("img-asset");
+        self.defs.push_str("    <image")?;
+        if let Some((_, ih)) = dims {
+            self.defs.push_str(&format!(" height=\"{ih}\""))?;
+        }
+        self.defs.push_str(" href=\"data:")?;
+        self.defs.push_str(mime)?;
+        self.defs.push_str(";base64,")?;
+        self.defs.push_str(&b64)?;
+        self.defs.push_str("\" id=\"")?;
+        self.defs.push_str(&def_id)?;
+        self.defs.push_str("\" preserveAspectRatio=\"none\"")?;
+        if let Some((iw, _)) = dims {
+            self.defs.push_str(&format!(" width=\"{iw}\""))?;
+        }
+        self.defs.push_str(" x=\"0\" y=\"0\"/>\n")?;
+        drop(b64);
+        drop(b64_res);
+
+        let info = EmbeddedImageRef { def_id, dims };
+        self.embedded_images
+            .insert(asset_hash.to_owned(), info.clone());
+        Ok(Some(info))
+    }
+
+    fn register_image_filters_def(
+        &mut self,
+        filters: ImageFilters,
+        node_id: &str,
+    ) -> DesignResult<Option<String>> {
+        let exposure_mul = 2.0_f32.powf(filters.exposure.clamp(-4.0, 4.0));
+        let contrast_mul = (1.0 + filters.contrast.clamp(-1.0, 1.0)).max(0.0);
+        let sat_mul = (1.0 + filters.saturation.clamp(-1.0, 1.0)).max(0.0);
+        let temp = filters.temperature.clamp(-1.0, 1.0) * 0.15;
+        let tint = filters.tint.clamp(-1.0, 1.0) * 0.15;
+        let highlights = filters.highlights.clamp(-1.0, 1.0) * 0.25;
+        let shadows = filters.shadows.clamp(-1.0, 1.0) * 0.25;
+
+        let has_linear = (exposure_mul - 1.0).abs() > 1e-5
+            || (contrast_mul - 1.0).abs() > 1e-5
+            || (sat_mul - 1.0).abs() > 1e-5
+            || temp.abs() > 1e-5
+            || tint.abs() > 1e-5;
+        let has_tone = highlights.abs() > 1e-5 || shadows.abs() > 1e-5;
+        if !has_linear && !has_tone {
+            return Ok(None);
+        }
+
+        let id = self.alloc_id("img-filter");
+        let mut f_attrs = BTreeMap::new();
+        f_attrs.insert("color-interpolation-filters", "sRGB".to_owned());
+        f_attrs.insert("height", "100%".to_owned());
+        f_attrs.insert("id", id.clone());
+        f_attrs.insert("width", "100%".to_owned());
+        f_attrs.insert("x", "0%".to_owned());
+        f_attrs.insert("y", "0%".to_owned());
+        self.defs.push_str("    ")?;
+        write_tag(&mut self.defs, "filter", &f_attrs, false)?;
+        self.defs.push('\n')?;
+
+        let mut cur_in = "SourceGraphic".to_owned();
+        if has_linear {
+            let ec = exposure_mul * contrast_mul;
+            let c_off = 0.5 * (1.0 - contrast_mul);
+            let inv_s = 1.0 - sat_mul;
+            let lr = 0.2126_f32;
+            let lg = 0.7152_f32;
+            let lb = 0.0722_f32;
+            let matrix = [
+                ec * (lr * inv_s + sat_mul),
+                ec * (lg * inv_s),
+                ec * (lb * inv_s),
+                0.0,
+                c_off + temp,
+                ec * (lr * inv_s),
+                ec * (lg * inv_s + sat_mul),
+                ec * (lb * inv_s),
+                0.0,
+                c_off + tint,
+                ec * (lr * inv_s),
+                ec * (lg * inv_s),
+                ec * (lb * inv_s + sat_mul),
+                0.0,
+                c_off - temp,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                0.0,
+            ];
+            let values = matrix
+                .iter()
+                .map(|v| fmt_f32(*v))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let mut cm_attrs = BTreeMap::new();
+            cm_attrs.insert("in", cur_in);
+            cm_attrs.insert("result", "cm".to_owned());
+            cm_attrs.insert("type", "matrix".to_owned());
+            cm_attrs.insert("values", values);
+            self.defs.push_str("      ")?;
+            write_tag(&mut self.defs, "feColorMatrix", &cm_attrs, true)?;
+            self.defs.push('\n')?;
+            cur_in = "cm".to_owned();
+        }
+
+        if has_tone {
+            self.diagnostics.push(CapabilityDiagnostic {
+                code: "SvgFilterApproximation".to_owned(),
+                node_id: Some(node_id.to_owned()),
+                message:
+                    "image highlights/shadows filter approximated via per-channel SVG transfer curve"
+                        .to_owned(),
+            });
+            const SAMPLES: usize = 17;
+            let mut table = Vec::with_capacity(SAMPLES);
+            for i in 0..SAMPLES {
+                let t = i as f32 / (SAMPLES - 1) as f32;
+                let adj = if t > 0.5 {
+                    t + highlights * (t - 0.5) * 2.0
+                } else {
+                    t + shadows * (0.5 - t) * 2.0
+                };
+                table.push(fmt_f32(adj.clamp(0.0, 1.0)));
+            }
+            let table_str = table.join(" ");
+            let mut ct_attrs = BTreeMap::new();
+            ct_attrs.insert("in", cur_in);
+            self.defs.push_str("      ")?;
+            write_tag(&mut self.defs, "feComponentTransfer", &ct_attrs, false)?;
+            self.defs.push('\n')?;
+            for tag in ["feFuncR", "feFuncG", "feFuncB"] {
+                let mut fn_attrs = BTreeMap::new();
+                fn_attrs.insert("tableValues", table_str.clone());
+                fn_attrs.insert("type", "table".to_owned());
+                self.defs.push_str("        ")?;
+                write_tag(&mut self.defs, tag, &fn_attrs, true)?;
+                self.defs.push('\n')?;
+            }
+            self.defs.push_str("      </feComponentTransfer>\n")?;
+        }
+
+        self.defs.push_str("    </filter>\n")?;
+        Ok(Some(id))
     }
 
     fn register_tile_image_pattern(
         &mut self,
         asset_hash: &str,
         scaling_factor: f32,
+        filters: Option<ImageFilters>,
         w: f32,
         h: f32,
-    ) -> Option<String> {
-        let (data_uri, dims) = self.image_data_uri(asset_hash)?;
+        node_id: &str,
+    ) -> DesignResult<Option<String>> {
+        let Some(img_ref) = self.register_embedded_image(asset_hash, node_id)? else {
+            return Ok(None);
+        };
         let sf = if scaling_factor.is_finite() && scaling_factor > 0.0 {
             scaling_factor
         } else {
             1.0
         };
-        let (iw, ih) = dims.unwrap_or((w.round().max(1.0) as u32, h.round().max(1.0) as u32));
+        let (iw, ih) = img_ref
+            .dims
+            .unwrap_or((w.round().max(1.0) as u32, h.round().max(1.0) as u32));
         let pat_w = (iw as f32 * sf).max(1.0);
         let pat_h = (ih as f32 * sf).max(1.0);
+        let filter_id = match filters {
+            Some(f) if !image_filters_are_identity(f) => {
+                self.register_image_filters_def(f, node_id)?
+            }
+            _ => None,
+        };
 
         let id = self.alloc_id("pat");
-        let mut def = String::new();
         let mut p_attrs = BTreeMap::new();
         p_attrs.insert("height", fmt_f32(pat_h));
         p_attrs.insert("id", id.clone());
         p_attrs.insert("patternUnits", "userSpaceOnUse".to_owned());
         p_attrs.insert("width", fmt_f32(pat_w));
-        def.push_str("    ");
-        write_tag(&mut def, "pattern", &p_attrs, false);
-        def.push('\n');
+        self.defs.push_str("    ")?;
+        write_tag(&mut self.defs, "pattern", &p_attrs, false)?;
+        self.defs.push('\n')?;
 
-        let mut img_attrs = BTreeMap::new();
-        img_attrs.insert("height", fmt_f32(pat_h));
-        img_attrs.insert("href", data_uri);
-        img_attrs.insert("width", fmt_f32(pat_w));
-        img_attrs.insert("x", "0".to_owned());
-        img_attrs.insert("y", "0".to_owned());
-        def.push_str("      ");
-        write_tag(&mut def, "image", &img_attrs, true);
-        def.push('\n');
-        def.push_str("    </pattern>\n");
-        self.defs.push(def);
-        Some(id)
+        let mut use_attrs = BTreeMap::new();
+        if let Some(fid) = filter_id {
+            use_attrs.insert("filter", format!("url(#{fid})"));
+        }
+        use_attrs.insert("href", format!("#{}", img_ref.def_id));
+        let sx = pat_w / (iw.max(1) as f32);
+        let sy = pat_h / (ih.max(1) as f32);
+        if (sx - 1.0).abs() > 1e-4 || (sy - 1.0).abs() > 1e-4 {
+            use_attrs.insert(
+                "transform",
+                format!("scale({} {})", fmt_f32(sx), fmt_f32(sy)),
+            );
+        }
+        self.defs.push_str("      ")?;
+        write_tag(&mut self.defs, "use", &use_attrs, true)?;
+        self.defs.push('\n')?;
+        self.defs.push_str("    </pattern>\n")?;
+        Ok(Some(id))
     }
 
     fn register_paint_server(
@@ -955,9 +1572,10 @@ impl<'a> SvgExportContext<'a> {
         paint: &Paint,
         w: f32,
         h: f32,
-    ) -> Option<(String, Option<f32>)> {
+        node_id: &str,
+    ) -> DesignResult<Option<(String, Option<f32>)>> {
         if !paint.visible || paint.opacity <= 0.0 {
-            return None;
+            return Ok(None);
         }
         let opacity = paint.opacity.clamp(0.0, 1.0);
         match &paint.kind {
@@ -968,36 +1586,82 @@ impl<'a> SvgExportContext<'a> {
                 } else {
                     None
                 };
-                Some((color_hex_rgb(*color), opt_a))
+                Ok(Some((color_hex_rgb(*color), opt_a)))
             }
             PaintKind::GradientLinear { stops, transform } => {
-                let id = self.register_linear_gradient(stops, *transform, opacity)?;
-                Some((format!("url(#{id})"), None))
+                let Some(id) = self.register_linear_gradient(stops, *transform, opacity, w, h)?
+                else {
+                    return Ok(None);
+                };
+                Ok(Some((format!("url(#{id})"), None)))
             }
             PaintKind::GradientRadial { stops, transform } => {
-                let id = self.register_radial_gradient(stops, *transform, opacity)?;
-                Some((format!("url(#{id})"), None))
+                let Some(id) = self.register_radial_gradient(stops, *transform, opacity, w, h)?
+                else {
+                    return Ok(None);
+                };
+                Ok(Some((format!("url(#{id})"), None)))
             }
             PaintKind::Image {
                 asset_hash,
                 scale_mode: ImageScaleMode::Tile,
                 scaling_factor,
+                filters,
                 ..
             } => {
-                let id = self.register_tile_image_pattern(asset_hash, *scaling_factor, w, h)?;
+                let Some(id) = self.register_tile_image_pattern(
+                    asset_hash,
+                    *scaling_factor,
+                    *filters,
+                    w,
+                    h,
+                    node_id,
+                )?
+                else {
+                    return Ok(None);
+                };
                 let opt_a = if (opacity - 1.0).abs() > 1e-4 {
                     Some(opacity)
                 } else {
                     None
                 };
-                Some((format!("url(#{id})"), opt_a))
+                Ok(Some((format!("url(#{id})"), opt_a)))
+            }
+            PaintKind::Pattern { .. } => {
+                self.diagnostics.push(CapabilityDiagnostic {
+                    code: "UnsupportedPaintDiagnostic".to_owned(),
+                    node_id: Some(node_id.to_owned()),
+                    message: "pattern paint is unsupported during SVG export".to_owned(),
+                });
+                Ok(None)
+            }
+            PaintKind::Video { .. } => {
+                self.diagnostics.push(CapabilityDiagnostic {
+                    code: "UnsupportedPaintDiagnostic".to_owned(),
+                    node_id: Some(node_id.to_owned()),
+                    message: "video paint is unsupported during SVG export".to_owned(),
+                });
+                Ok(None)
+            }
+            PaintKind::Custom { kind, .. } => {
+                self.diagnostics.push(CapabilityDiagnostic {
+                    code: "UnsupportedPaintDiagnostic".to_owned(),
+                    node_id: Some(node_id.to_owned()),
+                    message: format!("custom paint `{kind}` is unsupported during SVG export"),
+                });
+                Ok(None)
             }
             PaintKind::GradientAngular { .. }
             | PaintKind::GradientDiamond { .. }
-            | PaintKind::Image { .. }
-            | PaintKind::Pattern { .. }
-            | PaintKind::Video { .. }
-            | PaintKind::Custom { .. } => None,
+            | PaintKind::Image { .. } => {
+                self.diagnostics.push(CapabilityDiagnostic {
+                    code: "UnsupportedPaintDiagnostic".to_owned(),
+                    node_id: Some(node_id.to_owned()),
+                    message: "paint kind is unsupported as a direct SVG stroke paint server"
+                        .to_owned(),
+                });
+                Ok(None)
+            }
         }
     }
 
@@ -1006,51 +1670,76 @@ impl<'a> SvgExportContext<'a> {
         stops: &[GradientStop],
         transform: Transform2D,
         opacity: f32,
-    ) -> Option<String> {
+        w: f32,
+        h: f32,
+    ) -> DesignResult<Option<String>> {
         if stops.is_empty() {
-            return None;
+            return Ok(None);
         }
         let id = self.alloc_id("grad");
-        let (x1, y1, x2, y2) = linear_gradient_endpoints(transform);
-        let mut def = String::new();
+        let (a, b, c, d, e, f) = grad_to_node_matrix(transform, w.max(1e-4), h.max(1e-4));
+        let grad_ts = Transform2D {
+            m00: a,
+            m01: c,
+            m02: e,
+            m10: b,
+            m11: d,
+            m12: f,
+        };
         let mut attrs = BTreeMap::new();
+        if let Some(ts_attr) = format_svg_transform2d(grad_ts) {
+            attrs.insert("gradientTransform", ts_attr);
+        }
+        attrs.insert("gradientUnits", "userSpaceOnUse".to_owned());
         attrs.insert("id", id.clone());
-        attrs.insert("x1", fmt_f32(x1));
-        attrs.insert("x2", fmt_f32(x2));
-        attrs.insert("y1", fmt_f32(y1));
-        attrs.insert("y2", fmt_f32(y2));
-        def.push_str("    ");
-        write_tag(&mut def, "linearGradient", &attrs, false);
-        def.push('\n');
-        emit_gradient_stops(&mut def, stops, opacity);
-        def.push_str("    </linearGradient>\n");
-        self.defs.push(def);
-        Some(id)
+        attrs.insert("x1", "0".to_owned());
+        attrs.insert("x2", "1".to_owned());
+        attrs.insert("y1", "0.5".to_owned());
+        attrs.insert("y2", "0.5".to_owned());
+        self.defs.push_str("    ")?;
+        write_tag(&mut self.defs, "linearGradient", &attrs, false)?;
+        self.defs.push('\n')?;
+        emit_gradient_stops(&mut self.defs, stops, opacity)?;
+        self.defs.push_str("    </linearGradient>\n")?;
+        Ok(Some(id))
     }
 
     fn register_radial_gradient(
         &mut self,
         stops: &[GradientStop],
-        _transform: Transform2D,
+        transform: Transform2D,
         opacity: f32,
-    ) -> Option<String> {
+        w: f32,
+        h: f32,
+    ) -> DesignResult<Option<String>> {
         if stops.is_empty() {
-            return None;
+            return Ok(None);
         }
         let id = self.alloc_id("grad");
-        let mut def = String::new();
+        let (a, b, c, d, e, f) = grad_to_node_matrix(transform, w.max(1e-4), h.max(1e-4));
+        let grad_ts = Transform2D {
+            m00: a,
+            m01: c,
+            m02: e,
+            m10: b,
+            m11: d,
+            m12: f,
+        };
         let mut attrs = BTreeMap::new();
         attrs.insert("cx", "0.5".to_owned());
         attrs.insert("cy", "0.5".to_owned());
+        if let Some(ts_attr) = format_svg_transform2d(grad_ts) {
+            attrs.insert("gradientTransform", ts_attr);
+        }
+        attrs.insert("gradientUnits", "userSpaceOnUse".to_owned());
         attrs.insert("id", id.clone());
         attrs.insert("r", "0.5".to_owned());
-        def.push_str("    ");
-        write_tag(&mut def, "radialGradient", &attrs, false);
-        def.push('\n');
-        emit_gradient_stops(&mut def, stops, opacity);
-        def.push_str("    </radialGradient>\n");
-        self.defs.push(def);
-        Some(id)
+        self.defs.push_str("    ")?;
+        write_tag(&mut self.defs, "radialGradient", &attrs, false)?;
+        self.defs.push('\n')?;
+        emit_gradient_stops(&mut self.defs, stops, opacity)?;
+        self.defs.push_str("    </radialGradient>\n")?;
+        Ok(Some(id))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1059,63 +1748,168 @@ impl<'a> SvgExportContext<'a> {
         node: &NodeRecord,
         w: f32,
         h: f32,
+        paint_rect: Option<(f32, f32, f32, f32)>,
         asset_hash: &str,
         scale_mode: ImageScaleMode,
+        image_transform: Option<Transform2D>,
         scaling_factor: f32,
+        filters: Option<ImageFilters>,
         opacity: f32,
         blend_mode: BlendMode,
-        out: &mut String,
+        clip_to_node: bool,
+        out: &mut BudgetedStringBuf<'a>,
         depth: usize,
     ) -> DesignResult<()> {
         if scale_mode == ImageScaleMode::Tile {
-            if let Some(pat_id) = self.register_tile_image_pattern(asset_hash, scaling_factor, w, h)
-            {
+            if let Some(pat_id) = self.register_tile_image_pattern(
+                asset_hash,
+                scaling_factor,
+                filters,
+                w,
+                h,
+                node.id.as_str(),
+            )? {
                 let mut attrs = BTreeMap::new();
                 attrs.insert("fill", format!("url(#{pat_id})"));
                 if (opacity - 1.0).abs() > 1e-4 {
                     attrs.insert("fill-opacity", fmt_f32(opacity));
                 }
-                if let Some(css_blend) = blend_mode_to_css(blend_mode) {
+                if let Some(css_blend) = self.blend_mode_to_css_with_diag(blend_mode, &node.id) {
                     attrs.insert("style", format!("mix-blend-mode:{css_blend}"));
                 }
-                let _ = emit_geometry_element(node, w, h, attrs, out, depth)?;
+                if let Some((rx, ry, rw, rh)) = paint_rect {
+                    attrs.insert("height", fmt_f32(rh.max(0.0)));
+                    attrs.insert("width", fmt_f32(rw.max(0.0)));
+                    attrs.insert("x", fmt_f32(rx));
+                    attrs.insert("y", fmt_f32(ry));
+                    write_indent(out, depth)?;
+                    write_tag(out, "rect", &attrs, true)?;
+                    out.push('\n')?;
+                } else {
+                    let _ = emit_geometry_element(node, w, h, attrs, out, depth)?;
+                }
             }
             return Ok(());
         }
 
-        let Some((data_uri, _)) = self.image_data_uri(asset_hash) else {
+        let Some(img_ref) = self.register_embedded_image(asset_hash, node.id.as_str())? else {
             return Ok(());
         };
-        let par = match scale_mode {
-            ImageScaleMode::Fit => "xMidYMid meet",
-            ImageScaleMode::Fill | ImageScaleMode::Crop | ImageScaleMode::Tile => "xMidYMid slice",
+        if w <= 0.0 || h <= 0.0 {
+            return Ok(());
+        }
+        let (iw, ih) = img_ref.dims.map_or((w.max(1.0), h.max(1.0)), |(a, b)| {
+            (a.max(1) as f32, b.max(1) as f32)
+        });
+        let img_ts = match scale_mode {
+            ImageScaleMode::Fill => {
+                let s = (w / iw).max(h / ih);
+                let tx = (w - iw * s) * 0.5;
+                let ty = (h - ih * s) * 0.5;
+                Transform2D {
+                    m00: s,
+                    m01: 0.0,
+                    m02: tx,
+                    m10: 0.0,
+                    m11: s,
+                    m12: ty,
+                }
+            }
+            ImageScaleMode::Fit => {
+                let s = (w / iw).min(h / ih);
+                let tx = (w - iw * s) * 0.5;
+                let ty = (h - ih * s) * 0.5;
+                Transform2D {
+                    m00: s,
+                    m01: 0.0,
+                    m02: tx,
+                    m10: 0.0,
+                    m11: s,
+                    m12: ty,
+                }
+            }
+            ImageScaleMode::Crop => {
+                let base = image_transform
+                    .and_then(invert_transform2d)
+                    .unwrap_or_else(Transform2D::identity);
+                let box_scale = Transform2D {
+                    m00: w.max(1e-4),
+                    m01: 0.0,
+                    m02: 0.0,
+                    m10: 0.0,
+                    m11: h.max(1e-4),
+                    m12: 0.0,
+                };
+                let inv_img = Transform2D {
+                    m00: 1.0 / iw,
+                    m01: 0.0,
+                    m02: 0.0,
+                    m10: 0.0,
+                    m11: 1.0 / ih,
+                    m12: 0.0,
+                };
+                compose_transform2d(compose_transform2d(box_scale, base), inv_img)
+            }
+            ImageScaleMode::Tile => unreachable!(),
         };
-        let needs_clip = !is_plain_unrounded_rect(node);
+
+        let filter_id = match filters {
+            Some(f) if !image_filters_are_identity(f) => {
+                self.register_image_filters_def(f, node.id.as_str())?
+            }
+            _ => None,
+        };
+
+        let needs_clip = clip_to_node
+            && (matches!(scale_mode, ImageScaleMode::Fill | ImageScaleMode::Crop)
+                || !is_plain_unrounded_rect(node));
         let clip_id = if needs_clip {
-            self.register_clip_path(node, w, h)?
+            let Some(cid) = self.register_clip_path(node, w, h)? else {
+                return Ok(());
+            };
+            Some(cid)
         } else {
             None
         };
+        let css_blend = self.blend_mode_to_css_with_diag(blend_mode, &node.id);
 
-        let mut attrs = BTreeMap::new();
+        let mut use_attrs = BTreeMap::new();
+        if let Some(fid) = filter_id {
+            use_attrs.insert("filter", format!("url(#{fid})"));
+        }
+        use_attrs.insert("href", format!("#{}", img_ref.def_id));
+        if let Some(ts_attr) = format_svg_transform2d(img_ts) {
+            use_attrs.insert("transform", ts_attr);
+        }
+
         if let Some(cid) = clip_id {
-            attrs.insert("clip-path", format!("url(#{cid})"));
+            let mut g_attrs = BTreeMap::new();
+            g_attrs.insert("clip-path", format!("url(#{cid})"));
+            if (opacity - 1.0).abs() > 1e-4 {
+                g_attrs.insert("opacity", fmt_f32(opacity));
+            }
+            if let Some(cb) = css_blend {
+                g_attrs.insert("style", format!("mix-blend-mode:{cb}"));
+            }
+            write_indent(out, depth)?;
+            write_tag(out, "g", &g_attrs, false)?;
+            out.push('\n')?;
+            write_indent(out, depth + 1)?;
+            write_tag(out, "use", &use_attrs, true)?;
+            out.push('\n')?;
+            write_indent(out, depth)?;
+            out.push_str("</g>\n")?;
+        } else {
+            if (opacity - 1.0).abs() > 1e-4 {
+                use_attrs.insert("opacity", fmt_f32(opacity));
+            }
+            if let Some(cb) = css_blend {
+                use_attrs.insert("style", format!("mix-blend-mode:{cb}"));
+            }
+            write_indent(out, depth)?;
+            write_tag(out, "use", &use_attrs, true)?;
+            out.push('\n')?;
         }
-        attrs.insert("height", fmt_f32(h.max(0.0)));
-        attrs.insert("href", data_uri);
-        if (opacity - 1.0).abs() > 1e-4 {
-            attrs.insert("opacity", fmt_f32(opacity));
-        }
-        attrs.insert("preserveAspectRatio", par.to_owned());
-        if let Some(css_blend) = blend_mode_to_css(blend_mode) {
-            attrs.insert("style", format!("mix-blend-mode:{css_blend}"));
-        }
-        attrs.insert("width", fmt_f32(w.max(0.0)));
-        attrs.insert("x", "0".to_owned());
-        attrs.insert("y", "0".to_owned());
-        write_indent(out, depth);
-        write_tag(out, "image", &attrs, true);
-        out.push('\n');
         Ok(())
     }
 
@@ -1125,17 +1919,23 @@ impl<'a> SvgExportContext<'a> {
         node: &NodeRecord,
         w: f32,
         h: f32,
+        extent_rect: (f32, f32, f32, f32),
         stops: &[GradientStop],
         transform: Transform2D,
         opacity: f32,
         blend_mode: BlendMode,
-        out: &mut String,
+        clip_to_node: bool,
+        out: &mut BudgetedStringBuf<'a>,
         depth: usize,
     ) -> DesignResult<()> {
         if stops.is_empty() || w <= 0.0 || h <= 0.0 {
             return Ok(());
         }
-        let clip_id = self.register_clip_path(node, w, h)?;
+        let clip_id = if clip_to_node {
+            self.register_clip_path(node, w, h)?
+        } else {
+            None
+        };
         let (a, b, c, d, e, f) = grad_to_node_matrix(transform, w, h);
         let matrix_str = format!(
             "matrix({} {} {} {} {} {})",
@@ -1146,7 +1946,7 @@ impl<'a> SvgExportContext<'a> {
             fmt_f32(e),
             fmt_f32(f),
         );
-        let r = grad_extent_radius(transform);
+        let r = grad_extent_radius_for_rect(transform, extent_rect, w, h);
         let quadrants = [
             (
                 (0.75_f32, 0.75_f32),
@@ -1191,16 +1991,15 @@ impl<'a> SvgExportContext<'a> {
             g_attrs.insert("clip-path", format!("url(#{cid})"));
         }
         g_attrs.insert("data-gradient-kind", "diamond".to_owned());
-        if let Some(css_blend) = blend_mode_to_css(blend_mode) {
+        if let Some(css_blend) = self.blend_mode_to_css_with_diag(blend_mode, &node.id) {
             g_attrs.insert("style", format!("mix-blend-mode:{css_blend}"));
         }
-        write_indent(out, depth);
-        write_tag(out, "g", &g_attrs, false);
-        out.push('\n');
+        write_indent(out, depth)?;
+        write_tag(out, "g", &g_attrs, false)?;
+        out.push('\n')?;
 
         for ((x2, y2), poly) in quadrants {
             let gid = self.alloc_id("grad");
-            let mut def = String::new();
             let mut lg_attrs = BTreeMap::new();
             lg_attrs.insert("gradientTransform", matrix_str.clone());
             lg_attrs.insert("gradientUnits", "userSpaceOnUse".to_owned());
@@ -1209,12 +2008,11 @@ impl<'a> SvgExportContext<'a> {
             lg_attrs.insert("x2", fmt_f32(x2));
             lg_attrs.insert("y1", "0.5".to_owned());
             lg_attrs.insert("y2", fmt_f32(y2));
-            def.push_str("    ");
-            write_tag(&mut def, "linearGradient", &lg_attrs, false);
-            def.push('\n');
-            emit_gradient_stops(&mut def, stops, opacity);
-            def.push_str("    </linearGradient>\n");
-            self.defs.push(def);
+            self.defs.push_str("    ")?;
+            write_tag(&mut self.defs, "linearGradient", &lg_attrs, false)?;
+            self.defs.push('\n')?;
+            emit_gradient_stops(&mut self.defs, stops, opacity)?;
+            self.defs.push_str("    </linearGradient>\n")?;
 
             let p0 = grad_point_to_node(transform, poly[0].0, poly[0].1, w, h);
             let p1 = grad_point_to_node(transform, poly[1].0, poly[1].1, w, h);
@@ -1234,13 +2032,13 @@ impl<'a> SvgExportContext<'a> {
             let mut p_attrs = BTreeMap::new();
             p_attrs.insert("d", d_attr);
             p_attrs.insert("fill", format!("url(#{gid})"));
-            write_indent(out, depth + 1);
-            write_tag(out, "path", &p_attrs, true);
-            out.push('\n');
+            write_indent(out, depth + 1)?;
+            write_tag(out, "path", &p_attrs, true)?;
+            out.push('\n')?;
         }
 
-        write_indent(out, depth);
-        out.push_str("</g>\n");
+        write_indent(out, depth)?;
+        out.push_str("</g>\n")?;
         Ok(())
     }
 
@@ -1250,20 +2048,26 @@ impl<'a> SvgExportContext<'a> {
         node: &NodeRecord,
         w: f32,
         h: f32,
+        extent_rect: (f32, f32, f32, f32),
         stops: &[GradientStop],
         transform: Transform2D,
         opacity: f32,
         blend_mode: BlendMode,
-        out: &mut String,
+        clip_to_node: bool,
+        out: &mut BudgetedStringBuf<'a>,
         depth: usize,
     ) -> DesignResult<()> {
         if stops.is_empty() || w <= 0.0 || h <= 0.0 {
             return Ok(());
         }
         const SECTORS: usize = 64;
-        let clip_id = self.register_clip_path(node, w, h)?;
+        let clip_id = if clip_to_node {
+            self.register_clip_path(node, w, h)?
+        } else {
+            None
+        };
         let sorted = sort_gradient_stops(stops);
-        let r = grad_extent_radius(transform);
+        let r = grad_extent_radius_for_rect(transform, extent_rect, w, h);
         let (cx, cy) = grad_point_to_node(transform, 0.5, 0.5, w, h);
 
         let mut g_attrs = BTreeMap::new();
@@ -1271,12 +2075,12 @@ impl<'a> SvgExportContext<'a> {
             g_attrs.insert("clip-path", format!("url(#{cid})"));
         }
         g_attrs.insert("data-gradient-kind", "angular".to_owned());
-        if let Some(css_blend) = blend_mode_to_css(blend_mode) {
+        if let Some(css_blend) = self.blend_mode_to_css_with_diag(blend_mode, &node.id) {
             g_attrs.insert("style", format!("mix-blend-mode:{css_blend}"));
         }
-        write_indent(out, depth);
-        write_tag(out, "g", &g_attrs, false);
-        out.push('\n');
+        write_indent(out, depth)?;
+        write_tag(out, "g", &g_attrs, false)?;
+        out.push('\n')?;
 
         for i in 0..SECTORS {
             let a0 = TAU * (i as f32 / SECTORS as f32);
@@ -1299,16 +2103,17 @@ impl<'a> SvgExportContext<'a> {
             let mut p_attrs = BTreeMap::new();
             p_attrs.insert("d", d_attr);
             p_attrs.insert("fill", color_hex_rgb(col));
-            if (col.a - 1.0).abs() > 1e-4 {
-                p_attrs.insert("fill-opacity", fmt_f32(col.a.clamp(0.0, 1.0)));
+            let alpha = col.a.clamp(0.0, 1.0);
+            if (alpha - 1.0).abs() > 1e-4 {
+                p_attrs.insert("fill-opacity", fmt_f32(alpha));
             }
-            write_indent(out, depth + 1);
-            write_tag(out, "path", &p_attrs, true);
-            out.push('\n');
+            write_indent(out, depth + 1)?;
+            write_tag(out, "path", &p_attrs, true)?;
+            out.push('\n')?;
         }
 
-        write_indent(out, depth);
-        out.push_str("</g>\n");
+        write_indent(out, depth)?;
+        out.push_str("</g>\n")?;
         Ok(())
     }
 
@@ -1318,7 +2123,7 @@ impl<'a> SvgExportContext<'a> {
         w: f32,
         h: f32,
         fill: &Paint,
-        out: &mut String,
+        out: &mut BudgetedStringBuf<'a>,
         depth: usize,
     ) -> DesignResult<()> {
         if !fill.visible || fill.opacity <= 0.0 {
@@ -1330,10 +2135,12 @@ impl<'a> SvgExportContext<'a> {
                 node,
                 w,
                 h,
+                (0.0, 0.0, w, h),
                 stops,
                 *transform,
                 opacity,
                 fill.blend_mode,
+                true,
                 out,
                 depth,
             ),
@@ -1341,47 +2148,67 @@ impl<'a> SvgExportContext<'a> {
                 node,
                 w,
                 h,
+                (0.0, 0.0, w, h),
                 stops,
                 *transform,
                 opacity,
                 fill.blend_mode,
+                true,
                 out,
                 depth,
             ),
             PaintKind::Image {
                 asset_hash,
                 scale_mode,
+                image_transform,
                 scaling_factor,
-                ..
+                filters,
             } => self.emit_image_fill(
                 node,
                 w,
                 h,
+                None,
                 asset_hash,
                 *scale_mode,
+                *image_transform,
                 *scaling_factor,
+                *filters,
                 opacity,
                 fill.blend_mode,
+                true,
                 out,
                 depth,
             ),
-            PaintKind::Video {
-                poster_hash: Some(hash),
-                ..
-            } => self.emit_image_fill(
-                node,
-                w,
-                h,
-                hash,
-                ImageScaleMode::Fill,
-                1.0,
-                opacity,
-                fill.blend_mode,
-                out,
-                depth,
-            ),
+            PaintKind::Video { poster_hash, .. } => {
+                self.diagnostics.push(CapabilityDiagnostic {
+                    code: "UnsupportedPaintDiagnostic".to_owned(),
+                    node_id: Some(node.id.as_str().to_owned()),
+                    message: "video paint rendered via static poster fallback".to_owned(),
+                });
+                if let Some(hash) = poster_hash {
+                    self.emit_image_fill(
+                        node,
+                        w,
+                        h,
+                        None,
+                        hash,
+                        ImageScaleMode::Fill,
+                        None,
+                        1.0,
+                        None,
+                        opacity,
+                        fill.blend_mode,
+                        true,
+                        out,
+                        depth,
+                    )?;
+                }
+                Ok(())
+            }
             _ => {
-                if let Some((paint_val, fill_opacity)) = self.register_paint_server(fill, w, h) {
+                if let Some((paint_val, fill_opacity)) =
+                    self.register_paint_server(fill, w, h, node.id.as_str())?
+                {
                     let mut attrs = BTreeMap::new();
                     attrs.insert("fill", paint_val);
                     if let Some(op) = fill_opacity {
@@ -1390,10 +2217,195 @@ impl<'a> SvgExportContext<'a> {
                     if resolve_fill_rule(node) == FillRule::EvenOdd {
                         attrs.insert("fill-rule", "evenodd".to_owned());
                     }
-                    if let Some(css_blend) = blend_mode_to_css(fill.blend_mode) {
+                    if let Some(css_blend) =
+                        self.blend_mode_to_css_with_diag(fill.blend_mode, &node.id)
+                    {
                         attrs.insert("style", format!("mix-blend-mode:{css_blend}"));
                     }
                     let _ = emit_geometry_element(node, w, h, attrs, out, depth)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_paint_in_rect(
+        &mut self,
+        node: &NodeRecord,
+        rect: (f32, f32, f32, f32),
+        paint_w: f32,
+        paint_h: f32,
+        paint: &Paint,
+        out: &mut BudgetedStringBuf<'a>,
+        depth: usize,
+    ) -> DesignResult<()> {
+        if !paint.visible || paint.opacity <= 0.0 {
+            return Ok(());
+        }
+        let opacity = paint.opacity.clamp(0.0, 1.0);
+        let (rx, ry, rw, rh) = rect;
+        match &paint.kind {
+            PaintKind::GradientAngular { stops, transform } => self.emit_angular_gradient(
+                node,
+                paint_w,
+                paint_h,
+                rect,
+                stops,
+                *transform,
+                opacity,
+                paint.blend_mode,
+                false,
+                out,
+                depth,
+            ),
+            PaintKind::GradientDiamond { stops, transform } => self.emit_diamond_gradient(
+                node,
+                paint_w,
+                paint_h,
+                rect,
+                stops,
+                *transform,
+                opacity,
+                paint.blend_mode,
+                false,
+                out,
+                depth,
+            ),
+            PaintKind::Image {
+                asset_hash,
+                scale_mode,
+                image_transform,
+                scaling_factor,
+                filters,
+            } => self.emit_image_fill(
+                node,
+                paint_w,
+                paint_h,
+                Some(rect),
+                asset_hash,
+                *scale_mode,
+                *image_transform,
+                *scaling_factor,
+                *filters,
+                opacity,
+                paint.blend_mode,
+                false,
+                out,
+                depth,
+            ),
+            PaintKind::Video { poster_hash, .. } => {
+                self.diagnostics.push(CapabilityDiagnostic {
+                    code: "UnsupportedPaintDiagnostic".to_owned(),
+                    node_id: Some(node.id.as_str().to_owned()),
+                    message: "video paint rendered via static poster fallback".to_owned(),
+                });
+                if let Some(hash) = poster_hash {
+                    self.emit_image_fill(
+                        node,
+                        paint_w,
+                        paint_h,
+                        Some(rect),
+                        hash,
+                        ImageScaleMode::Fill,
+                        None,
+                        1.0,
+                        None,
+                        opacity,
+                        paint.blend_mode,
+                        false,
+                        out,
+                        depth,
+                    )?;
+                }
+                Ok(())
+            }
+            _ => {
+                if let Some((paint_val, fill_opacity)) =
+                    self.register_paint_server(paint, paint_w, paint_h, node.id.as_str())?
+                {
+                    let mut attrs = BTreeMap::new();
+                    attrs.insert("fill", paint_val);
+                    if let Some(op) = fill_opacity {
+                        attrs.insert("fill-opacity", fmt_f32(op));
+                    }
+                    attrs.insert("height", fmt_f32(rh.max(0.0)));
+                    if let Some(css_blend) =
+                        self.blend_mode_to_css_with_diag(paint.blend_mode, &node.id)
+                    {
+                        attrs.insert("style", format!("mix-blend-mode:{css_blend}"));
+                    }
+                    attrs.insert("width", fmt_f32(rw.max(0.0)));
+                    attrs.insert("x", fmt_f32(rx));
+                    attrs.insert("y", fmt_f32(ry));
+                    write_indent(out, depth)?;
+                    write_tag(out, "rect", &attrs, true)?;
+                    out.push('\n')?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_filled_path_with_paint(
+        &mut self,
+        node: &NodeRecord,
+        w: f32,
+        h: f32,
+        extent_rect: (f32, f32, f32, f32),
+        path_d: &str,
+        is_evenodd: bool,
+        paint: &Paint,
+        out: &mut BudgetedStringBuf<'a>,
+        depth: usize,
+    ) -> DesignResult<()> {
+        if !paint.visible || paint.opacity <= 0.0 {
+            return Ok(());
+        }
+        match &paint.kind {
+            PaintKind::GradientAngular { .. }
+            | PaintKind::GradientDiamond { .. }
+            | PaintKind::Image {
+                scale_mode: ImageScaleMode::Fill | ImageScaleMode::Fit | ImageScaleMode::Crop,
+                ..
+            }
+            | PaintKind::Video {
+                poster_hash: Some(_),
+                ..
+            } => {
+                let clip_id = self.register_path_clip(path_d, is_evenodd)?;
+                let mut g_attrs = BTreeMap::new();
+                g_attrs.insert("clip-path", format!("url(#{clip_id})"));
+                write_indent(out, depth)?;
+                write_tag(out, "g", &g_attrs, false)?;
+                out.push('\n')?;
+                self.emit_paint_in_rect(node, extent_rect, w, h, paint, out, depth + 1)?;
+                write_indent(out, depth)?;
+                out.push_str("</g>\n")?;
+                Ok(())
+            }
+            _ => {
+                if let Some((paint_val, fill_opacity)) =
+                    self.register_paint_server(paint, w, h, node.id.as_str())?
+                {
+                    let mut attrs = BTreeMap::new();
+                    attrs.insert("d", path_d.to_owned());
+                    attrs.insert("fill", paint_val);
+                    if let Some(op) = fill_opacity {
+                        attrs.insert("fill-opacity", fmt_f32(op));
+                    }
+                    if is_evenodd {
+                        attrs.insert("fill-rule", "evenodd".to_owned());
+                    }
+                    if let Some(css_blend) =
+                        self.blend_mode_to_css_with_diag(paint.blend_mode, &node.id)
+                    {
+                        attrs.insert("style", format!("mix-blend-mode:{css_blend}"));
+                    }
+                    write_indent(out, depth)?;
+                    write_tag(out, "path", &attrs, true)?;
+                    out.push('\n')?;
                 }
                 Ok(())
             }
@@ -1405,7 +2417,7 @@ impl<'a> SvgExportContext<'a> {
         node: &NodeRecord,
         w: f32,
         h: f32,
-        out: &mut String,
+        out: &mut BudgetedStringBuf<'a>,
         depth: usize,
     ) -> DesignResult<()> {
         if matches!(node.kind, NodeKind::Polygon | NodeKind::Star) {
@@ -1424,11 +2436,15 @@ impl<'a> SvgExportContext<'a> {
                 node,
                 w,
                 h,
+                None,
                 asset_hash,
                 ImageScaleMode::Fill,
+                None,
                 1.0,
+                None,
                 1.0,
                 BlendMode::Normal,
+                true,
                 out,
                 depth,
             )?;
@@ -1442,32 +2458,141 @@ impl<'a> SvgExportContext<'a> {
         node: &NodeRecord,
         w: f32,
         h: f32,
-        out: &mut String,
+        out: &mut BudgetedStringBuf<'a>,
         depth: usize,
     ) -> DesignResult<()> {
+        let is_rect_like = matches!(
+            node.kind,
+            NodeKind::Frame
+                | NodeKind::Rectangle
+                | NodeKind::RoundedRectangle
+                | NodeKind::Component
+                | NodeKind::ComponentSet
+                | NodeKind::Instance
+                | NodeKind::Section
+                | NodeKind::Image
+        );
+        let cached_path = if matches!(node.kind, NodeKind::Line | NodeKind::Vector) {
+            build_node_path(node, w, h)?
+        } else {
+            None
+        };
+
         for stroke in &node.strokes {
+            if !stroke.paint.visible || stroke.paint.opacity <= 0.0 {
+                continue;
+            }
+
+            if is_rect_like
+                && let Some(sw) = node.stroke_weights
+                && has_distinct_per_side_weights(sw, stroke.weight)
+            {
+                if let Some((d, extent_rect)) = build_per_side_stroke_svg_d(
+                    w,
+                    h,
+                    node.corner_radii,
+                    node.corner_smoothing,
+                    sw,
+                    stroke.align,
+                ) {
+                    self.emit_filled_path_with_paint(
+                        node,
+                        w,
+                        h,
+                        extent_rect,
+                        &d,
+                        true,
+                        &stroke.paint,
+                        out,
+                        depth,
+                    )?;
+                }
+                continue;
+            }
+
             if stroke.weight <= 0.0 {
                 continue;
             }
-            if let Some((paint_val, stroke_opacity)) =
-                self.register_paint_server(&stroke.paint, w, h)
-            {
-                let mut attrs = BTreeMap::new();
-                attrs.insert("fill", "none".to_owned());
-                attrs.insert("stroke", paint_val);
-                if let Some(op) = stroke_opacity {
-                    attrs.insert("stroke-opacity", fmt_f32(op));
+
+            let Some((paint_val, stroke_opacity)) =
+                self.register_paint_server(&stroke.paint, w, h, node.id.as_str())?
+            else {
+                continue;
+            };
+            let css_blend = self.blend_mode_to_css_with_diag(stroke.paint.blend_mode, &node.id);
+
+            let is_open_only = match node.kind {
+                NodeKind::Line => true,
+                NodeKind::Vector => cached_path
+                    .as_ref()
+                    .is_none_or(|p| !path_has_closed_subpath(p)),
+                _ => false,
+            };
+            let effective_align = if is_open_only {
+                StrokeAlign::Center
+            } else {
+                stroke.align
+            };
+
+            let mut attrs = BTreeMap::new();
+            attrs.insert("fill", "none".to_owned());
+            attrs.insert("stroke", paint_val.clone());
+            if let Some(op) = stroke_opacity {
+                attrs.insert("stroke-opacity", fmt_f32(op));
+            }
+            if let Some(cb) = css_blend {
+                attrs.insert("style", format!("mix-blend-mode:{cb}"));
+            }
+
+            match effective_align {
+                StrokeAlign::Center => {
+                    apply_stroke_attrs(&mut attrs, stroke, stroke.weight);
+                    let _ = emit_geometry_element(node, w, h, attrs, out, depth)?;
                 }
-                apply_stroke_attrs(&mut attrs, stroke);
-                let _ = emit_geometry_element(node, w, h, attrs, out, depth)?;
+                StrokeAlign::Inside => {
+                    if let Some(clip_id) = self.register_clip_path(node, w, h)? {
+                        attrs.insert("clip-path", format!("url(#{clip_id})"));
+                        apply_stroke_attrs(&mut attrs, stroke, stroke.weight * 2.0);
+                        let _ = emit_geometry_element(node, w, h, attrs, out, depth)?;
+                    }
+                }
+                StrokeAlign::Outside => {
+                    if let Some(mask_id) =
+                        self.register_outside_stroke_mask(node, w, h, stroke, cached_path.as_ref())?
+                    {
+                        attrs.insert("mask", format!("url(#{mask_id})"));
+                        apply_stroke_attrs(&mut attrs, stroke, stroke.weight * 2.0);
+                        let _ = emit_geometry_element(node, w, h, attrs, out, depth)?;
+                    }
+                }
+            }
+
+            if matches!(stroke.cap, StrokeCap::LineArrow | StrokeCap::TriangleArrow)
+                && let Some(path) = &cached_path
+            {
+                emit_arrow_caps_for_path(
+                    path,
+                    stroke,
+                    &paint_val,
+                    stroke_opacity,
+                    css_blend,
+                    out,
+                    depth,
+                )?;
             }
         }
         Ok(())
     }
 
-    fn push_luminance_mask(&mut self, bx: f32, by: f32, bw: f32, bh: f32, inner: &str) -> String {
+    fn push_luminance_mask(
+        &mut self,
+        bx: f32,
+        by: f32,
+        bw: f32,
+        bh: f32,
+        inner: &str,
+    ) -> DesignResult<String> {
         let mask_id = self.alloc_id("bool-mask");
-        let mut def = String::new();
         let mut m_attrs = BTreeMap::new();
         m_attrs.insert("height", fmt_f32(bh));
         m_attrs.insert("id", mask_id.clone());
@@ -1476,13 +2601,12 @@ impl<'a> SvgExportContext<'a> {
         m_attrs.insert("width", fmt_f32(bw));
         m_attrs.insert("x", fmt_f32(bx));
         m_attrs.insert("y", fmt_f32(by));
-        def.push_str("    ");
-        write_tag(&mut def, "mask", &m_attrs, false);
-        def.push('\n');
-        def.push_str(inner);
-        def.push_str("    </mask>\n");
-        self.defs.push(def);
-        mask_id
+        self.defs.push_str("    ")?;
+        write_tag(&mut self.defs, "mask", &m_attrs, false)?;
+        self.defs.push('\n')?;
+        self.defs.push_str(inner)?;
+        self.defs.push_str("    </mask>\n")?;
+        Ok(mask_id)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1490,39 +2614,46 @@ impl<'a> SvgExportContext<'a> {
         &mut self,
         operand: &ResolvedOccurrence<'_>,
         abs_origin: (f32, f32),
-        lx: f32,
-        ly: f32,
+        operand_world_ts: Transform2D,
+        svg_transform: Option<&str>,
+        crop_shift: (f32, f32),
         cw: f32,
         ch: f32,
         color: &str,
-        out: &mut String,
+        out: &mut BudgetedStringBuf<'a>,
         indent_depth: usize,
         bool_depth: usize,
     ) -> DesignResult<bool> {
         let op_node = operand.node.as_ref();
         if op_node.kind == NodeKind::BooleanOperation {
-            let Some((sub_mask_id, (sbx, sby, sbw, sbh))) =
-                self.register_boolean_mask(operand, abs_origin, cw, ch, bool_depth + 1)?
+            let Some((sub_mask_id, (sbx, sby, sbw, sbh))) = self.register_boolean_mask(
+                operand,
+                abs_origin,
+                operand_world_ts,
+                crop_shift,
+                cw,
+                ch,
+                bool_depth + 1,
+            )?
             else {
                 return Ok(false);
             };
-            let ts = build_svg_node_transform(lx, ly, cw, ch, op_node);
-            if let Some(t) = &ts {
+            if let Some(t) = svg_transform {
                 let mut g_attrs = BTreeMap::new();
-                g_attrs.insert("transform", t.clone());
-                write_indent(out, indent_depth);
-                write_tag(out, "g", &g_attrs, false);
-                out.push('\n');
+                g_attrs.insert("transform", t.to_owned());
+                write_indent(out, indent_depth)?;
+                write_tag(out, "g", &g_attrs, false)?;
+                out.push('\n')?;
             }
-            let rect_depth = if ts.is_some() {
+            let rect_depth = if svg_transform.is_some() {
                 indent_depth + 1
             } else {
                 indent_depth
             };
-            emit_masked_rect(out, rect_depth, sbx, sby, sbw, sbh, color, &sub_mask_id);
-            if ts.is_some() {
-                write_indent(out, indent_depth);
-                out.push_str("</g>\n");
+            emit_masked_rect(out, rect_depth, sbx, sby, sbw, sbh, color, &sub_mask_id)?;
+            if svg_transform.is_some() {
+                write_indent(out, indent_depth)?;
+                out.push_str("</g>\n")?;
             }
             return Ok(true);
         }
@@ -1532,8 +2663,8 @@ impl<'a> SvgExportContext<'a> {
         if resolve_fill_rule(op_node) == FillRule::EvenOdd {
             shape_attrs.insert("fill-rule", "evenodd".to_owned());
         }
-        if let Some(ts) = build_svg_node_transform(lx, ly, cw, ch, op_node) {
-            shape_attrs.insert("transform", ts);
+        if let Some(ts) = svg_transform {
+            shape_attrs.insert("transform", ts.to_owned());
         }
         emit_geometry_element(op_node, cw, ch, shape_attrs, out, indent_depth)
     }
@@ -1543,8 +2674,9 @@ impl<'a> SvgExportContext<'a> {
         &mut self,
         operand: &ResolvedOccurrence<'_>,
         abs_origin: (f32, f32),
-        lx: f32,
-        ly: f32,
+        operand_world_ts: Transform2D,
+        svg_transform: Option<&str>,
+        crop_shift: (f32, f32),
         cw: f32,
         ch: f32,
         bx: f32,
@@ -1553,19 +2685,38 @@ impl<'a> SvgExportContext<'a> {
         bh: f32,
         bool_depth: usize,
     ) -> DesignResult<Option<String>> {
-        let mut inner = String::new();
+        let mut inner = BudgetedStringBuf::new(self.budget)?;
         if !self.emit_boolean_operand_in_color(
-            operand, abs_origin, lx, ly, cw, ch, "#ffffff", &mut inner, 3, bool_depth,
+            operand,
+            abs_origin,
+            operand_world_ts,
+            svg_transform,
+            crop_shift,
+            cw,
+            ch,
+            "#ffffff",
+            &mut inner,
+            3,
+            bool_depth,
         )? {
             return Ok(None);
         }
-        Ok(Some(self.push_luminance_mask(bx, by, bw, bh, &inner)))
+        Ok(Some(self.push_luminance_mask(
+            bx,
+            by,
+            bw,
+            bh,
+            inner.as_str(),
+        )?))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn compute_boolean_local_bounds(
         &self,
         occ: &ResolvedOccurrence<'_>,
         abs_origin: (f32, f32),
+        parent_world_ts: Transform2D,
+        crop_shift: (f32, f32),
         w: f32,
         h: f32,
         bool_depth: usize,
@@ -1598,16 +2749,38 @@ impl<'a> SvgExportContext<'a> {
                 child_node,
                 Some(abs_origin),
             );
-            let lx = cx - abs_origin.0;
-            let ly = cy - abs_origin.1;
-            let local_ts = build_local_transform2d(lx, ly, cw, ch, child_node);
+            let child_ts = self.resolve_occurrence_transforms(
+                &child_occ.occ_id,
+                child_node,
+                cx,
+                cy,
+                cw,
+                ch,
+                Some(abs_origin),
+                Some(parent_world_ts),
+                crop_shift,
+                None,
+            );
             let (sub_x, sub_y, sub_w, sub_h) = if child_node.kind == NodeKind::BooleanOperation {
-                self.compute_boolean_local_bounds(&child_occ, (cx, cy), cw, ch, bool_depth + 1)?
+                self.compute_boolean_local_bounds(
+                    &child_occ,
+                    (cx, cy),
+                    child_ts.world_ts,
+                    crop_shift,
+                    cw,
+                    ch,
+                    bool_depth + 1,
+                )?
             } else {
                 (0.0, 0.0, cw, ch)
             };
-            let (ox0, oy0, ox1, oy1) =
-                transformed_rect_aabb(local_ts, sub_x, sub_y, sub_x + sub_w, sub_y + sub_h);
+            let (ox0, oy0, ox1, oy1) = transformed_rect_aabb(
+                child_ts.local_ts,
+                sub_x,
+                sub_y,
+                sub_x + sub_w,
+                sub_y + sub_h,
+            );
             if ox0.is_finite() && oy0.is_finite() && ox1.is_finite() && oy1.is_finite() {
                 min_x = min_x.min(ox0);
                 min_y = min_y.min(oy0);
@@ -1672,10 +2845,13 @@ impl<'a> SvgExportContext<'a> {
         Ok(cost)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn register_boolean_mask(
         &mut self,
         occ: &ResolvedOccurrence<'_>,
         abs_origin: (f32, f32),
+        parent_world_ts: Transform2D,
+        crop_shift: (f32, f32),
         w: f32,
         h: f32,
         bool_depth: usize,
@@ -1692,15 +2868,23 @@ impl<'a> SvgExportContext<'a> {
             return Ok(None);
         }
         if eval_cost > 16 {
-            let bounds = self.compute_boolean_local_bounds(occ, abs_origin, w, h, bool_depth)?;
+            let bounds = self.compute_boolean_local_bounds(
+                occ,
+                abs_origin,
+                parent_world_ts,
+                crop_shift,
+                w,
+                h,
+                bool_depth,
+            )?;
             let (bx, by, bw, bh) = bounds;
-            let Some((px_w, px_h, cov)) = rasterize_boolean_mask_coverage(
+            let Some((px_w, px_h, cov, mask_res)) = rasterize_boolean_mask_coverage(
                 self.doc,
                 self.resolved,
                 occ,
                 abs_origin,
                 bounds,
-                &RequestMemoryBudget::default(),
+                self.budget,
             )?
             else {
                 return Ok(None);
@@ -1709,7 +2893,7 @@ impl<'a> SvgExportContext<'a> {
             let cell_h = bh.max(1.0) / (px_h as f32);
             let row_w = px_w as usize;
             let row_h = px_h as usize;
-            let mut inner = String::new();
+            let mut inner = BudgetedStringBuf::new(self.budget)?;
             let mut y = 0usize;
             while y < row_h {
                 let row = &cov[y * row_w..(y + 1) * row_w];
@@ -1739,17 +2923,17 @@ impl<'a> SvgExportContext<'a> {
                     rect_attrs.insert("width", fmt_f32(((x_end - x) as f32) * cell_w));
                     rect_attrs.insert("x", fmt_f32(bx + (x as f32) * cell_w));
                     rect_attrs.insert("y", fmt_f32(by + (y as f32) * cell_h));
-                    write_indent(&mut inner, 3);
-                    write_tag(&mut inner, "rect", &rect_attrs, true);
-                    inner.push('\n');
+                    write_indent(&mut inner, 3)?;
+                    write_tag(&mut inner, "rect", &rect_attrs, true)?;
+                    inner.push('\n')?;
                     x = x_end;
                 }
                 y = y_end;
             }
-            return Ok(Some((
-                self.push_luminance_mask(bx, by, bw, bh, &inner),
-                bounds,
-            )));
+            drop(cov);
+            drop(mask_res);
+            let mask_id = self.push_luminance_mask(bx, by, bw, bh, inner.as_str())?;
+            return Ok(Some((mask_id, bounds)));
         }
         let mut operands: Vec<BooleanOperand<'a>> = Vec::new();
         for (child_occ_id, child_src_id) in &occ.children {
@@ -1769,11 +2953,23 @@ impl<'a> SvgExportContext<'a> {
                 Some(abs_origin),
             );
             let _ = build_node_path(child_node, cw, ch)?;
+            let child_ts = self.resolve_occurrence_transforms(
+                &child_occ.occ_id,
+                child_node,
+                cx,
+                cy,
+                cw,
+                ch,
+                Some(abs_origin),
+                Some(parent_world_ts),
+                crop_shift,
+                None,
+            );
             operands.push((
                 child_occ,
                 (cx, cy),
-                cx - abs_origin.0,
-                cy - abs_origin.1,
+                child_ts.world_ts,
+                child_ts.svg_transform,
                 cw,
                 ch,
             ));
@@ -1782,17 +2978,34 @@ impl<'a> SvgExportContext<'a> {
             return Ok(None);
         }
 
-        let bounds = self.compute_boolean_local_bounds(occ, abs_origin, w, h, bool_depth)?;
+        let bounds = self.compute_boolean_local_bounds(
+            occ,
+            abs_origin,
+            parent_world_ts,
+            crop_shift,
+            w,
+            h,
+            bool_depth,
+        )?;
         let (bx, by, bw, bh) = bounds;
         let op = occ.node.boolean_op.unwrap_or(BooleanOp::Union);
 
         match op {
             BooleanOp::Union => {
-                let mut inner = String::new();
+                let mut inner = BudgetedStringBuf::new(self.budget)?;
                 let mut emitted = false;
-                for (child_occ, child_abs, lx, ly, cw, ch) in &operands {
+                for (child_occ, child_abs, child_wt, child_svg_ts, cw, ch) in &operands {
                     if self.emit_boolean_operand_in_color(
-                        child_occ, *child_abs, *lx, *ly, *cw, *ch, "#ffffff", &mut inner, 3,
+                        child_occ,
+                        *child_abs,
+                        *child_wt,
+                        child_svg_ts.as_deref(),
+                        crop_shift,
+                        *cw,
+                        *ch,
+                        "#ffffff",
+                        &mut inner,
+                        3,
                         bool_depth,
                     )? {
                         emitted = true;
@@ -1802,17 +3015,29 @@ impl<'a> SvgExportContext<'a> {
                     return Ok(None);
                 }
                 Ok(Some((
-                    self.push_luminance_mask(bx, by, bw, bh, &inner),
+                    self.push_luminance_mask(bx, by, bw, bh, inner.as_str())?,
                     bounds,
                 )))
             }
             BooleanOp::Subtract => {
-                let mut inner = String::new();
+                let mut inner = BudgetedStringBuf::new(self.budget)?;
                 let mut has_base = false;
-                for (i, (child_occ, child_abs, lx, ly, cw, ch)) in operands.iter().enumerate() {
+                for (i, (child_occ, child_abs, child_wt, child_svg_ts, cw, ch)) in
+                    operands.iter().enumerate()
+                {
                     let color = if i == 0 { "#ffffff" } else { "#000000" };
                     if self.emit_boolean_operand_in_color(
-                        child_occ, *child_abs, *lx, *ly, *cw, *ch, color, &mut inner, 3, bool_depth,
+                        child_occ,
+                        *child_abs,
+                        *child_wt,
+                        child_svg_ts.as_deref(),
+                        crop_shift,
+                        *cw,
+                        *ch,
+                        color,
+                        &mut inner,
+                        3,
+                        bool_depth,
                     )? && i == 0
                     {
                         has_base = true;
@@ -1822,26 +3047,38 @@ impl<'a> SvgExportContext<'a> {
                     return Ok(None);
                 }
                 Ok(Some((
-                    self.push_luminance_mask(bx, by, bw, bh, &inner),
+                    self.push_luminance_mask(bx, by, bw, bh, inner.as_str())?,
                     bounds,
                 )))
             }
             BooleanOp::Intersect => {
-                let (ref first_occ, first_abs, flx, fly, fcw, fch) = operands[0];
+                let (ref first_occ, first_abs, first_wt, ref first_svg_ts, fcw, fch) = operands[0];
                 let Some(mut acc_mask) = self.register_operand_mask(
-                    first_occ, first_abs, flx, fly, fcw, fch, bx, by, bw, bh, bool_depth,
+                    first_occ,
+                    first_abs,
+                    first_wt,
+                    first_svg_ts.as_deref(),
+                    crop_shift,
+                    fcw,
+                    fch,
+                    bx,
+                    by,
+                    bw,
+                    bh,
+                    bool_depth,
                 )?
                 else {
                     return Ok(None);
                 };
 
-                for (child_occ, child_abs, lx, ly, cw, ch) in &operands[1..] {
-                    let mut op_inner = String::new();
+                for (child_occ, child_abs, child_wt, child_svg_ts, cw, ch) in &operands[1..] {
+                    let mut op_inner = BudgetedStringBuf::new(self.budget)?;
                     if !self.emit_boolean_operand_in_color(
                         child_occ,
                         *child_abs,
-                        *lx,
-                        *ly,
+                        *child_wt,
+                        child_svg_ts.as_deref(),
+                        crop_shift,
                         *cw,
                         *ch,
                         "#ffffff",
@@ -1851,37 +3088,59 @@ impl<'a> SvgExportContext<'a> {
                     )? {
                         return Ok(None);
                     }
-                    let mut inner = String::new();
+                    let mut inner = BudgetedStringBuf::new(self.budget)?;
                     let mut g_attrs = BTreeMap::new();
                     g_attrs.insert("mask", format!("url(#{acc_mask})"));
-                    write_indent(&mut inner, 3);
-                    write_tag(&mut inner, "g", &g_attrs, false);
-                    inner.push('\n');
-                    inner.push_str(&op_inner);
-                    write_indent(&mut inner, 3);
-                    inner.push_str("</g>\n");
-                    acc_mask = self.push_luminance_mask(bx, by, bw, bh, &inner);
+                    write_indent(&mut inner, 3)?;
+                    write_tag(&mut inner, "g", &g_attrs, false)?;
+                    inner.push('\n')?;
+                    inner.push_str(op_inner.as_str())?;
+                    write_indent(&mut inner, 3)?;
+                    inner.push_str("</g>\n")?;
+                    acc_mask = self.push_luminance_mask(bx, by, bw, bh, inner.as_str())?;
                 }
                 Ok(Some((acc_mask, bounds)))
             }
             BooleanOp::Exclude => {
-                let (ref first_occ, first_abs, flx, fly, fcw, fch) = operands[0];
+                let (ref first_occ, first_abs, first_wt, ref first_svg_ts, fcw, fch) = operands[0];
                 let Some(mut acc_mask) = self.register_operand_mask(
-                    first_occ, first_abs, flx, fly, fcw, fch, bx, by, bw, bh, bool_depth,
+                    first_occ,
+                    first_abs,
+                    first_wt,
+                    first_svg_ts.as_deref(),
+                    crop_shift,
+                    fcw,
+                    fch,
+                    bx,
+                    by,
+                    bw,
+                    bh,
+                    bool_depth,
                 )?
                 else {
                     return Ok(None);
                 };
 
-                for (child_occ, child_abs, lx, ly, cw, ch) in &operands[1..] {
+                for (child_occ, child_abs, child_wt, child_svg_ts, cw, ch) in &operands[1..] {
                     let Some(rhs_mask_id) = self.register_operand_mask(
-                        child_occ, *child_abs, *lx, *ly, *cw, *ch, bx, by, bw, bh, bool_depth,
+                        child_occ,
+                        *child_abs,
+                        *child_wt,
+                        child_svg_ts.as_deref(),
+                        crop_shift,
+                        *cw,
+                        *ch,
+                        bx,
+                        by,
+                        bw,
+                        bh,
+                        bool_depth,
                     )?
                     else {
                         continue;
                     };
 
-                    let mut a_minus_b_inner = String::new();
+                    let mut a_minus_b_inner = BudgetedStringBuf::new(self.budget)?;
                     emit_masked_rect(
                         &mut a_minus_b_inner,
                         3,
@@ -1891,7 +3150,7 @@ impl<'a> SvgExportContext<'a> {
                         bh,
                         "#ffffff",
                         &acc_mask,
-                    );
+                    )?;
                     emit_masked_rect(
                         &mut a_minus_b_inner,
                         3,
@@ -1901,10 +3160,11 @@ impl<'a> SvgExportContext<'a> {
                         bh,
                         "#000000",
                         &rhs_mask_id,
-                    );
-                    let a_minus_b = self.push_luminance_mask(bx, by, bw, bh, &a_minus_b_inner);
+                    )?;
+                    let a_minus_b =
+                        self.push_luminance_mask(bx, by, bw, bh, a_minus_b_inner.as_str())?;
 
-                    let mut b_minus_a_inner = String::new();
+                    let mut b_minus_a_inner = BudgetedStringBuf::new(self.budget)?;
                     emit_masked_rect(
                         &mut b_minus_a_inner,
                         3,
@@ -1914,7 +3174,7 @@ impl<'a> SvgExportContext<'a> {
                         bh,
                         "#ffffff",
                         &rhs_mask_id,
-                    );
+                    )?;
                     emit_masked_rect(
                         &mut b_minus_a_inner,
                         3,
@@ -1924,13 +3184,14 @@ impl<'a> SvgExportContext<'a> {
                         bh,
                         "#000000",
                         &acc_mask,
-                    );
-                    let b_minus_a = self.push_luminance_mask(bx, by, bw, bh, &b_minus_a_inner);
+                    )?;
+                    let b_minus_a =
+                        self.push_luminance_mask(bx, by, bw, bh, b_minus_a_inner.as_str())?;
 
-                    let mut next_inner = String::new();
-                    emit_masked_rect(&mut next_inner, 3, bx, by, bw, bh, "#ffffff", &a_minus_b);
-                    emit_masked_rect(&mut next_inner, 3, bx, by, bw, bh, "#ffffff", &b_minus_a);
-                    acc_mask = self.push_luminance_mask(bx, by, bw, bh, &next_inner);
+                    let mut next_inner = BudgetedStringBuf::new(self.budget)?;
+                    emit_masked_rect(&mut next_inner, 3, bx, by, bw, bh, "#ffffff", &a_minus_b)?;
+                    emit_masked_rect(&mut next_inner, 3, bx, by, bw, bh, "#ffffff", &b_minus_a)?;
+                    acc_mask = self.push_luminance_mask(bx, by, bw, bh, next_inner.as_str())?;
                 }
                 Ok(Some((acc_mask, bounds)))
             }
@@ -1950,98 +3211,103 @@ impl<'a> SvgExportContext<'a> {
         sw: f32,
         sh: f32,
         stroke: &Stroke,
-    ) -> String {
+    ) -> DesignResult<String> {
         let filter_id = self.alloc_id("bool-stroke-filter");
-        let mut f_prims = String::new();
+        let mut f_prims = BudgetedStringBuf::new(self.budget)?;
+        let weight = stroke.weight.min(256.0);
         match stroke.align {
             StrokeAlign::Outside => {
-                let r = fmt_f32(stroke.weight.max(0.5));
+                let r = fmt_f32(weight.max(0.5));
                 let mut m_attrs = BTreeMap::new();
                 m_attrs.insert("in", "SourceAlpha".to_owned());
                 m_attrs.insert("operator", "dilate".to_owned());
                 m_attrs.insert("radius", r);
                 m_attrs.insert("result", "outer".to_owned());
-                f_prims.push_str("      ");
-                write_tag(&mut f_prims, "feMorphology", &m_attrs, true);
-                f_prims.push('\n');
+                f_prims.push_str("      ")?;
+                write_tag(&mut f_prims, "feMorphology", &m_attrs, true)?;
+                f_prims.push('\n')?;
 
                 let mut c_attrs = BTreeMap::new();
                 c_attrs.insert("in", "outer".to_owned());
                 c_attrs.insert("in2", "SourceAlpha".to_owned());
                 c_attrs.insert("operator", "out".to_owned());
                 c_attrs.insert("result", "ring".to_owned());
-                f_prims.push_str("      ");
-                write_tag(&mut f_prims, "feComposite", &c_attrs, true);
-                f_prims.push('\n');
+                f_prims.push_str("      ")?;
+                write_tag(&mut f_prims, "feComposite", &c_attrs, true)?;
+                f_prims.push('\n')?;
             }
             StrokeAlign::Inside => {
-                let r = fmt_f32(stroke.weight.max(0.5));
+                let r = fmt_f32(weight.max(0.5));
                 let mut m_attrs = BTreeMap::new();
                 m_attrs.insert("in", "SourceAlpha".to_owned());
                 m_attrs.insert("operator", "erode".to_owned());
                 m_attrs.insert("radius", r);
                 m_attrs.insert("result", "inner".to_owned());
-                f_prims.push_str("      ");
-                write_tag(&mut f_prims, "feMorphology", &m_attrs, true);
-                f_prims.push('\n');
+                f_prims.push_str("      ")?;
+                write_tag(&mut f_prims, "feMorphology", &m_attrs, true)?;
+                f_prims.push('\n')?;
 
                 let mut c_attrs = BTreeMap::new();
                 c_attrs.insert("in", "SourceAlpha".to_owned());
                 c_attrs.insert("in2", "inner".to_owned());
                 c_attrs.insert("operator", "out".to_owned());
                 c_attrs.insert("result", "ring".to_owned());
-                f_prims.push_str("      ");
-                write_tag(&mut f_prims, "feComposite", &c_attrs, true);
-                f_prims.push('\n');
+                f_prims.push_str("      ")?;
+                write_tag(&mut f_prims, "feComposite", &c_attrs, true)?;
+                f_prims.push('\n')?;
             }
             StrokeAlign::Center => {
-                let r_out = fmt_f32((stroke.weight * 0.5).max(0.5));
-                let r_in = fmt_f32((stroke.weight * 0.5).max(0.5));
+                let r_out = (weight * 0.5).ceil().max(0.5);
+                let r_in = (weight - r_out).max(0.0);
                 let mut mo_attrs = BTreeMap::new();
                 mo_attrs.insert("in", "SourceAlpha".to_owned());
                 mo_attrs.insert("operator", "dilate".to_owned());
-                mo_attrs.insert("radius", r_out);
+                mo_attrs.insert("radius", fmt_f32(r_out));
                 mo_attrs.insert("result", "outer".to_owned());
-                f_prims.push_str("      ");
-                write_tag(&mut f_prims, "feMorphology", &mo_attrs, true);
-                f_prims.push('\n');
+                f_prims.push_str("      ")?;
+                write_tag(&mut f_prims, "feMorphology", &mo_attrs, true)?;
+                f_prims.push('\n')?;
 
-                let mut mi_attrs = BTreeMap::new();
-                mi_attrs.insert("in", "SourceAlpha".to_owned());
-                mi_attrs.insert("operator", "erode".to_owned());
-                mi_attrs.insert("radius", r_in);
-                mi_attrs.insert("result", "inner".to_owned());
-                f_prims.push_str("      ");
-                write_tag(&mut f_prims, "feMorphology", &mi_attrs, true);
-                f_prims.push('\n');
+                let inner_in = if r_in > 1e-4 {
+                    let mut mi_attrs = BTreeMap::new();
+                    mi_attrs.insert("in", "SourceAlpha".to_owned());
+                    mi_attrs.insert("operator", "erode".to_owned());
+                    mi_attrs.insert("radius", fmt_f32(r_in));
+                    mi_attrs.insert("result", "inner".to_owned());
+                    f_prims.push_str("      ")?;
+                    write_tag(&mut f_prims, "feMorphology", &mi_attrs, true)?;
+                    f_prims.push('\n')?;
+                    "inner"
+                } else {
+                    "SourceAlpha"
+                };
 
                 let mut c_attrs = BTreeMap::new();
                 c_attrs.insert("in", "outer".to_owned());
-                c_attrs.insert("in2", "inner".to_owned());
+                c_attrs.insert("in2", inner_in.to_owned());
                 c_attrs.insert("operator", "out".to_owned());
                 c_attrs.insert("result", "ring".to_owned());
-                f_prims.push_str("      ");
-                write_tag(&mut f_prims, "feComposite", &c_attrs, true);
-                f_prims.push('\n');
+                f_prims.push_str("      ")?;
+                write_tag(&mut f_prims, "feComposite", &c_attrs, true)?;
+                f_prims.push('\n')?;
             }
         }
         let mut fl_attrs = BTreeMap::new();
         fl_attrs.insert("flood-color", "#ffffff".to_owned());
         fl_attrs.insert("flood-opacity", "1".to_owned());
         fl_attrs.insert("result", "white".to_owned());
-        f_prims.push_str("      ");
-        write_tag(&mut f_prims, "feFlood", &fl_attrs, true);
-        f_prims.push('\n');
+        f_prims.push_str("      ")?;
+        write_tag(&mut f_prims, "feFlood", &fl_attrs, true)?;
+        f_prims.push('\n')?;
 
         let mut fin_attrs = BTreeMap::new();
         fin_attrs.insert("in", "white".to_owned());
         fin_attrs.insert("in2", "ring".to_owned());
         fin_attrs.insert("operator", "in".to_owned());
-        f_prims.push_str("      ");
-        write_tag(&mut f_prims, "feComposite", &fin_attrs, true);
-        f_prims.push('\n');
+        f_prims.push_str("      ")?;
+        write_tag(&mut f_prims, "feComposite", &fin_attrs, true)?;
+        f_prims.push('\n')?;
 
-        let mut f_def = String::new();
         let mut f_attrs = BTreeMap::new();
         f_attrs.insert("color-interpolation-filters", "sRGB".to_owned());
         f_attrs.insert("filterUnits", "userSpaceOnUse".to_owned());
@@ -2050,15 +3316,13 @@ impl<'a> SvgExportContext<'a> {
         f_attrs.insert("width", fmt_f32(sw));
         f_attrs.insert("x", fmt_f32(sx));
         f_attrs.insert("y", fmt_f32(sy));
-        f_def.push_str("    ");
-        write_tag(&mut f_def, "filter", &f_attrs, false);
-        f_def.push('\n');
-        f_def.push_str(&f_prims);
-        f_def.push_str("    </filter>\n");
-        self.defs.push(f_def);
+        self.defs.push_str("    ")?;
+        write_tag(&mut self.defs, "filter", &f_attrs, false)?;
+        self.defs.push('\n')?;
+        self.defs.push_str(f_prims.as_str())?;
+        self.defs.push_str("    </filter>\n")?;
 
         let stroke_mask_id = self.alloc_id("bool-stroke-mask");
-        let mut m_def = String::new();
         let mut m_attrs = BTreeMap::new();
         m_attrs.insert("height", fmt_f32(sh));
         m_attrs.insert("id", stroke_mask_id.clone());
@@ -2067,29 +3331,28 @@ impl<'a> SvgExportContext<'a> {
         m_attrs.insert("width", fmt_f32(sw));
         m_attrs.insert("x", fmt_f32(sx));
         m_attrs.insert("y", fmt_f32(sy));
-        m_def.push_str("    ");
-        write_tag(&mut m_def, "mask", &m_attrs, false);
-        m_def.push('\n');
+        self.defs.push_str("    ")?;
+        write_tag(&mut self.defs, "mask", &m_attrs, false)?;
+        self.defs.push('\n')?;
 
         let mut fg_attrs = BTreeMap::new();
         fg_attrs.insert("filter", format!("url(#{filter_id})"));
-        write_indent(&mut m_def, 3);
-        write_tag(&mut m_def, "g", &fg_attrs, false);
-        m_def.push('\n');
-        emit_masked_rect(&mut m_def, 4, bx, by, bw, bh, "#ffffff", final_mask);
-        write_indent(&mut m_def, 3);
-        m_def.push_str("</g>\n");
-        m_def.push_str("    </mask>\n");
-        self.defs.push(m_def);
+        write_indent(&mut self.defs, 3)?;
+        write_tag(&mut self.defs, "g", &fg_attrs, false)?;
+        self.defs.push('\n')?;
+        emit_masked_rect(&mut self.defs, 4, bx, by, bw, bh, "#ffffff", final_mask)?;
+        write_indent(&mut self.defs, 3)?;
+        self.defs.push_str("</g>\n")?;
+        self.defs.push_str("    </mask>\n")?;
 
-        stroke_mask_id
+        Ok(stroke_mask_id)
     }
 
     fn register_boolean_drop_shadow_filter(
         &mut self,
         bounds: (f32, f32, f32, f32),
         params: &DropShadowParams,
-    ) -> String {
+    ) -> DesignResult<String> {
         let (bx, by, bw, bh) = bounds;
         let pad = params.offset_x.abs().max(params.offset_y.abs())
             + (params.radius * 1.5).max(0.0)
@@ -2099,10 +3362,9 @@ impl<'a> SvgExportContext<'a> {
         let (fx, fy, fw, fh) = (bx - pad, by - pad, bw + 2.0 * pad, bh + 2.0 * pad);
 
         let filter_id = self.alloc_id("bool-ds-filter");
-        let mut f_prims = String::new();
-        append_drop_shadow_primitives(&mut f_prims, "SourceAlpha", "", None, params);
+        let mut f_prims = BudgetedStringBuf::new(self.budget)?;
+        append_drop_shadow_primitives(&mut f_prims, "SourceAlpha", "", None, params)?;
 
-        let mut f_def = String::new();
         let mut f_attrs = BTreeMap::new();
         f_attrs.insert("color-interpolation-filters", "sRGB".to_owned());
         f_attrs.insert("filterUnits", "userSpaceOnUse".to_owned());
@@ -2111,14 +3373,13 @@ impl<'a> SvgExportContext<'a> {
         f_attrs.insert("width", fmt_f32(fw));
         f_attrs.insert("x", fmt_f32(fx));
         f_attrs.insert("y", fmt_f32(fy));
-        f_def.push_str("    ");
-        write_tag(&mut f_def, "filter", &f_attrs, false);
-        f_def.push('\n');
-        f_def.push_str(&f_prims);
-        f_def.push_str("    </filter>\n");
-        self.defs.push(f_def);
+        self.defs.push_str("    ")?;
+        write_tag(&mut self.defs, "filter", &f_attrs, false)?;
+        self.defs.push('\n')?;
+        self.defs.push_str(f_prims.as_str())?;
+        self.defs.push_str("    </filter>\n")?;
 
-        filter_id
+        Ok(filter_id)
     }
 
     fn register_boolean_inner_shadow_filter(
@@ -2127,7 +3388,7 @@ impl<'a> SvgExportContext<'a> {
         color: ColorRgba,
         offset: (f32, f32),
         radius_spread: (f32, f32),
-    ) -> String {
+    ) -> DesignResult<String> {
         let (bx, by, bw, bh) = bounds;
         let (offset_x, offset_y) = offset;
         let (radius, spread) = radius_spread;
@@ -2136,33 +3397,33 @@ impl<'a> SvgExportContext<'a> {
         let (fx, fy, fw, fh) = (bx - pad, by - pad, bw + 2.0 * pad, bh + 2.0 * pad);
 
         let filter_id = self.alloc_id("bool-is-filter");
-        let mut f_prims = String::new();
+        let mut f_prims = BudgetedStringBuf::new(self.budget)?;
 
         let mut off_attrs = BTreeMap::new();
         off_attrs.insert("dx", fmt_f32(offset_x));
         off_attrs.insert("dy", fmt_f32(offset_y));
         off_attrs.insert("in", "SourceAlpha".to_owned());
         off_attrs.insert("result", "off".to_owned());
-        f_prims.push_str("      ");
-        write_tag(&mut f_prims, "feOffset", &off_attrs, true);
-        f_prims.push('\n');
+        f_prims.push_str("      ")?;
+        write_tag(&mut f_prims, "feOffset", &off_attrs, true)?;
+        f_prims.push('\n')?;
 
         let mut bg_attrs = BTreeMap::new();
         bg_attrs.insert("flood-color", "#000000".to_owned());
         bg_attrs.insert("flood-opacity", "1".to_owned());
         bg_attrs.insert("result", "bg".to_owned());
-        f_prims.push_str("      ");
-        write_tag(&mut f_prims, "feFlood", &bg_attrs, true);
-        f_prims.push('\n');
+        f_prims.push_str("      ")?;
+        write_tag(&mut f_prims, "feFlood", &bg_attrs, true)?;
+        f_prims.push('\n')?;
 
         let mut inv_attrs = BTreeMap::new();
         inv_attrs.insert("in", "bg".to_owned());
         inv_attrs.insert("in2", "off".to_owned());
         inv_attrs.insert("operator", "out".to_owned());
         inv_attrs.insert("result", "inv".to_owned());
-        f_prims.push_str("      ");
-        write_tag(&mut f_prims, "feComposite", &inv_attrs, true);
-        f_prims.push('\n');
+        f_prims.push_str("      ")?;
+        write_tag(&mut f_prims, "feComposite", &inv_attrs, true)?;
+        f_prims.push('\n')?;
 
         let blur_in = if spread.abs() > 1e-4 {
             let mut sp_attrs = BTreeMap::new();
@@ -2177,9 +3438,9 @@ impl<'a> SvgExportContext<'a> {
             );
             sp_attrs.insert("radius", fmt_f32(spread.abs()));
             sp_attrs.insert("result", "sp".to_owned());
-            f_prims.push_str("      ");
-            write_tag(&mut f_prims, "feMorphology", &sp_attrs, true);
-            f_prims.push('\n');
+            f_prims.push_str("      ")?;
+            write_tag(&mut f_prims, "feMorphology", &sp_attrs, true)?;
+            f_prims.push('\n')?;
             "sp"
         } else {
             "inv"
@@ -2189,36 +3450,35 @@ impl<'a> SvgExportContext<'a> {
         blur_attrs.insert("in", blur_in.to_owned());
         blur_attrs.insert("result", "blur".to_owned());
         blur_attrs.insert("stdDeviation", fmt_f32((radius * 0.5).max(0.0)));
-        f_prims.push_str("      ");
-        write_tag(&mut f_prims, "feGaussianBlur", &blur_attrs, true);
-        f_prims.push('\n');
+        f_prims.push_str("      ")?;
+        write_tag(&mut f_prims, "feGaussianBlur", &blur_attrs, true)?;
+        f_prims.push('\n')?;
 
         let mut col_attrs = BTreeMap::new();
         col_attrs.insert("flood-color", color_hex_rgb(color));
         col_attrs.insert("flood-opacity", fmt_f32(color.a.clamp(0.0, 1.0)));
         col_attrs.insert("result", "col".to_owned());
-        f_prims.push_str("      ");
-        write_tag(&mut f_prims, "feFlood", &col_attrs, true);
-        f_prims.push('\n');
+        f_prims.push_str("      ")?;
+        write_tag(&mut f_prims, "feFlood", &col_attrs, true)?;
+        f_prims.push('\n')?;
 
         let mut tint_attrs = BTreeMap::new();
         tint_attrs.insert("in", "col".to_owned());
         tint_attrs.insert("in2", "blur".to_owned());
         tint_attrs.insert("operator", "in".to_owned());
         tint_attrs.insert("result", "tinted".to_owned());
-        f_prims.push_str("      ");
-        write_tag(&mut f_prims, "feComposite", &tint_attrs, true);
-        f_prims.push('\n');
+        f_prims.push_str("      ")?;
+        write_tag(&mut f_prims, "feComposite", &tint_attrs, true)?;
+        f_prims.push('\n')?;
 
         let mut fin_attrs = BTreeMap::new();
         fin_attrs.insert("in", "tinted".to_owned());
         fin_attrs.insert("in2", "SourceAlpha".to_owned());
         fin_attrs.insert("operator", "in".to_owned());
-        f_prims.push_str("      ");
-        write_tag(&mut f_prims, "feComposite", &fin_attrs, true);
-        f_prims.push('\n');
+        f_prims.push_str("      ")?;
+        write_tag(&mut f_prims, "feComposite", &fin_attrs, true)?;
+        f_prims.push('\n')?;
 
-        let mut f_def = String::new();
         let mut f_attrs = BTreeMap::new();
         f_attrs.insert("color-interpolation-filters", "sRGB".to_owned());
         f_attrs.insert("filterUnits", "userSpaceOnUse".to_owned());
@@ -2227,24 +3487,28 @@ impl<'a> SvgExportContext<'a> {
         f_attrs.insert("width", fmt_f32(fw));
         f_attrs.insert("x", fmt_f32(fx));
         f_attrs.insert("y", fmt_f32(fy));
-        f_def.push_str("    ");
-        write_tag(&mut f_def, "filter", &f_attrs, false);
-        f_def.push('\n');
-        f_def.push_str(&f_prims);
-        f_def.push_str("    </filter>\n");
-        self.defs.push(f_def);
+        self.defs.push_str("    ")?;
+        write_tag(&mut self.defs, "filter", &f_attrs, false)?;
+        self.defs.push('\n')?;
+        self.defs.push_str(f_prims.as_str())?;
+        self.defs.push_str("    </filter>\n")?;
 
-        filter_id
+        Ok(filter_id)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prepare_boolean_operation(
         &mut self,
         occ: &ResolvedOccurrence<'_>,
         abs_origin: (f32, f32),
+        parent_world_ts: Transform2D,
+        crop_shift: (f32, f32),
         w: f32,
         h: f32,
     ) -> DesignResult<Option<BooleanRenderSource>> {
-        if let Some((final_mask, bounds)) = self.register_boolean_mask(occ, abs_origin, w, h, 0)? {
+        if let Some((final_mask, bounds)) =
+            self.register_boolean_mask(occ, abs_origin, parent_world_ts, crop_shift, w, h, 0)?
+        {
             return Ok(Some(BooleanRenderSource::Mask { final_mask, bounds }));
         }
         let Some(path) = occ
@@ -2278,7 +3542,7 @@ impl<'a> SvgExportContext<'a> {
         source: &BooleanRenderSource,
         w: f32,
         h: f32,
-        out: &mut String,
+        out: &mut BudgetedStringBuf<'a>,
         depth: usize,
     ) -> DesignResult<()> {
         let op_name = match node.boolean_op.unwrap_or(BooleanOp::Union) {
@@ -2322,20 +3586,22 @@ impl<'a> SvgExportContext<'a> {
                         spread: *spread,
                         show_shadow_behind_node: *show_shadow_behind_node,
                     },
-                );
+                )?;
                 let mut g_attrs = BTreeMap::new();
                 g_attrs.insert("data-boolean-drop-shadow", "true".to_owned());
                 g_attrs.insert("data-boolean-op", op_name.to_owned());
                 g_attrs.insert("filter", format!("url(#{ds_filter_id})"));
-                if let Some(css_blend) = blend_mode_to_css(effect.blend_mode) {
+                if let Some(css_blend) =
+                    self.blend_mode_to_css_with_diag(effect.blend_mode, &node.id)
+                {
                     g_attrs.insert("style", format!("mix-blend-mode:{css_blend}"));
                 }
-                write_indent(out, depth);
-                write_tag(out, "g", &g_attrs, false);
-                out.push('\n');
-                emit_boolean_silhouette(out, depth + 1, source, is_evenodd);
-                write_indent(out, depth);
-                out.push_str("</g>\n");
+                write_indent(out, depth)?;
+                write_tag(out, "g", &g_attrs, false)?;
+                out.push('\n')?;
+                emit_boolean_silhouette(out, depth + 1, source, is_evenodd)?;
+                write_indent(out, depth)?;
+                out.push_str("</g>\n")?;
             }
         }
 
@@ -2345,46 +3611,30 @@ impl<'a> SvgExportContext<'a> {
                     final_mask,
                     bounds: (bx, by, bw, bh),
                 } => {
-                    let box_node = NodeRecord {
-                        id: node.id.clone(),
-                        kind: NodeKind::Rectangle,
-                        width: *bw,
-                        height: *bh,
-                        fills: node.fills.clone(),
-                        visible: true,
-                        opacity: 1.0,
-                        ..NodeRecord::default()
-                    };
-
+                    let (bx, by, bw, bh) = (*bx, *by, *bw, *bh);
                     let mut g_attrs = BTreeMap::new();
                     g_attrs.insert("data-boolean-op", op_name.to_owned());
                     g_attrs.insert("mask", format!("url(#{final_mask})"));
-                    write_indent(out, depth);
-                    write_tag(out, "g", &g_attrs, false);
-                    out.push('\n');
+                    write_indent(out, depth)?;
+                    write_tag(out, "g", &g_attrs, false)?;
+                    out.push('\n')?;
 
-                    let needs_shift = bx.abs() > 1e-4 || by.abs() > 1e-4;
-                    if needs_shift {
-                        let mut shift_attrs = BTreeMap::new();
-                        shift_attrs.insert(
-                            "transform",
-                            format!("translate({} {})", fmt_f32(*bx), fmt_f32(*by)),
-                        );
-                        write_indent(out, depth + 1);
-                        write_tag(out, "g", &shift_attrs, false);
-                        out.push('\n');
-                    }
-                    let fill_depth = if needs_shift { depth + 2 } else { depth + 1 };
+                    let paint_w = if w > 0.0 { w } else { bw };
+                    let paint_h = if h > 0.0 { h } else { bh };
                     for fill in &node.fills {
-                        self.emit_single_fill(&box_node, *bw, *bh, fill, out, fill_depth)?;
-                    }
-                    if needs_shift {
-                        write_indent(out, depth + 1);
-                        out.push_str("</g>\n");
+                        self.emit_paint_in_rect(
+                            node,
+                            (bx, by, bw, bh),
+                            paint_w,
+                            paint_h,
+                            fill,
+                            out,
+                            depth + 1,
+                        )?;
                     }
 
-                    write_indent(out, depth);
-                    out.push_str("</g>\n");
+                    write_indent(out, depth)?;
+                    out.push_str("</g>\n")?;
                 }
                 BooleanRenderSource::Vector { .. } => {
                     if let Some(vec_node) = &vec_node {
@@ -2413,20 +3663,22 @@ impl<'a> SvgExportContext<'a> {
                     *color,
                     (*offset_x, *offset_y),
                     (*radius, *spread),
-                );
+                )?;
                 let mut g_attrs = BTreeMap::new();
                 g_attrs.insert("data-boolean-inner-shadow", "true".to_owned());
                 g_attrs.insert("data-boolean-op", op_name.to_owned());
                 g_attrs.insert("filter", format!("url(#{is_filter_id})"));
-                if let Some(css_blend) = blend_mode_to_css(effect.blend_mode) {
+                if let Some(css_blend) =
+                    self.blend_mode_to_css_with_diag(effect.blend_mode, &node.id)
+                {
                     g_attrs.insert("style", format!("mix-blend-mode:{css_blend}"));
                 }
-                write_indent(out, depth);
-                write_tag(out, "g", &g_attrs, false);
-                out.push('\n');
-                emit_boolean_silhouette(out, depth + 1, source, is_evenodd);
-                write_indent(out, depth);
-                out.push_str("</g>\n");
+                write_indent(out, depth)?;
+                write_tag(out, "g", &g_attrs, false)?;
+                out.push('\n')?;
+                emit_boolean_silhouette(out, depth + 1, source, is_evenodd)?;
+                write_indent(out, depth)?;
+                out.push_str("</g>\n")?;
             }
         }
 
@@ -2435,57 +3687,44 @@ impl<'a> SvgExportContext<'a> {
                 final_mask,
                 bounds: (bx, by, bw, bh),
             } => {
+                let (bx, by, bw, bh) = (*bx, *by, *bw, *bh);
+                let paint_w = if w > 0.0 { w } else { bw };
+                let paint_h = if h > 0.0 { h } else { bh };
                 for stroke in &node.strokes {
                     if !stroke.paint.visible || stroke.paint.opacity <= 0.0 || stroke.weight <= 0.0
                     {
                         continue;
                     }
-                    let pad = stroke.weight.ceil().max(1.0) + 2.0;
+                    let pad = stroke.weight.min(256.0).ceil().max(1.0) + 2.0;
                     let sx = bx - pad;
                     let sy = by - pad;
                     let sw = bw + 2.0 * pad;
                     let sh = bh + 2.0 * pad;
                     let stroke_mask_id = self.register_boolean_stroke_mask(
-                        final_mask, *bx, *by, *bw, *bh, sx, sy, sw, sh, stroke,
-                    );
-                    let stroke_box = NodeRecord {
-                        id: node.id.clone(),
-                        kind: NodeKind::Rectangle,
-                        width: sw,
-                        height: sh,
-                        visible: true,
-                        opacity: 1.0,
-                        ..NodeRecord::default()
-                    };
+                        final_mask, bx, by, bw, bh, sx, sy, sw, sh, stroke,
+                    )?;
 
                     let mut g_attrs = BTreeMap::new();
                     g_attrs.insert("data-boolean-op", op_name.to_owned());
                     g_attrs.insert("data-boolean-stroke", "true".to_owned());
                     g_attrs.insert("mask", format!("url(#{stroke_mask_id})"));
-                    write_indent(out, depth);
-                    write_tag(out, "g", &g_attrs, false);
-                    out.push('\n');
+                    write_indent(out, depth)?;
+                    write_tag(out, "g", &g_attrs, false)?;
+                    out.push('\n')?;
 
-                    let needs_shift = sx.abs() > 1e-4 || sy.abs() > 1e-4;
-                    if needs_shift {
-                        let mut shift_attrs = BTreeMap::new();
-                        shift_attrs.insert(
-                            "transform",
-                            format!("translate({} {})", fmt_f32(sx), fmt_f32(sy)),
-                        );
-                        write_indent(out, depth + 1);
-                        write_tag(out, "g", &shift_attrs, false);
-                        out.push('\n');
-                    }
-                    let stroke_depth = if needs_shift { depth + 2 } else { depth + 1 };
-                    self.emit_single_fill(&stroke_box, sw, sh, &stroke.paint, out, stroke_depth)?;
-                    if needs_shift {
-                        write_indent(out, depth + 1);
-                        out.push_str("</g>\n");
-                    }
+                    // Anchor stroke gradients and image fills to the Boolean node's authored (0..w, 0..h) box.
+                    self.emit_paint_in_rect(
+                        node,
+                        (sx, sy, sw, sh),
+                        paint_w,
+                        paint_h,
+                        &stroke.paint,
+                        out,
+                        depth + 1,
+                    )?;
 
-                    write_indent(out, depth);
-                    out.push_str("</g>\n");
+                    write_indent(out, depth)?;
+                    out.push_str("</g>\n")?;
                 }
             }
             BooleanRenderSource::Vector { .. } => {
@@ -2503,29 +3742,39 @@ impl<'a> SvgExportContext<'a> {
         text: &TextData,
         w: f32,
         h: f32,
-        out: &mut String,
+        out: &mut BudgetedStringBuf<'a>,
         depth: usize,
     ) -> DesignResult<()> {
         let shaped =
-            self.shaper
-                .shape_text(text, (w > 0.0).then_some(w), (h > 0.0).then_some(h))?;
+            match self
+                .shaper
+                .shape_text(text, (w > 0.0).then_some(w), (h > 0.0).then_some(h))
+            {
+                Ok(s) => Some(s),
+                Err(DesignError::UnsupportedFeature(_)) => None,
+                Err(err) => return Err(err),
+            };
+        if shaped.as_ref().is_some_and(|s| s.runs.is_empty()) {
+            return Ok(());
+        }
+
         let default_color = resolve_default_text_color(node, text);
+        let default_hex = color_hex_rgb(default_color);
+        let default_alpha = default_color.a.clamp(0.0, 1.0);
 
         let mut text_attrs = BTreeMap::new();
-        text_attrs.insert("fill", color_hex_rgb(default_color));
-        if (default_color.a - 1.0).abs() > 1e-4 {
-            text_attrs.insert("fill-opacity", fmt_f32(default_color.a));
+        text_attrs.insert("fill", default_hex.clone());
+        if (default_alpha - 1.0).abs() > 1e-4 {
+            text_attrs.insert("fill-opacity", fmt_f32(default_alpha));
         }
         text_attrs.insert("font-family", text.default_style.font.family.clone());
         text_attrs.insert("font-size", fmt_f32(text.default_style.font_size));
         text_attrs.insert("font-weight", text.default_style.font.weight.to_string());
         text_attrs.insert("xml:space", "preserve".to_owned());
 
-        write_indent(out, depth);
-        write_tag(out, "text", &text_attrs, false);
-        if shaped.runs.is_empty() {
-            out.push_str(&escape_xml_text(&text.content));
-        } else {
+        write_indent(out, depth)?;
+        write_tag(out, "text", &text_attrs, false)?;
+        if let Some(shaped) = shaped {
             for run in &shaped.runs {
                 let mut tspan_attrs = BTreeMap::new();
                 tspan_attrs.insert("font-family", run.font_family.clone());
@@ -2540,11 +3789,13 @@ impl<'a> SvgExportContext<'a> {
                     .and_then(|g| run_style_for_cluster(text, g.cluster as usize))
                     .and_then(|s| s.color)
                     .unwrap_or(default_color);
-                if run_color != default_color {
-                    tspan_attrs.insert("fill", color_hex_rgb(run_color));
-                    if (run_color.a - default_color.a).abs() > 1e-4 {
-                        tspan_attrs.insert("fill-opacity", fmt_f32(run_color.a.clamp(0.0, 1.0)));
-                    }
+                let run_hex = color_hex_rgb(run_color);
+                let run_alpha = run_color.a.clamp(0.0, 1.0);
+                if run_hex != default_hex {
+                    tspan_attrs.insert("fill", run_hex);
+                }
+                if (run_alpha - default_alpha).abs() > 1e-4 {
+                    tspan_attrs.insert("fill-opacity", fmt_f32(run_alpha));
                 }
                 let deco = run
                     .glyphs
@@ -2562,21 +3813,30 @@ impl<'a> SvgExportContext<'a> {
                 }
                 tspan_attrs.insert("x", fmt_f32(run.x));
                 tspan_attrs.insert("y", fmt_f32(run.line_y));
-                write_tag(out, "tspan", &tspan_attrs, false);
-                out.push_str(&escape_xml_text(&run.text));
-                out.push_str("</tspan>");
+                write_tag(out, "tspan", &tspan_attrs, false)?;
+                out.push_str(&escape_xml_text(&run.text))?;
+                out.push_str("</tspan>")?;
             }
+        } else {
+            out.push_str(&escape_xml_text(&text.content))?;
         }
-        out.push_str("</text>\n");
+        out.push_str("</text>\n")?;
         Ok(())
     }
 
-    fn emit_icon(&self, node: &NodeRecord, w: f32, h: f32, out: &mut String, depth: usize) {
+    fn emit_icon(
+        &self,
+        node: &NodeRecord,
+        w: f32,
+        h: f32,
+        out: &mut BudgetedStringBuf<'a>,
+        depth: usize,
+    ) -> DesignResult<()> {
         let Some(name) = node.icon_name.as_deref() else {
-            return;
+            return Ok(());
         };
         let Some(raw_svg) = self.icons.resolve_svg(name) else {
-            return;
+            return Ok(());
         };
         let tint = first_solid_fill_color(node).unwrap_or_default();
         let tinted = tint_svg_current_color(raw_svg, tint);
@@ -2586,10 +3846,11 @@ impl<'a> SvgExportContext<'a> {
             "transform",
             format!("scale({} {})", fmt_f32(w / 24.0), fmt_f32(h / 24.0)),
         );
-        write_indent(out, depth);
-        write_tag(out, "g", &attrs, false);
-        out.push_str(tinted.trim());
-        out.push_str("</g>\n");
+        write_indent(out, depth)?;
+        write_tag(out, "g", &attrs, false)?;
+        out.push_str(tinted.trim())?;
+        out.push_str("</g>\n")?;
+        Ok(())
     }
 }
 
@@ -2603,21 +3864,21 @@ struct DropShadowParams {
 }
 
 fn append_drop_shadow_primitives(
-    primitives: &mut String,
+    primitives: &mut BudgetedStringBuf<'_>,
     in_source: &str,
     prefix: &str,
     final_result: Option<&str>,
     params: &DropShadowParams,
-) {
+) -> DesignResult<()> {
     let off_id = format!("{prefix}off");
     let mut off_attrs = BTreeMap::new();
     off_attrs.insert("dx", fmt_f32(params.offset_x));
     off_attrs.insert("dy", fmt_f32(params.offset_y));
     off_attrs.insert("in", in_source.to_owned());
     off_attrs.insert("result", off_id.clone());
-    primitives.push_str("      ");
-    write_tag(primitives, "feOffset", &off_attrs, true);
-    primitives.push('\n');
+    primitives.push_str("      ")?;
+    write_tag(primitives, "feOffset", &off_attrs, true)?;
+    primitives.push('\n')?;
 
     let blur_in = if params.spread.abs() > 1e-4 {
         let sp_id = format!("{prefix}sp");
@@ -2633,9 +3894,9 @@ fn append_drop_shadow_primitives(
         );
         sp_attrs.insert("radius", fmt_f32(params.spread.abs()));
         sp_attrs.insert("result", sp_id.clone());
-        primitives.push_str("      ");
-        write_tag(primitives, "feMorphology", &sp_attrs, true);
-        primitives.push('\n');
+        primitives.push_str("      ")?;
+        write_tag(primitives, "feMorphology", &sp_attrs, true)?;
+        primitives.push('\n')?;
         sp_id
     } else {
         off_id
@@ -2646,18 +3907,18 @@ fn append_drop_shadow_primitives(
     blur_attrs.insert("in", blur_in);
     blur_attrs.insert("result", blur_id.clone());
     blur_attrs.insert("stdDeviation", fmt_f32((params.radius * 0.5).max(0.0)));
-    primitives.push_str("      ");
-    write_tag(primitives, "feGaussianBlur", &blur_attrs, true);
-    primitives.push('\n');
+    primitives.push_str("      ")?;
+    write_tag(primitives, "feGaussianBlur", &blur_attrs, true)?;
+    primitives.push('\n')?;
 
     let col_id = format!("{prefix}col");
     let mut col_attrs = BTreeMap::new();
     col_attrs.insert("flood-color", color_hex_rgb(params.color));
     col_attrs.insert("flood-opacity", fmt_f32(params.color.a.clamp(0.0, 1.0)));
     col_attrs.insert("result", col_id.clone());
-    primitives.push_str("      ");
-    write_tag(primitives, "feFlood", &col_attrs, true);
-    primitives.push('\n');
+    primitives.push_str("      ")?;
+    write_tag(primitives, "feFlood", &col_attrs, true)?;
+    primitives.push('\n')?;
 
     if !params.show_shadow_behind_node {
         let sh_id = format!("{prefix}sh");
@@ -2666,9 +3927,9 @@ fn append_drop_shadow_primitives(
         sh_attrs.insert("in2", blur_id);
         sh_attrs.insert("operator", "in".to_owned());
         sh_attrs.insert("result", sh_id.clone());
-        primitives.push_str("      ");
-        write_tag(primitives, "feComposite", &sh_attrs, true);
-        primitives.push('\n');
+        primitives.push_str("      ")?;
+        write_tag(primitives, "feComposite", &sh_attrs, true)?;
+        primitives.push('\n')?;
 
         let mut out_attrs = BTreeMap::new();
         out_attrs.insert("in", sh_id);
@@ -2677,9 +3938,9 @@ fn append_drop_shadow_primitives(
         if let Some(res) = final_result {
             out_attrs.insert("result", res.to_owned());
         }
-        primitives.push_str("      ");
-        write_tag(primitives, "feComposite", &out_attrs, true);
-        primitives.push('\n');
+        primitives.push_str("      ")?;
+        write_tag(primitives, "feComposite", &out_attrs, true)?;
+        primitives.push('\n')?;
     } else {
         let mut in_attrs = BTreeMap::new();
         in_attrs.insert("in", col_id);
@@ -2688,19 +3949,20 @@ fn append_drop_shadow_primitives(
         if let Some(res) = final_result {
             in_attrs.insert("result", res.to_owned());
         }
-        primitives.push_str("      ");
-        write_tag(primitives, "feComposite", &in_attrs, true);
-        primitives.push('\n');
+        primitives.push_str("      ")?;
+        write_tag(primitives, "feComposite", &in_attrs, true)?;
+        primitives.push('\n')?;
     }
+    Ok(())
 }
 
 fn append_layer_blur_primitives(
     node: &NodeRecord,
-    primitives: &mut String,
+    primitives: &mut BudgetedStringBuf<'_>,
     cur_in: &mut String,
     step_idx: &mut usize,
-    max_pad: &mut f32,
-) {
+    total_blur_pad: &mut f32,
+) -> DesignResult<()> {
     for effect in &node.effects {
         if !effect.visible {
             continue;
@@ -2713,21 +3975,22 @@ fn append_layer_blur_primitives(
             attrs.insert("in", std::mem::take(cur_in));
             attrs.insert("result", out_id.clone());
             attrs.insert("stdDeviation", fmt_f32((radius * 0.5).max(0.0)));
-            primitives.push_str("      ");
-            write_tag(primitives, "feGaussianBlur", &attrs, true);
-            primitives.push('\n');
+            primitives.push_str("      ")?;
+            write_tag(primitives, "feGaussianBlur", &attrs, true)?;
+            primitives.push('\n')?;
             *cur_in = out_id;
-            let pad = (radius * 1.5).max(0.0) + 2.0;
+            let pad = (radius * 1.5).max(0.0) + 4.0;
             if pad.is_finite() {
-                *max_pad = max_pad.max(pad);
+                *total_blur_pad += pad;
             }
         }
     }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
 fn emit_masked_rect(
-    out: &mut String,
+    out: &mut BudgetedStringBuf<'_>,
     depth: usize,
     x: f32,
     y: f32,
@@ -2735,7 +3998,7 @@ fn emit_masked_rect(
     h: f32,
     color: &str,
     mask_id: &str,
-) {
+) -> DesignResult<()> {
     let mut r_attrs = BTreeMap::new();
     r_attrs.insert("fill", color.to_owned());
     r_attrs.insert("height", fmt_f32(h));
@@ -2743,23 +4006,24 @@ fn emit_masked_rect(
     r_attrs.insert("width", fmt_f32(w));
     r_attrs.insert("x", fmt_f32(x));
     r_attrs.insert("y", fmt_f32(y));
-    write_indent(out, depth);
-    write_tag(out, "rect", &r_attrs, true);
-    out.push('\n');
+    write_indent(out, depth)?;
+    write_tag(out, "rect", &r_attrs, true)?;
+    out.push('\n')?;
+    Ok(())
 }
 
 fn emit_boolean_silhouette(
-    out: &mut String,
+    out: &mut BudgetedStringBuf<'_>,
     depth: usize,
     source: &BooleanRenderSource,
     is_evenodd: bool,
-) {
+) -> DesignResult<()> {
     match source {
         BooleanRenderSource::Mask {
             final_mask,
             bounds: (bx, by, bw, bh),
         } => {
-            emit_masked_rect(out, depth, *bx, *by, *bw, *bh, "#ffffff", final_mask);
+            emit_masked_rect(out, depth, *bx, *by, *bw, *bh, "#ffffff", final_mask)?;
         }
         BooleanRenderSource::Vector { path_d, .. } => {
             let mut p_attrs = BTreeMap::new();
@@ -2768,11 +4032,483 @@ fn emit_boolean_silhouette(
             if is_evenodd {
                 p_attrs.insert("fill-rule", "evenodd".to_owned());
             }
-            write_indent(out, depth);
-            write_tag(out, "path", &p_attrs, true);
-            out.push('\n');
+            write_indent(out, depth)?;
+            write_tag(out, "path", &p_attrs, true)?;
+            out.push('\n')?;
         }
     }
+    Ok(())
+}
+
+fn stroke_outer_pad(s: &Stroke) -> f32 {
+    if !s.weight.is_finite() || s.weight <= 0.0 {
+        return 0.0;
+    }
+    let align_mult = match s.align {
+        StrokeAlign::Outside => 1.0,
+        StrokeAlign::Center => 0.5,
+        StrokeAlign::Inside => 0.0,
+    };
+    let join_pad = if s.join == StrokeJoin::Miter {
+        let miter = if s.miter_limit.is_finite() {
+            s.miter_limit.max(1.0)
+        } else {
+            4.0
+        };
+        s.weight * align_mult * miter
+    } else {
+        s.weight * align_mult
+    };
+    let cap_pad = match s.cap {
+        StrokeCap::LineArrow | StrokeCap::TriangleArrow => s.weight.max(1.0) * 3.0,
+        StrokeCap::Square => s.weight * 0.5 * SQRT_2,
+        StrokeCap::Round | StrokeCap::None => s.weight * 0.5,
+    };
+    let base = join_pad.max(s.weight * 0.5).max(cap_pad);
+    if base.is_finite() {
+        base.ceil() + 2.0
+    } else {
+        0.0
+    }
+}
+
+fn invert_transform2d(t: Transform2D) -> Option<Transform2D> {
+    let det = t.m00 * t.m11 - t.m01 * t.m10;
+    if !det.is_finite() || det.abs() <= 1e-6 {
+        return None;
+    }
+    let inv_det = 1.0 / det;
+    let m00 = t.m11 * inv_det;
+    let m01 = -t.m01 * inv_det;
+    let m10 = -t.m10 * inv_det;
+    let m11 = t.m00 * inv_det;
+    let m02 = -(m00 * t.m02 + m01 * t.m12);
+    let m12 = -(m10 * t.m02 + m11 * t.m12);
+    if !m00.is_finite()
+        || !m01.is_finite()
+        || !m02.is_finite()
+        || !m10.is_finite()
+        || !m11.is_finite()
+        || !m12.is_finite()
+    {
+        return None;
+    }
+    let mut out = Transform2D {
+        m00,
+        m01,
+        m02,
+        m10,
+        m11,
+        m12,
+    };
+    out.normalize();
+    Some(out)
+}
+
+fn has_layout_box(resolved: &ResolvedView, occ_id: &OccurrenceId, node: &NodeRecord) -> bool {
+    if resolved.layout.contains_key(occ_id) {
+        return true;
+    }
+    let direct = OccurrenceId::new(node.id.as_str());
+    if resolved.layout.contains_key(&direct) {
+        return true;
+    }
+    node.source_id.as_ref().is_some_and(|src| {
+        resolved
+            .layout
+            .contains_key(&OccurrenceId::new(src.as_str()))
+    })
+}
+
+fn image_filters_are_identity(filters: ImageFilters) -> bool {
+    filters.exposure == 0.0
+        && filters.contrast == 0.0
+        && filters.saturation == 0.0
+        && filters.temperature == 0.0
+        && filters.tint == 0.0
+        && filters.highlights == 0.0
+        && filters.shadows == 0.0
+}
+
+fn has_distinct_per_side_weights(sw: StrokeWeights, base: f32) -> bool {
+    let eps = 1e-4;
+    (sw.top - base).abs() > eps
+        || (sw.right - base).abs() > eps
+        || (sw.bottom - base).abs() > eps
+        || (sw.left - base).abs() > eps
+}
+
+fn clamp_corner_radii(w: f32, h: f32, radii: CornerRadii) -> CornerRadii {
+    let tl = radii.top_left.max(0.0);
+    let tr = radii.top_right.max(0.0);
+    let br = radii.bottom_right.max(0.0);
+    let bl = radii.bottom_left.max(0.0);
+    let mut scale = 1.0_f32;
+    if tl + tr > w && tl + tr > 0.0 {
+        scale = scale.min(w / (tl + tr));
+    }
+    if bl + br > w && bl + br > 0.0 {
+        scale = scale.min(w / (bl + br));
+    }
+    if tl + bl > h && tl + bl > 0.0 {
+        scale = scale.min(h / (tl + bl));
+    }
+    if tr + br > h && tr + br > 0.0 {
+        scale = scale.min(h / (tr + br));
+    }
+    CornerRadii {
+        top_left: tl * scale,
+        top_right: tr * scale,
+        bottom_right: br * scale,
+        bottom_left: bl * scale,
+    }
+}
+
+fn build_per_side_stroke_svg_d(
+    w: f32,
+    h: f32,
+    raw_radii: CornerRadii,
+    smoothing: f32,
+    sw: StrokeWeights,
+    align: StrokeAlign,
+) -> Option<(String, (f32, f32, f32, f32))> {
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let t = if sw.top.is_finite() {
+        sw.top.max(0.0)
+    } else {
+        0.0
+    };
+    let r = if sw.right.is_finite() {
+        sw.right.max(0.0)
+    } else {
+        0.0
+    };
+    let b = if sw.bottom.is_finite() {
+        sw.bottom.max(0.0)
+    } else {
+        0.0
+    };
+    let l = if sw.left.is_finite() {
+        sw.left.max(0.0)
+    } else {
+        0.0
+    };
+    if t <= 0.0 && r <= 0.0 && b <= 0.0 && l <= 0.0 {
+        return None;
+    }
+    let radii = clamp_corner_radii(w, h, raw_radii);
+    let (ox, oy, ow, oh, outer_radii, ix, iy, iw, ih, inner_radii) = match align {
+        StrokeAlign::Inside => (
+            0.0,
+            0.0,
+            w,
+            h,
+            radii,
+            l,
+            t,
+            w - l - r,
+            h - t - b,
+            CornerRadii {
+                top_left: (radii.top_left - l.max(t)).max(0.0),
+                top_right: (radii.top_right - r.max(t)).max(0.0),
+                bottom_right: (radii.bottom_right - r.max(b)).max(0.0),
+                bottom_left: (radii.bottom_left - l.max(b)).max(0.0),
+            },
+        ),
+        StrokeAlign::Outside => (
+            -l,
+            -t,
+            w + l + r,
+            h + t + b,
+            CornerRadii {
+                top_left: if radii.top_left > 1e-4 {
+                    radii.top_left + l.max(t)
+                } else {
+                    0.0
+                },
+                top_right: if radii.top_right > 1e-4 {
+                    radii.top_right + r.max(t)
+                } else {
+                    0.0
+                },
+                bottom_right: if radii.bottom_right > 1e-4 {
+                    radii.bottom_right + r.max(b)
+                } else {
+                    0.0
+                },
+                bottom_left: if radii.bottom_left > 1e-4 {
+                    radii.bottom_left + l.max(b)
+                } else {
+                    0.0
+                },
+            },
+            0.0,
+            0.0,
+            w,
+            h,
+            radii,
+        ),
+        StrokeAlign::Center => (
+            -l * 0.5,
+            -t * 0.5,
+            w + (l + r) * 0.5,
+            h + (t + b) * 0.5,
+            CornerRadii {
+                top_left: if radii.top_left > 1e-4 {
+                    radii.top_left + l.max(t) * 0.5
+                } else {
+                    0.0
+                },
+                top_right: if radii.top_right > 1e-4 {
+                    radii.top_right + r.max(t) * 0.5
+                } else {
+                    0.0
+                },
+                bottom_right: if radii.bottom_right > 1e-4 {
+                    radii.bottom_right + r.max(b) * 0.5
+                } else {
+                    0.0
+                },
+                bottom_left: if radii.bottom_left > 1e-4 {
+                    radii.bottom_left + l.max(b) * 0.5
+                } else {
+                    0.0
+                },
+            },
+            l * 0.5,
+            t * 0.5,
+            w - (l + r) * 0.5,
+            h - (t + b) * 0.5,
+            CornerRadii {
+                top_left: (radii.top_left - l.max(t) * 0.5).max(0.0),
+                top_right: (radii.top_right - r.max(t) * 0.5).max(0.0),
+                bottom_right: (radii.bottom_right - r.max(b) * 0.5).max(0.0),
+                bottom_left: (radii.bottom_left - l.max(b) * 0.5).max(0.0),
+            },
+        ),
+    };
+
+    let outer_path = build_rounded_rect_path(ow, oh, outer_radii, smoothing)?;
+    let outer_path = if ox.abs() > 1e-4 || oy.abs() > 1e-4 {
+        outer_path.transform(Transform::from_translate(ox, oy))?
+    } else {
+        outer_path
+    };
+    let mut d = path_to_svg_d(&outer_path);
+    if iw > 1e-4
+        && ih > 1e-4
+        && let Some(inner_path) = build_rounded_rect_path(iw, ih, inner_radii, smoothing)
+    {
+        let inner_path = if ix.abs() > 1e-4 || iy.abs() > 1e-4 {
+            inner_path.transform(Transform::from_translate(ix, iy))
+        } else {
+            Some(inner_path)
+        };
+        if let Some(inner_path) = inner_path {
+            let inner_d = path_to_svg_d(&inner_path);
+            if !inner_d.is_empty() {
+                d.push(' ');
+                d.push_str(&inner_d);
+            }
+        }
+    }
+    (!d.is_empty()).then_some((d, (ox, oy, ow, oh)))
+}
+
+fn path_has_closed_subpath(path: &Path) -> bool {
+    path.segments().any(|seg| matches!(seg, PathSegment::Close))
+}
+
+fn unit_vec(dx: f32, dy: f32) -> Option<(f32, f32)> {
+    let len = dx.hypot(dy);
+    if len.is_finite() && len > 1e-6 {
+        Some((dx / len, dy / len))
+    } else {
+        None
+    }
+}
+
+struct OpenEndpoint {
+    tip: (f32, f32),
+    outward: (f32, f32),
+}
+
+fn extract_open_subpath_endpoints(path: &Path) -> Vec<OpenEndpoint> {
+    let mut endpoints = Vec::new();
+    let mut sub_start: Option<Point> = None;
+    let mut cur: Option<Point> = None;
+    let mut first_dir: Option<(f32, f32)> = None;
+    let mut last_dir: Option<(f32, f32)> = None;
+    let mut closed = false;
+
+    let flush = |endpoints: &mut Vec<OpenEndpoint>,
+                 sub_start: Option<Point>,
+                 cur: Option<Point>,
+                 first_dir: Option<(f32, f32)>,
+                 last_dir: Option<(f32, f32)>,
+                 closed: bool| {
+        if !closed
+            && let (Some(s), Some(e), Some((sx, sy)), Some((ex, ey))) =
+                (sub_start, cur, first_dir, last_dir)
+        {
+            endpoints.push(OpenEndpoint {
+                tip: (s.x, s.y),
+                outward: (-sx, -sy),
+            });
+            endpoints.push(OpenEndpoint {
+                tip: (e.x, e.y),
+                outward: (ex, ey),
+            });
+        }
+    };
+
+    for seg in path.segments() {
+        match seg {
+            PathSegment::MoveTo(p) => {
+                flush(&mut endpoints, sub_start, cur, first_dir, last_dir, closed);
+                sub_start = Some(p);
+                cur = Some(p);
+                first_dir = None;
+                last_dir = None;
+                closed = false;
+            }
+            PathSegment::LineTo(p) => {
+                if let Some(c) = cur
+                    && let Some(dir) = unit_vec(p.x - c.x, p.y - c.y)
+                {
+                    if first_dir.is_none() {
+                        first_dir = Some(dir);
+                    }
+                    last_dir = Some(dir);
+                }
+                cur = Some(p);
+            }
+            PathSegment::QuadTo(p1, p2) => {
+                if let Some(c) = cur {
+                    if let Some(dir) = unit_vec(p1.x - c.x, p1.y - c.y)
+                        .or_else(|| unit_vec(p2.x - c.x, p2.y - c.y))
+                        && first_dir.is_none()
+                    {
+                        first_dir = Some(dir);
+                    }
+                    if let Some(dir) = unit_vec(p2.x - p1.x, p2.y - p1.y)
+                        .or_else(|| unit_vec(p2.x - c.x, p2.y - c.y))
+                    {
+                        last_dir = Some(dir);
+                    }
+                }
+                cur = Some(p2);
+            }
+            PathSegment::CubicTo(p1, p2, p3) => {
+                if let Some(c) = cur {
+                    if let Some(dir) = unit_vec(p1.x - c.x, p1.y - c.y)
+                        .or_else(|| unit_vec(p2.x - c.x, p2.y - c.y))
+                        .or_else(|| unit_vec(p3.x - c.x, p3.y - c.y))
+                        && first_dir.is_none()
+                    {
+                        first_dir = Some(dir);
+                    }
+                    if let Some(dir) = unit_vec(p3.x - p2.x, p3.y - p2.y)
+                        .or_else(|| unit_vec(p3.x - p1.x, p3.y - p1.y))
+                        .or_else(|| unit_vec(p3.x - c.x, p3.y - c.y))
+                    {
+                        last_dir = Some(dir);
+                    }
+                }
+                cur = Some(p3);
+            }
+            PathSegment::Close => {
+                closed = true;
+                cur = sub_start;
+            }
+        }
+    }
+    flush(&mut endpoints, sub_start, cur, first_dir, last_dir, closed);
+    endpoints
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_arrow_caps_for_path(
+    path: &Path,
+    stroke: &Stroke,
+    paint_val: &str,
+    stroke_opacity: Option<f32>,
+    css_blend: Option<&'static str>,
+    out: &mut BudgetedStringBuf<'_>,
+    depth: usize,
+) -> DesignResult<()> {
+    let w = stroke.weight.max(1.0);
+    let arrow_len = w * 3.0;
+    let arrow_half_w = w * 1.5;
+
+    for OpenEndpoint {
+        tip: (tx, ty),
+        outward: (ux, uy),
+    } in extract_open_subpath_endpoints(path)
+    {
+        let bx = tx - ux * arrow_len;
+        let by = ty - uy * arrow_len;
+        let px = -uy;
+        let py = ux;
+        let w1x = bx + px * arrow_half_w;
+        let w1y = by + py * arrow_half_w;
+        let w2x = bx - px * arrow_half_w;
+        let w2y = by - py * arrow_half_w;
+
+        let mut attrs = BTreeMap::new();
+        match stroke.cap {
+            StrokeCap::TriangleArrow => {
+                attrs.insert(
+                    "d",
+                    format!(
+                        "M {} {} L {} {} L {} {} Z",
+                        fmt_f32(tx),
+                        fmt_f32(ty),
+                        fmt_f32(w1x),
+                        fmt_f32(w1y),
+                        fmt_f32(w2x),
+                        fmt_f32(w2y),
+                    ),
+                );
+                attrs.insert("fill", paint_val.to_owned());
+                if let Some(op) = stroke_opacity {
+                    attrs.insert("fill-opacity", fmt_f32(op));
+                }
+            }
+            StrokeCap::LineArrow => {
+                attrs.insert(
+                    "d",
+                    format!(
+                        "M {} {} L {} {} L {} {}",
+                        fmt_f32(w1x),
+                        fmt_f32(w1y),
+                        fmt_f32(tx),
+                        fmt_f32(ty),
+                        fmt_f32(w2x),
+                        fmt_f32(w2y),
+                    ),
+                );
+                attrs.insert("fill", "none".to_owned());
+                attrs.insert("stroke", paint_val.to_owned());
+                attrs.insert("stroke-linecap", "round".to_owned());
+                attrs.insert("stroke-linejoin", "miter".to_owned());
+                if let Some(op) = stroke_opacity {
+                    attrs.insert("stroke-opacity", fmt_f32(op));
+                }
+                attrs.insert("stroke-width", fmt_f32(stroke.weight));
+            }
+            _ => continue,
+        }
+        if let Some(cb) = css_blend {
+            attrs.insert("style", format!("mix-blend-mode:{cb}"));
+        }
+        write_indent(out, depth)?;
+        write_tag(out, "path", &attrs, true)?;
+        out.push('\n')?;
+    }
+    Ok(())
 }
 
 fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
@@ -2833,8 +4569,20 @@ fn grad_to_node_matrix(t: Transform2D, w: f32, h: f32) -> (f32, f32, f32, f32, f
     (a, b, c, d, e, f)
 }
 
-fn grad_extent_radius(t: Transform2D) -> f32 {
-    let corners = [(0.0_f32, 0.0_f32), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
+fn grad_extent_radius_for_rect(
+    t: Transform2D,
+    rect: (f32, f32, f32, f32),
+    paint_w: f32,
+    paint_h: f32,
+) -> f32 {
+    let (rx, ry, rw, rh) = rect;
+    let inv_w = 1.0 / paint_w.max(1e-4);
+    let inv_h = 1.0 / paint_h.max(1e-4);
+    let u0 = (rx * inv_w).min(0.0);
+    let v0 = (ry * inv_h).min(0.0);
+    let u1 = ((rx + rw) * inv_w).max(1.0);
+    let v1 = ((ry + rh) * inv_h).max(1.0);
+    let corners = [(u0, v0), (u1, v0), (u1, v1), (u0, v1)];
     let mut max_d = 1.0_f32;
     for (u, v) in corners {
         let gx = t.m00 * u + t.m01 * v + t.m02;
@@ -2854,7 +4602,7 @@ fn emit_geometry_element(
     w: f32,
     h: f32,
     mut attrs: BTreeMap<&str, String>,
-    out: &mut String,
+    out: &mut BudgetedStringBuf<'_>,
     depth: usize,
 ) -> DesignResult<bool> {
     match node.kind {
@@ -2863,9 +4611,9 @@ fn emit_geometry_element(
             attrs.insert("x2", fmt_f32(w));
             attrs.insert("y1", "0".to_owned());
             attrs.insert("y2", fmt_f32(h));
-            write_indent(out, depth);
-            write_tag(out, "line", &attrs, true);
-            out.push('\n');
+            write_indent(out, depth)?;
+            write_tag(out, "line", &attrs, true)?;
+            out.push('\n')?;
             Ok(true)
         }
         NodeKind::Ellipse if node.ellipse_arc.is_none() => {
@@ -2876,9 +4624,9 @@ fn emit_geometry_element(
             attrs.insert("cy", fmt_f32(h * 0.5));
             attrs.insert("rx", fmt_f32(w * 0.5));
             attrs.insert("ry", fmt_f32(h * 0.5));
-            write_indent(out, depth);
-            write_tag(out, "ellipse", &attrs, true);
-            out.push('\n');
+            write_indent(out, depth)?;
+            write_tag(out, "ellipse", &attrs, true)?;
+            out.push('\n')?;
             Ok(true)
         }
         NodeKind::Rectangle
@@ -2906,9 +4654,9 @@ fn emit_geometry_element(
             attrs.insert("width", fmt_f32(w));
             attrs.insert("x", "0".to_owned());
             attrs.insert("y", "0".to_owned());
-            write_indent(out, depth);
-            write_tag(out, "rect", &attrs, true);
-            out.push('\n');
+            write_indent(out, depth)?;
+            write_tag(out, "rect", &attrs, true)?;
+            out.push('\n')?;
             Ok(true)
         }
         _ => {
@@ -2916,9 +4664,9 @@ fn emit_geometry_element(
                 let d = path_to_svg_d(&path);
                 if !d.is_empty() {
                     attrs.insert("d", d);
-                    write_indent(out, depth);
-                    write_tag(out, "path", &attrs, true);
-                    out.push('\n');
+                    write_indent(out, depth)?;
+                    write_tag(out, "path", &attrs, true)?;
+                    out.push('\n')?;
                     return Ok(true);
                 }
             }
@@ -2927,7 +4675,11 @@ fn emit_geometry_element(
     }
 }
 
-fn emit_gradient_stops(out: &mut String, stops: &[GradientStop], opacity: f32) {
+fn emit_gradient_stops(
+    out: &mut BudgetedStringBuf<'_>,
+    stops: &[GradientStop],
+    opacity: f32,
+) -> DesignResult<()> {
     let mut sorted: Vec<&GradientStop> = stops.iter().collect();
     sorted.sort_by(|a, b| a.position.total_cmp(&b.position));
     for stop in sorted {
@@ -2938,33 +4690,15 @@ fn emit_gradient_stops(out: &mut String, stops: &[GradientStop], opacity: f32) {
         if (eff_a - 1.0).abs() > 1e-4 {
             s_attrs.insert("stop-opacity", fmt_f32(eff_a));
         }
-        out.push_str("      ");
-        write_tag(out, "stop", &s_attrs, true);
-        out.push('\n');
+        out.push_str("      ")?;
+        write_tag(out, "stop", &s_attrs, true)?;
+        out.push('\n')?;
     }
+    Ok(())
 }
 
-fn linear_gradient_endpoints(t: Transform2D) -> (f32, f32, f32, f32) {
-    let det = t.m00 * t.m11 - t.m01 * t.m10;
-    if det.abs() <= 1e-6 {
-        return (0.0, 0.5, 1.0, 0.5);
-    }
-    let inv_det = 1.0 / det;
-    let map_inv = |gx: f32, gy: f32| -> (f32, f32) {
-        let dx = gx - t.m02;
-        let dy = gy - t.m12;
-        (
-            (t.m11 * dx - t.m01 * dy) * inv_det,
-            (-t.m10 * dx + t.m00 * dy) * inv_det,
-        )
-    };
-    let (x1, y1) = map_inv(0.0, 0.5);
-    let (x2, y2) = map_inv(1.0, 0.5);
-    (x1, y1, x2, y2)
-}
-
-fn apply_stroke_attrs(attrs: &mut BTreeMap<&str, String>, stroke: &Stroke) {
-    attrs.insert("stroke-width", fmt_f32(stroke.weight));
+fn apply_stroke_attrs(attrs: &mut BTreeMap<&str, String>, stroke: &Stroke, width: f32) {
+    attrs.insert("stroke-width", fmt_f32(width));
     match stroke.cap {
         StrokeCap::Round => {
             attrs.insert("stroke-linecap", "round".to_owned());
@@ -3133,13 +4867,42 @@ fn color_hex_rgb(color: ColorRgba) -> String {
     )
 }
 
-fn write_indent(out: &mut String, depth: usize) {
+fn write_indent(out: &mut BudgetedStringBuf<'_>, depth: usize) -> DesignResult<()> {
     for _ in 0..depth {
-        out.push_str("  ");
+        out.push_str("  ")?;
     }
+    Ok(())
 }
 
-fn write_tag(out: &mut String, tag: &str, attrs: &BTreeMap<&str, String>, self_close: bool) {
+fn write_tag(
+    out: &mut BudgetedStringBuf<'_>,
+    tag: &str,
+    attrs: &BTreeMap<&str, String>,
+    self_close: bool,
+) -> DesignResult<()> {
+    out.push('<')?;
+    out.push_str(tag)?;
+    for (k, v) in attrs {
+        out.push(' ')?;
+        out.push_str(k)?;
+        out.push_str("=\"")?;
+        out.push_str(&escape_xml_attr(v))?;
+        out.push('"')?;
+    }
+    if self_close {
+        out.push_str("/>")?;
+    } else {
+        out.push('>')?;
+    }
+    Ok(())
+}
+
+fn write_tag_to_string(
+    out: &mut String,
+    tag: &str,
+    attrs: &BTreeMap<&str, String>,
+    self_close: bool,
+) {
     out.push('<');
     out.push_str(tag);
     for (k, v) in attrs {

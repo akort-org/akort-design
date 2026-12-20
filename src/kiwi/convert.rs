@@ -30,9 +30,10 @@ use crate::kiwi::schema_table::{
     json_to_kiwi_for_type, kiwi_to_json,
 };
 use crate::kiwi::wire::{
-    FIG_KIWI_DEFAULT_VERSION, FigContainer, FigContainerKind, ZipWriteEntry,
+    FIG_KIWI_DEFAULT_VERSION, FigContainer, FigContainerKind, ZIP_EOCD_BYTES, ZipWriteEntry,
     decode_fig_container_with_budget, encode_fig_container_with_budget, is_zip_archive,
-    read_zip_archive_with_budget, reserve_additional, write_zip_archive_with_budget,
+    read_zip_archive_with_budget, reserve_additional, write_zip_archive_with_budget_and_limit,
+    zip_entry_framing_bytes,
 };
 use crate::layout::{build_local_transform2d, compose_transform2d};
 use crate::limits::{
@@ -1700,15 +1701,8 @@ fn emit_ot_features(
     }
 }
 
-fn extract_plugin_and_shared_data(
-    nc: &KiwiValue,
-) -> (
-    Vec<PluginDataRecord>,
-    BTreeMap<String, BTreeMap<String, String>>,
-) {
+fn plugin_data_from_nc(nc: &KiwiValue) -> Vec<PluginDataRecord> {
     let mut plugins = Vec::new();
-    let mut shared: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
-
     if let Some(items) = nc.field("pluginData").and_then(KiwiValue::as_array) {
         for item in items {
             let plugin_id = item
@@ -1726,31 +1720,24 @@ fn extract_plugin_and_shared_data(
                 .and_then(KiwiValue::as_str)
                 .unwrap_or("")
                 .to_owned();
-            if let Some(ns) = plugin_id.strip_prefix(SHARED_PLUGIN_DATA_PREFIX)
-                && !ns.is_empty()
-            {
-                let ns_map = shared.entry(ns.to_owned()).or_default();
-                match ns_map.entry(key) {
-                    std::collections::btree_map::Entry::Occupied(occ) => {
-                        plugins.push(PluginDataRecord {
-                            plugin_id,
-                            key: occ.key().clone(),
-                            value,
-                        });
-                    }
-                    std::collections::btree_map::Entry::Vacant(vac) => {
-                        vac.insert(value);
-                    }
-                }
-            } else {
-                plugins.push(PluginDataRecord {
-                    plugin_id,
-                    key,
-                    value,
-                });
-            }
+            plugins.push(PluginDataRecord {
+                plugin_id,
+                key,
+                value,
+            });
         }
     }
+    plugins
+}
+
+fn extract_plugin_and_shared_data(
+    nc: &KiwiValue,
+) -> (
+    Vec<PluginDataRecord>,
+    BTreeMap<String, BTreeMap<String, String>>,
+) {
+    let plugins = plugin_data_from_nc(nc);
+    let mut shared: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
 
     if let Some(spd) = nc.field("sharedPluginData") {
         if let Some(items) = spd.as_array() {
@@ -1814,10 +1801,6 @@ fn extract_plugin_and_shared_data(
     }
 
     (plugins, shared)
-}
-
-fn plugin_data_from_nc(nc: &KiwiValue) -> Vec<PluginDataRecord> {
-    extract_plugin_and_shared_data(nc).0
 }
 
 fn plugin_data_to_kiwi(records: &[PluginDataRecord]) -> KiwiValue {
@@ -1920,19 +1903,21 @@ fn emit_plugin_and_shared_data(
         if let Some(val) = shared_plugin_data_for_schema(shared_map, schema) {
             nc.insert("sharedPluginData".to_owned(), val);
         } else {
-            let mut shared_entries = Vec::new();
             for (ns, kv) in shared_map {
                 let encoded_id = format!("{SHARED_PLUGIN_DATA_PREFIX}{ns}");
                 for (k, v) in kv {
-                    shared_entries.push(PluginDataRecord {
-                        plugin_id: encoded_id.clone(),
-                        key: k.clone(),
-                        value: v.clone(),
-                    });
+                    if !plugins
+                        .iter()
+                        .any(|r| r.plugin_id == encoded_id && r.key == *k)
+                    {
+                        plugins.push(PluginDataRecord {
+                            plugin_id: encoded_id.clone(),
+                            key: k.clone(),
+                            value: v.clone(),
+                        });
+                    }
                 }
             }
-            shared_entries.extend(plugins);
-            plugins = shared_entries;
         }
     }
     if !plugins.is_empty() {
@@ -3548,7 +3533,7 @@ pub fn import_fig_with_budget(
     let mut preserved_videos: BTreeMap<String, String> = BTreeMap::new();
     let mut meta_file_name: Option<String> = None;
 
-    let (container, mut container_reservation, _media_reservation) = if is_zip_archive(fig_bytes) {
+    let (container, mut container_reservation, media_reservation) = if is_zip_archive(fig_bytes) {
         let (mut entries, mut zip_reservation) = read_zip_archive_with_budget(fig_bytes, budget)?;
         let canvas_name = find_canvas_entry_name(&entries).ok_or_else(|| {
             DesignError::Codec("no canvas entry found in .fig ZIP archive".to_owned())
@@ -4234,6 +4219,7 @@ pub fn import_fig_with_budget(
 
     populate_baseline_digests(&mut preserved, &doc);
     doc.preserved = Some(preserved);
+    assets.attach_reservation(media_reservation);
     Ok((doc, assets))
 }
 
@@ -7657,6 +7643,9 @@ pub fn compile_fig_with_budget(
     )?;
 
     let mut zip_entries = BTreeMap::new();
+    let mut min_archive_bytes = ZIP_EOCD_BYTES;
+    min_archive_bytes =
+        check_min_stored_zip_bytes(min_archive_bytes, &zip_entries, "canvas.fig", 0)?;
     zip_entries.insert(
         "canvas.fig".to_owned(),
         ZipWriteEntry {
@@ -7664,6 +7653,8 @@ pub fn compile_fig_with_budget(
             deflate: true,
         },
     );
+    min_archive_bytes =
+        check_min_stored_zip_bytes(min_archive_bytes, &zip_entries, "meta.json", 0)?;
     zip_entries.insert(
         "meta.json".to_owned(),
         ZipWriteEntry {
@@ -7671,6 +7662,12 @@ pub fn compile_fig_with_budget(
             deflate: true,
         },
     );
+    min_archive_bytes = check_min_stored_zip_bytes(
+        min_archive_bytes,
+        &zip_entries,
+        "thumbnail.png",
+        MINIMAL_THUMBNAIL_PNG.len(),
+    )?;
     zip_entries.insert(
         "thumbnail.png".to_owned(),
         ZipWriteEntry {
@@ -7682,9 +7679,16 @@ pub fn compile_fig_with_budget(
         let lower = hash.to_ascii_lowercase();
         if let Some(wire_keys) = sha256_to_wire_all.get(&lower) {
             for wire_key in wire_keys {
+                let entry_name = format!("images/{wire_key}");
+                min_archive_bytes = check_min_stored_zip_bytes(
+                    min_archive_bytes,
+                    &zip_entries,
+                    &entry_name,
+                    data.len(),
+                )?;
                 reserve_additional(budget, &mut export_reservation, data.len())?;
                 zip_entries.insert(
-                    format!("images/{wire_key}"),
+                    entry_name,
                     ZipWriteEntry {
                         data: data.clone(),
                         deflate: false,
@@ -7692,9 +7696,16 @@ pub fn compile_fig_with_budget(
                 );
             }
         } else {
+            let entry_name = format!("images/{lower}");
+            min_archive_bytes = check_min_stored_zip_bytes(
+                min_archive_bytes,
+                &zip_entries,
+                &entry_name,
+                data.len(),
+            )?;
             reserve_additional(budget, &mut export_reservation, data.len())?;
             zip_entries.insert(
-                format!("images/{lower}"),
+                entry_name,
                 ZipWriteEntry {
                     data: data.clone(),
                     deflate: false,
@@ -7704,6 +7715,13 @@ pub fn compile_fig_with_budget(
     }
     if let Some(p) = preserved {
         for (video_path, bytes_b64) in &p.preserved_videos {
+            let min_decoded = (bytes_b64.len() / 4).saturating_mul(3).saturating_sub(2);
+            let _ = check_min_stored_zip_bytes(
+                min_archive_bytes,
+                &zip_entries,
+                video_path,
+                min_decoded,
+            )?;
             let est_decoded = (bytes_b64.len() / 4).saturating_mul(3).saturating_add(3);
             if est_decoded > budget.remaining_bytes() {
                 return Err(DesignError::LimitExceeded {
@@ -7717,6 +7735,12 @@ pub fn compile_fig_with_budget(
                     "invalid preserved video base64 for `{video_path}`: {err}"
                 ))
             })?;
+            min_archive_bytes = check_min_stored_zip_bytes(
+                min_archive_bytes,
+                &zip_entries,
+                video_path,
+                bytes.len(),
+            )?;
             reserve_additional(budget, &mut export_reservation, bytes.len())?;
             zip_entries.insert(
                 video_path.clone(),
@@ -7727,8 +7751,50 @@ pub fn compile_fig_with_budget(
             );
         }
     }
+    debug_assert!(min_archive_bytes <= MAX_FIG_INPUT_BYTES);
 
-    let zip_out = write_zip_archive_with_budget(&zip_entries, budget)?;
+    let zip_out =
+        write_zip_archive_with_budget_and_limit(&zip_entries, budget, Some(MAX_FIG_INPUT_BYTES))?;
     drop(zip_entries);
     Ok(zip_out)
+}
+
+fn check_min_stored_zip_bytes(
+    current_min_bytes: usize,
+    entries: &BTreeMap<String, ZipWriteEntry>,
+    name: &str,
+    min_payload_len: usize,
+) -> DesignResult<usize> {
+    let framing = zip_entry_framing_bytes(name.len()).ok_or(DesignError::LimitExceeded {
+        limit: "MAX_FIG_INPUT_BYTES",
+        actual: u64::MAX,
+        max: MAX_FIG_INPUT_BYTES as u64,
+    })?;
+    let added = framing
+        .checked_add(min_payload_len)
+        .ok_or(DesignError::LimitExceeded {
+            limit: "MAX_FIG_INPUT_BYTES",
+            actual: u64::MAX,
+            max: MAX_FIG_INPUT_BYTES as u64,
+        })?;
+    let existing = entries.get(name).map_or(0, |prev| {
+        let prev_payload = if prev.deflate { 0 } else { prev.data.len() };
+        framing.saturating_add(prev_payload)
+    });
+    let next = current_min_bytes
+        .saturating_sub(existing)
+        .checked_add(added)
+        .ok_or(DesignError::LimitExceeded {
+            limit: "MAX_FIG_INPUT_BYTES",
+            actual: u64::MAX,
+            max: MAX_FIG_INPUT_BYTES as u64,
+        })?;
+    if next > MAX_FIG_INPUT_BYTES {
+        return Err(DesignError::LimitExceeded {
+            limit: "MAX_FIG_INPUT_BYTES",
+            actual: next as u64,
+            max: MAX_FIG_INPUT_BYTES as u64,
+        });
+    }
+    Ok(next)
 }

@@ -1,0 +1,263 @@
+pub mod code_connect;
+pub mod layout;
+pub mod node;
+pub mod paint;
+pub mod preserved;
+pub mod project;
+pub mod resolved;
+pub mod text;
+pub mod variable;
+
+pub use code_connect::*;
+pub use layout::*;
+pub use node::*;
+pub use paint::*;
+pub use preserved::*;
+pub use project::*;
+pub use resolved::*;
+pub use text::*;
+pub use variable::*;
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{DesignError, DesignResult};
+
+pub fn normalize_f32(v: f32) -> f32 {
+    if v == 0.0 { 0.0 } else { v }
+}
+
+pub fn normalize_f64(v: f64) -> f64 {
+    if v == 0.0 { 0.0 } else { v }
+}
+
+pub(crate) fn normalize_json_value(v: &mut serde_json::Value) {
+    match v {
+        serde_json::Value::Number(n) => {
+            if let Some(f) = n.as_f64()
+                && f == 0.0
+                && f.is_sign_negative()
+                && let Some(pos_zero) = serde_json::Number::from_f64(0.0)
+            {
+                *n = pos_zero;
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                normalize_json_value(item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for val in map.values_mut() {
+                normalize_json_value(val);
+            }
+        }
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::String(_) => {}
+    }
+}
+
+pub fn is_valid_source_id(s: &str) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    for segment in s.split('.') {
+        let bytes = segment.as_bytes();
+        if bytes.is_empty() || !bytes[0].is_ascii_lowercase() {
+            return false;
+        }
+        if !bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+        {
+            return false;
+        }
+    }
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct SourceId(String);
+
+impl SourceId {
+    pub fn new(value: impl Into<String>) -> DesignResult<Self> {
+        let s = value.into();
+        if !is_valid_source_id(&s) {
+            return Err(DesignError::Validation(format!(
+                "invalid SourceId `{s}`: expected dot-kebab-case `^[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*)*$`"
+            )));
+        }
+        Ok(Self(s))
+    }
+
+    pub fn new_unchecked(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for SourceId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct OccurrenceId(String);
+
+impl OccurrenceId {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn from_source(id: &SourceId) -> Self {
+        Self(id.as_str().to_owned())
+    }
+
+    pub fn child(&self, segment: &str) -> Self {
+        if self.0.is_empty() {
+            Self(segment.to_owned())
+        } else {
+            Self(format!("{}/{segment}", self.0))
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for OccurrenceId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
+)]
+pub struct WireGuid {
+    pub session_id: u32,
+    pub local_id: u32,
+}
+
+impl WireGuid {
+    pub fn new(session_id: u32, local_id: u32) -> Self {
+        Self {
+            session_id,
+            local_id,
+        }
+    }
+}
+
+impl fmt::Display for WireGuid {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.session_id, self.local_id)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+pub struct NodeId(pub String);
+
+impl NodeId {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for NodeId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl From<SourceId> for NodeId {
+    fn from(id: SourceId) -> Self {
+        Self(id.0)
+    }
+}
+
+impl From<&str> for NodeId {
+    fn from(s: &str) -> Self {
+        Self(s.to_owned())
+    }
+}
+
+impl From<String> for NodeId {
+    fn from(s: String) -> Self {
+        Self(s)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum ParseMode {
+    #[default]
+    Strict,
+    DraftAssignIds,
+    LosslessImport,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum DocumentColorProfile {
+    #[default]
+    Srgb,
+    DisplayP3,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct PageMeta {
+    pub id: NodeId,
+    pub name: String,
+    pub background: Option<ColorRgba>,
+    pub root_children: Vec<NodeId>,
+}
+
+impl PageMeta {
+    pub fn normalize(&mut self) {
+        if let Some(bg) = &mut self.background {
+            bg.normalize();
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct AkDesignDocument {
+    pub name: String,
+    pub version: u32,
+    pub color_profile: DocumentColorProfile,
+    pub pages: Vec<PageMeta>,
+    pub nodes: BTreeMap<NodeId, NodeRecord>,
+    pub collections: BTreeMap<String, VariableCollection>,
+    pub styles: BTreeMap<String, SharedStyle>,
+    pub code_connect: BTreeMap<String, CodeConnectEntry>,
+    pub preserved: Option<PreservedFigData>,
+    pub provenance: Option<ProjectProvenance>,
+}
+
+impl AkDesignDocument {
+    pub fn normalize(&mut self) {
+        for page in &mut self.pages {
+            page.normalize();
+        }
+        for node in self.nodes.values_mut() {
+            node.normalize();
+        }
+        for collection in self.collections.values_mut() {
+            collection.normalize();
+        }
+        for style in self.styles.values_mut() {
+            style.normalize();
+        }
+        if let Some(preserved) = &mut self.preserved {
+            preserved.normalize();
+        }
+    }
+}

@@ -1,0 +1,161 @@
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::ir::layout::ViewportSpec;
+use crate::ir::preserved::PreservedFigData;
+use crate::ir::resolved::{AssetStore, ParityManifest};
+use crate::ir::variable::VariableValue;
+use crate::ir::{AkDesignDocument, NodeId};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectRules {
+    #[serde(default = "default_true")]
+    pub strict_ids: bool,
+    #[serde(default = "default_true")]
+    pub forbid_placeholder_names: bool,
+    #[serde(default = "default_min_duplicate_nodes")]
+    pub min_duplicate_nodes: usize,
+    #[serde(default)]
+    pub allow_orphan_assets: bool,
+    #[serde(default = "default_max_matrix")]
+    pub max_matrix: usize,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_min_duplicate_nodes() -> usize {
+    4
+}
+
+fn default_max_matrix() -> usize {
+    16
+}
+
+impl Default for ProjectRules {
+    fn default() -> Self {
+        Self {
+            strict_ids: true,
+            forbid_placeholder_names: true,
+            min_duplicate_nodes: 4,
+            allow_orphan_assets: false,
+            max_matrix: 16,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ProjectManifest {
+    pub name: String,
+    #[serde(default)]
+    pub default_mode: Option<String>,
+    #[serde(default)]
+    pub rules: ProjectRules,
+    #[serde(default)]
+    pub viewports: BTreeMap<String, ViewportSpec>,
+    #[serde(default)]
+    pub parity: Option<ParityManifest>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum ModuleKind {
+    Token,
+    Theme,
+    Component,
+    Screen,
+    Page,
+    #[default]
+    SingleFile,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub struct SourceSpan {
+    pub file: String,
+    pub start_byte: usize,
+    pub end_byte: usize,
+    pub line: u32,
+    pub col: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct UseDecl {
+    pub module_path: String,
+    pub alias: String,
+    pub span: Option<SourceSpan>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SlotDecl {
+    pub name: String,
+    pub default_children: Vec<NodeId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SlotFill {
+    pub slot_name: String,
+    pub children: Vec<NodeId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ParsedModule {
+    pub kind: ModuleKind,
+    pub rel_path: String,
+    pub uses: Vec<UseDecl>,
+    pub slots: BTreeMap<NodeId, Vec<SlotDecl>>,
+    pub slot_fills: BTreeMap<NodeId, Vec<SlotFill>>,
+    pub document: AkDesignDocument,
+    pub spans: BTreeMap<NodeId, SourceSpan>,
+    pub preservation_ref: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ProjectProvenance {
+    pub root_manifest: Option<String>,
+    pub module_files: BTreeMap<String, String>,
+    pub node_sources: BTreeMap<NodeId, SourceSpan>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ThemeOverlay {
+    pub active_modes: BTreeMap<String, String>,
+    pub token_overrides: BTreeMap<String, VariableValue>,
+    pub theme_file: Option<String>,
+}
+
+impl ThemeOverlay {
+    pub fn normalize(&mut self) {
+        for val in self.token_overrides.values_mut() {
+            val.normalize();
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SplitManifest {
+    pub manifest_toml: String,
+    pub files: BTreeMap<String, ModuleKind>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct SplitProject {
+    pub manifest: ProjectManifest,
+    pub modules: BTreeMap<String, ParsedModule>,
+    pub preservation: Option<PreservedFigData>,
+    pub assets: AssetStore,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct PlannedFileWrite {
+    pub rel_path: String,
+    pub contents: Vec<u8>,
+    pub expected_pre_sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct EditPlan {
+    pub description: String,
+    pub writes: Vec<PlannedFileWrite>,
+    pub deletes: Vec<String>,
+}

@@ -1,0 +1,516 @@
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{DesignError, DesignResult};
+
+#[cfg(unix)]
+use std::io::{Read, Write};
+#[cfg(unix)]
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+#[cfg(unix)]
+use std::sync::atomic::{AtomicU64, Ordering};
+
+#[cfg(unix)]
+use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, Stat};
+#[cfg(unix)]
+use rustix::io::{Errno, retry_on_intr};
+#[cfg(unix)]
+use sha2::{Digest, Sha256};
+
+#[cfg(unix)]
+use crate::limits::MAX_PROJECT_TOTAL_BYTES;
+
+#[cfg(unix)]
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileDigest {
+    pub len: u64,
+    pub mtime_nanos: i128,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct DirEntryMeta {
+    pub rel_path: String,
+    pub is_dir: bool,
+}
+
+pub trait WorkspaceFs: Send + Sync {
+    fn root_display(&self) -> String;
+    fn read_bytes(&self, rel_path: &str, max_bytes: usize) -> DesignResult<Vec<u8>>;
+    fn read_to_string(&self, rel_path: &str, max_bytes: usize) -> DesignResult<String>;
+    fn exists(&self, rel_path: &str) -> DesignResult<bool>;
+    fn list_dir(&self, rel_path: &str) -> DesignResult<Vec<DirEntryMeta>>;
+    fn write_atomic(&self, rel_path: &str, contents: &[u8]) -> DesignResult<()>;
+    fn stat_digest(&self, rel_path: &str) -> DesignResult<FileDigest>;
+}
+
+#[derive(Debug)]
+pub struct JailedFs {
+    root_display: String,
+    #[cfg(unix)]
+    root_fd: OwnedFd,
+}
+
+#[cfg(any(unix, test))]
+fn path_outside(path: &str, reason: &str) -> DesignError {
+    DesignError::PathOutsideRoot {
+        path: path.to_string(),
+        reason: reason.to_string(),
+    }
+}
+
+#[cfg(any(unix, test))]
+fn sanitize_rel_path(rel_path: &str, allow_root: bool) -> DesignResult<Vec<&str>> {
+    if rel_path.contains('\0') {
+        return Err(path_outside(rel_path, "contains NUL byte"));
+    }
+    if rel_path.starts_with('/') || rel_path.starts_with('\\') {
+        return Err(path_outside(rel_path, "absolute path is forbidden"));
+    }
+    if rel_path.contains('\\') {
+        return Err(path_outside(rel_path, "backslash separator is forbidden"));
+    }
+    let bytes = rel_path.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(path_outside(rel_path, "Windows drive prefix is forbidden"));
+    }
+    if allow_root && (rel_path.is_empty() || rel_path == ".") {
+        return Ok(Vec::new());
+    }
+    if rel_path.is_empty() {
+        return Err(path_outside(rel_path, "empty relative path"));
+    }
+    let trimmed = if allow_root {
+        rel_path.strip_suffix('/').unwrap_or(rel_path)
+    } else {
+        rel_path
+    };
+    let mut parts = Vec::new();
+    for segment in trimmed.split('/') {
+        if segment.is_empty() {
+            return Err(path_outside(rel_path, "empty path segment"));
+        }
+        if segment == "." || segment == ".." {
+            return Err(path_outside(rel_path, "dot path segment is forbidden"));
+        }
+        parts.push(segment);
+    }
+    Ok(parts)
+}
+
+#[cfg(unix)]
+enum DirHandle<'a> {
+    Root(BorrowedFd<'a>),
+    Child(OwnedFd),
+}
+
+#[cfg(unix)]
+impl DirHandle<'_> {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        match self {
+            Self::Root(fd) => *fd,
+            Self::Child(fd) => fd.as_fd(),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn map_dir_open_err(err: Errno, rel_path: &str) -> DesignError {
+    match err {
+        Errno::LOOP | Errno::MLINK => path_outside(rel_path, "symlink traversal is forbidden"),
+        Errno::NOTDIR => path_outside(rel_path, "non-directory or symlink component in path"),
+        Errno::NOENT => DesignError::NotFound(rel_path.to_string()),
+        other => DesignError::Io(other.into()),
+    }
+}
+
+#[cfg(unix)]
+fn map_leaf_open_err(err: Errno, rel_path: &str) -> DesignError {
+    match err {
+        Errno::LOOP | Errno::MLINK => path_outside(rel_path, "symlink target is forbidden"),
+        Errno::ISDIR => path_outside(rel_path, "expected regular file, found directory"),
+        Errno::NOENT => DesignError::NotFound(rel_path.to_string()),
+        other => DesignError::Io(other.into()),
+    }
+}
+
+impl JailedFs {
+    #[cfg(unix)]
+    pub fn new(root: impl AsRef<Path>) -> DesignResult<Self> {
+        let canonical = std::fs::canonicalize(root.as_ref())?;
+        let root_fd = retry_on_intr(|| {
+            rustix::fs::open(
+                &canonical,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+        })
+        .map_err(|err| DesignError::Io(err.into()))?;
+        Ok(Self {
+            root_display: canonical.display().to_string(),
+            root_fd,
+        })
+    }
+
+    #[cfg(not(unix))]
+    pub fn new(_root: impl AsRef<Path>) -> DesignResult<Self> {
+        Err(DesignError::UnsupportedPlatformJail)
+    }
+
+    #[cfg(unix)]
+    fn open_dir_components<'a>(
+        &'a self,
+        rel_path: &str,
+        dirs: &[&str],
+    ) -> DesignResult<DirHandle<'a>> {
+        if dirs.is_empty() {
+            return Ok(DirHandle::Root(self.root_fd.as_fd()));
+        }
+        let mut current: Option<OwnedFd> = None;
+        for &seg in dirs {
+            let parent = current
+                .as_ref()
+                .map_or_else(|| self.root_fd.as_fd(), AsFd::as_fd);
+            let next = retry_on_intr(|| {
+                rustix::fs::openat(
+                    parent,
+                    seg,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+            })
+            .map_err(|err| map_dir_open_err(err, rel_path))?;
+            current = Some(next);
+        }
+        Ok(match current {
+            Some(fd) => DirHandle::Child(fd),
+            None => DirHandle::Root(self.root_fd.as_fd()),
+        })
+    }
+
+    #[cfg(unix)]
+    fn open_regular_file(&self, rel_path: &str) -> DesignResult<(OwnedFd, Stat)> {
+        let components = sanitize_rel_path(rel_path, false)?;
+        let (leaf, parents) = components
+            .split_last()
+            .ok_or_else(|| path_outside(rel_path, "empty relative path"))?;
+        let dir = self.open_dir_components(rel_path, parents)?;
+        let fd = retry_on_intr(|| {
+            rustix::fs::openat(
+                dir.as_fd(),
+                *leaf,
+                OFlags::RDONLY
+                    | OFlags::NOFOLLOW
+                    | OFlags::NONBLOCK
+                    | OFlags::CLOEXEC
+                    | OFlags::NOCTTY,
+                Mode::empty(),
+            )
+        })
+        .map_err(|err| map_leaf_open_err(err, rel_path))?;
+        let st = rustix::fs::fstat(&fd).map_err(|err| DesignError::Io(err.into()))?;
+        if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+            return Err(path_outside(rel_path, "target is not a regular file"));
+        }
+        Ok((fd, st))
+    }
+}
+
+#[cfg(unix)]
+impl WorkspaceFs for JailedFs {
+    fn root_display(&self) -> String {
+        self.root_display.clone()
+    }
+
+    fn read_bytes(&self, rel_path: &str, max_bytes: usize) -> DesignResult<Vec<u8>> {
+        let (fd, st) = self.open_regular_file(rel_path)?;
+        if let Ok(size) = u64::try_from(st.st_size)
+            && size > max_bytes as u64
+        {
+            return Err(DesignError::LimitExceeded {
+                limit: "read_bytes",
+                actual: size,
+                max: max_bytes as u64,
+            });
+        }
+        let file = std::fs::File::from(fd);
+        let cap = (max_bytes as u64).saturating_add(1);
+        let mut buf = Vec::new();
+        file.take(cap).read_to_end(&mut buf)?;
+        if buf.len() > max_bytes {
+            return Err(DesignError::LimitExceeded {
+                limit: "read_bytes",
+                actual: buf.len() as u64,
+                max: max_bytes as u64,
+            });
+        }
+        Ok(buf)
+    }
+
+    fn read_to_string(&self, rel_path: &str, max_bytes: usize) -> DesignResult<String> {
+        let bytes = self.read_bytes(rel_path, max_bytes)?;
+        String::from_utf8(bytes).map_err(|err| {
+            DesignError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+        })
+    }
+
+    fn exists(&self, rel_path: &str) -> DesignResult<bool> {
+        let components = sanitize_rel_path(rel_path, false)?;
+        let (leaf, parents) = components
+            .split_last()
+            .ok_or_else(|| path_outside(rel_path, "empty relative path"))?;
+        let mut current: Option<OwnedFd> = None;
+        for &seg in parents {
+            let parent = current
+                .as_ref()
+                .map_or_else(|| self.root_fd.as_fd(), AsFd::as_fd);
+            match retry_on_intr(|| {
+                rustix::fs::openat(
+                    parent,
+                    seg,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+            }) {
+                Ok(next) => current = Some(next),
+                Err(Errno::NOENT) => return Ok(false),
+                Err(err) => return Err(map_dir_open_err(err, rel_path)),
+            }
+        }
+        let dir_fd = current
+            .as_ref()
+            .map_or_else(|| self.root_fd.as_fd(), AsFd::as_fd);
+        match rustix::fs::statat(dir_fd, *leaf, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) => match FileType::from_raw_mode(st.st_mode) {
+                FileType::RegularFile | FileType::Directory => Ok(true),
+                FileType::Symlink => Err(path_outside(rel_path, "symlink target is forbidden")),
+                _ => Err(path_outside(rel_path, "unsupported file type inside jail")),
+            },
+            Err(Errno::NOENT) => Ok(false),
+            Err(err) => Err(map_dir_open_err(err, rel_path)),
+        }
+    }
+
+    fn list_dir(&self, rel_path: &str) -> DesignResult<Vec<DirEntryMeta>> {
+        let components = sanitize_rel_path(rel_path, true)?;
+        let dir_handle = self.open_dir_components(rel_path, &components)?;
+        let dir_iter =
+            Dir::read_from(dir_handle.as_fd()).map_err(|err| DesignError::Io(err.into()))?;
+        let prefix = components.join("/");
+        let mut entries = Vec::new();
+        for entry_res in dir_iter {
+            let entry = entry_res.map_err(|err| DesignError::Io(err.into()))?;
+            let raw_name = entry.file_name();
+            let name_bytes = raw_name.to_bytes();
+            if name_bytes == b"." || name_bytes == b".." {
+                continue;
+            }
+            let st =
+                match rustix::fs::statat(dir_handle.as_fd(), raw_name, AtFlags::SYMLINK_NOFOLLOW) {
+                    Ok(st) => st,
+                    Err(Errno::NOENT) => continue,
+                    Err(err) => return Err(DesignError::Io(err.into())),
+                };
+            let is_dir = match FileType::from_raw_mode(st.st_mode) {
+                FileType::RegularFile => false,
+                FileType::Directory => true,
+                _ => continue,
+            };
+            let Ok(name) = raw_name.to_str() else {
+                continue;
+            };
+            let entry_rel = if prefix.is_empty() {
+                name.to_string()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            entries.push(DirEntryMeta {
+                rel_path: entry_rel,
+                is_dir,
+            });
+        }
+        entries.sort();
+        Ok(entries)
+    }
+
+    fn write_atomic(&self, rel_path: &str, contents: &[u8]) -> DesignResult<()> {
+        let components = sanitize_rel_path(rel_path, false)?;
+        let (leaf, parents) = components
+            .split_last()
+            .ok_or_else(|| path_outside(rel_path, "empty relative path"))?;
+        let dir_mode = Mode::RWXU | Mode::RGRP | Mode::XGRP | Mode::ROTH | Mode::XOTH;
+        let mut current: Option<OwnedFd> = None;
+        for &seg in parents {
+            let parent = current
+                .as_ref()
+                .map_or_else(|| self.root_fd.as_fd(), AsFd::as_fd);
+            match retry_on_intr(|| {
+                rustix::fs::openat(
+                    parent,
+                    seg,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+            }) {
+                Ok(next) => current = Some(next),
+                Err(Errno::NOENT) => {
+                    match retry_on_intr(|| rustix::fs::mkdirat(parent, seg, dir_mode)) {
+                        Ok(()) | Err(Errno::EXIST) => {}
+                        Err(err) => return Err(map_dir_open_err(err, rel_path)),
+                    }
+                    let next = retry_on_intr(|| {
+                        rustix::fs::openat(
+                            parent,
+                            seg,
+                            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                            Mode::empty(),
+                        )
+                    })
+                    .map_err(|err| map_dir_open_err(err, rel_path))?;
+                    current = Some(next);
+                }
+                Err(err) => return Err(map_dir_open_err(err, rel_path)),
+            }
+        }
+        let target_dir = current
+            .as_ref()
+            .map_or_else(|| self.root_fd.as_fd(), AsFd::as_fd);
+        match rustix::fs::statat(target_dir, *leaf, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile => {
+                return Err(path_outside(
+                    rel_path,
+                    "cannot overwrite non-regular file or symlink",
+                ));
+            }
+            Ok(_) | Err(Errno::NOENT) => {}
+            Err(err) => return Err(map_leaf_open_err(err, rel_path)),
+        }
+        let pid = std::process::id();
+        let mut tmp_pair: Option<(String, OwnedFd)> = None;
+        for _ in 0..64 {
+            let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let candidate = format!(".akort-tmp-{pid}-{seq}");
+            match retry_on_intr(|| {
+                rustix::fs::openat(
+                    target_dir,
+                    candidate.as_str(),
+                    OFlags::WRONLY
+                        | OFlags::CREATE
+                        | OFlags::EXCL
+                        | OFlags::NOFOLLOW
+                        | OFlags::CLOEXEC,
+                    Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::ROTH,
+                )
+            }) {
+                Ok(fd) => {
+                    tmp_pair = Some((candidate, fd));
+                    break;
+                }
+                Err(Errno::EXIST) => continue,
+                Err(err) => return Err(DesignError::Io(err.into())),
+            }
+        }
+        let (tmp_name, tmp_fd) = tmp_pair.ok_or_else(|| {
+            DesignError::Io(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "failed to create unique temporary file",
+            ))
+        })?;
+        let write_result: std::io::Result<()> = (|| {
+            let mut file = std::fs::File::from(tmp_fd);
+            file.write_all(contents)?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(err) = write_result {
+            let _ = rustix::fs::unlinkat(target_dir, tmp_name.as_str(), AtFlags::empty());
+            return Err(DesignError::Io(err));
+        }
+        if let Err(err) =
+            retry_on_intr(|| rustix::fs::renameat(target_dir, tmp_name.as_str(), target_dir, *leaf))
+        {
+            let _ = rustix::fs::unlinkat(target_dir, tmp_name.as_str(), AtFlags::empty());
+            return Err(DesignError::Io(err.into()));
+        }
+        retry_on_intr(|| rustix::fs::fsync(target_dir))
+            .map_err(|err| DesignError::Io(err.into()))?;
+        Ok(())
+    }
+
+    fn stat_digest(&self, rel_path: &str) -> DesignResult<FileDigest> {
+        let (fd, st) = self.open_regular_file(rel_path)?;
+        let mtime_nanos = i128::from(st.st_mtime) * 1_000_000_000 + i128::from(st.st_mtime_nsec);
+        let max_bytes = MAX_PROJECT_TOTAL_BYTES as u64;
+        if let Ok(size) = u64::try_from(st.st_size)
+            && size > max_bytes
+        {
+            return Err(DesignError::LimitExceeded {
+                limit: "MAX_PROJECT_TOTAL_BYTES",
+                actual: size,
+                max: max_bytes,
+            });
+        }
+        let mut file = std::fs::File::from(fd);
+        let mut hasher = Sha256::new();
+        let mut buf = [0_u8; 16 * 1024];
+        let mut total_len: u64 = 0;
+        loop {
+            let read_n = match file.read(&mut buf) {
+                Ok(n) => n,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(DesignError::Io(err)),
+            };
+            if read_n == 0 {
+                break;
+            }
+            total_len = total_len.saturating_add(read_n as u64);
+            if total_len > max_bytes {
+                return Err(DesignError::LimitExceeded {
+                    limit: "MAX_PROJECT_TOTAL_BYTES",
+                    actual: total_len,
+                    max: max_bytes,
+                });
+            }
+            hasher.update(&buf[..read_n]);
+        }
+        Ok(FileDigest {
+            len: total_len,
+            mtime_nanos,
+            sha256: hex::encode(hasher.finalize()),
+        })
+    }
+}
+
+#[cfg(not(unix))]
+impl WorkspaceFs for JailedFs {
+    fn root_display(&self) -> String {
+        self.root_display.clone()
+    }
+
+    fn read_bytes(&self, _rel_path: &str, _max_bytes: usize) -> DesignResult<Vec<u8>> {
+        Err(DesignError::UnsupportedPlatformJail)
+    }
+
+    fn read_to_string(&self, _rel_path: &str, _max_bytes: usize) -> DesignResult<String> {
+        Err(DesignError::UnsupportedPlatformJail)
+    }
+
+    fn exists(&self, _rel_path: &str) -> DesignResult<bool> {
+        Err(DesignError::UnsupportedPlatformJail)
+    }
+
+    fn list_dir(&self, _rel_path: &str) -> DesignResult<Vec<DirEntryMeta>> {
+        Err(DesignError::UnsupportedPlatformJail)
+    }
+
+    fn write_atomic(&self, _rel_path: &str, _contents: &[u8]) -> DesignResult<()> {
+        Err(DesignError::UnsupportedPlatformJail)
+    }
+
+    fn stat_digest(&self, _rel_path: &str) -> DesignResult<FileDigest> {
+        Err(DesignError::UnsupportedPlatformJail)
+    }
+}

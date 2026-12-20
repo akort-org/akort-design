@@ -1,0 +1,45 @@
+[package]
+name = "akort-design"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.1"
+license = "MIT"
+description = "Standalone pure-Rust headless UI design engine, compiler, linter, VCS toolkit, and read-only Figma MCP server"
+repository = "https://github.com/akort-org/akort-design"
+
+[[bin]]
+name = "akort-design"
+path = "src/bin/akort_design.rs"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[dependencies]
+taffy = { version = "=0.16.1", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "block_layout"] }
+tiny-skia = { version = "=0.12.0", default-features = false, features = ["std", "simd"] }
+resvg = { version = "=0.50.0", default-features = false }
+usvg = "=0.50.0"
+roxmltree = "0.21"
+svgtypes = "0.16"
+kurbo = "0.13"
+cosmic-text = "0.19"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+png = "0.18"
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+crc32fast = "1.5"
+ruzstd = "0.8"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "0.8"
+quick-xml = "0.41"
+thiserror = "2.0"
+regex = "1.13"
+sha2 = "0.11"
+hex = "0.4"
+base64 = "0.22"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["fs"] }
+
+[dev-dependencies]
+tempfile = "3.27"

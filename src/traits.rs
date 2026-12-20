@@ -1,0 +1,129 @@
+use std::collections::BTreeMap;
+
+use crate::error::DesignResult;
+use crate::ir::{
+    AkDesignDocument, AssetStore, CodeConnectEntry, CompiledFigArtifact, DiffOptions, LayoutBox,
+    McpToolResult, NodeId, OccurrenceId, ParityReport, ParityTarget, ParseMode, ParsedModule,
+    PixelDiffReport, PreparedRenderData, ResolvedView, RgbaImage, ShapedText, TextData,
+    TextMetrics, ThemeOverlay, ViewportSpec,
+};
+
+pub trait DesignParser: Send + Sync {
+    fn parse(&self, source: &str, mode: ParseMode) -> DesignResult<ParsedModule>;
+}
+
+pub trait DesignFormatter: Send + Sync {
+    fn format(&self, doc: &AkDesignDocument) -> String;
+    fn format_module(&self, module: &ParsedModule) -> DesignResult<String>;
+    fn assign_missing_ids(&self, doc: &mut AkDesignDocument);
+}
+
+pub trait AssetLookup: Send + Sync {
+    fn get_asset(&self, hash: &str) -> Option<&[u8]>;
+}
+
+pub trait TextShaper: Send + Sync {
+    fn measure_text(
+        &self,
+        text: &TextData,
+        max_width: Option<f32>,
+        max_height: Option<f32>,
+    ) -> DesignResult<TextMetrics>;
+    fn shape_text(
+        &self,
+        text: &TextData,
+        max_width: Option<f32>,
+        max_height: Option<f32>,
+    ) -> DesignResult<ShapedText>;
+    fn available_fonts(&self) -> Vec<String>;
+}
+
+pub trait IconResolver: Send + Sync {
+    fn resolve_svg(&self, name: &str) -> Option<&'static str>;
+    fn list_icons(&self) -> Vec<&'static str>;
+}
+
+pub trait LayoutEngine: Send + Sync {
+    fn compute_layout(
+        &self,
+        doc: &AkDesignDocument,
+        page_id: &NodeId,
+        resolved: &ResolvedView,
+        shaper: &dyn TextShaper,
+    ) -> DesignResult<BTreeMap<OccurrenceId, LayoutBox>>;
+}
+
+pub trait FigCompiler: Send + Sync {
+    fn compile_fig(
+        &self,
+        doc: &AkDesignDocument,
+        assets: &AssetStore,
+        prepared: Option<&PreparedRenderData>,
+    ) -> DesignResult<Vec<u8>>;
+    fn import_fig(&self, fig_bytes: &[u8]) -> DesignResult<(AkDesignDocument, AssetStore)>;
+}
+
+pub trait PixelComparator: Send + Sync {
+    fn diff_rgba(
+        &self,
+        a: &RgbaImage,
+        b: &RgbaImage,
+        opts: DiffOptions,
+    ) -> DesignResult<PixelDiffReport>;
+}
+
+pub trait RenderAndCompare: Send + Sync {
+    fn render_and_compare(&self, target: &ParityTarget) -> DesignResult<ParityReport>;
+}
+
+pub trait DesignService: Send + Sync {
+    fn compile_to_fig(
+        &self,
+        file: &str,
+        overlay: Option<&ThemeOverlay>,
+        viewport: Option<&ViewportSpec>,
+    ) -> DesignResult<CompiledFigArtifact>;
+    fn get_metadata(
+        &self,
+        file: &str,
+        node_id: Option<&str>,
+        max_depth: Option<u32>,
+    ) -> DesignResult<McpToolResult>;
+    #[allow(clippy::too_many_arguments)]
+    fn get_design_context(
+        &self,
+        file: &str,
+        node_id: &str,
+        client_frameworks: Option<&str>,
+        client_languages: Option<&str>,
+        overlay: Option<&ThemeOverlay>,
+        viewport: Option<&ViewportSpec>,
+    ) -> DesignResult<McpToolResult>;
+    fn get_variable_defs(
+        &self,
+        file: &str,
+        node_id: Option<&str>,
+        overlay: Option<&ThemeOverlay>,
+        format: Option<&str>,
+    ) -> DesignResult<McpToolResult>;
+    fn get_screenshot(
+        &self,
+        file: &str,
+        node_id: Option<&str>,
+        scale: Option<f32>,
+        max_edge: Option<u32>,
+        overlay: Option<&ThemeOverlay>,
+        viewport: Option<&ViewportSpec>,
+    ) -> DesignResult<McpToolResult>;
+    fn get_code_connect_map(
+        &self,
+        file: &str,
+        node_ids: Option<&[String]>,
+    ) -> DesignResult<BTreeMap<String, CodeConnectEntry>>;
+    fn verify_design(
+        &self,
+        file: &str,
+        mode: &str,
+        params: &serde_json::Value,
+    ) -> DesignResult<McpToolResult>;
+}

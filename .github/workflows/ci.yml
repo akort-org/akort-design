@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  RUSTUP_TOOLCHAIN: "1.100.1"
+  CARGO_BUILD_JOBS: "1"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Format, Clippy, Test & Pure-Rust Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain 1.100.1
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Verify zero native C/*-sys build scripts in dependency graph
+        run: |
+          cargo metadata --locked --format-version 1 | python3 -c '
+          import json, sys
+          meta = json.load(sys.stdin)
+          native_links = sorted(p["name"] for p in meta["packages"] if p.get("links"))
+          native_build_tools = sorted(
+              p["name"] for p in meta["packages"]
+              if p["name"] in {"cc", "cmake", "bindgen", "pkg-config"}
+          )
+          sys_with_build = sorted(
+              p["name"] for p in meta["packages"]
+              if p["name"].endswith("-sys")
+              and any("custom-build" in t.get("kind", []) for t in p.get("targets", []))
+          )
+          if native_links or native_build_tools or sys_with_build:
+              print("ERROR: forbidden native/C build deps:", native_links, native_build_tools, sys_with_build, file=sys.stderr)
+              sys.exit(1)
+          print("OK: zero C/native *-sys build scripts across", len(meta["packages"]), "packages")
+          '

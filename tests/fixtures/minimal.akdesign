@@ -1,0 +1,21 @@
+design "Akort Dashboard" version=1 {
+  tokens "Theme" modes=[dark, light] {
+    color bg.surface   = #0f1115 light=#ffffff
+    color bg.card      = #161a22 light=#f4f5f7
+    color text.primary = #f3f4f6 light=#111827
+    color accent.brand = #3b82f6
+    space pad.md       = 16
+    radius card        = 12
+    float opacity.dim  = 0.65
+  }
+
+  code-connect "header" source="crates/akort-gpui/src/views/dashboard.rs" component="DashboardHeader" label="GPUI"
+
+  artboard "Dashboard" id="dashboard" w=1440 h=900 fill=$bg.surface layout=column gap=16 p=24 {
+    frame "Header" id="header" w=fill h=hug layout=row justify=between items=center px=16 py=12 fill=$bg.card radius=$card {
+      icon "orbit" id="header.logo-icon" size=20 color=$accent.brand
+      text "Akort" id="header.title" font="Inter" weight=600 size=18 color=$text.primary
+    }
+    rect "Divider" id="divider" w=fill h=1 fill=#242936
+  }
+}

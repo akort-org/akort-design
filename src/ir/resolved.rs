@@ -1,0 +1,361 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+
+use crate::ir::code_connect::{CapabilityDiagnostic, PixelDiffReport};
+use crate::ir::layout::{LayoutBox, ViewportSpec};
+use crate::ir::node::NodeRecord;
+use crate::ir::project::SourceSpan;
+use crate::ir::variable::VariableValue;
+use crate::ir::{NodeId, OccurrenceId, normalize_f32, normalize_f64};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct AssetSnapshot {
+    pub sha256: String,
+    pub ext: String,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub byte_len: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct AssetStore {
+    pub blobs: BTreeMap<String, Vec<u8>>,
+    pub meta: BTreeMap<String, AssetSnapshot>,
+}
+
+impl AssetStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert(&mut self, sha256: impl Into<String>, bytes: Vec<u8>, meta: AssetSnapshot) {
+        let key = sha256.into();
+        self.blobs.insert(key.clone(), bytes);
+        self.meta.insert(key, meta);
+    }
+
+    pub fn get(&self, sha256: &str) -> Option<&[u8]> {
+        self.blobs.get(sha256).map(Vec::as_slice)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompiledGeometry {
+    pub node_id: OccurrenceId,
+    pub layout: LayoutBox,
+    pub derived_text: Option<ShapedText>,
+}
+
+impl CompiledGeometry {
+    pub fn normalize(&mut self) {
+        self.layout.normalize();
+        if let Some(text) = &mut self.derived_text {
+            text.normalize();
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+pub struct TextMetrics {
+    pub width: f32,
+    pub height: f32,
+    pub baseline: f32,
+    pub line_count: usize,
+}
+
+impl TextMetrics {
+    pub fn normalize(&mut self) {
+        self.width = normalize_f32(self.width);
+        self.height = normalize_f32(self.height);
+        self.baseline = normalize_f32(self.baseline);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ShapedGlyphRun {
+    pub font_family: String,
+    pub font_size: f32,
+    pub line_y: f32,
+    pub text: String,
+    pub x: f32,
+    pub width: f32,
+}
+
+impl ShapedGlyphRun {
+    pub fn normalize(&mut self) {
+        self.font_size = normalize_f32(self.font_size);
+        self.line_y = normalize_f32(self.line_y);
+        self.x = normalize_f32(self.x);
+        self.width = normalize_f32(self.width);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ShapedText {
+    pub metrics: TextMetrics,
+    pub runs: Vec<ShapedGlyphRun>,
+    pub truncated: bool,
+}
+
+impl ShapedText {
+    pub fn normalize(&mut self) {
+        self.metrics.normalize();
+        for run in &mut self.runs {
+            run.normalize();
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct PreparedRenderData {
+    pub geometries: BTreeMap<OccurrenceId, CompiledGeometry>,
+    pub invalidated_nodes: BTreeSet<NodeId>,
+}
+
+impl PreparedRenderData {
+    pub fn normalize(&mut self) {
+        for geom in self.geometries.values_mut() {
+            geom.normalize();
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ResolvedTokens {
+    pub active_modes: BTreeMap<String, String>,
+    pub values: BTreeMap<String, VariableValue>,
+}
+
+impl ResolvedTokens {
+    pub fn normalize(&mut self) {
+        for val in self.values.values_mut() {
+            val.normalize();
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ResolvedBindings {
+    pub node_values: BTreeMap<OccurrenceId, BTreeMap<String, VariableValue>>,
+}
+
+impl ResolvedBindings {
+    pub fn normalize(&mut self) {
+        for props in self.node_values.values_mut() {
+            for val in props.values_mut() {
+                val.normalize();
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExpandedInstance {
+    pub occurrence_id: OccurrenceId,
+    pub source_node_id: NodeId,
+    pub component_id: Option<NodeId>,
+    pub parent: Option<OccurrenceId>,
+    pub children: Vec<OccurrenceId>,
+    pub effective_node: NodeRecord,
+}
+
+impl ExpandedInstance {
+    pub fn normalize(&mut self) {
+        self.effective_node.normalize();
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ResolvedView {
+    pub active_modes: BTreeMap<String, String>,
+    pub viewport: Option<ViewportSpec>,
+    pub tokens: ResolvedTokens,
+    pub bindings: ResolvedBindings,
+    pub instances: BTreeMap<OccurrenceId, ExpandedInstance>,
+    pub layout: BTreeMap<OccurrenceId, LayoutBox>,
+    pub diagnostics: Vec<CapabilityDiagnostic>,
+}
+
+impl ResolvedView {
+    pub fn normalize(&mut self) {
+        if let Some(vp) = &mut self.viewport {
+            vp.normalize();
+        }
+        self.tokens.normalize();
+        self.bindings.normalize();
+        for inst in self.instances.values_mut() {
+            inst.normalize();
+        }
+        for bx in self.layout.values_mut() {
+            bx.normalize();
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ProjectSourceIndex {
+    pub node_to_file: BTreeMap<NodeId, SourceSpan>,
+    pub component_files: BTreeMap<String, String>,
+    pub all_files: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LintFixOp {
+    pub node_id: NodeId,
+    pub property: String,
+    pub replacement: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct LintFixPlan {
+    pub ops: Vec<LintFixOp>,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ParityTarget {
+    pub name: String,
+    pub source: String,
+    #[serde(default)]
+    pub node_id: Option<String>,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub theme: Option<String>,
+    #[serde(default)]
+    pub viewport: Option<ViewportSpec>,
+    #[serde(default)]
+    pub target_png: Option<String>,
+    #[serde(default)]
+    pub capture_cmd: Option<String>,
+    #[serde(default = "default_parity_scale")]
+    pub scale: f32,
+    #[serde(default = "default_max_diff_pct")]
+    pub max_diff_pct: f64,
+    #[serde(default = "default_color_threshold")]
+    pub color_threshold: f32,
+    #[serde(default = "default_min_ssim")]
+    pub min_ssim: f64,
+    #[serde(default = "default_ignore_aa")]
+    pub ignore_aa: bool,
+}
+
+fn default_parity_scale() -> f32 {
+    1.0
+}
+
+fn default_max_diff_pct() -> f64 {
+    2.0
+}
+
+fn default_color_threshold() -> f32 {
+    0.1
+}
+
+fn default_min_ssim() -> f64 {
+    0.96
+}
+
+fn default_ignore_aa() -> bool {
+    true
+}
+
+impl Default for ParityTarget {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            source: String::new(),
+            node_id: None,
+            mode: None,
+            theme: None,
+            viewport: None,
+            target_png: None,
+            capture_cmd: None,
+            scale: 1.0,
+            max_diff_pct: 2.0,
+            color_threshold: 0.1,
+            min_ssim: 0.96,
+            ignore_aa: true,
+        }
+    }
+}
+
+impl ParityTarget {
+    pub fn normalize(&mut self) {
+        if let Some(vp) = &mut self.viewport {
+            vp.normalize();
+        }
+        self.scale = normalize_f32(self.scale);
+        self.max_diff_pct = normalize_f64(self.max_diff_pct);
+        self.color_threshold = normalize_f32(self.color_threshold);
+        self.min_ssim = normalize_f64(self.min_ssim);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ParityManifest {
+    #[serde(default)]
+    pub targets: Vec<ParityTarget>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ParityReport {
+    pub target_name: String,
+    pub passed: bool,
+    pub diff: Option<PixelDiffReport>,
+    pub compiled_fig_path: Option<String>,
+    pub compiled_fig_sha256: Option<String>,
+    pub diagnostics: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct McpRequest {
+    pub jsonrpc: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<serde_json::Value>,
+    pub method: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct McpResponse {
+    pub jsonrpc: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum McpContentBlock {
+    Text {
+        text: String,
+    },
+    Image {
+        data: String,
+        #[serde(rename = "mimeType")]
+        mime_type: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct McpToolResult {
+    pub is_error: bool,
+    pub content: Vec<McpContentBlock>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub structured_content: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct CompiledFigArtifact {
+    pub path: String,
+    pub sha256: String,
+    pub bytes_len: usize,
+    pub cache_hit: bool,
+}

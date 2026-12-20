@@ -1,0 +1,4 @@
+/target/
+.akort/
+*.swp
+.DS_Store

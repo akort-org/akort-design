@@ -99,10 +99,7 @@ pub(crate) fn load_manifest_with_size(
     let name = derive_single_file_name(entrypoint);
     let manifest = ProjectManifest {
         name,
-        default_mode: None,
-        rules: ProjectRules::default(),
-        viewports: BTreeMap::new(),
-        parity: None,
+        ..Default::default()
     };
     Ok((
         LoadedManifest {

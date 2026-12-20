@@ -617,8 +617,24 @@ fn limits_frozen_values() {
     assert_eq!(d.max_project_total_bytes, limits::MAX_PROJECT_TOTAL_BYTES);
     assert_eq!(limits::MAX_IMAGE_EDGE, 8192);
     assert_eq!(d.max_image_edge, limits::MAX_IMAGE_EDGE);
-    assert_eq!(limits::MAX_IMAGE_DECODED_BYTES, 64 * 1024 * 1024);
+    assert_eq!(limits::MAX_IMAGE_ENCODED_BYTES, 16 * 1024 * 1024);
+    assert_eq!(limits::MAX_IMAGE_DECODED_BYTES, 16 * 1024 * 1024);
     assert_eq!(d.max_image_decoded_bytes, limits::MAX_IMAGE_DECODED_BYTES);
+    assert_eq!(limits::MAX_POLYGON_SIDES, 1024);
+
+    // Verify shared RequestMemoryBudget RAII accounting & cap enforcement.
+    let budget = limits::RequestMemoryBudget::new(64 * 1024 * 1024);
+    let r1 = budget
+        .try_reserve(24 * 1024 * 1024)
+        .expect("reserve 24 MiB");
+    assert_eq!(budget.current_bytes(), 24 * 1024 * 1024);
+    assert!(
+        budget.try_reserve(48 * 1024 * 1024).is_err(),
+        "24 MiB + 48 MiB must exceed 64 MiB shared budget"
+    );
+    drop(r1);
+    assert_eq!(budget.current_bytes(), 0);
+    assert_eq!(budget.peak_bytes(), 24 * 1024 * 1024);
     assert_eq!(limits::MAX_EXPANDED_INSTANCES, 10_000);
     assert_eq!(d.max_expanded_instances, limits::MAX_EXPANDED_INSTANCES);
     assert_eq!(limits::MAX_INSTANCE_DEPTH, 32);

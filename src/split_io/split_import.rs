@@ -4,7 +4,7 @@ use crate::error::{DesignError, DesignResult};
 use crate::fs::FileDigest;
 use crate::ir::{
     AkDesignDocument, AssetStore, EditPlan, ModuleKind, NodeId, NodeKind, PageMeta, ParsedModule,
-    PlannedFileWrite, ProjectManifest, ProjectRules, UseDecl,
+    PlannedFileWrite, ProjectManifest, UseDecl,
 };
 use crate::split_io::{
     check_source_size, disambiguate_filename, module_alias_from_path, node_uses_tokens_or_styles,
@@ -342,10 +342,7 @@ pub fn split_import_with_digests(
         } else {
             doc.name.clone()
         },
-        default_mode: None,
-        rules: ProjectRules::default(),
-        viewports: BTreeMap::new(),
-        parity: None,
+        ..Default::default()
     };
     let manifest_toml = toml::to_string_pretty(&manifest)
         .map_err(|err| DesignError::Codec(format!("failed to serialize akdesign.toml: {err}")))?;

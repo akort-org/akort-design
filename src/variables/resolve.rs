@@ -604,7 +604,10 @@ pub fn resolve_document_bindings(
         values,
     };
     resolved_tokens.normalize();
-    let mut resolved_bindings = ResolvedBindings { node_values };
+    let mut resolved_bindings = ResolvedBindings {
+        node_values,
+        ..Default::default()
+    };
     resolved_bindings.normalize();
     Ok((resolved_tokens, resolved_bindings))
 }

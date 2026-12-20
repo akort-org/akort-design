@@ -5,8 +5,10 @@ use serde::{Deserialize, Serialize};
 use crate::error::ErrorCode;
 use crate::ir::code_connect::{CapabilityDiagnostic, PixelDiffReport};
 use crate::ir::layout::{LayoutBox, ViewportSpec};
-use crate::ir::node::NodeRecord;
+use crate::ir::node::{NodeRecord, Transform2D};
+use crate::ir::paint::{Effect, Paint};
 use crate::ir::project::SourceSpan;
+use crate::ir::text::TextStyle;
 use crate::ir::variable::VariableValue;
 use crate::ir::{NodeId, OccurrenceId, normalize_f32, normalize_f64};
 
@@ -175,8 +177,41 @@ impl ResolvedTokens {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ResolvedStyleSnapshot {
+    pub style_name: String,
+    pub style_kind: String,
+    #[serde(default)]
+    pub paints: Vec<Paint>,
+    #[serde(default)]
+    pub effects: Vec<Effect>,
+    #[serde(default)]
+    pub text_style: Option<TextStyle>,
+    #[serde(default)]
+    pub resolved_tokens: BTreeMap<String, VariableValue>,
+}
+
+impl ResolvedStyleSnapshot {
+    pub fn normalize(&mut self) {
+        for p in &mut self.paints {
+            p.normalize();
+        }
+        for e in &mut self.effects {
+            e.normalize();
+        }
+        if let Some(ts) = &mut self.text_style {
+            ts.normalize();
+        }
+        for val in self.resolved_tokens.values_mut() {
+            val.normalize();
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct ResolvedBindings {
     pub node_values: BTreeMap<OccurrenceId, BTreeMap<String, VariableValue>>,
+    #[serde(default)]
+    pub resolved_styles: BTreeMap<OccurrenceId, BTreeMap<String, ResolvedStyleSnapshot>>,
 }
 
 impl ResolvedBindings {
@@ -184,6 +219,11 @@ impl ResolvedBindings {
         for props in self.node_values.values_mut() {
             for val in props.values_mut() {
                 val.normalize();
+            }
+        }
+        for styles in self.resolved_styles.values_mut() {
+            for style in styles.values_mut() {
+                style.normalize();
             }
         }
     }
@@ -213,6 +253,8 @@ pub struct ResolvedView {
     pub bindings: ResolvedBindings,
     pub instances: BTreeMap<OccurrenceId, ExpandedInstance>,
     pub layout: BTreeMap<OccurrenceId, LayoutBox>,
+    #[serde(default)]
+    pub world_transforms: BTreeMap<OccurrenceId, Transform2D>,
     pub diagnostics: Vec<CapabilityDiagnostic>,
 }
 
@@ -228,6 +270,9 @@ impl ResolvedView {
         }
         for bx in self.layout.values_mut() {
             bx.normalize();
+        }
+        for tf in self.world_transforms.values_mut() {
+            tf.normalize();
         }
     }
 }

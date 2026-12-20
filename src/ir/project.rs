@@ -6,7 +6,7 @@ use crate::ir::layout::ViewportSpec;
 use crate::ir::preserved::PreservedFigData;
 use crate::ir::resolved::{AssetStore, ParityManifest};
 use crate::ir::variable::VariableValue;
-use crate::ir::{AkDesignDocument, NodeId};
+use crate::ir::{AkDesignDocument, DocumentColorProfile, NodeId};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectRules {
@@ -51,6 +51,10 @@ pub struct ProjectManifest {
     pub name: String,
     #[serde(default)]
     pub default_mode: Option<String>,
+    #[serde(default)]
+    pub color_profile: Option<DocumentColorProfile>,
+    #[serde(default)]
+    pub pages: Vec<String>,
     #[serde(default)]
     pub rules: ProjectRules,
     #[serde(default)]

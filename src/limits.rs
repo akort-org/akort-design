@@ -1,4 +1,9 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use serde::{Deserialize, Serialize};
+
+use crate::error::{DesignError, DesignResult};
 
 pub const MAX_FIG_INPUT_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_ZIP_UNCOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
@@ -14,7 +19,9 @@ pub const MAX_ARTBOARDS: usize = 64;
 pub const MAX_PROJECT_FILES: usize = 256;
 pub const MAX_PROJECT_TOTAL_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_IMAGE_EDGE: u32 = 8_192;
-pub const MAX_IMAGE_DECODED_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_IMAGE_ENCODED_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_IMAGE_DECODED_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_POLYGON_SIDES: u32 = 1_024;
 pub const MAX_EXPANDED_INSTANCES: usize = 10_000;
 pub const MAX_INSTANCE_DEPTH: usize = 32;
 pub const MAX_RENDER_EDGE: u32 = 4_096;
@@ -89,6 +96,163 @@ impl Default for DesignLimits {
             max_mcp_response_bytes: MAX_MCP_RESPONSE_BYTES,
             max_inspector_json_bytes: MAX_INSPECTOR_JSON_BYTES,
             max_inspector_depth: MAX_INSPECTOR_DEPTH,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct RequestMemoryBudgetInner {
+    limit_bytes: usize,
+    current_bytes: AtomicUsize,
+    peak_bytes: AtomicUsize,
+}
+
+/// Shared, thread-safe RAII memory budget enforcing `MAX_PEAK_REQUEST_BYTES` (64 MiB) across
+/// assets, Kiwi decode/encode, text shaping, rasterization, and pixel diff within one request.
+#[derive(Debug, Clone)]
+pub struct RequestMemoryBudget {
+    inner: Arc<RequestMemoryBudgetInner>,
+}
+
+impl Default for RequestMemoryBudget {
+    fn default() -> Self {
+        Self::new(MAX_PEAK_REQUEST_BYTES)
+    }
+}
+
+impl RequestMemoryBudget {
+    pub fn new(limit_bytes: usize) -> Self {
+        Self {
+            inner: Arc::new(RequestMemoryBudgetInner {
+                limit_bytes,
+                current_bytes: AtomicUsize::new(0),
+                peak_bytes: AtomicUsize::new(0),
+            }),
+        }
+    }
+
+    pub fn limit_bytes(&self) -> usize {
+        self.inner.limit_bytes
+    }
+
+    pub fn current_bytes(&self) -> usize {
+        self.inner.current_bytes.load(Ordering::Acquire)
+    }
+
+    pub fn peak_bytes(&self) -> usize {
+        self.inner.peak_bytes.load(Ordering::Acquire)
+    }
+
+    pub fn remaining_bytes(&self) -> usize {
+        self.inner.limit_bytes.saturating_sub(self.current_bytes())
+    }
+
+    /// Reserves `bytes` against this request budget BEFORE allocation. The returned
+    /// [`MemoryReservation`] releases `bytes` automatically when dropped.
+    pub fn try_reserve(&self, bytes: usize) -> DesignResult<MemoryReservation> {
+        if bytes == 0 {
+            return Ok(MemoryReservation {
+                inner: Arc::clone(&self.inner),
+                bytes: 0,
+            });
+        }
+        loop {
+            let cur = self.inner.current_bytes.load(Ordering::Acquire);
+            let next = cur.checked_add(bytes).ok_or(DesignError::LimitExceeded {
+                limit: "MAX_PEAK_REQUEST_BYTES",
+                actual: u64::MAX,
+                max: self.inner.limit_bytes as u64,
+            })?;
+            if next > self.inner.limit_bytes {
+                return Err(DesignError::LimitExceeded {
+                    limit: "MAX_PEAK_REQUEST_BYTES",
+                    actual: next as u64,
+                    max: self.inner.limit_bytes as u64,
+                });
+            }
+            if self
+                .inner
+                .current_bytes
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                self.inner.peak_bytes.fetch_max(next, Ordering::AcqRel);
+                return Ok(MemoryReservation {
+                    inner: Arc::clone(&self.inner),
+                    bytes,
+                });
+            }
+        }
+    }
+}
+
+/// RAII guard for a live allocation tracked by [`RequestMemoryBudget`].
+#[derive(Debug)]
+pub struct MemoryReservation {
+    inner: Arc<RequestMemoryBudgetInner>,
+    bytes: usize,
+}
+
+impl MemoryReservation {
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    pub fn resize(&mut self, new_bytes: usize) -> DesignResult<()> {
+        if new_bytes == self.bytes {
+            return Ok(());
+        }
+        if new_bytes < self.bytes {
+            let delta = self.bytes - new_bytes;
+            self.inner.current_bytes.fetch_sub(delta, Ordering::AcqRel);
+            self.bytes = new_bytes;
+            return Ok(());
+        }
+        let delta = new_bytes - self.bytes;
+        loop {
+            let cur = self.inner.current_bytes.load(Ordering::Acquire);
+            let next = cur.checked_add(delta).ok_or(DesignError::LimitExceeded {
+                limit: "MAX_PEAK_REQUEST_BYTES",
+                actual: u64::MAX,
+                max: self.inner.limit_bytes as u64,
+            })?;
+            if next > self.inner.limit_bytes {
+                return Err(DesignError::LimitExceeded {
+                    limit: "MAX_PEAK_REQUEST_BYTES",
+                    actual: next as u64,
+                    max: self.inner.limit_bytes as u64,
+                });
+            }
+            if self
+                .inner
+                .current_bytes
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                self.inner.peak_bytes.fetch_max(next, Ordering::AcqRel);
+                self.bytes = new_bytes;
+                return Ok(());
+            }
+        }
+    }
+
+    pub fn release(mut self) {
+        if self.bytes > 0 {
+            self.inner
+                .current_bytes
+                .fetch_sub(self.bytes, Ordering::AcqRel);
+            self.bytes = 0;
+        }
+    }
+}
+
+impl Drop for MemoryReservation {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.inner
+                .current_bytes
+                .fetch_sub(self.bytes, Ordering::AcqRel);
+            self.bytes = 0;
         }
     }
 }

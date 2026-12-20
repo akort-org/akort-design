@@ -63,8 +63,24 @@ pub struct PreservedFigData {
     pub mode_order: BTreeMap<String, Vec<String>>,
     #[serde(default, with = "wire_guid_map")]
     pub plugin_data: BTreeMap<WireGuid, Vec<PluginDataRecord>>,
+    #[serde(default, with = "wire_guid_map")]
+    pub shared_plugin_data: BTreeMap<WireGuid, BTreeMap<String, BTreeMap<String, String>>>,
+    #[serde(default, with = "wire_guid_map")]
+    pub raw_node_changes: BTreeMap<WireGuid, serde_json::Value>,
+    #[serde(default)]
+    pub preserved_videos: BTreeMap<String, String>,
+    #[serde(default)]
+    pub asset_wire_to_sha256: BTreeMap<String, String>,
     #[serde(default)]
     pub source_to_wire: BTreeMap<NodeId, WireGuid>,
+    #[serde(default)]
+    pub baseline_node_digests: BTreeMap<NodeId, String>,
+    #[serde(default)]
+    pub baseline_collection_digests: BTreeMap<String, String>,
+    #[serde(default)]
+    pub baseline_variable_digests: BTreeMap<String, String>,
+    #[serde(default)]
+    pub baseline_style_digests: BTreeMap<String, String>,
 }
 
 // JSON requires string map keys; encode WireGuid keys as "session_id:local_id" in BTreeMap order.

@@ -516,23 +516,27 @@ fn sizing_to_wire(s: SizingMode) -> &'static str {
 }
 
 fn infer_font_weight_and_italic(style: &str) -> (u16, bool) {
-    let lower = style.to_ascii_lowercase();
-    let italic = lower.contains("italic") || lower.contains("oblique");
-    let weight = if lower.contains("thin") || lower.contains("hairline") {
+    let compact: String = style
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    let italic = compact.contains("italic") || compact.contains("oblique");
+    let weight = if compact.contains("thin") || compact.contains("hairline") {
         100
-    } else if lower.contains("extralight") || lower.contains("ultralight") {
+    } else if compact.contains("extralight") || compact.contains("ultralight") {
         200
-    } else if lower.contains("light") {
+    } else if compact.contains("light") {
         300
-    } else if lower.contains("medium") {
+    } else if compact.contains("medium") {
         500
-    } else if lower.contains("semibold") || lower.contains("demibold") {
+    } else if compact.contains("semibold") || compact.contains("demibold") {
         600
-    } else if lower.contains("extrabold") || lower.contains("ultrabold") {
+    } else if compact.contains("extrabold") || compact.contains("ultrabold") {
         800
-    } else if lower.contains("bold") {
+    } else if compact.contains("bold") {
         700
-    } else if lower.contains("black") || lower.contains("heavy") {
+    } else if compact.contains("black") || compact.contains("heavy") {
         900
     } else {
         400
@@ -612,6 +616,166 @@ pub fn decode_commands_blob(blob: &[u8]) -> Option<String> {
         None
     } else {
         Some(parts.join(" "))
+    }
+}
+
+pub fn decode_vector_network_blob(
+    blob: &[u8],
+    scale_x: f32,
+    scale_y: f32,
+) -> Option<(Option<String>, Vec<String>)> {
+    let mut pos = 0_usize;
+    let read_u32 = |buf: &[u8], off: &mut usize| -> Option<u32> {
+        let s = buf.get(*off..(*off + 4))?;
+        *off += 4;
+        Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    };
+    let read_f32 = |buf: &[u8], off: &mut usize| -> Option<f32> {
+        let s = buf.get(*off..(*off + 4))?;
+        *off += 4;
+        let v = f32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+        v.is_finite().then_some(v)
+    };
+
+    let num_vertices = read_u32(blob, &mut pos)? as usize;
+    let num_segments = read_u32(blob, &mut pos)? as usize;
+    let num_regions = read_u32(blob, &mut pos)? as usize;
+    if num_vertices == 0 || num_segments == 0 {
+        return None;
+    }
+    let min_bytes = num_vertices
+        .checked_mul(12)?
+        .checked_add(num_segments.checked_mul(28)?)?
+        .checked_add(num_regions.checked_mul(8)?)?;
+    if pos.checked_add(min_bytes)? > blob.len() {
+        return None;
+    }
+
+    let mut vertices = Vec::with_capacity(num_vertices);
+    for _ in 0..num_vertices {
+        let _style_idx = read_u32(blob, &mut pos)?;
+        let x = read_f32(blob, &mut pos)? * scale_x;
+        let y = read_f32(blob, &mut pos)? * scale_y;
+        vertices.push((x, y));
+    }
+
+    #[derive(Clone, Copy)]
+    struct NetSeg {
+        start: usize,
+        ts: (f32, f32),
+        end: usize,
+        te: (f32, f32),
+    }
+    let mut segments = Vec::with_capacity(num_segments);
+    for _ in 0..num_segments {
+        let _style_idx = read_u32(blob, &mut pos)?;
+        let start = read_u32(blob, &mut pos)? as usize;
+        let ts_x = read_f32(blob, &mut pos)? * scale_x;
+        let ts_y = read_f32(blob, &mut pos)? * scale_y;
+        let end = read_u32(blob, &mut pos)? as usize;
+        let te_x = read_f32(blob, &mut pos)? * scale_x;
+        let te_y = read_f32(blob, &mut pos)? * scale_y;
+        if start >= vertices.len() || end >= vertices.len() {
+            return None;
+        }
+        segments.push(NetSeg {
+            start,
+            ts: (ts_x, ts_y),
+            end,
+            te: (te_x, te_y),
+        });
+    }
+
+    let emit_seg = |parts: &mut Vec<String>, seg: NetSeg, reversed: bool| {
+        let (v0, t0, v1, t1) = if reversed {
+            (vertices[seg.end], seg.te, vertices[seg.start], seg.ts)
+        } else {
+            (vertices[seg.start], seg.ts, vertices[seg.end], seg.te)
+        };
+        if t0.0.abs() < 1e-6 && t0.1.abs() < 1e-6 && t1.0.abs() < 1e-6 && t1.1.abs() < 1e-6 {
+            parts.push(format!("L {} {}", v1.0, v1.1));
+        } else {
+            parts.push(format!(
+                "C {} {} {} {} {} {}",
+                v0.0 + t0.0,
+                v0.1 + t0.1,
+                v1.0 + t1.0,
+                v1.1 + t1.1,
+                v1.0,
+                v1.1
+            ));
+        }
+    };
+
+    let mut winding_rule: Option<String> = None;
+    let mut paths = Vec::new();
+    for _ in 0..num_regions {
+        let wr = read_u32(blob, &mut pos)?;
+        let num_loops = read_u32(blob, &mut pos)? as usize;
+        if winding_rule.is_none() {
+            winding_rule = Some(if wr == 0 { "ODD" } else { "NONZERO" }.to_owned());
+        }
+        let mut parts = Vec::new();
+        for _ in 0..num_loops {
+            let nseg = read_u32(blob, &mut pos)? as usize;
+            if pos.checked_add(nseg.checked_mul(4)?)? > blob.len() {
+                return None;
+            }
+            let mut loop_segs = Vec::with_capacity(nseg);
+            for _ in 0..nseg {
+                let sidx = read_u32(blob, &mut pos)? as usize;
+                if sidx >= segments.len() {
+                    return None;
+                }
+                loop_segs.push(sidx);
+            }
+            if loop_segs.is_empty() {
+                continue;
+            }
+            let first = segments[loop_segs[0]];
+            let first_rev = if loop_segs.len() >= 2 {
+                let next = segments[loop_segs[1]];
+                first.end != next.start && first.end != next.end
+            } else {
+                false
+            };
+            let start_v = if first_rev { first.end } else { first.start };
+            let (sx, sy) = vertices[start_v];
+            parts.push(format!("M {sx} {sy}"));
+            let mut cur_v = start_v;
+            for sidx in loop_segs {
+                let seg = segments[sidx];
+                let rev = seg.start != cur_v && seg.end == cur_v;
+                emit_seg(&mut parts, seg, rev);
+                cur_v = if rev { seg.start } else { seg.end };
+            }
+            parts.push("Z".to_owned());
+        }
+        if !parts.is_empty() {
+            paths.push(parts.join(" "));
+        }
+    }
+
+    if paths.is_empty() {
+        let mut parts = Vec::new();
+        let mut cur_v: Option<usize> = None;
+        for &seg in &segments {
+            if cur_v != Some(seg.start) {
+                let (sx, sy) = vertices[seg.start];
+                parts.push(format!("M {sx} {sy}"));
+            }
+            emit_seg(&mut parts, seg, false);
+            cur_v = Some(seg.end);
+        }
+        if !parts.is_empty() {
+            paths.push(parts.join(" "));
+        }
+    }
+
+    if paths.is_empty() {
+        None
+    } else {
+        Some((winding_rule, paths))
     }
 }
 
@@ -809,8 +973,9 @@ fn resolve_export_image_wire_key(
     asset_hash: &str,
     sha256_to_wire: &BTreeMap<String, String>,
 ) -> String {
-    let lower = asset_hash.to_ascii_lowercase();
-    sha256_to_wire.get(&lower).cloned().unwrap_or(lower)
+    let key = crate::assets::normalize_asset_hash(asset_hash)
+        .unwrap_or_else(|| asset_hash.to_ascii_lowercase());
+    sha256_to_wire.get(&key).cloned().unwrap_or(key)
 }
 
 fn paint_from_kiwi(
@@ -3151,6 +3316,25 @@ fn project_node_record_from_nc(
                 }
             }
         }
+        if path_commands.is_empty()
+            && let Some(net_idx) = network_blob_index
+            && let Some(blob) = blobs.get(net_idx as usize)
+        {
+            let (scale_x, scale_y) = nc
+                .field("vectorData")
+                .and_then(|vd| vd.field("normalizedSize"))
+                .and_then(vector_from_kiwi)
+                .filter(|(nx, ny)| *nx > 0.0 && *ny > 0.0 && width > 0.0 && height > 0.0)
+                .map_or((1.0, 1.0), |(nx, ny)| (width / nx, height / ny));
+            if let Some((net_winding, net_paths)) =
+                decode_vector_network_blob(blob, scale_x, scale_y)
+            {
+                if winding_rule.is_none() {
+                    winding_rule = net_winding;
+                }
+                path_commands = net_paths;
+            }
+        }
         let stroke_geometry_blobs: Vec<u32> = nc
             .field("strokeGeometry")
             .and_then(KiwiValue::as_array)
@@ -3945,17 +4129,24 @@ pub fn import_fig_with_budget(
                 "GRID" => SharedStyleKind::Grid,
                 _ => SharedStyleKind::Paint,
             };
-            let paints = nc
-                .field("fillPaints")
-                .and_then(KiwiValue::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .map(|p| {
-                            paint_from_kiwi(p, &var_guid_to_token, &preserved.asset_wire_to_sha256)
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
+            let paints = if kind == SharedStyleKind::Text {
+                Vec::new()
+            } else {
+                nc.field("fillPaints")
+                    .and_then(KiwiValue::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .map(|p| {
+                                paint_from_kiwi(
+                                    p,
+                                    &var_guid_to_token,
+                                    &preserved.asset_wire_to_sha256,
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
             let text_style = if kind == SharedStyleKind::Text {
                 Some(text_style_from_nc(
                     nc,
@@ -4529,8 +4720,10 @@ fn build_derived_text_from_shaped(
             });
             let font_ref = face_opt.and_then(|f| FontRef::from_index(&f.bytes, face_index).ok());
             let location_opt = font_ref.as_ref().map(|fr| {
-                fr.axes()
-                    .location([(Tag::new(b"wght"), f32::from(run.font_weight))])
+                fr.axes().location([
+                    (Tag::new(b"wght"), f32::from(run.font_weight)),
+                    (Tag::new(b"opsz"), run.font_size),
+                ])
             });
             let outlines_opt = font_ref.as_ref().map(|fr| fr.outline_glyphs());
 
@@ -4541,9 +4734,27 @@ fn build_derived_text_from_shaped(
                 run.face_id.clone(),
             );
             if seen_fonts.insert(font_key) {
+                let matched_style = if run.font_family == text.default_style.font.family
+                    && run.font_weight == text.default_style.font.weight
+                    && run.font_italic == text.default_style.font.italic
+                    && !text.default_style.font.style.is_empty()
+                {
+                    text.default_style.font.style.clone()
+                } else {
+                    text.runs
+                        .iter()
+                        .find(|r| {
+                            r.style.font.family == run.font_family
+                                && r.style.font.weight == run.font_weight
+                                && r.style.font.italic == run.font_italic
+                                && !r.style.font.style.is_empty()
+                        })
+                        .map(|r| r.style.font.style.clone())
+                        .unwrap_or_default()
+                };
                 let spec = FontSpec {
                     family: run.font_family.clone(),
-                    style: String::new(),
+                    style: matched_style,
                     weight: run.font_weight,
                     italic: run.font_italic,
                 };
@@ -5226,6 +5437,36 @@ fn canonicalize_node_for_raw_match(
     rec.normalize();
 }
 
+fn strip_text_colors_for_shaping(mut td: TextData) -> TextData {
+    td.default_style.color = None;
+    td.default_style.color_token = None;
+    for run in &mut td.runs {
+        run.style.color = None;
+        run.style.color_token = None;
+    }
+    td.normalize();
+    td
+}
+
+fn text_shaping_matches_raw_nc(
+    node: &NodeRecord,
+    raw_nc: &KiwiValue,
+    var_guid_to_token: &BTreeMap<WireGuid, String>,
+    wire_to_sha256: &BTreeMap<String, String>,
+) -> bool {
+    let Some(cur_text) = &node.text else {
+        return false;
+    };
+    let Some((raw_w, raw_h)) = raw_nc.field("size").and_then(vector_from_kiwi) else {
+        return false;
+    };
+    if (raw_w - node.width).abs() > 1e-3 || (raw_h - node.height).abs() > 1e-3 {
+        return false;
+    }
+    let raw_text = text_data_from_nc(raw_nc, var_guid_to_token, wire_to_sha256);
+    strip_text_colors_for_shaping(raw_text) == strip_text_colors_for_shaping(cur_text.clone())
+}
+
 fn document_matches_raw_nc(doc: &AkDesignDocument, raw_nc: &serde_json::Value) -> bool {
     let Some(obj) = raw_nc.as_object() else {
         return false;
@@ -5448,15 +5689,19 @@ fn style_matches_raw_nc(
         .and_then(KiwiValue::as_str)
         .unwrap_or("Style")
         .to_owned();
-    let paints = raw_nc
-        .field("fillPaints")
-        .and_then(KiwiValue::as_array)
-        .map(|arr| {
-            arr.iter()
-                .map(|p| paint_from_kiwi(p, var_guid_to_token, wire_to_sha256))
-                .collect()
-        })
-        .unwrap_or_default();
+    let paints = if kind == SharedStyleKind::Text {
+        Vec::new()
+    } else {
+        raw_nc
+            .field("fillPaints")
+            .and_then(KiwiValue::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .map(|p| paint_from_kiwi(p, var_guid_to_token, wire_to_sha256))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
     let text_style = if kind == SharedStyleKind::Text {
         Some(text_style_from_nc(
             raw_nc,
@@ -5490,6 +5735,9 @@ fn style_matches_raw_nc(
     projected.normalize();
 
     let mut current = style.clone();
+    if current.kind == SharedStyleKind::Text {
+        current.paints.clear();
+    }
     for p in &mut current.paints {
         normalize_paint_for_raw_match(p, resolve_var_guid, var_guid_to_token, wire_to_sha256);
     }
@@ -6278,6 +6526,17 @@ pub fn compile_fig_with_budget(
                 }
 
                 // Geometry: prefer PreparedRenderData when modified or newly authored without saved geometry.
+                let text_shaping_unchanged = !is_modified
+                    || (node.text.is_some()
+                        && parent_stack_mode.is_none()
+                        && raw_nc_opt.as_ref().is_some_and(|raw| {
+                            text_shaping_matches_raw_nc(
+                                node,
+                                raw,
+                                &var_guid_to_token,
+                                wire_to_sha256,
+                            )
+                        }));
                 let (parent_x, parent_y) = item.parent_world_origin;
                 let expected_transform = compose_export_transform(
                     node,
@@ -6286,35 +6545,36 @@ pub fn compile_fig_with_budget(
                     node.width,
                     node.height,
                 );
-                let (out_w, out_h, out_transform) = if let Some(cg) = compiled_geom
-                    && (is_modified
+                let use_compiled_geom = compiled_geom.is_some()
+                    && ((is_modified && !(node.text.is_some() && text_shaping_unchanged))
                         || preserved
                             .and_then(|p| p.saved_geometry.get(&guid))
-                            .is_none())
-                {
-                    let rel_x = cg.layout.x - parent_x;
-                    let rel_y = cg.layout.y - parent_y;
-                    (
-                        cg.layout.width,
-                        cg.layout.height,
-                        compose_export_transform(
-                            node,
-                            rel_x,
-                            rel_y,
+                            .is_none());
+                let (out_w, out_h, out_transform) =
+                    if use_compiled_geom && let Some(cg) = compiled_geom {
+                        let rel_x = cg.layout.x - parent_x;
+                        let rel_y = cg.layout.y - parent_y;
+                        (
                             cg.layout.width,
                             cg.layout.height,
-                        ),
-                    )
-                } else if !is_modified
-                    && let Some(saved) = preserved.and_then(|p| p.saved_geometry.get(&guid))
-                    && (saved.size_x - node.width).abs() < 1e-4
-                    && (saved.size_y - node.height).abs() < 1e-4
-                    && transforms_approx_eq(saved.transform, expected_transform)
-                {
-                    (saved.size_x, saved.size_y, saved.transform)
-                } else {
-                    (node.width, node.height, expected_transform)
-                };
+                            compose_export_transform(
+                                node,
+                                rel_x,
+                                rel_y,
+                                cg.layout.width,
+                                cg.layout.height,
+                            ),
+                        )
+                    } else if (!is_modified || text_shaping_unchanged)
+                        && let Some(saved) = preserved.and_then(|p| p.saved_geometry.get(&guid))
+                        && (saved.size_x - node.width).abs() < 1e-4
+                        && (saved.size_y - node.height).abs() < 1e-4
+                        && transforms_approx_eq(saved.transform, expected_transform)
+                    {
+                        (saved.size_x, saved.size_y, saved.transform)
+                    } else {
+                        (node.width, node.height, expected_transform)
+                    };
                 nc.insert("size".to_owned(), vector_to_kiwi(out_w, out_h));
                 nc.insert("transform".to_owned(), matrix_to_kiwi(out_transform));
 
@@ -6924,8 +7184,8 @@ pub fn compile_fig_with_budget(
                         ),
                     );
 
-                    // Reuse preserved derivedTextData verbatim for untouched nodes; otherwise consume PreparedRenderData.
-                    if !is_modified
+                    // Reuse preserved derivedTextData verbatim when text shaping is unchanged; otherwise consume PreparedRenderData.
+                    if text_shaping_unchanged
                         && let Some(snap) = preserved.and_then(|p| p.derived_text.get(&guid))
                         && let Ok(dt_val) = json_to_kiwi_for_type(
                             schema,
@@ -7496,6 +7756,28 @@ pub fn compile_fig_with_budget(
                         .map(|p| paint_to_kiwi(p, schema, &resolve_var_guid, &sha256_to_wire))
                         .collect();
                     s_nc.insert("fillPaints".to_owned(), KiwiValue::Array(kp));
+                } else if style.kind == SharedStyleKind::Text
+                    && let Some(ts) = &style.text_style
+                    && (ts.color.is_some() || ts.color_token.is_some())
+                {
+                    let synth = Paint {
+                        visible: true,
+                        opacity: 1.0,
+                        blend_mode: BlendMode::Normal,
+                        kind: PaintKind::Solid {
+                            color: ts.color.unwrap_or_default(),
+                            token_ref: ts.color_token.clone(),
+                        },
+                    };
+                    s_nc.insert(
+                        "fillPaints".to_owned(),
+                        KiwiValue::Array(vec![paint_to_kiwi(
+                            &synth,
+                            schema,
+                            &resolve_var_guid,
+                            &sha256_to_wire,
+                        )]),
+                    );
                 }
                 if let Some(ts) = &style.text_style {
                     s_nc.insert("fontName".to_owned(), font_name_to_kiwi(&ts.font));

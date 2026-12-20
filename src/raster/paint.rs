@@ -648,6 +648,15 @@ fn build_radial_gradient_shader(
     )
 }
 
+fn smallest_singular_value(ts: Transform) -> f32 {
+    let squares = ts.sx * ts.sx + ts.kx * ts.kx + ts.ky * ts.ky + ts.sy * ts.sy;
+    let det = (ts.sx * ts.sy - ts.kx * ts.ky).abs();
+    let spread = (squares * squares - 4.0 * det * det).max(0.0).sqrt();
+    let longest = ((squares + spread) * 0.5).sqrt();
+    if longest > 0.0 { det / longest } else { 0.0 }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_image_shader<'a>(
     img: &'a Pixmap,
     scale_mode: ImageScaleMode,
@@ -655,6 +664,7 @@ fn build_image_shader<'a>(
     scaling_factor: f32,
     node_w: f32,
     node_h: f32,
+    world_ts: Transform,
     opacity: f32,
 ) -> Shader<'a> {
     let iw = img.width().max(1) as f32;
@@ -699,7 +709,12 @@ fn build_image_shader<'a>(
         }
     };
 
-    tiny_skia::Pattern::new(img.as_ref(), spread, FilterQuality::Bilinear, opacity, ts)
+    let quality = if smallest_singular_value(world_ts.pre_concat(ts)) > 1.000_001 {
+        FilterQuality::Nearest
+    } else {
+        FilterQuality::Bilinear
+    };
+    tiny_skia::Pattern::new(img.as_ref(), spread, quality, opacity, ts)
 }
 
 fn fill_path_with_shader(
@@ -908,6 +923,7 @@ pub(crate) fn paint_fill(
                 *scaling_factor,
                 target.node_w,
                 target.node_h,
+                target.transform,
                 opacity,
             );
             if *scale_mode == ImageScaleMode::Fit {
@@ -976,6 +992,7 @@ pub(crate) fn paint_fill(
                     1.0,
                     target.node_w,
                     target.node_h,
+                    target.transform,
                     opacity,
                 );
                 fill_path_with_shader(target, shader, paint.blend_mode)?;
@@ -1442,6 +1459,87 @@ fn build_arrow_caps_path(path: &Path, stroke: &Stroke, res_scale: f32) -> Option
     }
 }
 
+fn build_skia_order_rrect(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    radii: CornerRadii,
+    smoothing: f32,
+) -> Option<Path> {
+    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let mut tl = radii.top_left.max(0.0);
+    let mut tr = radii.top_right.max(0.0);
+    let mut br = radii.bottom_right.max(0.0);
+    let mut bl = radii.bottom_left.max(0.0);
+    if tl <= 1e-4 && tr <= 1e-4 && br <= 1e-4 && bl <= 1e-4 {
+        return Rect::from_xywh(x, y, w, h).map(PathBuilder::from_rect);
+    }
+    let mut scale = 1.0_f32;
+    if tl + tr > w {
+        scale = scale.min(w / (tl + tr));
+    }
+    if bl + br > w {
+        scale = scale.min(w / (bl + br));
+    }
+    if tl + bl > h {
+        scale = scale.min(h / (tl + bl));
+    }
+    if tr + br > h {
+        scale = scale.min(h / (tr + br));
+    }
+    tl *= scale;
+    tr *= scale;
+    br *= scale;
+    bl *= scale;
+    let s = smoothing.clamp(0.0, 1.0);
+    let k = 0.552_284_8_f32 + s * 0.12;
+    let mut pb = PathBuilder::new();
+    // Start at the top-left arc entry (x, y + tl) clockwise to match Skia RRect dash phase.
+    pb.move_to(x, y + tl);
+    if tl > 1e-4 {
+        pb.cubic_to(x, y + tl - tl * k, x + tl - tl * k, y, x + tl, y);
+    }
+    pb.line_to(x + w - tr, y);
+    if tr > 1e-4 {
+        pb.cubic_to(
+            x + w - tr + tr * k,
+            y,
+            x + w,
+            y + tr - tr * k,
+            x + w,
+            y + tr,
+        );
+    }
+    pb.line_to(x + w, y + h - br);
+    if br > 1e-4 {
+        pb.cubic_to(
+            x + w,
+            y + h - br + br * k,
+            x + w - br + br * k,
+            y + h,
+            x + w - br,
+            y + h,
+        );
+    }
+    pb.line_to(x + bl, y + h);
+    if bl > 1e-4 {
+        pb.cubic_to(
+            x + bl - bl * k,
+            y + h,
+            x,
+            y + h - bl + bl * k,
+            x,
+            y + h - bl,
+        );
+    }
+    pb.line_to(x, y + tl);
+    pb.close();
+    pb.finish()
+}
+
 pub(crate) fn paint_single_stroke(
     target: &mut FillTarget<'_>,
     node: &NodeRecord,
@@ -1507,14 +1605,83 @@ pub(crate) fn paint_single_stroke(
     } else {
         stroke.align
     };
+
+    // Stroke dashed rect-like inside/outside strokes along the true inset/outset centerline.
+    if is_rect_like
+        && !stroke.dash_pattern.is_empty()
+        && matches!(effective_align, StrokeAlign::Inside | StrokeAlign::Outside)
+    {
+        let half = stroke.weight * 0.5;
+        let offset_path = match effective_align {
+            StrokeAlign::Inside => {
+                let iw = target.node_w - stroke.weight;
+                let ih = target.node_h - stroke.weight;
+                let ir = CornerRadii {
+                    top_left: (node.corner_radii.top_left - half).max(0.0),
+                    top_right: (node.corner_radii.top_right - half).max(0.0),
+                    bottom_right: (node.corner_radii.bottom_right - half).max(0.0),
+                    bottom_left: (node.corner_radii.bottom_left - half).max(0.0),
+                };
+                build_skia_order_rrect(half, half, iw, ih, ir, node.corner_smoothing)
+            }
+            StrokeAlign::Outside => {
+                let ow = target.node_w + stroke.weight;
+                let oh = target.node_h + stroke.weight;
+                let adj = |r: f32| if r > 1e-4 { r + half } else { 0.0 };
+                let or = CornerRadii {
+                    top_left: adj(node.corner_radii.top_left),
+                    top_right: adj(node.corner_radii.top_right),
+                    bottom_right: adj(node.corner_radii.bottom_right),
+                    bottom_left: adj(node.corner_radii.bottom_left),
+                };
+                build_skia_order_rrect(-half, -half, ow, oh, or, node.corner_smoothing)
+            }
+            StrokeAlign::Center => None,
+        };
+        if let Some(centerline) = offset_path {
+            let mut skia_stroke = build_skia_stroke(stroke, stroke.weight);
+            let (sx, sy) = target.transform.get_scale();
+            let res_scale = sx.max(sy).max(1.0);
+            let dashed = skia_stroke
+                .dash
+                .take()
+                .and_then(|dash| centerline.dash(&dash, res_scale));
+            let path_to_stroke = dashed.as_ref().unwrap_or(&centerline);
+            if let Some(stroked_path) = path_to_stroke.stroke(&skia_stroke, res_scale) {
+                let mut sub_target = FillTarget {
+                    pixmap: target.pixmap,
+                    path: &stroked_path,
+                    fill_rule: FillRule::Winding,
+                    transform: target.transform,
+                    node_w: target.node_w,
+                    node_h: target.node_h,
+                    clip_mask: target.clip_mask,
+                    budget: target.budget,
+                };
+                paint_fill(
+                    &mut sub_target,
+                    &stroke.paint,
+                    node.id.as_str(),
+                    decoded_image,
+                    diagnostics,
+                )?;
+            }
+            return Ok(());
+        }
+    }
     let stroke_width = match effective_align {
         StrokeAlign::Center => stroke.weight,
         StrokeAlign::Inside | StrokeAlign::Outside => stroke.weight * 2.0,
     };
-    let skia_stroke = build_skia_stroke(stroke, stroke_width);
+    let mut skia_stroke = build_skia_stroke(stroke, stroke_width);
     let (sx, sy) = target.transform.get_scale();
     let res_scale = sx.max(sy).max(1.0);
-    let Some(stroked_path) = target.path.stroke(&skia_stroke, res_scale) else {
+    let dashed_path = skia_stroke
+        .dash
+        .take()
+        .and_then(|dash| target.path.dash(&dash, res_scale));
+    let path_to_stroke = dashed_path.as_ref().unwrap_or(target.path);
+    let Some(stroked_path) = path_to_stroke.stroke(&skia_stroke, res_scale) else {
         return Ok(());
     };
 

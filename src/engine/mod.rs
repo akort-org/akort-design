@@ -2673,18 +2673,35 @@ fn apply_effective_theme_to_doc(
         }
     }
 
-    for (nid, node) in &mut doc.nodes {
-        let occ_id = OccurrenceId::new(nid.as_str());
-        let materialized = materialize_node_bindings(node, &occ_id, Some(nid), resolved);
-        if let Cow::Owned(updated) = materialized {
-            node.fills = updated.fills;
-            node.strokes = updated.strokes;
-            if let (Some(dst_text), Some(src_text)) = (&mut node.text, &updated.text) {
-                dst_text.default_style.color = src_text.default_style.color;
-                for (dst_run, src_run) in dst_text.runs.iter_mut().zip(src_text.runs.iter()) {
-                    dst_run.style.color = src_run.style.color;
+    let mut node_to_occ: BTreeMap<NodeId, OccurrenceId> = BTreeMap::new();
+    let mut stack: Vec<(NodeId, OccurrenceId)> = Vec::new();
+    for page in &doc.pages {
+        for root_id in &page.root_children {
+            let occ = OccurrenceId::new(root_id.as_str());
+            if node_to_occ.insert(root_id.clone(), occ.clone()).is_none() {
+                stack.push((root_id.clone(), occ));
+            }
+        }
+    }
+    while let Some((nid, occ)) = stack.pop() {
+        if let Some(node) = doc.nodes.get(&nid) {
+            for cid in &node.children {
+                let child_occ = occ.child(cid.as_str());
+                if node_to_occ.insert(cid.clone(), child_occ.clone()).is_none() {
+                    stack.push((cid.clone(), child_occ));
                 }
             }
+        }
+    }
+
+    for (nid, node) in &mut doc.nodes {
+        let occ_id = node_to_occ
+            .get(nid)
+            .cloned()
+            .unwrap_or_else(|| OccurrenceId::new(nid.as_str()));
+        let materialized = materialize_node_bindings(node, &occ_id, Some(nid), resolved);
+        if let Cow::Owned(updated) = materialized {
+            *node = updated;
         }
     }
 }

@@ -3184,9 +3184,10 @@ impl<'a> RenderSession<'a> {
             let Ok(font_ref) = FontRef::from_index(face_bytes, face_index) else {
                 continue;
             };
-            let location = font_ref
-                .axes()
-                .location([(Tag::new(b"wght"), f32::from(run.font_weight))]);
+            let location = font_ref.axes().location([
+                (Tag::new(b"wght"), f32::from(run.font_weight)),
+                (Tag::new(b"opsz"), run.font_size),
+            ]);
             let outlines = font_ref.outline_glyphs();
             let size = SkrifaSize::new(run.font_size);
 

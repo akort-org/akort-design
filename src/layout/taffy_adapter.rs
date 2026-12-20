@@ -1923,6 +1923,13 @@ fn apply_container_auto_layout(style: &mut Style, node: &NodeRecord, al: &AutoLa
         None => AlignContent::NORMAL,
     };
 
+    // Figma/Yoga SPACE_BETWEEN ignores stored itemSpacing along the main axis.
+    let flex_main_gap = if al.justify == Justify::SpaceBetween {
+        0.0
+    } else {
+        main_gap
+    };
+
     match al.mode {
         LayoutMode::Horizontal => {
             style.display = Display::Flex;
@@ -1936,7 +1943,7 @@ fn apply_container_auto_layout(style: &mut Style, node: &NodeRecord, al: &AutoLa
             style.align_items = map_align_items(al.align_items);
             style.align_content = flex_align_content;
             style.gap = Size {
-                width: length(main_gap),
+                width: length(flex_main_gap),
                 height: length(cross_gap),
             };
         }
@@ -1953,7 +1960,7 @@ fn apply_container_auto_layout(style: &mut Style, node: &NodeRecord, al: &AutoLa
             style.align_content = flex_align_content;
             style.gap = Size {
                 width: length(cross_gap),
-                height: length(main_gap),
+                height: length(flex_main_gap),
             };
         }
         LayoutMode::Grid => {

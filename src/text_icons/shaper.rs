@@ -6,6 +6,7 @@ use cosmic_text::{
     Align, Attrs, AttrsList, Family, FeatureTag, FontFeatures, FontSystem, Hinting, LayoutGlyph,
     LayoutLine, Metrics, ShapeLine, ShapeWord, Shaping, Style, UnderlineStyle, Weight, Wrap,
     fontdb,
+    skrifa::{FontRef, GlyphId, MetadataProvider, Tag, instance::Size as SkrifaSize},
 };
 
 use crate::error::{DesignError, DesignResult};
@@ -681,7 +682,8 @@ fn build_kept_visual_line<'a>(
         .get(last_style_idx)
         .copied()
         .unwrap_or(&para.text.default_style);
-    let line_w = (layout_line.w + placement.indent.max(0.0)).max(0.0);
+    let opsz_dx = apply_opsz_advance_deltas(state.font_system.db(), &mut glyphs, para.text.align);
+    let line_w = (layout_line.w + opsz_dx + placement.indent.max(0.0)).max(0.0);
 
     Ok(KeptVisualLine {
         para_idx: para.para_text_idx,
@@ -695,6 +697,84 @@ fn build_kept_visual_line<'a>(
         last_cluster,
         last_style,
     })
+}
+
+fn apply_opsz_advance_deltas(
+    db: &fontdb::Database,
+    glyphs: &mut [LineGlyphItem],
+    align: TextAlign,
+) -> f32 {
+    let mut dx = 0.0_f32;
+    let mut i = 0;
+    while i < glyphs.len() {
+        let font_id = glyphs[i].font_id;
+        let font_weight = glyphs[i].font_weight;
+        let font_size = glyphs[i].font_size;
+        let fs_bits = font_size.to_bits();
+        let mut j = i + 1;
+        while j < glyphs.len()
+            && glyphs[j].font_id == font_id
+            && glyphs[j].font_weight == font_weight
+            && glyphs[j].font_size.to_bits() == fs_bits
+        {
+            j += 1;
+        }
+        let run_dx = db
+            .with_face_data(font_id, |bytes, face_index| -> Option<f32> {
+                let font_ref = FontRef::from_index(bytes, face_index).ok()?;
+                let axes = font_ref.axes();
+                let opsz_axis = axes.get_by_tag(Tag::new(b"opsz"))?;
+                let clamped = font_size.clamp(opsz_axis.min_value(), opsz_axis.max_value());
+                if (clamped - opsz_axis.default_value()).abs() < 1e-3 {
+                    return None;
+                }
+                let loc_base = axes.location([(Tag::new(b"wght"), f32::from(font_weight))]);
+                let loc_opsz = axes.location([
+                    (Tag::new(b"wght"), f32::from(font_weight)),
+                    (Tag::new(b"opsz"), font_size),
+                ]);
+                let sk_size = SkrifaSize::new(font_size);
+                let gm_base = font_ref.glyph_metrics(sk_size, &loc_base);
+                let gm_opsz = font_ref.glyph_metrics(sk_size, &loc_opsz);
+                let mut local_dx = 0.0_f32;
+                for g in &mut glyphs[i..j] {
+                    g.x += dx + local_dx;
+                    let gid = GlyphId::from(g.glyph_id);
+                    if let (Some(a_base), Some(a_opsz)) =
+                        (gm_base.advance_width(gid), gm_opsz.advance_width(gid))
+                    {
+                        let delta = a_opsz - a_base;
+                        if delta.is_finite() {
+                            g.x_advance = (g.x_advance + delta).max(0.0);
+                            local_dx += delta;
+                        }
+                    }
+                }
+                Some(local_dx)
+            })
+            .flatten();
+        if let Some(local_dx) = run_dx {
+            dx += local_dx;
+        } else if dx != 0.0 {
+            for g in &mut glyphs[i..j] {
+                g.x += dx;
+            }
+        }
+        i = j;
+    }
+    if dx.abs() > 1e-5 {
+        let align_shift = match align {
+            TextAlign::Center => -dx * 0.5,
+            TextAlign::Right => -dx,
+            TextAlign::Left | TextAlign::Justified => 0.0,
+        };
+        if align_shift != 0.0 {
+            for g in glyphs.iter_mut() {
+                g.x += align_shift;
+            }
+        }
+    }
+    dx
 }
 
 fn shape_with_state(

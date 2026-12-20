@@ -35,6 +35,7 @@ pub fn compute_baseline_digests(doc: &AkDesignDocument) -> BaselineDigests {
     let mut nodes = BTreeMap::new();
     for (node_id, node) in &doc.nodes {
         let mut canonical = node.clone();
+        canonicalize_node_token_refs(&mut canonical, &doc.collections);
         canonical.normalize();
         canonical.order_key = String::new();
         canonical.wire_guid = None;
@@ -86,6 +87,17 @@ pub fn compute_baseline_digests(doc: &AkDesignDocument) -> BaselineDigests {
     let mut styles = BTreeMap::new();
     for (style_name, style) in &doc.styles {
         let mut canonical_style = style.clone();
+        if canonical_style.kind == crate::ir::SharedStyleKind::Text {
+            canonical_style.paints.clear();
+        }
+        for paint in &mut canonical_style.paints {
+            canonicalize_paint_token_refs(paint, &doc.collections);
+        }
+        if let Some(ts) = &mut canonical_style.text_style
+            && let Some(tok) = &mut ts.color_token
+        {
+            canonicalize_token_ref_str(tok, &doc.collections);
+        }
         canonical_style.normalize();
         styles.insert(style_name.clone(), sha256_canonical_json(&canonical_style));
     }
@@ -95,6 +107,79 @@ pub fn compute_baseline_digests(doc: &AkDesignDocument) -> BaselineDigests {
         collections,
         variables,
         styles,
+    }
+}
+
+fn canonicalize_token_ref_str(
+    tok: &mut String,
+    doc_collections: &BTreeMap<String, VariableCollection>,
+) {
+    let raw = tok.strip_prefix('$').unwrap_or(tok.as_str());
+    if let Some((col, var)) = split_doc_collection_var(doc_collections, raw) {
+        *tok = format!("{col}.{var}");
+    } else if raw.len() != tok.len() {
+        *tok = raw.to_owned();
+    }
+}
+
+fn canonicalize_paint_token_refs(
+    paint: &mut crate::ir::Paint,
+    doc_collections: &BTreeMap<String, VariableCollection>,
+) {
+    match &mut paint.kind {
+        PaintKind::Solid {
+            token_ref: Some(tok),
+            ..
+        } => canonicalize_token_ref_str(tok, doc_collections),
+        PaintKind::GradientLinear { stops, .. }
+        | PaintKind::GradientRadial { stops, .. }
+        | PaintKind::GradientAngular { stops, .. }
+        | PaintKind::GradientDiamond { stops, .. } => {
+            for stop in stops {
+                if let Some(tok) = &mut stop.token_ref {
+                    canonicalize_token_ref_str(tok, doc_collections);
+                }
+            }
+        }
+        PaintKind::Solid {
+            token_ref: None, ..
+        }
+        | PaintKind::Image { .. }
+        | PaintKind::Video { .. }
+        | PaintKind::Pattern { .. }
+        | PaintKind::Custom { .. } => {}
+    }
+}
+
+fn canonicalize_node_token_refs(
+    node: &mut NodeRecord,
+    doc_collections: &BTreeMap<String, VariableCollection>,
+) {
+    for paint in &mut node.fills {
+        canonicalize_paint_token_refs(paint, doc_collections);
+    }
+    for stroke in &mut node.strokes {
+        canonicalize_paint_token_refs(&mut stroke.paint, doc_collections);
+    }
+    if let Some(text) = &mut node.text {
+        if let Some(tok) = &mut text.default_style.color_token {
+            canonicalize_token_ref_str(tok, doc_collections);
+        }
+        for run in &mut text.runs {
+            if let Some(tok) = &mut run.style.color_token {
+                canonicalize_token_ref_str(tok, doc_collections);
+            }
+        }
+    }
+    for tok in node.variable_bindings.fields.values_mut() {
+        canonicalize_token_ref_str(tok, doc_collections);
+    }
+    for ov in &mut node.instance_overrides {
+        if let crate::ir::OverrideValue::Fills(paints) = &mut ov.value {
+            for paint in paints {
+                canonicalize_paint_token_refs(paint, doc_collections);
+            }
+        }
     }
 }
 

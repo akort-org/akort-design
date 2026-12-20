@@ -1456,6 +1456,7 @@ fn prepared_render_data_emits_derived_text_for_invalidated_nodes() {
                     ],
                 }],
                 truncated: false,
+                budget_guard: akort_design::limits::ReservationHandle::default(),
             }),
         },
     );

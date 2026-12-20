@@ -11,6 +11,7 @@ use crate::ir::project::SourceSpan;
 use crate::ir::text::TextStyle;
 use crate::ir::variable::VariableValue;
 use crate::ir::{NodeId, OccurrenceId, normalize_f32, normalize_f64};
+use crate::limits::{MemoryReservation, ReservationHandle};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct AssetSnapshot {
@@ -25,6 +26,8 @@ pub struct AssetSnapshot {
 pub struct AssetStore {
     pub blobs: BTreeMap<String, Vec<u8>>,
     pub meta: BTreeMap<String, AssetSnapshot>,
+    #[serde(skip)]
+    pub budget_guard: ReservationHandle,
 }
 
 impl AssetStore {
@@ -36,6 +39,21 @@ impl AssetStore {
         let key = sha256.into();
         self.blobs.insert(key.clone(), bytes);
         self.meta.insert(key, meta);
+    }
+
+    pub fn attach_reservation(&mut self, res: MemoryReservation) {
+        self.budget_guard.push(res);
+    }
+
+    pub fn insert_with_reservation(
+        &mut self,
+        sha256: impl Into<String>,
+        bytes: Vec<u8>,
+        meta: AssetSnapshot,
+        res: MemoryReservation,
+    ) {
+        self.insert(sha256, bytes, meta);
+        self.budget_guard.push(res);
     }
 
     pub fn get(&self, sha256: &str) -> Option<&[u8]> {
@@ -134,6 +152,8 @@ pub struct ShapedText {
     pub metrics: TextMetrics,
     pub runs: Vec<ShapedGlyphRun>,
     pub truncated: bool,
+    #[serde(skip)]
+    pub budget_guard: ReservationHandle,
 }
 
 impl ShapedText {
@@ -152,6 +172,8 @@ pub struct PreparedRenderData {
     #[serde(default)]
     pub font_faces: BTreeMap<String, FontFaceData>,
     pub invalidated_nodes: BTreeSet<NodeId>,
+    #[serde(skip)]
+    pub budget_guard: ReservationHandle,
 }
 
 impl PreparedRenderData {

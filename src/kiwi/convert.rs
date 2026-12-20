@@ -483,7 +483,7 @@ fn align_self_from_wire(s: Option<&str>) -> Option<Align> {
 fn align_to_stack_align_wire(a: Align) -> &'static str {
     // Figma encodes container cross-axis stretch as MIN plus stackChildAlignSelf = STRETCH on children.
     match a {
-        Align::Start | Align::Stretch => "MIN",
+        Align::Start | Align::Stretch | Align::SpaceBetween => "MIN",
         Align::Center => "CENTER",
         Align::End => "MAX",
         Align::Baseline => "BASELINE",
@@ -492,7 +492,7 @@ fn align_to_stack_align_wire(a: Align) -> &'static str {
 
 fn align_to_child_align_self_wire(a: Align) -> &'static str {
     match a {
-        Align::Start => "MIN",
+        Align::Start | Align::SpaceBetween => "MIN",
         Align::Center => "CENTER",
         Align::End => "MAX",
         Align::Stretch => "STRETCH",

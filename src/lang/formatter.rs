@@ -2091,6 +2091,7 @@ fn fmt_align(a: Align) -> &'static str {
         Align::End => "end",
         Align::Stretch => "stretch",
         Align::Baseline => "baseline",
+        Align::SpaceBetween => "between",
     }
 }
 

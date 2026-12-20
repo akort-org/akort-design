@@ -27,6 +27,7 @@ pub enum Align {
     End,
     Stretch,
     Baseline,
+    SpaceBetween,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -123,8 +124,12 @@ pub struct AutoLayout {
 impl AutoLayout {
     pub fn normalize(&mut self) {
         self.gap = normalize_f32(self.gap);
-        if let Some(spacing) = &mut self.counter_axis_spacing {
-            *spacing = normalize_f32(*spacing);
+        if let Some(spacing) = self.counter_axis_spacing {
+            if spacing.is_nan() {
+                self.counter_axis_spacing = None;
+            } else {
+                self.counter_axis_spacing = Some(normalize_f32(spacing));
+            }
         }
         self.padding.normalize();
         for track in &mut self.grid_columns {

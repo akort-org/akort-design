@@ -23,6 +23,17 @@ jobs:
           toolchain: "1.100.1"
           components: rustfmt, clippy
 
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install pinned @open-pencil/cli@0.18.0
+        run: |
+          mkdir -p "$RUNNER_TEMP/openpencil-cli"
+          npm --prefix "$RUNNER_TEMP/openpencil-cli" install --no-save @open-pencil/cli@0.18.0
+          echo "$RUNNER_TEMP/openpencil-cli/node_modules/.bin" >> "$GITHUB_PATH"
+
       - name: Check formatting
         run: cargo fmt --all -- --check
 
@@ -31,6 +42,9 @@ jobs:
 
       - name: Run tests
         run: cargo test --locked
+
+      - name: Verify oracle fixtures
+        run: OPENPENCIL_FONT_DIRS="$PWD/assets/fonts" node scripts/gen-oracle-fixtures.mjs --verify
 
       - name: Verify zero native C/*-sys build scripts in dependency graph
         run: |

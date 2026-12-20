@@ -208,6 +208,7 @@ impl TextShaper for MockTextShaper {
                 glyphs,
             }],
             truncated: false,
+            budget_guard: akort_design::limits::ReservationHandle::default(),
         })
     }
 
@@ -259,6 +260,7 @@ fn make_solid_png(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
         width: w,
         height: h,
         pixels,
+        budget_guard: akort_design::limits::ReservationHandle::default(),
     };
     encode_rgba_png_deterministic(&img).expect("encode test png")
 }
@@ -774,6 +776,7 @@ fn pixel_diff_exact_zero_tolerance_catches_1lsb_alpha() {
         width: w,
         height: h,
         pixels: base.clone(),
+        budget_guard: akort_design::limits::ReservationHandle::default(),
     };
     let mut b_pixels = base;
     let target_idx = ((3 * w + 4) * 4) as usize;
@@ -782,6 +785,7 @@ fn pixel_diff_exact_zero_tolerance_catches_1lsb_alpha() {
         width: w,
         height: h,
         pixels: b_pixels,
+        budget_guard: akort_design::limits::ReservationHandle::default(),
     };
 
     let cmp = DefaultPixelComparator;
@@ -853,11 +857,13 @@ fn pixel_diff_perceptual_yiq_aa_and_ssim() {
         width: w,
         height: h,
         pixels: a_px,
+        budget_guard: akort_design::limits::ReservationHandle::default(),
     };
     let b = RgbaImage {
         width: w,
         height: h,
         pixels: b_px,
+        budget_guard: akort_design::limits::ReservationHandle::default(),
     };
 
     let cmp = DefaultPixelComparator;
@@ -892,11 +898,13 @@ fn pixel_diff_perceptual_yiq_aa_and_ssim() {
         width: 5,
         height: 5,
         pixels: [0_u8, 0, 0, 255].repeat(25),
+        budget_guard: akort_design::limits::ReservationHandle::default(),
     };
     let white_5x5 = RgbaImage {
         width: 5,
         height: 5,
         pixels: [255_u8, 255, 255, 255].repeat(25),
+        budget_guard: akort_design::limits::ReservationHandle::default(),
     };
     let inv_report = cmp
         .diff_rgba(
@@ -1079,6 +1087,7 @@ fn budget_rejects_pixel_diff_buffer_overflow() {
         width: 32,
         height: 32,
         pixels: vec![100_u8; 32 * 32 * 4],
+        budget_guard: akort_design::limits::ReservationHandle::default(),
     };
     let tight_budget = RequestMemoryBudget::new(64);
     let err = diff_rgba_with_budget(
@@ -1116,11 +1125,13 @@ fn budget_24mib_resident_plus_48mib_diff_fails_closed() {
         width: w,
         height: h,
         pixels: vec![10_u8; byte_len],
+        budget_guard: akort_design::limits::ReservationHandle::default(),
     };
     let b = RgbaImage {
         width: w,
         height: h,
         pixels: vec![20_u8; byte_len],
+        budget_guard: akort_design::limits::ReservationHandle::default(),
     };
 
     let err = diff_rgba_with_budget(
@@ -1761,6 +1772,7 @@ fn render_svg_to_rgba(svg: &str) -> RgbaImage {
         width: pixmap.width(),
         height: pixmap.height(),
         pixels: pixmap.take_demultiplied(),
+        budget_guard: akort_design::limits::ReservationHandle::default(),
     }
 }
 

@@ -691,6 +691,7 @@ fn shape_with_state(
             },
             runs: Vec::new(),
             truncated: !text.content.is_empty(),
+            budget_guard: crate::limits::ReservationHandle::default(),
         });
     }
 
@@ -1082,6 +1083,7 @@ fn shape_with_state(
         },
         runs,
         truncated,
+        budget_guard: crate::limits::ReservationHandle::default(),
     };
     shaped.normalize();
     Ok(shaped)

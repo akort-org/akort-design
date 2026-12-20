@@ -3187,10 +3187,11 @@ impl<'a> Parser<'a> {
             "end" => Ok(Align::End),
             "stretch" => Ok(Align::Stretch),
             "baseline" => Ok(Align::Baseline),
+            "between" | "space-between" => Ok(Align::SpaceBetween),
             _ => Err(self.error_at(
                 &tok,
                 format!("unknown alignment `{s}`"),
-                Some("expected start, center, end, stretch, or baseline"),
+                Some("expected start, center, end, stretch, baseline, or between"),
             )),
         }
     }

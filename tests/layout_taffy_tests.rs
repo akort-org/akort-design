@@ -92,6 +92,7 @@ impl TextShaper for MockTextShaper {
             metrics,
             runs: Vec::new(),
             truncated: false,
+            budget_guard: akort_design::limits::ReservationHandle::default(),
         })
     }
 

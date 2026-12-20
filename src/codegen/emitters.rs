@@ -856,7 +856,7 @@ fn emit_gpui_node(out: &mut String, rnode: &RenderNode, ctx: &mut EmitCtx<'_>, d
             }
         }
         match al.align_items {
-            Align::Start => {}
+            Align::Start | Align::SpaceBetween => {}
             Align::Center => {
                 let _ = writeln!(out, "{prop}.items_center()");
             }
@@ -1082,7 +1082,7 @@ fn emit_react_node(
             Justify::SpaceEvenly => classes.push("justify-evenly".to_owned()),
         }
         match al.align_items {
-            Align::Start => {}
+            Align::Start | Align::SpaceBetween => {}
             Align::Center => classes.push("items-center".to_owned()),
             Align::End => classes.push("items-end".to_owned()),
             Align::Stretch => classes.push("items-stretch".to_owned()),

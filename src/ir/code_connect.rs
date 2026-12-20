@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::ir::{OccurrenceId, normalize_f32, normalize_f64, normalize_json_value};
+use crate::limits::ReservationHandle;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum CodeConnectLabel {
@@ -128,6 +129,8 @@ pub struct PixelDiffReport {
     pub diff_pct: f64,
     pub ssim: f64,
     pub diff_png: Option<Vec<u8>>,
+    #[serde(skip)]
+    pub budget_guard: ReservationHandle,
 }
 
 impl PixelDiffReport {
@@ -142,6 +145,8 @@ pub struct RgbaImage {
     pub width: u32,
     pub height: u32,
     pub pixels: Vec<u8>,
+    #[serde(skip)]
+    pub budget_guard: ReservationHandle,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]

@@ -567,6 +567,7 @@ fn finalize_raster_output(
         width,
         height,
         pixels,
+        budget_guard: crate::limits::ReservationHandle::default(),
     };
     let (png_bytes, png_res) = encode_rgba_png_deterministic_budgeted(&image, budget)?;
     let png_sha256 = hex::encode(Sha256::digest(&png_bytes));

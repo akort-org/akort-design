@@ -256,3 +256,141 @@ impl Drop for MemoryReservation {
         }
     }
 }
+
+/// Lock-free RAII handle bundling zero or more [`MemoryReservation`] guards onto IR/output structs.
+#[derive(Debug, Clone, Default)]
+pub struct ReservationHandle(Vec<Arc<MemoryReservation>>);
+
+impl ReservationHandle {
+    pub fn empty() -> Self {
+        Self(Vec::new())
+    }
+
+    pub fn from_reservation(res: MemoryReservation) -> Self {
+        if res.bytes() == 0 {
+            Self::empty()
+        } else {
+            Self(vec![Arc::new(res)])
+        }
+    }
+
+    pub fn push(&mut self, res: MemoryReservation) {
+        if res.bytes() > 0 {
+            self.0.push(Arc::new(res));
+        }
+    }
+
+    pub fn extend(&mut self, other: Self) {
+        self.0.extend(other.0);
+    }
+
+    pub fn reserved_bytes(&self) -> usize {
+        self.0
+            .iter()
+            .map(|res| res.bytes())
+            .fold(0usize, usize::saturating_add)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
+impl From<MemoryReservation> for ReservationHandle {
+    fn from(res: MemoryReservation) -> Self {
+        Self::from_reservation(res)
+    }
+}
+
+impl PartialEq for ReservationHandle {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for ReservationHandle {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageDecodeFormat {
+    Png,
+    Jpeg { progressive: bool },
+    WebP { has_alpha: bool },
+    Unknown,
+}
+
+const PNG_ZLIB_WINDOW_BYTES: usize = 64 * 1024;
+const JPEG_PROGRESSIVE_TABLE_SCRATCH_BYTES: usize = 64 * 1024;
+const JPEG_BASELINE_TABLE_SCRATCH_BYTES: usize = 32 * 1024;
+const WEBP_DECODER_TABLE_SCRATCH_BYTES: usize = 64 * 1024;
+
+/// Conservative internal decoder scratch estimate ONLY (excludes `encoded_len` and final `w*h*4` RGBA output).
+pub fn estimate_image_decode_scratch_bytes(
+    format: ImageDecodeFormat,
+    width: u32,
+    height: u32,
+    _encoded_len: usize,
+) -> Option<usize> {
+    if width == 0 || height == 0 {
+        return Some(0);
+    }
+    let w = usize::try_from(width).ok()?;
+    let h = usize::try_from(height).ok()?;
+    let pixels = w.checked_mul(h)?;
+    match format {
+        ImageDecodeFormat::Png => {
+            let frame_staging = pixels.checked_mul(4)?;
+            let filter_scanlines = w.checked_mul(4)?.checked_add(1)?.checked_mul(2)?;
+            frame_staging
+                .checked_add(PNG_ZLIB_WINDOW_BYTES)?
+                .checked_add(filter_scanlines)
+        }
+        ImageDecodeFormat::Jpeg { progressive: true } => {
+            let dct_planes = pixels.checked_mul(8)?;
+            let scan_scratch = w
+                .checked_mul(16)?
+                .checked_mul(4)?
+                .checked_add(JPEG_PROGRESSIVE_TABLE_SCRATCH_BYTES)?;
+            dct_planes.checked_add(scan_scratch)
+        }
+        ImageDecodeFormat::Jpeg { progressive: false } => {
+            let rgb_buffer = pixels.checked_mul(3)?;
+            let row_scratch = w
+                .checked_mul(16)?
+                .checked_mul(3)?
+                .checked_add(JPEG_BASELINE_TABLE_SCRATCH_BYTES)?;
+            rgb_buffer.checked_add(row_scratch)
+        }
+        ImageDecodeFormat::WebP { has_alpha: true } => pixels
+            .checked_mul(6)?
+            .checked_add(WEBP_DECODER_TABLE_SCRATCH_BYTES),
+        ImageDecodeFormat::WebP { has_alpha: false } => pixels
+            .checked_mul(4)?
+            .checked_add(WEBP_DECODER_TABLE_SCRATCH_BYTES),
+        ImageDecodeFormat::Unknown => {
+            let worst_planes = pixels.checked_mul(8)?;
+            let worst_row = w
+                .checked_mul(16)?
+                .checked_mul(4)?
+                .checked_add(JPEG_PROGRESSIVE_TABLE_SCRATCH_BYTES)?;
+            worst_planes.checked_add(worst_row)
+        }
+    }
+}
+
+/// Conservative total image decode memory estimate (`encoded_len` + internal decoder scratch + final `w*h*4` RGBA output).
+pub fn estimate_image_decode_total_bytes(
+    format: ImageDecodeFormat,
+    width: u32,
+    height: u32,
+    encoded_len: usize,
+) -> Option<usize> {
+    let w = usize::try_from(width).ok()?;
+    let h = usize::try_from(height).ok()?;
+    let rgba_output = w.checked_mul(h)?.checked_mul(4)?;
+    let scratch = estimate_image_decode_scratch_bytes(format, width, height, encoded_len)?;
+    encoded_len.checked_add(scratch)?.checked_add(rgba_output)
+}

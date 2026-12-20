@@ -6,13 +6,14 @@ use akort_design::error::{DesignError, DesignResult, ErrorCode};
 use akort_design::fixtures;
 use akort_design::fs::FileDigest;
 use akort_design::ir::{
-    AkDesignDocument, AssetStore, CodeConnectEntry, CompiledFigArtifact, CompiledGeometry,
-    DerivedTextSnapshot, DiffOptions, EditPlan, FieldPresenceMask, FilePrecondition, FontFaceData,
-    LayoutBox, McpContentBlock, McpToolResult, NodeId, NodeKind, NodeRecord, OccurrenceId,
-    ParityReport, ParityTarget, ParseMode, ParsedModule, PixelDiffReport, PlannedFileDelete,
-    PlannedFileWrite, PluginDataRecord, PositionedGlyph, PreparedRenderData, PreservedFigData,
-    ResolvedView, RgbaImage, SavedLayoutGeometry, ShapedGlyphRun, ShapedText, SourceId, TextData,
-    TextMetrics, ThemeOverlay, Transform2D, VariableCollection, ViewportSpec, WireGuid,
+    AkDesignDocument, Align, AssetSnapshot, AssetStore, AutoLayout, CodeConnectEntry,
+    CompiledFigArtifact, CompiledGeometry, DerivedTextSnapshot, DiffOptions, EditPlan,
+    FieldPresenceMask, FilePrecondition, FontFaceData, LayoutBox, LayoutMode, McpContentBlock,
+    McpToolResult, NodeId, NodeKind, NodeRecord, OccurrenceId, ParityReport, ParityTarget,
+    ParseMode, ParsedModule, PixelDiffReport, PlannedFileDelete, PlannedFileWrite,
+    PluginDataRecord, PositionedGlyph, PreparedRenderData, PreservedFigData, ResolvedView,
+    RgbaImage, SavedLayoutGeometry, ShapedGlyphRun, ShapedText, SourceId, TextData, TextMetrics,
+    ThemeOverlay, Transform2D, VariableCollection, ViewportSpec, WireGuid,
 };
 use akort_design::limits::{self, DesignLimits};
 use akort_design::traits::{
@@ -964,6 +965,7 @@ fn shaped_glyph_run_and_artboard_contracts() {
                     ],
                 }],
                 truncated: false,
+                budget_guard: limits::ReservationHandle::default(),
             }),
         },
     );
@@ -1041,5 +1043,190 @@ fn jailed_fs_list_dir_enforces_max_project_files() {
             }
         ),
         "expected LimitExceeded(MAX_PROJECT_FILES), got {err:?}"
+    );
+}
+
+#[test]
+fn reservation_handle_drop_clear_clone_and_ir_equality() {
+    let budget = limits::RequestMemoryBudget::new(16 * 1024);
+    let r1 = budget.try_reserve(1024).expect("reserve 1024");
+    let r2 = budget.try_reserve(2048).expect("reserve 2048");
+    let r3 = budget.try_reserve(512).expect("reserve 512");
+    assert_eq!(budget.current_bytes(), 3584);
+
+    let mut h1 = limits::ReservationHandle::from_reservation(r1);
+    h1.push(r2);
+    let h2 = limits::ReservationHandle::from_reservation(r3);
+    h1.extend(h2);
+    assert!(!h1.is_empty());
+    assert_eq!(h1.reserved_bytes(), 3584);
+
+    let h1_clone = h1.clone();
+    assert_eq!(h1, limits::ReservationHandle::empty());
+
+    h1.clear();
+    assert!(h1.is_empty());
+    assert_eq!(h1.reserved_bytes(), 0);
+    assert_eq!(budget.current_bytes(), 3584);
+
+    drop(h1_clone);
+    assert_eq!(budget.current_bytes(), 0);
+
+    let r4 = budget.try_reserve(4096).expect("reserve 4096");
+    let img_with_guard = RgbaImage {
+        width: 2,
+        height: 2,
+        pixels: vec![0; 16],
+        budget_guard: limits::ReservationHandle::from_reservation(r4),
+    };
+    let img_plain = RgbaImage {
+        width: 2,
+        height: 2,
+        pixels: vec![0; 16],
+        budget_guard: limits::ReservationHandle::empty(),
+    };
+    assert_eq!(img_with_guard, img_plain);
+    let img_json = serde_json::to_string(&img_with_guard).expect("serialize RgbaImage");
+    assert!(!img_json.contains("budget_guard"));
+    let img_rt: RgbaImage = serde_json::from_str(&img_json).expect("deserialize RgbaImage");
+    assert!(img_rt.budget_guard.is_empty());
+    assert_eq!(budget.current_bytes(), 4096);
+    drop(img_with_guard);
+    assert_eq!(budget.current_bytes(), 0);
+
+    let mut store = AssetStore::new();
+    let r5 = budget.try_reserve(300).expect("reserve 300");
+    let r6 = budget.try_reserve(700).expect("reserve 700");
+    store.attach_reservation(r5);
+    store.insert_with_reservation(
+        "deadbeef",
+        vec![1, 2, 3],
+        AssetSnapshot {
+            sha256: "deadbeef".into(),
+            ext: "png".into(),
+            width: Some(1),
+            height: Some(1),
+            byte_len: 3,
+        },
+        r6,
+    );
+    assert_eq!(store.budget_guard.reserved_bytes(), 1000);
+    assert_eq!(budget.current_bytes(), 1000);
+    drop(store);
+    assert_eq!(budget.current_bytes(), 0);
+}
+
+#[test]
+fn estimate_image_decode_scratch_and_total_bytes_contracts() {
+    use limits::{
+        ImageDecodeFormat, estimate_image_decode_scratch_bytes, estimate_image_decode_total_bytes,
+    };
+
+    let (w, h, encoded_len) = (1000, 1000, 128 * 1024);
+    let rgba_bytes = (w as usize) * (h as usize) * 4;
+
+    let prog_jpeg = estimate_image_decode_scratch_bytes(
+        ImageDecodeFormat::Jpeg { progressive: true },
+        w,
+        h,
+        encoded_len,
+    )
+    .expect("progressive jpeg scratch");
+    let base_jpeg = estimate_image_decode_scratch_bytes(
+        ImageDecodeFormat::Jpeg { progressive: false },
+        w,
+        h,
+        encoded_len,
+    )
+    .expect("baseline jpeg scratch");
+    assert!(prog_jpeg >= (w as usize) * (h as usize) * 8);
+    assert!(base_jpeg >= (w as usize) * (h as usize) * 3);
+    assert!(prog_jpeg > base_jpeg);
+
+    let webp_alpha = estimate_image_decode_scratch_bytes(
+        ImageDecodeFormat::WebP { has_alpha: true },
+        w,
+        h,
+        encoded_len,
+    )
+    .expect("webp alpha scratch");
+    let webp_opaque = estimate_image_decode_scratch_bytes(
+        ImageDecodeFormat::WebP { has_alpha: false },
+        w,
+        h,
+        encoded_len,
+    )
+    .expect("webp opaque scratch");
+    assert!(webp_alpha >= (w as usize) * (h as usize) * 6);
+    assert!(webp_opaque >= (w as usize) * (h as usize) * 4);
+    assert!(webp_alpha > webp_opaque);
+
+    let png_scratch =
+        estimate_image_decode_scratch_bytes(ImageDecodeFormat::Png, w, h, encoded_len)
+            .expect("png scratch");
+    assert!(png_scratch >= rgba_bytes + 64 * 1024);
+
+    let unknown_scratch =
+        estimate_image_decode_scratch_bytes(ImageDecodeFormat::Unknown, w, h, encoded_len)
+            .expect("unknown scratch");
+    assert!(unknown_scratch >= prog_jpeg);
+    assert!(unknown_scratch >= webp_alpha);
+    assert!(unknown_scratch >= png_scratch);
+
+    let prog_total = estimate_image_decode_total_bytes(
+        ImageDecodeFormat::Jpeg { progressive: true },
+        w,
+        h,
+        encoded_len,
+    )
+    .expect("progressive jpeg total");
+    assert_eq!(prog_total, encoded_len + prog_jpeg + rgba_bytes);
+
+    assert_eq!(
+        estimate_image_decode_scratch_bytes(ImageDecodeFormat::Png, 0, 100, encoded_len),
+        Some(0)
+    );
+    assert_eq!(
+        estimate_image_decode_scratch_bytes(
+            ImageDecodeFormat::Jpeg { progressive: true },
+            u32::MAX,
+            u32::MAX,
+            0,
+        ),
+        None
+    );
+    assert_eq!(
+        estimate_image_decode_total_bytes(ImageDecodeFormat::Png, 16, 16, usize::MAX),
+        None
+    );
+}
+
+#[test]
+fn auto_layout_normalize_nan_counter_axis_spacing_and_align_space_between() {
+    let mut al = AutoLayout {
+        mode: LayoutMode::Horizontal,
+        wrap: true,
+        align_content: Some(Align::SpaceBetween),
+        gap: -0.0,
+        counter_axis_spacing: Some(f32::NAN),
+        ..Default::default()
+    };
+    al.normalize();
+    assert_eq!(al.gap.to_bits(), 0.0_f32.to_bits());
+    assert_eq!(al.counter_axis_spacing, None);
+    assert_eq!(al.align_content, Some(Align::SpaceBetween));
+
+    let json = serde_json::to_string(&al).expect("serialize AutoLayout");
+    let rt: AutoLayout = serde_json::from_str(&json).expect("deserialize AutoLayout");
+    assert_eq!(rt, al);
+
+    let mut neg_zero = AutoLayout {
+        counter_axis_spacing: Some(-0.0),
+        ..Default::default()
+    };
+    neg_zero.normalize();
+    assert_eq!(
+        neg_zero.counter_axis_spacing.map(f32::to_bits),
+        Some(0.0_f32.to_bits())
     );
 }

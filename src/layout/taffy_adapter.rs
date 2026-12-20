@@ -1737,7 +1737,7 @@ fn apply_container_auto_layout(style: &mut Style, node: &NodeRecord, al: &AutoLa
 
 fn map_align_items(align: Align) -> AlignItems {
     match align {
-        Align::Start => AlignItems::START,
+        Align::Start | Align::SpaceBetween => AlignItems::START,
         Align::Center => AlignItems::CENTER,
         Align::End => AlignItems::END,
         Align::Stretch => AlignItems::STRETCH,
@@ -1751,6 +1751,7 @@ fn map_align_content(align: Align) -> AlignContent {
         Align::Center => AlignContent::CENTER,
         Align::End => AlignContent::END,
         Align::Stretch => AlignContent::STRETCH,
+        Align::SpaceBetween => AlignContent::SPACE_BETWEEN,
     }
 }
 

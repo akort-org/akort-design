@@ -169,6 +169,7 @@ pub fn diff_rgba_with_bounds(
             width: w,
             height: h,
             pixels: diff_pixels,
+            budget_guard: crate::limits::ReservationHandle::default(),
         };
         let (bytes, res) = encode_rgba_png_deterministic_budgeted(&diff_img, budget)?;
         (Some(bytes), Some(res))
@@ -190,6 +191,7 @@ pub fn diff_rgba_with_bounds(
         diff_pct,
         ssim,
         diff_png,
+        budget_guard: crate::limits::ReservationHandle::default(),
     };
     report.normalize();
     Ok((report, bounds))

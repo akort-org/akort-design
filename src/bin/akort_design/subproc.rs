@@ -357,6 +357,10 @@ pub fn run_bounded_command(
                 Some(status) => {
                     guard.reaped = true;
                     guard.kill_pgroup_now();
+                    if Instant::now() >= opts.deadline {
+                        guard.kill_now();
+                        return Err(timeout_err());
+                    }
                     break status;
                 }
                 None => {
@@ -380,11 +384,17 @@ pub fn run_bounded_command(
             }
         };
         let recv_bounded = |rx: mpsc::Receiver<Vec<u8>>| -> Option<Vec<u8>> {
-            let rem = opts.deadline.saturating_duration_since(Instant::now());
+            let now = Instant::now();
+            if now >= opts.deadline {
+                return None;
+            }
+            let rem = opts.deadline.saturating_duration_since(now);
             match rx.recv_timeout(rem) {
-                Ok(v) => Some(v),
-                Err(mpsc::RecvTimeoutError::Timeout) => None,
-                Err(mpsc::RecvTimeoutError::Disconnected) => Some(Vec::new()),
+                Ok(v) if Instant::now() < opts.deadline => Some(v),
+                Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    (Instant::now() < opts.deadline).then(Vec::new)
+                }
             }
         };
         let Some(stdout_bytes) = recv_bounded(out_rx) else {
@@ -401,6 +411,10 @@ pub fn run_bounded_command(
                 actual: total_log_bytes.load(Ordering::Acquire) as u64,
                 max: opts.max_log_bytes,
             });
+        }
+        if Instant::now() >= opts.deadline {
+            guard.kill_now();
+            return Err(timeout_err());
         }
         Ok((status, stdout_bytes, stderr_bytes))
     }

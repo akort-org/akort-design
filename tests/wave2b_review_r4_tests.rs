@@ -398,60 +398,129 @@ fn f224_fd_pinned_engine_survives_rename_and_rejects_non_dir() {
     assert!(wp.join("clean_sub").is_dir());
 }
 
+fn build_shared_blob_geom_fig(count: usize, blob_idx: u32, shared_blob: &[u8]) -> Vec<u8> {
+    let schema = decode_binary_schema(KIWI_SCHEMA_BIN).expect("schema");
+    let (u, f, en) = (K::Uint, K::Float, K::enum_named);
+    let st = |x: &str| K::String(x.into());
+    let g = |a, b| kv([("sessionID", u(a)), ("localID", u(b))]);
+    let pi = |a, b| kv([("guid", g(a, b)), ("position", st("!"))]);
+    let pt = |r, gr, b| {
+        let c = kv([("r", f(r)), ("g", f(gr)), ("b", f(b)), ("a", f(1.0))]);
+        kv([("type", en("SOLID")), ("color", c), ("opacity", f(1.0))])
+    };
+    let nc = |a, b, ty, nm| {
+        vec![
+            ("guid", g(a, b)),
+            ("phase", en("CREATED")),
+            ("type", en(ty)),
+            ("name", st(nm)),
+        ]
+    };
+    let blobs = vec![kv([("bytes", K::Bytes(shared_blob.to_vec()))])];
+    let mut vf = nc(1, 2, "VECTOR", "Vec");
+    vf.extend([
+        ("parentIndex", pi(1, 1)),
+        ("size", kv([("x", f(120.0)), ("y", f(100.0))])),
+        ("strokeWeight", f(2.0)),
+    ]);
+    for (pk, gk, (r, gr, bl), flip) in [
+        ("fillPaints", "fillGeometry", (0.9, 0.1, 0.1), false),
+        ("strokePaints", "strokeGeometry", (0.1, 0.3, 0.9), true),
+    ] {
+        vf.push((pk, K::Array(vec![pt(r, gr, bl)])));
+        let ge: Vec<K> = (0..count)
+            .map(|i| {
+                let rule = if (i % 2 == 0) ^ flip {
+                    "ODD"
+                } else {
+                    "NONZERO"
+                };
+                kv([("windingRule", en(rule)), ("commandsBlob", u(blob_idx))])
+            })
+            .collect();
+        vf.push((gk, K::Array(ge)));
+    }
+    let mut page = nc(1, 1, "CANVAS", "Page");
+    page.push(("parentIndex", pi(0, 0)));
+    let ncs = K::Array(vec![kv(nc(0, 0, "DOCUMENT", "Doc")), kv(page), kv(vf)]);
+    let msg = kv([
+        ("type", en("NODE_CHANGES")),
+        ("sessionID", u(0)),
+        ("ackID", u(0)),
+        ("nodeChanges", ncs),
+        ("blobs", K::Array(blobs)),
+    ]);
+    let data = encode_message(&schema, "Message", &msg).expect("encode");
+    encode_fig_container(
+        FigContainerKind::Design,
+        FIG_KIWI_DEFAULT_VERSION,
+        KIWI_SCHEMA_BIN,
+        &data,
+    )
+    .expect("fig")
+}
+
 #[test]
 fn f225_geometry_projection_backing_capacity_budget_and_retention() {
-    let tiny = blob_cmds(&[(1, 0.0, 0.0), (2, 1.0, 0.0), (2, 1.0, 1.0)]);
-    let fills: Vec<(&str, Vec<u8>)> = (0..512)
-        .map(|i| (if i % 2 == 0 { "ODD" } else { "NONZERO" }, tiny.clone()))
-        .collect();
-    let strokes: Vec<(&str, Vec<u8>)> = (0..512)
-        .map(|i| (if i % 2 == 0 { "NONZERO" } else { "ODD" }, tiny.clone()))
-        .collect();
-    let fig = build_multi_geom_fig(&fills, &strokes, 2.0);
+    // One shared ~1.8 KiB blob decoding to ~1.8 KiB path text across 512 fills + 512 strokes
+    // (~1.9 MiB of decoded path/rule backing) with zero preservation delta vs blob_idx=1.
+    let mut pts = vec![(1_u8, 0.0_f32, 0.0_f32)];
+    for k in 1..=200 {
+        pts.push((2, k as f32, (k % 3) as f32));
+    }
+    let shared = blob_cmds(&pts);
+    let live_fig = build_shared_blob_geom_fig(512, 0, &shared);
+    let unmapped_fig = build_shared_blob_geom_fig(512, 1, &shared);
+
+    let unmapped_budget = RequestMemoryBudget::new(32 * 1024 * 1024);
+    let (unmapped_doc, unmapped_assets) =
+        import_fig_with_budget(&unmapped_fig, &unmapped_budget).expect("unmapped");
+    drop(unmapped_assets);
+    let unmapped_vd = vec_node(&unmapped_doc)
+        .vector
+        .as_ref()
+        .expect("unmapped_vd");
+    assert_eq!(unmapped_vd.fill_geometry_blobs.len(), 512);
+    assert_eq!(unmapped_vd.stroke_geometry_blobs.len(), 512);
+    assert!(unmapped_vd.path_commands.is_empty());
+    assert!(unmapped_vd.baked_stroke_paths.is_empty());
+    let unmapped_retained = unmapped_budget.current_bytes();
+    let unmapped_peak = unmapped_budget.peak_bytes();
+    drop(unmapped_doc);
+    assert_eq!(unmapped_budget.current_bytes(), 0);
 
     let roomy = RequestMemoryBudget::new(32 * 1024 * 1024);
-    let (doc, assets) = import_fig_with_budget(&fig, &roomy).expect("roomy");
+    let (doc, assets) = import_fig_with_budget(&live_fig, &roomy).expect("roomy");
     drop(assets);
     let vd = vec_node(&doc).vector.as_ref().expect("vd");
     assert_eq!(vd.fill_geometry_blobs.len(), 512);
     assert_eq!(vd.stroke_geometry_blobs.len(), 512);
+    assert_eq!(vd.path_commands.len(), 512);
+    assert_eq!(vd.baked_stroke_paths.len(), 512);
     assert_eq!(vd.path_winding_rules.len(), 512);
     assert_eq!(vd.baked_stroke_windings.len(), 512);
 
-    let baseline_fig =
-        build_multi_geom_fig(&[("ODD", tiny.clone())], &[("NONZERO", tiny.clone())], 2.0);
-    let base_budget = RequestMemoryBudget::new(32 * 1024 * 1024);
-    let (base_doc, base_assets) =
-        import_fig_with_budget(&baseline_fig, &base_budget).expect("base");
-    drop(base_assets);
-    let base_retained = base_budget.current_bytes();
-    let base_vd = vec_node(&base_doc).vector.as_ref().expect("base_vd");
-    let backing_of = |v: &akort_design::ir::VectorData| {
-        (v.fill_geometry_blobs.capacity() + v.stroke_geometry_blobs.capacity()) * size_of::<u32>()
-            + (v.path_commands.capacity()
-                + v.baked_stroke_paths.capacity()
-                + v.path_winding_rules.capacity()
-                + v.baked_stroke_windings.capacity())
-                * size_of::<String>()
-            + v.path_commands
-                .iter()
-                .chain(&v.baked_stroke_paths)
-                .chain(&v.path_winding_rules)
-                .chain(&v.baked_stroke_windings)
-                .chain(v.winding_rule.iter())
-                .map(String::capacity)
-                .sum::<usize>()
-    };
-    let base_backing = backing_of(base_vd);
-    drop(base_doc);
-
-    let total_backing = backing_of(vd);
-    let delta_backing = total_backing.saturating_sub(base_backing);
-    let delta_retained = roomy.current_bytes().saturating_sub(base_retained);
+    let decoded_backing = (vd.path_commands.capacity()
+        + vd.baked_stroke_paths.capacity()
+        + vd.path_winding_rules.capacity()
+        + vd.baked_stroke_windings.capacity())
+        * size_of::<String>()
+        + vd.path_commands
+            .iter()
+            .chain(&vd.baked_stroke_paths)
+            .chain(&vd.path_winding_rules)
+            .chain(&vd.baked_stroke_windings)
+            .map(String::capacity)
+            .sum::<usize>();
+    let live_peak = roomy.peak_bytes();
+    let delta_retained = roomy.current_bytes().saturating_sub(unmapped_retained);
     assert!(
-        roomy.current_bytes() >= total_backing && delta_retained >= delta_backing,
-        "retained {} (delta {delta_retained}) < backing {total_backing} (delta {delta_backing})",
-        roomy.current_bytes()
+        delta_retained >= decoded_backing,
+        "isolated geometry retention delta {delta_retained} < decoded backing {decoded_backing}"
+    );
+    assert!(
+        live_peak > unmapped_peak,
+        "live peak {live_peak} must exceed unmapped peak {unmapped_peak}"
     );
     drop(doc);
     assert_eq!(roomy.current_bytes(), 0);
@@ -467,8 +536,15 @@ fn f225_geometry_projection_backing_capacity_budget_and_retention() {
     assert!(cross_panic.is_err(), "cross-budget absorb must panic");
     assert_eq!((b1.current_bytes(), b2.current_bytes()), (0, 0));
 
-    let tight = RequestMemoryBudget::new(total_backing / 2);
-    let err = import_fig_with_budget(&fig, &tight).unwrap_err();
+    // Unmapped import succeeds inside proj_cap while live_fig exceeds it specifically
+    // during geometry projection (after schema, Kiwi decode, and preservation all fit).
+    let proj_cap = unmapped_peak + (live_peak - unmapped_peak) / 2;
+    let check_unmapped = RequestMemoryBudget::new(proj_cap);
+    assert!(import_fig_with_budget(&unmapped_fig, &check_unmapped).is_ok());
+    assert_eq!(check_unmapped.current_bytes(), 0);
+
+    let tight = RequestMemoryBudget::new(proj_cap);
+    let err = import_fig_with_budget(&live_fig, &tight).unwrap_err();
     assert!(
         matches!(
             err,
@@ -663,7 +739,7 @@ fn f230_raw_style_paint_decoder_multi_text_styles() {
     let mut expected_doc = doc.clone();
     for (name, color, tok) in [
         ("S1", c1, "Brand:Core/Primary"),
-        ("S2", c2, "Brand:Core/Secondary"),
+        ("S2", c2, "Fallback:Col/Secondary"),
     ] {
         expected_doc.styles.get_mut(name).unwrap().paints = vec![Paint {
             visible: true,
@@ -677,6 +753,7 @@ fn f230_raw_style_paint_decoder_multi_text_styles() {
     }
     let pre = compute_legacy_baseline_digests(&expected_doc);
 
+    let col_guid = WireGuid::new(2, 1);
     let (vg1, vg2) = (WireGuid::new(2, 10), WireGuid::new(2, 11));
     let (sg1, sg2) = (WireGuid::new(1, 80), WireGuid::new(1, 81));
     let mut p = PreservedFigData {
@@ -686,12 +763,24 @@ fn f230_raw_style_paint_decoder_multi_text_styles() {
         baseline_style_digests: pre.styles.clone(),
         ..PreservedFigData::default()
     };
+    // F238: S1 resolves colon-bearing collection via raw_node_changes (no resource_guids entry);
+    // S2 resolves colon-bearing collection via the resource_guids collection-key fallback.
+    p.raw_node_changes.insert(
+        col_guid,
+        json!({ "type": "VARIABLE_SET", "name": "Brand:Core" }),
+    );
+    p.raw_node_changes.insert(
+        vg1,
+        json!({
+            "type": "VARIABLE",
+            "name": "Primary",
+            "variableSetID": { "guid": { "sessionID": col_guid.session_id, "localID": col_guid.local_id } }
+        }),
+    );
     p.resource_guids
-        .insert("collection:Brand:Core".into(), WireGuid::new(2, 1));
+        .insert("collection:Fallback:Col".into(), WireGuid::new(2, 2));
     p.resource_guids
-        .insert("variable:Brand:Core:Primary".into(), vg1);
-    p.resource_guids
-        .insert("variable:Brand:Core:Secondary".into(), vg2);
+        .insert("variable:Fallback:Col:Secondary".into(), vg2);
     p.resource_guids.insert("style:S1".into(), sg1);
     p.resource_guids.insert("style:S2".into(), sg2);
     for (sg, vg, c) in [(sg1, vg1, c1), (sg2, vg2, c2)] {

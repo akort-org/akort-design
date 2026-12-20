@@ -1902,6 +1902,7 @@ impl<'a> RenderSession<'a> {
                 } else {
                     None
                 };
+                let mut _legacy_baked_paths_res: Option<MemoryReservation> = None;
                 if baked_stroke_paths.is_none()
                     && node.kind == NodeKind::Vector
                     && let Some(vec_data) = node.vector.as_ref()
@@ -1918,16 +1919,40 @@ impl<'a> RenderSession<'a> {
                             &self.budget,
                         )?
                 {
-                    let paths: Vec<(Path, FillRule)> = vec_data
+                    let est_paths_bytes = vec_data
                         .stroke_path_commands
                         .iter()
-                        .zip(matched.iter())
-                        .filter_map(|(cmd, (rule, _))| {
-                            build_vector_path(std::slice::from_ref(cmd))
-                                .map(|p| (p, fill_rule_from_str(rule)))
+                        .try_fold(0_usize, |acc, cmd| {
+                            let path_est = cmd
+                                .len()
+                                .checked_mul(4)?
+                                .checked_add(std::mem::size_of::<(Path, FillRule)>())?;
+                            acc.checked_add(path_est)
                         })
-                        .collect();
+                        .ok_or(DesignError::LimitExceeded {
+                            limit: "MAX_PEAK_REQUEST_BYTES",
+                            actual: u64::MAX,
+                            max: self.budget.limit_bytes() as u64,
+                        })?;
+                    let mut paths_res = self.budget.try_reserve(est_paths_bytes)?;
+                    let mut paths: Vec<(Path, FillRule)> = Vec::new();
+                    paths.reserve_exact(vec_data.stroke_path_commands.len());
+                    for (cmd, (rule, _)) in vec_data.stroke_path_commands.iter().zip(matched.iter())
+                    {
+                        if let Some(p) = build_vector_path(std::slice::from_ref(cmd)) {
+                            paths.push((p, fill_rule_from_str(rule)));
+                        }
+                    }
+                    let extra_cap = paths
+                        .capacity()
+                        .saturating_sub(vec_data.stroke_path_commands.len())
+                        .saturating_mul(std::mem::size_of::<(Path, FillRule)>());
+                    if extra_cap > 0 {
+                        let next = paths_res.bytes().saturating_add(extra_cap);
+                        paths_res.resize(next)?;
+                    }
                     if !paths.is_empty() {
+                        _legacy_baked_paths_res = Some(paths_res);
                         baked_stroke_paths = Some(paths);
                     }
                 }

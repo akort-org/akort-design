@@ -1,1 +1,251 @@
-//! Wave 1 module stub for design VCS diff and metadata helpers.
+pub mod merge3;
+pub mod semantic_diff;
+
+pub use merge3::*;
+pub use semantic_diff::*;
+
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
+
+use serde::Serialize;
+
+use crate::ir::{
+    AkDesignDocument, DocumentColorProfile, NodeId, NodeRecord, PaintKind, SourceId, VariableValue,
+    normalize_f32, normalize_json_value,
+};
+
+pub(crate) fn stable_node_key(node: &NodeRecord) -> &str {
+    node.source_id
+        .as_ref()
+        .map_or(node.id.as_str(), SourceId::as_str)
+}
+
+pub(crate) fn to_normalized_json<T: Serialize>(value: &T) -> serde_json::Value {
+    let mut json = serde_json::to_string(value)
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s))
+        .unwrap_or(serde_json::Value::Null);
+    normalize_json_value(&mut json);
+    json
+}
+
+pub(crate) fn node_summary_json(node: &NodeRecord) -> serde_json::Value {
+    let mut val = serde_json::json!({
+        "id": node.id.as_str(),
+        "source_id": node.source_id.as_ref().map(SourceId::as_str),
+        "kind": node.kind,
+        "is_artboard": node.is_artboard,
+        "name": node.name,
+        "parent": node.parent.as_ref().map(NodeId::as_str),
+        "width": normalize_f32(node.width),
+        "height": normalize_f32(node.height),
+    });
+    normalize_json_value(&mut val);
+    val
+}
+
+fn format_f32_compact(v: f32) -> String {
+    let v = normalize_f32(v);
+    if normalize_f32(v.fract()).to_bits() == 0 {
+        format!("{v:.0}")
+    } else {
+        format!("{v}")
+    }
+}
+
+fn format_variable_value(val: &VariableValue) -> String {
+    match val {
+        VariableValue::Color(c) => c.to_hex_string(),
+        VariableValue::Float(v) => format_f32_compact(*v),
+        VariableValue::String(s) => format!("{s:?}"),
+        VariableValue::Boolean(b) => b.to_string(),
+        VariableValue::Alias { collection, name } => format!("${collection}.{name}"),
+    }
+}
+
+fn format_color_profile(profile: DocumentColorProfile) -> &'static str {
+    match profile {
+        DocumentColorProfile::Srgb => "srgb",
+        DocumentColorProfile::DisplayP3 => "display-p3",
+    }
+}
+
+fn write_node_tree(
+    out: &mut String,
+    doc: &AkDesignDocument,
+    node_id: &NodeId,
+    depth: usize,
+    visited: &mut BTreeSet<NodeId>,
+) {
+    let indent = "  ".repeat(depth);
+    let Some(node) = doc.nodes.get(node_id) else {
+        let _ = writeln!(out, "{indent}- <missing node id={node_id:?}>");
+        return;
+    };
+    if !visited.insert(node_id.clone()) {
+        let _ = writeln!(out, "{indent}- <cycle id={:?}>", stable_node_key(node));
+        return;
+    }
+
+    let kind_label = if node.is_artboard {
+        format!("{:?}(artboard)", node.kind)
+    } else {
+        format!("{:?}", node.kind)
+    };
+    let _ = write!(
+        out,
+        "{indent}- {kind_label} {:?} id={:?} {}x{}",
+        node.name,
+        stable_node_key(node),
+        format_f32_compact(node.width),
+        format_f32_compact(node.height)
+    );
+    if !node.visible {
+        out.push_str(" hidden");
+    }
+    if (node.opacity - 1.0).abs() > f32::EPSILON {
+        let _ = write!(out, " opacity={}", format_f32_compact(node.opacity));
+    }
+    if let Some(comp_id) = &node.component_id {
+        let _ = write!(out, " component={:?}", comp_id.as_str());
+    }
+    if let Some(first_fill) = node.fills.iter().find(|p| p.visible) {
+        match &first_fill.kind {
+            PaintKind::Solid { color, token_ref } => {
+                if let Some(tok) = token_ref {
+                    let _ = write!(out, " fill={tok}");
+                } else {
+                    let _ = write!(out, " fill={}", color.to_hex_string());
+                }
+            }
+            PaintKind::Image { asset_hash, .. } => {
+                let _ = write!(out, " fill=image:{asset_hash}");
+            }
+            _ => {
+                out.push_str(" fill=gradient/other");
+            }
+        }
+    }
+    if let Some(text) = &node.text {
+        let preview: String = text.content.chars().take(48).collect();
+        let _ = write!(out, " text={preview:?}");
+    }
+    if !node.variable_bindings.fields.is_empty() {
+        let bindings: Vec<String> = node
+            .variable_bindings
+            .fields
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        let _ = write!(out, " bindings=[{}]", bindings.join(", "));
+    }
+    out.push('\n');
+
+    for child_id in &node.children {
+        write_node_tree(out, doc, child_id, depth + 1, visited);
+    }
+}
+
+pub fn format_textconv_summary(doc: &AkDesignDocument) -> String {
+    let mut normalized = doc.clone();
+    normalized.normalize();
+    let doc = &normalized;
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "design {:?} version={} color_profile={}",
+        doc.name,
+        doc.version,
+        format_color_profile(doc.color_profile)
+    );
+
+    if !doc.collections.is_empty() {
+        out.push_str("\n[collections]\n");
+        for (col_name, col) in &doc.collections {
+            let mode_names: Vec<&str> = col.modes.iter().map(|m| m.name.as_str()).collect();
+            let _ = writeln!(
+                out,
+                "collection {col_name:?} default_mode={:?} modes=[{}]",
+                col.default_mode,
+                mode_names.join(", ")
+            );
+            for (var_key, var) in &col.variables {
+                let vals: Vec<String> = var
+                    .values_by_mode
+                    .iter()
+                    .map(|(mode, val)| format!("{mode}={}", format_variable_value(val)))
+                    .collect();
+                let _ = writeln!(
+                    out,
+                    "  token {var_key} ({:?}): {}",
+                    var.var_type,
+                    vals.join(", ")
+                );
+            }
+        }
+    }
+
+    if !doc.styles.is_empty() {
+        out.push_str("\n[styles]\n");
+        for (style_name, style) in &doc.styles {
+            let _ = writeln!(
+                out,
+                "style {style_name:?} kind={:?} paints={} text={} effects={}",
+                style.kind,
+                style.paints.len(),
+                style.text_style.is_some(),
+                style.effects.len()
+            );
+        }
+    }
+
+    if !doc.code_connect.is_empty() {
+        out.push_str("\n[code_connect]\n");
+        for (key, entry) in &doc.code_connect {
+            let _ = writeln!(
+                out,
+                "code_connect {key:?} node={:?} component={:?} source={:?} label={:?}",
+                entry.node_id, entry.component_name, entry.source, entry.label
+            );
+        }
+    }
+
+    let mut visited = BTreeSet::new();
+    if !doc.pages.is_empty() {
+        out.push_str("\n[pages]\n");
+        for page in &doc.pages {
+            let _ = write!(out, "page {:?} id={:?}", page.name, page.id.as_str());
+            if let Some(bg) = &page.background {
+                let _ = write!(out, " background={}", bg.to_hex_string());
+            }
+            out.push('\n');
+            for root_id in &page.root_children {
+                write_node_tree(&mut out, doc, root_id, 1, &mut visited);
+            }
+        }
+    }
+
+    let orphans: Vec<&NodeId> = doc
+        .nodes
+        .keys()
+        .filter(|id| !visited.contains(*id))
+        .collect();
+    if !orphans.is_empty() {
+        out.push_str("\n[unattached_nodes]\n");
+        for node_id in orphans {
+            if !visited.contains(node_id) {
+                write_node_tree(&mut out, doc, node_id, 1, &mut visited);
+            }
+        }
+    }
+
+    out
+}
+
+pub fn gitattributes_snippet() -> &'static str {
+    "*.fig diff=akort-design merge=akort-design\n*.akdesign diff=akort-design merge=akort-design\n"
+}
+
+pub fn gitconfig_snippet() -> &'static str {
+    "[diff \"akort-design\"]\n\ttextconv = akort-design textconv\n\tcachetextconv = true\n\n[merge \"akort-design\"]\n\tname = akort-design semantic 3-way merge driver\n\tdriver = akort-design merge %O %A %B -o %A\n"
+}

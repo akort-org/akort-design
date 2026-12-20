@@ -1,0 +1,1409 @@
+#![forbid(unsafe_code)]
+
+use akort_design::ir::{
+    AkDesignDocument, AutoLayout, BlendMode, ColorRgba, CornerRadii, ExpandedInstance, FontSpec,
+    GradientStop, LayoutBox, LayoutMode, LintSeverity, NodeId, NodeKind, NodeRecord, OccurrenceId,
+    Padding, PageMeta, Paint, PaintKind, ProjectSourceIndex, ResolvedView, SharedStyle,
+    SharedStyleKind, SourceSpan, Stroke, TextData, TextStyle, Transform2D, VariableValue,
+};
+use akort_design::limits::{MAX_OVERLAP_CHECKS, MAX_OVERLAP_REPORTS};
+use akort_design::lint::{
+    LintConfig, LintPreset, OPENPENCIL_RULE_IDS, OverrideEligibility, RULE_CONSISTENT_RADIUS,
+    RULE_CONSISTENT_SPACING, RULE_CONSISTENT_TYPOGRAPHY, RULE_MAX_NESTING_DEPTH,
+    RULE_MIN_TEXT_SIZE, RULE_NO_DETACHED_OPACITY, RULE_NO_DUPLICATE_SUBTREE, RULE_NO_EMPTY_FRAMES,
+    RULE_NO_HARDCODED_COLORS, RULE_NO_HIDDEN_LAYERS, RULE_NO_OVERLAPPING_SIBLINGS,
+    RULE_NO_PARENT_OVERFLOW, RULE_NO_PLACEHOLDER_NAMES, RULE_NO_REDUNDANT_GROUPS,
+    RULE_NO_ZERO_SIZE, RULE_PIXEL_PERFECT, RULE_PREFER_EXISTING_COMPONENT, RULE_TOUCH_TARGET_SIZE,
+    RULE_WCAG_CONTRAST, apply_fix_plan, check_override_eligibility, composite_over, contrast_ratio,
+    detect_overlaps, generate_fix_plan, is_valid_kebab_name, lint_view, to_kebab_case,
+};
+
+fn solid_paint(color: ColorRgba) -> Paint {
+    Paint {
+        visible: true,
+        opacity: 1.0,
+        blend_mode: BlendMode::Normal,
+        kind: PaintKind::Solid {
+            color,
+            token_ref: None,
+        },
+    }
+}
+
+fn white() -> ColorRgba {
+    ColorRgba::new(1.0, 1.0, 1.0, 1.0)
+}
+
+fn black() -> ColorRgba {
+    ColorRgba::new(0.0, 0.0, 0.0, 1.0)
+}
+
+fn make_text_node(
+    id: &str,
+    name: &str,
+    content: &str,
+    font_size: f32,
+    weight: u16,
+    color: ColorRgba,
+) -> NodeRecord {
+    NodeRecord {
+        id: NodeId::new(id),
+        name: name.to_owned(),
+        kind: NodeKind::Text,
+        width: 120.0,
+        height: 24.0,
+        text: Some(TextData {
+            content: content.to_owned(),
+            default_style: TextStyle {
+                font: FontSpec {
+                    family: "Inter".to_owned(),
+                    style: if weight >= 700 { "Bold" } else { "Regular" }.to_owned(),
+                    weight,
+                    italic: false,
+                },
+                font_size,
+                color: Some(color),
+                ..TextStyle::default()
+            },
+            ..TextData::default()
+        }),
+        ..NodeRecord::default()
+    }
+}
+
+fn insert_node(
+    doc: &mut AkDesignDocument,
+    resolved: &mut ResolvedView,
+    node: NodeRecord,
+    parent: Option<&str>,
+    layout: Option<LayoutBox>,
+) {
+    let id = node.id.clone();
+    let occ = OccurrenceId::new(id.as_str());
+    let mut stored = node.clone();
+    stored.parent = parent.map(NodeId::new);
+    if let Some(pid) = parent {
+        let pnode = doc.nodes.get_mut(&NodeId::new(pid)).expect("parent in doc");
+        pnode.children.push(id.clone());
+        let pocc = OccurrenceId::new(pid);
+        let pinst = resolved
+            .instances
+            .get_mut(&pocc)
+            .expect("parent in resolved");
+        pinst.children.push(occ.clone());
+    }
+    let inst = ExpandedInstance {
+        occurrence_id: occ.clone(),
+        source_node_id: id.clone(),
+        component_id: stored.component_id.clone(),
+        parent: parent.map(OccurrenceId::new),
+        children: Vec::new(),
+        effective_node: stored.clone(),
+    };
+    doc.nodes.insert(id, stored);
+    resolved.instances.insert(occ.clone(), inst);
+    if let Some(bx) = layout {
+        resolved.layout.insert(occ, bx);
+    }
+}
+
+fn make_doc_with_page(bg: Option<ColorRgba>) -> (AkDesignDocument, ResolvedView) {
+    let mut doc = AkDesignDocument {
+        name: "test".to_owned(),
+        version: 1,
+        pages: vec![PageMeta {
+            id: NodeId::new("page-1"),
+            name: "Main".to_owned(),
+            background: bg,
+            root_children: Vec::new(),
+        }],
+        ..AkDesignDocument::default()
+    };
+    let mut resolved = ResolvedView::default();
+    let page_node = NodeRecord {
+        id: NodeId::new("page-1"),
+        name: "Main".to_owned(),
+        kind: NodeKind::Canvas,
+        ..NodeRecord::default()
+    };
+    insert_node(&mut doc, &mut resolved, page_node, None, None);
+    (doc, resolved)
+}
+
+fn config_only(rule_id: &str) -> LintConfig {
+    let mut cfg = LintConfig::default();
+    for &id in OPENPENCIL_RULE_IDS {
+        if id != rule_id {
+            cfg.disabled_rules.insert(id.to_owned());
+        }
+    }
+    cfg.disabled_rules
+        .insert(RULE_PREFER_EXISTING_COMPONENT.to_owned());
+    cfg.disabled_rules
+        .insert(RULE_NO_DUPLICATE_SUBTREE.to_owned());
+    cfg
+}
+
+fn build_pill_subtree_in_doc(
+    doc: &mut AkDesignDocument,
+    prefix: &str,
+    name: &str,
+    kind: NodeKind,
+    fill_color: ColorRgba,
+    label: &str,
+    icon: &str,
+) -> NodeId {
+    let root_id = NodeId::new(prefix);
+    let icon_id = NodeId::new(format!("{prefix}-icon"));
+    let text_id = NodeId::new(format!("{prefix}-label"));
+    let dot_id = NodeId::new(format!("{prefix}-dot"));
+
+    let auto = AutoLayout {
+        mode: LayoutMode::Horizontal,
+        gap: 4.0,
+        padding: Padding::uniform(8.0),
+        ..AutoLayout::default()
+    };
+
+    let root = NodeRecord {
+        id: root_id.clone(),
+        name: name.to_owned(),
+        kind,
+        children: vec![icon_id.clone(), text_id.clone(), dot_id.clone()],
+        auto_layout: Some(auto),
+        corner_radii: CornerRadii::uniform(8.0),
+        fills: vec![solid_paint(fill_color)],
+        width: 96.0,
+        height: 28.0,
+        ..NodeRecord::default()
+    };
+    let icon_node = NodeRecord {
+        id: icon_id.clone(),
+        parent: Some(root_id.clone()),
+        name: "Icon".to_owned(),
+        kind: NodeKind::Icon,
+        icon_name: Some(icon.to_owned()),
+        width: 12.0,
+        height: 12.0,
+        ..NodeRecord::default()
+    };
+    let mut text_node = make_text_node(text_id.as_str(), "Label", label, 12.0, 500, black());
+    text_node.parent = Some(root_id.clone());
+    let dot_node = NodeRecord {
+        id: dot_id.clone(),
+        parent: Some(root_id.clone()),
+        name: "Dot".to_owned(),
+        kind: NodeKind::Ellipse,
+        fills: vec![solid_paint(black())],
+        width: 6.0,
+        height: 6.0,
+        ..NodeRecord::default()
+    };
+
+    doc.nodes.insert(root_id.clone(), root);
+    doc.nodes.insert(icon_id, icon_node);
+    doc.nodes.insert(text_id, text_node);
+    doc.nodes.insert(dot_id, dot_node);
+    root_id
+}
+
+fn mirror_subtree_into_resolved(
+    doc: &AkDesignDocument,
+    resolved: &mut ResolvedView,
+    root_id: &NodeId,
+    parent_occ: Option<&OccurrenceId>,
+) {
+    let mut stack = vec![(root_id.clone(), parent_occ.cloned())];
+    while let Some((nid, pocc)) = stack.pop() {
+        let Some(node) = doc.nodes.get(&nid) else {
+            continue;
+        };
+        let occ = OccurrenceId::new(nid.as_str());
+        let children: Vec<OccurrenceId> = node
+            .children
+            .iter()
+            .map(|c| OccurrenceId::new(c.as_str()))
+            .collect();
+        if let Some(ref p) = pocc
+            && let Some(pinst) = resolved.instances.get_mut(p)
+            && !pinst.children.contains(&occ)
+        {
+            pinst.children.push(occ.clone());
+        }
+        resolved.instances.insert(
+            occ.clone(),
+            ExpandedInstance {
+                occurrence_id: occ.clone(),
+                source_node_id: nid.clone(),
+                component_id: node.component_id.clone(),
+                parent: pocc,
+                children,
+                effective_node: node.clone(),
+            },
+        );
+        for child_id in node.children.iter().rev() {
+            stack.push((child_id.clone(), Some(occ.clone())));
+        }
+    }
+}
+
+fn build_five_node_card(
+    doc: &mut AkDesignDocument,
+    resolved: &mut ResolvedView,
+    prefix: &str,
+    name: &str,
+    title: &str,
+    subtitle: &str,
+    accent: ColorRgba,
+) -> NodeId {
+    let parent = "page-1";
+    let card_id = format!("{prefix}-root");
+    let header_id = format!("{prefix}-header");
+    let icon_id = format!("{prefix}-icon");
+    let title_id = format!("{prefix}-title");
+    let sub_id = format!("{prefix}-sub");
+
+    let card = NodeRecord {
+        id: NodeId::new(&card_id),
+        name: name.to_owned(),
+        kind: NodeKind::Frame,
+        fills: vec![solid_paint(white())],
+        corner_radii: CornerRadii::uniform(12.0),
+        auto_layout: Some(AutoLayout {
+            mode: LayoutMode::Vertical,
+            gap: 8.0,
+            padding: Padding::uniform(16.0),
+            ..AutoLayout::default()
+        }),
+        width: 240.0,
+        height: 120.0,
+        ..NodeRecord::default()
+    };
+    let header = NodeRecord {
+        id: NodeId::new(&header_id),
+        name: "Header".to_owned(),
+        kind: NodeKind::Frame,
+        auto_layout: Some(AutoLayout {
+            mode: LayoutMode::Horizontal,
+            gap: 8.0,
+            ..AutoLayout::default()
+        }),
+        width: 208.0,
+        height: 24.0,
+        ..NodeRecord::default()
+    };
+    let icon = NodeRecord {
+        id: NodeId::new(&icon_id),
+        name: "BadgeIcon".to_owned(),
+        kind: NodeKind::Icon,
+        icon_name: Some("star".to_owned()),
+        fills: vec![solid_paint(accent)],
+        width: 16.0,
+        height: 16.0,
+        ..NodeRecord::default()
+    };
+    let title_node = make_text_node(&title_id, "Title", title, 16.0, 600, black());
+    let sub_node = make_text_node(&sub_id, "Subtitle", subtitle, 12.0, 400, black());
+
+    insert_node(doc, resolved, card, Some(parent), None);
+    insert_node(doc, resolved, header, Some(&card_id), None);
+    insert_node(doc, resolved, icon, Some(&header_id), None);
+    insert_node(doc, resolved, title_node, Some(&header_id), None);
+    insert_node(doc, resolved, sub_node, Some(&card_id), None);
+    NodeId::new(card_id)
+}
+
+#[test]
+fn wcag_contrast_boundaries_and_alpha_compositing() {
+    let fg_449 = ColorRgba::new(0.465_933, 0.465_933, 0.465_933, 1.0);
+    let fg_451 = ColorRgba::new(0.464_707, 0.464_707, 0.464_707, 1.0);
+    let fg_305 = ColorRgba::new(0.578_712, 0.578_712, 0.578_712, 1.0);
+    let fg_295 = ColorRgba::new(0.589_065, 0.589_065, 0.589_065, 1.0);
+
+    let r449 = contrast_ratio(fg_449, white());
+    let r451 = contrast_ratio(fg_451, white());
+    assert!(r449 < 4.5 && r449 > 4.48, "expected ~4.49, got {r449}");
+    assert!((4.5..4.52).contains(&r451), "expected ~4.51, got {r451}");
+
+    let blended = composite_over(ColorRgba::new(0.0, 0.0, 0.0, 0.5), white());
+    assert!((blended.r - 0.5).abs() < 1e-4 && (blended.a - 1.0).abs() < 1e-4);
+
+    let (mut doc, mut resolved) = make_doc_with_page(Some(white()));
+    let frame = NodeRecord {
+        id: NodeId::new("bg-panel"),
+        name: "Panel".to_owned(),
+        kind: NodeKind::Frame,
+        fills: vec![solid_paint(ColorRgba::new(0.0, 0.0, 0.0, 0.5))],
+        width: 300.0,
+        height: 200.0,
+        ..NodeRecord::default()
+    };
+    insert_node(&mut doc, &mut resolved, frame, Some("page-1"), None);
+
+    // On white canvas: 4.49 fails normal, 4.51 passes normal.
+    insert_node(
+        &mut doc,
+        &mut resolved,
+        make_text_node("t-fail-449", "FailNormal", "Hi", 14.0, 400, fg_449),
+        Some("page-1"),
+        None,
+    );
+    insert_node(
+        &mut doc,
+        &mut resolved,
+        make_text_node("t-pass-451", "PassNormal", "Hi", 14.0, 400, fg_451),
+        Some("page-1"),
+        None,
+    );
+    // Large text: >= 18pt or >= 14pt bold uses 3.0 threshold.
+    insert_node(
+        &mut doc,
+        &mut resolved,
+        make_text_node("t-large-18-pass", "Large18", "Hi", 18.0, 400, fg_305),
+        Some("page-1"),
+        None,
+    );
+    insert_node(
+        &mut doc,
+        &mut resolved,
+        make_text_node("t-large-14b-pass", "Large14Bold", "Hi", 14.0, 700, fg_305),
+        Some("page-1"),
+        None,
+    );
+    insert_node(
+        &mut doc,
+        &mut resolved,
+        make_text_node("t-large-18-fail", "Large18Fail", "Hi", 18.0, 400, fg_295),
+        Some("page-1"),
+        None,
+    );
+    // Ancestor compositing: black@50% over white => mid-gray (~#808080), so mid-gray text fails contrast.
+    insert_node(
+        &mut doc,
+        &mut resolved,
+        make_text_node(
+            "t-alpha-fail",
+            "AlphaChild",
+            "Low",
+            14.0,
+            400,
+            ColorRgba::new(0.5, 0.5, 0.5, 1.0),
+        ),
+        Some("bg-panel"),
+        None,
+    );
+
+    let report = lint_view(&doc, &resolved, None, &config_only(RULE_WCAG_CONTRAST));
+    let flagged: Vec<&str> = report
+        .issues
+        .iter()
+        .filter_map(|i| i.node_id.as_deref())
+        .collect();
+
+    assert!(
+        flagged.contains(&"t-fail-449"),
+        "expected 4.49 to fail: {flagged:?}"
+    );
+    assert!(
+        !flagged.contains(&"t-pass-451"),
+        "expected 4.51 to pass: {flagged:?}"
+    );
+    assert!(
+        !flagged.contains(&"t-large-18-pass"),
+        "expected 18pt@3.05 to pass: {flagged:?}"
+    );
+    assert!(
+        !flagged.contains(&"t-large-14b-pass"),
+        "expected 14pt bold@3.05 to pass: {flagged:?}"
+    );
+    assert!(
+        flagged.contains(&"t-large-18-fail"),
+        "expected 18pt@2.95 to fail: {flagged:?}"
+    );
+    assert!(
+        flagged.contains(&"t-alpha-fail"),
+        "expected ancestor alpha composite to fail: {flagged:?}"
+    );
+}
+
+#[test]
+fn all_17_openpencil_rules_trigger_individually() {
+    assert_eq!(OPENPENCIL_RULE_IDS.len(), 17);
+
+    let brand = ColorRgba::new(0.1, 0.4, 0.9, 1.0);
+
+    // 1. wcag-contrast
+    {
+        let (mut doc, mut res) = make_doc_with_page(Some(white()));
+        insert_node(
+            &mut doc,
+            &mut res,
+            make_text_node(
+                "wc",
+                "LowText",
+                "Hello",
+                14.0,
+                400,
+                ColorRgba::new(0.85, 0.85, 0.85, 1.0),
+            ),
+            Some("page-1"),
+            None,
+        );
+        let r = lint_view(&doc, &res, None, &config_only(RULE_WCAG_CONTRAST));
+        assert!(
+            r.issues
+                .iter()
+                .any(|i| i.rule == RULE_WCAG_CONTRAST && i.severity == LintSeverity::Error)
+        );
+    }
+
+    // 2. no-hardcoded-colors
+    {
+        let (mut doc, mut res) = make_doc_with_page(Some(white()));
+        res.tokens
+            .values
+            .insert("color.brand".to_owned(), VariableValue::Color(brand));
+        let box_node = NodeRecord {
+            id: NodeId::new("hc"),
+            name: "Banner".to_owned(),
+            kind: NodeKind::Rectangle,
+            fills: vec![solid_paint(brand)],
+            width: 100.0,
+            height: 40.0,
+            ..NodeRecord::default()
+        };
+        insert_node(&mut doc, &mut res, box_node, Some("page-1"), None);
+        let r = lint_view(&doc, &res, None, &config_only(RULE_NO_HARDCODED_COLORS));
+        assert!(
+            r.issues
+                .iter()
+                .any(|i| i.rule == RULE_NO_HARDCODED_COLORS && i.node_id.as_deref() == Some("hc"))
+        );
+    }
+
+    // 3. pixel-perfect
+    {
+        let (mut doc, mut res) = make_doc_with_page(Some(white()));
+        let n = NodeRecord {
+            id: NodeId::new("pp"),
+            name: "Box".to_owned(),
+            kind: NodeKind::Rectangle,
+            width: 100.5,
+            height: 40.0,
+            ..NodeRecord::default()
+        };
+        insert_node(
+            &mut doc,
+            &mut res,
+            n,
+            Some("page-1"),
+            Some(LayoutBox {
+                x: 10.25,
+                y: 20.0,
+                width: 100.5,
+                height: 40.0,
+                ..LayoutBox::default()
+            }),
+        );
+        let r = lint_view(&doc, &res, None, &config_only(RULE_PIXEL_PERFECT));
+        assert!(r.issues.iter().any(|i| i.rule == RULE_PIXEL_PERFECT));
+    }
+
+    // 4. consistent-spacing
+    {
+        let (mut doc, mut res) = make_doc_with_page(Some(white()));
+        let n = NodeRecord {
+            id: NodeId::new("sp"),
+            name: "Row".to_owned(),
+            kind: NodeKind::Frame,
+            auto_layout: Some(AutoLayout {
+                mode: LayoutMode::Horizontal,
+                gap: 7.0,
+                padding: Padding::uniform(8.0),
+                ..AutoLayout::default()
+            }),
+            width: 100.0,
+            height: 40.0,
+            ..NodeRecord::default()
+        };
+        insert_node(&mut doc, &mut res, n, Some("page-1"), None);
+        let r = lint_view(&doc, &res, None, &config_only(RULE_CONSISTENT_SPACING));
+        assert!(r.issues.iter().any(|i| i.rule == RULE_CONSISTENT_SPACING));
+    }
+
+    // 5. consistent-radius
+    {
+        let (mut doc, mut res) = make_doc_with_page(Some(white()));
+        let n = NodeRecord {
+            id: NodeId::new("cr"),
+            name: "Pill".to_owned(),
+            kind: NodeKind::RoundedRectangle,
+            corner_radii: CornerRadii::uniform(13.0),
+            width: 100.0,
+            height: 40.0,
+            ..NodeRecord::default()
+        };
+        insert_node(&mut doc, &mut res, n, Some("page-1"), None);
+        let r = lint_view(&doc, &res, None, &config_only(RULE_CONSISTENT_RADIUS));
+        assert!(r.issues.iter().any(|i| i.rule == RULE_CONSISTENT_RADIUS));
+    }
+
+    // 6. min-text-size
+    {
+        let (mut doc, mut res) = make_doc_with_page(Some(white()));
+        insert_node(
+            &mut doc,
+            &mut res,
+            make_text_node("mt", "TinyLabel", "Micro", 9.0, 400, black()),
+            Some("page-1"),
+            None,
+        );
+        let r = lint_view(&doc, &res, None, &config_only(RULE_MIN_TEXT_SIZE));
+        assert!(r.issues.iter().any(|i| i.rule == RULE_MIN_TEXT_SIZE));
+    }
+
+    // 7. touch-target-size
+    {
+        let (mut doc, mut res) = make_doc_with_page(Some(white()));
+        let n = NodeRecord {
+            id: NodeId::new("tt"),
+            name: "SubmitButton".to_owned(),
+            kind: NodeKind::Frame,
+            width: 32.0,
+            height: 28.0,
+            ..NodeRecord::default()
+        };
+        insert_node(&mut doc, &mut res, n, Some("page-1"), None);
+        let r = lint_view(&doc, &res, None, &config_only(RULE_TOUCH_TARGET_SIZE));
+        assert!(r.issues.iter().any(|i| i.rule == RULE_TOUCH_TARGET_SIZE));
+    }
+
+    // 8. no-placeholder-names (hard Error)
+    {
+        let (mut doc, mut res) = make_doc_with_page(Some(white()));
+        for (idx, pname) in ["Frame 1", "Rectangle 2", "Group 3", "Text 4", "Section 10"]
+            .iter()
+            .enumerate()
+        {
+            let n = NodeRecord {
+                id: NodeId::new(format!("ph-{idx}")),
+                name: (*pname).to_owned(),
+                kind: NodeKind::Frame,
+                width: 50.0,
+                height: 50.0,
+                ..NodeRecord::default()
+            };
+            insert_node(&mut doc, &mut res, n, Some("page-1"), None);
+        }
+        let r = lint_view(&doc, &res, None, &config_only(RULE_NO_PLACEHOLDER_NAMES));
+        assert_eq!(r.issues.len(), 5);
+        assert!(r.issues.iter().all(|i| i.severity == LintSeverity::Error));
+    }
+
+    // 9. no-empty-frames
+    {
+        let (mut doc, mut res) = make_doc_with_page(Some(white()));
+        let n = NodeRecord {
+            id: NodeId::new("ef"),
+            name: "EmptyCard".to_owned(),
+            kind: NodeKind::Frame,
+            width: 100.0,
+            height: 100.0,
+            ..NodeRecord::default()
+        };
+        insert_node(&mut doc, &mut res, n, Some("page-1"), None);
+        let r = lint_view(&doc, &res, None, &config_only(RULE_NO_EMPTY_FRAMES));
+        assert!(r.issues.iter().any(|i| i.rule == RULE_NO_EMPTY_FRAMES));
+    }
+
+    // 10. no-hidden-layers
+    {
+        let (mut doc, mut res) = make_doc_with_page(Some(white()));
+        let n = NodeRecord {
+            id: NodeId::new("hl"),
+            name: "SecretLayer".to_owned(),
+            kind: NodeKind::Rectangle,
+            visible: false,
+            width: 20.0,
+            height: 20.0,
+            ..NodeRecord::default()
+        };
+        insert_node(&mut doc, &mut res, n, Some("page-1"), None);
+        let r = lint_view(&doc, &res, None, &config_only(RULE_NO_HIDDEN_LAYERS));
+        assert!(r.issues.iter().any(|i| i.rule == RULE_NO_HIDDEN_LAYERS));
+    }
+
+    // 11. max-nesting-depth
+    {
+        let (mut doc, mut res) = make_doc_with_page(Some(white()));
+        let mut parent = "page-1".to_owned();
+        for d in 0..10 {
+            let id = format!("nest-{d}");
+            let n = NodeRecord {
+                id: NodeId::new(&id),
+                name: format!("Level{d}"),
+                kind: NodeKind::Frame,
+                width: 100.0,
+                height: 100.0,
+                ..NodeRecord::default()
+            };
+            insert_node(&mut doc, &mut res, n, Some(&parent), None);
+            parent = id;
+        }
+        let r = lint_view(&doc, &res, None, &config_only(RULE_MAX_NESTING_DEPTH));
+        assert!(r.issues.iter().any(|i| i.rule == RULE_MAX_NESTING_DEPTH && i.node_id.as_deref() == Some("nest-9")));
+    }
+
+    // 12. no-redundant-groups
+    {
+        let (mut doc, mut res) = make_doc_with_page(Some(white()));
+        let outer = NodeRecord {
+            id: NodeId::new("rg-outer"),
+            name: "Wrapper".to_owned(),
+            kind: NodeKind::Group,
+            width: 100.0,
+            height: 40.0,
+            ..NodeRecord::default()
+        };
+        let inner = NodeRecord {
+            id: NodeId::new("rg-inner"),
+            name: "Content".to_owned(),
+            kind: NodeKind::Rectangle,
+            fills: vec![solid_paint(black())],
+            width: 100.0,
+            height: 40.0,
+            ..NodeRecord::default()
+        };
+        insert_node(&mut doc, &mut res, outer, Some("page-1"), None);
+        insert_node(&mut doc, &mut res, inner, Some("rg-outer"), None);
+        let r = lint_view(&doc, &res, None, &config_only(RULE_NO_REDUNDANT_GROUPS));
+        assert!(r.issues.iter().any(
+            |i| i.rule == RULE_NO_REDUNDANT_GROUPS && i.node_id.as_deref() == Some("rg-outer")
+        ));
+    }
+
+    // 13. no-zero-size
+    {
+        let (mut doc, mut res) = make_doc_with_page(Some(white()));
+        let n = NodeRecord {
+            id: NodeId::new("zs"),
+            name: "Collapsed".to_owned(),
+            kind: NodeKind::Rectangle,
+            width: 0.0,
+            height: 20.0,
+            ..NodeRecord::default()
+        };
+        let line = NodeRecord {
+            id: NodeId::new("ok-line"),
+            name: "Divider".to_owned(),
+            kind: NodeKind::Line,
+            width: 100.0,
+            height: 0.0,
+            ..NodeRecord::default()
+        };
+        insert_node(&mut doc, &mut res, n, Some("page-1"), None);
+        insert_node(&mut doc, &mut res, line, Some("page-1"), None);
+        let r = lint_view(&doc, &res, None, &config_only(RULE_NO_ZERO_SIZE));
+        assert!(r.issues.iter().any(|i| i.node_id.as_deref() == Some("zs")));
+        assert!(
+            !r.issues
+                .iter()
+                .any(|i| i.node_id.as_deref() == Some("ok-line"))
+        );
+    }
+
+    // 14. consistent-typography
+    {
+        let (mut doc, mut res) = make_doc_with_page(Some(white()));
+        let ts = TextStyle {
+            font: FontSpec {
+                family: "Inter".to_owned(),
+                style: "Bold".to_owned(),
+                weight: 700,
+                italic: false,
+            },
+            font_size: 24.0,
+            ..TextStyle::default()
+        };
+        doc.styles.insert(
+            "heading.lg".to_owned(),
+            SharedStyle {
+                name: "Heading Large".to_owned(),
+                kind: SharedStyleKind::Text,
+                text_style: Some(ts),
+                ..SharedStyle::default()
+            },
+        );
+        insert_node(
+            &mut doc,
+            &mut res,
+            make_text_node("ct", "HeroTitle", "Welcome", 24.0, 700, black()),
+            Some("page-1"),
+            None,
+        );
+        let r = lint_view(&doc, &res, None, &config_only(RULE_CONSISTENT_TYPOGRAPHY));
+        assert!(
+            r.issues
+                .iter()
+                .any(|i| i.rule == RULE_CONSISTENT_TYPOGRAPHY)
+        );
+    }
+
+    // 15. no-detached-opacity
+    {
+        let (mut doc, mut res) = make_doc_with_page(Some(white()));
+        let n = NodeRecord {
+            id: NodeId::new("op"),
+            name: "Ghost".to_owned(),
+            kind: NodeKind::Rectangle,
+            opacity: 0.02,
+            width: 20.0,
+            height: 20.0,
+            ..NodeRecord::default()
+        };
+        insert_node(&mut doc, &mut res, n, Some("page-1"), None);
+        let r = lint_view(&doc, &res, None, &config_only(RULE_NO_DETACHED_OPACITY));
+        assert!(r.issues.iter().any(|i| i.rule == RULE_NO_DETACHED_OPACITY));
+    }
+
+    // 16 & 17. no-overlapping-siblings & no-parent-overflow
+    {
+        let (mut doc, mut res) = make_doc_with_page(Some(white()));
+        let parent = NodeRecord {
+            id: NodeId::new("container"),
+            name: "Container".to_owned(),
+            kind: NodeKind::Frame,
+            width: 100.0,
+            height: 100.0,
+            ..NodeRecord::default()
+        };
+        insert_node(
+            &mut doc,
+            &mut res,
+            parent,
+            Some("page-1"),
+            Some(LayoutBox {
+                x: 0.0,
+                y: 0.0,
+                width: 100.0,
+                height: 100.0,
+                ..LayoutBox::default()
+            }),
+        );
+        let a = NodeRecord {
+            id: NodeId::new("sib-a"),
+            name: "A".to_owned(),
+            kind: NodeKind::Rectangle,
+            width: 60.0,
+            height: 40.0,
+            ..NodeRecord::default()
+        };
+        let b = NodeRecord {
+            id: NodeId::new("sib-b"),
+            name: "B".to_owned(),
+            kind: NodeKind::Rectangle,
+            width: 80.0,
+            height: 40.0,
+            ..NodeRecord::default()
+        };
+        insert_node(
+            &mut doc,
+            &mut res,
+            a,
+            Some("container"),
+            Some(LayoutBox {
+                x: 10.0,
+                y: 10.0,
+                width: 60.0,
+                height: 40.0,
+                ..LayoutBox::default()
+            }),
+        );
+        insert_node(
+            &mut doc,
+            &mut res,
+            b,
+            Some("container"),
+            Some(LayoutBox {
+                x: 50.0,
+                y: 20.0,
+                width: 80.0,
+                height: 40.0,
+                ..LayoutBox::default()
+            }),
+        );
+
+        let r_ov = lint_view(&doc, &res, None, &config_only(RULE_NO_OVERLAPPING_SIBLINGS));
+        assert!(
+            r_ov.issues
+                .iter()
+                .any(|i| i.rule == RULE_NO_OVERLAPPING_SIBLINGS)
+        );
+        let r_of = lint_view(&doc, &res, None, &config_only(RULE_NO_PARENT_OVERFLOW));
+        assert!(r_of.issues.iter().any(|i| i.rule == RULE_NO_PARENT_OVERFLOW && i.node_id.as_deref() == Some("sib-b")));
+    }
+}
+
+#[test]
+fn sweep_line_enforces_overlap_check_and_report_caps() {
+    let (mut doc, mut res) = make_doc_with_page(Some(white()));
+    let parent = NodeRecord {
+        id: NodeId::new("grid"),
+        name: "Grid".to_owned(),
+        kind: NodeKind::Frame,
+        width: 2000.0,
+        height: 2000.0,
+        ..NodeRecord::default()
+    };
+    insert_node(
+        &mut doc,
+        &mut res,
+        parent,
+        Some("page-1"),
+        Some(LayoutBox {
+            x: 0.0,
+            y: 0.0,
+            width: 2000.0,
+            height: 2000.0,
+            ..LayoutBox::default()
+        }),
+    );
+    // 600 stacked identical boxes => >179k overlapping pairs, capped by both constants.
+    for i in 0..600 {
+        let n = NodeRecord {
+            id: NodeId::new(format!("ov-{i:03}")),
+            name: format!("Tile{i}"),
+            kind: NodeKind::Rectangle,
+            width: 50.0,
+            height: 50.0,
+            ..NodeRecord::default()
+        };
+        insert_node(
+            &mut doc,
+            &mut res,
+            n,
+            Some("grid"),
+            Some(LayoutBox {
+                x: 0.0,
+                y: 0.0,
+                width: 50.0,
+                height: 50.0,
+                ..LayoutBox::default()
+            }),
+        );
+    }
+
+    let cfg_default = LintConfig::default();
+    assert_eq!(cfg_default.max_overlap_checks, MAX_OVERLAP_CHECKS);
+    assert_eq!(cfg_default.max_overlap_reports, MAX_OVERLAP_REPORTS);
+    let analysis_reports = detect_overlaps(&doc, &res, &cfg_default);
+    assert!(analysis_reports.truncated);
+    assert_eq!(analysis_reports.reports.len(), MAX_OVERLAP_REPORTS);
+
+    let cfg_checks = LintConfig {
+        max_overlap_checks: 25,
+        max_overlap_reports: 10_000,
+        ..LintConfig::default()
+    };
+    let analysis_checks = detect_overlaps(&doc, &res, &cfg_checks);
+    assert!(analysis_checks.truncated);
+    assert_eq!(analysis_checks.checks_performed, 25);
+}
+
+#[test]
+fn prefer_existing_component_catches_status_pill_clone() {
+    let (mut doc, mut res) = make_doc_with_page(Some(white()));
+    let comp_id = build_pill_subtree_in_doc(
+        &mut doc,
+        "comp-status-pill",
+        "StatusPill",
+        NodeKind::Component,
+        ColorRgba::new(0.1, 0.7, 0.3, 1.0),
+        "Active",
+        "check",
+    );
+    let clone_id = build_pill_subtree_in_doc(
+        &mut doc,
+        "clone-status-pill",
+        "MyStatusBadge",
+        NodeKind::Frame,
+        ColorRgba::new(0.9, 0.2, 0.2, 1.0),
+        "Paused",
+        "pause",
+    );
+    let page_occ = OccurrenceId::new("page-1");
+    mirror_subtree_into_resolved(&doc, &mut res, &clone_id, Some(&page_occ));
+
+    let mut source_index = ProjectSourceIndex::default();
+    source_index.component_files.insert(
+        "StatusPill".to_owned(),
+        "components/badges.akdesign".to_owned(),
+    );
+    source_index.node_to_file.insert(
+        comp_id.clone(),
+        SourceSpan {
+            file: "components/badges.akdesign".to_owned(),
+            start_byte: 0,
+            end_byte: 10,
+            line: 1,
+            col: 1,
+        },
+    );
+
+    let cfg = LintConfig::default();
+    let report = lint_view(&doc, &res, Some(&source_index), &cfg);
+    let issue = report
+        .issues
+        .iter()
+        .find(|i| {
+            i.rule == RULE_PREFER_EXISTING_COMPONENT
+                && i.node_id.as_deref() == Some("clone-status-pill")
+        })
+        .expect("prefer-existing-component should flag hand-rolled StatusPill clone");
+    assert_eq!(issue.severity, LintSeverity::Error);
+    let hint = issue.fix_hint.as_deref().unwrap_or("");
+    assert!(
+        hint.contains("components/badges::StatusPill"),
+        "unexpected hint: {hint}"
+    );
+    assert!(
+        hint.contains("instance"),
+        "expected instance replacement in hint: {hint}"
+    );
+}
+
+#[test]
+fn duplicate_subtree_cross_file_and_intra_file_thresholds() {
+    assert!(is_valid_kebab_name(&to_kebab_case("OrderSummaryCard")));
+    assert_eq!(to_kebab_case("OrderSummaryCard"), "order-summary-card");
+    assert_eq!(to_kebab_case("KPIStatCell"), "kpi-stat-cell");
+    assert_eq!(to_kebab_case("2faCard"), "component-2fa-card");
+    assert!(!is_valid_kebab_name("OrderCard"));
+    assert!(!is_valid_kebab_name("bad--name"));
+
+    // Cross-file: 2 identical 5-node cards in different files => Error + extract command.
+    {
+        let (mut doc, mut res) = make_doc_with_page(Some(white()));
+        let c1 = build_five_node_card(
+            &mut doc,
+            &mut res,
+            "card-a",
+            "OrderSummaryCard",
+            "Total",
+            "$42",
+            ColorRgba::new(0.1, 0.3, 0.9, 1.0),
+        );
+        let c2 = build_five_node_card(
+            &mut doc,
+            &mut res,
+            "card-b",
+            "OrderSummaryCard",
+            "Subtotal",
+            "$35",
+            ColorRgba::new(0.9, 0.4, 0.1, 1.0),
+        );
+        let mut idx = ProjectSourceIndex::default();
+        idx.node_to_file.insert(
+            c1,
+            SourceSpan {
+                file: "screens/home.akdesign".to_owned(),
+                line: 10,
+                ..SourceSpan::default()
+            },
+        );
+        idx.node_to_file.insert(
+            c2,
+            SourceSpan {
+                file: "screens/billing.akdesign".to_owned(),
+                line: 20,
+                ..SourceSpan::default()
+            },
+        );
+
+        let r = lint_view(&doc, &res, Some(&idx), &LintConfig::default());
+        let dup = r
+            .issues
+            .iter()
+            .find(|i| i.rule == RULE_NO_DUPLICATE_SUBTREE)
+            .expect("expected cross-file duplicate error");
+        assert_eq!(dup.severity, LintSeverity::Error);
+        let hint = dup.fix_hint.as_deref().unwrap_or("");
+        assert!(
+            hint.contains(
+                "akort-design extract card-a-root --to components/order-summary-card.akdesign"
+            ),
+            "unexpected extract hint: {hint}"
+        );
+    }
+
+    // Intra-file: 2 clones => NOT flagged; 3 clones => Error.
+    {
+        let (mut doc, mut res) = make_doc_with_page(Some(white()));
+        build_five_node_card(&mut doc, &mut res, "i1", "KpiCard", "Users", "100", black());
+        build_five_node_card(&mut doc, &mut res, "i2", "KpiCard", "Orders", "50", black());
+        let r2 = lint_view(&doc, &res, None, &LintConfig::default());
+        assert!(
+            !r2.issues
+                .iter()
+                .any(|i| i.rule == RULE_NO_DUPLICATE_SUBTREE)
+        );
+
+        build_five_node_card(
+            &mut doc,
+            &mut res,
+            "i3",
+            "KpiCard",
+            "Revenue",
+            "$9k",
+            black(),
+        );
+        let r3 = lint_view(&doc, &res, None, &LintConfig::default());
+        let dup3 = r3
+            .issues
+            .iter()
+            .find(|i| i.rule == RULE_NO_DUPLICATE_SUBTREE)
+            .expect("3 intra-file clones must fire");
+        assert_eq!(dup3.severity, LintSeverity::Error);
+    }
+}
+
+#[test]
+fn unrepresentable_differences_never_emit_error_or_invalid_extract() {
+    let (mut doc, mut res) = make_doc_with_page(Some(white()));
+    let comp_id = build_pill_subtree_in_doc(
+        &mut doc,
+        "comp-kpi",
+        "KpiCell",
+        NodeKind::Component,
+        ColorRgba::new(0.1, 0.2, 0.3, 1.0),
+        "100",
+        "chart",
+    );
+
+    // Case 1: different blend_mode.
+    let blend_clone = build_pill_subtree_in_doc(
+        &mut doc,
+        "cand-blend",
+        "BlendKpi",
+        NodeKind::Frame,
+        ColorRgba::new(0.1, 0.2, 0.3, 1.0),
+        "100",
+        "chart",
+    );
+    doc.nodes.get_mut(&blend_clone).expect("blend").blend_mode = BlendMode::Multiply;
+
+    // Case 2: different gradient structure (radial vs solid).
+    let grad_clone = build_pill_subtree_in_doc(
+        &mut doc,
+        "cand-grad",
+        "GradKpi",
+        NodeKind::Frame,
+        ColorRgba::new(0.1, 0.2, 0.3, 1.0),
+        "100",
+        "chart",
+    );
+    doc.nodes.get_mut(&grad_clone).expect("grad").fills = vec![Paint {
+        visible: true,
+        opacity: 1.0,
+        blend_mode: BlendMode::Normal,
+        kind: PaintKind::GradientRadial {
+            stops: vec![
+                GradientStop {
+                    position: 0.0,
+                    color: white(),
+                    token_ref: None,
+                },
+                GradientStop {
+                    position: 1.0,
+                    color: black(),
+                    token_ref: None,
+                },
+            ],
+            transform: Transform2D::identity(),
+        },
+    }];
+
+    // Case 3: different child count.
+    let extra_child_clone = build_pill_subtree_in_doc(
+        &mut doc,
+        "cand-extra",
+        "ExtraKpi",
+        NodeKind::Frame,
+        ColorRgba::new(0.1, 0.2, 0.3, 1.0),
+        "100",
+        "chart",
+    );
+    let extra_id = NodeId::new("cand-extra-badge");
+    doc.nodes.insert(
+        extra_id.clone(),
+        NodeRecord {
+            id: extra_id.clone(),
+            parent: Some(extra_child_clone.clone()),
+            name: "Extra".to_owned(),
+            kind: NodeKind::Ellipse,
+            width: 4.0,
+            height: 4.0,
+            ..NodeRecord::default()
+        },
+    );
+    doc.nodes
+        .get_mut(&extra_child_clone)
+        .expect("extra")
+        .children
+        .push(extra_id);
+
+    let page_occ = OccurrenceId::new("page-1");
+    mirror_subtree_into_resolved(&doc, &mut res, &blend_clone, Some(&page_occ));
+    mirror_subtree_into_resolved(&doc, &mut res, &grad_clone, Some(&page_occ));
+    mirror_subtree_into_resolved(&doc, &mut res, &extra_child_clone, Some(&page_occ));
+
+    for cand in [&blend_clone, &grad_clone, &extra_child_clone] {
+        let occ = OccurrenceId::new(cand.as_str());
+        assert!(
+            matches!(
+                check_override_eligibility(&doc, &comp_id, &res, &occ),
+                OverrideEligibility::Ineligible { .. }
+            ),
+            "expected {cand} to be ineligible for instance override"
+        );
+    }
+
+    let report = lint_view(&doc, &res, None, &LintConfig::default());
+    for issue in &report.issues {
+        if issue.rule == RULE_PREFER_EXISTING_COMPONENT {
+            assert_ne!(
+                issue.severity,
+                LintSeverity::Error,
+                "unrepresentable clone must not emit Error: {issue:?}"
+            );
+            assert!(
+                !issue
+                    .fix_hint
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("Replace with `instance`"),
+                "must not recommend invalid instance replacement: {issue:?}"
+            );
+        }
+        assert!(
+            !issue
+                .fix_hint
+                .as_deref()
+                .unwrap_or("")
+                .contains("akort-design extract"),
+            "must not emit invalid extract command: {issue:?}"
+        );
+    }
+}
+
+#[test]
+fn skips_instance_subtrees_and_small_wrappers() {
+    let (mut doc, mut res) = make_doc_with_page(Some(white()));
+    let _comp_id = build_pill_subtree_in_doc(
+        &mut doc,
+        "comp-pill",
+        "StatusPill",
+        NodeKind::Component,
+        ColorRgba::new(0.2, 0.6, 0.3, 1.0),
+        "OK",
+        "check",
+    );
+
+    // Instance subtree with 4 nodes: must produce 0 dedup issues.
+    let inst_root = build_pill_subtree_in_doc(
+        &mut doc,
+        "inst-pill",
+        "StatusPill",
+        NodeKind::Instance,
+        ColorRgba::new(0.2, 0.6, 0.3, 1.0),
+        "OK",
+        "check",
+    );
+    doc.nodes.get_mut(&inst_root).expect("inst").component_id = Some(NodeId::new("comp-pill"));
+    let page_occ = OccurrenceId::new("page-1");
+    mirror_subtree_into_resolved(&doc, &mut res, &inst_root, Some(&page_occ));
+
+    // Three identical 2-node wrappers (< min_duplicate_nodes = 4): must produce 0 dedup issues.
+    for i in 0..3 {
+        let wrap_id = format!("small-wrap-{i}");
+        let child_id = format!("small-child-{i}");
+        let w = NodeRecord {
+            id: NodeId::new(&wrap_id),
+            name: "TinyWrap".to_owned(),
+            kind: NodeKind::Frame,
+            width: 80.0,
+            height: 24.0,
+            ..NodeRecord::default()
+        };
+        let c = make_text_node(&child_id, "TinyText", "Hi", 12.0, 400, black());
+        insert_node(&mut doc, &mut res, w, Some("page-1"), None);
+        insert_node(&mut doc, &mut res, c, Some(&wrap_id), None);
+    }
+
+    let report = lint_view(&doc, &res, None, &LintConfig::default());
+    assert!(!report.issues.iter().any(|i| {
+        i.rule == RULE_PREFER_EXISTING_COMPONENT || i.rule == RULE_NO_DUPLICATE_SUBTREE
+    }));
+}
+
+#[test]
+fn fix_plan_is_deterministic_and_idempotent() {
+    let (mut doc, mut res) = make_doc_with_page(Some(white()));
+    let primary = ColorRgba::new(0.2, 0.4, 0.8, 1.0);
+    res.tokens
+        .values
+        .insert("color.primary".to_owned(), VariableValue::Color(primary));
+    res.tokens
+        .values
+        .insert("radius.md".to_owned(), VariableValue::Float(8.0));
+
+    let dirty = NodeRecord {
+        id: NodeId::new("dirty-card"),
+        name: "DirtyCard".to_owned(),
+        kind: NodeKind::Frame,
+        fills: vec![solid_paint(primary)],
+        strokes: vec![Stroke {
+            paint: solid_paint(primary),
+            ..Stroke::default()
+        }],
+        corner_radii: CornerRadii::uniform(8.0),
+        auto_layout: Some(AutoLayout {
+            mode: LayoutMode::Vertical,
+            gap: 7.0,
+            padding: Padding::uniform(10.0),
+            ..AutoLayout::default()
+        }),
+        transform: Transform2D {
+            m02: 12.4,
+            m12: 18.6,
+            ..Transform2D::identity()
+        },
+        width: 120.3,
+        height: 80.7,
+        ..NodeRecord::default()
+    };
+    insert_node(
+        &mut doc,
+        &mut res,
+        dirty,
+        Some("page-1"),
+        Some(LayoutBox {
+            x: 12.4,
+            y: 18.6,
+            width: 120.3,
+            height: 80.7,
+            ..LayoutBox::default()
+        }),
+    );
+
+    let cfg = LintConfig::default();
+    let issues_1 = lint_view(&doc, &res, None, &cfg).issues;
+    let plan_a = generate_fix_plan(&doc, &res, &issues_1);
+    let plan_b = generate_fix_plan(&doc, &res, &issues_1);
+    assert_eq!(plan_a, plan_b, "fix plan must be deterministic");
+    assert!(!plan_a.ops.is_empty());
+
+    let applied_1 = apply_fix_plan(&mut doc, &plan_a);
+    assert!(applied_1 > 0);
+    assert_eq!(
+        apply_fix_plan(&mut doc, &plan_a),
+        0,
+        "re-applying same plan must be a no-op"
+    );
+
+    // Sync resolved view after applying fixes and verify 2nd run emits 0 ops.
+    let updated_node = doc
+        .nodes
+        .get(&NodeId::new("dirty-card"))
+        .expect("card")
+        .clone();
+    let occ = OccurrenceId::new("dirty-card");
+    res.instances.get_mut(&occ).expect("inst").effective_node = updated_node.clone();
+    res.layout.insert(
+        occ,
+        LayoutBox {
+            x: updated_node.transform.m02,
+            y: updated_node.transform.m12,
+            width: updated_node.width,
+            height: updated_node.height,
+            ..LayoutBox::default()
+        },
+    );
+
+    let issues_2 = lint_view(&doc, &res, None, &cfg).issues;
+    let plan_2 = generate_fix_plan(&doc, &res, &issues_2);
+    assert!(
+        plan_2.ops.is_empty(),
+        "expected 0 ops on 2nd run, got: {:?}",
+        plan_2.ops
+    );
+}
+
+#[test]
+fn presets_filter_and_promote_severities() {
+    let (mut doc, mut res) = make_doc_with_page(Some(white()));
+    let hidden = NodeRecord {
+        id: NodeId::new("hid"),
+        name: "HiddenBox".to_owned(),
+        kind: NodeKind::Rectangle,
+        visible: false,
+        width: 10.0,
+        height: 10.0,
+        ..NodeRecord::default()
+    };
+    let spaced = NodeRecord {
+        id: NodeId::new("sp"),
+        name: "OddGap".to_owned(),
+        kind: NodeKind::Frame,
+        auto_layout: Some(AutoLayout {
+            mode: LayoutMode::Horizontal,
+            gap: 5.0,
+            ..AutoLayout::default()
+        }),
+        width: 100.0,
+        height: 40.0,
+        ..NodeRecord::default()
+    };
+    insert_node(&mut doc, &mut res, hidden, Some("page-1"), None);
+    insert_node(&mut doc, &mut res, spaced, Some("page-1"), None);
+
+    let rec = lint_view(
+        &doc,
+        &res,
+        None,
+        &LintConfig::for_preset(LintPreset::Recommended),
+    );
+    assert!(!rec.issues.iter().any(|i| i.rule == RULE_NO_HIDDEN_LAYERS));
+    assert!(
+        rec.issues
+            .iter()
+            .any(|i| i.rule == RULE_CONSISTENT_SPACING && i.severity == LintSeverity::Warning)
+    );
+
+    let strict = lint_view(
+        &doc,
+        &res,
+        None,
+        &LintConfig::for_preset(LintPreset::Strict),
+    );
+    assert!(
+        strict
+            .issues
+            .iter()
+            .any(|i| i.rule == RULE_CONSISTENT_SPACING && i.severity == LintSeverity::Error)
+    );
+
+    let a11y = lint_view(
+        &doc,
+        &res,
+        None,
+        &LintConfig::for_preset(LintPreset::Accessibility),
+    );
+    assert!(
+        !a11y
+            .issues
+            .iter()
+            .any(|i| i.rule == RULE_CONSISTENT_SPACING)
+    );
+    assert!(!a11y.issues.iter().any(|i| i.rule == RULE_NO_HIDDEN_LAYERS));
+}

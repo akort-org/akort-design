@@ -1,1 +1,3 @@
-//! Wave 2A module stub for inspector bridge integration.
+pub mod project_v1;
+
+pub use project_v1::*;

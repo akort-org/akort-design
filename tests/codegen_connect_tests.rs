@@ -1,0 +1,485 @@
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+
+use akort_design::codegen::{
+    TargetFramework, collect_subtree_code_connect, get_code_connect_map, get_code_connect_map_mcp,
+    get_design_context, get_design_context_mcp, select_framework, validate_code_connect_source,
+};
+use akort_design::error::DesignError;
+use akort_design::ir::{
+    AkDesignDocument, AutoLayout, CodeConnectEntry, CodeConnectLabel, ColorRgba, CornerRadii,
+    ExpandedInstance, FontSpec, LayoutBox, LayoutMode, NodeId, NodeKind, NodeRecord, OccurrenceId,
+    Padding, Paint, PaintKind, ResolvedView, SourceId, Stroke, TextData, TextStyle,
+    VariableBindings, VariableValue,
+};
+
+fn build_card_fixture() -> (AkDesignDocument, ResolvedView) {
+    let mut doc = AkDesignDocument::default();
+
+    let title = NodeRecord {
+        id: NodeId::new("card.title"),
+        source_id: Some(SourceId::new_unchecked("card.title")),
+        parent: Some(NodeId::new("card")),
+        kind: NodeKind::Text,
+        name: "Title".to_owned(),
+        width: 288.0,
+        height: 24.0,
+        text: Some(TextData {
+            content: "Hello World".to_owned(),
+            default_style: TextStyle {
+                font: FontSpec {
+                    family: "Inter".to_owned(),
+                    style: "SemiBold".to_owned(),
+                    weight: 600,
+                    italic: false,
+                },
+                font_size: 18.0,
+                color: Some(ColorRgba::new(0.067, 0.094, 0.153, 1.0)),
+                color_token: Some("$text-primary".to_owned()),
+                ..TextStyle::default()
+            },
+            ..TextData::default()
+        }),
+        ..NodeRecord::default()
+    };
+
+    let card = NodeRecord {
+        id: NodeId::new("card"),
+        source_id: Some(SourceId::new_unchecked("card")),
+        children: vec![NodeId::new("card.title")],
+        kind: NodeKind::Frame,
+        name: "Status Card".to_owned(),
+        width: 320.0,
+        height: 120.0,
+        corner_radii: CornerRadii::uniform(8.0),
+        fills: vec![Paint {
+            kind: PaintKind::Solid {
+                color: ColorRgba::from_hex("#123456").unwrap(),
+                token_ref: Some("$bg-card".to_owned()),
+            },
+            ..Paint::default()
+        }],
+        strokes: vec![Stroke {
+            paint: Paint {
+                kind: PaintKind::Solid {
+                    color: ColorRgba::from_hex("#654321").unwrap(),
+                    token_ref: None,
+                },
+                ..Paint::default()
+            },
+            weight: 1.0,
+            ..Stroke::default()
+        }],
+        auto_layout: Some(AutoLayout {
+            mode: LayoutMode::Vertical,
+            gap: 12.0,
+            padding: Padding::uniform(16.0),
+            ..AutoLayout::default()
+        }),
+        ..NodeRecord::default()
+    };
+
+    doc.nodes.insert(NodeId::new("card"), card.clone());
+    doc.nodes.insert(NodeId::new("card.title"), title.clone());
+
+    doc.code_connect.insert(
+        "card".to_owned(),
+        CodeConnectEntry {
+            node_id: "card".to_owned(),
+            source: "src/components/status_card.rs".to_owned(),
+            component_name: "StatusCard".to_owned(),
+            label: CodeConnectLabel::Gpui,
+            prop_map: BTreeMap::from([("title".to_owned(), "card.title".to_owned())]),
+        },
+    );
+    doc.code_connect.insert(
+        "card.title".to_owned(),
+        CodeConnectEntry {
+            node_id: "card.title".to_owned(),
+            source: "src/components/heading.tsx".to_owned(),
+            component_name: "Heading".to_owned(),
+            label: CodeConnectLabel::React,
+            prop_map: BTreeMap::new(),
+        },
+    );
+
+    let mut resolved = ResolvedView::default();
+    resolved.tokens.values.insert(
+        "$bg-card".to_owned(),
+        VariableValue::Color(ColorRgba::from_hex("#123456").unwrap()),
+    );
+    resolved.tokens.values.insert(
+        "$text-primary".to_owned(),
+        VariableValue::Color(ColorRgba::from_hex("#111827").unwrap()),
+    );
+
+    let card_occ = OccurrenceId::new("card");
+    let title_occ = OccurrenceId::new("card/title");
+    resolved.instances.insert(
+        card_occ.clone(),
+        ExpandedInstance {
+            occurrence_id: card_occ.clone(),
+            source_node_id: NodeId::new("card"),
+            component_id: None,
+            parent: None,
+            children: vec![title_occ.clone()],
+            effective_node: card,
+        },
+    );
+    resolved.instances.insert(
+        title_occ.clone(),
+        ExpandedInstance {
+            occurrence_id: title_occ.clone(),
+            source_node_id: NodeId::new("card.title"),
+            component_id: None,
+            parent: Some(card_occ.clone()),
+            children: Vec::new(),
+            effective_node: title,
+        },
+    );
+    resolved.layout.insert(
+        card_occ,
+        LayoutBox {
+            x: 10.0,
+            y: 20.0,
+            width: 320.0,
+            height: 120.0,
+            render_x: 10.0,
+            render_y: 20.0,
+            render_width: 320.0,
+            render_height: 120.0,
+        },
+    );
+    resolved.layout.insert(
+        title_occ,
+        LayoutBox {
+            x: 26.0,
+            y: 36.0,
+            width: 288.0,
+            height: 24.0,
+            render_x: 26.0,
+            render_y: 36.0,
+            render_width: 288.0,
+            render_height: 24.0,
+        },
+    );
+
+    (doc, resolved)
+}
+
+#[test]
+fn select_framework_honors_hints_and_languages() {
+    assert_eq!(select_framework(Some("gpui"), None), TargetFramework::Gpui);
+    assert_eq!(
+        select_framework(Some("react-tailwind"), None),
+        TargetFramework::ReactTailwind
+    );
+    assert_eq!(
+        select_framework(Some("foo, tailwind"), None),
+        TargetFramework::ReactTailwind
+    );
+    assert_eq!(
+        select_framework(Some("swiftui"), Some("rust")),
+        TargetFramework::SwiftUi
+    );
+    assert_eq!(
+        select_framework(Some("compose"), None),
+        TargetFramework::KotlinCompose
+    );
+    assert_eq!(
+        select_framework(Some("kotlin-compose"), None),
+        TargetFramework::KotlinCompose
+    );
+    assert_eq!(select_framework(None, Some("rust")), TargetFramework::Gpui);
+    assert_eq!(
+        select_framework(None, Some("typescript")),
+        TargetFramework::ReactTailwind
+    );
+    assert_eq!(
+        select_framework(None, Some("tsx")),
+        TargetFramework::ReactTailwind
+    );
+    assert_eq!(
+        select_framework(None, Some("javascript")),
+        TargetFramework::ReactTailwind
+    );
+    assert_eq!(
+        select_framework(None, Some("swift")),
+        TargetFramework::SwiftUi
+    );
+    assert_eq!(
+        select_framework(None, Some("kotlin")),
+        TargetFramework::KotlinCompose
+    );
+    assert_eq!(select_framework(None, None), TargetFramework::Gpui);
+}
+
+#[test]
+fn golden_gpui_output() {
+    let (doc, resolved) = build_card_fixture();
+    let out = get_design_context(&doc, &resolved, "card", Some("gpui"), None).unwrap();
+    let expected = "\
+// node: card | layout: x=10, y=20, w=320, h=120
+// code-connect: card -> StatusCard (src/components/status_card.rs) [gpui]
+// code-connect: card.title -> Heading (src/components/heading.tsx) [react]
+pub fn status_card() -> impl IntoElement {
+    // code-connect: StatusCard (src/components/status_card.rs)
+    // layout: x=10, y=20, w=320, h=120
+    div()
+        .id(\"card\")
+        .flex()
+        .flex_col()
+        .gap(px(12))
+        .p(px(16))
+        .w(px(320))
+        .h(px(120))
+        .bg(theme::BG_CARD)
+        .border_1()
+        .border_color(rgb(0x654321))
+        .rounded(px(8))
+        .child(
+            // code-connect: Heading (src/components/heading.tsx)
+            // layout: x=26, y=36, w=288, h=24
+            div()
+                .id(\"card/title\")
+                .w(px(288))
+                .h(px(24))
+                .text_color(theme::TEXT_PRIMARY)
+                .text_size(px(18))
+                .font_weight(FontWeight::BOLD)
+                .child(\"Hello World\")
+        )
+}";
+    assert_eq!(out.code, expected);
+    assert_eq!(out.framework, TargetFramework::Gpui);
+    assert_eq!(out.language, "rust");
+}
+
+#[test]
+fn golden_react_tailwind_output() {
+    let (doc, resolved) = build_card_fixture();
+    let out = get_design_context(&doc, &resolved, "card", Some("react-tailwind"), None).unwrap();
+    let expected = "\
+// node: card | layout: x=10, y=20, w=320, h=120
+// code-connect: card -> StatusCard (src/components/status_card.rs) [gpui]
+// code-connect: card.title -> Heading (src/components/heading.tsx) [react]
+export function StatusCard() {
+  // layout: x=10, y=20, w=320, h=120
+  return (
+    <div data-node-id=\"card\" className=\"flex flex-col gap-[12px] p-[16px] w-[320px] h-[120px] bg-[var(--bg-card)] border border-[#654321] rounded-[8px]\">
+      {/* code-connect: Heading (src/components/heading.tsx) */}
+      {/* layout: x=26, y=36, w=288, h=24 */}
+      <span data-node-id=\"card/title\" className=\"w-[288px] h-[24px] text-[var(--text-primary)] text-[18px] font-semibold\">Hello World</span>
+    </div>
+  );
+}";
+    assert_eq!(out.code, expected);
+    assert_eq!(out.framework, TargetFramework::ReactTailwind);
+    assert_eq!(out.language, "tsx");
+}
+
+#[test]
+fn golden_swiftui_output() {
+    let (doc, resolved) = build_card_fixture();
+    let out = get_design_context(&doc, &resolved, "card", Some("swiftui"), None).unwrap();
+    let expected = "\
+// node: card | layout: x=10, y=20, w=320, h=120
+// code-connect: card -> StatusCard (src/components/status_card.rs) [gpui]
+// code-connect: card.title -> Heading (src/components/heading.tsx) [react]
+struct StatusCard: View {
+    var body: some View {
+        // code-connect: StatusCard (src/components/status_card.rs)
+        // layout: x=10, y=20, w=320, h=120
+        VStack(spacing: 12) {
+            // code-connect: Heading (src/components/heading.tsx)
+            // layout: x=26, y=36, w=288, h=24
+            Text(\"Hello World\")
+                .font(.system(size: 18, weight: .semibold))
+                .foregroundStyle(DesignTokens.textPrimary)
+        }
+        .padding(16)
+        .frame(width: 320, height: 120)
+        .background(DesignTokens.bgCard)
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color(hex: \"#654321\"), lineWidth: 1))
+    }
+}";
+    assert_eq!(out.code, expected);
+    assert_eq!(out.framework, TargetFramework::SwiftUi);
+    assert_eq!(out.language, "swift");
+}
+
+#[test]
+fn golden_kotlin_compose_output() {
+    let (doc, resolved) = build_card_fixture();
+    let out = get_design_context(&doc, &resolved, "card", Some("kotlin-compose"), None).unwrap();
+    let expected = "\
+// node: card | layout: x=10, y=20, w=320, h=120
+// code-connect: card -> StatusCard (src/components/status_card.rs) [gpui]
+// code-connect: card.title -> Heading (src/components/heading.tsx) [react]
+@Composable
+fun StatusCard() {
+    // code-connect: StatusCard (src/components/status_card.rs)
+    // layout: x=10, y=20, w=320, h=120
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.width(320.dp).height(120.dp).background(DesignTokens.bgCard, RoundedCornerShape(8.dp)).border(1.dp, Color(0xff654321), RoundedCornerShape(8.dp)).padding(16.dp)) {
+        // code-connect: Heading (src/components/heading.tsx)
+        // layout: x=26, y=36, w=288, h=24
+        Text(text = \"Hello World\", color = DesignTokens.textPrimary, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+    }
+}";
+    assert_eq!(out.code, expected);
+    assert_eq!(out.framework, TargetFramework::KotlinCompose);
+    assert_eq!(out.language, "kotlin");
+}
+
+#[test]
+fn token_refs_are_preserved_and_never_emit_bound_hex() {
+    let (mut doc, mut resolved) = build_card_fixture();
+    if let Some(inst) = resolved.instances.get_mut(&OccurrenceId::new("card")) {
+        inst.effective_node.variable_bindings = VariableBindings {
+            fields: BTreeMap::from([("gap".to_owned(), "$space-md".to_owned())]),
+        };
+    }
+    if let Some(card) = doc.nodes.get_mut(&NodeId::new("card")) {
+        card.variable_bindings = VariableBindings {
+            fields: BTreeMap::from([("gap".to_owned(), "$space-md".to_owned())]),
+        };
+    }
+    resolved
+        .tokens
+        .values
+        .insert("$space-md".to_owned(), VariableValue::Float(12.0));
+
+    let gpui = get_design_context(&doc, &resolved, "card", Some("gpui"), None).unwrap();
+    assert!(gpui.code.contains("theme::BG_CARD"));
+    assert!(gpui.code.contains("theme::TEXT_PRIMARY"));
+    assert!(gpui.code.contains("theme::SPACE_MD"));
+    assert!(!gpui.code.contains("123456"));
+    assert!(!gpui.code.contains("111827"));
+    assert!(gpui.code.contains("654321"));
+
+    let react = get_design_context(&doc, &resolved, "card", Some("react-tailwind"), None).unwrap();
+    assert!(react.code.contains("var(--bg-card)"));
+    assert!(react.code.contains("var(--text-primary)"));
+    assert!(react.code.contains("var(--space-md)"));
+    assert!(!react.code.contains("123456"));
+    assert!(!react.code.contains("111827"));
+    assert!(react.code.contains("#654321"));
+
+    let swift = get_design_context(&doc, &resolved, "card", Some("swiftui"), None).unwrap();
+    assert!(swift.code.contains("DesignTokens.bgCard"));
+    assert!(swift.code.contains("DesignTokens.textPrimary"));
+    assert!(swift.code.contains("DesignTokens.spaceMd"));
+    assert!(!swift.code.contains("123456"));
+    assert!(!swift.code.contains("111827"));
+    assert!(swift.code.contains("#654321"));
+
+    let compose =
+        get_design_context(&doc, &resolved, "card", Some("kotlin-compose"), None).unwrap();
+    assert!(compose.code.contains("DesignTokens.bgCard"));
+    assert!(compose.code.contains("DesignTokens.textPrimary"));
+    assert!(compose.code.contains("DesignTokens.spaceMd"));
+    assert!(!compose.code.contains("123456"));
+    assert!(!compose.code.contains("111827"));
+    assert!(compose.code.contains("0xff654321"));
+}
+
+#[test]
+fn layout_boxes_code_connect_and_mcp_output() {
+    let (doc, resolved) = build_card_fixture();
+    let out = get_design_context(&doc, &resolved, "card", Some("gpui"), None).unwrap();
+    let card_box = out.layout_boxes.get("card").unwrap();
+    assert_eq!(card_box.x, 10.0);
+    assert_eq!(card_box.y, 20.0);
+    assert_eq!(card_box.width, 320.0);
+    assert_eq!(card_box.height, 120.0);
+    assert!(out.layout_boxes.contains_key("card/title"));
+    assert_eq!(out.code_connect_hints.len(), 2);
+    assert!(out.code_connect_hints.contains_key("card"));
+    assert!(out.code_connect_hints.contains_key("card.title"));
+    assert!(out.resolved_tokens.contains_key("$bg-card"));
+    assert!(out.resolved_tokens.contains_key("$text-primary"));
+    assert!(out.diagnostics.is_empty());
+
+    let mcp = get_design_context_mcp(&doc, &resolved, "card", None, Some("swift")).unwrap();
+    assert!(!mcp.is_error());
+    assert!(mcp.has_text_content());
+    assert_eq!(mcp.structured_content()["framework"], "SwiftUi");
+    assert_eq!(mcp.structured_content()["language"], "swift");
+    assert!(
+        mcp.structured_content()["code_connect_hints"]
+            .get("card")
+            .is_some()
+    );
+
+    let fallback =
+        get_design_context(&doc, &ResolvedView::default(), "card", Some("gpui"), None).unwrap();
+    assert_eq!(fallback.node_id, "card");
+    assert!(fallback.layout_boxes.contains_key("card"));
+    assert!(fallback.layout_boxes.contains_key("card.title"));
+    assert_eq!(fallback.code_connect_hints.len(), 2);
+    assert_eq!(fallback.diagnostics.len(), 2);
+
+    let err =
+        get_design_context(&doc, &resolved, "does-not-exist", Some("gpui"), None).unwrap_err();
+    assert!(matches!(err, DesignError::NotFound(_)));
+}
+
+#[test]
+fn code_connect_map_filters_and_rejects_invalid_paths() {
+    let (doc, resolved) = build_card_fixture();
+    let all = get_code_connect_map(&doc, None).unwrap();
+    assert_eq!(all.len(), 2);
+
+    let filtered = get_code_connect_map(&doc, Some(&["card.title".to_owned()])).unwrap();
+    assert_eq!(filtered.len(), 1);
+    assert!(filtered.contains_key("card.title"));
+
+    let subtree =
+        collect_subtree_code_connect(&doc, &resolved, &OccurrenceId::new("card")).unwrap();
+    assert_eq!(subtree.len(), 2);
+
+    let mcp = get_code_connect_map_mcp(&doc, Some(&["card".to_owned()])).unwrap();
+    assert!(!mcp.is_error());
+    assert!(mcp.has_text_content());
+    assert!(mcp.structured_content().get("card").is_some());
+    assert!(mcp.structured_content().get("card.title").is_none());
+
+    for bad in [
+        "",
+        "   ",
+        "../escape.rs",
+        "/abs/path.rs",
+        "a\\b.rs",
+        "C:drive.rs",
+        "a//b.rs",
+        "a/./b.rs",
+        "a/../b.rs",
+        "a/b/",
+        "bad\0path.rs",
+    ] {
+        let err = validate_code_connect_source(bad).unwrap_err();
+        assert!(
+            matches!(err, DesignError::PathOutsideRoot { .. }),
+            "expected PathOutsideRoot for `{bad:?}`, got {err:?}"
+        );
+    }
+
+    assert!(validate_code_connect_source("src/components/card.rs").is_ok());
+    assert!(validate_code_connect_source("packages/ui/Button.tsx").is_ok());
+
+    let mut invalid_doc = AkDesignDocument::default();
+    invalid_doc.code_connect.insert(
+        "card".to_owned(),
+        CodeConnectEntry {
+            node_id: "card".to_owned(),
+            source: "src/Card.tsx".to_owned(),
+            component_name: "   ".to_owned(),
+            label: CodeConnectLabel::React,
+            prop_map: BTreeMap::new(),
+        },
+    );
+    let err = get_code_connect_map(&invalid_doc, None).unwrap_err();
+    assert!(matches!(err, DesignError::Validation(_)));
+}

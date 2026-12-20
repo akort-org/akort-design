@@ -1,0 +1,240 @@
+use crate::ir::{ConstraintAxis, Constraints, EffectKind, NodeRecord, StrokeAlign, normalize_f32};
+
+fn sanitize_non_neg(v: f32) -> f32 {
+    if v.is_finite() { v.max(0.0) } else { 0.0 }
+}
+
+pub fn layout_border_weights(node: &NodeRecord) -> (f32, f32, f32, f32) {
+    if !node.strokes.is_empty() && !node.strokes.iter().any(|s| s.paint.visible) {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+    if let Some(w) = node.stroke_weights {
+        return (
+            sanitize_non_neg(w.top),
+            sanitize_non_neg(w.right),
+            sanitize_non_neg(w.bottom),
+            sanitize_non_neg(w.left),
+        );
+    }
+    let max_w = node
+        .strokes
+        .iter()
+        .filter(|s| s.paint.visible)
+        .map(|s| sanitize_non_neg(s.weight))
+        .fold(0.0_f32, f32::max);
+    (max_w, max_w, max_w, max_w)
+}
+
+pub fn rotated_aabb(
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    rotation_deg: f32,
+) -> (f32, f32, f32, f32) {
+    let w = sanitize_non_neg(width);
+    let h = sanitize_non_neg(height);
+    rotated_rect_around(x, y, x + w, y + h, x + w * 0.5, y + h * 0.5, rotation_deg)
+}
+
+fn rotated_rect_around(
+    min_x: f32,
+    min_y: f32,
+    max_x: f32,
+    max_y: f32,
+    cx: f32,
+    cy: f32,
+    rotation_deg: f32,
+) -> (f32, f32, f32, f32) {
+    if !rotation_deg.is_finite() || rotation_deg == 0.0 {
+        return (min_x, min_y, max_x, max_y);
+    }
+    let (sin, cos) = rotation_deg.to_radians().sin_cos();
+    let corners = [
+        (min_x, min_y),
+        (max_x, min_y),
+        (max_x, max_y),
+        (min_x, max_y),
+    ];
+    let mut out_min_x = f32::INFINITY;
+    let mut out_min_y = f32::INFINITY;
+    let mut out_max_x = f32::NEG_INFINITY;
+    let mut out_max_y = f32::NEG_INFINITY;
+    for (px, py) in corners {
+        let dx = px - cx;
+        let dy = py - cy;
+        let rx = cx + dx * cos - dy * sin;
+        let ry = cy + dx * sin + dy * cos;
+        out_min_x = out_min_x.min(rx);
+        out_min_y = out_min_y.min(ry);
+        out_max_x = out_max_x.max(rx);
+        out_max_y = out_max_y.max(ry);
+    }
+    (out_min_x, out_min_y, out_max_x, out_max_y)
+}
+
+pub fn compute_render_bounds(
+    node: &NodeRecord,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    child_render_bounds: &[(f32, f32, f32, f32)],
+) -> (f32, f32, f32, f32) {
+    let w = sanitize_non_neg(width);
+    let h = sanitize_non_neg(height);
+
+    let mut expand_top = 0.0_f32;
+    let mut expand_right = 0.0_f32;
+    let mut expand_bottom = 0.0_f32;
+    let mut expand_left = 0.0_f32;
+
+    for stroke in node.strokes.iter().filter(|s| s.paint.visible) {
+        let mult = match stroke.align {
+            StrokeAlign::Outside => 1.0,
+            StrokeAlign::Center => 0.5,
+            StrokeAlign::Inside => 0.0,
+        };
+        if mult == 0.0 {
+            continue;
+        }
+        let (wt, wr, wb, wl) = if let Some(sw) = node.stroke_weights {
+            (
+                sanitize_non_neg(sw.top),
+                sanitize_non_neg(sw.right),
+                sanitize_non_neg(sw.bottom),
+                sanitize_non_neg(sw.left),
+            )
+        } else {
+            let sw = sanitize_non_neg(stroke.weight);
+            (sw, sw, sw, sw)
+        };
+        expand_top = expand_top.max(wt * mult);
+        expand_right = expand_right.max(wr * mult);
+        expand_bottom = expand_bottom.max(wb * mult);
+        expand_left = expand_left.max(wl * mult);
+    }
+
+    let (base_min_x, base_min_y, base_max_x, base_max_y) = rotated_rect_around(
+        x - expand_left,
+        y - expand_top,
+        x + w + expand_right,
+        y + h + expand_bottom,
+        x + w * 0.5,
+        y + h * 0.5,
+        node.rotation,
+    );
+
+    let mut r_min_x = base_min_x;
+    let mut r_min_y = base_min_y;
+    let mut r_max_x = base_max_x;
+    let mut r_max_y = base_max_y;
+
+    let mut max_layer_blur = 0.0_f32;
+    for effect in node.effects.iter().filter(|e| e.visible) {
+        match &effect.kind {
+            EffectKind::DropShadow {
+                offset_x,
+                offset_y,
+                radius,
+                spread,
+                ..
+            } => {
+                let ox = if offset_x.is_finite() { *offset_x } else { 0.0 };
+                let oy = if offset_y.is_finite() { *offset_y } else { 0.0 };
+                let sp = if spread.is_finite() { *spread } else { 0.0 };
+                let pad = (sanitize_non_neg(*radius) + sp).max(0.0);
+                r_min_x = r_min_x.min(base_min_x + ox - pad);
+                r_min_y = r_min_y.min(base_min_y + oy - pad);
+                r_max_x = r_max_x.max(base_max_x + ox + pad);
+                r_max_y = r_max_y.max(base_max_y + oy + pad);
+            }
+            EffectKind::LayerBlur { radius } => {
+                max_layer_blur = max_layer_blur.max(sanitize_non_neg(*radius));
+            }
+            EffectKind::InnerShadow { .. }
+            | EffectKind::BackgroundBlur { .. }
+            | EffectKind::Exotic { .. } => {}
+        }
+    }
+
+    if max_layer_blur > 0.0 {
+        r_min_x -= max_layer_blur;
+        r_min_y -= max_layer_blur;
+        r_max_x += max_layer_blur;
+        r_max_y += max_layer_blur;
+    }
+
+    if !node.clips_content {
+        for &(cx, cy, cw, ch) in child_render_bounds {
+            if cx.is_finite() && cy.is_finite() && cw.is_finite() && ch.is_finite() {
+                r_min_x = r_min_x.min(cx);
+                r_min_y = r_min_y.min(cy);
+                r_max_x = r_max_x.max(cx + cw.max(0.0));
+                r_max_y = r_max_y.max(cy + ch.max(0.0));
+            }
+        }
+    }
+
+    (
+        normalize_f32(r_min_x),
+        normalize_f32(r_min_y),
+        normalize_f32((r_max_x - r_min_x).max(0.0)),
+        normalize_f32((r_max_y - r_min_y).max(0.0)),
+    )
+}
+
+fn apply_constraint_axis(
+    pos: f32,
+    size: f32,
+    orig_parent: f32,
+    new_parent: f32,
+    axis: ConstraintAxis,
+) -> (f32, f32) {
+    let safe_pos = if pos.is_finite() { pos } else { 0.0 };
+    let safe_size = sanitize_non_neg(size);
+    if !orig_parent.is_finite() || !new_parent.is_finite() || orig_parent <= 0.0 {
+        return (normalize_f32(safe_pos), normalize_f32(safe_size));
+    }
+    let delta = new_parent - orig_parent;
+    let (new_pos, new_size) = match axis {
+        ConstraintAxis::Min => (safe_pos, safe_size),
+        ConstraintAxis::Max => (safe_pos + delta, safe_size),
+        ConstraintAxis::Center => (safe_pos + delta * 0.5, safe_size),
+        ConstraintAxis::Stretch => (safe_pos, (safe_size + delta).max(0.0)),
+        ConstraintAxis::Scale => {
+            let ratio = new_parent / orig_parent;
+            (safe_pos * ratio, (safe_size * ratio).max(0.0))
+        }
+    };
+    (normalize_f32(new_pos), normalize_f32(new_size))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_constraints(
+    child_x: f32,
+    child_y: f32,
+    child_w: f32,
+    child_h: f32,
+    orig_parent_w: f32,
+    orig_parent_h: f32,
+    new_parent_w: f32,
+    new_parent_h: f32,
+    constraints: Constraints,
+) -> (f32, f32, f32, f32) {
+    let (nx, nw) = apply_constraint_axis(
+        child_x,
+        child_w,
+        orig_parent_w,
+        new_parent_w,
+        constraints.horizontal,
+    );
+    let (ny, nh) = apply_constraint_axis(
+        child_y,
+        child_h,
+        orig_parent_h,
+        new_parent_h,
+        constraints.vertical,
+    );
+    (nx, ny, nw, nh)
+}

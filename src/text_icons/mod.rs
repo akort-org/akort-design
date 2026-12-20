@@ -1,1 +1,5 @@
-//! Wave 1 module stub for text shaping and icon resolution.
+pub mod icons;
+pub mod shaper;
+
+pub use icons::{LucideIconResolver, suggest_icon_names, tint_svg_current_color};
+pub use shaper::CosmicTextShaper;

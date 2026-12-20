@@ -2,10 +2,10 @@ use std::collections::BTreeMap;
 
 use crate::error::DesignResult;
 use crate::ir::{
-    AkDesignDocument, AssetStore, CodeConnectEntry, CompiledFigArtifact, DiffOptions, LayoutBox,
-    McpToolResult, NodeId, OccurrenceId, ParityReport, ParityTarget, ParseMode, ParsedModule,
-    PixelDiffReport, PreparedRenderData, ResolvedView, RgbaImage, ShapedText, TextData,
-    TextMetrics, ThemeOverlay, ViewportSpec,
+    AkDesignDocument, AssetStore, CodeConnectEntry, CompiledFigArtifact, DiffOptions, FontFaceData,
+    LayoutBox, McpToolResult, NodeId, OccurrenceId, ParityReport, ParityTarget, ParseMode,
+    ParsedModule, PixelDiffReport, PreparedRenderData, ResolvedView, RgbaImage, ShapedText,
+    TextData, TextMetrics, ThemeOverlay, ViewportSpec,
 };
 
 pub trait DesignParser: Send + Sync {
@@ -36,6 +36,8 @@ pub trait TextShaper: Send + Sync {
         max_width: Option<f32>,
         max_height: Option<f32>,
     ) -> DesignResult<ShapedText>;
+    /// Resolves exact font bytes and collection face index for a `ShapedGlyphRun::face_id` (including fallbacks).
+    fn font_face(&self, face_id: &str) -> Option<FontFaceData>;
     fn available_fonts(&self) -> Vec<String>;
 }
 

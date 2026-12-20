@@ -58,7 +58,7 @@ pub struct JailedFs {
     root_fd: OwnedFd,
 }
 
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 fn path_outside(path: &str, reason: &str) -> DesignError {
     DesignError::PathOutsideRoot {
         path: path.to_string(),
@@ -66,7 +66,7 @@ fn path_outside(path: &str, reason: &str) -> DesignError {
     }
 }
 
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 fn sanitize_rel_path(rel_path: &str, allow_root: bool) -> DesignResult<Vec<&str>> {
     if rel_path.contains('\0') {
         return Err(path_outside(rel_path, "contains NUL byte"));

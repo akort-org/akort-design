@@ -73,12 +73,22 @@ impl TextMetrics {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct FontFaceData {
+    pub face_id: String,
+    pub family: String,
+    /// 0-based index within a TrueType/OpenType font collection (`.ttc`/`.otc`), `0` for single-face fonts.
+    pub face_index: u32,
+    pub bytes: Vec<u8>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
 pub struct PositionedGlyph {
     pub glyph_id: u16,
     pub x: f32,
     pub y: f32,
     pub x_advance: f32,
+    /// 0-based UTF-8 byte offset into the parent `TextData::content` string.
     pub cluster: u32,
 }
 
@@ -97,6 +107,7 @@ pub struct ShapedGlyphRun {
     pub font_italic: bool,
     pub font_size: f32,
     pub face_id: String,
+    pub face_index: u32,
     pub line_y: f32,
     pub text: String,
     pub x: f32,
@@ -135,6 +146,9 @@ impl ShapedText {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct PreparedRenderData {
     pub geometries: BTreeMap<OccurrenceId, CompiledGeometry>,
+    /// Exact font faces referenced by `ShapedGlyphRun::face_id` (including system fallback faces).
+    #[serde(default)]
+    pub font_faces: BTreeMap<String, FontFaceData>,
     pub invalidated_nodes: BTreeSet<NodeId>,
 }
 
@@ -368,12 +382,40 @@ pub enum McpContentBlock {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpToolResult {
-    pub is_error: bool,
-    pub content: Vec<McpContentBlock>,
-    pub structured_content: serde_json::Value,
+    is_error: bool,
+    content: Vec<McpContentBlock>,
+    structured_content: serde_json::Value,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawMcpToolResult {
+    is_error: bool,
+    content: Vec<McpContentBlock>,
+    structured_content: serde_json::Value,
+}
+
+impl<'de> Deserialize<'de> for McpToolResult {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = RawMcpToolResult::deserialize(deserializer)?;
+        let result = Self {
+            is_error: raw.is_error,
+            content: raw.content,
+            structured_content: raw.structured_content,
+        };
+        if !result.has_text_content() {
+            return Err(serde::de::Error::custom(
+                "McpToolResult.content must contain at least one non-empty text block",
+            ));
+        }
+        Ok(result)
+    }
 }
 
 impl McpToolResult {
@@ -421,6 +463,18 @@ impl McpToolResult {
                 }
             }),
         }
+    }
+
+    pub fn is_error(&self) -> bool {
+        self.is_error
+    }
+
+    pub fn content(&self) -> &[McpContentBlock] {
+        &self.content
+    }
+
+    pub fn structured_content(&self) -> &serde_json::Value {
+        &self.structured_content
     }
 
     pub fn has_text_content(&self) -> bool {

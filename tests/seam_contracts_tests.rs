@@ -7,12 +7,12 @@ use akort_design::fixtures;
 use akort_design::fs::FileDigest;
 use akort_design::ir::{
     AkDesignDocument, AssetStore, CodeConnectEntry, CompiledFigArtifact, CompiledGeometry,
-    DerivedTextSnapshot, DiffOptions, EditPlan, FieldPresenceMask, FilePrecondition, LayoutBox,
-    McpContentBlock, McpToolResult, NodeId, NodeKind, NodeRecord, OccurrenceId, ParityReport,
-    ParityTarget, ParseMode, ParsedModule, PixelDiffReport, PlannedFileDelete, PlannedFileWrite,
-    PluginDataRecord, PositionedGlyph, PreparedRenderData, PreservedFigData, ResolvedView,
-    RgbaImage, SavedLayoutGeometry, ShapedGlyphRun, ShapedText, SourceId, TextData, TextMetrics,
-    ThemeOverlay, Transform2D, VariableCollection, ViewportSpec, WireGuid,
+    DerivedTextSnapshot, DiffOptions, EditPlan, FieldPresenceMask, FilePrecondition, FontFaceData,
+    LayoutBox, McpContentBlock, McpToolResult, NodeId, NodeKind, NodeRecord, OccurrenceId,
+    ParityReport, ParityTarget, ParseMode, ParsedModule, PixelDiffReport, PlannedFileDelete,
+    PlannedFileWrite, PluginDataRecord, PositionedGlyph, PreparedRenderData, PreservedFigData,
+    ResolvedView, RgbaImage, SavedLayoutGeometry, ShapedGlyphRun, ShapedText, SourceId, TextData,
+    TextMetrics, ThemeOverlay, Transform2D, VariableCollection, ViewportSpec, WireGuid,
 };
 use akort_design::limits::{self, DesignLimits};
 use akort_design::traits::{
@@ -322,6 +322,15 @@ impl TextShaper for MockWave {
         Err(DesignError::UnsupportedFeature("mock shape_text".into()))
     }
 
+    fn font_face(&self, face_id: &str) -> Option<FontFaceData> {
+        (face_id == "inter-600-normal").then(|| FontFaceData {
+            face_id: face_id.into(),
+            family: "Inter".into(),
+            face_index: 0,
+            bytes: vec![0x00, 0x01, 0x00, 0x00],
+        })
+    }
+
     fn available_fonts(&self) -> Vec<String> {
         vec!["Inter".into()]
     }
@@ -523,7 +532,7 @@ fn mock_wave1_and_wave2a_traits_compile() {
             .verify_design("a.akdesign", "lint", &serde_json::Value::Null)
             .expect("verify"),
     ] {
-        assert!(!res.is_error);
+        assert!(!res.is_error());
         assert!(res.has_text_content());
     }
     assert!(
@@ -721,8 +730,12 @@ fn mcp_tool_result_strict_shape() {
         "Rendered home",
         serde_json::json!({ "nodeId": "screen.home" }),
     );
-    assert!(!ok.is_error);
+    assert!(!ok.is_error());
     assert!(ok.has_text_content());
+    assert_eq!(
+        ok.structured_content(),
+        &serde_json::json!({ "nodeId": "screen.home" })
+    );
     let ok_val: serde_json::Value =
         serde_json::from_str(&serde_json::to_string(&ok).expect("serialize ok"))
             .expect("parse ok json");
@@ -747,12 +760,12 @@ fn mcp_tool_result_strict_shape() {
         }],
         serde_json::json!({ "width": 1280, "height": 720 }),
     );
-    assert!(!ok_img.is_error);
+    assert!(!ok_img.is_error());
     assert!(ok_img.has_text_content());
-    assert_eq!(ok_img.content.len(), 2);
+    assert_eq!(ok_img.content().len(), 2);
 
     let err = McpToolResult::err(ErrorCode::NotFound, "node missing");
-    assert!(err.is_error);
+    assert!(err.is_error());
     assert!(err.has_text_content());
     let err_val: serde_json::Value =
         serde_json::from_str(&serde_json::to_string(&err).expect("serialize err"))
@@ -776,14 +789,20 @@ fn mcp_tool_result_strict_shape() {
     );
 
     let def = McpToolResult::default();
-    assert!(!def.is_error);
+    assert!(!def.is_error());
     assert!(def.has_text_content());
-    assert!(
-        serde_json::from_str::<McpToolResult>(
-            r#"{"isError":false,"content":[{"type":"text","text":"missing structured"}]}"#,
-        )
-        .is_err()
-    );
+    for invalid in [
+        r#"{"isError":false,"content":[{"type":"text","text":"missing structured"}]}"#,
+        r#"{"isError":false,"content":[],"structuredContent":{}}"#,
+        r#"{"isError":true,"content":[],"structuredContent":{"error":{"code":"NOT_FOUND"}}}"#,
+        r#"{"isError":false,"content":[{"type":"text","text":""}],"structuredContent":{}}"#,
+        r#"{"isError":false,"content":[{"type":"image","data":"AAAA","mimeType":"image/png"}],"structuredContent":{"width":10}}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<McpToolResult>(invalid).is_err(),
+            "expected invalid McpToolResult JSON to fail: {invalid}"
+        );
+    }
 }
 
 #[test]
@@ -883,6 +902,10 @@ fn shaped_glyph_run_and_artboard_contracts() {
     assert_eq!(artboard_rt.kind, NodeKind::Frame);
 
     let mut prepared = PreparedRenderData::default();
+    let face = MockWave
+        .font_face("inter-600-normal")
+        .expect("mock font_face resolves face_id");
+    prepared.font_faces.insert(face.face_id.clone(), face);
     let occ = OccurrenceId::new("screens.home/title");
     prepared.geometries.insert(
         occ.clone(),
@@ -902,6 +925,7 @@ fn shaped_glyph_run_and_artboard_contracts() {
                     font_italic: false,
                     font_size: 16.0,
                     face_id: "inter-600-normal".into(),
+                    face_index: 0,
                     line_y: -0.0,
                     text: "Hi".into(),
                     x: -0.0,
@@ -943,6 +967,13 @@ fn shaped_glyph_run_and_artboard_contracts() {
         .expect("derived_text present")
         .runs[0];
     assert_eq!(run.face_id, "inter-600-normal");
+    assert_eq!(run.face_index, 0);
+    let resolved_face = rt
+        .font_faces
+        .get(&run.face_id)
+        .expect("font face resolvable from PreparedRenderData");
+    assert_eq!(resolved_face.face_index, 0);
+    assert!(!resolved_face.bytes.is_empty());
     assert_eq!(run.font_weight, 600);
     assert!(!run.font_italic);
     assert_eq!(run.glyphs.len(), 2);

@@ -10,7 +10,7 @@ timeout_per_target_secs = 15
 provenance = "synthetic_kitchen_sink"
 blocking = true
 file = "tests/fixtures/kitchen_sink.fig"
-sha256 = "ba6f0f154b4f688c5ab1f99edfe7fc6e8180577ba2ca662457ab75c617718e71"
+sha256 = "3e9d702aeb14d9d51c95899d3a81f2616e78ae5ceb4aaca656fc1c6145174844"
 
 [suites.mode_override_ref]
 provenance = "synthetic_kitchen_sink"
@@ -33,7 +33,7 @@ file = "tests/fixtures/kitchen_sink.fig"
 node_id = "100:7"
 width = 640
 height = 480
-sha256 = "ba6f0f154b4f688c5ab1f99edfe7fc6e8180577ba2ca662457ab75c617718e71"
+sha256 = "3e9d702aeb14d9d51c95899d3a81f2616e78ae5ceb4aaca656fc1c6145174844"
 
 [[targets]]
 name = "blends-and-paints"
@@ -44,7 +44,7 @@ file = "tests/fixtures/kitchen_sink.fig"
 node_id = "100:30"
 width = 640
 height = 480
-sha256 = "ba6f0f154b4f688c5ab1f99edfe7fc6e8180577ba2ca662457ab75c617718e71"
+sha256 = "3e9d702aeb14d9d51c95899d3a81f2616e78ae5ceb4aaca656fc1c6145174844"
 
 [[targets]]
 name = "effects-and-text"
@@ -55,7 +55,7 @@ file = "tests/fixtures/kitchen_sink.fig"
 node_id = "100:72"
 width = 640
 height = 480
-sha256 = "ba6f0f154b4f688c5ab1f99edfe7fc6e8180577ba2ca662457ab75c617718e71"
+sha256 = "3e9d702aeb14d9d51c95899d3a81f2616e78ae5ceb4aaca656fc1c6145174844"
 
 [[targets]]
 name = "layout-and-grid"
@@ -66,7 +66,7 @@ file = "tests/fixtures/kitchen_sink.fig"
 node_id = "100:88"
 width = 640
 height = 480
-sha256 = "ba6f0f154b4f688c5ab1f99edfe7fc6e8180577ba2ca662457ab75c617718e71"
+sha256 = "3e9d702aeb14d9d51c95899d3a81f2616e78ae5ceb4aaca656fc1c6145174844"
 
 [[targets]]
 name = "components-and-tokens"
@@ -77,7 +77,7 @@ file = "tests/fixtures/kitchen_sink.fig"
 node_id = "100:112"
 width = 640
 height = 480
-sha256 = "ba6f0f154b4f688c5ab1f99edfe7fc6e8180577ba2ca662457ab75c617718e71"
+sha256 = "3e9d702aeb14d9d51c95899d3a81f2616e78ae5ceb4aaca656fc1c6145174844"
 
 [[targets]]
 name = "theme-dark"

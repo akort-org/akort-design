@@ -8,7 +8,7 @@ use crate::ir::resolved::{AssetStore, ParityManifest};
 use crate::ir::variable::VariableValue;
 use crate::ir::{AkDesignDocument, DocumentColorProfile, NodeId};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProjectRules {
     #[serde(default = "default_true")]
     pub strict_ids: bool,
@@ -20,6 +20,12 @@ pub struct ProjectRules {
     pub allow_orphan_assets: bool,
     #[serde(default = "default_max_matrix")]
     pub max_matrix: usize,
+    #[serde(default = "default_max_artboards_per_screen")]
+    pub max_artboards_per_screen: usize,
+    #[serde(default)]
+    pub require_tokens: bool,
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, toml::Value>,
 }
 
 fn default_true() -> bool {
@@ -34,6 +40,10 @@ fn default_max_matrix() -> usize {
     16
 }
 
+fn default_max_artboards_per_screen() -> usize {
+    1
+}
+
 impl Default for ProjectRules {
     fn default() -> Self {
         Self {
@@ -42,6 +52,9 @@ impl Default for ProjectRules {
             min_duplicate_nodes: 4,
             allow_orphan_assets: false,
             max_matrix: 16,
+            max_artboards_per_screen: 1,
+            require_tokens: false,
+            extra: BTreeMap::new(),
         }
     }
 }
@@ -61,6 +74,8 @@ pub struct ProjectManifest {
     pub viewports: BTreeMap<String, ViewportSpec>,
     #[serde(default)]
     pub parity: Option<ParityManifest>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub page_root_order: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]

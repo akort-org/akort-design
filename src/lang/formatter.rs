@@ -8,10 +8,10 @@ use crate::ir::{
     DocumentColorProfile, Effect, EffectKind, FontSpec, GradientStop, GridTrack, ImageScaleMode,
     InstanceOverride, Justify, LayoutMode, LetterSpacing, LineHeight, ListStyle, MaskKind,
     ModuleKind, NodeId, NodeKind, NodeRecord, OverrideValue, PageMeta, Paint, PaintKind,
-    ParsedModule, SharedStyle, SharedStyleKind, SizingMode, SlotDecl, SlotFill, SourceId, Stroke,
-    StrokeAlign, StrokeCap, StrokeJoin, TextAlign, TextAlignVertical, TextAutoResize, TextCase,
-    TextData, TextDecoration, TextStyle, Transform2D, UseDecl, VariableCollection, VariableType,
-    VariableValue, is_valid_source_id, normalize_f32,
+    ParsedModule, SharedStyle, SharedStyleKind, SizingMode, SlotDecl, SlotFill, SourceId,
+    SourceSpan, Stroke, StrokeAlign, StrokeCap, StrokeJoin, TextAlign, TextAlignVertical,
+    TextAutoResize, TextCase, TextData, TextDecoration, TextStyle, Transform2D, UseDecl,
+    VariableCollection, VariableType, VariableValue, is_valid_source_id, normalize_f32,
 };
 use crate::traits::DesignFormatter;
 
@@ -32,12 +32,14 @@ impl DesignFormatter for AkDesignFormatter {
     fn format(&self, doc: &AkDesignDocument) -> String {
         let empty_slots = BTreeMap::new();
         let empty_fills = BTreeMap::new();
+        let empty_spans = BTreeMap::new();
         format_inner(
             doc,
             None,
             &[],
             &empty_slots,
             &empty_fills,
+            &empty_spans,
             ModuleKind::SingleFile,
         )
     }
@@ -49,6 +51,7 @@ impl DesignFormatter for AkDesignFormatter {
             &module.uses,
             &module.slots,
             &module.slot_fills,
+            &module.spans,
             module.kind,
         ))
     }
@@ -295,6 +298,7 @@ fn format_inner(
     uses: &[UseDecl],
     slots: &BTreeMap<NodeId, Vec<SlotDecl>>,
     slot_fills: &BTreeMap<NodeId, Vec<SlotFill>>,
+    spans: &BTreeMap<NodeId, SourceSpan>,
     kind: ModuleKind,
 ) -> String {
     let mut out = String::new();
@@ -378,15 +382,13 @@ fn format_inner(
         slot_fills,
     };
 
-    if doc.pages.len() == 1 && is_implicit_default_page(&doc.pages[0]) {
-        if !doc.pages[0].root_children.is_empty() {
-            if had_section {
-                out.push('\n');
-            }
-            for root_id in &doc.pages[0].root_children {
-                if let Some(node) = doc.nodes.get(root_id) {
-                    format_node(&mut out, &ctx, node, base_indent, false);
-                }
+    if doc.pages.len() == 1 && is_implicit_default_page(&doc.pages[0], kind, spans) {
+        if had_section {
+            out.push('\n');
+        }
+        for root_id in &doc.pages[0].root_children {
+            if let Some(node) = doc.nodes.get(root_id) {
+                format_node(&mut out, &ctx, node, base_indent, None);
             }
         }
     } else if !doc.pages.is_empty() {
@@ -408,7 +410,7 @@ fn format_inner(
                 out.push('\n');
             }
             for node in roots {
-                format_node(&mut out, &ctx, node, base_indent, false);
+                format_node(&mut out, &ctx, node, base_indent, None);
             }
         }
     }
@@ -428,10 +430,35 @@ struct FormatCtx<'a> {
     slot_fills: &'a BTreeMap<NodeId, Vec<SlotFill>>,
 }
 
-fn is_implicit_default_page(page: &PageMeta) -> bool {
-    page.id.as_str() == IMPLICIT_PAGE_ID
+pub(crate) fn is_synthetic_default_page_id(id: &str) -> bool {
+    if id == IMPLICIT_PAGE_ID {
+        return true;
+    }
+    let Some(suffix) = id.strip_prefix("page.default-") else {
+        return false;
+    };
+    !suffix.is_empty()
+        && !suffix.starts_with('0')
+        && suffix.bytes().all(|b| b.is_ascii_digit())
+        && suffix.parse::<usize>().is_ok_and(|n| n >= 2)
+}
+
+fn is_implicit_default_page(
+    page: &PageMeta,
+    kind: ModuleKind,
+    spans: &BTreeMap<NodeId, SourceSpan>,
+) -> bool {
+    let valid_id = if spans.is_empty() {
+        page.id.as_str() == IMPLICIT_PAGE_ID
+    } else {
+        is_synthetic_default_page_id(page.id.as_str())
+    };
+    valid_id
         && page.name == IMPLICIT_PAGE_NAME
         && page.background.is_none()
+        && !page.root_children.is_empty()
+        && kind != ModuleKind::Page
+        && !spans.contains_key(&page.id)
 }
 
 fn variable_type_kw(var_type: VariableType) -> &'static str {
@@ -746,7 +773,7 @@ fn format_page(out: &mut String, ctx: &FormatCtx<'_>, page: &PageMeta, indent: u
         out.push_str(" {\n");
         for root_id in &page.root_children {
             if let Some(node) = ctx.doc.nodes.get(root_id) {
-                format_node(out, ctx, node, indent + 1, false);
+                format_node(out, ctx, node, indent + 1, None);
             }
         }
         push_indent(out, indent);
@@ -759,28 +786,67 @@ fn format_node(
     ctx: &FormatCtx<'_>,
     node: &NodeRecord,
     indent: usize,
-    inside_slot: bool,
+    enclosing_slot: Option<&str>,
 ) {
     push_indent(out, indent);
     let kw = node_keyword(node);
     let positional = node_positional_arg(node);
-    let _ = write!(out, "{kw} \"{}\"", escape_str(positional));
+    if let Some(pos) = positional {
+        let _ = write!(out, "{kw} \"{}\"", escape_str(pos));
+    } else {
+        out.push_str(kw);
+    }
 
     if !node.id.as_str().is_empty() {
         let _ = write!(out, " id=\"{}\"", escape_str(node.id.as_str()));
     }
 
     match node.kind {
-        NodeKind::Text | NodeKind::TextPath | NodeKind::Icon | NodeKind::Image => {
-            if node.name != positional {
+        NodeKind::Text | NodeKind::TextPath => {
+            if Some(node.name.as_str()) != positional {
                 let _ = write!(out, " name=\"{}\"", escape_str(&node.name));
             }
         }
+        NodeKind::Icon => {
+            if let Some(pos) = positional {
+                if node.name != pos {
+                    let _ = write!(out, " name=\"{}\"", escape_str(&node.name));
+                }
+            } else {
+                if !node.name.is_empty() {
+                    let _ = write!(out, " name=\"{}\"", escape_str(&node.name));
+                }
+                if node.icon_name.as_deref() == Some("") {
+                    out.push_str(" icon=\"\"");
+                }
+            }
+        }
+        NodeKind::Image => {
+            if let Some(pos) = positional {
+                if node.name != pos {
+                    let _ = write!(out, " name=\"{}\"", escape_str(&node.name));
+                }
+            } else {
+                if !node.name.is_empty() {
+                    let _ = write!(out, " name=\"{}\"", escape_str(&node.name));
+                }
+                if node.image_asset.as_deref() == Some("") {
+                    out.push_str(" asset=\"\"");
+                }
+            }
+        }
         NodeKind::Instance => {
-            if let Some(comp_id) = &node.component_id
-                && comp_id.as_str() != node.name
-            {
-                let _ = write!(out, " component=\"{}\"", escape_str(comp_id.as_str()));
+            if let Some(comp_id) = &node.component_id {
+                if comp_id.as_str().is_empty() {
+                    if !node.name.is_empty() {
+                        let _ = write!(out, " name=\"{}\"", escape_str(&node.name));
+                    }
+                    out.push_str(" component=\"\"");
+                } else if comp_id.as_str() != node.name {
+                    let _ = write!(out, " component=\"{}\"", escape_str(comp_id.as_str()));
+                }
+            } else if !node.name.is_empty() {
+                let _ = write!(out, " name=\"{}\"", escape_str(&node.name));
             }
         }
         _ => {}
@@ -855,7 +921,9 @@ fn format_node(
             out.push(']');
         }
     }
-    if !inside_slot && let Some(slot) = &node.slot_name {
+    if let Some(slot) = &node.slot_name
+        && enclosing_slot != Some(slot.as_str())
+    {
         let _ = write!(out, " slot=\"{}\"", escape_str(slot));
     }
     if !node.visible {
@@ -1112,116 +1180,302 @@ fn format_node(
         format_text_style_attrs(out, &run.style, true);
         out.push('\n');
     }
+    let mut emitted = vec![false; node.children.len()];
+    let mut explicit_claimed = vec![false; node.children.len()];
+    let mut fill_match_starts: BTreeMap<usize, usize> = BTreeMap::new();
+    let claim_slots = |claimed: &mut [bool]| {
+        let mut search_from = 0usize;
+        for s in node_slots {
+            if !s.default_children.is_empty()
+                && let Some(rel) = node.children[search_from..]
+                    .windows(s.default_children.len())
+                    .enumerate()
+                    .find_map(|(offset, w)| {
+                        let start = search_from + offset;
+                        (w == s.default_children.as_slice()
+                            && claimed[start..start + s.default_children.len()]
+                                .iter()
+                                .all(|c| !*c))
+                        .then_some(offset)
+                    })
+            {
+                let pos = search_from + rel;
+                for flag in &mut claimed[pos..pos + s.default_children.len()] {
+                    *flag = true;
+                }
+                search_from = pos + s.default_children.len();
+            }
+        }
+    };
+    let claim_fills = |claimed: &mut [bool], starts: &mut BTreeMap<usize, usize>| {
+        let mut search_from = 0usize;
+        for (k, sf) in node_slot_fills.iter().enumerate() {
+            if !sf.children.is_empty()
+                && let Some(rel) = node.children[search_from..]
+                    .windows(sf.children.len())
+                    .enumerate()
+                    .find_map(|(offset, w)| {
+                        let start = search_from + offset;
+                        (w == sf.children.as_slice()
+                            && claimed[start..start + sf.children.len()]
+                                .iter()
+                                .all(|c| !*c))
+                        .then_some(offset)
+                    })
+            {
+                let pos = search_from + rel;
+                for flag in &mut claimed[pos..pos + sf.children.len()] {
+                    *flag = true;
+                }
+                starts.insert(k, pos);
+                search_from = pos + sf.children.len();
+            }
+        }
+    };
+    if node.kind != NodeKind::Instance {
+        claim_slots(&mut explicit_claimed);
+        claim_fills(&mut explicit_claimed, &mut fill_match_starts);
+    } else {
+        claim_fills(&mut explicit_claimed, &mut fill_match_starts);
+        claim_slots(&mut explicit_claimed);
+    }
+
+    let mut loose_by_slot: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (idx, cid) in node.children.iter().enumerate() {
+        if !explicit_claimed[idx]
+            && let Some(sname) = ctx.doc.nodes.get(cid).and_then(|c| c.slot_name.as_deref())
+        {
+            loose_by_slot.entry(sname).or_default().push(idx);
+        }
+    }
+
+    let mut target_fill_for_loose: BTreeMap<&str, usize> = BTreeMap::new();
+    if node.kind == NodeKind::Instance && !loose_by_slot.is_empty() {
+        let mut last_matched: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut last_empty: BTreeMap<&str, usize> = BTreeMap::new();
+        for (k, sf) in node_slot_fills.iter().enumerate() {
+            let sname = sf.slot_name.as_str();
+            if !loose_by_slot.contains_key(sname) {
+                continue;
+            }
+            if fill_match_starts.contains_key(&k) {
+                last_matched.insert(sname, k);
+            } else if sf.children.is_empty() {
+                last_empty.insert(sname, k);
+            }
+        }
+        for &sname in loose_by_slot.keys() {
+            if let Some(&k) = last_matched.get(sname).or_else(|| last_empty.get(sname)) {
+                target_fill_for_loose.insert(sname, k);
+            }
+        }
+    }
+
+    let emit_empty_fill =
+        |out: &mut String, emitted: &mut [bool], fill_idx: usize, empty: &SlotFill| {
+            if !empty.children.is_empty() {
+                return;
+            }
+            let sname = empty.slot_name.as_str();
+            if target_fill_for_loose.get(sname) == Some(&fill_idx)
+                && let Some(loose_indices) = loose_by_slot.get(sname)
+            {
+                let pending: Vec<usize> = loose_indices
+                    .iter()
+                    .copied()
+                    .filter(|&idx| !emitted[idx])
+                    .collect();
+                if !pending.is_empty() {
+                    push_indent(out, child_indent);
+                    let _ = writeln!(out, "slot \"{}\" {{", escape_str(sname));
+                    for idx in pending {
+                        emitted[idx] = true;
+                        if let Some(slot_child) = ctx.doc.nodes.get(&node.children[idx]) {
+                            format_node(out, ctx, slot_child, child_indent + 1, Some(sname));
+                        }
+                    }
+                    push_indent(out, child_indent);
+                    out.push_str("}\n");
+                    return;
+                }
+            }
+            push_indent(out, child_indent);
+            let _ = writeln!(out, "slot \"{}\"", escape_str(sname));
+        };
+
     let mut slot_cursor = 0usize;
     let mut fill_cursor = 0usize;
     let mut i = 0usize;
     while i < node.children.len() {
+        if emitted[i] {
+            i += 1;
+            continue;
+        }
+        let remaining = &node.children[i..];
+        let matched_slot = if node.kind != NodeKind::Instance {
+            node_slots[slot_cursor..]
+                .iter()
+                .position(|s| {
+                    !s.default_children.is_empty() && remaining.starts_with(&s.default_children)
+                })
+                .map(|rel_k| {
+                    let abs_k = slot_cursor + rel_k;
+                    (false, abs_k, node_slots[abs_k].name.as_str())
+                })
+        } else {
+            None
+        };
+        let matched_fill = if matched_slot.is_none() {
+            node_slot_fills[fill_cursor..]
+                .iter()
+                .position(|sf| !sf.children.is_empty() && remaining.starts_with(&sf.children))
+                .map(|rel_k| {
+                    let abs_k = fill_cursor + rel_k;
+                    (true, abs_k, node_slot_fills[abs_k].slot_name.as_str())
+                })
+        } else {
+            None
+        };
+        let matched = matched_slot.or(matched_fill).or_else(|| {
+            if node.kind == NodeKind::Instance {
+                node_slots[slot_cursor..]
+                    .iter()
+                    .position(|s| {
+                        !s.default_children.is_empty() && remaining.starts_with(&s.default_children)
+                    })
+                    .map(|rel_k| {
+                        let abs_k = slot_cursor + rel_k;
+                        (false, abs_k, node_slots[abs_k].name.as_str())
+                    })
+            } else {
+                None
+            }
+        });
+
+        if let Some((is_fill, abs_k, slot_name)) = matched {
+            let run_len = if is_fill {
+                for (k, empty) in node_slot_fills[fill_cursor..abs_k].iter().enumerate() {
+                    emit_empty_fill(out, &mut emitted, fill_cursor + k, empty);
+                }
+                fill_cursor = abs_k + 1;
+                node_slot_fills[abs_k].children.len()
+            } else {
+                for empty in &node_slots[slot_cursor..abs_k] {
+                    if empty.default_children.is_empty() {
+                        push_indent(out, child_indent);
+                        let _ = writeln!(out, "slot \"{}\"", escape_str(&empty.name));
+                    }
+                }
+                slot_cursor = abs_k + 1;
+                node_slots[abs_k].default_children.len()
+            };
+            let attached_loose = if is_fill && target_fill_for_loose.get(slot_name) == Some(&abs_k)
+            {
+                loose_by_slot.get(slot_name).map(Vec::as_slice)
+            } else {
+                None
+            };
+            let mut grouped_indices = Vec::new();
+            if let Some(loose_indices) = attached_loose {
+                for &idx in loose_indices {
+                    if idx < i && !emitted[idx] {
+                        grouped_indices.push(idx);
+                    }
+                }
+            }
+            grouped_indices.extend(i..i + run_len);
+            if let Some(loose_indices) = attached_loose {
+                for &idx in loose_indices {
+                    if idx >= i + run_len && !emitted[idx] {
+                        grouped_indices.push(idx);
+                    }
+                }
+            }
+            push_indent(out, child_indent);
+            let _ = writeln!(out, "slot \"{}\" {{", escape_str(slot_name));
+            for idx in grouped_indices {
+                emitted[idx] = true;
+                if let Some(slot_child) = ctx.doc.nodes.get(&node.children[idx]) {
+                    format_node(out, ctx, slot_child, child_indent + 1, Some(slot_name));
+                }
+            }
+            push_indent(out, child_indent);
+            out.push_str("}\n");
+            i += run_len;
+            continue;
+        }
+
         let Some(child) = ctx.doc.nodes.get(&node.children[i]) else {
+            emitted[i] = true;
             i += 1;
             continue;
         };
         if let Some(slot_name) = child.slot_name.as_deref() {
-            let remaining = &node.children[i..];
-            let matched_slot = if node.kind != NodeKind::Instance {
-                node_slots[slot_cursor..]
-                    .iter()
-                    .position(|s| {
-                        s.name == slot_name
-                            && !s.default_children.is_empty()
-                            && remaining.starts_with(&s.default_children)
-                    })
-                    .map(|rel_k| (false, slot_cursor + rel_k))
-            } else {
-                None
-            };
-            let matched_fill = if matched_slot.is_none() {
-                node_slot_fills[fill_cursor..]
-                    .iter()
-                    .position(|sf| {
-                        sf.slot_name == slot_name
-                            && !sf.children.is_empty()
-                            && remaining.starts_with(&sf.children)
-                    })
-                    .map(|rel_k| (true, fill_cursor + rel_k))
-            } else {
-                None
-            };
-            let matched = matched_slot.or(matched_fill).or_else(|| {
-                if node.kind == NodeKind::Instance {
-                    node_slots[slot_cursor..]
-                        .iter()
-                        .position(|s| {
-                            s.name == slot_name
-                                && !s.default_children.is_empty()
-                                && remaining.starts_with(&s.default_children)
-                        })
-                        .map(|rel_k| (false, slot_cursor + rel_k))
-                } else {
-                    None
+            if node.kind == NodeKind::Instance {
+                if target_fill_for_loose.contains_key(slot_name) {
+                    i += 1;
+                    continue;
                 }
-            });
-
-            if let Some((is_fill, abs_k)) = matched {
-                let run_len = if is_fill {
-                    for empty in &node_slot_fills[fill_cursor..abs_k] {
-                        if empty.children.is_empty() {
-                            push_indent(out, child_indent);
-                            let _ = writeln!(out, "slot \"{}\"", escape_str(&empty.slot_name));
-                        }
-                    }
-                    fill_cursor = abs_k + 1;
-                    node_slot_fills[abs_k].children.len()
+                let grouped_indices: Vec<usize> = loose_by_slot
+                    .get(slot_name)
+                    .map(|indices| {
+                        indices
+                            .iter()
+                            .copied()
+                            .filter(|&idx| !emitted[idx])
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let grouped_indices = if grouped_indices.is_empty() {
+                    vec![i]
                 } else {
-                    for empty in &node_slots[slot_cursor..abs_k] {
-                        if empty.default_children.is_empty() {
-                            push_indent(out, child_indent);
-                            let _ = writeln!(out, "slot \"{}\"", escape_str(&empty.name));
-                        }
-                    }
-                    slot_cursor = abs_k + 1;
-                    node_slots[abs_k].default_children.len()
+                    grouped_indices
                 };
                 push_indent(out, child_indent);
                 let _ = writeln!(out, "slot \"{}\" {{", escape_str(slot_name));
-                for cid in &node.children[i..i + run_len] {
-                    if let Some(slot_child) = ctx.doc.nodes.get(cid) {
-                        format_node(out, ctx, slot_child, child_indent + 1, true);
+                for idx in grouped_indices {
+                    emitted[idx] = true;
+                    if let Some(slot_child) = ctx.doc.nodes.get(&node.children[idx]) {
+                        format_node(out, ctx, slot_child, child_indent + 1, Some(slot_name));
                     }
                 }
                 push_indent(out, child_indent);
                 out.push_str("}\n");
-                i += run_len;
-            } else {
-                let run_start = i;
                 i += 1;
-                while i < node.children.len() {
-                    let cid = &node.children[i];
-                    let same_slot = ctx.doc.nodes.get(cid).and_then(|c| c.slot_name.as_deref())
-                        == Some(slot_name);
-                    let starts_explicit = node_slots[slot_cursor..]
-                        .iter()
-                        .any(|s| s.default_children.first() == Some(cid))
-                        || node_slot_fills[fill_cursor..]
-                            .iter()
-                            .any(|sf| sf.children.first() == Some(cid));
-                    if same_slot && !starts_explicit {
-                        i += 1;
+            } else {
+                let mut grouped_indices = vec![i];
+                let mut j = i + 1;
+                while j < node.children.len() {
+                    if !emitted[j]
+                        && !explicit_claimed[j]
+                        && ctx
+                            .doc
+                            .nodes
+                            .get(&node.children[j])
+                            .and_then(|c| c.slot_name.as_deref())
+                            == Some(slot_name)
+                    {
+                        grouped_indices.push(j);
+                        j += 1;
                     } else {
                         break;
                     }
                 }
                 push_indent(out, child_indent);
                 let _ = writeln!(out, "slot \"{}\" {{", escape_str(slot_name));
-                for cid in &node.children[run_start..i] {
-                    if let Some(slot_child) = ctx.doc.nodes.get(cid) {
-                        format_node(out, ctx, slot_child, child_indent + 1, true);
+                for idx in grouped_indices {
+                    emitted[idx] = true;
+                    if let Some(slot_child) = ctx.doc.nodes.get(&node.children[idx]) {
+                        format_node(out, ctx, slot_child, child_indent + 1, Some(slot_name));
                     }
                 }
                 push_indent(out, child_indent);
                 out.push_str("}\n");
+                i = j;
             }
         } else {
-            format_node(out, ctx, child, child_indent, false);
+            emitted[i] = true;
+            format_node(out, ctx, child, child_indent, None);
             i += 1;
         }
     }
@@ -1231,11 +1485,8 @@ fn format_node(
             let _ = writeln!(out, "slot \"{}\"", escape_str(&empty.name));
         }
     }
-    for empty in &node_slot_fills[fill_cursor..] {
-        if empty.children.is_empty() {
-            push_indent(out, child_indent);
-            let _ = writeln!(out, "slot \"{}\"", escape_str(&empty.slot_name));
-        }
+    for (k, empty) in node_slot_fills[fill_cursor..].iter().enumerate() {
+        emit_empty_fill(out, &mut emitted, fill_cursor + k, empty);
     }
 
     push_indent(out, indent);
@@ -1266,17 +1517,22 @@ fn node_keyword(node: &NodeRecord) -> &'static str {
     }
 }
 
-fn node_positional_arg(node: &NodeRecord) -> &str {
+fn node_positional_arg(node: &NodeRecord) -> Option<&str> {
     match node.kind {
-        NodeKind::Text | NodeKind::TextPath => node
-            .text
+        NodeKind::Text | NodeKind::TextPath => Some(
+            node.text
+                .as_ref()
+                .map(|t| t.content.as_str())
+                .unwrap_or(node.name.as_str()),
+        ),
+        NodeKind::Icon => node.icon_name.as_deref().filter(|s| !s.is_empty()),
+        NodeKind::Image => node.image_asset.as_deref().filter(|s| !s.is_empty()),
+        NodeKind::Instance => node
+            .component_id
             .as_ref()
-            .map(|t| t.content.as_str())
-            .unwrap_or(node.name.as_str()),
-        NodeKind::Icon => node.icon_name.as_deref().unwrap_or(node.name.as_str()),
-        NodeKind::Image => node.image_asset.as_deref().unwrap_or(node.name.as_str()),
-        NodeKind::Instance => node.name.as_str(),
-        _ => node.name.as_str(),
+            .is_some_and(|c| !c.as_str().is_empty())
+            .then_some(node.name.as_str()),
+        _ => Some(node.name.as_str()),
     }
 }
 

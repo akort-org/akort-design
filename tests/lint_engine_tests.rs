@@ -4,12 +4,18 @@ use std::collections::BTreeMap;
 
 use akort_design::ir::{
     AkDesignDocument, AutoLayout, BlendMode, ColorRgba, CornerRadii, ExpandedInstance, FontSpec,
-    GradientStop, LayoutBox, LayoutMode, LintSeverity, NodeId, NodeKind, NodeRecord, OccurrenceId,
-    Padding, PageMeta, Paint, PaintKind, ProjectSourceIndex, ResolvedStyleSnapshot, ResolvedView,
-    SharedStyle, SharedStyleKind, SourceSpan, Stroke, TextData, TextRun, TextStyle, Transform2D,
-    VariableValue,
+    GradientStop, LayoutBox, LayoutMode, LintSeverity, ModuleKind, NodeId, NodeKind, NodeRecord,
+    OccurrenceId, Padding, PageMeta, Paint, PaintKind, ParseMode, ParsedModule, ProjectManifest,
+    ProjectSourceIndex, ResolvedStyleSnapshot, ResolvedView, SharedStyle, SharedStyleKind,
+    SourceSpan, Stroke, TextData, TextRun, TextStyle, Transform2D, UseDecl, VariableCollection,
+    VariableDef, VariableMode, VariableType, VariableValue,
 };
+use akort_design::lang::{AkDesignFormatter, AkDesignParser};
 use akort_design::limits::{MAX_OVERLAP_CHECKS, MAX_OVERLAP_REPORTS};
+use akort_design::linker::{LoadedManifest, LoadedModule, ProjectGraph, link_project};
+use akort_design::lint::autofix::{
+    apply_fix_plan_to_modules, generate_fix_plan_for_linked_project, generate_fix_plan_for_modules,
+};
 use akort_design::lint::{
     LintConfig, LintPreset, OPENPENCIL_RULE_IDS, OverrideEligibility, RULE_CONSISTENT_RADIUS,
     RULE_CONSISTENT_SPACING, RULE_CONSISTENT_TYPOGRAPHY, RULE_MAX_NESTING_DEPTH,
@@ -21,6 +27,7 @@ use akort_design::lint::{
     detect_overlaps, generate_fix_plan, is_large_text, is_valid_kebab_name, lint_view,
     to_kebab_case,
 };
+use akort_design::traits::DesignFormatter;
 
 fn solid_paint(color: ColorRgba) -> Paint {
     Paint {
@@ -1940,4 +1947,537 @@ fn pixel_autofix_never_writes_world_coords_to_local_transform() {
         "must omit positional transform ops when parent auto-layout controls child placement: {:?}",
         plan.ops
     );
+}
+
+fn make_color_collection(name: &str, var_name: &str, color: ColorRgba) -> VariableCollection {
+    let mut vars = BTreeMap::new();
+    vars.insert(
+        var_name.to_owned(),
+        VariableDef {
+            name: var_name.to_owned(),
+            var_type: VariableType::Color,
+            values_by_mode: BTreeMap::from([("default".to_owned(), VariableValue::Color(color))]),
+            description: None,
+        },
+    );
+    VariableCollection {
+        name: name.to_owned(),
+        default_mode: "default".to_owned(),
+        modes: vec![VariableMode {
+            id: "default".to_owned(),
+            name: "default".to_owned(),
+        }],
+        variables: vars,
+    }
+}
+
+#[test]
+fn f21_fully_covered_runs_suppress_unused_default_style_issues() {
+    let (mut doc, mut res) = make_doc_with_page(Some(white()));
+
+    // Unused default style (white on white, 6px) fully covered by valid dark 16px runs.
+    let fully_covered = NodeRecord {
+        id: NodeId::new("covered-ok"),
+        name: "CoveredOk".to_owned(),
+        kind: NodeKind::Text,
+        width: 160.0,
+        height: 24.0,
+        text: Some(TextData {
+            content: "Hello World".to_owned(),
+            default_style: TextStyle {
+                font: FontSpec::default(),
+                font_size: 6.0,
+                color: Some(white()),
+                ..TextStyle::default()
+            },
+            runs: vec![
+                TextRun {
+                    start: 0,
+                    end: 5,
+                    style: TextStyle {
+                        font: FontSpec::default(),
+                        font_size: 16.0,
+                        color: Some(black()),
+                        ..TextStyle::default()
+                    },
+                },
+                TextRun {
+                    start: 5,
+                    end: 11,
+                    style: TextStyle {
+                        font: FontSpec::default(),
+                        font_size: 16.0,
+                        color: Some(black()),
+                        ..TextStyle::default()
+                    },
+                },
+            ],
+            ..TextData::default()
+        }),
+        ..NodeRecord::default()
+    };
+
+    // Partial coverage leaves "World" uncovered so default style (white on white, 6px) must trigger.
+    let partial = NodeRecord {
+        id: NodeId::new("partial-bad"),
+        name: "PartialBad".to_owned(),
+        kind: NodeKind::Text,
+        width: 160.0,
+        height: 24.0,
+        text: Some(TextData {
+            content: "Hello World".to_owned(),
+            default_style: TextStyle {
+                font: FontSpec::default(),
+                font_size: 6.0,
+                color: Some(white()),
+                ..TextStyle::default()
+            },
+            runs: vec![TextRun {
+                start: 0,
+                end: 5,
+                style: TextStyle {
+                    font: FontSpec::default(),
+                    font_size: 16.0,
+                    color: Some(black()),
+                    ..TextStyle::default()
+                },
+            }],
+            ..TextData::default()
+        }),
+        ..NodeRecord::default()
+    };
+
+    // Full coverage where one covering run fails contrast and min-text-size must still report it.
+    let failing_run = NodeRecord {
+        id: NodeId::new("covered-run-bad"),
+        name: "CoveredRunBad".to_owned(),
+        kind: NodeKind::Text,
+        width: 160.0,
+        height: 24.0,
+        text: Some(TextData {
+            content: "Hello World".to_owned(),
+            default_style: TextStyle {
+                font: FontSpec::default(),
+                font_size: 16.0,
+                color: Some(black()),
+                ..TextStyle::default()
+            },
+            runs: vec![
+                TextRun {
+                    start: 0,
+                    end: 5,
+                    style: TextStyle {
+                        font: FontSpec::default(),
+                        font_size: 16.0,
+                        color: Some(black()),
+                        ..TextStyle::default()
+                    },
+                },
+                TextRun {
+                    start: 5,
+                    end: 11,
+                    style: TextStyle {
+                        font: FontSpec::default(),
+                        font_size: 8.0,
+                        color: Some(ColorRgba::new(0.85, 0.85, 0.85, 1.0)),
+                        ..TextStyle::default()
+                    },
+                },
+            ],
+            ..TextData::default()
+        }),
+        ..NodeRecord::default()
+    };
+
+    // Misaligned UTF-8 run boundaries on multi-byte content must not panic.
+    let utf8_misaligned = NodeRecord {
+        id: NodeId::new("utf8-safe"),
+        name: "Utf8Safe".to_owned(),
+        kind: NodeKind::Text,
+        width: 120.0,
+        height: 24.0,
+        text: Some(TextData {
+            content: "élan".to_owned(),
+            default_style: TextStyle {
+                font: FontSpec::default(),
+                font_size: 6.0,
+                color: Some(white()),
+                ..TextStyle::default()
+            },
+            runs: vec![TextRun {
+                start: 1,
+                end: 99,
+                style: TextStyle {
+                    font: FontSpec::default(),
+                    font_size: 16.0,
+                    color: Some(black()),
+                    ..TextStyle::default()
+                },
+            }],
+            ..TextData::default()
+        }),
+        ..NodeRecord::default()
+    };
+
+    insert_node(&mut doc, &mut res, fully_covered, Some("page-1"), None);
+    insert_node(&mut doc, &mut res, partial, Some("page-1"), None);
+    insert_node(&mut doc, &mut res, failing_run, Some("page-1"), None);
+    insert_node(&mut doc, &mut res, utf8_misaligned, Some("page-1"), None);
+
+    let mut cfg = LintConfig::default();
+    for &id in OPENPENCIL_RULE_IDS {
+        if id != RULE_WCAG_CONTRAST && id != RULE_MIN_TEXT_SIZE {
+            cfg.disabled_rules.insert(id.to_owned());
+        }
+    }
+    cfg.disabled_rules
+        .insert(RULE_PREFER_EXISTING_COMPONENT.to_owned());
+    cfg.disabled_rules
+        .insert(RULE_NO_DUPLICATE_SUBTREE.to_owned());
+
+    let report = lint_view(&doc, &res, None, &cfg);
+
+    assert!(
+        !report.issues.iter().any(|i| {
+            i.node_id.as_deref() == Some("covered-ok")
+                && (i.rule == RULE_WCAG_CONTRAST || i.rule == RULE_MIN_TEXT_SIZE)
+        }),
+        "fully covered runs must suppress unused default_style diagnostics: {:?}",
+        report.issues
+    );
+    assert!(
+        report
+            .issues
+            .iter()
+            .any(|i| i.node_id.as_deref() == Some("partial-bad") && i.rule == RULE_WCAG_CONTRAST),
+        "partial coverage must still check default_style contrast: {:?}",
+        report.issues
+    );
+    assert!(
+        report
+            .issues
+            .iter()
+            .any(|i| i.node_id.as_deref() == Some("partial-bad") && i.rule == RULE_MIN_TEXT_SIZE),
+        "partial coverage must still check default_style font size: {:?}",
+        report.issues
+    );
+    assert!(
+        report.issues.iter().any(|i| {
+            i.node_id.as_deref() == Some("covered-run-bad")
+                && i.rule == RULE_WCAG_CONTRAST
+                && i.message.contains("span[1]")
+        }),
+        "failing covering run must report wcag-contrast: {:?}",
+        report.issues
+    );
+    assert!(
+        report.issues.iter().any(|i| {
+            i.node_id.as_deref() == Some("covered-run-bad") && i.rule == RULE_MIN_TEXT_SIZE
+        }),
+        "failing covering run must report min-text-size: {:?}",
+        report.issues
+    );
+    assert!(
+        !report
+            .issues
+            .iter()
+            .any(|i| i.node_id.as_deref() == Some("utf8-safe")),
+        "misaligned run covering all chars must not panic or false-positive: {:?}",
+        report.issues
+    );
+}
+
+#[test]
+fn f22_module_aware_autofix_rewrites_alias_local_and_skips_unimported() {
+    let imported_color = ColorRgba::from_hex("#1d4ed8").expect("imported hex");
+    let local_color = ColorRgba::from_hex("#059669").expect("local hex");
+    let unimported_color = ColorRgba::from_hex("#9333ea").expect("unimported hex");
+
+    let mut colors_doc = AkDesignDocument::default();
+    colors_doc.collections.insert(
+        "Colors".to_owned(),
+        make_color_collection("Colors", "primary", imported_color),
+    );
+    let colors_mod = ParsedModule {
+        kind: ModuleKind::Token,
+        rel_path: "tokens/colors.akdesign".to_owned(),
+        document: colors_doc,
+        ..ParsedModule::default()
+    };
+
+    let mut other_doc = AkDesignDocument::default();
+    other_doc.collections.insert(
+        "OtherColors".to_owned(),
+        make_color_collection("OtherColors", "unimported", unimported_color),
+    );
+    let other_mod = ParsedModule {
+        kind: ModuleKind::Token,
+        rel_path: "tokens/other.akdesign".to_owned(),
+        document: other_doc,
+        ..ParsedModule::default()
+    };
+
+    let root_id = NodeId::new("home-root");
+    let imported_id = NodeId::new("imported-box");
+    let local_id = NodeId::new("local-box");
+    let unimported_id = NodeId::new("unimported-box");
+
+    let mut home_doc = AkDesignDocument::default();
+    home_doc.collections.insert(
+        "LocalColors".to_owned(),
+        make_color_collection("LocalColors", "local_accent", local_color),
+    );
+    home_doc.nodes.insert(
+        root_id.clone(),
+        NodeRecord {
+            id: root_id.clone(),
+            name: "HomeScreen".to_owned(),
+            kind: NodeKind::Frame,
+            is_artboard: true,
+            width: 390.0,
+            height: 844.0,
+            children: vec![imported_id.clone(), local_id.clone(), unimported_id.clone()],
+            ..NodeRecord::default()
+        },
+    );
+    for (id, name, color) in [
+        (&imported_id, "ImportedBox", imported_color),
+        (&local_id, "LocalBox", local_color),
+        (&unimported_id, "UnimportedBox", unimported_color),
+    ] {
+        home_doc.nodes.insert(
+            id.clone(),
+            NodeRecord {
+                id: id.clone(),
+                parent: Some(root_id.clone()),
+                name: name.to_owned(),
+                kind: NodeKind::Frame,
+                fills: vec![solid_paint(color)],
+                width: 100.0,
+                height: 40.0,
+                ..NodeRecord::default()
+            },
+        );
+    }
+    let home_mod = ParsedModule {
+        kind: ModuleKind::Screen,
+        rel_path: "screens/home.akdesign".to_owned(),
+        uses: vec![UseDecl {
+            module_path: "tokens/colors.akdesign".to_owned(),
+            alias: "theme".to_owned(),
+            span: None,
+        }],
+        document: home_doc,
+        ..ParsedModule::default()
+    };
+
+    let manifest = LoadedManifest {
+        manifest: ProjectManifest {
+            name: "f22-test".to_owned(),
+            default_mode: Some("default".to_owned()),
+            ..ProjectManifest::default()
+        },
+        max_artboards_per_screen: 8,
+        require_tokens: false,
+        manifest_path: None,
+        manifest_sha256: None,
+        is_single_file: false,
+    };
+
+    let mut graph_modules = BTreeMap::new();
+    for (path, kind, parsed) in [
+        (
+            "tokens/colors.akdesign",
+            ModuleKind::Token,
+            colors_mod.clone(),
+        ),
+        (
+            "tokens/other.akdesign",
+            ModuleKind::Token,
+            other_mod.clone(),
+        ),
+        (
+            "screens/home.akdesign",
+            ModuleKind::Screen,
+            home_mod.clone(),
+        ),
+    ] {
+        graph_modules.insert(
+            path.to_owned(),
+            LoadedModule {
+                rel_path: path.to_owned(),
+                kind,
+                sha256: String::new(),
+                byte_len: 0,
+                parsed,
+            },
+        );
+    }
+    let graph = ProjectGraph {
+        manifest: manifest.clone(),
+        entrypoint: "screens/home.akdesign".to_owned(),
+        modules: graph_modules,
+        topo_order: vec![
+            "tokens/colors.akdesign".to_owned(),
+            "tokens/other.akdesign".to_owned(),
+            "screens/home.akdesign".to_owned(),
+        ],
+        preservation: None,
+        sidecar_digests: BTreeMap::new(),
+        asset_digests: BTreeMap::new(),
+        total_files: 3,
+        total_bytes: 0,
+    };
+
+    let linked = link_project(graph).expect("link initial project");
+    let mut resolved = ResolvedView::default();
+    resolved.tokens.values.insert(
+        "Colors.primary".to_owned(),
+        VariableValue::Color(imported_color),
+    );
+    resolved.tokens.values.insert(
+        "LocalColors.local_accent".to_owned(),
+        VariableValue::Color(local_color),
+    );
+    resolved.tokens.values.insert(
+        "OtherColors.unimported".to_owned(),
+        VariableValue::Color(unimported_color),
+    );
+    mirror_subtree_into_resolved(&linked.document, &mut resolved, &root_id, None);
+
+    let cfg = config_only(RULE_NO_HARDCODED_COLORS);
+    let report = lint_view(
+        &linked.document,
+        &resolved,
+        Some(&linked.source_index),
+        &cfg,
+    );
+
+    let mut modules_map = BTreeMap::from([
+        ("tokens/colors.akdesign".to_owned(), colors_mod.clone()),
+        ("tokens/other.akdesign".to_owned(), other_mod.clone()),
+        ("screens/home.akdesign".to_owned(), home_mod),
+    ]);
+    let mod_plan = generate_fix_plan_for_modules(
+        &linked.document,
+        &resolved,
+        &report.issues,
+        Some(&linked.source_index),
+        &modules_map,
+        &cfg,
+    );
+    let linked_plan =
+        generate_fix_plan_for_linked_project(&linked, &resolved, &report.issues, &cfg);
+    assert_eq!(mod_plan, linked_plan);
+
+    let imported_op = mod_plan
+        .ops
+        .iter()
+        .find(|op| op.node_id == imported_id && op.property == "fills.0.token_ref")
+        .expect("imported color fix op");
+    assert_eq!(imported_op.replacement, serde_json::json!("theme.primary"));
+
+    let local_op = mod_plan
+        .ops
+        .iter()
+        .find(|op| op.node_id == local_id && op.property == "fills.0.token_ref")
+        .expect("local color fix op");
+    assert_eq!(local_op.replacement, serde_json::json!("local_accent"));
+
+    assert!(
+        !mod_plan.ops.iter().any(|op| op.node_id == unimported_id),
+        "unimported token must not emit an invalid fix op: {:?}",
+        mod_plan.ops
+    );
+
+    let applied =
+        apply_fix_plan_to_modules(&mut modules_map, Some(&linked.source_index), &mod_plan);
+    assert_eq!(applied, 2);
+
+    let formatter = AkDesignFormatter::new();
+    let home_src = formatter
+        .format_module(&modules_map["screens/home.akdesign"])
+        .expect("format updated home screen");
+    assert!(
+        home_src.contains("$theme.primary"),
+        "formatted module must use alias ref `$theme.primary`: {home_src}"
+    );
+    assert!(
+        home_src.contains("$local_accent"),
+        "formatted module must use local ref `$local_accent`: {home_src}"
+    );
+    assert!(
+        !home_src.contains("$Colors.primary"),
+        "formatted module must not emit global `$Colors.primary`: {home_src}"
+    );
+    assert!(
+        !home_src.contains("$LocalColors.local_accent"),
+        "formatted module must not emit redundant `$LocalColors.local_accent`: {home_src}"
+    );
+    assert!(
+        !home_src.contains("$OtherColors.unimported"),
+        "formatted module must not emit unimported `$OtherColors.unimported`: {home_src}"
+    );
+
+    let mut reparsed_home = AkDesignParser::new()
+        .parse_with_file(&home_src, Some("screens/home.akdesign"), ParseMode::Strict)
+        .expect("re-parse formatted home screen");
+    reparsed_home.kind = ModuleKind::Screen;
+    reparsed_home.rel_path = "screens/home.akdesign".to_owned();
+
+    let updated_graph = ProjectGraph {
+        manifest,
+        entrypoint: "screens/home.akdesign".to_owned(),
+        modules: BTreeMap::from([
+            (
+                "tokens/colors.akdesign".to_owned(),
+                LoadedModule {
+                    rel_path: "tokens/colors.akdesign".to_owned(),
+                    kind: ModuleKind::Token,
+                    sha256: String::new(),
+                    byte_len: 0,
+                    parsed: colors_mod,
+                },
+            ),
+            (
+                "tokens/other.akdesign".to_owned(),
+                LoadedModule {
+                    rel_path: "tokens/other.akdesign".to_owned(),
+                    kind: ModuleKind::Token,
+                    sha256: String::new(),
+                    byte_len: 0,
+                    parsed: other_mod,
+                },
+            ),
+            (
+                "screens/home.akdesign".to_owned(),
+                LoadedModule {
+                    rel_path: "screens/home.akdesign".to_owned(),
+                    kind: ModuleKind::Screen,
+                    sha256: String::new(),
+                    byte_len: home_src.len(),
+                    parsed: reparsed_home,
+                },
+            ),
+        ]),
+        topo_order: vec![
+            "tokens/colors.akdesign".to_owned(),
+            "tokens/other.akdesign".to_owned(),
+            "screens/home.akdesign".to_owned(),
+        ],
+        preservation: None,
+        sidecar_digests: BTreeMap::new(),
+        asset_digests: BTreeMap::new(),
+        total_files: 3,
+        total_bytes: home_src.len(),
+    };
+    let relinked = link_project(updated_graph).expect("re-link updated project cleanly");
+    assert!(matches!(
+        &relinked.document.nodes[&imported_id].fills[0].kind,
+        PaintKind::Solid { token_ref: Some(tok), .. } if tok == "Colors.primary"
+    ));
+    assert!(matches!(
+        &relinked.document.nodes[&local_id].fills[0].kind,
+        PaintKind::Solid { token_ref: Some(tok), .. } if tok == "LocalColors.local_accent"
+    ));
 }

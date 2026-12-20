@@ -1324,3 +1324,378 @@ fn metadata_xml_resolves_nested_slot_fill_and_child_expanded_paths() {
         "expected instance subtree fill-badge bounds:\n{inst_xml}"
     );
 }
+
+#[test]
+fn slot_anchor_places_empty_slot_fills_inside_nested_frame_at_fractional_position() {
+    use akort_design::scene::tree::slot_anchor_override;
+
+    let mut comp = make_node("modal-comp", NodeKind::Component, "Modal");
+    comp.children = vec![NodeId::new("body-wrap")];
+
+    let mut body_wrap = make_node("body-wrap", NodeKind::Frame, "BodyWrap");
+    body_wrap.parent = Some(NodeId::new("modal-comp"));
+    body_wrap.children = vec![NodeId::new("before"), NodeId::new("after")];
+    body_wrap.instance_overrides = vec![slot_anchor_override("body", "P")];
+
+    let mut before = make_node("before", NodeKind::Text, "Before");
+    before.parent = Some(NodeId::new("body-wrap"));
+    before.order_key = "H".to_owned();
+
+    let mut after = make_node("after", NodeKind::Text, "After");
+    after.parent = Some(NodeId::new("body-wrap"));
+    after.order_key = "X".to_owned();
+
+    let mut inst_filled = make_node("inst", NodeKind::Instance, "Filled");
+    inst_filled.parent = Some(NodeId::new("page-1"));
+    inst_filled.component_id = Some(NodeId::new("modal-comp"));
+    inst_filled.children = vec![NodeId::new("fill-1"), NodeId::new("fill-2")];
+
+    let mut fill_1 = make_node("fill-1", NodeKind::Text, "Fill 1");
+    fill_1.parent = Some(NodeId::new("inst"));
+    fill_1.slot_name = Some("body".to_owned());
+
+    let mut fill_2 = make_node("fill-2", NodeKind::Text, "Fill 2");
+    fill_2.parent = Some(NodeId::new("inst"));
+    fill_2.slot_name = Some("body".to_owned());
+
+    let mut inst_unfilled = make_node("inst-unfilled", NodeKind::Instance, "Unfilled");
+    inst_unfilled.parent = Some(NodeId::new("page-1"));
+    inst_unfilled.component_id = Some(NodeId::new("modal-comp"));
+
+    let mut inst_cleared = make_node("inst-cleared", NodeKind::Instance, "Cleared");
+    inst_cleared.parent = Some(NodeId::new("page-1"));
+    inst_cleared.component_id = Some(NodeId::new("modal-comp"));
+    inst_cleared.instance_overrides = vec![InstanceOverride {
+        target_path: "__akort_empty_slot__:body".to_owned(),
+        value: OverrideValue::Property(serde_json::Value::Array(Vec::new())),
+    }];
+
+    let mut doc = AkDesignDocument {
+        name: "SlotAnchor".to_owned(),
+        pages: vec![PageMeta {
+            id: NodeId::new("page-1"),
+            name: "Main".to_owned(),
+            background: None,
+            root_children: vec![
+                NodeId::new("inst"),
+                NodeId::new("inst-unfilled"),
+                NodeId::new("inst-cleared"),
+            ],
+        }],
+        ..AkDesignDocument::default()
+    };
+    for n in [
+        comp,
+        body_wrap,
+        before,
+        after,
+        inst_filled,
+        fill_1,
+        fill_2,
+        inst_unfilled,
+        inst_cleared,
+    ] {
+        doc.nodes.insert(n.id.clone(), n);
+    }
+
+    let expanded = expand_scene(&doc, &NodeId::new("page-1")).expect("expand scene");
+
+    assert_eq!(
+        expanded[&OccurrenceId::new("inst")].children,
+        vec![OccurrenceId::new("inst/body-wrap")],
+        "filled slot children must not be appended to the instance root"
+    );
+    assert_eq!(
+        expanded[&OccurrenceId::new("inst/body-wrap")].children,
+        vec![
+            OccurrenceId::new("inst/body-wrap/before"),
+            OccurrenceId::new("inst/body-wrap/fill-1"),
+            OccurrenceId::new("inst/body-wrap/fill-2"),
+            OccurrenceId::new("inst/body-wrap/after"),
+        ]
+    );
+
+    assert_eq!(
+        expanded[&OccurrenceId::new("inst-unfilled")].children,
+        vec![OccurrenceId::new("inst-unfilled/body-wrap")]
+    );
+    assert_eq!(
+        expanded[&OccurrenceId::new("inst-unfilled/body-wrap")].children,
+        vec![
+            OccurrenceId::new("inst-unfilled/body-wrap/before"),
+            OccurrenceId::new("inst-unfilled/body-wrap/after"),
+        ]
+    );
+
+    assert_eq!(
+        expanded[&OccurrenceId::new("inst-cleared")].children,
+        vec![OccurrenceId::new("inst-cleared/body-wrap")]
+    );
+    assert_eq!(
+        expanded[&OccurrenceId::new("inst-cleared/body-wrap")].children,
+        vec![
+            OccurrenceId::new("inst-cleared/body-wrap/before"),
+            OccurrenceId::new("inst-cleared/body-wrap/after"),
+        ]
+    );
+}
+
+#[test]
+fn repeated_empty_slot_anchor_across_sibling_containers_expands_once() {
+    use akort_design::scene::tree::slot_anchor_override;
+
+    let mut comp = make_node("comp", NodeKind::Component, "Comp");
+    comp.children = vec![NodeId::new("first-wrap"), NodeId::new("second-wrap")];
+
+    let mut first_wrap = make_node("first-wrap", NodeKind::Frame, "FirstWrap");
+    first_wrap.parent = Some(NodeId::new("comp"));
+    first_wrap.children = vec![NodeId::new("before-1"), NodeId::new("after-1")];
+    first_wrap.instance_overrides = vec![
+        slot_anchor_override("body", "P"),
+        slot_anchor_override("footer", ""),
+    ];
+
+    let mut before_1 = make_node("before-1", NodeKind::Text, "Before 1");
+    before_1.parent = Some(NodeId::new("first-wrap"));
+    before_1.order_key = "H".to_owned();
+
+    let mut after_1 = make_node("after-1", NodeKind::Text, "After 1");
+    after_1.parent = Some(NodeId::new("first-wrap"));
+    after_1.order_key = "X".to_owned();
+
+    let mut second_wrap = make_node("second-wrap", NodeKind::Frame, "SecondWrap");
+    second_wrap.parent = Some(NodeId::new("comp"));
+    second_wrap.children = vec![NodeId::new("before-2"), NodeId::new("after-2")];
+    second_wrap.instance_overrides = vec![
+        slot_anchor_override("body", "P"),
+        slot_anchor_override("footer", ""),
+    ];
+
+    let mut before_2 = make_node("before-2", NodeKind::Text, "Before 2");
+    before_2.parent = Some(NodeId::new("second-wrap"));
+    before_2.order_key = "H".to_owned();
+
+    let mut after_2 = make_node("after-2", NodeKind::Text, "After 2");
+    after_2.parent = Some(NodeId::new("second-wrap"));
+    after_2.order_key = "X".to_owned();
+
+    let mut inst = make_node("inst", NodeKind::Instance, "Inst");
+    inst.parent = Some(NodeId::new("page-1"));
+    inst.component_id = Some(NodeId::new("comp"));
+    inst.children = vec![NodeId::new("fill-body"), NodeId::new("fill-footer")];
+
+    let mut fill_body = make_node("fill-body", NodeKind::Text, "Body Fill");
+    fill_body.parent = Some(NodeId::new("inst"));
+    fill_body.slot_name = Some("body".to_owned());
+
+    let mut fill_footer = make_node("fill-footer", NodeKind::Text, "Footer Fill");
+    fill_footer.parent = Some(NodeId::new("inst"));
+    fill_footer.slot_name = Some("footer".to_owned());
+
+    let mut doc = AkDesignDocument {
+        name: "RepeatedAnchor".to_owned(),
+        pages: vec![PageMeta {
+            id: NodeId::new("page-1"),
+            name: "Main".to_owned(),
+            background: None,
+            root_children: vec![NodeId::new("inst")],
+        }],
+        ..AkDesignDocument::default()
+    };
+    for n in [
+        comp,
+        first_wrap,
+        before_1,
+        after_1,
+        second_wrap,
+        before_2,
+        after_2,
+        inst,
+        fill_body,
+        fill_footer,
+    ] {
+        doc.nodes.insert(n.id.clone(), n);
+    }
+
+    let expanded = expand_scene(&doc, &NodeId::new("page-1")).expect("expand scene");
+
+    assert_eq!(
+        expanded[&OccurrenceId::new("inst")].children,
+        vec![
+            OccurrenceId::new("inst/first-wrap"),
+            OccurrenceId::new("inst/second-wrap"),
+        ]
+    );
+    assert_eq!(
+        expanded[&OccurrenceId::new("inst/first-wrap")].children,
+        vec![
+            OccurrenceId::new("inst/first-wrap/before-1"),
+            OccurrenceId::new("inst/first-wrap/fill-body"),
+            OccurrenceId::new("inst/first-wrap/after-1"),
+            OccurrenceId::new("inst/first-wrap/fill-footer"),
+        ]
+    );
+    assert_eq!(
+        expanded[&OccurrenceId::new("inst/second-wrap")].children,
+        vec![
+            OccurrenceId::new("inst/second-wrap/before-2"),
+            OccurrenceId::new("inst/second-wrap/after-2"),
+        ]
+    );
+    assert!(!expanded.contains_key(&OccurrenceId::new("inst/second-wrap/fill-body")));
+    assert!(!expanded.contains_key(&OccurrenceId::new("inst/second-wrap/fill-footer")));
+}
+
+#[test]
+fn instance_inherits_root_style_refs_and_variable_bindings_unless_fills_overridden() {
+    let override_fill = Paint {
+        kind: PaintKind::Solid {
+            color: ColorRgba::new(0.1, 0.2, 0.3, 1.0),
+            token_ref: None,
+        },
+        ..Paint::default()
+    };
+
+    let mut comp = make_node("comp-card", NodeKind::Component, "Card");
+    comp.style_refs
+        .insert("fills".to_owned(), "surface.card".to_owned());
+    comp.style_refs
+        .insert("effect".to_owned(), "elevation.md".to_owned());
+    comp.variable_bindings
+        .fields
+        .insert("fills[0]".to_owned(), "color.surface".to_owned());
+    comp.variable_bindings
+        .fields
+        .insert("fill".to_owned(), "color.surface".to_owned());
+    comp.variable_bindings
+        .fields
+        .insert("corner_radii".to_owned(), "radius.md".to_owned());
+
+    let mut inst_inherit = make_node("inst-inherit", NodeKind::Instance, "Inherited");
+    inst_inherit.parent = Some(NodeId::new("page-1"));
+    inst_inherit.component_id = Some(NodeId::new("comp-card"));
+
+    let mut inst_direct_fill = make_node("inst-direct-fill", NodeKind::Instance, "DirectFill");
+    inst_direct_fill.parent = Some(NodeId::new("page-1"));
+    inst_direct_fill.component_id = Some(NodeId::new("comp-card"));
+    inst_direct_fill.fills = vec![override_fill.clone()];
+    inst_direct_fill
+        .style_refs
+        .insert("effect".to_owned(), "elevation.lg".to_owned());
+
+    let mut outer_comp = make_node("outer-comp", NodeKind::Component, "Outer");
+    outer_comp.children = vec![NodeId::new("inner-inst")];
+    let mut inner_inst = make_node("inner-inst", NodeKind::Instance, "Inner");
+    inner_inst.parent = Some(NodeId::new("outer-comp"));
+    inner_inst.component_id = Some(NodeId::new("comp-card"));
+
+    let mut outer_inst = make_node("outer-inst", NodeKind::Instance, "OuterInst");
+    outer_inst.parent = Some(NodeId::new("page-1"));
+    outer_inst.component_id = Some(NodeId::new("outer-comp"));
+    outer_inst.instance_overrides = vec![InstanceOverride {
+        target_path: "inner-inst".to_owned(),
+        value: OverrideValue::Fills(vec![override_fill.clone()]),
+    }];
+
+    let mut doc = AkDesignDocument {
+        name: "InheritStylesAndBindings".to_owned(),
+        pages: vec![PageMeta {
+            id: NodeId::new("page-1"),
+            name: "Main".to_owned(),
+            background: None,
+            root_children: vec![
+                NodeId::new("inst-inherit"),
+                NodeId::new("inst-direct-fill"),
+                NodeId::new("outer-inst"),
+            ],
+        }],
+        ..AkDesignDocument::default()
+    };
+    for n in [
+        comp,
+        inst_inherit,
+        inst_direct_fill,
+        outer_comp,
+        inner_inst,
+        outer_inst,
+    ] {
+        doc.nodes.insert(n.id.clone(), n);
+    }
+
+    let expanded = expand_scene(&doc, &NodeId::new("page-1")).expect("expand scene");
+
+    let eff_inherit = &expanded[&OccurrenceId::new("inst-inherit")].effective_node;
+    assert_eq!(
+        eff_inherit.style_refs.get("fills").map(String::as_str),
+        Some("surface.card")
+    );
+    assert_eq!(
+        eff_inherit.style_refs.get("effect").map(String::as_str),
+        Some("elevation.md")
+    );
+    assert_eq!(
+        eff_inherit
+            .variable_bindings
+            .fields
+            .get("fills[0]")
+            .map(String::as_str),
+        Some("color.surface")
+    );
+    assert_eq!(
+        eff_inherit
+            .variable_bindings
+            .fields
+            .get("fill")
+            .map(String::as_str),
+        Some("color.surface")
+    );
+    assert_eq!(
+        eff_inherit
+            .variable_bindings
+            .fields
+            .get("corner_radii")
+            .map(String::as_str),
+        Some("radius.md")
+    );
+
+    let eff_direct = &expanded[&OccurrenceId::new("inst-direct-fill")].effective_node;
+    assert_eq!(eff_direct.fills, vec![override_fill.clone()]);
+    assert!(!eff_direct.style_refs.contains_key("fills"));
+    assert_eq!(
+        eff_direct.style_refs.get("effect").map(String::as_str),
+        Some("elevation.lg")
+    );
+    assert!(!eff_direct.variable_bindings.fields.contains_key("fills[0]"));
+    assert!(!eff_direct.variable_bindings.fields.contains_key("fill"));
+    assert_eq!(
+        eff_direct
+            .variable_bindings
+            .fields
+            .get("corner_radii")
+            .map(String::as_str),
+        Some("radius.md")
+    );
+
+    let eff_overridden = &expanded[&OccurrenceId::new("outer-inst/inner-inst")].effective_node;
+    assert_eq!(eff_overridden.fills, vec![override_fill]);
+    assert!(!eff_overridden.style_refs.contains_key("fills"));
+    assert_eq!(
+        eff_overridden.style_refs.get("effect").map(String::as_str),
+        Some("elevation.md")
+    );
+    assert!(
+        !eff_overridden
+            .variable_bindings
+            .fields
+            .contains_key("fills[0]")
+    );
+    assert!(!eff_overridden.variable_bindings.fields.contains_key("fill"));
+    assert_eq!(
+        eff_overridden
+            .variable_bindings
+            .fields
+            .get("corner_radii")
+            .map(String::as_str),
+        Some("radius.md")
+    );
+}

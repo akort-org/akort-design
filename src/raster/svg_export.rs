@@ -11,7 +11,7 @@ use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     AkDesignDocument, BlendMode, BooleanOp, ColorRgba, EffectKind, GradientStop, ImageScaleMode,
     MaskKind, NodeId, NodeKind, NodeRecord, OccurrenceId, Paint, PaintKind, ResolvedView, Stroke,
-    StrokeCap, StrokeJoin, TextData, TextDecoration, Transform2D,
+    StrokeAlign, StrokeCap, StrokeJoin, TextData, TextDecoration, Transform2D,
 };
 use crate::layout::{
     ResolvedOccurrence, build_local_transform2d, compose_transform2d, resolve_occurrence,
@@ -20,14 +20,34 @@ use crate::layout::{
 use crate::limits::MAX_AST_DEPTH;
 use crate::raster::paint::{sample_sorted_gradient_stops, sort_gradient_stops};
 use crate::raster::{
-    RequestMemoryBudget, build_node_path, compute_page_crop_bounds, is_active_sibling_mask,
-    is_identity_transform2d, path_to_svg_d, rasterize_boolean_mask_coverage, resolve_fill_rule,
-    resolve_occurrence_box, resolve_standalone_target, tint_svg_current_color,
+    RequestMemoryBudget, build_node_path, build_vector_path, compute_page_crop_bounds,
+    is_active_sibling_mask, is_identity_transform2d, path_to_svg_d,
+    rasterize_boolean_mask_coverage, resolve_fill_rule, resolve_occurrence_box,
+    resolve_standalone_target, tint_svg_current_color,
 };
 use crate::traits::{AssetLookup, IconResolver, TextShaper};
 
 type BooleanMaskResult = (String, (f32, f32, f32, f32));
 type BooleanOperand<'a> = (ResolvedOccurrence<'a>, (f32, f32), f32, f32, f32, f32);
+
+enum BooleanRenderSource {
+    Mask {
+        final_mask: String,
+        bounds: (f32, f32, f32, f32),
+    },
+    Vector {
+        path_d: String,
+        bounds: (f32, f32, f32, f32),
+    },
+}
+
+impl BooleanRenderSource {
+    fn bounds(&self) -> (f32, f32, f32, f32) {
+        match self {
+            Self::Mask { bounds, .. } | Self::Vector { bounds, .. } => *bounds,
+        }
+    }
+}
 
 struct EmptyAssets;
 
@@ -214,7 +234,19 @@ impl<'a> SvgExportContext<'a> {
         let local_x = abs_x - origin_shift.0;
         let local_y = abs_y - origin_shift.1;
 
-        let filter_id = self.register_effects_filter(node);
+        let boolean_source = if node.kind == NodeKind::BooleanOperation {
+            self.prepare_boolean_operation(&resolved_occ, (abs_x, abs_y), w, h)?
+        } else {
+            None
+        };
+
+        let filter_id = if node.kind == NodeKind::BooleanOperation {
+            boolean_source
+                .as_ref()
+                .and_then(|src| self.register_boolean_layer_blur_filter(node, src.bounds()))
+        } else {
+            self.register_effects_filter(node, w, h)
+        };
         let transform_attr = if let Some(forced) = override_root_transform {
             format_svg_transform2d(forced)
         } else {
@@ -253,7 +285,9 @@ impl<'a> SvgExportContext<'a> {
                 self.emit_icon(node, w, h, out, depth + 1);
             }
             NodeKind::BooleanOperation => {
-                self.emit_boolean_operation(&resolved_occ, (abs_x, abs_y), w, h, out, depth + 1)?;
+                if let Some(source) = boolean_source {
+                    self.emit_boolean_operation(node, &source, w, h, out, depth + 1)?;
+                }
             }
             _ => {
                 self.emit_shape_fills_and_strokes(node, w, h, out, depth + 1)?;
@@ -510,49 +544,96 @@ impl<'a> SvgExportContext<'a> {
         Ok(Some(id))
     }
 
-    fn register_effects_filter(&mut self, node: &NodeRecord) -> Option<String> {
+    fn register_boolean_layer_blur_filter(
+        &mut self,
+        node: &NodeRecord,
+        bounds: (f32, f32, f32, f32),
+    ) -> Option<String> {
         let mut primitives = String::new();
+        let mut cur_in = "SourceGraphic".to_owned();
+        let mut step_idx = 0_usize;
+        let mut max_pad = 0.0_f32;
+        append_layer_blur_primitives(
+            node,
+            &mut primitives,
+            &mut cur_in,
+            &mut step_idx,
+            &mut max_pad,
+        );
+        if primitives.is_empty() {
+            return None;
+        }
+
+        let (bx, by, bw, bh) = bounds;
+        let mut min_x = bx;
+        let mut min_y = by;
+        let mut max_x = bx + bw;
+        let mut max_y = by + bh;
+
+        let max_stroke_pad = node
+            .strokes
+            .iter()
+            .filter(|s| s.paint.visible && s.paint.opacity > 0.0 && s.weight > 0.0)
+            .map(|s| s.weight.ceil() + 2.0)
+            .filter(|pad| pad.is_finite())
+            .fold(0.0_f32, f32::max);
+        if max_stroke_pad > 0.0 {
+            min_x -= max_stroke_pad;
+            min_y -= max_stroke_pad;
+            max_x += max_stroke_pad;
+            max_y += max_stroke_pad;
+        }
+
         for effect in &node.effects {
             if !effect.visible {
                 continue;
             }
-            match &effect.kind {
-                EffectKind::DropShadow {
-                    color,
-                    offset_x,
-                    offset_y,
-                    radius,
-                    ..
-                } => {
-                    let mut attrs = BTreeMap::new();
-                    attrs.insert("dx", fmt_f32(*offset_x));
-                    attrs.insert("dy", fmt_f32(*offset_y));
-                    attrs.insert("flood-color", color_hex_rgb(*color));
-                    attrs.insert("flood-opacity", fmt_f32(color.a.clamp(0.0, 1.0)));
-                    attrs.insert("stdDeviation", fmt_f32((radius * 0.5).max(0.0)));
-                    primitives.push_str("      ");
-                    write_tag(&mut primitives, "feDropShadow", &attrs, true);
-                    primitives.push('\n');
+            if let EffectKind::DropShadow {
+                offset_x,
+                offset_y,
+                radius,
+                spread,
+                ..
+            } = &effect.kind
+            {
+                let ds_pad = (radius * 1.5).max(0.0) + spread.abs() + 4.0;
+                if offset_x.is_finite() && offset_y.is_finite() && ds_pad.is_finite() {
+                    min_x = min_x.min(bx + offset_x - ds_pad);
+                    min_y = min_y.min(by + offset_y - ds_pad);
+                    max_x = max_x.max(bx + bw + offset_x + ds_pad);
+                    max_y = max_y.max(by + bh + offset_y + ds_pad);
                 }
-                EffectKind::LayerBlur { radius } => {
-                    let mut attrs = BTreeMap::new();
-                    attrs.insert("stdDeviation", fmt_f32((radius * 0.5).max(0.0)));
-                    primitives.push_str("      ");
-                    write_tag(&mut primitives, "feGaussianBlur", &attrs, true);
-                    primitives.push('\n');
-                }
-                EffectKind::InnerShadow { .. }
-                | EffectKind::BackgroundBlur { .. }
-                | EffectKind::Exotic { .. } => {}
             }
         }
-        if primitives.is_empty() {
-            return None;
-        }
+
+        let total_blur_pad = node
+            .effects
+            .iter()
+            .filter(|e| e.visible)
+            .filter_map(|e| match &e.kind {
+                EffectKind::LayerBlur { radius } => {
+                    let pad = (radius * 1.5).max(0.0) + 4.0;
+                    pad.is_finite().then_some(pad)
+                }
+                _ => None,
+            })
+            .sum::<f32>()
+            .max(max_pad);
+        min_x -= total_blur_pad;
+        min_y -= total_blur_pad;
+        max_x += total_blur_pad;
+        max_y += total_blur_pad;
+
         let id = self.alloc_id("filter");
         let mut def = String::new();
         let mut attrs = BTreeMap::new();
+        attrs.insert("color-interpolation-filters", "sRGB".to_owned());
+        attrs.insert("filterUnits", "userSpaceOnUse".to_owned());
+        attrs.insert("height", fmt_f32((max_y - min_y).max(1.0)));
         attrs.insert("id", id.clone());
+        attrs.insert("width", fmt_f32((max_x - min_x).max(1.0)));
+        attrs.insert("x", fmt_f32(min_x));
+        attrs.insert("y", fmt_f32(min_y));
         def.push_str("    ");
         write_tag(&mut def, "filter", &attrs, false);
         def.push('\n');
@@ -560,6 +641,260 @@ impl<'a> SvgExportContext<'a> {
         def.push_str("    </filter>\n");
         self.defs.push(def);
         Some(id)
+    }
+
+    fn finish_effects_filter(
+        &mut self,
+        primitives: String,
+        max_pad: f32,
+        w: f32,
+        h: f32,
+    ) -> Option<String> {
+        if primitives.is_empty() {
+            return None;
+        }
+        let id = self.alloc_id("filter");
+        let mut def = String::new();
+        let mut attrs = BTreeMap::new();
+        attrs.insert("color-interpolation-filters", "sRGB".to_owned());
+        attrs.insert("id", id.clone());
+        if max_pad > 0.0 {
+            let min_dim = w.min(h).max(1.0);
+            let pct = ((max_pad / min_dim) * 100.0).ceil().clamp(10.0, 500.0);
+            attrs.insert("height", format!("{}%", fmt_f32(100.0 + 2.0 * pct)));
+            attrs.insert("width", format!("{}%", fmt_f32(100.0 + 2.0 * pct)));
+            attrs.insert("x", format!("-{}%", fmt_f32(pct)));
+            attrs.insert("y", format!("-{}%", fmt_f32(pct)));
+        }
+        def.push_str("    ");
+        write_tag(&mut def, "filter", &attrs, false);
+        def.push('\n');
+        def.push_str(&primitives);
+        def.push_str("    </filter>\n");
+        self.defs.push(def);
+        Some(id)
+    }
+
+    fn register_effects_filter(&mut self, node: &NodeRecord, w: f32, h: f32) -> Option<String> {
+        let mut primitives = String::new();
+        let mut cur_in = "SourceGraphic".to_owned();
+        let mut step_idx = 0_usize;
+        let mut max_pad = 0.0_f32;
+
+        // Apply inner shadows before drop shadows so inner shadows clip to the node silhouette only.
+        for effect in &node.effects {
+            if !effect.visible {
+                continue;
+            }
+            if let EffectKind::InnerShadow {
+                color,
+                offset_x,
+                offset_y,
+                radius,
+                spread,
+            } = &effect.kind
+            {
+                let i = step_idx;
+                step_idx += 1;
+
+                let off_id = format!("is_off_{i}");
+                let mut off_attrs = BTreeMap::new();
+                off_attrs.insert("dx", fmt_f32(*offset_x));
+                off_attrs.insert("dy", fmt_f32(*offset_y));
+                off_attrs.insert("in", cur_in.clone());
+                off_attrs.insert("result", off_id.clone());
+                primitives.push_str("      ");
+                write_tag(&mut primitives, "feOffset", &off_attrs, true);
+                primitives.push('\n');
+
+                let bg_id = format!("is_bg_{i}");
+                let mut bg_attrs = BTreeMap::new();
+                bg_attrs.insert("flood-color", "#000000".to_owned());
+                bg_attrs.insert("flood-opacity", "1".to_owned());
+                bg_attrs.insert("result", bg_id.clone());
+                primitives.push_str("      ");
+                write_tag(&mut primitives, "feFlood", &bg_attrs, true);
+                primitives.push('\n');
+
+                let inv_id = format!("is_inv_{i}");
+                let mut inv_attrs = BTreeMap::new();
+                inv_attrs.insert("in", bg_id);
+                inv_attrs.insert("in2", off_id);
+                inv_attrs.insert("operator", "out".to_owned());
+                inv_attrs.insert("result", inv_id.clone());
+                primitives.push_str("      ");
+                write_tag(&mut primitives, "feComposite", &inv_attrs, true);
+                primitives.push('\n');
+
+                let blur_in = if spread.abs() > 1e-4 {
+                    let spread_id = format!("is_spread_{i}");
+                    let mut sp_attrs = BTreeMap::new();
+                    sp_attrs.insert("in", inv_id);
+                    sp_attrs.insert(
+                        "operator",
+                        if *spread > 0.0 {
+                            "dilate".to_owned()
+                        } else {
+                            "erode".to_owned()
+                        },
+                    );
+                    sp_attrs.insert("radius", fmt_f32(spread.abs()));
+                    sp_attrs.insert("result", spread_id.clone());
+                    primitives.push_str("      ");
+                    write_tag(&mut primitives, "feMorphology", &sp_attrs, true);
+                    primitives.push('\n');
+                    spread_id
+                } else {
+                    inv_id
+                };
+
+                let blur_id = format!("is_blur_{i}");
+                let mut blur_attrs = BTreeMap::new();
+                blur_attrs.insert("in", blur_in);
+                blur_attrs.insert("result", blur_id.clone());
+                blur_attrs.insert("stdDeviation", fmt_f32((radius * 0.5).max(0.0)));
+                primitives.push_str("      ");
+                write_tag(&mut primitives, "feGaussianBlur", &blur_attrs, true);
+                primitives.push('\n');
+
+                let col_id = format!("is_col_{i}");
+                let mut col_attrs = BTreeMap::new();
+                col_attrs.insert("flood-color", color_hex_rgb(*color));
+                col_attrs.insert("flood-opacity", fmt_f32(color.a.clamp(0.0, 1.0)));
+                col_attrs.insert("result", col_id.clone());
+                primitives.push_str("      ");
+                write_tag(&mut primitives, "feFlood", &col_attrs, true);
+                primitives.push('\n');
+
+                let tinted_id = format!("is_tinted_{i}");
+                let mut tint_attrs = BTreeMap::new();
+                tint_attrs.insert("in", col_id);
+                tint_attrs.insert("in2", blur_id);
+                tint_attrs.insert("operator", "in".to_owned());
+                tint_attrs.insert("result", tinted_id.clone());
+                primitives.push_str("      ");
+                write_tag(&mut primitives, "feComposite", &tint_attrs, true);
+                primitives.push('\n');
+
+                let out_id = format!("is_out_{i}");
+                let mut out_attrs = BTreeMap::new();
+                out_attrs.insert("in", tinted_id);
+                out_attrs.insert("in2", cur_in);
+                out_attrs.insert("operator", "atop".to_owned());
+                out_attrs.insert("result", out_id.clone());
+                primitives.push_str("      ");
+                write_tag(&mut primitives, "feComposite", &out_attrs, true);
+                primitives.push('\n');
+
+                cur_in = out_id;
+            }
+        }
+
+        let drop_shadows: Vec<DropShadowParams> = node
+            .effects
+            .iter()
+            .filter(|e| e.visible)
+            .filter_map(|e| match &e.kind {
+                EffectKind::DropShadow {
+                    color,
+                    offset_x,
+                    offset_y,
+                    radius,
+                    spread,
+                    show_shadow_behind_node,
+                } => Some(DropShadowParams {
+                    color: *color,
+                    offset_x: *offset_x,
+                    offset_y: *offset_y,
+                    radius: *radius,
+                    spread: *spread,
+                    show_shadow_behind_node: *show_shadow_behind_node,
+                }),
+                _ => None,
+            })
+            .collect();
+
+        if drop_shadows.len() == 1 {
+            let ds = &drop_shadows[0];
+            let i = step_idx;
+            step_idx += 1;
+            let out_id = format!("ds_out_{i}");
+            let mut attrs = BTreeMap::new();
+            attrs.insert("dx", fmt_f32(ds.offset_x));
+            attrs.insert("dy", fmt_f32(ds.offset_y));
+            attrs.insert("flood-color", color_hex_rgb(ds.color));
+            attrs.insert("flood-opacity", fmt_f32(ds.color.a.clamp(0.0, 1.0)));
+            attrs.insert("in", cur_in);
+            attrs.insert("result", out_id.clone());
+            attrs.insert("stdDeviation", fmt_f32((ds.radius * 0.5).max(0.0)));
+            primitives.push_str("      ");
+            write_tag(&mut primitives, "feDropShadow", &attrs, true);
+            primitives.push('\n');
+            cur_in = out_id;
+            let pad = ds.offset_x.abs().max(ds.offset_y.abs())
+                + (ds.radius * 1.5).max(0.0)
+                + ds.spread.abs()
+                + 2.0;
+            if pad.is_finite() {
+                max_pad = max_pad.max(pad);
+            }
+        } else if drop_shadows.len() > 1 {
+            let base_in = cur_in;
+            let mut shadow_results = Vec::with_capacity(drop_shadows.len());
+            for ds in &drop_shadows {
+                let i = step_idx;
+                step_idx += 1;
+                let prefix = format!("ds_{i}_");
+                let out_id = format!("ds_out_{i}");
+                append_drop_shadow_primitives(
+                    &mut primitives,
+                    &base_in,
+                    &prefix,
+                    Some(&out_id),
+                    ds,
+                );
+                shadow_results.push(out_id);
+                let pad = ds.offset_x.abs().max(ds.offset_y.abs())
+                    + (ds.radius * 1.5).max(0.0)
+                    + ds.spread.abs()
+                    + 2.0;
+                if pad.is_finite() {
+                    max_pad = max_pad.max(pad);
+                }
+            }
+            let merge_idx = step_idx;
+            step_idx += 1;
+            let merge_id = format!("ds_merge_{merge_idx}");
+            let mut m_attrs = BTreeMap::new();
+            m_attrs.insert("result", merge_id.clone());
+            primitives.push_str("      ");
+            write_tag(&mut primitives, "feMerge", &m_attrs, false);
+            primitives.push('\n');
+            for sh_id in shadow_results {
+                let mut mn_attrs = BTreeMap::new();
+                mn_attrs.insert("in", sh_id);
+                primitives.push_str("        ");
+                write_tag(&mut primitives, "feMergeNode", &mn_attrs, true);
+                primitives.push('\n');
+            }
+            let mut base_mn_attrs = BTreeMap::new();
+            base_mn_attrs.insert("in", base_in);
+            primitives.push_str("        ");
+            write_tag(&mut primitives, "feMergeNode", &base_mn_attrs, true);
+            primitives.push('\n');
+            primitives.push_str("      </feMerge>\n");
+            cur_in = merge_id;
+        }
+
+        append_layer_blur_primitives(
+            node,
+            &mut primitives,
+            &mut cur_in,
+            &mut step_idx,
+            &mut max_pad,
+        );
+
+        self.finish_effects_filter(primitives, max_pad, w, h)
     }
 
     fn image_data_uri(&self, asset_hash: &str) -> Option<(String, Option<(u32, u32)>)> {
@@ -1099,6 +1434,17 @@ impl<'a> SvgExportContext<'a> {
             )?;
         }
 
+        self.emit_shape_strokes(node, w, h, out, depth)
+    }
+
+    fn emit_shape_strokes(
+        &mut self,
+        node: &NodeRecord,
+        w: f32,
+        h: f32,
+        out: &mut String,
+        depth: usize,
+    ) -> DesignResult<()> {
         for stroke in &node.strokes {
             if stroke.weight <= 0.0 {
                 continue;
@@ -1591,67 +1937,563 @@ impl<'a> SvgExportContext<'a> {
         }
     }
 
-    fn emit_boolean_operation(
+    #[allow(clippy::too_many_arguments)]
+    fn register_boolean_stroke_mask(
+        &mut self,
+        final_mask: &str,
+        bx: f32,
+        by: f32,
+        bw: f32,
+        bh: f32,
+        sx: f32,
+        sy: f32,
+        sw: f32,
+        sh: f32,
+        stroke: &Stroke,
+    ) -> String {
+        let filter_id = self.alloc_id("bool-stroke-filter");
+        let mut f_prims = String::new();
+        match stroke.align {
+            StrokeAlign::Outside => {
+                let r = fmt_f32(stroke.weight.max(0.5));
+                let mut m_attrs = BTreeMap::new();
+                m_attrs.insert("in", "SourceAlpha".to_owned());
+                m_attrs.insert("operator", "dilate".to_owned());
+                m_attrs.insert("radius", r);
+                m_attrs.insert("result", "outer".to_owned());
+                f_prims.push_str("      ");
+                write_tag(&mut f_prims, "feMorphology", &m_attrs, true);
+                f_prims.push('\n');
+
+                let mut c_attrs = BTreeMap::new();
+                c_attrs.insert("in", "outer".to_owned());
+                c_attrs.insert("in2", "SourceAlpha".to_owned());
+                c_attrs.insert("operator", "out".to_owned());
+                c_attrs.insert("result", "ring".to_owned());
+                f_prims.push_str("      ");
+                write_tag(&mut f_prims, "feComposite", &c_attrs, true);
+                f_prims.push('\n');
+            }
+            StrokeAlign::Inside => {
+                let r = fmt_f32(stroke.weight.max(0.5));
+                let mut m_attrs = BTreeMap::new();
+                m_attrs.insert("in", "SourceAlpha".to_owned());
+                m_attrs.insert("operator", "erode".to_owned());
+                m_attrs.insert("radius", r);
+                m_attrs.insert("result", "inner".to_owned());
+                f_prims.push_str("      ");
+                write_tag(&mut f_prims, "feMorphology", &m_attrs, true);
+                f_prims.push('\n');
+
+                let mut c_attrs = BTreeMap::new();
+                c_attrs.insert("in", "SourceAlpha".to_owned());
+                c_attrs.insert("in2", "inner".to_owned());
+                c_attrs.insert("operator", "out".to_owned());
+                c_attrs.insert("result", "ring".to_owned());
+                f_prims.push_str("      ");
+                write_tag(&mut f_prims, "feComposite", &c_attrs, true);
+                f_prims.push('\n');
+            }
+            StrokeAlign::Center => {
+                let r_out = fmt_f32((stroke.weight * 0.5).max(0.5));
+                let r_in = fmt_f32((stroke.weight * 0.5).max(0.5));
+                let mut mo_attrs = BTreeMap::new();
+                mo_attrs.insert("in", "SourceAlpha".to_owned());
+                mo_attrs.insert("operator", "dilate".to_owned());
+                mo_attrs.insert("radius", r_out);
+                mo_attrs.insert("result", "outer".to_owned());
+                f_prims.push_str("      ");
+                write_tag(&mut f_prims, "feMorphology", &mo_attrs, true);
+                f_prims.push('\n');
+
+                let mut mi_attrs = BTreeMap::new();
+                mi_attrs.insert("in", "SourceAlpha".to_owned());
+                mi_attrs.insert("operator", "erode".to_owned());
+                mi_attrs.insert("radius", r_in);
+                mi_attrs.insert("result", "inner".to_owned());
+                f_prims.push_str("      ");
+                write_tag(&mut f_prims, "feMorphology", &mi_attrs, true);
+                f_prims.push('\n');
+
+                let mut c_attrs = BTreeMap::new();
+                c_attrs.insert("in", "outer".to_owned());
+                c_attrs.insert("in2", "inner".to_owned());
+                c_attrs.insert("operator", "out".to_owned());
+                c_attrs.insert("result", "ring".to_owned());
+                f_prims.push_str("      ");
+                write_tag(&mut f_prims, "feComposite", &c_attrs, true);
+                f_prims.push('\n');
+            }
+        }
+        let mut fl_attrs = BTreeMap::new();
+        fl_attrs.insert("flood-color", "#ffffff".to_owned());
+        fl_attrs.insert("flood-opacity", "1".to_owned());
+        fl_attrs.insert("result", "white".to_owned());
+        f_prims.push_str("      ");
+        write_tag(&mut f_prims, "feFlood", &fl_attrs, true);
+        f_prims.push('\n');
+
+        let mut fin_attrs = BTreeMap::new();
+        fin_attrs.insert("in", "white".to_owned());
+        fin_attrs.insert("in2", "ring".to_owned());
+        fin_attrs.insert("operator", "in".to_owned());
+        f_prims.push_str("      ");
+        write_tag(&mut f_prims, "feComposite", &fin_attrs, true);
+        f_prims.push('\n');
+
+        let mut f_def = String::new();
+        let mut f_attrs = BTreeMap::new();
+        f_attrs.insert("color-interpolation-filters", "sRGB".to_owned());
+        f_attrs.insert("filterUnits", "userSpaceOnUse".to_owned());
+        f_attrs.insert("height", fmt_f32(sh));
+        f_attrs.insert("id", filter_id.clone());
+        f_attrs.insert("width", fmt_f32(sw));
+        f_attrs.insert("x", fmt_f32(sx));
+        f_attrs.insert("y", fmt_f32(sy));
+        f_def.push_str("    ");
+        write_tag(&mut f_def, "filter", &f_attrs, false);
+        f_def.push('\n');
+        f_def.push_str(&f_prims);
+        f_def.push_str("    </filter>\n");
+        self.defs.push(f_def);
+
+        let stroke_mask_id = self.alloc_id("bool-stroke-mask");
+        let mut m_def = String::new();
+        let mut m_attrs = BTreeMap::new();
+        m_attrs.insert("height", fmt_f32(sh));
+        m_attrs.insert("id", stroke_mask_id.clone());
+        m_attrs.insert("maskUnits", "userSpaceOnUse".to_owned());
+        m_attrs.insert("style", "mask-type:luminance".to_owned());
+        m_attrs.insert("width", fmt_f32(sw));
+        m_attrs.insert("x", fmt_f32(sx));
+        m_attrs.insert("y", fmt_f32(sy));
+        m_def.push_str("    ");
+        write_tag(&mut m_def, "mask", &m_attrs, false);
+        m_def.push('\n');
+
+        let mut fg_attrs = BTreeMap::new();
+        fg_attrs.insert("filter", format!("url(#{filter_id})"));
+        write_indent(&mut m_def, 3);
+        write_tag(&mut m_def, "g", &fg_attrs, false);
+        m_def.push('\n');
+        emit_masked_rect(&mut m_def, 4, bx, by, bw, bh, "#ffffff", final_mask);
+        write_indent(&mut m_def, 3);
+        m_def.push_str("</g>\n");
+        m_def.push_str("    </mask>\n");
+        self.defs.push(m_def);
+
+        stroke_mask_id
+    }
+
+    fn register_boolean_drop_shadow_filter(
+        &mut self,
+        bounds: (f32, f32, f32, f32),
+        params: &DropShadowParams,
+    ) -> String {
+        let (bx, by, bw, bh) = bounds;
+        let pad = params.offset_x.abs().max(params.offset_y.abs())
+            + (params.radius * 1.5).max(0.0)
+            + params.spread.abs()
+            + 4.0;
+        let pad = if pad.is_finite() { pad } else { 4.0 };
+        let (fx, fy, fw, fh) = (bx - pad, by - pad, bw + 2.0 * pad, bh + 2.0 * pad);
+
+        let filter_id = self.alloc_id("bool-ds-filter");
+        let mut f_prims = String::new();
+        append_drop_shadow_primitives(&mut f_prims, "SourceAlpha", "", None, params);
+
+        let mut f_def = String::new();
+        let mut f_attrs = BTreeMap::new();
+        f_attrs.insert("color-interpolation-filters", "sRGB".to_owned());
+        f_attrs.insert("filterUnits", "userSpaceOnUse".to_owned());
+        f_attrs.insert("height", fmt_f32(fh));
+        f_attrs.insert("id", filter_id.clone());
+        f_attrs.insert("width", fmt_f32(fw));
+        f_attrs.insert("x", fmt_f32(fx));
+        f_attrs.insert("y", fmt_f32(fy));
+        f_def.push_str("    ");
+        write_tag(&mut f_def, "filter", &f_attrs, false);
+        f_def.push('\n');
+        f_def.push_str(&f_prims);
+        f_def.push_str("    </filter>\n");
+        self.defs.push(f_def);
+
+        filter_id
+    }
+
+    fn register_boolean_inner_shadow_filter(
+        &mut self,
+        bounds: (f32, f32, f32, f32),
+        color: ColorRgba,
+        offset: (f32, f32),
+        radius_spread: (f32, f32),
+    ) -> String {
+        let (bx, by, bw, bh) = bounds;
+        let (offset_x, offset_y) = offset;
+        let (radius, spread) = radius_spread;
+        let pad = offset_x.abs().max(offset_y.abs()) + (radius * 1.5).max(0.0) + spread.abs() + 4.0;
+        let pad = if pad.is_finite() { pad } else { 4.0 };
+        let (fx, fy, fw, fh) = (bx - pad, by - pad, bw + 2.0 * pad, bh + 2.0 * pad);
+
+        let filter_id = self.alloc_id("bool-is-filter");
+        let mut f_prims = String::new();
+
+        let mut off_attrs = BTreeMap::new();
+        off_attrs.insert("dx", fmt_f32(offset_x));
+        off_attrs.insert("dy", fmt_f32(offset_y));
+        off_attrs.insert("in", "SourceAlpha".to_owned());
+        off_attrs.insert("result", "off".to_owned());
+        f_prims.push_str("      ");
+        write_tag(&mut f_prims, "feOffset", &off_attrs, true);
+        f_prims.push('\n');
+
+        let mut bg_attrs = BTreeMap::new();
+        bg_attrs.insert("flood-color", "#000000".to_owned());
+        bg_attrs.insert("flood-opacity", "1".to_owned());
+        bg_attrs.insert("result", "bg".to_owned());
+        f_prims.push_str("      ");
+        write_tag(&mut f_prims, "feFlood", &bg_attrs, true);
+        f_prims.push('\n');
+
+        let mut inv_attrs = BTreeMap::new();
+        inv_attrs.insert("in", "bg".to_owned());
+        inv_attrs.insert("in2", "off".to_owned());
+        inv_attrs.insert("operator", "out".to_owned());
+        inv_attrs.insert("result", "inv".to_owned());
+        f_prims.push_str("      ");
+        write_tag(&mut f_prims, "feComposite", &inv_attrs, true);
+        f_prims.push('\n');
+
+        let blur_in = if spread.abs() > 1e-4 {
+            let mut sp_attrs = BTreeMap::new();
+            sp_attrs.insert("in", "inv".to_owned());
+            sp_attrs.insert(
+                "operator",
+                if spread > 0.0 {
+                    "dilate".to_owned()
+                } else {
+                    "erode".to_owned()
+                },
+            );
+            sp_attrs.insert("radius", fmt_f32(spread.abs()));
+            sp_attrs.insert("result", "sp".to_owned());
+            f_prims.push_str("      ");
+            write_tag(&mut f_prims, "feMorphology", &sp_attrs, true);
+            f_prims.push('\n');
+            "sp"
+        } else {
+            "inv"
+        };
+
+        let mut blur_attrs = BTreeMap::new();
+        blur_attrs.insert("in", blur_in.to_owned());
+        blur_attrs.insert("result", "blur".to_owned());
+        blur_attrs.insert("stdDeviation", fmt_f32((radius * 0.5).max(0.0)));
+        f_prims.push_str("      ");
+        write_tag(&mut f_prims, "feGaussianBlur", &blur_attrs, true);
+        f_prims.push('\n');
+
+        let mut col_attrs = BTreeMap::new();
+        col_attrs.insert("flood-color", color_hex_rgb(color));
+        col_attrs.insert("flood-opacity", fmt_f32(color.a.clamp(0.0, 1.0)));
+        col_attrs.insert("result", "col".to_owned());
+        f_prims.push_str("      ");
+        write_tag(&mut f_prims, "feFlood", &col_attrs, true);
+        f_prims.push('\n');
+
+        let mut tint_attrs = BTreeMap::new();
+        tint_attrs.insert("in", "col".to_owned());
+        tint_attrs.insert("in2", "blur".to_owned());
+        tint_attrs.insert("operator", "in".to_owned());
+        tint_attrs.insert("result", "tinted".to_owned());
+        f_prims.push_str("      ");
+        write_tag(&mut f_prims, "feComposite", &tint_attrs, true);
+        f_prims.push('\n');
+
+        let mut fin_attrs = BTreeMap::new();
+        fin_attrs.insert("in", "tinted".to_owned());
+        fin_attrs.insert("in2", "SourceAlpha".to_owned());
+        fin_attrs.insert("operator", "in".to_owned());
+        f_prims.push_str("      ");
+        write_tag(&mut f_prims, "feComposite", &fin_attrs, true);
+        f_prims.push('\n');
+
+        let mut f_def = String::new();
+        let mut f_attrs = BTreeMap::new();
+        f_attrs.insert("color-interpolation-filters", "sRGB".to_owned());
+        f_attrs.insert("filterUnits", "userSpaceOnUse".to_owned());
+        f_attrs.insert("height", fmt_f32(fh));
+        f_attrs.insert("id", filter_id.clone());
+        f_attrs.insert("width", fmt_f32(fw));
+        f_attrs.insert("x", fmt_f32(fx));
+        f_attrs.insert("y", fmt_f32(fy));
+        f_def.push_str("    ");
+        write_tag(&mut f_def, "filter", &f_attrs, false);
+        f_def.push('\n');
+        f_def.push_str(&f_prims);
+        f_def.push_str("    </filter>\n");
+        self.defs.push(f_def);
+
+        filter_id
+    }
+
+    fn prepare_boolean_operation(
         &mut self,
         occ: &ResolvedOccurrence<'_>,
         abs_origin: (f32, f32),
         w: f32,
         h: f32,
+    ) -> DesignResult<Option<BooleanRenderSource>> {
+        if let Some((final_mask, bounds)) = self.register_boolean_mask(occ, abs_origin, w, h, 0)? {
+            return Ok(Some(BooleanRenderSource::Mask { final_mask, bounds }));
+        }
+        let Some(path) = occ
+            .node
+            .vector
+            .as_ref()
+            .and_then(|v| build_vector_path(&v.path_commands))
+        else {
+            return Ok(None);
+        };
+        let path_d = path_to_svg_d(&path);
+        if path_d.is_empty() {
+            return Ok(None);
+        }
+        let b = path.bounds();
+        let bounds = if b.left().is_finite()
+            && b.top().is_finite()
+            && b.width().is_finite()
+            && b.height().is_finite()
+        {
+            (b.left(), b.top(), b.width().max(1.0), b.height().max(1.0))
+        } else {
+            (0.0, 0.0, w.max(1.0), h.max(1.0))
+        };
+        Ok(Some(BooleanRenderSource::Vector { path_d, bounds }))
+    }
+
+    fn emit_boolean_operation(
+        &mut self,
+        node: &NodeRecord,
+        source: &BooleanRenderSource,
+        w: f32,
+        h: f32,
         out: &mut String,
         depth: usize,
     ) -> DesignResult<()> {
-        let Some((final_mask, (bx, by, bw, bh))) =
-            self.register_boolean_mask(occ, abs_origin, w, h, 0)?
-        else {
-            return Ok(());
-        };
-        let node = occ.node.as_ref();
         let op_name = match node.boolean_op.unwrap_or(BooleanOp::Union) {
             BooleanOp::Union => "union",
             BooleanOp::Subtract => "subtract",
             BooleanOp::Intersect => "intersect",
             BooleanOp::Exclude => "exclude",
         };
-        let box_node = NodeRecord {
-            id: node.id.clone(),
-            kind: NodeKind::Rectangle,
-            width: bw,
-            height: bh,
-            fills: node.fills.clone(),
-            visible: true,
-            opacity: 1.0,
-            ..NodeRecord::default()
+        let bounds = source.bounds();
+        let is_evenodd = resolve_fill_rule(node) == FillRule::EvenOdd;
+        let vec_node = if matches!(source, BooleanRenderSource::Vector { .. })
+            && (!node.fills.is_empty() || !node.strokes.is_empty())
+        {
+            let mut cloned = node.clone();
+            cloned.kind = NodeKind::Vector;
+            Some(cloned)
+        } else {
+            None
         };
 
-        let mut g_attrs = BTreeMap::new();
-        g_attrs.insert("data-boolean-op", op_name.to_owned());
-        g_attrs.insert("mask", format!("url(#{final_mask})"));
-        write_indent(out, depth);
-        write_tag(out, "g", &g_attrs, false);
-        out.push('\n');
+        for effect in &node.effects {
+            if !effect.visible {
+                continue;
+            }
+            if let EffectKind::DropShadow {
+                color,
+                offset_x,
+                offset_y,
+                radius,
+                spread,
+                show_shadow_behind_node,
+            } = &effect.kind
+            {
+                let ds_filter_id = self.register_boolean_drop_shadow_filter(
+                    bounds,
+                    &DropShadowParams {
+                        color: *color,
+                        offset_x: *offset_x,
+                        offset_y: *offset_y,
+                        radius: *radius,
+                        spread: *spread,
+                        show_shadow_behind_node: *show_shadow_behind_node,
+                    },
+                );
+                let mut g_attrs = BTreeMap::new();
+                g_attrs.insert("data-boolean-drop-shadow", "true".to_owned());
+                g_attrs.insert("data-boolean-op", op_name.to_owned());
+                g_attrs.insert("filter", format!("url(#{ds_filter_id})"));
+                if let Some(css_blend) = blend_mode_to_css(effect.blend_mode) {
+                    g_attrs.insert("style", format!("mix-blend-mode:{css_blend}"));
+                }
+                write_indent(out, depth);
+                write_tag(out, "g", &g_attrs, false);
+                out.push('\n');
+                emit_boolean_silhouette(out, depth + 1, source, is_evenodd);
+                write_indent(out, depth);
+                out.push_str("</g>\n");
+            }
+        }
 
-        let needs_shift = bx.abs() > 1e-4 || by.abs() > 1e-4;
-        if needs_shift {
-            let mut shift_attrs = BTreeMap::new();
-            shift_attrs.insert(
-                "transform",
-                format!("translate({} {})", fmt_f32(bx), fmt_f32(by)),
-            );
-            write_indent(out, depth + 1);
-            write_tag(out, "g", &shift_attrs, false);
-            out.push('\n');
-        }
-        let fill_depth = if needs_shift { depth + 2 } else { depth + 1 };
-        for fill in &node.fills {
-            self.emit_single_fill(&box_node, bw, bh, fill, out, fill_depth)?;
-        }
-        if needs_shift {
-            write_indent(out, depth + 1);
-            out.push_str("</g>\n");
+        if !node.fills.is_empty() {
+            match source {
+                BooleanRenderSource::Mask {
+                    final_mask,
+                    bounds: (bx, by, bw, bh),
+                } => {
+                    let box_node = NodeRecord {
+                        id: node.id.clone(),
+                        kind: NodeKind::Rectangle,
+                        width: *bw,
+                        height: *bh,
+                        fills: node.fills.clone(),
+                        visible: true,
+                        opacity: 1.0,
+                        ..NodeRecord::default()
+                    };
+
+                    let mut g_attrs = BTreeMap::new();
+                    g_attrs.insert("data-boolean-op", op_name.to_owned());
+                    g_attrs.insert("mask", format!("url(#{final_mask})"));
+                    write_indent(out, depth);
+                    write_tag(out, "g", &g_attrs, false);
+                    out.push('\n');
+
+                    let needs_shift = bx.abs() > 1e-4 || by.abs() > 1e-4;
+                    if needs_shift {
+                        let mut shift_attrs = BTreeMap::new();
+                        shift_attrs.insert(
+                            "transform",
+                            format!("translate({} {})", fmt_f32(*bx), fmt_f32(*by)),
+                        );
+                        write_indent(out, depth + 1);
+                        write_tag(out, "g", &shift_attrs, false);
+                        out.push('\n');
+                    }
+                    let fill_depth = if needs_shift { depth + 2 } else { depth + 1 };
+                    for fill in &node.fills {
+                        self.emit_single_fill(&box_node, *bw, *bh, fill, out, fill_depth)?;
+                    }
+                    if needs_shift {
+                        write_indent(out, depth + 1);
+                        out.push_str("</g>\n");
+                    }
+
+                    write_indent(out, depth);
+                    out.push_str("</g>\n");
+                }
+                BooleanRenderSource::Vector { .. } => {
+                    if let Some(vec_node) = &vec_node {
+                        for fill in &node.fills {
+                            self.emit_single_fill(vec_node, w, h, fill, out, depth)?;
+                        }
+                    }
+                }
+            }
         }
 
-        write_indent(out, depth);
-        out.push_str("</g>\n");
+        for effect in &node.effects {
+            if !effect.visible {
+                continue;
+            }
+            if let EffectKind::InnerShadow {
+                color,
+                offset_x,
+                offset_y,
+                radius,
+                spread,
+            } = &effect.kind
+            {
+                let is_filter_id = self.register_boolean_inner_shadow_filter(
+                    bounds,
+                    *color,
+                    (*offset_x, *offset_y),
+                    (*radius, *spread),
+                );
+                let mut g_attrs = BTreeMap::new();
+                g_attrs.insert("data-boolean-inner-shadow", "true".to_owned());
+                g_attrs.insert("data-boolean-op", op_name.to_owned());
+                g_attrs.insert("filter", format!("url(#{is_filter_id})"));
+                if let Some(css_blend) = blend_mode_to_css(effect.blend_mode) {
+                    g_attrs.insert("style", format!("mix-blend-mode:{css_blend}"));
+                }
+                write_indent(out, depth);
+                write_tag(out, "g", &g_attrs, false);
+                out.push('\n');
+                emit_boolean_silhouette(out, depth + 1, source, is_evenodd);
+                write_indent(out, depth);
+                out.push_str("</g>\n");
+            }
+        }
+
+        match source {
+            BooleanRenderSource::Mask {
+                final_mask,
+                bounds: (bx, by, bw, bh),
+            } => {
+                for stroke in &node.strokes {
+                    if !stroke.paint.visible || stroke.paint.opacity <= 0.0 || stroke.weight <= 0.0
+                    {
+                        continue;
+                    }
+                    let pad = stroke.weight.ceil().max(1.0) + 2.0;
+                    let sx = bx - pad;
+                    let sy = by - pad;
+                    let sw = bw + 2.0 * pad;
+                    let sh = bh + 2.0 * pad;
+                    let stroke_mask_id = self.register_boolean_stroke_mask(
+                        final_mask, *bx, *by, *bw, *bh, sx, sy, sw, sh, stroke,
+                    );
+                    let stroke_box = NodeRecord {
+                        id: node.id.clone(),
+                        kind: NodeKind::Rectangle,
+                        width: sw,
+                        height: sh,
+                        visible: true,
+                        opacity: 1.0,
+                        ..NodeRecord::default()
+                    };
+
+                    let mut g_attrs = BTreeMap::new();
+                    g_attrs.insert("data-boolean-op", op_name.to_owned());
+                    g_attrs.insert("data-boolean-stroke", "true".to_owned());
+                    g_attrs.insert("mask", format!("url(#{stroke_mask_id})"));
+                    write_indent(out, depth);
+                    write_tag(out, "g", &g_attrs, false);
+                    out.push('\n');
+
+                    let needs_shift = sx.abs() > 1e-4 || sy.abs() > 1e-4;
+                    if needs_shift {
+                        let mut shift_attrs = BTreeMap::new();
+                        shift_attrs.insert(
+                            "transform",
+                            format!("translate({} {})", fmt_f32(sx), fmt_f32(sy)),
+                        );
+                        write_indent(out, depth + 1);
+                        write_tag(out, "g", &shift_attrs, false);
+                        out.push('\n');
+                    }
+                    let stroke_depth = if needs_shift { depth + 2 } else { depth + 1 };
+                    self.emit_single_fill(&stroke_box, sw, sh, &stroke.paint, out, stroke_depth)?;
+                    if needs_shift {
+                        write_indent(out, depth + 1);
+                        out.push_str("</g>\n");
+                    }
+
+                    write_indent(out, depth);
+                    out.push_str("</g>\n");
+                }
+            }
+            BooleanRenderSource::Vector { .. } => {
+                if let Some(vec_node) = &vec_node {
+                    self.emit_shape_strokes(vec_node, w, h, out, depth)?;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1700,6 +2542,9 @@ impl<'a> SvgExportContext<'a> {
                     .unwrap_or(default_color);
                 if run_color != default_color {
                     tspan_attrs.insert("fill", color_hex_rgb(run_color));
+                    if (run_color.a - default_color.a).abs() > 1e-4 {
+                        tspan_attrs.insert("fill-opacity", fmt_f32(run_color.a.clamp(0.0, 1.0)));
+                    }
                 }
                 let deco = run
                     .glyphs
@@ -1748,6 +2593,138 @@ impl<'a> SvgExportContext<'a> {
     }
 }
 
+struct DropShadowParams {
+    color: ColorRgba,
+    offset_x: f32,
+    offset_y: f32,
+    radius: f32,
+    spread: f32,
+    show_shadow_behind_node: bool,
+}
+
+fn append_drop_shadow_primitives(
+    primitives: &mut String,
+    in_source: &str,
+    prefix: &str,
+    final_result: Option<&str>,
+    params: &DropShadowParams,
+) {
+    let off_id = format!("{prefix}off");
+    let mut off_attrs = BTreeMap::new();
+    off_attrs.insert("dx", fmt_f32(params.offset_x));
+    off_attrs.insert("dy", fmt_f32(params.offset_y));
+    off_attrs.insert("in", in_source.to_owned());
+    off_attrs.insert("result", off_id.clone());
+    primitives.push_str("      ");
+    write_tag(primitives, "feOffset", &off_attrs, true);
+    primitives.push('\n');
+
+    let blur_in = if params.spread.abs() > 1e-4 {
+        let sp_id = format!("{prefix}sp");
+        let mut sp_attrs = BTreeMap::new();
+        sp_attrs.insert("in", off_id);
+        sp_attrs.insert(
+            "operator",
+            if params.spread > 0.0 {
+                "dilate".to_owned()
+            } else {
+                "erode".to_owned()
+            },
+        );
+        sp_attrs.insert("radius", fmt_f32(params.spread.abs()));
+        sp_attrs.insert("result", sp_id.clone());
+        primitives.push_str("      ");
+        write_tag(primitives, "feMorphology", &sp_attrs, true);
+        primitives.push('\n');
+        sp_id
+    } else {
+        off_id
+    };
+
+    let blur_id = format!("{prefix}blur");
+    let mut blur_attrs = BTreeMap::new();
+    blur_attrs.insert("in", blur_in);
+    blur_attrs.insert("result", blur_id.clone());
+    blur_attrs.insert("stdDeviation", fmt_f32((params.radius * 0.5).max(0.0)));
+    primitives.push_str("      ");
+    write_tag(primitives, "feGaussianBlur", &blur_attrs, true);
+    primitives.push('\n');
+
+    let col_id = format!("{prefix}col");
+    let mut col_attrs = BTreeMap::new();
+    col_attrs.insert("flood-color", color_hex_rgb(params.color));
+    col_attrs.insert("flood-opacity", fmt_f32(params.color.a.clamp(0.0, 1.0)));
+    col_attrs.insert("result", col_id.clone());
+    primitives.push_str("      ");
+    write_tag(primitives, "feFlood", &col_attrs, true);
+    primitives.push('\n');
+
+    if !params.show_shadow_behind_node {
+        let sh_id = format!("{prefix}sh");
+        let mut sh_attrs = BTreeMap::new();
+        sh_attrs.insert("in", col_id);
+        sh_attrs.insert("in2", blur_id);
+        sh_attrs.insert("operator", "in".to_owned());
+        sh_attrs.insert("result", sh_id.clone());
+        primitives.push_str("      ");
+        write_tag(primitives, "feComposite", &sh_attrs, true);
+        primitives.push('\n');
+
+        let mut out_attrs = BTreeMap::new();
+        out_attrs.insert("in", sh_id);
+        out_attrs.insert("in2", in_source.to_owned());
+        out_attrs.insert("operator", "out".to_owned());
+        if let Some(res) = final_result {
+            out_attrs.insert("result", res.to_owned());
+        }
+        primitives.push_str("      ");
+        write_tag(primitives, "feComposite", &out_attrs, true);
+        primitives.push('\n');
+    } else {
+        let mut in_attrs = BTreeMap::new();
+        in_attrs.insert("in", col_id);
+        in_attrs.insert("in2", blur_id);
+        in_attrs.insert("operator", "in".to_owned());
+        if let Some(res) = final_result {
+            in_attrs.insert("result", res.to_owned());
+        }
+        primitives.push_str("      ");
+        write_tag(primitives, "feComposite", &in_attrs, true);
+        primitives.push('\n');
+    }
+}
+
+fn append_layer_blur_primitives(
+    node: &NodeRecord,
+    primitives: &mut String,
+    cur_in: &mut String,
+    step_idx: &mut usize,
+    max_pad: &mut f32,
+) {
+    for effect in &node.effects {
+        if !effect.visible {
+            continue;
+        }
+        if let EffectKind::LayerBlur { radius } = &effect.kind {
+            let i = *step_idx;
+            *step_idx += 1;
+            let out_id = format!("blur_out_{i}");
+            let mut attrs = BTreeMap::new();
+            attrs.insert("in", std::mem::take(cur_in));
+            attrs.insert("result", out_id.clone());
+            attrs.insert("stdDeviation", fmt_f32((radius * 0.5).max(0.0)));
+            primitives.push_str("      ");
+            write_tag(primitives, "feGaussianBlur", &attrs, true);
+            primitives.push('\n');
+            *cur_in = out_id;
+            let pad = (radius * 1.5).max(0.0) + 2.0;
+            if pad.is_finite() {
+                *max_pad = max_pad.max(pad);
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_masked_rect(
     out: &mut String,
@@ -1769,6 +2746,33 @@ fn emit_masked_rect(
     write_indent(out, depth);
     write_tag(out, "rect", &r_attrs, true);
     out.push('\n');
+}
+
+fn emit_boolean_silhouette(
+    out: &mut String,
+    depth: usize,
+    source: &BooleanRenderSource,
+    is_evenodd: bool,
+) {
+    match source {
+        BooleanRenderSource::Mask {
+            final_mask,
+            bounds: (bx, by, bw, bh),
+        } => {
+            emit_masked_rect(out, depth, *bx, *by, *bw, *bh, "#ffffff", final_mask);
+        }
+        BooleanRenderSource::Vector { path_d, .. } => {
+            let mut p_attrs = BTreeMap::new();
+            p_attrs.insert("d", path_d.clone());
+            p_attrs.insert("fill", "#ffffff".to_owned());
+            if is_evenodd {
+                p_attrs.insert("fill-rule", "evenodd".to_owned());
+            }
+            write_indent(out, depth);
+            write_tag(out, "path", &p_attrs, true);
+            out.push('\n');
+        }
+    }
 }
 
 fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
@@ -2115,7 +3119,7 @@ fn resolve_default_text_color(node: &NodeRecord, text: &TextData) -> ColorRgba {
 fn run_style_for_cluster(text: &TextData, cluster: usize) -> Option<&crate::ir::TextStyle> {
     text.runs
         .iter()
-        .find(|r| cluster >= r.start && cluster < r.end)
+        .rfind(|r| cluster >= r.start && cluster < r.end)
         .map(|r| &r.style)
 }
 

@@ -11,7 +11,8 @@ use crate::ir::{
     VariableMode, VariableValue, WireGuid, normalize_f32, normalize_json_value,
 };
 use crate::scene::{generate_order_keys, is_valid_order_key, mint_wire_guid, order_key_between};
-use crate::vcs::{MergeEntityKey, node_summary_json, stable_node_key, to_normalized_json};
+use crate::vcs::semantic_diff::{collect_ambiguous_source_ids, disambiguated_node_key};
+use crate::vcs::{MergeEntityKey, node_summary_json, to_normalized_json};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MergeConflict {
@@ -75,11 +76,11 @@ struct MergeDocIndex<'a> {
 }
 
 impl<'a> MergeDocIndex<'a> {
-    fn build(doc: &'a AkDesignDocument) -> Self {
+    fn build(doc: &'a AkDesignDocument, ambiguous_source_ids: &BTreeSet<&str>) -> Self {
         let mut by_key = BTreeMap::new();
         let mut key_of_id = BTreeMap::new();
         for (id, node) in &doc.nodes {
-            let key = stable_node_key(node);
+            let key = disambiguated_node_key(id, node, ambiguous_source_ids);
             key_of_id.insert(id, key.clone());
             by_key.insert(key, node);
         }
@@ -456,6 +457,7 @@ fn node_semantically_equal(
     b: &NodeRecord,
 ) -> bool {
     a_idx.parent_ref(a).logical() == b_idx.parent_ref(b).logical()
+        && a.source_id == b.source_id
         && a.order_key == b.order_key
         && a_idx.resolved_children_keys(a) == b_idx.resolved_children_keys(b)
         && a.kind == b.kind
@@ -800,11 +802,7 @@ fn merge_three_nodes(
             .get(entity_key)
             .cloned()
             .unwrap_or_else(|| o.id.clone()),
-        source_id: o
-            .source_id
-            .clone()
-            .or_else(|| t.source_id.clone())
-            .or_else(|| b.source_id.clone()),
+        source_id: state.merge_field(key, "source_id", &b.source_id, &o.source_id, &t.source_id),
         wire_guid: o.wire_guid.or(t.wire_guid).or(b.wire_guid),
         parent: None,
         order_key: state.merge_field(key, "order_key", &b.order_key, &o.order_key, &t.order_key),
@@ -3845,9 +3843,10 @@ pub fn merge_scenes(
         &theirs_n.color_profile,
     );
 
-    let base_idx = MergeDocIndex::build(&base_n);
-    let ours_idx = MergeDocIndex::build(&ours_n);
-    let theirs_idx = MergeDocIndex::build(&theirs_n);
+    let ambiguous_source_ids = collect_ambiguous_source_ids(&[&base_n, &ours_n, &theirs_n]);
+    let base_idx = MergeDocIndex::build(&base_n, &ambiguous_source_ids);
+    let ours_idx = MergeDocIndex::build(&ours_n, &ambiguous_source_ids);
+    let theirs_idx = MergeDocIndex::build(&theirs_n, &ambiguous_source_ids);
 
     let all_node_keys: BTreeSet<MergeEntityKey> = base_idx
         .by_key

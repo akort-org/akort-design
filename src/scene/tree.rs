@@ -559,6 +559,30 @@ where
 }
 
 const EMPTY_SLOT_OVERRIDE_PREFIX: &str = "__akort_empty_slot__:";
+pub const SLOT_ANCHOR_OVERRIDE_PREFIX: &str = "__akort_slot_anchor__:";
+
+pub fn slot_anchor_override(slot_name: &str, order_key: &str) -> InstanceOverride {
+    InstanceOverride {
+        target_path: format!("{SLOT_ANCHOR_OVERRIDE_PREFIX}{slot_name}"),
+        value: OverrideValue::Property(serde_json::Value::String(order_key.to_owned())),
+    }
+}
+
+fn slot_anchor_override_info<'a>(
+    target_path: &'a str,
+    value: &'a OverrideValue,
+) -> Option<(&'a str, &'a str)> {
+    let slot_name = target_path.strip_prefix(SLOT_ANCHOR_OVERRIDE_PREFIX)?;
+    if slot_name.is_empty() {
+        return None;
+    }
+    match value {
+        OverrideValue::Property(serde_json::Value::String(order_key)) => {
+            Some((slot_name, order_key.as_str()))
+        }
+        _ => None,
+    }
+}
 
 fn empty_slot_override_name<'a>(target_path: &'a str, value: &OverrideValue) -> Option<&'a str> {
     let slot_name = target_path.strip_prefix(EMPTY_SLOT_OVERRIDE_PREFIX)?;
@@ -751,7 +775,7 @@ impl<'a> ExpandCtx<'a> {
             outer_rel_prefix: scope.outer_rel_prefix,
             outer_source_rel_prefix: scope.outer_source_rel_prefix,
         };
-        let child_res = self.expand_children(&occ_id, &node.children, &child_scope, consumed_slots);
+        let child_res = self.expand_children(&occ_id, node, &child_scope, consumed_slots);
         self.node_stack.remove(node_id);
         let child_occs = child_res?;
 
@@ -761,67 +785,141 @@ impl<'a> ExpandCtx<'a> {
         Ok(occ_id)
     }
 
+    fn expand_slot_fill_children(
+        &mut self,
+        parent_occ: &OccurrenceId,
+        filled_ids: &[NodeId],
+        child_scope: &ExpandScope<'_>,
+        child_occs: &mut Vec<OccurrenceId>,
+    ) -> DesignResult<()> {
+        if filled_ids.is_empty() {
+            return Ok(());
+        }
+        let fill_scope = ExpandScope {
+            parent_occ: Some(parent_occ),
+            rel_prefix: child_scope.outer_rel_prefix,
+            source_rel_prefix: child_scope.outer_source_rel_prefix,
+            overrides: child_scope.outer_overrides,
+            instance_depth: child_scope.instance_depth,
+            tree_depth: child_scope.tree_depth,
+            origin_component: child_scope.outer_origin_component,
+            slot_fills: None,
+            outer_overrides: child_scope.outer_overrides,
+            outer_origin_component: child_scope.outer_origin_component,
+            outer_rel_prefix: child_scope.outer_rel_prefix,
+            outer_source_rel_prefix: child_scope.outer_source_rel_prefix,
+        };
+        let mut empty_consumed = BTreeSet::new();
+        // Restore call-site component stack while expanding call-site slot fill nodes.
+        let popped_comp = self.component_stack.pop();
+        let mut expand_res: DesignResult<()> = Ok(());
+        for fill_child_id in filled_ids {
+            match self.expand_node(fill_child_id, &fill_scope, &mut empty_consumed) {
+                Ok(fill_occ) => child_occs.push(fill_occ),
+                Err(err) => {
+                    expand_res = Err(err);
+                    break;
+                }
+            }
+        }
+        if let Some(comp) = popped_comp {
+            self.component_stack.push(comp);
+        }
+        expand_res
+    }
+
     fn expand_children(
         &mut self,
         parent_occ: &OccurrenceId,
-        children: &[NodeId],
+        container_node: &NodeRecord,
         child_scope: &ExpandScope<'_>,
         consumed_slots: &mut BTreeSet<String>,
     ) -> DesignResult<Vec<OccurrenceId>> {
-        let mut child_occs = Vec::with_capacity(children.len());
+        let mut child_occs = Vec::with_capacity(container_node.children.len());
         let mut replaced_slots_here: BTreeSet<String> = BTreeSet::new();
+        let doc = self.doc;
 
-        for child_id in children {
-            let slot_name = self
-                .doc
-                .nodes
-                .get(child_id)
-                .and_then(|n| n.slot_name.as_deref());
+        let mut slot_anchors: Vec<(&str, &str, usize)> = container_node
+            .instance_overrides
+            .iter()
+            .enumerate()
+            .filter_map(|(orig_idx, ov)| {
+                slot_anchor_override_info(&ov.target_path, &ov.value)
+                    .map(|(slot_name, order_key)| (slot_name, order_key, orig_idx))
+            })
+            .collect();
+        slot_anchors.sort_by(|a, b| {
+            a.1.is_empty()
+                .cmp(&b.1.is_empty())
+                .then_with(|| a.1.cmp(b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        let mut anchor_idx = 0usize;
+
+        for child_id in &container_node.children {
+            let child_order_key = doc.nodes.get(child_id).map_or("", |n| n.order_key.as_str());
+            if !child_order_key.is_empty() {
+                while anchor_idx < slot_anchors.len() {
+                    let (anchor_slot, anchor_key, _) = slot_anchors[anchor_idx];
+                    if !anchor_key.is_empty() && anchor_key <= child_order_key {
+                        anchor_idx += 1;
+                        if let Some(slot_fills) = child_scope.slot_fills
+                            && let Some(filled_ids) = slot_fills.get(anchor_slot)
+                            && replaced_slots_here.insert(anchor_slot.to_owned())
+                            && consumed_slots.insert(anchor_slot.to_owned())
+                            && !filled_ids.is_empty()
+                        {
+                            self.expand_slot_fill_children(
+                                parent_occ,
+                                filled_ids,
+                                child_scope,
+                                &mut child_occs,
+                            )?;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            }
+
+            let slot_name = doc.nodes.get(child_id).and_then(|n| n.slot_name.as_deref());
 
             if let Some(slot_name) = slot_name
                 && let Some(slot_fills) = child_scope.slot_fills
                 && let Some(filled_ids) = slot_fills.get(slot_name)
             {
-                if replaced_slots_here.insert(slot_name.to_owned()) {
-                    consumed_slots.insert(slot_name.to_owned());
-                    if !filled_ids.is_empty() {
-                        let fill_scope = ExpandScope {
-                            parent_occ: Some(parent_occ),
-                            rel_prefix: child_scope.outer_rel_prefix,
-                            source_rel_prefix: child_scope.outer_source_rel_prefix,
-                            overrides: child_scope.outer_overrides,
-                            instance_depth: child_scope.instance_depth,
-                            tree_depth: child_scope.tree_depth,
-                            origin_component: child_scope.outer_origin_component,
-                            slot_fills: None,
-                            outer_overrides: child_scope.outer_overrides,
-                            outer_origin_component: child_scope.outer_origin_component,
-                            outer_rel_prefix: child_scope.outer_rel_prefix,
-                            outer_source_rel_prefix: child_scope.outer_source_rel_prefix,
-                        };
-                        let mut empty_consumed = BTreeSet::new();
-                        // Restore call-site component stack while expanding call-site slot fill nodes.
-                        let popped_comp = self.component_stack.pop();
-                        let mut expand_res: DesignResult<()> = Ok(());
-                        for fill_child_id in filled_ids {
-                            match self.expand_node(fill_child_id, &fill_scope, &mut empty_consumed)
-                            {
-                                Ok(fill_occ) => child_occs.push(fill_occ),
-                                Err(err) => {
-                                    expand_res = Err(err);
-                                    break;
-                                }
-                            }
-                        }
-                        if let Some(comp) = popped_comp {
-                            self.component_stack.push(comp);
-                        }
-                        expand_res?;
-                    }
+                if replaced_slots_here.insert(slot_name.to_owned())
+                    && consumed_slots.insert(slot_name.to_owned())
+                    && !filled_ids.is_empty()
+                {
+                    self.expand_slot_fill_children(
+                        parent_occ,
+                        filled_ids,
+                        child_scope,
+                        &mut child_occs,
+                    )?;
                 }
             } else {
                 let child_occ = self.expand_node(child_id, child_scope, consumed_slots)?;
                 child_occs.push(child_occ);
+            }
+        }
+
+        while anchor_idx < slot_anchors.len() {
+            let (anchor_slot, _, _) = slot_anchors[anchor_idx];
+            anchor_idx += 1;
+            if let Some(slot_fills) = child_scope.slot_fills
+                && let Some(filled_ids) = slot_fills.get(anchor_slot)
+                && replaced_slots_here.insert(anchor_slot.to_owned())
+                && consumed_slots.insert(anchor_slot.to_owned())
+                && !filled_ids.is_empty()
+            {
+                self.expand_slot_fill_children(
+                    parent_occ,
+                    filled_ids,
+                    child_scope,
+                    &mut child_occs,
+                )?;
             }
         }
 
@@ -937,12 +1035,8 @@ impl<'a> ExpandCtx<'a> {
             outer_rel_prefix: input.rel_path,
             outer_source_rel_prefix: input.source_rel_path,
         };
-        let comp_children_res = self.expand_children(
-            &occ_id,
-            &resolved_comp.children,
-            &child_scope,
-            &mut consumed_slots,
-        );
+        let comp_children_res =
+            self.expand_children(&occ_id, resolved_comp, &child_scope, &mut consumed_slots);
 
         self.component_stack.pop();
 
@@ -1003,7 +1097,8 @@ fn inherit_component_properties(
     if effective_inst.auto_layout.is_none() {
         effective_inst.auto_layout = resolved_comp.auto_layout.clone();
     }
-    if effective_inst.fills.is_empty() && !fills_overridden {
+    let skip_fill_inheritance = fills_overridden || !effective_inst.fills.is_empty();
+    if !skip_fill_inheritance {
         effective_inst.fills = resolved_comp.fills.clone();
     }
     if effective_inst.strokes.is_empty() {
@@ -1041,6 +1136,33 @@ fn inherit_component_properties(
     }
     if effective_inst.max_height.is_none() {
         effective_inst.max_height = resolved_comp.max_height;
+    }
+    let has_own_fill_style = effective_inst.style_refs.contains_key("fill")
+        || effective_inst.style_refs.contains_key("fills");
+    for (style_key, style_val) in &resolved_comp.style_refs {
+        if (skip_fill_inheritance || has_own_fill_style)
+            && matches!(style_key.as_str(), "fill" | "fills")
+        {
+            continue;
+        }
+        effective_inst
+            .style_refs
+            .entry(style_key.clone())
+            .or_insert_with(|| style_val.clone());
+    }
+    for (field, token) in &resolved_comp.variable_bindings.fields {
+        if (skip_fill_inheritance || has_own_fill_style)
+            && (matches!(field.as_str(), "fill" | "fills")
+                || field.starts_with("fills[")
+                || field.starts_with("fills."))
+        {
+            continue;
+        }
+        effective_inst
+            .variable_bindings
+            .fields
+            .entry(field.clone())
+            .or_insert_with(|| token.clone());
     }
 }
 
@@ -1158,7 +1280,9 @@ fn select_component_variant<'a>(
 ) -> DesignResult<&'a NodeRecord> {
     let mut requested: BTreeMap<String, String> = BTreeMap::new();
     for ov in overrides {
-        if empty_slot_override_name(&ov.target_path, &ov.value).is_some() {
+        if empty_slot_override_name(&ov.target_path, &ov.value).is_some()
+            || slot_anchor_override_info(&ov.target_path, &ov.value).is_some()
+        {
             continue;
         }
         if let OverrideValue::Property(val) = &ov.value {

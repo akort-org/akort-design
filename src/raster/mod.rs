@@ -24,8 +24,8 @@ use sha2::{Digest, Sha256};
 use svgtypes::{PathParser, PathSegment as SvgPathSegment};
 use tiny_skia::{
     BlendMode as SkiaBlendMode, ColorU8, FillRule, FilterQuality, IntRect, IntSize, Mask, MaskType,
-    Paint as SkiaPaint, Path, PathBuilder, PathSegment, Pixmap, PixmapPaint, PremultipliedColorU8,
-    Rect, Shader, Transform,
+    Paint as SkiaPaint, Path, PathBuilder, PathSegment, Pixmap, PixmapPaint, Point,
+    PremultipliedColorU8, Rect, Shader, Transform,
 };
 
 use crate::error::{DesignError, DesignResult};
@@ -33,7 +33,7 @@ use crate::ir::{
     AkDesignDocument, BlendMode, BooleanOp, CapabilityDiagnostic, ColorRgba, CornerRadii,
     EffectKind, EllipseArc, FontFaceData, LayoutBox, MaskKind, NodeId, NodeKind, NodeRecord,
     OccurrenceId, PageMeta, PaintKind, PreparedRenderData, ResolvedView, RgbaImage, ShapedText,
-    TextData, TextDecoration, TextStyle, Transform2D,
+    StrokeAlign, TextData, TextDecoration, TextStyle, Transform2D,
 };
 use crate::layout::{
     ResolvedOccurrence, build_local_transform2d, compose_transform2d,
@@ -1149,7 +1149,15 @@ impl<'a> RenderSession<'a> {
 
         if node.kind == NodeKind::BooleanOperation {
             return self.render_boolean_operation(
-                target, node, children, world_ts, abs_origin, w, h, clip_mask,
+                target,
+                node,
+                children,
+                world_ts,
+                abs_origin,
+                w,
+                h,
+                clip_mask,
+                &pinned_refs,
             );
         }
 
@@ -1522,12 +1530,13 @@ impl<'a> RenderSession<'a> {
         abs_origin: (f32, f32),
         cw: u32,
         ch: u32,
+        pinned: &[&str],
     ) -> DesignResult<Option<(Mask, MemoryReservation)>> {
         if children.is_empty() {
             return Ok(None);
         }
         let op = node.boolean_op.unwrap_or(BooleanOp::Union);
-        let (mut acc_mask, acc_res) = self.alloc_mask_evicting(cw, ch, &[])?;
+        let (mut acc_mask, acc_res) = self.alloc_mask_evicting(cw, ch, pinned)?;
         let mut has_first = false;
 
         for (child_occ, child_src) in children {
@@ -1566,13 +1575,14 @@ impl<'a> RenderSession<'a> {
                     (cx, cy),
                     cw,
                     ch,
+                    pinned,
                 )?
             } else {
                 let Some(child_path) = build_node_path(child_node, cw_node, ch_node)? else {
                     continue;
                 };
                 let rule = resolve_fill_rule(child_node);
-                let (mut m, r) = self.alloc_mask_evicting(cw, ch, &[])?;
+                let (mut m, r) = self.alloc_mask_evicting(cw, ch, pinned)?;
                 m.fill_path(&child_path, rule, true, child_ts);
                 Some((m, r))
             };
@@ -1604,50 +1614,545 @@ impl<'a> RenderSession<'a> {
         w: f32,
         h: f32,
         clip_mask: Option<&Mask>,
+        pinned: &[&str],
     ) -> DesignResult<()> {
-        let Some((mut acc_mask, _acc_res)) = self.build_boolean_mask(
-            node,
-            children,
-            world_ts,
-            abs_origin,
-            target.width(),
-            target.height(),
-        )?
+        let cw = target.width();
+        let ch = target.height();
+        let Some((raw_mask, _raw_res)) =
+            self.build_boolean_mask(node, children, world_ts, abs_origin, cw, ch, pinned)?
         else {
+            if let Some(path) = node
+                .vector
+                .as_ref()
+                .and_then(|v| build_vector_path(&v.path_commands))
+            {
+                let fill_rule = resolve_fill_rule(node);
+                self.apply_drop_shadows(
+                    target, node, &path, fill_rule, world_ts, clip_mask, pinned,
+                )?;
+                for fill in &node.fills {
+                    let img_ref = lookup_paint_image(&self.decoded_images, fill);
+                    let mut fill_target = paint::FillTarget {
+                        pixmap: target,
+                        path: &path,
+                        fill_rule,
+                        transform: world_ts,
+                        node_w: w,
+                        node_h: h,
+                        clip_mask,
+                        budget: &self.budget,
+                    };
+                    paint::paint_fill(
+                        &mut fill_target,
+                        fill,
+                        node.id.as_str(),
+                        img_ref,
+                        &mut self.diagnostics,
+                    )?;
+                }
+                self.apply_inner_shadows(
+                    target, node, &path, fill_rule, world_ts, clip_mask, pinned,
+                )?;
+                let mut stroke_target = paint::FillTarget {
+                    pixmap: target,
+                    path: &path,
+                    fill_rule,
+                    transform: world_ts,
+                    node_w: w,
+                    node_h: h,
+                    clip_mask,
+                    budget: &self.budget,
+                };
+                paint::paint_strokes(
+                    &mut stroke_target,
+                    node,
+                    &self.decoded_images,
+                    &mut self.diagnostics,
+                )?;
+            }
             return Ok(());
         };
-        if let Some(parent_clip) = clip_mask {
-            intersect_mask_in_place(&mut acc_mask, parent_clip);
+
+        let Some(raw_bounds) = mask_nonzero_bounds(&raw_mask) else {
+            return Ok(());
+        };
+
+        self.apply_drop_shadows_from_mask(target, node, &raw_mask, raw_bounds, clip_mask, pinned)?;
+
+        let max_stroke_weight = node
+            .strokes
+            .iter()
+            .filter(|s| s.paint.visible && s.paint.opacity > 0.0 && s.weight > 0.0)
+            .map(|s| s.weight)
+            .fold(0.0_f32, f32::max);
+        let Some(paint_rect_path) = build_boolean_paint_rect_path(
+            world_ts,
+            w,
+            h,
+            raw_bounds,
+            cw,
+            ch,
+            max_stroke_weight,
+            self.scale,
+        ) else {
+            return Ok(());
+        };
+
+        if !node.fills.is_empty() {
+            let clipped_fill = if let Some(parent_clip) = clip_mask {
+                let (mut m, r) = self.alloc_mask_evicting(cw, ch, pinned)?;
+                m.data_mut().copy_from_slice(raw_mask.data());
+                intersect_mask_in_place(&mut m, parent_clip);
+                Some((m, r))
+            } else {
+                None
+            };
+            let fill_clip = clipped_fill.as_ref().map_or(&raw_mask, |(m, _)| m);
+            for fill in &node.fills {
+                let img_ref = lookup_paint_image(&self.decoded_images, fill);
+                let mut fill_target = paint::FillTarget {
+                    pixmap: target,
+                    path: &paint_rect_path,
+                    fill_rule: FillRule::Winding,
+                    transform: world_ts,
+                    node_w: w,
+                    node_h: h,
+                    clip_mask: Some(fill_clip),
+                    budget: &self.budget,
+                };
+                paint::paint_fill(
+                    &mut fill_target,
+                    fill,
+                    node.id.as_str(),
+                    img_ref,
+                    &mut self.diagnostics,
+                )?;
+            }
         }
 
-        let Some(full_rect) = Rect::from_xywh(0.0, 0.0, w.max(1.0), h.max(1.0)) else {
-            return Ok(());
-        };
-        let rect_path = PathBuilder::from_rect(full_rect);
-        for fill in &node.fills {
-            let img_ref = match &fill.kind {
-                PaintKind::Image { asset_hash, .. } => {
-                    self.decoded_images.get(asset_hash).map(|(p, _)| p)
-                }
-                PaintKind::Video {
-                    poster_hash: Some(hash),
-                    ..
-                } => self.decoded_images.get(hash).map(|(p, _)| p),
-                _ => None,
+        self.apply_inner_shadows_from_mask(target, node, &raw_mask, raw_bounds, clip_mask, pinned)?;
+
+        self.paint_boolean_strokes_from_mask(
+            target,
+            node,
+            &raw_mask,
+            raw_bounds,
+            &paint_rect_path,
+            world_ts,
+            w,
+            h,
+            clip_mask,
+            pinned,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_drop_shadows_from_mask(
+        &mut self,
+        target: &mut Pixmap,
+        node: &NodeRecord,
+        raw_mask: &Mask,
+        raw_bounds: (i32, i32, i32, i32),
+        clip_mask: Option<&Mask>,
+        pinned: &[&str],
+    ) -> DesignResult<()> {
+        let cw = target.width();
+        let ch = target.height();
+        let cw_i32 = cw as i32;
+        let ch_i32 = ch as i32;
+        let cw_usize = cw as usize;
+        let (bx0, by0, bx1, by1) = raw_bounds;
+
+        for effect in &node.effects {
+            if !effect.visible {
+                continue;
+            }
+            let EffectKind::DropShadow {
+                color,
+                offset_x,
+                offset_y,
+                radius,
+                spread,
+                show_shadow_behind_node,
+            } = effect.kind
+            else {
+                continue;
             };
+            let sigma = (radius * self.scale * 0.5).max(0.0);
+            let spread_px = (spread * self.scale).round() as i32;
+            let ox = (offset_x * self.scale).round() as i32;
+            let oy = (offset_y * self.scale).round() as i32;
+            let pad = (sigma * 3.0).ceil() as i32 + spread_px.abs() + 2;
+
+            let min_x = (bx0.min(bx0.saturating_add(ox)) - pad).max(0);
+            let min_y = (by0.min(by0.saturating_add(oy)) - pad).max(0);
+            let max_x = (bx1.max(bx1.saturating_add(ox)) + pad).min(cw_i32);
+            let max_y = (by1.max(by1.saturating_add(oy)) + pad).min(ch_i32);
+            if min_x >= max_x || min_y >= max_y {
+                continue;
+            }
+            let rw = (max_x - min_x) as u32;
+            let rh = (max_y - min_y) as u32;
+            let rw_usize = rw as usize;
+
+            let (mut shadow_mask, _sm_res) = self.alloc_mask_evicting(rw, rh, pinned)?;
+            {
+                let raw_data = raw_mask.data();
+                let dst_data = shadow_mask.data_mut();
+                for dy in 0..rh as i32 {
+                    let sy = i64::from(min_y) + i64::from(dy) - i64::from(oy);
+                    if sy < 0 || sy >= i64::from(ch_i32) {
+                        continue;
+                    }
+                    let src_row = (sy as usize) * cw_usize;
+                    let dst_row = (dy as usize) * rw_usize;
+                    for dx in 0..rw as i32 {
+                        let sx = i64::from(min_x) + i64::from(dx) - i64::from(ox);
+                        if sx >= 0 && sx < i64::from(cw_i32) {
+                            dst_data[dst_row + dx as usize] = raw_data[src_row + sx as usize];
+                        }
+                    }
+                }
+            }
+
+            let alpha_scratch = rw_usize.saturating_mul(rh as usize);
+            if spread_px != 0 {
+                if self.budget.remaining_bytes() < alpha_scratch {
+                    self.evict_decoded_images_until(alpha_scratch, None, pinned);
+                }
+                paint::dilate_or_erode_alpha(
+                    shadow_mask.data_mut(),
+                    rw,
+                    rh,
+                    spread_px,
+                    &self.budget,
+                )?;
+            }
+            if sigma > 0.05 {
+                if self.budget.remaining_bytes() < alpha_scratch {
+                    self.evict_decoded_images_until(alpha_scratch, None, pinned);
+                }
+                paint::gaussian_blur_alpha(shadow_mask.data_mut(), rw, rh, sigma, &self.budget)?;
+            }
+
+            if !show_shadow_behind_node {
+                let raw_data = raw_mask.data();
+                let dst_data = shadow_mask.data_mut();
+                for dy in 0..rh as usize {
+                    let ty = min_y as usize + dy;
+                    let src_row = ty * cw_usize;
+                    let dst_row = dy * rw_usize;
+                    for dx in 0..rw_usize {
+                        let tx = min_x as usize + dx;
+                        let na = raw_data[src_row + tx];
+                        if na != 0 {
+                            let sa = &mut dst_data[dst_row + dx];
+                            *sa = ((u16::from(*sa) * u16::from(255 - na) + 127) / 255) as u8;
+                        }
+                    }
+                }
+            }
+
+            let (mut shadow_pix, _sp_res) = self.alloc_pixmap_evicting(rw, rh, pinned)?;
+            tint_alpha_mask_into_pixmap(&shadow_mask, color, &mut shadow_pix);
+            composite_effect_pixmap(
+                target,
+                &shadow_pix,
+                min_x,
+                min_y,
+                effect.blend_mode,
+                clip_mask,
+            );
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_inner_shadows_from_mask(
+        &mut self,
+        target: &mut Pixmap,
+        node: &NodeRecord,
+        raw_mask: &Mask,
+        raw_bounds: (i32, i32, i32, i32),
+        clip_mask: Option<&Mask>,
+        pinned: &[&str],
+    ) -> DesignResult<()> {
+        let has_inner_shadow = node
+            .effects
+            .iter()
+            .any(|e| e.visible && matches!(e.kind, EffectKind::InnerShadow { .. }));
+        if !has_inner_shadow {
+            return Ok(());
+        }
+        let cw = target.width();
+        let ch = target.height();
+        let cw_i32 = cw as i32;
+        let ch_i32 = ch as i32;
+        let cw_usize = cw as usize;
+        let (bx0, by0, bx1, by1) = raw_bounds;
+
+        // Keep a 1px virtual zero border so standalone shapes touching canvas edges still blur inward.
+        let (mut min_x, mut max_x) = if ((bx1 - bx0) + 2) as u32 > MAX_RENDER_EDGE {
+            (bx0.max(0), bx1.min(cw_i32))
+        } else {
+            (bx0 - 1, bx1 + 1)
+        };
+        let (mut min_y, mut max_y) = if ((by1 - by0) + 2) as u32 > MAX_RENDER_EDGE {
+            (by0.max(0), by1.min(ch_i32))
+        } else {
+            (by0 - 1, by1 + 1)
+        };
+        if u64::from((max_x - min_x) as u32) * u64::from((max_y - min_y) as u32) > MAX_RENDER_PIXELS
+        {
+            min_x = bx0.max(0);
+            max_x = bx1.min(cw_i32);
+            min_y = by0.max(0);
+            max_y = by1.min(ch_i32);
+        }
+        if min_x >= max_x || min_y >= max_y {
+            return Ok(());
+        }
+        let rw = (max_x - min_x) as u32;
+        let rh = (max_y - min_y) as u32;
+        let rw_usize = rw as usize;
+
+        let (mut shape_mask, _sm_res) = self.alloc_mask_evicting(rw, rh, pinned)?;
+        {
+            let raw_data = raw_mask.data();
+            let dst_data = shape_mask.data_mut();
+            let y_start = (-min_y).max(0);
+            let y_end = (ch_i32 - min_y).min(rh as i32);
+            let x_start = (-min_x).max(0);
+            let x_end = (cw_i32 - min_x).min(rw as i32);
+            if x_start < x_end {
+                for dy in y_start..y_end {
+                    let sy = (min_y + dy) as usize;
+                    let src_row = sy * cw_usize;
+                    let dst_row = (dy as usize) * rw_usize;
+                    let sx0 = (min_x + x_start) as usize;
+                    let sx1 = (min_x + x_end) as usize;
+                    let dx0 = x_start as usize;
+                    let dx1 = x_end as usize;
+                    dst_data[dst_row + dx0..dst_row + dx1]
+                        .copy_from_slice(&raw_data[src_row + sx0..src_row + sx1]);
+                }
+            }
+        }
+
+        let alpha_scratch = rw_usize.saturating_mul(rh as usize);
+        for effect in &node.effects {
+            if !effect.visible {
+                continue;
+            }
+            let EffectKind::InnerShadow {
+                color,
+                offset_x,
+                offset_y,
+                radius,
+                spread,
+            } = effect.kind
+            else {
+                continue;
+            };
+            let sigma = (radius * self.scale * 0.5).max(0.0);
+            let spread_px = (spread * self.scale).round() as i32;
+            let ox = (offset_x * self.scale).round() as i32;
+            let oy = (offset_y * self.scale).round() as i32;
+
+            let (mut inv_mask, _im_res) = self.alloc_mask_evicting(rw, rh, pinned)?;
+            {
+                let raw_data = raw_mask.data();
+                let dst_data = inv_mask.data_mut();
+                for dy in 0..rh as i32 {
+                    let sy = i64::from(min_y) + i64::from(dy) - i64::from(oy);
+                    if sy < 0 || sy >= i64::from(ch_i32) {
+                        continue;
+                    }
+                    let src_row = (sy as usize) * cw_usize;
+                    let dst_row = (dy as usize) * rw_usize;
+                    for dx in 0..rw as i32 {
+                        let sx = i64::from(min_x) + i64::from(dx) - i64::from(ox);
+                        if sx >= 0 && sx < i64::from(cw_i32) {
+                            dst_data[dst_row + dx as usize] = raw_data[src_row + sx as usize];
+                        }
+                    }
+                }
+            }
+            inv_mask.invert();
+
+            if spread_px != 0 {
+                if self.budget.remaining_bytes() < alpha_scratch {
+                    self.evict_decoded_images_until(alpha_scratch, None, pinned);
+                }
+                paint::dilate_or_erode_alpha(inv_mask.data_mut(), rw, rh, spread_px, &self.budget)?;
+            }
+            if sigma > 0.05 {
+                if self.budget.remaining_bytes() < alpha_scratch {
+                    self.evict_decoded_images_until(alpha_scratch, None, pinned);
+                }
+                paint::gaussian_blur_alpha(inv_mask.data_mut(), rw, rh, sigma, &self.budget)?;
+            }
+            intersect_mask_in_place(&mut inv_mask, &shape_mask);
+
+            let (mut shadow_pix, _sp_res) = self.alloc_pixmap_evicting(rw, rh, pinned)?;
+            tint_alpha_mask_into_pixmap(&inv_mask, color, &mut shadow_pix);
+            composite_effect_pixmap(
+                target,
+                &shadow_pix,
+                min_x,
+                min_y,
+                effect.blend_mode,
+                clip_mask,
+            );
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_boolean_strokes_from_mask(
+        &mut self,
+        target: &mut Pixmap,
+        node: &NodeRecord,
+        raw_mask: &Mask,
+        raw_bounds: (i32, i32, i32, i32),
+        paint_rect_path: &Path,
+        world_ts: Transform,
+        w: f32,
+        h: f32,
+        clip_mask: Option<&Mask>,
+        pinned: &[&str],
+    ) -> DesignResult<()> {
+        let cw = target.width();
+        let ch = target.height();
+        let cw_i32 = cw as i32;
+        let ch_i32 = ch as i32;
+        let cw_usize = cw as usize;
+        let (bx0, by0, bx1, by1) = raw_bounds;
+
+        for stroke in &node.strokes {
+            if !stroke.paint.visible || stroke.paint.opacity <= 0.0 || stroke.weight <= 0.0 {
+                continue;
+            }
+            let w_px = (stroke.weight * self.scale).min(256.0);
+            let (out_r, in_r) = match stroke.align {
+                StrokeAlign::Inside => (0_i32, w_px.round().max(1.0) as i32),
+                StrokeAlign::Outside => (w_px.round().max(1.0) as i32, 0_i32),
+                StrokeAlign::Center => (
+                    (w_px * 0.5).ceil().max(1.0) as i32,
+                    (w_px * 0.5).floor().max(0.0) as i32,
+                ),
+            };
+            let pad = out_r.max(in_r).min(128) + 1;
+            let (mut buf_min_x, mut buf_max_x) = if ((bx1 - bx0) + 2 * pad) as u32 > MAX_RENDER_EDGE
+            {
+                ((bx0 - pad).max(0), (bx1 + pad).min(cw_i32))
+            } else {
+                (bx0 - pad, bx1 + pad)
+            };
+            let (mut buf_min_y, mut buf_max_y) = if ((by1 - by0) + 2 * pad) as u32 > MAX_RENDER_EDGE
+            {
+                ((by0 - pad).max(0), (by1 + pad).min(ch_i32))
+            } else {
+                (by0 - pad, by1 + pad)
+            };
+            if u64::from((buf_max_x - buf_min_x) as u32) * u64::from((buf_max_y - buf_min_y) as u32)
+                > MAX_RENDER_PIXELS
+            {
+                buf_min_x = (bx0 - pad).max(0);
+                buf_max_x = (bx1 + pad).min(cw_i32);
+                buf_min_y = (by0 - pad).max(0);
+                buf_max_y = (by1 + pad).min(ch_i32);
+            }
+            if buf_min_x >= buf_max_x || buf_min_y >= buf_max_y {
+                continue;
+            }
+            let bw = (buf_max_x - buf_min_x) as u32;
+            let bh = (buf_max_y - buf_min_y) as u32;
+            let bw_usize = bw as usize;
+            let buf_bytes = bw_usize.saturating_mul(bh as usize);
+
+            let base_res = self.try_reserve_evicting(buf_bytes, pinned)?;
+            let mut base_buf = vec![0_u8; buf_bytes];
+            {
+                let raw_data = raw_mask.data();
+                let y_start = (-buf_min_y).max(0);
+                let y_end = (ch_i32 - buf_min_y).min(bh as i32);
+                let x_start = (-buf_min_x).max(0);
+                let x_end = (cw_i32 - buf_min_x).min(bw as i32);
+                if x_start < x_end {
+                    for dy in y_start..y_end {
+                        let sy = (buf_min_y + dy) as usize;
+                        let src_row = sy * cw_usize;
+                        let dst_row = (dy as usize) * bw_usize;
+                        let sx0 = (buf_min_x + x_start) as usize;
+                        let sx1 = (buf_min_x + x_end) as usize;
+                        let dx0 = x_start as usize;
+                        let dx1 = x_end as usize;
+                        base_buf[dst_row + dx0..dst_row + dx1]
+                            .copy_from_slice(&raw_data[src_row + sx0..src_row + sx1]);
+                    }
+                }
+            }
+
+            let other_res = self.try_reserve_evicting(buf_bytes, pinned)?;
+            let mut outer_buf = base_buf.clone();
+            let mut inner_buf = base_buf;
+            if out_r > 0 {
+                if self.budget.remaining_bytes() < buf_bytes {
+                    self.evict_decoded_images_until(buf_bytes, None, pinned);
+                }
+                paint::dilate_or_erode_alpha(&mut outer_buf, bw, bh, out_r, &self.budget)?;
+            }
+            if in_r > 0 {
+                if self.budget.remaining_bytes() < buf_bytes {
+                    self.evict_decoded_images_until(buf_bytes, None, pinned);
+                }
+                paint::dilate_or_erode_alpha(&mut inner_buf, bw, bh, -in_r, &self.budget)?;
+            }
+
+            let (mut stroke_mask, _sm_res) = self.alloc_mask_evicting(cw, ch, pinned)?;
+            {
+                let dst_data = stroke_mask.data_mut();
+                let y_start = (-buf_min_y).max(0);
+                let y_end = (ch_i32 - buf_min_y).min(bh as i32);
+                let x_start = (-buf_min_x).max(0);
+                let x_end = (cw_i32 - buf_min_x).min(bw as i32);
+                for dy in y_start..y_end {
+                    let ty = (buf_min_y + dy) as usize;
+                    let dst_row = ty * cw_usize;
+                    let src_row = (dy as usize) * bw_usize;
+                    for dx in x_start..x_end {
+                        let tx = (buf_min_x + dx) as usize;
+                        let src_idx = src_row + dx as usize;
+                        let o = u16::from(outer_buf[src_idx]);
+                        let i = u16::from(inner_buf[src_idx]);
+                        dst_data[dst_row + tx] = ((o * (255 - i) + 127) / 255) as u8;
+                    }
+                }
+            }
+            drop(outer_buf);
+            drop(inner_buf);
+            drop(other_res);
+            drop(base_res);
+
+            if let Some(parent_clip) = clip_mask {
+                intersect_mask_in_place(&mut stroke_mask, parent_clip);
+            }
+
+            let img_ref = lookup_paint_image(&self.decoded_images, &stroke.paint);
             let mut fill_target = paint::FillTarget {
                 pixmap: target,
-                path: &rect_path,
+                path: paint_rect_path,
                 fill_rule: FillRule::Winding,
                 transform: world_ts,
                 node_w: w,
                 node_h: h,
-                clip_mask: Some(&acc_mask),
+                clip_mask: Some(&stroke_mask),
                 budget: &self.budget,
             };
             paint::paint_fill(
                 &mut fill_target,
-                fill,
+                &stroke.paint,
                 node.id.as_str(),
                 img_ref,
                 &mut self.diagnostics,
@@ -2257,6 +2762,16 @@ impl<'a> RenderSession<'a> {
         }
         let direct_occ = OccurrenceId::new(node.id.as_str());
         let source_occ = node.source_id.as_ref().map(OccurrenceId::from_source);
+        if has_text_altering_binding(
+            self.rasterizer.resolved,
+            occ_id,
+            source_id,
+            node,
+            &direct_occ,
+            source_occ.as_ref(),
+        ) {
+            return Ok(false);
+        }
         let geom = prepared
             .geometries
             .get(occ_id)
@@ -2292,10 +2807,14 @@ impl<'a> RenderSession<'a> {
         if node.kind == NodeKind::Text
             && let Some(text) = &node.text
             && text.runs.is_empty()
-            && shaped
-                .runs
-                .first()
-                .is_some_and(|r| (r.font_size - text.default_style.font_size).abs() > 1e-3)
+            && shaped.runs.first().is_some_and(|r| {
+                (r.font_size - text.default_style.font_size).abs() > 1e-3
+                    || !r
+                        .font_family
+                        .eq_ignore_ascii_case(&text.default_style.font.family)
+                    || r.font_weight != text.default_style.font.weight
+                    || r.font_italic != text.default_style.font.italic
+            })
         {
             return Ok(false);
         }
@@ -2453,6 +2972,113 @@ fn composite_effect_pixmap(
     }
 }
 
+fn lookup_paint_image<'a>(
+    decoded_images: &'a BTreeMap<String, (Pixmap, MemoryReservation)>,
+    paint: &crate::ir::Paint,
+) -> Option<&'a Pixmap> {
+    match &paint.kind {
+        PaintKind::Image { asset_hash, .. } => decoded_images.get(asset_hash).map(|(p, _)| p),
+        PaintKind::Video {
+            poster_hash: Some(hash),
+            ..
+        } => decoded_images.get(hash).map(|(p, _)| p),
+        _ => None,
+    }
+}
+
+fn mask_nonzero_bounds(mask: &Mask) -> Option<(i32, i32, i32, i32)> {
+    let w = mask.width() as usize;
+    let h = mask.height() as usize;
+    let data = mask.data();
+    let mut min_x = w;
+    let mut min_y = h;
+    let mut max_x = 0_usize;
+    let mut max_y = 0_usize;
+    let mut found = false;
+    for y in 0..h {
+        let row = &data[y * w..(y + 1) * w];
+        for (x, &a) in row.iter().enumerate() {
+            if a != 0 {
+                if !found {
+                    min_x = x;
+                    max_x = x;
+                    min_y = y;
+                    max_y = y;
+                    found = true;
+                } else {
+                    if x < min_x {
+                        min_x = x;
+                    }
+                    if x > max_x {
+                        max_x = x;
+                    }
+                    if y > max_y {
+                        max_y = y;
+                    }
+                }
+            }
+        }
+    }
+    if !found {
+        return None;
+    }
+    Some((
+        min_x as i32,
+        min_y as i32,
+        (max_x + 1) as i32,
+        (max_y + 1) as i32,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_boolean_paint_rect_path(
+    world_ts: Transform,
+    w: f32,
+    h: f32,
+    raw_bounds: (i32, i32, i32, i32),
+    cw: u32,
+    ch: u32,
+    max_stroke_weight: f32,
+    scale: f32,
+) -> Option<Path> {
+    let pad_local = max_stroke_weight.max(0.0);
+    let mut min_x = -pad_local;
+    let mut min_y = -pad_local;
+    let mut max_x = w.max(1.0) + pad_local;
+    let mut max_y = h.max(1.0) + pad_local;
+
+    if let Some(inv) = world_ts.invert() {
+        let pad_px = (max_stroke_weight * scale).ceil().min(256.0) + 2.0;
+        let cx0 = (raw_bounds.0 as f32 - pad_px).max(0.0);
+        let cy0 = (raw_bounds.1 as f32 - pad_px).max(0.0);
+        let cx1 = (raw_bounds.2 as f32 + pad_px).min(cw as f32);
+        let cy1 = (raw_bounds.3 as f32 + pad_px).min(ch as f32);
+        let corners = [
+            Point::from_xy(cx0, cy0),
+            Point::from_xy(cx1, cy0),
+            Point::from_xy(cx1, cy1),
+            Point::from_xy(cx0, cy1),
+        ];
+        for mut pt in corners {
+            inv.map_point(&mut pt);
+            if pt.x.is_finite() && pt.y.is_finite() {
+                min_x = min_x.min(pt.x);
+                min_y = min_y.min(pt.y);
+                max_x = max_x.max(pt.x);
+                max_y = max_y.max(pt.y);
+            }
+        }
+    }
+
+    Rect::from_xywh(
+        min_x,
+        min_y,
+        (max_x - min_x).max(1.0),
+        (max_y - min_y).max(1.0),
+    )
+    .map(PathBuilder::from_rect)
+}
+
 fn intersect_mask_in_place(dst: &mut Mask, other: &Mask) {
     if dst.width() != other.width() || dst.height() != other.height() {
         return;
@@ -2522,6 +3148,82 @@ fn first_solid_fill_color(node: &NodeRecord) -> Option<ColorRgba> {
     None
 }
 
+fn has_text_altering_binding_for_key(resolved: &ResolvedView, key: &OccurrenceId) -> bool {
+    if let Some(props) = resolved.bindings.node_values.get(key)
+        && props.keys().any(|k| {
+            matches!(
+                k.as_str(),
+                "text"
+                    | "text.content"
+                    | "characters"
+                    | "text.font_size"
+                    | "font_size"
+                    | "fontSize"
+            )
+        })
+    {
+        return true;
+    }
+    if let Some(styles) = resolved.bindings.resolved_styles.get(key)
+        && styles.iter().any(|(k, s)| {
+            matches!(k.as_str(), "text" | "text_style" | "textStyle" | "style")
+                || s.text_style.is_some()
+        })
+    {
+        return true;
+    }
+    false
+}
+
+fn has_text_altering_binding(
+    resolved: &ResolvedView,
+    occ_id: &OccurrenceId,
+    source_id: &NodeId,
+    node: &NodeRecord,
+    direct_occ: &OccurrenceId,
+    source_occ: Option<&OccurrenceId>,
+) -> bool {
+    if resolved.bindings.node_values.is_empty() && resolved.bindings.resolved_styles.is_empty() {
+        return false;
+    }
+    if has_text_altering_binding_for_key(resolved, occ_id)
+        || has_text_altering_binding_for_key(resolved, direct_occ)
+        || source_occ.is_some_and(|so| has_text_altering_binding_for_key(resolved, so))
+    {
+        return true;
+    }
+    if source_id.as_str() != node.id.as_str()
+        && has_text_altering_binding_for_key(resolved, &OccurrenceId::new(source_id.as_str()))
+    {
+        return true;
+    }
+    if let Some((prefix, _)) = occ_id.as_str().rsplit_once('/') {
+        if has_text_altering_binding_for_key(
+            resolved,
+            &OccurrenceId::new(format!("{prefix}/{}", node.id.as_str())),
+        ) {
+            return true;
+        }
+        if source_id.as_str() != node.id.as_str()
+            && has_text_altering_binding_for_key(
+                resolved,
+                &OccurrenceId::new(format!("{prefix}/{}", source_id.as_str())),
+            )
+        {
+            return true;
+        }
+        if let Some(src_id) = &node.source_id
+            && has_text_altering_binding_for_key(
+                resolved,
+                &OccurrenceId::new(format!("{prefix}/{}", src_id.as_str())),
+            )
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn resolve_default_text_color(node: &NodeRecord, text: &TextData) -> ColorRgba {
     text.default_style
         .color
@@ -2532,7 +3234,7 @@ fn resolve_default_text_color(node: &NodeRecord, text: &TextData) -> ColorRgba {
 fn run_style_for_cluster(text: &TextData, cluster: usize) -> Option<&TextStyle> {
     text.runs
         .iter()
-        .find(|r| cluster >= r.start && cluster < r.end)
+        .rfind(|r| cluster >= r.start && cluster < r.end)
         .map(|r| &r.style)
 }
 

@@ -10,8 +10,9 @@ use akort_design::error::DesignError;
 use akort_design::ir::{
     AkDesignDocument, AutoLayout, CodeConnectEntry, CodeConnectLabel, ColorRgba, CornerRadii,
     ExpandedInstance, FontSpec, LayoutBox, LayoutMode, NodeId, NodeKind, NodeRecord, OccurrenceId,
-    Padding, Paint, PaintKind, ResolvedView, SourceId, Stroke, TextData, TextStyle,
-    VariableBindings, VariableCollection, VariableDef, VariableMode, VariableType, VariableValue,
+    Padding, Paint, PaintKind, ResolvedStyleSnapshot, ResolvedView, SharedStyle, SharedStyleKind,
+    SourceId, Stroke, TextData, TextStyle, VariableBindings, VariableCollection, VariableDef,
+    VariableMode, VariableType, VariableValue,
 };
 use akort_design::variables::{TokenExportFormat, export_tokens, resolve_tokens};
 
@@ -235,7 +236,7 @@ pub fn status_card() -> impl IntoElement {
         .p(px(16))
         .w(px(320))
         .h(px(120))
-        .bg(theme::BG_CARD)
+        .bg(gpui::rgb(theme::BG_CARD))
         .border_1()
         .border_color(rgb(0x654321))
         .rounded(px(8))
@@ -246,7 +247,7 @@ pub fn status_card() -> impl IntoElement {
                 .id(\"card/title\")
                 .w(px(288))
                 .h(px(24))
-                .text_color(theme::TEXT_PRIMARY)
+                .text_color(gpui::rgb(theme::TEXT_PRIMARY))
                 .text_size(px(18))
                 .font_weight(FontWeight::BOLD)
                 .child(\"Hello World\")
@@ -353,9 +354,9 @@ fn token_refs_are_preserved_and_never_emit_bound_hex() {
         .insert("$space-md".to_owned(), VariableValue::Float(12.0));
 
     let gpui = get_design_context(&doc, &resolved, "card", Some("gpui"), None).unwrap();
-    assert!(gpui.code.contains("theme::BG_CARD"));
-    assert!(gpui.code.contains("theme::TEXT_PRIMARY"));
-    assert!(gpui.code.contains("theme::SPACE_MD"));
+    assert!(gpui.code.contains("gpui::rgb(theme::BG_CARD)"));
+    assert!(gpui.code.contains("gpui::rgb(theme::TEXT_PRIMARY)"));
+    assert!(gpui.code.contains("gpui::px(theme::SPACE_MD)"));
     assert!(!gpui.code.contains("123456"));
     assert!(!gpui.code.contains("111827"));
     assert!(gpui.code.contains("654321"));
@@ -508,7 +509,8 @@ fn font_size_token_binding_preserved_across_all_four_emitters() {
 
     let gpui = get_design_context(&doc, &resolved, "card", Some("gpui"), None).unwrap();
     assert!(
-        gpui.code.contains(".text_size(theme::TYPE_FONT_SIZE_LG)"),
+        gpui.code
+            .contains(".text_size(gpui::px(theme::TYPE_FONT_SIZE_LG))"),
         "GPUI must emit font_size token: {}",
         gpui.code
     );
@@ -605,7 +607,7 @@ fn stroke_binding_uses_first_visible_stroke_index() {
     let gpui = get_design_context(&doc, &resolved, "card", Some("gpui"), None).unwrap();
     assert!(
         gpui.code
-            .contains(".border_color(theme::THEME_STROKE_VISIBLE)"),
+            .contains(".border_color(gpui::rgb(theme::THEME_STROKE_VISIBLE))"),
         "must bind first visible stroke index 1, got:\n{}",
         gpui.code
     );
@@ -903,5 +905,635 @@ fn code_connect_mcp_response_matches_frozen_wire_shape() {
         assert_eq!(entry["source"], expected_source);
         assert_eq!(entry["componentName"], expected_name);
         assert_eq!(entry["label"], expected_label);
+    }
+}
+
+#[test]
+fn f19_occurrence_node_values_and_resolved_styles_override_global_tokens() {
+    let mut doc = AkDesignDocument::default();
+    let light_bg = ColorRgba::from_hex("#ffffff").unwrap();
+    let dark_bg = ColorRgba::from_hex("#111827").unwrap();
+    let light_fg = ColorRgba::from_hex("#0f172a").unwrap();
+    let dark_fg = ColorRgba::from_hex("#f8fafc").unwrap();
+    let light_border = ColorRgba::from_hex("#cbd5e1").unwrap();
+    let dark_border = ColorRgba::from_hex("#334155").unwrap();
+
+    doc.collections.insert(
+        "Theme".to_owned(),
+        VariableCollection {
+            name: "Theme".to_owned(),
+            default_mode: "light".to_owned(),
+            modes: vec![
+                VariableMode {
+                    id: "light".to_owned(),
+                    name: "Light".to_owned(),
+                },
+                VariableMode {
+                    id: "dark".to_owned(),
+                    name: "Dark".to_owned(),
+                },
+            ],
+            variables: BTreeMap::from([
+                (
+                    "bg.card".to_owned(),
+                    VariableDef {
+                        name: "bg.card".to_owned(),
+                        var_type: VariableType::Color,
+                        values_by_mode: BTreeMap::from([
+                            ("light".to_owned(), VariableValue::Color(light_bg)),
+                            ("dark".to_owned(), VariableValue::Color(dark_bg)),
+                        ]),
+                        description: None,
+                    },
+                ),
+                (
+                    "fg.primary".to_owned(),
+                    VariableDef {
+                        name: "fg.primary".to_owned(),
+                        var_type: VariableType::Color,
+                        values_by_mode: BTreeMap::from([
+                            ("light".to_owned(), VariableValue::Color(light_fg)),
+                            ("dark".to_owned(), VariableValue::Color(dark_fg)),
+                        ]),
+                        description: None,
+                    },
+                ),
+                (
+                    "border".to_owned(),
+                    VariableDef {
+                        name: "border".to_owned(),
+                        var_type: VariableType::Color,
+                        values_by_mode: BTreeMap::from([
+                            ("light".to_owned(), VariableValue::Color(light_border)),
+                            ("dark".to_owned(), VariableValue::Color(dark_border)),
+                        ]),
+                        description: None,
+                    },
+                ),
+            ]),
+        },
+    );
+    doc.collections.insert(
+        "Metrics".to_owned(),
+        VariableCollection {
+            name: "Metrics".to_owned(),
+            default_mode: "light".to_owned(),
+            modes: vec![
+                VariableMode {
+                    id: "light".to_owned(),
+                    name: "Light".to_owned(),
+                },
+                VariableMode {
+                    id: "dark".to_owned(),
+                    name: "Dark".to_owned(),
+                },
+            ],
+            variables: BTreeMap::from([(
+                "space.md".to_owned(),
+                VariableDef {
+                    name: "space.md".to_owned(),
+                    var_type: VariableType::Float,
+                    values_by_mode: BTreeMap::from([
+                        ("light".to_owned(), VariableValue::Float(8.0)),
+                        ("dark".to_owned(), VariableValue::Float(16.0)),
+                    ]),
+                    description: None,
+                },
+            )]),
+        },
+    );
+
+    let paint_style = SharedStyle {
+        name: "Surface.Card".to_owned(),
+        kind: SharedStyleKind::Paint,
+        paints: vec![Paint {
+            visible: true,
+            kind: PaintKind::Solid {
+                color: dark_bg,
+                token_ref: Some("Theme.bg.card".to_owned()),
+            },
+            ..Paint::default()
+        }],
+        ..SharedStyle::default()
+    };
+    let text_style = SharedStyle {
+        name: "Text.Title".to_owned(),
+        kind: SharedStyleKind::Text,
+        text_style: Some(TextStyle {
+            font_size: 16.0,
+            color: Some(dark_fg),
+            color_token: Some("Theme.fg.primary".to_owned()),
+            ..TextStyle::default()
+        }),
+        ..SharedStyle::default()
+    };
+    doc.styles
+        .insert("Surface.Card".to_owned(), paint_style.clone());
+    doc.styles
+        .insert("Text.Title".to_owned(), text_style.clone());
+
+    let title = NodeRecord {
+        id: NodeId::new("card.title"),
+        parent: Some(NodeId::new("card")),
+        kind: NodeKind::Text,
+        name: "Title".to_owned(),
+        width: 180.0,
+        height: 24.0,
+        style_refs: BTreeMap::from([("text".to_owned(), "Text.Title".to_owned())]),
+        text: Some(TextData {
+            content: "Dark Card".to_owned(),
+            default_style: TextStyle {
+                font_size: 16.0,
+                color: None,
+                color_token: None,
+                ..TextStyle::default()
+            },
+            ..TextData::default()
+        }),
+        ..NodeRecord::default()
+    };
+    let card = NodeRecord {
+        id: NodeId::new("card"),
+        children: vec![NodeId::new("card.title")],
+        kind: NodeKind::Frame,
+        name: "Card".to_owned(),
+        width: 240.0,
+        height: 100.0,
+        fills: Vec::new(),
+        strokes: vec![Stroke {
+            paint: Paint {
+                visible: true,
+                kind: PaintKind::Solid {
+                    color: light_border,
+                    token_ref: Some("Theme.border".to_owned()),
+                },
+                ..Paint::default()
+            },
+            weight: 1.0,
+            ..Stroke::default()
+        }],
+        style_refs: BTreeMap::from([("fill".to_owned(), "Surface.Card".to_owned())]),
+        auto_layout: Some(AutoLayout {
+            mode: LayoutMode::Vertical,
+            gap: 8.0,
+            ..AutoLayout::default()
+        }),
+        variable_bindings: VariableBindings {
+            fields: BTreeMap::from([("gap".to_owned(), "Metrics.space.md".to_owned())]),
+        },
+        ..NodeRecord::default()
+    };
+    doc.nodes.insert(NodeId::new("card"), card.clone());
+    doc.nodes.insert(NodeId::new("card.title"), title.clone());
+
+    let card_occ = OccurrenceId::new("card_dark");
+    let title_occ = OccurrenceId::new("card_dark/title");
+    let mut resolved = ResolvedView::default();
+    resolved
+        .active_modes
+        .insert("Theme".to_owned(), "light".to_owned());
+    resolved
+        .tokens
+        .active_modes
+        .insert("Theme".to_owned(), "light".to_owned());
+    resolved
+        .tokens
+        .values
+        .insert("Theme.bg.card".to_owned(), VariableValue::Color(light_bg));
+    resolved.tokens.values.insert(
+        "Theme.fg.primary".to_owned(),
+        VariableValue::Color(light_fg),
+    );
+    resolved.tokens.values.insert(
+        "Theme.border".to_owned(),
+        VariableValue::Color(light_border),
+    );
+    resolved
+        .tokens
+        .values
+        .insert("Metrics.space.md".to_owned(), VariableValue::Float(8.0));
+
+    resolved.instances.insert(
+        card_occ.clone(),
+        ExpandedInstance {
+            occurrence_id: card_occ.clone(),
+            source_node_id: NodeId::new("card"),
+            component_id: None,
+            parent: None,
+            children: vec![title_occ.clone()],
+            effective_node: card,
+        },
+    );
+    resolved.instances.insert(
+        title_occ.clone(),
+        ExpandedInstance {
+            occurrence_id: title_occ.clone(),
+            source_node_id: NodeId::new("card.title"),
+            component_id: None,
+            parent: Some(card_occ.clone()),
+            children: Vec::new(),
+            effective_node: title,
+        },
+    );
+    resolved.bindings.node_values.insert(
+        card_occ.clone(),
+        BTreeMap::from([
+            (
+                "strokes[0].color".to_owned(),
+                VariableValue::Color(dark_border),
+            ),
+            ("gap".to_owned(), VariableValue::Float(16.0)),
+        ]),
+    );
+    resolved.bindings.resolved_styles.insert(
+        card_occ.clone(),
+        BTreeMap::from([(
+            "fill".to_owned(),
+            ResolvedStyleSnapshot {
+                style_name: "Surface.Card".to_owned(),
+                style_kind: "paint".to_owned(),
+                paints: paint_style.paints,
+                resolved_tokens: BTreeMap::from([(
+                    "Theme.bg.card".to_owned(),
+                    VariableValue::Color(dark_bg),
+                )]),
+                ..ResolvedStyleSnapshot::default()
+            },
+        )]),
+    );
+    resolved.bindings.resolved_styles.insert(
+        title_occ.clone(),
+        BTreeMap::from([(
+            "text".to_owned(),
+            ResolvedStyleSnapshot {
+                style_name: "Text.Title".to_owned(),
+                style_kind: "text".to_owned(),
+                text_style: text_style.text_style,
+                resolved_tokens: BTreeMap::from([(
+                    "Theme.fg.primary".to_owned(),
+                    VariableValue::Color(dark_fg),
+                )]),
+                ..ResolvedStyleSnapshot::default()
+            },
+        )]),
+    );
+
+    let gpui = get_design_context(&doc, &resolved, "card_dark", Some("gpui"), None).unwrap();
+    assert!(gpui.code.contains(".bg(gpui::rgb(theme::THEME_BG_CARD))"));
+    assert!(
+        gpui.code
+            .contains(".text_color(gpui::rgb(theme::THEME_FG_PRIMARY))")
+    );
+    assert!(
+        gpui.code
+            .contains(".border_color(gpui::rgb(theme::THEME_BORDER))")
+    );
+    assert!(
+        gpui.code
+            .contains(".gap(gpui::px(theme::METRICS_SPACE_MD))")
+    );
+    assert_eq!(
+        gpui.resolved_tokens.get("Theme.bg.card").unwrap(),
+        "#111827"
+    );
+    assert_eq!(
+        gpui.resolved_tokens.get("Theme.fg.primary").unwrap(),
+        "#f8fafc"
+    );
+    assert_eq!(gpui.resolved_tokens.get("Theme.border").unwrap(), "#334155");
+    assert_eq!(
+        gpui.resolved_tokens
+            .get("Metrics.space.md")
+            .and_then(|v| v.as_f64()),
+        Some(16.0)
+    );
+    assert!(
+        gpui.diagnostics.is_empty(),
+        "diagnostics: {:?}",
+        gpui.diagnostics
+    );
+
+    let react =
+        get_design_context(&doc, &resolved, "card_dark", Some("react-tailwind"), None).unwrap();
+    assert!(react.code.contains("bg-[var(--color-theme-bg-card)]"));
+    assert!(react.code.contains("text-[var(--color-theme-fg-primary)]"));
+    assert!(react.code.contains("border-[var(--color-theme-border)]"));
+    assert!(react.code.contains("gap-[var(--spacing-metrics-space-md)]"));
+    assert_eq!(
+        react.resolved_tokens.get("Theme.bg.card").unwrap(),
+        "#111827"
+    );
+    assert_eq!(
+        react.resolved_tokens.get("Theme.fg.primary").unwrap(),
+        "#f8fafc"
+    );
+    assert_eq!(
+        react.resolved_tokens.get("Theme.border").unwrap(),
+        "#334155"
+    );
+    assert!(
+        react.diagnostics.is_empty(),
+        "diagnostics: {:?}",
+        react.diagnostics
+    );
+}
+
+#[test]
+fn f20_gpui_wraps_color_and_dimension_tokens_matching_theme_rs() {
+    let mut doc = AkDesignDocument::default();
+    doc.collections.insert(
+        "Theme".to_owned(),
+        VariableCollection {
+            name: "Theme".to_owned(),
+            default_mode: "default".to_owned(),
+            modes: vec![VariableMode {
+                id: "default".to_owned(),
+                name: "Default".to_owned(),
+            }],
+            variables: BTreeMap::from([
+                (
+                    "bg.solid".to_owned(),
+                    VariableDef {
+                        name: "bg.solid".to_owned(),
+                        var_type: VariableType::Color,
+                        values_by_mode: BTreeMap::from([(
+                            "default".to_owned(),
+                            VariableValue::Color(ColorRgba::from_hex("#112233").unwrap()),
+                        )]),
+                        description: None,
+                    },
+                ),
+                (
+                    "bg.translucent".to_owned(),
+                    VariableDef {
+                        name: "bg.translucent".to_owned(),
+                        var_type: VariableType::Color,
+                        values_by_mode: BTreeMap::from([(
+                            "default".to_owned(),
+                            VariableValue::Color(ColorRgba::from_hex("#11223380").unwrap()),
+                        )]),
+                        description: None,
+                    },
+                ),
+                (
+                    "fg.primary".to_owned(),
+                    VariableDef {
+                        name: "fg.primary".to_owned(),
+                        var_type: VariableType::Color,
+                        values_by_mode: BTreeMap::from([(
+                            "default".to_owned(),
+                            VariableValue::Color(ColorRgba::from_hex("#f8fafc").unwrap()),
+                        )]),
+                        description: None,
+                    },
+                ),
+                (
+                    "border.soft".to_owned(),
+                    VariableDef {
+                        name: "border.soft".to_owned(),
+                        var_type: VariableType::Color,
+                        values_by_mode: BTreeMap::from([(
+                            "default".to_owned(),
+                            VariableValue::Color(ColorRgba::from_hex("#33445580").unwrap()),
+                        )]),
+                        description: None,
+                    },
+                ),
+            ]),
+        },
+    );
+    doc.collections.insert(
+        "Metrics".to_owned(),
+        VariableCollection {
+            name: "Metrics".to_owned(),
+            default_mode: "default".to_owned(),
+            modes: vec![VariableMode {
+                id: "default".to_owned(),
+                name: "Default".to_owned(),
+            }],
+            variables: BTreeMap::from([
+                (
+                    "space.gap".to_owned(),
+                    VariableDef {
+                        name: "space.gap".to_owned(),
+                        var_type: VariableType::Float,
+                        values_by_mode: BTreeMap::from([(
+                            "default".to_owned(),
+                            VariableValue::Float(12.0),
+                        )]),
+                        description: None,
+                    },
+                ),
+                (
+                    "space.pad".to_owned(),
+                    VariableDef {
+                        name: "space.pad".to_owned(),
+                        var_type: VariableType::Float,
+                        values_by_mode: BTreeMap::from([(
+                            "default".to_owned(),
+                            VariableValue::Float(16.0),
+                        )]),
+                        description: None,
+                    },
+                ),
+                (
+                    "size.w".to_owned(),
+                    VariableDef {
+                        name: "size.w".to_owned(),
+                        var_type: VariableType::Float,
+                        values_by_mode: BTreeMap::from([(
+                            "default".to_owned(),
+                            VariableValue::Float(320.0),
+                        )]),
+                        description: None,
+                    },
+                ),
+                (
+                    "size.h".to_owned(),
+                    VariableDef {
+                        name: "size.h".to_owned(),
+                        var_type: VariableType::Float,
+                        values_by_mode: BTreeMap::from([(
+                            "default".to_owned(),
+                            VariableValue::Float(120.0),
+                        )]),
+                        description: None,
+                    },
+                ),
+                (
+                    "radius.card".to_owned(),
+                    VariableDef {
+                        name: "radius.card".to_owned(),
+                        var_type: VariableType::Float,
+                        values_by_mode: BTreeMap::from([(
+                            "default".to_owned(),
+                            VariableValue::Float(8.0),
+                        )]),
+                        description: None,
+                    },
+                ),
+                (
+                    "font.size.body".to_owned(),
+                    VariableDef {
+                        name: "font.size.body".to_owned(),
+                        var_type: VariableType::Float,
+                        values_by_mode: BTreeMap::from([(
+                            "default".to_owned(),
+                            VariableValue::Float(14.0),
+                        )]),
+                        description: None,
+                    },
+                ),
+            ]),
+        },
+    );
+
+    let overlay = NodeRecord {
+        id: NodeId::new("panel.overlay"),
+        parent: Some(NodeId::new("panel")),
+        kind: NodeKind::Frame,
+        name: "Overlay".to_owned(),
+        width: 100.0,
+        height: 40.0,
+        fills: vec![Paint {
+            kind: PaintKind::Solid {
+                color: ColorRgba::from_hex("#11223380").unwrap(),
+                token_ref: Some("Theme.bg.translucent".to_owned()),
+            },
+            ..Paint::default()
+        }],
+        ..NodeRecord::default()
+    };
+    let label = NodeRecord {
+        id: NodeId::new("panel.label"),
+        parent: Some(NodeId::new("panel")),
+        kind: NodeKind::Text,
+        name: "Label".to_owned(),
+        width: 120.0,
+        height: 20.0,
+        text: Some(TextData {
+            content: "Tokens".to_owned(),
+            default_style: TextStyle {
+                font_size: 14.0,
+                color_token: Some("Theme.fg.primary".to_owned()),
+                ..TextStyle::default()
+            },
+            ..TextData::default()
+        }),
+        variable_bindings: VariableBindings {
+            fields: BTreeMap::from([("font_size".to_owned(), "Metrics.font.size.body".to_owned())]),
+        },
+        ..NodeRecord::default()
+    };
+    let panel = NodeRecord {
+        id: NodeId::new("panel"),
+        children: vec![NodeId::new("panel.overlay"), NodeId::new("panel.label")],
+        kind: NodeKind::Frame,
+        name: "Panel".to_owned(),
+        width: 320.0,
+        height: 120.0,
+        fills: vec![Paint {
+            kind: PaintKind::Solid {
+                color: ColorRgba::from_hex("#112233").unwrap(),
+                token_ref: Some("Theme.bg.solid".to_owned()),
+            },
+            ..Paint::default()
+        }],
+        strokes: vec![Stroke {
+            paint: Paint {
+                kind: PaintKind::Solid {
+                    color: ColorRgba::from_hex("#33445580").unwrap(),
+                    token_ref: Some("Theme.border.soft".to_owned()),
+                },
+                ..Paint::default()
+            },
+            weight: 1.0,
+            ..Stroke::default()
+        }],
+        auto_layout: Some(AutoLayout {
+            mode: LayoutMode::Vertical,
+            gap: 12.0,
+            padding: Padding::uniform(16.0),
+            ..AutoLayout::default()
+        }),
+        variable_bindings: VariableBindings {
+            fields: BTreeMap::from([
+                ("gap".to_owned(), "Metrics.space.gap".to_owned()),
+                ("padding".to_owned(), "Metrics.space.pad".to_owned()),
+                ("width".to_owned(), "Metrics.size.w".to_owned()),
+                ("height".to_owned(), "Metrics.size.h".to_owned()),
+                ("corner_radius".to_owned(), "Metrics.radius.card".to_owned()),
+            ]),
+        },
+        ..NodeRecord::default()
+    };
+    doc.nodes.insert(NodeId::new("panel"), panel);
+    doc.nodes.insert(NodeId::new("panel.overlay"), overlay);
+    doc.nodes.insert(NodeId::new("panel.label"), label);
+
+    let resolved_tokens = resolve_tokens(&doc, None).expect("resolve tokens");
+    let theme_rs =
+        export_tokens(&doc, &resolved_tokens, TokenExportFormat::Gpui).expect("gpui theme.rs");
+    let resolved_view = ResolvedView {
+        tokens: resolved_tokens,
+        ..ResolvedView::default()
+    };
+
+    let out = get_design_context(&doc, &resolved_view, "panel", Some("gpui"), None)
+        .expect("gpui codegen");
+    assert!(out.code.contains(".bg(gpui::rgb(theme::THEME_BG_SOLID))"));
+    assert!(
+        out.code
+            .contains(".bg(gpui::rgba(theme::THEME_BG_TRANSLUCENT))")
+    );
+    assert!(
+        out.code
+            .contains(".text_color(gpui::rgb(theme::THEME_FG_PRIMARY))")
+    );
+    assert!(
+        out.code
+            .contains(".border_color(gpui::rgba(theme::THEME_BORDER_SOFT))")
+    );
+    assert!(
+        out.code
+            .contains(".gap(gpui::px(theme::METRICS_SPACE_GAP))")
+    );
+    assert!(out.code.contains(".p(gpui::px(theme::METRICS_SPACE_PAD))"));
+    assert!(out.code.contains(".w(gpui::px(theme::METRICS_SIZE_W))"));
+    assert!(out.code.contains(".h(gpui::px(theme::METRICS_SIZE_H))"));
+    assert!(
+        out.code
+            .contains(".text_size(gpui::px(theme::METRICS_FONT_SIZE_BODY))")
+    );
+    assert!(
+        out.code
+            .contains(".rounded(gpui::px(theme::METRICS_RADIUS_CARD))")
+    );
+    assert!(
+        out.diagnostics.is_empty(),
+        "diagnostics: {:?}",
+        out.diagnostics
+    );
+
+    let mut emitted_idents = Vec::new();
+    let mut rest = out.code.as_str();
+    while let Some(pos) = rest.find("theme::") {
+        let after = &rest[pos + 7..];
+        let end = after
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(after.len());
+        emitted_idents.push(after[..end].to_owned());
+        rest = &after[end..];
+    }
+    assert!(
+        emitted_idents.len() >= 10,
+        "expected all 10 theme:: constants in GPUI output, got {emitted_idents:?}\n{}",
+        out.code
+    );
+    for ident in &emitted_idents {
+        assert!(
+            theme_rs.contains(&format!("pub const {ident}:")),
+            "emitted `theme::{ident}` not found in exported theme.rs:\n{theme_rs}"
+        );
     }
 }

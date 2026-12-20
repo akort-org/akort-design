@@ -6,14 +6,16 @@ use akort_design::ir::{
     AkDesignDocument, Align, AssetSnapshot, AssetStore, AutoLayout, CodeConnectEntry,
     CodeConnectLabel, ColorRgba, ConstraintAxis, Constraints, DocumentColorProfile,
     FilePrecondition, GridPlacement, InstanceOverride, LayoutMode, ModuleKind, NodeId, NodeKind,
-    NodeRecord, OverrideValue, Padding, PageMeta, Paint, PaintKind, ParseMode, ParsedModule,
-    PreservedFigData, ProjectManifest, RawBlobRef, SharedStyle, SharedStyleKind, SizingMode,
-    SourceId, SplitProject, TextData, Transform2D, UseDecl, VariableBindings, VariableCollection,
-    VariableDef, VariableMode, VariableType, VariableValue, WireGuid,
+    NodeRecord, OccurrenceId, OverrideValue, Padding, PageMeta, Paint, PaintKind, ParseMode,
+    ParsedModule, PreservedFigData, ProjectManifest, RawBlobRef, SharedStyle, SharedStyleKind,
+    SizingMode, SourceId, SplitProject, TextData, TextStyle, Transform2D, UseDecl,
+    VariableBindings, VariableCollection, VariableDef, VariableMode, VariableType, VariableValue,
+    VectorData, WireGuid,
 };
 use akort_design::lang::{AkDesignFormatter, AkDesignParser};
 use akort_design::limits::MAX_SOURCE_BYTES;
-use akort_design::linker::{link_project, load_project_graph};
+use akort_design::linker::{link_project, load_project_graph, parse_manifest_toml};
+use akort_design::scene::expand_scene;
 use akort_design::split_io::{
     compute_baseline_digests, extract_component, plan_single_file_import,
     populate_baseline_digests, split_import, sync_back, sync_back_with_assets,
@@ -3338,5 +3340,1414 @@ fn section_nested_artboard_component_promoted_without_screen_to_page_edge() {
     assert_eq!(
         reloaded.document.nodes[&NodeId::new("screen.home.tag")].component_id,
         Some(NodeId::new("sec.flows.card.tag"))
+    );
+}
+
+#[test]
+fn f32_split_import_persists_exact_page_root_order() {
+    let mut doc = AkDesignDocument {
+        name: "Page Root Order".to_owned(),
+        version: 1,
+        color_profile: DocumentColorProfile::Srgb,
+        ..Default::default()
+    };
+
+    let mut screen_a = make_node("screen.a", "screen.a", NodeKind::Frame, "ScreenA");
+    screen_a.is_artboard = true;
+    screen_a.width = 1440.0;
+    screen_a.height = 900.0;
+
+    let mut note_mid = make_node("note.mid", "note.mid", NodeKind::Text, "MidNote");
+    note_mid.text = Some(TextData {
+        content: "Between screens".to_owned(),
+        ..TextData::default()
+    });
+
+    let mut screen_b = make_node("screen.b", "screen.b", NodeKind::Frame, "ScreenB");
+    screen_b.is_artboard = true;
+    screen_b.width = 1440.0;
+    screen_b.height = 900.0;
+
+    for node in [screen_a, note_mid, screen_b] {
+        doc.nodes.insert(node.id.clone(), node);
+    }
+    doc.pages = vec![PageMeta {
+        id: NodeId::new("page.app"),
+        name: "App".to_owned(),
+        background: None,
+        root_children: vec![
+            NodeId::new("screen.a"),
+            NodeId::new("note.mid"),
+            NodeId::new("screen.b"),
+        ],
+    }];
+
+    let formatter = AkDesignFormatter::new();
+    let plan = split_import(&doc, &AssetStore::new(), &formatter).expect("split import");
+
+    let manifest_write = plan
+        .writes
+        .iter()
+        .find(|w| w.rel_path == "akdesign.toml")
+        .expect("akdesign.toml");
+    let parsed_manifest =
+        parse_manifest_toml(std::str::from_utf8(&manifest_write.contents).expect("manifest utf8"))
+            .expect("parse manifest");
+    assert_eq!(
+        parsed_manifest
+            .manifest
+            .page_root_order
+            .get("pages/app.akdesign"),
+        Some(&vec![
+            "screen.a".to_owned(),
+            "note.mid".to_owned(),
+            "screen.b".to_owned(),
+        ])
+    );
+
+    let temp = TempDir::new().expect("tempdir");
+    for write in &plan.writes {
+        let full = temp.path().join(&write.rel_path);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).expect("mkdir");
+        }
+        std::fs::write(&full, &write.contents).expect("write");
+    }
+
+    let jailed = JailedFs::new(temp.path()).expect("jailed fs");
+    let graph = load_project_graph(
+        &jailed,
+        &AkDesignParser::new(),
+        "akdesign.toml",
+        ParseMode::Strict,
+    )
+    .expect("load project graph");
+    let linked = link_project(graph).expect("link project");
+
+    assert_eq!(
+        linked.document.pages[0].root_children,
+        vec![
+            NodeId::new("screen.a"),
+            NodeId::new("note.mid"),
+            NodeId::new("screen.b"),
+        ]
+    );
+}
+
+#[test]
+fn f112_sync_back_reorders_page_root_children_through_link() {
+    let mut doc = AkDesignDocument {
+        name: "Sync Back Page Root Order".to_owned(),
+        version: 1,
+        color_profile: DocumentColorProfile::Srgb,
+        ..Default::default()
+    };
+
+    let mut screen_a = make_node("screen.a", "screen.a", NodeKind::Frame, "ScreenA");
+    screen_a.is_artboard = true;
+    screen_a.width = 1440.0;
+    screen_a.height = 900.0;
+
+    let mut note_mid = make_node("note.mid", "note.mid", NodeKind::Text, "MidNote");
+    note_mid.text = Some(TextData {
+        content: "Between screens".to_owned(),
+        ..TextData::default()
+    });
+
+    let mut screen_b = make_node("screen.b", "screen.b", NodeKind::Frame, "ScreenB");
+    screen_b.is_artboard = true;
+    screen_b.width = 1440.0;
+    screen_b.height = 900.0;
+
+    for node in [screen_a, note_mid, screen_b] {
+        doc.nodes.insert(node.id.clone(), node);
+    }
+    doc.pages = vec![PageMeta {
+        id: NodeId::new("page.app"),
+        name: "App".to_owned(),
+        background: None,
+        root_children: vec![
+            NodeId::new("screen.a"),
+            NodeId::new("note.mid"),
+            NodeId::new("screen.b"),
+        ],
+    }];
+
+    let formatter = AkDesignFormatter::new();
+    let initial_plan = split_import(&doc, &AssetStore::new(), &formatter).expect("split import");
+    let temp = TempDir::new().expect("tempdir");
+    for write in &initial_plan.writes {
+        let full = temp.path().join(&write.rel_path);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).expect("mkdir");
+        }
+        std::fs::write(&full, &write.contents).expect("write");
+    }
+
+    let jailed = JailedFs::new(temp.path()).expect("jailed fs");
+    let graph = load_project_graph(
+        &jailed,
+        &AkDesignParser::new(),
+        "akdesign.toml",
+        ParseMode::Strict,
+    )
+    .expect("load initial graph");
+    let linked = link_project(graph.clone()).expect("link initial");
+
+    let split_project = SplitProject {
+        manifest: graph.manifest.manifest.clone(),
+        modules: graph
+            .modules
+            .iter()
+            .map(|(k, v)| (k.clone(), v.parsed.clone()))
+            .collect(),
+        preservation: graph.preservation.clone(),
+        assets: AssetStore::new(),
+    };
+    let mut digests = BTreeMap::new();
+    for write in &initial_plan.writes {
+        digests.insert(
+            write.rel_path.clone(),
+            jailed.stat_digest(&write.rel_path).expect("stat"),
+        );
+    }
+
+    let mut edited = linked.document;
+    edited.pages[0].root_children = vec![
+        NodeId::new("screen.b"),
+        NodeId::new("note.mid"),
+        NodeId::new("screen.a"),
+    ];
+
+    let sync_plan = sync_back(&edited, &split_project, &digests, &formatter).expect("sync back");
+    for write in &sync_plan.writes {
+        let full = temp.path().join(&write.rel_path);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).expect("mkdir");
+        }
+        std::fs::write(&full, &write.contents).expect("write synced");
+    }
+
+    let reloaded = load_project_graph(
+        &jailed,
+        &AkDesignParser::new(),
+        "akdesign.toml",
+        ParseMode::Strict,
+    )
+    .expect("reload project graph");
+    let relinked = link_project(reloaded).expect("relink project");
+    assert_eq!(
+        relinked.document.pages[0].root_children,
+        vec![
+            NodeId::new("screen.b"),
+            NodeId::new("note.mid"),
+            NodeId::new("screen.a"),
+        ]
+    );
+}
+
+#[test]
+fn f32_nested_component_in_screen_promotes_without_screen_to_screen_edge() {
+    let badge_orange = ColorRgba::from_hex("#ff5500").expect("hex");
+    let mut doc = AkDesignDocument {
+        name: "Nested Screen Component".to_owned(),
+        version: 1,
+        color_profile: DocumentColorProfile::Srgb,
+        ..Default::default()
+    };
+    doc.collections.insert(
+        "spacing".to_owned(),
+        VariableCollection {
+            name: "spacing".to_owned(),
+            default_mode: "Default".to_owned(),
+            modes: vec![VariableMode {
+                id: "Default".to_owned(),
+                name: "Default".to_owned(),
+            }],
+            variables: BTreeMap::from([(
+                "sm".to_owned(),
+                VariableDef {
+                    name: "sm".to_owned(),
+                    var_type: VariableType::Float,
+                    values_by_mode: BTreeMap::from([(
+                        "Default".to_owned(),
+                        VariableValue::Float(4.0),
+                    )]),
+                    description: None,
+                },
+            )]),
+        },
+    );
+    doc.styles.insert(
+        "surface.badge".to_owned(),
+        SharedStyle {
+            name: "surface.badge".to_owned(),
+            kind: SharedStyleKind::Paint,
+            paints: vec![Paint {
+                kind: PaintKind::Solid {
+                    color: badge_orange,
+                    token_ref: None,
+                },
+                ..Paint::default()
+            }],
+            text_style: None,
+            effects: Vec::new(),
+        },
+    );
+
+    let mut screen_a = make_node("screen.a", "screen.a", NodeKind::Frame, "ScreenA");
+    screen_a.is_artboard = true;
+    screen_a.width = 1440.0;
+    screen_a.height = 900.0;
+    screen_a.children = vec![
+        NodeId::new("screen.a.before"),
+        NodeId::new("screen.a.badge"),
+        NodeId::new("screen.a.after"),
+    ];
+
+    let mut before = make_node(
+        "screen.a.before",
+        "screen.a.before",
+        NodeKind::Frame,
+        "Before",
+    );
+    before.parent = Some(NodeId::new("screen.a"));
+    before.width = 100.0;
+    before.height = 40.0;
+
+    let mut badge = make_node(
+        "screen.a.badge",
+        "screen.a.badge",
+        NodeKind::Component,
+        "Badge",
+    );
+    badge.parent = Some(NodeId::new("screen.a"));
+    badge.width = 80.0;
+    badge.height = 24.0;
+    badge.transform = Transform2D {
+        m00: 1.0,
+        m01: 0.0,
+        m02: 12.0,
+        m10: 0.0,
+        m11: 1.0,
+        m12: 24.0,
+    };
+    badge
+        .style_refs
+        .insert("fill".to_owned(), "surface.badge".to_owned());
+    badge
+        .variable_bindings
+        .fields
+        .insert("gap".to_owned(), "spacing.sm".to_owned());
+    badge.children = vec![NodeId::new("screen.a.badge.label")];
+
+    let mut badge_label = make_node(
+        "screen.a.badge.label",
+        "screen.a.badge.label",
+        NodeKind::Text,
+        "BadgeLabel",
+    );
+    badge_label.parent = Some(NodeId::new("screen.a.badge"));
+    badge_label.text = Some(TextData {
+        content: "NEW".to_owned(),
+        ..TextData::default()
+    });
+
+    let mut after = make_node("screen.a.after", "screen.a.after", NodeKind::Frame, "After");
+    after.parent = Some(NodeId::new("screen.a"));
+    after.width = 100.0;
+    after.height = 40.0;
+
+    let mut screen_b = make_node("screen.b", "screen.b", NodeKind::Frame, "ScreenB");
+    screen_b.is_artboard = true;
+    screen_b.width = 1440.0;
+    screen_b.height = 900.0;
+    screen_b.children = vec![NodeId::new("screen.b.badge")];
+
+    let mut screen_b_badge = make_node(
+        "screen.b.badge",
+        "screen.b.badge",
+        NodeKind::Instance,
+        "BadgeUse",
+    );
+    screen_b_badge.parent = Some(NodeId::new("screen.b"));
+    screen_b_badge.component_id = Some(NodeId::new("screen.a.badge"));
+
+    for node in [
+        screen_a,
+        before,
+        badge,
+        badge_label,
+        after,
+        screen_b,
+        screen_b_badge,
+    ] {
+        doc.nodes.insert(node.id.clone(), node);
+    }
+    doc.pages = vec![PageMeta {
+        id: NodeId::new("page.app"),
+        name: "App".to_owned(),
+        background: None,
+        root_children: vec![NodeId::new("screen.a"), NodeId::new("screen.b")],
+    }];
+
+    let formatter = AkDesignFormatter::new();
+    let plan = split_import(&doc, &AssetStore::new(), &formatter).expect("split import");
+    let by_path: BTreeMap<&str, &[u8]> = plan
+        .writes
+        .iter()
+        .map(|w| (w.rel_path.as_str(), w.contents.as_slice()))
+        .collect();
+
+    assert!(by_path.contains_key("components/badge.akdesign"));
+    let screen_a_src =
+        std::str::from_utf8(by_path["screens/screen-a.akdesign"]).expect("screen-a utf8");
+    let screen_b_src =
+        std::str::from_utf8(by_path["screens/screen-b.akdesign"]).expect("screen-b utf8");
+    assert!(screen_a_src.contains("components/badge.akdesign"));
+    assert!(screen_a_src.contains("tokens/tokens.akdesign"));
+    assert!(screen_b_src.contains("components/badge.akdesign"));
+    assert!(!screen_b_src.contains("screens/screen-a.akdesign"));
+
+    let temp = TempDir::new().expect("tempdir");
+    for write in &plan.writes {
+        let full = temp.path().join(&write.rel_path);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).expect("mkdir");
+        }
+        std::fs::write(&full, &write.contents).expect("write");
+    }
+
+    let jailed = JailedFs::new(temp.path()).expect("jailed fs");
+    let graph = load_project_graph(
+        &jailed,
+        &AkDesignParser::new(),
+        "akdesign.toml",
+        ParseMode::Strict,
+    )
+    .expect("load project graph");
+    let linked = link_project(graph).expect("link project");
+
+    let linked_screen_a = &linked.document.nodes[&NodeId::new("screen.a")];
+    assert_eq!(linked_screen_a.children.len(), 3);
+    assert_eq!(linked_screen_a.children[0], NodeId::new("screen.a.before"));
+    assert_eq!(linked_screen_a.children[2], NodeId::new("screen.a.after"));
+    let synth_inst_id = &linked_screen_a.children[1];
+    let synth_inst = &linked.document.nodes[synth_inst_id];
+    assert_eq!(synth_inst.kind, NodeKind::Instance);
+    assert_eq!(synth_inst.component_id, Some(NodeId::new("screen.a.badge")));
+    assert_eq!(synth_inst.transform.m02, 12.0);
+    assert_eq!(synth_inst.transform.m12, 24.0);
+    assert_eq!(
+        synth_inst.style_refs.get("fill").map(String::as_str),
+        Some("surface.badge")
+    );
+    assert_eq!(
+        synth_inst
+            .variable_bindings
+            .fields
+            .get("gap")
+            .map(String::as_str),
+        Some("spacing.sm")
+    );
+    let expanded = expand_scene(&linked.document, &NodeId::new("page.app")).expect("expand scene");
+    let synth_occ = expanded
+        .get(&OccurrenceId::new(format!("screen.a/{synth_inst_id}")))
+        .expect("expanded replacement instance");
+    assert_eq!(
+        synth_occ
+            .effective_node
+            .style_refs
+            .get("fill")
+            .map(String::as_str),
+        Some("surface.badge")
+    );
+    assert_eq!(
+        synth_occ
+            .effective_node
+            .variable_bindings
+            .fields
+            .get("gap")
+            .map(String::as_str),
+        Some("spacing.sm")
+    );
+    assert_eq!(
+        linked.document.nodes[&NodeId::new("screen.b.badge")].component_id,
+        Some(NodeId::new("screen.a.badge"))
+    );
+    assert_eq!(
+        linked.document.nodes[&NodeId::new("screen.a.badge")].parent,
+        None
+    );
+    assert_eq!(
+        linked.document.nodes[&NodeId::new("screen.a.badge")].transform,
+        Transform2D::identity()
+    );
+}
+
+#[test]
+fn f33_sync_back_reparses_figma_wire_ids_losslessly() {
+    let mut doc = AkDesignDocument {
+        name: "Wire Import".to_owned(),
+        version: 1,
+        color_profile: DocumentColorProfile::Srgb,
+        preserved: Some(PreservedFigData {
+            container_version: 21,
+            color_profile: DocumentColorProfile::Srgb,
+            ..PreservedFigData::default()
+        }),
+        ..Default::default()
+    };
+
+    let home = NodeRecord {
+        id: NodeId::new("1:2"),
+        source_id: None,
+        wire_guid: Some(WireGuid::new(1, 2)),
+        kind: NodeKind::Frame,
+        is_artboard: true,
+        name: "Home".to_owned(),
+        width: 1440.0,
+        height: 900.0,
+        children: vec![NodeId::new("1:3")],
+        ..NodeRecord::default()
+    };
+    let headline = NodeRecord {
+        id: NodeId::new("1:3"),
+        source_id: None,
+        wire_guid: Some(WireGuid::new(1, 3)),
+        parent: Some(NodeId::new("1:2")),
+        kind: NodeKind::Text,
+        name: "Headline".to_owned(),
+        text: Some(TextData {
+            content: "Before".to_owned(),
+            ..TextData::default()
+        }),
+        ..NodeRecord::default()
+    };
+    doc.nodes.insert(home.id.clone(), home);
+    doc.nodes.insert(headline.id.clone(), headline);
+    doc.pages = vec![PageMeta {
+        id: NodeId::new("0:1"),
+        name: "App".to_owned(),
+        background: None,
+        root_children: vec![NodeId::new("1:2")],
+    }];
+
+    let formatter = AkDesignFormatter::new();
+    let plan = split_import(&doc, &AssetStore::new(), &formatter).expect("split import");
+
+    let temp = TempDir::new().expect("tempdir");
+    for write in &plan.writes {
+        let full = temp.path().join(&write.rel_path);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).expect("mkdir");
+        }
+        std::fs::write(&full, &write.contents).expect("write");
+    }
+
+    let jailed = JailedFs::new(temp.path()).expect("jailed fs");
+    let graph = load_project_graph(
+        &jailed,
+        &AkDesignParser::new(),
+        "akdesign.toml",
+        ParseMode::LosslessImport,
+    )
+    .expect("load lossless project graph");
+    let linked = link_project(graph.clone()).expect("link lossless project");
+
+    let split_project = SplitProject {
+        manifest: graph.manifest.manifest.clone(),
+        modules: graph
+            .modules
+            .iter()
+            .map(|(k, v)| (k.clone(), v.parsed.clone()))
+            .collect(),
+        preservation: graph.preservation.clone(),
+        assets: AssetStore::new(),
+    };
+    let mut digests = BTreeMap::new();
+    for write in &plan.writes {
+        digests.insert(
+            write.rel_path.clone(),
+            jailed.stat_digest(&write.rel_path).expect("stat"),
+        );
+    }
+
+    let mut edited = linked.document;
+    edited
+        .nodes
+        .get_mut(&NodeId::new("1:3"))
+        .expect("headline")
+        .text
+        .as_mut()
+        .expect("text")
+        .content = "After".to_owned();
+
+    let sync_plan = sync_back(&edited, &split_project, &digests, &formatter)
+        .expect("sync_back must reparse Figma wire IDs with LosslessImport");
+    let home_write = sync_plan
+        .writes
+        .iter()
+        .find(|w| w.rel_path == "screens/home.akdesign")
+        .expect("updated home screen");
+    let home_src = std::str::from_utf8(&home_write.contents).expect("home utf8");
+    assert!(home_src.contains("id=\"1:2\""));
+    assert!(home_src.contains("id=\"1:3\""));
+    assert!(home_src.contains("After"));
+
+    // Wire IDs alone (even with no PreservedFigData and strict_ids = true) must also select LosslessImport.
+    let mut no_sidecar_project = split_project;
+    no_sidecar_project.preservation = None;
+    no_sidecar_project.manifest.rules.strict_ids = true;
+    for module in no_sidecar_project.modules.values_mut() {
+        module.preservation_ref = None;
+        for node in module.document.nodes.values_mut() {
+            node.wire_guid = None;
+        }
+    }
+    let mut no_sidecar_edited = edited;
+    no_sidecar_edited.preserved = None;
+    for node in no_sidecar_edited.nodes.values_mut() {
+        node.wire_guid = None;
+    }
+    sync_back(
+        &no_sidecar_edited,
+        &no_sidecar_project,
+        &digests,
+        &formatter,
+    )
+    .expect("sync_back must detect raw Figma wire IDs without preservation sidecar");
+}
+
+#[test]
+fn f34_sync_back_rejects_dangling_token_and_style_references() {
+    let brand_blue = ColorRgba::from_hex("#1a66e6").expect("hex");
+    let brand_green = ColorRgba::from_hex("#22cc66").expect("hex");
+    let surface_white = ColorRgba::from_hex("#ffffff").expect("hex");
+
+    let mut doc = AkDesignDocument {
+        name: "Dangling Refs".to_owned(),
+        version: 1,
+        color_profile: DocumentColorProfile::Srgb,
+        ..Default::default()
+    };
+    doc.collections.insert(
+        "colors".to_owned(),
+        VariableCollection {
+            name: "colors".to_owned(),
+            default_mode: "Light".to_owned(),
+            modes: vec![VariableMode {
+                id: "Light".to_owned(),
+                name: "Light".to_owned(),
+            }],
+            variables: BTreeMap::from([
+                (
+                    "brand.primary".to_owned(),
+                    VariableDef {
+                        name: "brand.primary".to_owned(),
+                        var_type: VariableType::Color,
+                        values_by_mode: BTreeMap::from([(
+                            "Light".to_owned(),
+                            VariableValue::Color(brand_blue),
+                        )]),
+                        description: None,
+                    },
+                ),
+                (
+                    "brand.secondary".to_owned(),
+                    VariableDef {
+                        name: "brand.secondary".to_owned(),
+                        var_type: VariableType::Color,
+                        values_by_mode: BTreeMap::from([(
+                            "Light".to_owned(),
+                            VariableValue::Color(brand_green),
+                        )]),
+                        description: None,
+                    },
+                ),
+                (
+                    "primary".to_owned(),
+                    VariableDef {
+                        name: "primary".to_owned(),
+                        var_type: VariableType::Color,
+                        values_by_mode: BTreeMap::from([(
+                            "Light".to_owned(),
+                            VariableValue::Color(brand_blue),
+                        )]),
+                        description: None,
+                    },
+                ),
+            ]),
+        },
+    );
+    doc.collections.insert(
+        "other".to_owned(),
+        VariableCollection {
+            name: "other".to_owned(),
+            default_mode: "Light".to_owned(),
+            modes: vec![VariableMode {
+                id: "Light".to_owned(),
+                name: "Light".to_owned(),
+            }],
+            variables: BTreeMap::from([(
+                "primary".to_owned(),
+                VariableDef {
+                    name: "primary".to_owned(),
+                    var_type: VariableType::Color,
+                    values_by_mode: BTreeMap::from([(
+                        "Light".to_owned(),
+                        VariableValue::Color(brand_green),
+                    )]),
+                    description: None,
+                },
+            )]),
+        },
+    );
+    doc.styles.insert(
+        "surface.card".to_owned(),
+        SharedStyle {
+            name: "surface.card".to_owned(),
+            kind: SharedStyleKind::Paint,
+            paints: vec![Paint {
+                kind: PaintKind::Solid {
+                    color: surface_white,
+                    token_ref: None,
+                },
+                ..Paint::default()
+            }],
+            text_style: None,
+            effects: Vec::new(),
+        },
+    );
+    doc.styles.insert(
+        "card".to_owned(),
+        SharedStyle {
+            name: "card".to_owned(),
+            kind: SharedStyleKind::Paint,
+            paints: vec![Paint {
+                kind: PaintKind::Solid {
+                    color: surface_white,
+                    token_ref: None,
+                },
+                ..Paint::default()
+            }],
+            text_style: None,
+            effects: Vec::new(),
+        },
+    );
+
+    let mut home = make_node("screen.home", "screen.home", NodeKind::Frame, "Home");
+    home.is_artboard = true;
+    home.width = 1440.0;
+    home.height = 900.0;
+    home.children = vec![
+        NodeId::new("screen.home.banner"),
+        NodeId::new("screen.home.chip"),
+        NodeId::new("screen.home.card"),
+    ];
+
+    let mut banner = make_node(
+        "screen.home.banner",
+        "screen.home.banner",
+        NodeKind::Frame,
+        "Banner",
+    );
+    banner.parent = Some(NodeId::new("screen.home"));
+    banner.width = 400.0;
+    banner.height = 120.0;
+    banner.fills = vec![Paint {
+        kind: PaintKind::Solid {
+            color: brand_blue,
+            token_ref: Some("colors.brand.primary".to_owned()),
+        },
+        ..Paint::default()
+    }];
+
+    let mut chip = make_node(
+        "screen.home.chip",
+        "screen.home.chip",
+        NodeKind::Frame,
+        "Chip",
+    );
+    chip.parent = Some(NodeId::new("screen.home"));
+    chip.width = 120.0;
+    chip.height = 32.0;
+    chip.fills = vec![Paint {
+        kind: PaintKind::Solid {
+            color: brand_blue,
+            token_ref: Some("colors.primary".to_owned()),
+        },
+        ..Paint::default()
+    }];
+
+    let mut card = make_node(
+        "screen.home.card",
+        "screen.home.card",
+        NodeKind::Frame,
+        "Card",
+    );
+    card.parent = Some(NodeId::new("screen.home"));
+    card.width = 320.0;
+    card.height = 200.0;
+    card.style_refs
+        .insert("fill".to_owned(), "surface.card".to_owned());
+
+    for node in [home, banner, chip, card] {
+        doc.nodes.insert(node.id.clone(), node);
+    }
+    doc.pages = vec![PageMeta {
+        id: NodeId::new("page.app"),
+        name: "App".to_owned(),
+        background: None,
+        root_children: vec![NodeId::new("screen.home")],
+    }];
+
+    let formatter = AkDesignFormatter::new();
+    let plan = split_import(&doc, &AssetStore::new(), &formatter).expect("split import");
+
+    let temp = TempDir::new().expect("tempdir");
+    for write in &plan.writes {
+        let full = temp.path().join(&write.rel_path);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).expect("mkdir");
+        }
+        std::fs::write(&full, &write.contents).expect("write");
+    }
+
+    let jailed = JailedFs::new(temp.path()).expect("jailed fs");
+    let graph = load_project_graph(
+        &jailed,
+        &AkDesignParser::new(),
+        "akdesign.toml",
+        ParseMode::Strict,
+    )
+    .expect("load graph");
+    let linked = link_project(graph.clone()).expect("link project");
+
+    let split_project = SplitProject {
+        manifest: graph.manifest.manifest.clone(),
+        modules: graph
+            .modules
+            .iter()
+            .map(|(k, v)| (k.clone(), v.parsed.clone()))
+            .collect(),
+        preservation: graph.preservation.clone(),
+        assets: AssetStore::new(),
+    };
+    let mut digests = BTreeMap::new();
+    for write in &plan.writes {
+        digests.insert(
+            write.rel_path.clone(),
+            jailed.stat_digest(&write.rel_path).expect("stat"),
+        );
+    }
+
+    // 1. Delete token variable while banner fill still references it -> must fail Validation.
+    let mut missing_var_doc = linked.document.clone();
+    missing_var_doc
+        .collections
+        .get_mut("colors")
+        .expect("colors")
+        .variables
+        .remove("brand.primary");
+    assert!(matches!(
+        sync_back(&missing_var_doc, &split_project, &digests, &formatter),
+        Err(DesignError::Validation(_))
+    ));
+
+    // Delete style `surface.card` while `card` survives -> must fail Validation without rebinding.
+    let mut missing_style_doc = linked.document.clone();
+    missing_style_doc.styles.remove("surface.card");
+    assert!(matches!(
+        sync_back(&missing_style_doc, &split_project, &digests, &formatter),
+        Err(DesignError::Validation(_))
+    ));
+
+    // Delete `colors` collection (and `colors.primary`) while `other.primary` survives -> must fail Validation.
+    let mut missing_colors_col_doc = linked.document.clone();
+    missing_colors_col_doc.collections.remove("colors");
+    assert!(matches!(
+        sync_back(
+            &missing_colors_col_doc,
+            &split_project,
+            &digests,
+            &formatter
+        ),
+        Err(DesignError::Validation(_))
+    ));
+
+    // Delete all token collections while banner still references a token -> must fail Validation.
+    let mut missing_all_cols_doc = linked.document;
+    missing_all_cols_doc.collections.clear();
+    assert!(matches!(
+        sync_back(&missing_all_cols_doc, &split_project, &digests, &formatter),
+        Err(DesignError::Validation(_))
+    ));
+
+    // Cross-module token alias must survive an unrelated screen edit across sync_back -> link.
+    let alias_temp = TempDir::new().expect("alias tempdir");
+    std::fs::write(
+        alias_temp.path().join("akdesign.toml"),
+        "name = \"Cross Module Alias\"\npages = [\"pages/app.akdesign\"]\n",
+    )
+    .expect("write alias manifest");
+    let write_raw = |rel: &str, contents: &str| {
+        let full = alias_temp.path().join(rel);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).expect("mkdir");
+        }
+        std::fs::write(&full, contents).expect("write file");
+    };
+    write_raw(
+        "tokens/palette.akdesign",
+        "tokens \"colors\" modes=[Light] {\n  color primary = #1a66e6\n}\n",
+    );
+    write_raw(
+        "tokens/semantic.akdesign",
+        "use \"tokens/palette.akdesign\" as palette\n\ntokens \"semantic\" modes=[Light] {\n  color accent = $palette.colors.primary\n}\n",
+    );
+
+    let mut alias_home = make_node("screen.home", "screen.home", NodeKind::Frame, "Home");
+    alias_home.is_artboard = true;
+    alias_home.width = 1440.0;
+    alias_home.height = 900.0;
+    alias_home.children = vec![NodeId::new("screen.home.hero")];
+    let mut alias_hero = make_node(
+        "screen.home.hero",
+        "screen.home.hero",
+        NodeKind::Frame,
+        "Hero",
+    );
+    alias_hero.parent = Some(NodeId::new("screen.home"));
+    alias_hero.width = 400.0;
+    alias_hero.height = 120.0;
+    alias_hero.fills = vec![Paint {
+        kind: PaintKind::Solid {
+            color: brand_blue,
+            token_ref: Some("semantic.semantic.accent".to_owned()),
+        },
+        ..Paint::default()
+    }];
+    let alias_home_mod = ParsedModule {
+        kind: ModuleKind::Screen,
+        rel_path: "screens/home.akdesign".to_owned(),
+        uses: vec![UseDecl {
+            module_path: "tokens/semantic.akdesign".to_owned(),
+            alias: "semantic".to_owned(),
+            span: None,
+        }],
+        document: AkDesignDocument {
+            name: "Cross Module Alias".to_owned(),
+            version: 1,
+            nodes: BTreeMap::from([
+                (alias_home.id.clone(), alias_home),
+                (alias_hero.id.clone(), alias_hero),
+            ]),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let alias_page_mod = ParsedModule {
+        kind: ModuleKind::Page,
+        rel_path: "pages/app.akdesign".to_owned(),
+        uses: vec![UseDecl {
+            module_path: "screens/home.akdesign".to_owned(),
+            alias: "home".to_owned(),
+            span: None,
+        }],
+        document: AkDesignDocument {
+            name: "Cross Module Alias".to_owned(),
+            version: 1,
+            pages: vec![PageMeta {
+                id: NodeId::new("page.app"),
+                name: "App".to_owned(),
+                background: None,
+                root_children: Vec::new(),
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    write_raw(
+        "screens/home.akdesign",
+        &formatter
+            .format_module(&alias_home_mod)
+            .expect("format home"),
+    );
+    write_raw(
+        "pages/app.akdesign",
+        &formatter
+            .format_module(&alias_page_mod)
+            .expect("format page"),
+    );
+
+    let alias_jailed = JailedFs::new(alias_temp.path()).expect("alias jailed fs");
+    let alias_graph = load_project_graph(
+        &alias_jailed,
+        &AkDesignParser::new(),
+        "akdesign.toml",
+        ParseMode::Strict,
+    )
+    .expect("load alias graph");
+    let alias_linked = link_project(alias_graph.clone()).expect("link alias project");
+    let alias_project = SplitProject {
+        manifest: alias_graph.manifest.manifest.clone(),
+        modules: alias_graph
+            .modules
+            .iter()
+            .map(|(k, v)| (k.clone(), v.parsed.clone()))
+            .collect(),
+        preservation: alias_graph.preservation.clone(),
+        assets: AssetStore::new(),
+    };
+    let mut alias_digests = BTreeMap::new();
+    alias_digests.insert(
+        "akdesign.toml".to_owned(),
+        alias_jailed
+            .stat_digest("akdesign.toml")
+            .expect("stat alias manifest"),
+    );
+    for rel_path in alias_graph.modules.keys() {
+        alias_digests.insert(
+            rel_path.clone(),
+            alias_jailed
+                .stat_digest(rel_path)
+                .expect("stat alias module"),
+        );
+    }
+
+    let mut edited_alias_doc = alias_linked.document;
+    edited_alias_doc
+        .nodes
+        .get_mut(&NodeId::new("screen.home.hero"))
+        .expect("hero")
+        .width = 480.0;
+
+    let alias_sync_plan = sync_back(
+        &edited_alias_doc,
+        &alias_project,
+        &alias_digests,
+        &formatter,
+    )
+    .expect("cross-module token alias must survive unrelated screen edit");
+    for write in &alias_sync_plan.writes {
+        let full = alias_temp.path().join(&write.rel_path);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).expect("mkdir");
+        }
+        std::fs::write(&full, &write.contents).expect("write synced alias file");
+    }
+
+    let reloaded_alias = load_project_graph(
+        &alias_jailed,
+        &AkDesignParser::new(),
+        "akdesign.toml",
+        ParseMode::Strict,
+    )
+    .expect("reload alias graph");
+    let relinked_alias = link_project(reloaded_alias).expect("relink alias project");
+    assert_eq!(
+        relinked_alias.document.nodes[&NodeId::new("screen.home.hero")].width,
+        480.0
+    );
+    assert_eq!(
+        relinked_alias.document.collections["semantic"].variables["accent"]
+            .values_by_mode
+            .get("Light"),
+        Some(&VariableValue::Alias {
+            collection: "colors".to_owned(),
+            name: "primary".to_owned(),
+        })
+    );
+}
+
+#[test]
+fn f35_sync_back_preserves_manifest_rules_on_rewrite() {
+    let formatter = AkDesignFormatter::new();
+    let temp = TempDir::new().expect("tempdir");
+
+    let manifest_raw = r#"name = "Rules Preservation"
+pages = ["pages/app.akdesign"]
+
+[rules]
+require_tokens = true
+max_artboards_per_screen = 3
+strict_ids = false
+custom_rule = "keep-me"
+"#;
+    std::fs::write(temp.path().join("akdesign.toml"), manifest_raw).expect("write manifest");
+
+    let mut home = make_node("screen.home", "screen.home", NodeKind::Frame, "Home");
+    home.is_artboard = true;
+    home.width = 1440.0;
+    home.height = 900.0;
+    let home_mod = ParsedModule {
+        kind: ModuleKind::Screen,
+        rel_path: "screens/home.akdesign".to_owned(),
+        document: AkDesignDocument {
+            name: "Rules Preservation".to_owned(),
+            version: 1,
+            nodes: BTreeMap::from([(home.id.clone(), home)]),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let page_mod = ParsedModule {
+        kind: ModuleKind::Page,
+        rel_path: "pages/app.akdesign".to_owned(),
+        uses: vec![UseDecl {
+            module_path: "screens/home.akdesign".to_owned(),
+            alias: "home".to_owned(),
+            span: None,
+        }],
+        document: AkDesignDocument {
+            name: "Rules Preservation".to_owned(),
+            version: 1,
+            pages: vec![PageMeta {
+                id: NodeId::new("page.app"),
+                name: "App".to_owned(),
+                background: None,
+                root_children: Vec::new(),
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    for (rel, module) in [
+        ("screens/home.akdesign", &home_mod),
+        ("pages/app.akdesign", &page_mod),
+    ] {
+        let full = temp.path().join(rel);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).expect("mkdir");
+        }
+        std::fs::write(
+            &full,
+            formatter.format_module(module).expect("format module"),
+        )
+        .expect("write module");
+    }
+
+    let jailed = JailedFs::new(temp.path()).expect("jailed fs");
+    let graph = load_project_graph(
+        &jailed,
+        &AkDesignParser::new(),
+        "akdesign.toml",
+        ParseMode::Strict,
+    )
+    .expect("load project graph");
+    assert!(graph.manifest.require_tokens);
+    assert_eq!(graph.manifest.max_artboards_per_screen, 3);
+    assert!(!graph.manifest.manifest.rules.strict_ids);
+    assert_eq!(
+        graph.manifest.manifest.rules.extra.get("custom_rule"),
+        Some(&toml::Value::String("keep-me".to_owned()))
+    );
+
+    let linked = link_project(graph.clone()).expect("link project");
+    let split_project = SplitProject {
+        manifest: graph.manifest.manifest.clone(),
+        modules: graph
+            .modules
+            .iter()
+            .map(|(k, v)| (k.clone(), v.parsed.clone()))
+            .collect(),
+        preservation: graph.preservation.clone(),
+        assets: AssetStore::new(),
+    };
+    let mut digests = BTreeMap::new();
+    digests.insert(
+        "akdesign.toml".to_owned(),
+        jailed.stat_digest("akdesign.toml").expect("stat manifest"),
+    );
+    for rel_path in graph.modules.keys() {
+        digests.insert(
+            rel_path.clone(),
+            jailed.stat_digest(rel_path).expect("stat module"),
+        );
+    }
+
+    let mut edited = linked.document;
+    edited.color_profile = DocumentColorProfile::DisplayP3;
+
+    let sync_plan = sync_back(&edited, &split_project, &digests, &formatter).expect("sync back");
+    let manifest_write = sync_plan
+        .writes
+        .iter()
+        .find(|w| w.rel_path == "akdesign.toml")
+        .expect("akdesign.toml must be rewritten when color_profile changes");
+    let rewritten = std::str::from_utf8(&manifest_write.contents).expect("manifest utf8");
+    let loaded = parse_manifest_toml(rewritten).expect("re-parse rewritten akdesign.toml");
+
+    assert_eq!(
+        loaded.manifest.color_profile,
+        Some(DocumentColorProfile::DisplayP3)
+    );
+    assert!(loaded.require_tokens);
+    assert_eq!(loaded.max_artboards_per_screen, 3);
+    assert!(!loaded.manifest.rules.strict_ids);
+    assert_eq!(
+        loaded.manifest.rules.extra.get("custom_rule"),
+        Some(&toml::Value::String("keep-me".to_owned()))
+    );
+}
+
+#[test]
+fn f36_extract_component_wraps_drawable_non_container_nodes() {
+    let mut doc = AkDesignDocument {
+        name: "Extract Drawables".to_owned(),
+        version: 1,
+        color_profile: DocumentColorProfile::Srgb,
+        ..Default::default()
+    };
+
+    let mut home = make_node("screen.home", "screen.home", NodeKind::Frame, "Home");
+    home.is_artboard = true;
+    home.width = 1440.0;
+    home.height = 900.0;
+    home.children = vec![
+        NodeId::new("screen.home.heading"),
+        NodeId::new("screen.home.dot"),
+        NodeId::new("screen.home.mark"),
+        NodeId::new("screen.home.mask-shape"),
+    ];
+
+    let mut heading = make_node(
+        "screen.home.heading",
+        "screen.home.heading",
+        NodeKind::Text,
+        "Heading",
+    );
+    heading.parent = Some(NodeId::new("screen.home"));
+    heading.width = 240.0;
+    heading.height = 36.0;
+    heading.text = Some(TextData {
+        content: "Hello World".to_owned(),
+        default_style: TextStyle {
+            font_size: 24.0,
+            color: Some(ColorRgba::from_hex("#112233").expect("hex")),
+            ..TextStyle::default()
+        },
+        ..TextData::default()
+    });
+
+    let mut dot = make_node(
+        "screen.home.dot",
+        "screen.home.dot",
+        NodeKind::Ellipse,
+        "StatusDot",
+    );
+    dot.parent = Some(NodeId::new("screen.home"));
+    dot.width = 16.0;
+    dot.height = 16.0;
+    dot.fills = vec![Paint {
+        kind: PaintKind::Solid {
+            color: ColorRgba::from_hex("#22cc66").expect("hex"),
+            token_ref: None,
+        },
+        ..Paint::default()
+    }];
+
+    let mut mark = make_node(
+        "screen.home.mark",
+        "screen.home.mark",
+        NodeKind::Vector,
+        "CheckMark",
+    );
+    mark.parent = Some(NodeId::new("screen.home"));
+    mark.width = 24.0;
+    mark.height = 24.0;
+    mark.vector = Some(VectorData {
+        path_commands: vec!["M 0 12 L 8 20 L 24 4".to_owned()],
+        ..VectorData::default()
+    });
+
+    let mut mask_shape = make_node(
+        "screen.home.mask-shape",
+        "screen.home.mask-shape",
+        NodeKind::Ellipse,
+        "MaskShape",
+    );
+    mask_shape.parent = Some(NodeId::new("screen.home"));
+    mask_shape.width = 48.0;
+    mask_shape.height = 48.0;
+    mask_shape.is_mask = true;
+
+    for node in [home, heading, dot, mark, mask_shape] {
+        doc.nodes.insert(node.id.clone(), node);
+    }
+    doc.pages = vec![PageMeta {
+        id: NodeId::new("page.app"),
+        name: "App".to_owned(),
+        background: None,
+        root_children: vec![NodeId::new("screen.home")],
+    }];
+
+    let formatter = AkDesignFormatter::new();
+    let initial_plan = split_import(&doc, &AssetStore::new(), &formatter).expect("split import");
+    let temp = TempDir::new().expect("tempdir");
+    for write in &initial_plan.writes {
+        let full = temp.path().join(&write.rel_path);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).expect("mkdir");
+        }
+        std::fs::write(&full, &write.contents).expect("write");
+    }
+
+    let jailed = JailedFs::new(temp.path()).expect("jailed fs");
+    let parser = AkDesignParser::new();
+
+    for (node_id, target_path, pascal_name) in [
+        (
+            "screen.home.heading",
+            "components/heading-text.akdesign",
+            "HeadingText",
+        ),
+        (
+            "screen.home.dot",
+            "components/status-dot.akdesign",
+            "StatusDot",
+        ),
+        (
+            "screen.home.mark",
+            "components/check-mark.akdesign",
+            "CheckMark",
+        ),
+    ] {
+        let graph = load_project_graph(&jailed, &parser, "akdesign.toml", ParseMode::Strict)
+            .expect("load graph before extract");
+        let project = SplitProject {
+            manifest: graph.manifest.manifest.clone(),
+            modules: graph
+                .modules
+                .iter()
+                .map(|(k, v)| (k.clone(), v.parsed.clone()))
+                .collect(),
+            preservation: graph.preservation.clone(),
+            assets: AssetStore::new(),
+        };
+        let mut digests = BTreeMap::new();
+        for rel_path in graph.modules.keys() {
+            digests.insert(
+                rel_path.clone(),
+                jailed.stat_digest(rel_path).expect("stat module"),
+            );
+        }
+        let extract_plan = extract_component(
+            &project,
+            &NodeId::new(node_id),
+            target_path,
+            pascal_name,
+            &digests,
+            &formatter,
+        )
+        .expect("extract drawable node");
+        for write in &extract_plan.writes {
+            let full = temp.path().join(&write.rel_path);
+            if let Some(parent) = full.parent() {
+                std::fs::create_dir_all(parent).expect("mkdir");
+            }
+            std::fs::write(&full, &write.contents).expect("write extracted");
+        }
+    }
+
+    let final_graph = load_project_graph(&jailed, &parser, "akdesign.toml", ParseMode::Strict)
+        .expect("load final graph");
+
+    let final_project = SplitProject {
+        manifest: final_graph.manifest.manifest.clone(),
+        modules: final_graph
+            .modules
+            .iter()
+            .map(|(k, v)| (k.clone(), v.parsed.clone()))
+            .collect(),
+        preservation: final_graph.preservation.clone(),
+        assets: AssetStore::new(),
+    };
+    let mut final_digests = BTreeMap::new();
+    for rel_path in final_graph.modules.keys() {
+        final_digests.insert(
+            rel_path.clone(),
+            jailed.stat_digest(rel_path).expect("stat final module"),
+        );
+    }
+    assert!(matches!(
+        extract_component(
+            &final_project,
+            &NodeId::new("screen.home.mask-shape"),
+            "components/mask-shape.akdesign",
+            "MaskShape",
+            &final_digests,
+            &formatter,
+        ),
+        Err(DesignError::Validation(_))
+    ));
+
+    for (comp_path, root_id, child_id, expected_kind) in [
+        (
+            "components/heading-text.akdesign",
+            "heading-text",
+            "heading-text.content",
+            NodeKind::Text,
+        ),
+        (
+            "components/status-dot.akdesign",
+            "status-dot",
+            "status-dot.content",
+            NodeKind::Ellipse,
+        ),
+        (
+            "components/check-mark.akdesign",
+            "check-mark",
+            "check-mark.content",
+            NodeKind::Vector,
+        ),
+    ] {
+        let comp_mod = &final_graph.modules[comp_path].parsed;
+        let root = &comp_mod.document.nodes[&NodeId::new(root_id)];
+        assert_eq!(root.kind, NodeKind::Component);
+        assert_eq!(root.children, vec![NodeId::new(child_id)]);
+        let wrapped = &comp_mod.document.nodes[&NodeId::new(child_id)];
+        assert_eq!(wrapped.kind, expected_kind);
+        assert_eq!(wrapped.parent, Some(NodeId::new(root_id)));
+    }
+
+    let linked = link_project(final_graph).expect("link extracted project");
+    let expanded = expand_scene(&linked.document, &NodeId::new("page.app")).expect("expand scene");
+
+    let heading_occ = expanded
+        .get(&OccurrenceId::new(
+            "screen.home/screen.home.heading/heading-text.content",
+        ))
+        .expect("expanded heading text child");
+    assert_eq!(heading_occ.effective_node.kind, NodeKind::Text);
+    let heading_text = heading_occ.effective_node.text.as_ref().expect("text data");
+    assert_eq!(heading_text.content, "Hello World");
+    assert_eq!(heading_text.default_style.font_size, 24.0);
+
+    let dot_occ = expanded
+        .get(&OccurrenceId::new(
+            "screen.home/screen.home.dot/status-dot.content",
+        ))
+        .expect("expanded ellipse child");
+    assert_eq!(dot_occ.effective_node.kind, NodeKind::Ellipse);
+    assert_eq!(dot_occ.effective_node.width, 16.0);
+    assert_eq!(dot_occ.effective_node.height, 16.0);
+
+    let mark_occ = expanded
+        .get(&OccurrenceId::new(
+            "screen.home/screen.home.mark/check-mark.content",
+        ))
+        .expect("expanded vector child");
+    assert_eq!(mark_occ.effective_node.kind, NodeKind::Vector);
+    assert_eq!(mark_occ.effective_node.width, 24.0);
+    assert_eq!(mark_occ.effective_node.height, 24.0);
+    assert_eq!(
+        mark_occ
+            .effective_node
+            .vector
+            .as_ref()
+            .map(|v| v.path_commands.as_slice()),
+        Some(&["M 0 12 L 8 20 L 24 4".to_owned()][..])
     );
 }

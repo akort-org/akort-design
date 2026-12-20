@@ -12,6 +12,28 @@ const FIXTURES_DIR = path.join(REPO_ROOT, 'tests', 'fixtures');
 const FONT_DIR = path.join(REPO_ROOT, 'assets', 'fonts');
 const MANIFEST_PATH = path.join(FIXTURES_DIR, 'oracle_manifest.toml');
 const EXTERNAL_AKORT_SUITE_PATH = '/projects/.hz-tmp/akort-design-engine-dag/akort_suite.fig';
+const LOCAL_AKORT_SUITE_PATH = path.join(FIXTURES_DIR, 'akort_suite.fig');
+const FRAME_TARGET_NODE_TYPES = new Set(['FRAME', 'COMPONENT', 'COMPONENT_SET', 'INSTANCE']);
+const EXPECTED_KITCHEN_SINK_GRID = {
+  cols: [
+    { type: 'FIXED', value: 120 },
+    { type: 'FLEX', value: 1 },
+    { type: 'FLEX', value: 2 },
+  ],
+  rows: [
+    { type: 'FIXED', value: 52 },
+    { type: 'FLEX', value: 1 },
+  ],
+  colGap: 10,
+  rowGap: 10,
+  padding: 10,
+  cells: {
+    'cell-a': { row: 1, col: 1, rowSpan: 2, colSpan: 1 },
+    'cell-b': { row: 1, col: 2, rowSpan: 1, colSpan: 2 },
+    'cell-c': { row: 2, col: 2, rowSpan: 1, colSpan: 1 },
+    'cell-d': { row: 2, col: 3, rowSpan: 1, colSpan: 1 },
+  },
+};
 const REQUIRED_OPENPENCIL_VERSION = '0.18.0';
 const TIMEOUT_BASE_SECS = 30;
 const TIMEOUT_PER_TARGET_SECS = 15;
@@ -86,7 +108,9 @@ async function loadOpenPencilModules(realBinPath) {
   const figIo = await import(
     pathToFileURL(path.join(scopeDir, 'core', 'dist', 'io', 'formats', 'fig', 'index.js')).href
   );
-  return { sceneGraph, sharedStyles, figIo };
+  const kiwiCodec = await import(pathToFileURL(path.join(scopeDir, 'kiwi', 'dist', 'fig', 'codec.js')).href);
+  const kiwiParse = await import(pathToFileURL(path.join(scopeDir, 'kiwi', 'dist', 'fig', 'parse.js')).href);
+  return { sceneGraph, sharedStyles, figIo, kiwiCodec, kiwiParse };
 }
 
 function sha256Hex(buf) {
@@ -95,6 +119,112 @@ function sha256Hex(buf) {
 
 function sha1Hex(buf) {
   return createHash('sha1').update(buf).digest('hex');
+}
+
+function toKiwiTrackSize(track) {
+  const type = track.sizing === 'FR' ? 'FLEX' : track.sizing;
+  return {
+    minSizing: { type, value: track.value },
+    maxSizing: { type, value: track.value },
+  };
+}
+
+function computeGridTrackLayout(tracks, totalSize, padStart, padEnd, gap) {
+  const totalGaps = Math.max(0, tracks.length - 1) * gap;
+  let fixedSum = 0;
+  let frSum = 0;
+  for (const track of tracks) {
+    if (track.sizing === 'FIXED') fixedSum += track.value;
+    else if (track.sizing === 'FR') frSum += track.value;
+  }
+  const free = Math.max(0, totalSize - padStart - padEnd - totalGaps - fixedSum);
+  const sizes = tracks.map((track) => {
+    if (track.sizing === 'FIXED') return track.value;
+    if (track.sizing === 'FR' && frSum > 0) return (free * track.value) / frSum;
+    return 0;
+  });
+  const offsets = [];
+  let cursor = padStart;
+  for (const size of sizes) {
+    offsets.push(cursor);
+    cursor += size + gap;
+  }
+  return { sizes, offsets };
+}
+
+function guidKey(guid) {
+  return guid && Number.isInteger(guid.sessionID) && Number.isInteger(guid.localID)
+    ? `${guid.sessionID}:${guid.localID}`
+    : '';
+}
+
+function resolveAkortSuiteSourcePath() {
+  const explicit = process.env.AKORT_SUITE_PATH;
+  if (explicit !== undefined && explicit.length > 0) {
+    if (!fs.existsSync(explicit)) {
+      throw new Error(`AKORT_SUITE_PATH is set but file does not exist: ${explicit}`);
+    }
+    return explicit;
+  }
+  if (fs.existsSync(EXTERNAL_AKORT_SUITE_PATH)) {
+    return EXTERNAL_AKORT_SUITE_PATH;
+  }
+  return fs.existsSync(LOCAL_AKORT_SUITE_PATH) ? LOCAL_AKORT_SUITE_PATH : null;
+}
+
+function extractAkortSuiteTargets(graph) {
+  const pages = (typeof graph.getPages === 'function' ? graph.getPages() : graph.getChildren(graph.rootId)).filter(
+    (p) => p.type === 'CANVAS' && !p.internalOnly,
+  );
+  const candidates = [];
+  const collectFrames = (parentId) => {
+    for (const child of graph.getChildren(parentId)) {
+      if (child.type === 'SECTION') {
+        collectFrames(child.id);
+        continue;
+      }
+      if (!FRAME_TARGET_NODE_TYPES.has(child.type)) continue;
+      const width = Math.round(child.width);
+      const height = Math.round(child.height);
+      if (width <= 0 || height <= 0) continue;
+      candidates.push({ node: child, width, height });
+    }
+  };
+  for (const page of pages) {
+    collectFrames(page.id);
+  }
+  if (candidates.length === 0) {
+    throw new Error('akort_suite.fig yielded 0 renderable top-level artboard/frame targets');
+  }
+  const nameCounts = new Map();
+  for (const c of candidates) {
+    const rawName = typeof c.node.name === 'string' ? c.node.name : '';
+    nameCounts.set(rawName, (nameCounts.get(rawName) ?? 0) + 1);
+  }
+  const usedNames = new Set();
+  return candidates.map(({ node, width, height }) => {
+    const rawName = typeof node.name === 'string' ? node.name : '';
+    const isBlank = rawName.trim().length === 0;
+    let name = rawName;
+    let nodeName;
+    if (isBlank || (nameCounts.get(rawName) ?? 0) > 1 || usedNames.has(name)) {
+      const base = isBlank
+        ? `frame__${node.id.replace(/:/g, '_')}`
+        : `${rawName}__${node.id.replace(/:/g, '_')}`;
+      name = base;
+      let suffix = 2;
+      while (usedNames.has(name)) name = `${base}__${suffix++}`;
+      nodeName = rawName;
+    }
+    usedNames.add(name);
+    return {
+      name,
+      ...(nodeName !== undefined ? { nodeName } : {}),
+      nodeId: node.id,
+      width,
+      height,
+    };
+  });
 }
 
 function makeIdGenerator(sessionId) {
@@ -1277,33 +1407,59 @@ function buildKitchenSink({ SceneGraph }, sharedStyles) {
     });
   });
 
-  // CSS Grid container
+  // CSS Grid container — OpenPencil skips layoutMode='GRID' during export, so attach real Kiwi Grid wire fields.
+  const gridW = 600;
+  const gridH = 144;
+  const gridPad = EXPECTED_KITCHEN_SINK_GRID.padding;
+  const gridColGap = EXPECTED_KITCHEN_SINK_GRID.colGap;
+  const gridRowGap = EXPECTED_KITCHEN_SINK_GRID.rowGap;
+  const gridCols = [
+    { sizing: 'FIXED', value: 120 },
+    { sizing: 'FR', value: 1 },
+    { sizing: 'FR', value: 2 },
+  ];
+  const gridRows = [
+    { sizing: 'FIXED', value: 52 },
+    { sizing: 'FR', value: 1 },
+  ];
+  const gridColGuids = gridCols.map((_, i) => ({ sessionID: 100, localID: 9001 + i }));
+  const gridRowGuids = gridRows.map((_, i) => ({ sessionID: 100, localID: 9011 + i }));
+  const colLayout = computeGridTrackLayout(gridCols, gridW, gridPad, gridPad, gridColGap);
+  const rowLayout = computeGridTrackLayout(gridRows, gridH, gridPad, gridPad, gridRowGap);
+
   const grid = graph.createNode('FRAME', layoutBoard.id, {
     name: 'css-grid',
     x: 20,
     y: 312,
-    width: 600,
-    height: 144,
+    width: gridW,
+    height: gridH,
     layoutMode: 'GRID',
-    gridTemplateColumns: [
-      { sizing: 'FIXED', value: 120 },
-      { sizing: 'FR', value: 1 },
-      { sizing: 'FR', value: 2 },
-    ],
-    gridTemplateRows: [
-      { sizing: 'FIXED', value: 52 },
-      { sizing: 'FR', value: 1 },
-    ],
-    gridColumnGap: 10,
-    gridRowGap: 10,
-    paddingTop: 10,
-    paddingRight: 10,
-    paddingBottom: 10,
-    paddingLeft: 10,
+    gridTemplateColumns: gridCols,
+    gridTemplateRows: gridRows,
+    gridColumnGap: gridColGap,
+    gridRowGap: gridRowGap,
+    paddingTop: gridPad,
+    paddingRight: gridPad,
+    paddingBottom: gridPad,
+    paddingLeft: gridPad,
     cornerRadius: 10,
     fills: [solid('#ECFDF5')],
     strokes: [stroke('#6EE7B7', 1, 'INSIDE')],
   });
+  grid.source.fig.rawNodeFields = {
+    ...grid.source.fig.rawNodeFields,
+    stackMode: 'GRID',
+    gridColumnGap: gridColGap,
+    gridRowGap: gridRowGap,
+    stackVerticalPadding: gridPad,
+    stackHorizontalPadding: gridPad,
+    stackPaddingBottom: gridPad,
+    stackPaddingRight: gridPad,
+    gridColumns: { entries: gridColGuids.map((id, i) => ({ id, position: String.fromCharCode(33 + i) })) },
+    gridColumnsSizing: { entries: gridCols.map((t, i) => ({ id: gridColGuids[i], trackSize: toKiwiTrackSize(t) })) },
+    gridRows: { entries: gridRowGuids.map((id, i) => ({ id, position: String.fromCharCode(33 + i) })) },
+    gridRowsSizing: { entries: gridRows.map((t, i) => ({ id: gridRowGuids[i], trackSize: toKiwiTrackSize(t) })) },
+  };
   const gridCells = [
     { name: 'cell-a', row: 1, col: 1, rowSpan: 2, colSpan: 1, color: '#059669' },
     { name: 'cell-b', row: 1, col: 2, rowSpan: 1, colSpan: 2, color: '#0284C7' },
@@ -1311,10 +1467,22 @@ function buildKitchenSink({ SceneGraph }, sharedStyles) {
     { name: 'cell-d', row: 2, col: 3, rowSpan: 1, colSpan: 1, color: '#DB2777' },
   ];
   for (const cell of gridCells) {
-    graph.createNode('ROUNDED_RECTANGLE', grid.id, {
+    const r0 = cell.row - 1;
+    const c0 = cell.col - 1;
+    const x = colLayout.offsets[c0];
+    const y = rowLayout.offsets[r0];
+    const width =
+      colLayout.sizes.slice(c0, c0 + cell.colSpan).reduce((sum, s) => sum + s, 0) +
+      Math.max(0, cell.colSpan - 1) * gridColGap;
+    const height =
+      rowLayout.sizes.slice(r0, r0 + cell.rowSpan).reduce((sum, s) => sum + s, 0) +
+      Math.max(0, cell.rowSpan - 1) * gridRowGap;
+    const cellNode = graph.createNode('ROUNDED_RECTANGLE', grid.id, {
       name: cell.name,
-      width: 120,
-      height: 52,
+      x,
+      y,
+      width,
+      height,
       cornerRadius: 6,
       fills: [solid(cell.color)],
       gridPosition: {
@@ -1324,6 +1492,13 @@ function buildKitchenSink({ SceneGraph }, sharedStyles) {
         columnSpan: cell.colSpan,
       },
     });
+    cellNode.source.fig.rawNodeFields = {
+      ...cellNode.source.fig.rawNodeFields,
+      gridRowAnchor: gridRowGuids[r0],
+      gridColumnAnchor: gridColGuids[c0],
+      gridRowSpan: cell.rowSpan,
+      gridColumnSpan: cell.colSpan,
+    };
   }
 
   targets.push({ name: 'layout-and-grid', nodeId: layoutBoard.id, width: 640, height: 480 });
@@ -1677,6 +1852,9 @@ function serializeManifest({ suites, targets }) {
     lines.push(`width = ${target.width}`);
     lines.push(`height = ${target.height}`);
     lines.push(`sha256 = ${tomlString(target.sha256)}`);
+    if (target.nodeName !== undefined && target.nodeName !== target.name) {
+      lines.push(`node_name = ${tomlString(target.nodeName)}`);
+    }
     if (target.inputFile !== undefined) lines.push(`input_file = ${tomlString(target.inputFile)}`);
     if (target.inputNodeId !== undefined) lines.push(`input_node_id = ${tomlString(target.inputNodeId)}`);
     if (target.modeCollection !== undefined) lines.push(`mode_collection = ${tomlString(target.modeCollection)}`);
@@ -1819,18 +1997,6 @@ async function generateFixtures() {
     },
   };
 
-  if (fs.existsSync(EXTERNAL_AKORT_SUITE_PATH)) {
-    const extBytes = fs.readFileSync(EXTERNAL_AKORT_SUITE_PATH);
-    const extRel = 'tests/fixtures/akort_suite.fig';
-    fs.writeFileSync(path.join(REPO_ROOT, extRel), extBytes);
-    suites.akort_suite = {
-      provenance: 'external_akort_suite',
-      blocking: true,
-      file: extRel,
-      sha256: sha256Hex(extBytes),
-    };
-  }
-
   const targets = [
     ...ks.targets.map((t) => ({
       ...t,
@@ -1849,6 +2015,35 @@ async function generateFixtures() {
       sha256: morSha,
     })),
   ];
+
+  const akortSuiteSrc = resolveAkortSuiteSourcePath();
+  if (akortSuiteSrc) {
+    const extBytes = fs.readFileSync(akortSuiteSrc);
+    const extRel = 'tests/fixtures/akort_suite.fig';
+    const extAbs = path.join(REPO_ROOT, extRel);
+    const extSha = sha256Hex(extBytes);
+    const extGraph = await figIo.parseFigFile(new Uint8Array(extBytes));
+    const extTargets = extractAkortSuiteTargets(extGraph);
+    if (path.resolve(akortSuiteSrc) !== path.resolve(extAbs)) {
+      fs.writeFileSync(extAbs, extBytes);
+    }
+    suites.akort_suite = {
+      provenance: 'authentic_akort_suite',
+      blocking: true,
+      file: extRel,
+      sha256: extSha,
+    };
+    targets.push(
+      ...extTargets.map((t) => ({
+        ...t,
+        suite: 'akort_suite',
+        provenance: 'authentic_akort_suite',
+        blocking: true,
+        file: extRel,
+        sha256: extSha,
+      })),
+    );
+  }
 
   fs.writeFileSync(MANIFEST_PATH, serializeManifest({ suites, targets }), 'utf8');
 
@@ -1940,6 +2135,173 @@ function requireNonEmptyString(obj, field, context) {
   }
 }
 
+function assertTrackMap(entries, sizingEntries, expectedTracks, label, ctx) {
+  if (!Array.isArray(entries) || entries.length !== expectedTracks.length) {
+    throw new Error(`${ctx} expected ${expectedTracks.length} ${label} entries, got ${entries?.length ?? 0}`);
+  }
+  if (!Array.isArray(sizingEntries) || sizingEntries.length !== expectedTracks.length) {
+    throw new Error(`${ctx} expected ${expectedTracks.length} ${label}Sizing entries, got ${sizingEntries?.length ?? 0}`);
+  }
+  for (let i = 0; i < entries.length; i++) {
+    if (typeof entries[i]?.position !== 'string' || entries[i].position.length === 0) {
+      throw new Error(`${ctx} ${label}[${i}] is missing a non-empty position string`);
+    }
+  }
+  const ordered = [...entries].sort((a, b) => (a.position < b.position ? -1 : a.position > b.position ? 1 : 0));
+  for (let i = 1; i < ordered.length; i++) {
+    if (ordered[i - 1].position >= ordered[i].position) {
+      throw new Error(`${ctx} ${label} positions are not strictly ascending`);
+    }
+  }
+  const sizingByGuid = new Map();
+  for (const se of sizingEntries) {
+    const key = guidKey(se.id);
+    if (!key) throw new Error(`${ctx} ${label}Sizing entry missing valid GUID`);
+    sizingByGuid.set(key, se.trackSize);
+  }
+  const orderedKeys = [];
+  const seen = new Set();
+  for (let i = 0; i < ordered.length; i++) {
+    const key = guidKey(ordered[i].id);
+    if (!key || seen.has(key)) {
+      throw new Error(`${ctx} ${label}[${i}] has missing or duplicate GUID "${key}"`);
+    }
+    seen.add(key);
+    const ts = sizingByGuid.get(key);
+    if (!ts) {
+      throw new Error(`${ctx} ${label}Sizing missing entry for track GUID "${key}"`);
+    }
+    const exp = expectedTracks[i];
+    const min = ts.minSizing;
+    const max = ts.maxSizing;
+    if (
+      min?.type !== exp.type ||
+      min?.value !== exp.value ||
+      max?.type !== exp.type ||
+      max?.value !== exp.value
+    ) {
+      throw new Error(
+        `${ctx} ${label}[${i}] sizing mismatch: expected ${exp.type} ${exp.value}, got min=${min?.type}:${min?.value} max=${max?.type}:${max?.value}`,
+      );
+    }
+    orderedKeys.push(key);
+  }
+  return orderedKeys;
+}
+
+async function verifyKitchenSinkGrid(figBuf, parsedGraph, suiteFile, kiwiCodec, kiwiParse) {
+  const ctx = `${suiteFile} css-grid`;
+  const gridNode = [...parsedGraph.nodes.values()].find((n) => n.name === 'css-grid');
+  if (!gridNode) {
+    throw new Error(`${ctx}: node "css-grid" not found in parsed graph`);
+  }
+  if (gridNode.source?.fig?.layout?.stackMode !== 'GRID' && gridNode.layoutMode !== 'GRID') {
+    throw new Error(
+      `${ctx}: parsed stackMode expected "GRID", got "${gridNode.source?.fig?.layout?.stackMode}" (layoutMode="${gridNode.layoutMode}")`,
+    );
+  }
+  const gridRaw = gridNode.source?.fig?.rawNodeFields ?? {};
+  const parsedColKeys = assertTrackMap(
+    gridRaw.gridColumns?.entries,
+    gridRaw.gridColumnsSizing?.entries,
+    EXPECTED_KITCHEN_SINK_GRID.cols,
+    'gridColumns',
+    `${ctx} (parsed)`,
+  );
+  const parsedRowKeys = assertTrackMap(
+    gridRaw.gridRows?.entries,
+    gridRaw.gridRowsSizing?.entries,
+    EXPECTED_KITCHEN_SINK_GRID.rows,
+    'gridRows',
+    `${ctx} (parsed)`,
+  );
+  const cellNames = Object.keys(EXPECTED_KITCHEN_SINK_GRID.cells);
+  const parsedChildren = parsedGraph.getChildren(gridNode.id);
+  for (const name of cellNames) {
+    const child = parsedChildren.find((c) => c.name === name);
+    if (!child) throw new Error(`${ctx} (parsed): child "${name}" missing under css-grid`);
+    const exp = EXPECTED_KITCHEN_SINK_GRID.cells[name];
+    const rowAnchor = guidKey(child.source?.fig?.rawNodeFields?.gridRowAnchor);
+    const colAnchor = guidKey(child.source?.fig?.rawNodeFields?.gridColumnAnchor);
+    if (rowAnchor !== parsedRowKeys[exp.row - 1]) {
+      throw new Error(`${ctx} (parsed) ${name}: gridRowAnchor "${rowAnchor}" != "${parsedRowKeys[exp.row - 1]}"`);
+    }
+    if (colAnchor !== parsedColKeys[exp.col - 1]) {
+      throw new Error(`${ctx} (parsed) ${name}: gridColumnAnchor "${colAnchor}" != "${parsedColKeys[exp.col - 1]}"`);
+    }
+  }
+
+  const canvasBytes = readZipEntries(figBuf).get('canvas.fig');
+  if (!canvasBytes) {
+    throw new Error(`${ctx}: missing canvas.fig inside archive`);
+  }
+  await kiwiCodec.initCodec();
+  const decoded = await kiwiParse.decodeFigKiwiCanvas(new Uint8Array(canvasBytes));
+  const ncByGuid = new Map();
+  for (const nc of decoded.nodeChanges) {
+    const key = guidKey(nc.guid);
+    if (key) ncByGuid.set(key, nc);
+  }
+  const gridNc = ncByGuid.get(gridNode.id) ?? decoded.nodeChanges.find((nc) => nc.name === 'css-grid');
+  if (!gridNc) throw new Error(`${ctx} (kiwi): NodeChange "css-grid" not found`);
+  if (gridNc.stackMode !== 'GRID') {
+    throw new Error(`${ctx} (kiwi): expected stackMode="GRID", got "${gridNc.stackMode}"`);
+  }
+  if (gridNc.gridColumnGap !== EXPECTED_KITCHEN_SINK_GRID.colGap) {
+    throw new Error(
+      `${ctx} (kiwi): expected gridColumnGap=${EXPECTED_KITCHEN_SINK_GRID.colGap}, got ${gridNc.gridColumnGap}`,
+    );
+  }
+  if (gridNc.gridRowGap !== EXPECTED_KITCHEN_SINK_GRID.rowGap) {
+    throw new Error(
+      `${ctx} (kiwi): expected gridRowGap=${EXPECTED_KITCHEN_SINK_GRID.rowGap}, got ${gridNc.gridRowGap}`,
+    );
+  }
+  for (const padField of ['stackVerticalPadding', 'stackHorizontalPadding', 'stackPaddingBottom', 'stackPaddingRight']) {
+    if (gridNc[padField] !== EXPECTED_KITCHEN_SINK_GRID.padding) {
+      throw new Error(
+        `${ctx} (kiwi): expected ${padField}=${EXPECTED_KITCHEN_SINK_GRID.padding}, got ${gridNc[padField]}`,
+      );
+    }
+  }
+  const wireColKeys = assertTrackMap(
+    gridNc.gridColumns?.entries,
+    gridNc.gridColumnsSizing?.entries,
+    EXPECTED_KITCHEN_SINK_GRID.cols,
+    'gridColumns',
+    `${ctx} (kiwi)`,
+  );
+  const wireRowKeys = assertTrackMap(
+    gridNc.gridRows?.entries,
+    gridNc.gridRowsSizing?.entries,
+    EXPECTED_KITCHEN_SINK_GRID.rows,
+    'gridRows',
+    `${ctx} (kiwi)`,
+  );
+  for (const name of cellNames) {
+    const parsedChild = parsedChildren.find((c) => c.name === name);
+    const cellNc = ncByGuid.get(parsedChild.id);
+    if (!cellNc) throw new Error(`${ctx} (kiwi): NodeChange "${name}" (${parsedChild.id}) not found`);
+    const exp = EXPECTED_KITCHEN_SINK_GRID.cells[name];
+    const rowAnchor = guidKey(cellNc.gridRowAnchor);
+    const colAnchor = guidKey(cellNc.gridColumnAnchor);
+    if (rowAnchor !== wireRowKeys[exp.row - 1]) {
+      throw new Error(`${ctx} (kiwi) ${name}: gridRowAnchor "${rowAnchor}" != "${wireRowKeys[exp.row - 1]}"`);
+    }
+    if (colAnchor !== wireColKeys[exp.col - 1]) {
+      throw new Error(`${ctx} (kiwi) ${name}: gridColumnAnchor "${colAnchor}" != "${wireColKeys[exp.col - 1]}"`);
+    }
+    if (cellNc.gridRowSpan !== exp.rowSpan || cellNc.gridColumnSpan !== exp.colSpan) {
+      throw new Error(
+        `${ctx} (kiwi) ${name}: span mismatch expected ${exp.rowSpan}x${exp.colSpan}, got ${cellNc.gridRowSpan}x${cellNc.gridColumnSpan}`,
+      );
+    }
+  }
+  console.log(
+    `OK   grid=css-grid stackMode=GRID cols=${wireColKeys.length} rows=${wireRowKeys.length} gaps=${gridNc.gridColumnGap}/${gridNc.gridRowGap} cells=${cellNames.length}`,
+  );
+}
+
 function verifyManifestStructure(manifest) {
   for (const [suiteName, spec] of Object.entries(MANDATORY_SUITES)) {
     const suite = manifest.suites[suiteName];
@@ -1957,6 +2319,20 @@ function verifyManifestStructure(manifest) {
     }
     if (typeof suite.provenance !== 'string' || suite.provenance.length === 0 || suite.provenance === 'absent_unverified') {
       throw new Error(`Mandatory suite "${suiteName}" has invalid provenance: "${suite.provenance}"`);
+    }
+  }
+
+  const akortSuite = manifest.suites.akort_suite;
+  if (akortSuite) {
+    if (akortSuite.blocking === true && akortSuite.provenance !== 'authentic_akort_suite') {
+      throw new Error(
+        `Blocking suite "akort_suite" must have provenance "authentic_akort_suite", got "${akortSuite.provenance}"`,
+      );
+    }
+    if (akortSuite.blocking === false && akortSuite.provenance !== 'absent_unverified') {
+      throw new Error(
+        `Non-blocking suite "akort_suite" must have provenance "absent_unverified", got "${akortSuite.provenance}"`,
+      );
     }
   }
 
@@ -2009,6 +2385,15 @@ function verifyManifestStructure(manifest) {
 
     if (!targetsBySuite.has(target.suite)) targetsBySuite.set(target.suite, new Map());
     targetsBySuite.get(target.suite).set(target.name, target);
+  }
+
+  for (const [suiteName, suite] of Object.entries(manifest.suites)) {
+    if (!suite.blocking) continue;
+    const suiteTargets = targetsBySuite.get(suiteName);
+    const blockingCount = suiteTargets ? [...suiteTargets.values()].filter((t) => t.blocking === true).length : 0;
+    if (blockingCount === 0) {
+      throw new Error(`Blocking suite "${suiteName}" must have at least 1 blocking target in manifest`);
+    }
   }
 
   for (const [suiteName, spec] of Object.entries(MANDATORY_SUITES)) {
@@ -2271,9 +2656,20 @@ async function verifyFixtures() {
     );
   }
 
-  const { figIo } = await loadOpenPencilModules(real);
+  const { figIo, kiwiCodec, kiwiParse } = await loadOpenPencilModules(real);
   const suiteBytesByName = new Map();
   const parsedGraphs = new Map();
+
+  const akortSuiteSrc = resolveAkortSuiteSourcePath();
+  const akortSuite = manifest.suites.akort_suite;
+  const localAkortPath = path.join(REPO_ROOT, akortSuite?.file ?? 'tests/fixtures/akort_suite.fig');
+  if (akortSuiteSrc || fs.existsSync(localAkortPath)) {
+    if (!akortSuite || akortSuite.blocking !== true || akortSuite.provenance !== 'authentic_akort_suite') {
+      throw new Error(
+        `Stale manifest: authentic akort_suite.fig found at ${akortSuiteSrc ?? localAkortPath}, so suites.akort_suite must have blocking = true and provenance = "authentic_akort_suite" (re-run --generate)`,
+      );
+    }
+  }
 
   for (const [suiteName, suite] of Object.entries(manifest.suites)) {
     if (!suite.blocking) {
@@ -2291,17 +2687,65 @@ async function verifyFixtures() {
         `SHA-256 mismatch for suite "${suiteName}" (${suite.file}): expected ${suite.sha256}, got ${actualSha}`,
       );
     }
+    if (suiteName === 'akort_suite' && akortSuiteSrc) {
+      const srcSha = sha256Hex(fs.readFileSync(akortSuiteSrc));
+      if (srcSha !== suite.sha256) {
+        throw new Error(
+          `SHA-256 mismatch between akort_suite source (${akortSuiteSrc}: ${srcSha}) and manifest (${suite.sha256}); re-run --generate`,
+        );
+      }
+    }
     suiteBytesByName.set(suiteName, suiteBuf);
-    parsedGraphs.set(suiteName, await figIo.parseFigFile(new Uint8Array(suiteBuf)));
+    const parsedGraph = await figIo.parseFigFile(new Uint8Array(suiteBuf));
+    parsedGraphs.set(suiteName, parsedGraph);
     console.log(`OK   suite=${suiteName} file=${suite.file} sha256=${actualSha}`);
     if (suiteName === 'kitchen_sink') {
       verifyKitchenSinkImages(suiteBuf, suite.file);
+      await verifyKitchenSinkGrid(suiteBuf, parsedGraph, suite.file, kiwiCodec, kiwiParse);
+    }
+  }
+
+  if (akortSuite?.blocking === true) {
+    const discovered = extractAkortSuiteTargets(parsedGraphs.get('akort_suite'));
+    const manifestAkort = manifest.targets.filter((t) => t.suite === 'akort_suite');
+    const manifestById = new Map(manifestAkort.map((t) => [t.node_id, t]));
+    if (manifestAkort.length !== discovered.length) {
+      throw new Error(
+        `akort_suite target count mismatch: manifest has ${manifestAkort.length}, parsed .fig has ${discovered.length} eligible frames (re-run --generate)`,
+      );
+    }
+    for (const d of discovered) {
+      const m = manifestById.get(d.nodeId);
+      if (!m) {
+        throw new Error(
+          `akort_suite manifest is missing eligible frame "${d.name}" (node_id="${d.nodeId}") from parsed .fig`,
+        );
+      }
+      const expectedNodeName = d.nodeName !== undefined ? d.nodeName : d.name;
+      const actualNodeName = m.node_name !== undefined ? m.node_name : m.name;
+      if (
+        m.name !== d.name ||
+        actualNodeName !== expectedNodeName ||
+        m.width !== d.width ||
+        m.height !== d.height
+      ) {
+        throw new Error(
+          `akort_suite manifest mismatch for node_id="${d.nodeId}": expected name="${d.name}" node_name="${expectedNodeName}" ${d.width}x${d.height}, got name="${m.name}" node_name="${actualNodeName}" ${m.width}x${m.height}`,
+        );
+      }
     }
   }
 
   const blockingTargets = manifest.targets.filter((t) => t.blocking);
   if (blockingTargets.length === 0) {
     throw new Error('Manifest has zero blocking targets');
+  }
+  for (const [suiteName, suite] of Object.entries(manifest.suites)) {
+    if (!suite.blocking) continue;
+    const suiteBlockingCount = blockingTargets.filter((t) => t.suite === suiteName).length;
+    if (suiteBlockingCount === 0) {
+      throw new Error(`Blocking suite "${suiteName}" has zero verified blocking targets`);
+    }
   }
 
   for (const target of blockingTargets) {
@@ -2313,9 +2757,16 @@ async function verifyFixtures() {
     if (!node) {
       throw new Error(`Target "${target.suite}/${target.name}" node_id "${target.node_id}" not found in ${target.file}`);
     }
-    if (node.name !== target.name) {
+    const expectedNodeName =
+      target.suite === 'akort_suite'
+        ? target.node_name !== undefined
+          ? target.node_name
+          : target.name
+        : target.name;
+    const actualNodeName = node.name ?? '';
+    if (actualNodeName !== expectedNodeName) {
       throw new Error(
-        `Target "${target.suite}/${target.name}" node name mismatch for ${target.node_id}: expected "${target.name}", got "${node.name}"`,
+        `Target "${target.suite}/${target.name}" node name mismatch for ${target.node_id}: expected "${expectedNodeName}", got "${actualNodeName}"`,
       );
     }
     const nodeW = Math.round(node.width);
@@ -2344,7 +2795,8 @@ async function verifyFixtures() {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'akort-oracle-verify-'));
   const refPngByTarget = new Map();
   try {
-    for (const target of blockingTargets) {
+    for (let i = 0; i < blockingTargets.length; i++) {
+      const target = blockingTargets[i];
       const remainingMs = deadlineMs - Date.now();
       if (remainingMs <= 0) {
         throw new Error(`Exceeded total verification timeout budget (${totalBudgetMs / 1000}s) before ${target.name}`);
@@ -2360,7 +2812,8 @@ async function verifyFixtures() {
         );
       }
 
-      const outPng = path.join(tmpDir, `${target.suite}__${target.name}.png`);
+      const safeName = `${i}_${target.suite}__${target.name}`.replace(/[^A-Za-z0-9._-]/g, '_');
+      const outPng = path.join(tmpDir, `${safeName}.png`);
       const sliceTimeoutMs = Math.min(remainingMs, Math.max(10_000, perTargetSecs * 1000));
       const res = exportAndVerifyPng(
         bin,

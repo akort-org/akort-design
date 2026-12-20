@@ -38,6 +38,7 @@ use akort_design::limits::{
 use akort_design::split_io::populate_baseline_digests;
 use akort_design::text_icons::CosmicTextShaper;
 use akort_design::traits::{FigCompiler, TextShaper};
+use akort_design::vcs::validate_document_invariants;
 
 fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
@@ -4835,4 +4836,400 @@ fn memory_budget_node_changes_limit_and_forged_blob_index_rejected() {
             ..
         })
     ));
+}
+
+#[test]
+fn duplicate_imported_semantic_ids_disambiguate_node_id_and_source_id() {
+    let compiler = KiwiFigCompiler::new();
+    let page_id = NodeId::new("page-1");
+    let rect_a_id = NodeId::new("rect-a");
+    let rect_b_id = NodeId::new("rect-b");
+    let dup_sid = SourceId::new("dup.card").expect("valid sid");
+
+    let mut doc = AkDesignDocument {
+        name: "Duplicate Semantic ID".to_owned(),
+        version: 1,
+        pages: vec![PageMeta {
+            id: page_id.clone(),
+            name: "Page 1".to_owned(),
+            background: None,
+            root_children: vec![rect_a_id.clone(), rect_b_id.clone()],
+        }],
+        ..Default::default()
+    };
+    doc.nodes.insert(
+        rect_a_id.clone(),
+        NodeRecord {
+            id: rect_a_id,
+            source_id: Some(dup_sid.clone()),
+            wire_guid: Some(WireGuid::new(1, 10)),
+            parent: Some(page_id.clone()),
+            kind: NodeKind::Rectangle,
+            name: "First".to_owned(),
+            width: 100.0,
+            height: 60.0,
+            ..Default::default()
+        },
+    );
+    doc.nodes.insert(
+        rect_b_id.clone(),
+        NodeRecord {
+            id: rect_b_id,
+            source_id: Some(dup_sid),
+            wire_guid: Some(WireGuid::new(1, 11)),
+            parent: Some(page_id),
+            kind: NodeKind::Rectangle,
+            name: "Second".to_owned(),
+            width: 120.0,
+            height: 60.0,
+            ..Default::default()
+        },
+    );
+
+    let fig = compiler
+        .compile_fig(&doc, &AssetStore::new(), None)
+        .expect("compile fig with duplicate semantic_id");
+    let (rt1, _) = compiler.import_fig(&fig).expect("import 1");
+    let (rt1_again, _) = compiler.import_fig(&fig).expect("import 2");
+
+    assert_eq!(rt1.nodes.len(), 2);
+    validate_document_invariants(&rt1).expect("imported doc must have unique SourceIds");
+    let source_ids: BTreeSet<&str> = rt1
+        .nodes
+        .values()
+        .filter_map(|n| n.source_id.as_ref().map(SourceId::as_str))
+        .collect();
+    assert_eq!(source_ids.len(), 2);
+    assert!(source_ids.contains("dup.card"));
+    assert!(source_ids.iter().any(|s| s.starts_with("dup.card-g")));
+    assert_eq!(
+        rt1.nodes.keys().collect::<Vec<_>>(),
+        rt1_again.nodes.keys().collect::<Vec<_>>()
+    );
+    assert_eq!(
+        rt1.nodes.values().map(|n| &n.source_id).collect::<Vec<_>>(),
+        rt1_again
+            .nodes
+            .values()
+            .map(|n| &n.source_id)
+            .collect::<Vec<_>>()
+    );
+
+    let fig2 = compiler
+        .compile_fig(&rt1, &AssetStore::new(), None)
+        .expect("re-export disambiguated doc");
+    let (rt2, _) = compiler.import_fig(&fig2).expect("re-import");
+    validate_document_invariants(&rt2).expect("re-imported doc remains valid");
+    assert_eq!(
+        rt1.nodes.keys().collect::<Vec<_>>(),
+        rt2.nodes.keys().collect::<Vec<_>>()
+    );
+    assert_eq!(
+        rt1.nodes.values().map(|n| &n.source_id).collect::<Vec<_>>(),
+        rt2.nodes.values().map(|n| &n.source_id).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn clearing_managed_akort_plugin_fields_strips_stale_payload_while_preserving_foreign_plugins() {
+    let compiler = KiwiFigCompiler::new();
+    let page_id = NodeId::new("page-1");
+    let comp_id = NodeId::new("comp.button");
+    let label_id = NodeId::new("comp.label");
+    let inst_id = NodeId::new("hero.btn");
+    let inst_guid = WireGuid::new(1, 42);
+    let foreign_record = PluginDataRecord {
+        plugin_id: "com.acme.foreign".to_owned(),
+        key: "meta".to_owned(),
+        value: "keep-me".to_owned(),
+    };
+
+    let mut preserved = PreservedFigData::default();
+    preserved.source_to_wire.insert(inst_id.clone(), inst_guid);
+    preserved
+        .plugin_data
+        .insert(inst_guid, vec![foreign_record.clone()]);
+
+    let mut doc = AkDesignDocument {
+        name: "Strip Managed PluginData".to_owned(),
+        version: 1,
+        pages: vec![PageMeta {
+            id: page_id.clone(),
+            name: "Page 1".to_owned(),
+            background: None,
+            root_children: vec![comp_id.clone(), inst_id.clone()],
+        }],
+        preserved: Some(preserved),
+        ..Default::default()
+    };
+    doc.nodes.insert(
+        comp_id.clone(),
+        NodeRecord {
+            id: comp_id.clone(),
+            source_id: Some(SourceId::new("comp.button").expect("sid")),
+            parent: Some(page_id.clone()),
+            children: vec![label_id.clone()],
+            kind: NodeKind::Component,
+            name: "Button".to_owned(),
+            width: 120.0,
+            height: 40.0,
+            ..Default::default()
+        },
+    );
+    doc.nodes.insert(
+        label_id.clone(),
+        NodeRecord {
+            id: label_id.clone(),
+            source_id: Some(SourceId::new("comp.label").expect("sid")),
+            parent: Some(comp_id.clone()),
+            kind: NodeKind::Text,
+            name: "Label".to_owned(),
+            width: 80.0,
+            height: 20.0,
+            text: Some(TextData {
+                content: "Default".to_owned(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    );
+    doc.nodes.insert(
+        inst_id.clone(),
+        NodeRecord {
+            id: inst_id.clone(),
+            source_id: Some(SourceId::new("hero.btn").expect("sid")),
+            wire_guid: Some(inst_guid),
+            parent: Some(page_id),
+            kind: NodeKind::Instance,
+            name: "Hero Button".to_owned(),
+            width: 120.0,
+            height: 40.0,
+            component_id: Some(comp_id),
+            slot_name: Some("cta".to_owned()),
+            instance_overrides: vec![InstanceOverride {
+                target_path: "comp.label".to_owned(),
+                value: OverrideValue::Text("Buy Now".to_owned()),
+            }],
+            ..Default::default()
+        },
+    );
+
+    let fig1 = compiler
+        .compile_fig(&doc, &AssetStore::new(), None)
+        .expect("compile initial");
+    let (mut rt1, _) = compiler.import_fig(&fig1).expect("import initial");
+    let rt1_inst_guid = rt1.nodes[&inst_id].wire_guid.expect("inst guid");
+    assert_eq!(rt1.nodes[&inst_id].instance_overrides.len(), 1);
+    assert_eq!(rt1.nodes[&inst_id].slot_name.as_deref(), Some("cta"));
+
+    {
+        let inst = rt1.nodes.get_mut(&inst_id).expect("inst");
+        inst.instance_overrides.clear();
+        inst.slot_name = None;
+        inst.source_id = None;
+    }
+
+    let fig2 = compiler
+        .compile_fig(&rt1, &AssetStore::new(), None)
+        .expect("compile cleared");
+    let (rt2, _) = compiler.import_fig(&fig2).expect("import cleared");
+    let rt2_inst = rt2
+        .nodes
+        .values()
+        .find(|n| n.wire_guid == Some(rt1_inst_guid))
+        .expect("re-imported instance");
+    assert!(
+        rt2_inst.instance_overrides.is_empty(),
+        "cleared instance_overrides must not be restored from stale pluginData"
+    );
+    assert!(
+        rt2_inst.slot_name.is_none(),
+        "cleared slot_name must not be restored from stale pluginData"
+    );
+    assert!(
+        rt2_inst.source_id.is_none(),
+        "cleared source_id must not be restored from stale pluginData"
+    );
+    let rt2_plugins = rt2
+        .preserved
+        .as_ref()
+        .and_then(|p| p.plugin_data.get(&rt1_inst_guid))
+        .expect("foreign pluginData must survive");
+    assert!(
+        !rt2_plugins.iter().any(|r| r.plugin_id == "akort.design"),
+        "stale akort.design pluginData entries must be stripped when fields are cleared"
+    );
+    assert!(rt2_plugins.contains(&foreign_record));
+}
+
+#[test]
+fn invalidated_node_preserves_export_settings_and_drops_stale_layout_fields() {
+    let compiler = KiwiFigCompiler::new();
+    let page_id = NodeId::new("page-1");
+    let card_id = NodeId::new("card.root");
+
+    let mut doc = AkDesignDocument {
+        name: "Invalidated ExportSettings".to_owned(),
+        version: 1,
+        pages: vec![PageMeta {
+            id: page_id.clone(),
+            name: "Page 1".to_owned(),
+            background: None,
+            root_children: vec![card_id.clone()],
+        }],
+        ..Default::default()
+    };
+    doc.nodes.insert(
+        card_id.clone(),
+        NodeRecord {
+            id: card_id.clone(),
+            source_id: Some(SourceId::new("card.root").expect("sid")),
+            parent: Some(page_id),
+            kind: NodeKind::Rectangle,
+            name: "Card".to_owned(),
+            width: 100.0,
+            height: 50.0,
+            ..Default::default()
+        },
+    );
+
+    let fig1 = compiler
+        .compile_fig(&doc, &AssetStore::new(), None)
+        .expect("compile initial");
+    let (mut rt1, _) = compiler.import_fig(&fig1).expect("import initial");
+    let card_guid = rt1.nodes[&card_id].wire_guid.expect("card guid");
+
+    let export_settings = serde_json::json!([
+        {
+            "suffix": "@2x",
+            "imageType": "PNG",
+            "constraint": {
+                "type": "CONTENT_SCALE",
+                "value": 2.0
+            }
+        }
+    ]);
+    let unmodeled = rt1
+        .preserved
+        .as_mut()
+        .expect("preserved")
+        .node_unmodeled_fields
+        .entry(card_guid)
+        .or_default();
+    unmodeled.insert("exportSettings".to_owned(), export_settings);
+    unmodeled.insert(
+        "derivedTextData".to_owned(),
+        serde_json::json!({ "layoutSize": { "x": 1.0, "y": 1.0 } }),
+    );
+
+    let occ = OccurrenceId::new(card_id.as_str());
+    let mut prepared = PreparedRenderData::default();
+    prepared.invalidated_nodes.insert(card_id.clone());
+    prepared.geometries.insert(
+        occ.clone(),
+        CompiledGeometry {
+            node_id: occ,
+            layout: LayoutBox {
+                x: 24.0,
+                y: 16.0,
+                width: 220.0,
+                height: 90.0,
+                render_x: 24.0,
+                render_y: 16.0,
+                render_width: 220.0,
+                render_height: 90.0,
+            },
+            derived_text: None,
+        },
+    );
+
+    let fig2 = compiler
+        .compile_fig(&rt1, &AssetStore::new(), Some(&prepared))
+        .expect("compile invalidated");
+    let (wire_ncs, _) = decode_fig_message_parts(&fig2);
+    let wire_card = wire_ncs[&(card_guid.session_id, card_guid.local_id)]
+        .last()
+        .expect("wire card");
+    let wire_es = wire_card
+        .get("exportSettings")
+        .expect("exportSettings must survive layout invalidation");
+    assert_eq!(wire_es[0]["suffix"], "@2x");
+    assert_eq!(wire_es[0]["imageType"], "PNG");
+    assert!(
+        wire_card.get("derivedTextData").is_none(),
+        "stale derivedTextData must be dropped on invalidation"
+    );
+    assert!((wire_card["size"]["x"].as_f64().expect("size x") - 220.0).abs() < 1e-3);
+
+    let (rt2, _) = compiler.import_fig(&fig2).expect("import invalidated");
+    assert!(
+        rt2.preserved
+            .as_ref()
+            .and_then(|p| p.node_unmodeled_fields.get(&card_guid))
+            .and_then(|m| m.get("exportSettings"))
+            .is_some(),
+        "exportSettings must remain preserved after round-trip of invalidated node"
+    );
+}
+
+#[test]
+fn wrapped_auto_layout_space_between_align_content_roundtrips() {
+    let compiler = KiwiFigCompiler::new();
+    let page_id = NodeId::new("page-1");
+    let frame_id = NodeId::new("wrap.row");
+
+    let mut doc = AkDesignDocument {
+        name: "Wrap AlignContent".to_owned(),
+        version: 1,
+        pages: vec![PageMeta {
+            id: page_id.clone(),
+            name: "Page 1".to_owned(),
+            background: None,
+            root_children: vec![frame_id.clone()],
+        }],
+        ..Default::default()
+    };
+    doc.nodes.insert(
+        frame_id.clone(),
+        NodeRecord {
+            id: frame_id.clone(),
+            source_id: Some(SourceId::new("wrap.row").expect("sid")),
+            parent: Some(page_id),
+            kind: NodeKind::Frame,
+            name: "WrapRow".to_owned(),
+            width: 320.0,
+            height: 160.0,
+            auto_layout: Some(AutoLayout {
+                mode: LayoutMode::Horizontal,
+                wrap: true,
+                align_content: Some(Align::SpaceBetween),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    );
+
+    let fig = compiler
+        .compile_fig(&doc, &AssetStore::new(), None)
+        .expect("compile wrapped frame");
+    let (rt, _) = compiler.import_fig(&fig).expect("import wrapped frame");
+    let frame_guid = rt.nodes[&frame_id].wire_guid.expect("frame guid");
+    let (wire_ncs, _) = decode_fig_message_parts(&fig);
+    let wire_frame = wire_ncs[&(frame_guid.session_id, frame_guid.local_id)]
+        .last()
+        .expect("wire frame");
+    assert_eq!(
+        wire_frame
+            .get("stackCounterAlignContent")
+            .and_then(serde_json::Value::as_str),
+        Some("SPACE_BETWEEN")
+    );
+    assert_eq!(
+        rt.nodes[&frame_id]
+            .auto_layout
+            .as_ref()
+            .expect("auto_layout")
+            .align_content,
+        Some(Align::SpaceBetween)
+    );
 }

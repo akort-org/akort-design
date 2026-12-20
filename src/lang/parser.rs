@@ -15,6 +15,7 @@ use crate::ir::{
 };
 use crate::lang::formatter::{
     IMPLICIT_PAGE_ID, IMPLICIT_PAGE_NAME, MISSING_ID_PREFIX, assign_missing_ids_for_targets,
+    is_synthetic_default_page_id,
 };
 use crate::lang::lexer::{Token, TokenKind, lex};
 use crate::limits::{MAX_ARTBOARDS, MAX_AST_DEPTH, MAX_NODES, MAX_POLYGON_SIDES};
@@ -29,7 +30,11 @@ pub fn parse_source(
         .iter()
         .filter_map(|t| match &t.kind {
             TokenKind::StringLit(s) => Some(s.clone()),
-            TokenKind::Ident(s) if s.starts_with(MISSING_ID_PREFIX) => Some(s.clone()),
+            TokenKind::Ident(s)
+                if s.starts_with(MISSING_ID_PREFIX) || is_synthetic_default_page_id(s) =>
+            {
+                Some(s.clone())
+            }
             _ => None,
         })
         .collect();
@@ -127,8 +132,25 @@ impl<'a> Parser<'a> {
 
         if !self.loose_root_children.is_empty() {
             let root_children = std::mem::take(&mut self.loose_root_children);
+            let page_id = if !self.reserved_literals.contains(IMPLICIT_PAGE_ID)
+                && self.seen_ids.insert(IMPLICIT_PAGE_ID.to_owned())
+            {
+                NodeId::new(IMPLICIT_PAGE_ID)
+            } else {
+                let mut idx = 2usize;
+                let assigned = loop {
+                    let candidate = format!("{IMPLICIT_PAGE_ID}-{idx}");
+                    idx += 1;
+                    if !self.reserved_literals.contains(&candidate)
+                        && self.seen_ids.insert(candidate.clone())
+                    {
+                        break candidate;
+                    }
+                };
+                NodeId::new(assigned)
+            };
             self.doc.pages.push(PageMeta {
-                id: NodeId::new(IMPLICIT_PAGE_ID),
+                id: page_id,
                 name: IMPLICIT_PAGE_NAME.to_owned(),
                 background: None,
                 root_children,

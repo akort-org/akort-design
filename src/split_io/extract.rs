@@ -3,9 +3,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::error::{DesignError, DesignResult};
 use crate::fs::FileDigest;
 use crate::ir::{
-    AkDesignDocument, EditPlan, FilePrecondition, ModuleKind, NodeId, NodeKind, NodeRecord,
-    OverrideValue, Paint, PaintKind, ParsedModule, PlannedFileWrite, SourceId, SplitProject,
-    Transform2D, UseDecl,
+    AkDesignDocument, BlendMode, EditPlan, FilePrecondition, ModuleKind, NodeId, NodeKind,
+    NodeRecord, OverrideValue, Paint, PaintKind, ParsedModule, PlannedFileWrite, SourceId,
+    SplitProject, Transform2D, UseDecl,
 };
 use crate::split_io::split_import::disambiguate_alias;
 use crate::split_io::{
@@ -69,6 +69,11 @@ pub fn extract_component(
             "node `{node_id}` is an artboard root and cannot be extracted as a component"
         )));
     }
+    if root_node.is_mask {
+        return Err(DesignError::Validation(format!(
+            "node `{node_id}` is a mask layer and cannot be extracted as a component without breaking sibling masking"
+        )));
+    }
 
     let owner_precondition = require_existing_precondition(&owner_rel_path, existing_digests)?;
 
@@ -104,27 +109,76 @@ pub fn extract_component(
     let comp_node_id = NodeId::from(comp_source_id.clone());
 
     let mut extracted_nodes: BTreeMap<NodeId, NodeRecord> = BTreeMap::new();
-    let mut comp_root = root_node.clone();
-    comp_root.id = comp_node_id.clone();
-    comp_root.source_id = Some(comp_source_id);
-    comp_root.wire_guid = None;
-    comp_root.kind = NodeKind::Component;
-    comp_root.name = pascal_name.to_owned();
-    comp_root.parent = None;
-    comp_root.is_artboard = false;
-    comp_root.transform = Transform2D::identity();
-    comp_root.layout_positioning_absolute = false;
-    comp_root.grid_placement = None;
-    comp_root.align_self = None;
-    comp_root.layout_grow = 0.0;
-    comp_root.slot_name = None;
-    extracted_nodes.insert(comp_node_id.clone(), comp_root);
+    let content_parent_id = if matches!(
+        root_node.kind,
+        NodeKind::Frame | NodeKind::Group | NodeKind::Section
+    ) {
+        let mut comp_root = root_node.clone();
+        comp_root.id = comp_node_id.clone();
+        comp_root.source_id = Some(comp_source_id);
+        comp_root.wire_guid = None;
+        comp_root.kind = NodeKind::Component;
+        comp_root.name = pascal_name.to_owned();
+        comp_root.parent = None;
+        comp_root.is_artboard = false;
+        comp_root.transform = Transform2D::identity();
+        comp_root.layout_positioning_absolute = false;
+        comp_root.grid_placement = None;
+        comp_root.align_self = None;
+        comp_root.layout_grow = 0.0;
+        comp_root.slot_name = None;
+        extracted_nodes.insert(comp_node_id.clone(), comp_root);
+        comp_node_id
+    } else {
+        let child_source_id = disambiguate_source_id(
+            &format!("{}.content", comp_source_id.as_str()),
+            &mut used_ids,
+        );
+        let child_node_id = NodeId::from(child_source_id.clone());
+        let comp_root = NodeRecord {
+            id: comp_node_id.clone(),
+            source_id: Some(comp_source_id),
+            wire_guid: None,
+            parent: None,
+            order_key: "000000".to_owned(),
+            children: vec![child_node_id.clone()],
+            kind: NodeKind::Component,
+            is_artboard: false,
+            name: pascal_name.to_owned(),
+            width: root_node.width,
+            height: root_node.height,
+            ..NodeRecord::default()
+        };
+        let mut wrapped_child = root_node.clone();
+        wrapped_child.id = child_node_id.clone();
+        wrapped_child.source_id = Some(child_source_id);
+        wrapped_child.wire_guid = None;
+        wrapped_child.parent = Some(comp_node_id.clone());
+        wrapped_child.order_key = "000000".to_owned();
+        wrapped_child.is_artboard = false;
+        wrapped_child.transform = Transform2D::identity();
+        wrapped_child.visible = true;
+        wrapped_child.locked = false;
+        wrapped_child.opacity = 1.0;
+        wrapped_child.blend_mode = BlendMode::PassThrough;
+        wrapped_child.rotation = 0.0;
+        wrapped_child.flip_x = false;
+        wrapped_child.flip_y = false;
+        wrapped_child.layout_positioning_absolute = false;
+        wrapped_child.grid_placement = None;
+        wrapped_child.align_self = None;
+        wrapped_child.layout_grow = 0.0;
+        wrapped_child.slot_name = None;
+        extracted_nodes.insert(comp_node_id, comp_root);
+        extracted_nodes.insert(child_node_id.clone(), wrapped_child);
+        child_node_id
+    };
 
     for desc_id in &descendant_ids {
         if let Some(desc_node) = owner_module.document.nodes.get(desc_id) {
             let mut cloned = desc_node.clone();
             if cloned.parent.as_ref() == Some(node_id) {
-                cloned.parent = Some(comp_node_id.clone());
+                cloned.parent = Some(content_parent_id.clone());
             }
             extracted_nodes.insert(desc_id.clone(), cloned);
         }
@@ -140,7 +194,7 @@ pub fn extract_component(
 
     let mut extracted_slots = BTreeMap::new();
     if let Some(root_slots) = owner_module.slots.get(node_id) {
-        extracted_slots.insert(comp_node_id.clone(), root_slots.clone());
+        extracted_slots.insert(content_parent_id, root_slots.clone());
     }
     for desc_id in &descendant_ids {
         if let Some(slots) = owner_module.slots.get(desc_id) {

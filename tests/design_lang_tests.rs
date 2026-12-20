@@ -1581,3 +1581,616 @@ theme-override "Core" mode=dark {
         mixed_same_fmt
     );
 }
+
+#[test]
+fn non_consecutive_and_mixed_loose_slot_children_merge_into_one_block() {
+    let parser = AkDesignParser::new();
+    let formatter = AkDesignFormatter::new();
+    let src = r#"
+design "Loose Slots" version=1 {
+  component "Card" id="card" w=320 h=240 {
+    slot "body"
+  }
+
+  artboard "Screen" id="screen" w=800 h=600 {
+    instance "Card" id="screen.card" component="card" {
+      text "First" id="inst.a" slot="body"
+      rect "Sep" id="inst.sep" w=10 h=10
+      text "Second" id="inst.b" slot="body"
+    }
+  }
+}
+"#;
+
+    let parsed = parser
+        .parse(src, ParseMode::Strict)
+        .expect("instance with non-consecutive loose slot children must parse");
+
+    let fmt_mod = formatter.format_module(&parsed).unwrap();
+    assert_eq!(
+        fmt_mod.matches("slot \"body\" {").count(),
+        1,
+        "format_module must merge loose slot children into one block:\n{fmt_mod}"
+    );
+    let reparsed_mod = parser
+        .parse(&fmt_mod, ParseMode::Strict)
+        .expect("formatted loose slot module must strict-reparse");
+    let fills = &reparsed_mod.slot_fills[&NodeId::new("screen.card")];
+    assert_eq!(fills.len(), 1);
+    assert_eq!(fills[0].slot_name, "body");
+    assert_eq!(
+        fills[0].children,
+        vec![NodeId::new("inst.a"), NodeId::new("inst.b")]
+    );
+    assert_eq!(formatter.format_module(&reparsed_mod).unwrap(), fmt_mod);
+
+    let fmt_doc = formatter.format(&parsed.document);
+    assert_eq!(
+        fmt_doc.matches("slot \"body\" {").count(),
+        1,
+        "format(&doc) must merge loose slot children into one block:\n{fmt_doc}"
+    );
+    let reparsed_doc = parser
+        .parse(&fmt_doc, ParseMode::Strict)
+        .expect("format(&doc) output must strict-reparse");
+    let doc_fills = &reparsed_doc.slot_fills[&NodeId::new("screen.card")];
+    assert_eq!(doc_fills.len(), 1);
+    assert_eq!(doc_fills[0].slot_name, "body");
+    assert_eq!(
+        doc_fills[0].children,
+        vec![NodeId::new("inst.a"), NodeId::new("inst.b")]
+    );
+    assert_eq!(formatter.format(&reparsed_doc.document), fmt_doc);
+
+    let mixed_after_src = r#"
+design "Mixed Slot After" version=1 {
+  component "Card" id="card" w=320 h=240 {
+    slot "body"
+  }
+
+  artboard "Screen" id="screen" w=800 h=600 {
+    instance "Card" id="screen.card" component="card" {
+      slot "body" {
+        text "Explicit" id="inst.exp"
+      }
+      rect "Sep" id="inst.sep" w=10 h=10
+      text "Loose" id="inst.loose" slot="body"
+    }
+  }
+}
+"#;
+    let mixed_after = parser
+        .parse(mixed_after_src, ParseMode::Strict)
+        .expect("mixed explicit + loose slot must parse");
+    let mixed_after_fmt = formatter.format_module(&mixed_after).unwrap();
+    assert_eq!(
+        mixed_after_fmt.matches("slot \"body\" {").count(),
+        1,
+        "mixed explicit + loose slot must emit one block:\n{mixed_after_fmt}"
+    );
+    let mixed_after_reparsed = parser
+        .parse(&mixed_after_fmt, ParseMode::Strict)
+        .expect("formatted mixed explicit + loose slot must strict-reparse");
+    let mixed_fills = &mixed_after_reparsed.slot_fills[&NodeId::new("screen.card")];
+    assert_eq!(mixed_fills.len(), 1);
+    assert_eq!(mixed_fills[0].slot_name, "body");
+    assert_eq!(
+        mixed_fills[0].children,
+        vec![NodeId::new("inst.exp"), NodeId::new("inst.loose")]
+    );
+    assert_eq!(
+        formatter.format_module(&mixed_after_reparsed).unwrap(),
+        mixed_after_fmt
+    );
+
+    let mixed_before_src = r#"
+design "Mixed Slot Before" version=1 {
+  component "Card" id="card" w=320 h=240 {
+    slot "body"
+  }
+
+  artboard "Screen" id="screen" w=800 h=600 {
+    instance "Card" id="screen.card" component="card" {
+      text "Loose" id="inst.loose" slot="body"
+      rect "Sep" id="inst.sep" w=10 h=10
+      slot "body" {
+        text "Explicit" id="inst.exp"
+      }
+    }
+  }
+}
+"#;
+    let mixed_before = parser
+        .parse(mixed_before_src, ParseMode::Strict)
+        .expect("mixed loose-then-explicit slot must parse");
+    let mixed_before_fmt = formatter.format_module(&mixed_before).unwrap();
+    assert_eq!(
+        mixed_before_fmt.matches("slot \"body\" {").count(),
+        1,
+        "mixed loose-then-explicit slot must emit one block:\n{mixed_before_fmt}"
+    );
+    let mixed_before_reparsed = parser
+        .parse(&mixed_before_fmt, ParseMode::Strict)
+        .expect("formatted mixed loose-then-explicit slot must strict-reparse");
+    let before_fills = &mixed_before_reparsed.slot_fills[&NodeId::new("screen.card")];
+    assert_eq!(before_fills.len(), 1);
+    assert_eq!(before_fills[0].slot_name, "body");
+    assert_eq!(
+        before_fills[0].children,
+        vec![NodeId::new("inst.loose"), NodeId::new("inst.exp")]
+    );
+    assert_eq!(
+        formatter.format_module(&mixed_before_reparsed).unwrap(),
+        mixed_before_fmt
+    );
+
+    let empty_then_loose_src = r#"
+design "Empty Then Loose" version=1 {
+  component "Card" id="card" w=320 h=240 {
+    slot "body"
+  }
+
+  artboard "Screen" id="screen" w=800 h=600 {
+    instance "Card" id="screen.card" component="card" {
+      slot "body"
+      text "Loose" id="inst.loose" slot="body"
+    }
+  }
+}
+"#;
+    let empty_then_loose = parser
+        .parse(empty_then_loose_src, ParseMode::Strict)
+        .expect("empty explicit slot + loose child must parse");
+    let empty_then_loose_fmt = formatter.format_module(&empty_then_loose).unwrap();
+    let instance_section = empty_then_loose_fmt
+        .split("instance \"Card\"")
+        .nth(1)
+        .expect("formatted output must contain instance Card section");
+    assert_eq!(
+        instance_section.matches("slot \"body\"").count(),
+        1,
+        "empty explicit slot + loose child must emit one body slot directive inside instance:\n{instance_section}"
+    );
+    let empty_then_loose_reparsed = parser
+        .parse(&empty_then_loose_fmt, ParseMode::Strict)
+        .expect("formatted empty-then-loose slot must strict-reparse");
+    let el_fills = &empty_then_loose_reparsed.slot_fills[&NodeId::new("screen.card")];
+    assert_eq!(el_fills.len(), 1);
+    assert_eq!(el_fills[0].slot_name, "body");
+    assert_eq!(el_fills[0].children, vec![NodeId::new("inst.loose")]);
+    assert_eq!(
+        formatter.format_module(&empty_then_loose_reparsed).unwrap(),
+        empty_then_loose_fmt
+    );
+
+    let mut mismatched_fill_mod = parser
+        .parse(
+            r#"
+design "Mismatched Explicit Fill Child" version=1 {
+  component "Card" id="card" w=320 h=240 {
+    slot "body"
+  }
+
+  artboard "Screen" id="screen" w=800 h=600 {
+    instance "Card" id="screen.card" component="card" {
+      text "Loose" id="inst.loose" slot="body"
+      text "Other" id="inst.other" slot="other"
+    }
+  }
+}
+"#,
+            ParseMode::Strict,
+        )
+        .expect("mismatched fill fixture must parse");
+    mismatched_fill_mod.slot_fills.insert(
+        NodeId::new("screen.card"),
+        vec![akort_design::ir::SlotFill {
+            slot_name: "body".to_owned(),
+            children: vec![NodeId::new("inst.other")],
+        }],
+    );
+    let mismatched_fmt = formatter.format_module(&mismatched_fill_mod).unwrap();
+    let mismatched_inst = mismatched_fmt
+        .split("instance \"Card\"")
+        .nth(1)
+        .expect("instance section present");
+    assert_eq!(
+        mismatched_inst.matches("slot \"body\" {").count(),
+        1,
+        "deferred loose child must merge into explicit fill even when explicit child has different slot_name:\n{mismatched_inst}"
+    );
+    assert!(mismatched_inst.contains("id=\"inst.loose\""));
+    assert!(mismatched_inst.contains("id=\"inst.other\""));
+    assert!(
+        mismatched_inst.contains("slot=\"other\""),
+        "child slot_name differing from enclosing fill must be preserved:\n{mismatched_inst}"
+    );
+    let mismatched_reparsed = parser
+        .parse(&mismatched_fmt, ParseMode::Strict)
+        .expect("formatted mismatched explicit fill must strict-reparse");
+    let mm_fills = &mismatched_reparsed.slot_fills[&NodeId::new("screen.card")];
+    assert_eq!(mm_fills.len(), 1);
+    assert_eq!(mm_fills[0].slot_name, "body");
+    assert_eq!(
+        mm_fills[0].children,
+        vec![NodeId::new("inst.loose"), NodeId::new("inst.other")]
+    );
+    assert_eq!(
+        mismatched_reparsed.document.nodes[&NodeId::new("inst.other")]
+            .slot_name
+            .as_deref(),
+        Some("other")
+    );
+
+    let comp_order_src = r#"
+design "Component Loose Order" version=1 {
+  component "Card" id="card" w=320 h=240 {
+    text "A" id="card.a" slot="body"
+    rect "Separator" id="card.sep" w=10 h=10
+    text "B" id="card.b" slot="body"
+  }
+}
+"#;
+    let comp_order = parser
+        .parse(comp_order_src, ParseMode::Strict)
+        .expect("component with separated loose slot children must parse");
+    for fmt in [
+        formatter.format_module(&comp_order).unwrap(),
+        formatter.format(&comp_order.document),
+    ] {
+        let reparsed = parser
+            .parse(&fmt, ParseMode::Strict)
+            .expect("formatted component loose order must strict-reparse");
+        assert_eq!(
+            reparsed.document.nodes[&NodeId::new("card")].children,
+            vec![
+                NodeId::new("card.a"),
+                NodeId::new("card.sep"),
+                NodeId::new("card.b"),
+            ],
+            "non-instance component child order must be preserved:\n{fmt}"
+        );
+    }
+
+    let trailing_empty_plus_loose_src = r#"
+design "Trailing Empty Explicit Fill Plus Loose" version=1 {
+  component "Card" id="card" w=320 h=240 {
+    slot "body"
+  }
+
+  artboard "Screen" id="screen" w=800 h=600 {
+    instance "Card" id="screen.card" component="card" {
+      slot "body" {
+        text "First" id="inst.first"
+      }
+      slot "mid"
+      slot "body"
+      text "Loose" id="inst.loose" slot="body"
+    }
+  }
+}
+"#;
+    let trailing_empty = parser
+        .parse(trailing_empty_plus_loose_src, ParseMode::Strict)
+        .expect("two explicit body fills ending empty plus loose child must parse");
+    let trailing_fmt = formatter.format_module(&trailing_empty).unwrap();
+    let trailing_inst = trailing_fmt
+        .split("instance \"Card\"")
+        .nth(1)
+        .expect("instance section present");
+    assert_eq!(
+        trailing_inst.matches("slot \"body\"").count(),
+        2,
+        "must not emit a 3rd slot \"body\" directive:\n{trailing_inst}"
+    );
+    assert!(trailing_inst.contains("id=\"inst.first\""));
+    assert!(trailing_inst.contains("id=\"inst.loose\""));
+    let trailing_reparsed = parser
+        .parse(&trailing_fmt, ParseMode::Strict)
+        .expect("formatted trailing empty fill + loose must strict-reparse");
+    let trailing_fills = &trailing_reparsed.slot_fills[&NodeId::new("screen.card")];
+    assert_eq!(trailing_fills.len(), 3);
+    assert_eq!(
+        trailing_fills[0].children,
+        vec![NodeId::new("inst.first"), NodeId::new("inst.loose")]
+    );
+    assert_eq!(trailing_fills[1].slot_name, "mid");
+    assert!(trailing_fills[1].children.is_empty());
+    assert_eq!(trailing_fills[2].slot_name, "body");
+    assert!(trailing_fills[2].children.is_empty());
+}
+
+#[test]
+fn explicit_default_page_preserved_and_loose_root_avoids_id_collision() {
+    let parser = AkDesignParser::new();
+    let formatter = AkDesignFormatter::new();
+
+    let empty_in_design = r#"
+design "Empty Default Page" version=1 {
+  page "Page 1" id="page.default" {}
+}
+"#;
+    let parsed_empty_design = parser
+        .parse(empty_in_design, ParseMode::Strict)
+        .expect("sole empty explicit page.default in design must parse");
+    assert_eq!(parsed_empty_design.document.pages.len(), 1);
+    assert_eq!(
+        parsed_empty_design.document.pages[0].id,
+        NodeId::new("page.default")
+    );
+    assert!(
+        parsed_empty_design.document.pages[0]
+            .root_children
+            .is_empty()
+    );
+
+    let fmt_empty_mod = formatter.format_module(&parsed_empty_design).unwrap();
+    assert!(fmt_empty_mod.contains("page \"Page 1\" id=\"page.default\" {}"));
+    let reparsed_empty_mod = parser
+        .parse(&fmt_empty_mod, ParseMode::Strict)
+        .expect("formatted empty page.default module must strict-reparse");
+    assert_eq!(reparsed_empty_mod.document, parsed_empty_design.document);
+    assert_eq!(
+        formatter.format_module(&reparsed_empty_mod).unwrap(),
+        fmt_empty_mod
+    );
+
+    let fmt_empty_doc = formatter.format(&parsed_empty_design.document);
+    assert!(fmt_empty_doc.contains("page \"Page 1\" id=\"page.default\" {}"));
+    let reparsed_empty_doc = parser
+        .parse(&fmt_empty_doc, ParseMode::Strict)
+        .expect("format(&doc) empty page.default must strict-reparse");
+    assert_eq!(reparsed_empty_doc.document, parsed_empty_design.document);
+    assert_eq!(
+        formatter.format(&reparsed_empty_doc.document),
+        fmt_empty_doc
+    );
+
+    let standalone_empty = "page \"Page 1\" id=\"page.default\" {}\n";
+    let parsed_standalone = parser
+        .parse(standalone_empty, ParseMode::Strict)
+        .expect("standalone empty page.default must parse");
+    assert_eq!(parsed_standalone.kind, ModuleKind::Page);
+    let fmt_standalone = formatter.format_module(&parsed_standalone).unwrap();
+    assert!(fmt_standalone.contains("page \"Page 1\" id=\"page.default\" {}"));
+    let reparsed_standalone = parser
+        .parse(&fmt_standalone, ParseMode::Strict)
+        .expect("formatted standalone empty page.default must strict-reparse");
+    assert_eq!(reparsed_standalone.kind, ModuleKind::Page);
+    assert_eq!(reparsed_standalone.document, parsed_standalone.document);
+    assert_eq!(
+        formatter.format_module(&reparsed_standalone).unwrap(),
+        fmt_standalone
+    );
+
+    let explicit_non_empty = r#"
+page "Page 1" id="page.default" {
+  rect "Box" id="box" w=10 h=10
+}
+"#;
+    let parsed_non_empty = parser
+        .parse(explicit_non_empty, ParseMode::Strict)
+        .expect("explicit non-empty page.default must parse");
+    assert_eq!(parsed_non_empty.kind, ModuleKind::Page);
+    assert!(
+        parsed_non_empty
+            .spans
+            .contains_key(&NodeId::new("page.default"))
+    );
+    let fmt_non_empty = formatter.format_module(&parsed_non_empty).unwrap();
+    assert!(fmt_non_empty.contains("page \"Page 1\" id=\"page.default\" {"));
+    let reparsed_non_empty = parser
+        .parse(&fmt_non_empty, ParseMode::Strict)
+        .expect("formatted explicit non-empty page.default must strict-reparse");
+    assert_eq!(reparsed_non_empty.kind, ModuleKind::Page);
+    assert!(
+        reparsed_non_empty
+            .spans
+            .contains_key(&NodeId::new("page.default"))
+    );
+    assert_eq!(reparsed_non_empty.document, parsed_non_empty.document);
+    assert_eq!(
+        formatter.format_module(&reparsed_non_empty).unwrap(),
+        fmt_non_empty
+    );
+
+    let loose_only = r#"
+design "Loose Only" version=1 {
+  rect "Box" id="box" w=10 h=10
+}
+"#;
+    let parsed_loose = parser
+        .parse(loose_only, ParseMode::Strict)
+        .expect("loose root without explicit page must parse");
+    assert!(
+        !parsed_loose
+            .spans
+            .contains_key(&NodeId::new("page.default"))
+    );
+    let fmt_loose = formatter.format_module(&parsed_loose).unwrap();
+    assert!(!fmt_loose.contains("page \"Page 1\" id=\"page.default\""));
+    let reparsed_loose = parser
+        .parse(&fmt_loose, ParseMode::Strict)
+        .expect("formatted loose-only design must strict-reparse");
+    assert_eq!(reparsed_loose.document, parsed_loose.document);
+    assert_eq!(formatter.format_module(&reparsed_loose).unwrap(), fmt_loose);
+
+    let explicit_plus_loose = r#"
+design "Collision Avoidance" version=1 {
+  page "Page 1" id="page.default" {}
+  rect "Loose" id="loose" w=10 h=10
+}
+"#;
+    let parsed_collision = parser
+        .parse(explicit_plus_loose, ParseMode::Strict)
+        .expect("explicit page.default plus loose root must not collide");
+    assert_eq!(parsed_collision.document.pages.len(), 2);
+    assert_eq!(
+        parsed_collision.document.pages[0].id,
+        NodeId::new("page.default")
+    );
+    assert_eq!(
+        parsed_collision.document.pages[1].id,
+        NodeId::new("page.default-2")
+    );
+    assert!(is_valid_source_id(
+        parsed_collision.document.pages[1].id.as_str()
+    ));
+    let fmt_collision = formatter.format_module(&parsed_collision).unwrap();
+    let reparsed_collision = parser
+        .parse(&fmt_collision, ParseMode::Strict)
+        .expect("formatted collision-free pages must strict-reparse");
+    assert_eq!(reparsed_collision.document, parsed_collision.document);
+    assert_eq!(
+        formatter.format_module(&reparsed_collision).unwrap(),
+        fmt_collision
+    );
+
+    let screen_default_id = "artboard \"Screen\" id=\"page.default\" w=100 h=100\n";
+    let parsed_screen = parser
+        .parse(screen_default_id, ParseMode::Strict)
+        .expect("standalone artboard with id page.default must parse");
+    assert_eq!(parsed_screen.kind, ModuleKind::Screen);
+    assert_eq!(
+        parsed_screen.document.pages[0].id,
+        NodeId::new("page.default-2")
+    );
+    let fmt_screen = formatter.format_module(&parsed_screen).unwrap();
+    assert!(
+        !fmt_screen.contains("page \"Page 1\""),
+        "standalone screen must unwrap synthetic page.default-2:\n{fmt_screen}"
+    );
+    let reparsed_screen = parser
+        .parse(&fmt_screen, ParseMode::Strict)
+        .expect("formatted standalone screen must strict-reparse");
+    assert_eq!(reparsed_screen.kind, ModuleKind::Screen);
+    assert_eq!(reparsed_screen.document, parsed_screen.document);
+    assert_eq!(
+        formatter.format_module(&reparsed_screen).unwrap(),
+        fmt_screen
+    );
+
+    let explicit_default_2 = r#"
+page "Page 1" id="page.default-2" {
+  artboard "Screen" id="page.default" w=100 h=100
+}
+"#;
+    let parsed_explicit_2 = parser
+        .parse(explicit_default_2, ParseMode::Strict)
+        .expect("explicit page.default-2 must parse");
+    assert_eq!(parsed_explicit_2.kind, ModuleKind::Page);
+    let fmt_explicit_2 = formatter.format_module(&parsed_explicit_2).unwrap();
+    assert!(fmt_explicit_2.contains("page \"Page 1\" id=\"page.default-2\" {"));
+    let reparsed_explicit_2 = parser
+        .parse(&fmt_explicit_2, ParseMode::Strict)
+        .expect("formatted explicit page.default-2 must strict-reparse");
+    assert_eq!(reparsed_explicit_2.kind, ModuleKind::Page);
+    assert_eq!(reparsed_explicit_2.document, parsed_explicit_2.document);
+    assert_eq!(
+        formatter.format_module(&reparsed_explicit_2).unwrap(),
+        fmt_explicit_2
+    );
+
+    let reserved_lit = r#"
+design "Reserved Page Default" version=1 {
+  text "page.default" id="note"
+}
+"#;
+    let parsed_reserved = parser
+        .parse(reserved_lit, ParseMode::Strict)
+        .expect("literal page.default must parse without colliding with synthetic page id");
+    assert_eq!(
+        parsed_reserved.document.pages[0].id,
+        NodeId::new("page.default-2")
+    );
+
+    let bare_comp_ref = "instance \"Card\" id=\"inst\" component=page.default\n";
+    let parsed_bare = parser
+        .parse(bare_comp_ref, ParseMode::Strict)
+        .expect("bare component=page.default must parse cleanly");
+    assert_eq!(
+        parsed_bare.document.pages[0].id,
+        NodeId::new("page.default-2")
+    );
+    let fmt_bare = formatter.format_module(&parsed_bare).unwrap();
+    let reparsed_bare = parser
+        .parse(&fmt_bare, ParseMode::Strict)
+        .expect("formatted bare component=page.default must strict-reparse");
+    assert_eq!(
+        reparsed_bare.document.pages[0].id,
+        parsed_bare.document.pages[0].id
+    );
+    assert_eq!(reparsed_bare.document, parsed_bare.document);
+    assert_eq!(formatter.format_module(&reparsed_bare).unwrap(), fmt_bare);
+}
+
+#[test]
+fn formatting_icon_image_instance_without_ref_does_not_invent_positional_ref() {
+    let parser = AkDesignParser::new();
+    let formatter = AkDesignFormatter::new();
+    let src = r#"
+design "No Invented Refs" version=1 {
+  artboard "Screen" id="screen" w=400 h=300 {
+    image id="hero" name="Hero" w=100 h=60
+    icon id="ico" name="Search" size=24
+    instance id="inst" name="Card" w=120 h=80
+    image id="img.empty" w=20 h=20
+    icon id="ico.empty" size=16
+    instance id="inst.empty" w=40 h=40
+    image id="img.blank" name="Blank" asset="" w=10 h=10
+    icon id="ico.blank" name="BlankIco" icon="" size=16
+    instance id="inst.blank" name="BlankInst" component="" w=10 h=10
+    image "hero.png" id="img.ref" name="Hero Banner" w=100 h=60
+    icon "search-glyph" id="ico.ref" name="Search Icon" size=24
+    instance "Card" id="inst.ref" component="card.comp" w=120 h=80
+    instance "" id="inst.empty-name-ref" component="card.comp" w=120 h=80
+  }
+}
+"#;
+
+    let parsed = parser
+        .parse(src, ParseMode::Strict)
+        .expect("icon/image/instance without refs must parse");
+    assert_eq!(
+        parsed.document.nodes[&NodeId::new("hero")].image_asset,
+        None
+    );
+    assert_eq!(parsed.document.nodes[&NodeId::new("ico")].icon_name, None);
+    assert_eq!(
+        parsed.document.nodes[&NodeId::new("inst")].component_id,
+        None
+    );
+
+    let fmt_mod = formatter.format_module(&parsed).unwrap();
+    let fmt_doc = formatter.format(&parsed.document);
+    assert_eq!(fmt_mod, fmt_doc);
+
+    assert!(!fmt_mod.contains("image \"Hero\""));
+    assert!(!fmt_mod.contains("icon \"Search\""));
+    assert!(!fmt_mod.contains("instance \"Card\" id=\"inst\""));
+    assert!(fmt_mod.contains("image id=\"hero\" name=\"Hero\""));
+    assert!(fmt_mod.contains("icon id=\"ico\" name=\"Search\""));
+    assert!(fmt_mod.contains("instance id=\"inst\" name=\"Card\""));
+    assert!(fmt_mod.contains("image \"hero.png\" id=\"img.ref\" name=\"Hero Banner\""));
+    assert!(fmt_mod.contains("icon \"search-glyph\" id=\"ico.ref\" name=\"Search Icon\""));
+    assert!(fmt_mod.contains("instance \"Card\" id=\"inst.ref\" component=\"card.comp\""));
+    assert!(fmt_mod.contains("instance \"\" id=\"inst.empty-name-ref\" component=\"card.comp\""));
+
+    let reparsed = parser
+        .parse(&fmt_mod, ParseMode::Strict)
+        .expect("formatted icon/image/instance without refs must strict-reparse");
+    assert_eq!(
+        reparsed.document.nodes[&NodeId::new("hero")].image_asset,
+        None
+    );
+    assert_eq!(reparsed.document.nodes[&NodeId::new("hero")].name, "Hero");
+    assert_eq!(reparsed.document.nodes[&NodeId::new("ico")].icon_name, None);
+    assert_eq!(reparsed.document.nodes[&NodeId::new("ico")].name, "Search");
+    assert_eq!(
+        reparsed.document.nodes[&NodeId::new("inst")].component_id,
+        None
+    );
+    assert_eq!(reparsed.document.nodes[&NodeId::new("inst")].name, "Card");
+    assert_eq!(reparsed.document, parsed.document);
+    assert_eq!(formatter.format_module(&reparsed).unwrap(), fmt_mod);
+}

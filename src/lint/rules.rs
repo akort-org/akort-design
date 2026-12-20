@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::ir::{
     AkDesignDocument, BlendMode, ColorRgba, LayoutBox, LayoutMode, LintIssue, LintSeverity, NodeId,
     NodeKind, NodeRecord, OccurrenceId, OverlapReport, ProjectSourceIndex, ResolvedView,
-    SharedStyle, SharedStyleKind, TextStyle, VariableValue,
+    SharedStyle, SharedStyleKind, TextRun, TextStyle, VariableValue,
 };
 use crate::limits::{MAX_OVERLAP_CHECKS, MAX_OVERLAP_REPORTS};
 use crate::lint::contrast;
@@ -583,6 +583,62 @@ pub(crate) fn has_binding(node: &NodeRecord, keys: &[&str]) -> bool {
         .any(|k| node.variable_bindings.fields.contains_key(*k))
 }
 
+fn collect_covered_ranges(content_len: usize, runs: &[TextRun]) -> Vec<(usize, usize)> {
+    let mut ranges: Vec<(usize, usize)> = runs
+        .iter()
+        .filter_map(|run| {
+            let start = run.start.min(content_len);
+            let end = run.end.min(content_len);
+            (start < end).then_some((start, end))
+        })
+        .collect();
+    ranges.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        if let Some(last) = merged.last_mut()
+            && start <= last.1
+        {
+            last.1 = last.1.max(end);
+        } else {
+            merged.push((start, end));
+        }
+    }
+    merged
+}
+
+fn has_uncovered_text(content: &str, runs: &[TextRun], ignore_whitespace: bool) -> bool {
+    if content.is_empty() {
+        return false;
+    }
+    let covered = collect_covered_ranges(content.len(), runs);
+    if covered.is_empty() {
+        return !ignore_whitespace || content.chars().any(|ch| !ch.is_whitespace());
+    }
+    for (idx, ch) in content.char_indices() {
+        if ignore_whitespace && ch.is_whitespace() {
+            continue;
+        }
+        let char_end = idx + ch.len_utf8();
+        if !covered.iter().any(|&(s, e)| s < char_end && e > idx) {
+            return true;
+        }
+    }
+    false
+}
+
+fn run_covers_text(content: &str, run: &TextRun, ignore_whitespace: bool) -> bool {
+    let content_len = content.len();
+    let start = run.start.min(content_len);
+    let end = run.end.min(content_len);
+    if start >= end {
+        return false;
+    }
+    content.char_indices().any(|(idx, ch)| {
+        let char_end = idx + ch.len_utf8();
+        start < char_end && end > idx && (!ignore_whitespace || !ch.is_whitespace())
+    })
+}
+
 fn compute_depths(resolved: &ResolvedView) -> BTreeMap<OccurrenceId, usize> {
     let mut depths: BTreeMap<OccurrenceId, usize> = BTreeMap::new();
     for occ_id in resolved.instances.keys() {
@@ -1100,13 +1156,31 @@ pub(crate) fn run_rules(
             && let Some(text) = &node.text
         {
             if config.is_rule_enabled(RULE_MIN_TEXT_SIZE) {
-                let mut smallest = text.default_style.font_size;
-                for run in &text.runs {
-                    if run.style.font_size < smallest {
-                        smallest = run.style.font_size;
+                let smallest = if text.content.is_empty() || text.runs.is_empty() {
+                    Some(text.default_style.font_size)
+                } else {
+                    let ignore_ws = !text.content.trim().is_empty();
+                    let mut min_size: Option<f32> =
+                        has_uncovered_text(&text.content, &text.runs, ignore_ws)
+                            .then_some(text.default_style.font_size);
+                    for run in &text.runs {
+                        if run_covers_text(&text.content, run, ignore_ws) {
+                            let eff_size = if run.style.font_size > 0.0 {
+                                run.style.font_size
+                            } else {
+                                text.default_style.font_size
+                            };
+                            min_size = Some(match min_size {
+                                Some(cur) => cur.min(eff_size),
+                                None => eff_size,
+                            });
+                        }
                     }
-                }
-                if smallest < config.min_text_size {
+                    min_size
+                };
+                if let Some(smallest) = smallest
+                    && smallest < config.min_text_size
+                {
                     issues.push(make_issue(
                         RULE_MIN_TEXT_SIZE,
                         config.effective_severity(LintSeverity::Warning),
@@ -1151,7 +1225,10 @@ pub(crate) fn run_rules(
                 && !text.content.trim().is_empty()
             {
                 let bg = contrast::resolve_effective_background(occ_id, doc, resolved);
-                if let Some(fg) = contrast::resolve_text_foreground(occ_id, node, resolved) {
+                let has_uncovered = has_uncovered_text(&text.content, &text.runs, true);
+                if has_uncovered
+                    && let Some(fg) = contrast::resolve_text_foreground(occ_id, node, resolved)
+                {
                     let ratio = contrast::contrast_ratio(fg, bg);
                     let font_size = text.default_style.font_size;
                     let weight = text.default_style.font.weight;
@@ -1182,14 +1259,7 @@ pub(crate) fn run_rules(
                 }
 
                 for (run_idx, run) in text.runs.iter().enumerate() {
-                    if run.end <= run.start {
-                        continue;
-                    }
-                    if run.end <= text.content.len()
-                        && text.content.is_char_boundary(run.start)
-                        && text.content.is_char_boundary(run.end)
-                        && text.content[run.start..run.end].trim().is_empty()
-                    {
+                    if !run_covers_text(&text.content, run, true) {
                         continue;
                     }
                     if let Some(run_fg) =

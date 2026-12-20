@@ -3,15 +3,16 @@ use std::collections::BTreeMap;
 use akort_design::error::{DesignError, DesignResult, ErrorCode};
 use akort_design::ir::{
     AkDesignDocument, Align, AutoLayout, BlendMode, ColorRgba, ConstraintAxis, Constraints, Effect,
-    EffectKind, ExpandedInstance, FontFaceData, GridPlacement, GridTrack, Justify, LayoutBox,
-    LayoutMode, LineHeight, NodeId, NodeKind, NodeRecord, OccurrenceId, Padding, PageMeta, Paint,
-    PaintKind, ResolvedStyleSnapshot, ResolvedView, ShapedText, SizingMode, SourceId, Stroke,
-    StrokeAlign, StrokeWeights, TextAutoResize, TextData, TextMetrics, TextStyle, Transform2D,
-    VariableCollection, VariableDef, VariableMode, VariableType, VariableValue, ViewportSpec,
+    EffectKind, ExpandedInstance, FontFaceData, FontSpec, GradientStop, GridPlacement, GridTrack,
+    Justify, LayoutBox, LayoutMode, LetterSpacing, LineHeight, NodeId, NodeKind, NodeRecord,
+    OccurrenceId, Padding, PageMeta, Paint, PaintKind, ResolvedStyleSnapshot, ResolvedView,
+    ShapedText, SizingMode, SourceId, Stroke, StrokeAlign, StrokeWeights, TextAutoResize, TextCase,
+    TextData, TextDecoration, TextMetrics, TextRun, TextStyle, Transform2D, VariableCollection,
+    VariableDef, VariableMode, VariableType, VariableValue, ViewportSpec,
 };
 use akort_design::layout::{
-    TaffyLayoutEngine, apply_constraints, compute_world_transforms, resolve_occurrence,
-    resolve_root_occurrence, transform_point_2d,
+    TaffyLayoutEngine, apply_constraints, compute_world_transforms, materialize_node_bindings,
+    resolve_occurrence, resolve_root_occurrence, transform_point_2d,
 };
 use akort_design::scene::expand_scene;
 use akort_design::traits::{LayoutEngine, TextShaper};
@@ -1956,4 +1957,643 @@ fn structural_instance_beats_sibling_binding_alias_and_merges_bindings() {
     assert_approx(map[&occ_label].y, 8.0, "label.y");
     assert_approx(map[&occ_inst].width, 116.0, "btn.w");
     assert_approx(map[&occ_inst].height, 36.0, "btn.h");
+}
+
+#[test]
+fn flex_baseline_aligns_text_children_on_shaped_baseline_not_bottom_edge() {
+    let mut row = make_frame("row", 0.0, 0.0, 0.0, 0.0, vec!["large", "small"]);
+    row.layout_sizing_h = SizingMode::Hug;
+    row.layout_sizing_v = SizingMode::Hug;
+    row.auto_layout = Some(AutoLayout {
+        mode: LayoutMode::Horizontal,
+        align_items: Align::Baseline,
+        ..Default::default()
+    });
+
+    let large = NodeRecord {
+        id: NodeId::new("large"),
+        name: "large".to_owned(),
+        kind: NodeKind::Text,
+        layout_sizing_h: SizingMode::Hug,
+        layout_sizing_v: SizingMode::Hug,
+        text: Some(TextData {
+            content: "Big".to_owned(),
+            default_style: TextStyle {
+                font_size: 30.0,
+                line_height: LineHeight::Auto,
+                ..Default::default()
+            },
+            auto_resize: TextAutoResize::WidthAndHeight,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    let small = NodeRecord {
+        id: NodeId::new("small"),
+        name: "small".to_owned(),
+        kind: NodeKind::Text,
+        layout_sizing_h: SizingMode::Hug,
+        layout_sizing_v: SizingMode::Hug,
+        text: Some(TextData {
+            content: "tiny".to_owned(),
+            default_style: TextStyle {
+                font_size: 10.0,
+                line_height: LineHeight::Auto,
+                ..Default::default()
+            },
+            auto_resize: TextAutoResize::WidthAndHeight,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    let doc = make_doc(vec!["row"], vec![row, large, small]);
+    let map = TaffyLayoutEngine
+        .compute_layout(
+            &doc,
+            &NodeId::new("page-1"),
+            &ResolvedView::default(),
+            &MockTextShaper,
+        )
+        .expect("baseline layout succeeds");
+
+    let large_box = map[&OccurrenceId::new("large")];
+    let small_box = map[&OccurrenceId::new("small")];
+    assert_approx(large_box.height, 36.0, "large.h");
+    assert_approx(small_box.height, 12.0, "small.h");
+    assert_approx(large_box.y, 0.0, "large.y");
+    assert_approx(small_box.y, 16.0, "small.y aligns baselines at 24.0");
+}
+
+#[test]
+fn negative_auto_layout_gap_and_counter_axis_spacing_and_wrapped_space_between() {
+    let mut neg_row = make_frame("neg-row", 0.0, 0.0, 0.0, 0.0, vec!["c0", "c1", "c2"]);
+    neg_row.layout_sizing_h = SizingMode::Hug;
+    neg_row.layout_sizing_v = SizingMode::Hug;
+    neg_row.auto_layout = Some(AutoLayout {
+        mode: LayoutMode::Horizontal,
+        gap: -10.0,
+        ..Default::default()
+    });
+    let c0 = make_rect("c0", 0.0, 0.0, 40.0, 20.0);
+    let c1 = make_rect("c1", 0.0, 0.0, 40.0, 20.0);
+    let c2 = make_rect("c2", 0.0, 0.0, 40.0, 20.0);
+
+    let mut neg_wrap = make_frame(
+        "neg-wrap",
+        0.0,
+        100.0,
+        90.0,
+        0.0,
+        vec!["w0", "w1", "w2", "w3"],
+    );
+    neg_wrap.layout_sizing_h = SizingMode::Fixed;
+    neg_wrap.layout_sizing_v = SizingMode::Hug;
+    neg_wrap.auto_layout = Some(AutoLayout {
+        mode: LayoutMode::Horizontal,
+        wrap: true,
+        gap: 0.0,
+        counter_axis_spacing: Some(-6.0),
+        ..Default::default()
+    });
+    let w0 = make_rect("w0", 0.0, 0.0, 40.0, 20.0);
+    let w1 = make_rect("w1", 0.0, 0.0, 40.0, 20.0);
+    let w2 = make_rect("w2", 0.0, 0.0, 40.0, 20.0);
+    let w3 = make_rect("w3", 0.0, 0.0, 40.0, 20.0);
+
+    let mut sb_explicit = make_frame(
+        "sb-explicit",
+        0.0,
+        200.0,
+        90.0,
+        120.0,
+        vec!["se0", "se1", "se2", "se3"],
+    );
+    sb_explicit.auto_layout = Some(AutoLayout {
+        mode: LayoutMode::Horizontal,
+        wrap: true,
+        gap: 0.0,
+        counter_axis_spacing: Some(0.0),
+        align_content: Some(Align::SpaceBetween),
+        ..Default::default()
+    });
+    let se0 = make_rect("se0", 0.0, 0.0, 40.0, 20.0);
+    let se1 = make_rect("se1", 0.0, 0.0, 40.0, 20.0);
+    let se2 = make_rect("se2", 0.0, 0.0, 40.0, 20.0);
+    let se3 = make_rect("se3", 0.0, 0.0, 40.0, 20.0);
+
+    let mut sb_fallback = make_frame(
+        "sb-fallback",
+        200.0,
+        200.0,
+        90.0,
+        120.0,
+        vec!["sf0", "sf1", "sf2", "sf3"],
+    );
+    sb_fallback.auto_layout = Some(AutoLayout {
+        mode: LayoutMode::Horizontal,
+        wrap: true,
+        gap: 0.0,
+        counter_axis_spacing: Some(0.0),
+        align_items: Align::SpaceBetween,
+        align_content: None,
+        ..Default::default()
+    });
+    let sf0 = make_rect("sf0", 0.0, 0.0, 40.0, 20.0);
+    let sf1 = make_rect("sf1", 0.0, 0.0, 40.0, 20.0);
+    let sf2 = make_rect("sf2", 0.0, 0.0, 40.0, 20.0);
+    let sf3 = make_rect("sf3", 0.0, 0.0, 40.0, 20.0);
+
+    let mut bound_row = make_frame("bound-row", 0.0, 400.0, 0.0, 0.0, vec!["b0", "b1"]);
+    bound_row.layout_sizing_h = SizingMode::Hug;
+    bound_row.layout_sizing_v = SizingMode::Hug;
+    bound_row.auto_layout = Some(AutoLayout {
+        mode: LayoutMode::Horizontal,
+        gap: 0.0,
+        ..Default::default()
+    });
+    let b0 = make_rect("b0", 0.0, 0.0, 40.0, 20.0);
+    let b1 = make_rect("b1", 0.0, 0.0, 40.0, 20.0);
+
+    let mut bound_wrap = make_frame(
+        "bound-wrap",
+        0.0,
+        500.0,
+        90.0,
+        0.0,
+        vec!["bw0", "bw1", "bw2", "bw3"],
+    );
+    bound_wrap.layout_sizing_h = SizingMode::Fixed;
+    bound_wrap.layout_sizing_v = SizingMode::Hug;
+    bound_wrap.auto_layout = Some(AutoLayout {
+        mode: LayoutMode::Horizontal,
+        wrap: true,
+        gap: 0.0,
+        counter_axis_spacing: Some(0.0),
+        ..Default::default()
+    });
+    let bw0 = make_rect("bw0", 0.0, 0.0, 40.0, 20.0);
+    let bw1 = make_rect("bw1", 0.0, 0.0, 40.0, 20.0);
+    let bw2 = make_rect("bw2", 0.0, 0.0, 40.0, 20.0);
+    let bw3 = make_rect("bw3", 0.0, 0.0, 40.0, 20.0);
+
+    let doc = make_doc(
+        vec![
+            "neg-row",
+            "neg-wrap",
+            "sb-explicit",
+            "sb-fallback",
+            "bound-row",
+            "bound-wrap",
+        ],
+        vec![
+            neg_row,
+            c0,
+            c1,
+            c2,
+            neg_wrap,
+            w0,
+            w1,
+            w2,
+            w3,
+            sb_explicit,
+            se0,
+            se1,
+            se2,
+            se3,
+            sb_fallback,
+            sf0,
+            sf1,
+            sf2,
+            sf3,
+            bound_row,
+            b0,
+            b1,
+            bound_wrap,
+            bw0,
+            bw1,
+            bw2,
+            bw3,
+        ],
+    );
+
+    let mut resolved = ResolvedView::default();
+    resolved.bindings.node_values.insert(
+        OccurrenceId::new("bound-row"),
+        BTreeMap::from([("gap".to_owned(), VariableValue::Float(-8.0))]),
+    );
+    resolved.bindings.node_values.insert(
+        OccurrenceId::new("bound-wrap"),
+        BTreeMap::from([(
+            "counter_axis_spacing".to_owned(),
+            VariableValue::Float(-6.0),
+        )]),
+    );
+
+    let map = TaffyLayoutEngine
+        .compute_layout(&doc, &NodeId::new("page-1"), &resolved, &MockTextShaper)
+        .expect("negative gap and wrapped SpaceBetween layout succeeds");
+
+    assert_approx(map[&OccurrenceId::new("c0")].x, 0.0, "c0.x");
+    assert_approx(map[&OccurrenceId::new("c1")].x, 30.0, "c1.x");
+    assert_approx(map[&OccurrenceId::new("c2")].x, 60.0, "c2.x");
+    assert_approx(map[&OccurrenceId::new("neg-row")].width, 100.0, "neg-row.w");
+
+    assert_approx(map[&OccurrenceId::new("w0")].y, 100.0, "w0.y");
+    assert_approx(map[&OccurrenceId::new("w2")].y, 114.0, "w2.y");
+    assert_approx(map[&OccurrenceId::new("w3")].y, 114.0, "w3.y");
+    assert_approx(
+        map[&OccurrenceId::new("neg-wrap")].height,
+        34.0,
+        "neg-wrap.h",
+    );
+
+    assert_approx(map[&OccurrenceId::new("se0")].y, 200.0, "se0.y");
+    assert_approx(map[&OccurrenceId::new("se2")].y, 300.0, "se2.y");
+    assert_approx(map[&OccurrenceId::new("se3")].y, 300.0, "se3.y");
+
+    assert_approx(map[&OccurrenceId::new("sf0")].y, 200.0, "sf0.y");
+    assert_approx(map[&OccurrenceId::new("sf2")].y, 300.0, "sf2.y");
+    assert_approx(map[&OccurrenceId::new("sf3")].y, 300.0, "sf3.y");
+
+    assert_approx(map[&OccurrenceId::new("b0")].x, 0.0, "b0.x");
+    assert_approx(map[&OccurrenceId::new("b1")].x, 32.0, "b1.x");
+    assert_approx(
+        map[&OccurrenceId::new("bound-row")].width,
+        72.0,
+        "bound-row.w honors negative gap binding",
+    );
+
+    assert_approx(map[&OccurrenceId::new("bw0")].y, 500.0, "bw0.y");
+    assert_approx(map[&OccurrenceId::new("bw2")].y, 514.0, "bw2.y");
+    assert_approx(map[&OccurrenceId::new("bw3")].y, 514.0, "bw3.y");
+    assert_approx(
+        map[&OccurrenceId::new("bound-wrap")].height,
+        34.0,
+        "bound-wrap.h honors negative counter_axis_spacing binding",
+    );
+}
+
+#[test]
+fn materialize_node_bindings_applies_styles_and_visual_bindings() {
+    let red = ColorRgba::new(1.0, 0.0, 0.0, 1.0);
+    let green = ColorRgba::new(0.0, 1.0, 0.0, 1.0);
+    let blue = ColorRgba::new(0.0, 0.0, 1.0, 1.0);
+    let yellow = ColorRgba::new(1.0, 1.0, 0.0, 1.0);
+    let cyan = ColorRgba::new(0.0, 1.0, 1.0, 1.0);
+
+    let mut box_node = make_rect("styled-box", 0.0, 0.0, 100.0, 50.0);
+    box_node.strokes = vec![
+        visible_stroke(3.0, StrokeAlign::Outside),
+        Stroke {
+            paint: Paint {
+                visible: true,
+                opacity: 1.0,
+                blend_mode: BlendMode::Normal,
+                kind: PaintKind::GradientLinear {
+                    stops: vec![
+                        GradientStop {
+                            position: 0.0,
+                            color: red,
+                            token_ref: None,
+                        },
+                        GradientStop {
+                            position: 1.0,
+                            color: blue,
+                            token_ref: None,
+                        },
+                    ],
+                    transform: Transform2D::identity(),
+                },
+            },
+            weight: 2.0,
+            align: StrokeAlign::Center,
+            ..Default::default()
+        },
+    ];
+
+    let shadow_effect = Effect {
+        visible: true,
+        blend_mode: BlendMode::Normal,
+        kind: EffectKind::DropShadow {
+            color: ColorRgba::new(0.0, 0.0, 0.0, 0.25),
+            offset_x: 0.0,
+            offset_y: 4.0,
+            radius: 8.0,
+            spread: 0.0,
+            show_shadow_behind_node: false,
+        },
+    };
+
+    let style_fill_paints = vec![
+        Paint {
+            visible: true,
+            opacity: 1.0,
+            blend_mode: BlendMode::Normal,
+            kind: PaintKind::Solid {
+                color: red,
+                token_ref: None,
+            },
+        },
+        Paint {
+            visible: true,
+            opacity: 1.0,
+            blend_mode: BlendMode::Normal,
+            kind: PaintKind::GradientLinear {
+                stops: vec![
+                    GradientStop {
+                        position: 0.0,
+                        color: red,
+                        token_ref: None,
+                    },
+                    GradientStop {
+                        position: 1.0,
+                        color: blue,
+                        token_ref: None,
+                    },
+                ],
+                transform: Transform2D::identity(),
+            },
+        },
+    ];
+
+    let style_stroke_paints = vec![
+        Paint {
+            visible: true,
+            opacity: 1.0,
+            blend_mode: BlendMode::Normal,
+            kind: PaintKind::Solid {
+                color: green,
+                token_ref: None,
+            },
+        },
+        Paint {
+            visible: true,
+            opacity: 1.0,
+            blend_mode: BlendMode::Normal,
+            kind: PaintKind::Solid {
+                color: red,
+                token_ref: None,
+            },
+        },
+    ];
+
+    let mut resolved = ResolvedView::default();
+    let occ_box = OccurrenceId::new("styled-box");
+    resolved.bindings.resolved_styles.insert(
+        occ_box.clone(),
+        BTreeMap::from([
+            (
+                "fill".to_owned(),
+                ResolvedStyleSnapshot {
+                    style_name: "Surface".to_owned(),
+                    style_kind: "paint".to_owned(),
+                    paints: style_fill_paints,
+                    ..Default::default()
+                },
+            ),
+            (
+                "stroke".to_owned(),
+                ResolvedStyleSnapshot {
+                    style_name: "Border".to_owned(),
+                    style_kind: "paint".to_owned(),
+                    paints: style_stroke_paints,
+                    ..Default::default()
+                },
+            ),
+            (
+                "effect".to_owned(),
+                ResolvedStyleSnapshot {
+                    style_name: "Elevation".to_owned(),
+                    style_kind: "effect".to_owned(),
+                    effects: vec![shadow_effect.clone()],
+                    ..Default::default()
+                },
+            ),
+        ]),
+    );
+    resolved.bindings.node_values.insert(
+        occ_box.clone(),
+        BTreeMap::from([
+            ("fills[0].color".to_owned(), VariableValue::Color(blue)),
+            (
+                "fills[1].stops[1].color".to_owned(),
+                VariableValue::Color(yellow),
+            ),
+            ("strokes[0].color".to_owned(), VariableValue::Color(cyan)),
+            ("opacity".to_owned(), VariableValue::Float(0.5)),
+            ("stroke_weight".to_owned(), VariableValue::Float(4.0)),
+            ("visible".to_owned(), VariableValue::Boolean(false)),
+        ]),
+    );
+
+    let materialized =
+        materialize_node_bindings(&box_node, &occ_box, Some(&box_node.id), &resolved);
+    assert_eq!(materialized.fills.len(), 2);
+    assert!(matches!(
+        materialized.fills[0].kind,
+        PaintKind::Solid { color, .. } if color == blue
+    ));
+    assert!(matches!(
+        &materialized.fills[1].kind,
+        PaintKind::GradientLinear { stops, .. } if stops[1].color == yellow
+    ));
+    assert_eq!(materialized.strokes.len(), 2);
+    assert!(matches!(
+        materialized.strokes[0].paint.kind,
+        PaintKind::Solid { color, .. } if color == cyan
+    ));
+    assert!(matches!(
+        materialized.strokes[1].paint.kind,
+        PaintKind::Solid { color, .. } if color == red
+    ));
+    assert_eq!(materialized.strokes[0].align, StrokeAlign::Outside);
+    assert_eq!(materialized.strokes[1].align, StrokeAlign::Center);
+    assert_approx(materialized.strokes[0].weight, 4.0, "stroke[0].weight");
+    assert_approx(materialized.strokes[1].weight, 4.0, "stroke[1].weight");
+    assert_eq!(materialized.effects, vec![shadow_effect]);
+    assert_approx(materialized.opacity, 0.5, "opacity");
+    assert!(!materialized.visible);
+
+    let mut single_stroke_node = make_rect("single-stroke", 0.0, 0.0, 100.0, 50.0);
+    single_stroke_node.strokes = vec![visible_stroke(3.0, StrokeAlign::Outside)];
+    let occ_single_stroke = OccurrenceId::new("single-stroke");
+    let mut multi_stroke_resolved = ResolvedView::default();
+    multi_stroke_resolved.bindings.resolved_styles.insert(
+        occ_single_stroke.clone(),
+        BTreeMap::from([(
+            "stroke".to_owned(),
+            ResolvedStyleSnapshot {
+                style_name: "MultiBorder".to_owned(),
+                style_kind: "paint".to_owned(),
+                paints: vec![
+                    Paint {
+                        visible: true,
+                        opacity: 1.0,
+                        blend_mode: BlendMode::Normal,
+                        kind: PaintKind::Solid {
+                            color: green,
+                            token_ref: None,
+                        },
+                    },
+                    Paint {
+                        visible: true,
+                        opacity: 1.0,
+                        blend_mode: BlendMode::Normal,
+                        kind: PaintKind::Solid {
+                            color: yellow,
+                            token_ref: None,
+                        },
+                    },
+                ],
+                ..Default::default()
+            },
+        )]),
+    );
+    let mat_multi_stroke = materialize_node_bindings(
+        &single_stroke_node,
+        &occ_single_stroke,
+        Some(&single_stroke_node.id),
+        &multi_stroke_resolved,
+    );
+    assert_eq!(mat_multi_stroke.strokes.len(), 2);
+    assert!(matches!(
+        mat_multi_stroke.strokes[0].paint.kind,
+        PaintKind::Solid { color, .. } if color == green
+    ));
+    assert!(matches!(
+        mat_multi_stroke.strokes[1].paint.kind,
+        PaintKind::Solid { color, .. } if color == yellow
+    ));
+    assert_approx(
+        mat_multi_stroke.strokes[0].weight,
+        3.0,
+        "multi-stroke[0].weight",
+    );
+    assert_eq!(mat_multi_stroke.strokes[0].align, StrokeAlign::Outside);
+    assert_approx(
+        mat_multi_stroke.strokes[1].weight,
+        3.0,
+        "multi-stroke[1].weight",
+    );
+    assert_eq!(mat_multi_stroke.strokes[1].align, StrokeAlign::Outside);
+
+    let mut text_node = NodeRecord {
+        id: NodeId::new("styled-text"),
+        name: "styled-text".to_owned(),
+        kind: NodeKind::Text,
+        text: Some(TextData {
+            content: "Initial".to_owned(),
+            default_style: TextStyle {
+                color: Some(red),
+                ..Default::default()
+            },
+            runs: vec![TextRun {
+                start: 0,
+                end: 4,
+                style: TextStyle::default(),
+            }],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let occ_text = OccurrenceId::new("styled-text");
+    let mut text_resolved = ResolvedView::default();
+    text_resolved.bindings.resolved_styles.insert(
+        occ_text.clone(),
+        BTreeMap::from([
+            (
+                "fill".to_owned(),
+                ResolvedStyleSnapshot {
+                    style_name: "Ink".to_owned(),
+                    style_kind: "paint".to_owned(),
+                    paints: vec![Paint {
+                        visible: true,
+                        opacity: 1.0,
+                        blend_mode: BlendMode::Normal,
+                        kind: PaintKind::Solid {
+                            color: green,
+                            token_ref: None,
+                        },
+                    }],
+                    ..Default::default()
+                },
+            ),
+            (
+                "text".to_owned(),
+                ResolvedStyleSnapshot {
+                    style_name: "Heading".to_owned(),
+                    style_kind: "text".to_owned(),
+                    text_style: Some(TextStyle {
+                        font: FontSpec {
+                            family: "IBM Plex Sans".to_owned(),
+                            style: "Bold".to_owned(),
+                            weight: 700,
+                            italic: false,
+                        },
+                        font_size: 22.0,
+                        line_height: LineHeight::Pixels(28.0),
+                        letter_spacing: LetterSpacing::Pixels(0.5),
+                        color: None,
+                        color_token: None,
+                        text_case: TextCase::Upper,
+                        decoration: TextDecoration::Underline,
+                        opentype_features: BTreeMap::from([("tnum".to_owned(), 1)]),
+                    }),
+                    ..Default::default()
+                },
+            ),
+        ]),
+    );
+    text_resolved.bindings.node_values.insert(
+        occ_text.clone(),
+        BTreeMap::from([
+            (
+                "text.runs[0].color".to_owned(),
+                VariableValue::Color(yellow),
+            ),
+            (
+                "text.content".to_owned(),
+                VariableValue::String("Updated".to_owned()),
+            ),
+        ]),
+    );
+
+    let mat_text =
+        materialize_node_bindings(&text_node, &occ_text, Some(&text_node.id), &text_resolved);
+    let td = mat_text.text.as_ref().expect("text data present");
+    assert_eq!(td.content, "Updated");
+    assert_eq!(td.default_style.font.family, "IBM Plex Sans");
+    assert_eq!(td.default_style.font.weight, 700);
+    assert_approx(td.default_style.font_size, 22.0, "text.font_size");
+    assert_eq!(td.default_style.line_height, LineHeight::Pixels(28.0));
+    assert_eq!(td.default_style.letter_spacing, LetterSpacing::Pixels(0.5));
+    assert_eq!(td.default_style.color, Some(green));
+    assert_eq!(td.default_style.text_case, TextCase::Upper);
+    assert_eq!(td.default_style.decoration, TextDecoration::Underline);
+    assert_eq!(td.default_style.opentype_features.get("tnum"), Some(&1));
+    assert_eq!(td.runs[0].style.color, Some(yellow));
+
+    text_node.fills.clear();
+    let occ_empty = OccurrenceId::new("empty-fill");
+    let mut empty_resolved = ResolvedView::default();
+    empty_resolved.bindings.node_values.insert(
+        occ_empty.clone(),
+        BTreeMap::from([
+            ("fill".to_owned(), VariableValue::Color(cyan)),
+            ("text.color".to_owned(), VariableValue::Color(blue)),
+        ]),
+    );
+    let mat_empty =
+        materialize_node_bindings(&text_node, &occ_empty, Some(&text_node.id), &empty_resolved);
+    assert_eq!(mat_empty.fills.len(), 1);
+    assert!(matches!(
+        mat_empty.fills[0].kind,
+        PaintKind::Solid { color, .. } if color == cyan
+    ));
+    assert_eq!(
+        mat_empty.text.as_ref().unwrap().default_style.color,
+        Some(blue)
+    );
 }

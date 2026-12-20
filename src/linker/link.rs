@@ -14,6 +14,8 @@ use crate::ir::{
 use crate::limits::{MAX_ARTBOARDS, MAX_NODES};
 use crate::linker::graph::{ProjectGraph, is_synthetic_default_page};
 use crate::linker::manifest::MANIFEST_FILE;
+use crate::scene::tree::{SLOT_ANCHOR_OVERRIDE_PREFIX, slot_anchor_override};
+use crate::scene::{is_valid_order_key, order_key_between, order_key_first};
 
 const BUILD_CACHE_DOMAIN: &[u8] = b"akort-design:build-cache:v1\0";
 const EMPTY_SLOT_OVERRIDE_PREFIX: &str = "__akort_empty_slot__:";
@@ -419,6 +421,15 @@ pub fn link_project(graph: ProjectGraph) -> DesignResult<LinkedProject> {
         }
     }
 
+    for (rel_path, page) in &mut collected_pages {
+        reorder_page_root_children(
+            rel_path,
+            page,
+            &graph.manifest.manifest.page_root_order,
+            &nodes,
+        );
+    }
+
     for (rel_path, page) in &collected_pages {
         let Some(module) = graph.modules.get(rel_path) else {
             continue;
@@ -744,6 +755,115 @@ impl LinkerState<'_> {
             }
         }
 
+        if let Some(decls) = module.parsed.slots.get(node_id)
+            && decls.iter().any(|d| d.default_children.is_empty())
+        {
+            let parent_children = self
+                .nodes
+                .get(node_id)
+                .map(|n| n.children.clone())
+                .unwrap_or_default();
+            let valid_order_key =
+                |nodes: &BTreeMap<NodeId, NodeRecord>, id: &NodeId| -> Option<String> {
+                    nodes
+                        .get(id)
+                        .map(|n| n.order_key.as_str())
+                        .filter(|k| is_valid_order_key(k))
+                        .map(ToOwned::to_owned)
+                };
+            let mut last_anchor_key: Option<String> = None;
+
+            for (decl_idx, decl) in decls.iter().enumerate() {
+                if !decl.default_children.is_empty() {
+                    last_anchor_key = None;
+                    continue;
+                }
+                if decl.name.is_empty() {
+                    continue;
+                }
+
+                let target_path = format!("{SLOT_ANCHOR_OVERRIDE_PREFIX}{}", decl.name);
+                if let Some(parent_node) = self.nodes.get(node_id)
+                    && let Some(existing_ov) = parent_node
+                        .instance_overrides
+                        .iter()
+                        .find(|ov| ov.target_path == target_path)
+                {
+                    if let OverrideValue::Property(serde_json::Value::String(existing_key)) =
+                        &existing_ov.value
+                        && is_valid_order_key(existing_key)
+                    {
+                        last_anchor_key = Some(existing_key.clone());
+                    }
+                    continue;
+                }
+
+                let prev_default_child = decls[..decl_idx]
+                    .iter()
+                    .rev()
+                    .find_map(|d| d.default_children.last());
+                let next_default_child = decls[decl_idx + 1..]
+                    .iter()
+                    .find_map(|d| d.default_children.first());
+
+                let lower_key: Option<String> = if let Some(prev_anchor) = &last_anchor_key {
+                    Some(prev_anchor.clone())
+                } else if let Some(prev_key) =
+                    prev_default_child.and_then(|id| valid_order_key(&self.nodes, id))
+                {
+                    Some(prev_key)
+                } else if let Some(next_id) = next_default_child {
+                    parent_children
+                        .iter()
+                        .position(|cid| cid == next_id)
+                        .filter(|&pos| pos > 0)
+                        .and_then(|pos| valid_order_key(&self.nodes, &parent_children[pos - 1]))
+                } else if prev_default_child.is_none() {
+                    parent_children
+                        .iter()
+                        .rev()
+                        .find_map(|cid| valid_order_key(&self.nodes, cid))
+                } else {
+                    None
+                };
+
+                let mut upper_key: Option<String> = if let Some(next_key) =
+                    next_default_child.and_then(|id| valid_order_key(&self.nodes, id))
+                {
+                    Some(next_key)
+                } else if let Some(prev_id) = prev_default_child {
+                    parent_children
+                        .iter()
+                        .position(|cid| cid == prev_id)
+                        .and_then(|pos| parent_children.get(pos + 1))
+                        .and_then(|next_sib| valid_order_key(&self.nodes, next_sib))
+                } else {
+                    None
+                };
+
+                if let (Some(l), Some(u)) = (lower_key.as_deref(), upper_key.as_deref())
+                    && l >= u
+                {
+                    upper_key = None;
+                }
+
+                let anchor_key = order_key_between(lower_key.as_deref(), upper_key.as_deref())
+                    .unwrap_or_else(|_| order_key_first());
+                last_anchor_key = Some(anchor_key.clone());
+
+                if let Some(parent_node) = self.nodes.get_mut(node_id)
+                    && !parent_node
+                        .instance_overrides
+                        .iter()
+                        .any(|ov| ov.target_path == target_path)
+                {
+                    parent_node
+                        .instance_overrides
+                        .push(slot_anchor_override(&decl.name, &anchor_key));
+                }
+            }
+        }
+
         Ok(())
     }
 
@@ -851,6 +971,73 @@ impl LinkerState<'_> {
         }
 
         Ok(())
+    }
+}
+
+fn is_parser_synthesized_order_key(key: &str) -> bool {
+    key.len() == 6 && key.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn reorder_page_root_children(
+    rel_path: &str,
+    page: &mut PageMeta,
+    page_root_order: &BTreeMap<String, Vec<String>>,
+    nodes: &BTreeMap<NodeId, NodeRecord>,
+) {
+    if page.root_children.len() <= 1 {
+        return;
+    }
+
+    let expected_order = page_root_order
+        .get(rel_path)
+        .or_else(|| page_root_order.get(page.id.as_str()))
+        .or_else(|| page_root_order.get(&page.name));
+
+    if let Some(expected_order) = expected_order {
+        let mut rank: BTreeMap<&str, usize> = BTreeMap::new();
+        for (idx, entry) in expected_order.iter().enumerate() {
+            rank.entry(entry.as_str()).or_insert(idx);
+        }
+        let mut indexed: Vec<(usize, usize, NodeId)> = page
+            .root_children
+            .drain(..)
+            .enumerate()
+            .map(|(orig_idx, id)| {
+                let r = rank
+                    .get(id.as_str())
+                    .copied()
+                    .or_else(|| {
+                        nodes
+                            .get(&id)
+                            .and_then(|n| n.source_id.as_ref())
+                            .and_then(|sid| rank.get(sid.as_str()).copied())
+                    })
+                    .unwrap_or(usize::MAX);
+                (r, orig_idx, id)
+            })
+            .collect();
+        indexed.sort_by_key(|item| (item.0, item.1));
+        page.root_children = indexed.into_iter().map(|(_, _, id)| id).collect();
+        return;
+    }
+
+    let all_have_persisted_order_keys = page.root_children.iter().all(|root_id| {
+        nodes.get(root_id).is_some_and(|n| {
+            !n.order_key.is_empty() && !is_parser_synthesized_order_key(&n.order_key)
+        })
+    });
+    if all_have_persisted_order_keys {
+        let mut indexed: Vec<(&str, usize, NodeId)> = page
+            .root_children
+            .drain(..)
+            .enumerate()
+            .map(|(orig_idx, id)| {
+                let key = nodes.get(&id).map_or("", |n| n.order_key.as_str());
+                (key, orig_idx, id)
+            })
+            .collect();
+        indexed.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
+        page.root_children = indexed.into_iter().map(|(_, _, id)| id).collect();
     }
 }
 

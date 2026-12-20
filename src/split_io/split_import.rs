@@ -5,11 +5,11 @@ use crate::fs::FileDigest;
 use crate::ir::{
     AkDesignDocument, AssetSnapshot, AssetStore, EditPlan, ModuleKind, NodeId, NodeKind,
     NodeRecord, OverrideValue, PageMeta, Paint, PaintKind, ParsedModule, PlannedFileWrite,
-    PreservedFigData, ProjectManifest, UseDecl,
+    PreservedFigData, ProjectManifest, SourceId, Transform2D, UseDecl,
 };
 use crate::split_io::{
-    check_source_size, disambiguate_filename, module_alias_from_path, node_uses_tokens_or_styles,
-    precondition_for, serialize_fig_envelope_sidecar,
+    check_source_size, disambiguate_filename, disambiguate_source_id, module_alias_from_path,
+    node_uses_tokens_or_styles, precondition_for, serialize_fig_envelope_sidecar,
 };
 use crate::traits::DesignFormatter;
 
@@ -114,10 +114,8 @@ pub fn split_import_with_digests(
         let Some(node) = doc.nodes.get(node_id) else {
             continue;
         };
-        if has_extracted_ancestor(doc, node_id) {
-            continue;
-        }
-        if should_extract_component(doc, node_id) {
+        if !has_extracted_component_ancestor(doc, node_id) && should_extract_component(doc, node_id)
+        {
             if !is_top_level_on_page(doc, node_id)
                 && let Some(parent_id) = &node.parent
                 && doc.nodes.contains_key(parent_id)
@@ -125,7 +123,10 @@ pub fn split_import_with_digests(
                 promoted_section_components.insert(node_id.clone(), parent_id.clone());
             }
             component_roots.push(node_id.clone());
-        } else if node.is_artboard && is_top_level_on_page(doc, node_id) {
+        } else if !has_extracted_ancestor(doc, node_id)
+            && node.is_artboard
+            && is_top_level_on_page(doc, node_id)
+        {
             artboard_roots.push(node_id.clone());
         }
     }
@@ -335,28 +336,13 @@ pub fn split_import_with_digests(
         }
     }
 
-    if !promoted_section_components.is_empty() {
-        let mut listed_roots: BTreeSet<NodeId> = modules
-            .values()
-            .flat_map(|m| m.document.pages.iter())
-            .flat_map(|p| p.root_children.iter().cloned())
-            .collect();
-        for (comp_id, former_parent_id) in &promoted_section_components {
-            if let Some(parent_mod_path) = node_to_module.get(former_parent_id).cloned()
-                && let Some(parent_mod) = modules.get_mut(&parent_mod_path)
-            {
-                if let Some(former_parent) = parent_mod.document.nodes.get_mut(former_parent_id) {
-                    former_parent.children.retain(|c| c != comp_id);
-                }
-                if parent_mod.kind == ModuleKind::Page
-                    && listed_roots.insert(comp_id.clone())
-                    && let Some(page) = parent_mod.document.pages.first_mut()
-                {
-                    page.root_children.push(comp_id.clone());
-                }
-            }
-        }
-    }
+    apply_promoted_components(
+        doc,
+        &promoted_section_components,
+        &mut modules,
+        &mut node_to_module,
+        &mut source_to_module,
+    );
 
     for (key, entry) in &doc.code_connect {
         let target_path = node_to_module
@@ -379,6 +365,22 @@ pub fn split_import_with_digests(
 
     wire_module_uses(&mut modules, &node_to_module, &source_to_module, has_tokens);
 
+    let mut page_root_order: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (rel_path, module) in &modules {
+        if module.kind == ModuleKind::Page
+            && let Some(page) = module.document.pages.first()
+            && !page.root_children.is_empty()
+        {
+            page_root_order.insert(
+                rel_path.clone(),
+                page.root_children
+                    .iter()
+                    .map(|id| id.as_str().to_owned())
+                    .collect(),
+            );
+        }
+    }
+
     let mut writes = Vec::new();
     let manifest = ProjectManifest {
         name: if doc.name.trim().is_empty() {
@@ -388,6 +390,7 @@ pub fn split_import_with_digests(
         },
         color_profile: Some(doc.color_profile),
         pages: page_paths.clone(),
+        page_root_order,
         ..Default::default()
     };
     let manifest_toml = toml::to_string_pretty(&manifest)
@@ -501,6 +504,28 @@ pub(crate) fn is_instanced_outside_page_container(
         }
     }
 
+    let mut comp_ancestors: BTreeSet<&NodeId> = BTreeSet::new();
+    let mut owner_top_level_artboard: Option<&NodeId> = None;
+    {
+        let mut cur = comp_root.parent.as_ref();
+        while let Some(anc_id) = cur {
+            if anc_id == comp_root_id || !comp_ancestors.insert(anc_id) {
+                break;
+            }
+            if let Some(anc) = doc.nodes.get(anc_id) {
+                if owner_top_level_artboard.is_none()
+                    && anc.is_artboard
+                    && is_top_level_on_page(doc, anc_id)
+                {
+                    owner_top_level_artboard = Some(anc_id);
+                }
+                cur = anc.parent.as_ref();
+            } else {
+                break;
+            }
+        }
+    }
+
     for (inst_id, inst) in &doc.nodes {
         if inst.kind != NodeKind::Instance {
             continue;
@@ -537,12 +562,23 @@ pub(crate) fn is_instanced_outside_page_container(
             continue;
         }
 
-        let external_container = ancestors.into_iter().any(|anc_id| {
-            doc.nodes.get(anc_id).is_some_and(|anc| {
-                (anc.is_artboard && is_top_level_on_page(doc, anc_id))
-                    || matches!(anc.kind, NodeKind::Component | NodeKind::ComponentSet)
+        let external_container = if let Some(owner_artboard) = owner_top_level_artboard {
+            !ancestors.contains(&owner_artboard)
+                || ancestors.iter().any(|&anc_id| {
+                    anc_id != owner_artboard
+                        && doc.nodes.get(anc_id).is_some_and(|anc| {
+                            matches!(anc.kind, NodeKind::Component | NodeKind::ComponentSet)
+                                && !comp_ancestors.contains(&anc_id)
+                        })
+                })
+        } else {
+            ancestors.iter().any(|&anc_id| {
+                doc.nodes.get(anc_id).is_some_and(|anc| {
+                    (anc.is_artboard && is_top_level_on_page(doc, anc_id))
+                        || matches!(anc.kind, NodeKind::Component | NodeKind::ComponentSet)
+                })
             })
-        });
+        };
         if external_container {
             return true;
         }
@@ -672,6 +708,24 @@ fn dfs_order(
     }
 }
 
+pub(crate) fn has_extracted_component_ancestor(doc: &AkDesignDocument, node_id: &NodeId) -> bool {
+    let mut visited = BTreeSet::new();
+    let mut current = doc.nodes.get(node_id).and_then(|n| n.parent.as_ref());
+    while let Some(parent_id) = current {
+        if !visited.insert(parent_id.clone()) {
+            break;
+        }
+        let Some(parent_node) = doc.nodes.get(parent_id) else {
+            break;
+        };
+        if should_extract_component(doc, parent_id) {
+            return true;
+        }
+        current = parent_node.parent.as_ref();
+    }
+    false
+}
+
 pub(crate) fn has_extracted_ancestor(doc: &AkDesignDocument, node_id: &NodeId) -> bool {
     let mut visited = BTreeSet::new();
     let mut current = doc.nodes.get(node_id).and_then(|n| n.parent.as_ref());
@@ -690,6 +744,159 @@ pub(crate) fn has_extracted_ancestor(doc: &AkDesignDocument, node_id: &NodeId) -
         current = parent_node.parent.as_ref();
     }
     false
+}
+
+pub(crate) fn apply_promoted_components(
+    doc: &AkDesignDocument,
+    promoted_components: &BTreeMap<NodeId, NodeId>,
+    modules: &mut BTreeMap<String, ParsedModule>,
+    node_to_module: &mut BTreeMap<NodeId, String>,
+    source_to_module: &mut BTreeMap<String, String>,
+) {
+    if promoted_components.is_empty() {
+        return;
+    }
+    let mut listed_roots: BTreeSet<NodeId> = modules
+        .values()
+        .flat_map(|m| m.document.pages.iter())
+        .flat_map(|p| p.root_children.iter().cloned())
+        .collect();
+    let mut used_ids: BTreeSet<String> = doc
+        .nodes
+        .iter()
+        .flat_map(|(id, n)| {
+            std::iter::once(id.as_str().to_owned())
+                .chain(n.source_id.as_ref().map(|s| s.as_str().to_owned()))
+        })
+        .collect();
+    for m in modules.values() {
+        for (id, n) in &m.document.nodes {
+            used_ids.insert(id.as_str().to_owned());
+            if let Some(sid) = &n.source_id {
+                used_ids.insert(sid.as_str().to_owned());
+            }
+        }
+        for p in &m.document.pages {
+            used_ids.insert(p.id.as_str().to_owned());
+        }
+    }
+
+    for (comp_id, former_parent_id) in promoted_components {
+        let Some(parent_mod_path) = node_to_module.get(former_parent_id).cloned() else {
+            continue;
+        };
+        let parent_kind = modules.get(&parent_mod_path).map(|m| m.kind);
+        match parent_kind {
+            Some(ModuleKind::Screen) => {
+                let Some(orig_comp) = doc.nodes.get(comp_id) else {
+                    continue;
+                };
+                let base = orig_comp
+                    .source_id
+                    .as_ref()
+                    .map(SourceId::as_str)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        (!orig_comp.id.as_str().is_empty()).then_some(orig_comp.id.as_str())
+                    })
+                    .unwrap_or(orig_comp.name.as_str());
+                let inst_source_id =
+                    disambiguate_source_id(&format!("{base}.instance"), &mut used_ids);
+                let inst_id = NodeId::from(inst_source_id.clone());
+                let inst_node = NodeRecord {
+                    id: inst_id.clone(),
+                    source_id: Some(inst_source_id.clone()),
+                    wire_guid: None,
+                    parent: Some(former_parent_id.clone()),
+                    order_key: orig_comp.order_key.clone(),
+                    children: Vec::new(),
+                    kind: NodeKind::Instance,
+                    is_artboard: false,
+                    name: orig_comp.name.clone(),
+                    visible: orig_comp.visible,
+                    locked: orig_comp.locked,
+                    opacity: orig_comp.opacity,
+                    blend_mode: orig_comp.blend_mode,
+                    transform: orig_comp.transform,
+                    width: orig_comp.width,
+                    height: orig_comp.height,
+                    rotation: orig_comp.rotation,
+                    flip_x: orig_comp.flip_x,
+                    flip_y: orig_comp.flip_y,
+                    constraints: orig_comp.constraints,
+                    layout_sizing_h: orig_comp.layout_sizing_h,
+                    layout_sizing_v: orig_comp.layout_sizing_v,
+                    layout_grow: orig_comp.layout_grow,
+                    align_self: orig_comp.align_self,
+                    layout_positioning_absolute: orig_comp.layout_positioning_absolute,
+                    min_width: orig_comp.min_width,
+                    max_width: orig_comp.max_width,
+                    min_height: orig_comp.min_height,
+                    max_height: orig_comp.max_height,
+                    grid_placement: orig_comp.grid_placement,
+                    component_id: Some(comp_id.clone()),
+                    slot_name: orig_comp.slot_name.clone(),
+                    pinned_modes: orig_comp.pinned_modes.clone(),
+                    style_refs: orig_comp.style_refs.clone(),
+                    variable_bindings: orig_comp.variable_bindings.clone(),
+                    ..NodeRecord::default()
+                };
+                if let Some(parent_mod) = modules.get_mut(&parent_mod_path) {
+                    if let Some(former_parent) = parent_mod.document.nodes.get_mut(former_parent_id)
+                    {
+                        if let Some(pos) = former_parent.children.iter().position(|c| c == comp_id)
+                        {
+                            former_parent.children[pos] = inst_id.clone();
+                        } else {
+                            former_parent.children.push(inst_id.clone());
+                        }
+                        former_parent.children.retain(|c| c != comp_id);
+                    }
+                    parent_mod.document.nodes.insert(inst_id.clone(), inst_node);
+                }
+                node_to_module.insert(inst_id, parent_mod_path.clone());
+                source_to_module.insert(inst_source_id.as_str().to_owned(), parent_mod_path);
+
+                if let Some(comp_mod_path) = node_to_module.get(comp_id).cloned()
+                    && let Some(comp_mod) = modules.get_mut(&comp_mod_path)
+                    && let Some(comp_node) = comp_mod.document.nodes.get_mut(comp_id)
+                {
+                    comp_node.transform = Transform2D::identity();
+                    comp_node.layout_positioning_absolute = false;
+                    comp_node.grid_placement = None;
+                    comp_node.align_self = None;
+                    comp_node.layout_grow = 0.0;
+                    comp_node.slot_name = None;
+                    comp_node.visible = true;
+                    comp_node.locked = false;
+                    comp_node.opacity = 1.0;
+                    comp_node.rotation = 0.0;
+                    comp_node.flip_x = false;
+                    comp_node.flip_y = false;
+                }
+            }
+            Some(ModuleKind::Page) => {
+                if let Some(parent_mod) = modules.get_mut(&parent_mod_path) {
+                    if let Some(former_parent) = parent_mod.document.nodes.get_mut(former_parent_id)
+                    {
+                        former_parent.children.retain(|c| c != comp_id);
+                    }
+                    if listed_roots.insert(comp_id.clone())
+                        && let Some(page) = parent_mod.document.pages.first_mut()
+                    {
+                        page.root_children.push(comp_id.clone());
+                    }
+                }
+            }
+            _ => {
+                if let Some(parent_mod) = modules.get_mut(&parent_mod_path)
+                    && let Some(former_parent) = parent_mod.document.nodes.get_mut(former_parent_id)
+                {
+                    former_parent.children.retain(|c| c != comp_id);
+                }
+            }
+        }
+    }
 }
 
 fn collect_subtree_ids(

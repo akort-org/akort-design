@@ -8,7 +8,35 @@ use crate::ir::{
     AkDesignDocument, DiffChange, DiffKind, DiffReport, NodeId, NodeRecord, PageMeta,
     VariableCollection,
 };
-use crate::vcs::{MergeEntityKey, node_summary_json, stable_node_key, to_normalized_json};
+use crate::vcs::{MergeEntityKey, node_summary_json, to_normalized_json};
+
+pub(super) fn collect_ambiguous_source_ids<'a>(docs: &[&'a AkDesignDocument]) -> BTreeSet<&'a str> {
+    let mut ambiguous = BTreeSet::new();
+    for doc in docs {
+        let mut seen = BTreeSet::new();
+        for node in doc.nodes.values() {
+            if let Some(sid) = &node.source_id
+                && !seen.insert(sid.as_str())
+            {
+                ambiguous.insert(sid.as_str());
+            }
+        }
+    }
+    ambiguous
+}
+
+pub(super) fn disambiguated_node_key(
+    id: &NodeId,
+    node: &NodeRecord,
+    ambiguous_source_ids: &BTreeSet<&str>,
+) -> MergeEntityKey {
+    match &node.source_id {
+        Some(sid) if !ambiguous_source_ids.contains(sid.as_str()) => {
+            MergeEntityKey::Source(sid.clone())
+        }
+        _ => MergeEntityKey::RawNode(id.clone()),
+    }
+}
 
 struct DocIndex<'a> {
     doc: &'a AkDesignDocument,
@@ -19,11 +47,11 @@ struct DocIndex<'a> {
 }
 
 impl<'a> DocIndex<'a> {
-    fn build(doc: &'a AkDesignDocument) -> Self {
+    fn build(doc: &'a AkDesignDocument, ambiguous_source_ids: &BTreeSet<&str>) -> Self {
         let mut stable_key_by_id = BTreeMap::new();
         let mut node_by_key = BTreeMap::new();
         for (id, node) in &doc.nodes {
-            let key = stable_node_key(node);
+            let key = disambiguated_node_key(id, node, ambiguous_source_ids);
             stable_key_by_id.insert(id, key.clone());
             node_by_key.insert(key, node);
         }
@@ -312,6 +340,7 @@ fn diff_node_pair(
         );
     }
 
+    push_prop_change(changes, key, "source_id", &b.source_id, &h.source_id);
     push_prop_change(changes, key, "kind", &b.kind, &h.kind);
     push_prop_change(changes, key, "is_artboard", &b.is_artboard, &h.is_artboard);
     push_prop_change(changes, key, "visible", &b.visible, &h.visible);
@@ -828,8 +857,9 @@ pub fn diff_documents(base: &AkDesignDocument, head: &AkDesignDocument) -> DiffR
         &head_norm.color_profile,
     );
 
-    let base_idx = DocIndex::build(&base_norm);
-    let head_idx = DocIndex::build(&head_norm);
+    let ambiguous_source_ids = collect_ambiguous_source_ids(&[&base_norm, &head_norm]);
+    let base_idx = DocIndex::build(&base_norm, &ambiguous_source_ids);
+    let head_idx = DocIndex::build(&head_norm, &ambiguous_source_ids);
 
     diff_pages(&base_idx, &head_idx, &mut changes);
 

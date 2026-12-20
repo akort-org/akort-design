@@ -26,24 +26,8 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 pub fn parse_manifest_toml(raw: &str) -> DesignResult<LoadedManifest> {
-    let manifest: ProjectManifest = toml::from_str(raw)
-        .map_err(|err| DesignError::Validation(format!("invalid {MANIFEST_FILE}: {err}")))?;
-    if manifest.name.trim().is_empty() {
-        return Err(DesignError::Validation(
-            "project manifest `name` must not be empty".to_owned(),
-        ));
-    }
-    if manifest.rules.max_matrix < 1 {
-        return Err(DesignError::Validation(
-            "project manifest `rules.max_matrix` must be >= 1".to_owned(),
-        ));
-    }
-
     let raw_value: toml::Value = toml::from_str(raw)
         .map_err(|err| DesignError::Validation(format!("invalid {MANIFEST_FILE}: {err}")))?;
-
-    let mut max_artboards_per_screen: usize = 1;
-    let mut require_tokens = false;
 
     if let Some(rules_table) = raw_value.get("rules").and_then(toml::Value::as_table) {
         if let Some(val) = rules_table.get("max_artboards_per_screen") {
@@ -58,20 +42,36 @@ pub fn parse_manifest_toml(raw: &str) -> DesignResult<LoadedManifest> {
                     "project manifest `rules.max_artboards_per_screen` must be >= 1, got {count}"
                 )));
             }
-            max_artboards_per_screen = usize::try_from(count).map_err(|_| {
+            usize::try_from(count).map_err(|_| {
                 DesignError::Validation(format!(
                     "project manifest `rules.max_artboards_per_screen` out of range: {count}"
                 ))
             })?;
         }
         if let Some(val) = rules_table.get("require_tokens") {
-            require_tokens = val.as_bool().ok_or_else(|| {
+            val.as_bool().ok_or_else(|| {
                 DesignError::Validation(
                     "project manifest `rules.require_tokens` must be a boolean".to_owned(),
                 )
             })?;
         }
     }
+
+    let manifest: ProjectManifest = toml::from_str(raw)
+        .map_err(|err| DesignError::Validation(format!("invalid {MANIFEST_FILE}: {err}")))?;
+    if manifest.name.trim().is_empty() {
+        return Err(DesignError::Validation(
+            "project manifest `name` must not be empty".to_owned(),
+        ));
+    }
+    if manifest.rules.max_matrix < 1 {
+        return Err(DesignError::Validation(
+            "project manifest `rules.max_matrix` must be >= 1".to_owned(),
+        ));
+    }
+
+    let max_artboards_per_screen = manifest.rules.max_artboards_per_screen;
+    let require_tokens = manifest.rules.require_tokens;
 
     Ok(LoadedManifest {
         manifest,
@@ -95,10 +95,11 @@ pub(crate) fn load_manifest_with_size(
     }
 
     let name = derive_single_file_name(entrypoint);
-    let manifest = ProjectManifest {
+    let mut manifest = ProjectManifest {
         name,
         ..Default::default()
     };
+    manifest.rules.max_artboards_per_screen = MAX_ARTBOARDS;
     Ok((
         LoadedManifest {
             manifest,

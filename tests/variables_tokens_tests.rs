@@ -5,11 +5,12 @@ use std::collections::BTreeMap;
 use akort_design::error::ErrorCode;
 use akort_design::ir::{
     AkDesignDocument, ColorRgba, Effect, EffectKind, ExpandedInstance, FontSpec, GradientStop,
-    NodeId, NodeKind, NodeRecord, OccurrenceId, Paint, PaintKind, SharedStyle, SharedStyleKind,
-    Stroke, TextData, TextStyle, ThemeOverlay, Transform2D, VariableBindings, VariableCollection,
-    VariableDef, VariableMode, VariableType, VariableValue,
+    NodeId, NodeKind, NodeRecord, OccurrenceId, PageMeta, Paint, PaintKind, SharedStyle,
+    SharedStyleKind, Stroke, TextData, TextStyle, ThemeOverlay, Transform2D, VariableBindings,
+    VariableCollection, VariableDef, VariableMode, VariableType, VariableValue,
 };
 use akort_design::limits::DEFAULT_MAX_MATRIX;
+use akort_design::scene::expand_scene;
 use akort_design::variables::{
     MAX_ALIAS_HOPS, TokenExportFormat, effective_modes_for_node, enumerate_mode_matrices,
     export_tokens, export_tokens_with_overlay, get_variable_defs, get_variable_defs_mcp,
@@ -1553,4 +1554,330 @@ fn dtcg_export_emits_only_spec_valid_types() {
             "expected `{var_name}` in Tailwind export:\n{tw}"
         );
     }
+}
+
+#[test]
+fn get_variable_defs_on_instance_includes_component_and_authored_subtrees() {
+    let mut doc = layered_theme_doc();
+    doc.styles.insert(
+        "heading.text".to_owned(),
+        SharedStyle {
+            name: "Heading".to_owned(),
+            kind: SharedStyleKind::Text,
+            paints: Vec::new(),
+            text_style: Some(TextStyle {
+                font: FontSpec::default(),
+                font_size: 20.0,
+                color: None,
+                color_token: Some("$Semantic.fg".to_owned()),
+                ..Default::default()
+            }),
+            effects: Vec::new(),
+        },
+    );
+
+    let comp_id = NodeId::new("comp.card");
+    let comp_label_id = NodeId::new("comp.card.label");
+    let inst_id = NodeId::new("inst.card");
+    let slot_fill_id = NodeId::new("inst.card.slot-fill");
+
+    doc.nodes.insert(
+        comp_id.clone(),
+        NodeRecord {
+            id: comp_id.clone(),
+            children: vec![comp_label_id.clone()],
+            kind: NodeKind::Component,
+            name: "Card".to_owned(),
+            pinned_modes: BTreeMap::from([("Semantic".to_owned(), "dark".to_owned())]),
+            fills: vec![Paint {
+                kind: PaintKind::Solid {
+                    color: hex("#000000"),
+                    token_ref: Some("$Semantic.surface".to_owned()),
+                },
+                ..Default::default()
+            }],
+            strokes: vec![Stroke {
+                paint: Paint {
+                    kind: PaintKind::Solid {
+                        color: hex("#000000"),
+                        token_ref: Some("$Semantic.border".to_owned()),
+                    },
+                    ..Default::default()
+                },
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    );
+    doc.nodes.insert(
+        comp_label_id.clone(),
+        NodeRecord {
+            id: comp_label_id.clone(),
+            parent: Some(comp_id.clone()),
+            kind: NodeKind::Text,
+            name: "Label".to_owned(),
+            text: Some(TextData {
+                content: "Card".to_owned(),
+                default_style: TextStyle {
+                    color_token: Some("$Semantic.fg".to_owned()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            style_refs: BTreeMap::from([("text".to_owned(), "heading.text".to_owned())]),
+            ..Default::default()
+        },
+    );
+    doc.nodes.insert(
+        slot_fill_id.clone(),
+        NodeRecord {
+            id: slot_fill_id.clone(),
+            parent: Some(inst_id.clone()),
+            kind: NodeKind::Frame,
+            name: "SlotFill".to_owned(),
+            fills: vec![Paint {
+                kind: PaintKind::Solid {
+                    color: hex("#000000"),
+                    token_ref: Some("$Components.button.bg".to_owned()),
+                },
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    );
+    doc.nodes.insert(
+        inst_id.clone(),
+        NodeRecord {
+            id: inst_id.clone(),
+            children: vec![slot_fill_id.clone()],
+            kind: NodeKind::Instance,
+            name: "CardInstance".to_owned(),
+            component_id: Some(comp_id),
+            fills: vec![Paint {
+                kind: PaintKind::Solid {
+                    color: hex("#000000"),
+                    token_ref: Some("$Semantic.accent".to_owned()),
+                },
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    );
+
+    let report = get_variable_defs(&doc, Some("inst.card"), None, None).expect("instance defs");
+    assert_eq!(
+        report.active_modes.get("Semantic").map(String::as_str),
+        Some("dark")
+    );
+    assert_eq!(
+        report.values.get("Semantic.accent"),
+        Some(&VariableValue::Color(hex("#3b82f6")))
+    );
+    assert_eq!(
+        report.values.get("Semantic.border"),
+        Some(&VariableValue::Color(hex("#334155")))
+    );
+    assert_eq!(
+        report.values.get("Semantic.fg"),
+        Some(&VariableValue::Color(hex("#f8fafc")))
+    );
+    assert_eq!(
+        report.values.get("Components.button.bg"),
+        Some(&VariableValue::Color(hex("#3b82f6")))
+    );
+    assert_eq!(
+        report
+            .styles
+            .get("heading.text")
+            .and_then(|s| s.text_style.as_ref())
+            .and_then(|ts| ts.color),
+        Some(hex("#f8fafc"))
+    );
+
+    let inst_occ = OccurrenceId::new("inst.card");
+    let comp_label_occ = inst_occ.child("comp.card.label");
+    let slot_fill_occ = OccurrenceId::new("inst.card.slot-fill");
+
+    assert_eq!(
+        report
+            .bindings
+            .get(&inst_occ)
+            .and_then(|m| m.get("fills[0].color")),
+        Some(&VariableValue::Color(hex("#3b82f6")))
+    );
+    assert_eq!(
+        report
+            .bindings
+            .get(&inst_occ)
+            .and_then(|m| m.get("strokes[0].color")),
+        Some(&VariableValue::Color(hex("#334155")))
+    );
+    assert_eq!(
+        report
+            .bindings
+            .get(&comp_label_occ)
+            .and_then(|m| m.get("text.color")),
+        Some(&VariableValue::Color(hex("#f8fafc")))
+    );
+    assert_eq!(
+        report
+            .bindings
+            .get(&slot_fill_occ)
+            .and_then(|m| m.get("fills[0].color")),
+        Some(&VariableValue::Color(hex("#3b82f6")))
+    );
+}
+
+#[test]
+fn resolve_view_bindings_applies_component_root_pinned_modes_without_clobbering_child_pins() {
+    let mut doc = layered_theme_doc();
+    doc.styles.insert(
+        "heading.text".to_owned(),
+        SharedStyle {
+            name: "Heading".to_owned(),
+            kind: SharedStyleKind::Text,
+            paints: Vec::new(),
+            text_style: Some(TextStyle {
+                font: FontSpec::default(),
+                font_size: 20.0,
+                color: None,
+                color_token: Some("$Semantic.fg".to_owned()),
+                ..Default::default()
+            }),
+            effects: Vec::new(),
+        },
+    );
+
+    let page_id = NodeId::new("page.main");
+    let comp_id = NodeId::new("comp.card");
+    let label_id = NodeId::new("comp.card.label");
+    let override_label_id = NodeId::new("comp.card.override_label");
+    let inst_id = NodeId::new("inst.card");
+
+    doc.nodes.insert(
+        comp_id.clone(),
+        NodeRecord {
+            id: comp_id.clone(),
+            children: vec![label_id.clone(), override_label_id.clone()],
+            kind: NodeKind::Component,
+            name: "Card".to_owned(),
+            pinned_modes: BTreeMap::from([("Semantic".to_owned(), "dark".to_owned())]),
+            fills: vec![Paint {
+                kind: PaintKind::Solid {
+                    color: hex("#000000"),
+                    token_ref: Some("$Semantic.surface".to_owned()),
+                },
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    );
+    doc.nodes.insert(
+        label_id.clone(),
+        NodeRecord {
+            id: label_id.clone(),
+            parent: Some(comp_id.clone()),
+            kind: NodeKind::Text,
+            name: "Label".to_owned(),
+            text: Some(TextData {
+                content: "Inherits dark".to_owned(),
+                default_style: TextStyle {
+                    color_token: Some("$Semantic.fg".to_owned()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            style_refs: BTreeMap::from([("text".to_owned(), "heading.text".to_owned())]),
+            ..Default::default()
+        },
+    );
+    doc.nodes.insert(
+        override_label_id.clone(),
+        NodeRecord {
+            id: override_label_id.clone(),
+            parent: Some(comp_id.clone()),
+            kind: NodeKind::Text,
+            name: "OverrideLabel".to_owned(),
+            pinned_modes: BTreeMap::from([("Semantic".to_owned(), "light".to_owned())]),
+            text: Some(TextData {
+                content: "Overrides light".to_owned(),
+                default_style: TextStyle {
+                    color_token: Some("$Semantic.fg".to_owned()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            style_refs: BTreeMap::from([("text".to_owned(), "heading.text".to_owned())]),
+            ..Default::default()
+        },
+    );
+    doc.nodes.insert(
+        inst_id.clone(),
+        NodeRecord {
+            id: inst_id.clone(),
+            kind: NodeKind::Instance,
+            name: "CardInstance".to_owned(),
+            component_id: Some(comp_id.clone()),
+            ..Default::default()
+        },
+    );
+    doc.pages.push(PageMeta {
+        id: page_id.clone(),
+        name: "Main".to_owned(),
+        background: None,
+        root_children: vec![inst_id.clone()],
+    });
+
+    let instances = expand_scene(&doc, &page_id).expect("expand scene");
+    let inst_occ = OccurrenceId::new("inst.card");
+    let label_occ = inst_occ.child("comp.card.label");
+    let override_occ = inst_occ.child("comp.card.override_label");
+
+    assert_eq!(
+        instances[&label_occ].component_id.as_ref(),
+        Some(&comp_id),
+        "expand_scene stamps component_id onto non-instance descendants"
+    );
+    assert_eq!(
+        instances[&override_occ].component_id.as_ref(),
+        Some(&comp_id)
+    );
+
+    let (_, doc_bindings) = resolve_document_bindings(&doc, None).expect("doc bindings");
+    let (_, view_bindings) = resolve_view_bindings(&doc, &instances, None).expect("view bindings");
+
+    for occ in [&inst_occ, &label_occ, &override_occ] {
+        assert_eq!(
+            view_bindings.node_values.get(occ),
+            doc_bindings.node_values.get(occ),
+            "node_values mismatch for `{occ}`"
+        );
+        assert_eq!(
+            view_bindings.resolved_styles.get(occ),
+            doc_bindings.resolved_styles.get(occ),
+            "resolved_styles mismatch for `{occ}`"
+        );
+    }
+
+    assert_eq!(
+        view_bindings
+            .node_values
+            .get(&inst_occ)
+            .and_then(|m| m.get("fills[0].color")),
+        Some(&VariableValue::Color(hex("#0f172a")))
+    );
+    assert_eq!(
+        view_bindings
+            .node_values
+            .get(&label_occ)
+            .and_then(|m| m.get("text.color")),
+        Some(&VariableValue::Color(hex("#f8fafc")))
+    );
+    assert_eq!(
+        view_bindings
+            .node_values
+            .get(&override_occ)
+            .and_then(|m| m.get("text.color")),
+        Some(&VariableValue::Color(hex("#0f172a")))
+    );
 }

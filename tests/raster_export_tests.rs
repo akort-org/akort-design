@@ -7,17 +7,20 @@ use akort_design::ir::{
     DerivedTextSnapshot, DiffOptions, Effect, EffectKind, EllipseArc, FontFaceData, FontSpec,
     GradientStop, ImageScaleMode, LayoutBox, MaskKind, NodeId, NodeKind, NodeRecord, OccurrenceId,
     PageMeta, Paint, PaintKind, PositionedGlyph, PreparedRenderData, PreservedFigData, RawBlobRef,
-    ResolvedView, RgbaImage, ShapedGlyphRun, ShapedText, Stroke, StrokeAlign, StrokeCap,
-    StrokeJoin, StrokeWeights, TextData, TextDecoration, TextMetrics, TextRun, TextStyle,
-    Transform2D, VectorData, WireGuid,
+    ResolvedView, RgbaImage, ShapedGlyphRun, ShapedText, SharedStyle, SharedStyleKind, Stroke,
+    StrokeAlign, StrokeCap, StrokeJoin, StrokeWeights, TextData, TextDecoration, TextMetrics,
+    TextRun, TextStyle, ThemeOverlay, Transform2D, VariableCollection, VariableDef, VariableMode,
+    VariableType, VariableValue, VectorData, WireGuid,
 };
 use akort_design::raster::{
     ArtboardRender, DefaultPixelComparator, DiffBounds, RasterOptions, Rasterizer,
     RequestMemoryBudget, diff_rgba_with_bounds, diff_rgba_with_budget,
     encode_rgba_png_deterministic, export_svg, export_svg_with_assets,
 };
+use akort_design::scene::expand_scene;
 use akort_design::text_icons::CosmicTextShaper;
 use akort_design::traits::{AssetLookup, IconResolver, PixelComparator, TextShaper};
+use akort_design::variables::resolve_view_bindings;
 use base64::Engine as _;
 use cosmic_text::skrifa::{FontRef, MetadataProvider, instance::LocationRef, instance::Size};
 
@@ -2654,4 +2657,891 @@ fn svg_nested_right_exclude_stays_linear_bounded() {
     assert_eq!(pixel_at(&rendered, 2, 20)[3], 0);
     assert_eq!(pixel_at(&rendered, 4, 20)[3], 255);
     assert_eq!(pixel_at(&rendered, 38, 20)[3], 255);
+}
+
+#[test]
+fn f75_mode_bindings_and_shared_styles_change_png_and_svg_colors() {
+    let hex = |s: &str| ColorRgba::from_hex(s).expect("valid hex color");
+    let color_var = |name: &str, light: &str, dark: &str| VariableDef {
+        name: name.to_owned(),
+        var_type: VariableType::Color,
+        values_by_mode: BTreeMap::from([
+            ("light".to_owned(), VariableValue::Color(hex(light))),
+            ("dark".to_owned(), VariableValue::Color(hex(dark))),
+        ]),
+        description: None,
+    };
+
+    let mut doc = AkDesignDocument {
+        name: "ThemeCard".to_owned(),
+        version: 1,
+        ..AkDesignDocument::default()
+    };
+    doc.collections.insert(
+        "theme".to_owned(),
+        VariableCollection {
+            name: "theme".to_owned(),
+            default_mode: "light".to_owned(),
+            modes: vec![
+                VariableMode {
+                    id: "light".to_owned(),
+                    name: "Light".to_owned(),
+                },
+                VariableMode {
+                    id: "dark".to_owned(),
+                    name: "Dark".to_owned(),
+                },
+            ],
+            variables: BTreeMap::from([
+                (
+                    "surface".to_owned(),
+                    color_var("surface", "#f8fafc", "#0f172a"),
+                ),
+                (
+                    "stroke".to_owned(),
+                    color_var("stroke", "#2563eb", "#f59e0b"),
+                ),
+                ("grad".to_owned(), color_var("grad", "#22c55e", "#ef4444")),
+                ("text".to_owned(), color_var("text", "#111827", "#f9fafb")),
+                (
+                    "shared_text".to_owned(),
+                    color_var("shared_text", "#0f766e", "#f472b6"),
+                ),
+            ]),
+        },
+    );
+
+    let neutral = ColorRgba::new(0.5, 0.5, 0.5, 1.0);
+    doc.styles.insert(
+        "style.surface".to_owned(),
+        SharedStyle {
+            name: "Surface".to_owned(),
+            kind: SharedStyleKind::Paint,
+            paints: vec![Paint {
+                visible: true,
+                opacity: 1.0,
+                blend_mode: BlendMode::Normal,
+                kind: PaintKind::Solid {
+                    color: neutral,
+                    token_ref: Some("theme.surface".to_owned()),
+                },
+            }],
+            text_style: None,
+            effects: Vec::new(),
+        },
+    );
+    doc.styles.insert(
+        "style.shadow".to_owned(),
+        SharedStyle {
+            name: "Shadow".to_owned(),
+            kind: SharedStyleKind::Effect,
+            paints: Vec::new(),
+            text_style: None,
+            effects: vec![Effect {
+                visible: true,
+                blend_mode: BlendMode::Normal,
+                kind: EffectKind::DropShadow {
+                    color: ColorRgba::new(0.0, 0.0, 0.0, 0.35),
+                    offset_x: 0.0,
+                    offset_y: 4.0,
+                    radius: 4.0,
+                    spread: 0.0,
+                    show_shadow_behind_node: false,
+                },
+            }],
+        },
+    );
+    doc.styles.insert(
+        "style.body".to_owned(),
+        SharedStyle {
+            name: "Body".to_owned(),
+            kind: SharedStyleKind::Text,
+            paints: Vec::new(),
+            text_style: Some(TextStyle {
+                font: FontSpec {
+                    family: "Inter".to_owned(),
+                    style: "Regular".to_owned(),
+                    weight: 500,
+                    italic: false,
+                },
+                font_size: 14.0,
+                color: Some(neutral),
+                color_token: Some("theme.shared_text".to_owned()),
+                ..TextStyle::default()
+            }),
+            effects: Vec::new(),
+        },
+    );
+
+    let mut card = make_node("card", NodeKind::Frame, 0.0, 0.0, 120.0, 104.0);
+    card.is_artboard = true;
+    card.clips_content = true;
+
+    let mut surface = make_node("surface", NodeKind::Rectangle, 8.0, 8.0, 48.0, 36.0);
+    surface.parent = Some(card.id.clone());
+    surface
+        .style_refs
+        .insert("fill".to_owned(), "style.surface".to_owned());
+    surface
+        .style_refs
+        .insert("effect".to_owned(), "style.shadow".to_owned());
+    surface.strokes.push(Stroke {
+        paint: Paint {
+            visible: true,
+            opacity: 1.0,
+            blend_mode: BlendMode::Normal,
+            kind: PaintKind::Solid {
+                color: neutral,
+                token_ref: Some("theme.stroke".to_owned()),
+            },
+        },
+        weight: 4.0,
+        align: StrokeAlign::Inside,
+        ..Stroke::default()
+    });
+
+    let mut grad = make_node("grad", NodeKind::Rectangle, 64.0, 8.0, 48.0, 36.0);
+    grad.parent = Some(card.id.clone());
+    grad.fills.push(Paint {
+        visible: true,
+        opacity: 1.0,
+        blend_mode: BlendMode::Normal,
+        kind: PaintKind::GradientLinear {
+            stops: vec![
+                GradientStop {
+                    position: 0.0,
+                    color: neutral,
+                    token_ref: Some("theme.grad".to_owned()),
+                },
+                GradientStop {
+                    position: 1.0,
+                    color: hex("#334155"),
+                    token_ref: None,
+                },
+            ],
+            transform: Transform2D::identity(),
+        },
+    });
+
+    let mut label = make_node("label", NodeKind::Text, 8.0, 54.0, 104.0, 22.0);
+    label.parent = Some(card.id.clone());
+    label
+        .style_refs
+        .insert("text".to_owned(), "style.body".to_owned());
+    label.text = Some(TextData {
+        content: "Theme".to_owned(),
+        default_style: TextStyle {
+            font: FontSpec {
+                family: "Inter".to_owned(),
+                style: "Regular".to_owned(),
+                weight: 500,
+                italic: false,
+            },
+            font_size: 14.0,
+            color: Some(neutral),
+            color_token: None,
+            ..TextStyle::default()
+        },
+        ..TextData::default()
+    });
+
+    let mut direct_label = make_node("direct-label", NodeKind::Text, 8.0, 78.0, 104.0, 22.0);
+    direct_label.parent = Some(card.id.clone());
+    direct_label.text = Some(TextData {
+        content: "Direct".to_owned(),
+        default_style: TextStyle {
+            font: FontSpec {
+                family: "Inter".to_owned(),
+                style: "Regular".to_owned(),
+                weight: 500,
+                italic: false,
+            },
+            font_size: 14.0,
+            color: Some(neutral),
+            color_token: Some("theme.text".to_owned()),
+            ..TextStyle::default()
+        },
+        ..TextData::default()
+    });
+
+    card.children = vec![
+        surface.id.clone(),
+        grad.id.clone(),
+        label.id.clone(),
+        direct_label.id.clone(),
+    ];
+    for node in [card, surface, grad, label, direct_label] {
+        doc.nodes.insert(node.id.clone(), node);
+    }
+    doc.pages.push(PageMeta {
+        id: NodeId::new("page-1"),
+        name: "Page 1".to_owned(),
+        background: None,
+        root_children: vec![NodeId::new("card")],
+    });
+
+    let shaper = MockTextShaper::new();
+    let assets = MockAssets::new();
+    let icons = MockIcons;
+
+    let render_mode = |mode: &str| {
+        let overlay = ThemeOverlay {
+            active_modes: BTreeMap::from([("theme".to_owned(), mode.to_owned())]),
+            ..ThemeOverlay::default()
+        };
+        let instances = expand_scene(&doc, &NodeId::new("page-1")).expect("expand scene");
+        let (tokens, bindings) =
+            resolve_view_bindings(&doc, &instances, Some(&overlay)).expect("resolve view bindings");
+        let resolved = ResolvedView {
+            active_modes: tokens.active_modes.clone(),
+            tokens,
+            bindings,
+            instances,
+            ..ResolvedView::default()
+        };
+        let raster = Rasterizer::new(&doc, &resolved, &assets, &shaper, &icons)
+            .render_node(&NodeId::new("card"), &RasterOptions::default())
+            .expect("render themed card png");
+        let svg = export_svg(&doc, &NodeId::new("card"), &resolved, &shaper, &icons)
+            .expect("export themed card svg");
+        (raster, svg)
+    };
+
+    let (light_png, light_svg) = render_mode("light");
+    let (dark_png, dark_svg) = render_mode("dark");
+
+    assert_ne!(light_png.png_sha256, dark_png.png_sha256);
+
+    let luma = |px: [u8; 4]| -> f32 {
+        0.299 * f32::from(px[0]) + 0.587 * f32::from(px[1]) + 0.114 * f32::from(px[2])
+    };
+    let light_surface = pixel_at(&light_png.image, 32, 26);
+    let dark_surface = pixel_at(&dark_png.image, 32, 26);
+    assert_eq!(light_surface[3], 255);
+    assert_eq!(dark_surface[3], 255);
+    assert!(
+        luma(light_surface) > luma(dark_surface) + 150.0,
+        "expected light surface ({light_surface:?}) much brighter than dark ({dark_surface:?})"
+    );
+
+    let light_stroke = pixel_at(&light_png.image, 32, 10);
+    let dark_stroke = pixel_at(&dark_png.image, 32, 10);
+    assert!(
+        light_stroke[2] > light_stroke[0].saturating_add(100),
+        "expected blue stroke in light mode, got {light_stroke:?}"
+    );
+    assert!(
+        dark_stroke[0] > dark_stroke[2].saturating_add(100),
+        "expected amber stroke in dark mode, got {dark_stroke:?}"
+    );
+
+    let light_grad = pixel_at(&light_png.image, 66, 26);
+    let dark_grad = pixel_at(&dark_png.image, 66, 26);
+    assert!(
+        light_grad[1] > light_grad[0].saturating_add(80),
+        "expected green gradient start in light mode, got {light_grad:?}"
+    );
+    assert!(
+        dark_grad[0] > dark_grad[1].saturating_add(80),
+        "expected red gradient start in dark mode, got {dark_grad:?}"
+    );
+
+    assert!(
+        pixel_at(&light_png.image, 32, 46)[3] > 0,
+        "expected shared effect drop shadow below surface rect"
+    );
+
+    let mut light_shared_text_teal_px = 0usize;
+    let mut dark_shared_text_pink_px = 0usize;
+    for y in 54..76 {
+        for x in 8..112 {
+            let lpx = pixel_at(&light_png.image, x, y);
+            if lpx[3] > 150
+                && lpx[1] > lpx[0].saturating_add(60)
+                && lpx[2] > lpx[0].saturating_add(60)
+            {
+                light_shared_text_teal_px += 1;
+            }
+            let dpx = pixel_at(&dark_png.image, x, y);
+            if dpx[3] > 150
+                && dpx[0] > dpx[1].saturating_add(80)
+                && dpx[2] > dpx[1].saturating_add(40)
+            {
+                dark_shared_text_pink_px += 1;
+            }
+        }
+    }
+    assert!(
+        light_shared_text_teal_px > 10,
+        "expected teal text glyphs from shared text style in light mode, got {light_shared_text_teal_px}"
+    );
+    assert!(
+        dark_shared_text_pink_px > 10,
+        "expected pink text glyphs from shared text style in dark mode, got {dark_shared_text_pink_px}"
+    );
+
+    let mut light_direct_text_dark_px = 0usize;
+    let mut dark_direct_text_bright_px = 0usize;
+    for y in 78..100 {
+        for x in 8..112 {
+            let lpx = pixel_at(&light_png.image, x, y);
+            if lpx[3] > 150 && luma(lpx) < 60.0 {
+                light_direct_text_dark_px += 1;
+            }
+            let dpx = pixel_at(&dark_png.image, x, y);
+            if dpx[3] > 150 && luma(dpx) > 200.0 {
+                dark_direct_text_bright_px += 1;
+            }
+        }
+    }
+    assert!(
+        light_direct_text_dark_px > 10,
+        "expected dark text glyphs from direct color token in light mode, got {light_direct_text_dark_px}"
+    );
+    assert!(
+        dark_direct_text_bright_px > 10,
+        "expected light text glyphs from direct color token in dark mode, got {dark_direct_text_bright_px}"
+    );
+
+    assert_ne!(light_svg, dark_svg);
+    roxmltree::Document::parse(&light_svg).expect("light SVG must be valid XML");
+    roxmltree::Document::parse(&dark_svg).expect("dark SVG must be valid XML");
+    for expected in [
+        "#f8fafc",
+        "#2563eb",
+        "#22c55e",
+        "#0f766e",
+        "#111827",
+        "feDropShadow",
+    ] {
+        assert!(
+            light_svg.contains(expected),
+            "expected light SVG to contain `{expected}`"
+        );
+    }
+    for expected in [
+        "#0f172a",
+        "#f59e0b",
+        "#ef4444",
+        "#f472b6",
+        "#f9fafb",
+        "feDropShadow",
+    ] {
+        assert!(
+            dark_svg.contains(expected),
+            "expected dark SVG to contain `{expected}`"
+        );
+    }
+    assert!(
+        !light_svg.contains("#808080") && !dark_svg.contains("#808080"),
+        "neutral fallback gray #808080 must be overridden by shared style and token bindings"
+    );
+}
+
+#[test]
+fn f49_pixel_diff_white_alpha_blending_and_complete_window_ssim() {
+    let w = 16_u32;
+    let h = 16_u32;
+    let pixel_count = (w * h) as usize;
+
+    let white_opaque = RgbaImage {
+        width: w,
+        height: h,
+        pixels: vec![255_u8; pixel_count * 4],
+        budget_guard: akort_design::limits::ReservationHandle::default(),
+    };
+
+    let mut transparent_pixels = Vec::with_capacity(pixel_count * 4);
+    for i in 0..pixel_count {
+        if i.is_multiple_of(2) {
+            transparent_pixels.extend_from_slice(&[0, 0, 0, 0]);
+        } else {
+            transparent_pixels.extend_from_slice(&[42, 180, 99, 0]);
+        }
+    }
+    let transparent = RgbaImage {
+        width: w,
+        height: h,
+        pixels: transparent_pixels,
+        budget_guard: akort_design::limits::ReservationHandle::default(),
+    };
+
+    let cmp = DefaultPixelComparator;
+    for threshold in [0.1_f32, 0.0_f32] {
+        let report = cmp
+            .diff_rgba(
+                &white_opaque,
+                &transparent,
+                DiffOptions {
+                    threshold,
+                    ignore_aa: true,
+                    include_diff_image: false,
+                },
+            )
+            .expect("white vs transparent diff");
+        assert_eq!(
+            report.changed_pixels, 0,
+            "transparent over white must match opaque white at threshold={threshold}"
+        );
+        assert!(
+            (report.ssim - 1.0).abs() < 1e-12,
+            "expected SSIM == 1.0 at threshold={threshold}, got {}",
+            report.ssim
+        );
+    }
+
+    let mut corner_black_pixels = vec![255_u8; pixel_count * 4];
+    corner_black_pixels[0] = 0;
+    corner_black_pixels[1] = 0;
+    corner_black_pixels[2] = 0;
+    corner_black_pixels[3] = 255;
+    let corner_black = RgbaImage {
+        width: w,
+        height: h,
+        pixels: corner_black_pixels,
+        budget_guard: akort_design::limits::ReservationHandle::default(),
+    };
+
+    let corner_report = cmp
+        .diff_rgba(
+            &white_opaque,
+            &corner_black,
+            DiffOptions {
+                threshold: 0.0,
+                ignore_aa: false,
+                include_diff_image: false,
+            },
+        )
+        .expect("single corner black pixel diff");
+    assert_eq!(corner_report.changed_pixels, 1);
+
+    let n = 121.0_f64;
+    let c1 = (0.01 * 255.0_f64).powi(2);
+    let c2 = (0.03 * 255.0_f64).powi(2);
+    let mu_a = 255.0_f64;
+    let mu_b = (120.0 * 255.0) / n;
+    let var_b = (120.0 * 255.0 * 255.0) / n - mu_b * mu_b;
+    let ssim_corner =
+        ((2.0 * mu_a * mu_b + c1) * c2) / ((mu_a * mu_a + mu_b * mu_b + c1) * (var_b + c2));
+    let expected_ssim = (35.0 + ssim_corner) / 36.0;
+
+    assert!(
+        (corner_report.ssim - expected_ssim).abs() < 1e-9,
+        "expected complete 11x11 36-window SSIM {expected_ssim:.12}, got {:.12}",
+        corner_report.ssim
+    );
+}
+
+#[test]
+fn f55_overlapping_inline_text_runs_last_run_wins_in_png_and_svg() {
+    let cosmic = CosmicTextShaper::new();
+    let assets = MockAssets::new();
+    let icons = MockIcons;
+    let resolved = ResolvedView::default();
+
+    let mut doc = AkDesignDocument::default();
+    let mut txt = make_node("txt-overlap", NodeKind::Text, 0.0, 0.0, 96.0, 32.0);
+    txt.text = Some(TextData {
+        content: "ABCD".to_owned(),
+        default_style: TextStyle {
+            font: FontSpec {
+                family: "Inter".to_owned(),
+                style: "Regular".to_owned(),
+                weight: 400,
+                italic: false,
+            },
+            font_size: 20.0,
+            color: Some(ColorRgba::new(0.0, 0.0, 0.0, 1.0)),
+            ..TextStyle::default()
+        },
+        runs: vec![
+            TextRun {
+                start: 0,
+                end: 4,
+                style: TextStyle {
+                    font_size: 20.0,
+                    color: Some(ColorRgba::new(1.0, 0.0, 0.0, 1.0)),
+                    ..TextStyle::default()
+                },
+            },
+            TextRun {
+                start: 0,
+                end: 4,
+                style: TextStyle {
+                    font_size: 20.0,
+                    color: Some(ColorRgba::new(0.0, 0.0, 1.0, 1.0)),
+                    ..TextStyle::default()
+                },
+            },
+        ],
+        ..TextData::default()
+    });
+    doc.nodes.insert(txt.id.clone(), txt);
+
+    let png = Rasterizer::new_with_cosmic_shaper(&doc, &resolved, &assets, &cosmic, &icons)
+        .render_node(&NodeId::new("txt-overlap"), &RasterOptions::default())
+        .expect("render overlapping text runs png");
+    let mut blue_pixels = 0usize;
+    let mut red_pixels = 0usize;
+    for px in png.image.pixels.as_chunks::<4>().0 {
+        if px[3] > 100 {
+            if px[2] > 180 && px[0] < 40 {
+                blue_pixels += 1;
+            }
+            if px[0] > 180 && px[2] < 40 {
+                red_pixels += 1;
+            }
+        }
+    }
+    assert!(
+        blue_pixels > 20,
+        "expected blue glyph pixels from last overlapping run, got {blue_pixels}"
+    );
+    assert_eq!(
+        red_pixels, 0,
+        "earlier overridden red run must not win over later blue run"
+    );
+
+    let svg = export_svg(
+        &doc,
+        &NodeId::new("txt-overlap"),
+        &resolved,
+        &cosmic,
+        &icons,
+    )
+    .expect("export overlapping text runs svg");
+    assert!(svg.contains("#0000ff"), "expected #0000ff in SVG:\n{svg}");
+    assert!(
+        !svg.contains("#ff0000"),
+        "overridden #ff0000 run must not appear in SVG:\n{svg}"
+    );
+    let parsed = roxmltree::Document::parse(&svg).expect("valid SVG XML");
+    let tspans: Vec<_> = parsed
+        .descendants()
+        .filter(|n| n.has_tag_name("tspan"))
+        .collect();
+    assert!(!tspans.is_empty(), "expected at least one <tspan> in SVG");
+    for tspan in tspans {
+        assert_eq!(
+            tspan.attribute("fill"),
+            Some("#0000ff"),
+            "every overlapped <tspan> must use the last run color #0000ff"
+        );
+    }
+}
+
+#[test]
+fn f59_boolean_operation_without_fill_renders_stroke_and_shadows_in_png_and_svg() {
+    let shaper = MockTextShaper::new();
+    let assets = MockAssets::new();
+    let icons = MockIcons;
+    let resolved = ResolvedView::default();
+
+    let mut doc = AkDesignDocument::default();
+    let mut artboard = make_node("bool-artboard", NodeKind::Frame, 0.0, 0.0, 80.0, 80.0);
+    artboard.is_artboard = true;
+    artboard.clips_content = true;
+
+    let mut bool_node = make_node(
+        "bool-union",
+        NodeKind::BooleanOperation,
+        0.0,
+        0.0,
+        64.0,
+        64.0,
+    );
+    bool_node.parent = Some(artboard.id.clone());
+    bool_node.boolean_op = Some(BooleanOp::Union);
+    bool_node.strokes.push(Stroke {
+        paint: solid_paint(1.0, 0.0, 0.0, 1.0),
+        weight: 4.0,
+        align: StrokeAlign::Outside,
+        ..Stroke::default()
+    });
+    bool_node.effects.push(Effect {
+        visible: true,
+        blend_mode: BlendMode::Normal,
+        kind: EffectKind::DropShadow {
+            color: ColorRgba::new(0.0, 0.0, 1.0, 1.0),
+            offset_x: 0.0,
+            offset_y: 12.0,
+            radius: 2.0,
+            spread: 0.0,
+            show_shadow_behind_node: true,
+        },
+    });
+    bool_node.effects.push(Effect {
+        visible: true,
+        blend_mode: BlendMode::Normal,
+        kind: EffectKind::InnerShadow {
+            color: ColorRgba::new(0.0, 1.0, 0.0, 1.0),
+            offset_x: 4.0,
+            offset_y: 4.0,
+            radius: 1.0,
+            spread: 0.0,
+        },
+    });
+
+    let mut rect_a = make_node("bool-a", NodeKind::Rectangle, 12.0, 12.0, 24.0, 24.0);
+    rect_a.parent = Some(bool_node.id.clone());
+    let mut rect_b = make_node("bool-b", NodeKind::Rectangle, 24.0, 12.0, 24.0, 24.0);
+    rect_b.parent = Some(bool_node.id.clone());
+    bool_node.children = vec![rect_a.id.clone(), rect_b.id.clone()];
+    artboard.children = vec![bool_node.id.clone()];
+
+    for node in [artboard, bool_node, rect_a, rect_b] {
+        doc.nodes.insert(node.id.clone(), node);
+    }
+
+    let assert_boolean_regions = |img: &RgbaImage, backend: &str| {
+        let mut red_stroke = 0usize;
+        let mut outer_stroke_green = 0usize;
+        for y in 8..12 {
+            for x in 14..46 {
+                let px = pixel_at(img, x, y);
+                if px[0] > 180 && px[1] < 50 && px[2] < 50 && px[3] > 150 {
+                    red_stroke += 1;
+                }
+                if px[3] > 0 && (px[1] >= 50 || px[1] > px[0]) {
+                    outer_stroke_green += 1;
+                }
+            }
+        }
+        assert!(
+            red_stroke > 20,
+            "{backend}: expected red outside stroke along top boundary of union, got {red_stroke}"
+        );
+        assert_eq!(
+            outer_stroke_green, 0,
+            "{backend}: outer stroke pixels along top boundary must be red, not green"
+        );
+
+        let center = pixel_at(img, 30, 24);
+        assert!(
+            center[0] < 50,
+            "{backend}: interior center of fill-less union must not be filled red: {center:?}"
+        );
+
+        let mut green_inner = 0usize;
+        for y in 12..18 {
+            for x in 12..18 {
+                let px = pixel_at(img, x, y);
+                if px[1] > px[0] && px[1] > px[2] && px[3] > 0 {
+                    green_inner += 1;
+                }
+            }
+        }
+        assert!(
+            green_inner > 10,
+            "{backend}: expected green inner-shadow pixels near top-left interior edge, got {green_inner}"
+        );
+
+        let mut blue_drop = 0usize;
+        for y in 42..50 {
+            for x in 16..44 {
+                let px = pixel_at(img, x, y);
+                if px[2] > px[0] && px[2] > px[1] && px[3] > 0 {
+                    blue_drop += 1;
+                }
+            }
+        }
+        assert!(
+            blue_drop > 20,
+            "{backend}: expected blue drop-shadow pixels below union, got {blue_drop}"
+        );
+    };
+
+    let png = Rasterizer::new(&doc, &resolved, &assets, &shaper, &icons)
+        .render_node(&NodeId::new("bool-artboard"), &RasterOptions::default())
+        .expect("render fill-less boolean operation png");
+    assert_boolean_regions(&png.image, "PNG");
+
+    let svg = export_svg(
+        &doc,
+        &NodeId::new("bool-artboard"),
+        &resolved,
+        &shaper,
+        &icons,
+    )
+    .expect("export fill-less boolean operation svg");
+    roxmltree::Document::parse(&svg).expect("exported boolean SVG must be valid XML");
+    let svg_img = render_svg_to_rgba(&svg);
+    assert_boolean_regions(&svg_img, "SVG");
+}
+
+#[test]
+fn f59_boolean_vector_fallback_with_hidden_operands_renders_shadows_in_png_and_svg() {
+    let shaper = MockTextShaper::new();
+    let assets = MockAssets::new();
+    let icons = MockIcons;
+    let resolved = ResolvedView::default();
+
+    let mut doc = AkDesignDocument::default();
+    let mut artboard = make_node("bool-vec-artboard", NodeKind::Frame, 0.0, 0.0, 80.0, 80.0);
+    artboard.is_artboard = true;
+    artboard.clips_content = true;
+
+    let mut bool_node = make_node("bool-vec", NodeKind::BooleanOperation, 0.0, 0.0, 40.0, 40.0);
+    bool_node.parent = Some(artboard.id.clone());
+    bool_node.boolean_op = Some(BooleanOp::Union);
+    bool_node.vector = Some(VectorData {
+        path_commands: vec!["M 0 0 L 40 0 L 40 40 L 0 40 Z".to_owned()],
+        ..VectorData::default()
+    });
+    bool_node.strokes.push(Stroke {
+        paint: solid_paint(1.0, 0.0, 0.0, 1.0),
+        weight: 4.0,
+        align: StrokeAlign::Outside,
+        ..Stroke::default()
+    });
+    bool_node.effects.push(Effect {
+        visible: true,
+        blend_mode: BlendMode::Normal,
+        kind: EffectKind::DropShadow {
+            color: ColorRgba::new(0.0, 0.0, 1.0, 1.0),
+            offset_x: 0.0,
+            offset_y: 30.0,
+            radius: 0.0,
+            spread: 0.0,
+            show_shadow_behind_node: true,
+        },
+    });
+    bool_node.effects.push(Effect {
+        visible: true,
+        blend_mode: BlendMode::Normal,
+        kind: EffectKind::InnerShadow {
+            color: ColorRgba::new(0.0, 1.0, 0.0, 1.0),
+            offset_x: 8.0,
+            offset_y: 8.0,
+            radius: 0.0,
+            spread: 0.0,
+        },
+    });
+
+    let mut hidden_child = make_node("bool-vec-hidden", NodeKind::Rectangle, 0.0, 0.0, 40.0, 40.0);
+    hidden_child.visible = false;
+    hidden_child.parent = Some(bool_node.id.clone());
+    bool_node.children = vec![hidden_child.id.clone()];
+    artboard.children = vec![bool_node.id.clone()];
+
+    for node in [artboard, bool_node, hidden_child] {
+        doc.nodes.insert(node.id.clone(), node);
+    }
+
+    let assert_shadows = |img: &RgbaImage, backend: &str| {
+        let shadow = pixel_at(img, 20, 62);
+        assert!(
+            shadow[2] > 200 && shadow[0] < 40 && shadow[1] < 40 && shadow[3] > 200,
+            "{backend}: expected opaque blue drop shadow at (20, 62), got {shadow:?}"
+        );
+        let inner = pixel_at(img, 4, 4);
+        assert!(
+            inner[1] > 200 && inner[0] < 40 && inner[2] < 40 && inner[3] > 200,
+            "{backend}: expected opaque green inner shadow at (4, 4), got {inner:?}"
+        );
+    };
+
+    let png = Rasterizer::new(&doc, &resolved, &assets, &shaper, &icons)
+        .render_node(&NodeId::new("bool-vec-artboard"), &RasterOptions::default())
+        .expect("render vector-fallback boolean png");
+    assert_shadows(&png.image, "PNG");
+
+    let svg = export_svg(
+        &doc,
+        &NodeId::new("bool-vec-artboard"),
+        &resolved,
+        &shaper,
+        &icons,
+    )
+    .expect("export vector-fallback boolean svg");
+    roxmltree::Document::parse(&svg)
+        .expect("exported vector-fallback boolean SVG must be valid XML");
+    let svg_img = render_svg_to_rgba(&svg);
+    assert_shadows(&svg_img, "SVG");
+}
+
+#[test]
+fn f59_boolean_layer_blur_does_not_clip_offset_drop_shadow_in_svg() {
+    let shaper = MockTextShaper::new();
+    let assets = MockAssets::new();
+    let icons = MockIcons;
+    let resolved = ResolvedView::default();
+
+    let mut doc = AkDesignDocument::default();
+    let mut artboard = make_node("bool-blur-artboard", NodeKind::Frame, 0.0, 0.0, 80.0, 100.0);
+    artboard.is_artboard = true;
+    artboard.clips_content = true;
+
+    let mut bool_node = make_node(
+        "bool-blur",
+        NodeKind::BooleanOperation,
+        0.0,
+        0.0,
+        40.0,
+        40.0,
+    );
+    bool_node.parent = Some(artboard.id.clone());
+    bool_node.boolean_op = Some(BooleanOp::Union);
+    bool_node.strokes.push(Stroke {
+        paint: solid_paint(1.0, 0.0, 0.0, 1.0),
+        weight: 4.0,
+        align: StrokeAlign::Outside,
+        ..Stroke::default()
+    });
+    bool_node.effects.push(Effect {
+        visible: true,
+        blend_mode: BlendMode::Normal,
+        kind: EffectKind::DropShadow {
+            color: ColorRgba::new(0.0, 0.0, 1.0, 1.0),
+            offset_x: 0.0,
+            offset_y: 45.0,
+            radius: 0.0,
+            spread: 0.0,
+            show_shadow_behind_node: true,
+        },
+    });
+    bool_node.effects.push(Effect {
+        visible: true,
+        blend_mode: BlendMode::Normal,
+        kind: EffectKind::LayerBlur { radius: 2.0 },
+    });
+
+    let mut rect_a = make_node("bool-blur-a", NodeKind::Rectangle, 0.0, 0.0, 24.0, 40.0);
+    rect_a.parent = Some(bool_node.id.clone());
+    let mut rect_b = make_node("bool-blur-b", NodeKind::Rectangle, 16.0, 0.0, 24.0, 40.0);
+    rect_b.parent = Some(bool_node.id.clone());
+    bool_node.children = vec![rect_a.id.clone(), rect_b.id.clone()];
+    artboard.children = vec![bool_node.id.clone()];
+
+    for node in [artboard, bool_node, rect_a, rect_b] {
+        doc.nodes.insert(node.id.clone(), node);
+    }
+
+    let assert_shadow = |img: &RgbaImage, backend: &str| {
+        let shadow = pixel_at(img, 20, 62);
+        assert!(
+            shadow[2] > 200 && shadow[0] < 40 && shadow[1] < 40 && shadow[3] > 200,
+            "{backend}: expected opaque blue drop shadow at (20, 62), got {shadow:?}"
+        );
+    };
+
+    let png = Rasterizer::new(&doc, &resolved, &assets, &shaper, &icons)
+        .render_node(
+            &NodeId::new("bool-blur-artboard"),
+            &RasterOptions::default(),
+        )
+        .expect("render blurred boolean png");
+    assert_shadow(&png.image, "PNG");
+
+    let svg = export_svg(
+        &doc,
+        &NodeId::new("bool-blur-artboard"),
+        &resolved,
+        &shaper,
+        &icons,
+    )
+    .expect("export blurred boolean svg");
+    roxmltree::Document::parse(&svg).expect("exported blurred boolean SVG must be valid XML");
+    let svg_img = render_svg_to_rgba(&svg);
+    assert_shadow(&svg_img, "SVG");
 }

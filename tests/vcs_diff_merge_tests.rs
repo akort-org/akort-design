@@ -3509,3 +3509,77 @@ fn merge_plugin_data_repeated_records_preserves_deletion() {
         .expect("merged plugin_data present");
     assert_eq!(merged_recs, &vec![rec_a, rec_b]);
 }
+
+#[test]
+fn duplicate_source_id_does_not_silently_drop_nodes_in_diff_or_merge() {
+    let mut dup = sample_base_document();
+    dup.nodes
+        .get_mut(&NodeId::new("body"))
+        .expect("body")
+        .source_id = Some(SourceId::new("dashboard.header").expect("valid sid"));
+
+    let noop_diff = diff_documents(&dup, &dup);
+    assert!(
+        noop_diff.changes.is_empty(),
+        "identical documents with duplicate SourceId must diff cleanly without spurious changes"
+    );
+
+    let mut dup_edited = dup.clone();
+    dup_edited
+        .nodes
+        .get_mut(&NodeId::new("body"))
+        .expect("body")
+        .width = 777.0;
+    let edit_diff = diff_documents(&dup, &dup_edited);
+    assert!(
+        edit_diff
+            .changes
+            .iter()
+            .any(|c| c.kind == DiffKind::PropertyChanged
+                && c.node_id == "node:body"
+                && c.property.as_deref() == Some("width")),
+        "editing a node sharing a duplicate SourceId must not be masked by map overwrite"
+    );
+
+    assert!(
+        matches!(
+            merge_scenes(&dup, &dup, &dup),
+            Err(DesignError::Validation(_))
+        ),
+        "no-op merge of duplicate SourceId must not silently drop a colliding node"
+    );
+
+    let mut ours_repaired = dup.clone();
+    ours_repaired
+        .nodes
+        .get_mut(&NodeId::new("body"))
+        .expect("body")
+        .source_id = Some(SourceId::new("dashboard.body").expect("valid sid"));
+    let mut theirs_edited = dup.clone();
+    theirs_edited
+        .nodes
+        .get_mut(&NodeId::new("header"))
+        .expect("header")
+        .width = 999.0;
+
+    let repaired = merge_scenes(&dup, &ours_repaired, &theirs_edited)
+        .expect("repairing duplicate SourceId while sibling changes must merge cleanly");
+    assert!(repaired.conflicts.is_empty());
+    assert_eq!(repaired.document.nodes.len(), dup.nodes.len());
+    let merged_header = repaired
+        .document
+        .nodes
+        .get(&NodeId::new("header"))
+        .expect("header");
+    assert!((merged_header.width - 999.0).abs() < f32::EPSILON);
+    let merged_body = repaired
+        .document
+        .nodes
+        .get(&NodeId::new("body"))
+        .expect("body");
+    assert_eq!(
+        merged_body.source_id.as_ref().map(SourceId::as_str),
+        Some("dashboard.body")
+    );
+    validate_document_invariants(&repaired.document).expect("repaired merge must be valid");
+}

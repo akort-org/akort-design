@@ -3311,3 +3311,365 @@ fn empty_slot_fill_records_override_and_omits_default_on_expand() {
         "explicitly emptied body slot must omit card.default-body on expand"
     );
 }
+
+#[test]
+fn page_root_ordering_preserves_interleaved_screens_and_off_artboard_layers() {
+    let dir = TempDir::new().expect("temp dir");
+    let fs = JailedFs::new(dir.path()).expect("jailed fs");
+    let parser = JsonMockParser;
+
+    let manifest_with_order = r#"
+name = "page-root-order-test"
+
+[page_root_order]
+"pages/main.akdesign" = ["screen.a", "page.note", "screen.b"]
+"#;
+    fs.write_atomic(MANIFEST_FILE, manifest_with_order.as_bytes())
+        .expect("write manifest with page_root_order");
+
+    let mut screen_a_board = make_artboard("screen.a", "Screen A");
+    screen_a_board.order_key = "000000".to_owned();
+    let screen_a = ParsedModule {
+        kind: ModuleKind::Screen,
+        document: AkDesignDocument {
+            nodes: BTreeMap::from([(screen_a_board.id.clone(), screen_a_board)]),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    write_module(&fs, "screens/a.akdesign", &screen_a);
+
+    let mut screen_b_board = make_artboard("screen.b", "Screen B");
+    screen_b_board.order_key = "000000".to_owned();
+    let screen_b = ParsedModule {
+        kind: ModuleKind::Screen,
+        document: AkDesignDocument {
+            nodes: BTreeMap::from([(screen_b_board.id.clone(), screen_b_board)]),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    write_module(&fs, "screens/b.akdesign", &screen_b);
+
+    let mut off_artboard = make_node("page.note", NodeKind::Text, "Off-Artboard Note");
+    off_artboard.order_key = "000000".to_owned();
+    let page = ParsedModule {
+        kind: ModuleKind::Page,
+        uses: vec![
+            UseDecl {
+                module_path: "screens/a.akdesign".to_owned(),
+                alias: "a".to_owned(),
+                span: None,
+            },
+            UseDecl {
+                module_path: "screens/b.akdesign".to_owned(),
+                alias: "b".to_owned(),
+                span: None,
+            },
+        ],
+        document: AkDesignDocument {
+            pages: vec![PageMeta {
+                id: NodeId::new("page.main"),
+                name: "Main".to_owned(),
+                background: None,
+                root_children: vec![NodeId::new("page.note")],
+            }],
+            nodes: BTreeMap::from([(off_artboard.id.clone(), off_artboard)]),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    write_module(&fs, "pages/main.akdesign", &page);
+
+    let expected = vec![
+        NodeId::new("screen.a"),
+        NodeId::new("page.note"),
+        NodeId::new("screen.b"),
+    ];
+
+    let graph = load_project_graph(&fs, &parser, MANIFEST_FILE, ParseMode::Strict)
+        .expect("load project graph with page_root_order");
+    let linked = link_project(graph).expect("link project with page_root_order");
+    assert_eq!(linked.document.pages[0].root_children, expected);
+
+    // Without page_root_order, parser-synthesized 6-digit order keys preserve default order.
+    fs.write_atomic(MANIFEST_FILE, b"name = \"page-root-order-test\"\n")
+        .expect("write manifest without page_root_order");
+    let synth_graph = load_project_graph(&fs, &parser, "pages/main.akdesign", ParseMode::Strict)
+        .expect("load project graph with synthesized keys");
+    let synth_linked = link_project(synth_graph).expect("link project with synthesized keys");
+    assert_eq!(
+        synth_linked.document.pages[0].root_children,
+        vec![
+            NodeId::new("page.note"),
+            NodeId::new("screen.a"),
+            NodeId::new("screen.b"),
+        ]
+    );
+
+    // Without page_root_order, real persisted fractional order keys restore interleaved order.
+    let mut screen_a_frac = make_artboard("screen.a", "Screen A");
+    screen_a_frac.order_key = "H".to_owned();
+    write_module(
+        &fs,
+        "screens/a.akdesign",
+        &ParsedModule {
+            kind: ModuleKind::Screen,
+            document: AkDesignDocument {
+                nodes: BTreeMap::from([(screen_a_frac.id.clone(), screen_a_frac)]),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+
+    let mut screen_b_frac = make_artboard("screen.b", "Screen B");
+    screen_b_frac.order_key = "X".to_owned();
+    write_module(
+        &fs,
+        "screens/b.akdesign",
+        &ParsedModule {
+            kind: ModuleKind::Screen,
+            document: AkDesignDocument {
+                nodes: BTreeMap::from([(screen_b_frac.id.clone(), screen_b_frac)]),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+
+    let mut off_artboard_frac = make_node("page.note", NodeKind::Text, "Off-Artboard Note");
+    off_artboard_frac.order_key = "P".to_owned();
+    write_module(
+        &fs,
+        "pages/main.akdesign",
+        &ParsedModule {
+            kind: ModuleKind::Page,
+            uses: vec![
+                UseDecl {
+                    module_path: "screens/a.akdesign".to_owned(),
+                    alias: "a".to_owned(),
+                    span: None,
+                },
+                UseDecl {
+                    module_path: "screens/b.akdesign".to_owned(),
+                    alias: "b".to_owned(),
+                    span: None,
+                },
+            ],
+            document: AkDesignDocument {
+                pages: vec![PageMeta {
+                    id: NodeId::new("page.main"),
+                    name: "Main".to_owned(),
+                    background: None,
+                    root_children: vec![NodeId::new("page.note")],
+                }],
+                nodes: BTreeMap::from([(off_artboard_frac.id.clone(), off_artboard_frac)]),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+
+    let frac_graph = load_project_graph(&fs, &parser, "pages/main.akdesign", ParseMode::Strict)
+        .expect("load project graph with fractional keys");
+    let frac_linked = link_project(frac_graph).expect("link project with fractional keys");
+    assert_eq!(frac_linked.document.pages[0].root_children, expected);
+}
+
+#[test]
+fn empty_slot_declared_in_nested_frame_anchors_position_and_expands_in_container() {
+    let dir = TempDir::new().expect("temp dir");
+    let fs = JailedFs::new(dir.path()).expect("jailed fs");
+    let parser = JsonMockParser;
+
+    fs.write_atomic(MANIFEST_FILE, b"name = \"nested-empty-slot-test\"\n")
+        .expect("manifest");
+
+    let mut card = make_node("card.root", NodeKind::Component, "Card");
+    card.children = vec![NodeId::new("card.body-wrap")];
+
+    let mut body_wrap = make_node("card.body-wrap", NodeKind::Frame, "BodyWrap");
+    body_wrap.parent = Some(NodeId::new("card.root"));
+    body_wrap.children = vec![
+        NodeId::new("card.default-header"),
+        NodeId::new("card.default-footer"),
+    ];
+
+    let mut default_header = make_node("card.default-header", NodeKind::Text, "Default Header");
+    default_header.parent = Some(NodeId::new("card.body-wrap"));
+    default_header.order_key = "H".to_owned();
+    default_header.text = Some(TextData {
+        content: "Default Header".to_owned(),
+        ..Default::default()
+    });
+
+    let mut default_footer = make_node("card.default-footer", NodeKind::Text, "Default Footer");
+    default_footer.parent = Some(NodeId::new("card.body-wrap"));
+    default_footer.order_key = "X".to_owned();
+    default_footer.text = Some(TextData {
+        content: "Default Footer".to_owned(),
+        ..Default::default()
+    });
+
+    let comp_mod = ParsedModule {
+        kind: ModuleKind::Component,
+        slots: BTreeMap::from([(
+            NodeId::new("card.body-wrap"),
+            vec![
+                SlotDecl {
+                    name: "header".to_owned(),
+                    default_children: vec![NodeId::new("card.default-header")],
+                },
+                SlotDecl {
+                    name: "body".to_owned(),
+                    default_children: Vec::new(),
+                },
+                SlotDecl {
+                    name: "footer".to_owned(),
+                    default_children: vec![NodeId::new("card.default-footer")],
+                },
+            ],
+        )]),
+        document: AkDesignDocument {
+            nodes: BTreeMap::from([
+                (card.id.clone(), card),
+                (body_wrap.id.clone(), body_wrap),
+                (default_header.id.clone(), default_header),
+                (default_footer.id.clone(), default_footer),
+            ]),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    write_module(&fs, "components/card.akdesign", &comp_mod);
+
+    let mut board = make_artboard("home.board", "Home");
+    board.children = vec![
+        NodeId::new("home.card-filled"),
+        NodeId::new("home.card-unfilled"),
+    ];
+
+    let mut inst_filled = make_node("home.card-filled", NodeKind::Instance, "Filled Card");
+    inst_filled.parent = Some(NodeId::new("home.board"));
+    inst_filled.component_id = Some(NodeId::new("card::Card"));
+
+    let mut inst_unfilled = make_node("home.card-unfilled", NodeKind::Instance, "Unfilled Card");
+    inst_unfilled.parent = Some(NodeId::new("home.board"));
+    inst_unfilled.component_id = Some(NodeId::new("card::Card"));
+
+    let mut custom_body = make_node("home.custom-body", NodeKind::Text, "Custom Body");
+    custom_body.text = Some(TextData {
+        content: "Injected Body".to_owned(),
+        ..Default::default()
+    });
+
+    let screen = ParsedModule {
+        kind: ModuleKind::Screen,
+        uses: vec![UseDecl {
+            module_path: "components/card.akdesign".to_owned(),
+            alias: "card".to_owned(),
+            span: None,
+        }],
+        slot_fills: BTreeMap::from([(
+            NodeId::new("home.card-filled"),
+            vec![SlotFill {
+                slot_name: "body".to_owned(),
+                children: vec![NodeId::new("home.custom-body")],
+            }],
+        )]),
+        document: AkDesignDocument {
+            nodes: BTreeMap::from([
+                (board.id.clone(), board),
+                (inst_filled.id.clone(), inst_filled),
+                (inst_unfilled.id.clone(), inst_unfilled),
+                (custom_body.id.clone(), custom_body),
+            ]),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    write_module(&fs, "screens/home.akdesign", &screen);
+
+    let graph = load_project_graph(&fs, &parser, "screens/home.akdesign", ParseMode::Strict)
+        .expect("load nested empty slot graph");
+    let linked = link_project(graph).expect("link nested empty slot project");
+
+    let linked_wrap = linked
+        .document
+        .nodes
+        .get(&NodeId::new("card.body-wrap"))
+        .expect("linked body-wrap");
+    let anchor_target = format!(
+        "{}body",
+        akort_design::scene::tree::SLOT_ANCHOR_OVERRIDE_PREFIX
+    );
+    let anchor_key = linked_wrap
+        .instance_overrides
+        .iter()
+        .find_map(|ov| {
+            if ov.target_path == anchor_target {
+                match &ov.value {
+                    OverrideValue::Property(serde_json::Value::String(k)) => Some(k.as_str()),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        })
+        .expect("linked card.body-wrap must preserve __akort_slot_anchor__:body override");
+    assert!(
+        akort_design::scene::is_valid_order_key(anchor_key),
+        "anchor key must be a valid fractional order key, got {anchor_key:?}"
+    );
+    assert!(
+        "H" < anchor_key && anchor_key < "X",
+        "anchor key {anchor_key:?} must sort strictly between \"H\" and \"X\""
+    );
+
+    let expanded =
+        akort_design::scene::expand_scene(&linked.document, &linked.document.pages[0].id)
+            .expect("expand scene with nested empty slot");
+
+    let filled_root_occ = akort_design::ir::OccurrenceId::new("home.board/home.card-filled");
+    let filled_wrap_occ =
+        akort_design::ir::OccurrenceId::new("home.board/home.card-filled/card.body-wrap");
+    assert_eq!(
+        expanded[&filled_root_occ].children,
+        vec![filled_wrap_occ.clone()],
+        "filled empty slot must not leak to the instance root"
+    );
+    assert_eq!(
+        expanded[&filled_wrap_occ].children,
+        vec![
+            akort_design::ir::OccurrenceId::new(
+                "home.board/home.card-filled/card.body-wrap/card.default-header"
+            ),
+            akort_design::ir::OccurrenceId::new(
+                "home.board/home.card-filled/card.body-wrap/home.custom-body"
+            ),
+            akort_design::ir::OccurrenceId::new(
+                "home.board/home.card-filled/card.body-wrap/card.default-footer"
+            ),
+        ]
+    );
+
+    let unfilled_root_occ = akort_design::ir::OccurrenceId::new("home.board/home.card-unfilled");
+    let unfilled_wrap_occ =
+        akort_design::ir::OccurrenceId::new("home.board/home.card-unfilled/card.body-wrap");
+    assert_eq!(
+        expanded[&unfilled_root_occ].children,
+        vec![unfilled_wrap_occ.clone()]
+    );
+    assert_eq!(
+        expanded[&unfilled_wrap_occ].children,
+        vec![
+            akort_design::ir::OccurrenceId::new(
+                "home.board/home.card-unfilled/card.body-wrap/card.default-header"
+            ),
+            akort_design::ir::OccurrenceId::new(
+                "home.board/home.card-unfilled/card.body-wrap/card.default-footer"
+            ),
+        ]
+    );
+}

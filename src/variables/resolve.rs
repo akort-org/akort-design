@@ -765,11 +765,22 @@ fn effective_modes_for_occurrence(
     };
 
     for chain_occ in occ_chain.into_iter().rev() {
-        if let Some(inst) = instances.get(&chain_occ)
-            && !inst.effective_node.pinned_modes.is_empty()
-        {
-            let ctx = format!("occurrence `{chain_occ}` pinned_modes");
-            apply_mode_map(doc, &inst.effective_node.pinned_modes, &mut modes, &ctx)?;
+        if let Some(inst) = instances.get(&chain_occ) {
+            if !inst.effective_node.pinned_modes.is_empty() {
+                let ctx = format!("occurrence `{chain_occ}` pinned_modes");
+                apply_mode_map(doc, &inst.effective_node.pinned_modes, &mut modes, &ctx)?;
+            }
+            if inst.effective_node.kind == NodeKind::Instance
+                && let Some(comp_id) = inst
+                    .component_id
+                    .as_ref()
+                    .or(inst.effective_node.component_id.as_ref())
+                && let Some(comp_node) = doc.nodes.get(comp_id)
+                && !comp_node.pinned_modes.is_empty()
+            {
+                let ctx = format!("node `{comp_id}` pinned_modes");
+                apply_mode_map(doc, &comp_node.pinned_modes, &mut modes, &ctx)?;
+            }
         }
     }
 
@@ -892,6 +903,104 @@ pub fn resolve_document_bindings(
     Ok((resolved_tokens, resolved_bindings))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn collect_expanded_node_defs(
+    ctx: &ResolveCtx<'_>,
+    occ_id: &OccurrenceId,
+    node_id: &NodeId,
+    inherited_modes: &BTreeMap<String, String>,
+    bindings: &mut BTreeMap<OccurrenceId, BTreeMap<String, VariableValue>>,
+    pinned_cols: &mut BTreeSet<String>,
+    queue: &mut VecDeque<(String, BTreeMap<String, String>)>,
+    used_style_modes: &mut BTreeMap<String, BTreeMap<String, String>>,
+    visiting: &mut BTreeSet<NodeId>,
+    visited_count: &mut usize,
+) -> DesignResult<()> {
+    if *visited_count >= MAX_NODES || !visiting.insert(node_id.clone()) {
+        return Ok(());
+    }
+    let Some(node) = ctx.doc.nodes.get(node_id) else {
+        visiting.remove(node_id);
+        return Ok(());
+    };
+    *visited_count += 1;
+
+    for col in node.pinned_modes.keys() {
+        if let Some((col_key, _)) = find_collection(ctx.doc, col) {
+            pinned_cols.insert(col_key.to_owned());
+        }
+    }
+    let mut node_modes = inherited_modes.clone();
+    if !node.pinned_modes.is_empty() {
+        let label = format!("node `{node_id}` pinned_modes");
+        apply_mode_map(ctx.doc, &node.pinned_modes, &mut node_modes, &label)?;
+    }
+
+    let mut node_used_tokens = BTreeSet::new();
+    let mut node_used_styles = BTreeSet::new();
+    let (props, _) = ctx.resolve_node_bindings(
+        node,
+        &node_modes,
+        &mut node_used_tokens,
+        &mut node_used_styles,
+    )?;
+    if !props.is_empty() {
+        let entry = bindings.entry(occ_id.clone()).or_default();
+        for (k, v) in props {
+            entry.entry(k).or_insert(v);
+        }
+    }
+    for tok in node_used_tokens {
+        queue.push_back((tok, node_modes.clone()));
+    }
+    for style_key in node_used_styles {
+        used_style_modes
+            .entry(style_key)
+            .or_insert_with(|| node_modes.clone());
+    }
+
+    // Component root merges with or_insert so already-recorded instance bindings win.
+    if node.kind == NodeKind::Instance
+        && let Some(comp_id) = &node.component_id
+        && ctx.doc.nodes.contains_key(comp_id)
+    {
+        collect_expanded_node_defs(
+            ctx,
+            occ_id,
+            comp_id,
+            &node_modes,
+            bindings,
+            pinned_cols,
+            queue,
+            used_style_modes,
+            visiting,
+            visited_count,
+        )?;
+    }
+
+    for child_id in &node.children {
+        if *visited_count >= MAX_NODES {
+            break;
+        }
+        let child_occ = occ_id.child(child_id.as_str());
+        collect_expanded_node_defs(
+            ctx,
+            &child_occ,
+            child_id,
+            &node_modes,
+            bindings,
+            pinned_cols,
+            queue,
+            used_style_modes,
+            visiting,
+            visited_count,
+        )?;
+    }
+
+    visiting.remove(node_id);
+    Ok(())
+}
+
 pub fn get_variable_defs(
     doc: &AkDesignDocument,
     node_id: Option<&str>,
@@ -952,8 +1061,17 @@ pub fn get_variable_defs(
             }
             Some(raw_id) => {
                 let root_id = find_node_id(doc, raw_id)?;
-                let root_modes =
+                let mut root_modes =
                     effective_modes_with_parent_map(doc, &root_id, overlay, &parent_map)?;
+                if let Some(root_node) = doc.nodes.get(&root_id)
+                    && root_node.kind == NodeKind::Instance
+                    && let Some(comp_id) = &root_node.component_id
+                    && let Some(comp_node) = doc.nodes.get(comp_id)
+                    && !comp_node.pinned_modes.is_empty()
+                {
+                    let label = format!("node `{comp_id}` pinned_modes");
+                    apply_mode_map(doc, &comp_node.pinned_modes, &mut root_modes, &label)?;
+                }
                 let subtree = collect_subtree_ids(doc, &root_id)?;
 
                 let mut queue: VecDeque<(String, BTreeMap<String, String>)> = VecDeque::new();
@@ -961,6 +1079,8 @@ pub fn get_variable_defs(
                     BTreeMap::new();
                 let mut bindings = BTreeMap::new();
                 let mut pinned_cols = BTreeSet::new();
+                let mut visiting = BTreeSet::new();
+                let mut visited_count = 0usize;
                 for nid in &subtree {
                     let node = &doc.nodes[nid];
                     for col in node.pinned_modes.keys() {
@@ -970,6 +1090,7 @@ pub fn get_variable_defs(
                     }
                     let node_modes =
                         effective_modes_with_parent_map(doc, nid, overlay, &parent_map)?;
+                    let occ_id = OccurrenceId::new(nid.as_str());
                     let mut node_used_tokens = BTreeSet::new();
                     let mut node_used_styles = BTreeSet::new();
                     let (props, _) = ctx.resolve_node_bindings(
@@ -979,7 +1100,7 @@ pub fn get_variable_defs(
                         &mut node_used_styles,
                     )?;
                     if !props.is_empty() {
-                        bindings.insert(OccurrenceId::new(nid.as_str()), props);
+                        bindings.insert(occ_id.clone(), props);
                     }
                     for tok in node_used_tokens {
                         queue.push_back((tok, node_modes.clone()));
@@ -988,6 +1109,26 @@ pub fn get_variable_defs(
                         used_style_modes
                             .entry(style_key)
                             .or_insert_with(|| node_modes.clone());
+                    }
+                    if node.kind == NodeKind::Instance
+                        && let Some(comp_id) = &node.component_id
+                        && doc.nodes.contains_key(comp_id)
+                    {
+                        visiting.insert(nid.clone());
+                        let res = collect_expanded_node_defs(
+                            &ctx,
+                            &occ_id,
+                            comp_id,
+                            &node_modes,
+                            &mut bindings,
+                            &mut pinned_cols,
+                            &mut queue,
+                            &mut used_style_modes,
+                            &mut visiting,
+                            &mut visited_count,
+                        );
+                        visiting.remove(nid);
+                        res?;
                     }
                 }
 

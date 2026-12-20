@@ -2994,7 +2994,7 @@ fn project_node_record_from_nc(
             .and_then(KiwiValue::as_str)
         {
             Some("STRETCH") => Some(Align::Stretch),
-            Some("SPACE_BETWEEN") => Some(Align::Center),
+            Some("SPACE_BETWEEN") => Some(Align::SpaceBetween),
             _ => None,
         };
         let (grid_columns, grid_rows) = if layout_mode == LayoutMode::Grid {
@@ -4006,8 +4006,10 @@ pub fn import_fig_with_budget(
 
     // Pass 4: assign NodeIds for canvases and scene nodes, and index parent->children ordering.
     let mut guid_to_node_id: BTreeMap<WireGuid, NodeId> = BTreeMap::new();
+    let mut guid_to_source_id: BTreeMap<WireGuid, Option<SourceId>> = BTreeMap::new();
     let mut guid_to_nc: BTreeMap<WireGuid, &KiwiValue> = BTreeMap::new();
     let mut used_node_ids: BTreeSet<NodeId> = BTreeSet::new();
+    let mut used_source_ids: BTreeSet<SourceId> = BTreeSet::new();
     let mut canvas_entries: Vec<(String, WireGuid, NodeId)> = Vec::new();
     let mut children_by_parent: BTreeMap<WireGuid, Vec<(String, WireGuid)>> = BTreeMap::new();
 
@@ -4034,19 +4036,31 @@ pub fn import_fig_with_budget(
         let plugins = plugin_data_from_nc(nc);
         let semantic_id =
             read_akort_plugin(&plugins, AKORT_SEMANTIC_ID_KEY).and_then(|s| SourceId::new(s).ok());
-        let candidate_id = semantic_id.as_ref().map_or_else(
-            || NodeId::new(guid.to_string()),
-            |sid| NodeId::from(sid.clone()),
-        );
-        let node_id = if used_node_ids.insert(candidate_id.clone()) {
-            candidate_id
-        } else {
-            let fallback = NodeId::new(guid.to_string());
-            used_node_ids.insert(fallback.clone());
-            fallback
+        let (node_id, resolved_source_id) = match semantic_id {
+            Some(sid) => {
+                let candidate_id = NodeId::from(sid.clone());
+                if !used_source_ids.contains(&sid) && !used_node_ids.contains(&candidate_id) {
+                    used_source_ids.insert(sid.clone());
+                    used_node_ids.insert(candidate_id.clone());
+                    (candidate_id, Some(sid))
+                } else {
+                    let disambiguated_sid =
+                        disambiguate_source_id(&sid, guid, &used_source_ids, &used_node_ids);
+                    let fallback_id = NodeId::from(disambiguated_sid.clone());
+                    used_source_ids.insert(disambiguated_sid.clone());
+                    used_node_ids.insert(fallback_id.clone());
+                    (fallback_id, Some(disambiguated_sid))
+                }
+            }
+            None => {
+                let fallback = NodeId::new(guid.to_string());
+                used_node_ids.insert(fallback.clone());
+                (fallback, None)
+            }
         };
 
         guid_to_node_id.insert(guid, node_id.clone());
+        guid_to_source_id.insert(guid, resolved_source_id);
         guid_to_nc.insert(guid, nc);
         preserved.source_to_wire.insert(node_id.clone(), guid);
 
@@ -4195,7 +4209,7 @@ pub fn import_fig_with_budget(
                     == Some("SECTION")
         });
 
-        let record = project_node_record_from_nc(
+        let mut record = project_node_record_from_nc(
             nc,
             guid,
             node_id.clone(),
@@ -4208,6 +4222,9 @@ pub fn import_fig_with_budget(
             &proj_ctx,
             blob_lookup,
         );
+        if let Some(resolved_sid) = guid_to_source_id.get(&guid) {
+            record.source_id = resolved_sid.clone();
+        }
         doc.nodes.insert(node_id, record);
         pending_preserved_captures.push((guid, nc));
     }
@@ -4423,6 +4440,27 @@ fn should_omit_default(
         .is_some_and(|mask| mask.omitted_fields.contains(field))
 }
 
+const INVALIDATED_STALE_UNMODELED_FIELDS: &[&str] =
+    &["derivedTextData", "size", "transform", "textData"];
+
+fn disambiguate_source_id(
+    base: &SourceId,
+    guid: WireGuid,
+    used_source_ids: &BTreeSet<SourceId>,
+    used_node_ids: &BTreeSet<NodeId>,
+) -> SourceId {
+    let stem = format!("{}-g{}-{}", base.as_str(), guid.session_id, guid.local_id);
+    let mut candidate = SourceId::new_unchecked(stem.clone());
+    let mut suffix = 2_u32;
+    while used_source_ids.contains(&candidate)
+        || used_node_ids.contains(&NodeId::from(candidate.clone()))
+    {
+        candidate = SourceId::new_unchecked(format!("{stem}-{suffix}"));
+        suffix = suffix.saturating_add(1);
+    }
+    candidate
+}
+
 fn apply_preserved_unmodeled(
     map: &mut BTreeMap<String, KiwiValue>,
     preserved: Option<&PreservedFigData>,
@@ -4430,14 +4468,13 @@ fn apply_preserved_unmodeled(
     invalidated: bool,
     schema: &KiwiSchema,
 ) {
-    if invalidated {
-        return;
-    }
     let Some(unmodeled) = preserved.and_then(|p| p.node_unmodeled_fields.get(&guid)) else {
         return;
     };
     for (field_name, json_val) in unmodeled {
-        if map.contains_key(field_name) {
+        if map.contains_key(field_name)
+            || (invalidated && INVALIDATED_STALE_UNMODELED_FIELDS.contains(&field_name.as_str()))
+        {
             continue;
         }
         if let Some(field) = schema.field_of("NodeChange", field_name)
@@ -6554,7 +6591,7 @@ pub fn compile_fig_with_budget(
                     if let Some(ac) = al.align_content {
                         let wire_ac = match ac {
                             Align::Stretch => "STRETCH",
-                            Align::Center => "SPACE_BETWEEN",
+                            Align::SpaceBetween => "SPACE_BETWEEN",
                             _ => "AUTO",
                         };
                         nc.insert(
@@ -7127,6 +7164,7 @@ pub fn compile_fig_with_budget(
                     .and_then(|p| p.plugin_data.get(&guid))
                     .cloned()
                     .unwrap_or_default();
+                plugins.retain(|r| r.plugin_id != AKORT_PLUGIN_ID);
                 if let Some(sid) = &node.source_id {
                     upsert_akort_plugin(
                         &mut plugins,
@@ -7159,9 +7197,6 @@ pub fn compile_fig_with_budget(
                 }
                 if node.flip_x && node.flip_y {
                     upsert_akort_plugin(&mut plugins, AKORT_FLIP_KEY, "xy".to_owned());
-                } else {
-                    plugins
-                        .retain(|r| !(r.plugin_id == AKORT_PLUGIN_ID && r.key == AKORT_FLIP_KEY));
                 }
                 emit_plugin_and_shared_data(
                     &mut nc,

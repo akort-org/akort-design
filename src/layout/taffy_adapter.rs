@@ -8,14 +8,16 @@ use taffy::style::{
     JustifyContent, LengthPercentageAuto, Position, Style,
 };
 use taffy::style_helpers::{TaffyAuto, auto, flex, length, line, max_content, span};
-use taffy::{LayoutInput, LayoutOutput, NodeId as TaffyNodeId, TaffyTree, compute_leaf_layout};
+use taffy::{
+    Baselines, LayoutInput, LayoutOutput, NodeId as TaffyNodeId, TaffyTree, compute_leaf_layout,
+};
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    AkDesignDocument, Align, AutoLayout, ConstraintAxis, CornerRadii, GridTrack, Justify,
-    LayoutBox, LayoutMode, NodeId, NodeKind, NodeRecord, OccurrenceId, Padding,
-    ResolvedStyleSnapshot, ResolvedView, SizingMode, TextAutoResize, TextData, Transform2D,
-    VariableValue,
+    AkDesignDocument, Align, AutoLayout, BlendMode, ColorRgba, ConstraintAxis, CornerRadii,
+    GridTrack, Justify, LayoutBox, LayoutMode, NodeId, NodeKind, NodeRecord, OccurrenceId, Padding,
+    Paint, PaintKind, ResolvedStyleSnapshot, ResolvedView, SizingMode, Stroke, TextAutoResize,
+    TextData, Transform2D, VariableValue,
 };
 use crate::layout::bounds::{
     apply_constraints, build_local_transform2d, compose_transform2d,
@@ -923,24 +925,207 @@ fn resolve_child_occurrence(
     flat_id
 }
 
+fn is_stroke_style_slot(key: &str) -> bool {
+    matches!(key, "stroke" | "strokes" | "stroke_style" | "strokeStyle")
+}
+
+fn first_visible_solid_color(paints: &[Paint]) -> Option<ColorRgba> {
+    for paint in paints {
+        if !paint.visible {
+            continue;
+        }
+        if let PaintKind::Solid { color, .. } = paint.kind {
+            let mut c = color;
+            c.a = (c.a * paint.opacity).clamp(0.0, 1.0);
+            return Some(c);
+        }
+    }
+    None
+}
+
+fn parse_indexed_suffix<'a>(key: &'a str, prefix: &str) -> Option<(usize, &'a str)> {
+    let rest = key.strip_prefix(prefix)?.strip_prefix('[')?;
+    let (idx_str, tail) = rest.split_once(']')?;
+    let idx = idx_str.parse::<usize>().ok()?;
+    Some((idx, tail))
+}
+
+fn apply_paint_color(paint: &mut Paint, color: ColorRgba) {
+    if let PaintKind::Solid { color: c, .. } = &mut paint.kind {
+        *c = color;
+    }
+}
+
+fn apply_paint_stop_color(paint: &mut Paint, stop_idx: usize, color: ColorRgba) {
+    match &mut paint.kind {
+        PaintKind::GradientLinear { stops, .. }
+        | PaintKind::GradientRadial { stops, .. }
+        | PaintKind::GradientAngular { stops, .. }
+        | PaintKind::GradientDiamond { stops, .. } => {
+            if let Some(stop) = stops.get_mut(stop_idx) {
+                stop.color = color;
+            }
+        }
+        _ => {}
+    }
+}
+
 fn apply_resolved_style_to_node(
     node: &mut Cow<'_, NodeRecord>,
     styles: &BTreeMap<String, ResolvedStyleSnapshot>,
 ) {
-    if node.text.is_none() {
+    if styles.is_empty() {
         return;
     }
-    let snapshot = styles
-        .get("text")
-        .or_else(|| styles.get("text_style"))
-        .or_else(|| styles.get("style"))
-        .or_else(|| styles.values().find(|s| s.text_style.is_some()));
-    if let Some(ts) = snapshot.and_then(|s| s.text_style.as_ref())
-        && ts.font_size.is_finite()
-        && ts.font_size > 0.0
-        && let Some(text) = &mut node.to_mut().text
-    {
-        text.default_style.font_size = ts.font_size;
+
+    let fill_snapshot = ["fill", "fills", "fill_style", "fillStyle", "paint"]
+        .into_iter()
+        .find_map(|k| styles.get(k).filter(|s| !s.paints.is_empty()))
+        .or_else(|| {
+            styles
+                .iter()
+                .find(|(k, s)| {
+                    !is_stroke_style_slot(k) && s.style_kind == "paint" && !s.paints.is_empty()
+                })
+                .map(|(_, s)| s)
+        });
+    if let Some(snapshot) = fill_snapshot {
+        node.to_mut().fills = snapshot.paints.clone();
+        if node.text.is_some()
+            && let Some(solid_color) = first_visible_solid_color(&snapshot.paints)
+            && let Some(text) = &mut node.to_mut().text
+        {
+            text.default_style.color = Some(solid_color);
+        }
+    }
+
+    let stroke_snapshot = ["stroke", "strokes", "stroke_style", "strokeStyle"]
+        .into_iter()
+        .find_map(|k| styles.get(k).filter(|s| !s.paints.is_empty()));
+    if let Some(snapshot) = stroke_snapshot {
+        let existing = std::mem::take(&mut node.to_mut().strokes);
+        let fallback = existing.last().cloned().unwrap_or_else(|| Stroke {
+            weight: 1.0,
+            ..Stroke::default()
+        });
+        node.to_mut().strokes = snapshot
+            .paints
+            .iter()
+            .enumerate()
+            .map(|(i, paint)| {
+                let mut stroke = existing.get(i).cloned().unwrap_or_else(|| fallback.clone());
+                stroke.paint = paint.clone();
+                stroke
+            })
+            .collect();
+    }
+
+    let effect_snapshot = ["effect", "effects", "effect_style", "effectStyle"]
+        .into_iter()
+        .find_map(|k| styles.get(k).filter(|s| !s.effects.is_empty()))
+        .or_else(|| {
+            styles
+                .values()
+                .find(|s| s.style_kind == "effect" && !s.effects.is_empty())
+        });
+    if let Some(snapshot) = effect_snapshot {
+        node.to_mut().effects = snapshot.effects.clone();
+    }
+
+    if node.text.is_some() {
+        let text_snapshot = ["text", "text_style", "textStyle", "style"]
+            .into_iter()
+            .find_map(|k| styles.get(k).filter(|s| s.text_style.is_some()))
+            .or_else(|| styles.values().find(|s| s.text_style.is_some()));
+        if let Some(ts) = text_snapshot.and_then(|s| s.text_style.as_ref())
+            && let Some(text) = &mut node.to_mut().text
+        {
+            if !ts.font.family.is_empty() {
+                text.default_style.font = ts.font.clone();
+            }
+            if ts.font_size.is_finite() && ts.font_size > 0.0 {
+                text.default_style.font_size = ts.font_size;
+            }
+            text.default_style.line_height = ts.line_height;
+            text.default_style.letter_spacing = ts.letter_spacing;
+            if let Some(c) = ts.color {
+                text.default_style.color = Some(c);
+            }
+            text.default_style.text_case = ts.text_case;
+            text.default_style.decoration = ts.decoration;
+            if !ts.opentype_features.is_empty() {
+                text.default_style.opentype_features = ts.opentype_features.clone();
+            }
+        }
+    }
+}
+
+fn apply_color_value_binding(node: &mut Cow<'_, NodeRecord>, key: &str, color: ColorRgba) {
+    match key {
+        "text.color" | "color" => {
+            if node.text.is_some()
+                && let Some(text) = &mut node.to_mut().text
+            {
+                text.default_style.color = Some(color);
+            }
+        }
+        "fill" | "fills" | "fill.color" => {
+            if let Some(idx) = node
+                .fills
+                .iter()
+                .position(|p| matches!(p.kind, PaintKind::Solid { .. }))
+            {
+                apply_paint_color(&mut node.to_mut().fills[idx], color);
+            } else if node.fills.is_empty() {
+                node.to_mut().fills.push(Paint {
+                    visible: true,
+                    opacity: 1.0,
+                    blend_mode: BlendMode::Normal,
+                    kind: PaintKind::Solid {
+                        color,
+                        token_ref: None,
+                    },
+                });
+            }
+        }
+        "stroke" | "strokes" | "stroke.color" => {
+            if let Some(idx) = node
+                .strokes
+                .iter()
+                .position(|s| matches!(s.paint.kind, PaintKind::Solid { .. }))
+            {
+                apply_paint_color(&mut node.to_mut().strokes[idx].paint, color);
+            }
+        }
+        _ => {
+            if let Some((i, tail)) = parse_indexed_suffix(key, "fills")
+                && i < node.fills.len()
+            {
+                if tail == ".color" {
+                    apply_paint_color(&mut node.to_mut().fills[i], color);
+                } else if let Some((j, stop_tail)) = parse_indexed_suffix(tail, ".stops")
+                    && stop_tail == ".color"
+                {
+                    apply_paint_stop_color(&mut node.to_mut().fills[i], j, color);
+                }
+            } else if let Some((i, tail)) = parse_indexed_suffix(key, "strokes")
+                && i < node.strokes.len()
+            {
+                if tail == ".color" {
+                    apply_paint_color(&mut node.to_mut().strokes[i].paint, color);
+                } else if let Some((j, stop_tail)) = parse_indexed_suffix(tail, ".stops")
+                    && stop_tail == ".color"
+                {
+                    apply_paint_stop_color(&mut node.to_mut().strokes[i].paint, j, color);
+                }
+            } else if let Some((i, tail)) = parse_indexed_suffix(key, "text.runs")
+                && tail == ".color"
+                && node.text.as_ref().is_some_and(|t| i < t.runs.len())
+                && let Some(text) = &mut node.to_mut().text
+            {
+                text.runs[i].style.color = Some(color);
+            }
+        }
     }
 }
 
@@ -965,83 +1150,104 @@ fn apply_node_value_bindings(
     }
 
     for (key, value) in props {
-        let VariableValue::Float(v) = value else {
-            continue;
-        };
-        let v = *v;
-        if !v.is_finite() {
-            continue;
-        }
-        match key.as_str() {
-            "width" => node.to_mut().width = v.max(0.0),
-            "height" => node.to_mut().height = v.max(0.0),
-            "min_width" | "minWidth" => node.to_mut().min_width = Some(v.max(0.0)),
-            "max_width" | "maxWidth" => node.to_mut().max_width = Some(v.max(0.0)),
-            "min_height" | "minHeight" => node.to_mut().min_height = Some(v.max(0.0)),
-            "max_height" | "maxHeight" => node.to_mut().max_height = Some(v.max(0.0)),
-            "gap" | "item_spacing" | "itemSpacing" => {
-                if node.auto_layout.is_some()
-                    && let Some(al) = &mut node.to_mut().auto_layout
-                {
-                    al.gap = v.max(0.0);
+        match value {
+            VariableValue::Float(v) => {
+                let v = *v;
+                if !v.is_finite() {
+                    continue;
+                }
+                match key.as_str() {
+                    "width" => node.to_mut().width = v.max(0.0),
+                    "height" => node.to_mut().height = v.max(0.0),
+                    "min_width" | "minWidth" => node.to_mut().min_width = Some(v.max(0.0)),
+                    "max_width" | "maxWidth" => node.to_mut().max_width = Some(v.max(0.0)),
+                    "min_height" | "minHeight" => node.to_mut().min_height = Some(v.max(0.0)),
+                    "max_height" | "maxHeight" => node.to_mut().max_height = Some(v.max(0.0)),
+                    "gap" | "item_spacing" | "itemSpacing" => {
+                        if node.auto_layout.is_some()
+                            && let Some(al) = &mut node.to_mut().auto_layout
+                        {
+                            al.gap = v;
+                        }
+                    }
+                    "counter_axis_spacing" | "counterAxisSpacing" => {
+                        if node.auto_layout.is_some()
+                            && let Some(al) = &mut node.to_mut().auto_layout
+                        {
+                            al.counter_axis_spacing = Some(v);
+                        }
+                    }
+                    "padding.top" | "paddingTop" => {
+                        if node.auto_layout.is_some()
+                            && let Some(al) = &mut node.to_mut().auto_layout
+                        {
+                            al.padding.top = v.max(0.0);
+                        }
+                    }
+                    "padding.right" | "paddingRight" => {
+                        if node.auto_layout.is_some()
+                            && let Some(al) = &mut node.to_mut().auto_layout
+                        {
+                            al.padding.right = v.max(0.0);
+                        }
+                    }
+                    "padding.bottom" | "paddingBottom" => {
+                        if node.auto_layout.is_some()
+                            && let Some(al) = &mut node.to_mut().auto_layout
+                        {
+                            al.padding.bottom = v.max(0.0);
+                        }
+                    }
+                    "padding.left" | "paddingLeft" => {
+                        if node.auto_layout.is_some()
+                            && let Some(al) = &mut node.to_mut().auto_layout
+                        {
+                            al.padding.left = v.max(0.0);
+                        }
+                    }
+                    "corner_radius.top_left" | "topLeftRadius" => {
+                        node.to_mut().corner_radii.top_left = v.max(0.0);
+                    }
+                    "corner_radius.top_right" | "topRightRadius" => {
+                        node.to_mut().corner_radii.top_right = v.max(0.0);
+                    }
+                    "corner_radius.bottom_right" | "bottomRightRadius" => {
+                        node.to_mut().corner_radii.bottom_right = v.max(0.0);
+                    }
+                    "corner_radius.bottom_left" | "bottomLeftRadius" => {
+                        node.to_mut().corner_radii.bottom_left = v.max(0.0);
+                    }
+                    "text.font_size" | "font_size" | "fontSize" => {
+                        if v > 0.0
+                            && node.text.is_some()
+                            && let Some(text) = &mut node.to_mut().text
+                        {
+                            text.default_style.font_size = v;
+                        }
+                    }
+                    "opacity" => node.to_mut().opacity = v.clamp(0.0, 1.0),
+                    "stroke_weight" | "strokeWeight" if !node.strokes.is_empty() => {
+                        let weight = v.max(0.0);
+                        for stroke in &mut node.to_mut().strokes {
+                            stroke.weight = weight;
+                        }
+                    }
+                    _ => {}
                 }
             }
-            "counter_axis_spacing" | "counterAxisSpacing" => {
-                if node.auto_layout.is_some()
-                    && let Some(al) = &mut node.to_mut().auto_layout
-                {
-                    al.counter_axis_spacing = Some(v.max(0.0));
-                }
+            VariableValue::Color(color) => apply_color_value_binding(node, key.as_str(), *color),
+            VariableValue::Boolean(b) if key == "visible" => {
+                node.to_mut().visible = *b;
             }
-            "padding.top" | "paddingTop" => {
-                if node.auto_layout.is_some()
-                    && let Some(al) = &mut node.to_mut().auto_layout
-                {
-                    al.padding.top = v.max(0.0);
-                }
-            }
-            "padding.right" | "paddingRight" => {
-                if node.auto_layout.is_some()
-                    && let Some(al) = &mut node.to_mut().auto_layout
-                {
-                    al.padding.right = v.max(0.0);
-                }
-            }
-            "padding.bottom" | "paddingBottom" => {
-                if node.auto_layout.is_some()
-                    && let Some(al) = &mut node.to_mut().auto_layout
-                {
-                    al.padding.bottom = v.max(0.0);
-                }
-            }
-            "padding.left" | "paddingLeft" => {
-                if node.auto_layout.is_some()
-                    && let Some(al) = &mut node.to_mut().auto_layout
-                {
-                    al.padding.left = v.max(0.0);
-                }
-            }
-            "corner_radius.top_left" | "topLeftRadius" => {
-                node.to_mut().corner_radii.top_left = v.max(0.0);
-            }
-            "corner_radius.top_right" | "topRightRadius" => {
-                node.to_mut().corner_radii.top_right = v.max(0.0);
-            }
-            "corner_radius.bottom_right" | "bottomRightRadius" => {
-                node.to_mut().corner_radii.bottom_right = v.max(0.0);
-            }
-            "corner_radius.bottom_left" | "bottomLeftRadius" => {
-                node.to_mut().corner_radii.bottom_left = v.max(0.0);
-            }
-            "text.font_size" | "font_size" | "fontSize" => {
-                if v > 0.0
+            VariableValue::String(s) => {
+                if matches!(key.as_str(), "text" | "text.content" | "characters")
                     && node.text.is_some()
                     && let Some(text) = &mut node.to_mut().text
                 {
-                    text.default_style.font_size = v;
+                    text.content = s.clone();
                 }
             }
-            _ => {}
+            VariableValue::Boolean(_) | VariableValue::Alias { .. } => {}
         }
     }
 }
@@ -1307,7 +1513,8 @@ fn measure_taffy_leaf(
 ) -> LayoutOutput {
     let input_known_w = inputs.known_dimensions.width;
     let input_known_h = inputs.known_dimensions.height;
-    compute_leaf_layout(
+    let mut measured_baseline: Option<f32> = None;
+    let mut output = compute_leaf_layout(
         inputs,
         style,
         |_, _| 0.0,
@@ -1375,6 +1582,9 @@ fn measure_taffy_leaf(
 
             match shaper.measure_text(&ctx.text, max_w, max_h) {
                 Ok(metrics) => {
+                    if metrics.baseline.is_finite() && metrics.baseline >= 0.0 {
+                        measured_baseline = Some(metrics.baseline);
+                    }
                     let measured_w = sanitize_non_neg(metrics.width);
                     let measured_h = sanitize_non_neg(metrics.height);
                     let width = match ctx.text.auto_resize {
@@ -1418,7 +1628,11 @@ fn measure_taffy_leaf(
                 }
             }
         },
-    )
+    );
+    if let Some(baseline) = measured_baseline {
+        output.baselines = Baselines::from_first(Some(baseline));
+    }
+    output
 }
 
 fn build_node_style(
@@ -1642,9 +1856,9 @@ fn build_node_style(
 }
 
 fn apply_container_auto_layout(style: &mut Style, node: &NodeRecord, al: &AutoLayout) {
-    let main_gap = sanitize_non_neg(al.gap);
+    let main_gap = sanitize_coord(al.gap);
     let cross_gap = match al.counter_axis_spacing {
-        Some(v) if !v.is_nan() && v.is_finite() => v.max(0.0),
+        Some(v) if v.is_finite() => v,
         _ => main_gap,
     };
 
@@ -1665,6 +1879,13 @@ fn apply_container_auto_layout(style: &mut Style, node: &NodeRecord, al: &AutoLa
         };
     }
 
+    let flex_align_content = match al.align_content {
+        Some(ac) => map_align_content(ac),
+        None if al.wrap && al.align_items == Align::SpaceBetween => AlignContent::SPACE_BETWEEN,
+        None if al.wrap => AlignContent::START,
+        None => AlignContent::NORMAL,
+    };
+
     match al.mode {
         LayoutMode::Horizontal => {
             style.display = Display::Flex;
@@ -1676,14 +1897,7 @@ fn apply_container_auto_layout(style: &mut Style, node: &NodeRecord, al: &AutoLa
             };
             style.justify_content = map_justify_content(al.justify);
             style.align_items = map_align_items(al.align_items);
-            style.align_content = al.align_content.map_or(
-                if al.wrap {
-                    AlignContent::START
-                } else {
-                    AlignContent::NORMAL
-                },
-                map_align_content,
-            );
+            style.align_content = flex_align_content;
             style.gap = Size {
                 width: length(main_gap),
                 height: length(cross_gap),
@@ -1699,14 +1913,7 @@ fn apply_container_auto_layout(style: &mut Style, node: &NodeRecord, al: &AutoLa
             };
             style.justify_content = map_justify_content(al.justify);
             style.align_items = map_align_items(al.align_items);
-            style.align_content = al.align_content.map_or(
-                if al.wrap {
-                    AlignContent::START
-                } else {
-                    AlignContent::NORMAL
-                },
-                map_align_content,
-            );
+            style.align_content = flex_align_content;
             style.gap = Size {
                 width: length(cross_gap),
                 height: length(main_gap),
@@ -1720,8 +1927,8 @@ fn apply_container_auto_layout(style: &mut Style, node: &NodeRecord, al: &AutoLa
                 .align_content
                 .map_or(AlignContent::START, map_align_content);
             style.gap = Size {
-                width: length(main_gap),
-                height: length(cross_gap),
+                width: length(main_gap.max(0.0)),
+                height: length(cross_gap.max(0.0)),
             };
             style.grid_template_columns = al
                 .grid_columns

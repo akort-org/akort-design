@@ -7,8 +7,9 @@ use crate::codegen::code_connect::{collect_subtree_code_connect, format_code_con
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     AkDesignDocument, Align, CodeConnectEntry, ColorRgba, CornerRadii, Justify, LayoutBox,
-    LayoutMode, McpToolResult, NodeId, NodeKind, NodeRecord, OccurrenceId, Padding, PaintKind,
-    ResolvedView, SizingMode, TextAlign, VariableValue, normalize_f32,
+    LayoutMode, McpToolResult, NodeId, NodeKind, NodeRecord, OccurrenceId, Padding, Paint,
+    PaintKind, ResolvedView, SharedStyle, SizingMode, TextAlign, TextStyle, VariableValue,
+    normalize_f32,
 };
 use crate::variables::export::tailwind_css_var_name;
 
@@ -109,21 +110,90 @@ struct EmitCtx<'a> {
     resolved: &'a ResolvedView,
     code_connect_hints: &'a BTreeMap<String, CodeConnectEntry>,
     referenced_tokens: BTreeSet<String>,
+    occurrence_token_values: BTreeMap<String, VariableValue>,
     diagnostics: Vec<String>,
 }
 
 impl<'a> EmitCtx<'a> {
-    fn record_token(&mut self, token: &str) {
-        self.referenced_tokens.insert(token.to_owned());
+    fn lookup_occurrence_value(
+        &self,
+        occ_id: &OccurrenceId,
+        prop_keys: &[&str],
+        style_slot: Option<&str>,
+        token: &str,
+    ) -> Option<&VariableValue> {
+        if let Some(node_vals) = self.resolved.bindings.node_values.get(occ_id) {
+            for key in prop_keys {
+                if let Some(val) = node_vals.get(*key) {
+                    return Some(val);
+                }
+            }
+            if let Some(val) = lookup_token_in_map(node_vals, token) {
+                return Some(val);
+            }
+        }
+        if let Some(styles) = self.resolved.bindings.resolved_styles.get(occ_id) {
+            if let Some(slot) = style_slot
+                && let Some(snap) = styles.get(slot)
+                && let Some(val) = lookup_token_in_map(&snap.resolved_tokens, token)
+            {
+                return Some(val);
+            }
+            for (key, snap) in styles {
+                if style_slot == Some(key.as_str()) {
+                    continue;
+                }
+                if let Some(val) = lookup_token_in_map(&snap.resolved_tokens, token) {
+                    return Some(val);
+                }
+            }
+        }
+        None
     }
 
-    fn format_token_and_record(&mut self, token: &str) -> String {
-        self.record_token(token);
+    fn record_token_for_occ(
+        &mut self,
+        occ_id: &OccurrenceId,
+        prop_keys: &[&str],
+        style_slot: Option<&str>,
+        token: &str,
+    ) {
+        self.referenced_tokens.insert(token.to_owned());
+        if let Some(val) = self
+            .lookup_occurrence_value(occ_id, prop_keys, style_slot, token)
+            .cloned()
+        {
+            self.occurrence_token_values.insert(token.to_owned(), val);
+        }
+    }
+
+    fn format_token_and_record(
+        &mut self,
+        occ_id: &OccurrenceId,
+        prop_keys: &[&str],
+        style_slot: Option<&str>,
+        token: &str,
+    ) -> String {
+        self.record_token_for_occ(occ_id, prop_keys, style_slot, token);
         if self.framework == TargetFramework::ReactTailwind {
             let var_name = tailwind_css_var_name(self.doc, &self.resolved.tokens, token);
             format!("var({var_name})")
         } else {
             format_token_ref(self.framework, token)
+        }
+    }
+
+    fn format_dim_token_and_record(
+        &mut self,
+        occ_id: &OccurrenceId,
+        binding_key: &str,
+        token: &str,
+    ) -> String {
+        let raw = self.format_token_and_record(occ_id, &[binding_key], None, token);
+        if self.framework == TargetFramework::Gpui {
+            format!("gpui::px({raw})")
+        } else {
+            raw
         }
     }
 
@@ -142,28 +212,8 @@ impl<'a> EmitCtx<'a> {
     fn finalize_tokens(&mut self) -> BTreeMap<String, serde_json::Value> {
         let mut out = BTreeMap::new();
         for token in &self.referenced_tokens {
-            let trimmed = token.trim();
-            let stripped = trimmed
-                .strip_prefix('$')
-                .or_else(|| trimmed.strip_prefix('@'))
-                .unwrap_or(trimmed)
-                .trim();
-            let normalized = if let Some((col, rest)) = stripped.split_once('/')
-                && !col.contains('.')
-            {
-                format!("{col}.{rest}")
-            } else {
-                stripped.to_owned()
-            };
-            let with_dollar = format!("${normalized}");
-            let found = self
-                .resolved
-                .tokens
-                .values
-                .get(token)
-                .or_else(|| self.resolved.tokens.values.get(stripped))
-                .or_else(|| self.resolved.tokens.values.get(&normalized))
-                .or_else(|| self.resolved.tokens.values.get(&with_dollar));
+            let found = lookup_token_in_map(&self.occurrence_token_values, token)
+                .or_else(|| lookup_token_in_map(&self.resolved.tokens.values, token));
             if let Some(val) = found {
                 out.insert(token.clone(), variable_value_to_json(val));
             } else {
@@ -174,6 +224,35 @@ impl<'a> EmitCtx<'a> {
         }
         out
     }
+}
+
+fn token_key_variants(token: &str) -> (String, String, String) {
+    let trimmed = token.trim();
+    let stripped = trimmed
+        .strip_prefix('$')
+        .or_else(|| trimmed.strip_prefix('@'))
+        .unwrap_or(trimmed)
+        .trim();
+    let normalized = if let Some((col, rest)) = stripped.split_once('/')
+        && !col.contains('.')
+    {
+        format!("{col}.{rest}")
+    } else {
+        stripped.to_owned()
+    };
+    let with_dollar = format!("${normalized}");
+    (stripped.to_owned(), normalized, with_dollar)
+}
+
+fn lookup_token_in_map<'a>(
+    map: &'a BTreeMap<String, VariableValue>,
+    token: &str,
+) -> Option<&'a VariableValue> {
+    let (stripped, normalized, with_dollar) = token_key_variants(token);
+    map.get(token)
+        .or_else(|| map.get(stripped.as_str()))
+        .or_else(|| map.get(normalized.as_str()))
+        .or_else(|| map.get(with_dollar.as_str()))
 }
 
 fn variable_value_to_json(val: &VariableValue) -> serde_json::Value {
@@ -551,31 +630,168 @@ fn format_jsx_text(raw: &str) -> String {
     }
 }
 
-fn find_binding<'a>(node: &'a NodeRecord, keys: &[&str]) -> Option<&'a str> {
+fn find_binding_with_key<'a>(node: &'a NodeRecord, keys: &[&str]) -> Option<(&'a str, &'a str)> {
     for key in keys {
-        if let Some(val) = node.variable_bindings.fields.get(*key) {
-            return Some(val.as_str());
+        if let Some((k, v)) = node.variable_bindings.fields.get_key_value(*key) {
+            return Some((k.as_str(), v.as_str()));
+        }
+    }
+    None
+}
+
+fn find_doc_style<'a>(doc: &'a AkDesignDocument, style_ref: &str) -> Option<&'a SharedStyle> {
+    doc.styles
+        .get(style_ref)
+        .or_else(|| doc.styles.values().find(|s| s.name == style_ref))
+}
+
+fn is_stroke_style_key(key: &str) -> bool {
+    matches!(key, "stroke" | "strokes" | "border")
+}
+
+fn color_spec_from_paints(paints: &[Paint], style_slot: Option<&str>) -> Option<ColorSpec> {
+    let first_visible = paints.iter().find(|p| p.visible)?;
+    match &first_visible.kind {
+        PaintKind::Solid {
+            token_ref: Some(tok),
+            ..
+        } => Some(ColorSpec::Token {
+            token: tok.clone(),
+            prop_keys: Vec::new(),
+            style_slot: style_slot.map(str::to_owned),
+        }),
+        PaintKind::Solid { color, .. } => Some(ColorSpec::Hex(*color)),
+        _ => None,
+    }
+}
+
+fn resolve_style_paint_color(
+    occ_id: &OccurrenceId,
+    node: &NodeRecord,
+    doc: &AkDesignDocument,
+    resolved: &ResolvedView,
+    preferred_keys: &[&str],
+    allow_other_non_stroke: bool,
+) -> Option<ColorSpec> {
+    if let Some(styles) = resolved.bindings.resolved_styles.get(occ_id) {
+        for key in preferred_keys {
+            if let Some(snap) = styles.get(*key)
+                && let Some(spec) = color_spec_from_paints(&snap.paints, Some(*key))
+            {
+                return Some(spec);
+            }
+        }
+        if allow_other_non_stroke {
+            for (key, snap) in styles {
+                if !preferred_keys.contains(&key.as_str())
+                    && !is_stroke_style_key(key)
+                    && !snap.paints.is_empty()
+                    && let Some(spec) = color_spec_from_paints(&snap.paints, Some(key.as_str()))
+                {
+                    return Some(spec);
+                }
+            }
+        }
+    }
+    for key in preferred_keys {
+        if let Some(style_ref) = node.style_refs.get(*key)
+            && let Some(style) = find_doc_style(doc, style_ref)
+            && let Some(spec) = color_spec_from_paints(&style.paints, Some(*key))
+        {
+            return Some(spec);
+        }
+    }
+    if allow_other_non_stroke {
+        for (key, style_ref) in &node.style_refs {
+            if !preferred_keys.contains(&key.as_str())
+                && !is_stroke_style_key(key)
+                && let Some(style) = find_doc_style(doc, style_ref)
+                && !style.paints.is_empty()
+                && let Some(spec) = color_spec_from_paints(&style.paints, Some(key.as_str()))
+            {
+                return Some(spec);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_style_text_style<'a>(
+    occ_id: &OccurrenceId,
+    node: &NodeRecord,
+    doc: &'a AkDesignDocument,
+    resolved: &'a ResolvedView,
+) -> Option<(String, &'a TextStyle)> {
+    const PREFERRED: &[&str] = &["text", "text_style", "typography"];
+    if let Some(styles) = resolved.bindings.resolved_styles.get(occ_id) {
+        for key in PREFERRED {
+            if let Some((slot, snap)) = styles.get_key_value(*key)
+                && let Some(ts) = snap.text_style.as_ref()
+            {
+                return Some((slot.clone(), ts));
+            }
+        }
+        for (slot, snap) in styles {
+            if !PREFERRED.contains(&slot.as_str())
+                && let Some(ts) = snap.text_style.as_ref()
+            {
+                return Some((slot.clone(), ts));
+            }
+        }
+    }
+    for key in PREFERRED {
+        if let Some((slot, style_ref)) = node.style_refs.get_key_value(*key)
+            && let Some(style) = find_doc_style(doc, style_ref)
+            && let Some(ts) = style.text_style.as_ref()
+        {
+            return Some((slot.clone(), ts));
+        }
+    }
+    for (slot, style_ref) in &node.style_refs {
+        if !PREFERRED.contains(&slot.as_str())
+            && let Some(style) = find_doc_style(doc, style_ref)
+            && let Some(ts) = style.text_style.as_ref()
+        {
+            return Some((slot.clone(), ts));
         }
     }
     None
 }
 
 enum ColorSpec {
-    Token(String),
+    Token {
+        token: String,
+        prop_keys: Vec<String>,
+        style_slot: Option<String>,
+    },
     Hex(ColorRgba),
 }
 
-fn resolve_fill_color(node: &NodeRecord) -> Option<ColorSpec> {
+fn resolve_fill_color(
+    occ_id: &OccurrenceId,
+    node: &NodeRecord,
+    doc: &AkDesignDocument,
+    resolved: &ResolvedView,
+) -> Option<ColorSpec> {
     if let Some((vis_idx, first_visible)) = node.fills.iter().enumerate().find(|(_, f)| f.visible) {
+        let canonical = format!("fills[{vis_idx}].color");
         let idx_keys = [
-            format!("fills[{vis_idx}].color"),
+            canonical.clone(),
             format!("fills.{vis_idx}.color"),
             format!("fills[{vis_idx}]"),
             format!("fills.{vis_idx}"),
         ];
         for key in &idx_keys {
             if let Some(tok) = node.variable_bindings.fields.get(key) {
-                return Some(ColorSpec::Token(tok.clone()));
+                let mut prop_keys = vec![key.clone()];
+                if key != &canonical {
+                    prop_keys.push(canonical);
+                }
+                return Some(ColorSpec::Token {
+                    token: tok.clone(),
+                    prop_keys,
+                    style_slot: None,
+                });
             }
         }
         if let PaintKind::Solid {
@@ -583,31 +799,78 @@ fn resolve_fill_color(node: &NodeRecord) -> Option<ColorSpec> {
             ..
         } = &first_visible.kind
         {
-            return Some(ColorSpec::Token(tok.clone()));
+            return Some(ColorSpec::Token {
+                token: tok.clone(),
+                prop_keys: vec![canonical, format!("fills.{vis_idx}.color")],
+                style_slot: None,
+            });
         }
-        if let Some(tok) = find_binding(node, &["fill", "fills", "background", "bg"]) {
-            return Some(ColorSpec::Token(tok.to_owned()));
+        if let Some((key, tok)) =
+            find_binding_with_key(node, &["fill", "fills", "background", "bg"])
+        {
+            let mut prop_keys = vec![key.to_owned()];
+            if key != canonical.as_str() {
+                prop_keys.push(canonical);
+            }
+            return Some(ColorSpec::Token {
+                token: tok.to_owned(),
+                prop_keys,
+                style_slot: None,
+            });
         }
         if let PaintKind::Solid { color, .. } = &first_visible.kind {
+            if let Some(node_vals) = resolved.bindings.node_values.get(occ_id)
+                && let Some(VariableValue::Color(ov)) = node_vals
+                    .get(&canonical)
+                    .or_else(|| node_vals.get(&format!("fills.{vis_idx}.color")))
+            {
+                return Some(ColorSpec::Hex(*ov));
+            }
             return Some(ColorSpec::Hex(*color));
         }
         return None;
     }
-    if node.fills.is_empty()
-        && let Some(tok) = find_binding(node, &["fill", "fills", "background", "bg"])
-    {
-        return Some(ColorSpec::Token(tok.to_owned()));
+    if node.fills.is_empty() {
+        if let Some((key, tok)) =
+            find_binding_with_key(node, &["fill", "fills", "background", "bg"])
+        {
+            return Some(ColorSpec::Token {
+                token: tok.to_owned(),
+                prop_keys: vec![key.to_owned()],
+                style_slot: None,
+            });
+        }
+        return resolve_style_paint_color(
+            occ_id,
+            node,
+            doc,
+            resolved,
+            &["fill", "fills", "background", "bg"],
+            true,
+        );
     }
     None
 }
 
-fn resolve_text_color(node: &NodeRecord) -> Option<ColorSpec> {
+fn resolve_text_color(
+    occ_id: &OccurrenceId,
+    node: &NodeRecord,
+    doc: &AkDesignDocument,
+    resolved: &ResolvedView,
+) -> Option<ColorSpec> {
     if let Some(text) = &node.text
         && let Some(tok) = &text.default_style.color_token
     {
-        return Some(ColorSpec::Token(tok.clone()));
+        return Some(ColorSpec::Token {
+            token: tok.clone(),
+            prop_keys: vec![
+                "text.color".to_owned(),
+                "text.default_style.color".to_owned(),
+            ],
+            style_slot: None,
+        });
     }
-    if let Some(tok) = find_binding(
+    if let Some((key, tok)) = find_binding_with_key(
         node,
         &[
             "text.color",
@@ -617,18 +880,41 @@ fn resolve_text_color(node: &NodeRecord) -> Option<ColorSpec> {
             "color",
         ],
     ) {
-        return Some(ColorSpec::Token(tok.to_owned()));
+        let mut prop_keys = vec![key.to_owned()];
+        if key != "text.color" {
+            prop_keys.push("text.color".to_owned());
+        }
+        return Some(ColorSpec::Token {
+            token: tok.to_owned(),
+            prop_keys,
+            style_slot: None,
+        });
+    }
+    let style_ts = resolve_style_text_style(occ_id, node, doc, resolved);
+    if let Some((slot, ts)) = &style_ts
+        && let Some(tok) = &ts.color_token
+    {
+        return Some(ColorSpec::Token {
+            token: tok.clone(),
+            prop_keys: vec!["text.color".to_owned()],
+            style_slot: Some(slot.clone()),
+        });
     }
     if let Some(text) = &node.text
         && let Some(color) = text.default_style.color
     {
         return Some(ColorSpec::Hex(color));
     }
-    resolve_fill_color(node)
+    if let Some((_, ts)) = style_ts
+        && let Some(color) = ts.color
+    {
+        return Some(ColorSpec::Hex(color));
+    }
+    resolve_fill_color(occ_id, node, doc, resolved)
 }
 
-fn resolve_font_size_token(node: &NodeRecord) -> Option<&str> {
-    find_binding(
+fn resolve_font_size_token(node: &NodeRecord) -> Option<(&str, &str)> {
+    find_binding_with_key(
         node,
         &[
             "font_size",
@@ -641,63 +927,140 @@ fn resolve_font_size_token(node: &NodeRecord) -> Option<&str> {
     )
 }
 
-fn resolve_stroke(node: &NodeRecord) -> Option<(f32, ColorSpec)> {
-    let (vis_idx, first_visible) = node
+fn resolve_stroke(
+    occ_id: &OccurrenceId,
+    node: &NodeRecord,
+    doc: &AkDesignDocument,
+    resolved: &ResolvedView,
+) -> Option<(f32, ColorSpec)> {
+    if let Some((vis_idx, first_visible)) = node
         .strokes
         .iter()
         .enumerate()
-        .find(|(_, s)| s.paint.visible)?;
-    let weight = normalize_f32(first_visible.weight);
-    let idx_keys = [
-        format!("strokes[{vis_idx}].color"),
-        format!("strokes.{vis_idx}.color"),
-        format!("strokes[{vis_idx}].paint.color"),
-        format!("strokes.{vis_idx}.paint.color"),
-        format!("strokes[{vis_idx}]"),
-        format!("strokes.{vis_idx}"),
-    ];
-    for key in &idx_keys {
-        if let Some(tok) = node.variable_bindings.fields.get(key) {
-            return Some((weight, ColorSpec::Token(tok.clone())));
-        }
-    }
-    if let PaintKind::Solid {
-        token_ref: Some(tok),
-        ..
-    } = &first_visible.paint.kind
+        .find(|(_, s)| s.paint.visible)
     {
-        return Some((weight, ColorSpec::Token(tok.clone())));
+        let weight = normalize_f32(first_visible.weight);
+        let canonical = format!("strokes[{vis_idx}].color");
+        let idx_keys = [
+            canonical.clone(),
+            format!("strokes.{vis_idx}.color"),
+            format!("strokes[{vis_idx}].paint.color"),
+            format!("strokes.{vis_idx}.paint.color"),
+            format!("strokes[{vis_idx}]"),
+            format!("strokes.{vis_idx}"),
+        ];
+        for key in &idx_keys {
+            if let Some(tok) = node.variable_bindings.fields.get(key) {
+                let mut prop_keys = vec![key.clone()];
+                if key != &canonical {
+                    prop_keys.push(canonical);
+                }
+                return Some((
+                    weight,
+                    ColorSpec::Token {
+                        token: tok.clone(),
+                        prop_keys,
+                        style_slot: None,
+                    },
+                ));
+            }
+        }
+        if let PaintKind::Solid {
+            token_ref: Some(tok),
+            ..
+        } = &first_visible.paint.kind
+        {
+            return Some((
+                weight,
+                ColorSpec::Token {
+                    token: tok.clone(),
+                    prop_keys: vec![canonical, format!("strokes.{vis_idx}.color")],
+                    style_slot: None,
+                },
+            ));
+        }
+        if let Some((key, tok)) =
+            find_binding_with_key(node, &["stroke", "strokes", "border_color", "borderColor"])
+        {
+            let mut prop_keys = vec![key.to_owned()];
+            if key != canonical.as_str() {
+                prop_keys.push(canonical);
+            }
+            return Some((
+                weight,
+                ColorSpec::Token {
+                    token: tok.to_owned(),
+                    prop_keys,
+                    style_slot: None,
+                },
+            ));
+        }
+        if let Some(spec) = resolve_style_paint_color(
+            occ_id,
+            node,
+            doc,
+            resolved,
+            &["stroke", "strokes", "border"],
+            false,
+        ) {
+            return Some((weight, spec));
+        }
+        if let PaintKind::Solid { color, .. } = &first_visible.paint.kind {
+            if let Some(node_vals) = resolved.bindings.node_values.get(occ_id)
+                && let Some(VariableValue::Color(ov)) = node_vals
+                    .get(&canonical)
+                    .or_else(|| node_vals.get(&format!("strokes.{vis_idx}.color")))
+                    .or_else(|| node_vals.get(&format!("strokes[{vis_idx}].paint.color")))
+                    .or_else(|| node_vals.get(&format!("strokes.{vis_idx}.paint.color")))
+            {
+                return Some((weight, ColorSpec::Hex(*ov)));
+            }
+            return Some((weight, ColorSpec::Hex(*color)));
+        }
+        return None;
     }
-    if let Some(tok) = find_binding(node, &["stroke", "strokes", "border_color", "borderColor"]) {
-        return Some((weight, ColorSpec::Token(tok.to_owned())));
-    }
-    if let PaintKind::Solid { color, .. } = &first_visible.paint.kind {
-        return Some((weight, ColorSpec::Hex(*color)));
+    if node.strokes.is_empty()
+        && let Some(spec) = resolve_style_paint_color(
+            occ_id,
+            node,
+            doc,
+            resolved,
+            &["stroke", "strokes", "border"],
+            false,
+        )
+    {
+        let weight = normalize_f32(
+            node.stroke_weights
+                .map(|w| w.top)
+                .filter(|w| *w > 0.0)
+                .unwrap_or(1.0),
+        );
+        return Some((weight, spec));
     }
     None
 }
 
-fn resolve_radius_token(node: &NodeRecord) -> Option<&str> {
-    find_binding(
+fn resolve_radius_token(node: &NodeRecord) -> Option<(&str, &str)> {
+    find_binding_with_key(
         node,
         &["corner_radius", "cornerRadius", "radius", "rounded"],
     )
 }
 
-fn resolve_gap_token(node: &NodeRecord) -> Option<&str> {
-    find_binding(node, &["gap", "spacing", "item_spacing", "itemSpacing"])
+fn resolve_gap_token(node: &NodeRecord) -> Option<(&str, &str)> {
+    find_binding_with_key(node, &["gap", "spacing", "item_spacing", "itemSpacing"])
 }
 
-fn resolve_padding_token(node: &NodeRecord) -> Option<&str> {
-    find_binding(node, &["padding"])
+fn resolve_padding_token(node: &NodeRecord) -> Option<(&str, &str)> {
+    find_binding_with_key(node, &["padding"])
 }
 
-fn resolve_width_token(node: &NodeRecord) -> Option<&str> {
-    find_binding(node, &["width"])
+fn resolve_width_token(node: &NodeRecord) -> Option<(&str, &str)> {
+    find_binding_with_key(node, &["width"])
 }
 
-fn resolve_height_token(node: &NodeRecord) -> Option<&str> {
-    find_binding(node, &["height"])
+fn resolve_height_token(node: &NodeRecord) -> Option<(&str, &str)> {
+    find_binding_with_key(node, &["height"])
 }
 
 fn is_uniform_radii(radii: CornerRadii) -> bool {
@@ -727,9 +1090,36 @@ fn has_any_padding(p: Padding) -> bool {
     p.top > 0.0 || p.right > 0.0 || p.bottom > 0.0 || p.left > 0.0
 }
 
-fn format_color_spec(ctx: &mut EmitCtx<'_>, spec: &ColorSpec) -> String {
+fn color_is_translucent(c: ColorRgba) -> bool {
+    ((c.a.clamp(0.0, 1.0) * 255.0).round() as u8) < u8::MAX
+}
+
+fn format_color_spec(ctx: &mut EmitCtx<'_>, occ_id: &OccurrenceId, spec: &ColorSpec) -> String {
     match spec {
-        ColorSpec::Token(tok) => ctx.format_token_and_record(tok),
+        ColorSpec::Token {
+            token,
+            prop_keys,
+            style_slot,
+        } => {
+            let key_refs: Vec<&str> = prop_keys.iter().map(String::as_str).collect();
+            let raw = ctx.format_token_and_record(occ_id, &key_refs, style_slot.as_deref(), token);
+            if ctx.framework == TargetFramework::Gpui {
+                let resolved_val = ctx
+                    .lookup_occurrence_value(occ_id, &key_refs, style_slot.as_deref(), token)
+                    .or_else(|| lookup_token_in_map(&ctx.resolved.tokens.values, token));
+                let is_translucent = matches!(
+                    resolved_val,
+                    Some(VariableValue::Color(c)) if color_is_translucent(*c)
+                );
+                if is_translucent {
+                    format!("gpui::rgba({raw})")
+                } else {
+                    format!("gpui::rgb({raw})")
+                }
+            } else {
+                raw
+            }
+        }
         ColorSpec::Hex(color) => format_unbound_color(ctx.framework, *color),
     }
 }
@@ -799,6 +1189,7 @@ fn emit_gpui(root: &RenderNode, ctx: &mut EmitCtx<'_>) -> String {
 fn emit_gpui_node(out: &mut String, rnode: &RenderNode, ctx: &mut EmitCtx<'_>, depth: usize) {
     let indent = "    ".repeat(depth);
     let node = &rnode.node;
+    let occ_id = OccurrenceId::new(rnode.key.as_str());
     if !node.visible {
         let _ = writeln!(out, "{indent}// hidden: {}", rnode.key);
         return;
@@ -870,14 +1261,14 @@ fn emit_gpui_node(out: &mut String, rnode: &RenderNode, ctx: &mut EmitCtx<'_>, d
                 let _ = writeln!(out, "{prop}.items_baseline()");
             }
         }
-        if let Some(tok) = resolve_gap_token(node) {
-            let expr = ctx.format_token_and_record(tok);
+        if let Some((key, tok)) = resolve_gap_token(node) {
+            let expr = ctx.format_dim_token_and_record(&occ_id, key, tok);
             let _ = writeln!(out, "{prop}.gap({expr})");
         } else if al.gap > 0.0 {
             let _ = writeln!(out, "{prop}.gap(px({}))", fmt_num(al.gap));
         }
-        if let Some(tok) = resolve_padding_token(node) {
-            let expr = ctx.format_token_and_record(tok);
+        if let Some((key, tok)) = resolve_padding_token(node) {
+            let expr = ctx.format_dim_token_and_record(&occ_id, key, tok);
             let _ = writeln!(out, "{prop}.p({expr})");
         } else if has_any_padding(al.padding) {
             let p = al.padding;
@@ -903,8 +1294,8 @@ fn emit_gpui_node(out: &mut String, rnode: &RenderNode, ctx: &mut EmitCtx<'_>, d
         }
     }
 
-    if let Some(tok) = resolve_width_token(node) {
-        let expr = ctx.format_token_and_record(tok);
+    if let Some((key, tok)) = resolve_width_token(node) {
+        let expr = ctx.format_dim_token_and_record(&occ_id, key, tok);
         let _ = writeln!(out, "{prop}.w({expr})");
     } else if node.layout_sizing_h == SizingMode::Fill {
         let _ = writeln!(out, "{prop}.w_full()");
@@ -912,8 +1303,8 @@ fn emit_gpui_node(out: &mut String, rnode: &RenderNode, ctx: &mut EmitCtx<'_>, d
         let _ = writeln!(out, "{prop}.w(px({}))", fmt_num(node.width));
     }
 
-    if let Some(tok) = resolve_height_token(node) {
-        let expr = ctx.format_token_and_record(tok);
+    if let Some((key, tok)) = resolve_height_token(node) {
+        let expr = ctx.format_dim_token_and_record(&occ_id, key, tok);
         let _ = writeln!(out, "{prop}.h({expr})");
     } else if node.layout_sizing_v == SizingMode::Fill {
         let _ = writeln!(out, "{prop}.h_full()");
@@ -929,13 +1320,13 @@ fn emit_gpui_node(out: &mut String, rnode: &RenderNode, ctx: &mut EmitCtx<'_>, d
     }
 
     if node.kind == NodeKind::Text {
-        if let Some(spec) = resolve_text_color(node) {
-            let expr = format_color_spec(ctx, &spec);
+        if let Some(spec) = resolve_text_color(&occ_id, node, ctx.doc, ctx.resolved) {
+            let expr = format_color_spec(ctx, &occ_id, &spec);
             let _ = writeln!(out, "{prop}.text_color({expr})");
         }
         if let Some(text) = &node.text {
-            if let Some(tok) = resolve_font_size_token(node) {
-                let expr = ctx.format_token_and_record(tok);
+            if let Some((key, tok)) = resolve_font_size_token(node) {
+                let expr = ctx.format_dim_token_and_record(&occ_id, key, tok);
                 let _ = writeln!(out, "{prop}.text_size({expr})");
             } else {
                 let _ = writeln!(
@@ -956,13 +1347,13 @@ fn emit_gpui_node(out: &mut String, rnode: &RenderNode, ctx: &mut EmitCtx<'_>, d
         return;
     }
 
-    if let Some(spec) = resolve_fill_color(node) {
-        let expr = format_color_spec(ctx, &spec);
+    if let Some(spec) = resolve_fill_color(&occ_id, node, ctx.doc, ctx.resolved) {
+        let expr = format_color_spec(ctx, &occ_id, &spec);
         let _ = writeln!(out, "{prop}.bg({expr})");
     }
 
-    if let Some((weight, spec)) = resolve_stroke(node) {
-        let expr = format_color_spec(ctx, &spec);
+    if let Some((weight, spec)) = resolve_stroke(&occ_id, node, ctx.doc, ctx.resolved) {
+        let expr = format_color_spec(ctx, &occ_id, &spec);
         if (weight - 1.0).abs() < 1e-4 {
             let _ = writeln!(out, "{prop}.border_1()");
         } else if weight > 0.0 {
@@ -971,8 +1362,8 @@ fn emit_gpui_node(out: &mut String, rnode: &RenderNode, ctx: &mut EmitCtx<'_>, d
         let _ = writeln!(out, "{prop}.border_color({expr})");
     }
 
-    if let Some(tok) = resolve_radius_token(node) {
-        let expr = ctx.format_token_and_record(tok);
+    if let Some((key, tok)) = resolve_radius_token(node) {
+        let expr = ctx.format_dim_token_and_record(&occ_id, key, tok);
         let _ = writeln!(out, "{prop}.rounded({expr})");
     } else if has_any_radius(node.corner_radii) {
         let r = node.corner_radii;
@@ -1033,6 +1424,7 @@ fn emit_react_node(
 ) {
     let indent = "  ".repeat(depth);
     let node = &rnode.node;
+    let occ_id = OccurrenceId::new(rnode.key.as_str());
     if !node.visible {
         if !is_root {
             let _ = writeln!(out, "{indent}{{/* hidden: {} */}}", rnode.key);
@@ -1088,14 +1480,14 @@ fn emit_react_node(
             Align::Stretch => classes.push("items-stretch".to_owned()),
             Align::Baseline => classes.push("items-baseline".to_owned()),
         }
-        if let Some(tok) = resolve_gap_token(node) {
-            let expr = ctx.format_token_and_record(tok);
+        if let Some((key, tok)) = resolve_gap_token(node) {
+            let expr = ctx.format_dim_token_and_record(&occ_id, key, tok);
             classes.push(format!("gap-[{expr}]"));
         } else if al.gap > 0.0 {
             classes.push(format!("gap-[{}px]", fmt_num(al.gap)));
         }
-        if let Some(tok) = resolve_padding_token(node) {
-            let expr = ctx.format_token_and_record(tok);
+        if let Some((key, tok)) = resolve_padding_token(node) {
+            let expr = ctx.format_dim_token_and_record(&occ_id, key, tok);
             classes.push(format!("p-[{expr}]"));
         } else if has_any_padding(al.padding) {
             let p = al.padding;
@@ -1116,8 +1508,8 @@ fn emit_react_node(
         }
     }
 
-    if let Some(tok) = resolve_width_token(node) {
-        let expr = ctx.format_token_and_record(tok);
+    if let Some((key, tok)) = resolve_width_token(node) {
+        let expr = ctx.format_dim_token_and_record(&occ_id, key, tok);
         classes.push(format!("w-[{expr}]"));
     } else if node.layout_sizing_h == SizingMode::Fill {
         classes.push("w-full".to_owned());
@@ -1125,8 +1517,8 @@ fn emit_react_node(
         classes.push(format!("w-[{}px]", fmt_num(node.width)));
     }
 
-    if let Some(tok) = resolve_height_token(node) {
-        let expr = ctx.format_token_and_record(tok);
+    if let Some((key, tok)) = resolve_height_token(node) {
+        let expr = ctx.format_dim_token_and_record(&occ_id, key, tok);
         classes.push(format!("h-[{expr}]"));
     } else if node.layout_sizing_v == SizingMode::Fill {
         classes.push("h-full".to_owned());
@@ -1142,13 +1534,13 @@ fn emit_react_node(
     }
 
     if node.kind == NodeKind::Text {
-        if let Some(spec) = resolve_text_color(node) {
-            let expr = format_color_spec(ctx, &spec);
+        if let Some(spec) = resolve_text_color(&occ_id, node, ctx.doc, ctx.resolved) {
+            let expr = format_color_spec(ctx, &occ_id, &spec);
             classes.push(format!("text-[{expr}]"));
         }
         if let Some(text) = &node.text {
-            if let Some(tok) = resolve_font_size_token(node) {
-                let expr = ctx.format_token_and_record(tok);
+            if let Some((key, tok)) = resolve_font_size_token(node) {
+                let expr = ctx.format_dim_token_and_record(&occ_id, key, tok);
                 classes.push(format!("text-[length:{expr}]"));
             } else {
                 classes.push(format!(
@@ -1183,13 +1575,13 @@ fn emit_react_node(
         return;
     }
 
-    if let Some(spec) = resolve_fill_color(node) {
-        let expr = format_color_spec(ctx, &spec);
+    if let Some(spec) = resolve_fill_color(&occ_id, node, ctx.doc, ctx.resolved) {
+        let expr = format_color_spec(ctx, &occ_id, &spec);
         classes.push(format!("bg-[{expr}]"));
     }
 
-    if let Some((weight, spec)) = resolve_stroke(node) {
-        let expr = format_color_spec(ctx, &spec);
+    if let Some((weight, spec)) = resolve_stroke(&occ_id, node, ctx.doc, ctx.resolved) {
+        let expr = format_color_spec(ctx, &occ_id, &spec);
         if (weight - 1.0).abs() < 1e-4 {
             classes.push("border".to_owned());
         } else if weight > 0.0 {
@@ -1198,8 +1590,8 @@ fn emit_react_node(
         classes.push(format!("border-[{expr}]"));
     }
 
-    if let Some(tok) = resolve_radius_token(node) {
-        let expr = ctx.format_token_and_record(tok);
+    if let Some((key, tok)) = resolve_radius_token(node) {
+        let expr = ctx.format_dim_token_and_record(&occ_id, key, tok);
         classes.push(format!("rounded-[{expr}]"));
     } else if has_any_radius(node.corner_radii) {
         let r = node.corner_radii;
@@ -1249,6 +1641,7 @@ fn emit_swiftui(root: &RenderNode, ctx: &mut EmitCtx<'_>) -> String {
 fn emit_swiftui_node(out: &mut String, rnode: &RenderNode, ctx: &mut EmitCtx<'_>, depth: usize) {
     let indent = "    ".repeat(depth);
     let node = &rnode.node;
+    let occ_id = OccurrenceId::new(rnode.key.as_str());
     if !node.visible {
         let _ = writeln!(out, "{indent}// hidden: {}", rnode.key);
         return;
@@ -1278,8 +1671,8 @@ fn emit_swiftui_node(out: &mut String, rnode: &RenderNode, ctx: &mut EmitCtx<'_>
             } else {
                 ".regular"
             };
-            let size_expr = if let Some(tok) = resolve_font_size_token(node) {
-                ctx.format_token_and_record(tok)
+            let size_expr = if let Some((key, tok)) = resolve_font_size_token(node) {
+                ctx.format_dim_token_and_record(&occ_id, key, tok)
             } else {
                 fmt_num(text.default_style.font_size)
             };
@@ -1287,8 +1680,8 @@ fn emit_swiftui_node(out: &mut String, rnode: &RenderNode, ctx: &mut EmitCtx<'_>
                 out,
                 "{indent}    .font(.system(size: {size_expr}, weight: {weight}))"
             );
-            if let Some(spec) = resolve_text_color(node) {
-                let expr = format_color_spec(ctx, &spec);
+            if let Some(spec) = resolve_text_color(&occ_id, node, ctx.doc, ctx.resolved) {
+                let expr = format_color_spec(ctx, &occ_id, &spec);
                 let _ = writeln!(out, "{indent}    .foregroundStyle({expr})");
             }
         }
@@ -1302,8 +1695,8 @@ fn emit_swiftui_node(out: &mut String, rnode: &RenderNode, ctx: &mut EmitCtx<'_>
     };
 
     if rnode.children.is_empty() && has_any_radius(node.corner_radii) {
-        if let Some(tok) = resolve_radius_token(node) {
-            let expr = ctx.format_token_and_record(tok);
+        if let Some((key, tok)) = resolve_radius_token(node) {
+            let expr = ctx.format_dim_token_and_record(&occ_id, key, tok);
             let _ = writeln!(out, "{indent}RoundedRectangle(cornerRadius: {expr})");
         } else {
             let _ = writeln!(
@@ -1312,11 +1705,11 @@ fn emit_swiftui_node(out: &mut String, rnode: &RenderNode, ctx: &mut EmitCtx<'_>
                 fmt_num(node.corner_radii.top_left)
             );
         }
-        if let Some(spec) = resolve_fill_color(node) {
-            let expr = format_color_spec(ctx, &spec);
+        if let Some(spec) = resolve_fill_color(&occ_id, node, ctx.doc, ctx.resolved) {
+            let expr = format_color_spec(ctx, &occ_id, &spec);
             let _ = writeln!(out, "{indent}    .fill({expr})");
         }
-        emit_swiftui_size_and_effects(out, node, ctx, depth + 1, false);
+        emit_swiftui_size_and_effects(out, &occ_id, node, ctx, depth + 1, false);
         return;
     }
 
@@ -1324,8 +1717,8 @@ fn emit_swiftui_node(out: &mut String, rnode: &RenderNode, ctx: &mut EmitCtx<'_>
     if let Some(al) = &node.auto_layout
         && matches!(al.mode, LayoutMode::Vertical | LayoutMode::Horizontal)
     {
-        if let Some(tok) = resolve_gap_token(node) {
-            let expr = ctx.format_token_and_record(tok);
+        if let Some((key, tok)) = resolve_gap_token(node) {
+            let expr = ctx.format_dim_token_and_record(&occ_id, key, tok);
             args.push(format!("spacing: {expr}"));
         } else if al.gap > 0.0 {
             args.push(format!("spacing: {}", fmt_num(al.gap)));
@@ -1342,8 +1735,8 @@ fn emit_swiftui_node(out: &mut String, rnode: &RenderNode, ctx: &mut EmitCtx<'_>
     let _ = writeln!(out, "{indent}}}");
 
     if let Some(al) = &node.auto_layout {
-        if let Some(tok) = resolve_padding_token(node) {
-            let expr = ctx.format_token_and_record(tok);
+        if let Some((key, tok)) = resolve_padding_token(node) {
+            let expr = ctx.format_dim_token_and_record(&occ_id, key, tok);
             let _ = writeln!(out, "{indent}.padding({expr})");
         } else if has_any_padding(al.padding) {
             let p = al.padding;
@@ -1361,11 +1754,12 @@ fn emit_swiftui_node(out: &mut String, rnode: &RenderNode, ctx: &mut EmitCtx<'_>
             }
         }
     }
-    emit_swiftui_size_and_effects(out, node, ctx, depth, true);
+    emit_swiftui_size_and_effects(out, &occ_id, node, ctx, depth, true);
 }
 
 fn emit_swiftui_size_and_effects(
     out: &mut String,
+    occ_id: &OccurrenceId,
     node: &NodeRecord,
     ctx: &mut EmitCtx<'_>,
     depth: usize,
@@ -1373,16 +1767,16 @@ fn emit_swiftui_size_and_effects(
 ) {
     let indent = "    ".repeat(depth);
     let mut frame_args = Vec::new();
-    if let Some(tok) = resolve_width_token(node) {
-        let expr = ctx.format_token_and_record(tok);
+    if let Some((key, tok)) = resolve_width_token(node) {
+        let expr = ctx.format_dim_token_and_record(occ_id, key, tok);
         frame_args.push(format!("width: {expr}"));
     } else if node.layout_sizing_h == SizingMode::Fill {
         frame_args.push("maxWidth: .infinity".to_owned());
     } else if node.width > 0.0 {
         frame_args.push(format!("width: {}", fmt_num(node.width)));
     }
-    if let Some(tok) = resolve_height_token(node) {
-        let expr = ctx.format_token_and_record(tok);
+    if let Some((key, tok)) = resolve_height_token(node) {
+        let expr = ctx.format_dim_token_and_record(occ_id, key, tok);
         frame_args.push(format!("height: {expr}"));
     } else if node.layout_sizing_v == SizingMode::Fill {
         frame_args.push("maxHeight: .infinity".to_owned());
@@ -1392,13 +1786,13 @@ fn emit_swiftui_size_and_effects(
     if !frame_args.is_empty() {
         let _ = writeln!(out, "{indent}.frame({})", frame_args.join(", "));
     }
-    if emit_background && let Some(spec) = resolve_fill_color(node) {
-        let expr = format_color_spec(ctx, &spec);
+    if emit_background && let Some(spec) = resolve_fill_color(occ_id, node, ctx.doc, ctx.resolved) {
+        let expr = format_color_spec(ctx, occ_id, &spec);
         let _ = writeln!(out, "{indent}.background({expr})");
     }
     if emit_background {
-        if let Some(tok) = resolve_radius_token(node) {
-            let expr = ctx.format_token_and_record(tok);
+        if let Some((key, tok)) = resolve_radius_token(node) {
+            let expr = ctx.format_dim_token_and_record(occ_id, key, tok);
             let _ = writeln!(
                 out,
                 "{indent}.clipShape(RoundedRectangle(cornerRadius: {expr}))"
@@ -1411,10 +1805,10 @@ fn emit_swiftui_size_and_effects(
             );
         }
     }
-    if let Some((weight, spec)) = resolve_stroke(node) {
-        let expr = format_color_spec(ctx, &spec);
-        let radius_expr = if let Some(tok) = resolve_radius_token(node) {
-            ctx.format_token_and_record(tok)
+    if let Some((weight, spec)) = resolve_stroke(occ_id, node, ctx.doc, ctx.resolved) {
+        let expr = format_color_spec(ctx, occ_id, &spec);
+        let radius_expr = if let Some((key, tok)) = resolve_radius_token(node) {
+            ctx.format_dim_token_and_record(occ_id, key, tok)
         } else {
             fmt_num(node.corner_radii.top_left)
         };
@@ -1443,6 +1837,7 @@ fn emit_kotlin_compose(root: &RenderNode, ctx: &mut EmitCtx<'_>) -> String {
 fn emit_compose_node(out: &mut String, rnode: &RenderNode, ctx: &mut EmitCtx<'_>, depth: usize) {
     let indent = "    ".repeat(depth);
     let node = &rnode.node;
+    let occ_id = OccurrenceId::new(rnode.key.as_str());
     if !node.visible {
         let _ = writeln!(out, "{indent}// hidden: {}", rnode.key);
         return;
@@ -1466,12 +1861,12 @@ fn emit_compose_node(out: &mut String, rnode: &RenderNode, ctx: &mut EmitCtx<'_>
                 "text = \"{}\"",
                 escape_kotlin_string_literal(&text.content)
             )];
-            if let Some(spec) = resolve_text_color(node) {
-                let expr = format_color_spec(ctx, &spec);
+            if let Some(spec) = resolve_text_color(&occ_id, node, ctx.doc, ctx.resolved) {
+                let expr = format_color_spec(ctx, &occ_id, &spec);
                 args.push(format!("color = {expr}"));
             }
-            if let Some(tok) = resolve_font_size_token(node) {
-                let expr = ctx.format_token_and_record(tok);
+            if let Some((key, tok)) = resolve_font_size_token(node) {
+                let expr = ctx.format_dim_token_and_record(&occ_id, key, tok);
                 args.push(format!("fontSize = {expr}"));
             } else {
                 args.push(format!(
@@ -1494,16 +1889,16 @@ fn emit_compose_node(out: &mut String, rnode: &RenderNode, ctx: &mut EmitCtx<'_>
     };
 
     let mut modifiers = Vec::new();
-    if let Some(tok) = resolve_width_token(node) {
-        let expr = ctx.format_token_and_record(tok);
+    if let Some((key, tok)) = resolve_width_token(node) {
+        let expr = ctx.format_dim_token_and_record(&occ_id, key, tok);
         modifiers.push(format!(".width({expr})"));
     } else if node.layout_sizing_h == SizingMode::Fill {
         modifiers.push(".fillMaxWidth()".to_owned());
     } else if node.width > 0.0 {
         modifiers.push(format!(".width({}.dp)", fmt_num(node.width)));
     }
-    if let Some(tok) = resolve_height_token(node) {
-        let expr = ctx.format_token_and_record(tok);
+    if let Some((key, tok)) = resolve_height_token(node) {
+        let expr = ctx.format_dim_token_and_record(&occ_id, key, tok);
         modifiers.push(format!(".height({expr})"));
     } else if node.layout_sizing_v == SizingMode::Fill {
         modifiers.push(".fillMaxHeight()".to_owned());
@@ -1511,8 +1906,8 @@ fn emit_compose_node(out: &mut String, rnode: &RenderNode, ctx: &mut EmitCtx<'_>
         modifiers.push(format!(".height({}.dp)", fmt_num(node.height)));
     }
 
-    let shape_expr = if let Some(tok) = resolve_radius_token(node) {
-        let expr = ctx.format_token_and_record(tok);
+    let shape_expr = if let Some((key, tok)) = resolve_radius_token(node) {
+        let expr = ctx.format_dim_token_and_record(&occ_id, key, tok);
         Some(format!("RoundedCornerShape({expr})"))
     } else if has_any_radius(node.corner_radii) {
         Some(format!(
@@ -1523,16 +1918,16 @@ fn emit_compose_node(out: &mut String, rnode: &RenderNode, ctx: &mut EmitCtx<'_>
         None
     };
 
-    if let Some(spec) = resolve_fill_color(node) {
-        let expr = format_color_spec(ctx, &spec);
+    if let Some(spec) = resolve_fill_color(&occ_id, node, ctx.doc, ctx.resolved) {
+        let expr = format_color_spec(ctx, &occ_id, &spec);
         if let Some(shape) = &shape_expr {
             modifiers.push(format!(".background({expr}, {shape})"));
         } else {
             modifiers.push(format!(".background({expr})"));
         }
     }
-    if let Some((weight, spec)) = resolve_stroke(node) {
-        let expr = format_color_spec(ctx, &spec);
+    if let Some((weight, spec)) = resolve_stroke(&occ_id, node, ctx.doc, ctx.resolved) {
+        let expr = format_color_spec(ctx, &occ_id, &spec);
         if let Some(shape) = &shape_expr {
             modifiers.push(format!(".border({}.dp, {expr}, {shape})", fmt_num(weight)));
         } else {
@@ -1540,8 +1935,8 @@ fn emit_compose_node(out: &mut String, rnode: &RenderNode, ctx: &mut EmitCtx<'_>
         }
     }
     if let Some(al) = &node.auto_layout {
-        if let Some(tok) = resolve_padding_token(node) {
-            let expr = ctx.format_token_and_record(tok);
+        if let Some((key, tok)) = resolve_padding_token(node) {
+            let expr = ctx.format_dim_token_and_record(&occ_id, key, tok);
             modifiers.push(format!(".padding({expr})"));
         } else if has_any_padding(al.padding) {
             let p = al.padding;
@@ -1566,8 +1961,8 @@ fn emit_compose_node(out: &mut String, rnode: &RenderNode, ctx: &mut EmitCtx<'_>
     if let Some(al) = &node.auto_layout {
         match al.mode {
             LayoutMode::Vertical => {
-                if let Some(tok) = resolve_gap_token(node) {
-                    let expr = ctx.format_token_and_record(tok);
+                if let Some((key, tok)) = resolve_gap_token(node) {
+                    let expr = ctx.format_dim_token_and_record(&occ_id, key, tok);
                     params.push(format!(
                         "verticalArrangement = Arrangement.spacedBy({expr})"
                     ));
@@ -1579,8 +1974,8 @@ fn emit_compose_node(out: &mut String, rnode: &RenderNode, ctx: &mut EmitCtx<'_>
                 }
             }
             LayoutMode::Horizontal => {
-                if let Some(tok) = resolve_gap_token(node) {
-                    let expr = ctx.format_token_and_record(tok);
+                if let Some((key, tok)) = resolve_gap_token(node) {
+                    let expr = ctx.format_dim_token_and_record(&occ_id, key, tok);
                     params.push(format!(
                         "horizontalArrangement = Arrangement.spacedBy({expr})"
                     ));
@@ -1626,6 +2021,7 @@ pub fn get_design_context(
         resolved,
         code_connect_hints: &code_connect_hints,
         referenced_tokens: BTreeSet::new(),
+        occurrence_token_values: BTreeMap::new(),
         diagnostics: target.diagnostics,
     };
 

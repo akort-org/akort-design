@@ -23,9 +23,11 @@ pub enum OverrideEligibility {
 struct ArenaNode<'a> {
     node: &'a NodeRecord,
     occ_id: Option<&'a OccurrenceId>,
+    source_id: Option<&'a NodeId>,
     children: Vec<usize>,
     subtree_size: usize,
     merkle_hash: String,
+    child_merkle_hash: String,
     skeleton_hash: String,
 }
 
@@ -56,9 +58,11 @@ impl<'a> SubtreeArena<'a> {
         self.nodes.push(ArenaNode {
             node,
             occ_id: None,
+            source_id: None,
             children: Vec::new(),
             subtree_size: 1,
             merkle_hash: String::new(),
+            child_merkle_hash: String::new(),
             skeleton_hash: String::new(),
         });
 
@@ -72,7 +76,7 @@ impl<'a> SubtreeArena<'a> {
 
         let child_merkle: Vec<&str> = child_indices
             .iter()
-            .map(|&i| self.nodes[i].merkle_hash.as_str())
+            .map(|&i| self.nodes[i].child_merkle_hash.as_str())
             .collect();
         let child_skel: Vec<&str> = child_indices
             .iter()
@@ -83,12 +87,14 @@ impl<'a> SubtreeArena<'a> {
             .map(|&i| self.nodes[i].subtree_size)
             .sum::<usize>();
 
-        let merkle_hash = hash_node_merkle(node, &child_merkle);
+        let merkle_hash = hash_node_merkle(node, &child_merkle, false);
+        let child_merkle_hash = hash_node_merkle(node, &child_merkle, true);
         let skeleton_hash = hash_node_skeleton(node, &child_skel);
         let entry = &mut self.nodes[idx];
         entry.children = child_indices;
         entry.subtree_size = size;
         entry.merkle_hash = merkle_hash;
+        entry.child_merkle_hash = child_merkle_hash;
         entry.skeleton_hash = skeleton_hash;
         Some(idx)
     }
@@ -116,9 +122,11 @@ impl<'a> SubtreeArena<'a> {
         self.nodes.push(ArenaNode {
             node,
             occ_id: Some(occ_id),
+            source_id: Some(&inst.source_node_id),
             children: Vec::new(),
             subtree_size: 1,
             merkle_hash: String::new(),
+            child_merkle_hash: String::new(),
             skeleton_hash: String::new(),
         });
 
@@ -133,7 +141,7 @@ impl<'a> SubtreeArena<'a> {
 
         let child_merkle: Vec<&str> = child_indices
             .iter()
-            .map(|&i| self.nodes[i].merkle_hash.as_str())
+            .map(|&i| self.nodes[i].child_merkle_hash.as_str())
             .collect();
         let child_skel: Vec<&str> = child_indices
             .iter()
@@ -144,12 +152,14 @@ impl<'a> SubtreeArena<'a> {
             .map(|&i| self.nodes[i].subtree_size)
             .sum::<usize>();
 
-        let merkle_hash = hash_node_merkle(node, &child_merkle);
+        let merkle_hash = hash_node_merkle(node, &child_merkle, false);
+        let child_merkle_hash = hash_node_merkle(node, &child_merkle, true);
         let skeleton_hash = hash_node_skeleton(node, &child_skel);
         let entry = &mut self.nodes[idx];
         entry.children = child_indices;
         entry.subtree_size = size;
         entry.merkle_hash = merkle_hash;
+        entry.child_merkle_hash = child_merkle_hash;
         entry.skeleton_hash = skeleton_hash;
         Some(idx)
     }
@@ -543,10 +553,24 @@ fn hash_node_skeleton(node: &NodeRecord, child_hashes: &[&str]) -> String {
     hex::encode(h.finalize())
 }
 
-fn hash_node_merkle(node: &NodeRecord, child_hashes: &[&str]) -> String {
+fn feed_linear_transform(h: &mut Sha256, t: Transform2D) {
+    feed_f32(h, t.m00);
+    feed_f32(h, t.m01);
+    feed_f32(h, t.m10);
+    feed_f32(h, t.m11);
+}
+
+fn hash_node_merkle(node: &NodeRecord, child_hashes: &[&str], include_translation: bool) -> String {
     let mut h = Sha256::new();
-    feed_str(&mut h, "merkle:v1");
+    feed_str(&mut h, "merkle:v2");
     feed_str(&mut h, &format!("{:?}", merkle_kind_tag(node.kind)));
+    feed_f32(&mut h, node.width);
+    feed_f32(&mut h, node.height);
+    if include_translation {
+        feed_transform(&mut h, node.transform);
+    } else {
+        feed_linear_transform(&mut h, node.transform);
+    }
     feed_f32(&mut h, node.opacity);
     feed_str(&mut h, &format!("{:?}", node.blend_mode));
     feed_bool(&mut h, node.clips_content);
@@ -796,6 +820,21 @@ fn check_arena_pair(
             "{loc}: opacity differs ({} vs {})",
             t.opacity, c.opacity
         ));
+    }
+    if !f32_eq(t.width, c.width) || !f32_eq(t.height, c.height) {
+        return Err(format!(
+            "{loc}: dimensions differ ({}x{} vs {}x{})",
+            t.width, t.height, c.width, c.height
+        ));
+    }
+    let linear_tf_eq = f32_eq(t.transform.m00, c.transform.m00)
+        && f32_eq(t.transform.m01, c.transform.m01)
+        && f32_eq(t.transform.m10, c.transform.m10)
+        && f32_eq(t.transform.m11, c.transform.m11);
+    let translation_eq = path.is_empty()
+        || (f32_eq(t.transform.m02, c.transform.m02) && f32_eq(t.transform.m12, c.transform.m12));
+    if !linear_tf_eq || !translation_eq {
+        return Err(format!("{loc}: transform differs"));
     }
     if t.clips_content != c.clips_content
         || t.is_mask != c.is_mask
@@ -1065,7 +1104,8 @@ fn candidate_file_key<'a>(
 }
 
 struct CandidateRoot<'a> {
-    arena: SubtreeArena<'a>,
+    arena_idx: usize,
+    node_idx: usize,
     occ_id: &'a OccurrenceId,
     source_id: &'a NodeId,
     node_count: usize,
@@ -1074,52 +1114,28 @@ struct CandidateRoot<'a> {
     file_key: &'a str,
 }
 
-fn collect_non_instance_roots<'a>(resolved: &'a ResolvedView) -> Vec<&'a OccurrenceId> {
-    let mut is_excluded_by_ancestor: BTreeSet<&'a OccurrenceId> = BTreeSet::new();
-    let mut roots = Vec::new();
-    for (occ_id, inst) in &resolved.instances {
-        let is_top_level = match &inst.parent {
-            None => true,
-            Some(parent_occ) => !resolved.instances.contains_key(parent_occ),
-        };
-        if is_top_level {
-            roots.push(occ_id);
+fn pick_extract_target_path(kebab: &str, source_index: Option<&ProjectSourceIndex>) -> String {
+    let mut existing: BTreeSet<&str> = BTreeSet::new();
+    if let Some(idx) = source_index {
+        for f in &idx.all_files {
+            existing.insert(f.strip_prefix("./").unwrap_or(f.as_str()));
+        }
+        for f in idx.component_files.values() {
+            existing.insert(f.strip_prefix("./").unwrap_or(f.as_str()));
         }
     }
-    roots.sort();
-
-    let mut candidate_occs = Vec::new();
-    for root in roots {
-        let mut stack = vec![(root, false)];
-        let mut visited = BTreeSet::new();
-        while let Some((occ_id, inside_excluded)) = stack.pop() {
-            if !visited.insert(occ_id) {
-                continue;
-            }
-            let Some(inst) = resolved.instances.get(occ_id) else {
-                continue;
-            };
-            let kind = inst.effective_node.kind;
-            // Never treat Instance or Component definition internals as hand-rolled candidates.
-            let exclude_here = inside_excluded
-                || matches!(
-                    kind,
-                    NodeKind::Instance | NodeKind::Component | NodeKind::ComponentSet
-                );
-            if exclude_here {
-                is_excluded_by_ancestor.insert(occ_id);
-            } else if !matches!(kind, NodeKind::Document | NodeKind::Canvas) {
-                candidate_occs.push(occ_id);
-            }
-            for child in inst.children.iter().rev() {
-                stack.push((child, exclude_here));
-            }
-        }
+    let base = format!("components/{kebab}.akdesign");
+    if !existing.contains(base.as_str()) {
+        return base;
     }
-
-    candidate_occs.sort();
-    candidate_occs.retain(|occ| !is_excluded_by_ancestor.contains(occ));
-    candidate_occs
+    let mut suffix = 2usize;
+    loop {
+        let candidate = format!("components/{kebab}-{suffix}.akdesign");
+        if !existing.contains(candidate.as_str()) {
+            return candidate;
+        }
+        suffix += 1;
+    }
 }
 
 pub fn lint_duplicates(
@@ -1166,28 +1182,65 @@ pub fn lint_duplicates(
             .push(idx);
     }
 
-    let candidate_occs = collect_non_instance_roots(resolved);
+    // Build one bottom-up SubtreeArena per top-level resolved root to avoid per-candidate re-hashing.
+    let mut top_roots: Vec<&OccurrenceId> = resolved
+        .instances
+        .iter()
+        .filter_map(|(occ_id, inst)| {
+            let is_top_level = match &inst.parent {
+                None => true,
+                Some(parent_occ) => !resolved.instances.contains_key(parent_occ),
+            };
+            is_top_level.then_some(occ_id)
+        })
+        .collect();
+    top_roots.sort();
+
+    let mut resolved_arenas: Vec<SubtreeArena<'_>> = Vec::with_capacity(top_roots.len());
+    for root in top_roots {
+        if let Some(arena) = SubtreeArena::from_resolved_root(resolved, root) {
+            resolved_arenas.push(arena);
+        }
+    }
+
     let mut candidates: Vec<CandidateRoot<'_>> = Vec::new();
-    for occ_id in candidate_occs {
-        let Some(inst) = resolved.instances.get(occ_id) else {
-            continue;
-        };
-        let Some(arena) = SubtreeArena::from_resolved_root(resolved, occ_id) else {
-            continue;
-        };
-        let root_node = &arena.nodes[0];
-        if root_node.subtree_size < min_nodes {
+    for (arena_idx, arena) in resolved_arenas.iter().enumerate() {
+        if arena.nodes.is_empty() {
             continue;
         }
-        candidates.push(CandidateRoot {
-            merkle_hash: root_node.merkle_hash.clone(),
-            skeleton_hash: root_node.skeleton_hash.clone(),
-            node_count: root_node.subtree_size,
-            file_key: candidate_file_key(&inst.source_node_id, doc, source_index),
-            occ_id,
-            source_id: &inst.source_node_id,
-            arena,
-        });
+        let mut stack = vec![(0usize, false)];
+        while let Some((node_idx, inside_excluded)) = stack.pop() {
+            let entry = &arena.nodes[node_idx];
+            let kind = entry.node.kind;
+            // Never treat Instance or Component definition internals as hand-rolled candidates.
+            let exclude_here = inside_excluded
+                || matches!(
+                    kind,
+                    NodeKind::Instance | NodeKind::Component | NodeKind::ComponentSet
+                );
+            // Artboard roots are never suggested for extraction/instance replacement,
+            // though duplicated subtrees inside artboards are still traversed.
+            if !exclude_here
+                && !matches!(kind, NodeKind::Document | NodeKind::Canvas)
+                && !entry.node.is_artboard
+                && entry.subtree_size >= min_nodes
+                && let (Some(occ_id), Some(source_id)) = (entry.occ_id, entry.source_id)
+            {
+                candidates.push(CandidateRoot {
+                    arena_idx,
+                    node_idx,
+                    occ_id,
+                    source_id,
+                    node_count: entry.subtree_size,
+                    merkle_hash: entry.merkle_hash.clone(),
+                    skeleton_hash: entry.skeleton_hash.clone(),
+                    file_key: candidate_file_key(source_id, doc, source_index),
+                });
+            }
+            for &child_idx in entry.children.iter().rev() {
+                stack.push((child_idx, exclude_here));
+            }
+        }
     }
     candidates.sort_by(|a, b| {
         b.node_count
@@ -1202,6 +1255,8 @@ pub fn lint_duplicates(
             if covered.contains(cand.occ_id) {
                 continue;
             }
+            let cand_arena = &resolved_arenas[cand.arena_idx];
+            let cand_root_node = cand_arena.nodes[cand.node_idx].node;
             let mut matched_eligible = false;
             if let Some(comp_indices) = comp_by_merkle.get(&cand.merkle_hash) {
                 let mut first_ineligible: Option<(String, String)> = None;
@@ -1209,7 +1264,7 @@ pub fn lint_duplicates(
                     let (comp_id, comp_arena) = &components[comp_idx];
                     let qualified =
                         component_qualified_name(comp_id, comp_arena.nodes[0].node, source_index);
-                    match check_arena_eligibility(comp_arena, 0, &cand.arena, 0) {
+                    match check_arena_eligibility(comp_arena, 0, cand_arena, cand.node_idx) {
                         OverrideEligibility::Eligible { overrides } => {
                             let ov_note = if overrides.is_empty() {
                                 String::new()
@@ -1224,13 +1279,13 @@ pub fn lint_duplicates(
                                 source_index,
                                 format!(
                                     "Subtree `{}` ({} nodes) duplicates existing component `{qualified}`",
-                                    cand.arena.nodes[0].node.name, cand.node_count
+                                    cand_root_node.name, cand.node_count
                                 ),
                                 Some(format!(
                                     "Replace with `instance` of `{qualified}`{ov_note}"
                                 )),
                             ));
-                            cand.arena.collect_descendants(0, &mut covered);
+                            cand_arena.collect_descendants(cand.node_idx, &mut covered);
                             matched_eligible = true;
                             break;
                         }
@@ -1250,7 +1305,7 @@ pub fn lint_duplicates(
                         source_index,
                         format!(
                             "Subtree `{}` has similar structure to `{qualified}` but cannot be replaced with an instance ({reason})",
-                            cand.arena.nodes[0].node.name
+                            cand_root_node.name
                         ),
                         Some("Refactor shared parts manually or extend the component contract".to_owned()),
                     ));
@@ -1267,7 +1322,7 @@ pub fn lint_duplicates(
                 let qualified =
                     component_qualified_name(comp_id, comp_arena.nodes[0].node, source_index);
                 if let OverrideEligibility::Ineligible { reason } =
-                    check_arena_eligibility(comp_arena, 0, &cand.arena, 0)
+                    check_arena_eligibility(comp_arena, 0, cand_arena, cand.node_idx)
                 {
                     issues.push(make_issue(
                         RULE_PREFER_EXISTING_COMPONENT,
@@ -1277,7 +1332,7 @@ pub fn lint_duplicates(
                         source_index,
                         format!(
                             "Subtree `{}` matches the skeleton of `{qualified}` but has non-overridable differences ({reason})",
-                            cand.arena.nodes[0].node.name
+                            cand_root_node.name
                         ),
                         Some("Review whether shared styling can be aligned manually".to_owned()),
                     ));
@@ -1321,12 +1376,18 @@ pub fn lint_duplicates(
             }
 
             let tmpl = &candidates[active[0]];
+            let tmpl_arena = &resolved_arenas[tmpl.arena_idx];
+            let tmpl_node = tmpl_arena.nodes[tmpl.node_idx].node;
             let mut ineligibility: Option<String> = None;
             for &member_idx in &active[1..] {
                 let member = &candidates[member_idx];
-                if let OverrideEligibility::Ineligible { reason } =
-                    check_arena_eligibility(&tmpl.arena, 0, &member.arena, 0)
-                {
+                let member_arena = &resolved_arenas[member.arena_idx];
+                if let OverrideEligibility::Ineligible { reason } = check_arena_eligibility(
+                    tmpl_arena,
+                    tmpl.node_idx,
+                    member_arena,
+                    member.node_idx,
+                ) {
                     ineligibility = Some(reason);
                     break;
                 }
@@ -1337,22 +1398,25 @@ pub fn lint_duplicates(
             } else {
                 "in the same file".to_owned()
             };
-            let raw_name = if tmpl.arena.nodes[0].node.name.trim().is_empty() {
+            let raw_name = if tmpl_node.name.trim().is_empty() {
                 tmpl.source_id.as_str()
             } else {
-                tmpl.arena.nodes[0].node.name.trim()
+                tmpl_node.name.trim()
             };
             let kebab = to_kebab_case(raw_name);
             debug_assert!(is_valid_kebab_name(&kebab));
 
             let (severity, fix_hint) = match ineligibility {
-                None => (
-                    LintSeverity::Error,
-                    format!(
-                        "akort-design extract {} --to components/{kebab}.akdesign",
-                        tmpl.source_id.as_str()
-                    ),
-                ),
+                None => {
+                    let target_path = pick_extract_target_path(&kebab, source_index);
+                    (
+                        LintSeverity::Error,
+                        format!(
+                            "akort-design extract {} --to {target_path}",
+                            tmpl.source_id.as_str()
+                        ),
+                    )
+                }
                 Some(reason) => (
                     LintSeverity::Info,
                     format!(
@@ -1370,16 +1434,16 @@ pub fn lint_duplicates(
                 format!(
                     "Duplicate {}-node subtree `{}` appears {} times {scope_label}",
                     tmpl.node_count,
-                    tmpl.arena.nodes[0].node.name,
+                    tmpl_node.name,
                     active.len()
                 ),
                 Some(fix_hint),
             ));
 
             for &member_idx in &active {
-                candidates[member_idx]
-                    .arena
-                    .collect_descendants(0, &mut covered);
+                let member = &candidates[member_idx];
+                resolved_arenas[member.arena_idx]
+                    .collect_descendants(member.node_idx, &mut covered);
             }
         }
     }

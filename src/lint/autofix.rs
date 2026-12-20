@@ -3,8 +3,8 @@ use std::collections::BTreeSet;
 use serde_json::json;
 
 use crate::ir::{
-    AkDesignDocument, LayoutMode, LintFixOp, LintFixPlan, LintIssue, NodeId, NodeRecord,
-    OccurrenceId, PaintKind, ResolvedView, SharedStyle, SharedStyleKind, TextStyle, normalize_f32,
+    AkDesignDocument, LayoutMode, LintFixOp, LintFixPlan, LintIssue, NodeId, NodeRecord, PaintKind,
+    ResolvedView, SharedStyle, SharedStyleKind, TextStyle, normalize_f32,
 };
 use crate::lint::rules::{
     LintConfig, RULE_CONSISTENT_RADIUS, RULE_CONSISTENT_SPACING, RULE_CONSISTENT_TYPOGRAPHY,
@@ -15,23 +15,6 @@ use crate::lint::rules::{
 
 fn is_fractional(v: f32) -> bool {
     v.is_finite() && (v - v.round()).abs() > 1e-3
-}
-
-fn find_layout_for_node<'a>(
-    node_id: &NodeId,
-    resolved: &'a ResolvedView,
-) -> Option<&'a crate::ir::LayoutBox> {
-    let direct_occ = OccurrenceId::new(node_id.as_str());
-    if let Some(bx) = resolved.layout.get(&direct_occ) {
-        return Some(bx);
-    }
-    resolved.instances.iter().find_map(|(occ_id, inst)| {
-        if inst.source_node_id == *node_id {
-            resolved.layout.get(occ_id)
-        } else {
-            None
-        }
-    })
 }
 
 fn push_float_op_if_changed(
@@ -114,67 +97,56 @@ fn plan_color_fixes(
     }
 }
 
+fn parent_controls_child_position(doc: &AkDesignDocument, node: &NodeRecord) -> bool {
+    if node.layout_positioning_absolute {
+        return false;
+    }
+    node.parent
+        .as_ref()
+        .and_then(|pid| doc.nodes.get(pid))
+        .is_some_and(|parent| {
+            parent
+                .auto_layout
+                .as_ref()
+                .is_some_and(|al| al.mode != LayoutMode::None)
+        })
+}
+
 fn plan_pixel_fixes(
+    doc: &AkDesignDocument,
     node_id: &NodeId,
     node: &NodeRecord,
-    resolved: &ResolvedView,
     ops: &mut Vec<LintFixOp>,
 ) {
-    let bx = find_layout_for_node(node_id, resolved).copied();
-    if is_fractional(node.transform.m02) {
-        push_float_op_if_changed(
-            ops,
-            node_id,
-            "transform.m02",
-            node.transform.m02,
-            node.transform.m02.round(),
-        );
-    } else if let Some(b) = bx
-        && is_fractional(b.x)
-    {
-        push_float_op_if_changed(
-            ops,
-            node_id,
-            "transform.m02",
-            node.transform.m02,
-            b.x.round(),
-        );
-    }
-
-    if is_fractional(node.transform.m12) {
-        push_float_op_if_changed(
-            ops,
-            node_id,
-            "transform.m12",
-            node.transform.m12,
-            node.transform.m12.round(),
-        );
-    } else if let Some(b) = bx
-        && is_fractional(b.y)
-    {
-        push_float_op_if_changed(
-            ops,
-            node_id,
-            "transform.m12",
-            node.transform.m12,
-            b.y.round(),
-        );
+    // Only snap local authored coordinates (never write world LayoutBox.x/y into local transform),
+    // and omit positional fixes when the parent's auto-layout places the child.
+    if !parent_controls_child_position(doc, node) {
+        if is_fractional(node.transform.m02) {
+            push_float_op_if_changed(
+                ops,
+                node_id,
+                "transform.m02",
+                node.transform.m02,
+                node.transform.m02.round(),
+            );
+        }
+        if is_fractional(node.transform.m12) {
+            push_float_op_if_changed(
+                ops,
+                node_id,
+                "transform.m12",
+                node.transform.m12,
+                node.transform.m12.round(),
+            );
+        }
     }
 
     if is_fractional(node.width) {
         push_float_op_if_changed(ops, node_id, "width", node.width, node.width.round());
-    } else if let Some(b) = bx
-        && is_fractional(b.width)
-    {
-        push_float_op_if_changed(ops, node_id, "width", node.width, b.width.round());
     }
 
     if is_fractional(node.height) {
         push_float_op_if_changed(ops, node_id, "height", node.height, node.height.round());
-    } else if let Some(b) = bx
-        && is_fractional(b.height)
-    {
-        push_float_op_if_changed(ops, node_id, "height", node.height, b.height.round());
     }
 }
 
@@ -351,7 +323,7 @@ pub fn generate_fix_plan_with_config(
                 );
             }
             RULE_PIXEL_PERFECT => {
-                plan_pixel_fixes(&node_id, node, resolved, &mut ops);
+                plan_pixel_fixes(doc, &node_id, node, &mut ops);
             }
             RULE_CONSISTENT_RADIUS => {
                 plan_radius_fixes(&node_id, node, &radius_tokens, config, &mut ops);

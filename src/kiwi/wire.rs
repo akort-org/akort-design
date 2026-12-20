@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::{Cursor, Read, Write};
 
@@ -9,7 +10,7 @@ use ruzstd::decoding::StreamingDecoder;
 use crate::error::{DesignError, DesignResult};
 use crate::limits::{
     MAX_FIG_INPUT_BYTES, MAX_KIWI_DECOMPRESSED_BYTES, MAX_ZIP_ENTRIES, MAX_ZIP_UNCOMPRESSED_BYTES,
-    MAX_ZSTD_WINDOW_BYTES,
+    MAX_ZSTD_WINDOW_BYTES, MemoryReservation, RequestMemoryBudget,
 };
 
 pub const FIG_KIWI_DEFAULT_VERSION: u32 = 101;
@@ -170,7 +171,7 @@ impl<'a> ByteReader<'a> {
         Ok(f32::from_bits(rotated.rotate_right(9)))
     }
 
-    pub fn read_string(&mut self) -> DesignResult<String> {
+    pub fn read_str(&mut self) -> DesignResult<&'a str> {
         let rest = &self.data[self.pos..];
         let Some(nul_rel) = rest.iter().position(|&b| b == 0) else {
             return Err(DesignError::Codec(
@@ -179,14 +180,16 @@ impl<'a> ByteReader<'a> {
         };
         let slice = &rest[..nul_rel];
         self.pos += nul_rel + 1;
-        std::str::from_utf8(slice)
-            .map(str::to_owned)
-            .map_err(|err| {
-                DesignError::Codec(format!("invalid UTF-8 string in Kiwi stream: {err}"))
-            })
+        std::str::from_utf8(slice).map_err(|err| {
+            DesignError::Codec(format!("invalid UTF-8 string in Kiwi stream: {err}"))
+        })
     }
 
-    pub fn read_byte_array(&mut self) -> DesignResult<Vec<u8>> {
+    pub fn read_string(&mut self) -> DesignResult<String> {
+        self.read_str().map(str::to_owned)
+    }
+
+    pub fn read_byte_slice(&mut self) -> DesignResult<&'a [u8]> {
         let len = self.read_var_uint()? as usize;
         let Some(end) = self.pos.checked_add(len) else {
             return Err(DesignError::Codec(
@@ -199,9 +202,13 @@ impl<'a> ByteReader<'a> {
                 self.remaining()
             )));
         }
-        let out = self.data[self.pos..end].to_vec();
+        let slice = &self.data[self.pos..end];
         self.pos = end;
-        Ok(out)
+        Ok(slice)
+    }
+
+    pub fn read_byte_array(&mut self) -> DesignResult<Vec<u8>> {
+        self.read_byte_slice().map(<[u8]>::to_vec)
     }
 }
 
@@ -315,6 +322,90 @@ pub fn is_zip_archive(bytes: &[u8]) -> bool {
     bytes.len() >= 4 && bytes[..4] == ZIP_LOCAL_HEADER_MAGIC
 }
 
+struct BudgetedVecWriter<'a> {
+    out: Vec<u8>,
+    base: usize,
+    budget: &'a RequestMemoryBudget,
+    reservation: &'a mut MemoryReservation,
+    limit_err: &'a mut Option<DesignError>,
+}
+
+impl Write for BudgetedVecWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.limit_err.is_some() {
+            return Err(std::io::Error::other("request memory budget exceeded"));
+        }
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if let Err(err) = append_budgeted_chunk(
+            &mut self.out,
+            buf,
+            self.budget.limit_bytes(),
+            self.base,
+            self.budget,
+            self.reservation,
+        ) {
+            *self.limit_err = Some(err);
+            return Err(std::io::Error::other("request memory budget exceeded"));
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn compress_raw_deflate_into_reservation(
+    input: &[u8],
+    budget: &RequestMemoryBudget,
+    reservation: &mut MemoryReservation,
+) -> DesignResult<Vec<u8>> {
+    let base = reservation.bytes();
+    let mut limit_err: Option<DesignError> = None;
+    let result = (|| -> DesignResult<Vec<u8>> {
+        let mut encoder = DeflateEncoder::new(
+            BudgetedVecWriter {
+                out: Vec::new(),
+                base,
+                budget,
+                reservation: &mut *reservation,
+                limit_err: &mut limit_err,
+            },
+            Compression::new(6),
+        );
+        let write_res = encoder.write_all(input);
+        if let Err(io_err) = write_res {
+            drop(encoder);
+            if let Some(err) = limit_err.take() {
+                return Err(err);
+            }
+            return Err(DesignError::Codec(format!(
+                "deflate compression failed: {io_err}"
+            )));
+        }
+        let finished = encoder.finish().map(|writer| writer.out);
+        let mut out = match finished {
+            Ok(out) => out,
+            Err(io_err) => {
+                if let Some(err) = limit_err.take() {
+                    return Err(err);
+                }
+                return Err(DesignError::Codec(format!(
+                    "deflate finish failed: {io_err}"
+                )));
+            }
+        };
+        finalize_budgeted_vec(&mut out, base, budget, reservation)?;
+        Ok(out)
+    })();
+    if result.is_err() {
+        let _ = reservation.resize(base);
+    }
+    result
+}
+
 pub fn compress_raw_deflate(input: &[u8]) -> DesignResult<Vec<u8>> {
     let mut encoder = DeflateEncoder::new(Vec::new(), Compression::new(6));
     encoder
@@ -325,39 +416,183 @@ pub fn compress_raw_deflate(input: &[u8]) -> DesignResult<Vec<u8>> {
         .map_err(|err| DesignError::Codec(format!("deflate finish failed: {err}")))
 }
 
+pub(crate) fn reserve_additional(
+    budget: &RequestMemoryBudget,
+    reservation: &mut MemoryReservation,
+    additional: usize,
+) -> DesignResult<()> {
+    if additional == 0 {
+        return Ok(());
+    }
+    let next = reservation
+        .bytes()
+        .checked_add(additional)
+        .ok_or(DesignError::LimitExceeded {
+            limit: "MAX_PEAK_REQUEST_BYTES",
+            actual: u64::MAX,
+            max: budget.limit_bytes() as u64,
+        })?;
+    reservation.resize(next)
+}
+
+fn clone_slice_budgeted(
+    slice: &[u8],
+    budget: &RequestMemoryBudget,
+    reservation: &mut MemoryReservation,
+) -> DesignResult<Vec<u8>> {
+    reserve_additional(budget, reservation, slice.len())?;
+    let mut out = Vec::new();
+    out.reserve_exact(slice.len());
+    out.extend_from_slice(slice);
+    if out.capacity() > slice.len() {
+        reserve_additional(budget, reservation, out.capacity() - slice.len())?;
+    }
+    Ok(out)
+}
+
+fn append_budgeted_chunk(
+    out: &mut Vec<u8>,
+    chunk: &[u8],
+    max_bytes: usize,
+    base: usize,
+    budget: &RequestMemoryBudget,
+    reservation: &mut MemoryReservation,
+) -> DesignResult<()> {
+    let next_len = out.len().saturating_add(chunk.len());
+    if next_len > out.capacity() {
+        let current_cap = out.capacity();
+        let max_allowed_cap = max_bytes.min(current_cap.saturating_add(budget.remaining_bytes()));
+        let mut target_cap = if next_len > max_allowed_cap {
+            next_len
+        } else {
+            current_cap
+                .saturating_mul(2)
+                .max(next_len)
+                .min(max_allowed_cap)
+        };
+        let next_reserved = base
+            .checked_add(target_cap)
+            .ok_or(DesignError::LimitExceeded {
+                limit: "MAX_PEAK_REQUEST_BYTES",
+                actual: u64::MAX,
+                max: budget.limit_bytes() as u64,
+            })?;
+        if let Err(err) = reservation.resize(next_reserved) {
+            if target_cap > next_len {
+                let exact_reserved =
+                    base.checked_add(next_len)
+                        .ok_or(DesignError::LimitExceeded {
+                            limit: "MAX_PEAK_REQUEST_BYTES",
+                            actual: u64::MAX,
+                            max: budget.limit_bytes() as u64,
+                        })?;
+                reservation.resize(exact_reserved)?;
+                target_cap = next_len;
+            } else {
+                return Err(err);
+            }
+        }
+        out.reserve_exact(target_cap.saturating_sub(out.len()));
+        if out.capacity() > target_cap {
+            let actual_reserved =
+                base.checked_add(out.capacity())
+                    .ok_or(DesignError::LimitExceeded {
+                        limit: "MAX_PEAK_REQUEST_BYTES",
+                        actual: u64::MAX,
+                        max: budget.limit_bytes() as u64,
+                    })?;
+            reservation.resize(actual_reserved)?;
+        }
+    }
+    out.extend_from_slice(chunk);
+    Ok(())
+}
+
+fn finalize_budgeted_vec(
+    out: &mut Vec<u8>,
+    base: usize,
+    budget: &RequestMemoryBudget,
+    reservation: &mut MemoryReservation,
+) -> DesignResult<()> {
+    out.shrink_to_fit();
+    let final_reserved = base
+        .checked_add(out.capacity())
+        .ok_or(DesignError::LimitExceeded {
+            limit: "MAX_PEAK_REQUEST_BYTES",
+            actual: u64::MAX,
+            max: budget.limit_bytes() as u64,
+        })?;
+    reservation.resize(final_reserved)
+}
+
+fn decompress_raw_deflate_into_reservation(
+    input: &[u8],
+    max_bytes: usize,
+    limit_name: &'static str,
+    budget: &RequestMemoryBudget,
+    reservation: &mut MemoryReservation,
+) -> DesignResult<Vec<u8>> {
+    let base = reservation.bytes();
+    let result = (|| -> DesignResult<Vec<u8>> {
+        let mut decoder = DeflateDecoder::new(input);
+        let mut out = Vec::new();
+        let mut chunk = [0_u8; 16 * 1024];
+        loop {
+            let n = decoder.read(&mut chunk).map_err(|err| {
+                DesignError::Codec(format!("deflate decompression failed: {err}"))
+            })?;
+            if n == 0 {
+                break;
+            }
+            let next_len = out.len().saturating_add(n);
+            if next_len > max_bytes {
+                return Err(DesignError::LimitExceeded {
+                    limit: limit_name,
+                    actual: next_len as u64,
+                    max: max_bytes as u64,
+                });
+            }
+            append_budgeted_chunk(&mut out, &chunk[..n], max_bytes, base, budget, reservation)?;
+        }
+        finalize_budgeted_vec(&mut out, base, budget, reservation)?;
+        Ok(out)
+    })();
+    if result.is_err() {
+        let _ = reservation.resize(base);
+    }
+    result
+}
+
+pub fn decompress_raw_deflate_with_budget(
+    input: &[u8],
+    max_bytes: usize,
+    budget: &RequestMemoryBudget,
+) -> DesignResult<Vec<u8>> {
+    let mut reservation = budget.try_reserve(0)?;
+    decompress_raw_deflate_into_reservation(
+        input,
+        max_bytes,
+        "MAX_KIWI_DECOMPRESSED_BYTES",
+        budget,
+        &mut reservation,
+    )
+}
+
 pub fn decompress_raw_deflate(
     input: &[u8],
     max_bytes: usize,
     limit_name: &'static str,
 ) -> DesignResult<Vec<u8>> {
-    let mut decoder = DeflateDecoder::new(input);
-    let mut out = Vec::new();
-    let mut chunk = [0_u8; 16 * 1024];
-    loop {
-        let n = decoder
-            .read(&mut chunk)
-            .map_err(|err| DesignError::Codec(format!("deflate decompression failed: {err}")))?;
-        if n == 0 {
-            break;
-        }
-        let next_len = out.len().saturating_add(n);
-        if next_len > max_bytes {
-            return Err(DesignError::LimitExceeded {
-                limit: limit_name,
-                actual: next_len as u64,
-                max: max_bytes as u64,
-            });
-        }
-        out.extend_from_slice(&chunk[..n]);
-    }
-    Ok(out)
+    let budget = RequestMemoryBudget::default();
+    let mut reservation = budget.try_reserve(0)?;
+    decompress_raw_deflate_into_reservation(input, max_bytes, limit_name, &budget, &mut reservation)
 }
 
-pub fn validate_zstd_frame_header(
+fn parse_zstd_frame_header(
     input: &[u8],
     max_window: usize,
     max_output: usize,
-) -> DesignResult<()> {
+) -> DesignResult<Option<u64>> {
     if input.len() < 5 {
         return Err(DesignError::Codec("truncated Zstd frame header".to_owned()));
     }
@@ -455,64 +690,125 @@ pub fn validate_zstd_frame_header(
                 max: max_window as u64,
             });
         }
+        return Ok(Some(fcs));
     }
-    Ok(())
+    Ok(None)
 }
 
-pub fn decompress_zstd(input: &[u8], max_window: usize, max_bytes: usize) -> DesignResult<Vec<u8>> {
+pub fn validate_zstd_frame_header(
+    input: &[u8],
+    max_window: usize,
+    max_output: usize,
+) -> DesignResult<()> {
+    parse_zstd_frame_header(input, max_window, max_output).map(|_| ())
+}
+
+fn decompress_zstd_into_reservation(
+    input: &[u8],
+    max_window: usize,
+    max_bytes: usize,
+    budget: &RequestMemoryBudget,
+    reservation: &mut MemoryReservation,
+) -> DesignResult<Vec<u8>> {
     if input.is_empty() {
         return Err(DesignError::Codec("empty Zstd input".to_owned()));
     }
-    let mut out = Vec::new();
-    let mut cursor = Cursor::new(input);
-    let mut chunk = [0_u8; 16 * 1024];
-    while (cursor.position() as usize) < input.len() {
-        let offset = cursor.position() as usize;
-        let rem = &input[offset..];
-        if rem.len() >= 8 {
-            let magic = u32::from_le_bytes([rem[0], rem[1], rem[2], rem[3]]);
-            if (ZSTD_SKIPPABLE_MIN..=ZSTD_SKIPPABLE_MAX).contains(&magic) {
-                let skip_len = u32::from_le_bytes([rem[4], rem[5], rem[6], rem[7]]) as usize;
-                let next = offset
-                    .checked_add(8)
-                    .and_then(|v| v.checked_add(skip_len))
-                    .ok_or_else(|| {
-                        DesignError::Codec("Zstd skippable frame overflow".to_owned())
-                    })?;
-                if next > input.len() {
-                    return Err(DesignError::Codec(
-                        "truncated Zstd skippable frame".to_owned(),
-                    ));
+    let base = reservation.bytes();
+    let result = (|| -> DesignResult<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut cursor = Cursor::new(input);
+        let mut chunk = [0_u8; 16 * 1024];
+        while (cursor.position() as usize) < input.len() {
+            let offset = cursor.position() as usize;
+            let rem = &input[offset..];
+            if rem.len() >= 8 {
+                let magic = u32::from_le_bytes([rem[0], rem[1], rem[2], rem[3]]);
+                if (ZSTD_SKIPPABLE_MIN..=ZSTD_SKIPPABLE_MAX).contains(&magic) {
+                    let skip_len = u32::from_le_bytes([rem[4], rem[5], rem[6], rem[7]]) as usize;
+                    let next = offset
+                        .checked_add(8)
+                        .and_then(|v| v.checked_add(skip_len))
+                        .ok_or_else(|| {
+                            DesignError::Codec("Zstd skippable frame overflow".to_owned())
+                        })?;
+                    if next > input.len() {
+                        return Err(DesignError::Codec(
+                            "truncated Zstd skippable frame".to_owned(),
+                        ));
+                    }
+                    cursor.set_position(next as u64);
+                    continue;
                 }
-                cursor.set_position(next as u64);
-                continue;
+            }
+            if let Some(fcs) = parse_zstd_frame_header(rem, max_window, max_bytes)? {
+                let projected_out = (out.len() as u64).saturating_add(fcs);
+                if projected_out > max_bytes as u64 {
+                    return Err(DesignError::LimitExceeded {
+                        limit: "MAX_KIWI_DECOMPRESSED_BYTES",
+                        actual: projected_out,
+                        max: max_bytes as u64,
+                    });
+                }
+                let spare_cap = out.capacity().saturating_sub(out.len()) as u64;
+                let additional_needed = fcs.saturating_sub(spare_cap);
+                let projected_budget =
+                    (budget.current_bytes() as u64).saturating_add(additional_needed);
+                if projected_budget > budget.limit_bytes() as u64 {
+                    return Err(DesignError::LimitExceeded {
+                        limit: "MAX_PEAK_REQUEST_BYTES",
+                        actual: projected_budget,
+                        max: budget.limit_bytes() as u64,
+                    });
+                }
+            }
+            let mut decoder = StreamingDecoder::new(&mut cursor)
+                .map_err(|err| DesignError::Codec(format!("Zstd decoder init failed: {err}")))?;
+            loop {
+                let n = decoder.read(&mut chunk).map_err(|err| {
+                    DesignError::Codec(format!("Zstd decompression failed: {err}"))
+                })?;
+                if n == 0 {
+                    break;
+                }
+                let next_len = out.len().saturating_add(n);
+                if next_len > max_bytes {
+                    return Err(DesignError::LimitExceeded {
+                        limit: "MAX_KIWI_DECOMPRESSED_BYTES",
+                        actual: next_len as u64,
+                        max: max_bytes as u64,
+                    });
+                }
+                append_budgeted_chunk(&mut out, &chunk[..n], max_bytes, base, budget, reservation)?;
             }
         }
-        validate_zstd_frame_header(rem, max_window, max_bytes)?;
-        let mut decoder = StreamingDecoder::new(&mut cursor)
-            .map_err(|err| DesignError::Codec(format!("Zstd decoder init failed: {err}")))?;
-        loop {
-            let n = decoder
-                .read(&mut chunk)
-                .map_err(|err| DesignError::Codec(format!("Zstd decompression failed: {err}")))?;
-            if n == 0 {
-                break;
-            }
-            let next_len = out.len().saturating_add(n);
-            if next_len > max_bytes {
-                return Err(DesignError::LimitExceeded {
-                    limit: "MAX_KIWI_DECOMPRESSED_BYTES",
-                    actual: next_len as u64,
-                    max: max_bytes as u64,
-                });
-            }
-            out.extend_from_slice(&chunk[..n]);
-        }
+        finalize_budgeted_vec(&mut out, base, budget, reservation)?;
+        Ok(out)
+    })();
+    if result.is_err() {
+        let _ = reservation.resize(base);
     }
-    Ok(out)
+    result
 }
 
-pub fn decode_fig_container(bytes: &[u8]) -> DesignResult<FigContainer> {
+pub fn decompress_zstd_with_budget(
+    input: &[u8],
+    max_window: usize,
+    max_bytes: usize,
+    budget: &RequestMemoryBudget,
+) -> DesignResult<Vec<u8>> {
+    let mut reservation = budget.try_reserve(0)?;
+    decompress_zstd_into_reservation(input, max_window, max_bytes, budget, &mut reservation)
+}
+
+pub fn decompress_zstd(input: &[u8], max_window: usize, max_bytes: usize) -> DesignResult<Vec<u8>> {
+    let budget = RequestMemoryBudget::default();
+    decompress_zstd_with_budget(input, max_window, max_bytes, &budget)
+}
+
+pub fn decode_fig_container_with_budget(
+    bytes: &[u8],
+    budget: &RequestMemoryBudget,
+) -> DesignResult<(FigContainer, MemoryReservation)> {
     if bytes.len() > MAX_FIG_INPUT_BYTES {
         return Err(DesignError::LimitExceeded {
             limit: "MAX_FIG_INPUT_BYTES",
@@ -532,7 +828,10 @@ pub fn decode_fig_container(bytes: &[u8]) -> DesignResult<FigContainer> {
     };
     let version = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
     let mut offset = 12_usize;
-    let mut chunks: Vec<&[u8]> = Vec::new();
+    let mut chunk_count = 0_usize;
+    let mut schema_range: Option<(usize, usize)> = None;
+    let mut data_range: Option<(usize, usize)> = None;
+    let mut extra_offset = bytes.len();
     while offset < bytes.len() {
         if offset + 4 > bytes.len() {
             return Err(DesignError::Codec(
@@ -557,44 +856,153 @@ pub fn decode_fig_container(bytes: &[u8]) -> DesignResult<FigContainer> {
                 bytes.len() - offset
             )));
         }
-        chunks.push(&bytes[offset..end]);
+        if chunk_count == 0 {
+            schema_range = Some((offset, end));
+        } else if chunk_count == 1 {
+            data_range = Some((offset, end));
+            extra_offset = end;
+        }
+        chunk_count += 1;
         offset = end;
     }
-    if chunks.len() < 2 {
+    let (Some((schema_start, schema_end)), Some((data_start, data_end))) =
+        (schema_range, data_range)
+    else {
         return Err(DesignError::Codec(format!(
-            "fig-kiwi container requires at least 2 chunks, found {}",
-            chunks.len()
+            "fig-kiwi container requires at least 2 chunks, found {chunk_count}"
         )));
-    }
-    let schema_deflated = chunks[0].to_vec();
-    let schema_raw = decompress_raw_deflate(
-        chunks[0],
+    };
+
+    let schema_chunk = &bytes[schema_start..schema_end];
+    let data_chunk = &bytes[data_start..data_end];
+
+    let mut reservation = budget.try_reserve(0)?;
+    let schema_deflated = clone_slice_budgeted(schema_chunk, budget, &mut reservation)?;
+
+    let schema_raw = decompress_raw_deflate_into_reservation(
+        schema_chunk,
         MAX_KIWI_DECOMPRESSED_BYTES,
         "MAX_KIWI_DECOMPRESSED_BYTES",
+        budget,
+        &mut reservation,
     )?;
-    let data_chunk = chunks[1];
     let data_raw = if is_zstd_compressed(data_chunk) {
-        decompress_zstd(
+        decompress_zstd_into_reservation(
             data_chunk,
             MAX_ZSTD_WINDOW_BYTES,
             MAX_KIWI_DECOMPRESSED_BYTES,
+            budget,
+            &mut reservation,
         )?
     } else {
-        decompress_raw_deflate(
+        decompress_raw_deflate_into_reservation(
             data_chunk,
             MAX_KIWI_DECOMPRESSED_BYTES,
             "MAX_KIWI_DECOMPRESSED_BYTES",
+            budget,
+            &mut reservation,
         )?
     };
-    let extra_chunks = chunks[2..].iter().map(|c| c.to_vec()).collect();
-    Ok(FigContainer {
-        kind,
-        version,
-        schema_deflated,
-        schema_raw,
-        data_raw,
-        extra_chunks,
-    })
+
+    let extra_count = chunk_count.saturating_sub(2);
+    let mut extra_chunks = Vec::new();
+    if extra_count > 0 {
+        let header_bytes = extra_count
+            .checked_mul(std::mem::size_of::<Vec<u8>>())
+            .ok_or(DesignError::LimitExceeded {
+                limit: "MAX_PEAK_REQUEST_BYTES",
+                actual: u64::MAX,
+                max: budget.limit_bytes() as u64,
+            })?;
+        reserve_additional(budget, &mut reservation, header_bytes)?;
+        extra_chunks.reserve_exact(extra_count);
+        if extra_chunks.capacity() > extra_count {
+            let extra_header_bytes = (extra_chunks.capacity() - extra_count)
+                .checked_mul(std::mem::size_of::<Vec<u8>>())
+                .ok_or(DesignError::LimitExceeded {
+                    limit: "MAX_PEAK_REQUEST_BYTES",
+                    actual: u64::MAX,
+                    max: budget.limit_bytes() as u64,
+                })?;
+            reserve_additional(budget, &mut reservation, extra_header_bytes)?;
+        }
+    }
+    let mut cursor = extra_offset;
+    while cursor < bytes.len() {
+        let len = u32::from_le_bytes([
+            bytes[cursor],
+            bytes[cursor + 1],
+            bytes[cursor + 2],
+            bytes[cursor + 3],
+        ]) as usize;
+        cursor += 4;
+        let end = cursor + len;
+        extra_chunks.push(clone_slice_budgeted(
+            &bytes[cursor..end],
+            budget,
+            &mut reservation,
+        )?);
+        cursor = end;
+    }
+
+    Ok((
+        FigContainer {
+            kind,
+            version,
+            schema_deflated,
+            schema_raw,
+            data_raw,
+            extra_chunks,
+        },
+        reservation,
+    ))
+}
+
+pub fn decode_fig_container(bytes: &[u8]) -> DesignResult<FigContainer> {
+    let budget = RequestMemoryBudget::default();
+    let (container, _reservation) = decode_fig_container_with_budget(bytes, &budget)?;
+    Ok(container)
+}
+
+pub fn encode_fig_container_with_budget(
+    kind: FigContainerKind,
+    version: u32,
+    schema_raw: &[u8],
+    data_raw: &[u8],
+    budget: &RequestMemoryBudget,
+) -> DesignResult<Vec<u8>> {
+    let mut reservation = budget.try_reserve(0)?;
+    let schema_deflated =
+        compress_raw_deflate_into_reservation(schema_raw, budget, &mut reservation)?;
+    let data_deflated = compress_raw_deflate_into_reservation(data_raw, budget, &mut reservation)?;
+    let schema_len = u32::try_from(schema_deflated.len())
+        .map_err(|_| DesignError::Codec("compressed schema chunk exceeds u32::MAX".to_owned()))?;
+    let data_len = u32::try_from(data_deflated.len())
+        .map_err(|_| DesignError::Codec("compressed data chunk exceeds u32::MAX".to_owned()))?;
+
+    let total_len = 12_usize
+        .checked_add(4)
+        .and_then(|v| v.checked_add(schema_deflated.len()))
+        .and_then(|v| v.checked_add(4))
+        .and_then(|v| v.checked_add(data_deflated.len()))
+        .ok_or(DesignError::LimitExceeded {
+            limit: "MAX_PEAK_REQUEST_BYTES",
+            actual: u64::MAX,
+            max: budget.limit_bytes() as u64,
+        })?;
+    reserve_additional(budget, &mut reservation, total_len)?;
+    let mut out = Vec::new();
+    out.reserve_exact(total_len);
+    if out.capacity() > total_len {
+        reserve_additional(budget, &mut reservation, out.capacity() - total_len)?;
+    }
+    out.extend_from_slice(kind.magic_bytes());
+    out.extend_from_slice(&version.to_le_bytes());
+    out.extend_from_slice(&schema_len.to_le_bytes());
+    out.extend_from_slice(&schema_deflated);
+    out.extend_from_slice(&data_len.to_le_bytes());
+    out.extend_from_slice(&data_deflated);
+    Ok(out)
 }
 
 pub fn encode_fig_container(
@@ -603,21 +1011,8 @@ pub fn encode_fig_container(
     schema_raw: &[u8],
     data_raw: &[u8],
 ) -> DesignResult<Vec<u8>> {
-    let schema_deflated = compress_raw_deflate(schema_raw)?;
-    let data_deflated = compress_raw_deflate(data_raw)?;
-    let schema_len = u32::try_from(schema_deflated.len())
-        .map_err(|_| DesignError::Codec("compressed schema chunk exceeds u32::MAX".to_owned()))?;
-    let data_len = u32::try_from(data_deflated.len())
-        .map_err(|_| DesignError::Codec("compressed data chunk exceeds u32::MAX".to_owned()))?;
-
-    let mut out = Vec::with_capacity(12 + 4 + schema_deflated.len() + 4 + data_deflated.len());
-    out.extend_from_slice(kind.magic_bytes());
-    out.extend_from_slice(&version.to_le_bytes());
-    out.extend_from_slice(&schema_len.to_le_bytes());
-    out.extend_from_slice(&schema_deflated);
-    out.extend_from_slice(&data_len.to_le_bytes());
-    out.extend_from_slice(&data_deflated);
-    Ok(out)
+    let budget = RequestMemoryBudget::default();
+    encode_fig_container_with_budget(kind, version, schema_raw, data_raw, &budget)
 }
 
 fn validate_zip_entry_name(name: &str) -> DesignResult<()> {
@@ -668,7 +1063,10 @@ fn read_u32_le(bytes: &[u8], offset: usize) -> DesignResult<u32> {
     Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
-pub fn read_zip_archive(bytes: &[u8]) -> DesignResult<BTreeMap<String, Vec<u8>>> {
+pub fn read_zip_archive_with_budget(
+    bytes: &[u8],
+    budget: &RequestMemoryBudget,
+) -> DesignResult<(BTreeMap<String, Vec<u8>>, MemoryReservation)> {
     if bytes.len() > MAX_FIG_INPUT_BYTES {
         return Err(DesignError::LimitExceeded {
             limit: "MAX_FIG_INPUT_BYTES",
@@ -721,7 +1119,8 @@ pub fn read_zip_archive(bytes: &[u8]) -> DesignResult<BTreeMap<String, Vec<u8>>>
         ));
     }
 
-    let mut entries = BTreeMap::new();
+    let mut entries: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut reservation = budget.try_reserve(0)?;
     let mut pos = cd_offset;
     let mut total_uncompressed: usize = 0;
 
@@ -767,11 +1166,10 @@ pub fn read_zip_archive(bytes: &[u8]) -> DesignResult<BTreeMap<String, Vec<u8>>>
             ));
         }
         let name = std::str::from_utf8(&bytes[name_start..name_end])
-            .map_err(|err| DesignError::Codec(format!("non-UTF-8 ZIP entry name: {err}")))?
-            .to_owned();
+            .map_err(|err| DesignError::Codec(format!("non-UTF-8 ZIP entry name: {err}")))?;
         pos = next_pos;
 
-        validate_zip_entry_name(&name)?;
+        validate_zip_entry_name(name)?;
         if name.ends_with('/') {
             continue;
         }
@@ -816,11 +1214,18 @@ pub fn read_zip_archive(bytes: &[u8]) -> DesignResult<BTreeMap<String, Vec<u8>>>
         }
         let compressed = &bytes[data_start..data_end];
         let remaining_budget = MAX_ZIP_UNCOMPRESSED_BYTES.saturating_sub(total_uncompressed);
+        reserve_additional(budget, &mut reservation, name.len())?;
+        let mut name_owned = String::new();
+        name_owned.reserve_exact(name.len());
+        name_owned.push_str(name);
+        if name_owned.capacity() > name.len() {
+            reserve_additional(budget, &mut reservation, name_owned.capacity() - name.len())?;
+        }
         let payload = match method {
             ZIP_METHOD_STORE => {
                 if comp_size != uncomp_size {
                     return Err(DesignError::Codec(format!(
-                        "ZIP stored entry `{name}` size mismatch: comp {comp_size} != uncomp {uncomp_size}"
+                        "ZIP stored entry `{name_owned}` size mismatch: comp {comp_size} != uncomp {uncomp_size}"
                     )));
                 }
                 if compressed.len() > remaining_budget {
@@ -830,33 +1235,48 @@ pub fn read_zip_archive(bytes: &[u8]) -> DesignResult<BTreeMap<String, Vec<u8>>>
                         max: MAX_ZIP_UNCOMPRESSED_BYTES as u64,
                     });
                 }
-                compressed.to_vec()
+                clone_slice_budgeted(compressed, budget, &mut reservation)?
             }
-            ZIP_METHOD_DEFLATE => {
-                decompress_raw_deflate(compressed, remaining_budget, "MAX_ZIP_UNCOMPRESSED_BYTES")?
-            }
+            ZIP_METHOD_DEFLATE => decompress_raw_deflate_into_reservation(
+                compressed,
+                remaining_budget,
+                "MAX_ZIP_UNCOMPRESSED_BYTES",
+                budget,
+                &mut reservation,
+            )?,
             other => {
                 return Err(DesignError::Codec(format!(
-                    "unsupported ZIP compression method {other} for `{name}`"
+                    "unsupported ZIP compression method {other} for `{name_owned}`"
                 )));
             }
         };
         if payload.len() != uncomp_size {
             return Err(DesignError::Codec(format!(
-                "ZIP entry `{name}` decompressed length {} != declared {uncomp_size}",
+                "ZIP entry `{name_owned}` decompressed length {} != declared {uncomp_size}",
                 payload.len()
             )));
         }
         let actual_crc = crc32fast::hash(&payload);
         if actual_crc != expected_crc {
             return Err(DesignError::Codec(format!(
-                "ZIP entry `{name}` CRC-32 mismatch: expected 0x{expected_crc:08x}, got 0x{actual_crc:08x}"
+                "ZIP entry `{name_owned}` CRC-32 mismatch: expected 0x{expected_crc:08x}, got 0x{actual_crc:08x}"
             )));
         }
         total_uncompressed = total_uncompressed.saturating_add(payload.len());
-        entries.insert(name, payload);
+        let name_cap = name_owned.capacity();
+        if let Some(prev) = entries.insert(name_owned, payload) {
+            let released = prev.capacity().saturating_add(name_cap);
+            drop(prev);
+            let _ = reservation.resize(reservation.bytes().saturating_sub(released));
+        }
     }
 
+    Ok((entries, reservation))
+}
+
+pub fn read_zip_archive(bytes: &[u8]) -> DesignResult<BTreeMap<String, Vec<u8>>> {
+    let budget = RequestMemoryBudget::default();
+    let (entries, _reservation) = read_zip_archive_with_budget(bytes, &budget)?;
     Ok(entries)
 }
 
@@ -866,7 +1286,10 @@ pub struct ZipWriteEntry {
     pub deflate: bool,
 }
 
-pub fn write_zip_archive(entries: &BTreeMap<String, ZipWriteEntry>) -> DesignResult<Vec<u8>> {
+pub fn write_zip_archive_with_budget(
+    entries: &BTreeMap<String, ZipWriteEntry>,
+    budget: &RequestMemoryBudget,
+) -> DesignResult<Vec<u8>> {
     if entries.len() > MAX_ZIP_ENTRIES {
         return Err(DesignError::LimitExceeded {
             limit: "MAX_ZIP_ENTRIES",
@@ -877,7 +1300,7 @@ pub fn write_zip_archive(entries: &BTreeMap<String, ZipWriteEntry>) -> DesignRes
     let entry_count = u16::try_from(entries.len())
         .map_err(|_| DesignError::Codec("ZIP entry count exceeds u16::MAX".to_owned()))?;
 
-    struct CentralEntry<'a> {
+    struct PreparedEntry<'a> {
         name: &'a [u8],
         flags: u16,
         method: u16,
@@ -885,46 +1308,83 @@ pub fn write_zip_archive(entries: &BTreeMap<String, ZipWriteEntry>) -> DesignRes
         comp_size: u32,
         uncomp_size: u32,
         local_offset: u32,
+        payload: Cow<'a, [u8]>,
     }
 
-    let mut out = Vec::new();
-    let mut central = Vec::with_capacity(entries.len());
+    let mut reservation = budget.try_reserve(0)?;
+    let mut prepared = Vec::new();
+    if !entries.is_empty() {
+        let meta_bytes = entries
+            .len()
+            .checked_mul(std::mem::size_of::<PreparedEntry<'_>>())
+            .ok_or(DesignError::LimitExceeded {
+                limit: "MAX_PEAK_REQUEST_BYTES",
+                actual: u64::MAX,
+                max: budget.limit_bytes() as u64,
+            })?;
+        reserve_additional(budget, &mut reservation, meta_bytes)?;
+        prepared.reserve_exact(entries.len());
+        if prepared.capacity() > entries.len() {
+            let extra_meta_bytes = (prepared.capacity() - entries.len())
+                .checked_mul(std::mem::size_of::<PreparedEntry<'_>>())
+                .ok_or(DesignError::LimitExceeded {
+                    limit: "MAX_PEAK_REQUEST_BYTES",
+                    actual: u64::MAX,
+                    max: budget.limit_bytes() as u64,
+                })?;
+            reserve_additional(budget, &mut reservation, extra_meta_bytes)?;
+        }
+    }
+
+    let mut local_total: usize = 0;
+    let mut cd_total: usize = 0;
 
     for (name, entry) in entries {
         validate_zip_entry_name(name)?;
         let name_bytes = name.as_bytes();
-        let name_len = u16::try_from(name_bytes.len())
+        let _ = u16::try_from(name_bytes.len())
             .map_err(|_| DesignError::Codec("ZIP entry name exceeds u16::MAX".to_owned()))?;
         let flags = if name.is_ascii() { 0 } else { ZIP_FLAG_UTF8 };
         let crc = crc32fast::hash(&entry.data);
         let (method, payload) = if entry.deflate {
-            (ZIP_METHOD_DEFLATE, compress_raw_deflate(&entry.data)?)
+            (
+                ZIP_METHOD_DEFLATE,
+                Cow::Owned(compress_raw_deflate_into_reservation(
+                    &entry.data,
+                    budget,
+                    &mut reservation,
+                )?),
+            )
         } else {
-            (ZIP_METHOD_STORE, entry.data.clone())
+            (ZIP_METHOD_STORE, Cow::Borrowed(entry.data.as_slice()))
         };
         let comp_size = u32::try_from(payload.len())
             .map_err(|_| DesignError::Codec("ZIP compressed entry exceeds u32::MAX".to_owned()))?;
         let uncomp_size = u32::try_from(entry.data.len()).map_err(|_| {
             DesignError::Codec("ZIP uncompressed entry exceeds u32::MAX".to_owned())
         })?;
-        let local_offset = u32::try_from(out.len())
+        let local_offset = u32::try_from(local_total)
             .map_err(|_| DesignError::Codec("ZIP archive offset exceeds u32::MAX".to_owned()))?;
 
-        out.extend_from_slice(&ZIP_LOCAL_HEADER_SIG.to_le_bytes());
-        out.extend_from_slice(&ZIP_VERSION_20.to_le_bytes());
-        out.extend_from_slice(&flags.to_le_bytes());
-        out.extend_from_slice(&method.to_le_bytes());
-        out.extend_from_slice(&FIXED_DOS_TIME.to_le_bytes());
-        out.extend_from_slice(&FIXED_DOS_DATE.to_le_bytes());
-        out.extend_from_slice(&crc.to_le_bytes());
-        out.extend_from_slice(&comp_size.to_le_bytes());
-        out.extend_from_slice(&uncomp_size.to_le_bytes());
-        out.extend_from_slice(&name_len.to_le_bytes());
-        out.extend_from_slice(&0_u16.to_le_bytes());
-        out.extend_from_slice(name_bytes);
-        out.extend_from_slice(&payload);
+        local_total = local_total
+            .checked_add(30)
+            .and_then(|v| v.checked_add(name_bytes.len()))
+            .and_then(|v| v.checked_add(payload.len()))
+            .ok_or(DesignError::LimitExceeded {
+                limit: "MAX_PEAK_REQUEST_BYTES",
+                actual: u64::MAX,
+                max: budget.limit_bytes() as u64,
+            })?;
+        cd_total = cd_total
+            .checked_add(46)
+            .and_then(|v| v.checked_add(name_bytes.len()))
+            .ok_or(DesignError::LimitExceeded {
+                limit: "MAX_PEAK_REQUEST_BYTES",
+                actual: u64::MAX,
+                max: budget.limit_bytes() as u64,
+            })?;
 
-        central.push(CentralEntry {
+        prepared.push(PreparedEntry {
             name: name_bytes,
             flags,
             method,
@@ -932,36 +1392,74 @@ pub fn write_zip_archive(entries: &BTreeMap<String, ZipWriteEntry>) -> DesignRes
             comp_size,
             uncomp_size,
             local_offset,
+            payload,
         });
     }
 
-    let cd_offset = u32::try_from(out.len()).map_err(|_| {
+    let cd_offset = u32::try_from(local_total).map_err(|_| {
         DesignError::Codec("ZIP central directory offset exceeds u32::MAX".to_owned())
     })?;
-    for c in &central {
-        let name_len = c.name.len() as u16;
+    let cd_size = u32::try_from(cd_total).map_err(|_| {
+        DesignError::Codec("ZIP central directory size exceeds u32::MAX".to_owned())
+    })?;
+    let total_archive_bytes = local_total
+        .checked_add(cd_total)
+        .and_then(|v| v.checked_add(22))
+        .ok_or(DesignError::LimitExceeded {
+            limit: "MAX_PEAK_REQUEST_BYTES",
+            actual: u64::MAX,
+            max: budget.limit_bytes() as u64,
+        })?;
+
+    reserve_additional(budget, &mut reservation, total_archive_bytes)?;
+    let mut out = Vec::new();
+    out.reserve_exact(total_archive_bytes);
+    if out.capacity() > total_archive_bytes {
+        reserve_additional(
+            budget,
+            &mut reservation,
+            out.capacity() - total_archive_bytes,
+        )?;
+    }
+
+    for entry in &prepared {
+        let name_len = entry.name.len() as u16;
+        out.extend_from_slice(&ZIP_LOCAL_HEADER_SIG.to_le_bytes());
+        out.extend_from_slice(&ZIP_VERSION_20.to_le_bytes());
+        out.extend_from_slice(&entry.flags.to_le_bytes());
+        out.extend_from_slice(&entry.method.to_le_bytes());
+        out.extend_from_slice(&FIXED_DOS_TIME.to_le_bytes());
+        out.extend_from_slice(&FIXED_DOS_DATE.to_le_bytes());
+        out.extend_from_slice(&entry.crc.to_le_bytes());
+        out.extend_from_slice(&entry.comp_size.to_le_bytes());
+        out.extend_from_slice(&entry.uncomp_size.to_le_bytes());
+        out.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(entry.name);
+        out.extend_from_slice(&entry.payload);
+    }
+
+    for entry in &prepared {
+        let name_len = entry.name.len() as u16;
         out.extend_from_slice(&ZIP_CENTRAL_DIR_SIG.to_le_bytes());
         out.extend_from_slice(&ZIP_VERSION_20.to_le_bytes());
         out.extend_from_slice(&ZIP_VERSION_20.to_le_bytes());
-        out.extend_from_slice(&c.flags.to_le_bytes());
-        out.extend_from_slice(&c.method.to_le_bytes());
+        out.extend_from_slice(&entry.flags.to_le_bytes());
+        out.extend_from_slice(&entry.method.to_le_bytes());
         out.extend_from_slice(&FIXED_DOS_TIME.to_le_bytes());
         out.extend_from_slice(&FIXED_DOS_DATE.to_le_bytes());
-        out.extend_from_slice(&c.crc.to_le_bytes());
-        out.extend_from_slice(&c.comp_size.to_le_bytes());
-        out.extend_from_slice(&c.uncomp_size.to_le_bytes());
+        out.extend_from_slice(&entry.crc.to_le_bytes());
+        out.extend_from_slice(&entry.comp_size.to_le_bytes());
+        out.extend_from_slice(&entry.uncomp_size.to_le_bytes());
         out.extend_from_slice(&name_len.to_le_bytes());
         out.extend_from_slice(&0_u16.to_le_bytes());
         out.extend_from_slice(&0_u16.to_le_bytes());
         out.extend_from_slice(&0_u16.to_le_bytes());
         out.extend_from_slice(&0_u16.to_le_bytes());
         out.extend_from_slice(&0_u32.to_le_bytes());
-        out.extend_from_slice(&c.local_offset.to_le_bytes());
-        out.extend_from_slice(c.name);
+        out.extend_from_slice(&entry.local_offset.to_le_bytes());
+        out.extend_from_slice(entry.name);
     }
-    let cd_size = u32::try_from(out.len() - cd_offset as usize).map_err(|_| {
-        DesignError::Codec("ZIP central directory size exceeds u32::MAX".to_owned())
-    })?;
 
     out.extend_from_slice(&ZIP_EOCD_SIG.to_le_bytes());
     out.extend_from_slice(&0_u16.to_le_bytes());
@@ -972,5 +1470,11 @@ pub fn write_zip_archive(entries: &BTreeMap<String, ZipWriteEntry>) -> DesignRes
     out.extend_from_slice(&cd_offset.to_le_bytes());
     out.extend_from_slice(&0_u16.to_le_bytes());
 
+    debug_assert_eq!(out.len(), total_archive_bytes);
     Ok(out)
+}
+
+pub fn write_zip_archive(entries: &BTreeMap<String, ZipWriteEntry>) -> DesignResult<Vec<u8>> {
+    let budget = RequestMemoryBudget::default();
+    write_zip_archive_with_budget(entries, &budget)
 }

@@ -4,10 +4,10 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    AkDesignDocument, ExpandedInstance, InstanceOverride, NodeId, NodeKind, NodeRecord,
-    OccurrenceId, OverrideValue, SourceId, TextData, WireGuid, is_valid_source_id,
+    AkDesignDocument, CornerRadii, ExpandedInstance, InstanceOverride, NodeId, NodeKind,
+    NodeRecord, OccurrenceId, OverrideValue, SourceId, TextData, WireGuid, is_valid_source_id,
 };
-use crate::limits::{MAX_EXPANDED_INSTANCES, MAX_INSTANCE_DEPTH};
+use crate::limits::{MAX_AST_DEPTH, MAX_EXPANDED_INSTANCES, MAX_INSTANCE_DEPTH};
 
 pub const ORDER_KEY_MIN: u8 = b'!';
 pub const ORDER_KEY_MAX: u8 = b'~';
@@ -242,8 +242,16 @@ enum VisitState {
 fn check_cycles_dfs(
     doc: &AkDesignDocument,
     node_id: &NodeId,
+    depth: usize,
     state: &mut BTreeMap<NodeId, VisitState>,
 ) -> DesignResult<()> {
+    if depth > MAX_AST_DEPTH {
+        return Err(DesignError::LimitExceeded {
+            limit: "MAX_AST_DEPTH",
+            actual: depth as u64,
+            max: MAX_AST_DEPTH as u64,
+        });
+    }
     state.insert(node_id.clone(), VisitState::Visiting);
     if let Some(node) = doc.nodes.get(node_id) {
         for child_id in &node.children {
@@ -254,7 +262,7 @@ fn check_cycles_dfs(
                     )));
                 }
                 Some(VisitState::Visited) => {}
-                None => check_cycles_dfs(doc, child_id, state)?,
+                None => check_cycles_dfs(doc, child_id, depth + 1, state)?,
             }
         }
     }
@@ -264,12 +272,25 @@ fn check_cycles_dfs(
 
 pub fn validate_tree(doc: &AkDesignDocument) -> DesignResult<()> {
     let mut page_roots: BTreeMap<&NodeId, BTreeSet<&NodeId>> = BTreeMap::new();
+    let mut global_page_roots: BTreeMap<&NodeId, &NodeId> = BTreeMap::new();
     for page in &doc.pages {
+        if page_roots.contains_key(&page.id) {
+            return Err(DesignError::Validation(format!(
+                "duplicate page id `{}`",
+                page.id
+            )));
+        }
         let mut seen_root = BTreeSet::new();
         for root_id in &page.root_children {
             if !seen_root.insert(root_id) {
                 return Err(DesignError::Validation(format!(
                     "duplicate root child `{root_id}` in page `{}`",
+                    page.id
+                )));
+            }
+            if let Some(prev_page_id) = global_page_roots.insert(root_id, &page.id) {
+                return Err(DesignError::Validation(format!(
+                    "root child `{root_id}` is shared across pages `{prev_page_id}` and `{}`",
                     page.id
                 )));
             }
@@ -297,6 +318,22 @@ pub fn validate_tree(doc: &AkDesignDocument) -> DesignResult<()> {
                 "node map key `{key}` does not match node.id `{}`",
                 node.id
             )));
+        }
+
+        if node.kind == NodeKind::Instance
+            && let Some(comp_id) = &node.component_id
+        {
+            let Some(target) = doc.nodes.get(comp_id) else {
+                return Err(DesignError::Validation(format!(
+                    "instance `{key}` references missing component `{comp_id}`"
+                )));
+            };
+            if !matches!(target.kind, NodeKind::Component | NodeKind::ComponentSet) {
+                return Err(DesignError::Validation(format!(
+                    "instance `{key}` target `{comp_id}` has kind `{:?}`, expected Component or ComponentSet",
+                    target.kind
+                )));
+            }
         }
 
         let mut seen_children = BTreeSet::new();
@@ -351,9 +388,18 @@ pub fn validate_tree(doc: &AkDesignDocument) -> DesignResult<()> {
     }
 
     let mut visit_state = BTreeMap::new();
+    for (node_id, node) in &doc.nodes {
+        let is_root = node
+            .parent
+            .as_ref()
+            .is_none_or(|p| !doc.nodes.contains_key(p));
+        if is_root && !visit_state.contains_key(node_id) {
+            check_cycles_dfs(doc, node_id, 0, &mut visit_state)?;
+        }
+    }
     for node_id in doc.nodes.keys() {
         if !visit_state.contains_key(node_id) {
-            check_cycles_dfs(doc, node_id, &mut visit_state)?;
+            check_cycles_dfs(doc, node_id, 0, &mut visit_state)?;
         }
     }
 
@@ -361,13 +407,24 @@ pub fn validate_tree(doc: &AkDesignDocument) -> DesignResult<()> {
     for start_id in doc.nodes.keys() {
         let mut seen = BTreeSet::new();
         let mut cursor = Some(start_id);
+        let mut depth = 0usize;
         while let Some(cur) = cursor {
+            if depth > MAX_AST_DEPTH {
+                return Err(DesignError::LimitExceeded {
+                    limit: "MAX_AST_DEPTH",
+                    actual: depth as u64,
+                    max: MAX_AST_DEPTH as u64,
+                });
+            }
             if !seen.insert(cur) {
                 return Err(DesignError::Validation(format!(
                     "parent-pointer cycle detected involving node `{cur}`"
                 )));
             }
             cursor = doc.nodes.get(cur).and_then(|n| n.parent.as_ref());
+            if cursor.is_some_and(|p| doc.nodes.contains_key(p)) {
+                depth += 1;
+            }
         }
     }
 
@@ -382,8 +439,17 @@ pub fn ancestors(doc: &AkDesignDocument, node_id: &NodeId) -> DesignResult<Vec<N
     let mut seen = BTreeSet::new();
     seen.insert(node_id.clone());
 
+    let mut depth = 0usize;
     let mut current = doc.nodes.get(node_id).and_then(|n| n.parent.clone());
     while let Some(parent_id) = current {
+        depth += 1;
+        if depth > MAX_AST_DEPTH {
+            return Err(DesignError::LimitExceeded {
+                limit: "MAX_AST_DEPTH",
+                actual: depth as u64,
+                max: MAX_AST_DEPTH as u64,
+            });
+        }
         if !seen.insert(parent_id.clone()) {
             return Err(DesignError::Validation(format!(
                 "cycle detected while walking ancestors of `{node_id}` at `{parent_id}`"
@@ -401,16 +467,24 @@ pub fn subtree_ids(doc: &AkDesignDocument, root_id: &NodeId) -> DesignResult<Vec
     }
     let mut result = Vec::new();
     let mut active = BTreeSet::new();
-    collect_subtree(doc, root_id, &mut active, &mut result)?;
+    collect_subtree(doc, root_id, 0, &mut active, &mut result)?;
     Ok(result)
 }
 
 fn collect_subtree(
     doc: &AkDesignDocument,
     node_id: &NodeId,
+    depth: usize,
     active: &mut BTreeSet<NodeId>,
     out: &mut Vec<NodeId>,
 ) -> DesignResult<()> {
+    if depth > MAX_AST_DEPTH {
+        return Err(DesignError::LimitExceeded {
+            limit: "MAX_AST_DEPTH",
+            actual: depth as u64,
+            max: MAX_AST_DEPTH as u64,
+        });
+    }
     if !active.insert(node_id.clone()) {
         return Err(DesignError::Validation(format!(
             "cycle detected in subtree at node `{node_id}`"
@@ -422,7 +496,7 @@ fn collect_subtree(
         .ok_or_else(|| DesignError::NotFound(format!("node `{node_id}` not found")))?;
     out.push(node_id.clone());
     for child_id in &node.children {
-        collect_subtree(doc, child_id, active, out)?;
+        collect_subtree(doc, child_id, depth + 1, active, out)?;
     }
     active.remove(node_id);
     Ok(())
@@ -452,6 +526,19 @@ where
                 }
             }
         }
+        for (node_id, node) in &doc.nodes {
+            let is_root = node
+                .parent
+                .as_ref()
+                .is_none_or(|p| !doc.nodes.contains_key(p));
+            if is_root && !visited.contains(node_id) {
+                for id in subtree_ids(doc, node_id)? {
+                    if visited.insert(id.clone()) {
+                        ordered.push(id);
+                    }
+                }
+            }
+        }
         for node_id in doc.nodes.keys() {
             if visited.insert(node_id.clone()) {
                 ordered.push(node_id.clone());
@@ -471,6 +558,19 @@ where
     Ok(matched)
 }
 
+const EMPTY_SLOT_OVERRIDE_PREFIX: &str = "__akort_empty_slot__:";
+
+fn empty_slot_override_name<'a>(target_path: &'a str, value: &OverrideValue) -> Option<&'a str> {
+    let slot_name = target_path.strip_prefix(EMPTY_SLOT_OVERRIDE_PREFIX)?;
+    if slot_name.is_empty() {
+        return None;
+    }
+    match value {
+        OverrideValue::Property(serde_json::Value::Array(arr)) if arr.is_empty() => Some(slot_name),
+        _ => None,
+    }
+}
+
 #[derive(Clone)]
 struct ScopedOverride {
     target_path: String,
@@ -480,14 +580,32 @@ struct ScopedOverride {
 struct ExpandScope<'a> {
     parent_occ: Option<&'a OccurrenceId>,
     rel_prefix: &'a str,
+    source_rel_prefix: &'a str,
     overrides: &'a [ScopedOverride],
     instance_depth: usize,
+    tree_depth: usize,
     origin_component: Option<&'a NodeId>,
+    slot_fills: Option<&'a BTreeMap<String, Vec<NodeId>>>,
+    outer_overrides: &'a [ScopedOverride],
+    outer_origin_component: Option<&'a NodeId>,
+    outer_rel_prefix: &'a str,
+    outer_source_rel_prefix: &'a str,
+}
+
+struct InstanceExpandInput<'a> {
+    inst_node: &'a NodeRecord,
+    effective_inst: NodeRecord,
+    fills_overridden: bool,
+    occ_id: OccurrenceId,
+    rel_path: &'a str,
+    source_rel_path: &'a str,
+    comp_ref: &'a NodeId,
 }
 
 struct ExpandCtx<'a> {
     doc: &'a AkDesignDocument,
     out: BTreeMap<OccurrenceId, ExpandedInstance>,
+    total_visits: usize,
     component_stack: Vec<NodeId>,
     node_stack: BTreeSet<NodeId>,
 }
@@ -497,27 +615,63 @@ impl<'a> ExpandCtx<'a> {
         Self {
             doc,
             out: BTreeMap::new(),
+            total_visits: 0,
             component_stack: Vec::new(),
             node_stack: BTreeSet::new(),
         }
     }
 
-    fn reserve_occurrence(&self) -> DesignResult<()> {
-        if self.out.len() >= MAX_EXPANDED_INSTANCES {
+    fn reserve_occurrence(&mut self) -> DesignResult<()> {
+        self.total_visits = self.total_visits.saturating_add(1);
+        if self.total_visits > MAX_EXPANDED_INSTANCES {
             return Err(DesignError::LimitExceeded {
                 limit: "MAX_EXPANDED_INSTANCES",
-                actual: (self.out.len() + 1) as u64,
+                actual: self.total_visits as u64,
                 max: MAX_EXPANDED_INSTANCES as u64,
             });
         }
         Ok(())
     }
 
+    fn allocate_unique_occ(
+        &self,
+        parent_occ: Option<&OccurrenceId>,
+        segment: &str,
+    ) -> OccurrenceId {
+        let base = match parent_occ {
+            Some(parent) => parent.child(segment),
+            None => OccurrenceId::new(segment),
+        };
+        if !self.out.contains_key(&base) {
+            return base;
+        }
+        let mut suffix = 2u64;
+        loop {
+            let candidate_seg = format!("{segment}#{suffix}");
+            let candidate = match parent_occ {
+                Some(parent) => parent.child(&candidate_seg),
+                None => OccurrenceId::new(candidate_seg),
+            };
+            if !self.out.contains_key(&candidate) {
+                return candidate;
+            }
+            suffix = suffix.saturating_add(1);
+        }
+    }
+
     fn expand_node(
         &mut self,
         node_id: &NodeId,
         scope: &ExpandScope<'_>,
+        consumed_slots: &mut BTreeSet<String>,
     ) -> DesignResult<OccurrenceId> {
+        if scope.tree_depth > MAX_AST_DEPTH {
+            return Err(DesignError::LimitExceeded {
+                limit: "MAX_AST_DEPTH",
+                actual: scope.tree_depth as u64,
+                max: MAX_AST_DEPTH as u64,
+            });
+        }
         self.reserve_occurrence()?;
         let node = self
             .doc
@@ -525,28 +679,44 @@ impl<'a> ExpandCtx<'a> {
             .get(node_id)
             .ok_or_else(|| DesignError::NotFound(format!("node `{node_id}` not found")))?;
 
-        let segment = node
-            .source_id
-            .as_ref()
-            .map(SourceId::as_str)
-            .unwrap_or_else(|| node.id.as_str());
-        let occ_id = match scope.parent_occ {
-            Some(parent) => parent.child(segment),
-            None => OccurrenceId::new(segment),
-        };
+        let segment = node.id.as_str();
+        let source_segment = node.source_id.as_ref().map_or(segment, SourceId::as_str);
+        let occ_id = self.allocate_unique_occ(scope.parent_occ, segment);
         let rel_path = if scope.rel_prefix.is_empty() {
             segment.to_owned()
         } else {
             format!("{}/{segment}", scope.rel_prefix)
         };
+        let source_rel_path = if scope.source_rel_prefix.is_empty() {
+            source_segment.to_owned()
+        } else {
+            format!("{}/{source_segment}", scope.source_rel_prefix)
+        };
 
         let mut effective = node.clone();
-        apply_matching_overrides(&mut effective, &rel_path, segment, scope.overrides);
+        let fills_overridden = apply_matching_overrides(
+            &mut effective,
+            &rel_path,
+            &source_rel_path,
+            segment,
+            scope.overrides,
+        );
 
         if node.kind == NodeKind::Instance
             && let Some(comp_ref) = &node.component_id
         {
-            return self.expand_instance_node(node, effective, occ_id, &rel_path, comp_ref, scope);
+            return self.expand_instance_node(
+                InstanceExpandInput {
+                    inst_node: node,
+                    effective_inst: effective,
+                    fills_overridden,
+                    occ_id,
+                    rel_path: &rel_path,
+                    source_rel_path: &source_rel_path,
+                    comp_ref,
+                },
+                scope,
+            );
         }
 
         if !self.node_stack.insert(node_id.clone()) {
@@ -570,17 +740,20 @@ impl<'a> ExpandCtx<'a> {
         let child_scope = ExpandScope {
             parent_occ: Some(&occ_id),
             rel_prefix: &rel_path,
+            source_rel_prefix: &source_rel_path,
             overrides: scope.overrides,
             instance_depth: scope.instance_depth,
+            tree_depth: scope.tree_depth + 1,
             origin_component: scope.origin_component,
+            slot_fills: scope.slot_fills,
+            outer_overrides: scope.outer_overrides,
+            outer_origin_component: scope.outer_origin_component,
+            outer_rel_prefix: scope.outer_rel_prefix,
+            outer_source_rel_prefix: scope.outer_source_rel_prefix,
         };
-        let mut child_occs = Vec::with_capacity(node.children.len());
-        for child_id in &node.children {
-            let child_occ = self.expand_node(child_id, &child_scope)?;
-            child_occs.push(child_occ);
-        }
-
+        let child_res = self.expand_children(&occ_id, &node.children, &child_scope, consumed_slots);
         self.node_stack.remove(node_id);
+        let child_occs = child_res?;
 
         if let Some(entry) = self.out.get_mut(&occ_id) {
             entry.children = child_occs;
@@ -588,15 +761,79 @@ impl<'a> ExpandCtx<'a> {
         Ok(occ_id)
     }
 
+    fn expand_children(
+        &mut self,
+        parent_occ: &OccurrenceId,
+        children: &[NodeId],
+        child_scope: &ExpandScope<'_>,
+        consumed_slots: &mut BTreeSet<String>,
+    ) -> DesignResult<Vec<OccurrenceId>> {
+        let mut child_occs = Vec::with_capacity(children.len());
+        let mut replaced_slots_here: BTreeSet<String> = BTreeSet::new();
+
+        for child_id in children {
+            let slot_name = self
+                .doc
+                .nodes
+                .get(child_id)
+                .and_then(|n| n.slot_name.as_deref());
+
+            if let Some(slot_name) = slot_name
+                && let Some(slot_fills) = child_scope.slot_fills
+                && let Some(filled_ids) = slot_fills.get(slot_name)
+            {
+                if replaced_slots_here.insert(slot_name.to_owned()) {
+                    consumed_slots.insert(slot_name.to_owned());
+                    if !filled_ids.is_empty() {
+                        let fill_scope = ExpandScope {
+                            parent_occ: Some(parent_occ),
+                            rel_prefix: child_scope.outer_rel_prefix,
+                            source_rel_prefix: child_scope.outer_source_rel_prefix,
+                            overrides: child_scope.outer_overrides,
+                            instance_depth: child_scope.instance_depth,
+                            tree_depth: child_scope.tree_depth,
+                            origin_component: child_scope.outer_origin_component,
+                            slot_fills: None,
+                            outer_overrides: child_scope.outer_overrides,
+                            outer_origin_component: child_scope.outer_origin_component,
+                            outer_rel_prefix: child_scope.outer_rel_prefix,
+                            outer_source_rel_prefix: child_scope.outer_source_rel_prefix,
+                        };
+                        let mut empty_consumed = BTreeSet::new();
+                        // Restore call-site component stack while expanding call-site slot fill nodes.
+                        let popped_comp = self.component_stack.pop();
+                        let mut expand_res: DesignResult<()> = Ok(());
+                        for fill_child_id in filled_ids {
+                            match self.expand_node(fill_child_id, &fill_scope, &mut empty_consumed)
+                            {
+                                Ok(fill_occ) => child_occs.push(fill_occ),
+                                Err(err) => {
+                                    expand_res = Err(err);
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(comp) = popped_comp {
+                            self.component_stack.push(comp);
+                        }
+                        expand_res?;
+                    }
+                }
+            } else {
+                let child_occ = self.expand_node(child_id, child_scope, consumed_slots)?;
+                child_occs.push(child_occ);
+            }
+        }
+
+        Ok(child_occs)
+    }
+
     fn expand_instance_node(
         &mut self,
-        inst_node: &NodeRecord,
-        effective_inst: NodeRecord,
-        occ_id: OccurrenceId,
-        inst_rel_path: &str,
-        comp_ref: &NodeId,
+        input: InstanceExpandInput<'_>,
         scope: &ExpandScope<'_>,
     ) -> DesignResult<OccurrenceId> {
+        let inst_id = input.inst_node.id.clone();
         let next_depth = scope.instance_depth + 1;
         if next_depth > MAX_INSTANCE_DEPTH {
             return Err(DesignError::LimitExceeded {
@@ -606,17 +843,18 @@ impl<'a> ExpandCtx<'a> {
             });
         }
 
-        let target_node = self.doc.nodes.get(comp_ref).ok_or_else(|| {
+        let target_node = self.doc.nodes.get(input.comp_ref).ok_or_else(|| {
             DesignError::NotFound(format!(
-                "instance `{}` references missing component `{comp_ref}`",
-                inst_node.id
+                "instance `{inst_id}` references missing component `{}`",
+                input.comp_ref
             ))
         })?;
 
         let combined_overrides = build_nested_overrides(
-            &inst_node.instance_overrides,
+            &input.inst_node.instance_overrides,
             scope.overrides,
-            inst_rel_path,
+            input.rel_path,
+            input.source_rel_path,
         );
 
         let resolved_comp = match target_node.kind {
@@ -626,8 +864,8 @@ impl<'a> ExpandCtx<'a> {
             }
             other => {
                 return Err(DesignError::Validation(format!(
-                    "instance `{}` target `{comp_ref}` has kind `{other:?}`, expected Component or ComponentSet",
-                    inst_node.id
+                    "instance `{inst_id}` target `{}` has kind `{other:?}`, expected Component or ComponentSet",
+                    input.comp_ref
                 )));
             }
         };
@@ -639,13 +877,38 @@ impl<'a> ExpandCtx<'a> {
             )));
         }
 
-        self.component_stack.push(resolved_comp.id.clone());
+        if !self.node_stack.insert(inst_id.clone()) {
+            return Err(DesignError::Validation(format!(
+                "cycle detected while expanding scene at node `{inst_id}`"
+            )));
+        }
 
+        let mut effective_inst = input.effective_inst;
+        inherit_component_properties(&mut effective_inst, resolved_comp, input.fills_overridden);
+
+        let mut inst_slot_fills: BTreeMap<String, Vec<NodeId>> = BTreeMap::new();
+        for ov in &combined_overrides {
+            if let Some(slot_name) = empty_slot_override_name(&ov.target_path, &ov.value) {
+                inst_slot_fills.entry(slot_name.to_owned()).or_default();
+            }
+        }
+        for child_id in &input.inst_node.children {
+            if let Some(child_node) = self.doc.nodes.get(child_id)
+                && let Some(slot_name) = &child_node.slot_name
+            {
+                inst_slot_fills
+                    .entry(slot_name.clone())
+                    .or_default()
+                    .push(child_id.clone());
+            }
+        }
+
+        let occ_id = input.occ_id;
         self.out.insert(
             occ_id.clone(),
             ExpandedInstance {
                 occurrence_id: occ_id.clone(),
-                source_node_id: inst_node.id.clone(),
+                source_node_id: inst_id.clone(),
                 component_id: Some(resolved_comp.id.clone()),
                 parent: scope.parent_occ.cloned(),
                 children: Vec::new(),
@@ -653,20 +916,77 @@ impl<'a> ExpandCtx<'a> {
             },
         );
 
+        self.component_stack.push(resolved_comp.id.clone());
+
+        let mut consumed_slots: BTreeSet<String> = BTreeSet::new();
         let child_scope = ExpandScope {
             parent_occ: Some(&occ_id),
             rel_prefix: "",
+            source_rel_prefix: "",
             overrides: &combined_overrides,
             instance_depth: next_depth,
+            tree_depth: scope.tree_depth + 1,
             origin_component: Some(&resolved_comp.id),
+            slot_fills: if inst_slot_fills.is_empty() {
+                None
+            } else {
+                Some(&inst_slot_fills)
+            },
+            outer_overrides: scope.overrides,
+            outer_origin_component: scope.origin_component,
+            outer_rel_prefix: input.rel_path,
+            outer_source_rel_prefix: input.source_rel_path,
         };
-        let mut child_occs = Vec::with_capacity(resolved_comp.children.len());
-        for child_id in &resolved_comp.children {
-            let child_occ = self.expand_node(child_id, &child_scope)?;
-            child_occs.push(child_occ);
-        }
+        let comp_children_res = self.expand_children(
+            &occ_id,
+            &resolved_comp.children,
+            &child_scope,
+            &mut consumed_slots,
+        );
 
         self.component_stack.pop();
+
+        let mut child_occs = match comp_children_res {
+            Ok(occs) => occs,
+            Err(err) => {
+                self.node_stack.remove(&inst_id);
+                return Err(err);
+            }
+        };
+
+        if !inst_slot_fills.is_empty() {
+            let mut empty_consumed = BTreeSet::new();
+            let fill_scope = ExpandScope {
+                parent_occ: Some(&occ_id),
+                rel_prefix: input.rel_path,
+                source_rel_prefix: input.source_rel_path,
+                overrides: scope.overrides,
+                instance_depth: next_depth,
+                tree_depth: scope.tree_depth + 1,
+                origin_component: scope.origin_component,
+                slot_fills: None,
+                outer_overrides: scope.overrides,
+                outer_origin_component: scope.origin_component,
+                outer_rel_prefix: input.rel_path,
+                outer_source_rel_prefix: input.source_rel_path,
+            };
+            for (slot_name, filled_ids) in &inst_slot_fills {
+                if consumed_slots.contains(slot_name) {
+                    continue;
+                }
+                for fill_child_id in filled_ids {
+                    match self.expand_node(fill_child_id, &fill_scope, &mut empty_consumed) {
+                        Ok(fill_occ) => child_occs.push(fill_occ),
+                        Err(err) => {
+                            self.node_stack.remove(&inst_id);
+                            return Err(err);
+                        }
+                    }
+                }
+            }
+        }
+
+        self.node_stack.remove(&inst_id);
 
         if let Some(entry) = self.out.get_mut(&occ_id) {
             entry.children = child_occs;
@@ -675,10 +995,60 @@ impl<'a> ExpandCtx<'a> {
     }
 }
 
+fn inherit_component_properties(
+    effective_inst: &mut NodeRecord,
+    resolved_comp: &NodeRecord,
+    fills_overridden: bool,
+) {
+    if effective_inst.auto_layout.is_none() {
+        effective_inst.auto_layout = resolved_comp.auto_layout.clone();
+    }
+    if effective_inst.fills.is_empty() && !fills_overridden {
+        effective_inst.fills = resolved_comp.fills.clone();
+    }
+    if effective_inst.strokes.is_empty() {
+        effective_inst.strokes = resolved_comp.strokes.clone();
+    }
+    if effective_inst.stroke_weights.is_none() {
+        effective_inst.stroke_weights = resolved_comp.stroke_weights;
+    }
+    if effective_inst.effects.is_empty() {
+        effective_inst.effects = resolved_comp.effects.clone();
+    }
+    if !effective_inst.clips_content {
+        effective_inst.clips_content = resolved_comp.clips_content;
+    }
+    if effective_inst.corner_radii == CornerRadii::default() {
+        effective_inst.corner_radii = resolved_comp.corner_radii;
+    }
+    if effective_inst.corner_smoothing == 0.0 {
+        effective_inst.corner_smoothing = resolved_comp.corner_smoothing;
+    }
+    if !effective_inst.width.is_finite() || effective_inst.width <= 0.0 {
+        effective_inst.width = resolved_comp.width;
+    }
+    if !effective_inst.height.is_finite() || effective_inst.height <= 0.0 {
+        effective_inst.height = resolved_comp.height;
+    }
+    if effective_inst.min_width.is_none() {
+        effective_inst.min_width = resolved_comp.min_width;
+    }
+    if effective_inst.max_width.is_none() {
+        effective_inst.max_width = resolved_comp.max_width;
+    }
+    if effective_inst.min_height.is_none() {
+        effective_inst.min_height = resolved_comp.min_height;
+    }
+    if effective_inst.max_height.is_none() {
+        effective_inst.max_height = resolved_comp.max_height;
+    }
+}
+
 fn build_nested_overrides(
     local_overrides: &[InstanceOverride],
     outer_overrides: &[ScopedOverride],
     inst_rel_path: &str,
+    inst_source_rel_path: &str,
 ) -> Vec<ScopedOverride> {
     // Inner/local overrides apply first; outer overrides apply second so outer wins.
     let mut combined = Vec::with_capacity(local_overrides.len() + outer_overrides.len());
@@ -688,15 +1058,24 @@ fn build_nested_overrides(
             value: ov.value.clone(),
         });
     }
-    let prefix = format!("{inst_rel_path}/");
+    let id_prefix = format!("{inst_rel_path}/");
+    let src_prefix =
+        (inst_source_rel_path != inst_rel_path).then(|| format!("{inst_source_rel_path}/"));
     for outer in outer_overrides {
-        if let Some(rest) = outer.target_path.strip_prefix(&prefix) {
+        if let Some(rest) = outer.target_path.strip_prefix(&id_prefix) {
+            combined.push(ScopedOverride {
+                target_path: rest.to_owned(),
+                value: outer.value.clone(),
+            });
+        } else if let Some(prefix) = &src_prefix
+            && let Some(rest) = outer.target_path.strip_prefix(prefix.as_str())
+        {
             combined.push(ScopedOverride {
                 target_path: rest.to_owned(),
                 value: outer.value.clone(),
             });
         } else if !outer.target_path.contains('/')
-            && outer.target_path == inst_rel_path
+            && (outer.target_path == inst_rel_path || outer.target_path == inst_source_rel_path)
             && matches!(outer.value, OverrideValue::Property(_))
         {
             combined.push(ScopedOverride {
@@ -711,13 +1090,16 @@ fn build_nested_overrides(
 fn apply_matching_overrides(
     node: &mut NodeRecord,
     rel_path: &str,
+    source_rel_path: &str,
     segment: &str,
     overrides: &[ScopedOverride],
-) {
+) -> bool {
     let id_str = node.id.as_str().to_owned();
     let source_str = node.source_id.as_ref().map(|s| s.as_str().to_owned());
+    let mut fills_overridden = false;
     for ov in overrides {
         let matched = ov.target_path == rel_path
+            || ov.target_path == source_rel_path
             || (!ov.target_path.contains('/')
                 && (ov.target_path == segment
                     || ov.target_path == id_str
@@ -747,10 +1129,12 @@ fn apply_matching_overrides(
             }
             OverrideValue::Fills(paints) => {
                 node.fills = paints.clone();
+                fills_overridden = true;
             }
             OverrideValue::Property(_) => {}
         }
     }
+    fills_overridden
 }
 
 fn parse_variant_pairs(name: &str) -> BTreeMap<String, String> {
@@ -774,6 +1158,9 @@ fn select_component_variant<'a>(
 ) -> DesignResult<&'a NodeRecord> {
     let mut requested: BTreeMap<String, String> = BTreeMap::new();
     for ov in overrides {
+        if empty_slot_override_name(&ov.target_path, &ov.value).is_some() {
+            continue;
+        }
         if let OverrideValue::Property(val) = &ov.value {
             match val {
                 serde_json::Value::Object(obj) => {
@@ -858,12 +1245,20 @@ pub fn expand_scene(
     let root_scope = ExpandScope {
         parent_occ: None,
         rel_prefix: "",
+        source_rel_prefix: "",
         overrides: &[],
         instance_depth: 0,
+        tree_depth: 0,
         origin_component: None,
+        slot_fills: None,
+        outer_overrides: &[],
+        outer_origin_component: None,
+        outer_rel_prefix: "",
+        outer_source_rel_prefix: "",
     };
+    let mut consumed_slots = BTreeSet::new();
     for root_id in &page.root_children {
-        ctx.expand_node(root_id, &root_scope)?;
+        ctx.expand_node(root_id, &root_scope, &mut consumed_slots)?;
     }
     Ok(ctx.out)
 }
@@ -876,10 +1271,18 @@ pub fn expand_subtree(
     let root_scope = ExpandScope {
         parent_occ: None,
         rel_prefix: "",
+        source_rel_prefix: "",
         overrides: &[],
         instance_depth: 0,
+        tree_depth: 0,
         origin_component: None,
+        slot_fills: None,
+        outer_overrides: &[],
+        outer_origin_component: None,
+        outer_rel_prefix: "",
+        outer_source_rel_prefix: "",
     };
-    ctx.expand_node(root_id, &root_scope)?;
+    let mut consumed_slots = BTreeSet::new();
+    ctx.expand_node(root_id, &root_scope, &mut consumed_slots)?;
     Ok(ctx.out)
 }

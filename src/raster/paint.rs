@@ -62,21 +62,29 @@ pub fn color_to_premul_u8(color: ColorRgba, opacity: f32) -> PremultipliedColorU
     ColorU8::from_rgba(r, g, b, a).premultiply()
 }
 
-pub fn sample_gradient_stops(stops: &[GradientStop], t: f32, opacity: f32) -> ColorRgba {
-    if stops.is_empty() {
-        return ColorRgba::new(0.0, 0.0, 0.0, 0.0);
-    }
-    if stops.len() == 1 {
-        let mut c = stops[0].color;
-        c.a = (c.a * opacity).clamp(0.0, 1.0);
-        return c;
-    }
-    let t = t.clamp(0.0, 1.0);
+pub fn sort_gradient_stops(stops: &[GradientStop]) -> Vec<(f32, ColorRgba)> {
     let mut sorted: Vec<(f32, ColorRgba)> = stops
         .iter()
         .map(|s| (s.position.clamp(0.0, 1.0), s.color))
         .collect();
     sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+    sorted
+}
+
+pub fn sample_sorted_gradient_stops(
+    sorted: &[(f32, ColorRgba)],
+    t: f32,
+    opacity: f32,
+) -> ColorRgba {
+    if sorted.is_empty() {
+        return ColorRgba::new(0.0, 0.0, 0.0, 0.0);
+    }
+    if sorted.len() == 1 {
+        let mut c = sorted[0].1;
+        c.a = (c.a * opacity).clamp(0.0, 1.0);
+        return c;
+    }
+    let t = t.clamp(0.0, 1.0);
 
     if t <= sorted[0].0 {
         let mut c = sorted[0].1;
@@ -109,6 +117,11 @@ pub fn sample_gradient_stops(stops: &[GradientStop], t: f32, opacity: f32) -> Co
     let mut c = sorted[sorted.len() - 1].1;
     c.a = (c.a * opacity).clamp(0.0, 1.0);
     c
+}
+
+pub fn sample_gradient_stops(stops: &[GradientStop], t: f32, opacity: f32) -> ColorRgba {
+    let sorted = sort_gradient_stops(stops);
+    sample_sorted_gradient_stops(&sorted, t, opacity)
 }
 
 fn to_skia_stops(stops: &[GradientStop], opacity: f32) -> Vec<SkiaGradientStop> {
@@ -263,7 +276,7 @@ pub fn gaussian_blur_pixmap(
         .checked_mul(h)
         .and_then(|p| p.checked_mul(4))
         .unwrap_or(usize::MAX);
-    let _res = budget.try_reserve("gaussian_blur_scratch", byte_len)?;
+    let _res = budget.try_reserve(byte_len)?;
     let mut tmp = vec![0_u8; byte_len];
     let src = pixmap.data();
 
@@ -333,7 +346,7 @@ pub fn gaussian_blur_alpha(
     if alpha.len() < len {
         return Ok(());
     }
-    let _res = budget.try_reserve("gaussian_blur_alpha_scratch", len)?;
+    let _res = budget.try_reserve(len)?;
     let mut tmp = vec![0_u8; len];
 
     for y in 0..h {
@@ -379,7 +392,7 @@ pub fn dilate_or_erode_alpha(
     if alpha.len() < len {
         return Ok(());
     }
-    let _res = budget.try_reserve("shadow_spread_scratch", len)?;
+    let _res = budget.try_reserve(len)?;
     let mut tmp = vec![0_u8; len];
 
     for y in 0..h {
@@ -424,8 +437,7 @@ pub fn apply_image_filters(
     filters: ImageFilters,
     budget: &RequestMemoryBudget,
 ) -> DesignResult<(Pixmap, MemoryReservation)> {
-    let (mut out, res) =
-        alloc_budgeted_pixmap(budget, "filtered_image_buffer", src.width(), src.height())?;
+    let (mut out, res) = alloc_budgeted_pixmap(budget, src.width(), src.height())?;
     let exposure_mul = 2.0_f32.powf(filters.exposure.clamp(-4.0, 4.0));
     let contrast_mul = (1.0 + filters.contrast.clamp(-1.0, 1.0)).max(0.0);
     let sat_mul = (1.0 + filters.saturation.clamp(-1.0, 1.0)).max(0.0);
@@ -650,8 +662,7 @@ fn fill_path_with_shader(
     ) else {
         return Ok(());
     };
-    let (mut scratch, _res) =
-        alloc_budgeted_pixmap(target.budget, "custom_blend_fill_scratch", rw, rh)?;
+    let (mut scratch, _res) = alloc_budgeted_pixmap(target.budget, rw, rh)?;
     let local_ts = target.transform.post_translate(-(rx as f32), -(ry as f32));
     let paint = SkiaPaint {
         shader,
@@ -691,13 +702,12 @@ fn paint_procedural_gradient(
     let Some(inv_canvas) = target.transform.invert() else {
         return Ok(());
     };
-    let (mut scratch, _pix_res) =
-        alloc_budgeted_pixmap(target.budget, "procedural_gradient_surface", rw, rh)?;
-    let (mut shape_mask, _mask_res) =
-        alloc_budgeted_mask(target.budget, "procedural_gradient_mask", rw, rh)?;
+    let (mut scratch, _pix_res) = alloc_budgeted_pixmap(target.budget, rw, rh)?;
+    let (mut shape_mask, _mask_res) = alloc_budgeted_mask(target.budget, rw, rh)?;
     let local_ts = target.transform.post_translate(-(rx as f32), -(ry as f32));
     shape_mask.fill_path(target.path, target.fill_rule, true, local_ts);
 
+    let sorted_stops = sort_gradient_stops(stops);
     let inv_w = 1.0 / target.node_w.max(1e-4);
     let inv_h = 1.0 / target.node_h.max(1e-4);
     let mask_data = shape_mask.data();
@@ -725,7 +735,7 @@ fn paint_procedural_gradient(
                 ((gx - 0.5).abs() + (gy - 0.5).abs()) * 2.0
             };
             let cov_f = f32::from(cov) / 255.0;
-            let color = sample_gradient_stops(stops, param, opacity * cov_f);
+            let color = sample_sorted_gradient_stops(&sorted_stops, param, opacity * cov_f);
             scratch_pixels[row + lx] = color_to_premul_u8(color, 1.0);
         }
     }
@@ -830,6 +840,46 @@ pub(crate) fn paint_fill(
                 target.node_h,
                 opacity,
             );
+            if *scale_mode == ImageScaleMode::Fit {
+                let iw = active_img.width().max(1) as f32;
+                let ih = active_img.height().max(1) as f32;
+                let nw = target.node_w.max(1e-4);
+                let nh = target.node_h.max(1e-4);
+                let s = (nw / iw).min(nh / ih);
+                let fit_w = iw * s;
+                let fit_h = ih * s;
+                let tx = (nw - fit_w) * 0.5;
+                let ty = (nh - fit_h) * 0.5;
+                let Some(fit_rect) = Rect::from_xywh(tx, ty, fit_w, fit_h) else {
+                    return Ok(());
+                };
+                let fit_path = PathBuilder::from_rect(fit_rect);
+                let (mut fit_mask, _fit_res) = alloc_budgeted_mask(
+                    target.budget,
+                    target.pixmap.width(),
+                    target.pixmap.height(),
+                )?;
+                fit_mask.fill_path(&fit_path, FillRule::Winding, true, target.transform);
+                if let Some(existing) = target.clip_mask
+                    && fit_mask.width() == existing.width()
+                    && fit_mask.height() == existing.height()
+                {
+                    for (a, &b) in fit_mask.data_mut().iter_mut().zip(existing.data().iter()) {
+                        *a = ((u16::from(*a) * u16::from(b) + 127) / 255) as u8;
+                    }
+                }
+                let mut sub_target = FillTarget {
+                    pixmap: target.pixmap,
+                    path: target.path,
+                    fill_rule: target.fill_rule,
+                    transform: target.transform,
+                    node_w: target.node_w,
+                    node_h: target.node_h,
+                    clip_mask: Some(&fit_mask),
+                    budget: target.budget,
+                };
+                return fill_path_with_shader(&mut sub_target, shader, paint.blend_mode);
+            }
             fill_path_with_shader(target, shader, paint.blend_mode)
         }
         PaintKind::Pattern { .. } => {
@@ -1020,7 +1070,6 @@ pub(crate) fn paint_strokes(
                 if stroke.align == StrokeAlign::Inside {
                     let (mut inside_mask, _res) = alloc_budgeted_mask(
                         target.budget,
-                        "stroke_inside_mask",
                         target.pixmap.width(),
                         target.pixmap.height(),
                     )?;
@@ -1117,7 +1166,6 @@ pub(crate) fn paint_strokes(
             StrokeAlign::Inside | StrokeAlign::Outside => {
                 let (mut align_mask, _res) = alloc_budgeted_mask(
                     target.budget,
-                    "stroke_align_mask",
                     target.pixmap.width(),
                     target.pixmap.height(),
                 )?;

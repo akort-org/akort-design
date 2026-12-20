@@ -5,103 +5,212 @@ pub mod sync_back;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::error::{DesignError, DesignResult};
 use crate::fs::FileDigest;
 use crate::ir::{
-    AkDesignDocument, FilePrecondition, NodeRecord, OverrideValue, Paint, PaintKind,
-    PreservedFigData, SourceId, is_valid_source_id,
+    AkDesignDocument, DocumentColorProfile, FilePrecondition, NodeId, NodeRecord, OverrideValue,
+    Paint, PaintKind, PreservedFigData, SourceId, VariableCollection, VariableDef, VariableMode,
+    VariableValue, is_valid_source_id,
 };
 use crate::limits::MAX_SOURCE_BYTES;
 
 pub use extract::extract_component;
 pub use split_import::{plan_single_file_import, split_import, split_import_with_digests};
-pub use sync_back::{sync_back, validate_merged_modules};
+pub use sync_back::sync_back_with_assets as plan_sync_back_with_assets;
+pub use sync_back::{sync_back, sync_back_with_assets, validate_merged_modules};
 
-#[derive(Debug, Clone, PartialEq, Serialize, Default)]
-pub struct FigEnvelopeSidecar {
-    #[serde(flatten)]
-    pub preserved: PreservedFigData,
-    #[serde(default)]
-    pub modeled_node_digests: BTreeMap<String, String>,
-    #[serde(default)]
-    pub modeled_resource_digests: BTreeMap<String, String>,
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BaselineDigests {
+    pub nodes: BTreeMap<NodeId, String>,
+    pub collections: BTreeMap<String, String>,
+    pub variables: BTreeMap<String, String>,
+    pub styles: BTreeMap<String, String>,
 }
 
-// Manual Deserialize avoids serde flatten's Content buffer failing on PreservedFigData::blobs u32 map keys.
-impl<'de> Deserialize<'de> for FigEnvelopeSidecar {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
+pub fn compute_baseline_digests(doc: &AkDesignDocument) -> BaselineDigests {
+    let mut nodes = BTreeMap::new();
+    for (node_id, node) in &doc.nodes {
+        let mut canonical = node.clone();
+        canonical.normalize();
+        canonical.order_key = String::new();
+        canonical.wire_guid = None;
+        canonical.source_id = None;
+        if canonical
+            .parent
+            .as_ref()
+            .is_some_and(|pid| !doc.nodes.contains_key(pid))
+        {
+            canonical.parent = None;
+        }
+        nodes.insert(node_id.clone(), sha256_canonical_json(&canonical));
+    }
+
+    let mut collections = BTreeMap::new();
+    let mut variables = BTreeMap::new();
+    for (col_name, col) in &doc.collections {
+        let mut canonical_col = col.clone();
+        for mode in &mut canonical_col.modes {
+            mode.id = mode.name.clone();
+        }
+        if canonical_col.default_mode.is_empty() {
+            canonical_col.default_mode = canonical_col
+                .modes
+                .first()
+                .map(|m| m.name.clone())
+                .unwrap_or_else(|| "default".to_owned());
+        }
+        if canonical_col.modes.is_empty() {
+            canonical_col.modes.push(VariableMode {
+                id: canonical_col.default_mode.clone(),
+                name: canonical_col.default_mode.clone(),
+            });
+        }
+        let col_label = canonical_col.name.clone();
+        for var_def in canonical_col.variables.values_mut() {
+            canonicalize_variable_def(var_def, &doc.collections, &col_label);
+        }
+        canonical_col.normalize();
+        collections.insert(col_name.clone(), sha256_canonical_json(&canonical_col));
+        for (var_key, var_def) in &canonical_col.variables {
+            variables.insert(
+                format!("{col_name}.{var_key}"),
+                sha256_canonical_json(var_def),
+            );
+        }
+    }
+
+    let mut styles = BTreeMap::new();
+    for (style_name, style) in &doc.styles {
+        let mut canonical_style = style.clone();
+        canonical_style.normalize();
+        styles.insert(style_name.clone(), sha256_canonical_json(&canonical_style));
+    }
+
+    BaselineDigests {
+        nodes,
+        collections,
+        variables,
+        styles,
+    }
+}
+
+fn canonicalize_variable_def(
+    var_def: &mut VariableDef,
+    doc_collections: &BTreeMap<String, VariableCollection>,
+    col_name: &str,
+) {
+    for val in var_def.values_by_mode.values_mut() {
+        if let VariableValue::Alias { collection, name } = val {
+            canonicalize_variable_alias(doc_collections, col_name, collection, name);
+        }
+    }
+    var_def.normalize();
+}
+
+fn canonicalize_variable_alias(
+    doc_collections: &BTreeMap<String, VariableCollection>,
+    current_col_name: &str,
+    collection: &mut String,
+    name: &mut String,
+) {
+    if let Some(stripped) = collection.strip_prefix('$') {
+        *collection = stripped.to_owned();
+    }
+    if let Some(stripped) = name.strip_prefix('$') {
+        *name = stripped.to_owned();
+    }
+    if collection.is_empty() {
+        if let Some((c, v)) = split_doc_collection_var(doc_collections, name) {
+            *collection = c;
+            *name = v;
+        } else if !name.contains('.') {
+            *collection = current_col_name.to_owned();
+        }
+    } else if let Some(local_col) = doc_collections
+        .get(collection.as_str())
+        .or_else(|| doc_collections.values().find(|c| c.name == *collection))
     {
-        let mut map = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
-        let modeled_node_digests = match map.remove("modeled_node_digests") {
-            Some(val) => serde_json::from_value(val).map_err(serde::de::Error::custom)?,
-            None => BTreeMap::new(),
-        };
-        let modeled_resource_digests = match map.remove("modeled_resource_digests") {
-            Some(val) => serde_json::from_value(val).map_err(serde::de::Error::custom)?,
-            None => BTreeMap::new(),
-        };
-        let preserved = serde_json::from_value(serde_json::Value::Object(map))
-            .map_err(serde::de::Error::custom)?;
-        Ok(Self {
-            preserved,
-            modeled_node_digests,
-            modeled_resource_digests,
-        })
+        let has_var = local_col.variables.contains_key(name.as_str())
+            || local_col.variables.values().any(|v| v.name == *name);
+        if !has_var && let Some((c, v)) = split_doc_collection_var(doc_collections, name) {
+            *collection = c;
+            *name = v;
+        }
     }
 }
 
-pub fn compute_modeled_digests(
-    doc: &AkDesignDocument,
-) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
-    let mut node_digests = BTreeMap::new();
-    for node in doc.nodes.values() {
-        let mut normalized = node.clone();
-        normalized.normalize();
-        let key = node
-            .wire_guid
-            .or_else(|| {
-                doc.preserved
+fn split_doc_collection_var(
+    doc_collections: &BTreeMap<String, VariableCollection>,
+    raw: &str,
+) -> Option<(String, String)> {
+    let mut best_exact: Option<(usize, String, String)> = None;
+    let mut best_prefix: Option<(usize, String, String)> = None;
+
+    for (col_key, col) in doc_collections {
+        for prefix in [col_key.as_str(), col.name.as_str()] {
+            if prefix.is_empty() {
+                continue;
+            }
+            let Some(rest) = raw
+                .strip_prefix(prefix)
+                .and_then(|tail| tail.strip_prefix('.'))
+            else {
+                continue;
+            };
+            if rest.is_empty() {
+                continue;
+            }
+            let prefix_len = prefix.len();
+            let exact_var = if col.variables.contains_key(rest) {
+                Some(rest.to_owned())
+            } else {
+                col.variables
+                    .iter()
+                    .find(|(_, v)| v.name == rest)
+                    .map(|(vk, _)| vk.clone())
+            };
+            if let Some(var_key) = exact_var {
+                if best_exact
                     .as_ref()
-                    .and_then(|p| p.source_to_wire.get(&node.id).copied())
-            })
-            .map_or_else(|| node.id.as_str().to_owned(), |wg| wg.to_string());
-        node_digests.insert(key, sha256_canonical_json(&normalized));
+                    .is_none_or(|(best_len, _, _)| prefix_len > *best_len)
+                {
+                    best_exact = Some((prefix_len, col_key.clone(), var_key));
+                }
+            } else if best_prefix
+                .as_ref()
+                .is_none_or(|(best_len, _, _)| prefix_len > *best_len)
+            {
+                best_prefix = Some((prefix_len, col_key.clone(), rest.to_owned()));
+            }
+        }
     }
 
-    let mut resource_digests = BTreeMap::new();
-    for (name, collection) in &doc.collections {
-        let mut normalized = collection.clone();
-        normalized.normalize();
-        resource_digests.insert(
-            format!("collection:{name}"),
-            sha256_canonical_json(&normalized),
-        );
-    }
-    for (name, style) in &doc.styles {
-        let mut normalized = style.clone();
-        normalized.normalize();
-        resource_digests.insert(format!("style:{name}"), sha256_canonical_json(&normalized));
-    }
+    best_exact.or(best_prefix).map(|(_, c, v)| (c, v))
+}
 
-    (node_digests, resource_digests)
+pub fn populate_baseline_digests(preserved: &mut PreservedFigData, doc: &AkDesignDocument) {
+    if doc.color_profile != DocumentColorProfile::Srgb
+        || preserved.color_profile == DocumentColorProfile::Srgb
+    {
+        preserved.color_profile = doc.color_profile;
+    }
+    let digests = compute_baseline_digests(doc);
+    preserved.baseline_node_digests = digests.nodes;
+    preserved.baseline_collection_digests = digests.collections;
+    preserved.baseline_variable_digests = digests.variables;
+    preserved.baseline_style_digests = digests.styles;
 }
 
 pub fn serialize_fig_envelope_sidecar(
     preserved: &PreservedFigData,
     doc: &AkDesignDocument,
 ) -> DesignResult<Vec<u8>> {
-    let (modeled_node_digests, modeled_resource_digests) = compute_modeled_digests(doc);
-    let sidecar = FigEnvelopeSidecar {
-        preserved: preserved.clone(),
-        modeled_node_digests,
-        modeled_resource_digests,
-    };
-    let canonical_value = serde_json::to_value(sidecar).map_err(|err| {
+    let mut out = preserved.clone();
+    populate_baseline_digests(&mut out, doc);
+    let canonical_value = serde_json::to_value(&out).map_err(|err| {
         DesignError::Codec(format!(
             "failed to encode fig envelope sidecar value: {err}"
         ))

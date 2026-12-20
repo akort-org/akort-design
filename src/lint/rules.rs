@@ -181,33 +181,18 @@ fn child_bounds_for_parent(
     parent_bx: LayoutBox,
     child_bx: LayoutBox,
 ) -> (f32, f32, f32, f32, f32, f32, f32, f32) {
-    if parent_bx.render_width > 0.0
-        && parent_bx.render_height > 0.0
-        && child_bx.render_width > 0.0
-        && child_bx.render_height > 0.0
-    {
-        (
-            parent_bx.render_x,
-            parent_bx.render_y,
-            parent_bx.render_x + parent_bx.render_width,
-            parent_bx.render_y + parent_bx.render_height,
-            child_bx.render_x,
-            child_bx.render_y,
-            child_bx.render_x + child_bx.render_width,
-            child_bx.render_y + child_bx.render_height,
-        )
-    } else {
-        (
-            0.0,
-            0.0,
-            parent_bx.width,
-            parent_bx.height,
-            child_bx.x,
-            child_bx.y,
-            child_bx.x + child_bx.width,
-            child_bx.y + child_bx.height,
-        )
-    }
+    // Compare child's layout box against parent's own layout frame (never `render_bounds`,
+    // which already unions overflowing children when `clips_content == false`).
+    (
+        parent_bx.x,
+        parent_bx.y,
+        parent_bx.x + parent_bx.width,
+        parent_bx.y + parent_bx.height,
+        child_bx.x,
+        child_bx.y,
+        child_bx.x + child_bx.width,
+        child_bx.y + child_bx.height,
+    )
 }
 
 pub fn detect_overlaps(
@@ -1164,35 +1149,90 @@ pub(crate) fn run_rules(
             if config.is_rule_enabled(RULE_WCAG_CONTRAST)
                 && node.opacity > 0.0
                 && !text.content.trim().is_empty()
-                && let Some(fg) = contrast::resolve_text_foreground(occ_id, node, resolved)
             {
                 let bg = contrast::resolve_effective_background(occ_id, doc, resolved);
-                let ratio = contrast::contrast_ratio(fg, bg);
-                let font_size = text.default_style.font_size;
-                let weight = text.default_style.font.weight;
-                let threshold = contrast::required_contrast_ratio(font_size, weight);
-                if ratio < threshold {
-                    let size_label = if contrast::is_large_text(font_size, weight) {
-                        "large"
-                    } else {
-                        "normal"
-                    };
-                    issues.push(make_issue(
-                        RULE_WCAG_CONTRAST,
-                        LintSeverity::Error,
-                        Some(source_id),
-                        doc,
-                        source_index,
-                        format!(
-                            "Text node `{}` contrast ratio {ratio:.2}:1 is below WCAG AA {threshold:.1}:1 ({size_label} text, fg {}, bg {})",
-                            node.name,
-                            fg.to_hex_string(),
-                            bg.to_hex_string()
-                        ),
-                        Some(format!(
-                            "Adjust foreground or background color to achieve at least {threshold:.1}:1 contrast"
-                        )),
-                    ));
+                if let Some(fg) = contrast::resolve_text_foreground(occ_id, node, resolved) {
+                    let ratio = contrast::contrast_ratio(fg, bg);
+                    let font_size = text.default_style.font_size;
+                    let weight = text.default_style.font.weight;
+                    let threshold = contrast::required_contrast_ratio(font_size, weight);
+                    if ratio < threshold {
+                        let size_label = if contrast::is_large_text(font_size, weight) {
+                            "large"
+                        } else {
+                            "normal"
+                        };
+                        issues.push(make_issue(
+                            RULE_WCAG_CONTRAST,
+                            LintSeverity::Error,
+                            Some(source_id),
+                            doc,
+                            source_index,
+                            format!(
+                                "Text node `{}` contrast ratio {ratio:.2}:1 is below WCAG AA {threshold:.1}:1 ({size_label} text, fg {}, bg {})",
+                                node.name,
+                                fg.to_hex_string(),
+                                bg.to_hex_string()
+                            ),
+                            Some(format!(
+                                "Adjust foreground or background color to achieve at least {threshold:.1}:1 contrast"
+                            )),
+                        ));
+                    }
+                }
+
+                for (run_idx, run) in text.runs.iter().enumerate() {
+                    if run.end <= run.start {
+                        continue;
+                    }
+                    if run.end <= text.content.len()
+                        && text.content.is_char_boundary(run.start)
+                        && text.content.is_char_boundary(run.end)
+                        && text.content[run.start..run.end].trim().is_empty()
+                    {
+                        continue;
+                    }
+                    if let Some(run_fg) =
+                        contrast::resolve_run_foreground(occ_id, node, run_idx, run, resolved)
+                    {
+                        let font_size = if run.style.font_size > 0.0 {
+                            run.style.font_size
+                        } else {
+                            text.default_style.font_size
+                        };
+                        let weight = if run.style.font.weight > 0 {
+                            run.style.font.weight
+                        } else {
+                            text.default_style.font.weight
+                        };
+                        let ratio = contrast::contrast_ratio(run_fg, bg);
+                        let threshold = contrast::required_contrast_ratio(font_size, weight);
+                        if ratio < threshold {
+                            let size_label = if contrast::is_large_text(font_size, weight) {
+                                "large"
+                            } else {
+                                "normal"
+                            };
+                            issues.push(make_issue(
+                                RULE_WCAG_CONTRAST,
+                                LintSeverity::Error,
+                                Some(source_id),
+                                doc,
+                                source_index,
+                                format!(
+                                    "Text node `{}` span[{run_idx}] ({}..{}) contrast ratio {ratio:.2}:1 is below WCAG AA {threshold:.1}:1 ({size_label} text, fg {}, bg {})",
+                                    node.name,
+                                    run.start,
+                                    run.end,
+                                    run_fg.to_hex_string(),
+                                    bg.to_hex_string()
+                                ),
+                                Some(format!(
+                                    "Adjust foreground or background color of span[{run_idx}] to achieve at least {threshold:.1}:1 contrast"
+                                )),
+                            ));
+                        }
+                    }
                 }
             }
         }

@@ -10,6 +10,7 @@ use crate::ir::{
     LayoutMode, McpToolResult, NodeId, NodeKind, NodeRecord, OccurrenceId, Padding, PaintKind,
     ResolvedView, SizingMode, TextAlign, VariableValue, normalize_f32,
 };
+use crate::variables::export::tailwind_css_var_name;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum TargetFramework {
@@ -104,6 +105,7 @@ struct RenderNode {
 
 struct EmitCtx<'a> {
     framework: TargetFramework,
+    doc: &'a AkDesignDocument,
     resolved: &'a ResolvedView,
     code_connect_hints: &'a BTreeMap<String, CodeConnectEntry>,
     referenced_tokens: BTreeSet<String>,
@@ -117,7 +119,12 @@ impl<'a> EmitCtx<'a> {
 
     fn format_token_and_record(&mut self, token: &str) -> String {
         self.record_token(token);
-        format_token_ref(self.framework, token)
+        if self.framework == TargetFramework::ReactTailwind {
+            let var_name = tailwind_css_var_name(self.doc, &self.resolved.tokens, token);
+            format!("var({var_name})")
+        } else {
+            format_token_ref(self.framework, token)
+        }
     }
 
     fn node_code_connect(&self, rnode: &RenderNode) -> Option<&'a CodeConnectEntry> {
@@ -135,14 +142,27 @@ impl<'a> EmitCtx<'a> {
     fn finalize_tokens(&mut self) -> BTreeMap<String, serde_json::Value> {
         let mut out = BTreeMap::new();
         for token in &self.referenced_tokens {
-            let stripped = token.strip_prefix('$').unwrap_or(token);
-            let with_dollar = format!("${stripped}");
+            let trimmed = token.trim();
+            let stripped = trimmed
+                .strip_prefix('$')
+                .or_else(|| trimmed.strip_prefix('@'))
+                .unwrap_or(trimmed)
+                .trim();
+            let normalized = if let Some((col, rest)) = stripped.split_once('/')
+                && !col.contains('.')
+            {
+                format!("{col}.{rest}")
+            } else {
+                stripped.to_owned()
+            };
+            let with_dollar = format!("${normalized}");
             let found = self
                 .resolved
                 .tokens
                 .values
                 .get(token)
                 .or_else(|| self.resolved.tokens.values.get(stripped))
+                .or_else(|| self.resolved.tokens.values.get(&normalized))
                 .or_else(|| self.resolved.tokens.values.get(&with_dollar));
             if let Some(val) = found {
                 out.insert(token.clone(), variable_value_to_json(val));
@@ -504,6 +524,22 @@ fn escape_string_literal(raw: &str) -> String {
     out
 }
 
+fn escape_kotlin_string_literal(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '$' => out.push_str("\\$"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 fn format_jsx_text(raw: &str) -> String {
     if raw
         .chars()
@@ -530,31 +566,37 @@ enum ColorSpec {
 }
 
 fn resolve_fill_color(node: &NodeRecord) -> Option<ColorSpec> {
-    if let Some(tok) = find_binding(
-        node,
-        &[
-            "fills[0].color",
-            "fills.0.color",
-            "fills[0]",
-            "fills.0",
-            "fill",
-            "fills",
-            "background",
-            "bg",
-        ],
-    ) {
-        return Some(ColorSpec::Token(tok.to_owned()));
-    }
-    for fill in &node.fills {
-        if !fill.visible {
-            continue;
-        }
-        if let PaintKind::Solid { color, token_ref } = &fill.kind {
-            if let Some(tok) = token_ref {
+    if let Some((vis_idx, first_visible)) = node.fills.iter().enumerate().find(|(_, f)| f.visible) {
+        let idx_keys = [
+            format!("fills[{vis_idx}].color"),
+            format!("fills.{vis_idx}.color"),
+            format!("fills[{vis_idx}]"),
+            format!("fills.{vis_idx}"),
+        ];
+        for key in &idx_keys {
+            if let Some(tok) = node.variable_bindings.fields.get(key) {
                 return Some(ColorSpec::Token(tok.clone()));
             }
+        }
+        if let PaintKind::Solid {
+            token_ref: Some(tok),
+            ..
+        } = &first_visible.kind
+        {
+            return Some(ColorSpec::Token(tok.clone()));
+        }
+        if let Some(tok) = find_binding(node, &["fill", "fills", "background", "bg"]) {
+            return Some(ColorSpec::Token(tok.to_owned()));
+        }
+        if let PaintKind::Solid { color, .. } = &first_visible.kind {
             return Some(ColorSpec::Hex(*color));
         }
+        return None;
+    }
+    if node.fills.is_empty()
+        && let Some(tok) = find_binding(node, &["fill", "fills", "background", "bg"])
+    {
+        return Some(ColorSpec::Token(tok.to_owned()));
     }
     None
 }
@@ -585,30 +627,52 @@ fn resolve_text_color(node: &NodeRecord) -> Option<ColorSpec> {
     resolve_fill_color(node)
 }
 
-fn resolve_stroke(node: &NodeRecord) -> Option<(f32, ColorSpec)> {
-    let first_visible = node.strokes.iter().find(|s| s.paint.visible)?;
-    let weight = normalize_f32(first_visible.weight);
-    if let Some(tok) = find_binding(
+fn resolve_font_size_token(node: &NodeRecord) -> Option<&str> {
+    find_binding(
         node,
         &[
-            "strokes[0].color",
-            "strokes.0.color",
-            "strokes[0]",
-            "strokes.0",
-            "stroke",
-            "strokes",
-            "border_color",
-            "borderColor",
+            "font_size",
+            "fontSize",
+            "text.font_size",
+            "text.default_style.font_size",
+            "text_size",
+            "textSize",
         ],
-    ) {
+    )
+}
+
+fn resolve_stroke(node: &NodeRecord) -> Option<(f32, ColorSpec)> {
+    let (vis_idx, first_visible) = node
+        .strokes
+        .iter()
+        .enumerate()
+        .find(|(_, s)| s.paint.visible)?;
+    let weight = normalize_f32(first_visible.weight);
+    let idx_keys = [
+        format!("strokes[{vis_idx}].color"),
+        format!("strokes.{vis_idx}.color"),
+        format!("strokes[{vis_idx}].paint.color"),
+        format!("strokes.{vis_idx}.paint.color"),
+        format!("strokes[{vis_idx}]"),
+        format!("strokes.{vis_idx}"),
+    ];
+    for key in &idx_keys {
+        if let Some(tok) = node.variable_bindings.fields.get(key) {
+            return Some((weight, ColorSpec::Token(tok.clone())));
+        }
+    }
+    if let PaintKind::Solid {
+        token_ref: Some(tok),
+        ..
+    } = &first_visible.paint.kind
+    {
+        return Some((weight, ColorSpec::Token(tok.clone())));
+    }
+    if let Some(tok) = find_binding(node, &["stroke", "strokes", "border_color", "borderColor"]) {
         return Some((weight, ColorSpec::Token(tok.to_owned())));
     }
-    if let PaintKind::Solid { color, token_ref } = &first_visible.paint.kind {
-        let spec = match token_ref {
-            Some(tok) => ColorSpec::Token(tok.clone()),
-            None => ColorSpec::Hex(*color),
-        };
-        return Some((weight, spec));
+    if let PaintKind::Solid { color, .. } = &first_visible.paint.kind {
+        return Some((weight, ColorSpec::Hex(*color)));
     }
     None
 }
@@ -870,11 +934,16 @@ fn emit_gpui_node(out: &mut String, rnode: &RenderNode, ctx: &mut EmitCtx<'_>, d
             let _ = writeln!(out, "{prop}.text_color({expr})");
         }
         if let Some(text) = &node.text {
-            let _ = writeln!(
-                out,
-                "{prop}.text_size(px({}))",
-                fmt_num(text.default_style.font_size)
-            );
+            if let Some(tok) = resolve_font_size_token(node) {
+                let expr = ctx.format_token_and_record(tok);
+                let _ = writeln!(out, "{prop}.text_size({expr})");
+            } else {
+                let _ = writeln!(
+                    out,
+                    "{prop}.text_size(px({}))",
+                    fmt_num(text.default_style.font_size)
+                );
+            }
             if text.default_style.font.weight >= 600 {
                 let _ = writeln!(out, "{prop}.font_weight(FontWeight::BOLD)");
             }
@@ -926,6 +995,10 @@ fn emit_gpui_node(out: &mut String, rnode: &RenderNode, ctx: &mut EmitCtx<'_>, d
     }
 
     for child in &rnode.children {
+        if !child.node.visible {
+            let _ = writeln!(out, "{prop}// hidden: {}", child.key);
+            continue;
+        }
         let _ = writeln!(out, "{prop}.child(");
         emit_gpui_node(out, child, ctx, depth + 2);
         let _ = writeln!(out, "{prop})");
@@ -938,6 +1011,12 @@ fn emit_react_tailwind(root: &RenderNode, ctx: &mut EmitCtx<'_>) -> String {
     let component = to_pascal_ident(&root.node.name, &root.source_node_id);
     let _ = writeln!(out, "export function {component}() {{");
     let _ = writeln!(out, "  // layout: {}", format_layout_summary(&root.layout));
+    if !root.node.visible {
+        let _ = writeln!(out, "  // hidden: {}", root.key);
+        out.push_str("  return null;\n");
+        out.push('}');
+        return out;
+    }
     out.push_str("  return (\n");
     emit_react_node(&mut out, root, ctx, 2, true);
     out.push_str("  );\n");
@@ -1068,10 +1147,15 @@ fn emit_react_node(
             classes.push(format!("text-[{expr}]"));
         }
         if let Some(text) = &node.text {
-            classes.push(format!(
-                "text-[{}px]",
-                fmt_num(text.default_style.font_size)
-            ));
+            if let Some(tok) = resolve_font_size_token(node) {
+                let expr = ctx.format_token_and_record(tok);
+                classes.push(format!("text-[length:{expr}]"));
+            } else {
+                classes.push(format!(
+                    "text-[{}px]",
+                    fmt_num(text.default_style.font_size)
+                ));
+            }
             if text.default_style.font.weight >= 600 {
                 classes.push("font-semibold".to_owned());
             }
@@ -1194,10 +1278,14 @@ fn emit_swiftui_node(out: &mut String, rnode: &RenderNode, ctx: &mut EmitCtx<'_>
             } else {
                 ".regular"
             };
+            let size_expr = if let Some(tok) = resolve_font_size_token(node) {
+                ctx.format_token_and_record(tok)
+            } else {
+                fmt_num(text.default_style.font_size)
+            };
             let _ = writeln!(
                 out,
-                "{indent}    .font(.system(size: {}, weight: {weight}))",
-                fmt_num(text.default_style.font_size)
+                "{indent}    .font(.system(size: {size_expr}, weight: {weight}))"
             );
             if let Some(spec) = resolve_text_color(node) {
                 let expr = format_color_spec(ctx, &spec);
@@ -1376,16 +1464,21 @@ fn emit_compose_node(out: &mut String, rnode: &RenderNode, ctx: &mut EmitCtx<'_>
         if let Some(text) = &node.text {
             let mut args = vec![format!(
                 "text = \"{}\"",
-                escape_string_literal(&text.content)
+                escape_kotlin_string_literal(&text.content)
             )];
             if let Some(spec) = resolve_text_color(node) {
                 let expr = format_color_spec(ctx, &spec);
                 args.push(format!("color = {expr}"));
             }
-            args.push(format!(
-                "fontSize = {}.sp",
-                fmt_num(text.default_style.font_size)
-            ));
+            if let Some(tok) = resolve_font_size_token(node) {
+                let expr = ctx.format_token_and_record(tok);
+                args.push(format!("fontSize = {expr}"));
+            } else {
+                args.push(format!(
+                    "fontSize = {}.sp",
+                    fmt_num(text.default_style.font_size)
+                ));
+            }
             if text.default_style.font.weight >= 600 {
                 args.push("fontWeight = FontWeight.SemiBold".to_owned());
             }
@@ -1529,6 +1622,7 @@ pub fn get_design_context(
 
     let mut ctx = EmitCtx {
         framework,
+        doc,
         resolved,
         code_connect_hints: &code_connect_hints,
         referenced_tokens: BTreeSet::new(),

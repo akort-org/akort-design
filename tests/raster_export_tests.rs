@@ -3,17 +3,22 @@ use std::collections::BTreeMap;
 use akort_design::error::{DesignError, DesignResult};
 use akort_design::fixtures::{INTER_FONT_TTF, JETBRAINS_MONO_FONT_TTF};
 use akort_design::ir::{
-    AkDesignDocument, BlendMode, BooleanOp, ColorRgba, CornerRadii, DiffOptions, Effect,
-    EffectKind, EllipseArc, FontFaceData, FontSpec, GradientStop, ImageScaleMode, MaskKind, NodeId,
-    NodeKind, NodeRecord, PageMeta, Paint, PaintKind, PositionedGlyph, ResolvedView, RgbaImage,
-    ShapedGlyphRun, ShapedText, Stroke, StrokeAlign, StrokeCap, StrokeJoin, StrokeWeights,
-    TextData, TextDecoration, TextMetrics, TextRun, TextStyle, Transform2D, VectorData,
+    AkDesignDocument, BlendMode, BooleanOp, ColorRgba, CompiledGeometry, CornerRadii,
+    DerivedTextSnapshot, DiffOptions, Effect, EffectKind, EllipseArc, FontFaceData, FontSpec,
+    GradientStop, ImageScaleMode, LayoutBox, MaskKind, NodeId, NodeKind, NodeRecord, OccurrenceId,
+    PageMeta, Paint, PaintKind, PositionedGlyph, PreparedRenderData, PreservedFigData, RawBlobRef,
+    ResolvedView, RgbaImage, ShapedGlyphRun, ShapedText, Stroke, StrokeAlign, StrokeCap,
+    StrokeJoin, StrokeWeights, TextData, TextDecoration, TextMetrics, TextRun, TextStyle,
+    Transform2D, VectorData, WireGuid,
 };
 use akort_design::raster::{
-    DefaultPixelComparator, DiffBounds, RasterOptions, Rasterizer, RequestMemoryBudget,
-    diff_rgba_with_bounds, diff_rgba_with_budget, encode_rgba_png_deterministic, export_svg,
+    ArtboardRender, DefaultPixelComparator, DiffBounds, RasterOptions, Rasterizer,
+    RequestMemoryBudget, diff_rgba_with_bounds, diff_rgba_with_budget,
+    encode_rgba_png_deterministic, export_svg, export_svg_with_assets,
 };
+use akort_design::text_icons::CosmicTextShaper;
 use akort_design::traits::{AssetLookup, IconResolver, PixelComparator, TextShaper};
+use base64::Engine as _;
 use cosmic_text::skrifa::{FontRef, MetadataProvider, instance::LocationRef, instance::Size};
 
 struct MockAssets {
@@ -268,6 +273,7 @@ fn build_comprehensive_card_doc() -> (AkDesignDocument, MockAssets) {
     assets.insert("poster-1", make_solid_png(8, 8, [40, 180, 220, 255]));
 
     let mut card = make_node("card", NodeKind::Frame, 0.0, 0.0, 240.0, 180.0);
+    card.is_artboard = true;
     card.corner_radii = CornerRadii {
         top_left: 16.0,
         top_right: 8.0,
@@ -984,7 +990,7 @@ fn budget_rejects_oversized_image_asset_before_decode() {
     assert!(matches!(
         err,
         DesignError::LimitExceeded {
-            limit: "decoded_image_buffer",
+            limit: "MAX_PEAK_REQUEST_BYTES",
             ..
         }
     ));
@@ -1045,7 +1051,7 @@ fn budget_rejects_retained_font_face_bytes_before_retain() {
 
     // 16 KiB fits the 32x32 render surface (4 KiB) but rejects retaining Inter-Regular.ttf before caching.
     let tight_budget = RequestMemoryBudget::new(16 * 1024);
-    assert!(INTER_FONT_TTF.len() > tight_budget.max_bytes());
+    assert!(INTER_FONT_TTF.len() > tight_budget.limit_bytes());
 
     let r = Rasterizer::new(&doc, &resolved, &assets, &shaper, &icons);
     let err = r
@@ -1060,7 +1066,7 @@ fn budget_rejects_retained_font_face_bytes_before_retain() {
     assert!(matches!(
         err,
         DesignError::LimitExceeded {
-            limit: "retained_font_face_bytes",
+            limit: "MAX_PEAK_REQUEST_BYTES",
             ..
         }
     ));
@@ -1089,9 +1095,1551 @@ fn budget_rejects_pixel_diff_buffer_overflow() {
     assert!(matches!(
         err,
         DesignError::LimitExceeded {
-            limit: "pixel_diff_output_buffer",
+            limit: "MAX_PEAK_REQUEST_BYTES",
             ..
         }
     ));
     assert_eq!(tight_budget.current_bytes(), 0);
+}
+
+#[test]
+fn budget_24mib_resident_plus_48mib_diff_fails_closed() {
+    let budget = RequestMemoryBudget::default();
+    let resident = budget
+        .try_reserve(24 * 1024 * 1024)
+        .expect("reserve 24 MiB resident");
+
+    let w = 2048_u32;
+    let h = 2048_u32;
+    let byte_len = (w as usize) * (h as usize) * 4;
+    let a = RgbaImage {
+        width: w,
+        height: h,
+        pixels: vec![10_u8; byte_len],
+    };
+    let b = RgbaImage {
+        width: w,
+        height: h,
+        pixels: vec![20_u8; byte_len],
+    };
+
+    let err = diff_rgba_with_budget(
+        &a,
+        &b,
+        DiffOptions {
+            threshold: 0.0,
+            ignore_aa: false,
+            include_diff_image: true,
+        },
+        &budget,
+    )
+    .expect_err("24 MiB resident + 48 MiB diff buffers must exceed 64 MiB budget");
+    assert!(matches!(
+        err,
+        DesignError::LimitExceeded {
+            limit: "MAX_PEAK_REQUEST_BYTES",
+            ..
+        }
+    ));
+    drop(resident);
+    assert_eq!(budget.current_bytes(), 0);
+
+    let shaper = MockTextShaper::new();
+    let assets = MockAssets::new();
+    let icons = MockIcons;
+    let resolved = ResolvedView::default();
+    let mut doc = AkDesignDocument::default();
+    let mut root_children = Vec::new();
+    for i in 0..3_u32 {
+        let id = format!("art-{i}");
+        let mut art = make_node(&id, NodeKind::Frame, (i * 300) as f32, 0.0, 256.0, 256.0);
+        art.is_artboard = true;
+        art.clips_content = true;
+        art.fills
+            .push(solid_paint(0.2 * (i as f32 + 1.0), 0.4, 0.8, 1.0));
+        root_children.push(art.id.clone());
+        doc.nodes.insert(art.id.clone(), art);
+    }
+    doc.pages.push(PageMeta {
+        id: NodeId::new("page-stream"),
+        name: "Stream".to_owned(),
+        background: None,
+        root_children,
+    });
+
+    let tight_budget = RequestMemoryBudget::new(1024 * 1024);
+    let opts = RasterOptions {
+        budget: tight_budget.clone(),
+        ..RasterOptions::default()
+    };
+    let rasterizer = Rasterizer::new(&doc, &resolved, &assets, &shaper, &icons);
+
+    let mut streamed: Vec<(NodeId, u32, u32)> = Vec::new();
+    rasterizer
+        .render_artboards_streaming(&NodeId::new("page-stream"), &opts, |ab: ArtboardRender| {
+            streamed.push((
+                ab.node_id().clone(),
+                ab.output().image.width,
+                ab.output().image.height,
+            ));
+            Ok(())
+        })
+        .expect("streaming artboards fits tight single-artboard budget");
+    assert_eq!(streamed.len(), 3);
+    assert_eq!(tight_budget.current_bytes(), 0);
+
+    let mut hoarded_stream: Vec<ArtboardRender> = Vec::new();
+    let stream_hoard_err = rasterizer
+        .render_artboards_streaming(&NodeId::new("page-stream"), &opts, |ab: ArtboardRender| {
+            hoarded_stream.push(ab);
+            Ok(())
+        })
+        .expect_err("hoarding ArtboardRender values must exceed tight budget");
+    assert!(matches!(
+        stream_hoard_err,
+        DesignError::LimitExceeded {
+            limit: "MAX_PEAK_REQUEST_BYTES",
+            ..
+        }
+    ));
+    drop(hoarded_stream);
+    assert_eq!(tight_budget.current_bytes(), 0);
+
+    let hoard_err = rasterizer
+        .render_artboards(&NodeId::new("page-stream"), &opts)
+        .expect_err("accumulating all artboards must exceed tight budget");
+    assert!(matches!(
+        hoard_err,
+        DesignError::LimitExceeded {
+            limit: "MAX_PEAK_REQUEST_BYTES",
+            ..
+        }
+    ));
+    assert_eq!(tight_budget.current_bytes(), 0);
+}
+
+#[test]
+fn standalone_rotated_and_stroked_node_not_clipped_and_zero_layout_preserved() {
+    let shaper = MockTextShaper::new();
+    let assets = MockAssets::new();
+    let icons = MockIcons;
+    let resolved = ResolvedView::default();
+
+    let mut doc = AkDesignDocument::default();
+    let mut rect = make_node("rot-rect", NodeKind::Rectangle, 50.0, 80.0, 40.0, 20.0);
+    rect.rotation = 45.0;
+    rect.fills.push(solid_paint(0.1, 0.6, 0.9, 1.0));
+    rect.strokes.push(Stroke {
+        paint: solid_paint(0.9, 0.2, 0.1, 1.0),
+        weight: 4.0,
+        align: StrokeAlign::Outside,
+        ..Stroke::default()
+    });
+    doc.nodes.insert(rect.id.clone(), rect);
+
+    let r = Rasterizer::new(&doc, &resolved, &assets, &shaper, &icons);
+    let out = r
+        .render_node(&NodeId::new("rot-rect"), &RasterOptions::default())
+        .expect("render standalone rotated stroked node");
+    assert!(out.image.width > 48);
+    assert!(out.image.height > 48);
+
+    let center_idx =
+        (((out.image.height / 2) * out.image.width + (out.image.width / 2)) * 4) as usize;
+    assert_eq!(out.image.pixels[center_idx + 3], 255);
+
+    let svg = export_svg(&doc, &NodeId::new("rot-rect"), &resolved, &shaper, &icons)
+        .expect("export standalone rotated stroked svg");
+    let xml = roxmltree::Document::parse(&svg).expect("valid svg xml");
+    let svg_el = xml.root_element();
+    let svg_w: f32 = svg_el.attribute("width").unwrap().parse().unwrap();
+    let svg_h: f32 = svg_el.attribute("height").unwrap().parse().unwrap();
+    assert!(svg_w > 48.0);
+    assert!(svg_h > 48.0);
+
+    let mut zero_doc = AkDesignDocument::default();
+    let mut host = make_node("host", NodeKind::Frame, 0.0, 0.0, 64.0, 64.0);
+    host.fills.push(solid_paint(1.0, 1.0, 1.0, 1.0));
+    let mut collapsed = make_node("collapsed", NodeKind::Rectangle, 10.0, 10.0, 40.0, 40.0);
+    collapsed.fills.push(solid_paint(1.0, 0.0, 0.0, 1.0));
+    host.children = vec![collapsed.id.clone()];
+    zero_doc.nodes.insert(host.id.clone(), host);
+    zero_doc.nodes.insert(collapsed.id.clone(), collapsed);
+
+    let mut zero_resolved = ResolvedView::default();
+    zero_resolved.layout.insert(
+        OccurrenceId::new("host"),
+        LayoutBox {
+            x: 0.0,
+            y: 0.0,
+            width: 64.0,
+            height: 64.0,
+            render_x: 0.0,
+            render_y: 0.0,
+            render_width: 64.0,
+            render_height: 64.0,
+        },
+    );
+    zero_resolved.layout.insert(
+        OccurrenceId::new("collapsed"),
+        LayoutBox {
+            x: 10.0,
+            y: 10.0,
+            width: 0.0,
+            height: 0.0,
+            render_x: 10.0,
+            render_y: 10.0,
+            render_width: 0.0,
+            render_height: 0.0,
+        },
+    );
+
+    let r_zero = Rasterizer::new(&zero_doc, &zero_resolved, &assets, &shaper, &icons);
+    let zero_out = r_zero
+        .render_node(&NodeId::new("host"), &RasterOptions::default())
+        .expect("render host with zero-sized child");
+    assert!(
+        zero_out
+            .image
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|px| *px == [255_u8, 255, 255, 255])
+    );
+}
+
+#[test]
+fn page_honors_top_level_sibling_mask_in_raster_and_svg() {
+    let shaper = MockTextShaper::new();
+    let assets = MockAssets::new();
+    let icons = MockIcons;
+    let resolved = ResolvedView::default();
+
+    let mut doc = AkDesignDocument::default();
+    let mut mask_circle = make_node("top-mask", NodeKind::Ellipse, 0.0, 0.0, 40.0, 40.0);
+    mask_circle.is_mask = true;
+    mask_circle.mask_kind = Some(MaskKind::Vector);
+    mask_circle.fills.push(solid_paint(1.0, 1.0, 1.0, 1.0));
+
+    let mut target_rect = make_node("top-rect", NodeKind::Rectangle, 0.0, 0.0, 40.0, 40.0);
+    target_rect.fills.push(solid_paint(1.0, 0.0, 0.0, 1.0));
+
+    doc.pages.push(PageMeta {
+        id: NodeId::new("page-mask"),
+        name: "Masked Page".to_owned(),
+        background: None,
+        root_children: vec![mask_circle.id.clone(), target_rect.id.clone()],
+    });
+    doc.nodes.insert(mask_circle.id.clone(), mask_circle);
+    doc.nodes.insert(target_rect.id.clone(), target_rect);
+
+    let r = Rasterizer::new(&doc, &resolved, &assets, &shaper, &icons);
+    let out = r
+        .render_page(&NodeId::new("page-mask"), &RasterOptions::default())
+        .expect("render masked page");
+    assert_eq!(out.image.width, 40);
+    assert_eq!(out.image.height, 40);
+
+    let center = ((20 * 40 + 20) * 4) as usize;
+    assert_eq!(
+        &out.image.pixels[center..center + 4],
+        &[255_u8, 0, 0, 255][..]
+    );
+    assert_eq!(&out.image.pixels[0..4], &[0_u8, 0, 0, 0][..]);
+
+    let svg = export_svg(&doc, &NodeId::new("page-mask"), &resolved, &shaper, &icons)
+        .expect("export masked page svg");
+    roxmltree::Document::parse(&svg).expect("masked page svg valid xml");
+    usvg::Tree::from_str(&svg, &usvg::Options::default()).expect("masked page svg valid usvg");
+    assert!(svg.contains("<mask "));
+    assert!(svg.contains(r#"mask="url(#mask-"#));
+}
+
+#[test]
+fn polygon_and_star_reject_excessive_sides_before_alloc() {
+    let shaper = MockTextShaper::new();
+    let assets = MockAssets::new();
+    let icons = MockIcons;
+    let resolved = ResolvedView::default();
+
+    let mut doc = AkDesignDocument::default();
+    let mut poly = make_node("huge-poly", NodeKind::Polygon, 0.0, 0.0, 40.0, 40.0);
+    poly.polygon_sides = Some(u32::MAX);
+    poly.fills.push(solid_paint(0.2, 0.4, 0.8, 1.0));
+
+    let mut star = make_node("huge-star", NodeKind::Star, 0.0, 0.0, 40.0, 40.0);
+    star.polygon_sides = Some(u32::MAX);
+    star.fills.push(solid_paint(0.8, 0.4, 0.2, 1.0));
+
+    doc.nodes.insert(poly.id.clone(), poly);
+    doc.nodes.insert(star.id.clone(), star);
+
+    let r = Rasterizer::new(&doc, &resolved, &assets, &shaper, &icons);
+    for id in ["huge-poly", "huge-star"] {
+        let raster_err = r
+            .render_node(&NodeId::new(id), &RasterOptions::default())
+            .expect_err("excessive sides must fail in raster");
+        assert!(matches!(
+            raster_err,
+            DesignError::LimitExceeded {
+                limit: "MAX_POLYGON_SIDES",
+                ..
+            }
+        ));
+        let svg_err = export_svg(&doc, &NodeId::new(id), &resolved, &shaper, &icons)
+            .expect_err("excessive sides must fail in svg");
+        assert!(matches!(
+            svg_err,
+            DesignError::LimitExceeded {
+                limit: "MAX_POLYGON_SIDES",
+                ..
+            }
+        ));
+    }
+}
+
+#[test]
+fn pass_through_partial_opacity_blends_against_external_backdrop() {
+    let shaper = MockTextShaper::new();
+    let assets = MockAssets::new();
+    let icons = MockIcons;
+    let resolved = ResolvedView::default();
+
+    let render_with_mode = |group_mode: BlendMode| {
+        let mut doc = AkDesignDocument::default();
+        let mut root = make_node("root", NodeKind::Frame, 0.0, 0.0, 32.0, 32.0);
+        root.fills.push(solid_paint(1.0, 0.0, 0.0, 1.0));
+
+        let mut grp = make_node("grp", NodeKind::Group, 0.0, 0.0, 32.0, 32.0);
+        grp.blend_mode = group_mode;
+        grp.opacity = 0.5;
+
+        let mut child = make_node("child", NodeKind::Rectangle, 0.0, 0.0, 32.0, 32.0);
+        child.blend_mode = BlendMode::Multiply;
+        child.fills.push(solid_paint(0.0, 0.0, 1.0, 1.0));
+
+        grp.children = vec![child.id.clone()];
+        root.children = vec![grp.id.clone()];
+        doc.nodes.insert(root.id.clone(), root);
+        doc.nodes.insert(grp.id.clone(), grp);
+        doc.nodes.insert(child.id.clone(), child);
+
+        let r = Rasterizer::new(&doc, &resolved, &assets, &shaper, &icons);
+        r.render_node(&NodeId::new("root"), &RasterOptions::default())
+            .expect("render blend group")
+    };
+
+    let pt = render_with_mode(BlendMode::PassThrough);
+    let iso = render_with_mode(BlendMode::Normal);
+    let center = ((16 * 32 + 16) * 4) as usize;
+    let pt_px = &pt.image.pixels[center..center + 4];
+    let iso_px = &iso.image.pixels[center..center + 4];
+
+    assert!((i32::from(pt_px[0]) - 128).abs() <= 2);
+    assert!(pt_px[2] <= 2);
+    assert_eq!(pt_px[3], 255);
+
+    assert!(iso_px[2] >= 120);
+    assert_ne!(pt_px, iso_px);
+}
+
+#[test]
+fn image_scale_mode_fit_keeps_letterbox_bars_transparent() {
+    let shaper = MockTextShaper::new();
+    let icons = MockIcons;
+    let resolved = ResolvedView::default();
+
+    let mut assets = MockAssets::new();
+    assets.insert("wide-red", make_solid_png(16, 4, [255, 0, 0, 255]));
+
+    let mut doc = AkDesignDocument::default();
+    let mut node = make_node("fit-box", NodeKind::Rectangle, 0.0, 0.0, 32.0, 32.0);
+    node.fills.push(Paint {
+        visible: true,
+        opacity: 1.0,
+        blend_mode: BlendMode::Normal,
+        kind: PaintKind::Image {
+            asset_hash: "wide-red".to_owned(),
+            scale_mode: ImageScaleMode::Fit,
+            image_transform: None,
+            scaling_factor: 1.0,
+            filters: None,
+        },
+    });
+    doc.nodes.insert(node.id.clone(), node);
+
+    let r = Rasterizer::new(&doc, &resolved, &assets, &shaper, &icons);
+    let out = r
+        .render_node(&NodeId::new("fit-box"), &RasterOptions::default())
+        .expect("render fit image");
+
+    let center = ((16 * 32 + 16) * 4) as usize;
+    assert_eq!(
+        &out.image.pixels[center..center + 4],
+        &[255_u8, 0, 0, 255][..]
+    );
+
+    let top_bar = ((2 * 32 + 16) * 4) as usize;
+    let bottom_bar = ((29 * 32 + 16) * 4) as usize;
+    assert_eq!(
+        &out.image.pixels[top_bar..top_bar + 4],
+        &[0_u8, 0, 0, 0][..]
+    );
+    assert_eq!(
+        &out.image.pixels[bottom_bar..bottom_bar + 4],
+        &[0_u8, 0, 0, 0][..]
+    );
+}
+
+#[test]
+fn text_path_renders_preserved_glyph_outlines_without_fallback() {
+    let shaper = MockTextShaper::new();
+    let assets = MockAssets::new();
+    let icons = MockIcons;
+    let resolved = ResolvedView::default();
+
+    let mut blob = Vec::new();
+    let push_pt = |buf: &mut Vec<u8>, cmd: u8, x: f32, y: f32| {
+        buf.push(cmd);
+        buf.extend_from_slice(&x.to_le_bytes());
+        buf.extend_from_slice(&y.to_le_bytes());
+    };
+    push_pt(&mut blob, 1, 8.0, 8.0);
+    push_pt(&mut blob, 2, 32.0, 8.0);
+    push_pt(&mut blob, 2, 32.0, 32.0);
+    push_pt(&mut blob, 2, 8.0, 32.0);
+    blob.push(0);
+
+    let guid = WireGuid::new(1, 42);
+    let mut preserved = PreservedFigData::default();
+    preserved.blobs.insert(
+        0,
+        RawBlobRef {
+            index: 0,
+            sha256: "test-blob".to_owned(),
+            bytes_b64: base64::engine::general_purpose::STANDARD.encode(&blob),
+        },
+    );
+    preserved.derived_text.insert(
+        guid,
+        DerivedTextSnapshot {
+            raw_json: serde_json::json!({
+                "glyphs": [{ "commandsBlob": 0 }]
+            }),
+            glyph_blobs: vec![0],
+        },
+    );
+
+    let mut doc = AkDesignDocument {
+        preserved: Some(preserved),
+        ..AkDesignDocument::default()
+    };
+    let mut tp = make_node("tp-node", NodeKind::TextPath, 0.0, 0.0, 40.0, 40.0);
+    tp.wire_guid = Some(guid);
+    tp.text = Some(TextData {
+        content: "O".to_owned(),
+        default_style: TextStyle {
+            color: Some(ColorRgba::new(1.0, 0.0, 0.0, 1.0)),
+            ..TextStyle::default()
+        },
+        ..TextData::default()
+    });
+    doc.nodes.insert(tp.id.clone(), tp);
+
+    let r = Rasterizer::new(&doc, &resolved, &assets, &shaper, &icons);
+    let out = r
+        .render_node(&NodeId::new("tp-node"), &RasterOptions::default())
+        .expect("render preserved text path");
+    assert!(!out.diagnostics.iter().any(|d| d.code == "TextPathFallback"));
+    let center = ((20 * 40 + 20) * 4) as usize;
+    assert_eq!(
+        &out.image.pixels[center..center + 4],
+        &[255_u8, 0, 0, 255][..]
+    );
+    let corner = ((2 * 40 + 2) * 4) as usize;
+    assert_eq!(&out.image.pixels[corner..corner + 4], &[0_u8, 0, 0, 0][..]);
+}
+
+#[test]
+fn all_four_gradient_types_produce_distinct_pixel_output() {
+    let shaper = MockTextShaper::new();
+    let assets = MockAssets::new();
+    let icons = MockIcons;
+    let resolved = ResolvedView::default();
+
+    let stops = vec![
+        GradientStop {
+            position: 0.0,
+            color: ColorRgba::new(1.0, 0.0, 0.0, 1.0),
+            token_ref: None,
+        },
+        GradientStop {
+            position: 1.0,
+            color: ColorRgba::new(0.0, 0.0, 1.0, 1.0),
+            token_ref: None,
+        },
+    ];
+    let kinds = [
+        PaintKind::GradientLinear {
+            stops: stops.clone(),
+            transform: Transform2D::identity(),
+        },
+        PaintKind::GradientRadial {
+            stops: stops.clone(),
+            transform: Transform2D::identity(),
+        },
+        PaintKind::GradientAngular {
+            stops: stops.clone(),
+            transform: Transform2D::identity(),
+        },
+        PaintKind::GradientDiamond {
+            stops,
+            transform: Transform2D::identity(),
+        },
+    ];
+
+    let mut hashes = Vec::new();
+    for (idx, kind) in kinds.into_iter().enumerate() {
+        let mut doc = AkDesignDocument::default();
+        let mut rect = make_node("g", NodeKind::Rectangle, 0.0, 0.0, 32.0, 32.0);
+        rect.fills.push(Paint {
+            visible: true,
+            opacity: 1.0,
+            blend_mode: BlendMode::Normal,
+            kind,
+        });
+        doc.nodes.insert(rect.id.clone(), rect);
+        let r = Rasterizer::new(&doc, &resolved, &assets, &shaper, &icons);
+        let out = r
+            .render_node(&NodeId::new("g"), &RasterOptions::default())
+            .expect("render gradient");
+        assert!(
+            !hashes.contains(&out.png_sha256),
+            "gradient variant {idx} collided with an earlier gradient"
+        );
+        hashes.push(out.png_sha256);
+    }
+    assert_eq!(hashes.len(), 4);
+}
+
+#[test]
+fn svg_export_renders_images_angular_diamond_and_booleans() {
+    let shaper = MockTextShaper::new();
+    let icons = MockIcons;
+    let resolved = ResolvedView::default();
+
+    let mut assets = MockAssets::new();
+    assets.insert("img-asset", make_solid_png(4, 4, [20, 160, 220, 255]));
+
+    let mut doc = AkDesignDocument::default();
+    let mut root = make_node("root", NodeKind::Frame, 0.0, 0.0, 240.0, 160.0);
+    root.is_artboard = true;
+    root.clips_content = true;
+
+    let mut img_rect = make_node("img-rect", NodeKind::Rectangle, 8.0, 8.0, 32.0, 32.0);
+    img_rect.fills.push(Paint {
+        visible: true,
+        opacity: 1.0,
+        blend_mode: BlendMode::Normal,
+        kind: PaintKind::Image {
+            asset_hash: "img-asset".to_owned(),
+            scale_mode: ImageScaleMode::Fill,
+            image_transform: None,
+            scaling_factor: 1.0,
+            filters: None,
+        },
+    });
+
+    let stops = vec![
+        GradientStop {
+            position: 0.0,
+            color: ColorRgba::new(1.0, 0.2, 0.1, 1.0),
+            token_ref: None,
+        },
+        GradientStop {
+            position: 1.0,
+            color: ColorRgba::new(0.1, 0.3, 1.0, 1.0),
+            token_ref: None,
+        },
+    ];
+
+    let mut angular = make_node("ang", NodeKind::Rectangle, 48.0, 8.0, 32.0, 32.0);
+    angular.fills.push(Paint {
+        visible: true,
+        opacity: 1.0,
+        blend_mode: BlendMode::Normal,
+        kind: PaintKind::GradientAngular {
+            stops: stops.clone(),
+            transform: Transform2D::identity(),
+        },
+    });
+
+    let mut diamond = make_node("dia", NodeKind::Rectangle, 88.0, 8.0, 32.0, 32.0);
+    diamond.fills.push(Paint {
+        visible: true,
+        opacity: 1.0,
+        blend_mode: BlendMode::Normal,
+        kind: PaintKind::GradientDiamond {
+            stops,
+            transform: Transform2D::identity(),
+        },
+    });
+
+    let mut add_bool = |id: &str, op: BooleanOp, x: f32, y: f32| -> NodeId {
+        let mut bn = make_node(id, NodeKind::BooleanOperation, x, y, 40.0, 32.0);
+        bn.boolean_op = Some(op);
+        bn.fills.push(solid_paint(0.2, 0.5, 0.8, 1.0));
+        let a_id = format!("{id}-a");
+        let b_id = format!("{id}-b");
+        let ca = make_node(&a_id, NodeKind::Rectangle, 0.0, 0.0, 28.0, 28.0);
+        let cb = make_node(&b_id, NodeKind::Ellipse, 12.0, 4.0, 24.0, 24.0);
+        bn.children = vec![ca.id.clone(), cb.id.clone()];
+        let out_id = bn.id.clone();
+        doc.nodes.insert(ca.id.clone(), ca);
+        doc.nodes.insert(cb.id.clone(), cb);
+        doc.nodes.insert(bn.id.clone(), bn);
+        out_id
+    };
+
+    let b_sub = add_bool("b-sub", BooleanOp::Subtract, 8.0, 56.0);
+    let b_int = add_bool("b-int", BooleanOp::Intersect, 56.0, 56.0);
+    let b_exc = add_bool("b-exc", BooleanOp::Exclude, 104.0, 56.0);
+    let b_uni = add_bool("b-uni", BooleanOp::Union, 152.0, 56.0);
+
+    root.children = vec![
+        img_rect.id.clone(),
+        angular.id.clone(),
+        diamond.id.clone(),
+        b_sub,
+        b_int,
+        b_exc,
+        b_uni,
+    ];
+    for n in [root, img_rect, angular, diamond] {
+        doc.nodes.insert(n.id.clone(), n);
+    }
+
+    let svg = export_svg_with_assets(
+        &doc,
+        &NodeId::new("root"),
+        &resolved,
+        &assets,
+        &shaper,
+        &icons,
+    )
+    .expect("export svg with assets");
+
+    roxmltree::Document::parse(&svg).expect("valid XML");
+    usvg::Tree::from_str(&svg, &usvg::Options::default()).expect("valid usvg tree");
+
+    assert!(svg.contains("<image "));
+    assert!(svg.contains(r#"href="data:image/png;base64,"#));
+    assert!(svg.contains(r#"data-gradient-kind="angular""#));
+    assert!(svg.contains(r#"data-gradient-kind="diamond""#));
+    assert!(!svg.contains("<radialGradient"));
+    assert!(svg.contains(r#"data-boolean-op="subtract""#));
+    assert!(svg.contains("<mask "));
+    assert!(svg.contains(r##"fill="#ffffff""##));
+    assert!(svg.contains(r##"fill="#000000""##));
+    assert!(svg.contains(r#"data-boolean-op="intersect""#));
+    assert!(svg.contains("<clipPath "));
+    assert!(svg.contains(r#"data-boolean-op="exclude""#));
+    assert!(svg.contains(r#"data-boolean-op="union""#));
+}
+
+fn render_svg_to_rgba(svg: &str) -> RgbaImage {
+    let tree = usvg::Tree::from_str(svg, &usvg::Options::default()).expect("valid usvg tree");
+    let size = tree.size().to_int_size();
+    let mut pixmap = tiny_skia::Pixmap::new(size.width(), size.height()).expect("svg pixmap");
+    resvg::render(
+        &tree,
+        tiny_skia::Transform::identity(),
+        &mut pixmap.as_mut(),
+    );
+    RgbaImage {
+        width: pixmap.width(),
+        height: pixmap.height(),
+        pixels: pixmap.take_demultiplied(),
+    }
+}
+
+fn pixel_at(img: &RgbaImage, x: u32, y: u32) -> [u8; 4] {
+    let idx = ((y * img.width + x) * 4) as usize;
+    [
+        img.pixels[idx],
+        img.pixels[idx + 1],
+        img.pixels[idx + 2],
+        img.pixels[idx + 3],
+    ]
+}
+
+#[test]
+fn standalone_child_of_rotated_parent_renders_inside_crop_in_raster_and_svg() {
+    let shaper = MockTextShaper::new();
+    let assets = MockAssets::new();
+    let icons = MockIcons;
+    let resolved = ResolvedView::default();
+
+    let mut doc = AkDesignDocument::default();
+    let mut parent = make_node("rot-parent", NodeKind::Frame, 0.0, 0.0, 100.0, 100.0);
+    parent.rotation = 90.0;
+    let mut child = make_node("rot-child", NodeKind::Rectangle, 10.0, 20.0, 40.0, 10.0);
+    child.parent = Some(parent.id.clone());
+    child.fills.push(solid_paint(1.0, 0.0, 0.0, 1.0));
+    parent.children = vec![child.id.clone()];
+    doc.nodes.insert(parent.id.clone(), parent);
+    doc.nodes.insert(child.id.clone(), child);
+
+    let r = Rasterizer::new(&doc, &resolved, &assets, &shaper, &icons);
+    let out = r
+        .render_node(&NodeId::new("rot-child"), &RasterOptions::default())
+        .expect("render standalone child of rotated parent");
+    assert_eq!(out.image.width, 10);
+    assert_eq!(out.image.height, 40);
+    assert_eq!(pixel_at(&out.image, 5, 20), [255, 0, 0, 255]);
+
+    let svg = export_svg(&doc, &NodeId::new("rot-child"), &resolved, &shaper, &icons)
+        .expect("export standalone child of rotated parent");
+    let svg_img = render_svg_to_rgba(&svg);
+    assert_eq!(svg_img.width, 10);
+    assert_eq!(svg_img.height, 40);
+    assert_eq!(pixel_at(&svg_img, 5, 20), [255, 0, 0, 255]);
+}
+
+#[test]
+fn zero_sized_clipping_container_clips_children_to_empty() {
+    let shaper = MockTextShaper::new();
+    let assets = MockAssets::new();
+    let icons = MockIcons;
+
+    let mut doc = AkDesignDocument::default();
+    let mut host = make_node("host", NodeKind::Frame, 0.0, 0.0, 40.0, 40.0);
+    host.fills.push(solid_paint(1.0, 1.0, 1.0, 1.0));
+
+    let mut clip_box = make_node("clip-box", NodeKind::Frame, 0.0, 0.0, 30.0, 30.0);
+    clip_box.parent = Some(host.id.clone());
+    clip_box.clips_content = true;
+
+    let mut leak = make_node("leak", NodeKind::Rectangle, 0.0, 0.0, 30.0, 30.0);
+    leak.parent = Some(clip_box.id.clone());
+    leak.fills.push(solid_paint(1.0, 0.0, 0.0, 1.0));
+
+    clip_box.children = vec![leak.id.clone()];
+    host.children = vec![clip_box.id.clone()];
+    doc.nodes.insert(host.id.clone(), host);
+    doc.nodes.insert(clip_box.id.clone(), clip_box);
+    doc.nodes.insert(leak.id.clone(), leak);
+
+    let mut resolved = ResolvedView::default();
+    resolved.layout.insert(
+        OccurrenceId::new("host"),
+        LayoutBox {
+            x: 0.0,
+            y: 0.0,
+            width: 40.0,
+            height: 40.0,
+            render_x: 0.0,
+            render_y: 0.0,
+            render_width: 40.0,
+            render_height: 40.0,
+        },
+    );
+    resolved.layout.insert(
+        OccurrenceId::new("clip-box"),
+        LayoutBox {
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 0.0,
+            render_x: 0.0,
+            render_y: 0.0,
+            render_width: 0.0,
+            render_height: 0.0,
+        },
+    );
+    resolved.layout.insert(
+        OccurrenceId::new("leak"),
+        LayoutBox {
+            x: 0.0,
+            y: 0.0,
+            width: 30.0,
+            height: 30.0,
+            render_x: 0.0,
+            render_y: 0.0,
+            render_width: 30.0,
+            render_height: 30.0,
+        },
+    );
+
+    let r = Rasterizer::new(&doc, &resolved, &assets, &shaper, &icons);
+    let out = r
+        .render_node(&NodeId::new("host"), &RasterOptions::default())
+        .expect("render host with 0x0 clipping container");
+    assert!(
+        out.image
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|px| *px == [255_u8, 255, 255, 255])
+    );
+
+    let svg = export_svg(&doc, &NodeId::new("host"), &resolved, &shaper, &icons)
+        .expect("export host svg");
+    assert!(!svg.contains(r#"data-node-id="leak""#));
+    let svg_img = render_svg_to_rgba(&svg);
+    assert!(
+        svg_img
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|px| *px == [255_u8, 255, 255, 255])
+    );
+}
+
+#[test]
+fn sibling_masks_alpha_luminance_vector_match_in_raster_and_svg() {
+    let shaper = MockTextShaper::new();
+    let assets = MockAssets::new();
+    let icons = MockIcons;
+    let resolved = ResolvedView::default();
+
+    let mut alpha_doc = AkDesignDocument::default();
+    let mut root = make_node("root", NodeKind::Frame, 0.0, 0.0, 32.0, 32.0);
+    let mut alpha_mask = make_node("amask", NodeKind::Rectangle, 0.0, 0.0, 32.0, 32.0);
+    alpha_mask.is_mask = true;
+    alpha_mask.mask_kind = Some(MaskKind::Alpha);
+    alpha_mask.opacity = 0.5;
+    alpha_mask.fills.push(solid_paint(1.0, 1.0, 1.0, 1.0));
+    let mut target = make_node("target", NodeKind::Rectangle, 0.0, 0.0, 32.0, 32.0);
+    target.fills.push(solid_paint(1.0, 0.0, 0.0, 1.0));
+    root.children = vec![alpha_mask.id.clone(), target.id.clone()];
+    for n in [root, alpha_mask, target] {
+        alpha_doc.nodes.insert(n.id.clone(), n);
+    }
+    let alpha_raster = Rasterizer::new(&alpha_doc, &resolved, &assets, &shaper, &icons)
+        .render_node(&NodeId::new("root"), &RasterOptions::default())
+        .expect("render alpha mask");
+    let alpha_svg = render_svg_to_rgba(
+        &export_svg(&alpha_doc, &NodeId::new("root"), &resolved, &shaper, &icons)
+            .expect("export alpha mask svg"),
+    );
+    let ar = pixel_at(&alpha_raster.image, 16, 16);
+    let asvg = pixel_at(&alpha_svg, 16, 16);
+    assert!((i32::from(ar[3]) - 128).abs() <= 2);
+    assert!((i32::from(asvg[3]) - 128).abs() <= 2);
+
+    let mut lum_doc = AkDesignDocument::default();
+    let mut lroot = make_node("lroot", NodeKind::Frame, 0.0, 0.0, 32.0, 32.0);
+    let mut lmask = make_node("lmask", NodeKind::Frame, 0.0, 0.0, 32.0, 32.0);
+    lmask.is_mask = true;
+    lmask.mask_kind = Some(MaskKind::Luminance);
+    let mut lblack = make_node("lblack", NodeKind::Rectangle, 0.0, 0.0, 16.0, 32.0);
+    lblack.fills.push(solid_paint(0.0, 0.0, 0.0, 1.0));
+    let mut lwhite = make_node("lwhite", NodeKind::Rectangle, 16.0, 0.0, 16.0, 32.0);
+    lwhite.fills.push(solid_paint(1.0, 1.0, 1.0, 1.0));
+    lmask.children = vec![lblack.id.clone(), lwhite.id.clone()];
+    let mut ltarget = make_node("ltarget", NodeKind::Rectangle, 0.0, 0.0, 32.0, 32.0);
+    ltarget.fills.push(solid_paint(0.0, 1.0, 0.0, 1.0));
+    lroot.children = vec![lmask.id.clone(), ltarget.id.clone()];
+    for n in [lroot, lmask, lblack, lwhite, ltarget] {
+        lum_doc.nodes.insert(n.id.clone(), n);
+    }
+    let lum_raster = Rasterizer::new(&lum_doc, &resolved, &assets, &shaper, &icons)
+        .render_node(&NodeId::new("lroot"), &RasterOptions::default())
+        .expect("render luminance mask");
+    let lum_svg = render_svg_to_rgba(
+        &export_svg(&lum_doc, &NodeId::new("lroot"), &resolved, &shaper, &icons)
+            .expect("export luminance mask svg"),
+    );
+    assert_eq!(pixel_at(&lum_raster.image, 8, 16)[3], 0);
+    assert_eq!(pixel_at(&lum_raster.image, 24, 16), [0, 255, 0, 255]);
+    assert_eq!(pixel_at(&lum_svg, 8, 16)[3], 0);
+    assert_eq!(pixel_at(&lum_svg, 24, 16), [0, 255, 0, 255]);
+
+    let mut vec_doc = AkDesignDocument::default();
+    let mut vroot = make_node("vroot", NodeKind::Frame, 0.0, 0.0, 32.0, 32.0);
+    let mut vmask = make_node("vmask", NodeKind::Ellipse, 0.0, 0.0, 32.0, 32.0);
+    vmask.is_mask = true;
+    vmask.mask_kind = Some(MaskKind::Vector);
+    let mut vtarget = make_node("vtarget", NodeKind::Rectangle, 0.0, 0.0, 32.0, 32.0);
+    vtarget.fills.push(solid_paint(0.0, 0.0, 1.0, 1.0));
+    let mut zero_mask = make_node("zmask", NodeKind::Rectangle, 0.0, 0.0, 32.0, 32.0);
+    zero_mask.is_mask = true;
+    zero_mask.mask_kind = Some(MaskKind::Alpha);
+    zero_mask.opacity = 0.0;
+    zero_mask.fills.push(solid_paint(1.0, 1.0, 1.0, 1.0));
+    let mut hidden_after = make_node("after", NodeKind::Rectangle, 0.0, 0.0, 32.0, 32.0);
+    hidden_after.fills.push(solid_paint(1.0, 1.0, 0.0, 1.0));
+    vroot.children = vec![
+        vmask.id.clone(),
+        vtarget.id.clone(),
+        zero_mask.id.clone(),
+        hidden_after.id.clone(),
+    ];
+    for n in [vroot, vmask, vtarget, zero_mask, hidden_after] {
+        vec_doc.nodes.insert(n.id.clone(), n);
+    }
+    let vec_raster = Rasterizer::new(&vec_doc, &resolved, &assets, &shaper, &icons)
+        .render_node(&NodeId::new("vroot"), &RasterOptions::default())
+        .expect("render vector + zero opacity mask");
+    let vec_svg = render_svg_to_rgba(
+        &export_svg(&vec_doc, &NodeId::new("vroot"), &resolved, &shaper, &icons)
+            .expect("export vector + zero opacity mask svg"),
+    );
+    assert_eq!(pixel_at(&vec_raster.image, 16, 16), [0, 0, 255, 255]);
+    assert_eq!(pixel_at(&vec_raster.image, 0, 0)[3], 0);
+    assert_eq!(pixel_at(&vec_svg, 16, 16), [0, 0, 255, 255]);
+    assert_eq!(pixel_at(&vec_svg, 0, 0)[3], 0);
+}
+
+#[test]
+fn pass_through_layer_blur_blends_against_external_backdrop() {
+    let shaper = MockTextShaper::new();
+    let assets = MockAssets::new();
+    let icons = MockIcons;
+    let resolved = ResolvedView::default();
+
+    let mut doc = AkDesignDocument::default();
+    let mut root = make_node("root", NodeKind::Frame, 0.0, 0.0, 32.0, 32.0);
+    root.fills.push(solid_paint(1.0, 0.0, 0.0, 1.0));
+
+    let mut grp = make_node("grp", NodeKind::Group, 0.0, 0.0, 32.0, 32.0);
+    grp.blend_mode = BlendMode::PassThrough;
+    grp.effects.push(Effect {
+        visible: true,
+        blend_mode: BlendMode::Normal,
+        kind: EffectKind::LayerBlur { radius: 4.0 },
+    });
+
+    let mut child = make_node("child", NodeKind::Rectangle, 0.0, 0.0, 32.0, 32.0);
+    child.blend_mode = BlendMode::Multiply;
+    child.fills.push(solid_paint(0.0, 0.0, 1.0, 1.0));
+
+    grp.children = vec![child.id.clone()];
+    root.children = vec![grp.id.clone()];
+    doc.nodes.insert(root.id.clone(), root);
+    doc.nodes.insert(grp.id.clone(), grp);
+    doc.nodes.insert(child.id.clone(), child);
+
+    let r = Rasterizer::new(&doc, &resolved, &assets, &shaper, &icons);
+    let out = r
+        .render_node(&NodeId::new("root"), &RasterOptions::default())
+        .expect("render pass-through layer blur");
+    let center = pixel_at(&out.image, 16, 16);
+    assert!(center[0] <= 5);
+    assert!(center[1] <= 5);
+    assert!(center[2] <= 5);
+    assert_eq!(center[3], 255);
+}
+
+#[test]
+fn text_path_prepared_glyphs_render_pixels_and_missing_face_falls_back() {
+    let shaper = MockTextShaper::new();
+    let assets = MockAssets::new();
+    let icons = MockIcons;
+    let resolved = ResolvedView::default();
+
+    let mut doc = AkDesignDocument::default();
+    let mut tp = make_node("tp-prep", NodeKind::TextPath, 0.0, 0.0, 80.0, 32.0);
+    let text_data = TextData {
+        content: "AgM".to_owned(),
+        default_style: TextStyle {
+            font: FontSpec {
+                family: "Inter".to_owned(),
+                style: "Regular".to_owned(),
+                weight: 400,
+                italic: false,
+            },
+            font_size: 20.0,
+            color: Some(ColorRgba::new(1.0, 0.0, 0.0, 1.0)),
+            ..TextStyle::default()
+        },
+        ..TextData::default()
+    };
+    let shaped = shaper
+        .shape_text(&text_data, Some(80.0), Some(32.0))
+        .expect("shape prepared text");
+    tp.text = Some(text_data);
+    doc.nodes.insert(tp.id.clone(), tp);
+
+    let mut valid_prepared = PreparedRenderData::default();
+    valid_prepared.geometries.insert(
+        OccurrenceId::new("tp-prep"),
+        CompiledGeometry {
+            node_id: OccurrenceId::new("tp-prep"),
+            layout: LayoutBox::default(),
+            derived_text: Some(shaped.clone()),
+        },
+    );
+    valid_prepared.font_faces.insert(
+        "inter#0".to_owned(),
+        FontFaceData {
+            face_id: "inter#0".to_owned(),
+            family: "Inter".to_owned(),
+            face_index: 0,
+            bytes: INTER_FONT_TTF.to_vec(),
+        },
+    );
+
+    let count_red = |img: &RgbaImage| -> usize {
+        img.pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[0] > 180 && px[3] > 100)
+            .count()
+    };
+
+    let out_valid = Rasterizer::new(&doc, &resolved, &assets, &shaper, &icons)
+        .with_prepared(&valid_prepared)
+        .render_node(&NodeId::new("tp-prep"), &RasterOptions::default())
+        .expect("render valid prepared text path");
+    assert!(
+        !out_valid
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "TextPathFallback")
+    );
+    assert!(count_red(&out_valid.image) > 10);
+
+    let mut broken_shaped = shaped;
+    broken_shaped.runs[0].face_id = "missing-face#0".to_owned();
+    let mut missing_prepared = PreparedRenderData::default();
+    missing_prepared.geometries.insert(
+        OccurrenceId::new("tp-prep"),
+        CompiledGeometry {
+            node_id: OccurrenceId::new("tp-prep"),
+            layout: LayoutBox::default(),
+            derived_text: Some(broken_shaped),
+        },
+    );
+
+    let out_fallback = Rasterizer::new(&doc, &resolved, &assets, &shaper, &icons)
+        .with_prepared(&missing_prepared)
+        .render_node(&NodeId::new("tp-prep"), &RasterOptions::default())
+        .expect("render missing face fallback text path");
+    assert!(
+        out_fallback
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "TextPathFallback")
+    );
+    assert!(count_red(&out_fallback.image) > 10);
+}
+
+#[test]
+fn svg_boolean_ops_rendered_pixel_coverage_including_evenodd_and_nested() {
+    let shaper = MockTextShaper::new();
+    let icons = MockIcons;
+    let resolved = ResolvedView::default();
+
+    let render_bool_svg = |op: BooleanOp| -> RgbaImage {
+        let mut doc = AkDesignDocument::default();
+        let mut bn = make_node("b", NodeKind::BooleanOperation, 0.0, 0.0, 30.0, 30.0);
+        bn.boolean_op = Some(op);
+        bn.fills.push(solid_paint(1.0, 0.0, 0.0, 1.0));
+        let a = make_node("a", NodeKind::Rectangle, 0.0, 0.0, 20.0, 30.0);
+        let b = make_node("c", NodeKind::Rectangle, 10.0, 0.0, 20.0, 30.0);
+        bn.children = vec![a.id.clone(), b.id.clone()];
+        doc.nodes.insert(a.id.clone(), a);
+        doc.nodes.insert(b.id.clone(), b);
+        doc.nodes.insert(bn.id.clone(), bn);
+        let svg = export_svg(&doc, &NodeId::new("b"), &resolved, &shaper, &icons)
+            .expect("export boolean svg");
+        render_svg_to_rgba(&svg)
+    };
+
+    let union_img = render_bool_svg(BooleanOp::Union);
+    assert_eq!(pixel_at(&union_img, 5, 15)[3], 255);
+    assert_eq!(pixel_at(&union_img, 15, 15)[3], 255);
+    assert_eq!(pixel_at(&union_img, 25, 15)[3], 255);
+
+    let sub_img = render_bool_svg(BooleanOp::Subtract);
+    assert_eq!(pixel_at(&sub_img, 5, 15)[3], 255);
+    assert_eq!(pixel_at(&sub_img, 15, 15)[3], 0);
+    assert_eq!(pixel_at(&sub_img, 25, 15)[3], 0);
+
+    let int_img = render_bool_svg(BooleanOp::Intersect);
+    assert_eq!(pixel_at(&int_img, 5, 15)[3], 0);
+    assert_eq!(pixel_at(&int_img, 15, 15)[3], 255);
+    assert_eq!(pixel_at(&int_img, 25, 15)[3], 0);
+
+    let mut excl_doc = AkDesignDocument::default();
+    let mut excl = make_node("excl", NodeKind::BooleanOperation, 0.0, 0.0, 30.0, 30.0);
+    excl.boolean_op = Some(BooleanOp::Exclude);
+    excl.fills.push(solid_paint(0.0, 0.5, 1.0, 1.0));
+    let mut ring = make_node("ring", NodeKind::Vector, 0.0, 0.0, 30.0, 30.0);
+    ring.vector = Some(VectorData {
+        winding_rule: Some("evenodd".to_owned()),
+        path_commands: vec![
+            "M 0 0 L 30 0 L 30 30 L 0 30 Z M 10 10 L 20 10 L 20 20 L 10 20 Z".to_owned(),
+        ],
+        ..VectorData::default()
+    });
+    let bar = make_node("bar", NodeKind::Rectangle, 12.0, 0.0, 6.0, 30.0);
+    excl.children = vec![ring.id.clone(), bar.id.clone()];
+    excl_doc.nodes.insert(ring.id.clone(), ring);
+    excl_doc.nodes.insert(bar.id.clone(), bar);
+    excl_doc.nodes.insert(excl.id.clone(), excl);
+
+    let excl_svg = export_svg(&excl_doc, &NodeId::new("excl"), &resolved, &shaper, &icons)
+        .expect("export exclude evenodd svg");
+    let excl_img = render_svg_to_rgba(&excl_svg);
+    assert_eq!(pixel_at(&excl_img, 5, 5)[3], 255);
+    assert_eq!(pixel_at(&excl_img, 15, 5)[3], 0);
+    assert_eq!(pixel_at(&excl_img, 15, 15)[3], 255);
+    assert_eq!(pixel_at(&excl_img, 11, 15)[3], 0);
+
+    let mut nested_doc = AkDesignDocument::default();
+    let mut outer = make_node("outer", NodeKind::BooleanOperation, 0.0, 0.0, 30.0, 30.0);
+    outer.boolean_op = Some(BooleanOp::Subtract);
+    outer.fills.push(solid_paint(0.2, 0.8, 0.3, 1.0));
+
+    let mut inner = make_node("inner", NodeKind::BooleanOperation, 0.0, 0.0, 30.0, 30.0);
+    inner.boolean_op = Some(BooleanOp::Union);
+    let na = make_node("na", NodeKind::Rectangle, 0.0, 0.0, 15.0, 30.0);
+    let nb = make_node("nb", NodeKind::Rectangle, 15.0, 0.0, 15.0, 30.0);
+    inner.children = vec![na.id.clone(), nb.id.clone()];
+
+    let nc = make_node("nc", NodeKind::Rectangle, 10.0, 10.0, 10.0, 10.0);
+    outer.children = vec![inner.id.clone(), nc.id.clone()];
+    for n in [outer, inner, na, nb, nc] {
+        nested_doc.nodes.insert(n.id.clone(), n);
+    }
+    let nested_svg = export_svg(
+        &nested_doc,
+        &NodeId::new("outer"),
+        &resolved,
+        &shaper,
+        &icons,
+    )
+    .expect("export nested boolean svg");
+    let nested_img = render_svg_to_rgba(&nested_svg);
+    assert_eq!(pixel_at(&nested_img, 5, 15)[3], 255);
+    assert_eq!(pixel_at(&nested_img, 25, 15)[3], 255);
+    assert_eq!(pixel_at(&nested_img, 15, 15)[3], 0);
+}
+
+#[test]
+fn cosmic_shaper_adapter_enforces_budget_before_font_alloc() {
+    let cosmic = CosmicTextShaper::new();
+    let assets = MockAssets::new();
+    let icons = MockIcons;
+    let resolved = ResolvedView::default();
+
+    let mut doc = AkDesignDocument::default();
+    let mut txt = make_node("txt", NodeKind::Text, 0.0, 0.0, 64.0, 24.0);
+    let text_data = TextData {
+        content: "Hello".to_owned(),
+        default_style: TextStyle {
+            font: FontSpec {
+                family: "Inter".to_owned(),
+                style: "Regular".to_owned(),
+                weight: 400,
+                italic: false,
+            },
+            font_size: 16.0,
+            color: Some(ColorRgba::new(1.0, 0.0, 0.0, 1.0)),
+            ..TextStyle::default()
+        },
+        ..TextData::default()
+    };
+    txt.text = Some(text_data);
+    doc.nodes.insert(txt.id.clone(), txt);
+
+    let shape_budget = RequestMemoryBudget::new(16 * 1024);
+    let shape_err = Rasterizer::new_with_cosmic_shaper(&doc, &resolved, &assets, &cosmic, &icons)
+        .render_node(
+            &NodeId::new("txt"),
+            &RasterOptions {
+                budget: shape_budget.clone(),
+                ..RasterOptions::default()
+            },
+        )
+        .expect_err("16 KiB budget must reject cosmic text shaping");
+    assert!(matches!(
+        shape_err,
+        DesignError::LimitExceeded {
+            limit: "MAX_PEAK_REQUEST_BYTES",
+            ..
+        }
+    ));
+    assert_eq!(shape_budget.current_bytes(), 0);
+
+    let font_budget = RequestMemoryBudget::new(64 * 1024);
+    assert!(INTER_FONT_TTF.len() > font_budget.limit_bytes());
+    let font_err = Rasterizer::new_with_cosmic_shaper(&doc, &resolved, &assets, &cosmic, &icons)
+        .render_node(
+            &NodeId::new("txt"),
+            &RasterOptions {
+                budget: font_budget.clone(),
+                ..RasterOptions::default()
+            },
+        )
+        .expect_err("64 KiB budget must pass shaping and reject font face allocation");
+    assert!(matches!(
+        font_err,
+        DesignError::LimitExceeded {
+            limit: "MAX_PEAK_REQUEST_BYTES",
+            ..
+        }
+    ));
+    assert!(font_budget.peak_bytes() > 64 * 24 * 4);
+    assert!(font_budget.peak_bytes() < INTER_FONT_TTF.len());
+    assert_eq!(font_budget.current_bytes(), 0);
+
+    let default_budget = RequestMemoryBudget::default();
+    let out = Rasterizer::new_with_cosmic_shaper(&doc, &resolved, &assets, &cosmic, &icons)
+        .render_node(
+            &NodeId::new("txt"),
+            &RasterOptions {
+                budget: default_budget.clone(),
+                ..RasterOptions::default()
+            },
+        )
+        .expect("render text with cosmic shaper");
+    let count_red_in_x = |img: &RgbaImage, x_min: u32, x_max: u32| -> usize {
+        let mut count = 0;
+        for y in 0..img.height {
+            for x in x_min.min(img.width)..x_max.min(img.width) {
+                let px = pixel_at(img, x, y);
+                if px[0] > 180 && px[3] > 100 {
+                    count += 1;
+                }
+            }
+        }
+        count
+    };
+    assert!(count_red_in_x(&out.image, 0, out.image.width) > 10);
+    assert_eq!(default_budget.current_bytes(), 0);
+
+    let mut prep_doc = AkDesignDocument::default();
+    let mut prep_txt = make_node("prep-txt", NodeKind::Text, 0.0, 0.0, 120.0, 32.0);
+    let prep_text_data = TextData {
+        content: "AgM".to_owned(),
+        default_style: TextStyle {
+            font: FontSpec {
+                family: "Inter".to_owned(),
+                style: "Regular".to_owned(),
+                weight: 400,
+                italic: false,
+            },
+            font_size: 16.0,
+            color: Some(ColorRgba::new(1.0, 0.0, 0.0, 1.0)),
+            ..TextStyle::default()
+        },
+        ..TextData::default()
+    };
+    let mut shifted = cosmic
+        .shape_text(&prep_text_data, Some(120.0), Some(32.0))
+        .expect("shape prepared baseline");
+    for run in &mut shifted.runs {
+        for g in &mut run.glyphs {
+            g.x += 50.0;
+        }
+    }
+    let face_id = shifted.runs[0].face_id.clone();
+    let face_data = cosmic.font_face(&face_id).expect("resolve Inter face data");
+    prep_txt.text = Some(prep_text_data);
+    prep_doc.nodes.insert(prep_txt.id.clone(), prep_txt);
+
+    let mut prepared = PreparedRenderData::default();
+    prepared.geometries.insert(
+        OccurrenceId::new("prep-txt"),
+        CompiledGeometry {
+            node_id: OccurrenceId::new("prep-txt"),
+            layout: LayoutBox {
+                width: 120.0,
+                height: 32.0,
+                ..LayoutBox::default()
+            },
+            derived_text: Some(shifted),
+        },
+    );
+    prepared.font_faces.insert(face_id, face_data);
+
+    let out_prepared =
+        Rasterizer::new_with_cosmic_shaper(&prep_doc, &resolved, &assets, &cosmic, &icons)
+            .with_prepared(&prepared)
+            .render_node(&NodeId::new("prep-txt"), &RasterOptions::default())
+            .expect("render valid prepared text");
+    assert_eq!(count_red_in_x(&out_prepared.image, 0, 40), 0);
+    assert!(count_red_in_x(&out_prepared.image, 45, 120) > 10);
+
+    let mut resized_resolved = ResolvedView::default();
+    resized_resolved.layout.insert(
+        OccurrenceId::new("prep-txt"),
+        LayoutBox {
+            width: 90.0,
+            height: 32.0,
+            ..LayoutBox::default()
+        },
+    );
+    let out_resized =
+        Rasterizer::new_with_cosmic_shaper(&prep_doc, &resized_resolved, &assets, &cosmic, &icons)
+            .with_prepared(&prepared)
+            .render_node(&NodeId::new("prep-txt"), &RasterOptions::default())
+            .expect("resized layout must ignore stale prepared glyphs");
+    assert!(count_red_in_x(&out_resized.image, 0, 40) > 10);
+
+    prepared.invalidated_nodes.insert(NodeId::new("prep-txt"));
+    let out_invalidated =
+        Rasterizer::new_with_cosmic_shaper(&prep_doc, &resolved, &assets, &cosmic, &icons)
+            .with_prepared(&prepared)
+            .render_node(&NodeId::new("prep-txt"), &RasterOptions::default())
+            .expect("invalidated prepared text must reshape freshly");
+    assert!(count_red_in_x(&out_invalidated.image, 0, 40) > 10);
+}
+
+#[test]
+fn standalone_nested_occurrence_honors_stored_world_transform_in_raster_and_svg() {
+    let shaper = MockTextShaper::new();
+    let assets = MockAssets::new();
+    let icons = MockIcons;
+
+    let mut doc = AkDesignDocument::default();
+    let mut parent = make_node("parent", NodeKind::Frame, 0.0, 0.0, 100.0, 100.0);
+    let mut child = make_node("child", NodeKind::Rectangle, 10.0, 20.0, 40.0, 20.0);
+    child.parent = Some(parent.id.clone());
+    child.fills.push(solid_paint(1.0, 0.0, 0.0, 1.0));
+    parent.children = vec![child.id.clone()];
+    doc.nodes.insert(parent.id.clone(), parent);
+    doc.nodes.insert(child.id.clone(), child);
+
+    let mut resolved = ResolvedView::default();
+    resolved.world_transforms.insert(
+        OccurrenceId::new("parent/child"),
+        Transform2D {
+            m00: 0.0,
+            m01: -2.0,
+            m02: 200.0,
+            m10: 2.0,
+            m11: 0.0,
+            m12: 50.0,
+        },
+    );
+
+    let raster = Rasterizer::new(&doc, &resolved, &assets, &shaper, &icons)
+        .render_node(&NodeId::new("child"), &RasterOptions::default())
+        .expect("render nested standalone child with scaled/rotated world transform");
+    assert_eq!(raster.image.width, 40);
+    assert_eq!(raster.image.height, 80);
+    assert_eq!(pixel_at(&raster.image, 20, 40), [255, 0, 0, 255]);
+    assert_eq!(pixel_at(&raster.image, 10, 70), [255, 0, 0, 255]);
+
+    let svg = export_svg(&doc, &NodeId::new("child"), &resolved, &shaper, &icons)
+        .expect("export nested standalone child svg");
+    let svg_img = render_svg_to_rgba(&svg);
+    assert_eq!(svg_img.width, 40);
+    assert_eq!(svg_img.height, 80);
+    assert_eq!(pixel_at(&svg_img, 20, 40), [255, 0, 0, 255]);
+    assert_eq!(pixel_at(&svg_img, 10, 70), [255, 0, 0, 255]);
+
+    let mut page_doc = AkDesignDocument::default();
+    let mut box_node = make_node("box", NodeKind::Rectangle, 0.0, 0.0, 20.0, 10.0);
+    box_node.fills.push(solid_paint(0.0, 1.0, 0.0, 1.0));
+    page_doc.nodes.insert(box_node.id.clone(), box_node);
+    page_doc.pages.push(PageMeta {
+        id: NodeId::new("page-wt"),
+        name: "WT".to_owned(),
+        background: None,
+        root_children: vec![NodeId::new("box")],
+    });
+    let mut page_resolved = ResolvedView::default();
+    page_resolved.world_transforms.insert(
+        OccurrenceId::new("box"),
+        Transform2D {
+            m00: 0.0,
+            m01: -2.0,
+            m02: 100.0,
+            m10: 2.0,
+            m11: 0.0,
+            m12: 30.0,
+        },
+    );
+    let page_raster = Rasterizer::new(&page_doc, &page_resolved, &assets, &shaper, &icons)
+        .render_node(&NodeId::new("page-wt"), &RasterOptions::default())
+        .expect("render page with stored root world transform");
+    let page_svg_img = render_svg_to_rgba(
+        &export_svg(
+            &page_doc,
+            &NodeId::new("page-wt"),
+            &page_resolved,
+            &shaper,
+            &icons,
+        )
+        .expect("export page svg with stored root world transform"),
+    );
+    assert_eq!(page_raster.image.width, 20);
+    assert_eq!(page_raster.image.height, 40);
+    assert_eq!(pixel_at(&page_raster.image, 10, 20), [0, 255, 0, 255]);
+    assert_eq!(page_svg_img.width, 20);
+    assert_eq!(page_svg_img.height, 40);
+    assert_eq!(pixel_at(&page_svg_img, 10, 20), [0, 255, 0, 255]);
+}
+
+#[test]
+fn pass_through_blur_preserves_external_edge_and_scales_bg_blur_with_opacity() {
+    let shaper = MockTextShaper::new();
+    let assets = MockAssets::new();
+    let icons = MockIcons;
+    let resolved = ResolvedView::default();
+
+    let mut doc = AkDesignDocument::default();
+    let mut root = make_node("root", NodeKind::Frame, 0.0, 0.0, 48.0, 48.0);
+    root.clips_content = true;
+    let mut bg_left = make_node("bg-l", NodeKind::Rectangle, 0.0, 0.0, 24.0, 48.0);
+    bg_left.fills.push(solid_paint(0.0, 0.0, 0.0, 1.0));
+    let mut bg_right = make_node("bg-r", NodeKind::Rectangle, 24.0, 0.0, 24.0, 48.0);
+    bg_right.fills.push(solid_paint(1.0, 1.0, 1.0, 1.0));
+
+    let mut grp = make_node("grp", NodeKind::Group, 2.0, 2.0, 10.0, 10.0);
+    grp.blend_mode = BlendMode::PassThrough;
+    grp.opacity = 0.5;
+    grp.effects.push(Effect {
+        visible: true,
+        blend_mode: BlendMode::Normal,
+        kind: EffectKind::LayerBlur { radius: 4.0 },
+    });
+    let mut child = make_node("child", NodeKind::Rectangle, 0.0, 0.0, 10.0, 10.0);
+    child.fills.push(solid_paint(1.0, 0.0, 0.0, 1.0));
+    grp.children = vec![child.id.clone()];
+    root.children = vec![bg_left.id.clone(), bg_right.id.clone(), grp.id.clone()];
+    for n in [root, bg_left, bg_right, grp, child] {
+        doc.nodes.insert(n.id.clone(), n);
+    }
+
+    let out = Rasterizer::new(&doc, &resolved, &assets, &shaper, &icons)
+        .render_node(&NodeId::new("root"), &RasterOptions::default())
+        .expect("render pass-through layer blur beside hard edge");
+    assert_eq!(pixel_at(&out.image, 23, 24), [0, 0, 0, 255]);
+    assert_eq!(pixel_at(&out.image, 24, 24), [255, 255, 255, 255]);
+    assert!(pixel_at(&out.image, 6, 6)[0] > 60);
+
+    let mut white_mul_doc = AkDesignDocument::default();
+    let mut wm_root = make_node("wm-root", NodeKind::Frame, 0.0, 0.0, 48.0, 48.0);
+    wm_root.clips_content = true;
+    let mut wm_left = make_node("wm-l", NodeKind::Rectangle, 0.0, 0.0, 24.0, 48.0);
+    wm_left.fills.push(solid_paint(0.0, 0.0, 0.0, 1.0));
+    let mut wm_right = make_node("wm-r", NodeKind::Rectangle, 24.0, 0.0, 24.0, 48.0);
+    wm_right.fills.push(solid_paint(1.0, 1.0, 1.0, 1.0));
+    let mut wm_grp = make_node("wm-grp", NodeKind::Group, 8.0, 8.0, 32.0, 32.0);
+    wm_grp.blend_mode = BlendMode::PassThrough;
+    wm_grp.effects.push(Effect {
+        visible: true,
+        blend_mode: BlendMode::Normal,
+        kind: EffectKind::LayerBlur { radius: 8.0 },
+    });
+    let mut wm_child = make_node("wm-child", NodeKind::Rectangle, 0.0, 0.0, 32.0, 32.0);
+    wm_child.blend_mode = BlendMode::Multiply;
+    wm_child.fills.push(solid_paint(1.0, 1.0, 1.0, 1.0));
+    wm_grp.children = vec![wm_child.id.clone()];
+    wm_root.children = vec![wm_left.id.clone(), wm_right.id.clone(), wm_grp.id.clone()];
+    for n in [wm_root, wm_left, wm_right, wm_grp, wm_child] {
+        white_mul_doc.nodes.insert(n.id.clone(), n);
+    }
+    let wm_out = Rasterizer::new(&white_mul_doc, &resolved, &assets, &shaper, &icons)
+        .render_node(&NodeId::new("wm-root"), &RasterOptions::default())
+        .expect("render white multiply child straddling hard edge");
+    assert_eq!(pixel_at(&wm_out.image, 23, 24), [0, 0, 0, 255]);
+    assert_eq!(pixel_at(&wm_out.image, 24, 24), [255, 255, 255, 255]);
+
+    let render_bg_blur = |opacity: f32| -> RgbaImage {
+        let mut bg_doc = AkDesignDocument::default();
+        let mut r = make_node("r", NodeKind::Frame, 0.0, 0.0, 40.0, 40.0);
+        let mut left = make_node("l", NodeKind::Rectangle, 0.0, 0.0, 20.0, 40.0);
+        left.fills.push(solid_paint(1.0, 0.0, 0.0, 1.0));
+        let mut right = make_node("ri", NodeKind::Rectangle, 20.0, 0.0, 20.0, 40.0);
+        right.fills.push(solid_paint(0.0, 0.0, 1.0, 1.0));
+        let mut glass = make_node("glass", NodeKind::Frame, 10.0, 10.0, 20.0, 20.0);
+        glass.blend_mode = BlendMode::PassThrough;
+        glass.opacity = opacity;
+        glass.effects.push(Effect {
+            visible: true,
+            blend_mode: BlendMode::Normal,
+            kind: EffectKind::BackgroundBlur { radius: 8.0 },
+        });
+        r.children = vec![left.id.clone(), right.id.clone(), glass.id.clone()];
+        for n in [r, left, right, glass] {
+            bg_doc.nodes.insert(n.id.clone(), n);
+        }
+        Rasterizer::new(&bg_doc, &resolved, &assets, &shaper, &icons)
+            .render_node(&NodeId::new("r"), &RasterOptions::default())
+            .expect("render background blur pass-through")
+            .image
+    };
+
+    let full_blur = render_bg_blur(1.0);
+    let low_blur = render_bg_blur(0.2);
+    let blue_full = pixel_at(&full_blur, 19, 20)[2];
+    let blue_low = pixel_at(&low_blur, 19, 20)[2];
+    assert!(blue_full > 40);
+    assert!(blue_low > 0);
+    assert!(u16::from(blue_low) * 2 < u16::from(blue_full));
+}
+
+#[test]
+fn svg_nested_right_exclude_stays_linear_bounded() {
+    let shaper = MockTextShaper::new();
+    let icons = MockIcons;
+    let resolved = ResolvedView::default();
+
+    let mut doc = AkDesignDocument::default();
+    let levels = 12usize;
+    let leaf = make_node(
+        &format!("r-{levels}"),
+        NodeKind::Rectangle,
+        24.0,
+        0.0,
+        16.0,
+        40.0,
+    );
+    let mut prev_id = leaf.id.clone();
+    doc.nodes.insert(leaf.id.clone(), leaf);
+
+    for i in (0..levels).rev() {
+        let rect = make_node(
+            &format!("r-{i}"),
+            NodeKind::Rectangle,
+            (i as f32) * 2.0,
+            0.0,
+            12.0,
+            40.0,
+        );
+        let mut excl = make_node(
+            &format!("e-{i}"),
+            NodeKind::BooleanOperation,
+            0.0,
+            0.0,
+            40.0,
+            40.0,
+        );
+        excl.boolean_op = Some(BooleanOp::Exclude);
+        if i == 0 {
+            excl.fills.push(solid_paint(0.1, 0.5, 0.9, 1.0));
+        }
+        excl.children = vec![rect.id.clone(), prev_id];
+        prev_id = excl.id.clone();
+        doc.nodes.insert(rect.id.clone(), rect);
+        doc.nodes.insert(excl.id.clone(), excl);
+    }
+
+    let svg = export_svg(&doc, &NodeId::new("e-0"), &resolved, &shaper, &icons)
+        .expect("export 12-level right-nested exclude svg");
+    let mask_count = svg.matches("<mask ").count();
+    assert!(
+        mask_count < 100,
+        "expected linear mask count, got {mask_count}"
+    );
+    roxmltree::Document::parse(&svg).expect("valid XML");
+    let rendered = render_svg_to_rgba(&svg);
+    assert_eq!(rendered.width, 40);
+    assert_eq!(rendered.height, 40);
+    assert_eq!(pixel_at(&rendered, 0, 20)[3], 255);
+    assert_eq!(pixel_at(&rendered, 2, 20)[3], 0);
+    assert_eq!(pixel_at(&rendered, 4, 20)[3], 255);
+    assert_eq!(pixel_at(&rendered, 38, 20)[3], 255);
 }

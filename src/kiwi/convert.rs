@@ -2,6 +2,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use cosmic_text::skrifa::{
+    FontRef, GlyphId, MetadataProvider, Tag,
+    instance::Size as SkrifaSize,
+    outline::{DrawSettings, OutlinePen},
+};
 use sha2::{Digest, Sha256};
 
 use crate::error::{DesignError, DesignResult};
@@ -10,32 +15,40 @@ use crate::ir::{
     AkDesignDocument, Align, AssetSnapshot, AssetStore, AutoLayout, BlendMode, BooleanOp,
     ColorRgba, ComponentPropDef, ComponentPropType, ConstraintAxis, Constraints, CornerRadii,
     DerivedTextSnapshot, DocumentColorProfile, Effect, EffectKind, EllipseArc, FieldPresenceMask,
-    FontFaceData, FontSpec, GradientStop, GridPlacement, ImageFilters, ImageScaleMode,
+    FontFaceData, FontSpec, GradientStop, GridPlacement, GridTrack, ImageFilters, ImageScaleMode,
     InstanceOverride, Justify, LayoutMode, LetterSpacing, LineHeight, ListStyle, MaskKind, NodeId,
     NodeKind, NodeRecord, OccurrenceId, OverrideValue, Padding, PageMeta, Paint, PaintKind,
     PluginDataRecord, PreparedRenderData, PreservedFigData, RawBlobRef, SavedLayoutGeometry,
     ShapedText, SharedStyle, SharedStyleKind, SizingMode, SourceId, Stroke, StrokeAlign, StrokeCap,
     StrokeJoin, StrokeWeights, TextAlign, TextAlignVertical, TextAutoResize, TextCase, TextData,
     TextDecoration, TextRun, TextStyle, Transform2D, VariableBindings, VariableCollection,
-    VariableDef, VariableMode, VariableType, VariableValue, VectorData, WireGuid,
+    VariableDef, VariableMode, VariableType, VariableValue, VectorData, WireGuid, normalize_f32,
 };
 use crate::kiwi::schema_table::{
-    KiwiFieldType, KiwiSchema, KiwiValue, decode_binary_schema, decode_message, default_fig_schema,
-    encode_message, json_to_kiwi_for_field, json_to_kiwi_for_type, kiwi_to_json,
+    KiwiFieldType, KiwiSchema, KiwiValue, decode_binary_schema_with_budget,
+    decode_message_with_budget, default_fig_schema, encode_message, json_to_kiwi_for_field,
+    json_to_kiwi_for_type, kiwi_to_json,
 };
 use crate::kiwi::wire::{
-    FIG_KIWI_DEFAULT_VERSION, FigContainerKind, ZipWriteEntry, decode_fig_container,
-    encode_fig_container, is_zip_archive, read_zip_archive, write_zip_archive,
+    FIG_KIWI_DEFAULT_VERSION, FigContainer, FigContainerKind, ZipWriteEntry,
+    decode_fig_container_with_budget, encode_fig_container_with_budget, is_zip_archive,
+    read_zip_archive_with_budget, reserve_additional, write_zip_archive_with_budget,
 };
-use crate::limits::{MAX_FIG_INPUT_BYTES, MAX_NODE_CHANGES};
+use crate::layout::{build_local_transform2d, compose_transform2d};
+use crate::limits::{
+    MAX_FIG_INPUT_BYTES, MAX_NODE_CHANGES, MemoryReservation, RequestMemoryBudget,
+};
+use crate::split_io::populate_baseline_digests;
 
 const AKORT_PLUGIN_ID: &str = "akort.design";
+const SHARED_PLUGIN_DATA_PREFIX: &str = "shared_plugin_data_";
 const AKORT_SEMANTIC_ID_KEY: &str = "semantic_id";
 const AKORT_NODE_KIND_KEY: &str = "node_kind";
 const AKORT_ICON_NAME_KEY: &str = "icon_name";
 const AKORT_IMAGE_ASSET_KEY: &str = "image_asset";
 const AKORT_SLOT_NAME_KEY: &str = "slot_name";
 const AKORT_OVERRIDES_KEY: &str = "instance_overrides";
+const AKORT_FLIP_KEY: &str = "flip";
 const PAINT_FILTER_CONTRAST_SCALE: f32 = 0.3;
 
 // Valid minimal 1x1 transparent PNG so generated .fig archives always carry a deterministic thumbnail.
@@ -111,6 +124,12 @@ const MODELED_NODE_CHANGE_FIELDS: &[&str] = &[
     "bordersTakeSpace",
     "minSize",
     "maxSize",
+    "gridRows",
+    "gridColumns",
+    "gridRowsSizing",
+    "gridColumnsSizing",
+    "gridRowAnchor",
+    "gridColumnAnchor",
     "gridRowSpan",
     "gridColumnSpan",
     "gridRowGap",
@@ -163,6 +182,7 @@ const MODELED_NODE_CHANGE_FIELDS: &[&str] = &[
     "description",
     "documentColorProfile",
     "pluginData",
+    "sharedPluginData",
     "internalOnly",
 ];
 
@@ -545,7 +565,7 @@ fn synthesize_font_style(font: &FontSpec) -> String {
     }
 }
 
-fn decode_commands_blob(blob: &[u8]) -> Option<String> {
+pub fn decode_commands_blob(blob: &[u8]) -> Option<String> {
     let mut pos = 0_usize;
     let mut parts = Vec::new();
     let read_f32 = |buf: &[u8], off: &mut usize| -> Option<f32> {
@@ -776,7 +796,27 @@ fn make_variable_alias_data(var_guid: WireGuid, resolved_type: &str) -> KiwiValu
     KiwiValue::Object(vd)
 }
 
-fn paint_from_kiwi(p: &KiwiValue, var_guid_to_token: &BTreeMap<WireGuid, String>) -> Paint {
+fn resolve_imported_image_hash(
+    wire_hex: &str,
+    wire_to_sha256: &BTreeMap<String, String>,
+) -> String {
+    let lower = wire_hex.to_ascii_lowercase();
+    wire_to_sha256.get(&lower).cloned().unwrap_or(lower)
+}
+
+fn resolve_export_image_wire_key(
+    asset_hash: &str,
+    sha256_to_wire: &BTreeMap<String, String>,
+) -> String {
+    let lower = asset_hash.to_ascii_lowercase();
+    sha256_to_wire.get(&lower).cloned().unwrap_or(lower)
+}
+
+fn paint_from_kiwi(
+    p: &KiwiValue,
+    var_guid_to_token: &BTreeMap<WireGuid, String>,
+    wire_to_sha256: &BTreeMap<String, String>,
+) -> Paint {
     let visible = p
         .field("visible")
         .and_then(KiwiValue::as_bool)
@@ -891,7 +931,7 @@ fn paint_from_kiwi(p: &KiwiValue, var_guid_to_token: &BTreeMap<WireGuid, String>
                 .field("image")
                 .and_then(|img| img.field("hash"))
                 .and_then(KiwiValue::as_bytes)
-                .map(hex::encode)
+                .map(|b| resolve_imported_image_hash(&hex::encode(b), wire_to_sha256))
                 .unwrap_or_default();
             let scale_mode = match p.field("imageScaleMode").and_then(KiwiValue::as_str) {
                 Some("FIT") => ImageScaleMode::Fit,
@@ -951,7 +991,7 @@ fn paint_from_kiwi(p: &KiwiValue, var_guid_to_token: &BTreeMap<WireGuid, String>
                 .field("image")
                 .and_then(|v| v.field("hash"))
                 .and_then(KiwiValue::as_bytes)
-                .map(hex::encode);
+                .map(|b| resolve_imported_image_hash(&hex::encode(b), wire_to_sha256));
             PaintKind::Video {
                 video_hash,
                 poster_hash,
@@ -987,6 +1027,7 @@ fn paint_to_kiwi(
     paint: &Paint,
     schema: &KiwiSchema,
     resolve_var_guid: &dyn Fn(&str) -> Option<(WireGuid, VariableType)>,
+    sha256_to_wire: &BTreeMap<String, String>,
 ) -> KiwiValue {
     let mut map = BTreeMap::new();
     map.insert("opacity".to_owned(), KiwiValue::Float(paint.opacity));
@@ -1061,10 +1102,11 @@ fn paint_to_kiwi(
             filters,
         } => {
             map.insert("type".to_owned(), KiwiValue::enum_named("IMAGE"));
+            let wire_key = resolve_export_image_wire_key(asset_hash, sha256_to_wire);
             let mut img = BTreeMap::new();
             img.insert(
                 "hash".to_owned(),
-                KiwiValue::Bytes(hex_or_utf8_bytes(asset_hash)),
+                KiwiValue::Bytes(hex_or_utf8_bytes(&wire_key)),
             );
             map.insert("image".to_owned(), KiwiValue::Object(img));
             let mode_str = match scale_mode {
@@ -1123,10 +1165,11 @@ fn paint_to_kiwi(
             );
             map.insert("video".to_owned(), KiwiValue::Object(vid));
             if let Some(poster) = poster_hash {
+                let wire_poster = resolve_export_image_wire_key(poster, sha256_to_wire);
                 let mut img = BTreeMap::new();
                 img.insert(
                     "hash".to_owned(),
-                    KiwiValue::Bytes(hex_or_utf8_bytes(poster)),
+                    KiwiValue::Bytes(hex_or_utf8_bytes(&wire_poster)),
                 );
                 map.insert("image".to_owned(), KiwiValue::Object(img));
             }
@@ -1424,6 +1467,7 @@ fn text_style_from_nc(
     nc: &KiwiValue,
     base: &TextStyle,
     var_guid_to_token: &BTreeMap<WireGuid, String>,
+    wire_to_sha256: &BTreeMap<String, String>,
 ) -> TextStyle {
     let mut style = base.clone();
     if let Some(fn_obj) = nc.field("fontName") {
@@ -1465,7 +1509,7 @@ fn text_style_from_nc(
     if let Some(paints) = nc.field("fillPaints").and_then(KiwiValue::as_array)
         && let Some(first) = paints.first()
     {
-        let converted = paint_from_kiwi(first, var_guid_to_token);
+        let converted = paint_from_kiwi(first, var_guid_to_token, wire_to_sha256);
         if let PaintKind::Solid { color, token_ref } = converted.kind {
             style.color = Some(color);
             style.color_token = token_ref;
@@ -1494,8 +1538,13 @@ fn text_style_from_nc(
     style
 }
 
-fn text_data_from_nc(nc: &KiwiValue, var_guid_to_token: &BTreeMap<WireGuid, String>) -> TextData {
-    let default_style = text_style_from_nc(nc, &TextStyle::default(), var_guid_to_token);
+fn text_data_from_nc(
+    nc: &KiwiValue,
+    var_guid_to_token: &BTreeMap<WireGuid, String>,
+    wire_to_sha256: &BTreeMap<String, String>,
+) -> TextData {
+    let default_style =
+        text_style_from_nc(nc, &TextStyle::default(), var_guid_to_token, wire_to_sha256);
     let td = nc.field("textData");
     let content = td
         .and_then(|t| t.field("characters"))
@@ -1518,7 +1567,7 @@ fn text_data_from_nc(nc: &KiwiValue, var_guid_to_token: &BTreeMap<WireGuid, Stri
             }
             override_map.insert(
                 sid,
-                text_style_from_nc(entry, &default_style, var_guid_to_token),
+                text_style_from_nc(entry, &default_style, var_guid_to_token, wire_to_sha256),
             );
         }
     }
@@ -1651,38 +1700,124 @@ fn emit_ot_features(
     }
 }
 
-fn plugin_data_from_nc(nc: &KiwiValue) -> Vec<PluginDataRecord> {
-    let Some(items) = nc.field("pluginData").and_then(KiwiValue::as_array) else {
-        return Vec::new();
-    };
-    let mut seen = BTreeSet::new();
-    let mut out = Vec::new();
-    for item in items {
-        let plugin_id = item
-            .field("pluginID")
-            .and_then(KiwiValue::as_str)
-            .unwrap_or("")
-            .to_owned();
-        let key = item
-            .field("key")
-            .and_then(KiwiValue::as_str)
-            .unwrap_or("")
-            .to_owned();
-        let value = item
-            .field("value")
-            .and_then(KiwiValue::as_str)
-            .unwrap_or("")
-            .to_owned();
-        let triple = (plugin_id.clone(), key.clone(), value.clone());
-        if seen.insert(triple) {
-            out.push(PluginDataRecord {
-                plugin_id,
-                key,
-                value,
-            });
+fn extract_plugin_and_shared_data(
+    nc: &KiwiValue,
+) -> (
+    Vec<PluginDataRecord>,
+    BTreeMap<String, BTreeMap<String, String>>,
+) {
+    let mut plugins = Vec::new();
+    let mut shared: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+
+    if let Some(items) = nc.field("pluginData").and_then(KiwiValue::as_array) {
+        for item in items {
+            let plugin_id = item
+                .field("pluginID")
+                .and_then(KiwiValue::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let key = item
+                .field("key")
+                .and_then(KiwiValue::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let value = item
+                .field("value")
+                .and_then(KiwiValue::as_str)
+                .unwrap_or("")
+                .to_owned();
+            if let Some(ns) = plugin_id.strip_prefix(SHARED_PLUGIN_DATA_PREFIX)
+                && !ns.is_empty()
+            {
+                let ns_map = shared.entry(ns.to_owned()).or_default();
+                match ns_map.entry(key) {
+                    std::collections::btree_map::Entry::Occupied(occ) => {
+                        plugins.push(PluginDataRecord {
+                            plugin_id,
+                            key: occ.key().clone(),
+                            value,
+                        });
+                    }
+                    std::collections::btree_map::Entry::Vacant(vac) => {
+                        vac.insert(value);
+                    }
+                }
+            } else {
+                plugins.push(PluginDataRecord {
+                    plugin_id,
+                    key,
+                    value,
+                });
+            }
         }
     }
-    out
+
+    if let Some(spd) = nc.field("sharedPluginData") {
+        if let Some(items) = spd.as_array() {
+            for item in items {
+                let ns = item
+                    .field("namespace")
+                    .or_else(|| item.field("pluginID"))
+                    .and_then(KiwiValue::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let key = item
+                    .field("key")
+                    .and_then(KiwiValue::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let value = item
+                    .field("value")
+                    .and_then(KiwiValue::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                if !ns.is_empty() {
+                    shared.entry(ns).or_default().insert(key, value);
+                }
+            }
+        } else if let Some(obj) = spd.as_object() {
+            if let Some(entries) = obj.get("entries").and_then(KiwiValue::as_array) {
+                for item in entries {
+                    let ns = item
+                        .field("namespace")
+                        .or_else(|| item.field("pluginID"))
+                        .and_then(KiwiValue::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let key = item
+                        .field("key")
+                        .and_then(KiwiValue::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let value = item
+                        .field("value")
+                        .and_then(KiwiValue::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    if !ns.is_empty() {
+                        shared.entry(ns).or_default().insert(key, value);
+                    }
+                }
+            } else {
+                for (ns, kv_val) in obj {
+                    if let Some(kv_map) = kv_val.as_object() {
+                        let ns_entry = shared.entry(ns.clone()).or_default();
+                        for (k, v) in kv_map {
+                            if let Some(s) = v.as_str() {
+                                ns_entry.insert(k.clone(), s.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    (plugins, shared)
+}
+
+fn plugin_data_from_nc(nc: &KiwiValue) -> Vec<PluginDataRecord> {
+    extract_plugin_and_shared_data(nc).0
 }
 
 fn plugin_data_to_kiwi(records: &[PluginDataRecord]) -> KiwiValue {
@@ -1700,6 +1835,109 @@ fn plugin_data_to_kiwi(records: &[PluginDataRecord]) -> KiwiValue {
         })
         .collect();
     KiwiValue::Array(items)
+}
+
+fn shared_plugin_data_entries_to_kiwi(
+    shared: &BTreeMap<String, BTreeMap<String, String>>,
+    ns_field_name: &str,
+) -> Vec<KiwiValue> {
+    let mut items = Vec::new();
+    for (ns, kv) in shared {
+        for (k, v) in kv {
+            let mut m = BTreeMap::new();
+            m.insert(ns_field_name.to_owned(), KiwiValue::String(ns.clone()));
+            m.insert("key".to_owned(), KiwiValue::String(k.clone()));
+            m.insert("value".to_owned(), KiwiValue::String(v.clone()));
+            items.push(KiwiValue::Object(m));
+        }
+    }
+    items
+}
+
+fn shared_plugin_data_for_schema(
+    shared: &BTreeMap<String, BTreeMap<String, String>>,
+    schema: &KiwiSchema,
+) -> Option<KiwiValue> {
+    let field = schema.field_of("NodeChange", "sharedPluginData")?;
+    let KiwiFieldType::Named(target_name) = field.field_type.as_ref()? else {
+        return None;
+    };
+    let target_def = schema.definition(target_name).ok()?;
+    if field.is_array {
+        let ns_field = if target_def.fields_by_name.contains_key("namespace") {
+            "namespace"
+        } else if target_def.fields_by_name.contains_key("pluginID") {
+            "pluginID"
+        } else {
+            return None;
+        };
+        if !target_def.fields_by_name.contains_key("key")
+            || !target_def.fields_by_name.contains_key("value")
+        {
+            return None;
+        }
+        return Some(KiwiValue::Array(shared_plugin_data_entries_to_kiwi(
+            shared, ns_field,
+        )));
+    }
+    if let Some(&entries_idx) = target_def.fields_by_name.get("entries") {
+        let entries_field = &target_def.fields[entries_idx];
+        if entries_field.is_array
+            && let Some(KiwiFieldType::Named(elem_name)) = entries_field.field_type.as_ref()
+            && let Ok(elem_def) = schema.definition(elem_name)
+        {
+            let ns_field = if elem_def.fields_by_name.contains_key("namespace") {
+                "namespace"
+            } else if elem_def.fields_by_name.contains_key("pluginID") {
+                "pluginID"
+            } else {
+                return None;
+            };
+            if elem_def.fields_by_name.contains_key("key")
+                && elem_def.fields_by_name.contains_key("value")
+            {
+                let mut wrapper = BTreeMap::new();
+                wrapper.insert(
+                    "entries".to_owned(),
+                    KiwiValue::Array(shared_plugin_data_entries_to_kiwi(shared, ns_field)),
+                );
+                return Some(KiwiValue::Object(wrapper));
+            }
+        }
+    }
+    None
+}
+
+fn emit_plugin_and_shared_data(
+    nc: &mut BTreeMap<String, KiwiValue>,
+    mut plugins: Vec<PluginDataRecord>,
+    shared: Option<&BTreeMap<String, BTreeMap<String, String>>>,
+    schema: &KiwiSchema,
+) {
+    if let Some(shared_map) = shared
+        && !shared_map.is_empty()
+    {
+        if let Some(val) = shared_plugin_data_for_schema(shared_map, schema) {
+            nc.insert("sharedPluginData".to_owned(), val);
+        } else {
+            let mut shared_entries = Vec::new();
+            for (ns, kv) in shared_map {
+                let encoded_id = format!("{SHARED_PLUGIN_DATA_PREFIX}{ns}");
+                for (k, v) in kv {
+                    shared_entries.push(PluginDataRecord {
+                        plugin_id: encoded_id.clone(),
+                        key: k.clone(),
+                        value: v.clone(),
+                    });
+                }
+            }
+            shared_entries.extend(plugins);
+            plugins = shared_entries;
+        }
+    }
+    if !plugins.is_empty() {
+        nc.insert("pluginData".to_owned(), plugin_data_to_kiwi(&plugins));
+    }
 }
 
 fn read_akort_plugin<'a>(records: &'a [PluginDataRecord], key: &str) -> Option<&'a str> {
@@ -1724,17 +1962,541 @@ fn upsert_akort_plugin(records: &mut Vec<PluginDataRecord>, key: &str, value: St
     }
 }
 
-fn capture_preserved_fields(nc: &KiwiValue, guid: WireGuid, preserved: &mut PreservedFigData) {
-    let Some(obj) = nc.as_object() else {
+fn normalize_angle_deg(deg: f32) -> f32 {
+    if !deg.is_finite() {
+        return 0.0;
+    }
+    let r = normalize_f32(deg);
+    if (r + 180.0).abs() < 1e-4 { 180.0 } else { r }
+}
+
+fn decompose_wire_transform(
+    t: Transform2D,
+    width: f32,
+    height: f32,
+    force_flip_xy: bool,
+) -> (Transform2D, f32, bool, bool) {
+    let col0_len2 = t.m00 * t.m00 + t.m10 * t.m10;
+    let col1_len2 = t.m01 * t.m01 + t.m11 * t.m11;
+    let dot = t.m00 * t.m01 + t.m10 * t.m11;
+    let is_orthogonal =
+        (col0_len2 - 1.0).abs() < 1e-3 && (col1_len2 - 1.0).abs() < 1e-3 && dot.abs() < 1e-3;
+    if !is_orthogonal {
+        let mut clean = t;
+        clean.normalize();
+        return (clean, 0.0, false, false);
+    }
+
+    let det = t.m00 * t.m11 - t.m01 * t.m10;
+    let (rotation, flip_x, flip_y) = if det < 0.0 {
+        let rot_fx = normalize_angle_deg((-t.m10).atan2(-t.m00).to_degrees());
+        let rot_fy = normalize_angle_deg(t.m10.atan2(t.m00).to_degrees());
+        if rot_fy.abs() < rot_fx.abs() {
+            (rot_fy, false, true)
+        } else {
+            (rot_fx, true, false)
+        }
+    } else if force_flip_xy {
+        let base_rot = normalize_angle_deg(t.m10.atan2(t.m00).to_degrees());
+        let shifted = normalize_angle_deg(if base_rot > 0.0 {
+            base_rot - 180.0
+        } else {
+            base_rot + 180.0
+        });
+        (shifted, true, true)
+    } else {
+        (
+            normalize_angle_deg(t.m10.atan2(t.m00).to_degrees()),
+            false,
+            false,
+        )
+    };
+
+    let w = if width.is_finite() {
+        width.max(0.0)
+    } else {
+        0.0
+    };
+    let h = if height.is_finite() {
+        height.max(0.0)
+    } else {
+        0.0
+    };
+    let mut residual = Transform2D::identity();
+    if rotation.abs() > 1e-4 {
+        let cx = w * 0.5;
+        let cy = h * 0.5;
+        let (sin, cos) = rotation.to_radians().sin_cos();
+        let rot = Transform2D {
+            m00: cos,
+            m01: -sin,
+            m02: cx - cx * cos + cy * sin,
+            m10: sin,
+            m11: cos,
+            m12: cy - cx * sin - cy * cos,
+        };
+        residual = compose_transform2d(residual, rot);
+    }
+    if flip_x || flip_y {
+        let sx = if flip_x { -1.0 } else { 1.0 };
+        let sy = if flip_y { -1.0 } else { 1.0 };
+        let tx = if flip_x { w } else { 0.0 };
+        let ty = if flip_y { h } else { 0.0 };
+        let flip = Transform2D {
+            m00: sx,
+            m01: 0.0,
+            m02: tx,
+            m10: 0.0,
+            m11: sy,
+            m12: ty,
+        };
+        residual = compose_transform2d(residual, flip);
+    }
+
+    let lx = if t.m02.is_finite() {
+        normalize_f32(t.m02 - residual.m02)
+    } else {
+        0.0
+    };
+    let ly = if t.m12.is_finite() {
+        normalize_f32(t.m12 - residual.m12)
+    } else {
+        0.0
+    };
+    let base = Transform2D {
+        m02: lx,
+        m12: ly,
+        ..Transform2D::identity()
+    };
+    (base, rotation, flip_x, flip_y)
+}
+
+fn compose_export_transform(node: &NodeRecord, tx: f32, ty: f32, w: f32, h: f32) -> Transform2D {
+    build_local_transform2d(tx, ty, w, h, node)
+}
+
+fn transforms_approx_eq(a: Transform2D, b: Transform2D) -> bool {
+    (a.m00 - b.m00).abs() < 1e-4
+        && (a.m01 - b.m01).abs() < 1e-4
+        && (a.m02 - b.m02).abs() < 1e-4
+        && (a.m10 - b.m10).abs() < 1e-4
+        && (a.m11 - b.m11).abs() < 1e-4
+        && (a.m12 - b.m12).abs() < 1e-4
+}
+
+fn extract_grid_track_guids(nc: &KiwiValue, field: &str) -> Vec<WireGuid> {
+    let Some(entries) = nc
+        .field(field)
+        .and_then(|m| m.field("entries"))
+        .and_then(KiwiValue::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut pairs: Vec<(String, WireGuid)> = entries
+        .iter()
+        .filter_map(|e| {
+            let id = e.field("id").and_then(guid_from_kiwi)?;
+            let pos = e
+                .field("position")
+                .and_then(KiwiValue::as_str)
+                .unwrap_or("")
+                .to_owned();
+            Some((pos, id))
+        })
+        .collect();
+    pairs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    pairs.into_iter().map(|(_, g)| g).collect()
+}
+
+fn grid_track_from_sizing(track_size: &KiwiValue) -> GridTrack {
+    let func = track_size
+        .field("maxSizing")
+        .or_else(|| track_size.field("minSizing"));
+    let Some(func) = func else {
+        return GridTrack::Auto;
+    };
+    let kind = func.field("type").and_then(KiwiValue::as_str);
+    let val = func
+        .field("value")
+        .and_then(KiwiValue::as_f32)
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0);
+    match kind {
+        Some("FIXED") => GridTrack::Fixed(val),
+        Some("FLEX") if val > 0.0 => GridTrack::Fr(val),
+        Some("HUG") => GridTrack::Hug,
+        _ => GridTrack::Auto,
+    }
+}
+
+fn import_grid_tracks(nc: &KiwiValue, pos_field: &str, sizing_field: &str) -> Vec<GridTrack> {
+    let ordered_guids = extract_grid_track_guids(nc, pos_field);
+    let mut sizing_by_guid: BTreeMap<WireGuid, GridTrack> = BTreeMap::new();
+    let mut fallback_tracks = Vec::new();
+    if let Some(entries) = nc
+        .field(sizing_field)
+        .and_then(|m| m.field("entries"))
+        .and_then(KiwiValue::as_array)
+    {
+        for entry in entries {
+            let track = entry
+                .field("trackSize")
+                .map_or(GridTrack::Auto, grid_track_from_sizing);
+            if let Some(id) = entry.field("id").and_then(guid_from_kiwi) {
+                sizing_by_guid.insert(id, track);
+            }
+            fallback_tracks.push(track);
+        }
+    }
+    if ordered_guids.is_empty() {
+        return fallback_tracks;
+    }
+    ordered_guids
+        .into_iter()
+        .map(|g| sizing_by_guid.get(&g).copied().unwrap_or(GridTrack::Auto))
+        .collect()
+}
+
+fn grid_sizing_func_to_kiwi(kind: &str, value: f32) -> KiwiValue {
+    let mut m = BTreeMap::new();
+    m.insert("type".to_owned(), KiwiValue::enum_named(kind));
+    m.insert("value".to_owned(), KiwiValue::Float(value));
+    KiwiValue::Object(m)
+}
+
+fn extract_grid_track_guids_from_json(raw_nc: &serde_json::Value, field: &str) -> Vec<WireGuid> {
+    let Some(entries) = raw_nc
+        .get(field)
+        .and_then(|m| m.get("entries"))
+        .and_then(serde_json::Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut pairs: Vec<(String, WireGuid)> = entries
+        .iter()
+        .filter_map(|e| {
+            let id_obj = e.get("id")?.as_object()?;
+            let sid = id_obj.get("sessionID")?.as_u64()?;
+            let lid = id_obj.get("localID")?.as_u64()?;
+            let id = WireGuid::new(u32::try_from(sid).ok()?, u32::try_from(lid).ok()?);
+            let pos = e
+                .get("position")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            Some((pos, id))
+        })
+        .collect();
+    pairs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    pairs.into_iter().map(|(_, g)| g).collect()
+}
+
+fn build_grid_tracks_kiwi(
+    tracks: &[GridTrack],
+    prefix: &str,
+    node_id: &NodeId,
+    existing_guids: &[WireGuid],
+    alloc: &mut GuidAllocator,
+) -> (Vec<WireGuid>, KiwiValue, KiwiValue) {
+    let mut guids = Vec::with_capacity(tracks.len());
+    let mut pos_entries = Vec::with_capacity(tracks.len());
+    let mut sizing_entries = Vec::new();
+
+    for (idx, &track) in tracks.iter().enumerate() {
+        let g = if let Some(&existing) = existing_guids.get(idx) {
+            alloc.reserve(existing);
+            existing
+        } else {
+            alloc.alloc_deterministic(&format!("{prefix}:{}:{idx}", node_id.as_str()), 4)
+        };
+        guids.push(g);
+        let mut pe = BTreeMap::new();
+        pe.insert("id".to_owned(), guid_to_kiwi(g));
+        pe.insert(
+            "position".to_owned(),
+            KiwiValue::String(fractional_position(idx)),
+        );
+        pos_entries.push(KiwiValue::Object(pe));
+
+        let sizing_fn = match track {
+            GridTrack::Fixed(px) => Some(("FIXED", px)),
+            GridTrack::Fr(v) => Some(("FLEX", v)),
+            GridTrack::Hug => Some(("HUG", 0.0)),
+            GridTrack::Auto => None,
+        };
+        if let Some((kind, val)) = sizing_fn {
+            let mut ts = BTreeMap::new();
+            ts.insert("minSizing".to_owned(), grid_sizing_func_to_kiwi(kind, val));
+            ts.insert("maxSizing".to_owned(), grid_sizing_func_to_kiwi(kind, val));
+            let mut se = BTreeMap::new();
+            se.insert("id".to_owned(), guid_to_kiwi(g));
+            se.insert("trackSize".to_owned(), KiwiValue::Object(ts));
+            sizing_entries.push(KiwiValue::Object(se));
+        }
+    }
+
+    let mut pos_map = BTreeMap::new();
+    pos_map.insert("entries".to_owned(), KiwiValue::Array(pos_entries));
+    let mut sizing_map = BTreeMap::new();
+    sizing_map.insert("entries".to_owned(), KiwiValue::Array(sizing_entries));
+    (
+        guids,
+        KiwiValue::Object(pos_map),
+        KiwiValue::Object(sizing_map),
+    )
+}
+
+fn reconcile_grid_anchors_on_nc(
+    nc: &mut KiwiValue,
+    node: &NodeRecord,
+    parent_node_id: Option<&NodeId>,
+    grid_col_track_guids: &BTreeMap<NodeId, Vec<WireGuid>>,
+    grid_row_track_guids: &BTreeMap<NodeId, Vec<WireGuid>>,
+    old_parent_col_guids: &[WireGuid],
+    old_parent_row_guids: &[WireGuid],
+) {
+    let Some(parent_id) = parent_node_id else {
         return;
     };
+    let Some(map) = (match nc {
+        KiwiValue::Object(m) => Some(m),
+        _ => None,
+    }) else {
+        return;
+    };
+
+    if let Some(row_guids) = grid_row_track_guids.get(parent_id) {
+        let desired_row = node.grid_placement.and_then(|gp| gp.row).or_else(|| {
+            let old_anchor = map.get("gridRowAnchor").and_then(guid_from_kiwi)?;
+            old_parent_row_guids
+                .iter()
+                .position(|&g| g == old_anchor)
+                .map(|i| (i + 1) as u32)
+        });
+        if let Some(row_line) = desired_row
+            && row_line >= 1
+        {
+            if let Some(&target_guid) = row_guids.get((row_line - 1) as usize) {
+                map.insert("gridRowAnchor".to_owned(), guid_to_kiwi(target_guid));
+            } else {
+                map.remove("gridRowAnchor");
+            }
+        } else if let Some(cur_anchor) = map.get("gridRowAnchor").and_then(guid_from_kiwi)
+            && !row_guids.contains(&cur_anchor)
+        {
+            map.remove("gridRowAnchor");
+        }
+    }
+
+    if let Some(col_guids) = grid_col_track_guids.get(parent_id) {
+        let desired_col = node.grid_placement.and_then(|gp| gp.col).or_else(|| {
+            let old_anchor = map.get("gridColumnAnchor").and_then(guid_from_kiwi)?;
+            old_parent_col_guids
+                .iter()
+                .position(|&g| g == old_anchor)
+                .map(|i| (i + 1) as u32)
+        });
+        if let Some(col_line) = desired_col
+            && col_line >= 1
+        {
+            if let Some(&target_guid) = col_guids.get((col_line - 1) as usize) {
+                map.insert("gridColumnAnchor".to_owned(), guid_to_kiwi(target_guid));
+            } else {
+                map.remove("gridColumnAnchor");
+            }
+        } else if let Some(cur_anchor) = map.get("gridColumnAnchor").and_then(guid_from_kiwi)
+            && !col_guids.contains(&cur_anchor)
+        {
+            map.remove("gridColumnAnchor");
+        }
+    }
+}
+
+fn estimate_json_bytes(val: &serde_json::Value) -> usize {
+    match val {
+        serde_json::Value::Null | serde_json::Value::Bool(_) => 8,
+        serde_json::Value::Number(_) => 16,
+        serde_json::Value::String(s) => std::mem::size_of::<String>().saturating_add(s.len()),
+        serde_json::Value::Array(items) => std::mem::size_of::<Vec<serde_json::Value>>()
+            .saturating_add(
+                items
+                    .iter()
+                    .map(estimate_json_bytes)
+                    .fold(0_usize, usize::saturating_add),
+            ),
+        serde_json::Value::Object(map) => map.iter().fold(32_usize, |acc, (k, v)| {
+            acc.saturating_add(std::mem::size_of::<String>())
+                .saturating_add(k.len())
+                .saturating_add(estimate_json_bytes(v))
+        }),
+    }
+}
+
+fn estimate_kiwi_json_bytes(val: &KiwiValue) -> usize {
+    match val {
+        KiwiValue::Null | KiwiValue::Bool(_) | KiwiValue::Byte(_) => 8,
+        KiwiValue::Int(_)
+        | KiwiValue::Uint(_)
+        | KiwiValue::Int64(_)
+        | KiwiValue::Uint64(_)
+        | KiwiValue::Float(_) => 16,
+        KiwiValue::String(s) => std::mem::size_of::<String>().saturating_add(s.len()),
+        KiwiValue::Bytes(bytes) => {
+            64_usize.saturating_add(bytes.len().div_ceil(3).saturating_mul(4))
+        }
+        KiwiValue::Enum(name, _) => std::mem::size_of::<String>()
+            .saturating_add(name.len())
+            .saturating_add(16),
+        KiwiValue::Array(items) => std::mem::size_of::<Vec<serde_json::Value>>().saturating_add(
+            items
+                .iter()
+                .map(estimate_kiwi_json_bytes)
+                .fold(0_usize, usize::saturating_add),
+        ),
+        KiwiValue::Object(map) => map.iter().fold(32_usize, |acc, (k, v)| {
+            acc.saturating_add(std::mem::size_of::<String>())
+                .saturating_add(k.len())
+                .saturating_add(estimate_kiwi_json_bytes(v))
+        }),
+    }
+}
+
+fn estimate_kiwi_encoded_bytes(val: &KiwiValue) -> usize {
+    match val {
+        KiwiValue::Null => 0,
+        KiwiValue::Bool(_) | KiwiValue::Byte(_) => 1,
+        KiwiValue::Int(_) | KiwiValue::Uint(_) | KiwiValue::Float(_) | KiwiValue::Enum(_, _) => 5,
+        KiwiValue::Int64(_) | KiwiValue::Uint64(_) => 10,
+        KiwiValue::String(s) => s.len().saturating_add(1),
+        KiwiValue::Bytes(bytes) => bytes.len().saturating_add(5),
+        KiwiValue::Array(items) => 5_usize.saturating_add(
+            items
+                .iter()
+                .map(estimate_kiwi_encoded_bytes)
+                .fold(0_usize, usize::saturating_add),
+        ),
+        KiwiValue::Object(map) => 1_usize.saturating_add(map.values().fold(0_usize, |acc, v| {
+            acc.saturating_add(2)
+                .saturating_add(estimate_kiwi_encoded_bytes(v))
+        })),
+    }
+}
+
+fn push_raw_node_change(
+    map: &mut BTreeMap<WireGuid, serde_json::Value>,
+    guid: WireGuid,
+    raw_json: serde_json::Value,
+) {
+    match map.entry(guid) {
+        std::collections::btree_map::Entry::Vacant(e) => {
+            e.insert(raw_json);
+        }
+        std::collections::btree_map::Entry::Occupied(mut e) => {
+            let slot = e.get_mut();
+            if let serde_json::Value::Array(arr) = slot {
+                arr.push(raw_json);
+            } else {
+                let first = std::mem::replace(slot, serde_json::Value::Null);
+                *slot = serde_json::Value::Array(vec![first, raw_json]);
+            }
+        }
+    }
+}
+
+fn raw_nc_records(val: &serde_json::Value) -> Vec<&serde_json::Value> {
+    match val {
+        serde_json::Value::Array(arr) => arr.iter().collect(),
+        serde_json::Value::Object(_) => vec![val],
+        _ => Vec::new(),
+    }
+}
+
+fn primary_raw_nc(val: &serde_json::Value) -> Option<&serde_json::Value> {
+    match val {
+        serde_json::Value::Object(_) => Some(val),
+        serde_json::Value::Array(arr) => arr
+            .iter()
+            .rev()
+            .find(|v| v.get("phase").and_then(serde_json::Value::as_str) != Some("REMOVED"))
+            .or_else(|| arr.last()),
+        _ => None,
+    }
+}
+
+fn emit_raw_records_for_guid(
+    schema: &KiwiSchema,
+    preserved: Option<&PreservedFigData>,
+    guid: WireGuid,
+    primary_nc: KiwiValue,
+    out: &mut Vec<KiwiValue>,
+) {
+    let Some(serde_json::Value::Array(arr)) = preserved.and_then(|p| p.raw_node_changes.get(&guid))
+    else {
+        out.push(primary_nc);
+        return;
+    };
+    if arr.is_empty() {
+        out.push(primary_nc);
+        return;
+    }
+    let primary_idx = arr
+        .iter()
+        .rposition(|v| v.get("phase").and_then(serde_json::Value::as_str) != Some("REMOVED"))
+        .unwrap_or(arr.len() - 1);
+    let mut primary_slot = Some(primary_nc);
+    for (idx, rec_json) in arr.iter().enumerate() {
+        if idx == primary_idx {
+            if let Some(pnc) = primary_slot.take() {
+                out.push(pnc);
+            }
+        } else if let Ok(companion) = json_to_kiwi_for_type(
+            schema,
+            &KiwiFieldType::Named("NodeChange".to_owned()),
+            rec_json,
+            0,
+        ) {
+            out.push(companion);
+        }
+    }
+    if let Some(pnc) = primary_slot {
+        out.push(pnc);
+    }
+}
+
+fn capture_preserved_fields(
+    nc: &KiwiValue,
+    guid: WireGuid,
+    preserved: &mut PreservedFigData,
+    budget: &RequestMemoryBudget,
+    reservation: &mut MemoryReservation,
+) -> DesignResult<()> {
+    let Some(obj) = nc.as_object() else {
+        return Ok(());
+    };
+    if !preserved.raw_node_changes.contains_key(&guid) {
+        let pre_est = estimate_kiwi_json_bytes(nc);
+        reserve_additional(budget, reservation, pre_est)?;
+        let raw_json = kiwi_to_json(nc);
+        let actual = estimate_json_bytes(&raw_json);
+        if actual > pre_est {
+            reserve_additional(budget, reservation, actual - pre_est)?;
+        }
+        push_raw_node_change(&mut preserved.raw_node_changes, guid, raw_json);
+    }
     let modeled_set: BTreeSet<&str> = MODELED_NODE_CHANGE_FIELDS.iter().copied().collect();
     let mut present_fields = BTreeSet::new();
     let mut unmodeled = BTreeMap::new();
     for (k, v) in obj {
         present_fields.insert(k.clone());
         if !modeled_set.contains(k.as_str()) {
-            unmodeled.insert(k.clone(), kiwi_to_json(v));
+            let pre_est = k.len().saturating_add(estimate_kiwi_json_bytes(v));
+            reserve_additional(budget, reservation, pre_est)?;
+            let jv = kiwi_to_json(v);
+            let actual = k.len().saturating_add(estimate_json_bytes(&jv));
+            if actual > pre_est {
+                reserve_additional(budget, reservation, actual - pre_est)?;
+            }
+            unmodeled.insert(k.clone(), jv);
         }
     }
     let mut omitted_fields = BTreeSet::new();
@@ -1762,10 +2524,17 @@ fn capture_preserved_fields(nc: &KiwiValue, guid: WireGuid, preserved: &mut Pres
                 }
             }
         }
+        let pre_est = estimate_kiwi_json_bytes(dt);
+        reserve_additional(budget, reservation, pre_est)?;
+        let dt_json = kiwi_to_json(dt);
+        let actual = estimate_json_bytes(&dt_json);
+        if actual > pre_est {
+            reserve_additional(budget, reservation, actual - pre_est)?;
+        }
         preserved.derived_text.insert(
             guid,
             DerivedTextSnapshot {
-                raw_json: kiwi_to_json(dt),
+                raw_json: dt_json,
                 glyph_blobs,
             },
         );
@@ -1788,18 +2557,22 @@ fn capture_preserved_fields(nc: &KiwiValue, guid: WireGuid, preserved: &mut Pres
             },
         );
     }
-    let plugins = plugin_data_from_nc(nc);
+    let (plugins, shared) = extract_plugin_and_shared_data(nc);
     if !plugins.is_empty() {
         preserved.plugin_data.insert(guid, plugins);
     }
+    if !shared.is_empty() {
+        preserved.shared_plugin_data.insert(guid, shared);
+    }
+    Ok(())
 }
 
-fn find_canvas_entry(entries: &BTreeMap<String, Vec<u8>>) -> Option<&[u8]> {
-    if let Some(data) = entries.get("canvas.fig") {
-        return Some(data.as_slice());
+fn find_canvas_entry_name(entries: &BTreeMap<String, Vec<u8>>) -> Option<String> {
+    if entries.contains_key("canvas.fig") {
+        return Some("canvas.fig".to_owned());
     }
-    if let Some(data) = entries.get("canvas") {
-        return Some(data.as_slice());
+    if entries.contains_key("canvas") {
+        return Some("canvas".to_owned());
     }
     entries
         .iter()
@@ -1811,9 +2584,10 @@ fn find_canvas_entry(entries: &BTreeMap<String, Vec<u8>>) -> Option<&[u8]> {
                 && !lower.ends_with(".webp")
                 && !lower.ends_with(".json")
                 && !lower.starts_with("images/")
+                && !lower.starts_with("videos/")
         })
         .max_by_key(|(_, data)| data.len())
-        .map(|(_, data)| data.as_slice())
+        .map(|(name, _)| name.clone())
 }
 
 fn import_variable_value(
@@ -1917,7 +2691,850 @@ fn component_prop_defs_from_nc(nc: &KiwiValue) -> BTreeMap<String, ComponentProp
     out
 }
 
+struct NodeProjectionCtx<'a> {
+    guid_to_node_id: &'a BTreeMap<WireGuid, NodeId>,
+    col_guid_to_name: &'a BTreeMap<WireGuid, String>,
+    mode_guid_to_id: &'a BTreeMap<(WireGuid, WireGuid), String>,
+    var_guid_to_token: &'a BTreeMap<WireGuid, String>,
+    style_guid_to_name: &'a BTreeMap<WireGuid, String>,
+    wire_to_sha256: &'a BTreeMap<String, String>,
+    grid_parent_row_index: &'a BTreeMap<WireGuid, BTreeMap<WireGuid, u32>>,
+    grid_parent_col_index: &'a BTreeMap<WireGuid, BTreeMap<WireGuid, u32>>,
+}
+
+#[derive(Clone, Copy)]
+enum BlobBytesLookup<'b> {
+    Raw(&'b [&'b [u8]]),
+    Owned(&'b [Vec<u8>]),
+}
+
+impl<'b> BlobBytesLookup<'b> {
+    fn get(&self, idx: usize) -> Option<&'b [u8]> {
+        match self {
+            Self::Raw(slice) => slice.get(idx).copied(),
+            Self::Owned(slice) => slice.get(idx).map(Vec::as_slice),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn project_node_record_from_nc(
+    nc: &KiwiValue,
+    guid: WireGuid,
+    node_id: NodeId,
+    parent: Option<NodeId>,
+    parent_guid: Option<WireGuid>,
+    parent_stack_mode: Option<&str>,
+    parent_is_canvas_or_section: bool,
+    order_key: String,
+    children: Vec<NodeId>,
+    ctx: &NodeProjectionCtx<'_>,
+    blobs: BlobBytesLookup<'_>,
+) -> NodeRecord {
+    let plugins = plugin_data_from_nc(nc);
+    let source_id =
+        read_akort_plugin(&plugins, AKORT_SEMANTIC_ID_KEY).and_then(|s| SourceId::new(s).ok());
+    let raw_type = nc
+        .field("type")
+        .and_then(KiwiValue::as_str)
+        .unwrap_or("FRAME");
+    let stack_mode_str = nc.field("stackMode").and_then(KiwiValue::as_str);
+    let resize_to_fit = nc.field("resizeToFit").and_then(KiwiValue::as_bool) == Some(true);
+    let is_state_group = nc.field("isStateGroup").and_then(KiwiValue::as_bool) == Some(true);
+    let akort_kind_hint = read_akort_plugin(&plugins, AKORT_NODE_KIND_KEY);
+
+    let kind = match akort_kind_hint {
+        Some("icon") => NodeKind::Icon,
+        Some("image") => NodeKind::Image,
+        _ => match raw_type {
+            "SECTION" => NodeKind::Section,
+            "GROUP" => NodeKind::Group,
+            "FRAME" if is_state_group => NodeKind::ComponentSet,
+            "FRAME"
+                if resize_to_fit
+                    && (stack_mode_str.is_none() || stack_mode_str == Some("NONE")) =>
+            {
+                NodeKind::Group
+            }
+            "FRAME" => NodeKind::Frame,
+            "RECTANGLE" => NodeKind::Rectangle,
+            "ROUNDED_RECTANGLE" => NodeKind::RoundedRectangle,
+            "ELLIPSE" => NodeKind::Ellipse,
+            "LINE" => NodeKind::Line,
+            "REGULAR_POLYGON" => NodeKind::Polygon,
+            "STAR" => NodeKind::Star,
+            "VECTOR" => NodeKind::Vector,
+            "BOOLEAN_OPERATION" => NodeKind::BooleanOperation,
+            "TEXT" => NodeKind::Text,
+            "TEXT_PATH" => NodeKind::TextPath,
+            "SYMBOL" => NodeKind::Component,
+            "INSTANCE" => NodeKind::Instance,
+            _ => NodeKind::Frame,
+        },
+    };
+
+    let is_artboard = kind == NodeKind::Frame && parent_is_canvas_or_section;
+
+    let (width, height) = nc
+        .field("size")
+        .and_then(vector_from_kiwi)
+        .map(|(w, h)| {
+            (
+                if w.is_finite() { w } else { 0.0 },
+                if h.is_finite() { h } else { 0.0 },
+            )
+        })
+        .unwrap_or((0.0, 0.0));
+    let wire_transform = nc
+        .field("transform")
+        .and_then(matrix_from_kiwi)
+        .unwrap_or_default();
+    let force_flip_xy = read_akort_plugin(&plugins, AKORT_FLIP_KEY) == Some("xy");
+    let (transform, rotation, flip_x, flip_y) =
+        decompose_wire_transform(wire_transform, width, height, force_flip_xy);
+
+    let base_r = nc
+        .field("cornerRadius")
+        .and_then(KiwiValue::as_f32)
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0);
+    let corner_radii = CornerRadii {
+        top_left: nc
+            .field("rectangleTopLeftCornerRadius")
+            .and_then(KiwiValue::as_f32)
+            .filter(|v| v.is_finite())
+            .unwrap_or(base_r),
+        top_right: nc
+            .field("rectangleTopRightCornerRadius")
+            .and_then(KiwiValue::as_f32)
+            .filter(|v| v.is_finite())
+            .unwrap_or(base_r),
+        bottom_right: nc
+            .field("rectangleBottomRightCornerRadius")
+            .and_then(KiwiValue::as_f32)
+            .filter(|v| v.is_finite())
+            .unwrap_or(base_r),
+        bottom_left: nc
+            .field("rectangleBottomLeftCornerRadius")
+            .and_then(KiwiValue::as_f32)
+            .filter(|v| v.is_finite())
+            .unwrap_or(base_r),
+    };
+    let corner_smoothing = nc
+        .field("cornerSmoothing")
+        .and_then(KiwiValue::as_f32)
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0);
+
+    let fills: Vec<Paint> = nc
+        .field("fillPaints")
+        .and_then(KiwiValue::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|p| paint_from_kiwi(p, ctx.var_guid_to_token, ctx.wire_to_sha256))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let stroke_weight = nc
+        .field("strokeWeight")
+        .and_then(KiwiValue::as_f32)
+        .filter(|v| v.is_finite())
+        .unwrap_or(1.0);
+    let stroke_align = stroke_align_from_wire(nc.field("strokeAlign").and_then(KiwiValue::as_str));
+    let stroke_cap = stroke_cap_from_wire(nc.field("strokeCap").and_then(KiwiValue::as_str));
+    let stroke_join = stroke_join_from_wire(nc.field("strokeJoin").and_then(KiwiValue::as_str));
+    let miter_limit = nc
+        .field("miterLimit")
+        .and_then(KiwiValue::as_f32)
+        .filter(|v| v.is_finite())
+        .unwrap_or(4.0);
+    let dash_pattern: Vec<f32> = nc
+        .field("dashPattern")
+        .and_then(KiwiValue::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(KiwiValue::as_f32)
+                .filter(|v| v.is_finite())
+                .collect()
+        })
+        .unwrap_or_default();
+    let strokes: Vec<Stroke> = nc
+        .field("strokePaints")
+        .and_then(KiwiValue::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|p| Stroke {
+                    paint: paint_from_kiwi(p, ctx.var_guid_to_token, ctx.wire_to_sha256),
+                    weight: stroke_weight,
+                    align: stroke_align,
+                    cap: stroke_cap,
+                    join: stroke_join,
+                    miter_limit,
+                    dash_pattern: dash_pattern.clone(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let stroke_weights = if nc
+        .field("borderStrokeWeightsIndependent")
+        .and_then(KiwiValue::as_bool)
+        == Some(true)
+        || nc.field("borderTopWeight").is_some()
+        || nc.field("borderRightWeight").is_some()
+        || nc.field("borderBottomWeight").is_some()
+        || nc.field("borderLeftWeight").is_some()
+    {
+        Some(StrokeWeights {
+            top: nc
+                .field("borderTopWeight")
+                .and_then(KiwiValue::as_f32)
+                .unwrap_or(stroke_weight),
+            right: nc
+                .field("borderRightWeight")
+                .and_then(KiwiValue::as_f32)
+                .unwrap_or(stroke_weight),
+            bottom: nc
+                .field("borderBottomWeight")
+                .and_then(KiwiValue::as_f32)
+                .unwrap_or(stroke_weight),
+            left: nc
+                .field("borderLeftWeight")
+                .and_then(KiwiValue::as_f32)
+                .unwrap_or(stroke_weight),
+        })
+    } else {
+        None
+    };
+
+    let effects: Vec<Effect> = nc
+        .field("effects")
+        .and_then(KiwiValue::as_array)
+        .map(|arr| arr.iter().map(effect_from_kiwi).collect())
+        .unwrap_or_default();
+
+    let layout_mode = match stack_mode_str {
+        Some("HORIZONTAL") => LayoutMode::Horizontal,
+        Some("VERTICAL") => LayoutMode::Vertical,
+        Some("GRID") => LayoutMode::Grid,
+        _ => LayoutMode::None,
+    };
+    let (auto_layout, mut layout_sizing_h, mut layout_sizing_v) = if layout_mode != LayoutMode::None
+    {
+        let base_pad = nc
+            .field("stackPadding")
+            .and_then(KiwiValue::as_f32)
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
+        let top = nc
+            .field("stackVerticalPadding")
+            .and_then(KiwiValue::as_f32)
+            .filter(|v| v.is_finite())
+            .unwrap_or(base_pad);
+        let left = nc
+            .field("stackHorizontalPadding")
+            .and_then(KiwiValue::as_f32)
+            .filter(|v| v.is_finite())
+            .unwrap_or(base_pad);
+        let bottom = nc
+            .field("stackPaddingBottom")
+            .and_then(KiwiValue::as_f32)
+            .filter(|v| v.is_finite())
+            .unwrap_or(top);
+        let right = nc
+            .field("stackPaddingRight")
+            .and_then(KiwiValue::as_f32)
+            .filter(|v| v.is_finite())
+            .unwrap_or(left);
+
+        let primary_sizing = if nc.field("stackPrimarySizing").is_none()
+            && matches!(layout_mode, LayoutMode::Horizontal | LayoutMode::Vertical)
+        {
+            SizingMode::Hug
+        } else {
+            sizing_from_wire(nc.field("stackPrimarySizing").and_then(KiwiValue::as_str))
+        };
+        let counter_sizing =
+            sizing_from_wire(nc.field("stackCounterSizing").and_then(KiwiValue::as_str));
+        let (sh, sv) = match layout_mode {
+            LayoutMode::Horizontal => (primary_sizing, counter_sizing),
+            LayoutMode::Vertical => (counter_sizing, primary_sizing),
+            LayoutMode::Grid | LayoutMode::None => (SizingMode::Fixed, SizingMode::Fixed),
+        };
+
+        let base_gap = if layout_mode == LayoutMode::Grid {
+            nc.field("gridColumnGap")
+                .or_else(|| nc.field("stackSpacing"))
+                .and_then(KiwiValue::as_f32)
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.0)
+        } else {
+            nc.field("stackSpacing")
+                .and_then(KiwiValue::as_f32)
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.0)
+        };
+        let mut counter_axis_spacing = nc
+            .field("stackCounterSpacing")
+            .and_then(KiwiValue::as_f32)
+            .and_then(|v| v.is_finite().then_some(v));
+        if layout_mode == LayoutMode::Grid
+            && counter_axis_spacing.is_none()
+            && let Some(rg) = nc
+                .field("gridRowGap")
+                .and_then(KiwiValue::as_f32)
+                .filter(|v| v.is_finite())
+            && (rg - base_gap).abs() > 1e-5
+        {
+            counter_axis_spacing = Some(rg);
+        }
+        let align_content = match nc
+            .field("stackCounterAlignContent")
+            .and_then(KiwiValue::as_str)
+        {
+            Some("STRETCH") => Some(Align::Stretch),
+            Some("SPACE_BETWEEN") => Some(Align::Center),
+            _ => None,
+        };
+        let (grid_columns, grid_rows) = if layout_mode == LayoutMode::Grid {
+            (
+                import_grid_tracks(nc, "gridColumns", "gridColumnsSizing"),
+                import_grid_tracks(nc, "gridRows", "gridRowsSizing"),
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let al = AutoLayout {
+            mode: layout_mode,
+            wrap: nc.field("stackWrap").and_then(KiwiValue::as_str) == Some("WRAP"),
+            justify: justify_from_wire(
+                nc.field("stackPrimaryAlignItems")
+                    .or_else(|| nc.field("stackJustify"))
+                    .and_then(KiwiValue::as_str),
+            ),
+            align_items: align_from_wire(
+                nc.field("stackCounterAlignItems")
+                    .or_else(|| nc.field("stackCounterAlign"))
+                    .and_then(KiwiValue::as_str),
+            ),
+            align_content,
+            gap: base_gap,
+            counter_axis_spacing,
+            padding: Padding {
+                top,
+                right,
+                bottom,
+                left,
+            },
+            reverse_z_index: nc
+                .field("stackReverseZIndex")
+                .and_then(KiwiValue::as_bool)
+                .unwrap_or(false),
+            strokes_included_in_layout: nc
+                .field("bordersTakeSpace")
+                .and_then(KiwiValue::as_bool)
+                .unwrap_or(false),
+            grid_columns,
+            grid_rows,
+        };
+        (Some(al), sh, sv)
+    } else {
+        (None, SizingMode::Fixed, SizingMode::Fixed)
+    };
+
+    let layout_grow = nc
+        .field("stackChildPrimaryGrow")
+        .and_then(KiwiValue::as_f32)
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0);
+    let align_self =
+        align_self_from_wire(nc.field("stackChildAlignSelf").and_then(KiwiValue::as_str));
+    let layout_positioning_absolute =
+        nc.field("stackPositioning").and_then(KiwiValue::as_str) == Some("ABSOLUTE");
+
+    match parent_stack_mode {
+        Some("HORIZONTAL") if layout_grow > 0.0 && layout_sizing_h == SizingMode::Fixed => {
+            layout_sizing_h = SizingMode::Fill;
+        }
+        Some("VERTICAL") if layout_grow > 0.0 && layout_sizing_v == SizingMode::Fixed => {
+            layout_sizing_v = SizingMode::Fill;
+        }
+        _ => {}
+    }
+
+    let min_width = nc
+        .field("minSize")
+        .and_then(|ms| ms.field("value"))
+        .and_then(|v| v.field("x"))
+        .and_then(KiwiValue::as_f32)
+        .filter(|v| v.is_finite() && *v > 0.0);
+    let min_height = nc
+        .field("minSize")
+        .and_then(|ms| ms.field("value"))
+        .and_then(|v| v.field("y"))
+        .and_then(KiwiValue::as_f32)
+        .filter(|v| v.is_finite() && *v > 0.0);
+    let max_width = nc
+        .field("maxSize")
+        .and_then(|ms| ms.field("value"))
+        .and_then(|v| v.field("x"))
+        .and_then(KiwiValue::as_f32)
+        .filter(|v| v.is_finite() && *v >= 0.0);
+    let max_height = nc
+        .field("maxSize")
+        .and_then(|ms| ms.field("value"))
+        .and_then(|v| v.field("y"))
+        .and_then(KiwiValue::as_f32)
+        .filter(|v| v.is_finite() && *v >= 0.0);
+
+    let grid_row_anchor = nc
+        .field("gridRowAnchor")
+        .and_then(guid_from_kiwi)
+        .filter(|g| !is_unset_guid(*g))
+        .and_then(|anchor| {
+            let pg = parent_guid?;
+            ctx.grid_parent_row_index.get(&pg)?.get(&anchor).copied()
+        });
+    let grid_col_anchor = nc
+        .field("gridColumnAnchor")
+        .and_then(guid_from_kiwi)
+        .filter(|g| !is_unset_guid(*g))
+        .and_then(|anchor| {
+            let pg = parent_guid?;
+            ctx.grid_parent_col_index.get(&pg)?.get(&anchor).copied()
+        });
+    let grid_placement = if grid_row_anchor.is_some()
+        || grid_col_anchor.is_some()
+        || nc.field("gridRowSpan").is_some()
+        || nc.field("gridColumnSpan").is_some()
+    {
+        Some(GridPlacement {
+            row: grid_row_anchor,
+            col: grid_col_anchor,
+            row_span: nc
+                .field("gridRowSpan")
+                .and_then(KiwiValue::as_u32)
+                .unwrap_or(1),
+            col_span: nc
+                .field("gridColumnSpan")
+                .and_then(KiwiValue::as_u32)
+                .unwrap_or(1),
+        })
+    } else {
+        None
+    };
+
+    let text =
+        if matches!(kind, NodeKind::Text | NodeKind::TextPath) || nc.field("textData").is_some() {
+            Some(text_data_from_nc(
+                nc,
+                ctx.var_guid_to_token,
+                ctx.wire_to_sha256,
+            ))
+        } else {
+            None
+        };
+
+    let vector = if kind == NodeKind::Vector
+        || nc.field("vectorData").is_some()
+        || nc.field("fillGeometry").is_some()
+        || nc.field("strokeGeometry").is_some()
+    {
+        let network_blob_index = nc
+            .field("vectorData")
+            .and_then(|vd| vd.field("vectorNetworkBlob"))
+            .and_then(KiwiValue::as_u32);
+        let mut winding_rule = None;
+        let mut path_commands = Vec::new();
+        let mut fill_geometry_blobs = Vec::new();
+        if let Some(fg) = nc.field("fillGeometry").and_then(KiwiValue::as_array) {
+            for p in fg {
+                if winding_rule.is_none() {
+                    winding_rule = p
+                        .field("windingRule")
+                        .and_then(KiwiValue::as_str)
+                        .map(str::to_owned);
+                }
+                if let Some(bidx) = p.field("commandsBlob").and_then(KiwiValue::as_u32) {
+                    fill_geometry_blobs.push(bidx);
+                    if let Some(blob) = blobs.get(bidx as usize)
+                        && let Some(cmd) = decode_commands_blob(blob)
+                    {
+                        path_commands.push(cmd);
+                    }
+                }
+            }
+        }
+        let stroke_geometry_blobs: Vec<u32> = nc
+            .field("strokeGeometry")
+            .and_then(KiwiValue::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|p| p.field("commandsBlob").and_then(KiwiValue::as_u32))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(VectorData {
+            winding_rule,
+            path_commands,
+            network_blob_index,
+            fill_geometry_blobs,
+            stroke_geometry_blobs,
+        })
+    } else {
+        None
+    };
+
+    let boolean_op = if kind == NodeKind::BooleanOperation {
+        Some(
+            match nc.field("booleanOperation").and_then(KiwiValue::as_str) {
+                Some("SUBTRACT") => BooleanOp::Subtract,
+                Some("INTERSECT") => BooleanOp::Intersect,
+                Some("XOR" | "EXCLUDE") => BooleanOp::Exclude,
+                _ => BooleanOp::Union,
+            },
+        )
+    } else {
+        None
+    };
+
+    let ellipse_arc = nc.field("arcData").map(|ad| EllipseArc {
+        start_angle: ad
+            .field("startingAngle")
+            .and_then(KiwiValue::as_f32)
+            .unwrap_or(0.0),
+        end_angle: ad
+            .field("endingAngle")
+            .and_then(KiwiValue::as_f32)
+            .unwrap_or(std::f32::consts::TAU),
+        inner_radius: ad
+            .field("innerRadius")
+            .and_then(KiwiValue::as_f32)
+            .unwrap_or(0.0),
+    });
+
+    let polygon_sides = if matches!(kind, NodeKind::Polygon | NodeKind::Star) {
+        nc.field("count").and_then(KiwiValue::as_u32)
+    } else {
+        None
+    };
+    let star_inner_radius = if kind == NodeKind::Star {
+        nc.field("starInnerScale")
+            .and_then(KiwiValue::as_f32)
+            .filter(|v| v.is_finite())
+    } else {
+        None
+    };
+
+    let is_mask = nc
+        .field("mask")
+        .and_then(KiwiValue::as_bool)
+        .unwrap_or(false);
+    let mask_kind = if is_mask {
+        Some(match nc.field("maskType").and_then(KiwiValue::as_str) {
+            Some("OUTLINE") => MaskKind::Vector,
+            Some("LUMINANCE") => MaskKind::Luminance,
+            _ => MaskKind::Alpha,
+        })
+    } else {
+        None
+    };
+
+    let clips_content =
+        nc.field("frameMaskDisabled").and_then(KiwiValue::as_bool) == Some(false) && !resize_to_fit;
+
+    let component_id = nc
+        .field("symbolData")
+        .and_then(|sd| sd.field("symbolID"))
+        .and_then(guid_from_kiwi)
+        .filter(|g| !is_unset_guid(*g))
+        .map(|g| {
+            ctx.guid_to_node_id
+                .get(&g)
+                .cloned()
+                .unwrap_or_else(|| NodeId::new(g.to_string()))
+        });
+
+    let component_props = component_prop_defs_from_nc(nc);
+
+    let mut instance_overrides = Vec::new();
+    if let Some(ov_json) = read_akort_plugin(&plugins, AKORT_OVERRIDES_KEY)
+        && let Ok(mut parsed) = serde_json::from_str::<Vec<InstanceOverride>>(ov_json)
+    {
+        for ov in &mut parsed {
+            match &mut ov.value {
+                OverrideValue::ImageAsset(h) => {
+                    *h = resolve_imported_image_hash(h, ctx.wire_to_sha256);
+                }
+                OverrideValue::Fills(paints) => {
+                    for paint in paints {
+                        match &mut paint.kind {
+                            PaintKind::Image { asset_hash, .. } => {
+                                *asset_hash =
+                                    resolve_imported_image_hash(asset_hash, ctx.wire_to_sha256);
+                            }
+                            PaintKind::Video {
+                                poster_hash: Some(poster),
+                                ..
+                            } => {
+                                *poster = resolve_imported_image_hash(poster, ctx.wire_to_sha256);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        instance_overrides = parsed;
+    } else if let Some(sym_ovs) = nc
+        .field("symbolData")
+        .and_then(|sd| sd.field("symbolOverrides"))
+        .and_then(KiwiValue::as_array)
+    {
+        for ov in sym_ovs {
+            let target_path = ov
+                .field("guidPath")
+                .and_then(|gp| gp.field("guids"))
+                .and_then(KiwiValue::as_array)
+                .map(|gs| {
+                    gs.iter()
+                        .filter_map(guid_from_kiwi)
+                        .map(|g| {
+                            ctx.guid_to_node_id
+                                .get(&g)
+                                .map_or_else(|| g.to_string(), |nid| nid.as_str().to_owned())
+                        })
+                        .collect::<Vec<_>>()
+                        .join("/")
+                })
+                .unwrap_or_default();
+            if let Some(chars) = ov
+                .field("textData")
+                .and_then(|td| td.field("characters"))
+                .and_then(KiwiValue::as_str)
+            {
+                instance_overrides.push(InstanceOverride {
+                    target_path: target_path.clone(),
+                    value: OverrideValue::Text(chars.to_owned()),
+                });
+            }
+            if let Some(vis) = ov.field("visible").and_then(KiwiValue::as_bool) {
+                instance_overrides.push(InstanceOverride {
+                    target_path: target_path.clone(),
+                    value: OverrideValue::Visible(vis),
+                });
+            }
+            if let Some(fp) = ov.field("fillPaints").and_then(KiwiValue::as_array) {
+                let paints = fp
+                    .iter()
+                    .map(|p| paint_from_kiwi(p, ctx.var_guid_to_token, ctx.wire_to_sha256))
+                    .collect();
+                instance_overrides.push(InstanceOverride {
+                    target_path: target_path.clone(),
+                    value: OverrideValue::Fills(paints),
+                });
+            }
+        }
+    }
+
+    let mut variable_bindings = VariableBindings::default();
+    for map_key in ["variableConsumptionMap", "parameterConsumptionMap"] {
+        if let Some(entries) = nc
+            .field(map_key)
+            .and_then(|m| m.field("entries"))
+            .and_then(KiwiValue::as_array)
+        {
+            for entry in entries {
+                let Some(vf) = entry.field("variableField").and_then(KiwiValue::as_str) else {
+                    continue;
+                };
+                if let Some(vd) = entry.field("variableData")
+                    && let Some(vg) = extract_alias_guid(vd)
+                {
+                    let tok = ctx
+                        .var_guid_to_token
+                        .get(&vg)
+                        .cloned()
+                        .unwrap_or_else(|| vg.to_string());
+                    variable_bindings
+                        .fields
+                        .insert(variable_field_to_ir(vf), tok);
+                }
+            }
+        }
+    }
+
+    let mut pinned_modes = BTreeMap::new();
+    if let Some(entries) = nc
+        .field("variableModeBySetMap")
+        .and_then(|m| m.field("entries"))
+        .and_then(KiwiValue::as_array)
+    {
+        for entry in entries {
+            let Some(cg) = entry
+                .field("variableSetID")
+                .and_then(|vs| vs.field("guid"))
+                .and_then(guid_from_kiwi)
+            else {
+                continue;
+            };
+            let Some(mg) = entry.field("variableModeID").and_then(guid_from_kiwi) else {
+                continue;
+            };
+            let col_key = ctx
+                .col_guid_to_name
+                .get(&cg)
+                .cloned()
+                .unwrap_or_else(|| cg.to_string());
+            let mode_val = ctx
+                .mode_guid_to_id
+                .get(&(cg, mg))
+                .cloned()
+                .unwrap_or_else(|| mg.to_string());
+            pinned_modes.insert(col_key, mode_val);
+        }
+    }
+
+    let mut style_refs = BTreeMap::new();
+    let style_pairs = [
+        ("fill", "styleIdForFill", "inheritFillStyleID"),
+        (
+            "stroke",
+            "styleIdForStrokeFill",
+            "inheritFillStyleIDForStroke",
+        ),
+        ("text", "styleIdForText", "inheritTextStyleID"),
+        ("effect", "styleIdForEffect", "inheritEffectStyleID"),
+        ("grid", "styleIdForGrid", "inheritGridStyleID"),
+    ];
+    for (slot, modern_field, legacy_field) in style_pairs {
+        let sguid = nc
+            .field(modern_field)
+            .and_then(|s| s.field("guid"))
+            .and_then(guid_from_kiwi)
+            .or_else(|| nc.field(legacy_field).and_then(guid_from_kiwi))
+            .filter(|g| !is_unset_guid(*g));
+        if let Some(sg) = sguid {
+            let sname = ctx
+                .style_guid_to_name
+                .get(&sg)
+                .cloned()
+                .unwrap_or_else(|| sg.to_string());
+            style_refs.insert(slot.to_owned(), sname);
+        }
+    }
+
+    let icon_name = read_akort_plugin(&plugins, AKORT_ICON_NAME_KEY).map(str::to_owned);
+    let image_asset = read_akort_plugin(&plugins, AKORT_IMAGE_ASSET_KEY)
+        .map(|h| resolve_imported_image_hash(h, ctx.wire_to_sha256))
+        .or_else(|| {
+            if kind == NodeKind::Image {
+                fills.iter().find_map(|f| match &f.kind {
+                    PaintKind::Image { asset_hash, .. } if !asset_hash.is_empty() => {
+                        Some(asset_hash.clone())
+                    }
+                    _ => None,
+                })
+            } else {
+                None
+            }
+        });
+    let slot_name = read_akort_plugin(&plugins, AKORT_SLOT_NAME_KEY).map(str::to_owned);
+
+    NodeRecord {
+        id: node_id,
+        source_id,
+        wire_guid: Some(guid),
+        parent,
+        order_key,
+        children,
+        kind,
+        is_artboard,
+        name: nc
+            .field("name")
+            .and_then(KiwiValue::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        visible: nc
+            .field("visible")
+            .and_then(KiwiValue::as_bool)
+            .unwrap_or(true),
+        locked: nc
+            .field("locked")
+            .and_then(KiwiValue::as_bool)
+            .unwrap_or(false),
+        opacity: nc
+            .field("opacity")
+            .and_then(KiwiValue::as_f32)
+            .filter(|v| v.is_finite())
+            .unwrap_or(1.0),
+        blend_mode: nc
+            .field("blendMode")
+            .and_then(KiwiValue::as_str)
+            .map_or(BlendMode::PassThrough, blend_mode_from_wire),
+        clips_content,
+        is_mask,
+        mask_kind,
+        transform,
+        width,
+        height,
+        rotation,
+        flip_x,
+        flip_y,
+        constraints: Constraints {
+            horizontal: constraint_from_wire(
+                nc.field("horizontalConstraint").and_then(KiwiValue::as_str),
+            ),
+            vertical: constraint_from_wire(
+                nc.field("verticalConstraint").and_then(KiwiValue::as_str),
+            ),
+        },
+        corner_radii,
+        corner_smoothing,
+        fills,
+        strokes,
+        stroke_weights,
+        effects,
+        auto_layout,
+        layout_sizing_h,
+        layout_sizing_v,
+        layout_grow,
+        align_self,
+        layout_positioning_absolute,
+        min_width,
+        max_width,
+        min_height,
+        max_height,
+        grid_placement,
+        text,
+        vector,
+        boolean_op,
+        ellipse_arc,
+        polygon_sides,
+        star_inner_radius,
+        icon_name,
+        image_asset,
+        component_id,
+        component_props,
+        instance_overrides,
+        slot_name,
+        variable_bindings,
+        pinned_modes,
+        style_refs,
+    }
+}
+
 pub fn import_fig(fig_bytes: &[u8]) -> DesignResult<(AkDesignDocument, AssetStore)> {
+    let budget = RequestMemoryBudget::default();
+    import_fig_with_budget(fig_bytes, &budget)
+}
+
+pub fn import_fig_with_budget(
+    fig_bytes: &[u8],
+    budget: &RequestMemoryBudget,
+) -> DesignResult<(AkDesignDocument, AssetStore)> {
     if fig_bytes.len() > MAX_FIG_INPUT_BYTES {
         return Err(DesignError::LimitExceeded {
             limit: "MAX_FIG_INPUT_BYTES",
@@ -1927,74 +3544,127 @@ pub fn import_fig(fig_bytes: &[u8]) -> DesignResult<(AkDesignDocument, AssetStor
     }
 
     let mut assets = AssetStore::new();
+    let mut asset_wire_to_sha256: BTreeMap<String, String> = BTreeMap::new();
+    let mut preserved_videos: BTreeMap<String, String> = BTreeMap::new();
     let mut meta_file_name: Option<String> = None;
 
-    let canvas_owned: Vec<u8>;
-    let canvas_bytes: &[u8] = if is_zip_archive(fig_bytes) {
-        let entries = read_zip_archive(fig_bytes)?;
-        if let Some(meta_raw) = entries.get("meta.json")
-            && let Ok(meta_json) = serde_json::from_slice::<serde_json::Value>(meta_raw)
-        {
-            meta_file_name = meta_json
-                .get("file_name")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned);
-        }
-        for (name, data) in &entries {
-            if let Some(hash_key) = name.strip_prefix("images/")
+    let (container, mut container_reservation, _media_reservation) = if is_zip_archive(fig_bytes) {
+        let (mut entries, mut zip_reservation) = read_zip_archive_with_budget(fig_bytes, budget)?;
+        let canvas_name = find_canvas_entry_name(&entries).ok_or_else(|| {
+            DesignError::Codec("no canvas entry found in .fig ZIP archive".to_owned())
+        })?;
+        let canvas_owned = entries.remove(&canvas_name).ok_or_else(|| {
+            DesignError::Codec("no canvas entry found in .fig ZIP archive".to_owned())
+        })?;
+        let mut video_b64_reservation = budget.try_reserve(0)?;
+        for (name, data) in entries {
+            if name == "meta.json" {
+                if let Ok(meta_json) = serde_json::from_slice::<serde_json::Value>(&data) {
+                    meta_file_name = meta_json
+                        .get("file_name")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned);
+                }
+            } else if let Some(hash_key) = name.strip_prefix("images/")
                 && !hash_key.is_empty()
             {
-                let key = hash_key.to_ascii_lowercase();
+                let wire_key = hash_key.to_ascii_lowercase();
+                let canonical_sha = sha256_hex(&data);
                 let snapshot = AssetSnapshot {
-                    sha256: sha256_hex(data),
-                    ext: detect_image_ext(data).to_owned(),
+                    sha256: canonical_sha.clone(),
+                    ext: detect_image_ext(&data).to_owned(),
                     width: None,
                     height: None,
                     byte_len: data.len(),
                 };
-                assets.insert(key, data.clone(), snapshot);
+                asset_wire_to_sha256.insert(wire_key, canonical_sha.clone());
+                assets.insert(canonical_sha, data, snapshot);
+            } else if name.starts_with("videos/") && name.len() > "videos/".len() {
+                let est_b64 = data.len().div_ceil(3).saturating_mul(4);
+                reserve_additional(budget, &mut video_b64_reservation, est_b64)?;
+                preserved_videos.insert(name, BASE64_STANDARD.encode(&data));
             }
         }
-        canvas_owned = find_canvas_entry(&entries)
-            .ok_or_else(|| {
-                DesignError::Codec("no canvas entry found in .fig ZIP archive".to_owned())
-            })?
-            .to_vec();
-        &canvas_owned
+        let kept_media_bytes: usize = assets
+            .blobs
+            .values()
+            .map(Vec::len)
+            .fold(0_usize, usize::saturating_add)
+            .saturating_add(
+                preserved_videos
+                    .values()
+                    .map(String::len)
+                    .fold(0_usize, usize::saturating_add),
+            );
+        drop(video_b64_reservation);
+        zip_reservation.resize(canvas_owned.len().saturating_add(kept_media_bytes))?;
+        let (container, container_res) = decode_fig_container_with_budget(&canvas_owned, budget)?;
+        drop(canvas_owned);
+        zip_reservation.resize(kept_media_bytes)?;
+        (container, container_res, zip_reservation)
     } else if FigContainerKind::from_magic(fig_bytes).is_some() {
-        fig_bytes
+        let (container, container_res) = decode_fig_container_with_budget(fig_bytes, budget)?;
+        let empty_res = budget.try_reserve(0)?;
+        (container, container_res, empty_res)
     } else {
         return Err(DesignError::Codec(
             "input is neither a ZIP .fig archive nor a fig-kiwi container".to_owned(),
         ));
     };
 
-    let container = decode_fig_container(canvas_bytes)?;
-    let schema = decode_binary_schema(&container.schema_raw)?;
-    let message = decode_message(&schema, "Message", &container.data_raw)?;
+    let FigContainer {
+        version: container_version,
+        schema_deflated,
+        schema_raw,
+        data_raw,
+        extra_chunks,
+        ..
+    } = container;
+    drop(schema_deflated);
+    drop(extra_chunks);
+    container_reservation.resize(schema_raw.len().saturating_add(data_raw.len()))?;
+
+    let (schema, schema_reservation) = decode_binary_schema_with_budget(&schema_raw, budget)?;
+    let (message, _message_reservation) =
+        decode_message_with_budget(&schema, "Message", &data_raw, budget)?;
+    drop(schema);
+    drop(schema_reservation);
+    drop(data_raw);
+    container_reservation.resize(schema_raw.len())?;
 
     let mut preserved = PreservedFigData {
-        schema_blob: container.schema_raw,
-        container_version: container.version,
+        schema_blob: schema_raw,
+        container_version,
+        preserved_videos,
+        asset_wire_to_sha256,
         ..Default::default()
     };
+    let mut preserved_reservation = budget.try_reserve(0)?;
 
-    let mut raw_blobs: Vec<Vec<u8>> = Vec::new();
+    let mut raw_blobs: Vec<&[u8]> = Vec::new();
     if let Some(blobs_arr) = message.field("blobs").and_then(KiwiValue::as_array) {
+        if blobs_arr.len() > MAX_NODE_CHANGES {
+            return Err(DesignError::LimitExceeded {
+                limit: "MAX_NODE_CHANGES",
+                actual: blobs_arr.len() as u64,
+                max: MAX_NODE_CHANGES as u64,
+            });
+        }
         for (idx, blob_val) in blobs_arr.iter().enumerate() {
             let bytes = blob_val
                 .field("bytes")
                 .and_then(KiwiValue::as_bytes)
-                .map(ToOwned::to_owned)
-                .unwrap_or_default();
+                .unwrap_or(&[]);
             let u32_idx = u32::try_from(idx)
                 .map_err(|_| DesignError::Codec("blob index exceeds u32::MAX".to_owned()))?;
+            let est_b64 = bytes.len().div_ceil(3).saturating_mul(4).saturating_add(64);
+            reserve_additional(budget, &mut preserved_reservation, est_b64)?;
             preserved.blobs.insert(
                 u32_idx,
                 RawBlobRef {
                     index: u32_idx,
-                    sha256: sha256_hex(&bytes),
-                    bytes_b64: BASE64_STANDARD.encode(&bytes),
+                    sha256: sha256_hex(bytes),
+                    bytes_b64: BASE64_STANDARD.encode(bytes),
                 },
             );
             raw_blobs.push(bytes);
@@ -2013,9 +3683,37 @@ pub fn import_fig(fig_bytes: &[u8]) -> DesignResult<(AkDesignDocument, AssetStor
         });
     }
 
+    // Capture every wire NodeChange (including REMOVED, duplicate GUIDs & unrecognized internal-canvas records).
+    for nc in node_changes {
+        if let Some(guid) = nc.field("guid").and_then(guid_from_kiwi) {
+            let pre_est = estimate_kiwi_json_bytes(nc);
+            reserve_additional(budget, &mut preserved_reservation, pre_est)?;
+            let raw_json = kiwi_to_json(nc);
+            let actual = estimate_json_bytes(&raw_json);
+            if actual > pre_est {
+                reserve_additional(budget, &mut preserved_reservation, actual - pre_est)?;
+            }
+            push_raw_node_change(&mut preserved.raw_node_changes, guid, raw_json);
+        }
+    }
+
+    let mut last_idx_by_guid: BTreeMap<WireGuid, usize> = BTreeMap::new();
+    for (idx, nc) in node_changes.iter().enumerate() {
+        if let Some(guid) = nc.field("guid").and_then(guid_from_kiwi) {
+            last_idx_by_guid.insert(guid, idx);
+        }
+    }
     let active_ncs: Vec<&KiwiValue> = node_changes
         .iter()
-        .filter(|nc| nc.field("phase").and_then(KiwiValue::as_str) != Some("REMOVED"))
+        .enumerate()
+        .filter(|(idx, nc)| {
+            nc.field("phase").and_then(KiwiValue::as_str) != Some("REMOVED")
+                && nc
+                    .field("guid")
+                    .and_then(guid_from_kiwi)
+                    .is_none_or(|g| last_idx_by_guid.get(&g) == Some(idx))
+        })
+        .map(|(_, nc)| nc)
         .collect();
 
     let mut doc = AkDesignDocument {
@@ -2052,14 +3750,26 @@ pub fn import_fig(fig_bytes: &[u8]) -> DesignResult<(AkDesignDocument, AssetStor
                 doc.color_profile = profile;
                 preserved.color_profile = profile;
                 preserved.resource_guids.insert("document".to_owned(), guid);
-                capture_preserved_fields(nc, guid, &mut preserved);
+                capture_preserved_fields(
+                    nc,
+                    guid,
+                    &mut preserved,
+                    budget,
+                    &mut preserved_reservation,
+                )?;
             }
             "CANVAS" if nc.field("internalOnly").and_then(KiwiValue::as_bool) == Some(true) => {
                 internal_canvas_guids.insert(guid);
                 preserved
                     .resource_guids
                     .insert("internal_canvas".to_owned(), guid);
-                capture_preserved_fields(nc, guid, &mut preserved);
+                capture_preserved_fields(
+                    nc,
+                    guid,
+                    &mut preserved,
+                    budget,
+                    &mut preserved_reservation,
+                )?;
             }
             "VARIABLE_SET" => {
                 let name = nc
@@ -2127,7 +3837,13 @@ pub fn import_fig(fig_bytes: &[u8]) -> DesignResult<(AkDesignDocument, AssetStor
                         variables: BTreeMap::new(),
                     },
                 );
-                capture_preserved_fields(nc, guid, &mut preserved);
+                capture_preserved_fields(
+                    nc,
+                    guid,
+                    &mut preserved,
+                    budget,
+                    &mut preserved_reservation,
+                )?;
             }
             _ => {}
         }
@@ -2227,7 +3943,7 @@ pub fn import_fig(fig_bytes: &[u8]) -> DesignResult<(AkDesignDocument, AssetStor
                     },
                 );
             }
-            capture_preserved_fields(nc, guid, &mut preserved);
+            capture_preserved_fields(nc, guid, &mut preserved, budget, &mut preserved_reservation)?;
             continue;
         }
         if let Some(st) = nc.field("styleType").and_then(KiwiValue::as_str)
@@ -2249,7 +3965,9 @@ pub fn import_fig(fig_bytes: &[u8]) -> DesignResult<(AkDesignDocument, AssetStor
                 .and_then(KiwiValue::as_array)
                 .map(|arr| {
                     arr.iter()
-                        .map(|p| paint_from_kiwi(p, &var_guid_to_token))
+                        .map(|p| {
+                            paint_from_kiwi(p, &var_guid_to_token, &preserved.asset_wire_to_sha256)
+                        })
                         .collect()
                 })
                 .unwrap_or_default();
@@ -2258,6 +3976,7 @@ pub fn import_fig(fig_bytes: &[u8]) -> DesignResult<(AkDesignDocument, AssetStor
                     nc,
                     &TextStyle::default(),
                     &var_guid_to_token,
+                    &preserved.asset_wire_to_sha256,
                 ))
             } else {
                 None
@@ -2281,7 +4000,7 @@ pub fn import_fig(fig_bytes: &[u8]) -> DesignResult<(AkDesignDocument, AssetStor
                     effects,
                 },
             );
-            capture_preserved_fields(nc, guid, &mut preserved);
+            capture_preserved_fields(nc, guid, &mut preserved, budget, &mut preserved_reservation)?;
         }
     }
 
@@ -2340,7 +4059,7 @@ pub fn import_fig(fig_bytes: &[u8]) -> DesignResult<(AkDesignDocument, AssetStor
 
         if ntype == "CANVAS" {
             canvas_entries.push((order_key, guid, node_id));
-            capture_preserved_fields(nc, guid, &mut preserved);
+            capture_preserved_fields(nc, guid, &mut preserved, budget, &mut preserved_reservation)?;
         } else if let Some(parent_guid) = nc
             .field("parentIndex")
             .and_then(|pi| pi.field("guid"))
@@ -2394,7 +4113,50 @@ pub fn import_fig(fig_bytes: &[u8]) -> DesignResult<(AkDesignDocument, AssetStor
         });
     }
 
+    // Pre-index grid tracks once per grid parent so anchored children do O(log n) lookups.
+    let mut grid_parent_row_index: BTreeMap<WireGuid, BTreeMap<WireGuid, u32>> = BTreeMap::new();
+    let mut grid_parent_col_index: BTreeMap<WireGuid, BTreeMap<WireGuid, u32>> = BTreeMap::new();
+    for (&g, &nc) in &guid_to_nc {
+        if nc.field("stackMode").and_then(KiwiValue::as_str) == Some("GRID")
+            || nc.field("gridRows").is_some()
+            || nc.field("gridColumns").is_some()
+        {
+            let rows = extract_grid_track_guids(nc, "gridRows");
+            if !rows.is_empty() {
+                grid_parent_row_index.insert(
+                    g,
+                    rows.into_iter()
+                        .enumerate()
+                        .map(|(i, tg)| (tg, (i + 1) as u32))
+                        .collect(),
+                );
+            }
+            let cols = extract_grid_track_guids(nc, "gridColumns");
+            if !cols.is_empty() {
+                grid_parent_col_index.insert(
+                    g,
+                    cols.into_iter()
+                        .enumerate()
+                        .map(|(i, tg)| (tg, (i + 1) as u32))
+                        .collect(),
+                );
+            }
+        }
+    }
+
     // Pass 5: build NodeRecords for all non-canvas scene nodes.
+    let proj_ctx = NodeProjectionCtx {
+        guid_to_node_id: &guid_to_node_id,
+        col_guid_to_name: &col_guid_to_name,
+        mode_guid_to_id: &mode_guid_to_id,
+        var_guid_to_token: &var_guid_to_token,
+        style_guid_to_name: &style_guid_to_name,
+        wire_to_sha256: &preserved.asset_wire_to_sha256,
+        grid_parent_row_index: &grid_parent_row_index,
+        grid_parent_col_index: &grid_parent_col_index,
+    };
+    let blob_lookup = BlobBytesLookup::Raw(&raw_blobs);
+    let mut pending_preserved_captures: Vec<(WireGuid, &KiwiValue)> = Vec::new();
     for (&guid, &nc) in &guid_to_nc {
         if canvas_guid_set.contains(&guid) {
             continue;
@@ -2402,9 +4164,6 @@ pub fn import_fig(fig_bytes: &[u8]) -> DesignResult<(AkDesignDocument, AssetStor
         let Some(node_id) = guid_to_node_id.get(&guid).cloned() else {
             continue;
         };
-        let plugins = plugin_data_from_nc(nc);
-        let source_id =
-            read_akort_plugin(&plugins, AKORT_SEMANTIC_ID_KEY).and_then(|s| SourceId::new(s).ok());
         let parent_guid = nc
             .field("parentIndex")
             .and_then(|pi| pi.field("guid"))
@@ -2424,742 +4183,39 @@ pub fn import_fig(fig_bytes: &[u8]) -> DesignResult<(AkDesignDocument, AssetStor
                     .collect()
             })
             .unwrap_or_default();
-
-        let raw_type = nc
-            .field("type")
-            .and_then(KiwiValue::as_str)
-            .unwrap_or("FRAME");
-        let stack_mode_str = nc.field("stackMode").and_then(KiwiValue::as_str);
-        let resize_to_fit = nc.field("resizeToFit").and_then(KiwiValue::as_bool) == Some(true);
-        let is_state_group = nc.field("isStateGroup").and_then(KiwiValue::as_bool) == Some(true);
-        let akort_kind_hint = read_akort_plugin(&plugins, AKORT_NODE_KIND_KEY);
-
-        let kind = match akort_kind_hint {
-            Some("icon") => NodeKind::Icon,
-            Some("image") => NodeKind::Image,
-            _ => match raw_type {
-                "SECTION" => NodeKind::Section,
-                "GROUP" => NodeKind::Group,
-                "FRAME" if is_state_group => NodeKind::ComponentSet,
-                "FRAME"
-                    if resize_to_fit
-                        && (stack_mode_str.is_none() || stack_mode_str == Some("NONE")) =>
-                {
-                    NodeKind::Group
-                }
-                "FRAME" => NodeKind::Frame,
-                "RECTANGLE" => NodeKind::Rectangle,
-                "ROUNDED_RECTANGLE" => NodeKind::RoundedRectangle,
-                "ELLIPSE" => NodeKind::Ellipse,
-                "LINE" => NodeKind::Line,
-                "REGULAR_POLYGON" => NodeKind::Polygon,
-                "STAR" => NodeKind::Star,
-                "VECTOR" => NodeKind::Vector,
-                "BOOLEAN_OPERATION" => NodeKind::BooleanOperation,
-                "TEXT" => NodeKind::Text,
-                "TEXT_PATH" => NodeKind::TextPath,
-                "SYMBOL" => NodeKind::Component,
-                "INSTANCE" => NodeKind::Instance,
-                _ => NodeKind::Frame,
-            },
-        };
-
+        let parent_nc = parent_guid.and_then(|pg| guid_to_nc.get(&pg).copied());
+        let parent_stack_mode = parent_nc
+            .and_then(|pnc| pnc.field("stackMode"))
+            .and_then(KiwiValue::as_str);
         let parent_is_canvas_or_section = parent_guid.is_some_and(|pg| {
             canvas_guid_set.contains(&pg)
-                || guid_to_nc
-                    .get(&pg)
+                || parent_nc
                     .and_then(|pnc| pnc.field("type"))
                     .and_then(KiwiValue::as_str)
                     == Some("SECTION")
         });
-        let is_artboard = kind == NodeKind::Frame && parent_is_canvas_or_section;
 
-        let (width, height) = nc
-            .field("size")
-            .and_then(vector_from_kiwi)
-            .map(|(w, h)| {
-                (
-                    if w.is_finite() { w } else { 0.0 },
-                    if h.is_finite() { h } else { 0.0 },
-                )
-            })
-            .unwrap_or((0.0, 0.0));
-        let transform = nc
-            .field("transform")
-            .and_then(matrix_from_kiwi)
-            .unwrap_or_default();
-        let det = transform.m00 * transform.m11 - transform.m01 * transform.m10;
-        let flip_x = det < 0.0;
-        let rotation = transform
-            .m10
-            .atan2(if flip_x { transform.m11 } else { transform.m00 })
-            .to_degrees();
-
-        let base_r = nc
-            .field("cornerRadius")
-            .and_then(KiwiValue::as_f32)
-            .filter(|v| v.is_finite())
-            .unwrap_or(0.0);
-        let corner_radii = CornerRadii {
-            top_left: nc
-                .field("rectangleTopLeftCornerRadius")
-                .and_then(KiwiValue::as_f32)
-                .filter(|v| v.is_finite())
-                .unwrap_or(base_r),
-            top_right: nc
-                .field("rectangleTopRightCornerRadius")
-                .and_then(KiwiValue::as_f32)
-                .filter(|v| v.is_finite())
-                .unwrap_or(base_r),
-            bottom_right: nc
-                .field("rectangleBottomRightCornerRadius")
-                .and_then(KiwiValue::as_f32)
-                .filter(|v| v.is_finite())
-                .unwrap_or(base_r),
-            bottom_left: nc
-                .field("rectangleBottomLeftCornerRadius")
-                .and_then(KiwiValue::as_f32)
-                .filter(|v| v.is_finite())
-                .unwrap_or(base_r),
-        };
-        let corner_smoothing = nc
-            .field("cornerSmoothing")
-            .and_then(KiwiValue::as_f32)
-            .filter(|v| v.is_finite())
-            .unwrap_or(0.0);
-
-        let fills: Vec<Paint> = nc
-            .field("fillPaints")
-            .and_then(KiwiValue::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .map(|p| paint_from_kiwi(p, &var_guid_to_token))
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        let stroke_weight = nc
-            .field("strokeWeight")
-            .and_then(KiwiValue::as_f32)
-            .filter(|v| v.is_finite())
-            .unwrap_or(1.0);
-        let stroke_align =
-            stroke_align_from_wire(nc.field("strokeAlign").and_then(KiwiValue::as_str));
-        let stroke_cap = stroke_cap_from_wire(nc.field("strokeCap").and_then(KiwiValue::as_str));
-        let stroke_join = stroke_join_from_wire(nc.field("strokeJoin").and_then(KiwiValue::as_str));
-        let miter_limit = nc
-            .field("miterLimit")
-            .and_then(KiwiValue::as_f32)
-            .filter(|v| v.is_finite())
-            .unwrap_or(4.0);
-        let dash_pattern: Vec<f32> = nc
-            .field("dashPattern")
-            .and_then(KiwiValue::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(KiwiValue::as_f32)
-                    .filter(|v| v.is_finite())
-                    .collect()
-            })
-            .unwrap_or_default();
-        let strokes: Vec<Stroke> = nc
-            .field("strokePaints")
-            .and_then(KiwiValue::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .map(|p| Stroke {
-                        paint: paint_from_kiwi(p, &var_guid_to_token),
-                        weight: stroke_weight,
-                        align: stroke_align,
-                        cap: stroke_cap,
-                        join: stroke_join,
-                        miter_limit,
-                        dash_pattern: dash_pattern.clone(),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        let stroke_weights = if nc
-            .field("borderStrokeWeightsIndependent")
-            .and_then(KiwiValue::as_bool)
-            == Some(true)
-            || nc.field("borderTopWeight").is_some()
-            || nc.field("borderRightWeight").is_some()
-            || nc.field("borderBottomWeight").is_some()
-            || nc.field("borderLeftWeight").is_some()
-        {
-            Some(StrokeWeights {
-                top: nc
-                    .field("borderTopWeight")
-                    .and_then(KiwiValue::as_f32)
-                    .unwrap_or(stroke_weight),
-                right: nc
-                    .field("borderRightWeight")
-                    .and_then(KiwiValue::as_f32)
-                    .unwrap_or(stroke_weight),
-                bottom: nc
-                    .field("borderBottomWeight")
-                    .and_then(KiwiValue::as_f32)
-                    .unwrap_or(stroke_weight),
-                left: nc
-                    .field("borderLeftWeight")
-                    .and_then(KiwiValue::as_f32)
-                    .unwrap_or(stroke_weight),
-            })
-        } else {
-            None
-        };
-
-        let effects: Vec<Effect> = nc
-            .field("effects")
-            .and_then(KiwiValue::as_array)
-            .map(|arr| arr.iter().map(effect_from_kiwi).collect())
-            .unwrap_or_default();
-
-        // Auto-layout mapping.
-        let layout_mode = match stack_mode_str {
-            Some("HORIZONTAL") => LayoutMode::Horizontal,
-            Some("VERTICAL") => LayoutMode::Vertical,
-            Some("GRID") => LayoutMode::Grid,
-            _ => LayoutMode::None,
-        };
-        let (auto_layout, mut layout_sizing_h, mut layout_sizing_v) =
-            if layout_mode != LayoutMode::None {
-                let base_pad = nc
-                    .field("stackPadding")
-                    .and_then(KiwiValue::as_f32)
-                    .filter(|v| v.is_finite())
-                    .unwrap_or(0.0);
-                let top = nc
-                    .field("stackVerticalPadding")
-                    .and_then(KiwiValue::as_f32)
-                    .filter(|v| v.is_finite())
-                    .unwrap_or(base_pad);
-                let left = nc
-                    .field("stackHorizontalPadding")
-                    .and_then(KiwiValue::as_f32)
-                    .filter(|v| v.is_finite())
-                    .unwrap_or(base_pad);
-                let bottom = nc
-                    .field("stackPaddingBottom")
-                    .and_then(KiwiValue::as_f32)
-                    .filter(|v| v.is_finite())
-                    .unwrap_or(top);
-                let right = nc
-                    .field("stackPaddingRight")
-                    .and_then(KiwiValue::as_f32)
-                    .filter(|v| v.is_finite())
-                    .unwrap_or(left);
-
-                let primary_sizing = if nc.field("stackPrimarySizing").is_none()
-                    && matches!(layout_mode, LayoutMode::Horizontal | LayoutMode::Vertical)
-                {
-                    SizingMode::Hug
-                } else {
-                    sizing_from_wire(nc.field("stackPrimarySizing").and_then(KiwiValue::as_str))
-                };
-                let counter_sizing =
-                    sizing_from_wire(nc.field("stackCounterSizing").and_then(KiwiValue::as_str));
-                let (sh, sv) = match layout_mode {
-                    LayoutMode::Horizontal => (primary_sizing, counter_sizing),
-                    LayoutMode::Vertical => (counter_sizing, primary_sizing),
-                    LayoutMode::Grid | LayoutMode::None => (SizingMode::Fixed, SizingMode::Fixed),
-                };
-
-                let counter_axis_spacing = nc
-                    .field("stackCounterSpacing")
-                    .and_then(KiwiValue::as_f32)
-                    .and_then(|v| v.is_finite().then_some(v));
-                let align_content = match nc
-                    .field("stackCounterAlignContent")
-                    .and_then(KiwiValue::as_str)
-                {
-                    Some("STRETCH") => Some(Align::Stretch),
-                    Some("SPACE_BETWEEN") => Some(Align::Center),
-                    _ => None,
-                };
-                let al = AutoLayout {
-                    mode: layout_mode,
-                    wrap: nc.field("stackWrap").and_then(KiwiValue::as_str) == Some("WRAP"),
-                    justify: justify_from_wire(
-                        nc.field("stackPrimaryAlignItems")
-                            .or_else(|| nc.field("stackJustify"))
-                            .and_then(KiwiValue::as_str),
-                    ),
-                    align_items: align_from_wire(
-                        nc.field("stackCounterAlignItems")
-                            .or_else(|| nc.field("stackCounterAlign"))
-                            .and_then(KiwiValue::as_str),
-                    ),
-                    align_content,
-                    gap: nc
-                        .field("stackSpacing")
-                        .and_then(KiwiValue::as_f32)
-                        .filter(|v| v.is_finite())
-                        .unwrap_or(0.0),
-                    counter_axis_spacing,
-                    padding: Padding {
-                        top,
-                        right,
-                        bottom,
-                        left,
-                    },
-                    reverse_z_index: nc
-                        .field("stackReverseZIndex")
-                        .and_then(KiwiValue::as_bool)
-                        .unwrap_or(false),
-                    strokes_included_in_layout: nc
-                        .field("bordersTakeSpace")
-                        .and_then(KiwiValue::as_bool)
-                        .unwrap_or(false),
-                    grid_columns: Vec::new(),
-                    grid_rows: Vec::new(),
-                };
-                (Some(al), sh, sv)
-            } else {
-                (None, SizingMode::Fixed, SizingMode::Fixed)
-            };
-
-        let layout_grow = nc
-            .field("stackChildPrimaryGrow")
-            .and_then(KiwiValue::as_f32)
-            .filter(|v| v.is_finite())
-            .unwrap_or(0.0);
-        let align_self =
-            align_self_from_wire(nc.field("stackChildAlignSelf").and_then(KiwiValue::as_str));
-        let layout_positioning_absolute =
-            nc.field("stackPositioning").and_then(KiwiValue::as_str) == Some("ABSOLUTE");
-
-        // Reflect child Fill sizing when parent is an auto-layout container.
-        if let Some(pnc) = parent_guid.and_then(|pg| guid_to_nc.get(&pg).copied()) {
-            match pnc.field("stackMode").and_then(KiwiValue::as_str) {
-                Some("HORIZONTAL") if layout_grow > 0.0 && layout_sizing_h == SizingMode::Fixed => {
-                    layout_sizing_h = SizingMode::Fill;
-                }
-                Some("VERTICAL") if layout_grow > 0.0 && layout_sizing_v == SizingMode::Fixed => {
-                    layout_sizing_v = SizingMode::Fill;
-                }
-                _ => {}
-            }
-        }
-
-        let min_width = nc
-            .field("minSize")
-            .and_then(|ms| ms.field("value"))
-            .and_then(|v| v.field("x"))
-            .and_then(KiwiValue::as_f32)
-            .filter(|v| v.is_finite() && *v > 0.0);
-        let min_height = nc
-            .field("minSize")
-            .and_then(|ms| ms.field("value"))
-            .and_then(|v| v.field("y"))
-            .and_then(KiwiValue::as_f32)
-            .filter(|v| v.is_finite() && *v > 0.0);
-        let max_width = nc
-            .field("maxSize")
-            .and_then(|ms| ms.field("value"))
-            .and_then(|v| v.field("x"))
-            .and_then(KiwiValue::as_f32)
-            .filter(|v| v.is_finite() && *v >= 0.0);
-        let max_height = nc
-            .field("maxSize")
-            .and_then(|ms| ms.field("value"))
-            .and_then(|v| v.field("y"))
-            .and_then(KiwiValue::as_f32)
-            .filter(|v| v.is_finite() && *v >= 0.0);
-
-        let grid_placement =
-            if nc.field("gridRowSpan").is_some() || nc.field("gridColumnSpan").is_some() {
-                Some(GridPlacement {
-                    row: None,
-                    col: None,
-                    row_span: nc
-                        .field("gridRowSpan")
-                        .and_then(KiwiValue::as_u32)
-                        .unwrap_or(1),
-                    col_span: nc
-                        .field("gridColumnSpan")
-                        .and_then(KiwiValue::as_u32)
-                        .unwrap_or(1),
-                })
-            } else {
-                None
-            };
-
-        let text = if matches!(kind, NodeKind::Text | NodeKind::TextPath)
-            || nc.field("textData").is_some()
-        {
-            Some(text_data_from_nc(nc, &var_guid_to_token))
-        } else {
-            None
-        };
-
-        let vector = if kind == NodeKind::Vector
-            || nc.field("vectorData").is_some()
-            || nc.field("fillGeometry").is_some()
-            || nc.field("strokeGeometry").is_some()
-        {
-            let network_blob_index = nc
-                .field("vectorData")
-                .and_then(|vd| vd.field("vectorNetworkBlob"))
-                .and_then(KiwiValue::as_u32);
-            let mut winding_rule = None;
-            let mut path_commands = Vec::new();
-            let mut fill_geometry_blobs = Vec::new();
-            if let Some(fg) = nc.field("fillGeometry").and_then(KiwiValue::as_array) {
-                for p in fg {
-                    if winding_rule.is_none() {
-                        winding_rule = p
-                            .field("windingRule")
-                            .and_then(KiwiValue::as_str)
-                            .map(str::to_owned);
-                    }
-                    if let Some(bidx) = p.field("commandsBlob").and_then(KiwiValue::as_u32) {
-                        fill_geometry_blobs.push(bidx);
-                        if let Some(blob) = raw_blobs.get(bidx as usize)
-                            && let Some(cmd) = decode_commands_blob(blob)
-                        {
-                            path_commands.push(cmd);
-                        }
-                    }
-                }
-            }
-            let stroke_geometry_blobs: Vec<u32> = nc
-                .field("strokeGeometry")
-                .and_then(KiwiValue::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|p| p.field("commandsBlob").and_then(KiwiValue::as_u32))
-                        .collect()
-                })
-                .unwrap_or_default();
-            Some(VectorData {
-                winding_rule,
-                path_commands,
-                network_blob_index,
-                fill_geometry_blobs,
-                stroke_geometry_blobs,
-            })
-        } else {
-            None
-        };
-
-        let boolean_op = if kind == NodeKind::BooleanOperation {
-            Some(
-                match nc.field("booleanOperation").and_then(KiwiValue::as_str) {
-                    Some("SUBTRACT") => BooleanOp::Subtract,
-                    Some("INTERSECT") => BooleanOp::Intersect,
-                    Some("XOR" | "EXCLUDE") => BooleanOp::Exclude,
-                    _ => BooleanOp::Union,
-                },
-            )
-        } else {
-            None
-        };
-
-        let ellipse_arc = nc.field("arcData").map(|ad| EllipseArc {
-            start_angle: ad
-                .field("startingAngle")
-                .and_then(KiwiValue::as_f32)
-                .unwrap_or(0.0),
-            end_angle: ad
-                .field("endingAngle")
-                .and_then(KiwiValue::as_f32)
-                .unwrap_or(std::f32::consts::TAU),
-            inner_radius: ad
-                .field("innerRadius")
-                .and_then(KiwiValue::as_f32)
-                .unwrap_or(0.0),
-        });
-
-        let polygon_sides = if matches!(kind, NodeKind::Polygon | NodeKind::Star) {
-            nc.field("count").and_then(KiwiValue::as_u32)
-        } else {
-            None
-        };
-        let star_inner_radius = if kind == NodeKind::Star {
-            nc.field("starInnerScale")
-                .and_then(KiwiValue::as_f32)
-                .filter(|v| v.is_finite())
-        } else {
-            None
-        };
-
-        let is_mask = nc
-            .field("mask")
-            .and_then(KiwiValue::as_bool)
-            .unwrap_or(false);
-        let mask_kind = if is_mask {
-            Some(match nc.field("maskType").and_then(KiwiValue::as_str) {
-                Some("OUTLINE") => MaskKind::Vector,
-                Some("LUMINANCE") => MaskKind::Luminance,
-                _ => MaskKind::Alpha,
-            })
-        } else {
-            None
-        };
-
-        let clips_content = nc.field("frameMaskDisabled").and_then(KiwiValue::as_bool)
-            == Some(false)
-            && !resize_to_fit;
-
-        let component_id = nc
-            .field("symbolData")
-            .and_then(|sd| sd.field("symbolID"))
-            .and_then(guid_from_kiwi)
-            .filter(|g| !is_unset_guid(*g))
-            .map(|g| {
-                guid_to_node_id
-                    .get(&g)
-                    .cloned()
-                    .unwrap_or_else(|| NodeId::new(g.to_string()))
-            });
-
-        let component_props = component_prop_defs_from_nc(nc);
-
-        let mut instance_overrides = Vec::new();
-        if let Some(ov_json) = read_akort_plugin(&plugins, AKORT_OVERRIDES_KEY)
-            && let Ok(parsed) = serde_json::from_str::<Vec<InstanceOverride>>(ov_json)
-        {
-            instance_overrides = parsed;
-        } else if let Some(sym_ovs) = nc
-            .field("symbolData")
-            .and_then(|sd| sd.field("symbolOverrides"))
-            .and_then(KiwiValue::as_array)
-        {
-            for ov in sym_ovs {
-                let target_path = ov
-                    .field("guidPath")
-                    .and_then(|gp| gp.field("guids"))
-                    .and_then(KiwiValue::as_array)
-                    .map(|gs| {
-                        gs.iter()
-                            .filter_map(guid_from_kiwi)
-                            .map(|g| {
-                                guid_to_node_id
-                                    .get(&g)
-                                    .map_or_else(|| g.to_string(), |nid| nid.as_str().to_owned())
-                            })
-                            .collect::<Vec<_>>()
-                            .join("/")
-                    })
-                    .unwrap_or_default();
-                if let Some(chars) = ov
-                    .field("textData")
-                    .and_then(|td| td.field("characters"))
-                    .and_then(KiwiValue::as_str)
-                {
-                    instance_overrides.push(InstanceOverride {
-                        target_path: target_path.clone(),
-                        value: OverrideValue::Text(chars.to_owned()),
-                    });
-                }
-                if let Some(vis) = ov.field("visible").and_then(KiwiValue::as_bool) {
-                    instance_overrides.push(InstanceOverride {
-                        target_path: target_path.clone(),
-                        value: OverrideValue::Visible(vis),
-                    });
-                }
-                if let Some(fp) = ov.field("fillPaints").and_then(KiwiValue::as_array) {
-                    let paints = fp
-                        .iter()
-                        .map(|p| paint_from_kiwi(p, &var_guid_to_token))
-                        .collect();
-                    instance_overrides.push(InstanceOverride {
-                        target_path: target_path.clone(),
-                        value: OverrideValue::Fills(paints),
-                    });
-                }
-            }
-        }
-
-        let mut variable_bindings = VariableBindings::default();
-        for map_key in ["variableConsumptionMap", "parameterConsumptionMap"] {
-            if let Some(entries) = nc
-                .field(map_key)
-                .and_then(|m| m.field("entries"))
-                .and_then(KiwiValue::as_array)
-            {
-                for entry in entries {
-                    let Some(vf) = entry.field("variableField").and_then(KiwiValue::as_str) else {
-                        continue;
-                    };
-                    if let Some(vd) = entry.field("variableData")
-                        && let Some(vg) = extract_alias_guid(vd)
-                    {
-                        let tok = var_guid_to_token
-                            .get(&vg)
-                            .cloned()
-                            .unwrap_or_else(|| vg.to_string());
-                        variable_bindings
-                            .fields
-                            .insert(variable_field_to_ir(vf), tok);
-                    }
-                }
-            }
-        }
-
-        let mut pinned_modes = BTreeMap::new();
-        if let Some(entries) = nc
-            .field("variableModeBySetMap")
-            .and_then(|m| m.field("entries"))
-            .and_then(KiwiValue::as_array)
-        {
-            for entry in entries {
-                let Some(cg) = entry
-                    .field("variableSetID")
-                    .and_then(|vs| vs.field("guid"))
-                    .and_then(guid_from_kiwi)
-                else {
-                    continue;
-                };
-                let Some(mg) = entry.field("variableModeID").and_then(guid_from_kiwi) else {
-                    continue;
-                };
-                let col_key = col_guid_to_name
-                    .get(&cg)
-                    .cloned()
-                    .unwrap_or_else(|| cg.to_string());
-                let mode_val = mode_guid_to_id
-                    .get(&(cg, mg))
-                    .cloned()
-                    .unwrap_or_else(|| mg.to_string());
-                pinned_modes.insert(col_key, mode_val);
-            }
-        }
-
-        let mut style_refs = BTreeMap::new();
-        let style_pairs = [
-            ("fill", "styleIdForFill", "inheritFillStyleID"),
-            (
-                "stroke",
-                "styleIdForStrokeFill",
-                "inheritFillStyleIDForStroke",
-            ),
-            ("text", "styleIdForText", "inheritTextStyleID"),
-            ("effect", "styleIdForEffect", "inheritEffectStyleID"),
-            ("grid", "styleIdForGrid", "inheritGridStyleID"),
-        ];
-        for (slot, modern_field, legacy_field) in style_pairs {
-            let sguid = nc
-                .field(modern_field)
-                .and_then(|s| s.field("guid"))
-                .and_then(guid_from_kiwi)
-                .or_else(|| nc.field(legacy_field).and_then(guid_from_kiwi))
-                .filter(|g| !is_unset_guid(*g));
-            if let Some(sg) = sguid {
-                let sname = style_guid_to_name
-                    .get(&sg)
-                    .cloned()
-                    .unwrap_or_else(|| sg.to_string());
-                style_refs.insert(slot.to_owned(), sname);
-            }
-        }
-
-        let icon_name = read_akort_plugin(&plugins, AKORT_ICON_NAME_KEY).map(str::to_owned);
-        let image_asset = read_akort_plugin(&plugins, AKORT_IMAGE_ASSET_KEY)
-            .map(str::to_owned)
-            .or_else(|| {
-                if kind == NodeKind::Image {
-                    fills.iter().find_map(|f| match &f.kind {
-                        PaintKind::Image { asset_hash, .. } if !asset_hash.is_empty() => {
-                            Some(asset_hash.clone())
-                        }
-                        _ => None,
-                    })
-                } else {
-                    None
-                }
-            });
-        let slot_name = read_akort_plugin(&plugins, AKORT_SLOT_NAME_KEY).map(str::to_owned);
-
-        let record = NodeRecord {
-            id: node_id.clone(),
-            source_id,
-            wire_guid: Some(guid),
+        let record = project_node_record_from_nc(
+            nc,
+            guid,
+            node_id.clone(),
             parent,
+            parent_guid,
+            parent_stack_mode,
+            parent_is_canvas_or_section,
             order_key,
             children,
-            kind,
-            is_artboard,
-            name: nc
-                .field("name")
-                .and_then(KiwiValue::as_str)
-                .unwrap_or("")
-                .to_owned(),
-            visible: nc
-                .field("visible")
-                .and_then(KiwiValue::as_bool)
-                .unwrap_or(true),
-            locked: nc
-                .field("locked")
-                .and_then(KiwiValue::as_bool)
-                .unwrap_or(false),
-            opacity: nc
-                .field("opacity")
-                .and_then(KiwiValue::as_f32)
-                .filter(|v| v.is_finite())
-                .unwrap_or(1.0),
-            blend_mode: nc
-                .field("blendMode")
-                .and_then(KiwiValue::as_str)
-                .map_or(BlendMode::PassThrough, blend_mode_from_wire),
-            clips_content,
-            is_mask,
-            mask_kind,
-            transform,
-            width,
-            height,
-            rotation: if rotation.is_finite() { rotation } else { 0.0 },
-            flip_x,
-            flip_y: false,
-            constraints: Constraints {
-                horizontal: constraint_from_wire(
-                    nc.field("horizontalConstraint").and_then(KiwiValue::as_str),
-                ),
-                vertical: constraint_from_wire(
-                    nc.field("verticalConstraint").and_then(KiwiValue::as_str),
-                ),
-            },
-            corner_radii,
-            corner_smoothing,
-            fills,
-            strokes,
-            stroke_weights,
-            effects,
-            auto_layout,
-            layout_sizing_h,
-            layout_sizing_v,
-            layout_grow,
-            align_self,
-            layout_positioning_absolute,
-            min_width,
-            max_width,
-            min_height,
-            max_height,
-            grid_placement,
-            text,
-            vector,
-            boolean_op,
-            ellipse_arc,
-            polygon_sides,
-            star_inner_radius,
-            icon_name,
-            image_asset,
-            component_id,
-            component_props,
-            instance_overrides,
-            slot_name,
-            variable_bindings,
-            pinned_modes,
-            style_refs,
-        };
-
-        capture_preserved_fields(nc, guid, &mut preserved);
+            &proj_ctx,
+            blob_lookup,
+        );
         doc.nodes.insert(node_id, record);
+        pending_preserved_captures.push((guid, nc));
+    }
+    for (guid, nc) in pending_preserved_captures {
+        capture_preserved_fields(nc, guid, &mut preserved, budget, &mut preserved_reservation)?;
     }
 
+    populate_baseline_digests(&mut preserved, &doc);
     doc.preserved = Some(preserved);
     Ok((doc, assets))
 }
@@ -3205,35 +4261,88 @@ struct BlobTable {
 }
 
 impl BlobTable {
-    fn new(preserved: Option<&PreservedFigData>) -> DesignResult<Self> {
+    fn new(
+        preserved: Option<&PreservedFigData>,
+        budget: &RequestMemoryBudget,
+    ) -> DesignResult<(Self, MemoryReservation)> {
         let mut blobs = Vec::new();
         let mut by_hash = BTreeMap::new();
+        let mut reservation = budget.try_reserve(0)?;
         if let Some(p) = preserved
             && !p.blobs.is_empty()
         {
             let max_idx = *p.blobs.keys().next_back().unwrap_or(&0) as usize;
-            blobs.resize_with(max_idx + 1, Vec::new);
+            let len = max_idx.checked_add(1).ok_or(DesignError::LimitExceeded {
+                limit: "MAX_NODE_CHANGES",
+                actual: u64::MAX,
+                max: MAX_NODE_CHANGES as u64,
+            })?;
+            if len > MAX_NODE_CHANGES {
+                return Err(DesignError::LimitExceeded {
+                    limit: "MAX_NODE_CHANGES",
+                    actual: len as u64,
+                    max: MAX_NODE_CHANGES as u64,
+                });
+            }
+            let table_bytes = len.checked_mul(std::mem::size_of::<Vec<u8>>()).ok_or(
+                DesignError::LimitExceeded {
+                    limit: "MAX_PEAK_REQUEST_BYTES",
+                    actual: u64::MAX,
+                    max: budget.limit_bytes() as u64,
+                },
+            )?;
+            reserve_additional(budget, &mut reservation, table_bytes)?;
+            blobs.resize_with(len, Vec::new);
             for (&idx, raw_ref) in &p.blobs {
+                let est_decoded = (raw_ref.bytes_b64.len() / 4)
+                    .saturating_mul(3)
+                    .saturating_add(3);
+                if est_decoded > budget.remaining_bytes() {
+                    return Err(DesignError::LimitExceeded {
+                        limit: "MAX_PEAK_REQUEST_BYTES",
+                        actual: budget.current_bytes().saturating_add(est_decoded) as u64,
+                        max: budget.limit_bytes() as u64,
+                    });
+                }
                 let bytes = BASE64_STANDARD.decode(&raw_ref.bytes_b64).map_err(|err| {
                     DesignError::Codec(format!("invalid preserved blob base64: {err}"))
                 })?;
+                reserve_additional(budget, &mut reservation, bytes.len())?;
                 let hash = sha256_hex(&bytes);
                 by_hash.entry(hash).or_insert(idx);
                 blobs[idx as usize] = bytes;
             }
         }
-        Ok(Self { blobs, by_hash })
+        Ok((Self { blobs, by_hash }, reservation))
     }
 
-    fn add(&mut self, bytes: Vec<u8>) -> u32 {
+    fn add(
+        &mut self,
+        bytes: Vec<u8>,
+        budget: &RequestMemoryBudget,
+        reservation: &mut MemoryReservation,
+    ) -> DesignResult<u32> {
         let hash = sha256_hex(&bytes);
         if let Some(&idx) = self.by_hash.get(&hash) {
-            return idx;
+            return Ok(idx);
         }
-        let idx = self.blobs.len() as u32;
+        if self.blobs.len() >= MAX_NODE_CHANGES {
+            return Err(DesignError::LimitExceeded {
+                limit: "MAX_NODE_CHANGES",
+                actual: self.blobs.len().saturating_add(1) as u64,
+                max: MAX_NODE_CHANGES as u64,
+            });
+        }
+        reserve_additional(
+            budget,
+            reservation,
+            bytes.len().saturating_add(std::mem::size_of::<Vec<u8>>()),
+        )?;
+        let idx = u32::try_from(self.blobs.len())
+            .map_err(|_| DesignError::Codec("blob table index exceeds u32::MAX".to_owned()))?;
         self.by_hash.insert(hash, idx);
         self.blobs.push(bytes);
-        idx
+        Ok(idx)
     }
 
     fn into_kiwi_array(self) -> KiwiValue {
@@ -3247,6 +4356,56 @@ impl BlobTable {
             })
             .collect();
         KiwiValue::Array(items)
+    }
+}
+
+struct KiwiGlyphOutlinePen {
+    buf: Vec<u8>,
+    has_drawing_cmd: bool,
+}
+
+impl OutlinePen for KiwiGlyphOutlinePen {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.buf.push(1);
+        self.buf.extend_from_slice(&normalize_f32(x).to_le_bytes());
+        self.buf.extend_from_slice(&normalize_f32(-y).to_le_bytes());
+    }
+
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.has_drawing_cmd = true;
+        self.buf.push(2);
+        self.buf.extend_from_slice(&normalize_f32(x).to_le_bytes());
+        self.buf.extend_from_slice(&normalize_f32(-y).to_le_bytes());
+    }
+
+    fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) {
+        self.has_drawing_cmd = true;
+        self.buf.push(3);
+        self.buf
+            .extend_from_slice(&normalize_f32(cx0).to_le_bytes());
+        self.buf
+            .extend_from_slice(&normalize_f32(-cy0).to_le_bytes());
+        self.buf.extend_from_slice(&normalize_f32(x).to_le_bytes());
+        self.buf.extend_from_slice(&normalize_f32(-y).to_le_bytes());
+    }
+
+    fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
+        self.has_drawing_cmd = true;
+        self.buf.push(4);
+        self.buf
+            .extend_from_slice(&normalize_f32(cx0).to_le_bytes());
+        self.buf
+            .extend_from_slice(&normalize_f32(-cy0).to_le_bytes());
+        self.buf
+            .extend_from_slice(&normalize_f32(cx1).to_le_bytes());
+        self.buf
+            .extend_from_slice(&normalize_f32(-cy1).to_le_bytes());
+        self.buf.extend_from_slice(&normalize_f32(x).to_le_bytes());
+        self.buf.extend_from_slice(&normalize_f32(-y).to_le_bytes());
+    }
+
+    fn close(&mut self) {
+        self.buf.push(0);
     }
 }
 
@@ -3294,16 +4453,18 @@ fn build_derived_text_from_shaped(
     shaped: &ShapedText,
     font_faces: &BTreeMap<String, FontFaceData>,
     blobs: &mut BlobTable,
-) -> KiwiValue {
+    budget: &RequestMemoryBudget,
+    blobs_reservation: &mut MemoryReservation,
+) -> DesignResult<KiwiValue> {
     let mut dt = BTreeMap::new();
     dt.insert(
         "layoutSize".to_owned(),
         vector_to_kiwi(shaped.metrics.width, shaped.metrics.height),
     );
 
-    let empty_glyph_blob = blobs.add(vec![0_u8]);
     let u16_len = text.content.encode_utf16().count();
     let mut logical_offsets = vec![0.0_f32; u16_len];
+    let mut glyph_blob_cache: BTreeMap<(String, u32, u16, u16), Option<u32>> = BTreeMap::new();
 
     let mut baselines = Vec::new();
     let mut glyphs = Vec::new();
@@ -3335,6 +4496,21 @@ fn build_derived_text_from_shaped(
             line_x = line_x.min(run.x);
             line_width += run.width;
 
+            let face_opt = font_faces.get(&run.face_id);
+            let face_index = face_opt.map_or(run.face_index, |f| {
+                if f.face_index != 0 {
+                    f.face_index
+                } else {
+                    run.face_index
+                }
+            });
+            let font_ref = face_opt.and_then(|f| FontRef::from_index(&f.bytes, face_index).ok());
+            let location_opt = font_ref.as_ref().map(|fr| {
+                fr.axes()
+                    .location([(Tag::new(b"wght"), f32::from(run.font_weight))])
+            });
+            let outlines_opt = font_ref.as_ref().map(|fr| fr.outline_glyphs());
+
             let font_key = (
                 run.font_family.clone(),
                 run.font_weight,
@@ -3351,7 +4527,7 @@ fn build_derived_text_from_shaped(
                 let mut fm = BTreeMap::new();
                 fm.insert("key".to_owned(), font_name_to_kiwi(&spec));
                 fm.insert("fontLineHeight".to_owned(), KiwiValue::Float(1.2));
-                if let Some(face) = font_faces.get(&run.face_id) {
+                if let Some(face) = face_opt {
                     let digest = Sha256::digest(&face.bytes);
                     fm.insert(
                         "fontDigest".to_owned(),
@@ -3381,8 +4557,41 @@ fn build_derived_text_from_shaped(
                 } else {
                     0.0
                 };
+                let cache_key = (run.face_id.clone(), face_index, run.font_weight, g.glyph_id);
+                let blob_idx_opt = if let Some(&cached) = glyph_blob_cache.get(&cache_key) {
+                    cached
+                } else {
+                    let computed = if let (Some(outlines), Some(location)) =
+                        (outlines_opt.as_ref(), location_opt.as_ref())
+                        && let Some(outline_glyph) = outlines.get(GlyphId::from(g.glyph_id))
+                    {
+                        let mut pen = KiwiGlyphOutlinePen {
+                            buf: Vec::new(),
+                            has_drawing_cmd: false,
+                        };
+                        if outline_glyph
+                            .draw(
+                                DrawSettings::unhinted(SkrifaSize::new(1.0), location),
+                                &mut pen,
+                            )
+                            .is_ok()
+                            && pen.has_drawing_cmd
+                            && !pen.buf.is_empty()
+                        {
+                            Some(blobs.add(pen.buf, budget, blobs_reservation)?)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    glyph_blob_cache.insert(cache_key, computed);
+                    computed
+                };
                 let mut gm = BTreeMap::new();
-                gm.insert("commandsBlob".to_owned(), KiwiValue::Uint(empty_glyph_blob));
+                if let Some(blob_idx) = blob_idx_opt {
+                    gm.insert("commandsBlob".to_owned(), KiwiValue::Uint(blob_idx));
+                }
                 gm.insert("position".to_owned(), vector_to_kiwi(g.x, g.y));
                 gm.insert("fontSize".to_owned(), KiwiValue::Float(run.font_size));
                 gm.insert("firstCharacter".to_owned(), KiwiValue::Uint(u16_idx as u32));
@@ -3469,13 +4678,88 @@ fn build_derived_text_from_shaped(
         KiwiValue::Array(logical_offsets.into_iter().map(KiwiValue::Float).collect()),
     );
     dt.insert("derivedLines".to_owned(), KiwiValue::Array(derived_lines));
-    KiwiValue::Object(dt)
+    Ok(KiwiValue::Object(dt))
+}
+
+fn remap_raw_paint_image_hash(paint: &mut KiwiValue, sha256_to_wire: &BTreeMap<String, String>) {
+    let KiwiValue::Object(pm) = paint else {
+        return;
+    };
+    let Some(KiwiValue::Object(img)) = pm.get_mut("image") else {
+        return;
+    };
+    let Some(KiwiValue::Bytes(bytes)) = img.get_mut("hash") else {
+        return;
+    };
+    let hex_key = hex::encode(&*bytes);
+    if let Some(wire_key) = sha256_to_wire.get(&hex_key) {
+        *bytes = hex_or_utf8_bytes(wire_key);
+    }
+}
+
+fn extract_raw_override_non_solid_paints(
+    raw_text_data: Option<&serde_json::Value>,
+    schema: &KiwiSchema,
+    sha256_to_wire: &BTreeMap<String, String>,
+) -> BTreeMap<u32, Vec<(bool, KiwiValue)>> {
+    let mut out = BTreeMap::new();
+    let Some(table) = raw_text_data
+        .and_then(|r| r.get("styleOverrideTable"))
+        .and_then(serde_json::Value::as_array)
+    else {
+        return out;
+    };
+    for entry in table {
+        let Some(orig_sid) = entry
+            .get("styleID")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&v| v > 0)
+        else {
+            continue;
+        };
+        let Some(paints_json) = entry
+            .get("fillPaints")
+            .and_then(serde_json::Value::as_array)
+            .filter(|arr| !arr.is_empty())
+        else {
+            continue;
+        };
+        let has_non_solid = paints_json
+            .iter()
+            .any(|p| p.get("type").and_then(serde_json::Value::as_str) != Some("SOLID"));
+        if !has_non_solid {
+            continue;
+        }
+        let converted: Vec<(bool, KiwiValue)> = paints_json
+            .iter()
+            .filter_map(|p_json| {
+                let is_solid =
+                    p_json.get("type").and_then(serde_json::Value::as_str) == Some("SOLID");
+                let mut val = json_to_kiwi_for_type(
+                    schema,
+                    &KiwiFieldType::Named("Paint".to_owned()),
+                    p_json,
+                    0,
+                )
+                .ok()?;
+                remap_raw_paint_image_hash(&mut val, sha256_to_wire);
+                Some((is_solid, val))
+            })
+            .collect();
+        if !converted.is_empty() {
+            out.insert(orig_sid, converted);
+        }
+    }
+    out
 }
 
 fn build_text_data_kiwi(
     text: &TextData,
     schema: &KiwiSchema,
     resolve_var_guid: &dyn Fn(&str) -> Option<(WireGuid, VariableType)>,
+    sha256_to_wire: &BTreeMap<String, String>,
+    raw_text_data: Option<&serde_json::Value>,
 ) -> KiwiValue {
     let mut td = BTreeMap::new();
     td.insert(
@@ -3508,30 +4792,49 @@ fn build_text_data_kiwi(
     }
     td.insert("lines".to_owned(), KiwiValue::Array(lines));
 
+    let raw_non_solid_paints =
+        extract_raw_override_non_solid_paints(raw_text_data, schema, sha256_to_wire);
+    let raw_char_ids: Vec<u32> = raw_text_data
+        .and_then(|r| r.get("characterStyleIDs"))
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok()).unwrap_or(0))
+                .collect()
+        })
+        .unwrap_or_default();
+
     if !text.runs.is_empty() {
         let u16_len = text.content.encode_utf16().count();
         let mut char_ids = vec![0_u32; u16_len];
-        let mut style_entries: Vec<(u32, &TextStyle)> = Vec::new();
-        let mut style_key_to_id: BTreeMap<String, u32> = BTreeMap::new();
+        let mut style_entries: Vec<(u32, &TextStyle, Option<u32>)> = Vec::new();
+        let mut style_key_to_id: BTreeMap<(String, Option<u32>), u32> = BTreeMap::new();
         let mut next_id = 1_u32;
 
         for run in &text.runs {
-            let key = serde_json::to_string(&run.style).unwrap_or_default();
+            let u16_start = utf8_offset_to_utf16(&text.content, run.start);
+            let u16_end = utf8_offset_to_utf16(&text.content, run.end).min(u16_len);
+            let matched_orig_sid = raw_char_ids
+                .get(u16_start)
+                .copied()
+                .filter(|sid| raw_non_solid_paints.contains_key(sid));
+            let key = (
+                serde_json::to_string(&run.style).unwrap_or_default(),
+                matched_orig_sid,
+            );
             let sid = *style_key_to_id.entry(key).or_insert_with(|| {
                 let assigned = next_id;
                 next_id += 1;
-                style_entries.push((assigned, &run.style));
+                style_entries.push((assigned, &run.style, matched_orig_sid));
                 assigned
             });
-            let u16_start = utf8_offset_to_utf16(&text.content, run.start);
-            let u16_end = utf8_offset_to_utf16(&text.content, run.end).min(u16_len);
             for slot in char_ids.iter_mut().take(u16_end).skip(u16_start) {
                 *slot = sid;
             }
         }
 
         let mut override_table = Vec::with_capacity(style_entries.len());
-        for (sid, style) in style_entries {
+        for (sid, style, matched_orig_sid) in style_entries {
             let mut ov = BTreeMap::new();
             ov.insert("styleID".to_owned(), KiwiValue::Uint(sid));
             ov.insert("fontName".to_owned(), font_name_to_kiwi(&style.font));
@@ -3556,7 +4859,7 @@ fn build_text_data_kiwi(
                     KiwiValue::enum_named(text_decoration_to_wire(style.decoration)),
                 );
             }
-            if let Some(color) = style.color {
+            let solid_kiwi = style.color.map(|color| {
                 let paint = Paint {
                     visible: true,
                     opacity: 1.0,
@@ -3566,10 +4869,52 @@ fn build_text_data_kiwi(
                         token_ref: style.color_token.clone(),
                     },
                 };
-                ov.insert(
-                    "fillPaints".to_owned(),
-                    KiwiValue::Array(vec![paint_to_kiwi(&paint, schema, resolve_var_guid)]),
-                );
+                paint_to_kiwi(&paint, schema, resolve_var_guid, sha256_to_wire)
+            });
+            if let Some(orig_sid) = matched_orig_sid
+                && let Some(preserved_paints) = raw_non_solid_paints.get(&orig_sid)
+            {
+                let mut merged = Vec::with_capacity(preserved_paints.len() + 1);
+                let orig_had_solid = preserved_paints.iter().any(|(is_solid, _)| *is_solid);
+                if orig_had_solid {
+                    let mut updated_solid = false;
+                    for (is_solid, val) in preserved_paints {
+                        if *is_solid && !updated_solid {
+                            updated_solid = true;
+                            let mut preserved_solid = val.clone();
+                            if let Some(color) = style.color
+                                && let KiwiValue::Object(pm) = &mut preserved_solid
+                            {
+                                pm.insert("color".to_owned(), color_to_kiwi(color));
+                                if let Some(tok) = style.color_token.as_deref()
+                                    && let Some((vg, _)) = resolve_var_guid(tok)
+                                {
+                                    pm.insert(
+                                        "colorVar".to_owned(),
+                                        make_variable_alias_data(vg, "COLOR"),
+                                    );
+                                }
+                            }
+                            merged.push(preserved_solid);
+                        } else {
+                            merged.push(val.clone());
+                        }
+                    }
+                } else {
+                    if let Some(sk) = solid_kiwi
+                        && style.color != text.default_style.color
+                    {
+                        merged.push(sk);
+                    }
+                    for (_, val) in preserved_paints {
+                        merged.push(val.clone());
+                    }
+                }
+                if !merged.is_empty() {
+                    ov.insert("fillPaints".to_owned(), KiwiValue::Array(merged));
+                }
+            } else if let Some(sk) = solid_kiwi {
+                ov.insert("fillPaints".to_owned(), KiwiValue::Array(vec![sk]));
             }
             emit_ot_features(&mut ov, &style.opentype_features, schema);
             override_table.push(KiwiValue::Object(ov));
@@ -3583,6 +4928,34 @@ fn build_text_data_kiwi(
             "styleOverrideTable".to_owned(),
             KiwiValue::Array(override_table),
         );
+    } else if !raw_non_solid_paints.is_empty()
+        && let Some(raw_td) = raw_text_data
+        && raw_td.get("characters").and_then(serde_json::Value::as_str)
+            == Some(text.content.as_str())
+    {
+        if !raw_char_ids.is_empty() {
+            td.insert(
+                "characterStyleIDs".to_owned(),
+                KiwiValue::Array(raw_char_ids.into_iter().map(KiwiValue::Uint).collect()),
+            );
+        }
+        if let Some(raw_table) = raw_td.get("styleOverrideTable")
+            && let Some(field) = schema.field_of("TextData", "styleOverrideTable")
+            && let Ok(mut table_val) = json_to_kiwi_for_field(schema, field, raw_table)
+        {
+            if let KiwiValue::Array(entries) = &mut table_val {
+                for entry in entries {
+                    if let KiwiValue::Object(em) = entry
+                        && let Some(KiwiValue::Array(paints)) = em.get_mut("fillPaints")
+                    {
+                        for p in paints {
+                            remap_raw_paint_image_hash(p, sha256_to_wire);
+                        }
+                    }
+                }
+            }
+            td.insert("styleOverrideTable".to_owned(), table_val);
+        }
     }
 
     KiwiValue::Object(td)
@@ -3656,10 +5029,14 @@ fn variable_value_to_kiwi(
 }
 
 fn find_compiled_geometry<'a>(
+    occ_id: &OccurrenceId,
     node: &NodeRecord,
     prepared: Option<&'a PreparedRenderData>,
 ) -> Option<&'a crate::ir::CompiledGeometry> {
     let prep = prepared?;
+    if let Some(geom) = prep.geometries.get(occ_id) {
+        return Some(geom);
+    }
     if let Some(geom) = prep.geometries.get(&OccurrenceId::new(node.id.as_str())) {
         return Some(geom);
     }
@@ -3671,17 +5048,558 @@ fn find_compiled_geometry<'a>(
     None
 }
 
+fn raw_node_change_for(
+    schema: &KiwiSchema,
+    preserved: Option<&PreservedFigData>,
+    guid: WireGuid,
+) -> Option<KiwiValue> {
+    let raw = preserved?
+        .raw_node_changes
+        .get(&guid)
+        .and_then(primary_raw_nc)?;
+    json_to_kiwi_for_type(
+        schema,
+        &KiwiFieldType::Named("NodeChange".to_owned()),
+        raw,
+        0,
+    )
+    .ok()
+}
+
+fn normalize_token_ref_for_match(
+    tok: &str,
+    resolve_var_guid: &dyn Fn(&str) -> Option<(WireGuid, VariableType)>,
+    var_guid_to_token: &BTreeMap<WireGuid, String>,
+) -> String {
+    if let Some((vg, _)) = resolve_var_guid(tok)
+        && let Some(canonical) = var_guid_to_token.get(&vg)
+    {
+        return canonical.clone();
+    }
+    tok.strip_prefix('$')
+        .or_else(|| tok.strip_prefix('@'))
+        .unwrap_or(tok)
+        .to_owned()
+}
+
+fn normalize_paint_for_raw_match(
+    paint: &mut Paint,
+    resolve_var_guid: &dyn Fn(&str) -> Option<(WireGuid, VariableType)>,
+    var_guid_to_token: &BTreeMap<WireGuid, String>,
+    wire_to_sha256: &BTreeMap<String, String>,
+) {
+    match &mut paint.kind {
+        PaintKind::Solid { token_ref, .. } => {
+            if let Some(tok) = token_ref.as_mut() {
+                *tok = normalize_token_ref_for_match(tok, resolve_var_guid, var_guid_to_token);
+            }
+        }
+        PaintKind::GradientLinear { stops, .. }
+        | PaintKind::GradientRadial { stops, .. }
+        | PaintKind::GradientAngular { stops, .. }
+        | PaintKind::GradientDiamond { stops, .. } => {
+            for stop in stops {
+                if let Some(tok) = stop.token_ref.as_mut() {
+                    *tok = normalize_token_ref_for_match(tok, resolve_var_guid, var_guid_to_token);
+                }
+            }
+        }
+        PaintKind::Image { asset_hash, .. } => {
+            *asset_hash = resolve_imported_image_hash(asset_hash, wire_to_sha256);
+        }
+        PaintKind::Pattern { .. } | PaintKind::Video { .. } | PaintKind::Custom { .. } => {}
+    }
+}
+
+fn canonicalize_node_for_raw_match(
+    rec: &mut NodeRecord,
+    resolve_var_guid: &dyn Fn(&str) -> Option<(WireGuid, VariableType)>,
+    var_guid_to_token: &BTreeMap<WireGuid, String>,
+    wire_to_sha256: &BTreeMap<String, String>,
+) {
+    rec.id = NodeId::default();
+    rec.wire_guid = None;
+    rec.parent = None;
+    rec.order_key.clear();
+    rec.children.clear();
+    rec.is_artboard = false;
+
+    if rec.fills.is_empty()
+        && let Some(t) = &rec.text
+        && let Some(color) = t.default_style.color
+    {
+        rec.fills.push(Paint {
+            visible: true,
+            opacity: 1.0,
+            blend_mode: BlendMode::Normal,
+            kind: PaintKind::Solid {
+                color,
+                token_ref: t.default_style.color_token.clone(),
+            },
+        });
+    }
+    if rec.fills.is_empty()
+        && rec.kind == NodeKind::Image
+        && let Some(asset_hash) = &rec.image_asset
+    {
+        rec.fills.push(Paint {
+            visible: true,
+            opacity: 1.0,
+            blend_mode: BlendMode::Normal,
+            kind: PaintKind::Image {
+                asset_hash: asset_hash.clone(),
+                scale_mode: ImageScaleMode::Fill,
+                image_transform: None,
+                scaling_factor: 1.0,
+                filters: None,
+            },
+        });
+    }
+
+    for paint in &mut rec.fills {
+        normalize_paint_for_raw_match(paint, resolve_var_guid, var_guid_to_token, wire_to_sha256);
+    }
+    for stroke in &mut rec.strokes {
+        normalize_paint_for_raw_match(
+            &mut stroke.paint,
+            resolve_var_guid,
+            var_guid_to_token,
+            wire_to_sha256,
+        );
+    }
+    if let Some(text) = &mut rec.text {
+        if let Some(tok) = text.default_style.color_token.as_mut() {
+            *tok = normalize_token_ref_for_match(tok, resolve_var_guid, var_guid_to_token);
+        }
+        for run in &mut text.runs {
+            if let Some(tok) = run.style.color_token.as_mut() {
+                *tok = normalize_token_ref_for_match(tok, resolve_var_guid, var_guid_to_token);
+            }
+        }
+    }
+    for ov in &mut rec.instance_overrides {
+        if let OverrideValue::Fills(paints) = &mut ov.value {
+            for paint in paints {
+                normalize_paint_for_raw_match(
+                    paint,
+                    resolve_var_guid,
+                    var_guid_to_token,
+                    wire_to_sha256,
+                );
+            }
+        }
+    }
+    for tok in rec.variable_bindings.fields.values_mut() {
+        *tok = normalize_token_ref_for_match(tok, resolve_var_guid, var_guid_to_token);
+    }
+    for sref in rec.style_refs.values_mut() {
+        if let Some(clean) = sref.strip_prefix('@').or_else(|| sref.strip_prefix('$')) {
+            *sref = clean.to_owned();
+        }
+    }
+    if let Some(img) = rec.image_asset.as_mut() {
+        *img = resolve_imported_image_hash(img, wire_to_sha256);
+    }
+    rec.normalize();
+}
+
+fn document_matches_raw_nc(doc: &AkDesignDocument, raw_nc: &serde_json::Value) -> bool {
+    let Some(obj) = raw_nc.as_object() else {
+        return false;
+    };
+    let raw_profile = match obj
+        .get("documentColorProfile")
+        .and_then(serde_json::Value::as_str)
+    {
+        Some("DISPLAY_P3") => DocumentColorProfile::DisplayP3,
+        _ => DocumentColorProfile::Srgb,
+    };
+    if doc.color_profile != raw_profile {
+        return false;
+    }
+    let raw_name = obj
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("Document");
+    raw_name == "Document" || raw_name == doc.name
+}
+
+fn page_matches_raw_nc(page: &PageMeta, raw_nc: &serde_json::Value) -> bool {
+    let Some(obj) = raw_nc.as_object() else {
+        return false;
+    };
+    let raw_name = obj
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("Page");
+    if raw_name != page.name {
+        return false;
+    }
+    let bg_enabled = obj
+        .get("backgroundEnabled")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
+    let raw_bg = if bg_enabled {
+        obj.get("backgroundColor")
+            .and_then(serde_json::Value::as_object)
+            .and_then(|c| {
+                Some(ColorRgba::new(
+                    c.get("r")?.as_f64()? as f32,
+                    c.get("g")?.as_f64()? as f32,
+                    c.get("b")?.as_f64()? as f32,
+                    c.get("a")
+                        .and_then(serde_json::Value::as_f64)
+                        .unwrap_or(1.0) as f32,
+                ))
+            })
+    } else {
+        None
+    };
+    let mut norm_page_bg = page.background;
+    if let Some(bg) = &mut norm_page_bg {
+        bg.normalize();
+    }
+    match (raw_bg, norm_page_bg) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            (a.r - b.r).abs() < 1e-5
+                && (a.g - b.g).abs() < 1e-5
+                && (a.b - b.b).abs() < 1e-5
+                && (a.a - b.a).abs() < 1e-5
+        }
+        _ => false,
+    }
+}
+
+fn collection_matches_raw_nc(col: &VariableCollection, raw_nc: &KiwiValue) -> bool {
+    let raw_name = raw_nc
+        .field("name")
+        .and_then(KiwiValue::as_str)
+        .unwrap_or("Variables");
+    if raw_name != col.name {
+        return false;
+    }
+    let mut raw_modes: Vec<(usize, String, String)> = Vec::new();
+    if let Some(modes_arr) = raw_nc
+        .field("variableSetModes")
+        .and_then(KiwiValue::as_array)
+    {
+        for (idx, m) in modes_arr.iter().enumerate() {
+            if m.field("id").and_then(guid_from_kiwi).is_none() {
+                continue;
+            }
+            let mname = m
+                .field("name")
+                .and_then(KiwiValue::as_str)
+                .unwrap_or("Mode")
+                .to_owned();
+            let sort_pos = m
+                .field("sortPosition")
+                .and_then(KiwiValue::as_str)
+                .unwrap_or("")
+                .to_owned();
+            raw_modes.push((idx, sort_pos, mname));
+        }
+    }
+    raw_modes.sort_by(|a, b| {
+        let a_empty = a.1.is_empty();
+        let b_empty = b.1.is_empty();
+        a_empty
+            .cmp(&b_empty)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    if raw_modes.len() != col.modes.len() {
+        return false;
+    }
+    let raw_default = raw_modes
+        .first()
+        .map(|(_, _, n)| n.as_str())
+        .unwrap_or("default");
+    let current_default_matches = col
+        .modes
+        .iter()
+        .find(|m| m.id == col.default_mode || m.name == col.default_mode)
+        .map_or(col.default_mode.as_str(), |m| m.name.as_str())
+        == raw_default;
+    if !current_default_matches {
+        return false;
+    }
+    raw_modes
+        .iter()
+        .zip(col.modes.iter())
+        .all(|((_, _, rn), cm)| rn == &cm.name)
+}
+
+fn variable_matches_raw_nc(
+    var_def: &VariableDef,
+    raw_nc: &KiwiValue,
+    expected_col_guid: WireGuid,
+    mode_guid_to_id: &BTreeMap<(WireGuid, WireGuid), String>,
+    var_guid_to_pair: &BTreeMap<WireGuid, (String, String)>,
+) -> bool {
+    let raw_col_guid = raw_nc
+        .field("variableSetID")
+        .and_then(|vs| vs.field("guid"))
+        .and_then(guid_from_kiwi)
+        .or_else(|| {
+            raw_nc
+                .field("parentIndex")
+                .and_then(|pi| pi.field("guid"))
+                .and_then(guid_from_kiwi)
+        });
+    if raw_col_guid != Some(expected_col_guid) {
+        return false;
+    }
+    let raw_name = raw_nc
+        .field("name")
+        .and_then(KiwiValue::as_str)
+        .unwrap_or("variable")
+        .to_owned();
+    let var_type = match raw_nc
+        .field("variableResolvedType")
+        .and_then(KiwiValue::as_str)
+    {
+        Some("FLOAT") => VariableType::Float,
+        Some("STRING") => VariableType::String,
+        Some("BOOLEAN") => VariableType::Boolean,
+        _ => VariableType::Color,
+    };
+    let mut values_by_mode = BTreeMap::new();
+    if let Some(entries) = raw_nc
+        .field("variableDataValues")
+        .and_then(|v| v.field("entries"))
+        .and_then(KiwiValue::as_array)
+    {
+        for entry in entries {
+            let Some(mode_guid) = entry.field("modeID").and_then(guid_from_kiwi) else {
+                continue;
+            };
+            let mode_key = mode_guid_to_id
+                .get(&(expected_col_guid, mode_guid))
+                .cloned()
+                .unwrap_or_else(|| mode_guid.to_string());
+            if let Some(vd) = entry.field("variableData")
+                && let Some(val) = import_variable_value(vd, var_guid_to_pair)
+            {
+                values_by_mode.insert(mode_key, val);
+            }
+        }
+    }
+    let description = raw_nc
+        .field("description")
+        .and_then(KiwiValue::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let mut projected = VariableDef {
+        name: raw_name,
+        var_type,
+        values_by_mode,
+        description,
+    };
+    projected.normalize();
+    let mut current = var_def.clone();
+    current.normalize();
+    projected == current
+}
+
+fn style_matches_raw_nc(
+    style: &SharedStyle,
+    raw_nc: &KiwiValue,
+    var_guid_to_token: &BTreeMap<WireGuid, String>,
+    wire_to_sha256: &BTreeMap<String, String>,
+    resolve_var_guid: &dyn Fn(&str) -> Option<(WireGuid, VariableType)>,
+) -> bool {
+    let Some(st) = raw_nc.field("styleType").and_then(KiwiValue::as_str) else {
+        return false;
+    };
+    let kind = match st {
+        "TEXT" => SharedStyleKind::Text,
+        "EFFECT" => SharedStyleKind::Effect,
+        "GRID" => SharedStyleKind::Grid,
+        "FILL" => SharedStyleKind::Paint,
+        _ => return false,
+    };
+    let name = raw_nc
+        .field("name")
+        .and_then(KiwiValue::as_str)
+        .unwrap_or("Style")
+        .to_owned();
+    let paints = raw_nc
+        .field("fillPaints")
+        .and_then(KiwiValue::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|p| paint_from_kiwi(p, var_guid_to_token, wire_to_sha256))
+                .collect()
+        })
+        .unwrap_or_default();
+    let text_style = if kind == SharedStyleKind::Text {
+        Some(text_style_from_nc(
+            raw_nc,
+            &TextStyle::default(),
+            var_guid_to_token,
+            wire_to_sha256,
+        ))
+    } else {
+        None
+    };
+    let effects = raw_nc
+        .field("effects")
+        .and_then(KiwiValue::as_array)
+        .map(|arr| arr.iter().map(effect_from_kiwi).collect())
+        .unwrap_or_default();
+    let mut projected = SharedStyle {
+        name,
+        kind,
+        paints,
+        text_style,
+        effects,
+    };
+    for p in &mut projected.paints {
+        normalize_paint_for_raw_match(p, resolve_var_guid, var_guid_to_token, wire_to_sha256);
+    }
+    if let Some(ts) = &mut projected.text_style
+        && let Some(tok) = ts.color_token.as_mut()
+    {
+        *tok = normalize_token_ref_for_match(tok, resolve_var_guid, var_guid_to_token);
+    }
+    projected.normalize();
+
+    let mut current = style.clone();
+    for p in &mut current.paints {
+        normalize_paint_for_raw_match(p, resolve_var_guid, var_guid_to_token, wire_to_sha256);
+    }
+    if let Some(ts) = &mut current.text_style
+        && let Some(tok) = ts.color_token.as_mut()
+    {
+        *tok = normalize_token_ref_for_match(tok, resolve_var_guid, var_guid_to_token);
+    }
+    current.normalize();
+    projected == current
+}
+
+fn raw_parent_guid_from_json(raw_nc: &serde_json::Value) -> Option<WireGuid> {
+    let g = raw_nc.get("parentIndex")?.get("guid")?.as_object()?;
+    let sid = u32::try_from(g.get("sessionID")?.as_u64()?).ok()?;
+    let lid = u32::try_from(g.get("localID")?.as_u64()?).ok()?;
+    Some(WireGuid::new(sid, lid))
+}
+
+fn raw_parent_pos_from_json(raw_nc: &serde_json::Value) -> Option<&str> {
+    raw_nc
+        .get("parentIndex")?
+        .get("position")?
+        .as_str()
+        .filter(|s| !s.is_empty())
+}
+
+fn children_raw_positions_valid(
+    child_ids: &[NodeId],
+    expected_parent_guid: WireGuid,
+    id_to_guid: &BTreeMap<NodeId, WireGuid>,
+    preserved: Option<&PreservedFigData>,
+) -> bool {
+    let Some(p) = preserved else {
+        return false;
+    };
+    let mut prev_pos: Option<&str> = None;
+    for cid in child_ids {
+        let Some(cguid) = id_to_guid.get(cid) else {
+            return false;
+        };
+        let Some(raw) = p.raw_node_changes.get(cguid).and_then(primary_raw_nc) else {
+            return false;
+        };
+        if raw_parent_guid_from_json(raw) != Some(expected_parent_guid) {
+            return false;
+        }
+        let Some(pos) = raw_parent_pos_from_json(raw) else {
+            return false;
+        };
+        if let Some(prev) = prev_pos
+            && pos <= prev
+        {
+            return false;
+        }
+        prev_pos = Some(pos);
+    }
+    true
+}
+
+fn pages_raw_positions_valid(
+    pages: &[PageMeta],
+    doc_guid: WireGuid,
+    page_id_to_guid: &BTreeMap<NodeId, WireGuid>,
+    preserved: Option<&PreservedFigData>,
+) -> bool {
+    let Some(p) = preserved else {
+        return false;
+    };
+    let mut prev_pos: Option<&str> = None;
+    for page in pages {
+        let Some(pguid) = page_id_to_guid.get(&page.id) else {
+            return false;
+        };
+        let Some(raw) = p.raw_node_changes.get(pguid).and_then(primary_raw_nc) else {
+            return false;
+        };
+        if raw_parent_guid_from_json(raw) != Some(doc_guid) {
+            return false;
+        }
+        let Some(pos) = raw_parent_pos_from_json(raw) else {
+            return false;
+        };
+        if let Some(prev) = prev_pos
+            && pos <= prev
+        {
+            return false;
+        }
+        prev_pos = Some(pos);
+    }
+    true
+}
+
+fn set_parent_index_on_nc(nc: &mut KiwiValue, parent_guid: WireGuid, position: String) {
+    if let KiwiValue::Object(map) = nc {
+        let mut pi = BTreeMap::new();
+        pi.insert("guid".to_owned(), guid_to_kiwi(parent_guid));
+        pi.insert("position".to_owned(), KiwiValue::String(position));
+        map.insert("parentIndex".to_owned(), KiwiValue::Object(pi));
+    }
+}
+
+struct ExportStackItem {
+    nid: NodeId,
+    parent_guid: WireGuid,
+    parent_node_id: Option<NodeId>,
+    parent_occ: Option<OccurrenceId>,
+    parent_world_origin: (f32, f32),
+    sibling_idx: usize,
+    keep_raw_positions: bool,
+}
+
 pub fn compile_fig(
     doc: &AkDesignDocument,
     assets: &AssetStore,
     prepared: Option<&PreparedRenderData>,
 ) -> DesignResult<Vec<u8>> {
+    let budget = RequestMemoryBudget::default();
+    compile_fig_with_budget(doc, assets, prepared, &budget)
+}
+
+pub fn compile_fig_with_budget(
+    doc: &AkDesignDocument,
+    assets: &AssetStore,
+    prepared: Option<&PreparedRenderData>,
+    budget: &RequestMemoryBudget,
+) -> DesignResult<Vec<u8>> {
     let preserved = doc.preserved.as_ref();
 
-    let owned_schema = if let Some(p) = preserved
+    let owned_schema: Option<(KiwiSchema, MemoryReservation)> = if let Some(p) = preserved
         && !p.schema_blob.is_empty()
     {
-        Some(decode_binary_schema(&p.schema_blob)?)
+        Some(decode_binary_schema_with_budget(&p.schema_blob, budget)?)
     } else {
         None
     };
@@ -3692,45 +5610,11 @@ pub fn compile_fig(
     } else {
         KIWI_SCHEMA_BIN
     };
-    let schema: &KiwiSchema = match owned_schema.as_ref() {
-        Some(s) => s,
-        None => default_fig_schema(),
-    };
 
     let container_version = preserved
         .map(|p| p.container_version)
         .filter(|&v| v > 0)
         .unwrap_or(FIG_KIWI_DEFAULT_VERSION);
-
-    let mut alloc = GuidAllocator::new();
-    let doc_guid = preserved
-        .and_then(|p| p.resource_guids.get("document").copied())
-        .unwrap_or_else(|| WireGuid::new(0, 0));
-    alloc.reserve(doc_guid);
-
-    // Reserve all known preserved and explicit GUIDs first to prevent collisions.
-    if let Some(p) = preserved {
-        for &g in p.resource_guids.values() {
-            alloc.reserve(g);
-        }
-        for &g in p.source_to_wire.values() {
-            alloc.reserve(g);
-        }
-    }
-    for node in doc.nodes.values() {
-        if let Some(g) = node.wire_guid {
-            alloc.reserve(g);
-        }
-    }
-
-    let mut node_id_to_guid: BTreeMap<NodeId, WireGuid> = BTreeMap::new();
-    for (nid, node) in &doc.nodes {
-        let g = node
-            .wire_guid
-            .or_else(|| preserved.and_then(|p| p.source_to_wire.get(nid).copied()))
-            .unwrap_or_else(|| alloc.alloc_deterministic(&format!("node:{}", nid.as_str()), 1));
-        node_id_to_guid.insert(nid.clone(), g);
-    }
 
     // Resolve pages (or synthesize a default page when doc.pages is empty).
     let effective_pages: Vec<PageMeta> = if doc.pages.is_empty() {
@@ -3752,1289 +5636,1968 @@ pub fn compile_fig(
         doc.pages.clone()
     };
 
-    let mut page_id_to_guid: BTreeMap<NodeId, WireGuid> = BTreeMap::new();
-    for page in &effective_pages {
-        let g = preserved
-            .and_then(|p| p.source_to_wire.get(&page.id).copied())
-            .or_else(|| doc.nodes.get(&page.id).and_then(|n| n.wire_guid))
-            .unwrap_or_else(|| alloc.alloc_deterministic(&format!("page:{}", page.id.as_str()), 1));
-        page_id_to_guid.insert(page.id.clone(), g);
-        node_id_to_guid.entry(page.id.clone()).or_insert(g);
-    }
-
-    let needs_internal_canvas = !doc.collections.is_empty() || !doc.styles.is_empty();
-    let internal_canvas_guid = preserved
-        .and_then(|p| p.resource_guids.get("internal_canvas").copied())
-        .unwrap_or_else(|| {
-            let candidate = WireGuid::new(0, 1);
-            if alloc.used.insert(candidate) {
-                candidate
-            } else {
-                alloc.alloc_deterministic("internal_canvas", 0)
-            }
-        });
-
-    let mut col_name_to_guid: BTreeMap<String, WireGuid> = BTreeMap::new();
-    let mut mode_key_to_guid: BTreeMap<(String, String), WireGuid> = BTreeMap::new();
-    let mut var_pair_to_guid: BTreeMap<(String, String), WireGuid> = BTreeMap::new();
-    let mut var_token_to_info: BTreeMap<String, (WireGuid, VariableType)> = BTreeMap::new();
-    let mut var_short_to_info: BTreeMap<String, (WireGuid, VariableType)> = BTreeMap::new();
-    let mut style_name_to_guid: BTreeMap<String, WireGuid> = BTreeMap::new();
-
-    for (col_name, col) in &doc.collections {
-        let cg = preserved
-            .and_then(|p| {
-                p.resource_guids
-                    .get(&format!("collection:{col_name}"))
-                    .copied()
-            })
-            .unwrap_or_else(|| alloc.alloc_deterministic(&format!("collection:{col_name}"), 2));
-        col_name_to_guid.insert(col_name.clone(), cg);
-        for mode in &col.modes {
-            let mg = preserved
-                .and_then(|p| {
-                    p.resource_guids
-                        .get(&format!("mode:{col_name}:{}", mode.id))
-                        .copied()
-                })
-                .unwrap_or_else(|| {
-                    alloc.alloc_deterministic(&format!("mode:{col_name}:{}", mode.id), 2)
-                });
-            mode_key_to_guid.insert((col_name.clone(), mode.id.clone()), mg);
-            mode_key_to_guid
-                .entry((col_name.clone(), mode.name.clone()))
-                .or_insert(mg);
-        }
-        for (var_name, var_def) in &col.variables {
-            let vg = preserved
-                .and_then(|p| {
-                    p.resource_guids
-                        .get(&format!("variable:{col_name}:{var_name}"))
-                        .copied()
-                })
-                .unwrap_or_else(|| {
-                    alloc.alloc_deterministic(&format!("variable:{col_name}:{var_name}"), 2)
-                });
-            var_pair_to_guid.insert((col_name.clone(), var_name.clone()), vg);
-            let full = format!("{col_name}/{var_name}");
-            var_token_to_info.insert(full, (vg, var_def.var_type));
-            var_short_to_info
-                .entry(var_name.clone())
-                .or_insert((vg, var_def.var_type));
+    let mut sha256_to_wire: BTreeMap<String, String> = BTreeMap::new();
+    let mut sha256_to_wire_all: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    if let Some(p) = preserved {
+        for (wire_key, sha) in &p.asset_wire_to_sha256 {
+            let sha_lower = sha.to_ascii_lowercase();
+            let wire_lower = wire_key.to_ascii_lowercase();
+            sha256_to_wire
+                .entry(sha_lower.clone())
+                .or_insert_with(|| wire_lower.clone());
+            sha256_to_wire_all
+                .entry(sha_lower)
+                .or_default()
+                .push(wire_lower);
         }
     }
 
-    for style_name in doc.styles.keys() {
-        let sg = preserved
-            .and_then(|p| {
-                p.resource_guids
-                    .get(&format!("style:{style_name}"))
-                    .copied()
-            })
-            .unwrap_or_else(|| alloc.alloc_deterministic(&format!("style:{style_name}"), 2));
-        style_name_to_guid.insert(style_name.clone(), sg);
-    }
-
-    let resolve_var_guid = |tok: &str| -> Option<(WireGuid, VariableType)> {
-        let trimmed = tok.strip_prefix('$').unwrap_or(tok);
-        if let Some(&info) = var_token_to_info.get(trimmed) {
-            return Some(info);
-        }
-        if let Some(&info) = var_short_to_info.get(trimmed) {
-            return Some(info);
-        }
-        if let Some((s, l)) = trimmed.split_once(':')
-            && let (Ok(sid), Ok(lid)) = (s.parse::<u32>(), l.parse::<u32>())
-        {
-            return Some((WireGuid::new(sid, lid), VariableType::Float));
-        }
-        None
-    };
-
-    let mut blobs = BlobTable::new(preserved)?;
-    let mut node_changes: Vec<KiwiValue> = Vec::new();
-    let invalidated_set = prepared.map(|p| &p.invalidated_nodes);
-    let empty_fonts = BTreeMap::new();
-    let font_faces = prepared.map_or(&empty_fonts, |p| &p.font_faces);
-
-    // 1. DOCUMENT NodeChange
-    {
-        let mut nc = BTreeMap::new();
-        nc.insert("guid".to_owned(), guid_to_kiwi(doc_guid));
-        nc.insert("phase".to_owned(), KiwiValue::enum_named("CREATED"));
-        nc.insert("type".to_owned(), KiwiValue::enum_named("DOCUMENT"));
-        nc.insert(
-            "name".to_owned(),
-            KiwiValue::String(if doc.name.is_empty() {
-                "Document".to_owned()
-            } else {
-                doc.name.clone()
-            }),
-        );
-        nc.insert("visible".to_owned(), KiwiValue::Bool(true));
-        nc.insert("opacity".to_owned(), KiwiValue::Float(1.0));
-        nc.insert(
-            "transform".to_owned(),
-            matrix_to_kiwi(Transform2D::identity()),
-        );
-        nc.insert("strokeWeight".to_owned(), KiwiValue::Float(1.0));
-        nc.insert("strokeAlign".to_owned(), KiwiValue::enum_named("CENTER"));
-        nc.insert("strokeJoin".to_owned(), KiwiValue::enum_named("MITER"));
-        nc.insert(
-            "documentColorProfile".to_owned(),
-            KiwiValue::enum_named(match doc.color_profile {
-                DocumentColorProfile::DisplayP3 => "DISPLAY_P3",
-                DocumentColorProfile::Srgb => "SRGB",
-            }),
-        );
-        if let Some(plugins) = preserved.and_then(|p| p.plugin_data.get(&doc_guid))
-            && !plugins.is_empty()
-        {
-            nc.insert("pluginData".to_owned(), plugin_data_to_kiwi(plugins));
-        }
-        apply_preserved_unmodeled(&mut nc, preserved, doc_guid, false, schema);
-        node_changes.push(KiwiValue::Object(nc));
-    }
-
-    // 2. Pages (CANVAS) and their scene subtrees.
-    let mut emitted_nodes: BTreeSet<NodeId> = BTreeSet::new();
-    for (page_idx, page) in effective_pages.iter().enumerate() {
-        let page_guid = page_id_to_guid[&page.id];
-        let mut nc = BTreeMap::new();
-        nc.insert("guid".to_owned(), guid_to_kiwi(page_guid));
-        nc.insert("phase".to_owned(), KiwiValue::enum_named("CREATED"));
-        let mut pi = BTreeMap::new();
-        pi.insert("guid".to_owned(), guid_to_kiwi(doc_guid));
-        pi.insert(
-            "position".to_owned(),
-            KiwiValue::String(fractional_position(page_idx)),
-        );
-        nc.insert("parentIndex".to_owned(), KiwiValue::Object(pi));
-        nc.insert("type".to_owned(), KiwiValue::enum_named("CANVAS"));
-        nc.insert("name".to_owned(), KiwiValue::String(page.name.clone()));
-        nc.insert("visible".to_owned(), KiwiValue::Bool(true));
-        nc.insert("opacity".to_owned(), KiwiValue::Float(1.0));
-        nc.insert(
-            "transform".to_owned(),
-            matrix_to_kiwi(Transform2D::identity()),
-        );
-        nc.insert("strokeWeight".to_owned(), KiwiValue::Float(1.0));
-        nc.insert("strokeAlign".to_owned(), KiwiValue::enum_named("CENTER"));
-        nc.insert("strokeJoin".to_owned(), KiwiValue::enum_named("MITER"));
-        if let Some(bg) = page.background {
-            nc.insert("backgroundColor".to_owned(), color_to_kiwi(bg));
-            nc.insert("backgroundOpacity".to_owned(), KiwiValue::Float(bg.a));
-            nc.insert("backgroundEnabled".to_owned(), KiwiValue::Bool(true));
-        }
-        if let Some(plugins) = preserved.and_then(|p| p.plugin_data.get(&page_guid))
-            && !plugins.is_empty()
-        {
-            nc.insert("pluginData".to_owned(), plugin_data_to_kiwi(plugins));
-        }
-        apply_preserved_unmodeled(&mut nc, preserved, page_guid, false, schema);
-        if !nc.contains_key("pageType") {
-            nc.insert("pageType".to_owned(), KiwiValue::enum_named("DESIGN"));
-        }
-        node_changes.push(KiwiValue::Object(nc));
-
-        let roots: Vec<NodeId> = if !page.root_children.is_empty() {
-            page.root_children.clone()
-        } else if let Some(page_rec) = doc.nodes.get(&page.id) {
-            page_rec.children.clone()
-        } else {
-            Vec::new()
+    let (data_raw, mut export_reservation): (Vec<u8>, MemoryReservation) = {
+        let schema: &KiwiSchema = match owned_schema.as_ref() {
+            Some((s, _)) => s,
+            None => default_fig_schema(),
         };
 
-        let mut stack: Vec<(NodeId, WireGuid, Option<NodeId>, usize)> = Vec::new();
-        for (idx, child_id) in roots.iter().enumerate().rev() {
-            stack.push((child_id.clone(), page_guid, None, idx));
+        let mut alloc = GuidAllocator::new();
+        let doc_guid = preserved
+            .and_then(|p| p.resource_guids.get("document").copied())
+            .unwrap_or_else(|| WireGuid::new(0, 0));
+        alloc.reserve(doc_guid);
+
+        // Reserve all known preserved and explicit GUIDs first to prevent collisions.
+        if let Some(p) = preserved {
+            for &g in p.resource_guids.values() {
+                alloc.reserve(g);
+            }
+            for &g in p.source_to_wire.values() {
+                alloc.reserve(g);
+            }
+        }
+        for node in doc.nodes.values() {
+            if let Some(g) = node.wire_guid {
+                alloc.reserve(g);
+            }
         }
 
-        while let Some((nid, parent_guid, parent_node_id, sibling_idx)) = stack.pop() {
-            if !emitted_nodes.insert(nid.clone()) {
-                continue;
-            }
-            let Some(node) = doc.nodes.get(&nid) else {
-                continue;
-            };
-            if matches!(node.kind, NodeKind::Document | NodeKind::Canvas) {
-                continue;
-            }
-            let guid = node_id_to_guid[&nid];
-            let is_invalidated = invalidated_set.is_some_and(|set| set.contains(&nid));
-            let parent_node = parent_node_id.as_ref().and_then(|pid| doc.nodes.get(pid));
-            let compiled_geom = find_compiled_geometry(node, prepared);
+        let mut node_id_to_guid: BTreeMap<NodeId, WireGuid> = BTreeMap::new();
+        for (nid, node) in &doc.nodes {
+            let g = node
+                .wire_guid
+                .or_else(|| preserved.and_then(|p| p.source_to_wire.get(nid).copied()))
+                .unwrap_or_else(|| alloc.alloc_deterministic(&format!("node:{}", nid.as_str()), 1));
+            node_id_to_guid.insert(nid.clone(), g);
+        }
 
+        let mut page_id_to_guid: BTreeMap<NodeId, WireGuid> = BTreeMap::new();
+        for page in &effective_pages {
+            let g = preserved
+                .and_then(|p| p.source_to_wire.get(&page.id).copied())
+                .or_else(|| doc.nodes.get(&page.id).and_then(|n| n.wire_guid))
+                .unwrap_or_else(|| {
+                    alloc.alloc_deterministic(&format!("page:{}", page.id.as_str()), 1)
+                });
+            page_id_to_guid.insert(page.id.clone(), g);
+            node_id_to_guid.entry(page.id.clone()).or_insert(g);
+        }
+
+        let needs_internal_canvas = !doc.collections.is_empty()
+            || !doc.styles.is_empty()
+            || preserved.is_some_and(|p| p.resource_guids.contains_key("internal_canvas"));
+        let internal_canvas_guid = preserved
+            .and_then(|p| p.resource_guids.get("internal_canvas").copied())
+            .unwrap_or_else(|| {
+                let candidate = WireGuid::new(0, 1);
+                if alloc.used.insert(candidate) {
+                    candidate
+                } else {
+                    alloc.alloc_deterministic("internal_canvas", 0)
+                }
+            });
+
+        let mut col_name_to_guid: BTreeMap<String, WireGuid> = BTreeMap::new();
+        let mut mode_key_to_guid: BTreeMap<(String, String), WireGuid> = BTreeMap::new();
+        let mut var_pair_to_guid: BTreeMap<(String, String), WireGuid> = BTreeMap::new();
+        let mut var_token_to_info: BTreeMap<String, (WireGuid, VariableType)> = BTreeMap::new();
+        let mut var_short_to_info: BTreeMap<String, Option<(WireGuid, VariableType)>> =
+            BTreeMap::new();
+        let mut style_name_to_guid: BTreeMap<String, WireGuid> = BTreeMap::new();
+
+        let mut col_guid_to_name: BTreeMap<WireGuid, String> = BTreeMap::new();
+        let mut mode_guid_to_id: BTreeMap<(WireGuid, WireGuid), String> = BTreeMap::new();
+        let mut var_guid_to_pair: BTreeMap<WireGuid, (String, String)> = BTreeMap::new();
+        let mut var_guid_to_token: BTreeMap<WireGuid, String> = BTreeMap::new();
+        let mut style_guid_to_name: BTreeMap<WireGuid, String> = BTreeMap::new();
+
+        for (col_name, col) in &doc.collections {
+            let cg = preserved
+                .and_then(|p| {
+                    p.resource_guids
+                        .get(&format!("collection:{col_name}"))
+                        .copied()
+                })
+                .unwrap_or_else(|| alloc.alloc_deterministic(&format!("collection:{col_name}"), 2));
+            col_name_to_guid.insert(col_name.clone(), cg);
+            col_guid_to_name.insert(cg, col_name.clone());
+            for mode in &col.modes {
+                let mg = preserved
+                    .and_then(|p| {
+                        p.resource_guids
+                            .get(&format!("mode:{col_name}:{}", mode.id))
+                            .copied()
+                    })
+                    .unwrap_or_else(|| {
+                        alloc.alloc_deterministic(&format!("mode:{col_name}:{}", mode.id), 2)
+                    });
+                mode_key_to_guid.insert((col_name.clone(), mode.id.clone()), mg);
+                mode_key_to_guid
+                    .entry((col_name.clone(), mode.name.clone()))
+                    .or_insert(mg);
+                mode_guid_to_id.insert((cg, mg), mode.id.clone());
+            }
+            for (var_name, var_def) in &col.variables {
+                let vg = preserved
+                    .and_then(|p| {
+                        p.resource_guids
+                            .get(&format!("variable:{col_name}:{var_name}"))
+                            .copied()
+                    })
+                    .unwrap_or_else(|| {
+                        alloc.alloc_deterministic(&format!("variable:{col_name}:{var_name}"), 2)
+                    });
+                var_pair_to_guid.insert((col_name.clone(), var_name.clone()), vg);
+                var_guid_to_pair.insert(vg, (col_name.clone(), var_name.clone()));
+                let canonical_tok = format!("{col_name}/{var_name}");
+                var_guid_to_token.insert(vg, canonical_tok.clone());
+                let info = (vg, var_def.var_type);
+                var_token_to_info.insert(canonical_tok, info);
+                var_token_to_info.insert(format!("{col_name}.{var_name}"), info);
+                if var_name.contains('/') {
+                    var_token_to_info
+                        .entry(format!("{col_name}.{}", var_name.replace('/', ".")))
+                        .or_insert(info);
+                }
+                var_short_to_info
+                    .entry(var_name.clone())
+                    .and_modify(|slot| *slot = None)
+                    .or_insert(Some(info));
+            }
+        }
+
+        for style_name in doc.styles.keys() {
+            let sg = preserved
+                .and_then(|p| {
+                    p.resource_guids
+                        .get(&format!("style:{style_name}"))
+                        .copied()
+                })
+                .unwrap_or_else(|| alloc.alloc_deterministic(&format!("style:{style_name}"), 2));
+            style_name_to_guid.insert(style_name.clone(), sg);
+            style_guid_to_name.insert(sg, style_name.clone());
+        }
+
+        let mut guid_to_node_id: BTreeMap<WireGuid, NodeId> = BTreeMap::new();
+        for (nid, &g) in &node_id_to_guid {
+            guid_to_node_id.entry(g).or_insert_with(|| nid.clone());
+        }
+
+        let mut raw_grid_parent_col_guids: BTreeMap<WireGuid, Vec<WireGuid>> = BTreeMap::new();
+        let mut raw_grid_parent_row_guids: BTreeMap<WireGuid, Vec<WireGuid>> = BTreeMap::new();
+        let mut raw_grid_parent_col_index: BTreeMap<WireGuid, BTreeMap<WireGuid, u32>> =
+            BTreeMap::new();
+        let mut raw_grid_parent_row_index: BTreeMap<WireGuid, BTreeMap<WireGuid, u32>> =
+            BTreeMap::new();
+        if let Some(p) = preserved {
+            for (&raw_guid, raw_val) in &p.raw_node_changes {
+                let Some(raw_json) = primary_raw_nc(raw_val) else {
+                    continue;
+                };
+                let cols = extract_grid_track_guids_from_json(raw_json, "gridColumns");
+                if !cols.is_empty() {
+                    let idx_map: BTreeMap<WireGuid, u32> = cols
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &g)| (g, (i + 1) as u32))
+                        .collect();
+                    raw_grid_parent_col_index.insert(raw_guid, idx_map);
+                    raw_grid_parent_col_guids.insert(raw_guid, cols);
+                }
+                let rows = extract_grid_track_guids_from_json(raw_json, "gridRows");
+                if !rows.is_empty() {
+                    let idx_map: BTreeMap<WireGuid, u32> = rows
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &g)| (g, (i + 1) as u32))
+                        .collect();
+                    raw_grid_parent_row_index.insert(raw_guid, idx_map);
+                    raw_grid_parent_row_guids.insert(raw_guid, rows);
+                }
+            }
+        }
+
+        let empty_wire_to_sha256: BTreeMap<String, String> = BTreeMap::new();
+        let wire_to_sha256 = preserved.map_or(&empty_wire_to_sha256, |p| &p.asset_wire_to_sha256);
+
+        let proj_ctx = NodeProjectionCtx {
+            guid_to_node_id: &guid_to_node_id,
+            col_guid_to_name: &col_guid_to_name,
+            mode_guid_to_id: &mode_guid_to_id,
+            var_guid_to_token: &var_guid_to_token,
+            style_guid_to_name: &style_guid_to_name,
+            wire_to_sha256,
+            grid_parent_row_index: &raw_grid_parent_row_index,
+            grid_parent_col_index: &raw_grid_parent_col_index,
+        };
+
+        let resolve_var_guid = |tok: &str| -> Option<(WireGuid, VariableType)> {
+            let trimmed = tok
+                .strip_prefix('$')
+                .or_else(|| tok.strip_prefix('@'))
+                .unwrap_or(tok);
+            if let Some(&info) = var_token_to_info.get(trimmed) {
+                return Some(info);
+            }
+            if let Some((col, rest)) = trimmed.split_once('.')
+                && let Some(&info) = var_token_to_info.get(&format!("{col}/{rest}"))
+            {
+                return Some(info);
+            }
+            if let Some(Some(info)) = var_short_to_info.get(trimmed) {
+                return Some(*info);
+            }
+            if let Some((s, l)) = trimmed.split_once(':')
+                && let (Ok(sid), Ok(lid)) = (s.parse::<u32>(), l.parse::<u32>())
+            {
+                return Some((WireGuid::new(sid, lid), VariableType::Float));
+            }
+            None
+        };
+
+        let (mut blobs, mut blobs_reservation) = BlobTable::new(preserved, budget)?;
+        let mut node_changes: Vec<KiwiValue> = Vec::new();
+        let mut emitted_guids: BTreeSet<WireGuid> = BTreeSet::new();
+        let invalidated_set = prepared.map(|p| &p.invalidated_nodes);
+        let empty_fonts = BTreeMap::new();
+        let font_faces = prepared.map_or(&empty_fonts, |p| &p.font_faces);
+
+        // 1. DOCUMENT NodeChange
+        if let Some(p) = preserved
+            && let Some(raw_json) = p.raw_node_changes.get(&doc_guid).and_then(primary_raw_nc)
+            && document_matches_raw_nc(doc, raw_json)
+            && let Some(raw_nc) = raw_node_change_for(schema, preserved, doc_guid)
+        {
+            emit_raw_records_for_guid(schema, preserved, doc_guid, raw_nc, &mut node_changes);
+            emitted_guids.insert(doc_guid);
+        } else {
             let mut nc = BTreeMap::new();
-            nc.insert("guid".to_owned(), guid_to_kiwi(guid));
+            nc.insert("guid".to_owned(), guid_to_kiwi(doc_guid));
             nc.insert("phase".to_owned(), KiwiValue::enum_named("CREATED"));
-
-            let pos_key = if !node.order_key.is_empty() {
-                node.order_key.clone()
-            } else {
-                fractional_position(sibling_idx)
-            };
-            let mut pi = BTreeMap::new();
-            pi.insert("guid".to_owned(), guid_to_kiwi(parent_guid));
-            pi.insert("position".to_owned(), KiwiValue::String(pos_key));
-            nc.insert("parentIndex".to_owned(), KiwiValue::Object(pi));
-
-            let wire_type = match node.kind {
-                NodeKind::Document => "DOCUMENT",
-                NodeKind::Canvas => "CANVAS",
-                NodeKind::Section => "SECTION",
-                NodeKind::Frame | NodeKind::Group | NodeKind::ComponentSet => "FRAME",
-                NodeKind::Rectangle | NodeKind::Image => "RECTANGLE",
-                NodeKind::RoundedRectangle => "ROUNDED_RECTANGLE",
-                NodeKind::Ellipse => "ELLIPSE",
-                NodeKind::Line => "LINE",
-                NodeKind::Polygon => "REGULAR_POLYGON",
-                NodeKind::Star => "STAR",
-                NodeKind::Vector | NodeKind::Icon => "VECTOR",
-                NodeKind::BooleanOperation => "BOOLEAN_OPERATION",
-                NodeKind::Text => "TEXT",
-                NodeKind::TextPath => "TEXT_PATH",
-                NodeKind::Component => "SYMBOL",
-                NodeKind::Instance => "INSTANCE",
-            };
-            nc.insert("type".to_owned(), KiwiValue::enum_named(wire_type));
-            if node.kind == NodeKind::Group {
-                nc.insert("resizeToFit".to_owned(), KiwiValue::Bool(true));
-            }
-            if node.kind == NodeKind::ComponentSet {
-                nc.insert("isStateGroup".to_owned(), KiwiValue::Bool(true));
-            }
-
-            nc.insert("name".to_owned(), KiwiValue::String(node.name.clone()));
-            if !node.visible || !should_omit_default(preserved, guid, is_invalidated, "visible") {
-                nc.insert("visible".to_owned(), KiwiValue::Bool(node.visible));
-            }
-            if node.locked
-                || (!is_invalidated
-                    && preserved
-                        .and_then(|p| p.node_field_presence.get(&guid))
-                        .is_some_and(|m| m.present_fields.contains("locked")))
-            {
-                nc.insert("locked".to_owned(), KiwiValue::Bool(node.locked));
-            }
-            if (node.opacity - 1.0).abs() > 1e-6
-                || !should_omit_default(preserved, guid, is_invalidated, "opacity")
-            {
-                nc.insert("opacity".to_owned(), KiwiValue::Float(node.opacity));
-            }
-            if node.blend_mode != BlendMode::PassThrough
-                || (!is_invalidated
-                    && preserved
-                        .and_then(|p| p.node_field_presence.get(&guid))
-                        .is_some_and(|m| m.present_fields.contains("blendMode")))
-            {
-                nc.insert(
-                    "blendMode".to_owned(),
-                    KiwiValue::enum_named(blend_mode_to_wire(node.blend_mode)),
-                );
-            }
-
-            // Geometry: prefer PreparedRenderData when invalidated or newly authored without saved geometry.
-            let (out_w, out_h, out_transform) = if let Some(cg) = compiled_geom
-                && (is_invalidated
-                    || preserved
-                        .and_then(|p| p.saved_geometry.get(&guid))
-                        .is_none())
-            {
-                let mut t = node.transform;
-                t.m02 = cg.layout.x;
-                t.m12 = cg.layout.y;
-                (cg.layout.width, cg.layout.height, t)
-            } else if !is_invalidated
-                && let Some(saved) = preserved.and_then(|p| p.saved_geometry.get(&guid))
-                && (saved.size_x - node.width).abs() < 1e-4
-                && (saved.size_y - node.height).abs() < 1e-4
-            {
-                (saved.size_x, saved.size_y, saved.transform)
-            } else {
-                (node.width, node.height, node.transform)
-            };
-            nc.insert("size".to_owned(), vector_to_kiwi(out_w, out_h));
-            nc.insert("transform".to_owned(), matrix_to_kiwi(out_transform));
-
-            if node.kind != NodeKind::Vector {
-                let disabled = !node.clips_content;
-                if !disabled
-                    || !should_omit_default(preserved, guid, is_invalidated, "frameMaskDisabled")
-                {
-                    nc.insert("frameMaskDisabled".to_owned(), KiwiValue::Bool(disabled));
-                }
-            }
-
-            if node.is_mask {
-                nc.insert("mask".to_owned(), KiwiValue::Bool(true));
-                let mtype = match node.mask_kind.unwrap_or(MaskKind::Alpha) {
-                    MaskKind::Alpha => "ALPHA",
-                    MaskKind::Vector => "OUTLINE",
-                    MaskKind::Luminance => "LUMINANCE",
-                };
-                nc.insert("maskType".to_owned(), KiwiValue::enum_named(mtype));
-            }
-
-            if node.constraints.horizontal != ConstraintAxis::Min {
-                nc.insert(
-                    "horizontalConstraint".to_owned(),
-                    KiwiValue::enum_named(constraint_to_wire(node.constraints.horizontal)),
-                );
-            }
-            if node.constraints.vertical != ConstraintAxis::Min {
-                nc.insert(
-                    "verticalConstraint".to_owned(),
-                    KiwiValue::enum_named(constraint_to_wire(node.constraints.vertical)),
-                );
-            }
-
-            // Corner radii
-            let r = node.corner_radii;
-            let any_r = r.top_left > 0.0
-                || r.top_right > 0.0
-                || r.bottom_right > 0.0
-                || r.bottom_left > 0.0;
-            if any_r {
-                let uniform = (r.top_left - r.top_right).abs() < 1e-5
-                    && (r.top_left - r.bottom_right).abs() < 1e-5
-                    && (r.top_left - r.bottom_left).abs() < 1e-5;
-                nc.insert("cornerRadius".to_owned(), KiwiValue::Float(r.top_left));
-                if !uniform {
-                    nc.insert(
-                        "rectangleCornerRadiiIndependent".to_owned(),
-                        KiwiValue::Bool(true),
-                    );
-                    nc.insert(
-                        "rectangleTopLeftCornerRadius".to_owned(),
-                        KiwiValue::Float(r.top_left),
-                    );
-                    nc.insert(
-                        "rectangleTopRightCornerRadius".to_owned(),
-                        KiwiValue::Float(r.top_right),
-                    );
-                    nc.insert(
-                        "rectangleBottomRightCornerRadius".to_owned(),
-                        KiwiValue::Float(r.bottom_right),
-                    );
-                    nc.insert(
-                        "rectangleBottomLeftCornerRadius".to_owned(),
-                        KiwiValue::Float(r.bottom_left),
-                    );
-                }
-            }
-            if node.corner_smoothing > 0.0 {
-                nc.insert(
-                    "cornerSmoothing".to_owned(),
-                    KiwiValue::Float(node.corner_smoothing),
-                );
-            }
-
-            // Fills (synthesize solid paint for text default_style.color or image_asset when fills is empty)
-            let mut effective_fills = node.fills.clone();
-            if effective_fills.is_empty()
-                && let Some(t) = &node.text
-                && let Some(color) = t.default_style.color
-            {
-                effective_fills.push(Paint {
-                    visible: true,
-                    opacity: 1.0,
-                    blend_mode: BlendMode::Normal,
-                    kind: PaintKind::Solid {
-                        color,
-                        token_ref: t.default_style.color_token.clone(),
-                    },
-                });
-            }
-            if effective_fills.is_empty()
-                && node.kind == NodeKind::Image
-                && let Some(asset_hash) = &node.image_asset
-            {
-                effective_fills.push(Paint {
-                    visible: true,
-                    opacity: 1.0,
-                    blend_mode: BlendMode::Normal,
-                    kind: PaintKind::Image {
-                        asset_hash: asset_hash.clone(),
-                        scale_mode: ImageScaleMode::Fill,
-                        image_transform: None,
-                        scaling_factor: 1.0,
-                        filters: None,
-                    },
-                });
-            }
-            if !effective_fills.is_empty() {
-                let paints: Vec<KiwiValue> = effective_fills
-                    .iter()
-                    .map(|p| paint_to_kiwi(p, schema, &resolve_var_guid))
-                    .collect();
-                nc.insert("fillPaints".to_owned(), KiwiValue::Array(paints));
-            }
-
-            // Strokes
-            if !node.strokes.is_empty() {
-                let first = &node.strokes[0];
-                let spaints: Vec<KiwiValue> = node
-                    .strokes
-                    .iter()
-                    .map(|s| paint_to_kiwi(&s.paint, schema, &resolve_var_guid))
-                    .collect();
-                nc.insert("strokePaints".to_owned(), KiwiValue::Array(spaints));
-                nc.insert("strokeWeight".to_owned(), KiwiValue::Float(first.weight));
-                nc.insert(
-                    "strokeAlign".to_owned(),
-                    KiwiValue::enum_named(stroke_align_to_wire(first.align)),
-                );
-                if first.cap != StrokeCap::None {
-                    nc.insert(
-                        "strokeCap".to_owned(),
-                        KiwiValue::enum_named(stroke_cap_to_wire(first.cap)),
-                    );
-                }
-                nc.insert(
-                    "strokeJoin".to_owned(),
-                    KiwiValue::enum_named(stroke_join_to_wire(first.join)),
-                );
-                if (first.miter_limit - 4.0).abs() > 1e-5 {
-                    nc.insert("miterLimit".to_owned(), KiwiValue::Float(first.miter_limit));
-                }
-                if !first.dash_pattern.is_empty() {
-                    nc.insert(
-                        "dashPattern".to_owned(),
-                        KiwiValue::Array(
-                            first
-                                .dash_pattern
-                                .iter()
-                                .copied()
-                                .map(KiwiValue::Float)
-                                .collect(),
-                        ),
-                    );
-                }
-            } else {
-                if !should_omit_default(preserved, guid, is_invalidated, "strokeAlign") {
-                    nc.insert("strokeAlign".to_owned(), KiwiValue::enum_named("INSIDE"));
-                }
-                if !should_omit_default(preserved, guid, is_invalidated, "strokeJoin") {
-                    nc.insert("strokeJoin".to_owned(), KiwiValue::enum_named("MITER"));
-                }
-            }
-            if let Some(sw) = node.stroke_weights {
-                nc.insert(
-                    "borderStrokeWeightsIndependent".to_owned(),
-                    KiwiValue::Bool(true),
-                );
-                nc.insert("borderTopWeight".to_owned(), KiwiValue::Float(sw.top));
-                nc.insert("borderRightWeight".to_owned(), KiwiValue::Float(sw.right));
-                nc.insert("borderBottomWeight".to_owned(), KiwiValue::Float(sw.bottom));
-                nc.insert("borderLeftWeight".to_owned(), KiwiValue::Float(sw.left));
-            }
-
-            // Effects
-            if !node.effects.is_empty() {
-                let effs: Vec<KiwiValue> = node
-                    .effects
-                    .iter()
-                    .map(|e| effect_to_kiwi(e, schema))
-                    .collect();
-                nc.insert("effects".to_owned(), KiwiValue::Array(effs));
-            }
-
-            // Auto-layout container fields
-            if let Some(al) = &node.auto_layout
-                && al.mode != LayoutMode::None
-            {
-                let mode_wire = match al.mode {
-                    LayoutMode::Horizontal => "HORIZONTAL",
-                    LayoutMode::Vertical => "VERTICAL",
-                    LayoutMode::Grid => "GRID",
-                    LayoutMode::None => "NONE",
-                };
-                nc.insert("stackMode".to_owned(), KiwiValue::enum_named(mode_wire));
-                nc.insert("stackSpacing".to_owned(), KiwiValue::Float(al.gap));
-                nc.insert(
-                    "stackVerticalPadding".to_owned(),
-                    KiwiValue::Float(al.padding.top),
-                );
-                nc.insert(
-                    "stackHorizontalPadding".to_owned(),
-                    KiwiValue::Float(al.padding.left),
-                );
-                nc.insert(
-                    "stackPaddingBottom".to_owned(),
-                    KiwiValue::Float(al.padding.bottom),
-                );
-                nc.insert(
-                    "stackPaddingRight".to_owned(),
-                    KiwiValue::Float(al.padding.right),
-                );
-                let (prim_sizing, counter_sizing) = match al.mode {
-                    LayoutMode::Horizontal => (node.layout_sizing_h, node.layout_sizing_v),
-                    LayoutMode::Vertical => (node.layout_sizing_v, node.layout_sizing_h),
-                    LayoutMode::Grid | LayoutMode::None => (SizingMode::Fixed, SizingMode::Fixed),
-                };
-                nc.insert(
-                    "stackPrimarySizing".to_owned(),
-                    KiwiValue::enum_named(sizing_to_wire(prim_sizing)),
-                );
-                nc.insert(
-                    "stackCounterSizing".to_owned(),
-                    KiwiValue::enum_named(sizing_to_wire(counter_sizing)),
-                );
-                nc.insert(
-                    "stackPrimaryAlignItems".to_owned(),
-                    KiwiValue::enum_named(justify_to_wire(al.justify)),
-                );
-                nc.insert(
-                    "stackCounterAlignItems".to_owned(),
-                    KiwiValue::enum_named(align_to_stack_align_wire(al.align_items)),
-                );
-                if al.wrap {
-                    nc.insert("stackWrap".to_owned(), KiwiValue::enum_named("WRAP"));
-                }
-                if let Some(cs) = al.counter_axis_spacing {
-                    nc.insert("stackCounterSpacing".to_owned(), KiwiValue::Float(cs));
-                } else if al.wrap
-                    || !should_omit_default(preserved, guid, is_invalidated, "stackCounterSpacing")
-                {
-                    nc.insert("stackCounterSpacing".to_owned(), KiwiValue::Float(f32::NAN));
-                }
-                if let Some(ac) = al.align_content {
-                    let wire_ac = match ac {
-                        Align::Stretch => "STRETCH",
-                        Align::Center => "SPACE_BETWEEN",
-                        _ => "AUTO",
-                    };
-                    nc.insert(
-                        "stackCounterAlignContent".to_owned(),
-                        KiwiValue::enum_named(wire_ac),
-                    );
-                }
-                if al.reverse_z_index {
-                    nc.insert("stackReverseZIndex".to_owned(), KiwiValue::Bool(true));
-                }
-                if al.strokes_included_in_layout
-                    || !should_omit_default(preserved, guid, is_invalidated, "bordersTakeSpace")
-                {
-                    nc.insert(
-                        "bordersTakeSpace".to_owned(),
-                        KiwiValue::Bool(al.strokes_included_in_layout),
-                    );
-                }
-            }
-
-            // Auto-layout child fields (including inherited cross-axis STRETCH from parent)
-            if node.layout_positioning_absolute {
-                nc.insert(
-                    "stackPositioning".to_owned(),
-                    KiwiValue::enum_named("ABSOLUTE"),
-                );
-            }
-            let parent_al = parent_node.and_then(|p| p.auto_layout.as_ref());
-            let fill_primary = parent_al.is_some_and(|pal| match pal.mode {
-                LayoutMode::Horizontal => node.layout_sizing_h == SizingMode::Fill,
-                LayoutMode::Vertical => node.layout_sizing_v == SizingMode::Fill,
-                _ => false,
-            });
-            let grow_val = if node.layout_grow > 0.0 {
-                node.layout_grow
-            } else if fill_primary {
-                1.0
-            } else {
-                0.0
-            };
-            if grow_val > 0.0 {
-                nc.insert(
-                    "stackChildPrimaryGrow".to_owned(),
-                    KiwiValue::Float(grow_val),
-                );
-            }
-            let fill_counter = parent_al.is_some_and(|pal| match pal.mode {
-                LayoutMode::Horizontal => node.layout_sizing_v == SizingMode::Fill,
-                LayoutMode::Vertical => node.layout_sizing_h == SizingMode::Fill,
-                _ => false,
-            });
-            let parent_stretches = !node.layout_positioning_absolute
-                && parent_al.is_some_and(|pal| {
-                    pal.align_items == Align::Stretch
-                        && matches!(pal.mode, LayoutMode::Horizontal | LayoutMode::Vertical)
-                });
-            if let Some(a) = node.align_self {
-                nc.insert(
-                    "stackChildAlignSelf".to_owned(),
-                    KiwiValue::enum_named(align_to_child_align_self_wire(a)),
-                );
-            } else if parent_stretches || (fill_counter && !node.layout_positioning_absolute) {
-                nc.insert(
-                    "stackChildAlignSelf".to_owned(),
-                    KiwiValue::enum_named("STRETCH"),
-                );
-            }
-
-            // Size constraints
-            if node.min_width.is_some() || node.min_height.is_some() {
-                let mut ov = BTreeMap::new();
-                ov.insert(
-                    "value".to_owned(),
-                    vector_to_kiwi(
-                        node.min_width.unwrap_or(0.0),
-                        node.min_height.unwrap_or(0.0),
-                    ),
-                );
-                nc.insert("minSize".to_owned(), KiwiValue::Object(ov));
-            }
-            if node.max_width.is_some() || node.max_height.is_some() {
-                let mut ov = BTreeMap::new();
-                ov.insert(
-                    "value".to_owned(),
-                    vector_to_kiwi(
-                        node.max_width.unwrap_or(f32::INFINITY),
-                        node.max_height.unwrap_or(f32::INFINITY),
-                    ),
-                );
-                nc.insert("maxSize".to_owned(), KiwiValue::Object(ov));
-            }
-            if let Some(gp) = node.grid_placement {
-                nc.insert("gridRowSpan".to_owned(), KiwiValue::Uint(gp.row_span));
-                nc.insert("gridColumnSpan".to_owned(), KiwiValue::Uint(gp.col_span));
-            }
-
-            // Shape-specific fields
-            if let Some(bop) = node.boolean_op {
-                let bop_wire = match bop {
-                    BooleanOp::Union => "UNION",
-                    BooleanOp::Subtract => "SUBTRACT",
-                    BooleanOp::Intersect => "INTERSECT",
-                    BooleanOp::Exclude => "XOR",
-                };
-                nc.insert(
-                    "booleanOperation".to_owned(),
-                    KiwiValue::enum_named(bop_wire),
-                );
-            }
-            if let Some(arc) = node.ellipse_arc {
-                let mut am = BTreeMap::new();
-                am.insert(
-                    "startingAngle".to_owned(),
-                    KiwiValue::Float(arc.start_angle),
-                );
-                am.insert("endingAngle".to_owned(), KiwiValue::Float(arc.end_angle));
-                am.insert("innerRadius".to_owned(), KiwiValue::Float(arc.inner_radius));
-                nc.insert("arcData".to_owned(), KiwiValue::Object(am));
-            }
-            if let Some(sides) = node.polygon_sides {
-                nc.insert("count".to_owned(), KiwiValue::Uint(sides));
-            }
-            if let Some(inner) = node.star_inner_radius {
-                nc.insert("starInnerScale".to_owned(), KiwiValue::Float(inner));
-            }
-
-            // Vector geometry
-            if let Some(vec_data) = &node.vector {
-                if let Some(net_idx) = vec_data.network_blob_index {
-                    let mut vd = BTreeMap::new();
-                    vd.insert("vectorNetworkBlob".to_owned(), KiwiValue::Uint(net_idx));
-                    vd.insert("normalizedSize".to_owned(), vector_to_kiwi(out_w, out_h));
-                    nc.insert("vectorData".to_owned(), KiwiValue::Object(vd));
-                }
-                let winding = vec_data
-                    .winding_rule
-                    .as_deref()
-                    .filter(|w| *w == "ODD" || *w == "NONZERO")
-                    .unwrap_or("NONZERO");
-                if !vec_data.fill_geometry_blobs.is_empty() {
-                    let fg: Vec<KiwiValue> = vec_data
-                        .fill_geometry_blobs
-                        .iter()
-                        .map(|&idx| {
-                            let mut pm = BTreeMap::new();
-                            pm.insert("windingRule".to_owned(), KiwiValue::enum_named(winding));
-                            pm.insert("commandsBlob".to_owned(), KiwiValue::Uint(idx));
-                            KiwiValue::Object(pm)
-                        })
-                        .collect();
-                    nc.insert("fillGeometry".to_owned(), KiwiValue::Array(fg));
-                } else if !vec_data.path_commands.is_empty() {
-                    let fg: Vec<KiwiValue> = vec_data
-                        .path_commands
-                        .iter()
-                        .map(|cmd| {
-                            let idx = blobs.add(encode_commands_blob(cmd));
-                            let mut pm = BTreeMap::new();
-                            pm.insert("windingRule".to_owned(), KiwiValue::enum_named(winding));
-                            pm.insert("commandsBlob".to_owned(), KiwiValue::Uint(idx));
-                            KiwiValue::Object(pm)
-                        })
-                        .collect();
-                    nc.insert("fillGeometry".to_owned(), KiwiValue::Array(fg));
-                }
-                if !vec_data.stroke_geometry_blobs.is_empty() {
-                    let sg: Vec<KiwiValue> = vec_data
-                        .stroke_geometry_blobs
-                        .iter()
-                        .map(|&idx| {
-                            let mut pm = BTreeMap::new();
-                            pm.insert("windingRule".to_owned(), KiwiValue::enum_named(winding));
-                            pm.insert("commandsBlob".to_owned(), KiwiValue::Uint(idx));
-                            KiwiValue::Object(pm)
-                        })
-                        .collect();
-                    nc.insert("strokeGeometry".to_owned(), KiwiValue::Array(sg));
-                }
-            }
-
-            // Text fields & DerivedTextData
-            if let Some(text) = &node.text {
-                nc.insert(
-                    "fontSize".to_owned(),
-                    KiwiValue::Float(text.default_style.font_size),
-                );
-                nc.insert(
-                    "fontName".to_owned(),
-                    font_name_to_kiwi(&text.default_style.font),
-                );
-                nc.insert(
-                    "lineHeight".to_owned(),
-                    line_height_to_kiwi(text.default_style.line_height),
-                );
-                nc.insert(
-                    "letterSpacing".to_owned(),
-                    letter_spacing_to_kiwi(text.default_style.letter_spacing),
-                );
-                nc.insert(
-                    "textAlignHorizontal".to_owned(),
-                    KiwiValue::enum_named(match text.align {
-                        TextAlign::Left => "LEFT",
-                        TextAlign::Center => "CENTER",
-                        TextAlign::Right => "RIGHT",
-                        TextAlign::Justified => "JUSTIFIED",
-                    }),
-                );
-                nc.insert(
-                    "textAlignVertical".to_owned(),
-                    KiwiValue::enum_named(match text.align_vertical {
-                        TextAlignVertical::Top => "TOP",
-                        TextAlignVertical::Center => "CENTER",
-                        TextAlignVertical::Bottom => "BOTTOM",
-                    }),
-                );
-                match text.auto_resize {
-                    TextAutoResize::None => {
-                        nc.insert("textAutoResize".to_owned(), KiwiValue::enum_named("NONE"));
-                    }
-                    TextAutoResize::WidthAndHeight => {
-                        nc.insert(
-                            "textAutoResize".to_owned(),
-                            KiwiValue::enum_named("WIDTH_AND_HEIGHT"),
-                        );
-                    }
-                    TextAutoResize::Height => {
-                        nc.insert("textAutoResize".to_owned(), KiwiValue::enum_named("HEIGHT"));
-                    }
-                    TextAutoResize::Truncate => {
-                        nc.insert("textAutoResize".to_owned(), KiwiValue::enum_named("NONE"));
-                        nc.insert("textTruncation".to_owned(), KiwiValue::enum_named("ENDING"));
-                    }
-                }
-                if text.default_style.text_case != TextCase::Original {
-                    nc.insert(
-                        "textCase".to_owned(),
-                        KiwiValue::enum_named(text_case_to_wire(text.default_style.text_case)),
-                    );
-                }
-                if text.default_style.decoration != TextDecoration::None {
-                    nc.insert(
-                        "textDecoration".to_owned(),
-                        KiwiValue::enum_named(text_decoration_to_wire(
-                            text.default_style.decoration,
-                        )),
-                    );
-                }
-                if text.paragraph_spacing != 0.0 {
-                    nc.insert(
-                        "paragraphSpacing".to_owned(),
-                        KiwiValue::Float(text.paragraph_spacing),
-                    );
-                }
-                if text.paragraph_indent != 0.0 {
-                    nc.insert(
-                        "paragraphIndent".to_owned(),
-                        KiwiValue::Float(text.paragraph_indent),
-                    );
-                }
-                if let Some(ml) = text.max_lines {
-                    nc.insert("maxLines".to_owned(), KiwiValue::Int(ml as i32));
-                }
-                emit_ot_features(&mut nc, &text.default_style.opentype_features, schema);
-                nc.insert(
-                    "textData".to_owned(),
-                    build_text_data_kiwi(text, schema, &resolve_var_guid),
-                );
-
-                // Reuse preserved derivedTextData verbatim for untouched nodes; otherwise consume PreparedRenderData.
-                if !is_invalidated
-                    && let Some(snap) = preserved.and_then(|p| p.derived_text.get(&guid))
-                    && let Ok(dt_val) = json_to_kiwi_for_type(
-                        schema,
-                        &KiwiFieldType::Named("DerivedTextData".to_owned()),
-                        &snap.raw_json,
-                        0,
-                    )
-                {
-                    nc.insert("derivedTextData".to_owned(), dt_val);
-                } else if let Some(shaped) = compiled_geom.and_then(|g| g.derived_text.as_ref()) {
-                    nc.insert(
-                        "derivedTextData".to_owned(),
-                        build_derived_text_from_shaped(text, shaped, font_faces, &mut blobs),
-                    );
-                }
-            }
-
-            // Component property definitions
-            if !node.component_props.is_empty() {
-                let mut defs = Vec::with_capacity(node.component_props.len());
-                for (pidx, (pname, pdef)) in node.component_props.iter().enumerate() {
-                    let pguid =
-                        alloc.alloc_deterministic(&format!("prop:{}:{pname}", nid.as_str()), 3);
-                    let mut pm = BTreeMap::new();
-                    pm.insert("id".to_owned(), guid_to_kiwi(pguid));
-                    pm.insert("name".to_owned(), KiwiValue::String(pname.clone()));
-                    pm.insert(
-                        "sortPosition".to_owned(),
-                        KiwiValue::String(fractional_position(pidx)),
-                    );
-                    let ptype_wire = match pdef.prop_type {
-                        ComponentPropType::Boolean => "BOOL",
-                        ComponentPropType::Text => "TEXT",
-                        ComponentPropType::InstanceSwap => "INSTANCE_SWAP",
-                        ComponentPropType::Variant => "VARIANT",
-                    };
-                    pm.insert("type".to_owned(), KiwiValue::enum_named(ptype_wire));
-                    let mut iv = BTreeMap::new();
-                    match pdef.prop_type {
-                        ComponentPropType::Boolean => {
-                            iv.insert(
-                                "boolValue".to_owned(),
-                                KiwiValue::Bool(pdef.default_value.as_bool().unwrap_or(false)),
-                            );
-                        }
-                        ComponentPropType::Text | ComponentPropType::Variant => {
-                            let mut td = BTreeMap::new();
-                            td.insert(
-                                "characters".to_owned(),
-                                KiwiValue::String(
-                                    pdef.default_value.as_str().unwrap_or("").to_owned(),
-                                ),
-                            );
-                            iv.insert("textValue".to_owned(), KiwiValue::Object(td));
-                        }
-                        ComponentPropType::InstanceSwap => {
-                            if let Some(target_str) = pdef.default_value.as_str()
-                                && let Some(&tg) = node_id_to_guid.get(&NodeId::new(target_str))
-                            {
-                                iv.insert("guidValue".to_owned(), guid_to_kiwi(tg));
-                            }
-                        }
-                    }
-                    pm.insert("initialValue".to_owned(), KiwiValue::Object(iv));
-                    defs.push(KiwiValue::Object(pm));
-                }
-                nc.insert("componentPropDefs".to_owned(), KiwiValue::Array(defs));
-            }
-
-            // Instance symbolData + symbolOverrides
-            if node.kind == NodeKind::Instance
-                && let Some(comp_id) = &node.component_id
-                && let Some(&comp_guid) = node_id_to_guid.get(comp_id)
-            {
-                let mut sd = BTreeMap::new();
-                sd.insert("symbolID".to_owned(), guid_to_kiwi(comp_guid));
-                if !node.instance_overrides.is_empty() {
-                    let mut ov_list = Vec::new();
-                    for ov in &node.instance_overrides {
-                        let guids: Vec<KiwiValue> = ov
-                            .target_path
-                            .split('/')
-                            .filter(|seg| !seg.is_empty())
-                            .filter_map(|seg| {
-                                node_id_to_guid
-                                    .get(&NodeId::new(seg))
-                                    .copied()
-                                    .map(guid_to_kiwi)
-                            })
-                            .collect();
-                        if guids.is_empty() {
-                            continue;
-                        }
-                        let mut gp = BTreeMap::new();
-                        gp.insert("guids".to_owned(), KiwiValue::Array(guids));
-                        let mut entry = BTreeMap::new();
-                        entry.insert("guidPath".to_owned(), KiwiValue::Object(gp));
-                        match &ov.value {
-                            OverrideValue::Text(s) => {
-                                let mut td = BTreeMap::new();
-                                td.insert("characters".to_owned(), KiwiValue::String(s.clone()));
-                                entry.insert("textData".to_owned(), KiwiValue::Object(td));
-                            }
-                            OverrideValue::Visible(v) => {
-                                entry.insert("visible".to_owned(), KiwiValue::Bool(*v));
-                            }
-                            OverrideValue::Fills(paints) => {
-                                let kp: Vec<KiwiValue> = paints
-                                    .iter()
-                                    .map(|p| paint_to_kiwi(p, schema, &resolve_var_guid))
-                                    .collect();
-                                entry.insert("fillPaints".to_owned(), KiwiValue::Array(kp));
-                            }
-                            OverrideValue::Icon(_)
-                            | OverrideValue::ImageAsset(_)
-                            | OverrideValue::Property(_) => {}
-                        }
-                        ov_list.push(KiwiValue::Object(entry));
-                    }
-                    if !ov_list.is_empty() {
-                        sd.insert("symbolOverrides".to_owned(), KiwiValue::Array(ov_list));
-                    }
-                }
-                nc.insert("symbolData".to_owned(), KiwiValue::Object(sd));
-            }
-
-            // Variable bindings
-            if !node.variable_bindings.fields.is_empty() {
-                let mut entries = Vec::new();
-                for (field, tok) in &node.variable_bindings.fields {
-                    let Some(vf) = ir_field_to_variable_field(field) else {
-                        continue;
-                    };
-                    let Some((vg, vtype)) = resolve_var_guid(tok) else {
-                        continue;
-                    };
-                    let mut em = BTreeMap::new();
-                    em.insert("variableField".to_owned(), KiwiValue::enum_named(vf));
-                    em.insert(
-                        "variableData".to_owned(),
-                        make_variable_alias_data(vg, variable_type_to_wire(vtype)),
-                    );
-                    entries.push(KiwiValue::Object(em));
-                }
-                if !entries.is_empty() {
-                    let mut vcm = BTreeMap::new();
-                    vcm.insert("entries".to_owned(), KiwiValue::Array(entries.clone()));
-                    nc.insert("variableConsumptionMap".to_owned(), KiwiValue::Object(vcm));
-                    let mut pcm = BTreeMap::new();
-                    pcm.insert("entries".to_owned(), KiwiValue::Array(entries));
-                    nc.insert("parameterConsumptionMap".to_owned(), KiwiValue::Object(pcm));
-                }
-            }
-
-            // Pinned modes
-            if !node.pinned_modes.is_empty() {
-                let mut entries = Vec::new();
-                for (col_name, mode_id) in &node.pinned_modes {
-                    let Some(&cg) = col_name_to_guid.get(col_name) else {
-                        continue;
-                    };
-                    let Some(&mg) = mode_key_to_guid.get(&(col_name.clone(), mode_id.clone()))
-                    else {
-                        continue;
-                    };
-                    let mut vsid = BTreeMap::new();
-                    vsid.insert("guid".to_owned(), guid_to_kiwi(cg));
-                    let mut em = BTreeMap::new();
-                    em.insert("variableSetID".to_owned(), KiwiValue::Object(vsid));
-                    em.insert("variableModeID".to_owned(), guid_to_kiwi(mg));
-                    entries.push(KiwiValue::Object(em));
-                }
-                if !entries.is_empty() {
-                    let mut mm = BTreeMap::new();
-                    mm.insert("entries".to_owned(), KiwiValue::Array(entries));
-                    nc.insert("variableModeBySetMap".to_owned(), KiwiValue::Object(mm));
-                }
-            }
-
-            // Style references
-            let style_ref_slots = [
-                ("fill", "styleIdForFill"),
-                ("stroke", "styleIdForStrokeFill"),
-                ("text", "styleIdForText"),
-                ("effect", "styleIdForEffect"),
-                ("grid", "styleIdForGrid"),
-            ];
-            for (slot, wire_field) in style_ref_slots {
-                if let Some(sname) = node.style_refs.get(slot)
-                    && let Some(&sg) = style_name_to_guid.get(sname)
-                {
-                    let mut sr = BTreeMap::new();
-                    sr.insert("guid".to_owned(), guid_to_kiwi(sg));
-                    nc.insert(wire_field.to_owned(), KiwiValue::Object(sr));
-                }
-            }
-
-            // PluginData: preserve all foreign entries verbatim, upsert akort.design semantic_id & hints.
-            let mut plugins = preserved
-                .and_then(|p| p.plugin_data.get(&guid))
+            nc.insert("type".to_owned(), KiwiValue::enum_named("DOCUMENT"));
+            nc.insert(
+                "name".to_owned(),
+                KiwiValue::String(if doc.name.is_empty() {
+                    "Document".to_owned()
+                } else {
+                    doc.name.clone()
+                }),
+            );
+            nc.insert("visible".to_owned(), KiwiValue::Bool(true));
+            nc.insert("opacity".to_owned(), KiwiValue::Float(1.0));
+            nc.insert(
+                "transform".to_owned(),
+                matrix_to_kiwi(Transform2D::identity()),
+            );
+            nc.insert("strokeWeight".to_owned(), KiwiValue::Float(1.0));
+            nc.insert("strokeAlign".to_owned(), KiwiValue::enum_named("CENTER"));
+            nc.insert("strokeJoin".to_owned(), KiwiValue::enum_named("MITER"));
+            nc.insert(
+                "documentColorProfile".to_owned(),
+                KiwiValue::enum_named(match doc.color_profile {
+                    DocumentColorProfile::DisplayP3 => "DISPLAY_P3",
+                    DocumentColorProfile::Srgb => "SRGB",
+                }),
+            );
+            let doc_plugins = preserved
+                .and_then(|p| p.plugin_data.get(&doc_guid))
                 .cloned()
                 .unwrap_or_default();
-            if let Some(sid) = &node.source_id {
-                upsert_akort_plugin(&mut plugins, AKORT_SEMANTIC_ID_KEY, sid.as_str().to_owned());
-            }
-            if node.kind == NodeKind::Icon {
-                upsert_akort_plugin(&mut plugins, AKORT_NODE_KIND_KEY, "icon".to_owned());
-            } else if node.kind == NodeKind::Image {
-                upsert_akort_plugin(&mut plugins, AKORT_NODE_KIND_KEY, "image".to_owned());
-            }
-            if let Some(icon) = &node.icon_name {
-                upsert_akort_plugin(&mut plugins, AKORT_ICON_NAME_KEY, icon.clone());
-            }
-            if let Some(img) = &node.image_asset {
-                upsert_akort_plugin(&mut plugins, AKORT_IMAGE_ASSET_KEY, img.clone());
-            }
-            if let Some(slot) = &node.slot_name {
-                upsert_akort_plugin(&mut plugins, AKORT_SLOT_NAME_KEY, slot.clone());
-            }
-            if !node.instance_overrides.is_empty()
-                && let Ok(ov_json) = serde_json::to_string(&node.instance_overrides)
+            emit_plugin_and_shared_data(
+                &mut nc,
+                doc_plugins,
+                preserved.and_then(|p| p.shared_plugin_data.get(&doc_guid)),
+                schema,
+            );
+            apply_preserved_unmodeled(&mut nc, preserved, doc_guid, false, schema);
+            emit_raw_records_for_guid(
+                schema,
+                preserved,
+                doc_guid,
+                KiwiValue::Object(nc),
+                &mut node_changes,
+            );
+            emitted_guids.insert(doc_guid);
+        }
+
+        // 2. Pages (CANVAS) and their scene subtrees.
+        let keep_raw_page_positions =
+            pages_raw_positions_valid(&effective_pages, doc_guid, &page_id_to_guid, preserved);
+        let mut emitted_nodes: BTreeSet<NodeId> = BTreeSet::new();
+        let mut grid_col_track_guids: BTreeMap<NodeId, Vec<WireGuid>> = BTreeMap::new();
+        let mut grid_row_track_guids: BTreeMap<NodeId, Vec<WireGuid>> = BTreeMap::new();
+        for (page_idx, page) in effective_pages.iter().enumerate() {
+            let page_guid = page_id_to_guid[&page.id];
+            if let Some(p) = preserved
+                && let Some(raw_json) = p.raw_node_changes.get(&page_guid).and_then(primary_raw_nc)
+                && page_matches_raw_nc(page, raw_json)
+                && let Some(mut raw_nc) = raw_node_change_for(schema, preserved, page_guid)
             {
-                upsert_akort_plugin(&mut plugins, AKORT_OVERRIDES_KEY, ov_json);
-            }
-            if !plugins.is_empty() {
-                nc.insert("pluginData".to_owned(), plugin_data_to_kiwi(&plugins));
-            }
-
-            apply_preserved_unmodeled(&mut nc, preserved, guid, is_invalidated, schema);
-            node_changes.push(KiwiValue::Object(nc));
-
-            for (cidx, child_id) in node.children.iter().enumerate().rev() {
-                stack.push((child_id.clone(), guid, Some(nid.clone()), cidx));
-            }
-        }
-    }
-
-    // 3. Internal canvas for VariableCollections, Variables, and SharedStyles.
-    if needs_internal_canvas {
-        let mut ic = BTreeMap::new();
-        ic.insert("guid".to_owned(), guid_to_kiwi(internal_canvas_guid));
-        ic.insert("phase".to_owned(), KiwiValue::enum_named("CREATED"));
-        let mut pi = BTreeMap::new();
-        pi.insert("guid".to_owned(), guid_to_kiwi(doc_guid));
-        pi.insert(
-            "position".to_owned(),
-            KiwiValue::String(fractional_position(effective_pages.len())),
-        );
-        ic.insert("parentIndex".to_owned(), KiwiValue::Object(pi));
-        ic.insert("type".to_owned(), KiwiValue::enum_named("CANVAS"));
-        ic.insert(
-            "name".to_owned(),
-            KiwiValue::String("Internal Only Canvas".to_owned()),
-        );
-        ic.insert("visible".to_owned(), KiwiValue::Bool(true));
-        ic.insert("opacity".to_owned(), KiwiValue::Float(1.0));
-        ic.insert("internalOnly".to_owned(), KiwiValue::Bool(true));
-        ic.insert(
-            "transform".to_owned(),
-            matrix_to_kiwi(Transform2D::identity()),
-        );
-        apply_preserved_unmodeled(&mut ic, preserved, internal_canvas_guid, false, schema);
-        node_changes.push(KiwiValue::Object(ic));
-
-        let mut internal_idx = 0_usize;
-
-        // Emit VARIABLE_SET and VARIABLE records
-        for (col_name, col) in &doc.collections {
-            let cg = col_name_to_guid[col_name];
-            let mut c_nc = BTreeMap::new();
-            c_nc.insert("guid".to_owned(), guid_to_kiwi(cg));
-            c_nc.insert("phase".to_owned(), KiwiValue::enum_named("CREATED"));
-            let mut cpi = BTreeMap::new();
-            cpi.insert("guid".to_owned(), guid_to_kiwi(internal_canvas_guid));
-            cpi.insert(
-                "position".to_owned(),
-                KiwiValue::String(fractional_position(internal_idx)),
-            );
-            internal_idx += 1;
-            c_nc.insert("parentIndex".to_owned(), KiwiValue::Object(cpi));
-            c_nc.insert("type".to_owned(), KiwiValue::enum_named("VARIABLE_SET"));
-            c_nc.insert("name".to_owned(), KiwiValue::String(col.name.clone()));
-
-            // Order modes by preserved.mode_order when present, else default_mode first then remaining modes.
-            let ordered_modes: Vec<&VariableMode> =
-                if let Some(order) = preserved.and_then(|p| p.mode_order.get(col_name)) {
-                    let mut list = Vec::new();
-                    let mut seen = BTreeSet::new();
-                    for mid in order {
-                        if let Some(m) = col.modes.iter().find(|m| &m.id == mid) {
-                            seen.insert(m.id.as_str());
-                            list.push(m);
-                        }
-                    }
-                    for m in &col.modes {
-                        if !seen.contains(m.id.as_str()) {
-                            list.push(m);
-                        }
-                    }
-                    list
+                if !keep_raw_page_positions {
+                    set_parent_index_on_nc(&mut raw_nc, doc_guid, fractional_position(page_idx));
+                }
+                emit_raw_records_for_guid(schema, preserved, page_guid, raw_nc, &mut node_changes);
+                emitted_guids.insert(page_guid);
+            } else {
+                let mut nc = BTreeMap::new();
+                nc.insert("guid".to_owned(), guid_to_kiwi(page_guid));
+                nc.insert("phase".to_owned(), KiwiValue::enum_named("CREATED"));
+                let page_pos = if keep_raw_page_positions
+                    && let Some(raw_pos) = preserved
+                        .and_then(|p| p.raw_node_changes.get(&page_guid))
+                        .and_then(primary_raw_nc)
+                        .and_then(raw_parent_pos_from_json)
+                {
+                    raw_pos.to_owned()
                 } else {
-                    let mut list = Vec::with_capacity(col.modes.len());
-                    if let Some(def) = col.modes.iter().find(|m| m.id == col.default_mode) {
-                        list.push(def);
+                    fractional_position(page_idx)
+                };
+                let mut pi = BTreeMap::new();
+                pi.insert("guid".to_owned(), guid_to_kiwi(doc_guid));
+                pi.insert("position".to_owned(), KiwiValue::String(page_pos));
+                nc.insert("parentIndex".to_owned(), KiwiValue::Object(pi));
+                nc.insert("type".to_owned(), KiwiValue::enum_named("CANVAS"));
+                nc.insert("name".to_owned(), KiwiValue::String(page.name.clone()));
+                nc.insert("visible".to_owned(), KiwiValue::Bool(true));
+                nc.insert("opacity".to_owned(), KiwiValue::Float(1.0));
+                nc.insert(
+                    "transform".to_owned(),
+                    matrix_to_kiwi(Transform2D::identity()),
+                );
+                nc.insert("strokeWeight".to_owned(), KiwiValue::Float(1.0));
+                nc.insert("strokeAlign".to_owned(), KiwiValue::enum_named("CENTER"));
+                nc.insert("strokeJoin".to_owned(), KiwiValue::enum_named("MITER"));
+                if let Some(bg) = page.background {
+                    nc.insert("backgroundColor".to_owned(), color_to_kiwi(bg));
+                    nc.insert("backgroundOpacity".to_owned(), KiwiValue::Float(bg.a));
+                    nc.insert("backgroundEnabled".to_owned(), KiwiValue::Bool(true));
+                }
+                let page_plugins = preserved
+                    .and_then(|p| p.plugin_data.get(&page_guid))
+                    .cloned()
+                    .unwrap_or_default();
+                emit_plugin_and_shared_data(
+                    &mut nc,
+                    page_plugins,
+                    preserved.and_then(|p| p.shared_plugin_data.get(&page_guid)),
+                    schema,
+                );
+                apply_preserved_unmodeled(&mut nc, preserved, page_guid, false, schema);
+                if !nc.contains_key("pageType") {
+                    nc.insert("pageType".to_owned(), KiwiValue::enum_named("DESIGN"));
+                }
+                emit_raw_records_for_guid(
+                    schema,
+                    preserved,
+                    page_guid,
+                    KiwiValue::Object(nc),
+                    &mut node_changes,
+                );
+                emitted_guids.insert(page_guid);
+            }
+
+            let roots: Vec<NodeId> = if !page.root_children.is_empty() {
+                page.root_children.clone()
+            } else if let Some(page_rec) = doc.nodes.get(&page.id) {
+                page_rec.children.clone()
+            } else {
+                Vec::new()
+            };
+            let keep_root_positions =
+                children_raw_positions_valid(&roots, page_guid, &node_id_to_guid, preserved);
+
+            let mut stack: Vec<ExportStackItem> = Vec::new();
+            for (idx, child_id) in roots.iter().enumerate().rev() {
+                stack.push(ExportStackItem {
+                    nid: child_id.clone(),
+                    parent_guid: page_guid,
+                    parent_node_id: None,
+                    parent_occ: None,
+                    parent_world_origin: (0.0, 0.0),
+                    sibling_idx: idx,
+                    keep_raw_positions: keep_root_positions,
+                });
+            }
+
+            while let Some(item) = stack.pop() {
+                let nid = item.nid;
+                let parent_guid = item.parent_guid;
+                let parent_node_id = item.parent_node_id;
+                let sibling_idx = item.sibling_idx;
+                if !emitted_nodes.insert(nid.clone()) {
+                    continue;
+                }
+                let Some(node) = doc.nodes.get(&nid) else {
+                    continue;
+                };
+                if matches!(node.kind, NodeKind::Document | NodeKind::Canvas) {
+                    continue;
+                }
+                let guid = node_id_to_guid[&nid];
+                let occ_id = match &item.parent_occ {
+                    Some(parent_occ) => parent_occ.child(nid.as_str()),
+                    None => OccurrenceId::new(nid.as_str()),
+                };
+                let compiled_geom = find_compiled_geometry(&occ_id, node, prepared);
+                let is_invalidated = invalidated_set.is_some_and(|set| set.contains(&nid));
+                let parent_node = parent_node_id.as_ref().and_then(|pid| doc.nodes.get(pid));
+                let parent_stack_mode =
+                    parent_node
+                        .and_then(|p| p.auto_layout.as_ref())
+                        .and_then(|al| match al.mode {
+                            LayoutMode::Horizontal => Some("HORIZONTAL"),
+                            LayoutMode::Vertical => Some("VERTICAL"),
+                            LayoutMode::Grid => Some("GRID"),
+                            LayoutMode::None => None,
+                        });
+
+                let raw_nc_opt = raw_node_change_for(schema, preserved, guid);
+                let matches_raw = if !is_invalidated && let Some(raw_nc) = raw_nc_opt.as_ref() {
+                    let raw_parent_guid = raw_nc
+                        .field("parentIndex")
+                        .and_then(|pi| pi.field("guid"))
+                        .and_then(guid_from_kiwi)
+                        .or(Some(parent_guid));
+                    let mut projected = project_node_record_from_nc(
+                        raw_nc,
+                        guid,
+                        nid.clone(),
+                        parent_node_id.clone(),
+                        raw_parent_guid,
+                        parent_stack_mode,
+                        false,
+                        String::new(),
+                        Vec::new(),
+                        &proj_ctx,
+                        BlobBytesLookup::Owned(&blobs.blobs),
+                    );
+                    canonicalize_node_for_raw_match(
+                        &mut projected,
+                        &resolve_var_guid,
+                        &var_guid_to_token,
+                        wire_to_sha256,
+                    );
+                    let mut current = node.clone();
+                    canonicalize_node_for_raw_match(
+                        &mut current,
+                        &resolve_var_guid,
+                        &var_guid_to_token,
+                        wire_to_sha256,
+                    );
+                    projected == current
+                } else {
+                    false
+                };
+                let is_modified = is_invalidated || (raw_nc_opt.is_some() && !matches_raw);
+
+                if matches_raw && let Some(mut raw_nc) = raw_nc_opt {
+                    let raw_parent_guid = raw_nc
+                        .field("parentIndex")
+                        .and_then(|pi| pi.field("guid"))
+                        .and_then(guid_from_kiwi);
+                    if !item.keep_raw_positions || raw_parent_guid != Some(parent_guid) {
+                        set_parent_index_on_nc(
+                            &mut raw_nc,
+                            parent_guid,
+                            fractional_position(sibling_idx),
+                        );
                     }
-                    for m in &col.modes {
-                        if m.id != col.default_mode {
-                            list.push(m);
+                    let old_parent_cols = raw_parent_guid
+                        .and_then(|pg| raw_grid_parent_col_guids.get(&pg))
+                        .map_or(&[][..], Vec::as_slice);
+                    let old_parent_rows = raw_parent_guid
+                        .and_then(|pg| raw_grid_parent_row_guids.get(&pg))
+                        .map_or(&[][..], Vec::as_slice);
+                    reconcile_grid_anchors_on_nc(
+                        &mut raw_nc,
+                        node,
+                        parent_node_id.as_ref(),
+                        &grid_col_track_guids,
+                        &grid_row_track_guids,
+                        old_parent_cols,
+                        old_parent_rows,
+                    );
+                    if node
+                        .auto_layout
+                        .as_ref()
+                        .is_some_and(|al| al.mode == LayoutMode::Grid)
+                    {
+                        let col_guids = extract_grid_track_guids(&raw_nc, "gridColumns");
+                        if !col_guids.is_empty() {
+                            grid_col_track_guids.insert(nid.clone(), col_guids);
+                        }
+                        let row_guids = extract_grid_track_guids(&raw_nc, "gridRows");
+                        if !row_guids.is_empty() {
+                            grid_row_track_guids.insert(nid.clone(), row_guids);
                         }
                     }
-                    list
-                };
-
-            let mode_vals: Vec<KiwiValue> = ordered_modes
-                .iter()
-                .enumerate()
-                .map(|(midx, m)| {
-                    let mg = mode_key_to_guid[&(col_name.clone(), m.id.clone())];
-                    let mut mm = BTreeMap::new();
-                    mm.insert("id".to_owned(), guid_to_kiwi(mg));
-                    mm.insert("name".to_owned(), KiwiValue::String(m.name.clone()));
-                    mm.insert(
-                        "sortPosition".to_owned(),
-                        KiwiValue::String(fractional_position(midx)),
-                    );
-                    KiwiValue::Object(mm)
-                })
-                .collect();
-            c_nc.insert("variableSetModes".to_owned(), KiwiValue::Array(mode_vals));
-            apply_preserved_unmodeled(&mut c_nc, preserved, cg, false, schema);
-            node_changes.push(KiwiValue::Object(c_nc));
-
-            for (vidx, (var_name, var_def)) in col.variables.iter().enumerate() {
-                let vg = var_pair_to_guid[&(col_name.clone(), var_name.clone())];
-                let mut v_nc = BTreeMap::new();
-                v_nc.insert("guid".to_owned(), guid_to_kiwi(vg));
-                v_nc.insert("phase".to_owned(), KiwiValue::enum_named("CREATED"));
-                let mut vpi = BTreeMap::new();
-                vpi.insert("guid".to_owned(), guid_to_kiwi(cg));
-                vpi.insert(
-                    "position".to_owned(),
-                    KiwiValue::String(fractional_position(vidx)),
-                );
-                v_nc.insert("parentIndex".to_owned(), KiwiValue::Object(vpi));
-                v_nc.insert("type".to_owned(), KiwiValue::enum_named("VARIABLE"));
-                v_nc.insert("name".to_owned(), KiwiValue::String(var_def.name.clone()));
-                if let Some(desc) = &var_def.description {
-                    v_nc.insert("description".to_owned(), KiwiValue::String(desc.clone()));
-                }
-                let mut vsid = BTreeMap::new();
-                vsid.insert("guid".to_owned(), guid_to_kiwi(cg));
-                v_nc.insert("variableSetID".to_owned(), KiwiValue::Object(vsid));
-                v_nc.insert(
-                    "variableResolvedType".to_owned(),
-                    KiwiValue::enum_named(variable_type_to_wire(var_def.var_type)),
-                );
-
-                let mut entries = Vec::new();
-                for (mode_id, val) in &var_def.values_by_mode {
-                    let Some(&mg) = mode_key_to_guid.get(&(col_name.clone(), mode_id.clone()))
-                    else {
-                        continue;
+                    emit_raw_records_for_guid(schema, preserved, guid, raw_nc, &mut node_changes);
+                    emitted_guids.insert(guid);
+                    let next_parent_world_origin = match compiled_geom {
+                        Some(cg) => (cg.layout.x, cg.layout.y),
+                        None => (
+                            item.parent_world_origin.0 + node.transform.m02,
+                            item.parent_world_origin.1 + node.transform.m12,
+                        ),
                     };
-                    let mut em = BTreeMap::new();
-                    em.insert("modeID".to_owned(), guid_to_kiwi(mg));
-                    em.insert(
-                        "variableData".to_owned(),
-                        variable_value_to_kiwi(val, var_def.var_type, &var_pair_to_guid),
+                    let keep_child_positions = children_raw_positions_valid(
+                        &node.children,
+                        guid,
+                        &node_id_to_guid,
+                        preserved,
                     );
-                    entries.push(KiwiValue::Object(em));
+                    for (cidx, child_id) in node.children.iter().enumerate().rev() {
+                        stack.push(ExportStackItem {
+                            nid: child_id.clone(),
+                            parent_guid: guid,
+                            parent_node_id: Some(nid.clone()),
+                            parent_occ: Some(occ_id.clone()),
+                            parent_world_origin: next_parent_world_origin,
+                            sibling_idx: cidx,
+                            keep_raw_positions: keep_child_positions,
+                        });
+                    }
+                    continue;
                 }
-                let mut vdv = BTreeMap::new();
-                vdv.insert("entries".to_owned(), KiwiValue::Array(entries));
-                v_nc.insert("variableDataValues".to_owned(), KiwiValue::Object(vdv));
-                apply_preserved_unmodeled(&mut v_nc, preserved, vg, false, schema);
-                node_changes.push(KiwiValue::Object(v_nc));
-            }
-        }
 
-        // Emit SharedStyle records
-        for (style_name, style) in &doc.styles {
-            let sg = style_name_to_guid[style_name];
-            let mut s_nc = BTreeMap::new();
-            s_nc.insert("guid".to_owned(), guid_to_kiwi(sg));
-            s_nc.insert("phase".to_owned(), KiwiValue::enum_named("CREATED"));
-            let mut spi = BTreeMap::new();
-            spi.insert("guid".to_owned(), guid_to_kiwi(internal_canvas_guid));
-            spi.insert(
-                "position".to_owned(),
-                KiwiValue::String(fractional_position(internal_idx)),
-            );
-            internal_idx += 1;
-            s_nc.insert("parentIndex".to_owned(), KiwiValue::Object(spi));
-            let (node_type, style_type) = match style.kind {
-                SharedStyleKind::Paint => ("RECTANGLE", "FILL"),
-                SharedStyleKind::Text => ("TEXT", "TEXT"),
-                SharedStyleKind::Effect => ("RECTANGLE", "EFFECT"),
-                SharedStyleKind::Grid => ("FRAME", "GRID"),
-            };
-            s_nc.insert("type".to_owned(), KiwiValue::enum_named(node_type));
-            s_nc.insert("styleType".to_owned(), KiwiValue::enum_named(style_type));
-            s_nc.insert("name".to_owned(), KiwiValue::String(style.name.clone()));
-            s_nc.insert("internalOnly".to_owned(), KiwiValue::Bool(true));
-            if !style.paints.is_empty() {
-                let kp: Vec<KiwiValue> = style
-                    .paints
-                    .iter()
-                    .map(|p| paint_to_kiwi(p, schema, &resolve_var_guid))
-                    .collect();
-                s_nc.insert("fillPaints".to_owned(), KiwiValue::Array(kp));
-            }
-            if let Some(ts) = &style.text_style {
-                s_nc.insert("fontName".to_owned(), font_name_to_kiwi(&ts.font));
-                s_nc.insert("fontSize".to_owned(), KiwiValue::Float(ts.font_size));
-                s_nc.insert("lineHeight".to_owned(), line_height_to_kiwi(ts.line_height));
-                s_nc.insert(
-                    "letterSpacing".to_owned(),
-                    letter_spacing_to_kiwi(ts.letter_spacing),
+                let mut nc = BTreeMap::new();
+                nc.insert("guid".to_owned(), guid_to_kiwi(guid));
+                nc.insert("phase".to_owned(), KiwiValue::enum_named("CREATED"));
+
+                let pos_key = if item.keep_raw_positions
+                    && let Some(raw_pos) = preserved
+                        .and_then(|p| p.raw_node_changes.get(&guid))
+                        .and_then(primary_raw_nc)
+                        .and_then(raw_parent_pos_from_json)
+                {
+                    raw_pos.to_owned()
+                } else if item.keep_raw_positions && !node.order_key.is_empty() {
+                    node.order_key.clone()
+                } else {
+                    fractional_position(sibling_idx)
+                };
+                let mut pi = BTreeMap::new();
+                pi.insert("guid".to_owned(), guid_to_kiwi(parent_guid));
+                pi.insert("position".to_owned(), KiwiValue::String(pos_key));
+                nc.insert("parentIndex".to_owned(), KiwiValue::Object(pi));
+
+                let wire_type = match node.kind {
+                    NodeKind::Document => "DOCUMENT",
+                    NodeKind::Canvas => "CANVAS",
+                    NodeKind::Section => "SECTION",
+                    NodeKind::Frame | NodeKind::Group | NodeKind::ComponentSet => "FRAME",
+                    NodeKind::Rectangle | NodeKind::Image => "RECTANGLE",
+                    NodeKind::RoundedRectangle => "ROUNDED_RECTANGLE",
+                    NodeKind::Ellipse => "ELLIPSE",
+                    NodeKind::Line => "LINE",
+                    NodeKind::Polygon => "REGULAR_POLYGON",
+                    NodeKind::Star => "STAR",
+                    NodeKind::Vector | NodeKind::Icon => "VECTOR",
+                    NodeKind::BooleanOperation => "BOOLEAN_OPERATION",
+                    NodeKind::Text => "TEXT",
+                    NodeKind::TextPath => "TEXT_PATH",
+                    NodeKind::Component => "SYMBOL",
+                    NodeKind::Instance => "INSTANCE",
+                };
+                nc.insert("type".to_owned(), KiwiValue::enum_named(wire_type));
+                if node.kind == NodeKind::Group {
+                    nc.insert("resizeToFit".to_owned(), KiwiValue::Bool(true));
+                }
+                if node.kind == NodeKind::ComponentSet {
+                    nc.insert("isStateGroup".to_owned(), KiwiValue::Bool(true));
+                }
+
+                nc.insert("name".to_owned(), KiwiValue::String(node.name.clone()));
+                if !node.visible || !should_omit_default(preserved, guid, is_invalidated, "visible")
+                {
+                    nc.insert("visible".to_owned(), KiwiValue::Bool(node.visible));
+                }
+                if node.locked
+                    || (!is_invalidated
+                        && preserved
+                            .and_then(|p| p.node_field_presence.get(&guid))
+                            .is_some_and(|m| m.present_fields.contains("locked")))
+                {
+                    nc.insert("locked".to_owned(), KiwiValue::Bool(node.locked));
+                }
+                if (node.opacity - 1.0).abs() > 1e-6
+                    || !should_omit_default(preserved, guid, is_invalidated, "opacity")
+                {
+                    nc.insert("opacity".to_owned(), KiwiValue::Float(node.opacity));
+                }
+                if node.blend_mode != BlendMode::PassThrough
+                    || (!is_invalidated
+                        && preserved
+                            .and_then(|p| p.node_field_presence.get(&guid))
+                            .is_some_and(|m| m.present_fields.contains("blendMode")))
+                {
+                    nc.insert(
+                        "blendMode".to_owned(),
+                        KiwiValue::enum_named(blend_mode_to_wire(node.blend_mode)),
+                    );
+                }
+
+                // Geometry: prefer PreparedRenderData when modified or newly authored without saved geometry.
+                let (parent_x, parent_y) = item.parent_world_origin;
+                let expected_transform = compose_export_transform(
+                    node,
+                    node.transform.m02,
+                    node.transform.m12,
+                    node.width,
+                    node.height,
                 );
-                if ts.text_case != TextCase::Original {
-                    s_nc.insert(
-                        "textCase".to_owned(),
-                        KiwiValue::enum_named(text_case_to_wire(ts.text_case)),
+                let (out_w, out_h, out_transform) = if let Some(cg) = compiled_geom
+                    && (is_modified
+                        || preserved
+                            .and_then(|p| p.saved_geometry.get(&guid))
+                            .is_none())
+                {
+                    let rel_x = cg.layout.x - parent_x;
+                    let rel_y = cg.layout.y - parent_y;
+                    (
+                        cg.layout.width,
+                        cg.layout.height,
+                        compose_export_transform(
+                            node,
+                            rel_x,
+                            rel_y,
+                            cg.layout.width,
+                            cg.layout.height,
+                        ),
+                    )
+                } else if !is_modified
+                    && let Some(saved) = preserved.and_then(|p| p.saved_geometry.get(&guid))
+                    && (saved.size_x - node.width).abs() < 1e-4
+                    && (saved.size_y - node.height).abs() < 1e-4
+                    && transforms_approx_eq(saved.transform, expected_transform)
+                {
+                    (saved.size_x, saved.size_y, saved.transform)
+                } else {
+                    (node.width, node.height, expected_transform)
+                };
+                nc.insert("size".to_owned(), vector_to_kiwi(out_w, out_h));
+                nc.insert("transform".to_owned(), matrix_to_kiwi(out_transform));
+
+                if node.kind != NodeKind::Vector {
+                    let disabled = !node.clips_content;
+                    if !disabled
+                        || !should_omit_default(
+                            preserved,
+                            guid,
+                            is_invalidated,
+                            "frameMaskDisabled",
+                        )
+                    {
+                        nc.insert("frameMaskDisabled".to_owned(), KiwiValue::Bool(disabled));
+                    }
+                }
+
+                if node.is_mask {
+                    nc.insert("mask".to_owned(), KiwiValue::Bool(true));
+                    let mtype = match node.mask_kind.unwrap_or(MaskKind::Alpha) {
+                        MaskKind::Alpha => "ALPHA",
+                        MaskKind::Vector => "OUTLINE",
+                        MaskKind::Luminance => "LUMINANCE",
+                    };
+                    nc.insert("maskType".to_owned(), KiwiValue::enum_named(mtype));
+                }
+
+                if node.constraints.horizontal != ConstraintAxis::Min {
+                    nc.insert(
+                        "horizontalConstraint".to_owned(),
+                        KiwiValue::enum_named(constraint_to_wire(node.constraints.horizontal)),
                     );
                 }
-                if ts.decoration != TextDecoration::None {
-                    s_nc.insert(
-                        "textDecoration".to_owned(),
-                        KiwiValue::enum_named(text_decoration_to_wire(ts.decoration)),
+                if node.constraints.vertical != ConstraintAxis::Min {
+                    nc.insert(
+                        "verticalConstraint".to_owned(),
+                        KiwiValue::enum_named(constraint_to_wire(node.constraints.vertical)),
                     );
                 }
-                emit_ot_features(&mut s_nc, &ts.opentype_features, schema);
+
+                // Corner radii
+                let r = node.corner_radii;
+                let any_r = r.top_left > 0.0
+                    || r.top_right > 0.0
+                    || r.bottom_right > 0.0
+                    || r.bottom_left > 0.0;
+                if any_r {
+                    let uniform = (r.top_left - r.top_right).abs() < 1e-5
+                        && (r.top_left - r.bottom_right).abs() < 1e-5
+                        && (r.top_left - r.bottom_left).abs() < 1e-5;
+                    nc.insert("cornerRadius".to_owned(), KiwiValue::Float(r.top_left));
+                    if !uniform {
+                        nc.insert(
+                            "rectangleCornerRadiiIndependent".to_owned(),
+                            KiwiValue::Bool(true),
+                        );
+                        nc.insert(
+                            "rectangleTopLeftCornerRadius".to_owned(),
+                            KiwiValue::Float(r.top_left),
+                        );
+                        nc.insert(
+                            "rectangleTopRightCornerRadius".to_owned(),
+                            KiwiValue::Float(r.top_right),
+                        );
+                        nc.insert(
+                            "rectangleBottomRightCornerRadius".to_owned(),
+                            KiwiValue::Float(r.bottom_right),
+                        );
+                        nc.insert(
+                            "rectangleBottomLeftCornerRadius".to_owned(),
+                            KiwiValue::Float(r.bottom_left),
+                        );
+                    }
+                }
+                if node.corner_smoothing > 0.0 {
+                    nc.insert(
+                        "cornerSmoothing".to_owned(),
+                        KiwiValue::Float(node.corner_smoothing),
+                    );
+                }
+
+                // Fills (synthesize solid paint for text default_style.color or image_asset when fills is empty)
+                let mut effective_fills = node.fills.clone();
+                if effective_fills.is_empty()
+                    && let Some(t) = &node.text
+                    && let Some(color) = t.default_style.color
+                {
+                    effective_fills.push(Paint {
+                        visible: true,
+                        opacity: 1.0,
+                        blend_mode: BlendMode::Normal,
+                        kind: PaintKind::Solid {
+                            color,
+                            token_ref: t.default_style.color_token.clone(),
+                        },
+                    });
+                }
+                if effective_fills.is_empty()
+                    && node.kind == NodeKind::Image
+                    && let Some(asset_hash) = &node.image_asset
+                {
+                    effective_fills.push(Paint {
+                        visible: true,
+                        opacity: 1.0,
+                        blend_mode: BlendMode::Normal,
+                        kind: PaintKind::Image {
+                            asset_hash: asset_hash.clone(),
+                            scale_mode: ImageScaleMode::Fill,
+                            image_transform: None,
+                            scaling_factor: 1.0,
+                            filters: None,
+                        },
+                    });
+                }
+                if !effective_fills.is_empty() {
+                    let paints: Vec<KiwiValue> = effective_fills
+                        .iter()
+                        .map(|p| paint_to_kiwi(p, schema, &resolve_var_guid, &sha256_to_wire))
+                        .collect();
+                    nc.insert("fillPaints".to_owned(), KiwiValue::Array(paints));
+                }
+
+                // Strokes
+                if !node.strokes.is_empty() {
+                    let first = &node.strokes[0];
+                    let spaints: Vec<KiwiValue> = node
+                        .strokes
+                        .iter()
+                        .map(|s| {
+                            paint_to_kiwi(&s.paint, schema, &resolve_var_guid, &sha256_to_wire)
+                        })
+                        .collect();
+                    nc.insert("strokePaints".to_owned(), KiwiValue::Array(spaints));
+                    nc.insert("strokeWeight".to_owned(), KiwiValue::Float(first.weight));
+                    nc.insert(
+                        "strokeAlign".to_owned(),
+                        KiwiValue::enum_named(stroke_align_to_wire(first.align)),
+                    );
+                    if first.cap != StrokeCap::None {
+                        nc.insert(
+                            "strokeCap".to_owned(),
+                            KiwiValue::enum_named(stroke_cap_to_wire(first.cap)),
+                        );
+                    }
+                    nc.insert(
+                        "strokeJoin".to_owned(),
+                        KiwiValue::enum_named(stroke_join_to_wire(first.join)),
+                    );
+                    if (first.miter_limit - 4.0).abs() > 1e-5 {
+                        nc.insert("miterLimit".to_owned(), KiwiValue::Float(first.miter_limit));
+                    }
+                    if !first.dash_pattern.is_empty() {
+                        nc.insert(
+                            "dashPattern".to_owned(),
+                            KiwiValue::Array(
+                                first
+                                    .dash_pattern
+                                    .iter()
+                                    .copied()
+                                    .map(KiwiValue::Float)
+                                    .collect(),
+                            ),
+                        );
+                    }
+                } else {
+                    if !should_omit_default(preserved, guid, is_invalidated, "strokeAlign") {
+                        nc.insert("strokeAlign".to_owned(), KiwiValue::enum_named("INSIDE"));
+                    }
+                    if !should_omit_default(preserved, guid, is_invalidated, "strokeJoin") {
+                        nc.insert("strokeJoin".to_owned(), KiwiValue::enum_named("MITER"));
+                    }
+                }
+                if let Some(sw) = node.stroke_weights {
+                    nc.insert(
+                        "borderStrokeWeightsIndependent".to_owned(),
+                        KiwiValue::Bool(true),
+                    );
+                    nc.insert("borderTopWeight".to_owned(), KiwiValue::Float(sw.top));
+                    nc.insert("borderRightWeight".to_owned(), KiwiValue::Float(sw.right));
+                    nc.insert("borderBottomWeight".to_owned(), KiwiValue::Float(sw.bottom));
+                    nc.insert("borderLeftWeight".to_owned(), KiwiValue::Float(sw.left));
+                }
+
+                // Effects
+                if !node.effects.is_empty() {
+                    let effs: Vec<KiwiValue> = node
+                        .effects
+                        .iter()
+                        .map(|e| effect_to_kiwi(e, schema))
+                        .collect();
+                    nc.insert("effects".to_owned(), KiwiValue::Array(effs));
+                }
+
+                // Auto-layout container fields
+                if let Some(al) = &node.auto_layout
+                    && al.mode != LayoutMode::None
+                {
+                    let mode_wire = match al.mode {
+                        LayoutMode::Horizontal => "HORIZONTAL",
+                        LayoutMode::Vertical => "VERTICAL",
+                        LayoutMode::Grid => "GRID",
+                        LayoutMode::None => "NONE",
+                    };
+                    nc.insert("stackMode".to_owned(), KiwiValue::enum_named(mode_wire));
+                    nc.insert("stackSpacing".to_owned(), KiwiValue::Float(al.gap));
+                    nc.insert(
+                        "stackVerticalPadding".to_owned(),
+                        KiwiValue::Float(al.padding.top),
+                    );
+                    nc.insert(
+                        "stackHorizontalPadding".to_owned(),
+                        KiwiValue::Float(al.padding.left),
+                    );
+                    nc.insert(
+                        "stackPaddingBottom".to_owned(),
+                        KiwiValue::Float(al.padding.bottom),
+                    );
+                    nc.insert(
+                        "stackPaddingRight".to_owned(),
+                        KiwiValue::Float(al.padding.right),
+                    );
+                    let (prim_sizing, counter_sizing) = match al.mode {
+                        LayoutMode::Horizontal => (node.layout_sizing_h, node.layout_sizing_v),
+                        LayoutMode::Vertical => (node.layout_sizing_v, node.layout_sizing_h),
+                        LayoutMode::Grid | LayoutMode::None => {
+                            (SizingMode::Fixed, SizingMode::Fixed)
+                        }
+                    };
+                    nc.insert(
+                        "stackPrimarySizing".to_owned(),
+                        KiwiValue::enum_named(sizing_to_wire(prim_sizing)),
+                    );
+                    nc.insert(
+                        "stackCounterSizing".to_owned(),
+                        KiwiValue::enum_named(sizing_to_wire(counter_sizing)),
+                    );
+                    nc.insert(
+                        "stackPrimaryAlignItems".to_owned(),
+                        KiwiValue::enum_named(justify_to_wire(al.justify)),
+                    );
+                    nc.insert(
+                        "stackCounterAlignItems".to_owned(),
+                        KiwiValue::enum_named(align_to_stack_align_wire(al.align_items)),
+                    );
+                    if al.wrap {
+                        nc.insert("stackWrap".to_owned(), KiwiValue::enum_named("WRAP"));
+                    }
+                    if let Some(cs) = al.counter_axis_spacing {
+                        nc.insert("stackCounterSpacing".to_owned(), KiwiValue::Float(cs));
+                    } else if al.wrap
+                        || !should_omit_default(
+                            preserved,
+                            guid,
+                            is_invalidated,
+                            "stackCounterSpacing",
+                        )
+                    {
+                        nc.insert("stackCounterSpacing".to_owned(), KiwiValue::Float(f32::NAN));
+                    }
+                    if let Some(ac) = al.align_content {
+                        let wire_ac = match ac {
+                            Align::Stretch => "STRETCH",
+                            Align::Center => "SPACE_BETWEEN",
+                            _ => "AUTO",
+                        };
+                        nc.insert(
+                            "stackCounterAlignContent".to_owned(),
+                            KiwiValue::enum_named(wire_ac),
+                        );
+                    }
+                    if al.reverse_z_index {
+                        nc.insert("stackReverseZIndex".to_owned(), KiwiValue::Bool(true));
+                    }
+                    if al.strokes_included_in_layout
+                        || !should_omit_default(preserved, guid, is_invalidated, "bordersTakeSpace")
+                    {
+                        nc.insert(
+                            "bordersTakeSpace".to_owned(),
+                            KiwiValue::Bool(al.strokes_included_in_layout),
+                        );
+                    }
+                    if al.mode == LayoutMode::Grid {
+                        nc.insert("gridColumnGap".to_owned(), KiwiValue::Float(al.gap));
+                        nc.insert(
+                            "gridRowGap".to_owned(),
+                            KiwiValue::Float(al.counter_axis_spacing.unwrap_or(al.gap)),
+                        );
+                        let existing_col_guids = raw_grid_parent_col_guids
+                            .get(&guid)
+                            .map_or(&[][..], Vec::as_slice);
+                        let existing_row_guids = raw_grid_parent_row_guids
+                            .get(&guid)
+                            .map_or(&[][..], Vec::as_slice);
+                        if !al.grid_columns.is_empty() {
+                            let (col_guids, col_pos, col_sizing) = build_grid_tracks_kiwi(
+                                &al.grid_columns,
+                                "grid-col",
+                                &nid,
+                                existing_col_guids,
+                                &mut alloc,
+                            );
+                            grid_col_track_guids.insert(nid.clone(), col_guids);
+                            nc.insert("gridColumns".to_owned(), col_pos);
+                            nc.insert("gridColumnsSizing".to_owned(), col_sizing);
+                        }
+                        if !al.grid_rows.is_empty() {
+                            let (row_guids, row_pos, row_sizing) = build_grid_tracks_kiwi(
+                                &al.grid_rows,
+                                "grid-row",
+                                &nid,
+                                existing_row_guids,
+                                &mut alloc,
+                            );
+                            grid_row_track_guids.insert(nid.clone(), row_guids);
+                            nc.insert("gridRows".to_owned(), row_pos);
+                            nc.insert("gridRowsSizing".to_owned(), row_sizing);
+                        }
+                    }
+                }
+
+                // Auto-layout child fields (including inherited cross-axis STRETCH from parent)
+                if node.layout_positioning_absolute {
+                    nc.insert(
+                        "stackPositioning".to_owned(),
+                        KiwiValue::enum_named("ABSOLUTE"),
+                    );
+                }
+                let parent_al = parent_node.and_then(|p| p.auto_layout.as_ref());
+                let fill_primary = parent_al.is_some_and(|pal| match pal.mode {
+                    LayoutMode::Horizontal => node.layout_sizing_h == SizingMode::Fill,
+                    LayoutMode::Vertical => node.layout_sizing_v == SizingMode::Fill,
+                    _ => false,
+                });
+                let grow_val = if node.layout_grow > 0.0 {
+                    node.layout_grow
+                } else if fill_primary {
+                    1.0
+                } else {
+                    0.0
+                };
+                if grow_val > 0.0 {
+                    nc.insert(
+                        "stackChildPrimaryGrow".to_owned(),
+                        KiwiValue::Float(grow_val),
+                    );
+                }
+                let fill_counter = parent_al.is_some_and(|pal| match pal.mode {
+                    LayoutMode::Horizontal => node.layout_sizing_v == SizingMode::Fill,
+                    LayoutMode::Vertical => node.layout_sizing_h == SizingMode::Fill,
+                    _ => false,
+                });
+                let parent_stretches = !node.layout_positioning_absolute
+                    && parent_al.is_some_and(|pal| {
+                        pal.align_items == Align::Stretch
+                            && matches!(pal.mode, LayoutMode::Horizontal | LayoutMode::Vertical)
+                    });
+                if let Some(a) = node.align_self {
+                    nc.insert(
+                        "stackChildAlignSelf".to_owned(),
+                        KiwiValue::enum_named(align_to_child_align_self_wire(a)),
+                    );
+                } else if parent_stretches || (fill_counter && !node.layout_positioning_absolute) {
+                    nc.insert(
+                        "stackChildAlignSelf".to_owned(),
+                        KiwiValue::enum_named("STRETCH"),
+                    );
+                }
+
+                // Size constraints
+                if node.min_width.is_some() || node.min_height.is_some() {
+                    let mut ov = BTreeMap::new();
+                    ov.insert(
+                        "value".to_owned(),
+                        vector_to_kiwi(
+                            node.min_width.unwrap_or(0.0),
+                            node.min_height.unwrap_or(0.0),
+                        ),
+                    );
+                    nc.insert("minSize".to_owned(), KiwiValue::Object(ov));
+                }
+                if node.max_width.is_some() || node.max_height.is_some() {
+                    let mut ov = BTreeMap::new();
+                    ov.insert(
+                        "value".to_owned(),
+                        vector_to_kiwi(
+                            node.max_width.unwrap_or(f32::INFINITY),
+                            node.max_height.unwrap_or(f32::INFINITY),
+                        ),
+                    );
+                    nc.insert("maxSize".to_owned(), KiwiValue::Object(ov));
+                }
+                if let Some(gp) = node.grid_placement {
+                    nc.insert("gridRowSpan".to_owned(), KiwiValue::Uint(gp.row_span));
+                    nc.insert("gridColumnSpan".to_owned(), KiwiValue::Uint(gp.col_span));
+                    if let Some(row_line) = gp.row
+                        && row_line >= 1
+                        && let Some(parent_id) = &parent_node_id
+                        && let Some(row_guids) = grid_row_track_guids.get(parent_id)
+                        && let Some(&row_guid) = row_guids.get((row_line - 1) as usize)
+                    {
+                        nc.insert("gridRowAnchor".to_owned(), guid_to_kiwi(row_guid));
+                    }
+                    if let Some(col_line) = gp.col
+                        && col_line >= 1
+                        && let Some(parent_id) = &parent_node_id
+                        && let Some(col_guids) = grid_col_track_guids.get(parent_id)
+                        && let Some(&col_guid) = col_guids.get((col_line - 1) as usize)
+                    {
+                        nc.insert("gridColumnAnchor".to_owned(), guid_to_kiwi(col_guid));
+                    }
+                }
+
+                // Shape-specific fields
+                if let Some(bop) = node.boolean_op {
+                    let bop_wire = match bop {
+                        BooleanOp::Union => "UNION",
+                        BooleanOp::Subtract => "SUBTRACT",
+                        BooleanOp::Intersect => "INTERSECT",
+                        BooleanOp::Exclude => "XOR",
+                    };
+                    nc.insert(
+                        "booleanOperation".to_owned(),
+                        KiwiValue::enum_named(bop_wire),
+                    );
+                }
+                if let Some(arc) = node.ellipse_arc {
+                    let mut am = BTreeMap::new();
+                    am.insert(
+                        "startingAngle".to_owned(),
+                        KiwiValue::Float(arc.start_angle),
+                    );
+                    am.insert("endingAngle".to_owned(), KiwiValue::Float(arc.end_angle));
+                    am.insert("innerRadius".to_owned(), KiwiValue::Float(arc.inner_radius));
+                    nc.insert("arcData".to_owned(), KiwiValue::Object(am));
+                }
+                if let Some(sides) = node.polygon_sides {
+                    nc.insert("count".to_owned(), KiwiValue::Uint(sides));
+                }
+                if let Some(inner) = node.star_inner_radius {
+                    nc.insert("starInnerScale".to_owned(), KiwiValue::Float(inner));
+                }
+
+                // Vector geometry
+                if let Some(vec_data) = &node.vector {
+                    if let Some(net_idx) = vec_data.network_blob_index {
+                        let mut vd = BTreeMap::new();
+                        vd.insert("vectorNetworkBlob".to_owned(), KiwiValue::Uint(net_idx));
+                        let norm_size = preserved
+                            .and_then(|p| p.raw_node_changes.get(&guid))
+                            .and_then(primary_raw_nc)
+                            .and_then(|raw| raw.get("vectorData"))
+                            .and_then(|raw_vd| raw_vd.get("normalizedSize"))
+                            .and_then(|ns| {
+                                let x = ns.get("x")?.as_f64()? as f32;
+                                let y = ns.get("y")?.as_f64()? as f32;
+                                Some((x, y))
+                            })
+                            .unwrap_or((out_w, out_h));
+                        vd.insert(
+                            "normalizedSize".to_owned(),
+                            vector_to_kiwi(norm_size.0, norm_size.1),
+                        );
+                        nc.insert("vectorData".to_owned(), KiwiValue::Object(vd));
+                    }
+                    let winding = vec_data
+                        .winding_rule
+                        .as_deref()
+                        .filter(|w| *w == "ODD" || *w == "NONZERO")
+                        .unwrap_or("NONZERO");
+                    if !vec_data.fill_geometry_blobs.is_empty() {
+                        let fg: Vec<KiwiValue> = vec_data
+                            .fill_geometry_blobs
+                            .iter()
+                            .map(|&idx| {
+                                let mut pm = BTreeMap::new();
+                                pm.insert("windingRule".to_owned(), KiwiValue::enum_named(winding));
+                                pm.insert("commandsBlob".to_owned(), KiwiValue::Uint(idx));
+                                KiwiValue::Object(pm)
+                            })
+                            .collect();
+                        nc.insert("fillGeometry".to_owned(), KiwiValue::Array(fg));
+                    } else if !vec_data.path_commands.is_empty() {
+                        let mut fg = Vec::with_capacity(vec_data.path_commands.len());
+                        for cmd in &vec_data.path_commands {
+                            let idx = blobs.add(
+                                encode_commands_blob(cmd),
+                                budget,
+                                &mut blobs_reservation,
+                            )?;
+                            let mut pm = BTreeMap::new();
+                            pm.insert("windingRule".to_owned(), KiwiValue::enum_named(winding));
+                            pm.insert("commandsBlob".to_owned(), KiwiValue::Uint(idx));
+                            fg.push(KiwiValue::Object(pm));
+                        }
+                        nc.insert("fillGeometry".to_owned(), KiwiValue::Array(fg));
+                    }
+                    if !vec_data.stroke_geometry_blobs.is_empty() {
+                        let sg: Vec<KiwiValue> = vec_data
+                            .stroke_geometry_blobs
+                            .iter()
+                            .map(|&idx| {
+                                let mut pm = BTreeMap::new();
+                                pm.insert("windingRule".to_owned(), KiwiValue::enum_named(winding));
+                                pm.insert("commandsBlob".to_owned(), KiwiValue::Uint(idx));
+                                KiwiValue::Object(pm)
+                            })
+                            .collect();
+                        nc.insert("strokeGeometry".to_owned(), KiwiValue::Array(sg));
+                    }
+                }
+
+                // Text fields & DerivedTextData
+                if let Some(text) = &node.text {
+                    nc.insert(
+                        "fontSize".to_owned(),
+                        KiwiValue::Float(text.default_style.font_size),
+                    );
+                    nc.insert(
+                        "fontName".to_owned(),
+                        font_name_to_kiwi(&text.default_style.font),
+                    );
+                    nc.insert(
+                        "lineHeight".to_owned(),
+                        line_height_to_kiwi(text.default_style.line_height),
+                    );
+                    nc.insert(
+                        "letterSpacing".to_owned(),
+                        letter_spacing_to_kiwi(text.default_style.letter_spacing),
+                    );
+                    nc.insert(
+                        "textAlignHorizontal".to_owned(),
+                        KiwiValue::enum_named(match text.align {
+                            TextAlign::Left => "LEFT",
+                            TextAlign::Center => "CENTER",
+                            TextAlign::Right => "RIGHT",
+                            TextAlign::Justified => "JUSTIFIED",
+                        }),
+                    );
+                    nc.insert(
+                        "textAlignVertical".to_owned(),
+                        KiwiValue::enum_named(match text.align_vertical {
+                            TextAlignVertical::Top => "TOP",
+                            TextAlignVertical::Center => "CENTER",
+                            TextAlignVertical::Bottom => "BOTTOM",
+                        }),
+                    );
+                    match text.auto_resize {
+                        TextAutoResize::None => {
+                            nc.insert("textAutoResize".to_owned(), KiwiValue::enum_named("NONE"));
+                        }
+                        TextAutoResize::WidthAndHeight => {
+                            nc.insert(
+                                "textAutoResize".to_owned(),
+                                KiwiValue::enum_named("WIDTH_AND_HEIGHT"),
+                            );
+                        }
+                        TextAutoResize::Height => {
+                            nc.insert("textAutoResize".to_owned(), KiwiValue::enum_named("HEIGHT"));
+                        }
+                        TextAutoResize::Truncate => {
+                            nc.insert("textAutoResize".to_owned(), KiwiValue::enum_named("NONE"));
+                            nc.insert("textTruncation".to_owned(), KiwiValue::enum_named("ENDING"));
+                        }
+                    }
+                    if text.default_style.text_case != TextCase::Original {
+                        nc.insert(
+                            "textCase".to_owned(),
+                            KiwiValue::enum_named(text_case_to_wire(text.default_style.text_case)),
+                        );
+                    }
+                    if text.default_style.decoration != TextDecoration::None {
+                        nc.insert(
+                            "textDecoration".to_owned(),
+                            KiwiValue::enum_named(text_decoration_to_wire(
+                                text.default_style.decoration,
+                            )),
+                        );
+                    }
+                    if text.paragraph_spacing != 0.0 {
+                        nc.insert(
+                            "paragraphSpacing".to_owned(),
+                            KiwiValue::Float(text.paragraph_spacing),
+                        );
+                    }
+                    if text.paragraph_indent != 0.0 {
+                        nc.insert(
+                            "paragraphIndent".to_owned(),
+                            KiwiValue::Float(text.paragraph_indent),
+                        );
+                    }
+                    if let Some(ml) = text.max_lines {
+                        nc.insert("maxLines".to_owned(), KiwiValue::Int(ml as i32));
+                    }
+                    emit_ot_features(&mut nc, &text.default_style.opentype_features, schema);
+                    let raw_text_data = preserved
+                        .and_then(|p| p.raw_node_changes.get(&guid))
+                        .and_then(primary_raw_nc)
+                        .and_then(|raw| raw.get("textData"));
+                    nc.insert(
+                        "textData".to_owned(),
+                        build_text_data_kiwi(
+                            text,
+                            schema,
+                            &resolve_var_guid,
+                            &sha256_to_wire,
+                            raw_text_data,
+                        ),
+                    );
+
+                    // Reuse preserved derivedTextData verbatim for untouched nodes; otherwise consume PreparedRenderData.
+                    if !is_modified
+                        && let Some(snap) = preserved.and_then(|p| p.derived_text.get(&guid))
+                        && let Ok(dt_val) = json_to_kiwi_for_type(
+                            schema,
+                            &KiwiFieldType::Named("DerivedTextData".to_owned()),
+                            &snap.raw_json,
+                            0,
+                        )
+                    {
+                        nc.insert("derivedTextData".to_owned(), dt_val);
+                    } else if let Some(shaped) = compiled_geom.and_then(|g| g.derived_text.as_ref())
+                    {
+                        nc.insert(
+                            "derivedTextData".to_owned(),
+                            build_derived_text_from_shaped(
+                                text,
+                                shaped,
+                                font_faces,
+                                &mut blobs,
+                                budget,
+                                &mut blobs_reservation,
+                            )?,
+                        );
+                    }
+                }
+
+                // Component property definitions
+                if !node.component_props.is_empty() {
+                    let mut defs = Vec::with_capacity(node.component_props.len());
+                    for (pidx, (pname, pdef)) in node.component_props.iter().enumerate() {
+                        let pguid =
+                            alloc.alloc_deterministic(&format!("prop:{}:{pname}", nid.as_str()), 3);
+                        let mut pm = BTreeMap::new();
+                        pm.insert("id".to_owned(), guid_to_kiwi(pguid));
+                        pm.insert("name".to_owned(), KiwiValue::String(pname.clone()));
+                        pm.insert(
+                            "sortPosition".to_owned(),
+                            KiwiValue::String(fractional_position(pidx)),
+                        );
+                        let ptype_wire = match pdef.prop_type {
+                            ComponentPropType::Boolean => "BOOL",
+                            ComponentPropType::Text => "TEXT",
+                            ComponentPropType::InstanceSwap => "INSTANCE_SWAP",
+                            ComponentPropType::Variant => "VARIANT",
+                        };
+                        pm.insert("type".to_owned(), KiwiValue::enum_named(ptype_wire));
+                        let mut iv = BTreeMap::new();
+                        match pdef.prop_type {
+                            ComponentPropType::Boolean => {
+                                iv.insert(
+                                    "boolValue".to_owned(),
+                                    KiwiValue::Bool(pdef.default_value.as_bool().unwrap_or(false)),
+                                );
+                            }
+                            ComponentPropType::Text | ComponentPropType::Variant => {
+                                let mut td = BTreeMap::new();
+                                td.insert(
+                                    "characters".to_owned(),
+                                    KiwiValue::String(
+                                        pdef.default_value.as_str().unwrap_or("").to_owned(),
+                                    ),
+                                );
+                                iv.insert("textValue".to_owned(), KiwiValue::Object(td));
+                            }
+                            ComponentPropType::InstanceSwap => {
+                                if let Some(target_str) = pdef.default_value.as_str()
+                                    && let Some(&tg) = node_id_to_guid.get(&NodeId::new(target_str))
+                                {
+                                    iv.insert("guidValue".to_owned(), guid_to_kiwi(tg));
+                                }
+                            }
+                        }
+                        pm.insert("initialValue".to_owned(), KiwiValue::Object(iv));
+                        defs.push(KiwiValue::Object(pm));
+                    }
+                    nc.insert("componentPropDefs".to_owned(), KiwiValue::Array(defs));
+                }
+
+                // Instance symbolData + symbolOverrides
+                if node.kind == NodeKind::Instance
+                    && let Some(comp_id) = &node.component_id
+                    && let Some(&comp_guid) = node_id_to_guid.get(comp_id)
+                {
+                    let mut sd = BTreeMap::new();
+                    sd.insert("symbolID".to_owned(), guid_to_kiwi(comp_guid));
+                    if !node.instance_overrides.is_empty() {
+                        let mut ov_list = Vec::new();
+                        for ov in &node.instance_overrides {
+                            let guids: Vec<KiwiValue> = ov
+                                .target_path
+                                .split('/')
+                                .filter(|seg| !seg.is_empty())
+                                .filter_map(|seg| {
+                                    node_id_to_guid
+                                        .get(&NodeId::new(seg))
+                                        .copied()
+                                        .map(guid_to_kiwi)
+                                })
+                                .collect();
+                            if guids.is_empty() {
+                                continue;
+                            }
+                            let mut gp = BTreeMap::new();
+                            gp.insert("guids".to_owned(), KiwiValue::Array(guids));
+                            let mut entry = BTreeMap::new();
+                            entry.insert("guidPath".to_owned(), KiwiValue::Object(gp));
+                            match &ov.value {
+                                OverrideValue::Text(s) => {
+                                    let mut td = BTreeMap::new();
+                                    td.insert(
+                                        "characters".to_owned(),
+                                        KiwiValue::String(s.clone()),
+                                    );
+                                    entry.insert("textData".to_owned(), KiwiValue::Object(td));
+                                }
+                                OverrideValue::Visible(v) => {
+                                    entry.insert("visible".to_owned(), KiwiValue::Bool(*v));
+                                }
+                                OverrideValue::Fills(paints) => {
+                                    let kp: Vec<KiwiValue> = paints
+                                        .iter()
+                                        .map(|p| {
+                                            paint_to_kiwi(
+                                                p,
+                                                schema,
+                                                &resolve_var_guid,
+                                                &sha256_to_wire,
+                                            )
+                                        })
+                                        .collect();
+                                    entry.insert("fillPaints".to_owned(), KiwiValue::Array(kp));
+                                }
+                                OverrideValue::Icon(_)
+                                | OverrideValue::ImageAsset(_)
+                                | OverrideValue::Property(_) => {}
+                            }
+                            ov_list.push(KiwiValue::Object(entry));
+                        }
+                        if !ov_list.is_empty() {
+                            sd.insert("symbolOverrides".to_owned(), KiwiValue::Array(ov_list));
+                        }
+                    }
+                    nc.insert("symbolData".to_owned(), KiwiValue::Object(sd));
+                }
+
+                // Variable bindings
+                if !node.variable_bindings.fields.is_empty() {
+                    let mut entries = Vec::new();
+                    for (field, tok) in &node.variable_bindings.fields {
+                        let Some(vf) = ir_field_to_variable_field(field) else {
+                            continue;
+                        };
+                        let Some((vg, vtype)) = resolve_var_guid(tok) else {
+                            continue;
+                        };
+                        let mut em = BTreeMap::new();
+                        em.insert("variableField".to_owned(), KiwiValue::enum_named(vf));
+                        em.insert(
+                            "variableData".to_owned(),
+                            make_variable_alias_data(vg, variable_type_to_wire(vtype)),
+                        );
+                        entries.push(KiwiValue::Object(em));
+                    }
+                    if !entries.is_empty() {
+                        let mut vcm = BTreeMap::new();
+                        vcm.insert("entries".to_owned(), KiwiValue::Array(entries.clone()));
+                        nc.insert("variableConsumptionMap".to_owned(), KiwiValue::Object(vcm));
+                        let mut pcm = BTreeMap::new();
+                        pcm.insert("entries".to_owned(), KiwiValue::Array(entries));
+                        nc.insert("parameterConsumptionMap".to_owned(), KiwiValue::Object(pcm));
+                    }
+                }
+
+                // Pinned modes
+                if !node.pinned_modes.is_empty() {
+                    let mut entries = Vec::new();
+                    for (col_name, mode_id) in &node.pinned_modes {
+                        let Some(&cg) = col_name_to_guid.get(col_name) else {
+                            continue;
+                        };
+                        let Some(&mg) = mode_key_to_guid.get(&(col_name.clone(), mode_id.clone()))
+                        else {
+                            continue;
+                        };
+                        let mut vsid = BTreeMap::new();
+                        vsid.insert("guid".to_owned(), guid_to_kiwi(cg));
+                        let mut em = BTreeMap::new();
+                        em.insert("variableSetID".to_owned(), KiwiValue::Object(vsid));
+                        em.insert("variableModeID".to_owned(), guid_to_kiwi(mg));
+                        entries.push(KiwiValue::Object(em));
+                    }
+                    if !entries.is_empty() {
+                        let mut mm = BTreeMap::new();
+                        mm.insert("entries".to_owned(), KiwiValue::Array(entries));
+                        nc.insert("variableModeBySetMap".to_owned(), KiwiValue::Object(mm));
+                    }
+                }
+
+                // Style references
+                let style_ref_slots = [
+                    ("fill", "styleIdForFill"),
+                    ("stroke", "styleIdForStrokeFill"),
+                    ("text", "styleIdForText"),
+                    ("effect", "styleIdForEffect"),
+                    ("grid", "styleIdForGrid"),
+                ];
+                for (slot, wire_field) in style_ref_slots {
+                    if let Some(sname) = node.style_refs.get(slot) {
+                        let clean_sname = sname
+                            .strip_prefix('@')
+                            .or_else(|| sname.strip_prefix('$'))
+                            .unwrap_or(sname);
+                        if let Some(&sg) = style_name_to_guid.get(clean_sname) {
+                            let mut sr = BTreeMap::new();
+                            sr.insert("guid".to_owned(), guid_to_kiwi(sg));
+                            nc.insert(wire_field.to_owned(), KiwiValue::Object(sr));
+                        }
+                    }
+                }
+
+                // PluginData & SharedPluginData: preserve all foreign entries verbatim even across edits/invalidations.
+                let mut plugins = preserved
+                    .and_then(|p| p.plugin_data.get(&guid))
+                    .cloned()
+                    .unwrap_or_default();
+                if let Some(sid) = &node.source_id {
+                    upsert_akort_plugin(
+                        &mut plugins,
+                        AKORT_SEMANTIC_ID_KEY,
+                        sid.as_str().to_owned(),
+                    );
+                }
+                if node.kind == NodeKind::Icon {
+                    upsert_akort_plugin(&mut plugins, AKORT_NODE_KIND_KEY, "icon".to_owned());
+                } else if node.kind == NodeKind::Image {
+                    upsert_akort_plugin(&mut plugins, AKORT_NODE_KIND_KEY, "image".to_owned());
+                }
+                if let Some(icon) = &node.icon_name {
+                    upsert_akort_plugin(&mut plugins, AKORT_ICON_NAME_KEY, icon.clone());
+                }
+                if let Some(img) = &node.image_asset {
+                    upsert_akort_plugin(
+                        &mut plugins,
+                        AKORT_IMAGE_ASSET_KEY,
+                        resolve_export_image_wire_key(img, &sha256_to_wire),
+                    );
+                }
+                if let Some(slot) = &node.slot_name {
+                    upsert_akort_plugin(&mut plugins, AKORT_SLOT_NAME_KEY, slot.clone());
+                }
+                if !node.instance_overrides.is_empty()
+                    && let Ok(ov_json) = serde_json::to_string(&node.instance_overrides)
+                {
+                    upsert_akort_plugin(&mut plugins, AKORT_OVERRIDES_KEY, ov_json);
+                }
+                if node.flip_x && node.flip_y {
+                    upsert_akort_plugin(&mut plugins, AKORT_FLIP_KEY, "xy".to_owned());
+                } else {
+                    plugins
+                        .retain(|r| !(r.plugin_id == AKORT_PLUGIN_ID && r.key == AKORT_FLIP_KEY));
+                }
+                emit_plugin_and_shared_data(
+                    &mut nc,
+                    plugins,
+                    preserved.and_then(|p| p.shared_plugin_data.get(&guid)),
+                    schema,
+                );
+
+                apply_preserved_unmodeled(&mut nc, preserved, guid, is_invalidated, schema);
+                emit_raw_records_for_guid(
+                    schema,
+                    preserved,
+                    guid,
+                    KiwiValue::Object(nc),
+                    &mut node_changes,
+                );
+                emitted_guids.insert(guid);
+
+                let next_parent_world_origin = match compiled_geom {
+                    Some(cg) => (cg.layout.x, cg.layout.y),
+                    None => (
+                        item.parent_world_origin.0 + node.transform.m02,
+                        item.parent_world_origin.1 + node.transform.m12,
+                    ),
+                };
+                let keep_child_positions =
+                    children_raw_positions_valid(&node.children, guid, &node_id_to_guid, preserved);
+                for (cidx, child_id) in node.children.iter().enumerate().rev() {
+                    stack.push(ExportStackItem {
+                        nid: child_id.clone(),
+                        parent_guid: guid,
+                        parent_node_id: Some(nid.clone()),
+                        parent_occ: Some(occ_id.clone()),
+                        parent_world_origin: next_parent_world_origin,
+                        sibling_idx: cidx,
+                        keep_raw_positions: keep_child_positions,
+                    });
+                }
             }
-            if !style.effects.is_empty() {
-                let ke: Vec<KiwiValue> = style
-                    .effects
-                    .iter()
-                    .map(|e| effect_to_kiwi(e, schema))
-                    .collect();
-                s_nc.insert("effects".to_owned(), KiwiValue::Array(ke));
-            }
-            apply_preserved_unmodeled(&mut s_nc, preserved, sg, false, schema);
-            node_changes.push(KiwiValue::Object(s_nc));
         }
-    }
 
-    let mut message = BTreeMap::new();
-    message.insert("type".to_owned(), KiwiValue::enum_named("NODE_CHANGES"));
-    message.insert("sessionID".to_owned(), KiwiValue::Uint(0));
-    message.insert("ackID".to_owned(), KiwiValue::Uint(0));
-    message.insert("nodeChanges".to_owned(), KiwiValue::Array(node_changes));
-    if !blobs.blobs.is_empty() {
-        message.insert("blobs".to_owned(), blobs.into_kiwi_array());
-    }
+        // 3. Internal canvas for VariableCollections, Variables, and SharedStyles.
+        if needs_internal_canvas {
+            if let Some(raw_ic) = raw_node_change_for(schema, preserved, internal_canvas_guid) {
+                emit_raw_records_for_guid(
+                    schema,
+                    preserved,
+                    internal_canvas_guid,
+                    raw_ic,
+                    &mut node_changes,
+                );
+                emitted_guids.insert(internal_canvas_guid);
+            } else {
+                let mut ic = BTreeMap::new();
+                ic.insert("guid".to_owned(), guid_to_kiwi(internal_canvas_guid));
+                ic.insert("phase".to_owned(), KiwiValue::enum_named("CREATED"));
+                let mut pi = BTreeMap::new();
+                pi.insert("guid".to_owned(), guid_to_kiwi(doc_guid));
+                pi.insert(
+                    "position".to_owned(),
+                    KiwiValue::String(fractional_position(effective_pages.len())),
+                );
+                ic.insert("parentIndex".to_owned(), KiwiValue::Object(pi));
+                ic.insert("type".to_owned(), KiwiValue::enum_named("CANVAS"));
+                ic.insert(
+                    "name".to_owned(),
+                    KiwiValue::String("Internal Only Canvas".to_owned()),
+                );
+                ic.insert("visible".to_owned(), KiwiValue::Bool(true));
+                ic.insert("opacity".to_owned(), KiwiValue::Float(1.0));
+                ic.insert("internalOnly".to_owned(), KiwiValue::Bool(true));
+                ic.insert(
+                    "transform".to_owned(),
+                    matrix_to_kiwi(Transform2D::identity()),
+                );
+                let ic_plugins = preserved
+                    .and_then(|p| p.plugin_data.get(&internal_canvas_guid))
+                    .cloned()
+                    .unwrap_or_default();
+                emit_plugin_and_shared_data(
+                    &mut ic,
+                    ic_plugins,
+                    preserved.and_then(|p| p.shared_plugin_data.get(&internal_canvas_guid)),
+                    schema,
+                );
+                apply_preserved_unmodeled(&mut ic, preserved, internal_canvas_guid, false, schema);
+                emit_raw_records_for_guid(
+                    schema,
+                    preserved,
+                    internal_canvas_guid,
+                    KiwiValue::Object(ic),
+                    &mut node_changes,
+                );
+                emitted_guids.insert(internal_canvas_guid);
+            }
 
-    let data_raw = encode_message(schema, "Message", &KiwiValue::Object(message))?;
-    let canvas_fig = encode_fig_container(
+            let mut internal_idx = 0_usize;
+
+            // Emit VARIABLE_SET and VARIABLE records
+            for (col_name, col) in &doc.collections {
+                let cg = col_name_to_guid[col_name];
+                if let Some(raw_col) = raw_node_change_for(schema, preserved, cg)
+                    && collection_matches_raw_nc(col, &raw_col)
+                {
+                    internal_idx += 1;
+                    emit_raw_records_for_guid(schema, preserved, cg, raw_col, &mut node_changes);
+                    emitted_guids.insert(cg);
+                } else {
+                    let mut c_nc = BTreeMap::new();
+                    c_nc.insert("guid".to_owned(), guid_to_kiwi(cg));
+                    c_nc.insert("phase".to_owned(), KiwiValue::enum_named("CREATED"));
+                    let mut cpi = BTreeMap::new();
+                    cpi.insert("guid".to_owned(), guid_to_kiwi(internal_canvas_guid));
+                    cpi.insert(
+                        "position".to_owned(),
+                        KiwiValue::String(fractional_position(internal_idx)),
+                    );
+                    internal_idx += 1;
+                    c_nc.insert("parentIndex".to_owned(), KiwiValue::Object(cpi));
+                    c_nc.insert("type".to_owned(), KiwiValue::enum_named("VARIABLE_SET"));
+                    c_nc.insert("name".to_owned(), KiwiValue::String(col.name.clone()));
+
+                    // Always place col.default_mode first; order remaining modes by preserved.mode_order when present.
+                    let mut ordered_modes: Vec<&VariableMode> = Vec::with_capacity(col.modes.len());
+                    let mut seen: BTreeSet<&str> = BTreeSet::new();
+                    if let Some(def) = col
+                        .modes
+                        .iter()
+                        .find(|m| m.id == col.default_mode || m.name == col.default_mode)
+                    {
+                        seen.insert(def.id.as_str());
+                        ordered_modes.push(def);
+                    }
+                    if let Some(order) = preserved.and_then(|p| p.mode_order.get(col_name)) {
+                        for mid in order {
+                            if let Some(m) = col.modes.iter().find(|m| &m.id == mid)
+                                && seen.insert(m.id.as_str())
+                            {
+                                ordered_modes.push(m);
+                            }
+                        }
+                    }
+                    for m in &col.modes {
+                        if seen.insert(m.id.as_str()) {
+                            ordered_modes.push(m);
+                        }
+                    }
+
+                    let mode_vals: Vec<KiwiValue> = ordered_modes
+                        .iter()
+                        .enumerate()
+                        .map(|(midx, m)| {
+                            let mg = mode_key_to_guid[&(col_name.clone(), m.id.clone())];
+                            let mut mm = BTreeMap::new();
+                            mm.insert("id".to_owned(), guid_to_kiwi(mg));
+                            mm.insert("name".to_owned(), KiwiValue::String(m.name.clone()));
+                            mm.insert(
+                                "sortPosition".to_owned(),
+                                KiwiValue::String(fractional_position(midx)),
+                            );
+                            KiwiValue::Object(mm)
+                        })
+                        .collect();
+                    c_nc.insert("variableSetModes".to_owned(), KiwiValue::Array(mode_vals));
+                    let col_plugins = preserved
+                        .and_then(|p| p.plugin_data.get(&cg))
+                        .cloned()
+                        .unwrap_or_default();
+                    emit_plugin_and_shared_data(
+                        &mut c_nc,
+                        col_plugins,
+                        preserved.and_then(|p| p.shared_plugin_data.get(&cg)),
+                        schema,
+                    );
+                    apply_preserved_unmodeled(&mut c_nc, preserved, cg, false, schema);
+                    emit_raw_records_for_guid(
+                        schema,
+                        preserved,
+                        cg,
+                        KiwiValue::Object(c_nc),
+                        &mut node_changes,
+                    );
+                    emitted_guids.insert(cg);
+                }
+
+                for (vidx, (var_name, var_def)) in col.variables.iter().enumerate() {
+                    let vg = var_pair_to_guid[&(col_name.clone(), var_name.clone())];
+                    if let Some(raw_var) = raw_node_change_for(schema, preserved, vg)
+                        && variable_matches_raw_nc(
+                            var_def,
+                            &raw_var,
+                            cg,
+                            &mode_guid_to_id,
+                            &var_guid_to_pair,
+                        )
+                    {
+                        emit_raw_records_for_guid(
+                            schema,
+                            preserved,
+                            vg,
+                            raw_var,
+                            &mut node_changes,
+                        );
+                        emitted_guids.insert(vg);
+                        continue;
+                    }
+                    let mut v_nc = BTreeMap::new();
+                    v_nc.insert("guid".to_owned(), guid_to_kiwi(vg));
+                    v_nc.insert("phase".to_owned(), KiwiValue::enum_named("CREATED"));
+                    let mut vpi = BTreeMap::new();
+                    vpi.insert("guid".to_owned(), guid_to_kiwi(cg));
+                    vpi.insert(
+                        "position".to_owned(),
+                        KiwiValue::String(fractional_position(vidx)),
+                    );
+                    v_nc.insert("parentIndex".to_owned(), KiwiValue::Object(vpi));
+                    v_nc.insert("type".to_owned(), KiwiValue::enum_named("VARIABLE"));
+                    v_nc.insert("name".to_owned(), KiwiValue::String(var_def.name.clone()));
+                    if let Some(desc) = &var_def.description {
+                        v_nc.insert("description".to_owned(), KiwiValue::String(desc.clone()));
+                    }
+                    let mut vsid = BTreeMap::new();
+                    vsid.insert("guid".to_owned(), guid_to_kiwi(cg));
+                    v_nc.insert("variableSetID".to_owned(), KiwiValue::Object(vsid));
+                    v_nc.insert(
+                        "variableResolvedType".to_owned(),
+                        KiwiValue::enum_named(variable_type_to_wire(var_def.var_type)),
+                    );
+
+                    let mut entries = Vec::new();
+                    for (mode_id, val) in &var_def.values_by_mode {
+                        let Some(&mg) = mode_key_to_guid.get(&(col_name.clone(), mode_id.clone()))
+                        else {
+                            continue;
+                        };
+                        let mut em = BTreeMap::new();
+                        em.insert("modeID".to_owned(), guid_to_kiwi(mg));
+                        em.insert(
+                            "variableData".to_owned(),
+                            variable_value_to_kiwi(val, var_def.var_type, &var_pair_to_guid),
+                        );
+                        entries.push(KiwiValue::Object(em));
+                    }
+                    let mut vdv = BTreeMap::new();
+                    vdv.insert("entries".to_owned(), KiwiValue::Array(entries));
+                    v_nc.insert("variableDataValues".to_owned(), KiwiValue::Object(vdv));
+                    let var_plugins = preserved
+                        .and_then(|p| p.plugin_data.get(&vg))
+                        .cloned()
+                        .unwrap_or_default();
+                    emit_plugin_and_shared_data(
+                        &mut v_nc,
+                        var_plugins,
+                        preserved.and_then(|p| p.shared_plugin_data.get(&vg)),
+                        schema,
+                    );
+                    apply_preserved_unmodeled(&mut v_nc, preserved, vg, false, schema);
+                    emit_raw_records_for_guid(
+                        schema,
+                        preserved,
+                        vg,
+                        KiwiValue::Object(v_nc),
+                        &mut node_changes,
+                    );
+                    emitted_guids.insert(vg);
+                }
+            }
+
+            // Emit SharedStyle records
+            for (style_name, style) in &doc.styles {
+                let sg = style_name_to_guid[style_name];
+                if let Some(raw_style) = raw_node_change_for(schema, preserved, sg)
+                    && style_matches_raw_nc(
+                        style,
+                        &raw_style,
+                        &var_guid_to_token,
+                        wire_to_sha256,
+                        &resolve_var_guid,
+                    )
+                {
+                    internal_idx += 1;
+                    emit_raw_records_for_guid(schema, preserved, sg, raw_style, &mut node_changes);
+                    emitted_guids.insert(sg);
+                    continue;
+                }
+                let mut s_nc = BTreeMap::new();
+                s_nc.insert("guid".to_owned(), guid_to_kiwi(sg));
+                s_nc.insert("phase".to_owned(), KiwiValue::enum_named("CREATED"));
+                let mut spi = BTreeMap::new();
+                spi.insert("guid".to_owned(), guid_to_kiwi(internal_canvas_guid));
+                spi.insert(
+                    "position".to_owned(),
+                    KiwiValue::String(fractional_position(internal_idx)),
+                );
+                internal_idx += 1;
+                s_nc.insert("parentIndex".to_owned(), KiwiValue::Object(spi));
+                let (node_type, style_type) = match style.kind {
+                    SharedStyleKind::Paint => ("RECTANGLE", "FILL"),
+                    SharedStyleKind::Text => ("TEXT", "TEXT"),
+                    SharedStyleKind::Effect => ("RECTANGLE", "EFFECT"),
+                    SharedStyleKind::Grid => ("FRAME", "GRID"),
+                };
+                s_nc.insert("type".to_owned(), KiwiValue::enum_named(node_type));
+                s_nc.insert("styleType".to_owned(), KiwiValue::enum_named(style_type));
+                s_nc.insert("name".to_owned(), KiwiValue::String(style.name.clone()));
+                s_nc.insert("internalOnly".to_owned(), KiwiValue::Bool(true));
+                if !style.paints.is_empty() {
+                    let kp: Vec<KiwiValue> = style
+                        .paints
+                        .iter()
+                        .map(|p| paint_to_kiwi(p, schema, &resolve_var_guid, &sha256_to_wire))
+                        .collect();
+                    s_nc.insert("fillPaints".to_owned(), KiwiValue::Array(kp));
+                }
+                if let Some(ts) = &style.text_style {
+                    s_nc.insert("fontName".to_owned(), font_name_to_kiwi(&ts.font));
+                    s_nc.insert("fontSize".to_owned(), KiwiValue::Float(ts.font_size));
+                    s_nc.insert("lineHeight".to_owned(), line_height_to_kiwi(ts.line_height));
+                    s_nc.insert(
+                        "letterSpacing".to_owned(),
+                        letter_spacing_to_kiwi(ts.letter_spacing),
+                    );
+                    if ts.text_case != TextCase::Original {
+                        s_nc.insert(
+                            "textCase".to_owned(),
+                            KiwiValue::enum_named(text_case_to_wire(ts.text_case)),
+                        );
+                    }
+                    if ts.decoration != TextDecoration::None {
+                        s_nc.insert(
+                            "textDecoration".to_owned(),
+                            KiwiValue::enum_named(text_decoration_to_wire(ts.decoration)),
+                        );
+                    }
+                    emit_ot_features(&mut s_nc, &ts.opentype_features, schema);
+                }
+                if !style.effects.is_empty() {
+                    let ke: Vec<KiwiValue> = style
+                        .effects
+                        .iter()
+                        .map(|e| effect_to_kiwi(e, schema))
+                        .collect();
+                    s_nc.insert("effects".to_owned(), KiwiValue::Array(ke));
+                }
+                let style_plugins = preserved
+                    .and_then(|p| p.plugin_data.get(&sg))
+                    .cloned()
+                    .unwrap_or_default();
+                emit_plugin_and_shared_data(
+                    &mut s_nc,
+                    style_plugins,
+                    preserved.and_then(|p| p.shared_plugin_data.get(&sg)),
+                    schema,
+                );
+                apply_preserved_unmodeled(&mut s_nc, preserved, sg, false, schema);
+                emit_raw_records_for_guid(
+                    schema,
+                    preserved,
+                    sg,
+                    KiwiValue::Object(s_nc),
+                    &mut node_changes,
+                );
+                emitted_guids.insert(sg);
+            }
+        }
+
+        // 4. Re-emit non-IR wire records (REMOVED tombstones & unrecognized internal-canvas records).
+        if let Some(p) = preserved {
+            let mut known_projected_guids: BTreeSet<WireGuid> = BTreeSet::new();
+            known_projected_guids.extend(p.source_to_wire.values().copied());
+            for (k, &g) in &p.resource_guids {
+                if k == "document"
+                    || k == "internal_canvas"
+                    || k.starts_with("collection:")
+                    || k.starts_with("variable:")
+                    || k.starts_with("style:")
+                {
+                    known_projected_guids.insert(g);
+                }
+            }
+            for (&raw_guid, raw_val) in &p.raw_node_changes {
+                if emitted_guids.contains(&raw_guid) {
+                    continue;
+                }
+                let mut pushed_any = false;
+                for raw_json in raw_nc_records(raw_val) {
+                    let is_removed = raw_json.get("phase").and_then(serde_json::Value::as_str)
+                        == Some("REMOVED");
+                    if !is_removed && known_projected_guids.contains(&raw_guid) {
+                        continue;
+                    }
+                    if let Ok(raw_nc) = json_to_kiwi_for_type(
+                        schema,
+                        &KiwiFieldType::Named("NodeChange".to_owned()),
+                        raw_json,
+                        0,
+                    ) {
+                        node_changes.push(raw_nc);
+                        pushed_any = true;
+                    }
+                }
+                if pushed_any {
+                    emitted_guids.insert(raw_guid);
+                }
+            }
+        }
+
+        let mut message = BTreeMap::new();
+        message.insert("type".to_owned(), KiwiValue::enum_named("NODE_CHANGES"));
+        message.insert("sessionID".to_owned(), KiwiValue::Uint(0));
+        message.insert("ackID".to_owned(), KiwiValue::Uint(0));
+        message.insert("nodeChanges".to_owned(), KiwiValue::Array(node_changes));
+        if !blobs.blobs.is_empty() {
+            message.insert("blobs".to_owned(), blobs.into_kiwi_array());
+        }
+
+        let message_val = KiwiValue::Object(message);
+        let est_encoded = estimate_kiwi_encoded_bytes(&message_val);
+        let mut export_res = budget.try_reserve(est_encoded)?;
+        let encoded = encode_message(schema, "Message", &message_val)?;
+        export_res.resize(encoded.len())?;
+        drop(message_val);
+        drop(blobs_reservation);
+        (encoded, export_res)
+    };
+    drop(owned_schema);
+
+    let canvas_fig = encode_fig_container_with_budget(
         FigContainerKind::Design,
         container_version,
         schema_raw_bytes,
         &data_raw,
+        budget,
     )?;
+    drop(data_raw);
+    export_reservation.resize(canvas_fig.len())?;
 
     let bg = effective_pages
         .first()
@@ -5052,6 +7615,11 @@ pub fn compile_fig(
     });
     let meta_bytes = serde_json::to_vec(&meta_json)
         .map_err(|err| DesignError::Codec(format!("failed to serialize meta.json: {err}")))?;
+    reserve_additional(
+        budget,
+        &mut export_reservation,
+        meta_bytes.len().saturating_add(MINIMAL_THUMBNAIL_PNG.len()),
+    )?;
 
     let mut zip_entries = BTreeMap::new();
     zip_entries.insert(
@@ -5076,15 +7644,56 @@ pub fn compile_fig(
         },
     );
     for (hash, data) in &assets.blobs {
-        let key = format!("images/{}", hash.to_ascii_lowercase());
-        zip_entries.insert(
-            key,
-            ZipWriteEntry {
-                data: data.clone(),
-                deflate: false,
-            },
-        );
+        let lower = hash.to_ascii_lowercase();
+        if let Some(wire_keys) = sha256_to_wire_all.get(&lower) {
+            for wire_key in wire_keys {
+                reserve_additional(budget, &mut export_reservation, data.len())?;
+                zip_entries.insert(
+                    format!("images/{wire_key}"),
+                    ZipWriteEntry {
+                        data: data.clone(),
+                        deflate: false,
+                    },
+                );
+            }
+        } else {
+            reserve_additional(budget, &mut export_reservation, data.len())?;
+            zip_entries.insert(
+                format!("images/{lower}"),
+                ZipWriteEntry {
+                    data: data.clone(),
+                    deflate: false,
+                },
+            );
+        }
+    }
+    if let Some(p) = preserved {
+        for (video_path, bytes_b64) in &p.preserved_videos {
+            let est_decoded = (bytes_b64.len() / 4).saturating_mul(3).saturating_add(3);
+            if est_decoded > budget.remaining_bytes() {
+                return Err(DesignError::LimitExceeded {
+                    limit: "MAX_PEAK_REQUEST_BYTES",
+                    actual: budget.current_bytes().saturating_add(est_decoded) as u64,
+                    max: budget.limit_bytes() as u64,
+                });
+            }
+            let bytes = BASE64_STANDARD.decode(bytes_b64).map_err(|err| {
+                DesignError::Codec(format!(
+                    "invalid preserved video base64 for `{video_path}`: {err}"
+                ))
+            })?;
+            reserve_additional(budget, &mut export_reservation, bytes.len())?;
+            zip_entries.insert(
+                video_path.clone(),
+                ZipWriteEntry {
+                    data: bytes,
+                    deflate: false,
+                },
+            );
+        }
     }
 
-    write_zip_archive(&zip_entries)
+    let zip_out = write_zip_archive_with_budget(&zip_entries, budget)?;
+    drop(zip_entries);
+    Ok(zip_out)
 }

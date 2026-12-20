@@ -2,11 +2,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use akort_design::error::DesignError;
 use akort_design::ir::{
-    AkDesignDocument, ColorRgba, InstanceOverride, LayoutBox, NodeId, NodeKind, NodeRecord,
-    OccurrenceId, OverrideValue, PageMeta, Paint, PaintKind, SourceId, TextData, Transform2D,
-    WireGuid,
+    AkDesignDocument, Align, AutoLayout, BlendMode, ColorRgba, ConstraintAxis, Constraints,
+    CornerRadii, Effect, EffectKind, GridPlacement, InstanceOverride, Justify, LayoutBox,
+    LayoutMode, NodeId, NodeKind, NodeRecord, OccurrenceId, OverrideValue, Padding, PageMeta,
+    Paint, PaintKind, SizingMode, SourceId, Stroke, StrokeWeights, TextData, Transform2D, WireGuid,
 };
-use akort_design::limits::{MAX_EXPANDED_INSTANCES, MAX_INSTANCE_DEPTH};
+use akort_design::limits::{MAX_AST_DEPTH, MAX_EXPANDED_INSTANCES, MAX_INSTANCE_DEPTH};
 use akort_design::scene::{
     ancestors, disambiguate_source_id, emit_metadata_xml, expand_scene, expand_subtree, find_nodes,
     generate_order_keys, is_valid_order_key, mint_wire_guid, order_key_between, order_key_first,
@@ -292,9 +293,9 @@ fn recursive_instance_variant_override_expansion_and_guards() {
     }
 
     let expanded = expand_scene(&doc, &NodeId::new("page-1")).expect("expand scene");
-    let label_occ = OccurrenceId::new("screen/hero-card/cta/label");
-    let icon_occ = OccurrenceId::new("screen/hero-card/cta/icon");
-    let cta_occ = OccurrenceId::new("screen/hero-card/cta");
+    let label_occ = OccurrenceId::new("screen/hero-card/card-cta/label-lg");
+    let icon_occ = OccurrenceId::new("screen/hero-card/card-cta/icon-lg");
+    let cta_occ = OccurrenceId::new("screen/hero-card/card-cta");
 
     assert_eq!(
         expanded[&label_occ]
@@ -529,4 +530,797 @@ fn subtree_queries_and_metadata_xml_escaping_and_depth() {
         emit_metadata_xml(&doc, &layout, Some(&NodeId::new("does-not-exist")), None),
         Err(DesignError::NotFound(_))
     ));
+}
+
+#[test]
+fn instance_inherits_component_layout_and_style_while_preserving_overrides() {
+    let comp_fill = Paint {
+        kind: PaintKind::Solid {
+            color: ColorRgba::new(1.0, 0.0, 0.0, 1.0),
+            token_ref: None,
+        },
+        ..Paint::default()
+    };
+    let inst_fill = Paint {
+        kind: PaintKind::Solid {
+            color: ColorRgba::new(0.0, 0.0, 1.0, 1.0),
+            token_ref: None,
+        },
+        ..Paint::default()
+    };
+    let comp_auto_layout = AutoLayout {
+        mode: LayoutMode::Vertical,
+        justify: Justify::SpaceBetween,
+        align_items: Align::Center,
+        gap: 12.0,
+        padding: Padding::uniform(16.0),
+        ..AutoLayout::default()
+    };
+    let comp_stroke = Stroke {
+        weight: 2.0,
+        ..Stroke::default()
+    };
+    let comp_stroke_weights = StrokeWeights {
+        top: 1.0,
+        right: 2.0,
+        bottom: 3.0,
+        left: 4.0,
+    };
+    let comp_effect = Effect {
+        visible: true,
+        blend_mode: BlendMode::Normal,
+        kind: EffectKind::LayerBlur { radius: 8.0 },
+    };
+
+    let mut comp = make_node("comp-card", NodeKind::Component, "Card");
+    comp.auto_layout = Some(comp_auto_layout.clone());
+    comp.fills = vec![comp_fill.clone()];
+    comp.strokes = vec![comp_stroke.clone()];
+    comp.stroke_weights = Some(comp_stroke_weights);
+    comp.effects = vec![comp_effect.clone()];
+    comp.clips_content = true;
+    comp.corner_radii = CornerRadii::uniform(12.0);
+    comp.corner_smoothing = 0.6;
+    comp.width = 320.0;
+    comp.height = 180.0;
+    comp.min_width = Some(200.0);
+    comp.max_width = Some(600.0);
+    comp.min_height = Some(100.0);
+    comp.max_height = Some(400.0);
+
+    let mut inst_inherit = make_node("inst-inherit", NodeKind::Instance, "Inherited");
+    inst_inherit.parent = Some(NodeId::new("page-1"));
+    inst_inherit.component_id = Some(NodeId::new("comp-card"));
+    inst_inherit.transform = Transform2D {
+        m02: 40.0,
+        m12: 80.0,
+        ..Transform2D::identity()
+    };
+    inst_inherit.width = 420.0;
+    inst_inherit.layout_sizing_h = SizingMode::Fill;
+    inst_inherit.layout_sizing_v = SizingMode::Hug;
+    inst_inherit.layout_grow = 1.0;
+    inst_inherit.align_self = Some(Align::Stretch);
+    inst_inherit.layout_positioning_absolute = true;
+    inst_inherit.grid_placement = Some(GridPlacement {
+        row: Some(2),
+        col: Some(1),
+        row_span: 1,
+        col_span: 2,
+    });
+    inst_inherit.constraints = Constraints {
+        horizontal: ConstraintAxis::Stretch,
+        vertical: ConstraintAxis::Max,
+    };
+    inst_inherit.rotation = 15.0;
+    inst_inherit.opacity = 0.75;
+
+    let mut inst_override = make_node("inst-override", NodeKind::Instance, "Override");
+    inst_override.parent = Some(NodeId::new("page-1"));
+    inst_override.component_id = Some(NodeId::new("comp-card"));
+    inst_override.fills = vec![inst_fill.clone()];
+
+    let mut outer_comp = make_node("outer-comp", NodeKind::Component, "Outer");
+    outer_comp.children = vec![NodeId::new("inner-inst")];
+    let mut inner_inst = make_node("inner-inst", NodeKind::Instance, "Inner");
+    inner_inst.parent = Some(NodeId::new("outer-comp"));
+    inner_inst.component_id = Some(NodeId::new("comp-card"));
+
+    let mut outer_inst = make_node("outer-inst", NodeKind::Instance, "OuterInst");
+    outer_inst.parent = Some(NodeId::new("page-1"));
+    outer_inst.component_id = Some(NodeId::new("outer-comp"));
+    outer_inst.instance_overrides = vec![InstanceOverride {
+        target_path: "inner-inst".to_owned(),
+        value: OverrideValue::Fills(Vec::new()),
+    }];
+
+    let mut doc = AkDesignDocument {
+        name: "Inherit".to_owned(),
+        pages: vec![PageMeta {
+            id: NodeId::new("page-1"),
+            name: "Main".to_owned(),
+            background: None,
+            root_children: vec![
+                NodeId::new("inst-inherit"),
+                NodeId::new("inst-override"),
+                NodeId::new("outer-inst"),
+            ],
+        }],
+        ..AkDesignDocument::default()
+    };
+    for n in [
+        comp,
+        inst_inherit,
+        inst_override,
+        outer_comp,
+        inner_inst,
+        outer_inst,
+    ] {
+        doc.nodes.insert(n.id.clone(), n);
+    }
+
+    let expanded = expand_scene(&doc, &NodeId::new("page-1")).expect("expand scene");
+    let eff = &expanded[&OccurrenceId::new("inst-inherit")].effective_node;
+    assert_eq!(eff.auto_layout.as_ref(), Some(&comp_auto_layout));
+    assert_eq!(eff.fills, vec![comp_fill]);
+    assert_eq!(eff.strokes, vec![comp_stroke]);
+    assert_eq!(eff.stroke_weights, Some(comp_stroke_weights));
+    assert_eq!(eff.effects, vec![comp_effect]);
+    assert!(eff.clips_content);
+    assert_eq!(eff.corner_radii, CornerRadii::uniform(12.0));
+    assert_eq!(eff.corner_smoothing, 0.6);
+    assert_eq!(eff.width, 420.0);
+    assert_eq!(eff.height, 180.0);
+    assert_eq!(eff.min_width, Some(200.0));
+    assert_eq!(eff.max_width, Some(600.0));
+    assert_eq!(eff.min_height, Some(100.0));
+    assert_eq!(eff.max_height, Some(400.0));
+    assert_eq!(eff.transform.m02, 40.0);
+    assert_eq!(eff.transform.m12, 80.0);
+    assert_eq!(eff.layout_sizing_h, SizingMode::Fill);
+    assert_eq!(eff.layout_sizing_v, SizingMode::Hug);
+    assert_eq!(eff.layout_grow, 1.0);
+    assert_eq!(eff.align_self, Some(Align::Stretch));
+    assert!(eff.layout_positioning_absolute);
+    assert_eq!(
+        eff.grid_placement,
+        Some(GridPlacement {
+            row: Some(2),
+            col: Some(1),
+            row_span: 1,
+            col_span: 2,
+        })
+    );
+    assert_eq!(
+        eff.constraints,
+        Constraints {
+            horizontal: ConstraintAxis::Stretch,
+            vertical: ConstraintAxis::Max,
+        }
+    );
+    assert_eq!(eff.rotation, 15.0);
+    assert_eq!(eff.opacity, 0.75);
+
+    let eff_override = &expanded[&OccurrenceId::new("inst-override")].effective_node;
+    assert_eq!(eff_override.fills, vec![inst_fill]);
+
+    let eff_cleared = &expanded[&OccurrenceId::new("outer-inst/inner-inst")].effective_node;
+    assert!(eff_cleared.fills.is_empty());
+}
+
+#[test]
+fn slot_fill_substitution_unfilled_filled_nested_and_empty_default() {
+    let mut modal = make_node("modal-comp", NodeKind::Component, "Modal");
+    modal.children = vec![NodeId::new("header-def"), NodeId::new("body-wrap")];
+
+    let mut header_def = make_node("header-def", NodeKind::Text, "Default Header");
+    header_def.parent = Some(NodeId::new("modal-comp"));
+    header_def.slot_name = Some("header".to_owned());
+
+    let mut body_wrap = make_node("body-wrap", NodeKind::Frame, "BodyWrap");
+    body_wrap.parent = Some(NodeId::new("modal-comp"));
+    body_wrap.children = vec![NodeId::new("body-def-1"), NodeId::new("body-def-2")];
+
+    let mut body_def_1 = make_node("body-def-1", NodeKind::Text, "Default Body 1");
+    body_def_1.parent = Some(NodeId::new("body-wrap"));
+    body_def_1.slot_name = Some("body".to_owned());
+
+    let mut body_def_2 = make_node("body-def-2", NodeKind::Text, "Default Body 2");
+    body_def_2.parent = Some(NodeId::new("body-wrap"));
+    body_def_2.slot_name = Some("body".to_owned());
+
+    let mut modal_unfilled = make_node("modal-unfilled", NodeKind::Instance, "Unfilled");
+    modal_unfilled.parent = Some(NodeId::new("page-1"));
+    modal_unfilled.component_id = Some(NodeId::new("modal-comp"));
+
+    let mut modal_filled = make_node("modal-filled", NodeKind::Instance, "Filled");
+    modal_filled.parent = Some(NodeId::new("page-1"));
+    modal_filled.component_id = Some(NodeId::new("modal-comp"));
+    modal_filled.children = vec![
+        NodeId::new("fill-b1"),
+        NodeId::new("fill-b2"),
+        NodeId::new("fill-b1"),
+        NodeId::new("fill-footer"),
+    ];
+
+    let mut fill_b1 = make_node("fill-b1", NodeKind::Text, "Custom Body 1");
+    fill_b1.parent = Some(NodeId::new("modal-filled"));
+    fill_b1.slot_name = Some("body".to_owned());
+
+    let mut fill_b2 = make_node("fill-b2", NodeKind::Text, "Custom Body 2");
+    fill_b2.parent = Some(NodeId::new("modal-filled"));
+    fill_b2.slot_name = Some("body".to_owned());
+
+    let mut fill_footer = make_node("fill-footer", NodeKind::Text, "Custom Footer");
+    fill_footer.parent = Some(NodeId::new("modal-filled"));
+    fill_footer.slot_name = Some("footer".to_owned());
+
+    let mut doc = AkDesignDocument {
+        name: "Slots".to_owned(),
+        pages: vec![PageMeta {
+            id: NodeId::new("page-1"),
+            name: "Main".to_owned(),
+            background: None,
+            root_children: vec![NodeId::new("modal-unfilled"), NodeId::new("modal-filled")],
+        }],
+        ..AkDesignDocument::default()
+    };
+    for n in [
+        modal,
+        header_def,
+        body_wrap,
+        body_def_1,
+        body_def_2,
+        modal_unfilled,
+        modal_filled,
+        fill_b1,
+        fill_b2,
+        fill_footer,
+    ] {
+        doc.nodes.insert(n.id.clone(), n);
+    }
+
+    let expanded = expand_scene(&doc, &NodeId::new("page-1")).expect("expand scene");
+
+    assert_eq!(
+        expanded[&OccurrenceId::new("modal-unfilled/body-wrap")].children,
+        vec![
+            OccurrenceId::new("modal-unfilled/body-wrap/body-def-1"),
+            OccurrenceId::new("modal-unfilled/body-wrap/body-def-2"),
+        ]
+    );
+
+    assert!(expanded.contains_key(&OccurrenceId::new("modal-filled/header-def")));
+    assert!(!expanded.contains_key(&OccurrenceId::new("modal-filled/body-wrap/body-def-1")));
+    assert!(!expanded.contains_key(&OccurrenceId::new("modal-filled/body-wrap/body-def-2")));
+    assert_eq!(
+        expanded[&OccurrenceId::new("modal-filled/body-wrap")].children,
+        vec![
+            OccurrenceId::new("modal-filled/body-wrap/fill-b1"),
+            OccurrenceId::new("modal-filled/body-wrap/fill-b2"),
+            OccurrenceId::new("modal-filled/body-wrap/fill-b1#2"),
+        ]
+    );
+    assert_eq!(
+        expanded[&OccurrenceId::new("modal-filled")].children,
+        vec![
+            OccurrenceId::new("modal-filled/header-def"),
+            OccurrenceId::new("modal-filled/body-wrap"),
+            OccurrenceId::new("modal-filled/fill-footer"),
+        ]
+    );
+}
+
+#[test]
+fn occurrence_id_uses_node_id_when_source_id_differs() {
+    let mut root = make_node("node-root-id", NodeKind::Frame, "Root");
+    root.source_id = Some(SourceId::new("pretty-root").expect("sid"));
+    root.parent = Some(NodeId::new("page-1"));
+    root.children = vec![NodeId::new("node-leaf-id")];
+
+    let mut leaf = make_node("node-leaf-id", NodeKind::Text, "Leaf");
+    leaf.source_id = Some(SourceId::new("pretty-leaf").expect("sid"));
+    leaf.parent = Some(NodeId::new("node-root-id"));
+
+    let mut doc = AkDesignDocument {
+        name: "Keyspace".to_owned(),
+        pages: vec![PageMeta {
+            id: NodeId::new("page-1"),
+            name: "Main".to_owned(),
+            background: None,
+            root_children: vec![NodeId::new("node-root-id")],
+        }],
+        ..AkDesignDocument::default()
+    };
+    doc.nodes.insert(root.id.clone(), root);
+    doc.nodes.insert(leaf.id.clone(), leaf);
+
+    let expanded = expand_scene(&doc, &NodeId::new("page-1")).expect("expand scene");
+    assert!(expanded.contains_key(&OccurrenceId::new("node-root-id")));
+    assert!(expanded.contains_key(&OccurrenceId::new("node-root-id/node-leaf-id")));
+    assert!(!expanded.contains_key(&OccurrenceId::new("pretty-root")));
+    assert!(!expanded.contains_key(&OccurrenceId::new("pretty-root/pretty-leaf")));
+
+    let mut layout = BTreeMap::new();
+    layout.insert(
+        OccurrenceId::new("node-root-id/node-leaf-id"),
+        LayoutBox {
+            x: 12.0,
+            y: 34.0,
+            width: 56.0,
+            height: 78.0,
+            ..LayoutBox::default()
+        },
+    );
+    let xml =
+        emit_metadata_xml(&doc, &layout, Some(&NodeId::new("node-leaf-id")), None).expect("xml");
+    assert!(
+        xml.contains(
+            r#"<text id="pretty-leaf" name="Leaf" x="12" y="34" width="56" height="78"/>"#
+        ),
+        "unexpected xml:\n{xml}"
+    );
+}
+
+#[test]
+fn total_visits_and_max_ast_depth_limits_enforced() {
+    // Colliding repeated child edges still hit MAX_EXPANDED_INSTANCES via total_visits.
+    let mut fan_doc = AkDesignDocument::default();
+    for lvl in 0..14usize {
+        let mut comp = make_node(&format!("cf-{lvl}"), NodeKind::Component, "Lvl");
+        if lvl + 1 < 14 {
+            let sub_id = format!("sub-{lvl}");
+            comp.children = vec![NodeId::new(&sub_id), NodeId::new(&sub_id)];
+            let mut inst = make_node(&sub_id, NodeKind::Instance, "Sub");
+            inst.parent = Some(comp.id.clone());
+            inst.component_id = Some(NodeId::new(format!("cf-{}", lvl + 1)));
+            fan_doc.nodes.insert(inst.id.clone(), inst);
+        }
+        fan_doc.nodes.insert(comp.id.clone(), comp);
+    }
+    let mut fan_root = make_node("cf-root", NodeKind::Instance, "Root");
+    fan_root.component_id = Some(NodeId::new("cf-0"));
+    fan_doc.nodes.insert(fan_root.id.clone(), fan_root);
+    assert!(matches!(
+        expand_subtree(&fan_doc, &NodeId::new("cf-root")),
+        Err(DesignError::LimitExceeded {
+            limit: "MAX_EXPANDED_INSTANCES",
+            max,
+            ..
+        }) if max == MAX_EXPANDED_INSTANCES as u64
+    ));
+
+    let total_nodes = MAX_AST_DEPTH + 2;
+    let mut deep_doc = AkDesignDocument {
+        name: "Deep".to_owned(),
+        pages: vec![PageMeta {
+            id: NodeId::new("page-1"),
+            name: "Main".to_owned(),
+            background: None,
+            root_children: vec![NodeId::new("d-0")],
+        }],
+        ..AkDesignDocument::default()
+    };
+    for i in 0..total_nodes {
+        let id = format!("d-{i}");
+        let mut node = make_node(&id, NodeKind::Frame, &id);
+        node.parent = if i == 0 {
+            Some(NodeId::new("page-1"))
+        } else {
+            Some(NodeId::new(format!("d-{}", i - 1)))
+        };
+        if i + 1 < total_nodes {
+            node.children = vec![NodeId::new(format!("d-{}", i + 1))];
+        }
+        deep_doc.nodes.insert(node.id.clone(), node);
+    }
+    let deepest_id = NodeId::new(format!("d-{}", total_nodes - 1));
+
+    assert!(matches!(
+        expand_scene(&deep_doc, &NodeId::new("page-1")),
+        Err(DesignError::LimitExceeded {
+            limit: "MAX_AST_DEPTH",
+            max,
+            ..
+        }) if max == MAX_AST_DEPTH as u64
+    ));
+    assert!(matches!(
+        validate_tree(&deep_doc),
+        Err(DesignError::LimitExceeded {
+            limit: "MAX_AST_DEPTH",
+            max,
+            ..
+        }) if max == MAX_AST_DEPTH as u64
+    ));
+    assert!(matches!(
+        subtree_ids(&deep_doc, &NodeId::new("d-0")),
+        Err(DesignError::LimitExceeded {
+            limit: "MAX_AST_DEPTH",
+            max,
+            ..
+        }) if max == MAX_AST_DEPTH as u64
+    ));
+    assert!(matches!(
+        ancestors(&deep_doc, &deepest_id),
+        Err(DesignError::LimitExceeded {
+            limit: "MAX_AST_DEPTH",
+            max,
+            ..
+        }) if max == MAX_AST_DEPTH as u64
+    ));
+    assert!(matches!(
+        emit_metadata_xml(&deep_doc, &BTreeMap::new(), Some(&NodeId::new("d-0")), None),
+        Err(DesignError::LimitExceeded {
+            limit: "MAX_AST_DEPTH",
+            max,
+            ..
+        }) if max == MAX_AST_DEPTH as u64
+    ));
+    assert!(matches!(
+        emit_metadata_xml(&deep_doc, &BTreeMap::new(), Some(&deepest_id), Some(0)),
+        Err(DesignError::LimitExceeded {
+            limit: "MAX_AST_DEPTH",
+            max,
+            ..
+        }) if max == MAX_AST_DEPTH as u64
+    ));
+}
+
+#[test]
+fn validate_tree_rejects_duplicate_pages_shared_roots_and_invalid_instances() {
+    let mut doc = AkDesignDocument {
+        name: "Invariants".to_owned(),
+        pages: vec![PageMeta {
+            id: NodeId::new("page-1"),
+            name: "Main".to_owned(),
+            background: None,
+            root_children: vec![NodeId::new("root"), NodeId::new("inst")],
+        }],
+        ..AkDesignDocument::default()
+    };
+    let mut root = make_node("root", NodeKind::Frame, "Root");
+    root.parent = Some(NodeId::new("page-1"));
+    let comp = make_node("comp", NodeKind::Component, "Comp");
+    let mut inst = make_node("inst", NodeKind::Instance, "Inst");
+    inst.parent = Some(NodeId::new("page-1"));
+    inst.component_id = Some(NodeId::new("comp"));
+    for n in [root, comp, inst] {
+        doc.nodes.insert(n.id.clone(), n);
+    }
+    validate_tree(&doc).expect("valid doc");
+
+    let mut dup_page = doc.clone();
+    dup_page.pages.push(PageMeta {
+        id: NodeId::new("page-1"),
+        name: "Duplicate".to_owned(),
+        background: None,
+        root_children: Vec::new(),
+    });
+    assert!(matches!(
+        validate_tree(&dup_page),
+        Err(DesignError::Validation(_))
+    ));
+
+    let mut shared_root = doc.clone();
+    shared_root.pages.push(PageMeta {
+        id: NodeId::new("page-2"),
+        name: "Second".to_owned(),
+        background: None,
+        root_children: vec![NodeId::new("root")],
+    });
+    assert!(matches!(
+        validate_tree(&shared_root),
+        Err(DesignError::Validation(_))
+    ));
+
+    let mut dangling_inst = doc.clone();
+    dangling_inst
+        .nodes
+        .get_mut(&NodeId::new("inst"))
+        .expect("inst")
+        .component_id = Some(NodeId::new("missing-comp"));
+    assert!(matches!(
+        validate_tree(&dangling_inst),
+        Err(DesignError::Validation(_))
+    ));
+
+    let mut non_comp_inst = doc;
+    non_comp_inst
+        .nodes
+        .get_mut(&NodeId::new("inst"))
+        .expect("inst")
+        .component_id = Some(NodeId::new("root"));
+    assert!(matches!(
+        validate_tree(&non_comp_inst),
+        Err(DesignError::Validation(_))
+    ));
+}
+
+#[test]
+fn metadata_xml_strips_invalid_xml10_control_chars() {
+    let mut node = make_node(
+        "ctrl-node",
+        NodeKind::Text,
+        "Hello\u{0000}\u{0007}\u{000B}\u{001F}\u{FFFE} World\tOK",
+    );
+    node.parent = Some(NodeId::new("page-1"));
+    let mut doc = AkDesignDocument {
+        name: "Doc\u{0000}\u{0007}Title\u{000B}\u{001F}".to_owned(),
+        pages: vec![PageMeta {
+            id: NodeId::new("page-1"),
+            name: "Page\u{0001}One".to_owned(),
+            background: None,
+            root_children: vec![NodeId::new("ctrl-node")],
+        }],
+        ..AkDesignDocument::default()
+    };
+    doc.nodes.insert(node.id.clone(), node);
+
+    let xml = emit_metadata_xml(&doc, &BTreeMap::new(), None, None).expect("emit xml");
+    for bad in [
+        '\u{0000}', '\u{0001}', '\u{0007}', '\u{000B}', '\u{001F}', '\u{FFFE}',
+    ] {
+        assert!(!xml.contains(bad), "disallowed XML char {bad:?} in:\n{xml}");
+    }
+    assert!(xml.contains(r#"<document name="DocTitle">"#), "xml:\n{xml}");
+    assert!(
+        xml.contains(r#"<page id="page-1" name="PageOne">"#),
+        "xml:\n{xml}"
+    );
+    assert!(
+        xml.contains("name=\"Hello World\tOK\""),
+        "expected preserved valid chars in:\n{xml}"
+    );
+    roxmltree::Document::parse(&xml).expect("sanitized XML must be well-formed XML 1.0");
+}
+
+#[test]
+fn metadata_xml_resolves_nested_selection_occurrence_path() {
+    let mut header = make_node("header", NodeKind::Frame, "Header");
+    header.parent = Some(NodeId::new("page-1"));
+    header.children = vec![NodeId::new("title")];
+
+    let mut title = make_node("title", NodeKind::Text, "Title");
+    title.parent = Some(NodeId::new("header"));
+    title.children = vec![NodeId::new("nested-badge")];
+
+    let mut badge = make_node("nested-badge", NodeKind::Rectangle, "Badge");
+    badge.parent = Some(NodeId::new("title"));
+
+    let orphan_leaf = make_node("orphan-leaf", NodeKind::Rectangle, "Orphan");
+
+    let mut doc = AkDesignDocument {
+        name: "NestedXml".to_owned(),
+        pages: vec![PageMeta {
+            id: NodeId::new("page-1"),
+            name: "Main".to_owned(),
+            background: None,
+            root_children: vec![NodeId::new("header")],
+        }],
+        ..AkDesignDocument::default()
+    };
+    for n in [header, title, badge, orphan_leaf] {
+        doc.nodes.insert(n.id.clone(), n);
+    }
+
+    let mut layout = BTreeMap::new();
+    layout.insert(
+        OccurrenceId::new("header/title"),
+        LayoutBox {
+            x: 48.0,
+            y: 18.5,
+            width: 200.0,
+            height: 28.0,
+            ..LayoutBox::default()
+        },
+    );
+    layout.insert(
+        OccurrenceId::new("header/title/nested-badge"),
+        LayoutBox {
+            x: 256.0,
+            y: 20.0,
+            width: 12.0,
+            height: 12.0,
+            ..LayoutBox::default()
+        },
+    );
+    layout.insert(
+        OccurrenceId::new("expanded-host/orphan-leaf"),
+        LayoutBox {
+            x: 10.0,
+            y: 20.0,
+            width: 30.0,
+            height: 40.0,
+            ..LayoutBox::default()
+        },
+    );
+
+    let xml =
+        emit_metadata_xml(&doc, &layout, Some(&NodeId::new("title")), None).expect("emit xml");
+    assert!(
+        xml.contains(r#"<text id="title" name="Title" x="48" y="18.5" width="200" height="28">"#),
+        "expected computed layout bounds for nested title:\n{xml}"
+    );
+    assert!(
+        xml.contains(
+            r#"<rect id="nested-badge" name="Badge" x="256" y="20" width="12" height="12"/>"#
+        ),
+        "expected computed layout bounds for nested badge:\n{xml}"
+    );
+
+    let orphan_xml = emit_metadata_xml(&doc, &layout, Some(&NodeId::new("orphan-leaf")), None)
+        .expect("emit orphan xml");
+    assert!(
+        orphan_xml.contains(
+            r#"<rect id="orphan-leaf" name="Orphan" x="10" y="20" width="30" height="40"/>"#
+        ),
+        "expected suffix fallback layout bounds:\n{orphan_xml}"
+    );
+}
+
+#[test]
+fn explicit_empty_slot_override_suppresses_default_and_ignores_variant_matching() {
+    let mut modal_set = make_node("modal-set", NodeKind::ComponentSet, "ModalSet");
+    modal_set.children = vec![NodeId::new("modal-sm"), NodeId::new("modal-lg")];
+
+    let mut modal_sm = make_node("modal-sm", NodeKind::Component, "slot:body=Small");
+    modal_sm.parent = Some(NodeId::new("modal-set"));
+
+    let mut modal_lg = make_node("modal-lg", NodeKind::Component, "slot:body=Large");
+    modal_lg.parent = Some(NodeId::new("modal-set"));
+    modal_lg.children = vec![NodeId::new("header-def"), NodeId::new("body-wrap")];
+
+    let mut header_def = make_node("header-def", NodeKind::Text, "Default Header");
+    header_def.parent = Some(NodeId::new("modal-lg"));
+    header_def.slot_name = Some("header".to_owned());
+
+    let mut body_wrap = make_node("body-wrap", NodeKind::Frame, "BodyWrap");
+    body_wrap.parent = Some(NodeId::new("modal-lg"));
+    body_wrap.children = vec![NodeId::new("body-def-1"), NodeId::new("body-def-2")];
+
+    let mut body_def_1 = make_node("body-def-1", NodeKind::Text, "Default Body 1");
+    body_def_1.parent = Some(NodeId::new("body-wrap"));
+    body_def_1.slot_name = Some("body".to_owned());
+
+    let mut body_def_2 = make_node("body-def-2", NodeKind::Text, "Default Body 2");
+    body_def_2.parent = Some(NodeId::new("body-wrap"));
+    body_def_2.slot_name = Some("body".to_owned());
+
+    let mut modal_cleared = make_node("modal-cleared", NodeKind::Instance, "Cleared");
+    modal_cleared.parent = Some(NodeId::new("page-1"));
+    modal_cleared.component_id = Some(NodeId::new("modal-set"));
+    modal_cleared.instance_overrides = vec![
+        InstanceOverride {
+            target_path: "slot:body".to_owned(),
+            value: OverrideValue::Property(serde_json::json!("Large")),
+        },
+        InstanceOverride {
+            target_path: "__akort_empty_slot__:body".to_owned(),
+            value: OverrideValue::Property(serde_json::Value::Array(Vec::new())),
+        },
+    ];
+
+    let mut doc = AkDesignDocument {
+        name: "EmptySlot".to_owned(),
+        pages: vec![PageMeta {
+            id: NodeId::new("page-1"),
+            name: "Main".to_owned(),
+            background: None,
+            root_children: vec![NodeId::new("modal-cleared")],
+        }],
+        ..AkDesignDocument::default()
+    };
+    for n in [
+        modal_set,
+        modal_sm,
+        modal_lg,
+        header_def,
+        body_wrap,
+        body_def_1,
+        body_def_2,
+        modal_cleared,
+    ] {
+        doc.nodes.insert(n.id.clone(), n);
+    }
+
+    let expanded = expand_scene(&doc, &NodeId::new("page-1")).expect("expand scene");
+    assert_eq!(
+        expanded[&OccurrenceId::new("modal-cleared")].component_id,
+        Some(NodeId::new("modal-lg"))
+    );
+    assert!(expanded.contains_key(&OccurrenceId::new("modal-cleared/header-def")));
+    assert!(!expanded.contains_key(&OccurrenceId::new("modal-cleared/body-wrap/body-def-1")));
+    assert!(!expanded.contains_key(&OccurrenceId::new("modal-cleared/body-wrap/body-def-2")));
+    assert!(
+        expanded[&OccurrenceId::new("modal-cleared/body-wrap")]
+            .children
+            .is_empty()
+    );
+}
+
+#[test]
+fn metadata_xml_resolves_nested_slot_fill_and_child_expanded_paths() {
+    let mut instance = make_node("instance", NodeKind::Instance, "Instance");
+    instance.parent = Some(NodeId::new("page-1"));
+    instance.children = vec![NodeId::new("fill")];
+
+    let mut fill = make_node("fill", NodeKind::Frame, "Fill");
+    fill.parent = Some(NodeId::new("instance"));
+    fill.slot_name = Some("body".to_owned());
+    fill.children = vec![NodeId::new("fill-badge")];
+
+    let mut fill_badge = make_node("fill-badge", NodeKind::Rectangle, "FillBadge");
+    fill_badge.parent = Some(NodeId::new("fill"));
+
+    let mut doc = AkDesignDocument {
+        name: "NestedSlotXml".to_owned(),
+        pages: vec![PageMeta {
+            id: NodeId::new("page-1"),
+            name: "Main".to_owned(),
+            background: None,
+            root_children: vec![NodeId::new("instance")],
+        }],
+        ..AkDesignDocument::default()
+    };
+    for n in [instance, fill, fill_badge] {
+        doc.nodes.insert(n.id.clone(), n);
+    }
+
+    let mut layout = BTreeMap::new();
+    layout.insert(
+        OccurrenceId::new("other/body/fill"),
+        LayoutBox {
+            x: 1.0,
+            y: 2.0,
+            width: 3.0,
+            height: 4.0,
+            ..LayoutBox::default()
+        },
+    );
+    layout.insert(
+        OccurrenceId::new("instance/body/fill"),
+        LayoutBox {
+            x: 24.0,
+            y: 60.0,
+            width: 280.0,
+            height: 96.0,
+            ..LayoutBox::default()
+        },
+    );
+    layout.insert(
+        OccurrenceId::new("instance/body/fill/fill-badge"),
+        LayoutBox {
+            x: 40.0,
+            y: 72.0,
+            width: 16.0,
+            height: 16.0,
+            ..LayoutBox::default()
+        },
+    );
+
+    let fill_xml =
+        emit_metadata_xml(&doc, &layout, Some(&NodeId::new("fill")), None).expect("emit fill xml");
+    assert!(
+        fill_xml.contains(r#"<frame id="fill" name="Fill" x="24" y="60" width="280" height="96">"#),
+        "expected expanded slot fill bounds:\n{fill_xml}"
+    );
+    assert!(
+        fill_xml.contains(
+            r#"<rect id="fill-badge" name="FillBadge" x="40" y="72" width="16" height="16"/>"#
+        ),
+        "expected expanded slot fill child bounds:\n{fill_xml}"
+    );
+
+    let inst_xml = emit_metadata_xml(&doc, &layout, Some(&NodeId::new("instance")), None)
+        .expect("emit instance xml");
+    assert!(
+        inst_xml.contains(r#"<frame id="fill" name="Fill" x="24" y="60" width="280" height="96">"#),
+        "expected instance subtree fill bounds:\n{inst_xml}"
+    );
+    assert!(
+        inst_xml.contains(
+            r#"<rect id="fill-badge" name="FillBadge" x="40" y="72" width="16" height="16"/>"#
+        ),
+        "expected instance subtree fill-badge bounds:\n{inst_xml}"
+    );
 }

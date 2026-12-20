@@ -4,15 +4,16 @@ use std::collections::BTreeMap;
 
 use akort_design::error::DesignError;
 use akort_design::ir::{
-    AkDesignDocument, CodeConnectEntry, CodeConnectLabel, ColorRgba, DiffKind,
-    DocumentColorProfile, NodeId, NodeKind, NodeRecord, PageMeta, Paint, PaintKind, SharedStyle,
-    SharedStyleKind, SourceId, TextData, TextStyle, VariableBindings, VariableCollection,
-    VariableDef, VariableMode, VariableType, VariableValue,
+    AkDesignDocument, CodeConnectEntry, CodeConnectLabel, ColorRgba, DerivedTextSnapshot, DiffKind,
+    DocumentColorProfile, InstanceOverride, NodeId, NodeKind, NodeRecord, OverrideValue, PageMeta,
+    Paint, PaintKind, PluginDataRecord, PreservedFigData, RawBlobRef, SharedStyle, SharedStyleKind,
+    SourceId, TextData, TextStyle, VariableBindings, VariableCollection, VariableDef, VariableMode,
+    VariableType, VariableValue, VectorData, WireGuid,
 };
 use akort_design::vcs::{
-    diff_documents, format_diff_ansi, format_diff_json, format_diff_markdown,
+    MergeEntityKey, diff_documents, format_diff_ansi, format_diff_json, format_diff_markdown,
     format_textconv_summary, gitattributes_snippet, gitconfig_snippet, merge_scenes,
-    validate_document_invariants,
+    stable_node_key, validate_document_invariants,
 };
 
 fn solid_paint(hex: &str, token_ref: Option<&str>) -> Paint {
@@ -399,7 +400,7 @@ fn diff_matches_nodes_by_source_id_across_node_id_renumbering() {
     let report = diff_documents(&base, &head);
     assert_eq!(report.changes.len(), 1);
     assert_eq!(report.changes[0].kind, DiffKind::PropertyChanged);
-    assert_eq!(report.changes[0].node_id, "dashboard.header");
+    assert_eq!(report.changes[0].node_id, "source:dashboard.header");
     assert_eq!(report.changes[0].property.as_deref(), Some("width"));
 }
 
@@ -525,7 +526,7 @@ fn merge_same_property_divergence_reports_crisp_conflict() {
     let result = merge_scenes(&base, &ours, &theirs).expect("merge returns candidate + conflict");
     assert_eq!(result.conflicts.len(), 1);
     let conflict = &result.conflicts[0];
-    assert_eq!(conflict.node_id, "dashboard.body");
+    assert_eq!(conflict.node_id, "source:dashboard.body");
     assert_eq!(conflict.property, "width");
     assert_eq!(conflict.base, serde_json::json!(1440.0));
     assert_eq!(conflict.ours, serde_json::json!(1024.0));
@@ -685,7 +686,7 @@ fn merge_conflicting_reparent_never_produces_cycle() {
         result
             .conflicts
             .iter()
-            .any(|c| c.property == "parent" && c.node_id == "dashboard.body")
+            .any(|c| c.property == "parent" && c.node_id == "source:dashboard.body")
     );
     validate_document_invariants(&result.document)
         .expect("post-merge document must be acyclic and valid");
@@ -861,7 +862,7 @@ fn merge_delete_vs_modify_emits_existence_conflict_with_valid_ir() {
         result
             .conflicts
             .iter()
-            .any(|c| c.node_id == "dashboard.body" && c.property == "existence")
+            .any(|c| c.node_id == "source:dashboard.body" && c.property == "existence")
     );
     assert!(result.document.nodes.contains_key(&NodeId::new("body")));
     validate_document_invariants(&result.document).expect("candidate document must remain valid");
@@ -888,7 +889,2623 @@ fn textconv_and_git_config_snippets_are_deterministic_and_complete() {
 
     let cfg = gitconfig_snippet();
     assert!(cfg.contains("[diff \"akort-design\"]"));
-    assert!(cfg.contains("textconv"));
+    assert!(cfg.contains("textconv = akort-design vcs textconv"));
     assert!(cfg.contains("[merge \"akort-design\"]"));
-    assert!(cfg.contains("driver"));
+    assert!(cfg.contains("driver = akort-design vcs merge %O %A %B -o %A"));
+}
+
+#[test]
+fn diff_and_merge_separate_source_id_and_raw_node_id_namespaces() {
+    let mut base = sample_base_document();
+    let mut sourced = make_node(
+        "sourced-node",
+        Some("shared"),
+        NodeKind::Rectangle,
+        "Sourced Shared",
+        Some("body"),
+        100.0,
+        40.0,
+    );
+    sourced.order_key = "a0".to_owned();
+    let mut raw = make_node(
+        "shared",
+        None,
+        NodeKind::Rectangle,
+        "Raw Shared",
+        Some("body"),
+        120.0,
+        40.0,
+    );
+    raw.order_key = "a1".to_owned();
+
+    assert_eq!(
+        stable_node_key(&sourced),
+        MergeEntityKey::Source(SourceId::new("shared").expect("valid source id"))
+    );
+    assert_eq!(
+        stable_node_key(&raw),
+        MergeEntityKey::RawNode(NodeId::new("shared"))
+    );
+    assert_ne!(stable_node_key(&sourced), stable_node_key(&raw));
+
+    base.nodes
+        .get_mut(&NodeId::new("body"))
+        .expect("body")
+        .children = vec![sourced.id.clone(), raw.id.clone()];
+    base.nodes.insert(sourced.id.clone(), sourced);
+    base.nodes.insert(raw.id.clone(), raw);
+    validate_document_invariants(&base).expect("mixed namespace base must be valid");
+
+    // Diff must track both entities independently without collision.
+    let mut head = base.clone();
+    head.nodes
+        .get_mut(&NodeId::new("sourced-node"))
+        .expect("sourced")
+        .width = 140.0;
+    head.nodes
+        .get_mut(&NodeId::new("shared"))
+        .expect("raw")
+        .height = 60.0;
+
+    let report = diff_documents(&base, &head);
+    assert_eq!(report.changes.len(), 2);
+    assert!(
+        report
+            .changes
+            .iter()
+            .any(|c| { c.node_id == "source:shared" && c.property.as_deref() == Some("width") })
+    );
+    assert!(
+        report
+            .changes
+            .iter()
+            .any(|c| { c.node_id == "node:shared" && c.property.as_deref() == Some("height") })
+    );
+
+    // 3-way merge where `ours` has SourceId("shared") with NodeId("shared") and `theirs` adds raw NodeId("shared").
+    let base_col = sample_base_document();
+    let mut ours = base_col.clone();
+    let mut theirs = base_col.clone();
+
+    let mut ours_sourced = make_node(
+        "shared",
+        Some("shared"),
+        NodeKind::Frame,
+        "Ours Sourced",
+        Some("body"),
+        200.0,
+        80.0,
+    );
+    ours_sourced.order_key = "a0".to_owned();
+    ours.nodes
+        .get_mut(&NodeId::new("body"))
+        .expect("body")
+        .children
+        .push(ours_sourced.id.clone());
+    ours.nodes.insert(ours_sourced.id.clone(), ours_sourced);
+    ours.code_connect.insert(
+        "shared".to_owned(),
+        CodeConnectEntry {
+            node_id: "shared".to_owned(),
+            source: "src/views/sourced.rs".to_owned(),
+            component_name: "SourcedShared".to_owned(),
+            label: CodeConnectLabel::Gpui,
+            prop_map: BTreeMap::new(),
+        },
+    );
+
+    let mut theirs_raw = make_node(
+        "shared",
+        None,
+        NodeKind::Rectangle,
+        "Theirs Raw",
+        Some("body"),
+        90.0,
+        30.0,
+    );
+    theirs_raw.order_key = "a1".to_owned();
+    theirs
+        .nodes
+        .get_mut(&NodeId::new("body"))
+        .expect("body")
+        .children
+        .push(theirs_raw.id.clone());
+    theirs.nodes.insert(theirs_raw.id.clone(), theirs_raw);
+    theirs.code_connect.insert(
+        "shared".to_owned(),
+        CodeConnectEntry {
+            node_id: "shared".to_owned(),
+            source: "src/views/raw.rs".to_owned(),
+            component_name: "RawShared".to_owned(),
+            label: CodeConnectLabel::Gpui,
+            prop_map: BTreeMap::new(),
+        },
+    );
+    theirs.preserved = Some(PreservedFigData {
+        schema_blob: vec![1, 2, 3],
+        container_version: 20,
+        color_profile: DocumentColorProfile::Srgb,
+        source_to_wire: BTreeMap::from([(NodeId::new("shared"), WireGuid::new(2, 42))]),
+        baseline_node_digests: BTreeMap::from([(NodeId::new("shared"), "sha-raw".to_owned())]),
+        ..PreservedFigData::default()
+    });
+
+    let merged = merge_scenes(&base_col, &ours, &theirs)
+        .expect("merge with colliding fallback NodeId must succeed");
+    assert!(merged.conflicts.is_empty());
+    validate_document_invariants(&merged.document).expect("merged doc must satisfy invariants");
+
+    let body_children = &merged
+        .document
+        .nodes
+        .get(&NodeId::new("body"))
+        .expect("body")
+        .children;
+    assert_eq!(body_children.len(), 2);
+    assert_ne!(body_children[0], body_children[1]);
+
+    let sourced_node = merged
+        .document
+        .nodes
+        .values()
+        .find(|n| n.source_id.as_ref().map(SourceId::as_str) == Some("shared"))
+        .expect("sourced node must survive");
+    let raw_node = merged
+        .document
+        .nodes
+        .values()
+        .find(|n| n.name == "Theirs Raw" && n.source_id.is_none())
+        .expect("raw node must survive");
+    // Surviving RawNode preserves its original NodeId while colliding Source node takes a fresh ID.
+    assert_eq!(raw_node.id, NodeId::new("shared"));
+    assert_ne!(sourced_node.id, NodeId::new("shared"));
+
+    // Both Code Connect entries survive with matching `key == entry.node_id`.
+    let raw_cc = merged
+        .document
+        .code_connect
+        .get(raw_node.id.as_str())
+        .expect("raw code_connect under preserved key");
+    assert_eq!(raw_cc.node_id, raw_node.id.as_str());
+    assert_eq!(raw_cc.component_name, "RawShared");
+
+    let sourced_cc = merged
+        .document
+        .code_connect
+        .get(sourced_node.id.as_str())
+        .expect("sourced code_connect under remapped key");
+    assert_eq!(sourced_cc.node_id, sourced_node.id.as_str());
+    assert_eq!(sourced_cc.component_name, "SourcedShared");
+
+    let preserved = merged
+        .document
+        .preserved
+        .as_ref()
+        .expect("preserved data should be retained");
+    assert_eq!(
+        preserved.source_to_wire.get(&raw_node.id),
+        Some(&WireGuid::new(2, 42))
+    );
+    assert_eq!(
+        preserved
+            .baseline_node_digests
+            .get(&raw_node.id)
+            .map(String::as_str),
+        Some("sha-raw")
+    );
+
+    // Subsequent diffs from either branch recognize both entities without false remove+add.
+    let diff_from_ours = diff_documents(&ours, &merged.document);
+    assert!(
+        !diff_from_ours
+            .changes
+            .iter()
+            .any(|c| c.kind == DiffKind::Removed && c.node_id == "source:shared")
+    );
+    assert!(
+        diff_from_ours
+            .changes
+            .iter()
+            .any(|c| c.kind == DiffKind::Added && c.node_id == "node:shared")
+    );
+
+    let diff_from_theirs = diff_documents(&theirs, &merged.document);
+    assert!(
+        !diff_from_theirs
+            .changes
+            .iter()
+            .any(|c| c.kind == DiffKind::Removed && c.node_id == "node:shared")
+    );
+    assert!(
+        diff_from_theirs
+            .changes
+            .iter()
+            .any(|c| c.kind == DiffKind::Added && c.node_id == "source:shared")
+    );
+}
+
+#[test]
+fn validate_invariants_rejects_dangling_style_refs() {
+    let mut doc = sample_base_document();
+    doc.nodes
+        .get_mut(&NodeId::new("body"))
+        .expect("body")
+        .style_refs
+        .insert("fill".to_owned(), "CardFill".to_owned());
+    validate_document_invariants(&doc).expect("existing style_ref must pass");
+
+    doc.nodes
+        .get_mut(&NodeId::new("body"))
+        .expect("body")
+        .style_refs
+        .insert("fill".to_owned(), "MissingStyle".to_owned());
+    assert!(matches!(
+        validate_document_invariants(&doc),
+        Err(DesignError::Validation(_))
+    ));
+}
+
+#[test]
+fn validate_invariants_rejects_invalid_pinned_modes() {
+    let mut doc = sample_base_document();
+    doc.nodes
+        .get_mut(&NodeId::new("body"))
+        .expect("body")
+        .pinned_modes
+        .insert("Theme".to_owned(), "dark".to_owned());
+    validate_document_invariants(&doc).expect("valid pinned mode by id must pass");
+
+    doc.nodes
+        .get_mut(&NodeId::new("body"))
+        .expect("body")
+        .pinned_modes
+        .insert("Theme".to_owned(), "Light".to_owned());
+    validate_document_invariants(&doc).expect("valid pinned mode by name must pass");
+
+    let mut bad_mode = doc.clone();
+    bad_mode
+        .nodes
+        .get_mut(&NodeId::new("body"))
+        .expect("body")
+        .pinned_modes
+        .insert("Theme".to_owned(), "sepia".to_owned());
+    assert!(matches!(
+        validate_document_invariants(&bad_mode),
+        Err(DesignError::Validation(_))
+    ));
+
+    let mut bad_col = doc.clone();
+    bad_col
+        .nodes
+        .get_mut(&NodeId::new("body"))
+        .expect("body")
+        .pinned_modes
+        .insert("NonexistentCollection".to_owned(), "dark".to_owned());
+    assert!(matches!(
+        validate_document_invariants(&bad_col),
+        Err(DesignError::Validation(_))
+    ));
+}
+
+#[test]
+fn validate_invariants_rejects_dangling_instance_overrides() {
+    let mut doc = sample_base_document();
+
+    let mut comp = make_node(
+        "btn-comp",
+        Some("components.button"),
+        NodeKind::Component,
+        "Button",
+        None,
+        120.0,
+        40.0,
+    );
+    comp.order_key = "b0".to_owned();
+    comp.children = vec![NodeId::new("btn-label")];
+
+    let mut comp_label = make_node(
+        "btn-label",
+        Some("label"),
+        NodeKind::Text,
+        "Label",
+        Some("btn-comp"),
+        80.0,
+        20.0,
+    );
+    comp_label.order_key = "a0".to_owned();
+
+    let mut inst = make_node(
+        "btn-inst",
+        Some("dashboard.btn-inst"),
+        NodeKind::Instance,
+        "Primary Button",
+        Some("body"),
+        120.0,
+        40.0,
+    );
+    inst.order_key = "a0".to_owned();
+    inst.component_id = Some(NodeId::new("btn-comp"));
+    inst.instance_overrides = vec![InstanceOverride {
+        target_path: "label".to_owned(),
+        value: OverrideValue::Text("Save".to_owned()),
+    }];
+
+    doc.pages[0].root_children.push(comp.id.clone());
+    doc.nodes
+        .get_mut(&NodeId::new("body"))
+        .expect("body")
+        .children
+        .push(inst.id.clone());
+    doc.nodes.insert(comp.id.clone(), comp);
+    doc.nodes.insert(comp_label.id.clone(), comp_label);
+    doc.nodes.insert(inst.id.clone(), inst);
+    validate_document_invariants(&doc).expect("valid override target by source_id must pass");
+
+    doc.nodes
+        .get_mut(&NodeId::new("btn-inst"))
+        .expect("inst")
+        .instance_overrides[0]
+        .target_path = "btn-label".to_owned();
+    validate_document_invariants(&doc).expect("valid override target by node id must pass");
+
+    let mut bad_target = doc.clone();
+    bad_target
+        .nodes
+        .get_mut(&NodeId::new("btn-inst"))
+        .expect("inst")
+        .instance_overrides[0]
+        .target_path = "missing/descendant".to_owned();
+    assert!(matches!(
+        validate_document_invariants(&bad_target),
+        Err(DesignError::Validation(_))
+    ));
+
+    let mut non_instance_override = sample_base_document();
+    non_instance_override
+        .nodes
+        .get_mut(&NodeId::new("body"))
+        .expect("body")
+        .instance_overrides
+        .push(InstanceOverride {
+            target_path: "header".to_owned(),
+            value: OverrideValue::Visible(false),
+        });
+    assert!(matches!(
+        validate_document_invariants(&non_instance_override),
+        Err(DesignError::Validation(_))
+    ));
+}
+
+#[test]
+fn validate_invariants_rejects_component_instancing_cycles() {
+    // 1. Direct self-instancing: Comp A -> Instance(Comp A).
+    let mut self_cycle = sample_base_document();
+    let mut comp_a = make_node(
+        "comp-a",
+        Some("components.a"),
+        NodeKind::Component,
+        "Comp A",
+        None,
+        100.0,
+        100.0,
+    );
+    comp_a.order_key = "b0".to_owned();
+    comp_a.children = vec![NodeId::new("inst-a")];
+    let mut inst_a = make_node(
+        "inst-a",
+        Some("components.a.self"),
+        NodeKind::Instance,
+        "Self Inst",
+        Some("comp-a"),
+        50.0,
+        50.0,
+    );
+    inst_a.order_key = "a0".to_owned();
+    inst_a.component_id = Some(NodeId::new("comp-a"));
+    self_cycle.pages[0].root_children.push(comp_a.id.clone());
+    self_cycle.nodes.insert(comp_a.id.clone(), comp_a);
+    self_cycle.nodes.insert(inst_a.id.clone(), inst_a);
+    assert!(matches!(
+        validate_document_invariants(&self_cycle),
+        Err(DesignError::Validation(_))
+    ));
+
+    // 2. Indirect nested cycle: Comp A -> Wrapper Frame -> Instance(Comp B), Comp B -> Instance(Comp A).
+    let mut mutual_cycle = sample_base_document();
+    let mut comp_a = make_node(
+        "comp-a",
+        Some("components.a"),
+        NodeKind::Component,
+        "Comp A",
+        None,
+        100.0,
+        100.0,
+    );
+    comp_a.order_key = "b0".to_owned();
+    comp_a.children = vec![NodeId::new("wrap-a")];
+
+    let mut wrap_a = make_node(
+        "wrap-a",
+        Some("components.a.wrap"),
+        NodeKind::Frame,
+        "Wrap A",
+        Some("comp-a"),
+        80.0,
+        80.0,
+    );
+    wrap_a.order_key = "a0".to_owned();
+    wrap_a.children = vec![NodeId::new("inst-b")];
+
+    let mut inst_b = make_node(
+        "inst-b",
+        Some("components.a.inst-b"),
+        NodeKind::Instance,
+        "Inst B",
+        Some("wrap-a"),
+        60.0,
+        60.0,
+    );
+    inst_b.order_key = "a0".to_owned();
+    inst_b.component_id = Some(NodeId::new("comp-b"));
+
+    let mut comp_b = make_node(
+        "comp-b",
+        Some("components.b"),
+        NodeKind::Component,
+        "Comp B",
+        None,
+        100.0,
+        100.0,
+    );
+    comp_b.order_key = "b1".to_owned();
+    comp_b.children = vec![NodeId::new("inst-back-a")];
+
+    let mut inst_back_a = make_node(
+        "inst-back-a",
+        Some("components.b.inst-a"),
+        NodeKind::Instance,
+        "Inst A",
+        Some("comp-b"),
+        40.0,
+        40.0,
+    );
+    inst_back_a.order_key = "a0".to_owned();
+    inst_back_a.component_id = Some(NodeId::new("comp-a"));
+
+    mutual_cycle.pages[0].root_children.push(comp_a.id.clone());
+    mutual_cycle.pages[0].root_children.push(comp_b.id.clone());
+    for node in [comp_a, wrap_a, inst_b, comp_b, inst_back_a] {
+        mutual_cycle.nodes.insert(node.id.clone(), node);
+    }
+    assert!(matches!(
+        validate_document_invariants(&mutual_cycle),
+        Err(DesignError::Validation(_))
+    ));
+}
+
+#[test]
+fn validate_invariants_rejects_variable_alias_cycles_and_dangling_aliases() {
+    let mut doc = sample_base_document();
+    doc.collections
+        .get_mut("Theme")
+        .expect("Theme")
+        .variables
+        .insert(
+            "bg.card".to_owned(),
+            VariableDef {
+                name: "bg.card".to_owned(),
+                var_type: VariableType::Color,
+                values_by_mode: BTreeMap::from([(
+                    "dark".to_owned(),
+                    VariableValue::Alias {
+                        collection: "Theme".to_owned(),
+                        name: "bg.surface".to_owned(),
+                    },
+                )]),
+                description: None,
+            },
+        );
+    validate_document_invariants(&doc).expect("acyclic variable alias must pass");
+
+    // 1. Direct 2-variable alias cycle within the same collection/mode.
+    let mut cyclic = doc.clone();
+    cyclic
+        .collections
+        .get_mut("Theme")
+        .expect("Theme")
+        .variables
+        .get_mut("bg.surface")
+        .expect("bg.surface")
+        .values_by_mode
+        .insert(
+            "dark".to_owned(),
+            VariableValue::Alias {
+                collection: "Theme".to_owned(),
+                name: "bg.card".to_owned(),
+            },
+        );
+    assert!(matches!(
+        validate_document_invariants(&cyclic),
+        Err(DesignError::Validation(_))
+    ));
+
+    // 2. Cross-collection alias cycle.
+    let mut cross_cycle = doc.clone();
+    cross_cycle.collections.insert(
+        "Palette".to_owned(),
+        VariableCollection {
+            name: "Palette".to_owned(),
+            default_mode: "base".to_owned(),
+            modes: vec![VariableMode {
+                id: "base".to_owned(),
+                name: "Base".to_owned(),
+            }],
+            variables: BTreeMap::from([(
+                "surface".to_owned(),
+                VariableDef {
+                    name: "surface".to_owned(),
+                    var_type: VariableType::Color,
+                    values_by_mode: BTreeMap::from([(
+                        "base".to_owned(),
+                        VariableValue::Alias {
+                            collection: "Theme".to_owned(),
+                            name: "bg.surface".to_owned(),
+                        },
+                    )]),
+                    description: None,
+                },
+            )]),
+        },
+    );
+    cross_cycle
+        .collections
+        .get_mut("Theme")
+        .expect("Theme")
+        .variables
+        .get_mut("bg.surface")
+        .expect("bg.surface")
+        .values_by_mode
+        .insert(
+            "dark".to_owned(),
+            VariableValue::Alias {
+                collection: "Palette".to_owned(),
+                name: "surface".to_owned(),
+            },
+        );
+    assert!(matches!(
+        validate_document_invariants(&cross_cycle),
+        Err(DesignError::Validation(_))
+    ));
+
+    // 3. Dangling alias target.
+    let mut dangling = doc.clone();
+    dangling
+        .collections
+        .get_mut("Theme")
+        .expect("Theme")
+        .variables
+        .get_mut("bg.card")
+        .expect("bg.card")
+        .values_by_mode
+        .insert(
+            "dark".to_owned(),
+            VariableValue::Alias {
+                collection: "Theme".to_owned(),
+                name: "nonexistent".to_owned(),
+            },
+        );
+    assert!(matches!(
+        validate_document_invariants(&dangling),
+        Err(DesignError::Validation(_))
+    ));
+}
+
+#[test]
+fn validate_and_merge_reconcile_sibling_order_keys() {
+    // 1. Duplicate sibling order_keys fail validation.
+    let mut dup_order = sample_base_document();
+    dup_order
+        .nodes
+        .get_mut(&NodeId::new("body"))
+        .expect("body")
+        .order_key = "a0".to_owned();
+    assert!(matches!(
+        validate_document_invariants(&dup_order),
+        Err(DesignError::Validation(_))
+    ));
+
+    // 2. Out-of-order sibling order_keys fail validation.
+    let mut out_of_order = sample_base_document();
+    out_of_order
+        .nodes
+        .get_mut(&NodeId::new("header"))
+        .expect("header")
+        .order_key = "a5".to_owned();
+    out_of_order
+        .nodes
+        .get_mut(&NodeId::new("body"))
+        .expect("body")
+        .order_key = "a1".to_owned();
+    assert!(matches!(
+        validate_document_invariants(&out_of_order),
+        Err(DesignError::Validation(_))
+    ));
+
+    // 3. Duplicate root_children order_keys fail validation.
+    let mut dup_roots = sample_base_document();
+    let mut second_ab = make_node(
+        "settings",
+        Some("settings"),
+        NodeKind::Frame,
+        "Settings",
+        None,
+        1440.0,
+        900.0,
+    );
+    second_ab.is_artboard = true;
+    second_ab.order_key = "a0".to_owned();
+    dup_roots.pages[0].root_children.push(second_ab.id.clone());
+    dup_roots.nodes.insert(second_ab.id.clone(), second_ab);
+    assert!(matches!(
+        validate_document_invariants(&dup_roots),
+        Err(DesignError::Validation(_))
+    ));
+
+    // 3b. Non-empty sibling order_key with invalid ASCII space fails validation.
+    let mut bad_chars = sample_base_document();
+    bad_chars
+        .nodes
+        .get_mut(&NodeId::new("body"))
+        .expect("body")
+        .order_key = "bad key".to_owned();
+    assert!(matches!(
+        validate_document_invariants(&bad_chars),
+        Err(DesignError::Validation(_))
+    ));
+
+    // 4. Concurrent insertions with identical order_key="a2" must reconcile deterministically into strictly increasing keys.
+    let base = sample_base_document();
+    let mut ours = base.clone();
+    let mut theirs = base.clone();
+
+    let mut footer_a = make_node(
+        "footer-a",
+        Some("dashboard.footer-a"),
+        NodeKind::Frame,
+        "Footer A",
+        Some("dashboard"),
+        1440.0,
+        40.0,
+    );
+    footer_a.order_key = "a2".to_owned();
+    ours.nodes
+        .get_mut(&NodeId::new("dashboard"))
+        .expect("dashboard")
+        .children
+        .push(footer_a.id.clone());
+    ours.nodes.insert(footer_a.id.clone(), footer_a);
+
+    let mut footer_b = make_node(
+        "footer-b",
+        Some("dashboard.footer-b"),
+        NodeKind::Frame,
+        "Footer B",
+        Some("dashboard"),
+        1440.0,
+        40.0,
+    );
+    footer_b.order_key = "a2".to_owned();
+    theirs
+        .nodes
+        .get_mut(&NodeId::new("dashboard"))
+        .expect("dashboard")
+        .children
+        .push(footer_b.id.clone());
+    theirs.nodes.insert(footer_b.id.clone(), footer_b);
+
+    let forward = merge_scenes(&base, &ours, &theirs).expect("forward merge must reconcile keys");
+    let reversed = merge_scenes(&base, &theirs, &ours).expect("reversed merge must reconcile keys");
+    assert!(forward.conflicts.is_empty());
+    assert!(reversed.conflicts.is_empty());
+    validate_document_invariants(&forward.document).expect("forward merged doc valid");
+    validate_document_invariants(&reversed.document).expect("reversed merged doc valid");
+
+    let children = &forward
+        .document
+        .nodes
+        .get(&NodeId::new("dashboard"))
+        .expect("dashboard")
+        .children;
+    assert_eq!(children.len(), 4);
+    let keys_forward: Vec<&str> = children
+        .iter()
+        .map(|id| forward.document.nodes[id].order_key.as_str())
+        .collect();
+    let keys_reversed: Vec<&str> = reversed
+        .document
+        .nodes
+        .get(&NodeId::new("dashboard"))
+        .expect("dashboard")
+        .children
+        .iter()
+        .map(|id| reversed.document.nodes[id].order_key.as_str())
+        .collect();
+    assert!(keys_forward.iter().all(|k| !k.is_empty()));
+    assert!(keys_forward.windows(2).all(|w| w[0] < w[1]));
+    assert_eq!(keys_forward, keys_reversed);
+}
+
+#[test]
+fn merge_two_sided_preserves_fig_data_envelope() {
+    let mut base = sample_base_document();
+    base.preserved = Some(PreservedFigData {
+        schema_blob: vec![0x10, 0x20, 0x30],
+        container_version: 21,
+        color_profile: DocumentColorProfile::Srgb,
+        blobs: BTreeMap::from([(
+            0,
+            RawBlobRef {
+                index: 0,
+                sha256: "sha-base-blob".to_owned(),
+                bytes_b64: "AQID".to_owned(),
+            },
+        )]),
+        asset_wire_to_sha256: BTreeMap::from([(
+            "wire-base".to_owned(),
+            "sha-asset-base".to_owned(),
+        )]),
+        preserved_videos: BTreeMap::from([("video-base".to_owned(), "sha-video-base".to_owned())]),
+        plugin_data: BTreeMap::from([
+            (
+                WireGuid::new(1, 1),
+                vec![PluginDataRecord {
+                    plugin_id: "akort".to_owned(),
+                    key: "base_key".to_owned(),
+                    value: "base_val".to_owned(),
+                }],
+            ),
+            (
+                WireGuid::new(1, 4),
+                vec![
+                    PluginDataRecord {
+                        plugin_id: "akort".to_owned(),
+                        key: "tag".to_owned(),
+                        value: "first".to_owned(),
+                    },
+                    PluginDataRecord {
+                        plugin_id: "akort".to_owned(),
+                        key: "tag".to_owned(),
+                        value: "second".to_owned(),
+                    },
+                ],
+            ),
+        ]),
+        shared_plugin_data: BTreeMap::from([(
+            WireGuid::new(1, 1),
+            BTreeMap::from([(
+                "ns.base".to_owned(),
+                BTreeMap::from([("k0".to_owned(), "v0".to_owned())]),
+            )]),
+        )]),
+        raw_node_changes: BTreeMap::from([
+            (
+                WireGuid::new(1, 1),
+                serde_json::json!({"name": "Dashboard"}),
+            ),
+            (WireGuid::new(1, 4), serde_json::json!({"name": "Title"})),
+        ]),
+        source_to_wire: BTreeMap::from([
+            (NodeId::new("page-1"), WireGuid::new(0, 1)),
+            (NodeId::new("dashboard"), WireGuid::new(1, 1)),
+            (NodeId::new("header"), WireGuid::new(1, 2)),
+            (NodeId::new("body"), WireGuid::new(1, 3)),
+            (NodeId::new("title"), WireGuid::new(1, 4)),
+        ]),
+        baseline_node_digests: BTreeMap::from([(
+            NodeId::new("dashboard"),
+            "digest-dash".to_owned(),
+        )]),
+        ..PreservedFigData::default()
+    });
+
+    let mut ours = base.clone();
+    ours.nodes
+        .get_mut(&NodeId::new("header"))
+        .expect("header")
+        .width = 1280.0;
+    let ours_p = ours.preserved.as_mut().expect("ours preserved");
+    ours_p.blobs.insert(
+        1,
+        RawBlobRef {
+            index: 1,
+            sha256: "sha-ours-blob".to_owned(),
+            bytes_b64: "BAUG".to_owned(),
+        },
+    );
+    ours_p
+        .asset_wire_to_sha256
+        .insert("wire-ours".to_owned(), "sha-asset-ours".to_owned());
+    ours_p
+        .preserved_videos
+        .insert("video-ours".to_owned(), "sha-video-ours".to_owned());
+    ours_p
+        .plugin_data
+        .entry(WireGuid::new(1, 1))
+        .or_default()
+        .push(PluginDataRecord {
+            plugin_id: "akort".to_owned(),
+            key: "ours_shared_key".to_owned(),
+            value: "ours_shared_val".to_owned(),
+        });
+    ours_p.plugin_data.insert(
+        WireGuid::new(1, 2),
+        vec![PluginDataRecord {
+            plugin_id: "akort".to_owned(),
+            key: "ours_key".to_owned(),
+            value: "ours_val".to_owned(),
+        }],
+    );
+    ours_p
+        .shared_plugin_data
+        .entry(WireGuid::new(1, 1))
+        .or_default()
+        .insert(
+            "ns.ours".to_owned(),
+            BTreeMap::from([("k1".to_owned(), "v1".to_owned())]),
+        );
+    ours_p
+        .raw_node_changes
+        .insert(WireGuid::new(1, 2), serde_json::json!({"name": "Header"}));
+
+    let mut theirs = base.clone();
+    theirs
+        .nodes
+        .get_mut(&NodeId::new("body"))
+        .expect("body")
+        .name = "Main Content".to_owned();
+    let theirs_p = theirs.preserved.as_mut().expect("theirs preserved");
+    theirs_p.blobs.insert(
+        2,
+        RawBlobRef {
+            index: 2,
+            sha256: "sha-theirs-blob".to_owned(),
+            bytes_b64: "BwgJ".to_owned(),
+        },
+    );
+    theirs_p
+        .asset_wire_to_sha256
+        .insert("wire-theirs".to_owned(), "sha-asset-theirs".to_owned());
+    theirs_p
+        .preserved_videos
+        .insert("video-theirs".to_owned(), "sha-video-theirs".to_owned());
+    theirs_p
+        .plugin_data
+        .entry(WireGuid::new(1, 1))
+        .or_default()
+        .push(PluginDataRecord {
+            plugin_id: "akort".to_owned(),
+            key: "theirs_shared_key".to_owned(),
+            value: "theirs_shared_val".to_owned(),
+        });
+    theirs_p.plugin_data.insert(
+        WireGuid::new(1, 3),
+        vec![PluginDataRecord {
+            plugin_id: "akort".to_owned(),
+            key: "theirs_key".to_owned(),
+            value: "theirs_val".to_owned(),
+        }],
+    );
+    theirs_p
+        .shared_plugin_data
+        .entry(WireGuid::new(1, 1))
+        .or_default()
+        .insert(
+            "ns.theirs".to_owned(),
+            BTreeMap::from([("k2".to_owned(), "v2".to_owned())]),
+        );
+    theirs_p
+        .raw_node_changes
+        .insert(WireGuid::new(1, 3), serde_json::json!({"name": "Body"}));
+
+    let merged = merge_scenes(&base, &ours, &theirs).expect("two-sided merge must succeed");
+    assert!(merged.conflicts.is_empty());
+    validate_document_invariants(&merged.document).expect("merged doc must satisfy invariants");
+
+    let preserved = merged
+        .document
+        .preserved
+        .as_ref()
+        .expect("two-sided clean merge must retain PreservedFigData");
+    assert_eq!(preserved.schema_blob, vec![0x10, 0x20, 0x30]);
+    assert_eq!(preserved.container_version, 21);
+    assert!(preserved.blobs.contains_key(&0));
+    assert!(preserved.blobs.contains_key(&1));
+    assert!(preserved.blobs.contains_key(&2));
+    assert_eq!(
+        preserved
+            .asset_wire_to_sha256
+            .get("wire-base")
+            .map(String::as_str),
+        Some("sha-asset-base")
+    );
+    assert_eq!(
+        preserved
+            .asset_wire_to_sha256
+            .get("wire-ours")
+            .map(String::as_str),
+        Some("sha-asset-ours")
+    );
+    assert_eq!(
+        preserved
+            .asset_wire_to_sha256
+            .get("wire-theirs")
+            .map(String::as_str),
+        Some("sha-asset-theirs")
+    );
+    assert_eq!(
+        preserved
+            .preserved_videos
+            .get("video-base")
+            .map(String::as_str),
+        Some("sha-video-base")
+    );
+    assert_eq!(
+        preserved
+            .preserved_videos
+            .get("video-ours")
+            .map(String::as_str),
+        Some("sha-video-ours")
+    );
+    assert_eq!(
+        preserved
+            .preserved_videos
+            .get("video-theirs")
+            .map(String::as_str),
+        Some("sha-video-theirs")
+    );
+    assert!(preserved.plugin_data.contains_key(&WireGuid::new(1, 1)));
+    assert!(preserved.plugin_data.contains_key(&WireGuid::new(1, 2)));
+    assert!(preserved.plugin_data.contains_key(&WireGuid::new(1, 3)));
+    let dash_plugins = preserved
+        .plugin_data
+        .get(&WireGuid::new(1, 1))
+        .expect("dashboard plugin_data");
+    assert!(
+        dash_plugins
+            .iter()
+            .any(|r| r.plugin_id == "akort" && r.key == "base_key" && r.value == "base_val")
+    );
+    assert!(dash_plugins.iter().any(|r| {
+        r.plugin_id == "akort" && r.key == "ours_shared_key" && r.value == "ours_shared_val"
+    }));
+    assert!(dash_plugins.iter().any(|r| {
+        r.plugin_id == "akort" && r.key == "theirs_shared_key" && r.value == "theirs_shared_val"
+    }));
+    let shared_ns = preserved
+        .shared_plugin_data
+        .get(&WireGuid::new(1, 1))
+        .expect("shared_plugin_data for dashboard");
+    assert!(shared_ns.contains_key("ns.base"));
+    assert!(shared_ns.contains_key("ns.ours"));
+    assert!(shared_ns.contains_key("ns.theirs"));
+    // Untouched identical plugin_data with repeated keys must be preserved verbatim.
+    let title_plugins = preserved
+        .plugin_data
+        .get(&WireGuid::new(1, 4))
+        .expect("title plugin_data");
+    assert_eq!(title_plugins.len(), 2);
+    assert_eq!(title_plugins[0].value, "first");
+    assert_eq!(title_plugins[1].value, "second");
+
+    // Stale raw_node_changes on 1:1 must be invalidated after two-sided sidecar merge, while untouched/single-sided nodes keep theirs.
+    assert!(
+        !preserved
+            .raw_node_changes
+            .contains_key(&WireGuid::new(1, 1))
+    );
+    assert!(
+        preserved
+            .raw_node_changes
+            .contains_key(&WireGuid::new(1, 2))
+    );
+    assert!(
+        preserved
+            .raw_node_changes
+            .contains_key(&WireGuid::new(1, 3))
+    );
+    assert!(
+        preserved
+            .raw_node_changes
+            .contains_key(&WireGuid::new(1, 4))
+    );
+    assert_eq!(
+        preserved.source_to_wire.get(&NodeId::new("page-1")),
+        Some(&WireGuid::new(0, 1))
+    );
+    assert_eq!(
+        preserved
+            .baseline_node_digests
+            .get(&NodeId::new("dashboard"))
+            .map(String::as_str),
+        Some("digest-dash")
+    );
+}
+
+#[test]
+fn validate_invariants_component_set_variants_and_display_name_overrides() {
+    let mut doc = sample_base_document();
+
+    // ComponentSet with Parent variant instantiating Leaf variant must NOT report a false cycle.
+    let mut tree_set = make_node(
+        "tree-set",
+        Some("components.tree-set"),
+        NodeKind::ComponentSet,
+        "TreeItem",
+        None,
+        200.0,
+        40.0,
+    );
+    tree_set.order_key = "b0".to_owned();
+    tree_set.children = vec![NodeId::new("tree-parent"), NodeId::new("tree-leaf")];
+
+    let mut var_parent = make_node(
+        "tree-parent",
+        Some("components.tree-set.parent"),
+        NodeKind::Component,
+        "State=Parent",
+        Some("tree-set"),
+        200.0,
+        40.0,
+    );
+    var_parent.order_key = "a0".to_owned();
+    var_parent.children = vec![NodeId::new("nested-leaf-inst"), NodeId::new("parent-title")];
+
+    let mut nested_leaf = make_node(
+        "nested-leaf-inst",
+        Some("cta"),
+        NodeKind::Instance,
+        "Nested Leaf",
+        Some("tree-parent"),
+        180.0,
+        24.0,
+    );
+    nested_leaf.order_key = "a0".to_owned();
+    nested_leaf.component_id = Some(NodeId::new("tree-set"));
+    nested_leaf.instance_overrides = vec![InstanceOverride {
+        target_path: "State".to_owned(),
+        value: OverrideValue::Property(serde_json::json!("Leaf")),
+    }];
+
+    let mut parent_title = make_node(
+        "parent-title",
+        Some("title-node"),
+        NodeKind::Text,
+        "Title",
+        Some("tree-parent"),
+        120.0,
+        20.0,
+    );
+    parent_title.order_key = "a1".to_owned();
+
+    let mut var_leaf = make_node(
+        "tree-leaf",
+        Some("components.tree-set.leaf"),
+        NodeKind::Component,
+        "State=Leaf",
+        Some("tree-set"),
+        180.0,
+        24.0,
+    );
+    var_leaf.order_key = "a1".to_owned();
+    var_leaf.children = vec![NodeId::new("leaf-glyph")];
+
+    let mut leaf_glyph = make_node(
+        "leaf-glyph",
+        Some("glyph-id"),
+        NodeKind::Icon,
+        "Glyph",
+        Some("tree-leaf"),
+        16.0,
+        16.0,
+    );
+    leaf_glyph.order_key = "a0".to_owned();
+
+    // Instance selecting Parent variant with display-name overrides ("Title" and "cta/Glyph").
+    let mut inst = make_node(
+        "tree-inst",
+        Some("dashboard.tree-inst"),
+        NodeKind::Instance,
+        "Tree Instance",
+        Some("body"),
+        200.0,
+        40.0,
+    );
+    inst.order_key = "a0".to_owned();
+    inst.component_id = Some(NodeId::new("tree-set"));
+    inst.instance_overrides = vec![
+        InstanceOverride {
+            target_path: "State".to_owned(),
+            value: OverrideValue::Property(serde_json::json!("Parent")),
+        },
+        InstanceOverride {
+            target_path: "Title".to_owned(),
+            value: OverrideValue::Text("Root Folder".to_owned()),
+        },
+        InstanceOverride {
+            target_path: "cta/Glyph".to_owned(),
+            value: OverrideValue::Icon("chevron-right".to_owned()),
+        },
+    ];
+
+    doc.pages[0].root_children.push(tree_set.id.clone());
+    doc.nodes
+        .get_mut(&NodeId::new("body"))
+        .expect("body")
+        .children
+        .push(inst.id.clone());
+    for node in [
+        tree_set,
+        var_parent,
+        nested_leaf,
+        parent_title,
+        var_leaf,
+        leaf_glyph,
+        inst,
+    ] {
+        doc.nodes.insert(node.id.clone(), node);
+    }
+
+    validate_document_invariants(&doc)
+        .expect("sibling variant selection and display-name overrides must pass");
+
+    // Targeting a child that only exists in an unselected variant must fail.
+    let mut wrong_variant_override = doc.clone();
+    wrong_variant_override
+        .nodes
+        .get_mut(&NodeId::new("tree-inst"))
+        .expect("tree-inst")
+        .instance_overrides = vec![
+        InstanceOverride {
+            target_path: "State".to_owned(),
+            value: OverrideValue::Property(serde_json::json!("Leaf")),
+        },
+        InstanceOverride {
+            target_path: "Title".to_owned(),
+            value: OverrideValue::Text("Does Not Exist On Leaf".to_owned()),
+        },
+    ];
+    assert!(matches!(
+        validate_document_invariants(&wrong_variant_override),
+        Err(DesignError::Validation(_))
+    ));
+
+    // Selecting Parent inside Parent creates a real variant cycle and must fail.
+    let mut cyclic_variant = doc.clone();
+    cyclic_variant
+        .nodes
+        .get_mut(&NodeId::new("nested-leaf-inst"))
+        .expect("nested-leaf-inst")
+        .instance_overrides = vec![InstanceOverride {
+        target_path: "State".to_owned(),
+        value: OverrideValue::Property(serde_json::json!("Parent")),
+    }];
+    assert!(matches!(
+        validate_document_invariants(&cyclic_variant),
+        Err(DesignError::Validation(_))
+    ));
+
+    // Component-scoped override remapping during merge must NOT corrupt non-NodeId overrides.
+    let base_m = doc.clone();
+    let mut ours_m = base_m.clone();
+    let mut theirs_m = base_m.clone();
+
+    let mut ours_unrelated = make_node(
+        "Title",
+        Some("unrelated.title"),
+        NodeKind::Rectangle,
+        "Unrelated Sourced",
+        Some("header"),
+        20.0,
+        20.0,
+    );
+    ours_unrelated.order_key = "a1".to_owned();
+    ours_m
+        .nodes
+        .get_mut(&NodeId::new("header"))
+        .expect("header")
+        .children
+        .push(ours_unrelated.id.clone());
+    ours_m
+        .nodes
+        .insert(ours_unrelated.id.clone(), ours_unrelated);
+
+    let mut theirs_raw_title = make_node(
+        "Title",
+        None,
+        NodeKind::Rectangle,
+        "Unrelated Raw",
+        Some("header"),
+        30.0,
+        20.0,
+    );
+    theirs_raw_title.order_key = "a2".to_owned();
+    theirs_m
+        .nodes
+        .get_mut(&NodeId::new("header"))
+        .expect("header")
+        .children
+        .push(theirs_raw_title.id.clone());
+    theirs_m
+        .nodes
+        .insert(theirs_raw_title.id.clone(), theirs_raw_title);
+
+    let merged = merge_scenes(&base_m, &ours_m, &theirs_m)
+        .expect("unrelated NodeId collision must not corrupt component override target_path");
+    assert!(merged.conflicts.is_empty());
+    let merged_inst = merged
+        .document
+        .nodes
+        .get(&NodeId::new("tree-inst"))
+        .expect("tree-inst");
+    assert!(
+        merged_inst
+            .instance_overrides
+            .iter()
+            .any(|ov| ov.target_path == "Title")
+    );
+}
+
+#[test]
+fn validate_invariants_resolver_aligned_styles_modes_and_alias_cycles() {
+    let mut doc = sample_base_document();
+
+    // Style lookup by display name when map key differs from SharedStyle::name.
+    doc.styles.insert(
+        "style_key_1".to_owned(),
+        SharedStyle {
+            name: "Surface Fill".to_owned(),
+            kind: SharedStyleKind::Paint,
+            paints: vec![solid_paint("#161a22", Some("$Theme.bg.surface"))],
+            text_style: None,
+            effects: Vec::new(),
+        },
+    );
+    doc.nodes
+        .get_mut(&NodeId::new("body"))
+        .expect("body")
+        .style_refs
+        .insert("fill".to_owned(), "Surface Fill".to_owned());
+
+    // Collection lookup by display name and case-insensitive mode matching in pinned_modes.
+    doc.collections.insert(
+        "col_brand".to_owned(),
+        VariableCollection {
+            name: "Brand Theme".to_owned(),
+            default_mode: "dark".to_owned(),
+            modes: vec![
+                VariableMode {
+                    id: "dark".to_owned(),
+                    name: "Dark".to_owned(),
+                },
+                VariableMode {
+                    id: "light".to_owned(),
+                    name: "Light".to_owned(),
+                },
+            ],
+            variables: BTreeMap::from([
+                (
+                    "a".to_owned(),
+                    VariableDef {
+                        name: "a".to_owned(),
+                        var_type: VariableType::Color,
+                        values_by_mode: BTreeMap::from([
+                            (
+                                "dark".to_owned(),
+                                VariableValue::Alias {
+                                    collection: "Palette".to_owned(),
+                                    name: "p1".to_owned(),
+                                },
+                            ),
+                            (
+                                "light".to_owned(),
+                                VariableValue::Color(ColorRgba::from_hex("#ffffff").expect("hex")),
+                            ),
+                        ]),
+                        description: None,
+                    },
+                ),
+                (
+                    "b".to_owned(),
+                    VariableDef {
+                        name: "b".to_owned(),
+                        var_type: VariableType::Color,
+                        values_by_mode: BTreeMap::from([
+                            (
+                                "dark".to_owned(),
+                                VariableValue::Color(ColorRgba::from_hex("#111111").expect("hex")),
+                            ),
+                            (
+                                "light".to_owned(),
+                                VariableValue::Alias {
+                                    collection: "Palette".to_owned(),
+                                    name: "p2".to_owned(),
+                                },
+                            ),
+                        ]),
+                        description: None,
+                    },
+                ),
+            ]),
+        },
+    );
+    doc.collections.insert(
+        "Palette".to_owned(),
+        VariableCollection {
+            name: "Palette".to_owned(),
+            default_mode: "default".to_owned(),
+            modes: vec![VariableMode {
+                id: "default".to_owned(),
+                name: "Default".to_owned(),
+            }],
+            variables: BTreeMap::from([
+                (
+                    "p1".to_owned(),
+                    VariableDef {
+                        name: "p1".to_owned(),
+                        var_type: VariableType::Color,
+                        values_by_mode: BTreeMap::from([(
+                            "default".to_owned(),
+                            VariableValue::Alias {
+                                collection: "Brand Theme".to_owned(),
+                                name: "b".to_owned(),
+                            },
+                        )]),
+                        description: None,
+                    },
+                ),
+                (
+                    "p2".to_owned(),
+                    VariableDef {
+                        name: "p2".to_owned(),
+                        var_type: VariableType::Color,
+                        values_by_mode: BTreeMap::from([(
+                            "default".to_owned(),
+                            VariableValue::Alias {
+                                collection: "Brand Theme".to_owned(),
+                                name: "a".to_owned(),
+                            },
+                        )]),
+                        description: None,
+                    },
+                ),
+            ]),
+        },
+    );
+    doc.nodes
+        .get_mut(&NodeId::new("body"))
+        .expect("body")
+        .pinned_modes
+        .insert("Brand Theme".to_owned(), "dArK".to_owned());
+
+    // Valid cross-collection distinct-mode aliases + display-name refs + case-insensitive mode pass.
+    validate_document_invariants(&doc)
+        .expect("consistent-mode cross-collection aliases and resolver-aligned refs must pass");
+
+    // Case/name-matched alias cycle `a[dark] -> b[Dark] -> a[dark]` must be rejected.
+    let mut mixed_case_cycle = sample_base_document();
+    mixed_case_cycle
+        .collections
+        .get_mut("Theme")
+        .expect("Theme")
+        .variables
+        .insert(
+            "alias.a".to_owned(),
+            VariableDef {
+                name: "alias.a".to_owned(),
+                var_type: VariableType::Color,
+                values_by_mode: BTreeMap::from([(
+                    "dark".to_owned(),
+                    VariableValue::Alias {
+                        collection: "Theme".to_owned(),
+                        name: "alias.b".to_owned(),
+                    },
+                )]),
+                description: None,
+            },
+        );
+    mixed_case_cycle
+        .collections
+        .get_mut("Theme")
+        .expect("Theme")
+        .variables
+        .insert(
+            "alias.b".to_owned(),
+            VariableDef {
+                name: "alias.b".to_owned(),
+                var_type: VariableType::Color,
+                values_by_mode: BTreeMap::from([(
+                    "Dark".to_owned(),
+                    VariableValue::Alias {
+                        collection: "Theme".to_owned(),
+                        name: "alias.a".to_owned(),
+                    },
+                )]),
+                description: None,
+            },
+        );
+    assert!(matches!(
+        validate_document_invariants(&mixed_case_cycle),
+        Err(DesignError::Validation(_))
+    ));
+}
+
+#[test]
+fn merge_reconciles_colliding_blob_indices_across_branches() {
+    let mut base = sample_base_document();
+    base.preserved = Some(PreservedFigData {
+        schema_blob: vec![1, 2, 3],
+        container_version: 21,
+        color_profile: DocumentColorProfile::Srgb,
+        blobs: BTreeMap::from([(
+            0,
+            RawBlobRef {
+                index: 0,
+                sha256: "sha-base-0".to_owned(),
+                bytes_b64: "AAAA".to_owned(),
+            },
+        )]),
+        ..PreservedFigData::default()
+    });
+
+    let mut ours = base.clone();
+    let mut vec_ours = make_node(
+        "vec-ours",
+        Some("dashboard.vec-ours"),
+        NodeKind::Vector,
+        "Ours Vector",
+        Some("body"),
+        48.0,
+        48.0,
+    );
+    vec_ours.order_key = "a0".to_owned();
+    vec_ours.vector = Some(VectorData {
+        network_blob_index: Some(1),
+        fill_geometry_blobs: vec![1],
+        ..VectorData::default()
+    });
+    ours.nodes
+        .get_mut(&NodeId::new("body"))
+        .expect("body")
+        .children
+        .push(vec_ours.id.clone());
+    ours.nodes.insert(vec_ours.id.clone(), vec_ours);
+    ours.preserved
+        .as_mut()
+        .expect("ours preserved")
+        .blobs
+        .insert(
+            1,
+            RawBlobRef {
+                index: 1,
+                sha256: "sha-ours-blob-1".to_owned(),
+                bytes_b64: "T1VSUw==".to_owned(),
+            },
+        );
+
+    let mut theirs = base.clone();
+    let mut vec_theirs = make_node(
+        "vec-theirs",
+        Some("dashboard.vec-theirs"),
+        NodeKind::Vector,
+        "Theirs Vector",
+        Some("body"),
+        64.0,
+        64.0,
+    );
+    vec_theirs.order_key = "a1".to_owned();
+    vec_theirs.wire_guid = Some(WireGuid::new(1, 77));
+    vec_theirs.vector = Some(VectorData {
+        network_blob_index: Some(1),
+        fill_geometry_blobs: vec![1],
+        stroke_geometry_blobs: vec![1],
+        ..VectorData::default()
+    });
+    theirs
+        .nodes
+        .get_mut(&NodeId::new("body"))
+        .expect("body")
+        .children
+        .push(vec_theirs.id.clone());
+    theirs.nodes.insert(vec_theirs.id.clone(), vec_theirs);
+    let theirs_p = theirs.preserved.as_mut().expect("theirs preserved");
+    theirs_p.blobs.insert(
+        1,
+        RawBlobRef {
+            index: 1,
+            sha256: "sha-theirs-blob-1".to_owned(),
+            bytes_b64: "VEhFSVJT".to_owned(),
+        },
+    );
+    theirs_p.derived_text.insert(
+        WireGuid::new(1, 77),
+        DerivedTextSnapshot {
+            raw_json: serde_json::json!({ "glyphs": [{ "commandsBlob": 1 }] }),
+            glyph_blobs: vec![1],
+        },
+    );
+
+    let merged = merge_scenes(&base, &ours, &theirs).expect("blob collision merge must succeed");
+    assert!(merged.conflicts.is_empty());
+    validate_document_invariants(&merged.document).expect("merged doc valid");
+
+    let preserved = merged
+        .document
+        .preserved
+        .as_ref()
+        .expect("preserved retained");
+    assert_eq!(
+        preserved.blobs.get(&1).map(|b| b.sha256.as_str()),
+        Some("sha-ours-blob-1")
+    );
+    let theirs_vec_node = merged
+        .document
+        .nodes
+        .get(&NodeId::new("vec-theirs"))
+        .expect("vec-theirs");
+    let remapped_idx = theirs_vec_node
+        .vector
+        .as_ref()
+        .expect("vec-theirs vector")
+        .network_blob_index
+        .expect("remapped network_blob_index");
+    assert_ne!(remapped_idx, 1);
+    assert_eq!(
+        preserved
+            .blobs
+            .get(&remapped_idx)
+            .map(|b| b.sha256.as_str()),
+        Some("sha-theirs-blob-1")
+    );
+    assert_eq!(
+        theirs_vec_node
+            .vector
+            .as_ref()
+            .expect("vector")
+            .fill_geometry_blobs,
+        vec![remapped_idx]
+    );
+    assert_eq!(
+        theirs_vec_node
+            .vector
+            .as_ref()
+            .expect("vector")
+            .stroke_geometry_blobs,
+        vec![remapped_idx]
+    );
+    let dt = preserved
+        .derived_text
+        .get(&WireGuid::new(1, 77))
+        .expect("theirs derived_text");
+    assert_eq!(dt.glyph_blobs, vec![remapped_idx]);
+    assert_eq!(
+        dt.raw_json["glyphs"][0]["commandsBlob"],
+        serde_json::json!(remapped_idx)
+    );
+}
+
+#[test]
+fn merge_reconciles_colliding_wire_guids_and_delete_vs_edit_sidecars() {
+    let mut base = sample_base_document();
+    base.nodes
+        .get_mut(&NodeId::new("body"))
+        .expect("body")
+        .wire_guid = Some(WireGuid::new(1, 3));
+    base.preserved = Some(PreservedFigData {
+        schema_blob: vec![0xAA, 0xBB],
+        container_version: 21,
+        color_profile: DocumentColorProfile::Srgb,
+        plugin_data: BTreeMap::from([(
+            WireGuid::new(1, 3),
+            vec![PluginDataRecord {
+                plugin_id: "akort".to_owned(),
+                key: "body_meta".to_owned(),
+                value: "keep-me".to_owned(),
+            }],
+        )]),
+        source_to_wire: BTreeMap::from([
+            (NodeId::new("page-1"), WireGuid::new(0, 1)),
+            (NodeId::new("body"), WireGuid::new(1, 3)),
+        ]),
+        baseline_node_digests: BTreeMap::from([(NodeId::new("body"), "digest-body".to_owned())]),
+        ..PreservedFigData::default()
+    });
+
+    // Part A: both branches add distinct nodes with colliding WireGuid(1, 50).
+    let mut ours = base.clone();
+    let mut node_a = make_node(
+        "card-a",
+        Some("dashboard.card-a"),
+        NodeKind::Frame,
+        "Card A",
+        Some("header"),
+        100.0,
+        40.0,
+    );
+    node_a.order_key = "a1".to_owned();
+    node_a.wire_guid = Some(WireGuid::new(1, 50));
+    ours.nodes
+        .get_mut(&NodeId::new("header"))
+        .expect("header")
+        .children
+        .push(node_a.id.clone());
+    ours.nodes.insert(node_a.id.clone(), node_a);
+    let ours_p = ours.preserved.as_mut().expect("ours preserved");
+    ours_p
+        .source_to_wire
+        .insert(NodeId::new("card-a"), WireGuid::new(1, 50));
+    ours_p.plugin_data.insert(
+        WireGuid::new(1, 50),
+        vec![PluginDataRecord {
+            plugin_id: "akort".to_owned(),
+            key: "owner".to_owned(),
+            value: "ours".to_owned(),
+        }],
+    );
+
+    // Part B: ours modifies `body`, while theirs deletes `body` and removes its sidecar entries.
+    ours.nodes
+        .get_mut(&NodeId::new("body"))
+        .expect("body")
+        .width = 1000.0;
+
+    let mut theirs = base.clone();
+    let mut node_b = make_node(
+        "card-b",
+        Some("dashboard.card-b"),
+        NodeKind::Frame,
+        "Card B",
+        Some("header"),
+        100.0,
+        40.0,
+    );
+    node_b.order_key = "a2".to_owned();
+    node_b.wire_guid = Some(WireGuid::new(1, 50));
+    theirs
+        .nodes
+        .get_mut(&NodeId::new("header"))
+        .expect("header")
+        .children
+        .push(node_b.id.clone());
+    theirs.nodes.insert(node_b.id.clone(), node_b);
+    theirs
+        .nodes
+        .get_mut(&NodeId::new("dashboard"))
+        .expect("dashboard")
+        .children
+        .retain(|id| id != &NodeId::new("body"));
+    theirs.nodes.remove(&NodeId::new("body"));
+    let theirs_p = theirs.preserved.as_mut().expect("theirs preserved");
+    theirs_p.source_to_wire.remove(&NodeId::new("body"));
+    theirs_p.baseline_node_digests.remove(&NodeId::new("body"));
+    theirs_p.plugin_data.remove(&WireGuid::new(1, 3));
+    theirs_p
+        .source_to_wire
+        .insert(NodeId::new("card-b"), WireGuid::new(1, 50));
+    theirs_p.plugin_data.insert(
+        WireGuid::new(1, 50),
+        vec![PluginDataRecord {
+            plugin_id: "akort".to_owned(),
+            key: "owner".to_owned(),
+            value: "theirs".to_owned(),
+        }],
+    );
+
+    let merged = merge_scenes(&base, &ours, &theirs).expect("merge must reconcile wire guids");
+    validate_document_invariants(&merged.document).expect("merged doc valid");
+
+    let preserved = merged
+        .document
+        .preserved
+        .as_ref()
+        .expect("preserved retained");
+
+    // Colliding WireGuid(1, 50) must be split into two distinct GUIDs matching source_to_wire.
+    let guid_a = merged.document.nodes[&NodeId::new("card-a")]
+        .wire_guid
+        .expect("card-a guid");
+    let guid_b = merged.document.nodes[&NodeId::new("card-b")]
+        .wire_guid
+        .expect("card-b guid");
+    assert_ne!(guid_a, guid_b);
+    assert_eq!(
+        preserved.source_to_wire.get(&NodeId::new("card-a")),
+        Some(&guid_a)
+    );
+    assert_eq!(
+        preserved.source_to_wire.get(&NodeId::new("card-b")),
+        Some(&guid_b)
+    );
+    assert_eq!(
+        preserved
+            .plugin_data
+            .get(&guid_a)
+            .and_then(|v| v.first())
+            .map(|r| r.value.as_str()),
+        Some("ours")
+    );
+    assert_eq!(
+        preserved
+            .plugin_data
+            .get(&guid_b)
+            .and_then(|v| v.first())
+            .map(|r| r.value.as_str()),
+        Some("theirs")
+    );
+
+    // Resurrected delete-vs-modify `body` must retain wire_guid, source_to_wire, digest, and plugin_data.
+    let body_node = merged
+        .document
+        .nodes
+        .get(&NodeId::new("body"))
+        .expect("body survives");
+    assert_eq!(body_node.wire_guid, Some(WireGuid::new(1, 3)));
+    assert_eq!(
+        preserved.source_to_wire.get(&NodeId::new("body")),
+        Some(&WireGuid::new(1, 3))
+    );
+    assert_eq!(
+        preserved
+            .baseline_node_digests
+            .get(&NodeId::new("body"))
+            .map(String::as_str),
+        Some("digest-body")
+    );
+    assert_eq!(
+        preserved
+            .plugin_data
+            .get(&WireGuid::new(1, 3))
+            .and_then(|v| v.first())
+            .map(|r| r.value.as_str()),
+        Some("keep-me")
+    );
+}
+
+#[test]
+fn merge_resurrected_raw_component_preserves_id_over_colliding_sourced_node() {
+    let mut base = sample_base_document();
+    let mut raw_comp = make_node(
+        "btn",
+        None,
+        NodeKind::Component,
+        "Raw Button",
+        None,
+        120.0,
+        40.0,
+    );
+    raw_comp.order_key = "b0".to_owned();
+    base.pages[0].root_children.push(raw_comp.id.clone());
+    base.nodes.insert(raw_comp.id.clone(), raw_comp);
+    validate_document_invariants(&base).expect("base valid");
+
+    // Ours deletes raw component `btn` and reuses NodeId("btn") for a newly added sourced node.
+    let mut ours = base.clone();
+    ours.pages[0]
+        .root_children
+        .retain(|id| id != &NodeId::new("btn"));
+    ours.nodes.remove(&NodeId::new("btn"));
+    let mut sourced_reuser = make_node(
+        "btn",
+        Some("hero.btn"),
+        NodeKind::Rectangle,
+        "Hero CTA",
+        Some("body"),
+        140.0,
+        44.0,
+    );
+    sourced_reuser.order_key = "a0".to_owned();
+    ours.nodes
+        .get_mut(&NodeId::new("body"))
+        .expect("body")
+        .children
+        .push(sourced_reuser.id.clone());
+    ours.nodes.insert(sourced_reuser.id.clone(), sourced_reuser);
+
+    // Theirs keeps raw component `btn` unchanged and adds an Instance referencing `btn`.
+    let mut theirs = base.clone();
+    let mut inst = make_node(
+        "btn-inst",
+        Some("dashboard.btn-inst"),
+        NodeKind::Instance,
+        "Button Instance",
+        Some("body"),
+        120.0,
+        40.0,
+    );
+    inst.order_key = "a1".to_owned();
+    inst.component_id = Some(NodeId::new("btn"));
+    theirs
+        .nodes
+        .get_mut(&NodeId::new("body"))
+        .expect("body")
+        .children
+        .push(inst.id.clone());
+    theirs.nodes.insert(inst.id.clone(), inst);
+
+    let merged = merge_scenes(&base, &ours, &theirs)
+        .expect("resurrected raw component must keep original NodeId");
+    validate_document_invariants(&merged.document).expect("merged doc valid");
+
+    let comp_node = merged
+        .document
+        .nodes
+        .get(&NodeId::new("btn"))
+        .expect("resurrected raw component must keep NodeId(\"btn\")");
+    assert_eq!(comp_node.kind, NodeKind::Component);
+    assert!(comp_node.source_id.is_none());
+
+    let sourced_node = merged
+        .document
+        .nodes
+        .values()
+        .find(|n| n.source_id.as_ref().map(SourceId::as_str) == Some("hero.btn"))
+        .expect("sourced node survives");
+    assert_ne!(sourced_node.id, NodeId::new("btn"));
+
+    let inst_node = merged
+        .document
+        .nodes
+        .get(&NodeId::new("btn-inst"))
+        .expect("instance survives");
+    assert_eq!(inst_node.component_id, Some(NodeId::new("btn")));
+}
+
+#[test]
+fn validate_invariants_scopes_nested_overrides_across_intermediate_frames() {
+    let mut doc = sample_base_document();
+
+    let mut btn_set = make_node(
+        "btn-set",
+        Some("components.btn-set"),
+        NodeKind::ComponentSet,
+        "Button",
+        None,
+        120.0,
+        40.0,
+    );
+    btn_set.order_key = "b0".to_owned();
+    btn_set.children = vec![NodeId::new("btn-sm"), NodeId::new("btn-lg")];
+
+    let mut btn_sm = make_node(
+        "btn-sm",
+        Some("components.btn-set.sm"),
+        NodeKind::Component,
+        "Size=Small",
+        Some("btn-set"),
+        80.0,
+        32.0,
+    );
+    btn_sm.order_key = "a0".to_owned();
+
+    let mut btn_lg = make_node(
+        "btn-lg",
+        Some("components.btn-set.lg"),
+        NodeKind::Component,
+        "Size=Large",
+        Some("btn-set"),
+        140.0,
+        48.0,
+    );
+    btn_lg.order_key = "a1".to_owned();
+    btn_lg.children = vec![NodeId::new("btn-lg-glyph")];
+
+    let mut btn_lg_glyph = make_node(
+        "btn-lg-glyph",
+        Some("glyph"),
+        NodeKind::Icon,
+        "Glyph",
+        Some("btn-lg"),
+        16.0,
+        16.0,
+    );
+    btn_lg_glyph.order_key = "a0".to_owned();
+
+    // Card component contains an ordinary intermediate Frame `card-header` (`source_id: "header"`) wrapping `cta`.
+    let mut card = make_node(
+        "card-comp",
+        Some("components.card"),
+        NodeKind::Component,
+        "Card",
+        None,
+        320.0,
+        160.0,
+    );
+    card.order_key = "b1".to_owned();
+    card.children = vec![NodeId::new("card-header")];
+
+    let mut card_header = make_node(
+        "card-header",
+        Some("header"),
+        NodeKind::Frame,
+        "Header Wrap",
+        Some("card-comp"),
+        320.0,
+        48.0,
+    );
+    card_header.order_key = "a0".to_owned();
+    card_header.children = vec![NodeId::new("card-cta")];
+
+    let mut card_cta = make_node(
+        "card-cta",
+        Some("cta"),
+        NodeKind::Instance,
+        "CTA",
+        Some("card-header"),
+        80.0,
+        32.0,
+    );
+    card_cta.order_key = "a0".to_owned();
+    card_cta.component_id = Some(NodeId::new("btn-set"));
+
+    let mut hero_card = make_node(
+        "hero-card",
+        Some("dashboard.hero-card"),
+        NodeKind::Instance,
+        "Hero Card",
+        Some("body"),
+        320.0,
+        160.0,
+    );
+    hero_card.order_key = "a0".to_owned();
+    hero_card.component_id = Some(NodeId::new("card-comp"));
+    hero_card.instance_overrides = vec![
+        InstanceOverride {
+            target_path: "header/cta/Size".to_owned(),
+            value: OverrideValue::Property(serde_json::json!("Large")),
+        },
+        InstanceOverride {
+            target_path: "header/cta/glyph".to_owned(),
+            value: OverrideValue::Icon("star".to_owned()),
+        },
+    ];
+
+    doc.pages[0].root_children.push(btn_set.id.clone());
+    doc.pages[0].root_children.push(card.id.clone());
+    doc.nodes
+        .get_mut(&NodeId::new("body"))
+        .expect("body")
+        .children
+        .push(hero_card.id.clone());
+    for node in [
+        btn_set,
+        btn_sm,
+        btn_lg,
+        btn_lg_glyph,
+        card,
+        card_header,
+        card_cta,
+        hero_card,
+    ] {
+        doc.nodes.insert(node.id.clone(), node);
+    }
+
+    validate_document_invariants(&doc)
+        .expect("nested override scoped through intermediate Frame must select Large variant");
+
+    // Without `header/cta/Size = "Large"`, `cta` defaults to Small which has no `glyph` child.
+    let mut missing_size_override = doc.clone();
+    missing_size_override
+        .nodes
+        .get_mut(&NodeId::new("hero-card"))
+        .expect("hero-card")
+        .instance_overrides = vec![InstanceOverride {
+        target_path: "header/cta/glyph".to_owned(),
+        value: OverrideValue::Icon("star".to_owned()),
+    }];
+    assert!(matches!(
+        validate_document_invariants(&missing_size_override),
+        Err(DesignError::Validation(_))
+    ));
+}
+
+#[test]
+fn validate_invariants_empty_modes_exact_lookup_and_late_variable_cycle() {
+    // 1. When `col.modes` is empty, `values_by_mode` uses exact key lookup (no case-insensitive folding).
+    let mut exact_doc = sample_base_document();
+    exact_doc.collections.insert(
+        "RawTokens".to_owned(),
+        VariableCollection {
+            name: "RawTokens".to_owned(),
+            default_mode: String::new(),
+            modes: Vec::new(),
+            variables: BTreeMap::from([
+                (
+                    "a".to_owned(),
+                    VariableDef {
+                        name: "a".to_owned(),
+                        var_type: VariableType::Color,
+                        values_by_mode: BTreeMap::from([(
+                            "dark".to_owned(),
+                            VariableValue::Alias {
+                                collection: "RawTokens".to_owned(),
+                                name: "b".to_owned(),
+                            },
+                        )]),
+                        description: None,
+                    },
+                ),
+                (
+                    "b".to_owned(),
+                    VariableDef {
+                        name: "b".to_owned(),
+                        var_type: VariableType::Color,
+                        values_by_mode: BTreeMap::from([(
+                            "Dark".to_owned(),
+                            VariableValue::Alias {
+                                collection: "RawTokens".to_owned(),
+                                name: "a".to_owned(),
+                            },
+                        )]),
+                        description: None,
+                    },
+                ),
+            ]),
+        },
+    );
+    validate_document_invariants(&exact_doc)
+        .expect("empty col.modes must not fold distinct-case keys into a false cycle");
+
+    // 2. A late variable cycle after a long acyclic alias chain must still be detected cleanly.
+    let mut late_cycle = sample_base_document();
+    let mut vars = BTreeMap::new();
+    for idx in 0..200usize {
+        let key = format!("a_{idx:03}");
+        let val = if idx + 1 < 200 {
+            VariableValue::Alias {
+                collection: "Chain".to_owned(),
+                name: format!("a_{:03}", idx + 1),
+            }
+        } else {
+            VariableValue::Float(1.0)
+        };
+        vars.insert(
+            key.clone(),
+            VariableDef {
+                name: key,
+                var_type: VariableType::Float,
+                values_by_mode: BTreeMap::from([("default".to_owned(), val)]),
+                description: None,
+            },
+        );
+    }
+    vars.insert(
+        "z_cycle_1".to_owned(),
+        VariableDef {
+            name: "z_cycle_1".to_owned(),
+            var_type: VariableType::Float,
+            values_by_mode: BTreeMap::from([(
+                "default".to_owned(),
+                VariableValue::Alias {
+                    collection: "Chain".to_owned(),
+                    name: "z_cycle_2".to_owned(),
+                },
+            )]),
+            description: None,
+        },
+    );
+    vars.insert(
+        "z_cycle_2".to_owned(),
+        VariableDef {
+            name: "z_cycle_2".to_owned(),
+            var_type: VariableType::Float,
+            values_by_mode: BTreeMap::from([(
+                "default".to_owned(),
+                VariableValue::Alias {
+                    collection: "Chain".to_owned(),
+                    name: "z_cycle_1".to_owned(),
+                },
+            )]),
+            description: None,
+        },
+    );
+    late_cycle.collections.insert(
+        "Chain".to_owned(),
+        VariableCollection {
+            name: "Chain".to_owned(),
+            default_mode: "default".to_owned(),
+            modes: vec![VariableMode {
+                id: "default".to_owned(),
+                name: "Default".to_owned(),
+            }],
+            variables: vars,
+        },
+    );
+    assert!(matches!(
+        validate_document_invariants(&late_cycle),
+        Err(DesignError::Validation(_))
+    ));
+}
+
+#[test]
+fn merge_same_vector_colliding_blob_index_emits_conflict_and_preserves_both_blobs() {
+    let mut base = sample_base_document();
+    let mut shared_vec = make_node(
+        "shared-vec",
+        Some("dashboard.shared-vec"),
+        NodeKind::Vector,
+        "Shared Vector",
+        Some("body"),
+        48.0,
+        48.0,
+    );
+    shared_vec.order_key = "a0".to_owned();
+    shared_vec.wire_guid = Some(WireGuid::new(1, 88));
+    shared_vec.vector = Some(VectorData {
+        network_blob_index: Some(0),
+        ..VectorData::default()
+    });
+    base.nodes
+        .get_mut(&NodeId::new("body"))
+        .expect("body")
+        .children
+        .push(shared_vec.id.clone());
+    base.nodes.insert(shared_vec.id.clone(), shared_vec);
+    base.preserved = Some(PreservedFigData {
+        schema_blob: vec![1, 2, 3],
+        container_version: 21,
+        color_profile: DocumentColorProfile::Srgb,
+        blobs: BTreeMap::from([(
+            0,
+            RawBlobRef {
+                index: 0,
+                sha256: "sha-base-0".to_owned(),
+                bytes_b64: "AAAA".to_owned(),
+            },
+        )]),
+        source_to_wire: BTreeMap::from([(NodeId::new("shared-vec"), WireGuid::new(1, 88))]),
+        ..PreservedFigData::default()
+    });
+
+    // Both branches edit the same vector to blob index 1 with DIFFERENT payloads.
+    let mut ours = base.clone();
+    ours.nodes
+        .get_mut(&NodeId::new("shared-vec"))
+        .expect("shared-vec")
+        .vector = Some(VectorData {
+        network_blob_index: Some(1),
+        ..VectorData::default()
+    });
+    let ours_p = ours.preserved.as_mut().expect("ours preserved");
+    ours_p.blobs.insert(
+        1,
+        RawBlobRef {
+            index: 1,
+            sha256: "sha-ours-1".to_owned(),
+            bytes_b64: "T1VSUw==".to_owned(),
+        },
+    );
+    ours_p.node_unmodeled_fields.insert(
+        WireGuid::new(1, 88),
+        BTreeMap::from([("commandsBlob".to_owned(), serde_json::json!(1))]),
+    );
+
+    let mut theirs = base.clone();
+    theirs
+        .nodes
+        .get_mut(&NodeId::new("shared-vec"))
+        .expect("shared-vec")
+        .vector = Some(VectorData {
+        network_blob_index: Some(1),
+        ..VectorData::default()
+    });
+    let theirs_p = theirs.preserved.as_mut().expect("theirs preserved");
+    theirs_p.blobs.insert(
+        1,
+        RawBlobRef {
+            index: 1,
+            sha256: "sha-theirs-1".to_owned(),
+            bytes_b64: "VEhFSVJT".to_owned(),
+        },
+    );
+
+    let merged = merge_scenes(&base, &ours, &theirs).expect("merge returns conflict + both blobs");
+    validate_document_invariants(&merged.document).expect("merged doc valid");
+
+    // Must detect a vector conflict (`1` vs remapped `2`) instead of silently treating them equal.
+    assert!(
+        merged
+            .conflicts
+            .iter()
+            .any(|c| c.node_id == "source:dashboard.shared-vec" && c.property == "vector")
+    );
+    let preserved = merged
+        .document
+        .preserved
+        .as_ref()
+        .expect("preserved retained");
+    assert_eq!(
+        preserved.blobs.get(&1).map(|b| b.sha256.as_str()),
+        Some("sha-ours-1")
+    );
+    assert_eq!(
+        preserved.blobs.get(&2).map(|b| b.sha256.as_str()),
+        Some("sha-theirs-1")
+    );
+    // Ours-only unmodeled field must stay at `1`, never rewritten to `theirs`'s `2`.
+    assert_eq!(
+        preserved
+            .node_unmodeled_fields
+            .get(&WireGuid::new(1, 88))
+            .and_then(|m| m.get("commandsBlob")),
+        Some(&serde_json::json!(1))
+    );
+}
+
+#[test]
+fn merge_remaps_non_colliding_branch_guids_and_colliding_page_guids() {
+    let mut base = sample_base_document();
+    base.nodes
+        .get_mut(&NodeId::new("dashboard"))
+        .expect("dashboard")
+        .wire_guid = Some(WireGuid::new(1, 1));
+    base.nodes
+        .get_mut(&NodeId::new("header"))
+        .expect("header")
+        .wire_guid = Some(WireGuid::new(1, 2));
+    base.preserved = Some(PreservedFigData {
+        schema_blob: vec![7, 8, 9],
+        container_version: 21,
+        color_profile: DocumentColorProfile::Srgb,
+        source_to_wire: BTreeMap::from([
+            (NodeId::new("page-1"), WireGuid::new(0, 1)),
+            (NodeId::new("dashboard"), WireGuid::new(1, 1)),
+            (NodeId::new("header"), WireGuid::new(1, 2)),
+        ]),
+        raw_node_changes: BTreeMap::from([(
+            WireGuid::new(1, 1),
+            serde_json::json!({
+                "guid": { "sessionID": 1, "localID": 1 },
+                "parentIndex": { "guid": { "sessionID": 0, "localID": 1 }, "position": "a0" },
+            }),
+        )]),
+        ..PreservedFigData::default()
+    });
+
+    // Ours adds page-ours with GUID 0:10 and keeps header at GUID 1:2.
+    let mut ours = base.clone();
+    ours.pages.push(PageMeta {
+        id: NodeId::new("page-ours"),
+        name: "Ours Page".to_owned(),
+        background: None,
+        root_children: Vec::new(),
+    });
+    let ours_p = ours.preserved.as_mut().expect("ours preserved");
+    ours_p
+        .source_to_wire
+        .insert(NodeId::new("page-ours"), WireGuid::new(0, 10));
+    ours_p.plugin_data.insert(
+        WireGuid::new(0, 10),
+        vec![PluginDataRecord {
+            plugin_id: "akort".to_owned(),
+            key: "page_owner".to_owned(),
+            value: "ours".to_owned(),
+        }],
+    );
+
+    // Theirs adds page-theirs (GUID 0:10) with a child carrying raw_node_changes pointing to 0:10, and renumbers header to 2:99.
+    let mut theirs = base.clone();
+    let mut theirs_child = make_node(
+        "theirs-page-child",
+        Some("theirs.page-child"),
+        NodeKind::Frame,
+        "Theirs Child",
+        None,
+        320.0,
+        200.0,
+    );
+    theirs_child.is_artboard = true;
+    theirs_child.order_key = "a0".to_owned();
+    theirs_child.wire_guid = Some(WireGuid::new(1, 60));
+    theirs.nodes.insert(theirs_child.id.clone(), theirs_child);
+    theirs.pages.push(PageMeta {
+        id: NodeId::new("page-theirs"),
+        name: "Theirs Page".to_owned(),
+        background: None,
+        root_children: vec![NodeId::new("theirs-page-child")],
+    });
+    theirs
+        .nodes
+        .get_mut(&NodeId::new("header"))
+        .expect("header")
+        .wire_guid = Some(WireGuid::new(2, 99));
+    let theirs_p = theirs.preserved.as_mut().expect("theirs preserved");
+    theirs_p
+        .source_to_wire
+        .insert(NodeId::new("page-theirs"), WireGuid::new(0, 10));
+    theirs_p
+        .source_to_wire
+        .insert(NodeId::new("theirs-page-child"), WireGuid::new(1, 60));
+    theirs_p
+        .source_to_wire
+        .insert(NodeId::new("header"), WireGuid::new(2, 99));
+    theirs_p.plugin_data.insert(
+        WireGuid::new(0, 10),
+        vec![PluginDataRecord {
+            plugin_id: "akort".to_owned(),
+            key: "page_owner".to_owned(),
+            value: "theirs".to_owned(),
+        }],
+    );
+    theirs_p.plugin_data.insert(
+        WireGuid::new(2, 99),
+        vec![PluginDataRecord {
+            plugin_id: "akort".to_owned(),
+            key: "from_theirs".to_owned(),
+            value: "merged_on_header".to_owned(),
+        }],
+    );
+    theirs_p.raw_node_changes.insert(
+        WireGuid::new(1, 60),
+        serde_json::json!({
+            "guid": { "sessionID": 1, "localID": 60 },
+            "parentIndex": { "guid": { "sessionID": 0, "localID": 10 }, "position": "a0" },
+        }),
+    );
+
+    let merged =
+        merge_scenes(&base, &ours, &theirs).expect("merge must reconcile branch & page guids");
+    assert!(merged.conflicts.is_empty());
+    validate_document_invariants(&merged.document).expect("merged doc valid");
+
+    let preserved = merged
+        .document
+        .preserved
+        .as_ref()
+        .expect("preserved retained");
+
+    // Non-colliding branch GUID 2:99 on theirs's `header` must merge its sidecars onto authoritative 1:2.
+    assert_eq!(
+        merged.document.nodes[&NodeId::new("header")].wire_guid,
+        Some(WireGuid::new(1, 2))
+    );
+    assert!(
+        preserved
+            .plugin_data
+            .get(&WireGuid::new(1, 2))
+            .is_some_and(|recs| recs
+                .iter()
+                .any(|r| r.key == "from_theirs" && r.value == "merged_on_header"))
+    );
+    assert!(!preserved.plugin_data.contains_key(&WireGuid::new(2, 99)));
+
+    // Colliding page GUIDs 0:10 on page-ours and page-theirs must be separated cleanly.
+    let g_ours = *preserved
+        .source_to_wire
+        .get(&NodeId::new("page-ours"))
+        .expect("page-ours guid");
+    let g_theirs = *preserved
+        .source_to_wire
+        .get(&NodeId::new("page-theirs"))
+        .expect("page-theirs guid");
+    assert_ne!(g_ours, g_theirs);
+    assert_eq!(
+        preserved
+            .plugin_data
+            .get(&g_ours)
+            .and_then(|v| v.first())
+            .map(|r| r.value.as_str()),
+        Some("ours")
+    );
+    assert_eq!(
+        preserved
+            .plugin_data
+            .get(&g_theirs)
+            .and_then(|v| v.first())
+            .map(|r| r.value.as_str()),
+        Some("theirs")
+    );
+
+    // Child's stale raw_node_changes referencing reminted page GUID 0:10 must be dropped; untouched dashboard raw_node_changes stays.
+    assert!(
+        merged
+            .document
+            .nodes
+            .contains_key(&NodeId::new("theirs-page-child"))
+    );
+    assert!(
+        !preserved
+            .raw_node_changes
+            .contains_key(&WireGuid::new(1, 60))
+    );
+    assert!(
+        preserved
+            .raw_node_changes
+            .contains_key(&WireGuid::new(1, 1))
+    );
+}
+
+#[test]
+fn merge_incompatible_container_version_retains_premerged_blobs() {
+    let mut base = sample_base_document();
+    base.preserved = Some(PreservedFigData {
+        schema_blob: vec![7, 8, 9],
+        container_version: 20,
+        color_profile: DocumentColorProfile::Srgb,
+        blobs: BTreeMap::from([(
+            0,
+            RawBlobRef {
+                index: 0,
+                sha256: "sha-base-0".to_owned(),
+                bytes_b64: "QkFTRTA=".to_owned(),
+            },
+        )]),
+        ..PreservedFigData::default()
+    });
+
+    let mut ours = base.clone();
+    let mut vec_ours = make_node(
+        "vec-ours",
+        Some("dashboard.vec-ours"),
+        NodeKind::Vector,
+        "Ours Vector",
+        Some("body"),
+        24.0,
+        24.0,
+    );
+    vec_ours.order_key = "a0".to_owned();
+    vec_ours.vector = Some(VectorData {
+        network_blob_index: Some(1),
+        ..VectorData::default()
+    });
+    ours.nodes
+        .get_mut(&NodeId::new("body"))
+        .expect("body")
+        .children
+        .push(vec_ours.id.clone());
+    ours.nodes.insert(vec_ours.id.clone(), vec_ours);
+    let ours_p = ours.preserved.as_mut().expect("ours preserved");
+    ours_p.container_version = 21;
+    ours_p.blobs.insert(
+        1,
+        RawBlobRef {
+            index: 1,
+            sha256: "sha-ours-1".to_owned(),
+            bytes_b64: "T1VSUzE=".to_owned(),
+        },
+    );
+
+    let mut theirs = base.clone();
+    let mut vec_theirs = make_node(
+        "vec-theirs",
+        Some("dashboard.vec-theirs"),
+        NodeKind::Vector,
+        "Theirs Vector",
+        Some("body"),
+        24.0,
+        24.0,
+    );
+    vec_theirs.order_key = "a1".to_owned();
+    vec_theirs.vector = Some(VectorData {
+        network_blob_index: Some(1),
+        ..VectorData::default()
+    });
+    theirs
+        .nodes
+        .get_mut(&NodeId::new("body"))
+        .expect("body")
+        .children
+        .push(vec_theirs.id.clone());
+    theirs.nodes.insert(vec_theirs.id.clone(), vec_theirs);
+    let theirs_p = theirs.preserved.as_mut().expect("theirs preserved");
+    theirs_p.container_version = 22;
+    theirs_p.blobs.insert(
+        1,
+        RawBlobRef {
+            index: 1,
+            sha256: "sha-theirs-1".to_owned(),
+            bytes_b64: "VEhFSVJTMQ==".to_owned(),
+        },
+    );
+
+    let merged = merge_scenes(&base, &ours, &theirs)
+        .expect("incompatible container_version must still retain premerged blobs");
+    assert!(merged.conflicts.is_empty());
+    validate_document_invariants(&merged.document).expect("merged doc valid");
+
+    let preserved = merged
+        .document
+        .preserved
+        .as_ref()
+        .expect("preserved retained");
+    assert_eq!(preserved.container_version, 21);
+    assert_eq!(
+        preserved.blobs.get(&1).map(|b| b.sha256.as_str()),
+        Some("sha-ours-1")
+    );
+    let remapped_idx = merged.document.nodes[&NodeId::new("vec-theirs")]
+        .vector
+        .as_ref()
+        .and_then(|v| v.network_blob_index)
+        .expect("theirs vector retains remapped blob index");
+    assert_ne!(remapped_idx, 1);
+    assert_eq!(
+        preserved
+            .blobs
+            .get(&remapped_idx)
+            .map(|b| b.sha256.as_str()),
+        Some("sha-theirs-1")
+    );
+
+    // If a surviving vector still references a truly missing blob index, emit an explicit conflict.
+    let mut theirs_missing = theirs.clone();
+    theirs_missing
+        .nodes
+        .get_mut(&NodeId::new("vec-theirs"))
+        .expect("vec-theirs")
+        .vector = Some(VectorData {
+        network_blob_index: Some(99),
+        ..VectorData::default()
+    });
+    let merged_missing = merge_scenes(&base, &ours, &theirs_missing)
+        .expect("missing blob produces conflict instead of silent dangling ref");
+    assert!(
+        merged_missing
+            .conflicts
+            .iter()
+            .any(|c| c.node_id == "blob:99" && c.property == "existence")
+    );
+}
+
+#[test]
+fn merge_plugin_data_repeated_records_preserves_deletion() {
+    let mut base = sample_base_document();
+    base.nodes
+        .get_mut(&NodeId::new("header"))
+        .expect("header")
+        .wire_guid = Some(WireGuid::new(1, 2));
+    let rec_a = PluginDataRecord {
+        plugin_id: "p".to_owned(),
+        key: "k".to_owned(),
+        value: "a".to_owned(),
+    };
+    let rec_b = PluginDataRecord {
+        plugin_id: "p".to_owned(),
+        key: "k".to_owned(),
+        value: "b".to_owned(),
+    };
+    base.preserved = Some(PreservedFigData {
+        schema_blob: vec![1, 2, 3],
+        container_version: 21,
+        color_profile: DocumentColorProfile::Srgb,
+        plugin_data: BTreeMap::from([(WireGuid::new(1, 2), vec![rec_a.clone(), rec_a.clone()])]),
+        ..PreservedFigData::default()
+    });
+
+    let mut ours = base.clone();
+    ours.preserved
+        .as_mut()
+        .expect("ours preserved")
+        .plugin_data
+        .insert(
+            WireGuid::new(1, 2),
+            vec![rec_a.clone(), rec_a.clone(), rec_b.clone()],
+        );
+
+    let mut theirs = base.clone();
+    theirs
+        .preserved
+        .as_mut()
+        .expect("theirs preserved")
+        .plugin_data
+        .insert(WireGuid::new(1, 2), vec![rec_a.clone()]);
+
+    let merged =
+        merge_scenes(&base, &ours, &theirs).expect("repeated plugin record merge must succeed");
+    assert!(merged.conflicts.is_empty());
+    let merged_recs = merged
+        .document
+        .preserved
+        .as_ref()
+        .and_then(|p| p.plugin_data.get(&WireGuid::new(1, 2)))
+        .expect("merged plugin_data present");
+    assert_eq!(merged_recs, &vec![rec_a, rec_b]);
 }

@@ -5,19 +5,44 @@ pub use merge3::*;
 pub use semantic_diff::*;
 
 use std::collections::BTreeSet;
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::ir::{
     AkDesignDocument, DocumentColorProfile, NodeId, NodeRecord, PaintKind, SourceId, VariableValue,
     normalize_f32, normalize_json_value,
 };
 
-pub(crate) fn stable_node_key(node: &NodeRecord) -> &str {
-    node.source_id
-        .as_ref()
-        .map_or(node.id.as_str(), SourceId::as_str)
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum MergeEntityKey {
+    Source(SourceId),
+    RawNode(NodeId),
+}
+
+impl MergeEntityKey {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Source(id) => id.as_str(),
+            Self::RawNode(id) => id.as_str(),
+        }
+    }
+}
+
+impl fmt::Display for MergeEntityKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Source(id) => write!(f, "source:{}", id.as_str()),
+            Self::RawNode(id) => write!(f, "node:{}", id.as_str()),
+        }
+    }
+}
+
+pub fn stable_node_key(node: &NodeRecord) -> MergeEntityKey {
+    match &node.source_id {
+        Some(sid) => MergeEntityKey::Source(sid.clone()),
+        None => MergeEntityKey::RawNode(node.id.clone()),
+    }
 }
 
 pub(crate) fn to_normalized_json<T: Serialize>(value: &T) -> serde_json::Value {
@@ -82,7 +107,11 @@ fn write_node_tree(
         return;
     };
     if !visited.insert(node_id.clone()) {
-        let _ = writeln!(out, "{indent}- <cycle id={:?}>", stable_node_key(node));
+        let _ = writeln!(
+            out,
+            "{indent}- <cycle id={:?}>",
+            stable_node_key(node).to_string()
+        );
         return;
     }
 
@@ -95,7 +124,7 @@ fn write_node_tree(
         out,
         "{indent}- {kind_label} {:?} id={:?} {}x{}",
         node.name,
-        stable_node_key(node),
+        stable_node_key(node).to_string(),
         format_f32_compact(node.width),
         format_f32_compact(node.height)
     );
@@ -247,5 +276,5 @@ pub fn gitattributes_snippet() -> &'static str {
 }
 
 pub fn gitconfig_snippet() -> &'static str {
-    "[diff \"akort-design\"]\n\ttextconv = akort-design textconv\n\tcachetextconv = true\n\n[merge \"akort-design\"]\n\tname = akort-design semantic 3-way merge driver\n\tdriver = akort-design merge %O %A %B -o %A\n"
+    "[diff \"akort-design\"]\n\ttextconv = akort-design vcs textconv\n\tcachetextconv = true\n\n[merge \"akort-design\"]\n\tname = akort-design semantic 3-way merge driver\n\tdriver = akort-design vcs merge %O %A %B -o %A\n"
 }

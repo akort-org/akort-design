@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 use crate::error::{DesignError, DesignResult};
 use crate::fs::WorkspaceFs;
 use crate::ir::{
-    ModuleKind, NodeId, NodeKind, OverrideValue, Paint, PaintKind, ParseMode, ParsedModule,
-    PreservedFigData,
+    DocumentColorProfile, ModuleKind, NodeId, NodeKind, OverrideValue, PageMeta, Paint, PaintKind,
+    ParseMode, ParsedModule, PreservedFigData,
 };
 use crate::limits::{MAX_PROJECT_FILES, MAX_PROJECT_TOTAL_BYTES, MAX_SOURCE_BYTES};
 use crate::linker::manifest::{
@@ -79,6 +79,23 @@ pub fn validate_rel_module_path(path: &str) -> DesignResult<String> {
     Ok(path.to_owned())
 }
 
+pub(crate) fn is_synthetic_default_page(parsed: &ParsedModule, page: &PageMeta) -> bool {
+    page.id.as_str() == "page.default"
+        && page.name == "Page 1"
+        && page.background.is_none()
+        && !parsed.spans.contains_key(&page.id)
+}
+
+fn validate_akdesign_module_path(path: &str) -> DesignResult<String> {
+    let normalized = validate_rel_module_path(path)?;
+    if !normalized.ends_with(".akdesign") {
+        return Err(DesignError::Link(format!(
+            "module path `{normalized}` must end with `.akdesign`"
+        )));
+    }
+    Ok(normalized)
+}
+
 pub fn classify_module_path(rel_path: &str, is_single_file: bool) -> DesignResult<ModuleKind> {
     let normalized = validate_rel_module_path(rel_path)?;
     if is_single_file {
@@ -140,6 +157,22 @@ pub fn validate_module_contents(
             }
         }
         ModuleKind::Component => {
+            if !doc.collections.is_empty() || !doc.styles.is_empty() {
+                return Err(DesignError::Link(format!(
+                    "component module `{}` must not declare token collections or shared styles",
+                    module.rel_path
+                )));
+            }
+            if doc
+                .pages
+                .iter()
+                .any(|p| !is_synthetic_default_page(&module.parsed, p))
+            {
+                return Err(DesignError::Link(format!(
+                    "component module `{}` must not declare explicit pages",
+                    module.rel_path
+                )));
+            }
             let referenced = collect_referenced_children(&module.parsed);
             for node in doc.nodes.values() {
                 if node.is_artboard {
@@ -228,7 +261,7 @@ pub fn load_project_graph(
         }
         (MANIFEST_FILE.to_owned(), discovered)
     } else {
-        let entry = validate_rel_module_path(entrypoint)?;
+        let entry = validate_akdesign_module_path(entrypoint)?;
         let _ = classify_module_path(&entry, manifest.is_single_file)?;
         (entry.clone(), vec![entry])
     };
@@ -273,7 +306,7 @@ pub fn load_project_graph(
                     use_decl.alias
                 )));
             }
-            let target_path = validate_rel_module_path(&use_decl.module_path)?;
+            let target_path = validate_akdesign_module_path(&use_decl.module_path)?;
             let target_kind = classify_module_path(&target_path, manifest.is_single_file)?;
             validate_folder_dag_edge(kind, target_kind, &rel_path, &target_path)?;
             if queued.insert(target_path.clone()) {
@@ -345,7 +378,8 @@ pub fn load_project_graph(
     if !asset_refs.is_empty() {
         let assets_by_stem = index_assets_directory(fs)?;
         for asset_ref in asset_refs {
-            let resolved_paths = resolve_asset_paths(fs, &asset_ref, &assets_by_stem)?;
+            let resolved_paths =
+                resolve_asset_paths(fs, &asset_ref, &assets_by_stem, preservation.as_ref())?;
             for asset_path in resolved_paths {
                 if asset_digests.contains_key(&asset_path) {
                     continue;
@@ -606,21 +640,59 @@ fn dfs_topo<'a>(
 }
 
 fn merge_preserved(dst: &mut PreservedFigData, src: PreservedFigData) {
-    if dst.schema_blob.is_empty() && !src.schema_blob.is_empty() {
-        dst.schema_blob = src.schema_blob;
+    let PreservedFigData {
+        schema_blob,
+        container_version,
+        color_profile,
+        node_unmodeled_fields,
+        node_field_presence,
+        derived_text,
+        saved_geometry,
+        blobs,
+        resource_guids,
+        mode_order,
+        plugin_data,
+        shared_plugin_data,
+        raw_node_changes,
+        preserved_videos,
+        asset_wire_to_sha256,
+        source_to_wire,
+        baseline_node_digests,
+        baseline_collection_digests,
+        baseline_variable_digests,
+        baseline_style_digests,
+    } = src;
+
+    if dst.schema_blob.is_empty() && !schema_blob.is_empty() {
+        dst.schema_blob = schema_blob;
     }
-    if dst.container_version == 0 && src.container_version != 0 {
-        dst.container_version = src.container_version;
+    if dst.container_version == 0 && container_version != 0 {
+        dst.container_version = container_version;
     }
-    dst.node_unmodeled_fields.extend(src.node_unmodeled_fields);
-    dst.node_field_presence.extend(src.node_field_presence);
-    dst.derived_text.extend(src.derived_text);
-    dst.saved_geometry.extend(src.saved_geometry);
-    dst.blobs.extend(src.blobs);
-    dst.resource_guids.extend(src.resource_guids);
-    dst.mode_order.extend(src.mode_order);
-    dst.plugin_data.extend(src.plugin_data);
-    dst.source_to_wire.extend(src.source_to_wire);
+    if dst.color_profile == DocumentColorProfile::Srgb
+        && color_profile != DocumentColorProfile::Srgb
+    {
+        dst.color_profile = color_profile;
+    }
+    dst.node_unmodeled_fields.extend(node_unmodeled_fields);
+    dst.node_field_presence.extend(node_field_presence);
+    dst.derived_text.extend(derived_text);
+    dst.saved_geometry.extend(saved_geometry);
+    dst.blobs.extend(blobs);
+    dst.resource_guids.extend(resource_guids);
+    dst.mode_order.extend(mode_order);
+    dst.plugin_data.extend(plugin_data);
+    dst.shared_plugin_data.extend(shared_plugin_data);
+    dst.raw_node_changes.extend(raw_node_changes);
+    dst.preserved_videos.extend(preserved_videos);
+    dst.asset_wire_to_sha256.extend(asset_wire_to_sha256);
+    dst.source_to_wire.extend(source_to_wire);
+    dst.baseline_node_digests.extend(baseline_node_digests);
+    dst.baseline_collection_digests
+        .extend(baseline_collection_digests);
+    dst.baseline_variable_digests
+        .extend(baseline_variable_digests);
+    dst.baseline_style_digests.extend(baseline_style_digests);
 }
 
 fn collect_referenced_assets(
@@ -753,8 +825,12 @@ fn resolve_asset_paths(
     fs: &dyn WorkspaceFs,
     asset_ref: &str,
     assets_by_stem: &BTreeMap<String, Vec<String>>,
+    preservation: Option<&PreservedFigData>,
 ) -> DesignResult<Vec<String>> {
-    if validate_rel_module_path(asset_ref).is_ok() && fs.exists(asset_ref)? {
+    if asset_ref.starts_with("assets/")
+        && validate_rel_module_path(asset_ref).is_ok()
+        && fs.exists(asset_ref)?
+    {
         return Ok(vec![asset_ref.to_owned()]);
     }
     if !asset_ref.contains('/') {
@@ -767,6 +843,23 @@ fn resolve_asset_paths(
         if let Some(matches) = assets_by_stem.get(asset_ref) {
             return Ok(matches.clone());
         }
+        if let Some(canonical_sha) =
+            preservation.and_then(|p| p.asset_wire_to_sha256.get(asset_ref))
+        {
+            let sha_under_assets = format!("assets/{canonical_sha}");
+            if validate_rel_module_path(&sha_under_assets).is_ok()
+                && fs.exists(&sha_under_assets)?
+            {
+                return Ok(vec![sha_under_assets]);
+            }
+            if let Some(matches) = assets_by_stem.get(canonical_sha) {
+                return Ok(matches.clone());
+            }
+        }
+        return Ok(Vec::new());
+    }
+    if validate_rel_module_path(asset_ref).is_ok() && fs.exists(asset_ref)? {
+        return Ok(vec![asset_ref.to_owned()]);
     }
     Ok(Vec::new())
 }

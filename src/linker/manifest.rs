@@ -1,11 +1,9 @@
-use std::collections::BTreeMap;
-
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::{DesignError, DesignResult};
 use crate::fs::WorkspaceFs;
-use crate::ir::{PreservedFigData, ProjectManifest, ProjectRules};
+use crate::ir::{PreservedFigData, ProjectManifest};
 use crate::limits::{MAX_ARTBOARDS, MAX_PROJECT_TOTAL_BYTES, MAX_SOURCE_BYTES};
 
 pub const MANIFEST_FILE: &str = "akdesign.toml";

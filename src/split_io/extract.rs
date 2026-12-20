@@ -4,7 +4,8 @@ use crate::error::{DesignError, DesignResult};
 use crate::fs::FileDigest;
 use crate::ir::{
     AkDesignDocument, EditPlan, FilePrecondition, ModuleKind, NodeId, NodeKind, NodeRecord,
-    ParsedModule, PlannedFileWrite, SourceId, SplitProject, Transform2D, UseDecl,
+    OverrideValue, Paint, PaintKind, ParsedModule, PlannedFileWrite, SourceId, SplitProject,
+    Transform2D, UseDecl,
 };
 use crate::split_io::split_import::disambiguate_alias;
 use crate::split_io::{
@@ -50,9 +51,17 @@ pub fn extract_component(
         .get(node_id)
         .ok_or_else(|| DesignError::NotFound(format!("node `{node_id}` not found")))?;
 
-    if matches!(root_node.kind, NodeKind::Component | NodeKind::ComponentSet) {
+    if matches!(
+        root_node.kind,
+        NodeKind::Component
+            | NodeKind::ComponentSet
+            | NodeKind::Document
+            | NodeKind::Canvas
+            | NodeKind::Instance
+    ) {
         return Err(DesignError::Validation(format!(
-            "node `{node_id}` is already a component and cannot be extracted"
+            "node `{node_id}` of kind {:?} cannot be extracted as a component",
+            root_node.kind
         )));
     }
     if root_node.is_artboard {
@@ -66,7 +75,31 @@ pub fn extract_component(
     let subtree_ids = collect_owner_subtree(owner_module, node_id)?;
     let descendant_ids: BTreeSet<NodeId> = subtree_ids.iter().skip(1).cloned().collect();
 
-    let mut used_ids = collect_project_ids(project, &descendant_ids);
+    for desc_id in &descendant_ids {
+        if let Some(desc_node) = owner_module.document.nodes.get(desc_id) {
+            if desc_node.is_artboard {
+                return Err(DesignError::Validation(format!(
+                    "subtree under `{node_id}` contains artboard descendant `{desc_id}` and cannot be extracted as a component"
+                )));
+            }
+            if matches!(desc_node.kind, NodeKind::Document | NodeKind::Canvas) {
+                return Err(DesignError::Validation(format!(
+                    "subtree under `{node_id}` contains {:?} descendant `{desc_id}` and cannot be extracted as a component",
+                    desc_node.kind
+                )));
+            }
+        }
+    }
+
+    validate_enclosing_component_overrides(
+        project,
+        &owner_rel_path,
+        owner_module,
+        root_node,
+        &descendant_ids,
+    )?;
+
+    let mut used_ids = collect_project_ids(project);
     let comp_source_id = disambiguate_source_id(kebab_stem, &mut used_ids);
     let comp_node_id = NodeId::from(comp_source_id.clone());
 
@@ -80,6 +113,11 @@ pub fn extract_component(
     comp_root.parent = None;
     comp_root.is_artboard = false;
     comp_root.transform = Transform2D::identity();
+    comp_root.layout_positioning_absolute = false;
+    comp_root.grid_placement = None;
+    comp_root.align_self = None;
+    comp_root.layout_grow = 0.0;
+    comp_root.slot_name = None;
     extracted_nodes.insert(comp_node_id.clone(), comp_root);
 
     for desc_id in &descendant_ids {
@@ -91,6 +129,14 @@ pub fn extract_component(
             extracted_nodes.insert(desc_id.clone(), cloned);
         }
     }
+
+    validate_no_unresolved_local_dependencies(
+        node_id,
+        &owner_rel_path,
+        owner_module,
+        &extracted_nodes,
+        target_kebab_path,
+    )?;
 
     let mut extracted_slots = BTreeMap::new();
     if let Some(root_slots) = owner_module.slots.get(node_id) {
@@ -188,6 +234,7 @@ pub fn extract_component(
         flip_x: root_node.flip_x,
         flip_y: root_node.flip_y,
         constraints: root_node.constraints,
+        auto_layout: None,
         layout_sizing_h: root_node.layout_sizing_h,
         layout_sizing_v: root_node.layout_sizing_v,
         layout_grow: root_node.layout_grow,
@@ -232,6 +279,389 @@ pub fn extract_component(
         writes,
         deletes: Vec::new(),
     })
+}
+
+fn validate_no_unresolved_local_dependencies(
+    extracted_root_id: &NodeId,
+    owner_rel_path: &str,
+    owner_module: &ParsedModule,
+    extracted_nodes: &BTreeMap<NodeId, NodeRecord>,
+    target_kebab_path: &str,
+) -> DesignResult<()> {
+    let imported_external_aliases: BTreeSet<&str> = owner_module
+        .uses
+        .iter()
+        .filter(|u| u.module_path != owner_rel_path)
+        .map(|u| u.alias.as_str())
+        .collect();
+
+    for inst in extracted_nodes.values() {
+        if inst.kind != NodeKind::Instance {
+            continue;
+        }
+        let Some(comp_id) = &inst.component_id else {
+            continue;
+        };
+        let raw = comp_id.as_str();
+        let uses_external_alias = raw
+            .split_once("::")
+            .or_else(|| raw.split_once('.'))
+            .is_some_and(|(alias, _)| imported_external_aliases.contains(alias));
+        if uses_external_alias {
+            continue;
+        }
+        let in_extracted = extracted_nodes.values().any(|n| {
+            matches!(n.kind, NodeKind::Component | NodeKind::ComponentSet)
+                && (n.id.as_str() == raw
+                    || n.name == raw
+                    || n.source_id.as_ref().map(SourceId::as_str) == Some(raw))
+        });
+        if in_extracted {
+            continue;
+        }
+        let remaining_local_comp = owner_module.document.nodes.iter().any(|(id, n)| {
+            !extracted_nodes.contains_key(id)
+                && matches!(n.kind, NodeKind::Component | NodeKind::ComponentSet)
+                && (n.id.as_str() == raw
+                    || n.name == raw
+                    || n.source_id.as_ref().map(SourceId::as_str) == Some(raw))
+        });
+        if remaining_local_comp {
+            return Err(DesignError::Validation(format!(
+                "cannot extract `{extracted_root_id}`: instance `{}` references local component `{comp_id}` in `{owner_rel_path}` which cannot be imported without violating module DAG/acyclicity",
+                inst.id
+            )));
+        }
+    }
+
+    if owner_module.document.collections.is_empty() && owner_module.document.styles.is_empty() {
+        return Ok(());
+    }
+
+    let mut local_collections: BTreeSet<&str> = BTreeSet::new();
+    let mut local_vars: BTreeSet<&str> = BTreeSet::new();
+    for (col_key, col) in &owner_module.document.collections {
+        local_collections.insert(col_key.as_str());
+        if !col.name.is_empty() {
+            local_collections.insert(col.name.as_str());
+        }
+        for (var_key, var_def) in &col.variables {
+            local_vars.insert(var_key.as_str());
+            if !var_def.name.is_empty() {
+                local_vars.insert(var_def.name.as_str());
+            }
+        }
+    }
+    let mut local_styles: BTreeSet<&str> = BTreeSet::new();
+    for (style_key, style) in &owner_module.document.styles {
+        local_styles.insert(style_key.as_str());
+        if !style.name.is_empty() {
+            local_styles.insert(style.name.as_str());
+        }
+    }
+
+    let is_local_token = |raw: &str| -> bool {
+        let clean = raw.strip_prefix('$').unwrap_or(raw);
+        if clean.is_empty() {
+            return false;
+        }
+        if let Some((prefix, _)) = clean.split_once('.')
+            && imported_external_aliases.contains(prefix)
+        {
+            return false;
+        }
+        if let Some((col_part, _)) = clean.split_once('.')
+            && local_collections.contains(col_part)
+        {
+            return true;
+        }
+        local_vars.contains(clean)
+    };
+    let is_local_style = |raw: &str| -> bool {
+        let clean = raw.strip_prefix('@').unwrap_or(raw);
+        if clean.is_empty() {
+            return false;
+        }
+        if let Some((prefix, _)) = clean.split_once('.')
+            && imported_external_aliases.contains(prefix)
+        {
+            return false;
+        }
+        local_styles.contains(clean)
+    };
+    let paint_has_local_token = |paint: &Paint| -> bool {
+        match &paint.kind {
+            PaintKind::Solid {
+                token_ref: Some(tok),
+                ..
+            } => is_local_token(tok),
+            PaintKind::GradientLinear { stops, .. }
+            | PaintKind::GradientRadial { stops, .. }
+            | PaintKind::GradientAngular { stops, .. }
+            | PaintKind::GradientDiamond { stops, .. } => stops
+                .iter()
+                .any(|s| s.token_ref.as_deref().is_some_and(&is_local_token)),
+            PaintKind::Solid {
+                token_ref: None, ..
+            }
+            | PaintKind::Image { .. }
+            | PaintKind::Pattern { .. }
+            | PaintKind::Video { .. }
+            | PaintKind::Custom { .. } => false,
+        }
+    };
+
+    for node in extracted_nodes.values() {
+        let uses_local_tok = node
+            .variable_bindings
+            .fields
+            .values()
+            .any(|v| is_local_token(v))
+            || node.fills.iter().any(&paint_has_local_token)
+            || node.strokes.iter().any(|s| paint_has_local_token(&s.paint))
+            || node.text.as_ref().is_some_and(|t| {
+                t.default_style
+                    .color_token
+                    .as_deref()
+                    .is_some_and(&is_local_token)
+                    || t.runs
+                        .iter()
+                        .any(|r| r.style.color_token.as_deref().is_some_and(&is_local_token))
+            })
+            || node.instance_overrides.iter().any(|ov| match &ov.value {
+                OverrideValue::Fills(paints) => paints.iter().any(&paint_has_local_token),
+                OverrideValue::Text(_)
+                | OverrideValue::Icon(_)
+                | OverrideValue::ImageAsset(_)
+                | OverrideValue::Visible(_)
+                | OverrideValue::Property(_) => false,
+            })
+            || node
+                .pinned_modes
+                .keys()
+                .any(|col| local_collections.contains(col.as_str()));
+        let uses_local_style = node.style_refs.values().any(|s| is_local_style(s));
+        if uses_local_tok || uses_local_style {
+            return Err(DesignError::Validation(format!(
+                "cannot extract `{extracted_root_id}`: node `{}` references local token or style defined in `{owner_rel_path}` which cannot be imported into `{target_kebab_path}`",
+                node.id
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+fn node_segment(node: &NodeRecord) -> &str {
+    node.source_id
+        .as_ref()
+        .map(SourceId::as_str)
+        .unwrap_or_else(|| node.id.as_str())
+}
+
+fn validate_enclosing_component_overrides(
+    project: &SplitProject,
+    owner_rel_path: &str,
+    owner_module: &ParsedModule,
+    root_node: &NodeRecord,
+    descendant_ids: &BTreeSet<NodeId>,
+) -> DesignResult<()> {
+    let mut enclosing_comps: Vec<(&NodeRecord, String)> = Vec::new();
+    let mut segments_up: Vec<&str> = vec![node_segment(root_node)];
+    let mut visited_anc = BTreeSet::new();
+    let mut cur = root_node.parent.as_ref();
+    while let Some(parent_id) = cur {
+        if !visited_anc.insert(parent_id) {
+            break;
+        }
+        let Some(parent_node) = owner_module.document.nodes.get(parent_id) else {
+            break;
+        };
+        if matches!(
+            parent_node.kind,
+            NodeKind::Component | NodeKind::ComponentSet
+        ) {
+            let rel_path = segments_up
+                .iter()
+                .rev()
+                .copied()
+                .collect::<Vec<_>>()
+                .join("/");
+            enclosing_comps.push((parent_node, rel_path));
+        } else {
+            segments_up.push(node_segment(parent_node));
+        }
+        cur = parent_node.parent.as_ref();
+    }
+
+    if enclosing_comps.is_empty() {
+        return Ok(());
+    }
+
+    let mut desc_rel_paths: BTreeMap<&NodeId, String> = BTreeMap::new();
+    for desc_id in descendant_ids {
+        let mut parts: Vec<&str> = Vec::new();
+        let mut step = Some(desc_id);
+        let mut seen = BTreeSet::new();
+        while let Some(id) = step {
+            if id == &root_node.id || !seen.insert(id) {
+                break;
+            }
+            if let Some(node) = owner_module.document.nodes.get(id) {
+                parts.push(node_segment(node));
+                step = node.parent.as_ref();
+            } else {
+                break;
+            }
+        }
+        parts.reverse();
+        desc_rel_paths.insert(desc_id, parts.join("/"));
+    }
+
+    for (mod_path, module) in &project.modules {
+        for inst in module.document.nodes.values() {
+            if inst.kind != NodeKind::Instance || inst.instance_overrides.is_empty() {
+                continue;
+            }
+            let Some(comp_ref) = &inst.component_id else {
+                continue;
+            };
+            for (enclosing_comp, inst_rel_path) in &enclosing_comps {
+                if !instance_targets_component(
+                    comp_ref,
+                    mod_path,
+                    module,
+                    owner_rel_path,
+                    enclosing_comp,
+                ) {
+                    continue;
+                }
+                let root_prefix = format!("{inst_rel_path}/");
+                for ov in &inst.instance_overrides {
+                    if let Some(rest) = ov.target_path.strip_prefix(&root_prefix) {
+                        if let Some((desc_id, desc_node)) = find_matching_descendant(
+                            rest,
+                            owner_module,
+                            descendant_ids,
+                            &desc_rel_paths,
+                        ) && !is_override_value_eligible(desc_node, &ov.value)
+                        {
+                            return Err(DesignError::Validation(format!(
+                                "cannot extract `{}`: instance `{}` in `{mod_path}` has non-overridable override on descendant `{desc_id}` (`{}`)",
+                                root_node.id, inst.id, ov.target_path
+                            )));
+                        }
+                        continue;
+                    }
+
+                    if matches_root_target(&ov.target_path, inst_rel_path, root_node) {
+                        if matches!(
+                            ov.value,
+                            OverrideValue::Text(_)
+                                | OverrideValue::Icon(_)
+                                | OverrideValue::ImageAsset(_)
+                        ) {
+                            return Err(DesignError::Validation(format!(
+                                "cannot extract `{}`: instance `{}` in `{mod_path}` has non-overridable content override on extracted root (`{}`)",
+                                root_node.id, inst.id, ov.target_path
+                            )));
+                        }
+                        continue;
+                    }
+
+                    if let Some((desc_id, _)) = find_matching_descendant(
+                        &ov.target_path,
+                        owner_module,
+                        descendant_ids,
+                        &desc_rel_paths,
+                    ) {
+                        return Err(DesignError::Validation(format!(
+                            "cannot extract `{}`: instance `{}` in `{mod_path}` overrides descendant `{desc_id}` via unqualified target_path `{}` (must be path-qualified with `{root_prefix}...`)",
+                            root_node.id, inst.id, ov.target_path
+                        )));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn instance_targets_component(
+    comp_ref: &NodeId,
+    inst_mod_path: &str,
+    inst_module: &ParsedModule,
+    owner_rel_path: &str,
+    enclosing_comp: &NodeRecord,
+) -> bool {
+    let raw = comp_ref.as_str();
+    if raw == enclosing_comp.id.as_str()
+        || enclosing_comp.source_id.as_ref().map(SourceId::as_str) == Some(raw)
+        || (inst_mod_path == owner_rel_path && raw == enclosing_comp.name)
+    {
+        return true;
+    }
+    let qualified = raw.split_once("::").or_else(|| raw.split_once('.'));
+    if let Some((alias, sym)) = qualified
+        && inst_module
+            .uses
+            .iter()
+            .any(|u| u.alias == alias && u.module_path == owner_rel_path)
+    {
+        return sym == enclosing_comp.id.as_str()
+            || sym == enclosing_comp.name
+            || enclosing_comp.source_id.as_ref().map(SourceId::as_str) == Some(sym);
+    }
+    false
+}
+
+fn matches_root_target(target_path: &str, inst_rel_path: &str, root_node: &NodeRecord) -> bool {
+    target_path == inst_rel_path
+        || (!target_path.contains('/')
+            && (target_path == node_segment(root_node)
+                || target_path == root_node.id.as_str()
+                || root_node.source_id.as_ref().map(SourceId::as_str) == Some(target_path)))
+}
+
+fn find_matching_descendant<'a>(
+    target: &str,
+    owner_module: &'a ParsedModule,
+    descendant_ids: &BTreeSet<NodeId>,
+    desc_rel_paths: &BTreeMap<&NodeId, String>,
+) -> Option<(&'a NodeId, &'a NodeRecord)> {
+    let last_seg = target.rsplit('/').next().unwrap_or(target);
+    for desc_id in descendant_ids {
+        let Some((key, desc_node)) = owner_module.document.nodes.get_key_value(desc_id) else {
+            continue;
+        };
+        if desc_rel_paths.get(desc_id).map(String::as_str) == Some(target) {
+            return Some((key, desc_node));
+        }
+        let seg = node_segment(desc_node);
+        let id_str = desc_node.id.as_str();
+        let sid_str = desc_node.source_id.as_ref().map(SourceId::as_str);
+        if (!target.contains('/') && (target == seg || target == id_str || sid_str == Some(target)))
+            || (target.contains('/')
+                && (last_seg == seg || last_seg == id_str || sid_str == Some(last_seg)))
+        {
+            return Some((key, desc_node));
+        }
+    }
+    None
+}
+
+fn is_override_value_eligible(node: &NodeRecord, value: &OverrideValue) -> bool {
+    match value {
+        OverrideValue::Text(_) => matches!(node.kind, NodeKind::Text | NodeKind::TextPath),
+        OverrideValue::Icon(_) => node.kind == NodeKind::Icon,
+        OverrideValue::ImageAsset(_) => node.kind == NodeKind::Image,
+        OverrideValue::Visible(_) | OverrideValue::Fills(_) => true,
+        OverrideValue::Property(_) => matches!(
+            node.kind,
+            NodeKind::Instance | NodeKind::Component | NodeKind::ComponentSet
+        ),
+    }
 }
 
 fn validate_component_target_path(target_kebab_path: &str) -> DesignResult<&str> {
@@ -297,16 +727,10 @@ fn dfs_owner_subtree(
     Ok(())
 }
 
-fn collect_project_ids(
-    project: &SplitProject,
-    moving_descendants: &BTreeSet<NodeId>,
-) -> BTreeSet<String> {
+fn collect_project_ids(project: &SplitProject) -> BTreeSet<String> {
     let mut ids = BTreeSet::new();
     for module in project.modules.values() {
         for (id, node) in &module.document.nodes {
-            if moving_descendants.contains(id) {
-                continue;
-            }
             ids.insert(id.as_str().to_owned());
             if let Some(sid) = &node.source_id {
                 ids.insert(sid.as_str().to_owned());
@@ -330,7 +754,11 @@ fn collect_referenced_uses(
             && let Some(comp_id) = &node.component_id
         {
             referenced_comp_ids.insert(comp_id);
-            if let Some((alias, _)) = comp_id.as_str().split_once('.') {
+            let qualified = comp_id
+                .as_str()
+                .split_once("::")
+                .or_else(|| comp_id.as_str().split_once('.'));
+            if let Some((alias, _)) = qualified {
                 referenced_aliases.insert(alias);
             }
         }

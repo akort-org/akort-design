@@ -1,20 +1,26 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use akort_design::error::{DesignError, DesignResult};
-use akort_design::fs::FileDigest;
+use akort_design::fs::{FileDigest, JailedFs, WorkspaceFs};
 use akort_design::ir::{
-    AkDesignDocument, AssetSnapshot, AssetStore, CodeConnectEntry, CodeConnectLabel, ColorRgba,
-    DocumentColorProfile, FilePrecondition, ModuleKind, NodeId, NodeKind, NodeRecord, PageMeta,
-    Paint, PaintKind, ParsedModule, PreservedFigData, ProjectManifest, RawBlobRef, SharedStyle,
-    SharedStyleKind, SizingMode, SourceId, SplitProject, TextData, Transform2D, VariableBindings,
-    VariableCollection, VariableDef, VariableMode, VariableType, VariableValue, WireGuid,
+    AkDesignDocument, Align, AssetSnapshot, AssetStore, AutoLayout, CodeConnectEntry,
+    CodeConnectLabel, ColorRgba, ConstraintAxis, Constraints, DocumentColorProfile,
+    FilePrecondition, GridPlacement, InstanceOverride, LayoutMode, ModuleKind, NodeId, NodeKind,
+    NodeRecord, OverrideValue, Padding, PageMeta, Paint, PaintKind, ParseMode, ParsedModule,
+    PreservedFigData, ProjectManifest, RawBlobRef, SharedStyle, SharedStyleKind, SizingMode,
+    SourceId, SplitProject, TextData, Transform2D, UseDecl, VariableBindings, VariableCollection,
+    VariableDef, VariableMode, VariableType, VariableValue, WireGuid,
 };
+use akort_design::lang::{AkDesignFormatter, AkDesignParser};
 use akort_design::limits::MAX_SOURCE_BYTES;
+use akort_design::linker::{link_project, load_project_graph};
 use akort_design::split_io::{
-    FigEnvelopeSidecar, extract_component, plan_single_file_import, split_import, sync_back,
+    compute_baseline_digests, extract_component, plan_single_file_import,
+    populate_baseline_digests, split_import, sync_back, sync_back_with_assets,
     validate_merged_modules,
 };
 use akort_design::traits::DesignFormatter;
+use tempfile::TempDir;
 
 struct MockFormatter {
     pad_bytes: usize,
@@ -413,22 +419,33 @@ fn single_file_import_emits_source_sidecar_and_assets() {
 
     let as_preserved: PreservedFigData =
         serde_json::from_slice(&sidecar_write.contents).expect("deserialize PreservedFigData");
-    assert_eq!(Some(&as_preserved), doc.preserved.as_ref());
-
-    let as_sidecar: FigEnvelopeSidecar =
-        serde_json::from_slice(&sidecar_write.contents).expect("deserialize FigEnvelopeSidecar");
-    assert_eq!(Some(&as_sidecar.preserved), doc.preserved.as_ref());
-    assert!(as_sidecar.modeled_node_digests.contains_key("3:1"));
-    assert!(as_sidecar.modeled_node_digests.contains_key("1:10"));
+    let mut expected_preserved = doc.preserved.clone().expect("preserved");
+    populate_baseline_digests(&mut expected_preserved, &doc);
+    assert_eq!(as_preserved, expected_preserved);
     assert!(
-        as_sidecar
-            .modeled_resource_digests
-            .contains_key("collection:colors")
+        as_preserved
+            .baseline_node_digests
+            .contains_key(&NodeId::new("screen.home"))
     );
     assert!(
-        as_sidecar
-            .modeled_resource_digests
-            .contains_key("style:surface.card")
+        as_preserved
+            .baseline_node_digests
+            .contains_key(&NodeId::new("comp.btn"))
+    );
+    assert!(
+        as_preserved
+            .baseline_collection_digests
+            .contains_key("colors")
+    );
+    assert!(
+        as_preserved
+            .baseline_variable_digests
+            .contains_key("colors.brand.primary")
+    );
+    assert!(
+        as_preserved
+            .baseline_style_digests
+            .contains_key("surface.card")
     );
 
     let asset_path = format!("assets/{}.png", "cd".repeat(32));
@@ -473,6 +490,17 @@ fn split_import_losslessly_partitions_multi_page_document() {
 
     let (project, _digests) = plan_to_split_project(&plan, assets);
     assert_eq!(project.manifest.name, "Acme Design");
+    assert_eq!(
+        project.manifest.color_profile,
+        Some(DocumentColorProfile::Srgb)
+    );
+    assert_eq!(
+        project.manifest.pages,
+        vec![
+            "pages/app.akdesign".to_owned(),
+            "pages/library.akdesign".to_owned(),
+        ]
+    );
     assert!(project.manifest.rules.strict_ids);
 
     let tokens_mod = project
@@ -494,6 +522,10 @@ fn split_import_losslessly_partitions_multi_page_document() {
             .iter()
             .any(|u| u.module_path == "tokens/tokens.akdesign")
     );
+    assert!(matches!(
+        &btn_mod.document.nodes[&NodeId::new("comp.btn")].fills[0].kind,
+        PaintKind::Solid { token_ref: Some(tok), .. } if tok == "tokens.colors.brand.primary"
+    ));
 
     let card_mod = project
         .modules
@@ -504,6 +536,10 @@ fn split_import_losslessly_partitions_multi_page_document() {
             .uses
             .iter()
             .any(|u| u.module_path == "components/primary-button.akdesign")
+    );
+    assert_eq!(
+        card_mod.document.nodes[&NodeId::new("comp.card.cta")].component_id,
+        Some(NodeId::new("primary-button.comp.btn"))
     );
 
     let home_mod = project
@@ -604,10 +640,12 @@ fn split_import_losslessly_partitions_multi_page_document() {
         .iter()
         .find(|w| w.rel_path == "preservation/fig-envelope.json")
         .expect("preservation sidecar");
-    let sidecar: FigEnvelopeSidecar =
+    let sidecar: PreservedFigData =
         serde_json::from_slice(&sidecar_write.contents).expect("parse sidecar");
-    assert_eq!(sidecar.modeled_node_digests.len(), doc.nodes.len());
-    assert_eq!(sidecar.modeled_resource_digests.len(), 2);
+    assert_eq!(sidecar.baseline_node_digests.len(), doc.nodes.len());
+    assert_eq!(sidecar.baseline_collection_digests.len(), 1);
+    assert_eq!(sidecar.baseline_variable_digests.len(), 1);
+    assert_eq!(sidecar.baseline_style_digests.len(), 1);
 
     let asset_path = format!("assets/{}.png", "cd".repeat(32));
     assert!(plan.writes.iter().any(|w| w.rel_path == asset_path));
@@ -618,7 +656,7 @@ fn sync_back_routes_by_source_id_and_wire_guid_with_preconditions() {
     let (doc, assets) = build_rich_document();
     let formatter = MockFormatter::new();
     let initial_plan = split_import(&doc, &assets, &formatter).expect("split import");
-    let initial_sidecar: FigEnvelopeSidecar = {
+    let initial_sidecar: PreservedFigData = {
         let initial_sidecar_write = initial_plan
             .writes
             .iter()
@@ -737,11 +775,15 @@ fn sync_back_routes_by_source_id_and_wire_guid_with_preconditions() {
         refreshed_sidecar_write.precondition,
         FilePrecondition::from_digest(&digests["preservation/fig-envelope.json"])
     );
-    let refreshed_sidecar: FigEnvelopeSidecar =
+    let refreshed_sidecar: PreservedFigData =
         serde_json::from_slice(&refreshed_sidecar_write.contents).expect("parse refreshed");
     assert_ne!(
-        refreshed_sidecar.modeled_node_digests.get("3:3"),
-        initial_sidecar.modeled_node_digests.get("3:3")
+        refreshed_sidecar
+            .baseline_node_digests
+            .get(&NodeId::new("screen.home.hero.title")),
+        initial_sidecar
+            .baseline_node_digests
+            .get(&NodeId::new("screen.home.hero.title"))
     );
 
     // Missing existing digest for modified module must fail validation.
@@ -1032,4 +1074,2269 @@ fn extract_component_validates_and_rewrites_call_site() {
         .modules
         .insert("screens/home.akdesign".to_owned(), updated_home);
     validate_merged_modules(&project.modules).expect("post-extract project valid");
+}
+
+#[test]
+fn split_import_display_p3_pages_section_artboard_assets_and_roundtrip_digests() {
+    let mut doc = AkDesignDocument {
+        name: "DisplayP3 App".to_owned(),
+        version: 1,
+        color_profile: DocumentColorProfile::DisplayP3,
+        ..Default::default()
+    };
+
+    let brand_blue = ColorRgba::from_hex("#1a66e6").expect("valid hex");
+    let surface_white = ColorRgba::from_hex("#ffffff").expect("valid hex");
+
+    doc.collections.insert(
+        "colors".to_owned(),
+        VariableCollection {
+            name: "colors".to_owned(),
+            default_mode: "Light".to_owned(),
+            modes: vec![VariableMode {
+                id: "1:0".to_owned(),
+                name: "Light".to_owned(),
+            }],
+            variables: BTreeMap::from([
+                (
+                    "brand.primary".to_owned(),
+                    VariableDef {
+                        name: "brand.primary".to_owned(),
+                        var_type: VariableType::Color,
+                        values_by_mode: BTreeMap::from([(
+                            "Light".to_owned(),
+                            VariableValue::Color(brand_blue),
+                        )]),
+                        description: Some("Primary brand blue".to_owned()),
+                    },
+                ),
+                (
+                    "brand.cta".to_owned(),
+                    VariableDef {
+                        name: "brand.cta".to_owned(),
+                        var_type: VariableType::Color,
+                        values_by_mode: BTreeMap::from([(
+                            "Light".to_owned(),
+                            VariableValue::Alias {
+                                collection: String::new(),
+                                name: "colors.brand.primary".to_owned(),
+                            },
+                        )]),
+                        description: None,
+                    },
+                ),
+            ]),
+        },
+    );
+    doc.styles.insert(
+        "surface.card".to_owned(),
+        SharedStyle {
+            name: "surface.card".to_owned(),
+            kind: SharedStyleKind::Paint,
+            paints: vec![Paint {
+                kind: PaintKind::Solid {
+                    color: surface_white,
+                    token_ref: None,
+                },
+                ..Paint::default()
+            }],
+            text_style: None,
+            effects: Vec::new(),
+        },
+    );
+
+    let mut comp_btn = make_node("comp.btn", "comp.btn", NodeKind::Component, "PrimaryButton");
+    comp_btn.parent = Some(NodeId::new("page.library"));
+    comp_btn.wire_guid = Some(WireGuid::new(1, 10));
+    comp_btn.order_key = "a0".to_owned();
+    comp_btn.width = 120.0;
+    comp_btn.height = 40.0;
+    comp_btn.fills = vec![Paint {
+        kind: PaintKind::Solid {
+            color: brand_blue,
+            token_ref: None,
+        },
+        ..Paint::default()
+    }];
+    comp_btn.children = vec![NodeId::new("comp.btn.label")];
+
+    let mut comp_btn_label = make_node("comp.btn.label", "comp.btn.label", NodeKind::Text, "Label");
+    comp_btn_label.parent = Some(NodeId::new("comp.btn"));
+    comp_btn_label.wire_guid = Some(WireGuid::new(1, 11));
+    comp_btn_label.order_key = "a0".to_owned();
+    comp_btn_label.text = Some(TextData {
+        content: "Click".to_owned(),
+        ..TextData::default()
+    });
+
+    let mut sec_flows = make_node("sec.flows", "sec.flows", NodeKind::Section, "Flows");
+    sec_flows.parent = Some(NodeId::new("page.app"));
+    sec_flows.wire_guid = Some(WireGuid::new(2, 1));
+    sec_flows.order_key = "a0".to_owned();
+    sec_flows.children = vec![NodeId::new("sec.flows.card")];
+
+    let mut nested_artboard = make_node(
+        "sec.flows.card",
+        "sec.flows.card",
+        NodeKind::Frame,
+        "NestedCard",
+    );
+    nested_artboard.parent = Some(NodeId::new("sec.flows"));
+    nested_artboard.is_artboard = true;
+    nested_artboard.wire_guid = Some(WireGuid::new(2, 2));
+    nested_artboard.order_key = "a0".to_owned();
+    nested_artboard.width = 320.0;
+    nested_artboard.height = 200.0;
+
+    let mut screen_home = make_node("screen.home", "screen.home", NodeKind::Frame, "Home");
+    screen_home.parent = Some(NodeId::new("page.app"));
+    screen_home.is_artboard = true;
+    screen_home.wire_guid = Some(WireGuid::new(3, 1));
+    screen_home.order_key = "a1".to_owned();
+    screen_home.width = 1440.0;
+    screen_home.height = 900.0;
+    screen_home.children = vec![NodeId::new("screen.home.btn")];
+
+    let mut home_btn = make_node(
+        "screen.home.btn",
+        "screen.home.btn",
+        NodeKind::Instance,
+        "HeroButton",
+    );
+    home_btn.parent = Some(NodeId::new("screen.home"));
+    home_btn.wire_guid = Some(WireGuid::new(3, 2));
+    home_btn.order_key = "a0".to_owned();
+    home_btn.component_id = Some(NodeId::new("comp.btn"));
+
+    for node in [
+        comp_btn,
+        comp_btn_label,
+        sec_flows,
+        nested_artboard,
+        screen_home,
+        home_btn,
+    ] {
+        doc.nodes.insert(node.id.clone(), node);
+    }
+
+    doc.pages = vec![
+        PageMeta {
+            id: NodeId::new("page.app"),
+            name: "App".to_owned(),
+            background: None,
+            root_children: vec![NodeId::new("sec.flows"), NodeId::new("screen.home")],
+        },
+        PageMeta {
+            id: NodeId::new("page.library"),
+            name: "Library".to_owned(),
+            background: None,
+            root_children: vec![NodeId::new("comp.btn")],
+        },
+    ];
+
+    let canonical_asset_sha = "ef".repeat(32);
+    let mut preserved = PreservedFigData {
+        container_version: 21,
+        color_profile: DocumentColorProfile::Srgb,
+        ..PreservedFigData::default()
+    };
+    preserved
+        .asset_wire_to_sha256
+        .insert("wire_img_42".to_owned(), canonical_asset_sha.clone());
+    doc.preserved = Some(preserved);
+
+    let mut assets = AssetStore::new();
+    assets.insert(
+        "wire_img_42",
+        vec![0x89, 0x50, 0x4E, 0x47],
+        AssetSnapshot {
+            sha256: "wire_img_42".to_owned(),
+            ext: "png".to_owned(),
+            width: Some(1),
+            height: Some(1),
+            byte_len: 4,
+        },
+    );
+
+    let plan = split_import(&doc, &assets, &AkDesignFormatter::new()).expect("split import");
+
+    let by_path: BTreeMap<&str, &[u8]> = plan
+        .writes
+        .iter()
+        .map(|w| (w.rel_path.as_str(), w.contents.as_slice()))
+        .collect();
+
+    // Section-nested artboard must stay inside pages/app.akdesign, not extracted under screens/.
+    assert!(!by_path.contains_key("screens/nested-card.akdesign"));
+    assert!(by_path.contains_key("screens/home.akdesign"));
+    assert!(by_path.contains_key("components/primary-button.akdesign"));
+    assert!(by_path.contains_key("pages/app.akdesign"));
+    assert!(by_path.contains_key("pages/library.akdesign"));
+
+    // Canonical 64-hex asset path resolved via preserved.asset_wire_to_sha256.
+    let expected_asset_path = format!("assets/{canonical_asset_sha}.png");
+    assert!(by_path.contains_key(expected_asset_path.as_str()));
+
+    let manifest: ProjectManifest =
+        toml::from_str(std::str::from_utf8(by_path["akdesign.toml"]).expect("utf8 manifest"))
+            .expect("parse manifest");
+    assert_eq!(
+        manifest.color_profile,
+        Some(DocumentColorProfile::DisplayP3)
+    );
+    assert_eq!(
+        manifest.pages,
+        vec![
+            "pages/app.akdesign".to_owned(),
+            "pages/library.akdesign".to_owned(),
+        ]
+    );
+
+    let home_src = std::str::from_utf8(by_path["screens/home.akdesign"]).expect("utf8 home");
+    assert!(home_src.contains("component=\"primary-button.comp.btn\""));
+
+    let sidecar: PreservedFigData =
+        serde_json::from_slice(by_path["preservation/fig-envelope.json"]).expect("parse sidecar");
+    assert_eq!(sidecar.color_profile, DocumentColorProfile::DisplayP3);
+    assert_eq!(sidecar.baseline_node_digests.len(), doc.nodes.len());
+
+    // Cold reload through real AkDesignParser + JailedFs + load_project_graph + link_project.
+    let temp = TempDir::new().expect("tempdir");
+    for write in &plan.writes {
+        let full = temp.path().join(&write.rel_path);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).expect("mkdir");
+        }
+        std::fs::write(&full, &write.contents).expect("write file");
+    }
+    let jailed = JailedFs::new(temp.path()).expect("jailed fs");
+    let graph = load_project_graph(
+        &jailed,
+        &AkDesignParser::new(),
+        "akdesign.toml",
+        ParseMode::Strict,
+    )
+    .expect("load project graph");
+    let linked = link_project(graph).expect("link project");
+
+    assert_eq!(
+        linked.document.color_profile,
+        DocumentColorProfile::DisplayP3
+    );
+    assert_eq!(
+        linked
+            .document
+            .pages
+            .iter()
+            .map(|p| p.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["page.app", "page.library"]
+    );
+    assert_eq!(
+        linked.document.nodes[&NodeId::new("screen.home")].parent,
+        None
+    );
+    assert_eq!(linked.document.nodes[&NodeId::new("comp.btn")].parent, None);
+    assert_eq!(
+        linked.document.nodes[&NodeId::new("sec.flows.card")].parent,
+        Some(NodeId::new("sec.flows"))
+    );
+    assert_eq!(
+        linked.document.nodes[&NodeId::new("screen.home.btn")].component_id,
+        Some(NodeId::new("comp.btn"))
+    );
+
+    let reloaded_preserved = linked
+        .document
+        .preserved
+        .as_ref()
+        .expect("reloaded sidecar");
+    let linked_digests = compute_baseline_digests(&linked.document);
+    assert_eq!(
+        linked_digests.nodes,
+        reloaded_preserved.baseline_node_digests
+    );
+    assert_eq!(
+        linked_digests.collections,
+        reloaded_preserved.baseline_collection_digests
+    );
+    assert_eq!(
+        linked_digests.variables,
+        reloaded_preserved.baseline_variable_digests
+    );
+    assert_eq!(
+        linked_digests.styles,
+        reloaded_preserved.baseline_style_digests
+    );
+}
+
+#[test]
+fn sync_back_cross_screen_reparenting_migrates_subtree_cleanly() {
+    let (doc, assets) = build_rich_document();
+    let formatter = MockFormatter::new();
+    let initial_plan = split_import(&doc, &assets, &formatter).expect("split import");
+    let (mut project, digests) = plan_to_split_project(&initial_plan, assets);
+
+    let mut edited = doc;
+    let hero_id = NodeId::new("screen.home.hero");
+    edited
+        .nodes
+        .get_mut(&NodeId::new("screen.home"))
+        .expect("home")
+        .children
+        .retain(|c| c != &hero_id);
+    edited
+        .nodes
+        .get_mut(&NodeId::new("screen.settings"))
+        .expect("settings")
+        .children
+        .push(hero_id.clone());
+    edited.nodes.get_mut(&hero_id).expect("hero").parent = Some(NodeId::new("screen.settings"));
+
+    let plan = sync_back(&edited, &project, &digests, &formatter).expect("sync back");
+    let writes: BTreeMap<&str, _> = plan
+        .writes
+        .iter()
+        .map(|w| (w.rel_path.as_str(), w))
+        .collect();
+
+    let home_mod: ParsedModule =
+        serde_json::from_slice(&writes["screens/home.akdesign"].contents).expect("parse home");
+    let settings_mod: ParsedModule =
+        serde_json::from_slice(&writes["screens/settings.akdesign"].contents)
+            .expect("parse settings");
+
+    assert!(!home_mod.document.nodes.contains_key(&hero_id));
+    assert!(
+        !home_mod
+            .uses
+            .iter()
+            .any(|u| u.module_path == "screens/settings.akdesign")
+    );
+
+    assert!(settings_mod.document.nodes.contains_key(&hero_id));
+    assert!(
+        settings_mod
+            .document
+            .nodes
+            .contains_key(&NodeId::new("screen.home.hero.title"))
+    );
+    assert!(
+        settings_mod
+            .document
+            .nodes
+            .contains_key(&NodeId::new("screen.home.hero.btn"))
+    );
+    assert!(
+        !settings_mod
+            .uses
+            .iter()
+            .any(|u| u.module_path == "screens/home.akdesign")
+    );
+    assert!(
+        settings_mod
+            .uses
+            .iter()
+            .any(|u| u.module_path == "components/primary-button.akdesign")
+    );
+    assert!(
+        settings_mod
+            .uses
+            .iter()
+            .any(|u| u.module_path == "tokens/tokens.akdesign")
+    );
+    assert_eq!(
+        settings_mod.document.nodes[&NodeId::new("screen.home.hero.btn")].component_id,
+        Some(NodeId::new("primary-button.comp.btn"))
+    );
+
+    project
+        .modules
+        .insert("screens/home.akdesign".to_owned(), home_mod);
+    project
+        .modules
+        .insert("screens/settings.akdesign".to_owned(), settings_mod);
+    validate_merged_modules(&project.modules).expect("reparented project valid");
+}
+
+#[test]
+fn sync_back_rejects_component_instancing_cycles_and_inconsistent_pages() {
+    let (doc, assets) = build_rich_document();
+    let formatter = MockFormatter::new();
+    let initial_plan = split_import(&doc, &assets, &formatter).expect("split import");
+    let (project, digests) = plan_to_split_project(&initial_plan, assets);
+
+    // 1. Direct mutual component-instancing cycle: comp.btn -> inst of comp.card -> inst of comp.btn.
+    let mut comp_cycle_doc = doc.clone();
+    let mut back_inst = make_node(
+        "comp.btn.back",
+        "comp.btn.back",
+        NodeKind::Instance,
+        "BackCard",
+    );
+    back_inst.parent = Some(NodeId::new("comp.btn"));
+    back_inst.component_id = Some(NodeId::new("comp.card"));
+    comp_cycle_doc
+        .nodes
+        .get_mut(&NodeId::new("comp.btn"))
+        .expect("btn")
+        .children
+        .push(back_inst.id.clone());
+    comp_cycle_doc.nodes.insert(back_inst.id.clone(), back_inst);
+    assert!(matches!(
+        sync_back(&comp_cycle_doc, &project, &digests, &formatter),
+        Err(DesignError::Validation(_))
+    ));
+
+    // 2. ComponentSet -> variant Component -> Instance of ComponentSet cycle.
+    let mut set_cycle_doc = doc.clone();
+    let mut comp_set = make_node("comp.set", "comp.set", NodeKind::ComponentSet, "ChipSet");
+    comp_set.children = vec![NodeId::new("comp.set.variant")];
+    let mut variant = make_node(
+        "comp.set.variant",
+        "comp.set.variant",
+        NodeKind::Component,
+        "State=Default",
+    );
+    variant.parent = Some(NodeId::new("comp.set"));
+    variant.children = vec![NodeId::new("comp.set.variant.self")];
+    let mut self_inst = make_node(
+        "comp.set.variant.self",
+        "comp.set.variant.self",
+        NodeKind::Instance,
+        "SelfChip",
+    );
+    self_inst.parent = Some(NodeId::new("comp.set.variant"));
+    self_inst.component_id = Some(NodeId::new("comp.set"));
+    set_cycle_doc.nodes.insert(comp_set.id.clone(), comp_set);
+    set_cycle_doc.nodes.insert(variant.id.clone(), variant);
+    set_cycle_doc.nodes.insert(self_inst.id.clone(), self_inst);
+    assert!(matches!(
+        sync_back(&set_cycle_doc, &project, &digests, &formatter),
+        Err(DesignError::Validation(_))
+    ));
+
+    // 3. Duplicate page IDs in edited_doc.pages.
+    let mut dup_page_doc = doc.clone();
+    dup_page_doc.pages.push(PageMeta {
+        id: NodeId::new("page.app"),
+        name: "Duplicate App".to_owned(),
+        background: None,
+        root_children: Vec::new(),
+    });
+    assert!(matches!(
+        sync_back(&dup_page_doc, &project, &digests, &formatter),
+        Err(DesignError::Validation(_))
+    ));
+
+    // 4. Shared root_children across two pages.
+    let mut shared_root_doc = doc.clone();
+    shared_root_doc.pages[1]
+        .root_children
+        .push(NodeId::new("screen.home"));
+    assert!(matches!(
+        sync_back(&shared_root_doc, &project, &digests, &formatter),
+        Err(DesignError::Validation(_))
+    ));
+
+    // 5. Contradictory manifest.pages referencing a missing page module.
+    let mut bad_manifest_project = project.clone();
+    bad_manifest_project
+        .manifest
+        .pages
+        .push("pages/ghost.akdesign".to_owned());
+    assert!(matches!(
+        sync_back(&doc, &bad_manifest_project, &digests, &formatter),
+        Err(DesignError::Validation(_))
+    ));
+}
+
+#[test]
+fn sync_back_with_assets_emits_new_canonical_assets_and_detects_conflicts() {
+    let (mut doc, assets) = build_rich_document();
+    let new_sha = "12".repeat(32);
+    doc.preserved
+        .as_mut()
+        .expect("preserved")
+        .asset_wire_to_sha256
+        .insert("wire_new_img".to_owned(), new_sha.clone());
+
+    let formatter = MockFormatter::new();
+    let initial_plan = split_import(&doc, &assets, &formatter).expect("split import");
+    let (project, digests) = plan_to_split_project(&initial_plan, assets);
+
+    let mut incoming = AssetStore::new();
+    let existing_hash = "cd".repeat(32);
+    incoming.insert(
+        existing_hash.clone(),
+        vec![0x89, 0x50, 0x4E, 0x47],
+        AssetSnapshot {
+            sha256: existing_hash.clone(),
+            ext: "png".to_owned(),
+            width: Some(1),
+            height: Some(1),
+            byte_len: 4,
+        },
+    );
+    incoming.insert(
+        "wire_new_img",
+        vec![0xFF, 0xD8, 0xFF, 0xE0],
+        AssetSnapshot {
+            sha256: "wire_new_img".to_owned(),
+            ext: "jpg".to_owned(),
+            width: Some(2),
+            height: Some(2),
+            byte_len: 4,
+        },
+    );
+
+    let plan = sync_back_with_assets(&doc, &project, Some(&incoming), &digests, &formatter)
+        .expect("sync back with assets");
+
+    let existing_rel = format!("assets/{existing_hash}.png");
+    let new_rel = format!("assets/{new_sha}.jpg");
+    assert!(!plan.writes.iter().any(|w| w.rel_path == existing_rel));
+    let new_write = plan
+        .writes
+        .iter()
+        .find(|w| w.rel_path == new_rel)
+        .expect("new asset write");
+    assert_eq!(new_write.precondition, FilePrecondition::Absent);
+    assert_eq!(new_write.contents, vec![0xFF, 0xD8, 0xFF, 0xE0]);
+
+    // Conflicting existing digest for the same asset path must fail cleanly.
+    let mut conflicting_digests = digests;
+    conflicting_digests.insert(new_rel, make_digest(99, 1_700_000_000_999_000_000));
+    assert!(matches!(
+        sync_back_with_assets(
+            &doc,
+            &project,
+            Some(&incoming),
+            &conflicting_digests,
+            &formatter
+        ),
+        Err(DesignError::Validation(_))
+    ));
+}
+
+#[test]
+fn extract_component_prevents_id_collision_preserves_layout_and_validates_overrides() {
+    let (mut doc, assets) = build_rich_document();
+
+    // Give screen.home.hero rich layout & placement fields plus a descendant whose ID collides with "hero-card".
+    let hero_id = NodeId::new("screen.home.hero");
+    let colliding_desc_id = NodeId::new("hero-card");
+    {
+        let hero = doc.nodes.get_mut(&hero_id).expect("hero");
+        hero.auto_layout = Some(AutoLayout {
+            mode: LayoutMode::Vertical,
+            gap: 12.0,
+            padding: Padding::uniform(16.0),
+            ..AutoLayout::default()
+        });
+        hero.layout_grow = 1.0;
+        hero.align_self = Some(Align::Stretch);
+        hero.layout_positioning_absolute = true;
+        hero.min_width = Some(200.0);
+        hero.max_width = Some(800.0);
+        hero.min_height = Some(100.0);
+        hero.max_height = Some(500.0);
+        hero.grid_placement = Some(GridPlacement {
+            row: Some(1),
+            col: Some(2),
+            row_span: 2,
+            col_span: 3,
+        });
+        hero.constraints = Constraints {
+            horizontal: ConstraintAxis::Stretch,
+            vertical: ConstraintAxis::Center,
+        };
+        hero.rotation = 15.0;
+        hero.flip_x = true;
+        hero.flip_y = false;
+        hero.slot_name = Some("content".to_owned());
+        hero.pinned_modes
+            .insert("colors".to_owned(), "light".to_owned());
+        hero.children.push(colliding_desc_id.clone());
+    }
+    let mut colliding_desc = make_node("hero-card", "hero-card", NodeKind::Rectangle, "HeroBg");
+    colliding_desc.parent = Some(hero_id.clone());
+    doc.nodes.insert(colliding_desc_id.clone(), colliding_desc);
+
+    let formatter = MockFormatter::new();
+    let initial_plan = split_import(&doc, &assets, &formatter).expect("split import");
+    let (mut project, digests) = plan_to_split_project(&initial_plan, assets);
+
+    // 1. Extracting a bare Instance node must be rejected cleanly.
+    assert!(matches!(
+        extract_component(
+            &project,
+            &NodeId::new("screen.home.hero.btn"),
+            "components/btn-wrap.akdesign",
+            "BtnWrap",
+            &digests,
+            &formatter,
+        ),
+        Err(DesignError::Validation(_))
+    ));
+
+    // 2. Extracting a subtree with an artboard descendant must be rejected cleanly.
+    let mut artboard_desc_project = project.clone();
+    artboard_desc_project
+        .modules
+        .get_mut("screens/home.akdesign")
+        .expect("home")
+        .document
+        .nodes
+        .get_mut(&colliding_desc_id)
+        .expect("desc")
+        .is_artboard = true;
+    assert!(matches!(
+        extract_component(
+            &artboard_desc_project,
+            &hero_id,
+            "components/hero-card.akdesign",
+            "HeroCard",
+            &digests,
+            &formatter,
+        ),
+        Err(DesignError::Validation(_))
+    ));
+
+    // 3. Extraction must not collide with kept descendant "hero-card" and must preserve layout/placement.
+    let plan = extract_component(
+        &project,
+        &hero_id,
+        "components/hero-card.akdesign",
+        "HeroCard",
+        &digests,
+        &formatter,
+    )
+    .expect("extract component without collision");
+
+    let comp_mod: ParsedModule = serde_json::from_slice(
+        &plan
+            .writes
+            .iter()
+            .find(|w| w.rel_path == "components/hero-card.akdesign")
+            .expect("comp write")
+            .contents,
+    )
+    .expect("parse comp");
+    let updated_home: ParsedModule = serde_json::from_slice(
+        &plan
+            .writes
+            .iter()
+            .find(|w| w.rel_path == "screens/home.akdesign")
+            .expect("home write")
+            .contents,
+    )
+    .expect("parse home");
+
+    // Descendant "hero-card" is preserved and root got disambiguated ID "hero-card-2".
+    assert!(comp_mod.document.nodes.contains_key(&colliding_desc_id));
+    let comp_root = comp_mod
+        .document
+        .nodes
+        .get(&NodeId::new("hero-card-2"))
+        .expect("disambiguated root hero-card-2");
+    assert_eq!(comp_root.kind, NodeKind::Component);
+    assert!(comp_root.auto_layout.is_some());
+    assert!(!comp_root.layout_positioning_absolute);
+    assert_eq!(comp_root.grid_placement, None);
+    assert_eq!(comp_root.align_self, None);
+    assert_eq!(comp_root.layout_grow, 0.0);
+    assert_eq!(comp_root.slot_name, None);
+    assert_eq!(comp_root.transform, Transform2D::identity());
+    assert_eq!(
+        comp_mod.document.nodes[&colliding_desc_id].parent,
+        Some(NodeId::new("hero-card-2"))
+    );
+
+    let inst = &updated_home.document.nodes[&hero_id];
+    assert_eq!(inst.kind, NodeKind::Instance);
+    assert_eq!(inst.auto_layout, None);
+    assert_eq!(inst.layout_grow, 1.0);
+    assert_eq!(inst.align_self, Some(Align::Stretch));
+    assert!(inst.layout_positioning_absolute);
+    assert_eq!(inst.min_width, Some(200.0));
+    assert_eq!(inst.max_width, Some(800.0));
+    assert_eq!(inst.min_height, Some(100.0));
+    assert_eq!(inst.max_height, Some(500.0));
+    assert_eq!(
+        inst.grid_placement,
+        Some(GridPlacement {
+            row: Some(1),
+            col: Some(2),
+            row_span: 2,
+            col_span: 3,
+        })
+    );
+    assert_eq!(inst.constraints.horizontal, ConstraintAxis::Stretch);
+    assert_eq!(inst.constraints.vertical, ConstraintAxis::Center);
+    assert_eq!(inst.rotation, 15.0);
+    assert!(inst.flip_x);
+    assert_eq!(inst.slot_name.as_deref(), Some("content"));
+    assert_eq!(
+        inst.pinned_modes.get("colors").map(String::as_str),
+        Some("light")
+    );
+
+    // 4. Enclosing component override eligibility checks.
+    // Add an inner container + text inside comp.card, then instance comp.card from screen.home.
+    let inner_id = NodeId::new("comp.card.body");
+    let inner_text_id = NodeId::new("comp.card.body.label");
+    {
+        let card_mod = project
+            .modules
+            .get_mut("components/card-shell.akdesign")
+            .expect("card mod");
+        card_mod
+            .document
+            .nodes
+            .get_mut(&NodeId::new("comp.card"))
+            .expect("comp.card")
+            .children
+            .push(inner_id.clone());
+        let mut body = make_node("comp.card.body", "comp.card.body", NodeKind::Frame, "Body");
+        body.parent = Some(NodeId::new("comp.card"));
+        body.children = vec![inner_text_id.clone()];
+        let mut body_label = make_node(
+            "comp.card.body.label",
+            "comp.card.body.label",
+            NodeKind::Text,
+            "BodyLabel",
+        );
+        body_label.parent = Some(inner_id.clone());
+        body_label.text = Some(TextData {
+            content: "Default".to_owned(),
+            ..TextData::default()
+        });
+        card_mod.document.nodes.insert(inner_id.clone(), body);
+        card_mod
+            .document
+            .nodes
+            .insert(inner_text_id.clone(), body_label);
+    }
+
+    let mut card_inst = make_node(
+        "screen.home.card",
+        "screen.home.card",
+        NodeKind::Instance,
+        "CardInst",
+    );
+    card_inst.parent = Some(NodeId::new("screen.home"));
+    card_inst.component_id = Some(NodeId::new("comp.card"));
+    card_inst.instance_overrides = vec![InstanceOverride {
+        target_path: "comp.card.body.label".to_owned(),
+        value: OverrideValue::Text("Overridden".to_owned()),
+    }];
+    project
+        .modules
+        .get_mut("screens/home.akdesign")
+        .expect("home")
+        .document
+        .nodes
+        .insert(card_inst.id.clone(), card_inst);
+
+    // Unqualified override targeting descendant must be rejected.
+    assert!(matches!(
+        extract_component(
+            &project,
+            &inner_id,
+            "components/card-body.akdesign",
+            "CardBody",
+            &digests,
+            &formatter,
+        ),
+        Err(DesignError::Validation(_))
+    ));
+
+    // Path-qualified but non-overridable override (Property on Text descendant) must be rejected.
+    project
+        .modules
+        .get_mut("screens/home.akdesign")
+        .expect("home")
+        .document
+        .nodes
+        .get_mut(&NodeId::new("screen.home.card"))
+        .expect("card inst")
+        .instance_overrides = vec![InstanceOverride {
+        target_path: "comp.card.body/comp.card.body.label".to_owned(),
+        value: OverrideValue::Property(serde_json::json!(true)),
+    }];
+    assert!(matches!(
+        extract_component(
+            &project,
+            &inner_id,
+            "components/card-body.akdesign",
+            "CardBody",
+            &digests,
+            &formatter,
+        ),
+        Err(DesignError::Validation(_))
+    ));
+
+    // Path-qualified eligible Text override on Text descendant must succeed.
+    project
+        .modules
+        .get_mut("screens/home.akdesign")
+        .expect("home")
+        .document
+        .nodes
+        .get_mut(&NodeId::new("screen.home.card"))
+        .expect("card inst")
+        .instance_overrides = vec![InstanceOverride {
+        target_path: "comp.card.body/comp.card.body.label".to_owned(),
+        value: OverrideValue::Text("Overridden".to_owned()),
+    }];
+    extract_component(
+        &project,
+        &inner_id,
+        "components/card-body.akdesign",
+        "CardBody",
+        &digests,
+        &formatter,
+    )
+    .expect("path-qualified eligible override must succeed");
+}
+
+#[test]
+fn split_import_and_sync_back_preserve_section_nested_components() {
+    let mut doc = AkDesignDocument {
+        name: "Section Components".to_owned(),
+        version: 1,
+        color_profile: DocumentColorProfile::Srgb,
+        ..Default::default()
+    };
+
+    let mut sec = make_node("sec.flows", "sec.flows", NodeKind::Section, "Flows");
+    sec.children = vec![
+        NodeId::new("sec.flows.local-comp"),
+        NodeId::new("sec.flows.shared-comp"),
+    ];
+
+    // Case A: section-nested component NOT externally instanced -> stays inside Section in pages/.
+    let mut local_comp = make_node(
+        "sec.flows.local-comp",
+        "sec.flows.local-comp",
+        NodeKind::Component,
+        "LocalComp",
+    );
+    local_comp.parent = Some(NodeId::new("sec.flows"));
+    local_comp.children = vec![NodeId::new("sec.flows.local-comp.txt")];
+
+    let mut local_txt = make_node(
+        "sec.flows.local-comp.txt",
+        "sec.flows.local-comp.txt",
+        NodeKind::Text,
+        "LocalText",
+    );
+    local_txt.parent = Some(NodeId::new("sec.flows.local-comp"));
+    local_txt.text = Some(TextData {
+        content: "Kept in section".to_owned(),
+        ..TextData::default()
+    });
+
+    // Case B: section-nested component externally instanced by a top-level screen -> promoted to components/.
+    let mut shared_comp = make_node(
+        "sec.flows.shared-comp",
+        "sec.flows.shared-comp",
+        NodeKind::Component,
+        "SharedComp",
+    );
+    shared_comp.parent = Some(NodeId::new("sec.flows"));
+    shared_comp.children = vec![NodeId::new("sec.flows.shared-comp.txt")];
+
+    let mut shared_txt = make_node(
+        "sec.flows.shared-comp.txt",
+        "sec.flows.shared-comp.txt",
+        NodeKind::Text,
+        "SharedText",
+    );
+    shared_txt.parent = Some(NodeId::new("sec.flows.shared-comp"));
+    shared_txt.text = Some(TextData {
+        content: "Promoted to components".to_owned(),
+        ..TextData::default()
+    });
+
+    let mut screen_home = make_node("screen.home", "screen.home", NodeKind::Frame, "Home");
+    screen_home.is_artboard = true;
+    screen_home.width = 1440.0;
+    screen_home.height = 900.0;
+    screen_home.children = vec![NodeId::new("screen.home.use-shared")];
+
+    let mut use_shared = make_node(
+        "screen.home.use-shared",
+        "screen.home.use-shared",
+        NodeKind::Instance,
+        "UseShared",
+    );
+    use_shared.parent = Some(NodeId::new("screen.home"));
+    use_shared.component_id = Some(NodeId::new("sec.flows.shared-comp"));
+
+    for node in [
+        sec,
+        local_comp,
+        local_txt,
+        shared_comp,
+        shared_txt,
+        screen_home,
+        use_shared,
+    ] {
+        doc.nodes.insert(node.id.clone(), node);
+    }
+    doc.pages = vec![PageMeta {
+        id: NodeId::new("page.app"),
+        name: "App".to_owned(),
+        background: None,
+        root_children: vec![NodeId::new("sec.flows"), NodeId::new("screen.home")],
+    }];
+
+    let formatter = AkDesignFormatter::new();
+    let plan = split_import(&doc, &AssetStore::new(), &formatter).expect("split import");
+    let by_path: BTreeMap<&str, &[u8]> = plan
+        .writes
+        .iter()
+        .map(|w| (w.rel_path.as_str(), w.contents.as_slice()))
+        .collect();
+
+    assert!(!by_path.contains_key("components/local-comp.akdesign"));
+    assert!(by_path.contains_key("components/shared-comp.akdesign"));
+
+    let temp = TempDir::new().expect("tempdir");
+    for write in &plan.writes {
+        let full = temp.path().join(&write.rel_path);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).expect("mkdir");
+        }
+        std::fs::write(&full, &write.contents).expect("write");
+    }
+
+    let jailed = JailedFs::new(temp.path()).expect("jailed fs");
+    let graph = load_project_graph(
+        &jailed,
+        &AkDesignParser::new(),
+        "akdesign.toml",
+        ParseMode::Strict,
+    )
+    .expect("load project graph");
+    let linked = link_project(graph.clone()).expect("link project");
+
+    assert_eq!(
+        linked.document.nodes[&NodeId::new("sec.flows.local-comp")].parent,
+        Some(NodeId::new("sec.flows"))
+    );
+    assert!(
+        linked
+            .document
+            .nodes
+            .contains_key(&NodeId::new("sec.flows.local-comp.txt"))
+    );
+    assert_eq!(
+        linked.document.nodes[&NodeId::new("sec.flows.shared-comp")].parent,
+        None
+    );
+    assert!(
+        linked
+            .document
+            .nodes
+            .contains_key(&NodeId::new("sec.flows.shared-comp.txt"))
+    );
+    assert_eq!(
+        linked.document.nodes[&NodeId::new("screen.home.use-shared")].component_id,
+        Some(NodeId::new("sec.flows.shared-comp"))
+    );
+
+    // Now test sync_back with both a new uninstanced and a new externally instanced section-nested component.
+    let split_project = SplitProject {
+        manifest: graph.manifest.manifest.clone(),
+        modules: graph
+            .modules
+            .iter()
+            .map(|(k, v)| (k.clone(), v.parsed.clone()))
+            .collect(),
+        preservation: graph.preservation.clone(),
+        assets: AssetStore::new(),
+    };
+    let mut digests = BTreeMap::new();
+    for write in &plan.writes {
+        digests.insert(
+            write.rel_path.clone(),
+            jailed.stat_digest(&write.rel_path).expect("stat"),
+        );
+    }
+
+    let mut edited = linked.document;
+    let mut local_two = make_node(
+        "sec.flows.local-two",
+        "sec.flows.local-two",
+        NodeKind::Component,
+        "LocalTwo",
+    );
+    local_two.parent = Some(NodeId::new("sec.flows"));
+    let mut shared_two = make_node(
+        "sec.flows.shared-two",
+        "sec.flows.shared-two",
+        NodeKind::Component,
+        "SharedTwo",
+    );
+    shared_two.parent = Some(NodeId::new("sec.flows"));
+    let mut use_shared_two = make_node(
+        "screen.home.use-shared-two",
+        "screen.home.use-shared-two",
+        NodeKind::Instance,
+        "UseSharedTwo",
+    );
+    use_shared_two.parent = Some(NodeId::new("screen.home"));
+    use_shared_two.component_id = Some(NodeId::new("sec.flows.shared-two"));
+
+    edited
+        .nodes
+        .get_mut(&NodeId::new("sec.flows"))
+        .expect("sec")
+        .children
+        .extend([local_two.id.clone(), shared_two.id.clone()]);
+    edited
+        .nodes
+        .get_mut(&NodeId::new("screen.home"))
+        .expect("home")
+        .children
+        .push(use_shared_two.id.clone());
+    edited.nodes.insert(local_two.id.clone(), local_two);
+    edited.nodes.insert(shared_two.id.clone(), shared_two);
+    edited
+        .nodes
+        .insert(use_shared_two.id.clone(), use_shared_two);
+
+    let sync_plan = sync_back(&edited, &split_project, &digests, &formatter).expect("sync back");
+    for del in &sync_plan.deletes {
+        let _ = std::fs::remove_file(temp.path().join(&del.rel_path));
+    }
+    for write in &sync_plan.writes {
+        let full = temp.path().join(&write.rel_path);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).expect("mkdir");
+        }
+        std::fs::write(&full, &write.contents).expect("write synced");
+    }
+
+    let reloaded_graph = load_project_graph(
+        &jailed,
+        &AkDesignParser::new(),
+        "akdesign.toml",
+        ParseMode::Strict,
+    )
+    .expect("reload graph after sync");
+    let reloaded = link_project(reloaded_graph).expect("relink after sync");
+    assert_eq!(
+        reloaded.document.nodes[&NodeId::new("sec.flows.local-two")].parent,
+        Some(NodeId::new("sec.flows"))
+    );
+    assert_eq!(
+        reloaded.document.nodes[&NodeId::new("sec.flows.shared-two")].parent,
+        None
+    );
+    assert_eq!(
+        reloaded.document.nodes[&NodeId::new("screen.home.use-shared-two")].component_id,
+        Some(NodeId::new("sec.flows.shared-two"))
+    );
+}
+
+#[test]
+fn sync_back_real_formatter_cross_screen_reparent_multi_token_and_page_move() {
+    let brand_blue = ColorRgba::from_hex("#1a66e6").expect("hex");
+    let formatter = AkDesignFormatter::new();
+
+    let mut modules: BTreeMap<String, ParsedModule> = BTreeMap::new();
+    modules.insert(
+        "tokens/brand.akdesign".to_owned(),
+        ParsedModule {
+            kind: ModuleKind::Token,
+            rel_path: "tokens/brand.akdesign".to_owned(),
+            document: AkDesignDocument {
+                name: "MultiToken".to_owned(),
+                version: 1,
+                collections: BTreeMap::from([(
+                    "brand".to_owned(),
+                    VariableCollection {
+                        name: "brand".to_owned(),
+                        default_mode: "Light".to_owned(),
+                        modes: vec![VariableMode {
+                            id: "Light".to_owned(),
+                            name: "Light".to_owned(),
+                        }],
+                        variables: BTreeMap::from([(
+                            "primary".to_owned(),
+                            VariableDef {
+                                name: "primary".to_owned(),
+                                var_type: VariableType::Color,
+                                values_by_mode: BTreeMap::from([(
+                                    "Light".to_owned(),
+                                    VariableValue::Color(brand_blue),
+                                )]),
+                                description: None,
+                            },
+                        )]),
+                    },
+                )]),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    modules.insert(
+        "tokens/brand-light.akdesign".to_owned(),
+        ParsedModule {
+            kind: ModuleKind::Token,
+            rel_path: "tokens/brand-light.akdesign".to_owned(),
+            document: AkDesignDocument {
+                name: "MultiToken".to_owned(),
+                version: 1,
+                collections: BTreeMap::from([(
+                    "brand.light".to_owned(),
+                    VariableCollection {
+                        name: "brand.light".to_owned(),
+                        default_mode: "Light".to_owned(),
+                        modes: vec![VariableMode {
+                            id: "Light".to_owned(),
+                            name: "Light".to_owned(),
+                        }],
+                        variables: BTreeMap::from([(
+                            "primary".to_owned(),
+                            VariableDef {
+                                name: "primary".to_owned(),
+                                var_type: VariableType::Color,
+                                values_by_mode: BTreeMap::from([(
+                                    "Light".to_owned(),
+                                    VariableValue::Color(brand_blue),
+                                )]),
+                                description: None,
+                            },
+                        )]),
+                    },
+                )]),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    modules.insert(
+        "tokens/spacing.akdesign".to_owned(),
+        ParsedModule {
+            kind: ModuleKind::Token,
+            rel_path: "tokens/spacing.akdesign".to_owned(),
+            document: AkDesignDocument {
+                name: "MultiToken".to_owned(),
+                version: 1,
+                collections: BTreeMap::from([(
+                    "spacing".to_owned(),
+                    VariableCollection {
+                        name: "spacing".to_owned(),
+                        default_mode: "Default".to_owned(),
+                        modes: vec![VariableMode {
+                            id: "Default".to_owned(),
+                            name: "Default".to_owned(),
+                        }],
+                        variables: BTreeMap::from([(
+                            "md".to_owned(),
+                            VariableDef {
+                                name: "md".to_owned(),
+                                var_type: VariableType::Float,
+                                values_by_mode: BTreeMap::from([(
+                                    "Default".to_owned(),
+                                    VariableValue::Float(16.0),
+                                )]),
+                                description: None,
+                            },
+                        )]),
+                    },
+                )]),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+
+    let mut home = make_node("screen.home", "screen.home", NodeKind::Frame, "Home");
+    home.is_artboard = true;
+    home.width = 1440.0;
+    home.height = 900.0;
+    home.children = vec![
+        NodeId::new("screen.home.card"),
+        NodeId::new("screen.home.dotted"),
+    ];
+
+    let mut home_card = make_node(
+        "screen.home.card",
+        "screen.home.card",
+        NodeKind::Frame,
+        "BrandCard",
+    );
+    home_card.parent = Some(NodeId::new("screen.home"));
+    home_card.width = 200.0;
+    home_card.height = 100.0;
+    home_card.fills = vec![Paint {
+        kind: PaintKind::Solid {
+            color: brand_blue,
+            token_ref: Some("brand.brand.primary".to_owned()),
+        },
+        ..Paint::default()
+    }];
+
+    let mut home_dotted = make_node(
+        "screen.home.dotted",
+        "screen.home.dotted",
+        NodeKind::Frame,
+        "DottedCard",
+    );
+    home_dotted.parent = Some(NodeId::new("screen.home"));
+    home_dotted.width = 180.0;
+    home_dotted.height = 80.0;
+    home_dotted.fills = vec![Paint {
+        kind: PaintKind::Solid {
+            color: brand_blue,
+            token_ref: Some("brand-light.brand.light.primary".to_owned()),
+        },
+        ..Paint::default()
+    }];
+
+    modules.insert(
+        "screens/home.akdesign".to_owned(),
+        ParsedModule {
+            kind: ModuleKind::Screen,
+            rel_path: "screens/home.akdesign".to_owned(),
+            uses: vec![
+                UseDecl {
+                    module_path: "tokens/brand.akdesign".to_owned(),
+                    alias: "brand".to_owned(),
+                    span: None,
+                },
+                UseDecl {
+                    module_path: "tokens/brand-light.akdesign".to_owned(),
+                    alias: "brand-light".to_owned(),
+                    span: None,
+                },
+            ],
+            document: AkDesignDocument {
+                name: "MultiToken".to_owned(),
+                version: 1,
+                nodes: BTreeMap::from([
+                    (home.id.clone(), home),
+                    (home_card.id.clone(), home_card),
+                    (home_dotted.id.clone(), home_dotted),
+                ]),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+
+    let mut settings = make_node(
+        "screen.settings",
+        "screen.settings",
+        NodeKind::Frame,
+        "Settings",
+    );
+    settings.is_artboard = true;
+    settings.width = 1440.0;
+    settings.height = 900.0;
+    settings.children = vec![NodeId::new("screen.settings.box")];
+
+    let mut settings_box = make_node(
+        "screen.settings.box",
+        "screen.settings.box",
+        NodeKind::Frame,
+        "SpacingBox",
+    );
+    settings_box.parent = Some(NodeId::new("screen.settings"));
+    settings_box.width = 100.0;
+    settings_box.height = 100.0;
+    settings_box.variable_bindings = VariableBindings {
+        fields: BTreeMap::from([("gap".to_owned(), "spacing.spacing.md".to_owned())]),
+    };
+
+    modules.insert(
+        "screens/settings.akdesign".to_owned(),
+        ParsedModule {
+            kind: ModuleKind::Screen,
+            rel_path: "screens/settings.akdesign".to_owned(),
+            uses: vec![UseDecl {
+                module_path: "tokens/spacing.akdesign".to_owned(),
+                alias: "spacing".to_owned(),
+                span: None,
+            }],
+            document: AkDesignDocument {
+                name: "MultiToken".to_owned(),
+                version: 1,
+                nodes: BTreeMap::from([
+                    (settings.id.clone(), settings),
+                    (settings_box.id.clone(), settings_box),
+                ]),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+
+    modules.insert(
+        "pages/app.akdesign".to_owned(),
+        ParsedModule {
+            kind: ModuleKind::Page,
+            rel_path: "pages/app.akdesign".to_owned(),
+            uses: vec![
+                UseDecl {
+                    module_path: "screens/home.akdesign".to_owned(),
+                    alias: "home".to_owned(),
+                    span: None,
+                },
+                UseDecl {
+                    module_path: "screens/settings.akdesign".to_owned(),
+                    alias: "settings".to_owned(),
+                    span: None,
+                },
+            ],
+            document: AkDesignDocument {
+                name: "MultiToken".to_owned(),
+                version: 1,
+                pages: vec![PageMeta {
+                    id: NodeId::new("page.app"),
+                    name: "App".to_owned(),
+                    background: None,
+                    root_children: Vec::new(),
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+
+    let mut archive_note = make_node(
+        "note.archive",
+        "note.archive",
+        NodeKind::Text,
+        "ArchiveNote",
+    );
+    archive_note.text = Some(TextData {
+        content: "Archived screens".to_owned(),
+        ..TextData::default()
+    });
+    modules.insert(
+        "pages/archive.akdesign".to_owned(),
+        ParsedModule {
+            kind: ModuleKind::Page,
+            rel_path: "pages/archive.akdesign".to_owned(),
+            document: AkDesignDocument {
+                name: "MultiToken".to_owned(),
+                version: 1,
+                pages: vec![PageMeta {
+                    id: NodeId::new("page.archive"),
+                    name: "Archive".to_owned(),
+                    background: None,
+                    root_children: vec![archive_note.id.clone()],
+                }],
+                nodes: BTreeMap::from([(archive_note.id.clone(), archive_note)]),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+
+    // Use page ID and page name in manifest.pages to verify P2 #1 linker alignment.
+    let manifest = ProjectManifest {
+        name: "MultiToken".to_owned(),
+        color_profile: Some(DocumentColorProfile::Srgb),
+        pages: vec!["page.app".to_owned(), "Archive".to_owned()],
+        ..Default::default()
+    };
+
+    let temp = TempDir::new().expect("tempdir");
+    std::fs::write(
+        temp.path().join("akdesign.toml"),
+        toml::to_string_pretty(&manifest).expect("manifest toml"),
+    )
+    .expect("write manifest");
+    for (rel_path, module) in &modules {
+        let formatted = formatter.format_module(module).expect("format module");
+        let full = temp.path().join(rel_path);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).expect("mkdir");
+        }
+        std::fs::write(&full, formatted).expect("write module");
+    }
+
+    let jailed = JailedFs::new(temp.path()).expect("jailed fs");
+    let initial_graph = load_project_graph(
+        &jailed,
+        &AkDesignParser::new(),
+        "akdesign.toml",
+        ParseMode::Strict,
+    )
+    .expect("load initial graph");
+    let initial_linked = link_project(initial_graph.clone()).expect("link initial");
+
+    let split_project = SplitProject {
+        manifest: initial_graph.manifest.manifest.clone(),
+        modules: initial_graph
+            .modules
+            .iter()
+            .map(|(k, v)| (k.clone(), v.parsed.clone()))
+            .collect(),
+        preservation: initial_graph.preservation.clone(),
+        assets: AssetStore::new(),
+    };
+    let mut digests = BTreeMap::new();
+    digests.insert(
+        "akdesign.toml".to_owned(),
+        jailed.stat_digest("akdesign.toml").expect("stat manifest"),
+    );
+    for rel_path in initial_graph.modules.keys() {
+        digests.insert(
+            rel_path.clone(),
+            jailed.stat_digest(rel_path).expect("stat module"),
+        );
+    }
+
+    // 1. Reparent screen.home.card (brand.primary) and screen.home.dotted (dotted collection brand.light.primary)
+    //    into screen.settings (importing spacing).
+    // 2. Move screen.settings from page.app to page.archive.
+    let mut edited = initial_linked.document;
+    let card_id = NodeId::new("screen.home.card");
+    let dotted_id = NodeId::new("screen.home.dotted");
+    let settings_id = NodeId::new("screen.settings");
+    edited
+        .nodes
+        .get_mut(&NodeId::new("screen.home"))
+        .expect("home")
+        .children
+        .retain(|c| c != &card_id && c != &dotted_id);
+    edited
+        .nodes
+        .get_mut(&settings_id)
+        .expect("settings")
+        .children
+        .extend([card_id.clone(), dotted_id.clone()]);
+    edited.nodes.get_mut(&card_id).expect("card").parent = Some(settings_id.clone());
+    edited.nodes.get_mut(&dotted_id).expect("dotted").parent = Some(settings_id.clone());
+
+    edited.pages[0].root_children.retain(|r| r != &settings_id);
+    edited.pages[1].root_children.push(settings_id.clone());
+
+    let sync_plan = sync_back(&edited, &split_project, &digests, &formatter).expect("sync back");
+    for del in &sync_plan.deletes {
+        let _ = std::fs::remove_file(temp.path().join(&del.rel_path));
+    }
+    for write in &sync_plan.writes {
+        let full = temp.path().join(&write.rel_path);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).expect("mkdir");
+        }
+        std::fs::write(&full, &write.contents).expect("write synced");
+    }
+
+    // Verify stale page use was pruned and multi-token imports were resolved per defining module.
+    let app_src = std::fs::read_to_string(temp.path().join("pages/app.akdesign")).expect("app");
+    assert!(!app_src.contains("screens/settings.akdesign"));
+    let archive_src =
+        std::fs::read_to_string(temp.path().join("pages/archive.akdesign")).expect("archive");
+    assert!(archive_src.contains("screens/settings.akdesign"));
+
+    let settings_src =
+        std::fs::read_to_string(temp.path().join("screens/settings.akdesign")).expect("settings");
+    assert!(settings_src.contains("tokens/brand.akdesign"));
+    assert!(settings_src.contains("tokens/brand-light.akdesign"));
+    assert!(settings_src.contains("tokens/spacing.akdesign"));
+    assert!(settings_src.contains("$brand.brand.primary"));
+    assert!(settings_src.contains("$brand-light.brand.light.primary"));
+    assert!(settings_src.contains("$spacing.spacing.md"));
+
+    let updated_manifest: ProjectManifest = toml::from_str(
+        &std::fs::read_to_string(temp.path().join("akdesign.toml")).expect("manifest"),
+    )
+    .expect("parse updated manifest");
+    assert_eq!(
+        updated_manifest.pages,
+        vec![
+            "pages/app.akdesign".to_owned(),
+            "pages/archive.akdesign".to_owned(),
+        ]
+    );
+
+    // Cold reload through real AkDesignParser + JailedFs + link_project must succeed cleanly.
+    let reloaded_graph = load_project_graph(
+        &jailed,
+        &AkDesignParser::new(),
+        "akdesign.toml",
+        ParseMode::Strict,
+    )
+    .expect("reload graph");
+    let reloaded = link_project(reloaded_graph).expect("relink multi-token project");
+
+    assert_eq!(
+        reloaded.document.nodes[&card_id].parent,
+        Some(settings_id.clone())
+    );
+    assert!(matches!(
+        &reloaded.document.nodes[&card_id].fills[0].kind,
+        PaintKind::Solid { token_ref: Some(tok), .. } if tok == "brand.primary"
+    ));
+    assert!(matches!(
+        &reloaded.document.nodes[&dotted_id].fills[0].kind,
+        PaintKind::Solid { token_ref: Some(tok), .. } if tok == "brand.light.primary"
+    ));
+    assert_eq!(
+        reloaded.document.nodes[&NodeId::new("screen.settings.box")]
+            .variable_bindings
+            .fields
+            .get("gap")
+            .map(String::as_str),
+        Some("spacing.md")
+    );
+    assert!(
+        !reloaded.document.pages[0]
+            .root_children
+            .contains(&settings_id)
+    );
+    assert!(
+        reloaded.document.pages[1]
+            .root_children
+            .contains(&settings_id)
+    );
+}
+
+#[test]
+fn extract_component_rejects_unresolved_local_component_and_local_token_deps() {
+    let formatter = MockFormatter::new();
+
+    // 1. Frame containing an Instance of a sibling local Component in the same file.
+    let local_badge = make_node(
+        "local.badge",
+        "local.badge",
+        NodeKind::Component,
+        "LocalBadge",
+    );
+    let mut local_card = make_node("local.card", "local.card", NodeKind::Frame, "LocalCard");
+    local_card.children = vec![NodeId::new("local.card.inst")];
+    let mut local_inst = make_node(
+        "local.card.inst",
+        "local.card.inst",
+        NodeKind::Instance,
+        "BadgeInst",
+    );
+    local_inst.parent = Some(NodeId::new("local.card"));
+    local_inst.component_id = Some(NodeId::new("local.badge"));
+
+    let page_mod = ParsedModule {
+        kind: ModuleKind::Page,
+        rel_path: "pages/main.akdesign".to_owned(),
+        document: AkDesignDocument {
+            name: "LocalDeps".to_owned(),
+            version: 1,
+            nodes: BTreeMap::from([
+                (local_badge.id.clone(), local_badge),
+                (local_card.id.clone(), local_card),
+                (local_inst.id.clone(), local_inst),
+            ]),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let project = SplitProject {
+        manifest: ProjectManifest {
+            name: "LocalDeps".to_owned(),
+            ..Default::default()
+        },
+        modules: BTreeMap::from([("pages/main.akdesign".to_owned(), page_mod)]),
+        preservation: None,
+        assets: AssetStore::new(),
+    };
+    let digests = BTreeMap::from([(
+        "pages/main.akdesign".to_owned(),
+        make_digest(1, 1_700_000_000_000_000_000),
+    )]);
+
+    assert!(matches!(
+        extract_component(
+            &project,
+            &NodeId::new("local.card"),
+            "components/local-card.akdesign",
+            "LocalCard",
+            &digests,
+            &formatter,
+        ),
+        Err(DesignError::Validation(_))
+    ));
+
+    // 2. Frame referencing a local token collection defined in the same module.
+    let mut tok_frame = make_node("local.box", "local.box", NodeKind::Frame, "LocalBox");
+    tok_frame
+        .variable_bindings
+        .fields
+        .insert("fill".to_owned(), "local-colors.accent".to_owned());
+    let mut local_tok_mod = ParsedModule {
+        kind: ModuleKind::SingleFile,
+        rel_path: "pages/single.akdesign".to_owned(),
+        document: AkDesignDocument {
+            name: "LocalToks".to_owned(),
+            version: 1,
+            nodes: BTreeMap::from([(tok_frame.id.clone(), tok_frame)]),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    local_tok_mod.document.collections.insert(
+        "local-colors".to_owned(),
+        VariableCollection {
+            name: "local-colors".to_owned(),
+            default_mode: "default".to_owned(),
+            modes: vec![VariableMode {
+                id: "default".to_owned(),
+                name: "default".to_owned(),
+            }],
+            variables: BTreeMap::from([(
+                "accent".to_owned(),
+                VariableDef {
+                    name: "accent".to_owned(),
+                    var_type: VariableType::Color,
+                    values_by_mode: BTreeMap::from([(
+                        "default".to_owned(),
+                        VariableValue::Color(ColorRgba::new(1.0, 0.0, 0.0, 1.0)),
+                    )]),
+                    description: None,
+                },
+            )]),
+        },
+    );
+    let tok_project = SplitProject {
+        manifest: ProjectManifest {
+            name: "LocalToks".to_owned(),
+            ..Default::default()
+        },
+        modules: BTreeMap::from([("pages/single.akdesign".to_owned(), local_tok_mod)]),
+        preservation: None,
+        assets: AssetStore::new(),
+    };
+    let tok_digests = BTreeMap::from([(
+        "pages/single.akdesign".to_owned(),
+        make_digest(2, 1_700_000_000_000_000_000),
+    )]);
+    assert!(matches!(
+        extract_component(
+            &tok_project,
+            &NodeId::new("local.box"),
+            "components/local-box.akdesign",
+            "LocalBox",
+            &tok_digests,
+            &formatter,
+        ),
+        Err(DesignError::Validation(_))
+    ));
+}
+
+#[test]
+fn page_symbol_only_component_use_preserves_library_ownership_roundtrip() {
+    let mut doc = AkDesignDocument {
+        name: "Page Ownership".to_owned(),
+        version: 1,
+        color_profile: DocumentColorProfile::Srgb,
+        ..Default::default()
+    };
+
+    let mut comp_btn = make_node("comp.btn", "comp.btn", NodeKind::Component, "Button");
+    comp_btn.width = 120.0;
+    comp_btn.height = 40.0;
+
+    let mut app_inline_inst = make_node(
+        "app.inline-btn",
+        "app.inline-btn",
+        NodeKind::Instance,
+        "AppButton",
+    );
+    app_inline_inst.component_id = Some(NodeId::new("comp.btn"));
+
+    let mut lib_inline_inst = make_node(
+        "lib.inline-btn",
+        "lib.inline-btn",
+        NodeKind::Instance,
+        "LibButton",
+    );
+    lib_inline_inst.component_id = Some(NodeId::new("comp.btn"));
+
+    for node in [comp_btn, app_inline_inst, lib_inline_inst] {
+        doc.nodes.insert(node.id.clone(), node);
+    }
+
+    // App is first in manifest.pages and only references Button via inline instance.
+    // Library is second and owns Button in its root_children alongside an inline instance.
+    doc.pages = vec![
+        PageMeta {
+            id: NodeId::new("page.app"),
+            name: "App".to_owned(),
+            background: None,
+            root_children: vec![NodeId::new("app.inline-btn")],
+        },
+        PageMeta {
+            id: NodeId::new("page.library"),
+            name: "Library".to_owned(),
+            background: None,
+            root_children: vec![NodeId::new("comp.btn"), NodeId::new("lib.inline-btn")],
+        },
+    ];
+
+    let formatter = AkDesignFormatter::new();
+    let plan = split_import(&doc, &AssetStore::new(), &formatter).expect("split import");
+    let by_path: BTreeMap<&str, &[u8]> = plan
+        .writes
+        .iter()
+        .map(|w| (w.rel_path.as_str(), w.contents.as_slice()))
+        .collect();
+
+    let app_src = std::str::from_utf8(by_path["pages/app.akdesign"]).expect("app utf8");
+    let lib_src = std::str::from_utf8(by_path["pages/library.akdesign"]).expect("lib utf8");
+    assert!(app_src.contains("use \"components/button.akdesign\" as ref_button"));
+    assert!(app_src.contains("component=\"ref_button.comp.btn\""));
+    assert!(lib_src.contains("use \"components/button.akdesign\" as button"));
+    assert!(lib_src.contains("component=\"button.comp.btn\""));
+
+    let temp = TempDir::new().expect("tempdir");
+    for write in &plan.writes {
+        let full = temp.path().join(&write.rel_path);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).expect("mkdir");
+        }
+        std::fs::write(&full, &write.contents).expect("write");
+    }
+    let jailed = JailedFs::new(temp.path()).expect("jailed fs");
+    let graph = load_project_graph(
+        &jailed,
+        &AkDesignParser::new(),
+        "akdesign.toml",
+        ParseMode::Strict,
+    )
+    .expect("load graph");
+    let linked = link_project(graph.clone()).expect("link project");
+
+    assert!(
+        !linked.document.pages[0]
+            .root_children
+            .contains(&NodeId::new("comp.btn"))
+    );
+    assert!(
+        linked.document.pages[1]
+            .root_children
+            .contains(&NodeId::new("comp.btn"))
+    );
+    assert_eq!(
+        linked.document.nodes[&NodeId::new("app.inline-btn")].component_id,
+        Some(NodeId::new("comp.btn"))
+    );
+
+    // Move ownership of comp.btn from Library to App via sync_back and verify aliases flip cleanly.
+    let split_project = SplitProject {
+        manifest: graph.manifest.manifest.clone(),
+        modules: graph
+            .modules
+            .iter()
+            .map(|(k, v)| (k.clone(), v.parsed.clone()))
+            .collect(),
+        preservation: graph.preservation.clone(),
+        assets: AssetStore::new(),
+    };
+    let mut digests = BTreeMap::new();
+    for write in &plan.writes {
+        digests.insert(
+            write.rel_path.clone(),
+            jailed.stat_digest(&write.rel_path).expect("stat"),
+        );
+    }
+
+    let mut edited = linked.document;
+    edited.pages[1]
+        .root_children
+        .retain(|r| r != &NodeId::new("comp.btn"));
+    edited.pages[0].root_children.push(NodeId::new("comp.btn"));
+
+    let sync_plan = sync_back(&edited, &split_project, &digests, &formatter).expect("sync back");
+    for write in &sync_plan.writes {
+        let full = temp.path().join(&write.rel_path);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).expect("mkdir");
+        }
+        std::fs::write(&full, &write.contents).expect("write synced");
+    }
+
+    let app_after = std::fs::read_to_string(temp.path().join("pages/app.akdesign")).expect("app");
+    let lib_after =
+        std::fs::read_to_string(temp.path().join("pages/library.akdesign")).expect("lib");
+    assert!(app_after.contains("use \"components/button.akdesign\" as button"));
+    assert!(app_after.contains("component=\"button.comp.btn\""));
+    assert!(lib_after.contains("use \"components/button.akdesign\" as ref_button"));
+    assert!(lib_after.contains("component=\"ref_button.comp.btn\""));
+
+    let reloaded_graph = load_project_graph(
+        &jailed,
+        &AkDesignParser::new(),
+        "akdesign.toml",
+        ParseMode::Strict,
+    )
+    .expect("reload graph");
+    let reloaded = link_project(reloaded_graph).expect("relink after ownership move");
+    assert!(
+        reloaded.document.pages[0]
+            .root_children
+            .contains(&NodeId::new("comp.btn"))
+    );
+    assert!(
+        !reloaded.document.pages[1]
+            .root_children
+            .contains(&NodeId::new("comp.btn"))
+    );
+
+    // Regression: owned component named `RefCard` (`components/ref-card.akdesign`) and
+    // component ID `brand.primary` alongside an unrelated `brand` token import survive sync_back.
+    let mut ref_card_doc = AkDesignDocument {
+        name: "RefCard Brand Test".to_owned(),
+        version: 1,
+        ..Default::default()
+    };
+    ref_card_doc.collections.insert(
+        "brand".to_owned(),
+        VariableCollection {
+            name: "brand".to_owned(),
+            default_mode: "light".to_owned(),
+            modes: vec![VariableMode {
+                id: "light".to_owned(),
+                name: "light".to_owned(),
+            }],
+            variables: BTreeMap::from([(
+                "accent".to_owned(),
+                VariableDef {
+                    name: "accent".to_owned(),
+                    var_type: VariableType::Color,
+                    values_by_mode: BTreeMap::from([(
+                        "light".to_owned(),
+                        VariableValue::Color(ColorRgba::new(0.2, 0.3, 0.9, 1.0)),
+                    )]),
+                    description: None,
+                },
+            )]),
+        },
+    );
+    let ref_card = make_node(
+        "brand.primary",
+        "brand.primary",
+        NodeKind::Component,
+        "RefCard",
+    );
+    let mut page_inst = make_node(
+        "app.ref-inst",
+        "app.ref-inst",
+        NodeKind::Instance,
+        "UseRefCard",
+    );
+    page_inst.component_id = Some(NodeId::new("brand.primary"));
+    page_inst
+        .variable_bindings
+        .fields
+        .insert("fills[0]".to_owned(), "brand.accent".to_owned());
+    ref_card_doc.nodes.insert(ref_card.id.clone(), ref_card);
+    ref_card_doc.nodes.insert(page_inst.id.clone(), page_inst);
+    ref_card_doc.pages = vec![PageMeta {
+        id: NodeId::new("page.app"),
+        name: "App".to_owned(),
+        background: None,
+        root_children: vec![NodeId::new("brand.primary"), NodeId::new("app.ref-inst")],
+    }];
+
+    let rc_plan = split_import(&ref_card_doc, &AssetStore::new(), &formatter).expect("rc split");
+    let rc_dir = TempDir::new().expect("rc dir");
+    for w in &rc_plan.writes {
+        let full = rc_dir.path().join(&w.rel_path);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).expect("mkdir");
+        }
+        std::fs::write(&full, &w.contents).expect("write");
+    }
+    let rc_fs = JailedFs::new(rc_dir.path()).expect("rc fs");
+    let rc_graph = load_project_graph(
+        &rc_fs,
+        &AkDesignParser::new(),
+        "akdesign.toml",
+        ParseMode::Strict,
+    )
+    .expect("rc graph");
+    let rc_linked = link_project(rc_graph.clone()).expect("rc link");
+    assert!(
+        rc_linked.document.pages[0]
+            .root_children
+            .contains(&NodeId::new("brand.primary")),
+        "owned components/ref-card.akdesign must remain in page root_children"
+    );
+
+    let mut rc_project = SplitProject {
+        manifest: rc_graph.manifest.manifest.clone(),
+        modules: rc_graph
+            .modules
+            .iter()
+            .map(|(k, v)| (k.clone(), v.parsed.clone()))
+            .collect(),
+        preservation: rc_graph.preservation.clone(),
+        assets: AssetStore::new(),
+    };
+    // Simulate an unrelated `brand` token alias on pages/app.akdesign before sync_back.
+    if let Some(app_mod) = rc_project.modules.get_mut("pages/app.akdesign") {
+        for u in &mut app_mod.uses {
+            if u.module_path == "tokens/tokens.akdesign" {
+                u.alias = "brand".to_owned();
+            }
+        }
+    }
+    let mut rc_digests = BTreeMap::new();
+    for w in &rc_plan.writes {
+        rc_digests.insert(
+            w.rel_path.clone(),
+            rc_fs.stat_digest(&w.rel_path).expect("stat"),
+        );
+    }
+    let rc_sync = sync_back(&rc_linked.document, &rc_project, &rc_digests, &formatter)
+        .expect("sync back preserves canonical brand.primary despite unrelated brand alias");
+    let rc_app_write = rc_sync
+        .writes
+        .iter()
+        .find(|w| w.rel_path == "pages/app.akdesign")
+        .expect("updated pages/app.akdesign");
+    let rc_app_text = std::str::from_utf8(&rc_app_write.contents).expect("utf8");
+    assert!(
+        rc_app_text.contains("component=\"ref-card.brand.primary\""),
+        "canonical component id `brand.primary` must not be stripped by unrelated `brand` alias: {rc_app_text}"
+    );
+}
+
+#[test]
+fn sync_back_preserves_live_page_to_page_composition_uses() {
+    let formatter = MockFormatter::new();
+
+    let mut screen_a = make_node("screen.a", "screen.a", NodeKind::Frame, "ScreenA");
+    screen_a.is_artboard = true;
+    let detail_note = make_node("note.detail", "note.detail", NodeKind::Text, "DetailNote");
+
+    let mut modules: BTreeMap<String, ParsedModule> = BTreeMap::new();
+    modules.insert(
+        "screens/screen-a.akdesign".to_owned(),
+        ParsedModule {
+            kind: ModuleKind::Screen,
+            rel_path: "screens/screen-a.akdesign".to_owned(),
+            document: AkDesignDocument {
+                name: "PageComp".to_owned(),
+                version: 1,
+                nodes: BTreeMap::from([(screen_a.id.clone(), screen_a.clone())]),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    modules.insert(
+        "pages/index.akdesign".to_owned(),
+        ParsedModule {
+            kind: ModuleKind::Page,
+            rel_path: "pages/index.akdesign".to_owned(),
+            uses: vec![
+                UseDecl {
+                    module_path: "pages/detail.akdesign".to_owned(),
+                    alias: "detail".to_owned(),
+                    span: None,
+                },
+                UseDecl {
+                    module_path: "screens/screen-a.akdesign".to_owned(),
+                    alias: "screen-a".to_owned(),
+                    span: None,
+                },
+            ],
+            document: AkDesignDocument {
+                name: "PageComp".to_owned(),
+                version: 1,
+                pages: vec![PageMeta {
+                    id: NodeId::new("page.index"),
+                    name: "Index".to_owned(),
+                    background: None,
+                    root_children: vec![screen_a.id.clone()],
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    modules.insert(
+        "pages/detail.akdesign".to_owned(),
+        ParsedModule {
+            kind: ModuleKind::Page,
+            rel_path: "pages/detail.akdesign".to_owned(),
+            document: AkDesignDocument {
+                name: "PageComp".to_owned(),
+                version: 1,
+                pages: vec![PageMeta {
+                    id: NodeId::new("page.detail"),
+                    name: "Detail".to_owned(),
+                    background: None,
+                    root_children: vec![detail_note.id.clone()],
+                }],
+                nodes: BTreeMap::from([(detail_note.id.clone(), detail_note.clone())]),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+
+    let project = SplitProject {
+        manifest: ProjectManifest {
+            name: "PageComp".to_owned(),
+            color_profile: Some(DocumentColorProfile::Srgb),
+            pages: vec![
+                "pages/index.akdesign".to_owned(),
+                "pages/detail.akdesign".to_owned(),
+            ],
+            ..Default::default()
+        },
+        modules,
+        preservation: None,
+        assets: AssetStore::new(),
+    };
+    let digests = BTreeMap::from([
+        (
+            "screens/screen-a.akdesign".to_owned(),
+            make_digest(1, 1_700_000_000_000_000_000),
+        ),
+        (
+            "pages/index.akdesign".to_owned(),
+            make_digest(2, 1_700_000_000_000_001_000),
+        ),
+        (
+            "pages/detail.akdesign".to_owned(),
+            make_digest(3, 1_700_000_000_000_002_000),
+        ),
+    ]);
+
+    // Move screen.a from Index to Detail: Index must prune screens/screen-a.akdesign
+    // while keeping its live Page -> Page use of pages/detail.akdesign!
+    let edited = AkDesignDocument {
+        name: "PageComp".to_owned(),
+        version: 1,
+        color_profile: DocumentColorProfile::Srgb,
+        pages: vec![
+            PageMeta {
+                id: NodeId::new("page.index"),
+                name: "Index".to_owned(),
+                background: None,
+                root_children: Vec::new(),
+            },
+            PageMeta {
+                id: NodeId::new("page.detail"),
+                name: "Detail".to_owned(),
+                background: None,
+                root_children: vec![detail_note.id.clone(), screen_a.id.clone()],
+            },
+        ],
+        nodes: BTreeMap::from([
+            (screen_a.id.clone(), screen_a),
+            (detail_note.id.clone(), detail_note),
+        ]),
+        ..Default::default()
+    };
+
+    let plan = sync_back(&edited, &project, &digests, &formatter).expect("sync back");
+    let index_write = plan
+        .writes
+        .iter()
+        .find(|w| w.rel_path == "pages/index.akdesign")
+        .expect("index updated");
+    let index_mod: ParsedModule =
+        serde_json::from_slice(&index_write.contents).expect("parse index");
+    assert!(
+        index_mod
+            .uses
+            .iter()
+            .any(|u| u.module_path == "pages/detail.akdesign" && u.alias == "detail")
+    );
+    assert!(
+        !index_mod
+            .uses
+            .iter()
+            .any(|u| u.module_path == "screens/screen-a.akdesign")
+    );
+}
+
+#[test]
+fn section_nested_artboard_component_promoted_without_screen_to_page_edge() {
+    let mut doc = AkDesignDocument {
+        name: "Nested Artboard Component".to_owned(),
+        version: 1,
+        color_profile: DocumentColorProfile::Srgb,
+        ..Default::default()
+    };
+
+    let mut sec = make_node("sec.flows", "sec.flows", NodeKind::Section, "Flows");
+    sec.children = vec![NodeId::new("sec.flows.card")];
+
+    let mut nested_artboard = make_node(
+        "sec.flows.card",
+        "sec.flows.card",
+        NodeKind::Frame,
+        "NestedCard",
+    );
+    nested_artboard.parent = Some(NodeId::new("sec.flows"));
+    nested_artboard.is_artboard = true;
+    nested_artboard.width = 400.0;
+    nested_artboard.height = 300.0;
+    nested_artboard.children = vec![NodeId::new("sec.flows.card.pill")];
+
+    let mut nested_comp = make_node(
+        "sec.flows.card.pill",
+        "sec.flows.card.pill",
+        NodeKind::Component,
+        "StatusPill",
+    );
+    nested_comp.parent = Some(NodeId::new("sec.flows.card"));
+    nested_comp.width = 80.0;
+    nested_comp.height = 24.0;
+
+    let mut screen_home = make_node("screen.home", "screen.home", NodeKind::Frame, "Home");
+    screen_home.is_artboard = true;
+    screen_home.width = 1440.0;
+    screen_home.height = 900.0;
+    screen_home.children = vec![NodeId::new("screen.home.pill")];
+
+    let mut home_pill = make_node(
+        "screen.home.pill",
+        "screen.home.pill",
+        NodeKind::Instance,
+        "HomePill",
+    );
+    home_pill.parent = Some(NodeId::new("screen.home"));
+    home_pill.component_id = Some(NodeId::new("sec.flows.card.pill"));
+
+    for node in [sec, nested_artboard, nested_comp, screen_home, home_pill] {
+        doc.nodes.insert(node.id.clone(), node);
+    }
+    doc.pages = vec![PageMeta {
+        id: NodeId::new("page.app"),
+        name: "App".to_owned(),
+        background: None,
+        root_children: vec![NodeId::new("sec.flows"), NodeId::new("screen.home")],
+    }];
+
+    let formatter = AkDesignFormatter::new();
+    let plan = split_import(&doc, &AssetStore::new(), &formatter).expect("split import");
+    let by_path: BTreeMap<&str, &[u8]> = plan
+        .writes
+        .iter()
+        .map(|w| (w.rel_path.as_str(), w.contents.as_slice()))
+        .collect();
+
+    assert!(by_path.contains_key("components/status-pill.akdesign"));
+    let home_src = std::str::from_utf8(by_path["screens/home.akdesign"]).expect("home utf8");
+    assert!(!home_src.contains("pages/app.akdesign"));
+    assert!(home_src.contains("components/status-pill.akdesign"));
+
+    let temp = TempDir::new().expect("tempdir");
+    for write in &plan.writes {
+        let full = temp.path().join(&write.rel_path);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).expect("mkdir");
+        }
+        std::fs::write(&full, &write.contents).expect("write");
+    }
+    let jailed = JailedFs::new(temp.path()).expect("jailed fs");
+    let graph = load_project_graph(
+        &jailed,
+        &AkDesignParser::new(),
+        "akdesign.toml",
+        ParseMode::Strict,
+    )
+    .expect("load graph");
+    let linked = link_project(graph.clone()).expect("link project");
+    assert_eq!(
+        linked.document.nodes[&NodeId::new("sec.flows.card.pill")].parent,
+        None
+    );
+    assert_eq!(
+        linked.document.nodes[&NodeId::new("screen.home.pill")].component_id,
+        Some(NodeId::new("sec.flows.card.pill"))
+    );
+
+    // Also test sync_back adding a second Component inside the section-nested artboard instanced by screen.home.
+    let split_project = SplitProject {
+        manifest: graph.manifest.manifest.clone(),
+        modules: graph
+            .modules
+            .iter()
+            .map(|(k, v)| (k.clone(), v.parsed.clone()))
+            .collect(),
+        preservation: graph.preservation.clone(),
+        assets: AssetStore::new(),
+    };
+    let mut digests = BTreeMap::new();
+    for write in &plan.writes {
+        digests.insert(
+            write.rel_path.clone(),
+            jailed.stat_digest(&write.rel_path).expect("stat"),
+        );
+    }
+
+    let mut edited = linked.document;
+    let mut nested_comp_2 = make_node(
+        "sec.flows.card.tag",
+        "sec.flows.card.tag",
+        NodeKind::Component,
+        "StatusTag",
+    );
+    nested_comp_2.parent = Some(NodeId::new("sec.flows.card"));
+    let mut home_tag = make_node(
+        "screen.home.tag",
+        "screen.home.tag",
+        NodeKind::Instance,
+        "HomeTag",
+    );
+    home_tag.parent = Some(NodeId::new("screen.home"));
+    home_tag.component_id = Some(NodeId::new("sec.flows.card.tag"));
+
+    edited
+        .nodes
+        .get_mut(&NodeId::new("sec.flows.card"))
+        .expect("card")
+        .children
+        .push(nested_comp_2.id.clone());
+    edited
+        .nodes
+        .get_mut(&NodeId::new("screen.home"))
+        .expect("home")
+        .children
+        .push(home_tag.id.clone());
+    edited.nodes.insert(nested_comp_2.id.clone(), nested_comp_2);
+    edited.nodes.insert(home_tag.id.clone(), home_tag);
+
+    let sync_plan = sync_back(&edited, &split_project, &digests, &formatter).expect("sync back");
+    for write in &sync_plan.writes {
+        let full = temp.path().join(&write.rel_path);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).expect("mkdir");
+        }
+        std::fs::write(&full, &write.contents).expect("write synced");
+    }
+
+    let reloaded_graph = load_project_graph(
+        &jailed,
+        &AkDesignParser::new(),
+        "akdesign.toml",
+        ParseMode::Strict,
+    )
+    .expect("reload graph");
+    let reloaded = link_project(reloaded_graph).expect("relink after sync");
+    assert_eq!(
+        reloaded.document.nodes[&NodeId::new("sec.flows.card.tag")].parent,
+        None
+    );
+    assert_eq!(
+        reloaded.document.nodes[&NodeId::new("screen.home.tag")].component_id,
+        Some(NodeId::new("sec.flows.card.tag"))
+    );
 }

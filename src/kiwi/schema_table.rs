@@ -6,10 +6,14 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 
 use crate::error::{DesignError, DesignResult};
 use crate::fixtures::KIWI_SCHEMA_BIN;
-use crate::kiwi::wire::{ByteReader, ByteWriter};
-use crate::limits::MAX_SCHEMA_DEFS;
+use crate::kiwi::wire::{ByteReader, ByteWriter, reserve_additional};
+use crate::limits::{MAX_NODE_CHANGES, MAX_SCHEMA_DEFS, MemoryReservation, RequestMemoryBudget};
 
 pub const MAX_KIWI_DEPTH: usize = 128;
+const MAX_KIWI_ARRAY_LEN: usize = 1_048_576;
+const MAX_INITIAL_VEC_CAP: usize = 4_096;
+const MAP_ENTRY_BASE_BYTES: usize =
+    std::mem::size_of::<String>() + std::mem::size_of::<KiwiValue>();
 
 const PRIMITIVE_TYPES: [KiwiFieldType; 8] = [
     KiwiFieldType::Bool,
@@ -227,7 +231,100 @@ pub fn default_fig_schema() -> &'static KiwiSchema {
     })
 }
 
-pub fn decode_binary_schema(bytes: &[u8]) -> DesignResult<KiwiSchema> {
+fn checked_array_bytes(
+    count: usize,
+    elem_bytes: usize,
+    budget: &RequestMemoryBudget,
+) -> DesignResult<usize> {
+    count
+        .checked_mul(elem_bytes)
+        .ok_or(DesignError::LimitExceeded {
+            limit: "MAX_PEAK_REQUEST_BYTES",
+            actual: u64::MAX,
+            max: budget.limit_bytes() as u64,
+        })
+}
+
+fn ensure_fits_budget(budget: &RequestMemoryBudget, required: usize) -> DesignResult<()> {
+    if required > budget.remaining_bytes() {
+        let actual = (budget.current_bytes() as u64).saturating_add(required as u64);
+        return Err(DesignError::LimitExceeded {
+            limit: "MAX_PEAK_REQUEST_BYTES",
+            actual,
+            max: budget.limit_bytes() as u64,
+        });
+    }
+    Ok(())
+}
+
+fn clone_str_budgeted(
+    s: &str,
+    budget: &RequestMemoryBudget,
+    reservation: &mut MemoryReservation,
+) -> DesignResult<String> {
+    reserve_additional(budget, reservation, s.len())?;
+    let mut out = String::new();
+    out.reserve_exact(s.len());
+    out.push_str(s);
+    if out.capacity() > s.len() {
+        reserve_additional(budget, reservation, out.capacity() - s.len())?;
+    }
+    Ok(out)
+}
+
+fn alloc_exact_vec_budgeted<T>(
+    count: usize,
+    budget: &RequestMemoryBudget,
+    reservation: &mut MemoryReservation,
+) -> DesignResult<Vec<T>> {
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let bytes = checked_array_bytes(count, std::mem::size_of::<T>(), budget)?;
+    reserve_additional(budget, reservation, bytes)?;
+    let mut out = Vec::new();
+    out.reserve_exact(count);
+    if out.capacity() > count {
+        let extra = checked_array_bytes(out.capacity() - count, std::mem::size_of::<T>(), budget)?;
+        reserve_additional(budget, reservation, extra)?;
+    }
+    Ok(out)
+}
+
+fn push_budgeted<T>(
+    vec: &mut Vec<T>,
+    value: T,
+    target_len: usize,
+    budget: &RequestMemoryBudget,
+    reservation: &mut MemoryReservation,
+) -> DesignResult<()> {
+    if vec.len() == vec.capacity() {
+        let current_cap = vec.capacity();
+        let next_cap = if current_cap == 0 {
+            target_len.clamp(1, MAX_INITIAL_VEC_CAP)
+        } else {
+            current_cap
+                .saturating_mul(2)
+                .min(target_len.max(current_cap.saturating_add(1)))
+        };
+        let delta_slots = next_cap.saturating_sub(current_cap);
+        let delta_bytes = checked_array_bytes(delta_slots, std::mem::size_of::<T>(), budget)?;
+        reserve_additional(budget, reservation, delta_bytes)?;
+        vec.reserve_exact(next_cap.saturating_sub(vec.len()));
+        if vec.capacity() > next_cap {
+            let extra_bytes =
+                checked_array_bytes(vec.capacity() - next_cap, std::mem::size_of::<T>(), budget)?;
+            reserve_additional(budget, reservation, extra_bytes)?;
+        }
+    }
+    vec.push(value);
+    Ok(())
+}
+
+pub fn decode_binary_schema_with_budget(
+    bytes: &[u8],
+    budget: &RequestMemoryBudget,
+) -> DesignResult<(KiwiSchema, MemoryReservation)> {
     let mut reader = ByteReader::new(bytes);
     let def_count = reader.read_var_uint()? as usize;
     if def_count > MAX_SCHEMA_DEFS {
@@ -236,6 +333,12 @@ pub fn decode_binary_schema(bytes: &[u8]) -> DesignResult<KiwiSchema> {
             actual: def_count as u64,
             max: MAX_SCHEMA_DEFS as u64,
         });
+    }
+    if def_count > reader.remaining() {
+        return Err(DesignError::Codec(format!(
+            "Kiwi schema definition count {def_count} exceeds remaining {} bytes",
+            reader.remaining()
+        )));
     }
 
     struct RawField {
@@ -250,9 +353,14 @@ pub fn decode_binary_schema(bytes: &[u8]) -> DesignResult<KiwiSchema> {
         fields: Vec<RawField>,
     }
 
-    let mut raw_defs = Vec::with_capacity(def_count);
+    let mut temp_reservation = budget.try_reserve(0)?;
+    let raw_defs_bytes = checked_array_bytes(def_count, std::mem::size_of::<RawDef>(), budget)?;
+    ensure_fits_budget(budget, raw_defs_bytes)?;
+    let mut raw_defs = Vec::new();
+
     for _ in 0..def_count {
-        let name = reader.read_string()?;
+        let name_str = reader.read_str()?;
+        let name = clone_str_budgeted(name_str, budget, &mut temp_reservation)?;
         let kind = KiwiDefKind::from_byte(reader.read_byte()?)?;
         let field_count = reader.read_var_uint()? as usize;
         if field_count > reader.remaining() {
@@ -260,27 +368,54 @@ pub fn decode_binary_schema(bytes: &[u8]) -> DesignResult<KiwiSchema> {
                 "Kiwi schema definition `{name}` field count {field_count} exceeds remaining bytes"
             )));
         }
-        let mut fields = Vec::with_capacity(field_count);
+        let raw_fields_bytes =
+            checked_array_bytes(field_count, std::mem::size_of::<RawField>(), budget)?;
+        ensure_fits_budget(budget, raw_fields_bytes)?;
+        let mut fields = Vec::new();
         for _ in 0..field_count {
-            let field_name = reader.read_string()?;
+            let field_name_str = reader.read_str()?;
+            let field_name = clone_str_budgeted(field_name_str, budget, &mut temp_reservation)?;
             let raw_type = reader.read_var_int()?;
             let is_array = (reader.read_byte()? & 1) != 0;
             let value = reader.read_var_uint()?;
-            fields.push(RawField {
-                name: field_name,
-                raw_type,
-                is_array,
-                value,
-            });
+            push_budgeted(
+                &mut fields,
+                RawField {
+                    name: field_name,
+                    raw_type,
+                    is_array,
+                    value,
+                },
+                field_count,
+                budget,
+                &mut temp_reservation,
+            )?;
         }
-        raw_defs.push(RawDef { name, kind, fields });
+        push_budgeted(
+            &mut raw_defs,
+            RawDef { name, kind, fields },
+            def_count,
+            budget,
+            &mut temp_reservation,
+        )?;
     }
 
-    let mut defs = Vec::with_capacity(def_count);
+    let mut schema_reservation = budget.try_reserve(0)?;
+    let defs_map_bytes =
+        checked_array_bytes(def_count, std::mem::size_of::<(String, usize)>(), budget)?;
+    reserve_additional(budget, &mut schema_reservation, defs_map_bytes)?;
+    let mut defs = alloc_exact_vec_budgeted(def_count, budget, &mut schema_reservation)?;
     let mut defs_by_name = BTreeMap::new();
 
     for (def_idx, raw_def) in raw_defs.iter().enumerate() {
-        let mut fields = Vec::with_capacity(raw_def.fields.len());
+        let field_map_bytes = checked_array_bytes(
+            raw_def.fields.len(),
+            std::mem::size_of::<(u32, usize)>() + std::mem::size_of::<(String, usize)>(),
+            budget,
+        )?;
+        reserve_additional(budget, &mut schema_reservation, field_map_bytes)?;
+        let mut fields =
+            alloc_exact_vec_budgeted(raw_def.fields.len(), budget, &mut schema_reservation)?;
         let mut fields_by_id = BTreeMap::new();
         let mut fields_by_name = BTreeMap::new();
         let mut enum_by_value = BTreeMap::new();
@@ -288,8 +423,15 @@ pub fn decode_binary_schema(bytes: &[u8]) -> DesignResult<KiwiSchema> {
 
         for (field_idx, rf) in raw_def.fields.iter().enumerate() {
             let field_type = if raw_def.kind == KiwiDefKind::Enum {
-                enum_by_value.insert(rf.value, rf.name.clone());
-                enum_by_name.insert(rf.name.clone(), rf.value);
+                reserve_additional(
+                    budget,
+                    &mut schema_reservation,
+                    std::mem::size_of::<(u32, String)>() + std::mem::size_of::<(String, u32)>(),
+                )?;
+                let enum_val_name = clone_str_budgeted(&rf.name, budget, &mut schema_reservation)?;
+                let enum_key_name = clone_str_budgeted(&rf.name, budget, &mut schema_reservation)?;
+                enum_by_value.insert(rf.value, enum_val_name);
+                enum_by_name.insert(enum_key_name, rf.value);
                 None
             } else if rf.raw_type < 0 {
                 let prim_idx = (!rf.raw_type) as usize;
@@ -308,22 +450,28 @@ pub fn decode_binary_schema(bytes: &[u8]) -> DesignResult<KiwiSchema> {
                         rf.raw_type, raw_def.name, rf.name
                     ))
                 })?;
-                Some(KiwiFieldType::Named(target.name.clone()))
+                let target_name =
+                    clone_str_budgeted(&target.name, budget, &mut schema_reservation)?;
+                Some(KiwiFieldType::Named(target_name))
             };
 
+            let field_key_name = clone_str_budgeted(&rf.name, budget, &mut schema_reservation)?;
+            let field_owned_name = clone_str_budgeted(&rf.name, budget, &mut schema_reservation)?;
             fields_by_id.insert(rf.value, field_idx);
-            fields_by_name.insert(rf.name.clone(), field_idx);
+            fields_by_name.insert(field_key_name, field_idx);
             fields.push(KiwiField {
-                name: rf.name.clone(),
+                name: field_owned_name,
                 field_type,
                 is_array: rf.is_array,
                 value: rf.value,
             });
         }
 
-        defs_by_name.insert(raw_def.name.clone(), def_idx);
+        let def_key_name = clone_str_budgeted(&raw_def.name, budget, &mut schema_reservation)?;
+        let def_owned_name = clone_str_budgeted(&raw_def.name, budget, &mut schema_reservation)?;
+        defs_by_name.insert(def_key_name, def_idx);
         defs.push(KiwiDef {
-            name: raw_def.name.clone(),
+            name: def_owned_name,
             kind: raw_def.kind,
             fields,
             fields_by_id,
@@ -333,7 +481,15 @@ pub fn decode_binary_schema(bytes: &[u8]) -> DesignResult<KiwiSchema> {
         });
     }
 
-    Ok(KiwiSchema { defs, defs_by_name })
+    drop(raw_defs);
+    drop(temp_reservation);
+
+    Ok((KiwiSchema { defs, defs_by_name }, schema_reservation))
+}
+
+pub fn decode_binary_schema(bytes: &[u8]) -> DesignResult<KiwiSchema> {
+    let budget = RequestMemoryBudget::default();
+    decode_binary_schema_with_budget(bytes, &budget).map(|(schema, _)| schema)
 }
 
 pub fn encode_binary_schema(schema: &KiwiSchema) -> DesignResult<Vec<u8>> {
@@ -398,11 +554,32 @@ fn is_zero_size_struct(schema: &KiwiSchema, ft: &KiwiFieldType) -> bool {
         .is_ok_and(|def| def.kind == KiwiDefKind::Struct && def.fields.is_empty())
 }
 
+struct DecodeState<'a> {
+    budget: &'a RequestMemoryBudget,
+    reservation: MemoryReservation,
+    node_changes_decoded: usize,
+}
+
+impl<'a> DecodeState<'a> {
+    fn new(budget: &'a RequestMemoryBudget) -> DesignResult<Self> {
+        Ok(Self {
+            budget,
+            reservation: budget.try_reserve(0)?,
+            node_changes_decoded: 0,
+        })
+    }
+
+    fn reserve(&mut self, additional: usize) -> DesignResult<()> {
+        reserve_additional(self.budget, &mut self.reservation, additional)
+    }
+}
+
 fn decode_type(
     schema: &KiwiSchema,
     ft: &KiwiFieldType,
     reader: &mut ByteReader<'_>,
     depth: usize,
+    state: &mut DecodeState<'_>,
 ) -> DesignResult<KiwiValue> {
     if depth > MAX_KIWI_DEPTH {
         return Err(DesignError::LimitExceeded {
@@ -417,10 +594,17 @@ fn decode_type(
         KiwiFieldType::Int => Ok(KiwiValue::Int(reader.read_var_int()?)),
         KiwiFieldType::Uint => Ok(KiwiValue::Uint(reader.read_var_uint()?)),
         KiwiFieldType::Float => Ok(KiwiValue::Float(reader.read_var_float()?)),
-        KiwiFieldType::String => Ok(KiwiValue::String(reader.read_string()?)),
+        KiwiFieldType::String => {
+            let s = reader.read_str()?;
+            Ok(KiwiValue::String(clone_str_budgeted(
+                s,
+                state.budget,
+                &mut state.reservation,
+            )?))
+        }
         KiwiFieldType::Int64 => Ok(KiwiValue::Int64(reader.read_var_int64()?)),
         KiwiFieldType::Uint64 => Ok(KiwiValue::Uint64(reader.read_var_uint64()?)),
-        KiwiFieldType::Named(name) => decode_named(schema, name, reader, depth + 1),
+        KiwiFieldType::Named(name) => decode_named(schema, name, reader, depth + 1, state),
     }
 }
 
@@ -429,17 +613,44 @@ fn decode_field(
     field: &KiwiField,
     reader: &mut ByteReader<'_>,
     depth: usize,
+    state: &mut DecodeState<'_>,
 ) -> DesignResult<KiwiValue> {
+    if depth > MAX_KIWI_DEPTH {
+        return Err(DesignError::LimitExceeded {
+            limit: "MAX_KIWI_DEPTH",
+            actual: depth as u64,
+            max: MAX_KIWI_DEPTH as u64,
+        });
+    }
     let ft = field.field_type.as_ref().ok_or_else(|| {
         DesignError::Codec(format!("Kiwi field `{}` has no field type", field.name))
     })?;
     if !field.is_array {
-        return decode_type(schema, ft, reader, depth);
+        return decode_type(schema, ft, reader, depth, state);
     }
     if matches!(ft, KiwiFieldType::Byte) {
-        return Ok(KiwiValue::Bytes(reader.read_byte_array()?));
+        let slice = reader.read_byte_slice()?;
+        state.reserve(slice.len())?;
+        let mut out = Vec::new();
+        out.reserve_exact(slice.len());
+        out.extend_from_slice(slice);
+        if out.capacity() > slice.len() {
+            state.reserve(out.capacity() - slice.len())?;
+        }
+        return Ok(KiwiValue::Bytes(out));
     }
     let len = reader.read_var_uint()? as usize;
+    let is_node_changes = field.name == "nodeChanges";
+    if is_node_changes {
+        let projected = state.node_changes_decoded.saturating_add(len);
+        if len > MAX_NODE_CHANGES || projected > MAX_NODE_CHANGES {
+            return Err(DesignError::LimitExceeded {
+                limit: "MAX_NODE_CHANGES",
+                actual: projected.max(len) as u64,
+                max: MAX_NODE_CHANGES as u64,
+            });
+        }
+    }
     if !is_zero_size_struct(schema, ft) && len > reader.remaining() {
         return Err(DesignError::Codec(format!(
             "Kiwi array `{}` length {len} exceeds remaining {} bytes",
@@ -447,16 +658,29 @@ fn decode_field(
             reader.remaining()
         )));
     }
-    if len > 1_048_576 {
+    if len > MAX_KIWI_ARRAY_LEN {
         return Err(DesignError::LimitExceeded {
             limit: "MAX_KIWI_ARRAY_LEN",
             actual: len as u64,
-            max: 1_048_576,
+            max: MAX_KIWI_ARRAY_LEN as u64,
         });
     }
-    let mut items = Vec::with_capacity(len);
+    let array_bytes = checked_array_bytes(len, std::mem::size_of::<KiwiValue>(), state.budget)?;
+    ensure_fits_budget(state.budget, array_bytes)?;
+    let mut items = Vec::new();
     for _ in 0..len {
-        items.push(decode_type(schema, ft, reader, depth)?);
+        if is_node_changes {
+            state.node_changes_decoded = state.node_changes_decoded.saturating_add(1);
+            if state.node_changes_decoded > MAX_NODE_CHANGES {
+                return Err(DesignError::LimitExceeded {
+                    limit: "MAX_NODE_CHANGES",
+                    actual: state.node_changes_decoded as u64,
+                    max: MAX_NODE_CHANGES as u64,
+                });
+            }
+        }
+        let item = decode_type(schema, ft, reader, depth, state)?;
+        push_budgeted(&mut items, item, len, state.budget, &mut state.reservation)?;
     }
     Ok(KiwiValue::Array(items))
 }
@@ -466,6 +690,7 @@ fn decode_named(
     type_name: &str,
     reader: &mut ByteReader<'_>,
     depth: usize,
+    state: &mut DecodeState<'_>,
 ) -> DesignResult<KiwiValue> {
     if depth > MAX_KIWI_DEPTH {
         return Err(DesignError::LimitExceeded {
@@ -478,17 +703,23 @@ fn decode_named(
     match def.kind {
         KiwiDefKind::Enum => {
             let raw = reader.read_var_uint()?;
-            let label = def
-                .enum_by_value
-                .get(&raw)
-                .cloned()
-                .unwrap_or_else(|| format!("UNKNOWN_{raw}"));
+            let label = match def.enum_by_value.get(&raw) {
+                Some(known) => clone_str_budgeted(known, state.budget, &mut state.reservation)?,
+                None => {
+                    let unknown = format!("UNKNOWN_{raw}");
+                    state.reserve(unknown.capacity())?;
+                    unknown
+                }
+            };
             Ok(KiwiValue::Enum(label, raw))
         }
         KiwiDefKind::Struct => {
             let mut obj = BTreeMap::new();
             for field in &def.fields {
-                let val = decode_field(schema, field, reader, depth)?;
+                if !obj.contains_key(&field.name) {
+                    state.reserve(MAP_ENTRY_BASE_BYTES.saturating_add(field.name.len()))?;
+                }
+                let val = decode_field(schema, field, reader, depth, state)?;
                 obj.insert(field.name.clone(), val);
             }
             Ok(KiwiValue::Object(obj))
@@ -506,7 +737,10 @@ fn decode_named(
                     ))
                 })?;
                 let field = &def.fields[field_idx];
-                let val = decode_field(schema, field, reader, depth)?;
+                if !obj.contains_key(&field.name) {
+                    state.reserve(MAP_ENTRY_BASE_BYTES.saturating_add(field.name.len()))?;
+                }
+                let val = decode_field(schema, field, reader, depth, state)?;
                 obj.insert(field.name.clone(), val);
             }
             Ok(KiwiValue::Object(obj))
@@ -514,13 +748,27 @@ fn decode_named(
     }
 }
 
+pub fn decode_message_with_budget(
+    schema: &KiwiSchema,
+    type_name: &str,
+    bytes: &[u8],
+    budget: &RequestMemoryBudget,
+) -> DesignResult<(KiwiValue, MemoryReservation)> {
+    let mut reader = ByteReader::new(bytes);
+    let mut state = DecodeState::new(budget)?;
+    state.reserve(std::mem::size_of::<KiwiValue>())?;
+    let value = decode_named(schema, type_name, &mut reader, 0, &mut state)?;
+    Ok((value, state.reservation))
+}
+
 pub fn decode_message(
     schema: &KiwiSchema,
     type_name: &str,
     bytes: &[u8],
 ) -> DesignResult<KiwiValue> {
-    let mut reader = ByteReader::new(bytes);
-    decode_named(schema, type_name, &mut reader, 0)
+    let budget = RequestMemoryBudget::default();
+    let (value, _reservation) = decode_message_with_budget(schema, type_name, bytes, &budget)?;
+    Ok(value)
 }
 
 fn encode_type(

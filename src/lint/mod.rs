@@ -11,8 +11,8 @@ pub use autofix::{apply_fix_plan, generate_fix_plan, generate_fix_plan_with_conf
 pub use contrast::{
     WCAG_LARGE_BOLD_FONT_SIZE, WCAG_LARGE_BOLD_WEIGHT, WCAG_LARGE_FONT_SIZE, WCAG_LARGE_THRESHOLD,
     WCAG_NORMAL_THRESHOLD, composite_over, contrast_ratio, is_large_text, relative_luminance,
-    required_contrast_ratio, resolve_effective_background, resolve_text_foreground,
-    srgb_channel_to_linear,
+    required_contrast_ratio, resolve_effective_background, resolve_run_foreground,
+    resolve_text_foreground, srgb_channel_to_linear,
 };
 pub use dedup::{
     OverrideEligibility, check_override_eligibility, compute_subtree_merkle_hash,

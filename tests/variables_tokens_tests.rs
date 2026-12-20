@@ -4,17 +4,18 @@ use std::collections::BTreeMap;
 
 use akort_design::error::ErrorCode;
 use akort_design::ir::{
-    AkDesignDocument, ColorRgba, Effect, EffectKind, FontSpec, GradientStop, NodeId, NodeKind,
-    NodeRecord, OccurrenceId, Paint, PaintKind, SharedStyle, SharedStyleKind, Stroke, TextData,
-    TextStyle, ThemeOverlay, Transform2D, VariableBindings, VariableCollection, VariableDef,
-    VariableMode, VariableType, VariableValue,
+    AkDesignDocument, ColorRgba, Effect, EffectKind, ExpandedInstance, FontSpec, GradientStop,
+    NodeId, NodeKind, NodeRecord, OccurrenceId, Paint, PaintKind, SharedStyle, SharedStyleKind,
+    Stroke, TextData, TextStyle, ThemeOverlay, Transform2D, VariableBindings, VariableCollection,
+    VariableDef, VariableMode, VariableType, VariableValue,
 };
 use akort_design::limits::DEFAULT_MAX_MATRIX;
 use akort_design::variables::{
     MAX_ALIAS_HOPS, TokenExportFormat, effective_modes_for_node, enumerate_mode_matrices,
-    export_tokens, get_variable_defs, get_variable_defs_mcp, merge_theme_overlays,
-    parse_token_override_value, resolve_document_bindings, resolve_node_value,
-    resolve_shared_style, resolve_tokens,
+    export_tokens, export_tokens_with_overlay, get_variable_defs, get_variable_defs_mcp,
+    merge_theme_overlays, parse_token_override_value, resolve_document_bindings,
+    resolve_node_value, resolve_shared_style, resolve_tokens, resolve_view_bindings,
+    tailwind_css_var_name,
 };
 
 fn hex(s: &str) -> ColorRgba {
@@ -996,13 +997,17 @@ fn deterministic_golden_exports_all_formats() {
             "  \"Metrics\": {\n",
             "    \"feature\": {\n",
             "      \"enabled\": {\n",
-            "        \"$type\": \"boolean\",\n",
-            "        \"$value\": true\n",
+            "        \"$extensions\": {\n",
+            "          \"com.akort.design\": {\n",
+            "            \"rawType\": \"boolean\",\n",
+            "            \"value\": true\n",
+            "          }\n",
+            "        }\n",
             "      }\n",
             "    },\n",
             "    \"font\": {\n",
             "      \"family\": {\n",
-            "        \"$type\": \"string\",\n",
+            "        \"$type\": \"fontFamily\",\n",
             "        \"$value\": \"Inter\"\n",
             "      }\n",
             "    },\n",
@@ -1056,4 +1061,496 @@ fn deterministic_golden_exports_all_formats() {
         TokenExportFormat::Dtcg
     );
     assert!(TokenExportFormat::parse("sass").is_err());
+}
+
+#[test]
+fn resolve_view_bindings_and_document_bindings_preserve_per_occurrence_modes_and_styles() {
+    let mut doc = layered_theme_doc();
+    doc.styles.insert(
+        "heading.text".to_owned(),
+        SharedStyle {
+            name: "Heading".to_owned(),
+            kind: SharedStyleKind::Text,
+            paints: Vec::new(),
+            text_style: Some(TextStyle {
+                font: FontSpec::default(),
+                font_size: 20.0,
+                color: None,
+                color_token: Some("Semantic.fg".to_owned()),
+                ..Default::default()
+            }),
+            effects: Vec::new(),
+        },
+    );
+
+    let comp_id = NodeId::new("comp.card");
+    let label_id = NodeId::new("comp.card.label");
+    let inst_light_id = NodeId::new("inst.light");
+    let inst_dark_id = NodeId::new("inst.dark");
+
+    let label_node = NodeRecord {
+        id: label_id.clone(),
+        parent: Some(comp_id.clone()),
+        kind: NodeKind::Text,
+        name: "Label".to_owned(),
+        text: Some(TextData {
+            content: "Card".to_owned(),
+            default_style: TextStyle {
+                color_token: Some("Semantic.fg".to_owned()),
+                ..Default::default()
+            },
+            ..Default::default()
+        }),
+        style_refs: BTreeMap::from([("text".to_owned(), "heading.text".to_owned())]),
+        ..Default::default()
+    };
+    let comp_node = NodeRecord {
+        id: comp_id.clone(),
+        children: vec![label_id.clone()],
+        kind: NodeKind::Component,
+        name: "Card".to_owned(),
+        fills: vec![Paint {
+            kind: PaintKind::Solid {
+                color: hex("#000000"),
+                token_ref: Some("Semantic.surface".to_owned()),
+            },
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let inst_light_node = NodeRecord {
+        id: inst_light_id.clone(),
+        kind: NodeKind::Instance,
+        name: "LightCard".to_owned(),
+        component_id: Some(comp_id.clone()),
+        pinned_modes: BTreeMap::from([("Semantic".to_owned(), "light".to_owned())]),
+        ..Default::default()
+    };
+    let inst_dark_node = NodeRecord {
+        id: inst_dark_id.clone(),
+        kind: NodeKind::Instance,
+        name: "DarkCard".to_owned(),
+        component_id: Some(comp_id.clone()),
+        pinned_modes: BTreeMap::from([("Semantic".to_owned(), "dark".to_owned())]),
+        ..Default::default()
+    };
+
+    doc.nodes.insert(comp_id.clone(), comp_node);
+    doc.nodes.insert(label_id.clone(), label_node.clone());
+    doc.nodes
+        .insert(inst_light_id.clone(), inst_light_node.clone());
+    doc.nodes
+        .insert(inst_dark_id.clone(), inst_dark_node.clone());
+
+    // 1. Document-level binding resolution walks component instances under distinct OccurrenceIds.
+    let (_, doc_bindings) = resolve_document_bindings(&doc, None).expect("doc bindings");
+    let light_label_occ = OccurrenceId::new("inst.light").child("comp.card.label");
+    let dark_label_occ = OccurrenceId::new("inst.dark").child("comp.card.label");
+
+    assert_eq!(
+        doc_bindings
+            .node_values
+            .get(&light_label_occ)
+            .and_then(|m| m.get("text.color")),
+        Some(&VariableValue::Color(hex("#0f172a")))
+    );
+    assert_eq!(
+        doc_bindings
+            .node_values
+            .get(&dark_label_occ)
+            .and_then(|m| m.get("text.color")),
+        Some(&VariableValue::Color(hex("#f8fafc")))
+    );
+
+    let light_style = doc_bindings
+        .resolved_styles
+        .get(&light_label_occ)
+        .and_then(|m| m.get("text"))
+        .expect("light resolved style snapshot");
+    assert_eq!(light_style.style_name, "Heading");
+    assert_eq!(light_style.style_kind, "text");
+    assert_eq!(
+        light_style.text_style.as_ref().and_then(|ts| ts.color),
+        Some(hex("#0f172a"))
+    );
+    assert_eq!(
+        light_style.resolved_tokens.get("Semantic.fg"),
+        Some(&VariableValue::Color(hex("#0f172a")))
+    );
+
+    let dark_style = doc_bindings
+        .resolved_styles
+        .get(&dark_label_occ)
+        .and_then(|m| m.get("text"))
+        .expect("dark resolved style snapshot");
+    assert_eq!(
+        dark_style.text_style.as_ref().and_then(|ts| ts.color),
+        Some(hex("#f8fafc"))
+    );
+    assert_eq!(
+        dark_style.resolved_tokens.get("Semantic.fg"),
+        Some(&VariableValue::Color(hex("#f8fafc")))
+    );
+
+    // 2. View-level binding resolution honors ExpandedInstance parent chains directly.
+    let light_root_occ = OccurrenceId::new("inst.light");
+    let dark_root_occ = OccurrenceId::new("inst.dark");
+    let mut instances = BTreeMap::new();
+    instances.insert(
+        light_root_occ.clone(),
+        ExpandedInstance {
+            occurrence_id: light_root_occ.clone(),
+            source_node_id: inst_light_id,
+            component_id: Some(comp_id.clone()),
+            parent: None,
+            children: vec![light_label_occ.clone()],
+            effective_node: inst_light_node,
+        },
+    );
+    instances.insert(
+        light_label_occ.clone(),
+        ExpandedInstance {
+            occurrence_id: light_label_occ.clone(),
+            source_node_id: label_id.clone(),
+            component_id: None,
+            parent: Some(light_root_occ),
+            children: Vec::new(),
+            effective_node: label_node.clone(),
+        },
+    );
+    instances.insert(
+        dark_root_occ.clone(),
+        ExpandedInstance {
+            occurrence_id: dark_root_occ.clone(),
+            source_node_id: inst_dark_id,
+            component_id: Some(comp_id),
+            parent: None,
+            children: vec![dark_label_occ.clone()],
+            effective_node: inst_dark_node,
+        },
+    );
+    instances.insert(
+        dark_label_occ.clone(),
+        ExpandedInstance {
+            occurrence_id: dark_label_occ.clone(),
+            source_node_id: label_id,
+            component_id: None,
+            parent: Some(dark_root_occ),
+            children: Vec::new(),
+            effective_node: label_node,
+        },
+    );
+
+    let (_, view_bindings) = resolve_view_bindings(&doc, &instances, None).expect("view bindings");
+    assert_eq!(
+        view_bindings
+            .node_values
+            .get(&light_label_occ)
+            .and_then(|m| m.get("text.color")),
+        Some(&VariableValue::Color(hex("#0f172a")))
+    );
+    assert_eq!(
+        view_bindings
+            .node_values
+            .get(&dark_label_occ)
+            .and_then(|m| m.get("text.color")),
+        Some(&VariableValue::Color(hex("#f8fafc")))
+    );
+    assert_eq!(
+        view_bindings
+            .resolved_styles
+            .get(&dark_label_occ)
+            .and_then(|m| m.get("text"))
+            .and_then(|s| s.text_style.as_ref())
+            .and_then(|ts| ts.color),
+        Some(hex("#f8fafc"))
+    );
+}
+
+#[test]
+fn merge_theme_overlays_normalizes_dot_and_slash_keys() {
+    let doc = layered_theme_doc();
+    let base_overlay = ThemeOverlay {
+        token_overrides: BTreeMap::from([(
+            "Primitives/slate-50".to_owned(),
+            VariableValue::Color(hex("#111111")),
+        )]),
+        ..Default::default()
+    };
+    let cli_overlay = ThemeOverlay {
+        token_overrides: BTreeMap::from([(
+            "Primitives.slate-50".to_owned(),
+            VariableValue::Color(hex("#222222")),
+        )]),
+        ..Default::default()
+    };
+
+    let merged = merge_theme_overlays(&[base_overlay, cli_overlay]);
+    assert_eq!(merged.token_overrides.len(), 1);
+    assert!(merged.token_overrides.contains_key("Primitives.slate-50"));
+
+    let resolved = resolve_tokens(&doc, Some(&merged)).expect("merged overlay resolves cleanly");
+    assert_eq!(
+        resolved.values.get("Semantic.surface"),
+        Some(&VariableValue::Color(hex("#222222")))
+    );
+}
+
+#[test]
+fn subtree_variable_defs_follows_descendant_pinned_modes_and_filters_unrelated_collections() {
+    let mut doc = AkDesignDocument {
+        collections: BTreeMap::from([
+            make_collection(
+                "Base",
+                "default",
+                vec![("default", "Default")],
+                vec![
+                    make_var(
+                        "light-surface",
+                        VariableType::Color,
+                        vec![("default", VariableValue::Color(hex("#ffffff")))],
+                        None,
+                    ),
+                    make_var(
+                        "dark-surface",
+                        VariableType::Color,
+                        vec![("default", VariableValue::Color(hex("#0b1120")))],
+                        None,
+                    ),
+                ],
+            ),
+            make_collection(
+                "Semantic",
+                "light",
+                vec![("light", "Light"), ("dark", "Dark")],
+                vec![make_var(
+                    "surface",
+                    VariableType::Color,
+                    vec![
+                        (
+                            "light",
+                            VariableValue::Alias {
+                                collection: "Base".to_owned(),
+                                name: "light-surface".to_owned(),
+                            },
+                        ),
+                        (
+                            "dark",
+                            VariableValue::Alias {
+                                collection: "Base".to_owned(),
+                                name: "dark-surface".to_owned(),
+                            },
+                        ),
+                    ],
+                    None,
+                )],
+            ),
+            make_collection(
+                "UnrelatedCol",
+                "v1",
+                vec![("v1", "V1"), ("v2", "V2")],
+                vec![make_var(
+                    "noise",
+                    VariableType::Color,
+                    vec![
+                        ("v1", VariableValue::Color(hex("#abcdef"))),
+                        ("v2", VariableValue::Color(hex("#fedcba"))),
+                    ],
+                    None,
+                )],
+            ),
+        ]),
+        ..Default::default()
+    };
+
+    let root_id = NodeId::new("screen.root");
+    let dark_child_id = NodeId::new("screen.dark-child");
+    doc.nodes.insert(
+        root_id.clone(),
+        NodeRecord {
+            id: root_id.clone(),
+            children: vec![dark_child_id.clone()],
+            kind: NodeKind::Frame,
+            name: "Root".to_owned(),
+            ..Default::default()
+        },
+    );
+    doc.nodes.insert(
+        dark_child_id.clone(),
+        NodeRecord {
+            id: dark_child_id,
+            parent: Some(root_id),
+            kind: NodeKind::Frame,
+            name: "DarkChild".to_owned(),
+            pinned_modes: BTreeMap::from([("Semantic".to_owned(), "dark".to_owned())]),
+            fills: vec![Paint {
+                kind: PaintKind::Solid {
+                    color: hex("#000000"),
+                    token_ref: Some("Semantic.surface".to_owned()),
+                },
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    );
+
+    let json_report =
+        get_variable_defs(&doc, Some("screen.root"), None, Some("json")).expect("json subtree");
+    assert!(
+        json_report.values.contains_key("Base.dark-surface"),
+        "must follow dark-pinned child's active alias branch: {:?}",
+        json_report.values
+    );
+    assert!(
+        !json_report.values.contains_key("Base.light-surface"),
+        "must not leak inactive light alias branch: {:?}",
+        json_report.values
+    );
+    assert!(!json_report.collections.contains_key("UnrelatedCol"));
+    let json_text = json_report.formatted.as_deref().unwrap_or("");
+    assert!(!json_text.contains("UnrelatedCol"));
+    assert!(json_text.contains("Base.dark-surface"));
+
+    let css_report =
+        get_variable_defs(&doc, Some("screen.root"), None, Some("css")).expect("css subtree");
+    let css_text = css_report.formatted.as_deref().unwrap_or("");
+    assert!(!css_text.contains("unrelatedcol"));
+    assert!(css_text.contains("--base-dark-surface"));
+
+    let dtcg_report =
+        get_variable_defs(&doc, Some("screen.root"), None, Some("dtcg")).expect("dtcg subtree");
+    let dtcg_text = dtcg_report.formatted.as_deref().unwrap_or("");
+    assert!(!dtcg_text.contains("UnrelatedCol"));
+    assert!(dtcg_text.contains("dark-surface"));
+}
+
+#[test]
+fn css_mode_selectors_preserve_theme_overlay_overrides() {
+    let doc = golden_doc();
+    let overlay = ThemeOverlay {
+        active_modes: BTreeMap::from([("Colors".to_owned(), "light".to_owned())]),
+        token_overrides: BTreeMap::from([(
+            "Colors.brand.primary".to_owned(),
+            VariableValue::Color(hex("#ff00aa")),
+        )]),
+        theme_file: None,
+    };
+    let resolved = resolve_tokens(&doc, Some(&overlay)).expect("resolve with overlay");
+
+    for css in [
+        export_tokens_with_overlay(&doc, &resolved, Some(&overlay), TokenExportFormat::Css)
+            .expect("css with explicit overlay"),
+        export_tokens(&doc, &resolved, TokenExportFormat::Css).expect("css with implicit overlay"),
+        get_variable_defs(&doc, None, Some(&overlay), Some("css"))
+            .expect("variable defs css")
+            .formatted
+            .expect("formatted css"),
+    ] {
+        assert!(
+            css.contains("--colors-brand-primary: #ff00aa;"),
+            "root must contain override: {css}"
+        );
+        assert!(
+            css.contains("[data-mode-colors=\"dark\"]"),
+            "non-overridden Colors.bg must still switch in dark mode: {css}"
+        );
+        assert!(
+            css.contains("--colors-bg: #0f172a;"),
+            "dark mode bg must still switch: {css}"
+        );
+        assert!(
+            !css.contains("--colors-brand-primary: #60a5fa;"),
+            "mode selector must NEVER revert --set overlay override: {css}"
+        );
+    }
+}
+
+#[test]
+fn dtcg_export_emits_only_spec_valid_types() {
+    let mut doc = golden_doc();
+    if let Some(metrics) = doc.collections.get_mut("Metrics") {
+        let (dur_k, dur_v) = make_var(
+            "motion.duration.fast",
+            VariableType::Float,
+            vec![("default", VariableValue::Float(150.0))],
+            None,
+        );
+        metrics.variables.insert(dur_k, dur_v);
+        let (str_k, str_v) = make_var(
+            "meta.label",
+            VariableType::String,
+            vec![("default", VariableValue::String("internal".to_owned()))],
+            None,
+        );
+        metrics.variables.insert(str_k, str_v);
+    }
+
+    let resolved = resolve_tokens(&doc, None).expect("resolve");
+    let dtcg = export_tokens(&doc, &resolved, TokenExportFormat::Dtcg).expect("dtcg");
+    let parsed: serde_json::Value = serde_json::from_str(&dtcg).expect("valid json");
+
+    let valid_types = [
+        "color",
+        "dimension",
+        "fontFamily",
+        "fontWeight",
+        "duration",
+        "cubicBezier",
+        "number",
+        "strokeStyle",
+        "border",
+        "transition",
+        "shadow",
+        "gradient",
+        "typography",
+    ];
+    fn assert_valid_dtcg_types(val: &serde_json::Value, valid: &[&str]) {
+        if let Some(obj) = val.as_object() {
+            if let Some(ty) = obj.get("$type") {
+                let s = ty.as_str().expect("$type must be string");
+                assert!(
+                    valid.contains(&s),
+                    "nonconforming DTCG 2025.10 $type `{s}` found in {obj:?}"
+                );
+            }
+            for child in obj.values() {
+                assert_valid_dtcg_types(child, valid);
+            }
+        }
+    }
+    assert_valid_dtcg_types(&parsed, &valid_types);
+
+    assert_eq!(parsed["Metrics"]["font"]["family"]["$type"], "fontFamily");
+    assert_eq!(
+        parsed["Metrics"]["motion"]["duration"]["fast"]["$type"],
+        "duration"
+    );
+    assert_eq!(
+        parsed["Metrics"]["motion"]["duration"]["fast"]["$value"]["unit"],
+        "ms"
+    );
+    assert!(
+        parsed["Metrics"]["feature"]["enabled"]
+            .get("$type")
+            .is_none()
+    );
+    assert_eq!(
+        parsed["Metrics"]["feature"]["enabled"]["$extensions"]["com.akort.design"]["rawType"],
+        "boolean"
+    );
+    assert!(parsed["Metrics"]["meta"]["label"].get("$type").is_none());
+    assert_eq!(
+        parsed["Metrics"]["meta"]["label"]["$extensions"]["com.akort.design"]["rawType"],
+        "string"
+    );
+
+    // Verify tailwind_css_var_name aligns with export_tokens(Tailwind).
+    let tw = export_tokens(&doc, &resolved, TokenExportFormat::Tailwind).expect("tailwind");
+    for key in resolved.values.keys() {
+        let var_name = tailwind_css_var_name(&doc, &resolved, key);
+        assert!(
+            tw.contains(&format!("  {var_name}:")),
+            "expected `{var_name}` in Tailwind export:\n{tw}"
+        );
+    }
 }

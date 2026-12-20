@@ -16,6 +16,26 @@ const REQUIRED_OPENPENCIL_VERSION = '0.18.0';
 const TIMEOUT_BASE_SECS = 30;
 const TIMEOUT_PER_TARGET_SECS = 15;
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const JPEG_MAGIC = Buffer.from([0xff, 0xd8, 0xff]);
+const WEBP_RIFF = Buffer.from('RIFF', 'ascii');
+const WEBP_MAGIC = Buffer.from('WEBP', 'ascii');
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+const MANDATORY_SUITES = {
+  kitchen_sink: {
+    file: 'tests/fixtures/kitchen_sink.fig',
+    targets: [
+      'primitives',
+      'blends-and-paints',
+      'effects-and-text',
+      'layout-and-grid',
+      'components-and-tokens',
+    ],
+  },
+  mode_override_ref: {
+    file: 'tests/fixtures/mode_override_ref.fig',
+    targets: ['theme-dark', 'theme-light', 'instance-override'],
+  },
+};
 
 function resolveOpenPencilBin() {
   const candidates = [];
@@ -189,6 +209,312 @@ function createSamplePng16x16() {
   );
 }
 
+const JPEG_ZIGZAG = [
+  0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
+  35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47,
+  55, 62, 63,
+];
+
+const JPEG_QUANT_LUM = [
+  3, 2, 2, 3, 5, 8, 10, 12, 2, 2, 3, 4, 5, 12, 12, 11, 3, 3, 3, 5, 8, 11, 14, 11, 3, 3, 4, 6, 10, 17, 16, 12, 4, 4, 7,
+  11, 14, 22, 21, 15, 5, 7, 11, 13, 16, 21, 23, 18, 10, 13, 16, 17, 21, 24, 24, 20, 14, 18, 19, 20, 22, 20, 21, 20,
+];
+
+const JPEG_QUANT_CHROM = [
+  3, 4, 5, 9, 20, 20, 20, 20, 4, 4, 5, 13, 20, 20, 20, 20, 5, 5, 11, 20, 20, 20, 20, 20, 9, 13, 20, 20, 20, 20, 20, 20,
+  20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20,
+  20, 20, 20,
+];
+
+const JPEG_STD_DC_LUM_BITS = [0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0];
+const JPEG_STD_DC_LUM_VALS = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+const JPEG_STD_DC_CHROM_BITS = [0, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0];
+const JPEG_STD_DC_CHROM_VALS = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+
+const JPEG_STD_AC_LUM_BITS = [0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 125];
+const JPEG_STD_AC_LUM_VALS = [
+  0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05, 0x12, 0x21, 0x31, 0x41, 0x06, 0x13, 0x51, 0x61, 0x07, 0x22, 0x71, 0x14,
+  0x32, 0x81, 0x91, 0xa1, 0x08, 0x23, 0x42, 0xb1, 0xc1, 0x15, 0x52, 0xd1, 0xf0, 0x24, 0x33, 0x62, 0x72, 0x82, 0x09,
+  0x0a, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a,
+  0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x63, 0x64, 0x65,
+  0x66, 0x67, 0x68, 0x69, 0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88,
+  0x89, 0x8a, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9,
+  0xaa, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca,
+  0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xe1, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea,
+  0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9, 0xfa,
+];
+
+const JPEG_STD_AC_CHROM_BITS = [0, 2, 1, 2, 4, 4, 3, 4, 7, 5, 4, 4, 0, 1, 2, 119];
+const JPEG_STD_AC_CHROM_VALS = [
+  0x00, 0x01, 0x02, 0x03, 0x11, 0x04, 0x05, 0x21, 0x31, 0x06, 0x12, 0x41, 0x51, 0x07, 0x61, 0x71, 0x13, 0x22, 0x32,
+  0x81, 0x08, 0x14, 0x42, 0x91, 0xa1, 0xb1, 0xc1, 0x09, 0x23, 0x33, 0x52, 0xf0, 0x15, 0x62, 0x72, 0xd1, 0x0a, 0x16,
+  0x24, 0x34, 0xe1, 0x25, 0xf1, 0x17, 0x18, 0x19, 0x1a, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x35, 0x36, 0x37, 0x38, 0x39,
+  0x3a, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x63, 0x64,
+  0x65, 0x66, 0x67, 0x68, 0x69, 0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x82, 0x83, 0x84, 0x85, 0x86,
+  0x87, 0x88, 0x89, 0x8a, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7,
+  0xa8, 0xa9, 0xaa, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7, 0xc8,
+  0xc9, 0xca, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9,
+  0xea, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9, 0xfa,
+];
+
+function buildJpegHuffmanTable(bits, vals) {
+  const table = new Array(256);
+  let code = 0;
+  let k = 0;
+  for (let len = 1; len <= 16; len++) {
+    for (let j = 0; j < bits[len - 1]; j++) {
+      table[vals[k++]] = [code, len];
+      code++;
+    }
+    code <<= 1;
+  }
+  return table;
+}
+
+function jpegSegment(marker, payload) {
+  const head = Buffer.alloc(4);
+  head[0] = 0xff;
+  head[1] = marker;
+  head.writeUInt16BE(payload.length + 2, 2);
+  return Buffer.concat([head, payload]);
+}
+
+function jpegCategory(value) {
+  let abs = value < 0 ? -value : value;
+  let bits = 0;
+  while (abs > 0) {
+    abs >>= 1;
+    bits++;
+  }
+  const amp = value < 0 ? value + (1 << bits) - 1 : value;
+  return [bits, amp];
+}
+
+function fdct8x8(block) {
+  const tmp = new Float64Array(64);
+  const out = new Float64Array(64);
+  const scale0 = 1 / Math.SQRT2;
+  for (let y = 0; y < 8; y++) {
+    for (let u = 0; u < 8; u++) {
+      let sum = 0;
+      for (let x = 0; x < 8; x++) {
+        sum += block[y * 8 + x] * Math.cos(((2 * x + 1) * u * Math.PI) / 16);
+      }
+      tmp[y * 8 + u] = sum * (u === 0 ? scale0 : 1) * 0.5;
+    }
+  }
+  for (let u = 0; u < 8; u++) {
+    for (let v = 0; v < 8; v++) {
+      let sum = 0;
+      for (let y = 0; y < 8; y++) {
+        sum += tmp[y * 8 + u] * Math.cos(((2 * y + 1) * v * Math.PI) / 16);
+      }
+      out[v * 8 + u] = sum * (v === 0 ? scale0 : 1) * 0.5;
+    }
+  }
+  return out;
+}
+
+function createSampleJpeg16x16() {
+  const width = 16;
+  const height = 16;
+  const yPlane = new Float64Array(width * height);
+  const cbPlane = new Float64Array(width * height);
+  const crPlane = new Float64Array(width * height);
+
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const diag = ((x + y) >> 2) & 1;
+      const r = diag ? 14 : Math.round((x / 15) * 210) + 40;
+      const g = diag ? Math.round((y / 15) * 140) + 100 : 94;
+      const b = diag ? 233 : Math.round(((15 - x) / 15) * 180) + 50;
+      const idx = y * width + x;
+      yPlane[idx] = 0.299 * r + 0.587 * g + 0.114 * b - 128;
+      cbPlane[idx] = -0.168736 * r - 0.331264 * g + 0.5 * b;
+      crPlane[idx] = 0.5 * r - 0.418688 * g - 0.081312 * b;
+    }
+  }
+
+  const dcLum = buildJpegHuffmanTable(JPEG_STD_DC_LUM_BITS, JPEG_STD_DC_LUM_VALS);
+  const dcChrom = buildJpegHuffmanTable(JPEG_STD_DC_CHROM_BITS, JPEG_STD_DC_CHROM_VALS);
+  const acLum = buildJpegHuffmanTable(JPEG_STD_AC_LUM_BITS, JPEG_STD_AC_LUM_VALS);
+  const acChrom = buildJpegHuffmanTable(JPEG_STD_AC_CHROM_BITS, JPEG_STD_AC_CHROM_VALS);
+
+  const scanBytes = [];
+  let bitBuf = 0;
+  let bitCount = 0;
+  const writeBits = (code, len) => {
+    bitBuf = (bitBuf << len) | (code & ((1 << len) - 1));
+    bitCount += len;
+    while (bitCount >= 8) {
+      bitCount -= 8;
+      const byte = (bitBuf >>> bitCount) & 0xff;
+      scanBytes.push(byte);
+      if (byte === 0xff) scanBytes.push(0x00);
+    }
+  };
+
+  const encodeBlock = (plane, bx, by, quant, dcTable, acTable, prevDc) => {
+    const raw = new Float64Array(64);
+    for (let y = 0; y < 8; y++) {
+      for (let x = 0; x < 8; x++) {
+        raw[y * 8 + x] = plane[(by + y) * width + (bx + x)];
+      }
+    }
+    const coeff = fdct8x8(raw);
+    const zz = new Int32Array(64);
+    for (let i = 0; i < 64; i++) {
+      const idx = JPEG_ZIGZAG[i];
+      zz[i] = Math.round(coeff[idx] / quant[idx]);
+    }
+    const dcDiff = zz[0] - prevDc;
+    const [dcCat, dcAmp] = jpegCategory(dcDiff);
+    const [dcCode, dcLen] = dcTable[dcCat];
+    writeBits(dcCode, dcLen);
+    if (dcCat > 0) writeBits(dcAmp, dcCat);
+
+    let zeros = 0;
+    for (let i = 1; i < 64; i++) {
+      if (zz[i] === 0) {
+        zeros++;
+        continue;
+      }
+      while (zeros >= 16) {
+        const [zrlCode, zrlLen] = acTable[0xf0];
+        writeBits(zrlCode, zrlLen);
+        zeros -= 16;
+      }
+      const [acCat, acAmp] = jpegCategory(zz[i]);
+      const [acCode, acLen] = acTable[(zeros << 4) | acCat];
+      writeBits(acCode, acLen);
+      writeBits(acAmp, acCat);
+      zeros = 0;
+    }
+    if (zeros > 0) {
+      const [eobCode, eobLen] = acTable[0x00];
+      writeBits(eobCode, eobLen);
+    }
+    return zz[0];
+  };
+
+  let prevY = 0;
+  let prevCb = 0;
+  let prevCr = 0;
+  for (let by = 0; by < height; by += 8) {
+    for (let bx = 0; bx < width; bx += 8) {
+      prevY = encodeBlock(yPlane, bx, by, JPEG_QUANT_LUM, dcLum, acLum, prevY);
+      prevCb = encodeBlock(cbPlane, bx, by, JPEG_QUANT_CHROM, dcChrom, acChrom, prevCb);
+      prevCr = encodeBlock(crPlane, bx, by, JPEG_QUANT_CHROM, dcChrom, acChrom, prevCr);
+    }
+  }
+  if (bitCount > 0) {
+    writeBits((1 << (8 - bitCount)) - 1, 8 - bitCount);
+  }
+
+  const zigzagQuant = (tbl) => Buffer.from(JPEG_ZIGZAG.map((i) => tbl[i]));
+  const app0 = Buffer.from([
+    0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00,
+  ]);
+  const dqt0 = Buffer.concat([Buffer.from([0x00]), zigzagQuant(JPEG_QUANT_LUM)]);
+  const dqt1 = Buffer.concat([Buffer.from([0x01]), zigzagQuant(JPEG_QUANT_CHROM)]);
+  const sof0 = Buffer.from([
+    8, 0, height, 0, width, 3, 1, 0x11, 0, 2, 0x11, 1, 3, 0x11, 1,
+  ]);
+  const dht = (clsId, bits, vals) => Buffer.concat([Buffer.from([clsId, ...bits, ...vals])]);
+  const sos = Buffer.from([3, 1, 0x00, 2, 0x11, 3, 0x11, 0, 63, 0]);
+
+  return new Uint8Array(
+    Buffer.concat([
+      Buffer.from([0xff, 0xd8]),
+      jpegSegment(0xe0, app0),
+      jpegSegment(0xdb, dqt0),
+      jpegSegment(0xdb, dqt1),
+      jpegSegment(0xc0, sof0),
+      jpegSegment(0xc4, dht(0x00, JPEG_STD_DC_LUM_BITS, JPEG_STD_DC_LUM_VALS)),
+      jpegSegment(0xc4, dht(0x10, JPEG_STD_AC_LUM_BITS, JPEG_STD_AC_LUM_VALS)),
+      jpegSegment(0xc4, dht(0x01, JPEG_STD_DC_CHROM_BITS, JPEG_STD_DC_CHROM_VALS)),
+      jpegSegment(0xc4, dht(0x11, JPEG_STD_AC_CHROM_BITS, JPEG_STD_AC_CHROM_VALS)),
+      jpegSegment(0xda, sos),
+      Buffer.from(scanBytes),
+      Buffer.from([0xff, 0xd9]),
+    ]),
+  );
+}
+
+function createSampleWebp16x16() {
+  const width = 16;
+  const height = 16;
+  const bytes = [];
+  let bitBuf = 0;
+  let bitCount = 0;
+  const writeBits = (val, n) => {
+    bitBuf |= (val & ((1 << n) - 1)) << bitCount;
+    bitCount += n;
+    while (bitCount >= 8) {
+      bytes.push(bitBuf & 0xff);
+      bitBuf >>>= 8;
+      bitCount -= 8;
+    }
+  };
+
+  // VP8L header (signature 0x2F, w-1, h-1, alpha=0, version=0)
+  writeBits(0x2f, 8);
+  writeBits(width - 1, 14);
+  writeBits(height - 1, 14);
+  writeBits(0, 1);
+  writeBits(0, 3);
+
+  // No transforms, no color cache, single Huffman meta-group
+  writeBits(0, 1);
+  writeBits(0, 1);
+  writeBits(0, 1);
+
+  const writeSimple2 = (s0, s1) => {
+    writeBits(1, 1);
+    writeBits(1, 1);
+    writeBits(1, 1);
+    writeBits(s0, 8);
+    writeBits(s1, 8);
+  };
+  const writeSimple1 = (s0, is8bit) => {
+    writeBits(1, 1);
+    writeBits(0, 1);
+    writeBits(is8bit ? 1 : 0, 1);
+    writeBits(s0, is8bit ? 8 : 1);
+  };
+
+  // Green, Red, Blue (2-symbol simple codes), Alpha=255 (1-symbol), Distance=0 (1-symbol)
+  writeSimple2(48, 200);
+  writeSimple2(24, 224);
+  writeSimple2(96, 232);
+  writeSimple1(255, true);
+  writeSimple1(0, false);
+
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const ring = Math.max(Math.abs(x - 7.5), Math.abs(y - 7.5));
+      const gBit = ring < 4.5 ? 1 : 0;
+      const rBit = ((x >> 2) + (y >> 2)) & 1;
+      const bBit = y >= 8 ? 1 : 0;
+      writeBits(gBit, 1);
+      writeBits(rBit, 1);
+      writeBits(bBit, 1);
+    }
+  }
+  if (bitCount > 0) bytes.push(bitBuf & 0xff);
+
+  const payload = Buffer.from(bytes);
+  const pad = payload.length & 1 ? Buffer.from([0]) : Buffer.alloc(0);
+  const vp8lHeader = Buffer.alloc(8);
+  vp8lHeader.write('VP8L', 0, 'ascii');
+  vp8lHeader.writeUInt32LE(payload.length, 4);
+  const riffHeader = Buffer.alloc(12);
+  riffHeader.write('RIFF', 0, 'ascii');
+  riffHeader.writeUInt32LE(4 + vp8lHeader.length + payload.length + pad.length, 4);
+  riffHeader.write('WEBP', 8, 'ascii');
+  return new Uint8Array(Buffer.concat([riffHeader, vp8lHeader, payload, pad]));
+}
+
 function addLabel(graph, parentId, name, text, x, y, width, opts = {}) {
   return graph.createNode('TEXT', parentId, {
     name,
@@ -226,6 +552,17 @@ function createSharedStyleNode(graph, sharedStyles, type, name, props) {
   return { styleId, node };
 }
 
+function overrideInstanceText(graph, inst, text) {
+  if (!inst) return;
+  const labelNode = graph.getChildren(inst.id).find((c) => c.type === 'TEXT');
+  if (!labelNode) return;
+  graph.updateNode(labelNode.id, { text });
+  const existing = inst.instanceOverrides.descendants.get(labelNode.id) ?? new Map();
+  existing.set('text', text);
+  inst.instanceOverrides.descendants.set(labelNode.id, existing);
+  graph.updateNode(inst.id, { instanceOverrides: inst.instanceOverrides });
+}
+
 function addArtboard(graph, pageId, name, x, y, width, height, bgHex = '#FFFFFF') {
   return graph.createNode('FRAME', pageId, {
     name,
@@ -245,8 +582,16 @@ function buildKitchenSink({ SceneGraph }, sharedStyles) {
   graph.updateNode(page.id, { name: 'Kitchen Sink' });
 
   const pngBytes = createSamplePng16x16();
-  const imgHash = sha1Hex(pngBytes);
-  graph.images.set(imgHash, pngBytes);
+  const pngHash = sha1Hex(pngBytes);
+  graph.images.set(pngHash, pngBytes);
+
+  const jpegBytes = createSampleJpeg16x16();
+  const jpegHash = sha1Hex(jpegBytes);
+  graph.images.set(jpegHash, jpegBytes);
+
+  const webpBytes = createSampleWebp16x16();
+  const webpHash = sha1Hex(webpBytes);
+  graph.images.set(webpHash, webpBytes);
 
   const fillStyle = createSharedStyleNode(graph, sharedStyles, 'FILL', 'Brand/Indigo', {
     fills: [solid('#4F46E5')],
@@ -536,12 +881,12 @@ function buildKitchenSink({ SceneGraph }, sharedStyles) {
     ['GRADIENT_DIAMOND', 'Diamond'],
   ];
   gradTypes.forEach(([type, label], idx) => {
-    const gx = 20 + idx * 122;
+    const gx = 20 + idx * 82;
     graph.createNode('ROUNDED_RECTANGLE', blends.id, {
       name: `grad-${label.toLowerCase()}`,
       x: gx,
       y: 236,
-      width: 108,
+      width: 74,
       height: 84,
       cornerRadius: 10,
       fills: [
@@ -552,36 +897,43 @@ function buildKitchenSink({ SceneGraph }, sharedStyles) {
         ]),
       ],
     });
-    addLabel(graph, blends.id, `grad-lbl-${label.toLowerCase()}`, label, gx, 326, 108, {
+    addLabel(graph, blends.id, `grad-lbl-${label.toLowerCase()}`, label, gx, 326, 74, {
       fontSize: 11,
       fontFamily: 'JetBrains Mono',
     });
   });
 
-  // Embedded PNG image fill
-  graph.createNode('ROUNDED_RECTANGLE', blends.id, {
-    name: 'image-fill',
-    x: 508,
-    y: 236,
-    width: 112,
-    height: 84,
-    cornerRadius: 10,
-    fills: [
-      {
-        type: 'IMAGE',
-        imageHash: imgHash,
-        imageScaleMode: 'FILL',
-        color: { r: 0, g: 0, b: 0, a: 1 },
-        opacity: 1,
-        visible: true,
-      },
-    ],
-    strokes: [stroke('#0F172A', 1, 'INSIDE')],
-  });
-  addLabel(graph, blends.id, 'image-lbl', 'Image 16x16', 508, 326, 112, {
-    fontSize: 11,
-    fontFamily: 'JetBrains Mono',
-  });
+  // Embedded PNG, JPEG, and WebP image fills
+  const imageAssets = [
+    { name: 'image-fill-png', lblName: 'image-lbl-png', label: 'PNG 16x16', hash: pngHash, x: 356 },
+    { name: 'image-fill-jpeg', lblName: 'image-lbl-jpeg', label: 'JPEG 16x16', hash: jpegHash, x: 447 },
+    { name: 'image-fill-webp', lblName: 'image-lbl-webp', label: 'WebP 16x16', hash: webpHash, x: 538 },
+  ];
+  for (const asset of imageAssets) {
+    graph.createNode('ROUNDED_RECTANGLE', blends.id, {
+      name: asset.name,
+      x: asset.x,
+      y: 236,
+      width: 82,
+      height: 84,
+      cornerRadius: 10,
+      fills: [
+        {
+          type: 'IMAGE',
+          imageHash: asset.hash,
+          imageScaleMode: 'FILL',
+          color: { r: 0, g: 0, b: 0, a: 1 },
+          opacity: 1,
+          visible: true,
+        },
+      ],
+      strokes: [stroke('#0F172A', 1, 'INSIDE')],
+    });
+    addLabel(graph, blends.id, asset.lblName, asset.label, asset.x, 326, 82, {
+      fontSize: 11,
+      fontFamily: 'JetBrains Mono',
+    });
+  }
 
   // Multi-stack fills + multi-stack strokes (dash, align, caps, joins, independent weights)
   graph.createNode('ROUNDED_RECTANGLE', blends.id, {
@@ -1048,12 +1400,7 @@ function buildKitchenSink({ SceneGraph }, sharedStyles) {
     y: 72,
     fills: [solid('#059669')],
   });
-  if (inst) {
-    const instLabel = graph.getChildren(inst.id).find((c) => c.type === 'TEXT');
-    if (instLabel) {
-      graph.updateNode(instLabel.id, { text: 'Overridden!' });
-    }
-  }
+  overrideInstanceText(graph, inst, 'Overridden!');
   addLabel(graph, compBoard.id, 'inst-lbl', 'Instance w/ override', 396, 126, 160, { fontSize: 11 });
 
   // Light mode bound card
@@ -1138,125 +1485,158 @@ function buildModeOverrideRef({ SceneGraph }) {
   const page = graph.getPages()[0] ?? graph.addPage('Mode Override Reference');
   graph.updateNode(page.id, { name: 'Mode Override Reference' });
 
+  const collection = graph.createCollection('Theme');
+  const lightModeId = collection.modes[0].modeId;
+  graph.renameMode?.(collection.id, lightModeId, 'light');
+  collection.modes[0].name = 'light';
+  const darkModeId = graph.createMode(collection.id, 'dark');
+
+  const themeValues = {
+    'bg/surface': { type: 'COLOR', light: '#FFFFFF', dark: '#0F172A' },
+    'fg/primary': { type: 'COLOR', light: '#0F172A', dark: '#F8FAFC' },
+    'fg/muted': { type: 'COLOR', light: '#475569', dark: '#94A3B8' },
+    'accent/brand': { type: 'COLOR', light: '#4F46E5', dark: '#38BDF8' },
+    'btn/bg': { type: 'COLOR', light: '#EEF2FF', dark: '#1E293B' },
+    'radius/card': { type: 'FLOAT', light: 12, dark: 6 },
+  };
+  const vars = {};
+  for (const [name, spec] of Object.entries(themeValues)) {
+    const lightVal = spec.type === 'COLOR' ? hex(spec.light) : spec.light;
+    const darkVal = spec.type === 'COLOR' ? hex(spec.dark) : spec.dark;
+    const v = graph.createVariable(name, spec.type, collection.id, lightVal);
+    v.valuesByMode[darkModeId] = darkVal;
+    vars[name] = v;
+  }
+
+  const buildThemeBoard = (name, x, y, modeKey) => {
+    const isBound = modeKey === 'input';
+    const valKey = isBound ? 'light' : modeKey;
+    const board = addArtboard(graph, page.id, name, x, y, 480, 320, themeValues['bg/surface'][valKey]);
+    const heading = addLabel(graph, board.id, 'heading', 'Theme Reference', 28, 28, 420, {
+      fontSize: 20,
+      fontWeight: 600,
+      color: themeValues['fg/primary'][valKey],
+    });
+    const sub = addLabel(graph, board.id, 'sub', 'bg/surface  fg/primary  accent/brand', 28, 62, 420, {
+      fontFamily: 'JetBrains Mono',
+      fontSize: 12,
+      color: themeValues['fg/muted'][valKey],
+    });
+    const panel = graph.createNode('ROUNDED_RECTANGLE', board.id, {
+      name: 'accent-panel',
+      x: 28,
+      y: 100,
+      width: 424,
+      height: 120,
+      cornerRadius: themeValues['radius/card'][valKey],
+      fills: [solid(themeValues['accent/brand'][valKey])],
+    });
+    const pill = graph.createNode('ROUNDED_RECTANGLE', board.id, {
+      name: 'action-pill',
+      x: 28,
+      y: 244,
+      width: 180,
+      height: 44,
+      cornerRadius: 8,
+      fills: [solid(themeValues['btn/bg'][valKey])],
+      strokes: [stroke(themeValues['accent/brand'][valKey], 1.5, 'INSIDE')],
+    });
+    const actionLbl = addLabel(graph, board.id, 'action-lbl', 'Theme Action', 56, 258, 140, {
+      fontSize: 13,
+      fontWeight: 500,
+      color: themeValues['fg/primary'][valKey],
+    });
+    if (isBound) {
+      graph.bindVariable(board.id, 'fills/0/color', vars['bg/surface'].id);
+      graph.bindVariable(heading.id, 'fills/0/color', vars['fg/primary'].id);
+      graph.bindVariable(sub.id, 'fills/0/color', vars['fg/muted'].id);
+      graph.bindVariable(panel.id, 'fills/0/color', vars['accent/brand'].id);
+      graph.bindVariable(panel.id, 'cornerRadius', vars['radius/card'].id);
+      graph.bindVariable(pill.id, 'fills/0/color', vars['btn/bg'].id);
+      graph.bindVariable(pill.id, 'strokes/0/color', vars['accent/brand'].id);
+      graph.bindVariable(actionLbl.id, 'fills/0/color', vars['fg/primary'].id);
+    }
+    return board;
+  };
+
   const targets = [];
 
-  // Reference 1: theme-dark resolved state (480x320)
-  const dark = addArtboard(graph, page.id, 'theme-dark', 0, 0, 480, 320, '#0F172A');
-  addLabel(graph, dark.id, 'heading', 'Theme Reference: Dark', 28, 28, 420, {
-    fontSize: 20,
-    fontWeight: 600,
-    color: '#F8FAFC',
-  });
-  addLabel(graph, dark.id, 'sub', 'bg=#0F172A  fg=#F8FAFC  accent=#38BDF8', 28, 62, 420, {
-    fontFamily: 'JetBrains Mono',
-    fontSize: 12,
-    color: '#94A3B8',
-  });
-  graph.createNode('ROUNDED_RECTANGLE', dark.id, {
-    name: 'accent-panel',
-    x: 28,
-    y: 100,
-    width: 424,
-    height: 120,
-    cornerRadius: 6,
-    fills: [solid('#38BDF8')],
-  });
-  const darkBtn = graph.createNode('ROUNDED_RECTANGLE', dark.id, {
-    name: 'action-pill',
-    x: 28,
-    y: 244,
-    width: 180,
-    height: 44,
-    cornerRadius: 8,
-    fills: [solid('#1E293B')],
-    strokes: [stroke('#38BDF8', 1.5, 'INSIDE')],
-  });
-  addLabel(graph, dark.id, 'action-lbl', 'Dark Mode Active', 54, 258, 140, {
-    fontSize: 13,
-    fontWeight: 500,
-    color: '#F8FAFC',
-  });
-  void darkBtn;
-  targets.push({ name: 'theme-dark', nodeId: dark.id, width: 480, height: 320 });
+  const dark = buildThemeBoard('theme-dark', 0, 0, 'dark');
+  const light = buildThemeBoard('theme-light', 540, 0, 'light');
+  const themeInput = buildThemeBoard('theme-input', 0, 380, 'input');
 
-  // Reference 2: theme-light resolved state (480x320)
-  const light = addArtboard(graph, page.id, 'theme-light', 540, 0, 480, 320, '#FFFFFF');
-  addLabel(graph, light.id, 'heading', 'Theme Reference: Light', 28, 28, 420, {
-    fontSize: 20,
-    fontWeight: 600,
-    color: '#0F172A',
-  });
-  addLabel(graph, light.id, 'sub', 'bg=#FFFFFF  fg=#0F172A  accent=#4F46E5', 28, 62, 420, {
-    fontFamily: 'JetBrains Mono',
-    fontSize: 12,
-    color: '#475569',
-  });
-  graph.createNode('ROUNDED_RECTANGLE', light.id, {
-    name: 'accent-panel',
-    x: 28,
-    y: 100,
-    width: 424,
-    height: 120,
-    cornerRadius: 12,
-    fills: [solid('#4F46E5')],
-  });
-  graph.createNode('ROUNDED_RECTANGLE', light.id, {
-    name: 'action-pill',
-    x: 28,
-    y: 244,
-    width: 180,
-    height: 44,
-    cornerRadius: 8,
-    fills: [solid('#EEF2FF')],
-    strokes: [stroke('#4F46E5', 1.5, 'INSIDE')],
-  });
-  addLabel(graph, light.id, 'action-lbl', 'Light Mode Active', 52, 258, 140, {
-    fontSize: 13,
-    fontWeight: 500,
-    color: '#0F172A',
-  });
-  targets.push({ name: 'theme-light', nodeId: light.id, width: 480, height: 320 });
-
-  // Reference 3: instance-override resolved state (480x320)
-  const overrideBoard = addArtboard(graph, page.id, 'instance-override', 1080, 0, 480, 320, '#F8FAFC');
-  addLabel(graph, overrideBoard.id, 'heading', 'Instance Override Reference', 28, 28, 420, {
-    fontSize: 20,
-    fontWeight: 600,
-    color: '#0F172A',
-  });
-  const baseComp = graph.createNode('COMPONENT', overrideBoard.id, {
-    name: 'RefButton',
-    x: 28,
-    y: 96,
-    width: 196,
-    height: 56,
-    cornerRadius: 10,
-    fills: [solid('#4F46E5')],
-  });
-  addLabel(graph, baseComp.id, 'btn-label', 'Default Label', 44, 19, 120, {
-    fontSize: 14,
-    fontWeight: 600,
-    color: '#FFFFFF',
-  });
-
-  const overriddenInst = graph.createInstance(baseComp.id, overrideBoard.id, {
-    name: 'RefButton-Override',
-    x: 256,
-    y: 96,
-    fills: [solid('#059669')],
-  });
-  if (overriddenInst) {
-    const labelNode = graph.getChildren(overriddenInst.id).find((c) => c.type === 'TEXT');
-    if (labelNode) {
-      graph.updateNode(labelNode.id, { text: 'Overridden Copy' });
+  const buildOverrideBoard = (name, x, y, applyOverride) => {
+    const board = addArtboard(graph, page.id, name, x, y, 480, 320, '#F8FAFC');
+    addLabel(graph, board.id, 'heading', 'Instance Override Reference', 28, 28, 420, {
+      fontSize: 20,
+      fontWeight: 600,
+      color: '#0F172A',
+    });
+    const baseComp = graph.createNode('COMPONENT', board.id, {
+      name: 'RefButton',
+      x: 28,
+      y: 96,
+      width: 196,
+      height: 56,
+      cornerRadius: 10,
+      fills: [solid('#4F46E5')],
+    });
+    addLabel(graph, baseComp.id, 'btn-label', 'Default Label', 44, 19, 120, {
+      fontSize: 14,
+      fontWeight: 600,
+      color: '#FFFFFF',
+    });
+    const inst = graph.createInstance(baseComp.id, board.id, {
+      name: 'RefButton-Override',
+      x: 256,
+      y: 96,
+      ...(applyOverride ? { fills: [solid('#059669')] } : {}),
+    });
+    if (applyOverride) {
+      overrideInstanceText(graph, inst, 'Overridden Copy');
     }
-  }
-  addLabel(graph, overrideBoard.id, 'note', 'Left: main component  |  Right: fill+text override', 28, 192, 424, {
-    fontFamily: 'JetBrains Mono',
-    fontSize: 11,
-    color: '#475569',
+    addLabel(graph, board.id, 'note', 'Left: main component  |  Right: fill+text override', 28, 192, 424, {
+      fontFamily: 'JetBrains Mono',
+      fontSize: 11,
+      color: '#475569',
+    });
+    return board;
+  };
+
+  const overrideBoard = buildOverrideBoard('instance-override', 1080, 0, true);
+  const overrideInput = buildOverrideBoard('instance-override-input', 540, 380, false);
+
+  targets.push({
+    name: 'theme-dark',
+    nodeId: dark.id,
+    width: 480,
+    height: 320,
+    inputFile: 'tests/fixtures/mode_override_ref.fig',
+    inputNodeId: themeInput.id,
+    modeCollection: 'Theme',
+    mode: 'dark',
   });
-  targets.push({ name: 'instance-override', nodeId: overrideBoard.id, width: 480, height: 320 });
+  targets.push({
+    name: 'theme-light',
+    nodeId: light.id,
+    width: 480,
+    height: 320,
+    inputFile: 'tests/fixtures/mode_override_ref.fig',
+    inputNodeId: themeInput.id,
+    modeCollection: 'Theme',
+    mode: 'light',
+  });
+  targets.push({
+    name: 'instance-override',
+    nodeId: overrideBoard.id,
+    width: 480,
+    height: 320,
+    inputFile: 'tests/fixtures/mode_override_ref.fig',
+    inputNodeId: overrideInput.id,
+    overrideTarget: 'RefButton-Override',
+    overrideFill: '#059669',
+    overrideText: 'Overridden Copy',
+  });
 
   return { graph, targets };
 }
@@ -1297,6 +1677,13 @@ function serializeManifest({ suites, targets }) {
     lines.push(`width = ${target.width}`);
     lines.push(`height = ${target.height}`);
     lines.push(`sha256 = ${tomlString(target.sha256)}`);
+    if (target.inputFile !== undefined) lines.push(`input_file = ${tomlString(target.inputFile)}`);
+    if (target.inputNodeId !== undefined) lines.push(`input_node_id = ${tomlString(target.inputNodeId)}`);
+    if (target.modeCollection !== undefined) lines.push(`mode_collection = ${tomlString(target.modeCollection)}`);
+    if (target.mode !== undefined) lines.push(`mode = ${tomlString(target.mode)}`);
+    if (target.overrideTarget !== undefined) lines.push(`override_target = ${tomlString(target.overrideTarget)}`);
+    if (target.overrideFill !== undefined) lines.push(`override_fill = ${tomlString(target.overrideFill)}`);
+    if (target.overrideText !== undefined) lines.push(`override_text = ${tomlString(target.overrideText)}`);
     lines.push('');
   }
 
@@ -1471,13 +1858,406 @@ async function generateFixtures() {
   console.log(`Generated tests/fixtures/oracle_manifest.toml (${targets.length} blocking targets)`);
 }
 
-function verifyFixtures() {
+function readZipEntries(buf) {
+  let eocdOffset = -1;
+  const minOffset = Math.max(0, buf.length - 65557);
+  for (let i = buf.length - 22; i >= minOffset; i--) {
+    if (buf.readUInt32LE(i) === 0x06054b50) {
+      eocdOffset = i;
+      break;
+    }
+  }
+  if (eocdOffset === -1) {
+    throw new Error('Invalid ZIP archive: End of Central Directory record not found');
+  }
+  const totalEntries = buf.readUInt16LE(eocdOffset + 10);
+  let cdOffset = buf.readUInt32LE(eocdOffset + 16);
+  const entries = new Map();
+  for (let i = 0; i < totalEntries; i++) {
+    if (cdOffset + 46 > buf.length || buf.readUInt32LE(cdOffset) !== 0x02014b50) {
+      throw new Error(`Invalid ZIP central directory header at offset ${cdOffset}`);
+    }
+    const method = buf.readUInt16LE(cdOffset + 10);
+    const compressedSize = buf.readUInt32LE(cdOffset + 20);
+    const nameLen = buf.readUInt16LE(cdOffset + 28);
+    const extraLen = buf.readUInt16LE(cdOffset + 30);
+    const commentLen = buf.readUInt16LE(cdOffset + 32);
+    const localOffset = buf.readUInt32LE(cdOffset + 42);
+    const name = buf.toString('utf8', cdOffset + 46, cdOffset + 46 + nameLen);
+    cdOffset += 46 + nameLen + extraLen + commentLen;
+    if (name.endsWith('/')) continue;
+    if (localOffset + 30 > buf.length || buf.readUInt32LE(localOffset) !== 0x04034b50) {
+      throw new Error(`Invalid ZIP local file header for "${name}" at offset ${localOffset}`);
+    }
+    const localNameLen = buf.readUInt16LE(localOffset + 26);
+    const localExtraLen = buf.readUInt16LE(localOffset + 28);
+    const dataStart = localOffset + 30 + localNameLen + localExtraLen;
+    const dataEnd = dataStart + compressedSize;
+    if (dataEnd > buf.length) {
+      throw new Error(`Truncated ZIP entry "${name}" (${dataEnd} > ${buf.length})`);
+    }
+    const raw = buf.subarray(dataStart, dataEnd);
+    let data;
+    if (method === 0) {
+      data = Buffer.from(raw);
+    } else if (method === 8) {
+      data = zlib.inflateRawSync(raw);
+    } else {
+      throw new Error(`Unsupported ZIP compression method ${method} for "${name}"`);
+    }
+    entries.set(name, data);
+  }
+  return entries;
+}
+
+function verifyKitchenSinkImages(figBuf, suiteFile) {
+  const entries = readZipEntries(figBuf);
+  const found = { png: [], jpeg: [], webp: [] };
+  for (const [name, data] of entries) {
+    if (!name.startsWith('images/')) continue;
+    if (data.length >= 8 && data.subarray(0, 8).equals(PNG_MAGIC)) {
+      found.png.push({ name, bytes: data.length });
+    } else if (data.length >= 3 && data.subarray(0, 3).equals(JPEG_MAGIC)) {
+      found.jpeg.push({ name, bytes: data.length });
+    } else if (data.length >= 12 && data.subarray(0, 4).equals(WEBP_RIFF) && data.subarray(8, 12).equals(WEBP_MAGIC)) {
+      found.webp.push({ name, bytes: data.length });
+    }
+  }
+  for (const fmt of ['png', 'jpeg', 'webp']) {
+    if (found[fmt].length === 0) {
+      throw new Error(`${suiteFile} is missing an embedded ${fmt.toUpperCase()} blob inside images/`);
+    }
+  }
+  for (const fmt of ['png', 'jpeg', 'webp']) {
+    const first = found[fmt][0];
+    console.log(`OK   image=${fmt.toUpperCase()} entry=${first.name} bytes=${first.bytes}`);
+  }
+}
+
+function requireNonEmptyString(obj, field, context) {
+  if (typeof obj[field] !== 'string' || obj[field].length === 0) {
+    throw new Error(`${context} missing required string field "${field}"`);
+  }
+}
+
+function verifyManifestStructure(manifest) {
+  for (const [suiteName, spec] of Object.entries(MANDATORY_SUITES)) {
+    const suite = manifest.suites[suiteName];
+    if (!suite) {
+      throw new Error(`Mandatory suite "${suiteName}" is missing from manifest`);
+    }
+    if (suite.blocking !== true) {
+      throw new Error(`Mandatory suite "${suiteName}" must have blocking = true`);
+    }
+    if (suite.file !== spec.file) {
+      throw new Error(`Mandatory suite "${suiteName}" file mismatch: expected "${spec.file}", got "${suite.file}"`);
+    }
+    if (typeof suite.sha256 !== 'string' || !SHA256_HEX_RE.test(suite.sha256)) {
+      throw new Error(`Mandatory suite "${suiteName}" has invalid sha256: "${suite.sha256}"`);
+    }
+    if (typeof suite.provenance !== 'string' || suite.provenance.length === 0 || suite.provenance === 'absent_unverified') {
+      throw new Error(`Mandatory suite "${suiteName}" has invalid provenance: "${suite.provenance}"`);
+    }
+  }
+
+  for (const [suiteName, suite] of Object.entries(manifest.suites)) {
+    if (!suite.blocking) continue;
+    requireNonEmptyString(suite, 'file', `Blocking suite "${suiteName}"`);
+    if (typeof suite.sha256 !== 'string' || !SHA256_HEX_RE.test(suite.sha256)) {
+      throw new Error(`Blocking suite "${suiteName}" has invalid sha256: "${suite.sha256}"`);
+    }
+    if (typeof suite.provenance !== 'string' || suite.provenance.length === 0 || suite.provenance === 'absent_unverified') {
+      throw new Error(`Blocking suite "${suiteName}" has invalid provenance: "${suite.provenance}"`);
+    }
+  }
+
+  const seenTargets = new Set();
+  const targetsBySuite = new Map();
+  for (const target of manifest.targets) {
+    requireNonEmptyString(target, 'suite', `Target "${target.name}"`);
+    requireNonEmptyString(target, 'name', `Target in suite "${target.suite}"`);
+    const key = `${target.suite}/${target.name}`;
+    if (seenTargets.has(key)) {
+      throw new Error(`Duplicate target entry: ${key}`);
+    }
+    seenTargets.add(key);
+
+    const suite = manifest.suites[target.suite];
+    if (!suite) {
+      throw new Error(`Target "${key}" references unknown suite "${target.suite}"`);
+    }
+    if (target.file !== suite.file) {
+      throw new Error(`Target "${key}" file mismatch vs suite "${target.suite}": "${target.file}" !== "${suite.file}"`);
+    }
+    if (target.sha256 !== suite.sha256) {
+      throw new Error(`Target "${key}" sha256 mismatch vs suite "${target.suite}": "${target.sha256}" !== "${suite.sha256}"`);
+    }
+    if (target.provenance !== suite.provenance) {
+      throw new Error(
+        `Target "${key}" provenance mismatch vs suite "${target.suite}": "${target.provenance}" !== "${suite.provenance}"`,
+      );
+    }
+    if (target.blocking !== suite.blocking) {
+      throw new Error(
+        `Target "${key}" blocking mismatch vs suite "${target.suite}": ${target.blocking} !== ${suite.blocking}`,
+      );
+    }
+    requireNonEmptyString(target, 'node_id', `Target "${key}"`);
+    if (!Number.isInteger(target.width) || target.width <= 0 || !Number.isInteger(target.height) || target.height <= 0) {
+      throw new Error(`Target "${key}" has invalid dimensions: ${target.width}x${target.height}`);
+    }
+
+    if (!targetsBySuite.has(target.suite)) targetsBySuite.set(target.suite, new Map());
+    targetsBySuite.get(target.suite).set(target.name, target);
+  }
+
+  for (const [suiteName, spec] of Object.entries(MANDATORY_SUITES)) {
+    const suiteTargets = targetsBySuite.get(suiteName) ?? new Map();
+    for (const expectedName of spec.targets) {
+      const target = suiteTargets.get(expectedName);
+      if (!target) {
+        throw new Error(`Mandatory suite "${suiteName}" is missing expected target "${expectedName}"`);
+      }
+      if (target.blocking !== true) {
+        throw new Error(`Mandatory target "${suiteName}/${expectedName}" must have blocking = true`);
+      }
+    }
+  }
+
+  const morTargets = targetsBySuite.get('mode_override_ref');
+  const morSuite = manifest.suites.mode_override_ref;
+  for (const name of MANDATORY_SUITES.mode_override_ref.targets) {
+    const t = morTargets.get(name);
+    const ctx = `Target "mode_override_ref/${name}"`;
+    requireNonEmptyString(t, 'input_file', ctx);
+    requireNonEmptyString(t, 'input_node_id', ctx);
+    if (t.input_file !== morSuite.file) {
+      throw new Error(`${ctx} input_file mismatch: expected "${morSuite.file}", got "${t.input_file}"`);
+    }
+    if (name === 'theme-dark' || name === 'theme-light') {
+      requireNonEmptyString(t, 'mode_collection', ctx);
+      requireNonEmptyString(t, 'mode', ctx);
+      const expectedMode = name === 'theme-dark' ? 'dark' : 'light';
+      if (t.mode !== expectedMode) {
+        throw new Error(`${ctx} mode mismatch: expected "${expectedMode}", got "${t.mode}"`);
+      }
+    } else if (name === 'instance-override') {
+      requireNonEmptyString(t, 'override_target', ctx);
+      requireNonEmptyString(t, 'override_fill', ctx);
+      requireNonEmptyString(t, 'override_text', ctx);
+    }
+  }
+}
+
+function exportAndVerifyPng(bin, figPath, nodeId, expectedW, expectedH, outPng, timeoutMs, label) {
+  const startMs = Date.now();
+  const exportRes = runCommand(
+    bin,
+    ['export', figPath, '--node', nodeId, '-f', 'png', '-o', outPng, '--font-policy', 'strict'],
+    {
+      timeoutMs,
+      env: {
+        ...process.env,
+        OPENPENCIL_FONT_DIRS: FONT_DIR,
+      },
+    },
+  );
+  const elapsedMs = Date.now() - startMs;
+  if (exportRes.status !== 0) {
+    throw new Error(
+      `Export failed for ${label} (${nodeId}) exit=${exportRes.status}\nstdout: ${exportRes.stdout}\nstderr: ${exportRes.stderr}`,
+    );
+  }
+  if (!fs.existsSync(outPng)) {
+    throw new Error(`Export did not create PNG for ${label}: ${outPng}`);
+  }
+  const pngBuf = fs.readFileSync(outPng);
+  if (pngBuf.length === 0) {
+    throw new Error(`Exported PNG is empty for ${label}`);
+  }
+  const { width, height } = parsePngIhdr(pngBuf);
+  if (width !== expectedW || height !== expectedH) {
+    throw new Error(
+      `PNG dimension mismatch for ${label}: expected ${expectedW}x${expectedH}, got ${width}x${height}`,
+    );
+  }
+  return { bytes: pngBuf.length, width, height, elapsedMs, pngBuf };
+}
+
+function paethPredictor(a, b, c) {
+  const p = a + b - c;
+  const pa = Math.abs(p - a);
+  const pb = Math.abs(p - b);
+  const pc = Math.abs(p - c);
+  if (pa <= pb && pa <= pc) return a;
+  return pb <= pc ? b : c;
+}
+
+function decodePngRgba(buf) {
+  if (buf.length < 33 || !buf.subarray(0, 8).equals(PNG_MAGIC)) {
+    throw new Error('Invalid PNG data');
+  }
+  let pos = 8;
+  let width = 0;
+  let height = 0;
+  let bitDepth = 0;
+  let colorType = 0;
+  const idatParts = [];
+  while (pos + 8 <= buf.length) {
+    const len = buf.readUInt32BE(pos);
+    const type = buf.toString('ascii', pos + 4, pos + 8);
+    const data = buf.subarray(pos + 8, pos + 8 + len);
+    pos += 12 + len;
+    if (type === 'IHDR') {
+      width = data.readUInt32BE(0);
+      height = data.readUInt32BE(4);
+      bitDepth = data[8];
+      colorType = data[9];
+      if (bitDepth !== 8 || (colorType !== 2 && colorType !== 6) || data[12] !== 0) {
+        throw new Error(`Unsupported PNG format (bitDepth=${bitDepth}, colorType=${colorType}, interlace=${data[12]})`);
+      }
+    } else if (type === 'IDAT') {
+      idatParts.push(data);
+    } else if (type === 'IEND') {
+      break;
+    }
+  }
+  const bpp = colorType === 6 ? 4 : 3;
+  const stride = width * bpp;
+  const raw = zlib.inflateSync(Buffer.concat(idatParts));
+  if (raw.length < height * (1 + stride)) {
+    throw new Error(`Truncated PNG IDAT payload (${raw.length} < ${height * (1 + stride)})`);
+  }
+  const unfilt = Buffer.alloc(height * stride);
+  for (let y = 0; y < height; y++) {
+    const filter = raw[y * (1 + stride)];
+    const srcRow = y * (1 + stride) + 1;
+    const dstRow = y * stride;
+    for (let x = 0; x < stride; x++) {
+      const a = x >= bpp ? unfilt[dstRow + x - bpp] : 0;
+      const b = y > 0 ? unfilt[dstRow - stride + x] : 0;
+      const c = y > 0 && x >= bpp ? unfilt[dstRow - stride + x - bpp] : 0;
+      const v = raw[srcRow + x];
+      if (filter === 0) unfilt[dstRow + x] = v;
+      else if (filter === 1) unfilt[dstRow + x] = (v + a) & 0xff;
+      else if (filter === 2) unfilt[dstRow + x] = (v + b) & 0xff;
+      else if (filter === 3) unfilt[dstRow + x] = (v + ((a + b) >> 1)) & 0xff;
+      else if (filter === 4) unfilt[dstRow + x] = (v + paethPredictor(a, b, c)) & 0xff;
+      else throw new Error(`Unsupported PNG filter type ${filter}`);
+    }
+  }
+  if (colorType === 6) return { width, height, rgba: unfilt };
+  const rgba = Buffer.alloc(width * height * 4);
+  for (let i = 0, j = 0; i < width * height * 3; i += 3, j += 4) {
+    rgba[j] = unfilt[i];
+    rgba[j + 1] = unfilt[i + 1];
+    rgba[j + 2] = unfilt[i + 2];
+    rgba[j + 3] = 255;
+  }
+  return { width, height, rgba };
+}
+
+function assertPngPixelsEqual(actualBuf, expectedBuf, label) {
+  if (actualBuf.equals(expectedBuf)) return { mode: 'bytes==', diffPixels: 0 };
+  const a = decodePngRgba(actualBuf);
+  const b = decodePngRgba(expectedBuf);
+  if (a.width !== b.width || a.height !== b.height) {
+    throw new Error(`${label} dimension mismatch: got ${a.width}x${a.height}, expected ${b.width}x${b.height}`);
+  }
+  let diffPixels = 0;
+  let maxDelta = 0;
+  for (let i = 0; i < a.rgba.length; i += 4) {
+    let pixelDiff = false;
+    for (let c = 0; c < 4; c++) {
+      const d = Math.abs(a.rgba[i + c] - b.rgba[i + c]);
+      if (d > 0) {
+        pixelDiff = true;
+        if (d > maxDelta) maxDelta = d;
+      }
+    }
+    if (pixelDiff) diffPixels++;
+  }
+  if (diffPixels > 0) {
+    throw new Error(`${label} pixel mismatch: ${diffPixels} differing pixels (maxDelta=${maxDelta})`);
+  }
+  return { mode: 'rgba==', diffPixels: 0 };
+}
+
+function rgbToHex(color) {
+  const ch = (v) => Math.round(Math.max(0, Math.min(1, v)) * 255).toString(16).padStart(2, '0');
+  return `#${ch(color.r)}${ch(color.g)}${ch(color.b)}`.toUpperCase();
+}
+
+function findNodeById(graph, nodeId) {
+  return typeof graph.getNodeById === 'function' ? graph.getNodeById(nodeId) : graph.getNode(nodeId);
+}
+
+function applyBoundVariablesForSubtree(graph, rootId) {
+  const stack = [rootId];
+  let resolvedCount = 0;
+  while (stack.length > 0) {
+    const id = stack.pop();
+    const node = findNodeById(graph, id);
+    if (!node) continue;
+    const bindings = node.boundVariables ?? {};
+    const patch = {};
+    let fillsCopy = null;
+    let strokesCopy = null;
+    for (const [field, variableId] of Object.entries(bindings)) {
+      if (!variableId) continue;
+      const fillMatch = /^fills\/(\d+)\/color$/.exec(field);
+      if (fillMatch) {
+        const idx = Number.parseInt(fillMatch[1], 10);
+        const color = graph.resolveColorVariableForNode(node.id, variableId);
+        if (color && node.fills?.[idx]) {
+          fillsCopy = fillsCopy ?? node.fills.map((f) => ({ ...f }));
+          fillsCopy[idx].color = color;
+          resolvedCount++;
+        }
+        continue;
+      }
+      const strokeMatch = /^strokes\/(\d+)\/color$/.exec(field);
+      if (strokeMatch) {
+        const idx = Number.parseInt(strokeMatch[1], 10);
+        const color = graph.resolveColorVariableForNode(node.id, variableId);
+        if (color && node.strokes?.[idx]) {
+          strokesCopy = strokesCopy ?? node.strokes.map((s) => ({ ...s }));
+          strokesCopy[idx].color = color;
+          resolvedCount++;
+        }
+        continue;
+      }
+      if (field === 'cornerRadius') {
+        const num = graph.resolveNumberVariableForNode(node.id, variableId);
+        if (typeof num === 'number') {
+          patch.cornerRadius = num;
+          resolvedCount++;
+        }
+      }
+    }
+    if (fillsCopy) patch.fills = fillsCopy;
+    if (strokesCopy) patch.strokes = strokesCopy;
+    if (Object.keys(patch).length > 0) {
+      graph.updateNode(node.id, patch);
+    }
+    for (const child of graph.getChildren(node.id)) {
+      stack.push(child.id);
+    }
+  }
+  if (resolvedCount === 0) {
+    throw new Error(`No variable bindings resolved under node "${rootId}"`);
+  }
+  return resolvedCount;
+}
+
+async function verifyFixtures() {
   if (!fs.existsSync(MANIFEST_PATH)) {
     throw new Error(`Manifest missing: ${MANIFEST_PATH}`);
   }
   const manifest = parseManifestToml(fs.readFileSync(MANIFEST_PATH, 'utf8'));
+  verifyManifestStructure(manifest);
 
-  const { bin } = resolveOpenPencilBin();
+  const { bin, real } = resolveOpenPencilBin();
   const verRes = runCommand(bin, ['--version'], { timeoutMs: 15_000 });
   const actualVersion = (verRes.stdout || '').trim();
   if (verRes.status !== 0 || actualVersion !== REQUIRED_OPENPENCIL_VERSION) {
@@ -1491,6 +2271,10 @@ function verifyFixtures() {
     );
   }
 
+  const { figIo } = await loadOpenPencilModules(real);
+  const suiteBytesByName = new Map();
+  const parsedGraphs = new Map();
+
   for (const [suiteName, suite] of Object.entries(manifest.suites)) {
     if (!suite.blocking) {
       console.log(`SKIP suite=${suiteName} provenance=${suite.provenance} blocking=false`);
@@ -1500,13 +2284,19 @@ function verifyFixtures() {
     if (!fs.existsSync(suitePath)) {
       throw new Error(`Blocking suite "${suiteName}" missing file: ${suite.file}`);
     }
-    const actualSha = sha256Hex(fs.readFileSync(suitePath));
+    const suiteBuf = fs.readFileSync(suitePath);
+    const actualSha = sha256Hex(suiteBuf);
     if (actualSha !== suite.sha256) {
       throw new Error(
         `SHA-256 mismatch for suite "${suiteName}" (${suite.file}): expected ${suite.sha256}, got ${actualSha}`,
       );
     }
+    suiteBytesByName.set(suiteName, suiteBuf);
+    parsedGraphs.set(suiteName, await figIo.parseFigFile(new Uint8Array(suiteBuf)));
     console.log(`OK   suite=${suiteName} file=${suite.file} sha256=${actualSha}`);
+    if (suiteName === 'kitchen_sink') {
+      verifyKitchenSinkImages(suiteBuf, suite.file);
+    }
   }
 
   const blockingTargets = manifest.targets.filter((t) => t.blocking);
@@ -1514,18 +2304,45 @@ function verifyFixtures() {
     throw new Error('Manifest has zero blocking targets');
   }
 
+  for (const target of blockingTargets) {
+    const graph = parsedGraphs.get(target.suite);
+    if (!graph) {
+      throw new Error(`Parsed graph missing for blocking suite "${target.suite}"`);
+    }
+    const node = findNodeById(graph, target.node_id);
+    if (!node) {
+      throw new Error(`Target "${target.suite}/${target.name}" node_id "${target.node_id}" not found in ${target.file}`);
+    }
+    if (node.name !== target.name) {
+      throw new Error(
+        `Target "${target.suite}/${target.name}" node name mismatch for ${target.node_id}: expected "${target.name}", got "${node.name}"`,
+      );
+    }
+    const nodeW = Math.round(node.width);
+    const nodeH = Math.round(node.height);
+    if (nodeW !== target.width || nodeH !== target.height) {
+      throw new Error(
+        `Target "${target.suite}/${target.name}" node dimensions mismatch for ${target.node_id}: expected ${target.width}x${target.height}, got ${nodeW}x${nodeH}`,
+      );
+    }
+    console.log(`OK   node=${target.suite}/${target.name} id=${target.node_id} name="${node.name}" ${nodeW}x${nodeH}`);
+  }
+
+  const morInputTargets = blockingTargets.filter((t) => t.suite === 'mode_override_ref');
+
   const baseSecs = Number.isInteger(manifest.timeout_base_secs) ? manifest.timeout_base_secs : TIMEOUT_BASE_SECS;
   const perTargetSecs = Number.isInteger(manifest.timeout_per_target_secs)
     ? manifest.timeout_per_target_secs
     : TIMEOUT_PER_TARGET_SECS;
-  const totalBudgetMs = (baseSecs + perTargetSecs * blockingTargets.length) * 1000;
+  const totalBudgetMs = (baseSecs + perTargetSecs * (blockingTargets.length + morInputTargets.length)) * 1000;
   const deadlineMs = Date.now() + totalBudgetMs;
 
   console.log(
-    `Verifying ${blockingTargets.length} blocking targets (openpencil ${actualVersion}, font-policy=${manifest.font_policy}, budget=${totalBudgetMs / 1000}s)`,
+    `Verifying ${blockingTargets.length} blocking targets + ${morInputTargets.length} applied mode/override inputs (openpencil ${actualVersion}, font-policy=${manifest.font_policy}, budget=${totalBudgetMs / 1000}s)`,
   );
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'akort-oracle-verify-'));
+  const refPngByTarget = new Map();
   try {
     for (const target of blockingTargets) {
       const remainingMs = deadlineMs - Date.now();
@@ -1545,52 +2362,147 @@ function verifyFixtures() {
 
       const outPng = path.join(tmpDir, `${target.suite}__${target.name}.png`);
       const sliceTimeoutMs = Math.min(remainingMs, Math.max(10_000, perTargetSecs * 1000));
-      const startMs = Date.now();
-      const exportRes = runCommand(
+      const res = exportAndVerifyPng(
         bin,
-        ['export', figPath, '--node', target.node_id, '-f', 'png', '-o', outPng, '--font-policy', 'strict'],
-        {
-          timeoutMs: sliceTimeoutMs,
-          env: {
-            ...process.env,
-            OPENPENCIL_FONT_DIRS: FONT_DIR,
-          },
-        },
+        figPath,
+        target.node_id,
+        target.width,
+        target.height,
+        outPng,
+        sliceTimeoutMs,
+        `target "${target.suite}/${target.name}"`,
       );
-      const elapsedMs = Date.now() - startMs;
-      if (exportRes.status !== 0) {
-        throw new Error(
-          `Export failed for target "${target.name}" (${target.node_id}) exit=${exportRes.status}\nstdout: ${exportRes.stdout}\nstderr: ${exportRes.stderr}`,
-        );
-      }
-      if (!fs.existsSync(outPng)) {
-        throw new Error(`Export did not create PNG for target "${target.name}": ${outPng}`);
-      }
-      const pngBuf = fs.readFileSync(outPng);
-      if (pngBuf.length === 0) {
-        throw new Error(`Exported PNG is empty for target "${target.name}"`);
-      }
-      const { width, height } = parsePngIhdr(pngBuf);
-      if (width !== target.width || height !== target.height) {
-        throw new Error(
-          `PNG dimension mismatch for target "${target.name}": expected ${target.width}x${target.height}, got ${width}x${height}`,
-        );
-      }
+      refPngByTarget.set(`${target.suite}/${target.name}`, res.pngBuf);
       console.log(
-        `PASS target=${target.suite}/${target.name} node=${target.node_id} ${width}x${height} ${pngBuf.length}B ${elapsedMs}ms`,
+        `PASS target=${target.suite}/${target.name} node=${target.node_id} ${res.width}x${res.height} ${res.bytes}B ${res.elapsedMs}ms`,
+      );
+    }
+
+    const morBytes = suiteBytesByName.get('mode_override_ref');
+    for (const target of morInputTargets) {
+      const remainingMs = deadlineMs - Date.now();
+      if (remainingMs <= 0) {
+        throw new Error(
+          `Exceeded total verification timeout budget (${totalBudgetMs / 1000}s) before applied input ${target.name}`,
+        );
+      }
+      const inputGraph = await figIo.parseFigFile(new Uint8Array(morBytes));
+      const inputNode = findNodeById(inputGraph, target.input_node_id);
+      if (!inputNode) {
+        throw new Error(
+          `Input node "${target.input_node_id}" for "${target.suite}/${target.name}" not found in ${target.input_file}`,
+        );
+      }
+      const inputW = Math.round(inputNode.width);
+      const inputH = Math.round(inputNode.height);
+      if (inputW !== target.width || inputH !== target.height) {
+        throw new Error(
+          `Input node "${target.input_node_id}" dimension mismatch for "${target.suite}/${target.name}": expected ${target.width}x${target.height}, got ${inputW}x${inputH}`,
+        );
+      }
+
+      let appliedDesc;
+      if (target.name === 'theme-dark' || target.name === 'theme-light') {
+        if (inputNode.name !== 'theme-input') {
+          throw new Error(
+            `Expected input node "${target.input_node_id}" for "${target.name}" to be named "theme-input", got "${inputNode.name}"`,
+          );
+        }
+        const col = [...inputGraph.variableCollections.values()].find((c) => c.name === target.mode_collection);
+        if (!col) {
+          throw new Error(`Variable collection "${target.mode_collection}" not found in ${target.input_file}`);
+        }
+        if (inputNode.variableModes?.[col.id]) {
+          throw new Error(
+            `Input node "${target.input_node_id}" ("${inputNode.name}") must not pin collection "${target.mode_collection}" (found mode "${inputNode.variableModes[col.id]}")`,
+          );
+        }
+        const modeObj = col.modes.find((m) => m.name === target.mode);
+        if (!modeObj) {
+          throw new Error(`Mode "${target.mode}" not found in collection "${target.mode_collection}"`);
+        }
+        inputGraph.updateNode(target.input_node_id, {
+          variableModes: { ...(inputNode.variableModes ?? {}), [col.id]: modeObj.modeId },
+        });
+        const resolvedBindings = applyBoundVariablesForSubtree(inputGraph, target.input_node_id);
+        appliedDesc = `${target.mode_collection}=${target.mode}(${resolvedBindings}b)`;
+      } else if (target.name === 'instance-override') {
+        if (inputNode.name !== 'instance-override-input') {
+          throw new Error(
+            `Expected input node "${target.input_node_id}" for "instance-override" to be named "instance-override-input", got "${inputNode.name}"`,
+          );
+        }
+        const inst = inputGraph
+          .getChildren(inputNode.id)
+          .find((c) => c.type === 'INSTANCE' && c.name === target.override_target);
+        if (!inst) {
+          throw new Error(
+            `Instance "${target.override_target}" not found under "${target.input_node_id}" in ${target.input_file}`,
+          );
+        }
+        const fillHex = inst.fills?.[0]?.color ? rgbToHex(inst.fills[0].color) : '';
+        const textChild = inputGraph.getChildren(inst.id).find((c) => c.type === 'TEXT');
+        if (fillHex === target.override_fill.toUpperCase()) {
+          throw new Error(
+            `Input instance "${target.override_target}" already has overridden fill ${fillHex}`,
+          );
+        }
+        if (!textChild || textChild.text !== 'Default Label') {
+          throw new Error(
+            `Input instance "${target.override_target}" expected default text "Default Label", got "${textChild?.text}"`,
+          );
+        }
+        inputGraph.updateNode(inst.id, { fills: [solid(target.override_fill)] });
+        overrideInstanceText(inputGraph, inst, target.override_text);
+        appliedDesc = `${target.override_target}(${target.override_fill},${target.override_text})`;
+      } else {
+        throw new Error(`Unhandled mode_override_ref target: "${target.name}"`);
+      }
+
+      const appliedFig = path.join(tmpDir, `${target.suite}__applied__${target.name}.fig`);
+      const appliedBytes = Buffer.from(
+        await figIo.exportFigFile(inputGraph, { documentName: `applied_${target.name}` }),
+      );
+      fs.writeFileSync(appliedFig, appliedBytes);
+
+      const appliedPng = path.join(tmpDir, `${target.suite}__applied__${target.name}.png`);
+      const sliceTimeoutMs = Math.min(remainingMs, Math.max(10_000, perTargetSecs * 1000));
+      const res = exportAndVerifyPng(
+        bin,
+        appliedFig,
+        target.input_node_id,
+        target.width,
+        target.height,
+        appliedPng,
+        sliceTimeoutMs,
+        `applied input "${target.suite}/${target.name}"`,
+      );
+      const refPng = refPngByTarget.get(`${target.suite}/${target.name}`);
+      if (!refPng) {
+        throw new Error(`Missing reference PNG for "${target.suite}/${target.name}"`);
+      }
+      const cmp = assertPngPixelsEqual(
+        res.pngBuf,
+        refPng,
+        `Applied input render "${target.suite}/${target.name}" (${appliedDesc})`,
+      );
+      console.log(
+        `PASS applied=${target.suite}/${target.name} input=${target.input_node_id} ${appliedDesc} ${res.width}x${res.height} ${res.bytes}B ${cmp.mode} ref ${res.elapsedMs}ms`,
       );
     }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 
-  console.log(`ALL PASS: ${blockingTargets.length}/${blockingTargets.length} blocking targets verified.`);
+  console.log(
+    `ALL PASS: ${blockingTargets.length}/${blockingTargets.length} blocking targets and ${morInputTargets.length}/${morInputTargets.length} applied mode/override inputs verified.`,
+  );
 }
 
 async function main() {
   const args = process.argv.slice(2);
   if (args.includes('--verify')) {
-    verifyFixtures();
+    await verifyFixtures();
   } else if (args.length === 0 || args.includes('--generate')) {
     await generateFixtures();
   } else {

@@ -237,10 +237,17 @@ impl<'a> Lexer<'a> {
                     match esc {
                         '"' => out.push('"'),
                         '\\' => out.push('\\'),
+                        '/' => out.push('/'),
+                        'b' => out.push('\u{0008}'),
+                        'f' => out.push('\u{000c}'),
                         'n' => out.push('\n'),
                         'r' => out.push('\r'),
                         't' => out.push('\t'),
                         '0' => out.push('\0'),
+                        'x' => {
+                            let decoded = self.lex_hex_byte_escape(esc_byte, esc_line, esc_col)?;
+                            out.push(decoded);
+                        }
                         'u' => {
                             let decoded = self.lex_unicode_escape(esc_byte, esc_line, esc_col)?;
                             out.push(decoded);
@@ -251,7 +258,9 @@ impl<'a> Lexer<'a> {
                                 esc_col,
                                 (esc_byte, self.pos),
                                 format!("invalid escape sequence `\\{other}`"),
-                                Some("supported escapes are \\\", \\\\, \\n, \\r, \\t, \\0, \\u{...}"),
+                                Some(
+                                    "supported escapes are \\\", \\\\, \\/, \\b, \\f, \\n, \\r, \\t, \\0, \\xHH, \\uHHHH, \\u{...}",
+                                ),
                             ));
                         }
                     }
@@ -271,74 +280,182 @@ impl<'a> Lexer<'a> {
         ))
     }
 
+    fn lex_hex_byte_escape(
+        &mut self,
+        esc_byte: usize,
+        esc_line: u32,
+        esc_col: u32,
+    ) -> DesignResult<char> {
+        let code = self.read_exact_hex_digits(2, esc_byte, esc_line, esc_col, "\\xHH")?;
+        Ok(char::from(code as u8))
+    }
+
+    fn read_exact_hex_digits(
+        &mut self,
+        count: usize,
+        esc_byte: usize,
+        esc_line: u32,
+        esc_col: u32,
+        label: &str,
+    ) -> DesignResult<u32> {
+        let hex_start = self.pos;
+        for _ in 0..count {
+            match self.bytes.get(self.pos) {
+                Some(&b) if b.is_ascii_hexdigit() => self.advance_ascii(),
+                Some(_) => {
+                    let end = self
+                        .peek_char()
+                        .map_or(self.pos, |ch| self.pos + ch.len_utf8());
+                    return Err(self.error(
+                        esc_line,
+                        esc_col,
+                        (esc_byte, end),
+                        format!("invalid hex digit in `{label}` escape"),
+                        None,
+                    ));
+                }
+                None => {
+                    return Err(self.error(
+                        esc_line,
+                        esc_col,
+                        (esc_byte, self.pos),
+                        format!("unterminated `{label}` escape"),
+                        None,
+                    ));
+                }
+            }
+        }
+        let hex = &self.src[hex_start..self.pos];
+        u32::from_str_radix(hex, 16).map_err(|_| {
+            self.error(
+                esc_line,
+                esc_col,
+                (esc_byte, self.pos),
+                format!("invalid hex value in `{label}` escape"),
+                None,
+            )
+        })
+    }
+
     fn lex_unicode_escape(
         &mut self,
         esc_byte: usize,
         esc_line: u32,
         esc_col: u32,
     ) -> DesignResult<char> {
-        if self.bytes.get(self.pos) != Some(&b'{') {
-            return Err(self.error(
-                esc_line,
-                esc_col,
-                (esc_byte, self.pos),
-                "expected `{` after `\\u` escape",
-                Some("write Unicode escapes as `\\u{1F600}`"),
-            ));
-        }
-        self.advance_ascii();
-        let hex_start = self.pos;
-        while let Some(&b) = self.bytes.get(self.pos) {
-            if b == b'}' {
-                break;
+        if self.bytes.get(self.pos) == Some(&b'{') {
+            self.advance_ascii();
+            let hex_start = self.pos;
+            while let Some(&b) = self.bytes.get(self.pos) {
+                if b == b'}' {
+                    break;
+                }
+                if !b.is_ascii_hexdigit() {
+                    let end = self
+                        .peek_char()
+                        .map_or(self.pos, |ch| self.pos + ch.len_utf8());
+                    return Err(self.error(
+                        esc_line,
+                        esc_col,
+                        (esc_byte, end),
+                        "invalid hex digit in `\\u{...}` escape",
+                        None,
+                    ));
+                }
+                self.advance_ascii();
             }
-            if !b.is_ascii_hexdigit() {
+            let hex_end = self.pos;
+            if self.bytes.get(self.pos) != Some(&b'}') {
                 return Err(self.error(
                     esc_line,
                     esc_col,
-                    (esc_byte, self.pos + 1),
-                    "invalid hex digit in `\\u{...}` escape",
-                    None,
+                    (esc_byte, self.pos),
+                    "unterminated `\\u{...}` escape",
+                    Some("close the escape with `}`"),
                 ));
             }
             self.advance_ascii();
+            let hex = &self.src[hex_start..hex_end];
+            if hex.is_empty() || hex.len() > 6 {
+                return Err(self.error(
+                    esc_line,
+                    esc_col,
+                    (esc_byte, self.pos),
+                    "unicode escape must contain 1 to 6 hex digits",
+                    None,
+                ));
+            }
+            let code = u32::from_str_radix(hex, 16).map_err(|_| {
+                self.error(
+                    esc_line,
+                    esc_col,
+                    (esc_byte, self.pos),
+                    format!("invalid unicode code point `\\u{{{hex}}}`"),
+                    None,
+                )
+            })?;
+            return char::from_u32(code).ok_or_else(|| {
+                self.error(
+                    esc_line,
+                    esc_col,
+                    (esc_byte, self.pos),
+                    format!("invalid unicode scalar value `\\u{{{hex}}}`"),
+                    None,
+                )
+            });
         }
-        let hex_end = self.pos;
-        if self.bytes.get(self.pos) != Some(&b'}') {
+
+        let code = self.read_exact_hex_digits(4, esc_byte, esc_line, esc_col, "\\uHHHH")?;
+        if (0xD800..=0xDBFF).contains(&code) {
+            if self.bytes.get(self.pos) == Some(&b'\\')
+                && self.bytes.get(self.pos + 1) == Some(&b'u')
+            {
+                self.advance_ascii();
+                self.advance_ascii();
+                let low = self.read_exact_hex_digits(4, esc_byte, esc_line, esc_col, "\\uHHHH")?;
+                if !(0xDC00..=0xDFFF).contains(&low) {
+                    return Err(self.error(
+                        esc_line,
+                        esc_col,
+                        (esc_byte, self.pos),
+                        format!("expected low surrogate after high surrogate `\\u{code:04X}`"),
+                        None,
+                    ));
+                }
+                let scalar = 0x10000 + (((code - 0xD800) << 10) | (low - 0xDC00));
+                return char::from_u32(scalar).ok_or_else(|| {
+                    self.error(
+                        esc_line,
+                        esc_col,
+                        (esc_byte, self.pos),
+                        format!("invalid surrogate pair `\\u{code:04X}\\u{low:04X}`"),
+                        None,
+                    )
+                });
+            }
             return Err(self.error(
                 esc_line,
                 esc_col,
                 (esc_byte, self.pos),
-                "unterminated `\\u{...}` escape",
-                Some("close the escape with `}`"),
+                format!("unpaired high surrogate `\\u{code:04X}`"),
+                Some("pair high surrogates with a low surrogate `\\uDC00`..`\\uDFFF`"),
             ));
         }
-        self.advance_ascii();
-        let hex = &self.src[hex_start..hex_end];
-        if hex.is_empty() || hex.len() > 6 {
+        if (0xDC00..=0xDFFF).contains(&code) {
             return Err(self.error(
                 esc_line,
                 esc_col,
                 (esc_byte, self.pos),
-                "unicode escape must contain 1 to 6 hex digits",
+                format!("unpaired low surrogate `\\u{code:04X}`"),
                 None,
             ));
         }
-        let code = u32::from_str_radix(hex, 16).map_err(|_| {
-            self.error(
-                esc_line,
-                esc_col,
-                (esc_byte, self.pos),
-                format!("invalid unicode code point `\\u{{{hex}}}`"),
-                None,
-            )
-        })?;
         char::from_u32(code).ok_or_else(|| {
             self.error(
                 esc_line,
                 esc_col,
                 (esc_byte, self.pos),
-                format!("invalid unicode scalar value `\\u{{{hex}}}`"),
+                format!("invalid unicode scalar value `\\u{code:04X}`"),
                 None,
             )
         })

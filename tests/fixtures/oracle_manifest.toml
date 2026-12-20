@@ -10,13 +10,13 @@ timeout_per_target_secs = 15
 provenance = "synthetic_kitchen_sink"
 blocking = true
 file = "tests/fixtures/kitchen_sink.fig"
-sha256 = "9cadd59349a4ad4a040cd3a3dc63ec28b3d50887ce2a8bc42adcd85c201970ae"
+sha256 = "ba6f0f154b4f688c5ab1f99edfe7fc6e8180577ba2ca662457ab75c617718e71"
 
 [suites.mode_override_ref]
 provenance = "synthetic_kitchen_sink"
 blocking = true
 file = "tests/fixtures/mode_override_ref.fig"
-sha256 = "362232b2ad6b1c4dafba55d6a29754dba4ec86a1be0587a64bc27ab301046a97"
+sha256 = "116c64f37f1e1e3c022060973b932850baf6c58d9a46c83168cd97fa65297df4"
 
 [suites.akort_suite]
 provenance = "absent_unverified"
@@ -33,7 +33,7 @@ file = "tests/fixtures/kitchen_sink.fig"
 node_id = "100:7"
 width = 640
 height = 480
-sha256 = "9cadd59349a4ad4a040cd3a3dc63ec28b3d50887ce2a8bc42adcd85c201970ae"
+sha256 = "ba6f0f154b4f688c5ab1f99edfe7fc6e8180577ba2ca662457ab75c617718e71"
 
 [[targets]]
 name = "blends-and-paints"
@@ -44,7 +44,7 @@ file = "tests/fixtures/kitchen_sink.fig"
 node_id = "100:30"
 width = 640
 height = 480
-sha256 = "9cadd59349a4ad4a040cd3a3dc63ec28b3d50887ce2a8bc42adcd85c201970ae"
+sha256 = "ba6f0f154b4f688c5ab1f99edfe7fc6e8180577ba2ca662457ab75c617718e71"
 
 [[targets]]
 name = "effects-and-text"
@@ -52,10 +52,10 @@ suite = "kitchen_sink"
 provenance = "synthetic_kitchen_sink"
 blocking = true
 file = "tests/fixtures/kitchen_sink.fig"
-node_id = "100:68"
+node_id = "100:72"
 width = 640
 height = 480
-sha256 = "9cadd59349a4ad4a040cd3a3dc63ec28b3d50887ce2a8bc42adcd85c201970ae"
+sha256 = "ba6f0f154b4f688c5ab1f99edfe7fc6e8180577ba2ca662457ab75c617718e71"
 
 [[targets]]
 name = "layout-and-grid"
@@ -63,10 +63,10 @@ suite = "kitchen_sink"
 provenance = "synthetic_kitchen_sink"
 blocking = true
 file = "tests/fixtures/kitchen_sink.fig"
-node_id = "100:84"
+node_id = "100:88"
 width = 640
 height = 480
-sha256 = "9cadd59349a4ad4a040cd3a3dc63ec28b3d50887ce2a8bc42adcd85c201970ae"
+sha256 = "ba6f0f154b4f688c5ab1f99edfe7fc6e8180577ba2ca662457ab75c617718e71"
 
 [[targets]]
 name = "components-and-tokens"
@@ -74,10 +74,10 @@ suite = "kitchen_sink"
 provenance = "synthetic_kitchen_sink"
 blocking = true
 file = "tests/fixtures/kitchen_sink.fig"
-node_id = "100:108"
+node_id = "100:112"
 width = 640
 height = 480
-sha256 = "9cadd59349a4ad4a040cd3a3dc63ec28b3d50887ce2a8bc42adcd85c201970ae"
+sha256 = "ba6f0f154b4f688c5ab1f99edfe7fc6e8180577ba2ca662457ab75c617718e71"
 
 [[targets]]
 name = "theme-dark"
@@ -85,10 +85,14 @@ suite = "mode_override_ref"
 provenance = "synthetic_kitchen_sink"
 blocking = true
 file = "tests/fixtures/mode_override_ref.fig"
-node_id = "200:3"
+node_id = "200:12"
 width = 480
 height = 320
-sha256 = "362232b2ad6b1c4dafba55d6a29754dba4ec86a1be0587a64bc27ab301046a97"
+sha256 = "116c64f37f1e1e3c022060973b932850baf6c58d9a46c83168cd97fa65297df4"
+input_file = "tests/fixtures/mode_override_ref.fig"
+input_node_id = "200:24"
+mode_collection = "Theme"
+mode = "dark"
 
 [[targets]]
 name = "theme-light"
@@ -96,10 +100,14 @@ suite = "mode_override_ref"
 provenance = "synthetic_kitchen_sink"
 blocking = true
 file = "tests/fixtures/mode_override_ref.fig"
-node_id = "200:9"
+node_id = "200:18"
 width = 480
 height = 320
-sha256 = "362232b2ad6b1c4dafba55d6a29754dba4ec86a1be0587a64bc27ab301046a97"
+sha256 = "116c64f37f1e1e3c022060973b932850baf6c58d9a46c83168cd97fa65297df4"
+input_file = "tests/fixtures/mode_override_ref.fig"
+input_node_id = "200:24"
+mode_collection = "Theme"
+mode = "light"
 
 [[targets]]
 name = "instance-override"
@@ -107,7 +115,12 @@ suite = "mode_override_ref"
 provenance = "synthetic_kitchen_sink"
 blocking = true
 file = "tests/fixtures/mode_override_ref.fig"
-node_id = "200:15"
+node_id = "200:30"
 width = 480
 height = 320
-sha256 = "362232b2ad6b1c4dafba55d6a29754dba4ec86a1be0587a64bc27ab301046a97"
+sha256 = "116c64f37f1e1e3c022060973b932850baf6c58d9a46c83168cd97fa65297df4"
+input_file = "tests/fixtures/mode_override_ref.fig"
+input_node_id = "200:37"
+override_target = "RefButton-Override"
+override_fill = "#059669"
+override_text = "Overridden Copy"

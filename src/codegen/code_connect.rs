@@ -1,5 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use serde::Serialize;
+
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     AkDesignDocument, CodeConnectEntry, CodeConnectLabel, McpToolResult, NodeId, OccurrenceId,
@@ -188,6 +190,14 @@ pub fn collect_subtree_code_connect(
     Ok(out)
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct McpCodeConnectWireEntry<'a> {
+    source: &'a str,
+    component_name: &'a str,
+    label: &'a str,
+}
+
 pub fn get_code_connect_map_mcp(
     doc: &AkDesignDocument,
     node_ids: Option<&[String]>,
@@ -208,7 +218,20 @@ pub fn get_code_connect_map_mcp(
         }
         lines.join("\n")
     };
+    let wire_map: BTreeMap<&str, McpCodeConnectWireEntry<'_>> = map
+        .iter()
+        .map(|(node_id, entry)| {
+            (
+                node_id.as_str(),
+                McpCodeConnectWireEntry {
+                    source: entry.source.as_str(),
+                    component_name: entry.component_name.as_str(),
+                    label: format_code_connect_label(&entry.label),
+                },
+            )
+        })
+        .collect();
     let structured =
-        serde_json::to_value(&map).map_err(|err| DesignError::Internal(err.to_string()))?;
+        serde_json::to_value(&wire_map).map_err(|err| DesignError::Internal(err.to_string()))?;
     Ok(McpToolResult::ok(summary, structured))
 }

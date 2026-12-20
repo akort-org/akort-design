@@ -3,13 +3,23 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::error::{DesignError, DesignResult};
 use crate::fs::FileDigest;
 use crate::ir::{
-    AkDesignDocument, EditPlan, FilePrecondition, ModuleKind, NodeId, NodeKind, NodeRecord,
-    ParsedModule, PlannedFileDelete, PlannedFileWrite, SourceId, SplitProject, WireGuid,
+    AkDesignDocument, AssetStore, EditPlan, FilePrecondition, ModuleKind, NodeId, NodeKind,
+    NodeRecord, OverrideValue, Paint, PaintKind, ParseMode, ParsedModule, PlannedFileDelete,
+    PlannedFileWrite, SourceId, SplitProject, WireGuid,
 };
-use crate::split_io::split_import::merge_uses_preserving_aliases;
+use crate::lang::parser::parse_source;
+use crate::linker::{
+    classify_module_path, sha256_hex, validate_folder_dag_edge, validate_rel_module_path,
+};
+use crate::split_io::split_import::{
+    build_component_name_index, has_extracted_ancestor, is_top_level_on_page,
+    merge_page_uses_preserving_ownership, merge_uses_preserving_aliases,
+    page_uses_need_alias_update, resolve_canonical_asset_sha256, resolve_component_target_module,
+    sanitized_asset_ext, should_extract_component,
+};
 use crate::split_io::{
-    check_source_size, disambiguate_filename, node_uses_tokens_or_styles, precondition_for,
-    require_existing_precondition, serialize_fig_envelope_sidecar,
+    check_source_size, disambiguate_filename, precondition_for, require_existing_precondition,
+    serialize_fig_envelope_sidecar,
 };
 use crate::traits::DesignFormatter;
 
@@ -29,8 +39,6 @@ struct SyncRouter<'a> {
     edited_doc: &'a AkDesignDocument,
     updated_modules: &'a mut BTreeMap<String, ParsedModule>,
     assigned_module: &'a mut BTreeMap<NodeId, String>,
-    active_page_id_to_module: &'a BTreeMap<NodeId, String>,
-    root_child_to_page_module: &'a BTreeMap<NodeId, String>,
     default_page_module: Option<String>,
     used_screen_names: BTreeSet<String>,
     used_component_names: BTreeSet<String>,
@@ -98,7 +106,7 @@ impl SyncRouter<'_> {
         rel_path
     }
 
-    fn route_new_node(&mut self, node_id: &NodeId, visiting: &mut BTreeSet<NodeId>) -> String {
+    fn route_descendant(&mut self, node_id: &NodeId, visiting: &mut BTreeSet<NodeId>) -> String {
         if let Some(existing) = self.assigned_module.get(node_id) {
             return existing.clone();
         }
@@ -106,29 +114,11 @@ impl SyncRouter<'_> {
             return self.ensure_default_page_module();
         }
 
-        let target = if let Some(node) = self.edited_doc.nodes.get(node_id) {
-            let inside_extracted = has_component_or_artboard_ancestor(self.edited_doc, node_id);
-            if !inside_extracted
-                && matches!(node.kind, NodeKind::Component | NodeKind::ComponentSet)
-            {
-                self.allocate_component_module(node)
-            } else if !inside_extracted && node.is_artboard {
-                self.allocate_screen_module(node)
-            } else if let Some(parent_id) = &node.parent {
-                if self.edited_doc.nodes.contains_key(parent_id) {
-                    self.route_new_node(parent_id, visiting)
-                } else if let Some(page_mod) = self.active_page_id_to_module.get(parent_id) {
-                    page_mod.clone()
-                } else if let Some(page_mod) = self.root_child_to_page_module.get(node_id) {
-                    page_mod.clone()
-                } else {
-                    self.ensure_default_page_module()
-                }
-            } else if let Some(page_mod) = self.root_child_to_page_module.get(node_id) {
-                page_mod.clone()
-            } else {
-                self.ensure_default_page_module()
-            }
+        let target = if let Some(node) = self.edited_doc.nodes.get(node_id)
+            && let Some(parent_id) = &node.parent
+            && self.edited_doc.nodes.contains_key(parent_id)
+        {
+            self.route_descendant(parent_id, visiting)
         } else {
             self.ensure_default_page_module()
         };
@@ -145,6 +135,18 @@ pub fn sync_back(
     existing_digests: &BTreeMap<String, FileDigest>,
     formatter: &dyn DesignFormatter,
 ) -> DesignResult<EditPlan> {
+    sync_back_with_assets(edited_doc, project, None, existing_digests, formatter)
+}
+
+pub fn sync_back_with_assets(
+    edited_doc: &AkDesignDocument,
+    project: &SplitProject,
+    incoming_assets: Option<&AssetStore>,
+    existing_digests: &BTreeMap<String, FileDigest>,
+    formatter: &dyn DesignFormatter,
+) -> DesignResult<EditPlan> {
+    validate_manifest_and_edited_pages(edited_doc, project)?;
+
     let index = build_project_index(project);
     let existing_module_paths: BTreeSet<String> = project.modules.keys().cloned().collect();
     let preservation_ref = (edited_doc.preserved.is_some() || project.preservation.is_some())
@@ -159,6 +161,7 @@ pub fn sync_back(
         if module.kind == ModuleKind::Theme {
             continue;
         }
+        module.document.color_profile = edited_doc.color_profile;
         module.document.nodes.clear();
         module.document.pages.clear();
         module.document.collections.clear();
@@ -169,6 +172,7 @@ pub fn sync_back(
     let mut active_page_id_to_module: BTreeMap<NodeId, String> = BTreeMap::new();
     let mut root_child_to_page_module: BTreeMap<NodeId, String> = BTreeMap::new();
     let mut claimed_page_modules: BTreeSet<String> = BTreeSet::new();
+    let mut new_page_paths: Vec<String> = Vec::with_capacity(edited_doc.pages.len());
 
     for (idx, page) in edited_doc.pages.iter().enumerate() {
         let target_path = if let Some(path) = index.page_id_to_module.get(&page.id) {
@@ -198,7 +202,12 @@ pub fn sync_back(
             rel_path
         };
 
-        claimed_page_modules.insert(target_path.clone());
+        if !claimed_page_modules.insert(target_path.clone()) {
+            return Err(DesignError::Validation(format!(
+                "multiple pages map to the same page module `{target_path}`"
+            )));
+        }
+        new_page_paths.push(target_path.clone());
         active_page_id_to_module.insert(page.id.clone(), target_path.clone());
         for root_id in &page.root_children {
             root_child_to_page_module
@@ -210,48 +219,82 @@ pub fn sync_back(
         }
     }
 
-    let mut assigned_module: BTreeMap<NodeId, String> = BTreeMap::new();
-    for (node_id, node) in &edited_doc.nodes {
-        let matched = node
-            .source_id
-            .as_ref()
-            .and_then(|sid| index.source_id_to_module.get(sid))
-            .or_else(|| index.node_id_to_module.get(node_id))
-            .or_else(|| {
-                node.wire_guid
-                    .and_then(|wg| index.wire_guid_to_module.get(&wg))
-            })
-            .or_else(|| {
-                edited_doc
-                    .preserved
-                    .as_ref()
-                    .and_then(|p| p.source_to_wire.get(node_id))
-                    .and_then(|wg| index.wire_guid_to_module.get(wg))
-            });
-        if let Some(path) = matched {
-            assigned_module.insert(node_id.clone(), path.clone());
-        }
-    }
-
     let default_page_module = index
         .page_modules
         .first()
         .cloned()
         .or_else(|| active_page_id_to_module.values().next().cloned());
 
+    let mut assigned_module: BTreeMap<NodeId, String> = BTreeMap::new();
+    let mut promoted_section_components: BTreeMap<NodeId, NodeId> = BTreeMap::new();
     {
         let mut router = SyncRouter {
             edited_doc,
             updated_modules: &mut updated_modules,
             assigned_module: &mut assigned_module,
-            active_page_id_to_module: &active_page_id_to_module,
-            root_child_to_page_module: &root_child_to_page_module,
             default_page_module,
             used_screen_names,
             used_component_names,
             used_page_names,
             preservation_ref: preservation_ref.clone(),
         };
+
+        // Phase 1: route extraction roots (components, top-level artboards) and top-level page roots.
+        for (node_id, node) in &edited_doc.nodes {
+            let inside_extracted = has_extracted_ancestor(edited_doc, node_id);
+            let existing = lookup_existing_module(node_id, node, edited_doc, &index);
+            if !inside_extracted && should_extract_component(edited_doc, node_id) {
+                if !is_top_level_on_page(edited_doc, node_id)
+                    && let Some(parent_id) = &node.parent
+                    && edited_doc.nodes.contains_key(parent_id)
+                {
+                    promoted_section_components.insert(node_id.clone(), parent_id.clone());
+                }
+                let target = existing
+                    .filter(|p| {
+                        router
+                            .updated_modules
+                            .get(*p)
+                            .is_some_and(|m| m.kind == ModuleKind::Component)
+                    })
+                    .cloned()
+                    .unwrap_or_else(|| router.allocate_component_module(node));
+                router.assigned_module.insert(node_id.clone(), target);
+            } else if !inside_extracted
+                && node.is_artboard
+                && is_top_level_on_page(edited_doc, node_id)
+            {
+                let target = existing
+                    .filter(|p| {
+                        router
+                            .updated_modules
+                            .get(*p)
+                            .is_some_and(|m| m.kind == ModuleKind::Screen)
+                    })
+                    .cloned()
+                    .unwrap_or_else(|| router.allocate_screen_module(node));
+                router.assigned_module.insert(node_id.clone(), target);
+            } else if is_top_level_on_page(edited_doc, node_id) {
+                let target = node
+                    .parent
+                    .as_ref()
+                    .and_then(|pid| active_page_id_to_module.get(pid))
+                    .or_else(|| root_child_to_page_module.get(node_id))
+                    .or_else(|| {
+                        existing.filter(|p| {
+                            router
+                                .updated_modules
+                                .get(*p)
+                                .is_some_and(|m| m.kind == ModuleKind::Page)
+                        })
+                    })
+                    .cloned()
+                    .unwrap_or_else(|| router.ensure_default_page_module());
+                router.assigned_module.insert(node_id.clone(), target);
+            }
+        }
+
+        // Phase 2: migrate every child/descendant node to its edited parent's assigned module.
         let unrouted_ids: Vec<NodeId> = edited_doc
             .nodes
             .keys()
@@ -260,7 +303,7 @@ pub fn sync_back(
             .collect();
         for node_id in unrouted_ids {
             let mut visiting = BTreeSet::new();
-            router.route_new_node(&node_id, &mut visiting);
+            router.route_descendant(&node_id, &mut visiting);
         }
     }
 
@@ -272,7 +315,40 @@ pub fn sync_back(
             if let Some(sid) = &node.source_id {
                 assigned_source_to_module.insert(sid.as_str().to_owned(), path.clone());
             }
-            module.document.nodes.insert(node_id.clone(), node.clone());
+            let mut cloned = node.clone();
+            if matches!(module.kind, ModuleKind::Screen | ModuleKind::Component)
+                && (cloned
+                    .parent
+                    .as_ref()
+                    .is_some_and(|pid| active_page_id_to_module.contains_key(pid))
+                    || promoted_section_components.contains_key(node_id))
+            {
+                cloned.parent = None;
+            }
+            module.document.nodes.insert(node_id.clone(), cloned);
+        }
+    }
+
+    if !promoted_section_components.is_empty() {
+        let mut listed_roots: BTreeSet<NodeId> = updated_modules
+            .values()
+            .flat_map(|m| m.document.pages.iter())
+            .flat_map(|p| p.root_children.iter().cloned())
+            .collect();
+        for (comp_id, former_parent_id) in &promoted_section_components {
+            if let Some(parent_mod_path) = assigned_module.get(former_parent_id).cloned()
+                && let Some(parent_mod) = updated_modules.get_mut(&parent_mod_path)
+            {
+                if let Some(former_parent) = parent_mod.document.nodes.get_mut(former_parent_id) {
+                    former_parent.children.retain(|c| c != comp_id);
+                }
+                if parent_mod.kind == ModuleKind::Page
+                    && listed_roots.insert(comp_id.clone())
+                    && let Some(page) = parent_mod.document.pages.first_mut()
+                {
+                    page.root_children.push(comp_id.clone());
+                }
+            }
         }
     }
 
@@ -387,15 +463,10 @@ pub fn sync_back(
             .retain(|decl| !deleted_paths.contains(&decl.module_path));
     }
 
-    let token_module_path = updated_modules
-        .iter()
-        .find(|(_, m)| m.kind == ModuleKind::Token)
-        .map(|(p, _)| p.clone());
     wire_sync_uses(
         &mut updated_modules,
         &assigned_module,
         &assigned_source_to_module,
-        token_module_path.as_deref(),
     );
 
     validate_merged_modules(&updated_modules)?;
@@ -415,7 +486,21 @@ pub fn sync_back(
             continue;
         }
         let formatted = formatter.format_module(module)?;
+        let has_content = !module.document.nodes.is_empty()
+            || !module.document.pages.is_empty()
+            || !module.document.collections.is_empty()
+            || !module.document.styles.is_empty()
+            || !module.document.code_connect.is_empty()
+            || !module.uses.is_empty();
+        if has_content && formatted.trim().is_empty() {
+            return Err(DesignError::Validation(format!(
+                "formatter produced empty output for non-empty module `{rel_path}`"
+            )));
+        }
         check_source_size(formatted.len(), "MAX_SOURCE_BYTES")?;
+        if !formatted.trim_start().starts_with('{') {
+            parse_source(&formatted, Some(rel_path), ParseMode::Strict)?;
+        }
         let precondition = if existing_module_paths.contains(rel_path) {
             require_existing_precondition(rel_path, existing_digests)?
         } else {
@@ -425,6 +510,24 @@ pub fn sync_back(
             rel_path: rel_path.clone(),
             contents: formatted.into_bytes(),
             precondition,
+        });
+    }
+
+    new_page_paths.retain(|p| !deleted_paths.contains(p));
+    let desired_color_profile = Some(edited_doc.color_profile);
+    if project.manifest.pages != new_page_paths
+        || project.manifest.color_profile != desired_color_profile
+    {
+        let mut updated_manifest = project.manifest.clone();
+        updated_manifest.pages = new_page_paths;
+        updated_manifest.color_profile = desired_color_profile;
+        let manifest_toml = toml::to_string_pretty(&updated_manifest).map_err(|err| {
+            DesignError::Codec(format!("failed to serialize akdesign.toml: {err}"))
+        })?;
+        writes.push(PlannedFileWrite {
+            rel_path: "akdesign.toml".to_owned(),
+            contents: manifest_toml.into_bytes(),
+            precondition: precondition_for("akdesign.toml", existing_digests),
         });
     }
 
@@ -447,6 +550,50 @@ pub fn sync_back(
         });
     }
 
+    if let Some(store) = incoming_assets {
+        let preserved_ref = edited_doc
+            .preserved
+            .as_ref()
+            .or(project.preservation.as_ref());
+        let mut planned_assets: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        for (key, bytes) in &store.blobs {
+            let meta = store.meta.get(key);
+            let canonical_sha = resolve_canonical_asset_sha256(key, bytes, meta, preserved_ref)?;
+            let ext = sanitized_asset_ext(meta);
+            let rel_path = format!("assets/{canonical_sha}.{ext}");
+            let content_sha = sha256_hex(bytes);
+
+            if project.assets.get(&canonical_sha) == Some(bytes.as_slice())
+                || project.assets.get(key) == Some(bytes.as_slice())
+            {
+                continue;
+            }
+            if let Some(existing) = existing_digests.get(&rel_path) {
+                if existing.sha256 == canonical_sha || existing.sha256 == content_sha {
+                    continue;
+                }
+                return Err(DesignError::Validation(format!(
+                    "incoming asset `{rel_path}` conflicts with existing file digest `{}`",
+                    existing.sha256
+                )));
+            }
+            if let Some(prev) = planned_assets.get(&rel_path) {
+                if prev != bytes {
+                    return Err(DesignError::Validation(format!(
+                        "conflicting incoming assets map to `{rel_path}`"
+                    )));
+                }
+                continue;
+            }
+            planned_assets.insert(rel_path.clone(), bytes.clone());
+            writes.push(PlannedFileWrite {
+                rel_path,
+                contents: bytes.clone(),
+                precondition: FilePrecondition::Absent,
+            });
+        }
+    }
+
     writes.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
     deletes.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
 
@@ -460,14 +607,164 @@ pub fn sync_back(
     })
 }
 
+fn validate_manifest_and_edited_pages(
+    edited_doc: &AkDesignDocument,
+    project: &SplitProject,
+) -> DesignResult<()> {
+    let mut seen_manifest_page_modules: BTreeSet<&str> = BTreeSet::new();
+    for entry in &project.manifest.pages {
+        if entry.trim().is_empty() {
+            return Err(DesignError::Validation(
+                "empty page entry in project manifest".to_owned(),
+            ));
+        }
+        if entry.contains('/') || entry.ends_with(".akdesign") {
+            validate_rel_module_path(entry)
+                .map_err(|err| DesignError::Validation(err.to_string()))?;
+        }
+        let matched_rel_path: Option<&str> =
+            if let Some((path, module)) = project.modules.get_key_value(entry) {
+                if module.kind != ModuleKind::Page {
+                    return Err(DesignError::Validation(format!(
+                        "manifest page entry `{entry}` has kind {:?}, expected Page",
+                        module.kind
+                    )));
+                }
+                Some(path.as_str())
+            } else {
+                project
+                    .modules
+                    .iter()
+                    .find(|(_, m)| {
+                        m.kind == ModuleKind::Page
+                            && m.document
+                                .pages
+                                .iter()
+                                .any(|p| p.id.as_str() == entry.as_str() || p.name == *entry)
+                    })
+                    .map(|(path, _)| path.as_str())
+            };
+        let Some(rel_path) = matched_rel_path else {
+            return Err(DesignError::Validation(format!(
+                "manifest page entry `{entry}` does not match any page module in split project"
+            )));
+        };
+        if !seen_manifest_page_modules.insert(rel_path) {
+            return Err(DesignError::Validation(format!(
+                "duplicate page entry `{entry}` resolving to `{rel_path}` in project manifest"
+            )));
+        }
+    }
+
+    let mut seen_page_ids: BTreeSet<&NodeId> = BTreeSet::new();
+    let mut seen_root_children: BTreeSet<&NodeId> = BTreeSet::new();
+    for page in &edited_doc.pages {
+        if !seen_page_ids.insert(&page.id) {
+            return Err(DesignError::Validation(format!(
+                "duplicate page id `{}` in edited document",
+                page.id
+            )));
+        }
+        for root_id in &page.root_children {
+            if !seen_root_children.insert(root_id) {
+                return Err(DesignError::Validation(format!(
+                    "duplicate or shared page root_children entry `{root_id}` in page `{}`",
+                    page.id
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn lookup_existing_module<'a>(
+    node_id: &NodeId,
+    node: &NodeRecord,
+    edited_doc: &AkDesignDocument,
+    index: &'a ProjectIndex,
+) -> Option<&'a String> {
+    node.source_id
+        .as_ref()
+        .and_then(|sid| index.source_id_to_module.get(sid))
+        .or_else(|| index.node_id_to_module.get(node_id))
+        .or_else(|| {
+            node.wire_guid
+                .and_then(|wg| index.wire_guid_to_module.get(&wg))
+        })
+        .or_else(|| {
+            edited_doc
+                .preserved
+                .as_ref()
+                .and_then(|p| p.source_to_wire.get(node_id))
+                .and_then(|wg| index.wire_guid_to_module.get(wg))
+        })
+}
+
 pub fn validate_merged_modules(modules: &BTreeMap<String, ParsedModule>) -> DesignResult<()> {
     let mut all_nodes: BTreeMap<&NodeId, (&str, &NodeRecord)> = BTreeMap::new();
     let mut seen_source_ids: BTreeMap<&SourceId, (&str, &NodeId)> = BTreeMap::new();
-    let mut all_page_ids: BTreeSet<&NodeId> = BTreeSet::new();
+    let mut all_page_ids: BTreeMap<&NodeId, &str> = BTreeMap::new();
 
     for (rel_path, module) in modules {
+        match module.kind {
+            ModuleKind::Token => {
+                if !module.document.nodes.is_empty() || !module.document.pages.is_empty() {
+                    return Err(DesignError::Validation(format!(
+                        "token module `{rel_path}` must not contain nodes or pages"
+                    )));
+                }
+            }
+            ModuleKind::Component => {
+                for node in module.document.nodes.values() {
+                    if node.is_artboard {
+                        return Err(DesignError::Validation(format!(
+                            "component module `{rel_path}` must not contain artboard `{}`",
+                            node.id
+                        )));
+                    }
+                }
+            }
+            ModuleKind::Screen => {
+                if !module.document.collections.is_empty() || !module.document.styles.is_empty() {
+                    return Err(DesignError::Validation(format!(
+                        "screen module `{rel_path}` must not contain token collections or styles"
+                    )));
+                }
+                for node in module.document.nodes.values() {
+                    if node.parent.is_none()
+                        && matches!(node.kind, NodeKind::Component | NodeKind::ComponentSet)
+                    {
+                        return Err(DesignError::Validation(format!(
+                            "screen module `{rel_path}` must not contain top-level component `{}`",
+                            node.id
+                        )));
+                    }
+                }
+            }
+            ModuleKind::Theme | ModuleKind::Page | ModuleKind::SingleFile => {}
+        }
+
+        for use_decl in &module.uses {
+            let target_kind = if let Some(target_mod) = modules.get(&use_decl.module_path) {
+                Some(target_mod.kind)
+            } else if module.kind != ModuleKind::SingleFile {
+                classify_module_path(&use_decl.module_path, false).ok()
+            } else {
+                None
+            };
+            if let Some(to_kind) = target_kind {
+                validate_folder_dag_edge(module.kind, to_kind, rel_path, &use_decl.module_path)
+                    .map_err(|err| DesignError::Validation(err.to_string()))?;
+            }
+        }
+
         for page in &module.document.pages {
-            all_page_ids.insert(&page.id);
+            if let Some(prev_mod) = all_page_ids.insert(&page.id, rel_path.as_str()) {
+                return Err(DesignError::Validation(format!(
+                    "duplicate page id `{}` across `{prev_mod}` and `{rel_path}`",
+                    page.id
+                )));
+            }
         }
         for (node_id, node) in &module.document.nodes {
             if &node.id != node_id {
@@ -489,6 +786,13 @@ pub fn validate_merged_modules(modules: &BTreeMap<String, ParsedModule>) -> Desi
                     "duplicate SourceId `{sid}` across `{prev_mod}` (`{prev_id}`) and `{rel_path}` (`{node_id}`)"
                 )));
             }
+        }
+    }
+
+    let mut import_state: BTreeMap<&str, u8> = BTreeMap::new();
+    for rel_path in modules.keys() {
+        if import_state.get(rel_path.as_str()).copied().unwrap_or(0) == 0 {
+            detect_module_import_cycle(rel_path.as_str(), modules, &mut import_state)?;
         }
     }
 
@@ -520,7 +824,7 @@ pub fn validate_merged_modules(modules: &BTreeMap<String, ParsedModule>) -> Desi
                         "node `{node_id}` points to parent `{parent_id}` which does not list it in children"
                     )));
                 }
-            } else if !all_page_ids.contains(parent_id) {
+            } else if !all_page_ids.contains_key(parent_id) {
                 return Err(DesignError::Validation(format!(
                     "dangling parent reference `{parent_id}` on node `{node_id}` (`{rel_path}`)"
                 )));
@@ -554,7 +858,7 @@ pub fn validate_merged_modules(modules: &BTreeMap<String, ParsedModule>) -> Desi
         for (node_id, node) in &module.document.nodes {
             if node.kind == NodeKind::Instance
                 && let Some(comp_id) = &node.component_id
-                && !instance_component_resolves(comp_id, module, modules, &all_nodes)
+                && resolve_instance_component_id(comp_id, module, modules, &all_nodes).is_none()
             {
                 return Err(DesignError::Validation(format!(
                     "dangling instance component_id `{comp_id}` on node `{node_id}` (`{rel_path}`)"
@@ -563,6 +867,46 @@ pub fn validate_merged_modules(modules: &BTreeMap<String, ParsedModule>) -> Desi
         }
     }
 
+    let mut comp_edges: BTreeMap<&NodeId, BTreeSet<&NodeId>> = BTreeMap::new();
+    for (&comp_id, &(_, comp_node)) in &all_nodes {
+        if !matches!(comp_node.kind, NodeKind::Component | NodeKind::ComponentSet) {
+            continue;
+        }
+        let edges = comp_edges.entry(comp_id).or_default();
+        let mut seen_sub: BTreeSet<&NodeId> = BTreeSet::from([comp_id]);
+        let mut stack: Vec<&NodeId> = comp_node.children.iter().collect();
+        while let Some(desc_id) = stack.pop() {
+            if !seen_sub.insert(desc_id) {
+                continue;
+            }
+            let Some(&(desc_mod_path, desc_node)) = all_nodes.get(desc_id) else {
+                continue;
+            };
+            if matches!(desc_node.kind, NodeKind::Component | NodeKind::ComponentSet) {
+                edges.insert(desc_id);
+            }
+            if desc_node.kind == NodeKind::Instance
+                && let Some(raw_target) = &desc_node.component_id
+                && let Some(desc_mod) = modules.get(desc_mod_path)
+                && let Some(target_comp_id) =
+                    resolve_instance_component_id(raw_target, desc_mod, modules, &all_nodes)
+            {
+                edges.insert(target_comp_id);
+            }
+            for child_id in &desc_node.children {
+                stack.push(child_id);
+            }
+        }
+    }
+
+    let mut comp_state: BTreeMap<&NodeId, u8> = BTreeMap::new();
+    for &comp_id in comp_edges.keys() {
+        if comp_state.get(comp_id).copied().unwrap_or(0) == 0 {
+            detect_component_instancing_cycle(comp_id, &comp_edges, &mut comp_state)?;
+        }
+    }
+
+    let mut root_owner_page: BTreeMap<&NodeId, (&NodeId, &str)> = BTreeMap::new();
     for (rel_path, module) in modules {
         for page in &module.document.pages {
             let mut seen_roots: BTreeSet<&NodeId> = BTreeSet::new();
@@ -579,10 +923,66 @@ pub fn validate_merged_modules(modules: &BTreeMap<String, ParsedModule>) -> Desi
                         page.id
                     )));
                 }
+                if let Some((prev_page, prev_mod)) =
+                    root_owner_page.insert(root_id, (&page.id, rel_path.as_str()))
+                {
+                    return Err(DesignError::Validation(format!(
+                        "shared page root_children entry `{root_id}` across page `{prev_page}` (`{prev_mod}`) and page `{}` (`{rel_path}`)",
+                        page.id
+                    )));
+                }
             }
         }
     }
 
+    Ok(())
+}
+
+fn detect_module_import_cycle<'a>(
+    rel_path: &'a str,
+    modules: &'a BTreeMap<String, ParsedModule>,
+    state: &mut BTreeMap<&'a str, u8>,
+) -> DesignResult<()> {
+    state.insert(rel_path, 1);
+    if let Some(module) = modules.get(rel_path) {
+        for use_decl in &module.uses {
+            if let Some((dep_key, _)) = modules.get_key_value(use_decl.module_path.as_str()) {
+                match state.get(dep_key.as_str()).copied().unwrap_or(0) {
+                    1 => {
+                        return Err(DesignError::Validation(format!(
+                            "module import cycle detected involving `{dep_key}`"
+                        )));
+                    }
+                    0 => detect_module_import_cycle(dep_key.as_str(), modules, state)?,
+                    _ => {}
+                }
+            }
+        }
+    }
+    state.insert(rel_path, 2);
+    Ok(())
+}
+
+fn detect_component_instancing_cycle<'a>(
+    comp_id: &'a NodeId,
+    comp_edges: &BTreeMap<&'a NodeId, BTreeSet<&'a NodeId>>,
+    state: &mut BTreeMap<&'a NodeId, u8>,
+) -> DesignResult<()> {
+    state.insert(comp_id, 1);
+    if let Some(targets) = comp_edges.get(comp_id) {
+        for &target in targets {
+            match state.get(target).copied().unwrap_or(0) {
+                1 => {
+                    return Err(DesignError::Validation(format!(
+                        "component instancing cycle detected involving `{target}`"
+                    )));
+                }
+                0 => detect_component_instancing_cycle(target, comp_edges, state)?,
+                _ => {}
+            }
+        }
+    }
+    state.insert(comp_id, 2);
     Ok(())
 }
 
@@ -609,35 +1009,40 @@ fn detect_child_cycle<'a>(
     Ok(())
 }
 
-fn instance_component_resolves(
+fn resolve_instance_component_id<'a>(
     comp_id: &NodeId,
     owner_module: &ParsedModule,
-    modules: &BTreeMap<String, ParsedModule>,
-    all_nodes: &BTreeMap<&NodeId, (&str, &NodeRecord)>,
-) -> bool {
-    if let Some((_, target)) = all_nodes.get(comp_id)
+    modules: &'a BTreeMap<String, ParsedModule>,
+    all_nodes: &BTreeMap<&'a NodeId, (&'a str, &'a NodeRecord)>,
+) -> Option<&'a NodeId> {
+    if let Some((&resolved_id, (_, target))) = all_nodes.get_key_value(comp_id)
         && matches!(target.kind, NodeKind::Component | NodeKind::ComponentSet)
     {
-        return true;
+        return Some(resolved_id);
     }
-    if all_nodes.values().any(|(_, target)| {
+    if let Some((&resolved_id, _)) = all_nodes.iter().find(|(_, (_, target))| {
         matches!(target.kind, NodeKind::Component | NodeKind::ComponentSet)
             && target.source_id.as_ref().map(SourceId::as_str) == Some(comp_id.as_str())
     }) {
-        return true;
+        return Some(resolved_id);
     }
-    if let Some((alias, sym_name)) = comp_id.as_str().split_once('.')
+    let qualified = comp_id
+        .as_str()
+        .split_once("::")
+        .or_else(|| comp_id.as_str().split_once('.'));
+    if let Some((alias, sym_name)) = qualified
         && let Some(use_decl) = owner_module.uses.iter().find(|u| u.alias == alias)
         && let Some(target_mod) = modules.get(&use_decl.module_path)
-    {
-        return target_mod.document.nodes.values().any(|target| {
+        && let Some((target_id, _)) = target_mod.document.nodes.iter().find(|(_, target)| {
             matches!(target.kind, NodeKind::Component | NodeKind::ComponentSet)
                 && (target.name == sym_name
                     || target.id.as_str() == sym_name
                     || target.source_id.as_ref().map(SourceId::as_str) == Some(sym_name))
-        });
+        })
+    {
+        return Some(target_id);
     }
-    false
+    None
 }
 
 fn build_project_index(project: &SplitProject) -> ProjectIndex {
@@ -757,76 +1162,510 @@ fn new_empty_module(
     }
 }
 
-fn has_component_or_artboard_ancestor(doc: &AkDesignDocument, node_id: &NodeId) -> bool {
-    let mut visited = BTreeSet::new();
-    let mut current = doc.nodes.get(node_id).and_then(|n| n.parent.as_ref());
-    while let Some(parent_id) = current {
-        if !visited.insert(parent_id.clone()) {
-            break;
-        }
-        let Some(parent_node) = doc.nodes.get(parent_id) else {
-            break;
+struct TokenModuleIndex {
+    collection_to_mod: BTreeMap<String, String>,
+    collection_vars: BTreeMap<(String, String), String>,
+    var_to_mod: BTreeMap<String, Option<String>>,
+    style_to_mod: BTreeMap<String, String>,
+    fallback_token_mod: Option<String>,
+}
+
+impl TokenModuleIndex {
+    fn from_modules(modules: &BTreeMap<String, ParsedModule>) -> Self {
+        let mut index = Self {
+            collection_to_mod: BTreeMap::new(),
+            collection_vars: BTreeMap::new(),
+            var_to_mod: BTreeMap::new(),
+            style_to_mod: BTreeMap::new(),
+            fallback_token_mod: None,
         };
-        if matches!(
-            parent_node.kind,
-            NodeKind::Component | NodeKind::ComponentSet
-        ) || parent_node.is_artboard
-        {
-            return true;
+        for (rel_path, module) in modules {
+            if module.kind != ModuleKind::Token {
+                continue;
+            }
+            if index.fallback_token_mod.is_none() {
+                index.fallback_token_mod = Some(rel_path.clone());
+            }
+            for (col_key, col) in &module.document.collections {
+                index
+                    .collection_to_mod
+                    .entry(col_key.clone())
+                    .or_insert_with(|| rel_path.clone());
+                if !col.name.is_empty() {
+                    index
+                        .collection_to_mod
+                        .entry(col.name.clone())
+                        .or_insert_with(|| rel_path.clone());
+                }
+                for (var_key, var_def) in &col.variables {
+                    index
+                        .collection_vars
+                        .entry((col_key.clone(), var_key.clone()))
+                        .or_insert_with(|| rel_path.clone());
+                    if !col.name.is_empty() {
+                        index
+                            .collection_vars
+                            .entry((col.name.clone(), var_key.clone()))
+                            .or_insert_with(|| rel_path.clone());
+                    }
+                    if !var_def.name.is_empty() {
+                        index
+                            .collection_vars
+                            .entry((col_key.clone(), var_def.name.clone()))
+                            .or_insert_with(|| rel_path.clone());
+                        if !col.name.is_empty() {
+                            index
+                                .collection_vars
+                                .entry((col.name.clone(), var_def.name.clone()))
+                                .or_insert_with(|| rel_path.clone());
+                        }
+                    }
+                    record_bare_var(&mut index.var_to_mod, var_key, rel_path);
+                    if !var_def.name.is_empty() && var_def.name != *var_key {
+                        record_bare_var(&mut index.var_to_mod, &var_def.name, rel_path);
+                    }
+                }
+            }
+            for (style_key, style) in &module.document.styles {
+                index
+                    .style_to_mod
+                    .entry(style_key.clone())
+                    .or_insert_with(|| rel_path.clone());
+                if !style.name.is_empty() {
+                    index
+                        .style_to_mod
+                        .entry(style.name.clone())
+                        .or_insert_with(|| rel_path.clone());
+                }
+            }
         }
-        current = parent_node.parent.as_ref();
+        index
     }
-    false
+
+    fn lookup_exact_collection_var(&self, candidate: &str) -> Option<&str> {
+        let mut best: Option<(usize, &str)> = None;
+        for col_key in self.collection_to_mod.keys() {
+            if col_key.is_empty() {
+                continue;
+            }
+            let Some(var_part) = candidate
+                .strip_prefix(col_key.as_str())
+                .and_then(|tail| tail.strip_prefix('.'))
+            else {
+                continue;
+            };
+            if let Some(exact_mod) = self
+                .collection_vars
+                .get(&(col_key.clone(), var_part.to_owned()))
+                && best.is_none_or(|(len, _)| col_key.len() > len)
+            {
+                best = Some((col_key.len(), exact_mod.as_str()));
+            }
+        }
+        best.map(|(_, path)| path)
+    }
+
+    fn lookup_canonical_token(&self, candidate: &str) -> Option<&str> {
+        if let Some(exact) = self.lookup_exact_collection_var(candidate) {
+            return Some(exact);
+        }
+        let mut best_prefix: Option<(usize, &str)> = None;
+        for (col_key, mod_path) in &self.collection_to_mod {
+            if col_key.is_empty() {
+                continue;
+            }
+            if candidate
+                .strip_prefix(col_key.as_str())
+                .is_some_and(|tail| tail.starts_with('.'))
+                && best_prefix.is_none_or(|(len, _)| col_key.len() > len)
+            {
+                best_prefix = Some((col_key.len(), mod_path.as_str()));
+            }
+        }
+        if let Some((_, path)) = best_prefix {
+            return Some(path);
+        }
+        if let Some(Some(path)) = self.var_to_mod.get(candidate) {
+            return Some(path.as_str());
+        }
+        None
+    }
+}
+
+fn record_bare_var(
+    var_to_mod: &mut BTreeMap<String, Option<String>>,
+    var_name: &str,
+    rel_path: &str,
+) {
+    match var_to_mod.entry(var_name.to_owned()) {
+        std::collections::btree_map::Entry::Vacant(e) => {
+            e.insert(Some(rel_path.to_owned()));
+        }
+        std::collections::btree_map::Entry::Occupied(mut e) => {
+            if e.get()
+                .as_deref()
+                .is_some_and(|existing| existing != rel_path)
+            {
+                e.insert(None);
+            }
+        }
+    }
+}
+
+fn resolve_token_ref_target(
+    raw: &str,
+    existing_alias_to_path: &BTreeMap<String, String>,
+    token_index: &TokenModuleIndex,
+) -> (String, Option<String>) {
+    let clean = raw.strip_prefix('$').unwrap_or(raw);
+    if clean.is_empty() {
+        return (String::new(), None);
+    }
+    if let Some(path) = token_index.lookup_exact_collection_var(clean) {
+        return (clean.to_owned(), Some(path.to_owned()));
+    }
+    if let Some((prefix, rest)) = clean.split_once('.')
+        && let Some(alias_path) = existing_alias_to_path.get(prefix)
+    {
+        if let Some(found) = token_index.lookup_canonical_token(rest) {
+            return (rest.to_owned(), Some(found.to_owned()));
+        }
+        if alias_path.starts_with("tokens/") {
+            return (rest.to_owned(), Some(alias_path.clone()));
+        }
+    }
+    if let Some(found) = token_index.lookup_canonical_token(clean) {
+        return (clean.to_owned(), Some(found.to_owned()));
+    }
+    if let Some((_, rest)) = clean.split_once('.')
+        && let Some(found) = token_index.lookup_canonical_token(rest)
+    {
+        return (rest.to_owned(), Some(found.to_owned()));
+    }
+    (clean.to_owned(), token_index.fallback_token_mod.clone())
+}
+
+fn resolve_style_ref_target(
+    raw: &str,
+    existing_alias_to_path: &BTreeMap<String, String>,
+    token_index: &TokenModuleIndex,
+) -> (String, Option<String>) {
+    let clean = raw.strip_prefix('@').unwrap_or(raw);
+    if clean.is_empty() {
+        return (String::new(), None);
+    }
+    if let Some(path) = token_index.style_to_mod.get(clean) {
+        return (clean.to_owned(), Some(path.clone()));
+    }
+    if let Some((prefix, rest)) = clean.split_once('.')
+        && let Some(alias_path) = existing_alias_to_path.get(prefix)
+    {
+        if let Some(found) = token_index.style_to_mod.get(rest) {
+            return (rest.to_owned(), Some(found.clone()));
+        }
+        if alias_path.starts_with("tokens/") {
+            return (rest.to_owned(), Some(alias_path.clone()));
+        }
+    }
+    if let Some((_, rest)) = clean.split_once('.')
+        && let Some(found) = token_index.style_to_mod.get(rest)
+    {
+        return (rest.to_owned(), Some(found.clone()));
+    }
+    (clean.to_owned(), token_index.fallback_token_mod.clone())
+}
+
+fn collect_paint_token_modules(
+    paint: &Paint,
+    existing_alias_to_path: &BTreeMap<String, String>,
+    token_index: &TokenModuleIndex,
+    rel_path: &str,
+    needed_paths: &mut BTreeSet<String>,
+) {
+    match &paint.kind {
+        PaintKind::Solid {
+            token_ref: Some(tok),
+            ..
+        } => {
+            if let (_, Some(def_mod)) =
+                resolve_token_ref_target(tok, existing_alias_to_path, token_index)
+                && def_mod != rel_path
+            {
+                needed_paths.insert(def_mod);
+            }
+        }
+        PaintKind::GradientLinear { stops, .. }
+        | PaintKind::GradientRadial { stops, .. }
+        | PaintKind::GradientAngular { stops, .. }
+        | PaintKind::GradientDiamond { stops, .. } => {
+            for stop in stops {
+                if let Some(tok) = &stop.token_ref
+                    && let (_, Some(def_mod)) =
+                        resolve_token_ref_target(tok, existing_alias_to_path, token_index)
+                    && def_mod != rel_path
+                {
+                    needed_paths.insert(def_mod);
+                }
+            }
+        }
+        PaintKind::Solid {
+            token_ref: None, ..
+        }
+        | PaintKind::Image { .. }
+        | PaintKind::Pattern { .. }
+        | PaintKind::Video { .. }
+        | PaintKind::Custom { .. } => {}
+    }
+}
+
+fn collect_node_token_and_style_modules(
+    node: &NodeRecord,
+    existing_alias_to_path: &BTreeMap<String, String>,
+    token_index: &TokenModuleIndex,
+    rel_path: &str,
+    needed_paths: &mut BTreeSet<String>,
+) {
+    for val in node.variable_bindings.fields.values() {
+        if let (_, Some(def_mod)) =
+            resolve_token_ref_target(val, existing_alias_to_path, token_index)
+            && def_mod != rel_path
+        {
+            needed_paths.insert(def_mod);
+        }
+    }
+    for paint in &node.fills {
+        collect_paint_token_modules(
+            paint,
+            existing_alias_to_path,
+            token_index,
+            rel_path,
+            needed_paths,
+        );
+    }
+    for stroke in &node.strokes {
+        collect_paint_token_modules(
+            &stroke.paint,
+            existing_alias_to_path,
+            token_index,
+            rel_path,
+            needed_paths,
+        );
+    }
+    if let Some(text) = &node.text {
+        if let Some(tok) = &text.default_style.color_token
+            && let (_, Some(def_mod)) =
+                resolve_token_ref_target(tok, existing_alias_to_path, token_index)
+            && def_mod != rel_path
+        {
+            needed_paths.insert(def_mod);
+        }
+        for run in &text.runs {
+            if let Some(tok) = &run.style.color_token
+                && let (_, Some(def_mod)) =
+                    resolve_token_ref_target(tok, existing_alias_to_path, token_index)
+                && def_mod != rel_path
+            {
+                needed_paths.insert(def_mod);
+            }
+        }
+    }
+    for ov in &node.instance_overrides {
+        if let OverrideValue::Fills(paints) = &ov.value {
+            for paint in paints {
+                collect_paint_token_modules(
+                    paint,
+                    existing_alias_to_path,
+                    token_index,
+                    rel_path,
+                    needed_paths,
+                );
+            }
+        }
+    }
+    for col_name in node.pinned_modes.keys() {
+        if let Some(def_mod) = token_index
+            .collection_to_mod
+            .get(col_name)
+            .or(token_index.fallback_token_mod.as_ref())
+            && def_mod != rel_path
+        {
+            needed_paths.insert(def_mod.clone());
+        }
+    }
+    for style_val in node.style_refs.values() {
+        if let (_, Some(def_mod)) =
+            resolve_style_ref_target(style_val, existing_alias_to_path, token_index)
+            && def_mod != rel_path
+        {
+            needed_paths.insert(def_mod);
+        }
+    }
+}
+
+fn rewrite_token_ref_with_alias(
+    raw: &mut String,
+    existing_alias_to_path: &BTreeMap<String, String>,
+    token_index: &TokenModuleIndex,
+    path_to_alias: &BTreeMap<String, String>,
+) {
+    let (canonical, def_mod) = resolve_token_ref_target(raw, existing_alias_to_path, token_index);
+    if canonical.is_empty() {
+        return;
+    }
+    if let Some(mod_path) = def_mod
+        && let Some(alias) = path_to_alias.get(&mod_path)
+    {
+        *raw = format!("{alias}.{canonical}");
+    }
+}
+
+fn rewrite_style_ref_with_alias(
+    raw: &mut String,
+    existing_alias_to_path: &BTreeMap<String, String>,
+    token_index: &TokenModuleIndex,
+    path_to_alias: &BTreeMap<String, String>,
+) {
+    let (canonical, def_mod) = resolve_style_ref_target(raw, existing_alias_to_path, token_index);
+    if canonical.is_empty() {
+        return;
+    }
+    if let Some(mod_path) = def_mod
+        && let Some(alias) = path_to_alias.get(&mod_path)
+    {
+        *raw = format!("{alias}.{canonical}");
+    }
+}
+
+fn rewrite_paint_tokens_per_module(
+    paint: &mut Paint,
+    existing_alias_to_path: &BTreeMap<String, String>,
+    token_index: &TokenModuleIndex,
+    path_to_alias: &BTreeMap<String, String>,
+) {
+    match &mut paint.kind {
+        PaintKind::Solid {
+            token_ref: Some(tok),
+            ..
+        } => {
+            rewrite_token_ref_with_alias(tok, existing_alias_to_path, token_index, path_to_alias);
+        }
+        PaintKind::GradientLinear { stops, .. }
+        | PaintKind::GradientRadial { stops, .. }
+        | PaintKind::GradientAngular { stops, .. }
+        | PaintKind::GradientDiamond { stops, .. } => {
+            for stop in stops {
+                if let Some(tok) = &mut stop.token_ref {
+                    rewrite_token_ref_with_alias(
+                        tok,
+                        existing_alias_to_path,
+                        token_index,
+                        path_to_alias,
+                    );
+                }
+            }
+        }
+        PaintKind::Solid {
+            token_ref: None, ..
+        }
+        | PaintKind::Image { .. }
+        | PaintKind::Pattern { .. }
+        | PaintKind::Video { .. }
+        | PaintKind::Custom { .. } => {}
+    }
+}
+
+fn rewrite_node_tokens_and_styles_per_module(
+    node: &mut NodeRecord,
+    existing_alias_to_path: &BTreeMap<String, String>,
+    token_index: &TokenModuleIndex,
+    path_to_alias: &BTreeMap<String, String>,
+) {
+    for val in node.variable_bindings.fields.values_mut() {
+        rewrite_token_ref_with_alias(val, existing_alias_to_path, token_index, path_to_alias);
+    }
+    for paint in &mut node.fills {
+        rewrite_paint_tokens_per_module(paint, existing_alias_to_path, token_index, path_to_alias);
+    }
+    for stroke in &mut node.strokes {
+        rewrite_paint_tokens_per_module(
+            &mut stroke.paint,
+            existing_alias_to_path,
+            token_index,
+            path_to_alias,
+        );
+    }
+    if let Some(text) = &mut node.text {
+        if let Some(tok) = &mut text.default_style.color_token {
+            rewrite_token_ref_with_alias(tok, existing_alias_to_path, token_index, path_to_alias);
+        }
+        for run in &mut text.runs {
+            if let Some(tok) = &mut run.style.color_token {
+                rewrite_token_ref_with_alias(
+                    tok,
+                    existing_alias_to_path,
+                    token_index,
+                    path_to_alias,
+                );
+            }
+        }
+    }
+    for ov in &mut node.instance_overrides {
+        if let OverrideValue::Fills(paints) = &mut ov.value {
+            for paint in paints {
+                rewrite_paint_tokens_per_module(
+                    paint,
+                    existing_alias_to_path,
+                    token_index,
+                    path_to_alias,
+                );
+            }
+        }
+    }
+    for style_val in node.style_refs.values_mut() {
+        rewrite_style_ref_with_alias(
+            style_val,
+            existing_alias_to_path,
+            token_index,
+            path_to_alias,
+        );
+    }
 }
 
 fn wire_sync_uses(
     modules: &mut BTreeMap<String, ParsedModule>,
     node_to_module: &BTreeMap<NodeId, String>,
     source_to_module: &BTreeMap<String, String>,
-    token_module_path: Option<&str>,
 ) {
+    let component_name_to_module = build_component_name_index(modules);
+    let token_index = TokenModuleIndex::from_modules(modules);
+    let module_kinds: BTreeMap<String, ModuleKind> =
+        modules.iter().map(|(p, m)| (p.clone(), m.kind)).collect();
     let module_keys: Vec<String> = modules.keys().cloned().collect();
     for rel_path in module_keys {
         let Some(module) = modules.get(&rel_path) else {
             continue;
         };
-        if module.kind == ModuleKind::Token {
+        if matches!(module.kind, ModuleKind::Token | ModuleKind::Theme) {
             continue;
         }
-        let mut needed_paths: BTreeSet<String> = BTreeSet::new();
-        if let Some(tok_path) = token_module_path
-            && tok_path != rel_path
-            && module
-                .document
-                .nodes
-                .values()
-                .any(node_uses_tokens_or_styles)
-            && !module
-                .uses
-                .iter()
-                .any(|u| u.module_path.starts_with("tokens/"))
-        {
-            needed_paths.insert(tok_path.to_owned());
-        }
+        let existing_alias_to_path: BTreeMap<String, String> = module
+            .uses
+            .iter()
+            .map(|u| (u.alias.clone(), u.module_path.clone()))
+            .collect();
 
-        for node in module.document.nodes.values() {
-            if node.kind == NodeKind::Instance
-                && let Some(comp_id) = &node.component_id
-            {
-                let target_mod = node_to_module
-                    .get(comp_id)
-                    .or_else(|| source_to_module.get(comp_id.as_str()));
-                if let Some(path) = target_mod
-                    && path != &rel_path
+        let mut needed_paths: BTreeSet<String> = BTreeSet::new();
+        let mut instance_targets: Vec<(NodeId, String, String)> = Vec::new();
+        let mut owned_component_paths: BTreeSet<String> = BTreeSet::new();
+        let mut symbol_only_component_paths: BTreeSet<String> = BTreeSet::new();
+
+        // Preserve live Page -> Page composition imports.
+        if module.kind == ModuleKind::Page {
+            for decl in &module.uses {
+                if decl.module_path != rel_path
+                    && module_kinds.get(&decl.module_path) == Some(&ModuleKind::Page)
                 {
-                    needed_paths.insert(path.clone());
-                }
-            }
-            for child_id in &node.children {
-                if let Some(target_mod) = node_to_module.get(child_id)
-                    && target_mod != &rel_path
-                {
-                    needed_paths.insert(target_mod.clone());
+                    needed_paths.insert(decl.module_path.clone());
                 }
             }
         }
@@ -837,16 +1676,106 @@ fn wire_sync_uses(
                     && target_mod != &rel_path
                 {
                     needed_paths.insert(target_mod.clone());
+                    if module.kind == ModuleKind::Page
+                        && module_kinds.get(target_mod) == Some(&ModuleKind::Component)
+                    {
+                        owned_component_paths.insert(target_mod.clone());
+                    }
+                }
+            }
+        }
+
+        for (node_id, node) in &module.document.nodes {
+            collect_node_token_and_style_modules(
+                node,
+                &existing_alias_to_path,
+                &token_index,
+                &rel_path,
+                &mut needed_paths,
+            );
+            if node.kind == NodeKind::Instance
+                && let Some(comp_id) = &node.component_id
+                && let Some((target_mod, resolved_sym)) = resolve_component_target_module(
+                    comp_id,
+                    module,
+                    node_to_module,
+                    source_to_module,
+                    &component_name_to_module,
+                )
+                && target_mod != rel_path
+            {
+                needed_paths.insert(target_mod.clone());
+                if module.kind == ModuleKind::Page
+                    && module_kinds.get(&target_mod) == Some(&ModuleKind::Component)
+                    && !owned_component_paths.contains(&target_mod)
+                {
+                    symbol_only_component_paths.insert(target_mod.clone());
+                }
+                instance_targets.push((node_id.clone(), target_mod, resolved_sym));
+            }
+            for child_id in &node.children {
+                if let Some(target_mod) = node_to_module.get(child_id)
+                    && target_mod != &rel_path
+                {
+                    needed_paths.insert(target_mod.clone());
                 }
             }
         }
 
         if let Some(module_mut) = modules.get_mut(&rel_path) {
+            let had_stale = module_mut
+                .uses
+                .iter()
+                .any(|u| !needed_paths.contains(&u.module_path));
             let has_missing_use = needed_paths
                 .iter()
                 .any(|path| !module_mut.uses.iter().any(|u| &u.module_path == path));
-            if has_missing_use {
-                merge_uses_preserving_aliases(&mut module_mut.uses, &needed_paths);
+            let has_page_alias_mismatch = module_mut.kind == ModuleKind::Page
+                && page_uses_need_alias_update(
+                    &module_mut.uses,
+                    &owned_component_paths,
+                    &symbol_only_component_paths,
+                );
+            if had_stale {
+                module_mut
+                    .uses
+                    .retain(|u| needed_paths.contains(&u.module_path));
+            }
+            if has_missing_use || has_page_alias_mismatch {
+                if module_mut.kind == ModuleKind::Page {
+                    merge_page_uses_preserving_ownership(
+                        &mut module_mut.uses,
+                        &needed_paths,
+                        &owned_component_paths,
+                        &symbol_only_component_paths,
+                    );
+                } else {
+                    merge_uses_preserving_aliases(&mut module_mut.uses, &needed_paths);
+                }
+            }
+
+            let path_to_alias: BTreeMap<String, String> = module_mut
+                .uses
+                .iter()
+                .map(|u| (u.module_path.clone(), u.alias.clone()))
+                .collect();
+
+            for (inst_id, target_mod, resolved_sym) in instance_targets {
+                if let Some(alias) = path_to_alias.get(&target_mod)
+                    && let Some(node) = module_mut.document.nodes.get_mut(&inst_id)
+                    && let Some(comp_id) = &mut node.component_id
+                {
+                    *comp_id = NodeId::new(format!("{alias}.{resolved_sym}"));
+                }
+            }
+
+            for node in module_mut.document.nodes.values_mut() {
+                rewrite_node_tokens_and_styles_per_module(
+                    node,
+                    &existing_alias_to_path,
+                    &token_index,
+                    &path_to_alias,
+                );
             }
         }
     }

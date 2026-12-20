@@ -14,10 +14,10 @@ use crate::ir::{
     VariableValue, VectorData, is_valid_source_id, normalize_f32,
 };
 use crate::lang::formatter::{
-    IMPLICIT_PAGE_ID, IMPLICIT_PAGE_NAME, MISSING_ID_PREFIX, assign_missing_ids_with_map,
+    IMPLICIT_PAGE_ID, IMPLICIT_PAGE_NAME, MISSING_ID_PREFIX, assign_missing_ids_for_targets,
 };
 use crate::lang::lexer::{Token, TokenKind, lex};
-use crate::limits::{MAX_ARTBOARDS, MAX_AST_DEPTH, MAX_NODES};
+use crate::limits::{MAX_ARTBOARDS, MAX_AST_DEPTH, MAX_NODES, MAX_POLYGON_SIDES};
 
 pub fn parse_source(
     source: &str,
@@ -25,7 +25,16 @@ pub fn parse_source(
     mode: ParseMode,
 ) -> DesignResult<ParsedModule> {
     let tokens = lex(source, file)?;
+    let reserved_literals: BTreeSet<String> = tokens
+        .iter()
+        .filter_map(|t| match &t.kind {
+            TokenKind::StringLit(s) => Some(s.clone()),
+            TokenKind::Ident(s) if s.starts_with(MISSING_ID_PREFIX) => Some(s.clone()),
+            _ => None,
+        })
+        .collect();
     let parser = Parser {
+        source,
         tokens,
         pos: 0,
         file: file.map(ToOwned::to_owned),
@@ -34,6 +43,9 @@ pub fn parse_source(
         node_count: 0,
         artboard_count: 0,
         missing_counter: 0,
+        reserved_literals,
+        missing_node_ids: BTreeSet::new(),
+        missing_page_ids: BTreeSet::new(),
         seen_ids: BTreeSet::new(),
         doc: AkDesignDocument::default(),
         uses: Vec::new(),
@@ -50,7 +62,8 @@ pub fn parse_source(
     parser.parse_file()
 }
 
-struct Parser {
+struct Parser<'a> {
+    source: &'a str,
     tokens: Vec<Token>,
     pos: usize,
     file: Option<String>,
@@ -59,6 +72,9 @@ struct Parser {
     node_count: usize,
     artboard_count: usize,
     missing_counter: usize,
+    reserved_literals: BTreeSet<String>,
+    missing_node_ids: BTreeSet<NodeId>,
+    missing_page_ids: BTreeSet<NodeId>,
     seen_ids: BTreeSet<String>,
     doc: AkDesignDocument,
     uses: Vec<UseDecl>,
@@ -73,7 +89,7 @@ struct Parser {
     top_level_kinds: Vec<(NodeKind, bool)>,
 }
 
-impl Parser {
+impl<'a> Parser<'a> {
     fn parse_file(mut self) -> DesignResult<ParsedModule> {
         while !self.is_eof() {
             let tok = self.peek().clone();
@@ -119,8 +135,12 @@ impl Parser {
             });
         }
 
-        if self.missing_counter > 0 {
-            let remap = assign_missing_ids_with_map(&mut self.doc);
+        if !self.missing_node_ids.is_empty() || !self.missing_page_ids.is_empty() {
+            let remap = assign_missing_ids_for_targets(
+                &mut self.doc,
+                &self.missing_node_ids,
+                &self.missing_page_ids,
+            );
             if !remap.is_empty() {
                 self.apply_id_remap(&remap);
             }
@@ -282,7 +302,7 @@ impl Parser {
             "tokens" => {
                 self.parse_tokens_block()?;
             }
-            "theme-override" => {
+            "theme" | "theme-override" => {
                 self.has_theme_override = true;
                 self.parse_theme_override_block()?;
             }
@@ -419,11 +439,13 @@ impl Parser {
                 )
             })?;
             let var_name = self.expect_ident_or_string("token name")?;
-            self.expect_token(TokenKind::Eq, "`=`")?;
-            let default_val = self.parse_variable_value(var_type, &name)?;
 
             let mut values_by_mode = BTreeMap::new();
-            values_by_mode.insert(default_mode.clone(), default_val);
+            if self.peek().kind == TokenKind::Eq {
+                self.advance();
+                let default_val = self.parse_variable_value(var_type, &name)?;
+                values_by_mode.insert(default_mode.clone(), default_val);
+            }
             let mut description = None;
 
             while self.is_ident_or_string_attr_start() {
@@ -518,13 +540,15 @@ impl Parser {
         self.expect_token(TokenKind::LBrace, "`{`")?;
         self.enter_depth()?;
 
-        let mut entries: Vec<(Option<VariableType>, String, VariableValue)> = Vec::new();
+        let mut entries: Vec<(Option<VariableType>, String, VariableValue, Option<String>)> =
+            Vec::new();
         while !self.is_eof() && self.peek().kind != TokenKind::RBrace {
             if self.is_ident_or_string_attr_start() {
                 let name = self.expect_ident_or_string("token name")?;
                 self.expect_token(TokenKind::Eq, "`=`")?;
                 let val = self.parse_untyped_variable_value(&col_name)?;
-                entries.push((None, name, val));
+                let description = self.parse_optional_theme_description()?;
+                entries.push((None, name, val, description));
             } else {
                 let type_tok = self.peek().clone();
                 let type_kw = self.expect_ident("token type")?;
@@ -538,7 +562,8 @@ impl Parser {
                 let name = self.expect_ident_or_string("token name")?;
                 self.expect_token(TokenKind::Eq, "`=`")?;
                 let val = self.parse_variable_value(var_type, &col_name)?;
-                entries.push((Some(var_type), name, val));
+                let description = self.parse_optional_theme_description()?;
+                entries.push((Some(var_type), name, val, description));
             }
         }
 
@@ -564,7 +589,7 @@ impl Parser {
                 name: mode_name.clone(),
             });
         }
-        for (maybe_ty, var_name, val) in entries {
+        for (maybe_ty, var_name, val, description) in entries {
             let inferred_ty = maybe_ty.unwrap_or(match &val {
                 VariableValue::Color(_) => VariableType::Color,
                 VariableValue::Float(_) => VariableType::Float,
@@ -582,8 +607,25 @@ impl Parser {
                     description: None,
                 });
             var_def.values_by_mode.insert(mode_name.clone(), val);
+            if let Some(desc) = description {
+                var_def.description = Some(desc);
+            }
         }
         Ok(())
+    }
+
+    fn parse_optional_theme_description(&mut self) -> DesignResult<Option<String>> {
+        if self.prev_line() == self.peek().line
+            && matches!(&self.peek().kind, TokenKind::Ident(s) if s == "description")
+            && self.peek_at(1).kind == TokenKind::Eq
+            && matches!(self.peek_at(2).kind, TokenKind::StringLit(_))
+        {
+            self.advance();
+            self.advance();
+            Ok(Some(self.expect_string("token description")?))
+        } else {
+            Ok(None)
+        }
     }
 
     fn parse_variable_value(
@@ -615,7 +657,7 @@ impl Parser {
             }
             _ => match var_type {
                 VariableType::Color => {
-                    let c = self.expect_hex_color()?;
+                    let c = self.expect_color()?;
                     Ok(VariableValue::Color(c))
                 }
                 VariableType::Float => {
@@ -638,9 +680,11 @@ impl Parser {
         &mut self,
         current_collection: &str,
     ) -> DesignResult<VariableValue> {
+        if self.is_color_start() {
+            return Ok(VariableValue::Color(self.expect_color()?));
+        }
         let tok = self.peek().clone();
         match &tok.kind {
-            TokenKind::HexColor(_) => Ok(VariableValue::Color(self.expect_hex_color()?)),
             TokenKind::Number(_) => Ok(VariableValue::Float(self.expect_f32("token value")?)),
             TokenKind::StringLit(_) => {
                 Ok(VariableValue::String(self.expect_string("token value")?))
@@ -887,7 +931,7 @@ impl Parser {
                     explicit_id = Some((val, id_tok));
                 }
                 "bg" | "background" | "fill" => {
-                    background = Some(self.expect_hex_color()?);
+                    background = Some(self.expect_color()?);
                 }
                 _ => {
                     return Err(self.error_at(
@@ -899,7 +943,7 @@ impl Parser {
             }
         }
 
-        let (page_id, _) = self.resolve_id("page", &start_tok, explicit_id)?;
+        let (page_id, _) = self.resolve_id("page", &start_tok, explicit_id, true)?;
         let mut root_children = Vec::new();
 
         if self.peek().kind == TokenKind::LBrace {
@@ -1047,7 +1091,7 @@ impl Parser {
             }
         }
 
-        let (node_id, source_id) = self.resolve_id(&kw, &start_tok, explicit_id)?;
+        let (node_id, source_id) = self.resolve_id(&kw, &start_tok, explicit_id, false)?;
         node.id = node_id;
         node.source_id = source_id;
 
@@ -1696,7 +1740,7 @@ impl Parser {
                             .fields
                             .insert("text.color".to_owned(), tok);
                     } else {
-                        text.default_style.color = Some(self.expect_hex_color()?);
+                        text.default_style.color = Some(self.expect_color()?);
                     }
                 } else {
                     let paint = self.parse_inline_fill_value()?;
@@ -1833,7 +1877,15 @@ impl Parser {
                 });
             }
             "sides" | "points" => {
-                node.polygon_sides = Some(self.expect_u32(key)?);
+                let sides = self.expect_u32(key)?;
+                if sides > MAX_POLYGON_SIDES {
+                    return Err(DesignError::LimitExceeded {
+                        limit: "MAX_POLYGON_SIDES",
+                        actual: u64::from(sides),
+                        max: u64::from(MAX_POLYGON_SIDES),
+                    });
+                }
+                node.polygon_sides = Some(sides);
             }
             "inner-radius" => {
                 node.star_inner_radius = Some(self.expect_f32("inner-radius")?);
@@ -1860,6 +1912,21 @@ impl Parser {
                 let w = self.expect_ident_or_string("winding rule")?;
                 let v = node.vector.get_or_insert_with(VectorData::default);
                 v.winding_rule = Some(w);
+            }
+            "vector-network-blob" => {
+                let idx = self.expect_u32("vector-network-blob")?;
+                let v = node.vector.get_or_insert_with(VectorData::default);
+                v.network_blob_index = Some(idx);
+            }
+            "fill-geometry-blobs" => {
+                let blobs = self.parse_u32_array("fill-geometry-blobs")?;
+                let v = node.vector.get_or_insert_with(VectorData::default);
+                v.fill_geometry_blobs = blobs;
+            }
+            "stroke-geometry-blobs" => {
+                let blobs = self.parse_u32_array("stroke-geometry-blobs")?;
+                let v = node.vector.get_or_insert_with(VectorData::default);
+                v.stroke_geometry_blobs = blobs;
             }
             "mode" => {
                 let raw = self.expect_string("mode pin")?;
@@ -2014,7 +2081,7 @@ impl Parser {
                     self.advance();
                     ts.color_token = Some(tok);
                 } else {
-                    ts.color = Some(self.expect_hex_color()?);
+                    ts.color = Some(self.expect_color()?);
                 }
             }
             "color-token" => {
@@ -2141,18 +2208,18 @@ impl Parser {
     }
 
     fn parse_inline_fill_value(&mut self) -> DesignResult<Paint> {
+        if self.is_color_start() {
+            let color = self.expect_color()?;
+            return Ok(Paint {
+                kind: PaintKind::Solid {
+                    color,
+                    token_ref: None,
+                },
+                ..Paint::default()
+            });
+        }
         let tok = self.peek().clone();
         match &tok.kind {
-            TokenKind::HexColor(_) => {
-                let color = self.expect_hex_color()?;
-                Ok(Paint {
-                    kind: PaintKind::Solid {
-                        color,
-                        token_ref: None,
-                    },
-                    ..Paint::default()
-                })
-            }
             TokenKind::TokenRef(name) => {
                 let name = name.clone();
                 self.advance();
@@ -2167,7 +2234,7 @@ impl Parser {
             _ => Err(self.error_at(
                 &tok,
                 format!(
-                    "expected hex color or `$token` for fill, found `{}`",
+                    "expected color or `$token` for fill, found `{}`",
                     token_desc(&tok.kind)
                 ),
                 None,
@@ -2177,16 +2244,17 @@ impl Parser {
 
     fn parse_paint_head(&mut self) -> DesignResult<Paint> {
         let mut paint = Paint::default();
+        if self.is_color_start() {
+            let color = self.expect_color()?;
+            paint.kind = PaintKind::Solid {
+                color,
+                token_ref: None,
+            };
+            return Ok(paint);
+        }
         let tok = self.peek().clone();
 
         match &tok.kind {
-            TokenKind::HexColor(_) => {
-                let color = self.expect_hex_color()?;
-                paint.kind = PaintKind::Solid {
-                    color,
-                    token_ref: None,
-                };
-            }
             TokenKind::TokenRef(name) => {
                 let name = name.clone();
                 self.advance();
@@ -2310,7 +2378,7 @@ impl Parser {
                         self.advance();
                         *token_ref = Some(tok);
                     } else {
-                        *color = self.expect_hex_color()?;
+                        *color = self.expect_color()?;
                     }
                 } else {
                     return Err(self.error_at(
@@ -2429,25 +2497,21 @@ impl Parser {
             let mut color = ColorRgba::default();
             let mut token_ref = None;
 
-            match &self.peek().kind {
-                TokenKind::HexColor(_) => {
-                    color = self.expect_hex_color()?;
+            if self.is_color_start() {
+                color = self.expect_color()?;
+            } else if let TokenKind::TokenRef(t) = &self.peek().kind {
+                token_ref = Some(t.clone());
+                self.advance();
+                if self.is_color_start() {
+                    color = self.expect_color()?;
                 }
-                TokenKind::TokenRef(t) => {
-                    token_ref = Some(t.clone());
-                    self.advance();
-                    if matches!(self.peek().kind, TokenKind::HexColor(_)) {
-                        color = self.expect_hex_color()?;
-                    }
-                }
-                _ => {
-                    let tok = self.peek().clone();
-                    return Err(self.error_at(
-                        &tok,
-                        "expected hex color or `$token` in gradient stop",
-                        None,
-                    ));
-                }
+            } else {
+                let tok = self.peek().clone();
+                return Err(self.error_at(
+                    &tok,
+                    "expected color or `$token` in gradient stop",
+                    None,
+                ));
             }
 
             let position = self.expect_f32("gradient stop position")?;
@@ -2469,40 +2533,41 @@ impl Parser {
     fn parse_stroke_directive(&mut self) -> DesignResult<Stroke> {
         let mut stroke = Stroke::default();
         if !self.is_attr_start() {
-            let tok = self.peek().clone();
-            match &tok.kind {
-                TokenKind::HexColor(_) => {
-                    let color = self.expect_hex_color()?;
-                    stroke.paint.kind = PaintKind::Solid {
-                        color,
-                        token_ref: None,
-                    };
+            if self.is_color_start() {
+                let color = self.expect_color()?;
+                stroke.paint.kind = PaintKind::Solid {
+                    color,
+                    token_ref: None,
+                };
+            } else {
+                let tok = self.peek().clone();
+                match &tok.kind {
+                    TokenKind::TokenRef(name) => {
+                        let name = name.clone();
+                        self.advance();
+                        stroke.paint.kind = PaintKind::Solid {
+                            color: ColorRgba::default(),
+                            token_ref: Some(name),
+                        };
+                    }
+                    TokenKind::Ident(s)
+                        if matches!(
+                            s.as_str(),
+                            "solid"
+                                | "linear"
+                                | "radial"
+                                | "angular"
+                                | "diamond"
+                                | "image"
+                                | "video"
+                                | "pattern"
+                                | "custom"
+                        ) =>
+                    {
+                        stroke.paint = self.parse_paint_head()?;
+                    }
+                    _ => {}
                 }
-                TokenKind::TokenRef(name) => {
-                    let name = name.clone();
-                    self.advance();
-                    stroke.paint.kind = PaintKind::Solid {
-                        color: ColorRgba::default(),
-                        token_ref: Some(name),
-                    };
-                }
-                TokenKind::Ident(s)
-                    if matches!(
-                        s.as_str(),
-                        "solid"
-                            | "linear"
-                            | "radial"
-                            | "angular"
-                            | "diamond"
-                            | "image"
-                            | "video"
-                            | "pattern"
-                            | "custom"
-                    ) =>
-                {
-                    stroke.paint = self.parse_paint_head()?;
-                }
-                _ => {}
             }
         }
 
@@ -2585,7 +2650,7 @@ impl Parser {
                         "y" => offset_y = self.expect_f32("shadow y")?,
                         "blur" | "radius" => radius = self.expect_f32("shadow blur")?,
                         "spread" => spread = self.expect_f32("shadow spread")?,
-                        "color" => color = self.expect_hex_color()?,
+                        "color" => color = self.expect_color()?,
                         "behind" => behind = self.expect_bool("shadow behind")?,
                         "visible" => visible = self.expect_bool("effect visible")?,
                         "blend" => {
@@ -2831,6 +2896,7 @@ impl Parser {
         kw: &str,
         start_tok: &Token,
         explicit: Option<(String, Token)>,
+        is_page: bool,
     ) -> DesignResult<(NodeId, Option<SourceId>)> {
         match explicit {
             Some((id_str, id_tok)) => {
@@ -2869,9 +2935,22 @@ impl Parser {
                     Some("add an explicit `id=\"...\"` in strict mode"),
                 )),
                 ParseMode::DraftAssignIds | ParseMode::LosslessImport => {
-                    let placeholder = format!("{MISSING_ID_PREFIX}{}", self.missing_counter);
-                    self.missing_counter += 1;
-                    Ok((NodeId::new(placeholder), None))
+                    let placeholder = loop {
+                        let candidate = format!("{MISSING_ID_PREFIX}{}", self.missing_counter);
+                        self.missing_counter += 1;
+                        if !self.reserved_literals.contains(&candidate)
+                            && self.seen_ids.insert(candidate.clone())
+                        {
+                            break candidate;
+                        }
+                    };
+                    let id = NodeId::new(placeholder);
+                    if is_page {
+                        self.missing_page_ids.insert(id.clone());
+                    } else {
+                        self.missing_node_ids.insert(id.clone());
+                    }
+                    Ok((id, None))
                 }
             },
         }
@@ -2888,13 +2967,18 @@ impl Parser {
             TokenKind::Number(n) => {
                 let n = *n;
                 self.advance();
-                if n.fract() == 0.0 && (i64::MIN as f64..=i64::MAX as f64).contains(&n) {
-                    Ok(serde_json::Value::Number((n as i64).into()))
-                } else {
-                    let num = serde_json::Number::from_f64(n)
-                        .ok_or_else(|| self.error_at(&tok, "non-finite JSON number", None))?;
-                    Ok(serde_json::Value::Number(num))
+                let raw = &self.source[tok.start_byte..tok.end_byte];
+                if !raw.contains(['.', 'e', 'E']) {
+                    if let Ok(i) = raw.parse::<i64>() {
+                        return Ok(serde_json::Value::Number(i.into()));
+                    }
+                    if let Ok(u) = raw.parse::<u64>() {
+                        return Ok(serde_json::Value::Number(u.into()));
+                    }
                 }
+                let num = serde_json::Number::from_f64(n)
+                    .ok_or_else(|| self.error_at(&tok, "non-finite JSON number", None))?;
+                Ok(serde_json::Value::Number(num))
             }
             TokenKind::Ident(s) if s == "true" => {
                 self.advance();
@@ -3008,6 +3092,21 @@ impl Parser {
         let mut vals = Vec::new();
         while !self.is_eof() && self.peek().kind != TokenKind::RBracket {
             vals.push(self.expect_string(label)?);
+            if self.peek().kind == TokenKind::Comma {
+                self.advance();
+            } else {
+                break;
+            }
+        }
+        self.expect_token(TokenKind::RBracket, "`]`")?;
+        Ok(vals)
+    }
+
+    fn parse_u32_array(&mut self, label: &str) -> DesignResult<Vec<u32>> {
+        self.expect_token(TokenKind::LBracket, "`[`")?;
+        let mut vals = Vec::new();
+        while !self.is_eof() && self.peek().kind != TokenKind::RBracket {
+            vals.push(self.expect_u32(label)?);
             if self.peek().kind == TokenKind::Comma {
                 self.advance();
             } else {
@@ -3195,7 +3294,13 @@ impl Parser {
         }
     }
 
-    fn expect_hex_color(&mut self) -> DesignResult<ColorRgba> {
+    fn is_color_start(&self) -> bool {
+        matches!(self.peek().kind, TokenKind::HexColor(_))
+            || (matches!(&self.peek().kind, TokenKind::Ident(s) if s == "rgba")
+                && self.peek_at(1).kind == TokenKind::LParen)
+    }
+
+    fn expect_color(&mut self) -> DesignResult<ColorRgba> {
         let tok = self.peek().clone();
         match &tok.kind {
             TokenKind::HexColor(hex) => {
@@ -3204,10 +3309,23 @@ impl Parser {
                 ColorRgba::from_hex(&hex)
                     .ok_or_else(|| self.error_at(&tok, format!("invalid hex color `{hex}`"), None))
             }
+            TokenKind::Ident(s) if s == "rgba" && self.peek_at(1).kind == TokenKind::LParen => {
+                self.advance();
+                self.expect_token(TokenKind::LParen, "`(`")?;
+                let r = self.expect_f32("rgba red channel")?;
+                self.expect_token(TokenKind::Comma, "`,`")?;
+                let g = self.expect_f32("rgba green channel")?;
+                self.expect_token(TokenKind::Comma, "`,`")?;
+                let b = self.expect_f32("rgba blue channel")?;
+                self.expect_token(TokenKind::Comma, "`,`")?;
+                let a = self.expect_f32("rgba alpha channel")?;
+                self.expect_token(TokenKind::RParen, "`)`")?;
+                Ok(ColorRgba::new(r, g, b, a))
+            }
             _ => Err(self.error_at(
                 &tok,
-                format!("expected hex color, found `{}`", token_desc(&tok.kind)),
-                Some("use #rgb, #rgba, #rrggbb, or #rrggbbaa"),
+                format!("expected color, found `{}`", token_desc(&tok.kind)),
+                Some("use #rgb, #rgba, #rrggbb, #rrggbbaa, or rgba(r, g, b, a)"),
             )),
         }
     }
@@ -3217,7 +3335,8 @@ impl Parser {
         match tok.kind {
             TokenKind::Number(n) => {
                 self.advance();
-                let v = n as f32;
+                let raw = &self.source[tok.start_byte..tok.end_byte];
+                let v = raw.parse::<f32>().unwrap_or(n as f32);
                 if !v.is_finite() {
                     return Err(self.error_at(
                         &tok,
@@ -3335,6 +3454,14 @@ impl Parser {
     fn prev_end_byte(&self) -> usize {
         if self.pos > 0 {
             self.tokens[self.pos - 1].end_byte
+        } else {
+            0
+        }
+    }
+
+    fn prev_line(&self) -> u32 {
+        if self.pos > 0 {
+            self.tokens[self.pos - 1].line
         } else {
             0
         }

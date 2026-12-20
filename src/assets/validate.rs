@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::assets::store::{
-    WorkspaceAssetStore, collect_referenced_asset_hashes, find_orphan_assets,
+    collect_asset_references, find_orphan_assets, load_referenced_from_fs_with_diagnostics,
 };
 use crate::error::{DesignError, DesignResult};
 use crate::fs::WorkspaceFs;
@@ -10,7 +10,7 @@ use crate::ir::{
     LineHeight, LintIssue, LintSeverity, ModuleKind, NodeId, NodeKind, OverrideValue, Paint,
     PaintKind, Stroke, TextData, TextStyle, Transform2D, VariableValue, is_valid_source_id,
 };
-use crate::limits::DesignLimits;
+use crate::limits::{DesignLimits, RequestMemoryBudget};
 use crate::traits::AssetLookup;
 
 const PLACEHOLDER_PREFIXES: &[&str] = &[
@@ -212,21 +212,33 @@ pub fn validate_document(
                 fix_hint: Some("rename node id to semantic dot.kebab-case".to_owned()),
             });
         }
-        if let Some(source_id) = &node.source_id
-            && source_id.as_str() != id_str
-        {
-            issues.push(LintIssue {
-                rule: "source-id-mismatch".to_owned(),
-                severity: LintSeverity::Error,
-                node_id: Some(id_str.to_owned()),
-                file: None,
-                line: None,
-                message: format!(
-                    "node `{id_str}` has mismatched source_id `{}`",
-                    source_id.as_str()
-                ),
-                fix_hint: Some("align node.source_id with node.id".to_owned()),
-            });
+        match &node.source_id {
+            None => {
+                issues.push(LintIssue {
+                    rule: "missing-source-id".to_owned(),
+                    severity: LintSeverity::Error,
+                    node_id: Some(id_str.to_owned()),
+                    file: None,
+                    line: None,
+                    message: format!("node `{id_str}` is missing an explicit source_id"),
+                    fix_hint: Some(format!("assign `source_id = \"{id_str}\"`")),
+                });
+            }
+            Some(source_id) if source_id.as_str() != id_str => {
+                issues.push(LintIssue {
+                    rule: "source-id-mismatch".to_owned(),
+                    severity: LintSeverity::Error,
+                    node_id: Some(id_str.to_owned()),
+                    file: None,
+                    line: None,
+                    message: format!(
+                        "node `{id_str}` has mismatched source_id `{}`",
+                        source_id.as_str()
+                    ),
+                    fix_hint: Some("align node.source_id with node.id".to_owned()),
+                });
+            }
+            Some(_) => {}
         }
         if matches!(node.kind, NodeKind::Component | NodeKind::ComponentSet)
             && !is_valid_pascal_case(&node.name)
@@ -339,15 +351,80 @@ pub fn validate_project_assets(
     allow_orphan_assets: bool,
     limits: &DesignLimits,
 ) -> DesignResult<Vec<LintIssue>> {
-    let store = WorkspaceAssetStore::load_from_fs(fs, limits)?;
-    let mut issues = Vec::new();
+    let budget = RequestMemoryBudget::new(limits.max_peak_request_bytes);
+    validate_project_assets_with_budget(fs, doc, allow_orphan_assets, limits, &budget)
+}
 
-    for hash in collect_referenced_asset_hashes(doc) {
-        if store.get_asset(&hash).is_none() {
+pub fn validate_project_assets_with_budget(
+    fs: &dyn WorkspaceFs,
+    doc: &AkDesignDocument,
+    allow_orphan_assets: bool,
+    limits: &DesignLimits,
+    budget: &RequestMemoryBudget,
+) -> DesignResult<Vec<LintIssue>> {
+    let mut issues = Vec::new();
+    let mut valid_refs: BTreeMap<String, Option<String>> = BTreeMap::new();
+
+    for reference in collect_asset_references(doc) {
+        if let Some(hash) = reference.normalized_hash {
+            let ref_node_id = reference.node_id.map(|id| id.0);
+            valid_refs
+                .entry(hash)
+                .and_modify(|slot| {
+                    if slot.is_none() {
+                        *slot = ref_node_id.clone();
+                    }
+                })
+                .or_insert(ref_node_id);
+        } else {
+            issues.push(LintIssue {
+                rule: "malformed-asset-reference".to_owned(),
+                severity: LintSeverity::Error,
+                node_id: reference.node_id.map(|id| id.0),
+                file: Some(reference.raw.clone()),
+                line: None,
+                message: format!(
+                    "malformed asset reference `{}` at `{}`: expected 64-hex SHA-256 hash or `assets/<sha256>.<ext>`",
+                    reference.raw, reference.location
+                ),
+                fix_hint: Some(
+                    "reference a valid 64-character hex SHA-256 hash or `assets/<sha256>.<ext>`"
+                        .to_owned(),
+                ),
+            });
+        }
+    }
+
+    let valid_hashes: BTreeSet<String> = valid_refs.keys().cloned().collect();
+    let (store, invalid_assets) =
+        load_referenced_from_fs_with_diagnostics(fs, &valid_hashes, limits, budget)?;
+    let mut invalid_hashes: BTreeSet<String> = BTreeSet::new();
+    for invalid in invalid_assets {
+        let node_id = valid_refs.get(&invalid.sha256).cloned().flatten();
+        invalid_hashes.insert(invalid.sha256.clone());
+        issues.push(LintIssue {
+            rule: "invalid-asset".to_owned(),
+            severity: LintSeverity::Error,
+            node_id,
+            file: Some(invalid.rel_path),
+            line: None,
+            message: format!(
+                "referenced asset `{}` failed verification: {}",
+                invalid.sha256, invalid.message
+            ),
+            fix_hint: Some(
+                "replace the asset with a valid PNG, JPEG, or WebP matching its SHA-256 filename"
+                    .to_owned(),
+            ),
+        });
+    }
+
+    for (hash, node_id) in valid_refs {
+        if store.get_asset(&hash).is_none() && !invalid_hashes.contains(&hash) {
             issues.push(LintIssue {
                 rule: "missing-asset".to_owned(),
                 severity: LintSeverity::Error,
-                node_id: None,
+                node_id,
                 file: Some(format!("assets/{hash}")),
                 line: None,
                 message: format!("referenced asset `{hash}` is missing from `assets/`"),
@@ -400,8 +477,15 @@ fn validate_structural_and_limits(
         });
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ChildOwner<'a> {
+        Page(&'a NodeId),
+        Node(&'a NodeId),
+    }
+
     let mut page_roots: BTreeSet<&NodeId> = BTreeSet::new();
     let mut non_roots: BTreeSet<&NodeId> = BTreeSet::new();
+    let mut owners: BTreeMap<&NodeId, ChildOwner<'_>> = BTreeMap::new();
 
     for page in &doc.pages {
         if let Some(bg) = &page.background {
@@ -415,9 +499,25 @@ fn validate_structural_and_limits(
                     page.id
                 )));
             }
-            if !doc.nodes.contains_key(child_id) {
+            let Some(child) = doc.nodes.get(child_id) else {
                 return Err(DesignError::Validation(format!(
                     "dangling root child `{child_id}` in page `{}`",
+                    page.id
+                )));
+            };
+            if let Some(ChildOwner::Page(other_page)) =
+                owners.insert(child_id, ChildOwner::Page(&page.id))
+            {
+                return Err(DesignError::Validation(format!(
+                    "node `{child_id}` is listed as root child of multiple pages (`{other_page}` and `{}`)",
+                    page.id
+                )));
+            }
+            if let Some(parent_id) = &child.parent
+                && parent_id != &page.id
+            {
+                return Err(DesignError::Validation(format!(
+                    "root child `{child_id}` in page `{}` has inconsistent parent `{parent_id}`",
                     page.id
                 )));
             }
@@ -439,12 +539,43 @@ fn validate_structural_and_limits(
                     "duplicate child `{child_id}` in node `{node_id}`"
                 )));
             }
-            if !doc.nodes.contains_key(child_id) {
+            let Some(child) = doc.nodes.get(child_id) else {
                 return Err(DesignError::Validation(format!(
                     "dangling child `{child_id}` in node `{node_id}`"
                 )));
+            };
+            if let Some(prev_owner) = owners.insert(child_id, ChildOwner::Node(node_id)) {
+                return Err(match prev_owner {
+                    ChildOwner::Page(page_id) => DesignError::Validation(format!(
+                        "node `{child_id}` is both a root of page `{page_id}` and a child of node `{node_id}`"
+                    )),
+                    ChildOwner::Node(other_parent) => DesignError::Validation(format!(
+                        "shared child `{child_id}` has multiple parents (`{other_parent}` and `{node_id}`)"
+                    )),
+                });
+            }
+            if child.parent.as_ref() != Some(node_id) {
+                return Err(DesignError::Validation(format!(
+                    "child `{child_id}` of node `{node_id}` has inconsistent parent `{:?}`",
+                    child.parent
+                )));
             }
             non_roots.insert(child_id);
+        }
+    }
+
+    for (node_id, node) in &doc.nodes {
+        if let Some(parent_id) = &node.parent {
+            let matches_owner = match owners.get(node_id).copied() {
+                Some(ChildOwner::Node(owner_id)) => owner_id == parent_id,
+                Some(ChildOwner::Page(page_id)) => page_id == parent_id,
+                None => false,
+            };
+            if !matches_owner {
+                return Err(DesignError::Validation(format!(
+                    "node `{node_id}` references parent `{parent_id}` which does not list it as a child"
+                )));
+            }
         }
     }
 
@@ -514,16 +645,42 @@ fn check_tree_cycles_and_depth(
     }
 
     let mut state: BTreeMap<&NodeId, VisitState> = BTreeMap::new();
+    let mut subtree_height: BTreeMap<&NodeId, usize> = BTreeMap::new();
     let mut stack: Vec<(&NodeId, usize, bool)> = Vec::new();
 
     for root in roots {
-        if state.contains_key(root) {
+        if let Some(&height) = subtree_height.get(root) {
+            if height > max_depth {
+                return Err(DesignError::LimitExceeded {
+                    limit: "max_ast_depth",
+                    actual: height as u64,
+                    max: max_depth as u64,
+                });
+            }
             continue;
         }
         stack.push((root, 1, false));
         while let Some((node_id, depth, exiting)) = stack.pop() {
             if exiting {
+                let mut max_child_height: usize = 0;
+                if let Some(node) = doc.nodes.get(node_id) {
+                    for child in &node.children {
+                        if let Some(&h) = subtree_height.get(child) {
+                            max_child_height = max_child_height.max(h);
+                        }
+                    }
+                }
+                let height = max_child_height.saturating_add(1);
+                subtree_height.insert(node_id, height);
                 state.insert(node_id, VisitState::Visited);
+                let total_depth = depth.saturating_add(height.saturating_sub(1));
+                if total_depth > max_depth {
+                    return Err(DesignError::LimitExceeded {
+                        limit: "max_ast_depth",
+                        actual: total_depth as u64,
+                        max: max_depth as u64,
+                    });
+                }
                 continue;
             }
             if depth > max_depth {
@@ -539,6 +696,15 @@ fn check_tree_cycles_and_depth(
                 )));
             }
             if state.get(node_id) == Some(&VisitState::Visited) {
+                let height = subtree_height.get(node_id).copied().unwrap_or(1);
+                let total_depth = depth.saturating_add(height.saturating_sub(1));
+                if total_depth > max_depth {
+                    return Err(DesignError::LimitExceeded {
+                        limit: "max_ast_depth",
+                        actual: total_depth as u64,
+                        max: max_depth as u64,
+                    });
+                }
                 continue;
             }
             state.insert(node_id, VisitState::Visiting);

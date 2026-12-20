@@ -59,14 +59,34 @@ impl DesignFormatter for AkDesignFormatter {
 }
 
 pub(crate) fn assign_missing_ids_with_map(doc: &mut AkDesignDocument) -> BTreeMap<NodeId, NodeId> {
+    let target_pages: BTreeSet<NodeId> = doc
+        .pages
+        .iter()
+        .filter(|page| is_missing_id(page.id.as_str(), true))
+        .map(|page| page.id.clone())
+        .collect();
+    let target_nodes: BTreeSet<NodeId> = doc
+        .nodes
+        .iter()
+        .filter(|(key, node)| needs_node_id(key, node))
+        .map(|(key, _)| key.clone())
+        .collect();
+    assign_missing_ids_for_targets(doc, &target_nodes, &target_pages)
+}
+
+pub(crate) fn assign_missing_ids_for_targets(
+    doc: &mut AkDesignDocument,
+    target_nodes: &BTreeSet<NodeId>,
+    target_pages: &BTreeSet<NodeId>,
+) -> BTreeMap<NodeId, NodeId> {
     let mut used = BTreeSet::new();
     for page in &doc.pages {
-        if !is_missing_id(page.id.as_str(), true) {
+        if !target_pages.contains(&page.id) {
             used.insert(page.id.0.clone());
         }
     }
-    for (key, node) in &doc.nodes {
-        if !needs_node_id(key, node) {
+    for key in doc.nodes.keys() {
+        if !target_nodes.contains(key) {
             used.insert(key.0.clone());
         }
     }
@@ -74,7 +94,7 @@ pub(crate) fn assign_missing_ids_with_map(doc: &mut AkDesignDocument) -> BTreeMa
     let mut remap: BTreeMap<NodeId, NodeId> = BTreeMap::new();
 
     for page in &mut doc.pages {
-        if is_missing_id(page.id.as_str(), true) {
+        if target_pages.contains(&page.id) {
             let old = page.id.clone();
             let base = slugify_text(&page.name, "page");
             let assigned = allocate_unique_id(&base, &mut used);
@@ -86,14 +106,15 @@ pub(crate) fn assign_missing_ids_with_map(doc: &mut AkDesignDocument) -> BTreeMa
 
     let ordered_ids = collect_node_order(doc);
     for old_id in ordered_ids {
+        if !target_nodes.contains(&old_id) {
+            continue;
+        }
         let Some(node) = doc.nodes.get(&old_id) else {
             continue;
         };
-        if needs_node_id(&old_id, node) {
-            let base = slugify_id(&node.name, node.kind);
-            let assigned = allocate_unique_id(&base, &mut used);
-            remap.insert(old_id, NodeId::new(assigned));
-        }
+        let base = slugify_id(&node.name, node.kind);
+        let assigned = allocate_unique_id(&base, &mut used);
+        remap.insert(old_id, NodeId::new(assigned));
     }
 
     if remap.is_empty() {
@@ -325,7 +346,11 @@ fn format_inner(
         if had_section {
             out.push('\n');
         }
-        format_collection(&mut out, collection, base_indent);
+        if kind == ModuleKind::Theme {
+            format_theme_collection(&mut out, collection, base_indent);
+        } else {
+            format_collection(&mut out, collection, base_indent);
+        }
         had_section = true;
     }
 
@@ -409,19 +434,146 @@ fn is_implicit_default_page(page: &PageMeta) -> bool {
         && page.background.is_none()
 }
 
+fn variable_type_kw(var_type: VariableType) -> &'static str {
+    match var_type {
+        VariableType::Color => "color",
+        VariableType::Float => "float",
+        VariableType::String => "string",
+        VariableType::Boolean => "bool",
+    }
+}
+
+fn format_theme_override_mode<'a>(
+    out: &mut String,
+    col: &'a VariableCollection,
+    mode_name: &str,
+    indent: usize,
+    emitted_descriptions: &mut BTreeSet<&'a str>,
+) {
+    push_indent(out, indent);
+    let _ = write!(out, "theme-override \"{}\" mode=", escape_str(&col.name));
+    write_ident_or_string(out, mode_name);
+    out.push_str(" {\n");
+    for var in col.variables.values() {
+        let Some(val) = var.values_by_mode.get(mode_name) else {
+            continue;
+        };
+        push_indent(out, indent + 1);
+        let type_kw = variable_type_kw(var.var_type);
+        let _ = write!(out, "{type_kw} ");
+        write_ident_or_string(out, &var.name);
+        out.push_str(" = ");
+        format_variable_value(out, val, &col.name);
+        if let Some(desc) = &var.description
+            && emitted_descriptions.insert(var.name.as_str())
+        {
+            let _ = write!(out, " description=\"{}\"", escape_str(desc));
+        }
+        out.push('\n');
+    }
+    push_indent(out, indent);
+    out.push_str("}\n");
+}
+
+fn format_theme_collection(out: &mut String, col: &VariableCollection, indent: usize) {
+    let has_valueless = col.variables.values().any(|v| v.values_by_mode.is_empty());
+    let default_is_first =
+        col.default_mode.is_empty() || col.modes.first().is_none_or(|m| m.name == col.default_mode);
+    let has_any_mode = !col.modes.is_empty() || !col.default_mode.is_empty();
+
+    if !has_valueless && default_is_first && has_any_mode {
+        let mut mode_names: Vec<&str> = Vec::new();
+        for m in &col.modes {
+            if !mode_names.contains(&m.name.as_str()) {
+                mode_names.push(m.name.as_str());
+            }
+        }
+        for var in col.variables.values() {
+            for mode_name in var.values_by_mode.keys() {
+                if !mode_names.contains(&mode_name.as_str()) {
+                    mode_names.push(mode_name.as_str());
+                }
+            }
+        }
+        if mode_names.is_empty() && !col.default_mode.is_empty() {
+            mode_names.push(col.default_mode.as_str());
+        }
+
+        let mut emitted_descriptions = BTreeSet::new();
+        for (idx, mode_name) in mode_names.iter().enumerate() {
+            if idx > 0 {
+                out.push('\n');
+            }
+            format_theme_override_mode(out, col, mode_name, indent, &mut emitted_descriptions);
+        }
+        return;
+    }
+
+    let last_mode = col.modes.last().map(|m| m.name.as_str());
+    let can_split_last = col.modes.len() >= 2
+        && last_mode.is_some_and(|lm| lm != col.default_mode)
+        && col.variables.values().all(|v| {
+            v.values_by_mode
+                .keys()
+                .all(|k| col.modes.iter().any(|m| m.name == *k))
+        });
+
+    if let Some(override_mode) = last_mode.filter(|_| can_split_last) {
+        format_collection_with_filter(out, col, indent, Some(override_mode));
+        out.push('\n');
+        let mut emitted_descriptions: BTreeSet<&str> = col
+            .variables
+            .values()
+            .filter(|v| {
+                v.values_by_mode.is_empty()
+                    || v.values_by_mode.keys().any(|m| m.as_str() != override_mode)
+            })
+            .map(|v| v.name.as_str())
+            .collect();
+        format_theme_override_mode(out, col, override_mode, indent, &mut emitted_descriptions);
+    } else {
+        format_collection(out, col, indent);
+        out.push('\n');
+        let marker_mode = last_mode
+            .or_else(|| (!col.default_mode.is_empty()).then_some(col.default_mode.as_str()))
+            .unwrap_or("default");
+        push_indent(out, indent);
+        let _ = write!(out, "theme-override \"{}\" mode=", escape_str(&col.name));
+        write_ident_or_string(out, marker_mode);
+        out.push_str(" {\n");
+        push_indent(out, indent);
+        out.push_str("}\n");
+    }
+}
+
 fn format_collection(out: &mut String, col: &VariableCollection, indent: usize) {
+    format_collection_with_filter(out, col, indent, None);
+}
+
+fn format_collection_with_filter(
+    out: &mut String,
+    col: &VariableCollection,
+    indent: usize,
+    excluded_mode: Option<&str>,
+) {
     push_indent(out, indent);
     let _ = write!(out, "tokens \"{}\"", escape_str(&col.name));
-    if !col.modes.is_empty() {
+    let visible_modes: Vec<&str> = col
+        .modes
+        .iter()
+        .map(|m| m.name.as_str())
+        .filter(|name| Some(*name) != excluded_mode)
+        .collect();
+    if !visible_modes.is_empty() {
         out.push_str(" modes=[");
-        for (i, mode) in col.modes.iter().enumerate() {
+        for (i, mode_name) in visible_modes.iter().enumerate() {
             if i > 0 {
                 out.push_str(", ");
             }
-            write_ident_or_string(out, &mode.name);
+            write_ident_or_string(out, mode_name);
         }
         out.push(']');
-        if !col.default_mode.is_empty() && col.modes[0].name != col.default_mode {
+        if !col.default_mode.is_empty() && visible_modes[0] != col.default_mode {
             out.push_str(" default=");
             write_ident_or_string(out, &col.default_mode);
         }
@@ -430,37 +582,31 @@ fn format_collection(out: &mut String, col: &VariableCollection, indent: usize) 
 
     let default_mode = if !col.default_mode.is_empty() {
         col.default_mode.as_str()
-    } else if let Some(first) = col.modes.first() {
-        first.name.as_str()
+    } else if let Some(first) = visible_modes.first() {
+        *first
     } else {
         "default"
     };
 
     for var in col.variables.values() {
+        if let Some(excluded) = excluded_mode
+            && !var.values_by_mode.is_empty()
+            && var.values_by_mode.keys().all(|m| m.as_str() == excluded)
+        {
+            continue;
+        }
         push_indent(out, indent + 1);
-        let type_kw = match var.var_type {
-            VariableType::Color => "color",
-            VariableType::Float => "float",
-            VariableType::String => "string",
-            VariableType::Boolean => "bool",
-        };
+        let type_kw = variable_type_kw(var.var_type);
         let _ = write!(out, "{type_kw} ");
         write_ident_or_string(out, &var.name);
-        out.push_str(" = ");
-        if let Some(val) = var.values_by_mode.get(default_mode) {
+        if Some(default_mode) != excluded_mode
+            && let Some(val) = var.values_by_mode.get(default_mode)
+        {
+            out.push_str(" = ");
             format_variable_value(out, val, &col.name);
-        } else if let Some((_, val)) = var.values_by_mode.iter().next() {
-            format_variable_value(out, val, &col.name);
-        } else {
-            match var.var_type {
-                VariableType::Color => out.push_str("#000000"),
-                VariableType::Float => out.push('0'),
-                VariableType::String => out.push_str("\"\""),
-                VariableType::Boolean => out.push_str("false"),
-            }
         }
         for (mode_name, val) in &var.values_by_mode {
-            if mode_name == default_mode {
+            if mode_name == default_mode || Some(mode_name.as_str()) == excluded_mode {
                 continue;
             }
             out.push(' ');
@@ -480,7 +626,7 @@ fn format_collection(out: &mut String, col: &VariableCollection, indent: usize) 
 
 fn format_variable_value(out: &mut String, val: &VariableValue, current_collection: &str) {
     match val {
-        VariableValue::Color(c) => out.push_str(&c.to_hex_string()),
+        VariableValue::Color(c) => out.push_str(&format_color(*c)),
         VariableValue::Float(v) => out.push_str(&fmt_f32(*v)),
         VariableValue::String(s) => {
             let _ = write!(out, "\"{}\"", escape_str(s));
@@ -592,7 +738,7 @@ fn format_page(out: &mut String, ctx: &FormatCtx<'_>, page: &PageMeta, indent: u
         escape_str(page.id.as_str())
     );
     if let Some(bg) = page.background {
-        let _ = write!(out, " bg={}", bg.to_hex_string());
+        let _ = write!(out, " bg={}", format_color(bg));
     }
     if page.root_children.is_empty() {
         out.push_str(" {}\n");
@@ -663,7 +809,14 @@ fn format_node(
         );
     }
     if let Some(vec_data) = &node.vector {
-        if vec_data.path_commands.len() == 1 {
+        if vec_data.path_commands.is_empty()
+            && vec_data.winding_rule.is_none()
+            && vec_data.network_blob_index.is_none()
+            && vec_data.fill_geometry_blobs.is_empty()
+            && vec_data.stroke_geometry_blobs.is_empty()
+        {
+            out.push_str(" paths=[]");
+        } else if vec_data.path_commands.len() == 1 {
             let _ = write!(out, " path=\"{}\"", escape_str(&vec_data.path_commands[0]));
         } else if !vec_data.path_commands.is_empty() {
             out.push_str(" paths=[");
@@ -677,6 +830,29 @@ fn format_node(
         }
         if let Some(winding) = &vec_data.winding_rule {
             let _ = write!(out, " winding=\"{}\"", escape_str(winding));
+        }
+        if let Some(idx) = vec_data.network_blob_index {
+            let _ = write!(out, " vector-network-blob={idx}");
+        }
+        if !vec_data.fill_geometry_blobs.is_empty() {
+            out.push_str(" fill-geometry-blobs=[");
+            for (i, idx) in vec_data.fill_geometry_blobs.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                let _ = write!(out, "{idx}");
+            }
+            out.push(']');
+        }
+        if !vec_data.stroke_geometry_blobs.is_empty() {
+            out.push_str(" stroke-geometry-blobs=[");
+            for (i, idx) in vec_data.stroke_geometry_blobs.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                let _ = write!(out, "{idx}");
+            }
+            out.push(']');
         }
     }
     if !inside_slot && let Some(slot) = &node.slot_name {
@@ -861,22 +1037,6 @@ fn format_node(
         .get(&node.id)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
-    let mut slot_owned: BTreeSet<&NodeId> = BTreeSet::new();
-    for s in node_slots {
-        for cid in &s.default_children {
-            slot_owned.insert(cid);
-        }
-    }
-    for sf in node_slot_fills {
-        for cid in &sf.children {
-            slot_owned.insert(cid);
-        }
-    }
-    let plain_children: Vec<&NodeId> = node
-        .children
-        .iter()
-        .filter(|cid| !slot_owned.contains(cid))
-        .collect();
 
     let text_runs = node.text.as_ref().map(|t| t.runs.as_slice()).unwrap_or(&[]);
 
@@ -889,7 +1049,7 @@ fn format_node(
         || !node.component_props.is_empty()
         || !node.instance_overrides.is_empty()
         || !text_runs.is_empty()
-        || !plain_children.is_empty()
+        || !node.children.is_empty()
         || !node_slots.is_empty()
         || !node_slot_fills.is_empty();
 
@@ -952,41 +1112,129 @@ fn format_node(
         format_text_style_attrs(out, &run.style, true);
         out.push('\n');
     }
-    for child_id in plain_children {
-        if let Some(child) = ctx.doc.nodes.get(child_id) {
+    let mut slot_cursor = 0usize;
+    let mut fill_cursor = 0usize;
+    let mut i = 0usize;
+    while i < node.children.len() {
+        let Some(child) = ctx.doc.nodes.get(&node.children[i]) else {
+            i += 1;
+            continue;
+        };
+        if let Some(slot_name) = child.slot_name.as_deref() {
+            let remaining = &node.children[i..];
+            let matched_slot = if node.kind != NodeKind::Instance {
+                node_slots[slot_cursor..]
+                    .iter()
+                    .position(|s| {
+                        s.name == slot_name
+                            && !s.default_children.is_empty()
+                            && remaining.starts_with(&s.default_children)
+                    })
+                    .map(|rel_k| (false, slot_cursor + rel_k))
+            } else {
+                None
+            };
+            let matched_fill = if matched_slot.is_none() {
+                node_slot_fills[fill_cursor..]
+                    .iter()
+                    .position(|sf| {
+                        sf.slot_name == slot_name
+                            && !sf.children.is_empty()
+                            && remaining.starts_with(&sf.children)
+                    })
+                    .map(|rel_k| (true, fill_cursor + rel_k))
+            } else {
+                None
+            };
+            let matched = matched_slot.or(matched_fill).or_else(|| {
+                if node.kind == NodeKind::Instance {
+                    node_slots[slot_cursor..]
+                        .iter()
+                        .position(|s| {
+                            s.name == slot_name
+                                && !s.default_children.is_empty()
+                                && remaining.starts_with(&s.default_children)
+                        })
+                        .map(|rel_k| (false, slot_cursor + rel_k))
+                } else {
+                    None
+                }
+            });
+
+            if let Some((is_fill, abs_k)) = matched {
+                let run_len = if is_fill {
+                    for empty in &node_slot_fills[fill_cursor..abs_k] {
+                        if empty.children.is_empty() {
+                            push_indent(out, child_indent);
+                            let _ = writeln!(out, "slot \"{}\"", escape_str(&empty.slot_name));
+                        }
+                    }
+                    fill_cursor = abs_k + 1;
+                    node_slot_fills[abs_k].children.len()
+                } else {
+                    for empty in &node_slots[slot_cursor..abs_k] {
+                        if empty.default_children.is_empty() {
+                            push_indent(out, child_indent);
+                            let _ = writeln!(out, "slot \"{}\"", escape_str(&empty.name));
+                        }
+                    }
+                    slot_cursor = abs_k + 1;
+                    node_slots[abs_k].default_children.len()
+                };
+                push_indent(out, child_indent);
+                let _ = writeln!(out, "slot \"{}\" {{", escape_str(slot_name));
+                for cid in &node.children[i..i + run_len] {
+                    if let Some(slot_child) = ctx.doc.nodes.get(cid) {
+                        format_node(out, ctx, slot_child, child_indent + 1, true);
+                    }
+                }
+                push_indent(out, child_indent);
+                out.push_str("}\n");
+                i += run_len;
+            } else {
+                let run_start = i;
+                i += 1;
+                while i < node.children.len() {
+                    let cid = &node.children[i];
+                    let same_slot = ctx.doc.nodes.get(cid).and_then(|c| c.slot_name.as_deref())
+                        == Some(slot_name);
+                    let starts_explicit = node_slots[slot_cursor..]
+                        .iter()
+                        .any(|s| s.default_children.first() == Some(cid))
+                        || node_slot_fills[fill_cursor..]
+                            .iter()
+                            .any(|sf| sf.children.first() == Some(cid));
+                    if same_slot && !starts_explicit {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                push_indent(out, child_indent);
+                let _ = writeln!(out, "slot \"{}\" {{", escape_str(slot_name));
+                for cid in &node.children[run_start..i] {
+                    if let Some(slot_child) = ctx.doc.nodes.get(cid) {
+                        format_node(out, ctx, slot_child, child_indent + 1, true);
+                    }
+                }
+                push_indent(out, child_indent);
+                out.push_str("}\n");
+            }
+        } else {
             format_node(out, ctx, child, child_indent, false);
+            i += 1;
         }
     }
-    for slot in node_slots {
-        push_indent(out, child_indent);
-        let _ = write!(out, "slot \"{}\"", escape_str(&slot.name));
-        if slot.default_children.is_empty() {
-            out.push('\n');
-        } else {
-            out.push_str(" {\n");
-            for cid in &slot.default_children {
-                if let Some(child) = ctx.doc.nodes.get(cid) {
-                    format_node(out, ctx, child, child_indent + 1, true);
-                }
-            }
+    for empty in &node_slots[slot_cursor..] {
+        if empty.default_children.is_empty() {
             push_indent(out, child_indent);
-            out.push_str("}\n");
+            let _ = writeln!(out, "slot \"{}\"", escape_str(&empty.name));
         }
     }
-    for sf in node_slot_fills {
-        push_indent(out, child_indent);
-        let _ = write!(out, "slot \"{}\"", escape_str(&sf.slot_name));
-        if sf.children.is_empty() {
-            out.push('\n');
-        } else {
-            out.push_str(" {\n");
-            for cid in &sf.children {
-                if let Some(child) = ctx.doc.nodes.get(cid) {
-                    format_node(out, ctx, child, child_indent + 1, true);
-                }
-            }
+    for empty in &node_slot_fills[fill_cursor..] {
+        if empty.children.is_empty() {
             push_indent(out, child_indent);
-            out.push_str("}\n");
+            let _ = writeln!(out, "slot \"{}\"", escape_str(&empty.slot_name));
         }
     }
 
@@ -1328,10 +1576,10 @@ fn format_text_style_attrs(out: &mut String, ts: &TextStyle, emit_defaults: bool
             let _ = write!(out, " color=${tok}");
         }
         (Some(c), None) => {
-            let _ = write!(out, " color={}", c.to_hex_string());
+            let _ = write!(out, " color={}", format_color(*c));
         }
         (Some(c), Some(tok)) => {
-            let _ = write!(out, " color={}", c.to_hex_string());
+            let _ = write!(out, " color={}", format_color(*c));
             if is_valid_ref_name(tok) {
                 let _ = write!(out, " color-token=${tok}");
             }
@@ -1375,7 +1623,7 @@ fn inline_solid_paint(paint: &Paint) -> Option<String> {
         PaintKind::Solid {
             color,
             token_ref: None,
-        } => Some(color.to_hex_string()),
+        } => Some(format_color(*color)),
         _ => None,
     }
 }
@@ -1393,19 +1641,19 @@ fn format_paint_body(out: &mut String, paint: &Paint) {
             Some(tok) if is_valid_ref_name(tok) => {
                 let _ = write!(out, "${tok}");
                 if *color != ColorRgba::default() {
-                    let _ = write!(out, " color={}", color.to_hex_string());
+                    let _ = write!(out, " color={}", format_color(*color));
                 }
             }
             Some(tok) => {
                 let _ = write!(
                     out,
                     "solid color={} token=\"{}\"",
-                    color.to_hex_string(),
+                    format_color(*color),
                     escape_str(tok)
                 );
             }
             None => {
-                out.push_str(&color.to_hex_string());
+                out.push_str(&format_color(*color));
             }
         },
         PaintKind::GradientLinear { stops, transform } => {
@@ -1461,7 +1709,8 @@ fn format_paint_body(out: &mut String, paint: &Paint) {
             }
         }
         PaintKind::Pattern { raw } => {
-            let _ = write!(out, "pattern {raw}");
+            out.push_str("pattern ");
+            format_json_value(out, raw);
         }
         PaintKind::Video {
             video_hash,
@@ -1473,7 +1722,8 @@ fn format_paint_body(out: &mut String, paint: &Paint) {
             }
         }
         PaintKind::Custom { kind, raw } => {
-            let _ = write!(out, "custom \"{}\" {raw}", escape_str(kind));
+            let _ = write!(out, "custom \"{}\" ", escape_str(kind));
+            format_json_value(out, raw);
         }
     }
     if !paint.visible {
@@ -1503,10 +1753,10 @@ fn format_gradient_paint(
         {
             let _ = write!(out, "${tok}");
             if stop.color != ColorRgba::default() {
-                let _ = write!(out, " {}", stop.color.to_hex_string());
+                let _ = write!(out, " {}", format_color(stop.color));
             }
         } else {
-            out.push_str(&stop.color.to_hex_string());
+            out.push_str(&format_color(stop.color));
         }
         let _ = write!(out, " {}", fmt_f32(stop.position));
     }
@@ -1575,7 +1825,7 @@ fn format_effect_directive(out: &mut String, effect: &Effect, indent: usize) {
                 fmt_f32(*offset_y),
                 fmt_f32(*radius),
                 fmt_f32(*spread),
-                color.to_hex_string()
+                format_color(*color)
             );
             if *show_shadow_behind_node {
                 out.push_str(" behind=true");
@@ -1595,7 +1845,7 @@ fn format_effect_directive(out: &mut String, effect: &Effect, indent: usize) {
                 fmt_f32(*offset_y),
                 fmt_f32(*radius),
                 fmt_f32(*spread),
-                color.to_hex_string()
+                format_color(*color)
             );
         }
         EffectKind::LayerBlur { radius } => {
@@ -1605,7 +1855,8 @@ fn format_effect_directive(out: &mut String, effect: &Effect, indent: usize) {
             let _ = write!(out, "backdrop-blur {}", fmt_f32(*radius));
         }
         EffectKind::Exotic { kind, raw } => {
-            let _ = write!(out, "effect-exotic \"{}\" {raw}", escape_str(kind));
+            let _ = write!(out, "effect-exotic \"{}\" ", escape_str(kind));
+            format_json_value(out, raw);
         }
     }
     if !effect.visible {
@@ -1627,10 +1878,10 @@ fn format_component_prop(out: &mut String, prop: &ComponentPropDef, indent: usiz
     };
     let _ = write!(
         out,
-        "prop \"{}\" type={ptype} default={}",
-        escape_str(&prop.name),
-        prop.default_value
+        "prop \"{}\" type={ptype} default=",
+        escape_str(&prop.name)
     );
+    format_json_value(out, &prop.default_value);
     if !prop.variant_options.is_empty() {
         out.push_str(" options=[");
         for (i, opt) in prop.variant_options.iter().enumerate() {
@@ -1675,7 +1926,9 @@ fn format_instance_override(out: &mut String, ov: &InstanceOverride, indent: usi
             }
         }
         OverrideValue::Property(val) => {
-            let _ = writeln!(out, " prop={val}");
+            out.push_str(" prop=");
+            format_json_value(out, val);
+            out.push('\n');
         }
     }
 }
@@ -1683,6 +1936,56 @@ fn format_instance_override(out: &mut String, ov: &InstanceOverride, indent: usi
 fn push_indent(out: &mut String, indent: usize) {
     for _ in 0..indent {
         out.push_str("  ");
+    }
+}
+
+fn format_color(c: ColorRgba) -> String {
+    let c = ColorRgba::new(c.r, c.g, c.b, c.a);
+    let hex = c.to_hex_string();
+    if ColorRgba::from_hex(&hex) == Some(c) {
+        hex
+    } else {
+        format!(
+            "rgba({}, {}, {}, {})",
+            fmt_f32(c.r),
+            fmt_f32(c.g),
+            fmt_f32(c.b),
+            fmt_f32(c.a)
+        )
+    }
+}
+
+fn format_json_value(out: &mut String, val: &serde_json::Value) {
+    match val {
+        serde_json::Value::Null => out.push_str("null"),
+        serde_json::Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        serde_json::Value::Number(n) => {
+            let _ = write!(out, "{n}");
+        }
+        serde_json::Value::String(s) => {
+            let _ = write!(out, "\"{}\"", escape_str(s));
+        }
+        serde_json::Value::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                format_json_value(out, item);
+            }
+            out.push(']');
+        }
+        serde_json::Value::Object(map) => {
+            out.push('{');
+            for (i, (k, v)) in map.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                let _ = write!(out, "\"{}\": ", escape_str(k));
+                format_json_value(out, v);
+            }
+            out.push('}');
+        }
     }
 }
 
@@ -1701,7 +2004,7 @@ fn escape_str(s: &str) -> String {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             '\0' => out.push_str("\\0"),
-            c if (c as u32) < 0x20 => {
+            c if (c as u32) < 0x20 || c == '\x7f' => {
                 let _ = write!(out, "\\u{{{:x}}}", c as u32);
             }
             c => out.push(c),

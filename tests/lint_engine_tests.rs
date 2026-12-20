@@ -1,10 +1,13 @@
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
+
 use akort_design::ir::{
     AkDesignDocument, AutoLayout, BlendMode, ColorRgba, CornerRadii, ExpandedInstance, FontSpec,
     GradientStop, LayoutBox, LayoutMode, LintSeverity, NodeId, NodeKind, NodeRecord, OccurrenceId,
-    Padding, PageMeta, Paint, PaintKind, ProjectSourceIndex, ResolvedView, SharedStyle,
-    SharedStyleKind, SourceSpan, Stroke, TextData, TextStyle, Transform2D, VariableValue,
+    Padding, PageMeta, Paint, PaintKind, ProjectSourceIndex, ResolvedStyleSnapshot, ResolvedView,
+    SharedStyle, SharedStyleKind, SourceSpan, Stroke, TextData, TextRun, TextStyle, Transform2D,
+    VariableValue,
 };
 use akort_design::limits::{MAX_OVERLAP_CHECKS, MAX_OVERLAP_REPORTS};
 use akort_design::lint::{
@@ -15,7 +18,8 @@ use akort_design::lint::{
     RULE_NO_PARENT_OVERFLOW, RULE_NO_PLACEHOLDER_NAMES, RULE_NO_REDUNDANT_GROUPS,
     RULE_NO_ZERO_SIZE, RULE_PIXEL_PERFECT, RULE_PREFER_EXISTING_COMPONENT, RULE_TOUCH_TARGET_SIZE,
     RULE_WCAG_CONTRAST, apply_fix_plan, check_override_eligibility, composite_over, contrast_ratio,
-    detect_overlaps, generate_fix_plan, is_valid_kebab_name, lint_view, to_kebab_case,
+    detect_overlaps, generate_fix_plan, is_large_text, is_valid_kebab_name, lint_view,
+    to_kebab_case,
 };
 
 fn solid_paint(color: ColorRgba) -> Paint {
@@ -355,25 +359,54 @@ fn wcag_contrast_boundaries_and_alpha_compositing() {
         Some("page-1"),
         None,
     );
-    // Large text: >= 18pt or >= 14pt bold uses 3.0 threshold.
+    // Large text per WCAG 2.1 at 96dpi: >= 18pt (24.0px) regular or >= 14pt (18.67px) bold uses 3.0 threshold.
     insert_node(
         &mut doc,
         &mut resolved,
-        make_text_node("t-large-18-pass", "Large18", "Hi", 18.0, 400, fg_305),
+        make_text_node("t-large-24-pass", "Large24", "Hi", 24.0, 400, fg_305),
         Some("page-1"),
         None,
     );
     insert_node(
         &mut doc,
         &mut resolved,
-        make_text_node("t-large-14b-pass", "Large14Bold", "Hi", 14.0, 700, fg_305),
+        make_text_node(
+            "t-large-1867b-pass",
+            "Large14ptBold",
+            "Hi",
+            18.67,
+            700,
+            fg_305,
+        ),
         Some("page-1"),
         None,
     );
     insert_node(
         &mut doc,
         &mut resolved,
-        make_text_node("t-large-18-fail", "Large18Fail", "Hi", 18.0, 400, fg_295),
+        make_text_node("t-large-24-fail", "Large24Fail", "Hi", 24.0, 400, fg_295),
+        Some("page-1"),
+        None,
+    );
+    // 18px regular and 14px bold are NOT large text under WCAG 2.1 (require 4.5:1).
+    insert_node(
+        &mut doc,
+        &mut resolved,
+        make_text_node("t-normal-18px-fail", "Normal18Px", "Hi", 18.0, 400, fg_305),
+        Some("page-1"),
+        None,
+    );
+    insert_node(
+        &mut doc,
+        &mut resolved,
+        make_text_node(
+            "t-normal-14pxb-fail",
+            "Normal14PxBold",
+            "Hi",
+            14.0,
+            700,
+            fg_305,
+        ),
         Some("page-1"),
         None,
     );
@@ -409,16 +442,24 @@ fn wcag_contrast_boundaries_and_alpha_compositing() {
         "expected 4.51 to pass: {flagged:?}"
     );
     assert!(
-        !flagged.contains(&"t-large-18-pass"),
-        "expected 18pt@3.05 to pass: {flagged:?}"
+        !flagged.contains(&"t-large-24-pass"),
+        "expected 24px (18pt)@3.05 to pass: {flagged:?}"
     );
     assert!(
-        !flagged.contains(&"t-large-14b-pass"),
-        "expected 14pt bold@3.05 to pass: {flagged:?}"
+        !flagged.contains(&"t-large-1867b-pass"),
+        "expected 18.67px (14pt) bold@3.05 to pass: {flagged:?}"
     );
     assert!(
-        flagged.contains(&"t-large-18-fail"),
-        "expected 18pt@2.95 to fail: {flagged:?}"
+        flagged.contains(&"t-large-24-fail"),
+        "expected 24px (18pt)@2.95 to fail: {flagged:?}"
+    );
+    assert!(
+        flagged.contains(&"t-normal-18px-fail"),
+        "expected 18px regular@3.05 to fail normal 4.5 threshold: {flagged:?}"
+    );
+    assert!(
+        flagged.contains(&"t-normal-14pxb-fail"),
+        "expected 14px bold@3.05 to fail normal 4.5 threshold: {flagged:?}"
     );
     assert!(
         flagged.contains(&"t-alpha-fail"),
@@ -1406,4 +1447,497 @@ fn presets_filter_and_promote_severities() {
             .any(|i| i.rule == RULE_CONSISTENT_SPACING)
     );
     assert!(!a11y.issues.iter().any(|i| i.rule == RULE_NO_HIDDEN_LAYERS));
+}
+
+#[test]
+fn child_fixed_width_mismatch_is_ineligible_and_never_error() {
+    let (mut doc, mut res) = make_doc_with_page(Some(white()));
+    let comp_id = build_pill_subtree_in_doc(
+        &mut doc,
+        "comp-badge",
+        "BadgePill",
+        NodeKind::Component,
+        ColorRgba::new(0.1, 0.5, 0.9, 1.0),
+        "New",
+        "star",
+    );
+    doc.nodes
+        .get_mut(&NodeId::new("comp-badge-icon"))
+        .expect("comp icon")
+        .width = 20.0;
+
+    let cand_id = build_pill_subtree_in_doc(
+        &mut doc,
+        "cand-badge",
+        "WideBadge",
+        NodeKind::Frame,
+        ColorRgba::new(0.1, 0.5, 0.9, 1.0),
+        "New",
+        "star",
+    );
+    doc.nodes
+        .get_mut(&NodeId::new("cand-badge-icon"))
+        .expect("cand icon")
+        .width = 40.0;
+
+    let page_occ = OccurrenceId::new("page-1");
+    mirror_subtree_into_resolved(&doc, &mut res, &cand_id, Some(&page_occ));
+
+    let eligibility =
+        check_override_eligibility(&doc, &comp_id, &res, &OccurrenceId::new("cand-badge"));
+    assert!(
+        matches!(eligibility, OverrideEligibility::Ineligible { .. }),
+        "changing fixed child width (20 -> 40) must be Ineligible, got: {eligibility:?}"
+    );
+
+    let report = lint_view(&doc, &res, None, &LintConfig::default());
+    let matching: Vec<_> = report
+        .issues
+        .iter()
+        .filter(|i| {
+            i.rule == RULE_PREFER_EXISTING_COMPONENT && i.node_id.as_deref() == Some("cand-badge")
+        })
+        .collect();
+    assert!(
+        !matching.is_empty(),
+        "expected skeleton Info diagnostic for child width mismatch"
+    );
+    for issue in matching {
+        assert_eq!(
+            issue.severity,
+            LintSeverity::Info,
+            "fixed child width mismatch must emit Info, never Error: {issue:?}"
+        );
+    }
+}
+
+#[test]
+fn artboard_roots_never_suggest_extract_or_error() {
+    let (mut doc, mut res) = make_doc_with_page(Some(white()));
+    let mut idx = ProjectSourceIndex::default();
+    for (prefix, file) in [
+        ("screen-a", "screens/a.akdesign"),
+        ("screen-b", "screens/b.akdesign"),
+        ("screen-c", "screens/c.akdesign"),
+    ] {
+        let root_id = build_five_node_card(
+            &mut doc,
+            &mut res,
+            prefix,
+            "DashboardScreen",
+            "Title",
+            "100",
+            black(),
+        );
+        doc.nodes.get_mut(&root_id).expect("root").is_artboard = true;
+        res.instances
+            .get_mut(&OccurrenceId::new(root_id.as_str()))
+            .expect("inst")
+            .effective_node
+            .is_artboard = true;
+        idx.node_to_file.insert(
+            root_id,
+            SourceSpan {
+                file: file.to_owned(),
+                line: 1,
+                ..SourceSpan::default()
+            },
+        );
+    }
+
+    let report = lint_view(&doc, &res, Some(&idx), &LintConfig::default());
+    assert!(
+        !report.issues.iter().any(|i| {
+            (i.rule == RULE_NO_DUPLICATE_SUBTREE || i.rule == RULE_PREFER_EXISTING_COMPONENT)
+                && i.node_id.as_deref().is_some_and(|id| id.ends_with("-root"))
+        }),
+        "artboard roots must never trigger duplicate-subtree/extract errors: {:?}",
+        report.issues
+    );
+}
+
+#[test]
+fn parent_overflow_fires_even_when_parent_render_bounds_union_child() {
+    let (mut doc, mut res) = make_doc_with_page(Some(white()));
+    let parent = NodeRecord {
+        id: NodeId::new("card-box"),
+        name: "CardBox".to_owned(),
+        kind: NodeKind::Frame,
+        clips_content: false,
+        width: 100.0,
+        height: 100.0,
+        ..NodeRecord::default()
+    };
+    let child = NodeRecord {
+        id: NodeId::new("wide-child"),
+        name: "WideChild".to_owned(),
+        kind: NodeKind::Rectangle,
+        width: 80.0,
+        height: 40.0,
+        ..NodeRecord::default()
+    };
+
+    // Match real Taffy output: parent's own frame is 100x100 at (200, 50), while
+    // parent's render_bounds expands to 140x100 to encompass the overflowing child.
+    insert_node(
+        &mut doc,
+        &mut res,
+        parent,
+        Some("page-1"),
+        Some(LayoutBox {
+            x: 200.0,
+            y: 50.0,
+            width: 100.0,
+            height: 100.0,
+            render_x: 200.0,
+            render_y: 50.0,
+            render_width: 140.0,
+            render_height: 100.0,
+        }),
+    );
+    insert_node(
+        &mut doc,
+        &mut res,
+        child,
+        Some("card-box"),
+        Some(LayoutBox {
+            x: 260.0,
+            y: 60.0,
+            width: 80.0,
+            height: 40.0,
+            render_x: 260.0,
+            render_y: 60.0,
+            render_width: 80.0,
+            render_height: 40.0,
+        }),
+    );
+
+    let report = lint_view(&doc, &res, None, &config_only(RULE_NO_PARENT_OVERFLOW));
+    assert!(
+        report.issues.iter().any(
+            |i| i.rule == RULE_NO_PARENT_OVERFLOW && i.node_id.as_deref() == Some("wide-child")
+        ),
+        "parent-overflow must fire even when parent render_bounds unions child: {:?}",
+        report.issues
+    );
+    let ov = report
+        .overlaps
+        .reports
+        .iter()
+        .find(|r| r.kind == "parent-overflow")
+        .expect("parent-overflow report");
+    assert!((ov.intersection_area - 1600.0).abs() < 1e-2);
+}
+
+#[test]
+fn wcag_contrast_checks_exact_pt_to_px_thresholds_and_inline_spans() {
+    assert!(is_large_text(24.0, 400));
+    assert!(!is_large_text(23.9, 400));
+    assert!(!is_large_text(18.0, 400));
+    assert!(is_large_text(18.67, 700));
+    assert!(!is_large_text(18.66, 700));
+    assert!(!is_large_text(14.0, 700));
+
+    let (mut doc, mut res) = make_doc_with_page(Some(white()));
+    let rich = NodeRecord {
+        id: NodeId::new("rich-text"),
+        name: "RichLabel".to_owned(),
+        kind: NodeKind::Text,
+        width: 200.0,
+        height: 24.0,
+        text: Some(TextData {
+            content: "Readable and faint".to_owned(),
+            default_style: TextStyle {
+                font: FontSpec::default(),
+                font_size: 14.0,
+                color: Some(black()),
+                ..TextStyle::default()
+            },
+            runs: vec![TextRun {
+                start: 13,
+                end: 18,
+                style: TextStyle {
+                    font: FontSpec::default(),
+                    font_size: 14.0,
+                    color: Some(ColorRgba::new(0.85, 0.85, 0.85, 1.0)),
+                    ..TextStyle::default()
+                },
+            }],
+            ..TextData::default()
+        }),
+        ..NodeRecord::default()
+    };
+    insert_node(&mut doc, &mut res, rich, Some("page-1"), None);
+
+    let report = lint_view(&doc, &res, None, &config_only(RULE_WCAG_CONTRAST));
+    assert!(
+        report.issues.iter().any(|i| {
+            i.rule == RULE_WCAG_CONTRAST
+                && i.node_id.as_deref() == Some("rich-text")
+                && i.message.contains("span[0]")
+        }),
+        "expected low-contrast inline span to trigger wcag-contrast: {:?}",
+        report.issues
+    );
+}
+
+#[test]
+fn wcag_contrast_honors_occurrence_bindings_for_dark_mode_pinned_instance() {
+    let (mut doc, mut res) = make_doc_with_page(Some(white()));
+    // Global tokens are LIGHT mode: surface = #ffffff, fg = #0f172a (high contrast globally).
+    res.tokens
+        .values
+        .insert("Semantic.surface".to_owned(), VariableValue::Color(white()));
+    res.tokens.values.insert(
+        "Semantic.fg".to_owned(),
+        VariableValue::Color(ColorRgba::from_hex("#0f172a").unwrap()),
+    );
+
+    let dark_card = NodeRecord {
+        id: NodeId::new("dark-card"),
+        name: "DarkPinnedCard".to_owned(),
+        kind: NodeKind::Frame,
+        fills: vec![Paint {
+            visible: true,
+            opacity: 1.0,
+            blend_mode: BlendMode::Normal,
+            kind: PaintKind::Solid {
+                color: white(),
+                token_ref: Some("Semantic.surface".to_owned()),
+            },
+        }],
+        width: 240.0,
+        height: 80.0,
+        ..NodeRecord::default()
+    };
+    let dark_bad_text = NodeRecord {
+        id: NodeId::new("dark-bad-text"),
+        name: "DarkBadText".to_owned(),
+        kind: NodeKind::Text,
+        width: 200.0,
+        height: 24.0,
+        text: Some(TextData {
+            content: "Dark on Dark".to_owned(),
+            default_style: TextStyle {
+                font: FontSpec::default(),
+                font_size: 14.0,
+                color: Some(ColorRgba::from_hex("#0f172a").unwrap()),
+                color_token: Some("Semantic.fg".to_owned()),
+                ..TextStyle::default()
+            },
+            ..TextData::default()
+        }),
+        ..NodeRecord::default()
+    };
+    let dark_good_text = NodeRecord {
+        id: NodeId::new("dark-good-text"),
+        name: "DarkGoodText".to_owned(),
+        kind: NodeKind::Text,
+        width: 200.0,
+        height: 24.0,
+        text: Some(TextData {
+            content: "Light on Dark".to_owned(),
+            default_style: TextStyle {
+                font: FontSpec::default(),
+                font_size: 14.0,
+                color: Some(ColorRgba::from_hex("#0f172a").unwrap()),
+                ..TextStyle::default()
+            },
+            ..TextData::default()
+        }),
+        ..NodeRecord::default()
+    };
+
+    insert_node(&mut doc, &mut res, dark_card, Some("page-1"), None);
+    insert_node(&mut doc, &mut res, dark_bad_text, Some("dark-card"), None);
+    insert_node(&mut doc, &mut res, dark_good_text, Some("dark-card"), None);
+
+    // Occurrence-level dark-mode bindings override global light tokens.
+    let dark_surface = ColorRgba::from_hex("#0f172a").unwrap();
+    let dark_low_fg = ColorRgba::from_hex("#1e293b").unwrap();
+    res.bindings.node_values.insert(
+        OccurrenceId::new("dark-card"),
+        BTreeMap::from([(
+            "fills[0].color".to_owned(),
+            VariableValue::Color(dark_surface),
+        )]),
+    );
+    res.bindings.node_values.insert(
+        OccurrenceId::new("dark-bad-text"),
+        BTreeMap::from([("text.color".to_owned(), VariableValue::Color(dark_low_fg))]),
+    );
+    // Test resolved_styles fallback for dark-good-text (white text via style snapshot).
+    res.bindings.resolved_styles.insert(
+        OccurrenceId::new("dark-good-text"),
+        BTreeMap::from([(
+            "text".to_owned(),
+            ResolvedStyleSnapshot {
+                style_name: "DarkHeading".to_owned(),
+                style_kind: "text".to_owned(),
+                text_style: Some(TextStyle {
+                    color: Some(white()),
+                    ..TextStyle::default()
+                }),
+                ..ResolvedStyleSnapshot::default()
+            },
+        )]),
+    );
+
+    let report = lint_view(&doc, &res, None, &config_only(RULE_WCAG_CONTRAST));
+    let flagged: Vec<&str> = report
+        .issues
+        .iter()
+        .filter_map(|i| i.node_id.as_deref())
+        .collect();
+    assert!(
+        flagged.contains(&"dark-bad-text"),
+        "dark-mode occurrence binding (dark fg on dark bg) must fail contrast: {flagged:?}"
+    );
+    assert!(
+        !flagged.contains(&"dark-good-text"),
+        "dark-mode resolved_styles (white fg on dark bg) must pass contrast: {flagged:?}"
+    );
+}
+
+#[test]
+fn pixel_autofix_never_writes_world_coords_to_local_transform() {
+    let (mut doc, mut res) = make_doc_with_page(Some(white()));
+    let parent = NodeRecord {
+        id: NodeId::new("parent-frame"),
+        name: "ParentFrame".to_owned(),
+        kind: NodeKind::Frame,
+        transform: Transform2D {
+            m02: 100.5,
+            m12: 20.0,
+            ..Transform2D::identity()
+        },
+        width: 200.0,
+        height: 100.0,
+        ..NodeRecord::default()
+    };
+    let child = NodeRecord {
+        id: NodeId::new("local-zero-child"),
+        name: "LocalZeroChild".to_owned(),
+        kind: NodeKind::Rectangle,
+        transform: Transform2D {
+            m02: 0.0,
+            m12: 0.0,
+            ..Transform2D::identity()
+        },
+        width: 50.0,
+        height: 40.0,
+        ..NodeRecord::default()
+    };
+    insert_node(
+        &mut doc,
+        &mut res,
+        parent,
+        Some("page-1"),
+        Some(LayoutBox {
+            x: 100.5,
+            y: 20.0,
+            width: 200.0,
+            height: 100.0,
+            ..LayoutBox::default()
+        }),
+    );
+    insert_node(
+        &mut doc,
+        &mut res,
+        child,
+        Some("parent-frame"),
+        Some(LayoutBox {
+            x: 100.5,
+            y: 20.0,
+            width: 50.0,
+            height: 40.0,
+            ..LayoutBox::default()
+        }),
+    );
+
+    // Auto-layout parent + child with fractional local transform: positional fix must be omitted.
+    let al_parent = NodeRecord {
+        id: NodeId::new("al-parent"),
+        name: "AutoParent".to_owned(),
+        kind: NodeKind::Frame,
+        auto_layout: Some(AutoLayout {
+            mode: LayoutMode::Horizontal,
+            ..AutoLayout::default()
+        }),
+        width: 200.0,
+        height: 60.0,
+        ..NodeRecord::default()
+    };
+    let al_child = NodeRecord {
+        id: NodeId::new("al-child"),
+        name: "AutoChild".to_owned(),
+        kind: NodeKind::Rectangle,
+        transform: Transform2D {
+            m02: 0.5,
+            m12: 0.5,
+            ..Transform2D::identity()
+        },
+        width: 40.0,
+        height: 40.0,
+        ..NodeRecord::default()
+    };
+    insert_node(
+        &mut doc,
+        &mut res,
+        al_parent,
+        Some("page-1"),
+        Some(LayoutBox {
+            x: 0.0,
+            y: 200.0,
+            width: 200.0,
+            height: 60.0,
+            ..LayoutBox::default()
+        }),
+    );
+    insert_node(
+        &mut doc,
+        &mut res,
+        al_child,
+        Some("al-parent"),
+        Some(LayoutBox {
+            x: 0.5,
+            y: 200.5,
+            width: 40.0,
+            height: 40.0,
+            ..LayoutBox::default()
+        }),
+    );
+
+    let cfg = config_only(RULE_PIXEL_PERFECT);
+    let issues = lint_view(&doc, &res, None, &cfg).issues;
+    let plan = generate_fix_plan(&doc, &res, &issues);
+    apply_fix_plan(&mut doc, &plan);
+
+    assert_eq!(
+        doc.nodes[&NodeId::new("parent-frame")].transform.m02,
+        101.0,
+        "parent local fractional m02 should snap to 101.0"
+    );
+    assert_eq!(
+        doc.nodes[&NodeId::new("local-zero-child")].transform.m02,
+        0.0,
+        "child local m02=0.0 must NEVER be overwritten with world LayoutBox.x=101.0"
+    );
+    assert!(
+        !plan
+            .ops
+            .iter()
+            .any(|op| op.node_id == NodeId::new("local-zero-child")
+                && op.property == "transform.m02"),
+        "must not emit transform.m02 op for child at local 0.0: {:?}",
+        plan.ops
+    );
+    assert!(
+        !plan.ops.iter().any(|op| {
+            op.node_id == NodeId::new("al-child")
+                && (op.property == "transform.m02" || op.property == "transform.m12")
+        }),
+        "must omit positional transform ops when parent auto-layout controls child placement: {:?}",
+        plan.ops
+    );
 }

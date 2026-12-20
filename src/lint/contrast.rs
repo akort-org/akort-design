@@ -2,13 +2,15 @@ use std::collections::BTreeSet;
 
 use crate::ir::{
     AkDesignDocument, ColorRgba, NodeId, NodeRecord, OccurrenceId, Paint, PaintKind, ResolvedView,
-    VariableValue,
+    TextRun, VariableValue,
 };
 
 pub const WCAG_NORMAL_THRESHOLD: f64 = 4.5;
 pub const WCAG_LARGE_THRESHOLD: f64 = 3.0;
-pub const WCAG_LARGE_FONT_SIZE: f32 = 18.0;
-pub const WCAG_LARGE_BOLD_FONT_SIZE: f32 = 14.0;
+/// WCAG 2.1 large text threshold: 18pt = 24.0px at 96dpi.
+pub const WCAG_LARGE_FONT_SIZE: f32 = 24.0;
+/// WCAG 2.1 large bold text threshold: 14pt = 18.6667px at 96dpi (`font_weight >= 700`).
+pub const WCAG_LARGE_BOLD_FONT_SIZE: f32 = 14.0 * 96.0 / 72.0;
 pub const WCAG_LARGE_BOLD_WEIGHT: u16 = 700;
 
 const OPAQUE_WHITE: ColorRgba = ColorRgba {
@@ -117,7 +119,26 @@ pub(crate) fn solid_paint_color(
 }
 
 fn lookup_token_color(resolved: &ResolvedView, token_name: &str) -> Option<ColorRgba> {
-    match resolved.tokens.values.get(token_name)? {
+    let trimmed = token_name.trim();
+    let stripped = trimmed
+        .strip_prefix('$')
+        .or_else(|| trimmed.strip_prefix('@'))
+        .unwrap_or(trimmed)
+        .trim();
+    let normalized = if let Some((col, rest)) = stripped.split_once('/')
+        && !col.contains('.')
+    {
+        format!("{col}.{rest}")
+    } else {
+        stripped.to_owned()
+    };
+    let val = resolved
+        .tokens
+        .values
+        .get(trimmed)
+        .or_else(|| resolved.tokens.values.get(stripped))
+        .or_else(|| resolved.tokens.values.get(&normalized))?;
+    match val {
         VariableValue::Color(color) => Some(*color),
         VariableValue::Float(_)
         | VariableValue::String(_)
@@ -140,6 +161,96 @@ fn lookup_binding_color(
     None
 }
 
+fn lookup_style_text_color(resolved: &ResolvedView, occ_id: &OccurrenceId) -> Option<ColorRgba> {
+    let styles = resolved.bindings.resolved_styles.get(occ_id)?;
+    for preferred in ["text", "text_style"] {
+        if let Some(snap) = styles.get(preferred)
+            && let Some(color) = snap.text_style.as_ref().and_then(|ts| ts.color)
+        {
+            return Some(color);
+        }
+    }
+    for snap in styles.values() {
+        if let Some(color) = snap.text_style.as_ref().and_then(|ts| ts.color) {
+            return Some(color);
+        }
+    }
+    None
+}
+
+fn composite_style_fill_layer(resolved: &ResolvedView, occ_id: &OccurrenceId) -> Option<ColorRgba> {
+    let styles = resolved.bindings.resolved_styles.get(occ_id)?;
+    let mut layer = ColorRgba::new(0.0, 0.0, 0.0, 0.0);
+    let mut has_fill = false;
+    let ordered = styles
+        .get("fill")
+        .or_else(|| styles.get("fills"))
+        .into_iter()
+        .chain(
+            styles
+                .iter()
+                .filter(|(k, _)| k.as_str() != "fill" && k.as_str() != "fills")
+                .map(|(_, v)| v),
+        );
+    for snap in ordered {
+        for paint in &snap.paints {
+            if let Some(c) = solid_paint_color(paint, Some(resolved)) {
+                layer = if has_fill {
+                    composite_over(c, layer)
+                } else {
+                    c
+                };
+                has_fill = true;
+            }
+        }
+        if has_fill {
+            break;
+        }
+    }
+    has_fill.then_some(layer)
+}
+
+fn resolve_fill_layer_color(
+    occ_id: &OccurrenceId,
+    idx: usize,
+    fill: &Paint,
+    resolved: &ResolvedView,
+) -> Option<ColorRgba> {
+    if !fill.visible {
+        return None;
+    }
+    let paint_opacity = fill.opacity.clamp(0.0, 1.0);
+    if paint_opacity <= 0.0 {
+        return None;
+    }
+    let bracket_key = format!("fills[{idx}].color");
+    let dot_key = format!("fills.{idx}.color");
+    let bound = if idx == 0 {
+        lookup_binding_color(
+            resolved,
+            occ_id,
+            &[
+                bracket_key.as_str(),
+                dot_key.as_str(),
+                "background",
+                "bg",
+                "fill",
+            ],
+        )
+    } else {
+        lookup_binding_color(resolved, occ_id, &[bracket_key.as_str(), dot_key.as_str()])
+    };
+    if let Some(c) = bound {
+        return Some(ColorRgba::new(
+            c.r,
+            c.g,
+            c.b,
+            c.a.clamp(0.0, 1.0) * paint_opacity,
+        ));
+    }
+    solid_paint_color(fill, Some(resolved))
+}
+
 fn composite_node_layer(
     occ_id: &OccurrenceId,
     node: &NodeRecord,
@@ -155,8 +266,8 @@ fn composite_node_layer(
     }
     let mut layer = ColorRgba::new(0.0, 0.0, 0.0, 0.0);
     let mut has_fill = false;
-    for fill in &node.fills {
-        if let Some(c) = solid_paint_color(fill, Some(resolved)) {
+    for (idx, fill) in node.fills.iter().enumerate() {
+        if let Some(c) = resolve_fill_layer_color(occ_id, idx, fill, resolved) {
             layer = if has_fill {
                 composite_over(c, layer)
             } else {
@@ -165,9 +276,22 @@ fn composite_node_layer(
             has_fill = true;
         }
     }
+    if !has_fill && let Some(style_layer) = composite_style_fill_layer(resolved, occ_id) {
+        layer = style_layer;
+        has_fill = true;
+    }
     if !has_fill
-        && let Some(bound) =
-            lookup_binding_color(resolved, occ_id, &["background", "fill", "fills.0.color"])
+        && let Some(bound) = lookup_binding_color(
+            resolved,
+            occ_id,
+            &[
+                "background",
+                "bg",
+                "fill",
+                "fills[0].color",
+                "fills.0.color",
+            ],
+        )
     {
         layer = bound;
         has_fill = true;
@@ -275,6 +399,42 @@ pub fn resolve_effective_background(
     bg
 }
 
+fn resolve_text_foreground_base(
+    occ_id: &OccurrenceId,
+    node: &NodeRecord,
+    resolved: &ResolvedView,
+) -> Option<ColorRgba> {
+    lookup_binding_color(
+        resolved,
+        occ_id,
+        &[
+            "text.color",
+            "text.default_style.color",
+            "color",
+            "fills[0].color",
+            "fills.0.color",
+            "fill",
+        ],
+    )
+    .or_else(|| lookup_style_text_color(resolved, occ_id))
+    .or_else(|| {
+        node.text.as_ref().and_then(|text| {
+            text.default_style
+                .color_token
+                .as_deref()
+                .and_then(|tok| lookup_token_color(resolved, tok))
+                .or(text.default_style.color)
+        })
+    })
+    .or_else(|| {
+        node.fills
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(idx, fill)| resolve_fill_layer_color(occ_id, idx, fill, resolved))
+    })
+}
+
 pub fn resolve_text_foreground(
     occ_id: &OccurrenceId,
     node: &NodeRecord,
@@ -285,29 +445,39 @@ pub fn resolve_text_foreground(
         return None;
     }
 
-    let base_color = node
-        .text
-        .as_ref()
-        .and_then(|text| {
-            text.default_style
-                .color_token
-                .as_deref()
-                .and_then(|tok| lookup_token_color(resolved, tok))
-                .or(text.default_style.color)
-        })
-        .or_else(|| {
-            lookup_binding_color(
-                resolved,
-                occ_id,
-                &["text.color", "color", "fills.0.color", "fill"],
-            )
-        })
-        .or_else(|| {
-            node.fills
-                .iter()
-                .rev()
-                .find_map(|fill| solid_paint_color(fill, Some(resolved)))
-        })?;
+    let base_color = resolve_text_foreground_base(occ_id, node, resolved)?;
+    Some(ColorRgba::new(
+        base_color.r,
+        base_color.g,
+        base_color.b,
+        base_color.a.clamp(0.0, 1.0) * node_opacity,
+    ))
+}
+
+pub fn resolve_run_foreground(
+    occ_id: &OccurrenceId,
+    node: &NodeRecord,
+    run_idx: usize,
+    run: &TextRun,
+    resolved: &ResolvedView,
+) -> Option<ColorRgba> {
+    let node_opacity = node.opacity.clamp(0.0, 1.0);
+    if node_opacity <= 0.0 {
+        return None;
+    }
+
+    let bracket_key = format!("text.runs[{run_idx}].color");
+    let dot_key = format!("text.runs.{run_idx}.color");
+    let base_color =
+        lookup_binding_color(resolved, occ_id, &[bracket_key.as_str(), dot_key.as_str()])
+            .or_else(|| {
+                run.style
+                    .color_token
+                    .as_deref()
+                    .and_then(|tok| lookup_token_color(resolved, tok))
+            })
+            .or(run.style.color)
+            .or_else(|| resolve_text_foreground_base(occ_id, node, resolved))?;
 
     Some(ColorRgba::new(
         base_color.r,

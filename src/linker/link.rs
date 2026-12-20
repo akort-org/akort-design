@@ -6,16 +6,17 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    AkDesignDocument, CodeConnectEntry, DocumentColorProfile, ModuleKind, NodeId, NodeKind,
-    NodeRecord, OverrideValue, PageMeta, Paint, PaintKind, ProjectProvenance, ProjectSourceIndex,
-    SharedStyle, SourceSpan, TextStyle, ThemeOverlay, VariableCollection, VariableValue,
-    ViewportSpec, normalize_f32,
+    AkDesignDocument, CodeConnectEntry, DocumentColorProfile, InstanceOverride, ModuleKind, NodeId,
+    NodeKind, NodeRecord, OverrideValue, PageMeta, Paint, PaintKind, ProjectProvenance,
+    ProjectSourceIndex, SharedStyle, SourceSpan, TextStyle, ThemeOverlay, VariableCollection,
+    VariableValue, ViewportSpec, normalize_f32,
 };
 use crate::limits::{MAX_ARTBOARDS, MAX_NODES};
-use crate::linker::graph::ProjectGraph;
+use crate::linker::graph::{ProjectGraph, is_synthetic_default_page};
 use crate::linker::manifest::MANIFEST_FILE;
 
 const BUILD_CACHE_DOMAIN: &[u8] = b"akort-design:build-cache:v1\0";
+const EMPTY_SLOT_OVERRIDE_PREFIX: &str = "__akort_empty_slot__:";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LinkedProject {
@@ -179,7 +180,7 @@ pub fn link_project(graph: ProjectGraph) -> DesignResult<LinkedProject> {
 
     let primary_modules = collect_primary_modules(&graph);
 
-    let (nodes, node_to_file, component_files, packed_modules) = {
+    let (nodes, mut node_to_file, component_files, packed_modules) = {
         let mut state = LinkerState {
             graph: &graph,
             alias_tables: &alias_tables,
@@ -248,20 +249,202 @@ pub fn link_project(graph: ProjectGraph) -> DesignResult<LinkedProject> {
     }
 
     let mut version: u32 = 1;
-    let mut color_profile = DocumentColorProfile::Srgb;
-    let mut pages: Vec<PageMeta> = Vec::new();
     let mut code_connect: BTreeMap<String, CodeConnectEntry> = BTreeMap::new();
 
     for rel_path in &primary_modules {
-        if let Some(module) = graph.modules.get(rel_path) {
-            if module.parsed.document.version > version {
-                version = module.parsed.document.version;
-            }
-            if rel_path == &graph.entrypoint {
-                color_profile = module.parsed.document.color_profile;
-            }
-            pages.extend(module.parsed.document.pages.iter().cloned());
+        if let Some(module) = graph.modules.get(rel_path)
+            && module.parsed.document.version > version
+        {
+            version = module.parsed.document.version;
         }
+    }
+
+    let color_profile = if let Some(profile) = graph.manifest.manifest.color_profile {
+        profile
+    } else if let Some(entry_mod) = graph.modules.get(&graph.entrypoint)
+        && entry_mod.parsed.document.color_profile == DocumentColorProfile::DisplayP3
+    {
+        DocumentColorProfile::DisplayP3
+    } else if primary_modules.iter().any(|rel_path| {
+        graph
+            .modules
+            .get(rel_path)
+            .is_some_and(|m| m.parsed.document.color_profile == DocumentColorProfile::DisplayP3)
+    }) || graph
+        .preservation
+        .as_ref()
+        .is_some_and(|p| p.color_profile == DocumentColorProfile::DisplayP3)
+    {
+        DocumentColorProfile::DisplayP3
+    } else {
+        DocumentColorProfile::Srgb
+    };
+
+    let mut collected_pages: Vec<(String, PageMeta)> = Vec::new();
+    for rel_path in &primary_modules {
+        let Some(module) = graph.modules.get(rel_path) else {
+            continue;
+        };
+        match module.kind {
+            ModuleKind::Page => {
+                for page in &module.parsed.document.pages {
+                    collected_pages.push((rel_path.clone(), page.clone()));
+                }
+            }
+            ModuleKind::SingleFile => {
+                let has_explicit = module
+                    .parsed
+                    .document
+                    .pages
+                    .iter()
+                    .any(|p| !is_synthetic_default_page(&module.parsed, p));
+                for page in &module.parsed.document.pages {
+                    if !has_explicit || !is_synthetic_default_page(&module.parsed, page) {
+                        collected_pages.push((rel_path.clone(), page.clone()));
+                    }
+                }
+            }
+            ModuleKind::Screen | ModuleKind::Component => {
+                for page in &module.parsed.document.pages {
+                    if !is_synthetic_default_page(&module.parsed, page) {
+                        collected_pages.push((rel_path.clone(), page.clone()));
+                    }
+                }
+            }
+            ModuleKind::Token | ModuleKind::Theme => {}
+        }
+    }
+
+    if !graph.manifest.manifest.pages.is_empty() {
+        let mut ordered: Vec<(String, PageMeta)> = Vec::with_capacity(collected_pages.len());
+        let mut used = vec![false; collected_pages.len()];
+        for manifest_entry in &graph.manifest.manifest.pages {
+            for (idx, (rel_path, page)) in collected_pages.iter().enumerate() {
+                if !used[idx]
+                    && (rel_path == manifest_entry
+                        || page.id.as_str() == manifest_entry.as_str()
+                        || page.name == *manifest_entry)
+                {
+                    used[idx] = true;
+                    ordered.push((rel_path.clone(), page.clone()));
+                }
+            }
+        }
+        for (idx, item) in collected_pages.into_iter().enumerate() {
+            if !used[idx] {
+                ordered.push(item);
+            }
+        }
+        collected_pages = ordered;
+    }
+
+    let mut claimed: BTreeSet<NodeId> = BTreeSet::new();
+    for (_, page) in &mut collected_pages {
+        let mut page_seen: BTreeSet<NodeId> = BTreeSet::new();
+        page.root_children.retain(|id| page_seen.insert(id.clone()));
+        for id in &page.root_children {
+            claimed.insert(id.clone());
+        }
+    }
+
+    let mut page_instanced_targets: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (rel_path, _) in &collected_pages {
+        if page_instanced_targets.contains_key(rel_path) {
+            continue;
+        }
+        if let Some(page_mod) = graph.modules.get(rel_path)
+            && page_mod.kind == ModuleKind::Page
+        {
+            let targets =
+                collect_page_instanced_component_modules(rel_path, page_mod, &graph, &alias_tables);
+            page_instanced_targets.insert(rel_path.clone(), targets);
+        }
+    }
+
+    for (rel_path, page) in &mut collected_pages {
+        let Some(page_mod) = graph.modules.get(rel_path) else {
+            continue;
+        };
+        if page_mod.kind != ModuleKind::Page {
+            continue;
+        }
+        let instanced_targets = page_instanced_targets.get(rel_path);
+        for use_decl in &page_mod.parsed.uses {
+            let Some(target_mod) = graph.modules.get(&use_decl.module_path) else {
+                continue;
+            };
+            if !matches!(target_mod.kind, ModuleKind::Screen | ModuleKind::Component)
+                || !packed_modules.contains(&use_decl.module_path)
+            {
+                continue;
+            }
+            if target_mod.kind == ModuleKind::Component
+                && (is_symbol_only_page_alias(&use_decl.alias)
+                    || instanced_targets.is_some_and(|s| s.contains(&use_decl.module_path)))
+            {
+                continue;
+            }
+            for root_id in collect_packed_module_roots(target_mod, &nodes) {
+                if claimed.insert(root_id.clone()) {
+                    page.root_children.push(root_id);
+                }
+            }
+        }
+    }
+
+    for (rel_path, page) in &mut collected_pages {
+        let Some(page_mod) = graph.modules.get(rel_path) else {
+            continue;
+        };
+        if page_mod.kind != ModuleKind::Page {
+            continue;
+        }
+        for use_decl in &page_mod.parsed.uses {
+            if is_symbol_only_page_alias(&use_decl.alias)
+                || !packed_modules.contains(&use_decl.module_path)
+            {
+                continue;
+            }
+            let Some(target_mod) = graph.modules.get(&use_decl.module_path) else {
+                continue;
+            };
+            if target_mod.kind != ModuleKind::Component {
+                continue;
+            }
+            for root_id in collect_packed_module_roots(target_mod, &nodes) {
+                if claimed.insert(root_id.clone()) {
+                    page.root_children.push(root_id);
+                }
+            }
+        }
+    }
+
+    for (rel_path, page) in &collected_pages {
+        let Some(module) = graph.modules.get(rel_path) else {
+            continue;
+        };
+        if is_synthetic_default_page(&module.parsed, page) {
+            continue;
+        }
+        let span = module
+            .parsed
+            .spans
+            .get(&page.id)
+            .map(|existing| {
+                let mut cloned = existing.clone();
+                if cloned.file.is_empty() {
+                    cloned.file = rel_path.clone();
+                }
+                cloned
+            })
+            .unwrap_or_else(|| SourceSpan {
+                file: rel_path.clone(),
+                start_byte: 0,
+                end_byte: 0,
+                line: 1,
+                col: 1,
+            });
+        node_to_file.insert(page.id.clone(), span);
     }
 
     for rel_path in &graph.topo_order {
@@ -275,25 +458,34 @@ pub fn link_project(graph: ProjectGraph) -> DesignResult<LinkedProject> {
         }
     }
 
+    let mut pages: Vec<PageMeta> = collected_pages.into_iter().map(|(_, p)| p).collect();
     let top_level_roots: Vec<NodeId> = nodes
         .values()
         .filter(|n| n.parent.is_none())
         .map(|n| n.id.clone())
         .collect();
+    let non_component_roots: Vec<NodeId> = nodes
+        .values()
+        .filter(|n| {
+            n.parent.is_none() && !matches!(n.kind, NodeKind::Component | NodeKind::ComponentSet)
+        })
+        .map(|n| n.id.clone())
+        .collect();
     if pages.is_empty() && !top_level_roots.is_empty() {
+        let root_children = if non_component_roots.is_empty() {
+            top_level_roots
+        } else {
+            non_component_roots
+        };
         pages.push(PageMeta {
             id: NodeId::new("page.default"),
             name: graph.manifest.manifest.name.clone(),
             background: None,
-            root_children: top_level_roots,
+            root_children,
         });
     } else if !pages.is_empty() {
-        let mut listed: BTreeSet<NodeId> = pages
-            .iter()
-            .flat_map(|p| p.root_children.iter().cloned())
-            .collect();
-        for root_id in top_level_roots {
-            if listed.insert(root_id.clone()) {
+        for root_id in non_component_roots {
+            if claimed.insert(root_id.clone()) {
                 pages[0].root_children.push(root_id);
             }
         }
@@ -496,14 +688,18 @@ impl LinkerState<'_> {
         }
 
         let children_to_pack = node.children.clone();
-        let slot_defaults_to_pack: Vec<NodeId> = module
+        let slot_defaults_to_pack: Vec<(String, NodeId)> = module
             .parsed
             .slots
             .get(node_id)
             .map(|decls| {
                 decls
                     .iter()
-                    .flat_map(|d| d.default_children.iter().cloned())
+                    .flat_map(|d| {
+                        d.default_children
+                            .iter()
+                            .map(move |cid| (d.name.clone(), cid.clone()))
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -533,12 +729,18 @@ impl LinkerState<'_> {
         for child_id in children_to_pack {
             self.pack_node_subtree(module_path, &child_id)?;
         }
-        for default_child_id in slot_defaults_to_pack {
+        for (slot_name, default_child_id) in slot_defaults_to_pack {
             self.pack_node_subtree(module_path, &default_child_id)?;
-            if let Some(default_node) = self.nodes.get_mut(&default_child_id)
-                && default_node.parent.is_none()
-            {
+            if let Some(default_node) = self.nodes.get_mut(&default_child_id) {
                 default_node.parent = Some(node_id.clone());
+                if default_node.slot_name.is_none() {
+                    default_node.slot_name = Some(slot_name);
+                }
+            }
+            if let Some(parent_node) = self.nodes.get_mut(node_id)
+                && !parent_node.children.contains(&default_child_id)
+            {
+                parent_node.children.push(default_child_id);
             }
         }
 
@@ -560,12 +762,12 @@ impl LinkerState<'_> {
         };
 
         let declared_slots = collect_component_slots(comp_module, comp_root_id);
+        let declared_names: BTreeSet<&str> =
+            declared_slots.iter().map(|(n, _)| n.as_str()).collect();
         let fills_opt = inst_module.parsed.slot_fills.get(inst_id);
 
         let mut fill_map: BTreeMap<String, Vec<NodeId>> = BTreeMap::new();
         if let Some(fills) = fills_opt {
-            let declared_names: BTreeSet<&str> =
-                declared_slots.iter().map(|(n, _)| n.as_str()).collect();
             for fill in fills {
                 if !declared_names.contains(fill.slot_name.as_str()) {
                     return Err(DesignError::Link(format!(
@@ -585,38 +787,41 @@ impl LinkerState<'_> {
             }
         }
 
-        if declared_slots.is_empty() {
+        if let Some(inst_node) = self.nodes.get(inst_id) {
+            for child_id in &inst_node.children {
+                if let Some(child_node) = self.nodes.get(child_id)
+                    && let Some(slot_name) = &child_node.slot_name
+                    && !declared_names.contains(slot_name.as_str())
+                {
+                    return Err(DesignError::Link(format!(
+                        "instance `{inst_id}` in `{inst_module_path}` child `{child_id}` targets unknown slot `{slot_name}` not declared on component `{comp_root_id}`"
+                    )));
+                }
+            }
+        }
+
+        if fill_map.is_empty() {
             return Ok(());
         }
 
         let mut new_children: Vec<NodeId> = Vec::new();
         let mut seen_children: BTreeSet<NodeId> = BTreeSet::new();
+        let mut empty_slot_markers: Vec<String> = Vec::new();
 
-        for (slot_name, default_children) in declared_slots {
-            if let Some(filled_children) = fill_map.get(&slot_name) {
+        for (slot_name, _) in &declared_slots {
+            if let Some(filled_children) = fill_map.get(slot_name) {
+                if filled_children.is_empty() {
+                    empty_slot_markers.push(format!("{EMPTY_SLOT_OVERRIDE_PREFIX}{slot_name}"));
+                    continue;
+                }
                 for child_id in filled_children {
                     self.pack_node_subtree(inst_module_path, child_id)?;
                     if let Some(child_node) = self.nodes.get_mut(child_id) {
                         child_node.parent = Some(inst_id.clone());
-                        if child_node.slot_name.is_none() {
-                            child_node.slot_name = Some(slot_name.clone());
-                        }
+                        child_node.slot_name = Some(slot_name.clone());
                     }
                     if seen_children.insert(child_id.clone()) {
                         new_children.push(child_id.clone());
-                    }
-                }
-            } else {
-                for default_child_id in default_children {
-                    let cloned_id = self.clone_default_slot_subtree(
-                        inst_id,
-                        &slot_name,
-                        &default_child_id,
-                        Some(inst_id.clone()),
-                        true,
-                    )?;
-                    if seen_children.insert(cloned_id.clone()) {
-                        new_children.push(cloned_id);
                     }
                 }
             }
@@ -630,55 +835,109 @@ impl LinkerState<'_> {
                 }
             }
             inst_node.children = new_children;
+            let empty_marker_value = OverrideValue::Property(serde_json::Value::Array(Vec::new()));
+            for target_path in empty_slot_markers {
+                if !inst_node
+                    .instance_overrides
+                    .iter()
+                    .any(|ov| ov.target_path == target_path && ov.value == empty_marker_value)
+                {
+                    inst_node.instance_overrides.push(InstanceOverride {
+                        target_path,
+                        value: empty_marker_value.clone(),
+                    });
+                }
+            }
         }
 
         Ok(())
     }
+}
 
-    fn clone_default_slot_subtree(
-        &mut self,
-        inst_id: &NodeId,
-        slot_name: &str,
-        orig_id: &NodeId,
-        new_parent: Option<NodeId>,
-        is_slot_root: bool,
-    ) -> DesignResult<NodeId> {
-        let Some(orig_node) = self.nodes.get(orig_id).cloned() else {
-            return Err(DesignError::Link(format!(
-                "default slot child `{orig_id}` for slot `{slot_name}` is missing from packed component"
-            )));
+fn is_symbol_only_page_alias(alias: &str) -> bool {
+    alias.starts_with("ref_")
+}
+
+fn collect_page_instanced_component_modules(
+    rel_path: &str,
+    page_mod: &crate::linker::graph::LoadedModule,
+    graph: &ProjectGraph,
+    alias_tables: &BTreeMap<String, BTreeMap<String, String>>,
+) -> BTreeSet<String> {
+    let mod_aliases = alias_tables.get(rel_path);
+    let used_component_paths: Vec<&str> = page_mod
+        .parsed
+        .uses
+        .iter()
+        .filter_map(|u| {
+            graph
+                .modules
+                .get(&u.module_path)
+                .filter(|m| m.kind == ModuleKind::Component)
+                .map(|_| u.module_path.as_str())
+        })
+        .collect();
+
+    let mut instanced_targets: BTreeSet<String> = BTreeSet::new();
+    for node in page_mod.parsed.document.nodes.values() {
+        if node.kind != NodeKind::Instance {
+            continue;
+        }
+        let Some(comp_id) = &node.component_id else {
+            continue;
         };
-        let cloned_id = NodeId::new(format!("{inst_id}.slot.{slot_name}.{orig_id}"));
-        let mut cloned_children = Vec::with_capacity(orig_node.children.len());
-        for child_id in &orig_node.children {
-            let cloned_child_id = self.clone_default_slot_subtree(
-                inst_id,
-                slot_name,
-                child_id,
-                Some(cloned_id.clone()),
-                false,
-            )?;
-            cloned_children.push(cloned_child_id);
+        let raw = comp_id.as_str();
+        if let Some((prefix, _)) = raw.split_once("::")
+            && let Some(target_path) = mod_aliases.and_then(|m| m.get(prefix))
+        {
+            instanced_targets.insert(target_path.clone());
+            continue;
         }
-
-        let mut cloned_node = orig_node;
-        cloned_node.id = cloned_id.clone();
-        cloned_node.parent = new_parent;
-        cloned_node.children = cloned_children;
-        cloned_node.wire_guid = None;
-        if is_slot_root {
-            cloned_node.slot_name = Some(slot_name.to_owned());
+        if let Some((prefix, _)) = raw.split_once('.')
+            && let Some(target_path) = mod_aliases.and_then(|m| m.get(prefix))
+        {
+            instanced_targets.insert(target_path.clone());
+            continue;
         }
-
-        if let Some(span) = self.node_to_file.get(orig_id).cloned() {
-            self.node_to_file.insert(cloned_id.clone(), span);
+        for &target_path in &used_component_paths {
+            if matches!(
+                try_find_component_in_module(target_path, raw, graph),
+                Ok(Some(_))
+            ) {
+                instanced_targets.insert(target_path.to_owned());
+            }
         }
-        if let Some(owner) = self.node_owners.get(orig_id).cloned() {
-            self.node_owners.insert(cloned_id.clone(), owner);
-        }
-        self.nodes.insert(cloned_id.clone(), cloned_node);
-        Ok(cloned_id)
     }
+    instanced_targets
+}
+
+fn collect_packed_module_roots(
+    target_mod: &crate::linker::graph::LoadedModule,
+    nodes: &BTreeMap<NodeId, NodeRecord>,
+) -> Vec<NodeId> {
+    let slot_fill_nodes: BTreeSet<&NodeId> = target_mod
+        .parsed
+        .slot_fills
+        .values()
+        .flatten()
+        .flat_map(|fill| fill.children.iter())
+        .collect();
+    let mut target_roots: Vec<(&str, NodeId)> = target_mod
+        .parsed
+        .document
+        .nodes
+        .values()
+        .filter(|n| {
+            n.parent.is_none()
+                && !slot_fill_nodes.contains(&n.id)
+                && nodes
+                    .get(&n.id)
+                    .is_some_and(|packed| packed.parent.is_none())
+        })
+        .map(|n| (n.order_key.as_str(), n.id.clone()))
+        .collect();
+    target_roots.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
+    target_roots.into_iter().map(|(_, id)| id).collect()
 }
 
 fn collect_primary_modules(graph: &ProjectGraph) -> Vec<String> {
@@ -709,7 +968,10 @@ fn collect_primary_modules(graph: &ProjectGraph) -> Vec<String> {
         {
             for use_decl in &module.parsed.uses {
                 if let Some(target) = graph.modules.get(&use_decl.module_path)
-                    && matches!(target.kind, ModuleKind::Screen | ModuleKind::Page)
+                    && matches!(
+                        target.kind,
+                        ModuleKind::Screen | ModuleKind::Page | ModuleKind::Component
+                    )
                 {
                     queue.push_back(use_decl.module_path.clone());
                 }
@@ -805,18 +1067,37 @@ fn merge_module_collections(
                 if let VariableValue::Alias { collection, name } = val {
                     let raw = if collection.starts_with('$') {
                         Some(format!("{collection}.{name}"))
-                    } else if collection.is_empty() && name.starts_with('$') {
+                    } else if collection.is_empty() && !name.is_empty() {
                         Some(name.clone())
+                    } else if !collection.is_empty() {
+                        let mod_aliases = alias_tables.get(module_path);
+                        let collection_is_alias =
+                            mod_aliases.is_some_and(|m| m.contains_key(collection.as_str()));
+                        let local_col = collections
+                            .get(collection.as_str())
+                            .or_else(|| collections.values().find(|c| c.name == *collection));
+                        if collection_is_alias || local_col.is_none() {
+                            Some(format!("{collection}.{name}"))
+                        } else if let Some(col_def) = local_col
+                            && (col_def.variables.contains_key(name.as_str())
+                                || col_def.variables.values().any(|v| v.name == *name))
+                        {
+                            None
+                        } else if name.starts_with('$') || name.contains('.') {
+                            Some(name.clone())
+                        } else {
+                            return Err(DesignError::Link(format!(
+                                "unresolved token alias `{collection}.{name}` in `{module_path}`"
+                            )));
+                        }
                     } else {
                         None
                     };
                     if let Some(raw_ref) = raw {
-                        let canonical =
-                            resolve_token_ref(&raw_ref, module_path, graph, alias_tables)?;
-                        if let Some((c, n)) = canonical.split_once('.') {
-                            *collection = c.to_owned();
-                            *name = n.to_owned();
-                        }
+                        let (c, n) =
+                            resolve_token_ref_parts(&raw_ref, module_path, graph, alias_tables)?;
+                        *collection = c;
+                        *name = n;
                     }
                 }
             }
@@ -886,36 +1167,66 @@ fn resolve_token_ref(
     graph: &ProjectGraph,
     alias_tables: &BTreeMap<String, BTreeMap<String, String>>,
 ) -> DesignResult<String> {
-    let Some(stripped) = raw_ref.strip_prefix('$') else {
-        return Ok(raw_ref.to_owned());
+    let (col_key, var_key) = resolve_token_ref_parts(raw_ref, module_path, graph, alias_tables)?;
+    Ok(format!("{col_key}.{var_key}"))
+}
+
+fn resolve_token_ref_parts(
+    raw_ref: &str,
+    module_path: &str,
+    graph: &ProjectGraph,
+    alias_tables: &BTreeMap<String, BTreeMap<String, String>>,
+) -> DesignResult<(String, String)> {
+    let (had_sigil, body) = match raw_ref.strip_prefix('$') {
+        Some(s) => (true, s),
+        None => (false, raw_ref),
     };
-    let Some((alias, rest)) = stripped.split_once('.') else {
+    if body.is_empty() {
         return Err(DesignError::Link(format!(
-            "invalid token reference `{raw_ref}` in `{module_path}`: expected `$alias.token`"
-        )));
-    };
-    if rest.is_empty() {
-        return Err(DesignError::Link(format!(
-            "invalid token reference `{raw_ref}` in `{module_path}`: empty token name"
+            "invalid token reference `{raw_ref}` in `{module_path}`: empty token reference"
         )));
     }
-    let target_path = alias_tables
-        .get(module_path)
-        .and_then(|m| m.get(alias))
-        .ok_or_else(|| {
-            DesignError::Link(format!(
-                "unknown import alias `{alias}` in `{module_path}` for token reference `{raw_ref}`"
-            ))
-        })?;
-
-    let mut visited = BTreeSet::new();
-    let Some((col_key, var_key)) = find_token_in_module(target_path, rest, graph, &mut visited)?
-    else {
+    if let Some((prefix, rest)) = body.split_once('.') {
+        if rest.is_empty() {
+            return Err(DesignError::Link(format!(
+                "invalid token reference `{raw_ref}` in `{module_path}`: empty token name"
+            )));
+        }
+        if let Some(target_path) = alias_tables.get(module_path).and_then(|m| m.get(prefix)) {
+            let mut visited = BTreeSet::new();
+            let Some((col_key, var_key)) =
+                find_token_in_module(target_path, rest, graph, &mut visited)?
+            else {
+                return Err(DesignError::Link(format!(
+                    "unresolved token `{raw_ref}` in `{module_path}`: `{rest}` not found in `{target_path}`"
+                )));
+            };
+            return Ok((col_key, var_key));
+        }
+        if !had_sigil {
+            let mut visited = BTreeSet::new();
+            if let Some((col_key, var_key)) =
+                find_token_in_module(module_path, body, graph, &mut visited)?
+            {
+                return Ok((col_key, var_key));
+            }
+        }
         return Err(DesignError::Link(format!(
-            "unresolved token `{raw_ref}` in `{module_path}`: `{rest}` not found in `{target_path}`"
+            "unknown import alias `{prefix}` in `{module_path}` for token reference `{raw_ref}`"
         )));
-    };
-    Ok(format!("{col_key}.{var_key}"))
+    }
+
+    if !had_sigil {
+        let mut visited = BTreeSet::new();
+        if let Some((col_key, var_key)) =
+            find_token_in_module(module_path, body, graph, &mut visited)?
+        {
+            return Ok((col_key, var_key));
+        }
+    }
+    Err(DesignError::Link(format!(
+        "invalid token reference `{raw_ref}` in `{module_path}`: expected `$alias.token`"
+    )))
 }
 
 fn find_token_in_module(
@@ -931,16 +1242,31 @@ fn find_token_in_module(
         return Ok(None);
     };
 
-    if let Some((col_part, var_part)) = rest.split_once('.') {
-        for (col_key, col) in &target_module.parsed.document.collections {
-            if col_key == col_part || col.name == col_part {
-                if col.variables.contains_key(var_part) {
-                    return Ok(Some((col_key.clone(), var_part.to_owned())));
-                }
-                if let Some((vk, _)) = col.variables.iter().find(|(_, v)| v.name == var_part) {
-                    return Ok(Some((col_key.clone(), vk.clone())));
-                }
-            }
+    let mut prefix_candidates: Vec<(usize, &str, &VariableCollection, &str)> = Vec::new();
+    for (col_key, col) in &target_module.parsed.document.collections {
+        if let Some(var_part) = rest
+            .strip_prefix(col_key.as_str())
+            .and_then(|s| s.strip_prefix('.'))
+            && !var_part.is_empty()
+        {
+            prefix_candidates.push((col_key.len(), col_key.as_str(), col, var_part));
+        }
+        if col.name != *col_key
+            && let Some(var_part) = rest
+                .strip_prefix(col.name.as_str())
+                .and_then(|s| s.strip_prefix('.'))
+            && !var_part.is_empty()
+        {
+            prefix_candidates.push((col.name.len(), col_key.as_str(), col, var_part));
+        }
+    }
+    prefix_candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+    for (_, col_key, col, var_part) in prefix_candidates {
+        if col.variables.contains_key(var_part) {
+            return Ok(Some((col_key.to_owned(), var_part.to_owned())));
+        }
+        if let Some((vk, _)) = col.variables.iter().find(|(_, v)| v.name == var_part) {
+            return Ok(Some((col_key.to_owned(), vk.clone())));
         }
     }
 
@@ -982,37 +1308,35 @@ fn find_token_in_module(
     Ok(None)
 }
 
-fn resolve_style_ref(
-    raw_ref: &str,
+fn find_local_style_in_module(
     module_path: &str,
+    style_name: &str,
     graph: &ProjectGraph,
-    alias_tables: &BTreeMap<String, BTreeMap<String, String>>,
-) -> DesignResult<String> {
-    let Some(stripped) = raw_ref.strip_prefix('@') else {
-        return Ok(raw_ref.to_owned());
-    };
-    let Some((alias, style_name)) = stripped.split_once('.') else {
-        return Err(DesignError::Link(format!(
-            "invalid style reference `{raw_ref}` in `{module_path}`: expected `@alias.style`"
-        )));
-    };
-    if style_name.is_empty() {
-        return Err(DesignError::Link(format!(
-            "invalid style reference `{raw_ref}` in `{module_path}`: empty style name"
-        )));
+) -> Option<String> {
+    let module = graph.modules.get(module_path)?;
+    if module.parsed.document.styles.contains_key(style_name) {
+        return Some(style_name.to_owned());
     }
-    let target_path = alias_tables
-        .get(module_path)
-        .and_then(|m| m.get(alias))
-        .ok_or_else(|| {
-            DesignError::Link(format!(
-                "unknown import alias `{alias}` in `{module_path}` for style reference `{raw_ref}`"
-            ))
-        })?;
+    module
+        .parsed
+        .document
+        .styles
+        .iter()
+        .find(|(_, s)| s.name == style_name)
+        .map(|(key, _)| key.clone())
+}
+
+fn find_style_in_module(
+    target_path: &str,
+    style_name: &str,
+    graph: &ProjectGraph,
+    visited: &mut BTreeSet<String>,
+) -> DesignResult<Option<String>> {
+    if !visited.insert(target_path.to_owned()) {
+        return Ok(None);
+    }
     let Some(target_module) = graph.modules.get(target_path) else {
-        return Err(DesignError::Link(format!(
-            "imported module `{target_path}` not loaded for style reference `{raw_ref}`"
-        )));
+        return Ok(None);
     };
     if target_module
         .parsed
@@ -1020,7 +1344,7 @@ fn resolve_style_ref(
         .styles
         .contains_key(style_name)
     {
-        return Ok(style_name.to_owned());
+        return Ok(Some(style_name.to_owned()));
     }
     if let Some((key, _)) = target_module
         .parsed
@@ -1029,10 +1353,82 @@ fn resolve_style_ref(
         .iter()
         .find(|(_, s)| s.name == style_name)
     {
-        return Ok(key.clone());
+        return Ok(Some(key.clone()));
+    }
+    if target_module.kind == ModuleKind::Token {
+        let mut transitive_matches: Vec<String> = Vec::new();
+        for use_decl in &target_module.parsed.uses {
+            if let Some(found) =
+                find_style_in_module(&use_decl.module_path, style_name, graph, visited)?
+            {
+                transitive_matches.push(found);
+            }
+        }
+        transitive_matches.sort();
+        transitive_matches.dedup();
+        if transitive_matches.len() == 1 {
+            return Ok(transitive_matches.into_iter().next());
+        }
+        if transitive_matches.len() > 1 {
+            return Err(DesignError::Link(format!(
+                "ambiguous re-exported style `{style_name}` in `{target_path}`"
+            )));
+        }
+    }
+    Ok(None)
+}
+
+fn resolve_style_ref(
+    raw_ref: &str,
+    module_path: &str,
+    graph: &ProjectGraph,
+    alias_tables: &BTreeMap<String, BTreeMap<String, String>>,
+) -> DesignResult<String> {
+    let (had_sigil, body) = match raw_ref.strip_prefix('@') {
+        Some(s) => (true, s),
+        None => (false, raw_ref),
+    };
+    if body.is_empty() {
+        return Err(DesignError::Link(format!(
+            "invalid style reference `{raw_ref}` in `{module_path}`: empty style reference"
+        )));
+    }
+    if let Some((prefix, style_name)) = body.split_once('.') {
+        if style_name.is_empty() {
+            return Err(DesignError::Link(format!(
+                "invalid style reference `{raw_ref}` in `{module_path}`: empty style name"
+            )));
+        }
+        if let Some(target_path) = alias_tables.get(module_path).and_then(|m| m.get(prefix)) {
+            if !graph.modules.contains_key(target_path) {
+                return Err(DesignError::Link(format!(
+                    "imported module `{target_path}` not loaded for style reference `{raw_ref}`"
+                )));
+            }
+            let mut visited = BTreeSet::new();
+            let Some(style_key) =
+                find_style_in_module(target_path, style_name, graph, &mut visited)?
+            else {
+                return Err(DesignError::Link(format!(
+                    "unresolved style `{raw_ref}` in `{module_path}`: `{style_name}` not found in `{target_path}`"
+                )));
+            };
+            return Ok(style_key);
+        }
+        if !had_sigil && let Some(local_key) = find_local_style_in_module(module_path, body, graph)
+        {
+            return Ok(local_key);
+        }
+        return Err(DesignError::Link(format!(
+            "unknown import alias `{prefix}` in `{module_path}` for style reference `{raw_ref}`"
+        )));
+    }
+
+    if !had_sigil && let Some(local_key) = find_local_style_in_module(module_path, body, graph) {
+        return Ok(local_key);
     }
     Err(DesignError::Link(format!(
-        "unresolved style `{raw_ref}` in `{module_path}`: `{style_name}` not found in `{target_path}`"
+        "invalid style reference `{raw_ref}` in `{module_path}`: expected `@alias.style`"
     )))
 }
 

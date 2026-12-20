@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use taffy::geometry::{Line, Rect, Size};
@@ -11,12 +12,25 @@ use taffy::{LayoutInput, LayoutOutput, NodeId as TaffyNodeId, TaffyTree, compute
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    AkDesignDocument, Align, AutoLayout, ConstraintAxis, GridTrack, Justify, LayoutBox, LayoutMode,
-    NodeId, NodeKind, NodeRecord, OccurrenceId, ResolvedView, SizingMode, TextAutoResize, TextData,
+    AkDesignDocument, Align, AutoLayout, ConstraintAxis, CornerRadii, GridTrack, Justify,
+    LayoutBox, LayoutMode, NodeId, NodeKind, NodeRecord, OccurrenceId, Padding,
+    ResolvedStyleSnapshot, ResolvedView, SizingMode, TextAutoResize, TextData, Transform2D,
+    VariableValue,
 };
-use crate::layout::bounds::{apply_constraints, compute_render_bounds, layout_border_weights};
+use crate::layout::bounds::{
+    apply_constraints, build_local_transform2d, compose_transform2d,
+    compute_transformed_render_bounds, layout_border_weights,
+};
 use crate::limits::MAX_AST_DEPTH;
 use crate::traits::{LayoutEngine, TextShaper};
+
+#[derive(Debug, Clone)]
+pub struct ResolvedOccurrence<'a> {
+    pub occ_id: OccurrenceId,
+    pub source_id: NodeId,
+    pub node: Cow<'a, NodeRecord>,
+    pub children: Vec<(OccurrenceId, NodeId)>,
+}
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct TaffyLayoutEngine;
@@ -36,8 +50,7 @@ impl LayoutEngine for TaffyLayoutEngine {
             .ok_or_else(|| DesignError::NotFound(format!("page `{page_id}` not found")))?;
 
         let has_explicit_artboard = page.root_children.iter().any(|child_id| {
-            let occ_id = OccurrenceId::new(child_id.as_str());
-            resolve_occurrence(doc, resolved, &occ_id).is_some_and(|(node, _)| node.is_artboard)
+            resolve_root_occurrence(doc, resolved, child_id).is_some_and(|occ| occ.node.is_artboard)
         });
 
         let mut ctx = LayoutContext {
@@ -49,34 +62,158 @@ impl LayoutEngine for TaffyLayoutEngine {
         };
 
         for root_id in &page.root_children {
-            let occ_id = OccurrenceId::new(root_id.as_str());
-            let Some((node, _)) = resolve_occurrence(doc, resolved, &occ_id) else {
+            let Some(root_occ) = resolve_root_occurrence(doc, resolved, root_id) else {
                 continue;
             };
-            if !node.visible {
+            if !root_occ.node.visible {
                 continue;
             }
             let viewport_override = resolved.viewport.as_ref().and_then(|vp| {
                 let is_target = if has_explicit_artboard {
-                    node.is_artboard
+                    root_occ.node.is_artboard
                 } else {
-                    node.kind == NodeKind::Frame
+                    root_occ.node.kind == NodeKind::Frame
                 };
                 is_target.then_some((vp.width as f32, vp.height as f32))
             });
 
+            let rx = sanitize_coord(root_occ.node.transform.m02);
+            let ry = sanitize_coord(root_occ.node.transform.m12);
             let placement = NodePlacement {
-                world_x: sanitize_coord(node.transform.m02),
-                world_y: sanitize_coord(node.transform.m12),
+                world_x: rx,
+                world_y: ry,
+                local_x: rx,
+                local_y: ry,
+                parent_world_ts: Transform2D::identity(),
                 forced_w: viewport_override.map(|(w, _)| w),
                 forced_h: viewport_override.map(|(_, h)| h),
                 ignore_min_max: viewport_override.is_some(),
                 depth: 0,
             };
-            let _ = ctx.layout_standalone_node(&occ_id, placement)?;
+            let _ = ctx.layout_standalone_node(&root_occ.occ_id, &root_occ.source_id, placement)?;
         }
 
         Ok(ctx.layouts)
+    }
+}
+
+pub fn compute_world_transforms(
+    doc: &AkDesignDocument,
+    page_id: &NodeId,
+    resolved: &ResolvedView,
+    layouts: &BTreeMap<OccurrenceId, LayoutBox>,
+) -> DesignResult<BTreeMap<OccurrenceId, Transform2D>> {
+    let page = doc
+        .pages
+        .iter()
+        .find(|p| &p.id == page_id)
+        .ok_or_else(|| DesignError::NotFound(format!("page `{page_id}` not found")))?;
+
+    let mut ctx = WorldTransformCtx {
+        doc,
+        resolved,
+        layouts,
+        ancestors: BTreeSet::new(),
+        transforms: BTreeMap::new(),
+    };
+
+    for root_id in &page.root_children {
+        if let Some(root_occ) = resolve_root_occurrence(doc, resolved, root_id) {
+            ctx.walk(
+                &root_occ.occ_id,
+                &root_occ.source_id,
+                (0.0, 0.0),
+                Transform2D::identity(),
+                0,
+            )?;
+        }
+    }
+
+    Ok(ctx.transforms)
+}
+
+struct WorldTransformCtx<'a> {
+    doc: &'a AkDesignDocument,
+    resolved: &'a ResolvedView,
+    layouts: &'a BTreeMap<OccurrenceId, LayoutBox>,
+    ancestors: BTreeSet<OccurrenceId>,
+    transforms: BTreeMap<OccurrenceId, Transform2D>,
+}
+
+impl WorldTransformCtx<'_> {
+    fn walk(
+        &mut self,
+        occ_id: &OccurrenceId,
+        source_id: &NodeId,
+        parent_origin: (f32, f32),
+        parent_world_ts: Transform2D,
+        depth: usize,
+    ) -> DesignResult<()> {
+        if depth > MAX_AST_DEPTH {
+            return Err(DesignError::LimitExceeded {
+                limit: "MAX_AST_DEPTH",
+                actual: depth as u64,
+                max: MAX_AST_DEPTH as u64,
+            });
+        }
+        let Some(resolved_occ) = resolve_occurrence(self.doc, self.resolved, occ_id, source_id)
+        else {
+            return Ok(());
+        };
+        let node = &resolved_occ.node;
+        if !node.visible {
+            return Ok(());
+        }
+        if !self.ancestors.insert(occ_id.clone()) {
+            return Err(DesignError::Layout(format!(
+                "cycle detected at occurrence `{occ_id}`"
+            )));
+        }
+
+        let (world_origin_x, world_origin_y, local_x, local_y, w, h) =
+            if let Some(bx) = self.layouts.get(occ_id) {
+                let ox = sanitize_coord(bx.x);
+                let oy = sanitize_coord(bx.y);
+                (
+                    ox,
+                    oy,
+                    ox - parent_origin.0,
+                    oy - parent_origin.1,
+                    sanitize_non_neg(bx.width),
+                    sanitize_non_neg(bx.height),
+                )
+            } else {
+                let lx = sanitize_coord(node.transform.m02);
+                let ly = sanitize_coord(node.transform.m12);
+                (
+                    parent_origin.0 + lx,
+                    parent_origin.1 + ly,
+                    lx,
+                    ly,
+                    sanitize_non_neg(node.width),
+                    sanitize_non_neg(node.height),
+                )
+            };
+
+        let local_ts = build_local_transform2d(local_x, local_y, w, h, node);
+        let world_ts = compose_transform2d(parent_world_ts, local_ts);
+        self.transforms.insert(occ_id.clone(), world_ts);
+
+        let mut walk_result = Ok(());
+        for (child_occ, child_src) in &resolved_occ.children {
+            if let Err(err) = self.walk(
+                child_occ,
+                child_src,
+                (world_origin_x, world_origin_y),
+                world_ts,
+                depth + 1,
+            ) {
+                walk_result = Err(err);
+                break;
+            }
+        }
+        self.ancestors.remove(occ_id);
+        walk_result
     }
 }
 
@@ -84,6 +221,9 @@ impl LayoutEngine for TaffyLayoutEngine {
 struct NodePlacement {
     world_x: f32,
     world_y: f32,
+    local_x: f32,
+    local_y: f32,
+    parent_world_ts: Transform2D,
     forced_w: Option<f32>,
     forced_h: Option<f32>,
     ignore_min_max: bool,
@@ -94,6 +234,7 @@ struct NodePlacement {
 struct ParentFrame {
     world_x: f32,
     world_y: f32,
+    world_ts: Transform2D,
     orig_w: f32,
     orig_h: f32,
     new_w: f32,
@@ -119,11 +260,12 @@ struct TextLeafContext {
 
 struct TaffyNodeMeta {
     occ_id: OccurrenceId,
+    source_id: NodeId,
     taffy_id: TaffyNodeId,
     depth: usize,
     in_flow_children: Vec<TaffyNodeMeta>,
-    manual_children: Vec<OccurrenceId>,
-    absolute_children: Vec<OccurrenceId>,
+    manual_children: Vec<(OccurrenceId, NodeId)>,
+    absolute_children: Vec<(OccurrenceId, NodeId)>,
 }
 
 struct LayoutContext<'a> {
@@ -138,6 +280,7 @@ impl<'a> LayoutContext<'a> {
     fn layout_standalone_node(
         &mut self,
         occ_id: &OccurrenceId,
+        source_id: &NodeId,
         placement: NodePlacement,
     ) -> DesignResult<(f32, f32, f32, f32)> {
         if placement.depth > MAX_AST_DEPTH {
@@ -147,22 +290,33 @@ impl<'a> LayoutContext<'a> {
                 max: MAX_AST_DEPTH as u64,
             });
         }
-        let Some((node, children)) = resolve_occurrence(self.doc, self.resolved, occ_id) else {
+        let Some(resolved_occ) = resolve_occurrence(self.doc, self.resolved, occ_id, source_id)
+        else {
             return Ok((placement.world_x, placement.world_y, 0.0, 0.0));
         };
-        if !node.visible {
+        if !resolved_occ.node.visible {
             return Ok((placement.world_x, placement.world_y, 0.0, 0.0));
         }
 
-        if is_auto_layout(node) {
-            self.layout_taffy_root(occ_id, node, placement)
+        if is_auto_layout(&resolved_occ.node) {
+            self.layout_taffy_root(
+                &resolved_occ.occ_id,
+                &resolved_occ.source_id,
+                &resolved_occ.node,
+                placement,
+            )
         } else {
             if !self.ancestors.insert(occ_id.clone()) {
                 return Err(DesignError::Layout(format!(
                     "cycle detected at occurrence `{occ_id}`"
                 )));
             }
-            let result = self.layout_manual_node(occ_id, node, &children, placement);
+            let result = self.layout_manual_node(
+                &resolved_occ.occ_id,
+                &resolved_occ.node,
+                &resolved_occ.children,
+                placement,
+            );
             self.ancestors.remove(occ_id);
             result
         }
@@ -171,8 +325,8 @@ impl<'a> LayoutContext<'a> {
     fn layout_manual_node(
         &mut self,
         occ_id: &OccurrenceId,
-        node: &'a NodeRecord,
-        children: &[OccurrenceId],
+        node: &NodeRecord,
+        children: &[(OccurrenceId, NodeId)],
         placement: NodePlacement,
     ) -> DesignResult<(f32, f32, f32, f32)> {
         let base_w = placement
@@ -203,9 +357,14 @@ impl<'a> LayoutContext<'a> {
             placement.ignore_min_max,
         );
 
+        let local_ts =
+            build_local_transform2d(placement.local_x, placement.local_y, width, height, node);
+        let world_ts = compose_transform2d(placement.parent_world_ts, local_ts);
+
         let parent_frame = ParentFrame {
             world_x: placement.world_x,
             world_y: placement.world_y,
+            world_ts,
             orig_w: node.width,
             orig_h: node.height,
             new_w: width,
@@ -213,14 +372,8 @@ impl<'a> LayoutContext<'a> {
             depth: placement.depth + 1,
         };
         let child_render_bounds = self.layout_constrained_children(children, parent_frame)?;
-        let (render_x, render_y, render_width, render_height) = compute_render_bounds(
-            node,
-            placement.world_x,
-            placement.world_y,
-            width,
-            height,
-            &child_render_bounds,
-        );
+        let (render_x, render_y, render_width, render_height) =
+            compute_transformed_render_bounds(node, world_ts, width, height, &child_render_bounds);
 
         let mut bx = LayoutBox {
             x: placement.world_x,
@@ -239,18 +392,20 @@ impl<'a> LayoutContext<'a> {
 
     fn layout_constrained_children(
         &mut self,
-        children: &[OccurrenceId],
+        children: &[(OccurrenceId, NodeId)],
         parent: ParentFrame,
     ) -> DesignResult<Vec<(f32, f32, f32, f32)>> {
         let mut child_render_bounds = Vec::with_capacity(children.len());
         let resized_h = parent.orig_w > 0.0 && (parent.new_w - parent.orig_w).abs() > 1e-4;
         let resized_v = parent.orig_h > 0.0 && (parent.new_h - parent.orig_h).abs() > 1e-4;
 
-        for child_occ in children {
-            let Some((child_node, _)) = resolve_occurrence(self.doc, self.resolved, child_occ)
+        for (child_occ, child_src) in children {
+            let Some(child_resolved) =
+                resolve_occurrence(self.doc, self.resolved, child_occ, child_src)
             else {
                 continue;
             };
+            let child_node = &child_resolved.node;
             if !child_node.visible {
                 continue;
             }
@@ -300,10 +455,14 @@ impl<'a> LayoutContext<'a> {
             };
 
             let bounds = self.layout_standalone_node(
-                child_occ,
+                &child_resolved.occ_id,
+                &child_resolved.source_id,
                 NodePlacement {
                     world_x: parent.world_x + cx,
                     world_y: parent.world_y + cy,
+                    local_x: cx,
+                    local_y: cy,
+                    parent_world_ts: parent.world_ts,
                     forced_w,
                     forced_h,
                     ignore_min_max: false,
@@ -319,14 +478,21 @@ impl<'a> LayoutContext<'a> {
     fn layout_taffy_root(
         &mut self,
         occ_id: &OccurrenceId,
-        node: &'a NodeRecord,
+        source_id: &NodeId,
+        node: &NodeRecord,
         placement: NodePlacement,
     ) -> DesignResult<(f32, f32, f32, f32)> {
         let mut taffy: TaffyTree<TextLeafContext> = TaffyTree::new();
         taffy.disable_rounding();
 
-        let root_meta =
-            self.build_taffy_node(&mut taffy, occ_id, None, Some(placement), placement.depth)?;
+        let root_meta = self.build_taffy_node(
+            &mut taffy,
+            occ_id,
+            source_id,
+            None,
+            Some(placement),
+            placement.depth,
+        )?;
 
         let avail_w = if let Some(w) = placement.forced_w {
             AvailableSpace::Definite(sanitize_non_neg(w))
@@ -366,7 +532,8 @@ impl<'a> LayoutContext<'a> {
             &taffy,
             &root_meta,
             (placement.world_x, placement.world_y),
-            true,
+            placement.parent_world_ts,
+            Some((placement.local_x, placement.local_y)),
         )
     }
 
@@ -374,6 +541,7 @@ impl<'a> LayoutContext<'a> {
         &mut self,
         taffy: &mut TaffyTree<TextLeafContext>,
         occ_id: &OccurrenceId,
+        source_id: &NodeId,
         parent_ctx: Option<ParentFlexContext>,
         root_placement: Option<NodePlacement>,
         depth: usize,
@@ -392,12 +560,14 @@ impl<'a> LayoutContext<'a> {
         }
 
         let build_result = (|| -> DesignResult<TaffyNodeMeta> {
-            let Some((node, children)) = resolve_occurrence(self.doc, self.resolved, occ_id) else {
+            let Some(resolved_occ) = resolve_occurrence(self.doc, self.resolved, occ_id, source_id)
+            else {
                 let taffy_id = taffy
                     .new_leaf(Style::DEFAULT)
                     .map_err(|e| DesignError::Layout(e.to_string()))?;
                 return Ok(TaffyNodeMeta {
                     occ_id: occ_id.clone(),
+                    source_id: source_id.clone(),
                     taffy_id,
                     depth,
                     in_flow_children: Vec::new(),
@@ -405,6 +575,7 @@ impl<'a> LayoutContext<'a> {
                     absolute_children: Vec::new(),
                 });
             };
+            let node = &resolved_occ.node;
 
             let style = build_node_style(node, parent_ctx, root_placement.as_ref());
 
@@ -433,21 +604,22 @@ impl<'a> LayoutContext<'a> {
                 let mut child_taffy_ids = Vec::new();
                 let mut absolute_children = Vec::new();
 
-                for child_occ in children {
-                    let Some((child_node, _)) =
-                        resolve_occurrence(self.doc, self.resolved, &child_occ)
+                for (child_occ, child_src) in resolved_occ.children {
+                    let Some(child_resolved) =
+                        resolve_occurrence(self.doc, self.resolved, &child_occ, &child_src)
                     else {
                         continue;
                     };
-                    if !child_node.visible {
+                    if !child_resolved.node.visible {
                         continue;
                     }
-                    if child_node.layout_positioning_absolute {
-                        absolute_children.push(child_occ);
+                    if child_resolved.node.layout_positioning_absolute {
+                        absolute_children.push((child_occ, child_src));
                     } else {
                         let child_meta = self.build_taffy_node(
                             taffy,
                             &child_occ,
+                            &child_src,
                             Some(child_parent_ctx),
                             None,
                             depth + 1,
@@ -466,6 +638,7 @@ impl<'a> LayoutContext<'a> {
 
                 Ok(TaffyNodeMeta {
                     occ_id: occ_id.clone(),
+                    source_id: resolved_occ.source_id,
                     taffy_id,
                     depth,
                     in_flow_children,
@@ -499,10 +672,11 @@ impl<'a> LayoutContext<'a> {
 
                 Ok(TaffyNodeMeta {
                     occ_id: occ_id.clone(),
+                    source_id: resolved_occ.source_id,
                     taffy_id,
                     depth,
                     in_flow_children: Vec::new(),
-                    manual_children: children,
+                    manual_children: resolved_occ.children,
                     absolute_children: Vec::new(),
                 })
             }
@@ -517,25 +691,37 @@ impl<'a> LayoutContext<'a> {
         taffy: &TaffyTree<TextLeafContext>,
         meta: &TaffyNodeMeta,
         parent_world_origin: (f32, f32),
-        is_root: bool,
+        parent_world_ts: Transform2D,
+        root_local_pos: Option<(f32, f32)>,
     ) -> DesignResult<(f32, f32, f32, f32)> {
-        let Some((node, _)) = resolve_occurrence(self.doc, self.resolved, &meta.occ_id) else {
+        let Some(resolved_occ) =
+            resolve_occurrence(self.doc, self.resolved, &meta.occ_id, &meta.source_id)
+        else {
             return Ok((parent_world_origin.0, parent_world_origin.1, 0.0, 0.0));
         };
+        let node = &resolved_occ.node;
         let taffy_layout = taffy
             .layout(meta.taffy_id)
             .map_err(|e| DesignError::Layout(e.to_string()))?;
 
-        let (world_x, world_y) = if is_root {
-            parent_world_origin
-        } else {
-            (
-                parent_world_origin.0 + taffy_layout.location.x,
-                parent_world_origin.1 + taffy_layout.location.y,
-            )
+        let (world_x, world_y, local_x, local_y) = match root_local_pos {
+            Some((lx, ly)) => (parent_world_origin.0, parent_world_origin.1, lx, ly),
+            None => {
+                let lx = sanitize_coord(taffy_layout.location.x);
+                let ly = sanitize_coord(taffy_layout.location.y);
+                (
+                    parent_world_origin.0 + lx,
+                    parent_world_origin.1 + ly,
+                    lx,
+                    ly,
+                )
+            }
         };
         let width = sanitize_non_neg(taffy_layout.size.width);
         let height = sanitize_non_neg(taffy_layout.size.height);
+
+        let local_ts = build_local_transform2d(local_x, local_y, width, height, node);
+        let world_ts = compose_transform2d(parent_world_ts, local_ts);
 
         if !self.ancestors.insert(meta.occ_id.clone()) {
             return Err(DesignError::Layout(format!(
@@ -552,12 +738,13 @@ impl<'a> LayoutContext<'a> {
             );
             for child_meta in &meta.in_flow_children {
                 let bounds =
-                    self.extract_taffy_node(taffy, child_meta, (world_x, world_y), false)?;
+                    self.extract_taffy_node(taffy, child_meta, (world_x, world_y), world_ts, None)?;
                 child_render_bounds.push(bounds);
             }
             let parent_frame = ParentFrame {
                 world_x,
                 world_y,
+                world_ts,
                 orig_w: node.width,
                 orig_h: node.height,
                 new_w: width,
@@ -581,7 +768,7 @@ impl<'a> LayoutContext<'a> {
         let child_render_bounds = child_result?;
 
         let (render_x, render_y, render_width, render_height) =
-            compute_render_bounds(node, world_x, world_y, width, height, &child_render_bounds);
+            compute_transformed_render_bounds(node, world_ts, width, height, &child_render_bounds);
 
         let mut bx = LayoutBox {
             x: world_x,
@@ -599,22 +786,371 @@ impl<'a> LayoutContext<'a> {
     }
 }
 
-fn resolve_occurrence<'a>(
+fn has_occurrence_entry(resolved: &ResolvedView, occ: &OccurrenceId) -> bool {
+    resolved.instances.contains_key(occ)
+        || resolved.layout.contains_key(occ)
+        || resolved.bindings.node_values.contains_key(occ)
+        || resolved.bindings.resolved_styles.contains_key(occ)
+        || resolved.world_transforms.contains_key(occ)
+}
+
+fn resolve_node_id_for_occurrence(doc: &AkDesignDocument, occ: &OccurrenceId) -> NodeId {
+    let full = NodeId::new(occ.as_str());
+    if doc.nodes.contains_key(&full) {
+        return full;
+    }
+    let seg = occ.as_str().rsplit('/').next().unwrap_or(occ.as_str());
+    let seg_id = NodeId::new(seg);
+    if doc.nodes.contains_key(&seg_id) {
+        return seg_id;
+    }
+    if let Some(found) = doc
+        .nodes
+        .values()
+        .find(|n| n.source_id.as_ref().is_some_and(|s| s.as_str() == seg))
+    {
+        return found.id.clone();
+    }
+    seg_id
+}
+
+fn lookup_raw_node<'a>(
+    doc: &'a AkDesignDocument,
+    occ_id: &OccurrenceId,
+    source_id: &NodeId,
+) -> Option<&'a NodeRecord> {
+    if let Some(node) = doc.nodes.get(source_id) {
+        return Some(node);
+    }
+    let full = NodeId::new(occ_id.as_str());
+    if let Some(node) = doc.nodes.get(&full) {
+        return Some(node);
+    }
+    let seg = occ_id
+        .as_str()
+        .rsplit('/')
+        .next()
+        .unwrap_or(occ_id.as_str());
+    let seg_id = NodeId::new(seg);
+    if let Some(node) = doc.nodes.get(&seg_id) {
+        return Some(node);
+    }
+    doc.nodes
+        .values()
+        .find(|n| n.source_id.as_ref().is_some_and(|s| s.as_str() == seg))
+}
+
+pub fn resolve_root_occurrence<'a>(
+    doc: &'a AkDesignDocument,
+    resolved: &'a ResolvedView,
+    root_id: &NodeId,
+) -> Option<ResolvedOccurrence<'a>> {
+    let direct = OccurrenceId::new(root_id.as_str());
+    let by_source = doc
+        .nodes
+        .get(root_id)
+        .and_then(|n| n.source_id.as_ref())
+        .map(OccurrenceId::from_source);
+
+    let chosen_occ = if resolved.instances.contains_key(&direct) {
+        direct
+    } else if let Some(src_occ) = by_source
+        .as_ref()
+        .filter(|occ| resolved.instances.contains_key(*occ))
+    {
+        src_occ.clone()
+    } else if let Some((occ_id, _)) = resolved
+        .instances
+        .iter()
+        .find(|(_, inst)| inst.parent.is_none() && inst.source_node_id == *root_id)
+    {
+        occ_id.clone()
+    } else if has_occurrence_entry(resolved, &direct) {
+        direct
+    } else if let Some(src_occ) = by_source.filter(|occ| has_occurrence_entry(resolved, occ)) {
+        src_occ
+    } else {
+        direct
+    };
+
+    resolve_occurrence(doc, resolved, &chosen_occ, root_id)
+}
+
+fn resolve_child_occurrence(
+    doc: &AkDesignDocument,
+    resolved: &ResolvedView,
+    parent_occ: &OccurrenceId,
+    child_id: &NodeId,
+) -> OccurrenceId {
+    let scoped_id = parent_occ.child(child_id.as_str());
+    let child_src = doc.nodes.get(child_id).and_then(|n| n.source_id.as_ref());
+    let scoped_src = child_src.map(|src| parent_occ.child(src.as_str()));
+    let flat_id = OccurrenceId::new(child_id.as_str());
+    let flat_src = child_src.map(OccurrenceId::from_source);
+
+    // Prefer structural expanded instances before auxiliary binding/layout entries.
+    if resolved.instances.contains_key(&scoped_id) {
+        return scoped_id;
+    }
+    if let Some(occ) = scoped_src
+        .as_ref()
+        .filter(|occ| resolved.instances.contains_key(*occ))
+    {
+        return occ.clone();
+    }
+    if resolved.instances.contains_key(&flat_id) {
+        return flat_id;
+    }
+    if let Some(occ) = flat_src
+        .as_ref()
+        .filter(|occ| resolved.instances.contains_key(*occ))
+    {
+        return occ.clone();
+    }
+
+    if has_occurrence_entry(resolved, &scoped_id) {
+        return scoped_id;
+    }
+    if let Some(occ) = scoped_src.filter(|occ| has_occurrence_entry(resolved, occ)) {
+        return occ;
+    }
+    if has_occurrence_entry(resolved, &flat_id) {
+        return flat_id;
+    }
+    if let Some(occ) = flat_src.filter(|occ| has_occurrence_entry(resolved, occ)) {
+        return occ;
+    }
+    flat_id
+}
+
+fn apply_resolved_style_to_node(
+    node: &mut Cow<'_, NodeRecord>,
+    styles: &BTreeMap<String, ResolvedStyleSnapshot>,
+) {
+    if node.text.is_none() {
+        return;
+    }
+    let snapshot = styles
+        .get("text")
+        .or_else(|| styles.get("text_style"))
+        .or_else(|| styles.get("style"))
+        .or_else(|| styles.values().find(|s| s.text_style.is_some()));
+    if let Some(ts) = snapshot.and_then(|s| s.text_style.as_ref())
+        && ts.font_size.is_finite()
+        && ts.font_size > 0.0
+        && let Some(text) = &mut node.to_mut().text
+    {
+        text.default_style.font_size = ts.font_size;
+    }
+}
+
+fn apply_node_value_bindings(
+    node: &mut Cow<'_, NodeRecord>,
+    props: &BTreeMap<String, VariableValue>,
+) {
+    // Apply shorthands before per-side/per-corner bindings regardless of BTreeMap key order.
+    if let Some(VariableValue::Float(v)) = props.get("padding")
+        && v.is_finite()
+        && node.auto_layout.is_some()
+        && let Some(al) = &mut node.to_mut().auto_layout
+    {
+        al.padding = Padding::uniform(v.max(0.0));
+    }
+    for key in ["corner_radius", "cornerRadius"] {
+        if let Some(VariableValue::Float(v)) = props.get(key)
+            && v.is_finite()
+        {
+            node.to_mut().corner_radii = CornerRadii::uniform(v.max(0.0));
+        }
+    }
+
+    for (key, value) in props {
+        let VariableValue::Float(v) = value else {
+            continue;
+        };
+        let v = *v;
+        if !v.is_finite() {
+            continue;
+        }
+        match key.as_str() {
+            "width" => node.to_mut().width = v.max(0.0),
+            "height" => node.to_mut().height = v.max(0.0),
+            "min_width" | "minWidth" => node.to_mut().min_width = Some(v.max(0.0)),
+            "max_width" | "maxWidth" => node.to_mut().max_width = Some(v.max(0.0)),
+            "min_height" | "minHeight" => node.to_mut().min_height = Some(v.max(0.0)),
+            "max_height" | "maxHeight" => node.to_mut().max_height = Some(v.max(0.0)),
+            "gap" | "item_spacing" | "itemSpacing" => {
+                if node.auto_layout.is_some()
+                    && let Some(al) = &mut node.to_mut().auto_layout
+                {
+                    al.gap = v.max(0.0);
+                }
+            }
+            "counter_axis_spacing" | "counterAxisSpacing" => {
+                if node.auto_layout.is_some()
+                    && let Some(al) = &mut node.to_mut().auto_layout
+                {
+                    al.counter_axis_spacing = Some(v.max(0.0));
+                }
+            }
+            "padding.top" | "paddingTop" => {
+                if node.auto_layout.is_some()
+                    && let Some(al) = &mut node.to_mut().auto_layout
+                {
+                    al.padding.top = v.max(0.0);
+                }
+            }
+            "padding.right" | "paddingRight" => {
+                if node.auto_layout.is_some()
+                    && let Some(al) = &mut node.to_mut().auto_layout
+                {
+                    al.padding.right = v.max(0.0);
+                }
+            }
+            "padding.bottom" | "paddingBottom" => {
+                if node.auto_layout.is_some()
+                    && let Some(al) = &mut node.to_mut().auto_layout
+                {
+                    al.padding.bottom = v.max(0.0);
+                }
+            }
+            "padding.left" | "paddingLeft" => {
+                if node.auto_layout.is_some()
+                    && let Some(al) = &mut node.to_mut().auto_layout
+                {
+                    al.padding.left = v.max(0.0);
+                }
+            }
+            "corner_radius.top_left" | "topLeftRadius" => {
+                node.to_mut().corner_radii.top_left = v.max(0.0);
+            }
+            "corner_radius.top_right" | "topRightRadius" => {
+                node.to_mut().corner_radii.top_right = v.max(0.0);
+            }
+            "corner_radius.bottom_right" | "bottomRightRadius" => {
+                node.to_mut().corner_radii.bottom_right = v.max(0.0);
+            }
+            "corner_radius.bottom_left" | "bottomLeftRadius" => {
+                node.to_mut().corner_radii.bottom_left = v.max(0.0);
+            }
+            "text.font_size" | "font_size" | "fontSize" => {
+                if v > 0.0
+                    && node.text.is_some()
+                    && let Some(text) = &mut node.to_mut().text
+                {
+                    text.default_style.font_size = v;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn apply_bindings_for_key(
+    node: &mut Cow<'_, NodeRecord>,
+    key: &OccurrenceId,
+    resolved: &ResolvedView,
+) {
+    if let Some(styles) = resolved.bindings.resolved_styles.get(key) {
+        apply_resolved_style_to_node(node, styles);
+    }
+    if let Some(props) = resolved.bindings.node_values.get(key) {
+        apply_node_value_bindings(node, props);
+    }
+}
+
+pub fn materialize_node_bindings<'a>(
+    node: &'a NodeRecord,
+    occ_id: &OccurrenceId,
+    source_node_id: Option<&NodeId>,
+    resolved: &ResolvedView,
+) -> Cow<'a, NodeRecord> {
+    if resolved.bindings.node_values.is_empty() && resolved.bindings.resolved_styles.is_empty() {
+        return Cow::Borrowed(node);
+    }
+
+    let mut fallback_keys: Vec<OccurrenceId> = Vec::with_capacity(6);
+    let mut push_unique = |candidate: OccurrenceId| {
+        if candidate != *occ_id && !fallback_keys.contains(&candidate) {
+            fallback_keys.push(candidate);
+        }
+    };
+    push_unique(OccurrenceId::new(node.id.as_str()));
+    if let Some(src_node_id) = source_node_id {
+        push_unique(OccurrenceId::new(src_node_id.as_str()));
+    }
+    if let Some(src_id) = &node.source_id {
+        push_unique(OccurrenceId::from_source(src_id));
+    }
+    if let Some((prefix, _)) = occ_id.as_str().rsplit_once('/') {
+        push_unique(OccurrenceId::new(format!("{prefix}/{}", node.id.as_str())));
+        if let Some(src_node_id) = source_node_id {
+            push_unique(OccurrenceId::new(format!(
+                "{prefix}/{}",
+                src_node_id.as_str()
+            )));
+        }
+        if let Some(src_id) = &node.source_id {
+            push_unique(OccurrenceId::new(format!("{prefix}/{}", src_id.as_str())));
+        }
+    }
+
+    let mut out = Cow::Borrowed(node);
+    for key in &fallback_keys {
+        apply_bindings_for_key(&mut out, key, resolved);
+    }
+    apply_bindings_for_key(&mut out, occ_id, resolved);
+    out
+}
+
+pub fn resolve_occurrence<'a>(
     doc: &'a AkDesignDocument,
     resolved: &'a ResolvedView,
     occ_id: &OccurrenceId,
-) -> Option<(&'a NodeRecord, Vec<OccurrenceId>)> {
+    source_id: &NodeId,
+) -> Option<ResolvedOccurrence<'a>> {
     if let Some(inst) = resolved.instances.get(occ_id) {
-        return Some((&inst.effective_node, inst.children.clone()));
+        let node = materialize_node_bindings(
+            &inst.effective_node,
+            occ_id,
+            Some(&inst.source_node_id),
+            resolved,
+        );
+        let children = inst
+            .children
+            .iter()
+            .map(|child_occ| {
+                let child_src = resolved
+                    .instances
+                    .get(child_occ)
+                    .map(|e| e.source_node_id.clone())
+                    .unwrap_or_else(|| resolve_node_id_for_occurrence(doc, child_occ));
+                (child_occ.clone(), child_src)
+            })
+            .collect();
+        return Some(ResolvedOccurrence {
+            occ_id: occ_id.clone(),
+            source_id: inst.source_node_id.clone(),
+            node,
+            children,
+        });
     }
-    let node_id = NodeId::new(occ_id.as_str());
-    let node = doc.nodes.get(&node_id)?;
-    let children = node
+    let raw_node = lookup_raw_node(doc, occ_id, source_id)?;
+    let node = materialize_node_bindings(raw_node, occ_id, Some(&raw_node.id), resolved);
+    let children = raw_node
         .children
         .iter()
-        .map(|cid| OccurrenceId::new(cid.as_str()))
+        .map(|cid| {
+            let child_occ = resolve_child_occurrence(doc, resolved, occ_id, cid);
+            (child_occ, cid.clone())
+        })
         .collect();
-    Some((node, children))
+    Some(ResolvedOccurrence {
+        occ_id: occ_id.clone(),
+        source_id: raw_node.id.clone(),
+        node,
+        children,
+    })
 }
 
 fn is_auto_layout(node: &NodeRecord) -> bool {

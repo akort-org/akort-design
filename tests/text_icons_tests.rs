@@ -1,7 +1,9 @@
+use akort_design::error::DesignError;
 use akort_design::fixtures::{INTER_FONT_TTF, JETBRAINS_MONO_FONT_TTF};
 use akort_design::ir::{
-    FontSpec, ListStyle, TextAutoResize, TextCase, TextData, TextRun, TextStyle,
+    FontSpec, ListStyle, TextAlign, TextAutoResize, TextCase, TextData, TextRun, TextStyle,
 };
+use akort_design::limits::RequestMemoryBudget;
 use akort_design::text_icons::{
     CosmicTextShaper, LucideIconResolver, suggest_icon_names, tint_svg_current_color,
 };
@@ -311,4 +313,582 @@ fn lucide_icons_all_105_parse_tint_and_suggest() {
         prefix_hits.iter().any(|name| name.starts_with("chevron-")),
         "got {prefix_hits:?}"
     );
+}
+
+#[test]
+fn narrow_wrap_32kib_paragraph_bounded_memory_and_fast() {
+    let shaper = CosmicTextShaper::new();
+    let mut text = text_with_font(&"a".repeat(32 * 1024), "Inter", 400, 14.0);
+    text.auto_resize = TextAutoResize::Height;
+
+    let budget = RequestMemoryBudget::new(24 * 1024 * 1024);
+    let measured = shaper.measure_text(&text, Some(18.0), None).unwrap();
+    let shaped = shaper
+        .shape_text_with_budget(&text, Some(18.0), None, &budget)
+        .unwrap();
+
+    assert_eq!(measured, shaped.metrics);
+    assert!(
+        budget.peak_bytes() >= 32 * 1024 * 128 && budget.peak_bytes() < 24 * 1024 * 1024,
+        "expected peak bytes in [4 MiB, 24 MiB), got {}",
+        budget.peak_bytes()
+    );
+    assert_eq!(budget.current_bytes(), 0);
+    assert!(
+        shaped.metrics.line_count > 1_000,
+        "expected > 1000 wrapped lines, got {}",
+        shaped.metrics.line_count
+    );
+    let total_run_text_bytes: usize = shaped.runs.iter().map(|r| r.text.len()).sum();
+    assert!(
+        total_run_text_bytes <= 64 * 1024,
+        "expected O(N) run text bytes <= 64 KiB, got {total_run_text_bytes}"
+    );
+    assert_eq!(total_run_text_bytes, 32 * 1024);
+
+    for cap in [64 * 1024, 2 * 1024 * 1024] {
+        let tight_budget = RequestMemoryBudget::new(cap);
+        assert!(matches!(
+            shaper.shape_text_with_budget(&text, Some(18.0), None, &tight_budget),
+            Err(DesignError::LimitExceeded {
+                limit: "MAX_PEAK_REQUEST_BYTES",
+                ..
+            })
+        ));
+        assert_eq!(tight_budget.current_bytes(), 0);
+    }
+}
+
+#[test]
+fn many_paragraphs_with_per_paragraph_style_runs_linear_time() {
+    let shaper = CosmicTextShaper::new();
+    let para_count = 2_000usize;
+    let content = vec!["ab"; para_count].join("\n");
+
+    let mut base_style = TextStyle::default();
+    base_style.font.weight = 500;
+
+    let mut bold_style = TextStyle::default();
+    bold_style.font.weight = 700;
+
+    let mut mono_style = TextStyle::default();
+    mono_style.font.family = "JetBrains Mono".to_owned();
+    mono_style.font.weight = 400;
+
+    let mut runs = Vec::with_capacity(para_count);
+    runs.push(TextRun {
+        start: 0,
+        end: content.len(),
+        style: base_style,
+    });
+    for i in 0..(para_count - 1) {
+        let start = i * 3;
+        let end = start + 2;
+        runs.push(TextRun {
+            start,
+            end,
+            style: if i % 2 == 0 {
+                bold_style.clone()
+            } else {
+                mono_style.clone()
+            },
+        });
+    }
+
+    let text = TextData {
+        content,
+        default_style: TextStyle::default(),
+        runs,
+        ..TextData::default()
+    };
+
+    let shaped = shaper.shape_text(&text, None, None).unwrap();
+    assert_eq!(shaped.metrics.line_count, para_count);
+    assert_eq!(shaped.runs.len(), para_count);
+    for (i, run) in shaped.runs.iter().enumerate() {
+        assert_eq!(run.text, "ab");
+        if i == para_count - 1 {
+            assert_eq!(run.font_family, "Inter");
+            assert_eq!(run.font_weight, 500);
+        } else if i % 2 == 0 {
+            assert_eq!(run.font_family, "Inter");
+            assert_eq!(run.font_weight, 700);
+        } else {
+            assert_eq!(run.font_family, "JetBrains Mono");
+            assert_eq!(run.font_weight, 400);
+        }
+    }
+}
+
+#[test]
+fn overlapping_cross_paragraph_style_runs_flatten_once() {
+    let shaper = CosmicTextShaper::new();
+    let para_count = 500usize;
+    let content = vec!["ab"; para_count].join("\n");
+
+    let mut weight_500 = TextStyle::default();
+    weight_500.font.weight = 500;
+
+    let mut weight_600 = TextStyle::default();
+    weight_600.font.weight = 600;
+
+    let mut mono_style = TextStyle::default();
+    mono_style.font.family = "JetBrains Mono".to_owned();
+    mono_style.font.weight = 400;
+
+    let mut bold_style = TextStyle::default();
+    bold_style.font.weight = 700;
+
+    let mut runs = Vec::with_capacity(200);
+    for i in 0..198usize {
+        let start = (i % 10) * 3;
+        let end = content.len() - (i % 7) * 3;
+        runs.push(TextRun {
+            start,
+            end,
+            style: if i % 2 == 0 {
+                weight_500.clone()
+            } else {
+                weight_600.clone()
+            },
+        });
+    }
+    runs.push(TextRun {
+        start: 0,
+        end: content.len(),
+        style: mono_style,
+    });
+    runs.push(TextRun {
+        start: 250 * 3,
+        end: content.len(),
+        style: bold_style,
+    });
+
+    let text = TextData {
+        content,
+        default_style: TextStyle::default(),
+        runs,
+        ..TextData::default()
+    };
+
+    let budget = RequestMemoryBudget::new(16 * 1024 * 1024);
+    let shaped = shaper
+        .shape_text_with_budget(&text, None, None, &budget)
+        .unwrap();
+    assert_eq!(budget.current_bytes(), 0);
+    assert!(budget.peak_bytes() > 0 && budget.peak_bytes() < 16 * 1024 * 1024);
+    assert_eq!(shaped.metrics.line_count, para_count);
+    assert_eq!(shaped.runs.len(), para_count);
+    for (i, run) in shaped.runs.iter().enumerate() {
+        assert_eq!(run.text, "ab");
+        if i < 250 {
+            assert_eq!(run.font_family, "JetBrains Mono");
+            assert_eq!(run.font_weight, 400);
+        } else {
+            assert_eq!(run.font_family, "Inter");
+            assert_eq!(run.font_weight, 700);
+        }
+    }
+}
+
+#[test]
+fn many_inline_style_runs_sweep_line_exact() {
+    let shaper = CosmicTextShaper::new();
+    let word_count = 1_000usize;
+    let content = "ab ".repeat(word_count);
+
+    let mut base_run_style = TextStyle::default();
+    base_run_style.font.weight = 500;
+
+    let mut bold_style = TextStyle::default();
+    bold_style.font.weight = 700;
+
+    let mut mono_style = TextStyle::default();
+    mono_style.font.family = "JetBrains Mono".to_owned();
+    mono_style.font.weight = 400;
+
+    let mut runs = Vec::with_capacity(word_count + 1);
+    runs.push(TextRun {
+        start: 0,
+        end: content.len(),
+        style: base_run_style,
+    });
+    for i in 0..word_count {
+        let start = i * 3;
+        let end = start + 2;
+        runs.push(TextRun {
+            start,
+            end,
+            style: if i % 2 == 0 {
+                bold_style.clone()
+            } else {
+                mono_style.clone()
+            },
+        });
+    }
+
+    let text = TextData {
+        content: content.clone(),
+        default_style: TextStyle::default(),
+        runs,
+        ..TextData::default()
+    };
+
+    let shaped = shaper.shape_text(&text, None, None).unwrap();
+    assert_eq!(shaped.metrics.line_count, 1);
+    assert!(
+        shaped
+            .runs
+            .iter()
+            .any(|r| r.font_family == "Inter" && r.font_weight == 700),
+        "expected bold Inter override runs"
+    );
+    assert!(
+        shaped
+            .runs
+            .iter()
+            .any(|r| r.font_family == "JetBrains Mono" && r.font_weight == 400),
+        "expected JetBrains Mono override runs"
+    );
+    assert!(
+        shaped
+            .runs
+            .iter()
+            .any(|r| r.font_family == "Inter" && r.font_weight == 500),
+        "expected outer weight-500 Inter runs on unoverridden gaps"
+    );
+    let combined: String = shaped.runs.iter().map(|r| r.text.as_str()).collect();
+    assert_eq!(combined, content);
+}
+
+#[test]
+fn first_line_indent_applied_before_wrapping() {
+    let shaper = CosmicTextShaper::new();
+    let content = "ab cd ef gh ij kl mn op qr st uv wx yz ab cd ef gh ij kl mn op qr st uv";
+    let mut text = text_with_font(content, "Inter", 400, 14.0);
+    text.auto_resize = TextAutoResize::Height;
+    text.paragraph_indent = 40.0;
+
+    let shaped = shaper.shape_text(&text, Some(120.0), None).unwrap();
+    assert!(
+        shaped.metrics.line_count >= 2,
+        "expected wrapped lines, got {}",
+        shaped.metrics.line_count
+    );
+
+    let mut line_bounds: Vec<(f32, f32, f32)> = Vec::new();
+    for run in &shaped.runs {
+        let mut r_min = f32::INFINITY;
+        let mut r_max = f32::NEG_INFINITY;
+        for g in &run.glyphs {
+            assert!(
+                content.is_char_boundary(g.cluster as usize),
+                "cluster {} not on char boundary",
+                g.cluster
+            );
+            r_min = r_min.min(g.x);
+            r_max = r_max.max(g.x + g.x_advance);
+        }
+        if !r_min.is_finite() {
+            continue;
+        }
+        if let Some(last) = line_bounds.last_mut()
+            && (last.0 - run.line_y).abs() < 0.01
+        {
+            last.1 = last.1.min(r_min);
+            last.2 = last.2.max(r_max);
+        } else {
+            line_bounds.push((run.line_y, r_min, r_max));
+        }
+    }
+
+    assert!(
+        line_bounds.len() >= 2,
+        "expected >= 2 non-empty lines, got {line_bounds:?}"
+    );
+    let (_, line0_min_x, line0_max_x) = line_bounds[0];
+    let (_, line1_min_x, line1_max_x) = line_bounds[1];
+
+    assert!(
+        line0_min_x >= 39.5,
+        "expected line 0 indented to >= 39.5, got {line0_min_x}"
+    );
+    assert!(
+        line0_max_x <= 122.0,
+        "expected line 0 wrapped within 122.0, got {line0_max_x}"
+    );
+    assert!(
+        line1_min_x < 2.0,
+        "expected line 1 to start near 0.0, got {line1_min_x}"
+    );
+    assert!(
+        line1_max_x <= 122.0,
+        "expected line 1 within 122.0, got {line1_max_x}"
+    );
+    assert!(
+        line1_max_x - line1_min_x > 80.0,
+        "expected line 1 to use full width (> 80.0), got {}",
+        line1_max_x - line1_min_x
+    );
+
+    let mut hanging = text_with_font(content, "Inter", 400, 14.0);
+    hanging.auto_resize = TextAutoResize::Height;
+    hanging.paragraph_indent = -40.0;
+    let hanging_shaped = shaper.shape_text(&hanging, Some(100.0), None).unwrap();
+    assert!(hanging_shaped.metrics.line_count >= 2);
+    let mut hanging_bounds: Vec<(f32, f32, f32)> = Vec::new();
+    for run in &hanging_shaped.runs {
+        let mut r_min = f32::INFINITY;
+        let mut r_max = f32::NEG_INFINITY;
+        for g in &run.glyphs {
+            r_min = r_min.min(g.x);
+            r_max = r_max.max(g.x + g.x_advance);
+        }
+        if !r_min.is_finite() {
+            continue;
+        }
+        if let Some(last) = hanging_bounds.last_mut()
+            && (last.0 - run.line_y).abs() < 0.01
+        {
+            last.1 = last.1.min(r_min);
+            last.2 = last.2.max(r_max);
+        } else {
+            hanging_bounds.push((run.line_y, r_min, r_max));
+        }
+    }
+    assert!(hanging_bounds.len() >= 2);
+    let (_, h0_min_x, h0_max_x) = hanging_bounds[0];
+    let (_, h1_min_x, h1_max_x) = hanging_bounds[1];
+    assert!(
+        h0_min_x <= -39.5,
+        "expected hanging line 0 start <= -39.5, got {h0_min_x}"
+    );
+    assert!(
+        h0_max_x <= 102.0,
+        "expected hanging line 0 wrapped within 102.0, got {h0_max_x}"
+    );
+    assert!(
+        h0_max_x - h0_min_x > 100.0,
+        "expected hanging line 0 to widen past max_width (100.0) for negative indent, got {}",
+        h0_max_x - h0_min_x
+    );
+    assert!(
+        (-0.5..2.0).contains(&h1_min_x),
+        "expected hanging line 1 to start near 0.0, got {h1_min_x}"
+    );
+    assert!(
+        h1_max_x <= 102.0,
+        "expected hanging line 1 wrapped within 102.0, got {h1_max_x}"
+    );
+}
+
+#[test]
+fn truncated_center_and_right_alignment_recalculated() {
+    let shaper = CosmicTextShaper::new();
+    let content = "This is a long line of text that must wrap and truncate with an ellipsis.";
+
+    let mut centered = text_with_font(content, "Inter", 400, 14.0);
+    centered.auto_resize = TextAutoResize::Height;
+    centered.align = TextAlign::Center;
+    centered.max_lines = Some(1);
+    let centered_shaped = shaper.shape_text(&centered, Some(120.0), None).unwrap();
+    assert!(centered_shaped.truncated);
+    assert_eq!(centered_shaped.metrics.line_count, 1);
+    assert!(centered_shaped.runs.iter().any(|r| r.text.contains('…')));
+
+    let (c_min_x, c_max_x) = centered_shaped
+        .runs
+        .iter()
+        .flat_map(|r| r.glyphs.iter())
+        .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), g| {
+            (lo.min(g.x), hi.max(g.x + g.x_advance))
+        });
+    assert!(c_min_x.is_finite() && c_max_x.is_finite());
+    let c_mid = (c_min_x + c_max_x) * 0.5;
+    assert!(
+        (c_mid - 60.0).abs() <= 2.0,
+        "expected centered truncated midpoint near 60.0, got {c_mid} (bounds {c_min_x}..{c_max_x})"
+    );
+
+    let mut right = text_with_font(content, "Inter", 400, 14.0);
+    right.auto_resize = TextAutoResize::Height;
+    right.align = TextAlign::Right;
+    right.max_lines = Some(1);
+    let right_shaped = shaper.shape_text(&right, Some(120.0), None).unwrap();
+    assert!(right_shaped.truncated);
+    assert_eq!(right_shaped.metrics.line_count, 1);
+    assert!(right_shaped.runs.iter().any(|r| r.text.contains('…')));
+
+    let (r_min_x, r_max_x) = right_shaped
+        .runs
+        .iter()
+        .flat_map(|r| r.glyphs.iter())
+        .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), g| {
+            (lo.min(g.x), hi.max(g.x + g.x_advance))
+        });
+    assert!(r_min_x.is_finite() && r_max_x.is_finite());
+    assert!(
+        (r_max_x - 120.0).abs() <= 2.0,
+        "expected right-aligned truncated right edge near 120.0, got {r_max_x} (bounds {r_min_x}..{r_max_x})"
+    );
+
+    let mut indented_center = centered.clone();
+    indented_center.paragraph_indent = 40.0;
+    let ic_shaped = shaper
+        .shape_text(&indented_center, Some(120.0), None)
+        .unwrap();
+    assert!(ic_shaped.truncated);
+    assert!(ic_shaped.runs.iter().any(|r| r.text.contains('…')));
+    let (ic_min_x, ic_max_x) = ic_shaped
+        .runs
+        .iter()
+        .flat_map(|r| r.glyphs.iter())
+        .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), g| {
+            (lo.min(g.x), hi.max(g.x + g.x_advance))
+        });
+    assert!(
+        ic_min_x >= 39.5,
+        "expected indented center min_x >= 39.5, got {ic_min_x}"
+    );
+    assert!(
+        ic_max_x <= 120.5,
+        "expected indented center max_x <= 120.5, got {ic_max_x}"
+    );
+    let ic_mid = (ic_min_x + ic_max_x) * 0.5;
+    assert!(
+        (ic_mid - 80.0).abs() <= 2.0,
+        "expected indented centered midpoint near 80.0, got {ic_mid} (bounds {ic_min_x}..{ic_max_x})"
+    );
+
+    let mut indented_right = right.clone();
+    indented_right.paragraph_indent = 40.0;
+    let ir_shaped = shaper
+        .shape_text(&indented_right, Some(120.0), None)
+        .unwrap();
+    assert!(ir_shaped.truncated);
+    assert!(ir_shaped.runs.iter().any(|r| r.text.contains('…')));
+    let (ir_min_x, ir_max_x) = ir_shaped
+        .runs
+        .iter()
+        .flat_map(|r| r.glyphs.iter())
+        .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), g| {
+            (lo.min(g.x), hi.max(g.x + g.x_advance))
+        });
+    assert!(
+        ir_min_x >= 39.5,
+        "expected indented right min_x >= 39.5, got {ir_min_x}"
+    );
+    assert!(
+        (ir_max_x - 120.0).abs() <= 2.0,
+        "expected indented right edge near 120.0, got {ir_max_x} (bounds {ir_min_x}..{ir_max_x})"
+    );
+}
+
+#[test]
+fn shaper_budget_tracks_and_enforces_retained_font_bytes() {
+    let embedded_bytes = INTER_FONT_TTF.len() + JETBRAINS_MONO_FONT_TTF.len();
+    let budget = RequestMemoryBudget::default();
+    assert_eq!(budget.current_bytes(), 0);
+
+    {
+        let shaper = CosmicTextShaper::new_with_budget(budget.clone()).unwrap();
+        assert_eq!(shaper.retained_font_bytes(), embedded_bytes);
+        assert_eq!(budget.current_bytes(), embedded_bytes);
+
+        let invalid_ids = shaper.try_load_font_bytes(b"not-a-font".to_vec()).unwrap();
+        assert!(invalid_ids.is_empty());
+        assert_eq!(shaper.retained_font_bytes(), embedded_bytes);
+        assert_eq!(budget.current_bytes(), embedded_bytes);
+
+        let text = text_with_font("Budgeted", "Inter", 400, 14.0);
+        let shaped = shaper.shape_text(&text, None, None).unwrap();
+        let face_id = &shaped.runs[0].face_id;
+        assert_eq!(budget.current_bytes(), embedded_bytes);
+
+        {
+            let (face, _reservation) = shaper
+                .font_face_with_budget(face_id, &budget)
+                .unwrap()
+                .expect("expected Inter face");
+            assert_eq!(face.bytes.as_slice(), INTER_FONT_TTF);
+            assert_eq!(
+                budget.current_bytes(),
+                embedded_bytes + INTER_FONT_TTF.len()
+            );
+        }
+        assert_eq!(budget.current_bytes(), embedded_bytes);
+
+        let tiny_face_budget = RequestMemoryBudget::new(1024);
+        assert!(matches!(
+            shaper.font_face_with_budget(face_id, &tiny_face_budget),
+            Err(DesignError::LimitExceeded {
+                limit: "MAX_PEAK_REQUEST_BYTES",
+                ..
+            })
+        ));
+        assert_eq!(tiny_face_budget.current_bytes(), 0);
+    }
+    assert_eq!(budget.current_bytes(), 0);
+
+    let tight_init_budget = RequestMemoryBudget::new(embedded_bytes - 1);
+    assert!(matches!(
+        CosmicTextShaper::new_with_budget(tight_init_budget.clone()),
+        Err(DesignError::LimitExceeded {
+            limit: "MAX_PEAK_REQUEST_BYTES",
+            ..
+        })
+    ));
+    assert_eq!(tight_init_budget.current_bytes(), 0);
+
+    let tight_load_budget = RequestMemoryBudget::new(embedded_bytes + 1024);
+    {
+        let shaper = CosmicTextShaper::new_with_budget(tight_load_budget.clone()).unwrap();
+        assert!(matches!(
+            shaper.try_load_font_bytes(JETBRAINS_MONO_FONT_TTF.to_vec()),
+            Err(DesignError::LimitExceeded {
+                limit: "MAX_PEAK_REQUEST_BYTES",
+                ..
+            })
+        ));
+        assert_eq!(shaper.retained_font_bytes(), embedded_bytes);
+        assert_eq!(tight_load_budget.current_bytes(), embedded_bytes);
+    }
+    assert_eq!(tight_load_budget.current_bytes(), 0);
+
+    let custom_budget = RequestMemoryBudget::new(JETBRAINS_MONO_FONT_TTF.len() * 2);
+    {
+        let shaper = CosmicTextShaper::from_font_bytes_only_budgeted(
+            vec![JETBRAINS_MONO_FONT_TTF.to_vec()],
+            custom_budget.clone(),
+        )
+        .unwrap();
+        assert_eq!(shaper.retained_font_bytes(), JETBRAINS_MONO_FONT_TTF.len());
+        assert_eq!(custom_budget.current_bytes(), JETBRAINS_MONO_FONT_TTF.len());
+    }
+    assert_eq!(custom_budget.current_bytes(), 0);
+
+    let invalid_only_budget = RequestMemoryBudget::new(4096);
+    {
+        let shaper = CosmicTextShaper::from_font_bytes_only_budgeted(
+            vec![b"not-a-font".to_vec()],
+            invalid_only_budget.clone(),
+        )
+        .unwrap();
+        assert_eq!(shaper.retained_font_bytes(), 0);
+        assert_eq!(invalid_only_budget.current_bytes(), 0);
+    }
+    assert_eq!(invalid_only_budget.current_bytes(), 0);
+
+    let too_small_custom = RequestMemoryBudget::new(1024);
+    assert!(matches!(
+        CosmicTextShaper::from_font_bytes_only_budgeted(
+            vec![JETBRAINS_MONO_FONT_TTF.to_vec()],
+            too_small_custom.clone(),
+        ),
+        Err(DesignError::LimitExceeded {
+            limit: "MAX_PEAK_REQUEST_BYTES",
+            ..
+        })
+    ));
+    assert_eq!(too_small_custom.current_bytes(), 0);
 }

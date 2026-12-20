@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Cursor;
 
 use image::{ImageError, ImageFormat, ImageReader, Limits};
@@ -6,15 +6,28 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{DesignError, DesignResult};
 use crate::fs::WorkspaceFs;
-use crate::ir::{AkDesignDocument, AssetSnapshot, AssetStore, OverrideValue, Paint, PaintKind};
-use crate::limits::DesignLimits;
+use crate::ir::{
+    AkDesignDocument, AssetSnapshot, AssetStore, NodeId, OverrideValue, Paint, PaintKind,
+};
+use crate::limits::{
+    DesignLimits, MAX_IMAGE_DECODED_BYTES, MAX_IMAGE_ENCODED_BYTES, MemoryReservation,
+    RequestMemoryBudget,
+};
 use crate::traits::AssetLookup;
 
-/// SPEC §1 target cap for decoded RGBA image bytes (Seam 0 `DesignLimits::default()` uses 64 MiB).
-pub const RECOMMENDED_MAX_IMAGE_DECODED_BYTES: usize = 16 * 1024 * 1024;
+/// Target cap for decoded RGBA image bytes, matching `crate::limits::MAX_IMAGE_DECODED_BYTES` (16 MiB).
+pub const RECOMMENDED_MAX_IMAGE_DECODED_BYTES: usize = MAX_IMAGE_DECODED_BYTES;
 
 const ALLOWED_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp"];
 const DIGEST_DOMAIN: &[u8] = b"akort-design:assets:v1\0";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssetReference {
+    pub raw: String,
+    pub normalized_hash: Option<String>,
+    pub node_id: Option<NodeId>,
+    pub location: String,
+}
 
 pub fn strict_asset_limits() -> DesignLimits {
     DesignLimits {
@@ -23,10 +36,19 @@ pub fn strict_asset_limits() -> DesignLimits {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Default)]
 pub struct WorkspaceAssetStore {
     inner: AssetStore,
+    retained_reservations: BTreeMap<String, MemoryReservation>,
 }
+
+impl PartialEq for WorkspaceAssetStore {
+    fn eq(&self, other: &Self) -> bool {
+        self.inner == other.inner
+    }
+}
+
+impl Eq for WorkspaceAssetStore {}
 
 impl WorkspaceAssetStore {
     pub fn new() -> Self {
@@ -34,15 +56,21 @@ impl WorkspaceAssetStore {
     }
 
     pub fn from_asset_store(inner: AssetStore) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            retained_reservations: BTreeMap::new(),
+        }
     }
 
     pub fn as_asset_store(&self) -> &AssetStore {
         &self.inner
     }
 
-    pub fn into_inner(self) -> AssetStore {
-        self.inner
+    pub fn into_parts(self) -> (AssetStore, Vec<MemoryReservation>) {
+        (
+            self.inner,
+            self.retained_reservations.into_values().collect(),
+        )
     }
 
     pub fn put_asset(
@@ -59,67 +87,104 @@ impl WorkspaceAssetStore {
         Ok(snapshot)
     }
 
-    pub fn load_from_fs(fs: &dyn WorkspaceFs, limits: &DesignLimits) -> DesignResult<Self> {
-        let entries = match fs.list_dir("assets") {
-            Ok(entries) => entries,
-            Err(DesignError::NotFound(_)) => return Ok(Self::new()),
-            Err(err) => return Err(err),
+    pub fn put_asset_with_budget(
+        &mut self,
+        fs: &dyn WorkspaceFs,
+        bytes: &[u8],
+        limits: &DesignLimits,
+        budget: &RequestMemoryBudget,
+    ) -> DesignResult<AssetSnapshot> {
+        if bytes.len() > MAX_IMAGE_ENCODED_BYTES {
+            return Err(DesignError::LimitExceeded {
+                limit: "MAX_IMAGE_ENCODED_BYTES",
+                actual: bytes.len() as u64,
+                max: MAX_IMAGE_ENCODED_BYTES as u64,
+            });
+        }
+        let snapshot = verify_image_bytes_with_budget(bytes, None, limits, budget)?;
+        let reservation = if self.inner.blobs.contains_key(&snapshot.sha256) {
+            None
+        } else {
+            Some(budget.try_reserve(bytes.len())?)
         };
+        let rel_path = format!("assets/{}.{}", snapshot.sha256, snapshot.ext);
+        fs.write_atomic(&rel_path, bytes)?;
+        if let Some(res) = reservation {
+            self.retained_reservations
+                .insert(snapshot.sha256.clone(), res);
+        }
+        self.inner
+            .insert(snapshot.sha256.clone(), bytes.to_vec(), snapshot.clone());
+        Ok(snapshot)
+    }
 
-        let mut inner = AssetStore::new();
-        let mut file_count: usize = 0;
-        let mut total_bytes: usize = 0;
+    pub fn load_from_fs(fs: &dyn WorkspaceFs, limits: &DesignLimits) -> DesignResult<Self> {
+        let budget = RequestMemoryBudget::new(limits.max_peak_request_bytes);
+        Self::load_from_fs_with_budget(fs, limits, &budget)
+    }
 
-        for entry in entries {
-            if entry.is_dir {
-                continue;
-            }
-            file_count = file_count.saturating_add(1);
-            if file_count > limits.max_project_files {
-                return Err(DesignError::LimitExceeded {
-                    limit: "max_project_files",
-                    actual: file_count as u64,
-                    max: limits.max_project_files as u64,
-                });
-            }
+    pub fn load_from_fs_with_budget(
+        fs: &dyn WorkspaceFs,
+        limits: &DesignLimits,
+        budget: &RequestMemoryBudget,
+    ) -> DesignResult<Self> {
+        load_from_fs_filtered(fs, None, limits, budget)
+    }
 
-            let filename = entry.rel_path.strip_prefix("assets/").ok_or_else(|| {
-                DesignError::Validation(format!("unexpected asset entry path `{}`", entry.rel_path))
-            })?;
-            let (stem, file_ext) = parse_asset_filename(filename)?;
-            let remaining = limits.max_project_total_bytes.saturating_sub(total_bytes);
-            let bytes = match fs.read_bytes(&entry.rel_path, remaining) {
-                Ok(bytes) => bytes,
-                Err(DesignError::LimitExceeded { actual, .. }) => {
-                    return Err(DesignError::LimitExceeded {
-                        limit: "max_project_total_bytes",
-                        actual: (total_bytes as u64).saturating_add(actual),
-                        max: limits.max_project_total_bytes as u64,
-                    });
-                }
-                Err(err) => return Err(err),
-            };
-            total_bytes = total_bytes.saturating_add(bytes.len());
-            if total_bytes > limits.max_project_total_bytes {
-                return Err(DesignError::LimitExceeded {
-                    limit: "max_project_total_bytes",
-                    actual: total_bytes as u64,
-                    max: limits.max_project_total_bytes as u64,
-                });
-            }
+    pub fn load_referenced_from_fs(
+        fs: &dyn WorkspaceFs,
+        doc: &AkDesignDocument,
+        limits: &DesignLimits,
+        budget: &RequestMemoryBudget,
+    ) -> DesignResult<Self> {
+        let referenced = collect_referenced_asset_hashes(doc);
+        load_from_fs_filtered(fs, Some(&referenced), limits, budget)
+    }
 
-            let snapshot = verify_image_bytes(&bytes, Some(stem), limits)?;
-            let canonical_ext = canonical_extension(file_ext);
-            if canonical_ext != snapshot.ext {
-                return Err(DesignError::Validation(format!(
-                    "asset `{}` extension does not match detected format `{}`",
-                    entry.rel_path, snapshot.ext
-                )));
-            }
-            inner.insert(snapshot.sha256.clone(), bytes, snapshot);
+    pub fn load_asset_on_demand(
+        &mut self,
+        fs: &dyn WorkspaceFs,
+        raw_ref: &str,
+        limits: &DesignLimits,
+        budget: &RequestMemoryBudget,
+    ) -> DesignResult<Option<&[u8]>> {
+        let Some(hash) = normalize_asset_hash(raw_ref) else {
+            return Ok(None);
+        };
+        if self.inner.blobs.contains_key(&hash) {
+            return Ok(self.inner.get(&hash));
         }
 
-        Ok(Self { inner })
+        let mut found: Option<(String, &str)> = None;
+        for &ext in ALLOWED_EXTENSIONS {
+            let candidate = format!("assets/{hash}.{ext}");
+            if fs.exists(&candidate)? {
+                found = Some((candidate, ext));
+                break;
+            }
+        }
+        let Some((rel_path, file_ext)) = found else {
+            return Ok(None);
+        };
+
+        let mut existing_bytes = self
+            .inner
+            .blobs
+            .values()
+            .fold(0usize, |acc, blob| acc.saturating_add(blob.len()));
+        let (bytes, snapshot, reservation) = load_single_asset_from_fs(
+            fs,
+            &rel_path,
+            &hash,
+            file_ext,
+            &mut existing_bytes,
+            limits,
+            budget,
+        )?;
+        self.retained_reservations
+            .insert(snapshot.sha256.clone(), reservation);
+        self.inner.insert(snapshot.sha256.clone(), bytes, snapshot);
+        Ok(self.inner.get(&hash))
     }
 }
 
@@ -136,8 +201,25 @@ pub fn verify_image_bytes(
     expected_sha256: Option<&str>,
     limits: &DesignLimits,
 ) -> DesignResult<AssetSnapshot> {
+    let budget = RequestMemoryBudget::new(limits.max_peak_request_bytes);
+    verify_image_bytes_with_budget(bytes, expected_sha256, limits, &budget)
+}
+
+pub fn verify_image_bytes_with_budget(
+    bytes: &[u8],
+    expected_sha256: Option<&str>,
+    limits: &DesignLimits,
+    budget: &RequestMemoryBudget,
+) -> DesignResult<AssetSnapshot> {
     if bytes.is_empty() {
         return Err(DesignError::Validation("image asset is empty".to_owned()));
+    }
+    if bytes.len() > MAX_IMAGE_ENCODED_BYTES {
+        return Err(DesignError::LimitExceeded {
+            limit: "MAX_IMAGE_ENCODED_BYTES",
+            actual: bytes.len() as u64,
+            max: MAX_IMAGE_ENCODED_BYTES as u64,
+        });
     }
     if bytes.len() > limits.max_project_total_bytes {
         return Err(DesignError::LimitExceeded {
@@ -178,7 +260,9 @@ pub fn verify_image_bytes(
         }
     };
 
-    let (width, height) = probe_image_dimensions(bytes, format, ext)?;
+    let header = probe_image_header(bytes, format)?;
+    let width = header.width;
+    let height = header.height;
     if width == 0 || height == 0 {
         return Err(DesignError::Validation(format!(
             "image dimensions must be non-zero, got {width}x{height}"
@@ -193,26 +277,55 @@ pub fn verify_image_bytes(
         });
     }
 
+    let max_decoded_bytes = limits.max_image_decoded_bytes.min(MAX_IMAGE_DECODED_BYTES);
     let decoded_bytes = u64::from(width)
         .checked_mul(u64::from(height))
-        .and_then(|px| px.checked_mul(4))
+        .and_then(|px| px.checked_mul(header.decoded_bytes_per_pixel))
         .ok_or(DesignError::LimitExceeded {
             limit: "max_image_decoded_bytes",
             actual: u64::MAX,
-            max: limits.max_image_decoded_bytes as u64,
+            max: max_decoded_bytes as u64,
         })?;
-    if decoded_bytes > limits.max_image_decoded_bytes as u64 {
+    if decoded_bytes > max_decoded_bytes as u64 {
         return Err(DesignError::LimitExceeded {
             limit: "max_image_decoded_bytes",
             actual: decoded_bytes,
-            max: limits.max_image_decoded_bytes as u64,
+            max: max_decoded_bytes as u64,
         });
     }
+
+    let transient_pixel_bytes = u64::from(width)
+        .checked_mul(u64::from(height))
+        .and_then(|px| px.checked_mul(header.transient_decode_bytes_per_pixel))
+        .ok_or(DesignError::LimitExceeded {
+            limit: "MAX_PEAK_REQUEST_BYTES",
+            actual: u64::MAX,
+            max: budget.limit_bytes() as u64,
+        })?;
+    // Account for zune-jpeg copying the encoded input buffer alongside decoded output.
+    let transient_bytes = if format == ImageFormat::Jpeg {
+        transient_pixel_bytes
+            .checked_add(bytes.len() as u64)
+            .ok_or(DesignError::LimitExceeded {
+                limit: "MAX_PEAK_REQUEST_BYTES",
+                actual: u64::MAX,
+                max: budget.limit_bytes() as u64,
+            })?
+    } else {
+        transient_pixel_bytes
+    };
+    let transient_bytes_usize =
+        usize::try_from(transient_bytes).map_err(|_| DesignError::LimitExceeded {
+            limit: "MAX_PEAK_REQUEST_BYTES",
+            actual: transient_bytes,
+            max: budget.limit_bytes() as u64,
+        })?;
+    let _decode_reservation = budget.try_reserve(transient_bytes_usize)?;
 
     let mut img_limits = Limits::no_limits();
     img_limits.max_image_width = Some(limits.max_image_edge);
     img_limits.max_image_height = Some(limits.max_image_edge);
-    img_limits.max_alloc = Some(limits.max_image_decoded_bytes as u64);
+    img_limits.max_alloc = Some(max_decoded_bytes as u64);
     let mut decode_reader = ImageReader::with_format(Cursor::new(bytes), format);
     decode_reader.limits(img_limits);
     if let Err(err) = decode_reader.decode() {
@@ -220,7 +333,7 @@ pub fn verify_image_bytes(
             ImageError::Limits(_) => DesignError::LimitExceeded {
                 limit: "max_image_decoded_bytes",
                 actual: decoded_bytes,
-                max: limits.max_image_decoded_bytes as u64,
+                max: max_decoded_bytes as u64,
             },
             other => DesignError::Validation(format!("corrupt or truncated {ext} image: {other}")),
         });
@@ -245,26 +358,48 @@ pub fn normalize_asset_hash(raw: &str) -> Option<String> {
     }
 }
 
-pub fn collect_referenced_asset_hashes(doc: &AkDesignDocument) -> BTreeSet<String> {
-    let mut referenced = BTreeSet::new();
-    for node in doc.nodes.values() {
-        if let Some(raw) = &node.image_asset
-            && let Some(hash) = normalize_asset_hash(raw)
-        {
-            referenced.insert(hash);
+pub fn collect_asset_references(doc: &AkDesignDocument) -> Vec<AssetReference> {
+    let mut refs = Vec::new();
+    for (node_id, node) in &doc.nodes {
+        if let Some(raw) = &node.image_asset {
+            refs.push(AssetReference {
+                raw: raw.clone(),
+                normalized_hash: normalize_asset_hash(raw),
+                node_id: Some(node_id.clone()),
+                location: "image_asset".to_owned(),
+            });
         }
-        collect_paints_hashes(&node.fills, &mut referenced);
-        for stroke in &node.strokes {
-            collect_paint_hash(&stroke.paint, &mut referenced);
+        for (i, paint) in node.fills.iter().enumerate() {
+            collect_paint_references(paint, Some(node_id), &format!("fills[{i}]"), &mut refs);
         }
-        for ov in &node.instance_overrides {
+        for (i, stroke) in node.strokes.iter().enumerate() {
+            collect_paint_references(
+                &stroke.paint,
+                Some(node_id),
+                &format!("strokes[{i}]"),
+                &mut refs,
+            );
+        }
+        for (i, ov) in node.instance_overrides.iter().enumerate() {
             match &ov.value {
                 OverrideValue::ImageAsset(raw) => {
-                    if let Some(hash) = normalize_asset_hash(raw) {
-                        referenced.insert(hash);
+                    refs.push(AssetReference {
+                        raw: raw.clone(),
+                        normalized_hash: normalize_asset_hash(raw),
+                        node_id: Some(node_id.clone()),
+                        location: format!("instance_overrides[{i}]"),
+                    });
+                }
+                OverrideValue::Fills(paints) => {
+                    for (j, paint) in paints.iter().enumerate() {
+                        collect_paint_references(
+                            paint,
+                            Some(node_id),
+                            &format!("instance_overrides[{i}].fills[{j}]"),
+                            &mut refs,
+                        );
                     }
                 }
-                OverrideValue::Fills(paints) => collect_paints_hashes(paints, &mut referenced),
                 OverrideValue::Text(_)
                 | OverrideValue::Icon(_)
                 | OverrideValue::Visible(_)
@@ -272,10 +407,63 @@ pub fn collect_referenced_asset_hashes(doc: &AkDesignDocument) -> BTreeSet<Strin
             }
         }
     }
-    for style in doc.styles.values() {
-        collect_paints_hashes(&style.paints, &mut referenced);
+    for (style_key, style) in &doc.styles {
+        for (i, paint) in style.paints.iter().enumerate() {
+            collect_paint_references(
+                paint,
+                None,
+                &format!("style.{style_key}.paints[{i}]"),
+                &mut refs,
+            );
+        }
     }
-    referenced
+    refs
+}
+
+fn collect_paint_references(
+    paint: &Paint,
+    node_id: Option<&NodeId>,
+    location: &str,
+    out: &mut Vec<AssetReference>,
+) {
+    match &paint.kind {
+        PaintKind::Image { asset_hash, .. } => {
+            out.push(AssetReference {
+                raw: asset_hash.clone(),
+                normalized_hash: normalize_asset_hash(asset_hash),
+                node_id: node_id.cloned(),
+                location: location.to_owned(),
+            });
+        }
+        PaintKind::Video {
+            poster_hash: Some(poster),
+            ..
+        } => {
+            out.push(AssetReference {
+                raw: poster.clone(),
+                normalized_hash: normalize_asset_hash(poster),
+                node_id: node_id.cloned(),
+                location: format!("{location}.poster"),
+            });
+        }
+        PaintKind::Solid { .. }
+        | PaintKind::GradientLinear { .. }
+        | PaintKind::GradientRadial { .. }
+        | PaintKind::GradientAngular { .. }
+        | PaintKind::GradientDiamond { .. }
+        | PaintKind::Pattern { .. }
+        | PaintKind::Video {
+            poster_hash: None, ..
+        }
+        | PaintKind::Custom { .. } => {}
+    }
+}
+
+pub fn collect_referenced_asset_hashes(doc: &AkDesignDocument) -> BTreeSet<String> {
+    collect_asset_references(doc)
+        .into_iter()
+        .filter_map(|reference| reference.normalized_hash)
+        .collect()
 }
 
 pub fn find_orphan_assets(
@@ -336,24 +524,267 @@ pub fn canonical_assets_digest(store: &AssetStore) -> String {
     hex::encode(hasher.finalize())
 }
 
-fn probe_image_dimensions(
-    bytes: &[u8],
-    format: ImageFormat,
-    ext: &str,
-) -> DesignResult<(u32, u32)> {
-    // Read PNG IHDR directly so oversized headers fail with LimitExceeded before UnfilteringBuffer allocation.
-    if format == ImageFormat::Png {
-        let mut decoder = png::Decoder::new(Cursor::new(bytes));
-        let info = decoder
-            .read_header_info()
-            .map_err(|err| DesignError::Validation(format!("invalid PNG header: {err}")))?;
-        return Ok((info.width, info.height));
+struct ImageHeaderInfo {
+    width: u32,
+    height: u32,
+    decoded_bytes_per_pixel: u64,
+    transient_decode_bytes_per_pixel: u64,
+}
+
+fn probe_image_header(bytes: &[u8], format: ImageFormat) -> DesignResult<ImageHeaderInfo> {
+    match format {
+        ImageFormat::Png => probe_png_header(bytes),
+        ImageFormat::Jpeg => probe_jpeg_header(bytes),
+        ImageFormat::WebP => probe_webp_header(bytes),
+        other => Err(DesignError::UnsupportedFeature(format!(
+            "unsupported image format `{other:?}`; only PNG, JPEG, and WebP are allowed"
+        ))),
     }
-    let mut probe = ImageReader::with_format(Cursor::new(bytes), format);
-    probe.no_limits();
-    probe
-        .into_dimensions()
-        .map_err(|err| DesignError::Validation(format!("invalid image header for `{ext}`: {err}")))
+}
+
+fn png_has_trns_chunk(bytes: &[u8]) -> bool {
+    let mut i = 8usize;
+    while i <= bytes.len().saturating_sub(8) {
+        let chunk_len =
+            u32::from_be_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]) as usize;
+        let chunk_type = &bytes[i + 4..i + 8];
+        if chunk_type == b"tRNS" {
+            return true;
+        }
+        if chunk_type == b"IDAT" || chunk_type == b"IEND" {
+            return false;
+        }
+        let Some(next) = i
+            .checked_add(8)
+            .and_then(|end| end.checked_add(chunk_len))
+            .and_then(|end| end.checked_add(4))
+        else {
+            return false;
+        };
+        if next > bytes.len() {
+            return false;
+        }
+        i = next;
+    }
+    false
+}
+
+fn probe_png_header(bytes: &[u8]) -> DesignResult<ImageHeaderInfo> {
+    let mut decoder = png::Decoder::new(Cursor::new(bytes));
+    let info = decoder
+        .read_header_info()
+        .map_err(|err| DesignError::Validation(format!("invalid PNG header: {err}")))?;
+    let decoded_bytes_per_pixel = match info.bit_depth {
+        png::BitDepth::Sixteen => {
+            let channels: u64 = match info.color_type {
+                png::ColorType::Grayscale => 1,
+                png::ColorType::GrayscaleAlpha => 2,
+                png::ColorType::Rgb if png_has_trns_chunk(bytes) => 4,
+                png::ColorType::Rgb => 3,
+                png::ColorType::Rgba | png::ColorType::Indexed => 4,
+            };
+            (channels * 2).max(4)
+        }
+        png::BitDepth::One | png::BitDepth::Two | png::BitDepth::Four | png::BitDepth::Eight => 4,
+    };
+    Ok(ImageHeaderInfo {
+        width: info.width,
+        height: info.height,
+        decoded_bytes_per_pixel,
+        transient_decode_bytes_per_pixel: decoded_bytes_per_pixel,
+    })
+}
+
+fn probe_jpeg_header(bytes: &[u8]) -> DesignResult<ImageHeaderInfo> {
+    if bytes.len() < 2 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return Err(DesignError::Validation(
+            "invalid JPEG header: missing SOI marker".to_owned(),
+        ));
+    }
+    let mut i = 2usize;
+    while i < bytes.len() {
+        if bytes[i] != 0xFF {
+            return Err(DesignError::Validation(
+                "invalid JPEG header: expected marker prefix".to_owned(),
+            ));
+        }
+        while i < bytes.len() && bytes[i] == 0xFF {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let marker = bytes[i];
+        i += 1;
+
+        match marker {
+            0x00 => {
+                return Err(DesignError::Validation(
+                    "invalid JPEG header: unexpected stuffed byte before SOF".to_owned(),
+                ));
+            }
+            0x01 | 0xD0..=0xD8 => continue,
+            0xD9 | 0xDA => break,
+            _ => {}
+        }
+
+        if i + 2 > bytes.len() {
+            return Err(DesignError::Validation(
+                "invalid JPEG header: truncated segment length".to_owned(),
+            ));
+        }
+        let seg_len = usize::from(u16::from_be_bytes([bytes[i], bytes[i + 1]]));
+        let Some(seg_end) = i.checked_add(seg_len) else {
+            return Err(DesignError::Validation(
+                "invalid JPEG header: segment length overflow".to_owned(),
+            ));
+        };
+        if seg_len < 2 || seg_end > bytes.len() {
+            return Err(DesignError::Validation(
+                "invalid JPEG header: truncated segment payload".to_owned(),
+            ));
+        }
+        let seg = &bytes[i..seg_end];
+        if matches!(
+            marker,
+            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+        ) {
+            if seg.len() < 7 {
+                return Err(DesignError::Validation(
+                    "invalid JPEG header: truncated SOF segment".to_owned(),
+                ));
+            }
+            let height = u32::from(u16::from_be_bytes([seg[3], seg[4]]));
+            let width = u32::from(u16::from_be_bytes([seg[5], seg[6]]));
+            return Ok(ImageHeaderInfo {
+                width,
+                height,
+                decoded_bytes_per_pixel: 4,
+                transient_decode_bytes_per_pixel: 4,
+            });
+        }
+        i = seg_end;
+    }
+    Err(DesignError::Validation(
+        "invalid JPEG header: missing SOF marker".to_owned(),
+    ))
+}
+
+fn webp_vp8x_has_vp8l_chunk(bytes: &[u8], first_chunk_size: usize) -> bool {
+    let Some(padded_first) = first_chunk_size.checked_add(first_chunk_size & 1) else {
+        return false;
+    };
+    let Some(mut pos) = 20usize.checked_add(padded_first) else {
+        return false;
+    };
+    while pos <= bytes.len().saturating_sub(8) {
+        let fourcc = &bytes[pos..pos + 4];
+        let chunk_size = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
+        if fourcc == b"VP8L" {
+            return true;
+        }
+        let Some(padded_size) = chunk_size.checked_add(chunk_size & 1) else {
+            return false;
+        };
+        let Some(next) = pos.checked_add(8).and_then(|p| p.checked_add(padded_size)) else {
+            return false;
+        };
+        pos = next;
+    }
+    false
+}
+
+fn probe_webp_header(bytes: &[u8]) -> DesignResult<ImageHeaderInfo> {
+    if bytes.len() < 20 {
+        return Err(DesignError::Validation(
+            "invalid WebP header: truncated RIFF header".to_owned(),
+        ));
+    }
+    if &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+        return Err(DesignError::Validation(
+            "invalid WebP header: missing RIFF/WEBP signature".to_owned(),
+        ));
+    }
+    let chunk_fourcc = &bytes[12..16];
+    let chunk_size = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) as usize;
+    let available = bytes.len() - 20;
+    let payload = &bytes[20..20 + chunk_size.min(available)];
+
+    let (width, height, transient_decode_bytes_per_pixel) = match chunk_fourcc {
+        b"VP8 " => {
+            if payload.len() < 10 {
+                return Err(DesignError::Validation(
+                    "invalid WebP VP8 header: truncated frame header".to_owned(),
+                ));
+            }
+            if payload[0] & 1 != 0 {
+                return Err(DesignError::Validation(
+                    "invalid WebP VP8 header: expected keyframe".to_owned(),
+                ));
+            }
+            if payload[3..6] != [0x9d, 0x01, 0x2a] {
+                return Err(DesignError::Validation(
+                    "invalid WebP VP8 header: invalid start code".to_owned(),
+                ));
+            }
+            let width = u32::from(u16::from_le_bytes([payload[6], payload[7]]) & 0x3FFF);
+            let height = u32::from(u16::from_le_bytes([payload[8], payload[9]]) & 0x3FFF);
+            (width, height, 6)
+        }
+        b"VP8L" => {
+            if payload.len() < 5 || payload[0] != 0x2f {
+                return Err(DesignError::Validation(
+                    "invalid WebP VP8L header: missing lossless signature".to_owned(),
+                ));
+            }
+            let header = u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]);
+            if (header >> 29) != 0 {
+                return Err(DesignError::Validation(
+                    "invalid WebP VP8L header: unsupported version".to_owned(),
+                ));
+            }
+            let width = (header & 0x3FFF) + 1;
+            let height = ((header >> 14) & 0x3FFF) + 1;
+            let has_alpha = ((header >> 28) & 1) != 0;
+            let transient_bpp = if has_alpha { 4 } else { 7 };
+            (width, height, transient_bpp)
+        }
+        b"VP8X" => {
+            if payload.len() < 10 {
+                return Err(DesignError::Validation(
+                    "invalid WebP VP8X header: truncated extended header".to_owned(),
+                ));
+            }
+            let width = u32::from_le_bytes([payload[4], payload[5], payload[6], 0]) + 1;
+            let height = u32::from_le_bytes([payload[7], payload[8], payload[9], 0]) + 1;
+            let has_alpha = (payload[0] & 0x10) != 0;
+            let transient_bpp = if has_alpha {
+                4
+            } else if webp_vp8x_has_vp8l_chunk(bytes, chunk_size) {
+                7
+            } else {
+                6
+            };
+            (width, height, transient_bpp)
+        }
+        _ => {
+            return Err(DesignError::Validation(
+                "invalid WebP header: unrecognized first chunk".to_owned(),
+            ));
+        }
+    };
+
+    Ok(ImageHeaderInfo {
+        width,
+        height,
+        decoded_bytes_per_pixel: 4,
+        transient_decode_bytes_per_pixel,
+    })
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -410,16 +841,207 @@ fn strip_supported_extension(s: &str) -> &str {
     }
 }
 
-fn collect_paints_hashes(paints: &[Paint], out: &mut BTreeSet<String>) {
-    for paint in paints {
-        collect_paint_hash(paint, out);
-    }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InvalidAssetDiagnostic {
+    pub sha256: String,
+    pub rel_path: String,
+    pub message: String,
 }
 
-fn collect_paint_hash(paint: &Paint, out: &mut BTreeSet<String>) {
-    if let PaintKind::Image { asset_hash, .. } = &paint.kind
-        && let Some(hash) = normalize_asset_hash(asset_hash)
-    {
-        out.insert(hash);
+pub(crate) fn load_referenced_from_fs_with_diagnostics(
+    fs: &dyn WorkspaceFs,
+    only_hashes: &BTreeSet<String>,
+    limits: &DesignLimits,
+    budget: &RequestMemoryBudget,
+) -> DesignResult<(WorkspaceAssetStore, Vec<InvalidAssetDiagnostic>)> {
+    load_from_fs_core(fs, Some(only_hashes), limits, budget, true)
+}
+
+fn load_from_fs_filtered(
+    fs: &dyn WorkspaceFs,
+    only_hashes: Option<&BTreeSet<String>>,
+    limits: &DesignLimits,
+    budget: &RequestMemoryBudget,
+) -> DesignResult<WorkspaceAssetStore> {
+    let (store, _invalid) = load_from_fs_core(fs, only_hashes, limits, budget, false)?;
+    Ok(store)
+}
+
+fn load_from_fs_core(
+    fs: &dyn WorkspaceFs,
+    only_hashes: Option<&BTreeSet<String>>,
+    limits: &DesignLimits,
+    budget: &RequestMemoryBudget,
+    collect_invalid: bool,
+) -> DesignResult<(WorkspaceAssetStore, Vec<InvalidAssetDiagnostic>)> {
+    let entries = match fs.list_dir("assets") {
+        Ok(entries) => entries,
+        Err(DesignError::NotFound(_)) => return Ok((WorkspaceAssetStore::new(), Vec::new())),
+        Err(err) => return Err(err),
+    };
+
+    let mut inner = AssetStore::new();
+    let mut retained_reservations: BTreeMap<String, MemoryReservation> = BTreeMap::new();
+    let mut invalid = Vec::new();
+    let mut file_count: usize = 0;
+    let mut physical_bytes: usize = 0;
+
+    for entry in entries {
+        if entry.is_dir {
+            continue;
+        }
+        file_count = file_count.saturating_add(1);
+        if file_count > limits.max_project_files {
+            return Err(DesignError::LimitExceeded {
+                limit: "max_project_files",
+                actual: file_count as u64,
+                max: limits.max_project_files as u64,
+            });
+        }
+
+        let filename = entry.rel_path.strip_prefix("assets/").ok_or_else(|| {
+            DesignError::Validation(format!("unexpected asset entry path `{}`", entry.rel_path))
+        })?;
+        let (stem, file_ext) = if let Some(allowed) = only_hashes {
+            let Ok(parsed) = parse_asset_filename(filename) else {
+                continue;
+            };
+            if !allowed.contains(parsed.0) {
+                continue;
+            }
+            parsed
+        } else {
+            parse_asset_filename(filename)?
+        };
+
+        match load_single_asset_from_fs(
+            fs,
+            &entry.rel_path,
+            stem,
+            file_ext,
+            &mut physical_bytes,
+            limits,
+            budget,
+        ) {
+            Ok((bytes, snapshot, reservation)) => {
+                if !inner.blobs.contains_key(&snapshot.sha256) {
+                    retained_reservations.insert(snapshot.sha256.clone(), reservation);
+                    inner.insert(snapshot.sha256.clone(), bytes, snapshot);
+                }
+            }
+            Err(err @ (DesignError::Validation(_) | DesignError::UnsupportedFeature(_)))
+                if collect_invalid =>
+            {
+                invalid.push(InvalidAssetDiagnostic {
+                    sha256: stem.to_owned(),
+                    rel_path: entry.rel_path,
+                    message: err.to_string(),
+                });
+            }
+            Err(err) => return Err(err),
+        }
     }
+
+    Ok((
+        WorkspaceAssetStore {
+            inner,
+            retained_reservations,
+        },
+        invalid,
+    ))
+}
+
+fn load_single_asset_from_fs(
+    fs: &dyn WorkspaceFs,
+    rel_path: &str,
+    expected_stem: &str,
+    file_ext: &str,
+    physical_bytes: &mut usize,
+    limits: &DesignLimits,
+    budget: &RequestMemoryBudget,
+) -> DesignResult<(Vec<u8>, AssetSnapshot, MemoryReservation)> {
+    let digest = match fs.stat_digest(rel_path) {
+        Ok(digest) => digest,
+        Err(DesignError::LimitExceeded { actual, .. })
+            if actual > MAX_IMAGE_ENCODED_BYTES as u64 =>
+        {
+            return Err(DesignError::LimitExceeded {
+                limit: "MAX_IMAGE_ENCODED_BYTES",
+                actual,
+                max: MAX_IMAGE_ENCODED_BYTES as u64,
+            });
+        }
+        Err(err) => return Err(err),
+    };
+    if digest.len > MAX_IMAGE_ENCODED_BYTES as u64 {
+        return Err(DesignError::LimitExceeded {
+            limit: "MAX_IMAGE_ENCODED_BYTES",
+            actual: digest.len,
+            max: MAX_IMAGE_ENCODED_BYTES as u64,
+        });
+    }
+    let current_physical = *physical_bytes;
+    let projected_total = (current_physical as u64).saturating_add(digest.len);
+    if projected_total > limits.max_project_total_bytes as u64 {
+        return Err(DesignError::LimitExceeded {
+            limit: "max_project_total_bytes",
+            actual: projected_total,
+            max: limits.max_project_total_bytes as u64,
+        });
+    }
+
+    let expected_len = digest.len as usize;
+    let remaining = limits
+        .max_project_total_bytes
+        .saturating_sub(current_physical);
+    let cap = expected_len.min(MAX_IMAGE_ENCODED_BYTES).min(remaining);
+
+    let mut reservation = budget.try_reserve(cap)?;
+    let bytes = match fs.read_bytes(rel_path, cap) {
+        Ok(bytes) => bytes,
+        Err(DesignError::LimitExceeded { actual, .. }) => {
+            if actual > MAX_IMAGE_ENCODED_BYTES as u64 {
+                return Err(DesignError::LimitExceeded {
+                    limit: "MAX_IMAGE_ENCODED_BYTES",
+                    actual,
+                    max: MAX_IMAGE_ENCODED_BYTES as u64,
+                });
+            }
+            let next_total = (current_physical as u64).saturating_add(actual);
+            if next_total > limits.max_project_total_bytes as u64 {
+                return Err(DesignError::LimitExceeded {
+                    limit: "max_project_total_bytes",
+                    actual: next_total,
+                    max: limits.max_project_total_bytes as u64,
+                });
+            }
+            return Err(DesignError::LimitExceeded {
+                limit: "read_bytes",
+                actual,
+                max: cap as u64,
+            });
+        }
+        Err(err) => return Err(err),
+    };
+
+    reservation.resize(bytes.len())?;
+
+    *physical_bytes = current_physical.saturating_add(bytes.len());
+    if *physical_bytes > limits.max_project_total_bytes {
+        return Err(DesignError::LimitExceeded {
+            limit: "max_project_total_bytes",
+            actual: *physical_bytes as u64,
+            max: limits.max_project_total_bytes as u64,
+        });
+    }
+
+    let snapshot = verify_image_bytes_with_budget(&bytes, Some(expected_stem), limits, budget)?;
+    let canonical_ext = canonical_extension(file_ext);
+    if canonical_ext != snapshot.ext {
+        return Err(DesignError::Validation(format!(
+            "asset `{rel_path}` extension does not match detected format `{}`",
+            snapshot.ext
+        )));
+    }
+    Ok((bytes, snapshot, reservation))
 }

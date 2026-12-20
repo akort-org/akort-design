@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
 
 use serde::{Deserialize, Serialize};
@@ -6,10 +6,12 @@ use serde_json::{Map, Number, Value};
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    AkDesignDocument, ColorRgba, ResolvedTokens, VariableDef, VariableType, VariableValue,
-    normalize_f32,
+    AkDesignDocument, ColorRgba, ResolvedTokens, ThemeOverlay, VariableDef, VariableType,
+    VariableValue, normalize_f32,
 };
-use crate::variables::resolve::{collection_mode_ids, resolve_collection_modes_unchecked};
+use crate::variables::resolve::{
+    collection_mode_ids, normalize_token_key, resolve_collection_modes_with_overlay,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -57,11 +59,30 @@ pub fn export_tokens(
     resolved: &ResolvedTokens,
     format: TokenExportFormat,
 ) -> DesignResult<String> {
+    export_tokens_scoped(doc, resolved, None, None, format)
+}
+
+pub fn export_tokens_with_overlay(
+    doc: &AkDesignDocument,
+    resolved: &ResolvedTokens,
+    overlay: Option<&ThemeOverlay>,
+    format: TokenExportFormat,
+) -> DesignResult<String> {
+    export_tokens_scoped(doc, resolved, overlay, None, format)
+}
+
+pub(crate) fn export_tokens_scoped(
+    doc: &AkDesignDocument,
+    resolved: &ResolvedTokens,
+    overlay: Option<&ThemeOverlay>,
+    allowed_collections: Option<&BTreeSet<String>>,
+    format: TokenExportFormat,
+) -> DesignResult<String> {
     match format {
-        TokenExportFormat::Json => export_json(doc, resolved),
-        TokenExportFormat::Css => export_css(doc, resolved),
+        TokenExportFormat::Json => export_json(doc, resolved, allowed_collections),
+        TokenExportFormat::Css => export_css(doc, resolved, overlay, allowed_collections),
         TokenExportFormat::Tailwind => export_tailwind(doc, resolved),
-        TokenExportFormat::Dtcg => export_dtcg(doc, resolved),
+        TokenExportFormat::Dtcg => export_dtcg(doc, resolved, allowed_collections),
         TokenExportFormat::Gpui => export_gpui(doc, resolved),
     }
 }
@@ -73,27 +94,42 @@ struct TokenMeta<'a> {
 }
 
 fn split_token_meta<'a>(doc: &'a AkDesignDocument, full_key: &str) -> TokenMeta<'a> {
-    let mut best: Option<(&str, &str, &VariableDef)> = None;
+    let trimmed = full_key.trim();
+    let stripped = trimmed
+        .strip_prefix('$')
+        .or_else(|| trimmed.strip_prefix('@'))
+        .unwrap_or(trimmed)
+        .trim();
+
+    let mut best: Option<(&str, &str, &VariableDef, usize)> = None;
     for (col_key, col) in &doc.collections {
-        if let Some(rest) = full_key
-            .strip_prefix(col_key.as_str())
-            .and_then(|s| s.strip_prefix('.').or_else(|| s.strip_prefix('/')))
-            && let Some(def) = col.variables.get(rest)
-        {
-            match best {
-                Some((prev_col, _, _)) if prev_col.len() >= col_key.len() => {}
-                _ => best = Some((col_key.as_str(), rest, def)),
+        for prefix in [col_key.as_str(), col.name.as_str()] {
+            if prefix.is_empty() {
+                continue;
+            }
+            if let Some(rest) = stripped
+                .strip_prefix(prefix)
+                .and_then(|s| s.strip_prefix('.').or_else(|| s.strip_prefix('/')))
+                && let Some(def) = col.variables.get(rest)
+            {
+                match best {
+                    Some((_, _, _, prev_len)) if prev_len >= prefix.len() => {}
+                    _ => best = Some((col_key.as_str(), rest, def, prefix.len())),
+                }
             }
         }
     }
-    if let Some((col, name, def)) = best {
+    if let Some((col, name, def, _)) = best {
         return TokenMeta {
             collection: col.to_owned(),
             name: name.to_owned(),
             def: Some(def),
         };
     }
-    if let Some((col, name)) = full_key.split_once('.') {
+    if let Some((col, name)) = stripped
+        .split_once('.')
+        .or_else(|| stripped.split_once('/'))
+    {
         let def = doc.collections.get(col).and_then(|c| c.variables.get(name));
         return TokenMeta {
             collection: col.to_owned(),
@@ -102,20 +138,38 @@ fn split_token_meta<'a>(doc: &'a AkDesignDocument, full_key: &str) -> TokenMeta<
         };
     }
     TokenMeta {
-        collection: "tokens".to_owned(),
-        name: full_key.to_owned(),
+        collection: String::new(),
+        name: stripped.to_owned(),
         def: None,
     }
 }
 
-fn export_json(doc: &AkDesignDocument, resolved: &ResolvedTokens) -> DesignResult<String> {
+fn base_token_slug(collection: &str, name: &str) -> String {
+    if collection.is_empty() {
+        to_kebab(name)
+    } else {
+        format!("{}-{}", to_kebab(collection), to_kebab(name))
+    }
+}
+
+fn export_json(
+    doc: &AkDesignDocument,
+    resolved: &ResolvedTokens,
+    allowed_collections: Option<&BTreeSet<String>>,
+) -> DesignResult<String> {
     let mut active_modes = Map::new();
     for (col, mode) in &resolved.active_modes {
+        if allowed_collections.is_some_and(|cols| !cols.contains(col)) {
+            continue;
+        }
         active_modes.insert(col.clone(), Value::String(mode.clone()));
     }
 
     let mut collections = Map::new();
     for (col_key, col) in &doc.collections {
+        if allowed_collections.is_some_and(|cols| !cols.contains(col_key)) {
+            continue;
+        }
         let mut entry = Map::new();
         entry.insert("name".to_owned(), Value::String(col.name.clone()));
         entry.insert(
@@ -152,13 +206,18 @@ fn export_json(doc: &AkDesignDocument, resolved: &ResolvedTokens) -> DesignResul
     Ok(json)
 }
 
-fn export_css(doc: &AkDesignDocument, resolved: &ResolvedTokens) -> DesignResult<String> {
+fn export_css(
+    doc: &AkDesignDocument,
+    resolved: &ResolvedTokens,
+    overlay: Option<&ThemeOverlay>,
+    allowed_collections: Option<&BTreeSet<String>>,
+) -> DesignResult<String> {
     let mut root_props: BTreeMap<String, (String, String)> = BTreeMap::new();
     let mut key_to_prop: BTreeMap<String, String> = BTreeMap::new();
 
     for (key, val) in &resolved.values {
         let meta = split_token_meta(doc, key);
-        let prop = format!("--{}-{}", to_kebab(&meta.collection), to_kebab(&meta.name));
+        let prop = format!("--{}", base_token_slug(&meta.collection, &meta.name));
         if let Some((existing_key, _)) = root_props.get(&prop) {
             return Err(DesignError::Validation(format!(
                 "CSS custom property collision on `{prop}` between `{existing_key}` and `{key}`"
@@ -176,21 +235,42 @@ fn export_css(doc: &AkDesignDocument, resolved: &ResolvedTokens) -> DesignResult
     }
     out.push_str("}\n");
 
-    let doc_base = if doc
-        .collections
-        .values()
-        .any(|c| collection_mode_ids(c).len() > 1)
-    {
-        Some(resolve_collection_modes_unchecked(
-            doc,
-            &resolved.active_modes,
-        )?)
-    } else {
-        None
-    };
+    let has_multi_mode = doc.collections.iter().any(|(col_key, c)| {
+        allowed_collections.is_none_or(|cols| cols.contains(col_key))
+            && collection_mode_ids(c).len() > 1
+    });
 
-    if let Some(base_resolved) = doc_base {
+    if has_multi_mode {
+        // Reconstruct any implicit token overrides when caller passed a resolved snapshot without an explicit overlay.
+        let effective_overlay: Option<ThemeOverlay> = match overlay {
+            Some(ov) => Some(ov.clone()),
+            None => {
+                let unoverlaid =
+                    resolve_collection_modes_with_overlay(doc, &resolved.active_modes, None)?;
+                let mut inferred = BTreeMap::new();
+                for (key, val) in &resolved.values {
+                    if let Some(base_val) = unoverlaid.values.get(key)
+                        && base_val != val
+                    {
+                        inferred.insert(key.clone(), val.clone());
+                    }
+                }
+                if inferred.is_empty() {
+                    None
+                } else {
+                    Some(ThemeOverlay {
+                        active_modes: resolved.active_modes.clone(),
+                        token_overrides: inferred,
+                        theme_file: None,
+                    })
+                }
+            }
+        };
+
         for (col_key, col) in &doc.collections {
+            if allowed_collections.is_some_and(|cols| !cols.contains(col_key)) {
+                continue;
+            }
             let modes = collection_mode_ids(col);
             if modes.len() <= 1 {
                 continue;
@@ -206,13 +286,17 @@ fn export_css(doc: &AkDesignDocument, resolved: &ResolvedTokens) -> DesignResult
                 }
                 let mut alt_modes = resolved.active_modes.clone();
                 alt_modes.insert(col_key.clone(), mode.clone());
-                let alt_resolved = resolve_collection_modes_unchecked(doc, &alt_modes)?;
+                let alt_resolved = resolve_collection_modes_with_overlay(
+                    doc,
+                    &alt_modes,
+                    effective_overlay.as_ref(),
+                )?;
                 let mut overrides: BTreeMap<String, String> = BTreeMap::new();
                 for (key, alt_val) in &alt_resolved.values {
                     let Some(prop) = key_to_prop.get(key) else {
                         continue;
                     };
-                    if base_resolved.values.get(key) == Some(alt_val) {
+                    if resolved.values.get(key) == Some(alt_val) {
                         continue;
                     }
                     let meta = split_token_meta(doc, key);
@@ -256,14 +340,21 @@ fn export_tailwind(doc: &AkDesignDocument, resolved: &ResolvedTokens) -> DesignR
     Ok(out)
 }
 
-fn export_dtcg(doc: &AkDesignDocument, resolved: &ResolvedTokens) -> DesignResult<String> {
+fn export_dtcg(
+    doc: &AkDesignDocument,
+    resolved: &ResolvedTokens,
+    allowed_collections: Option<&BTreeSet<String>>,
+) -> DesignResult<String> {
     let mut root = Map::new();
 
-    if !resolved.active_modes.is_empty() {
-        let mut active_modes = Map::new();
-        for (col, mode) in &resolved.active_modes {
-            active_modes.insert(col.clone(), Value::String(mode.clone()));
+    let mut active_modes = Map::new();
+    for (col, mode) in &resolved.active_modes {
+        if allowed_collections.is_some_and(|cols| !cols.contains(col)) {
+            continue;
         }
+        active_modes.insert(col.clone(), Value::String(mode.clone()));
+    }
+    if !active_modes.is_empty() {
         let mut ext_vendor = Map::new();
         ext_vendor.insert("activeModes".to_owned(), Value::Object(active_modes));
         let mut extensions = Map::new();
@@ -326,6 +417,25 @@ fn json_token_value(val: &VariableValue) -> DesignResult<Value> {
     }
 }
 
+fn is_duration_token(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    contains_any(&lower, &["duration", "delay"])
+}
+
+fn is_font_family_token(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    contains_any(&lower, &["font", "family", "typeface"])
+}
+
+fn dtcg_extension_metadata(raw_type: &str, value: Value) -> Value {
+    let mut vendor = Map::new();
+    vendor.insert("rawType".to_owned(), Value::String(raw_type.to_owned()));
+    vendor.insert("value".to_owned(), value);
+    let mut extensions = Map::new();
+    extensions.insert("com.akort.design".to_owned(), Value::Object(vendor));
+    Value::Object(extensions)
+}
+
 fn dtcg_token_object(
     meta: &TokenMeta<'_>,
     val: &VariableValue,
@@ -338,7 +448,13 @@ fn dtcg_token_object(
         }
         VariableValue::Float(v) => {
             let num = json_number(f64::from(normalize_f32(*v)))?;
-            if is_dimension_token(&meta.name) {
+            if is_duration_token(&meta.name) {
+                obj.insert("$type".to_owned(), Value::String("duration".to_owned()));
+                let mut dur = Map::new();
+                dur.insert("value".to_owned(), num);
+                dur.insert("unit".to_owned(), Value::String("ms".to_owned()));
+                obj.insert("$value".to_owned(), Value::Object(dur));
+            } else if is_dimension_token(&meta.name) {
                 obj.insert("$type".to_owned(), Value::String("dimension".to_owned()));
                 let mut dim = Map::new();
                 dim.insert("value".to_owned(), num);
@@ -350,28 +466,61 @@ fn dtcg_token_object(
             }
         }
         VariableValue::String(s) => {
-            obj.insert("$type".to_owned(), Value::String("string".to_owned()));
-            obj.insert("$value".to_owned(), Value::String(s.clone()));
+            if is_font_family_token(&meta.name) {
+                obj.insert("$type".to_owned(), Value::String("fontFamily".to_owned()));
+                obj.insert("$value".to_owned(), Value::String(s.clone()));
+            } else {
+                obj.insert(
+                    "$extensions".to_owned(),
+                    dtcg_extension_metadata("string", Value::String(s.clone())),
+                );
+            }
         }
         VariableValue::Boolean(b) => {
-            obj.insert("$type".to_owned(), Value::String("boolean".to_owned()));
-            obj.insert("$value".to_owned(), Value::Bool(*b));
+            obj.insert(
+                "$extensions".to_owned(),
+                dtcg_extension_metadata("boolean", Value::Bool(*b)),
+            );
         }
         VariableValue::Alias { collection, name } => {
-            if let Some(def) = meta.def {
-                let dtcg_type = match def.var_type {
-                    VariableType::Color => "color",
-                    VariableType::Float if is_dimension_token(&meta.name) => "dimension",
-                    VariableType::Float => "number",
-                    VariableType::String => "string",
-                    VariableType::Boolean => "boolean",
-                };
-                obj.insert("$type".to_owned(), Value::String(dtcg_type.to_owned()));
+            let alias_val = Value::String(format!("{{{collection}.{name}}}"));
+            match meta.def.map(|d| d.var_type) {
+                Some(VariableType::Color) => {
+                    obj.insert("$type".to_owned(), Value::String("color".to_owned()));
+                    obj.insert("$value".to_owned(), alias_val);
+                }
+                Some(VariableType::Float) if is_duration_token(&meta.name) => {
+                    obj.insert("$type".to_owned(), Value::String("duration".to_owned()));
+                    obj.insert("$value".to_owned(), alias_val);
+                }
+                Some(VariableType::Float) if is_dimension_token(&meta.name) => {
+                    obj.insert("$type".to_owned(), Value::String("dimension".to_owned()));
+                    obj.insert("$value".to_owned(), alias_val);
+                }
+                Some(VariableType::Float) => {
+                    obj.insert("$type".to_owned(), Value::String("number".to_owned()));
+                    obj.insert("$value".to_owned(), alias_val);
+                }
+                Some(VariableType::String) if is_font_family_token(&meta.name) => {
+                    obj.insert("$type".to_owned(), Value::String("fontFamily".to_owned()));
+                    obj.insert("$value".to_owned(), alias_val);
+                }
+                Some(VariableType::String) => {
+                    obj.insert(
+                        "$extensions".to_owned(),
+                        dtcg_extension_metadata("string", alias_val),
+                    );
+                }
+                Some(VariableType::Boolean) => {
+                    obj.insert(
+                        "$extensions".to_owned(),
+                        dtcg_extension_metadata("boolean", alias_val),
+                    );
+                }
+                None => {
+                    obj.insert("$value".to_owned(), alias_val);
+                }
             }
-            obj.insert(
-                "$value".to_owned(),
-                Value::String(format!("{{{collection}.{name}}}")),
-            );
         }
     }
     if let Some(desc) = meta.def.and_then(|d| d.description.as_deref())
@@ -452,11 +601,109 @@ fn format_css_value(name: &str, val: &VariableValue) -> DesignResult<String> {
         }
         VariableValue::String(s) => Ok(quote_css_string(s)),
         VariableValue::Boolean(b) => Ok(b.to_string()),
-        VariableValue::Alias { collection, name } => Ok(format!(
-            "var(--{}-{})",
-            to_kebab(collection),
-            to_kebab(name)
-        )),
+        VariableValue::Alias { collection, name } => {
+            Ok(format!("var(--{})", base_token_slug(collection, name)))
+        }
+    }
+}
+
+fn tailwind_var_name_for_type(collection: &str, name: &str, var_type: VariableType) -> String {
+    let base_slug = base_token_slug(collection, name);
+    let lower = name.to_ascii_lowercase();
+    match var_type {
+        VariableType::Color => {
+            let slug = strip_leading_prefix(&base_slug, &["color-", "colors-"]);
+            format!("--color-{slug}")
+        }
+        VariableType::Float => {
+            if contains_any(&lower, &["radius", "rounded", "corner"]) {
+                let slug = strip_leading_prefix(&base_slug, &["radius-", "radii-"]);
+                format!("--radius-{slug}")
+            } else if contains_any(&lower, &["space", "spacing", "gap", "pad", "margin"]) {
+                let slug = strip_leading_prefix(&base_slug, &["spacing-", "space-"]);
+                format!("--spacing-{slug}")
+            } else if contains_any(
+                &lower,
+                &[
+                    "font-size",
+                    "font_size",
+                    "font.size",
+                    "text-size",
+                    "text_size",
+                    "text.size",
+                ],
+            ) {
+                let slug = strip_leading_prefix(&base_slug, &["font-size-", "text-size-"]);
+                format!("--text-{slug}")
+            } else if contains_any(&lower, &["weight"]) {
+                format!("--font-weight-{base_slug}")
+            } else if contains_any(&lower, &["tracking", "letter-spacing", "letter_spacing"]) {
+                format!("--tracking-{base_slug}")
+            } else if contains_any(&lower, &["leading", "line-height", "line_height"]) {
+                format!("--leading-{base_slug}")
+            } else if contains_any(&lower, &["blur"]) {
+                format!("--blur-{base_slug}")
+            } else if is_dimension_token(name) {
+                format!("--spacing-{base_slug}")
+            } else {
+                format!("--{base_slug}")
+            }
+        }
+        VariableType::String => {
+            if is_font_family_token(name) {
+                format!("--font-{base_slug}")
+            } else {
+                format!("--{base_slug}")
+            }
+        }
+        VariableType::Boolean => format!("--{base_slug}"),
+    }
+}
+
+fn tailwind_var_name_for_value(collection: &str, name: &str, val: &VariableValue) -> String {
+    match val {
+        VariableValue::Color(_) => {
+            tailwind_var_name_for_type(collection, name, VariableType::Color)
+        }
+        VariableValue::Float(_) => {
+            tailwind_var_name_for_type(collection, name, VariableType::Float)
+        }
+        VariableValue::String(_) => {
+            tailwind_var_name_for_type(collection, name, VariableType::String)
+        }
+        VariableValue::Boolean(_) => {
+            tailwind_var_name_for_type(collection, name, VariableType::Boolean)
+        }
+        VariableValue::Alias { .. } => format!("--{}", base_token_slug(collection, name)),
+    }
+}
+
+/// Compute the exact Tailwind v4 `@theme` CSS custom property name (with leading `--`)
+/// matching `export_tokens(doc, resolved, TokenExportFormat::Tailwind)`.
+pub fn tailwind_css_var_name(
+    doc: &AkDesignDocument,
+    resolved: &ResolvedTokens,
+    token_ref: &str,
+) -> String {
+    let normalized = normalize_token_key(token_ref);
+    let with_dollar = format!("${normalized}");
+    let found = resolved
+        .values
+        .get_key_value(token_ref)
+        .or_else(|| resolved.values.get_key_value(&normalized))
+        .or_else(|| resolved.values.get_key_value(&with_dollar));
+
+    let lookup_key = found
+        .map(|(k, _)| k.as_str())
+        .unwrap_or(normalized.as_str());
+    let meta = split_token_meta(doc, lookup_key);
+
+    if let Some((_, val)) = found {
+        tailwind_var_name_for_value(&meta.collection, &meta.name, val)
+    } else if let Some(def) = meta.def {
+        tailwind_var_name_for_type(&meta.collection, &meta.name, def.var_type)
+    } else {
+        format!("--{}", base_token_slug(&meta.collection, &meta.name))
     }
 }
 
@@ -465,57 +712,56 @@ fn format_tailwind_entry(
     name: &str,
     val: &VariableValue,
 ) -> DesignResult<(String, String)> {
-    let base_slug = format!("{}-{}", to_kebab(collection), to_kebab(name));
+    let prop = tailwind_var_name_for_value(collection, name, val);
     let lower = name.to_ascii_lowercase();
-    match val {
-        VariableValue::Color(c) => {
-            let slug = strip_leading_prefix(&base_slug, &["color-", "colors-"]);
-            Ok((format!("--color-{slug}"), c.to_hex_string()))
-        }
+    let css_val = match val {
+        VariableValue::Color(c) => c.to_hex_string(),
         VariableValue::Float(v) => {
             let num = format_float(*v)?;
-            if contains_any(&lower, &["radius", "rounded", "corner"]) {
-                let slug = strip_leading_prefix(&base_slug, &["radius-", "radii-"]);
-                Ok((format!("--radius-{slug}"), format!("{num}px")))
-            } else if contains_any(&lower, &["space", "spacing", "gap", "pad", "margin"]) {
-                let slug = strip_leading_prefix(&base_slug, &["spacing-", "space-"]);
-                Ok((format!("--spacing-{slug}"), format!("{num}px")))
-            } else if contains_any(
+            if contains_any(
                 &lower,
-                &["font-size", "font_size", "text-size", "text_size"],
-            ) {
-                let slug = strip_leading_prefix(&base_slug, &["font-size-", "text-size-"]);
-                Ok((format!("--text-{slug}"), format!("{num}px")))
-            } else if contains_any(&lower, &["weight"]) {
-                Ok((format!("--font-weight-{base_slug}"), num))
-            } else if contains_any(&lower, &["tracking", "letter-spacing", "letter_spacing"]) {
-                Ok((format!("--tracking-{base_slug}"), format!("{num}px")))
-            } else if contains_any(&lower, &["leading", "line-height", "line_height"]) {
-                Ok((format!("--leading-{base_slug}"), num))
-            } else if contains_any(&lower, &["blur"]) {
-                Ok((format!("--blur-{base_slug}"), format!("{num}px")))
-            } else if is_dimension_token(name) {
-                Ok((format!("--spacing-{base_slug}"), format!("{num}px")))
+                &[
+                    "radius",
+                    "rounded",
+                    "corner",
+                    "space",
+                    "spacing",
+                    "gap",
+                    "pad",
+                    "margin",
+                    "font-size",
+                    "font_size",
+                    "font.size",
+                    "text-size",
+                    "text_size",
+                    "text.size",
+                    "tracking",
+                    "letter-spacing",
+                    "letter_spacing",
+                    "blur",
+                ],
+            ) || (is_dimension_token(name)
+                && !contains_any(&lower, &["weight", "leading", "line-height", "line_height"]))
+            {
+                format!("{num}px")
             } else {
-                Ok((format!("--{base_slug}"), num))
+                num
             }
         }
         VariableValue::String(s) => {
-            if contains_any(&lower, &["font", "family"]) {
-                Ok((format!("--font-{base_slug}"), s.clone()))
+            if is_font_family_token(name) {
+                s.clone()
             } else {
-                Ok((format!("--{base_slug}"), quote_css_string(s)))
+                quote_css_string(s)
             }
         }
-        VariableValue::Boolean(b) => Ok((format!("--{base_slug}"), b.to_string())),
+        VariableValue::Boolean(b) => b.to_string(),
         VariableValue::Alias {
             collection: target_col,
             name: target_name,
-        } => Ok((
-            format!("--{base_slug}"),
-            format!("var(--{}-{})", to_kebab(target_col), to_kebab(target_name)),
-        )),
-    }
+        } => format!("var(--{})", base_token_slug(target_col, target_name)),
+    };
+    Ok((prop, css_val))
 }
 
 fn format_gpui_const(

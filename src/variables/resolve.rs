@@ -1,16 +1,16 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    AkDesignDocument, ColorRgba, Effect, McpToolResult, NodeId, NodeRecord, OccurrenceId, Paint,
-    PaintKind, ResolvedBindings, ResolvedTokens, SharedStyle, SharedStyleKind, SourceId, TextStyle,
-    ThemeOverlay, VariableCollection, VariableDef, VariableMode, VariableType, VariableValue,
-    normalize_f32,
+    AkDesignDocument, ColorRgba, Effect, ExpandedInstance, McpToolResult, NodeId, NodeKind,
+    NodeRecord, OccurrenceId, Paint, PaintKind, ResolvedBindings, ResolvedStyleSnapshot,
+    ResolvedTokens, SharedStyle, SharedStyleKind, SourceId, TextStyle, ThemeOverlay,
+    VariableCollection, VariableDef, VariableMode, VariableType, VariableValue, normalize_f32,
 };
-use crate::limits::DEFAULT_MAX_MATRIX;
-use crate::variables::export::{TokenExportFormat, export_tokens};
+use crate::limits::{DEFAULT_MAX_MATRIX, MAX_NODES};
+use crate::variables::export::{TokenExportFormat, export_tokens_scoped};
 
 pub const MAX_ALIAS_HOPS: usize = 64;
 
@@ -186,19 +186,22 @@ impl<'a> ResolveCtx<'a> {
         }
     }
 
-    fn resolve_style(
+    fn resolve_style_with_tokens(
         &self,
         style_key: &str,
         style: &SharedStyle,
         active_modes: &BTreeMap<String, String>,
         used_tokens: &mut BTreeSet<String>,
-    ) -> DesignResult<ResolvedSharedStyle> {
+    ) -> DesignResult<(ResolvedSharedStyle, BTreeMap<String, VariableValue>)> {
+        let mut style_tokens = BTreeMap::new();
         let mut paints = Vec::with_capacity(style.paints.len());
         for paint in &style.paints {
-            paints.push(self.resolve_paint(paint, active_modes, used_tokens)?);
+            paints.push(self.resolve_paint(paint, active_modes, used_tokens, &mut style_tokens)?);
         }
         let text_style = match &style.text_style {
-            Some(ts) => Some(self.resolve_text_style(ts, active_modes, used_tokens)?),
+            Some(ts) => {
+                Some(self.resolve_text_style(ts, active_modes, used_tokens, &mut style_tokens)?)
+            }
             None => None,
         };
         let mut effects = style.effects.clone();
@@ -210,13 +213,28 @@ impl<'a> ResolveCtx<'a> {
         } else {
             style.name.clone()
         };
-        Ok(ResolvedSharedStyle {
-            name,
-            kind: style.kind,
-            paints,
-            text_style,
-            effects,
-        })
+        Ok((
+            ResolvedSharedStyle {
+                name,
+                kind: style.kind,
+                paints,
+                text_style,
+                effects,
+            },
+            style_tokens,
+        ))
+    }
+
+    fn resolve_style(
+        &self,
+        style_key: &str,
+        style: &SharedStyle,
+        active_modes: &BTreeMap<String, String>,
+        used_tokens: &mut BTreeSet<String>,
+    ) -> DesignResult<ResolvedSharedStyle> {
+        let (resolved, _) =
+            self.resolve_style_with_tokens(style_key, style, active_modes, used_tokens)?;
+        Ok(resolved)
     }
 
     fn resolve_paint(
@@ -224,6 +242,7 @@ impl<'a> ResolveCtx<'a> {
         paint: &Paint,
         active_modes: &BTreeMap<String, String>,
         used_tokens: &mut BTreeSet<String>,
+        style_tokens: &mut BTreeMap<String, VariableValue>,
     ) -> DesignResult<Paint> {
         let mut out = paint.clone();
         match &mut out.kind {
@@ -233,7 +252,8 @@ impl<'a> ResolveCtx<'a> {
             } => {
                 let (canonical, resolved_color) = self.resolve_color_ref(ref_str, active_modes)?;
                 *color = resolved_color;
-                used_tokens.insert(canonical);
+                used_tokens.insert(canonical.clone());
+                style_tokens.insert(canonical, VariableValue::Color(resolved_color));
             }
             PaintKind::GradientLinear { stops, .. }
             | PaintKind::GradientRadial { stops, .. }
@@ -244,7 +264,8 @@ impl<'a> ResolveCtx<'a> {
                         let (canonical, resolved_color) =
                             self.resolve_color_ref(ref_str, active_modes)?;
                         stop.color = resolved_color;
-                        used_tokens.insert(canonical);
+                        used_tokens.insert(canonical.clone());
+                        style_tokens.insert(canonical, VariableValue::Color(resolved_color));
                     }
                 }
             }
@@ -259,12 +280,14 @@ impl<'a> ResolveCtx<'a> {
         ts: &TextStyle,
         active_modes: &BTreeMap<String, String>,
         used_tokens: &mut BTreeSet<String>,
+        style_tokens: &mut BTreeMap<String, VariableValue>,
     ) -> DesignResult<TextStyle> {
         let mut out = ts.clone();
         if let Some(ref_str) = &out.color_token {
             let (canonical, resolved_color) = self.resolve_color_ref(ref_str, active_modes)?;
             out.color = Some(resolved_color);
-            used_tokens.insert(canonical);
+            used_tokens.insert(canonical.clone());
+            style_tokens.insert(canonical, VariableValue::Color(resolved_color));
         }
         out.normalize();
         Ok(out)
@@ -276,8 +299,12 @@ impl<'a> ResolveCtx<'a> {
         node_modes: &BTreeMap<String, String>,
         used_tokens: &mut BTreeSet<String>,
         used_styles: &mut BTreeSet<String>,
-    ) -> DesignResult<BTreeMap<String, VariableValue>> {
+    ) -> DesignResult<(
+        BTreeMap<String, VariableValue>,
+        BTreeMap<String, ResolvedStyleSnapshot>,
+    )> {
         let mut props = BTreeMap::new();
+        let mut style_snapshots = BTreeMap::new();
 
         for (field, token_ref) in &node.variable_bindings.fields {
             let (canonical, val) = self.resolve_token_ref_str(token_ref, node_modes)?;
@@ -324,7 +351,7 @@ impl<'a> ResolveCtx<'a> {
             }
         }
 
-        for style_ref in node.style_refs.values() {
+        for (slot_key, style_ref) in &node.style_refs {
             let (style_key, style) = find_style(self.doc, style_ref).ok_or_else(|| {
                 DesignError::Validation(format!(
                     "node `{}` references unknown style `{style_ref}`",
@@ -332,10 +359,28 @@ impl<'a> ResolveCtx<'a> {
                 ))
             })?;
             used_styles.insert(style_key.to_owned());
-            let _ = self.resolve_style(style_key, style, node_modes, used_tokens)?;
+            let (resolved_style, style_tokens) =
+                self.resolve_style_with_tokens(style_key, style, node_modes, used_tokens)?;
+            let style_kind = match resolved_style.kind {
+                SharedStyleKind::Paint => "paint",
+                SharedStyleKind::Text => "text",
+                SharedStyleKind::Effect => "effect",
+                SharedStyleKind::Grid => "grid",
+            }
+            .to_owned();
+            let mut snapshot = ResolvedStyleSnapshot {
+                style_name: resolved_style.name,
+                style_kind,
+                paints: resolved_style.paints,
+                effects: resolved_style.effects,
+                text_style: resolved_style.text_style,
+                resolved_tokens: style_tokens,
+            };
+            snapshot.normalize();
+            style_snapshots.insert(slot_key.clone(), snapshot);
         }
 
-        Ok(props)
+        Ok((props, style_snapshots))
     }
 
     fn collect_paint_bindings(
@@ -429,6 +474,21 @@ pub fn parse_token_override_value(
     }
 }
 
+pub(crate) fn normalize_token_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix('$')
+        .or_else(|| trimmed.strip_prefix('@'))
+        .unwrap_or(trimmed)
+        .trim();
+    if let Some((col, rest)) = stripped.split_once('/')
+        && !col.contains('.')
+    {
+        return format!("{col}.{rest}");
+    }
+    stripped.to_owned()
+}
+
 pub fn merge_theme_overlays(overlays: &[ThemeOverlay]) -> ThemeOverlay {
     let mut merged = ThemeOverlay::default();
     for ov in overlays {
@@ -436,7 +496,8 @@ pub fn merge_theme_overlays(overlays: &[ThemeOverlay]) -> ThemeOverlay {
             merged.active_modes.insert(col.clone(), mode.clone());
         }
         for (key, val) in &ov.token_overrides {
-            merged.token_overrides.insert(key.clone(), val.clone());
+            let normalized_key = normalize_token_key(key);
+            merged.token_overrides.insert(normalized_key, val.clone());
         }
         if ov.theme_file.is_some() {
             merged.theme_file.clone_from(&ov.theme_file);
@@ -571,6 +632,201 @@ pub fn resolve_shared_style(
     ctx.resolve_style(style_key, style, modes, &mut used)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn resolve_instance_subtree_bindings(
+    ctx: &ResolveCtx<'_>,
+    parent_occ: &OccurrenceId,
+    comp_id: &NodeId,
+    inherited_modes: &BTreeMap<String, String>,
+    node_values: &mut BTreeMap<OccurrenceId, BTreeMap<String, VariableValue>>,
+    resolved_styles: &mut BTreeMap<OccurrenceId, BTreeMap<String, ResolvedStyleSnapshot>>,
+    used_tokens: &mut BTreeSet<String>,
+    used_styles: &mut BTreeSet<String>,
+    visiting: &mut BTreeSet<NodeId>,
+    visited_count: &mut usize,
+) -> DesignResult<()> {
+    if *visited_count >= MAX_NODES || !visiting.insert(comp_id.clone()) {
+        return Ok(());
+    }
+    let Some(comp_node) = ctx.doc.nodes.get(comp_id) else {
+        visiting.remove(comp_id);
+        return Ok(());
+    };
+    *visited_count += 1;
+
+    let mut comp_modes = inherited_modes.clone();
+    if !comp_node.pinned_modes.is_empty() {
+        let label = format!("node `{comp_id}` pinned_modes");
+        apply_mode_map(ctx.doc, &comp_node.pinned_modes, &mut comp_modes, &label)?;
+    }
+
+    let (comp_props, comp_styles) =
+        ctx.resolve_node_bindings(comp_node, &comp_modes, used_tokens, used_styles)?;
+    if !comp_props.is_empty() {
+        let entry = node_values.entry(parent_occ.clone()).or_default();
+        for (k, v) in comp_props {
+            entry.entry(k).or_insert(v);
+        }
+    }
+    if !comp_styles.is_empty() {
+        let entry = resolved_styles.entry(parent_occ.clone()).or_default();
+        for (k, v) in comp_styles {
+            entry.entry(k).or_insert(v);
+        }
+    }
+
+    for child_id in &comp_node.children {
+        if *visited_count >= MAX_NODES {
+            break;
+        }
+        let Some(child_node) = ctx.doc.nodes.get(child_id) else {
+            continue;
+        };
+        let child_occ = parent_occ.child(child_id.as_str());
+        let mut child_modes = comp_modes.clone();
+        if !child_node.pinned_modes.is_empty() {
+            let label = format!("node `{child_id}` pinned_modes");
+            apply_mode_map(ctx.doc, &child_node.pinned_modes, &mut child_modes, &label)?;
+        }
+        if child_node.kind == NodeKind::Instance
+            && let Some(nested_comp_id) = &child_node.component_id
+        {
+            let (inst_props, inst_styles) =
+                ctx.resolve_node_bindings(child_node, &child_modes, used_tokens, used_styles)?;
+            if !inst_props.is_empty() {
+                node_values.insert(child_occ.clone(), inst_props);
+            }
+            if !inst_styles.is_empty() {
+                resolved_styles.insert(child_occ.clone(), inst_styles);
+            }
+            resolve_instance_subtree_bindings(
+                ctx,
+                &child_occ,
+                nested_comp_id,
+                &child_modes,
+                node_values,
+                resolved_styles,
+                used_tokens,
+                used_styles,
+                visiting,
+                visited_count,
+            )?;
+        } else {
+            resolve_instance_subtree_bindings(
+                ctx,
+                &child_occ,
+                child_id,
+                &child_modes,
+                node_values,
+                resolved_styles,
+                used_tokens,
+                used_styles,
+                visiting,
+                visited_count,
+            )?;
+        }
+    }
+
+    visiting.remove(comp_id);
+    Ok(())
+}
+
+fn effective_modes_for_occurrence(
+    doc: &AkDesignDocument,
+    occ_id: &OccurrenceId,
+    instances: &BTreeMap<OccurrenceId, ExpandedInstance>,
+    overlay: Option<&ThemeOverlay>,
+    parent_map: &BTreeMap<NodeId, NodeId>,
+) -> DesignResult<BTreeMap<String, String>> {
+    let mut occ_chain = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut cursor = Some(occ_id.clone());
+    while let Some(id) = cursor {
+        if !seen.insert(id.clone()) {
+            return Err(DesignError::Validation(format!(
+                "occurrence parent cycle detected involving `{id}`"
+            )));
+        }
+        if let Some(inst) = instances.get(&id) {
+            occ_chain.push(id.clone());
+            cursor = inst.parent.clone();
+        } else {
+            break;
+        }
+    }
+
+    let mut modes = if let Some(top_occ) = occ_chain.last()
+        && let Some(top_inst) = instances.get(top_occ)
+        && let Some(doc_parent) = parent_map.get(&top_inst.source_node_id)
+    {
+        effective_modes_with_parent_map(doc, doc_parent, overlay, parent_map)?
+    } else {
+        build_global_active_modes(doc, overlay)?
+    };
+
+    for chain_occ in occ_chain.into_iter().rev() {
+        if let Some(inst) = instances.get(&chain_occ)
+            && !inst.effective_node.pinned_modes.is_empty()
+        {
+            let ctx = format!("occurrence `{chain_occ}` pinned_modes");
+            apply_mode_map(doc, &inst.effective_node.pinned_modes, &mut modes, &ctx)?;
+        }
+    }
+
+    Ok(modes)
+}
+
+pub fn resolve_view_bindings(
+    doc: &AkDesignDocument,
+    instances: &BTreeMap<OccurrenceId, ExpandedInstance>,
+    overlay: Option<&ThemeOverlay>,
+) -> DesignResult<(ResolvedTokens, ResolvedBindings)> {
+    let ctx = ResolveCtx::new(doc, overlay)?;
+    let global_modes = build_global_active_modes(doc, overlay)?;
+    let parent_map = build_parent_map(doc);
+
+    let mut values = BTreeMap::new();
+    for (col_key, col) in &doc.collections {
+        for var_name in col.variables.keys() {
+            let val = ctx.resolve_variable(col_key, var_name, &global_modes)?;
+            values.insert(format!("{col_key}.{var_name}"), val);
+        }
+    }
+
+    let mut node_values = BTreeMap::new();
+    let mut resolved_styles = BTreeMap::new();
+    let mut used_tokens = BTreeSet::new();
+    let mut used_styles = BTreeSet::new();
+    for (occ_id, inst) in instances {
+        let occ_modes =
+            effective_modes_for_occurrence(doc, occ_id, instances, overlay, &parent_map)?;
+        let (props, style_snaps) = ctx.resolve_node_bindings(
+            &inst.effective_node,
+            &occ_modes,
+            &mut used_tokens,
+            &mut used_styles,
+        )?;
+        if !props.is_empty() {
+            node_values.insert(occ_id.clone(), props);
+        }
+        if !style_snaps.is_empty() {
+            resolved_styles.insert(occ_id.clone(), style_snaps);
+        }
+    }
+
+    let mut resolved_tokens = ResolvedTokens {
+        active_modes: global_modes,
+        values,
+    };
+    resolved_tokens.normalize();
+    let mut resolved_bindings = ResolvedBindings {
+        node_values,
+        resolved_styles,
+    };
+    resolved_bindings.normalize();
+    Ok((resolved_tokens, resolved_bindings))
+}
+
 pub fn resolve_document_bindings(
     doc: &AkDesignDocument,
     overlay: Option<&ThemeOverlay>,
@@ -588,14 +844,38 @@ pub fn resolve_document_bindings(
     }
 
     let mut node_values = BTreeMap::new();
+    let mut resolved_styles = BTreeMap::new();
     let mut used_tokens = BTreeSet::new();
     let mut used_styles = BTreeSet::new();
     for (node_id, node) in &doc.nodes {
         let node_modes = effective_modes_with_parent_map(doc, node_id, overlay, &parent_map)?;
-        let props =
+        let occ_id = OccurrenceId::new(node_id.as_str());
+        let (props, style_snaps) =
             ctx.resolve_node_bindings(node, &node_modes, &mut used_tokens, &mut used_styles)?;
         if !props.is_empty() {
-            node_values.insert(OccurrenceId::new(node_id.as_str()), props);
+            node_values.insert(occ_id.clone(), props);
+        }
+        if !style_snaps.is_empty() {
+            resolved_styles.insert(occ_id.clone(), style_snaps);
+        }
+        if node.kind == NodeKind::Instance
+            && let Some(comp_id) = &node.component_id
+            && doc.nodes.contains_key(comp_id)
+        {
+            let mut visiting = BTreeSet::new();
+            let mut visited_count = 0usize;
+            resolve_instance_subtree_bindings(
+                &ctx,
+                &occ_id,
+                comp_id,
+                &node_modes,
+                &mut node_values,
+                &mut resolved_styles,
+                &mut used_tokens,
+                &mut used_styles,
+                &mut visiting,
+                &mut visited_count,
+            )?;
         }
     }
 
@@ -606,7 +886,7 @@ pub fn resolve_document_bindings(
     resolved_tokens.normalize();
     let mut resolved_bindings = ResolvedBindings {
         node_values,
-        ..Default::default()
+        resolved_styles,
     };
     resolved_bindings.normalize();
     Ok((resolved_tokens, resolved_bindings))
@@ -621,151 +901,186 @@ pub fn get_variable_defs(
     let ctx = ResolveCtx::new(doc, overlay)?;
     let parent_map = build_parent_map(doc);
 
-    let (report_node_id, active_modes, values, styles, bindings, collections) = match node_id {
-        None => {
-            let active_modes = build_global_active_modes(doc, overlay)?;
-            let mut values = BTreeMap::new();
-            let mut collections = BTreeMap::new();
-            for (col_key, col) in &doc.collections {
-                for var_name in col.variables.keys() {
-                    let val = ctx.resolve_variable(col_key, var_name, &active_modes)?;
-                    values.insert(format!("{col_key}.{var_name}"), val);
-                }
-                collections.insert(
-                    col_key.clone(),
-                    summarize_collection(col_key, col, &active_modes),
-                );
-            }
-            let mut styles = BTreeMap::new();
-            let mut ignored_tokens = BTreeSet::new();
-            for (style_key, style) in &doc.styles {
-                styles.insert(
-                    style_key.clone(),
-                    ctx.resolve_style(style_key, style, &active_modes, &mut ignored_tokens)?,
-                );
-            }
-            let mut bindings = BTreeMap::new();
-            let mut ignored_styles = BTreeSet::new();
-            for (nid, node) in &doc.nodes {
-                let node_modes = effective_modes_with_parent_map(doc, nid, overlay, &parent_map)?;
-                let props = ctx.resolve_node_bindings(
-                    node,
-                    &node_modes,
-                    &mut ignored_tokens,
-                    &mut ignored_styles,
-                )?;
-                if !props.is_empty() {
-                    bindings.insert(OccurrenceId::new(nid.as_str()), props);
-                }
-            }
-            (None, active_modes, values, styles, bindings, collections)
-        }
-        Some(raw_id) => {
-            let root_id = find_node_id(doc, raw_id)?;
-            let active_modes =
-                effective_modes_with_parent_map(doc, &root_id, overlay, &parent_map)?;
-            let subtree = collect_subtree_ids(doc, &root_id)?;
-
-            let mut used_tokens = BTreeSet::new();
-            let mut used_styles = BTreeSet::new();
-            let mut bindings = BTreeMap::new();
-            let mut pinned_cols = BTreeSet::new();
-            for nid in &subtree {
-                let node = &doc.nodes[nid];
-                for col in node.pinned_modes.keys() {
-                    if let Some((col_key, _)) = find_collection(doc, col) {
-                        pinned_cols.insert(col_key.to_owned());
+    let (report_node_id, active_modes, values, styles, bindings, collections, allowed_cols) =
+        match node_id {
+            None => {
+                let active_modes = build_global_active_modes(doc, overlay)?;
+                let mut values = BTreeMap::new();
+                let mut collections = BTreeMap::new();
+                for (col_key, col) in &doc.collections {
+                    for var_name in col.variables.keys() {
+                        let val = ctx.resolve_variable(col_key, var_name, &active_modes)?;
+                        values.insert(format!("{col_key}.{var_name}"), val);
                     }
-                }
-                let node_modes = effective_modes_with_parent_map(doc, nid, overlay, &parent_map)?;
-                let props = ctx.resolve_node_bindings(
-                    node,
-                    &node_modes,
-                    &mut used_tokens,
-                    &mut used_styles,
-                )?;
-                if !props.is_empty() {
-                    bindings.insert(OccurrenceId::new(nid.as_str()), props);
-                }
-            }
-
-            let mut expanded_tokens = BTreeSet::new();
-            let mut queue: Vec<String> = used_tokens.into_iter().collect();
-            while let Some(key) = queue.pop() {
-                if !expanded_tokens.insert(key.clone()) {
-                    continue;
-                }
-                if let Ok((col_key, var_name)) = parse_token_ref_target(doc, &key)
-                    && let Some((_, col)) = find_collection(doc, &col_key)
-                    && let Some(var_def) = col.variables.get(&var_name)
-                {
-                    let raw_val = ctx
-                        .overrides
-                        .get(&(col_key.clone(), var_name.clone()))
-                        .cloned()
-                        .or_else(|| {
-                            let mode_key = active_modes
-                                .get(&col_key)
-                                .map(String::as_str)
-                                .unwrap_or(col.default_mode.as_str());
-                            lookup_mode_value(&col_key, col, &var_name, var_def, mode_key).ok()
-                        });
-                    if let Some(VariableValue::Alias { collection, name }) = raw_val {
-                        let target_col = if collection.is_empty() {
-                            find_bare_variable(doc, &name).map(|(c, _)| c).ok()
-                        } else {
-                            find_collection(doc, &collection).map(|(c, _)| c.to_owned())
-                        };
-                        if let Some(tc) = target_col {
-                            let target_key = format!("{tc}.{name}");
-                            if !expanded_tokens.contains(&target_key) {
-                                queue.push(target_key);
-                            }
-                        }
-                    }
-                }
-            }
-
-            let mut values = BTreeMap::new();
-            let mut relevant_cols = pinned_cols;
-            for key in &expanded_tokens {
-                let (col_key, var_name) = parse_token_ref_target(doc, key)?;
-                let val = ctx.resolve_variable(&col_key, &var_name, &active_modes)?;
-                values.insert(format!("{col_key}.{var_name}"), val);
-                relevant_cols.insert(col_key);
-            }
-
-            let mut collections = BTreeMap::new();
-            for col_key in &relevant_cols {
-                if let Some(col) = doc.collections.get(col_key) {
                     collections.insert(
                         col_key.clone(),
                         summarize_collection(col_key, col, &active_modes),
                     );
                 }
-            }
-
-            let mut styles = BTreeMap::new();
-            let mut style_tokens = BTreeSet::new();
-            for style_key in &used_styles {
-                if let Some(style) = doc.styles.get(style_key) {
+                let mut styles = BTreeMap::new();
+                let mut ignored_tokens = BTreeSet::new();
+                for (style_key, style) in &doc.styles {
                     styles.insert(
                         style_key.clone(),
-                        ctx.resolve_style(style_key, style, &active_modes, &mut style_tokens)?,
+                        ctx.resolve_style(style_key, style, &active_modes, &mut ignored_tokens)?,
                     );
                 }
+                let mut bindings = BTreeMap::new();
+                let mut ignored_styles = BTreeSet::new();
+                for (nid, node) in &doc.nodes {
+                    let node_modes =
+                        effective_modes_with_parent_map(doc, nid, overlay, &parent_map)?;
+                    let (props, _) = ctx.resolve_node_bindings(
+                        node,
+                        &node_modes,
+                        &mut ignored_tokens,
+                        &mut ignored_styles,
+                    )?;
+                    if !props.is_empty() {
+                        bindings.insert(OccurrenceId::new(nid.as_str()), props);
+                    }
+                }
+                (
+                    None,
+                    active_modes,
+                    values,
+                    styles,
+                    bindings,
+                    collections,
+                    None,
+                )
             }
+            Some(raw_id) => {
+                let root_id = find_node_id(doc, raw_id)?;
+                let root_modes =
+                    effective_modes_with_parent_map(doc, &root_id, overlay, &parent_map)?;
+                let subtree = collect_subtree_ids(doc, &root_id)?;
 
-            (
-                Some(root_id.as_str().to_owned()),
-                active_modes,
-                values,
-                styles,
-                bindings,
-                collections,
-            )
-        }
-    };
+                let mut queue: VecDeque<(String, BTreeMap<String, String>)> = VecDeque::new();
+                let mut used_style_modes: BTreeMap<String, BTreeMap<String, String>> =
+                    BTreeMap::new();
+                let mut bindings = BTreeMap::new();
+                let mut pinned_cols = BTreeSet::new();
+                for nid in &subtree {
+                    let node = &doc.nodes[nid];
+                    for col in node.pinned_modes.keys() {
+                        if let Some((col_key, _)) = find_collection(doc, col) {
+                            pinned_cols.insert(col_key.to_owned());
+                        }
+                    }
+                    let node_modes =
+                        effective_modes_with_parent_map(doc, nid, overlay, &parent_map)?;
+                    let mut node_used_tokens = BTreeSet::new();
+                    let mut node_used_styles = BTreeSet::new();
+                    let (props, _) = ctx.resolve_node_bindings(
+                        node,
+                        &node_modes,
+                        &mut node_used_tokens,
+                        &mut node_used_styles,
+                    )?;
+                    if !props.is_empty() {
+                        bindings.insert(OccurrenceId::new(nid.as_str()), props);
+                    }
+                    for tok in node_used_tokens {
+                        queue.push_back((tok, node_modes.clone()));
+                    }
+                    for style_key in node_used_styles {
+                        used_style_modes
+                            .entry(style_key)
+                            .or_insert_with(|| node_modes.clone());
+                    }
+                }
+
+                let mut seen_states: BTreeSet<(String, BTreeMap<String, String>)> = BTreeSet::new();
+                let mut expanded_token_modes: BTreeMap<String, BTreeMap<String, String>> =
+                    BTreeMap::new();
+                while let Some((key, item_modes)) = queue.pop_front() {
+                    if !seen_states.insert((key.clone(), item_modes.clone())) {
+                        continue;
+                    }
+                    expanded_token_modes
+                        .entry(key.clone())
+                        .or_insert_with(|| item_modes.clone());
+                    if let Ok((col_key, var_name)) = parse_token_ref_target(doc, &key)
+                        && let Some((_, col)) = find_collection(doc, &col_key)
+                        && let Some(var_def) = col.variables.get(&var_name)
+                    {
+                        let raw_val = ctx
+                            .overrides
+                            .get(&(col_key.clone(), var_name.clone()))
+                            .cloned()
+                            .or_else(|| {
+                                let mode_key = item_modes
+                                    .get(&col_key)
+                                    .map(String::as_str)
+                                    .unwrap_or(col.default_mode.as_str());
+                                lookup_mode_value(&col_key, col, &var_name, var_def, mode_key).ok()
+                            });
+                        if let Some(VariableValue::Alias { collection, name }) = raw_val {
+                            let target_col = if collection.is_empty() {
+                                find_bare_variable(doc, &name).map(|(c, _)| c).ok()
+                            } else {
+                                find_collection(doc, &collection).map(|(c, _)| c.to_owned())
+                            };
+                            if let Some(tc) = target_col {
+                                let target_key = format!("{tc}.{name}");
+                                let next_state = (target_key, item_modes);
+                                if !seen_states.contains(&next_state) {
+                                    queue.push_back(next_state);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let mut values = BTreeMap::new();
+                let mut relevant_cols = pinned_cols;
+                for (key, token_modes) in &expanded_token_modes {
+                    let (col_key, var_name) = parse_token_ref_target(doc, key)?;
+                    let val = ctx.resolve_variable(&col_key, &var_name, token_modes)?;
+                    values.insert(format!("{col_key}.{var_name}"), val);
+                    relevant_cols.insert(col_key);
+                }
+
+                let mut filtered_active_modes = BTreeMap::new();
+                for col_key in &relevant_cols {
+                    if let Some(mode) = root_modes.get(col_key) {
+                        filtered_active_modes.insert(col_key.clone(), mode.clone());
+                    }
+                }
+
+                let mut collections = BTreeMap::new();
+                for col_key in &relevant_cols {
+                    if let Some(col) = doc.collections.get(col_key) {
+                        collections.insert(
+                            col_key.clone(),
+                            summarize_collection(col_key, col, &filtered_active_modes),
+                        );
+                    }
+                }
+
+                let mut styles = BTreeMap::new();
+                let mut style_tokens = BTreeSet::new();
+                for (style_key, style_modes) in &used_style_modes {
+                    if let Some(style) = doc.styles.get(style_key) {
+                        styles.insert(
+                            style_key.clone(),
+                            ctx.resolve_style(style_key, style, style_modes, &mut style_tokens)?,
+                        );
+                    }
+                }
+
+                (
+                    Some(root_id.as_str().to_owned()),
+                    filtered_active_modes,
+                    values,
+                    styles,
+                    bindings,
+                    collections,
+                    Some(relevant_cols),
+                )
+            }
+        };
 
     let (resolved_format, formatted) = match format {
         Some(fmt_str) => {
@@ -775,7 +1090,7 @@ pub fn get_variable_defs(
                 values: values.clone(),
             };
             tokens.normalize();
-            let text = export_tokens(doc, &tokens, fmt)?;
+            let text = export_tokens_scoped(doc, &tokens, overlay, allowed_cols.as_ref(), fmt)?;
             (Some(fmt.as_str().to_owned()), Some(text))
         }
         None => (None, None),
@@ -815,11 +1130,12 @@ pub fn default_max_matrix() -> usize {
     DEFAULT_MAX_MATRIX
 }
 
-pub(crate) fn resolve_collection_modes_unchecked(
+pub(crate) fn resolve_collection_modes_with_overlay(
     doc: &AkDesignDocument,
     active_modes: &BTreeMap<String, String>,
+    overlay: Option<&ThemeOverlay>,
 ) -> DesignResult<ResolvedTokens> {
-    let ctx = ResolveCtx::new(doc, None)?;
+    let ctx = ResolveCtx::new(doc, overlay)?;
     let mut values = BTreeMap::new();
     for (col_key, col) in &doc.collections {
         for var_name in col.variables.keys() {
@@ -1153,41 +1469,57 @@ fn build_override_map(
     Ok(ranked.into_iter().map(|(k, (_, v))| (k, v)).collect())
 }
 
+fn match_qualified_collection_key(
+    doc: &AkDesignDocument,
+    stripped: &str,
+) -> Option<(String, String)> {
+    let mut best: Option<(&str, &str, usize)> = None;
+    for (col_key, col) in &doc.collections {
+        for prefix in [col_key.as_str(), col.name.as_str()] {
+            if prefix.is_empty() {
+                continue;
+            }
+            if let Some(rest) = stripped
+                .strip_prefix(prefix)
+                .and_then(|s| s.strip_prefix('.').or_else(|| s.strip_prefix('/')))
+                && col.variables.contains_key(rest)
+            {
+                match best {
+                    Some((_, _, prev_len)) if prev_len >= prefix.len() => {}
+                    _ => best = Some((col_key.as_str(), rest, prefix.len())),
+                }
+            }
+        }
+    }
+    best.map(|(c, n, _)| (c.to_owned(), n.to_owned()))
+}
+
 fn match_override_key(
     doc: &AkDesignDocument,
     raw_key: &str,
 ) -> DesignResult<((String, String), u8)> {
-    let trimmed = raw_key.trim().strip_prefix('$').unwrap_or(raw_key.trim());
-    if let Some((c, n)) = trimmed.split_once('.')
-        && let Some((col_key, col)) = find_collection(doc, c)
-        && col.variables.contains_key(n)
-    {
-        return Ok(((col_key.to_owned(), n.to_owned()), 2));
+    let trimmed = raw_key.trim();
+    let stripped = trimmed
+        .strip_prefix('$')
+        .or_else(|| trimmed.strip_prefix('@'))
+        .unwrap_or(trimmed)
+        .trim();
+    if let Some((col_key, var_name)) = match_qualified_collection_key(doc, stripped) {
+        return Ok(((col_key, var_name), 2));
     }
-    if let Some((c, n)) = trimmed.split_once('/')
-        && let Some((col_key, col)) = find_collection(doc, c)
-        && col.variables.contains_key(n)
-    {
-        return Ok(((col_key.to_owned(), n.to_owned()), 2));
-    }
-    let (col_key, var_name) = find_bare_variable(doc, trimmed)?;
+    let (col_key, var_name) = find_bare_variable(doc, stripped)?;
     Ok(((col_key, var_name), 1))
 }
 
 fn parse_token_ref_target(doc: &AkDesignDocument, raw_ref: &str) -> DesignResult<(String, String)> {
     let trimmed = raw_ref.trim();
-    let stripped = trimmed.strip_prefix('$').unwrap_or(trimmed);
-    if let Some((c, n)) = stripped.split_once('.')
-        && let Some((col_key, col)) = find_collection(doc, c)
-        && col.variables.contains_key(n)
-    {
-        return Ok((col_key.to_owned(), n.to_owned()));
-    }
-    if let Some((c, n)) = stripped.split_once('/')
-        && let Some((col_key, col)) = find_collection(doc, c)
-        && col.variables.contains_key(n)
-    {
-        return Ok((col_key.to_owned(), n.to_owned()));
+    let stripped = trimmed
+        .strip_prefix('$')
+        .or_else(|| trimmed.strip_prefix('@'))
+        .unwrap_or(trimmed)
+        .trim();
+    if let Some((col_key, var_name)) = match_qualified_collection_key(doc, stripped) {
+        return Ok((col_key, var_name));
     }
     find_bare_variable(doc, stripped)
 }

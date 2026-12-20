@@ -1,14 +1,20 @@
-use std::collections::{BTreeMap, HashSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::rc::Rc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    AkDesignDocument, ColorRgba, CornerRadii, LayoutBox, LayoutMode, NodeId, NodeKind, NodeRecord,
-    OccurrenceId, Paint, PaintKind, SourceId, VariableCollection, VariableValue, normalize_f64,
+    AkDesignDocument, Align, ColorRgba, CornerRadii, ExpandedInstance, InstanceOverride, Justify,
+    LayoutBox, LayoutMode, NodeId, NodeKind, NodeRecord, OccurrenceId, OverrideValue, Padding,
+    Paint, PaintKind, ResolvedView, SourceId, TextData, VariableCollection, VariableValue,
+    normalize_f64,
 };
-use crate::limits::{MAX_ARTBOARDS, MAX_INSPECTOR_DEPTH, MAX_INSPECTOR_JSON_BYTES, MAX_NODES};
+use crate::limits::{
+    MAX_ARTBOARDS, MAX_INSPECTOR_DEPTH, MAX_INSPECTOR_JSON_BYTES, MAX_INSTANCE_DEPTH, MAX_NODES,
+};
 
 pub const SCHEMA_VERSION: u32 = 1;
 
@@ -22,6 +28,7 @@ const MAX_NAME_CHARS: usize = 128;
 const MAX_ASSET_BYTES: usize = 256;
 const MAX_FIG_URL_BYTES: usize = 512;
 const MAX_ALIAS_DEPTH: usize = 32;
+const MAX_TRAVERSAL_STEPS: usize = MAX_NODES * 4;
 const DEFAULT_FONT_SIZE: f64 = 14.0;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -226,6 +233,23 @@ pub fn project_to_inspector_v1(
     layout: &BTreeMap<OccurrenceId, LayoutBox>,
     opts: &ProjectionOptions,
 ) -> DesignResult<ProjectionResult> {
+    project_to_inspector_v1_impl(doc, layout, None, opts)
+}
+
+pub fn project_resolved_to_inspector_v1(
+    doc: &AkDesignDocument,
+    resolved: &ResolvedView,
+    opts: &ProjectionOptions,
+) -> DesignResult<ProjectionResult> {
+    project_to_inspector_v1_impl(doc, &resolved.layout, Some(&resolved.instances), opts)
+}
+
+fn project_to_inspector_v1_impl(
+    doc: &AkDesignDocument,
+    layout: &BTreeMap<OccurrenceId, LayoutBox>,
+    resolved_instances: Option<&BTreeMap<OccurrenceId, ExpandedInstance>>,
+    opts: &ProjectionOptions,
+) -> DesignResult<ProjectionResult> {
     if let Some(fig) = &opts.fig {
         validate_fig_ref(fig)?;
     }
@@ -255,34 +279,63 @@ pub fn project_to_inspector_v1(
     let mut projector = Projector {
         doc,
         layout,
+        resolved_instances,
         opts,
         tokens: &token_table,
         ids: IdRegistry::new(),
         warnings: &mut warnings,
+        active_cycles: HashSet::new(),
         remaining_layers: MAX_NODES,
+        remaining_truncation_budget: MAX_NODES,
+        remaining_work_steps: MAX_TRAVERSAL_STEPS,
+        work_budget_exhausted: false,
+        truncation_count_capped: false,
         layer_count: 0,
         truncated_layers: 0,
         depth_truncated_count: 0,
         layer_cap_truncated_count: 0,
+        next_drop_scope_id: 1,
     };
 
     let mut artboards = Vec::with_capacity(artboard_ids.len());
-    for node_id in artboard_ids {
-        if let Some(artboard) = projector.project_artboard(&node_id) {
+    for (node_id, canonical_occ) in artboard_ids {
+        if projector.work_budget_exhausted && !artboards.is_empty() {
+            break;
+        }
+        if let Some(artboard) = projector.project_artboard(&node_id, canonical_occ) {
             artboards.push(artboard);
         }
     }
 
     if projector.depth_truncated_count > 0 {
-        projector.warnings.push(format!(
-            "truncated {} descendant layers beyond v1 max depth {MAX_INSPECTOR_DEPTH}",
-            projector.depth_truncated_count
-        ));
+        if projector.truncation_count_capped {
+            projector.warnings.push(format!(
+                "truncated at least {} descendant layers beyond v1 max depth {MAX_INSPECTOR_DEPTH} (count capped at {MAX_NODES})",
+                projector.depth_truncated_count
+            ));
+        } else {
+            projector.warnings.push(format!(
+                "truncated {} descendant layers beyond v1 max depth {MAX_INSPECTOR_DEPTH}",
+                projector.depth_truncated_count
+            ));
+        }
     }
     if projector.layer_cap_truncated_count > 0 {
+        if projector.truncation_count_capped {
+            projector.warnings.push(format!(
+                "truncated at least {} layers exceeding v1 max node limit {MAX_NODES} (count capped at {MAX_NODES})",
+                projector.layer_cap_truncated_count
+            ));
+        } else {
+            projector.warnings.push(format!(
+                "truncated {} layers exceeding v1 max node limit {MAX_NODES}",
+                projector.layer_cap_truncated_count
+            ));
+        }
+    }
+    if projector.work_budget_exhausted {
         projector.warnings.push(format!(
-            "truncated {} layers exceeding v1 max node limit {MAX_NODES}",
-            projector.layer_cap_truncated_count
+            "traversal exceeded max work budget {MAX_TRAVERSAL_STEPS}; remaining unvisited nodes were skipped"
         ));
     }
 
@@ -404,13 +457,19 @@ fn count_artboards_layers(artboards: &[ArtboardJson]) -> usize {
 }
 
 fn count_layer_slice(layers: &[LayerJson]) -> usize {
-    layers
-        .iter()
-        .map(|layer| match layer {
-            LayerJson::Frame { children, .. } => 1 + count_layer_slice(children),
-            LayerJson::Rect { .. } | LayerJson::Text { .. } | LayerJson::Image { .. } => 1,
-        })
-        .sum()
+    let mut count = 0usize;
+    let mut stack: Vec<&[LayerJson]> = vec![layers];
+    while let Some(slice) = stack.pop() {
+        for layer in slice {
+            count += 1;
+            if let LayerJson::Frame { children, .. } = layer
+                && !children.is_empty()
+            {
+                stack.push(children.as_slice());
+            }
+        }
+    }
+    count
 }
 
 fn trim_artboards_to_cap(artboards: &[ArtboardJson], cap: usize) -> (Vec<ArtboardJson>, usize) {
@@ -427,129 +486,1774 @@ fn trim_artboards_to_cap(artboards: &[ArtboardJson], cap: usize) -> (Vec<Artboar
     (trimmed, kept)
 }
 
+struct TrimFrameMeta {
+    id: String,
+    x: Option<f64>,
+    y: Option<f64>,
+    width: f64,
+    height: f64,
+    fill: Option<String>,
+    radius: Option<f64>,
+    layout: Option<StackJson>,
+    gap: Option<f64>,
+    padding: Option<f64>,
+}
+
+struct TrimFrame<'a> {
+    src: &'a [LayerJson],
+    next_index: usize,
+    out: Vec<LayerJson>,
+    frame_meta: Option<TrimFrameMeta>,
+}
+
 fn trim_layers_to_cap(
     layers: &[LayerJson],
     remaining: &mut usize,
     kept: &mut usize,
 ) -> Vec<LayerJson> {
-    let mut out = Vec::new();
-    for layer in layers {
-        if *remaining == 0 {
-            break;
-        }
-        *remaining -= 1;
-        *kept += 1;
-        match layer {
-            LayerJson::Frame {
-                id,
-                x,
-                y,
-                width,
-                height,
-                fill,
-                radius,
-                layout,
-                gap,
-                padding,
-                children,
-            } => {
-                let trimmed_children = trim_layers_to_cap(children, remaining, kept);
-                out.push(LayerJson::Frame {
-                    id: id.clone(),
-                    x: *x,
-                    y: *y,
-                    width: *width,
-                    height: *height,
-                    fill: fill.clone(),
-                    radius: *radius,
-                    layout: *layout,
-                    gap: *gap,
-                    padding: *padding,
-                    children: trimmed_children,
-                });
+    let mut stack = vec![TrimFrame {
+        src: layers,
+        next_index: 0,
+        out: Vec::new(),
+        frame_meta: None,
+    }];
+    loop {
+        let next_layer = {
+            let Some(top) = stack.last_mut() else {
+                return Vec::new();
+            };
+            if *remaining > 0 && top.next_index < top.src.len() {
+                let slice = top.src;
+                let layer = &slice[top.next_index];
+                top.next_index += 1;
+                *remaining -= 1;
+                *kept += 1;
+                Some(layer)
+            } else {
+                None
             }
-            LayerJson::Rect { .. } | LayerJson::Text { .. } | LayerJson::Image { .. } => {
-                out.push(layer.clone());
+        };
+        if let Some(layer) = next_layer {
+            match layer {
+                LayerJson::Frame {
+                    id,
+                    x,
+                    y,
+                    width,
+                    height,
+                    fill,
+                    radius,
+                    layout,
+                    gap,
+                    padding,
+                    children,
+                } => {
+                    stack.push(TrimFrame {
+                        src: children.as_slice(),
+                        next_index: 0,
+                        out: Vec::new(),
+                        frame_meta: Some(TrimFrameMeta {
+                            id: id.clone(),
+                            x: *x,
+                            y: *y,
+                            width: *width,
+                            height: *height,
+                            fill: fill.clone(),
+                            radius: *radius,
+                            layout: *layout,
+                            gap: *gap,
+                            padding: *padding,
+                        }),
+                    });
+                }
+                LayerJson::Rect { .. } | LayerJson::Text { .. } | LayerJson::Image { .. } => {
+                    if let Some(top) = stack.last_mut() {
+                        top.out.push(layer.clone());
+                    }
+                }
+            }
+        } else {
+            let Some(finished) = stack.pop() else {
+                return Vec::new();
+            };
+            if let Some(meta) = finished.frame_meta {
+                let frame = LayerJson::Frame {
+                    id: meta.id,
+                    x: meta.x,
+                    y: meta.y,
+                    width: meta.width,
+                    height: meta.height,
+                    fill: meta.fill,
+                    radius: meta.radius,
+                    layout: meta.layout,
+                    gap: meta.gap,
+                    padding: meta.padding,
+                    children: finished.out,
+                };
+                if let Some(parent) = stack.last_mut() {
+                    parent.out.push(frame);
+                }
+            } else {
+                return finished.out;
             }
         }
     }
-    out
+}
+
+#[derive(Clone)]
+struct ScopedOverride {
+    target_path: String,
+    value: OverrideValue,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum CycleKey {
+    Occ(OccurrenceId),
+    Node(NodeId),
+}
+
+struct SlotFillScope {
+    fills: BTreeMap<String, Vec<NodeId>>,
+    outer_rel_prefix: String,
+    outer_id_prefix: String,
+    outer_name_prefix: String,
+    outer_overrides: Rc<Vec<ScopedOverride>>,
+    outer_component_stack: Rc<Vec<NodeId>>,
+    instance_depth: usize,
+}
+
+#[derive(Clone)]
+struct SlotContext {
+    scope: Rc<SlotFillScope>,
+    consumed: Rc<RefCell<BTreeSet<String>>>,
+}
+
+#[derive(Clone)]
+struct TrailingSlots {
+    scope: Rc<SlotFillScope>,
+    consumed: Rc<RefCell<BTreeSet<String>>>,
+    slot_names: Vec<String>,
+    next_slot_index: usize,
+}
+
+struct PendingSlotFill {
+    ids: Vec<NodeId>,
+    next_index: usize,
+    scope: Rc<SlotFillScope>,
+}
+
+#[derive(Clone)]
+enum ChildSource {
+    Resolved(Vec<OccurrenceId>),
+    Doc {
+        child_ids: Vec<NodeId>,
+        rel_prefix: String,
+        rel_id_prefix: String,
+        rel_name_prefix: String,
+        overrides: Rc<Vec<ScopedOverride>>,
+        instance_depth: usize,
+        component_stack: Rc<Vec<NodeId>>,
+        slot_ctx: Option<SlotContext>,
+    },
+}
+
+impl ChildSource {
+    fn len(&self) -> usize {
+        match self {
+            Self::Resolved(occs) => occs.len(),
+            Self::Doc { child_ids, .. } => child_ids.len(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn clone_dry_run(&self, fresh_consumed: &Rc<RefCell<BTreeSet<String>>>) -> Self {
+        match self {
+            Self::Resolved(occs) => Self::Resolved(occs.clone()),
+            Self::Doc {
+                child_ids,
+                rel_prefix,
+                rel_id_prefix,
+                rel_name_prefix,
+                overrides,
+                instance_depth,
+                component_stack,
+                slot_ctx,
+            } => Self::Doc {
+                child_ids: child_ids.clone(),
+                rel_prefix: rel_prefix.clone(),
+                rel_id_prefix: rel_id_prefix.clone(),
+                rel_name_prefix: rel_name_prefix.clone(),
+                overrides: Rc::clone(overrides),
+                instance_depth: *instance_depth,
+                component_stack: Rc::clone(component_stack),
+                slot_ctx: slot_ctx.as_ref().map(|ctx| SlotContext {
+                    scope: Rc::clone(&ctx.scope),
+                    consumed: Rc::clone(fresh_consumed),
+                }),
+            },
+        }
+    }
+}
+
+struct ChildCursor {
+    source: ChildSource,
+    next_index: usize,
+    pending_slot_fill: Option<PendingSlotFill>,
+    replaced_slots_here: BTreeSet<String>,
+    trailing_slots: Option<TrailingSlots>,
+}
+
+impl ChildCursor {
+    fn new(source: ChildSource, trailing_slots: Option<TrailingSlots>) -> Self {
+        Self {
+            source,
+            next_index: 0,
+            pending_slot_fill: None,
+            replaced_slots_here: BTreeSet::new(),
+            trailing_slots,
+        }
+    }
+
+    fn exhaust(&mut self) {
+        self.next_index = self.source.len();
+        self.pending_slot_fill = None;
+        if let Some(trailing) = &mut self.trailing_slots {
+            trailing.next_slot_index = trailing.slot_names.len();
+        }
+    }
+
+    fn take_next(
+        &mut self,
+        doc: &AkDesignDocument,
+        remaining_work_steps: &mut usize,
+        work_budget_exhausted: &mut bool,
+    ) -> Option<ChildInput> {
+        loop {
+            if self.pending_slot_fill.is_some() {
+                if *remaining_work_steps == 0 {
+                    *work_budget_exhausted = true;
+                    self.exhaust();
+                    return None;
+                }
+                let taken = {
+                    if let Some(pending) = &mut self.pending_slot_fill
+                        && pending.next_index < pending.ids.len()
+                    {
+                        *remaining_work_steps -= 1;
+                        let node_id = pending.ids[pending.next_index].clone();
+                        pending.next_index += 1;
+                        let done = pending.next_index >= pending.ids.len();
+                        Some((node_id, Rc::clone(&pending.scope), done))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((node_id, scope, done)) = taken {
+                    if done {
+                        self.pending_slot_fill = None;
+                    }
+                    return Some(ChildInput::Doc {
+                        node_id,
+                        rel_prefix: scope.outer_rel_prefix.clone(),
+                        rel_id_prefix: scope.outer_id_prefix.clone(),
+                        rel_name_prefix: scope.outer_name_prefix.clone(),
+                        overrides: Rc::clone(&scope.outer_overrides),
+                        instance_depth: scope.instance_depth,
+                        component_stack: Rc::clone(&scope.outer_component_stack),
+                        slot_ctx: None,
+                    });
+                }
+                self.pending_slot_fill = None;
+            }
+
+            if self.next_index < self.source.len() {
+                if *remaining_work_steps == 0 {
+                    *work_budget_exhausted = true;
+                    self.exhaust();
+                    return None;
+                }
+                *remaining_work_steps -= 1;
+                match &self.source {
+                    ChildSource::Resolved(occs) => {
+                        let occ = occs[self.next_index].clone();
+                        self.next_index += 1;
+                        return Some(ChildInput::Resolved(occ));
+                    }
+                    ChildSource::Doc {
+                        child_ids,
+                        rel_prefix,
+                        rel_id_prefix,
+                        rel_name_prefix,
+                        overrides,
+                        instance_depth,
+                        component_stack,
+                        slot_ctx,
+                    } => {
+                        let node_id = child_ids[self.next_index].clone();
+                        self.next_index += 1;
+
+                        if let Some(ctx) = slot_ctx
+                            && let Some(slot_name) =
+                                doc.nodes.get(&node_id).and_then(|n| n.slot_name.as_deref())
+                            && let Some(filled_ids) = ctx.scope.fills.get(slot_name)
+                        {
+                            if self.replaced_slots_here.insert(slot_name.to_owned()) {
+                                ctx.consumed.borrow_mut().insert(slot_name.to_owned());
+                                if !filled_ids.is_empty() {
+                                    self.pending_slot_fill = Some(PendingSlotFill {
+                                        ids: filled_ids.clone(),
+                                        next_index: 0,
+                                        scope: Rc::clone(&ctx.scope),
+                                    });
+                                }
+                            }
+                            continue;
+                        }
+
+                        return Some(ChildInput::Doc {
+                            node_id,
+                            rel_prefix: rel_prefix.clone(),
+                            rel_id_prefix: rel_id_prefix.clone(),
+                            rel_name_prefix: rel_name_prefix.clone(),
+                            overrides: Rc::clone(overrides),
+                            instance_depth: *instance_depth,
+                            component_stack: Rc::clone(component_stack),
+                            slot_ctx: slot_ctx.clone(),
+                        });
+                    }
+                }
+            }
+
+            if self.trailing_slots.is_some() {
+                let mut exhausted_budget = false;
+                let mut found: Option<(Vec<NodeId>, Rc<SlotFillScope>)> = None;
+                if let Some(trailing) = &mut self.trailing_slots {
+                    while trailing.next_slot_index < trailing.slot_names.len() {
+                        if *remaining_work_steps == 0 {
+                            exhausted_budget = true;
+                            break;
+                        }
+                        *remaining_work_steps -= 1;
+                        let slot_name = &trailing.slot_names[trailing.next_slot_index];
+                        trailing.next_slot_index += 1;
+                        if trailing.consumed.borrow().contains(slot_name) {
+                            continue;
+                        }
+                        if let Some(ids) = trailing.scope.fills.get(slot_name)
+                            && !ids.is_empty()
+                        {
+                            found = Some((ids.clone(), Rc::clone(&trailing.scope)));
+                            break;
+                        }
+                    }
+                }
+                if exhausted_budget {
+                    *work_budget_exhausted = true;
+                    self.exhaust();
+                    return None;
+                }
+                if let Some((ids, scope)) = found {
+                    self.pending_slot_fill = Some(PendingSlotFill {
+                        ids,
+                        next_index: 0,
+                        scope,
+                    });
+                    continue;
+                }
+            }
+
+            return None;
+        }
+    }
+}
+
+enum ChildInput {
+    Resolved(OccurrenceId),
+    Doc {
+        node_id: NodeId,
+        rel_prefix: String,
+        rel_id_prefix: String,
+        rel_name_prefix: String,
+        overrides: Rc<Vec<ScopedOverride>>,
+        instance_depth: usize,
+        component_stack: Rc<Vec<NodeId>>,
+        slot_ctx: Option<SlotContext>,
+    },
+}
+
+struct PreparedNode {
+    effective: NodeRecord,
+    occ: OccurrenceId,
+    source_occ: OccurrenceId,
+    source_node_id: NodeId,
+    children: ChildSource,
+    trailing_slots: Option<TrailingSlots>,
+    cycle_key: CycleKey,
+    in_instance: bool,
+    starts_instance_scope: bool,
+}
+
+enum OpenContainerKind {
+    Artboard {
+        id: String,
+        name: Option<String>,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        fill: Option<String>,
+        layout: Option<StackJson>,
+        gap: Option<f64>,
+        padding: Option<f64>,
+    },
+    Frame {
+        id: String,
+        x: Option<f64>,
+        y: Option<f64>,
+        width: f64,
+        height: f64,
+        fill: Option<String>,
+        radius: Option<f64>,
+        layout: Option<StackJson>,
+        gap: Option<f64>,
+        padding: Option<f64>,
+    },
+}
+
+struct OpenFrame {
+    kind: OpenContainerKind,
+    occ: OccurrenceId,
+    source_occ: OccurrenceId,
+    source_node_id: NodeId,
+    layout_box: Option<LayoutBox>,
+    stacked: bool,
+    reverse_paint_order: bool,
+    child_depth: usize,
+    child_id_prefix: Option<String>,
+    cycle_key: CycleKey,
+    children: ChildCursor,
+    projected_children: Vec<LayerJson>,
+}
+
+struct DropCursorFrame {
+    cursor: ChildCursor,
+    parent_occ: OccurrenceId,
+    scope_id: usize,
+}
+
+fn is_container_kind(kind: NodeKind) -> bool {
+    matches!(
+        kind,
+        NodeKind::Frame
+            | NodeKind::Group
+            | NodeKind::Section
+            | NodeKind::Component
+            | NodeKind::ComponentSet
+            | NodeKind::Instance
+            | NodeKind::Document
+            | NodeKind::Canvas
+    )
+}
+
+fn node_segment(node: &NodeRecord) -> &str {
+    node.source_id
+        .as_ref()
+        .map(SourceId::as_str)
+        .unwrap_or_else(|| node.id.as_str())
+}
+
+fn join_rel(prefix: &str, part: &str) -> String {
+    if part.is_empty() {
+        prefix.to_owned()
+    } else if prefix.is_empty() {
+        part.to_owned()
+    } else {
+        format!("{prefix}/{part}")
+    }
+}
+
+fn compute_rel_paths(
+    node: &NodeRecord,
+    rel_prefix: &str,
+    rel_id_prefix: &str,
+    rel_name_prefix: &str,
+) -> (String, String, String) {
+    let segment = node_segment(node);
+    let rel_path = join_rel(rel_prefix, segment);
+    let rel_id_path = join_rel(rel_id_prefix, node.id.as_str());
+    let rel_name_path = if node.name.is_empty() {
+        String::new()
+    } else {
+        join_rel(rel_name_prefix, &node.name)
+    };
+    (rel_path, rel_id_path, rel_name_path)
+}
+
+fn override_matches_node(
+    target_path: &str,
+    node: &NodeRecord,
+    segment: &str,
+    rel_path: &str,
+    rel_id_path: &str,
+    rel_name_path: &str,
+) -> bool {
+    if target_path.is_empty() {
+        return false;
+    }
+    if target_path == rel_path
+        || target_path == rel_id_path
+        || (!rel_name_path.is_empty() && target_path == rel_name_path)
+    {
+        return true;
+    }
+    if !target_path.contains('/') {
+        return target_path == segment
+            || target_path == node.id.as_str()
+            || node.source_id.as_ref().map(SourceId::as_str) == Some(target_path)
+            || (!node.name.is_empty() && target_path == node.name);
+    }
+    false
+}
+
+fn effective_visible_with_overrides(
+    node: &NodeRecord,
+    rel_prefix: &str,
+    rel_id_prefix: &str,
+    rel_name_prefix: &str,
+    overrides: &[ScopedOverride],
+) -> bool {
+    let mut visible = node.visible;
+    if overrides.is_empty() {
+        return visible;
+    }
+    let segment = node_segment(node);
+    let (rel_path, rel_id_path, rel_name_path) =
+        compute_rel_paths(node, rel_prefix, rel_id_prefix, rel_name_prefix);
+    for ov in overrides {
+        if let OverrideValue::Visible(v) = ov.value
+            && override_matches_node(
+                &ov.target_path,
+                node,
+                segment,
+                &rel_path,
+                &rel_id_path,
+                &rel_name_path,
+            )
+        {
+            visible = v;
+        }
+    }
+    visible
+}
+
+fn apply_matching_overrides(
+    node: &mut NodeRecord,
+    segment: &str,
+    rel_path: &str,
+    rel_id_path: &str,
+    rel_name_path: &str,
+    overrides: &[ScopedOverride],
+) -> bool {
+    let mut fills_overridden = false;
+    for ov in overrides {
+        if !override_matches_node(
+            &ov.target_path,
+            node,
+            segment,
+            rel_path,
+            rel_id_path,
+            rel_name_path,
+        ) {
+            continue;
+        }
+        match &ov.value {
+            OverrideValue::Text(content) => {
+                if let Some(text) = &mut node.text {
+                    text.content = content.clone();
+                } else {
+                    node.text = Some(TextData {
+                        content: content.clone(),
+                        ..TextData::default()
+                    });
+                }
+            }
+            OverrideValue::Icon(name) => {
+                node.icon_name = Some(name.clone());
+            }
+            OverrideValue::ImageAsset(asset) => {
+                node.image_asset = Some(asset.clone());
+            }
+            OverrideValue::Visible(visible) => {
+                node.visible = *visible;
+            }
+            OverrideValue::Fills(paints) => {
+                node.fills = paints.clone();
+                fills_overridden = true;
+            }
+            OverrideValue::Property(_) => {}
+        }
+    }
+    fills_overridden
+}
+
+fn inherit_component_properties(
+    effective_inst: &mut NodeRecord,
+    resolved_comp: &NodeRecord,
+    fills_overridden: bool,
+) {
+    if effective_inst.auto_layout.is_none() {
+        effective_inst.auto_layout = resolved_comp.auto_layout.clone();
+    }
+    if effective_inst.fills.is_empty() && !fills_overridden {
+        effective_inst.fills = resolved_comp.fills.clone();
+    }
+    if effective_inst.strokes.is_empty() {
+        effective_inst.strokes = resolved_comp.strokes.clone();
+    }
+    if effective_inst.stroke_weights.is_none() {
+        effective_inst.stroke_weights = resolved_comp.stroke_weights;
+    }
+    if effective_inst.effects.is_empty() {
+        effective_inst.effects = resolved_comp.effects.clone();
+    }
+    if !effective_inst.clips_content {
+        effective_inst.clips_content = resolved_comp.clips_content;
+    }
+    if effective_inst.corner_radii == CornerRadii::default() {
+        effective_inst.corner_radii = resolved_comp.corner_radii;
+    }
+    if effective_inst.corner_smoothing == 0.0 {
+        effective_inst.corner_smoothing = resolved_comp.corner_smoothing;
+    }
+    if !effective_inst.width.is_finite() || effective_inst.width <= 0.0 {
+        effective_inst.width = resolved_comp.width;
+    }
+    if !effective_inst.height.is_finite() || effective_inst.height <= 0.0 {
+        effective_inst.height = resolved_comp.height;
+    }
+    if effective_inst.min_width.is_none() {
+        effective_inst.min_width = resolved_comp.min_width;
+    }
+    if effective_inst.max_width.is_none() {
+        effective_inst.max_width = resolved_comp.max_width;
+    }
+    if effective_inst.min_height.is_none() {
+        effective_inst.min_height = resolved_comp.min_height;
+    }
+    if effective_inst.max_height.is_none() {
+        effective_inst.max_height = resolved_comp.max_height;
+    }
+}
+
+fn gpui_text_size(text: &str, raw_font_size: f32) -> (f64, f64) {
+    let (sanitized, _) = sanitize_text(text);
+    let raw_fs = f64::from(raw_font_size);
+    let font_size = if raw_fs.is_finite() && raw_fs > 0.0 {
+        normalize_f64(raw_fs.min(MAX_FONT_SIZE))
+    } else {
+        DEFAULT_FONT_SIZE
+    };
+    (
+        sanitized.chars().count() as f64 * font_size * 6.0 / 10.0,
+        font_size * 12.0 / 10.0,
+    )
+}
+
+fn gpui_resolved_child_size(node: &NodeRecord, bx: LayoutBox) -> (f64, f64) {
+    if matches!(node.kind, NodeKind::Text | NodeKind::TextPath)
+        && let Some(text_data) = &node.text
+    {
+        return gpui_text_size(&text_data.content, text_data.default_style.font_size);
+    }
+    (
+        clamp_extent(f64::from(bx.width)),
+        clamp_extent(f64::from(bx.height)),
+    )
+}
+
+fn gpui_doc_child_size(
+    raw: &NodeRecord,
+    rel_prefix: &str,
+    rel_id_prefix: &str,
+    rel_name_prefix: &str,
+    overrides: &[ScopedOverride],
+    bx: LayoutBox,
+) -> (f64, f64) {
+    if matches!(raw.kind, NodeKind::Text | NodeKind::TextPath) {
+        let mut overridden_text: Option<&str> = None;
+        if !overrides.is_empty() {
+            let segment = node_segment(raw);
+            let (rel_path, rel_id_path, rel_name_path) =
+                compute_rel_paths(raw, rel_prefix, rel_id_prefix, rel_name_prefix);
+            for ov in overrides {
+                if let OverrideValue::Text(content) = &ov.value
+                    && override_matches_node(
+                        &ov.target_path,
+                        raw,
+                        segment,
+                        &rel_path,
+                        &rel_id_path,
+                        &rel_name_path,
+                    )
+                {
+                    overridden_text = Some(content.as_str());
+                }
+            }
+        }
+        if let Some(content) = overridden_text {
+            let font_size = raw
+                .text
+                .as_ref()
+                .map_or(DEFAULT_FONT_SIZE as f32, |t| t.default_style.font_size);
+            return gpui_text_size(content, font_size);
+        }
+        if let Some(text_data) = &raw.text {
+            return gpui_text_size(&text_data.content, text_data.default_style.font_size);
+        }
+    }
+    (
+        clamp_extent(f64::from(bx.width)),
+        clamp_extent(f64::from(bx.height)),
+    )
+}
+
+fn build_nested_overrides(
+    local_overrides: &[InstanceOverride],
+    outer_overrides: &[ScopedOverride],
+    rel_path: &str,
+    rel_id_path: &str,
+    rel_name_path: &str,
+) -> Vec<ScopedOverride> {
+    let mut combined = Vec::with_capacity(local_overrides.len() + outer_overrides.len());
+    for ov in local_overrides {
+        combined.push(ScopedOverride {
+            target_path: ov.target_path.clone(),
+            value: ov.value.clone(),
+        });
+    }
+    let prefixes = [rel_path, rel_id_path, rel_name_path];
+    for outer in outer_overrides {
+        let mut stripped = None;
+        for p in prefixes {
+            if p.is_empty() {
+                continue;
+            }
+            if let Some(rest) = outer
+                .target_path
+                .strip_prefix(p)
+                .and_then(|s| s.strip_prefix('/'))
+            {
+                stripped = Some(rest);
+                break;
+            }
+        }
+        if let Some(rest) = stripped {
+            combined.push(ScopedOverride {
+                target_path: rest.to_owned(),
+                value: outer.value.clone(),
+            });
+        } else if !outer.target_path.contains('/')
+            && prefixes
+                .iter()
+                .any(|p| !p.is_empty() && *p == outer.target_path)
+            && matches!(outer.value, OverrideValue::Property(_))
+        {
+            combined.push(ScopedOverride {
+                target_path: String::new(),
+                value: outer.value.clone(),
+            });
+        }
+    }
+    combined
+}
+
+fn parse_variant_pairs(name: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for part in name.split(',') {
+        if let Some((k, v)) = part.split_once('=') {
+            let key = k.trim();
+            let val = v.trim();
+            if !key.is_empty() {
+                map.insert(key.to_owned(), val.to_owned());
+            }
+        }
+    }
+    map
+}
+
+fn select_component_variant<'a>(
+    doc: &'a AkDesignDocument,
+    set_node: &'a NodeRecord,
+    overrides: &[ScopedOverride],
+    remaining_work_steps: &mut usize,
+    work_budget_exhausted: &mut bool,
+) -> Option<&'a NodeRecord> {
+    let mut requested: BTreeMap<String, String> = BTreeMap::new();
+    for ov in overrides {
+        if let OverrideValue::Property(val) = &ov.value {
+            match val {
+                Value::Object(obj) => {
+                    for (k, v) in obj {
+                        let s = match v {
+                            Value::String(st) => st.clone(),
+                            other => other.to_string(),
+                        };
+                        requested.insert(k.clone(), s);
+                    }
+                }
+                Value::String(st) if !ov.target_path.is_empty() => {
+                    requested.insert(ov.target_path.clone(), st.clone());
+                }
+                other if !ov.target_path.is_empty() => {
+                    requested.insert(ov.target_path.clone(), other.to_string());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut first_variant: Option<&'a NodeRecord> = None;
+    let mut best: Option<(usize, &'a NodeRecord)> = None;
+    for cid in &set_node.children {
+        if *remaining_work_steps == 0 {
+            *work_budget_exhausted = true;
+            break;
+        }
+        *remaining_work_steps -= 1;
+        let Some(variant) = doc.nodes.get(cid).filter(|n| n.kind == NodeKind::Component) else {
+            continue;
+        };
+        if first_variant.is_none() {
+            first_variant = Some(variant);
+        }
+        if requested.is_empty() {
+            return Some(variant);
+        }
+        let pairs = parse_variant_pairs(&variant.name);
+        let mut matched_count = 0usize;
+        let mut mismatch = false;
+        for (k, v) in &requested {
+            match pairs.get(k) {
+                Some(actual) if actual == v => matched_count += 1,
+                Some(_) => {
+                    mismatch = true;
+                    break;
+                }
+                None => {}
+            }
+        }
+        if !mismatch
+            && matched_count > 0
+            && best.is_none_or(|(prev_score, _)| matched_count > prev_score)
+        {
+            best = Some((matched_count, variant));
+        }
+    }
+
+    best.map(|(_, chosen)| chosen).or(first_variant)
 }
 
 struct Projector<'a> {
     doc: &'a AkDesignDocument,
     layout: &'a BTreeMap<OccurrenceId, LayoutBox>,
+    resolved_instances: Option<&'a BTreeMap<OccurrenceId, ExpandedInstance>>,
     opts: &'a ProjectionOptions,
     tokens: &'a TokenTable,
     ids: IdRegistry,
     warnings: &'a mut Vec<String>,
+    active_cycles: HashSet<CycleKey>,
     remaining_layers: usize,
+    remaining_truncation_budget: usize,
+    remaining_work_steps: usize,
+    work_budget_exhausted: bool,
+    truncation_count_capped: bool,
     layer_count: usize,
     truncated_layers: usize,
     depth_truncated_count: usize,
     layer_cap_truncated_count: usize,
+    next_drop_scope_id: usize,
 }
 
-impl Projector<'_> {
-    fn project_artboard(&mut self, node_id: &NodeId) -> Option<ArtboardJson> {
-        let node = self.doc.nodes.get(node_id)?;
-        let raw_id = node
-            .source_id
-            .as_ref()
-            .map(SourceId::as_str)
-            .unwrap_or_else(|| node.id.as_str());
-        let id = self.ids.allocate(raw_id);
+impl<'a> Projector<'a> {
+    fn project_artboard(
+        &mut self,
+        node_id: &NodeId,
+        canonical_occ: OccurrenceId,
+    ) -> Option<ArtboardJson> {
+        let raw_node = self.doc.nodes.get(node_id)?;
+        let (
+            effective,
+            occ,
+            source_occ,
+            source_node_id,
+            cycle_key,
+            child_source,
+            trailing_slots,
+            starts_instance,
+        ) = if let Some(expanded) = self.lookup_resolved_instance(raw_node, &canonical_occ, None, 0)
+        {
+            if !expanded.effective_node.visible {
+                return None;
+            }
+            let eff = expanded.effective_node.clone();
+            let occ = expanded.occurrence_id.clone();
+            let src_occ = if occ.as_str() == eff.id.as_str() {
+                eff.source_id
+                    .as_ref()
+                    .map(OccurrenceId::from_source)
+                    .unwrap_or_else(|| occ.clone())
+            } else {
+                occ.clone()
+            };
+            let starts = eff.kind == NodeKind::Instance;
+            (
+                eff,
+                occ.clone(),
+                src_occ,
+                expanded.source_node_id.clone(),
+                CycleKey::Occ(occ),
+                ChildSource::Resolved(expanded.children.clone()),
+                None,
+                starts,
+            )
+        } else {
+            if !raw_node.visible {
+                return None;
+            }
+            let mut eff = raw_node.clone();
+            let src_occ = if canonical_occ.as_str() == raw_node.id.as_str() {
+                raw_node
+                    .source_id
+                    .as_ref()
+                    .map(OccurrenceId::from_source)
+                    .unwrap_or_else(|| canonical_occ.clone())
+            } else {
+                canonical_occ.clone()
+            };
+            let empty_overrides = Rc::new(Vec::new());
+            let empty_comp_stack = Rc::new(Vec::new());
+            let (source, trailing, starts) = self.build_doc_child_source(
+                &mut eff,
+                false,
+                "",
+                "",
+                "",
+                &empty_overrides,
+                0,
+                &empty_comp_stack,
+                None,
+                true,
+            );
+            (
+                eff,
+                canonical_occ,
+                src_occ,
+                raw_node.id.clone(),
+                CycleKey::Node(raw_node.id.clone()),
+                source,
+                trailing,
+                starts,
+            )
+        };
 
-        let (name, name_modified) = sanitize_name(&node.name);
+        let id = self.ids.allocate(node_segment(&effective));
+        let (name, name_modified) = sanitize_name(&effective.name);
         if name_modified {
             self.warnings.push(format!(
                 "artboard `{id}` name was sanitized or truncated to fit v1 rules"
             ));
         }
 
-        let (occ, bx) = lookup_layout(self.layout, node, None);
+        let bx = self.lookup_node_layout(
+            &effective,
+            &source_node_id,
+            &occ,
+            &source_occ,
+            None,
+            None,
+            false,
+        );
         let x = clamp_coord(
             bx.map(|b| f64::from(b.x))
-                .unwrap_or_else(|| f64::from(node.transform.m02)),
+                .unwrap_or_else(|| f64::from(effective.transform.m02)),
         );
         let y = clamp_coord(
             bx.map(|b| f64::from(b.y))
-                .unwrap_or_else(|| f64::from(node.transform.m12)),
+                .unwrap_or_else(|| f64::from(effective.transform.m12)),
         );
         let raw_w = bx
             .map(|b| f64::from(b.width))
-            .unwrap_or_else(|| f64::from(node.width));
+            .unwrap_or_else(|| f64::from(effective.width));
         let raw_h = bx
             .map(|b| f64::from(b.height))
-            .unwrap_or_else(|| f64::from(node.height));
+            .unwrap_or_else(|| f64::from(effective.height));
         let width = clamp_positive_extent(raw_w, &id, "width", self.warnings);
         let height = clamp_positive_extent(raw_h, &id, "height", self.warnings);
-        let fill = flatten_fills(&node.fills, self.tokens);
+        let fill = flatten_fills(&effective.fills, self.tokens);
 
-        let (stack, gap, padding) = self.resolve_container_stack(node);
-        let mut active = HashSet::new();
-        active.insert(node.id.clone());
-        let children =
-            self.project_children(&node.children, &occ, bx, stack.is_some(), 1, &mut active);
+        let (stack, gap, padding) = self.evaluate_container_stack(
+            &effective,
+            &occ,
+            &source_occ,
+            &source_node_id,
+            bx,
+            &child_source,
+            trailing_slots.as_ref(),
+            starts_instance,
+        );
+        let reverse_paint_order = stack.is_none()
+            && effective
+                .auto_layout
+                .as_ref()
+                .is_some_and(|al| al.reverse_z_index);
+        let child_id_prefix = if starts_instance {
+            Some(id.clone())
+        } else {
+            None
+        };
 
-        Some(ArtboardJson {
-            id,
-            name,
-            x,
-            y,
-            width,
-            height,
-            fill,
-            layout: stack,
-            gap,
-            padding,
-            children,
-        })
+        self.active_cycles.insert(cycle_key.clone());
+        let mut frames = vec![OpenFrame {
+            kind: OpenContainerKind::Artboard {
+                id,
+                name,
+                x,
+                y,
+                width,
+                height,
+                fill,
+                layout: stack,
+                gap,
+                padding,
+            },
+            occ,
+            source_occ,
+            source_node_id,
+            layout_box: bx,
+            stacked: stack.is_some(),
+            reverse_paint_order,
+            child_depth: 1,
+            child_id_prefix,
+            cycle_key,
+            children: ChildCursor::new(child_source, trailing_slots),
+            projected_children: Vec::new(),
+        }];
+
+        loop {
+            let next_step = {
+                let top = frames.last_mut()?;
+                top.children
+                    .take_next(
+                        self.doc,
+                        &mut self.remaining_work_steps,
+                        &mut self.work_budget_exhausted,
+                    )
+                    .map(|input| {
+                        (
+                            input,
+                            top.occ.clone(),
+                            top.source_occ.clone(),
+                            top.source_node_id.clone(),
+                            top.layout_box,
+                            top.stacked,
+                            top.child_depth,
+                            top.child_id_prefix.clone(),
+                        )
+                    })
+            };
+
+            let Some((
+                child_input,
+                parent_occ,
+                parent_source_occ,
+                parent_node_id,
+                parent_box,
+                parent_stacked,
+                child_depth,
+                child_id_prefix,
+            )) = next_step
+            else {
+                let mut finished = frames.pop()?;
+                self.active_cycles.remove(&finished.cycle_key);
+                if finished.reverse_paint_order {
+                    finished.projected_children.reverse();
+                }
+                match finished.kind {
+                    OpenContainerKind::Artboard {
+                        id,
+                        name,
+                        x,
+                        y,
+                        width,
+                        height,
+                        fill,
+                        layout,
+                        gap,
+                        padding,
+                    } => {
+                        return Some(ArtboardJson {
+                            id,
+                            name,
+                            x,
+                            y,
+                            width,
+                            height,
+                            fill,
+                            layout,
+                            gap,
+                            padding,
+                            children: finished.projected_children,
+                        });
+                    }
+                    OpenContainerKind::Frame {
+                        id,
+                        x,
+                        y,
+                        width,
+                        height,
+                        fill,
+                        radius,
+                        layout,
+                        gap,
+                        padding,
+                    } => {
+                        let layer = LayerJson::Frame {
+                            id,
+                            x,
+                            y,
+                            width,
+                            height,
+                            fill,
+                            radius,
+                            layout,
+                            gap,
+                            padding,
+                            children: finished.projected_children,
+                        };
+                        if let Some(parent) = frames.last_mut() {
+                            parent.projected_children.push(layer);
+                        }
+                    }
+                }
+                continue;
+            };
+
+            if child_depth > MAX_INSPECTOR_DEPTH {
+                if self.truncation_count_capped {
+                    if let Some(top) = frames.last_mut() {
+                        top.children.exhaust();
+                    }
+                    continue;
+                }
+                let dropped = self.count_dropped_child(child_input, &parent_occ);
+                self.truncated_layers += dropped;
+                self.depth_truncated_count += dropped;
+                continue;
+            }
+            if self.remaining_layers == 0 {
+                if self.truncation_count_capped {
+                    if let Some(top) = frames.last_mut() {
+                        top.children.exhaust();
+                    }
+                    continue;
+                }
+                let dropped = self.count_dropped_child(child_input, &parent_occ);
+                self.truncated_layers += dropped;
+                self.layer_cap_truncated_count += dropped;
+                continue;
+            }
+
+            let Some(prepared) = self.prepare_child(
+                child_input,
+                &parent_occ,
+                &parent_source_occ,
+                child_id_prefix.is_some(),
+            ) else {
+                continue;
+            };
+
+            if self.active_cycles.contains(&prepared.cycle_key) {
+                self.warnings.push(format!(
+                    "skipped cyclic child reference `{}`",
+                    prepared.effective.id.as_str()
+                ));
+                continue;
+            }
+
+            self.remaining_layers -= 1;
+            self.layer_count += 1;
+
+            let base_id = node_segment(&prepared.effective);
+            let id = match &child_id_prefix {
+                Some(prefix) => self.ids.allocate(&format!("{prefix}.{base_id}")),
+                None => self.ids.allocate(base_id),
+            };
+
+            let bx = self.lookup_node_layout(
+                &prepared.effective,
+                &prepared.source_node_id,
+                &prepared.occ,
+                &prepared.source_occ,
+                Some(&parent_occ),
+                Some(&parent_node_id),
+                prepared.in_instance,
+            );
+            let (x, y) = if parent_stacked {
+                (None, None)
+            } else {
+                let rel_x = match (bx, parent_box) {
+                    (Some(cb), Some(pb)) => f64::from(cb.x) - f64::from(pb.x),
+                    (Some(cb), None) => f64::from(cb.x),
+                    (None, _) => f64::from(prepared.effective.transform.m02),
+                };
+                let rel_y = match (bx, parent_box) {
+                    (Some(cb), Some(pb)) => f64::from(cb.y) - f64::from(pb.y),
+                    (Some(cb), None) => f64::from(cb.y),
+                    (None, _) => f64::from(prepared.effective.transform.m12),
+                };
+                (Some(clamp_coord(rel_x)), Some(clamp_coord(rel_y)))
+            };
+
+            let width = clamp_extent(
+                bx.map(|b| f64::from(b.width))
+                    .unwrap_or_else(|| f64::from(prepared.effective.width)),
+            );
+            let height = clamp_extent(
+                bx.map(|b| f64::from(b.height))
+                    .unwrap_or_else(|| f64::from(prepared.effective.height)),
+            );
+
+            if is_container_kind(prepared.effective.kind) {
+                if matches!(
+                    prepared.effective.kind,
+                    NodeKind::Document | NodeKind::Canvas
+                ) {
+                    self.warnings.push(format!(
+                        "node `{id}` ({:?}) projected as frame fallback",
+                        prepared.effective.kind
+                    ));
+                }
+                let fill = flatten_fills(&prepared.effective.fills, self.tokens);
+                let radius = extract_radius(&prepared.effective.corner_radii);
+                let next_id_prefix = if prepared.starts_instance_scope {
+                    Some(id.clone())
+                } else {
+                    child_id_prefix
+                };
+                let (stack, gap, padding) = self.evaluate_container_stack(
+                    &prepared.effective,
+                    &prepared.occ,
+                    &prepared.source_occ,
+                    &prepared.source_node_id,
+                    bx,
+                    &prepared.children,
+                    prepared.trailing_slots.as_ref(),
+                    next_id_prefix.is_some(),
+                );
+                let reverse_paint_order = stack.is_none()
+                    && prepared
+                        .effective
+                        .auto_layout
+                        .as_ref()
+                        .is_some_and(|al| al.reverse_z_index);
+
+                self.active_cycles.insert(prepared.cycle_key.clone());
+                frames.push(OpenFrame {
+                    kind: OpenContainerKind::Frame {
+                        id,
+                        x,
+                        y,
+                        width,
+                        height,
+                        fill,
+                        radius,
+                        layout: stack,
+                        gap,
+                        padding,
+                    },
+                    occ: prepared.occ,
+                    source_occ: prepared.source_occ,
+                    source_node_id: prepared.source_node_id,
+                    layout_box: bx,
+                    stacked: stack.is_some(),
+                    reverse_paint_order,
+                    child_depth: child_depth + 1,
+                    child_id_prefix: next_id_prefix,
+                    cycle_key: prepared.cycle_key,
+                    children: ChildCursor::new(prepared.children, prepared.trailing_slots),
+                    projected_children: Vec::new(),
+                });
+            } else {
+                let leaf = self.project_leaf_layer(
+                    &prepared.effective,
+                    &prepared.source_node_id,
+                    id,
+                    x,
+                    y,
+                    width,
+                    height,
+                );
+                if let Some(top) = frames.last_mut() {
+                    top.projected_children.push(leaf);
+                }
+            }
+        }
     }
 
-    fn resolve_container_stack(
+    fn lookup_resolved_instance(
         &self,
+        raw: &NodeRecord,
+        canonical_occ: &OccurrenceId,
+        parent_occ: Option<&OccurrenceId>,
+        instance_depth: usize,
+    ) -> Option<&'a ExpandedInstance> {
+        let instances = self.resolved_instances?;
+        if let Some(found) = instances
+            .get(canonical_occ)
+            .filter(|e| e.source_node_id == raw.id)
+        {
+            return Some(found);
+        }
+        if let Some(parent) = parent_occ
+            && let Some(sid) = &raw.source_id
+            && let Some(found) = instances
+                .get(&parent.child(sid.as_str()))
+                .filter(|e| e.source_node_id == raw.id)
+        {
+            return Some(found);
+        }
+        if instance_depth == 0 {
+            if let Some(found) = instances
+                .get(&OccurrenceId::new(raw.id.as_str()))
+                .filter(|e| e.source_node_id == raw.id)
+            {
+                return Some(found);
+            }
+            if let Some(sid) = &raw.source_id
+                && let Some(found) = instances
+                    .get(&OccurrenceId::from_source(sid))
+                    .filter(|e| e.source_node_id == raw.id)
+            {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_doc_child_source(
+        &mut self,
+        effective: &mut NodeRecord,
+        fills_overridden: bool,
+        rel_path: &str,
+        rel_id_path: &str,
+        rel_name_path: &str,
+        overrides: &Rc<Vec<ScopedOverride>>,
+        instance_depth: usize,
+        component_stack: &Rc<Vec<NodeId>>,
+        parent_slot_ctx: Option<&SlotContext>,
+        emit_warnings: bool,
+    ) -> (ChildSource, Option<TrailingSlots>, bool) {
+        if !is_container_kind(effective.kind) {
+            return (ChildSource::Resolved(Vec::new()), None, false);
+        }
+
+        if effective.kind == NodeKind::Instance
+            && let Some(comp_ref) = &effective.component_id
+            && let Some(target_node) = self.doc.nodes.get(comp_ref)
+        {
+            let next_inst_depth = instance_depth + 1;
+            if next_inst_depth > MAX_INSTANCE_DEPTH {
+                if emit_warnings {
+                    self.warnings.push(format!(
+                        "instance `{}` exceeded max expansion depth {MAX_INSTANCE_DEPTH}",
+                        effective.id.as_str()
+                    ));
+                }
+                return (ChildSource::Resolved(Vec::new()), None, true);
+            }
+            let combined = build_nested_overrides(
+                &effective.instance_overrides,
+                overrides,
+                rel_path,
+                rel_id_path,
+                rel_name_path,
+            );
+            let resolved_comp = match target_node.kind {
+                NodeKind::Component => Some(target_node),
+                NodeKind::ComponentSet => {
+                    let chosen = select_component_variant(
+                        self.doc,
+                        target_node,
+                        &combined,
+                        &mut self.remaining_work_steps,
+                        &mut self.work_budget_exhausted,
+                    );
+                    if chosen.is_none() && emit_warnings && !self.work_budget_exhausted {
+                        self.warnings.push(format!(
+                            "component set `{}` has no Component variants for instance `{}`",
+                            target_node.id.as_str(),
+                            effective.id.as_str()
+                        ));
+                    }
+                    chosen
+                }
+                other => {
+                    if emit_warnings {
+                        self.warnings.push(format!(
+                            "instance `{}` target `{}` has kind `{other:?}`, expected Component or ComponentSet",
+                            effective.id.as_str(),
+                            comp_ref.as_str()
+                        ));
+                    }
+                    None
+                }
+            };
+
+            let Some(comp) = resolved_comp else {
+                return (ChildSource::Resolved(Vec::new()), None, true);
+            };
+            if component_stack.iter().any(|c| c == &comp.id) {
+                if emit_warnings {
+                    self.warnings.push(format!(
+                        "skipped cyclic component reference `{}`",
+                        comp.id.as_str()
+                    ));
+                }
+                return (ChildSource::Resolved(Vec::new()), None, true);
+            }
+
+            inherit_component_properties(effective, comp, fills_overridden);
+
+            let mut inst_slot_fills: BTreeMap<String, Vec<NodeId>> = BTreeMap::new();
+            for ov in &combined {
+                if let Some(slot_name) = ov.target_path.strip_prefix("slot:")
+                    && !slot_name.is_empty()
+                    && matches!(
+                        &ov.value,
+                        OverrideValue::Property(Value::Array(arr)) if arr.is_empty()
+                    )
+                {
+                    inst_slot_fills.entry(slot_name.to_owned()).or_default();
+                }
+            }
+            for child_id in &effective.children {
+                if self.remaining_work_steps == 0 {
+                    self.work_budget_exhausted = true;
+                    break;
+                }
+                self.remaining_work_steps -= 1;
+                if let Some(child_node) = self.doc.nodes.get(child_id)
+                    && let Some(slot_name) = &child_node.slot_name
+                {
+                    inst_slot_fills
+                        .entry(slot_name.clone())
+                        .or_default()
+                        .push(child_id.clone());
+                }
+            }
+
+            let (slot_ctx, trailing_slots) = if inst_slot_fills.is_empty() {
+                (None, None)
+            } else {
+                let mut claimed_slots = BTreeSet::new();
+                self.collect_descendant_slot_names(
+                    &comp.children,
+                    &inst_slot_fills,
+                    &mut claimed_slots,
+                );
+                let unconsumed_slot_names: Vec<String> = if self.work_budget_exhausted {
+                    Vec::new()
+                } else {
+                    inst_slot_fills
+                        .keys()
+                        .filter(|name| !claimed_slots.contains(*name))
+                        .cloned()
+                        .collect()
+                };
+                let scope = Rc::new(SlotFillScope {
+                    fills: inst_slot_fills,
+                    outer_rel_prefix: rel_path.to_owned(),
+                    outer_id_prefix: rel_id_path.to_owned(),
+                    outer_name_prefix: rel_name_path.to_owned(),
+                    outer_overrides: Rc::clone(overrides),
+                    outer_component_stack: Rc::clone(component_stack),
+                    instance_depth: next_inst_depth,
+                });
+                let consumed = Rc::new(RefCell::new(claimed_slots));
+                let ctx = SlotContext {
+                    scope: Rc::clone(&scope),
+                    consumed: Rc::clone(&consumed),
+                };
+                let trailing = if unconsumed_slot_names.is_empty() {
+                    None
+                } else {
+                    Some(TrailingSlots {
+                        scope,
+                        consumed,
+                        slot_names: unconsumed_slot_names,
+                        next_slot_index: 0,
+                    })
+                };
+                (Some(ctx), trailing)
+            };
+
+            let mut next_comp_stack = component_stack.to_vec();
+            next_comp_stack.push(comp.id.clone());
+            return (
+                ChildSource::Doc {
+                    child_ids: comp.children.clone(),
+                    rel_prefix: String::new(),
+                    rel_id_prefix: String::new(),
+                    rel_name_prefix: String::new(),
+                    overrides: Rc::new(combined),
+                    instance_depth: next_inst_depth,
+                    component_stack: Rc::new(next_comp_stack),
+                    slot_ctx,
+                },
+                trailing_slots,
+                true,
+            );
+        }
+
+        (
+            ChildSource::Doc {
+                child_ids: effective.children.clone(),
+                rel_prefix: rel_path.to_owned(),
+                rel_id_prefix: rel_id_path.to_owned(),
+                rel_name_prefix: rel_name_path.to_owned(),
+                overrides: Rc::clone(overrides),
+                instance_depth,
+                component_stack: Rc::clone(component_stack),
+                slot_ctx: parent_slot_ctx.cloned(),
+            },
+            None,
+            false,
+        )
+    }
+
+    fn prepare_child(
+        &mut self,
+        input: ChildInput,
+        parent_occ: &OccurrenceId,
+        parent_source_occ: &OccurrenceId,
+        parent_in_instance: bool,
+    ) -> Option<PreparedNode> {
+        match input {
+            ChildInput::Resolved(occ_id) => {
+                let expanded = self.resolved_instances?.get(&occ_id)?;
+                if !expanded.effective_node.visible {
+                    return None;
+                }
+                let effective = expanded.effective_node.clone();
+                let source_occ = parent_source_occ.child(node_segment(&effective));
+                let children = if is_container_kind(effective.kind) {
+                    ChildSource::Resolved(expanded.children.clone())
+                } else {
+                    ChildSource::Resolved(Vec::new())
+                };
+                let starts_instance_scope = effective.kind == NodeKind::Instance;
+                Some(PreparedNode {
+                    effective,
+                    occ: expanded.occurrence_id.clone(),
+                    source_occ,
+                    source_node_id: expanded.source_node_id.clone(),
+                    children,
+                    trailing_slots: None,
+                    cycle_key: CycleKey::Occ(expanded.occurrence_id.clone()),
+                    in_instance: parent_in_instance
+                        || (expanded.component_id.is_some() && !starts_instance_scope),
+                    starts_instance_scope,
+                })
+            }
+            ChildInput::Doc {
+                node_id,
+                rel_prefix,
+                rel_id_prefix,
+                rel_name_prefix,
+                overrides,
+                instance_depth,
+                component_stack,
+                slot_ctx,
+            } => {
+                let raw = self.doc.nodes.get(&node_id)?;
+                let canonical_occ = parent_occ.child(raw.id.as_str());
+                if let Some(expanded) = self.lookup_resolved_instance(
+                    raw,
+                    &canonical_occ,
+                    Some(parent_occ),
+                    instance_depth,
+                ) {
+                    if !expanded.effective_node.visible {
+                        return None;
+                    }
+                    let effective = expanded.effective_node.clone();
+                    let source_occ = parent_source_occ.child(node_segment(&effective));
+                    let children = if is_container_kind(effective.kind) {
+                        ChildSource::Resolved(expanded.children.clone())
+                    } else {
+                        ChildSource::Resolved(Vec::new())
+                    };
+                    let starts_instance_scope = effective.kind == NodeKind::Instance;
+                    return Some(PreparedNode {
+                        effective,
+                        occ: expanded.occurrence_id.clone(),
+                        source_occ,
+                        source_node_id: expanded.source_node_id.clone(),
+                        children,
+                        trailing_slots: None,
+                        cycle_key: CycleKey::Occ(expanded.occurrence_id.clone()),
+                        in_instance: parent_in_instance
+                            || (expanded.component_id.is_some() && !starts_instance_scope),
+                        starts_instance_scope,
+                    });
+                }
+
+                let segment = node_segment(raw);
+                let source_occ = parent_source_occ.child(segment);
+                let (rel_path, rel_id_path, rel_name_path) =
+                    compute_rel_paths(raw, &rel_prefix, &rel_id_prefix, &rel_name_prefix);
+
+                let mut effective = raw.clone();
+                let fills_overridden = if !overrides.is_empty() {
+                    apply_matching_overrides(
+                        &mut effective,
+                        segment,
+                        &rel_path,
+                        &rel_id_path,
+                        &rel_name_path,
+                        &overrides,
+                    )
+                } else {
+                    false
+                };
+                if !effective.visible {
+                    return None;
+                }
+
+                let (children, trailing_slots, starts_instance_scope) = self
+                    .build_doc_child_source(
+                        &mut effective,
+                        fills_overridden,
+                        &rel_path,
+                        &rel_id_path,
+                        &rel_name_path,
+                        &overrides,
+                        instance_depth,
+                        &component_stack,
+                        slot_ctx.as_ref(),
+                        true,
+                    );
+                Some(PreparedNode {
+                    effective,
+                    occ: canonical_occ,
+                    source_occ,
+                    source_node_id: raw.id.clone(),
+                    children,
+                    trailing_slots,
+                    cycle_key: CycleKey::Node(raw.id.clone()),
+                    in_instance: parent_in_instance || instance_depth > 0,
+                    starts_instance_scope,
+                })
+            }
+        }
+    }
+
+    fn collect_descendant_slot_names(
+        &mut self,
+        root_children: &[NodeId],
+        slot_fills: &BTreeMap<String, Vec<NodeId>>,
+        out: &mut BTreeSet<String>,
+    ) {
+        let mut visited: HashSet<&'a NodeId> = HashSet::new();
+        let mut stack: Vec<(&'a [NodeId], usize)> = Vec::new();
+        for root_cid in root_children {
+            if self.remaining_work_steps == 0 {
+                self.work_budget_exhausted = true;
+                return;
+            }
+            self.remaining_work_steps -= 1;
+            let Some(root_node) = self.doc.nodes.get(root_cid) else {
+                continue;
+            };
+            if !visited.insert(&root_node.id) {
+                continue;
+            }
+            let mut root_replaced = false;
+            if let Some(sname) = &root_node.slot_name {
+                out.insert(sname.clone());
+                if slot_fills.contains_key(sname) {
+                    root_replaced = true;
+                }
+            }
+            if !root_replaced
+                && is_container_kind(root_node.kind)
+                && root_node.kind != NodeKind::Instance
+                && !root_node.children.is_empty()
+            {
+                stack.push((root_node.children.as_slice(), 0));
+            }
+            loop {
+                let next_cid = {
+                    let Some((slice, idx)) = stack.last_mut() else {
+                        break;
+                    };
+                    if self.remaining_work_steps == 0 {
+                        self.work_budget_exhausted = true;
+                        return;
+                    }
+                    if *idx >= slice.len() {
+                        None
+                    } else {
+                        let s: &'a [NodeId] = slice;
+                        let cid = &s[*idx];
+                        *idx += 1;
+                        self.remaining_work_steps -= 1;
+                        Some(cid)
+                    }
+                };
+                let Some(cid) = next_cid else {
+                    stack.pop();
+                    continue;
+                };
+                if !visited.insert(cid) {
+                    continue;
+                }
+                let Some(node) = self.doc.nodes.get(cid) else {
+                    continue;
+                };
+                let mut replaced = false;
+                if let Some(sname) = &node.slot_name {
+                    out.insert(sname.clone());
+                    if slot_fills.contains_key(sname) {
+                        replaced = true;
+                    }
+                }
+                if !replaced
+                    && is_container_kind(node.kind)
+                    && node.kind != NodeKind::Instance
+                    && !node.children.is_empty()
+                {
+                    stack.push((node.children.as_slice(), 0));
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_container_stack(
+        &mut self,
         node: &NodeRecord,
+        parent_occ: &OccurrenceId,
+        parent_source_occ: &OccurrenceId,
+        parent_node_id: &NodeId,
+        parent_box: Option<LayoutBox>,
+        child_source: &ChildSource,
+        trailing_slots: Option<&TrailingSlots>,
+        children_in_instance: bool,
     ) -> (Option<StackJson>, Option<f64>, Option<f64>) {
         let Some(al) = &node.auto_layout else {
             return (None, None, None);
@@ -561,153 +2265,371 @@ impl Projector<'_> {
                 return (None, None, None);
             }
         };
-        let has_absolute_visible_child = node.children.iter().any(|child_id| {
-            self.doc
-                .nodes
-                .get(child_id)
-                .is_some_and(|child| child.visible && child.layout_positioning_absolute)
-        });
-        if has_absolute_visible_child {
+        if al.reverse_z_index || al.justify != Justify::Start || al.align_items != Align::Start {
             return (None, None, None);
         }
+        if !al.gap.is_finite() || al.gap < 0.0 {
+            return (None, None, None);
+        }
+        let Some(pad_val) = uniform_padding_strict(&al.padding) else {
+            return (None, None, None);
+        };
         let gap_val = clamp_extent(f64::from(al.gap));
+
+        let fresh_consumed = Rc::new(RefCell::new(BTreeSet::new()));
+        let dry_source = child_source.clone_dry_run(&fresh_consumed);
+        let dry_trailing = trailing_slots.map(|t| TrailingSlots {
+            scope: Rc::clone(&t.scope),
+            consumed: Rc::clone(&fresh_consumed),
+            slot_names: t.slot_names.clone(),
+            next_slot_index: 0,
+        });
+        let mut dry_cursor = ChildCursor::new(dry_source, dry_trailing);
+
+        let mut cursor_pos = pad_val;
+        let mut can_simulate_cursor = parent_box.is_some();
+
+        while let Some(child_input) = dry_cursor.take_next(
+            self.doc,
+            &mut self.remaining_work_steps,
+            &mut self.work_budget_exhausted,
+        ) {
+            match child_input {
+                ChildInput::Resolved(occ) => {
+                    let Some(exp) = self.resolved_instances.and_then(|m| m.get(&occ)) else {
+                        continue;
+                    };
+                    if !exp.effective_node.visible {
+                        continue;
+                    }
+                    if exp.effective_node.layout_positioning_absolute
+                        || exp
+                            .effective_node
+                            .align_self
+                            .is_some_and(|a| a != Align::Start)
+                    {
+                        return (None, None, None);
+                    }
+                    if can_simulate_cursor {
+                        let child_src_occ =
+                            parent_source_occ.child(node_segment(&exp.effective_node));
+                        let cb = self.lookup_node_layout(
+                            &exp.effective_node,
+                            &exp.source_node_id,
+                            &exp.occurrence_id,
+                            &child_src_occ,
+                            Some(parent_occ),
+                            Some(parent_node_id),
+                            children_in_instance,
+                        );
+                        if let (Some(pb), Some(cb)) = (parent_box, cb) {
+                            let (expected_dx, expected_dy) = match stack {
+                                StackJson::Row => (cursor_pos, pad_val),
+                                StackJson::Column => (pad_val, cursor_pos),
+                            };
+                            let actual_dx = f64::from(cb.x) - f64::from(pb.x);
+                            let actual_dy = f64::from(cb.y) - f64::from(pb.y);
+                            if (actual_dx - expected_dx).abs() > 1e-2
+                                || (actual_dy - expected_dy).abs() > 1e-2
+                            {
+                                return (None, None, None);
+                            }
+                            let (gpui_w, gpui_h) =
+                                gpui_resolved_child_size(&exp.effective_node, cb);
+                            cursor_pos += match stack {
+                                StackJson::Row => gpui_w + gap_val,
+                                StackJson::Column => gpui_h + gap_val,
+                            };
+                        } else {
+                            can_simulate_cursor = false;
+                        }
+                    }
+                }
+                ChildInput::Doc {
+                    node_id,
+                    rel_prefix,
+                    rel_id_prefix,
+                    rel_name_prefix,
+                    overrides,
+                    instance_depth,
+                    ..
+                } => {
+                    let Some(raw) = self.doc.nodes.get(&node_id) else {
+                        continue;
+                    };
+                    let canonical_occ = parent_occ.child(raw.id.as_str());
+                    let child_src_occ = parent_source_occ.child(node_segment(raw));
+                    if let Some(exp) = self.lookup_resolved_instance(
+                        raw,
+                        &canonical_occ,
+                        Some(parent_occ),
+                        instance_depth,
+                    ) {
+                        if !exp.effective_node.visible {
+                            continue;
+                        }
+                        if exp.effective_node.layout_positioning_absolute
+                            || exp
+                                .effective_node
+                                .align_self
+                                .is_some_and(|a| a != Align::Start)
+                        {
+                            return (None, None, None);
+                        }
+                        if can_simulate_cursor {
+                            let cb = self.lookup_node_layout(
+                                &exp.effective_node,
+                                &exp.source_node_id,
+                                &exp.occurrence_id,
+                                &child_src_occ,
+                                Some(parent_occ),
+                                Some(parent_node_id),
+                                children_in_instance || instance_depth > 0,
+                            );
+                            if let (Some(pb), Some(cb)) = (parent_box, cb) {
+                                let (expected_dx, expected_dy) = match stack {
+                                    StackJson::Row => (cursor_pos, pad_val),
+                                    StackJson::Column => (pad_val, cursor_pos),
+                                };
+                                let actual_dx = f64::from(cb.x) - f64::from(pb.x);
+                                let actual_dy = f64::from(cb.y) - f64::from(pb.y);
+                                if (actual_dx - expected_dx).abs() > 1e-2
+                                    || (actual_dy - expected_dy).abs() > 1e-2
+                                {
+                                    return (None, None, None);
+                                }
+                                let (gpui_w, gpui_h) =
+                                    gpui_resolved_child_size(&exp.effective_node, cb);
+                                cursor_pos += match stack {
+                                    StackJson::Row => gpui_w + gap_val,
+                                    StackJson::Column => gpui_h + gap_val,
+                                };
+                            } else {
+                                can_simulate_cursor = false;
+                            }
+                        }
+                        continue;
+                    }
+
+                    if !effective_visible_with_overrides(
+                        raw,
+                        &rel_prefix,
+                        &rel_id_prefix,
+                        &rel_name_prefix,
+                        &overrides,
+                    ) {
+                        continue;
+                    }
+                    if raw.layout_positioning_absolute
+                        || raw.align_self.is_some_and(|a| a != Align::Start)
+                    {
+                        return (None, None, None);
+                    }
+                    if can_simulate_cursor {
+                        let cb = self.lookup_node_layout(
+                            raw,
+                            &raw.id,
+                            &canonical_occ,
+                            &child_src_occ,
+                            Some(parent_occ),
+                            Some(parent_node_id),
+                            children_in_instance || instance_depth > 0,
+                        );
+                        if let (Some(pb), Some(cb)) = (parent_box, cb) {
+                            let (expected_dx, expected_dy) = match stack {
+                                StackJson::Row => (cursor_pos, pad_val),
+                                StackJson::Column => (pad_val, cursor_pos),
+                            };
+                            let actual_dx = f64::from(cb.x) - f64::from(pb.x);
+                            let actual_dy = f64::from(cb.y) - f64::from(pb.y);
+                            if (actual_dx - expected_dx).abs() > 1e-2
+                                || (actual_dy - expected_dy).abs() > 1e-2
+                            {
+                                return (None, None, None);
+                            }
+                            let (gpui_w, gpui_h) = gpui_doc_child_size(
+                                raw,
+                                &rel_prefix,
+                                &rel_id_prefix,
+                                &rel_name_prefix,
+                                &overrides,
+                                cb,
+                            );
+                            cursor_pos += match stack {
+                                StackJson::Row => gpui_w + gap_val,
+                                StackJson::Column => gpui_h + gap_val,
+                            };
+                        } else {
+                            can_simulate_cursor = false;
+                        }
+                    }
+                }
+            }
+        }
+
+        if self.work_budget_exhausted {
+            return (None, None, None);
+        }
+
         let gap = if gap_val > 0.0 { Some(gap_val) } else { None };
-        let pad_val = clamp_extent(uniform_padding(al));
         let padding = if pad_val > 0.0 { Some(pad_val) } else { None };
         (Some(stack), gap, padding)
     }
 
-    fn project_children(
-        &mut self,
-        child_ids: &[NodeId],
-        parent_occ: &OccurrenceId,
-        parent_box: Option<LayoutBox>,
-        parent_stacked: bool,
-        depth: usize,
-        active: &mut HashSet<NodeId>,
-    ) -> Vec<LayerJson> {
-        let mut out = Vec::new();
-        for child_id in child_ids {
-            let Some(child) = self.doc.nodes.get(child_id) else {
-                continue;
-            };
-            if !child.visible {
-                continue;
+    #[allow(clippy::too_many_arguments)]
+    fn layout_alias_owned_by_other(
+        &self,
+        alias: &OccurrenceId,
+        canonical_occ: &OccurrenceId,
+        node: &NodeRecord,
+        source_node_id: &NodeId,
+        parent_occ: Option<&OccurrenceId>,
+        parent_node_id: Option<&NodeId>,
+        in_instance: bool,
+    ) -> bool {
+        if let Some(exp) = self.resolved_instances.and_then(|m| m.get(alias)) {
+            let same_node = exp.source_node_id == node.id || exp.source_node_id == *source_node_id;
+            let same_parent = exp.parent.as_ref() == parent_occ;
+            if alias != canonical_occ && (!same_node || !same_parent) {
+                return true;
             }
-            if active.contains(&child.id) {
-                self.warnings.push(format!(
-                    "skipped cyclic child reference `{}`",
-                    child.id.as_str()
-                ));
-                continue;
-            }
-            if depth > MAX_INSPECTOR_DEPTH {
-                let dropped = self.count_visible_subtree(child, active);
-                self.truncated_layers += dropped;
-                self.depth_truncated_count += dropped;
-                continue;
-            }
-            if self.remaining_layers == 0 {
-                let dropped = self.count_visible_subtree(child, active);
-                self.truncated_layers += dropped;
-                self.layer_cap_truncated_count += dropped;
-                continue;
-            }
-
-            self.remaining_layers -= 1;
-            self.layer_count += 1;
-
-            active.insert(child.id.clone());
-            let layer =
-                self.project_layer(child, parent_occ, parent_box, parent_stacked, depth, active);
-            active.remove(&child.id);
-            out.push(layer);
         }
-        out
+        let alias_str = alias.as_str();
+        if !alias_str.contains('/') {
+            if in_instance
+                || (parent_occ.is_some()
+                    && self
+                        .resolved_instances
+                        .is_some_and(|m| m.contains_key(alias)))
+            {
+                return true;
+            }
+            return self
+                .doc
+                .nodes
+                .get(&NodeId::new(alias_str))
+                .is_some_and(|other| other.id != node.id && other.id != *source_node_id);
+        }
+        let leaf = alias_str.rsplit('/').next().unwrap_or(alias_str);
+        leaf != node.id.as_str()
+            && leaf != source_node_id.as_str()
+            && self.doc.nodes.get(&NodeId::new(leaf)).is_some_and(|other| {
+                other.id != node.id
+                    && other.id != *source_node_id
+                    && (other.parent == node.parent
+                        || parent_node_id.is_some_and(|pid| other.parent.as_ref() == Some(pid)))
+            })
     }
 
-    fn project_layer(
-        &mut self,
+    #[allow(clippy::too_many_arguments)]
+    fn lookup_node_layout(
+        &self,
         node: &NodeRecord,
-        parent_occ: &OccurrenceId,
-        parent_box: Option<LayoutBox>,
-        parent_stacked: bool,
-        depth: usize,
-        active: &mut HashSet<NodeId>,
-    ) -> LayerJson {
-        let raw_id = node
-            .source_id
-            .as_ref()
-            .map(SourceId::as_str)
-            .unwrap_or_else(|| node.id.as_str());
-        let id = self.ids.allocate(raw_id);
-
-        let (occ, bx) = lookup_layout(self.layout, node, Some(parent_occ));
-        let (x, y) = if parent_stacked {
-            (None, None)
-        } else {
-            let rel_x = match (bx, parent_box) {
-                (Some(cb), Some(pb)) => f64::from(cb.x) - f64::from(pb.x),
-                (Some(cb), None) => f64::from(cb.x),
-                (None, _) => f64::from(node.transform.m02),
-            };
-            let rel_y = match (bx, parent_box) {
-                (Some(cb), Some(pb)) => f64::from(cb.y) - f64::from(pb.y),
-                (Some(cb), None) => f64::from(cb.y),
-                (None, _) => f64::from(node.transform.m12),
-            };
-            (Some(clamp_coord(rel_x)), Some(clamp_coord(rel_y)))
-        };
-
-        let width = clamp_extent(
-            bx.map(|b| f64::from(b.width))
-                .unwrap_or_else(|| f64::from(node.width)),
-        );
-        let height = clamp_extent(
-            bx.map(|b| f64::from(b.height))
-                .unwrap_or_else(|| f64::from(node.height)),
-        );
-
-        match node.kind {
-            NodeKind::Frame
-            | NodeKind::Group
-            | NodeKind::Section
-            | NodeKind::Component
-            | NodeKind::ComponentSet
-            | NodeKind::Instance
-            | NodeKind::Document
-            | NodeKind::Canvas => {
-                if matches!(node.kind, NodeKind::Document | NodeKind::Canvas) {
-                    self.warnings.push(format!(
-                        "node `{id}` ({:?}) projected as frame fallback",
-                        node.kind
-                    ));
-                }
-                let fill = flatten_fills(&node.fills, self.tokens);
-                let radius = extract_radius(&node.corner_radii);
-                let (stack, gap, padding) = self.resolve_container_stack(node);
-                let children = self.project_children(
-                    &node.children,
-                    &occ,
-                    bx,
-                    stack.is_some(),
-                    depth + 1,
-                    active,
-                );
-                LayerJson::Frame {
-                    id,
-                    x,
-                    y,
-                    width,
-                    height,
-                    fill,
-                    radius,
-                    layout: stack,
-                    gap,
-                    padding,
-                    children,
+        source_node_id: &NodeId,
+        canonical_occ: &OccurrenceId,
+        source_occ: &OccurrenceId,
+        parent_occ: Option<&OccurrenceId>,
+        parent_node_id: Option<&NodeId>,
+        in_instance: bool,
+    ) -> Option<LayoutBox> {
+        if let Some(&bx) = self.layout.get(canonical_occ) {
+            return Some(bx);
+        }
+        if source_occ != canonical_occ
+            && let Some(&bx) = self.layout.get(source_occ)
+            && !self.layout_alias_owned_by_other(
+                source_occ,
+                canonical_occ,
+                node,
+                source_node_id,
+                parent_occ,
+                parent_node_id,
+                in_instance,
+            )
+        {
+            return Some(bx);
+        }
+        if let Some(parent) = parent_occ {
+            if let Some(source_id) = &node.source_id {
+                let candidate = parent.child(source_id.as_str());
+                if let Some(&bx) = self.layout.get(&candidate)
+                    && !self.layout_alias_owned_by_other(
+                        &candidate,
+                        canonical_occ,
+                        node,
+                        source_node_id,
+                        parent_occ,
+                        parent_node_id,
+                        in_instance,
+                    )
+                {
+                    return Some(bx);
                 }
             }
+            if source_node_id != &node.id {
+                let by_source = parent.child(source_node_id.as_str());
+                if let Some(&bx) = self.layout.get(&by_source)
+                    && !self.layout_alias_owned_by_other(
+                        &by_source,
+                        canonical_occ,
+                        node,
+                        source_node_id,
+                        parent_occ,
+                        parent_node_id,
+                        in_instance,
+                    )
+                {
+                    return Some(bx);
+                }
+            }
+        }
+        if !in_instance {
+            let id_key = OccurrenceId::new(node.id.as_str());
+            if let Some(&bx) = self.layout.get(&id_key)
+                && !self.layout_alias_owned_by_other(
+                    &id_key,
+                    canonical_occ,
+                    node,
+                    source_node_id,
+                    parent_occ,
+                    parent_node_id,
+                    in_instance,
+                )
+            {
+                return Some(bx);
+            }
+            if let Some(source_id) = &node.source_id {
+                let key = OccurrenceId::from_source(source_id);
+                if let Some(&bx) = self.layout.get(&key)
+                    && !self.layout_alias_owned_by_other(
+                        &key,
+                        canonical_occ,
+                        node,
+                        source_node_id,
+                        parent_occ,
+                        parent_node_id,
+                        in_instance,
+                    )
+                {
+                    return Some(bx);
+                }
+            }
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn project_leaf_layer(
+        &mut self,
+        node: &NodeRecord,
+        source_node_id: &NodeId,
+        id: String,
+        x: Option<f64>,
+        y: Option<f64>,
+        width: f64,
+        height: f64,
+    ) -> LayerJson {
+        match node.kind {
             NodeKind::Rectangle | NodeKind::RoundedRectangle => LayerJson::Rect {
                 id,
                 x,
@@ -770,6 +2692,7 @@ impl Projector<'_> {
                     self.opts
                         .fallback_png_assets
                         .get(&node.id)
+                        .or_else(|| self.opts.fallback_png_assets.get(source_node_id))
                         .map(String::as_str)
                 });
                 if let Some(asset) = candidate.filter(|path| is_valid_asset_path(path)) {
@@ -807,6 +2730,7 @@ impl Projector<'_> {
                     .opts
                     .fallback_png_assets
                     .get(&node.id)
+                    .or_else(|| self.opts.fallback_png_assets.get(source_node_id))
                     .filter(|path| is_valid_asset_path(path))
                 {
                     LayerJson::Image {
@@ -839,35 +2763,333 @@ impl Projector<'_> {
                     }
                 }
             }
+            NodeKind::Frame
+            | NodeKind::Group
+            | NodeKind::Section
+            | NodeKind::Component
+            | NodeKind::ComponentSet
+            | NodeKind::Instance
+            | NodeKind::Document
+            | NodeKind::Canvas => {
+                unreachable!("container kinds are handled before project_leaf_layer")
+            }
         }
     }
 
-    fn count_visible_subtree(&self, node: &NodeRecord, active: &mut HashSet<NodeId>) -> usize {
-        if active.contains(&node.id) {
+    fn count_dropped_child(&mut self, root_input: ChildInput, parent_occ: &OccurrenceId) -> usize {
+        if self.truncation_count_capped || self.work_budget_exhausted {
             return 0;
         }
-        active.insert(node.id.clone());
-        let mut count = 1usize;
-        for child_id in &node.children {
-            if let Some(child) = self.doc.nodes.get(child_id)
-                && child.visible
-            {
-                count += self.count_visible_subtree(child, active);
+        let mut counted = 0usize;
+        let mut visited_occs: HashSet<OccurrenceId> = HashSet::new();
+        let mut visited_doc: HashSet<(usize, NodeId)> = HashSet::new();
+        let initial_scope = match &root_input {
+            ChildInput::Resolved(_) => 0,
+            ChildInput::Doc { instance_depth, .. } => {
+                if *instance_depth == 0 {
+                    0
+                } else {
+                    let scope = self.next_drop_scope_id;
+                    self.next_drop_scope_id = self.next_drop_scope_id.saturating_add(1);
+                    scope
+                }
+            }
+        };
+        let mut first = Some((root_input, parent_occ.clone(), initial_scope));
+        let mut stack: Vec<DropCursorFrame> = Vec::new();
+
+        loop {
+            if self.work_budget_exhausted {
+                self.truncation_count_capped = true;
+                break;
+            }
+            let (item, cur_parent_occ, cur_scope) = if let Some(first_item) = first.take() {
+                first_item
+            } else {
+                let next = {
+                    let Some(top) = stack.last_mut() else {
+                        break;
+                    };
+                    top.cursor
+                        .take_next(
+                            self.doc,
+                            &mut self.remaining_work_steps,
+                            &mut self.work_budget_exhausted,
+                        )
+                        .map(|input| (input, top.parent_occ.clone(), top.scope_id))
+                };
+                match next {
+                    Some(pair) => pair,
+                    None => {
+                        if self.work_budget_exhausted {
+                            self.truncation_count_capped = true;
+                            break;
+                        }
+                        stack.pop();
+                        continue;
+                    }
+                }
+            };
+
+            match item {
+                ChildInput::Resolved(occ) => {
+                    if self.active_cycles.contains(&CycleKey::Occ(occ.clone())) {
+                        continue;
+                    }
+                    if !visited_occs.insert(occ.clone()) {
+                        continue;
+                    }
+                    let Some(expanded) = self.resolved_instances.and_then(|m| m.get(&occ)) else {
+                        continue;
+                    };
+                    if !expanded.effective_node.visible {
+                        continue;
+                    }
+                    if self.remaining_truncation_budget == 0 {
+                        self.truncation_count_capped = true;
+                        break;
+                    }
+                    counted += 1;
+                    self.remaining_truncation_budget -= 1;
+                    if is_container_kind(expanded.effective_node.kind)
+                        && !expanded.children.is_empty()
+                    {
+                        stack.push(DropCursorFrame {
+                            cursor: ChildCursor::new(
+                                ChildSource::Resolved(expanded.children.clone()),
+                                None,
+                            ),
+                            parent_occ: occ,
+                            scope_id: cur_scope,
+                        });
+                    }
+                }
+                ChildInput::Doc {
+                    node_id,
+                    rel_prefix,
+                    rel_id_prefix,
+                    rel_name_prefix,
+                    overrides,
+                    instance_depth,
+                    component_stack,
+                    slot_ctx,
+                } => {
+                    let Some(raw) = self.doc.nodes.get(&node_id) else {
+                        continue;
+                    };
+                    let canonical_occ = cur_parent_occ.child(raw.id.as_str());
+                    if let Some(expanded) = self.lookup_resolved_instance(
+                        raw,
+                        &canonical_occ,
+                        Some(&cur_parent_occ),
+                        instance_depth,
+                    ) {
+                        let occ = expanded.occurrence_id.clone();
+                        if self.active_cycles.contains(&CycleKey::Occ(occ.clone()))
+                            || !visited_occs.insert(occ.clone())
+                            || !expanded.effective_node.visible
+                        {
+                            continue;
+                        }
+                        if self.remaining_truncation_budget == 0 {
+                            self.truncation_count_capped = true;
+                            break;
+                        }
+                        counted += 1;
+                        self.remaining_truncation_budget -= 1;
+                        if is_container_kind(expanded.effective_node.kind)
+                            && !expanded.children.is_empty()
+                        {
+                            stack.push(DropCursorFrame {
+                                cursor: ChildCursor::new(
+                                    ChildSource::Resolved(expanded.children.clone()),
+                                    None,
+                                ),
+                                parent_occ: occ,
+                                scope_id: cur_scope,
+                            });
+                        }
+                        continue;
+                    }
+                    if self.active_cycles.contains(&CycleKey::Node(raw.id.clone())) {
+                        continue;
+                    }
+                    if !visited_doc.insert((cur_scope, raw.id.clone())) {
+                        continue;
+                    }
+                    if !effective_visible_with_overrides(
+                        raw,
+                        &rel_prefix,
+                        &rel_id_prefix,
+                        &rel_name_prefix,
+                        &overrides,
+                    ) {
+                        continue;
+                    }
+                    if self.remaining_truncation_budget == 0 {
+                        self.truncation_count_capped = true;
+                        break;
+                    }
+                    counted += 1;
+                    self.remaining_truncation_budget -= 1;
+                    if !is_container_kind(raw.kind) {
+                        continue;
+                    }
+
+                    let (rel_path, rel_id_path, rel_name_path) =
+                        compute_rel_paths(raw, &rel_prefix, &rel_id_prefix, &rel_name_prefix);
+
+                    if raw.kind == NodeKind::Instance && raw.component_id.is_some() {
+                        let mut eff_stub = raw.clone();
+                        let (child_source, trailing_slots, started_inst) = self
+                            .build_doc_child_source(
+                                &mut eff_stub,
+                                false,
+                                &rel_path,
+                                &rel_id_path,
+                                &rel_name_path,
+                                &overrides,
+                                instance_depth,
+                                &component_stack,
+                                slot_ctx.as_ref(),
+                                false,
+                            );
+                        let next_scope = if started_inst {
+                            let s = self.next_drop_scope_id;
+                            self.next_drop_scope_id = self.next_drop_scope_id.saturating_add(1);
+                            s
+                        } else {
+                            cur_scope
+                        };
+                        if !child_source.is_empty() || trailing_slots.is_some() {
+                            stack.push(DropCursorFrame {
+                                cursor: ChildCursor::new(child_source, trailing_slots),
+                                parent_occ: canonical_occ,
+                                scope_id: next_scope,
+                            });
+                        }
+                    } else if !raw.children.is_empty() {
+                        stack.push(DropCursorFrame {
+                            cursor: ChildCursor::new(
+                                ChildSource::Doc {
+                                    child_ids: raw.children.clone(),
+                                    rel_prefix: rel_path,
+                                    rel_id_prefix: rel_id_path,
+                                    rel_name_prefix: rel_name_path,
+                                    overrides: Rc::clone(&overrides),
+                                    instance_depth,
+                                    component_stack: Rc::clone(&component_stack),
+                                    slot_ctx,
+                                },
+                                None,
+                            ),
+                            parent_occ: canonical_occ,
+                            scope_id: cur_scope,
+                        });
+                    }
+                }
             }
         }
-        active.remove(&node.id);
-        count
+
+        counted
     }
 }
 
-fn collect_artboard_ids(doc: &AkDesignDocument) -> Vec<NodeId> {
+struct ArtboardScanFrame<'a> {
+    children: &'a [NodeId],
+    next_index: usize,
+    pushed_segment: bool,
+}
+
+fn canonical_occ_from_parents(doc: &AkDesignDocument, node_id: &NodeId) -> OccurrenceId {
+    let mut segments: Vec<&str> = Vec::new();
+    let mut visited: HashSet<&NodeId> = HashSet::new();
+    let mut current = Some(node_id);
+    while let Some(cid) = current {
+        if segments.len() >= MAX_TRAVERSAL_STEPS || !visited.insert(cid) {
+            break;
+        }
+        let Some(node) = doc.nodes.get(cid) else {
+            break;
+        };
+        segments.push(node.id.as_str());
+        current = node.parent.as_ref();
+    }
+    segments.reverse();
+    OccurrenceId::new(segments.join("/"))
+}
+
+fn collect_artboard_ids(doc: &AkDesignDocument) -> Vec<(NodeId, OccurrenceId)> {
     let mut artboards = Vec::new();
     let mut seen = HashSet::new();
+    let mut visited: HashSet<&NodeId> = HashSet::new();
+    let mut path_segments: Vec<&str> = Vec::new();
+    let mut remaining_steps = MAX_TRAVERSAL_STEPS;
 
     for page in &doc.pages {
-        let mut active = HashSet::new();
-        for root_id in &page.root_children {
-            collect_artboards_from_root(doc, root_id, &mut artboards, &mut seen, &mut active);
+        if remaining_steps == 0 {
+            break;
+        }
+        path_segments.clear();
+        let mut stack = vec![ArtboardScanFrame {
+            children: page.root_children.as_slice(),
+            next_index: 0,
+            pushed_segment: false,
+        }];
+        loop {
+            let next = {
+                let Some(top) = stack.last_mut() else {
+                    break;
+                };
+                if remaining_steps == 0 || top.next_index >= top.children.len() {
+                    None
+                } else {
+                    let slice = top.children;
+                    let child_id = &slice[top.next_index];
+                    top.next_index += 1;
+                    remaining_steps -= 1;
+                    Some(child_id)
+                }
+            };
+            let Some(node_id) = next else {
+                if let Some(popped) = stack.pop()
+                    && popped.pushed_segment
+                {
+                    path_segments.pop();
+                }
+                continue;
+            };
+            if !visited.insert(node_id) {
+                continue;
+            }
+            let Some(node) = doc.nodes.get(node_id) else {
+                continue;
+            };
+            if !node.visible {
+                continue;
+            }
+            if node.is_artboard {
+                if seen.insert(node.id.clone()) {
+                    let occ = if path_segments.is_empty() {
+                        OccurrenceId::new(node.id.as_str())
+                    } else {
+                        let mut joined = path_segments.join("/");
+                        joined.push('/');
+                        joined.push_str(node.id.as_str());
+                        OccurrenceId::new(joined)
+                    };
+                    artboards.push((node.id.clone(), occ));
+                }
+                continue;
+            }
+            if !node.children.is_empty() {
+                path_segments.push(node.id.as_str());
+                stack.push(ArtboardScanFrame {
+                    children: node.children.as_slice(),
+                    next_index: 0,
+                    pushed_segment: true,
+                });
+            }
         }
     }
     if !artboards.is_empty() {
@@ -876,7 +3098,8 @@ fn collect_artboard_ids(doc: &AkDesignDocument) -> Vec<NodeId> {
 
     for node in doc.nodes.values() {
         if node.visible && node.is_artboard && seen.insert(node.id.clone()) {
-            artboards.push(node.id.clone());
+            let occ = canonical_occ_from_parents(doc, &node.id);
+            artboards.push((node.id.clone(), occ));
         }
     }
     if !artboards.is_empty() {
@@ -891,17 +3114,18 @@ fn collect_artboard_ids(doc: &AkDesignDocument) -> Vec<NodeId> {
             if !node.visible {
                 continue;
             }
+            let root_occ = OccurrenceId::new(node.id.as_str());
             if matches!(node.kind, NodeKind::Document | NodeKind::Canvas) {
                 for nested_id in &node.children {
                     if let Some(nested) = doc.nodes.get(nested_id)
                         && nested.visible
                         && seen.insert(nested.id.clone())
                     {
-                        artboards.push(nested.id.clone());
+                        artboards.push((nested.id.clone(), root_occ.child(nested.id.as_str())));
                     }
                 }
             } else if seen.insert(node.id.clone()) {
-                artboards.push(node.id.clone());
+                artboards.push((node.id.clone(), root_occ));
             }
         }
     }
@@ -915,87 +3139,10 @@ fn collect_artboard_ids(doc: &AkDesignDocument) -> Vec<NodeId> {
             && !matches!(node.kind, NodeKind::Document | NodeKind::Canvas)
             && seen.insert(node.id.clone())
         {
-            artboards.push(node.id.clone());
+            artboards.push((node.id.clone(), OccurrenceId::new(node.id.as_str())));
         }
     }
     artboards
-}
-
-fn collect_artboards_from_root(
-    doc: &AkDesignDocument,
-    node_id: &NodeId,
-    artboards: &mut Vec<NodeId>,
-    seen: &mut HashSet<NodeId>,
-    active: &mut HashSet<NodeId>,
-) {
-    let Some(node) = doc.nodes.get(node_id) else {
-        return;
-    };
-    if !node.visible || !active.insert(node.id.clone()) {
-        return;
-    }
-    if node.is_artboard {
-        if seen.insert(node.id.clone()) {
-            artboards.push(node.id.clone());
-        }
-        active.remove(&node.id);
-        return;
-    }
-    if matches!(node.kind, NodeKind::Document | NodeKind::Canvas) || !node.children.is_empty() {
-        for child_id in &node.children {
-            collect_artboards_from_root(doc, child_id, artboards, seen, active);
-        }
-    }
-    active.remove(&node.id);
-}
-
-fn lookup_layout(
-    layout: &BTreeMap<OccurrenceId, LayoutBox>,
-    node: &NodeRecord,
-    parent_occ: Option<&OccurrenceId>,
-) -> (OccurrenceId, Option<LayoutBox>) {
-    let default_occ = match parent_occ {
-        Some(parent) => {
-            let segment = node
-                .source_id
-                .as_ref()
-                .map(SourceId::as_str)
-                .unwrap_or_else(|| node.id.as_str());
-            parent.child(segment)
-        }
-        None => node
-            .source_id
-            .as_ref()
-            .map(OccurrenceId::from_source)
-            .unwrap_or_else(|| OccurrenceId::new(node.id.as_str())),
-    };
-
-    if let Some(bx) = layout.get(&default_occ) {
-        return (default_occ, Some(*bx));
-    }
-    if let Some(parent) = parent_occ {
-        if let Some(source_id) = &node.source_id {
-            let candidate = parent.child(source_id.as_str());
-            if let Some(bx) = layout.get(&candidate) {
-                return (candidate, Some(*bx));
-            }
-        }
-        let candidate = parent.child(node.id.as_str());
-        if let Some(bx) = layout.get(&candidate) {
-            return (candidate, Some(*bx));
-        }
-    }
-    if let Some(source_id) = &node.source_id {
-        let key = OccurrenceId::from_source(source_id);
-        if let Some(bx) = layout.get(&key) {
-            return (key, Some(*bx));
-        }
-    }
-    let id_key = OccurrenceId::new(node.id.as_str());
-    if let Some(bx) = layout.get(&id_key) {
-        return (id_key, Some(*bx));
-    }
-    (default_occ, None)
 }
 
 fn extract_tokens(
@@ -1029,7 +3176,7 @@ fn extract_tokens(
             let mut visited = HashSet::new();
             visited.insert((col_key.clone(), var_key.clone()));
             let Some(resolved) =
-                resolve_variable_value(doc, raw_value, active_mode, &mut visited, 0, warnings)
+                resolve_variable_value(doc, raw_value, active_mode, &mut visited, warnings)
             else {
                 continue;
             };
@@ -1201,41 +3348,43 @@ fn find_mode_key(collection: &VariableCollection, target: &str) -> Option<String
 
 fn resolve_variable_value<'a>(
     doc: &'a AkDesignDocument,
-    value: &'a VariableValue,
+    mut current: &'a VariableValue,
     active_mode: Option<&str>,
     visited: &mut HashSet<(String, String)>,
-    depth: usize,
     warnings: &mut Vec<String>,
 ) -> Option<&'a VariableValue> {
-    let VariableValue::Alias { collection, name } = value else {
-        return Some(value);
-    };
-    if depth >= MAX_ALIAS_DEPTH {
-        warnings.push(format!(
-            "variable alias `{collection}.{name}` exceeded max resolution depth {MAX_ALIAS_DEPTH}"
-        ));
-        return None;
+    let mut depth = 0usize;
+    loop {
+        let VariableValue::Alias { collection, name } = current else {
+            return Some(current);
+        };
+        if depth >= MAX_ALIAS_DEPTH {
+            warnings.push(format!(
+                "variable alias `{collection}.{name}` exceeded max resolution depth {MAX_ALIAS_DEPTH}"
+            ));
+            return None;
+        }
+        let (col_key, col) = doc
+            .collections
+            .get_key_value(collection)
+            .or_else(|| doc.collections.iter().find(|(_, c)| c.name == *collection))?;
+        let (var_key, var_def) = col
+            .variables
+            .get_key_value(name)
+            .or_else(|| col.variables.iter().find(|(_, v)| v.name == *name))?;
+        if !visited.insert((col_key.clone(), var_key.clone())) {
+            warnings.push(format!(
+                "detected cyclic variable alias referencing `{collection}.{name}`"
+            ));
+            return None;
+        }
+        let mode_key = pick_mode_key(col, active_mode)?;
+        current = var_def
+            .values_by_mode
+            .get(&mode_key)
+            .or_else(|| var_def.values_by_mode.values().next())?;
+        depth += 1;
     }
-    let (col_key, col) = doc
-        .collections
-        .get_key_value(collection)
-        .or_else(|| doc.collections.iter().find(|(_, c)| c.name == *collection))?;
-    let (var_key, var_def) = col
-        .variables
-        .get_key_value(name)
-        .or_else(|| col.variables.iter().find(|(_, v)| v.name == *name))?;
-    if !visited.insert((col_key.clone(), var_key.clone())) {
-        warnings.push(format!(
-            "detected cyclic variable alias referencing `{collection}.{name}`"
-        ));
-        return None;
-    }
-    let mode_key = pick_mode_key(col, active_mode)?;
-    let next = var_def
-        .values_by_mode
-        .get(&mode_key)
-        .or_else(|| var_def.values_by_mode.values().next())?;
-    resolve_variable_value(doc, next, active_mode, visited, depth + 1, warnings)
 }
 
 fn flatten_fills(fills: &[Paint], tokens: &TokenTable) -> Option<String> {
@@ -1273,18 +3422,21 @@ fn color_to_valid_hex(color: ColorRgba) -> Option<String> {
     Some(color.to_hex_string())
 }
 
-fn uniform_padding(al: &crate::ir::AutoLayout) -> f64 {
-    let t = f64::from(al.padding.top);
-    let r = f64::from(al.padding.right);
-    let b = f64::from(al.padding.bottom);
-    let l = f64::from(al.padding.left);
+fn uniform_padding_strict(p: &Padding) -> Option<f64> {
+    let t = f64::from(p.top);
+    let r = f64::from(p.right);
+    let b = f64::from(p.bottom);
+    let l = f64::from(p.left);
     if !t.is_finite() || !r.is_finite() || !b.is_finite() || !l.is_finite() {
-        return 0.0;
+        return None;
     }
-    if t == r && r == b && b == l {
-        t
+    if t < 0.0 || r < 0.0 || b < 0.0 || l < 0.0 {
+        return None;
+    }
+    if (t - r).abs() < 1e-4 && (t - b).abs() < 1e-4 && (t - l).abs() < 1e-4 {
+        Some(clamp_extent(t))
     } else {
-        (t + r + b + l) / 4.0
+        None
     }
 }
 
@@ -1592,6 +3744,47 @@ struct ValidatorState<'a> {
     total_layers: usize,
 }
 
+struct ValidateCursor<'a> {
+    items: &'a [Value],
+    next_index: usize,
+    stacked: bool,
+    depth: usize,
+    parent_at: String,
+}
+
+fn push_validate_cursor<'a>(
+    stack: &mut Vec<ValidateCursor<'a>>,
+    obj: &'a Map<String, Value>,
+    stacked: bool,
+    depth: usize,
+    at: &str,
+) -> DesignResult<()> {
+    let Some(value) = obj.get("children") else {
+        return Ok(());
+    };
+    if value.is_null() {
+        return Ok(());
+    }
+    let array = value.as_array().ok_or_else(|| {
+        validation_err(format!("invalid design at {at}: children must be an array"))
+    })?;
+    if !array.is_empty() && depth > MAX_INSPECTOR_DEPTH {
+        return Err(validation_err(format!(
+            "invalid design at {at}: depth exceeds {MAX_INSPECTOR_DEPTH}"
+        )));
+    }
+    if !array.is_empty() {
+        stack.push(ValidateCursor {
+            items: array.as_slice(),
+            next_index: 0,
+            stacked,
+            depth,
+            parent_at: at.to_owned(),
+        });
+    }
+    Ok(())
+}
+
 impl ValidatorState<'_> {
     fn validate_artboard(&mut self, value: &Value, index: usize) -> DesignResult<()> {
         let at = format!("artboards[{index}]");
@@ -1624,43 +3817,51 @@ impl ValidatorState<'_> {
         let stacked = validate_stack(obj, &at)?;
         let _ = optional_extent(obj, "gap", &at)?;
         let _ = optional_extent(obj, "padding", &at)?;
-        self.validate_children(obj, stacked, 1, &at)
-    }
-
-    fn validate_children(
-        &mut self,
-        obj: &Map<String, Value>,
-        stacked: bool,
-        depth: usize,
-        at: &str,
-    ) -> DesignResult<()> {
-        let Some(value) = obj.get("children") else {
-            return Ok(());
-        };
-        if value.is_null() {
-            return Ok(());
-        }
-        let array = value.as_array().ok_or_else(|| {
-            validation_err(format!("invalid design at {at}: children must be an array"))
-        })?;
-        for (index, item) in array.iter().enumerate() {
-            if depth > MAX_INSPECTOR_DEPTH {
-                return Err(validation_err(format!(
-                    "invalid design at {at}: depth exceeds {MAX_INSPECTOR_DEPTH}"
-                )));
-            }
-            let child_at = format!("{at}.children[{index}]");
-            self.validate_layer(item, stacked, depth, &child_at)?;
+        let mut stack: Vec<ValidateCursor<'_>> = Vec::new();
+        let mut remaining_steps = MAX_TRAVERSAL_STEPS;
+        push_validate_cursor(&mut stack, obj, stacked, 1, &at)?;
+        loop {
+            let next = {
+                let Some(top) = stack.last_mut() else {
+                    break;
+                };
+                if top.next_index >= top.items.len() {
+                    None
+                } else {
+                    if remaining_steps == 0 {
+                        return Err(validation_err(format!(
+                            "invalid design at {}: traversal exceeded {MAX_TRAVERSAL_STEPS} steps",
+                            top.parent_at
+                        )));
+                    }
+                    remaining_steps -= 1;
+                    let slice = top.items;
+                    let idx = top.next_index;
+                    top.next_index += 1;
+                    Some((
+                        &slice[idx],
+                        top.stacked,
+                        top.depth,
+                        format!("{}.children[{idx}]", top.parent_at),
+                    ))
+                }
+            };
+            let Some((item, item_stacked, item_depth, item_at)) = next else {
+                stack.pop();
+                continue;
+            };
+            self.validate_layer_iterative(item, item_stacked, item_depth, &item_at, &mut stack)?;
         }
         Ok(())
     }
 
-    fn validate_layer(
+    fn validate_layer_iterative<'v>(
         &mut self,
-        value: &Value,
+        value: &'v Value,
         stacked: bool,
         depth: usize,
         at: &str,
+        stack: &mut Vec<ValidateCursor<'v>>,
     ) -> DesignResult<()> {
         self.total_layers += 1;
         if self.total_layers > MAX_NODES {
@@ -1707,7 +3908,7 @@ impl ValidatorState<'_> {
                 let child_stacked = validate_stack(obj, id)?;
                 let _ = optional_extent(obj, "gap", id)?;
                 let _ = optional_extent(obj, "padding", id)?;
-                self.validate_children(obj, child_stacked, depth + 1, id)
+                push_validate_cursor(stack, obj, child_stacked, depth + 1, id)
             }
             "rect" => {
                 reject_unknown(

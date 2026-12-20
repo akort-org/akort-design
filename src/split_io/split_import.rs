@@ -3,8 +3,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::error::{DesignError, DesignResult};
 use crate::fs::FileDigest;
 use crate::ir::{
-    AkDesignDocument, AssetStore, EditPlan, ModuleKind, NodeId, NodeKind, PageMeta, ParsedModule,
-    PlannedFileWrite, ProjectManifest, UseDecl,
+    AkDesignDocument, AssetSnapshot, AssetStore, EditPlan, ModuleKind, NodeId, NodeKind,
+    NodeRecord, OverrideValue, PageMeta, Paint, PaintKind, ParsedModule, PlannedFileWrite,
+    PreservedFigData, ProjectManifest, UseDecl,
 };
 use crate::split_io::{
     check_source_size, disambiguate_filename, module_alias_from_path, node_uses_tokens_or_styles,
@@ -45,7 +46,12 @@ pub fn plan_single_file_import(
         });
     }
 
-    append_asset_writes(assets, existing_digests, &mut writes)?;
+    append_asset_writes(
+        assets,
+        doc.preserved.as_ref(),
+        existing_digests,
+        &mut writes,
+    )?;
     writes.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
 
     Ok(EditPlan {
@@ -103,6 +109,7 @@ pub fn split_import_with_digests(
     let ordered_node_ids = discover_traversal_order(doc);
     let mut component_roots = Vec::new();
     let mut artboard_roots = Vec::new();
+    let mut promoted_section_components: BTreeMap<NodeId, NodeId> = BTreeMap::new();
     for node_id in &ordered_node_ids {
         let Some(node) = doc.nodes.get(node_id) else {
             continue;
@@ -110,9 +117,15 @@ pub fn split_import_with_digests(
         if has_extracted_ancestor(doc, node_id) {
             continue;
         }
-        if matches!(node.kind, NodeKind::Component | NodeKind::ComponentSet) {
+        if should_extract_component(doc, node_id) {
+            if !is_top_level_on_page(doc, node_id)
+                && let Some(parent_id) = &node.parent
+                && doc.nodes.contains_key(parent_id)
+            {
+                promoted_section_components.insert(node_id.clone(), parent_id.clone());
+            }
             component_roots.push(node_id.clone());
-        } else if node.is_artboard {
+        } else if node.is_artboard && is_top_level_on_page(doc, node_id) {
             artboard_roots.push(node_id.clone());
         }
     }
@@ -145,7 +158,11 @@ pub fn split_import_with_digests(
                 if let Some(sid) = &node.source_id {
                     source_to_module.insert(sid.as_str().to_owned(), rel_path.clone());
                 }
-                mod_nodes.insert(id, node.clone());
+                let mut cloned = node.clone();
+                if id == root_id {
+                    cloned.parent = None;
+                }
+                mod_nodes.insert(id, cloned);
             }
         }
         modules.insert(
@@ -193,7 +210,11 @@ pub fn split_import_with_digests(
                 if let Some(sid) = &node.source_id {
                     source_to_module.insert(sid.as_str().to_owned(), rel_path.clone());
                 }
-                mod_nodes.insert(id, node.clone());
+                let mut cloned = node.clone();
+                if id == root_id {
+                    cloned.parent = None;
+                }
+                mod_nodes.insert(id, cloned);
             }
         }
         modules.insert(
@@ -314,6 +335,29 @@ pub fn split_import_with_digests(
         }
     }
 
+    if !promoted_section_components.is_empty() {
+        let mut listed_roots: BTreeSet<NodeId> = modules
+            .values()
+            .flat_map(|m| m.document.pages.iter())
+            .flat_map(|p| p.root_children.iter().cloned())
+            .collect();
+        for (comp_id, former_parent_id) in &promoted_section_components {
+            if let Some(parent_mod_path) = node_to_module.get(former_parent_id).cloned()
+                && let Some(parent_mod) = modules.get_mut(&parent_mod_path)
+            {
+                if let Some(former_parent) = parent_mod.document.nodes.get_mut(former_parent_id) {
+                    former_parent.children.retain(|c| c != comp_id);
+                }
+                if parent_mod.kind == ModuleKind::Page
+                    && listed_roots.insert(comp_id.clone())
+                    && let Some(page) = parent_mod.document.pages.first_mut()
+                {
+                    page.root_children.push(comp_id.clone());
+                }
+            }
+        }
+    }
+
     for (key, entry) in &doc.code_connect {
         let target_path = node_to_module
             .get(&NodeId::new(entry.node_id.clone()))
@@ -342,6 +386,8 @@ pub fn split_import_with_digests(
         } else {
             doc.name.clone()
         },
+        color_profile: Some(doc.color_profile),
+        pages: page_paths.clone(),
         ..Default::default()
     };
     let manifest_toml = toml::to_string_pretty(&manifest)
@@ -372,7 +418,12 @@ pub fn split_import_with_digests(
         });
     }
 
-    append_asset_writes(assets, existing_digests, &mut writes)?;
+    append_asset_writes(
+        assets,
+        doc.preserved.as_ref(),
+        existing_digests,
+        &mut writes,
+    )?;
     writes.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
 
     Ok(EditPlan {
@@ -401,36 +452,185 @@ fn validate_file_stem(stem: &str) -> DesignResult<()> {
     Ok(())
 }
 
+pub(crate) fn is_top_level_on_page(doc: &AkDesignDocument, node_id: &NodeId) -> bool {
+    match doc.nodes.get(node_id).and_then(|n| n.parent.as_ref()) {
+        None => true,
+        Some(parent_id) => match doc.nodes.get(parent_id) {
+            None => true,
+            Some(parent) => matches!(parent.kind, NodeKind::Canvas | NodeKind::Document),
+        },
+    }
+}
+
+pub(crate) fn is_instanced_outside_page_container(
+    doc: &AkDesignDocument,
+    comp_root_id: &NodeId,
+) -> bool {
+    let Some(comp_root) = doc.nodes.get(comp_root_id) else {
+        return false;
+    };
+    let mut target_ids: BTreeSet<&NodeId> = BTreeSet::from([comp_root_id]);
+    if comp_root.kind == NodeKind::ComponentSet {
+        let mut stack: Vec<&NodeId> = comp_root.children.iter().collect();
+        let mut seen: BTreeSet<&NodeId> = BTreeSet::from([comp_root_id]);
+        while let Some(desc_id) = stack.pop() {
+            if !seen.insert(desc_id) {
+                continue;
+            }
+            if let Some(desc) = doc.nodes.get(desc_id) {
+                if desc.kind == NodeKind::Component {
+                    target_ids.insert(desc_id);
+                }
+                for child_id in &desc.children {
+                    stack.push(child_id);
+                }
+            }
+        }
+    }
+
+    let mut target_keys: BTreeSet<&str> = BTreeSet::new();
+    for &tid in &target_ids {
+        target_keys.insert(tid.as_str());
+        if let Some(node) = doc.nodes.get(tid) {
+            if let Some(sid) = &node.source_id {
+                target_keys.insert(sid.as_str());
+            }
+            if !node.name.is_empty() {
+                target_keys.insert(node.name.as_str());
+            }
+        }
+    }
+
+    for (inst_id, inst) in &doc.nodes {
+        if inst.kind != NodeKind::Instance {
+            continue;
+        }
+        let Some(comp_ref) = &inst.component_id else {
+            continue;
+        };
+        let raw = comp_ref.as_str();
+        let matches_target = target_keys.contains(raw)
+            || raw
+                .split_once("::")
+                .or_else(|| raw.split_once('.'))
+                .is_some_and(|(_, sym)| target_keys.contains(sym));
+        if !matches_target {
+            continue;
+        }
+
+        let mut ancestors: Vec<&NodeId> = Vec::new();
+        let mut visited: BTreeSet<&NodeId> = BTreeSet::from([inst_id]);
+        let mut cur = inst.parent.as_ref();
+        let mut inside_self = false;
+        while let Some(anc_id) = cur {
+            if anc_id == comp_root_id {
+                inside_self = true;
+                break;
+            }
+            if !visited.insert(anc_id) {
+                break;
+            }
+            ancestors.push(anc_id);
+            cur = doc.nodes.get(anc_id).and_then(|n| n.parent.as_ref());
+        }
+        if inside_self {
+            continue;
+        }
+
+        let external_container = ancestors.into_iter().any(|anc_id| {
+            doc.nodes.get(anc_id).is_some_and(|anc| {
+                (anc.is_artboard && is_top_level_on_page(doc, anc_id))
+                    || matches!(anc.kind, NodeKind::Component | NodeKind::ComponentSet)
+            })
+        });
+        if external_container {
+            return true;
+        }
+    }
+
+    false
+}
+
+pub(crate) fn should_extract_component(doc: &AkDesignDocument, node_id: &NodeId) -> bool {
+    let Some(node) = doc.nodes.get(node_id) else {
+        return false;
+    };
+    if !matches!(node.kind, NodeKind::Component | NodeKind::ComponentSet) {
+        return false;
+    }
+    is_top_level_on_page(doc, node_id) || is_instanced_outside_page_container(doc, node_id)
+}
+
+pub(crate) fn is_canonical_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+pub(crate) fn resolve_canonical_asset_sha256(
+    key: &str,
+    bytes: &[u8],
+    meta: Option<&AssetSnapshot>,
+    preserved: Option<&PreservedFigData>,
+) -> DesignResult<String> {
+    if key.is_empty()
+        || key.contains('/')
+        || key.contains('\\')
+        || key.contains("..")
+        || key.contains('\0')
+    {
+        return Err(DesignError::Validation(format!(
+            "unsafe asset hash `{key}` in AssetStore"
+        )));
+    }
+    if let Some(mapped) = preserved.and_then(|p| p.asset_wire_to_sha256.get(key))
+        && is_canonical_sha256(mapped)
+    {
+        return Ok(mapped.clone());
+    }
+    if let Some(snapshot) = meta
+        && is_canonical_sha256(&snapshot.sha256)
+    {
+        return Ok(snapshot.sha256.clone());
+    }
+    if is_canonical_sha256(key) {
+        return Ok(key.to_owned());
+    }
+    Ok(crate::linker::sha256_hex(bytes))
+}
+
+pub(crate) fn sanitized_asset_ext(meta: Option<&AssetSnapshot>) -> &str {
+    let raw_ext = meta.map_or("bin", |m| m.ext.trim_start_matches('.'));
+    if !raw_ext.is_empty()
+        && raw_ext
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        raw_ext
+    } else {
+        "bin"
+    }
+}
+
 fn append_asset_writes(
     assets: &AssetStore,
+    preserved: Option<&PreservedFigData>,
     existing_digests: &BTreeMap<String, FileDigest>,
     writes: &mut Vec<PlannedFileWrite>,
 ) -> DesignResult<()> {
-    for (sha256, bytes) in &assets.blobs {
-        if sha256.is_empty()
-            || sha256.contains('/')
-            || sha256.contains('\\')
-            || sha256.contains("..")
-            || sha256.contains('\0')
-        {
-            return Err(DesignError::Validation(format!(
-                "unsafe asset hash `{sha256}` in AssetStore"
-            )));
+    let mut seen_paths: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    for (key, bytes) in &assets.blobs {
+        let meta = assets.meta.get(key);
+        let canonical_sha = resolve_canonical_asset_sha256(key, bytes, meta, preserved)?;
+        let ext = sanitized_asset_ext(meta);
+        let rel_path = format!("assets/{canonical_sha}.{ext}");
+        if let Some(prev) = seen_paths.get(&rel_path) {
+            if prev != bytes {
+                return Err(DesignError::Validation(format!(
+                    "conflicting assets map to canonical path `{rel_path}`"
+                )));
+            }
+            continue;
         }
-        let raw_ext = assets
-            .meta
-            .get(sha256)
-            .map_or("bin", |m| m.ext.trim_start_matches('.'));
-        let ext = if !raw_ext.is_empty()
-            && raw_ext
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        {
-            raw_ext
-        } else {
-            "bin"
-        };
-        let rel_path = format!("assets/{sha256}.{ext}");
+        seen_paths.insert(rel_path.clone(), bytes.clone());
         writes.push(PlannedFileWrite {
             precondition: precondition_for(&rel_path, existing_digests),
             rel_path,
@@ -472,7 +672,7 @@ fn dfs_order(
     }
 }
 
-fn has_extracted_ancestor(doc: &AkDesignDocument, node_id: &NodeId) -> bool {
+pub(crate) fn has_extracted_ancestor(doc: &AkDesignDocument, node_id: &NodeId) -> bool {
     let mut visited = BTreeSet::new();
     let mut current = doc.nodes.get(node_id).and_then(|n| n.parent.as_ref());
     while let Some(parent_id) = current {
@@ -482,10 +682,8 @@ fn has_extracted_ancestor(doc: &AkDesignDocument, node_id: &NodeId) -> bool {
         let Some(parent_node) = doc.nodes.get(parent_id) else {
             break;
         };
-        if matches!(
-            parent_node.kind,
-            NodeKind::Component | NodeKind::ComponentSet
-        ) || parent_node.is_artboard
+        if (parent_node.is_artboard && is_top_level_on_page(doc, parent_id))
+            || should_extract_component(doc, parent_id)
         {
             return true;
         }
@@ -569,6 +767,131 @@ fn map_nodes_to_pages(
     out
 }
 
+pub(crate) const SYMBOL_ONLY_PAGE_ALIAS_PREFIX: &str = "ref_";
+
+pub(crate) fn qualify_token_ref(
+    raw: &str,
+    tok_alias: &str,
+    known_aliases: &BTreeSet<String>,
+    token_collections: &BTreeSet<String>,
+) -> String {
+    let clean = raw.strip_prefix('$').unwrap_or(raw);
+    if clean.is_empty() {
+        return String::new();
+    }
+    let starts_with_collection = |candidate: &str| {
+        token_collections.iter().any(|col| {
+            candidate
+                .strip_prefix(col.as_str())
+                .is_some_and(|r| r.starts_with('.'))
+        })
+    };
+    let already_aliased = known_aliases.iter().any(|alias| {
+        clean
+            .strip_prefix(alias.as_str())
+            .and_then(|r| r.strip_prefix('.'))
+            .is_some_and(|rest| !starts_with_collection(clean) || starts_with_collection(rest))
+    });
+    if already_aliased {
+        return clean.to_owned();
+    }
+    format!("{tok_alias}.{clean}")
+}
+
+pub(crate) fn qualify_style_ref(
+    raw: &str,
+    tok_alias: &str,
+    known_aliases: &BTreeSet<String>,
+) -> String {
+    let clean = raw.strip_prefix('@').unwrap_or(raw);
+    if clean.is_empty() {
+        return String::new();
+    }
+    if known_aliases
+        .iter()
+        .any(|alias| clean.starts_with(&format!("{alias}.")))
+    {
+        return clean.to_owned();
+    }
+    let prefix = format!("{tok_alias}.");
+    if clean.starts_with(&prefix) {
+        clean.to_owned()
+    } else {
+        format!("{prefix}{clean}")
+    }
+}
+
+fn qualify_paint_tokens(
+    paint: &mut Paint,
+    tok_alias: &str,
+    known_aliases: &BTreeSet<String>,
+    token_collections: &BTreeSet<String>,
+) {
+    match &mut paint.kind {
+        PaintKind::Solid { token_ref, .. } => {
+            if let Some(tok) = token_ref {
+                *tok = qualify_token_ref(tok, tok_alias, known_aliases, token_collections);
+            }
+        }
+        PaintKind::GradientLinear { stops, .. }
+        | PaintKind::GradientRadial { stops, .. }
+        | PaintKind::GradientAngular { stops, .. }
+        | PaintKind::GradientDiamond { stops, .. } => {
+            for stop in stops {
+                if let Some(tok) = &mut stop.token_ref {
+                    *tok = qualify_token_ref(tok, tok_alias, known_aliases, token_collections);
+                }
+            }
+        }
+        PaintKind::Image { .. }
+        | PaintKind::Pattern { .. }
+        | PaintKind::Video { .. }
+        | PaintKind::Custom { .. } => {}
+    }
+}
+
+pub(crate) fn qualify_node_tokens_and_styles(
+    node: &mut NodeRecord,
+    tok_alias: &str,
+    known_aliases: &BTreeSet<String>,
+    token_collections: &BTreeSet<String>,
+) {
+    for val in node.variable_bindings.fields.values_mut() {
+        *val = qualify_token_ref(val, tok_alias, known_aliases, token_collections);
+    }
+    for paint in &mut node.fills {
+        qualify_paint_tokens(paint, tok_alias, known_aliases, token_collections);
+    }
+    for stroke in &mut node.strokes {
+        qualify_paint_tokens(
+            &mut stroke.paint,
+            tok_alias,
+            known_aliases,
+            token_collections,
+        );
+    }
+    if let Some(text) = &mut node.text {
+        if let Some(tok) = &mut text.default_style.color_token {
+            *tok = qualify_token_ref(tok, tok_alias, known_aliases, token_collections);
+        }
+        for run in &mut text.runs {
+            if let Some(tok) = &mut run.style.color_token {
+                *tok = qualify_token_ref(tok, tok_alias, known_aliases, token_collections);
+            }
+        }
+    }
+    for ov in &mut node.instance_overrides {
+        if let OverrideValue::Fills(paints) = &mut ov.value {
+            for paint in paints {
+                qualify_paint_tokens(paint, tok_alias, known_aliases, token_collections);
+            }
+        }
+    }
+    for style_val in node.style_refs.values_mut() {
+        *style_val = qualify_style_ref(style_val, tok_alias, known_aliases);
+    }
+}
+
 pub(crate) fn wire_module_uses(
     modules: &mut BTreeMap<String, ParsedModule>,
     node_to_module: &BTreeMap<NodeId, String>,
@@ -576,6 +899,19 @@ pub(crate) fn wire_module_uses(
     has_tokens: bool,
 ) {
     let component_name_to_module = build_component_name_index(modules);
+    let token_collections: BTreeSet<String> = modules
+        .get("tokens/tokens.akdesign")
+        .map(|m| {
+            m.document
+                .collections
+                .iter()
+                .flat_map(|(k, c)| [k.clone(), c.name.clone()])
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let module_kinds: BTreeMap<String, ModuleKind> =
+        modules.iter().map(|(p, m)| (p.clone(), m.kind)).collect();
     let module_keys: Vec<String> = modules.keys().cloned().collect();
 
     for rel_path in module_keys {
@@ -587,6 +923,10 @@ pub(crate) fn wire_module_uses(
         }
 
         let mut needed_paths: BTreeSet<String> = BTreeSet::new();
+        let mut instance_targets: Vec<(NodeId, String, String)> = Vec::new();
+        let mut owned_component_paths: BTreeSet<String> = BTreeSet::new();
+        let mut symbol_only_component_paths: BTreeSet<String> = BTreeSet::new();
+
         if has_tokens
             && module
                 .document
@@ -597,10 +937,25 @@ pub(crate) fn wire_module_uses(
             needed_paths.insert("tokens/tokens.akdesign".to_owned());
         }
 
-        for node in module.document.nodes.values() {
+        for page in &module.document.pages {
+            for root_id in &page.root_children {
+                if let Some(target_mod) = node_to_module.get(root_id)
+                    && target_mod != &rel_path
+                {
+                    needed_paths.insert(target_mod.clone());
+                    if module.kind == ModuleKind::Page
+                        && module_kinds.get(target_mod) == Some(&ModuleKind::Component)
+                    {
+                        owned_component_paths.insert(target_mod.clone());
+                    }
+                }
+            }
+        }
+
+        for (node_id, node) in &module.document.nodes {
             if node.kind == NodeKind::Instance
                 && let Some(comp_id) = &node.component_id
-                && let Some(target_mod) = resolve_component_target_module(
+                && let Some((target_mod, resolved_sym)) = resolve_component_target_module(
                     comp_id,
                     module,
                     node_to_module,
@@ -609,7 +964,14 @@ pub(crate) fn wire_module_uses(
                 )
                 && target_mod != rel_path
             {
-                needed_paths.insert(target_mod);
+                needed_paths.insert(target_mod.clone());
+                if module.kind == ModuleKind::Page
+                    && module_kinds.get(&target_mod) == Some(&ModuleKind::Component)
+                    && !owned_component_paths.contains(&target_mod)
+                {
+                    symbol_only_component_paths.insert(target_mod.clone());
+                }
+                instance_targets.push((node_id.clone(), target_mod, resolved_sym));
             }
             for child_id in &node.children {
                 if let Some(target_mod) = node_to_module.get(child_id)
@@ -620,23 +982,53 @@ pub(crate) fn wire_module_uses(
             }
         }
 
-        for page in &module.document.pages {
-            for root_id in &page.root_children {
-                if let Some(target_mod) = node_to_module.get(root_id)
-                    && target_mod != &rel_path
+        if let Some(module_mut) = modules.get_mut(&rel_path) {
+            if module_mut.kind == ModuleKind::Page {
+                merge_page_uses_preserving_ownership(
+                    &mut module_mut.uses,
+                    &needed_paths,
+                    &owned_component_paths,
+                    &symbol_only_component_paths,
+                );
+            } else {
+                merge_uses_preserving_aliases(&mut module_mut.uses, &needed_paths);
+            }
+            let path_to_alias: BTreeMap<String, String> = module_mut
+                .uses
+                .iter()
+                .map(|u| (u.module_path.clone(), u.alias.clone()))
+                .collect();
+
+            for (inst_id, target_mod, resolved_sym) in instance_targets {
+                if let Some(alias) = path_to_alias.get(&target_mod)
+                    && let Some(node) = module_mut.document.nodes.get_mut(&inst_id)
+                    && let Some(comp_id) = &mut node.component_id
                 {
-                    needed_paths.insert(target_mod.clone());
+                    *comp_id = NodeId::new(format!("{alias}.{resolved_sym}"));
                 }
             }
-        }
 
-        if let Some(module_mut) = modules.get_mut(&rel_path) {
-            merge_uses_preserving_aliases(&mut module_mut.uses, &needed_paths);
+            if let Some(tok_alias) = path_to_alias.get("tokens/tokens.akdesign") {
+                let known_token_aliases: BTreeSet<String> = module_mut
+                    .uses
+                    .iter()
+                    .filter(|u| u.module_path.starts_with("tokens/"))
+                    .map(|u| u.alias.clone())
+                    .collect();
+                for node in module_mut.document.nodes.values_mut() {
+                    qualify_node_tokens_and_styles(
+                        node,
+                        tok_alias,
+                        &known_token_aliases,
+                        &token_collections,
+                    );
+                }
+            }
         }
     }
 }
 
-fn build_component_name_index(
+pub(crate) fn build_component_name_index(
     modules: &BTreeMap<String, ParsedModule>,
 ) -> BTreeMap<String, String> {
     let mut index = BTreeMap::new();
@@ -654,25 +1046,110 @@ fn build_component_name_index(
     index
 }
 
-fn resolve_component_target_module(
+pub(crate) fn resolve_component_target_module(
     comp_id: &NodeId,
     owner: &ParsedModule,
     node_to_module: &BTreeMap<NodeId, String>,
     source_to_module: &BTreeMap<String, String>,
     component_name_to_module: &BTreeMap<String, String>,
-) -> Option<String> {
+) -> Option<(String, String)> {
     if let Some(path) = node_to_module.get(comp_id) {
-        return Some(path.clone());
+        return Some((path.clone(), comp_id.as_str().to_owned()));
     }
     if let Some(path) = source_to_module.get(comp_id.as_str()) {
-        return Some(path.clone());
+        return Some((path.clone(), comp_id.as_str().to_owned()));
     }
-    if let Some((alias, _)) = comp_id.as_str().split_once('.')
+    let qualified = comp_id
+        .as_str()
+        .split_once("::")
+        .or_else(|| comp_id.as_str().split_once('.'));
+    if let Some((alias, sym)) = qualified
+        && !sym.is_empty()
         && let Some(existing) = owner.uses.iter().find(|u| u.alias == alias)
     {
-        return Some(existing.module_path.clone());
+        return Some((existing.module_path.clone(), sym.to_owned()));
     }
-    component_name_to_module.get(comp_id.as_str()).cloned()
+    component_name_to_module
+        .get(comp_id.as_str())
+        .map(|path| (path.clone(), comp_id.as_str().to_owned()))
+}
+
+pub(crate) fn page_uses_need_alias_update(
+    uses: &[UseDecl],
+    owned_component_paths: &BTreeSet<String>,
+    symbol_only_component_paths: &BTreeSet<String>,
+) -> bool {
+    uses.iter().any(|u| {
+        (owned_component_paths.contains(&u.module_path)
+            && u.alias.starts_with(SYMBOL_ONLY_PAGE_ALIAS_PREFIX))
+            || (symbol_only_component_paths.contains(&u.module_path)
+                && !u.alias.starts_with(SYMBOL_ONLY_PAGE_ALIAS_PREFIX))
+    })
+}
+
+pub(crate) fn merge_page_uses_preserving_ownership(
+    uses: &mut Vec<UseDecl>,
+    needed_paths: &BTreeSet<String>,
+    owned_component_paths: &BTreeSet<String>,
+    symbol_only_component_paths: &BTreeSet<String>,
+) {
+    let mut by_path: BTreeMap<String, UseDecl> = BTreeMap::new();
+    let mut used_aliases: BTreeSet<String> = BTreeSet::new();
+    let mut flipped_old_aliases: BTreeMap<String, String> = BTreeMap::new();
+
+    for decl in uses.drain(..) {
+        let is_owned_comp = owned_component_paths.contains(&decl.module_path);
+        let is_symbol_comp = symbol_only_component_paths.contains(&decl.module_path);
+        let alias_mismatch = (is_owned_comp
+            && decl.alias.starts_with(SYMBOL_ONLY_PAGE_ALIAS_PREFIX))
+            || (is_symbol_comp && !decl.alias.starts_with(SYMBOL_ONLY_PAGE_ALIAS_PREFIX));
+        if alias_mismatch {
+            flipped_old_aliases.insert(decl.module_path, decl.alias);
+            continue;
+        }
+        used_aliases.insert(decl.alias.clone());
+        by_path.entry(decl.module_path.clone()).or_insert(decl);
+    }
+
+    for path in needed_paths {
+        if by_path.contains_key(path) {
+            continue;
+        }
+        let base_alias = if symbol_only_component_paths.contains(path) {
+            format!(
+                "{SYMBOL_ONLY_PAGE_ALIAS_PREFIX}{}",
+                module_alias_from_path(path)
+            )
+        } else if owned_component_paths.contains(path) {
+            flipped_old_aliases
+                .get(path)
+                .map(|old| {
+                    let mut stripped = old.as_str();
+                    while let Some(rest) = stripped.strip_prefix(SYMBOL_ONLY_PAGE_ALIAS_PREFIX) {
+                        stripped = rest;
+                    }
+                    stripped
+                })
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| module_alias_from_path(path))
+        } else if path == "tokens/tokens.akdesign" {
+            "tokens".to_owned()
+        } else {
+            module_alias_from_path(path)
+        };
+        let alias = disambiguate_alias(&base_alias, &mut used_aliases);
+        by_path.insert(
+            path.clone(),
+            UseDecl {
+                module_path: path.clone(),
+                alias,
+                span: None,
+            },
+        );
+    }
+
+    *uses = by_path.into_values().collect();
 }
 
 pub(crate) fn merge_uses_preserving_aliases(

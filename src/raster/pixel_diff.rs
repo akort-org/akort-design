@@ -1,6 +1,6 @@
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{DiffOptions, PixelDiffReport, RgbaImage};
-use crate::raster::{RequestMemoryBudget, encode_rgba_png_deterministic};
+use crate::raster::{RequestMemoryBudget, encode_rgba_png_deterministic_budgeted};
 use crate::traits::PixelComparator;
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -78,8 +78,10 @@ pub fn diff_rgba_with_bounds(
         )));
     }
 
+    let _src_a_res = budget.try_reserve(expected_bytes)?;
+    let _src_b_res = budget.try_reserve(expected_bytes)?;
     let _diff_out_res = if opts.include_diff_image {
-        Some(budget.try_reserve("pixel_diff_output_buffer", expected_bytes)?)
+        Some(budget.try_reserve(expected_bytes)?)
     } else {
         None
     };
@@ -162,15 +164,16 @@ pub fn diff_rgba_with_bounds(
         compute_ssim_integral_11x11(a, b, budget)?
     };
 
-    let diff_png = if opts.include_diff_image {
+    let (diff_png, _diff_png_res) = if opts.include_diff_image {
         let diff_img = RgbaImage {
             width: w,
             height: h,
             pixels: diff_pixels,
         };
-        Some(encode_rgba_png_deterministic(&diff_img)?)
+        let (bytes, res) = encode_rgba_png_deterministic_budgeted(&diff_img, budget)?;
+        (Some(bytes), Some(res))
     } else {
-        None
+        (None, None)
     };
 
     let diff_pct = if total_pixels == 0 {
@@ -386,7 +389,7 @@ fn compute_ssim_integral_11x11(
         .checked_mul(stride)
         .and_then(|n| n.checked_mul(5 * std::mem::size_of::<f64>()))
         .unwrap_or(usize::MAX);
-    let _sat_res = budget.try_reserve("pixel_diff_ssim_sat", sat_bytes)?;
+    let _sat_res = budget.try_reserve(sat_bytes)?;
 
     // Rolling 13-row 2D summed-area table keeps O(W*H) time and O(W) memory within request budget.
     let mut ring = vec![[0.0_f64; 5]; RING_ROWS * stride];

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Cursor;
 
@@ -9,6 +10,7 @@ use crate::ir::{
     AkDesignDocument, LayoutBox, NodeId, NodeKind, NodeRecord, OccurrenceId, PageMeta, SourceId,
     normalize_f32,
 };
+use crate::limits::MAX_AST_DEPTH;
 
 fn node_kind_tag(kind: NodeKind) -> &'static str {
     match kind {
@@ -52,15 +54,160 @@ fn format_coord(value: f32) -> String {
     }
 }
 
+fn is_valid_xml_char(ch: char) -> bool {
+    let cp = ch as u32;
+    matches!(
+        cp,
+        0x09 | 0x0A | 0x0D | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF
+    )
+}
+
+fn sanitize_xml_attr(s: &str) -> Cow<'_, str> {
+    if s.chars().all(is_valid_xml_char) {
+        Cow::Borrowed(s)
+    } else {
+        Cow::Owned(s.chars().filter(|&ch| is_valid_xml_char(ch)).collect())
+    }
+}
+
+fn prefix_and_subseq_score(ancestor_segments: &[&str], cand_segments: &[&str]) -> (usize, usize) {
+    let prefix_len = ancestor_segments
+        .iter()
+        .zip(cand_segments.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let mut subseq_len = 0usize;
+    let mut anc_idx = 0usize;
+    for cand in cand_segments {
+        if anc_idx < ancestor_segments.len() && ancestor_segments[anc_idx] == *cand {
+            subseq_len += 1;
+            anc_idx += 1;
+        }
+    }
+    (prefix_len, subseq_len)
+}
+
+fn build_suffix_index(
+    layout: &BTreeMap<OccurrenceId, LayoutBox>,
+) -> BTreeMap<&str, Vec<&OccurrenceId>> {
+    let mut index: BTreeMap<&str, Vec<&OccurrenceId>> = BTreeMap::new();
+    for occ in layout.keys() {
+        if let Some((parent_path, tail)) = occ.as_str().rsplit_once('/')
+            && !parent_path.is_empty()
+            && !tail.is_empty()
+        {
+            index.entry(tail).or_default().push(occ);
+        }
+    }
+    index
+}
+
+fn find_best_suffix_occ<'a>(
+    target_id: &str,
+    ancestor_segments: &[&str],
+    suffix_index: &BTreeMap<&str, Vec<&'a OccurrenceId>>,
+) -> Option<&'a OccurrenceId> {
+    let candidates = suffix_index.get(target_id)?;
+    let mut best: Option<((usize, usize), &'a OccurrenceId)> = None;
+    for &occ in candidates {
+        let Some((parent_path, _)) = occ.as_str().rsplit_once('/') else {
+            continue;
+        };
+        if parent_path.is_empty() {
+            continue;
+        }
+        let cand_segments: Vec<&str> = parent_path.split('/').collect();
+        let score = prefix_and_subseq_score(ancestor_segments, &cand_segments);
+        let replace = match best {
+            None => true,
+            Some((best_score, _)) => score > best_score,
+        };
+        if replace {
+            best = Some((score, occ));
+        }
+    }
+    best.map(|(_, occ)| occ)
+}
+
+fn resolve_initial_parent_occ(
+    doc: &AkDesignDocument,
+    root_id: &NodeId,
+    layout: &BTreeMap<OccurrenceId, LayoutBox>,
+    suffix_index: &BTreeMap<&str, Vec<&OccurrenceId>>,
+) -> DesignResult<Option<OccurrenceId>> {
+    let mut chain: Vec<&NodeId> = Vec::new();
+    let mut seen: BTreeSet<&NodeId> = BTreeSet::new();
+    seen.insert(root_id);
+
+    let mut current = doc.nodes.get(root_id).and_then(|n| n.parent.as_ref());
+    while let Some(parent_id) = current {
+        if !doc.nodes.contains_key(parent_id) {
+            break;
+        }
+        if !seen.insert(parent_id) {
+            return Err(DesignError::Validation(format!(
+                "cycle detected while resolving occurrence path for `{root_id}` at `{parent_id}`"
+            )));
+        }
+        if chain.len() + 1 > MAX_AST_DEPTH {
+            return Err(DesignError::LimitExceeded {
+                limit: "MAX_AST_DEPTH",
+                actual: (chain.len() + 1) as u64,
+                max: MAX_AST_DEPTH as u64,
+            });
+        }
+        chain.push(parent_id);
+        current = doc.nodes.get(parent_id).and_then(|n| n.parent.as_ref());
+    }
+
+    let ancestors_top_down: Vec<&str> = chain.into_iter().rev().map(NodeId::as_str).collect();
+    let mut direct_parent_occ: Option<OccurrenceId> = None;
+    for ancestor in &ancestors_top_down {
+        direct_parent_occ = Some(match direct_parent_occ {
+            Some(parent) => parent.child(ancestor),
+            None => OccurrenceId::new(*ancestor),
+        });
+    }
+
+    let direct_occ = match &direct_parent_occ {
+        Some(parent) => parent.child(root_id.as_str()),
+        None => OccurrenceId::new(root_id.as_str()),
+    };
+    if layout.contains_key(&direct_occ) {
+        return Ok(direct_parent_occ);
+    }
+
+    if let Some(matched_occ) =
+        find_best_suffix_occ(root_id.as_str(), &ancestors_top_down, suffix_index)
+        && let Some((parent_path, _)) = matched_occ.as_str().rsplit_once('/')
+        && !parent_path.is_empty()
+    {
+        return Ok(Some(OccurrenceId::new(parent_path)));
+    }
+
+    Ok(direct_parent_occ)
+}
+
 fn resolve_geometry(
     node: &NodeRecord,
     occ_id: &OccurrenceId,
     layout: &BTreeMap<OccurrenceId, LayoutBox>,
+    suffix_index: &BTreeMap<&str, Vec<&OccurrenceId>>,
 ) -> (f32, f32, f32, f32) {
-    if let Some(bx) = layout
-        .get(occ_id)
-        .or_else(|| layout.get(&OccurrenceId::new(node.id.as_str())))
+    if let Some(bx) = layout.get(occ_id) {
+        return (bx.x, bx.y, bx.width, bx.height);
+    }
+    let ancestor_segments: Vec<&str> = match occ_id.as_str().rsplit_once('/') {
+        Some((parent_path, _)) if !parent_path.is_empty() => parent_path.split('/').collect(),
+        _ => Vec::new(),
+    };
+    if let Some(matched_occ) =
+        find_best_suffix_occ(node.id.as_str(), &ancestor_segments, suffix_index)
+        && let Some(bx) = layout.get(matched_occ)
     {
+        return (bx.x, bx.y, bx.width, bx.height);
+    }
+    if let Some(bx) = layout.get(&OccurrenceId::new(node.id.as_str())) {
         return (bx.x, bx.y, bx.width, bx.height);
     }
     (
@@ -75,6 +222,7 @@ struct XmlEmitCtx<'a> {
     writer: Writer<Cursor<Vec<u8>>>,
     doc: &'a AkDesignDocument,
     layout: &'a BTreeMap<OccurrenceId, LayoutBox>,
+    suffix_index: BTreeMap<&'a str, Vec<&'a OccurrenceId>>,
     max_depth: Option<u32>,
     active: BTreeSet<NodeId>,
 }
@@ -89,6 +237,7 @@ impl<'a> XmlEmitCtx<'a> {
             writer: Writer::new_with_indent(Cursor::new(Vec::new()), b' ', 2),
             doc,
             layout,
+            suffix_index: build_suffix_index(layout),
             max_depth,
             active: BTreeSet::new(),
         }
@@ -100,6 +249,13 @@ impl<'a> XmlEmitCtx<'a> {
         parent_occ: Option<&OccurrenceId>,
         depth: u32,
     ) -> DesignResult<()> {
+        if depth as usize > MAX_AST_DEPTH {
+            return Err(DesignError::LimitExceeded {
+                limit: "MAX_AST_DEPTH",
+                actual: u64::from(depth),
+                max: MAX_AST_DEPTH as u64,
+            });
+        }
         if !self.active.insert(node_id.clone()) {
             return Err(DesignError::Validation(format!(
                 "cycle detected while emitting metadata XML at node `{node_id}`"
@@ -117,11 +273,13 @@ impl<'a> XmlEmitCtx<'a> {
             .map(SourceId::as_str)
             .unwrap_or_else(|| node.id.as_str());
         let occ_id = match parent_occ {
-            Some(parent) => parent.child(display_id),
-            None => OccurrenceId::new(display_id),
+            Some(parent) => parent.child(node.id.as_str()),
+            None => OccurrenceId::new(node.id.as_str()),
         };
-        let (x, y, w, h) = resolve_geometry(node, &occ_id, self.layout);
+        let (x, y, w, h) = resolve_geometry(node, &occ_id, self.layout, &self.suffix_index);
 
+        let attr_id = sanitize_xml_attr(display_id);
+        let attr_name = sanitize_xml_attr(&node.name);
         let x_str = format_coord(x);
         let y_str = format_coord(y);
         let w_str = format_coord(w);
@@ -129,8 +287,8 @@ impl<'a> XmlEmitCtx<'a> {
 
         let tag = node_kind_tag(node.kind);
         let mut elem = BytesStart::new(tag);
-        elem.push_attribute(("id", display_id));
-        elem.push_attribute(("name", node.name.as_str()));
+        elem.push_attribute(("id", attr_id.as_ref()));
+        elem.push_attribute(("name", attr_name.as_ref()));
         elem.push_attribute(("x", x_str.as_str()));
         elem.push_attribute(("y", y_str.as_str()));
         elem.push_attribute(("width", w_str.as_str()));
@@ -161,9 +319,11 @@ impl<'a> XmlEmitCtx<'a> {
     }
 
     fn write_page(&mut self, page: &PageMeta, depth: u32) -> DesignResult<()> {
+        let attr_id = sanitize_xml_attr(page.id.as_str());
+        let attr_name = sanitize_xml_attr(&page.name);
         let mut elem = BytesStart::new("page");
-        elem.push_attribute(("id", page.id.as_str()));
-        elem.push_attribute(("name", page.name.as_str()));
+        elem.push_attribute(("id", attr_id.as_ref()));
+        elem.push_attribute(("name", attr_name.as_ref()));
 
         let can_descend = self.max_depth.is_none_or(|limit| depth < limit);
         if !can_descend || page.root_children.is_empty() {
@@ -205,7 +365,9 @@ pub fn emit_metadata_xml(
 
     if let Some(root_id) = root_node {
         if doc.nodes.contains_key(root_id) {
-            ctx.write_node(root_id, None, 0)?;
+            let parent_occ =
+                resolve_initial_parent_occ(doc, root_id, ctx.layout, &ctx.suffix_index)?;
+            ctx.write_node(root_id, parent_occ.as_ref(), 0)?;
         } else if let Some(page) = doc.pages.iter().find(|p| &p.id == root_id) {
             ctx.write_page(page, 0)?;
         } else {
@@ -214,8 +376,9 @@ pub fn emit_metadata_xml(
             )));
         }
     } else {
+        let doc_name = sanitize_xml_attr(&doc.name);
         let mut doc_elem = BytesStart::new("document");
-        doc_elem.push_attribute(("name", doc.name.as_str()));
+        doc_elem.push_attribute(("name", doc_name.as_ref()));
         let can_descend = max_depth.is_none_or(|limit| limit > 0);
         if !can_descend || doc.pages.is_empty() {
             ctx.writer

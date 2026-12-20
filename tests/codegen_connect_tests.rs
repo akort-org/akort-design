@@ -11,8 +11,9 @@ use akort_design::ir::{
     AkDesignDocument, AutoLayout, CodeConnectEntry, CodeConnectLabel, ColorRgba, CornerRadii,
     ExpandedInstance, FontSpec, LayoutBox, LayoutMode, NodeId, NodeKind, NodeRecord, OccurrenceId,
     Padding, Paint, PaintKind, ResolvedView, SourceId, Stroke, TextData, TextStyle,
-    VariableBindings, VariableValue,
+    VariableBindings, VariableCollection, VariableDef, VariableMode, VariableType, VariableValue,
 };
+use akort_design::variables::{TokenExportFormat, export_tokens, resolve_tokens};
 
 fn build_card_fixture() -> (AkDesignDocument, ResolvedView) {
     let mut doc = AkDesignDocument::default();
@@ -267,10 +268,10 @@ fn golden_react_tailwind_output() {
 export function StatusCard() {
   // layout: x=10, y=20, w=320, h=120
   return (
-    <div data-node-id=\"card\" className=\"flex flex-col gap-[12px] p-[16px] w-[320px] h-[120px] bg-[var(--bg-card)] border border-[#654321] rounded-[8px]\">
+    <div data-node-id=\"card\" className=\"flex flex-col gap-[12px] p-[16px] w-[320px] h-[120px] bg-[var(--color-bg-card)] border border-[#654321] rounded-[8px]\">
       {/* code-connect: Heading (src/components/heading.tsx) */}
       {/* layout: x=26, y=36, w=288, h=24 */}
-      <span data-node-id=\"card/title\" className=\"w-[288px] h-[24px] text-[var(--text-primary)] text-[18px] font-semibold\">Hello World</span>
+      <span data-node-id=\"card/title\" className=\"w-[288px] h-[24px] text-[var(--color-text-primary)] text-[18px] font-semibold\">Hello World</span>
     </div>
   );
 }";
@@ -360,9 +361,9 @@ fn token_refs_are_preserved_and_never_emit_bound_hex() {
     assert!(gpui.code.contains("654321"));
 
     let react = get_design_context(&doc, &resolved, "card", Some("react-tailwind"), None).unwrap();
-    assert!(react.code.contains("var(--bg-card)"));
-    assert!(react.code.contains("var(--text-primary)"));
-    assert!(react.code.contains("var(--space-md)"));
+    assert!(react.code.contains("var(--color-bg-card)"));
+    assert!(react.code.contains("var(--color-text-primary)"));
+    assert!(react.code.contains("var(--spacing-md)"));
     assert!(!react.code.contains("123456"));
     assert!(!react.code.contains("111827"));
     assert!(react.code.contains("#654321"));
@@ -482,4 +483,425 @@ fn code_connect_map_filters_and_rejects_invalid_paths() {
     );
     let err = get_code_connect_map(&invalid_doc, None).unwrap_err();
     assert!(matches!(err, DesignError::Validation(_)));
+}
+
+#[test]
+fn font_size_token_binding_preserved_across_all_four_emitters() {
+    let (mut doc, mut resolved) = build_card_fixture();
+    let title_occ = OccurrenceId::new("card/title");
+    if let Some(inst) = resolved.instances.get_mut(&title_occ) {
+        inst.effective_node
+            .variable_bindings
+            .fields
+            .insert("text.font_size".to_owned(), "Type.font_size.lg".to_owned());
+    }
+    if let Some(title) = doc.nodes.get_mut(&NodeId::new("card.title")) {
+        title
+            .variable_bindings
+            .fields
+            .insert("text.font_size".to_owned(), "Type.font_size.lg".to_owned());
+    }
+    resolved
+        .tokens
+        .values
+        .insert("Type.font_size.lg".to_owned(), VariableValue::Float(18.0));
+
+    let gpui = get_design_context(&doc, &resolved, "card", Some("gpui"), None).unwrap();
+    assert!(
+        gpui.code.contains(".text_size(theme::TYPE_FONT_SIZE_LG)"),
+        "GPUI must emit font_size token: {}",
+        gpui.code
+    );
+    assert!(!gpui.code.contains(".text_size(px(18))"));
+
+    let react = get_design_context(&doc, &resolved, "card", Some("react-tailwind"), None).unwrap();
+    assert!(
+        react
+            .code
+            .contains("text-[length:var(--text-type-font-size-lg)]"),
+        "React/Tailwind must emit font_size CSS var: {}",
+        react.code
+    );
+    assert!(!react.code.contains("text-[18px]"));
+
+    let swift = get_design_context(&doc, &resolved, "card", Some("swiftui"), None).unwrap();
+    assert!(
+        swift
+            .code
+            .contains(".font(.system(size: DesignTokens.typeFontSizeLg, weight: .semibold))"),
+        "SwiftUI must emit font_size token: {}",
+        swift.code
+    );
+
+    let compose =
+        get_design_context(&doc, &resolved, "card", Some("kotlin-compose"), None).unwrap();
+    assert!(
+        compose
+            .code
+            .contains("fontSize = DesignTokens.typeFontSizeLg"),
+        "Kotlin Compose must emit font_size token: {}",
+        compose.code
+    );
+    assert!(!compose.code.contains("fontSize = 18.sp"));
+}
+
+#[test]
+fn stroke_binding_uses_first_visible_stroke_index() {
+    let (mut doc, mut resolved) = build_card_fixture();
+    let hidden_stroke = Stroke {
+        paint: Paint {
+            visible: false,
+            kind: PaintKind::Solid {
+                color: ColorRgba::from_hex("#ff0000").unwrap(),
+                token_ref: Some("Theme.stroke.hidden".to_owned()),
+            },
+            ..Paint::default()
+        },
+        weight: 2.0,
+        ..Stroke::default()
+    };
+    let visible_stroke = Stroke {
+        paint: Paint {
+            visible: true,
+            kind: PaintKind::Solid {
+                color: ColorRgba::from_hex("#00ff00").unwrap(),
+                token_ref: None,
+            },
+            ..Paint::default()
+        },
+        weight: 1.0,
+        ..Stroke::default()
+    };
+    let bindings = VariableBindings {
+        fields: BTreeMap::from([
+            (
+                "strokes[0].color".to_owned(),
+                "Theme.stroke.hidden".to_owned(),
+            ),
+            (
+                "strokes[1].color".to_owned(),
+                "Theme.stroke.visible".to_owned(),
+            ),
+        ]),
+    };
+
+    if let Some(inst) = resolved.instances.get_mut(&OccurrenceId::new("card")) {
+        inst.effective_node.strokes = vec![hidden_stroke.clone(), visible_stroke.clone()];
+        inst.effective_node.variable_bindings = bindings.clone();
+    }
+    if let Some(card) = doc.nodes.get_mut(&NodeId::new("card")) {
+        card.strokes = vec![hidden_stroke, visible_stroke];
+        card.variable_bindings = bindings;
+    }
+    resolved.tokens.values.insert(
+        "Theme.stroke.hidden".to_owned(),
+        VariableValue::Color(ColorRgba::from_hex("#ff0000").unwrap()),
+    );
+    resolved.tokens.values.insert(
+        "Theme.stroke.visible".to_owned(),
+        VariableValue::Color(ColorRgba::from_hex("#00ff00").unwrap()),
+    );
+
+    let gpui = get_design_context(&doc, &resolved, "card", Some("gpui"), None).unwrap();
+    assert!(
+        gpui.code
+            .contains(".border_color(theme::THEME_STROKE_VISIBLE)"),
+        "must bind first visible stroke index 1, got:\n{}",
+        gpui.code
+    );
+    assert!(
+        !gpui.code.contains("THEME_STROKE_HIDDEN"),
+        "must never pick hidden stroke[0] binding:\n{}",
+        gpui.code
+    );
+}
+
+#[test]
+fn react_tailwind_var_names_round_trip_with_export_tokens_tailwind() {
+    let mut doc = AkDesignDocument::default();
+    doc.collections.insert(
+        "Theme".to_owned(),
+        VariableCollection {
+            name: "Theme".to_owned(),
+            default_mode: "light".to_owned(),
+            modes: vec![VariableMode {
+                id: "light".to_owned(),
+                name: "Light".to_owned(),
+            }],
+            variables: BTreeMap::from([
+                (
+                    "bg.card".to_owned(),
+                    VariableDef {
+                        name: "bg.card".to_owned(),
+                        var_type: VariableType::Color,
+                        values_by_mode: BTreeMap::from([(
+                            "light".to_owned(),
+                            VariableValue::Color(ColorRgba::from_hex("#ffffff").unwrap()),
+                        )]),
+                        description: None,
+                    },
+                ),
+                (
+                    "fg.primary".to_owned(),
+                    VariableDef {
+                        name: "fg.primary".to_owned(),
+                        var_type: VariableType::Color,
+                        values_by_mode: BTreeMap::from([(
+                            "light".to_owned(),
+                            VariableValue::Color(ColorRgba::from_hex("#0f172a").unwrap()),
+                        )]),
+                        description: None,
+                    },
+                ),
+            ]),
+        },
+    );
+    doc.collections.insert(
+        "Metrics".to_owned(),
+        VariableCollection {
+            name: "Metrics".to_owned(),
+            default_mode: "default".to_owned(),
+            modes: vec![VariableMode {
+                id: "default".to_owned(),
+                name: "Default".to_owned(),
+            }],
+            variables: BTreeMap::from([
+                (
+                    "space.md".to_owned(),
+                    VariableDef {
+                        name: "space.md".to_owned(),
+                        var_type: VariableType::Float,
+                        values_by_mode: BTreeMap::from([(
+                            "default".to_owned(),
+                            VariableValue::Float(16.0),
+                        )]),
+                        description: None,
+                    },
+                ),
+                (
+                    "radius.card".to_owned(),
+                    VariableDef {
+                        name: "radius.card".to_owned(),
+                        var_type: VariableType::Float,
+                        values_by_mode: BTreeMap::from([(
+                            "default".to_owned(),
+                            VariableValue::Float(12.0),
+                        )]),
+                        description: None,
+                    },
+                ),
+                (
+                    "font.size.title".to_owned(),
+                    VariableDef {
+                        name: "font.size.title".to_owned(),
+                        var_type: VariableType::Float,
+                        values_by_mode: BTreeMap::from([(
+                            "default".to_owned(),
+                            VariableValue::Float(20.0),
+                        )]),
+                        description: None,
+                    },
+                ),
+            ]),
+        },
+    );
+
+    let title = NodeRecord {
+        id: NodeId::new("card.title"),
+        parent: Some(NodeId::new("card")),
+        kind: NodeKind::Text,
+        name: "Title".to_owned(),
+        width: 200.0,
+        height: 24.0,
+        text: Some(TextData {
+            content: "Heading".to_owned(),
+            default_style: TextStyle {
+                font_size: 20.0,
+                color_token: Some("Theme.fg.primary".to_owned()),
+                ..TextStyle::default()
+            },
+            ..TextData::default()
+        }),
+        variable_bindings: VariableBindings {
+            fields: BTreeMap::from([(
+                "font_size".to_owned(),
+                "Metrics.font.size.title".to_owned(),
+            )]),
+        },
+        ..NodeRecord::default()
+    };
+    let card = NodeRecord {
+        id: NodeId::new("card"),
+        children: vec![NodeId::new("card.title")],
+        kind: NodeKind::Frame,
+        name: "Card".to_owned(),
+        width: 320.0,
+        height: 120.0,
+        fills: vec![Paint {
+            kind: PaintKind::Solid {
+                color: ColorRgba::from_hex("#000000").unwrap(),
+                token_ref: Some("Theme.bg.card".to_owned()),
+            },
+            ..Paint::default()
+        }],
+        auto_layout: Some(AutoLayout {
+            mode: LayoutMode::Vertical,
+            gap: 16.0,
+            ..AutoLayout::default()
+        }),
+        variable_bindings: VariableBindings {
+            fields: BTreeMap::from([
+                ("gap".to_owned(), "Metrics.space.md".to_owned()),
+                ("corner_radius".to_owned(), "Metrics.radius.card".to_owned()),
+            ]),
+        },
+        ..NodeRecord::default()
+    };
+    doc.nodes.insert(NodeId::new("card"), card);
+    doc.nodes.insert(NodeId::new("card.title"), title);
+
+    let resolved_tokens = resolve_tokens(&doc, None).expect("resolve tokens");
+    let tailwind_css =
+        export_tokens(&doc, &resolved_tokens, TokenExportFormat::Tailwind).expect("tailwind css");
+
+    let resolved_view = ResolvedView {
+        tokens: resolved_tokens,
+        ..ResolvedView::default()
+    };
+    let ctx = get_design_context(&doc, &resolved_view, "card", Some("react-tailwind"), None)
+        .expect("react-tailwind codegen");
+
+    let mut emitted_vars = Vec::new();
+    let mut rest = ctx.code.as_str();
+    while let Some(start) = rest.find("var(--") {
+        let after = &rest[start + 4..];
+        let end = after.find(')').expect("closing paren for var()");
+        emitted_vars.push(after[..end].to_owned());
+        rest = &after[end + 1..];
+    }
+    assert!(
+        emitted_vars.len() >= 5,
+        "expected all 5 token vars in JSX, got {emitted_vars:?}\n{}",
+        ctx.code
+    );
+    for var_name in &emitted_vars {
+        assert!(
+            tailwind_css.contains(&format!("  {var_name}:")),
+            "emitted `{var_name}` not found in Tailwind @theme export:\n{tailwind_css}"
+        );
+    }
+}
+
+#[test]
+fn codegen_p2_hidden_gpui_child_hidden_react_root_and_kotlin_dollar_escape() {
+    let (mut doc, mut resolved) = build_card_fixture();
+
+    // 1. Kotlin string literal must escape `$`.
+    if let Some(inst) = resolved.instances.get_mut(&OccurrenceId::new("card/title"))
+        && let Some(text) = &mut inst.effective_node.text
+    {
+        text.content = "Price: $42.00".to_owned();
+    }
+    let compose =
+        get_design_context(&doc, &resolved, "card", Some("kotlin-compose"), None).unwrap();
+    assert!(
+        compose.code.contains("text = \"Price: \\$42.00\""),
+        "Kotlin string literal must escape `$`: {}",
+        compose.code
+    );
+
+    // 2. Hidden GPUI child must NOT emit an empty `.child(...)` wrapper.
+    if let Some(inst) = resolved.instances.get_mut(&OccurrenceId::new("card/title")) {
+        inst.effective_node.visible = false;
+    }
+    let gpui = get_design_context(&doc, &resolved, "card", Some("gpui"), None).unwrap();
+    assert!(
+        gpui.code.contains("// hidden: card/title"),
+        "expected hidden comment in GPUI: {}",
+        gpui.code
+    );
+    assert!(
+        !gpui.code.contains(".child(\n"),
+        "must not wrap hidden GPUI child in empty .child(): {}",
+        gpui.code
+    );
+
+    // 3. Hidden React root must return `null` cleanly instead of empty `return ();`.
+    if let Some(inst) = resolved.instances.get_mut(&OccurrenceId::new("card")) {
+        inst.effective_node.visible = false;
+    }
+    if let Some(card) = doc.nodes.get_mut(&NodeId::new("card")) {
+        card.visible = false;
+    }
+    let react = get_design_context(&doc, &resolved, "card", Some("react-tailwind"), None).unwrap();
+    assert!(
+        react.code.contains("return null;"),
+        "hidden React root must return null cleanly: {}",
+        react.code
+    );
+    assert!(
+        !react.code.contains("return (\n  );"),
+        "hidden React root must not emit invalid empty return (): {}",
+        react.code
+    );
+}
+
+#[test]
+fn code_connect_mcp_response_matches_frozen_wire_shape() {
+    let (mut doc, _) = build_card_fixture();
+    doc.code_connect.insert(
+        "card.badge".to_owned(),
+        CodeConnectEntry {
+            node_id: "card.badge".to_owned(),
+            source: "src/components/badge.ts".to_owned(),
+            component_name: "CustomBadge".to_owned(),
+            label: CodeConnectLabel::Custom("WebComponent".to_owned()),
+            prop_map: BTreeMap::from([("tone".to_owned(), "status".to_owned())]),
+        },
+    );
+
+    let mcp = get_code_connect_map_mcp(&doc, None).expect("code connect mcp");
+    assert!(!mcp.is_error());
+    assert!(mcp.has_text_content());
+    let root = mcp
+        .structured_content()
+        .as_object()
+        .expect("structured_content must be JSON object");
+    assert_eq!(root.len(), 3);
+
+    for (key, expected_source, expected_name, expected_label) in [
+        (
+            "card",
+            "src/components/status_card.rs",
+            "StatusCard",
+            "gpui",
+        ),
+        (
+            "card.title",
+            "src/components/heading.tsx",
+            "Heading",
+            "react",
+        ),
+        (
+            "card.badge",
+            "src/components/badge.ts",
+            "CustomBadge",
+            "WebComponent",
+        ),
+    ] {
+        let entry = root
+            .get(key)
+            .and_then(|v| v.as_object())
+            .expect("entry must be JSON object");
+        let mut keys: Vec<&str> = entry.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec!["componentName", "label", "source"],
+            "MCP entry `{key}` must match frozen wire shape with zero extra snake_case keys"
+        );
+        assert_eq!(entry["source"], expected_source);
+        assert_eq!(entry["componentName"], expected_name);
+        assert_eq!(entry["label"], expected_label);
+    }
 }

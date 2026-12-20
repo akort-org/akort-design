@@ -2,35 +2,42 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use cosmic_text::skrifa::{FontRef, MetadataProvider};
 use sha2::{Digest, Sha256};
 
 use akort_design::error::DesignError;
-use akort_design::fixtures::{KIWI_SCHEMA_BIN, openpencil_golden_fig_bytes};
+use akort_design::fixtures::{INTER_FONT_TTF, KIWI_SCHEMA_BIN, openpencil_golden_fig_bytes};
 use akort_design::ir::{
     AkDesignDocument, Align, AssetSnapshot, AssetStore, AutoLayout, BlendMode, BooleanOp,
     ColorRgba, CompiledGeometry, ComponentPropDef, ComponentPropType, ConstraintAxis, Constraints,
     CornerRadii, DocumentColorProfile, Effect, EffectKind, EllipseArc, FontFaceData, FontSpec,
-    GradientStop, ImageFilters, ImageScaleMode, InstanceOverride, Justify, LayoutBox, LayoutMode,
-    LetterSpacing, LineHeight, ListStyle, MaskKind, NodeId, NodeKind, NodeRecord, OccurrenceId,
-    OverrideValue, Padding, PageMeta, Paint, PaintKind, PluginDataRecord, PositionedGlyph,
-    PreparedRenderData, PreservedFigData, ShapedGlyphRun, ShapedText, SharedStyle, SharedStyleKind,
-    SizingMode, SourceId, Stroke, StrokeAlign, StrokeCap, StrokeJoin, StrokeWeights, TextAlign,
-    TextAlignVertical, TextAutoResize, TextCase, TextData, TextDecoration, TextMetrics, TextRun,
-    TextStyle, Transform2D, VariableBindings, VariableCollection, VariableDef, VariableMode,
-    VariableType, VariableValue, VectorData, WireGuid,
+    GradientStop, GridPlacement, GridTrack, ImageFilters, ImageScaleMode, InstanceOverride,
+    Justify, LayoutBox, LayoutMode, LetterSpacing, LineHeight, ListStyle, MaskKind, NodeId,
+    NodeKind, NodeRecord, OccurrenceId, OverrideValue, Padding, PageMeta, Paint, PaintKind,
+    PluginDataRecord, PositionedGlyph, PreparedRenderData, PreservedFigData, RawBlobRef,
+    ShapedGlyphRun, ShapedText, SharedStyle, SharedStyleKind, SizingMode, SourceId, Stroke,
+    StrokeAlign, StrokeCap, StrokeJoin, StrokeWeights, TextAlign, TextAlignVertical,
+    TextAutoResize, TextCase, TextData, TextDecoration, TextMetrics, TextRun, TextStyle,
+    Transform2D, VariableBindings, VariableCollection, VariableDef, VariableMode, VariableType,
+    VariableValue, VectorData, WireGuid,
 };
 use akort_design::kiwi::{
-    ByteReader, ByteWriter, FIG_KIWI_DEFAULT_VERSION, FigContainerKind, KiwiFigCompiler, KiwiValue,
-    ZipWriteEntry, compress_raw_deflate, decode_binary_schema, decode_fig_container,
-    decode_message, default_fig_schema, encode_binary_schema, encode_fig_container,
-    read_zip_archive, utf8_offset_to_utf16, utf16_offset_to_utf8, validate_zstd_frame_header,
-    write_zip_archive,
+    ByteReader, ByteWriter, FIG_KIWI_DEFAULT_VERSION, FigContainerKind, KiwiDef, KiwiDefKind,
+    KiwiField, KiwiFieldType, KiwiFigCompiler, KiwiValue, ZipWriteEntry, compile_fig_with_budget,
+    compress_raw_deflate, decode_binary_schema, decode_binary_schema_with_budget,
+    decode_commands_blob, decode_fig_container, decode_fig_container_with_budget, decode_message,
+    decode_message_with_budget, default_fig_schema, encode_binary_schema, encode_fig_container,
+    encode_message, import_fig_with_budget, kiwi_to_json, read_zip_archive, utf8_offset_to_utf16,
+    utf16_offset_to_utf8, validate_zstd_frame_header, write_zip_archive,
 };
+use akort_design::layout::{build_local_transform2d, transform_point_2d};
 use akort_design::limits::{
-    MAX_FIG_INPUT_BYTES, MAX_KIWI_DECOMPRESSED_BYTES, MAX_ZIP_ENTRIES, MAX_ZIP_UNCOMPRESSED_BYTES,
-    MAX_ZSTD_WINDOW_BYTES,
+    MAX_FIG_INPUT_BYTES, MAX_KIWI_DECOMPRESSED_BYTES, MAX_NODE_CHANGES, MAX_ZIP_ENTRIES,
+    MAX_ZIP_UNCOMPRESSED_BYTES, MAX_ZSTD_WINDOW_BYTES, RequestMemoryBudget,
 };
-use akort_design::traits::FigCompiler;
+use akort_design::split_io::populate_baseline_digests;
+use akort_design::text_icons::CosmicTextShaper;
+use akort_design::traits::{FigCompiler, TextShaper};
 
 fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
@@ -1120,11 +1127,19 @@ fn comprehensive_roundtrip_and_interop_quirks() {
         .import_fig(&fig1)
         .expect("reimport comprehensive fig");
     assert_eq!(rt_doc.color_profile, DocumentColorProfile::DisplayP3);
+    let expected_img_sha =
+        sha256_hex(&[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
     assert_eq!(rt_assets.blobs.len(), 1);
-    assert!(
-        rt_assets
-            .get("0123456789abcdef0123456789abcdef01234567")
-            .is_some()
+    assert!(rt_assets.get(&expected_img_sha).is_some());
+    assert_eq!(
+        rt_doc
+            .preserved
+            .as_ref()
+            .and_then(|p| p
+                .asset_wire_to_sha256
+                .get("0123456789abcdef0123456789abcdef01234567"))
+            .map(String::as_str),
+        Some(expected_img_sha.as_str())
     );
 
     let rt_board = rt_doc
@@ -1364,6 +1379,12 @@ fn prepared_render_data_emits_derived_text_for_invalidated_nodes() {
         },
     );
 
+    let font_ref = FontRef::from_index(INTER_FONT_TTF, 0).expect("parse embedded Inter font");
+    let charmap = font_ref.charmap();
+    let h_gid = charmap.map('H').expect("H glyph").to_u32() as u16;
+    let i_gid = charmap.map('i').expect("i glyph").to_u32() as u16;
+    let bang_gid = charmap.map('!').expect("! glyph").to_u32() as u16;
+
     let mut prepared = PreparedRenderData {
         invalidated_nodes: BTreeSet::from([text_id.clone()]),
         ..Default::default()
@@ -1374,7 +1395,7 @@ fn prepared_render_data_emits_derived_text_for_invalidated_nodes() {
             face_id: "inter-regular".to_owned(),
             family: "Inter".to_owned(),
             face_index: 0,
-            bytes: b"synthetic-font-bytes-for-digest".to_vec(),
+            bytes: INTER_FONT_TTF.to_vec(),
         },
     );
     let occ = OccurrenceId::from_source(&text_sid);
@@ -1407,30 +1428,30 @@ fn prepared_render_data_emits_derived_text_for_invalidated_nodes() {
                     face_id: "inter-regular".to_owned(),
                     face_index: 0,
                     line_y: 0.0,
-                    text: "Hi 👋".to_owned(),
+                    text: "Hi!".to_owned(),
                     x: 0.0,
                     width: 64.0,
                     glyphs: vec![
                         PositionedGlyph {
-                            glyph_id: 43,
+                            glyph_id: h_gid,
                             x: 0.0,
                             y: 18.0,
                             x_advance: 10.0,
                             cluster: 0,
                         },
                         PositionedGlyph {
-                            glyph_id: 76,
+                            glyph_id: i_gid,
                             x: 10.0,
                             y: 18.0,
                             x_advance: 5.0,
                             cluster: 1,
                         },
                         PositionedGlyph {
-                            glyph_id: 99,
-                            x: 20.0,
+                            glyph_id: bang_gid,
+                            x: 15.0,
                             y: 18.0,
-                            x_advance: 16.0,
-                            cluster: 3,
+                            x_advance: 6.0,
+                            cluster: 2,
                         },
                     ],
                 }],
@@ -1751,4 +1772,3066 @@ fn security_limits_and_malformed_inputs_never_panic() {
     assert_eq!(decoded_container.version, 101);
     assert_eq!(decoded_container.schema_raw, KIWI_SCHEMA_BIN);
     assert_eq!(decoded_container.data_raw, vec![0_u8]);
+}
+
+const KITCHEN_SINK_FIG_BYTES: &[u8] = include_bytes!("fixtures/kitchen_sink.fig");
+
+type DecodedFigParts = (BTreeMap<(u32, u32), Vec<serde_json::Value>>, Vec<Vec<u8>>);
+
+fn decode_fig_message_parts(fig_bytes: &[u8]) -> DecodedFigParts {
+    let zip = read_zip_archive(fig_bytes).expect("read fig zip");
+    let container = decode_fig_container(&zip["canvas.fig"]).expect("decode canvas.fig");
+    let schema = decode_binary_schema(&container.schema_raw).expect("decode schema");
+    let msg = decode_message(&schema, "Message", &container.data_raw).expect("decode message");
+    let mut by_guid: BTreeMap<(u32, u32), Vec<serde_json::Value>> = BTreeMap::new();
+    for nc in msg
+        .field("nodeChanges")
+        .and_then(KiwiValue::as_array)
+        .expect("nodeChanges")
+    {
+        let g = nc.field("guid").expect("guid");
+        let key = (
+            g.field("sessionID")
+                .and_then(KiwiValue::as_u32)
+                .expect("sid"),
+            g.field("localID").and_then(KiwiValue::as_u32).expect("lid"),
+        );
+        by_guid.entry(key).or_default().push(kiwi_to_json(nc));
+    }
+    let blobs = msg
+        .field("blobs")
+        .and_then(KiwiValue::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|b| {
+                    b.field("bytes")
+                        .and_then(KiwiValue::as_bytes)
+                        .unwrap_or(&[])
+                        .to_vec()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    (by_guid, blobs)
+}
+
+#[test]
+fn untouched_fig_preserves_verbatim_node_changes_and_videos() {
+    let compiler = KiwiFigCompiler::new();
+    let orig_zip = read_zip_archive(KITCHEN_SINK_FIG_BYTES).expect("read kitchen_sink zip");
+    let video_path = "videos/deadbeef00112233445566778899aabbccddeeff";
+    let video_bytes = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom".to_vec();
+
+    let mut augmented_entries = BTreeMap::new();
+    for (k, v) in &orig_zip {
+        augmented_entries.insert(
+            k.clone(),
+            ZipWriteEntry {
+                data: v.clone(),
+                deflate: k == "canvas.fig" || k == "meta.json",
+            },
+        );
+    }
+    augmented_entries.insert(
+        video_path.to_owned(),
+        ZipWriteEntry {
+            data: video_bytes.clone(),
+            deflate: false,
+        },
+    );
+    let augmented_fig = write_zip_archive(&augmented_entries).expect("write augmented fig");
+
+    let (doc, assets) = compiler
+        .import_fig(&augmented_fig)
+        .expect("import kitchen_sink with video");
+    let preserved = doc.preserved.as_ref().expect("preserved data");
+    assert!(!preserved.raw_node_changes.is_empty());
+    assert!(!preserved.baseline_node_digests.is_empty());
+    assert!(!preserved.baseline_collection_digests.is_empty());
+    assert!(!preserved.baseline_variable_digests.is_empty());
+    assert!(!preserved.baseline_style_digests.is_empty());
+    assert!(preserved.preserved_videos.contains_key(video_path));
+
+    let compiled = compiler
+        .compile_fig(&doc, &assets, None)
+        .expect("compile untouched kitchen_sink");
+
+    let (orig_ncs, orig_blobs) = decode_fig_message_parts(&augmented_fig);
+    let (comp_ncs, comp_blobs) = decode_fig_message_parts(&compiled);
+    assert_eq!(orig_ncs.len(), comp_ncs.len());
+    for (guid, orig_json) in &orig_ncs {
+        let comp_json = comp_ncs
+            .get(guid)
+            .unwrap_or_else(|| panic!("missing compiled NodeChange for guid {guid:?}"));
+        assert_eq!(
+            comp_json, orig_json,
+            "untouched NodeChange {guid:?} drifted from original wire payload"
+        );
+    }
+    assert_eq!(comp_blobs, orig_blobs);
+
+    let vec_nc = comp_ncs
+        .values()
+        .flatten()
+        .find(|nc| nc.get("name").and_then(serde_json::Value::as_str) == Some("cubic-vector"))
+        .expect("cubic-vector NodeChange");
+    let norm_size = vec_nc
+        .get("vectorData")
+        .and_then(|vd| vd.get("normalizedSize"))
+        .expect("vectorData.normalizedSize");
+    assert_eq!(
+        norm_size.get("x").and_then(serde_json::Value::as_f64),
+        Some(160.0)
+    );
+    assert_eq!(
+        norm_size.get("y").and_then(serde_json::Value::as_f64),
+        Some(140.0)
+    );
+
+    let comp_zip = read_zip_archive(&compiled).expect("read compiled zip");
+    assert_eq!(comp_zip.get(video_path), Some(&video_bytes));
+}
+
+#[test]
+fn foreign_plugin_data_and_shared_plugin_data_survive_roundtrip_and_edits() {
+    let compiler = KiwiFigCompiler::new();
+    let doc_guid = WireGuid::new(0, 0);
+    let page_guid = WireGuid::new(1, 1);
+    let rect_guid = WireGuid::new(1, 2);
+    let col_guid = WireGuid::new(2, 10);
+    let var_guid = WireGuid::new(2, 11);
+    let style_guid = WireGuid::new(2, 12);
+
+    let page_id = NodeId::new("page-meta");
+    let rect_sid = SourceId::new("card.primary").expect("sid");
+    let rect_id = NodeId::from(rect_sid.clone());
+
+    let mut preserved = PreservedFigData::default();
+    preserved
+        .resource_guids
+        .insert("document".to_owned(), doc_guid);
+    preserved.source_to_wire.insert(page_id.clone(), page_guid);
+    preserved.source_to_wire.insert(rect_id.clone(), rect_guid);
+    preserved
+        .resource_guids
+        .insert("collection:Brand".to_owned(), col_guid);
+    preserved
+        .resource_guids
+        .insert("variable:Brand:accent".to_owned(), var_guid);
+    preserved
+        .resource_guids
+        .insert("style:CardFill".to_owned(), style_guid);
+
+    // Include duplicate/multiple foreign pluginData entries on the node to verify no deduplication.
+    let node_foreign_plugins = vec![
+        PluginDataRecord {
+            plugin_id: "com.acme.sync".to_owned(),
+            key: "tag".to_owned(),
+            value: "v1".to_owned(),
+        },
+        PluginDataRecord {
+            plugin_id: "com.acme.sync".to_owned(),
+            key: "tag".to_owned(),
+            value: "v1".to_owned(),
+        },
+        PluginDataRecord {
+            plugin_id: "com.other.audit".to_owned(),
+            key: "hash".to_owned(),
+            value: "abc123".to_owned(),
+        },
+    ];
+    preserved.plugin_data.insert(
+        doc_guid,
+        vec![PluginDataRecord {
+            plugin_id: "com.doc.meta".to_owned(),
+            key: "doc-key".to_owned(),
+            value: "doc-val".to_owned(),
+        }],
+    );
+    preserved.plugin_data.insert(
+        page_guid,
+        vec![PluginDataRecord {
+            plugin_id: "com.page.meta".to_owned(),
+            key: "page-key".to_owned(),
+            value: "page-val".to_owned(),
+        }],
+    );
+    preserved
+        .plugin_data
+        .insert(rect_guid, node_foreign_plugins.clone());
+    preserved.plugin_data.insert(
+        col_guid,
+        vec![PluginDataRecord {
+            plugin_id: "com.tokens.sync".to_owned(),
+            key: "col-id".to_owned(),
+            value: "brand-v2".to_owned(),
+        }],
+    );
+    preserved.plugin_data.insert(
+        var_guid,
+        vec![PluginDataRecord {
+            plugin_id: "com.tokens.sync".to_owned(),
+            key: "var-id".to_owned(),
+            value: "accent-v2".to_owned(),
+        }],
+    );
+    preserved.plugin_data.insert(
+        style_guid,
+        vec![PluginDataRecord {
+            plugin_id: "com.styles.sync".to_owned(),
+            key: "style-id".to_owned(),
+            value: "card-fill-v2".to_owned(),
+        }],
+    );
+
+    for (g, ns, k, v) in [
+        (doc_guid, "shared_doc", "owner", "platform"),
+        (page_guid, "shared_page", "stage", "ready"),
+        (rect_guid, "tokens_studio", "fill", "brand.accent"),
+        (col_guid, "tokens_studio", "collection", "Brand"),
+        (var_guid, "tokens_studio", "token", "accent"),
+        (style_guid, "tokens_studio", "style", "CardFill"),
+    ] {
+        preserved
+            .shared_plugin_data
+            .entry(g)
+            .or_default()
+            .entry(ns.to_owned())
+            .or_default()
+            .insert(k.to_owned(), v.to_owned());
+    }
+
+    let mut doc = AkDesignDocument {
+        name: "Plugin Preservation".to_owned(),
+        version: 1,
+        pages: vec![PageMeta {
+            id: page_id.clone(),
+            name: "Page 1".to_owned(),
+            background: None,
+            root_children: vec![rect_id.clone()],
+        }],
+        preserved: Some(preserved),
+        ..Default::default()
+    };
+    doc.nodes.insert(
+        rect_id.clone(),
+        NodeRecord {
+            id: rect_id.clone(),
+            source_id: Some(rect_sid),
+            wire_guid: Some(rect_guid),
+            parent: Some(page_id),
+            kind: NodeKind::Rectangle,
+            name: "Card".to_owned(),
+            width: 120.0,
+            height: 80.0,
+            ..Default::default()
+        },
+    );
+    doc.collections.insert(
+        "Brand".to_owned(),
+        VariableCollection {
+            name: "Brand".to_owned(),
+            default_mode: "light".to_owned(),
+            modes: vec![
+                VariableMode {
+                    id: "light".to_owned(),
+                    name: "light".to_owned(),
+                },
+                VariableMode {
+                    id: "dark".to_owned(),
+                    name: "dark".to_owned(),
+                },
+            ],
+            variables: BTreeMap::from([(
+                "accent".to_owned(),
+                VariableDef {
+                    name: "accent".to_owned(),
+                    var_type: VariableType::Color,
+                    values_by_mode: BTreeMap::from([(
+                        "light".to_owned(),
+                        VariableValue::Color(ColorRgba::new(0.1, 0.4, 0.9, 1.0)),
+                    )]),
+                    description: None,
+                },
+            )]),
+        },
+    );
+    doc.styles.insert(
+        "CardFill".to_owned(),
+        SharedStyle {
+            name: "CardFill".to_owned(),
+            kind: SharedStyleKind::Paint,
+            paints: vec![Paint {
+                visible: true,
+                opacity: 1.0,
+                blend_mode: BlendMode::Normal,
+                kind: PaintKind::Solid {
+                    color: ColorRgba::new(0.95, 0.95, 0.95, 1.0),
+                    token_ref: None,
+                },
+            }],
+            text_style: None,
+            effects: Vec::new(),
+        },
+    );
+
+    let fig1 = compiler
+        .compile_fig(&doc, &AssetStore::new(), None)
+        .expect("compile initial");
+    let (mut rt1, _) = compiler.import_fig(&fig1).expect("import initial");
+    let p1 = rt1.preserved.as_ref().expect("preserved 1");
+    let rt_node_plugins = p1.plugin_data.get(&rect_guid).expect("node pluginData");
+    assert_eq!(
+        rt_node_plugins
+            .iter()
+            .filter(|r| r.plugin_id == "com.acme.sync" && r.key == "tag" && r.value == "v1")
+            .count(),
+        2,
+        "duplicate foreign pluginData entries must not be collapsed"
+    );
+    assert!(
+        rt_node_plugins
+            .iter()
+            .any(|r| r.plugin_id == "com.other.audit" && r.key == "hash")
+    );
+    assert_eq!(
+        p1.shared_plugin_data[&rect_guid]["tokens_studio"]["fill"],
+        "brand.accent"
+    );
+    assert_eq!(p1.plugin_data[&col_guid][0].value, "brand-v2");
+    assert_eq!(p1.plugin_data[&var_guid][0].value, "accent-v2");
+    assert_eq!(p1.plugin_data[&style_guid][0].value, "card-fill-v2");
+    assert_eq!(
+        p1.shared_plugin_data[&col_guid]["tokens_studio"]["collection"],
+        "Brand"
+    );
+    assert_eq!(
+        p1.shared_plugin_data[&var_guid]["tokens_studio"]["token"],
+        "accent"
+    );
+    assert_eq!(
+        p1.shared_plugin_data[&style_guid]["tokens_studio"]["style"],
+        "CardFill"
+    );
+
+    // Now edit document name, page background, geometry, and resources AND mark node invalidated.
+    rt1.name = "Renamed Plugin Preservation".to_owned();
+    rt1.pages[0].background = Some(ColorRgba::new(0.2, 0.3, 0.4, 1.0));
+    {
+        let rect = rt1.nodes.get_mut(&rect_id).expect("rect");
+        rect.width = 240.0;
+        rect.height = 140.0;
+        rect.transform.m02 = 33.0;
+    }
+    rt1.collections
+        .get_mut("Brand")
+        .expect("Brand")
+        .default_mode = "dark".to_owned();
+    rt1.collections
+        .get_mut("Brand")
+        .expect("Brand")
+        .variables
+        .get_mut("accent")
+        .expect("accent")
+        .description = Some("updated".to_owned());
+    rt1.styles.get_mut("CardFill").expect("CardFill").paints[0].opacity = 0.75;
+
+    let mut prepared = PreparedRenderData::default();
+    prepared.invalidated_nodes.insert(rect_id.clone());
+    let occ = OccurrenceId::new(rect_id.as_str());
+    prepared.geometries.insert(
+        occ.clone(),
+        CompiledGeometry {
+            node_id: occ,
+            layout: LayoutBox {
+                x: 33.0,
+                y: 12.0,
+                width: 240.0,
+                height: 140.0,
+                render_x: 33.0,
+                render_y: 12.0,
+                render_width: 240.0,
+                render_height: 140.0,
+            },
+            derived_text: None,
+        },
+    );
+
+    let fig2 = compiler
+        .compile_fig(&rt1, &AssetStore::new(), Some(&prepared))
+        .expect("compile edited");
+    let (rt2, _) = compiler.import_fig(&fig2).expect("import edited");
+    assert_eq!(rt2.name, "Renamed Plugin Preservation");
+    let rt2_bg = rt2.pages[0].background.expect("edited page background");
+    assert!((rt2_bg.r - 0.2).abs() < 1e-4 && (rt2_bg.g - 0.3).abs() < 1e-4);
+    let p2 = rt2.preserved.as_ref().expect("preserved 2");
+    assert_eq!(
+        p2.plugin_data[&rect_guid]
+            .iter()
+            .filter(|r| r.plugin_id == "com.acme.sync" && r.key == "tag" && r.value == "v1")
+            .count(),
+        2
+    );
+    assert_eq!(
+        p2.shared_plugin_data[&rect_guid]["tokens_studio"]["fill"],
+        "brand.accent"
+    );
+    assert_eq!(p2.plugin_data[&doc_guid][0].value, "doc-val");
+    assert_eq!(p2.plugin_data[&page_guid][0].value, "page-val");
+    assert_eq!(p2.plugin_data[&col_guid][0].value, "brand-v2");
+    assert_eq!(p2.plugin_data[&var_guid][0].value, "accent-v2");
+    assert_eq!(p2.plugin_data[&style_guid][0].value, "card-fill-v2");
+    assert_eq!(
+        p2.shared_plugin_data[&col_guid]["tokens_studio"]["collection"],
+        "Brand"
+    );
+    assert_eq!(
+        p2.shared_plugin_data[&var_guid]["tokens_studio"]["token"],
+        "accent"
+    );
+    assert_eq!(
+        p2.shared_plugin_data[&style_guid]["tokens_studio"]["style"],
+        "CardFill"
+    );
+    assert_eq!(
+        p2.shared_plugin_data[&doc_guid]["shared_doc"]["owner"],
+        "platform"
+    );
+    assert_eq!(
+        p2.shared_plugin_data[&page_guid]["shared_page"]["stage"],
+        "ready"
+    );
+
+    // Verify repeated `shared_plugin_data_<ns>` entries with the same (ns, key) are not collapsed.
+    let mut rep_preserved = PreservedFigData::default();
+    rep_preserved
+        .source_to_wire
+        .insert(NodeId::new("p1"), page_guid);
+    rep_preserved
+        .source_to_wire
+        .insert(NodeId::new("r1"), rect_guid);
+    rep_preserved.plugin_data.insert(
+        rect_guid,
+        vec![
+            PluginDataRecord {
+                plugin_id: "shared_plugin_data_dupns".to_owned(),
+                key: "same_key".to_owned(),
+                value: "first_val".to_owned(),
+            },
+            PluginDataRecord {
+                plugin_id: "shared_plugin_data_dupns".to_owned(),
+                key: "same_key".to_owned(),
+                value: "second_val".to_owned(),
+            },
+        ],
+    );
+    let mut rep_doc = AkDesignDocument {
+        name: "Repeated Shared".to_owned(),
+        version: 1,
+        pages: vec![PageMeta {
+            id: NodeId::new("p1"),
+            name: "Page 1".to_owned(),
+            background: None,
+            root_children: vec![NodeId::new("r1")],
+        }],
+        preserved: Some(rep_preserved),
+        ..Default::default()
+    };
+    rep_doc.nodes.insert(
+        NodeId::new("r1"),
+        NodeRecord {
+            id: NodeId::new("r1"),
+            wire_guid: Some(rect_guid),
+            parent: Some(NodeId::new("p1")),
+            kind: NodeKind::Rectangle,
+            name: "DupRect".to_owned(),
+            width: 40.0,
+            height: 40.0,
+            ..Default::default()
+        },
+    );
+    let rep_fig1 = compiler
+        .compile_fig(&rep_doc, &AssetStore::new(), None)
+        .expect("compile repeated shared");
+    let (mut rep_rt1, _) = compiler
+        .import_fig(&rep_fig1)
+        .expect("import repeated shared");
+    let rep_p1 = rep_rt1.preserved.as_ref().expect("rep preserved 1");
+    assert_eq!(
+        rep_p1.shared_plugin_data[&rect_guid]["dupns"]["same_key"],
+        "first_val"
+    );
+    assert!(
+        rep_p1.plugin_data[&rect_guid]
+            .iter()
+            .any(|r| r.plugin_id == "shared_plugin_data_dupns"
+                && r.key == "same_key"
+                && r.value == "second_val"),
+        "repeated shared_plugin_data_<ns> entry must be retained in plugin_data"
+    );
+    let rep_r1_id = rep_rt1
+        .nodes
+        .values()
+        .find(|n| n.name == "DupRect")
+        .expect("DupRect")
+        .id
+        .clone();
+    rep_rt1.nodes.get_mut(&rep_r1_id).expect("r1").width = 88.0;
+    let rep_fig2 = compiler
+        .compile_fig(&rep_rt1, &AssetStore::new(), None)
+        .expect("recompile repeated shared after edit");
+    let (rep_rt2, _) = compiler
+        .import_fig(&rep_fig2)
+        .expect("reimport repeated shared");
+    let rep_p2 = rep_rt2.preserved.as_ref().expect("rep preserved 2");
+    assert_eq!(
+        rep_p2.shared_plugin_data[&rect_guid]["dupns"]["same_key"],
+        "first_val"
+    );
+    assert!(
+        rep_p2.plugin_data[&rect_guid]
+            .iter()
+            .any(|r| r.plugin_id == "shared_plugin_data_dupns"
+                && r.key == "same_key"
+                && r.value == "second_val")
+    );
+
+    // Also verify dedicated schema-level `sharedPluginData` field (both array AND non-array wrapper) round-trips.
+    let mut ext_schema = default_fig_schema().clone();
+    let entry_def_idx = ext_schema.defs.len();
+    let entry_fields = vec![
+        KiwiField {
+            name: "namespace".to_owned(),
+            field_type: Some(KiwiFieldType::String),
+            is_array: false,
+            value: 1,
+        },
+        KiwiField {
+            name: "key".to_owned(),
+            field_type: Some(KiwiFieldType::String),
+            is_array: false,
+            value: 2,
+        },
+        KiwiField {
+            name: "value".to_owned(),
+            field_type: Some(KiwiFieldType::String),
+            is_array: false,
+            value: 3,
+        },
+    ];
+    ext_schema.defs.push(KiwiDef {
+        name: "SharedPluginDataEntry".to_owned(),
+        kind: KiwiDefKind::Message,
+        fields: entry_fields,
+        fields_by_id: BTreeMap::from([(1, 0), (2, 1), (3, 2)]),
+        fields_by_name: BTreeMap::from([
+            ("namespace".to_owned(), 0),
+            ("key".to_owned(), 1),
+            ("value".to_owned(), 2),
+        ]),
+        enum_by_value: BTreeMap::new(),
+        enum_by_name: BTreeMap::new(),
+    });
+    ext_schema
+        .defs_by_name
+        .insert("SharedPluginDataEntry".to_owned(), entry_def_idx);
+    let nc_def_idx = ext_schema.defs_by_name["NodeChange"];
+    let nc_def = &mut ext_schema.defs[nc_def_idx];
+    let next_fid = nc_def.fields_by_id.keys().next_back().copied().unwrap_or(0) + 1;
+    let new_field_idx = nc_def.fields.len();
+    nc_def.fields.push(KiwiField {
+        name: "sharedPluginData".to_owned(),
+        field_type: Some(KiwiFieldType::Named("SharedPluginDataEntry".to_owned())),
+        is_array: true,
+        value: next_fid,
+    });
+    nc_def.fields_by_id.insert(next_fid, new_field_idx);
+    nc_def
+        .fields_by_name
+        .insert("sharedPluginData".to_owned(), new_field_idx);
+
+    let ext_schema_raw = encode_binary_schema(&ext_schema).expect("encode extended schema");
+    let make_guid = |s: u32, l: u32| {
+        KiwiValue::Object(BTreeMap::from([
+            ("sessionID".to_owned(), KiwiValue::Uint(s)),
+            ("localID".to_owned(), KiwiValue::Uint(l)),
+        ]))
+    };
+    let doc_nc = KiwiValue::Object(BTreeMap::from([
+        ("guid".to_owned(), make_guid(0, 0)),
+        ("phase".to_owned(), KiwiValue::enum_named("CREATED")),
+        ("type".to_owned(), KiwiValue::enum_named("DOCUMENT")),
+        ("name".to_owned(), KiwiValue::String("Document".to_owned())),
+    ]));
+    let page_nc = KiwiValue::Object(BTreeMap::from([
+        ("guid".to_owned(), make_guid(1, 1)),
+        ("phase".to_owned(), KiwiValue::enum_named("CREATED")),
+        ("type".to_owned(), KiwiValue::enum_named("CANVAS")),
+        ("name".to_owned(), KiwiValue::String("Page 1".to_owned())),
+        (
+            "parentIndex".to_owned(),
+            KiwiValue::Object(BTreeMap::from([
+                ("guid".to_owned(), make_guid(0, 0)),
+                ("position".to_owned(), KiwiValue::String("!".to_owned())),
+            ])),
+        ),
+    ]));
+    let rect_nc = KiwiValue::Object(BTreeMap::from([
+        ("guid".to_owned(), make_guid(1, 2)),
+        ("phase".to_owned(), KiwiValue::enum_named("CREATED")),
+        ("type".to_owned(), KiwiValue::enum_named("RECTANGLE")),
+        ("name".to_owned(), KiwiValue::String("ExtRect".to_owned())),
+        (
+            "parentIndex".to_owned(),
+            KiwiValue::Object(BTreeMap::from([
+                ("guid".to_owned(), make_guid(1, 1)),
+                ("position".to_owned(), KiwiValue::String("!".to_owned())),
+            ])),
+        ),
+        (
+            "size".to_owned(),
+            KiwiValue::Object(BTreeMap::from([
+                ("x".to_owned(), KiwiValue::Float(50.0)),
+                ("y".to_owned(), KiwiValue::Float(50.0)),
+            ])),
+        ),
+        (
+            "sharedPluginData".to_owned(),
+            KiwiValue::Array(vec![KiwiValue::Object(BTreeMap::from([
+                (
+                    "namespace".to_owned(),
+                    KiwiValue::String("ext_ns".to_owned()),
+                ),
+                ("key".to_owned(), KiwiValue::String("k".to_owned())),
+                ("value".to_owned(), KiwiValue::String("v".to_owned())),
+            ]))]),
+        ),
+    ]));
+    let ext_msg = KiwiValue::Object(BTreeMap::from([
+        ("type".to_owned(), KiwiValue::enum_named("NODE_CHANGES")),
+        ("sessionID".to_owned(), KiwiValue::Uint(0)),
+        ("ackID".to_owned(), KiwiValue::Uint(0)),
+        (
+            "nodeChanges".to_owned(),
+            KiwiValue::Array(vec![doc_nc.clone(), page_nc.clone(), rect_nc]),
+        ),
+    ]));
+    let ext_data = encode_message(&ext_schema, "Message", &ext_msg).expect("encode ext msg");
+    let ext_container = encode_fig_container(
+        FigContainerKind::Design,
+        FIG_KIWI_DEFAULT_VERSION,
+        &ext_schema_raw,
+        &ext_data,
+    )
+    .expect("encode ext container");
+
+    let (mut ext_doc, ext_assets) = compiler.import_fig(&ext_container).expect("import ext fig");
+    let ext_p = ext_doc.preserved.as_ref().expect("ext preserved");
+    assert_eq!(ext_p.shared_plugin_data[&rect_guid]["ext_ns"]["k"], "v");
+    assert!(
+        ext_p
+            .node_unmodeled_fields
+            .get(&rect_guid)
+            .is_none_or(|m| !m.contains_key("sharedPluginData")),
+        "sharedPluginData must be modeled, not duplicated in node_unmodeled_fields"
+    );
+
+    let ext_rect_id = ext_doc
+        .nodes
+        .values()
+        .find(|n| n.name == "ExtRect")
+        .expect("ExtRect")
+        .id
+        .clone();
+    ext_doc.nodes.get_mut(&ext_rect_id).expect("rect").width = 123.0;
+    let ext_recompiled = compiler
+        .compile_fig(&ext_doc, &ext_assets, None)
+        .expect("recompile ext fig after edit");
+    let (ext_rt, _) = compiler
+        .import_fig(&ext_recompiled)
+        .expect("reimport ext fig");
+    assert_eq!(
+        ext_rt.preserved.as_ref().expect("p").shared_plugin_data[&rect_guid]["ext_ns"]["k"],
+        "v"
+    );
+
+    // Non-array object-wrapper `sharedPluginData` schema must emit Object{entries: [...]} instead of Array.
+    let mut map_schema = ext_schema.clone();
+    let map_def_idx = map_schema.defs.len();
+    map_schema.defs.push(KiwiDef {
+        name: "SharedPluginDataMap".to_owned(),
+        kind: KiwiDefKind::Message,
+        fields: vec![KiwiField {
+            name: "entries".to_owned(),
+            field_type: Some(KiwiFieldType::Named("SharedPluginDataEntry".to_owned())),
+            is_array: true,
+            value: 1,
+        }],
+        fields_by_id: BTreeMap::from([(1, 0)]),
+        fields_by_name: BTreeMap::from([("entries".to_owned(), 0)]),
+        enum_by_value: BTreeMap::new(),
+        enum_by_name: BTreeMap::new(),
+    });
+    map_schema
+        .defs_by_name
+        .insert("SharedPluginDataMap".to_owned(), map_def_idx);
+    let nc_def_map = &mut map_schema.defs[nc_def_idx];
+    let sp_idx = nc_def_map.fields_by_name["sharedPluginData"];
+    nc_def_map.fields[sp_idx].field_type =
+        Some(KiwiFieldType::Named("SharedPluginDataMap".to_owned()));
+    nc_def_map.fields[sp_idx].is_array = false;
+
+    let map_schema_raw = encode_binary_schema(&map_schema).expect("encode map schema");
+    let map_rect_nc = KiwiValue::Object(BTreeMap::from([
+        ("guid".to_owned(), make_guid(1, 2)),
+        ("phase".to_owned(), KiwiValue::enum_named("CREATED")),
+        ("type".to_owned(), KiwiValue::enum_named("RECTANGLE")),
+        ("name".to_owned(), KiwiValue::String("MapRect".to_owned())),
+        (
+            "parentIndex".to_owned(),
+            KiwiValue::Object(BTreeMap::from([
+                ("guid".to_owned(), make_guid(1, 1)),
+                ("position".to_owned(), KiwiValue::String("!".to_owned())),
+            ])),
+        ),
+        (
+            "size".to_owned(),
+            KiwiValue::Object(BTreeMap::from([
+                ("x".to_owned(), KiwiValue::Float(50.0)),
+                ("y".to_owned(), KiwiValue::Float(50.0)),
+            ])),
+        ),
+        (
+            "sharedPluginData".to_owned(),
+            KiwiValue::Object(BTreeMap::from([(
+                "entries".to_owned(),
+                KiwiValue::Array(vec![KiwiValue::Object(BTreeMap::from([
+                    (
+                        "namespace".to_owned(),
+                        KiwiValue::String("map_ns".to_owned()),
+                    ),
+                    ("key".to_owned(), KiwiValue::String("mk".to_owned())),
+                    ("value".to_owned(), KiwiValue::String("mv".to_owned())),
+                ]))]),
+            )])),
+        ),
+    ]));
+    let map_msg = KiwiValue::Object(BTreeMap::from([
+        ("type".to_owned(), KiwiValue::enum_named("NODE_CHANGES")),
+        ("sessionID".to_owned(), KiwiValue::Uint(0)),
+        ("ackID".to_owned(), KiwiValue::Uint(0)),
+        (
+            "nodeChanges".to_owned(),
+            KiwiValue::Array(vec![doc_nc.clone(), page_nc.clone(), map_rect_nc]),
+        ),
+    ]));
+    let map_data = encode_message(&map_schema, "Message", &map_msg).expect("encode map msg");
+    let map_container = encode_fig_container(
+        FigContainerKind::Design,
+        FIG_KIWI_DEFAULT_VERSION,
+        &map_schema_raw,
+        &map_data,
+    )
+    .expect("encode map container");
+    let (mut map_doc, map_assets) = compiler.import_fig(&map_container).expect("import map fig");
+    let map_rect_id = map_doc
+        .nodes
+        .values()
+        .find(|n| n.name == "MapRect")
+        .expect("MapRect")
+        .id
+        .clone();
+    map_doc.nodes.get_mut(&map_rect_id).expect("rect").width = 144.0;
+    let map_recompiled = compiler
+        .compile_fig(&map_doc, &map_assets, None)
+        .expect("recompile non-array sharedPluginData schema after edit");
+    let (map_rt, _) = compiler
+        .import_fig(&map_recompiled)
+        .expect("reimport non-array sharedPluginData");
+    assert_eq!(
+        map_rt.preserved.as_ref().expect("p").shared_plugin_data[&rect_guid]["map_ns"]["mk"],
+        "mv"
+    );
+
+    // Object-wrapper schema whose entry uses `pluginID` instead of `namespace` must also round-trip symmetrically.
+    let mut pid_schema = map_schema.clone();
+    let pid_entry_idx = pid_schema.defs_by_name["SharedPluginDataEntry"];
+    let pid_entry_def = &mut pid_schema.defs[pid_entry_idx];
+    pid_entry_def.fields[0].name = "pluginID".to_owned();
+    pid_entry_def.fields_by_name.remove("namespace");
+    pid_entry_def
+        .fields_by_name
+        .insert("pluginID".to_owned(), 0);
+    let pid_schema_raw = encode_binary_schema(&pid_schema).expect("encode pid schema");
+    let pid_rect_nc = KiwiValue::Object(BTreeMap::from([
+        ("guid".to_owned(), make_guid(1, 2)),
+        ("phase".to_owned(), KiwiValue::enum_named("CREATED")),
+        ("type".to_owned(), KiwiValue::enum_named("RECTANGLE")),
+        (
+            "name".to_owned(),
+            KiwiValue::String("PidMapRect".to_owned()),
+        ),
+        (
+            "parentIndex".to_owned(),
+            KiwiValue::Object(BTreeMap::from([
+                ("guid".to_owned(), make_guid(1, 1)),
+                ("position".to_owned(), KiwiValue::String("!".to_owned())),
+            ])),
+        ),
+        (
+            "size".to_owned(),
+            KiwiValue::Object(BTreeMap::from([
+                ("x".to_owned(), KiwiValue::Float(50.0)),
+                ("y".to_owned(), KiwiValue::Float(50.0)),
+            ])),
+        ),
+        (
+            "sharedPluginData".to_owned(),
+            KiwiValue::Object(BTreeMap::from([(
+                "entries".to_owned(),
+                KiwiValue::Array(vec![KiwiValue::Object(BTreeMap::from([
+                    (
+                        "pluginID".to_owned(),
+                        KiwiValue::String("pid_ns".to_owned()),
+                    ),
+                    ("key".to_owned(), KiwiValue::String("pk".to_owned())),
+                    ("value".to_owned(), KiwiValue::String("pv".to_owned())),
+                ]))]),
+            )])),
+        ),
+    ]));
+    let pid_msg = KiwiValue::Object(BTreeMap::from([
+        ("type".to_owned(), KiwiValue::enum_named("NODE_CHANGES")),
+        ("sessionID".to_owned(), KiwiValue::Uint(0)),
+        ("ackID".to_owned(), KiwiValue::Uint(0)),
+        (
+            "nodeChanges".to_owned(),
+            KiwiValue::Array(vec![doc_nc, page_nc, pid_rect_nc]),
+        ),
+    ]));
+    let pid_data = encode_message(&pid_schema, "Message", &pid_msg).expect("encode pid msg");
+    let pid_container = encode_fig_container(
+        FigContainerKind::Design,
+        FIG_KIWI_DEFAULT_VERSION,
+        &pid_schema_raw,
+        &pid_data,
+    )
+    .expect("encode pid container");
+    let (mut pid_doc, pid_assets) = compiler.import_fig(&pid_container).expect("import pid fig");
+    assert_eq!(
+        pid_doc.preserved.as_ref().expect("p").shared_plugin_data[&rect_guid]["pid_ns"]["pk"],
+        "pv"
+    );
+    let pid_rect_id = pid_doc
+        .nodes
+        .values()
+        .find(|n| n.name == "PidMapRect")
+        .expect("PidMapRect")
+        .id
+        .clone();
+    pid_doc.nodes.get_mut(&pid_rect_id).expect("rect").width = 160.0;
+    let pid_recompiled = compiler
+        .compile_fig(&pid_doc, &pid_assets, None)
+        .expect("recompile pluginID wrapper schema after edit");
+    let (pid_rt, _) = compiler
+        .import_fig(&pid_recompiled)
+        .expect("reimport pluginID wrapper schema");
+    assert_eq!(
+        pid_rt.preserved.as_ref().expect("p").shared_plugin_data[&rect_guid]["pid_ns"]["pk"],
+        "pv"
+    );
+}
+
+#[test]
+fn wire_image_keys_and_canonical_sha256_roundtrip() {
+    let compiler = KiwiFigCompiler::new();
+    let orig_zip = read_zip_archive(KITCHEN_SINK_FIG_BYTES).expect("read kitchen_sink zip");
+    let expected_wire_keys = [
+        "9b1f8ae5dc491fccb258bcde1ac4b15bc894c000",
+        "b49f5829a7232be67014b7acfda03c3179a74b1a",
+        "4e73d7a82f994080d9869d91e33de47b48a456cc",
+    ];
+
+    let (mut doc, assets) = compiler
+        .import_fig(KITCHEN_SINK_FIG_BYTES)
+        .expect("import kitchen_sink");
+    let preserved = doc.preserved.as_ref().expect("preserved");
+
+    for wire_key in expected_wire_keys {
+        let orig_bytes = &orig_zip[&format!("images/{wire_key}")];
+        let expected_sha = sha256_hex(orig_bytes);
+        assert_eq!(expected_sha.len(), 64);
+        assert_eq!(
+            preserved
+                .asset_wire_to_sha256
+                .get(wire_key)
+                .map(String::as_str),
+            Some(expected_sha.as_str())
+        );
+        assert_eq!(assets.get(&expected_sha), Some(orig_bytes.as_slice()));
+        assert_eq!(assets.meta[&expected_sha].sha256, expected_sha);
+    }
+
+    // Verify image-fill nodes in IR reference the canonical 64-hex SHA-256 digest.
+    let png_node_id = doc
+        .nodes
+        .values()
+        .find(|n| n.name == "image-fill-png")
+        .expect("image-fill-png node")
+        .id
+        .clone();
+    let png_expected_sha = sha256_hex(&orig_zip["images/9b1f8ae5dc491fccb258bcde1ac4b15bc894c000"]);
+    let png_paint_hash = doc.nodes[&png_node_id]
+        .fills
+        .iter()
+        .find_map(|p| match &p.kind {
+            PaintKind::Image { asset_hash, .. } => Some(asset_hash.clone()),
+            _ => None,
+        })
+        .expect("image paint");
+    assert_eq!(png_paint_hash, png_expected_sha);
+
+    // Edit image-fill-png so export synthesizes its NodeChange (not verbatim raw_node_changes).
+    doc.nodes.get_mut(&png_node_id).expect("png node").opacity = 0.85;
+    let compiled = compiler
+        .compile_fig(&doc, &assets, None)
+        .expect("compile kitchen_sink after image node edit");
+
+    let comp_zip = read_zip_archive(&compiled).expect("read compiled zip");
+    for wire_key in expected_wire_keys {
+        assert_eq!(
+            comp_zip.get(&format!("images/{wire_key}")),
+            orig_zip.get(&format!("images/{wire_key}")),
+            "compiled ZIP must preserve original 40-hex wire image key {wire_key}"
+        );
+    }
+
+    let container = decode_fig_container(&comp_zip["canvas.fig"]).expect("decode container");
+    let schema = decode_binary_schema(&container.schema_raw).expect("decode schema");
+    let msg = decode_message(&schema, "Message", &container.data_raw).expect("decode message");
+    let png_nc = msg
+        .field("nodeChanges")
+        .and_then(KiwiValue::as_array)
+        .expect("nodeChanges")
+        .iter()
+        .find(|nc| nc.field("name").and_then(KiwiValue::as_str) == Some("image-fill-png"))
+        .expect("compiled image-fill-png NC");
+    let wire_hash_hex = png_nc
+        .field("fillPaints")
+        .and_then(KiwiValue::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|p| p.field("image"))
+        .and_then(|img| img.field("hash"))
+        .and_then(KiwiValue::as_bytes)
+        .map(hex::encode)
+        .expect("compiled paint.image.hash");
+    assert_eq!(wire_hash_hex, "9b1f8ae5dc491fccb258bcde1ac4b15bc894c000");
+}
+
+#[test]
+fn regenerated_glyphs_emit_real_vector_outlines_and_deduplicate() {
+    let compiler = KiwiFigCompiler::new();
+    let shaper = CosmicTextShaper::new();
+
+    let page_id = NodeId::new("page-glyphs");
+    let text_sid = SourceId::new("glyph.sample").expect("sid");
+    let text_id = NodeId::from(text_sid.clone());
+    let text_data = TextData {
+        content: "HH O".to_owned(),
+        default_style: TextStyle {
+            font: FontSpec {
+                family: "Inter".to_owned(),
+                style: "Regular".to_owned(),
+                weight: 400,
+                italic: false,
+            },
+            font_size: 24.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let shaped = shaper
+        .shape_text(&text_data, None, None)
+        .expect("shape real text");
+    let mut prepared = PreparedRenderData {
+        invalidated_nodes: BTreeSet::from([text_id.clone()]),
+        ..Default::default()
+    };
+    for run in &shaped.runs {
+        if let Some(face) = shaper.font_face(&run.face_id) {
+            prepared.font_faces.insert(run.face_id.clone(), face);
+        }
+    }
+    let occ = OccurrenceId::new(text_id.as_str());
+    prepared.geometries.insert(
+        occ.clone(),
+        CompiledGeometry {
+            node_id: occ,
+            layout: LayoutBox {
+                x: 0.0,
+                y: 0.0,
+                width: shaped.metrics.width,
+                height: shaped.metrics.height,
+                render_x: 0.0,
+                render_y: 0.0,
+                render_width: shaped.metrics.width,
+                render_height: shaped.metrics.height,
+            },
+            derived_text: Some(shaped),
+        },
+    );
+
+    let mut doc = AkDesignDocument {
+        name: "Glyph Outlines".to_owned(),
+        version: 1,
+        pages: vec![PageMeta {
+            id: page_id.clone(),
+            name: "Page 1".to_owned(),
+            background: None,
+            root_children: vec![text_id.clone()],
+        }],
+        ..Default::default()
+    };
+    doc.nodes.insert(
+        text_id.clone(),
+        NodeRecord {
+            id: text_id.clone(),
+            source_id: Some(text_sid),
+            parent: Some(page_id),
+            kind: NodeKind::Text,
+            name: "GlyphSample".to_owned(),
+            width: 120.0,
+            height: 32.0,
+            text: Some(text_data),
+            ..Default::default()
+        },
+    );
+
+    let fig_bytes = compiler
+        .compile_fig(&doc, &AssetStore::new(), Some(&prepared))
+        .expect("compile glyph outlines");
+    let zip = read_zip_archive(&fig_bytes).expect("read zip");
+    let container = decode_fig_container(&zip["canvas.fig"]).expect("decode container");
+    let schema = decode_binary_schema(&container.schema_raw).expect("decode schema");
+    let msg = decode_message(&schema, "Message", &container.data_raw).expect("decode msg");
+    let blobs: Vec<&[u8]> = msg
+        .field("blobs")
+        .and_then(KiwiValue::as_array)
+        .expect("blobs")
+        .iter()
+        .map(|b| {
+            b.field("bytes")
+                .and_then(KiwiValue::as_bytes)
+                .unwrap_or(&[])
+        })
+        .collect();
+    let text_nc = msg
+        .field("nodeChanges")
+        .and_then(KiwiValue::as_array)
+        .expect("ncs")
+        .iter()
+        .find(|nc| nc.field("name").and_then(KiwiValue::as_str) == Some("GlyphSample"))
+        .expect("GlyphSample NC");
+    let glyphs = text_nc
+        .field("derivedTextData")
+        .and_then(|dt| dt.field("glyphs"))
+        .and_then(KiwiValue::as_array)
+        .expect("glyphs");
+
+    let mut blob_by_char_idx: BTreeMap<u32, u32> = BTreeMap::new();
+    for g in glyphs {
+        let first_char = g
+            .field("firstCharacter")
+            .and_then(KiwiValue::as_u32)
+            .expect("firstCharacter");
+        if let Some(bidx) = g.field("commandsBlob").and_then(KiwiValue::as_u32) {
+            let raw = blobs[bidx as usize];
+            assert_ne!(raw, &[0_u8], "must never emit empty [0] close-path blob");
+            let decoded = decode_commands_blob(raw).expect("valid commands blob");
+            assert!(
+                decoded.starts_with("M "),
+                "expected MoveTo command: {decoded}"
+            );
+            assert!(
+                decoded.contains(" L ") || decoded.contains(" Q ") || decoded.contains(" C "),
+                "expected real drawing segments: {decoded}"
+            );
+            blob_by_char_idx.insert(first_char, bidx);
+        }
+    }
+
+    // "HH O": char 0 = 'H', char 1 = 'H', char 2 = ' ' (no outline), char 3 = 'O'
+    let h0 = *blob_by_char_idx.get(&0).expect("first H glyph outline");
+    let h1 = *blob_by_char_idx.get(&1).expect("second H glyph outline");
+    let o3 = *blob_by_char_idx.get(&3).expect("O glyph outline");
+    assert_eq!(
+        h0, h1,
+        "repeated identical glyphs must deduplicate to one blob index"
+    );
+    assert_ne!(h0, o3, "distinct glyphs must emit distinct blob indices");
+    assert_ne!(blobs[h0 as usize], blobs[o3 as usize]);
+    assert!(
+        !blob_by_char_idx.contains_key(&2),
+        "space glyph without contours must omit commandsBlob instead of emitting [0]"
+    );
+}
+
+fn extract_wire_transform(nc: &serde_json::Value) -> Transform2D {
+    let t = nc
+        .get("transform")
+        .and_then(serde_json::Value::as_object)
+        .expect("wire transform object");
+    let f = |k: &str| t.get(k).and_then(serde_json::Value::as_f64).unwrap_or(0.0) as f32;
+    Transform2D {
+        m00: f("m00"),
+        m01: f("m01"),
+        m02: f("m02"),
+        m10: f("m10"),
+        m11: f("m11"),
+        m12: f("m12"),
+    }
+}
+
+fn assert_corners_match_wire_and_layout(
+    authored: &NodeRecord,
+    imported: &NodeRecord,
+    wire: Transform2D,
+) {
+    assert!((imported.transform.m00 - 1.0).abs() < 1e-4);
+    assert!(imported.transform.m01.abs() < 1e-4);
+    assert!(imported.transform.m10.abs() < 1e-4);
+    assert!((imported.transform.m11 - 1.0).abs() < 1e-4);
+
+    let authored_t = build_local_transform2d(
+        authored.transform.m02,
+        authored.transform.m12,
+        authored.width,
+        authored.height,
+        authored,
+    );
+    let imported_t = build_local_transform2d(
+        imported.transform.m02,
+        imported.transform.m12,
+        imported.width,
+        imported.height,
+        imported,
+    );
+    let corners = [
+        (0.0, 0.0),
+        (authored.width, 0.0),
+        (authored.width, authored.height),
+        (0.0, authored.height),
+    ];
+    for (px, py) in corners {
+        let (ax, ay) = transform_point_2d(authored_t, px, py);
+        let (wx, wy) = transform_point_2d(wire, px, py);
+        let (ix, iy) = transform_point_2d(imported_t, px, py);
+        assert!(
+            (ax - wx).abs() < 1e-3 && (ay - wy).abs() < 1e-3,
+            "wire corner ({wx}, {wy}) must match authored layout corner ({ax}, {ay}) for {}",
+            authored.name
+        );
+        assert!(
+            (ix - wx).abs() < 1e-3 && (iy - wy).abs() < 1e-3,
+            "re-imported layout corner ({ix}, {iy}) must match wire corner ({wx}, {wy}) for {}",
+            authored.name
+        );
+    }
+}
+
+#[test]
+fn edited_geometry_parent_relative_transforms_flips_and_grid_roundtrip() {
+    let compiler = KiwiFigCompiler::new();
+    let page_id = NodeId::new("page-geom");
+    let parent_id = NodeId::new("frame.parent");
+    let mid_id = NodeId::new("frame.mid");
+    let child_id = NodeId::new("frame.child");
+    let sparse_gc_id = NodeId::new("frame.sparse-gc");
+    let flip_x_only_id = NodeId::new("shape.flip-x");
+    let flip_y_only_id = NodeId::new("shape.flip-y");
+    let both_flips_id = NodeId::new("shape.both-flips");
+    let rot_fx_id = NodeId::new("shape.rot-fx");
+    let rot_fy_id = NodeId::new("shape.rot-fy");
+    let grid_id = NodeId::new("grid.board");
+    let grid_item_id = NodeId::new("grid.item");
+
+    let mut doc = AkDesignDocument {
+        name: "Geometry and Grid".to_owned(),
+        version: 1,
+        pages: vec![PageMeta {
+            id: page_id.clone(),
+            name: "Page 1".to_owned(),
+            background: None,
+            root_children: vec![
+                parent_id.clone(),
+                flip_x_only_id.clone(),
+                flip_y_only_id.clone(),
+                both_flips_id.clone(),
+                rot_fx_id.clone(),
+                rot_fy_id.clone(),
+                grid_id.clone(),
+            ],
+        }],
+        ..Default::default()
+    };
+
+    doc.nodes.insert(
+        parent_id.clone(),
+        NodeRecord {
+            id: parent_id.clone(),
+            source_id: Some(SourceId::new("frame.parent").expect("sid")),
+            parent: Some(page_id.clone()),
+            children: vec![child_id.clone(), mid_id.clone()],
+            kind: NodeKind::Frame,
+            name: "Parent".to_owned(),
+            width: 300.0,
+            height: 200.0,
+            ..Default::default()
+        },
+    );
+    doc.nodes.insert(
+        child_id.clone(),
+        NodeRecord {
+            id: child_id.clone(),
+            source_id: Some(SourceId::new("frame.child").expect("sid")),
+            parent: Some(parent_id.clone()),
+            kind: NodeKind::Rectangle,
+            name: "Child".to_owned(),
+            width: 80.0,
+            height: 40.0,
+            ..Default::default()
+        },
+    );
+    doc.nodes.insert(
+        mid_id.clone(),
+        NodeRecord {
+            id: mid_id.clone(),
+            source_id: Some(SourceId::new("frame.mid").expect("sid")),
+            parent: Some(parent_id.clone()),
+            children: vec![sparse_gc_id.clone()],
+            kind: NodeKind::Frame,
+            name: "Mid".to_owned(),
+            width: 150.0,
+            height: 100.0,
+            transform: Transform2D {
+                m02: 20.0,
+                m12: 10.0,
+                ..Transform2D::identity()
+            },
+            ..Default::default()
+        },
+    );
+    doc.nodes.insert(
+        sparse_gc_id.clone(),
+        NodeRecord {
+            id: sparse_gc_id.clone(),
+            source_id: Some(SourceId::new("frame.sparse-gc").expect("sid")),
+            parent: Some(mid_id.clone()),
+            kind: NodeKind::Rectangle,
+            name: "SparseGrandchild".to_owned(),
+            width: 40.0,
+            height: 20.0,
+            ..Default::default()
+        },
+    );
+    let flip_x_node = NodeRecord {
+        id: flip_x_only_id.clone(),
+        source_id: Some(SourceId::new("shape.flip-x").expect("sid")),
+        parent: Some(page_id.clone()),
+        kind: NodeKind::Rectangle,
+        name: "FlipXOnly".to_owned(),
+        width: 60.0,
+        height: 40.0,
+        transform: Transform2D {
+            m02: 20.0,
+            m12: 30.0,
+            ..Transform2D::identity()
+        },
+        rotation: 0.0,
+        flip_x: true,
+        flip_y: false,
+        ..Default::default()
+    };
+    let flip_y_node = NodeRecord {
+        id: flip_y_only_id.clone(),
+        source_id: Some(SourceId::new("shape.flip-y").expect("sid")),
+        parent: Some(page_id.clone()),
+        kind: NodeKind::Rectangle,
+        name: "FlipYOnly".to_owned(),
+        width: 60.0,
+        height: 40.0,
+        transform: Transform2D {
+            m02: 20.0,
+            m12: 30.0,
+            ..Transform2D::identity()
+        },
+        rotation: 0.0,
+        flip_x: false,
+        flip_y: true,
+        ..Default::default()
+    };
+    let both_flips_node = NodeRecord {
+        id: both_flips_id.clone(),
+        source_id: Some(SourceId::new("shape.both-flips").expect("sid")),
+        parent: Some(page_id.clone()),
+        kind: NodeKind::Rectangle,
+        name: "BothFlipsRot".to_owned(),
+        width: 60.0,
+        height: 40.0,
+        transform: Transform2D {
+            m02: 50.0,
+            m12: 60.0,
+            ..Transform2D::identity()
+        },
+        rotation: 15.0,
+        flip_x: true,
+        flip_y: true,
+        ..Default::default()
+    };
+    let rot_fx_node = NodeRecord {
+        id: rot_fx_id.clone(),
+        source_id: Some(SourceId::new("shape.rot-fx").expect("sid")),
+        parent: Some(page_id.clone()),
+        kind: NodeKind::Rectangle,
+        name: "RotFlipX".to_owned(),
+        width: 60.0,
+        height: 40.0,
+        transform: Transform2D {
+            m02: 15.0,
+            m12: 25.0,
+            ..Transform2D::identity()
+        },
+        rotation: 30.0,
+        flip_x: true,
+        flip_y: false,
+        ..Default::default()
+    };
+    let rot_fy_node = NodeRecord {
+        id: rot_fy_id.clone(),
+        source_id: Some(SourceId::new("shape.rot-fy").expect("sid")),
+        parent: Some(page_id.clone()),
+        kind: NodeKind::Rectangle,
+        name: "RotFlipY".to_owned(),
+        width: 60.0,
+        height: 40.0,
+        transform: Transform2D {
+            m02: 90.0,
+            m12: 45.0,
+            ..Transform2D::identity()
+        },
+        rotation: 20.0,
+        flip_x: false,
+        flip_y: true,
+        ..Default::default()
+    };
+    doc.nodes
+        .insert(flip_x_only_id.clone(), flip_x_node.clone());
+    doc.nodes
+        .insert(flip_y_only_id.clone(), flip_y_node.clone());
+    doc.nodes
+        .insert(both_flips_id.clone(), both_flips_node.clone());
+    doc.nodes.insert(rot_fx_id.clone(), rot_fx_node.clone());
+    doc.nodes.insert(rot_fy_id.clone(), rot_fy_node.clone());
+    doc.nodes.insert(
+        grid_id.clone(),
+        NodeRecord {
+            id: grid_id.clone(),
+            source_id: Some(SourceId::new("grid.board").expect("sid")),
+            parent: Some(page_id),
+            children: vec![grid_item_id.clone()],
+            kind: NodeKind::Frame,
+            name: "GridBoard".to_owned(),
+            width: 400.0,
+            height: 200.0,
+            auto_layout: Some(AutoLayout {
+                mode: LayoutMode::Grid,
+                gap: 12.0,
+                counter_axis_spacing: Some(20.0),
+                grid_columns: vec![
+                    GridTrack::Fixed(120.0),
+                    GridTrack::Fr(1.0),
+                    GridTrack::Auto,
+                    GridTrack::Hug,
+                ],
+                grid_rows: vec![GridTrack::Fixed(48.0), GridTrack::Fr(2.0)],
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    );
+    doc.nodes.insert(
+        grid_item_id.clone(),
+        NodeRecord {
+            id: grid_item_id.clone(),
+            source_id: Some(SourceId::new("grid.item").expect("sid")),
+            parent: Some(grid_id.clone()),
+            kind: NodeKind::Rectangle,
+            name: "GridItem".to_owned(),
+            width: 100.0,
+            height: 48.0,
+            grid_placement: Some(GridPlacement {
+                row: Some(2),
+                col: Some(3),
+                row_span: 1,
+                col_span: 2,
+            }),
+            ..Default::default()
+        },
+    );
+
+    let parent_occ = OccurrenceId::new(parent_id.as_str());
+    let child_occ = parent_occ.child(child_id.as_str());
+    let mid_occ = parent_occ.child(mid_id.as_str());
+    let sparse_gc_occ = mid_occ.child(sparse_gc_id.as_str());
+    // Intentionally omit `mid_occ` from `prepared.geometries` to verify sparse parent origin accumulation.
+    let mut prepared = PreparedRenderData {
+        invalidated_nodes: BTreeSet::from([
+            parent_id.clone(),
+            child_id.clone(),
+            sparse_gc_id.clone(),
+        ]),
+        ..Default::default()
+    };
+    prepared.geometries.insert(
+        parent_occ.clone(),
+        CompiledGeometry {
+            node_id: parent_occ,
+            layout: LayoutBox {
+                x: 100.0,
+                y: 50.0,
+                width: 300.0,
+                height: 200.0,
+                render_x: 100.0,
+                render_y: 50.0,
+                render_width: 300.0,
+                render_height: 200.0,
+            },
+            derived_text: None,
+        },
+    );
+    prepared.geometries.insert(
+        child_occ.clone(),
+        CompiledGeometry {
+            node_id: child_occ,
+            layout: LayoutBox {
+                x: 130.0,
+                y: 85.0,
+                width: 80.0,
+                height: 40.0,
+                render_x: 130.0,
+                render_y: 85.0,
+                render_width: 80.0,
+                render_height: 40.0,
+            },
+            derived_text: None,
+        },
+    );
+    prepared.geometries.insert(
+        sparse_gc_occ.clone(),
+        CompiledGeometry {
+            node_id: sparse_gc_occ,
+            layout: LayoutBox {
+                x: 135.0,
+                y: 80.0,
+                width: 40.0,
+                height: 20.0,
+                render_x: 135.0,
+                render_y: 80.0,
+                render_width: 40.0,
+                render_height: 20.0,
+            },
+            derived_text: None,
+        },
+    );
+
+    let fig1 = compiler
+        .compile_fig(&doc, &AssetStore::new(), Some(&prepared))
+        .expect("compile geometry & grid");
+    let (wire_ncs, _) = decode_fig_message_parts(&fig1);
+    let (mut rt1, _) = compiler.import_fig(&fig1).expect("import geometry & grid");
+
+    // 1. Parent-relative coordinates (direct and sparse PreparedRenderData ancestor accumulation)
+    let rt_parent = &rt1.nodes[&parent_id];
+    let rt_child = &rt1.nodes[&child_id];
+    let rt_sparse_gc = &rt1.nodes[&sparse_gc_id];
+    assert!((rt_parent.transform.m02 - 100.0).abs() < 1e-3);
+    assert!((rt_parent.transform.m12 - 50.0).abs() < 1e-3);
+    assert!((rt_child.transform.m02 - 30.0).abs() < 1e-3);
+    assert!((rt_child.transform.m12 - 35.0).abs() < 1e-3);
+    assert!(
+        (rt_sparse_gc.transform.m02 - 15.0).abs() < 1e-3
+            && (rt_sparse_gc.transform.m12 - 20.0).abs() < 1e-3,
+        "sparse PreparedRenderData must accumulate intermediate parent origin (100+20, 50+10)"
+    );
+
+    // 2. Transform/rotation/flip 4-corner alignment across wire, bounds.rs, and raster semantics
+    let wire_by_name = |name: &str| {
+        let nc = wire_ncs
+            .values()
+            .flatten()
+            .find(|nc| nc.get("name").and_then(serde_json::Value::as_str) == Some(name))
+            .unwrap_or_else(|| panic!("missing wire NC `{name}`"));
+        extract_wire_transform(nc)
+    };
+    let wire_fx_only = wire_by_name("FlipXOnly");
+    let wire_fy_only = wire_by_name("FlipYOnly");
+    // Pure horizontal flip must keep box over [20, 80], not [-40, 20].
+    let (fx0_x, fx0_y) = transform_point_2d(wire_fx_only, 0.0, 0.0);
+    let (fx1_x, fx1_y) = transform_point_2d(wire_fx_only, 60.0, 40.0);
+    assert!((fx0_x - 80.0).abs() < 1e-3 && (fx0_y - 30.0).abs() < 1e-3);
+    assert!((fx1_x - 20.0).abs() < 1e-3 && (fx1_y - 70.0).abs() < 1e-3);
+    // Pure vertical flip must keep box over [30, 70], not [-10, 30].
+    let (fy0_x, fy0_y) = transform_point_2d(wire_fy_only, 0.0, 0.0);
+    let (fy1_x, fy1_y) = transform_point_2d(wire_fy_only, 60.0, 40.0);
+    assert!((fy0_x - 20.0).abs() < 1e-3 && (fy0_y - 70.0).abs() < 1e-3);
+    assert!((fy1_x - 80.0).abs() < 1e-3 && (fy1_y - 30.0).abs() < 1e-3);
+
+    assert_corners_match_wire_and_layout(&flip_x_node, &rt1.nodes[&flip_x_only_id], wire_fx_only);
+    assert_corners_match_wire_and_layout(&flip_y_node, &rt1.nodes[&flip_y_only_id], wire_fy_only);
+    let rt_both = &rt1.nodes[&both_flips_id];
+    assert!(
+        rt_both.flip_x && rt_both.flip_y,
+        "authored flip_x && flip_y must round-trip without collapsing into pure rotation"
+    );
+    assert!((rt_both.rotation - 15.0).abs() < 1e-3);
+    assert!((rt_both.transform.m02 - 50.0).abs() < 1e-3);
+    assert!((rt_both.transform.m12 - 60.0).abs() < 1e-3);
+    assert_corners_match_wire_and_layout(&both_flips_node, rt_both, wire_by_name("BothFlipsRot"));
+    assert_corners_match_wire_and_layout(
+        &rot_fx_node,
+        &rt1.nodes[&rot_fx_id],
+        wire_by_name("RotFlipX"),
+    );
+    assert_corners_match_wire_and_layout(
+        &rot_fy_node,
+        &rt1.nodes[&rot_fy_id],
+        wire_by_name("RotFlipY"),
+    );
+
+    // 3. CSS Grid tracks, gaps, and child placement round-trip
+    let rt_grid_al = rt1.nodes[&grid_id]
+        .auto_layout
+        .as_ref()
+        .expect("grid auto_layout");
+    assert_eq!(rt_grid_al.mode, LayoutMode::Grid);
+    assert!((rt_grid_al.gap - 12.0).abs() < 1e-3);
+    assert_eq!(rt_grid_al.counter_axis_spacing, Some(20.0));
+    assert_eq!(
+        rt_grid_al.grid_columns,
+        vec![
+            GridTrack::Fixed(120.0),
+            GridTrack::Fr(1.0),
+            GridTrack::Auto,
+            GridTrack::Hug,
+        ]
+    );
+    assert_eq!(
+        rt_grid_al.grid_rows,
+        vec![GridTrack::Fixed(48.0), GridTrack::Fr(2.0)]
+    );
+    assert_eq!(
+        rt1.nodes[&grid_item_id].grid_placement,
+        Some(GridPlacement {
+            row: Some(2),
+            col: Some(3),
+            row_span: 1,
+            col_span: 2,
+        })
+    );
+
+    // 4. Saved geometry guard when prepared == None: editing translation/rotation bypasses stale saved_geometry
+    {
+        let child = rt1.nodes.get_mut(&child_id).expect("child");
+        child.transform.m02 = 77.0;
+        child.transform.m12 = 66.0;
+        child.rotation = 45.0;
+        // Also edit opacity on rot_fx_id and both_flips_id so they take the synthesized path without double-rotating.
+        rt1.nodes.get_mut(&rot_fx_id).expect("rot_fx").opacity = 0.5;
+        rt1.nodes
+            .get_mut(&both_flips_id)
+            .expect("both_flips")
+            .opacity = 0.6;
+    }
+    let fig2 = compiler
+        .compile_fig(&rt1, &AssetStore::new(), None)
+        .expect("compile edited translation/rotation without prepared");
+    let (wire_ncs2, _) = decode_fig_message_parts(&fig2);
+    let (rt2, _) = compiler.import_fig(&fig2).expect("reimport edited");
+    let rt2_child = &rt2.nodes[&child_id];
+    assert!((rt2_child.transform.m02 - 77.0).abs() < 1e-3);
+    assert!((rt2_child.transform.m12 - 66.0).abs() < 1e-3);
+    assert!((rt2_child.rotation - 45.0).abs() < 1e-3);
+    let wire_rot_fx2 = extract_wire_transform(
+        wire_ncs2
+            .values()
+            .flatten()
+            .find(|nc| nc.get("name").and_then(serde_json::Value::as_str) == Some("RotFlipX"))
+            .expect("RotFlipX wire NC 2"),
+    );
+    assert_corners_match_wire_and_layout(&rot_fx_node, &rt2.nodes[&rot_fx_id], wire_rot_fx2);
+    let rt2_both = &rt2.nodes[&both_flips_id];
+    assert!(rt2_both.flip_x && rt2_both.flip_y);
+    assert!((rt2_both.rotation - 15.0).abs() < 1e-3);
+    let wire_both2 = extract_wire_transform(
+        wire_ncs2
+            .values()
+            .flatten()
+            .find(|nc| nc.get("name").and_then(serde_json::Value::as_str) == Some("BothFlipsRot"))
+            .expect("BothFlipsRot wire NC 2"),
+    );
+    assert_corners_match_wire_and_layout(&both_flips_node, rt2_both, wire_both2);
+}
+
+#[test]
+fn linked_collection_dot_token_bindings_and_edited_default_mode_roundtrip() {
+    let compiler = KiwiFigCompiler::new();
+    let page_id = NodeId::new("page-vars");
+    let card_a_id = NodeId::new("card.dot");
+    let card_b_id = NodeId::new("card.bare");
+
+    let mut doc = AkDesignDocument {
+        name: "Token Bindings".to_owned(),
+        version: 1,
+        pages: vec![PageMeta {
+            id: page_id.clone(),
+            name: "Page 1".to_owned(),
+            background: None,
+            root_children: vec![card_a_id.clone(), card_b_id.clone()],
+        }],
+        ..Default::default()
+    };
+
+    let mut vars = BTreeMap::new();
+    vars.insert(
+        "accent".to_owned(),
+        VariableDef {
+            name: "accent".to_owned(),
+            var_type: VariableType::Color,
+            values_by_mode: BTreeMap::from([
+                (
+                    "light".to_owned(),
+                    VariableValue::Color(ColorRgba::new(0.2, 0.4, 0.9, 1.0)),
+                ),
+                (
+                    "dark".to_owned(),
+                    VariableValue::Color(ColorRgba::new(0.5, 0.7, 1.0, 1.0)),
+                ),
+            ]),
+            description: None,
+        },
+    );
+    vars.insert(
+        "radius_lg".to_owned(),
+        VariableDef {
+            name: "radius_lg".to_owned(),
+            var_type: VariableType::Float,
+            values_by_mode: BTreeMap::from([
+                ("light".to_owned(), VariableValue::Float(16.0)),
+                ("dark".to_owned(), VariableValue::Float(12.0)),
+            ]),
+            description: None,
+        },
+    );
+    vars.insert(
+        "spacing_sm".to_owned(),
+        VariableDef {
+            name: "spacing_sm".to_owned(),
+            var_type: VariableType::Float,
+            values_by_mode: BTreeMap::from([
+                ("light".to_owned(), VariableValue::Float(8.0)),
+                ("dark".to_owned(), VariableValue::Float(6.0)),
+            ]),
+            description: None,
+        },
+    );
+    doc.collections.insert(
+        "Theme".to_owned(),
+        VariableCollection {
+            name: "Theme".to_owned(),
+            default_mode: "light".to_owned(),
+            modes: vec![
+                VariableMode {
+                    id: "light".to_owned(),
+                    name: "light".to_owned(),
+                },
+                VariableMode {
+                    id: "dark".to_owned(),
+                    name: "dark".to_owned(),
+                },
+            ],
+            variables: vars,
+        },
+    );
+
+    doc.nodes.insert(
+        card_a_id.clone(),
+        NodeRecord {
+            id: card_a_id.clone(),
+            source_id: Some(SourceId::new("card.dot").expect("sid")),
+            parent: Some(page_id.clone()),
+            kind: NodeKind::Frame,
+            name: "DotCard".to_owned(),
+            width: 100.0,
+            height: 100.0,
+            fills: vec![Paint {
+                visible: true,
+                opacity: 1.0,
+                blend_mode: BlendMode::Normal,
+                kind: PaintKind::Solid {
+                    color: ColorRgba::new(0.2, 0.4, 0.9, 1.0),
+                    token_ref: Some("Theme.accent".to_owned()),
+                },
+            }],
+            variable_bindings: VariableBindings {
+                fields: BTreeMap::from([
+                    ("corner_radius".to_owned(), "$Theme.radius_lg".to_owned()),
+                    ("gap".to_owned(), "Theme/spacing_sm".to_owned()),
+                ]),
+            },
+            ..Default::default()
+        },
+    );
+    doc.nodes.insert(
+        card_b_id.clone(),
+        NodeRecord {
+            id: card_b_id.clone(),
+            source_id: Some(SourceId::new("card.bare").expect("sid")),
+            parent: Some(page_id),
+            kind: NodeKind::Rectangle,
+            name: "BareCard".to_owned(),
+            width: 80.0,
+            height: 80.0,
+            fills: vec![Paint {
+                visible: true,
+                opacity: 1.0,
+                blend_mode: BlendMode::Normal,
+                kind: PaintKind::Solid {
+                    color: ColorRgba::new(0.2, 0.4, 0.9, 1.0),
+                    token_ref: Some("accent".to_owned()),
+                },
+            }],
+            variable_bindings: VariableBindings {
+                fields: BTreeMap::from([("corner_radius".to_owned(), "radius_lg".to_owned())]),
+            },
+            ..Default::default()
+        },
+    );
+
+    let fig1 = compiler
+        .compile_fig(&doc, &AssetStore::new(), None)
+        .expect("compile token bindings");
+    let (mut rt1, _) = compiler.import_fig(&fig1).expect("import token bindings");
+
+    let rt_a = &rt1.nodes[&card_a_id];
+    assert!(matches!(
+        &rt_a.fills[0].kind,
+        PaintKind::Solid { token_ref: Some(t), .. } if t == "Theme/accent"
+    ));
+    assert_eq!(
+        rt_a.variable_bindings
+            .fields
+            .get("corner_radius")
+            .map(String::as_str),
+        Some("Theme/radius_lg")
+    );
+    assert_eq!(
+        rt_a.variable_bindings.fields.get("gap").map(String::as_str),
+        Some("Theme/spacing_sm")
+    );
+
+    let rt_b = &rt1.nodes[&card_b_id];
+    assert!(matches!(
+        &rt_b.fills[0].kind,
+        PaintKind::Solid { token_ref: Some(t), .. } if t == "Theme/accent"
+    ));
+    assert_eq!(
+        rt_b.variable_bindings
+            .fields
+            .get("corner_radius")
+            .map(String::as_str),
+        Some("Theme/radius_lg")
+    );
+
+    // Edit default_mode from "light" -> "dark" while preserved.mode_order still has ["light", "dark"].
+    assert_eq!(
+        rt1.preserved.as_ref().expect("preserved").mode_order["Theme"],
+        vec!["light".to_owned(), "dark".to_owned()]
+    );
+    rt1.collections
+        .get_mut("Theme")
+        .expect("Theme")
+        .default_mode = "dark".to_owned();
+
+    let fig2 = compiler
+        .compile_fig(&rt1, &AssetStore::new(), None)
+        .expect("compile after editing default_mode");
+    let (rt2, _) = compiler
+        .import_fig(&fig2)
+        .expect("reimport edited default_mode");
+    let rt_col = &rt2.collections["Theme"];
+    assert_eq!(rt_col.default_mode, "dark");
+    assert_eq!(rt_col.modes[0].id, "dark");
+    assert_eq!(rt_col.modes[1].id, "light");
+}
+
+#[test]
+fn sync_back_overwritten_baseline_digests_do_not_mask_edits() {
+    let compiler = KiwiFigCompiler::new();
+    let (mut doc, assets) = compiler
+        .import_fig(KITCHEN_SINK_FIG_BYTES)
+        .expect("import kitchen_sink");
+
+    let target_id = doc
+        .nodes
+        .values()
+        .find(|n| n.kind == NodeKind::Rectangle && !n.fills.is_empty())
+        .expect("rectangle node")
+        .id
+        .clone();
+    let target_col_name = doc
+        .collections
+        .iter()
+        .find(|(_, c)| c.modes.len() >= 2)
+        .map(|(k, _)| k.clone())
+        .expect("multi-mode collection");
+    let new_default_mode = doc.collections[&target_col_name].modes[1].id.clone();
+
+    // Edit node properties and collection default_mode.
+    {
+        let n = doc.nodes.get_mut(&target_id).expect("target node");
+        n.name = "EditedAfterSyncBack".to_owned();
+        n.width = 321.0;
+        n.fills = vec![Paint {
+            visible: true,
+            opacity: 1.0,
+            blend_mode: BlendMode::Normal,
+            kind: PaintKind::Solid {
+                color: ColorRgba::new(0.12, 0.34, 0.56, 1.0),
+                token_ref: None,
+            },
+        }];
+    }
+    doc.collections
+        .get_mut(&target_col_name)
+        .expect("col")
+        .default_mode = new_default_mode.clone();
+
+    // Simulate sync_back overwriting baseline_*_digests with the edited IR while keeping old raw_node_changes.
+    let mut preserved = doc.preserved.take().expect("preserved");
+    populate_baseline_digests(&mut preserved, &doc);
+    doc.preserved = Some(preserved);
+
+    let compiled = compiler
+        .compile_fig(&doc, &assets, None)
+        .expect("compile after sync_back baseline overwrite");
+    let (rt, _) = compiler.import_fig(&compiled).expect("reimport");
+
+    let rt_node = rt
+        .nodes
+        .values()
+        .find(|n| n.name == "EditedAfterSyncBack")
+        .expect("edited node name must survive sync_back baseline overwrite");
+    assert!((rt_node.width - 321.0).abs() < 1e-3);
+    assert!(matches!(
+        &rt_node.fills[0].kind,
+        PaintKind::Solid { color, .. }
+            if (color.r - 0.12).abs() < 1e-3
+                && (color.g - 0.34).abs() < 1e-3
+                && (color.b - 0.56).abs() < 1e-3
+    ));
+    assert_eq!(
+        rt.collections[&target_col_name].default_mode,
+        new_default_mode
+    );
+}
+
+#[test]
+fn moving_node_across_pages_reordering_siblings_and_dot_token_normalization() {
+    let compiler = KiwiFigCompiler::new();
+    let page1_id = NodeId::new("page-1");
+    let page2_id = NodeId::new("page-2");
+    let a_id = NodeId::new("node.a");
+    let b_id = NodeId::new("node.b");
+    let c_id = NodeId::new("node.c");
+
+    let mut doc = AkDesignDocument {
+        name: "Reorder And Move".to_owned(),
+        version: 1,
+        pages: vec![
+            PageMeta {
+                id: page1_id.clone(),
+                name: "Page 1".to_owned(),
+                background: None,
+                root_children: vec![a_id.clone(), b_id.clone(), c_id.clone()],
+            },
+            PageMeta {
+                id: page2_id.clone(),
+                name: "Page 2".to_owned(),
+                background: None,
+                root_children: Vec::new(),
+            },
+        ],
+        ..Default::default()
+    };
+    doc.collections.insert(
+        "Palette".to_owned(),
+        VariableCollection {
+            name: "Palette".to_owned(),
+            default_mode: "light".to_owned(),
+            modes: vec![VariableMode {
+                id: "light".to_owned(),
+                name: "light".to_owned(),
+            }],
+            variables: BTreeMap::from([(
+                "primary".to_owned(),
+                VariableDef {
+                    name: "primary".to_owned(),
+                    var_type: VariableType::Color,
+                    values_by_mode: BTreeMap::from([(
+                        "light".to_owned(),
+                        VariableValue::Color(ColorRgba::new(0.2, 0.5, 0.8, 1.0)),
+                    )]),
+                    description: None,
+                },
+            )]),
+        },
+    );
+    for (id, name, tok) in [
+        (&a_id, "NodeA", Some("Palette/primary".to_owned())),
+        (&b_id, "NodeB", None),
+        (&c_id, "NodeC", None),
+    ] {
+        doc.nodes.insert(
+            id.clone(),
+            NodeRecord {
+                id: id.clone(),
+                source_id: Some(SourceId::new(id.as_str()).expect("sid")),
+                parent: Some(page1_id.clone()),
+                kind: NodeKind::Rectangle,
+                name: name.to_owned(),
+                width: 60.0,
+                height: 40.0,
+                fills: vec![Paint {
+                    visible: true,
+                    opacity: 1.0,
+                    blend_mode: BlendMode::Normal,
+                    kind: PaintKind::Solid {
+                        color: ColorRgba::new(0.2, 0.5, 0.8, 1.0),
+                        token_ref: tok,
+                    },
+                }],
+                ..Default::default()
+            },
+        );
+    }
+
+    let fig1 = compiler
+        .compile_fig(&doc, &AssetStore::new(), None)
+        .expect("compile initial multi-page");
+    let (mut rt1, _) = compiler
+        .import_fig(&fig1)
+        .expect("import initial multi-page");
+
+    // Reorder Page 1 siblings to [C, A], move B to Page 2, and dot-qualify A's token ref.
+    let p1_idx = rt1
+        .pages
+        .iter()
+        .position(|p| p.name == "Page 1")
+        .expect("p1");
+    let p2_idx = rt1
+        .pages
+        .iter()
+        .position(|p| p.name == "Page 2")
+        .expect("p2");
+    let p2_actual_id = rt1.pages[p2_idx].id.clone();
+    rt1.pages[p1_idx].root_children = vec![c_id.clone(), a_id.clone()];
+    rt1.pages[p2_idx].root_children = vec![b_id.clone()];
+    rt1.nodes.get_mut(&b_id).expect("b").parent = Some(p2_actual_id.clone());
+    if let PaintKind::Solid { token_ref, .. } =
+        &mut rt1.nodes.get_mut(&a_id).expect("a").fills[0].kind
+    {
+        *token_ref = Some("Palette.primary".to_owned());
+    }
+
+    // Inject an unmodeled raw field on A so we prove dot-qualified token normalization keeps raw reuse intact.
+    let a_guid = rt1.nodes[&a_id].wire_guid.expect("a guid");
+    if let Some(raw_a) = rt1
+        .preserved
+        .as_mut()
+        .expect("preserved")
+        .raw_node_changes
+        .get_mut(&a_guid)
+        && let Some(obj) = raw_a.as_object_mut()
+    {
+        obj.insert("exportSettings".to_owned(), serde_json::json!([]));
+    }
+
+    let fig2 = compiler
+        .compile_fig(&rt1, &AssetStore::new(), None)
+        .expect("compile moved & reordered");
+    let (wire_ncs2, _) = decode_fig_message_parts(&fig2);
+    let wire_a = wire_ncs2[&(a_guid.session_id, a_guid.local_id)]
+        .last()
+        .expect("wire A");
+    assert!(
+        wire_a.get("exportSettings").is_some(),
+        "dot-qualified token ref must not spuriously break untouched raw reuse"
+    );
+
+    let (mut rt2, _) = compiler
+        .import_fig(&fig2)
+        .expect("reimport moved & reordered");
+    let rt2_p1 = rt2
+        .pages
+        .iter()
+        .find(|p| p.name == "Page 1")
+        .expect("rt2 p1");
+    let rt2_p2 = rt2
+        .pages
+        .iter()
+        .find(|p| p.name == "Page 2")
+        .expect("rt2 p2");
+    assert_eq!(rt2_p1.root_children, vec![c_id.clone(), a_id.clone()]);
+    assert_eq!(rt2_p2.root_children, vec![b_id.clone()]);
+    assert_eq!(rt2.nodes[&b_id].parent.as_ref(), Some(&rt2_p2.id));
+
+    // Editing first sibling when its IR order_key is `.akdesign` "000000" must preserve wire order [C, A].
+    {
+        let c_node = rt2.nodes.get_mut(&c_id).expect("c");
+        c_node.order_key = "000000".to_owned();
+        c_node.width = 77.0;
+    }
+    let fig3 = compiler
+        .compile_fig(&rt2, &AssetStore::new(), None)
+        .expect("compile edited first sibling with 000000 order_key");
+    let (rt3, _) = compiler
+        .import_fig(&fig3)
+        .expect("reimport edited first sibling");
+    let rt3_p1 = rt3
+        .pages
+        .iter()
+        .find(|p| p.name == "Page 1")
+        .expect("rt3 p1");
+    assert_eq!(
+        rt3_p1.root_children,
+        vec![c_id.clone(), a_id.clone()],
+        "rebuilt first sibling must keep captured wire position rather than sorting after untouched sibling via 000000"
+    );
+}
+
+#[test]
+fn unprojected_removed_and_internal_canvas_records_survive_without_resurrecting_deleted_nodes() {
+    let compiler = KiwiFigCompiler::new();
+    let schema = default_fig_schema();
+    let make_guid = |s: u32, l: u32| {
+        KiwiValue::Object(BTreeMap::from([
+            ("sessionID".to_owned(), KiwiValue::Uint(s)),
+            ("localID".to_owned(), KiwiValue::Uint(l)),
+        ]))
+    };
+    let make_pi = |s: u32, l: u32, pos: &str| {
+        KiwiValue::Object(BTreeMap::from([
+            ("guid".to_owned(), make_guid(s, l)),
+            ("position".to_owned(), KiwiValue::String(pos.to_owned())),
+        ]))
+    };
+
+    let doc_nc = KiwiValue::Object(BTreeMap::from([
+        ("guid".to_owned(), make_guid(0, 0)),
+        ("phase".to_owned(), KiwiValue::enum_named("CREATED")),
+        ("type".to_owned(), KiwiValue::enum_named("DOCUMENT")),
+        ("name".to_owned(), KiwiValue::String("Document".to_owned())),
+    ]));
+    let page_nc = KiwiValue::Object(BTreeMap::from([
+        ("guid".to_owned(), make_guid(1, 1)),
+        ("phase".to_owned(), KiwiValue::enum_named("CREATED")),
+        ("type".to_owned(), KiwiValue::enum_named("CANVAS")),
+        ("name".to_owned(), KiwiValue::String("Page 1".to_owned())),
+        ("parentIndex".to_owned(), make_pi(0, 0, "!")),
+    ]));
+    let holder_nc = KiwiValue::Object(BTreeMap::from([
+        ("guid".to_owned(), make_guid(1, 5)),
+        ("phase".to_owned(), KiwiValue::enum_named("CREATED")),
+        ("type".to_owned(), KiwiValue::enum_named("FRAME")),
+        (
+            "name".to_owned(),
+            KiwiValue::String("HolderFrame".to_owned()),
+        ),
+        ("parentIndex".to_owned(), make_pi(1, 1, "#")),
+        (
+            "size".to_owned(),
+            KiwiValue::Object(BTreeMap::from([
+                ("x".to_owned(), KiwiValue::Float(100.0)),
+                ("y".to_owned(), KiwiValue::Float(100.0)),
+            ])),
+        ),
+    ]));
+    // CREATED -> REMOVED -> CREATED on GUID (1, 2): must project ONCE under HolderFrame, preserving all 3 wire records.
+    let keep_old_nc = KiwiValue::Object(BTreeMap::from([
+        ("guid".to_owned(), make_guid(1, 2)),
+        ("phase".to_owned(), KiwiValue::enum_named("CREATED")),
+        ("type".to_owned(), KiwiValue::enum_named("RECTANGLE")),
+        (
+            "name".to_owned(),
+            KiwiValue::String("KeepRectOld".to_owned()),
+        ),
+        ("parentIndex".to_owned(), make_pi(1, 1, "!")),
+        (
+            "size".to_owned(),
+            KiwiValue::Object(BTreeMap::from([
+                ("x".to_owned(), KiwiValue::Float(50.0)),
+                ("y".to_owned(), KiwiValue::Float(50.0)),
+            ])),
+        ),
+    ]));
+    let keep_mid_removed_nc = KiwiValue::Object(BTreeMap::from([
+        ("guid".to_owned(), make_guid(1, 2)),
+        ("phase".to_owned(), KiwiValue::enum_named("REMOVED")),
+        ("type".to_owned(), KiwiValue::enum_named("RECTANGLE")),
+        (
+            "name".to_owned(),
+            KiwiValue::String("KeepRectMidRemoved".to_owned()),
+        ),
+    ]));
+    let keep_final_nc = KiwiValue::Object(BTreeMap::from([
+        ("guid".to_owned(), make_guid(1, 2)),
+        ("phase".to_owned(), KiwiValue::enum_named("CREATED")),
+        ("type".to_owned(), KiwiValue::enum_named("RECTANGLE")),
+        (
+            "name".to_owned(),
+            KiwiValue::String("KeepRectFinal".to_owned()),
+        ),
+        ("parentIndex".to_owned(), make_pi(1, 5, "!")),
+        (
+            "size".to_owned(),
+            KiwiValue::Object(BTreeMap::from([
+                ("x".to_owned(), KiwiValue::Float(60.0)),
+                ("y".to_owned(), KiwiValue::Float(60.0)),
+            ])),
+        ),
+    ]));
+    // Terminal CREATED -> REMOVED on GUID (1, 4): must NOT project into doc.nodes/children, while both wire records survive.
+    let terminal_created_nc = KiwiValue::Object(BTreeMap::from([
+        ("guid".to_owned(), make_guid(1, 4)),
+        ("phase".to_owned(), KiwiValue::enum_named("CREATED")),
+        ("type".to_owned(), KiwiValue::enum_named("RECTANGLE")),
+        (
+            "name".to_owned(),
+            KiwiValue::String("TerminalRemovedRect".to_owned()),
+        ),
+        ("parentIndex".to_owned(), make_pi(1, 1, "$")),
+        (
+            "size".to_owned(),
+            KiwiValue::Object(BTreeMap::from([
+                ("x".to_owned(), KiwiValue::Float(30.0)),
+                ("y".to_owned(), KiwiValue::Float(30.0)),
+            ])),
+        ),
+    ]));
+    let terminal_removed_nc = KiwiValue::Object(BTreeMap::from([
+        ("guid".to_owned(), make_guid(1, 4)),
+        ("phase".to_owned(), KiwiValue::enum_named("REMOVED")),
+        ("type".to_owned(), KiwiValue::enum_named("RECTANGLE")),
+        (
+            "name".to_owned(),
+            KiwiValue::String("TerminalRemovedRect".to_owned()),
+        ),
+    ]));
+    let delete_nc = KiwiValue::Object(BTreeMap::from([
+        ("guid".to_owned(), make_guid(1, 3)),
+        ("phase".to_owned(), KiwiValue::enum_named("CREATED")),
+        ("type".to_owned(), KiwiValue::enum_named("RECTANGLE")),
+        (
+            "name".to_owned(),
+            KiwiValue::String("DeleteRect".to_owned()),
+        ),
+        ("parentIndex".to_owned(), make_pi(1, 1, "\"")),
+        (
+            "size".to_owned(),
+            KiwiValue::Object(BTreeMap::from([
+                ("x".to_owned(), KiwiValue::Float(40.0)),
+                ("y".to_owned(), KiwiValue::Float(40.0)),
+            ])),
+        ),
+    ]));
+    let internal_canvas_nc = KiwiValue::Object(BTreeMap::from([
+        ("guid".to_owned(), make_guid(0, 1)),
+        ("phase".to_owned(), KiwiValue::enum_named("CREATED")),
+        ("type".to_owned(), KiwiValue::enum_named("CANVAS")),
+        (
+            "name".to_owned(),
+            KiwiValue::String("Internal Only Canvas".to_owned()),
+        ),
+        ("internalOnly".to_owned(), KiwiValue::Bool(true)),
+        ("parentIndex".to_owned(), make_pi(0, 0, "#")),
+    ]));
+    let removed_nc = KiwiValue::Object(BTreeMap::from([
+        ("guid".to_owned(), make_guid(9, 100)),
+        ("phase".to_owned(), KiwiValue::enum_named("REMOVED")),
+        ("type".to_owned(), KiwiValue::enum_named("RECTANGLE")),
+        (
+            "name".to_owned(),
+            KiwiValue::String("DeletedTombstone".to_owned()),
+        ),
+    ]));
+    let internal_sticky_nc = KiwiValue::Object(BTreeMap::from([
+        ("guid".to_owned(), make_guid(9, 101)),
+        ("phase".to_owned(), KiwiValue::enum_named("CREATED")),
+        ("type".to_owned(), KiwiValue::enum_named("STICKY")),
+        (
+            "name".to_owned(),
+            KiwiValue::String("InternalSticky".to_owned()),
+        ),
+        ("parentIndex".to_owned(), make_pi(0, 1, "!")),
+    ]));
+
+    let msg = KiwiValue::Object(BTreeMap::from([
+        ("type".to_owned(), KiwiValue::enum_named("NODE_CHANGES")),
+        ("sessionID".to_owned(), KiwiValue::Uint(0)),
+        ("ackID".to_owned(), KiwiValue::Uint(0)),
+        (
+            "nodeChanges".to_owned(),
+            KiwiValue::Array(vec![
+                doc_nc,
+                page_nc,
+                holder_nc,
+                keep_old_nc,
+                keep_mid_removed_nc,
+                keep_final_nc,
+                terminal_created_nc,
+                terminal_removed_nc,
+                delete_nc,
+                internal_canvas_nc,
+                removed_nc,
+                internal_sticky_nc,
+            ]),
+        ),
+    ]));
+    let data = encode_message(schema, "Message", &msg).expect("encode msg");
+    let container = encode_fig_container(
+        FigContainerKind::Design,
+        FIG_KIWI_DEFAULT_VERSION,
+        KIWI_SCHEMA_BIN,
+        &data,
+    )
+    .expect("encode container");
+
+    let (mut doc, assets) = compiler.import_fig(&container).expect("import");
+
+    // Verify CREATED -> REMOVED -> CREATED projects ONCE under HolderFrame (never under Page 1 or duplicated).
+    let keep_nodes: Vec<&NodeRecord> = doc
+        .nodes
+        .values()
+        .filter(|n| n.wire_guid == Some(WireGuid::new(1, 2)))
+        .collect();
+    assert_eq!(keep_nodes.len(), 1);
+    assert_eq!(keep_nodes[0].name, "KeepRectFinal");
+    let keep_id = keep_nodes[0].id.clone();
+    let holder_node = doc
+        .nodes
+        .values()
+        .find(|n| n.name == "HolderFrame")
+        .expect("HolderFrame");
+    assert_eq!(holder_node.children, vec![keep_id.clone()]);
+    assert!(
+        !doc.pages[0].root_children.contains(&keep_id),
+        "re-created GUID must not remain under its old parent"
+    );
+
+    // Verify terminal CREATED -> REMOVED is NOT projected into doc.nodes or children.
+    assert!(
+        !doc.nodes
+            .values()
+            .any(|n| n.wire_guid == Some(WireGuid::new(1, 4))),
+        "terminal CREATED -> REMOVED GUID must not be projected into doc.nodes"
+    );
+
+    let untouched = compiler
+        .compile_fig(&doc, &assets, None)
+        .expect("compile untouched");
+    let (untouched_ncs, _) = decode_fig_message_parts(&untouched);
+    assert_eq!(
+        untouched_ncs.get(&(1, 2)).map(Vec::len),
+        Some(3),
+        "CREATED -> REMOVED -> CREATED wire records must all survive untouched round-trip"
+    );
+    assert_eq!(
+        untouched_ncs[&(1, 2)][0]
+            .get("phase")
+            .and_then(serde_json::Value::as_str),
+        Some("CREATED")
+    );
+    assert_eq!(
+        untouched_ncs[&(1, 2)][1]
+            .get("phase")
+            .and_then(serde_json::Value::as_str),
+        Some("REMOVED")
+    );
+    assert_eq!(
+        untouched_ncs[&(1, 2)][2]
+            .get("phase")
+            .and_then(serde_json::Value::as_str),
+        Some("CREATED")
+    );
+    assert_eq!(
+        untouched_ncs.get(&(1, 4)).map(Vec::len),
+        Some(2),
+        "terminal CREATED -> REMOVED wire records must both survive untouched round-trip"
+    );
+    assert_eq!(
+        untouched_ncs[&(1, 4)][0]
+            .get("phase")
+            .and_then(serde_json::Value::as_str),
+        Some("CREATED")
+    );
+    assert_eq!(
+        untouched_ncs[&(1, 4)][1]
+            .get("phase")
+            .and_then(serde_json::Value::as_str),
+        Some("REMOVED")
+    );
+    assert_eq!(
+        untouched_ncs
+            .get(&(9, 100))
+            .and_then(|list| list.first())
+            .and_then(|v| v.get("phase"))
+            .and_then(serde_json::Value::as_str),
+        Some("REMOVED"),
+        "REMOVED tombstone must survive untouched round-trip"
+    );
+    assert_eq!(
+        untouched_ncs
+            .get(&(9, 101))
+            .and_then(|list| list.first())
+            .and_then(|v| v.get("type"))
+            .and_then(serde_json::Value::as_str),
+        Some("STICKY"),
+        "unrecognized internal-canvas child must survive untouched round-trip"
+    );
+
+    // Explicitly delete projected scene node DeleteRect; it must NOT be resurrected.
+    let del_id = doc
+        .nodes
+        .values()
+        .find(|n| n.name == "DeleteRect")
+        .expect("DeleteRect")
+        .id
+        .clone();
+    doc.nodes.remove(&del_id);
+    for p in &mut doc.pages {
+        p.root_children.retain(|id| id != &del_id);
+    }
+    let after_delete = compiler
+        .compile_fig(&doc, &assets, None)
+        .expect("compile after delete");
+    let (after_delete_ncs, _) = decode_fig_message_parts(&after_delete);
+    assert!(
+        !after_delete_ncs.contains_key(&(1, 3)),
+        "explicitly deleted projected scene node must never be resurrected"
+    );
+    assert_eq!(after_delete_ncs.get(&(1, 2)).map(Vec::len), Some(3));
+    assert_eq!(after_delete_ncs.get(&(1, 4)).map(Vec::len), Some(2));
+    assert!(after_delete_ncs.contains_key(&(9, 100)));
+    assert!(after_delete_ncs.contains_key(&(9, 101)));
+}
+
+#[test]
+fn editing_grid_parent_preserves_untouched_child_placement() {
+    let compiler = KiwiFigCompiler::new();
+    let schema = default_fig_schema();
+    let make_guid = |s: u32, l: u32| {
+        KiwiValue::Object(BTreeMap::from([
+            ("sessionID".to_owned(), KiwiValue::Uint(s)),
+            ("localID".to_owned(), KiwiValue::Uint(l)),
+        ]))
+    };
+    let make_pi = |s: u32, l: u32, pos: &str| {
+        KiwiValue::Object(BTreeMap::from([
+            ("guid".to_owned(), make_guid(s, l)),
+            ("position".to_owned(), KiwiValue::String(pos.to_owned())),
+        ]))
+    };
+    let make_track_pos = |s: u32, l: u32, pos: &str| {
+        KiwiValue::Object(BTreeMap::from([
+            ("id".to_owned(), make_guid(s, l)),
+            ("position".to_owned(), KiwiValue::String(pos.to_owned())),
+        ]))
+    };
+    let make_track_sizing = |s: u32, l: u32, kind: &str, val: f32| {
+        let f = KiwiValue::Object(BTreeMap::from([
+            ("type".to_owned(), KiwiValue::enum_named(kind)),
+            ("value".to_owned(), KiwiValue::Float(val)),
+        ]));
+        KiwiValue::Object(BTreeMap::from([
+            ("id".to_owned(), make_guid(s, l)),
+            (
+                "trackSize".to_owned(),
+                KiwiValue::Object(BTreeMap::from([
+                    ("minSizing".to_owned(), f.clone()),
+                    ("maxSizing".to_owned(), f),
+                ])),
+            ),
+        ]))
+    };
+
+    // Seed foreign non-deterministic track GUIDs (77:101..103 cols, 77:201..202 rows).
+    let doc_nc = KiwiValue::Object(BTreeMap::from([
+        ("guid".to_owned(), make_guid(0, 0)),
+        ("phase".to_owned(), KiwiValue::enum_named("CREATED")),
+        ("type".to_owned(), KiwiValue::enum_named("DOCUMENT")),
+        ("name".to_owned(), KiwiValue::String("Document".to_owned())),
+    ]));
+    let page_nc = KiwiValue::Object(BTreeMap::from([
+        ("guid".to_owned(), make_guid(1, 1)),
+        ("phase".to_owned(), KiwiValue::enum_named("CREATED")),
+        ("type".to_owned(), KiwiValue::enum_named("CANVAS")),
+        ("name".to_owned(), KiwiValue::String("Page 1".to_owned())),
+        ("parentIndex".to_owned(), make_pi(0, 0, "!")),
+    ]));
+    let grid_nc = KiwiValue::Object(BTreeMap::from([
+        ("guid".to_owned(), make_guid(1, 10)),
+        ("phase".to_owned(), KiwiValue::enum_named("CREATED")),
+        ("type".to_owned(), KiwiValue::enum_named("FRAME")),
+        (
+            "name".to_owned(),
+            KiwiValue::String("GridParent".to_owned()),
+        ),
+        ("parentIndex".to_owned(), make_pi(1, 1, "!")),
+        (
+            "size".to_owned(),
+            KiwiValue::Object(BTreeMap::from([
+                ("x".to_owned(), KiwiValue::Float(400.0)),
+                ("y".to_owned(), KiwiValue::Float(200.0)),
+            ])),
+        ),
+        ("stackMode".to_owned(), KiwiValue::enum_named("GRID")),
+        ("gridColumnGap".to_owned(), KiwiValue::Float(8.0)),
+        ("gridRowGap".to_owned(), KiwiValue::Float(8.0)),
+        (
+            "gridColumns".to_owned(),
+            KiwiValue::Object(BTreeMap::from([(
+                "entries".to_owned(),
+                KiwiValue::Array(vec![
+                    make_track_pos(77, 101, "!"),
+                    make_track_pos(77, 102, "\""),
+                    make_track_pos(77, 103, "#"),
+                ]),
+            )])),
+        ),
+        (
+            "gridColumnsSizing".to_owned(),
+            KiwiValue::Object(BTreeMap::from([(
+                "entries".to_owned(),
+                KiwiValue::Array(vec![
+                    make_track_sizing(77, 101, "FIXED", 100.0),
+                    make_track_sizing(77, 102, "FLEX", 1.0),
+                ]),
+            )])),
+        ),
+        (
+            "gridRows".to_owned(),
+            KiwiValue::Object(BTreeMap::from([(
+                "entries".to_owned(),
+                KiwiValue::Array(vec![
+                    make_track_pos(77, 201, "!"),
+                    make_track_pos(77, 202, "\""),
+                ]),
+            )])),
+        ),
+        (
+            "gridRowsSizing".to_owned(),
+            KiwiValue::Object(BTreeMap::from([(
+                "entries".to_owned(),
+                KiwiValue::Array(vec![
+                    make_track_sizing(77, 201, "FIXED", 60.0),
+                    make_track_sizing(77, 202, "FLEX", 1.0),
+                ]),
+            )])),
+        ),
+    ]));
+    let child_nc = KiwiValue::Object(BTreeMap::from([
+        ("guid".to_owned(), make_guid(1, 11)),
+        ("phase".to_owned(), KiwiValue::enum_named("CREATED")),
+        ("type".to_owned(), KiwiValue::enum_named("RECTANGLE")),
+        ("name".to_owned(), KiwiValue::String("GridChild".to_owned())),
+        ("parentIndex".to_owned(), make_pi(1, 10, "!")),
+        (
+            "size".to_owned(),
+            KiwiValue::Object(BTreeMap::from([
+                ("x".to_owned(), KiwiValue::Float(80.0)),
+                ("y".to_owned(), KiwiValue::Float(50.0)),
+            ])),
+        ),
+        ("gridRowSpan".to_owned(), KiwiValue::Uint(1)),
+        ("gridColumnSpan".to_owned(), KiwiValue::Uint(1)),
+        ("gridRowAnchor".to_owned(), make_guid(77, 202)),
+        ("gridColumnAnchor".to_owned(), make_guid(77, 103)),
+    ]));
+    let msg = KiwiValue::Object(BTreeMap::from([
+        ("type".to_owned(), KiwiValue::enum_named("NODE_CHANGES")),
+        ("sessionID".to_owned(), KiwiValue::Uint(0)),
+        ("ackID".to_owned(), KiwiValue::Uint(0)),
+        (
+            "nodeChanges".to_owned(),
+            KiwiValue::Array(vec![doc_nc, page_nc, grid_nc, child_nc]),
+        ),
+    ]));
+    let data = encode_message(schema, "Message", &msg).expect("encode grid msg");
+    let fig1 = encode_fig_container(
+        FigContainerKind::Design,
+        FIG_KIWI_DEFAULT_VERSION,
+        KIWI_SCHEMA_BIN,
+        &data,
+    )
+    .expect("encode grid container");
+
+    let (mut rt1, _) = compiler.import_fig(&fig1).expect("import foreign grid");
+    let grid_id = rt1
+        .nodes
+        .values()
+        .find(|n| n.name == "GridParent")
+        .expect("GridParent")
+        .id
+        .clone();
+    let item_id = rt1
+        .nodes
+        .values()
+        .find(|n| n.name == "GridChild")
+        .expect("GridChild")
+        .id
+        .clone();
+    assert_eq!(
+        rt1.nodes[&item_id].grid_placement,
+        Some(GridPlacement {
+            row: Some(2),
+            col: Some(3),
+            row_span: 1,
+            col_span: 1,
+        })
+    );
+
+    // Edit Grid parent (gap, fill, add 4th column) while leaving GridChild completely untouched.
+    {
+        let grid = rt1.nodes.get_mut(&grid_id).expect("grid");
+        grid.fills.push(Paint {
+            visible: true,
+            opacity: 1.0,
+            blend_mode: BlendMode::Normal,
+            kind: PaintKind::Solid {
+                color: ColorRgba::new(0.9, 0.9, 0.9, 1.0),
+                token_ref: None,
+            },
+        });
+        let al = grid.auto_layout.as_mut().expect("al");
+        al.gap = 24.0;
+        al.grid_columns.push(GridTrack::Fr(2.0));
+    }
+
+    let fig2 = compiler
+        .compile_fig(&rt1, &AssetStore::new(), None)
+        .expect("recompile after grid parent edit");
+    let (wire_ncs2, _) = decode_fig_message_parts(&fig2);
+    let wire_grid = wire_ncs2[&(1, 10)].last().expect("wire GridParent");
+    let col_entries = wire_grid["gridColumns"]["entries"]
+        .as_array()
+        .expect("gridColumns entries");
+    assert_eq!(col_entries.len(), 4);
+    assert_eq!(col_entries[0]["id"]["sessionID"].as_u64(), Some(77));
+    assert_eq!(col_entries[0]["id"]["localID"].as_u64(), Some(101));
+    assert_eq!(col_entries[2]["id"]["sessionID"].as_u64(), Some(77));
+    assert_eq!(col_entries[2]["id"]["localID"].as_u64(), Some(103));
+
+    let (rt2, _) = compiler
+        .import_fig(&fig2)
+        .expect("reimport after grid parent edit");
+    let rt2_al = rt2.nodes[&grid_id].auto_layout.as_ref().expect("al");
+    assert!((rt2_al.gap - 24.0).abs() < 1e-3);
+    assert_eq!(rt2_al.grid_columns.len(), 4);
+    assert_eq!(
+        rt2.nodes[&item_id].grid_placement,
+        Some(GridPlacement {
+            row: Some(2),
+            col: Some(3),
+            row_span: 1,
+            col_span: 1,
+        }),
+        "editing Grid parent with foreign track GUIDs must preserve untouched child placement"
+    );
+
+    // Also prove raw-reused child anchor reconciliation when moved to a new Grid parent with fresh track GUIDs.
+    let mut rt1_reconcile = rt1.clone();
+    let grid2_id = NodeId::new("grid.parent2");
+    let page_actual_id = rt1_reconcile.pages[0].id.clone();
+    rt1_reconcile.pages[0].root_children.push(grid2_id.clone());
+    rt1_reconcile
+        .nodes
+        .get_mut(&grid_id)
+        .expect("grid")
+        .children
+        .clear();
+    rt1_reconcile.nodes.get_mut(&item_id).expect("item").parent = Some(grid2_id.clone());
+    rt1_reconcile.nodes.insert(
+        grid2_id.clone(),
+        NodeRecord {
+            id: grid2_id.clone(),
+            source_id: Some(SourceId::new("grid.parent2").expect("sid")),
+            parent: Some(page_actual_id),
+            children: vec![item_id.clone()],
+            kind: NodeKind::Frame,
+            name: "GridParent2".to_owned(),
+            width: 400.0,
+            height: 200.0,
+            auto_layout: Some(AutoLayout {
+                mode: LayoutMode::Grid,
+                gap: 10.0,
+                counter_axis_spacing: Some(10.0),
+                grid_columns: vec![GridTrack::Fixed(100.0), GridTrack::Fr(1.0), GridTrack::Auto],
+                grid_rows: vec![GridTrack::Fixed(60.0), GridTrack::Fr(1.0)],
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    );
+    let fig3 = compiler
+        .compile_fig(&rt1_reconcile, &AssetStore::new(), None)
+        .expect("recompile with untouched child moved to fresh Grid parent");
+    let (rt3, _) = compiler
+        .import_fig(&fig3)
+        .expect("reimport after anchor reconciliation");
+    assert_eq!(
+        rt3.nodes[&item_id].grid_placement,
+        Some(GridPlacement {
+            row: Some(2),
+            col: Some(3),
+            row_span: 1,
+            col_span: 1,
+        }),
+        "untouched child anchor must reconcile to parent's newly emitted track GUIDs"
+    );
+}
+
+#[test]
+fn editing_text_node_preserves_inline_style_override_image_paint() {
+    let compiler = KiwiFigCompiler::new();
+    let schema = default_fig_schema();
+    let wire_hash_hex = "0123456789abcdef0123456789abcdef01234567";
+    let wire_hash_bytes = hex::decode(wire_hash_hex).expect("hex decode");
+    let png_bytes = vec![
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
+        0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+
+    let make_guid = |s: u32, l: u32| {
+        KiwiValue::Object(BTreeMap::from([
+            ("sessionID".to_owned(), KiwiValue::Uint(s)),
+            ("localID".to_owned(), KiwiValue::Uint(l)),
+        ]))
+    };
+    let doc_nc = KiwiValue::Object(BTreeMap::from([
+        ("guid".to_owned(), make_guid(0, 0)),
+        ("phase".to_owned(), KiwiValue::enum_named("CREATED")),
+        ("type".to_owned(), KiwiValue::enum_named("DOCUMENT")),
+        ("name".to_owned(), KiwiValue::String("Document".to_owned())),
+    ]));
+    let page_nc = KiwiValue::Object(BTreeMap::from([
+        ("guid".to_owned(), make_guid(1, 1)),
+        ("phase".to_owned(), KiwiValue::enum_named("CREATED")),
+        ("type".to_owned(), KiwiValue::enum_named("CANVAS")),
+        ("name".to_owned(), KiwiValue::String("Page 1".to_owned())),
+        (
+            "parentIndex".to_owned(),
+            KiwiValue::Object(BTreeMap::from([
+                ("guid".to_owned(), make_guid(0, 0)),
+                ("position".to_owned(), KiwiValue::String("!".to_owned())),
+            ])),
+        ),
+    ]));
+    let distinct_solid_paint = KiwiValue::Object(BTreeMap::from([
+        ("type".to_owned(), KiwiValue::enum_named("SOLID")),
+        ("opacity".to_owned(), KiwiValue::Float(0.5)),
+        ("visible".to_owned(), KiwiValue::Bool(true)),
+        (
+            "color".to_owned(),
+            KiwiValue::Object(BTreeMap::from([
+                ("r".to_owned(), KiwiValue::Float(0.9)),
+                ("g".to_owned(), KiwiValue::Float(0.1)),
+                ("b".to_owned(), KiwiValue::Float(0.1)),
+                ("a".to_owned(), KiwiValue::Float(1.0)),
+            ])),
+        ),
+    ]));
+    let image_paint = KiwiValue::Object(BTreeMap::from([
+        ("type".to_owned(), KiwiValue::enum_named("IMAGE")),
+        ("opacity".to_owned(), KiwiValue::Float(1.0)),
+        ("visible".to_owned(), KiwiValue::Bool(true)),
+        ("imageScaleMode".to_owned(), KiwiValue::enum_named("FILL")),
+        (
+            "image".to_owned(),
+            KiwiValue::Object(BTreeMap::from([(
+                "hash".to_owned(),
+                KiwiValue::Bytes(wire_hash_bytes.clone()),
+            )])),
+        ),
+    ]));
+    // "Hello World!": 0..6 default, 6..11 ("World") styleID 1 with [SOLID, IMAGE], 11..12 ("!") styleID 2 with [IMAGE].
+    let char_style_ids: Vec<KiwiValue> = [0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 2]
+        .into_iter()
+        .map(KiwiValue::Uint)
+        .collect();
+    let style_override_multi = KiwiValue::Object(BTreeMap::from([
+        ("styleID".to_owned(), KiwiValue::Uint(1)),
+        ("fontSize".to_owned(), KiwiValue::Float(20.0)),
+        (
+            "fillPaints".to_owned(),
+            KiwiValue::Array(vec![distinct_solid_paint, image_paint.clone()]),
+        ),
+    ]));
+    let style_override_image_only = KiwiValue::Object(BTreeMap::from([
+        ("styleID".to_owned(), KiwiValue::Uint(2)),
+        ("fontSize".to_owned(), KiwiValue::Float(22.0)),
+        ("fillPaints".to_owned(), KiwiValue::Array(vec![image_paint])),
+    ]));
+    let text_nc = KiwiValue::Object(BTreeMap::from([
+        ("guid".to_owned(), make_guid(1, 2)),
+        ("phase".to_owned(), KiwiValue::enum_named("CREATED")),
+        ("type".to_owned(), KiwiValue::enum_named("TEXT")),
+        (
+            "name".to_owned(),
+            KiwiValue::String("InlineImageText".to_owned()),
+        ),
+        (
+            "parentIndex".to_owned(),
+            KiwiValue::Object(BTreeMap::from([
+                ("guid".to_owned(), make_guid(1, 1)),
+                ("position".to_owned(), KiwiValue::String("!".to_owned())),
+            ])),
+        ),
+        (
+            "size".to_owned(),
+            KiwiValue::Object(BTreeMap::from([
+                ("x".to_owned(), KiwiValue::Float(200.0)),
+                ("y".to_owned(), KiwiValue::Float(40.0)),
+            ])),
+        ),
+        ("fontSize".to_owned(), KiwiValue::Float(16.0)),
+        (
+            "textData".to_owned(),
+            KiwiValue::Object(BTreeMap::from([
+                (
+                    "characters".to_owned(),
+                    KiwiValue::String("Hello World!".to_owned()),
+                ),
+                (
+                    "characterStyleIDs".to_owned(),
+                    KiwiValue::Array(char_style_ids),
+                ),
+                (
+                    "styleOverrideTable".to_owned(),
+                    KiwiValue::Array(vec![style_override_multi, style_override_image_only]),
+                ),
+            ])),
+        ),
+    ]));
+    let msg = KiwiValue::Object(BTreeMap::from([
+        ("type".to_owned(), KiwiValue::enum_named("NODE_CHANGES")),
+        ("sessionID".to_owned(), KiwiValue::Uint(0)),
+        ("ackID".to_owned(), KiwiValue::Uint(0)),
+        (
+            "nodeChanges".to_owned(),
+            KiwiValue::Array(vec![doc_nc, page_nc, text_nc]),
+        ),
+    ]));
+    let data = encode_message(schema, "Message", &msg).expect("encode text msg");
+    let canvas_fig = encode_fig_container(
+        FigContainerKind::Design,
+        FIG_KIWI_DEFAULT_VERSION,
+        KIWI_SCHEMA_BIN,
+        &data,
+    )
+    .expect("encode container");
+    let fig1 = write_zip_archive(&BTreeMap::from([
+        (
+            "canvas.fig".to_owned(),
+            ZipWriteEntry {
+                data: canvas_fig,
+                deflate: true,
+            },
+        ),
+        (
+            format!("images/{wire_hash_hex}"),
+            ZipWriteEntry {
+                data: png_bytes.clone(),
+                deflate: false,
+            },
+        ),
+    ]))
+    .expect("write zip");
+
+    let (mut doc, assets) = compiler
+        .import_fig(&fig1)
+        .expect("import inline image text");
+    let text_id = doc
+        .nodes
+        .values()
+        .find(|n| n.name == "InlineImageText")
+        .expect("InlineImageText")
+        .id
+        .clone();
+
+    // Move & resize the Text node so export rebuilds its NodeChange instead of reusing raw_node_changes.
+    {
+        let tn = doc.nodes.get_mut(&text_id).expect("text node");
+        tn.transform.m02 = 42.0;
+        tn.width = 260.0;
+    }
+
+    let fig2 = compiler
+        .compile_fig(&doc, &assets, None)
+        .expect("compile edited inline image text");
+    let zip2 = read_zip_archive(&fig2).expect("read zip2");
+    assert_eq!(
+        zip2.get(&format!("images/{wire_hash_hex}")),
+        Some(&png_bytes)
+    );
+
+    let container2 = decode_fig_container(&zip2["canvas.fig"]).expect("decode container2");
+    let schema2 = decode_binary_schema(&container2.schema_raw).expect("decode schema2");
+    let msg2 = decode_message(&schema2, "Message", &container2.data_raw).expect("decode msg2");
+    let compiled_text = msg2
+        .field("nodeChanges")
+        .and_then(KiwiValue::as_array)
+        .expect("ncs")
+        .iter()
+        .find(|nc| nc.field("name").and_then(KiwiValue::as_str) == Some("InlineImageText"))
+        .expect("compiled InlineImageText");
+    let override_table = compiled_text
+        .field("textData")
+        .and_then(|td| td.field("styleOverrideTable"))
+        .and_then(KiwiValue::as_array)
+        .expect("styleOverrideTable");
+
+    // Verify [SOLID, IMAGE] multi-paint override preserved BOTH paints in original order.
+    let multi_entry = override_table
+        .iter()
+        .find(|e| {
+            e.field("fontSize")
+                .and_then(KiwiValue::as_f32)
+                .is_some_and(|fs| (fs - 20.0).abs() < 1e-3)
+        })
+        .expect("multi-paint override entry");
+    let multi_paints = multi_entry
+        .field("fillPaints")
+        .and_then(KiwiValue::as_array)
+        .expect("multi fillPaints");
+    assert_eq!(
+        multi_paints.len(),
+        2,
+        "must preserve both SOLID and IMAGE paints"
+    );
+    assert_eq!(
+        multi_paints[0].field("type").and_then(KiwiValue::as_str),
+        Some("SOLID")
+    );
+    assert!(
+        (multi_paints[0]
+            .field("opacity")
+            .and_then(KiwiValue::as_f32)
+            .expect("solid paint opacity")
+            - 0.5)
+            .abs()
+            < 1e-4,
+        "preserved SOLID paint in [SOLID, IMAGE] override must keep its captured opacity"
+    );
+    assert_eq!(
+        multi_paints[0]
+            .field("visible")
+            .and_then(KiwiValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        multi_paints[1].field("type").and_then(KiwiValue::as_str),
+        Some("IMAGE")
+    );
+    let multi_img_hash = multi_paints[1]
+        .field("image")
+        .and_then(|img| img.field("hash"))
+        .and_then(KiwiValue::as_bytes)
+        .map(hex::encode)
+        .expect("multi override IMAGE hash");
+    assert_eq!(multi_img_hash, wire_hash_hex);
+
+    // Verify [IMAGE]-only override also preserved its IMAGE paint.
+    let img_only_entry = override_table
+        .iter()
+        .find(|e| {
+            e.field("fontSize")
+                .and_then(KiwiValue::as_f32)
+                .is_some_and(|fs| (fs - 22.0).abs() < 1e-3)
+        })
+        .expect("image-only override entry");
+    let img_only_paints = img_only_entry
+        .field("fillPaints")
+        .and_then(KiwiValue::as_array)
+        .expect("image-only fillPaints");
+    assert_eq!(img_only_paints.len(), 1);
+    assert_eq!(
+        img_only_paints[0].field("type").and_then(KiwiValue::as_str),
+        Some("IMAGE")
+    );
+}
+
+#[test]
+fn memory_budget_node_changes_limit_and_forged_blob_index_rejected() {
+    let compiler = KiwiFigCompiler::new();
+
+    // 1. Live KiwiSchema reservation charges and releases RequestMemoryBudget.
+    let schema_budget = RequestMemoryBudget::new(2 * 1024 * 1024);
+    assert_eq!(schema_budget.current_bytes(), 0);
+    let (_schema_live, schema_res) =
+        decode_binary_schema_with_budget(KIWI_SCHEMA_BIN, &schema_budget)
+            .expect("decode schema with budget");
+    assert!(
+        schema_budget.current_bytes() > 0,
+        "live KiwiSchema reservation must keep bytes accounted in RequestMemoryBudget"
+    );
+    drop(schema_res);
+    assert_eq!(schema_budget.current_bytes(), 0);
+
+    // 2. Shared RequestMemoryBudget rejects container when schema + data exceed combined budget.
+    let schema_chunk = vec![b'A'; 40_000];
+    let data_chunk = vec![b'B'; 40_000];
+    let container_bytes = encode_fig_container(
+        FigContainerKind::Design,
+        FIG_KIWI_DEFAULT_VERSION,
+        &schema_chunk,
+        &data_chunk,
+    )
+    .expect("encode container");
+    let tight_budget = RequestMemoryBudget::new(60_000);
+    assert!(matches!(
+        decode_fig_container_with_budget(&container_bytes, &tight_budget),
+        Err(DesignError::LimitExceeded {
+            limit: "MAX_PEAK_REQUEST_BYTES",
+            ..
+        })
+    ));
+
+    // 3. MAX_NODE_CHANGES enforced in decode_message_with_budget BEFORE allocation.
+    let schema = default_fig_schema();
+    let mut bw = ByteWriter::new();
+    bw.write_var_uint(4); // Message.nodeChanges field id
+    bw.write_var_uint((MAX_NODE_CHANGES as u32) + 1);
+    let over_nc_payload = bw.into_vec();
+    let budget = RequestMemoryBudget::default();
+    assert!(matches!(
+        decode_message_with_budget(schema, "Message", &over_nc_payload, &budget),
+        Err(DesignError::LimitExceeded {
+            limit: "MAX_NODE_CHANGES",
+            ..
+        })
+    ));
+
+    // 4. Forged huge blob index in PreservedFigData::blobs rejected cleanly before allocation.
+    let mut forged_preserved = PreservedFigData::default();
+    forged_preserved.blobs.insert(
+        100_000_000,
+        RawBlobRef {
+            index: 100_000_000,
+            sha256: sha256_hex(b"x"),
+            bytes_b64: "eA==".to_owned(),
+        },
+    );
+    let forged_doc = AkDesignDocument {
+        name: "Forged Blob".to_owned(),
+        version: 1,
+        preserved: Some(forged_preserved),
+        ..Default::default()
+    };
+    assert!(matches!(
+        compiler.compile_fig(&forged_doc, &AssetStore::new(), None),
+        Err(DesignError::LimitExceeded {
+            limit: "MAX_NODE_CHANGES",
+            ..
+        })
+    ));
+
+    // 5. Base kitchen_sink succeeds under tight budget B while adding oversized video pushes import & export over B.
+    let probe_import = RequestMemoryBudget::default();
+    let (base_doc, base_assets) = import_fig_with_budget(KITCHEN_SINK_FIG_BYTES, &probe_import)
+        .expect("probe base kitchen_sink import");
+    let tight_import_limit = probe_import.peak_bytes().saturating_add(64 * 1024);
+    assert!(
+        import_fig_with_budget(
+            KITCHEN_SINK_FIG_BYTES,
+            &RequestMemoryBudget::new(tight_import_limit),
+        )
+        .is_ok(),
+        "base fixture without large video must succeed under tight_import_limit"
+    );
+
+    let probe_export = RequestMemoryBudget::default();
+    let _ = compile_fig_with_budget(&base_doc, &base_assets, None, &probe_export)
+        .expect("probe base kitchen_sink export");
+    let tight_export_limit = probe_export.peak_bytes().saturating_add(64 * 1024);
+    assert!(
+        compile_fig_with_budget(
+            &base_doc,
+            &base_assets,
+            None,
+            &RequestMemoryBudget::new(tight_export_limit),
+        )
+        .is_ok(),
+        "base fixture export without large video must succeed under tight_export_limit"
+    );
+
+    let orig_zip = read_zip_archive(KITCHEN_SINK_FIG_BYTES).expect("read kitchen_sink zip");
+    let mut video_entries = BTreeMap::new();
+    for (k, v) in &orig_zip {
+        video_entries.insert(
+            k.clone(),
+            ZipWriteEntry {
+                data: v.clone(),
+                deflate: k == "canvas.fig" || k == "meta.json",
+            },
+        );
+    }
+    let oversized_video_len = probe_import
+        .peak_bytes()
+        .max(probe_export.peak_bytes())
+        .saturating_add(128 * 1024);
+    video_entries.insert(
+        "videos/big_clip.mp4".to_owned(),
+        ZipWriteEntry {
+            data: vec![0x5a_u8; oversized_video_len],
+            deflate: false,
+        },
+    );
+    let video_fig = write_zip_archive(&video_entries).expect("write video fig");
+    assert!(matches!(
+        import_fig_with_budget(&video_fig, &RequestMemoryBudget::new(tight_import_limit)),
+        Err(DesignError::LimitExceeded {
+            limit: "MAX_PEAK_REQUEST_BYTES",
+            ..
+        })
+    ));
+
+    let (video_doc, video_assets) = compiler
+        .import_fig(&video_fig)
+        .expect("import video fig under default budget");
+    assert!(matches!(
+        compile_fig_with_budget(
+            &video_doc,
+            &video_assets,
+            None,
+            &RequestMemoryBudget::new(tight_export_limit),
+        ),
+        Err(DesignError::LimitExceeded {
+            limit: "MAX_PEAK_REQUEST_BYTES",
+            ..
+        })
+    ));
 }

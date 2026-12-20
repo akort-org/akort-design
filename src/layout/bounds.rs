@@ -1,7 +1,146 @@
-use crate::ir::{ConstraintAxis, Constraints, EffectKind, NodeRecord, StrokeAlign, normalize_f32};
+use crate::ir::{
+    ConstraintAxis, Constraints, EffectKind, NodeRecord, StrokeAlign, Transform2D, normalize_f32,
+};
 
 fn sanitize_non_neg(v: f32) -> f32 {
     if v.is_finite() { v.max(0.0) } else { 0.0 }
+}
+
+fn sanitize_coord(v: f32) -> f32 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
+fn sanitize_scale(v: f32) -> f32 {
+    if v.is_finite() { v } else { 1.0 }
+}
+
+pub fn compose_transform2d(parent: Transform2D, child: Transform2D) -> Transform2D {
+    let mut out = Transform2D {
+        m00: parent.m00 * child.m00 + parent.m01 * child.m10,
+        m01: parent.m00 * child.m01 + parent.m01 * child.m11,
+        m02: parent.m00 * child.m02 + parent.m01 * child.m12 + parent.m02,
+        m10: parent.m10 * child.m00 + parent.m11 * child.m10,
+        m11: parent.m10 * child.m01 + parent.m11 * child.m11,
+        m12: parent.m10 * child.m02 + parent.m11 * child.m12 + parent.m12,
+    };
+    out.normalize();
+    out
+}
+
+pub fn transform_point_2d(t: Transform2D, x: f32, y: f32) -> (f32, f32) {
+    (
+        normalize_f32(t.m00 * x + t.m01 * y + t.m02),
+        normalize_f32(t.m10 * x + t.m11 * y + t.m12),
+    )
+}
+
+pub fn build_local_transform2d(
+    local_x: f32,
+    local_y: f32,
+    width: f32,
+    height: f32,
+    node: &NodeRecord,
+) -> Transform2D {
+    let lx = sanitize_coord(local_x);
+    let ly = sanitize_coord(local_y);
+    let w = sanitize_non_neg(width);
+    let h = sanitize_non_neg(height);
+    let m00 = sanitize_scale(node.transform.m00);
+    let m01 = sanitize_coord(node.transform.m01);
+    let m10 = sanitize_coord(node.transform.m10);
+    let m11 = sanitize_scale(node.transform.m11);
+    let has_linear = (m00 - 1.0).abs() > 1e-4
+        || m01.abs() > 1e-4
+        || m10.abs() > 1e-4
+        || (m11 - 1.0).abs() > 1e-4;
+
+    let mut ts = if has_linear {
+        Transform2D {
+            m00,
+            m01,
+            m02: lx,
+            m10,
+            m11,
+            m12: ly,
+        }
+    } else {
+        Transform2D {
+            m02: lx,
+            m12: ly,
+            ..Transform2D::identity()
+        }
+    };
+
+    if node.rotation.is_finite() && node.rotation.abs() > 1e-4 {
+        let cx = w * 0.5;
+        let cy = h * 0.5;
+        let (sin, cos) = node.rotation.to_radians().sin_cos();
+        let rot = Transform2D {
+            m00: cos,
+            m01: -sin,
+            m02: cx - cx * cos + cy * sin,
+            m10: sin,
+            m11: cos,
+            m12: cy - cx * sin - cy * cos,
+        };
+        ts = compose_transform2d(ts, rot);
+    }
+
+    if node.flip_x || node.flip_y {
+        let sx = if node.flip_x { -1.0 } else { 1.0 };
+        let sy = if node.flip_y { -1.0 } else { 1.0 };
+        let tx = if node.flip_x { w } else { 0.0 };
+        let ty = if node.flip_y { h } else { 0.0 };
+        let flip = Transform2D {
+            m00: sx,
+            m01: 0.0,
+            m02: tx,
+            m10: 0.0,
+            m11: sy,
+            m12: ty,
+        };
+        ts = compose_transform2d(ts, flip);
+    }
+
+    ts.normalize();
+    ts
+}
+
+pub fn transformed_rect_aabb(
+    t: Transform2D,
+    min_x: f32,
+    min_y: f32,
+    max_x: f32,
+    max_y: f32,
+) -> (f32, f32, f32, f32) {
+    let corners = [
+        (min_x, min_y),
+        (max_x, min_y),
+        (max_x, max_y),
+        (min_x, max_y),
+    ];
+    let mut out_min_x = f32::INFINITY;
+    let mut out_min_y = f32::INFINITY;
+    let mut out_max_x = f32::NEG_INFINITY;
+    let mut out_max_y = f32::NEG_INFINITY;
+    for (px, py) in corners {
+        let (rx, ry) = transform_point_2d(t, px, py);
+        if rx.is_finite() && ry.is_finite() {
+            out_min_x = out_min_x.min(rx);
+            out_min_y = out_min_y.min(ry);
+            out_max_x = out_max_x.max(rx);
+            out_max_y = out_max_y.max(ry);
+        }
+    }
+    if !out_min_x.is_finite() || !out_min_y.is_finite() {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+    (
+        normalize_f32(out_min_x),
+        normalize_f32(out_min_y),
+        normalize_f32(out_max_x),
+        normalize_f32(out_max_y),
+    )
 }
 
 pub fn layout_border_weights(node: &NodeRecord) -> (f32, f32, f32, f32) {
@@ -73,10 +212,9 @@ fn rotated_rect_around(
     (out_min_x, out_min_y, out_max_x, out_max_y)
 }
 
-pub fn compute_render_bounds(
+pub fn compute_transformed_render_bounds(
     node: &NodeRecord,
-    x: f32,
-    y: f32,
+    world_transform: Transform2D,
     width: f32,
     height: f32,
     child_render_bounds: &[(f32, f32, f32, f32)],
@@ -115,14 +253,12 @@ pub fn compute_render_bounds(
         expand_left = expand_left.max(wl * mult);
     }
 
-    let (base_min_x, base_min_y, base_max_x, base_max_y) = rotated_rect_around(
-        x - expand_left,
-        y - expand_top,
-        x + w + expand_right,
-        y + h + expand_bottom,
-        x + w * 0.5,
-        y + h * 0.5,
-        node.rotation,
+    let (base_min_x, base_min_y, base_max_x, base_max_y) = transformed_rect_aabb(
+        world_transform,
+        -expand_left,
+        -expand_top,
+        w + expand_right,
+        h + expand_bottom,
     );
 
     let mut r_min_x = base_min_x;
@@ -182,6 +318,18 @@ pub fn compute_render_bounds(
         normalize_f32((r_max_x - r_min_x).max(0.0)),
         normalize_f32((r_max_y - r_min_y).max(0.0)),
     )
+}
+
+pub fn compute_render_bounds(
+    node: &NodeRecord,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    child_render_bounds: &[(f32, f32, f32, f32)],
+) -> (f32, f32, f32, f32) {
+    let world_transform = build_local_transform2d(x, y, width, height, node);
+    compute_transformed_render_bounds(node, world_transform, width, height, child_render_bounds)
 }
 
 fn apply_constraint_axis(

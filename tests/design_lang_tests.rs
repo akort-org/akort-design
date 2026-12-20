@@ -6,14 +6,15 @@ use std::fmt::Write as _;
 use akort_design::error::{DesignError, ErrorCode};
 use akort_design::fixtures;
 use akort_design::ir::{
-    AkDesignDocument, Align, BlendMode, BooleanOp, CodeConnectLabel, ColorRgba, ComponentPropType,
-    DocumentColorProfile, EffectKind, GridTrack, ImageScaleMode, Justify, LayoutMode,
-    LetterSpacing, LineHeight, MaskKind, ModuleKind, NodeId, NodeKind, NodeRecord, OverrideValue,
-    PageMeta, PaintKind, ParseMode, SharedStyleKind, SizingMode, SourceId, StrokeAlign, StrokeCap,
-    StrokeJoin, TextAlign, VariableType, VariableValue, is_valid_source_id,
+    AkDesignDocument, Align, BlendMode, BooleanOp, CodeConnectLabel, ColorRgba, ComponentPropDef,
+    ComponentPropType, DocumentColorProfile, Effect, EffectKind, GradientStop, GridTrack,
+    ImageScaleMode, InstanceOverride, Justify, LayoutMode, LetterSpacing, LineHeight, MaskKind,
+    ModuleKind, NodeId, NodeKind, NodeRecord, OverrideValue, PageMeta, Paint, PaintKind, ParseMode,
+    SharedStyleKind, SizingMode, SourceId, StrokeAlign, StrokeCap, StrokeJoin, TextAlign,
+    Transform2D, VariableType, VariableValue, VectorData, is_valid_source_id,
 };
 use akort_design::lang::{AkDesignFormatter, AkDesignParser, TokenKind, lex};
-use akort_design::limits::{MAX_ARTBOARDS, MAX_AST_DEPTH, MAX_SOURCE_BYTES};
+use akort_design::limits::{MAX_ARTBOARDS, MAX_AST_DEPTH, MAX_POLYGON_SIDES, MAX_SOURCE_BYTES};
 use akort_design::traits::{DesignFormatter, DesignParser};
 
 #[test]
@@ -864,4 +865,719 @@ fn malformed_and_fuzz_corpus_never_panics() {
             }
         }
     }
+}
+
+#[test]
+fn slot_formatting_preserves_interleaved_child_order() {
+    let parser = AkDesignParser::new();
+    let formatter = AkDesignFormatter::new();
+    let src = r#"
+design "Slot Order" version=1 {
+  component "Card" id="card" w=320 h=240 {
+    text "Before" id="card.before"
+    slot "header"
+    slot "body" {
+      text "In Slot" id="card.in-slot"
+    }
+    text "After" id="card.after"
+    slot "footer"
+  }
+
+  artboard "Screen" id="screen" w=800 h=600 {
+    instance "Card" id="screen.card" component="card" {
+      text "Lead" id="inst.lead"
+      slot "body" {
+        text "Injected" id="inst.injected"
+      }
+      text "Trail" id="inst.trail"
+    }
+  }
+}
+"#;
+
+    let parsed = parser
+        .parse(src, ParseMode::Strict)
+        .expect("interleaved slot document must parse");
+    assert_eq!(
+        parsed.document.nodes[&NodeId::new("card")].children,
+        vec![
+            NodeId::new("card.before"),
+            NodeId::new("card.in-slot"),
+            NodeId::new("card.after"),
+        ]
+    );
+    assert_eq!(
+        parsed.document.nodes[&NodeId::new("screen.card")].children,
+        vec![
+            NodeId::new("inst.lead"),
+            NodeId::new("inst.injected"),
+            NodeId::new("inst.trail"),
+        ]
+    );
+
+    let fmt_mod = formatter.format_module(&parsed).unwrap();
+    let reparsed_mod = parser
+        .parse(&fmt_mod, ParseMode::Strict)
+        .expect("format_module output must re-parse");
+    assert_eq!(reparsed_mod.document, parsed.document);
+    assert_eq!(reparsed_mod.slots, parsed.slots);
+    assert_eq!(reparsed_mod.slot_fills, parsed.slot_fills);
+    assert_eq!(formatter.format_module(&reparsed_mod).unwrap(), fmt_mod);
+
+    let fmt_doc = formatter.format(&parsed.document);
+    let reparsed_doc = parser
+        .parse(&fmt_doc, ParseMode::Strict)
+        .expect("format output must re-parse");
+    assert_eq!(reparsed_doc.document, parsed.document);
+    assert_eq!(formatter.format(&reparsed_doc.document), fmt_doc);
+}
+
+#[test]
+fn lossless_rgba_colors_roundtrip_bit_exact() {
+    let parser = AkDesignParser::new();
+    let formatter = AkDesignFormatter::new();
+    let precise = ColorRgba::new(0.05882353, 0.09019608, 0.16470589, 0.35);
+    let extended = ColorRgba::new(1.125, 0.25, -0.05, 0.35);
+    let exact_hex = ColorRgba::from_hex("#3b82f6").unwrap();
+
+    let base_src = r#"
+design "Precision Colors" version=1 {
+  tokens "Palette" modes=[dark] {
+    color tint = #000000
+  }
+
+  page "Main" id="page.main" bg=#000000 {
+    frame "Card" id="card" w=200 h=100 {
+      rect "FillBox" id="box.fill" w=100 h=50 fill=#000000
+      text "Label" id="label" color=#000000
+    }
+  }
+}
+"#;
+    let mut doc = parser
+        .parse(base_src, ParseMode::Strict)
+        .expect("base color doc must parse")
+        .document;
+
+    doc.collections
+        .get_mut("Palette")
+        .unwrap()
+        .variables
+        .get_mut("tint")
+        .unwrap()
+        .values_by_mode
+        .insert("dark".to_owned(), VariableValue::Color(precise));
+    doc.pages[0].background = Some(precise);
+
+    let card = doc.nodes.get_mut(&NodeId::new("card")).unwrap();
+    card.fills.push(Paint {
+        kind: PaintKind::GradientLinear {
+            stops: vec![
+                GradientStop {
+                    position: 0.0,
+                    color: precise,
+                    token_ref: None,
+                },
+                GradientStop {
+                    position: 1.0,
+                    color: exact_hex,
+                    token_ref: None,
+                },
+            ],
+            transform: Transform2D::identity(),
+        },
+        ..Paint::default()
+    });
+    card.effects.push(Effect {
+        visible: true,
+        blend_mode: BlendMode::Normal,
+        kind: EffectKind::DropShadow {
+            color: precise,
+            offset_x: 0.0,
+            offset_y: 4.0,
+            radius: 12.0,
+            spread: 0.0,
+            show_shadow_behind_node: false,
+        },
+    });
+
+    let fill_box = doc.nodes.get_mut(&NodeId::new("box.fill")).unwrap();
+    fill_box.fills[0].kind = PaintKind::Solid {
+        color: precise,
+        token_ref: None,
+    };
+
+    let label = doc.nodes.get_mut(&NodeId::new("label")).unwrap();
+    label.text.as_mut().unwrap().default_style.color = Some(extended);
+
+    let formatted = formatter.format(&doc);
+    assert!(formatted.contains("rgba(0.05882353, 0.09019608, 0.16470589, 0.35)"));
+    assert!(formatted.contains("rgba(1.125, 0.25, -0.05, 0.35)"));
+    assert!(formatted.contains("#3b82f6"));
+
+    let reparsed = parser
+        .parse(&formatted, ParseMode::Strict)
+        .expect("formatted rgba doc must re-parse");
+    assert_eq!(reparsed.document, doc);
+    assert_eq!(formatter.format(&reparsed.document), formatted);
+
+    match &reparsed.document.nodes[&NodeId::new("card")].effects[0].kind {
+        EffectKind::DropShadow { color, .. } => {
+            assert_eq!(color.r.to_bits(), precise.r.to_bits());
+            assert_eq!(color.g.to_bits(), precise.g.to_bits());
+            assert_eq!(color.b.to_bits(), precise.b.to_bits());
+            assert_eq!(color.a.to_bits(), precise.a.to_bits());
+        }
+        other => panic!("expected DropShadow, got {other:?}"),
+    }
+}
+
+#[test]
+fn vector_data_blob_refs_roundtrip_losslessly() {
+    let parser = AkDesignParser::new();
+    let formatter = AkDesignFormatter::new();
+    let src = r#"
+design "Vector Blobs" version=1 {
+  vector "Full" id="vec.full" path="M0 0 L10 10 Z" winding="evenodd" vector-network-blob=7 fill-geometry-blobs=[8, 9] stroke-geometry-blobs=[10]
+  vector "BlobsOnly" id="vec.blobs" vector-network-blob=11 fill-geometry-blobs=[12] stroke-geometry-blobs=[13, 14]
+  vector "Empty" id="vec.empty" paths=[]
+}
+"#;
+
+    let parsed = parser
+        .parse(src, ParseMode::Strict)
+        .expect("vector blob document must parse");
+
+    assert_eq!(
+        parsed.document.nodes[&NodeId::new("vec.full")].vector,
+        Some(VectorData {
+            winding_rule: Some("evenodd".to_owned()),
+            path_commands: vec!["M0 0 L10 10 Z".to_owned()],
+            network_blob_index: Some(7),
+            fill_geometry_blobs: vec![8, 9],
+            stroke_geometry_blobs: vec![10],
+        })
+    );
+    assert_eq!(
+        parsed.document.nodes[&NodeId::new("vec.blobs")].vector,
+        Some(VectorData {
+            winding_rule: None,
+            path_commands: Vec::new(),
+            network_blob_index: Some(11),
+            fill_geometry_blobs: vec![12],
+            stroke_geometry_blobs: vec![13, 14],
+        })
+    );
+    assert_eq!(
+        parsed.document.nodes[&NodeId::new("vec.empty")].vector,
+        Some(VectorData::default())
+    );
+
+    let formatted = formatter.format(&parsed.document);
+    assert!(formatted.contains("paths=[]"));
+    let reparsed = parser
+        .parse(&formatted, ParseMode::Strict)
+        .expect("formatted vector blob doc must re-parse");
+    assert_eq!(reparsed.document, parsed.document);
+    assert_eq!(formatter.format(&reparsed.document), formatted);
+
+    let formatted_mod = formatter.format_module(&parsed).unwrap();
+    assert!(formatted_mod.contains("paths=[]"));
+    let reparsed_mod = parser
+        .parse(&formatted_mod, ParseMode::Strict)
+        .expect("format_module vector blob doc must re-parse");
+    assert_eq!(reparsed_mod.document, parsed.document);
+    assert_eq!(
+        formatter.format_module(&reparsed_mod).unwrap(),
+        formatted_mod
+    );
+}
+
+#[test]
+fn polygon_sides_and_star_points_enforce_max_polygon_sides() {
+    let parser = AkDesignParser::new();
+
+    let ok_src = format!(
+        "design \"Polys\" version=1 {{\n  polygon \"MaxPoly\" id=\"poly.max\" sides={MAX_POLYGON_SIDES}\n  star \"MaxStar\" id=\"star.max\" points={MAX_POLYGON_SIDES}\n}}\n"
+    );
+    let parsed = parser
+        .parse(&ok_src, ParseMode::Strict)
+        .expect("MAX_POLYGON_SIDES must be allowed");
+    assert_eq!(
+        parsed.document.nodes[&NodeId::new("poly.max")].polygon_sides,
+        Some(MAX_POLYGON_SIDES)
+    );
+    assert_eq!(
+        parsed.document.nodes[&NodeId::new("star.max")].polygon_sides,
+        Some(MAX_POLYGON_SIDES)
+    );
+
+    let over = MAX_POLYGON_SIDES + 1;
+    let bad_poly =
+        format!("design \"P\" version=1 {{\n  polygon \"Over\" id=\"p\" sides={over}\n}}\n");
+    match parser.parse(&bad_poly, ParseMode::Strict).unwrap_err() {
+        DesignError::LimitExceeded { limit, actual, max } => {
+            assert_eq!(limit, "MAX_POLYGON_SIDES");
+            assert_eq!(actual, u64::from(over));
+            assert_eq!(max, u64::from(MAX_POLYGON_SIDES));
+        }
+        other => panic!("expected LimitExceeded(MAX_POLYGON_SIDES), got {other:?}"),
+    }
+
+    let bad_star =
+        format!("design \"S\" version=1 {{\n  star \"Over\" id=\"s\" points={over}\n}}\n");
+    match parser.parse(&bad_star, ParseMode::Strict).unwrap_err() {
+        DesignError::LimitExceeded { limit, actual, max } => {
+            assert_eq!(limit, "MAX_POLYGON_SIDES");
+            assert_eq!(actual, u64::from(over));
+            assert_eq!(max, u64::from(MAX_POLYGON_SIDES));
+        }
+        other => panic!("expected LimitExceeded(MAX_POLYGON_SIDES), got {other:?}"),
+    }
+}
+
+#[test]
+fn theme_module_and_sparse_mode_tokens_roundtrip() {
+    let parser = AkDesignParser::new();
+    let formatter = AkDesignFormatter::new();
+
+    let theme_src = r#"
+theme "Core" mode=dark {
+  color bg = #111111
+  float gap = 16
+}
+
+theme-override "Core" mode=high-contrast {
+  color bg = #000000
+}
+"#;
+    let theme_mod = parser
+        .parse(theme_src, ParseMode::Strict)
+        .expect("theme module must parse");
+    assert_eq!(theme_mod.kind, ModuleKind::Theme);
+    assert!(
+        !theme_mod.document.collections["Core"].variables["gap"]
+            .values_by_mode
+            .contains_key("high-contrast")
+    );
+
+    let theme_fmt = formatter.format_module(&theme_mod).unwrap();
+    assert!(theme_fmt.contains("theme-override \"Core\" mode=dark"));
+    assert!(theme_fmt.contains("theme-override \"Core\" mode=high-contrast"));
+    assert!(!theme_fmt.contains("tokens "));
+    let theme_reparsed = parser
+        .parse(&theme_fmt, ParseMode::Strict)
+        .expect("formatted theme module must re-parse");
+    assert_eq!(theme_reparsed.kind, ModuleKind::Theme);
+    assert_eq!(theme_reparsed.document, theme_mod.document);
+    assert_eq!(formatter.format_module(&theme_reparsed).unwrap(), theme_fmt);
+
+    let sparse_src = r#"
+tokens "Sparse" modes=[dark, light] {
+  color only.light light=#ffffff
+  color only.desc description="No mode values"
+  float both = 8 light=12
+}
+"#;
+    let sparse_mod = parser
+        .parse(sparse_src, ParseMode::Strict)
+        .expect("sparse tokens module must parse");
+    assert_eq!(sparse_mod.kind, ModuleKind::Token);
+    let col = &sparse_mod.document.collections["Sparse"];
+    assert!(
+        !col.variables["only.light"]
+            .values_by_mode
+            .contains_key("dark")
+    );
+    assert_eq!(
+        col.variables["only.light"].values_by_mode.get("light"),
+        Some(&VariableValue::Color(
+            ColorRgba::from_hex("#ffffff").unwrap()
+        ))
+    );
+    assert!(col.variables["only.desc"].values_by_mode.is_empty());
+    assert_eq!(
+        col.variables["only.desc"].description.as_deref(),
+        Some("No mode values")
+    );
+
+    let sparse_fmt = formatter.format_module(&sparse_mod).unwrap();
+    let sparse_reparsed = parser
+        .parse(&sparse_fmt, ParseMode::Strict)
+        .expect("formatted sparse tokens must re-parse");
+    assert_eq!(sparse_reparsed.kind, ModuleKind::Token);
+    assert_eq!(sparse_reparsed.document, sparse_mod.document);
+    assert_eq!(
+        formatter.format_module(&sparse_reparsed).unwrap(),
+        sparse_fmt
+    );
+}
+
+#[test]
+fn string_escapes_json_control_chars_and_large_integers_roundtrip() {
+    let parser = AkDesignParser::new();
+    let formatter = AkDesignFormatter::new();
+
+    let tokens = lex(r#""\b\f\/\x1b\x7f\u001b\uD83D\uDE00\u{7f}""#, None)
+        .expect("extended escapes must lex");
+    assert_eq!(
+        tokens[0].kind,
+        TokenKind::StringLit("\u{0008}\u{000c}/\x1b\x7f\x1b😀\x7f".to_owned())
+    );
+    assert!(lex(r#""\uD83D""#, None).is_err());
+    assert!(lex(r#""\uDE00""#, None).is_err());
+
+    let base_src = r#"
+design "EscapesAndInts" version=1 {
+  component "Widget" id="widget" w=100 h=40 {
+    text "seed" id="widget.label"
+  }
+  instance "Widget" id="inst" component="widget"
+}
+"#;
+    let mut doc = parser
+        .parse(base_src, ParseMode::Strict)
+        .expect("base doc must parse")
+        .document;
+
+    let ctrl = "\u{0008}\u{000c}\x1b\x7f\0\t\n\"\\".to_owned();
+    let big_pos: i64 = 9_007_199_254_740_993;
+    let big_neg: i64 = -9_007_199_254_740_993;
+    let big_u64: u64 = u64::MAX;
+
+    let label = doc.nodes.get_mut(&NodeId::new("widget.label")).unwrap();
+    label.text.as_mut().unwrap().content = ctrl.clone();
+
+    let widget = doc.nodes.get_mut(&NodeId::new("widget")).unwrap();
+    widget.fills.push(Paint {
+        kind: PaintKind::Pattern {
+            raw: serde_json::json!({ "ctrl": ctrl }),
+        },
+        ..Paint::default()
+    });
+    widget.effects.push(Effect {
+        visible: true,
+        blend_mode: BlendMode::Normal,
+        kind: EffectKind::Exotic {
+            kind: "noise".to_owned(),
+            raw: serde_json::json!({ "esc": "\x1b\x7f" }),
+        },
+    });
+    widget.component_props.insert(
+        "meta".to_owned(),
+        ComponentPropDef {
+            name: "meta".to_owned(),
+            prop_type: ComponentPropType::Text,
+            default_value: serde_json::json!({
+                "key\x1b": "\u{0008}\u{000c}\x1b\x7f",
+                "big_pos": big_pos,
+                "big_neg": big_neg,
+                "big_u64": big_u64,
+            }),
+            variant_options: Vec::new(),
+        },
+    );
+
+    let inst = doc.nodes.get_mut(&NodeId::new("inst")).unwrap();
+    inst.instance_overrides.push(InstanceOverride {
+        target_path: "meta".to_owned(),
+        value: OverrideValue::Property(serde_json::json!(big_pos)),
+    });
+
+    let formatted = formatter.format(&doc);
+    let reparsed = parser
+        .parse(&formatted, ParseMode::Strict)
+        .expect("formatted control-char & 64-bit int doc must re-parse");
+    assert_eq!(reparsed.document, doc);
+    assert_eq!(formatter.format(&reparsed.document), formatted);
+
+    let meta = &reparsed.document.nodes[&NodeId::new("widget")].component_props["meta"];
+    assert_eq!(meta.default_value["big_pos"].as_i64(), Some(big_pos));
+    assert_eq!(meta.default_value["big_neg"].as_i64(), Some(big_neg));
+    assert_eq!(meta.default_value["big_u64"].as_u64(), Some(big_u64));
+    match &reparsed.document.nodes[&NodeId::new("inst")].instance_overrides[0].value {
+        OverrideValue::Property(val) => assert_eq!(val.as_i64(), Some(big_pos)),
+        other => panic!("expected Property override, got {other:?}"),
+    }
+}
+
+#[test]
+fn lossless_import_preserves_explicit_missing_prefix_ids() {
+    let parser = AkDesignParser::new();
+    let formatter = AkDesignFormatter::new();
+
+    let explicit_first = r#"
+design "Case 1" version=1 {
+  rect "Raw" id="__missing_0" w=10 h=10
+  rect "NoId" w=20 h=20
+}
+"#;
+    let p1 = parser
+        .parse(explicit_first, ParseMode::LosslessImport)
+        .expect("explicit __missing_0 before missing-ID node must parse");
+    assert_eq!(p1.document.nodes.len(), 2);
+    assert_eq!(p1.document.nodes[&NodeId::new("__missing_0")].name, "Raw");
+    assert!(
+        p1.document.nodes[&NodeId::new("__missing_0")]
+            .source_id
+            .is_none()
+    );
+    assert!(p1.document.nodes.contains_key(&NodeId::new("noid")));
+    let f1 = formatter.format(&p1.document);
+    assert_eq!(
+        parser
+            .parse(&f1, ParseMode::LosslessImport)
+            .unwrap()
+            .document,
+        p1.document
+    );
+
+    let missing_first = r#"
+design "Case 2" version=1 {
+  rect "NoId" w=20 h=20
+  rect "Raw" id="__missing_0" w=10 h=10
+}
+"#;
+    let p2 = parser
+        .parse(missing_first, ParseMode::LosslessImport)
+        .expect("missing-ID node before explicit __missing_0 must parse");
+    assert_eq!(p2.document.nodes.len(), 2);
+    assert_eq!(p2.document.nodes[&NodeId::new("__missing_0")].name, "Raw");
+    assert!(
+        p2.document.nodes[&NodeId::new("__missing_0")]
+            .source_id
+            .is_none()
+    );
+    assert!(p2.document.nodes.contains_key(&NodeId::new("noid")));
+    let f2 = formatter.format(&p2.document);
+    assert_eq!(
+        parser
+            .parse(&f2, ParseMode::LosslessImport)
+            .unwrap()
+            .document,
+        p2.document
+    );
+
+    let missing_parent = r#"
+design "Case 3" version=1 {
+  frame "Container" w=100 h=100 {
+    rect "RawChild" id="__missing_0" w=10 h=10
+  }
+}
+"#;
+    let p3 = parser
+        .parse(missing_parent, ParseMode::LosslessImport)
+        .expect("missing-ID parent with explicit __missing_0 child must parse");
+    assert_eq!(p3.document.nodes.len(), 2);
+    let container = &p3.document.nodes[&NodeId::new("container")];
+    assert_eq!(container.children, vec![NodeId::new("__missing_0")]);
+    let child = &p3.document.nodes[&NodeId::new("__missing_0")];
+    assert_eq!(child.name, "RawChild");
+    assert!(child.source_id.is_none());
+    assert_eq!(child.parent, Some(NodeId::new("container")));
+    assert!(p3.spans.contains_key(&NodeId::new("container")));
+    assert!(p3.spans.contains_key(&NodeId::new("__missing_0")));
+    let f3 = formatter.format(&p3.document);
+    assert_eq!(
+        parser
+            .parse(&f3, ParseMode::LosslessImport)
+            .unwrap()
+            .document,
+        p3.document
+    );
+
+    let missing_page = r#"
+design "Case 4" version=1 {
+  page "Canvas" {
+    rect "RawChild" id="__missing_0" w=10 h=10
+  }
+}
+"#;
+    let p4 = parser
+        .parse(missing_page, ParseMode::LosslessImport)
+        .expect("missing-ID page with explicit __missing_0 child must parse");
+    assert_eq!(p4.document.pages.len(), 1);
+    assert_eq!(p4.document.pages[0].id, NodeId::new("canvas"));
+    assert_eq!(
+        p4.document.pages[0].root_children,
+        vec![NodeId::new("__missing_0")]
+    );
+    assert_eq!(
+        p4.document.nodes[&NodeId::new("__missing_0")].name,
+        "RawChild"
+    );
+    assert!(p4.spans.contains_key(&NodeId::new("canvas")));
+    assert!(p4.spans.contains_key(&NodeId::new("__missing_0")));
+}
+
+#[test]
+fn slot_formatting_preserves_repeated_slot_boundaries_and_empty_slots() {
+    let parser = AkDesignParser::new();
+    let formatter = AkDesignFormatter::new();
+    let src = r#"
+design "Repeated Slots" version=1 {
+  component "Card" id="card" w=320 h=240 {
+    slot "body" {
+      text "First" id="card.first"
+    }
+    slot "mid"
+    slot "body" {
+      text "Second" id="card.second"
+    }
+  }
+
+  artboard "Screen" id="screen" w=800 h=600 {
+    instance "Card" id="screen.card" component="card" {
+      slot "body" {
+        text "Fill A" id="inst.first"
+      }
+      slot "mid"
+      slot "body" {
+        text "Fill B" id="inst.second"
+      }
+    }
+  }
+}
+"#;
+
+    let parsed = parser
+        .parse(src, ParseMode::Strict)
+        .expect("repeated slot blocks must parse");
+
+    let card_slots = &parsed.slots[&NodeId::new("card")];
+    assert_eq!(card_slots.len(), 3);
+    assert_eq!(card_slots[0].name, "body");
+    assert_eq!(
+        card_slots[0].default_children,
+        vec![NodeId::new("card.first")]
+    );
+    assert_eq!(card_slots[1].name, "mid");
+    assert!(card_slots[1].default_children.is_empty());
+    assert_eq!(card_slots[2].name, "body");
+    assert_eq!(
+        card_slots[2].default_children,
+        vec![NodeId::new("card.second")]
+    );
+
+    let inst_fills = &parsed.slot_fills[&NodeId::new("screen.card")];
+    assert_eq!(inst_fills.len(), 3);
+    assert_eq!(inst_fills[0].slot_name, "body");
+    assert_eq!(inst_fills[0].children, vec![NodeId::new("inst.first")]);
+    assert_eq!(inst_fills[1].slot_name, "mid");
+    assert!(inst_fills[1].children.is_empty());
+    assert_eq!(inst_fills[2].slot_name, "body");
+    assert_eq!(inst_fills[2].children, vec![NodeId::new("inst.second")]);
+
+    let fmt_mod = formatter.format_module(&parsed).unwrap();
+    let reparsed = parser
+        .parse(&fmt_mod, ParseMode::Strict)
+        .expect("formatted repeated slot module must re-parse");
+    assert_eq!(reparsed.document, parsed.document);
+    assert_eq!(reparsed.slots, parsed.slots);
+    assert_eq!(reparsed.slot_fills, parsed.slot_fills);
+    assert_eq!(formatter.format_module(&reparsed).unwrap(), fmt_mod);
+}
+
+#[test]
+fn mixed_theme_module_preserves_descriptions_valueless_tokens_and_explicit_default() {
+    let parser = AkDesignParser::new();
+    let formatter = AkDesignFormatter::new();
+
+    let pure_with_desc = r#"
+theme "Core" mode=dark {
+  color bg = #111111 description="Dark canvas"
+  float gap = 16 description="Base gap"
+}
+
+theme-override "Core" mode=high-contrast {
+  color bg = #000000
+}
+"#;
+    let pure_mod = parser
+        .parse(pure_with_desc, ParseMode::Strict)
+        .expect("pure theme with descriptions must parse");
+    assert_eq!(pure_mod.kind, ModuleKind::Theme);
+    assert_eq!(
+        pure_mod.document.collections["Core"].variables["bg"]
+            .description
+            .as_deref(),
+        Some("Dark canvas")
+    );
+    let pure_fmt = formatter.format_module(&pure_mod).unwrap();
+    let pure_reparsed = parser
+        .parse(&pure_fmt, ParseMode::Strict)
+        .expect("formatted pure theme with descriptions must re-parse");
+    assert_eq!(pure_reparsed.kind, ModuleKind::Theme);
+    assert_eq!(pure_reparsed.document, pure_mod.document);
+    assert_eq!(formatter.format_module(&pure_reparsed).unwrap(), pure_fmt);
+
+    let mixed_split_src = r#"
+tokens "Core" modes=[light, dark] default=dark {
+  color bg = #111111 light=#ffffff description="Primary surface"
+  color placeholder description="Unassigned token"
+}
+
+theme-override "Core" mode=high-contrast {
+  color bg = #000000
+  color hc.only = #ffff00 description="High contrast only"
+}
+"#;
+    let mixed_split = parser
+        .parse(mixed_split_src, ParseMode::Strict)
+        .expect("mixed theme module with third override mode must parse");
+    assert_eq!(mixed_split.kind, ModuleKind::Theme);
+    let col = &mixed_split.document.collections["Core"];
+    assert_eq!(col.default_mode, "dark");
+    assert_eq!(
+        col.modes
+            .iter()
+            .map(|m| m.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["light", "dark", "high-contrast"]
+    );
+    assert!(col.variables["placeholder"].values_by_mode.is_empty());
+    assert_eq!(
+        col.variables["placeholder"].description.as_deref(),
+        Some("Unassigned token")
+    );
+    assert_eq!(
+        col.variables["hc.only"].description.as_deref(),
+        Some("High contrast only")
+    );
+
+    let mixed_split_fmt = formatter.format_module(&mixed_split).unwrap();
+    let mixed_split_reparsed = parser
+        .parse(&mixed_split_fmt, ParseMode::Strict)
+        .expect("formatted mixed theme module must re-parse");
+    assert_eq!(mixed_split_reparsed.kind, ModuleKind::Theme);
+    assert_eq!(mixed_split_reparsed.document, mixed_split.document);
+    assert_eq!(
+        formatter.format_module(&mixed_split_reparsed).unwrap(),
+        mixed_split_fmt
+    );
+
+    let mixed_same_last_src = r#"
+tokens "Core" modes=[light, dark] default=dark {
+  color bg = #111111 light=#ffffff description="Primary surface"
+  color placeholder description="Unassigned token"
+}
+
+theme-override "Core" mode=dark {
+  color bg = #000000
+}
+"#;
+    let mixed_same_last = parser
+        .parse(mixed_same_last_src, ParseMode::Strict)
+        .expect("mixed theme overriding default last mode must parse");
+    assert_eq!(mixed_same_last.kind, ModuleKind::Theme);
+    let mixed_same_fmt = formatter.format_module(&mixed_same_last).unwrap();
+    let mixed_same_reparsed = parser
+        .parse(&mixed_same_fmt, ParseMode::Strict)
+        .expect("formatted mixed theme overriding default last mode must re-parse");
+    assert_eq!(mixed_same_reparsed.kind, ModuleKind::Theme);
+    assert_eq!(mixed_same_reparsed.document, mixed_same_last.document);
+    assert_eq!(
+        formatter.format_module(&mixed_same_reparsed).unwrap(),
+        mixed_same_fmt
+    );
 }

@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::ir::node::Transform2D;
-use crate::ir::{DocumentColorProfile, NodeId, WireGuid, normalize_f32, normalize_json_value};
+use crate::ir::{DocumentColorProfile, NodeId, WireGuid};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct FieldPresenceMask {
@@ -17,25 +17,11 @@ pub struct DerivedTextSnapshot {
     pub glyph_blobs: Vec<u32>,
 }
 
-impl DerivedTextSnapshot {
-    pub fn normalize(&mut self) {
-        normalize_json_value(&mut self.raw_json);
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
 pub struct SavedLayoutGeometry {
     pub size_x: f32,
     pub size_y: f32,
     pub transform: Transform2D,
-}
-
-impl SavedLayoutGeometry {
-    pub fn normalize(&mut self) {
-        self.size_x = normalize_f32(self.size_x);
-        self.size_y = normalize_f32(self.size_y);
-        self.transform.normalize();
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -52,6 +38,7 @@ pub struct PluginDataRecord {
     pub value: String,
 }
 
+// PreservedFigData is opaque wire-preserved data and MUST NOT be normalized.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct PreservedFigData {
     #[serde(default)]
@@ -78,22 +65,6 @@ pub struct PreservedFigData {
     pub plugin_data: BTreeMap<WireGuid, Vec<PluginDataRecord>>,
     #[serde(default)]
     pub source_to_wire: BTreeMap<NodeId, WireGuid>,
-}
-
-impl PreservedFigData {
-    pub fn normalize(&mut self) {
-        for fields in self.node_unmodeled_fields.values_mut() {
-            for val in fields.values_mut() {
-                normalize_json_value(val);
-            }
-        }
-        for dt in self.derived_text.values_mut() {
-            dt.normalize();
-        }
-        for geom in self.saved_geometry.values_mut() {
-            geom.normalize();
-        }
-    }
 }
 
 // JSON requires string map keys; encode WireGuid keys as "session_id:local_id" in BTreeMap order.

@@ -147,15 +147,42 @@ pub struct SplitProject {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum FilePrecondition {
+    #[default]
+    Absent,
+    Existing {
+        mtime_secs: i64,
+        mtime_nanos: u32,
+        sha256: String,
+    },
+}
+
+impl FilePrecondition {
+    pub fn from_digest(digest: &crate::fs::FileDigest) -> Self {
+        Self::Existing {
+            mtime_secs: digest.mtime_nanos.div_euclid(1_000_000_000) as i64,
+            mtime_nanos: digest.mtime_nanos.rem_euclid(1_000_000_000) as u32,
+            sha256: digest.sha256.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct PlannedFileWrite {
     pub rel_path: String,
     pub contents: Vec<u8>,
-    pub expected_pre_sha256: Option<String>,
+    pub precondition: FilePrecondition,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct PlannedFileDelete {
+    pub rel_path: String,
+    pub precondition: FilePrecondition,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct EditPlan {
     pub description: String,
     pub writes: Vec<PlannedFileWrite>,
-    pub deletes: Vec<String>,
+    pub deletes: Vec<PlannedFileDelete>,
 }

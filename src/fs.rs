@@ -9,6 +9,10 @@ use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 #[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+#[cfg(unix)]
+use std::path::Component;
+#[cfg(unix)]
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(unix)]
@@ -19,7 +23,7 @@ use rustix::io::{Errno, retry_on_intr};
 use sha2::{Digest, Sha256};
 
 #[cfg(unix)]
-use crate::limits::MAX_PROJECT_TOTAL_BYTES;
+use crate::limits::{MAX_PROJECT_FILES, MAX_PROJECT_TOTAL_BYTES};
 
 #[cfg(unix)]
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -139,19 +143,81 @@ fn map_leaf_open_err(err: Errno, rel_path: &str) -> DesignError {
 
 impl JailedFs {
     #[cfg(unix)]
+    pub fn from_dir_fd(
+        root_fd: rustix::fd::OwnedFd,
+        root_display: impl Into<String>,
+    ) -> DesignResult<Self> {
+        let root_display = root_display.into();
+        let st = rustix::fs::fstat(&root_fd).map_err(|err| DesignError::Io(err.into()))?;
+        if FileType::from_raw_mode(st.st_mode) != FileType::Directory {
+            return Err(path_outside(
+                &root_display,
+                "root file descriptor is not a directory",
+            ));
+        }
+        Ok(Self {
+            root_display,
+            root_fd,
+        })
+    }
+
+    #[cfg(unix)]
     pub fn new(root: impl AsRef<Path>) -> DesignResult<Self> {
         let canonical = std::fs::canonicalize(root.as_ref())?;
-        let root_fd = retry_on_intr(|| {
+        let root_display = canonical.display().to_string();
+        let meta = std::fs::symlink_metadata(&canonical)?;
+        if !meta.file_type().is_dir() {
+            return Err(path_outside(&root_display, "root path is not a directory"));
+        }
+        let expected_dev = meta.dev();
+        let expected_ino = meta.ino();
+
+        let mut components = canonical.components();
+        if components.next() != Some(Component::RootDir) {
+            return Err(path_outside(
+                &root_display,
+                "canonical root path is not absolute",
+            ));
+        }
+        let mut cur = retry_on_intr(|| {
             rustix::fs::open(
-                &canonical,
+                "/",
                 OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
                 Mode::empty(),
             )
         })
         .map_err(|err| DesignError::Io(err.into()))?;
+        for component in components {
+            let Component::Normal(seg) = component else {
+                return Err(path_outside(
+                    &root_display,
+                    "unexpected component in canonical root path",
+                ));
+            };
+            let next = retry_on_intr(|| {
+                rustix::fs::openat(
+                    &cur,
+                    seg,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+            })
+            .map_err(|err| map_dir_open_err(err, &root_display))?;
+            cur = next;
+        }
+        let st = rustix::fs::fstat(&cur).map_err(|err| DesignError::Io(err.into()))?;
+        if FileType::from_raw_mode(st.st_mode) != FileType::Directory
+            || i128::from(st.st_dev) != i128::from(expected_dev)
+            || i128::from(st.st_ino) != i128::from(expected_ino)
+        {
+            return Err(path_outside(
+                &root_display,
+                "root directory changed during acquisition",
+            ));
+        }
         Ok(Self {
-            root_display: canonical.display().to_string(),
-            root_fd,
+            root_display,
+            root_fd: cur,
         })
     }
 
@@ -322,6 +388,13 @@ impl WorkspaceFs for JailedFs {
             let Ok(name) = raw_name.to_str() else {
                 continue;
             };
+            if entries.len() >= MAX_PROJECT_FILES {
+                return Err(DesignError::LimitExceeded {
+                    limit: "MAX_PROJECT_FILES",
+                    actual: (entries.len() + 1) as u64,
+                    max: MAX_PROJECT_FILES as u64,
+                });
+            }
             let entry_rel = if prefix.is_empty() {
                 name.to_string()
             } else {

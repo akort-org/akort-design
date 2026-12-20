@@ -29,6 +29,7 @@ pub trait TextShaper: Send + Sync {
         max_width: Option<f32>,
         max_height: Option<f32>,
     ) -> DesignResult<TextMetrics>;
+    /// Produces concrete font-face identity and positioned glyphs so `raster` and `kiwi` never reshape text.
     fn shape_text(
         &self,
         text: &TextData,
@@ -54,6 +55,7 @@ pub trait LayoutEngine: Send + Sync {
 }
 
 pub trait FigCompiler: Send + Sync {
+    /// Consumes pre-shaped `PreparedRenderData` when supplied so Kiwi encoding reuses positioned glyphs verbatim.
     fn compile_fig(
         &self,
         doc: &AkDesignDocument,

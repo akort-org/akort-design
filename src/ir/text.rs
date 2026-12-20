@@ -156,7 +156,9 @@ impl TextStyle {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct TextRun {
+    /// Inclusive UTF-8 byte offset into `TextData::content` (`[start..end]`), matching Rust `str` slicing and Kiwi UTF-16/UTF-8 conversion boundaries.
     pub start: usize,
+    /// Exclusive UTF-8 byte offset into `TextData::content` (`[start..end]`), matching Rust `str` slicing and Kiwi UTF-16/UTF-8 conversion boundaries.
     pub end: usize,
     pub style: TextStyle,
 }

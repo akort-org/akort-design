@@ -77,8 +77,18 @@ pub fn is_valid_source_id(s: &str) -> bool {
     true
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub struct SourceId(String);
+
+impl<'de> Deserialize<'de> for SourceId {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Self::new(raw).map_err(serde::de::Error::custom)
+    }
+}
 
 impl SourceId {
     pub fn new(value: impl Into<String>) -> DesignResult<Self> {
@@ -256,8 +266,6 @@ impl AkDesignDocument {
         for style in self.styles.values_mut() {
             style.normalize();
         }
-        if let Some(preserved) = &mut self.preserved {
-            preserved.normalize();
-        }
+        // Intentionally leave self.preserved untouched so opaque wire-preserved data stays verbatim.
     }
 }

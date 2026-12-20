@@ -2,15 +2,17 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use akort_design::error::{DesignError, DesignResult};
+use akort_design::error::{DesignError, DesignResult, ErrorCode};
 use akort_design::fixtures;
+use akort_design::fs::FileDigest;
 use akort_design::ir::{
-    AkDesignDocument, AssetStore, CodeConnectEntry, CompiledFigArtifact, DerivedTextSnapshot,
-    DiffOptions, FieldPresenceMask, LayoutBox, McpContentBlock, McpToolResult, NodeId, NodeKind,
-    NodeRecord, OccurrenceId, ParityReport, ParityTarget, ParseMode, ParsedModule, PixelDiffReport,
-    PluginDataRecord, PreparedRenderData, PreservedFigData, ResolvedView, RgbaImage, ShapedText,
-    SourceId, TextData, TextMetrics, ThemeOverlay, Transform2D, VariableCollection, ViewportSpec,
-    WireGuid,
+    AkDesignDocument, AssetStore, CodeConnectEntry, CompiledFigArtifact, CompiledGeometry,
+    DerivedTextSnapshot, DiffOptions, EditPlan, FieldPresenceMask, FilePrecondition, LayoutBox,
+    McpContentBlock, McpToolResult, NodeId, NodeKind, NodeRecord, OccurrenceId, ParityReport,
+    ParityTarget, ParseMode, ParsedModule, PixelDiffReport, PlannedFileDelete, PlannedFileWrite,
+    PluginDataRecord, PositionedGlyph, PreparedRenderData, PreservedFigData, ResolvedView,
+    RgbaImage, SavedLayoutGeometry, ShapedGlyphRun, ShapedText, SourceId, TextData, TextMetrics,
+    ThemeOverlay, Transform2D, VariableCollection, ViewportSpec, WireGuid,
 };
 use akort_design::limits::{self, DesignLimits};
 use akort_design::traits::{
@@ -382,11 +384,10 @@ impl RenderAndCompare for MockWave {
 }
 
 fn mock_ok() -> DesignResult<McpToolResult> {
-    Ok(McpToolResult {
-        is_error: false,
-        content: vec![McpContentBlock::Text { text: "ok".into() }],
-        structured_content: None,
-    })
+    Ok(McpToolResult::ok(
+        "ok",
+        serde_json::json!({ "status": "ok" }),
+    ))
 }
 
 impl DesignService for MockWave {
@@ -505,41 +506,31 @@ fn mock_wave1_and_wave2a_traits_compile() {
     assert!(parity.render_and_compare(&ParityTarget::default()).is_err());
 
     assert!(service.compile_to_fig("a.akdesign", None, None).is_err());
-    assert!(
-        !service
+    for res in [
+        service
             .get_metadata("a.akdesign", None, None)
-            .expect("meta")
-            .is_error
-    );
-    assert!(
-        !service
+            .expect("meta"),
+        service
             .get_design_context("a.akdesign", "root", None, None, None, None)
-            .expect("context")
-            .is_error
-    );
-    assert!(
-        !service
+            .expect("context"),
+        service
             .get_variable_defs("a.akdesign", None, None, None)
-            .expect("vars")
-            .is_error
-    );
-    assert!(
-        !service
+            .expect("vars"),
+        service
             .get_screenshot("a.akdesign", None, None, None, None, None)
-            .expect("screenshot")
-            .is_error
-    );
+            .expect("screenshot"),
+        service
+            .verify_design("a.akdesign", "lint", &serde_json::Value::Null)
+            .expect("verify"),
+    ] {
+        assert!(!res.is_error);
+        assert!(res.has_text_content());
+    }
     assert!(
         service
             .get_code_connect_map("a.akdesign", None)
             .expect("code connect")
             .is_empty()
-    );
-    assert!(
-        !service
-            .verify_design("a.akdesign", "lint", &serde_json::Value::Null)
-            .expect("verify")
-            .is_error
     );
 }
 
@@ -643,4 +634,365 @@ fn limits_frozen_values() {
     assert_eq!(d.max_inspector_json_bytes, limits::MAX_INSPECTOR_JSON_BYTES);
     assert_eq!(limits::MAX_INSPECTOR_DEPTH, 16);
     assert_eq!(d.max_inspector_depth, limits::MAX_INSPECTOR_DEPTH);
+}
+
+#[test]
+fn preserved_fig_data_survives_normalize_verbatim() {
+    let guid = WireGuid::new(2, 42);
+    let mut unmodeled = BTreeMap::new();
+    unmodeled.insert("rawOffset".into(), serde_json::json!(-0.0_f64));
+
+    let mut preserved = PreservedFigData::default();
+    preserved.saved_geometry.insert(
+        guid,
+        SavedLayoutGeometry {
+            size_x: -0.0,
+            size_y: -0.0,
+            transform: Transform2D {
+                m00: 1.0,
+                m01: -0.0,
+                m02: -0.0,
+                m10: -0.0,
+                m11: 1.0,
+                m12: -0.0,
+            },
+        },
+    );
+    preserved.node_unmodeled_fields.insert(guid, unmodeled);
+    preserved.derived_text.insert(
+        guid,
+        DerivedTextSnapshot {
+            raw_json: serde_json::json!({ "baselineOffset": -0.0_f64 }),
+            glyph_blobs: vec![7],
+        },
+    );
+
+    let artboard_id = NodeId::new("screen.home");
+    let mut doc = AkDesignDocument::default();
+    doc.nodes.insert(
+        artboard_id.clone(),
+        NodeRecord {
+            id: artboard_id.clone(),
+            kind: NodeKind::Frame,
+            is_artboard: true,
+            opacity: -0.0,
+            width: -0.0,
+            ..Default::default()
+        },
+    );
+    doc.preserved = Some(preserved);
+
+    doc.normalize();
+
+    let node = doc.nodes.get(&artboard_id).expect("artboard node present");
+    assert!(node.is_artboard);
+    assert_eq!(node.opacity.to_bits(), 0.0_f32.to_bits());
+    assert_eq!(node.width.to_bits(), 0.0_f32.to_bits());
+
+    let kept = doc.preserved.as_ref().expect("preserved fig data kept");
+    let geom = kept.saved_geometry.get(&guid).expect("saved_geometry kept");
+    assert_eq!(geom.size_x.to_bits(), (-0.0_f32).to_bits());
+    assert_eq!(geom.size_y.to_bits(), (-0.0_f32).to_bits());
+    assert_eq!(geom.transform.m01.to_bits(), (-0.0_f32).to_bits());
+    assert_eq!(geom.transform.m02.to_bits(), (-0.0_f32).to_bits());
+    assert_eq!(geom.transform.m10.to_bits(), (-0.0_f32).to_bits());
+    assert_eq!(geom.transform.m12.to_bits(), (-0.0_f32).to_bits());
+
+    let unmodeled_val = kept
+        .node_unmodeled_fields
+        .get(&guid)
+        .and_then(|fields| fields.get("rawOffset"))
+        .and_then(serde_json::Value::as_f64)
+        .expect("node_unmodeled_fields rawOffset retained");
+    assert_eq!(unmodeled_val.to_bits(), (-0.0_f64).to_bits());
+
+    let derived_val = kept
+        .derived_text
+        .get(&guid)
+        .and_then(|snap| snap.raw_json.get("baselineOffset"))
+        .and_then(serde_json::Value::as_f64)
+        .expect("derived_text baselineOffset retained");
+    assert_eq!(derived_val.to_bits(), (-0.0_f64).to_bits());
+}
+
+#[test]
+fn mcp_tool_result_strict_shape() {
+    let ok = McpToolResult::ok(
+        "Rendered home",
+        serde_json::json!({ "nodeId": "screen.home" }),
+    );
+    assert!(!ok.is_error);
+    assert!(ok.has_text_content());
+    let ok_val: serde_json::Value =
+        serde_json::from_str(&serde_json::to_string(&ok).expect("serialize ok"))
+            .expect("parse ok json");
+    assert_eq!(ok_val["isError"], serde_json::json!(false));
+    let ok_content = ok_val["content"].as_array().expect("ok content array");
+    assert!(!ok_content.is_empty());
+    assert!(
+        ok_content
+            .iter()
+            .any(|b| b["type"] == "text" && b["text"] == "Rendered home")
+    );
+    assert_eq!(
+        ok_val.get("structuredContent"),
+        Some(&serde_json::json!({ "nodeId": "screen.home" }))
+    );
+
+    let ok_img = McpToolResult::ok_with_blocks(
+        "Screenshot ready",
+        vec![McpContentBlock::Image {
+            data: "AAAA".into(),
+            mime_type: "image/png".into(),
+        }],
+        serde_json::json!({ "width": 1280, "height": 720 }),
+    );
+    assert!(!ok_img.is_error);
+    assert!(ok_img.has_text_content());
+    assert_eq!(ok_img.content.len(), 2);
+
+    let err = McpToolResult::err(ErrorCode::NotFound, "node missing");
+    assert!(err.is_error);
+    assert!(err.has_text_content());
+    let err_val: serde_json::Value =
+        serde_json::from_str(&serde_json::to_string(&err).expect("serialize err"))
+            .expect("parse err json");
+    assert_eq!(err_val["isError"], serde_json::json!(true));
+    let err_content = err_val["content"].as_array().expect("err content array");
+    assert!(!err_content.is_empty());
+    assert!(
+        err_content
+            .iter()
+            .any(|b| b["type"] == "text" && b["text"] == "node missing")
+    );
+    assert_eq!(
+        err_val.get("structuredContent"),
+        Some(&serde_json::json!({
+            "error": {
+                "code": "NOT_FOUND",
+                "message": "node missing",
+            }
+        }))
+    );
+
+    let def = McpToolResult::default();
+    assert!(!def.is_error);
+    assert!(def.has_text_content());
+    assert!(
+        serde_json::from_str::<McpToolResult>(
+            r#"{"isError":false,"content":[{"type":"text","text":"missing structured"}]}"#,
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn source_id_serde_rejects_invalid_ids() {
+    let ok: SourceId = serde_json::from_str(r#""topbar.new-thread-btn""#).expect("valid SourceId");
+    assert_eq!(ok.as_str(), "topbar.new-thread-btn");
+
+    for raw in [
+        r#""Frame 1""#,
+        r#""bad/id""#,
+        r#""""#,
+        r#""Bad_Id""#,
+        r#""a..b""#,
+    ] {
+        assert!(
+            serde_json::from_str::<SourceId>(raw).is_err(),
+            "expected invalid SourceId JSON to fail: {raw}"
+        );
+    }
+}
+
+#[test]
+fn edit_plan_preconditions_round_trip() {
+    let digest = FileDigest {
+        len: 42,
+        mtime_nanos: 1_700_000_000_123_456_789,
+        sha256: "a".repeat(64),
+    };
+    let existing = FilePrecondition::from_digest(&digest);
+    assert_eq!(
+        existing,
+        FilePrecondition::Existing {
+            mtime_secs: 1_700_000_000,
+            mtime_nanos: 123_456_789,
+            sha256: "a".repeat(64),
+        }
+    );
+
+    let pre_epoch = FilePrecondition::from_digest(&FileDigest {
+        len: 1,
+        mtime_nanos: -1_500_000_000,
+        sha256: "b".repeat(64),
+    });
+    assert_eq!(
+        pre_epoch,
+        FilePrecondition::Existing {
+            mtime_secs: -2,
+            mtime_nanos: 500_000_000,
+            sha256: "b".repeat(64),
+        }
+    );
+
+    let plan = EditPlan {
+        description: "Update screen and prune stale module".into(),
+        writes: vec![
+            PlannedFileWrite {
+                rel_path: "screens/new.akdesign".into(),
+                contents: b"artboard screen.new {}\n".to_vec(),
+                precondition: FilePrecondition::Absent,
+            },
+            PlannedFileWrite {
+                rel_path: "screens/home.akdesign".into(),
+                contents: b"artboard screen.home {}\n".to_vec(),
+                precondition: existing.clone(),
+            },
+        ],
+        deletes: vec![
+            PlannedFileDelete {
+                rel_path: "screens/legacy.akdesign".into(),
+                precondition: existing,
+            },
+            PlannedFileDelete {
+                rel_path: "screens/ghost.akdesign".into(),
+                precondition: FilePrecondition::Absent,
+            },
+        ],
+    };
+
+    let json = serde_json::to_string(&plan).expect("serialize EditPlan");
+    let round_tripped: EditPlan = serde_json::from_str(&json).expect("deserialize EditPlan");
+    assert_eq!(round_tripped, plan);
+}
+
+#[test]
+fn shaped_glyph_run_and_artboard_contracts() {
+    assert!(!NodeRecord::default().is_artboard);
+    let artboard = NodeRecord {
+        id: NodeId::new("screens.home"),
+        kind: NodeKind::Frame,
+        is_artboard: true,
+        ..Default::default()
+    };
+    let artboard_rt: NodeRecord =
+        serde_json::from_str(&serde_json::to_string(&artboard).expect("serialize artboard node"))
+            .expect("deserialize artboard node");
+    assert!(artboard_rt.is_artboard);
+    assert_eq!(artboard_rt.kind, NodeKind::Frame);
+
+    let mut prepared = PreparedRenderData::default();
+    let occ = OccurrenceId::new("screens.home/title");
+    prepared.geometries.insert(
+        occ.clone(),
+        CompiledGeometry {
+            node_id: occ.clone(),
+            layout: LayoutBox::default(),
+            derived_text: Some(ShapedText {
+                metrics: TextMetrics {
+                    width: 48.0,
+                    height: 20.0,
+                    baseline: 15.0,
+                    line_count: 1,
+                },
+                runs: vec![ShapedGlyphRun {
+                    font_family: "Inter".into(),
+                    font_weight: 600,
+                    font_italic: false,
+                    font_size: 16.0,
+                    face_id: "inter-600-normal".into(),
+                    line_y: -0.0,
+                    text: "Hi".into(),
+                    x: -0.0,
+                    width: 18.5,
+                    glyphs: vec![
+                        PositionedGlyph {
+                            glyph_id: 43,
+                            x: -0.0,
+                            y: -0.0,
+                            x_advance: 12.0,
+                            cluster: 0,
+                        },
+                        PositionedGlyph {
+                            glyph_id: 76,
+                            x: 12.0,
+                            y: -0.0,
+                            x_advance: 6.5,
+                            cluster: 1,
+                        },
+                    ],
+                }],
+                truncated: false,
+            }),
+        },
+    );
+
+    prepared.normalize();
+    let json = serde_json::to_string(&prepared).expect("serialize PreparedRenderData");
+    assert!(
+        !json.contains("-0.0"),
+        "normalized PreparedRenderData contained -0.0: {json}"
+    );
+    let rt: PreparedRenderData =
+        serde_json::from_str(&json).expect("deserialize PreparedRenderData");
+    assert_eq!(rt, prepared);
+    let run = &rt.geometries[&occ]
+        .derived_text
+        .as_ref()
+        .expect("derived_text present")
+        .runs[0];
+    assert_eq!(run.face_id, "inter-600-normal");
+    assert_eq!(run.font_weight, 600);
+    assert!(!run.font_italic);
+    assert_eq!(run.glyphs.len(), 2);
+    assert_eq!(run.glyphs[0].glyph_id, 43);
+    assert_eq!(run.glyphs[1].cluster, 1);
+}
+
+#[test]
+fn unsupported_platform_jail_error_code() {
+    assert_eq!(
+        DesignError::UnsupportedPlatformJail.code(),
+        ErrorCode::UnsupportedPlatformJail
+    );
+}
+
+#[cfg(not(unix))]
+#[test]
+fn jailed_fs_unsupported_on_non_unix() {
+    use akort_design::fs::JailedFs;
+
+    let err = JailedFs::new(".").expect_err("non-unix JailedFs must fail closed");
+    assert!(matches!(err, DesignError::UnsupportedPlatformJail));
+    assert_eq!(err.code(), ErrorCode::UnsupportedPlatformJail);
+}
+
+#[cfg(unix)]
+#[test]
+fn jailed_fs_list_dir_enforces_max_project_files() {
+    use akort_design::fs::{JailedFs, WorkspaceFs};
+
+    let jail_dir = tempfile::tempdir().expect("create jail tempdir");
+    let subdir = jail_dir.path().join("many");
+    std::fs::create_dir(&subdir).expect("create subdir");
+    for idx in 0..=limits::MAX_PROJECT_FILES {
+        std::fs::write(subdir.join(format!("f{idx:03}.akdesign")), b"")
+            .expect("write tiny test file");
+    }
+
+    let fs = JailedFs::new(jail_dir.path()).expect("init JailedFs");
+    let err = fs
+        .list_dir("many")
+        .expect_err("list_dir exceeding MAX_PROJECT_FILES must fail");
+    assert!(
+        matches!(
+            err,
+            DesignError::LimitExceeded {
+                limit: "MAX_PROJECT_FILES",
+                ..
+            }
+        ),
+        "expected LimitExceeded(MAX_PROJECT_FILES), got {err:?}"
+    );
 }

@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::error::ErrorCode;
 use crate::ir::code_connect::{CapabilityDiagnostic, PixelDiffReport};
 use crate::ir::layout::{LayoutBox, ViewportSpec};
 use crate::ir::node::NodeRecord;
@@ -72,14 +73,35 @@ impl TextMetrics {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+pub struct PositionedGlyph {
+    pub glyph_id: u16,
+    pub x: f32,
+    pub y: f32,
+    pub x_advance: f32,
+    pub cluster: u32,
+}
+
+impl PositionedGlyph {
+    pub fn normalize(&mut self) {
+        self.x = normalize_f32(self.x);
+        self.y = normalize_f32(self.y);
+        self.x_advance = normalize_f32(self.x_advance);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct ShapedGlyphRun {
     pub font_family: String,
+    pub font_weight: u16,
+    pub font_italic: bool,
     pub font_size: f32,
+    pub face_id: String,
     pub line_y: f32,
     pub text: String,
     pub x: f32,
     pub width: f32,
+    pub glyphs: Vec<PositionedGlyph>,
 }
 
 impl ShapedGlyphRun {
@@ -88,6 +110,9 @@ impl ShapedGlyphRun {
         self.line_y = normalize_f32(self.line_y);
         self.x = normalize_f32(self.x);
         self.width = normalize_f32(self.width);
+        for glyph in &mut self.glyphs {
+            glyph.normalize();
+        }
     }
 }
 
@@ -343,13 +368,72 @@ pub enum McpContentBlock {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpToolResult {
     pub is_error: bool,
     pub content: Vec<McpContentBlock>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub structured_content: Option<serde_json::Value>,
+    pub structured_content: serde_json::Value,
+}
+
+impl McpToolResult {
+    pub fn ok(text: impl Into<String>, structured_content: serde_json::Value) -> Self {
+        Self::ok_with_blocks(text, Vec::new(), structured_content)
+    }
+
+    pub fn ok_with_blocks(
+        text: impl Into<String>,
+        extra_blocks: Vec<McpContentBlock>,
+        structured_content: serde_json::Value,
+    ) -> Self {
+        let text = text.into();
+        let text = if text.is_empty() {
+            "ok".to_owned()
+        } else {
+            text
+        };
+        let mut content = Vec::with_capacity(1 + extra_blocks.len());
+        content.push(McpContentBlock::Text { text });
+        content.extend(extra_blocks);
+        Self {
+            is_error: false,
+            content,
+            structured_content,
+        }
+    }
+
+    pub fn err(code: ErrorCode, message: impl Into<String>) -> Self {
+        let message = message.into();
+        let message = if message.is_empty() {
+            format!("{code:?}")
+        } else {
+            message
+        };
+        Self {
+            is_error: true,
+            content: vec![McpContentBlock::Text {
+                text: message.clone(),
+            }],
+            structured_content: serde_json::json!({
+                "error": {
+                    "code": code,
+                    "message": message,
+                }
+            }),
+        }
+    }
+
+    pub fn has_text_content(&self) -> bool {
+        self.content
+            .iter()
+            .any(|block| matches!(block, McpContentBlock::Text { text } if !text.is_empty()))
+    }
+}
+
+impl Default for McpToolResult {
+    fn default() -> Self {
+        Self::ok("ok", serde_json::json!({}))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]

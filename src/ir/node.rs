@@ -196,6 +196,9 @@ pub struct NodeRecord {
     pub order_key: String,
     pub children: Vec<NodeId>,
     pub kind: NodeKind,
+    /// Discriminates top-level authored `artboard` frames (e.g. in `screens/`) from ordinary nested `frame` nodes (`pages/` or inside artboards) while keeping `NodeKind::Frame` aligned with Figma's wire `FRAME` kind.
+    #[serde(default)]
+    pub is_artboard: bool,
     pub name: String,
     pub visible: bool,
     pub locked: bool,
@@ -255,6 +258,7 @@ impl Default for NodeRecord {
             order_key: String::new(),
             children: Vec::new(),
             kind: NodeKind::Frame,
+            is_artboard: false,
             name: String::new(),
             visible: true,
             locked: false,

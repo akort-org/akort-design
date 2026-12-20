@@ -11,7 +11,79 @@ use crate::limits::{
 
 pub const MANIFEST_FILE: &str = "akdesign.toml";
 pub const PRESERVATION_SIDECAR_PATH: &str = "preservation/fig-envelope.json";
-pub const SIDECAR_PARSE_EXPANSION_FACTOR: usize = 6;
+
+/// Estimates the conservative parse-time heap peak in bytes for a JSON preservation sidecar in one zero-allocation pass.
+pub fn estimate_sidecar_json_parse_peak_bytes(raw: &[u8]) -> u64 {
+    const BYTES_PER_ELEMENT: u64 = 160;
+    const BYTES_PER_CONTAINER: u64 = 128;
+    const BYTES_PER_STRING_HEADER: u64 = 48;
+    const BYTES_PER_STRING_BYTE: u64 = 2;
+
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut has_content = false;
+    let mut expect_container_first = false;
+    let mut string_bytes: u64 = 0;
+    let mut string_count: u64 = 0;
+    let mut containers: u64 = 0;
+    let mut elements: u64 = 0;
+
+    for &b in raw {
+        if in_string {
+            if escaped {
+                escaped = false;
+                string_bytes = string_bytes.saturating_add(1);
+            } else if b == b'\\' {
+                escaped = true;
+                string_bytes = string_bytes.saturating_add(1);
+            } else if b == b'"' {
+                in_string = false;
+            } else {
+                string_bytes = string_bytes.saturating_add(1);
+            }
+            continue;
+        }
+
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        has_content = true;
+
+        if expect_container_first && !matches!(b, b']' | b'}') {
+            elements = elements.saturating_add(1);
+            expect_container_first = false;
+        }
+
+        match b {
+            b'"' => {
+                in_string = true;
+                string_count = string_count.saturating_add(1);
+            }
+            b'[' | b'{' => {
+                containers = containers.saturating_add(1);
+                expect_container_first = true;
+            }
+            b']' | b'}' => {
+                expect_container_first = false;
+            }
+            b',' => {
+                elements = elements.saturating_add(1);
+            }
+            _ => {}
+        }
+    }
+
+    if has_content {
+        elements = elements.saturating_add(1);
+    }
+
+    elements
+        .saturating_mul(BYTES_PER_ELEMENT)
+        .saturating_add(containers.saturating_mul(BYTES_PER_CONTAINER))
+        .saturating_add(string_count.saturating_mul(BYTES_PER_STRING_HEADER))
+        .saturating_add(string_bytes.saturating_mul(BYTES_PER_STRING_BYTE))
+        .max(raw.len() as u64)
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LoadedManifest {
@@ -142,11 +214,11 @@ pub fn load_preservation_sidecar_with_budget(
             crate::assets::read_bytes_budgeted(fs, rel_path, MAX_PROJECT_TOTAL_BYTES, budget)?;
         let byte_len = bytes.len();
         let digest = sha256_hex(&bytes);
-        let parse_ceiling = byte_len
-            .checked_mul(SIDECAR_PARSE_EXPANSION_FACTOR)
-            .ok_or_else(|| DesignError::LimitExceeded {
+        let preflight_u64 = estimate_sidecar_json_parse_peak_bytes(&bytes);
+        let parse_ceiling = usize::try_from(preflight_u64)
+            .map_err(|_| DesignError::LimitExceeded {
                 limit: "MAX_PEAK_REQUEST_BYTES",
-                actual: u64::MAX,
+                actual: preflight_u64,
                 max: budget.limit_bytes() as u64,
             })?
             .max(byte_len);

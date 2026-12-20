@@ -44,14 +44,33 @@ pub struct DirEntryMeta {
 pub trait WorkspaceFs: Send + Sync {
     fn root_display(&self) -> String;
     fn read_bytes(&self, rel_path: &str, max_bytes: usize) -> DesignResult<Vec<u8>>;
+    /// Preflights `stat_digest(rel_path).len <= cap` before reading and enforces `bytes.len() <= cap` and `bytes.capacity() <= cap`; custom backends over untrusted or concurrently growing files MUST override this with a single pre-allocated non-growing buffer (as `JailedFs` does) so transient growth cannot exceed `cap` before `read_bytes_budgeted` accounts for `bytes.capacity()`.
     fn read_bytes_fixed_cap(&self, rel_path: &str, cap: usize) -> DesignResult<Vec<u8>> {
-        let bytes = self.read_bytes(rel_path, cap)?;
+        let digest = self.stat_digest(rel_path)?;
+        if digest.len > cap as u64 {
+            return Err(DesignError::LimitExceeded {
+                limit: "read_bytes_fixed_cap",
+                actual: digest.len,
+                max: cap as u64,
+            });
+        }
+        let mut bytes = self.read_bytes(rel_path, cap)?;
         if bytes.len() > cap {
             return Err(DesignError::LimitExceeded {
                 limit: "read_bytes_fixed_cap",
                 actual: bytes.len() as u64,
                 max: cap as u64,
             });
+        }
+        if bytes.capacity() > cap {
+            bytes.shrink_to(cap);
+            if bytes.capacity() > cap {
+                return Err(DesignError::LimitExceeded {
+                    limit: "read_bytes_fixed_cap",
+                    actual: bytes.capacity() as u64,
+                    max: cap as u64,
+                });
+            }
         }
         Ok(bytes)
     }

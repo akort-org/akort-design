@@ -13,7 +13,8 @@ pub use link::{
     link_project,
 };
 pub use manifest::{
-    LoadedManifest, MANIFEST_FILE, PRESERVATION_SIDECAR_PATH, SIDECAR_PARSE_EXPANSION_FACTOR,
-    load_manifest_or_fallback, load_preservation_sidecar, load_preservation_sidecar_with_budget,
-    parse_manifest_toml, sha256_hex, single_file_sidecar_path,
+    LoadedManifest, MANIFEST_FILE, PRESERVATION_SIDECAR_PATH,
+    estimate_sidecar_json_parse_peak_bytes, load_manifest_or_fallback, load_preservation_sidecar,
+    load_preservation_sidecar_with_budget, parse_manifest_toml, sha256_hex,
+    single_file_sidecar_path,
 };

@@ -2576,18 +2576,18 @@ fn apply_effective_theme_to_doc(
     resolved: &ResolvedView,
 ) {
     for (col_key, col) in &mut doc.collections {
-        let prev_default_id = col
+        let (prev_default_id, prev_default_name) = col
             .modes
             .iter()
             .find(|m| m.id == col.default_mode || m.name == col.default_mode)
-            .map(|m| m.id.clone())
+            .map(|m| (m.id.clone(), Some(m.name.clone())))
             .unwrap_or_else(|| {
                 if !col.default_mode.is_empty() {
-                    col.default_mode.clone()
+                    (col.default_mode.clone(), None)
                 } else if let Some(first) = col.modes.first() {
-                    first.id.clone()
+                    (first.id.clone(), Some(first.name.clone()))
                 } else {
-                    "default".to_owned()
+                    ("default".to_owned(), None)
                 }
             });
         let requested_mode = overlay
@@ -2599,15 +2599,39 @@ fn apply_effective_theme_to_doc(
         {
             let target_mode = matched.id.clone();
             if target_mode != prev_default_id {
+                let all_modes: Vec<(String, String)> = col
+                    .modes
+                    .iter()
+                    .map(|m| (m.id.clone(), m.name.clone()))
+                    .collect();
                 for var_def in col.variables.values_mut() {
-                    if !var_def.values_by_mode.contains_key(&target_mode)
-                        && let Some(fallback) = var_def
-                            .values_by_mode
-                            .get(&prev_default_id)
-                            .or_else(|| var_def.values_by_mode.get(&col.default_mode))
-                            .cloned()
-                    {
-                        var_def.values_by_mode.insert(target_mode.clone(), fallback);
+                    let Some(fallback) = var_def
+                        .values_by_mode
+                        .get(&prev_default_id)
+                        .or_else(|| {
+                            prev_default_name
+                                .as_deref()
+                                .and_then(|name| var_def.values_by_mode.get(name))
+                        })
+                        .or_else(|| var_def.values_by_mode.get(&col.default_mode))
+                        .cloned()
+                    else {
+                        continue;
+                    };
+                    // Materialize the previous default verbatim into every sparse mode before promoting a new default.
+                    for (mode_id, mode_name) in &all_modes {
+                        let has_explicit = (!mode_id.is_empty()
+                            && var_def.values_by_mode.contains_key(mode_id))
+                            || (!mode_name.is_empty()
+                                && var_def.values_by_mode.contains_key(mode_name));
+                        if !has_explicit {
+                            let key = if !mode_id.is_empty() {
+                                mode_id.clone()
+                            } else {
+                                mode_name.clone()
+                            };
+                            var_def.values_by_mode.insert(key, fallback.clone());
+                        }
                     }
                 }
             }

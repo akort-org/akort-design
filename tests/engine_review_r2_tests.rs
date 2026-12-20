@@ -177,12 +177,12 @@ fn f161_mode_export_preserves_inherited_fallback_and_alias() {
 
 #[test]
 fn f162_sidecar_pre_parse_budget_and_shared_matrix_budget() {
-    assert_eq!(SIDECAR_PARSE_EXPANSION_FACTOR, 6);
+    assert!(estimate_sidecar_json_parse_peak_bytes(b"[0,1,2,3]") >= 640);
     let d = TempDir::new().unwrap();
     let sc_rel = single_file_sidecar_path("a.akdesign");
     wf(d.path(), &sc_rel, &vec![b'!'; 4096]);
     let fs = JailedFs::new(d.path()).unwrap();
-    let small = Rmb::new(4096 * 3);
+    let small = Rmb::new(4096 * 2 - 1);
     assert_peak(load_preservation_sidecar_with_budget(
         &fs,
         &sc_rel,
@@ -203,8 +203,8 @@ fn f162_sidecar_pre_parse_budget_and_shared_matrix_budget() {
         compile_fig: true,
         ..Default::default()
     };
-    assert_peak(engine_with_peak(d.path(), sc_len * 4).sweep_matrix("a.akdesign", &opts));
-    let ok = engine_with_peak(d.path(), sc_len * 8 + (256 << 10));
+    assert_peak(engine_with_peak(d.path(), sc_len * 2).sweep_matrix("a.akdesign", &opts));
+    let ok = engine_with_peak(d.path(), sc_len * 4 + (256 << 10));
     let rep = ok.sweep_matrix("a.akdesign", &opts).unwrap();
     assert!(rep.cells.len() == 2 && rep.cells.iter().all(|c| c.artifact.is_some()));
 }

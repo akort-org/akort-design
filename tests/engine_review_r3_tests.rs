@@ -1,0 +1,276 @@
+#![forbid(unsafe_code)]
+
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use akort_design::engine::*;
+use akort_design::error::{DesignError as DE, DesignResult};
+use akort_design::fs::{DirEntryMeta, FileDigest, JailedFs, WorkspaceFs};
+use akort_design::ir::*;
+use akort_design::kiwi::import_fig;
+use akort_design::limits::RequestMemoryBudget as Rmb;
+use akort_design::linker::{
+    estimate_sidecar_json_parse_peak_bytes, load_preservation_sidecar_with_budget,
+    single_file_sidecar_path,
+};
+use tempfile::TempDir;
+
+fn wf(root: &Path, rel: &str, bytes: &[u8]) {
+    let path = root.join(rel);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(path, bytes).unwrap();
+}
+
+fn px(img: &RgbaImage, x: u32, y: u32) -> [u8; 4] {
+    let idx = ((y * img.width + x) * 4) as usize;
+    img.pixels[idx..idx + 4].try_into().unwrap()
+}
+
+struct MockPreflightFs {
+    reported_len: u64,
+    payload: Vec<u8>,
+    extra_capacity: usize,
+    read_calls: AtomicUsize,
+}
+
+impl MockPreflightFs {
+    fn new(reported_len: u64, payload: Vec<u8>, extra_capacity: usize) -> Self {
+        Self {
+            reported_len,
+            payload,
+            extra_capacity,
+            read_calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn read_calls(&self) -> usize {
+        self.read_calls.load(Ordering::SeqCst)
+    }
+}
+
+impl WorkspaceFs for MockPreflightFs {
+    fn root_display(&self) -> String {
+        "<mock-preflight>".to_owned()
+    }
+
+    fn read_bytes(&self, _rel_path: &str, _max_bytes: usize) -> DesignResult<Vec<u8>> {
+        self.read_calls.fetch_add(1, Ordering::SeqCst);
+        let mut buf = Vec::with_capacity(self.payload.len() + self.extra_capacity);
+        buf.extend_from_slice(&self.payload);
+        Ok(buf)
+    }
+
+    fn read_to_string(&self, rel_path: &str, max_bytes: usize) -> DesignResult<String> {
+        let bytes = self.read_bytes(rel_path, max_bytes)?;
+        String::from_utf8(bytes)
+            .map_err(|err| DE::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, err)))
+    }
+
+    fn exists(&self, _rel_path: &str) -> DesignResult<bool> {
+        Ok(true)
+    }
+
+    fn list_dir(&self, _rel_path: &str) -> DesignResult<Vec<DirEntryMeta>> {
+        Ok(Vec::new())
+    }
+
+    fn write_atomic(&self, _rel_path: &str, _contents: &[u8]) -> DesignResult<()> {
+        Err(DE::ReadOnlyViolation("mock fs is read-only".to_owned()))
+    }
+
+    fn stat_digest(&self, _rel_path: &str) -> DesignResult<FileDigest> {
+        Ok(FileDigest {
+            len: self.reported_len,
+            mtime_nanos: 0,
+            sha256: String::new(),
+        })
+    }
+}
+
+#[test]
+fn f171_sidecar_shape_preflight_bounds_compact_arrays_and_allows_large_strings() {
+    let dir = TempDir::new().unwrap();
+    let fs = JailedFs::new(dir.path()).unwrap();
+    let sc_rel = single_file_sidecar_path("app.akdesign");
+
+    let compact_elems = std::iter::repeat_n("0", 12_000)
+        .collect::<Vec<_>>()
+        .join(",");
+    let valid_compact = format!(r#"{{"raw_node_changes":{{"0:1":[{compact_elems}]}}}}"#);
+    let compact_bytes = valid_compact.as_bytes();
+    let tight_budget_bytes = 256 << 10;
+    assert!(
+        compact_bytes.len() * 7 < tight_budget_bytes,
+        "compact array must fit under old 6x heuristic so this test proves shape preflight"
+    );
+
+    let parsed_unbounded: PreservedFigData = serde_json::from_slice(compact_bytes).unwrap();
+    let actual_estimated = parsed_unbounded.estimated_heap_bytes();
+    assert!(actual_estimated > tight_budget_bytes);
+
+    let preflight_compact = estimate_sidecar_json_parse_peak_bytes(compact_bytes);
+    assert!(preflight_compact >= actual_estimated as u64);
+    assert!(preflight_compact > tight_budget_bytes as u64);
+
+    // Invalid trailing syntax proves rejection happens in preflight BEFORE serde_json::from_slice.
+    let malformed_compact = format!(r#"{{"raw_node_changes":{{"0:1":[{compact_elems}]}}BROKEN"#);
+    wf(dir.path(), &sc_rel, malformed_compact.as_bytes());
+    let tight = Rmb::new(tight_budget_bytes);
+    let err = load_preservation_sidecar_with_budget(&fs, &sc_rel, Some(&tight)).unwrap_err();
+    assert!(matches!(
+        err,
+        DE::LimitExceeded {
+            limit: "MAX_PEAK_REQUEST_BYTES",
+            ..
+        }
+    ));
+    assert_eq!(tight.current_bytes(), 0);
+
+    wf(dir.path(), &sc_rel, compact_bytes);
+    let err_valid = load_preservation_sidecar_with_budget(&fs, &sc_rel, Some(&tight)).unwrap_err();
+    assert!(matches!(
+        err_valid,
+        DE::LimitExceeded {
+            limit: "MAX_PEAK_REQUEST_BYTES",
+            ..
+        }
+    ));
+    assert_eq!(tight.current_bytes(), 0);
+
+    let mut string_heavy = PreservedFigData::default();
+    string_heavy.blobs.insert(
+        0,
+        RawBlobRef {
+            index: 0,
+            sha256: "a".repeat(64),
+            bytes_b64: "B".repeat(400 << 10),
+        },
+    );
+    let string_bytes = serde_json::to_vec(&string_heavy).unwrap();
+    let budget_2mib = 2 << 20;
+    assert!(
+        string_bytes.len() * 6 > budget_2mib,
+        "400 KiB string envelope must exceed old 6x multiplier under 2 MiB budget"
+    );
+    let preflight_str = estimate_sidecar_json_parse_peak_bytes(&string_bytes);
+    assert!(preflight_str <= (string_bytes.len() as u64) * 2 + 16_384);
+
+    wf(dir.path(), &sc_rel, &string_bytes);
+    let budget = Rmb::new(budget_2mib);
+    let (loaded, _digest, raw_len) =
+        load_preservation_sidecar_with_budget(&fs, &sc_rel, Some(&budget))
+            .unwrap()
+            .unwrap();
+    assert_eq!(raw_len, string_bytes.len());
+    assert_eq!(loaded.blobs[&0].bytes_b64.len(), 400 << 10);
+    assert!(budget.peak_bytes() <= budget_2mib);
+    drop(loaded);
+    assert_eq!(budget.current_bytes(), 0);
+}
+
+#[test]
+fn f172_mode_promotion_preserves_fallback_for_third_pinned_sparse_mode() {
+    let dir = TempDir::new().unwrap();
+    let src = "design \"SparseModes\" version=1 {\
+      tokens \"palette\" modes=[light, dark, high_contrast] default=light {\
+        color bg = #ffffff dark=#111111 \
+        color bg_alias = alias(\"palette\", \"bg\") }\
+      page \"P\" id=\"p\" {\
+        frame \"HC\" id=\"box.hc\" x=0 y=0 w=32 h=32 mode=\"palette:high_contrast\" fill=$palette.bg {}\
+        frame \"HCA\" id=\"box.hc-alias\" x=40 y=0 w=32 h=32 mode=\"palette:high_contrast\" fill=$palette.bg_alias {}\
+        frame \"Def\" id=\"box.def\" x=80 y=0 w=32 h=32 fill=$palette.bg {} } }";
+    wf(dir.path(), "app.akdesign", src.as_bytes());
+
+    let eng = DesignEngine::new(dir.path()).unwrap();
+    let mut overlay = ThemeOverlay::default();
+    overlay
+        .active_modes
+        .insert("palette".to_owned(), "dark".to_owned());
+
+    let art = eng
+        .compile_to_fig("app.akdesign", Some(&overlay), None)
+        .unwrap();
+    let fig_bytes = std::fs::read(dir.path().join(&art.path)).unwrap();
+    let (reimported, _) = import_fig(&fig_bytes).unwrap();
+    let pal = &reimported.collections["palette"];
+    assert_eq!(pal.default_mode, "dark");
+
+    let light_bg = VariableValue::Color(ColorRgba::from_hex("#ffffff").unwrap());
+    let bg_alias = VariableValue::Alias {
+        collection: "palette".to_owned(),
+        name: "bg".to_owned(),
+    };
+    assert_eq!(
+        pal.variables["bg"].values_by_mode.get("high_contrast"),
+        Some(&light_bg)
+    );
+    assert_eq!(
+        pal.variables["bg_alias"]
+            .values_by_mode
+            .get("high_contrast"),
+        Some(&bg_alias)
+    );
+    assert_eq!(
+        pal.variables["bg_alias"].values_by_mode.get("dark"),
+        Some(&bg_alias)
+    );
+
+    // DesignEngine::render runs compile_to_fig -> import_fig -> resolve(None) -> rasterize.
+    let req = RenderRequest {
+        overlay: Some(overlay),
+        ..Default::default()
+    };
+    let hc_render = eng.render("app.akdesign", Some("box.hc"), &req).unwrap();
+    let hc_alias_render = eng
+        .render("app.akdesign", Some("box.hc-alias"), &req)
+        .unwrap();
+    let def_render = eng.render("app.akdesign", Some("box.def"), &req).unwrap();
+
+    assert_eq!(
+        px(&hc_render.output.image, 16, 16),
+        [0xff, 0xff, 0xff, 0xff]
+    );
+    assert_eq!(
+        px(&hc_alias_render.output.image, 16, 16),
+        [0xff, 0xff, 0xff, 0xff]
+    );
+    assert_eq!(
+        px(&def_render.output.image, 16, 16),
+        [0x11, 0x11, 0x11, 0xff]
+    );
+}
+
+#[test]
+fn f173_default_fixed_cap_preflights_metadata_before_read() {
+    let oversized = MockPreflightFs::new(4096, vec![0xaa; 4096], 0);
+    let err = oversized.read_bytes_fixed_cap("big.bin", 1024).unwrap_err();
+    assert!(matches!(
+        err,
+        DE::LimitExceeded {
+            limit: "read_bytes_fixed_cap",
+            actual: 4096,
+            max: 1024,
+        }
+    ));
+    assert_eq!(oversized.read_calls(), 0);
+
+    let growing = MockPreflightFs::new(512, vec![0xbb; 1200], 0);
+    let err_grow = growing.read_bytes_fixed_cap("grow.bin", 1024).unwrap_err();
+    assert!(matches!(
+        err_grow,
+        DE::LimitExceeded {
+            limit: "read_bytes_fixed_cap",
+            actual: 1200,
+            max: 1024,
+        }
+    ));
+    assert_eq!(growing.read_calls(), 1);
+
+    let spare_cap = MockPreflightFs::new(512, vec![0xcc; 512], 4096);
+    let buf = spare_cap.read_bytes_fixed_cap("spare.bin", 1024).unwrap();
+    assert_eq!(buf.len(), 512);
+    assert!(buf.capacity() <= 1024);
+    assert_eq!(spare_cap.read_calls(), 1);
+}

@@ -1925,8 +1925,8 @@ impl<'a> RenderSession<'a> {
                         .try_fold(0_usize, |acc, cmd| {
                             let path_est = cmd
                                 .len()
-                                .checked_mul(4)?
-                                .max(64)
+                                .checked_mul(16)?
+                                .max(128)
                                 .checked_add(std::mem::size_of::<(Path, FillRule)>())?;
                             acc.checked_add(path_est)
                         })
@@ -1938,19 +1938,57 @@ impl<'a> RenderSession<'a> {
                     let mut paths_res = self.budget.try_reserve(est_paths_bytes)?;
                     let mut paths: Vec<(Path, FillRule)> = Vec::new();
                     paths.reserve_exact(vec_data.stroke_path_commands.len());
+                    let mut retained_path_heap = 0_usize;
                     for (cmd, (rule, _)) in vec_data.stroke_path_commands.iter().zip(matched.iter())
                     {
                         if let Some(p) = build_vector_path(std::slice::from_ref(cmd)) {
+                            let verbs_cap = p
+                                .verbs()
+                                .len()
+                                .checked_next_power_of_two()
+                                .unwrap_or(usize::MAX)
+                                .max(4);
+                            let points_cap = p
+                                .points()
+                                .len()
+                                .checked_next_power_of_two()
+                                .unwrap_or(usize::MAX)
+                                .max(4);
+                            let path_heap = points_cap
+                                .checked_mul(std::mem::size_of::<tiny_skia::Point>())
+                                .and_then(|b| b.checked_add(verbs_cap))
+                                .ok_or(DesignError::LimitExceeded {
+                                    limit: "MAX_PEAK_REQUEST_BYTES",
+                                    actual: u64::MAX,
+                                    max: self.budget.limit_bytes() as u64,
+                                })?;
+                            retained_path_heap = retained_path_heap.checked_add(path_heap).ok_or(
+                                DesignError::LimitExceeded {
+                                    limit: "MAX_PEAK_REQUEST_BYTES",
+                                    actual: u64::MAX,
+                                    max: self.budget.limit_bytes() as u64,
+                                },
+                            )?;
                             paths.push((p, fill_rule_from_str(rule)));
                         }
                     }
-                    let extra_cap = paths
+                    let vec_backing = paths
                         .capacity()
-                        .saturating_sub(vec_data.stroke_path_commands.len())
-                        .saturating_mul(std::mem::size_of::<(Path, FillRule)>());
-                    if extra_cap > 0 {
-                        let next = paths_res.bytes().saturating_add(extra_cap);
-                        paths_res.resize(next)?;
+                        .checked_mul(std::mem::size_of::<(Path, FillRule)>())
+                        .ok_or(DesignError::LimitExceeded {
+                            limit: "MAX_PEAK_REQUEST_BYTES",
+                            actual: u64::MAX,
+                            max: self.budget.limit_bytes() as u64,
+                        })?;
+                    let total_retained = retained_path_heap.checked_add(vec_backing).ok_or(
+                        DesignError::LimitExceeded {
+                            limit: "MAX_PEAK_REQUEST_BYTES",
+                            actual: u64::MAX,
+                            max: self.budget.limit_bytes() as u64,
+                        },
+                    )?;
+                    if total_retained > paths_res.bytes() {
+                        paths_res.resize(total_retained)?;
                     }
                     if !paths.is_empty() {
                         _legacy_baked_paths_res = Some(paths_res);

@@ -1,7 +1,13 @@
 //! Workspace asset storage, verification, hashing, and document validation.
 
+pub mod png_budget;
 pub mod store;
 pub mod validate;
+
+pub use png_budget::{
+    decode_png_rgba_budgeted, decode_png_rgba_budgeted_precharged, enforce_budget_ceiling,
+    read_and_decode_png_budgeted, read_bytes_budgeted, validate_png_stream,
+};
 
 pub use store::{
     AssetInventory, AssetReference, MalformedAssetEntry, RECOMMENDED_MAX_IMAGE_DECODED_BYTES,

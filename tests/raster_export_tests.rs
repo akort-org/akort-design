@@ -1569,7 +1569,7 @@ fn text_path_renders_preserved_glyph_outlines_without_fallback() {
     );
 
     let mut doc = AkDesignDocument {
-        preserved: Some(preserved),
+        preserved: Some(preserved.into()),
         ..AkDesignDocument::default()
     };
     let mut tp = make_node("tp-node", NodeKind::TextPath, 0.0, 0.0, 40.0, 40.0);
@@ -3990,7 +3990,7 @@ fn f56_invalidated_text_path_skips_stale_glyphs_and_emits_fallback_diagnostic() 
         .expect("shape text path");
 
     let mut doc = AkDesignDocument {
-        preserved: Some(preserved),
+        preserved: Some(preserved.into()),
         ..AkDesignDocument::default()
     };
     let mut tp = make_node("tp-inval", NodeKind::TextPath, 0.0, 0.0, 80.0, 40.0);

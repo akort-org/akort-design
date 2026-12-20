@@ -248,7 +248,7 @@ pub struct AkDesignDocument {
     pub collections: BTreeMap<String, VariableCollection>,
     pub styles: BTreeMap<String, SharedStyle>,
     pub code_connect: BTreeMap<String, CodeConnectEntry>,
-    pub preserved: Option<PreservedFigData>,
+    pub preserved: Option<SharedPreservedFigData>,
     pub provenance: Option<ProjectProvenance>,
 }
 

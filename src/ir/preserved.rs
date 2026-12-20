@@ -1,9 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::ir::node::Transform2D;
 use crate::ir::{DocumentColorProfile, NodeId, WireGuid};
+use crate::limits::ReservationHandle;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct FieldPresenceMask {
@@ -81,6 +84,249 @@ pub struct PreservedFigData {
     pub baseline_variable_digests: BTreeMap<String, String>,
     #[serde(default)]
     pub baseline_style_digests: BTreeMap<String, String>,
+}
+
+impl PreservedFigData {
+    pub fn estimated_heap_bytes(&self) -> usize {
+        let mut total = self.schema_blob.len();
+
+        for fields in self.node_unmodeled_fields.values() {
+            total = total.saturating_add(64);
+            for (k, v) in fields {
+                total = total
+                    .saturating_add(k.len())
+                    .saturating_add(64)
+                    .saturating_add(estimate_json_value_bytes(v));
+            }
+        }
+
+        for mask in self.node_field_presence.values() {
+            total = total.saturating_add(64);
+            for field in &mask.present_fields {
+                total = total.saturating_add(field.len()).saturating_add(32);
+            }
+            for field in &mask.omitted_fields {
+                total = total.saturating_add(field.len()).saturating_add(32);
+            }
+        }
+
+        for snapshot in self.derived_text.values() {
+            total = total
+                .saturating_add(64)
+                .saturating_add(estimate_json_value_bytes(&snapshot.raw_json))
+                .saturating_add(
+                    snapshot
+                        .glyph_blobs
+                        .len()
+                        .saturating_mul(std::mem::size_of::<u32>()),
+                );
+        }
+
+        total = total.saturating_add(self.saved_geometry.len().saturating_mul(64));
+
+        for blob in self.blobs.values() {
+            total = total
+                .saturating_add(blob.sha256.len())
+                .saturating_add(blob.bytes_b64.len())
+                .saturating_add(64);
+        }
+
+        for key in self.resource_guids.keys() {
+            total = total.saturating_add(key.len()).saturating_add(48);
+        }
+
+        for (k, modes) in &self.mode_order {
+            total = total.saturating_add(k.len()).saturating_add(64);
+            for mode in modes {
+                total = total.saturating_add(mode.len()).saturating_add(32);
+            }
+        }
+
+        for records in self.plugin_data.values() {
+            total = total.saturating_add(48);
+            for rec in records {
+                total = total
+                    .saturating_add(rec.plugin_id.len())
+                    .saturating_add(rec.key.len())
+                    .saturating_add(rec.value.len())
+                    .saturating_add(72);
+            }
+        }
+
+        for namespaces in self.shared_plugin_data.values() {
+            total = total.saturating_add(64);
+            for (ns, entries) in namespaces {
+                total = total
+                    .saturating_add(ns.len())
+                    .saturating_add(64)
+                    .saturating_add(estimate_string_map_bytes(entries));
+            }
+        }
+
+        for value in self.raw_node_changes.values() {
+            total = total
+                .saturating_add(64)
+                .saturating_add(estimate_json_value_bytes(value));
+        }
+
+        total = total.saturating_add(estimate_string_map_bytes(&self.preserved_videos));
+        total = total.saturating_add(estimate_string_map_bytes(&self.asset_wire_to_sha256));
+
+        for key in self.source_to_wire.keys() {
+            total = total.saturating_add(key.as_str().len()).saturating_add(48);
+        }
+
+        for (k, v) in &self.baseline_node_digests {
+            total = total
+                .saturating_add(k.as_str().len())
+                .saturating_add(v.len())
+                .saturating_add(64);
+        }
+
+        total = total.saturating_add(estimate_string_map_bytes(&self.baseline_collection_digests));
+        total = total.saturating_add(estimate_string_map_bytes(&self.baseline_variable_digests));
+        total = total.saturating_add(estimate_string_map_bytes(&self.baseline_style_digests));
+
+        total
+    }
+}
+
+fn estimate_string_map_bytes(map: &BTreeMap<String, String>) -> usize {
+    let mut total: usize = 0;
+    for (k, v) in map {
+        total = total
+            .saturating_add(k.len())
+            .saturating_add(v.len())
+            .saturating_add(64);
+    }
+    total
+}
+
+fn estimate_json_value_bytes(value: &serde_json::Value) -> usize {
+    match value {
+        serde_json::Value::Null | serde_json::Value::Bool(_) => 16,
+        serde_json::Value::Number(_) => 24,
+        serde_json::Value::String(s) => s.len().saturating_add(32),
+        serde_json::Value::Array(items) => {
+            let mut total = items.len().saturating_mul(24).saturating_add(32);
+            for item in items {
+                total = total.saturating_add(estimate_json_value_bytes(item));
+            }
+            total
+        }
+        serde_json::Value::Object(map) => {
+            let mut total = map.len().saturating_mul(64).saturating_add(32);
+            for (k, v) in map {
+                total = total
+                    .saturating_add(k.len())
+                    .saturating_add(estimate_json_value_bytes(v));
+            }
+            total
+        }
+    }
+}
+
+// Arc-backed CoW handle sharing preserved wire payloads and their RAII budget guard across clones.
+#[derive(Debug, Clone, Default)]
+pub struct SharedPreservedFigData {
+    inner: Arc<PreservedFigData>,
+    budget_guard: ReservationHandle,
+}
+
+impl SharedPreservedFigData {
+    pub fn new(data: PreservedFigData) -> Self {
+        Self {
+            inner: Arc::new(data),
+            budget_guard: ReservationHandle::empty(),
+        }
+    }
+
+    pub fn with_budget_guard(data: PreservedFigData, budget_guard: ReservationHandle) -> Self {
+        Self {
+            inner: Arc::new(data),
+            budget_guard,
+        }
+    }
+
+    pub fn ptr_eq(a: &Self, b: &Self) -> bool {
+        Arc::ptr_eq(&a.inner, &b.inner)
+    }
+
+    pub fn strong_count(&self) -> usize {
+        Arc::strong_count(&self.inner)
+    }
+
+    pub fn budget_guard(&self) -> &ReservationHandle {
+        &self.budget_guard
+    }
+
+    pub fn extend_budget_guard(&mut self, other: ReservationHandle) {
+        self.budget_guard.extend(other);
+    }
+
+    pub fn into_inner(self) -> PreservedFigData {
+        Arc::unwrap_or_clone(self.inner)
+    }
+
+    pub fn into_parts(self) -> (PreservedFigData, ReservationHandle) {
+        (Arc::unwrap_or_clone(self.inner), self.budget_guard)
+    }
+}
+
+impl Deref for SharedPreservedFigData {
+    type Target = PreservedFigData;
+
+    fn deref(&self) -> &PreservedFigData {
+        &self.inner
+    }
+}
+
+impl DerefMut for SharedPreservedFigData {
+    fn deref_mut(&mut self) -> &mut PreservedFigData {
+        Arc::make_mut(&mut self.inner)
+    }
+}
+
+impl AsRef<PreservedFigData> for SharedPreservedFigData {
+    fn as_ref(&self) -> &PreservedFigData {
+        &self.inner
+    }
+}
+
+impl From<PreservedFigData> for SharedPreservedFigData {
+    fn from(data: PreservedFigData) -> Self {
+        Self::new(data)
+    }
+}
+
+impl PartialEq for SharedPreservedFigData {
+    fn eq(&self, other: &Self) -> bool {
+        *self.inner == *other.inner
+    }
+}
+
+impl PartialEq<PreservedFigData> for SharedPreservedFigData {
+    fn eq(&self, other: &PreservedFigData) -> bool {
+        *self.inner == *other
+    }
+}
+
+impl Serialize for SharedPreservedFigData {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        self.inner.as_ref().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for SharedPreservedFigData {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        PreservedFigData::deserialize(deserializer).map(Self::new)
+    }
 }
 
 // JSON requires string map keys; encode WireGuid keys as "session_id:local_id" in BTreeMap order.

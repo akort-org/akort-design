@@ -1021,14 +1021,17 @@ fn diff_and_merge_separate_source_id_and_raw_node_id_namespaces() {
             prop_map: BTreeMap::new(),
         },
     );
-    theirs.preserved = Some(PreservedFigData {
-        schema_blob: vec![1, 2, 3],
-        container_version: 20,
-        color_profile: DocumentColorProfile::Srgb,
-        source_to_wire: BTreeMap::from([(NodeId::new("shared"), WireGuid::new(2, 42))]),
-        baseline_node_digests: BTreeMap::from([(NodeId::new("shared"), "sha-raw".to_owned())]),
-        ..PreservedFigData::default()
-    });
+    theirs.preserved = Some(
+        PreservedFigData {
+            schema_blob: vec![1, 2, 3],
+            container_version: 20,
+            color_profile: DocumentColorProfile::Srgb,
+            source_to_wire: BTreeMap::from([(NodeId::new("shared"), WireGuid::new(2, 42))]),
+            baseline_node_digests: BTreeMap::from([(NodeId::new("shared"), "sha-raw".to_owned())]),
+            ..PreservedFigData::default()
+        }
+        .into(),
+    );
 
     let merged = merge_scenes(&base_col, &ours, &theirs)
         .expect("merge with colliding fallback NodeId must succeed");
@@ -1638,75 +1641,81 @@ fn validate_and_merge_reconcile_sibling_order_keys() {
 #[test]
 fn merge_two_sided_preserves_fig_data_envelope() {
     let mut base = sample_base_document();
-    base.preserved = Some(PreservedFigData {
-        schema_blob: vec![0x10, 0x20, 0x30],
-        container_version: 21,
-        color_profile: DocumentColorProfile::Srgb,
-        blobs: BTreeMap::from([(
-            0,
-            RawBlobRef {
-                index: 0,
-                sha256: "sha-base-blob".to_owned(),
-                bytes_b64: "AQID".to_owned(),
-            },
-        )]),
-        asset_wire_to_sha256: BTreeMap::from([(
-            "wire-base".to_owned(),
-            "sha-asset-base".to_owned(),
-        )]),
-        preserved_videos: BTreeMap::from([("video-base".to_owned(), "sha-video-base".to_owned())]),
-        plugin_data: BTreeMap::from([
-            (
-                WireGuid::new(1, 1),
-                vec![PluginDataRecord {
-                    plugin_id: "akort".to_owned(),
-                    key: "base_key".to_owned(),
-                    value: "base_val".to_owned(),
-                }],
-            ),
-            (
-                WireGuid::new(1, 4),
-                vec![
-                    PluginDataRecord {
-                        plugin_id: "akort".to_owned(),
-                        key: "tag".to_owned(),
-                        value: "first".to_owned(),
-                    },
-                    PluginDataRecord {
-                        plugin_id: "akort".to_owned(),
-                        key: "tag".to_owned(),
-                        value: "second".to_owned(),
-                    },
-                ],
-            ),
-        ]),
-        shared_plugin_data: BTreeMap::from([(
-            WireGuid::new(1, 1),
-            BTreeMap::from([(
-                "ns.base".to_owned(),
-                BTreeMap::from([("k0".to_owned(), "v0".to_owned())]),
+    base.preserved = Some(
+        PreservedFigData {
+            schema_blob: vec![0x10, 0x20, 0x30],
+            container_version: 21,
+            color_profile: DocumentColorProfile::Srgb,
+            blobs: BTreeMap::from([(
+                0,
+                RawBlobRef {
+                    index: 0,
+                    sha256: "sha-base-blob".to_owned(),
+                    bytes_b64: "AQID".to_owned(),
+                },
             )]),
-        )]),
-        raw_node_changes: BTreeMap::from([
-            (
+            asset_wire_to_sha256: BTreeMap::from([(
+                "wire-base".to_owned(),
+                "sha-asset-base".to_owned(),
+            )]),
+            preserved_videos: BTreeMap::from([(
+                "video-base".to_owned(),
+                "sha-video-base".to_owned(),
+            )]),
+            plugin_data: BTreeMap::from([
+                (
+                    WireGuid::new(1, 1),
+                    vec![PluginDataRecord {
+                        plugin_id: "akort".to_owned(),
+                        key: "base_key".to_owned(),
+                        value: "base_val".to_owned(),
+                    }],
+                ),
+                (
+                    WireGuid::new(1, 4),
+                    vec![
+                        PluginDataRecord {
+                            plugin_id: "akort".to_owned(),
+                            key: "tag".to_owned(),
+                            value: "first".to_owned(),
+                        },
+                        PluginDataRecord {
+                            plugin_id: "akort".to_owned(),
+                            key: "tag".to_owned(),
+                            value: "second".to_owned(),
+                        },
+                    ],
+                ),
+            ]),
+            shared_plugin_data: BTreeMap::from([(
                 WireGuid::new(1, 1),
-                serde_json::json!({"name": "Dashboard"}),
-            ),
-            (WireGuid::new(1, 4), serde_json::json!({"name": "Title"})),
-        ]),
-        source_to_wire: BTreeMap::from([
-            (NodeId::new("page-1"), WireGuid::new(0, 1)),
-            (NodeId::new("dashboard"), WireGuid::new(1, 1)),
-            (NodeId::new("header"), WireGuid::new(1, 2)),
-            (NodeId::new("body"), WireGuid::new(1, 3)),
-            (NodeId::new("title"), WireGuid::new(1, 4)),
-        ]),
-        baseline_node_digests: BTreeMap::from([(
-            NodeId::new("dashboard"),
-            "digest-dash".to_owned(),
-        )]),
-        ..PreservedFigData::default()
-    });
+                BTreeMap::from([(
+                    "ns.base".to_owned(),
+                    BTreeMap::from([("k0".to_owned(), "v0".to_owned())]),
+                )]),
+            )]),
+            raw_node_changes: BTreeMap::from([
+                (
+                    WireGuid::new(1, 1),
+                    serde_json::json!({"name": "Dashboard"}),
+                ),
+                (WireGuid::new(1, 4), serde_json::json!({"name": "Title"})),
+            ]),
+            source_to_wire: BTreeMap::from([
+                (NodeId::new("page-1"), WireGuid::new(0, 1)),
+                (NodeId::new("dashboard"), WireGuid::new(1, 1)),
+                (NodeId::new("header"), WireGuid::new(1, 2)),
+                (NodeId::new("body"), WireGuid::new(1, 3)),
+                (NodeId::new("title"), WireGuid::new(1, 4)),
+            ]),
+            baseline_node_digests: BTreeMap::from([(
+                NodeId::new("dashboard"),
+                "digest-dash".to_owned(),
+            )]),
+            ..PreservedFigData::default()
+        }
+        .into(),
+    );
 
     let mut ours = base.clone();
     ours.nodes
@@ -2342,20 +2351,23 @@ fn validate_invariants_resolver_aligned_styles_modes_and_alias_cycles() {
 #[test]
 fn merge_reconciles_colliding_blob_indices_across_branches() {
     let mut base = sample_base_document();
-    base.preserved = Some(PreservedFigData {
-        schema_blob: vec![1, 2, 3],
-        container_version: 21,
-        color_profile: DocumentColorProfile::Srgb,
-        blobs: BTreeMap::from([(
-            0,
-            RawBlobRef {
-                index: 0,
-                sha256: "sha-base-0".to_owned(),
-                bytes_b64: "AAAA".to_owned(),
-            },
-        )]),
-        ..PreservedFigData::default()
-    });
+    base.preserved = Some(
+        PreservedFigData {
+            schema_blob: vec![1, 2, 3],
+            container_version: 21,
+            color_profile: DocumentColorProfile::Srgb,
+            blobs: BTreeMap::from([(
+                0,
+                RawBlobRef {
+                    index: 0,
+                    sha256: "sha-base-0".to_owned(),
+                    bytes_b64: "AAAA".to_owned(),
+                },
+            )]),
+            ..PreservedFigData::default()
+        }
+        .into(),
+    );
 
     let mut ours = base.clone();
     let mut vec_ours = make_node(
@@ -2500,25 +2512,31 @@ fn merge_reconciles_colliding_wire_guids_and_delete_vs_edit_sidecars() {
         .get_mut(&NodeId::new("body"))
         .expect("body")
         .wire_guid = Some(WireGuid::new(1, 3));
-    base.preserved = Some(PreservedFigData {
-        schema_blob: vec![0xAA, 0xBB],
-        container_version: 21,
-        color_profile: DocumentColorProfile::Srgb,
-        plugin_data: BTreeMap::from([(
-            WireGuid::new(1, 3),
-            vec![PluginDataRecord {
-                plugin_id: "akort".to_owned(),
-                key: "body_meta".to_owned(),
-                value: "keep-me".to_owned(),
-            }],
-        )]),
-        source_to_wire: BTreeMap::from([
-            (NodeId::new("page-1"), WireGuid::new(0, 1)),
-            (NodeId::new("body"), WireGuid::new(1, 3)),
-        ]),
-        baseline_node_digests: BTreeMap::from([(NodeId::new("body"), "digest-body".to_owned())]),
-        ..PreservedFigData::default()
-    });
+    base.preserved = Some(
+        PreservedFigData {
+            schema_blob: vec![0xAA, 0xBB],
+            container_version: 21,
+            color_profile: DocumentColorProfile::Srgb,
+            plugin_data: BTreeMap::from([(
+                WireGuid::new(1, 3),
+                vec![PluginDataRecord {
+                    plugin_id: "akort".to_owned(),
+                    key: "body_meta".to_owned(),
+                    value: "keep-me".to_owned(),
+                }],
+            )]),
+            source_to_wire: BTreeMap::from([
+                (NodeId::new("page-1"), WireGuid::new(0, 1)),
+                (NodeId::new("body"), WireGuid::new(1, 3)),
+            ]),
+            baseline_node_digests: BTreeMap::from([(
+                NodeId::new("body"),
+                "digest-body".to_owned(),
+            )]),
+            ..PreservedFigData::default()
+        }
+        .into(),
+    );
 
     // Part A: both branches add distinct nodes with colliding WireGuid(1, 50).
     let mut ours = base.clone();
@@ -3049,21 +3067,24 @@ fn merge_same_vector_colliding_blob_index_emits_conflict_and_preserves_both_blob
         .children
         .push(shared_vec.id.clone());
     base.nodes.insert(shared_vec.id.clone(), shared_vec);
-    base.preserved = Some(PreservedFigData {
-        schema_blob: vec![1, 2, 3],
-        container_version: 21,
-        color_profile: DocumentColorProfile::Srgb,
-        blobs: BTreeMap::from([(
-            0,
-            RawBlobRef {
-                index: 0,
-                sha256: "sha-base-0".to_owned(),
-                bytes_b64: "AAAA".to_owned(),
-            },
-        )]),
-        source_to_wire: BTreeMap::from([(NodeId::new("shared-vec"), WireGuid::new(1, 88))]),
-        ..PreservedFigData::default()
-    });
+    base.preserved = Some(
+        PreservedFigData {
+            schema_blob: vec![1, 2, 3],
+            container_version: 21,
+            color_profile: DocumentColorProfile::Srgb,
+            blobs: BTreeMap::from([(
+                0,
+                RawBlobRef {
+                    index: 0,
+                    sha256: "sha-base-0".to_owned(),
+                    bytes_b64: "AAAA".to_owned(),
+                },
+            )]),
+            source_to_wire: BTreeMap::from([(NodeId::new("shared-vec"), WireGuid::new(1, 88))]),
+            ..PreservedFigData::default()
+        }
+        .into(),
+    );
 
     // Both branches edit the same vector to blob index 1 with DIFFERENT payloads.
     let mut ours = base.clone();
@@ -3151,24 +3172,27 @@ fn merge_remaps_non_colliding_branch_guids_and_colliding_page_guids() {
         .get_mut(&NodeId::new("header"))
         .expect("header")
         .wire_guid = Some(WireGuid::new(1, 2));
-    base.preserved = Some(PreservedFigData {
-        schema_blob: vec![7, 8, 9],
-        container_version: 21,
-        color_profile: DocumentColorProfile::Srgb,
-        source_to_wire: BTreeMap::from([
-            (NodeId::new("page-1"), WireGuid::new(0, 1)),
-            (NodeId::new("dashboard"), WireGuid::new(1, 1)),
-            (NodeId::new("header"), WireGuid::new(1, 2)),
-        ]),
-        raw_node_changes: BTreeMap::from([(
-            WireGuid::new(1, 1),
-            serde_json::json!({
-                "guid": { "sessionID": 1, "localID": 1 },
-                "parentIndex": { "guid": { "sessionID": 0, "localID": 1 }, "position": "a0" },
-            }),
-        )]),
-        ..PreservedFigData::default()
-    });
+    base.preserved = Some(
+        PreservedFigData {
+            schema_blob: vec![7, 8, 9],
+            container_version: 21,
+            color_profile: DocumentColorProfile::Srgb,
+            source_to_wire: BTreeMap::from([
+                (NodeId::new("page-1"), WireGuid::new(0, 1)),
+                (NodeId::new("dashboard"), WireGuid::new(1, 1)),
+                (NodeId::new("header"), WireGuid::new(1, 2)),
+            ]),
+            raw_node_changes: BTreeMap::from([(
+                WireGuid::new(1, 1),
+                serde_json::json!({
+                    "guid": { "sessionID": 1, "localID": 1 },
+                    "parentIndex": { "guid": { "sessionID": 0, "localID": 1 }, "position": "a0" },
+                }),
+            )]),
+            ..PreservedFigData::default()
+        }
+        .into(),
+    );
 
     // Ours adds page-ours with GUID 0:10 and keeps header at GUID 1:2.
     let mut ours = base.clone();
@@ -3326,20 +3350,23 @@ fn merge_remaps_non_colliding_branch_guids_and_colliding_page_guids() {
 #[test]
 fn merge_incompatible_container_version_retains_premerged_blobs() {
     let mut base = sample_base_document();
-    base.preserved = Some(PreservedFigData {
-        schema_blob: vec![7, 8, 9],
-        container_version: 20,
-        color_profile: DocumentColorProfile::Srgb,
-        blobs: BTreeMap::from([(
-            0,
-            RawBlobRef {
-                index: 0,
-                sha256: "sha-base-0".to_owned(),
-                bytes_b64: "QkFTRTA=".to_owned(),
-            },
-        )]),
-        ..PreservedFigData::default()
-    });
+    base.preserved = Some(
+        PreservedFigData {
+            schema_blob: vec![7, 8, 9],
+            container_version: 20,
+            color_profile: DocumentColorProfile::Srgb,
+            blobs: BTreeMap::from([(
+                0,
+                RawBlobRef {
+                    index: 0,
+                    sha256: "sha-base-0".to_owned(),
+                    bytes_b64: "QkFTRTA=".to_owned(),
+                },
+            )]),
+            ..PreservedFigData::default()
+        }
+        .into(),
+    );
 
     let mut ours = base.clone();
     let mut vec_ours = make_node(
@@ -3472,13 +3499,19 @@ fn merge_plugin_data_repeated_records_preserves_deletion() {
         key: "k".to_owned(),
         value: "b".to_owned(),
     };
-    base.preserved = Some(PreservedFigData {
-        schema_blob: vec![1, 2, 3],
-        container_version: 21,
-        color_profile: DocumentColorProfile::Srgb,
-        plugin_data: BTreeMap::from([(WireGuid::new(1, 2), vec![rec_a.clone(), rec_a.clone()])]),
-        ..PreservedFigData::default()
-    });
+    base.preserved = Some(
+        PreservedFigData {
+            schema_blob: vec![1, 2, 3],
+            container_version: 21,
+            color_profile: DocumentColorProfile::Srgb,
+            plugin_data: BTreeMap::from([(
+                WireGuid::new(1, 2),
+                vec![rec_a.clone(), rec_a.clone()],
+            )]),
+            ..PreservedFigData::default()
+        }
+        .into(),
+    );
 
     let mut ours = base.clone();
     ours.preserved

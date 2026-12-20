@@ -3522,7 +3522,7 @@ fn lookup_branch_wire_guid(doc: &AkDesignDocument, node: Option<&NodeRecord>) ->
     let n = node?;
     n.wire_guid.or_else(|| {
         doc.preserved
-            .as_ref()
+            .as_deref()
             .and_then(|p| p.source_to_wire.get(&n.id).copied())
     })
 }
@@ -3570,15 +3570,15 @@ fn reconcile_wire_guids(
         let in_theirs = theirs_page_ids.contains(&page.id);
         let b_pg = base_n
             .preserved
-            .as_ref()
+            .as_deref()
             .and_then(|p| p.source_to_wire.get(&page.id).copied());
         let o_pg = ours_n
             .preserved
-            .as_ref()
+            .as_deref()
             .and_then(|p| p.source_to_wire.get(&page.id).copied());
         let t_pg = theirs_n
             .preserved
-            .as_ref()
+            .as_deref()
             .and_then(|p| p.source_to_wire.get(&page.id).copied());
 
         let candidate_guid = if in_ours {
@@ -4024,17 +4024,18 @@ pub fn merge_scenes(
     theirs_n.normalize();
 
     // Reconcile colliding blob indices on `theirs` BEFORE comparing/merging vectors and sidecars.
-    let (premerged_blobs, theirs_blob_remap) =
-        if let (Some(o_p), Some(t_p)) = (ours_n.preserved.as_ref(), theirs_n.preserved.as_ref()) {
-            let (blobs, remap) = merge_preserved_blobs_with_remap(
-                base_n.preserved.as_ref().map(|b| &b.blobs),
-                &o_p.blobs,
-                &t_p.blobs,
-            )?;
-            (Some(blobs), remap)
-        } else {
-            (None, BTreeMap::new())
-        };
+    let (premerged_blobs, theirs_blob_remap) = if let (Some(o_p), Some(t_p)) =
+        (ours_n.preserved.as_deref(), theirs_n.preserved.as_deref())
+    {
+        let (blobs, remap) = merge_preserved_blobs_with_remap(
+            base_n.preserved.as_deref().map(|b| &b.blobs),
+            &o_p.blobs,
+            &t_p.blobs,
+        )?;
+        (Some(blobs), remap)
+    } else {
+        (None, BTreeMap::new())
+    };
     let theirs_opaque_blob_conflicts = remap_theirs_branch_blobs(&mut theirs_n, &theirs_blob_remap);
 
     let mut state = MergeState::default();
@@ -4747,13 +4748,14 @@ pub fn merge_scenes(
         surviving_meta: &surviving_meta,
     };
     let preserved = merge_preserved(
-        base_n.preserved.as_ref(),
-        ours_n.preserved.as_ref(),
-        theirs_n.preserved.as_ref(),
+        base_n.preserved.as_deref(),
+        ours_n.preserved.as_deref(),
+        theirs_n.preserved.as_deref(),
         preserved_ctx,
         &nodes,
         &mut state,
-    );
+    )
+    .map(Into::into);
 
     let provenance = merge_provenance(
         &base_n.provenance,

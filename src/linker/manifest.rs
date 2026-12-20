@@ -3,8 +3,11 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{DesignError, DesignResult};
 use crate::fs::WorkspaceFs;
-use crate::ir::{PreservedFigData, ProjectManifest};
-use crate::limits::{MAX_ARTBOARDS, MAX_PROJECT_TOTAL_BYTES, MAX_SOURCE_BYTES};
+use crate::ir::{PreservedFigData, ProjectManifest, SharedPreservedFigData};
+use crate::limits::{
+    MAX_ARTBOARDS, MAX_PROJECT_TOTAL_BYTES, MAX_SOURCE_BYTES, RequestMemoryBudget,
+    ReservationHandle,
+};
 
 pub const MANIFEST_FILE: &str = "akdesign.toml";
 pub const PRESERVATION_SIDECAR_PATH: &str = "preservation/fig-envelope.json";
@@ -125,12 +128,34 @@ pub fn single_file_sidecar_path(entrypoint: &str) -> String {
     format!("{entrypoint}.fig-envelope.json")
 }
 
-pub fn load_preservation_sidecar(
+pub fn load_preservation_sidecar_with_budget(
     fs: &dyn WorkspaceFs,
     rel_path: &str,
-) -> DesignResult<Option<(PreservedFigData, String, usize)>> {
+    budget: Option<&RequestMemoryBudget>,
+) -> DesignResult<Option<(SharedPreservedFigData, String, usize)>> {
     if !fs.exists(rel_path)? {
         return Ok(None);
+    }
+    if let Some(budget) = budget {
+        let (bytes, raw_res) =
+            crate::assets::read_bytes_budgeted(fs, rel_path, MAX_PROJECT_TOTAL_BYTES, budget)?;
+        let byte_len = bytes.len();
+        let digest = sha256_hex(&bytes);
+        let mut parsed_res = budget.try_reserve(byte_len)?;
+        let preserved: PreservedFigData = serde_json::from_slice(&bytes).map_err(|err| {
+            DesignError::Validation(format!("invalid preservation sidecar `{rel_path}`: {err}"))
+        })?;
+        drop((bytes, raw_res));
+        let resident = preserved.estimated_heap_bytes().max(byte_len);
+        parsed_res.resize(resident)?;
+        return Ok(Some((
+            SharedPreservedFigData::with_budget_guard(
+                preserved,
+                ReservationHandle::from_reservation(parsed_res),
+            ),
+            digest,
+            byte_len,
+        )));
     }
     let bytes = fs.read_bytes(rel_path, MAX_PROJECT_TOTAL_BYTES)?;
     let byte_len = bytes.len();
@@ -138,7 +163,19 @@ pub fn load_preservation_sidecar(
     let preserved: PreservedFigData = serde_json::from_slice(&bytes).map_err(|err| {
         DesignError::Validation(format!("invalid preservation sidecar `{rel_path}`: {err}"))
     })?;
-    Ok(Some((preserved, digest, byte_len)))
+    Ok(Some((
+        SharedPreservedFigData::new(preserved),
+        digest,
+        byte_len,
+    )))
+}
+
+pub fn load_preservation_sidecar(
+    fs: &dyn WorkspaceFs,
+    rel_path: &str,
+) -> DesignResult<Option<(PreservedFigData, String, usize)>> {
+    Ok(load_preservation_sidecar_with_budget(fs, rel_path, None)?
+        .map(|(preserved, digest, byte_len)| (preserved.into_inner(), digest, byte_len)))
 }
 
 fn derive_single_file_name(entrypoint: &str) -> String {

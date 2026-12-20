@@ -46,7 +46,7 @@ pub fn plan_single_file_import(
         formatted.into_bytes(),
     )?;
 
-    if let Some(preserved) = &doc.preserved {
+    if let Some(preserved) = doc.preserved.as_deref() {
         let sidecar_rel = format!("{stem}.akdesign.fig-envelope.json");
         let sidecar_bytes = serialize_fig_envelope_sidecar(preserved, doc)?;
         push_planned_write(
@@ -61,7 +61,7 @@ pub fn plan_single_file_import(
 
     append_asset_writes(
         assets,
-        doc.preserved.as_ref(),
+        doc.preserved.as_deref(),
         existing_digests,
         &mut writes,
         &mut total_files,
@@ -461,7 +461,7 @@ pub fn split_import_with_digests(
         )?;
     }
 
-    if let Some(preserved) = &doc.preserved {
+    if let Some(preserved) = doc.preserved.as_deref() {
         let sidecar_rel = "preservation/fig-envelope.json".to_owned();
         let sidecar_bytes = serialize_fig_envelope_sidecar(preserved, doc)?;
         push_planned_write(
@@ -476,7 +476,7 @@ pub fn split_import_with_digests(
 
     append_asset_writes(
         assets,
-        doc.preserved.as_ref(),
+        doc.preserved.as_deref(),
         existing_digests,
         &mut writes,
         &mut total_files,
@@ -1285,11 +1285,9 @@ pub(crate) fn qualify_token_ref(
         return String::new();
     }
     let starts_with_collection = |candidate: &str| {
-        token_collections.iter().any(|col| {
-            candidate
-                .strip_prefix(col.as_str())
-                .is_some_and(|r| r.starts_with('.'))
-        })
+        token_collections
+            .iter()
+            .any(|col| crate::linker::strip_collection_prefix(candidate, col.as_str()).is_some())
     };
     let already_aliased = known_aliases.iter().any(|alias| {
         clean

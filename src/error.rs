@@ -11,6 +11,7 @@ pub enum ErrorCode {
     NotFound,
     LimitExceeded,
     UnsupportedFeature,
+    UnsupportedFilesystemAtomics,
     UnsupportedPlatformJail,
     ReadOnlyViolation,
     InterruptedTransactionPending,
@@ -67,6 +68,8 @@ pub enum DesignError {
     },
     #[error("unsupported feature: {0}")]
     UnsupportedFeature(String),
+    #[error("unsupported filesystem atomics: {0}")]
+    UnsupportedFilesystemAtomics(String),
     #[error("workspace filesystem jail is unsupported on this platform")]
     UnsupportedPlatformJail,
     #[error("read-only boundary violation: {0}")]
@@ -106,6 +109,7 @@ impl DesignError {
             Self::NotFound(_) => ErrorCode::NotFound,
             Self::LimitExceeded { .. } => ErrorCode::LimitExceeded,
             Self::UnsupportedFeature(_) => ErrorCode::UnsupportedFeature,
+            Self::UnsupportedFilesystemAtomics(_) => ErrorCode::UnsupportedFilesystemAtomics,
             Self::UnsupportedPlatformJail => ErrorCode::UnsupportedPlatformJail,
             Self::ReadOnlyViolation(_) => ErrorCode::ReadOnlyViolation,
             Self::InterruptedTransactionPending { .. } => ErrorCode::InterruptedTransactionPending,

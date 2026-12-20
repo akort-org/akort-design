@@ -4218,7 +4218,7 @@ pub fn import_fig_with_budget(
     }
 
     populate_baseline_digests(&mut preserved, &doc);
-    doc.preserved = Some(preserved);
+    doc.preserved = Some(preserved.into());
     assets.attach_reservation(media_reservation);
     Ok((doc, assets))
 }
@@ -5617,7 +5617,7 @@ pub fn compile_fig_with_budget(
     prepared: Option<&PreparedRenderData>,
     budget: &RequestMemoryBudget,
 ) -> DesignResult<Vec<u8>> {
-    let preserved = doc.preserved.as_ref();
+    let preserved = doc.preserved.as_deref();
 
     let owned_schema: Option<(KiwiSchema, MemoryReservation)> = if let Some(p) = preserved
         && !p.schema_blob.is_empty()

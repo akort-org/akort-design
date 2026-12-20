@@ -332,7 +332,7 @@ fn build_rich_document() -> (AkDesignDocument, AssetStore) {
         WireGuid::new(3, 1),
         BTreeMap::from([("customFlag".to_owned(), serde_json::json!(true))]),
     );
-    doc.preserved = Some(preserved);
+    doc.preserved = Some(preserved.into());
 
     let mut assets = AssetStore::new();
     let img_hash = "cd".repeat(32);
@@ -374,7 +374,7 @@ fn plan_to_split_project(
         } else if write.rel_path == "preservation/fig-envelope.json" {
             let parsed: PreservedFigData =
                 serde_json::from_slice(&write.contents).expect("parse preserved");
-            preservation = Some(parsed);
+            preservation = Some(parsed.into());
         } else if write.rel_path.ends_with(".akdesign") {
             let module: ParsedModule =
                 serde_json::from_slice(&write.contents).expect("parse module");
@@ -426,7 +426,7 @@ fn single_file_import_emits_source_sidecar_and_assets() {
         serde_json::from_slice(&sidecar_write.contents).expect("deserialize PreservedFigData");
     let mut expected_preserved = doc.preserved.clone().expect("preserved");
     populate_baseline_digests(&mut expected_preserved, &doc);
-    assert_eq!(as_preserved, expected_preserved);
+    assert_eq!(as_preserved, *expected_preserved);
     assert!(
         as_preserved
             .baseline_node_digests
@@ -1294,7 +1294,7 @@ fn split_import_display_p3_pages_section_artboard_assets_and_roundtrip_digests()
     preserved
         .asset_wire_to_sha256
         .insert("wire_img_42".to_owned(), canonical_asset_sha.clone());
-    doc.preserved = Some(preserved);
+    doc.preserved = Some(preserved.into());
 
     let mut assets = AssetStore::new();
     assets.insert(
@@ -1400,7 +1400,7 @@ fn split_import_display_p3_pages_section_artboard_assets_and_roundtrip_digests()
     let reloaded_preserved = linked
         .document
         .preserved
-        .as_ref()
+        .as_deref()
         .expect("reloaded sidecar");
     let linked_digests = compute_baseline_digests(&linked.document);
     assert_eq!(
@@ -3897,11 +3897,14 @@ fn f33_sync_back_reparses_figma_wire_ids_losslessly() {
         name: "Wire Import".to_owned(),
         version: 1,
         color_profile: DocumentColorProfile::Srgb,
-        preserved: Some(PreservedFigData {
-            container_version: 21,
-            color_profile: DocumentColorProfile::Srgb,
-            ..PreservedFigData::default()
-        }),
+        preserved: Some(
+            PreservedFigData {
+                container_version: 21,
+                color_profile: DocumentColorProfile::Srgb,
+                ..PreservedFigData::default()
+            }
+            .into(),
+        ),
         ..Default::default()
     };
 

@@ -471,7 +471,59 @@ fn token_budgets_enforced_on_real_serialized_schemas() {
                 spec.name
             );
         }
+
+        let expected_modes: Vec<_> = spec
+            .verify_modes
+            .iter()
+            .filter(|m| !m.required_params.is_empty())
+            .collect();
+        if expected_modes.is_empty() {
+            assert!(
+                schema.get("allOf").is_none(),
+                "unexpected allOf constraint on `{}`",
+                spec.name
+            );
+        } else {
+            let all_of = schema["allOf"]
+                .as_array()
+                .expect("verify_design schema must include allOf mode constraints");
+            assert_eq!(all_of.len(), expected_modes.len());
+            for (rule, mode_spec) in all_of.iter().zip(expected_modes.iter()) {
+                assert_eq!(
+                    rule["if"]["properties"]["mode"]["const"],
+                    json!(mode_spec.mode)
+                );
+                assert_eq!(rule["if"]["required"], json!(["mode"]));
+                assert_eq!(rule["then"]["required"], json!(mode_spec.required_params));
+            }
+        }
     }
+
+    let verify_schema = tools
+        .iter()
+        .find(|t| t["name"] == json!("verify_design"))
+        .expect("verify_design tool")["inputSchema"]["allOf"]
+        .as_array()
+        .expect("verify_design allOf array");
+    assert_eq!(
+        verify_schema,
+        &[
+            json!({
+                "if": {
+                    "properties": { "mode": { "const": "diff_pixels" } },
+                    "required": ["mode"]
+                },
+                "then": { "required": ["target"] }
+            }),
+            json!({
+                "if": {
+                    "properties": { "mode": { "const": "diff_design" } },
+                    "required": ["mode"]
+                },
+                "then": { "required": ["base"] }
+            }),
+        ]
+    );
 
     let grouped = grouped_schema();
     let grouped_tokens = estimate_tokens(&grouped);

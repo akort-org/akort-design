@@ -1,13 +1,10 @@
 use std::collections::BTreeSet;
 use std::fmt::{self, Write as _};
-use std::io::Cursor;
 use std::str::FromStr;
 
-use image::{
-    ColorType, DynamicImage, ImageDecoder as _, ImageError, ImageFormat, ImageReader, Limits,
-};
 use serde::{Deserialize, Serialize};
 
+use crate::assets::png_budget;
 use crate::error::{DesignError, DesignResult};
 use crate::fs::WorkspaceFs;
 use crate::ir::{
@@ -15,8 +12,8 @@ use crate::ir::{
     normalize_f64,
 };
 use crate::limits::{
-    ImageDecodeFormat, MAX_IMAGE_DECODED_BYTES, MAX_IMAGE_EDGE, MAX_IMAGE_ENCODED_BYTES,
-    RequestMemoryBudget, ReservationHandle, estimate_image_decode_scratch_bytes,
+    DesignLimits, MAX_IMAGE_DECODED_BYTES, MAX_IMAGE_EDGE, MAX_IMAGE_ENCODED_BYTES,
+    RequestMemoryBudget,
 };
 use crate::parity::manifest::{
     LoadedParityManifest, SSIM_CHECK_DISABLED, load_parity_manifest, validate_parity_manifest,
@@ -324,15 +321,22 @@ impl<'a> ParityRunner<'a> {
             }
 
             let expected_dims = if let Some(png_path) = effective.target_png.as_deref() {
-                let png_bytes = self.fs.read_bytes(png_path, MAX_IMAGE_ENCODED_BYTES)?;
-                if png_bytes.is_empty() {
-                    return Err(DesignError::Validation(format!(
-                        "target `{}`: target PNG `{png_path}` is empty (0 bytes)",
-                        effective.name
-                    )));
-                }
                 let budget = RequestMemoryBudget::default();
-                let decoded = decode_png_to_rgba(&png_bytes, &budget)?;
+                let decoded = png_budget::read_and_decode_png_budgeted(
+                    self.fs,
+                    png_path,
+                    &DesignLimits::default(),
+                    &budget,
+                )
+                .map_err(|err| match err {
+                    DesignError::Validation(msg) if msg == "PNG data is empty" => {
+                        DesignError::Validation(format!(
+                            "target `{}`: target PNG `{png_path}` is empty (0 bytes)",
+                            effective.name
+                        ))
+                    }
+                    other => other,
+                })?;
                 let dims = (decoded.width, decoded.height);
                 drop(decoded);
                 Some(dims)
@@ -495,117 +499,9 @@ pub fn parse_png_dimensions(png_bytes: &[u8]) -> DesignResult<(u32, u32)> {
 }
 
 pub fn validate_png_stream(png_bytes: &[u8]) -> DesignResult<(u32, u32)> {
-    let dims = parse_png_dimensions(png_bytes)?;
-    let mut offset = PNG_SIGNATURE.len();
-    let mut chunk_idx = 0usize;
-    let mut saw_idat = false;
-
-    while offset < png_bytes.len() {
-        let len_end = offset
-            .checked_add(4)
-            .ok_or_else(|| DesignError::Validation("PNG chunk offset overflow".to_owned()))?;
-        let data_offset = offset
-            .checked_add(8)
-            .ok_or_else(|| DesignError::Validation("PNG chunk offset overflow".to_owned()))?;
-        if data_offset > png_bytes.len() {
-            return Err(DesignError::Validation(format!(
-                "truncated PNG chunk header at offset {offset}"
-            )));
-        }
-        let chunk_len = u32::from_be_bytes([
-            png_bytes[offset],
-            png_bytes[offset + 1],
-            png_bytes[offset + 2],
-            png_bytes[offset + 3],
-        ]);
-        let chunk_len_usize = usize::try_from(chunk_len)
-            .map_err(|_| DesignError::Validation("PNG chunk length overflows usize".to_owned()))?;
-        let crc_offset = data_offset
-            .checked_add(chunk_len_usize)
-            .ok_or_else(|| DesignError::Validation("PNG chunk length overflow".to_owned()))?;
-        let next_offset = crc_offset
-            .checked_add(4)
-            .ok_or_else(|| DesignError::Validation("PNG chunk CRC offset overflow".to_owned()))?;
-        if next_offset > png_bytes.len() {
-            return Err(DesignError::Validation(format!(
-                "truncated PNG chunk at offset {offset}: expected end {next_offset}, len {}",
-                png_bytes.len()
-            )));
-        }
-
-        let chunk_type = &png_bytes[len_end..data_offset];
-        let stored_crc = u32::from_be_bytes([
-            png_bytes[crc_offset],
-            png_bytes[crc_offset + 1],
-            png_bytes[crc_offset + 2],
-            png_bytes[crc_offset + 3],
-        ]);
-        let computed_crc = crc32fast::hash(&png_bytes[len_end..crc_offset]);
-        if computed_crc != stored_crc {
-            return Err(DesignError::Validation(format!(
-                "PNG CRC mismatch at offset {offset}: computed {computed_crc:#010x} != stored {stored_crc:#010x}"
-            )));
-        }
-
-        if chunk_idx == 0 && chunk_type != b"IHDR" {
-            return Err(DesignError::Validation(
-                "invalid PNG: first chunk is not IHDR".to_owned(),
-            ));
-        }
-        if chunk_idx > 0 && chunk_type == b"IHDR" {
-            return Err(DesignError::Validation(
-                "invalid PNG: duplicate IHDR chunk".to_owned(),
-            ));
-        }
-        if chunk_type == b"IDAT" {
-            saw_idat = true;
-        }
-        if chunk_type == b"IEND" {
-            if chunk_len != 0 {
-                return Err(DesignError::Validation(format!(
-                    "invalid PNG: IEND chunk must be empty (got {chunk_len} bytes)"
-                )));
-            }
-            if next_offset != png_bytes.len() {
-                return Err(DesignError::Validation(format!(
-                    "invalid PNG: trailing data after IEND ({} extra bytes)",
-                    png_bytes.len() - next_offset
-                )));
-            }
-            if !saw_idat {
-                return Err(DesignError::Validation(
-                    "invalid PNG: missing IDAT chunk".to_owned(),
-                ));
-            }
-            return Ok(dims);
-        }
-
-        offset = next_offset;
-        chunk_idx += 1;
-    }
-
-    Err(DesignError::Validation(
-        "invalid PNG: missing IEND chunk".to_owned(),
-    ))
-}
-
-fn build_image_limits(max_alloc: usize) -> Limits {
-    let mut limits = Limits::default();
-    limits.max_image_width = Some(MAX_IMAGE_EDGE);
-    limits.max_image_height = Some(MAX_IMAGE_EDGE);
-    limits.max_alloc = Some(u64::try_from(max_alloc).unwrap_or(u64::MAX));
-    limits
-}
-
-fn map_image_err(err: ImageError, budget: &RequestMemoryBudget) -> DesignError {
-    match err {
-        ImageError::Limits(_) => DesignError::LimitExceeded {
-            limit: "MAX_PEAK_REQUEST_BYTES",
-            actual: u64::MAX,
-            max: budget.limit_bytes() as u64,
-        },
-        other => DesignError::Validation(format!("PNG decode failed: {other}")),
-    }
+    let (width, height, _, _) =
+        png_budget::validate_png_stream(png_bytes, MAX_IMAGE_EDGE, MAX_IMAGE_DECODED_BYTES)?;
+    Ok((width, height))
 }
 
 fn enforce_encoded_png_limit(png_bytes: &[u8]) -> DesignResult<()> {
@@ -619,99 +515,11 @@ fn enforce_encoded_png_limit(png_bytes: &[u8]) -> DesignResult<()> {
     Ok(())
 }
 
-fn decode_png_to_rgba_precharged(
-    png_bytes: &[u8],
-    encoded_precharged: bool,
-    budget: &RequestMemoryBudget,
-) -> DesignResult<RgbaImage> {
-    enforce_encoded_png_limit(png_bytes)?;
-    let (width, height) = validate_png_stream(png_bytes)?;
-    let _encoded_res = if encoded_precharged {
-        None
-    } else {
-        Some(budget.try_reserve(png_bytes.len())?)
-    };
-
-    let decoded_bytes =
-        usize::try_from(u64::from(width) * u64::from(height) * 4).map_err(|_| {
-            DesignError::LimitExceeded {
-                limit: "MAX_IMAGE_DECODED_BYTES",
-                actual: u64::MAX,
-                max: MAX_IMAGE_DECODED_BYTES as u64,
-            }
-        })?;
-    let scratch_bytes =
-        estimate_image_decode_scratch_bytes(ImageDecodeFormat::Png, width, height, png_bytes.len())
-            .ok_or(DesignError::LimitExceeded {
-                limit: "MAX_PEAK_REQUEST_BYTES",
-                actual: u64::MAX,
-                max: budget.limit_bytes() as u64,
-            })?;
-    let mut res = budget.try_reserve(scratch_bytes)?;
-
-    let mut reader = ImageReader::with_format(Cursor::new(png_bytes), ImageFormat::Png);
-    reader.limits(build_image_limits(scratch_bytes));
-    let decoder = reader
-        .into_decoder()
-        .map_err(|err| map_image_err(err, budget))?;
-    let (dw, dh) = decoder.dimensions();
-    if (dw, dh) != (width, height) {
-        return Err(DesignError::Validation(format!(
-            "PNG decoder dimensions {dw}x{dh} do not match IHDR {width}x{height}"
-        )));
-    }
-    let native_bytes = usize::try_from(decoder.total_bytes()).unwrap_or(usize::MAX);
-    if native_bytes > MAX_IMAGE_DECODED_BYTES {
-        return Err(DesignError::LimitExceeded {
-            limit: "MAX_IMAGE_DECODED_BYTES",
-            actual: native_bytes as u64,
-            max: MAX_IMAGE_DECODED_BYTES as u64,
-        });
-    }
-    let conversion_extra = if decoder.color_type() == ColorType::Rgba8 {
-        0
-    } else {
-        decoded_bytes
-    };
-    let live_peak = scratch_bytes
-        .checked_add(native_bytes)
-        .and_then(|v| v.checked_add(conversion_extra))
-        .ok_or(DesignError::LimitExceeded {
-            limit: "MAX_PEAK_REQUEST_BYTES",
-            actual: u64::MAX,
-            max: budget.limit_bytes() as u64,
-        })?;
-    res.resize(live_peak)?;
-
-    let decoded = DynamicImage::from_decoder(decoder).map_err(|err| map_image_err(err, budget))?;
-    if (decoded.width(), decoded.height()) != (width, height) {
-        return Err(DesignError::Validation(format!(
-            "decoded PNG dimensions {}x{} do not match IHDR {width}x{height}",
-            decoded.width(),
-            decoded.height()
-        )));
-    }
-    let pixels = decoded.into_rgba8().into_raw();
-    if pixels.len() != decoded_bytes {
-        return Err(DesignError::Validation(format!(
-            "decoded RGBA buffer length {} != expected {decoded_bytes}",
-            pixels.len()
-        )));
-    }
-    res.resize(decoded_bytes)?;
-    Ok(RgbaImage {
-        width,
-        height,
-        pixels,
-        budget_guard: ReservationHandle::from_reservation(res),
-    })
-}
-
 pub fn decode_png_to_rgba(
     png_bytes: &[u8],
     budget: &RequestMemoryBudget,
 ) -> DesignResult<RgbaImage> {
-    decode_png_to_rgba_precharged(png_bytes, false, budget)
+    png_budget::decode_png_rgba_budgeted(png_bytes, &DesignLimits::default(), budget)
 }
 
 fn reserve_encoded_pair(
@@ -768,8 +576,18 @@ pub fn compare_png_bytes_with_budget(
 ) -> DesignResult<ParityReport> {
     validate_parity_target(target)?;
     let _encoded_res = reserve_encoded_pair(rendered_png, target_png, budget)?;
-    let rendered = decode_png_to_rgba_precharged(rendered_png, true, budget)?;
-    let expected = decode_png_to_rgba_precharged(target_png, true, budget)?;
+    let rendered = png_budget::decode_png_rgba_budgeted_precharged(
+        rendered_png,
+        &DesignLimits::default(),
+        true,
+        budget,
+    )?;
+    let expected = png_budget::decode_png_rgba_budgeted_precharged(
+        target_png,
+        &DesignLimits::default(),
+        true,
+        budget,
+    )?;
     if rendered.width != expected.width || rendered.height != expected.height {
         return Err(DesignError::InvalidParams(format!(
             "target `{}`: image dimensions mismatch: {}x{} vs {}x{}",

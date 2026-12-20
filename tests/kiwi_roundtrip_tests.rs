@@ -1513,7 +1513,7 @@ fn preserved_foreign_plugin_data_and_exotic_wire_types_roundtrip() {
             background: None,
             root_children: vec![exotic_id.clone(), text_path_id.clone()],
         }],
-        preserved: Some(preserved),
+        preserved: Some(preserved.into()),
         ..Default::default()
     };
 
@@ -2074,7 +2074,7 @@ fn foreign_plugin_data_and_shared_plugin_data_survive_roundtrip_and_edits() {
             background: None,
             root_children: vec![rect_id.clone()],
         }],
-        preserved: Some(preserved),
+        preserved: Some(preserved.into()),
         ..Default::default()
     };
     doc.nodes.insert(
@@ -2298,7 +2298,7 @@ fn foreign_plugin_data_and_shared_plugin_data_survive_roundtrip_and_edits() {
             background: None,
             root_children: vec![NodeId::new("r1")],
         }],
-        preserved: Some(rep_preserved),
+        preserved: Some(rep_preserved.into()),
         ..Default::default()
     };
     rep_doc.nodes.insert(
@@ -4743,7 +4743,7 @@ fn memory_budget_node_changes_limit_and_forged_blob_index_rejected() {
     let forged_doc = AkDesignDocument {
         name: "Forged Blob".to_owned(),
         version: 1,
-        preserved: Some(forged_preserved),
+        preserved: Some(forged_preserved.into()),
         ..Default::default()
     };
     assert!(matches!(
@@ -4952,7 +4952,7 @@ fn clearing_managed_akort_plugin_fields_strips_stale_payload_while_preserving_fo
             background: None,
             root_children: vec![comp_id.clone(), inst_id.clone()],
         }],
-        preserved: Some(preserved),
+        preserved: Some(preserved.into()),
         ..Default::default()
     };
     doc.nodes.insert(
@@ -5285,7 +5285,7 @@ fn foreign_plugin_data_with_shared_prefix_keeps_exact_order_across_edits() {
                 background: None,
                 root_children: vec![rect_id.clone()],
             }],
-            preserved: Some(preserved),
+            preserved: Some(preserved.into()),
             ..Default::default()
         };
         doc.nodes.insert(

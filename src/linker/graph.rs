@@ -7,12 +7,14 @@ use crate::error::{DesignError, DesignResult};
 use crate::fs::WorkspaceFs;
 use crate::ir::{
     DocumentColorProfile, ModuleKind, NodeId, NodeKind, OverrideValue, PageMeta, Paint, PaintKind,
-    ParseMode, ParsedModule, PreservedFigData,
+    ParseMode, ParsedModule, PreservedFigData, SharedPreservedFigData,
 };
-use crate::limits::{MAX_PROJECT_FILES, MAX_PROJECT_TOTAL_BYTES, MAX_SOURCE_BYTES};
+use crate::limits::{
+    MAX_PROJECT_FILES, MAX_PROJECT_TOTAL_BYTES, MAX_SOURCE_BYTES, RequestMemoryBudget,
+};
 use crate::linker::manifest::{
     LoadedManifest, MANIFEST_FILE, PRESERVATION_SIDECAR_PATH, load_manifest_with_size,
-    load_preservation_sidecar, sha256_hex, single_file_sidecar_path,
+    load_preservation_sidecar_with_budget, sha256_hex, single_file_sidecar_path,
 };
 use crate::traits::DesignParser;
 
@@ -31,7 +33,7 @@ pub struct ProjectGraph {
     pub entrypoint: String,
     pub modules: BTreeMap<String, LoadedModule>,
     pub topo_order: Vec<String>,
-    pub preservation: Option<PreservedFigData>,
+    pub preservation: Option<SharedPreservedFigData>,
     pub sidecar_digests: BTreeMap<String, String>,
     pub asset_digests: BTreeMap<String, String>,
     pub total_files: usize,
@@ -242,6 +244,16 @@ pub fn load_project_graph(
     entrypoint: &str,
     parse_mode: ParseMode,
 ) -> DesignResult<ProjectGraph> {
+    load_project_graph_with_budget(fs, parser, entrypoint, parse_mode, None)
+}
+
+pub fn load_project_graph_with_budget(
+    fs: &dyn WorkspaceFs,
+    parser: &dyn DesignParser,
+    entrypoint: &str,
+    parse_mode: ParseMode,
+    budget: Option<&RequestMemoryBudget>,
+) -> DesignResult<ProjectGraph> {
     let mut total_files: usize = 0;
     let mut total_bytes: usize = 0;
 
@@ -328,7 +340,7 @@ pub fn load_project_graph(
 
     let topo_order = compute_topo_order(&modules)?;
 
-    let mut preservation: Option<PreservedFigData> = None;
+    let mut preservation: Option<SharedPreservedFigData> = None;
     let mut sidecar_digests: BTreeMap<String, String> = BTreeMap::new();
 
     let primary_sidecar = if manifest.is_single_file {
@@ -340,7 +352,7 @@ pub fn load_project_graph(
     if fs.exists(&primary_sidecar)? {
         check_next_file_limit(total_files)?;
         if let Some((preserved, digest, byte_len)) =
-            load_preservation_sidecar(fs, &primary_sidecar)?
+            load_preservation_sidecar_with_budget(fs, &primary_sidecar, budget)?
         {
             record_file(&mut total_files, &mut total_bytes, byte_len)?;
             sidecar_digests.insert(primary_sidecar, digest);
@@ -360,7 +372,8 @@ pub fn load_project_graph(
             continue;
         }
         check_next_file_limit(total_files)?;
-        let Some((preserved, digest, byte_len)) = load_preservation_sidecar(fs, &normalized_ref)?
+        let Some((preserved, digest, byte_len)) =
+            load_preservation_sidecar_with_budget(fs, &normalized_ref, budget)?
         else {
             return Err(DesignError::Link(format!(
                 "module `{rel_path}` references missing preservation sidecar `{normalized_ref}`"
@@ -369,7 +382,11 @@ pub fn load_project_graph(
         record_file(&mut total_files, &mut total_bytes, byte_len)?;
         sidecar_digests.insert(normalized_ref, digest);
         match &mut preservation {
-            Some(existing) => merge_preserved(existing, preserved),
+            Some(existing) => {
+                let (incoming_data, incoming_guard) = preserved.into_parts();
+                merge_preserved(existing, incoming_data);
+                existing.extend_budget_guard(incoming_guard);
+            }
             None => preservation = Some(preserved),
         }
     }
@@ -380,7 +397,7 @@ pub fn load_project_graph(
         let asset_index = index_assets_directory(fs)?;
         for asset_ref in asset_refs {
             let resolved_paths =
-                resolve_asset_paths(fs, &asset_ref, &asset_index, preservation.as_ref())?;
+                resolve_asset_paths(fs, &asset_ref, &asset_index, preservation.as_deref())?;
             for asset_path in resolved_paths {
                 if asset_digests.contains_key(&asset_path) {
                     continue;

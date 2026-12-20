@@ -5,8 +5,8 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::ir::{
-    AkDesignDocument, AutoLayout, BlendMode, ColorRgba, CornerRadii, LayoutBox, LayoutMode,
-    LintIssue, LintSeverity, NodeId, NodeKind, NodeRecord, OccurrenceId, OverlapReport,
+    AkDesignDocument, AutoLayout, BlendMode, ColorRgba, CornerRadii, ExpandedInstance, LayoutBox,
+    LayoutMode, LintIssue, LintSeverity, NodeId, NodeKind, NodeRecord, OccurrenceId, OverlapReport,
     ProjectSourceIndex, ResolvedView, SharedStyle, SharedStyleKind, TextRun, TextStyle,
     VariableValue,
 };
@@ -176,6 +176,7 @@ struct SiblingInterval<'a> {
     min_y: f32,
     max_x: f32,
     max_y: f32,
+    in_scope: bool,
 }
 
 fn child_bounds_for_parent(
@@ -329,10 +330,29 @@ pub(crate) fn spacing_fields_for(al: &AutoLayout) -> Vec<(SpacingFieldSpec, f32)
     fields
 }
 
+fn occ_in_scope(occ_id: &OccurrenceId, inst: &ExpandedInstance, keys: &BTreeSet<String>) -> bool {
+    keys.contains(occ_id.as_str())
+        || keys.contains(inst.source_node_id.0.as_str())
+        || inst
+            .effective_node
+            .source_id
+            .as_ref()
+            .is_some_and(|s| keys.contains(s.as_str()))
+}
+
 pub fn detect_overlaps(
+    doc: &AkDesignDocument,
+    resolved: &ResolvedView,
+    config: &LintConfig,
+) -> OverlapAnalysis {
+    detect_overlaps_scoped(doc, resolved, config, None)
+}
+
+pub fn detect_overlaps_scoped(
     _doc: &AkDesignDocument,
     resolved: &ResolvedView,
     config: &LintConfig,
+    scope_keys: Option<&BTreeSet<String>>,
 ) -> OverlapAnalysis {
     let mut analysis = OverlapAnalysis::default();
     let enabled_sibling = config.is_rule_enabled(RULE_NO_OVERLAPPING_SIBLINGS);
@@ -366,6 +386,19 @@ pub fn detect_overlaps(
         ) {
             continue;
         }
+        let parent_in_scope =
+            scope_keys.is_none_or(|keys| occ_in_scope(parent_occ, parent_inst, keys));
+        if let Some(keys) = scope_keys
+            && !parent_in_scope
+            && !child_occs.iter().any(|child_occ| {
+                resolved
+                    .instances
+                    .get(*child_occ)
+                    .is_some_and(|inst| occ_in_scope(child_occ, inst, keys))
+            })
+        {
+            continue;
+        }
         let parent_bx = resolved.layout.get(parent_occ).copied();
         let check_overflow = enabled_overflow && !parent_inst.effective_node.clips_content;
         if !check_overflow && !enabled_sibling {
@@ -396,8 +429,11 @@ pub fn detect_overlaps(
             {
                 continue;
             }
+            let child_in_scope = parent_in_scope
+                || scope_keys.is_none_or(|keys| occ_in_scope(child_occ, child_inst, keys));
 
             if check_overflow
+                && child_in_scope
                 && let Some(pbx) = parent_bx
                 && pbx.width > 0.0
                 && pbx.height > 0.0
@@ -441,6 +477,7 @@ pub fn detect_overlaps(
                     min_y: bx.y,
                     max_x: bx.x + bx.width,
                     max_y: bx.y + bx.height,
+                    in_scope: child_in_scope,
                 });
             }
         }
@@ -460,6 +497,9 @@ pub fn detect_overlaps(
         for cur in intervals {
             active.retain(|item| item.max_x > cur.min_x + eps);
             for prev in &active {
+                if !prev.in_scope && !cur.in_scope {
+                    continue;
+                }
                 if analysis.checks_performed >= max_checks {
                     analysis.truncated = true;
                     return analysis;

@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::ir::layout::ViewportSpec;
-use crate::ir::preserved::PreservedFigData;
+use crate::ir::preserved::SharedPreservedFigData;
 use crate::ir::resolved::{AssetStore, ParityManifest};
 use crate::ir::variable::VariableValue;
 use crate::ir::{AkDesignDocument, DocumentColorProfile, NodeId};
@@ -161,7 +161,7 @@ pub struct SplitManifest {
 pub struct SplitProject {
     pub manifest: ProjectManifest,
     pub modules: BTreeMap<String, ParsedModule>,
-    pub preservation: Option<PreservedFigData>,
+    pub preservation: Option<SharedPreservedFigData>,
     pub assets: AssetStore,
 }
 

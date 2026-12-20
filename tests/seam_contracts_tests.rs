@@ -129,14 +129,14 @@ fn ir_determinism_and_negative_zero() {
     doc1.nodes.insert(node_b.id.clone(), node_b.clone());
     doc1.collections.insert("alpha".into(), col_alpha.clone());
     doc1.collections.insert("zeta".into(), col_zeta.clone());
-    doc1.preserved = Some(preserved.clone());
+    doc1.preserved = Some(preserved.clone().into());
 
     let mut doc2 = AkDesignDocument::default();
     doc2.nodes.insert(node_b.id.clone(), node_b);
     doc2.nodes.insert(node_a.id.clone(), node_a);
     doc2.collections.insert("zeta".into(), col_zeta);
     doc2.collections.insert("alpha".into(), col_alpha);
-    doc2.preserved = Some(preserved);
+    doc2.preserved = Some(preserved.into());
 
     doc1.normalize();
     doc2.normalize();
@@ -706,7 +706,7 @@ fn preserved_fig_data_survives_normalize_verbatim() {
             ..Default::default()
         },
     );
-    doc.preserved = Some(preserved);
+    doc.preserved = Some(preserved.into());
 
     doc.normalize();
 

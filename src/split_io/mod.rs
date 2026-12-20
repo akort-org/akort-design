@@ -155,15 +155,9 @@ fn split_doc_collection_var(
             if prefix.is_empty() {
                 continue;
             }
-            let Some(rest) = raw
-                .strip_prefix(prefix)
-                .and_then(|tail| tail.strip_prefix('.'))
-            else {
+            let Some(rest) = crate::linker::strip_collection_prefix(raw, prefix) else {
                 continue;
             };
-            if rest.is_empty() {
-                continue;
-            }
             let prefix_len = prefix.len();
             let exact_var = if col.variables.contains_key(rest) {
                 Some(rest.to_owned())
@@ -236,8 +230,8 @@ pub fn serialize_sync_back_fig_envelope_sidecar(
 ) -> DesignResult<Option<Vec<u8>>> {
     let Some(base_preserved) = edited_doc
         .preserved
-        .as_ref()
-        .or(project.preservation.as_ref())
+        .as_deref()
+        .or(project.preservation.as_deref())
     else {
         return Ok(None);
     };
@@ -255,7 +249,7 @@ pub fn serialize_sync_back_fig_envelope_sidecar(
             styles: out.baseline_style_digests.clone(),
         }
     } else if edited_doc.preserved.is_some()
-        && let Some(project_preserved) = project.preservation.as_ref()
+        && let Some(project_preserved) = project.preservation.as_deref()
         && has_any_baselines(project_preserved)
     {
         if tracked_source_to_wire_guids.is_empty() {
@@ -264,7 +258,7 @@ pub fn serialize_sync_back_fig_envelope_sidecar(
         carry_over_project_baselines(&out, project_preserved, &indices)
     } else {
         if tracked_source_to_wire_guids.is_empty()
-            && let Some(project_preserved) = project.preservation.as_ref()
+            && let Some(project_preserved) = project.preservation.as_deref()
         {
             tracked_source_to_wire_guids.extend(project_preserved.source_to_wire.values().copied());
         }
@@ -713,7 +707,7 @@ fn compute_retained_pre_edit_baselines(
             .or_else(|| {
                 project
                     .preservation
-                    .as_ref()
+                    .as_deref()
                     .and_then(|pp| pp.source_to_wire.get(&old_id).copied())
             })
             .or_else(|| indices.old_id_to_wg.get(&old_id).copied())
@@ -805,7 +799,7 @@ fn reconcile_preserved_baselines(
     for page in &doc.pages {
         let direct_wg = out.source_to_wire.get(&page.id).copied().or_else(|| {
             project
-                .and_then(|p| p.preservation.as_ref())
+                .and_then(|p| p.preservation.as_deref())
                 .and_then(|pp| pp.source_to_wire.get(&page.id).copied())
         });
         if let Some(wg) = direct_wg {
@@ -814,7 +808,7 @@ fn reconcile_preserved_baselines(
             && !active_page_ids.contains(old_page_id)
             && let Some(wg) = out.source_to_wire.get(old_page_id).copied().or_else(|| {
                 project
-                    .and_then(|p| p.preservation.as_ref())
+                    .and_then(|p| p.preservation.as_deref())
                     .and_then(|pp| pp.source_to_wire.get(old_page_id).copied())
             })
         {

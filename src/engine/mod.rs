@@ -2,6 +2,7 @@ pub mod cache;
 pub mod commit;
 pub mod watch;
 
+pub use crate::assets::png_budget::decode_png_rgba_budgeted;
 pub use cache::{
     COMPILER_VERSION, DESIGN_CACHE_DIR, InvalidationReport, SCHEMA_VERSION,
     build_prepared_render_data, cache_rel_path, compute_invalidation_closure,
@@ -17,14 +18,15 @@ pub use watch::{WatchChanges, WatchConfig, WatchTickResult, WorkspaceWatcher};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::io::Cursor;
 use std::path::Path;
 
 use base64::Engine as _;
-use image::{DynamicImage, ImageDecoder as _, ImageFormat, ImageReader};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::assets::png_budget::{
+    decode_png_rgba_budgeted_precharged, enforce_budget_ceiling, read_and_decode_png_budgeted,
+};
 use crate::assets::{
     AssetValidationResult, ValidationMode, WorkspaceAssetStore, check_project_strict,
     validate_project_strict,
@@ -41,25 +43,23 @@ use crate::ir::{
     CompiledFigArtifact, DiffOptions, DiffReport, EditPlan, FilePrecondition, LintFixPlan,
     LintSeverity, McpContentBlock, McpToolResult, ModuleKind, NodeId, OccurrenceId, Paint,
     PaintKind, ParityReport, ParityTarget, ParseMode, ParsedModule, PixelDiffReport,
-    PlannedFileWrite, ResolvedView, RgbaImage, SplitProject, ThemeOverlay, VariableValue,
-    ViewportSpec,
+    PlannedFileWrite, ResolvedView, SplitProject, ThemeOverlay, VariableValue, ViewportSpec,
 };
 use crate::kiwi::{compile_fig_with_budget, import_fig_with_budget};
 use crate::lang::{AkDesignFormatter, AkDesignParser, parse_source};
 use crate::layout::{TaffyLayoutEngine, compute_world_transforms, materialize_node_bindings};
 use crate::limits::{
-    DEFAULT_MAX_MATRIX, DesignLimits, ImageDecodeFormat, MAX_FIG_INPUT_BYTES,
-    MAX_IMAGE_DECODED_BYTES, MAX_IMAGE_EDGE, MAX_IMAGE_ENCODED_BYTES, MAX_PEAK_REQUEST_BYTES,
-    MemoryReservation, RequestMemoryBudget, ReservationHandle, estimate_image_decode_scratch_bytes,
-    estimate_image_decode_total_bytes,
+    DEFAULT_MAX_MATRIX, DesignLimits, MAX_FIG_INPUT_BYTES, MAX_PEAK_REQUEST_BYTES,
+    MemoryReservation, RequestMemoryBudget, ReservationHandle,
 };
 use crate::linker::{
-    LinkedProject, MANIFEST_FILE, ProjectGraph, link_project, load_project_graph, sha256_hex,
+    LinkedProject, MANIFEST_FILE, ProjectGraph, link_project, load_project_graph,
+    load_project_graph_with_budget, sha256_hex,
 };
 use crate::lint::autofix::apply_fix_plan_to_modules;
 use crate::lint::{
     LintConfig, LintPreset, LintReport, OverlapAnalysis, apply_fix_plan, detect_overlaps,
-    generate_fix_plan_with_config, lint_view,
+    detect_overlaps_scoped, generate_fix_plan_with_config, lint_view,
 };
 use crate::raster::{
     RasterOptions, RasterOutput, Rasterizer, SvgExportOutput, diff_rgba_with_bounds_precharged,
@@ -75,7 +75,7 @@ use crate::variables::{
     TokenExportFormat, enumerate_mode_matrices, export_tokens_with_overlay, get_variable_defs_mcp,
     merge_theme_overlays_for_doc, resolve_tokens, resolve_view_bindings,
 };
-use crate::vcs::diff_documents;
+use crate::vcs::{diff_document_subtrees, diff_documents};
 
 const DIGEST_IGNORE_DIRS: &[&str] = &[".akort", ".git", "target", "node_modules"];
 const SSIM_CHECK_DISABLED: f64 = -1.0;
@@ -211,155 +211,6 @@ struct RenderedPngPayload {
 struct LoadedDocAndPng {
     doc: AkDesignDocument,
     png: Option<RenderedPngPayload>,
-}
-
-fn enforce_budget_ceiling(budget: &RequestMemoryBudget) -> DesignResult<()> {
-    if budget.limit_bytes() > MAX_PEAK_REQUEST_BYTES {
-        return Err(DesignError::LimitExceeded {
-            limit: "MAX_PEAK_REQUEST_BYTES",
-            actual: budget.limit_bytes() as u64,
-            max: MAX_PEAK_REQUEST_BYTES as u64,
-        });
-    }
-    Ok(())
-}
-
-fn probe_png_ihdr(png_bytes: &[u8]) -> DesignResult<(u32, u32, u8, u8)> {
-    const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
-    if png_bytes.len() < 26 || &png_bytes[0..8] != PNG_SIG || &png_bytes[12..16] != b"IHDR" {
-        return Err(DesignError::Render(
-            "invalid PNG header: missing signature or IHDR chunk".to_owned(),
-        ));
-    }
-    let ihdr_len = u32::from_be_bytes([png_bytes[8], png_bytes[9], png_bytes[10], png_bytes[11]]);
-    if ihdr_len != 13 {
-        return Err(DesignError::Render(format!(
-            "invalid PNG IHDR length {ihdr_len}: expected 13"
-        )));
-    }
-    let width = u32::from_be_bytes([png_bytes[16], png_bytes[17], png_bytes[18], png_bytes[19]]);
-    let height = u32::from_be_bytes([png_bytes[20], png_bytes[21], png_bytes[22], png_bytes[23]]);
-    let bit_depth = png_bytes[24];
-    let color_type = png_bytes[25];
-    Ok((width, height, bit_depth, color_type))
-}
-
-pub fn decode_png_rgba_budgeted(
-    png_bytes: &[u8],
-    limits: &DesignLimits,
-    budget: &RequestMemoryBudget,
-) -> DesignResult<RgbaImage> {
-    enforce_budget_ceiling(budget)?;
-    if png_bytes.is_empty() {
-        return Err(DesignError::Validation("PNG image is empty".to_owned()));
-    }
-    if png_bytes.len() > MAX_IMAGE_ENCODED_BYTES {
-        return Err(DesignError::LimitExceeded {
-            limit: "MAX_IMAGE_ENCODED_BYTES",
-            actual: png_bytes.len() as u64,
-            max: MAX_IMAGE_ENCODED_BYTES as u64,
-        });
-    }
-
-    let (width, height, bit_depth, color_type) = probe_png_ihdr(png_bytes)?;
-    if width == 0 || height == 0 {
-        return Err(DesignError::Validation(format!(
-            "invalid PNG dimensions {width}x{height}: must be non-zero"
-        )));
-    }
-    let max_edge = limits.max_image_edge.min(MAX_IMAGE_EDGE);
-    if width > max_edge || height > max_edge {
-        return Err(DesignError::LimitExceeded {
-            limit: "MAX_IMAGE_EDGE",
-            actual: u64::from(width.max(height)),
-            max: u64::from(max_edge),
-        });
-    }
-
-    let max_decoded_bytes = limits.max_image_decoded_bytes.min(MAX_IMAGE_DECODED_BYTES);
-    let rgba_bytes = usize::try_from(u64::from(width) * u64::from(height))
-        .ok()
-        .and_then(|pixels| pixels.checked_mul(4))
-        .ok_or(DesignError::LimitExceeded {
-            limit: "MAX_IMAGE_DECODED_BYTES",
-            actual: u64::MAX,
-            max: max_decoded_bytes as u64,
-        })?;
-    if rgba_bytes > max_decoded_bytes {
-        return Err(DesignError::LimitExceeded {
-            limit: "MAX_IMAGE_DECODED_BYTES",
-            actual: rgba_bytes as u64,
-            max: max_decoded_bytes as u64,
-        });
-    }
-
-    let _total_check =
-        estimate_image_decode_total_bytes(ImageDecodeFormat::Png, width, height, png_bytes.len())
-            .ok_or(DesignError::LimitExceeded {
-            limit: "MAX_PEAK_REQUEST_BYTES",
-            actual: u64::MAX,
-            max: budget.limit_bytes() as u64,
-        })?;
-    let scratch_bytes =
-        estimate_image_decode_scratch_bytes(ImageDecodeFormat::Png, width, height, png_bytes.len())
-            .ok_or(DesignError::LimitExceeded {
-                limit: "MAX_PEAK_REQUEST_BYTES",
-                actual: u64::MAX,
-                max: budget.limit_bytes() as u64,
-            })?;
-    let native_extra = if color_type == 6 && bit_depth == 8 {
-        0
-    } else if bit_depth == 16 {
-        rgba_bytes
-            .checked_mul(2)
-            .ok_or(DesignError::LimitExceeded {
-                limit: "MAX_PEAK_REQUEST_BYTES",
-                actual: u64::MAX,
-                max: budget.limit_bytes() as u64,
-            })?
-    } else {
-        rgba_bytes
-    };
-    let peak_bytes = scratch_bytes
-        .checked_add(rgba_bytes)
-        .and_then(|v| v.checked_add(native_extra))
-        .ok_or(DesignError::LimitExceeded {
-            limit: "MAX_PEAK_REQUEST_BYTES",
-            actual: u64::MAX,
-            max: budget.limit_bytes() as u64,
-        })?;
-
-    let mut guard = budget.try_reserve(peak_bytes)?;
-    let decoder = ImageReader::with_format(Cursor::new(png_bytes), ImageFormat::Png)
-        .into_decoder()
-        .map_err(|err| DesignError::Render(format!("PNG decoder init failed: {err}")))?;
-    let (dec_w, dec_h) = decoder.dimensions();
-    if dec_w != width || dec_h != height {
-        return Err(DesignError::Render(format!(
-            "PNG IHDR dimensions {width}x{height} disagreed with decoder dimensions {dec_w}x{dec_h}"
-        )));
-    }
-    let native_bytes = usize::try_from(decoder.total_bytes()).unwrap_or(usize::MAX);
-    if native_bytes > max_decoded_bytes {
-        return Err(DesignError::LimitExceeded {
-            limit: "MAX_IMAGE_DECODED_BYTES",
-            actual: native_bytes as u64,
-            max: max_decoded_bytes as u64,
-        });
-    }
-    let pixels = {
-        let decoded = DynamicImage::from_decoder(decoder)
-            .map_err(|err| DesignError::Render(format!("PNG decode failed: {err}")))?;
-        decoded.into_rgba8().into_raw()
-    };
-    guard.resize(rgba_bytes)?;
-
-    Ok(RgbaImage {
-        width,
-        height,
-        pixels,
-        budget_guard: ReservationHandle::from_reservation(guard),
-    })
 }
 
 impl DesignEngine {
@@ -638,7 +489,7 @@ impl DesignEngine {
         let parse_mode = parse_mode_for_validation(mode);
         let budget = RequestMemoryBudget::new(self.config.limits.max_peak_request_bytes);
         let (linked, validation) = self.tx.with_read_lock(|| {
-            let linked = self.load_and_link(file, parse_mode)?;
+            let linked = self.load_and_link_with_budget(file, parse_mode, Some(&budget))?;
             let module_files: Vec<(&str, ModuleKind)> = linked
                 .graph
                 .modules
@@ -679,7 +530,7 @@ impl DesignEngine {
         let parse_mode = parse_mode_for_validation(mode);
         let budget = RequestMemoryBudget::new(self.config.limits.max_peak_request_bytes);
         let (linked, validation) = self.tx.with_read_lock(|| {
-            let linked = self.load_and_link(file, parse_mode)?;
+            let linked = self.load_and_link_with_budget(file, parse_mode, Some(&budget))?;
             let module_files: Vec<(&str, ModuleKind)> = linked
                 .graph
                 .modules
@@ -955,7 +806,8 @@ impl DesignEngine {
     ) -> DesignResult<SvgExportOutput> {
         enforce_budget_ceiling(budget)?;
         let (linked, eff_overlay, asset_store) = self.tx.with_read_lock(|| {
-            let linked = self.load_and_link(file, ParseMode::LosslessImport)?;
+            let linked =
+                self.load_and_link_with_budget(file, ParseMode::LosslessImport, Some(budget))?;
             let (eff_overlay, _) = self.resolve_effective_overlay(&linked.document, overlay)?;
             let asset_store = WorkspaceAssetStore::load_referenced_from_fs(
                 &self.fs,
@@ -1003,7 +855,18 @@ impl DesignEngine {
             let head = self.load_doc_and_optional_png(head_file, node_id, visual, &budget)?;
             Ok((base, head))
         })?;
-        let semantic = diff_documents(&base.doc, &head.doc);
+        let semantic = if let Some(raw_node_id) = node_id {
+            let base_root = self.resolve_diff_subtree_root(&base.doc, raw_node_id)?;
+            let head_root = self.resolve_diff_subtree_root(&head.doc, raw_node_id)?;
+            if base_root.is_none() && head_root.is_none() {
+                return Err(DesignError::NotFound(format!(
+                    "node `{raw_node_id}` not found in base `{base_file}` or head `{head_file}`"
+                )));
+            }
+            diff_document_subtrees(&base.doc, &head.doc, base_root.as_ref(), head_root.as_ref())
+        } else {
+            diff_documents(&base.doc, &head.doc)
+        };
         let base_png = base.png;
         let head_png = head.png;
         drop(base.doc);
@@ -1015,14 +878,24 @@ impl DesignEngine {
                 diagnostics: _base_diags,
                 png_guard: base_guard,
             } = base_payload;
-            let rgba_a = decode_png_rgba_budgeted(&base_bytes, &self.config.limits, &budget)?;
+            let rgba_a = decode_png_rgba_budgeted_precharged(
+                &base_bytes,
+                &self.config.limits,
+                true,
+                &budget,
+            )?;
             drop((base_bytes, base_guard));
             let RenderedPngPayload {
                 png_bytes: head_bytes,
                 diagnostics: _head_diags,
                 png_guard: head_guard,
             } = head_payload;
-            let rgba_b = decode_png_rgba_budgeted(&head_bytes, &self.config.limits, &budget)?;
+            let rgba_b = decode_png_rgba_budgeted_precharged(
+                &head_bytes,
+                &self.config.limits,
+                true,
+                &budget,
+            )?;
             drop((head_bytes, head_guard));
             let (mut report, _bounds) =
                 diff_rgba_with_bounds_precharged(&rgba_a, &rgba_b, true, true, opts, &budget)?;
@@ -1047,16 +920,10 @@ impl DesignEngine {
     ) -> DesignResult<PixelDiffReport> {
         enforce_budget_ceiling(budget)?;
         let (rgba_a, rgba_b) = self.tx.with_read_lock(|| {
-            let rgba_a = {
-                let (bytes_a, _enc_res) =
-                    self.read_bytes_budgeted(png_a_rel, MAX_IMAGE_ENCODED_BYTES, budget)?;
-                decode_png_rgba_budgeted(&bytes_a, &self.config.limits, budget)?
-            };
-            let rgba_b = {
-                let (bytes_b, _enc_res) =
-                    self.read_bytes_budgeted(png_b_rel, MAX_IMAGE_ENCODED_BYTES, budget)?;
-                decode_png_rgba_budgeted(&bytes_b, &self.config.limits, budget)?
-            };
+            let rgba_a =
+                read_and_decode_png_budgeted(&self.fs, png_a_rel, &self.config.limits, budget)?;
+            let rgba_b =
+                read_and_decode_png_budgeted(&self.fs, png_b_rel, &self.config.limits, budget)?;
             Ok((rgba_a, rgba_b))
         })?;
         let (mut report, _bounds) =
@@ -1104,6 +971,7 @@ impl DesignEngine {
                 base_overlay.as_ref(),
                 base_theme_sha256.as_deref(),
                 opts,
+                None,
             )
         })
     }
@@ -1177,47 +1045,46 @@ impl DesignEngine {
         max_bytes: usize,
         budget: &RequestMemoryBudget,
     ) -> DesignResult<(Vec<u8>, MemoryReservation)> {
-        enforce_budget_ceiling(budget)?;
-        let digest = self.fs.stat_digest(rel_path)?;
-        if digest.len > max_bytes as u64 {
-            return Err(DesignError::LimitExceeded {
-                limit: "read_bytes",
-                actual: digest.len,
-                max: max_bytes as u64,
-            });
-        }
-        let expected_len = usize::try_from(digest.len).map_err(|_| DesignError::LimitExceeded {
-            limit: "read_bytes",
-            actual: digest.len,
-            max: max_bytes as u64,
-        })?;
-        let mut res = budget.try_reserve(expected_len)?;
-        let bytes = self.fs.read_bytes(rel_path, expected_len).map_err(|err| {
-            if matches!(
-                err,
-                DesignError::LimitExceeded {
-                    limit: "read_bytes",
-                    ..
-                }
-            ) && expected_len < max_bytes
-            {
-                DesignError::Merge(format!(
-                    "file `{rel_path}` grew concurrently beyond reserved size {expected_len}"
-                ))
-            } else {
-                err
-            }
-        })?;
-        if bytes.len() < expected_len {
-            res.resize(bytes.len())?;
-        }
-        Ok((bytes, res))
+        crate::assets::png_budget::read_bytes_budgeted(&self.fs, rel_path, max_bytes, budget)
     }
 
     fn load_and_link(&self, file: &str, parse_mode: ParseMode) -> DesignResult<LinkedProject> {
+        self.load_and_link_with_budget(file, parse_mode, None)
+    }
+
+    fn load_and_link_with_budget(
+        &self,
+        file: &str,
+        parse_mode: ParseMode,
+        budget: Option<&RequestMemoryBudget>,
+    ) -> DesignResult<LinkedProject> {
         let parser = AkDesignParser::new();
-        let graph = load_project_graph(&self.fs, &parser, file, parse_mode)?;
+        let graph = load_project_graph_with_budget(&self.fs, &parser, file, parse_mode, budget)?;
         link_project(graph)
+    }
+
+    fn resolve_diff_subtree_root(
+        &self,
+        doc: &AkDesignDocument,
+        raw_id: &str,
+    ) -> DesignResult<Option<NodeId>> {
+        let direct = NodeId::new(raw_id);
+        if doc.nodes.contains_key(&direct) || doc.pages.iter().any(|p| p.id == direct) {
+            return Ok(Some(direct));
+        }
+        if let Some((id, _)) = doc.nodes.iter().find(|(_, node)| {
+            node.source_id
+                .as_ref()
+                .is_some_and(|sid| sid.as_str() == raw_id)
+        }) {
+            return Ok(Some(id.clone()));
+        }
+        let resolved = self.resolve_linked_view(doc, None, None)?;
+        match resolve_metadata_root_id(doc, &resolved, raw_id) {
+            Ok(id) => Ok(Some(id)),
+            Err(DesignError::NotFound(_)) => Ok(None),
+            Err(err) => Err(err),
+        }
     }
 
     fn compile_fig_bytes_internal(
@@ -1229,7 +1096,8 @@ impl DesignEngine {
         persist_cache: bool,
     ) -> DesignResult<CompiledFigBytes> {
         enforce_budget_ceiling(budget)?;
-        let linked = self.load_and_link(file, ParseMode::LosslessImport)?;
+        let linked =
+            self.load_and_link_with_budget(file, ParseMode::LosslessImport, Some(budget))?;
         let (eff_overlay, theme_sha256) =
             self.resolve_effective_overlay(&linked.document, overlay)?;
         self.compile_linked_to_fig_bytes_with_budget(
@@ -1297,13 +1165,15 @@ impl DesignEngine {
             opts.precomputed_resolved.or(owned_resolved.as_ref())
         };
 
+        let has_active_overrides = opts
+            .eff_overlay
+            .is_some_and(|ov| !ov.active_modes.is_empty() || !ov.token_overrides.is_empty());
         let doc_to_compile: Cow<'_, AkDesignDocument> = if !invalidation.is_clean_roundtrip
+            && has_active_overrides
             && let Some(resolved) = resolved_ref
-            && (opts.eff_overlay.is_some() || linked.document.preserved.is_none())
+            && let Some(active_overlay) = opts.eff_overlay
         {
             let mut cloned = linked.document.clone();
-            let default_overlay = ThemeOverlay::default();
-            let active_overlay = opts.eff_overlay.unwrap_or(&default_overlay);
             apply_effective_theme_to_doc(&mut cloned, active_overlay, resolved);
             Cow::Owned(cloned)
         } else {
@@ -1425,6 +1295,7 @@ impl DesignEngine {
         base_overlay: Option<&ThemeOverlay>,
         base_theme_sha256: Option<&str>,
         opts: &MatrixSweepOptions,
+        overlap_scope_node_id: Option<&str>,
     ) -> DesignResult<MatrixSweepReport> {
         let max_matrix = opts.max_matrix.unwrap_or(self.config.max_matrix);
 
@@ -1525,7 +1396,18 @@ impl DesignEngine {
                 });
                 let overlaps = if opts.check_overlaps {
                     let overlap_cfg = opts.lint_config.clone().unwrap_or_default();
-                    Some(detect_overlaps(&linked.document, &resolved, &overlap_cfg))
+                    if let Some(target_raw) = overlap_scope_node_id {
+                        let scope_keys =
+                            collect_subtree_filter_keys(&linked.document, &resolved, target_raw)?;
+                        Some(detect_overlaps_scoped(
+                            &linked.document,
+                            &resolved,
+                            &overlap_cfg,
+                            Some(&scope_keys),
+                        ))
+                    } else {
+                        Some(detect_overlaps(&linked.document, &resolved, &overlap_cfg))
+                    }
                 } else {
                     None
                 };
@@ -1558,8 +1440,13 @@ impl DesignEngine {
             )));
         }
         let parser = AkDesignParser::new();
-        let graph =
-            load_project_graph(&self.fs, &parser, MANIFEST_FILE, ParseMode::LosslessImport)?;
+        let graph = load_project_graph_with_budget(
+            &self.fs,
+            &parser,
+            MANIFEST_FILE,
+            ParseMode::LosslessImport,
+            Some(budget),
+        )?;
         verify_graph_digests(&graph, existing_digests)?;
         let modules = graph
             .modules
@@ -1641,7 +1528,8 @@ impl DesignEngine {
             };
             Ok(LoadedDocAndPng { doc, png })
         } else {
-            let linked = self.load_and_link(file, ParseMode::LosslessImport)?;
+            let linked =
+                self.load_and_link_with_budget(file, ParseMode::LosslessImport, Some(budget))?;
             let png = if render_png {
                 let CompiledFigBytes {
                     artifact: _artifact,
@@ -1725,6 +1613,7 @@ impl DesignEngine {
                     eff_overlay.as_ref(),
                     theme_sha256.as_deref(),
                     &sweep_opts,
+                    None,
                 )?;
                 if let Some(target_raw) = node_id {
                     let resolved_base = self.resolve_linked_view(&linked.document, None, None)?;
@@ -1822,25 +1711,21 @@ impl DesignEngine {
                     check_overlaps: true,
                     compile_fig: false,
                 };
-                let mut report = self.sweep_matrix_for_linked(&linked, None, None, &sweep_opts)?;
-                if let Some(target_raw) = node_id {
-                    let resolved_base = self.resolve_linked_view(&linked.document, None, None)?;
-                    let keys =
-                        collect_subtree_filter_keys(&linked.document, &resolved_base, target_raw)?;
-                    for cell in &mut report.cells {
-                        if let Some(overlaps) = &mut cell.overlaps {
-                            filter_overlap_analysis(overlaps, &keys);
-                        }
-                    }
-                }
+                let report =
+                    self.sweep_matrix_for_linked(&linked, None, None, &sweep_opts, node_id)?;
                 let total_overlaps: usize = report
                     .cells
                     .iter()
                     .filter_map(|c| c.overlaps.as_ref())
                     .map(|o| o.reports.len())
                     .sum();
+                let any_truncated = report
+                    .cells
+                    .iter()
+                    .filter_map(|c| c.overlaps.as_ref())
+                    .any(|o| o.truncated);
                 let summary = format!(
-                    "Overlap sweep on `{file}` ({} viewport(s)): {total_overlaps} overlap(s)",
+                    "Overlap sweep on `{file}` ({} viewport(s)): {total_overlaps} overlap(s), truncated={any_truncated}",
                     report.total_combinations
                 );
                 let structured = json!({
@@ -1850,18 +1735,28 @@ impl DesignEngine {
                     "total_combinations": report.total_combinations,
                     "max_matrix": report.max_matrix,
                     "overlap_count": total_overlaps,
-                    "passed": total_overlaps == 0,
+                    "truncated": any_truncated,
+                    "passed": total_overlaps == 0 && !any_truncated,
                     "cells": report.cells,
                 });
                 return Ok(McpToolResult::ok(summary, structured));
             }
 
             let resolved = self.resolve_linked_view(&linked.document, None, size_vp.as_ref())?;
-            let mut overlaps = detect_overlaps(&linked.document, &resolved, &LintConfig::default());
-            if let Some(target_raw) = node_id {
-                let keys = collect_subtree_filter_keys(&linked.document, &resolved, target_raw)?;
-                filter_overlap_analysis(&mut overlaps, &keys);
-            }
+            let scope_keys = match node_id {
+                Some(target_raw) => Some(collect_subtree_filter_keys(
+                    &linked.document,
+                    &resolved,
+                    target_raw,
+                )?),
+                None => None,
+            };
+            let overlaps = detect_overlaps_scoped(
+                &linked.document,
+                &resolved,
+                &LintConfig::default(),
+                scope_keys.as_ref(),
+            );
             let summary = format!(
                 "Overlaps in `{file}`: {} overlap(s) ({} checks, truncated={})",
                 overlaps.reports.len(),
@@ -1872,7 +1767,7 @@ impl DesignEngine {
                 "mode": "overlaps",
                 "file": file,
                 "nodeId": node_id,
-                "passed": overlaps.reports.is_empty(),
+                "passed": overlaps.reports.is_empty() && !overlaps.truncated,
                 "overlap_count": overlaps.reports.len(),
                 "checks_performed": overlaps.checks_performed,
                 "truncated": overlaps.truncated,
@@ -1882,6 +1777,9 @@ impl DesignEngine {
         })
     }
 
+    /// Runs pixel diff verification under the strictly read-only MCP contract (`persist_cache: false`).
+    /// Warm cache hit: `compiled_fig_path` is the workspace-relative `.akort/cache/...fig` path, `compiled_fig_in_memory: false`, `cache_hit: true`.
+    /// Cold cache miss: `compiled_fig_path` is `null`, `compiled_fig_in_memory: true`, `cache_hit: false` (compiled strictly in memory with zero workspace writes).
     fn verify_diff_pixels(&self, file: &str, params: &Value) -> DesignResult<McpToolResult> {
         let budget = RequestMemoryBudget::new(self.config.limits.max_peak_request_bytes);
         let (target, node_id, threshold, ignore_aa, include_diff_image, artifact, rgba_a, rgba_b) =
@@ -1962,15 +1860,16 @@ impl DesignEngine {
                     diagnostics: _diags,
                     png_guard: rendered_png_guard,
                 } = rendered;
-                let rgba_a =
-                    decode_png_rgba_budgeted(&rendered_png_bytes, &self.config.limits, &budget)?;
+                let rgba_a = decode_png_rgba_budgeted_precharged(
+                    &rendered_png_bytes,
+                    &self.config.limits,
+                    true,
+                    &budget,
+                )?;
                 drop((rendered_png_bytes, rendered_png_guard));
 
-                let rgba_b = {
-                    let (target_bytes, _enc_res) =
-                        self.read_bytes_budgeted(target, MAX_IMAGE_ENCODED_BYTES, &budget)?;
-                    decode_png_rgba_budgeted(&target_bytes, &self.config.limits, &budget)?
-                };
+                let rgba_b =
+                    read_and_decode_png_budgeted(&self.fs, target, &self.config.limits, &budget)?;
 
                 Ok((
                     target,
@@ -2204,6 +2103,9 @@ impl DesignService for DesignEngine {
         get_variable_defs_mcp(&linked.document, node_id, eff_overlay.as_ref(), format)
     }
 
+    /// Renders an MCP screenshot under the strictly read-only contract (`persist_cache: false`).
+    /// Warm cache hit: `compiled_fig_path` is the workspace-relative `.akort/cache/...fig` path, `compiled_fig_in_memory: false`, `cache_hit: true`.
+    /// Cold cache miss: `compiled_fig_path` is `null`, `compiled_fig_in_memory: true`, `cache_hit: false` (compiled strictly in memory with zero workspace writes).
     fn get_screenshot(
         &self,
         file: &str,
@@ -2385,8 +2287,11 @@ impl RenderAndCompare for DesignEngine {
                             fig_bytes,
                             guard,
                         } = {
-                            let linked =
-                                self.load_and_link(&target.source, ParseMode::LosslessImport)?;
+                            let linked = self.load_and_link_with_budget(
+                                &target.source,
+                                ParseMode::LosslessImport,
+                                Some(&budget),
+                            )?;
                             let raw_overlay = build_parity_overlay(
                                 &linked.document,
                                 target.mode.as_deref(),
@@ -2428,15 +2333,20 @@ impl RenderAndCompare for DesignEngine {
                     png_guard: rendered_png_guard,
                 } = rendered;
                 let diagnostics = format_capability_diagnostics(&rendered_diagnostics);
-                let rgba_a =
-                    decode_png_rgba_budgeted(&rendered_png_bytes, &self.config.limits, &budget)?;
+                let rgba_a = decode_png_rgba_budgeted_precharged(
+                    &rendered_png_bytes,
+                    &self.config.limits,
+                    true,
+                    &budget,
+                )?;
                 drop((rendered_png_bytes, rendered_png_guard));
 
-                let rgba_b = {
-                    let (target_png_bytes, _enc_res) =
-                        self.read_bytes_budgeted(target_png_rel, MAX_IMAGE_ENCODED_BYTES, &budget)?;
-                    decode_png_rgba_budgeted(&target_png_bytes, &self.config.limits, &budget)?
-                };
+                let rgba_b = read_and_decode_png_budgeted(
+                    &self.fs,
+                    target_png_rel,
+                    &self.config.limits,
+                    &budget,
+                )?;
 
                 Ok((
                     compiled_fig_path,
@@ -2520,20 +2430,34 @@ fn verify_graph_digests(
     Ok(())
 }
 
-fn token_override_matches(raw_key: &str, col_key: &str, col_name: &str, var_name: &str) -> bool {
-    let trimmed = raw_key.trim().trim_start_matches('$');
-    if trimmed == var_name {
-        return true;
-    }
-    for prefix in [col_key, col_name] {
-        if let Some(rest) = trimmed.strip_prefix(prefix)
+fn find_matching_token_override<'a>(
+    overrides: &'a BTreeMap<String, VariableValue>,
+    col_key: &str,
+    col_name: &str,
+    var_name: &str,
+) -> Option<&'a VariableValue> {
+    let mut col_name_match: Option<&'a VariableValue> = None;
+    let mut bare_match: Option<&'a VariableValue> = None;
+    for (raw_key, value) in overrides {
+        let trimmed = raw_key.trim().trim_start_matches('$');
+        if let Some(rest) = trimmed.strip_prefix(col_key)
             && let Some(var_part) = rest.strip_prefix('.').or_else(|| rest.strip_prefix('/'))
             && var_part == var_name
         {
-            return true;
+            return Some(value);
+        }
+        if col_name_match.is_none()
+            && let Some(rest) = trimmed.strip_prefix(col_name)
+            && let Some(var_part) = rest.strip_prefix('.').or_else(|| rest.strip_prefix('/'))
+            && var_part == var_name
+        {
+            col_name_match = Some(value);
+        }
+        if bare_match.is_none() && trimmed == var_name {
+            bare_match = Some(value);
         }
     }
-    false
+    col_name_match.or(bare_match)
 }
 
 fn lookup_resolved_color(
@@ -2608,8 +2532,7 @@ fn apply_effective_theme_to_doc(
         let requested_mode = overlay
             .active_modes
             .get(col_key)
-            .or_else(|| overlay.active_modes.get(&col.name))
-            .or_else(|| resolved.tokens.active_modes.get(col_key));
+            .or_else(|| overlay.active_modes.get(&col.name));
         if let Some(req) = requested_mode
             && let Some(matched) = col.modes.iter().find(|m| m.id == *req || m.name == *req)
         {
@@ -2627,20 +2550,18 @@ fn apply_effective_theme_to_doc(
         let col_name = col.name.clone();
         let mode_ids: Vec<String> = col.modes.iter().map(|m| m.id.clone()).collect();
         for (var_name, var_def) in &mut col.variables {
-            let full_key = format!("{col_key}.{var_name}");
-            if let Some(resolved_val) = resolved.tokens.values.get(&full_key) {
-                var_def
-                    .values_by_mode
-                    .insert(active_mode_id.clone(), resolved_val.clone());
-                let explicitly_overridden = overlay
-                    .token_overrides
-                    .keys()
-                    .any(|raw| token_override_matches(raw, col_key, &col_name, var_name));
-                if explicitly_overridden {
+            if let Some(override_val) =
+                find_matching_token_override(&overlay.token_overrides, col_key, &col_name, var_name)
+            {
+                if mode_ids.is_empty() {
+                    var_def
+                        .values_by_mode
+                        .insert(active_mode_id.clone(), override_val.clone());
+                } else {
                     for mid in &mode_ids {
                         var_def
                             .values_by_mode
-                            .insert(mid.clone(), resolved_val.clone());
+                            .insert(mid.clone(), override_val.clone());
                     }
                 }
             }

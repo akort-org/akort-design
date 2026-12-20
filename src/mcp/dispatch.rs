@@ -107,6 +107,7 @@ pub fn design_error_to_mcp_code(err: &DesignError) -> ErrorCode {
         DesignError::UnsupportedFeature(_) | DesignError::UnsupportedPlatformJail => {
             ErrorCode::UnsupportedFeature
         }
+        DesignError::UnsupportedFilesystemAtomics(_) => ErrorCode::UnsupportedFilesystemAtomics,
         DesignError::ReadOnlyViolation(_) => ErrorCode::ReadOnlyViolation,
         DesignError::InterruptedTransactionPending { .. } => {
             ErrorCode::InterruptedTransactionPending

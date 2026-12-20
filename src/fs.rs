@@ -286,6 +286,19 @@ impl JailedFs {
 }
 
 #[cfg(unix)]
+fn read_probe_byte(file: &mut std::fs::File) -> std::io::Result<Option<u8>> {
+    let mut probe = [0u8; 1];
+    loop {
+        match file.read(&mut probe) {
+            Ok(0) => return Ok(None),
+            Ok(_) => return Ok(Some(probe[0])),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+#[cfg(unix)]
 impl WorkspaceFs for JailedFs {
     fn root_display(&self) -> String {
         self.root_display.clone()
@@ -293,25 +306,64 @@ impl WorkspaceFs for JailedFs {
 
     fn read_bytes(&self, rel_path: &str, max_bytes: usize) -> DesignResult<Vec<u8>> {
         let (fd, st) = self.open_regular_file(rel_path)?;
-        if let Ok(size) = u64::try_from(st.st_size)
-            && size > max_bytes as u64
-        {
+        let size = u64::try_from(st.st_size).map_err(|_| {
+            DesignError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("negative file size for `{rel_path}`: {}", st.st_size),
+            ))
+        })?;
+        if size > max_bytes as u64 {
             return Err(DesignError::LimitExceeded {
                 limit: "read_bytes",
                 actual: size,
                 max: max_bytes as u64,
             });
         }
-        let file = std::fs::File::from(fd);
-        let cap = (max_bytes as u64).saturating_add(1);
-        let mut buf = Vec::new();
-        file.take(cap).read_to_end(&mut buf)?;
-        if buf.len() > max_bytes {
-            return Err(DesignError::LimitExceeded {
-                limit: "read_bytes",
-                actual: buf.len() as u64,
-                max: max_bytes as u64,
-            });
+        let expected = usize::try_from(size).map_err(|_| DesignError::LimitExceeded {
+            limit: "read_bytes",
+            actual: size,
+            max: max_bytes as u64,
+        })?;
+        let mut file = std::fs::File::from(fd);
+        let mut buf = vec![0u8; expected];
+        let mut filled = 0usize;
+        while filled < expected {
+            match file.read(&mut buf[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err.into()),
+            }
+        }
+        buf.truncate(filled);
+        if filled == expected
+            && let Some(first_extra) = read_probe_byte(&mut file)?
+        {
+            if expected >= max_bytes {
+                return Err(DesignError::LimitExceeded {
+                    limit: "read_bytes",
+                    actual: (max_bytes as u64).saturating_add(1),
+                    max: max_bytes as u64,
+                });
+            }
+            buf.push(first_extra);
+            let mut chunk = [0u8; 8192];
+            while buf.len() < max_bytes {
+                let want = (max_bytes - buf.len()).min(chunk.len());
+                match file.read(&mut chunk[..want]) {
+                    Ok(0) => return Ok(buf),
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(err) => return Err(err.into()),
+                }
+            }
+            if read_probe_byte(&mut file)?.is_some() {
+                return Err(DesignError::LimitExceeded {
+                    limit: "read_bytes",
+                    actual: (max_bytes as u64).saturating_add(1),
+                    max: max_bytes as u64,
+                });
+            }
         }
         Ok(buf)
     }

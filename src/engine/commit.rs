@@ -76,6 +76,8 @@ const MANIFEST_FILE_NAME: &str = "manifest.json";
 #[cfg(unix)]
 const CONFLICT_TMP_PREFIX: &str = ".akort-conflict-tmp.";
 #[cfg(unix)]
+const MAX_CONFLICT_LEAF_BYTES: usize = 255;
+#[cfg(unix)]
 const RESTORE_TMP_PREFIX: &str = ".akort-restore-tmp.";
 #[cfg(unix)]
 const STREAM_BUF_LEN: usize = 64 * 1024;
@@ -260,6 +262,7 @@ impl TxManager {
         let res = f();
 
         if let Some(lock) = self.try_acquire_shared_lock()? {
+            drop(res);
             if let Some(tx_id) = self.first_active_tx_id()? {
                 return Err(DesignError::InterruptedTransactionPending { tx_id });
             }
@@ -339,7 +342,7 @@ impl TxManager {
                 let _ = self.sweep_conflict_tmps()?;
                 match abort {
                     Phase2Abort::UnsupportedAtomics(msg) => {
-                        Err(DesignError::UnsupportedFeature(msg))
+                        Err(DesignError::UnsupportedFilesystemAtomics(msg))
                     }
                     Phase2Abort::Conflict(reason) => {
                         if conflicts.is_empty() {
@@ -550,7 +553,7 @@ impl AtomicRenameError {
         match self {
             Self::Exists => DesignError::Io(Errno::EXIST.into()),
             Self::NoEnt => DesignError::Io(Errno::NOENT.into()),
-            Self::UnsupportedAtomics(msg) => DesignError::UnsupportedFeature(msg),
+            Self::UnsupportedAtomics(msg) => DesignError::UnsupportedFilesystemAtomics(msg),
             Self::Io(err) => DesignError::Io(err.into()),
         }
     }
@@ -574,7 +577,7 @@ impl From<TxStepError> for Phase2Error {
     fn from(err: TxStepError) -> Self {
         match err {
             TxStepError::Failpoint(fp) => Self::Failpoint(fp),
-            TxStepError::Other(DesignError::UnsupportedFeature(msg)) => {
+            TxStepError::Other(DesignError::UnsupportedFilesystemAtomics(msg)) => {
                 Self::Abort(Phase2Abort::UnsupportedAtomics(msg))
             }
             TxStepError::Other(err) => Self::Abort(Phase2Abort::Conflict(err.to_string())),
@@ -1195,6 +1198,146 @@ fn remove_retired_tx_dir(
 }
 
 #[cfg(unix)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct ConflictArchiveManifest<'a> {
+    original_rel_path: &'a str,
+    archived_rel_path: &'a str,
+    sha256: &'a str,
+}
+
+#[cfg(unix)]
+fn utf8_prefix_at_most(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+#[cfg(unix)]
+fn conflict_archive_target(
+    tx_id: &str,
+    rel_path: &str,
+    parents: &[&str],
+    leaf: &str,
+    sha12: &str,
+) -> (String, String, Option<String>) {
+    if leaf.len().saturating_add(1).saturating_add(sha12.len()) <= MAX_CONFLICT_LEAF_BYTES {
+        return (
+            format!("{leaf}.{sha12}"),
+            format!("{CONFLICTS_DIR}/{tx_id}/{rel_path}.{sha12}"),
+            None,
+        );
+    }
+    let rel_hash = sha256_hex(rel_path.as_bytes());
+    let rel_hash12 = &rel_hash[..12];
+    let max_prefix = MAX_CONFLICT_LEAF_BYTES.saturating_sub(1 + rel_hash12.len() + 1 + sha12.len());
+    let prefix = utf8_prefix_at_most(leaf, max_prefix);
+    let final_name = format!("{prefix}.{rel_hash12}.{sha12}");
+    let conflict_rel_path = if parents.is_empty() {
+        format!("{CONFLICTS_DIR}/{tx_id}/{final_name}")
+    } else {
+        format!("{CONFLICTS_DIR}/{tx_id}/{}/{final_name}", parents.join("/"))
+    };
+    let manifest_name = format!("manifest-{rel_hash12}-{sha12}.json");
+    (final_name, conflict_rel_path, Some(manifest_name))
+}
+
+#[cfg(unix)]
+fn create_conflict_tmp(dir_fd: BorrowedFd<'_>) -> DesignResult<(String, OwnedFd)> {
+    let pid = std::process::id();
+    loop {
+        let seq = TMP_NONCE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = format!("{CONFLICT_TMP_PREFIX}{pid}.{seq}");
+        match retry_on_intr(|| {
+            openat(
+                dir_fd,
+                candidate.as_str(),
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                file_mode(),
+            )
+        }) {
+            Ok(fd) => return Ok((candidate, fd)),
+            Err(Errno::EXIST) => continue,
+            Err(err) => return Err(io_err(err)),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn write_conflict_manifest_atomically(
+    tx_conflicts_fd: BorrowedFd<'_>,
+    tx_id: &str,
+    manifest_name: &str,
+    original_rel_path: &str,
+    archived_rel_path: &str,
+    sha256: &str,
+) -> DesignResult<()> {
+    let manifest_rel_path = format!("{CONFLICTS_DIR}/{tx_id}/{manifest_name}");
+    let manifest = ConflictArchiveManifest {
+        original_rel_path,
+        archived_rel_path,
+        sha256,
+    };
+    let bytes = serde_json::to_vec(&manifest).map_err(|err| {
+        DesignError::Internal(format!("failed to serialize conflict manifest: {err}"))
+    })?;
+
+    match read_regular_file_at(tx_conflicts_fd, manifest_name, &manifest_rel_path) {
+        Ok(existing) => {
+            if existing != bytes {
+                return Err(DesignError::Internal(format!(
+                    "existing conflict manifest {manifest_rel_path} does not match expected entry"
+                )));
+            }
+            fsync_fd(tx_conflicts_fd)?;
+            return Ok(());
+        }
+        Err(DesignError::NotFound(_)) => {}
+        Err(err) => return Err(err),
+    }
+
+    let (tmp_name, tmp_fd) = create_conflict_tmp(tx_conflicts_fd)?;
+    let mut tmp_file = std::fs::File::from(tmp_fd);
+    if let Err(err) = tmp_file
+        .write_all(&bytes)
+        .and_then(|()| tmp_file.sync_all())
+    {
+        drop(tmp_file);
+        let _ = unlinkat(tx_conflicts_fd, tmp_name.as_str(), AtFlags::empty());
+        return Err(DesignError::Io(err));
+    }
+    drop(tmp_file);
+
+    match rename_noreplace(tx_conflicts_fd, &tmp_name, tx_conflicts_fd, manifest_name) {
+        Ok(()) => {
+            fsync_fd(tx_conflicts_fd)?;
+            Ok(())
+        }
+        Err(AtomicRenameError::Exists) => {
+            let _ = unlinkat(tx_conflicts_fd, tmp_name.as_str(), AtFlags::empty());
+            let existing =
+                read_regular_file_at(tx_conflicts_fd, manifest_name, &manifest_rel_path)?;
+            if existing != bytes {
+                fsync_fd(tx_conflicts_fd)?;
+                return Err(DesignError::Internal(format!(
+                    "conflict manifest {manifest_rel_path} mismatch after EEXIST"
+                )));
+            }
+            fsync_fd(tx_conflicts_fd)?;
+            Ok(())
+        }
+        Err(other) => {
+            let _ = unlinkat(tx_conflicts_fd, tmp_name.as_str(), AtFlags::empty());
+            Err(other.into_design_error())
+        }
+    }
+}
+
+#[cfg(unix)]
 fn is_conflict_tmp_name(name: &str) -> bool {
     let Some(rest) = name.strip_prefix(CONFLICT_TMP_PREFIX) else {
         return false;
@@ -1271,7 +1414,7 @@ fn rename_noreplace(
         Err(Errno::NOENT) => Err(AtomicRenameError::NoEnt),
         Err(err @ (Errno::NOSYS | Errno::INVAL | Errno::OPNOTSUPP)) => {
             Err(AtomicRenameError::UnsupportedAtomics(format!(
-                "unsupported filesystem atomics: renameat_with(NOREPLACE) failed with {err}"
+                "renameat_with(NOREPLACE) failed with {err}"
             )))
         }
         Err(err) => Err(AtomicRenameError::Io(err)),
@@ -1286,8 +1429,7 @@ fn rename_noreplace(
     _new_name: &str,
 ) -> Result<(), AtomicRenameError> {
     Err(AtomicRenameError::UnsupportedAtomics(
-        "unsupported filesystem atomics: RENAME_NOREPLACE is unavailable on this platform"
-            .to_string(),
+        "RENAME_NOREPLACE is unavailable on this platform".to_string(),
     ))
 }
 
@@ -1305,7 +1447,7 @@ fn rename_exchange(
         Err(Errno::NOENT) => Err(AtomicRenameError::NoEnt),
         Err(err @ (Errno::NOSYS | Errno::INVAL | Errno::OPNOTSUPP)) => {
             Err(AtomicRenameError::UnsupportedAtomics(format!(
-                "unsupported filesystem atomics: renameat_with(EXCHANGE) failed with {err}"
+                "renameat_with(EXCHANGE) failed with {err}"
             )))
         }
         Err(err) => Err(AtomicRenameError::Io(err)),
@@ -1320,8 +1462,7 @@ fn rename_exchange(
     _new_name: &str,
 ) -> Result<(), AtomicRenameError> {
     Err(AtomicRenameError::UnsupportedAtomics(
-        "unsupported filesystem atomics: RENAME_EXCHANGE is unavailable on this platform"
-            .to_string(),
+        "RENAME_EXCHANGE is unavailable on this platform".to_string(),
     ))
 }
 
@@ -2132,8 +2273,8 @@ impl TxManager {
         let sha12 = expected_sha256.get(..12).ok_or_else(|| {
             DesignError::Internal("invalid sha256 digest length for conflict archive".to_string())
         })?;
-        let final_name = format!("{leaf}.{sha12}");
-        let conflict_rel_path = format!("{CONFLICTS_DIR}/{tx_id}/{rel_path}.{sha12}");
+        let (final_name, conflict_rel_path, manifest_name) =
+            conflict_archive_target(tx_id, rel_path, parents, leaf, sha12);
 
         let akort_fd = open_or_create_subdir(self.root_fd.as_fd(), AKORT_DIR, AKORT_DIR)?;
         let conflicts_fd =
@@ -2145,100 +2286,84 @@ impl TxManager {
             .last()
             .map_or(tx_conflicts_fd.as_fd(), AsFd::as_fd);
 
-        if let Some(existing_sha) =
-            stream_sha256_at_if_exists(conflict_parent_fd, &final_name, &conflict_rel_path)?
-        {
+        let existing_sha =
+            stream_sha256_at_if_exists(conflict_parent_fd, &final_name, &conflict_rel_path)?;
+        if let Some(existing_sha) = existing_sha {
             if existing_sha != expected_sha256 {
                 return Err(TxStepError::Other(DesignError::Internal(format!(
                     "existing conflict archive {conflict_rel_path} failed sha256 verification"
                 ))));
             }
-            fsync_dir_chain(tx_conflicts_fd.as_fd(), &conflict_chain)?;
-            fsync_fd(conflicts_fd.as_fd())?;
-            return Ok(conflict_rel_path);
-        }
+        } else {
+            let (src_fd, _src_st) = open_regular_file_at(src_dir, src_name, rel_path)?;
+            let (tmp_name, tmp_fd) = create_conflict_tmp(conflict_parent_fd)?;
 
-        let (src_fd, _src_st) = open_regular_file_at(src_dir, src_name, rel_path)?;
-        let pid = std::process::id();
-        let (tmp_name, tmp_fd) = loop {
-            let seq = TMP_NONCE_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let candidate = format!("{CONFLICT_TMP_PREFIX}{pid}.{seq}");
-            match retry_on_intr(|| {
-                openat(
-                    conflict_parent_fd,
-                    candidate.as_str(),
-                    OFlags::WRONLY
-                        | OFlags::CREATE
-                        | OFlags::EXCL
-                        | OFlags::NOFOLLOW
-                        | OFlags::CLOEXEC,
-                    file_mode(),
-                )
-            }) {
-                Ok(fd) => break (candidate, fd),
-                Err(Errno::EXIST) => continue,
-                Err(err) => return Err(TxStepError::Other(io_err(err))),
-            }
-        };
-
-        let mut dst_file = std::fs::File::from(tmp_fd);
-        let copied_sha = match stream_copy_fd_with_sha256(
-            src_fd,
-            &mut dst_file,
-            Some(CommitFailpoint::MidConflictTmpWrite),
-            hooks,
-        ) {
-            Ok(sha) => {
-                drop(dst_file);
-                sha
-            }
-            Err(TxStepError::Failpoint(fp)) => {
-                drop(dst_file);
-                return Err(TxStepError::Failpoint(fp));
-            }
-            Err(other) => {
-                drop(dst_file);
-                let _ = unlinkat(conflict_parent_fd, tmp_name.as_str(), AtFlags::empty());
-                return Err(other);
-            }
-        };
-        if copied_sha != expected_sha256 {
-            let _ = unlinkat(conflict_parent_fd, tmp_name.as_str(), AtFlags::empty());
-            return Err(TxStepError::Other(DesignError::Internal(format!(
-                "streamed conflict copy for {conflict_rel_path} changed during archiving"
-            ))));
-        }
-
-        match rename_noreplace(
-            conflict_parent_fd,
-            &tmp_name,
-            conflict_parent_fd,
-            &final_name,
-        ) {
-            Ok(()) => {
-                fsync_dir_chain(tx_conflicts_fd.as_fd(), &conflict_chain)?;
-                fsync_fd(conflicts_fd.as_fd())?;
-                Ok(conflict_rel_path)
-            }
-            Err(AtomicRenameError::Exists) => {
-                let existing_sha =
-                    stream_sha256_at(conflict_parent_fd, &final_name, &conflict_rel_path)?;
-                let _ = unlinkat(conflict_parent_fd, tmp_name.as_str(), AtFlags::empty());
-                if existing_sha != expected_sha256 {
-                    fsync_fd(conflict_parent_fd)?;
-                    return Err(TxStepError::Other(DesignError::Internal(format!(
-                        "conflict archive {conflict_rel_path} failed sha256 verification after EEXIST"
-                    ))));
+            let mut dst_file = std::fs::File::from(tmp_fd);
+            let copied_sha = match stream_copy_fd_with_sha256(
+                src_fd,
+                &mut dst_file,
+                Some(CommitFailpoint::MidConflictTmpWrite),
+                hooks,
+            ) {
+                Ok(sha) => {
+                    drop(dst_file);
+                    sha
                 }
-                fsync_dir_chain(tx_conflicts_fd.as_fd(), &conflict_chain)?;
-                fsync_fd(conflicts_fd.as_fd())?;
-                Ok(conflict_rel_path)
-            }
-            Err(other) => {
+                Err(TxStepError::Failpoint(fp)) => {
+                    drop(dst_file);
+                    return Err(TxStepError::Failpoint(fp));
+                }
+                Err(other) => {
+                    drop(dst_file);
+                    let _ = unlinkat(conflict_parent_fd, tmp_name.as_str(), AtFlags::empty());
+                    return Err(other);
+                }
+            };
+            if copied_sha != expected_sha256 {
                 let _ = unlinkat(conflict_parent_fd, tmp_name.as_str(), AtFlags::empty());
-                Err(TxStepError::Other(other.into_design_error()))
+                return Err(TxStepError::Other(DesignError::Internal(format!(
+                    "streamed conflict copy for {conflict_rel_path} changed during archiving"
+                ))));
+            }
+
+            match rename_noreplace(
+                conflict_parent_fd,
+                &tmp_name,
+                conflict_parent_fd,
+                &final_name,
+            ) {
+                Ok(()) => {}
+                Err(AtomicRenameError::Exists) => {
+                    let existing_sha =
+                        stream_sha256_at(conflict_parent_fd, &final_name, &conflict_rel_path)?;
+                    let _ = unlinkat(conflict_parent_fd, tmp_name.as_str(), AtFlags::empty());
+                    if existing_sha != expected_sha256 {
+                        fsync_fd(conflict_parent_fd)?;
+                        return Err(TxStepError::Other(DesignError::Internal(format!(
+                            "conflict archive {conflict_rel_path} failed sha256 verification after EEXIST"
+                        ))));
+                    }
+                }
+                Err(other) => {
+                    let _ = unlinkat(conflict_parent_fd, tmp_name.as_str(), AtFlags::empty());
+                    return Err(TxStepError::Other(other.into_design_error()));
+                }
             }
         }
+
+        fsync_dir_chain(tx_conflicts_fd.as_fd(), &conflict_chain)?;
+        if let Some(manifest_name) = manifest_name.as_deref() {
+            write_conflict_manifest_atomically(
+                tx_conflicts_fd.as_fd(),
+                tx_id,
+                manifest_name,
+                rel_path,
+                &conflict_rel_path,
+                expected_sha256,
+            )?;
+        }
+        fsync_fd(conflicts_fd.as_fd())?;
+        Ok(conflict_rel_path)
     }
 
     fn reconcile_capture_slots(

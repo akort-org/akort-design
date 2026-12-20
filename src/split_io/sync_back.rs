@@ -617,8 +617,8 @@ pub fn sync_back_with_assets(
     if let Some(store) = incoming_assets {
         let preserved_ref = edited_doc
             .preserved
-            .as_ref()
-            .or(project.preservation.as_ref());
+            .as_deref()
+            .or(project.preservation.as_deref());
         let mut planned_assets: BTreeMap<String, Vec<u8>> = BTreeMap::new();
         for (key, bytes) in &store.blobs {
             let meta = store.meta.get(key);
@@ -845,7 +845,7 @@ fn lookup_existing_module<'a>(
         .or_else(|| {
             edited_doc
                 .preserved
-                .as_ref()
+                .as_deref()
                 .and_then(|p| p.source_to_wire.get(node_id))
                 .and_then(|wg| index.wire_guid_to_module.get(wg))
         })
@@ -1320,18 +1320,11 @@ fn find_token_in_module(
 
     let mut prefix_candidates: Vec<(usize, &str, &VariableCollection, &str)> = Vec::new();
     for (col_key, col) in &target_module.document.collections {
-        if let Some(var_part) = rest
-            .strip_prefix(col_key.as_str())
-            .and_then(|s| s.strip_prefix('.'))
-            && !var_part.is_empty()
-        {
+        if let Some(var_part) = crate::linker::strip_collection_prefix(rest, col_key.as_str()) {
             prefix_candidates.push((col_key.len(), col_key.as_str(), col, var_part));
         }
         if col.name != *col_key
-            && let Some(var_part) = rest
-                .strip_prefix(col.name.as_str())
-                .and_then(|s| s.strip_prefix('.'))
-            && !var_part.is_empty()
+            && let Some(var_part) = crate::linker::strip_collection_prefix(rest, col.name.as_str())
         {
             prefix_candidates.push((col.name.len(), col_key.as_str(), col, var_part));
         }
@@ -1657,7 +1650,7 @@ fn build_project_index(project: &SplitProject) -> ProjectIndex {
             }
             if let Some(wg) = project
                 .preservation
-                .as_ref()
+                .as_deref()
                 .and_then(|p| p.source_to_wire.get(node_id).copied())
             {
                 index
@@ -1809,9 +1802,8 @@ impl TokenModuleIndex {
             if col_key.is_empty() {
                 continue;
             }
-            let Some(var_part) = candidate
-                .strip_prefix(col_key.as_str())
-                .and_then(|tail| tail.strip_prefix('.'))
+            let Some(var_part) =
+                crate::linker::strip_collection_prefix(candidate, col_key.as_str())
             else {
                 continue;
             };

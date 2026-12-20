@@ -16,6 +16,7 @@ pub enum ToolId {
     GetMetadata,
     GetDesignContext,
     GetVariableDefs,
+    /// Read-only PNG render; `compiled_fig_path` is `null` (`compiled_fig_in_memory: true`) on cold cache misses.
     GetScreenshot,
     GetCodeConnectMap,
     VerifyDesign,
@@ -66,13 +67,13 @@ const GET_METADATA_PARAMS: &[ParamSpec] = &[
         name: "nodeId",
         param_type: ParamType::String,
         required: false,
-        description: "Subtree root ID",
+        description: "Subtree ID",
     },
     ParamSpec {
         name: "maxDepth",
         param_type: ParamType::Integer,
         required: false,
-        description: "Max tree depth",
+        description: "Max depth",
     },
 ];
 
@@ -87,19 +88,19 @@ const GET_DESIGN_CONTEXT_PARAMS: &[ParamSpec] = &[
         name: "nodeId",
         param_type: ParamType::String,
         required: true,
-        description: "Target node ID",
+        description: "Node ID",
     },
     ParamSpec {
         name: "clientFrameworks",
         param_type: ParamType::String,
         required: false,
-        description: "Target framework",
+        description: "Framework",
     },
     ParamSpec {
         name: "clientLanguages",
         param_type: ParamType::String,
         required: false,
-        description: "Target language",
+        description: "Language",
     },
     ParamSpec {
         name: "mode",
@@ -132,7 +133,7 @@ const GET_VARIABLE_DEFS_PARAMS: &[ParamSpec] = &[
         name: "nodeId",
         param_type: ParamType::String,
         required: false,
-        description: "Scope node ID",
+        description: "Node ID",
     },
     ParamSpec {
         name: "mode",
@@ -150,10 +151,11 @@ const GET_VARIABLE_DEFS_PARAMS: &[ParamSpec] = &[
         name: "format",
         param_type: ParamType::StringEnum(VARIABLE_FORMATS),
         required: false,
-        description: "Output format",
+        description: "Format",
     },
 ];
 
+/// Read-only render: warm cache hits return `compiled_fig_path` (`compiled_fig_in_memory: false`); cold misses return `null` (`compiled_fig_in_memory: true`, zero filesystem writes).
 const GET_SCREENSHOT_PARAMS: &[ParamSpec] = &[
     ParamSpec {
         name: "file",
@@ -165,13 +167,13 @@ const GET_SCREENSHOT_PARAMS: &[ParamSpec] = &[
         name: "nodeId",
         param_type: ParamType::String,
         required: false,
-        description: "Target node ID",
+        description: "Node ID",
     },
     ParamSpec {
         name: "scale",
         param_type: ParamType::Number,
         required: false,
-        description: "Render scale",
+        description: "Scale",
     },
     ParamSpec {
         name: "maxEdge",
@@ -210,7 +212,7 @@ const GET_CODE_CONNECT_MAP_PARAMS: &[ParamSpec] = &[
         name: "nodeIds",
         param_type: ParamType::StringArray,
         required: false,
-        description: "Filter node IDs",
+        description: "Node IDs",
     },
 ];
 
@@ -225,13 +227,13 @@ const VERIFY_DESIGN_PARAMS: &[ParamSpec] = &[
         name: "mode",
         param_type: ParamType::StringEnum(VERIFY_MODE_NAMES),
         required: true,
-        description: "Check mode",
+        description: "Mode",
     },
     ParamSpec {
         name: "nodeId",
         param_type: ParamType::String,
         required: false,
-        description: "Target node ID",
+        description: "Node ID",
     },
     ParamSpec {
         name: "preset",
@@ -249,13 +251,13 @@ const VERIFY_DESIGN_PARAMS: &[ParamSpec] = &[
         name: "allModes",
         param_type: ParamType::Boolean,
         required: false,
-        description: "Sweep all modes",
+        description: "All modes",
     },
     ParamSpec {
         name: "allViewports",
         param_type: ParamType::Boolean,
         required: false,
-        description: "Sweep viewports",
+        description: "All viewports",
     },
     ParamSpec {
         name: "size",
@@ -267,19 +269,19 @@ const VERIFY_DESIGN_PARAMS: &[ParamSpec] = &[
         name: "target",
         param_type: ParamType::String,
         required: false,
-        description: "Target PNG (diff_pixels)",
+        description: "Target PNG",
     },
     ParamSpec {
         name: "scale",
         param_type: ParamType::Number,
         required: false,
-        description: "Render scale",
+        description: "Scale",
     },
     ParamSpec {
         name: "threshold",
         param_type: ParamType::Number,
         required: false,
-        description: "Color threshold",
+        description: "Threshold",
     },
     ParamSpec {
         name: "ignoreAa",
@@ -291,13 +293,13 @@ const VERIFY_DESIGN_PARAMS: &[ParamSpec] = &[
         name: "base",
         param_type: ParamType::String,
         required: false,
-        description: "Base design (diff_design)",
+        description: "Base design",
     },
     ParamSpec {
         name: "visual",
         param_type: ParamType::Boolean,
         required: false,
-        description: "Include visual diff",
+        description: "Visual diff",
     },
 ];
 
@@ -349,7 +351,7 @@ pub const TOOL_REGISTRY: &[ToolSpec] = &[
     ToolSpec {
         id: ToolId::GetScreenshot,
         name: "get_screenshot",
-        description: "Compile .fig and render headless PNG",
+        description: "Render PNG (read-only; cache or in-memory)",
         params: GET_SCREENSHOT_PARAMS,
         verify_modes: &[],
     },
@@ -509,15 +511,38 @@ pub fn tool_schema(spec: &ToolSpec) -> Value {
             required.push(Value::String(param.name.to_owned()));
         }
     }
+    let mut input_schema = Map::new();
+    input_schema.insert("type".to_owned(), json!("object"));
+    input_schema.insert("properties".to_owned(), Value::Object(properties));
+    input_schema.insert("required".to_owned(), Value::Array(required));
+    input_schema.insert("additionalProperties".to_owned(), json!(false));
+
+    let all_of: Vec<Value> = spec
+        .verify_modes
+        .iter()
+        .filter(|m| !m.required_params.is_empty())
+        .map(|m| {
+            json!({
+                "if": {
+                    "properties": {
+                        "mode": { "const": m.mode }
+                    },
+                    "required": ["mode"]
+                },
+                "then": {
+                    "required": m.required_params
+                }
+            })
+        })
+        .collect();
+    if !all_of.is_empty() {
+        input_schema.insert("allOf".to_owned(), Value::Array(all_of));
+    }
+
     json!({
         "name": spec.name,
         "description": spec.description,
-        "inputSchema": {
-            "type": "object",
-            "properties": properties,
-            "required": required,
-            "additionalProperties": false
-        }
+        "inputSchema": Value::Object(input_schema)
     })
 }
 

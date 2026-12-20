@@ -299,7 +299,7 @@ pub fn link_project(graph: ProjectGraph) -> DesignResult<LinkedProject> {
             .is_some_and(|m| m.parsed.document.color_profile == DocumentColorProfile::DisplayP3)
     }) || graph
         .preservation
-        .as_ref()
+        .as_deref()
         .is_some_and(|p| p.color_profile == DocumentColorProfile::DisplayP3)
     {
         DocumentColorProfile::DisplayP3
@@ -1441,6 +1441,15 @@ fn resolve_token_ref_parts(
     )))
 }
 
+pub(crate) fn strip_collection_prefix<'a>(s: &'a str, col: &str) -> Option<&'a str> {
+    if col.is_empty() {
+        return None;
+    }
+    s.strip_prefix(col)
+        .and_then(|tail| tail.strip_prefix('.').or_else(|| tail.strip_prefix('/')))
+        .filter(|rest| !rest.is_empty())
+}
+
 fn find_token_in_module(
     target_path: &str,
     rest: &str,
@@ -1456,18 +1465,11 @@ fn find_token_in_module(
 
     let mut prefix_candidates: Vec<(usize, &str, &VariableCollection, &str)> = Vec::new();
     for (col_key, col) in &target_module.parsed.document.collections {
-        if let Some(var_part) = rest
-            .strip_prefix(col_key.as_str())
-            .and_then(|s| s.strip_prefix('.'))
-            && !var_part.is_empty()
-        {
+        if let Some(var_part) = strip_collection_prefix(rest, col_key.as_str()) {
             prefix_candidates.push((col_key.len(), col_key.as_str(), col, var_part));
         }
         if col.name != *col_key
-            && let Some(var_part) = rest
-                .strip_prefix(col.name.as_str())
-                .and_then(|s| s.strip_prefix('.'))
-            && !var_part.is_empty()
+            && let Some(var_part) = strip_collection_prefix(rest, col.name.as_str())
         {
             prefix_candidates.push((col.name.len(), col_key.as_str(), col, var_part));
         }

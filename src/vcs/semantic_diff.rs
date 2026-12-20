@@ -160,6 +160,86 @@ fn common_subsequence_reordered<T: Ord>(base: &[T], head: &[T]) -> bool {
     base_common != head_common
 }
 
+fn diff_page_entry(
+    page_id: &str,
+    base_page: Option<&PageMeta>,
+    head_page: Option<&PageMeta>,
+    base_idx: &DocIndex<'_>,
+    head_idx: &DocIndex<'_>,
+    changes: &mut Vec<DiffChange>,
+) {
+    let target = format!("page:{page_id}");
+    match (base_page, head_page) {
+        (None, Some(hp)) => push_change(
+            changes,
+            DiffChange {
+                kind: DiffKind::Added,
+                node_id: target,
+                property: None,
+                before: None,
+                after: Some(page_summary_json(hp, head_idx)),
+            },
+        ),
+        (Some(bp), None) => push_change(
+            changes,
+            DiffChange {
+                kind: DiffKind::Removed,
+                node_id: target,
+                property: None,
+                before: Some(page_summary_json(bp, base_idx)),
+                after: None,
+            },
+        ),
+        (Some(bp), Some(hp)) => {
+            if bp.name != hp.name {
+                push_change(
+                    changes,
+                    DiffChange {
+                        kind: DiffKind::Renamed,
+                        node_id: target.clone(),
+                        property: Some("name".to_owned()),
+                        before: Some(to_normalized_json(&bp.name)),
+                        after: Some(to_normalized_json(&hp.name)),
+                    },
+                );
+            }
+            push_prop_change(
+                changes,
+                &target,
+                "background",
+                &bp.background,
+                &hp.background,
+            );
+
+            let b_roots: Vec<MergeEntityKey> = bp
+                .root_children
+                .iter()
+                .map(|id| base_idx.resolve_node_ref(id))
+                .collect();
+            let h_roots: Vec<MergeEntityKey> = hp
+                .root_children
+                .iter()
+                .map(|id| head_idx.resolve_node_ref(id))
+                .collect();
+            if common_subsequence_reordered(&b_roots, &h_roots) {
+                let b_root_labels: Vec<String> = b_roots.iter().map(ToString::to_string).collect();
+                let h_root_labels: Vec<String> = h_roots.iter().map(ToString::to_string).collect();
+                push_change(
+                    changes,
+                    DiffChange {
+                        kind: DiffKind::Reordered,
+                        node_id: target,
+                        property: Some("root_children".to_owned()),
+                        before: Some(to_normalized_json(&b_root_labels)),
+                        after: Some(to_normalized_json(&h_root_labels)),
+                    },
+                );
+            }
+        }
+        (None, None) => {}
+    }
+}
+
 fn diff_pages(base_idx: &DocIndex<'_>, head_idx: &DocIndex<'_>, changes: &mut Vec<DiffChange>) {
     let base_pages: BTreeMap<&str, &PageMeta> = base_idx
         .doc
@@ -206,78 +286,14 @@ fn diff_pages(base_idx: &DocIndex<'_>, head_idx: &DocIndex<'_>, changes: &mut Ve
         .collect();
 
     for page_id in all_page_ids {
-        let target = format!("page:{page_id}");
-        match (base_pages.get(page_id), head_pages.get(page_id)) {
-            (None, Some(hp)) => push_change(
-                changes,
-                DiffChange {
-                    kind: DiffKind::Added,
-                    node_id: target,
-                    property: None,
-                    before: None,
-                    after: Some(page_summary_json(hp, head_idx)),
-                },
-            ),
-            (Some(bp), None) => push_change(
-                changes,
-                DiffChange {
-                    kind: DiffKind::Removed,
-                    node_id: target,
-                    property: None,
-                    before: Some(page_summary_json(bp, base_idx)),
-                    after: None,
-                },
-            ),
-            (Some(bp), Some(hp)) => {
-                if bp.name != hp.name {
-                    push_change(
-                        changes,
-                        DiffChange {
-                            kind: DiffKind::Renamed,
-                            node_id: target.clone(),
-                            property: Some("name".to_owned()),
-                            before: Some(to_normalized_json(&bp.name)),
-                            after: Some(to_normalized_json(&hp.name)),
-                        },
-                    );
-                }
-                push_prop_change(
-                    changes,
-                    &target,
-                    "background",
-                    &bp.background,
-                    &hp.background,
-                );
-
-                let b_roots: Vec<MergeEntityKey> = bp
-                    .root_children
-                    .iter()
-                    .map(|id| base_idx.resolve_node_ref(id))
-                    .collect();
-                let h_roots: Vec<MergeEntityKey> = hp
-                    .root_children
-                    .iter()
-                    .map(|id| head_idx.resolve_node_ref(id))
-                    .collect();
-                if common_subsequence_reordered(&b_roots, &h_roots) {
-                    let b_root_labels: Vec<String> =
-                        b_roots.iter().map(ToString::to_string).collect();
-                    let h_root_labels: Vec<String> =
-                        h_roots.iter().map(ToString::to_string).collect();
-                    push_change(
-                        changes,
-                        DiffChange {
-                            kind: DiffKind::Reordered,
-                            node_id: target,
-                            property: Some("root_children".to_owned()),
-                            before: Some(to_normalized_json(&b_root_labels)),
-                            after: Some(to_normalized_json(&h_root_labels)),
-                        },
-                    );
-                }
-            }
-            (None, None) => {}
-        }
+        diff_page_entry(
+            page_id,
+            base_pages.get(page_id).copied(),
+            head_pages.get(page_id).copied(),
+            base_idx,
+            head_idx,
+            changes,
+        );
     }
 }
 
@@ -827,6 +843,86 @@ fn build_summary(changes: &[DiffChange]) -> String {
     parts.join(", ")
 }
 
+fn diff_node_entry(
+    key: &MergeEntityKey,
+    base_node: Option<&NodeRecord>,
+    head_node: Option<&NodeRecord>,
+    base_idx: &DocIndex<'_>,
+    head_idx: &DocIndex<'_>,
+    changes: &mut Vec<DiffChange>,
+) {
+    match (base_node, head_node) {
+        (None, Some(hn)) => push_change(
+            changes,
+            DiffChange {
+                kind: DiffKind::Added,
+                node_id: key.to_string(),
+                property: None,
+                before: None,
+                after: Some(node_summary_json(hn)),
+            },
+        ),
+        (Some(bn), None) => push_change(
+            changes,
+            DiffChange {
+                kind: DiffKind::Removed,
+                node_id: key.to_string(),
+                property: None,
+                before: Some(node_summary_json(bn)),
+                after: None,
+            },
+        ),
+        (Some(bn), Some(hn)) => {
+            diff_node_pair(key, bn, hn, base_idx, head_idx, changes);
+        }
+        (None, None) => {}
+    }
+}
+
+fn collect_subtree_ids(
+    doc: &AkDesignDocument,
+    root: Option<&NodeId>,
+) -> (Option<NodeId>, BTreeSet<NodeId>) {
+    let mut visited = BTreeSet::new();
+    let Some(root_id) = root else {
+        return (None, visited);
+    };
+
+    let mut stack = Vec::new();
+    let page_id = if let Some(page) = doc.pages.iter().find(|p| &p.id == root_id) {
+        stack.extend(page.root_children.iter().cloned());
+        Some(page.id.clone())
+    } else {
+        if doc.nodes.contains_key(root_id) {
+            stack.push(root_id.clone());
+        }
+        None
+    };
+
+    while let Some(id) = stack.pop() {
+        let Some(node) = doc.nodes.get(&id) else {
+            continue;
+        };
+        if !visited.insert(id) {
+            continue;
+        }
+        stack.extend(node.children.iter().cloned());
+    }
+
+    (page_id, visited)
+}
+
+fn finalize_report(mut changes: Vec<DiffChange>) -> DiffReport {
+    changes.sort_by(|a, b| {
+        a.node_id
+            .cmp(&b.node_id)
+            .then_with(|| kind_rank(a.kind).cmp(&kind_rank(b.kind)))
+            .then_with(|| a.property.as_deref().cmp(&b.property.as_deref()))
+    });
+    let summary = build_summary(&changes);
+    DiffReport { changes, summary }
+}
+
 pub fn diff_documents(base: &AkDesignDocument, head: &AkDesignDocument) -> DiffReport {
     let mut base_norm = base.clone();
     base_norm.normalize();
@@ -869,46 +965,103 @@ pub fn diff_documents(base: &AkDesignDocument, head: &AkDesignDocument) -> DiffR
         .chain(head_idx.node_by_key.keys())
         .collect();
     for key in all_node_keys {
-        match (base_idx.node_by_key.get(key), head_idx.node_by_key.get(key)) {
-            (None, Some(hn)) => push_change(
-                &mut changes,
-                DiffChange {
-                    kind: DiffKind::Added,
-                    node_id: key.to_string(),
-                    property: None,
-                    before: None,
-                    after: Some(node_summary_json(hn)),
-                },
-            ),
-            (Some(bn), None) => push_change(
-                &mut changes,
-                DiffChange {
-                    kind: DiffKind::Removed,
-                    node_id: key.to_string(),
-                    property: None,
-                    before: Some(node_summary_json(bn)),
-                    after: None,
-                },
-            ),
-            (Some(bn), Some(hn)) => {
-                diff_node_pair(key, bn, hn, &base_idx, &head_idx, &mut changes);
-            }
-            (None, None) => {}
-        }
+        diff_node_entry(
+            key,
+            base_idx.node_by_key.get(key).copied(),
+            head_idx.node_by_key.get(key).copied(),
+            &base_idx,
+            &head_idx,
+            &mut changes,
+        );
     }
 
     diff_tokens_and_styles(&base_norm, &head_norm, &mut changes);
     diff_code_connect(&base_norm, &head_norm, &mut changes);
 
-    changes.sort_by(|a, b| {
-        a.node_id
-            .cmp(&b.node_id)
-            .then_with(|| kind_rank(a.kind).cmp(&kind_rank(b.kind)))
-            .then_with(|| a.property.as_deref().cmp(&b.property.as_deref()))
-    });
+    finalize_report(changes)
+}
 
-    let summary = build_summary(&changes);
-    DiffReport { changes, summary }
+pub fn diff_document_subtrees(
+    base: &AkDesignDocument,
+    head: &AkDesignDocument,
+    base_root: Option<&NodeId>,
+    head_root: Option<&NodeId>,
+) -> DiffReport {
+    if base_root.is_none() && head_root.is_none() {
+        return diff_documents(base, head);
+    }
+
+    let mut base_norm = base.clone();
+    base_norm.normalize();
+    let mut head_norm = head.clone();
+    head_norm.normalize();
+
+    let (base_page_id, base_ids) = collect_subtree_ids(&base_norm, base_root);
+    let (head_page_id, head_ids) = collect_subtree_ids(&head_norm, head_root);
+
+    let ambiguous_source_ids = collect_ambiguous_source_ids(&[&base_norm, &head_norm]);
+    let base_idx = DocIndex::build(&base_norm, &ambiguous_source_ids);
+    let head_idx = DocIndex::build(&head_norm, &ambiguous_source_ids);
+
+    let mut changes = Vec::new();
+
+    let mut scoped_page_ids: BTreeSet<&str> = BTreeSet::new();
+    if let Some(pid) = &base_page_id {
+        scoped_page_ids.insert(pid.as_str());
+    }
+    if let Some(pid) = &head_page_id {
+        scoped_page_ids.insert(pid.as_str());
+    }
+    for page_id in scoped_page_ids {
+        let base_page = base_page_id
+            .as_ref()
+            .filter(|id| id.as_str() == page_id)
+            .and_then(|_| base_norm.pages.iter().find(|p| p.id.as_str() == page_id));
+        let head_page = head_page_id
+            .as_ref()
+            .filter(|id| id.as_str() == page_id)
+            .and_then(|_| head_norm.pages.iter().find(|p| p.id.as_str() == page_id));
+        diff_page_entry(
+            page_id,
+            base_page,
+            head_page,
+            &base_idx,
+            &head_idx,
+            &mut changes,
+        );
+    }
+
+    let base_scoped_keys: BTreeSet<&MergeEntityKey> = base_ids
+        .iter()
+        .filter_map(|id| base_idx.stable_key_by_id.get(id))
+        .collect();
+    let head_scoped_keys: BTreeSet<&MergeEntityKey> = head_ids
+        .iter()
+        .filter_map(|id| head_idx.stable_key_by_id.get(id))
+        .collect();
+    let scoped_keys: BTreeSet<&MergeEntityKey> =
+        base_scoped_keys.union(&head_scoped_keys).copied().collect();
+
+    for key in scoped_keys {
+        let base_node = base_scoped_keys
+            .contains(key)
+            .then(|| base_idx.node_by_key.get(key).copied())
+            .flatten();
+        let head_node = head_scoped_keys
+            .contains(key)
+            .then(|| head_idx.node_by_key.get(key).copied())
+            .flatten();
+        diff_node_entry(
+            key,
+            base_node,
+            head_node,
+            &base_idx,
+            &head_idx,
+            &mut changes,
+        );
+    }
+
+    finalize_report(changes)
 }
 
 pub fn format_diff_json(report: &DiffReport) -> DesignResult<String> {

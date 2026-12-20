@@ -1,0 +1,273 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{DesignError, DesignResult};
+use crate::fs::{FileDigest, WorkspaceFs};
+use crate::ir::CompiledFigArtifact;
+use crate::limits::MAX_PROJECT_FILES;
+
+const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const DEFAULT_WATCH_EXTENSIONS: &[&str] = &[
+    ".akdesign",
+    ".toml",
+    ".json",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".webp",
+];
+const DEFAULT_IGNORE_DIRS: &[&str] = &[".akort", ".git", "target", "node_modules"];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchConfig {
+    pub entrypoint: String,
+    pub poll_interval: Duration,
+    pub max_files: usize,
+    pub watch_extensions: Vec<String>,
+    pub ignore_dirs: Vec<String>,
+}
+
+impl Default for WatchConfig {
+    fn default() -> Self {
+        Self {
+            entrypoint: String::new(),
+            poll_interval: DEFAULT_POLL_INTERVAL,
+            max_files: MAX_PROJECT_FILES,
+            watch_extensions: DEFAULT_WATCH_EXTENSIONS
+                .iter()
+                .map(|ext| (*ext).to_owned())
+                .collect(),
+            ignore_dirs: DEFAULT_IGNORE_DIRS
+                .iter()
+                .map(|dir| (*dir).to_owned())
+                .collect(),
+        }
+    }
+}
+
+impl WatchConfig {
+    pub fn new(entrypoint: impl Into<String>) -> Self {
+        Self {
+            entrypoint: entrypoint.into(),
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchChanges {
+    pub added: Vec<String>,
+    pub modified: Vec<String>,
+    pub removed: Vec<String>,
+}
+
+impl WatchChanges {
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.modified.is_empty() && self.removed.is_empty()
+    }
+
+    pub fn all_paths(&self) -> Vec<String> {
+        let mut paths: Vec<String> = self
+            .added
+            .iter()
+            .chain(self.modified.iter())
+            .chain(self.removed.iter())
+            .cloned()
+            .collect();
+        paths.sort();
+        paths.dedup();
+        paths
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchTickResult {
+    pub changes: WatchChanges,
+    pub artifact: Option<CompiledFigArtifact>,
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkspaceWatcher {
+    config: WatchConfig,
+    snapshot: BTreeMap<String, FileDigest>,
+}
+
+impl WorkspaceWatcher {
+    pub fn new(fs: &dyn WorkspaceFs, config: WatchConfig) -> DesignResult<Self> {
+        let snapshot = scan_workspace(fs, &config)?;
+        Ok(Self { config, snapshot })
+    }
+
+    pub fn config(&self) -> &WatchConfig {
+        &self.config
+    }
+
+    pub fn snapshot(&self) -> &BTreeMap<String, FileDigest> {
+        &self.snapshot
+    }
+
+    fn scan_diff(
+        &self,
+        fs: &dyn WorkspaceFs,
+    ) -> DesignResult<(WatchChanges, BTreeMap<String, FileDigest>)> {
+        let next = scan_workspace(fs, &self.config)?;
+        let mut added = Vec::new();
+        let mut modified = Vec::new();
+        let mut removed = Vec::new();
+
+        for (path, digest) in &next {
+            match self.snapshot.get(path) {
+                None => added.push(path.clone()),
+                Some(prev) if prev != digest => modified.push(path.clone()),
+                Some(_) => {}
+            }
+        }
+        for path in self.snapshot.keys() {
+            if !next.contains_key(path) {
+                removed.push(path.clone());
+            }
+        }
+
+        Ok((
+            WatchChanges {
+                added,
+                modified,
+                removed,
+            },
+            next,
+        ))
+    }
+
+    pub fn poll_changes(&mut self, fs: &dyn WorkspaceFs) -> DesignResult<WatchChanges> {
+        let (changes, next) = self.scan_diff(fs)?;
+        self.snapshot = next;
+        Ok(changes)
+    }
+
+    pub fn poll_and_recompile<F, C>(
+        &mut self,
+        fs: &dyn WorkspaceFs,
+        mut compile_fn: F,
+        mut on_recompile: Option<C>,
+    ) -> DesignResult<WatchTickResult>
+    where
+        F: FnMut(&WatchChanges) -> DesignResult<CompiledFigArtifact>,
+        C: FnMut(&WatchChanges, &CompiledFigArtifact) -> DesignResult<()>,
+    {
+        let (changes, next) = self.scan_diff(fs)?;
+        if !changes.is_empty() {
+            let artifact = compile_fn(&changes)?;
+            if let Some(cb) = on_recompile.as_mut() {
+                cb(&changes, &artifact)?;
+            }
+            self.snapshot = next;
+            Ok(WatchTickResult {
+                changes,
+                artifact: Some(artifact),
+            })
+        } else {
+            self.snapshot = next;
+            Ok(WatchTickResult {
+                changes,
+                artifact: None,
+            })
+        }
+    }
+
+    pub fn run_bounded<F, C>(
+        &mut self,
+        fs: &dyn WorkspaceFs,
+        max_ticks: usize,
+        mut compile_fn: F,
+        mut on_recompile: Option<C>,
+    ) -> DesignResult<Vec<WatchTickResult>>
+    where
+        F: FnMut(&WatchChanges) -> DesignResult<CompiledFigArtifact>,
+        C: FnMut(&WatchChanges, &CompiledFigArtifact) -> DesignResult<()>,
+    {
+        let mut results = Vec::new();
+        for tick in 0..max_ticks {
+            let result = self.poll_and_recompile(fs, &mut compile_fn, on_recompile.as_mut())?;
+            results.push(result);
+            if tick + 1 < max_ticks && !self.config.poll_interval.is_zero() {
+                std::thread::sleep(self.config.poll_interval);
+            }
+        }
+        Ok(results)
+    }
+}
+
+fn should_ignore_dir(rel_path: &str, ignore_dirs: &[String]) -> bool {
+    rel_path
+        .split('/')
+        .any(|seg| !seg.is_empty() && ignore_dirs.iter().any(|ignored| ignored == seg))
+}
+
+fn matches_watch_extension(rel_path: &str, watch_extensions: &[String]) -> bool {
+    if watch_extensions.is_empty() {
+        return true;
+    }
+    let path_bytes = rel_path.as_bytes();
+    watch_extensions.iter().any(|ext| {
+        let ext_bytes = ext.as_bytes();
+        path_bytes.len() >= ext_bytes.len()
+            && path_bytes[path_bytes.len() - ext_bytes.len()..].eq_ignore_ascii_case(ext_bytes)
+    })
+}
+
+fn scan_workspace(
+    fs: &dyn WorkspaceFs,
+    config: &WatchConfig,
+) -> DesignResult<BTreeMap<String, FileDigest>> {
+    let mut snapshot = BTreeMap::new();
+    let mut visited_dirs = BTreeSet::new();
+    let mut stack = vec![String::new()];
+
+    while let Some(dir) = stack.pop() {
+        if !visited_dirs.insert(dir.clone()) {
+            continue;
+        }
+        let entries = match fs.list_dir(&dir) {
+            Ok(entries) => entries,
+            Err(DesignError::NotFound(_)) if !dir.is_empty() => continue,
+            Err(err) => return Err(err),
+        };
+        for entry in entries {
+            if entry.is_dir {
+                if !should_ignore_dir(&entry.rel_path, &config.ignore_dirs) {
+                    stack.push(entry.rel_path);
+                }
+                continue;
+            }
+            if let Some((parent, _)) = entry.rel_path.rsplit_once('/')
+                && should_ignore_dir(parent, &config.ignore_dirs)
+            {
+                continue;
+            }
+            if !matches_watch_extension(&entry.rel_path, &config.watch_extensions) {
+                continue;
+            }
+            if snapshot.contains_key(&entry.rel_path) {
+                continue;
+            }
+            if snapshot.len() >= config.max_files {
+                return Err(DesignError::LimitExceeded {
+                    limit: "MAX_PROJECT_FILES",
+                    actual: snapshot.len().saturating_add(1) as u64,
+                    max: config.max_files as u64,
+                });
+            }
+            match fs.stat_digest(&entry.rel_path) {
+                Ok(digest) => {
+                    snapshot.insert(entry.rel_path, digest);
+                }
+                Err(DesignError::NotFound(_)) => continue,
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    Ok(snapshot)
+}

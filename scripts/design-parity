@@ -1,0 +1,37 @@
+#!/usr/bin/env sh
+set -eu
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
+
+if [ -n "${AKORT_DESIGN_BIN:-}" ]; then
+    case "$AKORT_DESIGN_BIN" in
+        */*)
+            if [ -f "$AKORT_DESIGN_BIN" ] && [ -x "$AKORT_DESIGN_BIN" ]; then
+                BIN=$AKORT_DESIGN_BIN
+            else
+                printf '%s\n' "design-parity: AKORT_DESIGN_BIN is not an executable file: $AKORT_DESIGN_BIN" >&2
+                exit 127
+            fi
+            ;;
+        *)
+            if RESOLVED=$(command -v -- "$AKORT_DESIGN_BIN" 2>/dev/null) && [ -f "$RESOLVED" ] && [ -x "$RESOLVED" ]; then
+                BIN=$RESOLVED
+            else
+                printf '%s\n' "design-parity: AKORT_DESIGN_BIN not found or not executable: $AKORT_DESIGN_BIN" >&2
+                exit 127
+            fi
+            ;;
+    esac
+elif [ -f "$REPO_ROOT/target/release/akort-design" ] && [ -x "$REPO_ROOT/target/release/akort-design" ]; then
+    BIN="$REPO_ROOT/target/release/akort-design"
+elif [ -f "$REPO_ROOT/target/debug/akort-design" ] && [ -x "$REPO_ROOT/target/debug/akort-design" ]; then
+    BIN="$REPO_ROOT/target/debug/akort-design"
+elif RESOLVED=$(command -v -- akort-design 2>/dev/null) && [ -f "$RESOLVED" ] && [ -x "$RESOLVED" ]; then
+    BIN=$RESOLVED
+else
+    printf '%s\n' "design-parity: could not find akort-design binary (checked AKORT_DESIGN_BIN, target/release/akort-design, target/debug/akort-design, and PATH)" >&2
+    exit 127
+fi
+
+exec "$BIN" parity "$@"

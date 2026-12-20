@@ -878,6 +878,8 @@ fn format_node(
     }
     if let Some(vec_data) = &node.vector {
         if vec_data.path_commands.is_empty()
+            && vec_data.path_winding_rules.is_empty()
+            && vec_data.stroke_path_commands.is_empty()
             && vec_data.winding_rule.is_none()
             && vec_data.network_blob_index.is_none()
             && vec_data.fill_geometry_blobs.is_empty()
@@ -889,6 +891,32 @@ fn format_node(
         } else if !vec_data.path_commands.is_empty() {
             out.push_str(" paths=[");
             for (i, cmd) in vec_data.path_commands.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                let _ = write!(out, "\"{}\"", escape_str(cmd));
+            }
+            out.push(']');
+        }
+        if !vec_data.path_winding_rules.is_empty() {
+            out.push_str(" path-windings=[");
+            for (i, rule) in vec_data.path_winding_rules.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                let _ = write!(out, "\"{}\"", escape_str(rule));
+            }
+            out.push(']');
+        }
+        if vec_data.stroke_path_commands.len() == 1 {
+            let _ = write!(
+                out,
+                " stroke-path=\"{}\"",
+                escape_str(&vec_data.stroke_path_commands[0])
+            );
+        } else if !vec_data.stroke_path_commands.is_empty() {
+            out.push_str(" stroke-paths=[");
+            for (i, cmd) in vec_data.stroke_path_commands.iter().enumerate() {
                 if i > 0 {
                     out.push_str(", ");
                 }

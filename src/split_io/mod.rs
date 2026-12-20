@@ -53,8 +53,7 @@ fn compute_baseline_digests_inner(
         canonical.order_key = String::new();
         canonical.wire_guid = None;
         canonical.source_id = None;
-        if let Some(vec_data) = &mut canonical.vector {
-            // Derived during .fig import (not emitted to .akdesign); clear to avoid spurious invalidation.
+        if !canonicalize_refs && let Some(vec_data) = &mut canonical.vector {
             vec_data.path_winding_rules.clear();
             vec_data.stroke_path_commands.clear();
         }
@@ -117,6 +116,20 @@ fn compute_baseline_digests_inner(
             {
                 canonicalize_token_ref_str(tok, &doc.collections);
             }
+        } else if canonical_style.kind == crate::ir::SharedStyleKind::Text
+            && canonical_style.paints.is_empty()
+            && let Some(ts) = &canonical_style.text_style
+            && let Some(color) = ts.color
+        {
+            canonical_style.paints.push(Paint {
+                visible: true,
+                opacity: 1.0,
+                blend_mode: crate::ir::BlendMode::Normal,
+                kind: PaintKind::Solid {
+                    color,
+                    token_ref: ts.color_token.clone(),
+                },
+            });
         }
         canonical_style.normalize();
         styles.insert(style_name.clone(), sha256_canonical_json(&canonical_style));

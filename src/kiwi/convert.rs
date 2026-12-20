@@ -19,10 +19,11 @@ use crate::ir::{
     InstanceOverride, Justify, LayoutMode, LetterSpacing, LineHeight, ListStyle, MaskKind, NodeId,
     NodeKind, NodeRecord, OccurrenceId, OverrideValue, Padding, PageMeta, Paint, PaintKind,
     PluginDataRecord, PreparedRenderData, PreservedFigData, RawBlobRef, SavedLayoutGeometry,
-    ShapedText, SharedStyle, SharedStyleKind, SizingMode, SourceId, Stroke, StrokeAlign, StrokeCap,
-    StrokeJoin, StrokeWeights, TextAlign, TextAlignVertical, TextAutoResize, TextCase, TextData,
-    TextDecoration, TextRun, TextStyle, Transform2D, VariableBindings, VariableCollection,
-    VariableDef, VariableMode, VariableType, VariableValue, VectorData, WireGuid, normalize_f32,
+    ShapedText, SharedPreservedFigData, SharedStyle, SharedStyleKind, SizingMode, SourceId, Stroke,
+    StrokeAlign, StrokeCap, StrokeJoin, StrokeWeights, TextAlign, TextAlignVertical,
+    TextAutoResize, TextCase, TextData, TextDecoration, TextRun, TextStyle, Transform2D,
+    VariableBindings, VariableCollection, VariableDef, VariableMode, VariableType, VariableValue,
+    VectorData, WireGuid, normalize_f32,
 };
 use crate::kiwi::schema_table::{
     KiwiFieldType, KiwiSchema, KiwiValue, decode_binary_schema_with_budget,
@@ -38,6 +39,7 @@ use crate::kiwi::wire::{
 use crate::layout::{build_local_transform2d, compose_transform2d};
 use crate::limits::{
     MAX_FIG_INPUT_BYTES, MAX_NODE_CHANGES, MemoryReservation, RequestMemoryBudget,
+    ReservationHandle,
 };
 use crate::split_io::populate_baseline_digests;
 
@@ -813,8 +815,19 @@ fn decode_vector_network_blob_inner(
     };
 
     const PER_CMD_SCRATCH_BYTES: usize = 96;
+    if num_regions
+        .checked_mul(8)
+        .and_then(|b| pos.checked_add(b))
+        .is_none_or(|end| end > blob.len())
+    {
+        return Ok(None);
+    }
+    let fill_regions_backing = num_regions
+        .checked_mul(std::mem::size_of::<(String, String)>())
+        .ok_or_else(limit_overflow)?;
+    reserve_additional(budget, retained_res, fill_regions_backing)?;
     let mut used_in_region = vec![false; segments.len()];
-    let mut fill_regions = Vec::new();
+    let mut fill_regions = Vec::with_capacity(num_regions);
     for _ in 0..num_regions {
         let Some(wr) = read_u32(blob, &mut pos) else {
             return Ok(None);
@@ -822,7 +835,7 @@ fn decode_vector_network_blob_inner(
         let Some(num_loops) = read_u32(blob, &mut pos).map(|v| v as usize) else {
             return Ok(None);
         };
-        let wr_str = if wr == 0 { "ODD" } else { "NONZERO" }.to_owned();
+        let wr_lit = if wr == 0 { "ODD" } else { "NONZERO" };
         let mut region_scratch_res = budget.try_reserve(0)?;
         let mut parts = Vec::new();
         for _ in 0..num_loops {
@@ -888,12 +901,25 @@ fn decode_vector_network_blob_inner(
                 .try_fold(0usize, usize::checked_add)
                 .and_then(|n| n.checked_add(parts.len().saturating_sub(1)))
                 .ok_or_else(limit_overflow)?;
-            let retained_add = joined_len
-                .checked_add(wr_str.len())
-                .and_then(|n| n.checked_add(std::mem::size_of::<(String, String)>()))
+            let pre_retained = joined_len
+                .checked_add(wr_lit.len())
                 .ok_or_else(limit_overflow)?;
-            reserve_additional(budget, retained_res, retained_add)?;
-            let path_str = parts.join(" ");
+            reserve_additional(budget, retained_res, pre_retained)?;
+            let mut path_str = String::with_capacity(joined_len);
+            for (i, part) in parts.iter().enumerate() {
+                if i > 0 {
+                    path_str.push(' ');
+                }
+                path_str.push_str(part);
+            }
+            let wr_str = String::from(wr_lit);
+            let actual_retained = path_str
+                .capacity()
+                .checked_add(wr_str.capacity())
+                .ok_or_else(limit_overflow)?;
+            if actual_retained > pre_retained {
+                reserve_additional(budget, retained_res, actual_retained - pre_retained)?;
+            }
             fill_regions.push((wr_str, path_str));
         }
         drop(parts);
@@ -925,11 +951,25 @@ fn decode_vector_network_blob_inner(
                 .try_fold(0usize, usize::checked_add)
                 .and_then(|n| n.checked_add(parts.len().saturating_sub(1)))
                 .ok_or_else(limit_overflow)?;
-            let retained_add = joined_len
+            let pre_retained = joined_len
                 .checked_add(std::mem::size_of::<String>())
                 .ok_or_else(limit_overflow)?;
-            reserve_additional(budget, retained_res, retained_add)?;
-            stroke_paths.push(parts.join(" "));
+            reserve_additional(budget, retained_res, pre_retained)?;
+            let mut path_str = String::with_capacity(joined_len);
+            for (i, part) in parts.iter().enumerate() {
+                if i > 0 {
+                    path_str.push(' ');
+                }
+                path_str.push_str(part);
+            }
+            let actual_retained = path_str
+                .capacity()
+                .checked_add(std::mem::size_of::<String>())
+                .ok_or_else(limit_overflow)?;
+            if actual_retained > pre_retained {
+                reserve_additional(budget, retained_res, actual_retained - pre_retained)?;
+            }
+            stroke_paths = vec![path_str];
         }
         drop(parts);
         drop(stroke_scratch_res);
@@ -3500,16 +3540,23 @@ fn project_node_record_from_nc(
                 path_winding_rules = fg_rules;
             }
         }
-        let stroke_geometry_blobs: Vec<u32> = nc
-            .field("strokeGeometry")
-            .and_then(KiwiValue::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|p| p.field("commandsBlob").and_then(KiwiValue::as_u32))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let mut stroke_geometry_blobs = Vec::new();
+        if let Some(sg) = nc.field("strokeGeometry").and_then(KiwiValue::as_array) {
+            for p in sg {
+                if let Some(bidx) = p.field("commandsBlob").and_then(KiwiValue::as_u32) {
+                    stroke_geometry_blobs.push(bidx);
+                    if let Some(blob) = blobs.get(bidx as usize)
+                        && let Some(cmd) = decode_commands_blob(blob)
+                    {
+                        stroke_path_commands.push(cmd);
+                    }
+                }
+            }
+        }
         if path_commands.is_empty()
+            && stroke_path_commands.is_empty()
+            && fill_geometry_blobs.is_empty()
+            && stroke_geometry_blobs.is_empty()
             && let Some(net_idx) = network_blob_index
             && let Some(blob) = blobs.get(net_idx as usize)
         {
@@ -3527,19 +3574,38 @@ fn project_node_record_from_nc(
                 retained_vector_res,
             )? {
                 if !net.fill_regions.is_empty() {
-                    if winding_rule.is_none() {
-                        winding_rule = Some(net.fill_regions[0].0.clone());
-                    }
-                    if net.fill_regions.len() > 1
+                    let region_count = net.fill_regions.len();
+                    let has_mixed_winding = region_count > 1
                         && net
                             .fill_regions
                             .iter()
-                            .any(|(w, _)| w != &net.fill_regions[0].0)
-                    {
-                        path_winding_rules =
-                            net.fill_regions.iter().map(|(w, _)| w.clone()).collect();
+                            .any(|(w, _)| w != &net.fill_regions[0].0);
+                    let unpack_vecs = if has_mixed_winding { 2_usize } else { 1_usize };
+                    let unpack_scratch_bytes = region_count
+                        .checked_mul(unpack_vecs)
+                        .and_then(|n| n.checked_mul(std::mem::size_of::<String>()))
+                        .ok_or_else(|| DesignError::LimitExceeded {
+                            limit: "MAX_PEAK_REQUEST_BYTES",
+                            actual: u64::MAX,
+                            max: budget.limit_bytes() as u64,
+                        })?;
+                    let unpack_scratch_res = budget.try_reserve(unpack_scratch_bytes)?;
+                    path_commands = Vec::with_capacity(region_count);
+                    if has_mixed_winding {
+                        path_winding_rules = Vec::with_capacity(region_count);
                     }
-                    path_commands = net.fill_regions.into_iter().map(|(_, p)| p).collect();
+                    for (w, p) in net.fill_regions {
+                        path_commands.push(p);
+                        if has_mixed_winding {
+                            if winding_rule.is_none() {
+                                winding_rule = Some(w.clone());
+                            }
+                            path_winding_rules.push(w);
+                        } else if winding_rule.is_none() {
+                            winding_rule = Some(w);
+                        }
+                    }
+                    drop(unpack_scratch_res);
                     if stroke_geometry_blobs.is_empty() && !net.stroke_paths.is_empty() {
                         stroke_path_commands = net.stroke_paths;
                     }
@@ -4617,7 +4683,10 @@ pub fn import_fig_with_budget(
     }
 
     populate_baseline_digests(&mut preserved, &doc);
-    doc.preserved = Some(preserved.into());
+    doc.preserved = Some(SharedPreservedFigData::with_budget_guard(
+        preserved,
+        ReservationHandle::from_reservation(preserved_reservation),
+    ));
     assets.attach_reservation(media_reservation);
     Ok((doc, assets))
 }
@@ -7306,7 +7375,11 @@ pub fn compile_fig_with_budget(
 
                 // Vector geometry
                 if let Some(vec_data) = &node.vector {
-                    if let Some(net_idx) = vec_data.network_blob_index {
+                    let emit_vector_network_blob = !vec_data.fill_geometry_blobs.is_empty()
+                        || !vec_data.stroke_geometry_blobs.is_empty()
+                        || (vec_data.path_commands.is_empty()
+                            && vec_data.stroke_path_commands.is_empty());
+                    if emit_vector_network_blob && let Some(net_idx) = vec_data.network_blob_index {
                         let mut vd = BTreeMap::new();
                         vd.insert("vectorNetworkBlob".to_owned(), KiwiValue::Uint(net_idx));
                         let norm_size = preserved

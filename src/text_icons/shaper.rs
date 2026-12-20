@@ -2492,47 +2492,99 @@ fn shape_and_layout_paragraph(
         && mw > 0.0
     {
         let db = font_system.db();
-        let mut worst_opsz_line_w: Option<f32> = None;
-        for line in &layout_lines {
-            let opsz_dx = estimate_layout_line_opsz_delta(db, &line.glyphs);
-            if opsz_dx <= 0.0 {
+        let mut wrap_w = mw;
+        let mut low_w: Option<f32> = None;
+        let mut high_w: Option<f32> = None;
+        let mut best: Option<(f32, Vec<LayoutLine>)> = None;
+        let mut current_overflows = false;
+        for iter in 0..=4 {
+            let mut worst_overflow_w: Option<f32> = None;
+            let mut base_w_sum = 0.0_f32;
+            let mut opsz_w_sum = 0.0_f32;
+            for line in &layout_lines {
+                let opsz_dx = estimate_layout_line_opsz_delta(db, &line.glyphs);
+                let adjusted_w = (line.w + opsz_dx).max(0.0);
+                base_w_sum += line.w.max(0.0);
+                opsz_w_sum += adjusted_w;
+                if adjusted_w > mw + 0.5 && line_has_wrappable_breakpoint(line_str, &line.glyphs) {
+                    worst_overflow_w =
+                        Some(worst_overflow_w.map_or(adjusted_w, |w| w.max(adjusted_w)));
+                }
+            }
+            if let Some(worst_w) = worst_overflow_w {
+                current_overflows = true;
+                high_w = Some(high_w.map_or(wrap_w, |h| h.min(wrap_w)));
+                if iter == 4 {
+                    break;
+                }
+                let ratio = (mw / worst_w).clamp(0.5, 0.995);
+                let next_w = if let Some(lo) = low_w {
+                    (lo + wrap_w) * 0.5
+                } else {
+                    (wrap_w * ratio).max(1.0)
+                };
+                if (next_w - wrap_w).abs() < 0.25 {
+                    break;
+                }
+                wrap_w = next_w;
+                layout_lines = shape_line.layout(
+                    opts.font_size,
+                    Some(wrap_w),
+                    opts.wrap,
+                    Some(opts.align),
+                    None,
+                    Hinting::Disabled,
+                );
                 continue;
             }
-            let adjusted_w = line.w + opsz_dx;
-            if adjusted_w <= mw + 0.5 {
+            current_overflows = false;
+            low_w = Some(low_w.map_or(wrap_w, |l| l.max(wrap_w)));
+            if iter == 4 {
+                break;
+            }
+            if layout_lines.len() > 1 && base_w_sum > 1.0 && opsz_w_sum < base_w_sum - 0.25 {
+                let scale = (opsz_w_sum / base_w_sum).clamp(0.5, 0.999);
+                let target_w = (mw / scale).min(mw * 2.0);
+                let next_w = if let Some(hi) = high_w {
+                    (wrap_w + hi) * 0.5
+                } else {
+                    target_w
+                };
+                if next_w <= wrap_w + 0.25 {
+                    break;
+                }
+                best = Some((wrap_w, layout_lines));
+                wrap_w = next_w;
+                layout_lines = shape_line.layout(
+                    opts.font_size,
+                    Some(wrap_w),
+                    opts.wrap,
+                    Some(opts.align),
+                    None,
+                    Hinting::Disabled,
+                );
                 continue;
             }
-            if line_has_wrappable_breakpoint(line_str, &line.glyphs) {
-                worst_opsz_line_w =
-                    Some(worst_opsz_line_w.map_or(adjusted_w, |w| w.max(adjusted_w)));
-            }
+            break;
         }
-        if let Some(worst_w) = worst_opsz_line_w {
-            let ratio = (mw / worst_w).clamp(0.5, 0.995);
-            let wrap_w = (mw * ratio).max(1.0);
-            layout_lines = shape_line.layout(
-                opts.font_size,
-                Some(wrap_w),
-                opts.wrap,
-                Some(opts.align),
-                None,
-                Hinting::Disabled,
-            );
-            let width_diff = mw - wrap_w;
-            if width_diff.abs() > 1e-5 {
-                let line_count = layout_lines.len();
-                for (li, line) in layout_lines.iter_mut().enumerate() {
-                    let is_last = li + 1 == line_count;
-                    let align_shift = match opts.align {
-                        Align::Right => width_diff,
-                        Align::Center => width_diff * 0.5,
-                        Align::Justified if is_last && rtl => width_diff,
-                        _ => 0.0,
-                    };
-                    if align_shift != 0.0 {
-                        for g in &mut line.glyphs {
-                            g.x += align_shift;
-                        }
+        if current_overflows && let Some((best_w, best_lines)) = best {
+            wrap_w = best_w;
+            layout_lines = best_lines;
+        }
+        let width_diff = mw - wrap_w;
+        if width_diff.abs() > 1e-5 {
+            let line_count = layout_lines.len();
+            for (li, line) in layout_lines.iter_mut().enumerate() {
+                let is_last = li + 1 == line_count;
+                let align_shift = match opts.align {
+                    Align::Right => width_diff,
+                    Align::Center => width_diff * 0.5,
+                    Align::Justified if is_last && rtl => width_diff,
+                    _ => 0.0,
+                };
+                if align_shift != 0.0 {
+                    for g in &mut line.glyphs {
+                        g.x += align_shift;
                     }
                 }
             }

@@ -16,7 +16,7 @@ use akort_design::error::DesignError;
 use akort_design::fs::{JailedFs, WorkspaceFs};
 use akort_design::ir::{
     AkDesignDocument, AssetStore, EditPlan, FilePrecondition, NodeRecord, PaintKind, ParseMode,
-    PlannedFileWrite,
+    PlannedFileWrite, RgbaImage,
 };
 use akort_design::kiwi::{compile_fig_with_budget, import_fig_with_budget};
 use akort_design::lang::parse_source;
@@ -26,6 +26,7 @@ use akort_design::mcp::{
     JSONRPC_INVALID_PARAMS, JSONRPC_METHOD_NOT_FOUND, MCP_PROTOCOL_VERSION,
     STANDALONE_TOKEN_BUDGET, estimate_tokens,
 };
+use akort_design::raster::encode_rgba_png_deterministic;
 use base64::Engine as _;
 use image::{ExtendedColorType, ImageEncoder as _, codecs::png::PngEncoder};
 use serde_json::{Value, json};
@@ -325,21 +326,43 @@ fn make_solid_png(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
     encode_rgba_png(w, h, &raw)
 }
 
-fn make_high_entropy_png(w: u32, h: u32) -> Vec<u8> {
+fn make_borderline_wire_cap_png(side: u32) -> Vec<u8> {
+    let total = (side as usize) * (side as usize);
+    let max_raw = MAX_MCP_RESPONSE_BYTES / 4 * 3;
+    let (min_raw, target) = (max_raw - 190, max_raw - 96);
     let mut s = 0x9E37_79B9_7F4A_7C15_u64;
-    let mut raw = vec![0u8; (w as usize) * (h as usize) * 4];
-    for px in raw.as_chunks_mut::<4>().0 {
+    let mut noise = vec![0u8; total * 4];
+    for px in noise.as_chunks_mut::<4>().0 {
         s ^= s << 13;
         s ^= s >> 7;
         s ^= s << 17;
-        px.copy_from_slice(&[
-            (s & 0xFF) as u8,
-            ((s >> 8) & 0xFF) as u8,
-            ((s >> 16) & 0xFF) as u8,
-            255,
-        ]);
+        px.copy_from_slice(&[s as u8, (s >> 8) as u8, (s >> 16) as u8, 255]);
     }
-    encode_rgba_png(w, h, &raw)
+    let solid = [17u8, 24, 39, 255];
+    let (mut lo, mut hi, mut k) = (0usize, total, (target / 3).min(total));
+    for _ in 0..24 {
+        let mut pixels = solid.repeat(total);
+        pixels[..k * 4].copy_from_slice(&noise[..k * 4]);
+        let png = encode_rgba_png_deterministic(&RgbaImage {
+            width: side,
+            height: side,
+            pixels,
+            budget_guard: Default::default(),
+        })
+        .expect("encode deterministic PNG");
+        if (min_raw..=max_raw).contains(&png.len()) {
+            return png;
+        }
+        if png.len() < min_raw {
+            lo = (k + 1).min(total);
+        } else {
+            hi = k.saturating_sub(1);
+        }
+        let step = (target as isize - png.len() as isize) / 3;
+        let est = (k as isize + step).clamp(lo.min(hi) as isize, lo.max(hi) as isize) as usize;
+        k = if est == k { (lo + hi) / 2 } else { est };
+    }
+    panic!("failed to tune borderline PNG into [{min_raw}, {max_raw}]");
 }
 
 fn compile_fig(src: &str) -> Vec<u8> {
@@ -403,24 +426,17 @@ fn e2e_mcp_stdio_full_lifecycle_errors_and_screenshot_wire_cap() {
         b"design \"Small\" version=1 {\n  artboard \"Small\" id=\"small\" w=64 h=64 fill=#2563eb {\n    rect \"Badge\" id=\"small.badge\" w=32 h=32 fill=#f8fafc\n  }\n}\n",
     );
 
-    // 960x960 incompressible RGBA guarantees ~3.52 MiB PNG (<4 MiB raw, ~4.69 MiB base64 > 4 MiB wire cap).
-    let noise_png = make_high_entropy_png(960, 960);
+    // Tune PNG so base64 passes engine preflight (<=4 MiB) but JSON-RPC envelope exceeds MAX_MCP_RESPONSE_BYTES.
+    let noise_png = make_borderline_wire_cap_png(1040);
+    let noise_b64_len = noise_png.len().div_ceil(3) * 4;
     assert!(
-        noise_png.len() > 3 * 1024 * 1024 && noise_png.len() < MAX_MCP_RESPONSE_BYTES,
-        "expected raw PNG in (3 MiB, 4 MiB), got {} bytes",
-        noise_png.len()
-    );
-    let noise_b64_len = base64::engine::general_purpose::STANDARD
-        .encode(&noise_png)
-        .len();
-    assert!(
-        noise_b64_len > MAX_MCP_RESPONSE_BYTES,
-        "expected base64 wire payload > 4 MiB, got {noise_b64_len} bytes"
+        noise_b64_len <= MAX_MCP_RESPONSE_BYTES && noise_b64_len + 256 > MAX_MCP_RESPONSE_BYTES,
+        "expected borderline base64 length near {MAX_MCP_RESPONSE_BYTES}, got {noise_b64_len}"
     );
     let noise_rel = format!("assets/{}.png", sha256_hex(&noise_png));
     write_file(dir.path(), &noise_rel, &noise_png);
     let huge_src = format!(
-        "design \"Huge\" version=1 {{\n  artboard \"Huge\" id=\"huge\" w=960 h=960 fill=#111827 {{\n    image \"{noise_rel}\" id=\"huge.noise\" w=960 h=960\n  }}\n}}\n"
+        "design \"Huge\" version=1 {{\n  artboard \"Huge\" id=\"huge\" w=1040 h=1040 fill=#111827 {{\n    image \"{noise_rel}\" id=\"huge.noise\" w=1040 h=1040\n  }}\n}}\n"
     );
     write_file(dir.path(), "huge.akdesign", huge_src.as_bytes());
     assert!(!dir.path().join(".akort").exists());
@@ -536,12 +552,12 @@ fn e2e_mcp_stdio_full_lifecycle_errors_and_screenshot_wire_cap() {
     let cap_str = MAX_MCP_RESPONSE_BYTES.to_string();
     assert!(
         huge_text.contains(&cap_str)
-            && (huge_text.contains("response too large")
-                || huge_text.contains("Serialized response")
-                || huge_text.contains("MAX_MCP_RESPONSE_BYTES"))
+            && huge_text.contains("Serialized response")
+            && huge_text.contains("MAX_MCP_RESPONSE_BYTES")
+            && !huge_text.contains("response too large")
             && huge_text.contains("scale")
             && huge_text.contains("maxEdge"),
-        "unexpected wire-cap diagnostic: {huge_text}"
+        "unexpected dispatcher wire-cap diagnostic: {huge_text}"
     );
 
     client.finish_ok();

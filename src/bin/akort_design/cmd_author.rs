@@ -1,9 +1,9 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
-use akort_design::assets::ValidationMode;
+use akort_design::assets::{ValidationMode, read_bytes_budgeted};
 use akort_design::engine::{
     CommitReport, DesignEngine, MatrixSweepOptions, RenderRequest, WatchConfig,
 };
@@ -118,59 +118,22 @@ fn run_import(cmd: &ParsedCmd) -> DesignResult<u8> {
     let (fig, out) = (cmd.pos(0), cmd.opt("--out"));
     let split = cmd.has("--split")
         || out.is_some_and(|p| {
+            let pp = Path::new(p);
             p.ends_with('/')
-                || Path::new(p).is_dir()
-                || cmd
-                    .root
-                    .as_deref()
-                    .is_some_and(|r| !Path::new(p).is_absolute() && Path::new(r).join(p).is_dir())
+                || p.ends_with('\\')
+                || if let Some(r) = cmd.root.as_deref() {
+                    if pp.is_absolute() {
+                        pp.is_dir()
+                    } else {
+                        io_util::validate_jailed_rel_components(p).is_ok()
+                            && Path::new(r).join(p).is_dir()
+                    }
+                } else {
+                    pp.is_dir()
+                }
         });
     let commit = if let Some(r) = cmd.root.as_deref() {
-        let root_path = Path::new(r);
-        let src_fig = if Path::new(fig).is_absolute() {
-            PathBuf::from(fig)
-        } else if root_path.join(fig).symlink_metadata().is_ok() {
-            root_path.join(fig)
-        } else {
-            PathBuf::from(fig)
-        };
-        if split {
-            let dest_dir = match out {
-                Some(out_s) if Path::new(out_s).is_absolute() => PathBuf::from(out_s),
-                Some(out_s) => root_path.join(out_s),
-                None => root_path.to_path_buf(),
-            };
-            fs::create_dir_all(&dest_dir)?;
-            let engine = DesignEngine::new(&dest_dir)?;
-            match try_rel_inside(&dest_dir, &src_fig) {
-                Some(rel) => engine.split_import(&rel)?,
-                None => import_external(&engine, &src_fig, None)?,
-            }
-        } else if let Some(out_s) = out
-            && Path::new(out_s).is_absolute()
-            && !is_path_inside_dir(root_path, Path::new(out_s))
-        {
-            let out_p = Path::new(out_s);
-            let dir = out_p
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(Path::new("."));
-            fs::create_dir_all(dir)?;
-            let stem = derive_stem(out_p.file_name().and_then(|s| s.to_str()), fig)?;
-            let engine = DesignEngine::new(dir)?;
-            match try_rel_inside(dir, &src_fig) {
-                Some(rel) => engine.import(&rel, &stem)?,
-                None => import_external(&engine, &src_fig, Some(&stem))?,
-            }
-        } else {
-            let engine = DesignEngine::new(root_path)?;
-            let rel_out = out.map(|o| normalize_under_root(root_path, o));
-            let stem = derive_stem(rel_out.as_deref(), fig)?;
-            match try_rel_inside(root_path, &src_fig) {
-                Some(rel) => engine.import(&rel, &stem)?,
-                None => import_external(&engine, &src_fig, Some(&stem))?,
-            }
-        }
+        run_import_with_root(Path::new(r), fig, out, split)?
     } else if split {
         let dir = out.map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
         fs::create_dir_all(&dir)?;
@@ -198,6 +161,156 @@ fn run_import(cmd: &ParsedCmd) -> DesignResult<u8> {
     };
     emit_commit(cmd.json, &format!("Imported `{fig}`"), &commit)?;
     Ok(0)
+}
+
+enum RootImportDest {
+    Root,
+    JailedSubdir(Vec<String>),
+    ExternalDir(PathBuf),
+}
+
+fn plan_root_import_dest(
+    root_path: &Path,
+    canon_root: &Path,
+    fig: &str,
+    out: Option<&str>,
+    split: bool,
+) -> DesignResult<(RootImportDest, Option<String>)> {
+    if split {
+        let dest = match out {
+            None => RootImportDest::Root,
+            Some(out_s) if Path::new(out_s).is_absolute() => {
+                if let Some(rel) = try_rel_under_root(root_path, canon_root, Path::new(out_s)) {
+                    let parts = io_util::validate_jailed_rel_components(&rel)?;
+                    if parts.is_empty() {
+                        RootImportDest::Root
+                    } else {
+                        RootImportDest::JailedSubdir(parts)
+                    }
+                } else {
+                    RootImportDest::ExternalDir(PathBuf::from(out_s))
+                }
+            }
+            Some(out_s) => {
+                let parts = io_util::validate_jailed_rel_components(out_s)?;
+                if parts.is_empty() {
+                    RootImportDest::Root
+                } else {
+                    RootImportDest::JailedSubdir(parts)
+                }
+            }
+        };
+        return Ok((dest, None));
+    }
+
+    match out {
+        None => Ok((RootImportDest::Root, Some(derive_stem(None, fig)?))),
+        Some(out_s) if Path::new(out_s).is_absolute() => {
+            if let Some(rel) = try_rel_under_root(root_path, canon_root, Path::new(out_s)) {
+                let parts = io_util::validate_jailed_rel_components(&rel)?;
+                let Some((file_part, parent_parts)) = parts.split_last() else {
+                    return Err(invalid_param(format!("invalid output path `{out_s}`")));
+                };
+                let stem = derive_stem(Some(file_part.as_str()), fig)?;
+                let dest = if parent_parts.is_empty() {
+                    RootImportDest::Root
+                } else {
+                    RootImportDest::JailedSubdir(parent_parts.to_vec())
+                };
+                Ok((dest, Some(stem)))
+            } else {
+                let out_p = Path::new(out_s);
+                let file_name = out_p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .ok_or_else(|| invalid_param(format!("invalid output path `{out_s}`")))?;
+                let stem = derive_stem(Some(file_name), fig)?;
+                let dir = out_p
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("/"))
+                    .to_path_buf();
+                Ok((RootImportDest::ExternalDir(dir), Some(stem)))
+            }
+        }
+        Some(out_s) => {
+            let parts = io_util::validate_jailed_rel_components(out_s)?;
+            let Some((file_part, parent_parts)) = parts.split_last() else {
+                return Err(invalid_param(format!("invalid output path `{out_s}`")));
+            };
+            let stem = derive_stem(Some(file_part.as_str()), fig)?;
+            let dest = if parent_parts.is_empty() {
+                RootImportDest::Root
+            } else {
+                RootImportDest::JailedSubdir(parent_parts.to_vec())
+            };
+            Ok((dest, Some(stem)))
+        }
+    }
+}
+
+fn run_import_with_root(
+    root_path: &Path,
+    fig: &str,
+    out: Option<&str>,
+    split: bool,
+) -> DesignResult<CommitReport> {
+    let root_engine = DesignEngine::new(root_path)?;
+    let canon_root = fs::canonicalize(root_path)?;
+    let (dest_plan, stem) = plan_root_import_dest(root_path, &canon_root, fig, out, split)?;
+    let fig_is_abs = Path::new(fig).is_absolute();
+    let fig_rel = fig.strip_prefix("./").unwrap_or(fig);
+
+    if !fig_is_abs {
+        // Pre-validate relative input strictly inside --root before creating any output directory.
+        root_engine.fs().stat_digest(fig_rel)?;
+    }
+
+    let (dest_dir, dest_is_root) = match dest_plan {
+        RootImportDest::Root => (root_path.to_path_buf(), true),
+        RootImportDest::JailedSubdir(parts) => {
+            (io_util::ensure_jailed_subdir(&canon_root, &parts)?, false)
+        }
+        RootImportDest::ExternalDir(dir) => {
+            fs::create_dir_all(&dir)?;
+            let is_root = fs::canonicalize(&dir).ok().as_deref() == Some(canon_root.as_path());
+            (dir, is_root)
+        }
+    };
+
+    if !fig_is_abs {
+        if dest_is_root {
+            return match stem.as_deref() {
+                Some(s) => root_engine.import(fig_rel, s),
+                None => root_engine.split_import(fig_rel),
+            };
+        }
+        let dest_engine = DesignEngine::new(&dest_dir)?;
+        return import_from_jailed_root(&root_engine, fig_rel, &dest_engine, stem.as_deref());
+    }
+
+    let abs_fig = Path::new(fig);
+    if dest_is_root {
+        return match try_rel_inside(root_path, abs_fig) {
+            Some(rel) => match stem.as_deref() {
+                Some(s) => root_engine.import(&rel, s),
+                None => root_engine.split_import(&rel),
+            },
+            None => import_external(&root_engine, abs_fig, stem.as_deref()),
+        };
+    }
+
+    let dest_engine = DesignEngine::new(&dest_dir)?;
+    if let Some(rel) = try_rel_inside(&dest_dir, abs_fig) {
+        match stem.as_deref() {
+            Some(s) => dest_engine.import(&rel, s),
+            None => dest_engine.split_import(&rel),
+        }
+    } else if let Some(rel) = try_rel_inside(root_path, abs_fig) {
+        import_from_jailed_root(&root_engine, &rel, &dest_engine, stem.as_deref())
+    } else {
+        import_external(&dest_engine, abs_fig, stem.as_deref())
+    }
 }
 
 fn run_sync_back(cmd: &ParsedCmd) -> DesignResult<u8> {
@@ -657,6 +770,30 @@ fn emit_commit(json_mode: bool, label: &str, c: &CommitReport) -> DesignResult<(
     }
 }
 
+fn import_from_jailed_root(
+    root_engine: &DesignEngine,
+    fig_rel: &str,
+    dest_engine: &DesignEngine,
+    stem: Option<&str>,
+) -> DesignResult<CommitReport> {
+    let budget = RequestMemoryBudget::new(
+        root_engine
+            .limits()
+            .max_peak_request_bytes
+            .min(dest_engine.limits().max_peak_request_bytes),
+    );
+    let (bytes, bytes_res) =
+        read_bytes_budgeted(root_engine.fs(), fig_rel, MAX_FIG_INPUT_BYTES, &budget)?;
+    let (doc, assets) = import_fig_with_budget(&bytes, &budget)?;
+    drop((bytes, bytes_res));
+    let (fmt, empty) = (AkDesignFormatter::new(), BTreeMap::new());
+    let plan = match stem {
+        Some(s) => plan_single_file_import(s, &doc, &assets, &empty, &fmt)?,
+        None => split_import_with_digests(&doc, &assets, &empty, &fmt)?,
+    };
+    dest_engine.tx().commit_edit_plan(&plan)
+}
+
 fn import_external(
     engine: &DesignEngine,
     fig: &Path,
@@ -676,22 +813,42 @@ fn import_external(
     engine.tx().commit_edit_plan(&plan)
 }
 
-fn is_path_inside_dir(dir: &Path, candidate: &Path) -> bool {
-    if candidate.strip_prefix(dir).is_ok() {
-        return true;
-    }
-    let Ok(canon_dir) = fs::canonicalize(dir) else {
-        return false;
+fn try_rel_under_root(root_path: &Path, canon_root: &Path, abs_path: &Path) -> Option<String> {
+    let has_disallowed = |p: &Path| {
+        p.components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
     };
-    if candidate.strip_prefix(&canon_dir).is_ok() {
-        return true;
-    }
-    if let Some(parent) = candidate.parent()
-        && let Ok(canon_parent) = fs::canonicalize(parent)
+    if let Some(rel) = abs_path
+        .strip_prefix(root_path)
+        .ok()
+        .or_else(|| abs_path.strip_prefix(canon_root).ok())
+        && !has_disallowed(rel)
     {
-        return canon_parent.strip_prefix(&canon_dir).is_ok();
+        return Some(path_to_slash(rel));
     }
-    false
+    let mut tail = Vec::new();
+    let mut cur = abs_path;
+    loop {
+        if let Ok(canon_cur) = fs::canonicalize(cur) {
+            if let Ok(prefix_rel) = canon_cur.strip_prefix(canon_root) {
+                let mut combined = prefix_rel.to_path_buf();
+                for part in tail.into_iter().rev() {
+                    combined.push(part);
+                }
+                if !has_disallowed(&combined) {
+                    return Some(path_to_slash(&combined));
+                }
+            }
+            return None;
+        }
+        let name = cur.file_name()?;
+        tail.push(name.to_os_string());
+        cur = cur.parent()?;
+    }
 }
 
 fn try_rel_inside(root: &Path, path: &Path) -> Option<String> {

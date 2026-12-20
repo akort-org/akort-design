@@ -59,6 +59,16 @@ impl AssetStore {
     pub fn get(&self, sha256: &str) -> Option<&[u8]> {
         self.blobs.get(sha256).map(Vec::as_slice)
     }
+
+    pub fn extend_budget_guard(&mut self, other: ReservationHandle) {
+        self.budget_guard.extend(other);
+    }
+
+    pub fn merge_from(&mut self, other: AssetStore) {
+        self.blobs.extend(other.blobs);
+        self.meta.extend(other.meta);
+        self.budget_guard.extend(other.budget_guard);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

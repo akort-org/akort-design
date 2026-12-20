@@ -1590,13 +1590,13 @@ fn estimate_path_upper_length_and_count(path: &Path) -> (f64, usize) {
     (total_len, seg_count)
 }
 
-fn dash_and_stroke_budgeted(
+pub fn dash_and_stroke_budgeted(
     path: &Path,
     dash_pattern: &[f32],
     skia_stroke: &mut SkiaStroke,
     res_scale: f32,
     budget: &RequestMemoryBudget,
-) -> DesignResult<Option<Path>> {
+) -> DesignResult<Option<(Path, MemoryReservation)>> {
     let (total_len, seg_count) = estimate_path_upper_length_and_count(path);
     if seg_count == 0 {
         return Ok(None);
@@ -1655,10 +1655,10 @@ fn dash_and_stroke_budgeted(
             .checked_mul(cycle_entries.max(1))
             .and_then(|n| n.checked_add(seg_count))
             .ok_or_else(overflow_err)?;
-        let est_bytes = est_segments
+        let dash_est_bytes = est_segments
             .checked_mul(STROKE_SEGMENT_EST_BYTES)
             .ok_or_else(overflow_err)?;
-        let _dash_stroke_res = budget.try_reserve(est_bytes)?;
+        let dash_scratch_res = budget.try_reserve(dash_est_bytes)?;
 
         let Some(dashed_path) = path.dash(&dash, res_scale) else {
             return Err(DesignError::LimitExceeded {
@@ -1667,7 +1667,17 @@ fn dash_and_stroke_budgeted(
                 max: budget.limit_bytes() as u64,
             });
         };
-        Ok(dashed_path.stroke(skia_stroke, res_scale))
+        let stroke_est_bytes = dashed_path
+            .verbs()
+            .len()
+            .max(est_segments)
+            .checked_mul(STROKE_PLAIN_SEGMENT_EST_BYTES)
+            .ok_or_else(overflow_err)?;
+        let retained_res = budget.try_reserve(stroke_est_bytes)?;
+        let stroked = dashed_path.stroke(skia_stroke, res_scale);
+        drop(dashed_path);
+        drop(dash_scratch_res);
+        Ok(stroked.map(|p| (p, retained_res)))
     } else {
         let est_bytes = seg_count
             .checked_mul(STROKE_PLAIN_SEGMENT_EST_BYTES)
@@ -1676,8 +1686,9 @@ fn dash_and_stroke_budgeted(
                 actual: u64::MAX,
                 max: budget.limit_bytes() as u64,
             })?;
-        let _stroke_res = budget.try_reserve(est_bytes)?;
-        Ok(path.stroke(skia_stroke, res_scale))
+        let retained_res = budget.try_reserve(est_bytes)?;
+        let stroked = path.stroke(skia_stroke, res_scale);
+        Ok(stroked.map(|p| (p, retained_res)))
     }
 }
 
@@ -1783,7 +1794,7 @@ pub(crate) fn paint_single_stroke(
             let mut skia_stroke = build_skia_stroke(stroke, stroke.weight);
             let (sx, sy) = target.transform.get_scale();
             let res_scale = sx.max(sy).max(1.0);
-            if let Some(stroked_path) = dash_and_stroke_budgeted(
+            if let Some((stroked_path, _stroked_res)) = dash_and_stroke_budgeted(
                 &centerline,
                 &stroke.dash_pattern,
                 &mut skia_stroke,
@@ -1818,7 +1829,7 @@ pub(crate) fn paint_single_stroke(
     let mut skia_stroke = build_skia_stroke(stroke, stroke_width);
     let (sx, sy) = target.transform.get_scale();
     let res_scale = sx.max(sy).max(1.0);
-    let Some(stroked_path) = dash_and_stroke_budgeted(
+    let Some((stroked_path, _stroked_res)) = dash_and_stroke_budgeted(
         target.path,
         &stroke.dash_pattern,
         &mut skia_stroke,

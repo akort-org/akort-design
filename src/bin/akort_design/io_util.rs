@@ -1,6 +1,6 @@
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -363,4 +363,92 @@ pub fn read_file_capped_lossy(path: &Path, max_bytes: usize) -> String {
     let mut buf = Vec::new();
     let _ = file.take(max_bytes as u64).read_to_end(&mut buf);
     String::from_utf8_lossy(&buf).into_owned()
+}
+
+fn path_outside_root(path: &str, reason: &str) -> DesignError {
+    DesignError::PathOutsideRoot {
+        path: path.to_owned(),
+        reason: reason.to_owned(),
+    }
+}
+
+pub fn validate_jailed_rel_components(raw: &str) -> DesignResult<Vec<String>> {
+    if raw.contains('\0') {
+        return Err(path_outside_root(raw, "contains NUL byte"));
+    }
+    if raw.contains('\\') {
+        return Err(path_outside_root(raw, "backslash separator is forbidden"));
+    }
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(path_outside_root(raw, "Windows drive prefix is forbidden"));
+    }
+    let mut parts = Vec::new();
+    for comp in Path::new(raw).components() {
+        match comp {
+            Component::Normal(seg) => {
+                let s = seg
+                    .to_str()
+                    .ok_or_else(|| path_outside_root(raw, "non-UTF-8 path component"))?;
+                parts.push(s.to_owned());
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(path_outside_root(raw, "path escapes --root"));
+            }
+        }
+    }
+    Ok(parts)
+}
+
+pub fn ensure_jailed_subdir(canon_root: &Path, parts: &[String]) -> DesignResult<PathBuf> {
+    let mut cur = canon_root.to_path_buf();
+    for seg in parts {
+        cur.push(seg);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(path_outside_root(
+                        &cur.to_string_lossy(),
+                        "symlink directory component inside --root is forbidden",
+                    ));
+                }
+                if !meta.file_type().is_dir() {
+                    return Err(DesignError::InvalidParams(format!(
+                        "output path component `{}` is not a directory",
+                        cur.display()
+                    )));
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                match fs::create_dir(&cur) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(DesignError::Io(e)),
+                }
+                let meta = fs::symlink_metadata(&cur)?;
+                if meta.file_type().is_symlink() {
+                    return Err(path_outside_root(
+                        &cur.to_string_lossy(),
+                        "symlink directory component inside --root is forbidden",
+                    ));
+                }
+                if !meta.file_type().is_dir() {
+                    return Err(DesignError::InvalidParams(format!(
+                        "output path component `{}` is not a directory",
+                        cur.display()
+                    )));
+                }
+            }
+            Err(err) => return Err(DesignError::Io(err)),
+        }
+    }
+    let canon_dest = fs::canonicalize(&cur)?;
+    if canon_dest.strip_prefix(canon_root).is_err() {
+        return Err(path_outside_root(
+            &cur.to_string_lossy(),
+            "resolved output directory escapes --root",
+        ));
+    }
+    Ok(canon_dest)
 }

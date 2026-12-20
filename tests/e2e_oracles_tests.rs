@@ -899,6 +899,11 @@ fn oracle_c_pure_rust_raster_vs_openpencil_skia_parity() {
         }
         for (i, t) in env.targets.iter().enumerate() {
             let cs = &suites[&t.suite];
+            let target_b = PassBudget {
+                label: plbl,
+                deadline: (Instant::now() + env.target_slice()).min(b.deadline),
+                total: env.target_slice(),
+            };
             let rust_p = tmp
                 .path()
                 .join(format!("rust_{}_{i}_{}.png", layout.tag(), t.name));
@@ -910,7 +915,7 @@ fn oracle_c_pure_rust_raster_vs_openpencil_skia_parity() {
             let out = run_akort(
                 &args,
                 env.target_slice(),
-                &b,
+                &target_b,
                 &format!("rust {} {}/{}", layout.tag(), t.suite, t.name),
             );
             let meta: Value = serde_json::from_str(&out.stdout).expect("render JSON");
@@ -925,8 +930,14 @@ fn oracle_c_pure_rust_raster_vs_openpencil_skia_parity() {
                 .path()
                 .join(format!("skia_{}_{i}_{}.png", layout.tag(), t.name));
             let lbl = format!("skia {} {}/{}", layout.tag(), t.suite, t.name);
-            let skia_png =
-                env.op_render(&cs.fig, &t.node_id, (t.width, t.height), &skia_p, &b, &lbl);
+            let skia_png = env.op_render(
+                &cs.fig,
+                &t.node_id,
+                (t.width, t.height),
+                &skia_p,
+                &target_b,
+                &lbl,
+            );
 
             let pt = ParityTarget {
                 name: format!("{}__{}__{}", layout.tag(), t.suite, t.name),
@@ -966,7 +977,7 @@ fn oracle_c_pure_rust_raster_vs_openpencil_skia_parity() {
                 d.ssim,
                 rep.diagnostics
             );
-            b.check(&format!("after compare {}", pt.name));
+            target_b.check(&format!("after compare {}", pt.name));
         }
     }
     eprintln!(

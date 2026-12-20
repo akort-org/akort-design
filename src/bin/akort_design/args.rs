@@ -498,6 +498,14 @@ pub fn parse_args(raw: impl IntoIterator<Item = String>) -> DesignResult<CliActi
             ));
         }
     }
+    if spec_name == "diff"
+        && !bools.contains("--visual")
+        && (!theme.modes.is_empty() || theme.theme.is_some() || !theme.sets.is_empty())
+    {
+        return Err(invalid_param(
+            "`--mode`, `--theme`, and `--set` on `diff` require `--visual`",
+        ));
+    }
 
     Ok(CliAction::Run(Box::new(ParsedCmd {
         name: spec_name,

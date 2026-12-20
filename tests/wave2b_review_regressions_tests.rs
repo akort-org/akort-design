@@ -439,13 +439,26 @@ fn f182_constrained_stretching_text_updates_geometry_on_size() {
     let dir = TempDir::new().expect("tempdir");
     write_file(
         dir.path(),
-        "design.akdesign",
+        "seed.akdesign",
         b"artboard \"Resize\" id=\"resize\" w=400 h=200 fill=#ffffff {\n  text \"One Two Three Four Five Six Seven Eight Nine Ten\" id=\"resize.body\" x=20 y=20 w=360 h=120 constraints-h=stretch font=\"Inter\" size=16 color=#111827\n}\n",
     );
     let engine = DesignEngine::new(dir.path()).expect("engine");
+    let seed_art = engine
+        .compile_to_fig("seed.akdesign", None, None)
+        .expect("compile seed");
+    let seed_bytes = engine
+        .fs()
+        .read_bytes(&seed_art.path, MAX_FIG_INPUT_BYTES)
+        .expect("read seed");
+    write_file(dir.path(), "seed.fig", &seed_bytes);
+    engine.import("seed.fig", "imported").expect("import seed");
+    let sidecar_bytes =
+        fs::read(dir.path().join("imported.akdesign.fig-envelope.json")).expect("read sidecar");
+    let sidecar: PreservedFigData = serde_json::from_slice(&sidecar_bytes).expect("parse sidecar");
+    assert!(!sidecar.derived_text.is_empty() && !sidecar.saved_geometry.is_empty());
     let compile_import = |vp: Option<&ViewportSpec>| {
         let art = engine
-            .compile_to_fig("design.akdesign", None, vp)
+            .compile_to_fig("imported.akdesign", None, vp)
             .expect("compile");
         let bytes = engine
             .fs()
@@ -468,16 +481,17 @@ fn f182_constrained_stretching_text_updates_geometry_on_size() {
             .find(|n| n.kind == NodeKind::Text)
             .expect("text node")
     }
-    let bt = find_text(&base_doc);
-    let wt = find_text(&wide_doc);
+    let (bt, wt) = (find_text(&base_doc), find_text(&wide_doc));
     assert!(
         (wt.width - 860.0).abs() < 1.0 && wt.width > bt.width + 400.0,
         "expected stretched width ~860, got base={} wide={}",
         bt.width,
         wt.width
     );
-    let bp = base_doc.preserved.as_ref().expect("base preserved");
-    let wp = wide_doc.preserved.as_ref().expect("wide preserved");
+    let (bp, wp) = (
+        base_doc.preserved.as_ref().expect("base preserved"),
+        wide_doc.preserved.as_ref().expect("wide preserved"),
+    );
     let bd = bp.derived_text.get(&bt.wire_guid.expect("base guid"));
     let wd = wp.derived_text.get(&wt.wire_guid.expect("wide guid"));
     assert!(bd.is_some() && wd.is_some() && bd != wd);

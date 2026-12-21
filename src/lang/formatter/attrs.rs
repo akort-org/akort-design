@@ -1,9 +1,13 @@
 use std::fmt::Write as _;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+
 use crate::ir::{
     BlendMode, ColorRgba, ComponentPropDef, ComponentPropType, ConstraintAxis, Effect, EffectKind,
     GradientStop, ImageScaleMode, InstanceOverride, MaskKind, NodeRecord, OverrideValue, Paint,
-    PaintKind, Stroke, StrokeAlign, StrokeCap, StrokeJoin, TextRun, Transform2D, normalize_f32,
+    PaintKind, PropertyValue, Stroke, StrokeAlign, StrokeCap, StrokeJoin, TextRun, Transform2D,
+    normalize_f32,
 };
 
 use super::module::{format_auto_layout_attrs, format_size_attrs, format_transform_attrs};
@@ -275,7 +279,7 @@ fn format_paint_body(out: &mut String, paint: &Paint) {
         }
         PaintKind::Pattern { raw } => {
             out.push_str("pattern ");
-            format_json_value(out, raw);
+            format_unknown_raw(out, &raw.kiwi_bytes, raw.metadata.as_ref());
         }
         PaintKind::Video {
             video_hash,
@@ -288,7 +292,7 @@ fn format_paint_body(out: &mut String, paint: &Paint) {
         }
         PaintKind::Custom { kind, raw } => {
             let _ = write!(out, "custom \"{}\" ", escape_str(kind));
-            format_json_value(out, raw);
+            format_unknown_raw(out, &raw.kiwi_bytes, raw.metadata.as_ref());
         }
     }
     if !paint.visible {
@@ -421,7 +425,7 @@ pub(super) fn format_effect_directive(out: &mut String, effect: &Effect, indent:
         }
         EffectKind::Exotic { kind, raw } => {
             let _ = write!(out, "effect-exotic \"{}\" ", escape_str(kind));
-            format_json_value(out, raw);
+            format_unknown_raw(out, &raw.kiwi_bytes, raw.metadata.as_ref());
         }
     }
     if !effect.visible {
@@ -446,7 +450,7 @@ fn format_component_prop(out: &mut String, prop: &ComponentPropDef, indent: usiz
         "prop \"{}\" type={ptype} default=",
         escape_str(&prop.name)
     );
-    format_json_value(out, &prop.default_value);
+    format_property_value(out, &prop.default_value);
     if !prop.variant_options.is_empty() {
         out.push_str(" options=[");
         for (i, opt) in prop.variant_options.iter().enumerate() {
@@ -492,40 +496,60 @@ fn format_instance_override(out: &mut String, ov: &InstanceOverride, indent: usi
         }
         OverrideValue::Property(val) => {
             out.push_str(" prop=");
-            format_json_value(out, val);
+            format_property_value(out, val);
             out.push('\n');
         }
     }
 }
 
-fn format_json_value(out: &mut String, val: &serde_json::Value) {
+fn format_unknown_raw(out: &mut String, kiwi_bytes: &[u8], metadata: Option<&PropertyValue>) {
+    if !kiwi_bytes.is_empty() {
+        let _ = write!(out, "kiwi(\"{}\")", BASE64_STANDARD.encode(kiwi_bytes));
+    } else if let Some(meta) = metadata {
+        format_property_value(out, meta);
+    } else {
+        out.push_str("kiwi(\"\")");
+    }
+}
+
+fn format_property_value(out: &mut String, val: &PropertyValue) {
     match val {
-        serde_json::Value::Null => out.push_str("null"),
-        serde_json::Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        serde_json::Value::Number(n) => {
-            let _ = write!(out, "{n}");
+        PropertyValue::Null => out.push_str("null"),
+        PropertyValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        PropertyValue::Int(i) => {
+            let _ = write!(out, "{i}");
         }
-        serde_json::Value::String(s) => {
+        PropertyValue::Uint(u) => {
+            let _ = write!(out, "{u}");
+        }
+        PropertyValue::Float(f) => {
+            if f.is_finite() {
+                out.push_str(&serde_json::to_string(f).unwrap_or_else(|_| "0.0".to_owned()));
+            } else {
+                out.push_str("null");
+            }
+        }
+        PropertyValue::String(s) => {
             let _ = write!(out, "\"{}\"", escape_str(s));
         }
-        serde_json::Value::Array(items) => {
+        PropertyValue::Array(items) => {
             out.push('[');
             for (i, item) in items.iter().enumerate() {
                 if i > 0 {
                     out.push_str(", ");
                 }
-                format_json_value(out, item);
+                format_property_value(out, item);
             }
             out.push(']');
         }
-        serde_json::Value::Object(map) => {
+        PropertyValue::Object(map) => {
             out.push('{');
             for (i, (k, v)) in map.iter().enumerate() {
                 if i > 0 {
                     out.push_str(", ");
                 }
                 let _ = write!(out, "\"{}\": ", escape_str(k));
-                format_json_value(out, v);
+                format_property_value(out, v);
             }
             out.push('}');
         }

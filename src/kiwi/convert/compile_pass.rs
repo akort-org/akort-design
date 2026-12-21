@@ -378,6 +378,7 @@ fn compile_fig_inner(
         let wire_to_sha256 = preserved.map_or(&empty_wire_to_sha256, |p| &p.asset_wire_to_sha256);
 
         let proj_ctx = NodeProjectionCtx {
+            schema,
             guid_to_node_id: &guid_to_node_id,
             col_guid_to_name: &col_guid_to_name,
             mode_guid_to_id: &mode_guid_to_id,

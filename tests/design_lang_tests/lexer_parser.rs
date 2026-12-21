@@ -1,7 +1,10 @@
+use std::collections::BTreeMap;
+
 use akort_design::error::{DesignError, ErrorCode};
 use akort_design::ir::{
     BlendMode, ComponentPropDef, ComponentPropType, Effect, EffectKind, InstanceOverride,
-    ModuleKind, NodeId, OverrideValue, Paint, PaintKind, ParseMode, SourceId, is_valid_source_id,
+    ModuleKind, NodeId, OverrideValue, Paint, PaintKind, ParseMode, PropertyValue, SourceId,
+    UnknownEffectRaw, UnknownPaintRaw, is_valid_source_id,
 };
 use akort_design::lang::{AkDesignFormatter, AkDesignParser, TokenKind, lex};
 use akort_design::traits::{DesignFormatter, DesignParser};
@@ -301,7 +304,10 @@ design "EscapesAndInts" version=1 {
     let widget = doc.nodes.get_mut(&NodeId::new("widget")).unwrap();
     widget.fills.push(Paint {
         kind: PaintKind::Pattern {
-            raw: serde_json::json!({ "ctrl": ctrl }),
+            raw: UnknownPaintRaw::from_metadata(PropertyValue::Object(BTreeMap::from([(
+                "ctrl".to_owned(),
+                PropertyValue::String(ctrl.clone()),
+            )]))),
         },
         ..Paint::default()
     });
@@ -310,7 +316,10 @@ design "EscapesAndInts" version=1 {
         blend_mode: BlendMode::Normal,
         kind: EffectKind::Exotic {
             kind: "noise".to_owned(),
-            raw: serde_json::json!({ "esc": "\x1b\x7f" }),
+            raw: UnknownEffectRaw::from_metadata(PropertyValue::Object(BTreeMap::from([(
+                "esc".to_owned(),
+                PropertyValue::String("\x1b\x7f".to_owned()),
+            )]))),
         },
     });
     widget.component_props.insert(
@@ -318,12 +327,15 @@ design "EscapesAndInts" version=1 {
         ComponentPropDef {
             name: "meta".to_owned(),
             prop_type: ComponentPropType::Text,
-            default_value: serde_json::json!({
-                "key\x1b": "\u{0008}\u{000c}\x1b\x7f",
-                "big_pos": big_pos,
-                "big_neg": big_neg,
-                "big_u64": big_u64,
-            }),
+            default_value: PropertyValue::Object(BTreeMap::from([
+                (
+                    "key\x1b".to_owned(),
+                    PropertyValue::String("\u{0008}\u{000c}\x1b\x7f".to_owned()),
+                ),
+                ("big_pos".to_owned(), PropertyValue::Int(big_pos)),
+                ("big_neg".to_owned(), PropertyValue::Int(big_neg)),
+                ("big_u64".to_owned(), PropertyValue::Uint(big_u64)),
+            ])),
             variant_options: Vec::new(),
         },
     );
@@ -331,7 +343,7 @@ design "EscapesAndInts" version=1 {
     let inst = doc.nodes.get_mut(&NodeId::new("inst")).unwrap();
     inst.instance_overrides.push(InstanceOverride {
         target_path: "meta".to_owned(),
-        value: OverrideValue::Property(serde_json::json!(big_pos)),
+        value: OverrideValue::Property(PropertyValue::Int(big_pos)),
     });
 
     let formatted = formatter.format(&doc);
@@ -342,9 +354,24 @@ design "EscapesAndInts" version=1 {
     assert_eq!(formatter.format(&reparsed.document), formatted);
 
     let meta = &reparsed.document.nodes[&NodeId::new("widget")].component_props["meta"];
-    assert_eq!(meta.default_value["big_pos"].as_i64(), Some(big_pos));
-    assert_eq!(meta.default_value["big_neg"].as_i64(), Some(big_neg));
-    assert_eq!(meta.default_value["big_u64"].as_u64(), Some(big_u64));
+    assert_eq!(
+        meta.default_value
+            .get("big_pos")
+            .and_then(PropertyValue::as_i64),
+        Some(big_pos)
+    );
+    assert_eq!(
+        meta.default_value
+            .get("big_neg")
+            .and_then(PropertyValue::as_i64),
+        Some(big_neg)
+    );
+    assert_eq!(
+        meta.default_value
+            .get("big_u64")
+            .and_then(PropertyValue::as_u64),
+        Some(big_u64)
+    );
     match &reparsed.document.nodes[&NodeId::new("inst")].instance_overrides[0].value {
         OverrideValue::Property(val) => assert_eq!(val.as_i64(), Some(big_pos)),
         other => panic!("expected Property override, got {other:?}"),

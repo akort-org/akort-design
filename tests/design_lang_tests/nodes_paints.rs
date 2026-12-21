@@ -1,7 +1,10 @@
+use std::collections::BTreeMap;
+
 use akort_design::error::DesignError;
 use akort_design::ir::{
     BlendMode, ColorRgba, Effect, EffectKind, GradientStop, ModuleKind, NodeId, Paint, PaintKind,
-    ParseMode, Transform2D, VariableValue, VectorData,
+    ParseMode, PropertyValue, Transform2D, UnknownEffectRaw, UnknownPaintRaw, VariableValue,
+    VectorData,
 };
 use akort_design::lang::{AkDesignFormatter, AkDesignParser};
 use akort_design::limits::MAX_POLYGON_SIDES;
@@ -516,5 +519,110 @@ fn polygon_sides_and_star_points_enforce_max_polygon_sides() {
             assert_eq!(max, u64::from(MAX_POLYGON_SIDES));
         }
         other => panic!("expected LimitExceeded(MAX_POLYGON_SIDES), got {other:?}"),
+    }
+}
+
+#[test]
+fn unknown_paints_and_exotic_effects_roundtrip_kiwi_and_legacy_metadata() {
+    let parser = AkDesignParser::new();
+    let formatter = AkDesignFormatter::new();
+    let src = r#"
+design "Unknown Raw" version=1 {
+  rect "Samples" id="samples" w=100 h=100 {
+    fill pattern kiwi("AQIDBA==")
+    fill custom "FOO" kiwi("BAUG")
+    fill pattern {"scale": 2.0, "kind": "tile"}
+    fill custom "BAR" kiwi("")
+    effect-exotic "GLASS" kiwi("BwgJ")
+    effect-exotic "NOISE" {"seed": 7}
+    effect-exotic "EMPTY" kiwi("")
+  }
+}
+"#;
+
+    let parsed = parser
+        .parse(src, ParseMode::Strict)
+        .expect("unknown paints and exotic effects must parse");
+    let node = &parsed.document.nodes[&NodeId::new("samples")];
+    assert_eq!(
+        node.fills[0].kind,
+        PaintKind::Pattern {
+            raw: UnknownPaintRaw::from_kiwi_bytes(vec![1, 2, 3, 4]),
+        }
+    );
+    assert_eq!(
+        node.fills[1].kind,
+        PaintKind::Custom {
+            kind: "FOO".to_owned(),
+            raw: UnknownPaintRaw::from_kiwi_bytes(vec![4, 5, 6]),
+        }
+    );
+    assert_eq!(
+        node.fills[2].kind,
+        PaintKind::Pattern {
+            raw: UnknownPaintRaw::from_metadata(PropertyValue::Object(BTreeMap::from([
+                ("kind".to_owned(), PropertyValue::String("tile".to_owned())),
+                ("scale".to_owned(), PropertyValue::Float(2.0)),
+            ]))),
+        }
+    );
+    assert_eq!(
+        node.fills[3].kind,
+        PaintKind::Custom {
+            kind: "BAR".to_owned(),
+            raw: UnknownPaintRaw::default(),
+        }
+    );
+    assert_eq!(
+        node.effects[0].kind,
+        EffectKind::Exotic {
+            kind: "GLASS".to_owned(),
+            raw: UnknownEffectRaw::from_kiwi_bytes(vec![7, 8, 9]),
+        }
+    );
+    assert_eq!(
+        node.effects[1].kind,
+        EffectKind::Exotic {
+            kind: "NOISE".to_owned(),
+            raw: UnknownEffectRaw::from_metadata(PropertyValue::Object(BTreeMap::from([(
+                "seed".to_owned(),
+                PropertyValue::Int(7),
+            )]))),
+        }
+    );
+    assert_eq!(
+        node.effects[2].kind,
+        EffectKind::Exotic {
+            kind: "EMPTY".to_owned(),
+            raw: UnknownEffectRaw::default(),
+        }
+    );
+
+    let formatted = formatter.format(&parsed.document);
+    assert!(formatted.contains("fill pattern kiwi(\"AQIDBA==\")"));
+    assert!(formatted.contains("fill custom \"FOO\" kiwi(\"BAUG\")"));
+    assert!(formatted.contains("fill pattern {\"kind\": \"tile\", \"scale\": 2.0}"));
+    assert!(formatted.contains("fill custom \"BAR\" kiwi(\"\")"));
+    assert!(formatted.contains("effect-exotic \"GLASS\" kiwi(\"BwgJ\")"));
+    assert!(formatted.contains("effect-exotic \"NOISE\" {\"seed\": 7}"));
+    assert!(formatted.contains("effect-exotic \"EMPTY\" kiwi(\"\")"));
+
+    let reparsed = parser
+        .parse(&formatted, ParseMode::Strict)
+        .expect("formatted unknown raw payloads must re-parse");
+    assert_eq!(reparsed.document, parsed.document);
+    assert_eq!(formatter.format(&reparsed.document), formatted);
+
+    for bad_src in [
+        "design \"Bad\" version=1 {\n  rect \"R\" id=\"r\" {\n    fill pattern kiwi(\"!!!\")\n  }\n}\n",
+        "design \"Bad\" version=1 {\n  rect \"R\" id=\"r\" {\n    fill custom \"X\" kiwi(\"!!!\")\n  }\n}\n",
+        "design \"Bad\" version=1 {\n  rect \"R\" id=\"r\" {\n    effect-exotic \"E\" kiwi(\"!!!\")\n  }\n}\n",
+    ] {
+        match parser.parse(bad_src, ParseMode::Strict).unwrap_err() {
+            DesignError::Parse(diag) => {
+                assert!(diag.message.contains("invalid base64 in kiwi(...)"));
+            }
+            other => panic!("expected Parse error for invalid base64, got {other:?}"),
+        }
     }
 }

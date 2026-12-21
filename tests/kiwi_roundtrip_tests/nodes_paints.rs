@@ -4,7 +4,7 @@ use akort_design::ir::{
     AkDesignDocument, Align, AssetSnapshot, AssetStore, BlendMode, BooleanOp, ColorRgba,
     ComponentPropDef, ComponentPropType, DocumentColorProfile, EffectKind, FontSpec, ImageFilters,
     ImageScaleMode, InstanceOverride, LetterSpacing, LineHeight, ListStyle, NodeId, NodeKind,
-    NodeRecord, OverrideValue, Paint, PaintKind, SizingMode, SourceId, TextAlign,
+    NodeRecord, OverrideValue, Paint, PaintKind, PropertyValue, SizingMode, SourceId, TextAlign,
     TextAlignVertical, TextAutoResize, TextCase, TextData, TextDecoration, TextRun, TextStyle,
     Transform2D, VariableValue,
 };
@@ -152,7 +152,7 @@ fn add_comprehensive_doc_extra_nodes(doc: &mut AkDesignDocument, assets: &mut As
                 ComponentPropDef {
                     name: "Disabled".to_owned(),
                     prop_type: ComponentPropType::Boolean,
-                    default_value: serde_json::Value::Bool(false),
+                    default_value: PropertyValue::Bool(false),
                     variant_options: Vec::new(),
                 },
             )]),

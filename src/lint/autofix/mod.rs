@@ -4,12 +4,10 @@ mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde_json::json;
-
 use crate::ir::{
-    AkDesignDocument, LintFixOp, LintFixPlan, LintIssue, ModuleKind, NodeId, NodeRecord, PaintKind,
-    ParsedModule, ProjectSourceIndex, ResolvedView, SharedStyle, SharedStyleKind, TextStyle,
-    VariableCollection, normalize_f32,
+    AkDesignDocument, FixReplacement, LintFixOp, LintFixPlan, LintIssue, ModuleKind, NodeId,
+    NodeRecord, PaintKind, ParsedModule, ProjectSourceIndex, ResolvedView, SharedStyle,
+    SharedStyleKind, TextStyle, VariableCollection, normalize_f32,
 };
 use crate::linker::LinkedProject;
 use crate::lint::rules::{
@@ -37,7 +35,7 @@ pub(super) fn push_float_op_if_changed(
     ops.push(LintFixOp {
         node_id: node_id.clone(),
         property: property.to_owned(),
-        replacement: json!(target),
+        replacement: FixReplacement::from(target),
     });
 }
 
@@ -309,7 +307,7 @@ fn plan_color_fixes(
             ops.push(LintFixOp {
                 node_id: node_id.clone(),
                 property: format!("fills.{idx}.token_ref"),
-                replacement: json!(rewritten),
+                replacement: FixReplacement::String(rewritten),
             });
         }
     }
@@ -329,7 +327,7 @@ fn plan_color_fixes(
             ops.push(LintFixOp {
                 node_id: node_id.clone(),
                 property: format!("strokes.{idx}.paint.token_ref"),
-                replacement: json!(rewritten),
+                replacement: FixReplacement::String(rewritten),
             });
         }
     }
@@ -343,7 +341,7 @@ fn plan_color_fixes(
         ops.push(LintFixOp {
             node_id: node_id.clone(),
             property: "text.default_style.color_token".to_owned(),
-            replacement: json!(rewritten),
+            replacement: FixReplacement::String(rewritten),
         });
     }
 }
@@ -490,7 +488,7 @@ fn generate_fix_plan_inner(
                     ops.push(LintFixOp {
                         node_id,
                         property: "style_refs.text".to_owned(),
-                        replacement: json!(style_key),
+                        replacement: FixReplacement::from(style_key),
                     });
                 }
             }
@@ -499,7 +497,7 @@ fn generate_fix_plan_inner(
                     ops.push(LintFixOp {
                         node_id,
                         property: "opacity".to_owned(),
-                        replacement: json!(1.0_f32),
+                        replacement: FixReplacement::from(1.0_f32),
                     });
                 } else if !(0.0..=1.0).contains(&node.opacity) {
                     let clamped = node.opacity.clamp(0.0, 1.0);

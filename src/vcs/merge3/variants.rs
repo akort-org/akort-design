@@ -1,10 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{DesignError, DesignResult};
-use crate::ir::{AkDesignDocument, InstanceOverride, NodeId, NodeKind, NodeRecord, OverrideValue};
+use crate::ir::{
+    AkDesignDocument, InstanceOverride, NodeId, NodeKind, NodeRecord, OverrideValue, PropertyValue,
+};
 use crate::limits::DesignLimits;
 use crate::scene::tree::SLOT_ANCHOR_OVERRIDE_PREFIX;
-use crate::vcs::to_normalized_json;
 
 fn parse_variant_pairs(name: &str) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
@@ -25,13 +26,13 @@ const EMPTY_SLOT_OVERRIDE_PREFIX: &str = "__akort_empty_slot__:";
 fn is_internal_slot_override(target_path: &str, value: &OverrideValue) -> bool {
     if let Some(slot_name) = target_path.strip_prefix(EMPTY_SLOT_OVERRIDE_PREFIX)
         && !slot_name.is_empty()
-        && matches!(value, OverrideValue::Property(serde_json::Value::Array(arr)) if arr.is_empty())
+        && matches!(value, OverrideValue::Property(PropertyValue::Array(arr)) if arr.is_empty())
     {
         return true;
     }
     if let Some(slot_name) = target_path.strip_prefix(SLOT_ANCHOR_OVERRIDE_PREFIX)
         && !slot_name.is_empty()
-        && matches!(value, OverrideValue::Property(serde_json::Value::String(_)))
+        && matches!(value, OverrideValue::Property(PropertyValue::String(_)))
     {
         return true;
     }
@@ -50,20 +51,23 @@ pub(super) fn select_component_variant<'a>(
         }
         if let OverrideValue::Property(val) = &ov.value {
             match val {
-                serde_json::Value::Object(obj) => {
+                PropertyValue::Object(obj) => {
                     for (k, v) in obj {
                         let s = match v {
-                            serde_json::Value::String(st) => st.clone(),
-                            other => other.to_string(),
+                            PropertyValue::String(st) => st.clone(),
+                            other => serde_json::to_string(other).unwrap_or_default(),
                         };
                         requested.insert(k.clone(), s);
                     }
                 }
-                serde_json::Value::String(st) if !ov.target_path.is_empty() => {
+                PropertyValue::String(st) if !ov.target_path.is_empty() => {
                     requested.insert(ov.target_path.clone(), st.clone());
                 }
                 other if !ov.target_path.is_empty() => {
-                    requested.insert(ov.target_path.clone(), other.to_string());
+                    requested.insert(
+                        ov.target_path.clone(),
+                        serde_json::to_string(other).unwrap_or_default(),
+                    );
                 }
                 _ => {}
             }
@@ -213,7 +217,8 @@ pub(super) fn canonical_property_override_key(
         .iter()
         .filter_map(|ov| match &ov.value {
             OverrideValue::Property(val) => {
-                let norm = to_normalized_json(val);
+                let mut norm = val.clone();
+                norm.normalize();
                 let serialized = serde_json::to_string(&norm).unwrap_or_default();
                 Some((ov.target_path.clone(), serialized))
             }
@@ -419,10 +424,7 @@ pub(super) fn validate_instance_overrides_with_limits(
         for (ov_idx, ov) in node.instance_overrides.iter().enumerate() {
             let is_prop = matches!(ov.value, OverrideValue::Property(_));
             if ov.target_path.is_empty() {
-                if matches!(
-                    ov.value,
-                    OverrideValue::Property(serde_json::Value::Object(_))
-                ) {
+                if matches!(ov.value, OverrideValue::Property(PropertyValue::Object(_))) {
                     continue;
                 }
                 return Err(DesignError::Validation(format!(

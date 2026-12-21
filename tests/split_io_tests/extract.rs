@@ -5,9 +5,9 @@ use akort_design::fs::{JailedFs, WorkspaceFs};
 use akort_design::ir::{
     AkDesignDocument, Align, AssetStore, AutoLayout, ColorRgba, ConstraintAxis, Constraints,
     FilePrecondition, GridPlacement, InstanceOverride, LayoutMode, ModuleKind, NodeId, NodeKind,
-    OverrideValue, Padding, ParseMode, ParsedModule, ProjectManifest, SizingMode, SplitProject,
-    TextData, Transform2D, VariableCollection, VariableDef, VariableMode, VariableType,
-    VariableValue,
+    OverrideValue, Padding, ParseMode, ParsedModule, ProjectManifest, PropertyValue, SizingMode,
+    SplitProject, TextData, Transform2D, VariableCollection, VariableDef, VariableMode,
+    VariableType, VariableValue,
 };
 use akort_design::lang::{AkDesignFormatter, AkDesignParser};
 use akort_design::linker::{link_project, load_project_graph};
@@ -514,7 +514,7 @@ fn extract_component_prevents_id_collision_preserves_layout_and_validates_overri
         .expect("card inst")
         .instance_overrides = vec![InstanceOverride {
         target_path: "comp.card.body/comp.card.body.label".to_owned(),
-        value: OverrideValue::Property(serde_json::json!(true)),
+        value: OverrideValue::Property(PropertyValue::Bool(true)),
     }];
     assert!(matches!(
         extract_component(

@@ -12,8 +12,8 @@ use akort_design::ir::{
     AkDesignDocument, Align, BlendMode, BooleanOp, CodeConnectLabel, ColorRgba, ComponentPropType,
     EffectKind, GridTrack, ImageScaleMode, Justify, LayoutMode, LetterSpacing, LineHeight,
     MaskKind, ModuleKind, NodeId, NodeKind, NodeRecord, OverrideValue, PageMeta, PaintKind,
-    ParseMode, SharedStyleKind, SizingMode, StrokeAlign, StrokeCap, StrokeJoin, TextAlign,
-    VariableType, VariableValue,
+    ParseMode, PropertyValue, SharedStyleKind, SizingMode, StrokeAlign, StrokeCap, StrokeJoin,
+    TextAlign, VariableType, VariableValue,
 };
 use akort_design::lang::{AkDesignFormatter, AkDesignParser};
 use akort_design::traits::{DesignFormatter, DesignParser};
@@ -436,7 +436,7 @@ design "Kitchen Sink" version=2 {
     ));
     assert!(matches!(
         inst.instance_overrides[5].value,
-        OverrideValue::Property(serde_json::Value::Bool(true))
+        OverrideValue::Property(PropertyValue::Bool(true))
     ));
 
     let formatted = formatter.format_module(&parsed).unwrap();

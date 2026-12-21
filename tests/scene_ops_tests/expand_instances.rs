@@ -1,7 +1,7 @@
 use akort_design::error::DesignError;
 use akort_design::ir::{
     AkDesignDocument, ColorRgba, InstanceOverride, NodeId, NodeKind, OccurrenceId, OverrideValue,
-    PageMeta, Paint, PaintKind, SourceId, TextData,
+    PageMeta, Paint, PaintKind, PropertyValue, SourceId, TextData,
 };
 use akort_design::limits::{MAX_EXPANDED_INSTANCES, MAX_INSTANCE_DEPTH};
 use akort_design::scene::{expand_scene, expand_subtree};
@@ -61,7 +61,7 @@ fn recursive_instance_variant_override_expansion_and_guards() {
     card_cta.instance_overrides = vec![
         InstanceOverride {
             target_path: "Size".to_owned(),
-            value: OverrideValue::Property(serde_json::json!("Large")),
+            value: OverrideValue::Property(PropertyValue::from("Large")),
         },
         InstanceOverride {
             target_path: "label".to_owned(),
@@ -343,11 +343,11 @@ fn explicit_empty_slot_override_suppresses_default_and_ignores_variant_matching(
     modal_cleared.instance_overrides = vec![
         InstanceOverride {
             target_path: "slot:body".to_owned(),
-            value: OverrideValue::Property(serde_json::json!("Large")),
+            value: OverrideValue::Property(PropertyValue::from("Large")),
         },
         InstanceOverride {
             target_path: "__akort_empty_slot__:body".to_owned(),
-            value: OverrideValue::Property(serde_json::Value::Array(Vec::new())),
+            value: OverrideValue::Property(PropertyValue::Array(Vec::new())),
         },
     ];
 
@@ -431,7 +431,7 @@ fn slot_anchor_places_empty_slot_fills_inside_nested_frame_at_fractional_positio
     inst_cleared.component_id = Some(NodeId::new("modal-comp"));
     inst_cleared.instance_overrides = vec![InstanceOverride {
         target_path: "__akort_empty_slot__:body".to_owned(),
-        value: OverrideValue::Property(serde_json::Value::Array(Vec::new())),
+        value: OverrideValue::Property(PropertyValue::Array(Vec::new())),
     }];
 
     let mut doc = AkDesignDocument {

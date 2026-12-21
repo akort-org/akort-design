@@ -1,13 +1,25 @@
 use std::collections::BTreeMap;
 
+use akort_design::engine::{DesignEngine, compute_invalidation_closure};
 use akort_design::ir::{
-    ColorRgba, NodeId, NodeKind, Paint, PaintKind, PreservedFigData, SharedStyle, SharedStyleKind,
-    SourceId, VariableCollection, VariableDef, VariableMode, VariableType, VariableValue, WireGuid,
+    AkDesignDocument, AssetStore, BlendMode, ColorRgba, Effect, EffectKind, InstanceOverride,
+    NodeId, NodeKind, OverrideValue, Paint, PaintKind, ParseMode, PluginDataRecord,
+    PreservedFigData, PropertyValue, SharedStyle, SharedStyleKind, SourceId, Stroke,
+    UnknownEffectRaw, UnknownPaintRaw, VariableCollection, VariableDef, VariableMode, VariableType,
+    VariableValue, WireGuid, sha256_canonical_json,
 };
+use akort_design::kiwi::{
+    KiwiFigCompiler, decode_binary_schema, decode_message, default_fig_schema, kiwi_to_property,
+};
+use akort_design::lang::{AkDesignFormatter, AkDesignParser};
+use akort_design::linker::{MANIFEST_FILE, link_project, load_project_graph};
+use akort_design::split_io::baselines::compute_legacy_baseline_digest_candidates;
 use akort_design::split_io::{
-    compute_baseline_digests, plan_single_file_import, populate_baseline_digests, split_import,
-    sync_back,
+    compute_baseline_digests, compute_legacy_baseline_digests, plan_single_file_import,
+    populate_baseline_digests, split_import, sync_back,
 };
+use akort_design::traits::{DesignFormatter, DesignParser, FigCompiler};
+use tempfile::TempDir;
 
 use crate::common::{MockFormatter, build_rich_document, make_node, plan_to_split_project};
 
@@ -649,4 +661,315 @@ fn f13_split_import_preserves_existing_retained_baselines() {
         assert!(!sidecar.baseline_variable_digests.contains_key("newcol.tok"));
         assert!(!sidecar.baseline_style_digests.contains_key("new.style"));
     }
+}
+
+fn unwrap_fa253fa_raws(val: &mut serde_json::Value) {
+    match val {
+        serde_json::Value::Array(items) => items.iter_mut().for_each(unwrap_fa253fa_raws),
+        serde_json::Value::Object(map) => {
+            if let Some(kind) = map.get_mut("kind").and_then(|v| v.as_object_mut()) {
+                for key in ["Pattern", "Custom", "Exotic"] {
+                    if let Some(raw) = kind.get_mut(key).and_then(|v| v.get_mut("raw"))
+                        && let Some(obj) = raw.as_object_mut()
+                    {
+                        *raw = obj.remove("metadata").unwrap_or(serde_json::Value::Null);
+                    }
+                }
+            }
+            for v in map.values_mut() {
+                unwrap_fa253fa_raws(v);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn independent_fa253fa_node_digest(doc: &AkDesignDocument, node_id: &NodeId) -> String {
+    let mut canonical = doc.nodes[node_id].clone();
+    canonical.normalize();
+    canonical.order_key = String::new();
+    canonical.wire_guid = None;
+    canonical.source_id = None;
+    if canonical
+        .parent
+        .as_ref()
+        .is_some_and(|pid| !doc.nodes.contains_key(pid))
+    {
+        canonical.parent = None;
+    }
+    let mut val = serde_json::to_value(&canonical).expect("node json");
+    unwrap_fa253fa_raws(&mut val);
+    sha256_canonical_json(&val)
+}
+
+fn reload_doc(engine: &DesignEngine, p: &AkDesignParser) -> AkDesignDocument {
+    let g = load_project_graph(engine.fs(), p, MANIFEST_FILE, ParseMode::LosslessImport)
+        .expect("load project graph");
+    link_project(g).expect("link project").document
+}
+
+fn assert_glass_preserved(doc: &AkDesignDocument, wg: WireGuid) {
+    let p = doc.preserved.as_deref().expect("preserved fig data");
+    assert!(
+        p.plugin_data
+            .get(&wg)
+            .is_some_and(|l| l.iter().any(|x| x.plugin_id == "com.thirdparty.qa"))
+    );
+    assert!(
+        p.node_unmodeled_fields
+            .get(&wg)
+            .and_then(|m| m.get("exportSettings"))
+            .is_some()
+    );
+}
+
+#[test]
+fn fa253fa_legacy_baseline_raw_paint_effect_build_and_sync_back() {
+    let (c, p, f) = (
+        KiwiFigCompiler::new(),
+        AkDesignParser::new(),
+        AkDesignFormatter::new(),
+    );
+    let (g_id, e_id) = (
+        NodeId::new("screen.home.glass"),
+        NodeId::new("screen.home.edited"),
+    );
+    let seed_src = r#"design "Legacy Raw Baseline" version=1 {
+  artboard "Home" id="screen.home" w=600 h=400 {
+    rect "GlassTile" id="screen.home.glass" x=20 y=20 w=160 h=120 {
+      fill pattern {"type": "PATTERN", "scale": 2.0}
+      effect-exotic "GLASS" {"type": "GLASS", "radius": 6.0}
+    }
+    rect "EditedBox" id="screen.home.edited" x=220 y=20 w=180 h=120 fill=#2563eb
+  }
+}"#;
+    let mut seed = p.parse(seed_src, ParseMode::Strict).expect("seed").document;
+    for (id, lid) in [
+        ("screen.home", 1),
+        ("screen.home.glass", 2),
+        ("screen.home.edited", 3),
+    ] {
+        seed.nodes
+            .get_mut(&NodeId::new(id))
+            .expect("node")
+            .wire_guid = Some(WireGuid::new(3, lid));
+    }
+    let exp = serde_json::json!([
+        {"suffix": "@2x", "imageType": "PNG", "constraint": {"type": "CONTENT_SCALE", "value": 2.0}}
+    ]);
+    let mut pres = PreservedFigData::default();
+    for wg in [WireGuid::new(3, 2), WireGuid::new(3, 3)] {
+        pres.plugin_data.insert(
+            wg,
+            vec![PluginDataRecord {
+                plugin_id: "com.thirdparty.qa".to_owned(),
+                key: "opaque".to_owned(),
+                value: format!("{{\"guid\":\"{wg}\"}}"),
+            }],
+        );
+        pres.node_unmodeled_fields.insert(
+            wg,
+            BTreeMap::from([("exportSettings".to_owned(), exp.clone())]),
+        );
+    }
+    seed.preserved = Some(pres.into());
+
+    let seed_fig = c
+        .compile_fig(&seed, &AssetStore::new(), None)
+        .expect("compile");
+    let (imp_doc, imp_assets) = c.import_fig(&seed_fig).expect("import");
+    let glass_wg = imp_doc.nodes[&g_id].wire_guid.expect("glass guid");
+
+    let decoded = imp_doc
+        .preserved
+        .as_deref()
+        .filter(|x| !x.schema_blob.is_empty())
+        .and_then(|x| decode_binary_schema(&x.schema_blob).ok());
+    let schema = match decoded.as_ref() {
+        Some(s) => s,
+        None => default_fig_schema(),
+    };
+    let mut leg_doc = imp_doc.clone();
+    let leg_g = leg_doc.nodes.get_mut(&g_id).expect("legacy glass");
+    if let PaintKind::Pattern { raw } = &mut leg_g.fills[0].kind {
+        assert!(!raw.kiwi_bytes.is_empty());
+        let kv = decode_message(schema, "Paint", &raw.kiwi_bytes).expect("paint");
+        *raw = UnknownPaintRaw::from_metadata(kiwi_to_property(&kv));
+    }
+    if let EffectKind::Exotic { raw, .. } = &mut leg_g.effects[0].kind {
+        assert!(!raw.kiwi_bytes.is_empty());
+        let kv = decode_message(schema, "Effect", &raw.kiwi_bytes).expect("effect");
+        *raw = UnknownEffectRaw::from_metadata(kiwi_to_property(&kv));
+    }
+
+    let ws = TempDir::new().expect("ws");
+    for w in &split_import(&leg_doc, &imp_assets, &f)
+        .expect("split")
+        .writes
+    {
+        let full = ws.path().join(&w.rel_path);
+        std::fs::create_dir_all(full.parent().expect("dir")).expect("mkdir");
+        std::fs::write(&full, &w.contents).expect("write");
+    }
+    let home_path = ws.path().join("screens/home.akdesign");
+    let home_src = std::fs::read_to_string(&home_path).expect("home");
+    assert!(home_src.contains("fill pattern {") && !home_src.contains("kiwi("));
+    assert!(home_src.contains("effect-exotic \"GLASS\" {"));
+
+    let engine = DesignEngine::new(ws.path()).expect("engine");
+    let base = reload_doc(&engine, &p);
+    let fa_digests: BTreeMap<NodeId, String> = base
+        .nodes
+        .keys()
+        .map(|id| (id.clone(), independent_fa253fa_node_digest(&base, id)))
+        .collect();
+    assert_ne!(
+        fa_digests[&g_id],
+        compute_baseline_digests(&base).nodes[&g_id]
+    );
+    assert!(
+        compute_legacy_baseline_digest_candidates(&base).nodes[&g_id].contains(&fa_digests[&g_id])
+    );
+    assert!(
+        compute_legacy_baseline_digest_candidates(&imp_doc).nodes[&g_id]
+            .contains(&fa_digests[&g_id])
+    );
+
+    let fa_g_digest = fa_digests[&g_id].clone();
+    let fa_e_digest = fa_digests[&e_id].clone();
+    let sc_path = ws.path().join("preservation/fig-envelope.json");
+    let mut sc: PreservedFigData =
+        serde_json::from_slice(&std::fs::read(&sc_path).expect("read")).expect("sidecar");
+    sc.baseline_node_digests = fa_digests;
+    std::fs::write(&sc_path, serde_json::to_vec_pretty(&sc).expect("json")).expect("write");
+
+    // 1. Build path: untouched raw-paint/effect node must not drift; edited node must invalidate.
+    let clean = reload_doc(&engine, &p);
+    assert!(compute_invalidation_closure(&clean, None, None).is_clean_roundtrip);
+    let mut h_mod = p
+        .parse_with_file(
+            &home_src,
+            Some("screens/home.akdesign"),
+            ParseMode::LosslessImport,
+        )
+        .expect("parse");
+    h_mod.document.nodes.get_mut(&e_id).expect("edited").width = 240.0;
+    std::fs::write(&home_path, f.format_module(&h_mod).expect("fmt")).expect("write");
+
+    let build_inv = compute_invalidation_closure(&reload_doc(&engine, &p), None, None);
+    assert!(!build_inv.invalidated_nodes.contains(&g_id));
+    assert!(build_inv.invalidated_nodes.contains(&e_id));
+
+    let built = engine
+        .compile_to_fig(MANIFEST_FILE, None, None)
+        .expect("build");
+    let (built_doc, _) = c
+        .import_fig(&std::fs::read(ws.path().join(&built.path)).expect("fig"))
+        .expect("import built");
+    assert!((built_doc.nodes[&e_id].width - 240.0).abs() < 1e-3);
+    assert!(
+        matches!(&built_doc.nodes[&g_id].fills[0].kind, PaintKind::Pattern { raw } if !raw.kiwi_bytes.is_empty())
+    );
+    assert!(
+        matches!(&built_doc.nodes[&g_id].effects[0].kind, EffectKind::Exotic { kind, raw } if kind == "GLASS" && !raw.kiwi_bytes.is_empty())
+    );
+    assert_glass_preserved(&built_doc, glass_wg);
+
+    // 2. sync_back path: kiwi("<b64>") raw node must still match carried-over fa253fa baseline.
+    let mut inc = imp_doc;
+    inc.nodes.get_mut(&e_id).expect("edited").width = 300.0;
+    let inc_fig = c
+        .compile_fig(&inc, &imp_assets, None)
+        .expect("compile incoming");
+    std::fs::write(ws.path().join("incoming.fig"), &inc_fig).expect("write fig");
+
+    engine.sync_back("incoming.fig").expect("sync_back");
+    let synced_src = std::fs::read_to_string(&home_path).expect("synced");
+    assert!(synced_src.contains("fill pattern kiwi(\""));
+    assert!(synced_src.contains("effect-exotic \"GLASS\" kiwi(\""));
+
+    let synced_doc = reload_doc(&engine, &p);
+    assert!((synced_doc.nodes[&e_id].width - 300.0).abs() < 1e-3);
+    assert_ne!(
+        synced_doc
+            .preserved
+            .as_ref()
+            .expect("preserved")
+            .baseline_node_digests[&e_id],
+        fa_e_digest,
+        "edited node baseline digest must update after sync_back"
+    );
+    let sync_inv = compute_invalidation_closure(&synced_doc, None, None);
+    assert!(sync_inv.is_clean_roundtrip, "{sync_inv:?}");
+    assert!(!sync_inv.invalidated_nodes.contains(&g_id));
+    assert_glass_preserved(&synced_doc, glass_wg);
+
+    // Even when a synced kiwi("<b64>") node is checked against its carried-over fa253fa digest
+    // alongside a further edit, only the edited node invalidates.
+    let mut post_sync_legacy = synced_doc;
+    let mut post_p = (**post_sync_legacy.preserved.as_ref().expect("p")).clone();
+    post_p
+        .baseline_node_digests
+        .insert(g_id.clone(), fa_g_digest);
+    post_sync_legacy.preserved = Some(akort_design::ir::SharedPreservedFigData::new(post_p));
+    post_sync_legacy.nodes.get_mut(&e_id).expect("e").width = 320.0;
+    let post_inv = compute_invalidation_closure(&post_sync_legacy, None, None);
+    assert!(!post_inv.invalidated_nodes.contains(&g_id));
+    assert!(post_inv.invalidated_nodes.contains(&e_id));
+}
+
+#[test]
+fn fa253fa_legacy_baseline_projects_strokes_overrides_and_shared_styles() {
+    let custom = |k: &str, v: PropertyValue| Paint {
+        kind: PaintKind::Custom {
+            kind: k.to_owned(),
+            raw: UnknownPaintRaw::from_metadata(v),
+        },
+        ..Paint::default()
+    };
+    let pat = Paint {
+        kind: PaintKind::Pattern {
+            raw: UnknownPaintRaw::default(),
+        },
+        ..Paint::default()
+    };
+    let nid = NodeId::new("card.exotic");
+    let mut node = make_node("card.exotic", "card.exotic", NodeKind::Instance, "Card");
+    node.strokes.push(Stroke {
+        paint: custom("SHADER", PropertyValue::Float(0.5)),
+        ..Stroke::default()
+    });
+    node.instance_overrides.push(InstanceOverride {
+        target_path: "slot.bg".to_owned(),
+        value: OverrideValue::Fills(vec![pat]),
+    });
+    let style = SharedStyle {
+        name: "fx.glass".to_owned(),
+        kind: SharedStyleKind::Effect,
+        paints: vec![custom("NOISE", PropertyValue::Int(7))],
+        text_style: None,
+        effects: vec![Effect {
+            visible: true,
+            blend_mode: BlendMode::Normal,
+            kind: EffectKind::Exotic {
+                kind: "GLASS".to_owned(),
+                raw: UnknownEffectRaw::from_metadata(PropertyValue::Float(4.0)),
+            },
+        }],
+    };
+    let mut doc = AkDesignDocument::default();
+    doc.nodes.insert(nid.clone(), node);
+    doc.styles.insert("fx.glass".to_owned(), style.clone());
+    let exp_node = independent_fa253fa_node_digest(&doc, &nid);
+    let mut sval = serde_json::to_value(&style).expect("style json");
+    unwrap_fa253fa_raws(&mut sval);
+    let exp_style = sha256_canonical_json(&sval);
+    let (cur, v1, cands) = (
+        compute_baseline_digests(&doc),
+        compute_legacy_baseline_digests(&doc),
+        compute_legacy_baseline_digest_candidates(&doc),
+    );
+    assert!(cur.nodes[&nid] != exp_node && cur.styles["fx.glass"] != exp_style);
+    assert!(v1.nodes[&nid] == exp_node && v1.styles["fx.glass"] == exp_style);
+    assert!(cands.nodes[&nid].contains(&exp_node) && cands.styles["fx.glass"].contains(&exp_style));
 }

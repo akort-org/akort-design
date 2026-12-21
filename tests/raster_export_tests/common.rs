@@ -5,9 +5,9 @@ use akort_design::fixtures::{INTER_FONT_TTF, JETBRAINS_MONO_FONT_TTF};
 use akort_design::ir::{
     AkDesignDocument, BlendMode, BooleanOp, ColorRgba, CornerRadii, Effect, EffectKind, EllipseArc,
     FontFaceData, FontSpec, GradientStop, MaskKind, NodeId, NodeKind, NodeRecord, PageMeta, Paint,
-    PaintKind, PositionedGlyph, RgbaImage, ShapedGlyphRun, ShapedText, Stroke, StrokeAlign,
-    StrokeCap, StrokeJoin, StrokeWeights, TextData, TextDecoration, TextMetrics, TextRun,
-    TextStyle, Transform2D, VectorData,
+    PaintKind, PositionedGlyph, PropertyValue, RgbaImage, ShapedGlyphRun, ShapedText, Stroke,
+    StrokeAlign, StrokeCap, StrokeJoin, StrokeWeights, TextData, TextDecoration, TextMetrics,
+    TextRun, TextStyle, Transform2D, UnknownEffectRaw, UnknownPaintRaw, VectorData,
 };
 use akort_design::raster::encode_rgba_png_deterministic;
 use akort_design::traits::{AssetLookup, IconResolver, TextShaper};
@@ -494,7 +494,10 @@ pub(crate) fn build_comprehensive_card_doc() -> (AkDesignDocument, MockAssets) {
         blend_mode: BlendMode::Normal,
         kind: EffectKind::Exotic {
             kind: "NOISE".to_owned(),
-            raw: serde_json::json!({ "density": 0.4 }),
+            raw: UnknownEffectRaw::from_metadata(PropertyValue::Object(BTreeMap::from([(
+                "density".to_owned(),
+                PropertyValue::Float(0.4),
+            )]))),
         },
     });
 
@@ -511,7 +514,10 @@ pub(crate) fn build_comprehensive_card_doc() -> (AkDesignDocument, MockAssets) {
         opacity: 1.0,
         blend_mode: BlendMode::Normal,
         kind: PaintKind::Pattern {
-            raw: serde_json::json!({ "tile": "dots" }),
+            raw: UnknownPaintRaw::from_metadata(PropertyValue::Object(BTreeMap::from([(
+                "tile".to_owned(),
+                PropertyValue::String("dots".to_owned()),
+            )]))),
         },
     });
     unsupported_paints.fills.push(Paint {

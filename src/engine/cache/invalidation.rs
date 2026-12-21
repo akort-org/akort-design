@@ -4,7 +4,8 @@ use crate::ir::{
     AkDesignDocument, ConstraintAxis, NodeId, NodeKind, PreservedFigData, SizingMode, ThemeOverlay,
     ViewportSpec, WireGuid,
 };
-use crate::split_io::{compute_baseline_digests, compute_legacy_baseline_digests};
+use crate::split_io::baselines::compute_legacy_baseline_digest_candidates;
+use crate::split_io::compute_baseline_digests;
 
 use super::{
     InvalidationReport, TokenInvalidationCtx, enqueue_node, enqueue_subtree, find_collection,
@@ -40,7 +41,7 @@ pub fn compute_invalidation_closure(
     };
 
     let current = compute_baseline_digests(doc);
-    let legacy = compute_legacy_baseline_digests(doc);
+    let legacy = compute_legacy_baseline_digest_candidates(doc);
     let mut invalidated_collections = BTreeSet::new();
     let mut diffed_variables = BTreeSet::new();
     let mut invalidated_styles = BTreeSet::new();
@@ -140,7 +141,11 @@ pub fn compute_invalidation_closure(
     } else {
         for (nid, cur_digest) in &current.nodes {
             let matches_baseline = preserved.baseline_node_digests.get(nid).is_some_and(|b| {
-                b == cur_digest || legacy.nodes.get(nid).is_some_and(|leg| b == leg)
+                b == cur_digest
+                    || legacy
+                        .nodes
+                        .get(nid)
+                        .is_some_and(|cands| cands.iter().any(|leg| b == leg))
             });
             if !matches_baseline {
                 enqueue_node(nid, doc, &mut invalidated_nodes, &mut queue);
@@ -294,14 +299,17 @@ pub fn compute_invalidation_closure(
 
 fn diff_digest_maps_with_legacy<K: Ord + Clone>(
     current: &BTreeMap<K, String>,
-    legacy: &BTreeMap<K, String>,
+    legacy: &BTreeMap<K, Vec<String>>,
     baseline: &BTreeMap<K, String>,
     out: &mut BTreeSet<K>,
 ) {
     for (k, cur_digest) in current {
-        let matches_baseline = baseline
-            .get(k)
-            .is_some_and(|b| b == cur_digest || legacy.get(k).is_some_and(|leg| b == leg));
+        let matches_baseline = baseline.get(k).is_some_and(|b| {
+            b == cur_digest
+                || legacy
+                    .get(k)
+                    .is_some_and(|cands| cands.iter().any(|leg| b == leg))
+        });
         if !matches_baseline {
             out.insert(k.clone());
         }

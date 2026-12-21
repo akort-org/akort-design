@@ -1,7 +1,11 @@
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+
 use crate::error::DesignResult;
 use crate::ir::{
     BlendMode, ColorRgba, Effect, EffectKind, GradientStop, ImageFilters, ImageScaleMode, NodeKind,
-    NodeRecord, Paint, PaintKind, Stroke, StrokeCap, StrokeJoin, TextData, Transform2D,
+    NodeRecord, Paint, PaintKind, PropertyValue, Stroke, StrokeCap, StrokeJoin, TextData,
+    Transform2D, UnknownEffectRaw, UnknownPaintRaw,
 };
 use crate::lang::lexer::{Token, TokenKind};
 
@@ -203,14 +207,25 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Ident(s) if s == "pattern" => {
                 self.advance();
-                let raw = self.parse_json_value()?;
-                paint.kind = PaintKind::Pattern { raw };
+                let (kiwi_bytes, metadata) = self.parse_unknown_raw_payload()?;
+                paint.kind = PaintKind::Pattern {
+                    raw: UnknownPaintRaw {
+                        kiwi_bytes,
+                        metadata,
+                    },
+                };
             }
             TokenKind::Ident(s) if s == "custom" => {
                 self.advance();
                 let kind = self.expect_string("custom paint kind")?;
-                let raw = self.parse_json_value()?;
-                paint.kind = PaintKind::Custom { kind, raw };
+                let (kiwi_bytes, metadata) = self.parse_unknown_raw_payload()?;
+                paint.kind = PaintKind::Custom {
+                    kind,
+                    raw: UnknownPaintRaw {
+                        kiwi_bytes,
+                        metadata,
+                    },
+                };
             }
             _ => {
                 return Err(self.error_at(
@@ -222,6 +237,27 @@ impl<'a> Parser<'a> {
         }
 
         Ok(paint)
+    }
+
+    fn parse_unknown_raw_payload(&mut self) -> DesignResult<(Vec<u8>, Option<PropertyValue>)> {
+        if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "kiwi") {
+            self.advance();
+            self.expect_token(TokenKind::LParen, "`(`")?;
+            let b64_tok = self.peek().clone();
+            let b64 = self.expect_string("base64 kiwi payload")?;
+            self.expect_token(TokenKind::RParen, "`)`")?;
+            let bytes = BASE64_STANDARD.decode(&b64).map_err(|err| {
+                self.error_at(
+                    &b64_tok,
+                    format!("invalid base64 in kiwi(...): {err}"),
+                    None,
+                )
+            })?;
+            Ok((bytes, None))
+        } else {
+            let meta = self.parse_property_value()?;
+            Ok((Vec::new(), Some(meta)))
+        }
     }
 
     pub(super) fn parse_paint_body(&mut self) -> DesignResult<Paint> {
@@ -602,7 +638,7 @@ impl<'a> Parser<'a> {
             }
             "effect-exotic" => {
                 let kind_name = self.expect_string("exotic effect kind")?;
-                let raw = self.parse_json_value()?;
+                let (kiwi_bytes, metadata) = self.parse_unknown_raw_payload()?;
                 while self.is_attr_start() {
                     let key_tok = self.advance().clone();
                     let key = self.expect_ident_str(&key_tok)?;
@@ -617,7 +653,10 @@ impl<'a> Parser<'a> {
                 }
                 EffectKind::Exotic {
                     kind: kind_name,
-                    raw,
+                    raw: UnknownEffectRaw {
+                        kiwi_bytes,
+                        metadata,
+                    },
                 }
             }
             _ => return Err(self.error_at(kw_tok, format!("unknown effect `{kw}`"), None)),

@@ -2,11 +2,9 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::rc::Rc;
 
-use serde_json::Value;
-
 use crate::ir::{
     AkDesignDocument, CornerRadii, ExpandedInstance, InstanceOverride, NodeId, NodeKind,
-    NodeRecord, OccurrenceId, OverrideValue, TextData,
+    NodeRecord, OccurrenceId, OverrideValue, PropertyValue, TextData,
 };
 use crate::limits::MAX_INSTANCE_DEPTH;
 
@@ -222,20 +220,23 @@ pub(super) fn select_component_variant<'a>(
     for ov in overrides {
         if let OverrideValue::Property(val) = &ov.value {
             match val {
-                Value::Object(obj) => {
+                PropertyValue::Object(obj) => {
                     for (k, v) in obj {
                         let s = match v {
-                            Value::String(st) => st.clone(),
-                            other => other.to_string(),
+                            PropertyValue::String(st) => st.clone(),
+                            other => serde_json::to_string(other).unwrap_or_default(),
                         };
                         requested.insert(k.clone(), s);
                     }
                 }
-                Value::String(st) if !ov.target_path.is_empty() => {
+                PropertyValue::String(st) if !ov.target_path.is_empty() => {
                     requested.insert(ov.target_path.clone(), st.clone());
                 }
                 other if !ov.target_path.is_empty() => {
-                    requested.insert(ov.target_path.clone(), other.to_string());
+                    requested.insert(
+                        ov.target_path.clone(),
+                        serde_json::to_string(other).unwrap_or_default(),
+                    );
                 }
                 _ => {}
             }
@@ -415,7 +416,7 @@ impl<'a> Projector<'a> {
                     && !slot_name.is_empty()
                     && matches!(
                         &ov.value,
-                        OverrideValue::Property(Value::Array(arr)) if arr.is_empty()
+                        OverrideValue::Property(PropertyValue::Array(arr)) if arr.is_empty()
                     )
                 {
                     inst_slot_fills.entry(slot_name.to_owned()).or_default();

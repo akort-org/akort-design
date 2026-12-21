@@ -1,10 +1,8 @@
 use std::collections::BTreeMap;
 
-use serde_json::json;
-
 use crate::ir::{
-    AkDesignDocument, LayoutMode, LintFixOp, LintFixPlan, NodeId, NodeRecord, PaintKind,
-    ParsedModule, ProjectSourceIndex, normalize_f32,
+    AkDesignDocument, FixReplacement, LayoutMode, LintFixOp, LintFixPlan, NodeId, NodeRecord,
+    PaintKind, ParsedModule, ProjectSourceIndex, normalize_f32,
 };
 use crate::lint::rules::{
     LintConfig, RADIUS_SHORTHAND_BINDING_KEYS, find_matching_float_token, has_binding, is_on_grid,
@@ -93,7 +91,7 @@ pub(super) fn plan_radius_fixes(
             ops.push(LintFixOp {
                 node_id: node_id.clone(),
                 property: format!("variable_bindings.fields.{}", spec.bind_key),
-                replacement: json!(rewritten),
+                replacement: FixReplacement::String(rewritten),
             });
             push_float_op_if_changed(ops, node_id, spec.field_prop, val, tok_val);
         } else if !config
@@ -135,7 +133,7 @@ pub(super) fn plan_spacing_fixes(
             ops.push(LintFixOp {
                 node_id: node_id.clone(),
                 property: format!("variable_bindings.fields.{}", spec.bind_key),
-                replacement: json!(rewritten),
+                replacement: FixReplacement::String(rewritten),
             });
             push_float_op_if_changed(ops, node_id, spec.field_prop, val, tok_val);
         } else {
@@ -145,8 +143,8 @@ pub(super) fn plan_spacing_fixes(
     }
 }
 
-fn value_as_f32(value: &serde_json::Value) -> Option<f32> {
-    value.as_f64().map(|v| normalize_f32(v as f32))
+fn value_as_f32(value: &FixReplacement) -> Option<f32> {
+    value.as_f32().filter(|v| v.is_finite()).map(normalize_f32)
 }
 
 fn apply_f32_field(field: &mut f32, target: f32) -> bool {

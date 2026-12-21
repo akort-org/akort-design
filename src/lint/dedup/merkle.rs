@@ -3,8 +3,8 @@ use sha2::{Digest, Sha256};
 use crate::ir::{
     AutoLayout, ColorRgba, CornerRadii, Effect, EffectKind, GridTrack, ImageFilters,
     InstanceOverride, LetterSpacing, LineHeight, NodeId, NodeKind, NodeRecord, OverrideValue,
-    Paint, PaintKind, Stroke, StrokeWeights, TextData, TextStyle, Transform2D, normalize_f32,
-    normalize_f64,
+    Paint, PaintKind, PropertyValue, Stroke, StrokeWeights, TextData, TextStyle, Transform2D,
+    normalize_f32, normalize_f64,
 };
 
 pub(super) fn feed_str(h: &mut Sha256, s: &str) {
@@ -42,42 +42,56 @@ fn feed_f64(h: &mut Sha256, v: f64) {
     h.update(bits.to_le_bytes());
 }
 
-fn feed_json_value(h: &mut Sha256, val: &serde_json::Value) {
+fn feed_property_value(h: &mut Sha256, val: &PropertyValue) {
     match val {
-        serde_json::Value::Null => feed_str(h, "Null"),
-        serde_json::Value::Bool(b) => {
+        PropertyValue::Null => feed_str(h, "Null"),
+        PropertyValue::Bool(b) => {
             feed_str(h, "Bool");
             feed_bool(h, *b);
         }
-        serde_json::Value::Number(n) => {
+        PropertyValue::Int(i) => {
             feed_str(h, "Number");
-            if let Some(f) = n.as_f64() {
-                feed_f64(h, f);
-            } else {
-                feed_str(h, &n.to_string());
-            }
+            feed_f64(h, *i as f64);
         }
-        serde_json::Value::String(s) => {
+        PropertyValue::Uint(u) => {
+            feed_str(h, "Number");
+            feed_f64(h, *u as f64);
+        }
+        PropertyValue::Float(f) => {
+            feed_str(h, "Number");
+            feed_f64(h, *f);
+        }
+        PropertyValue::String(s) => {
             feed_str(h, "String");
             feed_str(h, s);
         }
-        serde_json::Value::Array(items) => {
+        PropertyValue::Array(items) => {
             feed_str(h, "Array");
             feed_u64(h, items.len() as u64);
             for item in items {
-                feed_json_value(h, item);
+                feed_property_value(h, item);
             }
         }
-        serde_json::Value::Object(map) => {
+        PropertyValue::Object(map) => {
             feed_str(h, "Object");
-            let mut entries: Vec<(&String, &serde_json::Value)> = map.iter().collect();
-            entries.sort_by(|a, b| a.0.cmp(b.0));
-            feed_u64(h, entries.len() as u64);
-            for (k, v) in entries {
+            feed_u64(h, map.len() as u64);
+            for (k, v) in map {
                 feed_str(h, k);
-                feed_json_value(h, v);
+                feed_property_value(h, v);
             }
         }
+    }
+}
+
+fn feed_unknown_raw(h: &mut Sha256, kiwi_bytes: &[u8], metadata: Option<&PropertyValue>) {
+    feed_u64(h, kiwi_bytes.len() as u64);
+    h.update(kiwi_bytes);
+    match metadata {
+        Some(meta) => {
+            feed_bool(h, true);
+            feed_property_value(h, meta);
+        }
+        None => feed_bool(h, false),
     }
 }
 
@@ -109,7 +123,7 @@ fn feed_instance_override(h: &mut Sha256, ov: &InstanceOverride) {
         }
         OverrideValue::Property(val) => {
             feed_str(h, "Property");
-            feed_json_value(h, val);
+            feed_property_value(h, val);
         }
     }
 }
@@ -226,7 +240,7 @@ pub(super) fn feed_paint_structure(h: &mut Sha256, paint: &Paint, parameterize_s
             feed_str(h, "Pattern");
             feed_bool(h, paint.visible);
             feed_f32(h, paint.opacity);
-            feed_str(h, &raw.to_string());
+            feed_unknown_raw(h, &raw.kiwi_bytes, raw.metadata.as_ref());
         }
         PaintKind::Video {
             video_hash,
@@ -243,7 +257,7 @@ pub(super) fn feed_paint_structure(h: &mut Sha256, paint: &Paint, parameterize_s
             feed_bool(h, paint.visible);
             feed_f32(h, paint.opacity);
             feed_str(h, kind);
-            feed_str(h, &raw.to_string());
+            feed_unknown_raw(h, &raw.kiwi_bytes, raw.metadata.as_ref());
         }
     }
 }
@@ -332,7 +346,7 @@ fn feed_effect(h: &mut Sha256, effect: &Effect) {
         EffectKind::Exotic { kind, raw } => {
             feed_str(h, "Exotic");
             feed_str(h, kind);
-            feed_str(h, &raw.to_string());
+            feed_unknown_raw(h, &raw.kiwi_bytes, raw.metadata.as_ref());
         }
     }
 }

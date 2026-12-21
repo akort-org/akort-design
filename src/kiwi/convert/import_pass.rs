@@ -163,8 +163,6 @@ fn import_fig_inner(
     let (schema, schema_reservation) = decode_binary_schema_with_budget(&schema_raw, budget)?;
     let (message, _message_reservation) =
         decode_message_with_budget(&schema, "Message", &data_raw, budget)?;
-    drop(schema);
-    drop(schema_reservation);
     drop(data_raw);
     container_reservation.resize(schema_raw.len())?;
 
@@ -506,6 +504,7 @@ fn import_fig_inner(
                             .map(|p| {
                                 paint_from_kiwi(
                                     p,
+                                    &schema,
                                     &var_guid_to_token,
                                     &preserved.asset_wire_to_sha256,
                                 )
@@ -518,6 +517,7 @@ fn import_fig_inner(
                 Some(text_style_from_nc(
                     nc,
                     &TextStyle::default(),
+                    &schema,
                     &var_guid_to_token,
                     &preserved.asset_wire_to_sha256,
                 ))
@@ -527,7 +527,7 @@ fn import_fig_inner(
             let effects = nc
                 .field("effects")
                 .and_then(KiwiValue::as_array)
-                .map(|arr| arr.iter().map(effect_from_kiwi).collect())
+                .map(|arr| arr.iter().map(|e| effect_from_kiwi(e, &schema)).collect())
                 .unwrap_or_default();
             preserved
                 .resource_guids
@@ -703,6 +703,7 @@ fn import_fig_inner(
 
     // Pass 5: build NodeRecords for all non-canvas scene nodes.
     let proj_ctx = NodeProjectionCtx {
+        schema: &schema,
         guid_to_node_id: &guid_to_node_id,
         col_guid_to_name: &col_guid_to_name,
         mode_guid_to_id: &mode_guid_to_id,
@@ -776,6 +777,8 @@ fn import_fig_inner(
     for (guid, nc) in pending_preserved_captures {
         capture_preserved_fields(nc, guid, &mut preserved, budget, &mut preserved_reservation)?;
     }
+    drop(schema);
+    drop(schema_reservation);
 
     populate_baseline_digests(&mut preserved, &doc);
     doc.preserved = Some(SharedPreservedFigData::with_budget_guard(

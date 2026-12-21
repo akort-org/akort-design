@@ -187,6 +187,7 @@ pub(super) fn text_decoration_to_wire(d: TextDecoration) -> &'static str {
 pub(super) fn text_style_from_nc(
     nc: &KiwiValue,
     base: &TextStyle,
+    schema: &KiwiSchema,
     var_guid_to_token: &BTreeMap<WireGuid, String>,
     wire_to_sha256: &BTreeMap<String, String>,
 ) -> TextStyle {
@@ -230,7 +231,7 @@ pub(super) fn text_style_from_nc(
     if let Some(paints) = nc.field("fillPaints").and_then(KiwiValue::as_array)
         && let Some(first) = paints.first()
     {
-        let converted = paint_from_kiwi(first, var_guid_to_token, wire_to_sha256);
+        let converted = paint_from_kiwi(first, schema, var_guid_to_token, wire_to_sha256);
         if let PaintKind::Solid { color, token_ref } = converted.kind {
             style.color = Some(color);
             style.color_token = token_ref;
@@ -261,11 +262,17 @@ pub(super) fn text_style_from_nc(
 
 pub(super) fn text_data_from_nc(
     nc: &KiwiValue,
+    schema: &KiwiSchema,
     var_guid_to_token: &BTreeMap<WireGuid, String>,
     wire_to_sha256: &BTreeMap<String, String>,
 ) -> TextData {
-    let default_style =
-        text_style_from_nc(nc, &TextStyle::default(), var_guid_to_token, wire_to_sha256);
+    let default_style = text_style_from_nc(
+        nc,
+        &TextStyle::default(),
+        schema,
+        var_guid_to_token,
+        wire_to_sha256,
+    );
     let td = nc.field("textData");
     let content = td
         .and_then(|t| t.field("characters"))
@@ -288,7 +295,13 @@ pub(super) fn text_data_from_nc(
             }
             override_map.insert(
                 sid,
-                text_style_from_nc(entry, &default_style, var_guid_to_token, wire_to_sha256),
+                text_style_from_nc(
+                    entry,
+                    &default_style,
+                    schema,
+                    var_guid_to_token,
+                    wire_to_sha256,
+                ),
             );
         }
     }

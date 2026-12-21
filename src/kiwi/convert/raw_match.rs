@@ -5,11 +5,15 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 
 use crate::error::DesignResult;
 use crate::ir::{
-    AkDesignDocument, BlendMode, ColorRgba, DocumentColorProfile, ImageScaleMode, NodeId, NodeKind,
-    NodeRecord, OverrideValue, PageMeta, Paint, PaintKind, PreservedFigData, SharedStyle,
-    SharedStyleKind, TextData, TextStyle, VariableCollection, VariableDef, VariableType, WireGuid,
+    AkDesignDocument, BlendMode, ColorRgba, DocumentColorProfile, Effect, EffectKind,
+    ImageScaleMode, NodeId, NodeKind, NodeRecord, OverrideValue, PageMeta, Paint, PaintKind,
+    PreservedFigData, SharedStyle, SharedStyleKind, TextData, TextStyle, VariableCollection,
+    VariableDef, VariableType, WireGuid,
 };
-use crate::kiwi::schema_table::{KiwiFieldType, KiwiSchema, KiwiValue, json_to_kiwi_for_type};
+use crate::kiwi::schema_table::{
+    KiwiFieldType, KiwiSchema, KiwiValue, encode_message, json_to_kiwi_for_type,
+    property_to_kiwi_for_type,
+};
 use crate::kiwi::wire::reserve_additional;
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
 
@@ -189,8 +193,22 @@ pub(super) fn normalize_token_ref_for_match(
         .to_owned()
 }
 
+fn normalize_effect_for_raw_match(effect: &mut Effect, schema: &KiwiSchema) {
+    if let EffectKind::Exotic { raw, .. } = &mut effect.kind
+        && raw.kiwi_bytes.is_empty()
+        && let Some(meta) = &raw.metadata
+        && let Ok(kv) =
+            property_to_kiwi_for_type(schema, &KiwiFieldType::Named("Effect".to_owned()), meta, 0)
+        && let Ok(bytes) = encode_message(schema, "Effect", &kv)
+    {
+        raw.kiwi_bytes = bytes;
+        raw.metadata = None;
+    }
+}
+
 pub(super) fn normalize_paint_for_raw_match(
     paint: &mut Paint,
+    schema: &KiwiSchema,
     resolve_var_guid: &dyn Fn(&str) -> Option<(WireGuid, VariableType)>,
     var_guid_to_token: &BTreeMap<WireGuid, String>,
     wire_to_sha256: &BTreeMap<String, String>,
@@ -214,12 +232,28 @@ pub(super) fn normalize_paint_for_raw_match(
         PaintKind::Image { asset_hash, .. } => {
             *asset_hash = resolve_imported_image_hash(asset_hash, wire_to_sha256);
         }
-        PaintKind::Pattern { .. } | PaintKind::Video { .. } | PaintKind::Custom { .. } => {}
+        PaintKind::Pattern { raw } | PaintKind::Custom { raw, .. } => {
+            if raw.kiwi_bytes.is_empty()
+                && let Some(meta) = &raw.metadata
+                && let Ok(kv) = property_to_kiwi_for_type(
+                    schema,
+                    &KiwiFieldType::Named("Paint".to_owned()),
+                    meta,
+                    0,
+                )
+                && let Ok(bytes) = encode_message(schema, "Paint", &kv)
+            {
+                raw.kiwi_bytes = bytes;
+                raw.metadata = None;
+            }
+        }
+        PaintKind::Video { .. } => {}
     }
 }
 
 pub(super) fn canonicalize_node_for_raw_match(
     rec: &mut NodeRecord,
+    schema: &KiwiSchema,
     resolve_var_guid: &dyn Fn(&str) -> Option<(WireGuid, VariableType)>,
     var_guid_to_token: &BTreeMap<WireGuid, String>,
     wire_to_sha256: &BTreeMap<String, String>,
@@ -264,15 +298,25 @@ pub(super) fn canonicalize_node_for_raw_match(
     }
 
     for paint in &mut rec.fills {
-        normalize_paint_for_raw_match(paint, resolve_var_guid, var_guid_to_token, wire_to_sha256);
-    }
-    for stroke in &mut rec.strokes {
         normalize_paint_for_raw_match(
-            &mut stroke.paint,
+            paint,
+            schema,
             resolve_var_guid,
             var_guid_to_token,
             wire_to_sha256,
         );
+    }
+    for stroke in &mut rec.strokes {
+        normalize_paint_for_raw_match(
+            &mut stroke.paint,
+            schema,
+            resolve_var_guid,
+            var_guid_to_token,
+            wire_to_sha256,
+        );
+    }
+    for effect in &mut rec.effects {
+        normalize_effect_for_raw_match(effect, schema);
     }
     if let Some(text) = &mut rec.text {
         if let Some(tok) = text.default_style.color_token.as_mut() {
@@ -289,6 +333,7 @@ pub(super) fn canonicalize_node_for_raw_match(
             for paint in paints {
                 normalize_paint_for_raw_match(
                     paint,
+                    schema,
                     resolve_var_guid,
                     var_guid_to_token,
                     wire_to_sha256,
@@ -324,6 +369,7 @@ fn strip_text_colors_for_shaping(mut td: TextData) -> TextData {
 pub(super) fn text_shaping_matches_raw_nc(
     node: &NodeRecord,
     raw_nc: &KiwiValue,
+    schema: &KiwiSchema,
     var_guid_to_token: &BTreeMap<WireGuid, String>,
     wire_to_sha256: &BTreeMap<String, String>,
 ) -> bool {
@@ -336,7 +382,7 @@ pub(super) fn text_shaping_matches_raw_nc(
     if (raw_w - node.width).abs() > 1e-3 || (raw_h - node.height).abs() > 1e-3 {
         return false;
     }
-    let raw_text = text_data_from_nc(raw_nc, var_guid_to_token, wire_to_sha256);
+    let raw_text = text_data_from_nc(raw_nc, schema, var_guid_to_token, wire_to_sha256);
     strip_text_colors_for_shaping(raw_text) == strip_text_colors_for_shaping(cur_text.clone())
 }
 
@@ -543,6 +589,7 @@ pub(super) fn variable_matches_raw_nc(
 pub(super) fn style_matches_raw_nc(
     style: &SharedStyle,
     raw_nc: &KiwiValue,
+    schema: &KiwiSchema,
     var_guid_to_token: &BTreeMap<WireGuid, String>,
     wire_to_sha256: &BTreeMap<String, String>,
     resolve_var_guid: &dyn Fn(&str) -> Option<(WireGuid, VariableType)>,
@@ -570,7 +617,7 @@ pub(super) fn style_matches_raw_nc(
             .and_then(KiwiValue::as_array)
             .map(|arr| {
                 arr.iter()
-                    .map(|p| paint_from_kiwi(p, var_guid_to_token, wire_to_sha256))
+                    .map(|p| paint_from_kiwi(p, schema, var_guid_to_token, wire_to_sha256))
                     .collect()
             })
             .unwrap_or_default()
@@ -579,6 +626,7 @@ pub(super) fn style_matches_raw_nc(
         Some(text_style_from_nc(
             raw_nc,
             &TextStyle::default(),
+            schema,
             var_guid_to_token,
             wire_to_sha256,
         ))
@@ -588,7 +636,7 @@ pub(super) fn style_matches_raw_nc(
     let effects = raw_nc
         .field("effects")
         .and_then(KiwiValue::as_array)
-        .map(|arr| arr.iter().map(effect_from_kiwi).collect())
+        .map(|arr| arr.iter().map(|e| effect_from_kiwi(e, schema)).collect())
         .unwrap_or_default();
     let mut projected = SharedStyle {
         name,
@@ -598,7 +646,16 @@ pub(super) fn style_matches_raw_nc(
         effects,
     };
     for p in &mut projected.paints {
-        normalize_paint_for_raw_match(p, resolve_var_guid, var_guid_to_token, wire_to_sha256);
+        normalize_paint_for_raw_match(
+            p,
+            schema,
+            resolve_var_guid,
+            var_guid_to_token,
+            wire_to_sha256,
+        );
+    }
+    for e in &mut projected.effects {
+        normalize_effect_for_raw_match(e, schema);
     }
     if let Some(ts) = &mut projected.text_style
         && let Some(tok) = ts.color_token.as_mut()
@@ -612,7 +669,16 @@ pub(super) fn style_matches_raw_nc(
         current.paints.clear();
     }
     for p in &mut current.paints {
-        normalize_paint_for_raw_match(p, resolve_var_guid, var_guid_to_token, wire_to_sha256);
+        normalize_paint_for_raw_match(
+            p,
+            schema,
+            resolve_var_guid,
+            var_guid_to_token,
+            wire_to_sha256,
+        );
+    }
+    for e in &mut current.effects {
+        normalize_effect_for_raw_match(e, schema);
     }
     if let Some(ts) = &mut current.text_style
         && let Some(tok) = ts.color_token.as_mut()

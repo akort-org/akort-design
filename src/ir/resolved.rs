@@ -10,7 +10,7 @@ use crate::ir::paint::{Effect, Paint};
 use crate::ir::project::SourceSpan;
 use crate::ir::text::TextStyle;
 use crate::ir::variable::VariableValue;
-use crate::ir::{NodeId, OccurrenceId, normalize_f32, normalize_f64};
+use crate::ir::{FixReplacement, NodeId, OccurrenceId, normalize_f32, normalize_f64};
 use crate::limits::{MemoryReservation, ReservationHandle};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -320,7 +320,7 @@ pub struct ProjectSourceIndex {
 pub struct LintFixOp {
     pub node_id: NodeId,
     pub property: String,
-    pub replacement: serde_json::Value,
+    pub replacement: FixReplacement,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]

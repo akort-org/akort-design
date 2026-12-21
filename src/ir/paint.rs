@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::ir::node::Transform2D;
-use crate::ir::{normalize_f32, normalize_json_value};
+use crate::ir::normalize_f32;
+use crate::ir::wire_types::{UnknownEffectRaw, UnknownPaintRaw};
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ColorRgba {
@@ -179,7 +180,7 @@ pub enum PaintKind {
         filters: Option<ImageFilters>,
     },
     Pattern {
-        raw: serde_json::Value,
+        raw: UnknownPaintRaw,
     },
     Video {
         video_hash: String,
@@ -187,7 +188,7 @@ pub enum PaintKind {
     },
     Custom {
         kind: String,
-        raw: serde_json::Value,
+        raw: UnknownPaintRaw,
     },
 }
 
@@ -227,7 +228,7 @@ impl PaintKind {
                     f.normalize();
                 }
             }
-            Self::Pattern { raw } | Self::Custom { raw, .. } => normalize_json_value(raw),
+            Self::Pattern { raw } | Self::Custom { raw, .. } => raw.normalize(),
             Self::Video { .. } => {}
         }
     }
@@ -363,7 +364,7 @@ pub enum EffectKind {
     },
     Exotic {
         kind: String,
-        raw: serde_json::Value,
+        raw: UnknownEffectRaw,
     },
 }
 
@@ -394,7 +395,7 @@ impl EffectKind {
             Self::LayerBlur { radius } | Self::BackgroundBlur { radius } => {
                 *radius = normalize_f32(*radius);
             }
-            Self::Exotic { raw, .. } => normalize_json_value(raw),
+            Self::Exotic { raw, .. } => raw.normalize(),
         }
     }
 }

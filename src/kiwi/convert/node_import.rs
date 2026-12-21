@@ -6,7 +6,7 @@ use crate::ir::{
     NodeId, NodeKind, NodeRecord, OverrideValue, Paint, PaintKind, SourceId, Stroke, StrokeWeights,
     VariableBindings, VectorData, WireGuid,
 };
-use crate::kiwi::schema_table::KiwiValue;
+use crate::kiwi::schema_table::{KiwiSchema, KiwiValue};
 use crate::kiwi::wire::reserve_additional;
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
 
@@ -30,6 +30,7 @@ use super::{
 };
 
 pub(super) struct NodeProjectionCtx<'a> {
+    pub(super) schema: &'a KiwiSchema,
     pub(super) guid_to_node_id: &'a BTreeMap<WireGuid, NodeId>,
     pub(super) col_guid_to_name: &'a BTreeMap<WireGuid, String>,
     pub(super) mode_guid_to_id: &'a BTreeMap<(WireGuid, WireGuid), String>,
@@ -156,7 +157,7 @@ pub(super) fn project_node_record_from_nc(
         .and_then(KiwiValue::as_array)
         .map(|arr| {
             arr.iter()
-                .map(|p| paint_from_kiwi(p, ctx.var_guid_to_token, ctx.wire_to_sha256))
+                .map(|p| paint_from_kiwi(p, ctx.schema, ctx.var_guid_to_token, ctx.wire_to_sha256))
                 .collect()
         })
         .unwrap_or_default();
@@ -190,7 +191,12 @@ pub(super) fn project_node_record_from_nc(
         .map(|arr| {
             arr.iter()
                 .map(|p| Stroke {
-                    paint: paint_from_kiwi(p, ctx.var_guid_to_token, ctx.wire_to_sha256),
+                    paint: paint_from_kiwi(
+                        p,
+                        ctx.schema,
+                        ctx.var_guid_to_token,
+                        ctx.wire_to_sha256,
+                    ),
                     weight: stroke_weight,
                     align: stroke_align,
                     cap: stroke_cap,
@@ -236,7 +242,11 @@ pub(super) fn project_node_record_from_nc(
     let effects: Vec<Effect> = nc
         .field("effects")
         .and_then(KiwiValue::as_array)
-        .map(|arr| arr.iter().map(effect_from_kiwi).collect())
+        .map(|arr| {
+            arr.iter()
+                .map(|e| effect_from_kiwi(e, ctx.schema))
+                .collect()
+        })
         .unwrap_or_default();
 
     let layout = import_node_layout_and_grid(
@@ -252,6 +262,7 @@ pub(super) fn project_node_record_from_nc(
         if matches!(kind, NodeKind::Text | NodeKind::TextPath) || nc.field("textData").is_some() {
             Some(text_data_from_nc(
                 nc,
+                ctx.schema,
                 ctx.var_guid_to_token,
                 ctx.wire_to_sha256,
             ))
@@ -594,7 +605,9 @@ pub(super) fn project_node_record_from_nc(
             if let Some(fp) = ov.field("fillPaints").and_then(KiwiValue::as_array) {
                 let paints = fp
                     .iter()
-                    .map(|p| paint_from_kiwi(p, ctx.var_guid_to_token, ctx.wire_to_sha256))
+                    .map(|p| {
+                        paint_from_kiwi(p, ctx.schema, ctx.var_guid_to_token, ctx.wire_to_sha256)
+                    })
                     .collect();
                 instance_overrides.push(InstanceOverride {
                     target_path: target_path.clone(),

@@ -1,5 +1,9 @@
+use std::collections::BTreeMap;
+
 use crate::error::DesignResult;
-use crate::ir::{ComponentPropDef, ComponentPropType, InstanceOverride, OverrideValue};
+use crate::ir::{
+    ComponentPropDef, ComponentPropType, InstanceOverride, OverrideValue, PropertyValue,
+};
 use crate::lang::lexer::TokenKind;
 
 use super::Parser;
@@ -9,7 +13,7 @@ impl<'a> Parser<'a> {
     pub(super) fn parse_component_prop(&mut self) -> DesignResult<ComponentPropDef> {
         let name = self.expect_ident_or_string("component prop name")?;
         let mut prop_type = ComponentPropType::Boolean;
-        let mut default_value = serde_json::Value::Null;
+        let mut default_value = PropertyValue::Null;
         let mut variant_options = Vec::new();
 
         while self.is_attr_start() {
@@ -35,7 +39,7 @@ impl<'a> Parser<'a> {
                     };
                 }
                 "default" => {
-                    default_value = self.parse_json_value()?;
+                    default_value = self.parse_property_value()?;
                 }
                 "options" => {
                     variant_options = self.parse_string_array("variant options")?;
@@ -64,7 +68,7 @@ impl<'a> Parser<'a> {
 
         if self.peek().kind == TokenKind::Eq {
             self.advance();
-            let val = self.parse_json_value()?;
+            let val = self.parse_property_value()?;
             return Ok(InstanceOverride {
                 target_path,
                 value: OverrideValue::Property(val),
@@ -112,7 +116,7 @@ impl<'a> Parser<'a> {
             "image" => OverrideValue::ImageAsset(self.expect_string("override image")?),
             "visible" => OverrideValue::Visible(self.expect_bool("override visible")?),
             "fill" => OverrideValue::Fills(vec![self.parse_inline_fill_value()?]),
-            "prop" => OverrideValue::Property(self.parse_json_value()?),
+            "prop" => OverrideValue::Property(self.parse_property_value()?),
             _ => {
                 return Err(self.error_at(
                     &key_tok,
@@ -125,13 +129,13 @@ impl<'a> Parser<'a> {
         Ok(InstanceOverride { target_path, value })
     }
 
-    pub(super) fn parse_json_value(&mut self) -> DesignResult<serde_json::Value> {
+    pub(super) fn parse_property_value(&mut self) -> DesignResult<PropertyValue> {
         let tok = self.peek().clone();
         match &tok.kind {
             TokenKind::StringLit(s) => {
                 let s = s.clone();
                 self.advance();
-                Ok(serde_json::Value::String(s))
+                Ok(PropertyValue::String(s))
             }
             TokenKind::Number(n) => {
                 let n = *n;
@@ -139,34 +143,36 @@ impl<'a> Parser<'a> {
                 let raw = &self.source[tok.start_byte..tok.end_byte];
                 if !raw.contains(['.', 'e', 'E']) {
                     if let Ok(i) = raw.parse::<i64>() {
-                        return Ok(serde_json::Value::Number(i.into()));
+                        return Ok(PropertyValue::Int(i));
                     }
                     if let Ok(u) = raw.parse::<u64>() {
-                        return Ok(serde_json::Value::Number(u.into()));
+                        return Ok(PropertyValue::Uint(u));
                     }
                 }
-                let num = serde_json::Number::from_f64(n)
-                    .ok_or_else(|| self.error_at(&tok, "non-finite JSON number", None))?;
-                Ok(serde_json::Value::Number(num))
+                if n.is_finite() {
+                    Ok(PropertyValue::Float(n))
+                } else {
+                    Err(self.error_at(&tok, "non-finite JSON number", None))
+                }
             }
             TokenKind::Ident(s) if s == "true" => {
                 self.advance();
-                Ok(serde_json::Value::Bool(true))
+                Ok(PropertyValue::Bool(true))
             }
             TokenKind::Ident(s) if s == "false" => {
                 self.advance();
-                Ok(serde_json::Value::Bool(false))
+                Ok(PropertyValue::Bool(false))
             }
             TokenKind::Ident(s) if s == "null" => {
                 self.advance();
-                Ok(serde_json::Value::Null)
+                Ok(PropertyValue::Null)
             }
             TokenKind::LBracket => {
                 self.advance();
                 self.enter_depth()?;
                 let mut items = Vec::new();
                 while !self.is_eof() && self.peek().kind != TokenKind::RBracket {
-                    items.push(self.parse_json_value()?);
+                    items.push(self.parse_property_value()?);
                     if self.peek().kind == TokenKind::Comma {
                         self.advance();
                     } else {
@@ -175,12 +181,12 @@ impl<'a> Parser<'a> {
                 }
                 self.leave_depth();
                 self.expect_token(TokenKind::RBracket, "`]`")?;
-                Ok(serde_json::Value::Array(items))
+                Ok(PropertyValue::Array(items))
             }
             TokenKind::LBrace => {
                 self.advance();
                 self.enter_depth()?;
-                let mut map = serde_json::Map::new();
+                let mut map = BTreeMap::new();
                 while !self.is_eof() && self.peek().kind != TokenKind::RBrace {
                     let k = self.expect_ident_or_string("object key")?;
                     if matches!(self.peek().kind, TokenKind::Colon | TokenKind::Eq) {
@@ -193,7 +199,7 @@ impl<'a> Parser<'a> {
                             None,
                         ));
                     }
-                    let v = self.parse_json_value()?;
+                    let v = self.parse_property_value()?;
                     map.insert(k, v);
                     if self.peek().kind == TokenKind::Comma {
                         self.advance();
@@ -203,7 +209,7 @@ impl<'a> Parser<'a> {
                 }
                 self.leave_depth();
                 self.expect_token(TokenKind::RBrace, "`}`")?;
-                Ok(serde_json::Value::Object(map))
+                Ok(PropertyValue::Object(map))
             }
             _ => Err(self.error_at(
                 &tok,

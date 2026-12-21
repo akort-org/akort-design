@@ -1,9 +1,9 @@
 use std::collections::BTreeMap;
 
 use akort_design::ir::{
-    AkDesignDocument, AutoLayout, ColorRgba, CornerRadii, LayoutBox, LayoutMode, ModuleKind,
-    NodeId, NodeKind, NodeRecord, OccurrenceId, Padding, PaintKind, ParseMode, ParsedModule,
-    ProjectManifest, ResolvedView, Stroke, Transform2D, UseDecl, VariableValue,
+    AkDesignDocument, AutoLayout, ColorRgba, CornerRadii, FixReplacement, LayoutBox, LayoutMode,
+    ModuleKind, NodeId, NodeKind, NodeRecord, OccurrenceId, Padding, PaintKind, ParseMode,
+    ParsedModule, ProjectManifest, ResolvedView, Stroke, Transform2D, UseDecl, VariableValue,
 };
 use akort_design::lang::{AkDesignFormatter, AkDesignParser};
 use akort_design::linker::{LoadedManifest, LoadedModule, ProjectGraph, link_project};
@@ -445,14 +445,17 @@ fn f22_module_aware_autofix_rewrites_alias_local_and_skips_unimported() {
         .iter()
         .find(|op| op.node_id == imported_id && op.property == "fills.0.token_ref")
         .expect("imported color fix op");
-    assert_eq!(imported_op.replacement, serde_json::json!("theme.primary"));
+    assert_eq!(
+        imported_op.replacement,
+        FixReplacement::from("theme.primary")
+    );
 
     let local_op = mod_plan
         .ops
         .iter()
         .find(|op| op.node_id == local_id && op.property == "fills.0.token_ref")
         .expect("local color fix op");
-    assert_eq!(local_op.replacement, serde_json::json!("local_accent"));
+    assert_eq!(local_op.replacement, FixReplacement::from("local_accent"));
 
     assert!(
         !mod_plan.ops.iter().any(|op| op.node_id == unimported_id),

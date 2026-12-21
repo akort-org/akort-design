@@ -5,9 +5,9 @@ use akort_design::inspector_bridge::{
 };
 use akort_design::ir::{
     AutoLayout, CornerRadii, InstanceOverride, LayoutMode, NodeId, NodeKind, NodeRecord,
-    OccurrenceId, OverrideValue, Padding, SourceId, TextData, TextStyle,
+    OccurrenceId, OverrideValue, Padding, PropertyValue, SourceId, TextData, TextStyle,
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::common::{layout_box, make_artboard, make_doc_with_page, solid_paint};
 
@@ -153,7 +153,7 @@ fn projects_direct_component_instances_with_overrides_variants_and_cycle_guard()
         component_id: Some(btn_set.id.clone()),
         instance_overrides: vec![InstanceOverride {
             target_path: "Size".to_owned(),
-            value: OverrideValue::Property(json!("Large")),
+            value: OverrideValue::Property(PropertyValue::from("Large")),
         }],
         ..NodeRecord::default()
     };
@@ -646,11 +646,11 @@ fn direct_slot_hidden_wrapper_no_leak_and_empty_array_override_clears_slot() {
         instance_overrides: vec![
             InstanceOverride {
                 target_path: "slot:badge".to_owned(),
-                value: OverrideValue::Property(json!([])),
+                value: OverrideValue::Property(PropertyValue::Array(Vec::new())),
             },
             InstanceOverride {
                 target_path: "slot:outer".to_owned(),
-                value: OverrideValue::Property(json!([])),
+                value: OverrideValue::Property(PropertyValue::Array(Vec::new())),
             },
         ],
         ..NodeRecord::default()
@@ -753,7 +753,10 @@ fn wide_component_set_variant_scan_bounded_by_work_budget() {
             component_id: Some(set_id.clone()),
             instance_overrides: vec![InstanceOverride {
                 target_path: "Size".to_owned(),
-                value: OverrideValue::Property(json!(format!("V{}", variant_count - 1))),
+                value: OverrideValue::Property(PropertyValue::from(format!(
+                    "V{}",
+                    variant_count - 1
+                ))),
             }],
             ..NodeRecord::default()
         });

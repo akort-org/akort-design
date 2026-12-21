@@ -3,7 +3,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    InstanceOverride, NodeId, NodeKind, NodeRecord, OverrideValue, SlotDecl, SourceSpan,
+    InstanceOverride, NodeId, NodeKind, NodeRecord, OverrideValue, PropertyValue, SlotDecl,
+    SourceSpan,
 };
 use crate::linker::graph::LoadedModule;
 use crate::scene::tree::{SLOT_ANCHOR_OVERRIDE_PREFIX, slot_anchor_override};
@@ -301,7 +302,7 @@ impl LinkerState<'_> {
                 }
             }
             inst_node.children = new_children;
-            let empty_marker_value = OverrideValue::Property(serde_json::Value::Array(Vec::new()));
+            let empty_marker_value = OverrideValue::Property(PropertyValue::Array(Vec::new()));
             for target_path in empty_slot_markers {
                 if !inst_node
                     .instance_overrides
@@ -353,8 +354,7 @@ fn append_empty_slot_anchors(
                 .iter()
                 .find(|ov| ov.target_path == target_path)
         {
-            if let OverrideValue::Property(serde_json::Value::String(existing_key)) =
-                &existing_ov.value
+            if let OverrideValue::Property(PropertyValue::String(existing_key)) = &existing_ov.value
                 && is_valid_order_key(existing_key)
             {
                 last_anchor_key = Some(existing_key.clone());

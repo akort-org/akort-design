@@ -2,7 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    AkDesignDocument, InstanceOverride, NodeId, NodeKind, NodeRecord, OverrideValue, TextData,
+    AkDesignDocument, InstanceOverride, NodeId, NodeKind, NodeRecord, OverrideValue, PropertyValue,
+    TextData,
 };
 use crate::limits::DesignLimits;
 
@@ -219,7 +220,7 @@ pub const SLOT_ANCHOR_OVERRIDE_PREFIX: &str = "__akort_slot_anchor__:";
 pub fn slot_anchor_override(slot_name: &str, order_key: &str) -> InstanceOverride {
     InstanceOverride {
         target_path: format!("{SLOT_ANCHOR_OVERRIDE_PREFIX}{slot_name}"),
-        value: OverrideValue::Property(serde_json::Value::String(order_key.to_owned())),
+        value: OverrideValue::Property(PropertyValue::String(order_key.to_owned())),
     }
 }
 
@@ -232,7 +233,7 @@ pub(super) fn slot_anchor_override_info<'a>(
         return None;
     }
     match value {
-        OverrideValue::Property(serde_json::Value::String(order_key)) => {
+        OverrideValue::Property(PropertyValue::String(order_key)) => {
             Some((slot_name, order_key.as_str()))
         }
         _ => None,
@@ -248,7 +249,7 @@ pub(super) fn empty_slot_override_name<'a>(
         return None;
     }
     match value {
-        OverrideValue::Property(serde_json::Value::Array(arr)) if arr.is_empty() => Some(slot_name),
+        OverrideValue::Property(PropertyValue::Array(arr)) if arr.is_empty() => Some(slot_name),
         _ => None,
     }
 }
@@ -380,20 +381,23 @@ pub(super) fn select_component_variant<'a>(
         }
         if let OverrideValue::Property(val) = &ov.value {
             match val {
-                serde_json::Value::Object(obj) => {
+                PropertyValue::Object(obj) => {
                     for (k, v) in obj {
                         let s = match v {
-                            serde_json::Value::String(st) => st.clone(),
-                            other => other.to_string(),
+                            PropertyValue::String(st) => st.clone(),
+                            other => serde_json::to_string(other).unwrap_or_default(),
                         };
                         requested.insert(k.clone(), s);
                     }
                 }
-                serde_json::Value::String(st) if !ov.target_path.is_empty() => {
+                PropertyValue::String(st) if !ov.target_path.is_empty() => {
                     requested.insert(ov.target_path.clone(), st.clone());
                 }
                 other if !ov.target_path.is_empty() => {
-                    requested.insert(ov.target_path.clone(), other.to_string());
+                    requested.insert(
+                        ov.target_path.clone(),
+                        serde_json::to_string(other).unwrap_or_default(),
+                    );
                 }
                 _ => {}
             }

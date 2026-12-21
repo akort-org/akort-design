@@ -543,7 +543,13 @@ pub(super) fn export_page_subtree_nodes(
         let text_raw_shaping_matches = node.text.is_some()
             && parent_stack_mode.is_none()
             && raw_nc_opt.as_ref().is_some_and(|raw| {
-                text_shaping_matches_raw_nc(node, raw, ctx.var_guid_to_token, ctx.wire_to_sha256)
+                text_shaping_matches_raw_nc(
+                    node,
+                    raw,
+                    schema,
+                    ctx.var_guid_to_token,
+                    ctx.wire_to_sha256,
+                )
             });
         let compiled_layout_matches_raw = match (compiled_geom, raw_size_opt, raw_tf_opt) {
             (Some(cg), Some((raw_w, raw_h)), Some(raw_tf)) => {
@@ -626,6 +632,7 @@ pub(super) fn export_page_subtree_nodes(
             )?;
             canonicalize_node_for_raw_match(
                 &mut projected,
+                schema,
                 ctx.resolve_var_guid,
                 ctx.var_guid_to_token,
                 ctx.wire_to_sha256,
@@ -633,6 +640,7 @@ pub(super) fn export_page_subtree_nodes(
             let mut current = node.clone();
             canonicalize_node_for_raw_match(
                 &mut current,
+                schema,
                 ctx.resolve_var_guid,
                 ctx.var_guid_to_token,
                 ctx.wire_to_sha256,

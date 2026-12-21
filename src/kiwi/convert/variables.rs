@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{
     AkDesignDocument, BlendMode, ComponentPropDef, ComponentPropType, NodeId, NodeKind, NodeRecord,
-    OverrideValue, Paint, PaintKind, PreservedFigData, SharedStyleKind, TextCase, TextDecoration,
-    Transform2D, VariableMode, VariableType, VariableValue, WireGuid,
+    OverrideValue, Paint, PaintKind, PreservedFigData, PropertyValue, SharedStyleKind, TextCase,
+    TextDecoration, Transform2D, VariableMode, VariableType, VariableValue, WireGuid,
 };
 use crate::kiwi::schema_table::{KiwiSchema, KiwiValue};
 
@@ -220,24 +220,24 @@ pub(super) fn component_prop_defs_from_nc(nc: &KiwiValue) -> BTreeMap<String, Co
                 ComponentPropType::Boolean => init
                     .field("boolValue")
                     .and_then(KiwiValue::as_bool)
-                    .map_or(serde_json::Value::Bool(false), serde_json::Value::Bool),
+                    .map_or(PropertyValue::Bool(false), PropertyValue::Bool),
                 ComponentPropType::Text | ComponentPropType::Variant => init
                     .field("textValue")
                     .and_then(|td| td.field("characters"))
                     .and_then(KiwiValue::as_str)
                     .map_or_else(
-                        || serde_json::Value::String(String::new()),
-                        |s| serde_json::Value::String(s.to_owned()),
+                        || PropertyValue::String(String::new()),
+                        |s| PropertyValue::String(s.to_owned()),
                     ),
                 ComponentPropType::InstanceSwap => init
                     .field("guidValue")
                     .and_then(guid_from_kiwi)
-                    .map_or(serde_json::Value::Null, |g| {
-                        serde_json::Value::String(g.to_string())
+                    .map_or(PropertyValue::Null, |g| {
+                        PropertyValue::String(g.to_string())
                     }),
             }
         } else {
-            serde_json::Value::Null
+            PropertyValue::Null
         };
         out.insert(
             name.clone(),
@@ -751,6 +751,7 @@ pub(super) fn emit_internal_canvas_resources(
             && style_matches_raw_nc(
                 style,
                 &raw_style,
+                schema,
                 ctx.var_guid_to_token,
                 ctx.wire_to_sha256,
                 ctx.resolve_var_guid,

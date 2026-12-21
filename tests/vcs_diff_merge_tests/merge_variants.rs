@@ -1,5 +1,7 @@
 use akort_design::error::DesignError;
-use akort_design::ir::{AkDesignDocument, InstanceOverride, NodeId, NodeKind, OverrideValue};
+use akort_design::ir::{
+    AkDesignDocument, InstanceOverride, NodeId, NodeKind, OverrideValue, PropertyValue,
+};
 use akort_design::vcs::{merge_scenes, validate_document_invariants};
 
 use crate::common::{make_node, sample_base_document};
@@ -242,7 +244,7 @@ fn validate_invariants_component_set_variants_and_display_name_overrides() {
     nested_leaf.component_id = Some(NodeId::new("tree-set"));
     nested_leaf.instance_overrides = vec![InstanceOverride {
         target_path: "State".to_owned(),
-        value: OverrideValue::Property(serde_json::json!("Leaf")),
+        value: OverrideValue::Property(PropertyValue::from("Leaf")),
     }];
 
     let mut parent_title = make_node(
@@ -294,7 +296,7 @@ fn validate_invariants_component_set_variants_and_display_name_overrides() {
     inst.instance_overrides = vec![
         InstanceOverride {
             target_path: "State".to_owned(),
-            value: OverrideValue::Property(serde_json::json!("Parent")),
+            value: OverrideValue::Property(PropertyValue::from("Parent")),
         },
         InstanceOverride {
             target_path: "Title".to_owned(),
@@ -336,7 +338,7 @@ fn validate_invariants_component_set_variants_and_display_name_overrides() {
         .instance_overrides = vec![
         InstanceOverride {
             target_path: "State".to_owned(),
-            value: OverrideValue::Property(serde_json::json!("Leaf")),
+            value: OverrideValue::Property(PropertyValue::from("Leaf")),
         },
         InstanceOverride {
             target_path: "Title".to_owned(),
@@ -356,7 +358,7 @@ fn validate_invariants_component_set_variants_and_display_name_overrides() {
         .expect("nested-leaf-inst")
         .instance_overrides = vec![InstanceOverride {
         target_path: "State".to_owned(),
-        value: OverrideValue::Property(serde_json::json!("Parent")),
+        value: OverrideValue::Property(PropertyValue::from("Parent")),
     }];
     assert!(matches!(
         validate_document_invariants(&cyclic_variant),
@@ -767,7 +769,7 @@ fn validate_and_merge_memoize_diamond_instances_and_enforce_depth_and_override_c
         .expect("inst-1-cycle")
         .instance_overrides = vec![InstanceOverride {
         target_path: "inner/State".to_owned(),
-        value: OverrideValue::Property(serde_json::json!("Back")),
+        value: OverrideValue::Property(PropertyValue::from("Back")),
     }];
     assert!(
         matches!(

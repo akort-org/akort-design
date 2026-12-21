@@ -1,10 +1,12 @@
+use std::collections::BTreeMap;
+
 use akort_design::error::DesignError;
 use akort_design::fixtures::INTER_FONT_TTF;
 use akort_design::ir::{
     AkDesignDocument, BlendMode, BooleanOp, ColorRgba, CompiledGeometry, DiffOptions, Effect,
     EffectKind, FontFaceData, FontSpec, ImageScaleMode, LayoutBox, NodeId, NodeKind, OccurrenceId,
-    PageMeta, Paint, PaintKind, PreparedRenderData, ResolvedView, Stroke, StrokeAlign, TextData,
-    TextStyle,
+    PageMeta, Paint, PaintKind, PreparedRenderData, PropertyValue, ResolvedView, Stroke,
+    StrokeAlign, TextData, TextStyle, UnknownPaintRaw,
 };
 use akort_design::limits::MAX_PEAK_REQUEST_BYTES;
 use akort_design::raster::{
@@ -495,7 +497,7 @@ fn f67_unsupported_paint_diagnostics_on_text_icon_and_video_poster_variants() {
         blend_mode: BlendMode::Normal,
         kind: PaintKind::Custom {
             kind: "MESH".to_owned(),
-            raw: serde_json::json!({}),
+            raw: UnknownPaintRaw::from_metadata(PropertyValue::Object(BTreeMap::new())),
         },
     });
 
@@ -506,7 +508,10 @@ fn f67_unsupported_paint_diagnostics_on_text_icon_and_video_poster_variants() {
         opacity: 1.0,
         blend_mode: BlendMode::Normal,
         kind: PaintKind::Pattern {
-            raw: serde_json::json!({ "tile": "dots" }),
+            raw: UnknownPaintRaw::from_metadata(PropertyValue::Object(BTreeMap::from([(
+                "tile".to_owned(),
+                PropertyValue::String("dots".to_owned()),
+            )]))),
         },
     });
 

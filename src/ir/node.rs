@@ -4,9 +4,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::ir::layout::{Align, AutoLayout, GridPlacement, SizingMode};
 use crate::ir::paint::{BlendMode, CornerRadii, Effect, Paint, Stroke, StrokeWeights};
+use crate::ir::property::PropertyValue;
 use crate::ir::text::TextData;
 use crate::ir::variable::VariableBindings;
-use crate::ir::{NodeId, SourceId, WireGuid, normalize_f32, normalize_json_value};
+use crate::ir::{NodeId, SourceId, WireGuid, normalize_f32};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum NodeKind {
@@ -149,13 +150,13 @@ pub enum ComponentPropType {
 pub struct ComponentPropDef {
     pub name: String,
     pub prop_type: ComponentPropType,
-    pub default_value: serde_json::Value,
+    pub default_value: PropertyValue,
     pub variant_options: Vec<String>,
 }
 
 impl ComponentPropDef {
     pub fn normalize(&mut self) {
-        normalize_json_value(&mut self.default_value);
+        self.default_value.normalize();
     }
 }
 
@@ -166,7 +167,7 @@ pub enum OverrideValue {
     ImageAsset(String),
     Visible(bool),
     Fills(Vec<Paint>),
-    Property(serde_json::Value),
+    Property(PropertyValue),
 }
 
 impl OverrideValue {
@@ -177,7 +178,7 @@ impl OverrideValue {
                     p.normalize();
                 }
             }
-            Self::Property(val) => normalize_json_value(val),
+            Self::Property(val) => val.normalize(),
             Self::Text(_) | Self::Icon(_) | Self::ImageAsset(_) | Self::Visible(_) => {}
         }
     }

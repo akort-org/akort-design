@@ -6,8 +6,12 @@ use super::envelope::{
 };
 use super::sha256_canonical_json;
 use crate::ir::{
-    AkDesignDocument, DocumentColorProfile, NodeId, NodeRecord, Paint, PaintKind, PreservedFigData,
-    SplitProject, VariableCollection, VariableDef, VariableMode, VariableValue, WireGuid,
+    AkDesignDocument, DocumentColorProfile, Effect, EffectKind, NodeId, NodeRecord, OverrideValue,
+    Paint, PaintKind, PreservedFigData, PropertyValue, SharedStyle, SplitProject,
+    VariableCollection, VariableDef, VariableMode, VariableValue, WireGuid, to_property_value,
+};
+use crate::kiwi::{
+    KiwiSchema, decode_binary_schema, decode_message, default_fig_schema, kiwi_to_property,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -18,18 +22,116 @@ pub struct BaselineDigests {
     pub styles: BTreeMap<String, String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LegacyBaselineDigests {
+    pub nodes: BTreeMap<NodeId, Vec<String>>,
+    pub collections: BTreeMap<String, Vec<String>>,
+    pub variables: BTreeMap<String, Vec<String>>,
+    pub styles: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DigestMode {
+    Current,
+    LegacyPreHardeningV2,
+    LegacyPreTokenCanonV1,
+}
+
+struct LegacyRawSchema<'a> {
+    preserved: Option<&'a PreservedFigData>,
+    decoded: Option<Option<KiwiSchema>>,
+}
+
+impl<'a> LegacyRawSchema<'a> {
+    fn new(preserved: Option<&'a PreservedFigData>) -> Self {
+        Self {
+            preserved,
+            decoded: None,
+        }
+    }
+
+    fn get(&mut self) -> &KiwiSchema {
+        let decoded = self.decoded.get_or_insert_with(|| {
+            self.preserved
+                .filter(|p| !p.schema_blob.is_empty())
+                .and_then(|p| decode_binary_schema(&p.schema_blob).ok())
+        });
+        match decoded.as_ref() {
+            Some(schema) => schema,
+            None => default_fig_schema(),
+        }
+    }
+}
+
 pub fn compute_baseline_digests(doc: &AkDesignDocument) -> BaselineDigests {
-    compute_baseline_digests_inner(doc, true)
+    let mut schema = LegacyRawSchema::new(doc.preserved.as_deref());
+    let nodes = compute_node_digests(doc, DigestMode::Current, &mut schema);
+    let (collections, variables) = compute_collection_and_variable_digests(doc);
+    let styles = compute_style_digests(doc, DigestMode::Current, &mut schema);
+    BaselineDigests {
+        nodes,
+        collections,
+        variables,
+        styles,
+    }
 }
 
 pub fn compute_legacy_baseline_digests(doc: &AkDesignDocument) -> BaselineDigests {
-    compute_baseline_digests_inner(doc, false)
+    let mut schema = LegacyRawSchema::new(doc.preserved.as_deref());
+    let nodes = compute_node_digests(doc, DigestMode::LegacyPreTokenCanonV1, &mut schema);
+    let (collections, variables) = compute_collection_and_variable_digests(doc);
+    let styles = compute_style_digests(doc, DigestMode::LegacyPreTokenCanonV1, &mut schema);
+    BaselineDigests {
+        nodes,
+        collections,
+        variables,
+        styles,
+    }
 }
 
-fn compute_baseline_digests_inner(
+pub fn compute_legacy_baseline_digest_candidates(doc: &AkDesignDocument) -> LegacyBaselineDigests {
+    let mut schema = LegacyRawSchema::new(doc.preserved.as_deref());
+    let nodes_v2 = compute_node_digests(doc, DigestMode::LegacyPreHardeningV2, &mut schema);
+    let nodes_v1 = compute_node_digests(doc, DigestMode::LegacyPreTokenCanonV1, &mut schema);
+    let (collections_v1, variables_v1) = compute_collection_and_variable_digests(doc);
+    let styles_v2 = compute_style_digests(doc, DigestMode::LegacyPreHardeningV2, &mut schema);
+    let styles_v1 = compute_style_digests(doc, DigestMode::LegacyPreTokenCanonV1, &mut schema);
+    LegacyBaselineDigests {
+        nodes: merge_digest_candidates(nodes_v2, nodes_v1),
+        collections: collections_v1
+            .into_iter()
+            .map(|(k, d)| (k, vec![d]))
+            .collect(),
+        variables: variables_v1
+            .into_iter()
+            .map(|(k, d)| (k, vec![d]))
+            .collect(),
+        styles: merge_digest_candidates(styles_v2, styles_v1),
+    }
+}
+
+fn merge_digest_candidates<K: Ord>(
+    primary: BTreeMap<K, String>,
+    secondary: BTreeMap<K, String>,
+) -> BTreeMap<K, Vec<String>> {
+    let mut out: BTreeMap<K, Vec<String>> =
+        primary.into_iter().map(|(k, d)| (k, vec![d])).collect();
+    for (k, d) in secondary {
+        let entry = out.entry(k).or_default();
+        if !entry.contains(&d) {
+            entry.push(d);
+        }
+    }
+    out
+}
+
+fn compute_node_digests(
     doc: &AkDesignDocument,
-    canonicalize_refs: bool,
-) -> BaselineDigests {
+    mode: DigestMode,
+    schema: &mut LegacyRawSchema<'_>,
+) -> BTreeMap<NodeId, String> {
+    let canonicalize_refs = !matches!(mode, DigestMode::LegacyPreTokenCanonV1);
+    let project_legacy_raw = !matches!(mode, DigestMode::Current);
     let mut nodes = BTreeMap::new();
     for (node_id, node) in &doc.nodes {
         let mut canonical = node.clone();
@@ -53,9 +155,19 @@ fn compute_baseline_digests_inner(
         {
             canonical.parent = None;
         }
-        nodes.insert(node_id.clone(), sha256_canonical_json(&canonical));
+        let digest = if project_legacy_raw {
+            hash_node_legacy_raw(&canonical, schema)
+        } else {
+            sha256_canonical_json(&canonical)
+        };
+        nodes.insert(node_id.clone(), digest);
     }
+    nodes
+}
 
+fn compute_collection_and_variable_digests(
+    doc: &AkDesignDocument,
+) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
     let mut collections = BTreeMap::new();
     let mut variables = BTreeMap::new();
     for (col_name, col) in &doc.collections {
@@ -89,7 +201,16 @@ fn compute_baseline_digests_inner(
             );
         }
     }
+    (collections, variables)
+}
 
+fn compute_style_digests(
+    doc: &AkDesignDocument,
+    mode: DigestMode,
+    schema: &mut LegacyRawSchema<'_>,
+) -> BTreeMap<String, String> {
+    let canonicalize_refs = !matches!(mode, DigestMode::LegacyPreTokenCanonV1);
+    let project_legacy_raw = !matches!(mode, DigestMode::Current);
     let mut styles = BTreeMap::new();
     let raw_style_paints = (!canonicalize_refs
         && doc
@@ -139,15 +260,195 @@ fn compute_baseline_digests_inner(
             }
         }
         canonical_style.normalize();
-        styles.insert(style_name.clone(), sha256_canonical_json(&canonical_style));
+        let digest = if project_legacy_raw {
+            hash_style_legacy_raw(&canonical_style, schema)
+        } else {
+            sha256_canonical_json(&canonical_style)
+        };
+        styles.insert(style_name.clone(), digest);
     }
+    styles
+}
 
-    BaselineDigests {
-        nodes,
-        collections,
-        variables,
-        styles,
+fn paint_has_legacy_raw(paint: &Paint) -> bool {
+    matches!(
+        paint.kind,
+        PaintKind::Pattern { .. } | PaintKind::Custom { .. }
+    )
+}
+
+fn effect_has_legacy_raw(effect: &Effect) -> bool {
+    matches!(effect.kind, EffectKind::Exotic { .. })
+}
+
+fn node_has_legacy_raw(node: &NodeRecord) -> bool {
+    node.fills.iter().any(paint_has_legacy_raw)
+        || node.strokes.iter().any(|s| paint_has_legacy_raw(&s.paint))
+        || node.effects.iter().any(effect_has_legacy_raw)
+        || node.instance_overrides.iter().any(|ov| {
+            matches!(&ov.value, OverrideValue::Fills(paints) if paints.iter().any(paint_has_legacy_raw))
+        })
+}
+
+fn style_has_legacy_raw(style: &SharedStyle) -> bool {
+    style.paints.iter().any(paint_has_legacy_raw) || style.effects.iter().any(effect_has_legacy_raw)
+}
+
+fn project_unknown_raw_to_property(
+    kiwi_bytes: &[u8],
+    metadata: Option<&PropertyValue>,
+    type_name: &str,
+    schema: &mut LegacyRawSchema<'_>,
+) -> PropertyValue {
+    if let Some(meta) = metadata {
+        let mut p = meta.clone();
+        p.normalize();
+        p
+    } else if !kiwi_bytes.is_empty() {
+        decode_message(schema.get(), type_name, kiwi_bytes)
+            .map(|kv| {
+                let mut p = kiwi_to_property(&kv);
+                p.normalize();
+                p
+            })
+            .unwrap_or(PropertyValue::Null)
+    } else {
+        PropertyValue::Null
     }
+}
+
+fn rewrite_paint_raw(
+    paint_prop: &mut PropertyValue,
+    paint: &Paint,
+    schema: &mut LegacyRawSchema<'_>,
+) {
+    let (variant_key, raw) = match &paint.kind {
+        PaintKind::Pattern { raw } => ("Pattern", raw),
+        PaintKind::Custom { raw, .. } => ("Custom", raw),
+        _ => return,
+    };
+    let projected =
+        project_unknown_raw_to_property(&raw.kiwi_bytes, raw.metadata.as_ref(), "Paint", schema);
+    if let Some(paint_obj) = paint_prop.as_object_mut()
+        && let Some(kind_obj) = paint_obj
+            .get_mut("kind")
+            .and_then(PropertyValue::as_object_mut)
+        && let Some(var_obj) = kind_obj
+            .get_mut(variant_key)
+            .and_then(PropertyValue::as_object_mut)
+    {
+        var_obj.insert("raw".to_owned(), projected);
+    }
+}
+
+fn rewrite_effect_raw(
+    effect_prop: &mut PropertyValue,
+    effect: &Effect,
+    schema: &mut LegacyRawSchema<'_>,
+) {
+    let EffectKind::Exotic { raw, .. } = &effect.kind else {
+        return;
+    };
+    let projected =
+        project_unknown_raw_to_property(&raw.kiwi_bytes, raw.metadata.as_ref(), "Effect", schema);
+    if let Some(effect_obj) = effect_prop.as_object_mut()
+        && let Some(kind_obj) = effect_obj
+            .get_mut("kind")
+            .and_then(PropertyValue::as_object_mut)
+        && let Some(var_obj) = kind_obj
+            .get_mut("Exotic")
+            .and_then(PropertyValue::as_object_mut)
+    {
+        var_obj.insert("raw".to_owned(), projected);
+    }
+}
+
+fn hash_node_legacy_raw(canonical: &NodeRecord, schema: &mut LegacyRawSchema<'_>) -> String {
+    if !node_has_legacy_raw(canonical) {
+        return sha256_canonical_json(canonical);
+    }
+    let Ok(mut root) = to_property_value(canonical) else {
+        return sha256_canonical_json(canonical);
+    };
+    if let Some(root_obj) = root.as_object_mut() {
+        if let Some(fills) = root_obj
+            .get_mut("fills")
+            .and_then(PropertyValue::as_array_mut)
+        {
+            for (prop, paint) in fills.iter_mut().zip(&canonical.fills) {
+                rewrite_paint_raw(prop, paint, schema);
+            }
+        }
+        if let Some(strokes) = root_obj
+            .get_mut("strokes")
+            .and_then(PropertyValue::as_array_mut)
+        {
+            for (stroke_prop, stroke) in strokes.iter_mut().zip(&canonical.strokes) {
+                if let Some(paint_prop) = stroke_prop
+                    .as_object_mut()
+                    .and_then(|obj| obj.get_mut("paint"))
+                {
+                    rewrite_paint_raw(paint_prop, &stroke.paint, schema);
+                }
+            }
+        }
+        if let Some(effects) = root_obj
+            .get_mut("effects")
+            .and_then(PropertyValue::as_array_mut)
+        {
+            for (prop, effect) in effects.iter_mut().zip(&canonical.effects) {
+                rewrite_effect_raw(prop, effect, schema);
+            }
+        }
+        if let Some(overrides) = root_obj
+            .get_mut("instance_overrides")
+            .and_then(PropertyValue::as_array_mut)
+        {
+            for (ov_prop, ov) in overrides.iter_mut().zip(&canonical.instance_overrides) {
+                if let OverrideValue::Fills(paints) = &ov.value
+                    && let Some(fills_arr) = ov_prop
+                        .as_object_mut()
+                        .and_then(|obj| obj.get_mut("value"))
+                        .and_then(PropertyValue::as_object_mut)
+                        .and_then(|val_obj| val_obj.get_mut("Fills"))
+                        .and_then(PropertyValue::as_array_mut)
+                {
+                    for (prop, paint) in fills_arr.iter_mut().zip(paints) {
+                        rewrite_paint_raw(prop, paint, schema);
+                    }
+                }
+            }
+        }
+    }
+    sha256_canonical_json(&root)
+}
+
+fn hash_style_legacy_raw(canonical: &SharedStyle, schema: &mut LegacyRawSchema<'_>) -> String {
+    if !style_has_legacy_raw(canonical) {
+        return sha256_canonical_json(canonical);
+    }
+    let Ok(mut root) = to_property_value(canonical) else {
+        return sha256_canonical_json(canonical);
+    };
+    if let Some(root_obj) = root.as_object_mut() {
+        if let Some(paints) = root_obj
+            .get_mut("paints")
+            .and_then(PropertyValue::as_array_mut)
+        {
+            for (prop, paint) in paints.iter_mut().zip(&canonical.paints) {
+                rewrite_paint_raw(prop, paint, schema);
+            }
+        }
+        if let Some(effects) = root_obj
+            .get_mut("effects")
+            .and_then(PropertyValue::as_array_mut)
+        {
+            for (prop, effect) in effects.iter_mut().zip(&canonical.effects) {
+                rewrite_effect_raw(prop, effect, schema);
+            }
+        }
+    }
+    sha256_canonical_json(&root)
 }
 
 fn canonicalize_token_ref_str(

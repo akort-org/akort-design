@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use akort_design::error::DesignError;
 use akort_design::ir::{
     DocumentColorProfile, InstanceOverride, NodeId, NodeKind, OverrideValue, PluginDataRecord,
-    PreservedFigData, WireGuid,
+    PreservedFigData, PropertyValue, WireGuid,
 };
 use akort_design::vcs::{merge_scenes, validate_document_invariants};
 
@@ -245,7 +245,7 @@ fn validate_invariants_scopes_nested_overrides_across_intermediate_frames() {
     hero_card.instance_overrides = vec![
         InstanceOverride {
             target_path: "header/cta/Size".to_owned(),
-            value: OverrideValue::Property(serde_json::json!("Large")),
+            value: OverrideValue::Property(PropertyValue::from("Large")),
         },
         InstanceOverride {
             target_path: "header/cta/glyph".to_owned(),

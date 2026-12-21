@@ -3,7 +3,8 @@ use std::collections::BTreeMap;
 use akort_design::fixtures::KIWI_SCHEMA_BIN;
 use akort_design::ir::{
     AkDesignDocument, AssetStore, BlendMode, Effect, EffectKind, NodeId, NodeKind, NodeRecord,
-    PageMeta, Paint, PaintKind, PluginDataRecord, PreservedFigData, SourceId, TextData, WireGuid,
+    PageMeta, Paint, PaintKind, PluginDataRecord, PreservedFigData, PropertyValue, SourceId,
+    TextData, UnknownEffectRaw, UnknownPaintRaw, WireGuid,
 };
 use akort_design::kiwi::{
     FIG_KIWI_DEFAULT_VERSION, FigContainerKind, KiwiFigCompiler, KiwiValue, ZipWriteEntry,
@@ -63,11 +64,16 @@ fn preserved_foreign_plugin_data_and_exotic_wire_types_roundtrip() {
                     opacity: 1.0,
                     blend_mode: BlendMode::Normal,
                     kind: PaintKind::Pattern {
-                        raw: serde_json::json!({
-                            "type": "PATTERN",
-                            "scale": 2.0,
-                            "spacing": 4.0
-                        }),
+                        raw: UnknownPaintRaw::from_metadata(PropertyValue::Object(BTreeMap::from(
+                            [
+                                (
+                                    "type".to_owned(),
+                                    PropertyValue::String("PATTERN".to_owned()),
+                                ),
+                                ("scale".to_owned(), PropertyValue::Float(2.0)),
+                                ("spacing".to_owned(), PropertyValue::Float(4.0)),
+                            ],
+                        ))),
                     },
                 },
                 Paint {
@@ -85,11 +91,11 @@ fn preserved_foreign_plugin_data_and_exotic_wire_types_roundtrip() {
                 blend_mode: BlendMode::Normal,
                 kind: EffectKind::Exotic {
                     kind: "GLASS".to_owned(),
-                    raw: serde_json::json!({
-                        "type": "GLASS",
-                        "radius": 6.0,
-                        "refractionRadius": 12.0
-                    }),
+                    raw: UnknownEffectRaw::from_metadata(PropertyValue::Object(BTreeMap::from([
+                        ("type".to_owned(), PropertyValue::String("GLASS".to_owned())),
+                        ("radius".to_owned(), PropertyValue::Float(6.0)),
+                        ("refractionRadius".to_owned(), PropertyValue::Float(12.0)),
+                    ]))),
                 },
             }],
             ..Default::default()
@@ -123,7 +129,10 @@ fn preserved_foreign_plugin_data_and_exotic_wire_types_roundtrip() {
 
     let rt_exotic = rt_doc.nodes.get(&exotic_id).expect("rt exotic node");
     assert_eq!(rt_exotic.source_id, Some(exotic_sid));
-    assert!(matches!(rt_exotic.fills[0].kind, PaintKind::Pattern { .. }));
+    assert!(matches!(
+        &rt_exotic.fills[0].kind,
+        PaintKind::Pattern { raw } if !raw.kiwi_bytes.is_empty()
+    ));
     assert!(matches!(
         &rt_exotic.fills[1].kind,
         PaintKind::Video { video_hash, poster_hash }
@@ -132,7 +141,7 @@ fn preserved_foreign_plugin_data_and_exotic_wire_types_roundtrip() {
     ));
     assert!(matches!(
         &rt_exotic.effects[0].kind,
-        EffectKind::Exotic { kind, .. } if kind == "GLASS"
+        EffectKind::Exotic { kind, raw } if kind == "GLASS" && !raw.kiwi_bytes.is_empty()
     ));
 
     let rt_plugins = rt_doc

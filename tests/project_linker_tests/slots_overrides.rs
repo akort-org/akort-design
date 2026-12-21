@@ -4,7 +4,7 @@ use akort_design::error::DesignError;
 use akort_design::fs::{JailedFs, WorkspaceFs};
 use akort_design::ir::{
     AkDesignDocument, InstanceOverride, ModuleKind, NodeId, NodeKind, OverrideValue, PageMeta,
-    ParseMode, ParsedModule, SlotDecl, SlotFill, TextData, UseDecl,
+    ParseMode, ParsedModule, PropertyValue, SlotDecl, SlotFill, TextData, UseDecl,
 };
 use akort_design::linker::{MANIFEST_FILE, link_project, load_project_graph};
 use tempfile::TempDir;
@@ -295,7 +295,7 @@ fn empty_slot_fill_records_override_and_omits_default_on_expand() {
     inst.component_id = Some(NodeId::new("card.Card"));
     let authored_override = InstanceOverride {
         target_path: "slot:body".to_owned(),
-        value: OverrideValue::Property(serde_json::json!("Large")),
+        value: OverrideValue::Property(PropertyValue::from("Large")),
     };
     inst.instance_overrides = vec![authored_override.clone()];
 
@@ -338,7 +338,7 @@ fn empty_slot_fill_records_override_and_omits_default_on_expand() {
     assert!(
         linked_inst.instance_overrides.contains(&InstanceOverride {
             target_path: "__akort_empty_slot__:body".to_owned(),
-            value: OverrideValue::Property(serde_json::Value::Array(Vec::new())),
+            value: OverrideValue::Property(PropertyValue::Array(Vec::new())),
         }),
         "empty slot fill must record sentinel __akort_empty_slot__:body override marker"
     );
@@ -502,7 +502,7 @@ fn empty_slot_declared_in_nested_frame_anchors_position_and_expands_in_container
         .find_map(|ov| {
             if ov.target_path == anchor_target {
                 match &ov.value {
-                    OverrideValue::Property(serde_json::Value::String(k)) => Some(k.as_str()),
+                    OverrideValue::Property(PropertyValue::String(k)) => Some(k.as_str()),
                     _ => None,
                 }
             } else {

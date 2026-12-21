@@ -762,6 +762,64 @@ fn f135_mcp_stdio_enforces_manifest_response_cap_on_complete_reply() {
     write_workspace_file(
         dir.path(),
         "akdesign.toml",
+        b"name = \"F135 128 Cap\"\n\n[limits]\nmax_mcp_response_bytes = 128\n",
+    );
+    let oversized_req = vec![b'x'; akort_design::limits::MAX_MCP_REQUEST_BYTES + 16];
+    let oversized_reply = server
+        .handle_line(&oversized_req)
+        .expect("oversized request reply under 128-byte cap");
+    assert!(
+        oversized_reply.len() <= 128,
+        "oversized request reply ({} bytes) exceeded 128-byte cap: {oversized_reply}",
+        oversized_reply.len()
+    );
+    let oversized_parsed: McpResponse = serde_json::from_str(&oversized_reply).expect("parse");
+    assert!(
+        oversized_parsed
+            .error
+            .as_ref()
+            .is_some_and(|e| e.code == -32600),
+        "128-byte oversized request must preserve -32600 invalid-request code: {oversized_parsed:?}"
+    );
+
+    // 64-byte cap emits exact 64-byte minimal JSON-RPC error frame; 32-byte cap fails closed on stdio.
+    write_workspace_file(
+        dir.path(),
+        "akdesign.toml",
+        b"name = \"F135 64 Cap\"\n\n[limits]\nmax_mcp_response_bytes = 64\n",
+    );
+    let list_64 = server
+        .handle_line(br#"{"jsonrpc":"2.0","id":14,"method":"tools/list"}"#)
+        .expect("64-byte tools/list reply");
+    assert!(
+        list_64.len() <= 64,
+        "tools/list reply ({} bytes) exceeded 64-byte cap: {list_64}",
+        list_64.len()
+    );
+    let parsed_64: McpResponse = serde_json::from_str(&list_64).expect("parse 64-byte reply");
+    assert!(parsed_64.error.as_ref().is_some_and(|e| e.code == -32603));
+
+    write_workspace_file(
+        dir.path(),
+        "akdesign.toml",
+        b"name = \"F135 32 Cap\"\n\n[limits]\nmax_mcp_response_bytes = 32\n",
+    );
+    let mut out = Vec::new();
+    let stdio_err = server
+        .serve_stdio(
+            std::io::Cursor::new(b"{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"tools/list\"}\n"),
+            &mut out,
+        )
+        .expect_err("32-byte cap smaller than minimum valid JSON-RPC frame must fail closed");
+    assert_eq!(stdio_err.kind(), std::io::ErrorKind::InvalidData);
+    assert!(
+        out.is_empty(),
+        "stdio must emit zero bytes when cap cannot fit minimum error frame"
+    );
+
+    write_workspace_file(
+        dir.path(),
+        "akdesign.toml",
         b"name = \"F135 Default Cap\"\n",
     );
     let strict_server = McpServer::with_config(

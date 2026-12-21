@@ -372,27 +372,20 @@ fn enforce_response_budget(
     response: McpResponse,
     tool_name: Option<&str>,
     max_response_bytes: usize,
-) -> (McpResponse, String) {
-    let serialized = match serde_json::to_string(&response) {
-        Ok(s) => s,
-        Err(err) => {
-            let fallback = error_response(
-                response.id,
-                JsonRpcError::internal_error(format!("failed to serialize response: {err}")),
-            );
-            let encoded = serde_json::to_string(&fallback).unwrap_or_else(|_| {
-                r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"internal serialization error"}}"#.to_owned()
-            });
-            return (fallback, encoded);
-        }
-    };
+) -> (McpResponse, Option<String>) {
+    let rpc_code = response
+        .error
+        .as_ref()
+        .map_or(JSONRPC_INTERNAL_ERROR, |err| err.code);
+    let resp_id = response.id.clone();
 
-    if serialized.len() <= max_response_bytes {
-        return (response, serialized);
+    if let Ok(serialized) = serde_json::to_string(&response)
+        && serialized.len() <= max_response_bytes
+    {
+        return (response, Some(serialized));
     }
 
-    let actual_bytes = serialized.len();
-    let resp_id = response.id;
+    let actual_bytes = serde_json::to_string(&response).map_or(usize::MAX, |s| s.len());
     let fallback = match tool_name {
         Some(tool) => {
             let err_result = oversized_tool_result(tool, actual_bytes, max_response_bytes);
@@ -404,7 +397,7 @@ fn enforce_response_budget(
         None => error_response(
             resp_id.clone(),
             JsonRpcError::with_data(
-                JSONRPC_INTERNAL_ERROR,
+                rpc_code,
                 format!(
                     "LIMIT_EXCEEDED: serialized response ({actual_bytes} bytes) exceeds MAX_MCP_RESPONSE_BYTES ({max_response_bytes} bytes)"
                 ),
@@ -415,7 +408,7 @@ fn enforce_response_budget(
     if let Ok(encoded) = serde_json::to_string(&fallback)
         && encoded.len() <= max_response_bytes
     {
-        return (fallback, encoded);
+        return (fallback, Some(encoded));
     }
 
     if tool_name.is_some() {
@@ -429,33 +422,40 @@ fn enforce_response_budget(
         if let Ok(encoded) = serde_json::to_string(&compact_tool)
             && encoded.len() <= max_response_bytes
         {
-            return (compact_tool, encoded);
+            return (compact_tool, Some(encoded));
         }
     }
 
-    let compact_rpc = error_response(
-        resp_id,
-        JsonRpcError::new(JSONRPC_INTERNAL_ERROR, "LIMIT_EXCEEDED"),
-    );
+    let compact_rpc = error_response(resp_id, JsonRpcError::new(rpc_code, "LIMIT_EXCEEDED"));
     if let Ok(encoded) = serde_json::to_string(&compact_rpc)
         && encoded.len() <= max_response_bytes
     {
-        return (compact_rpc, encoded);
+        return (compact_rpc, Some(encoded));
     }
 
     let minimal_rpc = error_response(
         Some(JsonRpcId::Null),
-        JsonRpcError::new(JSONRPC_INTERNAL_ERROR, "LIMIT_EXCEEDED"),
+        JsonRpcError::new(rpc_code, "LIMIT_EXCEEDED"),
     );
-    let encoded = serde_json::to_string(&minimal_rpc).unwrap_or_else(|_| {
-        r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"LIMIT_EXCEEDED"}}"#
-            .to_owned()
-    });
-    (minimal_rpc, encoded)
+    if let Ok(encoded) = serde_json::to_string(&minimal_rpc)
+        && encoded.len() <= max_response_bytes
+    {
+        return (minimal_rpc, Some(encoded));
+    }
+
+    // Shortest valid JSON-RPC 2.0 error frame (64 bytes for 5-digit standard codes).
+    let ultra_minimal_rpc = error_response(Some(JsonRpcId::Null), JsonRpcError::new(rpc_code, ""));
+    if let Ok(encoded) = serde_json::to_string(&ultra_minimal_rpc)
+        && encoded.len() <= max_response_bytes
+    {
+        return (ultra_minimal_rpc, Some(encoded));
+    }
+
+    (ultra_minimal_rpc, None)
 }
 
-fn oversized_request_error_json(actual_bytes: usize, max_bytes: usize) -> String {
-    let resp = error_response(
+fn oversized_request_error_response(actual_bytes: usize, max_bytes: usize) -> McpResponse {
+    error_response(
         Some(JsonRpcId::Null),
         JsonRpcError::with_data(
             JSONRPC_INVALID_REQUEST,
@@ -464,11 +464,7 @@ fn oversized_request_error_json(actual_bytes: usize, max_bytes: usize) -> String
             ),
             limit_exceeded_data(actual_bytes, max_bytes),
         ),
-    );
-    serde_json::to_string(&resp).unwrap_or_else(|_| {
-        r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"LIMIT_EXCEEDED"}}"#
-            .to_owned()
-    })
+    )
 }
 
 enum ReadLineOutcome {
@@ -579,15 +575,24 @@ impl<'a> McpServer<'a> {
         Some(bounded)
     }
 
-    pub fn handle_line(&self, line: &[u8]) -> Option<String> {
+    fn encode_budgeted_reply(
+        &self,
+        resp: McpResponse,
+        tool_name: Option<&str>,
+        tool_limit: Option<usize>,
+    ) -> Result<String, usize> {
+        let max_response_bytes = self.effective_response_budget(tool_limit);
+        let (_, encoded) = enforce_response_budget(resp, tool_name, max_response_bytes);
+        encoded.ok_or(max_response_bytes)
+    }
+
+    fn handle_line_outcome(&self, line: &[u8]) -> Result<Option<String>, usize> {
         if line.len() > self.config.max_request_bytes {
-            return Some(oversized_request_error_json(
-                line.len(),
-                self.config.max_request_bytes,
-            ));
+            let resp = oversized_request_error_response(line.len(), self.config.max_request_bytes);
+            return self.encode_budgeted_reply(resp, None, None).map(Some);
         }
         if line.iter().all(u8::is_ascii_whitespace) {
-            return None;
+            return Ok(None);
         }
 
         let request = match McpRequest::parse_json_slice(line) {
@@ -597,25 +602,26 @@ impl<'a> McpServer<'a> {
                     Some(JsonRpcId::Null),
                     JsonRpcError::parse_error(format!("invalid JSON: {msg}")),
                 );
-                let max_response_bytes = self.effective_response_budget(None);
-                let (_, encoded) = enforce_response_budget(resp, None, max_response_bytes);
-                return Some(encoded);
+                return self.encode_budgeted_reply(resp, None, None).map(Some);
             }
             Err(McpRequestParseError::InvalidRequest { id, message }) => {
                 let resp = error_response(
                     Some(id.unwrap_or(JsonRpcId::Null)),
                     JsonRpcError::invalid_request(message),
                 );
-                let max_response_bytes = self.effective_response_budget(None);
-                let (_, encoded) = enforce_response_budget(resp, None, max_response_bytes);
-                return Some(encoded);
+                return self.encode_budgeted_reply(resp, None, None).map(Some);
             }
         };
 
-        let (resp, tool_name, tool_limit) = self.dispatch_request(&request)?;
-        let max_response_bytes = self.effective_response_budget(tool_limit);
-        let (_, encoded) = enforce_response_budget(resp, tool_name.as_deref(), max_response_bytes);
-        Some(encoded)
+        let Some((resp, tool_name, tool_limit)) = self.dispatch_request(&request) else {
+            return Ok(None);
+        };
+        self.encode_budgeted_reply(resp, tool_name.as_deref(), tool_limit)
+            .map(Some)
+    }
+
+    pub fn handle_line(&self, line: &[u8]) -> Option<String> {
+        self.handle_line_outcome(line).ok().flatten()
     }
 
     pub fn serve_stdio<R: BufRead, W: Write>(
@@ -627,14 +633,30 @@ impl<'a> McpServer<'a> {
             match read_bounded_line(&mut reader, self.config.max_request_bytes)? {
                 ReadLineOutcome::Eof => break,
                 ReadLineOutcome::TooLarge { bytes_read } => {
-                    let line =
-                        oversized_request_error_json(bytes_read, self.config.max_request_bytes);
+                    let resp =
+                        oversized_request_error_response(bytes_read, self.config.max_request_bytes);
+                    let line = self.encode_budgeted_reply(resp, None, None).map_err(|cap| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "MAX_MCP_RESPONSE_BYTES ({cap} bytes) is smaller than the minimum valid JSON-RPC error frame"
+                            ),
+                        )
+                    })?;
                     writer.write_all(line.as_bytes())?;
                     writer.write_all(b"\n")?;
                     writer.flush()?;
                 }
                 ReadLineOutcome::Line(bytes) => {
-                    if let Some(reply) = self.handle_line(&bytes) {
+                    let outcome = self.handle_line_outcome(&bytes).map_err(|cap| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "MAX_MCP_RESPONSE_BYTES ({cap} bytes) is smaller than the minimum valid JSON-RPC error frame"
+                            ),
+                        )
+                    })?;
+                    if let Some(reply) = outcome {
                         writer.write_all(reply.as_bytes())?;
                         writer.write_all(b"\n")?;
                         writer.flush()?;

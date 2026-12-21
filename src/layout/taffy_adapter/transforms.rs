@@ -6,7 +6,9 @@ use taffy::{Baselines, LayoutInput, LayoutOutput, compute_leaf_layout};
 
 use super::resolve_occ::{resolve_occurrence, resolve_root_occurrence};
 use super::style_map::{is_auto_layout, measure_standalone_text};
-use super::{LayoutContext, NodePlacement, ParentFrame, PreservedTextDims, TextLeafContext};
+use super::{
+    LayoutContext, LeafContext, NodePlacement, ParentFrame, PreservedTextDims, TextLeafContext,
+};
 
 pub(super) const PRESERVED_WIDTH_TOLERANCE: f32 = 1.0;
 use crate::error::{DesignError, DesignResult};
@@ -433,7 +435,7 @@ pub(super) fn clamp_if_allowed(
 
 pub(super) fn measure_taffy_leaf(
     inputs: LayoutInput,
-    node_context: Option<&mut TextLeafContext>,
+    node_context: Option<&mut LeafContext>,
     style: &Style,
     shaper: &dyn TextShaper,
     measure_error: &mut Option<DesignError>,
@@ -446,8 +448,17 @@ pub(super) fn measure_taffy_leaf(
         style,
         |_, _| 0.0,
         |known_dimensions, available_space| {
-            let Some(ctx) = node_context else {
+            let Some(leaf_ctx) = node_context else {
                 return Size::ZERO;
+            };
+            let ctx = match &*leaf_ctx {
+                LeafContext::Text(ctx) => ctx.as_ref(),
+                LeafContext::IntrinsicSize { width, height } => {
+                    return Size {
+                        width: *width,
+                        height: *height,
+                    };
+                }
             };
             if measure_error.is_some() {
                 return Size::ZERO;

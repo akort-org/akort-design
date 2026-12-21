@@ -901,3 +901,87 @@ fn f197_fixed_small_parent_with_stretched_empty_hug_child_stretches_to_parent() 
     assert_approx(map[&OccurrenceId::new("empty-b")].height, 10.0, "empty-b.h");
     assert_approx(map[&OccurrenceId::new("empty-b")].width, 40.0, "empty-b.w");
 }
+
+#[test]
+fn f197_fixed_outer_stretching_nested_hug_row_does_not_overflow_empty_child() {
+    let mut outer_fixed = make_frame("outer-fixed", 0.0, 0.0, 200.0, 10.0, vec!["mid-hug"]);
+    outer_fixed.auto_layout = Some(AutoLayout {
+        mode: LayoutMode::Horizontal,
+        align_items: Align::Stretch,
+        ..Default::default()
+    });
+    let mid_hug = make_hug_parent(
+        "mid-hug",
+        LayoutMode::Horizontal,
+        Align::Stretch,
+        vec!["leaf-empty"],
+    );
+    let leaf_empty = make_empty_hug_frame("leaf-empty", 40.0, 20.0, None);
+
+    let outer_hug = make_hug_parent(
+        "outer-hug",
+        LayoutMode::Horizontal,
+        Align::Stretch,
+        vec!["mid-hug-2"],
+    );
+    let mid_hug_2 = make_hug_parent(
+        "mid-hug-2",
+        LayoutMode::Horizontal,
+        Align::Stretch,
+        vec!["leaf-empty-2"],
+    );
+    let leaf_empty_2 = make_empty_hug_frame("leaf-empty-2", 40.0, 20.0, None);
+
+    let doc = make_doc(
+        vec!["outer-fixed", "outer-hug"],
+        vec![
+            outer_fixed,
+            mid_hug,
+            leaf_empty,
+            outer_hug,
+            mid_hug_2,
+            leaf_empty_2,
+        ],
+    );
+    let map = TaffyLayoutEngine
+        .compute_layout(
+            &doc,
+            &NodeId::new("page-1"),
+            &ResolvedView::default(),
+            &MockTextShaper,
+        )
+        .expect("f197 nested stretched hug row layout succeeds");
+
+    assert_approx(
+        map[&OccurrenceId::new("outer-fixed")].height,
+        10.0,
+        "outer-fixed.h",
+    );
+    assert_approx(map[&OccurrenceId::new("mid-hug")].height, 10.0, "mid-hug.h");
+    assert_approx(
+        map[&OccurrenceId::new("leaf-empty")].height,
+        10.0,
+        "leaf-empty.h",
+    );
+    assert_approx(
+        map[&OccurrenceId::new("leaf-empty")].width,
+        40.0,
+        "leaf-empty.w",
+    );
+
+    assert_approx(
+        map[&OccurrenceId::new("outer-hug")].height,
+        20.0,
+        "outer-hug.h",
+    );
+    assert_approx(
+        map[&OccurrenceId::new("mid-hug-2")].height,
+        20.0,
+        "mid-hug-2.h",
+    );
+    assert_approx(
+        map[&OccurrenceId::new("leaf-empty-2")].height,
+        20.0,
+        "leaf-empty-2.h",
+    );
+}

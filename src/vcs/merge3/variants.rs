@@ -270,10 +270,8 @@ fn collect_override_root_targets<'a>(
         if is_direct || node.kind == NodeKind::Instance {
             targets.push(node);
         }
-        if !matches!(node.kind, NodeKind::Component | NodeKind::ComponentSet) {
-            for child_id in &node.children {
-                stack.push((child_id, false));
-            }
+        for child_id in &node.children {
+            stack.push((child_id, false));
         }
     }
     targets

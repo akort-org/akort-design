@@ -907,6 +907,23 @@ fn validate_invariants_rejects_wrapper_elided_override_component_swap_cycle() {
         other => panic!("expected component instancing cycle validation error, got: {other:?}"),
     }
 
+    // Also verify nested `NodeKind::Component` wrapper elision: `comp-a -> wrapper(Component) -> slot(comp-b) -> inner(comp-c)`.
+    let mut comp_wrapper_cyclic = cyclic.clone();
+    comp_wrapper_cyclic
+        .nodes
+        .get_mut(&NodeId::new("wrapper"))
+        .expect("wrapper")
+        .kind = NodeKind::Component;
+    match validate_document_invariants_with_limits(&comp_wrapper_cyclic, &DesignLimits::default()) {
+        Err(DesignError::Validation(msg)) => assert!(
+            msg.contains("component instancing cycle"),
+            "expected component instancing cycle error for Component wrapper, got: {msg}"
+        ),
+        other => panic!(
+            "expected component instancing cycle validation error for Component wrapper, got: {other:?}"
+        ),
+    }
+
     // Also verify double-wrapped elision: comp-b wraps `inner` in a Frame as well.
     let mut double_wrapped = base;
     let mut b_wrapper = make_node(

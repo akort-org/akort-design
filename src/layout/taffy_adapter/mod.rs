@@ -10,22 +10,22 @@ pub use transforms::{compute_world_transforms, compute_world_transforms_with_lim
 use std::collections::{BTreeMap, BTreeSet};
 
 use taffy::geometry::Size;
-use taffy::style::{AvailableSpace, LengthPercentageAuto, Style};
+use taffy::style::{AvailableSpace, Style};
 use taffy::{NodeId as TaffyNodeId, TaffyTree};
 
 use self::style_map::{
     build_node_style, effective_text_sizing_h, effective_text_sizing_v, is_auto_layout,
 };
-use self::transforms::{clamp_if_allowed, measure_taffy_leaf, sanitize_coord, sanitize_non_neg};
+use self::transforms::{measure_taffy_leaf, sanitize_coord, sanitize_non_neg};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    AkDesignDocument, Align, LayoutBox, LayoutMode, LetterSpacing, LineHeight, NodeId, NodeKind,
+    AkDesignDocument, LayoutBox, LayoutMode, LetterSpacing, LineHeight, NodeId, NodeKind,
     NodeRecord, OccurrenceId, ResolvedView, SharedStyle, SizingMode, TextData, TextStyle,
     Transform2D,
 };
 use crate::layout::bounds::{
     build_local_transform2d, compose_transform2d, compute_transformed_render_bounds,
-    transform_point_2d,
+    layout_border_weights, transform_point_2d,
 };
 use crate::limits::DesignLimits;
 use crate::traits::{LayoutEngine, TextShaper};
@@ -148,8 +148,6 @@ struct ParentFrame {
 pub(super) struct ParentFlexContext {
     pub(super) mode: LayoutMode,
     pub(super) main_is_hug: bool,
-    pub(super) cross_is_hug: bool,
-    pub(super) cross_is_stretch: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -159,7 +157,12 @@ pub(super) struct PreservedTextDims {
     pub(super) baseline: Option<f32>,
 }
 
-struct TextLeafContext {
+pub(super) enum LeafContext {
+    Text(Box<TextLeafContext>),
+    IntrinsicSize { width: f32, height: f32 },
+}
+
+pub(super) struct TextLeafContext {
     text: TextData,
     authored_width: f32,
     authored_height: f32,
@@ -388,7 +391,7 @@ impl<'a> LayoutContext<'a> {
         node: &NodeRecord,
         placement: NodePlacement,
     ) -> DesignResult<(f32, f32, f32, f32)> {
-        let mut taffy: TaffyTree<TextLeafContext> = TaffyTree::new();
+        let mut taffy: TaffyTree<LeafContext> = TaffyTree::new();
         taffy.disable_rounding();
 
         let root_meta = self.build_taffy_node(
@@ -444,7 +447,7 @@ impl<'a> LayoutContext<'a> {
 
     fn build_taffy_node(
         &mut self,
-        taffy: &mut TaffyTree<TextLeafContext>,
+        taffy: &mut TaffyTree<LeafContext>,
         occ_id: &OccurrenceId,
         source_id: &NodeId,
         parent_ctx: Option<ParentFlexContext>,
@@ -482,7 +485,7 @@ impl<'a> LayoutContext<'a> {
             };
             let node = &resolved_occ.node;
 
-            let mut style = build_node_style(node, parent_ctx, root_placement.as_ref())?;
+            let style = build_node_style(node, parent_ctx, root_placement.as_ref())?;
 
             if let Some(al) = node
                 .auto_layout
@@ -500,22 +503,9 @@ impl<'a> LayoutContext<'a> {
                     }
                     LayoutMode::Grid | LayoutMode::None => false,
                 };
-                let cross_is_hug = match al.mode {
-                    LayoutMode::Horizontal => {
-                        root_placement.is_none_or(|p| p.forced_h.is_none())
-                            && node.layout_sizing_v == SizingMode::Hug
-                    }
-                    LayoutMode::Vertical => {
-                        root_placement.is_none_or(|p| p.forced_w.is_none())
-                            && node.layout_sizing_h == SizingMode::Hug
-                    }
-                    LayoutMode::Grid | LayoutMode::None => false,
-                };
                 let child_parent_ctx = ParentFlexContext {
                     mode: al.mode,
                     main_is_hug,
-                    cross_is_hug,
-                    cross_is_stretch: al.align_items == Align::Stretch,
                 };
 
                 let mut in_flow_children = Vec::new();
@@ -548,67 +538,50 @@ impl<'a> LayoutContext<'a> {
                 }
 
                 let taffy_id = if child_taffy_ids.is_empty() {
-                    let stretched_h = matches!(
-                        parent_ctx,
-                        Some(ParentFlexContext {
-                            mode: LayoutMode::Vertical,
-                            cross_is_stretch,
-                            ..
-                        }) if node.align_self == Some(Align::Stretch)
-                            || (node.align_self.is_none() && cross_is_stretch)
-                    );
-                    let stretched_v = matches!(
-                        parent_ctx,
-                        Some(ParentFlexContext {
-                            mode: LayoutMode::Horizontal,
-                            cross_is_stretch,
-                            ..
-                        }) if node.align_self == Some(Align::Stretch)
-                            || (node.align_self.is_none() && cross_is_stretch)
-                    );
-                    let ignore_min_max = root_placement.is_some_and(|p| p.ignore_min_max);
-                    // Empty Hug frames keep authored size, or min_size if stretched in a Hug parent.
-                    if node.layout_sizing_h == SizingMode::Hug
+                    // Empty Hug auto-layout frames expose authored size as intrinsic content so
+                    // Hug ancestors size to them while definite/stretched cross sizes still win.
+                    let want_w = node.layout_sizing_h == SizingMode::Hug
                         && node.layout_grow <= 0.0
                         && style.size.width.is_auto()
                         && node.width.is_finite()
-                        && node.width > 0.0
-                    {
-                        if !stretched_h {
-                            style.size.width = taffy::Dimension::length(node.width);
-                        } else if parent_ctx.is_some_and(|p| p.cross_is_hug)
-                            && (style.min_size.width.is_auto()
-                                || node.min_width.is_none_or(|v| !v.is_finite()))
-                        {
-                            style.min_size.width = LengthPercentageAuto::length(clamp_if_allowed(
-                                node.width,
-                                node.min_width,
-                                node.max_width,
-                                ignore_min_max,
-                            ));
-                        }
-                    }
-                    if node.layout_sizing_v == SizingMode::Hug
+                        && node.width > 0.0;
+                    let want_h = node.layout_sizing_v == SizingMode::Hug
                         && node.layout_grow <= 0.0
                         && style.size.height.is_auto()
                         && node.height.is_finite()
-                        && node.height > 0.0
-                    {
-                        if !stretched_v {
-                            style.size.height = taffy::Dimension::length(node.height);
-                        } else if parent_ctx.is_some_and(|p| p.cross_is_hug)
-                            && (style.min_size.height.is_auto()
-                                || node.min_height.is_none_or(|v| !v.is_finite()))
-                        {
-                            style.min_size.height = LengthPercentageAuto::length(clamp_if_allowed(
-                                node.height,
-                                node.min_height,
-                                node.max_height,
-                                ignore_min_max,
-                            ));
-                        }
+                        && node.height > 0.0;
+                    if want_w || want_h {
+                        let (bt, br, bb, bl) = if al.strokes_included_in_layout {
+                            layout_border_weights(node)
+                        } else {
+                            (0.0, 0.0, 0.0, 0.0)
+                        };
+                        let inset_h = sanitize_non_neg(al.padding.left)
+                            + sanitize_non_neg(al.padding.right)
+                            + bl
+                            + br;
+                        let inset_v = sanitize_non_neg(al.padding.top)
+                            + sanitize_non_neg(al.padding.bottom)
+                            + bt
+                            + bb;
+                        taffy.new_leaf_with_context(
+                            style,
+                            LeafContext::IntrinsicSize {
+                                width: if want_w {
+                                    (node.width - inset_h).max(0.0)
+                                } else {
+                                    0.0
+                                },
+                                height: if want_h {
+                                    (node.height - inset_v).max(0.0)
+                                } else {
+                                    0.0
+                                },
+                            },
+                        )
+                    } else {
+                        taffy.new_leaf(style)
                     }
-                    taffy.new_leaf(style)
                 } else {
                     taffy.new_with_children(style, &child_taffy_ids)
                 }
@@ -645,7 +618,7 @@ impl<'a> LayoutContext<'a> {
                             .map(|v| v.max(0.0)),
                         preserved_dims,
                     };
-                    taffy.new_leaf_with_context(style, leaf_ctx)
+                    taffy.new_leaf_with_context(style, LeafContext::Text(Box::new(leaf_ctx)))
                 } else {
                     taffy.new_leaf(style)
                 }
@@ -669,7 +642,7 @@ impl<'a> LayoutContext<'a> {
 
     fn extract_taffy_node(
         &mut self,
-        taffy: &TaffyTree<TextLeafContext>,
+        taffy: &TaffyTree<LeafContext>,
         meta: &TaffyNodeMeta,
         parent_world_ts: Transform2D,
         root_local_pos: Option<(f32, f32)>,

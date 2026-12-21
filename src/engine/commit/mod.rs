@@ -345,10 +345,7 @@ impl TxManager {
         if let Some(precond) = manifest_precondition {
             self.revalidate_manifest_precondition(precond, &effective_limits)?;
         }
-        let prepared = self.validate_and_prepare_ops_with_limit(
-            plan,
-            effective_limits.max_project_total_bytes as u64,
-        )?;
+        let prepared = self.validate_and_prepare_ops_with_limit(plan, &effective_limits)?;
         if prepared.ops.is_empty() {
             return Ok(CommitReport {
                 tx_id: None,

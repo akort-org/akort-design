@@ -10,17 +10,18 @@ use crate::ir::{
     EditPlan, FilePrecondition, LintFixPlan, LintSeverity, ModuleKind, ParseMode, ParsedModule,
     PlannedFileWrite, ThemeOverlay, ViewportSpec,
 };
-use crate::kiwi::import_fig_with_budget;
+use crate::kiwi::convert::import_fig_with_budget_and_limits;
 use crate::lang::{AkDesignFormatter, AkDesignParser};
-use crate::limits::{MAX_PEAK_REQUEST_BYTES, RequestMemoryBudget};
-use crate::linker::{LinkedProject, load_project_graph};
+use crate::limits::{DEFAULT_MAX_MATRIX, DesignLimits, RequestMemoryBudget};
+use crate::linker::{LinkedProject, link_project_with_limits, load_project_graph_with_limits};
 use crate::lint::autofix::apply_fix_plan_to_modules;
+use crate::lint::rules::detect_overlaps_scoped_with_limits;
 use crate::lint::{
-    LintConfig, LintReport, apply_fix_plan, detect_overlaps, detect_overlaps_scoped,
-    generate_fix_plan_with_config, lint_view,
+    LintConfig, LintReport, apply_fix_plan, generate_fix_plan_with_config, lint_view,
 };
 use crate::split_io::{
-    extract_component, plan_single_file_import, split_import_with_digests, sync_back_with_assets,
+    extract_component_with_limits, plan_single_file_import_with_limits, split_import_with_limits,
+    sync_back_with_limits,
 };
 use crate::traits::DesignFormatter as _;
 use crate::variables::{
@@ -28,7 +29,7 @@ use crate::variables::{
 };
 
 use super::filter::{collect_overlap_scope_occurrence_ids, resolve_split_project_node_id};
-use super::load::{parse_mode_for_validation, verify_graph_digests};
+use super::load::{is_fig_path, parse_mode_for_validation};
 use super::{
     CheckReport, CommitReport, CompileFigOptions, CompiledFigBytes, DesignEngine, FormatReport,
     MatrixSweepCell, MatrixSweepOptions, MatrixSweepReport,
@@ -36,69 +37,125 @@ use super::{
 
 impl DesignEngine {
     pub fn import(&self, fig_rel_path: &str, out_stem: &str) -> DesignResult<CommitReport> {
-        let budget = RequestMemoryBudget::new(self.config.limits.max_peak_request_bytes);
-        let (doc, assets, existing_digests) = self.tx.with_read_lock(|| {
-            let (fig_bytes, fig_guard) = self.read_bytes_budgeted(
+        let (plan, peeked) = self.tx.with_read_lock(|| {
+            let peeked = self.peek_manifest_under_fence()?;
+            let effective_budget =
+                RequestMemoryBudget::new(peeked.effective_limits.max_peak_request_bytes);
+            let (fig_bytes, fig_guard) = self.read_bytes_budgeted_with_limits(
                 fig_rel_path,
-                self.config.limits.max_fig_input_bytes,
-                &budget,
+                peeked.effective_limits.max_fig_input_bytes,
+                &peeked.effective_limits,
+                &effective_budget,
             )?;
-            let (doc, assets) = import_fig_with_budget(&fig_bytes, &budget)?;
+            let (doc, assets) = import_fig_with_budget_and_limits(
+                &fig_bytes,
+                &effective_budget,
+                &peeked.effective_limits,
+            )?;
             drop((fig_bytes, fig_guard));
-            let existing_digests = self.collect_workspace_digests()?;
-            Ok((doc, assets, existing_digests))
+            let existing_digests =
+                self.collect_workspace_digests_with_limits(&peeked.effective_limits)?;
+            Self::verify_manifest_digest_against_peeked(&existing_digests, &peeked)?;
+            let formatter = AkDesignFormatter::new();
+            let plan = plan_single_file_import_with_limits(
+                out_stem,
+                &doc,
+                &assets,
+                &existing_digests,
+                &formatter,
+                &peeked.effective_limits,
+            )?;
+            Ok((plan, peeked))
         })?;
 
-        let formatter = AkDesignFormatter::new();
-        let plan = plan_single_file_import(out_stem, &doc, &assets, &existing_digests, &formatter)?;
-        self.tx.commit_edit_plan(&plan)
+        self.tx.commit_edit_plan_with_limits(
+            &plan,
+            &peeked.effective_limits,
+            Some(&peeked.manifest_precondition),
+        )
     }
 
     pub fn split_import(&self, fig_rel_path: &str) -> DesignResult<CommitReport> {
-        let budget = RequestMemoryBudget::new(self.config.limits.max_peak_request_bytes);
-        let (doc, assets, existing_digests) = self.tx.with_read_lock(|| {
-            let (fig_bytes, fig_guard) = self.read_bytes_budgeted(
+        let (plan, peeked) = self.tx.with_read_lock(|| {
+            let peeked = self.peek_manifest_under_fence()?;
+            let effective_budget =
+                RequestMemoryBudget::new(peeked.effective_limits.max_peak_request_bytes);
+            let (fig_bytes, fig_guard) = self.read_bytes_budgeted_with_limits(
                 fig_rel_path,
-                self.config.limits.max_fig_input_bytes,
-                &budget,
+                peeked.effective_limits.max_fig_input_bytes,
+                &peeked.effective_limits,
+                &effective_budget,
             )?;
-            let (doc, assets) = import_fig_with_budget(&fig_bytes, &budget)?;
+            let (doc, assets) = import_fig_with_budget_and_limits(
+                &fig_bytes,
+                &effective_budget,
+                &peeked.effective_limits,
+            )?;
             drop((fig_bytes, fig_guard));
-            let existing_digests = self.collect_workspace_digests()?;
-            Ok((doc, assets, existing_digests))
+            let existing_digests =
+                self.collect_workspace_digests_with_limits(&peeked.effective_limits)?;
+            Self::verify_manifest_digest_against_peeked(&existing_digests, &peeked)?;
+            let formatter = AkDesignFormatter::new();
+            let plan = split_import_with_limits(
+                &doc,
+                &assets,
+                &existing_digests,
+                &formatter,
+                &peeked.effective_limits,
+            )?;
+            Ok((plan, peeked))
         })?;
 
-        let formatter = AkDesignFormatter::new();
-        let plan = split_import_with_digests(&doc, &assets, &existing_digests, &formatter)?;
-        self.tx.commit_edit_plan(&plan)
+        self.tx.commit_edit_plan_with_limits(
+            &plan,
+            &peeked.effective_limits,
+            Some(&peeked.manifest_precondition),
+        )
     }
 
     pub fn sync_back(&self, fig_rel_path: &str) -> DesignResult<CommitReport> {
-        let budget = RequestMemoryBudget::new(self.config.limits.max_peak_request_bytes);
-        let (split_project, edited_doc, incoming_assets, existing_digests) =
-            self.tx.with_read_lock(|| {
-                let existing_digests = self.collect_workspace_digests()?;
-                let split_project =
-                    self.load_split_project_verified(true, &existing_digests, &budget)?;
-                let (fig_bytes, fig_guard) = self.read_bytes_budgeted(
-                    fig_rel_path,
-                    self.config.limits.max_fig_input_bytes,
-                    &budget,
-                )?;
-                let (edited_doc, incoming_assets) = import_fig_with_budget(&fig_bytes, &budget)?;
-                drop((fig_bytes, fig_guard));
-                Ok((split_project, edited_doc, incoming_assets, existing_digests))
-            })?;
+        let (plan, peeked) = self.tx.with_read_lock(|| {
+            let peeked = self.peek_manifest_under_fence()?;
+            let effective_budget =
+                RequestMemoryBudget::new(peeked.effective_limits.max_peak_request_bytes);
+            let existing_digests =
+                self.collect_workspace_digests_with_limits(&peeked.effective_limits)?;
+            Self::verify_manifest_digest_against_peeked(&existing_digests, &peeked)?;
+            let split_project = self.load_split_project_verified_with_peeked(
+                true,
+                &existing_digests,
+                &effective_budget,
+                &peeked,
+            )?;
+            let (fig_bytes, fig_guard) = self.read_bytes_budgeted_with_limits(
+                fig_rel_path,
+                peeked.effective_limits.max_fig_input_bytes,
+                &peeked.effective_limits,
+                &effective_budget,
+            )?;
+            let (edited_doc, incoming_assets) = import_fig_with_budget_and_limits(
+                &fig_bytes,
+                &effective_budget,
+                &peeked.effective_limits,
+            )?;
+            drop((fig_bytes, fig_guard));
+            let formatter = AkDesignFormatter::new();
+            let plan = sync_back_with_limits(
+                &edited_doc,
+                &split_project,
+                Some(&incoming_assets),
+                &existing_digests,
+                &formatter,
+                &peeked.effective_limits,
+            )?;
+            Ok((plan, peeked))
+        })?;
 
-        let formatter = AkDesignFormatter::new();
-        let plan = sync_back_with_assets(
-            &edited_doc,
-            &split_project,
-            Some(&incoming_assets),
-            &existing_digests,
-            &formatter,
-        )?;
-        self.tx.commit_edit_plan(&plan)
+        self.tx.commit_edit_plan_with_limits(
+            &plan,
+            &peeked.effective_limits,
+            Some(&peeked.manifest_precondition),
+        )
     }
 
     pub fn extract(
@@ -107,31 +164,49 @@ impl DesignEngine {
         target_kebab_path: &str,
         pascal_name: &str,
     ) -> DesignResult<CommitReport> {
-        let budget = RequestMemoryBudget::new(self.config.limits.max_peak_request_bytes);
-        let (split_project, existing_digests) = self.tx.with_read_lock(|| {
-            let existing_digests = self.collect_workspace_digests()?;
-            let split_project =
-                self.load_split_project_verified(false, &existing_digests, &budget)?;
-            Ok((split_project, existing_digests))
+        let (plan, peeked) = self.tx.with_read_lock(|| {
+            let peeked = self.peek_manifest_under_fence()?;
+            let effective_budget =
+                RequestMemoryBudget::new(peeked.effective_limits.max_peak_request_bytes);
+            let existing_digests =
+                self.collect_workspace_digests_with_limits(&peeked.effective_limits)?;
+            Self::verify_manifest_digest_against_peeked(&existing_digests, &peeked)?;
+            let split_project = self.load_split_project_verified_with_peeked(
+                false,
+                &existing_digests,
+                &effective_budget,
+                &peeked,
+            )?;
+            let target_node_id = resolve_split_project_node_id(&split_project, node_id);
+            let formatter = AkDesignFormatter::new();
+            let plan = extract_component_with_limits(
+                &split_project,
+                &target_node_id,
+                target_kebab_path,
+                pascal_name,
+                &existing_digests,
+                &formatter,
+                &peeked.effective_limits,
+            )?;
+            Ok((plan, peeked))
         })?;
-        let target_node_id = resolve_split_project_node_id(&split_project, node_id);
-        let formatter = AkDesignFormatter::new();
-        let plan = extract_component(
-            &split_project,
-            &target_node_id,
-            target_kebab_path,
-            pascal_name,
-            &existing_digests,
-            &formatter,
-        )?;
-        self.tx.commit_edit_plan(&plan)
+
+        self.tx.commit_edit_plan_with_limits(
+            &plan,
+            &peeked.effective_limits,
+            Some(&peeked.manifest_precondition),
+        )
     }
 
     pub fn check(&self, file: &str, mode: ValidationMode) -> DesignResult<CheckReport> {
         let parse_mode = parse_mode_for_validation(mode);
-        let budget = RequestMemoryBudget::new(self.config.limits.max_peak_request_bytes);
-        let (linked, validation) = self.tx.with_read_lock(|| {
-            let linked = self.load_and_link_with_budget(file, parse_mode, Some(&budget))?;
+        let (linked, validation, effective_limits) = self.tx.with_read_lock(|| {
+            let peeked = self.peek_manifest_under_fence()?;
+            let effective_budget =
+                RequestMemoryBudget::new(peeked.effective_limits.max_peak_request_bytes);
+            let fs = self.fs_for_limits(&peeked.effective_limits)?;
+            let linked =
+                self.load_and_link_with_peeked(file, parse_mode, Some(&effective_budget), &peeked)?;
             let module_files: Vec<(&str, ModuleKind)> = linked
                 .graph
                 .modules
@@ -139,19 +214,22 @@ impl DesignEngine {
                 .map(|m| (m.rel_path.as_str(), m.kind))
                 .collect();
             let validation = validate_project_strict(
-                &self.fs,
+                &fs,
                 &linked.document,
                 &module_files,
                 mode,
                 linked.graph.manifest.manifest.rules.allow_orphan_assets,
-                &self.config.limits,
-                &budget,
+                &peeked.effective_limits,
+                &effective_budget,
             )?;
-            Ok((linked, validation))
+            Ok((linked, validation, peeked.effective_limits))
         })?;
-        let resolved = self.resolve_linked_view(&linked.document, None, None)?;
+        let resolved =
+            self.resolve_linked_view_with_limits(&linked.document, None, None, &effective_limits)?;
         let lint_config = LintConfig {
             min_duplicate_nodes: linked.graph.manifest.manifest.rules.min_duplicate_nodes,
+            max_overlap_checks: effective_limits.max_overlap_checks,
+            max_overlap_reports: effective_limits.max_overlap_reports,
             ..LintConfig::default()
         };
         let lint = lint_view(
@@ -170,9 +248,13 @@ impl DesignEngine {
 
     pub fn check_strict(&self, file: &str, mode: ValidationMode) -> DesignResult<CheckReport> {
         let parse_mode = parse_mode_for_validation(mode);
-        let budget = RequestMemoryBudget::new(self.config.limits.max_peak_request_bytes);
-        let (linked, validation) = self.tx.with_read_lock(|| {
-            let linked = self.load_and_link_with_budget(file, parse_mode, Some(&budget))?;
+        let (linked, validation, effective_limits) = self.tx.with_read_lock(|| {
+            let peeked = self.peek_manifest_under_fence()?;
+            let effective_budget =
+                RequestMemoryBudget::new(peeked.effective_limits.max_peak_request_bytes);
+            let fs = self.fs_for_limits(&peeked.effective_limits)?;
+            let linked =
+                self.load_and_link_with_peeked(file, parse_mode, Some(&effective_budget), &peeked)?;
             let module_files: Vec<(&str, ModuleKind)> = linked
                 .graph
                 .modules
@@ -181,28 +263,31 @@ impl DesignEngine {
                 .collect();
             let allow_orphans = linked.graph.manifest.manifest.rules.allow_orphan_assets;
             check_project_strict(
-                &self.fs,
+                &fs,
                 &linked.document,
                 &module_files,
                 mode,
                 allow_orphans,
-                &self.config.limits,
-                &budget,
+                &peeked.effective_limits,
+                &effective_budget,
             )?;
             let validation = validate_project_strict(
-                &self.fs,
+                &fs,
                 &linked.document,
                 &module_files,
                 mode,
                 allow_orphans,
-                &self.config.limits,
-                &budget,
+                &peeked.effective_limits,
+                &effective_budget,
             )?;
-            Ok((linked, validation))
+            Ok((linked, validation, peeked.effective_limits))
         })?;
-        let resolved = self.resolve_linked_view(&linked.document, None, None)?;
+        let resolved =
+            self.resolve_linked_view_with_limits(&linked.document, None, None, &effective_limits)?;
         let lint_config = LintConfig {
             min_duplicate_nodes: linked.graph.manifest.manifest.rules.min_duplicate_nodes,
+            max_overlap_checks: effective_limits.max_overlap_checks,
+            max_overlap_reports: effective_limits.max_overlap_reports,
             ..LintConfig::default()
         };
         let lint = lint_view(
@@ -234,8 +319,20 @@ impl DesignEngine {
         format: TokenExportFormat,
     ) -> DesignResult<String> {
         let (linked, eff_overlay) = self.tx.with_read_lock(|| {
-            let linked = self.load_and_link(file, ParseMode::LosslessImport)?;
-            let (eff_overlay, _) = self.resolve_effective_overlay(&linked.document, overlay)?;
+            let peeked = self.peek_manifest_under_fence()?;
+            let effective_budget =
+                RequestMemoryBudget::new(peeked.effective_limits.max_peak_request_bytes);
+            let linked = self.load_and_link_with_peeked(
+                file,
+                ParseMode::LosslessImport,
+                Some(&effective_budget),
+                &peeked,
+            )?;
+            let (eff_overlay, _) = self.resolve_effective_overlay_with_limits(
+                &linked.document,
+                overlay,
+                &peeked.effective_limits,
+            )?;
             Ok((linked, eff_overlay))
         })?;
         let resolved_tokens = resolve_tokens(&linked.document, eff_overlay.as_ref())?;
@@ -253,46 +350,69 @@ impl DesignEngine {
         } else {
             ParseMode::LosslessImport
         };
-        let (graph, existing_digests) = self.tx.with_read_lock(|| {
-            let existing_digests = self.collect_workspace_digests()?;
+        let (formatted_files, plan, peeked) = self.tx.with_read_lock(|| {
+            let peeked = self.peek_manifest_under_fence()?;
+            let effective_budget =
+                RequestMemoryBudget::new(peeked.effective_limits.max_peak_request_bytes);
+            let fs = self.fs_for_limits(&peeked.effective_limits)?;
+            let existing_digests =
+                self.collect_workspace_digests_with_limits(&peeked.effective_limits)?;
+            Self::verify_manifest_digest_against_peeked(&existing_digests, &peeked)?;
             let parser = AkDesignParser::new();
-            let graph = load_project_graph(&self.fs, &parser, file, parse_mode)?;
-            verify_graph_digests(&graph, &existing_digests)?;
-            Ok((graph, existing_digests))
-        })?;
-        let formatter = AkDesignFormatter::new();
+            let graph = load_project_graph_with_limits(
+                &fs,
+                &parser,
+                file,
+                parse_mode,
+                Some(&effective_budget),
+                &peeked.effective_limits,
+                Some(peeked.manifest_sha256.as_deref()),
+            )?;
+            Self::verify_graph_digests_with_peeked(&graph, &existing_digests, &peeked)?;
 
-        let mut formatted_files = BTreeMap::new();
-        for (rel_path, mut loaded) in graph.modules {
-            if assign_ids {
-                formatter.assign_missing_ids(&mut loaded.parsed.document);
+            let formatter = AkDesignFormatter::new();
+            let mut formatted_files = BTreeMap::new();
+            for (rel_path, mut loaded) in graph.modules {
+                if assign_ids {
+                    formatter.assign_missing_ids(&mut loaded.parsed.document);
+                }
+                let formatted = formatter.format_module(&loaded.parsed)?;
+                formatted_files.insert(rel_path, formatted);
             }
-            let formatted = formatter.format_module(&loaded.parsed)?;
-            formatted_files.insert(rel_path, formatted);
-        }
 
-        let commit = if write {
-            let mut writes = Vec::with_capacity(formatted_files.len());
-            for (rel_path, content) in &formatted_files {
-                let digest = existing_digests.get(rel_path).ok_or_else(|| {
-                    DesignError::Merge(format!(
-                        "file `{rel_path}` missing verified snapshot digest"
-                    ))
-                })?;
-                writes.push(PlannedFileWrite {
-                    rel_path: rel_path.clone(),
-                    contents: content.as_bytes().to_vec(),
-                    precondition: FilePrecondition::from_digest(digest),
-                });
-            }
-            let plan = EditPlan {
-                description: format!("format `{file}`"),
-                writes,
-                deletes: Vec::new(),
+            let plan = if write {
+                let mut writes = Vec::with_capacity(formatted_files.len());
+                for (rel_path, content) in &formatted_files {
+                    let digest = existing_digests.get(rel_path).ok_or_else(|| {
+                        DesignError::Merge(format!(
+                            "file `{rel_path}` missing verified snapshot digest"
+                        ))
+                    })?;
+                    writes.push(PlannedFileWrite {
+                        rel_path: rel_path.clone(),
+                        contents: content.as_bytes().to_vec(),
+                        precondition: FilePrecondition::from_digest(digest),
+                    });
+                }
+                Some(EditPlan {
+                    description: format!("format `{file}`"),
+                    writes,
+                    deletes: Vec::new(),
+                })
+            } else {
+                None
             };
-            Some(self.tx.commit_edit_plan(&plan)?)
-        } else {
-            None
+
+            Ok((formatted_files, plan, peeked))
+        })?;
+
+        let commit = match plan {
+            Some(edit_plan) => Some(self.tx.commit_edit_plan_with_limits(
+                &edit_plan,
+                &peeked.effective_limits,
+                Some(&peeked.manifest_precondition),
+            )?),
+            None => None,
         };
 
         Ok(FormatReport {
@@ -308,13 +428,29 @@ impl DesignEngine {
         overlay: Option<&ThemeOverlay>,
         viewport: Option<&ViewportSpec>,
     ) -> DesignResult<LintReport> {
-        let (linked, eff_overlay) = self.tx.with_read_lock(|| {
-            let linked = self.load_and_link(file, ParseMode::LosslessImport)?;
-            let (eff_overlay, _) = self.resolve_effective_overlay(&linked.document, overlay)?;
-            Ok((linked, eff_overlay))
+        let (linked, eff_overlay, effective_limits) = self.tx.with_read_lock(|| {
+            let peeked = self.peek_manifest_under_fence()?;
+            let effective_budget =
+                RequestMemoryBudget::new(peeked.effective_limits.max_peak_request_bytes);
+            let linked = self.load_and_link_with_peeked(
+                file,
+                ParseMode::LosslessImport,
+                Some(&effective_budget),
+                &peeked,
+            )?;
+            let (eff_overlay, _) = self.resolve_effective_overlay_with_limits(
+                &linked.document,
+                overlay,
+                &peeked.effective_limits,
+            )?;
+            Ok((linked, eff_overlay, peeked.effective_limits))
         })?;
-        let resolved =
-            self.resolve_linked_view(&linked.document, eff_overlay.as_ref(), viewport)?;
+        let resolved = self.resolve_linked_view_with_limits(
+            &linked.document,
+            eff_overlay.as_ref(),
+            viewport,
+            &effective_limits,
+        )?;
         Ok(lint_view(
             &linked.document,
             &resolved,
@@ -331,66 +467,99 @@ impl DesignEngine {
         viewport: Option<&ViewportSpec>,
         write: bool,
     ) -> DesignResult<(LintFixPlan, Option<CommitReport>)> {
-        let (linked, eff_overlay, existing_digests) = self.tx.with_read_lock(|| {
-            let existing_digests = self.collect_workspace_digests()?;
-            let linked = self.load_and_link(file, ParseMode::LosslessImport)?;
-            verify_graph_digests(&linked.graph, &existing_digests)?;
-            let (eff_overlay, _) = self.resolve_effective_overlay(&linked.document, overlay)?;
-            Ok((linked, eff_overlay, existing_digests))
-        })?;
-        let resolved =
-            self.resolve_linked_view(&linked.document, eff_overlay.as_ref(), viewport)?;
-        let report = lint_view(
-            &linked.document,
-            &resolved,
-            Some(&linked.source_index),
-            config,
-        );
-        let plan =
-            generate_fix_plan_with_config(&linked.document, &resolved, &report.issues, config);
+        let (plan, edit_plan, peeked) = self.tx.with_read_lock(|| {
+            let peeked = self.peek_manifest_under_fence()?;
+            let effective_budget =
+                RequestMemoryBudget::new(peeked.effective_limits.max_peak_request_bytes);
+            let fs = self.fs_for_limits(&peeked.effective_limits)?;
+            let existing_digests =
+                self.collect_workspace_digests_with_limits(&peeked.effective_limits)?;
+            Self::verify_manifest_digest_against_peeked(&existing_digests, &peeked)?;
+            let parser = AkDesignParser::new();
+            let graph = load_project_graph_with_limits(
+                &fs,
+                &parser,
+                file,
+                ParseMode::LosslessImport,
+                Some(&effective_budget),
+                &peeked.effective_limits,
+                Some(peeked.manifest_sha256.as_deref()),
+            )?;
+            Self::verify_graph_digests_with_peeked(&graph, &existing_digests, &peeked)?;
+            let linked = link_project_with_limits(graph, &peeked.effective_limits)?;
+            let (eff_overlay, _) = self.resolve_effective_overlay_with_limits(
+                &linked.document,
+                overlay,
+                &peeked.effective_limits,
+            )?;
+            let resolved = self.resolve_linked_view_with_limits(
+                &linked.document,
+                eff_overlay.as_ref(),
+                viewport,
+                &peeked.effective_limits,
+            )?;
+            let report = lint_view(
+                &linked.document,
+                &resolved,
+                Some(&linked.source_index),
+                config,
+            );
+            let plan =
+                generate_fix_plan_with_config(&linked.document, &resolved, &report.issues, config);
 
-        let commit = if write && !plan.ops.is_empty() {
-            let formatter = AkDesignFormatter::new();
-            let mut modules: BTreeMap<String, ParsedModule> = linked
-                .graph
-                .modules
-                .iter()
-                .map(|(k, m)| (k.clone(), m.parsed.clone()))
-                .collect();
-            let applied = if linked.graph.manifest.is_single_file && modules.len() == 1 {
-                modules
-                    .values_mut()
-                    .next()
-                    .map_or(0, |only| apply_fix_plan(&mut only.document, &plan))
-            } else {
-                apply_fix_plan_to_modules(&mut modules, Some(&linked.source_index), &plan)
-            };
-            if applied > 0 {
-                let mut writes = Vec::with_capacity(modules.len());
-                for (rel_path, module) in &modules {
-                    let formatted = formatter.format_module(module)?;
-                    let digest = existing_digests.get(rel_path).ok_or_else(|| {
-                        DesignError::Merge(format!(
-                            "file `{rel_path}` missing verified snapshot digest"
-                        ))
-                    })?;
-                    writes.push(PlannedFileWrite {
-                        rel_path: rel_path.clone(),
-                        contents: formatted.into_bytes(),
-                        precondition: FilePrecondition::from_digest(digest),
-                    });
-                }
-                let edit_plan = EditPlan {
-                    description: format!("lint --fix `{file}`"),
-                    writes,
-                    deletes: Vec::new(),
+            let edit_plan = if write && !plan.ops.is_empty() {
+                let formatter = AkDesignFormatter::new();
+                let mut modules: BTreeMap<String, ParsedModule> = linked
+                    .graph
+                    .modules
+                    .iter()
+                    .map(|(k, m)| (k.clone(), m.parsed.clone()))
+                    .collect();
+                let applied = if linked.graph.manifest.is_single_file && modules.len() == 1 {
+                    modules
+                        .values_mut()
+                        .next()
+                        .map_or(0, |only| apply_fix_plan(&mut only.document, &plan))
+                } else {
+                    apply_fix_plan_to_modules(&mut modules, Some(&linked.source_index), &plan)
                 };
-                Some(self.tx.commit_edit_plan(&edit_plan)?)
+                if applied > 0 {
+                    let mut writes = Vec::with_capacity(modules.len());
+                    for (rel_path, module) in &modules {
+                        let formatted = formatter.format_module(module)?;
+                        let digest = existing_digests.get(rel_path).ok_or_else(|| {
+                            DesignError::Merge(format!(
+                                "file `{rel_path}` missing verified snapshot digest"
+                            ))
+                        })?;
+                        writes.push(PlannedFileWrite {
+                            rel_path: rel_path.clone(),
+                            contents: formatted.into_bytes(),
+                            precondition: FilePrecondition::from_digest(digest),
+                        });
+                    }
+                    Some(EditPlan {
+                        description: format!("lint --fix `{file}`"),
+                        writes,
+                        deletes: Vec::new(),
+                    })
+                } else {
+                    None
+                }
             } else {
                 None
-            }
-        } else {
-            None
+            };
+
+            Ok((plan, edit_plan, peeked))
+        })?;
+
+        let commit = match edit_plan {
+            Some(ep) => Some(self.tx.commit_edit_plan_with_limits(
+                &ep,
+                &peeked.effective_limits,
+                Some(&peeked.manifest_precondition),
+            )?),
+            None => None,
         };
 
         Ok((plan, commit))
@@ -403,20 +572,63 @@ impl DesignEngine {
         viewport: Option<&ViewportSpec>,
         opts: &ProjectionOptions,
     ) -> DesignResult<ProjectionResult> {
-        let budget = RequestMemoryBudget::new(self.config.limits.max_peak_request_bytes);
-        let compiled_doc = self.tx.with_read_lock(|| {
-            let CompiledFigBytes {
-                artifact: _artifact,
-                fig_bytes,
-                guard,
-            } = self.compile_fig_bytes_internal(file, overlay, viewport, &budget, false)?;
-            let (compiled_doc, compiled_assets) = import_fig_with_budget(&fig_bytes, &budget)?;
-            drop((fig_bytes, guard));
-            drop(compiled_assets);
-            Ok(compiled_doc)
+        let (doc, eff_overlay, effective_limits) = self.tx.with_read_lock(|| {
+            let peeked = self.peek_manifest_under_fence()?;
+            let effective_budget =
+                RequestMemoryBudget::new(peeked.effective_limits.max_peak_request_bytes);
+            if is_fig_path(file) {
+                let existing_digests =
+                    self.collect_workspace_digests_with_limits(&peeked.effective_limits)?;
+                Self::verify_manifest_digest_against_peeked(&existing_digests, &peeked)?;
+                let (fig_bytes, fig_guard) = self.read_bytes_budgeted_with_limits(
+                    file,
+                    peeked.effective_limits.max_fig_input_bytes,
+                    &peeked.effective_limits,
+                    &effective_budget,
+                )?;
+                let (doc, assets) = import_fig_with_budget_and_limits(
+                    &fig_bytes,
+                    &effective_budget,
+                    &peeked.effective_limits,
+                )?;
+                drop((fig_bytes, fig_guard));
+                drop(assets);
+                let (eff_overlay, _) = self.resolve_effective_overlay_with_limits(
+                    &doc,
+                    overlay,
+                    &peeked.effective_limits,
+                )?;
+                Ok((doc, eff_overlay, peeked.effective_limits))
+            } else {
+                let CompiledFigBytes {
+                    artifact: _artifact,
+                    fig_bytes,
+                    guard,
+                } = self.compile_fig_bytes_with_peeked(
+                    file,
+                    overlay,
+                    viewport,
+                    &effective_budget,
+                    &peeked,
+                    false,
+                )?;
+                let (compiled_doc, compiled_assets) = import_fig_with_budget_and_limits(
+                    &fig_bytes,
+                    &effective_budget,
+                    &peeked.effective_limits,
+                )?;
+                drop((fig_bytes, guard));
+                drop(compiled_assets);
+                Ok((compiled_doc, None, peeked.effective_limits))
+            }
         })?;
-        let resolved = self.resolve_linked_view(&compiled_doc, None, viewport)?;
-        let result = project_resolved_to_inspector_v1(&compiled_doc, &resolved, opts)?;
+        let resolved = self.resolve_linked_view_with_limits(
+            &doc,
+            eff_overlay.as_ref(),
+            viewport,
+            &effective_limits,
+        )?;
+        let result = project_resolved_to_inspector_v1(&doc, &resolved, opts)?;
         validate_inspector_v1_json(result.json.as_bytes())?;
         Ok(result)
     }
@@ -427,23 +639,28 @@ impl DesignEngine {
         opts: &MatrixSweepOptions,
     ) -> DesignResult<MatrixSweepReport> {
         self.tx.with_read_lock(|| {
-            let budget = RequestMemoryBudget::new(
-                self.config
-                    .limits
-                    .max_peak_request_bytes
-                    .min(MAX_PEAK_REQUEST_BYTES),
-            );
-            let linked =
-                self.load_and_link_with_budget(file, ParseMode::LosslessImport, Some(&budget))?;
-            let (base_overlay, base_theme_sha256) =
-                self.resolve_effective_overlay(&linked.document, opts.overlay.as_ref())?;
-            self.sweep_matrix_for_linked(
+            let peeked = self.peek_manifest_under_fence()?;
+            let effective_budget =
+                RequestMemoryBudget::new(peeked.effective_limits.max_peak_request_bytes);
+            let linked = self.load_and_link_with_peeked(
+                file,
+                ParseMode::LosslessImport,
+                Some(&effective_budget),
+                &peeked,
+            )?;
+            let (base_overlay, base_theme_sha256) = self.resolve_effective_overlay_with_limits(
+                &linked.document,
+                opts.overlay.as_ref(),
+                &peeked.effective_limits,
+            )?;
+            self.sweep_matrix_for_linked_with_limits(
                 &linked,
                 base_overlay.as_ref(),
                 base_theme_sha256.as_deref(),
                 opts,
                 None,
-                &budget,
+                &effective_budget,
+                &peeked.effective_limits,
             )
         })
     }
@@ -457,7 +674,36 @@ impl DesignEngine {
         overlap_scope_node_id: Option<&str>,
         budget: &RequestMemoryBudget,
     ) -> DesignResult<MatrixSweepReport> {
-        let max_matrix = opts.max_matrix.unwrap_or(self.config.max_matrix);
+        self.sweep_matrix_for_linked_with_limits(
+            linked,
+            base_overlay,
+            base_theme_sha256,
+            opts,
+            overlap_scope_node_id,
+            budget,
+            &self.config.limits,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn sweep_matrix_for_linked_with_limits(
+        &self,
+        linked: &LinkedProject,
+        base_overlay: Option<&ThemeOverlay>,
+        base_theme_sha256: Option<&str>,
+        opts: &MatrixSweepOptions,
+        overlap_scope_node_id: Option<&str>,
+        budget: &RequestMemoryBudget,
+        limits: &DesignLimits,
+    ) -> DesignResult<MatrixSweepReport> {
+        let effective_limits = limits.clamped_to_hard_ceilings();
+        let effective_budget = Self::effective_budget(Some(budget), &effective_limits);
+        let default_max_matrix = if self.config.max_matrix == DEFAULT_MAX_MATRIX {
+            effective_limits.default_max_matrix
+        } else {
+            self.config.max_matrix
+        };
+        let max_matrix = opts.max_matrix.unwrap_or(default_max_matrix);
 
         let viewport_sets: Vec<Option<ViewportSpec>> = if !opts.viewports.is_empty() {
             opts.viewports.iter().cloned().map(Some).collect()
@@ -523,17 +769,18 @@ impl DesignEngine {
                     Some(cell_overlay)
                 };
 
-                let resolved = self.resolve_linked_view(
+                let resolved = self.resolve_linked_view_with_limits(
                     &linked.document,
                     eff_cell_overlay.as_ref(),
                     vp.as_ref(),
+                    &effective_limits,
                 )?;
                 let artifact = if opts.compile_fig {
                     let CompiledFigBytes {
                         artifact,
                         fig_bytes,
                         guard,
-                    } = self.compile_linked_to_fig_bytes_with_budget(
+                    } = self.compile_linked_to_fig_bytes_with_limits(
                         linked,
                         CompileFigOptions {
                             eff_overlay: eff_cell_overlay.as_ref(),
@@ -542,7 +789,8 @@ impl DesignEngine {
                             precomputed_resolved: Some(&resolved),
                             persist_cache: true,
                         },
-                        budget,
+                        &effective_budget,
+                        &effective_limits,
                     )?;
                     drop((fig_bytes, guard));
                     Some(artifact)
@@ -553,22 +801,26 @@ impl DesignEngine {
                     lint_view(&linked.document, &resolved, Some(&linked.source_index), cfg)
                 });
                 let overlaps = if opts.check_overlaps {
-                    let overlap_cfg = opts.lint_config.clone().unwrap_or_default();
-                    if let Some(target_raw) = overlap_scope_node_id {
-                        let scope_keys = collect_overlap_scope_occurrence_ids(
+                    let mut overlap_cfg = opts.lint_config.clone().unwrap_or_default();
+                    if opts.lint_config.is_none() {
+                        overlap_cfg.max_overlap_checks = effective_limits.max_overlap_checks;
+                        overlap_cfg.max_overlap_reports = effective_limits.max_overlap_reports;
+                    }
+                    let scope_keys = match overlap_scope_node_id {
+                        Some(target_raw) => Some(collect_overlap_scope_occurrence_ids(
                             &linked.document,
                             &resolved,
                             target_raw,
-                        )?;
-                        Some(detect_overlaps_scoped(
-                            &linked.document,
-                            &resolved,
-                            &overlap_cfg,
-                            Some(&scope_keys),
-                        ))
-                    } else {
-                        Some(detect_overlaps(&linked.document, &resolved, &overlap_cfg))
-                    }
+                        )?),
+                        None => None,
+                    };
+                    Some(detect_overlaps_scoped_with_limits(
+                        &linked.document,
+                        &resolved,
+                        &overlap_cfg,
+                        scope_keys.as_ref(),
+                        &effective_limits,
+                    ))
                 } else {
                     None
                 };

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{DesignError, DesignResult};
 use crate::fs::{FileDigest, WorkspaceFs};
 use crate::ir::CompiledFigArtifact;
-use crate::limits::MAX_PROJECT_FILES;
+use crate::limits::{DesignLimits, MAX_PROJECT_FILES};
 
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const DEFAULT_WATCH_EXTENSIONS: &[&str] = &[
@@ -91,28 +91,47 @@ pub struct WatchTickResult {
 #[derive(Debug, Clone)]
 pub struct WorkspaceWatcher {
     config: WatchConfig,
+    limits: DesignLimits,
     snapshot: BTreeMap<String, FileDigest>,
 }
 
 impl WorkspaceWatcher {
     pub fn new(fs: &dyn WorkspaceFs, config: WatchConfig) -> DesignResult<Self> {
-        let snapshot = scan_workspace(fs, &config)?;
-        Ok(Self { config, snapshot })
+        Self::new_with_limits(fs, config, &DesignLimits::default())
+    }
+
+    pub fn new_with_limits(
+        fs: &dyn WorkspaceFs,
+        config: WatchConfig,
+        limits: &DesignLimits,
+    ) -> DesignResult<Self> {
+        let clamped = limits.clamped_to_hard_ceilings();
+        let snapshot = scan_workspace_for_config(fs, &config, &clamped)?;
+        Ok(Self {
+            config,
+            limits: clamped,
+            snapshot,
+        })
     }
 
     pub fn config(&self) -> &WatchConfig {
         &self.config
     }
 
+    pub fn limits(&self) -> &DesignLimits {
+        &self.limits
+    }
+
     pub fn snapshot(&self) -> &BTreeMap<String, FileDigest> {
         &self.snapshot
     }
 
-    fn scan_diff(
+    fn scan_diff_with_limits(
         &self,
         fs: &dyn WorkspaceFs,
+        limits: &DesignLimits,
     ) -> DesignResult<(WatchChanges, BTreeMap<String, FileDigest>)> {
-        let next = scan_workspace(fs, &self.config)?;
+        let next = scan_workspace_for_config(fs, &self.config, limits)?;
         let mut added = Vec::new();
         let mut modified = Vec::new();
         let mut removed = Vec::new();
@@ -141,7 +160,16 @@ impl WorkspaceWatcher {
     }
 
     pub fn poll_changes(&mut self, fs: &dyn WorkspaceFs) -> DesignResult<WatchChanges> {
-        let (changes, next) = self.scan_diff(fs)?;
+        let limits = self.limits;
+        self.poll_changes_with_limits(fs, &limits)
+    }
+
+    pub fn poll_changes_with_limits(
+        &mut self,
+        fs: &dyn WorkspaceFs,
+        limits: &DesignLimits,
+    ) -> DesignResult<WatchChanges> {
+        let (changes, next) = self.scan_diff_with_limits(fs, limits)?;
         self.snapshot = next;
         Ok(changes)
     }
@@ -149,6 +177,21 @@ impl WorkspaceWatcher {
     pub fn poll_and_recompile<F, C>(
         &mut self,
         fs: &dyn WorkspaceFs,
+        compile_fn: F,
+        on_recompile: Option<C>,
+    ) -> DesignResult<WatchTickResult>
+    where
+        F: FnMut(&WatchChanges) -> DesignResult<CompiledFigArtifact>,
+        C: FnMut(&WatchChanges, &CompiledFigArtifact) -> DesignResult<()>,
+    {
+        let limits = self.limits;
+        self.poll_and_recompile_with_limits(fs, &limits, compile_fn, on_recompile)
+    }
+
+    pub fn poll_and_recompile_with_limits<F, C>(
+        &mut self,
+        fs: &dyn WorkspaceFs,
+        limits: &DesignLimits,
         mut compile_fn: F,
         mut on_recompile: Option<C>,
     ) -> DesignResult<WatchTickResult>
@@ -156,7 +199,7 @@ impl WorkspaceWatcher {
         F: FnMut(&WatchChanges) -> DesignResult<CompiledFigArtifact>,
         C: FnMut(&WatchChanges, &CompiledFigArtifact) -> DesignResult<()>,
     {
-        let (changes, next) = self.scan_diff(fs)?;
+        let (changes, next) = self.scan_diff_with_limits(fs, limits)?;
         if !changes.is_empty() {
             let artifact = compile_fn(&changes)?;
             if let Some(cb) = on_recompile.as_mut() {
@@ -199,6 +242,13 @@ impl WorkspaceWatcher {
     }
 }
 
+pub fn scan_workspace_with_limits(
+    fs: &dyn WorkspaceFs,
+    limits: &DesignLimits,
+) -> DesignResult<BTreeMap<String, FileDigest>> {
+    scan_workspace_for_config(fs, &WatchConfig::default(), limits)
+}
+
 fn should_ignore_dir(rel_path: &str, ignore_dirs: &[String]) -> bool {
     rel_path
         .split('/')
@@ -217,19 +267,28 @@ fn matches_watch_extension(rel_path: &str, watch_extensions: &[String]) -> bool 
     })
 }
 
-fn scan_workspace(
+fn scan_workspace_for_config(
     fs: &dyn WorkspaceFs,
     config: &WatchConfig,
+    limits: &DesignLimits,
 ) -> DesignResult<BTreeMap<String, FileDigest>> {
+    let limits = limits.clamped_to_hard_ceilings();
+    let effective_max_files = if config.max_files == MAX_PROJECT_FILES {
+        limits.max_project_files
+    } else {
+        config.max_files.min(limits.max_project_files)
+    };
+    let max_total_bytes = limits.max_project_total_bytes as u64;
     let mut snapshot = BTreeMap::new();
     let mut visited_dirs = BTreeSet::new();
     let mut stack = vec![String::new()];
+    let mut total_bytes: u64 = 0;
 
     while let Some(dir) = stack.pop() {
         if !visited_dirs.insert(dir.clone()) {
             continue;
         }
-        let entries = match fs.list_dir(&dir) {
+        let entries = match fs.list_dir_with_limit(&dir, effective_max_files) {
             Ok(entries) => entries,
             Err(DesignError::NotFound(_)) if !dir.is_empty() => continue,
             Err(err) => return Err(err),
@@ -252,18 +311,39 @@ fn scan_workspace(
             if snapshot.contains_key(&entry.rel_path) {
                 continue;
             }
-            if snapshot.len() >= config.max_files {
+            if snapshot.len() >= effective_max_files {
                 return Err(DesignError::LimitExceeded {
                     limit: "MAX_PROJECT_FILES",
                     actual: snapshot.len().saturating_add(1) as u64,
-                    max: config.max_files as u64,
+                    max: effective_max_files as u64,
                 });
             }
-            match fs.stat_digest(&entry.rel_path) {
+            let remaining = max_total_bytes.saturating_sub(total_bytes) as usize;
+            match fs.stat_digest_with_limit(&entry.rel_path, remaining) {
                 Ok(digest) => {
+                    let next_total = total_bytes.saturating_add(digest.len);
+                    if next_total > max_total_bytes {
+                        return Err(DesignError::LimitExceeded {
+                            limit: "MAX_PROJECT_TOTAL_BYTES",
+                            actual: next_total,
+                            max: max_total_bytes,
+                        });
+                    }
+                    total_bytes = next_total;
                     snapshot.insert(entry.rel_path, digest);
                 }
                 Err(DesignError::NotFound(_)) => continue,
+                Err(DesignError::LimitExceeded {
+                    limit: "MAX_PROJECT_TOTAL_BYTES",
+                    actual,
+                    ..
+                }) => {
+                    return Err(DesignError::LimitExceeded {
+                        limit: "MAX_PROJECT_TOTAL_BYTES",
+                        actual: total_bytes.saturating_add(actual),
+                        max: max_total_bytes,
+                    });
+                }
                 Err(err) => return Err(err),
             }
         }

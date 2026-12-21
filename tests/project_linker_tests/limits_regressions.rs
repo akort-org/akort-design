@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use akort_design::engine::{DesignEngine, WatchConfig, WorkspaceWatcher};
 use akort_design::error::DesignError;
 use akort_design::fs::{JailedFs, WorkspaceFs};
 use akort_design::ir::{
@@ -745,4 +746,182 @@ fn legacy_load_project_graph_preserves_jailed_fs_limits() {
         None,
     )
     .expect("explicit limits load must override JailedFs backend cap");
+}
+
+#[test]
+fn resolve_with_manifest_never_raises_explicit_lower_caller_limit() {
+    let def = DesignLimits::default();
+    let large = DesignLimits::large_file();
+    let low_caller = DesignLimits {
+        max_project_files: def.max_project_files - 10,
+        max_project_total_bytes: def.max_project_total_bytes - 1024,
+        max_nodes: def.max_nodes - 100,
+        max_artboards: def.max_artboards - 8,
+        max_source_bytes: def.max_source_bytes - 1024,
+        max_peak_request_bytes: def.max_peak_request_bytes - 4096,
+        ..def
+    };
+
+    let resolved_allowed = DesignLimits::resolve_with_manifest(&low_caller, true, Some(&large));
+    assert_eq!(
+        resolved_allowed.max_project_files,
+        low_caller.max_project_files
+    );
+    assert_eq!(
+        resolved_allowed.max_project_total_bytes,
+        low_caller.max_project_total_bytes
+    );
+    assert_eq!(resolved_allowed.max_nodes, low_caller.max_nodes);
+    assert_eq!(resolved_allowed.max_artboards, low_caller.max_artboards);
+    assert_eq!(
+        resolved_allowed.max_source_bytes,
+        low_caller.max_source_bytes
+    );
+    assert_eq!(
+        resolved_allowed.max_peak_request_bytes,
+        low_caller.max_peak_request_bytes
+    );
+
+    let tighter_manifest = DesignLimits {
+        max_project_files: 16,
+        max_project_total_bytes: 512,
+        max_nodes: 32,
+        max_artboards: 4,
+        max_source_bytes: 256,
+        max_peak_request_bytes: 1024,
+        ..def
+    };
+    let resolved_tighter =
+        DesignLimits::resolve_with_manifest(&low_caller, true, Some(&tighter_manifest));
+    assert_eq!(resolved_tighter.max_project_files, 16);
+    assert_eq!(resolved_tighter.max_project_total_bytes, 512);
+    assert_eq!(resolved_tighter.max_nodes, 32);
+    assert_eq!(resolved_tighter.max_artboards, 4);
+    assert_eq!(resolved_tighter.max_source_bytes, 256);
+    assert_eq!(resolved_tighter.max_peak_request_bytes, 1024);
+
+    let resolved_denied = DesignLimits::resolve_with_manifest(&def, false, Some(&large));
+    assert_eq!(resolved_denied, def);
+    let resolved_default_adopts = DesignLimits::resolve_with_manifest(&def, true, Some(&large));
+    assert_eq!(resolved_default_adopts, large);
+    let higher_caller = DesignLimits {
+        max_nodes: large.max_nodes + 100,
+        ..def
+    };
+    assert_eq!(
+        DesignLimits::resolve_with_manifest(&higher_caller, true, Some(&large)).max_nodes,
+        higher_caller.max_nodes
+    );
+    assert_eq!(
+        DesignLimits::resolve_with_manifest(&higher_caller, false, Some(&large)).max_nodes,
+        large.max_nodes
+    );
+}
+
+#[test]
+fn peek_to_load_manifest_toctou_fails_with_merge() {
+    let parser = JsonMockParser;
+    let entry = "screens/solo.akdesign";
+    let solo_mod = ParsedModule {
+        kind: ModuleKind::SingleFile,
+        document: AkDesignDocument {
+            nodes: BTreeMap::from([(
+                NodeId::new("solo.board"),
+                make_artboard("solo.board", "Solo"),
+            )]),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let assert_stale = |fs: &JailedFs, snap: &PeekedManifestSnapshot| {
+        let res = load_project_graph_with_limits(
+            fs,
+            &parser,
+            entry,
+            ParseMode::Strict,
+            None,
+            &snap.effective_limits,
+            Some(snap.manifest_sha256.as_deref()),
+        );
+        assert!(matches!(res, Err(DesignError::Merge(_))), "got {res:?}");
+    };
+    let absent_dir = TempDir::new().expect("absent dir");
+    let absent_fs = JailedFs::new(absent_dir.path()).expect("absent fs");
+    write_module(&absent_fs, entry, &solo_mod);
+    let absent_snap = DesignEngine::new(absent_dir.path())
+        .expect("absent engine")
+        .peek_manifest_snapshot()
+        .expect("peek absent snapshot");
+    assert_eq!(absent_snap.effective_limits, DesignLimits::default());
+    assert!(absent_snap.manifest_sha256.is_none());
+    absent_fs
+        .write_atomic(MANIFEST_FILE, b"name = \"Appeared\"\n")
+        .expect("create manifest after peek");
+    assert_stale(&absent_fs, &absent_snap);
+
+    let present_dir = TempDir::new().expect("present dir");
+    let present_fs = JailedFs::new(present_dir.path()).expect("present fs");
+    let manifest = b"name = \"Present\"\n[limits]\nprofile = \"large_file\"\n";
+    present_fs
+        .write_atomic(MANIFEST_FILE, manifest)
+        .expect("write manifest");
+    write_module(&present_fs, entry, &solo_mod);
+    let peeked = DesignEngine::new(present_dir.path())
+        .expect("present engine")
+        .peek_manifest_snapshot()
+        .expect("peek present snapshot");
+    assert_eq!(peeked.effective_limits, DesignLimits::large_file());
+
+    present_fs
+        .write_atomic(MANIFEST_FILE, b"name = [broken")
+        .expect("corrupt manifest after peek");
+    assert_stale(&present_fs, &peeked);
+
+    std::fs::remove_file(present_dir.path().join(MANIFEST_FILE)).expect("delete manifest");
+    assert_stale(&present_fs, &peeked);
+}
+
+#[test]
+fn watcher_new_with_limits_and_exact_byte_boundary() {
+    let dir = TempDir::new().expect("watcher tempdir");
+    let fs = JailedFs::new(dir.path()).expect("jailed fs");
+    let manifest = b"name = \"exact\"\n";
+    fs.write_atomic(MANIFEST_FILE, manifest).expect("manifest");
+    let exact = DesignLimits {
+        max_project_total_bytes: manifest.len(),
+        max_project_files: 2,
+        ..DesignLimits::default()
+    };
+    let mut watcher = WorkspaceWatcher::new_with_limits(&fs, WatchConfig::default(), &exact)
+        .expect("exact manifest bytes should fit");
+    assert_eq!(watcher.limits().max_project_total_bytes, manifest.len());
+    assert_eq!(watcher.limits().max_project_files, 2);
+
+    fs.write_atomic("empty.akdesign", b"").expect("0-byte file");
+    let added = watcher
+        .poll_changes(&fs)
+        .expect("0-byte file at exact cap must pass");
+    assert_eq!(added.added, vec!["empty.akdesign"]);
+
+    fs.write_atomic("empty.akdesign", b"x")
+        .expect("1-byte overflow");
+    assert!(matches!(
+        watcher.poll_changes(&fs),
+        Err(DesignError::LimitExceeded {
+            limit: "MAX_PROJECT_TOTAL_BYTES",
+            ..
+        })
+    ));
+    fs.write_atomic("empty.akdesign", b"")
+        .expect("restore 0-byte");
+    fs.write_atomic("extra.akdesign", b"")
+        .expect("3rd 0-byte file");
+    assert!(matches!(
+        watcher.poll_changes(&fs),
+        Err(DesignError::LimitExceeded {
+            limit: "MAX_PROJECT_FILES",
+            ..
+        })
+    ));
 }

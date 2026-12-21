@@ -5,23 +5,29 @@ use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::time::{Duration, Instant};
 
-use akort_design::assets::read_bytes_budgeted;
+use akort_design::assets::{
+    decode_png_rgba_budgeted_precharged, enforce_budget_ceiling, read_bytes_budgeted,
+};
 use akort_design::engine::DesignEngine;
 use akort_design::error::{DesignError, DesignResult};
 use akort_design::ir::{
-    AkDesignDocument, AssetStore, ParityReport, ParityTarget, ParseMode, ThemeOverlay,
+    AkDesignDocument, AssetStore, DiffOptions, ParityReport, ParityTarget, ParseMode,
+    PixelDiffReport, ThemeOverlay, normalize_f64,
 };
-use akort_design::kiwi::{
-    FigContainerKind, compile_fig_with_budget, import_fig_with_budget, is_zip_archive,
+use akort_design::kiwi::convert::{
+    compile_fig_with_budget_and_limits, import_fig_with_budget_and_limits,
 };
-use akort_design::lang::{AkDesignFormatter, parse_source};
+use akort_design::kiwi::{FigContainerKind, is_zip_archive};
+use akort_design::lang::{AkDesignFormatter, parse_source_with_limits};
 use akort_design::limits::{
-    MAX_FIG_INPUT_BYTES, MAX_IMAGE_ENCODED_BYTES, MAX_SOURCE_BYTES, RequestMemoryBudget,
+    DesignLimits, MAX_IMAGE_ENCODED_BYTES, MAX_SOURCE_BYTES, MemoryReservation, RequestMemoryBudget,
 };
 use akort_design::mcp::run_stdio_server;
 use akort_design::parity::{
-    OpenPencilConfig, ParityEngine, ParityRunOptions, ParityRunner, compare_png_bytes_with_budget,
+    OpenPencilConfig, ParityEngine, ParityRunOptions, ParityRunner, SSIM_CHECK_DISABLED,
+    validate_parity_target,
 };
+use akort_design::raster::diff_rgba_with_bounds_precharged;
 use akort_design::traits::{DesignFormatter as _, RenderAndCompare};
 use akort_design::vcs::{
     MergeConflict, format_textconv_summary, gitattributes_snippet, merge_scenes,
@@ -58,27 +64,37 @@ use crate::{normalize_under_root, resolve_workspace_and_file};
 const MAX_OPENPENCIL_LOG_BYTES: u64 = 512 * 1024;
 const GIT_CMD_TIMEOUT_SECS: u64 = 15;
 const SUBPROCESS_LOG_CAP_BYTES: usize = 64 * 1024;
+const DIFF_PCT_TOLERANCE: f64 = 1e-6;
 
 pub fn dispatch(cmd: &ParsedCmd) -> DesignResult<u8> {
     match cmd.name {
         "mcp" => {
-            let engine = DesignEngine::new(cmd.root.as_deref().unwrap_or("."))?;
+            let engine =
+                DesignEngine::with_config(cmd.root.as_deref().unwrap_or("."), cmd.engine_config())?;
             run_stdio_server(&engine).map_err(DesignError::Io)?;
             Ok(0)
         }
         "parity" => run_parity(cmd),
-        "vcs textconv" => run_vcs_textconv(cmd.pos(0)),
-        "vcs merge" => run_vcs_merge(
-            cmd.pos(0),
-            cmd.pos(1),
-            cmd.pos(2),
-            cmd.opt("--path"),
-            cmd.opt("--out"),
-            cmd.json,
-        ),
+        "vcs textconv" => {
+            let limits = cmd.engine_config().limits;
+            run_vcs_textconv(cmd.pos(0), &limits)
+        }
+        "vcs merge" => {
+            let limits = cmd.engine_config().limits;
+            run_vcs_merge(
+                cmd.pos(0),
+                cmd.pos(1),
+                cmd.pos(2),
+                cmd.opt("--path"),
+                cmd.opt("--out"),
+                cmd.json,
+                &limits,
+            )
+        }
         "vcs recover" => {
             let r =
-                DesignEngine::new(cmd.root.as_deref().unwrap_or("."))?.recover_transactions()?;
+                DesignEngine::with_config(cmd.root.as_deref().unwrap_or("."), cmd.engine_config())?
+                    .recover_transactions()?;
             if cmd.json {
                 print_json(&r)?;
             } else {
@@ -126,7 +142,7 @@ fn run_parity(cmd: &ParsedCmd) -> DesignResult<u8> {
     } else {
         cmd.opt_bool("--ignore-aa")?
     };
-    let engine = DesignEngine::new(&ws_root)?;
+    let engine = DesignEngine::with_config(&ws_root, cmd.engine_config())?;
     let op_cfg = (engine_kind == ParityEngine::OpenPencil)
         .then(|| resolve_openpencil_config(&ws_root, cmd))
         .transpose()?;
@@ -303,11 +319,20 @@ impl RenderAndCompare for OpenPencilProcessRenderer<'_> {
                 ))
             })?;
         let fig_rel = self.resolve_fig(target)?;
-        let budget = RequestMemoryBudget::new(self.engine.limits().max_peak_request_bytes);
+        let effective = self.engine.peek_effective_limits()?;
+        let budget = RequestMemoryBudget::new(effective.max_peak_request_bytes);
         let tmp = io_util::create_private_temp_dir("akort-op")?;
 
-        let (fig_bytes, fig_res) =
-            read_bytes_budgeted(self.engine.fs(), &fig_rel, MAX_FIG_INPUT_BYTES, &budget)?;
+        enforce_budget_ceiling(&budget)?;
+        let cap = effective.max_fig_input_bytes.min(budget.limit_bytes());
+        let mut fig_res = budget.try_reserve(cap)?;
+        let fig_bytes = self
+            .engine
+            .read_workspace_bytes_with_limits(&fig_rel, &effective, cap)?;
+        let resident = fig_bytes.capacity().max(fig_bytes.len());
+        if resident != fig_res.bytes() {
+            fig_res.resize(resident)?;
+        }
         let fig_sha = hex::encode(Sha256::digest(&fig_bytes));
         let (staged_fig, mut staged_file) = tmp.create_new_file("input.fig")?;
         staged_file.write_all(&fig_bytes)?;
@@ -327,13 +352,130 @@ impl RenderAndCompare for OpenPencilProcessRenderer<'_> {
             MAX_IMAGE_ENCODED_BYTES,
             &budget,
         )?;
-        let mut report =
-            compare_png_bytes_with_budget(&rendered, &expected, target, false, &budget)?;
-        drop((rendered, rendered_res, expected, expected_res));
+        let mut report = compare_png_bytes_with_limits(
+            rendered,
+            rendered_res,
+            expected,
+            expected_res,
+            target,
+            &effective,
+            &budget,
+        )?;
         report.compiled_fig_path = Some(fig_rel);
         report.compiled_fig_sha256 = Some(fig_sha);
         Ok(report)
     }
+}
+
+fn compare_png_bytes_with_limits(
+    rendered_png: Vec<u8>,
+    rendered_res: MemoryReservation,
+    target_png: Vec<u8>,
+    target_res: MemoryReservation,
+    target: &ParityTarget,
+    limits: &DesignLimits,
+    budget: &RequestMemoryBudget,
+) -> DesignResult<ParityReport> {
+    validate_parity_target(target)?;
+    let rendered = decode_png_rgba_budgeted_precharged(&rendered_png, limits, true, budget)?;
+    drop((rendered_png, rendered_res));
+    let expected = decode_png_rgba_budgeted_precharged(&target_png, limits, true, budget)?;
+    drop((target_png, target_res));
+    if rendered.width != expected.width || rendered.height != expected.height {
+        return Err(DesignError::InvalidParams(format!(
+            "target `{}`: image dimensions mismatch: {}x{} vs {}x{}",
+            target.name, rendered.width, rendered.height, expected.width, expected.height
+        )));
+    }
+    let expected_dims = (rendered.width, rendered.height);
+    let (diff, _bounds) = diff_rgba_with_bounds_precharged(
+        &rendered,
+        &expected,
+        true,
+        true,
+        DiffOptions {
+            threshold: target.color_threshold,
+            ignore_aa: target.ignore_aa,
+            include_diff_image: false,
+        },
+        budget,
+    )?;
+    drop((rendered, expected));
+    finalize_compared_report(diff, expected_dims, target)
+}
+
+fn finalize_compared_report(
+    mut diff: PixelDiffReport,
+    expected_dims: (u32, u32),
+    target: &ParityTarget,
+) -> DesignResult<ParityReport> {
+    diff.normalize();
+    if diff.width == 0 || diff.height == 0 || diff.total_pixels == 0 {
+        return Err(DesignError::Render(format!(
+            "target `{}`: invalid pixel diff dimensions {}x{} (total_pixels={})",
+            target.name, diff.width, diff.height, diff.total_pixels
+        )));
+    }
+    let expected_pixels = u64::from(diff.width) * u64::from(diff.height);
+    if diff.total_pixels != expected_pixels {
+        return Err(DesignError::Render(format!(
+            "target `{}`: diff total_pixels {} != {}x{} ({expected_pixels})",
+            target.name, diff.total_pixels, diff.width, diff.height
+        )));
+    }
+    if diff.changed_pixels > diff.total_pixels {
+        return Err(DesignError::Render(format!(
+            "target `{}`: diff changed_pixels {} > total_pixels {}",
+            target.name, diff.changed_pixels, diff.total_pixels
+        )));
+    }
+    if !diff.diff_pct.is_finite() || !(0.0..=100.0).contains(&diff.diff_pct) {
+        return Err(DesignError::Render(format!(
+            "target `{}`: diff_pct {} must be finite and within 0.0..=100.0",
+            target.name, diff.diff_pct
+        )));
+    }
+    if !diff.ssim.is_finite() || !(-1.0..=1.0).contains(&diff.ssim) {
+        return Err(DesignError::Render(format!(
+            "target `{}`: ssim {} must be finite and within -1.0..=1.0",
+            target.name, diff.ssim
+        )));
+    }
+    let exact_diff_pct = (diff.changed_pixels as f64 / diff.total_pixels as f64) * 100.0;
+    if (diff.diff_pct - exact_diff_pct).abs() > DIFF_PCT_TOLERANCE {
+        return Err(DesignError::Render(format!(
+            "target `{}`: diff_pct {} does not match changed_pixels/total_pixels ({exact_diff_pct})",
+            target.name, diff.diff_pct
+        )));
+    }
+    diff.diff_pct = normalize_f64(exact_diff_pct);
+    if (diff.width, diff.height) != expected_dims {
+        return Err(DesignError::Render(format!(
+            "target `{}`: comparator returned dimensions {}x{} for {}x{} inputs",
+            target.name, diff.width, diff.height, expected_dims.0, expected_dims.1
+        )));
+    }
+    let mut diagnostics = Vec::new();
+    if exact_diff_pct > target.max_diff_pct {
+        diagnostics.push(format!(
+            "diff_pct {exact_diff_pct:.3}% exceeded max {:.3}%",
+            target.max_diff_pct
+        ));
+    }
+    if target.min_ssim > SSIM_CHECK_DISABLED && diff.ssim < target.min_ssim {
+        diagnostics.push(format!(
+            "ssim {:.4} below min {:.4}",
+            diff.ssim, target.min_ssim
+        ));
+    }
+    Ok(ParityReport {
+        target_name: target.name.clone(),
+        passed: diagnostics.is_empty(),
+        diff: Some(diff),
+        compiled_fig_path: None,
+        compiled_fig_sha256: None,
+        diagnostics,
+    })
 }
 
 fn build_target_overlay(target: &ParityTarget) -> Option<ThemeOverlay> {
@@ -374,14 +516,17 @@ fn is_fig_bytes(bytes: &[u8]) -> bool {
     is_zip_archive(bytes) || FigContainerKind::from_magic(bytes).is_some()
 }
 
-fn run_vcs_textconv(path_str: &str) -> DesignResult<u8> {
-    let budget = RequestMemoryBudget::default();
-    let (bytes, res) =
-        io_util::read_regular_file_budgeted(Path::new(path_str), MAX_FIG_INPUT_BYTES, &budget)?;
+fn run_vcs_textconv(path_str: &str, limits: &DesignLimits) -> DesignResult<u8> {
+    let budget = RequestMemoryBudget::new(limits.max_peak_request_bytes);
+    let (bytes, res) = io_util::read_regular_file_budgeted(
+        Path::new(path_str),
+        limits.max_fig_input_bytes,
+        &budget,
+    )?;
     let doc = if is_fig_bytes(&bytes) {
-        import_fig_with_budget(&bytes, &budget)?.0
+        import_fig_with_budget_and_limits(&bytes, &budget, limits)?.0
     } else {
-        decode_akdesign_or_empty(&bytes, path_str)?
+        decode_akdesign_or_empty(&bytes, path_str, limits)?
     };
     drop((bytes, res));
     print!("{}", format_textconv_summary(&doc));
@@ -395,12 +540,13 @@ fn run_vcs_merge(
     orig_path: Option<&str>,
     out_path: Option<&str>,
     json_mode: bool,
+    limits: &DesignLimits,
 ) -> DesignResult<u8> {
-    let budget = RequestMemoryBudget::default();
+    let budget = RequestMemoryBudget::new(limits.max_peak_request_bytes);
     let mut detected_fig: Option<bool> = None;
     let mut load_one = |p: &str| -> DesignResult<(AkDesignDocument, Option<AssetStore>)> {
         let (bytes, res) =
-            io_util::read_regular_file_budgeted(Path::new(p), MAX_FIG_INPUT_BYTES, &budget)?;
+            io_util::read_regular_file_budgeted(Path::new(p), limits.max_fig_input_bytes, &budget)?;
         let decoded = if bytes.is_empty() {
             (AkDesignDocument::default(), None)
         } else {
@@ -413,10 +559,10 @@ fn run_vcs_merge(
                 }
             };
             if file_is_fig {
-                let (doc, assets) = import_fig_with_budget(&bytes, &budget)?;
+                let (doc, assets) = import_fig_with_budget_and_limits(&bytes, &budget, limits)?;
                 (doc, Some(assets))
             } else {
-                (decode_akdesign_or_empty(&bytes, p)?, None)
+                (decode_akdesign_or_empty(&bytes, p, limits)?, None)
             }
         };
         drop((bytes, res));
@@ -443,7 +589,8 @@ fn run_vcs_merge(
     };
 
     if let Some(assets) = merged_assets {
-        let compiled = compile_fig_with_budget(&merged.document, &assets, None, &budget)?;
+        let compiled =
+            compile_fig_with_budget_and_limits(&merged.document, &assets, None, &budget, limits)?;
         write_file_atomic(target_out, &compiled)?;
     } else {
         let mut formatted = AkDesignFormatter::new().format(&merged.document);
@@ -486,15 +633,19 @@ fn run_vcs_merge(
     Ok(if has_conflicts { 1 } else { 0 })
 }
 
-fn decode_akdesign_or_empty(bytes: &[u8], label: &str) -> DesignResult<AkDesignDocument> {
+fn decode_akdesign_or_empty(
+    bytes: &[u8],
+    label: &str,
+    limits: &DesignLimits,
+) -> DesignResult<AkDesignDocument> {
     if bytes.is_empty() {
         return Ok(AkDesignDocument::default());
     }
-    if bytes.len() > MAX_SOURCE_BYTES {
+    if bytes.len() > limits.max_source_bytes {
         return Err(DesignError::LimitExceeded {
             limit: "MAX_SOURCE_BYTES",
             actual: bytes.len() as u64,
-            max: MAX_SOURCE_BYTES as u64,
+            max: limits.max_source_bytes as u64,
         });
     }
     let text = std::str::from_utf8(bytes)
@@ -502,7 +653,7 @@ fn decode_akdesign_or_empty(bytes: &[u8], label: &str) -> DesignResult<AkDesignD
     if text.trim().is_empty() {
         return Ok(AkDesignDocument::default());
     }
-    Ok(parse_source(text, Some(label), ParseMode::LosslessImport)?.document)
+    Ok(parse_source_with_limits(text, Some(label), ParseMode::LosslessImport, limits)?.document)
 }
 
 fn run_git_bounded(ws: &Path, args: &[&str]) -> DesignResult<(ExitStatus, String, String)> {

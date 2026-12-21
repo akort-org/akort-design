@@ -8,10 +8,8 @@ use std::path::Path;
 
 use akort_design::assets::ValidationMode;
 use akort_design::engine::{CommitReport, DesignEngine, MatrixSweepOptions};
-use akort_design::error::DesignResult;
-use akort_design::fs::WorkspaceFs;
+use akort_design::error::{DesignError, DesignResult};
 use akort_design::ir::{ThemeOverlay, ViewportSpec};
-use akort_design::limits::{MAX_FIG_INPUT_BYTES, MAX_SOURCE_BYTES};
 use akort_design::lint::{LintConfig, LintPreset};
 use akort_design::variables::TokenExportFormat;
 
@@ -80,10 +78,15 @@ fn run_build(cmd: &ParsedCmd) -> DesignResult<u8> {
     if cmd.theme.is_matrix() {
         let sweep = engine.sweep_matrix(&rel, &matrix_opts(&cmd.theme, ov, vp, None, true))?;
         if let Some(dir) = out {
+            let effective = engine.peek_effective_limits()?;
             fs::create_dir_all(dir)?;
             for (i, c) in sweep.cells.iter().enumerate() {
                 if let Some(art) = &c.artifact {
-                    let b = engine.fs().read_bytes(&art.path, MAX_FIG_INPUT_BYTES)?;
+                    let b = engine.read_workspace_bytes_with_limits(
+                        &art.path,
+                        &effective,
+                        effective.max_fig_input_bytes,
+                    )?;
                     let slug = cell_slug(i, &c.active_modes, c.viewport.as_ref());
                     write_file_atomic(&Path::new(dir).join(format!("{slug}.fig")), &b)?;
                 }
@@ -98,7 +101,12 @@ fn run_build(cmd: &ParsedCmd) -> DesignResult<u8> {
     }
     let art = engine.compile_to_fig(&rel, ov.as_ref(), vp.as_ref())?;
     if let Some(p) = out {
-        let b = engine.fs().read_bytes(&art.path, MAX_FIG_INPUT_BYTES)?;
+        let effective = engine.peek_effective_limits()?;
+        let b = engine.read_workspace_bytes_with_limits(
+            &art.path,
+            &effective,
+            effective.max_fig_input_bytes,
+        )?;
         write_file_atomic(Path::new(p), &b)?;
     }
     if cmd.json {
@@ -133,7 +141,8 @@ fn run_extract(cmd: &ParsedCmd) -> DesignResult<u8> {
     let to = cmd
         .opt("--to")
         .ok_or_else(|| invalid_param("`extract` requires --to <path>"))?;
-    let engine = DesignEngine::new(cmd.root.as_deref().unwrap_or("."))?;
+    let engine =
+        DesignEngine::with_config(cmd.root.as_deref().unwrap_or("."), cmd.engine_config())?;
     let pascal = match cmd.opt("--name") {
         Some(n) => n.to_owned(),
         None => derive_pascal(to)?,
@@ -193,9 +202,21 @@ fn run_fmt(cmd: &ParsedCmd) -> DesignResult<u8> {
     let check = cmd.has("--check");
     let r = engine.fmt(&rel, cmd.has("--assign-ids"), !check)?;
     if check {
+        let effective = engine.peek_effective_limits()?;
         let mut bad = Vec::new();
         for (p, formatted) in &r.formatted_files {
-            if engine.fs().read_to_string(p, MAX_SOURCE_BYTES)? != *formatted {
+            let raw = engine.read_workspace_bytes_with_limits(
+                p,
+                &effective,
+                effective.max_source_bytes,
+            )?;
+            let text = String::from_utf8(raw).map_err(|err| {
+                DesignError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("invalid UTF-8 in {p}: {err}"),
+                ))
+            })?;
+            if text != *formatted {
                 bad.push(p.clone());
             }
         }

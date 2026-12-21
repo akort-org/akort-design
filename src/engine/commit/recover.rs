@@ -18,8 +18,9 @@ use super::unix_ops::{
     fsync_dir_chain, fsync_fd, io_err, list_dir_names_sorted, open_dir_components_if_exists,
     open_or_create_dir_chain, open_or_create_dir_components, open_or_create_subdir,
     open_regular_file_at, open_subdir_if_exists, path_outside, read_regular_file_at_with_limit,
-    rename_exchange, rename_noreplace, sanitize_target_path, stream_copy_fd_with_sha256,
-    stream_sha256_at, stream_sha256_at_if_exists,
+    rename_exchange, rename_noreplace, sanitize_target_path, sha256_hex,
+    stream_copy_fd_with_sha256_with_limit, stream_sha256_at_if_exists_with_limit,
+    stream_sha256_at_with_limit,
 };
 use super::{
     AKORT_DIR, ActiveTxHandle, AtomicRenameError, BACKUPS_DIR_NAME, CONFLICTS_DIR,
@@ -33,6 +34,13 @@ struct ConflictArchiveManifest<'a> {
     original_rel_path: &'a str,
     archived_rel_path: &'a str,
     sha256: &'a str,
+}
+
+#[derive(Clone, Copy)]
+enum OversizedSlotPolicy {
+    Archive,
+    Defer,
+    Reject,
 }
 
 fn write_conflict_manifest_atomically(
@@ -115,6 +123,100 @@ fn write_conflict_manifest_atomically(
 }
 
 impl TxManager {
+    fn archive_oversized_conflict_atomically(
+        &self,
+        tx_id: &str,
+        rel_path: &str,
+        src_dir: BorrowedFd<'_>,
+        src_name: &str,
+    ) -> Result<String, TxStepError> {
+        let parts = sanitize_target_path(rel_path)?;
+        let (&leaf, parents) = parts
+            .split_last()
+            .ok_or_else(|| path_outside(rel_path, "empty relative path"))?;
+        let (src_fd, src_st) = open_regular_file_at(src_dir, src_name, rel_path)?;
+        drop(src_fd);
+        let size = u64::try_from(src_st.st_size).unwrap_or(0);
+        let meta_hash = sha256_hex(
+            format!(
+                "oversized:{tx_id}:{rel_path}:{}:{}:{size}",
+                src_st.st_dev, src_st.st_ino
+            )
+            .as_bytes(),
+        );
+        let base_tag = format!("oversized-{}", &meta_hash[..12]);
+
+        let akort_fd = open_or_create_subdir(self.root_fd.as_fd(), AKORT_DIR, AKORT_DIR)?;
+        let conflicts_fd =
+            open_or_create_subdir(akort_fd.as_fd(), CONFLICTS_DIR_NAME, CONFLICTS_DIR)?;
+        let tx_conflicts_fd = open_or_create_subdir(conflicts_fd.as_fd(), tx_id, CONFLICTS_DIR)?;
+        let conflict_chain = open_or_create_dir_chain(tx_conflicts_fd.as_fd(), rel_path, parents)?;
+        let conflict_parent_fd = conflict_chain
+            .last()
+            .map_or(tx_conflicts_fd.as_fd(), AsFd::as_fd);
+
+        let mut attempt = 0u64;
+        let (conflict_rel_path, manifest_name, digest_label) = loop {
+            let tag = if attempt == 0 {
+                base_tag.clone()
+            } else {
+                format!("{base_tag}-{attempt}")
+            };
+            let (final_name, conflict_rel_path, manifest_name) =
+                conflict_archive_target(tx_id, rel_path, parents, leaf, &tag);
+            match rename_noreplace(src_dir, src_name, conflict_parent_fd, &final_name) {
+                Ok(()) => {
+                    break (
+                        conflict_rel_path,
+                        manifest_name,
+                        format!("oversized:{size}"),
+                    );
+                }
+                Err(AtomicRenameError::Exists) => attempt = attempt.saturating_add(1),
+                Err(other) => return Err(TxStepError::Other(other.into_design_error())),
+            }
+        };
+
+        fsync_fd(src_dir)?;
+        fsync_dir_chain(tx_conflicts_fd.as_fd(), &conflict_chain)?;
+        if let Some(manifest_name) = manifest_name.as_deref() {
+            write_conflict_manifest_atomically(
+                tx_conflicts_fd.as_fd(),
+                tx_id,
+                manifest_name,
+                rel_path,
+                &conflict_rel_path,
+                &digest_label,
+            )?;
+        }
+        fsync_fd(conflicts_fd.as_fd())?;
+        Ok(conflict_rel_path)
+    }
+
+    fn restore_oversized_from_fd_noreplace(
+        &self,
+        op: &TxManifestOp,
+        src_dir: BorrowedFd<'_>,
+        src_name: &str,
+    ) -> Result<(), TxStepError> {
+        let parts = sanitize_target_path(&op.rel_path)?;
+        let (&leaf, parents) = parts
+            .split_last()
+            .ok_or_else(|| path_outside(&op.rel_path, "empty relative path"))?;
+        let target_dir =
+            open_or_create_dir_components(self.root_fd.as_fd(), &op.rel_path, parents)?;
+        match rename_noreplace(src_dir, src_name, target_dir.as_fd(), leaf) {
+            Ok(()) => {
+                fsync_fd(target_dir.as_fd())?;
+                fsync_fd(src_dir)?;
+                Ok(())
+            }
+            Err(AtomicRenameError::Exists) => Ok(()),
+            Err(err) => Err(TxStepError::Other(err.into_design_error())),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn archive_conflict_atomically(
         &self,
         tx_id: &str,
@@ -123,6 +225,7 @@ impl TxManager {
         src_name: &str,
         expected_sha256: &str,
         hooks: &CommitHooks,
+        recovery_cap: u64,
     ) -> Result<String, TxStepError> {
         let parts = sanitize_target_path(rel_path)?;
         let (&leaf, parents) = parts
@@ -144,8 +247,12 @@ impl TxManager {
             .last()
             .map_or(tx_conflicts_fd.as_fd(), AsFd::as_fd);
 
-        let existing_sha =
-            stream_sha256_at_if_exists(conflict_parent_fd, &final_name, &conflict_rel_path)?;
+        let existing_sha = stream_sha256_at_if_exists_with_limit(
+            conflict_parent_fd,
+            &final_name,
+            &conflict_rel_path,
+            recovery_cap,
+        )?;
         if let Some(existing_sha) = existing_sha {
             if existing_sha != expected_sha256 {
                 return Err(TxStepError::Other(DesignError::Internal(format!(
@@ -157,11 +264,12 @@ impl TxManager {
             let (tmp_name, tmp_fd) = create_conflict_tmp(conflict_parent_fd)?;
 
             let mut dst_file = std::fs::File::from(tmp_fd);
-            let copied_sha = match stream_copy_fd_with_sha256(
+            let copied_sha = match stream_copy_fd_with_sha256_with_limit(
                 src_fd,
                 &mut dst_file,
                 Some(CommitFailpoint::MidConflictTmpWrite),
                 hooks,
+                recovery_cap,
             ) {
                 Ok(sha) => {
                     drop(dst_file);
@@ -192,8 +300,12 @@ impl TxManager {
             ) {
                 Ok(()) => {}
                 Err(AtomicRenameError::Exists) => {
-                    let existing_sha =
-                        stream_sha256_at(conflict_parent_fd, &final_name, &conflict_rel_path)?;
+                    let existing_sha = stream_sha256_at_with_limit(
+                        conflict_parent_fd,
+                        &final_name,
+                        &conflict_rel_path,
+                        recovery_cap,
+                    )?;
                     let _ = unlinkat(conflict_parent_fd, tmp_name.as_str(), AtFlags::empty());
                     if existing_sha != expected_sha256 {
                         fsync_fd(conflict_parent_fd)?;
@@ -224,6 +336,53 @@ impl TxManager {
         Ok(conflict_rel_path)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn reconcile_capture_slot(
+        &self,
+        tx_id: &str,
+        op: &TxManifestOp,
+        dir_fd: BorrowedFd<'_>,
+        name: &str,
+        hooks: &CommitHooks,
+        conflicts_archived: &mut Vec<String>,
+        recovery_cap: u64,
+        oversized_policy: OversizedSlotPolicy,
+    ) -> Result<(), TxStepError> {
+        match stream_sha256_at_with_limit(dir_fd, name, &op.rel_path, recovery_cap) {
+            Ok(sha) => {
+                if !is_classified_hash(op, &sha) {
+                    let path = self.archive_conflict_atomically(
+                        tx_id,
+                        &op.rel_path,
+                        dir_fd,
+                        name,
+                        &sha,
+                        hooks,
+                        recovery_cap,
+                    )?;
+                    push_unique_conflict(conflicts_archived, path);
+                }
+                Ok(())
+            }
+            Err(err @ DesignError::LimitExceeded { .. }) => match oversized_policy {
+                OversizedSlotPolicy::Archive => {
+                    let path = self.archive_oversized_conflict_atomically(
+                        tx_id,
+                        &op.rel_path,
+                        dir_fd,
+                        name,
+                    )?;
+                    push_unique_conflict(conflicts_archived, path);
+                    Ok(())
+                }
+                OversizedSlotPolicy::Defer => Ok(()),
+                OversizedSlotPolicy::Reject => Err(TxStepError::Other(err)),
+            },
+            Err(err) => Err(TxStepError::Other(err)),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn reconcile_capture_slots(
         &self,
         tx_id: &str,
@@ -231,68 +390,70 @@ impl TxManager {
         active: &ActiveTxHandle,
         hooks: &CommitHooks,
         conflicts_archived: &mut Vec<String>,
+        recovery_cap: u64,
+        finalize_oversized: bool,
     ) -> Result<(), TxStepError> {
         for name in list_dir_names_sorted(active.staged.as_fd())? {
-            let Some(idx) = parse_decimal_usize(&name) else {
+            let Some(op) = parse_decimal_usize(&name).and_then(|idx| op_map.get(&idx)) else {
                 continue;
             };
-            let Some(op) = op_map.get(&idx) else {
-                continue;
+            let policy = if op.kind == TxOpKind::WriteExisting {
+                OversizedSlotPolicy::Archive
+            } else {
+                OversizedSlotPolicy::Reject
             };
-            let sha = stream_sha256_at(active.staged.as_fd(), &name, &op.rel_path)?;
-            if !is_classified_hash(op, &sha) {
-                let path = self.archive_conflict_atomically(
-                    tx_id,
-                    &op.rel_path,
-                    active.staged.as_fd(),
-                    &name,
-                    &sha,
-                    hooks,
-                )?;
-                push_unique_conflict(conflicts_archived, path);
-            }
+            self.reconcile_capture_slot(
+                tx_id,
+                op,
+                active.staged.as_fd(),
+                &name,
+                hooks,
+                conflicts_archived,
+                recovery_cap,
+                policy,
+            )?;
         }
 
         for name in list_dir_names_sorted(active.deleted.as_fd())? {
-            let Some(idx) = parse_decimal_usize(&name) else {
+            let Some(op) = parse_decimal_usize(&name).and_then(|idx| op_map.get(&idx)) else {
                 continue;
             };
-            let Some(op) = op_map.get(&idx) else {
-                continue;
+            let policy = if finalize_oversized {
+                OversizedSlotPolicy::Archive
+            } else {
+                OversizedSlotPolicy::Defer
             };
-            let sha = stream_sha256_at(active.deleted.as_fd(), &name, &op.rel_path)?;
-            if !is_classified_hash(op, &sha) {
-                let path = self.archive_conflict_atomically(
-                    tx_id,
-                    &op.rel_path,
-                    active.deleted.as_fd(),
-                    &name,
-                    &sha,
-                    hooks,
-                )?;
-                push_unique_conflict(conflicts_archived, path);
-            }
+            self.reconcile_capture_slot(
+                tx_id,
+                op,
+                active.deleted.as_fd(),
+                &name,
+                hooks,
+                conflicts_archived,
+                recovery_cap,
+                policy,
+            )?;
         }
 
         for name in list_dir_names_sorted(active.rollback.as_fd())? {
-            let Some((idx, _attempt)) = parse_rollback_slot(&name) else {
+            let Some(op) = parse_rollback_slot(&name).and_then(|(idx, _)| op_map.get(&idx)) else {
                 continue;
             };
-            let Some(op) = op_map.get(&idx) else {
-                continue;
+            let policy = if finalize_oversized || op.kind != TxOpKind::WriteNew {
+                OversizedSlotPolicy::Archive
+            } else {
+                OversizedSlotPolicy::Defer
             };
-            let sha = stream_sha256_at(active.rollback.as_fd(), &name, &op.rel_path)?;
-            if !is_classified_hash(op, &sha) {
-                let path = self.archive_conflict_atomically(
-                    tx_id,
-                    &op.rel_path,
-                    active.rollback.as_fd(),
-                    &name,
-                    &sha,
-                    hooks,
-                )?;
-                push_unique_conflict(conflicts_archived, path);
-            }
+            self.reconcile_capture_slot(
+                tx_id,
+                op,
+                active.rollback.as_fd(),
+                &name,
+                hooks,
+                conflicts_archived,
+                recovery_cap,
+                policy,
+            )?;
         }
 
         Ok(())
@@ -305,6 +466,7 @@ impl TxManager {
         active: &ActiveTxHandle,
         hooks: &CommitHooks,
         conflicts_archived: &mut Vec<String>,
+        recovery_cap: u64,
     ) -> Result<(), TxStepError> {
         let idx_name = op.idx.to_string();
         let pre_sha256 = op.pre_sha256.as_deref().ok_or_else(|| {
@@ -314,17 +476,21 @@ impl TxManager {
             DesignError::Internal(format!("WriteExisting op {} missing post_sha256", op.idx))
         })?;
 
-        if let Some(staged_sha) =
-            stream_sha256_at_if_exists(active.staged.as_fd(), &idx_name, &op.rel_path)?
-            && staged_sha == post_sha256
-        {
-            return Ok(());
+        match stream_sha256_at_if_exists_with_limit(
+            active.staged.as_fd(),
+            &idx_name,
+            &op.rel_path,
+            recovery_cap,
+        ) {
+            Ok(Some(staged_sha)) if staged_sha == post_sha256 => return Ok(()),
+            Ok(Some(_)) | Ok(None) | Err(DesignError::LimitExceeded { .. }) => {}
+            Err(err) => return Err(TxStepError::Other(err)),
         }
 
-        if let Some(live_sha) = self.stream_live_file_sha256_if_exists(&op.rel_path)?
-            && live_sha == pre_sha256
-        {
-            return Ok(());
+        match self.stream_live_file_sha256_if_exists(&op.rel_path) {
+            Ok(Some(live_sha)) if live_sha == pre_sha256 => return Ok(()),
+            Ok(Some(_)) | Ok(None) | Err(DesignError::LimitExceeded { .. }) => {}
+            Err(err) => return Err(TxStepError::Other(err)),
         }
 
         hooks.notify_before_rollback(op.idx, &op.rel_path);
@@ -401,19 +567,35 @@ impl TxManager {
 
         hooks.check_failpoint(CommitFailpoint::AfterRollbackExchange(op.idx))?;
 
-        if let Some(displaced_sha) =
-            stream_sha256_at_if_exists(rollback_fd, &slot_name, &op.rel_path)?
-            && !is_classified_hash(op, &displaced_sha)
-        {
-            let path = self.archive_conflict_atomically(
-                tx_id,
-                &op.rel_path,
-                rollback_fd,
-                &slot_name,
-                &displaced_sha,
-                hooks,
-            )?;
-            push_unique_conflict(conflicts_archived, path);
+        match stream_sha256_at_if_exists_with_limit(
+            rollback_fd,
+            &slot_name,
+            &op.rel_path,
+            recovery_cap,
+        ) {
+            Ok(Some(displaced_sha)) if !is_classified_hash(op, &displaced_sha) => {
+                let path = self.archive_conflict_atomically(
+                    tx_id,
+                    &op.rel_path,
+                    rollback_fd,
+                    &slot_name,
+                    &displaced_sha,
+                    hooks,
+                    recovery_cap,
+                )?;
+                push_unique_conflict(conflicts_archived, path);
+            }
+            Ok(Some(_)) | Ok(None) => {}
+            Err(DesignError::LimitExceeded { .. }) => {
+                let path = self.archive_oversized_conflict_atomically(
+                    tx_id,
+                    &op.rel_path,
+                    rollback_fd,
+                    &slot_name,
+                )?;
+                push_unique_conflict(conflicts_archived, path);
+            }
+            Err(err) => return Err(TxStepError::Other(err)),
         }
         Ok(())
     }
@@ -425,6 +607,7 @@ impl TxManager {
         active: &ActiveTxHandle,
         hooks: &CommitHooks,
         conflicts_archived: &mut Vec<String>,
+        recovery_cap: u64,
     ) -> Result<(), TxStepError> {
         let idx_name = op.idx.to_string();
         let post_sha256 = op.post_sha256.as_deref().ok_or_else(|| {
@@ -460,6 +643,10 @@ impl TxManager {
                         "cannot capture non-regular file or symlink during WriteNew rollback",
                     )));
                 }
+                Ok(st) if u64::try_from(st.st_size).is_ok_and(|size| size > recovery_cap) => {
+                    // Live file exceeds HARD_MAX_PROJECT_TOTAL_BYTES, so it cannot match post_sha256.
+                    return Ok(());
+                }
                 Ok(_) => {
                     let mut attempt = max_rollback_attempt(rollback_fd, op.idx)?.saturating_add(1);
                     loop {
@@ -488,18 +675,32 @@ impl TxManager {
 
         if let Some(slot_name) = captured_slot {
             hooks.check_failpoint(CommitFailpoint::AfterRollbackWriteNewCapture(op.idx))?;
-            let captured_sha = stream_sha256_at(rollback_fd, &slot_name, &op.rel_path)?;
-            if captured_sha != post_sha256 {
-                let path = self.archive_conflict_atomically(
-                    tx_id,
-                    &op.rel_path,
-                    rollback_fd,
-                    &slot_name,
-                    &captured_sha,
-                    hooks,
-                )?;
-                push_unique_conflict(conflicts_archived, path);
-                self.restore_from_fd_noreplace(op, rollback_fd, &slot_name, rollback_fd, hooks)?;
+            match stream_sha256_at_with_limit(rollback_fd, &slot_name, &op.rel_path, recovery_cap) {
+                Ok(captured_sha) => {
+                    if captured_sha != post_sha256 {
+                        let path = self.archive_conflict_atomically(
+                            tx_id,
+                            &op.rel_path,
+                            rollback_fd,
+                            &slot_name,
+                            &captured_sha,
+                            hooks,
+                            recovery_cap,
+                        )?;
+                        push_unique_conflict(conflicts_archived, path);
+                        self.restore_from_fd_noreplace(
+                            op,
+                            rollback_fd,
+                            &slot_name,
+                            rollback_fd,
+                            hooks,
+                        )?;
+                    }
+                }
+                Err(DesignError::LimitExceeded { .. }) => {
+                    self.restore_oversized_from_fd_noreplace(op, rollback_fd, &slot_name)?;
+                }
+                Err(err) => return Err(TxStepError::Other(err)),
             }
             return Ok(());
         }
@@ -515,19 +716,34 @@ impl TxManager {
         prior_slots.sort_by_key(|(attempt, _)| std::cmp::Reverse(*attempt));
 
         for (_attempt, slot_name) in prior_slots {
-            let slot_sha = stream_sha256_at(rollback_fd, &slot_name, &op.rel_path)?;
-            if slot_sha != post_sha256 {
-                let path = self.archive_conflict_atomically(
-                    tx_id,
-                    &op.rel_path,
-                    rollback_fd,
-                    &slot_name,
-                    &slot_sha,
-                    hooks,
-                )?;
-                push_unique_conflict(conflicts_archived, path);
-                self.restore_from_fd_noreplace(op, rollback_fd, &slot_name, rollback_fd, hooks)?;
-                break;
+            match stream_sha256_at_with_limit(rollback_fd, &slot_name, &op.rel_path, recovery_cap) {
+                Ok(slot_sha) => {
+                    if slot_sha != post_sha256 {
+                        let path = self.archive_conflict_atomically(
+                            tx_id,
+                            &op.rel_path,
+                            rollback_fd,
+                            &slot_name,
+                            &slot_sha,
+                            hooks,
+                            recovery_cap,
+                        )?;
+                        push_unique_conflict(conflicts_archived, path);
+                        self.restore_from_fd_noreplace(
+                            op,
+                            rollback_fd,
+                            &slot_name,
+                            rollback_fd,
+                            hooks,
+                        )?;
+                        break;
+                    }
+                }
+                Err(DesignError::LimitExceeded { .. }) => {
+                    self.restore_oversized_from_fd_noreplace(op, rollback_fd, &slot_name)?;
+                    break;
+                }
+                Err(err) => return Err(TxStepError::Other(err)),
             }
         }
 
@@ -539,9 +755,10 @@ impl TxManager {
         op: &TxManifestOp,
         active: &ActiveTxHandle,
         hooks: &CommitHooks,
+        recovery_cap: u64,
     ) -> Result<(), TxStepError> {
         let idx_name = op.idx.to_string();
-        match statat(
+        let st = match statat(
             active.deleted.as_fd(),
             idx_name.as_str(),
             AtFlags::SYMLINK_NOFOLLOW,
@@ -552,23 +769,33 @@ impl TxManager {
                     "deleted archive slot is not a regular file",
                 )));
             }
-            Ok(_) => {}
+            Ok(st) => st,
             Err(Errno::NOENT) => return Ok(()),
             Err(err) => return Err(TxStepError::Other(io_err(err))),
-        }
+        };
 
         hooks.check_failpoint(CommitFailpoint::AfterDeleteConflictArchiveBeforeRestore(
             op.idx,
         ))?;
         hooks.notify_before_rollback(op.idx, &op.rel_path);
 
-        self.restore_from_fd_noreplace(
+        if u64::try_from(st.st_size).is_ok_and(|size| size > recovery_cap) {
+            return self.restore_oversized_from_fd_noreplace(op, active.deleted.as_fd(), &idx_name);
+        }
+
+        match self.restore_from_fd_noreplace(
             op,
             active.deleted.as_fd(),
             &idx_name,
             active.rollback.as_fd(),
             hooks,
-        )
+        ) {
+            Ok(()) => Ok(()),
+            Err(TxStepError::Other(DesignError::LimitExceeded { .. })) => {
+                self.restore_oversized_from_fd_noreplace(op, active.deleted.as_fd(), &idx_name)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     pub(super) fn reconcile_and_rollback_active_tx(
@@ -578,6 +805,7 @@ impl TxManager {
         hooks: &CommitHooks,
         conflicts_archived: &mut Vec<String>,
     ) -> Result<(), TxStepError> {
+        let recovery_cap = DesignLimits::hard_max().max_project_total_bytes as u64;
         let tx_fd = open_subdir_if_exists(tx_dirs.active.as_fd(), tx_id, TX_ACTIVE_DIR)?
             .ok_or_else(|| {
                 DesignError::Internal(format!("active transaction {tx_id} disappeared"))
@@ -586,7 +814,7 @@ impl TxManager {
             tx_fd.as_fd(),
             MANIFEST_FILE_NAME,
             TX_ACTIVE_DIR,
-            DesignLimits::hard_max().max_project_total_bytes as u64,
+            recovery_cap,
         )?;
         let manifest: TxManifest = serde_json::from_slice(&manifest_bytes).map_err(|err| {
             DesignError::Internal(format!(
@@ -613,24 +841,54 @@ impl TxManager {
         };
 
         // Pass 1: reconcile all existing capture slots before creating any new rollback slots.
-        self.reconcile_capture_slots(tx_id, &op_map, &active, hooks, conflicts_archived)?;
+        self.reconcile_capture_slots(
+            tx_id,
+            &op_map,
+            &active,
+            hooks,
+            conflicts_archived,
+            recovery_cap,
+            false,
+        )?;
 
         for op in manifest.ops.iter().rev() {
             match op.kind {
                 TxOpKind::WriteExisting => {
-                    self.rollback_write_existing(tx_id, op, &active, hooks, conflicts_archived)?;
+                    self.rollback_write_existing(
+                        tx_id,
+                        op,
+                        &active,
+                        hooks,
+                        conflicts_archived,
+                        recovery_cap,
+                    )?;
                 }
                 TxOpKind::WriteNew => {
-                    self.rollback_write_new(tx_id, op, &active, hooks, conflicts_archived)?;
+                    self.rollback_write_new(
+                        tx_id,
+                        op,
+                        &active,
+                        hooks,
+                        conflicts_archived,
+                        recovery_cap,
+                    )?;
                 }
                 TxOpKind::Delete => {
-                    self.rollback_delete(op, &active, hooks)?;
+                    self.rollback_delete(op, &active, hooks, recovery_cap)?;
                 }
             }
         }
 
         // Pass 2: confirm every unclassified capture slot is verified in conflicts before retirement.
-        self.reconcile_capture_slots(tx_id, &op_map, &active, hooks, conflicts_archived)?;
+        self.reconcile_capture_slots(
+            tx_id,
+            &op_map,
+            &active,
+            hooks,
+            conflicts_archived,
+            recovery_cap,
+            true,
+        )?;
 
         drop(active);
         drop(tx_fd);

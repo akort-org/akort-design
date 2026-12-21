@@ -2,19 +2,22 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::assets::{ValidationMode, WorkspaceAssetStore};
-use crate::error::{DesignError, DesignResult};
+use crate::error::{DesignError, DesignResult, ParseDiagnostic};
 use crate::fs::{FileDigest, WorkspaceFs as _};
 use crate::ir::{
-    AkDesignDocument, AssetStore, ColorRgba, NodeId, OccurrenceId, Paint, PaintKind, ParseMode,
-    ResolvedView, SplitProject, ThemeOverlay, VariableValue,
+    AkDesignDocument, AssetStore, ColorRgba, FilePrecondition, NodeId, OccurrenceId, Paint,
+    PaintKind, ParseMode, ResolvedView, SplitProject, ThemeOverlay, VariableValue,
 };
-use crate::kiwi::import_fig_with_budget;
+use crate::kiwi::convert::import_fig_with_budget_and_limits;
 use crate::lang::AkDesignParser;
 use crate::layout::materialize_node_bindings;
-use crate::limits::{MemoryReservation, RequestMemoryBudget};
+use crate::limits::{
+    DesignLimits, HARD_MAX_PROJECT_TOTAL_BYTES, HARD_MAX_SOURCE_BYTES, MAX_SOURCE_BYTES,
+    MemoryReservation, RequestMemoryBudget,
+};
 use crate::linker::{
-    LinkedProject, MANIFEST_FILE, ProjectGraph, link_project, load_project_graph_with_budget,
-    sha256_hex,
+    LinkedProject, MANIFEST_FILE, PeekedManifestSnapshot, ProjectGraph, link_project_with_limits,
+    load_project_graph_with_limits, parse_manifest_toml, sha256_hex,
 };
 
 use super::{
@@ -23,12 +26,143 @@ use super::{
 };
 
 impl DesignEngine {
+    pub(super) fn effective_budget(
+        budget: Option<&RequestMemoryBudget>,
+        limits: &DesignLimits,
+    ) -> RequestMemoryBudget {
+        let cap = limits.clamped_to_hard_ceilings().max_peak_request_bytes;
+        match budget {
+            Some(b) => b.with_effective_cap(cap),
+            None => RequestMemoryBudget::new(cap),
+        }
+    }
+
+    pub(super) fn peek_manifest_under_fence(&self) -> DesignResult<PeekedManifestSnapshot> {
+        let peek_cap = if self.config.allow_manifest_limits
+            && self.config.limits.max_source_bytes >= MAX_SOURCE_BYTES
+        {
+            HARD_MAX_SOURCE_BYTES
+        } else {
+            self.config
+                .limits
+                .max_source_bytes
+                .clamp(1, HARD_MAX_SOURCE_BYTES)
+        };
+
+        let digest = match self.fs.stat_digest_with_limit(MANIFEST_FILE, peek_cap) {
+            Ok(digest) => digest,
+            Err(DesignError::NotFound(_)) => {
+                return Ok(PeekedManifestSnapshot {
+                    manifest_precondition: FilePrecondition::Absent,
+                    manifest_sha256: None,
+                    effective_limits: DesignLimits::resolve_with_manifest(
+                        &self.config.limits,
+                        self.config.allow_manifest_limits,
+                        None,
+                    ),
+                });
+            }
+            Err(DesignError::LimitExceeded { actual, max, .. }) => {
+                return Err(DesignError::LimitExceeded {
+                    limit: "MAX_SOURCE_BYTES",
+                    actual,
+                    max,
+                });
+            }
+            Err(err) => return Err(err),
+        };
+
+        let bytes = match self.fs.read_bytes(MANIFEST_FILE, peek_cap) {
+            Ok(bytes) => bytes,
+            Err(DesignError::NotFound(_) | DesignError::LimitExceeded { .. }) => {
+                return Err(DesignError::Merge(
+                    "manifest `akdesign.toml` changed concurrently during limits peek".to_owned(),
+                ));
+            }
+            Err(err) => return Err(err),
+        };
+
+        if sha256_hex(&bytes) != digest.sha256 {
+            return Err(DesignError::Merge(
+                "manifest `akdesign.toml` changed concurrently during limits peek".to_owned(),
+            ));
+        }
+
+        let byte_len = bytes.len();
+        let text = String::from_utf8(bytes).map_err(|err| {
+            let valid_up_to = err.utf8_error().valid_up_to();
+            DesignError::Parse(Box::new(ParseDiagnostic {
+                file: Some(MANIFEST_FILE.to_owned()),
+                line: 1,
+                col: 1,
+                span: (valid_up_to, valid_up_to),
+                message: format!("invalid UTF-8 in {MANIFEST_FILE}: {err}"),
+                hint: Some("ensure akdesign.toml is valid UTF-8".to_owned()),
+            }))
+        })?;
+        let loaded = parse_manifest_toml(&text)?;
+        let manifest_limits = loaded.validated_limits()?;
+        let effective_limits = DesignLimits::resolve_with_manifest(
+            &self.config.limits,
+            self.config.allow_manifest_limits,
+            manifest_limits.as_ref(),
+        );
+        if byte_len > effective_limits.max_source_bytes {
+            return Err(DesignError::LimitExceeded {
+                limit: "MAX_SOURCE_BYTES",
+                actual: byte_len as u64,
+                max: effective_limits.max_source_bytes as u64,
+            });
+        }
+
+        Ok(PeekedManifestSnapshot {
+            manifest_precondition: FilePrecondition::from_digest(&digest),
+            manifest_sha256: Some(digest.sha256),
+            effective_limits,
+        })
+    }
+
+    pub(super) fn verify_manifest_digest_against_peeked(
+        existing_digests: &BTreeMap<String, FileDigest>,
+        peeked: &PeekedManifestSnapshot,
+    ) -> DesignResult<()> {
+        if existing_digests
+            .get(MANIFEST_FILE)
+            .map(|d| d.sha256.as_str())
+            != peeked.manifest_sha256.as_deref()
+        {
+            return Err(DesignError::Merge(
+                "manifest `akdesign.toml` changed concurrently after limits peek".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn verify_graph_digests_with_peeked(
+        graph: &ProjectGraph,
+        existing_digests: &BTreeMap<String, FileDigest>,
+        peeked: &PeekedManifestSnapshot,
+    ) -> DesignResult<()> {
+        Self::verify_manifest_digest_against_peeked(existing_digests, peeked)?;
+        verify_graph_digests(graph, existing_digests)
+    }
+
     pub(super) fn read_snapshot_with_digest(
         &self,
         rel_path: &str,
         max_bytes: usize,
     ) -> DesignResult<(Vec<u8>, FileDigest)> {
-        let digest = self.fs.stat_digest(rel_path)?;
+        let digest = match self.fs.stat_digest_with_limit(rel_path, max_bytes) {
+            Ok(digest) => digest,
+            Err(DesignError::LimitExceeded { actual, max, .. }) => {
+                return Err(DesignError::LimitExceeded {
+                    limit: "read_bytes",
+                    actual,
+                    max,
+                });
+            }
+            Err(err) => return Err(err),
+        };
         if digest.len > max_bytes as u64 {
             return Err(DesignError::LimitExceeded {
                 limit: "read_bytes",
@@ -45,13 +179,19 @@ impl DesignEngine {
         Ok((bytes, digest))
     }
 
-    pub(super) fn read_bytes_budgeted(
+    pub(super) fn read_bytes_budgeted_with_limits(
         &self,
         rel_path: &str,
         max_bytes: usize,
+        limits: &DesignLimits,
         budget: &RequestMemoryBudget,
     ) -> DesignResult<(Vec<u8>, MemoryReservation)> {
-        crate::assets::png_budget::read_bytes_budgeted(&self.fs, rel_path, max_bytes, budget)
+        let mut fs_limits = limits.clamped_to_hard_ceilings();
+        if max_bytes > fs_limits.max_project_total_bytes {
+            fs_limits.max_project_total_bytes = max_bytes.min(HARD_MAX_PROJECT_TOTAL_BYTES);
+        }
+        let fs = self.fs_for_limits(&fs_limits)?;
+        crate::assets::png_budget::read_bytes_budgeted(&fs, rel_path, max_bytes, budget)
     }
 
     pub(super) fn load_and_link(
@@ -68,15 +208,42 @@ impl DesignEngine {
         parse_mode: ParseMode,
         budget: Option<&RequestMemoryBudget>,
     ) -> DesignResult<LinkedProject> {
-        let parser = AkDesignParser::new();
-        let graph = load_project_graph_with_budget(&self.fs, &parser, file, parse_mode, budget)?;
-        link_project(graph)
+        let peeked = self.peek_manifest_under_fence()?;
+        let eff_budget = Self::effective_budget(budget, &peeked.effective_limits);
+        self.load_and_link_with_peeked(file, parse_mode, Some(&eff_budget), &peeked)
     }
 
-    pub(super) fn resolve_diff_subtree_root(
+    pub(super) fn load_and_link_with_peeked(
+        &self,
+        file: &str,
+        parse_mode: ParseMode,
+        budget: Option<&RequestMemoryBudget>,
+        peeked: &PeekedManifestSnapshot,
+    ) -> DesignResult<LinkedProject> {
+        let existing_digests =
+            self.collect_workspace_digests_with_limits(&peeked.effective_limits)?;
+        Self::verify_manifest_digest_against_peeked(&existing_digests, peeked)?;
+        let fs = self.fs_for_limits(&peeked.effective_limits)?;
+        let parser = AkDesignParser::new();
+        let eff_budget = Self::effective_budget(budget, &peeked.effective_limits);
+        let graph = load_project_graph_with_limits(
+            &fs,
+            &parser,
+            file,
+            parse_mode,
+            Some(&eff_budget),
+            &peeked.effective_limits,
+            Some(peeked.manifest_sha256.as_deref()),
+        )?;
+        Self::verify_graph_digests_with_peeked(&graph, &existing_digests, peeked)?;
+        link_project_with_limits(graph, &peeked.effective_limits)
+    }
+
+    pub(super) fn resolve_diff_subtree_root_with_limits(
         &self,
         doc: &AkDesignDocument,
         raw_id: &str,
+        limits: &DesignLimits,
     ) -> DesignResult<Option<NodeId>> {
         let direct = NodeId::new(raw_id);
         if doc.nodes.contains_key(&direct) || doc.pages.iter().any(|p| p.id == direct) {
@@ -89,7 +256,7 @@ impl DesignEngine {
         }) {
             return Ok(Some(id.clone()));
         }
-        let resolved = self.resolve_linked_view(doc, None, None)?;
+        let resolved = self.resolve_linked_view_with_limits(doc, None, None, limits)?;
         if resolved.instances.contains_key(&OccurrenceId::new(raw_id))
             || resolved.instances.values().any(|inst| {
                 inst.effective_node
@@ -105,34 +272,44 @@ impl DesignEngine {
         Ok(None)
     }
 
-    pub(super) fn load_split_project_verified(
+    pub(super) fn load_split_project_verified_with_peeked(
         &self,
         load_assets: bool,
         existing_digests: &BTreeMap<String, FileDigest>,
         budget: &RequestMemoryBudget,
+        peeked: &PeekedManifestSnapshot,
     ) -> DesignResult<SplitProject> {
-        if !self.fs.exists(MANIFEST_FILE)? {
+        Self::verify_manifest_digest_against_peeked(existing_digests, peeked)?;
+        if peeked.manifest_sha256.is_none() {
             return Err(DesignError::NotFound(format!(
                 "{MANIFEST_FILE} not found in workspace"
             )));
         }
+        let fs = self.fs_for_limits(&peeked.effective_limits)?;
+        let eff_budget = Self::effective_budget(Some(budget), &peeked.effective_limits);
         let parser = AkDesignParser::new();
-        let graph = load_project_graph_with_budget(
-            &self.fs,
+        let graph = load_project_graph_with_limits(
+            &fs,
             &parser,
             MANIFEST_FILE,
             ParseMode::LosslessImport,
-            Some(budget),
+            Some(&eff_budget),
+            &peeked.effective_limits,
+            Some(peeked.manifest_sha256.as_deref()),
         )?;
-        verify_graph_digests(&graph, existing_digests)?;
+        Self::verify_graph_digests_with_peeked(&graph, existing_digests, peeked)?;
         let modules = graph
             .modules
             .into_iter()
             .map(|(path, loaded)| (path, loaded.parsed))
             .collect();
         let assets = if load_assets {
-            WorkspaceAssetStore::load_from_fs_with_budget(&self.fs, &self.config.limits, budget)?
-                .into_inner()
+            WorkspaceAssetStore::load_from_fs_with_budget(
+                &fs,
+                &peeked.effective_limits,
+                &eff_budget,
+            )?
+            .into_inner()
         } else {
             AssetStore::new()
         };
@@ -144,16 +321,24 @@ impl DesignEngine {
         })
     }
 
-    pub(super) fn collect_workspace_digests(&self) -> DesignResult<BTreeMap<String, FileDigest>> {
+    pub(super) fn collect_workspace_digests_with_limits(
+        &self,
+        limits: &DesignLimits,
+    ) -> DesignResult<BTreeMap<String, FileDigest>> {
+        let limits = limits.clamped_to_hard_ceilings();
+        let max_files = limits.max_project_files;
+        let max_total_bytes = limits.max_project_total_bytes as u64;
         let mut digests = BTreeMap::new();
         let mut visited_dirs = BTreeSet::new();
         let mut stack = vec![String::new()];
+        let mut total_files: usize = 0;
+        let mut total_bytes: u64 = 0;
 
         while let Some(dir) = stack.pop() {
             if !visited_dirs.insert(dir.clone()) {
                 continue;
             }
-            let entries = match self.fs.list_dir(&dir) {
+            let entries = match self.fs.list_dir_with_limit(&dir, max_files) {
                 Ok(entries) => entries,
                 Err(DesignError::NotFound(_)) if !dir.is_empty() => continue,
                 Err(err) => return Err(err),
@@ -170,11 +355,44 @@ impl DesignEngine {
                 {
                     continue;
                 }
-                match self.fs.stat_digest(&entry.rel_path) {
+                if digests.contains_key(&entry.rel_path) {
+                    continue;
+                }
+                let next_files = total_files.saturating_add(1);
+                if next_files > max_files {
+                    return Err(DesignError::LimitExceeded {
+                        limit: "MAX_PROJECT_FILES",
+                        actual: next_files as u64,
+                        max: max_files as u64,
+                    });
+                }
+                let remaining = max_total_bytes.saturating_sub(total_bytes) as usize;
+                match self.fs.stat_digest_with_limit(&entry.rel_path, remaining) {
                     Ok(digest) => {
+                        let next_total = total_bytes.saturating_add(digest.len);
+                        if next_total > max_total_bytes {
+                            return Err(DesignError::LimitExceeded {
+                                limit: "MAX_PROJECT_TOTAL_BYTES",
+                                actual: next_total,
+                                max: max_total_bytes,
+                            });
+                        }
+                        total_files = next_files;
+                        total_bytes = next_total;
                         digests.insert(entry.rel_path, digest);
                     }
                     Err(DesignError::NotFound(_)) => continue,
+                    Err(DesignError::LimitExceeded {
+                        limit: "MAX_PROJECT_TOTAL_BYTES",
+                        actual,
+                        ..
+                    }) => {
+                        return Err(DesignError::LimitExceeded {
+                            limit: "MAX_PROJECT_TOTAL_BYTES",
+                            actual: total_bytes.saturating_add(actual),
+                            max: max_total_bytes,
+                        });
+                    }
                     Err(err) => return Err(err),
                 }
             }
@@ -183,36 +401,57 @@ impl DesignEngine {
         Ok(digests)
     }
 
-    pub(super) fn load_doc_and_optional_png(
+    pub(super) fn load_doc_and_optional_png_with_peeked(
         &self,
         file: &str,
         node_id: Option<&str>,
         render_png: bool,
         budget: &RequestMemoryBudget,
+        peeked: &PeekedManifestSnapshot,
     ) -> DesignResult<LoadedDocAndPng> {
+        let limits = &peeked.effective_limits;
+        let eff_budget = Self::effective_budget(Some(budget), limits);
         let req = RenderRequest::default();
         if is_fig_path(file) {
-            let (fig_bytes, fig_guard) =
-                self.read_bytes_budgeted(file, self.config.limits.max_fig_input_bytes, budget)?;
-            let (doc, assets) = import_fig_with_budget(&fig_bytes, budget)?;
+            let existing_digests = self.collect_workspace_digests_with_limits(limits)?;
+            Self::verify_manifest_digest_against_peeked(&existing_digests, peeked)?;
+            let (fig_bytes, fig_guard) = self.read_bytes_budgeted_with_limits(
+                file,
+                limits.max_fig_input_bytes,
+                limits,
+                &eff_budget,
+            )?;
+            let (doc, assets) = import_fig_with_budget_and_limits(&fig_bytes, &eff_budget, limits)?;
             drop((fig_bytes, fig_guard));
 
             let png = if render_png {
-                Some(self.render_doc_to_png_payload(&doc, assets, None, node_id, &req, budget)?)
+                Some(self.render_doc_to_png_payload_with_limits(
+                    &doc,
+                    assets,
+                    None,
+                    node_id,
+                    &req,
+                    &eff_budget,
+                    limits,
+                )?)
             } else {
                 drop(assets);
                 None
             };
             Ok(LoadedDocAndPng { doc, png })
         } else {
-            let linked =
-                self.load_and_link_with_budget(file, ParseMode::LosslessImport, Some(budget))?;
+            let linked = self.load_and_link_with_peeked(
+                file,
+                ParseMode::LosslessImport,
+                Some(&eff_budget),
+                peeked,
+            )?;
             let png = if render_png {
                 let CompiledFigBytes {
                     artifact: _artifact,
                     fig_bytes,
                     guard,
-                } = self.compile_linked_to_fig_bytes_with_budget(
+                } = self.compile_linked_to_fig_bytes_with_limits(
                     &linked,
                     CompileFigOptions {
                         eff_overlay: None,
@@ -221,17 +460,20 @@ impl DesignEngine {
                         precomputed_resolved: None,
                         persist_cache: false,
                     },
-                    budget,
+                    &eff_budget,
+                    limits,
                 )?;
-                let (compiled_doc, compiled_assets) = import_fig_with_budget(&fig_bytes, budget)?;
+                let (compiled_doc, compiled_assets) =
+                    import_fig_with_budget_and_limits(&fig_bytes, &eff_budget, limits)?;
                 drop((fig_bytes, guard));
-                Some(self.render_doc_to_png_payload(
+                Some(self.render_doc_to_png_payload_with_limits(
                     &compiled_doc,
                     compiled_assets,
                     None,
                     node_id,
                     &req,
-                    budget,
+                    &eff_budget,
+                    limits,
                 )?)
             } else {
                 None
@@ -244,11 +486,20 @@ impl DesignEngine {
     }
 }
 
+fn is_ignored_digest_path(rel_path: &str) -> bool {
+    rel_path
+        .split('/')
+        .any(|segment| DIGEST_IGNORE_DIRS.contains(&segment))
+}
+
 pub(super) fn verify_graph_digests(
     graph: &ProjectGraph,
     existing_digests: &BTreeMap<String, FileDigest>,
 ) -> DesignResult<()> {
     for (rel_path, loaded) in &graph.modules {
+        if is_ignored_digest_path(rel_path) {
+            continue;
+        }
         let matches = existing_digests
             .get(rel_path)
             .is_some_and(|digest| digest.sha256 == loaded.sha256);
@@ -270,8 +521,16 @@ pub(super) fn verify_graph_digests(
                 "file `{manifest_path}` changed concurrently during snapshot read"
             )));
         }
+    } else if graph.manifest.manifest_path.is_none() && existing_digests.contains_key(MANIFEST_FILE)
+    {
+        return Err(DesignError::Merge(format!(
+            "file `{MANIFEST_FILE}` appeared concurrently during snapshot read"
+        )));
     }
     for (sidecar_path, sidecar_sha) in &graph.sidecar_digests {
+        if is_ignored_digest_path(sidecar_path) {
+            continue;
+        }
         let matches = existing_digests
             .get(sidecar_path)
             .is_some_and(|digest| digest.sha256 == *sidecar_sha);
@@ -282,6 +541,9 @@ pub(super) fn verify_graph_digests(
         }
     }
     for (asset_path, asset_sha) in &graph.asset_digests {
+        if is_ignored_digest_path(asset_path) {
+            continue;
+        }
         let matches = existing_digests
             .get(asset_path)
             .is_some_and(|digest| digest.sha256 == *asset_sha);

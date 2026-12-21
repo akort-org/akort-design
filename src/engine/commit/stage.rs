@@ -13,7 +13,9 @@ use sha2::{Digest, Sha256};
 use crate::error::{DesignError, DesignResult};
 use crate::fs::FileDigest;
 use crate::ir::{EditPlan, FilePrecondition};
-use crate::limits::{DesignLimits, HARD_MAX_PROJECT_TOTAL_BYTES, HARD_MAX_SOURCE_BYTES};
+use crate::limits::{
+    DesignLimits, HARD_MAX_PROJECT_FILES, HARD_MAX_PROJECT_TOTAL_BYTES, HARD_MAX_SOURCE_BYTES,
+};
 use crate::linker::MANIFEST_FILE;
 
 use super::unix_ops::{
@@ -274,7 +276,11 @@ impl TxManager {
         let mut chunk = vec![0_u8; STREAM_BUF_LEN];
         let mut bytes = Vec::new();
         loop {
-            let read_n = match file.read(&mut chunk) {
+            let to_read = max_bytes
+                .saturating_sub(bytes.len() as u64)
+                .saturating_add(1)
+                .min(chunk.len() as u64) as usize;
+            let read_n = match file.read(&mut chunk[..to_read]) {
                 Ok(n) => n,
                 Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(err) => return Err(DesignError::Io(err)),
@@ -308,6 +314,36 @@ impl TxManager {
         }))
     }
 
+    fn read_live_file_snapshot_under_budget(
+        &self,
+        rel_path: &str,
+        total_live_bytes: &mut u64,
+        max_bytes: u64,
+    ) -> DesignResult<Option<LiveFileSnapshot>> {
+        let remaining = max_bytes.saturating_sub(*total_live_bytes);
+        let live = match self.read_live_file_snapshot_if_exists_with_limit(rel_path, remaining) {
+            Ok(Some(live)) => live,
+            Ok(None) => return Ok(None),
+            Err(DesignError::LimitExceeded { actual, .. }) => {
+                return Err(DesignError::LimitExceeded {
+                    limit: "MAX_PROJECT_TOTAL_BYTES",
+                    actual: total_live_bytes.saturating_add(actual),
+                    max: max_bytes,
+                });
+            }
+            Err(err) => return Err(err),
+        };
+        *total_live_bytes = total_live_bytes.saturating_add(live.bytes.len() as u64);
+        if *total_live_bytes > max_bytes {
+            return Err(DesignError::LimitExceeded {
+                limit: "MAX_PROJECT_TOTAL_BYTES",
+                actual: *total_live_bytes,
+                max: max_bytes,
+            });
+        }
+        Ok(Some(live))
+    }
+
     pub(super) fn revalidate_manifest_precondition(
         &self,
         precond: &FilePrecondition,
@@ -327,12 +363,21 @@ impl TxManager {
                 sha256,
             } => {
                 let max_bytes = limits.max_source_bytes.min(HARD_MAX_SOURCE_BYTES) as u64;
-                let Some(live) =
-                    self.read_live_file_snapshot_if_exists_with_limit(MANIFEST_FILE, max_bytes)?
-                else {
-                    return Err(DesignError::Merge(format!(
-                        "precondition failed for {MANIFEST_FILE}: expected existing manifest, found absent"
-                    )));
+                let live = match self
+                    .read_live_file_snapshot_if_exists_with_limit(MANIFEST_FILE, max_bytes)
+                {
+                    Ok(Some(live)) => live,
+                    Ok(None) => {
+                        return Err(DesignError::Merge(format!(
+                            "precondition failed for {MANIFEST_FILE}: expected existing manifest, found absent"
+                        )));
+                    }
+                    Err(DesignError::LimitExceeded { .. }) => {
+                        return Err(DesignError::Merge(format!(
+                            "precondition failed for {MANIFEST_FILE}: manifest changed concurrently to oversized file"
+                        )));
+                    }
+                    Err(err) => return Err(err),
                 };
                 verify_existing_precondition(
                     MANIFEST_FILE,
@@ -348,9 +393,18 @@ impl TxManager {
     pub(super) fn validate_and_prepare_ops_with_limit(
         &self,
         plan: &EditPlan,
-        max_bytes: u64,
+        limits: &DesignLimits,
     ) -> DesignResult<PreparedPlan> {
-        let max_bytes = max_bytes.min(HARD_MAX_PROJECT_TOTAL_BYTES as u64);
+        let max_files = limits.max_project_files.clamp(1, HARD_MAX_PROJECT_FILES);
+        if plan.writes.len() > max_files {
+            return Err(DesignError::LimitExceeded {
+                limit: "MAX_PROJECT_FILES",
+                actual: plan.writes.len() as u64,
+                max: max_files as u64,
+            });
+        }
+        let max_bytes =
+            (limits.max_project_total_bytes as u64).min(HARD_MAX_PROJECT_TOTAL_BYTES as u64);
         let mut total_plan_bytes = 0u64;
         for write in &plan.writes {
             let write_len = write.contents.len() as u64;
@@ -376,6 +430,7 @@ impl TxManager {
         let mut applied_writes = 0usize;
         let mut applied_deletes = 0usize;
         let mut elided_noops = 0usize;
+        let mut total_live_bytes = 0u64;
 
         for write in &plan.writes {
             let _ = sanitize_target_path(&write.rel_path)?;
@@ -411,8 +466,11 @@ impl TxManager {
                     mtime_nanos,
                     sha256,
                 } => {
-                    let Some(live) = self
-                        .read_live_file_snapshot_if_exists_with_limit(&write.rel_path, max_bytes)?
+                    let Some(live) = self.read_live_file_snapshot_under_budget(
+                        &write.rel_path,
+                        &mut total_live_bytes,
+                        max_bytes,
+                    )?
                     else {
                         return Err(DesignError::Merge(format!(
                             "precondition failed for {}: expected existing file, found absent",
@@ -469,8 +527,9 @@ impl TxManager {
                     mtime_nanos,
                     sha256,
                 } => {
-                    let Some(live) = self.read_live_file_snapshot_if_exists_with_limit(
+                    let Some(live) = self.read_live_file_snapshot_under_budget(
                         &delete.rel_path,
+                        &mut total_live_bytes,
                         max_bytes,
                     )?
                     else {
@@ -509,5 +568,265 @@ impl TxManager {
             applied_deletes,
             elided_noops,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fs::{JailedFs, WorkspaceFs};
+    use crate::ir::{PlannedFileDelete, PlannedFileWrite};
+    use tempfile::TempDir;
+
+    fn precond(fs: &JailedFs, rel: &str) -> FilePrecondition {
+        FilePrecondition::from_digest(&fs.stat_digest(rel).expect("stat digest"))
+    }
+
+    #[test]
+    fn f93_cumulative_live_backup_cap_spans_writes_and_deletes_with_zero_remaining_boundary() {
+        let dir = TempDir::new().expect("tempdir");
+        std::fs::write(dir.path().join("a.txt"), vec![b'a'; 60]).expect("write a");
+        std::fs::write(dir.path().join("b.txt"), vec![b'b'; 40]).expect("write b");
+        std::fs::write(dir.path().join("empty.txt"), b"").expect("write empty");
+        std::fs::write(dir.path().join("one.txt"), b"x").expect("write one");
+
+        let fs = JailedFs::new(dir.path()).expect("jailed fs");
+        let tx = TxManager::new(dir.path()).expect("tx manager");
+        let limits = DesignLimits {
+            max_project_total_bytes: 100,
+            ..DesignLimits::default()
+        };
+
+        // 60 + 40 + 0 == 100 succeeds even when the final file sees remaining == 0.
+        let exact_plan = EditPlan {
+            description: "exact cumulative live bytes with empty tail".to_owned(),
+            writes: vec![
+                PlannedFileWrite {
+                    rel_path: "a.txt".to_owned(),
+                    contents: b"1".to_vec(),
+                    precondition: precond(&fs, "a.txt"),
+                },
+                PlannedFileWrite {
+                    rel_path: "b.txt".to_owned(),
+                    contents: b"2".to_vec(),
+                    precondition: precond(&fs, "b.txt"),
+                },
+            ],
+            deletes: vec![PlannedFileDelete {
+                rel_path: "empty.txt".to_owned(),
+                precondition: precond(&fs, "empty.txt"),
+            }],
+        };
+        let prepared = tx
+            .validate_and_prepare_ops_with_limit(&exact_plan, &limits)
+            .expect("exact 100-byte cumulative live backup with 0-byte delete must succeed");
+        assert_eq!(prepared.ops.len(), 3);
+
+        // 60 + 40 + 1 == 101 across writes + deletes fails with true cumulative actual=101, max=100.
+        let over_delete_plan = EditPlan {
+            description: "over cumulative live bytes on delete".to_owned(),
+            writes: exact_plan.writes.clone(),
+            deletes: vec![PlannedFileDelete {
+                rel_path: "one.txt".to_owned(),
+                precondition: precond(&fs, "one.txt"),
+            }],
+        };
+        let err = tx
+            .validate_and_prepare_ops_with_limit(&over_delete_plan, &limits)
+            .err()
+            .expect("cumulative live bytes across writes+deletes must fail");
+        assert!(
+            matches!(
+                err,
+                DesignError::LimitExceeded {
+                    limit: "MAX_PROJECT_TOTAL_BYTES",
+                    actual: 101,
+                    max: 100,
+                }
+            ),
+            "unexpected error: {err:?}"
+        );
+
+        // 60 + 60 == 120 across two writes fails with true cumulative actual=120, max=100.
+        std::fs::write(dir.path().join("c.txt"), vec![b'c'; 60]).expect("write c");
+        let over_writes_plan = EditPlan {
+            description: "over cumulative live bytes across writes".to_owned(),
+            writes: vec![
+                PlannedFileWrite {
+                    rel_path: "a.txt".to_owned(),
+                    contents: b"1".to_vec(),
+                    precondition: precond(&fs, "a.txt"),
+                },
+                PlannedFileWrite {
+                    rel_path: "c.txt".to_owned(),
+                    contents: b"2".to_vec(),
+                    precondition: precond(&fs, "c.txt"),
+                },
+            ],
+            deletes: Vec::new(),
+        };
+        let err = tx
+            .validate_and_prepare_ops_with_limit(&over_writes_plan, &limits)
+            .err()
+            .expect("cumulative live bytes across two writes must fail");
+        assert!(
+            matches!(
+                err,
+                DesignError::LimitExceeded {
+                    limit: "MAX_PROJECT_TOTAL_BYTES",
+                    actual: 120,
+                    max: 100,
+                }
+            ),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    fn write_sparse_oversized(path: &std::path::Path) -> u64 {
+        let len = HARD_MAX_PROJECT_TOTAL_BYTES as u64 + 4096;
+        let file = std::fs::File::create(path).expect("create sparse file");
+        file.set_len(len).expect("set_len sparse file");
+        len
+    }
+
+    #[test]
+    fn f94_recovery_preserves_oversized_live_conflict_and_rejects_oversized_backup() {
+        let dir = TempDir::new().expect("tempdir");
+        std::fs::write(dir.path().join("doc.txt"), b"pre-doc").expect("write pre");
+        let fs = JailedFs::new(dir.path()).expect("jailed fs");
+        let tx = TxManager::new(dir.path()).expect("tx manager");
+        let plan = EditPlan {
+            description: "write existing".to_owned(),
+            writes: vec![PlannedFileWrite {
+                rel_path: "doc.txt".to_owned(),
+                contents: b"post-doc".to_vec(),
+                precondition: precond(&fs, "doc.txt"),
+            }],
+            deletes: Vec::new(),
+        };
+        let _ = tx
+            .commit_edit_plan_with_hooks(
+                &plan,
+                &CommitHooks::fail_once(CommitFailpoint::AfterPublishExchange(0)),
+            )
+            .expect_err("failpoint must leave active tx");
+        let oversized_len = write_sparse_oversized(&dir.path().join("doc.txt"));
+
+        let report = tx
+            .recover_transactions()
+            .expect("recovery must preserve oversized live edit as conflict");
+        assert_eq!(report.rolled_back_active.len(), 1);
+        assert_eq!(report.conflicts_archived.len(), 1);
+        assert_eq!(
+            std::fs::read(dir.path().join("doc.txt")).unwrap(),
+            b"pre-doc"
+        );
+        assert_eq!(
+            std::fs::metadata(dir.path().join(&report.conflicts_archived[0]))
+                .expect("archived conflict metadata")
+                .len(),
+            oversized_len
+        );
+        tx.check_read_only_clean().expect("clean after recovery");
+
+        let dir2 = TempDir::new().expect("tempdir2");
+        std::fs::write(dir2.path().join("doc.txt"), b"pre-doc").expect("write pre2");
+        let fs2 = JailedFs::new(dir2.path()).expect("jailed fs2");
+        let tx2 = TxManager::new(dir2.path()).expect("tx manager2");
+        let plan2 = EditPlan {
+            description: "write existing bad backup".to_owned(),
+            writes: vec![PlannedFileWrite {
+                rel_path: "doc.txt".to_owned(),
+                contents: b"post-doc".to_vec(),
+                precondition: precond(&fs2, "doc.txt"),
+            }],
+            deletes: Vec::new(),
+        };
+        let _ = tx2
+            .commit_edit_plan_with_hooks(
+                &plan2,
+                &CommitHooks::fail_once(CommitFailpoint::AfterPublishExchange(0)),
+            )
+            .expect_err("failpoint must leave active tx");
+        let tx_id = tx2.first_active_tx_id().unwrap().expect("active tx id");
+        let backup_path = dir2
+            .path()
+            .join(TX_ACTIVE_DIR)
+            .join(&tx_id)
+            .join(BACKUPS_DIR_NAME)
+            .join("0");
+        write_sparse_oversized(&backup_path);
+        let err = tx2
+            .recover_transactions()
+            .expect_err("corrupted >256MiB backup must fail recovery with LimitExceeded");
+        assert!(matches!(
+            err,
+            DesignError::LimitExceeded {
+                limit: "MAX_PROJECT_TOTAL_BYTES",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn f94_recovery_preserves_oversized_write_new_live_file_and_rejects_oversized_staged_write_new()
+    {
+        let dir = TempDir::new().expect("tempdir");
+        let tx = TxManager::new(dir.path()).expect("tx manager");
+        let plan = EditPlan {
+            description: "write new".to_owned(),
+            writes: vec![PlannedFileWrite {
+                rel_path: "fresh.txt".to_owned(),
+                contents: b"post-new".to_vec(),
+                precondition: FilePrecondition::Absent,
+            }],
+            deletes: Vec::new(),
+        };
+        let _ = tx
+            .commit_edit_plan_with_hooks(
+                &plan,
+                &CommitHooks::fail_once(CommitFailpoint::AfterPublishNew(0)),
+            )
+            .expect_err("failpoint must leave active tx");
+        let oversized_len = write_sparse_oversized(&dir.path().join("fresh.txt"));
+
+        let report = tx
+            .recover_transactions()
+            .expect("WriteNew recovery must preserve oversized live file");
+        assert_eq!(report.rolled_back_active.len(), 1);
+        assert_eq!(
+            std::fs::metadata(dir.path().join("fresh.txt"))
+                .expect("fresh.txt preserved")
+                .len(),
+            oversized_len
+        );
+
+        let dir2 = TempDir::new().expect("tempdir2");
+        let tx2 = TxManager::new(dir2.path()).expect("tx manager2");
+        let _ = tx2
+            .commit_edit_plan_with_hooks(
+                &plan,
+                &CommitHooks::fail_once(CommitFailpoint::AfterActivate),
+            )
+            .expect_err("failpoint must leave active tx");
+        let tx_id = tx2.first_active_tx_id().unwrap().expect("active tx id");
+        let staged_path = dir2
+            .path()
+            .join(TX_ACTIVE_DIR)
+            .join(&tx_id)
+            .join(STAGED_DIR_NAME)
+            .join("0");
+        write_sparse_oversized(&staged_path);
+        let err = tx2
+            .recover_transactions()
+            .expect_err("corrupted >256MiB staged WriteNew must fail recovery with LimitExceeded");
+        assert!(matches!(
+            err,
+            DesignError::LimitExceeded {
+                limit: "MAX_PROJECT_TOTAL_BYTES",
+                actual,
+                max,
+            } if actual > max
+        ));
     }
 }

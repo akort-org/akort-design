@@ -1,21 +1,29 @@
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use akort_design::assets::enforce_budget_ceiling;
-use akort_design::engine::{CommitReport, DesignEngine};
+use akort_design::engine::{CommitReport, DesignEngine, DesignEngineConfig};
 use akort_design::error::{DesignError, DesignResult};
 use akort_design::fs::WorkspaceFs;
 use akort_design::ir::FilePrecondition;
-use akort_design::kiwi::import_fig_with_budget;
+use akort_design::kiwi::convert::import_fig_with_budget_and_limits;
 use akort_design::lang::AkDesignFormatter;
-use akort_design::limits::{MAX_FIG_INPUT_BYTES, MemoryReservation, RequestMemoryBudget};
-use akort_design::split_io::{plan_single_file_import, split_import_with_digests};
+use akort_design::limits::{DesignLimits, MemoryReservation, RequestMemoryBudget};
+use akort_design::linker::{MANIFEST_FILE, PeekedManifestSnapshot};
+use akort_design::split_io::{plan_single_file_import_with_limits, split_import_with_limits};
 
 use crate::args::{ParsedCmd, invalid_param};
 use crate::{io_util, path_to_slash};
 
 use super::{emit_commit, open_file};
+
+const DIGEST_IGNORE_DIRS: &[&str] = &[".akort", ".git", "target", "node_modules"];
+
+fn is_ignored_digest_path(rel_path: &str) -> bool {
+    rel_path
+        .split('/')
+        .any(|seg| !seg.is_empty() && DIGEST_IGNORE_DIRS.contains(&seg))
+}
 
 pub(super) fn run_import(cmd: &ParsedCmd) -> DesignResult<u8> {
     let (fig, out) = (cmd.pos(0), cmd.opt("--out"));
@@ -31,11 +39,11 @@ pub(super) fn run_import(cmd: &ParsedCmd) -> DesignResult<u8> {
                 }
         });
     let commit = if let Some(r) = cmd.root.as_deref() {
-        run_import_with_root(Path::new(r), fig, out, split)?
+        run_import_with_root(Path::new(r), fig, out, split, cmd.engine_config())?
     } else if split {
         let dir = out.map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
         fs::create_dir_all(&dir)?;
-        let engine = DesignEngine::new(&dir)?;
+        let engine = DesignEngine::with_config(&dir, cmd.engine_config())?;
         match try_rel_inside(&dir, Path::new(fig)) {
             Some(rel) => engine.split_import(&rel)?,
             None => import_external(&engine, Path::new(fig), None)?,
@@ -48,7 +56,7 @@ pub(super) fn run_import(cmd: &ParsedCmd) -> DesignResult<u8> {
             .unwrap_or(Path::new("."));
         fs::create_dir_all(dir)?;
         let stem = derive_stem(out_p.file_name().and_then(|s| s.to_str()), fig)?;
-        let engine = DesignEngine::new(dir)?;
+        let engine = DesignEngine::with_config(dir, cmd.engine_config())?;
         match try_rel_inside(dir, Path::new(fig)) {
             Some(rel) => engine.import(&rel, &stem)?,
             None => import_external(&engine, Path::new(fig), Some(&stem))?,
@@ -140,14 +148,16 @@ fn run_import_with_root(
     fig: &str,
     out: Option<&str>,
     split: bool,
+    config: DesignEngineConfig,
 ) -> DesignResult<CommitReport> {
-    let root_engine = DesignEngine::new(root_path)?;
+    let root_engine = DesignEngine::with_config(root_path, config)?;
     let canon_root = fs::canonicalize(root_path)?;
     let (dest_plan, stem) = plan_root_import_dest(root_path, &canon_root, fig, out, split)?;
     let fig_is_abs = Path::new(fig).is_absolute();
     let fig_rel = fig.strip_prefix("./").unwrap_or(fig);
 
-    let budget = RequestMemoryBudget::new(root_engine.limits().max_peak_request_bytes);
+    let root_effective = root_engine.peek_effective_limits()?;
+    let budget = RequestMemoryBudget::new(root_effective.max_peak_request_bytes);
     // Single capped jailed read before creating any output dir avoids stat_digest double-read.
     let preloaded_fig = if !fig_is_abs {
         Some(read_jailed_fig_locked(&root_engine, fig_rel, &budget)?)
@@ -175,13 +185,21 @@ fn run_import_with_root(
             #[cfg(not(unix))]
             {
                 let v = io_util::ensure_jailed_subdir(&canon_root, &parts)?;
-                (v.path.clone(), Some(DesignEngine::new(&v.path)?))
+                (
+                    v.path.clone(),
+                    Some(DesignEngine::with_config(
+                        &v.path,
+                        root_engine.config().clone(),
+                    )?),
+                )
             }
         }
         RootImportDest::ExternalDir(dir) => {
             fs::create_dir_all(&dir)?;
             let is_root = fs::canonicalize(&dir).ok().as_deref() == Some(canon_root.as_path());
-            let eng = (!is_root).then(|| DesignEngine::new(&dir)).transpose()?;
+            let eng = (!is_root)
+                .then(|| DesignEngine::with_config(&dir, root_engine.config().clone()))
+                .transpose()?;
             (dir, eng)
         }
     };
@@ -208,20 +226,41 @@ fn run_import_with_root(
 }
 
 fn read_jailed_fig_once(
-    fs: &dyn WorkspaceFs,
+    engine: &DesignEngine,
     rel_path: &str,
+    effective: &DesignLimits,
     max_bytes: usize,
     budget: &RequestMemoryBudget,
 ) -> DesignResult<(Vec<u8>, MemoryReservation)> {
     enforce_budget_ceiling(budget)?;
     let cap = max_bytes.min(budget.limit_bytes());
     let mut reservation = budget.try_reserve(cap)?;
-    let bytes = fs.read_bytes(rel_path, cap)?;
+    let bytes = engine.read_workspace_bytes_with_limits(rel_path, effective, cap)?;
     let resident = bytes.capacity().max(bytes.len());
     if resident != reservation.bytes() {
         reservation.resize(resident)?;
     }
     Ok((bytes, reservation))
+}
+
+fn verify_manifest_unchanged(
+    engine: &DesignEngine,
+    peeked: &PeekedManifestSnapshot,
+) -> DesignResult<()> {
+    let current_sha = match engine
+        .fs()
+        .stat_digest_with_limit(MANIFEST_FILE, peeked.effective_limits.max_source_bytes)
+    {
+        Ok(digest) => Some(digest.sha256),
+        Err(DesignError::NotFound(_)) => None,
+        Err(err) => return Err(err),
+    };
+    if current_sha.as_deref() != peeked.manifest_sha256.as_deref() {
+        return Err(DesignError::Merge(
+            "manifest `akdesign.toml` changed concurrently after limits peek".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 fn commit_imported_fig_bytes(
@@ -231,25 +270,63 @@ fn commit_imported_fig_bytes(
     budget: &RequestMemoryBudget,
     stem: Option<&str>,
 ) -> DesignResult<CommitReport> {
-    let (doc, assets) = import_fig_with_budget(&fig_bytes, budget)?;
+    let peeked = dest_engine.peek_manifest_snapshot()?;
+    let eff_budget = budget.with_effective_cap(peeked.effective_limits.max_peak_request_bytes);
+    let (doc, assets) =
+        import_fig_with_budget_and_limits(&fig_bytes, &eff_budget, &peeked.effective_limits)?;
     drop((fig_bytes, fig_res));
-    let (fmt, empty) = (AkDesignFormatter::new(), BTreeMap::new());
-    let mut plan = match stem {
-        Some(s) => plan_single_file_import(s, &doc, &assets, &empty, &fmt)?,
-        None => split_import_with_digests(&doc, &assets, &empty, &fmt)?,
-    };
-    drop((doc, assets));
-    dest_engine.tx().with_read_lock(|| {
-        for write in &mut plan.writes {
-            write.precondition = match dest_engine.fs().stat_digest(&write.rel_path) {
-                Ok(digest) => FilePrecondition::from_digest(&digest),
-                Err(DesignError::NotFound(_)) => FilePrecondition::Absent,
-                Err(err) => return Err(err),
-            };
+    let plan = dest_engine.tx().with_read_lock(|| {
+        let existing_digests =
+            dest_engine.collect_workspace_digests_for_limits(&peeked.effective_limits)?;
+        if existing_digests
+            .get(MANIFEST_FILE)
+            .map(|d| d.sha256.as_str())
+            != peeked.manifest_sha256.as_deref()
+        {
+            return Err(DesignError::Merge(
+                "manifest `akdesign.toml` changed concurrently after limits peek".to_owned(),
+            ));
         }
-        Ok(())
+        let fmt = AkDesignFormatter::new();
+        let mut plan = match stem {
+            Some(s) => plan_single_file_import_with_limits(
+                s,
+                &doc,
+                &assets,
+                &existing_digests,
+                &fmt,
+                &peeked.effective_limits,
+            )?,
+            None => split_import_with_limits(
+                &doc,
+                &assets,
+                &existing_digests,
+                &fmt,
+                &peeked.effective_limits,
+            )?,
+        };
+        for write in &mut plan.writes {
+            if !existing_digests.contains_key(&write.rel_path)
+                && is_ignored_digest_path(&write.rel_path)
+            {
+                write.precondition = match dest_engine.fs().stat_digest_with_limit(
+                    &write.rel_path,
+                    peeked.effective_limits.max_project_total_bytes,
+                ) {
+                    Ok(digest) => FilePrecondition::from_digest(&digest),
+                    Err(DesignError::NotFound(_)) => FilePrecondition::Absent,
+                    Err(err) => return Err(err),
+                };
+            }
+        }
+        Ok(plan)
     })?;
-    dest_engine.tx().commit_edit_plan(&plan)
+    drop((doc, assets));
+    dest_engine.tx().commit_edit_plan_with_limits(
+        &plan,
+        &peeked.effective_limits,
+        Some(&peeked.manifest_precondition),
+    )
 }
 
 fn read_jailed_fig_locked(
@@ -257,10 +334,19 @@ fn read_jailed_fig_locked(
     fig_rel: &str,
     budget: &RequestMemoryBudget,
 ) -> DesignResult<(Vec<u8>, MemoryReservation)> {
-    let max_fig = engine.limits().max_fig_input_bytes.min(MAX_FIG_INPUT_BYTES);
-    engine
-        .tx()
-        .with_read_lock(|| read_jailed_fig_once(engine.fs(), fig_rel, max_fig, budget))
+    let peeked = engine.peek_manifest_snapshot()?;
+    let max_fig = peeked.effective_limits.max_fig_input_bytes;
+    let eff_budget = budget.with_effective_cap(peeked.effective_limits.max_peak_request_bytes);
+    engine.tx().with_read_lock(|| {
+        verify_manifest_unchanged(engine, &peeked)?;
+        read_jailed_fig_once(
+            engine,
+            fig_rel,
+            &peeked.effective_limits,
+            max_fig,
+            &eff_budget,
+        )
+    })
 }
 
 fn import_from_jailed_root(
@@ -269,10 +355,11 @@ fn import_from_jailed_root(
     dest_engine: &DesignEngine,
     stem: Option<&str>,
 ) -> DesignResult<CommitReport> {
-    let cap = root_engine
-        .limits()
+    let root_effective = root_engine.peek_effective_limits()?;
+    let dest_effective = dest_engine.peek_effective_limits()?;
+    let cap = root_effective
         .max_peak_request_bytes
-        .min(dest_engine.limits().max_peak_request_bytes);
+        .min(dest_effective.max_peak_request_bytes);
     let budget = RequestMemoryBudget::new(cap);
     let (bytes, bytes_res) = read_jailed_fig_locked(root_engine, fig_rel, &budget)?;
     commit_imported_fig_bytes(dest_engine, bytes, bytes_res, &budget, stem)
@@ -283,9 +370,10 @@ fn import_external(
     fig: &Path,
     stem: Option<&str>,
 ) -> DesignResult<CommitReport> {
-    let budget = RequestMemoryBudget::new(engine.limits().max_peak_request_bytes);
+    let effective = engine.peek_effective_limits()?;
+    let budget = RequestMemoryBudget::new(effective.max_peak_request_bytes);
     let (bytes, bytes_res) =
-        io_util::read_regular_file_budgeted(fig, MAX_FIG_INPUT_BYTES, &budget)?;
+        io_util::read_regular_file_budgeted(fig, effective.max_fig_input_bytes, &budget)?;
     commit_imported_fig_bytes(engine, bytes, bytes_res, &budget, stem)
 }
 

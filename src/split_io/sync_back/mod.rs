@@ -10,7 +10,7 @@ use crate::fs::FileDigest;
 use crate::ir::{
     AkDesignDocument, AssetStore, EditPlan, ModuleKind, NodeId, ParseMode, SlotDecl, SplitProject,
 };
-use crate::lang::parser::parse_source;
+use crate::lang::parser::parse_source_with_limits;
 use crate::limits::DesignLimits;
 use crate::scene::tree::SLOT_ANCHOR_OVERRIDE_PREFIX;
 use crate::split_io::disambiguate_filename;
@@ -30,9 +30,9 @@ pub(super) fn reparse_formatted_module(
     formatted: &str,
     rel_path: &str,
     reparse_mode: ParseMode,
-    _limits: &DesignLimits,
+    limits: &DesignLimits,
 ) -> DesignResult<()> {
-    parse_source(formatted, Some(rel_path), reparse_mode)?;
+    parse_source_with_limits(formatted, Some(rel_path), reparse_mode, limits)?;
     Ok(())
 }
 

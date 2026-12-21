@@ -19,35 +19,42 @@ pub use commit::{
     RecoveryReport, TX_ACTIVE_DIR, TX_RETIRED_DIR, TX_STAGING_DIR, TxManager, TxManifest,
     TxManifestOp, TxOpKind,
 };
-pub use watch::{WatchChanges, WatchConfig, WatchTickResult, WorkspaceWatcher};
+pub use watch::{
+    WatchChanges, WatchConfig, WatchTickResult, WorkspaceWatcher, scan_workspace_with_limits,
+};
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::io::Cursor;
 #[cfg(unix)]
 use std::os::fd::OwnedFd;
 use std::path::Path;
 
+use image::{ImageFormat, ImageReader};
 use serde::{Deserialize, Serialize};
 
 use crate::assets::AssetValidationResult;
 use crate::error::{DesignError, DesignResult};
-use crate::fs::JailedFs;
+use crate::fs::{FileDigest, JailedFs, WorkspaceFs as _};
 use crate::ir::{
-    AkDesignDocument, CapabilityDiagnostic, ColorRgba, CompiledFigArtifact, DiffReport, ParseMode,
-    PixelDiffReport, ResolvedView, ThemeOverlay, ViewportSpec,
+    AkDesignDocument, AssetStore, CapabilityDiagnostic, ColorRgba, CompiledFigArtifact, DiffReport,
+    ParseMode, PixelDiffReport, ResolvedView, ThemeOverlay, ViewportSpec,
 };
-use crate::lang::parse_source;
-use crate::layout::{TaffyLayoutEngine, compute_world_transforms};
+use crate::lang::parse_source_with_limits;
+use crate::layout::TaffyLayoutEngine;
+use crate::layout::taffy_adapter::compute_world_transforms_with_limits;
 use crate::limits::{
-    DEFAULT_MAX_MATRIX, DesignLimits, MAX_PEAK_REQUEST_BYTES, MemoryReservation,
-    RequestMemoryBudget, ReservationHandle,
+    DEFAULT_MAX_MATRIX, DesignLimits, MAX_IMAGE_DECODED_BYTES, MAX_IMAGE_EDGE,
+    MAX_PEAK_REQUEST_BYTES, MemoryReservation, RequestMemoryBudget, ReservationHandle,
 };
+use crate::linker::sha256_hex;
 use crate::lint::{LintConfig, LintReport, OverlapAnalysis};
-use crate::raster::RasterOutput;
-use crate::scene::{expand_scene, validate_tree};
+use crate::raster::{RasterOutput, compute_page_crop_bounds, resolve_standalone_target};
+use crate::scene::{expand_scene_with_limits, validate_tree_with_limits};
 use crate::text_icons::{CosmicTextShaper, LucideIconResolver};
-use crate::traits::LayoutEngine as _;
 use crate::variables::{merge_theme_overlays_for_doc, resolve_view_bindings};
+
+use filter::resolve_target_node_id;
 
 const DIGEST_IGNORE_DIRS: &[&str] = &[".akort", ".git", "target", "node_modules"];
 const SSIM_CHECK_DISABLED: f64 = -1.0;
@@ -56,6 +63,7 @@ const SSIM_CHECK_DISABLED: f64 = -1.0;
 pub struct DesignEngineConfig {
     pub limits: DesignLimits,
     pub max_matrix: usize,
+    pub allow_manifest_limits: bool,
 }
 
 impl Default for DesignEngineConfig {
@@ -63,6 +71,7 @@ impl Default for DesignEngineConfig {
         Self {
             limits: DesignLimits::default(),
             max_matrix: DEFAULT_MAX_MATRIX,
+            allow_manifest_limits: true,
         }
     }
 }
@@ -190,7 +199,10 @@ impl DesignEngine {
         Self::with_config(root, DesignEngineConfig::default())
     }
 
-    pub fn with_config(root: impl AsRef<Path>, config: DesignEngineConfig) -> DesignResult<Self> {
+    pub fn with_config(
+        root: impl AsRef<Path>,
+        mut config: DesignEngineConfig,
+    ) -> DesignResult<Self> {
         if config.limits.max_peak_request_bytes > MAX_PEAK_REQUEST_BYTES {
             return Err(DesignError::LimitExceeded {
                 limit: "MAX_PEAK_REQUEST_BYTES",
@@ -198,8 +210,9 @@ impl DesignEngine {
                 max: MAX_PEAK_REQUEST_BYTES as u64,
             });
         }
+        config.limits = config.limits.clamped_to_hard_ceilings();
         let root = root.as_ref();
-        let fs = JailedFs::new(root)?;
+        let fs = JailedFs::new_with_limits(root, config.limits)?;
         let tx = TxManager::new(root)?;
         Ok(Self {
             fs,
@@ -214,7 +227,7 @@ impl DesignEngine {
     pub fn from_verified_root_fd(
         root_display: String,
         root_fd: OwnedFd,
-        config: DesignEngineConfig,
+        mut config: DesignEngineConfig,
     ) -> DesignResult<Self> {
         if config.limits.max_peak_request_bytes > MAX_PEAK_REQUEST_BYTES {
             return Err(DesignError::LimitExceeded {
@@ -223,8 +236,9 @@ impl DesignEngine {
                 max: MAX_PEAK_REQUEST_BYTES as u64,
             });
         }
+        config.limits = config.limits.clamped_to_hard_ceilings();
         let tx_fd = root_fd.try_clone()?;
-        let fs = JailedFs::from_root_fd(root_display.clone(), root_fd)?;
+        let fs = JailedFs::from_root_fd(root_display.clone(), root_fd)?.with_limits(config.limits);
         let tx = TxManager::from_root_fd_with_display(root_display, tx_fd)?;
         Ok(Self {
             fs,
@@ -233,6 +247,43 @@ impl DesignEngine {
             icons: LucideIconResolver::new(),
             config,
         })
+    }
+
+    pub(crate) fn fs_for_limits(&self, limits: &DesignLimits) -> DesignResult<JailedFs> {
+        let clamped = limits.clamped_to_hard_ceilings();
+        #[cfg(unix)]
+        {
+            let fd = self.fs.clone_root_fd()?;
+            Ok(JailedFs::from_root_fd(self.fs.root_display(), fd)?.with_limits(clamped))
+        }
+        #[cfg(not(unix))]
+        {
+            JailedFs::new_with_limits(self.fs.root_display(), clamped)
+        }
+    }
+
+    pub fn peek_manifest_snapshot(&self) -> DesignResult<crate::linker::PeekedManifestSnapshot> {
+        self.tx.with_read_lock(|| self.peek_manifest_under_fence())
+    }
+
+    pub fn peek_effective_limits(&self) -> DesignResult<DesignLimits> {
+        Ok(self.peek_manifest_snapshot()?.effective_limits)
+    }
+
+    pub fn read_workspace_bytes_with_limits(
+        &self,
+        rel_path: &str,
+        limits: &DesignLimits,
+        max_bytes: usize,
+    ) -> DesignResult<Vec<u8>> {
+        self.fs_for_limits(limits)?.read_bytes(rel_path, max_bytes)
+    }
+
+    pub fn collect_workspace_digests_for_limits(
+        &self,
+        limits: &DesignLimits,
+    ) -> DesignResult<BTreeMap<String, FileDigest>> {
+        self.collect_workspace_digests_with_limits(limits)
     }
 
     pub fn fs(&self) -> &JailedFs {
@@ -268,9 +319,19 @@ impl DesignEngine {
         doc: &AkDesignDocument,
         overlay: Option<&ThemeOverlay>,
     ) -> DesignResult<(Option<ThemeOverlay>, Option<String>)> {
+        self.resolve_effective_overlay_with_limits(doc, overlay, &self.config.limits)
+    }
+
+    pub(super) fn resolve_effective_overlay_with_limits(
+        &self,
+        doc: &AkDesignDocument,
+        overlay: Option<&ThemeOverlay>,
+        limits: &DesignLimits,
+    ) -> DesignResult<(Option<ThemeOverlay>, Option<String>)> {
         let Some(explicit) = overlay else {
             return Ok((None, None));
         };
+        let limits = limits.clamped_to_hard_ceilings();
 
         if let Some(rel_path) = explicit.theme_file.as_deref() {
             if rel_path.trim().is_empty() {
@@ -279,12 +340,13 @@ impl DesignEngine {
                 ));
             }
             let (raw_bytes, digest) =
-                self.read_snapshot_with_digest(rel_path, self.config.limits.max_source_bytes)?;
+                self.read_snapshot_with_digest(rel_path, limits.max_source_bytes)?;
             let raw = String::from_utf8(raw_bytes).map_err(|err| {
                 DesignError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, err))
             })?;
             let theme_sha256 = digest.sha256;
-            let parsed = parse_source(&raw, Some(rel_path), ParseMode::LosslessImport)?;
+            let parsed =
+                parse_source_with_limits(&raw, Some(rel_path), ParseMode::LosslessImport, &limits)?;
 
             let mut file_overlay = ThemeOverlay::default();
             for (col_name, col) in &parsed.document.collections {
@@ -320,11 +382,22 @@ impl DesignEngine {
         overlay: Option<&ThemeOverlay>,
         viewport: Option<&ViewportSpec>,
     ) -> DesignResult<ResolvedView> {
-        validate_tree(doc)?;
+        self.resolve_linked_view_with_limits(doc, overlay, viewport, &self.config.limits)
+    }
+
+    pub(super) fn resolve_linked_view_with_limits(
+        &self,
+        doc: &AkDesignDocument,
+        overlay: Option<&ThemeOverlay>,
+        viewport: Option<&ViewportSpec>,
+        limits: &DesignLimits,
+    ) -> DesignResult<ResolvedView> {
+        let limits = limits.clamped_to_hard_ceilings();
+        validate_tree_with_limits(doc, &limits)?;
 
         let mut instances = BTreeMap::new();
         for page in &doc.pages {
-            let expanded = expand_scene(doc, &page.id)?;
+            let expanded = expand_scene_with_limits(doc, &page.id, &limits)?;
             instances.extend(expanded);
         }
 
@@ -344,9 +417,20 @@ impl DesignEngine {
 
         let layout_engine = TaffyLayoutEngine;
         for page in &doc.pages {
-            let page_layout =
-                layout_engine.compute_layout(doc, &page.id, &resolved, &self.shaper)?;
-            let page_transforms = compute_world_transforms(doc, &page.id, &resolved, &page_layout)?;
+            let page_layout = layout_engine.compute_layout_with_limits(
+                doc,
+                &page.id,
+                &resolved,
+                &self.shaper,
+                &limits,
+            )?;
+            let page_transforms = compute_world_transforms_with_limits(
+                doc,
+                &page.id,
+                &resolved,
+                &page_layout,
+                &limits,
+            )?;
             resolved.layout.extend(page_layout);
             resolved.world_transforms.extend(page_transforms);
         }
@@ -360,8 +444,11 @@ impl DesignEngine {
     }
 
     pub fn watch(&self, config: WatchConfig) -> DesignResult<WorkspaceWatcher> {
-        self.tx
-            .with_read_lock(|| WorkspaceWatcher::new(&self.fs, config.clone()))
+        self.tx.with_read_lock(|| {
+            let peeked = self.peek_manifest_under_fence()?;
+            let fs = self.fs_for_limits(&peeked.effective_limits)?;
+            WorkspaceWatcher::new_with_limits(&fs, config.clone(), &peeked.effective_limits)
+        })
     }
 
     pub fn watch_tick(
@@ -372,21 +459,25 @@ impl DesignEngine {
     ) -> DesignResult<WatchTickResult> {
         let entrypoint = watcher.config().entrypoint.clone();
         let (next_watcher, tick_result) = self.tx.with_read_lock(|| {
+            let peeked = self.peek_manifest_under_fence()?;
+            let fs = self.fs_for_limits(&peeked.effective_limits)?;
+            let effective_budget =
+                RequestMemoryBudget::new(peeked.effective_limits.max_peak_request_bytes);
             let mut candidate = watcher.clone();
-            let result = candidate.poll_and_recompile(
-                &self.fs,
+            let result = candidate.poll_and_recompile_with_limits(
+                &fs,
+                &peeked.effective_limits,
                 |_changes| {
-                    let budget =
-                        RequestMemoryBudget::new(self.config.limits.max_peak_request_bytes);
                     let CompiledFigBytes {
                         artifact,
                         fig_bytes,
                         guard,
-                    } = self.compile_fig_bytes_internal(
+                    } = self.compile_fig_bytes_with_peeked(
                         &entrypoint,
                         overlay,
                         viewport,
-                        &budget,
+                        &effective_budget,
+                        &peeked,
                         true,
                     )?;
                     drop((fig_bytes, guard));
@@ -399,4 +490,129 @@ impl DesignEngine {
         *watcher = next_watcher;
         Ok(tick_result)
     }
+}
+
+pub(super) fn scope_cache_key_for_limits(base_key: &str, limits: &DesignLimits) -> String {
+    if *limits == DesignLimits::default() {
+        return base_key.to_owned();
+    }
+    let payload = format!(
+        "limits-v1:{base_key}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
+        limits.max_fig_input_bytes,
+        limits.max_zip_uncompressed_bytes,
+        limits.max_zip_entries,
+        limits.max_kiwi_decompressed_bytes,
+        limits.max_zstd_window_bytes,
+        limits.max_schema_defs,
+        limits.max_node_changes,
+        limits.max_ast_depth,
+        limits.max_nodes,
+        limits.max_artboards,
+        limits.max_image_edge,
+        limits.max_image_decoded_bytes,
+        limits.max_expanded_instances,
+        limits.max_instance_depth,
+        limits.max_render_edge,
+        limits.max_render_pixels,
+        limits.max_peak_request_bytes,
+    );
+    sha256_hex(payload.as_bytes())
+}
+
+pub(super) fn enforce_render_limits_before_raster(
+    doc: &AkDesignDocument,
+    resolved: &ResolvedView,
+    assets: &AssetStore,
+    node_id: Option<&str>,
+    req: &RenderRequest,
+    limits: &DesignLimits,
+) -> DesignResult<()> {
+    if !req.scale.is_finite() || req.scale <= 0.0 {
+        return Err(DesignError::InvalidParams(format!(
+            "invalid raster scale {}: expected finite positive number",
+            req.scale
+        )));
+    }
+    let (_, _, base_w, base_h) = if let Some(raw) = node_id {
+        let target_id = resolve_target_node_id(doc, resolved, raw)?;
+        if let Some(page) = doc.pages.iter().find(|p| p.id == target_id) {
+            compute_page_crop_bounds(doc, resolved, page)
+        } else {
+            let target = resolve_standalone_target(doc, resolved, &target_id)
+                .ok_or_else(|| DesignError::NotFound(format!("node `{target_id}` not found")))?;
+            target.crop_bounds
+        }
+    } else {
+        let page = doc.pages.first().ok_or_else(|| {
+            DesignError::NotFound("document contains no pages to render".to_owned())
+        })?;
+        compute_page_crop_bounds(doc, resolved, page)
+    };
+    let (w, h) = (base_w.max(1.0), base_h.max(1.0));
+    let mut scale = req.scale;
+    if let Some(max_edge) = req.max_edge
+        && max_edge > 0
+    {
+        let raw_max = (w * scale).max(h * scale);
+        if raw_max > max_edge as f32 {
+            scale *= (max_edge as f32) / raw_max;
+        }
+    }
+    let px_w = (w * scale).round().max(1.0) as u32;
+    let px_h = (h * scale).round().max(1.0) as u32;
+    if px_w > limits.max_render_edge || px_h > limits.max_render_edge {
+        return Err(DesignError::LimitExceeded {
+            limit: "MAX_RENDER_EDGE",
+            actual: u64::from(px_w.max(px_h)),
+            max: u64::from(limits.max_render_edge),
+        });
+    }
+    let pixels = u64::from(px_w) * u64::from(px_h);
+    if pixels > limits.max_render_pixels {
+        return Err(DesignError::LimitExceeded {
+            limit: "MAX_RENDER_PIXELS",
+            actual: pixels,
+            max: limits.max_render_pixels,
+        });
+    }
+    if limits.max_image_edge < MAX_IMAGE_EDGE
+        || limits.max_image_decoded_bytes < MAX_IMAGE_DECODED_BYTES
+    {
+        for bytes in assets.blobs.values() {
+            let Ok(reader) = ImageReader::new(Cursor::new(bytes)).with_guessed_format() else {
+                continue;
+            };
+            if !matches!(
+                reader.format(),
+                Some(ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP)
+            ) {
+                continue;
+            }
+            let Ok((img_w, img_h)) = reader.into_dimensions() else {
+                continue;
+            };
+            if img_w == 0 || img_h == 0 {
+                continue;
+            }
+            if img_w > limits.max_image_edge || img_h > limits.max_image_edge {
+                return Err(DesignError::LimitExceeded {
+                    limit: "MAX_IMAGE_EDGE",
+                    actual: u64::from(img_w.max(img_h)),
+                    max: u64::from(limits.max_image_edge),
+                });
+            }
+            let decoded = u64::from(img_w)
+                .checked_mul(u64::from(img_h))
+                .and_then(|p| p.checked_mul(4))
+                .unwrap_or(u64::MAX);
+            if decoded > limits.max_image_decoded_bytes as u64 {
+                return Err(DesignError::LimitExceeded {
+                    limit: "MAX_IMAGE_DECODED_BYTES",
+                    actual: decoded,
+                    max: limits.max_image_decoded_bytes as u64,
+                });
+            }
+        }
+    }
+    Ok(())
 }

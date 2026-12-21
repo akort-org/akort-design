@@ -31,7 +31,8 @@ use super::node_import::{NodeProjectionCtx, project_node_record_from_nc};
 use super::paints::export_node_fills_strokes_effects;
 use super::raw_match::{
     canonicalize_node_for_raw_match, children_raw_positions_valid, match_preserved_stroke_geometry,
-    raw_parent_pos, set_parent_index_on_nc, text_shaping_matches_raw_nc,
+    raw_nc_matches_non_vector_stroke_geometry, raw_parent_pos, set_parent_index_on_nc,
+    text_shaping_matches_raw_nc,
 };
 use super::text::export_node_text_and_derived;
 use super::utf::{
@@ -550,13 +551,22 @@ fn export_node_vector_geometry(
         &vd.path_commands,
         &vd.path_winding_rules,
     )?;
-    let got_stroke = emit_list(
-        "strokeGeometry",
-        &vd.stroke_geometry_blobs,
-        &vd.baked_stroke_paths,
-        &vd.baked_stroke_windings,
-    )?;
-    if !got_stroke && !vd.stroke_path_commands.is_empty() {
+    let allow_stroke_geom = node.kind == NodeKind::Vector
+        || (!node.strokes.is_empty()
+            && raw_nc.is_some_and(|raw| {
+                raw_nc_matches_non_vector_stroke_geometry(raw, node, out_sz.0, out_sz.1)
+            }));
+    let got_stroke = if allow_stroke_geom {
+        emit_list(
+            "strokeGeometry",
+            &vd.stroke_geometry_blobs,
+            &vd.baked_stroke_paths,
+            &vd.baked_stroke_windings,
+        )?
+    } else {
+        false
+    };
+    if allow_stroke_geom && !got_stroke && !vd.stroke_path_commands.is_empty() {
         let tbl = BlobBytesLookup::Table(blobs);
         if let Some((psg, _)) =
             match_preserved_stroke_geometry(raw_nc, tbl, &vd.stroke_path_commands, budget)?

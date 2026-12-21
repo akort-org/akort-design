@@ -86,6 +86,7 @@ pub(super) fn build_node_style(
         Some(ParentFlexContext {
             mode: LayoutMode::Horizontal,
             main_is_hug,
+            ..
         }) => {
             let is_fill_main = eff_h == SizingMode::Fill || node.layout_grow > 0.0;
             if is_fill_main {
@@ -136,6 +137,7 @@ pub(super) fn build_node_style(
         Some(ParentFlexContext {
             mode: LayoutMode::Vertical,
             main_is_hug,
+            ..
         }) => {
             let is_fill_main = eff_v == SizingMode::Fill || node.layout_grow > 0.0;
             if is_fill_main {

@@ -412,13 +412,31 @@ impl<'a> RenderSession<'a> {
                 } else {
                     None
                 };
-                let has_unresized_dashed_stroke = node.strokes.iter().any(|s| {
-                    s.paint.visible && s.paint.opacity > 0.0 && !s.dash_pattern.is_empty()
-                }) && (w - node.width).abs() <= 1e-3
-                    && (h - node.height).abs() <= 1e-3;
+                let has_baked_stroke = node
+                    .vector
+                    .as_ref()
+                    .is_some_and(|v| !v.baked_stroke_paths.is_empty());
+                let non_vector_baked_ok = if resized_vector_stroke_path.is_none()
+                    && node.kind != NodeKind::Vector
+                    && has_baked_stroke
+                    && node.strokes.iter().any(|s| {
+                        s.paint.visible && s.paint.opacity > 0.0 && !s.dash_pattern.is_empty()
+                    })
+                    && (w - node.width).abs() <= 1e-3
+                    && (h - node.height).abs() <= 1e-3
+                    && let Some(preserved) = self.rasterizer.doc.preserved.as_deref()
+                    && let Some(guid) = node
+                        .wire_guid
+                        .or_else(|| preserved.source_to_wire.get(&node.id).copied())
+                    && preserved.has_wire_node(guid)
+                {
+                    self.non_vector_baked_stroke_matches_wire(preserved, guid, node, w, h)?
+                } else {
+                    false
+                };
                 let mut baked_stroke_paths: Option<Vec<(Path, FillRule)>> =
                     if resized_vector_stroke_path.is_none()
-                        && (node.kind == NodeKind::Vector || has_unresized_dashed_stroke)
+                        && (node.kind == NodeKind::Vector || non_vector_baked_ok)
                         && let Some(vec_data) = node.vector.as_ref()
                         && !vec_data.baked_stroke_paths.is_empty()
                     {
@@ -809,6 +827,36 @@ impl<'a> RenderSession<'a> {
             }
         }
         Ok(())
+    }
+
+    fn non_vector_baked_stroke_matches_wire(
+        &mut self,
+        preserved: &crate::ir::PreservedFigData,
+        guid: crate::ir::WireGuid,
+        node: &NodeRecord,
+        w: f32,
+        h: f32,
+    ) -> DesignResult<bool> {
+        let check_once = |session: &mut Self| {
+            let budget = session.budget.clone();
+            let limits = session.rasterizer.limits;
+            match session.ensure_wire_reader()? {
+                Some((reader, schema)) => {
+                    crate::kiwi::convert::non_vector_baked_stroke_matches_wire_with_reader(
+                        reader, schema, preserved, guid, node, w, h, &budget, &limits,
+                    )
+                }
+                None => Ok(false),
+            }
+        };
+        match check_once(self) {
+            Ok(val) => Ok(val),
+            Err(DesignError::LimitExceeded { .. }) if !self.decoded_images.is_empty() => {
+                self.evict_decoded_images_until(usize::MAX, None, None);
+                check_once(self)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     fn decode_resized_vector_stroke_path(

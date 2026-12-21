@@ -9,7 +9,7 @@ mod transforms;
 use std::collections::BTreeMap;
 
 use akort_design::ir::{
-    AutoLayout, ExpandedInstance, LayoutMode, LineHeight, NodeId, NodeKind, NodeRecord,
+    Align, AutoLayout, ExpandedInstance, LayoutMode, LineHeight, NodeId, NodeKind, NodeRecord,
     OccurrenceId, Padding, ResolvedStyleSnapshot, ResolvedView, SizingMode, SourceId,
     TextAutoResize, TextData, TextStyle, VariableCollection, VariableDef, VariableMode,
     VariableType, VariableValue,
@@ -551,4 +551,123 @@ fn structural_instance_beats_sibling_binding_alias_and_merges_bindings() {
     assert_approx(map[&occ_label].y, 8.0, "label.y");
     assert_approx(map[&occ_inst].width, 116.0, "btn.w");
     assert_approx(map[&occ_inst].height, 36.0, "btn.h");
+}
+
+#[test]
+fn f197_empty_hug_keeps_authored_size_when_unstretched_and_stretches_on_cross_axis() {
+    let make_empty_hug = |id: &str, w: f32, h: f32, align_self: Option<Align>| {
+        let mut f = make_frame(id, 0.0, 0.0, w, h, vec![]);
+        f.layout_sizing_h = SizingMode::Hug;
+        f.layout_sizing_v = SizingMode::Hug;
+        f.align_self = align_self;
+        f.auto_layout = Some(AutoLayout {
+            mode: LayoutMode::Vertical,
+            ..Default::default()
+        });
+        f
+    };
+
+    let standalone = make_empty_hug("standalone", 100.0, 100.0, None);
+
+    let mut row_start = make_frame(
+        "row-start",
+        0.0,
+        0.0,
+        200.0,
+        100.0,
+        vec!["child-self-stretch"],
+    );
+    row_start.auto_layout = Some(AutoLayout {
+        mode: LayoutMode::Horizontal,
+        align_items: Align::Start,
+        ..Default::default()
+    });
+    let child_self_stretch = make_empty_hug("child-self-stretch", 40.0, 20.0, Some(Align::Stretch));
+
+    let mut row_stretch = make_frame(
+        "row-stretch",
+        0.0,
+        0.0,
+        200.0,
+        100.0,
+        vec!["child-row-stretch"],
+    );
+    row_stretch.auto_layout = Some(AutoLayout {
+        mode: LayoutMode::Horizontal,
+        align_items: Align::Stretch,
+        ..Default::default()
+    });
+    let child_row_stretch = make_empty_hug("child-row-stretch", 40.0, 20.0, None);
+
+    let mut col_stretch = make_frame(
+        "col-stretch",
+        0.0,
+        0.0,
+        120.0,
+        200.0,
+        vec!["child-col-stretch"],
+    );
+    col_stretch.auto_layout = Some(AutoLayout {
+        mode: LayoutMode::Vertical,
+        align_items: Align::Stretch,
+        ..Default::default()
+    });
+    let child_col_stretch = make_empty_hug("child-col-stretch", 40.0, 20.0, None);
+
+    let doc = make_doc(
+        vec!["standalone", "row-start", "row-stretch", "col-stretch"],
+        vec![
+            standalone,
+            row_start,
+            child_self_stretch,
+            row_stretch,
+            child_row_stretch,
+            col_stretch,
+            child_col_stretch,
+        ],
+    );
+    let map = TaffyLayoutEngine
+        .compute_layout(
+            &doc,
+            &NodeId::new("page-1"),
+            &ResolvedView::default(),
+            &MockTextShaper,
+        )
+        .expect("f197 layout succeeds");
+
+    let standalone_box = map[&OccurrenceId::new("standalone")];
+    assert_approx(standalone_box.width, 100.0, "unstretched empty hug width");
+    assert_approx(standalone_box.height, 100.0, "unstretched empty hug height");
+
+    let self_stretch_box = map[&OccurrenceId::new("child-self-stretch")];
+    assert_approx(
+        self_stretch_box.width,
+        40.0,
+        "align_self stretch main width",
+    );
+    assert_approx(
+        self_stretch_box.height,
+        100.0,
+        "align_self stretch cross height",
+    );
+
+    let row_stretch_box = map[&OccurrenceId::new("child-row-stretch")];
+    assert_approx(row_stretch_box.width, 40.0, "parent row stretch main width");
+    assert_approx(
+        row_stretch_box.height,
+        100.0,
+        "parent row stretch cross height",
+    );
+
+    let col_stretch_box = map[&OccurrenceId::new("child-col-stretch")];
+    assert_approx(
+        col_stretch_box.width,
+        120.0,
+        "parent col stretch cross width",
+    );
+    assert_approx(
+        col_stretch_box.height,
+        20.0,
+        "parent col stretch main height",
+    );
 }

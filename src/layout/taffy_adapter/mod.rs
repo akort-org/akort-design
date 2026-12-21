@@ -19,7 +19,7 @@ use self::style_map::{
 use self::transforms::{measure_taffy_leaf, sanitize_coord, sanitize_non_neg};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    AkDesignDocument, LayoutBox, LayoutMode, LetterSpacing, LineHeight, NodeId, NodeKind,
+    AkDesignDocument, Align, LayoutBox, LayoutMode, LetterSpacing, LineHeight, NodeId, NodeKind,
     NodeRecord, OccurrenceId, ResolvedView, SharedStyle, SizingMode, TextData, TextStyle,
     Transform2D,
 };
@@ -145,9 +145,10 @@ struct ParentFrame {
 }
 
 #[derive(Clone, Copy)]
-struct ParentFlexContext {
-    mode: LayoutMode,
-    main_is_hug: bool,
+pub(super) struct ParentFlexContext {
+    pub(super) mode: LayoutMode,
+    pub(super) main_is_hug: bool,
+    pub(super) cross_is_stretch: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -501,6 +502,7 @@ impl<'a> LayoutContext<'a> {
                 let child_parent_ctx = ParentFlexContext {
                     mode: al.mode,
                     main_is_hug,
+                    cross_is_stretch: al.align_items == Align::Stretch,
                 };
 
                 let mut in_flow_children = Vec::new();
@@ -533,11 +535,29 @@ impl<'a> LayoutContext<'a> {
                 }
 
                 let taffy_id = if child_taffy_ids.is_empty() {
-                    // Empty Hug auto-layout frames in Figma retain their authored non-zero size
-                    // rather than collapsing to padding-only 0x0.
+                    let stretched_h = matches!(
+                        parent_ctx,
+                        Some(ParentFlexContext {
+                            mode: LayoutMode::Vertical,
+                            cross_is_stretch,
+                            ..
+                        }) if node.align_self == Some(Align::Stretch)
+                            || (node.align_self.is_none() && cross_is_stretch)
+                    );
+                    let stretched_v = matches!(
+                        parent_ctx,
+                        Some(ParentFlexContext {
+                            mode: LayoutMode::Horizontal,
+                            cross_is_stretch,
+                            ..
+                        }) if node.align_self == Some(Align::Stretch)
+                            || (node.align_self.is_none() && cross_is_stretch)
+                    );
+                    // Empty Hug auto-layout frames retain authored non-zero size unless cross-axis stretched.
                     if node.layout_sizing_h == SizingMode::Hug
                         && node.layout_grow <= 0.0
                         && style.size.width.is_auto()
+                        && !stretched_h
                         && node.width.is_finite()
                         && node.width > 0.0
                     {
@@ -546,6 +566,7 @@ impl<'a> LayoutContext<'a> {
                     if node.layout_sizing_v == SizingMode::Hug
                         && node.layout_grow <= 0.0
                         && style.size.height.is_auto()
+                        && !stretched_v
                         && node.height.is_finite()
                         && node.height > 0.0
                     {

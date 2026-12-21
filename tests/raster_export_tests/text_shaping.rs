@@ -509,6 +509,77 @@ fn f183_large_layer_blur_renders_without_band_seam_at_row_160() {
 }
 
 #[test]
+fn f183_chained_bg_blur_siblings_fallback_to_1x_without_band_seam_at_row_204() {
+    let shaper = MockTextShaper::new();
+    let assets = MockAssets::new();
+    let icons = MockIcons;
+    let resolved = ResolvedView::default();
+
+    let mut doc = AkDesignDocument::default();
+    let mut root = make_node("bg-blur-frame", NodeKind::Frame, 0.0, 0.0, 1280.0, 800.0);
+    root.is_artboard = true;
+    root.clips_content = true;
+    let mut opaque_band = make_node("opaque-band", NodeKind::Rectangle, 0.0, 0.0, 1280.0, 75.0);
+    opaque_band.fills.push(solid_paint(1.0, 0.0, 0.0, 1.0));
+    let mut blur_a = make_node("bg-blur-a", NodeKind::Rectangle, 0.0, 0.0, 1280.0, 800.0);
+    blur_a.effects.push(Effect {
+        visible: true,
+        blend_mode: BlendMode::Normal,
+        kind: EffectKind::BackgroundBlur { radius: 128.0 },
+    });
+    let mut blur_b = make_node("bg-blur-b", NodeKind::Rectangle, 0.0, 0.0, 1280.0, 800.0);
+    blur_b.effects.push(Effect {
+        visible: true,
+        blend_mode: BlendMode::Normal,
+        kind: EffectKind::BackgroundBlur { radius: 128.0 },
+    });
+    root.children = vec![opaque_band.id.clone(), blur_a.id.clone(), blur_b.id.clone()];
+    for n in [root, opaque_band, blur_a, blur_b] {
+        doc.nodes.insert(n.id.clone(), n);
+    }
+
+    let rasterizer = Rasterizer::new(&doc, &resolved, &assets, &shaper, &icons);
+    let out = rasterizer
+        .render_node(&NodeId::new("bg-blur-frame"), &RasterOptions::default())
+        .expect("render 1280x800 frame with chained 128px background blurs");
+    assert_eq!((out.image.width, out.image.height), (1280, 800));
+    assert!(
+        out.diagnostics
+            .iter()
+            .any(|d| d.code == "SupersampleBudgetFallback"),
+        "expected SupersampleBudgetFallback for chained 128px background blurs, got {:?}",
+        out.diagnostics
+    );
+
+    let ref_opts = RasterOptions {
+        budget: RequestMemoryBudget::new(14 * 1024 * 1024),
+        ..RasterOptions::default()
+    };
+    let ref_1x = rasterizer
+        .render_node(&NodeId::new("bg-blur-frame"), &ref_opts)
+        .expect("render 1x reference with tight budget");
+    assert!(
+        ref_1x
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "SupersampleBudgetFallback"),
+        "expected 1x reference render to use SupersampleBudgetFallback, got {:?}",
+        ref_1x.diagnostics
+    );
+
+    let alpha_at_204 = pixel_at(&out.image, 640, 204)[3];
+    let ref_alpha_at_204 = pixel_at(&ref_1x.image, 640, 204)[3];
+    assert!(
+        alpha_at_204 > 0,
+        "expected non-zero chained background blur alpha at row 204, got {alpha_at_204}"
+    );
+    assert_eq!(
+        alpha_at_204, ref_alpha_at_204,
+        "row 204 alpha ({alpha_at_204}) must match 1x reference ({ref_alpha_at_204})"
+    );
+}
+
+#[test]
 fn f184_nested_isolated_layers_retry_at_1x_on_in_pass_limit_exceeded() {
     let shaper = MockTextShaper::new();
     let assets = MockAssets::new();

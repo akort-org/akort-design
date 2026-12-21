@@ -17,7 +17,10 @@ use super::blob_table::{BlobBytesLookup, push_budgeted_string_pair};
 use super::geometry::decode_commands_blob_with_budget;
 use super::paints::{effect_from_kiwi, paint_from_kiwi, resolve_imported_image_hash};
 use super::text::{text_data_from_nc, text_style_from_nc};
-use super::utf::{color_from_kiwi, guid_from_kiwi, guid_to_kiwi, vector_from_kiwi};
+use super::utf::{
+    color_from_kiwi, guid_from_kiwi, guid_to_kiwi, stroke_align_from_wire, stroke_cap_from_wire,
+    stroke_join_from_wire, vector_from_kiwi,
+};
 use super::variables::import_variable_value;
 
 pub(crate) type MatchedStrokeGeometry = (Vec<(String, u32)>, MemoryReservation);
@@ -102,6 +105,212 @@ pub(crate) fn match_preserved_stroke_geometry_with_reader(
         stroke_path_commands,
         budget,
     )
+}
+
+fn approx_stroke_f32(a: f32, b: f32) -> bool {
+    a.is_finite() && b.is_finite() && (a - b).abs() <= 1e-3
+}
+
+pub(super) fn raw_nc_matches_non_vector_stroke_geometry(
+    raw_nc: &KiwiValue,
+    node: &NodeRecord,
+    w: f32,
+    h: f32,
+) -> bool {
+    let raw_type = raw_nc.field("type").and_then(KiwiValue::as_str);
+    let kind_matches = match node.kind {
+        NodeKind::Ellipse => raw_type == Some("ELLIPSE"),
+        NodeKind::Line => raw_type == Some("LINE"),
+        NodeKind::Polygon => raw_type == Some("REGULAR_POLYGON"),
+        NodeKind::Star => raw_type == Some("STAR"),
+        NodeKind::Frame
+        | NodeKind::Section
+        | NodeKind::Rectangle
+        | NodeKind::RoundedRectangle
+        | NodeKind::Component
+        | NodeKind::ComponentSet
+        | NodeKind::Instance
+        | NodeKind::Image => matches!(
+            raw_type,
+            Some("FRAME" | "SECTION" | "RECTANGLE" | "ROUNDED_RECTANGLE" | "SYMBOL" | "INSTANCE")
+                | None
+        ),
+        _ => false,
+    };
+    let Some((raw_w, raw_h)) = raw_nc.field("size").and_then(vector_from_kiwi) else {
+        return false;
+    };
+    if !kind_matches || !approx_stroke_f32(raw_w, w) || !approx_stroke_f32(raw_h, h) {
+        return false;
+    }
+
+    let f32_or = |key: &str, default: f32| {
+        raw_nc
+            .field(key)
+            .and_then(KiwiValue::as_f32)
+            .filter(|v| v.is_finite())
+            .unwrap_or(default)
+    };
+    let base_r = f32_or("cornerRadius", 0.0);
+    let radii = node.corner_radii;
+    if !approx_stroke_f32(
+        f32_or("rectangleTopLeftCornerRadius", base_r),
+        radii.top_left,
+    ) || !approx_stroke_f32(
+        f32_or("rectangleTopRightCornerRadius", base_r),
+        radii.top_right,
+    ) || !approx_stroke_f32(
+        f32_or("rectangleBottomRightCornerRadius", base_r),
+        radii.bottom_right,
+    ) || !approx_stroke_f32(
+        f32_or("rectangleBottomLeftCornerRadius", base_r),
+        radii.bottom_left,
+    ) || !approx_stroke_f32(f32_or("cornerSmoothing", 0.0), node.corner_smoothing)
+    {
+        return false;
+    }
+
+    match node.kind {
+        NodeKind::Ellipse => {
+            let (rs, re, ri) =
+                raw_nc
+                    .field("arcData")
+                    .map_or((0.0, std::f32::consts::TAU, 0.0), |ad| {
+                        (
+                            ad.field("startingAngle")
+                                .and_then(KiwiValue::as_f32)
+                                .unwrap_or(0.0),
+                            ad.field("endingAngle")
+                                .and_then(KiwiValue::as_f32)
+                                .unwrap_or(std::f32::consts::TAU),
+                            ad.field("innerRadius")
+                                .and_then(KiwiValue::as_f32)
+                                .unwrap_or(0.0),
+                        )
+                    });
+            let (ns, ne, ni) = node
+                .ellipse_arc
+                .map_or((0.0, std::f32::consts::TAU, 0.0), |a| {
+                    (a.start_angle, a.end_angle, a.inner_radius)
+                });
+            if !approx_stroke_f32(rs, ns)
+                || !approx_stroke_f32(re, ne)
+                || !approx_stroke_f32(ri, ni)
+            {
+                return false;
+            }
+        }
+        NodeKind::Polygon => {
+            if raw_nc.field("count").and_then(KiwiValue::as_u32) != node.polygon_sides {
+                return false;
+            }
+        }
+        NodeKind::Star => {
+            let raw_inner = raw_nc
+                .field("starInnerScale")
+                .and_then(KiwiValue::as_f32)
+                .filter(|v| v.is_finite());
+            let inner_ok = match (raw_inner, node.star_inner_radius) {
+                (None, None) => true,
+                (Some(a), Some(b)) => approx_stroke_f32(a, b),
+                _ => false,
+            };
+            if raw_nc.field("count").and_then(KiwiValue::as_u32) != node.polygon_sides || !inner_ok
+            {
+                return false;
+            }
+        }
+        _ => {}
+    }
+
+    let raw_indep_weights = raw_nc
+        .field("borderStrokeWeightsIndependent")
+        .and_then(KiwiValue::as_bool)
+        == Some(true)
+        || [
+            "borderTopWeight",
+            "borderRightWeight",
+            "borderBottomWeight",
+            "borderLeftWeight",
+        ]
+        .iter()
+        .any(|k| raw_nc.field(k).is_some());
+    let weights_ok = match (raw_indep_weights, node.stroke_weights) {
+        (false, None) => true,
+        (true, Some(b)) => {
+            let raw_bw = |k: &str| raw_nc.field(k).and_then(KiwiValue::as_f32).unwrap_or(0.0);
+            approx_stroke_f32(raw_bw("borderTopWeight"), b.top)
+                && approx_stroke_f32(raw_bw("borderRightWeight"), b.right)
+                && approx_stroke_f32(raw_bw("borderBottomWeight"), b.bottom)
+                && approx_stroke_f32(raw_bw("borderLeftWeight"), b.left)
+        }
+        _ => false,
+    };
+    if !weights_ok {
+        return false;
+    }
+
+    let raw_weight = f32_or("strokeWeight", 1.0);
+    let raw_align = stroke_align_from_wire(raw_nc.field("strokeAlign").and_then(KiwiValue::as_str));
+    let raw_cap = stroke_cap_from_wire(raw_nc.field("strokeCap").and_then(KiwiValue::as_str));
+    let raw_join = stroke_join_from_wire(raw_nc.field("strokeJoin").and_then(KiwiValue::as_str));
+    let raw_miter = f32_or("miterLimit", 4.0);
+    let raw_dash: Vec<f32> = raw_nc
+        .field("dashPattern")
+        .and_then(KiwiValue::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(KiwiValue::as_f32)
+                .filter(|v| v.is_finite())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut has_active = false;
+    for stroke in &node.strokes {
+        if !stroke.paint.visible || !stroke.paint.opacity.is_finite() || stroke.paint.opacity <= 0.0
+        {
+            continue;
+        }
+        has_active = true;
+        if !approx_stroke_f32(stroke.weight, raw_weight)
+            || stroke.align != raw_align
+            || stroke.cap != raw_cap
+            || stroke.join != raw_join
+            || !approx_stroke_f32(stroke.miter_limit, raw_miter)
+            || stroke.dash_pattern.len() != raw_dash.len()
+            || !stroke
+                .dash_pattern
+                .iter()
+                .zip(raw_dash.iter())
+                .all(|(&a, &b)| approx_stroke_f32(a, b))
+        {
+            return false;
+        }
+    }
+    has_active
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn non_vector_baked_stroke_matches_wire_with_reader(
+    reader: &WireStoreReader,
+    schema: &KiwiSchema,
+    preserved: &PreservedFigData,
+    guid: WireGuid,
+    node: &NodeRecord,
+    w: f32,
+    h: f32,
+    budget: &RequestMemoryBudget,
+    limits: &DesignLimits,
+) -> DesignResult<bool> {
+    let Some((raw_nc, _nc_res)) =
+        reader.decode_primary_node_change(schema, &preserved.wire_store, guid, budget, limits)?
+    else {
+        return Ok(false);
+    };
+    Ok(raw_nc_matches_non_vector_stroke_geometry(
+        &raw_nc, node, w, h,
+    ))
 }
 
 pub(super) fn normalize_token_ref_for_match(

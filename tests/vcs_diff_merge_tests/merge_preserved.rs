@@ -816,49 +816,68 @@ fn prop_swap_fixture() -> AkDesignDocument {
 
 #[test]
 fn merge_prop_component_swap_honors_descendant_overrides_scoping_and_precedence() {
+    fn card_overrides_mut(doc: &mut AkDesignDocument) -> &mut Vec<InstanceOverride> {
+        &mut doc
+            .nodes
+            .get_mut(&NodeId::new("card-inst"))
+            .expect("card-inst")
+            .instance_overrides
+    }
+
     let base = prop_swap_fixture();
-    validate_document_invariants(&base)
-        .expect("@prop OVERRIDDEN_SYMBOL_ID swap must validate replacement child override");
+    for target_path in ["card-wrap/icon-slot/icon-b-badge", "icon-slot/icon-b-badge"] {
+        let mut doc = base.clone();
+        card_overrides_mut(&mut doc)[1].target_path = target_path.to_owned();
+        validate_document_invariants(&doc)
+            .expect("@prop OVERRIDDEN_SYMBOL_ID swap must validate replacement child override");
 
-    let mut ours = base.clone();
-    ours.nodes
-        .get_mut(&NodeId::new("header"))
-        .expect("header")
-        .width = 1280.0;
-    let mut theirs = base.clone();
-    theirs
-        .nodes
-        .get_mut(&NodeId::new("card-inst"))
-        .expect("card-inst")
-        .instance_overrides[1]
-        .value = OverrideValue::Text("MergedSwapped".to_owned());
+        let mut ours = doc.clone();
+        ours.nodes
+            .get_mut(&NodeId::new("header"))
+            .expect("header")
+            .width = 1280.0;
+        let mut theirs = doc.clone();
+        card_overrides_mut(&mut theirs)[1].value = OverrideValue::Text("MergedSwapped".to_owned());
 
-    let merged = merge_scenes_with_budget_and_limits(
-        &base,
-        &ours,
-        &theirs,
-        &RequestMemoryBudget::default(),
-        &DesignLimits::default(),
-    )
-    .expect("merge with @prop ComponentSwap and replacement-child override must succeed");
-    assert!(merged.conflicts.is_empty());
-    validate_document_invariants(&merged.document).expect("merged doc must satisfy invariants");
-    assert_eq!(
-        merged.document.nodes[&NodeId::new("card-inst")].instance_overrides[1].value,
-        OverrideValue::Text("MergedSwapped".to_owned())
-    );
+        let merged = merge_scenes_with_budget_and_limits(
+            &doc,
+            &ours,
+            &theirs,
+            &RequestMemoryBudget::default(),
+            &DesignLimits::default(),
+        )
+        .expect("merge with @prop ComponentSwap and replacement-child override must succeed");
+        assert!(merged.conflicts.is_empty());
+        validate_document_invariants(&merged.document).expect("merged doc must satisfy invariants");
+        assert_eq!(
+            merged.document.nodes[&NodeId::new("card-inst")].instance_overrides[1].value,
+            OverrideValue::Text("MergedSwapped".to_owned())
+        );
+    }
+
+    for invalid_path in [
+        "card-wrap/icon-slot/icon-a-vec",
+        "icon-slot/icon-a-vec",
+        "card-wrap/icon-slot/nonexistent",
+        "icon-slot/nonexistent",
+    ] {
+        let mut invalid = base.clone();
+        card_overrides_mut(&mut invalid)[1].target_path = invalid_path.to_owned();
+        assert!(
+            matches!(
+                validate_document_invariants(&invalid),
+                Err(DesignError::Validation(_))
+            ),
+            "invalid replacement child target `{invalid_path}` must be rejected"
+        );
+    }
 
     // Outer @prop swap must not leak across a nested instance boundary unless re-targeted.
     let mut leaked = base.clone();
-    leaked
-        .nodes
-        .get_mut(&NodeId::new("card-inst"))
-        .expect("card-inst")
-        .instance_overrides
-        .push(InstanceOverride {
-            target_path: "inner-inst/inner-slot/icon-b-badge".to_owned(),
-            value: OverrideValue::Text("ShouldNotLeak".to_owned()),
-        });
+    card_overrides_mut(&mut leaked).push(InstanceOverride {
+        target_path: "inner-inst/inner-slot/icon-b-badge".to_owned(),
+        value: OverrideValue::Text("ShouldNotLeak".to_owned()),
+    });
     assert!(
         matches!(
             validate_document_invariants(&leaked),
@@ -867,70 +886,59 @@ fn merge_prop_component_swap_honors_descendant_overrides_scoping_and_precedence(
         "outer @prop swap must not leak into nested instance subtree"
     );
 
-    leaked
-        .nodes
-        .get_mut(&NodeId::new("card-inst"))
-        .expect("card-inst")
-        .instance_overrides
-        .insert(
-            1,
-            InstanceOverride {
-                target_path: "inner-inst/@prop:icon_swap".to_owned(),
-                value: OverrideValue::ComponentSwap(NodeId::new("comp-icon-b")),
-            },
-        );
+    card_overrides_mut(&mut leaked).insert(
+        1,
+        InstanceOverride {
+            target_path: "inner-inst/@prop:icon_swap".to_owned(),
+            value: OverrideValue::ComponentSwap(NodeId::new("comp-icon-b")),
+        },
+    );
     validate_document_invariants(&leaked)
         .expect("re-targeted nested @prop swap must validate child inside nested replacement");
 
     // Precedence: later swap in override slice wins between direct path and @prop.
-    let mut direct_wins = base.clone();
-    direct_wins
-        .nodes
-        .get_mut(&NodeId::new("card-inst"))
-        .expect("card-inst")
-        .instance_overrides = vec![
-        InstanceOverride {
-            target_path: "@prop:icon_swap".to_owned(),
-            value: OverrideValue::ComponentSwap(NodeId::new("comp-icon-b")),
-        },
-        InstanceOverride {
-            target_path: "card-wrap/icon-slot".to_owned(),
-            value: OverrideValue::ComponentSwap(NodeId::new("comp-icon-a")),
-        },
-        InstanceOverride {
-            target_path: "card-wrap/icon-slot/icon-b-badge".to_owned(),
-            value: OverrideValue::Text("StaleTarget".to_owned()),
-        },
-    ];
-    assert!(
-        matches!(
-            validate_document_invariants(&direct_wins),
-            Err(DesignError::Validation(_))
-        ),
-        "later direct ComponentSwap to IconA must override earlier @prop swap to IconB"
-    );
+    for target_path in ["card-wrap/icon-slot/icon-b-badge", "icon-slot/icon-b-badge"] {
+        let mut direct_wins = base.clone();
+        *card_overrides_mut(&mut direct_wins) = vec![
+            InstanceOverride {
+                target_path: "@prop:icon_swap".to_owned(),
+                value: OverrideValue::ComponentSwap(NodeId::new("comp-icon-b")),
+            },
+            InstanceOverride {
+                target_path: "card-wrap/icon-slot".to_owned(),
+                value: OverrideValue::ComponentSwap(NodeId::new("comp-icon-a")),
+            },
+            InstanceOverride {
+                target_path: target_path.to_owned(),
+                value: OverrideValue::Text("StaleTarget".to_owned()),
+            },
+        ];
+        assert!(
+            matches!(
+                validate_document_invariants(&direct_wins),
+                Err(DesignError::Validation(_))
+            ),
+            "later direct swap to IconA must override earlier @prop swap for `{target_path}`"
+        );
 
-    let mut prop_wins = base;
-    prop_wins
-        .nodes
-        .get_mut(&NodeId::new("card-inst"))
-        .expect("card-inst")
-        .instance_overrides = vec![
-        InstanceOverride {
-            target_path: "card-wrap/icon-slot".to_owned(),
-            value: OverrideValue::ComponentSwap(NodeId::new("comp-icon-a")),
-        },
-        InstanceOverride {
-            target_path: "@prop:icon_swap".to_owned(),
-            value: OverrideValue::ComponentSwap(NodeId::new("comp-icon-b")),
-        },
-        InstanceOverride {
-            target_path: "card-wrap/icon-slot/icon-b-badge".to_owned(),
-            value: OverrideValue::Text("PropWins".to_owned()),
-        },
-    ];
-    validate_document_invariants(&prop_wins)
-        .expect("later @prop ComponentSwap to IconB must override earlier direct swap to IconA");
+        let mut prop_wins = base.clone();
+        *card_overrides_mut(&mut prop_wins) = vec![
+            InstanceOverride {
+                target_path: "card-wrap/icon-slot".to_owned(),
+                value: OverrideValue::ComponentSwap(NodeId::new("comp-icon-a")),
+            },
+            InstanceOverride {
+                target_path: "@prop:icon_swap".to_owned(),
+                value: OverrideValue::ComponentSwap(NodeId::new("comp-icon-b")),
+            },
+            InstanceOverride {
+                target_path: target_path.to_owned(),
+                value: OverrideValue::Text("PropWins".to_owned()),
+            },
+        ];
+        validate_document_invariants(&prop_wins)
+            .expect("later @prop swap to IconB must override earlier direct swap");
+    }
 }
 
 #[test]

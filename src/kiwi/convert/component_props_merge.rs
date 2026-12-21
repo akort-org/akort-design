@@ -328,9 +328,9 @@ fn merge_matched_assignment(raw_entry: &K, mod_entry: &K, unchanged: bool) -> K 
     K::Object(out)
 }
 
-fn merge_assignment_arrays(
+fn merge_assignment_arrays<'a>(
     modeled: Vec<K>,
-    raw_entries: &[K],
+    raw_entries: impl IntoIterator<Item = &'a K>,
     def_to_canonical: &BTreeMap<String, String>,
 ) -> Vec<K> {
     let mut mod_slots: Vec<Option<K>> = modeled.into_iter().map(Some).collect();
@@ -343,8 +343,9 @@ fn merge_assignment_arrays(
         }
     }
 
-    let mut out = Vec::with_capacity(raw_entries.len().max(mod_slots.len()));
-    for raw_entry in raw_entries {
+    let raw_iter = raw_entries.into_iter();
+    let mut out = Vec::with_capacity(raw_iter.size_hint().0.max(mod_slots.len()));
+    for raw_entry in raw_iter {
         let raw_cid = entry_canon_def_id(raw_entry, def_to_canonical);
         let raw_val = extract_modeled_assign_value(raw_entry);
         let matched_idx = raw_cid.and_then(|cid| by_def.get_mut(&cid)?.pop_front());
@@ -366,13 +367,40 @@ fn merge_assignment_arrays(
     out
 }
 
+fn symbol_override_guid_path_iter(ov: &K) -> impl Iterator<Item = WireGuid> {
+    ov.field("guidPath")
+        .and_then(|g| g.field("guids"))
+        .and_then(K::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(vguid)
+}
+
+fn is_empty_symbol_override_guid_path(ov: &K) -> bool {
+    symbol_override_guid_path_iter(ov).next().is_none()
+}
+
 fn symbol_override_guid_path(ov: &K) -> Option<Vec<WireGuid>> {
-    let guids = ov.field("guidPath")?.field("guids")?.as_array()?;
-    let mut path = Vec::with_capacity(guids.len());
-    for g in guids {
-        path.push(vguid(g)?);
-    }
-    Some(path)
+    let path: Vec<WireGuid> = symbol_override_guid_path_iter(ov).collect();
+    (!path.is_empty()).then_some(path)
+}
+
+fn raw_top_prop_assignments(raw: &K) -> impl Iterator<Item = &K> {
+    let direct = raw
+        .field("componentPropAssignments")
+        .and_then(K::as_array)
+        .into_iter()
+        .flatten();
+    let from_empty_overrides = raw
+        .field("symbolData")
+        .and_then(|sd| sd.field("symbolOverrides"))
+        .and_then(K::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|ov| is_empty_symbol_override_guid_path(ov))
+        .filter_map(|ov| ov.field("componentPropAssignments").and_then(K::as_array))
+        .flatten();
+    direct.chain(from_empty_overrides)
 }
 
 fn merge_symbol_overrides_assignments(
@@ -415,6 +443,10 @@ fn merge_symbol_overrides_assignments(
 
     let mut merged_ovs = Vec::with_capacity(raw_ovs.len().max(mod_slots.len()));
     for raw_ov in raw_ovs {
+        // Empty-guidPath assignments are flattened on import and reconciled at top level.
+        if is_empty_symbol_override_guid_path(raw_ov) {
+            continue;
+        }
         let raw_assigns = raw_ov
             .field("componentPropAssignments")
             .and_then(K::as_array);
@@ -480,9 +512,8 @@ pub(super) fn merge_raw_component_prop_assignments(
     let Some(raw) = raw_ref else {
         return Ok(());
     };
-    if let Some(raw_assigns) = raw.field("componentPropAssignments").and_then(K::as_array)
-        && !raw_assigns.is_empty()
-    {
+    let mut raw_assigns = raw_top_prop_assignments(raw).peekable();
+    if raw_assigns.peek().is_some() {
         let prev_bytes = nc
             .get("componentPropAssignments")
             .map_or(0, estimate_kiwi_value_bytes);

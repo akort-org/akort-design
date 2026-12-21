@@ -794,3 +794,153 @@ fn f193_size_and_opacity_overrides_win_over_component_variable_bindings() {
         assert!((mat_def.opacity - 0.25).abs() < 1e-4);
     }
 }
+
+#[test]
+fn f196_edited_dashed_frame_stroke_ignores_and_omits_stale_baked_outline() {
+    use akort_design::assets::WorkspaceAssetStore;
+    use akort_design::fixtures::KIWI_SCHEMA_BIN;
+    use akort_design::kiwi::{
+        FIG_KIWI_DEFAULT_VERSION, FigContainerKind, KiwiValue as K, compile_fig_with_budget,
+        decode_binary_schema, encode_fig_container, encode_message, import_fig_with_budget,
+    };
+    use akort_design::raster::{RasterOptions, Rasterizer};
+
+    let (u, f, en) = (K::Uint, K::Float, K::enum_named);
+    let st = |s: &str| K::String(s.into());
+    let kv = |e: Vec<(&str, K)>| K::Object(e.into_iter().map(|(k, v)| (k.to_owned(), v)).collect());
+    let g = |a, b| kv(vec![("sessionID", u(a)), ("localID", u(b))]);
+    let pi = |a, b| kv(vec![("guid", g(a, b)), ("position", st("!"))]);
+    let nc = |a, b, ty, nm| {
+        vec![
+            ("guid", g(a, b)),
+            ("phase", en("CREATED")),
+            ("type", en(ty)),
+            ("name", st(nm)),
+        ]
+    };
+    let blue = kv(vec![
+        ("type", en("SOLID")),
+        ("opacity", f(1.0)),
+        (
+            "color",
+            kv(vec![
+                ("r", f(0.0)),
+                ("g", f(0.0)),
+                ("b", f(1.0)),
+                ("a", f(1.0)),
+            ]),
+        ),
+    ]);
+    // Centered marker rectangle (40..60, 20..40) distinguishes baked outline from perimeter stroke.
+    let mut marker = Vec::with_capacity(37);
+    for (op, x, y) in [
+        (1_u8, 40.0_f32, 20.0_f32),
+        (2, 60.0, 20.0),
+        (2, 60.0, 40.0),
+        (2, 40.0, 40.0),
+    ] {
+        marker.push(op);
+        marker.extend_from_slice(&x.to_le_bytes());
+        marker.extend_from_slice(&y.to_le_bytes());
+    }
+    marker.push(0);
+
+    let mut page = nc(1, 1, "CANVAS", "Page");
+    page.push(("parentIndex", pi(0, 0)));
+    let mut card = nc(1, 2, "FRAME", "DashedCard");
+    let sg = kv(vec![("windingRule", en("NONZERO")), ("commandsBlob", u(0))]);
+    card.extend([
+        ("parentIndex", pi(1, 1)),
+        ("size", kv(vec![("x", f(100.0)), ("y", f(60.0))])),
+        ("cornerRadius", f(8.0)),
+        ("strokePaints", K::Array(vec![blue])),
+        ("strokeWeight", f(2.0)),
+        ("strokeAlign", en("INSIDE")),
+        ("dashPattern", K::Array(vec![f(4.0), f(4.0)])),
+        ("strokeGeometry", K::Array(vec![sg])),
+    ]);
+    let ncs = K::Array(vec![kv(nc(0, 0, "DOCUMENT", "Doc")), kv(page), kv(card)]);
+    let blobs = K::Array(vec![kv(vec![("bytes", K::Bytes(marker))])]);
+    let msg = kv(vec![
+        ("type", en("NODE_CHANGES")),
+        ("sessionID", u(0)),
+        ("ackID", u(0)),
+        ("blobs", blobs),
+        ("nodeChanges", ncs),
+    ]);
+    let schema = decode_binary_schema(KIWI_SCHEMA_BIN).unwrap();
+    let raw_msg = encode_message(&schema, "Message", &msg).unwrap();
+    let kind = FigContainerKind::Design;
+    let fig_bytes =
+        encode_fig_container(kind, FIG_KIWI_DEFAULT_VERSION, KIWI_SCHEMA_BIN, &raw_msg).unwrap();
+
+    let mem = Rmb::default();
+    let (base_doc, base_assets) = import_fig_with_budget(&fig_bytes, &mem).unwrap();
+    let find_card = |d: &AkDesignDocument| {
+        d.nodes
+            .values()
+            .find(|n| n.name == "DashedCard")
+            .unwrap()
+            .id
+            .clone()
+    };
+    let card_id = find_card(&base_doc);
+    let base_vd = base_doc.nodes[&card_id].vector.as_ref().unwrap();
+    assert_eq!(base_vd.baked_stroke_paths.len(), 1);
+
+    let ws = TempDir::new().unwrap();
+    let eng = DesignEngine::new(ws.path()).unwrap();
+    let render_card = |doc: &AkDesignDocument, id: &NodeId| -> RgbaImage {
+        let resolved = eng.resolve_linked_view(doc, None, None).unwrap();
+        let store = WorkspaceAssetStore::new();
+        let rast =
+            Rasterizer::new_with_cosmic_shaper(doc, &resolved, &store, eng.shaper(), eng.icons());
+        rast.render_node(id, &RasterOptions::default())
+            .unwrap()
+            .image
+    };
+    let is_blue = |c: [u8; 4]| c[2] > 200 && c[0] < 40 && c[3] > 200;
+    let top_blue = |im: &RgbaImage, y_off: u32| -> usize {
+        let (dx, dy) = ((im.width - 100) / 2, (im.height - 60) / 2);
+        (12..88)
+            .filter(|&x| is_blue(px(im, dx + x, dy + y_off)))
+            .count()
+    };
+    let center = |im: &RgbaImage| -> [u8; 4] {
+        px(im, (im.width - 100) / 2 + 50, (im.height - 60) / 2 + 30)
+    };
+
+    // Unmodified imported dashed frame retains and renders its baked stroke paths.
+    let orig_im = render_card(&base_doc, &card_id);
+    assert!(is_blue(center(&orig_im)), "unmodified must use baked path");
+    assert_eq!(top_blue(&orig_im, 1), 0);
+
+    // Editing dash_pattern or stroke.weight invalidates baked paths on direct render and compiled .fig.
+    let edit_dash: fn(&mut Stroke) = |s| s.dash_pattern = vec![40.0, 2.0];
+    let edit_weight: fn(&mut Stroke) = |s| s.weight = 8.0;
+    for (label, mutate, check_y, min_px) in [
+        ("dash_pattern", edit_dash, 1_u32, 50_usize),
+        ("stroke.weight", edit_weight, 5_u32, 20_usize),
+    ] {
+        let mut edited = base_doc.clone();
+        mutate(&mut edited.nodes.get_mut(&card_id).unwrap().strokes[0]);
+        let direct_im = render_card(&edited, &card_id);
+        assert_eq!(center(&direct_im)[3], 0, "{label}: stale outline reused");
+        assert!(top_blue(&direct_im, check_y) > min_px, "{label}: no stroke");
+
+        let fig = compile_fig_with_budget(&edited, &base_assets, None, &mem).unwrap();
+        let (reimp, _) = import_fig_with_budget(&fig, &mem).unwrap();
+        let rid = find_card(&reimp);
+        let has_baked = reimp.nodes[&rid]
+            .vector
+            .as_ref()
+            .is_some_and(|v| !v.baked_stroke_paths.is_empty());
+        assert!(
+            !has_baked,
+            "{label}: compiled .fig kept stale strokeGeometry"
+        );
+        let reimp_im = render_card(&reimp, &rid);
+        assert_eq!(center(&reimp_im)[3], 0, "{label}: reimp reused outline");
+        assert!(top_blue(&reimp_im, check_y) > min_px, "{label}: reimp miss");
+    }
+}

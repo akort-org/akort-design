@@ -1,11 +1,11 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use tiny_skia::{Mask, Pixmap, Point, PremultipliedColorU8, Transform};
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    AkDesignDocument, CapabilityDiagnostic, ColorRgba, EffectKind, NodeId, OccurrenceId,
-    ResolvedView,
+    AkDesignDocument, BlendMode, CapabilityDiagnostic, ColorRgba, EffectKind, MaskKind, NodeId,
+    NodeKind, OccurrenceId, ResolvedView,
 };
 use crate::layout::{ResolvedOccurrence, resolve_occurrence, resolve_root_occurrence};
 use crate::limits::{MAX_RENDER_EDGE, MAX_RENDER_PIXELS, RequestMemoryBudget};
@@ -13,7 +13,9 @@ use crate::limits::{MAX_RENDER_EDGE, MAX_RENDER_PIXELS, RequestMemoryBudget};
 use super::effects::clamp_effect_sigma;
 use super::surface::{alloc_budgeted_pixmap, compute_surface_size, finalize_raster_output};
 use super::transforms::subtree_has_unbounded_ink;
-use super::{RasterOptions, RasterOutput, Rasterizer, RenderSession, paint};
+use super::{
+    RasterOptions, RasterOutput, Rasterizer, RenderSession, is_active_sibling_mask, paint,
+};
 
 const SS_BAND_CAP_BYTES: usize = 6 * 1024 * 1024;
 const SS_MIN_BAND_H: u32 = 16;
@@ -69,7 +71,7 @@ struct HaloWalker<'a> {
     resolved: &'a ResolvedView,
     eff_scale: f32,
     visiting: BTreeSet<OccurrenceId>,
-    memo: BTreeMap<OccurrenceId, f64>,
+    max_reach_2x: f64,
 }
 
 impl<'a> HaloWalker<'a> {
@@ -79,14 +81,78 @@ impl<'a> HaloWalker<'a> {
             resolved,
             eff_scale,
             visiting: BTreeSet::new(),
-            memo: BTreeMap::new(),
+            max_reach_2x: 0.0,
         }
     }
 
-    fn walk(&mut self, occ_id: &OccurrenceId, source_id: &NodeId, depth: usize) -> f64 {
-        if let Some(&cached) = self.memo.get(occ_id) {
-            return cached;
+    fn walk_children(
+        &mut self,
+        ordered: &[(OccurrenceId, NodeId)],
+        mut canvas_reach_2x: f64,
+        depth: usize,
+    ) -> f64 {
+        let mut produced_reach_2x: f64 = 0.0;
+        let mut idx = 0;
+        while idx < ordered.len() {
+            let (ref child_occ, ref child_src) = ordered[idx];
+            let Some(child_resolved) =
+                resolve_occurrence(self.doc, self.resolved, child_occ, child_src)
+            else {
+                idx += 1;
+                continue;
+            };
+            let child_node = child_resolved.node.as_ref();
+            if !child_node.visible {
+                idx += 1;
+                continue;
+            }
+            if is_active_sibling_mask(child_node) {
+                let mask_kind = child_node.mask_kind.unwrap_or(MaskKind::Alpha);
+                let mask_reach_2x = if mask_kind == MaskKind::Vector {
+                    0.0
+                } else {
+                    self.walk_node(child_occ, child_src, 0.0, depth)
+                };
+                let mut group_canvas_reach_2x: f64 = 0.0;
+                let mut group_produced_2x: f64 = mask_reach_2x;
+                idx += 1;
+                while idx < ordered.len() {
+                    let (ref next_occ, ref next_src) = ordered[idx];
+                    let next_is_mask =
+                        resolve_occurrence(self.doc, self.resolved, next_occ, next_src)
+                            .is_some_and(|o| is_active_sibling_mask(&o.node));
+                    if next_is_mask {
+                        break;
+                    }
+                    let next_out = self.walk_node(next_occ, next_src, group_canvas_reach_2x, depth);
+                    group_canvas_reach_2x = group_canvas_reach_2x.max(next_out);
+                    group_produced_2x = group_produced_2x.max(next_out);
+                    idx += 1;
+                }
+                self.max_reach_2x = self.max_reach_2x.max(group_produced_2x);
+                canvas_reach_2x = canvas_reach_2x.max(group_produced_2x);
+                produced_reach_2x = produced_reach_2x.max(group_produced_2x);
+                continue;
+            }
+            if child_node.opacity <= 0.0 {
+                idx += 1;
+                continue;
+            }
+            let child_out = self.walk_node(child_occ, child_src, canvas_reach_2x, depth);
+            canvas_reach_2x = canvas_reach_2x.max(child_out);
+            produced_reach_2x = produced_reach_2x.max(child_out);
+            idx += 1;
         }
+        produced_reach_2x
+    }
+
+    fn walk_node(
+        &mut self,
+        occ_id: &OccurrenceId,
+        source_id: &NodeId,
+        canvas_reach_2x: f64,
+        depth: usize,
+    ) -> f64 {
         if depth >= MAX_HALO_WALK_DEPTH || !self.visiting.insert(occ_id.clone()) {
             return 0.0;
         }
@@ -98,10 +164,10 @@ impl<'a> HaloWalker<'a> {
         let node = resolved_occ.node.as_ref();
         if !node.visible || node.opacity <= 0.0 {
             self.visiting.remove(occ_id);
-            self.memo.insert(occ_id.clone(), 0.0);
             return 0.0;
         }
 
+        let mut has_layer_blur = false;
         let mut own_layer_blur_2x: f64 = 0.0;
         let mut own_bg_blur_2x: f64 = 0.0;
         let mut own_shadow_2x: f64 = 0.0;
@@ -111,6 +177,9 @@ impl<'a> HaloWalker<'a> {
             }
             match effect.kind {
                 EffectKind::LayerBlur { radius } => {
+                    if radius.is_finite() && radius > 0.0 {
+                        has_layer_blur = true;
+                    }
                     own_layer_blur_2x =
                         own_layer_blur_2x.max(blur_reach_2x(radius, self.eff_scale));
                 }
@@ -140,16 +209,52 @@ impl<'a> HaloWalker<'a> {
             }
         }
 
-        let mut max_child_reach_2x: f64 = 0.0;
-        for (child_occ, child_src) in &resolved_occ.children {
-            let child_reach = self.walk(child_occ, child_src, depth + 1);
-            max_child_reach_2x = max_child_reach_2x.max(child_reach);
+        let bg_dep_2x = if own_bg_blur_2x > 0.0 {
+            canvas_reach_2x + own_bg_blur_2x
+        } else {
+            0.0
+        };
+        let has_children = !resolved_occ.children.is_empty();
+        let is_passthrough_branch = node.blend_mode == BlendMode::PassThrough
+            && (has_layer_blur || (node.opacity - 1.0).abs() > 1e-4);
+        let is_isolated_layer = !is_passthrough_branch
+            && (has_layer_blur
+                || (node.opacity - 1.0).abs() > 1e-4
+                || match node.blend_mode {
+                    BlendMode::PassThrough => false,
+                    BlendMode::Normal => has_children,
+                    _ => true,
+                });
+        let is_boolean_op = node.kind == NodeKind::BooleanOperation;
+        let reverse = node
+            .auto_layout
+            .as_ref()
+            .is_some_and(|al| al.reverse_z_index);
+
+        let mut children = resolved_occ.children;
+        let mut children_produced_2x: f64 = 0.0;
+        if !is_boolean_op && !children.is_empty() {
+            if reverse {
+                children.reverse();
+            }
+            let child_canvas_in_2x = if is_isolated_layer {
+                own_shadow_2x
+            } else {
+                canvas_reach_2x.max(bg_dep_2x).max(own_shadow_2x)
+            };
+            children_produced_2x = self.walk_children(&children, child_canvas_in_2x, depth + 1);
         }
 
+        let node_out_reach_2x = if is_isolated_layer {
+            let layer_reach_2x = own_shadow_2x.max(children_produced_2x) + own_layer_blur_2x;
+            bg_dep_2x.max(layer_reach_2x)
+        } else {
+            let content_produced_2x = bg_dep_2x.max(own_shadow_2x).max(children_produced_2x);
+            content_produced_2x + own_layer_blur_2x
+        };
+        self.max_reach_2x = self.max_reach_2x.max(node_out_reach_2x);
         self.visiting.remove(occ_id);
-        let total = own_layer_blur_2x + own_bg_blur_2x.max(own_shadow_2x).max(max_child_reach_2x);
-        self.memo.insert(occ_id.clone(), total);
-        total
+        node_out_reach_2x
     }
 }
 
@@ -230,20 +335,21 @@ pub(super) fn compute_supersample_halo_pad(
         return 0;
     }
     let mut walker = HaloWalker::new(doc, resolved, eff_scale);
-    let mut max_reach_2x: f64 = 0.0;
     match roots {
+        Some([(occ_id, source_id)]) => {
+            walker.walk_node(occ_id, source_id, 0.0, 0);
+        }
         Some(slice) => {
-            for (occ_id, source_id) in slice {
-                max_reach_2x = max_reach_2x.max(walker.walk(occ_id, source_id, 0));
-            }
+            walker.walk_children(slice, 0.0, 0);
         }
         None => {
-            for (occ_id, source_id) in discover_effective_scene_roots(doc, resolved) {
-                max_reach_2x = max_reach_2x.max(walker.walk(&occ_id, &source_id, 0));
-            }
+            let discovered = discover_effective_scene_roots(doc, resolved);
+            walker.walk_children(&discovered, 0.0, 0);
         }
     }
-    (max_reach_2x / 2.0).ceil().clamp(0.0, f64::from(u32::MAX)) as u32
+    (walker.max_reach_2x / 2.0)
+        .ceil()
+        .clamp(0.0, f64::from(u32::MAX)) as u32
 }
 
 pub(super) fn plan_banded_supersample(
@@ -579,7 +685,7 @@ impl<'a> RenderSession<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::{BlendMode, Effect, ExpandedInstance, NodeKind, NodeRecord};
+    use crate::ir::{AutoLayout, Effect, ExpandedInstance, NodeRecord};
 
     fn make_rect(id: &str, effects: Vec<Effect>) -> NodeRecord {
         NodeRecord {
@@ -598,6 +704,14 @@ mod tests {
             visible: true,
             blend_mode: BlendMode::Normal,
             kind: EffectKind::LayerBlur { radius },
+        }
+    }
+
+    fn bg_blur(radius: f32) -> Effect {
+        Effect {
+            visible: true,
+            blend_mode: BlendMode::Normal,
+            kind: EffectKind::BackgroundBlur { radius },
         }
     }
 
@@ -715,6 +829,128 @@ mod tests {
         assert_eq!(
             plan_banded_supersample(&doc, &resolved, None, &budget, over_w, 128, 2.5),
             SupersamplePlan::Inactive
+        );
+    }
+
+    #[test]
+    fn f183_chained_bg_blur_siblings_accumulate_and_respect_reverse_z_index() {
+        let mut doc = AkDesignDocument::default();
+        let mut root = make_rect("root", Vec::new());
+        root.kind = NodeKind::Frame;
+        let b1 = make_rect("b1", vec![bg_blur(128.0)]);
+        let b2 = make_rect("b2", vec![bg_blur(128.0)]);
+        root.children = vec![b1.id.clone(), b2.id.clone()];
+        doc.nodes.insert(root.id.clone(), root);
+        doc.nodes.insert(b1.id.clone(), b1);
+        doc.nodes.insert(b2.id.clone(), b2);
+
+        let resolved = ResolvedView::default();
+        let budget = RequestMemoryBudget::default();
+        assert_eq!(
+            compute_supersample_halo_pad(&doc, &resolved, None, 1.0),
+            256
+        );
+        assert!(matches!(
+            plan_banded_supersample(&doc, &resolved, None, &budget, 1280, 800, 1.0),
+            SupersamplePlan::BudgetFallback { .. }
+        ));
+
+        let mut rev_doc = AkDesignDocument::default();
+        let mut rev_root = make_rect("rev-root", Vec::new());
+        rev_root.kind = NodeKind::Frame;
+        let bg = make_rect("bg", vec![bg_blur(128.0)]);
+        let lb = make_rect("lb", vec![layer_blur(128.0)]);
+        rev_root.children = vec![bg.id.clone(), lb.id.clone()];
+        rev_doc.nodes.insert(rev_root.id.clone(), rev_root);
+        rev_doc.nodes.insert(bg.id.clone(), bg);
+        rev_doc.nodes.insert(lb.id.clone(), lb);
+        assert_eq!(
+            compute_supersample_halo_pad(&rev_doc, &resolved, None, 1.0),
+            128
+        );
+        rev_doc
+            .nodes
+            .get_mut(&NodeId::new("rev-root"))
+            .expect("rev-root exists")
+            .auto_layout = Some(AutoLayout {
+            reverse_z_index: true,
+            ..AutoLayout::default()
+        });
+        assert_eq!(
+            compute_supersample_halo_pad(&rev_doc, &resolved, None, 1.0),
+            256
+        );
+    }
+
+    #[test]
+    fn f183_isolation_boundaries_and_non_bg_siblings_preserve_banded_2x() {
+        let resolved = ResolvedView::default();
+        let budget = RequestMemoryBudget::default();
+
+        let mut sib_lb_doc = AkDesignDocument::default();
+        let mut root = make_rect("lb-root", Vec::new());
+        root.kind = NodeKind::Frame;
+        let l1 = make_rect("l1", vec![layer_blur(128.0)]);
+        let l2 = make_rect("l2", vec![layer_blur(128.0)]);
+        let l3 = make_rect("l3", vec![layer_blur(128.0)]);
+        root.children = vec![l1.id.clone(), l2.id.clone(), l3.id.clone()];
+        sib_lb_doc.nodes.insert(root.id.clone(), root);
+        for n in [l1, l2, l3] {
+            sib_lb_doc.nodes.insert(n.id.clone(), n);
+        }
+        assert_eq!(
+            compute_supersample_halo_pad(&sib_lb_doc, &resolved, None, 1.0),
+            128
+        );
+        assert!(matches!(
+            plan_banded_supersample(&sib_lb_doc, &resolved, None, &budget, 1280, 800, 1.0),
+            SupersamplePlan::Active {
+                pad: 128,
+                multi_band: true,
+                ..
+            }
+        ));
+
+        let mut iso_doc = AkDesignDocument::default();
+        let mut outer = make_rect("outer", Vec::new());
+        outer.kind = NodeKind::Frame;
+        let prev = make_rect("prev", vec![layer_blur(128.0)]);
+        let mut group = make_rect("group", Vec::new());
+        group.kind = NodeKind::Frame;
+        let inner_bg = make_rect("inner-bg", vec![bg_blur(128.0)]);
+        group.children = vec![inner_bg.id.clone()];
+        outer.children = vec![prev.id.clone(), group.id.clone()];
+        for n in [outer, prev, group, inner_bg] {
+            iso_doc.nodes.insert(n.id.clone(), n);
+        }
+        assert_eq!(
+            compute_supersample_halo_pad(&iso_doc, &resolved, None, 1.0),
+            256
+        );
+        iso_doc
+            .nodes
+            .get_mut(&NodeId::new("group"))
+            .expect("group exists")
+            .blend_mode = BlendMode::Normal;
+        assert_eq!(
+            compute_supersample_halo_pad(&iso_doc, &resolved, None, 1.0),
+            128
+        );
+
+        let multi_roots = [
+            (OccurrenceId::new("r1"), NodeId::new("r1")),
+            (OccurrenceId::new("r2"), NodeId::new("r2")),
+        ];
+        let mut root_doc = AkDesignDocument::default();
+        root_doc
+            .nodes
+            .insert(NodeId::new("r1"), make_rect("r1", vec![bg_blur(128.0)]));
+        root_doc
+            .nodes
+            .insert(NodeId::new("r2"), make_rect("r2", vec![bg_blur(128.0)]));
+        assert_eq!(
+            compute_supersample_halo_pad(&root_doc, &resolved, Some(&multi_roots), 1.0),
+            256
         );
     }
 }

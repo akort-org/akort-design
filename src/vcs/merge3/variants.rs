@@ -288,6 +288,32 @@ pub(super) fn resolve_instance_target_component<'a>(
     }
 }
 
+fn collect_override_root_targets<'a>(
+    doc: &'a AkDesignDocument,
+    comp: &'a NodeRecord,
+) -> Vec<&'a NodeRecord> {
+    let mut targets = Vec::new();
+    let mut stack: Vec<(&NodeId, bool)> = comp.children.iter().map(|cid| (cid, true)).collect();
+    let mut seen: BTreeSet<&NodeId> = BTreeSet::new();
+    while let Some((nid, is_direct)) = stack.pop() {
+        if !seen.insert(nid) {
+            continue;
+        }
+        let Some(node) = doc.nodes.get(nid) else {
+            continue;
+        };
+        if is_direct || node.kind == NodeKind::Instance {
+            targets.push(node);
+        }
+        if node.kind != NodeKind::Instance {
+            for child_id in &node.children {
+                stack.push((child_id, false));
+            }
+        }
+    }
+    targets
+}
+
 pub(super) fn collect_relevant_property_overrides(
     doc: &AkDesignDocument,
     comp: &NodeRecord,
@@ -297,12 +323,8 @@ pub(super) fn collect_relevant_property_overrides(
     if local_overrides.is_empty() && outer_overrides.is_empty() {
         return Vec::new();
     }
-    let direct_children: Vec<&NodeRecord> = comp
-        .children
-        .iter()
-        .filter_map(|cid| doc.nodes.get(cid))
-        .collect();
-    if direct_children.is_empty() {
+    let root_targets = collect_override_root_targets(doc, comp);
+    if root_targets.is_empty() {
         return Vec::new();
     }
     let mut relevant = Vec::new();
@@ -331,14 +353,36 @@ pub(super) fn collect_relevant_property_overrides(
             .target_path
             .split_once('/')
             .map_or(ov.target_path.as_str(), |(first, _)| first);
-        if direct_children
+        if root_targets
             .iter()
-            .any(|child| node_matches_override_segment(child, first_seg))
+            .any(|target| node_matches_override_segment(target, first_seg))
         {
             relevant.push(ov.clone());
         }
     }
     relevant
+}
+
+fn canonical_override_entry(ov: &InstanceOverride) -> Option<(String, String)> {
+    match &ov.value {
+        OverrideValue::Property(val) => {
+            let mut norm = val.clone();
+            norm.normalize();
+            let serialized = serde_json::to_string(&norm).unwrap_or_default();
+            Some((ov.target_path.clone(), serialized))
+        }
+        OverrideValue::ComponentSwap(id) => {
+            Some((ov.target_path.clone(), format!("component:{id}")))
+        }
+        OverrideValue::Text(_)
+        | OverrideValue::Icon(_)
+        | OverrideValue::ImageAsset(_)
+        | OverrideValue::Visible(_)
+        | OverrideValue::Fills(_)
+        | OverrideValue::StrokePaints(_)
+        | OverrideValue::Opacity(_)
+        | OverrideValue::Size { .. } => None,
+    }
 }
 
 pub(super) fn canonical_property_override_key(
@@ -349,26 +393,159 @@ pub(super) fn canonical_property_override_key(
     }
     overrides
         .iter()
-        .filter_map(|ov| match &ov.value {
-            OverrideValue::Property(val) => {
-                let mut norm = val.clone();
-                norm.normalize();
-                let serialized = serde_json::to_string(&norm).unwrap_or_default();
-                Some((ov.target_path.clone(), serialized))
-            }
-            OverrideValue::ComponentSwap(id) => {
-                Some((ov.target_path.clone(), format!("component:{id}")))
-            }
-            OverrideValue::Text(_)
-            | OverrideValue::Icon(_)
-            | OverrideValue::ImageAsset(_)
-            | OverrideValue::Visible(_)
-            | OverrideValue::Fills(_)
-            | OverrideValue::StrokePaints(_)
-            | OverrideValue::Opacity(_)
-            | OverrideValue::Size { .. } => None,
+        .filter_map(canonical_override_entry)
+        .collect()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum OverrideScopeState {
+    AtCompRoot,
+    MidFullPath,
+    ElidedToInstanceOnly,
+}
+
+#[derive(Clone)]
+struct ActiveOverride {
+    ov: InstanceOverride,
+    state: OverrideScopeState,
+}
+
+type ActiveOverrideKey = Vec<(String, String, OverrideScopeState)>;
+
+fn active_overrides_from_root(overrides: Vec<InstanceOverride>) -> Vec<ActiveOverride> {
+    overrides
+        .into_iter()
+        .map(|ov| ActiveOverride {
+            ov,
+            state: OverrideScopeState::AtCompRoot,
         })
         .collect()
+}
+
+fn active_override_values(overrides: &[ActiveOverride]) -> Vec<InstanceOverride> {
+    overrides.iter().map(|entry| entry.ov.clone()).collect()
+}
+
+fn canonical_active_override_key(overrides: &[ActiveOverride]) -> ActiveOverrideKey {
+    if overrides.is_empty() {
+        return Vec::new();
+    }
+    overrides
+        .iter()
+        .filter_map(|entry| {
+            canonical_override_entry(&entry.ov).map(|(path, val)| (path, val, entry.state))
+        })
+        .collect()
+}
+
+fn scope_active_overrides_for_node(
+    node: &NodeRecord,
+    outer: &[ActiveOverride],
+    as_instance: bool,
+) -> Vec<ActiveOverride> {
+    if outer.is_empty() {
+        return Vec::new();
+    }
+    let mut scoped = Vec::new();
+    for entry in outer {
+        let ov = &entry.ov;
+        if ov.target_path.is_empty() {
+            continue;
+        }
+        if let Some(def_id) = ov.target_path.strip_prefix(PROP_TARGET_PREFIX) {
+            if def_id.is_empty() || !matches!(ov.value, OverrideValue::ComponentSwap(_)) {
+                continue;
+            }
+            if !as_instance {
+                scoped.push(ActiveOverride {
+                    ov: ov.clone(),
+                    state: OverrideScopeState::AtCompRoot,
+                });
+            } else if instance_matches_swap_prop(node, def_id) {
+                scoped.push(ActiveOverride {
+                    ov: InstanceOverride {
+                        target_path: String::new(),
+                        value: ov.value.clone(),
+                    },
+                    state: OverrideScopeState::AtCompRoot,
+                });
+            }
+            continue;
+        }
+        if let Some((first, rest)) = ov.target_path.split_once('/') {
+            if as_instance {
+                if node_matches_override_segment(node, first) {
+                    scoped.push(ActiveOverride {
+                        ov: InstanceOverride {
+                            target_path: rest.to_owned(),
+                            value: ov.value.clone(),
+                        },
+                        state: OverrideScopeState::AtCompRoot,
+                    });
+                }
+            } else {
+                match entry.state {
+                    OverrideScopeState::AtCompRoot => {
+                        if node_matches_override_segment(node, first) {
+                            scoped.push(ActiveOverride {
+                                ov: InstanceOverride {
+                                    target_path: rest.to_owned(),
+                                    value: ov.value.clone(),
+                                },
+                                state: OverrideScopeState::MidFullPath,
+                            });
+                        }
+                        scoped.push(ActiveOverride {
+                            ov: ov.clone(),
+                            state: OverrideScopeState::ElidedToInstanceOnly,
+                        });
+                    }
+                    OverrideScopeState::MidFullPath => {
+                        if node_matches_override_segment(node, first) {
+                            scoped.push(ActiveOverride {
+                                ov: InstanceOverride {
+                                    target_path: rest.to_owned(),
+                                    value: ov.value.clone(),
+                                },
+                                state: OverrideScopeState::MidFullPath,
+                            });
+                        }
+                    }
+                    OverrideScopeState::ElidedToInstanceOnly => {
+                        scoped.push(entry.clone());
+                    }
+                }
+            }
+        } else if matches!(
+            ov.value,
+            OverrideValue::ComponentSwap(_) | OverrideValue::Property(_)
+        ) {
+            if as_instance {
+                if node_matches_override_segment(node, &ov.target_path) {
+                    scoped.push(ActiveOverride {
+                        ov: InstanceOverride {
+                            target_path: String::new(),
+                            value: ov.value.clone(),
+                        },
+                        state: OverrideScopeState::AtCompRoot,
+                    });
+                }
+            } else if entry.state != OverrideScopeState::MidFullPath {
+                scoped.push(ActiveOverride {
+                    ov: ov.clone(),
+                    state: OverrideScopeState::ElidedToInstanceOnly,
+                });
+            }
+        }
+    }
+    scoped
+}
+
+struct PathCandidate<'a> {
+    node_id: &'a NodeId,
+    outer: Vec<ActiveOverride>,
+    depth: usize,
+    from_comp_root: bool,
 }
 
 fn node_matches_override_segment(node: &NodeRecord, seg: &str) -> bool {
@@ -419,20 +596,24 @@ fn override_target_exists_in_component(
         return false;
     }
 
-    let initial_props =
-        collect_relevant_property_overrides(doc, selected_comp, inst_overrides, &[]);
+    let initial_props = active_overrides_from_root(collect_relevant_property_overrides(
+        doc,
+        selected_comp,
+        inst_overrides,
+        &[],
+    ));
     let mut steps_remaining = limits.max_expanded_instances;
 
     if segments.len() == 1 {
         let seg = segments[0];
-        let mut stack: Vec<(&NodeId, Vec<InstanceOverride>, usize)> = selected_comp
+        let mut stack: Vec<(&NodeId, Vec<ActiveOverride>, usize)> = selected_comp
             .children
             .iter()
             .map(|cid| (cid, initial_props.clone(), 1usize))
             .collect();
-        let mut visited: BTreeSet<(&NodeId, Vec<(String, String)>)> = BTreeSet::new();
+        let mut visited: BTreeSet<(&NodeId, ActiveOverrideKey)> = BTreeSet::new();
         while let Some((nid, cur_outer, depth)) = stack.pop() {
-            if !visited.insert((nid, canonical_property_override_key(&cur_outer))) {
+            if !visited.insert((nid, canonical_active_override_key(&cur_outer))) {
                 continue;
             }
             if steps_remaining == 0 {
@@ -445,68 +626,100 @@ fn override_target_exists_in_component(
             if node_matches_override_segment(node, seg) {
                 return true;
             }
-            let child_outer = scope_overrides_for_child(node, &cur_outer);
+            let child_outer_active =
+                scope_active_overrides_for_node(node, &cur_outer, node.kind == NodeKind::Instance);
             if !node.children.is_empty() {
                 let children_outer = if node.kind == NodeKind::Instance {
-                    scope_overrides_for_slot_children(node, &cur_outer)
+                    scope_active_overrides_for_node(node, &cur_outer, false)
                 } else {
-                    child_outer.clone()
+                    child_outer_active.clone()
                 };
                 for child_id in &node.children {
                     stack.push((child_id, children_outer.clone(), depth));
                 }
             }
-            if node.kind == NodeKind::Instance
-                && depth < limits.max_instance_depth
-                && let Some(sub_comp) = resolve_instance_target_component(doc, node, &child_outer)
-            {
-                let combined = collect_relevant_property_overrides(
-                    doc,
-                    sub_comp,
-                    &node.instance_overrides,
-                    &child_outer,
-                );
-                for child_id in &sub_comp.children {
-                    stack.push((child_id, combined.clone(), depth + 1));
+            if node.kind == NodeKind::Instance && depth < limits.max_instance_depth {
+                let child_outer = active_override_values(&child_outer_active);
+                if let Some(sub_comp) = resolve_instance_target_component(doc, node, &child_outer) {
+                    let combined = active_overrides_from_root(collect_relevant_property_overrides(
+                        doc,
+                        sub_comp,
+                        &node.instance_overrides,
+                        &child_outer,
+                    ));
+                    for child_id in &sub_comp.children {
+                        stack.push((child_id, combined.clone(), depth + 1));
+                    }
                 }
             }
         }
         return false;
     }
 
-    let mut candidates: Vec<(&NodeId, Vec<InstanceOverride>, usize)> = selected_comp
+    let mut candidates: Vec<PathCandidate<'_>> = selected_comp
         .children
         .iter()
-        .map(|cid| (cid, initial_props.clone(), 1usize))
+        .map(|cid| PathCandidate {
+            node_id: cid,
+            outer: initial_props.clone(),
+            depth: 1,
+            from_comp_root: true,
+        })
         .collect();
     for (idx, seg) in segments.iter().enumerate() {
-        let mut matched: Vec<(&NodeRecord, Vec<InstanceOverride>, usize)> = Vec::new();
-        let mut seen: BTreeSet<(&NodeId, Vec<(String, String)>)> = BTreeSet::new();
-        for (cid, cur_outer, depth) in candidates {
-            if !seen.insert((cid, canonical_property_override_key(&cur_outer))) {
+        let is_last_segment = idx + 1 == segments.len();
+        let mut matched: Vec<(&NodeRecord, Vec<ActiveOverride>, usize, bool)> = Vec::new();
+        let mut seen: BTreeSet<(&NodeId, ActiveOverrideKey, bool)> = BTreeSet::new();
+        let mut work: Vec<(PathCandidate<'_>, bool)> =
+            candidates.into_iter().map(|cand| (cand, false)).collect();
+        while let Some((cand, via_elision)) = work.pop() {
+            if !seen.insert((
+                cand.node_id,
+                canonical_active_override_key(&cand.outer),
+                via_elision,
+            )) {
                 continue;
             }
             if steps_remaining == 0 {
                 return false;
             }
             steps_remaining -= 1;
-            if let Some(node) = doc.nodes.get(cid)
-                && node_matches_override_segment(node, seg)
-            {
-                matched.push((node, cur_outer, depth));
+            let Some(node) = doc.nodes.get(cand.node_id) else {
+                continue;
+            };
+            // Wrapper-elided segments only match nested instances or a single-segment leaf inside a component.
+            let can_match = !via_elision || node.kind == NodeKind::Instance || is_last_segment;
+            if can_match && node_matches_override_segment(node, seg) {
+                if is_last_segment {
+                    return true;
+                }
+                matched.push((node, cand.outer.clone(), cand.depth, via_elision));
+            }
+            if cand.from_comp_root && node.kind != NodeKind::Instance && !node.children.is_empty() {
+                let child_outer = scope_active_overrides_for_node(node, &cand.outer, false);
+                for child_id in &node.children {
+                    work.push((
+                        PathCandidate {
+                            node_id: child_id,
+                            outer: child_outer.clone(),
+                            depth: cand.depth,
+                            from_comp_root: true,
+                        },
+                        true,
+                    ));
+                }
             }
         }
         if matched.is_empty() {
             return false;
         }
-        if idx + 1 == segments.len() {
-            return true;
-        }
         if is_property_override && idx + 2 == segments.len() {
             let prop_seg = segments[idx + 1];
-            for (node, cur_outer, _) in &matched {
+            for (node, cur_outer, _, _) in &matched {
                 if node.kind == NodeKind::Instance {
-                    let child_outer = scope_overrides_for_child(node, cur_outer);
+                    let child_outer = active_override_values(&scope_active_overrides_for_node(
+                        node, cur_outer, true,
+                    ));
                     if let Some(sub_target) = resolve_instance_target_node(doc, node, &child_outer)
                         && is_valid_component_property_target(doc, sub_target, prop_seg)
                     {
@@ -516,30 +729,41 @@ fn override_target_exists_in_component(
             }
         }
         let mut next_candidates = Vec::new();
-        for (node, cur_outer, depth) in matched {
-            let child_outer = scope_overrides_for_child(node, &cur_outer);
-            if !node.children.is_empty() {
+        for (node, cur_outer, depth, via_elision) in matched {
+            let child_outer_active =
+                scope_active_overrides_for_node(node, &cur_outer, node.kind == NodeKind::Instance);
+            if !node.children.is_empty() && !(via_elision && node.kind == NodeKind::Instance) {
                 let children_outer = if node.kind == NodeKind::Instance {
-                    scope_overrides_for_slot_children(node, &cur_outer)
+                    scope_active_overrides_for_node(node, &cur_outer, false)
                 } else {
-                    child_outer.clone()
+                    child_outer_active.clone()
                 };
                 for child_id in &node.children {
-                    next_candidates.push((child_id, children_outer.clone(), depth));
+                    next_candidates.push(PathCandidate {
+                        node_id: child_id,
+                        outer: children_outer.clone(),
+                        depth,
+                        from_comp_root: false,
+                    });
                 }
             }
-            if node.kind == NodeKind::Instance
-                && depth < limits.max_instance_depth
-                && let Some(sub_comp) = resolve_instance_target_component(doc, node, &child_outer)
-            {
-                let combined = collect_relevant_property_overrides(
-                    doc,
-                    sub_comp,
-                    &node.instance_overrides,
-                    &child_outer,
-                );
-                for child_id in &sub_comp.children {
-                    next_candidates.push((child_id, combined.clone(), depth + 1));
+            if node.kind == NodeKind::Instance && depth < limits.max_instance_depth {
+                let child_outer = active_override_values(&child_outer_active);
+                if let Some(sub_comp) = resolve_instance_target_component(doc, node, &child_outer) {
+                    let combined = active_overrides_from_root(collect_relevant_property_overrides(
+                        doc,
+                        sub_comp,
+                        &node.instance_overrides,
+                        &child_outer,
+                    ));
+                    for child_id in &sub_comp.children {
+                        next_candidates.push(PathCandidate {
+                            node_id: child_id,
+                            outer: combined.clone(),
+                            depth: depth + 1,
+                            from_comp_root: true,
+                        });
+                    }
                 }
             }
         }

@@ -32,7 +32,9 @@ pub use legacy_upgrade::{
     estimate_sidecar_json_parse_peak_bytes, upgrade_legacy_preserved_envelope_with_budget,
 };
 pub(crate) use paints::RawStylePaintDecoder;
-pub(crate) use raw_match::match_preserved_stroke_geometry_with_reader;
+pub(crate) use raw_match::{
+    match_preserved_stroke_geometry_with_reader, non_vector_baked_stroke_matches_wire_with_reader,
+};
 pub use utf::{utf8_offset_to_utf16, utf16_offset_to_utf8};
 
 const AKORT_PLUGIN_ID: &str = "akort.design";

@@ -384,3 +384,183 @@ fn dirty_instance_merges_component_prop_assignments_and_symbol_overrides() {
     assert_eq!(cleared_nested.len(), 1);
     assert_eq!(by_lid(cleared_nested, 201)["value"]["floatValue"], 8.25);
 }
+
+#[test]
+fn dirty_instance_reconciles_empty_guid_path_symbol_override_assignments() {
+    let compiler = KiwiFigCompiler::new();
+    let mk_txt = |l: u32, text: &str, lx: f32| {
+        kv_obj([
+            ("defID", mk_guid(1, l)),
+            (
+                "value",
+                kv_obj([(
+                    "textValue",
+                    kv_obj([("characters", KiwiValue::String(text.to_owned()))]),
+                )]),
+            ),
+            (
+                "legacyDerivedTextData",
+                kv_obj([("layoutSize", mk_sz(lx, 12.0))]),
+            ),
+        ])
+    };
+    let mk_float = |l: u32, v: f32| {
+        kv_obj([
+            ("defID", mk_guid(1, l)),
+            ("value", kv_obj([("floatValue", KiwiValue::Float(v))])),
+        ])
+    };
+    let ncs = vec![
+        mk_nc(0, 0, "DOCUMENT", "Document", vec![]),
+        mk_nc(
+            1,
+            1,
+            "CANVAS",
+            "Page 1",
+            vec![("parentIndex", mk_pi(0, 0, "!"))],
+        ),
+        mk_nc(
+            1,
+            10,
+            "SYMBOL",
+            "CardComp",
+            vec![
+                ("parentIndex", mk_pi(1, 1, "!")),
+                ("size", mk_sz(120.0, 40.0)),
+            ],
+        ),
+        mk_nc(
+            1,
+            12,
+            "FRAME",
+            "NestedSlot",
+            vec![
+                ("parentIndex", mk_pi(1, 10, "!")),
+                ("size", mk_sz(80.0, 20.0)),
+            ],
+        ),
+        mk_nc(
+            1,
+            20,
+            "INSTANCE",
+            "CardInst",
+            vec![
+                ("parentIndex", mk_pi(1, 1, "\"")),
+                ("size", mk_sz(120.0, 40.0)),
+                (
+                    "symbolData",
+                    kv_obj([
+                        ("symbolID", mk_guid(1, 10)),
+                        (
+                            "symbolOverrides",
+                            KiwiValue::Array(vec![
+                                kv_obj([
+                                    ("guidPath", kv_obj([("guids", KiwiValue::Array(vec![]))])),
+                                    (
+                                        "componentPropAssignments",
+                                        KiwiValue::Array(vec![
+                                            mk_txt(100, "KeepTitle", 40.0),
+                                            mk_txt(101, "OldSub", 50.0),
+                                            mk_float(102, 16.5),
+                                        ]),
+                                    ),
+                                ]),
+                                kv_obj([
+                                    (
+                                        "guidPath",
+                                        kv_obj([("guids", KiwiValue::Array(vec![mk_guid(1, 12)]))]),
+                                    ),
+                                    (
+                                        "componentPropAssignments",
+                                        KiwiValue::Array(vec![mk_txt(200, "KeepNested", 30.0)]),
+                                    ),
+                                ]),
+                            ]),
+                        ),
+                    ]),
+                ),
+            ],
+        ),
+    ];
+    let container = encode_test_fig(ncs, vec![]);
+
+    let (mut doc, assets) = compiler.import_fig(&container).expect("import");
+    let inst_id = doc
+        .nodes
+        .values()
+        .find(|n| n.wire_guid == Some(WireGuid::new(1, 20)))
+        .expect("CardInst")
+        .id
+        .clone();
+    let inst = doc.nodes.get_mut(&inst_id).expect("mut CardInst");
+    let mut edited = false;
+    for ov in &mut inst.instance_overrides {
+        if ov.target_path == "@prop:1:101" {
+            ov.value = OverrideValue::Text("NewSub".to_owned());
+            edited = true;
+        }
+    }
+    assert!(edited, "expected flattened @prop:1:101 override");
+
+    fn by_lid(arr: &[serde_json::Value], lid: u64) -> &serde_json::Value {
+        arr.iter()
+            .find(|a| a["defID"]["localID"].as_u64() == Some(lid))
+            .unwrap_or_else(|| panic!("missing assignment localID {lid}"))
+    }
+    let fig_dirty = compiler
+        .compile_fig(&doc, &assets, None)
+        .expect("compile dirty");
+    let (ncs_dirty, _) = decode_fig_message_parts(&fig_dirty);
+    let wire_inst = ncs_dirty[&(1, 20)].last().expect("wire CardInst");
+    let top = wire_inst["componentPropAssignments"]
+        .as_array()
+        .expect("top assigns");
+    assert_eq!(top.len(), 3);
+    let a100 = by_lid(top, 100);
+    assert_eq!(a100["value"]["textValue"]["characters"], "KeepTitle");
+    assert_eq!(a100["legacyDerivedTextData"]["layoutSize"]["x"], 40.0);
+    let a101 = by_lid(top, 101);
+    assert_eq!(a101["value"]["textValue"]["characters"], "NewSub");
+    assert!(a101.get("legacyDerivedTextData").is_none());
+    assert_eq!(by_lid(top, 102)["value"]["floatValue"], 16.5);
+
+    let sovs = wire_inst["symbolData"]["symbolOverrides"]
+        .as_array()
+        .expect("nested symbolOverrides");
+    assert_eq!(sovs.len(), 1);
+    assert_eq!(
+        sovs[0]["guidPath"]["guids"].as_array().map_or(0, Vec::len),
+        1
+    );
+    let nested_a = sovs[0]["componentPropAssignments"]
+        .as_array()
+        .expect("nested assigns");
+    assert_eq!(nested_a.len(), 1);
+    let a200 = by_lid(nested_a, 200);
+    assert_eq!(a200["value"]["textValue"]["characters"], "KeepNested");
+    assert_eq!(a200["legacyDerivedTextData"]["layoutSize"]["x"], 30.0);
+
+    // Clearing modeled overrides must still preserve the unmodeled row once at top level.
+    doc.nodes
+        .get_mut(&inst_id)
+        .expect("mut CardInst")
+        .instance_overrides
+        .clear();
+    let fig_cleared = compiler
+        .compile_fig(&doc, &assets, None)
+        .expect("compile cleared");
+    let (ncs_cleared, _) = decode_fig_message_parts(&fig_cleared);
+    let wire_cleared = ncs_cleared[&(1, 20)].last().expect("cleared CardInst");
+    let cleared_top = wire_cleared["componentPropAssignments"]
+        .as_array()
+        .expect("cleared top");
+    assert_eq!(cleared_top.len(), 1);
+    assert_eq!(by_lid(cleared_top, 102)["value"]["floatValue"], 16.5);
+    assert_eq!(
+        wire_cleared["symbolData"]
+            .get("symbolOverrides")
+            .and_then(|v| v.as_array())
+            .map_or(0, Vec::len),
+        0
+    );
+}

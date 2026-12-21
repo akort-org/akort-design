@@ -3,14 +3,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use akort_design::error::DesignError;
 use akort_design::ir::hash::sha256_hex;
 use akort_design::ir::{
-    AkDesignDocument, Align, AutoLayout, ColorRgba, CompactWireStore, DerivedTextData,
-    DerivedTextGlyph, DerivedTextSnapshot, DiffValue, FieldPresenceMask, FigClientMeta,
-    FigMetaJson, FigRenderCoordinates, FigThumbnailSize, FixReplacement, FontSpec, LayoutMode,
-    NodeId, NodeKind, NodeRecord, NodeSummary, OccurrenceId, PageSummary, Paint, PaintKind,
-    PluginDataRecord, PreservedFigData, PropertyValue, RawWireField, SavedLayoutGeometry,
-    SharedStyle, SharedStyleKind, SourceId, TextData, TextStyle, Transform2D, UnknownEffectRaw,
-    UnknownPaintRaw, VariableCollection, VariableDef, VariableMode, VariableType, VariableValue,
-    WireBlobSlice, WireByteRange, WireGuid, WireNodeSlice, sha256_canonical_json,
+    AkDesignDocument, Align, AutoLayout, CanonicalJsonSerializer, ColorRgba, CompactWireStore,
+    DerivedTextData, DerivedTextGlyph, DerivedTextSnapshot, DiffValue, FieldPresenceMask,
+    FigClientMeta, FigMetaJson, FigRenderCoordinates, FigThumbnailSize, FixReplacement, FontSpec,
+    LayoutMode, NodeId, NodeKind, NodeRecord, NodeSummary, OccurrenceId, PageSummary, Paint,
+    PaintKind, PluginDataRecord, PreservedFigData, PropertyValue, RawWireField,
+    SavedLayoutGeometry, SharedStyle, SharedStyleKind, SourceId, TextData, TextStyle, Transform2D,
+    UnknownEffectRaw, UnknownPaintRaw, VariableCollection, VariableDef, VariableMode, VariableType,
+    VariableValue, WireBlobSlice, WireByteRange, WireGuid, WireNodeSlice, sha256_canonical_json,
     to_property_value,
 };
 
@@ -357,6 +357,10 @@ fn jailed_fs_unsupported_on_non_unix() {
 
     let err = JailedFs::new(".").expect_err("non-unix JailedFs must fail closed");
     assert!(matches!(err, DesignError::UnsupportedPlatformJail));
+    assert_eq!(
+        err.code(),
+        akort_design::error::ErrorCode::UnsupportedPlatformJail
+    );
 }
 
 #[test]
@@ -587,4 +591,219 @@ fn property_value_wire_types_and_project_limits_contracts() {
     });
     assert!(!summary.to_compact_string().is_empty());
     assert!(!page_sum.to_compact_string().is_empty());
+}
+
+#[test]
+fn fix_replacement_widened_f64_and_bounds() {
+    let serialized = serde_json::to_string(&FixReplacement::Float(0.1_f32)).expect("ser 0.1_f32");
+    assert_eq!(serialized, "0.10000000149011612");
+    assert_eq!(
+        serialized,
+        serde_json::to_string(&serde_json::json!(0.1_f32)).expect("json!(0.1_f32)")
+    );
+
+    let rt: FixReplacement = serde_json::from_str("0.10000000149011612").expect("de widened float");
+    assert_eq!(rt, FixReplacement::Float(0.1_f32));
+
+    assert!(serde_json::from_str::<FixReplacement>("1e40").is_err());
+    assert!(serde_json::from_str::<FixReplacement>("-1e40").is_err());
+
+    let neg_zero: FixReplacement = serde_json::from_str("-0.0").expect("de -0.0");
+    match neg_zero {
+        FixReplacement::Float(v) => assert_eq!(v.to_bits(), 0.0_f32.to_bits()),
+        other => panic!("expected Float(0.0), got {other:?}"),
+    }
+    assert_eq!(
+        serde_json::to_string(&FixReplacement::Float(-0.0)).expect("ser -0.0"),
+        "0.0"
+    );
+
+    assert_eq!(
+        serde_json::from_str::<FixReplacement>("42").expect("de 42"),
+        FixReplacement::Float(42.0)
+    );
+    assert_eq!(
+        serde_json::from_str::<FixReplacement>("-5").expect("de -5"),
+        FixReplacement::Float(-5.0)
+    );
+}
+
+#[test]
+fn unknown_paint_and_effect_preserve_explicit_metadata_null() {
+    let paint_absent: UnknownPaintRaw = serde_json::from_str("{}").expect("paint absent");
+    assert_eq!(paint_absent.metadata, None);
+    assert_eq!(serde_json::to_string(&paint_absent).expect("ser"), "{}");
+
+    let paint_null: UnknownPaintRaw =
+        serde_json::from_str(r#"{"metadata":null}"#).expect("paint null");
+    assert_eq!(paint_null.metadata, Some(PropertyValue::Null));
+    assert_eq!(
+        serde_json::to_string(&paint_null).expect("ser"),
+        r#"{"metadata":null}"#
+    );
+
+    let effect_absent: UnknownEffectRaw = serde_json::from_str("{}").expect("effect absent");
+    assert_eq!(effect_absent.metadata, None);
+    assert_eq!(serde_json::to_string(&effect_absent).expect("ser"), "{}");
+
+    let effect_null: UnknownEffectRaw =
+        serde_json::from_str(r#"{"metadata":null}"#).expect("effect null");
+    assert_eq!(effect_null.metadata, Some(PropertyValue::Null));
+    assert_eq!(
+        serde_json::to_string(&effect_null).expect("ser"),
+        r#"{"metadata":null}"#
+    );
+}
+
+#[test]
+fn diff_value_summaries_reject_extra_fields_without_loss() {
+    let node_exact = NodeSummary::from_node(&NodeRecord::default());
+    let node_exact_json = serde_json::to_string(&node_exact).expect("ser node summary");
+    let node_exact_dv: DiffValue =
+        serde_json::from_str(&node_exact_json).expect("de exact node summary");
+    assert!(matches!(node_exact_dv, DiffValue::NodeSummary(_)));
+
+    let page_exact = PageSummary {
+        id: "p1".into(),
+        name: "Page 1".into(),
+        background: None,
+        root_children: vec!["n1".into()],
+    };
+    let page_exact_json = serde_json::to_string(&page_exact).expect("ser page summary");
+    let page_exact_dv: DiffValue =
+        serde_json::from_str(&page_exact_json).expect("de exact page summary");
+    assert!(matches!(page_exact_dv, DiffValue::PageSummary(_)));
+
+    let node_extra_json = serde_json::json!({
+        "id": "n1",
+        "source_id": null,
+        "kind": "Frame",
+        "is_artboard": true,
+        "name": "Hero",
+        "parent": null,
+        "width": 100.0,
+        "height": 50.0,
+        "fills": [],
+        "text": "hi",
+        "children": ["c1"]
+    })
+    .to_string();
+    let node_extra_dv: DiffValue =
+        serde_json::from_str(&node_extra_json).expect("de node with extras");
+    assert!(matches!(node_extra_dv, DiffValue::Property(_)));
+    let node_rt: serde_json::Value =
+        serde_json::from_str(&serde_json::to_string(&node_extra_dv).expect("ser node extra"))
+            .expect("parse node extra rt");
+    for key in [
+        "id",
+        "source_id",
+        "kind",
+        "is_artboard",
+        "name",
+        "parent",
+        "width",
+        "height",
+        "fills",
+        "text",
+        "children",
+    ] {
+        assert!(node_rt.get(key).is_some(), "missing key {key}: {node_rt}");
+    }
+
+    let page_extra_json = serde_json::json!({
+        "id": "p1",
+        "name": "Page 1",
+        "background": null,
+        "root_children": ["n1"],
+        "extra_meta": "keep-me"
+    })
+    .to_string();
+    let page_extra_dv: DiffValue =
+        serde_json::from_str(&page_extra_json).expect("de page with extra");
+    assert!(matches!(page_extra_dv, DiffValue::Property(_)));
+    let page_rt: serde_json::Value =
+        serde_json::from_str(&serde_json::to_string(&page_extra_dv).expect("ser page extra"))
+            .expect("parse page extra rt");
+    assert_eq!(
+        page_rt
+            .get("extra_meta")
+            .and_then(serde_json::Value::as_str),
+        Some("keep-me")
+    );
+}
+
+#[test]
+fn map_key_serializer_bool_and_float_parity() {
+    use serde::ser::SerializeMap;
+
+    struct MixedFloatKeys;
+    impl serde::Serialize for MixedFloatKeys {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let mut map = serializer.serialize_map(Some(4))?;
+            map.serialize_entry(&0.1_f32, "tenth")?;
+            map.serialize_entry(&0.0_f32, "zero")?;
+            map.serialize_entry(&-2.25_f64, "neg")?;
+            map.serialize_entry(&1.5_f64, "one_half")?;
+            map.end()
+        }
+    }
+
+    struct NonFiniteF32Key(f32);
+    impl serde::Serialize for NonFiniteF32Key {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let mut map = serializer.serialize_map(Some(1))?;
+            map.serialize_entry(&self.0, "bad")?;
+            map.end()
+        }
+    }
+
+    struct NonFiniteF64Key(f64);
+    impl serde::Serialize for NonFiniteF64Key {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let mut map = serializer.serialize_map(Some(1))?;
+            map.serialize_entry(&self.0, "bad")?;
+            map.end()
+        }
+    }
+
+    let bool_map = BTreeMap::from([(true, "on"), (false, "off")]);
+    let bool_expected = r#"{"false":"off","true":"on"}"#;
+    let bool_val_bytes =
+        serde_json::to_vec(&serde_json::to_value(&bool_map).expect("to_value bool"))
+            .expect("to_vec bool");
+    assert_eq!(
+        CanonicalJsonSerializer::to_canonical_json_string(&bool_map).expect("canonical bool"),
+        bool_expected
+    );
+    assert_eq!(
+        sha256_canonical_json(&bool_map),
+        sha256_hex(bool_expected.as_bytes())
+    );
+    assert_eq!(
+        sha256_canonical_json(&bool_map),
+        sha256_hex(&bool_val_bytes)
+    );
+
+    let float_expected = r#"{"-2.25":"neg","0.0":"zero","0.1":"tenth","1.5":"one_half"}"#;
+    let float_val_bytes =
+        serde_json::to_vec(&serde_json::to_value(&MixedFloatKeys).expect("to_value float"))
+            .expect("to_vec float");
+    assert_eq!(
+        CanonicalJsonSerializer::to_canonical_json_string(&MixedFloatKeys)
+            .expect("canonical float"),
+        float_expected
+    );
+    assert_eq!(
+        sha256_canonical_json(&MixedFloatKeys),
+        sha256_hex(float_expected.as_bytes())
+    );
+    assert_eq!(
+        sha256_canonical_json(&MixedFloatKeys),
+        sha256_hex(&float_val_bytes)
+    );
+
+    assert!(to_property_value(&NonFiniteF32Key(f32::NAN)).is_err());
+    assert!(to_property_value(&NonFiniteF32Key(f32::INFINITY)).is_err());
+    assert!(to_property_value(&NonFiniteF64Key(f64::NAN)).is_err());
+    assert!(to_property_value(&NonFiniteF64Key(f64::NEG_INFINITY)).is_err());
 }

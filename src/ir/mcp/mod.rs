@@ -7,12 +7,13 @@ pub use structured::*;
 use std::collections::BTreeMap;
 use std::fmt;
 
-use serde::de::{self, IgnoredAny, MapAccess, Visitor};
+use serde::de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::ir::property::PropertyValue;
 use crate::ir::resolved::McpToolResult;
 
+/// `serde_json` routes lexical `-0` via `visit_f64(-0.0)` identically to `-0.0`/`-0e0`, so `Deserialize` rejects floats while `McpRequest::parse_json_str`/`parse_json_slice` inspect raw `"id"` bytes to map integer `-0` to `Int(0)`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub enum JsonRpcId {
     #[default]
@@ -400,27 +401,70 @@ pub struct McpRequest {
 
 impl McpRequest {
     pub fn parse_json_str(raw: &str) -> Result<Self, McpRequestParseError> {
-        let parsed: PropertyValue = serde_json::from_str(raw)
+        let envelope: RawRequestEnvelope = serde_json::from_str(raw)
             .map_err(|err| McpRequestParseError::ParseError(err.to_string()))?;
-        Self::from_property_value(parsed)
+        envelope.into_mcp_request(Some(raw.as_bytes()))
     }
 
     pub fn parse_json_slice(raw: &[u8]) -> Result<Self, McpRequestParseError> {
-        let parsed: PropertyValue = serde_json::from_slice(raw)
+        let envelope: RawRequestEnvelope = serde_json::from_slice(raw)
             .map_err(|err| McpRequestParseError::ParseError(err.to_string()))?;
-        Self::from_property_value(parsed)
+        envelope.into_mcp_request(Some(raw))
     }
+}
 
-    fn from_property_value(value: PropertyValue) -> Result<Self, McpRequestParseError> {
-        let PropertyValue::Object(mut map) = value else {
+enum RawRequestEnvelope {
+    NotObject,
+    Object {
+        jsonrpc: Option<PropertyValue>,
+        id: Option<PropertyValue>,
+        method: Option<PropertyValue>,
+        params: Option<PendingMcpParams>,
+        id_duplicated: bool,
+        duplicate_field: Option<&'static str>,
+    },
+}
+
+impl RawRequestEnvelope {
+    fn into_mcp_request(
+        self,
+        raw_bytes: Option<&[u8]>,
+    ) -> Result<McpRequest, McpRequestParseError> {
+        let Self::Object {
+            jsonrpc,
+            id,
+            method,
+            params,
+            id_duplicated,
+            duplicate_field,
+        } = self
+        else {
             return Err(McpRequestParseError::InvalidRequest {
                 id: None,
                 message: "JSON-RPC request must be a JSON object".to_owned(),
             });
         };
 
-        let id = match map.remove("id") {
+        if id_duplicated {
+            return Err(McpRequestParseError::InvalidRequest {
+                id: None,
+                message: "duplicate field `id`".to_owned(),
+            });
+        }
+
+        // Parse `id` before checking other duplicate/invalid fields so valid `id` is retained.
+        let id = match id {
             None => None,
+            Some(PropertyValue::Float(v)) if v.to_bits() == (-0.0_f64).to_bits() => {
+                if raw_bytes.is_some_and(raw_top_level_id_is_integer_neg_zero) {
+                    Some(JsonRpcId::Int(0))
+                } else {
+                    return Err(McpRequestParseError::InvalidRequest {
+                        id: None,
+                        message: "JSON-RPC `id` must be null, an integer, or a string".to_owned(),
+                    });
+                }
+            }
             Some(raw_id) => match JsonRpcId::try_from(raw_id) {
                 Ok(parsed_id) => Some(parsed_id),
                 Err(message) => {
@@ -429,7 +473,14 @@ impl McpRequest {
             },
         };
 
-        let jsonrpc = match map.remove("jsonrpc") {
+        if let Some(dup) = duplicate_field {
+            return Err(McpRequestParseError::InvalidRequest {
+                id,
+                message: format!("duplicate field `{dup}`"),
+            });
+        }
+
+        let jsonrpc = match jsonrpc {
             Some(PropertyValue::String(version)) if version == "2.0" => version,
             _ => {
                 return Err(McpRequestParseError::InvalidRequest {
@@ -439,7 +490,7 @@ impl McpRequest {
             }
         };
 
-        let method = match map.remove("method") {
+        let method = match method {
             Some(PropertyValue::String(m)) if !m.trim().is_empty() => m,
             _ => {
                 return Err(McpRequestParseError::InvalidRequest {
@@ -450,84 +501,7 @@ impl McpRequest {
             }
         };
 
-        let params = map
-            .remove("params")
-            .and_then(|raw| PendingMcpParams(raw).into_params(&method));
-
-        Ok(Self {
-            jsonrpc,
-            id,
-            method,
-            params,
-        })
-    }
-}
-
-struct McpRequestVisitor;
-
-impl<'de> Visitor<'de> for McpRequestVisitor {
-    type Value = McpRequest;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("a JSON-RPC 2.0 request object")
-    }
-
-    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-    where
-        A: MapAccess<'de>,
-    {
-        let mut jsonrpc: Option<String> = None;
-        let mut id: Option<JsonRpcId> = None;
-        let mut method: Option<String> = None;
-        let mut pending_params: Option<PendingMcpParams> = None;
-
-        while let Some(key) = map.next_key::<String>()? {
-            match key.as_str() {
-                "jsonrpc" => {
-                    if jsonrpc.is_some() {
-                        return Err(de::Error::duplicate_field("jsonrpc"));
-                    }
-                    jsonrpc = Some(map.next_value::<String>()?);
-                }
-                "id" => {
-                    if id.is_some() {
-                        return Err(de::Error::duplicate_field("id"));
-                    }
-                    id = Some(map.next_value::<JsonRpcId>()?);
-                }
-                "method" => {
-                    if method.is_some() {
-                        return Err(de::Error::duplicate_field("method"));
-                    }
-                    method = Some(map.next_value::<String>()?);
-                }
-                "params" => {
-                    if pending_params.is_some() {
-                        return Err(de::Error::duplicate_field("params"));
-                    }
-                    pending_params = Some(map.next_value::<PendingMcpParams>()?);
-                }
-                _ => {
-                    let _ = map.next_value::<IgnoredAny>()?;
-                }
-            }
-        }
-
-        let jsonrpc = jsonrpc.ok_or_else(|| de::Error::missing_field("jsonrpc"))?;
-        if jsonrpc != "2.0" {
-            return Err(de::Error::custom(
-                "expected JSON-RPC 2.0 request (`jsonrpc` must be \"2.0\")",
-            ));
-        }
-
-        let method = method.ok_or_else(|| de::Error::missing_field("method"))?;
-        if method.trim().is_empty() {
-            return Err(de::Error::custom(
-                "expected JSON-RPC 2.0 request with non-empty `method`",
-            ));
-        }
-
-        let params = pending_params.and_then(|pending| pending.into_params(&method));
+        let params = params.and_then(|pending| pending.into_params(&method));
 
         Ok(McpRequest {
             jsonrpc,
@@ -538,12 +512,286 @@ impl<'de> Visitor<'de> for McpRequestVisitor {
     }
 }
 
+struct RawRequestEnvelopeVisitor;
+
+impl<'de> Visitor<'de> for RawRequestEnvelopeVisitor {
+    type Value = RawRequestEnvelope;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a JSON-RPC 2.0 request object")
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(RawRequestEnvelope::NotObject)
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(RawRequestEnvelope::NotObject)
+    }
+
+    fn visit_bool<E>(self, _v: bool) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(RawRequestEnvelope::NotObject)
+    }
+
+    fn visit_i64<E>(self, _v: i64) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(RawRequestEnvelope::NotObject)
+    }
+
+    fn visit_u64<E>(self, _v: u64) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(RawRequestEnvelope::NotObject)
+    }
+
+    fn visit_f64<E>(self, _v: f64) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(RawRequestEnvelope::NotObject)
+    }
+
+    fn visit_str<E>(self, _v: &str) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(RawRequestEnvelope::NotObject)
+    }
+
+    fn visit_string<E>(self, _v: String) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(RawRequestEnvelope::NotObject)
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(RawRequestEnvelope::NotObject)
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut jsonrpc: Option<PropertyValue> = None;
+        let mut id: Option<PropertyValue> = None;
+        let mut method: Option<PropertyValue> = None;
+        let mut params: Option<PendingMcpParams> = None;
+        let mut id_duplicated = false;
+        let mut duplicate_field: Option<&'static str> = None;
+
+        while let Some(key) = map.next_key::<String>()? {
+            match key.as_str() {
+                "jsonrpc" => {
+                    if jsonrpc.is_some() {
+                        let _ = map.next_value::<IgnoredAny>()?;
+                        duplicate_field.get_or_insert("jsonrpc");
+                    } else {
+                        jsonrpc = Some(map.next_value::<PropertyValue>()?);
+                    }
+                }
+                "id" => {
+                    if id.is_some() || id_duplicated {
+                        let _ = map.next_value::<IgnoredAny>()?;
+                        id_duplicated = true;
+                        duplicate_field.get_or_insert("id");
+                    } else {
+                        id = Some(map.next_value::<PropertyValue>()?);
+                    }
+                }
+                "method" => {
+                    if method.is_some() {
+                        let _ = map.next_value::<IgnoredAny>()?;
+                        duplicate_field.get_or_insert("method");
+                    } else {
+                        method = Some(map.next_value::<PropertyValue>()?);
+                    }
+                }
+                "params" => {
+                    if params.is_some() {
+                        let _ = map.next_value::<IgnoredAny>()?;
+                        duplicate_field.get_or_insert("params");
+                    } else {
+                        params = Some(map.next_value::<PendingMcpParams>()?);
+                    }
+                }
+                _ => {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+
+        Ok(RawRequestEnvelope::Object {
+            jsonrpc,
+            id,
+            method,
+            params,
+            id_duplicated,
+            duplicate_field,
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for RawRequestEnvelope {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(RawRequestEnvelopeVisitor)
+    }
+}
+
 impl<'de> Deserialize<'de> for McpRequest {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: Deserializer<'de>,
     {
-        deserializer.deserialize_map(McpRequestVisitor)
+        RawRequestEnvelope::deserialize(deserializer)?
+            .into_mcp_request(None)
+            .map_err(de::Error::custom)
+    }
+}
+
+fn skip_json_ws(bytes: &[u8], i: &mut usize) {
+    while let Some(&b) = bytes.get(*i) {
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+            *i += 1;
+        } else {
+            break;
+        }
+    }
+}
+
+fn scan_json_string_end(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut i = start + 1;
+    while let Some(&b) = bytes.get(i) {
+        match b {
+            b'\\' => i = i.checked_add(2)?,
+            b'"' => return i.checked_add(1),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn skip_json_value(bytes: &[u8], i: &mut usize) -> bool {
+    skip_json_ws(bytes, i);
+    let Some(&b) = bytes.get(*i) else {
+        return false;
+    };
+    match b {
+        b'"' => {
+            let Some(end) = scan_json_string_end(bytes, *i) else {
+                return false;
+            };
+            *i = end;
+            true
+        }
+        b'{' | b'[' => {
+            let mut depth: usize = 1;
+            *i += 1;
+            while let Some(&cur) = bytes.get(*i) {
+                match cur {
+                    b'"' => {
+                        let Some(end) = scan_json_string_end(bytes, *i) else {
+                            return false;
+                        };
+                        *i = end;
+                    }
+                    b'{' | b'[' => {
+                        depth = depth.saturating_add(1);
+                        *i += 1;
+                    }
+                    b'}' | b']' => {
+                        *i += 1;
+                        depth -= 1;
+                        if depth == 0 {
+                            return true;
+                        }
+                    }
+                    _ => *i += 1,
+                }
+            }
+            false
+        }
+        _ => {
+            while let Some(&cur) = bytes.get(*i) {
+                if matches!(cur, b' ' | b'\t' | b'\r' | b'\n' | b',' | b'}' | b']') {
+                    break;
+                }
+                *i += 1;
+            }
+            true
+        }
+    }
+}
+
+fn raw_top_level_id_is_integer_neg_zero(raw: &[u8]) -> bool {
+    let mut i = 0usize;
+    skip_json_ws(raw, &mut i);
+    if raw.get(i) != Some(&b'{') {
+        return false;
+    }
+    i += 1;
+    loop {
+        skip_json_ws(raw, &mut i);
+        if matches!(raw.get(i), None | Some(b'}')) {
+            return false;
+        }
+        let Some(key_end) = scan_json_string_end(raw, i) else {
+            return false;
+        };
+        let Some(key_slice) = raw.get(i..key_end) else {
+            return false;
+        };
+        let Ok(key) = serde_json::from_slice::<String>(key_slice) else {
+            return false;
+        };
+        i = key_end;
+        skip_json_ws(raw, &mut i);
+        if raw.get(i) != Some(&b':') {
+            return false;
+        }
+        i += 1;
+        skip_json_ws(raw, &mut i);
+        if key == "id" {
+            let start = i;
+            while let Some(&cur) = raw.get(i) {
+                if matches!(cur, b' ' | b'\t' | b'\r' | b'\n' | b',' | b'}') {
+                    break;
+                }
+                i += 1;
+            }
+            return raw.get(start..i) == Some(b"-0");
+        }
+        if !skip_json_value(raw, &mut i) {
+            return false;
+        }
+        skip_json_ws(raw, &mut i);
+        match raw.get(i) {
+            Some(b',') => i += 1,
+            Some(b'}') | None => return false,
+            _ => return false,
+        }
     }
 }
 
@@ -577,6 +825,24 @@ pub struct McpInitializeResult {
     pub server_info: McpServerInfo,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StrictMcpToolResult {
+    is_error: bool,
+    content: Vec<crate::ir::resolved::McpContentBlock>,
+    structured_content: PropertyValue,
+}
+
+fn deserialize_strict_tool_result<'de, D>(deserializer: D) -> Result<Box<McpToolResult>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let strict = StrictMcpToolResult::deserialize(deserializer)?;
+    let encoded = serde_json::to_string(&strict).map_err(de::Error::custom)?;
+    let parsed: McpToolResult = serde_json::from_str(&encoded).map_err(de::Error::custom)?;
+    Ok(Box::new(parsed))
+}
+
 // `Empty` must stay first so `{}` never gets captured by `Custom`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -584,6 +850,7 @@ pub enum McpResponseResult {
     Empty(EmptyObject),
     Initialize(McpInitializeResult),
     ToolsList(McpToolsListPayload),
+    #[serde(deserialize_with = "deserialize_strict_tool_result")]
     ToolCall(Box<McpToolResult>),
     Custom(BTreeMap<String, PropertyValue>),
 }

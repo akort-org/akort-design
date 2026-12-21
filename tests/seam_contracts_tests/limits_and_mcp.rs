@@ -3,9 +3,10 @@ use std::collections::BTreeMap;
 use akort_design::error::{DesignError, ErrorCode};
 use akort_design::ir::mcp::McpRequest as TypedMcpRequest;
 use akort_design::ir::{
-    AssetSnapshot, AssetStore, ConditionalIf, ConditionalSchema, ConditionalThen, EmptyObject,
-    GroupedToolSchema, InputSchema, JsonRpcId, LimitsProfile, McpCodeConnectEntry, McpContentBlock,
-    McpMetadataContent, McpRequestParams, McpRequestParseError, McpStructuredContent,
+    AssetSnapshot, AssetStore, CapabilityDiagnostic, ConditionalIf, ConditionalSchema,
+    ConditionalThen, EmptyObject, GroupedToolSchema, InputSchema, JsonRpcId, LimitsProfile,
+    McpCodeConnectEntry, McpContentBlock, McpMetadataContent, McpRequestParams,
+    McpRequestParseError, McpResponseResult, McpScreenshotContent, McpStructuredContent,
     McpToolResult, McpToolsListPayload, ProjectLimitsConfig, ProjectManifest, PropertySchema,
     PropertyValue, RgbaImage, ToolSchema, VerifyDesignParams,
 };
@@ -271,6 +272,13 @@ fn mcp_tool_result_strict_shape() {
         serde_json::from_str(&serde_json::to_string(&err).expect("serialize err"))
             .expect("parse err json");
     assert_eq!(err_val["isError"], serde_json::json!(true));
+    let err_content = err_val["content"].as_array().expect("err content array");
+    assert!(!err_content.is_empty());
+    assert!(
+        err_content
+            .iter()
+            .any(|b| b["type"] == "text" && b["text"] == "node missing")
+    );
     assert_eq!(
         err_val.get("structuredContent"),
         Some(&serde_json::json!({
@@ -426,6 +434,206 @@ fn typed_mcp_jsonrpc_structured_empty_first_and_schema_contracts() {
         input_schema: InputSchema::object(BTreeMap::new(), Vec::new()),
     };
     assert_eq!(ToolSchema::from(grouped).name, "akort.design");
+}
+
+#[test]
+fn mcp_screenshot_diagnostics_typed_and_empty_object_strict() {
+    let shot = McpScreenshotContent {
+        file: "a.akdesign".into(),
+        node_id: Some("screen.home".into()),
+        compiled_fig_path: Some("out.fig".into()),
+        compiled_fig_in_memory: false,
+        compiled_fig_sha256: "abc".into(),
+        png_sha256: "def".into(),
+        width: 1280,
+        height: 720,
+        scale_applied: 2.0,
+        cache_hit: true,
+        diagnostics: vec![CapabilityDiagnostic {
+            code: "UNSUPPORTED_BLEND".into(),
+            node_id: Some("n1".into()),
+            message: "blend mode approximated".into(),
+        }],
+    };
+    let shot_json = serde_json::to_string(&shot).expect("serialize screenshot");
+    let shot_val: serde_json::Value =
+        serde_json::from_str(&shot_json).expect("parse screenshot json");
+    let diags = shot_val["diagnostics"]
+        .as_array()
+        .expect("diagnostics array");
+    assert_eq!(diags.len(), 1);
+    assert_eq!(diags[0]["code"], "UNSUPPORTED_BLEND");
+    assert_eq!(diags[0]["node_id"], "n1");
+    assert_eq!(diags[0]["message"], "blend mode approximated");
+    let shot_rt: McpStructuredContent =
+        serde_json::from_str(&shot_json).expect("deserialize screenshot structured content");
+    assert!(
+        matches!(shot_rt, McpStructuredContent::Screenshot(ref s) if s == &shot),
+        "expected McpStructuredContent::Screenshot, got {shot_rt:?}"
+    );
+
+    assert_eq!(
+        serde_json::from_str::<EmptyObject>("{}").expect("empty object"),
+        EmptyObject {}
+    );
+    assert_eq!(
+        serde_json::from_str::<McpStructuredContent>("{}").expect("structured empty"),
+        McpStructuredContent::Empty(EmptyObject {})
+    );
+    assert_eq!(
+        serde_json::from_str::<McpResponseResult>("{}").expect("response empty"),
+        McpResponseResult::Empty(EmptyObject {})
+    );
+    for invalid in ["[]", r#"{"a":1}"#, "null", "0", r#""x""#] {
+        assert!(
+            serde_json::from_str::<EmptyObject>(invalid).is_err(),
+            "expected EmptyObject to reject {invalid}"
+        );
+    }
+    assert!(
+        serde_json::from_str::<McpStructuredContent>("[]").is_err(),
+        "expected McpStructuredContent to reject []"
+    );
+    assert!(
+        serde_json::from_str::<McpResponseResult>("[]").is_err(),
+        "expected McpResponseResult to reject []"
+    );
+}
+
+#[test]
+fn mcp_request_unified_envelope_duplicates_neg_zero_and_tool_result_strict() {
+    let reordered = r#"{"params":{"arguments":{"file":"a.akdesign"},"name":"get_metadata"},"method":"tools/call","jsonrpc":"2.0"}"#;
+    let r_str = TypedMcpRequest::parse_json_str(reordered).expect("parse_json_str reordered");
+    let r_slice =
+        TypedMcpRequest::parse_json_slice(reordered.as_bytes()).expect("parse_json_slice");
+    let r_de: TypedMcpRequest = serde_json::from_str(reordered).expect("serde_json reordered");
+    assert_eq!(r_str, r_slice);
+    assert_eq!(r_slice, r_de);
+
+    for (field, payload, expected_id) in [
+        (
+            "jsonrpc",
+            r#"{"jsonrpc":"2.0","jsonrpc":"2.0","id":7,"method":"ping"}"#,
+            Some(JsonRpcId::Uint(7)),
+        ),
+        (
+            "id",
+            r#"{"jsonrpc":"2.0","id":7,"id":8,"method":"ping"}"#,
+            None,
+        ),
+        (
+            "method",
+            r#"{"jsonrpc":"2.0","id":7,"method":"ping","method":"pong"}"#,
+            Some(JsonRpcId::Uint(7)),
+        ),
+        (
+            "params",
+            r#"{"jsonrpc":"2.0","id":7,"method":"ping","params":{},"params":{}}"#,
+            Some(JsonRpcId::Uint(7)),
+        ),
+    ] {
+        let err_str = TypedMcpRequest::parse_json_str(payload).expect_err("dup str");
+        let err_slice =
+            TypedMcpRequest::parse_json_slice(payload.as_bytes()).expect_err("dup slice");
+        let err_de = serde_json::from_str::<TypedMcpRequest>(payload).expect_err("dup de");
+        assert!(
+            matches!(err_str, McpRequestParseError::InvalidRequest { ref id, ref message } if *id == expected_id && message.contains(field)),
+            "parse_json_str unexpected error for duplicate {field}: {err_str:?}"
+        );
+        assert_eq!(err_str, err_slice);
+        assert!(
+            err_de.to_string().contains("duplicate field"),
+            "serde_json unexpected error for duplicate {field}: {err_de}"
+        );
+    }
+
+    for non_obj in ["[]", "123"] {
+        assert!(matches!(
+            TypedMcpRequest::parse_json_str(non_obj),
+            Err(McpRequestParseError::InvalidRequest { id: None, .. })
+        ));
+        assert!(matches!(
+            TypedMcpRequest::parse_json_slice(non_obj.as_bytes()),
+            Err(McpRequestParseError::InvalidRequest { id: None, .. })
+        ));
+        assert!(serde_json::from_str::<TypedMcpRequest>(non_obj).is_err());
+    }
+    assert!(matches!(
+        TypedMcpRequest::parse_json_str("[1, bad]"),
+        Err(McpRequestParseError::ParseError(_))
+    ));
+    assert!(matches!(
+        TypedMcpRequest::parse_json_slice(b"[1, bad]"),
+        Err(McpRequestParseError::ParseError(_))
+    ));
+
+    for neg_zero in [
+        r#"{"jsonrpc":"2.0","id":-0,"method":"ping"}"#,
+        r#"{"jsonrpc":"2.0","\u0069d":-0,"method":"ping"}"#,
+        r#"{"jsonrpc":"2.0","params":{"nested":{"id":-0.0,"s":"{\"id\":-0}","arr":[1,{"id":-0}]}},"method":"ping","id":-0}"#,
+    ] {
+        let req_str = TypedMcpRequest::parse_json_str(neg_zero).expect("str accepts -0");
+        let req_slice =
+            TypedMcpRequest::parse_json_slice(neg_zero.as_bytes()).expect("slice accepts -0");
+        assert_eq!(req_str.id, Some(JsonRpcId::Int(0)));
+        assert_eq!(req_slice.id, Some(JsonRpcId::Int(0)));
+    }
+    assert!(matches!(
+        TypedMcpRequest::parse_json_str(r#"{"jsonrpc":"1.0","id":-0,"method":"ping"}"#),
+        Err(McpRequestParseError::InvalidRequest {
+            id: Some(JsonRpcId::Int(0)),
+            ..
+        })
+    ));
+    assert!(matches!(
+        TypedMcpRequest::parse_json_slice(br#"{"jsonrpc":"1.0","id":-0,"method":"ping"}"#),
+        Err(McpRequestParseError::InvalidRequest {
+            id: Some(JsonRpcId::Int(0)),
+            ..
+        })
+    ));
+    assert!(
+        serde_json::from_str::<TypedMcpRequest>(r#"{"jsonrpc":"2.0","id":-0,"method":"ping"}"#)
+            .is_err()
+    );
+
+    for bad_num in ["-0.0", "0.0", "1.0", "1e2", "-0e0"] {
+        let payload = format!(r#"{{"jsonrpc":"2.0","id":{bad_num},"method":"ping"}}"#);
+        assert!(
+            matches!(
+                TypedMcpRequest::parse_json_str(&payload),
+                Err(McpRequestParseError::InvalidRequest { id: None, .. })
+            ),
+            "parse_json_str must reject id {bad_num}"
+        );
+        assert!(
+            matches!(
+                TypedMcpRequest::parse_json_slice(payload.as_bytes()),
+                Err(McpRequestParseError::InvalidRequest { id: None, .. })
+            ),
+            "parse_json_slice must reject id {bad_num}"
+        );
+    }
+
+    let std_tool_json =
+        r#"{"isError":false,"content":[{"type":"text","text":"ok"}],"structuredContent":{"k":1}}"#;
+    let std_res: McpResponseResult =
+        serde_json::from_str(std_tool_json).expect("standard tool result");
+    assert!(matches!(std_res, McpResponseResult::ToolCall(_)));
+
+    let ext_tool_json = r#"{"isError":false,"content":[{"type":"text","text":"ok"}],"structuredContent":{"k":1},"_meta":{"trace":"abc"}}"#;
+    let ext_res: McpResponseResult =
+        serde_json::from_str(ext_tool_json).expect("extended tool-like result");
+    assert!(
+        matches!(ext_res, McpResponseResult::Custom(_)),
+        "expected Custom for extended tool result, got {ext_res:?}"
+    );
+    let ext_rt_val: serde_json::Value =
+        serde_json::from_str(&serde_json::to_string(&ext_res).expect("re-serialize custom"))
+            .expect("parse re-serialized custom");
+    let ext_orig_val: serde_json::Value =
+        serde_json::from_str(ext_tool_json).expect("parse original extended json");
+    assert_eq!(ext_rt_val, ext_orig_val);
 }
 
 #[test]

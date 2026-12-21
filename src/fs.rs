@@ -3,7 +3,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{DesignError, DesignResult};
-use crate::limits::DesignLimits;
+use crate::limits::{DesignLimits, HARD_MAX_PROJECT_FILES, HARD_MAX_PROJECT_TOTAL_BYTES};
 
 #[cfg(unix)]
 use std::io::{Read, Write};
@@ -75,11 +75,13 @@ pub trait WorkspaceFs: Send + Sync {
     fn read_to_string(&self, rel_path: &str, max_bytes: usize) -> DesignResult<String>;
     fn exists(&self, rel_path: &str) -> DesignResult<bool>;
     fn list_dir(&self, rel_path: &str) -> DesignResult<Vec<DirEntryMeta>>;
+    /// Post-operation fallback that clamps `max_entries` to `HARD_MAX_PROJECT_FILES` and checks `entries.len()` after delegating to `self.list_dir`; custom external backends over untrusted or large directories SHOULD override this with streaming/preflight enforcement (as `JailedFs` does) so memory and I/O remain bounded prior to full enumeration.
     fn list_dir_with_limit(
         &self,
         rel_path: &str,
         max_entries: usize,
     ) -> DesignResult<Vec<DirEntryMeta>> {
+        let max_entries = max_entries.min(HARD_MAX_PROJECT_FILES);
         let entries = self.list_dir(rel_path)?;
         if entries.len() > max_entries {
             return Err(DesignError::LimitExceeded {
@@ -92,7 +94,9 @@ pub trait WorkspaceFs: Send + Sync {
     }
     fn write_atomic(&self, rel_path: &str, contents: &[u8]) -> DesignResult<()>;
     fn stat_digest(&self, rel_path: &str) -> DesignResult<FileDigest>;
+    /// Post-operation fallback that clamps `max_bytes` to `HARD_MAX_PROJECT_TOTAL_BYTES` and checks `digest.len` after delegating to `self.stat_digest`; custom external backends over untrusted or large files SHOULD override this with streaming/preflight enforcement (as `JailedFs` does) so memory and I/O remain bounded prior to full hashing.
     fn stat_digest_with_limit(&self, rel_path: &str, max_bytes: usize) -> DesignResult<FileDigest> {
+        let max_bytes = max_bytes.min(HARD_MAX_PROJECT_TOTAL_BYTES);
         let digest = self.stat_digest(rel_path)?;
         if digest.len > max_bytes as u64 {
             return Err(DesignError::LimitExceeded {
@@ -539,6 +543,7 @@ impl WorkspaceFs for JailedFs {
         rel_path: &str,
         max_entries: usize,
     ) -> DesignResult<Vec<DirEntryMeta>> {
+        let max_entries = max_entries.min(HARD_MAX_PROJECT_FILES);
         let components = sanitize_rel_path(rel_path, true)?;
         let dir_handle = self.open_dir_components(rel_path, &components)?;
         let dir_iter =
@@ -698,7 +703,7 @@ impl WorkspaceFs for JailedFs {
     fn stat_digest_with_limit(&self, rel_path: &str, max_bytes: usize) -> DesignResult<FileDigest> {
         let (fd, st) = self.open_regular_file(rel_path)?;
         let mtime_nanos = i128::from(st.st_mtime) * 1_000_000_000 + i128::from(st.st_mtime_nsec);
-        let max_bytes = max_bytes as u64;
+        let max_bytes = max_bytes.min(HARD_MAX_PROJECT_TOTAL_BYTES) as u64;
         if let Ok(size) = u64::try_from(st.st_size)
             && size > max_bytes
         {

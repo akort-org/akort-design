@@ -568,6 +568,137 @@ fn jailed_fs_list_dir_and_stat_digest_with_limits() {
     assert_eq!(digest.len, 5);
 }
 
+#[cfg(unix)]
+#[test]
+fn jailed_fs_with_limit_clamps_to_hard_ceilings() {
+    use akort_design::fs::{JailedFs, WorkspaceFs};
+
+    let jail_dir = tempfile::tempdir().expect("create jail tempdir");
+    let oversized = jail_dir.path().join("oversized.bin");
+    let file = std::fs::File::create(&oversized).expect("create oversized sparse file");
+    file.set_len(limits::HARD_MAX_PROJECT_TOTAL_BYTES as u64 + 1)
+        .expect("set sparse file length");
+    drop(file);
+
+    let hard_many = jail_dir.path().join("hard_many");
+    std::fs::create_dir(&hard_many).expect("create hard_many dir");
+    for idx in 0..=limits::HARD_MAX_PROJECT_FILES {
+        std::fs::File::create(hard_many.join(format!("f{idx:04}.akdesign")))
+            .expect("create empty test file");
+    }
+
+    let fs = JailedFs::new(jail_dir.path()).expect("init JailedFs");
+    match fs.stat_digest_with_limit("oversized.bin", usize::MAX) {
+        Err(DesignError::LimitExceeded { limit, actual, max }) => {
+            assert_eq!(limit, "MAX_PROJECT_TOTAL_BYTES");
+            assert_eq!(actual, limits::HARD_MAX_PROJECT_TOTAL_BYTES as u64 + 1);
+            assert_eq!(max, limits::HARD_MAX_PROJECT_TOTAL_BYTES as u64);
+        }
+        other => panic!("expected LimitExceeded for oversized.bin, got {other:?}"),
+    }
+    match fs.list_dir_with_limit("hard_many", usize::MAX) {
+        Err(DesignError::LimitExceeded { limit, actual, max }) => {
+            assert_eq!(limit, "MAX_PROJECT_FILES");
+            assert_eq!(actual, (limits::HARD_MAX_PROJECT_FILES + 1) as u64);
+            assert_eq!(max, limits::HARD_MAX_PROJECT_FILES as u64);
+        }
+        other => panic!("expected LimitExceeded for hard_many, got {other:?}"),
+    }
+}
+
+#[test]
+fn workspace_fs_default_with_limit_clamps_to_hard_ceilings() {
+    use akort_design::fs::{DirEntryMeta, WorkspaceFs};
+
+    struct UnboundedMockFs {
+        entry_count: usize,
+        file_len: u64,
+    }
+
+    impl WorkspaceFs for UnboundedMockFs {
+        fn root_display(&self) -> String {
+            "mock://".into()
+        }
+
+        fn read_bytes(&self, _rel_path: &str, _max_bytes: usize) -> DesignResult<Vec<u8>> {
+            Err(DesignError::UnsupportedFeature("mock read_bytes".into()))
+        }
+
+        fn read_to_string(&self, _rel_path: &str, _max_bytes: usize) -> DesignResult<String> {
+            Err(DesignError::UnsupportedFeature(
+                "mock read_to_string".into(),
+            ))
+        }
+
+        fn exists(&self, _rel_path: &str) -> DesignResult<bool> {
+            Ok(true)
+        }
+
+        fn list_dir(&self, _rel_path: &str) -> DesignResult<Vec<DirEntryMeta>> {
+            Ok((0..self.entry_count)
+                .map(|idx| DirEntryMeta {
+                    rel_path: format!("f{idx:04}.akdesign"),
+                    is_dir: false,
+                })
+                .collect())
+        }
+
+        fn write_atomic(&self, _rel_path: &str, _contents: &[u8]) -> DesignResult<()> {
+            Err(DesignError::UnsupportedFeature("mock write_atomic".into()))
+        }
+
+        fn stat_digest(&self, _rel_path: &str) -> DesignResult<FileDigest> {
+            Ok(FileDigest {
+                len: self.file_len,
+                mtime_nanos: 0,
+                sha256: "0".repeat(64),
+            })
+        }
+    }
+
+    let at_cap = UnboundedMockFs {
+        entry_count: limits::HARD_MAX_PROJECT_FILES,
+        file_len: limits::HARD_MAX_PROJECT_TOTAL_BYTES as u64,
+    };
+    assert_eq!(
+        at_cap
+            .list_dir_with_limit("", usize::MAX)
+            .expect("exact HARD_MAX_PROJECT_FILES succeeds")
+            .len(),
+        limits::HARD_MAX_PROJECT_FILES
+    );
+    assert_eq!(
+        at_cap
+            .stat_digest_with_limit("exact.bin", usize::MAX)
+            .expect("exact HARD_MAX_PROJECT_TOTAL_BYTES succeeds")
+            .len,
+        limits::HARD_MAX_PROJECT_TOTAL_BYTES as u64
+    );
+
+    let over_cap = UnboundedMockFs {
+        entry_count: limits::HARD_MAX_PROJECT_FILES + 1,
+        file_len: limits::HARD_MAX_PROJECT_TOTAL_BYTES as u64 + 1,
+    };
+    match over_cap.list_dir_with_limit("", usize::MAX) {
+        Err(DesignError::LimitExceeded { limit, actual, max }) => {
+            assert_eq!(limit, "MAX_PROJECT_FILES");
+            assert_eq!(actual, (limits::HARD_MAX_PROJECT_FILES + 1) as u64);
+            assert_eq!(max, limits::HARD_MAX_PROJECT_FILES as u64);
+        }
+        other => panic!("expected LimitExceeded from default list_dir_with_limit, got {other:?}"),
+    }
+    match over_cap.stat_digest_with_limit("oversized.bin", usize::MAX) {
+        Err(DesignError::LimitExceeded { limit, actual, max }) => {
+            assert_eq!(limit, "MAX_PROJECT_TOTAL_BYTES");
+            assert_eq!(actual, limits::HARD_MAX_PROJECT_TOTAL_BYTES as u64 + 1);
+            assert_eq!(max, limits::HARD_MAX_PROJECT_TOTAL_BYTES as u64);
+        }
+        other => {
+            panic!("expected LimitExceeded from default stat_digest_with_limit, got {other:?}")
+        }
+    }
+}
+
 #[test]
 fn auto_layout_normalize_nan_counter_axis_spacing_and_align_space_between() {
     let mut al = AutoLayout {

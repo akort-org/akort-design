@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::Range;
 
-use serde::{Deserialize, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::ir::node::{NodeKind, NodeRecord};
 use crate::ir::paint::ColorRgba;
@@ -358,6 +358,13 @@ pub struct FigMetaJson {
     pub exported_at: Option<String>,
 }
 
+fn deserialize_optional_metadata<'de, D>(deserializer: D) -> Result<Option<PropertyValue>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    PropertyValue::deserialize(deserializer).map(Some)
+}
+
 /// Binary Kiwi bytes (and optional legacy metadata) for unmodeled/pattern/custom paints.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct UnknownPaintRaw {
@@ -367,7 +374,11 @@ pub struct UnknownPaintRaw {
         with = "crate::ir::wire_types::bytes_b64"
     )]
     pub kiwi_bytes: Vec<u8>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_metadata",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub metadata: Option<PropertyValue>,
 }
 
@@ -406,7 +417,11 @@ pub struct UnknownEffectRaw {
         with = "crate::ir::wire_types::bytes_b64"
     )]
     pub kiwi_bytes: Vec<u8>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_metadata",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub metadata: Option<PropertyValue>,
 }
 
@@ -437,8 +452,7 @@ impl UnknownEffectRaw {
 }
 
 /// Concrete replacement value for a lint autofix operation.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(untagged)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum FixReplacement {
     String(String),
     Float(f32),
@@ -487,10 +501,88 @@ impl Serialize for FixReplacement {
                         "non-finite f32 cannot be serialized in FixReplacement",
                     ));
                 }
-                serializer.serialize_f32(normalize_f32(*v))
+                serializer.serialize_f64(f64::from(normalize_f32(*v)))
             }
             Self::Bool(b) => serializer.serialize_bool(*b),
         }
+    }
+}
+
+impl<'de> Deserialize<'de> for FixReplacement {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct FixReplacementVisitor;
+
+        impl FixReplacementVisitor {
+            fn float_from_f64<E: serde::de::Error>(v: f64) -> Result<FixReplacement, E> {
+                if !v.is_finite() || v.abs() > f64::from(f32::MAX) {
+                    return Err(E::custom(
+                        "FixReplacement float must be finite and within f32 range",
+                    ));
+                }
+                let f = normalize_f32(v as f32);
+                if !f.is_finite() {
+                    return Err(E::custom(
+                        "FixReplacement float must be finite and within f32 range",
+                    ));
+                }
+                Ok(FixReplacement::Float(f))
+            }
+        }
+
+        impl<'de> serde::de::Visitor<'de> for FixReplacementVisitor {
+            type Value = FixReplacement;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a string, finite f32 number, or boolean")
+            }
+
+            fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(FixReplacement::Bool(v))
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(FixReplacement::String(v.to_owned()))
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(FixReplacement::String(v))
+            }
+
+            fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Self::float_from_f64(v)
+            }
+
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Self::float_from_f64(v as f64)
+            }
+
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Self::float_from_f64(v as f64)
+            }
+        }
+
+        deserializer.deserialize_any(FixReplacementVisitor)
     }
 }
 
@@ -519,6 +611,7 @@ impl From<bool> for FixReplacement {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NodeSummary {
     pub id: String,
     pub source_id: Option<String>,
@@ -551,6 +644,7 @@ impl NodeSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PageSummary {
     pub id: String,
     pub name: String,

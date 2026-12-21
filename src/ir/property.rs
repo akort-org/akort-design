@@ -392,8 +392,8 @@ impl Serializer for MapKeySerializer {
     type SerializeStruct = ser::Impossible<String, PropertySerError>;
     type SerializeStructVariant = ser::Impossible<String, PropertySerError>;
 
-    fn serialize_bool(self, _v: bool) -> Result<String, PropertySerError> {
-        Err(PropertySerError("map key must be a string".to_owned()))
+    fn serialize_bool(self, v: bool) -> Result<String, PropertySerError> {
+        Ok(if v { "true" } else { "false" }.to_owned())
     }
 
     fn serialize_i8(self, v: i8) -> Result<String, PropertySerError> {
@@ -436,12 +436,20 @@ impl Serializer for MapKeySerializer {
         Ok(v.to_string())
     }
 
-    fn serialize_f32(self, _v: f32) -> Result<String, PropertySerError> {
-        Err(PropertySerError("map key must be a string".to_owned()))
+    fn serialize_f32(self, v: f32) -> Result<String, PropertySerError> {
+        if v.is_finite() {
+            serde_json::to_string(&v).map_err(|err| PropertySerError(err.to_string()))
+        } else {
+            Err(PropertySerError("map key float must be finite".to_owned()))
+        }
     }
 
-    fn serialize_f64(self, _v: f64) -> Result<String, PropertySerError> {
-        Err(PropertySerError("map key must be a string".to_owned()))
+    fn serialize_f64(self, v: f64) -> Result<String, PropertySerError> {
+        if v.is_finite() {
+            serde_json::to_string(&v).map_err(|err| PropertySerError(err.to_string()))
+        } else {
+            Err(PropertySerError("map key float must be finite".to_owned()))
+        }
     }
 
     fn serialize_char(self, v: char) -> Result<String, PropertySerError> {

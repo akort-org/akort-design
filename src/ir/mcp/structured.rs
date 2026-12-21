@@ -1,10 +1,12 @@
 use std::collections::BTreeMap;
+use std::fmt;
 
-use serde::{Deserialize, Serialize};
+use serde::de::{self, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::error::ErrorCode;
 use crate::ir::code_connect::{
-    CodeConnectEntry, DiffReport, LintIssue, OverlapReport, PixelDiffReport,
+    CapabilityDiagnostic, CodeConnectEntry, DiffReport, LintIssue, OverlapReport, PixelDiffReport,
 };
 use crate::ir::layout::{LayoutBox, ViewportSpec};
 use crate::ir::paint::{Effect, Paint};
@@ -14,9 +16,39 @@ use crate::ir::text::TextStyle;
 use crate::ir::variable::{SharedStyleKind, VariableMode, VariableValue};
 use crate::ir::{OccurrenceId, normalize_f32};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 pub struct EmptyObject {}
+
+struct EmptyObjectVisitor;
+
+impl<'de> Visitor<'de> for EmptyObjectVisitor {
+    type Value = EmptyObject;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("an empty JSON object `{}`")
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        if let Some(key) = map.next_key::<String>()? {
+            return Err(de::Error::custom(format!(
+                "unexpected field `{key}` in empty object"
+            )));
+        }
+        Ok(EmptyObject {})
+    }
+}
+
+impl<'de> Deserialize<'de> for EmptyObject {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_map(EmptyObjectVisitor)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -175,7 +207,7 @@ pub struct McpScreenshotContent {
     pub height: u32,
     pub scale_applied: f32,
     pub cache_hit: bool,
-    pub diagnostics: Vec<String>,
+    pub diagnostics: Vec<CapabilityDiagnostic>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -480,7 +480,7 @@ impl<'a> LayoutContext<'a> {
             };
             let node = &resolved_occ.node;
 
-            let style = build_node_style(node, parent_ctx, root_placement.as_ref())?;
+            let mut style = build_node_style(node, parent_ctx, root_placement.as_ref())?;
 
             if let Some(al) = node
                 .auto_layout
@@ -533,6 +533,24 @@ impl<'a> LayoutContext<'a> {
                 }
 
                 let taffy_id = if child_taffy_ids.is_empty() {
+                    // Empty Hug auto-layout frames in Figma retain their authored non-zero size
+                    // rather than collapsing to padding-only 0x0.
+                    if node.layout_sizing_h == SizingMode::Hug
+                        && node.layout_grow <= 0.0
+                        && style.size.width.is_auto()
+                        && node.width.is_finite()
+                        && node.width > 0.0
+                    {
+                        style.size.width = taffy::Dimension::length(node.width);
+                    }
+                    if node.layout_sizing_v == SizingMode::Hug
+                        && node.layout_grow <= 0.0
+                        && style.size.height.is_auto()
+                        && node.height.is_finite()
+                        && node.height > 0.0
+                    {
+                        style.size.height = taffy::Dimension::length(node.height);
+                    }
                     taffy.new_leaf(style)
                 } else {
                     taffy.new_with_children(style, &child_taffy_ids)

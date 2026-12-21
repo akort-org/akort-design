@@ -37,6 +37,12 @@ const FIGMA_1X_GOLDENS: &[FigmaGolden] = &[
         "1x/Settings · Appearance.png",
         D1280,
     ),
+    (
+        "Settings · Storage",
+        "27:5596",
+        "1x/Settings · Storage.png",
+        D1280,
+    ),
     ("Profile · Logs", "20:1210", "1x/Profile · Logs.png", D1280),
     ("Profile · Mods", "17:46", "1x/Profile · Mods.png", D1280),
     (

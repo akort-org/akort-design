@@ -317,7 +317,7 @@ fn read_jailed_fig_locked(
     engine.with_peeked_read_fence(|peeked| {
         let max_fig = peeked.effective_limits.max_fig_input_bytes;
         let eff_budget = budget.with_effective_cap(peeked.effective_limits.max_peak_request_bytes);
-        let _digests = engine.collect_workspace_digests_for_limits(&peeked.effective_limits)?;
+        let _digests = engine.collect_and_verify_workspace_digests(peeked)?;
         read_jailed_fig_once(
             engine,
             fig_rel,

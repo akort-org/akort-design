@@ -319,14 +319,12 @@ impl RenderAndCompare for OpenPencilProcessRenderer<'_> {
                 ))
             })?;
         let fig_rel = self.resolve_fig(target)?;
-        let (effective, budget, fig_bytes, fig_res, expected, expected_res) =
+        let (effective, budget, fig_bytes, fig_res) =
             self.engine.with_peeked_read_fence(|peeked| {
                 let effective = peeked.effective_limits;
                 let budget = RequestMemoryBudget::new(effective.max_peak_request_bytes);
                 enforce_budget_ceiling(&budget)?;
-                let _digests = self
-                    .engine
-                    .collect_workspace_digests_for_limits(&effective)?;
+                let _digests = self.engine.collect_and_verify_workspace_digests(peeked)?;
                 let cap = effective.max_fig_input_bytes.min(budget.limit_bytes());
                 let mut fig_res = budget.try_reserve(cap)?;
                 let fig_bytes = self
@@ -336,20 +334,7 @@ impl RenderAndCompare for OpenPencilProcessRenderer<'_> {
                 if resident != fig_res.bytes() {
                     fig_res.resize(resident)?;
                 }
-                let (expected, expected_res) = read_bytes_budgeted(
-                    self.engine.fs(),
-                    target_png_rel,
-                    MAX_IMAGE_ENCODED_BYTES,
-                    &budget,
-                )?;
-                Ok((
-                    effective,
-                    budget,
-                    fig_bytes,
-                    fig_res,
-                    expected,
-                    expected_res,
-                ))
+                Ok((effective, budget, fig_bytes, fig_res))
             })?;
         let tmp = io_util::create_private_temp_dir("akort-op")?;
         let fig_sha = hex::encode(Sha256::digest(&fig_bytes));
@@ -365,6 +350,12 @@ impl RenderAndCompare for OpenPencilProcessRenderer<'_> {
 
         let (rendered, rendered_res) =
             io_util::read_regular_file_budgeted(&out_png, MAX_IMAGE_ENCODED_BYTES, &budget)?;
+        let (expected, expected_res) = read_bytes_budgeted(
+            self.engine.fs(),
+            target_png_rel,
+            MAX_IMAGE_ENCODED_BYTES,
+            &budget,
+        )?;
         let mut report = compare_png_bytes_with_limits(
             rendered,
             rendered_res,

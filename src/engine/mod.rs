@@ -296,6 +296,15 @@ impl DesignEngine {
         self.collect_workspace_digests_with_limits(limits)
     }
 
+    pub fn collect_and_verify_workspace_digests(
+        &self,
+        peeked: &crate::linker::PeekedManifestSnapshot,
+    ) -> DesignResult<BTreeMap<String, FileDigest>> {
+        let digests = self.collect_workspace_digests_with_limits(&peeked.effective_limits)?;
+        Self::verify_manifest_digest_against_peeked(&digests, peeked)?;
+        Ok(digests)
+    }
+
     pub fn fs(&self) -> &JailedFs {
         &self.fs
     }

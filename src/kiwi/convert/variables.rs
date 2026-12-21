@@ -2,9 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::DesignResult;
 use crate::ir::{
-    AkDesignDocument, BlendMode, ComponentPropDef, ComponentPropType, NodeId, NodeKind, NodeRecord,
-    OverrideValue, Paint, PaintKind, PreservedFigData, PropertyValue, SharedStyleKind, TextCase,
-    TextDecoration, Transform2D, VariableMode, VariableType, VariableValue, WireGuid,
+    AkDesignDocument, BlendMode, NodeId, NodeRecord, Paint, PaintKind, PreservedFigData,
+    SharedStyleKind, TextCase, TextDecoration, Transform2D, VariableMode, VariableType,
+    VariableValue, WireGuid,
 };
 use crate::kiwi::schema_table::{KiwiSchema, KiwiValue};
 use crate::kiwi::stream::WireStoreReader;
@@ -14,6 +14,7 @@ use super::blob_table::{GuidAllocator, apply_preserved_unmodeled, apply_raw_unmo
 use super::compile_pass::{
     PendingNodeEmissions, splice_all_records_for_guid, splice_primary_with_companions,
 };
+use super::component_props::export_component_props_and_overrides;
 use super::paints::{effect_to_kiwi, paint_to_kiwi};
 use super::raw_match::{collection_matches_raw_nc, style_matches_raw_nc, variable_matches_raw_nc};
 use super::text::{
@@ -225,66 +226,6 @@ pub(super) fn import_variable_value(
     }
 }
 
-pub(super) fn component_prop_defs_from_nc(nc: &KiwiValue) -> BTreeMap<String, ComponentPropDef> {
-    let mut out = BTreeMap::new();
-    let Some(defs) = nc.field("componentPropDefs").and_then(KiwiValue::as_array) else {
-        return out;
-    };
-    for def in defs {
-        if def.field("isDeleted").and_then(KiwiValue::as_bool) == Some(true) {
-            continue;
-        }
-        let name = def
-            .field("name")
-            .and_then(KiwiValue::as_str)
-            .unwrap_or("")
-            .to_owned();
-        if name.is_empty() {
-            continue;
-        }
-        let prop_type = match def.field("type").and_then(KiwiValue::as_str) {
-            Some("TEXT") => ComponentPropType::Text,
-            Some("INSTANCE_SWAP") => ComponentPropType::InstanceSwap,
-            Some("VARIANT") => ComponentPropType::Variant,
-            _ => ComponentPropType::Boolean,
-        };
-        let default_value = if let Some(init) = def.field("initialValue") {
-            match prop_type {
-                ComponentPropType::Boolean => init
-                    .field("boolValue")
-                    .and_then(KiwiValue::as_bool)
-                    .map_or(PropertyValue::Bool(false), PropertyValue::Bool),
-                ComponentPropType::Text | ComponentPropType::Variant => init
-                    .field("textValue")
-                    .and_then(|td| td.field("characters"))
-                    .and_then(KiwiValue::as_str)
-                    .map_or_else(
-                        || PropertyValue::String(String::new()),
-                        |s| PropertyValue::String(s.to_owned()),
-                    ),
-                ComponentPropType::InstanceSwap => init
-                    .field("guidValue")
-                    .and_then(guid_from_kiwi)
-                    .map_or(PropertyValue::Null, |g| {
-                        PropertyValue::String(g.to_string())
-                    }),
-            }
-        } else {
-            PropertyValue::Null
-        };
-        out.insert(
-            name.clone(),
-            ComponentPropDef {
-                name,
-                prop_type,
-                default_value,
-                variant_options: Vec::new(),
-            },
-        );
-    }
-    out
-}
-
 pub(super) fn variable_type_to_wire(t: VariableType) -> &'static str {
     match t {
         VariableType::Color => "COLOR",
@@ -348,103 +289,16 @@ pub(super) fn export_node_props_overrides_vars_styles(
     sha256_to_wire: &BTreeMap<String, String>,
     alloc: &mut GuidAllocator,
 ) -> DesignResult<()> {
-    if !node.component_props.is_empty() {
-        let mut defs = Vec::with_capacity(node.component_props.len());
-        for (pidx, (pname, pdef)) in node.component_props.iter().enumerate() {
-            let pguid = alloc.alloc_deterministic(&format!("prop:{}:{pname}", nid.as_str()), 3);
-            let ptype_wire = match pdef.prop_type {
-                ComponentPropType::Boolean => "BOOL",
-                ComponentPropType::Text => "TEXT",
-                ComponentPropType::InstanceSwap => "INSTANCE_SWAP",
-                ComponentPropType::Variant => "VARIANT",
-            };
-            let mut iv = BTreeMap::new();
-            match pdef.prop_type {
-                ComponentPropType::Boolean => {
-                    iv.insert(
-                        "boolValue".to_owned(),
-                        KiwiValue::Bool(pdef.default_value.as_bool().unwrap_or(false)),
-                    );
-                }
-                ComponentPropType::Text | ComponentPropType::Variant => {
-                    let chars = pdef.default_value.as_str().unwrap_or("").to_owned();
-                    iv.insert(
-                        "textValue".to_owned(),
-                        kv_obj([("characters", KiwiValue::String(chars))]),
-                    );
-                }
-                ComponentPropType::InstanceSwap => {
-                    if let Some(target_str) = pdef.default_value.as_str()
-                        && let Some(&tg) = node_id_to_guid.get(&NodeId::new(target_str))
-                    {
-                        iv.insert("guidValue".to_owned(), guid_to_kiwi(tg));
-                    }
-                }
-            }
-            defs.push(kv_obj([
-                ("id", guid_to_kiwi(pguid)),
-                ("name", KiwiValue::String(pname.clone())),
-                ("sortPosition", KiwiValue::String(fractional_position(pidx))),
-                ("type", KiwiValue::enum_named(ptype_wire)),
-                ("initialValue", KiwiValue::Object(iv)),
-            ]));
-        }
-        nc.insert("componentPropDefs".to_owned(), KiwiValue::Array(defs));
-    }
-
-    if node.kind == NodeKind::Instance
-        && let Some(comp_id) = &node.component_id
-        && let Some(&comp_guid) = node_id_to_guid.get(comp_id)
-    {
-        let mut sd = kv_map([("symbolID", guid_to_kiwi(comp_guid))]);
-        if !node.instance_overrides.is_empty() {
-            let mut ov_list = Vec::new();
-            for ov in &node.instance_overrides {
-                let guids: Vec<KiwiValue> = ov
-                    .target_path
-                    .split('/')
-                    .filter(|seg| !seg.is_empty())
-                    .filter_map(|seg| {
-                        node_id_to_guid
-                            .get(&NodeId::new(seg))
-                            .copied()
-                            .map(guid_to_kiwi)
-                    })
-                    .collect();
-                if guids.is_empty() {
-                    continue;
-                }
-                let mut entry =
-                    kv_map([("guidPath", kv_obj([("guids", KiwiValue::Array(guids))]))]);
-                match &ov.value {
-                    OverrideValue::Text(s) => {
-                        entry.insert(
-                            "textData".to_owned(),
-                            kv_obj([("characters", KiwiValue::String(s.clone()))]),
-                        );
-                    }
-                    OverrideValue::Visible(v) => {
-                        entry.insert("visible".to_owned(), KiwiValue::Bool(*v));
-                    }
-                    OverrideValue::Fills(paints) => {
-                        let kp: Vec<KiwiValue> = paints
-                            .iter()
-                            .map(|p| paint_to_kiwi(p, schema, resolve_var_guid, sha256_to_wire))
-                            .collect::<DesignResult<_>>()?;
-                        entry.insert("fillPaints".to_owned(), KiwiValue::Array(kp));
-                    }
-                    OverrideValue::Icon(_)
-                    | OverrideValue::ImageAsset(_)
-                    | OverrideValue::Property(_) => {}
-                }
-                ov_list.push(KiwiValue::Object(entry));
-            }
-            if !ov_list.is_empty() {
-                sd.insert("symbolOverrides".to_owned(), KiwiValue::Array(ov_list));
-            }
-        }
-        nc.insert("symbolData".to_owned(), KiwiValue::Object(sd));
-    }
+    export_component_props_and_overrides(
+        nc,
+        node,
+        nid,
+        node_id_to_guid,
+        schema,
+        resolve_var_guid,
+        sha256_to_wire,
+        alloc,
+    )?;
 
     if !node.variable_bindings.fields.is_empty() {
         let entries: Vec<KiwiValue> = node

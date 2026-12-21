@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -162,6 +162,14 @@ fn run_parity(cmd: &ParsedCmd) -> DesignResult<u8> {
         println!("{}", report.to_json_pretty()?);
     } else {
         println!("{}", report.format_table());
+        for result in &report.results {
+            let mut seen = BTreeSet::new();
+            for diag in &result.report.diagnostics {
+                if seen.insert(diag.as_str()) {
+                    eprintln!("warning[parity:{}]: {diag}", result.target_name);
+                }
+            }
+        }
     }
     Ok(report.exit_code() as u8)
 }
@@ -556,7 +564,7 @@ fn document_retained_bytes(doc: &AkDesignDocument) -> usize {
         add(n.fills.capacity() * sz::<Paint>() + n.strokes.capacity() * sz::<Stroke>());
         add(n.effects.capacity() * sz::<Effect>() + mb(&n.component_props));
         add(n.instance_overrides.capacity() * sz::<InstanceOverride>() + sm(&n.style_refs));
-        add(sm(&n.variable_bindings.fields) + sm(&n.pinned_modes));
+        add(sm(&n.variable_bindings.fields) + sm(&n.pinned_modes) + sm(&n.component_prop_refs));
         if let Some(tx) = &n.text {
             let (f, r) = (&tx.default_style.font, tx.runs.capacity() * sz::<TextRun>());
             add(c(&tx.content) + c(&f.family) + c(&f.style) + r);
@@ -574,9 +582,10 @@ fn document_retained_bytes(doc: &AkDesignDocument) -> usize {
             add(c(&ov.target_path));
             match &ov.value {
                 Ov::Text(s) | Ov::Icon(s) | Ov::ImageAsset(s) => add(c(s)),
-                Ov::Fills(ps) => add(ps.capacity() * sz::<Paint>()),
+                Ov::ComponentSwap(id) => add(id.capacity()),
+                Ov::Fills(ps) | Ov::StrokePaints(ps) => add(ps.capacity() * sz::<Paint>()),
                 Ov::Property(pv) => add(pv.estimated_heap_bytes()),
-                Ov::Visible(_) => {}
+                Ov::Visible(_) | Ov::Opacity(_) | Ov::Size { .. } => {}
             }
         }
     }

@@ -17,13 +17,12 @@ use crate::scene::emit_metadata_xml_with_limits;
 use crate::traits::DesignService;
 use crate::variables::resolve::get_variable_defs_mcp_with_limits;
 
-use super::compile::DiffPixelInputs;
 use super::filter::{
     collect_overlap_scope_occurrence_ids, collect_subtree_filter_keys, encode_mcp_png_block,
     filter_lint_report, parse_lint_preset, parse_mode_string_for_doc, parse_viewport_size_str,
     resolve_metadata_root_id, validate_render_request,
 };
-use super::{DesignEngine, MatrixSweepCell, MatrixSweepOptions, RenderRequest};
+use super::{DesignEngine, DiffPixelInputs, MatrixSweepCell, MatrixSweepOptions, RenderRequest};
 
 const DEFAULT_PIXEL_DIFF_THRESHOLD: f32 = 0.1;
 
@@ -329,6 +328,7 @@ impl DesignEngine {
             artifact,
             rgba_a,
             rgba_b,
+            diagnostics,
             effective_limits,
             effective_budget,
         } = inputs;
@@ -382,6 +382,7 @@ impl DesignEngine {
             diff_pct: report.diff_pct,
             ssim: report.ssim,
             diff_bounds: bounds.map(diff_bounds_to_mcp),
+            diagnostics,
         });
         Ok(
             McpToolResult::ok_with_blocks(summary, extra_blocks, structured)
@@ -440,6 +441,7 @@ impl DesignEngine {
             node_id: node_id.map(str::to_owned),
             semantic: result.semantic,
             visual: result.visual,
+            diagnostics: result.diagnostics,
         });
         Ok(McpToolResult::ok(summary, structured)
             .with_response_limit_bytes(effective_limits.max_mcp_response_bytes))

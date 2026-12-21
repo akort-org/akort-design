@@ -1,5 +1,5 @@
 use super::*;
-use crate::kiwi::schema_table::{default_fig_schema, encode_message};
+use crate::kiwi::schema_table::{encode_message, try_default_fig_schema};
 use crate::kiwi::wire::DEFLATE_ENCODE_SCRATCH_BYTES;
 
 fn kv_guid(s: u32, l: u32) -> KiwiValue {
@@ -48,7 +48,7 @@ pub(super) fn assert_peak_err<T>(res: DesignResult<T>) {
 
 #[test]
 fn scan_build_and_parent_index_tombstone_and_limits() {
-    let schema = default_fig_schema();
+    let schema = try_default_fig_schema().expect("embedded fig.kiwi.bin schema");
     let msg = KiwiValue::Object(BTreeMap::from([
         ("sessionID".into(), KiwiValue::Uint(9)),
         (
@@ -130,7 +130,10 @@ fn scan_build_and_parent_index_tombstone_and_limits() {
 
 #[test]
 fn reader_open_budget_and_corruption_checks() {
-    let (schema, limits) = (default_fig_schema(), DesignLimits::default());
+    let (schema, limits) = (
+        try_default_fig_schema().expect("embedded fig.kiwi.bin schema"),
+        DesignLimits::default(),
+    );
     let raw = encode_message(
         schema,
         "Message",
@@ -170,7 +173,7 @@ fn reader_open_budget_and_corruption_checks() {
 #[test]
 fn splicer_verbatim_roundtrip_and_deflate_scratch() {
     let (schema, budget, limits) = (
-        default_fig_schema(),
+        try_default_fig_schema().expect("embedded fig.kiwi.bin schema"),
         RequestMemoryBudget::default(),
         DesignLimits::default(),
     );
@@ -200,7 +203,10 @@ fn splicer_verbatim_roundtrip_and_deflate_scratch() {
 
 #[test]
 fn scan_duplicate_guid_geometric_growth_under_tight_budget() {
-    let (schema, limits) = (default_fig_schema(), DesignLimits::default());
+    let (schema, limits) = (
+        try_default_fig_schema().expect("embedded fig.kiwi.bin schema"),
+        DesignLimits::default(),
+    );
     let dup_guid = WireGuid::new(1, 7);
     let encode_dups = |count: usize| {
         let records = (0..count)
@@ -276,7 +282,7 @@ fn scan_duplicate_guid_geometric_growth_under_tight_budget() {
 #[test]
 fn reader_open_rejects_tampered_index_and_trailing_bytes() {
     let (schema, budget, limits) = (
-        default_fig_schema(),
+        try_default_fig_schema().expect("embedded fig.kiwi.bin schema"),
         RequestMemoryBudget::default(),
         DesignLimits::default(),
     );
@@ -375,7 +381,10 @@ fn reader_open_rejects_tampered_index_and_trailing_bytes() {
 
 #[test]
 fn node_slice_bytes_borrows_without_budget_and_primary_slice() {
-    let (schema, limits) = (default_fig_schema(), DesignLimits::default());
+    let (schema, limits) = (
+        try_default_fig_schema().expect("embedded fig.kiwi.bin schema"),
+        DesignLimits::default(),
+    );
     let raw = encode_message(
         schema,
         "Message",
@@ -436,7 +445,7 @@ fn node_slice_bytes_borrows_without_budget_and_primary_slice() {
 #[test]
 fn reader_open_rejects_trailing_compressed_bytes() {
     let (schema, budget, limits) = (
-        default_fig_schema(),
+        try_default_fig_schema().expect("embedded fig.kiwi.bin schema"),
         RequestMemoryBudget::default(),
         DesignLimits::default(),
     );
@@ -461,7 +470,7 @@ fn reader_open_rejects_trailing_compressed_bytes() {
 #[test]
 fn missing_node_changes_field_is_tracked_and_rejected_when_required() {
     let (schema, budget, limits) = (
-        default_fig_schema(),
+        try_default_fig_schema().expect("embedded fig.kiwi.bin schema"),
         RequestMemoryBudget::default(),
         DesignLimits::default(),
     );

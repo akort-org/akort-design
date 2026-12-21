@@ -436,14 +436,15 @@ pub(crate) fn find_matching_text_style<'a>(
 }
 
 pub(super) fn is_placeholder_name(name: &str) -> bool {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| {
         Regex::new(
             r"(?i)^(?:Frame|Rectangle|Rounded ?Rectangle|Group|Text|Ellipse|Vector|Line|Polygon|Star|Section|Component|Instance|Image|Artboard)\s+\d+$",
         )
-        .expect("valid placeholder regex")
-    });
-    re.is_match(name.trim())
+        .ok()
+    })
+    .as_ref()
+    .is_some_and(|re| re.is_match(name.trim()))
 }
 
 fn split_identifier_tokens(name: &str) -> Vec<String> {

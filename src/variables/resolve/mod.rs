@@ -8,14 +8,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    AkDesignDocument, ColorRgba, Effect, NodeRecord, Paint, PaintKind, ResolvedStyleSnapshot,
-    ResolvedTokens, SharedStyle, SharedStyleKind, TextStyle, ThemeOverlay, VariableValue,
+    AkDesignDocument, CapabilityDiagnostic, ColorRgba, Effect, NodeRecord, Paint, PaintKind,
+    ResolvedStyleSnapshot, ResolvedTokens, SharedStyle, SharedStyleKind, TextStyle, ThemeOverlay,
+    VariableValue,
 };
 
 pub use bindings::{
     effective_modes_for_node, resolve_document_bindings, resolve_document_bindings_with_limits,
     resolve_node_value, resolve_shared_style, resolve_token_ref, resolve_tokens,
-    resolve_view_bindings,
+    resolve_view_bindings, resolve_view_bindings_with_diagnostics,
 };
 pub(crate) use overlay::{
     build_override_map, collection_mode_ids, find_collection, lookup_effective_raw_value,
@@ -43,6 +44,11 @@ pub struct ResolvedSharedStyle {
     pub effects: Vec<Effect>,
 }
 
+pub(super) struct DiagSink<'a> {
+    pub(super) node_id: Option<&'a str>,
+    pub(super) out: &'a mut Vec<CapabilityDiagnostic>,
+}
+
 pub(super) struct ResolveCtx<'a> {
     pub(super) doc: &'a AkDesignDocument,
     pub(super) overrides: BTreeMap<(String, String), VariableValue>,
@@ -66,8 +72,18 @@ impl<'a> ResolveCtx<'a> {
         var_name: &str,
         active_modes: &BTreeMap<String, String>,
     ) -> DesignResult<VariableValue> {
+        self.resolve_variable_with_diag(collection_ref, var_name, active_modes, None)
+    }
+
+    pub(super) fn resolve_variable_with_diag(
+        &self,
+        collection_ref: &str,
+        var_name: &str,
+        active_modes: &BTreeMap<String, String>,
+        diag: Option<&mut DiagSink<'_>>,
+    ) -> DesignResult<VariableValue> {
         let mut chain = Vec::new();
-        self.resolve_variable_inner(collection_ref, var_name, active_modes, &mut chain)
+        self.resolve_variable_inner(collection_ref, var_name, active_modes, &mut chain, diag)
     }
 
     fn resolve_variable_inner(
@@ -76,6 +92,7 @@ impl<'a> ResolveCtx<'a> {
         var_name: &str,
         active_modes: &BTreeMap<String, String>,
         chain: &mut Vec<String>,
+        mut diag: Option<&mut DiagSink<'_>>,
     ) -> DesignResult<VariableValue> {
         let (col_key, col) = find_collection(self.doc, collection_ref).ok_or_else(|| {
             if chain.is_empty() {
@@ -127,7 +144,14 @@ impl<'a> ResolveCtx<'a> {
                 .get(col_key)
                 .map(String::as_str)
                 .unwrap_or(col.default_mode.as_str());
-            lookup_mode_value(col_key, col, var_name, var_def, mode_key)?
+            lookup_mode_value(
+                col_key,
+                col,
+                var_name,
+                var_def,
+                mode_key,
+                diag.as_deref_mut(),
+            )?
         };
 
         let resolved = match raw_value {
@@ -145,7 +169,13 @@ impl<'a> ResolveCtx<'a> {
                             other => other,
                         }
                     })?;
-                self.resolve_variable_inner(&resolved_col, &resolved_name, active_modes, chain)?
+                self.resolve_variable_inner(
+                    &resolved_col,
+                    &resolved_name,
+                    active_modes,
+                    chain,
+                    diag,
+                )?
             }
             mut concrete => {
                 concrete.normalize();
@@ -171,8 +201,17 @@ impl<'a> ResolveCtx<'a> {
         raw_ref: &str,
         active_modes: &BTreeMap<String, String>,
     ) -> DesignResult<(String, VariableValue)> {
+        self.resolve_token_ref_str_with_diag(raw_ref, active_modes, None)
+    }
+
+    fn resolve_token_ref_str_with_diag(
+        &self,
+        raw_ref: &str,
+        active_modes: &BTreeMap<String, String>,
+        diag: Option<&mut DiagSink<'_>>,
+    ) -> DesignResult<(String, VariableValue)> {
         let (col_key, var_name) = parse_token_ref_target(self.doc, raw_ref)?;
-        let value = self.resolve_variable(&col_key, &var_name, active_modes)?;
+        let value = self.resolve_variable_with_diag(&col_key, &var_name, active_modes, diag)?;
         Ok((format!("{col_key}.{var_name}"), value))
     }
 
@@ -180,8 +219,9 @@ impl<'a> ResolveCtx<'a> {
         &self,
         raw_ref: &str,
         active_modes: &BTreeMap<String, String>,
+        diag: Option<&mut DiagSink<'_>>,
     ) -> DesignResult<(String, ColorRgba)> {
-        let (canonical, val) = self.resolve_token_ref_str(raw_ref, active_modes)?;
+        let (canonical, val) = self.resolve_token_ref_str_with_diag(raw_ref, active_modes, diag)?;
         match val {
             VariableValue::Color(c) => Ok((canonical, c)),
             other => Err(DesignError::Validation(format!(
@@ -197,16 +237,27 @@ impl<'a> ResolveCtx<'a> {
         style: &SharedStyle,
         active_modes: &BTreeMap<String, String>,
         used_tokens: &mut BTreeSet<String>,
+        mut diag: Option<&mut DiagSink<'_>>,
     ) -> DesignResult<(ResolvedSharedStyle, BTreeMap<String, VariableValue>)> {
         let mut style_tokens = BTreeMap::new();
         let mut paints = Vec::with_capacity(style.paints.len());
         for paint in &style.paints {
-            paints.push(self.resolve_paint(paint, active_modes, used_tokens, &mut style_tokens)?);
+            paints.push(self.resolve_paint(
+                paint,
+                active_modes,
+                used_tokens,
+                &mut style_tokens,
+                diag.as_deref_mut(),
+            )?);
         }
         let text_style = match &style.text_style {
-            Some(ts) => {
-                Some(self.resolve_text_style(ts, active_modes, used_tokens, &mut style_tokens)?)
-            }
+            Some(ts) => Some(self.resolve_text_style(
+                ts,
+                active_modes,
+                used_tokens,
+                &mut style_tokens,
+                diag,
+            )?),
             None => None,
         };
         let mut effects = style.effects.clone();
@@ -238,7 +289,7 @@ impl<'a> ResolveCtx<'a> {
         used_tokens: &mut BTreeSet<String>,
     ) -> DesignResult<ResolvedSharedStyle> {
         let (resolved, _) =
-            self.resolve_style_with_tokens(style_key, style, active_modes, used_tokens)?;
+            self.resolve_style_with_tokens(style_key, style, active_modes, used_tokens, None)?;
         Ok(resolved)
     }
 
@@ -248,6 +299,7 @@ impl<'a> ResolveCtx<'a> {
         active_modes: &BTreeMap<String, String>,
         used_tokens: &mut BTreeSet<String>,
         style_tokens: &mut BTreeMap<String, VariableValue>,
+        mut diag: Option<&mut DiagSink<'_>>,
     ) -> DesignResult<Paint> {
         let mut out = paint.clone();
         match &mut out.kind {
@@ -255,7 +307,8 @@ impl<'a> ResolveCtx<'a> {
                 color,
                 token_ref: Some(ref_str),
             } => {
-                let (canonical, resolved_color) = self.resolve_color_ref(ref_str, active_modes)?;
+                let (canonical, resolved_color) =
+                    self.resolve_color_ref(ref_str, active_modes, diag)?;
                 *color = resolved_color;
                 used_tokens.insert(canonical.clone());
                 style_tokens.insert(canonical, VariableValue::Color(resolved_color));
@@ -267,7 +320,7 @@ impl<'a> ResolveCtx<'a> {
                 for stop in stops {
                     if let Some(ref_str) = &stop.token_ref {
                         let (canonical, resolved_color) =
-                            self.resolve_color_ref(ref_str, active_modes)?;
+                            self.resolve_color_ref(ref_str, active_modes, diag.as_deref_mut())?;
                         stop.color = resolved_color;
                         used_tokens.insert(canonical.clone());
                         style_tokens.insert(canonical, VariableValue::Color(resolved_color));
@@ -286,10 +339,12 @@ impl<'a> ResolveCtx<'a> {
         active_modes: &BTreeMap<String, String>,
         used_tokens: &mut BTreeSet<String>,
         style_tokens: &mut BTreeMap<String, VariableValue>,
+        diag: Option<&mut DiagSink<'_>>,
     ) -> DesignResult<TextStyle> {
         let mut out = ts.clone();
         if let Some(ref_str) = &out.color_token {
-            let (canonical, resolved_color) = self.resolve_color_ref(ref_str, active_modes)?;
+            let (canonical, resolved_color) =
+                self.resolve_color_ref(ref_str, active_modes, diag)?;
             out.color = Some(resolved_color);
             used_tokens.insert(canonical.clone());
             style_tokens.insert(canonical, VariableValue::Color(resolved_color));
@@ -308,11 +363,26 @@ impl<'a> ResolveCtx<'a> {
         BTreeMap<String, VariableValue>,
         BTreeMap<String, ResolvedStyleSnapshot>,
     )> {
+        self.resolve_node_bindings_with_diag(node, node_modes, used_tokens, used_styles, None)
+    }
+
+    pub(super) fn resolve_node_bindings_with_diag(
+        &self,
+        node: &NodeRecord,
+        node_modes: &BTreeMap<String, String>,
+        used_tokens: &mut BTreeSet<String>,
+        used_styles: &mut BTreeSet<String>,
+        mut diag: Option<&mut DiagSink<'_>>,
+    ) -> DesignResult<(
+        BTreeMap<String, VariableValue>,
+        BTreeMap<String, ResolvedStyleSnapshot>,
+    )> {
         let mut props = BTreeMap::new();
         let mut style_snapshots = BTreeMap::new();
 
         for (field, token_ref) in &node.variable_bindings.fields {
-            let (canonical, val) = self.resolve_token_ref_str(token_ref, node_modes)?;
+            let (canonical, val) =
+                self.resolve_token_ref_str_with_diag(token_ref, node_modes, diag.as_deref_mut())?;
             used_tokens.insert(canonical);
             props.insert(field.clone(), val);
         }
@@ -324,6 +394,7 @@ impl<'a> ResolveCtx<'a> {
                 node_modes,
                 &mut props,
                 used_tokens,
+                diag.as_deref_mut(),
             )?;
         }
 
@@ -334,12 +405,14 @@ impl<'a> ResolveCtx<'a> {
                 node_modes,
                 &mut props,
                 used_tokens,
+                diag.as_deref_mut(),
             )?;
         }
 
         if let Some(text) = &node.text {
             if let Some(ref_str) = &text.default_style.color_token {
-                let (canonical, color) = self.resolve_color_ref(ref_str, node_modes)?;
+                let (canonical, color) =
+                    self.resolve_color_ref(ref_str, node_modes, diag.as_deref_mut())?;
                 used_tokens.insert(canonical);
                 props
                     .entry("text.color".to_owned())
@@ -347,7 +420,8 @@ impl<'a> ResolveCtx<'a> {
             }
             for (i, run) in text.runs.iter().enumerate() {
                 if let Some(ref_str) = &run.style.color_token {
-                    let (canonical, color) = self.resolve_color_ref(ref_str, node_modes)?;
+                    let (canonical, color) =
+                        self.resolve_color_ref(ref_str, node_modes, diag.as_deref_mut())?;
                     used_tokens.insert(canonical);
                     props
                         .entry(format!("text.runs[{i}].color"))
@@ -364,8 +438,13 @@ impl<'a> ResolveCtx<'a> {
                 ))
             })?;
             used_styles.insert(style_key.to_owned());
-            let (resolved_style, style_tokens) =
-                self.resolve_style_with_tokens(style_key, style, node_modes, used_tokens)?;
+            let (resolved_style, style_tokens) = self.resolve_style_with_tokens(
+                style_key,
+                style,
+                node_modes,
+                used_tokens,
+                diag.as_deref_mut(),
+            )?;
             let style_kind = match resolved_style.kind {
                 SharedStyleKind::Paint => "paint",
                 SharedStyleKind::Text => "text",
@@ -395,13 +474,14 @@ impl<'a> ResolveCtx<'a> {
         node_modes: &BTreeMap<String, String>,
         props: &mut BTreeMap<String, VariableValue>,
         used_tokens: &mut BTreeSet<String>,
+        mut diag: Option<&mut DiagSink<'_>>,
     ) -> DesignResult<()> {
         match &paint.kind {
             PaintKind::Solid {
                 token_ref: Some(ref_str),
                 ..
             } => {
-                let (canonical, color) = self.resolve_color_ref(ref_str, node_modes)?;
+                let (canonical, color) = self.resolve_color_ref(ref_str, node_modes, diag)?;
                 used_tokens.insert(canonical);
                 props
                     .entry(format!("{prefix}.color"))
@@ -413,7 +493,8 @@ impl<'a> ResolveCtx<'a> {
             | PaintKind::GradientDiamond { stops, .. } => {
                 for (j, stop) in stops.iter().enumerate() {
                     if let Some(ref_str) = &stop.token_ref {
-                        let (canonical, color) = self.resolve_color_ref(ref_str, node_modes)?;
+                        let (canonical, color) =
+                            self.resolve_color_ref(ref_str, node_modes, diag.as_deref_mut())?;
                         used_tokens.insert(canonical);
                         props
                             .entry(format!("{prefix}.stops[{j}].color"))

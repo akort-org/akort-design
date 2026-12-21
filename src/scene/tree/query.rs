@@ -2,10 +2,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    AkDesignDocument, InstanceOverride, NodeId, NodeKind, NodeRecord, OverrideValue, PropertyValue,
-    TextData,
+    AkDesignDocument, CapabilityDiagnostic, InstanceOverride, NodeId, NodeKind, NodeRecord,
+    OverrideValue, PropertyValue, TextData,
 };
 use crate::limits::DesignLimits;
+
+use super::{
+    is_fill_binding_field, is_fill_style_key, is_stroke_binding_field, is_stroke_style_key,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum VisitState {
@@ -254,6 +258,12 @@ pub(super) fn empty_slot_override_name<'a>(
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct OverrideFlags {
+    pub(super) fills_overridden: bool,
+    pub(super) strokes_overridden: bool,
+}
+
 #[derive(Clone)]
 pub(super) struct ScopedOverride {
     pub(super) target_path: String,
@@ -265,6 +275,8 @@ pub(super) fn build_nested_overrides(
     outer_overrides: &[ScopedOverride],
     inst_rel_path: &str,
     inst_source_rel_path: &str,
+    segment: &str,
+    source_segment: &str,
 ) -> Vec<ScopedOverride> {
     // Inner/local overrides apply first; outer overrides apply second so outer wins.
     let mut combined = Vec::with_capacity(local_overrides.len() + outer_overrides.len());
@@ -277,6 +289,11 @@ pub(super) fn build_nested_overrides(
     let id_prefix = format!("{inst_rel_path}/");
     let src_prefix =
         (inst_source_rel_path != inst_rel_path).then(|| format!("{inst_source_rel_path}/"));
+    let seg_prefix = (inst_rel_path != segment).then(|| format!("{segment}/"));
+    let src_seg_prefix = (inst_source_rel_path != source_segment
+        && source_segment != segment
+        && source_segment != inst_rel_path)
+        .then(|| format!("{source_segment}/"));
     for outer in outer_overrides {
         if let Some(rest) = outer.target_path.strip_prefix(&id_prefix) {
             combined.push(ScopedOverride {
@@ -290,8 +307,24 @@ pub(super) fn build_nested_overrides(
                 target_path: rest.to_owned(),
                 value: outer.value.clone(),
             });
-        } else if !outer.target_path.contains('/')
-            && (outer.target_path == inst_rel_path || outer.target_path == inst_source_rel_path)
+        } else if let Some(prefix) = &seg_prefix
+            && let Some(rest) = outer.target_path.strip_prefix(prefix.as_str())
+        {
+            combined.push(ScopedOverride {
+                target_path: rest.to_owned(),
+                value: outer.value.clone(),
+            });
+        } else if let Some(prefix) = &src_seg_prefix
+            && let Some(rest) = outer.target_path.strip_prefix(prefix.as_str())
+        {
+            combined.push(ScopedOverride {
+                target_path: rest.to_owned(),
+                value: outer.value.clone(),
+            });
+        } else if (outer.target_path == inst_rel_path
+            || outer.target_path == inst_source_rel_path
+            || (!outer.target_path.contains('/')
+                && (outer.target_path == segment || outer.target_path == source_segment)))
             && matches!(outer.value, OverrideValue::Property(_))
         {
             combined.push(ScopedOverride {
@@ -303,17 +336,58 @@ pub(super) fn build_nested_overrides(
     combined
 }
 
+fn apply_text_override(node: &mut NodeRecord, content: &str) {
+    if let Some(text) = &mut node.text {
+        text.content = content.to_owned();
+    } else {
+        node.text = Some(TextData {
+            content: content.to_owned(),
+            ..TextData::default()
+        });
+    }
+}
+
 pub(super) fn apply_matching_overrides(
     node: &mut NodeRecord,
     rel_path: &str,
     source_rel_path: &str,
     segment: &str,
     overrides: &[ScopedOverride],
-) -> bool {
+) -> OverrideFlags {
     let id_str = node.id.as_str().to_owned();
     let source_str = node.source_id.as_ref().map(|s| s.as_str().to_owned());
-    let mut fills_overridden = false;
+    let mut flags = OverrideFlags::default();
     for ov in overrides {
+        if let Some(def_id) = ov.target_path.strip_prefix("@prop:") {
+            match &ov.value {
+                OverrideValue::Text(content)
+                    if node
+                        .component_prop_refs
+                        .get("TEXT_DATA")
+                        .map(String::as_str)
+                        == Some(def_id) =>
+                {
+                    apply_text_override(node, content);
+                }
+                OverrideValue::Visible(visible)
+                    if node.component_prop_refs.get("VISIBLE").map(String::as_str)
+                        == Some(def_id) =>
+                {
+                    node.visible = *visible;
+                }
+                OverrideValue::ComponentSwap(comp_id)
+                    if node
+                        .component_prop_refs
+                        .get("OVERRIDDEN_SYMBOL_ID")
+                        .map(String::as_str)
+                        == Some(def_id) =>
+                {
+                    node.component_id = Some(comp_id.clone());
+                }
+                _ => {}
+            }
+            continue;
+        }
         let matched = ov.target_path == rel_path
             || ov.target_path == source_rel_path
             || (!ov.target_path.contains('/')
@@ -324,16 +398,7 @@ pub(super) fn apply_matching_overrides(
             continue;
         }
         match &ov.value {
-            OverrideValue::Text(content) => {
-                if let Some(text) = &mut node.text {
-                    text.content = content.clone();
-                } else {
-                    node.text = Some(TextData {
-                        content: content.clone(),
-                        ..TextData::default()
-                    });
-                }
-            }
+            OverrideValue::Text(content) => apply_text_override(node, content),
             OverrideValue::Icon(name) => {
                 node.icon_name = Some(name.clone());
             }
@@ -345,12 +410,49 @@ pub(super) fn apply_matching_overrides(
             }
             OverrideValue::Fills(paints) => {
                 node.fills = paints.clone();
-                fills_overridden = true;
+                node.style_refs.retain(|k, _| !is_fill_style_key(k));
+                node.variable_bindings
+                    .fields
+                    .retain(|k, _| !is_fill_binding_field(k));
+                flags.fills_overridden = true;
+            }
+            OverrideValue::ComponentSwap(comp_id) => {
+                node.component_id = Some(comp_id.clone());
+            }
+            OverrideValue::StrokePaints(paints) => {
+                if paints.is_empty() {
+                    node.strokes.clear();
+                } else {
+                    let existing = std::mem::take(&mut node.strokes);
+                    let fallback = existing.last().cloned().unwrap_or_default();
+                    node.strokes = paints
+                        .iter()
+                        .enumerate()
+                        .map(|(i, paint)| {
+                            let mut stroke =
+                                existing.get(i).cloned().unwrap_or_else(|| fallback.clone());
+                            stroke.paint = paint.clone();
+                            stroke
+                        })
+                        .collect();
+                }
+                node.style_refs.retain(|k, _| !is_stroke_style_key(k));
+                node.variable_bindings
+                    .fields
+                    .retain(|k, _| !is_stroke_binding_field(k));
+                flags.strokes_overridden = true;
+            }
+            OverrideValue::Opacity(opacity) => {
+                node.opacity = *opacity;
+            }
+            OverrideValue::Size { width, height } => {
+                node.width = *width;
+                node.height = *height;
             }
             OverrideValue::Property(_) => {}
         }
     }
-    fills_overridden
+    flags
 }
 
 fn parse_variant_pairs(name: &str) -> BTreeMap<String, String> {
@@ -371,6 +473,8 @@ pub(super) fn select_component_variant<'a>(
     doc: &'a AkDesignDocument,
     set_node: &'a NodeRecord,
     overrides: &[ScopedOverride],
+    inst_node_id: Option<&NodeId>,
+    diagnostics: Option<&mut Vec<CapabilityDiagnostic>>,
 ) -> DesignResult<&'a NodeRecord> {
     let mut requested: BTreeMap<String, String> = BTreeMap::new();
     for ov in overrides {
@@ -411,12 +515,12 @@ pub(super) fn select_component_variant<'a>(
         .filter(|n| n.kind == NodeKind::Component)
         .collect();
 
-    if variants.is_empty() {
+    let Some(&first_variant) = variants.first() else {
         return Err(DesignError::Validation(format!(
             "component set `{}` contains no Component variants",
             set_node.id
         )));
-    }
+    };
 
     if !requested.is_empty() {
         let mut best: Option<(usize, &NodeRecord)> = None;
@@ -447,7 +551,35 @@ pub(super) fn select_component_variant<'a>(
         if let Some((_, chosen)) = best {
             return Ok(chosen);
         }
+        if let Some(diags) = diagnostics {
+            let requested_desc = requested
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let set_label = if set_node.name.is_empty() {
+                set_node.id.as_str().to_owned()
+            } else {
+                format!("{} ({})", set_node.name, set_node.id)
+            };
+            let fallback_label = if first_variant.name.is_empty() {
+                first_variant.id.as_str().to_owned()
+            } else {
+                format!("{} ({})", first_variant.name, first_variant.id)
+            };
+            let node_id = inst_node_id.map_or_else(
+                || set_node.id.as_str().to_owned(),
+                |id| id.as_str().to_owned(),
+            );
+            diags.push(CapabilityDiagnostic {
+                code: "VariantFallbackToFirst".to_owned(),
+                node_id: Some(node_id),
+                message: format!(
+                    "component set `{set_label}` had no variant matching {{{requested_desc}}}; fell back to first variant `{fallback_label}`"
+                ),
+            });
+        }
     }
 
-    Ok(variants[0])
+    Ok(first_variant)
 }

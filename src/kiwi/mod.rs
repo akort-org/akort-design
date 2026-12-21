@@ -18,12 +18,12 @@ pub use schema_table::{
     SchemaTranscodeErrorKind, decode_binary_schema, decode_binary_schema_with_budget,
     decode_binary_schema_with_limits, decode_field_exact_with_limits, decode_message,
     decode_message_exact, decode_message_exact_with_budget, decode_message_exact_with_limits,
-    decode_message_with_budget, decode_message_with_limits, default_fig_schema,
-    encode_binary_schema, encode_field_with_budget, encode_message, encode_message_strict,
+    decode_message_with_budget, decode_message_with_limits, encode_binary_schema,
+    encode_field_with_budget, encode_message, encode_message_strict,
     encode_message_strict_with_budget, encode_message_with_budget, kiwi_to_property,
     property_to_kiwi, property_to_kiwi_for_field, property_to_kiwi_for_type,
     transcode_value_between_schemas, transcode_value_between_schemas_with_budget,
-    try_transcode_value_between_schemas_with_budget,
+    try_default_fig_schema, try_transcode_value_between_schemas_with_budget,
 };
 pub use stream::{
     ScannedWireMessage, WireComposeResult, WireMessageSplicer, WireStoreReader,

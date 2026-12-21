@@ -11,8 +11,8 @@ use akort_design::ir::{
 use akort_design::kiwi::{
     FIG_KIWI_DEFAULT_VERSION, FigContainerKind, KiwiFigCompiler, KiwiValue, ZipWriteEntry,
     decode_binary_schema, decode_commands_blob, decode_fig_container, decode_message,
-    decode_message_exact, default_fig_schema, encode_fig_container, encode_message,
-    read_zip_archive, write_zip_archive,
+    decode_message_exact, encode_fig_container, encode_message, read_zip_archive,
+    try_default_fig_schema, write_zip_archive,
 };
 use akort_design::text_icons::CosmicTextShaper;
 use akort_design::traits::{FigCompiler, TextShaper};
@@ -130,6 +130,7 @@ fn prepared_render_data_emits_derived_text_for_invalidated_nodes() {
                     ],
                 }],
                 truncated: false,
+                diagnostics: Vec::new(),
                 budget_guard: akort_design::limits::ReservationHandle::default(),
             }),
         },
@@ -153,7 +154,9 @@ fn prepared_render_data_emits_derived_text_for_invalidated_nodes() {
         .expect("derived_text snapshot populated from PreparedRenderData");
     assert_eq!(dt_snap.glyph_blobs.len(), 3);
     let dt_schema = if rt_preserved.schema_blob.is_empty() {
-        default_fig_schema().clone()
+        try_default_fig_schema()
+            .expect("embedded fig.kiwi.bin schema")
+            .clone()
     } else {
         decode_binary_schema(&rt_preserved.schema_blob).expect("decode preserved schema")
     };
@@ -315,7 +318,7 @@ fn regenerated_glyphs_emit_real_vector_outlines_and_deduplicate() {
 #[test]
 fn editing_text_node_preserves_inline_style_override_image_paint() {
     let compiler = KiwiFigCompiler::new();
-    let schema = default_fig_schema();
+    let schema = try_default_fig_schema().expect("embedded fig.kiwi.bin schema");
     let wire_hash_hex = "0123456789abcdef0123456789abcdef01234567";
     let wire_hash_bytes = hex::decode(wire_hash_hex).expect("hex decode");
     let png_bytes = vec![

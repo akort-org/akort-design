@@ -31,7 +31,7 @@ pub(crate) use transforms::{
     resolve_standalone_target, transform2d_to_skia,
 };
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use tiny_skia::{
     BlendMode as SkiaBlendMode, FillRule, FilterQuality, Mask, Path, Pixmap, PixmapPaint, Transform,
@@ -39,19 +39,22 @@ use tiny_skia::{
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    AkDesignDocument, CapabilityDiagnostic, ColorRgba, FontFaceData, NodeId, NodeRecord,
-    OccurrenceId, PageMeta, Paint, PaintKind, PreparedRenderData, ResolvedView, RgbaImage, Stroke,
-    Transform2D,
+    AkDesignDocument, CapabilityDiagnostic, ColorRgba, EffectKind, FontFaceData, NodeId,
+    NodeRecord, OccurrenceId, PageMeta, Paint, PaintKind, PositionedGlyph, PreparedRenderData,
+    ResolvedView, RgbaImage, ShapedGlyphRun, ShapedText, Stroke, TextData, TextStyle, Transform2D,
 };
 use crate::kiwi::{
-    KiwiSchema, WireStoreReader, decode_binary_schema_with_limits, default_fig_schema,
+    KiwiSchema, WireStoreReader, decode_binary_schema_with_limits, try_default_fig_schema,
 };
 use crate::layout::resolve_root_occurrence;
 use crate::limits::DesignLimits;
 use crate::traits::{AssetLookup, IconResolver, TextShaper};
 
 use images::{emit_unsupported_paint_diagnostic, paint_image_asset_hash};
-use surface::{compute_surface_size, finalize_raster_output};
+use surface::{
+    SS_MAX_PAD_PX, SupersamplePlan, compute_surface_size, downsample_2x_band_into_canvas,
+    finalize_raster_output, plan_banded_supersample,
+};
 
 #[derive(Debug, Clone)]
 pub struct RasterOptions {
@@ -178,30 +181,24 @@ impl<'a> Rasterizer<'a> {
 
         let target = resolve_standalone_target(self.doc, self.resolved, node_id)
             .ok_or_else(|| DesignError::NotFound(format!("node `{node_id}` not found")))?;
-        let (crop_x, crop_y, crop_w, crop_h) = target.crop_bounds;
-        let (px_w, px_h, scale) = compute_surface_size(crop_w.max(1.0), crop_h.max(1.0), opts)?;
-
-        let (mut canvas, canvas_res) = alloc_budgeted_pixmap(&opts.budget, px_w, px_h)?;
-        if let Some(bg) = opts.background {
-            canvas.fill(paint::color_to_skia(bg, 1.0));
-        }
-
-        let viewport_ts = Transform::from_scale(scale, scale).pre_translate(-crop_x, -crop_y);
-        let mut session = RenderSession::new(self, opts.budget.clone(), scale, viewport_ts);
-        let override_world_ts = viewport_ts.pre_concat(transform2d_to_skia(target.root_world_ts));
-        session.render_occurrence(
-            &mut canvas,
-            &target.occ.occ_id,
-            &target.occ.source_id,
-            viewport_ts,
-            target.parent_origin,
-            Some(override_world_ts),
-            None,
-        )?;
-        let diagnostics = std::mem::take(&mut session.diagnostics);
-        drop(session);
-
-        finalize_raster_output(canvas, canvas_res, scale, diagnostics, &opts.budget)
+        let root_world_skia = transform2d_to_skia(target.root_world_ts);
+        self.render_surface_with_banded_supersample(
+            target.crop_bounds,
+            opts.background,
+            opts,
+            |session, surface, viewport_ts| {
+                let override_world_ts = viewport_ts.pre_concat(root_world_skia);
+                session.render_occurrence(
+                    surface,
+                    &target.occ.occ_id,
+                    &target.occ.source_id,
+                    viewport_ts,
+                    target.parent_origin,
+                    Some(override_world_ts),
+                    None,
+                )
+            },
+        )
     }
 
     pub fn render_page(
@@ -261,14 +258,7 @@ impl<'a> Rasterizer<'a> {
         page: &PageMeta,
         opts: &RasterOptions,
     ) -> DesignResult<RasterOutput> {
-        let (crop_x, crop_y, base_w, base_h) =
-            compute_page_crop_bounds(self.doc, self.resolved, page);
-        let (px_w, px_h, scale) = compute_surface_size(base_w.max(1.0), base_h.max(1.0), opts)?;
-        let (mut canvas, canvas_res) = alloc_budgeted_pixmap(&opts.budget, px_w, px_h)?;
-        if let Some(bg) = opts.background.or(page.background) {
-            canvas.fill(paint::color_to_skia(bg, 1.0));
-        }
-
+        let crop_bounds = compute_page_crop_bounds(self.doc, self.resolved, page);
         let ordered: Vec<(OccurrenceId, NodeId)> = page
             .root_children
             .iter()
@@ -278,9 +268,122 @@ impl<'a> Rasterizer<'a> {
             })
             .collect();
 
-        let viewport_ts = Transform::from_scale(scale, scale).pre_translate(-crop_x, -crop_y);
-        let mut session = RenderSession::new(self, opts.budget.clone(), scale, viewport_ts);
-        session.render_children_with_masks(&mut canvas, &ordered, viewport_ts, None, None)?;
+        self.render_surface_with_banded_supersample(
+            crop_bounds,
+            opts.background.or(page.background),
+            opts,
+            |session, surface, viewport_ts| {
+                session.render_children_with_masks(surface, &ordered, viewport_ts, None, None)
+            },
+        )
+    }
+
+    fn render_surface_with_banded_supersample<F>(
+        &self,
+        crop_bounds: (f32, f32, f32, f32),
+        background: Option<ColorRgba>,
+        opts: &RasterOptions,
+        mut render_pass: F,
+    ) -> DesignResult<RasterOutput>
+    where
+        F: FnMut(&mut RenderSession<'_>, &mut Pixmap, Transform) -> DesignResult<()>,
+    {
+        let (crop_x, crop_y, base_w, base_h) = crop_bounds;
+        let (px_w, px_h, scale) = compute_surface_size(base_w.max(1.0), base_h.max(1.0), opts)?;
+        let (mut canvas, canvas_res) = alloc_budgeted_pixmap(&opts.budget, px_w, px_h)?;
+        let bg_skia = background.map(|bg| paint::color_to_skia(bg, 1.0));
+        let base_viewport_ts = Transform::from_scale(scale, scale).pre_translate(-crop_x, -crop_y);
+
+        let mut session = RenderSession::new(self, opts.budget.clone(), scale, base_viewport_ts);
+        let plan = plan_banded_supersample(self.doc, &opts.budget, px_w, px_h, scale);
+
+        let mut use_1x = false;
+        match plan {
+            SupersamplePlan::Active {
+                ss_w,
+                scratch_h,
+                band_h,
+                pad,
+                multi_band,
+            } => match alloc_budgeted_pixmap(&opts.budget, ss_w, scratch_h) {
+                Ok((mut band_pixmap, band_res)) => {
+                    let eff_scale = scale * 2.0;
+                    let ss_base_ts =
+                        Transform::from_scale(eff_scale, eff_scale).pre_translate(-crop_x, -crop_y);
+                    let clear_color = bg_skia.unwrap_or(tiny_skia::Color::TRANSPARENT);
+                    session.scale = eff_scale;
+                    session.band_cull_active = multi_band;
+
+                    let mut y0: u32 = 0;
+                    while y0 < px_h {
+                        let y1 = y0.saturating_add(band_h).min(px_h);
+                        let pad_top = if y0 == 0 { 0 } else { pad.min(y0) };
+                        let src_y0 = y0 - pad_top;
+                        band_pixmap.fill(clear_color);
+                        let band_viewport_ts =
+                            Transform::from_translate(0.0, -(src_y0 as f32) * 2.0)
+                                .pre_concat(ss_base_ts);
+                        session.viewport_ts = band_viewport_ts;
+                        render_pass(&mut session, &mut band_pixmap, band_viewport_ts)?;
+                        downsample_2x_band_into_canvas(
+                            &band_pixmap,
+                            &mut canvas,
+                            pad_top,
+                            y0,
+                            y1 - y0,
+                        );
+                        y0 = y1;
+                    }
+
+                    drop(band_pixmap);
+                    drop(band_res);
+                    if multi_band {
+                        let raw_diags = std::mem::take(&mut session.diagnostics);
+                        for diag in raw_diags {
+                            session.push_diagnostic_dedup(diag);
+                        }
+                    }
+                }
+                Err(DesignError::LimitExceeded { .. }) => {
+                    session.push_diagnostic_dedup(CapabilityDiagnostic {
+                        code: "SupersampleBudgetFallback".to_owned(),
+                        node_id: None,
+                        message: format!(
+                            "insufficient memory budget for 2x supersample band ({ss_w}x{scratch_h}); falling back to 1x rendering"
+                        ),
+                    });
+                    use_1x = true;
+                }
+                Err(err) => return Err(err),
+            },
+            SupersamplePlan::BudgetFallback {
+                available_bytes,
+                required_bytes,
+            } => {
+                session.push_diagnostic_dedup(CapabilityDiagnostic {
+                    code: "SupersampleBudgetFallback".to_owned(),
+                    node_id: None,
+                    message: format!(
+                        "available supersample budget ({available_bytes} bytes) below minimum 2x band requirement ({required_bytes} bytes); falling back to 1x rendering"
+                    ),
+                });
+                use_1x = true;
+            }
+            SupersamplePlan::Inactive => {
+                use_1x = true;
+            }
+        }
+
+        if use_1x {
+            if let Some(bg) = bg_skia {
+                canvas.fill(bg);
+            }
+            session.scale = scale;
+            session.viewport_ts = base_viewport_ts;
+            session.band_cull_active = false;
+            render_pass(&mut session, &mut canvas, base_viewport_ts)?;
+        }
+
         let diagnostics = std::mem::take(&mut session.diagnostics);
         drop(session);
 
@@ -310,12 +413,14 @@ struct RenderSession<'a> {
     budget: RequestMemoryBudget,
     scale: f32,
     viewport_ts: Transform,
+    band_cull_active: bool,
     retained_fonts: BTreeMap<String, (FontFaceData, MemoryReservation)>,
     prepared_font_reservations: BTreeMap<String, MemoryReservation>,
     decoded_images: BTreeMap<String, (Pixmap, MemoryReservation)>,
     decoded_image_lru: VecDeque<String>,
     decoded_images_total_bytes: usize,
     wire_reader: Option<(SessionWireSchema, WireStoreReader)>,
+    lazy_invalidated_nodes: Option<BTreeSet<NodeId>>,
     diagnostics: Vec<CapabilityDiagnostic>,
 }
 
@@ -326,19 +431,97 @@ impl<'a> RenderSession<'a> {
         scale: f32,
         viewport_ts: Transform,
     ) -> Self {
-        Self {
+        let mut session = Self {
             rasterizer,
             budget,
             scale,
             viewport_ts,
+            band_cull_active: false,
             retained_fonts: BTreeMap::new(),
             prepared_font_reservations: BTreeMap::new(),
             decoded_images: BTreeMap::new(),
             decoded_image_lru: VecDeque::new(),
             decoded_images_total_bytes: 0,
             wire_reader: None,
+            lazy_invalidated_nodes: None,
             diagnostics: Vec::new(),
+        };
+        session.extend_diagnostics_dedup(&rasterizer.resolved.diagnostics, None);
+        session
+    }
+
+    pub(super) fn push_diagnostic_dedup(&mut self, diag: CapabilityDiagnostic) {
+        push_diagnostic_dedup_into(&mut self.diagnostics, diag);
+    }
+
+    pub(super) fn extend_diagnostics_dedup(
+        &mut self,
+        diags: &[CapabilityDiagnostic],
+        fallback_node_id: Option<&str>,
+    ) {
+        for diag in diags {
+            let mut cloned = diag.clone();
+            if cloned.node_id.is_none() {
+                cloned.node_id = fallback_node_id.map(str::to_owned);
+            }
+            self.push_diagnostic_dedup(cloned);
         }
+    }
+
+    pub(super) fn emit_raster_diag(&mut self, code: &str, node_id: &str, message: String) {
+        emit_raster_diag_into(&mut self.diagnostics, code, node_id, message);
+    }
+
+    pub(super) fn build_vector_path_for_node(
+        &mut self,
+        commands: &[String],
+        node_id: &str,
+    ) -> Option<Path> {
+        let (path, truncated) = geometry::build_vector_path_checked(commands);
+        if truncated {
+            self.emit_raster_diag(
+                "InvalidVectorPathTruncated",
+                node_id,
+                "vector path command failed to parse and was truncated".to_owned(),
+            );
+        }
+        path
+    }
+
+    pub(super) fn build_node_path_for_session(
+        &mut self,
+        node: &NodeRecord,
+        w: f32,
+        h: f32,
+    ) -> DesignResult<Option<Path>> {
+        let (path, truncated) = geometry::build_node_path_checked(node, w, h)?;
+        if truncated {
+            self.emit_raster_diag(
+                "InvalidVectorPathTruncated",
+                node.id.as_str(),
+                "vector path command failed to parse and was truncated".to_owned(),
+            );
+        }
+        Ok(path)
+    }
+
+    pub(super) fn preserved_invalidated_nodes(&mut self) -> &BTreeSet<NodeId> {
+        if let Some(prepared) = self.rasterizer.prepared {
+            return &prepared.invalidated_nodes;
+        }
+        let doc = self.rasterizer.doc;
+        self.lazy_invalidated_nodes.get_or_insert_with(|| {
+            if doc
+                .preserved
+                .as_deref()
+                .is_some_and(|p| !p.baseline_node_digests.is_empty())
+            {
+                crate::engine::cache::compute_invalidation_closure(doc, None, None)
+                    .invalidated_nodes
+            } else {
+                BTreeSet::new()
+            }
+        })
     }
 
     pub(super) fn ensure_wire_reader(
@@ -354,7 +537,7 @@ impl<'a> RenderSession<'a> {
             let limits = self.rasterizer.limits;
             let (schema, reader) = self.run_with_image_eviction_retry(|budget| {
                 let schema = if preserved.schema_blob.is_empty() {
-                    SessionWireSchema::Static(default_fig_schema())
+                    SessionWireSchema::Static(try_default_fig_schema()?)
                 } else {
                     let (schema, reservation) =
                         decode_binary_schema_with_limits(&preserved.schema_blob, budget, &limits)?;
@@ -532,20 +715,50 @@ impl<'a> RenderSession<'a> {
         world_ts: Transform,
         clip_mask: Option<&Mask>,
     ) -> DesignResult<()> {
-        let Some(name) = node.icon_name.as_deref() else {
-            return Ok(());
+        let name = match node.icon_name.as_deref() {
+            Some(n) if !n.is_empty() => n,
+            _ => {
+                self.emit_raster_diag(
+                    "UnknownIconName",
+                    node.id.as_str(),
+                    "icon node has no icon_name".to_owned(),
+                );
+                return Ok(());
+            }
         };
         let Some(raw_svg) = self.rasterizer.icons.resolve_svg(name) else {
+            self.emit_raster_diag(
+                "UnknownIconName",
+                node.id.as_str(),
+                format!("unknown icon `{name}`"),
+            );
             return Ok(());
         };
         let tint = first_solid_fill_color(node).unwrap_or_default();
         let tinted = tint_svg_current_color(raw_svg, tint);
         let usvg_opts = usvg::Options::default();
-        let Ok(tree) = usvg::Tree::from_str(&tinted, &usvg_opts) else {
-            return Ok(());
+        let tree = match usvg::Tree::from_str(&tinted, &usvg_opts) {
+            Ok(tree) => tree,
+            Err(err) => {
+                self.emit_raster_diag(
+                    "IconRenderFallback",
+                    node.id.as_str(),
+                    format!("failed to parse SVG for icon `{name}`: {err}"),
+                );
+                return Ok(());
+            }
         };
         let svg_size = tree.size();
         if svg_size.width() <= 0.0 || svg_size.height() <= 0.0 {
+            self.emit_raster_diag(
+                "IconRenderFallback",
+                node.id.as_str(),
+                format!(
+                    "icon `{name}` SVG has non-positive dimensions ({}x{})",
+                    svg_size.width(),
+                    svg_size.height()
+                ),
+            );
             return Ok(());
         }
 
@@ -577,6 +790,84 @@ impl<'a> RenderSession<'a> {
         );
         Ok(())
     }
+}
+
+pub(super) fn compute_supersample_halo_pad(doc: &AkDesignDocument, scale: f32) -> u32 {
+    if !scale.is_finite() || scale <= 0.0 {
+        return 0;
+    }
+    let s = f64::from(scale);
+    let scaled_abs = |v: f32| {
+        if v.is_finite() {
+            (f64::from(v) * s).abs()
+        } else {
+            0.0
+        }
+    };
+    let mut max_halo: u32 = 0;
+    for effect in doc
+        .nodes
+        .values()
+        .flat_map(|n| &n.effects)
+        .filter(|e| e.visible)
+    {
+        let raw = match effect.kind {
+            EffectKind::DropShadow {
+                offset_y,
+                radius,
+                spread,
+                ..
+            }
+            | EffectKind::InnerShadow {
+                offset_y,
+                radius,
+                spread,
+                ..
+            } => {
+                f64::from(effects::clamp_effect_sigma(radius, scale)) * 3.0
+                    + scaled_abs(offset_y)
+                    + scaled_abs(spread)
+            }
+            EffectKind::LayerBlur { radius } | EffectKind::BackgroundBlur { radius } => {
+                f64::from(effects::clamp_effect_sigma(radius, scale)) * 3.0
+            }
+            EffectKind::Exotic { .. } => 0.0,
+        };
+        max_halo = max_halo.max(raw.ceil().clamp(0.0, f64::from(SS_MAX_PAD_PX)) as u32);
+        if max_halo >= SS_MAX_PAD_PX {
+            return SS_MAX_PAD_PX;
+        }
+    }
+    max_halo
+}
+
+pub(super) fn push_diagnostic_dedup_into(
+    diagnostics: &mut Vec<CapabilityDiagnostic>,
+    diag: CapabilityDiagnostic,
+) {
+    if !diagnostics.iter().any(|existing| {
+        existing.code == diag.code
+            && existing.node_id == diag.node_id
+            && existing.message == diag.message
+    }) {
+        diagnostics.push(diag);
+    }
+}
+
+pub(super) fn emit_raster_diag_into(
+    diagnostics: &mut Vec<CapabilityDiagnostic>,
+    code: &str,
+    node_id: &str,
+    message: String,
+) {
+    push_diagnostic_dedup_into(
+        diagnostics,
+        CapabilityDiagnostic {
+            code: code.to_owned(),
+            node_id: Some(node_id.to_owned()),
+            message,
+        },
+    );
 }
 
 pub(crate) fn is_identity_transform2d(t: Transform2D) -> bool {
@@ -620,4 +911,48 @@ fn first_solid_fill_color(node: &NodeRecord) -> Option<ColorRgba> {
 pub(crate) fn tint_svg_current_color(svg: &str, color: ColorRgba) -> String {
     let hex = color.to_hex_string();
     svg.replace("currentColor", &hex)
+}
+
+fn estimate_shaped_text_bytes(shaped: &ShapedText) -> usize {
+    let mut bytes = shaped
+        .runs
+        .len()
+        .saturating_mul(std::mem::size_of::<ShapedGlyphRun>());
+    for run in &shaped.runs {
+        bytes = bytes
+            .saturating_add(run.font_family.len())
+            .saturating_add(run.face_id.len())
+            .saturating_add(run.text.len())
+            .saturating_add(
+                run.glyphs
+                    .len()
+                    .saturating_mul(std::mem::size_of::<PositionedGlyph>()),
+            );
+    }
+    bytes
+}
+
+fn resolve_default_text_color(node: &NodeRecord, text: &TextData) -> ColorRgba {
+    text.default_style
+        .color
+        .or_else(|| first_solid_fill_color(node))
+        .unwrap_or_default()
+}
+
+fn run_style_for_cluster(text: &TextData, cluster: usize) -> Option<&TextStyle> {
+    text.runs
+        .iter()
+        .rfind(|r| cluster >= r.start && cluster < r.end)
+        .map(|r| &r.style)
+}
+
+fn utf16_offset_to_utf8(s: &str, u16_offset: usize) -> usize {
+    let mut u16_pos = 0_usize;
+    for (byte_idx, ch) in s.char_indices() {
+        if u16_pos >= u16_offset {
+            return byte_idx;
+        }
+        u16_pos += ch.len_utf16();
+    }
+    s.len()
 }

@@ -390,7 +390,7 @@ pub(super) fn rewrite_node_refs(
     module_path: &str,
     graph: &ProjectGraph,
     alias_tables: &BTreeMap<String, BTreeMap<String, String>>,
-) -> DesignResult<()> {
+) -> DesignResult<Vec<(String, NodeId)>> {
     for val in node.variable_bindings.fields.values_mut() {
         *val = resolve_token_ref(val, module_path, graph, alias_tables)?;
     }
@@ -406,17 +406,33 @@ pub(super) fn rewrite_node_refs(
             rewrite_text_style_tokens(&mut run.style, module_path, graph, alias_tables)?;
         }
     }
+    let mut swapped_components = Vec::new();
     for ov in &mut node.instance_overrides {
-        if let OverrideValue::Fills(paints) = &mut ov.value {
-            for paint in paints {
-                rewrite_paint_tokens(paint, module_path, graph, alias_tables)?;
+        match &mut ov.value {
+            OverrideValue::Fills(paints) | OverrideValue::StrokePaints(paints) => {
+                for paint in paints {
+                    rewrite_paint_tokens(paint, module_path, graph, alias_tables)?;
+                }
             }
+            OverrideValue::ComponentSwap(comp_id) => {
+                let (comp_module_path, comp_root_id) =
+                    resolve_component_target(comp_id.as_str(), module_path, graph, alias_tables)?;
+                *comp_id = comp_root_id.clone();
+                swapped_components.push((comp_module_path, comp_root_id));
+            }
+            OverrideValue::Text(_)
+            | OverrideValue::Icon(_)
+            | OverrideValue::ImageAsset(_)
+            | OverrideValue::Visible(_)
+            | OverrideValue::Property(_)
+            | OverrideValue::Opacity(_)
+            | OverrideValue::Size { .. } => {}
         }
     }
     for style_val in node.style_refs.values_mut() {
         *style_val = resolve_style_ref(style_val, module_path, graph, alias_tables)?;
     }
-    Ok(())
+    Ok(swapped_components)
 }
 
 pub(super) fn rewrite_paint_tokens(

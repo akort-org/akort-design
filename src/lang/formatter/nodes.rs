@@ -280,6 +280,7 @@ fn format_node_once<'a>(
         || !custom_style_refs.is_empty()
         || !remaining_bindings.is_empty()
         || !node.component_props.is_empty()
+        || !node.component_prop_refs.is_empty()
         || !node.instance_overrides.is_empty()
         || !text_runs.is_empty()
         || !node.children.is_empty()

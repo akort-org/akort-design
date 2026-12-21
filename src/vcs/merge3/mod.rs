@@ -99,7 +99,8 @@ fn estimate_document_clone_bytes(doc: &AkDesignDocument) -> usize {
         add(n.instance_overrides.len() * sz::<InstanceOverride>()
             + sm(&n.style_refs)
             + sm(&n.variable_bindings.fields)
-            + sm(&n.pinned_modes));
+            + sm(&n.pinned_modes)
+            + sm(&n.component_prop_refs));
         if let Some(tx) = &n.text {
             let f = &tx.default_style.font;
             add(tx.content.len()
@@ -128,9 +129,14 @@ fn estimate_document_clone_bytes(doc: &AkDesignDocument) -> usize {
                 OverrideValue::Text(s) | OverrideValue::Icon(s) | OverrideValue::ImageAsset(s) => {
                     add(s.len())
                 }
-                OverrideValue::Fills(ps) => add(ps.len() * sz::<Paint>()),
+                OverrideValue::ComponentSwap(id) => add(id.as_str().len()),
+                OverrideValue::Fills(ps) | OverrideValue::StrokePaints(ps) => {
+                    add(ps.len() * sz::<Paint>())
+                }
                 OverrideValue::Property(pv) => add(pv.estimated_heap_bytes()),
-                OverrideValue::Visible(_) => {}
+                OverrideValue::Visible(_)
+                | OverrideValue::Opacity(_)
+                | OverrideValue::Size { .. } => {}
             }
         }
     }
@@ -833,8 +839,8 @@ mod budget_and_sidecar_tests {
     use crate::error::DesignError;
     use crate::ir::{DerivedTextData, PreservedFigData, SourceId, WireGuid};
     use crate::kiwi::schema_table::{
-        KiwiField, KiwiFieldType, KiwiValue, decode_message_exact_with_limits, default_fig_schema,
-        encode_binary_schema, encode_message_strict_with_budget,
+        KiwiField, KiwiFieldType, KiwiValue, decode_message_exact_with_limits,
+        encode_binary_schema, encode_message_strict_with_budget, try_default_fig_schema,
     };
 
     #[test]
@@ -869,7 +875,9 @@ mod budget_and_sidecar_tests {
 
     #[test]
     fn derived_text_transcode_uses_target_renamed_definition() {
-        let mut src = default_fig_schema().clone();
+        let mut src = try_default_fig_schema()
+            .expect("embedded fig.kiwi.bin schema")
+            .clone();
         let add_note = |sc: &mut crate::kiwi::schema_table::KiwiSchema, def: &str, id: u32| {
             let d = &mut sc.defs[sc.defs_by_name[def]];
             let idx = d.fields.len();

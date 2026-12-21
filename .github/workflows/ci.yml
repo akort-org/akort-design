@@ -37,6 +37,9 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
+      - name: Check hardening lints
+        run: python3 scripts/check-hardening-lints.py && python3 -O scripts/check-hardening-lints.py
+
       - name: Run clippy
         run: cargo clippy --locked --all-targets -- -D warnings
 

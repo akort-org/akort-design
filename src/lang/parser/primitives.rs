@@ -7,6 +7,14 @@ use crate::lang::lexer::{Token, TokenKind};
 
 use super::Parser;
 
+static EOF_TOKEN: Token = Token {
+    kind: TokenKind::Eof,
+    start_byte: 0,
+    end_byte: 0,
+    line: 1,
+    col: 1,
+};
+
 impl<'a> Parser<'a> {
     pub(super) fn parse_transform2d(&mut self) -> DesignResult<Transform2D> {
         let vals = self.parse_f32_array(6, "transform")?;
@@ -403,13 +411,15 @@ impl<'a> Parser<'a> {
     pub(super) fn peek(&self) -> &Token {
         self.tokens
             .get(self.pos)
-            .unwrap_or_else(|| self.tokens.last().expect("tokens always ends with Eof"))
+            .or_else(|| self.tokens.last())
+            .unwrap_or(&EOF_TOKEN)
     }
 
     pub(super) fn peek_at(&self, offset: usize) -> &Token {
         self.tokens
-            .get(self.pos + offset)
-            .unwrap_or_else(|| self.tokens.last().expect("tokens always ends with Eof"))
+            .get(self.pos.saturating_add(offset))
+            .or_else(|| self.tokens.last())
+            .unwrap_or(&EOF_TOKEN)
     }
 
     pub(super) fn advance(&mut self) -> &Token {
@@ -417,7 +427,7 @@ impl<'a> Parser<'a> {
         if self.pos < self.tokens.len() {
             self.pos += 1;
         }
-        &self.tokens[idx]
+        self.tokens.get(idx).unwrap_or(&EOF_TOKEN)
     }
 
     pub(super) fn prev_end_byte(&self) -> usize {

@@ -8,8 +8,8 @@ use akort_design::ir::{
 };
 use akort_design::kiwi::{
     FIG_KIWI_DEFAULT_VERSION, FigContainerKind, KiwiFigCompiler, KiwiValue, decode_binary_schema,
-    decode_fig_container, decode_message, default_fig_schema, encode_fig_container, encode_message,
-    read_zip_archive,
+    decode_fig_container, decode_message, encode_fig_container, encode_message, read_zip_archive,
+    try_default_fig_schema,
 };
 use akort_design::traits::FigCompiler;
 
@@ -41,7 +41,7 @@ fn decode_fig_node_changes(fig_bytes: &[u8]) -> BTreeMap<(u32, u32), Vec<KiwiVal
 #[test]
 fn editing_grid_parent_preserves_untouched_child_placement() {
     let compiler = KiwiFigCompiler::new();
-    let schema = default_fig_schema();
+    let schema = try_default_fig_schema().expect("embedded fig.kiwi.bin schema");
     let make_guid = |s: u32, l: u32| {
         KiwiValue::Object(BTreeMap::from([
             ("sessionID".to_owned(), KiwiValue::Uint(s)),
@@ -650,7 +650,7 @@ fn plugin_data_shared_prefix_and_native_shared_plugin_data_coexist_without_overw
     let mut fallback_doc = doc.clone();
     let fb_preserved = fallback_doc.preserved.as_mut().expect("fb preserved");
     fb_preserved.schema_blob.clear();
-    // Clear ext_schema-encoded wire_store so compile_fig targets default_fig_schema().
+    // Clear ext_schema-encoded wire_store so compile_fig targets try_default_fig_schema().
     fb_preserved.wire_store = CompactWireStore::default();
     fb_preserved
         .shared_plugin_data

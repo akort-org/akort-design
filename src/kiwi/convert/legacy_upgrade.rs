@@ -10,8 +10,8 @@ use crate::ir::{
 };
 use crate::kiwi::schema_table::{
     KiwiDefKind, KiwiField, KiwiFieldType, KiwiSchema, KiwiValue, MAX_KIWI_DEPTH,
-    decode_binary_schema_with_limits, default_fig_schema, encode_field_with_budget,
-    property_to_kiwi_for_field, property_to_kiwi_for_type,
+    decode_binary_schema_with_limits, encode_field_with_budget, property_to_kiwi_for_field,
+    property_to_kiwi_for_type, try_default_fig_schema,
 };
 use crate::kiwi::stream::WireMessageSplicer;
 use crate::kiwi::wire::{ByteWriter, reserve_additional};
@@ -258,7 +258,7 @@ pub fn upgrade_legacy_preserved_envelope_with_budget(
     };
     let schema: &KiwiSchema = match owned_schema.as_ref() {
         Some((s, _)) => s,
-        None => default_fig_schema(),
+        None => try_default_fig_schema()?,
     };
     if needs_upgrade && schema.defs.len() > limits.max_schema_defs {
         return Err(DesignError::LimitExceeded {
@@ -370,10 +370,20 @@ pub fn upgrade_legacy_preserved_envelope_with_budget(
     let mut derived_text = BTreeMap::new();
     for (guid, entry) in env.derived_text {
         let converted = if !entry.raw_kiwi_bytes.is_empty() || !entry.glyphs.is_empty() {
+            let truncation_start_index = entry
+                .raw_json
+                .as_ref()
+                .and_then(|p| p.as_object()?.get("truncationStartIndex"))
+                .and_then(|v| {
+                    v.as_i64()
+                        .and_then(|n| u32::try_from(n).ok())
+                        .or_else(|| v.as_u64().and_then(|n| u32::try_from(n).ok()))
+                });
             DerivedTextData {
                 glyphs: entry.glyphs,
                 glyph_blobs: entry.glyph_blobs,
                 raw_kiwi_bytes: entry.raw_kiwi_bytes,
+                truncation_start_index,
             }
         } else if let Some(raw_prop) = entry.raw_json {
             let dt_type = KiwiFieldType::Named(dt_type_name.to_owned());
@@ -391,6 +401,7 @@ pub fn upgrade_legacy_preserved_envelope_with_budget(
                 glyphs: Vec::new(),
                 glyph_blobs: entry.glyph_blobs,
                 raw_kiwi_bytes: Vec::new(),
+                truncation_start_index: None,
             }
         };
         derived_text.insert(guid, converted);
@@ -443,6 +454,7 @@ pub fn upgrade_legacy_preserved_envelope_with_budget(
         node_unmodeled_fields,
         node_field_presence: env.node_field_presence,
         derived_text,
+        derived_symbol_text: BTreeMap::new(),
         saved_geometry: env.saved_geometry,
         extra_blobs,
         resource_guids: env.resource_guids,

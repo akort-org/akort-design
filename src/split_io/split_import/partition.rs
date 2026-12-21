@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{DesignError, DesignResult};
-use crate::ir::{AkDesignDocument, NodeId, NodeKind};
+use crate::ir::{AkDesignDocument, NodeId, NodeKind, OverrideValue};
 use crate::limits::DesignLimits;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -270,15 +270,18 @@ fn is_instanced_outside_page_container_checked(
         if inst.kind != NodeKind::Instance {
             continue;
         }
-        let Some(comp_ref) = &inst.component_id else {
-            continue;
+        let matches_ref = |comp_ref: &NodeId| {
+            let raw = comp_ref.as_str();
+            target_keys.contains(raw)
+                || raw
+                    .split_once("::")
+                    .or_else(|| raw.split_once('.'))
+                    .is_some_and(|(_, sym)| target_keys.contains(sym))
         };
-        let raw = comp_ref.as_str();
-        let matches_target = target_keys.contains(raw)
-            || raw
-                .split_once("::")
-                .or_else(|| raw.split_once('.'))
-                .is_some_and(|(_, sym)| target_keys.contains(sym));
+        let matches_target = inst.component_id.as_ref().is_some_and(matches_ref)
+            || inst.instance_overrides.iter().any(|ov| {
+                matches!(&ov.value, OverrideValue::ComponentSwap(comp_ref) if matches_ref(comp_ref))
+            });
         if !matches_target {
             continue;
         }

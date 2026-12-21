@@ -3,8 +3,8 @@ use crate::ir::{
     PropertyValue, SharedStyle, to_property_value,
 };
 use crate::kiwi::schema_table::{
-    KiwiSchema, KiwiValue, decode_binary_schema, decode_message_exact, default_fig_schema,
-    kiwi_to_property,
+    KiwiSchema, KiwiValue, decode_binary_schema, decode_message_exact, kiwi_to_property,
+    try_default_fig_schema,
 };
 use crate::split_io::sha256_canonical_json;
 
@@ -21,15 +21,15 @@ impl<'a> LegacyRawSchema<'a> {
         }
     }
 
-    pub(super) fn get(&mut self) -> &KiwiSchema {
+    pub(super) fn get(&mut self) -> Option<&KiwiSchema> {
         let decoded = self.decoded.get_or_insert_with(|| {
             self.preserved
                 .filter(|p| !p.schema_blob.is_empty())
                 .and_then(|p| decode_binary_schema(&p.schema_blob).ok())
         });
         match decoded.as_ref() {
-            Some(schema) => schema,
-            None => default_fig_schema(),
+            Some(schema) => Some(schema),
+            None => try_default_fig_schema().ok(),
         }
     }
 }
@@ -50,7 +50,11 @@ fn node_has_legacy_raw(node: &NodeRecord) -> bool {
         || node.strokes.iter().any(|s| paint_has_legacy_raw(&s.paint))
         || node.effects.iter().any(effect_has_legacy_raw)
         || node.instance_overrides.iter().any(|ov| {
-            matches!(&ov.value, OverrideValue::Fills(paints) if paints.iter().any(paint_has_legacy_raw))
+            matches!(
+                &ov.value,
+                OverrideValue::Fills(paints) | OverrideValue::StrokePaints(paints)
+                    if paints.iter().any(paint_has_legacy_raw)
+            )
         })
 }
 
@@ -65,7 +69,7 @@ fn project_unknown_raw_to_property(
     schema: &mut LegacyRawSchema<'_>,
 ) -> Option<PropertyValue> {
     if !kiwi_bytes.is_empty() {
-        let kiwi_schema = schema.get();
+        let kiwi_schema = schema.get()?;
         let Ok(kv @ KiwiValue::Object(_)) =
             decode_message_exact(kiwi_schema, type_name, kiwi_bytes)
         else {
@@ -176,15 +180,19 @@ pub(super) fn hash_node_legacy_raw(
             .and_then(PropertyValue::as_array_mut)
         {
             for (ov_prop, ov) in overrides.iter_mut().zip(&canonical.instance_overrides) {
-                if let OverrideValue::Fills(paints) = &ov.value
-                    && let Some(fills_arr) = ov_prop
-                        .as_object_mut()
-                        .and_then(|obj| obj.get_mut("value"))
-                        .and_then(PropertyValue::as_object_mut)
-                        .and_then(|val_obj| val_obj.get_mut("Fills"))
-                        .and_then(PropertyValue::as_array_mut)
+                let (variant_key, paints) = match &ov.value {
+                    OverrideValue::Fills(paints) => ("Fills", paints),
+                    OverrideValue::StrokePaints(paints) => ("StrokePaints", paints),
+                    _ => continue,
+                };
+                if let Some(paints_arr) = ov_prop
+                    .as_object_mut()
+                    .and_then(|obj| obj.get_mut("value"))
+                    .and_then(PropertyValue::as_object_mut)
+                    .and_then(|val_obj| val_obj.get_mut(variant_key))
+                    .and_then(PropertyValue::as_array_mut)
                 {
-                    for (prop, paint) in fills_arr.iter_mut().zip(paints) {
+                    for (prop, paint) in paints_arr.iter_mut().zip(paints) {
                         rewrite_paint_raw(prop, paint, schema)?;
                     }
                 }

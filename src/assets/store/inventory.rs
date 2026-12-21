@@ -51,10 +51,23 @@ pub fn collect_asset_references(doc: &AkDesignDocument) -> Vec<AssetReference> {
                         );
                     }
                 }
+                OverrideValue::StrokePaints(paints) => {
+                    for (j, paint) in paints.iter().enumerate() {
+                        collect_paint_references(
+                            paint,
+                            Some(node_id),
+                            &format!("instance_overrides[{i}].stroke_paints[{j}]"),
+                            &mut refs,
+                        );
+                    }
+                }
                 OverrideValue::Text(_)
                 | OverrideValue::Icon(_)
                 | OverrideValue::Visible(_)
-                | OverrideValue::Property(_) => {}
+                | OverrideValue::Property(_)
+                | OverrideValue::ComponentSwap(_)
+                | OverrideValue::Opacity(_)
+                | OverrideValue::Size { .. } => {}
             }
         }
     }

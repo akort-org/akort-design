@@ -12,7 +12,8 @@ mod expand;
 mod query;
 
 pub use expand::{
-    expand_scene, expand_scene_with_limits, expand_subtree, expand_subtree_with_limits,
+    expand_scene, expand_scene_with_limits, expand_scene_with_limits_and_diagnostics,
+    expand_subtree, expand_subtree_with_limits,
 };
 pub use query::{
     SLOT_ANCHOR_OVERRIDE_PREFIX, slot_anchor_override, validate_tree, validate_tree_with_limits,
@@ -370,35 +371,136 @@ where
     Ok(matched)
 }
 
+pub(crate) fn is_fill_style_key(key: &str) -> bool {
+    matches!(key, "fill" | "fills" | "fill_style" | "fillStyle" | "paint")
+}
+
+pub(crate) fn is_stroke_style_key(key: &str) -> bool {
+    matches!(key, "stroke" | "strokes" | "stroke_style" | "strokeStyle")
+}
+
+pub(crate) fn is_effect_style_key(key: &str) -> bool {
+    matches!(key, "effect" | "effects" | "effect_style" | "effectStyle")
+}
+
+pub(crate) fn is_fill_binding_field(field: &str) -> bool {
+    matches!(field, "fill" | "fills" | "fill.color")
+        || field.starts_with("fills[")
+        || field.starts_with("fills.")
+        || field.starts_with("fills/")
+}
+
+pub(crate) fn is_stroke_binding_field(field: &str) -> bool {
+    matches!(field, "stroke" | "strokes" | "stroke.color")
+        || field.starts_with("strokes[")
+        || field.starts_with("strokes.")
+        || field.starts_with("strokes/")
+}
+
+fn is_radius_binding_field(field: &str) -> bool {
+    matches!(
+        field,
+        "corner_radius"
+            | "cornerRadius"
+            | "CORNER_RADIUS"
+            | "corner_radii"
+            | "radius"
+            | "topLeftRadius"
+            | "topRightRadius"
+            | "bottomRightRadius"
+            | "bottomLeftRadius"
+            | "top_left_radius"
+            | "top_right_radius"
+            | "bottom_right_radius"
+            | "bottom_left_radius"
+            | "RECTANGLE_TOP_LEFT_CORNER_RADIUS"
+            | "RECTANGLE_TOP_RIGHT_CORNER_RADIUS"
+            | "RECTANGLE_BOTTOM_RIGHT_CORNER_RADIUS"
+            | "RECTANGLE_BOTTOM_LEFT_CORNER_RADIUS"
+    ) || field.starts_with("corner_radius.")
+}
+
 fn inherit_component_properties(
     effective_inst: &mut NodeRecord,
     resolved_comp: &NodeRecord,
+    comp_swapped: bool,
     fills_overridden: bool,
+    strokes_overridden: bool,
 ) {
     if effective_inst.auto_layout.is_none() {
         effective_inst.auto_layout = resolved_comp.auto_layout.clone();
     }
-    let skip_fill_inheritance = fills_overridden || !effective_inst.fills.is_empty();
-    if !skip_fill_inheritance {
-        effective_inst.fills = resolved_comp.fills.clone();
-    }
-    if effective_inst.strokes.is_empty() {
-        effective_inst.strokes = resolved_comp.strokes.clone();
-    }
+
+    let skip_fill_inheritance = if comp_swapped {
+        if !fills_overridden {
+            effective_inst.fills = resolved_comp.fills.clone();
+            effective_inst
+                .style_refs
+                .retain(|k, _| !is_fill_style_key(k));
+            effective_inst
+                .variable_bindings
+                .fields
+                .retain(|k, _| !is_fill_binding_field(k));
+        }
+        fills_overridden
+    } else {
+        let skip = fills_overridden || !effective_inst.fills.is_empty();
+        if !skip {
+            effective_inst.fills = resolved_comp.fills.clone();
+        }
+        skip
+    };
+
+    let skip_stroke_inheritance = if comp_swapped {
+        if !strokes_overridden {
+            effective_inst.strokes = resolved_comp.strokes.clone();
+            effective_inst.stroke_weights = resolved_comp.stroke_weights;
+            effective_inst
+                .style_refs
+                .retain(|k, _| !is_stroke_style_key(k));
+            effective_inst
+                .variable_bindings
+                .fields
+                .retain(|k, _| !is_stroke_binding_field(k));
+        }
+        strokes_overridden
+    } else {
+        let skip = strokes_overridden || !effective_inst.strokes.is_empty();
+        if !strokes_overridden && effective_inst.strokes.is_empty() {
+            effective_inst.strokes = resolved_comp.strokes.clone();
+        }
+        skip
+    };
+
     if effective_inst.stroke_weights.is_none() {
         effective_inst.stroke_weights = resolved_comp.stroke_weights;
     }
-    if effective_inst.effects.is_empty() {
+
+    if comp_swapped {
         effective_inst.effects = resolved_comp.effects.clone();
+        effective_inst
+            .style_refs
+            .retain(|k, _| !is_effect_style_key(k));
+        effective_inst.corner_radii = resolved_comp.corner_radii;
+        effective_inst.corner_smoothing = resolved_comp.corner_smoothing;
+        effective_inst
+            .variable_bindings
+            .fields
+            .retain(|k, _| !is_radius_binding_field(k));
+    } else {
+        if effective_inst.effects.is_empty() {
+            effective_inst.effects = resolved_comp.effects.clone();
+        }
+        if effective_inst.corner_radii == CornerRadii::default() {
+            effective_inst.corner_radii = resolved_comp.corner_radii;
+        }
+        if effective_inst.corner_smoothing == 0.0 {
+            effective_inst.corner_smoothing = resolved_comp.corner_smoothing;
+        }
     }
+
     if !effective_inst.clips_content {
         effective_inst.clips_content = resolved_comp.clips_content;
-    }
-    if effective_inst.corner_radii == CornerRadii::default() {
-        effective_inst.corner_radii = resolved_comp.corner_radii;
-    }
-    if effective_inst.corner_smoothing == 0.0 {
-        effective_inst.corner_smoothing = resolved_comp.corner_smoothing;
     }
     if !effective_inst.width.is_finite() || effective_inst.width <= 0.0 {
         effective_inst.width = resolved_comp.width;
@@ -418,12 +520,21 @@ fn inherit_component_properties(
     if effective_inst.max_height.is_none() {
         effective_inst.max_height = resolved_comp.max_height;
     }
-    let has_own_fill_style = effective_inst.style_refs.contains_key("fill")
-        || effective_inst.style_refs.contains_key("fills");
+
+    let has_own_fill_style = effective_inst
+        .style_refs
+        .keys()
+        .any(|k| is_fill_style_key(k));
+    let has_own_stroke_style = effective_inst
+        .style_refs
+        .keys()
+        .any(|k| is_stroke_style_key(k));
+
     for (style_key, style_val) in &resolved_comp.style_refs {
-        if (skip_fill_inheritance || has_own_fill_style)
-            && matches!(style_key.as_str(), "fill" | "fills")
-        {
+        if (skip_fill_inheritance || has_own_fill_style) && is_fill_style_key(style_key) {
+            continue;
+        }
+        if (skip_stroke_inheritance || has_own_stroke_style) && is_stroke_style_key(style_key) {
             continue;
         }
         effective_inst
@@ -432,11 +543,10 @@ fn inherit_component_properties(
             .or_insert_with(|| style_val.clone());
     }
     for (field, token) in &resolved_comp.variable_bindings.fields {
-        if (skip_fill_inheritance || has_own_fill_style)
-            && (matches!(field.as_str(), "fill" | "fills")
-                || field.starts_with("fills[")
-                || field.starts_with("fills."))
-        {
+        if (skip_fill_inheritance || has_own_fill_style) && is_fill_binding_field(field) {
+            continue;
+        }
+        if (skip_stroke_inheritance || has_own_stroke_style) && is_stroke_binding_field(field) {
             continue;
         }
         effective_inst

@@ -5,7 +5,7 @@ use crate::ir::{
     ViewportSpec, WireGuid,
 };
 use crate::kiwi::schema_table::{
-    KiwiSchema, KiwiValue, decode_binary_schema_with_limits, default_fig_schema,
+    KiwiSchema, KiwiValue, decode_binary_schema_with_limits, try_default_fig_schema,
 };
 use crate::kiwi::stream::WireStoreReader;
 use crate::limits::{DesignLimits, MemoryReservation, RequestMemoryBudget};
@@ -368,7 +368,7 @@ impl LazyWireStore {
     ) -> Option<(KiwiValue, MemoryReservation)> {
         let opened = self.opened.get_or_insert_with(|| {
             let schema = if preserved.schema_blob.is_empty() {
-                CachedSchema::Static(default_fig_schema())
+                CachedSchema::Static(try_default_fig_schema().ok()?)
             } else {
                 let (schema, _reservation) = decode_binary_schema_with_limits(
                     &preserved.schema_blob,

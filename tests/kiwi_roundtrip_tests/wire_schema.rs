@@ -10,8 +10,8 @@ use akort_design::ir::{
 };
 use akort_design::kiwi::{
     ByteReader, ByteWriter, KiwiFigCompiler, KiwiValue, WireStoreReader, decode_binary_schema,
-    decode_fig_container, decode_message, default_fig_schema, encode_binary_schema,
-    encode_field_with_budget, read_zip_archive,
+    decode_fig_container, decode_message, encode_binary_schema, encode_field_with_budget,
+    read_zip_archive, try_default_fig_schema,
 };
 use akort_design::limits::{DesignLimits, RequestMemoryBudget};
 use akort_design::traits::FigCompiler;
@@ -475,7 +475,7 @@ fn invalidated_node_preserves_export_settings_and_drops_stale_layout_fields() {
     let (mut rt1, _) = compiler.import_fig(&fig1).expect("import initial");
     let card_guid = rt1.nodes[&card_id].wire_guid.expect("card guid");
 
-    let schema = default_fig_schema();
+    let schema = try_default_fig_schema().expect("embedded fig.kiwi.bin schema");
     let budget = RequestMemoryBudget::default();
     let limits = DesignLimits::default();
     let es_field = schema
@@ -600,7 +600,9 @@ fn invalidated_node_preserves_export_settings_and_drops_stale_layout_fields() {
     let (rt2, _) = compiler.import_fig(&fig2).expect("import invalidated");
     let rt2_p = rt2.preserved.as_ref().expect("rt2 preserved");
     let rt2_schema = if rt2_p.schema_blob.is_empty() {
-        default_fig_schema().clone()
+        try_default_fig_schema()
+            .expect("embedded fig.kiwi.bin schema")
+            .clone()
     } else {
         decode_binary_schema(&rt2_p.schema_blob).expect("decode rt2 schema")
     };

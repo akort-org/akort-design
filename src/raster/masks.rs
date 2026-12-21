@@ -11,7 +11,7 @@ use crate::ir::{
 use crate::layout::{ResolvedOccurrence, resolve_occurrence};
 use crate::limits::{MAX_AST_DEPTH, MAX_RENDER_EDGE, MAX_RENDER_PIXELS};
 
-use super::geometry::build_boolean_paint_rect_path;
+use super::geometry::{build_boolean_paint_rect_path, scale_vector_path_for_node};
 use super::images::{collect_node_paint_diagnostics, emit_unsupported_paint_diagnostic};
 use super::{
     MemoryReservation, RenderSession, RequestMemoryBudget, alloc_budgeted_mask,
@@ -280,6 +280,7 @@ impl<'a> RenderSession<'a> {
                 .vector
                 .as_ref()
                 .and_then(|v| build_vector_path(&v.path_commands))
+                .and_then(|p| scale_vector_path_for_node(node, p, w, h))
             {
                 let fill_rule = resolve_fill_rule(node);
                 self.apply_drop_shadows(target, node, &path, fill_rule, world_ts, clip_mask)?;

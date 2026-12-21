@@ -25,38 +25,37 @@ pub(super) fn validate_no_unresolved_local_dependencies(
         if inst.kind != NodeKind::Instance {
             continue;
         }
-        let Some(comp_id) = &inst.component_id else {
-            continue;
-        };
-        let raw = comp_id.as_str();
-        let uses_external_alias = raw
-            .split_once("::")
-            .or_else(|| raw.split_once('.'))
-            .is_some_and(|(alias, _)| imported_external_aliases.contains(alias));
-        if uses_external_alias {
-            continue;
-        }
-        let in_extracted = extracted_nodes.values().any(|n| {
-            matches!(n.kind, NodeKind::Component | NodeKind::ComponentSet)
-                && (n.id.as_str() == raw
-                    || n.name == raw
-                    || n.source_id.as_ref().map(SourceId::as_str) == Some(raw))
-        });
-        if in_extracted {
-            continue;
-        }
-        let remaining_local_comp = owner_module.document.nodes.iter().any(|(id, n)| {
-            !extracted_nodes.contains_key(id)
-                && matches!(n.kind, NodeKind::Component | NodeKind::ComponentSet)
-                && (n.id.as_str() == raw
-                    || n.name == raw
-                    || n.source_id.as_ref().map(SourceId::as_str) == Some(raw))
-        });
-        if remaining_local_comp {
-            return Err(DesignError::Validation(format!(
-                "cannot extract `{extracted_root_id}`: instance `{}` references local component `{comp_id}` in `{owner_rel_path}` which cannot be imported without violating module DAG/acyclicity",
-                inst.id
-            )));
+        for comp_id in instance_component_refs(inst) {
+            let raw = comp_id.as_str();
+            let uses_external_alias = raw
+                .split_once("::")
+                .or_else(|| raw.split_once('.'))
+                .is_some_and(|(alias, _)| imported_external_aliases.contains(alias));
+            if uses_external_alias {
+                continue;
+            }
+            let in_extracted = extracted_nodes.values().any(|n| {
+                matches!(n.kind, NodeKind::Component | NodeKind::ComponentSet)
+                    && (n.id.as_str() == raw
+                        || n.name == raw
+                        || n.source_id.as_ref().map(SourceId::as_str) == Some(raw))
+            });
+            if in_extracted {
+                continue;
+            }
+            let remaining_local_comp = owner_module.document.nodes.iter().any(|(id, n)| {
+                !extracted_nodes.contains_key(id)
+                    && matches!(n.kind, NodeKind::Component | NodeKind::ComponentSet)
+                    && (n.id.as_str() == raw
+                        || n.name == raw
+                        || n.source_id.as_ref().map(SourceId::as_str) == Some(raw))
+            });
+            if remaining_local_comp {
+                return Err(DesignError::Validation(format!(
+                    "cannot extract `{extracted_root_id}`: instance `{}` references local component `{comp_id}` in `{owner_rel_path}` which cannot be imported without violating module DAG/acyclicity",
+                    inst.id
+                )));
+            }
         }
     }
 
@@ -225,29 +224,51 @@ pub(super) fn validate_enclosing_component_overrides(
                 }
                 let root_prefix = format!("{inst_rel_path}/");
                 for ov in &inst.instance_overrides {
-                    if let Some(rest) = ov.target_path.strip_prefix(&root_prefix) {
+                    if ov.target_path.starts_with("@prop:") {
+                        continue;
+                    }
+                    let (node_target, is_prop_target) = match ov.target_path.rsplit_once("/@prop:")
+                    {
+                        Some((prefix, _)) => (prefix, true),
+                        None => (ov.target_path.as_str(), false),
+                    };
+
+                    if let Some(rest) = node_target.strip_prefix(&root_prefix) {
                         if let Some((desc_id, desc_node)) = find_matching_descendant(
                             rest,
                             owner_module,
                             descendant_ids,
                             &desc_rel_paths,
-                        ) && !is_override_value_eligible(desc_node, &ov.value)
-                        {
-                            return Err(DesignError::Validation(format!(
-                                "cannot extract `{}`: instance `{}` in `{mod_path}` has non-overridable override on descendant `{desc_id}` (`{}`)",
-                                root_node.id, inst.id, ov.target_path
-                            )));
+                        ) {
+                            let eligible = if is_prop_target {
+                                matches!(
+                                    desc_node.kind,
+                                    NodeKind::Instance
+                                        | NodeKind::Component
+                                        | NodeKind::ComponentSet
+                                )
+                            } else {
+                                is_override_value_eligible(desc_node, &ov.value)
+                            };
+                            if !eligible {
+                                return Err(DesignError::Validation(format!(
+                                    "cannot extract `{}`: instance `{}` in `{mod_path}` has non-overridable override on descendant `{desc_id}` (`{}`)",
+                                    root_node.id, inst.id, ov.target_path
+                                )));
+                            }
                         }
                         continue;
                     }
 
-                    if matches_root_target(&ov.target_path, inst_rel_path, root_node) {
-                        if matches!(
-                            ov.value,
-                            OverrideValue::Text(_)
-                                | OverrideValue::Icon(_)
-                                | OverrideValue::ImageAsset(_)
-                        ) {
+                    if matches_root_target(node_target, inst_rel_path, root_node) {
+                        if !is_prop_target
+                            && matches!(
+                                ov.value,
+                                OverrideValue::Text(_)
+                                    | OverrideValue::Icon(_)
+                                    | OverrideValue::ImageAsset(_)
+                            )
+                        {
                             return Err(DesignError::Validation(format!(
                                 "cannot extract `{}`: instance `{}` in `{mod_path}` has non-overridable content override on extracted root (`{}`)",
                                 root_node.id, inst.id, ov.target_path
@@ -257,7 +278,7 @@ pub(super) fn validate_enclosing_component_overrides(
                     }
 
                     if let Some((desc_id, _)) = find_matching_descendant(
-                        &ov.target_path,
+                        node_target,
                         owner_module,
                         descendant_ids,
                         &desc_rel_paths,
@@ -338,13 +359,30 @@ fn find_matching_descendant<'a>(
     None
 }
 
+fn instance_component_refs(node: &NodeRecord) -> impl Iterator<Item = &NodeId> {
+    node.component_id
+        .iter()
+        .chain(
+            node.instance_overrides
+                .iter()
+                .filter_map(|ov| match &ov.value {
+                    OverrideValue::ComponentSwap(comp_id) => Some(comp_id),
+                    _ => None,
+                }),
+        )
+}
+
 fn is_override_value_eligible(node: &NodeRecord, value: &OverrideValue) -> bool {
     match value {
         OverrideValue::Text(_) => matches!(node.kind, NodeKind::Text | NodeKind::TextPath),
         OverrideValue::Icon(_) => node.kind == NodeKind::Icon,
         OverrideValue::ImageAsset(_) => node.kind == NodeKind::Image,
-        OverrideValue::Visible(_) | OverrideValue::Fills(_) => true,
-        OverrideValue::Property(_) => matches!(
+        OverrideValue::Visible(_)
+        | OverrideValue::Fills(_)
+        | OverrideValue::StrokePaints(_)
+        | OverrideValue::Opacity(_)
+        | OverrideValue::Size { .. } => true,
+        OverrideValue::Property(_) | OverrideValue::ComponentSwap(_) => matches!(
             node.kind,
             NodeKind::Instance | NodeKind::Component | NodeKind::ComponentSet
         ),
@@ -398,7 +436,7 @@ fn visit_node_token_refs(node: &NodeRecord, f: &mut impl FnMut(&str)) {
         }
     }
     for ov in &node.instance_overrides {
-        if let OverrideValue::Fills(paints) = &ov.value {
+        if let OverrideValue::Fills(paints) | OverrideValue::StrokePaints(paints) = &ov.value {
             for paint in paints {
                 visit_paint_token_refs(paint, f);
             }
@@ -421,18 +459,18 @@ pub(super) fn collect_and_validate_extracted_uses(
     let mut referenced_comp_ids: BTreeSet<&NodeId> = BTreeSet::new();
 
     for node in extracted_nodes.values() {
-        if node.kind == NodeKind::Instance
-            && let Some(comp_id) = &node.component_id
-        {
-            referenced_comp_ids.insert(comp_id);
-            let qualified = comp_id
-                .as_str()
-                .split_once("::")
-                .or_else(|| comp_id.as_str().split_once('.'));
-            if let Some((alias, _)) = qualified
-                && let Some(&owner_alias) = owner_aliases.get(alias)
-            {
-                referenced_aliases.insert(owner_alias);
+        if node.kind == NodeKind::Instance {
+            for comp_id in instance_component_refs(node) {
+                referenced_comp_ids.insert(comp_id);
+                let qualified = comp_id
+                    .as_str()
+                    .split_once("::")
+                    .or_else(|| comp_id.as_str().split_once('.'));
+                if let Some((alias, _)) = qualified
+                    && let Some(&owner_alias) = owner_aliases.get(alias)
+                {
+                    referenced_aliases.insert(owner_alias);
+                }
             }
         }
         visit_node_token_refs(node, &mut |raw| {

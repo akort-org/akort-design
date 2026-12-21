@@ -141,6 +141,7 @@ pub fn export_svg_with_budget(
         diagnostics: Vec::new(),
         next_id: 1,
     };
+    ctx.extend_diagnostics_dedup(&resolved.diagnostics, None);
     let mut body = BudgetedStringBuf::new(budget)?;
     ctx.emit_occurrence(
         &target.occ.occ_id,
@@ -187,6 +188,7 @@ fn export_page_svg(
         diagnostics: Vec::new(),
         next_id: 1,
     };
+    ctx.extend_diagnostics_dedup(&resolved.diagnostics, None);
     let mut body = BudgetedStringBuf::new(budget)?;
     if let Some(bg) = page.background {
         let mut attrs = BTreeMap::new();
@@ -236,6 +238,31 @@ struct SvgExportContext<'a> {
 }
 
 impl<'a> SvgExportContext<'a> {
+    pub(super) fn push_diagnostic_dedup(&mut self, diag: CapabilityDiagnostic) {
+        if self.diagnostics.iter().any(|existing| {
+            existing.code == diag.code
+                && existing.node_id == diag.node_id
+                && existing.message == diag.message
+        }) {
+            return;
+        }
+        self.diagnostics.push(diag);
+    }
+
+    pub(super) fn extend_diagnostics_dedup(
+        &mut self,
+        diags: &[CapabilityDiagnostic],
+        fallback_node_id: Option<&str>,
+    ) {
+        for diag in diags {
+            let mut cloned = diag.clone();
+            if cloned.node_id.is_none() {
+                cloned.node_id = fallback_node_id.map(str::to_owned);
+            }
+            self.push_diagnostic_dedup(cloned);
+        }
+    }
+
     fn alloc_id(&mut self, prefix: &str) -> String {
         let id = format!("{prefix}-{}", self.next_id);
         self.next_id += 1;
@@ -307,6 +334,11 @@ impl<'a> SvgExportContext<'a> {
             return Ok(Some(existing.clone()));
         }
         let Some(bytes) = self.assets.get_asset(asset_hash) else {
+            self.push_diagnostic_dedup(CapabilityDiagnostic {
+                code: "MissingImageAsset".to_owned(),
+                node_id: Some(node_id.to_owned()),
+                message: format!("missing image asset `{asset_hash}` in asset store"),
+            });
             return Ok(None);
         };
         let Some(mime) = detect_image_mime(bytes) else {
@@ -317,11 +349,21 @@ impl<'a> SvgExportContext<'a> {
             });
             return Ok(None);
         };
-        let dims = ImageReader::new(Cursor::new(bytes))
+        let dims = match ImageReader::new(Cursor::new(bytes))
             .with_guessed_format()
             .ok()
             .and_then(|r| r.into_dimensions().ok())
-            .filter(|&(iw, ih)| iw > 0 && ih > 0);
+        {
+            Some((iw, ih)) if iw == 0 || ih == 0 => {
+                self.push_diagnostic_dedup(CapabilityDiagnostic {
+                    code: "MissingImageAsset".to_owned(),
+                    node_id: Some(node_id.to_owned()),
+                    message: format!("image asset `{asset_hash}` has zero dimensions (0x0)"),
+                });
+                return Ok(None);
+            }
+            other => other,
+        };
 
         let b64_len = bytes
             .len()

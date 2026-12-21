@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use crate::error::DesignResult;
 use crate::ir::{
-    ComponentPropDef, ComponentPropType, InstanceOverride, OverrideValue, PropertyValue,
+    ComponentPropDef, ComponentPropType, InstanceOverride, NodeId, OverrideValue, PropertyValue,
 };
 use crate::lang::lexer::TokenKind;
 
@@ -99,10 +99,39 @@ impl<'a> Parser<'a> {
             });
         }
 
+        if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "stroke-paints")
+            && self.peek_at(1).kind == TokenKind::LBrace
+        {
+            self.advance();
+            self.advance();
+            self.enter_depth()?;
+            let mut paints = Vec::new();
+            while !self.is_eof() && self.peek().kind != TokenKind::RBrace {
+                let dtok = self.peek().clone();
+                let dkw = self.expect_ident("override stroke-paints directive")?;
+                if dkw != "fill" && dkw != "paint" {
+                    return Err(self.error_at(
+                        &dtok,
+                        format!(
+                            "expected `fill` or `paint` in `stroke-paints` override block, found `{dkw}`"
+                        ),
+                        None,
+                    ));
+                }
+                paints.push(self.parse_paint_body()?);
+            }
+            self.leave_depth();
+            self.expect_token(TokenKind::RBrace, "`}`")?;
+            return Ok(InstanceOverride {
+                target_path,
+                value: OverrideValue::StrokePaints(paints),
+            });
+        }
+
         if !self.is_attr_start() {
             return Err(self.error_at(
                 &start_tok,
-                "expected override value (`text=`, `icon=`, `image=`, `visible=`, `fill=`, `prop=`, or `{ ... }`)",
+                "expected override value (`text=`, `icon=`, `image=`, `visible=`, `fill=`, `stroke=`, `stroke-paints=`, `component=`, `opacity=`, `size=`, `prop=`, `{ ... }`, or `stroke-paints { ... }`)",
                 None,
             ));
         }
@@ -116,12 +145,31 @@ impl<'a> Parser<'a> {
             "image" => OverrideValue::ImageAsset(self.expect_string("override image")?),
             "visible" => OverrideValue::Visible(self.expect_bool("override visible")?),
             "fill" => OverrideValue::Fills(vec![self.parse_inline_fill_value()?]),
+            "component" => OverrideValue::ComponentSwap(NodeId::new(
+                self.expect_ident_or_string("override component")?,
+            )),
+            "stroke" => OverrideValue::StrokePaints(vec![self.parse_inline_fill_value()?]),
+            "stroke-paints" => {
+                self.expect_token(TokenKind::LBracket, "`[`")?;
+                self.expect_token(TokenKind::RBracket, "`]`")?;
+                OverrideValue::StrokePaints(Vec::new())
+            }
+            "opacity" => OverrideValue::Opacity(self.expect_f32("override opacity")?),
+            "size" => {
+                let vals = self.parse_f32_array(2, "override size")?;
+                OverrideValue::Size {
+                    width: vals[0],
+                    height: vals[1],
+                }
+            }
             "prop" => OverrideValue::Property(self.parse_property_value()?),
             _ => {
                 return Err(self.error_at(
                     &key_tok,
                     format!("unknown `override` attribute `{key}`"),
-                    Some("expected text, icon, image, visible, fill, or prop"),
+                    Some(
+                        "expected text, icon, image, visible, fill, stroke, stroke-paints, component, opacity, size, or prop",
+                    ),
                 ));
             }
         };

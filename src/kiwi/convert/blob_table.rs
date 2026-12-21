@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -12,9 +13,9 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    DerivedTextData, DerivedTextGlyph, FontFaceData, FontSpec, LineHeight, PluginDataRecord,
-    PreservedFigData, SavedLayoutGeometry, ShapedGlyphRun, ShapedText, TextData, WireBlobSlice,
-    WireGuid, normalize_f32,
+    DerivedSymbolText, DerivedTextData, DerivedTextGlyph, FontFaceData, FontSpec, LineHeight,
+    PluginDataRecord, PreservedFigData, SavedLayoutGeometry, ShapedGlyphRun, ShapedText, TextData,
+    WireBlobSlice, WireGuid, normalize_f32,
 };
 use crate::kiwi::schema_table::{
     KiwiFieldType, KiwiSchema, KiwiValue, decode_field_exact_with_limits,
@@ -26,8 +27,8 @@ use crate::limits::{DesignLimits, MemoryReservation, RequestMemoryBudget};
 
 use super::text::font_name_to_kiwi;
 use super::utf::{
-    extract_plugin_and_shared_data, matrix_from_kiwi, sha256_hex, utf8_offset_to_utf16,
-    vector_from_kiwi, vector_to_kiwi,
+    extract_plugin_and_shared_data, guid_from_kiwi, matrix_from_kiwi, sha256_hex,
+    utf8_offset_to_utf16, vector_from_kiwi, vector_to_kiwi,
 };
 use super::{INVALIDATED_STALE_UNMODELED_FIELDS, MODELED_NODE_CHANGE_FIELDS};
 
@@ -144,47 +145,109 @@ pub(crate) fn resolve_preserved_blob_payload<'a>(
     Ok(Some((Cow::Owned(bytes), res)))
 }
 
+fn extract_derived_glyphs_and_truncation(
+    dt_val: &KiwiValue,
+    collect_blobs: bool,
+    budget: &RequestMemoryBudget,
+    res: &mut MemoryReservation,
+) -> DesignResult<(Vec<DerivedTextGlyph>, Vec<u32>, Option<u32>)> {
+    let (mut glyphs, mut glyph_blobs, mut seen) = (Vec::new(), Vec::new(), BTreeSet::new());
+    let glyph_arr = dt_val.field("glyphs").and_then(KiwiValue::as_array);
+    for g in glyph_arr.unwrap_or_default() {
+        let Some(commands_blob) = g.field("commandsBlob").and_then(KiwiValue::as_u32) else {
+            continue;
+        };
+        if collect_blobs && seen.insert(commands_blob) {
+            push_budgeted_vec(&mut glyph_blobs, commands_blob, budget, res)?;
+        }
+        let pos = g.field("position");
+        let f32_f = |k| g.field(k).and_then(KiwiValue::as_f32).unwrap_or(0.0);
+        let glyph = DerivedTextGlyph {
+            commands_blob,
+            position_x: pos.and_then(|p| p.field("x")).and_then(KiwiValue::as_f32),
+            position_y: pos.and_then(|p| p.field("y")).and_then(KiwiValue::as_f32),
+            rotation: f32_f("rotation"),
+            font_size: f32_f("fontSize"),
+            first_character: g.field("firstCharacter").and_then(KiwiValue::as_u32),
+        };
+        push_budgeted_vec(&mut glyphs, glyph, budget, res)?;
+    }
+    let truncation_start_index = match dt_val.field("truncationStartIndex") {
+        Some(KiwiValue::Int(v)) => u32::try_from(*v).ok(),
+        Some(KiwiValue::Uint(v)) => Some(*v),
+        Some(KiwiValue::Int64(v)) => u32::try_from(*v).ok(),
+        Some(KiwiValue::Uint64(v)) => u32::try_from(*v).ok(),
+        Some(KiwiValue::Byte(v)) => Some(u32::from(*v)),
+        _ => None,
+    };
+    Ok((glyphs, glyph_blobs, truncation_start_index))
+}
+
 pub(super) fn extract_derived_text_data(
     schema: &KiwiSchema,
     dt_val: &KiwiValue,
     budget: &RequestMemoryBudget,
 ) -> DesignResult<(DerivedTextData, MemoryReservation)> {
-    let type_name = schema
-        .field_of("NodeChange", "derivedTextData")
-        .and_then(|f| match f.field_type.as_ref() {
-            Some(KiwiFieldType::Named(name)) => Some(name.as_str()),
-            _ => None,
-        })
-        .unwrap_or("DerivedTextData");
+    let field = schema.field_of("NodeChange", "derivedTextData");
+    let type_name = match field.and_then(|f| f.field_type.as_ref()) {
+        Some(KiwiFieldType::Named(name)) => name.as_str(),
+        _ => "DerivedTextData",
+    };
     let (raw_kiwi_bytes, mut res) = encode_message_with_budget(schema, type_name, dt_val, budget)?;
-    let (mut glyphs, mut glyph_blobs, mut seen) = (Vec::new(), Vec::new(), BTreeSet::new());
-    if let Some(glyph_arr) = dt_val.field("glyphs").and_then(KiwiValue::as_array) {
-        for g in glyph_arr {
-            let Some(commands_blob) = g.field("commandsBlob").and_then(KiwiValue::as_u32) else {
-                continue;
-            };
-            if seen.insert(commands_blob) {
-                push_budgeted_vec(&mut glyph_blobs, commands_blob, budget, &mut res)?;
-            }
-            let pos = g.field("position");
-            let f32_f = |k| g.field(k).and_then(KiwiValue::as_f32).unwrap_or(0.0);
-            let glyph = DerivedTextGlyph {
-                commands_blob,
-                position_x: pos.and_then(|p| p.field("x")).and_then(KiwiValue::as_f32),
-                position_y: pos.and_then(|p| p.field("y")).and_then(KiwiValue::as_f32),
-                rotation: f32_f("rotation"),
-                font_size: f32_f("fontSize"),
-                first_character: g.field("firstCharacter").and_then(KiwiValue::as_u32),
-            };
-            push_budgeted_vec(&mut glyphs, glyph, budget, &mut res)?;
-        }
-    }
+    let (glyphs, glyph_blobs, truncation_start_index) =
+        extract_derived_glyphs_and_truncation(dt_val, true, budget, &mut res)?;
     let dt = DerivedTextData {
         glyphs,
         glyph_blobs,
         raw_kiwi_bytes,
+        truncation_start_index,
     };
     Ok((dt, res))
+}
+
+fn capture_derived_symbol_text(
+    entries: &[KiwiValue],
+    guid: WireGuid,
+    preserved: &mut PreservedFigData,
+    budget: &RequestMemoryBudget,
+    res: &mut MemoryReservation,
+) -> DesignResult<()> {
+    for entry in entries {
+        let gp = entry.field("guidPath").and_then(|g| g.field("guids"));
+        let guids = gp.and_then(KiwiValue::as_array).filter(|g| !g.is_empty());
+        let (Some(dt_val), Some(guids)) = (entry.field("derivedTextData"), guids) else {
+            continue;
+        };
+        let Some(key) = guids.iter().try_fold(format!("{guid}"), |mut acc, g| {
+            let _ = write!(&mut acc, "/{}", guid_from_kiwi(g)?);
+            Some(acc)
+        }) else {
+            continue;
+        };
+        let mut entry_res = budget.try_reserve(0)?;
+        let (glyphs, _, truncation_start_index) =
+            extract_derived_glyphs_and_truncation(dt_val, false, budget, &mut entry_res)?;
+        if glyphs.is_empty() {
+            continue;
+        }
+        let dt_sz = dt_val.field("layoutSize").and_then(vector_from_kiwi);
+        let layout = dt_sz.or_else(|| entry.field("size").and_then(vector_from_kiwi));
+        let trunc_h = dt_val.field("truncatedHeight").and_then(KiwiValue::as_f32);
+        let truncated_height = trunc_h.filter(|v| v.is_finite() && *v > 0.0);
+        let map = &mut preserved.derived_symbol_text;
+        let base: usize = if map.is_empty() { 640 + 96 } else { 96 };
+        reserve_additional(budget, &mut entry_res, base.saturating_add(key.capacity()))?;
+        res.absorb(entry_res);
+        let item = DerivedSymbolText {
+            layout_width: layout.map(|(w, _)| w),
+            layout_height: layout.map(|(_, h)| h),
+            truncated_height,
+            glyphs,
+            truncation_start_index,
+        };
+        map.insert(key, item);
+    }
+    Ok(())
 }
 
 pub(super) fn capture_preserved_fields(
@@ -203,6 +266,9 @@ pub(super) fn capture_preserved_fields(
         res.absorb(dt_res);
         reserve_additional(budget, res, 128)?;
         preserved.derived_text.insert(guid, dt_data);
+    }
+    if let Some(sym_entries) = obj.get("derivedSymbolData").and_then(KiwiValue::as_array) {
+        capture_derived_symbol_text(sym_entries, guid, preserved, budget, res)?;
     }
     if obj.contains_key("size") || obj.contains_key("transform") {
         let (size_x, size_y) = obj
@@ -843,4 +909,69 @@ pub(super) fn build_derived_text_from_shaped(
         ("logicalIndexToCharacterOffsetMap", offsets),
         ("derivedLines", KiwiValue::Array(derived_lines)),
     ])))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kiwi::schema_table::try_default_fig_schema;
+
+    fn glyph_kv(commands_blob: Option<u32>, first_char: Option<u32>) -> KiwiValue {
+        let mut map = BTreeMap::new();
+        if let Some(blob) = commands_blob {
+            map.insert("commandsBlob".to_owned(), KiwiValue::Uint(blob));
+        }
+        if let Some(fc) = first_char {
+            map.insert("firstCharacter".to_owned(), KiwiValue::Uint(fc));
+        }
+        KiwiValue::Object(map)
+    }
+
+    #[test]
+    fn extract_derived_text_data_handles_truncation_start_index() {
+        let schema = try_default_fig_schema().expect("embedded fig.kiwi.bin schema");
+        let budget = RequestMemoryBudget::default();
+
+        let truncated_val = KiwiValue::Object(kv_map([
+            ("truncationStartIndex", KiwiValue::Int(5)),
+            (
+                "glyphs",
+                KiwiValue::Array(vec![
+                    glyph_kv(Some(1), Some(0)),
+                    glyph_kv(Some(2), Some(1)),
+                    glyph_kv(None, Some(2)),
+                    glyph_kv(Some(3), Some(3)),
+                    glyph_kv(Some(4), Some(4)),
+                    glyph_kv(Some(9), None),
+                    glyph_kv(Some(5), Some(5)),
+                    glyph_kv(Some(6), Some(6)),
+                    glyph_kv(Some(5), Some(7)),
+                    glyph_kv(Some(7), Some(8)),
+                ]),
+            ),
+        ]));
+        let (dt, _res) = extract_derived_text_data(schema, &truncated_val, &budget)
+            .expect("extract truncated derived text data");
+        assert_eq!(dt.truncation_start_index, Some(5));
+        assert_eq!(dt.glyphs.len(), 9);
+        let trunc_idx = dt.truncation_start_index.expect("truncation index");
+        let kept_blobs: Vec<u32> = dt
+            .glyphs
+            .iter()
+            .filter(|g| !matches!(g.first_character, Some(fc) if fc >= trunc_idx))
+            .map(|g| g.commands_blob)
+            .collect();
+        assert_eq!(kept_blobs, vec![1, 2, 3, 4, 9]);
+
+        let non_truncated_val =
+            KiwiValue::Object(kv_map([("truncationStartIndex", KiwiValue::Int(-1))]));
+        let (dt_none, _res) = extract_derived_text_data(schema, &non_truncated_val, &budget)
+            .expect("extract non-truncated derived text data");
+        assert_eq!(dt_none.truncation_start_index, None);
+
+        let uint_val = KiwiValue::Object(kv_map([("truncationStartIndex", KiwiValue::Uint(3))]));
+        let (dt_uint, _res) = extract_derived_text_data(schema, &uint_val, &budget)
+            .expect("extract uint truncation index derived text data");
+        assert_eq!(dt_uint.truncation_start_index, Some(3));
+    }
 }

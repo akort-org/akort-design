@@ -1,0 +1,10 @@
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-dbg-in-tests = true
+
+disallowed-methods = [
+    { path = "std::process::exit", reason = "return std::process::ExitCode from main instead of terminating abruptly" },
+    { path = "std::env::set_var", reason = "mutating process environment is unsound in multithreaded Rust" },
+    { path = "std::env::remove_var", reason = "mutating process environment is unsound in multithreaded Rust" },
+]

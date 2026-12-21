@@ -24,7 +24,7 @@ use super::preserved_baselines::{
     canonical_bare_blob_entry_sha256, collect_stale_wire_guids, merge_preserved_baselines,
     merge_preserved_guid_map, merge_preserved_guid_nested_map, merge_preserved_guid_nested2_map,
     merge_preserved_map, merge_preserved_plugin_data, remap_single_preserved,
-    transcode_merged_sidecars,
+    remap_symbol_text_map, transcode_merged_sidecars,
 };
 use super::preserved_wire_store::{WireStoreMergeArgs, merge_wire_stores};
 
@@ -904,6 +904,21 @@ pub(super) fn merge_preserved(
                 limits,
             )?;
 
+            let b_sym_dt =
+                b_opt.map(|b| remap_symbol_text_map(&b.derived_symbol_text, &gp.base_guid_remap));
+            let o_sym_dt = remap_symbol_text_map(&o.derived_symbol_text, &gp.ours_guid_remap);
+            let mut t_sym_dt = remap_symbol_text_map(&t.derived_symbol_text, &gp.theirs_guid_remap);
+            if !ctx.theirs_blob_remap.is_empty() {
+                for dt in t_sym_dt.values_mut() {
+                    for g in &mut dt.glyphs {
+                        if let Some(&mapped) = ctx.theirs_blob_remap.get(&g.commands_blob) {
+                            g.commands_blob = mapped;
+                        }
+                    }
+                }
+            }
+            let derived_symbol_text = merge_preserved_map(b_sym_dt.as_ref(), &o_sym_dt, &t_sym_dt);
+
             let mut out = PreservedFigData {
                 schema_blob,
                 container_version,
@@ -912,6 +927,7 @@ pub(super) fn merge_preserved(
                 node_unmodeled_fields,
                 node_field_presence,
                 derived_text,
+                derived_symbol_text,
                 saved_geometry,
                 extra_blobs,
                 resource_guids: merge_preserved_map(

@@ -784,7 +784,7 @@ fn overrides_match_preserved(
         for ov in &mut parsed {
             match &mut ov.value {
                 OverrideValue::ImageAsset(h) => resolve(h),
-                OverrideValue::Fills(paints) => {
+                OverrideValue::Fills(paints) | OverrideValue::StrokePaints(paints) => {
                     for paint in paints {
                         match &mut paint.kind {
                             PaintKind::Image { asset_hash, .. } => resolve(asset_hash),
@@ -796,7 +796,13 @@ fn overrides_match_preserved(
                         }
                     }
                 }
-                _ => {}
+                OverrideValue::Text(_)
+                | OverrideValue::Icon(_)
+                | OverrideValue::Visible(_)
+                | OverrideValue::Property(_)
+                | OverrideValue::ComponentSwap(_)
+                | OverrideValue::Opacity(_)
+                | OverrideValue::Size { .. } => {}
             }
         }
     }

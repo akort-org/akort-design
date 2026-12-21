@@ -179,6 +179,8 @@ pub struct McpVerifyDiffPixelsContent {
     pub diff_pct: f64,
     pub ssim: f64,
     pub diff_bounds: Option<McpDiffBounds>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diagnostics: Vec<CapabilityDiagnostic>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -191,6 +193,8 @@ pub struct McpVerifyDiffDesignContent {
     pub node_id: Option<String>,
     pub semantic: DiffReport,
     pub visual: Option<PixelDiffReport>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diagnostics: Vec<CapabilityDiagnostic>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

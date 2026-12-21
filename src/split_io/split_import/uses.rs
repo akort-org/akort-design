@@ -118,7 +118,7 @@ fn qualify_node_tokens_and_styles(
         }
     }
     for ov in &mut node.instance_overrides {
-        if let OverrideValue::Fills(paints) = &mut ov.value {
+        if let OverrideValue::Fills(paints) | OverrideValue::StrokePaints(paints) = &mut ov.value {
             for paint in paints {
                 qualify_paint_tokens(paint, tok_alias, known_aliases, token_collections);
             }
@@ -161,6 +161,7 @@ pub(crate) fn wire_module_uses(
 
         let mut needed_paths: BTreeSet<String> = BTreeSet::new();
         let mut instance_targets: Vec<(NodeId, String, String)> = Vec::new();
+        let mut swap_targets: Vec<(NodeId, usize, String, String)> = Vec::new();
         let mut owned_component_paths: BTreeSet<String> = BTreeSet::new();
         let mut symbol_only_component_paths: BTreeSet<String> = BTreeSet::new();
 
@@ -210,6 +211,27 @@ pub(crate) fn wire_module_uses(
                 }
                 instance_targets.push((node_id.clone(), target_mod, resolved_sym));
             }
+            for (ov_idx, ov) in node.instance_overrides.iter().enumerate() {
+                if let OverrideValue::ComponentSwap(comp_id) = &ov.value
+                    && let Some((target_mod, resolved_sym)) = resolve_component_target_module(
+                        comp_id,
+                        module,
+                        node_to_module,
+                        source_to_module,
+                        &component_name_to_module,
+                    )
+                    && target_mod != rel_path
+                {
+                    needed_paths.insert(target_mod.clone());
+                    if module.kind == ModuleKind::Page
+                        && module_kinds.get(&target_mod) == Some(&ModuleKind::Component)
+                        && !owned_component_paths.contains(&target_mod)
+                    {
+                        symbol_only_component_paths.insert(target_mod.clone());
+                    }
+                    swap_targets.push((node_id.clone(), ov_idx, target_mod, resolved_sym));
+                }
+            }
             for child_id in &node.children {
                 if let Some(target_mod) = node_to_module.get(child_id)
                     && target_mod != &rel_path
@@ -240,6 +262,15 @@ pub(crate) fn wire_module_uses(
                 if let Some(alias) = path_to_alias.get(&target_mod)
                     && let Some(node) = module_mut.document.nodes.get_mut(&inst_id)
                     && let Some(comp_id) = &mut node.component_id
+                {
+                    *comp_id = NodeId::new(format!("{alias}.{resolved_sym}"));
+                }
+            }
+            for (inst_id, ov_idx, target_mod, resolved_sym) in swap_targets {
+                if let Some(alias) = path_to_alias.get(&target_mod)
+                    && let Some(node) = module_mut.document.nodes.get_mut(&inst_id)
+                    && let Some(ov) = node.instance_overrides.get_mut(ov_idx)
+                    && let OverrideValue::ComponentSwap(comp_id) = &mut ov.value
                 {
                     *comp_id = NodeId::new(format!("{alias}.{resolved_sym}"));
                 }

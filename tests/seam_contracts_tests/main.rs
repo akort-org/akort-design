@@ -485,6 +485,7 @@ fn shaped_glyph_run_and_artboard_contracts() {
                     ],
                 }],
                 truncated: false,
+                diagnostics: Vec::new(),
                 budget_guard: limits::ReservationHandle::default(),
             }),
         },

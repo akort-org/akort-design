@@ -281,6 +281,8 @@ pub struct DerivedTextData {
         with = "crate::ir::wire_types::bytes_b64"
     )]
     pub raw_kiwi_bytes: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncation_start_index: Option<u32>,
 }
 
 impl DerivedTextData {

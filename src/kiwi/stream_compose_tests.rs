@@ -5,8 +5,8 @@ use super::tests::{assert_peak_err, kv_nc, kv_obj};
 use super::*;
 use crate::ir::{DerivedTextData, DerivedTextGlyph, PreservedFigData, RawBlobRef, RawWireField};
 use crate::kiwi::schema_table::{
-    default_fig_schema, encode_binary_schema, encode_field_with_budget,
-    transcode_value_between_schemas_with_budget,
+    encode_binary_schema, encode_field_with_budget, transcode_value_between_schemas_with_budget,
+    try_default_fig_schema,
 };
 use crate::kiwi::wire::DEFLATE_ENCODE_SCRATCH_BYTES;
 
@@ -64,7 +64,9 @@ fn renumber_field(sc: &mut KiwiSchema, def: &str, name: &str, new_id: u32) {
 #[test]
 fn compose_wire_stores_dedup_remap_and_mixed_schema() {
     let (budget, limits) = (RequestMemoryBudget::default(), DesignLimits::default());
-    let dst_schema = default_fig_schema().clone();
+    let dst_schema = try_default_fig_schema()
+        .expect("embedded fig.kiwi.bin schema")
+        .clone();
     let mut src_schema = dst_schema.clone();
     add_field(
         &mut src_schema,
@@ -191,7 +193,10 @@ fn compose_wire_stores_dedup_remap_and_mixed_schema() {
 
 #[test]
 fn splicer_and_compose_enforce_peak_memory_budget() {
-    let (schema, limits) = (default_fig_schema(), DesignLimits::default());
+    let (schema, limits) = (
+        try_default_fig_schema().expect("embedded fig.kiwi.bin schema"),
+        DesignLimits::default(),
+    );
     let run =
         |d: &mut CompactWireStore, s: &CompactWireStore, same: bool, b: &RequestMemoryBudget| {
             compose_wire_stores(schema, d, schema, s, same, b, &limits)
@@ -329,7 +334,7 @@ fn splicer_and_compose_enforce_peak_memory_budget() {
 #[test]
 fn compose_remaps_schema_aware_blob_fields_and_preserves_unknown_enums() {
     let (schema, budget, limits) = (
-        default_fig_schema(),
+        try_default_fig_schema().expect("embedded fig.kiwi.bin schema"),
         RequestMemoryBudget::default(),
         DesignLimits::default(),
     );
@@ -534,7 +539,9 @@ fn compose_remaps_schema_aware_blob_fields_and_preserves_unknown_enums() {
 #[test]
 fn compose_preserves_blob_metadata_dedup_and_mixed_schema() {
     let (budget, limits) = (RequestMemoryBudget::default(), DesignLimits::default());
-    let mut dst_schema = default_fig_schema().clone();
+    let mut dst_schema = try_default_fig_schema()
+        .expect("embedded fig.kiwi.bin schema")
+        .clone();
     dst_schema.defs[dst_schema.defs_by_name["Blob"]].kind = KiwiDefKind::Message;
     add_field(
         &mut dst_schema,
@@ -647,7 +654,7 @@ fn compose_preserves_blob_metadata_dedup_and_mixed_schema() {
 #[test]
 fn compose_preserved_adopts_empty_dst_and_remaps_extra_blobs_and_derived_text() {
     let (schema, budget, limits) = (
-        default_fig_schema(),
+        try_default_fig_schema().expect("embedded fig.kiwi.bin schema"),
         RequestMemoryBudget::default(),
         DesignLimits::default(),
     );
@@ -724,6 +731,7 @@ fn compose_preserved_adopts_empty_dst_and_remaps_extra_blobs_and_derived_text() 
         ],
         glyph_blobs: vec![0, 5, 9],
         raw_kiwi_bytes: raw_dt,
+        truncation_start_index: None,
     };
     assert!(
         remap_derived_text_blobs(schema, &mut dt, &r2.blob_index_remap, &budget, &limits).unwrap()
@@ -788,7 +796,7 @@ fn compose_preserved_adopts_empty_dst_and_remaps_extra_blobs_and_derived_text() 
 #[test]
 fn compose_preserved_materializes_dst_extra_and_remaps_src_extra_in_nodes() {
     let (sc, b, l) = (
-        default_fig_schema(),
+        try_default_fig_schema().expect("embedded fig.kiwi.bin schema"),
         RequestMemoryBudget::default(),
         DesignLimits::default(),
     );
@@ -861,7 +869,9 @@ fn compose_preserved_materializes_dst_extra_and_remaps_src_extra_in_nodes() {
 #[test]
 fn transcode_and_remap_overlays_across_mixed_schemas() {
     let (b, l) = (RequestMemoryBudget::default(), DesignLimits::default());
-    let ds = default_fig_schema().clone();
+    let ds = try_default_fig_schema()
+        .expect("embedded fig.kiwi.bin schema")
+        .clone();
     let mut ss = ds.clone();
     renumber_field(&mut ss, "DerivedTextData", "glyphs", 777);
     renumber_field(&mut ss, "VectorData", "vectorNetworkBlob", 778);
@@ -887,6 +897,7 @@ fn transcode_and_remap_overlays_across_mixed_schemas() {
         }],
         glyph_blobs: vec![0],
         raw_kiwi_bytes: dt_bytes,
+        truncation_start_index: None,
     };
     assert!(transcode_and_remap_derived_text(&ss, &ds, false, &mut dt, &remap, &b, &l).unwrap());
     assert_eq!(

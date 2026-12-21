@@ -137,6 +137,11 @@ impl<'a> RenderSession<'a> {
             return Ok(());
         }
         let Some(bytes) = self.rasterizer.assets.get_asset(asset_hash) else {
+            self.emit_raster_diag(
+                "MissingImageAsset",
+                node_id,
+                format!("missing image asset `{asset_hash}` in asset store"),
+            );
             return Ok(());
         };
         let encoded_scratch_res = self.try_reserve_evicting(bytes.len())?;
@@ -169,6 +174,11 @@ impl<'a> RenderSession<'a> {
 
         let mut res = if let Some((_, probed_w, probed_h)) = probed {
             if probed_w == 0 || probed_h == 0 {
+                self.emit_raster_diag(
+                    "MissingImageAsset",
+                    node_id,
+                    format!("image asset `{asset_hash}` has zero dimensions (0x0)"),
+                );
                 return Ok(());
             }
             if probed_w > MAX_IMAGE_EDGE || probed_h > MAX_IMAGE_EDGE {
@@ -225,6 +235,11 @@ impl<'a> RenderSession<'a> {
             .map_err(|err| DesignError::Render(format!("image decoder init failed: {err}")))?;
         let (w, h) = decoder.dimensions();
         if w == 0 || h == 0 {
+            self.emit_raster_diag(
+                "MissingImageAsset",
+                node_id,
+                format!("image asset `{asset_hash}` has zero dimensions (0x0)"),
+            );
             return Ok(());
         }
         if w > MAX_IMAGE_EDGE || h > MAX_IMAGE_EDGE {

@@ -11,8 +11,8 @@ use crate::limits::{RequestMemoryBudget, ReservationHandle};
 
 use super::collect_feature_boundaries;
 use super::font_resolve::{
-    ShaperState, TransformedParagraph, build_attrs, build_paragraph, flatten_style_runs,
-    next_paragraph,
+    ShaperState, ShapingDiagnostics, TransformedParagraph, build_attrs, build_paragraph,
+    flatten_style_runs, font_family_loaded, next_paragraph,
 };
 use super::metrics::{
     BudgetTracker, KeptVisualLine, ParagraphLayoutCtx, ParagraphLayoutOpts, VisualLinePlacement,
@@ -20,7 +20,8 @@ use super::metrics::{
     reserve_vec_push,
 };
 use super::truncate::{
-    append_ellipsis, floor_char_boundary, push_grouped_runs, shape_and_layout_paragraph,
+    EllipsisCtx, RunEmitCtx, append_ellipsis, floor_char_boundary, push_grouped_runs,
+    shape_and_layout_paragraph,
 };
 
 pub(super) fn shape_with_state(
@@ -35,10 +36,13 @@ pub(super) fn shape_with_state(
     let align = map_align(text.align);
     let width_opt = max_width.filter(|w| w.is_finite()).map(|w| w.max(0.0));
     let height_opt = max_height.filter(|h| h.is_finite()).map(|h| h.max(0.0));
+    let single_line_truncate = text.auto_resize == TextAutoResize::Truncate
+        && text.max_lines == Some(1)
+        && width_opt.is_some();
     let wrap = match text.auto_resize {
         TextAutoResize::WidthAndHeight => Wrap::None,
         TextAutoResize::None | TextAutoResize::Height | TextAutoResize::Truncate => {
-            if width_opt.is_some() {
+            if width_opt.is_some() && !single_line_truncate {
                 Wrap::WordOrGlyph
             } else {
                 Wrap::None
@@ -66,6 +70,7 @@ pub(super) fn shape_with_state(
             },
             runs: Vec::new(),
             truncated: !text.content.is_empty(),
+            diagnostics: Vec::new(),
             budget_guard: ReservationHandle::default(),
         });
     }
@@ -85,310 +90,257 @@ pub(super) fn shape_with_state(
     let mut para_done = false;
     let mut para_idx = 0usize;
 
+    let (all_styles, disjoint_spans, mut style_spans_res) = flatten_style_runs(text, budget)?;
+    let mut used_style_indices: Vec<bool> = vec![false; all_styles.len()];
+    let mut diagnostics = ShapingDiagnostics::default();
+    let mut span_cursor = 0usize;
+
+    'outer: while let Some((para_slice, has_next_para)) =
+        next_paragraph(content_bytes, &mut para_cursor, &mut para_done)
     {
-        let (all_styles, disjoint_spans, _style_spans_res) = flatten_style_runs(text, budget)?;
-        let mut span_cursor = 0usize;
+        let raw_para_len = para_slice.end.saturating_sub(para_slice.start);
+        let scratch_per_byte = std::mem::size_of::<usize>().saturating_add(3);
+        let initial_scratch =
+            kept_tracker.checked_mul(raw_para_len.saturating_add(1), scratch_per_byte)?;
+        let mut para_scratch = BudgetTracker::new(budget, initial_scratch)?;
 
-        'outer: while let Some((para_slice, has_next_para)) =
-            next_paragraph(content_bytes, &mut para_cursor, &mut para_done)
+        let TransformedParagraph {
+            text: para_text,
+            byte_map,
+            spans,
+            fallback_cluster,
+        } = build_paragraph(
+            text,
+            para_idx,
+            &para_slice,
+            &all_styles,
+            &disjoint_spans,
+            &mut span_cursor,
+        );
+        if spans.is_empty() {
+            if let Some(slot) = used_style_indices.get_mut(0) {
+                *slot = true;
+            }
+        } else {
+            for &(_, style_idx) in &spans {
+                if let Some(slot) = used_style_indices.get_mut(style_idx) {
+                    *slot = true;
+                }
+            }
+        }
+
+        let spans_bytes = para_scratch.checked_mul(
+            spans.capacity(),
+            std::mem::size_of::<(Range<usize>, usize)>(),
+        )?;
+        para_scratch.reserve_additional(spans_bytes)?;
+        if para_text.len() > raw_para_len {
+            let extra =
+                para_scratch.checked_mul(para_text.len() - raw_para_len, scratch_per_byte)?;
+            para_scratch.reserve_additional(extra)?;
+        }
+        reserve_vec_push(&mut para_texts, &mut kept_tracker)?;
+        kept_tracker.reserve_additional(para_text.capacity())?;
+        let para_text_idx = para_texts.len();
+        para_texts.push(para_text);
+
+        let default_attrs = build_attrs(
+            state.font_system.db(),
+            &text.default_style,
+            0,
+            default_font_size,
+            default_line_height,
+        );
+        let mut attrs_list = AttrsList::new(&default_attrs);
+
+        for (range, style_idx) in &spans {
+            if *style_idx == 0 || range.is_empty() {
+                continue;
+            }
+            if let Some(style) = all_styles.get(*style_idx) {
+                let fs = sanitize_font_size(style.font_size);
+                let lh = effective_line_height(style, fs);
+                let attrs = build_attrs(state.font_system.db(), style, *style_idx, fs, lh);
+                attrs_list.add_span(range.clone(), &attrs);
+            }
+        }
+
+        let para_ctx = ParagraphLayoutCtx {
+            text,
+            byte_map: &byte_map,
+            styles: &all_styles,
+            fallback_cluster,
+            para_text_idx,
+            para_str: para_texts[para_text_idx].as_str(),
+        };
+        let para_feature_boundaries = collect_feature_boundaries(
+            &spans,
+            0,
+            para_texts[para_text_idx].len(),
+            &all_styles,
+            &text.default_style,
+        );
+
+        if paragraph_indent != 0.0
+            && let Some(max_w) = width_opt
+            && wrap != Wrap::None
+            && !para_texts[para_text_idx].is_empty()
         {
-            let raw_para_len = para_slice.end.saturating_sub(para_slice.start);
-            let scratch_per_byte = std::mem::size_of::<usize>().saturating_add(3);
-            let initial_scratch =
-                kept_tracker.checked_mul(raw_para_len.saturating_add(1), scratch_per_byte)?;
-            let mut para_scratch = BudgetTracker::new(budget, initial_scratch)?;
-
-            let TransformedParagraph {
-                text: para_text,
-                byte_map,
-                spans,
-                fallback_cluster,
-            } = build_paragraph(
-                text,
-                para_idx,
-                &para_slice,
-                &all_styles,
-                &disjoint_spans,
-                &mut span_cursor,
-            );
-
-            let spans_bytes = para_scratch.checked_mul(
-                spans.capacity(),
-                std::mem::size_of::<(Range<usize>, usize)>(),
-            )?;
-            para_scratch.reserve_additional(spans_bytes)?;
-            if para_text.len() > raw_para_len {
-                let extra =
-                    para_scratch.checked_mul(para_text.len() - raw_para_len, scratch_per_byte)?;
-                para_scratch.reserve_additional(extra)?;
-            }
-            reserve_vec_push(&mut para_texts, &mut kept_tracker)?;
-            kept_tracker.reserve_additional(para_text.capacity())?;
-            let para_text_idx = para_texts.len();
-            para_texts.push(para_text);
-
-            let default_attrs = build_attrs(
-                &text.default_style,
-                0,
-                default_font_size,
-                default_line_height,
-            );
-            let mut attrs_list = AttrsList::new(&default_attrs);
-
-            for (range, style_idx) in &spans {
-                if *style_idx == 0 || range.is_empty() {
-                    continue;
-                }
-                if let Some(style) = all_styles.get(*style_idx) {
-                    let fs = sanitize_font_size(style.font_size);
-                    let lh = effective_line_height(style, fs);
-                    let attrs = build_attrs(style, *style_idx, fs, lh);
-                    attrs_list.add_span(range.clone(), &attrs);
-                }
-            }
-
-            let para_ctx = ParagraphLayoutCtx {
-                text,
-                byte_map: &byte_map,
-                styles: &all_styles,
-                fallback_cluster,
-                para_text_idx,
-                para_str: para_texts[para_text_idx].as_str(),
-            };
-            let para_feature_boundaries = collect_feature_boundaries(
-                &spans,
-                0,
-                para_texts[para_text_idx].len(),
-                &all_styles,
-                &text.default_style,
-            );
-
-            if paragraph_indent != 0.0
-                && let Some(max_w) = width_opt
-                && wrap != Wrap::None
-                && !para_texts[para_text_idx].is_empty()
-            {
-                let first_line_w = (max_w - paragraph_indent).max(1.0);
-                let first_outcome = {
-                    let first_scratch_bytes =
-                        layout_scratch_estimate(budget, para_texts[para_text_idx].len())?;
-                    let _first_layout_scratch = budget.try_reserve(first_scratch_bytes)?;
-                    let (first_rtl, first_layout_lines) = shape_and_layout_paragraph(
-                        &mut state.font_system,
-                        para_texts[para_text_idx].as_str(),
-                        &attrs_list,
-                        &para_feature_boundaries,
-                        ParagraphLayoutOpts {
-                            font_size: default_font_size,
-                            width_opt: Some(first_line_w),
-                            wrap,
-                            align,
-                        },
-                    );
-
-                    let mut local_line_top = 0.0_f32;
-                    let mut runs_iter = first_layout_lines.iter().filter_map(|layout_line| {
-                        layout_line_vertical_metrics(
-                            layout_line,
-                            &mut local_line_top,
-                            default_line_height,
-                        )
-                        .map(|vmetrics| (layout_line, vmetrics))
-                    });
-                    if let Some((first_line, first_vmetrics)) = runs_iter.next() {
-                        if let Some(limit) = max_lines
-                            && kept_lines.len() >= limit
-                        {
-                            truncated = true;
-                            break 'outer;
-                        }
-                        let line_top = y_cursor + first_vmetrics.line_top;
-                        let line_height = first_vmetrics.line_height;
-                        if height_truncates
-                            && let Some(max_h) = height_opt
-                            && !kept_lines.is_empty()
-                            && line_top + line_height > max_h
-                        {
-                            truncated = true;
-                            break 'outer;
-                        }
-
-                        let para_str = para_texts[para_text_idx].as_str();
-                        let end_byte = first_line.glyphs.iter().map(|g| g.end).max().unwrap_or(0);
-                        let end_byte = floor_char_boundary(para_str, end_byte);
-                        let next_run_opt = runs_iter.next().map(|(line, _)| line);
-
-                        let tail_start_opt = if next_run_opt.is_some() || end_byte < para_str.len()
-                        {
-                            let mut ts = if end_byte > 0 {
-                                let mut cur = end_byte;
-                                while cur < para_str.len()
-                                    && matches!(para_str.as_bytes()[cur], b' ' | b'\t')
-                                {
-                                    cur += 1;
-                                }
-                                cur
-                            } else if let Some(next_run) = next_run_opt {
-                                next_run
-                                    .glyphs
-                                    .iter()
-                                    .map(|g| g.start)
-                                    .min()
-                                    .map(|s| floor_char_boundary(para_str, s))
-                                    .unwrap_or(para_str.len())
-                            } else {
-                                para_str.len()
-                            };
-                            ts = floor_char_boundary(para_str, ts);
-                            (ts < para_str.len()).then_some(ts)
-                        } else {
-                            None
-                        };
-
-                        reserve_vec_push(&mut kept_lines, &mut kept_tracker)?;
-                        let kept0 = build_kept_visual_line(
-                            state,
-                            &para_ctx,
-                            VisualLinePlacement {
-                                layout_line: first_line,
-                                vmetrics: first_vmetrics,
-                                is_rtl: first_rtl,
-                                y_base: y_cursor,
-                                indent: paragraph_indent,
-                                src_offset: 0,
-                                max_width: Some(max_w),
-                                is_last_line_of_para: tail_start_opt.is_none(),
-                            },
-                            &mut kept_tracker,
-                        )?;
-                        let tail_y_cursor = kept0.line_top + kept0.line_height;
-                        kept_lines.push(kept0);
-                        last_kept_para_idx = Some(para_idx);
-
-                        Some((tail_y_cursor, tail_start_opt))
-                    } else {
-                        None
-                    }
-                };
-
-                if let Some((tail_y_cursor, Some(tail_start))) = first_outcome {
-                    if let Some(limit) = max_lines
-                        && kept_lines.len() >= limit
-                    {
-                        truncated = true;
-                        break 'outer;
-                    }
-                    let tail_str = &para_texts[para_text_idx][tail_start..];
-                    let tail_scratch_bytes = layout_scratch_estimate(budget, tail_str.len())?;
-                    let _tail_layout_scratch = budget.try_reserve(tail_scratch_bytes)?;
-
-                    let mut tail_attrs = AttrsList::new(&default_attrs);
-                    for (range, style_idx) in &spans {
-                        if *style_idx == 0 || range.end <= tail_start {
-                            continue;
-                        }
-                        let s = range.start.saturating_sub(tail_start).min(tail_str.len());
-                        let e = range.end.saturating_sub(tail_start).min(tail_str.len());
-                        if s < e
-                            && let Some(style) = all_styles.get(*style_idx)
-                        {
-                            let fs = sanitize_font_size(style.font_size);
-                            let lh = effective_line_height(style, fs);
-                            let attrs = build_attrs(style, *style_idx, fs, lh);
-                            tail_attrs.add_span(s..e, &attrs);
-                        }
-                    }
-
-                    let tail_feature_boundaries = collect_feature_boundaries(
-                        &spans,
-                        tail_start,
-                        tail_str.len(),
-                        &all_styles,
-                        &text.default_style,
-                    );
-                    let (tail_rtl, tail_layout_lines) = shape_and_layout_paragraph(
-                        &mut state.font_system,
-                        tail_str,
-                        &tail_attrs,
-                        &tail_feature_boundaries,
-                        ParagraphLayoutOpts {
-                            font_size: default_font_size,
-                            width_opt: Some(max_w),
-                            wrap,
-                            align,
-                        },
-                    );
-
-                    let mut local_line_top = 0.0_f32;
-                    let tail_total = tail_layout_lines.len();
-                    for (tail_idx, tail_line) in tail_layout_lines.iter().enumerate() {
-                        let Some(tail_vmetrics) = layout_line_vertical_metrics(
-                            tail_line,
-                            &mut local_line_top,
-                            default_line_height,
-                        ) else {
-                            continue;
-                        };
-                        if let Some(limit) = max_lines
-                            && kept_lines.len() >= limit
-                        {
-                            truncated = true;
-                            break 'outer;
-                        }
-                        let t_line_top = tail_y_cursor + tail_vmetrics.line_top;
-                        let t_line_height = tail_vmetrics.line_height;
-                        if height_truncates
-                            && let Some(max_h) = height_opt
-                            && !kept_lines.is_empty()
-                            && t_line_top + t_line_height > max_h
-                        {
-                            truncated = true;
-                            break 'outer;
-                        }
-
-                        reserve_vec_push(&mut kept_lines, &mut kept_tracker)?;
-                        let kept_tail = build_kept_visual_line(
-                            state,
-                            &para_ctx,
-                            VisualLinePlacement {
-                                layout_line: tail_line,
-                                vmetrics: tail_vmetrics,
-                                is_rtl: tail_rtl,
-                                y_base: tail_y_cursor,
-                                indent: 0.0,
-                                src_offset: tail_start,
-                                max_width: Some(max_w),
-                                is_last_line_of_para: tail_idx + 1 == tail_total,
-                            },
-                            &mut kept_tracker,
-                        )?;
-                        kept_lines.push(kept_tail);
-                        last_kept_para_idx = Some(para_idx);
-                    }
-                }
-            } else {
-                let layout_scratch_bytes =
+            let first_line_w = (max_w - paragraph_indent).max(1.0);
+            let first_outcome = {
+                let first_scratch_bytes =
                     layout_scratch_estimate(budget, para_texts[para_text_idx].len())?;
-                let _layout_scratch = budget.try_reserve(layout_scratch_bytes)?;
-                let (para_rtl, layout_lines) = shape_and_layout_paragraph(
+                let _first_layout_scratch = budget.try_reserve(first_scratch_bytes)?;
+                let (first_rtl, first_layout_lines) = shape_and_layout_paragraph(
                     &mut state.font_system,
                     para_texts[para_text_idx].as_str(),
                     &attrs_list,
                     &para_feature_boundaries,
                     ParagraphLayoutOpts {
                         font_size: default_font_size,
-                        width_opt,
+                        width_opt: Some(first_line_w),
                         wrap,
                         align,
                     },
                 );
 
                 let mut local_line_top = 0.0_f32;
-                let mut local_line_idx = 0usize;
-                let total_lines = layout_lines.len();
-                for (line_idx, layout_line) in layout_lines.iter().enumerate() {
-                    let Some(vmetrics) = layout_line_vertical_metrics(
+                let mut runs_iter = first_layout_lines.iter().filter_map(|layout_line| {
+                    layout_line_vertical_metrics(
                         layout_line,
+                        &mut local_line_top,
+                        default_line_height,
+                    )
+                    .map(|vmetrics| (layout_line, vmetrics))
+                });
+                if let Some((first_line, first_vmetrics)) = runs_iter.next() {
+                    if let Some(limit) = max_lines
+                        && kept_lines.len() >= limit
+                    {
+                        truncated = true;
+                        break 'outer;
+                    }
+                    let line_top = y_cursor + first_vmetrics.line_top;
+                    let line_height = first_vmetrics.line_height;
+                    if height_truncates
+                        && let Some(max_h) = height_opt
+                        && !kept_lines.is_empty()
+                        && line_top + line_height > max_h
+                    {
+                        truncated = true;
+                        break 'outer;
+                    }
+
+                    let para_str = para_texts[para_text_idx].as_str();
+                    let end_byte = first_line.glyphs.iter().map(|g| g.end).max().unwrap_or(0);
+                    let end_byte = floor_char_boundary(para_str, end_byte);
+                    let next_run_opt = runs_iter.next().map(|(line, _)| line);
+
+                    let tail_start_opt = if next_run_opt.is_some() || end_byte < para_str.len() {
+                        let mut ts = if end_byte > 0 {
+                            let mut cur = end_byte;
+                            while cur < para_str.len()
+                                && matches!(para_str.as_bytes()[cur], b' ' | b'\t')
+                            {
+                                cur += 1;
+                            }
+                            cur
+                        } else if let Some(next_run) = next_run_opt {
+                            next_run
+                                .glyphs
+                                .iter()
+                                .map(|g| g.start)
+                                .min()
+                                .map(|s| floor_char_boundary(para_str, s))
+                                .unwrap_or(para_str.len())
+                        } else {
+                            para_str.len()
+                        };
+                        ts = floor_char_boundary(para_str, ts);
+                        (ts < para_str.len()).then_some(ts)
+                    } else {
+                        None
+                    };
+
+                    reserve_vec_push(&mut kept_lines, &mut kept_tracker)?;
+                    let kept0 = build_kept_visual_line(
+                        state,
+                        &para_ctx,
+                        VisualLinePlacement {
+                            layout_line: first_line,
+                            vmetrics: first_vmetrics,
+                            is_rtl: first_rtl,
+                            y_base: y_cursor,
+                            indent: paragraph_indent,
+                            src_offset: 0,
+                            max_width: Some(max_w),
+                            is_last_line_of_para: tail_start_opt.is_none(),
+                        },
+                        &mut kept_tracker,
+                    )?;
+                    let tail_y_cursor = kept0.line_top + kept0.line_height;
+                    kept_lines.push(kept0);
+                    last_kept_para_idx = Some(para_idx);
+
+                    Some((tail_y_cursor, tail_start_opt))
+                } else {
+                    None
+                }
+            };
+
+            if let Some((tail_y_cursor, Some(tail_start))) = first_outcome {
+                if let Some(limit) = max_lines
+                    && kept_lines.len() >= limit
+                {
+                    truncated = true;
+                    break 'outer;
+                }
+                let tail_str = &para_texts[para_text_idx][tail_start..];
+                let tail_scratch_bytes = layout_scratch_estimate(budget, tail_str.len())?;
+                let _tail_layout_scratch = budget.try_reserve(tail_scratch_bytes)?;
+
+                let mut tail_attrs = AttrsList::new(&default_attrs);
+                for (range, style_idx) in &spans {
+                    if *style_idx == 0 || range.end <= tail_start {
+                        continue;
+                    }
+                    let s = range.start.saturating_sub(tail_start).min(tail_str.len());
+                    let e = range.end.saturating_sub(tail_start).min(tail_str.len());
+                    if s < e
+                        && let Some(style) = all_styles.get(*style_idx)
+                    {
+                        let fs = sanitize_font_size(style.font_size);
+                        let lh = effective_line_height(style, fs);
+                        let attrs = build_attrs(state.font_system.db(), style, *style_idx, fs, lh);
+                        tail_attrs.add_span(s..e, &attrs);
+                    }
+                }
+
+                let tail_feature_boundaries = collect_feature_boundaries(
+                    &spans,
+                    tail_start,
+                    tail_str.len(),
+                    &all_styles,
+                    &text.default_style,
+                );
+                let (tail_rtl, tail_layout_lines) = shape_and_layout_paragraph(
+                    &mut state.font_system,
+                    tail_str,
+                    &tail_attrs,
+                    &tail_feature_boundaries,
+                    ParagraphLayoutOpts {
+                        font_size: default_font_size,
+                        width_opt: Some(max_w),
+                        wrap,
+                        align,
+                    },
+                );
+
+                let mut local_line_top = 0.0_f32;
+                let tail_total = tail_layout_lines.len();
+                for (tail_idx, tail_line) in tail_layout_lines.iter().enumerate() {
+                    let Some(tail_vmetrics) = layout_line_vertical_metrics(
+                        tail_line,
                         &mut local_line_top,
                         default_line_height,
                     ) else {
@@ -400,67 +352,147 @@ pub(super) fn shape_with_state(
                         truncated = true;
                         break 'outer;
                     }
-
-                    let line_top = y_cursor + vmetrics.line_top;
-                    let line_height = vmetrics.line_height;
+                    let t_line_top = tail_y_cursor + tail_vmetrics.line_top;
+                    let t_line_height = tail_vmetrics.line_height;
                     if height_truncates
                         && let Some(max_h) = height_opt
                         && !kept_lines.is_empty()
-                        && line_top + line_height > max_h
+                        && t_line_top + t_line_height > max_h
                     {
                         truncated = true;
                         break 'outer;
                     }
 
-                    let indent = if local_line_idx == 0 && paragraph_indent != 0.0 {
-                        paragraph_indent
-                    } else {
-                        0.0
-                    };
-                    local_line_idx += 1;
                     reserve_vec_push(&mut kept_lines, &mut kept_tracker)?;
-                    let kept = build_kept_visual_line(
+                    let kept_tail = build_kept_visual_line(
                         state,
                         &para_ctx,
                         VisualLinePlacement {
-                            layout_line,
-                            vmetrics,
-                            is_rtl: para_rtl,
-                            y_base: y_cursor,
-                            indent,
-                            src_offset: 0,
-                            max_width: width_opt,
-                            is_last_line_of_para: line_idx + 1 == total_lines,
+                            layout_line: tail_line,
+                            vmetrics: tail_vmetrics,
+                            is_rtl: tail_rtl,
+                            y_base: tail_y_cursor,
+                            indent: 0.0,
+                            src_offset: tail_start,
+                            max_width: Some(max_w),
+                            is_last_line_of_para: tail_idx + 1 == tail_total,
                         },
                         &mut kept_tracker,
                     )?;
-                    kept_lines.push(kept);
+                    kept_lines.push(kept_tail);
                     last_kept_para_idx = Some(para_idx);
                 }
             }
+        } else {
+            let layout_scratch_bytes =
+                layout_scratch_estimate(budget, para_texts[para_text_idx].len())?;
+            let _layout_scratch = budget.try_reserve(layout_scratch_bytes)?;
+            let (para_rtl, layout_lines) = shape_and_layout_paragraph(
+                &mut state.font_system,
+                para_texts[para_text_idx].as_str(),
+                &attrs_list,
+                &para_feature_boundaries,
+                ParagraphLayoutOpts {
+                    font_size: default_font_size,
+                    width_opt,
+                    wrap,
+                    align,
+                },
+            );
 
-            if let Some(last) = kept_lines.last()
-                && last_kept_para_idx == Some(para_idx)
-            {
-                y_cursor = last.line_top + last.line_height;
-                if has_next_para {
-                    y_cursor += paragraph_spacing;
+            let mut local_line_top = 0.0_f32;
+            let mut local_line_idx = 0usize;
+            let total_lines = layout_lines.len();
+            for (line_idx, layout_line) in layout_lines.iter().enumerate() {
+                let Some(vmetrics) = layout_line_vertical_metrics(
+                    layout_line,
+                    &mut local_line_top,
+                    default_line_height,
+                ) else {
+                    continue;
+                };
+                if let Some(limit) = max_lines
+                    && kept_lines.len() >= limit
+                {
+                    truncated = true;
+                    break 'outer;
                 }
+
+                let line_top = y_cursor + vmetrics.line_top;
+                let line_height = vmetrics.line_height;
+                if height_truncates
+                    && let Some(max_h) = height_opt
+                    && !kept_lines.is_empty()
+                    && line_top + line_height > max_h
+                {
+                    truncated = true;
+                    break 'outer;
+                }
+
+                let indent = if local_line_idx == 0 && paragraph_indent != 0.0 {
+                    paragraph_indent
+                } else {
+                    0.0
+                };
+                local_line_idx += 1;
+                reserve_vec_push(&mut kept_lines, &mut kept_tracker)?;
+                let kept = build_kept_visual_line(
+                    state,
+                    &para_ctx,
+                    VisualLinePlacement {
+                        layout_line,
+                        vmetrics,
+                        is_rtl: para_rtl,
+                        y_base: y_cursor,
+                        indent,
+                        src_offset: 0,
+                        max_width: width_opt,
+                        is_last_line_of_para: line_idx + 1 == total_lines,
+                    },
+                    &mut kept_tracker,
+                )?;
+                if single_line_truncate
+                    && let Some(max_w) = width_opt
+                    && kept.line_w > max_w
+                {
+                    truncated = true;
+                }
+                kept_lines.push(kept);
+                last_kept_para_idx = Some(para_idx);
             }
-            para_idx += 1;
         }
+
+        if let Some(last) = kept_lines.last()
+            && last_kept_para_idx == Some(para_idx)
+        {
+            y_cursor = last.line_top + last.line_height;
+            if has_next_para {
+                y_cursor += paragraph_spacing;
+            }
+        }
+        para_idx += 1;
     }
+
+    drop(disjoint_spans);
+    let styles_bytes = all_styles
+        .capacity()
+        .saturating_mul(std::mem::size_of::<&TextStyle>())
+        .min(style_spans_res.bytes());
+    style_spans_res.resize(styles_bytes)?;
 
     if truncated && let Some(last_line) = kept_lines.last_mut() {
         let first_line_indent = last_line.first_line_indent;
         append_ellipsis(
             state,
             last_line,
-            width_opt,
-            text.align,
-            first_line_indent,
-            &text.content,
+            &EllipsisCtx {
+                width_opt,
+                align: text.align,
+                first_line_indent,
+                full_content: &text.content,
+            },
             &mut kept_tracker,
+            &mut diagnostics,
         )?;
     }
 
@@ -485,13 +517,37 @@ pub(super) fn shape_with_state(
         let shifted_line_y = line.line_y + v_offset;
         push_grouped_runs(
             state,
-            &para_texts,
             line,
-            shifted_line_y,
-            v_offset,
+            &RunEmitCtx {
+                para_texts: &para_texts,
+                all_styles: &all_styles,
+                default_style: &text.default_style,
+                line_y: shifted_line_y,
+                v_offset,
+            },
             &mut output_tracker,
             &mut runs,
+            &mut diagnostics,
         )?;
+    }
+
+    {
+        let db = state.font_system.db();
+        for (idx, style) in all_styles.iter().enumerate() {
+            if !used_style_indices.get(idx).copied().unwrap_or(false) {
+                continue;
+            }
+            let req = style.font.family.trim();
+            if !req.is_empty()
+                && !diagnostics.has_reported_family_fallback(req)
+                && !font_family_loaded(db, req)
+            {
+                diagnostics.push(
+                    "FontFamilyFallback",
+                    format!("requested font family '{req}' is not loaded in font database"),
+                );
+            }
+        }
     }
 
     let baseline = kept_lines
@@ -506,6 +562,7 @@ pub(super) fn shape_with_state(
         },
         runs,
         truncated,
+        diagnostics: diagnostics.entries,
         budget_guard: ReservationHandle::default(),
     };
     shaped.budget_guard.push(output_tracker.into_reservation());
@@ -548,5 +605,69 @@ pub(super) fn effective_line_height(style: &TextStyle, font_size: f32) -> f32 {
                 font_size * 1.2
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::CosmicTextShaper;
+    use super::{TextAutoResize, TextData};
+    use crate::traits::TextShaper;
+
+    fn text_data(content: &str, auto_resize: TextAutoResize, max_lines: Option<u32>) -> TextData {
+        TextData {
+            content: content.to_owned(),
+            auto_resize,
+            max_lines,
+            ..TextData::default()
+        }
+    }
+
+    #[test]
+    fn single_line_truncate_clips_at_char_boundary() {
+        let shaper = CosmicTextShaper::new();
+        let full = shaper
+            .shape_text(
+                &text_data("Create with friends", TextAutoResize::WidthAndHeight, None),
+                None,
+                None,
+            )
+            .expect("shape full text");
+        let partial = shaper
+            .shape_text(
+                &text_data("Create with frie…", TextAutoResize::WidthAndHeight, None),
+                None,
+                None,
+            )
+            .expect("shape partial text");
+
+        let full_w = full.metrics.width;
+        let max_w = partial.metrics.width + 1.5;
+        assert!(max_w < full_w);
+
+        let shaped = shaper
+            .shape_text(
+                &text_data("Create with friends", TextAutoResize::Truncate, Some(1)),
+                Some(max_w),
+                None,
+            )
+            .expect("shape truncated text");
+        assert!(shaped.truncated);
+        assert_eq!(shaped.metrics.line_count, 1);
+        assert!(shaped.metrics.width <= max_w + 0.05);
+        let rendered: String = shaped.runs.iter().map(|r| r.text.as_str()).collect();
+        assert!(rendered.ends_with('…'), "got {rendered:?}");
+        assert!(rendered.starts_with("Create with fri"), "got {rendered:?}");
+
+        let fit = shaper
+            .shape_text(
+                &text_data("Create with friends", TextAutoResize::Truncate, Some(1)),
+                Some(full_w + 10.0),
+                None,
+            )
+            .expect("shape fitting text");
+        assert!(!fit.truncated);
+        let fit_rendered: String = fit.runs.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(fit_rendered, "Create with friends");
     }
 }

@@ -9,8 +9,8 @@ use akort_design::ir::{
     VariableType, VariableValue, WireGuid,
 };
 use akort_design::kiwi::{
-    KiwiFigCompiler, decode_binary_schema, decode_message, default_fig_schema, kiwi_to_property,
-    upgrade_legacy_preserved_envelope_with_budget,
+    KiwiFigCompiler, decode_binary_schema, decode_message, kiwi_to_property,
+    try_default_fig_schema, upgrade_legacy_preserved_envelope_with_budget,
 };
 use akort_design::lang::{AkDesignFormatter, AkDesignParser};
 use akort_design::limits::{DesignLimits, RequestMemoryBudget};
@@ -645,7 +645,11 @@ fn fa253fa_legacy_baseline_raw_paint_effect_build_and_sync_back() {
         {"suffix": "@2x", "imageType": "PNG", "constraint": {"type": "CONTENT_SCALE", "value": 2.0}}
     ]);
     let exp_prop: PropertyValue = serde_json::from_value(exp_json.clone()).expect("exp prop");
-    let exp_raw = encode_node_change_field(default_fig_schema(), "exportSettings", &exp_prop);
+    let exp_raw = encode_node_change_field(
+        try_default_fig_schema().expect("embedded fig.kiwi.bin schema"),
+        "exportSettings",
+        &exp_prop,
+    );
     let mut pres = PreservedFigData::default();
     for wg in [WireGuid::new(3, 2), WireGuid::new(3, 3)] {
         pres.plugin_data.insert(
@@ -686,7 +690,7 @@ fn fa253fa_legacy_baseline_raw_paint_effect_build_and_sync_back() {
         .and_then(|x| decode_binary_schema(&x.schema_blob).ok());
     let schema = match decoded.as_ref() {
         Some(s) => s,
-        None => default_fig_schema(),
+        None => try_default_fig_schema().expect("embedded fig.kiwi.bin schema"),
     };
     let mut leg_doc = imp_doc.clone();
     let leg_g = leg_doc.nodes.get_mut(&g_id).expect("legacy glass");

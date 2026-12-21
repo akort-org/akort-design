@@ -3,9 +3,9 @@ use cosmic_text::{
 };
 
 use crate::error::DesignResult;
-use crate::ir::{PositionedGlyph, ShapedGlyphRun, TextAlign};
+use crate::ir::{PositionedGlyph, ShapedGlyphRun, TextAlign, TextStyle};
 
-use super::font_resolve::{ShaperState, build_attrs};
+use super::font_resolve::{ShaperState, ShapingDiagnostics, build_attrs};
 use super::layout::{effective_line_height, sanitize_font_size};
 use super::metrics::{
     BudgetTracker, KeptVisualLine, LineGlyphItem, ParagraphLayoutOpts,
@@ -96,20 +96,25 @@ fn kept_glyphs_x_bounds(glyphs: &[LineGlyphItem], kept: &[bool]) -> (f32, f32, b
     }
 }
 
+pub(super) struct EllipsisCtx<'a> {
+    pub(super) width_opt: Option<f32>,
+    pub(super) align: TextAlign,
+    pub(super) first_line_indent: f32,
+    pub(super) full_content: &'a str,
+}
+
 pub(super) fn append_ellipsis(
     state: &mut ShaperState,
     line: &mut KeptVisualLine<'_>,
-    width_opt: Option<f32>,
-    align: TextAlign,
-    first_line_indent: f32,
-    full_content: &str,
+    ctx: &EllipsisCtx<'_>,
     kept_tracker: &mut BudgetTracker<'_>,
+    diagnostics: &mut ShapingDiagnostics,
 ) -> DesignResult<()> {
     let ell_scratch_bytes = layout_scratch_estimate(kept_tracker.budget, "…".len())?;
     let _ell_layout_scratch = kept_tracker.budget.try_reserve(ell_scratch_bytes)?;
     let fs = sanitize_font_size(line.last_style.font_size);
     let lh = effective_line_height(line.last_style, fs);
-    let attrs = build_attrs(line.last_style, 0, fs, lh);
+    let attrs = build_attrs(state.font_system.db(), line.last_style, 0, fs, lh);
     let ell_attrs = AttrsList::new(&attrs);
     let ell_shape = ShapeLine::new(
         &mut state.font_system,
@@ -121,28 +126,42 @@ pub(super) fn append_ellipsis(
     let ell_lines = ell_shape.layout(fs, None, Wrap::None, None, None, Hinting::Disabled);
 
     let Some(ell_run) = ell_lines.first() else {
+        diagnostics.push(
+            "TextTruncationOverflow",
+            "unable to shape truncation ellipsis glyph; line truncated without ellipsis".to_owned(),
+        );
         return Ok(());
     };
     let ell_glyphs: &[LayoutGlyph] = &ell_run.glyphs;
     if ell_glyphs.is_empty() {
+        diagnostics.push(
+            "TextTruncationOverflow",
+            "truncation ellipsis produced no glyphs; line truncated without ellipsis".to_owned(),
+        );
         return Ok(());
     }
     let ell_w = ell_run.w.max(0.0);
     let line_is_rtl = detect_line_is_rtl(line);
-    let content_left = first_line_indent;
+    let content_left = ctx.first_line_indent;
 
     // Omit content and ellipsis when even "…" exceeds the available line width.
-    if let Some(max_w) = width_opt {
+    if let Some(max_w) = ctx.width_opt {
         let avail_w = (max_w - content_left).max(0.0);
         if avail_w <= 0.0 || ell_w > avail_w {
+            diagnostics.push(
+                "TextTruncationOverflow",
+                format!(
+                    "available line width ({avail_w:.2}px) is narrower than truncation ellipsis ({ell_w:.2}px); line glyphs cleared"
+                ),
+            );
             line.glyphs.clear();
             line.line_w = 0.0;
             return Ok(());
         }
     }
 
-    let mut trunc_cluster = floor_char_boundary(full_content, line.last_cluster);
-    if let Some(max_w) = width_opt {
+    let mut trunc_cluster = floor_char_boundary(ctx.full_content, line.last_cluster);
+    if let Some(max_w) = ctx.width_opt {
         let avail_w = (max_w - content_left).max(0.0);
         let mut clusters = group_logical_clusters(&line.glyphs);
         let mut kept = vec![true; line.glyphs.len()];
@@ -159,7 +178,7 @@ pub(super) fn append_ellipsis(
             let Some(popped) = clusters.pop() else {
                 break;
             };
-            trunc_cluster = floor_char_boundary(full_content, popped.cluster);
+            trunc_cluster = floor_char_boundary(ctx.full_content, popped.cluster);
 
             let mut rem_min = f32::INFINITY;
             let mut rem_max = f32::NEG_INFINITY;
@@ -194,7 +213,7 @@ pub(super) fn append_ellipsis(
     kept_tracker.reserve_additional(ell_bytes)?;
 
     let insert_x = if line.glyphs.is_empty() {
-        if matches!(align, TextAlign::Left | TextAlign::Justified) {
+        if matches!(ctx.align, TextAlign::Left | TextAlign::Justified) {
             content_left
         } else {
             0.0
@@ -233,9 +252,9 @@ pub(super) fn append_ellipsis(
     let (cur_min_x, cur_max_x) = glyphs_x_bounds(&line.glyphs);
     let new_w = (cur_max_x - cur_min_x).max(0.0);
     if !line.glyphs.is_empty() {
-        let desired_min_x = if let Some(max_w) = width_opt {
+        let desired_min_x = if let Some(max_w) = ctx.width_opt {
             let avail_w = (max_w - content_left).max(0.0);
-            match align {
+            match ctx.align {
                 TextAlign::Center => Some(content_left + ((avail_w - new_w) * 0.5).max(0.0)),
                 TextAlign::Right => Some(content_left + (avail_w - new_w).max(0.0)),
                 TextAlign::Left | TextAlign::Justified => line_is_rtl.then_some(content_left),
@@ -255,24 +274,32 @@ pub(super) fn append_ellipsis(
         }
     }
 
-    line.line_w = if matches!(align, TextAlign::Left | TextAlign::Justified) {
-        new_w + first_line_indent.max(0.0)
+    line.line_w = if matches!(ctx.align, TextAlign::Left | TextAlign::Justified) {
+        new_w + ctx.first_line_indent.max(0.0)
     } else {
         new_w
     };
     Ok(())
 }
 
+pub(super) struct RunEmitCtx<'a, 'b> {
+    pub(super) para_texts: &'b [String],
+    pub(super) all_styles: &'b [&'a TextStyle],
+    pub(super) default_style: &'a TextStyle,
+    pub(super) line_y: f32,
+    pub(super) v_offset: f32,
+}
+
 pub(super) fn push_grouped_runs(
     state: &mut ShaperState,
-    para_texts: &[String],
     line: &KeptVisualLine<'_>,
-    line_y: f32,
-    v_offset: f32,
+    ctx: &RunEmitCtx<'_, '_>,
     output_tracker: &mut BudgetTracker<'_>,
     out: &mut Vec<ShapedGlyphRun>,
+    diagnostics: &mut ShapingDiagnostics,
 ) -> DesignResult<()> {
-    let para_text = para_texts
+    let para_text = ctx
+        .para_texts
         .get(line.para_idx)
         .map(String::as_str)
         .unwrap_or("");
@@ -305,18 +332,66 @@ pub(super) fn push_grouped_runs(
         }
 
         let group = &line.glyphs[i..j];
+        let requested_style = if first.is_ellipsis {
+            line.last_style
+        } else {
+            ctx.all_styles
+                .get(first.style_idx)
+                .copied()
+                .unwrap_or(ctx.default_style)
+        };
         let _ = state.register_face_by_id(first.font_id);
-        let (face_id, font_family, face_index) = state
-            .faces_by_db_id
-            .get(&first.font_id)
-            .map(|entry| {
-                (
-                    entry.face_id.clone(),
-                    entry.family.clone(),
-                    entry.face_index,
-                )
-            })
-            .unwrap_or_else(|| (format!("unknown-{}#0", first.font_id), String::new(), 0));
+        state.ensure_face_axes(first.font_id);
+        let (face_id, font_family, face_index) = if let Some(entry) =
+            state.faces_by_db_id.get(&first.font_id)
+        {
+            let resolved_label = if entry.family.is_empty() {
+                entry.face_id.as_str()
+            } else {
+                entry.family.as_str()
+            };
+            let req_family = requested_style.font.family.trim();
+            if !req_family.is_empty() && !entry.matches_family(req_family) {
+                diagnostics.record_family_fallback(req_family, resolved_label);
+            }
+
+            let req_weight = requested_style.font.weight;
+            let res_weight = entry.resolved_weight(req_weight);
+            let weight_mismatch = res_weight.abs_diff(req_weight) >= 100;
+            let req_italic = requested_style.font.italic;
+            let italic_mismatch = entry.italic_mismatch(req_italic);
+            if weight_mismatch || italic_mismatch {
+                let req_style = if req_italic { "italic" } else { "normal" };
+                let resolved_italic = if req_italic && entry.supports_italic {
+                    true
+                } else {
+                    entry.italic
+                };
+                let res_style = if resolved_italic { "italic" } else { "normal" };
+                diagnostics.push(
+                        "FontStyleFallback",
+                        format!(
+                            "requested font style (weight {req_weight}, {req_style}) resolved to face '{resolved_label}' (weight {res_weight}, {res_style})"
+                        ),
+                    );
+            }
+
+            (
+                entry.face_id.clone(),
+                entry.family.clone(),
+                entry.face_index,
+            )
+        } else {
+            let fallback_id = format!("unknown-{}#0", first.font_id);
+            diagnostics.push(
+                    "UnregisteredFontFace",
+                    format!(
+                        "shaped glyph run referenced unregistered fontdb face id '{}'; using placeholder '{fallback_id}'",
+                        first.font_id
+                    ),
+                );
+            (fallback_id, String::new(), 0)
+        };
 
         let mut min_x = f32::INFINITY;
         let mut max_x = f32::NEG_INFINITY;
@@ -351,15 +426,32 @@ pub(super) fn push_grouped_runs(
             .ok_or_else(|| output_tracker.overflow_err())?;
         output_tracker.reserve_additional(run_bytes)?;
 
+        let mut has_missing_glyph = false;
         let mut positioned = Vec::with_capacity(group.len());
         for g in group {
+            if g.glyph_id == 0 {
+                has_missing_glyph = true;
+            }
             positioned.push(PositionedGlyph {
                 glyph_id: g.glyph_id,
                 x: g.x,
-                y: g.y + v_offset,
+                y: g.y + ctx.v_offset,
                 x_advance: g.x_advance,
                 cluster: g.cluster,
             });
+        }
+        if has_missing_glyph {
+            let family_label = if font_family.is_empty() {
+                face_id.as_str()
+            } else {
+                font_family.as_str()
+            };
+            diagnostics.push(
+                "MissingGlyphTofu",
+                format!(
+                    "font family '{family_label}' (face '{face_id}') is missing one or more glyphs (rendered .notdef / glyph_id 0)"
+                ),
+            );
         }
 
         let x = if min_x.is_finite() { min_x } else { 0.0 };
@@ -376,7 +468,7 @@ pub(super) fn push_grouped_runs(
             font_size: first.font_size,
             face_id,
             face_index,
-            line_y,
+            line_y: ctx.line_y,
             text: run_text_slice.to_owned(),
             x,
             width,

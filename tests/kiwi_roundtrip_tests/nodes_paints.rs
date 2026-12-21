@@ -11,7 +11,7 @@ use akort_design::ir::{
 };
 use akort_design::kiwi::{
     KiwiFigCompiler, KiwiValue, decode_binary_schema, decode_fig_container, decode_message,
-    default_fig_schema, encode_message, read_zip_archive, utf8_offset_to_utf16,
+    encode_message, read_zip_archive, try_default_fig_schema, utf8_offset_to_utf16,
     utf16_offset_to_utf8,
 };
 use akort_design::traits::FigCompiler;
@@ -673,7 +673,7 @@ fn single_rect_doc(fills: Vec<Paint>, effects: Vec<Effect>) -> AkDesignDocument 
 #[test]
 fn unknown_paint_and_effect_discriminants_preserve_wire_value() {
     let compiler = KiwiFigCompiler::new();
-    let schema = default_fig_schema();
+    let schema = try_default_fig_schema().expect("embedded fig.kiwi.bin schema");
     let paint_bytes = encode_message(
         schema,
         "Paint",
@@ -889,7 +889,7 @@ fn corrupt_unknown_paint_and_effect_kiwi_bytes_fail_compilation() {
 #[test]
 fn legacy_null_payload_and_authored_kind_precedence_roundtrip() {
     let compiler = KiwiFigCompiler::new();
-    let schema = default_fig_schema();
+    let schema = try_default_fig_schema().expect("embedded fig.kiwi.bin schema");
 
     // F129: legacy null metadata (as emitted by formatter for empty raw payloads) compiles cleanly.
     let null_doc = single_rect_doc(

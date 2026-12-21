@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::BTreeMap;
 
 use crate::error::{DesignError, DesignResult};
@@ -11,6 +12,9 @@ use crate::kiwi::wire::reserve_additional;
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
 
 use super::blob_table::{BlobBytesLookup, push_budgeted_rule, push_budgeted_vec};
+use super::component_props::{
+    component_prop_defs_from_nc, import_component_prop_refs, import_native_instance_overrides,
+};
 use super::geometry::{
     decode_commands_blob_with_budget, decode_vector_network_blob_into_reservation,
     decompose_wire_transform,
@@ -23,7 +27,7 @@ use super::utf::{
     read_akort_plugin, stroke_align_from_wire, stroke_cap_from_wire, stroke_join_from_wire,
     vector_from_kiwi,
 };
-use super::variables::{component_prop_defs_from_nc, extract_alias_guid, variable_field_to_ir};
+use super::variables::{extract_alias_guid, variable_field_to_ir};
 use super::{
     AKORT_FLIP_KEY, AKORT_ICON_NAME_KEY, AKORT_IMAGE_ASSET_KEY, AKORT_NODE_KIND_KEY,
     AKORT_OVERRIDES_KEY, AKORT_SEMANTIC_ID_KEY, AKORT_SLOT_NAME_KEY,
@@ -39,6 +43,10 @@ pub(super) struct NodeProjectionCtx<'a> {
     pub(super) wire_to_sha256: &'a BTreeMap<String, String>,
     pub(super) grid_parent_row_index: &'a BTreeMap<WireGuid, BTreeMap<WireGuid, u32>>,
     pub(super) grid_parent_col_index: &'a BTreeMap<WireGuid, BTreeMap<WireGuid, u32>>,
+    pub(super) prop_def_to_canonical: &'a BTreeMap<String, String>,
+    pub(super) max_prop_entries: usize,
+    pub(super) max_nesting_depth: usize,
+    pub(super) cumulative_prop_entries: Cell<usize>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -221,19 +229,19 @@ pub(super) fn project_node_record_from_nc(
             top: nc
                 .field("borderTopWeight")
                 .and_then(KiwiValue::as_f32)
-                .unwrap_or(stroke_weight),
+                .unwrap_or(0.0),
             right: nc
                 .field("borderRightWeight")
                 .and_then(KiwiValue::as_f32)
-                .unwrap_or(stroke_weight),
+                .unwrap_or(0.0),
             bottom: nc
                 .field("borderBottomWeight")
                 .and_then(KiwiValue::as_f32)
-                .unwrap_or(stroke_weight),
+                .unwrap_or(0.0),
             left: nc
                 .field("borderLeftWeight")
                 .and_then(KiwiValue::as_f32)
-                .unwrap_or(stroke_weight),
+                .unwrap_or(0.0),
         })
     } else {
         None
@@ -544,9 +552,9 @@ pub(super) fn project_node_record_from_nc(
         });
 
     let component_props = component_prop_defs_from_nc(nc);
+    let component_prop_refs = import_component_prop_refs(nc, ctx, budget, retained_vector_res)?;
 
-    let mut instance_overrides = Vec::new();
-    if let Some(ov_json) = read_akort_plugin(&plugins, AKORT_OVERRIDES_KEY)
+    let instance_overrides = if let Some(ov_json) = read_akort_plugin(&plugins, AKORT_OVERRIDES_KEY)
         && let Ok(mut parsed) = serde_json::from_str::<Vec<InstanceOverride>>(ov_json)
     {
         for ov in &mut parsed {
@@ -554,7 +562,7 @@ pub(super) fn project_node_record_from_nc(
                 OverrideValue::ImageAsset(h) => {
                     *h = resolve_imported_image_hash(h, ctx.wire_to_sha256);
                 }
-                OverrideValue::Fills(paints) => {
+                OverrideValue::Fills(paints) | OverrideValue::StrokePaints(paints) => {
                     for paint in paints {
                         match &mut paint.kind {
                             PaintKind::Image { asset_hash, .. } => {
@@ -574,59 +582,10 @@ pub(super) fn project_node_record_from_nc(
                 _ => {}
             }
         }
-        instance_overrides = parsed;
-    } else if let Some(sym_ovs) = nc
-        .field("symbolData")
-        .and_then(|sd| sd.field("symbolOverrides"))
-        .and_then(KiwiValue::as_array)
-    {
-        for ov in sym_ovs {
-            let target_path = ov
-                .field("guidPath")
-                .and_then(|gp| gp.field("guids"))
-                .and_then(KiwiValue::as_array)
-                .map(|gs| {
-                    gs.iter()
-                        .filter_map(guid_from_kiwi)
-                        .map(|g| {
-                            ctx.guid_to_node_id
-                                .get(&g)
-                                .map_or_else(|| g.to_string(), |nid| nid.as_str().to_owned())
-                        })
-                        .collect::<Vec<_>>()
-                        .join("/")
-                })
-                .unwrap_or_default();
-            if let Some(chars) = ov
-                .field("textData")
-                .and_then(|td| td.field("characters"))
-                .and_then(KiwiValue::as_str)
-            {
-                instance_overrides.push(InstanceOverride {
-                    target_path: target_path.clone(),
-                    value: OverrideValue::Text(chars.to_owned()),
-                });
-            }
-            if let Some(vis) = ov.field("visible").and_then(KiwiValue::as_bool) {
-                instance_overrides.push(InstanceOverride {
-                    target_path: target_path.clone(),
-                    value: OverrideValue::Visible(vis),
-                });
-            }
-            if let Some(fp) = ov.field("fillPaints").and_then(KiwiValue::as_array) {
-                let paints = fp
-                    .iter()
-                    .map(|p| {
-                        paint_from_kiwi(p, ctx.schema, ctx.var_guid_to_token, ctx.wire_to_sha256)
-                    })
-                    .collect();
-                instance_overrides.push(InstanceOverride {
-                    target_path: target_path.clone(),
-                    value: OverrideValue::Fills(paints),
-                });
-            }
-        }
-    }
+        parsed
+    } else {
+        import_native_instance_overrides(nc, kind, ctx, budget, retained_vector_res)?
+    };
 
     let mut variable_bindings = VariableBindings::default();
     for map_key in ["variableConsumptionMap", "parameterConsumptionMap"] {
@@ -807,6 +766,7 @@ pub(super) fn project_node_record_from_nc(
         image_asset,
         component_id,
         component_props,
+        component_prop_refs,
         instance_overrides,
         slot_name,
         variable_bindings,

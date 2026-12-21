@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use crate::error::{DesignError, DesignResult};
-use crate::ir::{ColorRgba, NodeRecord, PaintKind, TextData, TextDecoration};
+use crate::ir::{CapabilityDiagnostic, ColorRgba, NodeRecord, PaintKind, TextData, TextDecoration};
 use crate::raster::tint_svg_current_color;
 
 use super::SvgExportContext;
@@ -19,15 +19,27 @@ impl<'a> SvgExportContext<'a> {
         out: &mut BudgetedStringBuf<'a>,
         depth: usize,
     ) -> DesignResult<()> {
-        let shaped =
-            match self
-                .shaper
-                .shape_text(text, (w > 0.0).then_some(w), (h > 0.0).then_some(h))
-            {
-                Ok(s) => Some(s),
-                Err(DesignError::UnsupportedFeature(_)) => None,
-                Err(err) => return Err(err),
-            };
+        let shaped = match self.shaper.shape_text(
+            text,
+            (w > 0.0).then_some(w),
+            (h > 0.0).then_some(h),
+        ) {
+            Ok(s) => {
+                self.extend_diagnostics_dedup(&s.diagnostics, Some(node.id.as_str()));
+                Some(s)
+            }
+            Err(DesignError::UnsupportedFeature(reason)) => {
+                self.push_diagnostic_dedup(CapabilityDiagnostic {
+                        code: "SvgTextShapingFallback".to_owned(),
+                        node_id: Some(node.id.as_str().to_owned()),
+                        message: format!(
+                            "SVG text shaping unavailable ({reason}); falling back to unshaped text content"
+                        ),
+                    });
+                None
+            }
+            Err(err) => return Err(err),
+        };
         if shaped.as_ref().is_some_and(|s| s.runs.is_empty()) {
             return Ok(());
         }
@@ -99,19 +111,47 @@ impl<'a> SvgExportContext<'a> {
     }
 
     pub(super) fn emit_icon(
-        &self,
+        &mut self,
         node: &NodeRecord,
         w: f32,
         h: f32,
         out: &mut BudgetedStringBuf<'a>,
         depth: usize,
     ) -> DesignResult<()> {
-        let Some(name) = node.icon_name.as_deref() else {
-            return Ok(());
+        let name = match node.icon_name.as_deref() {
+            Some(n) if !n.is_empty() => n,
+            _ => {
+                self.push_diagnostic_dedup(CapabilityDiagnostic {
+                    code: "UnknownIconName".to_owned(),
+                    node_id: Some(node.id.as_str().to_owned()),
+                    message: "icon node has no icon_name".to_owned(),
+                });
+                return Ok(());
+            }
         };
         let Some(raw_svg) = self.icons.resolve_svg(name) else {
+            self.push_diagnostic_dedup(CapabilityDiagnostic {
+                code: "UnknownIconName".to_owned(),
+                node_id: Some(node.id.as_str().to_owned()),
+                message: format!("unknown icon `{name}`"),
+            });
             return Ok(());
         };
+        if raw_svg.trim().is_empty() {
+            self.push_diagnostic_dedup(CapabilityDiagnostic {
+                code: "IconRenderFallback".to_owned(),
+                node_id: Some(node.id.as_str().to_owned()),
+                message: format!("icon `{name}` resolved to empty SVG markup"),
+            });
+            return Ok(());
+        }
+        if w <= 0.0 || h <= 0.0 {
+            self.push_diagnostic_dedup(CapabilityDiagnostic {
+                code: "IconRenderFallback".to_owned(),
+                node_id: Some(node.id.as_str().to_owned()),
+                message: format!("icon `{name}` has non-positive bounds ({w}x{h})"),
+            });
+        }
         let tint = first_solid_fill_color(node).unwrap_or_default();
         let tinted = tint_svg_current_color(raw_svg, tint);
         let mut attrs = BTreeMap::new();

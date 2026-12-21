@@ -10,8 +10,9 @@ use akort_design::ir::{
 };
 use akort_design::kiwi::{
     KiwiValue, WireMessageSplicer, WireStoreReader, compose_preserved_wire_stores,
-    compose_wire_stores, default_fig_schema, encode_binary_schema, encode_field_with_budget,
-    encode_message_with_budget, upgrade_legacy_preserved_envelope_with_budget,
+    compose_wire_stores, encode_binary_schema, encode_field_with_budget,
+    encode_message_with_budget, try_default_fig_schema,
+    upgrade_legacy_preserved_envelope_with_budget,
 };
 use akort_design::limits::{DesignLimits, RequestMemoryBudget};
 use akort_design::linker::{
@@ -303,7 +304,7 @@ fn cold_load_preserves_unified_preserved_fig_data_fields() {
     let dir = TempDir::new().expect("temp dir");
     let fs = JailedFs::new(dir.path()).expect("jailed fs");
     let parser = JsonMockParser;
-    let schema = default_fig_schema();
+    let schema = try_default_fig_schema().expect("embedded fig.kiwi.bin schema");
     let schema_blob = encode_binary_schema(schema).expect("encode default schema");
     let (budget, limits) = (RequestMemoryBudget::default(), DesignLimits::default());
 
@@ -379,6 +380,7 @@ fn cold_load_preserves_unified_preserved_fig_data_fields() {
                 }],
                 glyph_blobs: vec![0],
                 raw_kiwi_bytes: dt_bytes,
+                truncation_start_index: None,
             },
         )]),
         extra_blobs: BTreeMap::from([(
@@ -689,7 +691,7 @@ fn kv_frame(guid: (u32, u32), name: &str) -> KiwiValue {
 
 fn build_wire_store(nodes: &[KiwiValue], blobs: &[&[u8]]) -> CompactWireStore {
     let (schema, budget, limits) = (
-        default_fig_schema(),
+        try_default_fig_schema().expect("embedded fig.kiwi.bin schema"),
         RequestMemoryBudget::default(),
         DesignLimits::default(),
     );
@@ -755,7 +757,7 @@ fn bounded_legacy_preserved_envelope_upgrade_and_budget_enforcement() {
         .expect("upgraded RawWireField");
     assert!(!raw_vd.kiwi_bytes.is_empty());
 
-    let schema = default_fig_schema();
+    let schema = try_default_fig_schema().expect("embedded fig.kiwi.bin schema");
     let reader =
         WireStoreReader::open(schema, &shared.wire_store, &budget, &limits).expect("open upgraded");
     let (nc, nc_res) = reader
@@ -819,7 +821,7 @@ fn bounded_legacy_preserved_envelope_upgrade_and_budget_enforcement() {
 #[test]
 fn compose_wire_stores_dedup_blob_remap_and_budget_enforcement() {
     let (schema, budget, limits) = (
-        default_fig_schema(),
+        try_default_fig_schema().expect("embedded fig.kiwi.bin schema"),
         RequestMemoryBudget::default(),
         DesignLimits::default(),
     );

@@ -11,8 +11,8 @@ use akort_design::ir::{
 };
 use akort_design::kiwi::{
     KiwiDef, KiwiDefKind, KiwiField, KiwiFieldType, KiwiSchema, KiwiValue, decode_binary_schema,
-    decode_fig_container, decode_message, default_fig_schema, encode_binary_schema,
-    kiwi_to_property, read_zip_archive,
+    decode_fig_container, decode_message, encode_binary_schema, kiwi_to_property, read_zip_archive,
+    try_default_fig_schema,
 };
 use akort_design::layout::{build_local_transform2d, transform_point_2d};
 
@@ -63,7 +63,9 @@ pub(crate) fn decode_fig_message_parts(fig_bytes: &[u8]) -> DecodedFigParts {
 }
 
 pub(crate) fn schema_with_shared_plugin_data() -> (KiwiSchema, Vec<u8>) {
-    let mut ext_schema = default_fig_schema().clone();
+    let mut ext_schema = try_default_fig_schema()
+        .expect("embedded fig.kiwi.bin schema")
+        .clone();
     let entry_def_idx = ext_schema.defs.len();
     let entry_fields = vec![
         KiwiField {

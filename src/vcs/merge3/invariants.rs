@@ -65,14 +65,24 @@ pub(super) fn collect_node_token_refs(node: &NodeRecord, out: &mut Vec<(String, 
         }
     }
     for (idx, ov) in node.instance_overrides.iter().enumerate() {
-        if let OverrideValue::Fills(paints) = &ov.value {
-            for (pidx, paint) in paints.iter().enumerate() {
-                collect_paint_token_refs(
-                    &paint.kind,
-                    &format!("instance_overrides[{idx}].fills[{pidx}]"),
-                    out,
-                );
-            }
+        let (field, paints) = match &ov.value {
+            OverrideValue::Fills(paints) => ("fills", paints.as_slice()),
+            OverrideValue::StrokePaints(paints) => ("stroke_paints", paints.as_slice()),
+            OverrideValue::Text(_)
+            | OverrideValue::Icon(_)
+            | OverrideValue::ImageAsset(_)
+            | OverrideValue::Visible(_)
+            | OverrideValue::Property(_)
+            | OverrideValue::ComponentSwap(_)
+            | OverrideValue::Opacity(_)
+            | OverrideValue::Size { .. } => continue,
+        };
+        for (pidx, paint) in paints.iter().enumerate() {
+            collect_paint_token_refs(
+                &paint.kind,
+                &format!("instance_overrides[{idx}].{field}[{pidx}]"),
+                out,
+            );
         }
     }
 }

@@ -7,8 +7,8 @@ use crate::ir::{
     BlendMode, Effect, EffectKind, Paint, PreservedFigData, UnknownEffectRaw, WireGuid,
 };
 use crate::kiwi::schema_table::{
-    KiwiSchema, KiwiValue, decode_binary_schema, default_fig_schema, encode_message,
-    kiwi_to_property,
+    KiwiSchema, KiwiValue, decode_binary_schema, encode_message, kiwi_to_property,
+    try_default_fig_schema,
 };
 use crate::kiwi::stream::WireStoreReader;
 use crate::limits::{DesignLimits, RequestMemoryBudget};
@@ -194,11 +194,12 @@ impl<'a> RawStylePaintDecoder<'a> {
                 let limits = DesignLimits::default();
                 let budget = RequestMemoryBudget::default();
                 let schema = if !self.preserved.schema_blob.is_empty() {
-                    decode_binary_schema(&self.preserved.schema_blob)
-                        .map(Cow::Owned)
-                        .unwrap_or_else(|_| Cow::Borrowed(default_fig_schema()))
+                    match decode_binary_schema(&self.preserved.schema_blob) {
+                        Ok(schema) => Cow::Owned(schema),
+                        Err(_) => Cow::Borrowed(try_default_fig_schema().ok()?),
+                    }
                 } else {
-                    Cow::Borrowed(default_fig_schema())
+                    Cow::Borrowed(try_default_fig_schema().ok()?)
                 };
                 let reader =
                     WireStoreReader::open(&schema, &self.preserved.wire_store, &budget, &limits)

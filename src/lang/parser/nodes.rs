@@ -381,6 +381,13 @@ impl<'a> Parser<'a> {
                 let prop = self.parse_component_prop()?;
                 node.component_props.insert(prop.name.clone(), prop);
             }
+            "prop-ref" => {
+                self.advance();
+                let field = self.expect_ident_or_string("component prop ref field")?;
+                self.expect_token(TokenKind::Eq, "`=`")?;
+                let def_id = self.expect_string("component prop ref definition id")?;
+                node.component_prop_refs.insert(field, def_id);
+            }
             "override" => {
                 self.advance();
                 let ov = self.parse_instance_override()?;

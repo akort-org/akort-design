@@ -39,6 +39,7 @@ fn single_file_import_emits_source_sidecar_and_assets() {
                 }],
                 glyph_blobs: vec![0],
                 raw_kiwi_bytes: vec![0],
+                truncation_start_index: None,
             },
         );
     }

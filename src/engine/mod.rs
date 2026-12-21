@@ -37,8 +37,9 @@ use crate::assets::AssetValidationResult;
 use crate::error::{DesignError, DesignResult};
 use crate::fs::{FileDigest, JailedFs, WorkspaceFs as _};
 use crate::ir::{
-    AkDesignDocument, AssetStore, CapabilityDiagnostic, ColorRgba, CompiledFigArtifact, DiffReport,
-    ParseMode, PixelDiffReport, ResolvedView, ThemeOverlay, ViewportSpec,
+    AkDesignDocument, AssetStore, CapabilityDiagnostic, ColorRgba, CompiledFigArtifact,
+    DiffOptions, DiffReport, ParseMode, PixelDiffReport, ResolvedView, RgbaImage, ThemeOverlay,
+    ViewportSpec,
 };
 use crate::lang::parse_source_with_limits;
 use crate::layout::TaffyLayoutEngine;
@@ -49,10 +50,15 @@ use crate::limits::{
 };
 use crate::linker::sha256_hex;
 use crate::lint::{LintConfig, LintReport, OverlapAnalysis};
-use crate::raster::{RasterOutput, compute_page_crop_bounds, resolve_standalone_target};
-use crate::scene::{expand_scene_with_limits, validate_tree_with_limits};
+use crate::raster::{
+    RasterOutput, compute_page_crop_bounds, diff_rgba_with_bounds_precharged,
+    resolve_standalone_target,
+};
+use crate::scene::tree::expand_scene_with_limits_and_diagnostics;
+use crate::scene::validate_tree_with_limits;
 use crate::text_icons::{CosmicTextShaper, LucideIconResolver};
-use crate::variables::{merge_theme_overlays_for_doc, resolve_view_bindings};
+use crate::variables::merge_theme_overlays_for_doc;
+use crate::variables::resolve::resolve_view_bindings_with_diagnostics;
 
 use filter::resolve_target_node_id;
 
@@ -120,6 +126,8 @@ pub struct RenderResult {
 pub struct DesignDiffResult {
     pub semantic: DiffReport,
     pub visual: Option<PixelDiffReport>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diagnostics: Vec<CapabilityDiagnostic>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -192,6 +200,15 @@ struct RenderedPngPayload {
 struct LoadedDocAndPng {
     doc: AkDesignDocument,
     png: Option<RenderedPngPayload>,
+}
+
+pub(super) struct DiffPixelInputs {
+    pub(super) artifact: CompiledFigArtifact,
+    pub(super) rgba_a: RgbaImage,
+    pub(super) rgba_b: RgbaImage,
+    pub(super) diagnostics: Vec<CapabilityDiagnostic>,
+    pub(super) effective_limits: DesignLimits,
+    pub(super) effective_budget: RequestMemoryBudget,
 }
 
 impl DesignEngine {
@@ -415,12 +432,17 @@ impl DesignEngine {
         validate_tree_with_limits(doc, &limits)?;
 
         let mut instances = BTreeMap::new();
+        let mut diagnostics = Vec::new();
         for page in &doc.pages {
-            let expanded = expand_scene_with_limits(doc, &page.id, &limits)?;
+            let (expanded, page_diags) =
+                expand_scene_with_limits_and_diagnostics(doc, &page.id, &limits)?;
             instances.extend(expanded);
+            extend_diagnostics_dedup(&mut diagnostics, page_diags);
         }
 
-        let (tokens, bindings) = resolve_view_bindings(doc, &instances, overlay)?;
+        let (tokens, bindings, binding_diags) =
+            resolve_view_bindings_with_diagnostics(doc, &instances, overlay)?;
+        extend_diagnostics_dedup(&mut diagnostics, binding_diags);
         let active_modes = tokens.active_modes.clone();
 
         let mut resolved = ResolvedView {
@@ -431,7 +453,7 @@ impl DesignEngine {
             instances,
             layout: BTreeMap::new(),
             world_transforms: BTreeMap::new(),
-            diagnostics: Vec::new(),
+            diagnostics,
         };
 
         let layout_engine = TaffyLayoutEngine;
@@ -508,6 +530,41 @@ impl DesignEngine {
         })?;
         *watcher = next_watcher;
         Ok(tick_result)
+    }
+}
+
+pub(super) fn extend_diagnostics_dedup(
+    dst: &mut Vec<CapabilityDiagnostic>,
+    src: Vec<CapabilityDiagnostic>,
+) {
+    for diag in src {
+        if !dst.iter().any(|existing| {
+            existing.code == diag.code
+                && existing.node_id == diag.node_id
+                && existing.message == diag.message
+        }) {
+            dst.push(diag);
+        }
+    }
+}
+
+pub(super) fn diff_rgba_normalized(
+    rgba_a: &RgbaImage,
+    rgba_b: &RgbaImage,
+    opts: DiffOptions,
+    budget: &RequestMemoryBudget,
+) -> DesignResult<PixelDiffReport> {
+    let (mut report, _) =
+        diff_rgba_with_bounds_precharged(rgba_a, rgba_b, true, true, opts, budget)?;
+    report.normalize();
+    Ok(report)
+}
+
+fn into_png_payload(output: RasterOutput) -> RenderedPngPayload {
+    RenderedPngPayload {
+        png_bytes: output.png_bytes,
+        diagnostics: output.diagnostics,
+        png_guard: output.budget_guard,
     }
 }
 

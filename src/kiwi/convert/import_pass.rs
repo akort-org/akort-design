@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use base64::Engine as _;
@@ -23,6 +24,9 @@ use crate::split_io::populate_baseline_digests;
 
 use super::AKORT_SEMANTIC_ID_KEY;
 use super::blob_table::{BlobBytesLookup, capture_preserved_fields, push_budgeted_vec};
+use super::component_props::{
+    PreservedPropDefs, collect_prop_def_canonical_map, resolve_prop_def_canonical_chains,
+};
 use super::layout::extract_grid_track_guids;
 use super::node_import::{NodeProjectionCtx, project_node_record_from_nc};
 use super::paints::{effect_from_kiwi, paint_from_kiwi};
@@ -562,6 +566,10 @@ fn import_fig_inner(
     let mut grid_parent_col_index: BTreeMap<WireGuid, BTreeMap<WireGuid, u32>> = BTreeMap::new();
     let mut scene_node_slices: Vec<(WireGuid, WireNodeSlice)> = Vec::new();
     let mut scene_slices_res = budget.try_reserve(0)?;
+    let mut preserved_prop_defs = PreservedPropDefs::default();
+    let mut prop_def_entries_seen: usize = 0;
+    let max_prop_entries = limits.max_nodes.saturating_mul(16);
+    let mut prop_defs_res = budget.try_reserve(0)?;
 
     for (guid, slice) in scene_candidates {
         let (nc, _nc_res) = decode_node_slice(&schema, &data_raw, slice, budget, limits)?;
@@ -572,6 +580,15 @@ fn import_fig_inner(
         if parent_guid.is_some_and(|pg| internal_canvas_guids.contains(&pg)) {
             continue;
         }
+        collect_prop_def_canonical_map(
+            &nc,
+            guid,
+            &mut preserved_prop_defs,
+            &mut prop_def_entries_seen,
+            max_prop_entries,
+            budget,
+            &mut prop_defs_res,
+        )?;
         let ntype = nc.field("type").and_then(KiwiValue::as_str).unwrap_or("");
 
         let plugins = plugin_data_from_nc(&nc);
@@ -713,6 +730,8 @@ fn import_fig_inner(
         });
     }
 
+    resolve_prop_def_canonical_chains(&mut preserved_prop_defs.def_to_canonical);
+
     // Pass 5: build NodeRecords for all non-canvas scene nodes one slice at a time.
     let proj_ctx = NodeProjectionCtx {
         schema: &schema,
@@ -724,6 +743,10 @@ fn import_fig_inner(
         wire_to_sha256: &asset_wire_to_sha256,
         grid_parent_row_index: &grid_parent_row_index,
         grid_parent_col_index: &grid_parent_col_index,
+        prop_def_to_canonical: &preserved_prop_defs.def_to_canonical,
+        max_prop_entries,
+        max_nesting_depth: limits.max_instance_depth,
+        cumulative_prop_entries: Cell::new(prop_def_entries_seen),
     };
     let blob_lookup = BlobBytesLookup::WireSlices {
         raw: &data_raw,
@@ -787,6 +810,7 @@ fn import_fig_inner(
         )?;
     }
     drop(scene_slices_res);
+    drop((preserved_prop_defs, prop_defs_res));
     drop(data_raw);
     drop(schema);
     drop(schema_reservation);

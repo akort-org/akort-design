@@ -7,8 +7,8 @@ use sha2::{Digest, Sha256};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::hash::sha256_hex;
 use crate::ir::{
-    CompactWireStore, DerivedTextData, NodeId, PluginDataRecord, PreservedFigData,
-    ProjectProvenance, RawBlobRef, RawWireField, WireGuid,
+    CompactWireStore, DerivedSymbolText, DerivedTextData, NodeId, PluginDataRecord,
+    PreservedFigData, ProjectProvenance, RawBlobRef, RawWireField, WireGuid,
 };
 use crate::kiwi::schema_table::{
     KiwiDefKind, KiwiFieldType, KiwiSchema, KiwiValue, SchemaTranscodeError,
@@ -404,6 +404,29 @@ pub(super) fn remap_node_id_map<V: Clone>(
         .collect()
 }
 
+pub(super) fn remap_symbol_text_map(
+    src: &BTreeMap<String, DerivedSymbolText>,
+    guid_remap: &BTreeMap<WireGuid, WireGuid>,
+) -> BTreeMap<String, DerivedSymbolText> {
+    if guid_remap.is_empty() || src.is_empty() {
+        return src.clone();
+    }
+    let remap_seg = |seg: &str| {
+        seg.split_once(':')
+            .and_then(|(s, l)| Some(WireGuid::new(s.parse().ok()?, l.parse().ok()?)))
+            .and_then(|g| guid_remap.get(&g))
+            .map_or_else(|| seg.to_owned(), ToString::to_string)
+    };
+    src.iter()
+        .map(|(k, v)| {
+            (
+                k.split('/').map(remap_seg).collect::<Vec<_>>().join("/"),
+                v.clone(),
+            )
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn remap_single_preserved(
     src: &PreservedFigData,
@@ -459,6 +482,7 @@ pub(super) fn remap_single_preserved(
         node_unmodeled_fields: remap_wire_guid_map(&src.node_unmodeled_fields, guid_remap),
         node_field_presence: remap_wire_guid_map(&src.node_field_presence, guid_remap),
         derived_text: remap_wire_guid_map(&src.derived_text, guid_remap),
+        derived_symbol_text: remap_symbol_text_map(&src.derived_symbol_text, guid_remap),
         saved_geometry: remap_wire_guid_map(&src.saved_geometry, guid_remap),
         extra_blobs: src.extra_blobs.clone(),
         resource_guids: src.resource_guids.clone(),

@@ -9,12 +9,38 @@ use crate::vcs::MergeEntityKey;
 use super::conflict_values::{MergeState, opt_diff_value, parent_ref_diff_value};
 use super::index::{EntityOrigin, MergeDocIndex, MergedNodeEntry};
 use super::variants::{
-    is_valid_component_property_target, resolve_instance_target_component,
-    scope_overrides_for_child,
+    PROP_TARGET_PREFIX, is_valid_component_property_target, resolve_instance_target_component,
+    scope_overrides_for_child, split_prop_override_target,
 };
 
 fn f32_eq(a: f32, b: f32) -> bool {
     normalize_f32(a).to_bits() == normalize_f32(b).to_bits()
+}
+
+fn override_semantically_equal(
+    a_idx: &MergeDocIndex<'_>,
+    a: &InstanceOverride,
+    b_idx: &MergeDocIndex<'_>,
+    b: &InstanceOverride,
+) -> bool {
+    a.target_path == b.target_path
+        && match (&a.value, &b.value) {
+            (OverrideValue::ComponentSwap(aid), OverrideValue::ComponentSwap(bid)) => {
+                a_idx.resolve_node_key(aid) == b_idx.resolve_node_key(bid)
+            }
+            (OverrideValue::Opacity(ao), OverrideValue::Opacity(bo)) => f32_eq(*ao, *bo),
+            (
+                OverrideValue::Size {
+                    width: aw,
+                    height: ah,
+                },
+                OverrideValue::Size {
+                    width: bw,
+                    height: bh,
+                },
+            ) => f32_eq(*aw, *bw) && f32_eq(*ah, *bh),
+            _ => a.value == b.value,
+        }
 }
 
 pub(super) fn node_semantically_equal(
@@ -72,7 +98,12 @@ pub(super) fn node_semantically_equal(
         && a.component_id.as_ref().map(|id| a_idx.resolve_node_key(id))
             == b.component_id.as_ref().map(|id| b_idx.resolve_node_key(id))
         && a.component_props == b.component_props
-        && a.instance_overrides == b.instance_overrides
+        && a.component_prop_refs == b.component_prop_refs
+        && a.instance_overrides.len() == b.instance_overrides.len()
+        && a.instance_overrides
+            .iter()
+            .zip(&b.instance_overrides)
+            .all(|(ao, bo)| override_semantically_equal(a_idx, ao, b_idx, bo))
         && a.slot_name == b.slot_name
         && a.variable_bindings == b.variable_bindings
         && a.pinned_modes == b.pinned_modes
@@ -136,6 +167,117 @@ fn remap_single_segment_in_subtree(
     matched_id.and_then(|id| remap.get(id).map(|m| m.as_str().to_owned()))
 }
 
+fn remap_override_value(value: &OverrideValue, remap: &BTreeMap<NodeId, NodeId>) -> OverrideValue {
+    match value {
+        OverrideValue::ComponentSwap(id) => {
+            OverrideValue::ComponentSwap(remap.get(id).cloned().unwrap_or_else(|| id.clone()))
+        }
+        OverrideValue::Text(_)
+        | OverrideValue::Icon(_)
+        | OverrideValue::ImageAsset(_)
+        | OverrideValue::Visible(_)
+        | OverrideValue::Fills(_)
+        | OverrideValue::Property(_)
+        | OverrideValue::StrokePaints(_)
+        | OverrideValue::Opacity(_)
+        | OverrideValue::Size { .. } => value.clone(),
+    }
+}
+
+fn remap_target_path_in_component(
+    doc: &AkDesignDocument,
+    selected_comp: &NodeRecord,
+    inst_overrides: &[InstanceOverride],
+    target_path: &str,
+    remap: &BTreeMap<NodeId, NodeId>,
+) -> String {
+    let segments: Vec<&str> = target_path.split('/').collect();
+    if segments.iter().any(|s| s.is_empty()) {
+        return target_path.to_owned();
+    }
+    if segments.len() == 1 {
+        return remap_single_segment_in_subtree(
+            doc,
+            selected_comp,
+            segments[0],
+            inst_overrides,
+            remap,
+        )
+        .unwrap_or_else(|| target_path.to_owned());
+    }
+
+    let mut remapped_segments: Vec<String> = Vec::with_capacity(segments.len());
+    let mut candidates: Vec<(&NodeId, Vec<InstanceOverride>)> = selected_comp
+        .children
+        .iter()
+        .map(|cid| (cid, inst_overrides.to_vec()))
+        .collect();
+
+    for (idx, seg) in segments.iter().enumerate() {
+        let mut matched_non_id = false;
+        let mut matched_by_id = false;
+        let mut matched_nodes: Vec<(&NodeRecord, Vec<InstanceOverride>)> = Vec::new();
+        let mut seen: BTreeSet<&NodeId> = BTreeSet::new();
+
+        for (cid, cur_outer) in &candidates {
+            if !seen.insert(*cid) {
+                continue;
+            }
+            let Some(node) = doc.nodes.get(*cid) else {
+                continue;
+            };
+            let non_id = node.source_id.as_ref().is_some_and(|s| s.as_str() == *seg)
+                || (!node.name.is_empty() && node.name == *seg);
+            let by_id = node.id.as_str() == *seg;
+            if non_id || by_id {
+                if non_id {
+                    matched_non_id = true;
+                }
+                if by_id {
+                    matched_by_id = true;
+                }
+                matched_nodes.push((node, cur_outer.clone()));
+            }
+        }
+
+        if matched_nodes.is_empty() {
+            for rest in &segments[idx..] {
+                remapped_segments.push((*rest).to_owned());
+            }
+            break;
+        }
+
+        let out_seg = if !matched_non_id && matched_by_id {
+            remap
+                .get(&NodeId::new(*seg))
+                .map_or_else(|| (*seg).to_owned(), |id| id.as_str().to_owned())
+        } else {
+            (*seg).to_owned()
+        };
+        remapped_segments.push(out_seg);
+
+        let mut next_candidates = Vec::new();
+        for (node, cur_outer) in matched_nodes {
+            let child_outer = scope_overrides_for_child(node, &cur_outer);
+            for child_id in &node.children {
+                next_candidates.push((child_id, child_outer.clone()));
+            }
+            if node.kind == NodeKind::Instance
+                && let Some(sub_comp) = resolve_instance_target_component(doc, node, &child_outer)
+            {
+                let mut combined = node.instance_overrides.clone();
+                combined.extend(child_outer);
+                for child_id in &sub_comp.children {
+                    next_candidates.push((child_id, combined.clone()));
+                }
+            }
+        }
+        candidates = next_candidates;
+    }
+
+    remapped_segments.join("/")
+}
+
 fn remap_instance_overrides_for_instance(
     doc: &AkDesignDocument,
     inst: &NodeRecord,
@@ -144,120 +286,66 @@ fn remap_instance_overrides_for_instance(
     if remap.is_empty() || inst.instance_overrides.is_empty() || inst.kind != NodeKind::Instance {
         return inst.instance_overrides.clone();
     }
-    let Some(comp_id) = &inst.component_id else {
-        return inst.instance_overrides.clone();
-    };
-    let Some(target_comp_or_set) = doc.nodes.get(comp_id) else {
-        return inst.instance_overrides.clone();
-    };
-    let Some(selected_comp) = resolve_instance_target_component(doc, inst, &[]) else {
-        return inst.instance_overrides.clone();
-    };
+    let target_and_selected = inst
+        .component_id
+        .as_ref()
+        .and_then(|comp_id| doc.nodes.get(comp_id))
+        .and_then(|target_comp_or_set| {
+            resolve_instance_target_component(doc, inst, &[])
+                .map(|selected_comp| (target_comp_or_set, selected_comp))
+        });
 
     inst.instance_overrides
         .iter()
         .map(|ov| {
+            let value = remap_override_value(&ov.value, remap);
+            let Some((target_comp_or_set, selected_comp)) = target_and_selected else {
+                return InstanceOverride {
+                    target_path: ov.target_path.clone(),
+                    value,
+                };
+            };
             if ov.target_path.is_empty() {
-                return ov.clone();
+                return InstanceOverride {
+                    target_path: ov.target_path.clone(),
+                    value,
+                };
+            }
+            if let Some((prefix, def_id)) = split_prop_override_target(&ov.target_path) {
+                let Some(parent_path) = prefix else {
+                    return InstanceOverride {
+                        target_path: ov.target_path.clone(),
+                        value,
+                    };
+                };
+                let remapped_prefix = remap_target_path_in_component(
+                    doc,
+                    selected_comp,
+                    &inst.instance_overrides,
+                    parent_path,
+                    remap,
+                );
+                return InstanceOverride {
+                    target_path: format!("{remapped_prefix}/{PROP_TARGET_PREFIX}{def_id}"),
+                    value,
+                };
             }
             if matches!(ov.value, OverrideValue::Property(_))
                 && is_valid_component_property_target(doc, target_comp_or_set, &ov.target_path)
             {
-                return ov.clone();
-            }
-            let segments: Vec<&str> = ov.target_path.split('/').collect();
-            if segments.iter().any(|s| s.is_empty()) {
-                return ov.clone();
-            }
-            if segments.len() == 1 {
-                let target_path = remap_single_segment_in_subtree(
-                    doc,
-                    selected_comp,
-                    segments[0],
-                    &inst.instance_overrides,
-                    remap,
-                )
-                .unwrap_or_else(|| ov.target_path.clone());
                 return InstanceOverride {
-                    target_path,
-                    value: ov.value.clone(),
+                    target_path: ov.target_path.clone(),
+                    value,
                 };
             }
-
-            let mut remapped_segments: Vec<String> = Vec::with_capacity(segments.len());
-            let mut candidates: Vec<(&NodeId, Vec<InstanceOverride>)> = selected_comp
-                .children
-                .iter()
-                .map(|cid| (cid, inst.instance_overrides.clone()))
-                .collect();
-
-            for (idx, seg) in segments.iter().enumerate() {
-                let mut matched_non_id = false;
-                let mut matched_by_id = false;
-                let mut matched_nodes: Vec<(&NodeRecord, Vec<InstanceOverride>)> = Vec::new();
-                let mut seen: BTreeSet<&NodeId> = BTreeSet::new();
-
-                for (cid, cur_outer) in &candidates {
-                    if !seen.insert(*cid) {
-                        continue;
-                    }
-                    let Some(node) = doc.nodes.get(*cid) else {
-                        continue;
-                    };
-                    let non_id = node.source_id.as_ref().is_some_and(|s| s.as_str() == *seg)
-                        || (!node.name.is_empty() && node.name == *seg);
-                    let by_id = node.id.as_str() == *seg;
-                    if non_id || by_id {
-                        if non_id {
-                            matched_non_id = true;
-                        }
-                        if by_id {
-                            matched_by_id = true;
-                        }
-                        matched_nodes.push((node, cur_outer.clone()));
-                    }
-                }
-
-                if matched_nodes.is_empty() {
-                    for rest in &segments[idx..] {
-                        remapped_segments.push((*rest).to_owned());
-                    }
-                    break;
-                }
-
-                let out_seg = if !matched_non_id && matched_by_id {
-                    remap
-                        .get(&NodeId::new(*seg))
-                        .map_or_else(|| (*seg).to_owned(), |id| id.as_str().to_owned())
-                } else {
-                    (*seg).to_owned()
-                };
-                remapped_segments.push(out_seg);
-
-                let mut next_candidates = Vec::new();
-                for (node, cur_outer) in matched_nodes {
-                    let child_outer = scope_overrides_for_child(node, &cur_outer);
-                    for child_id in &node.children {
-                        next_candidates.push((child_id, child_outer.clone()));
-                    }
-                    if node.kind == NodeKind::Instance
-                        && let Some(sub_comp) =
-                            resolve_instance_target_component(doc, node, &child_outer)
-                    {
-                        let mut combined = node.instance_overrides.clone();
-                        combined.extend(child_outer);
-                        for child_id in &sub_comp.children {
-                            next_candidates.push((child_id, combined.clone()));
-                        }
-                    }
-                }
-                candidates = next_candidates;
-            }
-
-            InstanceOverride {
-                target_path: remapped_segments.join("/"),
-                value: ov.value.clone(),
-            }
+            let target_path = remap_target_path_in_component(
+                doc,
+                selected_comp,
+                &inst.instance_overrides,
+                &ov.target_path,
+                remap,
+            );
+            InstanceOverride { target_path, value }
         })
         .collect()
 }
@@ -555,6 +643,13 @@ pub(super) fn merge_three_nodes(
             &b.component_props,
             &o.component_props,
             &t.component_props,
+        ),
+        component_prop_refs: state.merge_btree_map(
+            key,
+            "component_prop_refs",
+            &b.component_prop_refs,
+            &o.component_prop_refs,
+            &t.component_prop_refs,
         ),
         instance_overrides: state.merge_field(
             key,

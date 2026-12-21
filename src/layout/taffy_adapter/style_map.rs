@@ -6,8 +6,10 @@ use taffy::style::{
 };
 use taffy::style_helpers::{TaffyAuto, auto, flex, length, line, max_content, span};
 
-use super::transforms::{clamp_if_allowed, combine_min_opt, sanitize_coord, sanitize_non_neg};
-use super::{NodePlacement, ParentFlexContext};
+use super::transforms::{
+    PRESERVED_WIDTH_TOLERANCE, clamp_if_allowed, combine_min_opt, sanitize_coord, sanitize_non_neg,
+};
+use super::{NodePlacement, ParentFlexContext, PreservedTextDims};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     Align, AutoLayout, GridTrack, Justify, LayoutMode, NodeKind, NodeRecord, SizingMode,
@@ -110,11 +112,15 @@ pub(super) fn build_node_style(
                 style.size.width = Dimension::length(sanitize_non_neg(node.width));
             }
 
-            if eff_v == SizingMode::Fill {
+            if eff_v == SizingMode::Fill || node.align_self == Some(Align::Stretch) {
                 fill_v = true;
                 if let Some(align) = node.align_self {
                     style.align_self = Some(map_align_items(align));
-                    style.size.height = Dimension::percent(1.0);
+                    style.size.height = if align == Align::Stretch {
+                        Dimension::AUTO
+                    } else {
+                        Dimension::percent(1.0)
+                    };
                 } else {
                     style.align_self = Some(AlignSelf::STRETCH);
                     style.size.height = Dimension::AUTO;
@@ -156,11 +162,15 @@ pub(super) fn build_node_style(
                 style.size.height = Dimension::length(sanitize_non_neg(node.height));
             }
 
-            if eff_h == SizingMode::Fill {
+            if eff_h == SizingMode::Fill || node.align_self == Some(Align::Stretch) {
                 fill_h = true;
                 if let Some(align) = node.align_self {
                     style.align_self = Some(map_align_items(align));
-                    style.size.width = Dimension::percent(1.0);
+                    style.size.width = if align == Align::Stretch {
+                        Dimension::AUTO
+                    } else {
+                        Dimension::percent(1.0)
+                    };
                 } else {
                     style.align_self = Some(AlignSelf::STRETCH);
                     style.size.width = Dimension::AUTO;
@@ -470,6 +480,7 @@ pub(super) fn measure_standalone_text(
     base_w: f32,
     base_h: f32,
     placement: NodePlacement,
+    preserved_dims: Option<PreservedTextDims>,
     shaper: &dyn TextShaper,
 ) -> DesignResult<(f32, f32)> {
     let max_w_clamp = if placement.ignore_min_max {
@@ -487,6 +498,15 @@ pub(super) fn measure_standalone_text(
 
     match text.auto_resize {
         TextAutoResize::WidthAndHeight => {
+            if let Some(preserved) = preserved_dims
+                && max_w_clamp.is_none_or(|mx| mx + PRESERVED_WIDTH_TOLERANCE >= preserved.width)
+                && max_h_clamp.is_none_or(|mh| mh + PRESERVED_WIDTH_TOLERANCE >= preserved.height)
+            {
+                return Ok((
+                    placement.forced_w.unwrap_or(preserved.width),
+                    placement.forced_h.unwrap_or(preserved.height),
+                ));
+            }
             let mw = combine_min_opt(placement.forced_w.map(sanitize_non_neg), max_w_clamp);
             let mh = combine_min_opt(placement.forced_h.map(sanitize_non_neg), max_h_clamp);
             let metrics = shaper.measure_text(text, mw, mh)?;
@@ -506,6 +526,11 @@ pub(super) fn measure_standalone_text(
                 node.max_width,
                 placement.ignore_min_max,
             );
+            if let Some(preserved) = preserved_dims
+                && (w - preserved.width).abs() <= PRESERVED_WIDTH_TOLERANCE
+            {
+                return Ok((w, placement.forced_h.unwrap_or(preserved.height)));
+            }
             let mh = combine_min_opt(placement.forced_h.map(sanitize_non_neg), max_h_clamp);
             let metrics = shaper.measure_text(text, Some(w), mh)?;
             Ok((
@@ -519,6 +544,20 @@ pub(super) fn measure_standalone_text(
             let hug_h = placement.forced_w.is_none() && node.layout_sizing_h == SizingMode::Hug;
             let hug_v = placement.forced_h.is_none() && node.layout_sizing_v == SizingMode::Hug;
             if hug_h || hug_v {
+                if let Some(preserved) = preserved_dims {
+                    let width_matches = if hug_h {
+                        max_w_clamp
+                            .is_none_or(|mx| mx + PRESERVED_WIDTH_TOLERANCE >= preserved.width)
+                    } else {
+                        (base_w - preserved.width).abs() <= PRESERVED_WIDTH_TOLERANCE
+                    };
+                    if !hug_v || width_matches {
+                        return Ok((
+                            if hug_h { preserved.width } else { base_w },
+                            if hug_v { preserved.height } else { base_h },
+                        ));
+                    }
+                }
                 let mw = if hug_h { max_w_clamp } else { Some(base_w) };
                 let mh = if hug_v { max_h_clamp } else { Some(base_h) };
                 let metrics = shaper.measure_text(text, mw, mh)?;

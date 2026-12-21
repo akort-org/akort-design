@@ -308,7 +308,7 @@ fn canonicalize_node_token_refs(
         canonicalize_token_ref_str(tok, doc_collections);
     }
     for ov in &mut node.instance_overrides {
-        if let OverrideValue::Fills(paints) = &mut ov.value {
+        if let OverrideValue::Fills(paints) | OverrideValue::StrokePaints(paints) = &mut ov.value {
             for paint in paints {
                 canonicalize_paint_token_refs(paint, doc_collections);
             }

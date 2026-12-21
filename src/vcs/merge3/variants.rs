@@ -22,6 +22,16 @@ fn parse_variant_pairs(name: &str) -> BTreeMap<String, String> {
 }
 
 const EMPTY_SLOT_OVERRIDE_PREFIX: &str = "__akort_empty_slot__:";
+pub(super) const PROP_TARGET_PREFIX: &str = "@prop:";
+
+pub(super) fn split_prop_override_target(target_path: &str) -> Option<(Option<&str>, &str)> {
+    if let Some(def_id) = target_path.strip_prefix(PROP_TARGET_PREFIX) {
+        return Some((None, def_id));
+    }
+    target_path
+        .split_once("/@prop:")
+        .map(|(prefix, def_id)| (Some(prefix), def_id))
+}
 
 fn is_internal_slot_override(target_path: &str, value: &OverrideValue) -> bool {
     if let Some(slot_name) = target_path.strip_prefix(EMPTY_SLOT_OVERRIDE_PREFIX)
@@ -127,6 +137,9 @@ pub(super) fn scope_overrides_for_child(
     }
     let mut scoped = Vec::new();
     for ov in outer_overrides {
+        if ov.target_path.starts_with(PROP_TARGET_PREFIX) {
+            continue;
+        }
         if let Some((first, rest)) = ov.target_path.split_once('/') {
             if node_matches_override_segment(child, first) {
                 scoped.push(InstanceOverride {
@@ -135,7 +148,10 @@ pub(super) fn scope_overrides_for_child(
                 });
             }
         } else if node_matches_override_segment(child, &ov.target_path)
-            && matches!(ov.value, OverrideValue::Property(_))
+            && matches!(
+                ov.value,
+                OverrideValue::Property(_) | OverrideValue::ComponentSwap(_)
+            )
         {
             scoped.push(InstanceOverride {
                 target_path: String::new(),
@@ -151,8 +167,21 @@ pub(super) fn resolve_instance_target_component<'a>(
     inst: &NodeRecord,
     outer_overrides: &[InstanceOverride],
 ) -> Option<&'a NodeRecord> {
-    let comp_id = inst.component_id.as_ref()?;
-    let target = doc.nodes.get(comp_id)?;
+    let swapped = outer_overrides.iter().rev().find_map(|ov| {
+        if ov.target_path.is_empty()
+            && let OverrideValue::ComponentSwap(id) = &ov.value
+        {
+            doc.nodes
+                .get(id)
+                .filter(|n| matches!(n.kind, NodeKind::Component | NodeKind::ComponentSet))
+        } else {
+            None
+        }
+    });
+    let target = match swapped {
+        Some(node) => node,
+        None => doc.nodes.get(inst.component_id.as_ref()?)?,
+    };
     match target.kind {
         NodeKind::Component => Some(target),
         NodeKind::ComponentSet => {
@@ -187,9 +216,12 @@ pub(super) fn collect_relevant_property_overrides(
     }
     let mut relevant = Vec::new();
     for ov in local_overrides.iter().chain(outer_overrides.iter()) {
-        if !matches!(ov.value, OverrideValue::Property(_))
-            || is_internal_slot_override(&ov.target_path, &ov.value)
+        if !matches!(
+            ov.value,
+            OverrideValue::Property(_) | OverrideValue::ComponentSwap(_)
+        ) || is_internal_slot_override(&ov.target_path, &ov.value)
             || ov.target_path.is_empty()
+            || ov.target_path.starts_with(PROP_TARGET_PREFIX)
         {
             continue;
         }
@@ -222,7 +254,17 @@ pub(super) fn canonical_property_override_key(
                 let serialized = serde_json::to_string(&norm).unwrap_or_default();
                 Some((ov.target_path.clone(), serialized))
             }
-            _ => None,
+            OverrideValue::ComponentSwap(id) => {
+                Some((ov.target_path.clone(), format!("component:{id}")))
+            }
+            OverrideValue::Text(_)
+            | OverrideValue::Icon(_)
+            | OverrideValue::ImageAsset(_)
+            | OverrideValue::Visible(_)
+            | OverrideValue::Fills(_)
+            | OverrideValue::StrokePaints(_)
+            | OverrideValue::Opacity(_)
+            | OverrideValue::Size { .. } => None,
         })
         .collect()
 }
@@ -422,7 +464,18 @@ pub(super) fn validate_instance_overrides_with_limits(
             )));
         };
         for (ov_idx, ov) in node.instance_overrides.iter().enumerate() {
-            let is_prop = matches!(ov.value, OverrideValue::Property(_));
+            let is_prop = match &ov.value {
+                OverrideValue::Property(_) => true,
+                OverrideValue::Text(_)
+                | OverrideValue::Icon(_)
+                | OverrideValue::ImageAsset(_)
+                | OverrideValue::Visible(_)
+                | OverrideValue::Fills(_)
+                | OverrideValue::ComponentSwap(_)
+                | OverrideValue::StrokePaints(_)
+                | OverrideValue::Opacity(_)
+                | OverrideValue::Size { .. } => false,
+            };
             if ov.target_path.is_empty() {
                 if matches!(ov.value, OverrideValue::Property(PropertyValue::Object(_))) {
                     continue;
@@ -431,6 +484,33 @@ pub(super) fn validate_instance_overrides_with_limits(
                     "instance `{}` instance_overrides[{ov_idx}] has an empty target_path",
                     node.id
                 )));
+            }
+            if let Some((prefix, def_id)) = split_prop_override_target(&ov.target_path) {
+                if def_id.is_empty() {
+                    return Err(DesignError::Validation(format!(
+                        "instance `{}` instance_overrides[{ov_idx}] has an empty @prop target",
+                        node.id
+                    )));
+                }
+                match prefix {
+                    None => continue,
+                    Some(parent_path) => {
+                        if !override_target_exists_in_component(
+                            doc,
+                            selected_comp,
+                            &node.instance_overrides,
+                            parent_path,
+                            false,
+                            limits,
+                        ) {
+                            return Err(DesignError::Validation(format!(
+                                "instance `{}` instance_overrides[{ov_idx}] target_path `{}` does not resolve inside component `{}`",
+                                node.id, ov.target_path, selected_comp.id
+                            )));
+                        }
+                        continue;
+                    }
+                }
             }
             if is_prop && is_valid_component_property_target(doc, comp_node, &ov.target_path) {
                 continue;

@@ -90,6 +90,36 @@ pub(super) fn apply_matching_overrides(
                 node.fills = paints.clone();
                 fills_overridden = true;
             }
+            OverrideValue::ComponentSwap(comp_id) => {
+                node.component_id = Some(comp_id.clone());
+            }
+            OverrideValue::StrokePaints(paints) => {
+                if paints.is_empty() {
+                    node.strokes.clear();
+                } else {
+                    let template = node.strokes.first().cloned().unwrap_or_default();
+                    node.strokes = paints
+                        .iter()
+                        .enumerate()
+                        .map(|(i, paint)| {
+                            let mut stroke = node
+                                .strokes
+                                .get(i)
+                                .cloned()
+                                .unwrap_or_else(|| template.clone());
+                            stroke.paint = paint.clone();
+                            stroke
+                        })
+                        .collect();
+                }
+            }
+            OverrideValue::Opacity(opacity) => {
+                node.opacity = *opacity;
+            }
+            OverrideValue::Size { width, height } => {
+                node.width = *width;
+                node.height = *height;
+            }
             OverrideValue::Property(_) => {}
         }
     }
@@ -100,6 +130,7 @@ pub(super) fn inherit_component_properties(
     effective_inst: &mut NodeRecord,
     resolved_comp: &NodeRecord,
     fills_overridden: bool,
+    stroke_paints_overridden: bool,
 ) {
     if effective_inst.auto_layout.is_none() {
         effective_inst.auto_layout = resolved_comp.auto_layout.clone();
@@ -107,7 +138,7 @@ pub(super) fn inherit_component_properties(
     if effective_inst.fills.is_empty() && !fills_overridden {
         effective_inst.fills = resolved_comp.fills.clone();
     }
-    if effective_inst.strokes.is_empty() {
+    if effective_inst.strokes.is_empty() && !stroke_paints_overridden {
         effective_inst.strokes = resolved_comp.strokes.clone();
     }
     if effective_inst.stroke_weights.is_none() {
@@ -408,7 +439,24 @@ impl<'a> Projector<'a> {
                 return (ChildSource::Resolved(Vec::new()), None, true);
             }
 
-            inherit_component_properties(effective, comp, fills_overridden);
+            let segment = node_segment(effective);
+            let stroke_paints_overridden = overrides.iter().any(|ov| {
+                matches!(ov.value, OverrideValue::StrokePaints(_))
+                    && override_matches_node(
+                        &ov.target_path,
+                        effective,
+                        segment,
+                        rel_path,
+                        rel_id_path,
+                        rel_name_path,
+                    )
+            });
+            inherit_component_properties(
+                effective,
+                comp,
+                fills_overridden,
+                stroke_paints_overridden,
+            );
 
             let mut inst_slot_fills: BTreeMap<String, Vec<NodeId>> = BTreeMap::new();
             for ov in &combined {

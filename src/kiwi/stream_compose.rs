@@ -9,9 +9,9 @@ use crate::ir::hash::sha256_hex;
 use crate::ir::{CompactWireStore, DerivedTextData, PreservedFigData, RawBlobRef, RawWireField};
 use crate::kiwi::schema_table::{
     KiwiDefKind, KiwiFieldType, KiwiSchema, KiwiValue, decode_binary_schema_with_limits,
-    decode_field_exact_with_limits, decode_message_exact_with_limits, default_fig_schema,
-    encode_field_with_budget, encode_message_strict_with_budget, encode_message_with_budget,
-    transcode_value_between_schemas_with_budget,
+    decode_field_exact_with_limits, decode_message_exact_with_limits, encode_field_with_budget,
+    encode_message_strict_with_budget, encode_message_with_budget,
+    transcode_value_between_schemas_with_budget, try_default_fig_schema,
 };
 use crate::kiwi::wire::{ByteWriter, reserve_additional};
 use crate::limits::{DesignLimits, MemoryReservation, RequestMemoryBudget};
@@ -54,7 +54,7 @@ fn resolve_schema(
     limits: &DesignLimits,
 ) -> DesignResult<ResolvedSchema> {
     if schema_blob.is_empty() {
-        Ok(ResolvedSchema::Static(default_fig_schema()))
+        Ok(ResolvedSchema::Static(try_default_fig_schema()?))
     } else {
         let (schema, _reservation) = decode_binary_schema_with_limits(schema_blob, budget, limits)?;
         Ok(ResolvedSchema::Owned {

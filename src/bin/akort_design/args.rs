@@ -246,7 +246,7 @@ const SPECS: &[SpecRow] = &[
         1,
         "<file>",
         "--node -f=--format --format -s=--scale --scale --max-edge -o=--out --out",
-        "",
+        "--direct",
     ),
     (
         "diff",

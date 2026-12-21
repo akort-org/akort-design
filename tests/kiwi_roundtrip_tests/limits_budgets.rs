@@ -13,8 +13,8 @@ use akort_design::kiwi::{
     ZipWriteEntry, build_compact_wire_store, compile_fig_with_budget, compress_raw_deflate,
     compress_raw_deflate_with_budget, decode_binary_schema, decode_binary_schema_with_budget,
     decode_fig_container, decode_fig_container_with_budget, decode_message,
-    decode_message_with_budget, decompress_raw_deflate_with_budget, default_fig_schema,
-    encode_fig_container, encode_message, import_fig_with_budget, read_zip_archive,
+    decode_message_with_budget, decompress_raw_deflate_with_budget, encode_fig_container,
+    encode_message, import_fig_with_budget, read_zip_archive, try_default_fig_schema,
     validate_zstd_frame_header, write_zip_archive,
 };
 use akort_design::limits::{
@@ -141,7 +141,7 @@ fn security_limits_and_malformed_inputs_never_panic() {
     ));
 
     // Malicious huge array length inside Kiwi Message must fail cleanly without OOM
-    let schema = default_fig_schema();
+    let schema = try_default_fig_schema().expect("embedded fig.kiwi.bin schema");
     // Field 4 = nodeChanges (NodeChange[]), followed by varuint 0x0fffffff (268M elements)
     let malicious_msg = [4_u8, 0xff, 0xff, 0xff, 0x7f];
     assert!(matches!(
@@ -196,7 +196,7 @@ fn memory_budget_node_changes_limit_and_forged_blob_index_rejected() {
     ));
 
     // 3. MAX_NODE_CHANGES enforced in decode_message_with_budget BEFORE allocation.
-    let schema = default_fig_schema();
+    let schema = try_default_fig_schema().expect("embedded fig.kiwi.bin schema");
     let mut bw = ByteWriter::new();
     bw.write_var_uint(4); // Message.nodeChanges field id
     bw.write_var_uint((MAX_NODE_CHANGES as u32) + 1);
@@ -499,7 +499,10 @@ fn cargo_lock_pins_deflate_scratch_and_wire_store_reader_guards() {
     assert!(dec_ok.peak_bytes() >= DEFLATE_INFLATE_SCRATCH_BYTES && dec_ok.current_bytes() == 0);
 
     // WireStoreReader::open scratch-release, inflated.capacity() accounting, and corruption checks.
-    let (schema, limits) = (default_fig_schema(), DesignLimits::default());
+    let (schema, limits) = (
+        try_default_fig_schema().expect("embedded fig.kiwi.bin schema"),
+        DesignLimits::default(),
+    );
     let msg = KiwiValue::Object(BTreeMap::from([(
         "nodeChanges".to_owned(),
         KiwiValue::Array(vec![kv_node(1, 5, None)]),
@@ -548,7 +551,10 @@ fn cargo_lock_pins_deflate_scratch_and_wire_store_reader_guards() {
 
 #[test]
 fn single_wire_store_reader_reuse_across_nodes_blobs_and_compile() {
-    let (schema, limits) = (default_fig_schema(), DesignLimits::default());
+    let (schema, limits) = (
+        try_default_fig_schema().expect("embedded fig.kiwi.bin schema"),
+        DesignLimits::default(),
+    );
     let ncs: Vec<KiwiValue> = (1..=32_u32)
         .map(|i| kv_node(1, i, Some(format!("Node{i}"))))
         .collect();

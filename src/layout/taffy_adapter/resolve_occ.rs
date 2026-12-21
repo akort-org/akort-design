@@ -5,6 +5,7 @@ use crate::ir::{
     AkDesignDocument, BlendMode, ColorRgba, CornerRadii, NodeId, NodeRecord, OccurrenceId, Padding,
     Paint, PaintKind, ResolvedStyleSnapshot, ResolvedView, Stroke, VariableValue,
 };
+use crate::scene::tree::{is_fill_binding_field, is_stroke_binding_field, is_stroke_style_key};
 
 #[derive(Debug, Clone)]
 pub struct ResolvedOccurrence<'a> {
@@ -151,8 +152,8 @@ fn resolve_child_occurrence(
     flat_id
 }
 
-fn is_stroke_style_slot(key: &str) -> bool {
-    matches!(key, "stroke" | "strokes" | "stroke_style" | "strokeStyle")
+fn allow_style_slot(node: &NodeRecord, slot_key: &str, is_fallback: bool) -> bool {
+    !is_fallback || node.style_refs.contains_key(slot_key)
 }
 
 fn first_visible_solid_color(paints: &[Paint]) -> Option<ColorRgba> {
@@ -199,6 +200,7 @@ fn apply_paint_stop_color(paint: &mut Paint, stop_idx: usize, color: ColorRgba) 
 fn apply_resolved_style_to_node(
     node: &mut Cow<'_, NodeRecord>,
     styles: &BTreeMap<String, ResolvedStyleSnapshot>,
+    is_fallback: bool,
 ) {
     if styles.is_empty() {
         return;
@@ -206,12 +208,20 @@ fn apply_resolved_style_to_node(
 
     let fill_snapshot = ["fill", "fills", "fill_style", "fillStyle", "paint"]
         .into_iter()
-        .find_map(|k| styles.get(k).filter(|s| !s.paints.is_empty()))
+        .find_map(|k| {
+            allow_style_slot(node.as_ref(), k, is_fallback)
+                .then(|| styles.get(k))
+                .flatten()
+                .filter(|s| !s.paints.is_empty())
+        })
         .or_else(|| {
             styles
                 .iter()
                 .find(|(k, s)| {
-                    !is_stroke_style_slot(k) && s.style_kind == "paint" && !s.paints.is_empty()
+                    allow_style_slot(node.as_ref(), k, is_fallback)
+                        && !is_stroke_style_key(k)
+                        && s.style_kind == "paint"
+                        && !s.paints.is_empty()
                 })
                 .map(|(_, s)| s)
         });
@@ -227,7 +237,12 @@ fn apply_resolved_style_to_node(
 
     let stroke_snapshot = ["stroke", "strokes", "stroke_style", "strokeStyle"]
         .into_iter()
-        .find_map(|k| styles.get(k).filter(|s| !s.paints.is_empty()));
+        .find_map(|k| {
+            allow_style_slot(node.as_ref(), k, is_fallback)
+                .then(|| styles.get(k))
+                .flatten()
+                .filter(|s| !s.paints.is_empty())
+        });
     if let Some(snapshot) = stroke_snapshot {
         let existing = std::mem::take(&mut node.to_mut().strokes);
         let fallback = existing.last().cloned().unwrap_or_else(|| Stroke {
@@ -248,11 +263,21 @@ fn apply_resolved_style_to_node(
 
     let effect_snapshot = ["effect", "effects", "effect_style", "effectStyle"]
         .into_iter()
-        .find_map(|k| styles.get(k).filter(|s| !s.effects.is_empty()))
+        .find_map(|k| {
+            allow_style_slot(node.as_ref(), k, is_fallback)
+                .then(|| styles.get(k))
+                .flatten()
+                .filter(|s| !s.effects.is_empty())
+        })
         .or_else(|| {
             styles
-                .values()
-                .find(|s| s.style_kind == "effect" && !s.effects.is_empty())
+                .iter()
+                .find(|(k, s)| {
+                    allow_style_slot(node.as_ref(), k, is_fallback)
+                        && s.style_kind == "effect"
+                        && !s.effects.is_empty()
+                })
+                .map(|(_, s)| s)
         });
     if let Some(snapshot) = effect_snapshot {
         node.to_mut().effects = snapshot.effects.clone();
@@ -358,6 +383,7 @@ fn apply_color_value_binding(node: &mut Cow<'_, NodeRecord>, key: &str, color: C
 fn apply_node_value_bindings(
     node: &mut Cow<'_, NodeRecord>,
     props: &BTreeMap<String, VariableValue>,
+    is_fallback: bool,
 ) {
     // Apply shorthands before per-side/per-corner bindings regardless of BTreeMap key order.
     if let Some(VariableValue::Float(v)) = props.get("padding")
@@ -376,6 +402,12 @@ fn apply_node_value_bindings(
     }
 
     for (key, value) in props {
+        if is_fallback
+            && (is_fill_binding_field(key) || is_stroke_binding_field(key))
+            && !node.variable_bindings.fields.contains_key(key)
+        {
+            continue;
+        }
         match value {
             VariableValue::Float(v) => {
                 let v = *v;
@@ -482,12 +514,13 @@ fn apply_bindings_for_key(
     node: &mut Cow<'_, NodeRecord>,
     key: &OccurrenceId,
     resolved: &ResolvedView,
+    is_fallback: bool,
 ) {
     if let Some(styles) = resolved.bindings.resolved_styles.get(key) {
-        apply_resolved_style_to_node(node, styles);
+        apply_resolved_style_to_node(node, styles, is_fallback);
     }
     if let Some(props) = resolved.bindings.node_values.get(key) {
-        apply_node_value_bindings(node, props);
+        apply_node_value_bindings(node, props, is_fallback);
     }
 }
 
@@ -529,9 +562,9 @@ pub fn materialize_node_bindings<'a>(
 
     let mut out = Cow::Borrowed(node);
     for key in &fallback_keys {
-        apply_bindings_for_key(&mut out, key, resolved);
+        apply_bindings_for_key(&mut out, key, resolved, true);
     }
-    apply_bindings_for_key(&mut out, occ_id, resolved);
+    apply_bindings_for_key(&mut out, occ_id, resolved, false);
     out
 }
 
@@ -583,4 +616,214 @@ pub fn resolve_occurrence<'a>(
         node,
         children,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{
+        InstanceOverride, NodeKind, OverrideValue, PageMeta, SharedStyle, SharedStyleKind,
+        StrokeAlign,
+    };
+    use crate::scene::expand_scene;
+    use crate::variables::{resolve_document_bindings, resolve_view_bindings};
+
+    fn solid_paint(r: f32, g: f32, b: f32) -> Paint {
+        Paint {
+            visible: true,
+            opacity: 1.0,
+            blend_mode: BlendMode::Normal,
+            kind: PaintKind::Solid {
+                color: ColorRgba::new(r, g, b, 1.0),
+                token_ref: None,
+            },
+        }
+    }
+
+    #[test]
+    fn stroke_paint_overrides_win_over_component_strokes_and_shared_stroke_style() {
+        let comp_red = solid_paint(1.0, 0.0, 0.0);
+        let style_green = solid_paint(0.0, 1.0, 0.0);
+        let override_blue = solid_paint(0.0, 0.0, 1.0);
+
+        let page_id = NodeId::new("page-1");
+        let comp_inner_id = NodeId::new("comp-inner");
+        let comp_outer_id = NodeId::new("comp-outer");
+        let inst_inner_id = NodeId::new("inst-inner");
+        let inst_outer_empty_id = NodeId::new("inst-outer-empty");
+        let inst_outer_solid_id = NodeId::new("inst-outer-solid");
+        let inst_outer_default_id = NodeId::new("inst-outer-default");
+
+        let comp_inner = NodeRecord {
+            id: comp_inner_id.clone(),
+            kind: NodeKind::Component,
+            name: "Inner".to_owned(),
+            width: 80.0,
+            height: 40.0,
+            strokes: vec![Stroke {
+                paint: comp_red,
+                weight: 2.0,
+                align: StrokeAlign::Outside,
+                ..Stroke::default()
+            }],
+            style_refs: BTreeMap::from([("stroke".to_owned(), "shared_stroke".to_owned())]),
+            ..NodeRecord::default()
+        };
+
+        let inst_inner = NodeRecord {
+            id: inst_inner_id.clone(),
+            parent: Some(comp_outer_id.clone()),
+            kind: NodeKind::Instance,
+            name: "InnerInst".to_owned(),
+            component_id: Some(comp_inner_id.clone()),
+            ..NodeRecord::default()
+        };
+
+        let comp_outer = NodeRecord {
+            id: comp_outer_id.clone(),
+            kind: NodeKind::Component,
+            name: "Outer".to_owned(),
+            children: vec![inst_inner_id.clone()],
+            width: 100.0,
+            height: 60.0,
+            ..NodeRecord::default()
+        };
+
+        let inst_outer_empty = NodeRecord {
+            id: inst_outer_empty_id.clone(),
+            parent: Some(page_id.clone()),
+            kind: NodeKind::Instance,
+            name: "OuterEmpty".to_owned(),
+            component_id: Some(comp_outer_id.clone()),
+            instance_overrides: vec![InstanceOverride {
+                target_path: inst_inner_id.as_str().to_owned(),
+                value: OverrideValue::StrokePaints(Vec::new()),
+            }],
+            ..NodeRecord::default()
+        };
+
+        let inst_outer_solid = NodeRecord {
+            id: inst_outer_solid_id.clone(),
+            parent: Some(page_id.clone()),
+            kind: NodeKind::Instance,
+            name: "OuterSolid".to_owned(),
+            component_id: Some(comp_outer_id.clone()),
+            instance_overrides: vec![InstanceOverride {
+                target_path: inst_inner_id.as_str().to_owned(),
+                value: OverrideValue::StrokePaints(vec![override_blue.clone()]),
+            }],
+            ..NodeRecord::default()
+        };
+
+        let inst_outer_default = NodeRecord {
+            id: inst_outer_default_id.clone(),
+            parent: Some(page_id.clone()),
+            kind: NodeKind::Instance,
+            name: "OuterDefault".to_owned(),
+            component_id: Some(comp_outer_id.clone()),
+            ..NodeRecord::default()
+        };
+
+        let doc = AkDesignDocument {
+            pages: vec![PageMeta {
+                id: page_id.clone(),
+                name: "Page 1".to_owned(),
+                root_children: vec![
+                    inst_outer_empty_id.clone(),
+                    inst_outer_solid_id.clone(),
+                    inst_outer_default_id.clone(),
+                ],
+                ..PageMeta::default()
+            }],
+            nodes: BTreeMap::from([
+                (comp_inner_id, comp_inner),
+                (inst_inner_id.clone(), inst_inner),
+                (comp_outer_id, comp_outer),
+                (inst_outer_empty_id.clone(), inst_outer_empty),
+                (inst_outer_solid_id.clone(), inst_outer_solid),
+                (inst_outer_default_id.clone(), inst_outer_default),
+            ]),
+            styles: BTreeMap::from([(
+                "shared_stroke".to_owned(),
+                SharedStyle {
+                    name: "SharedStroke".to_owned(),
+                    kind: SharedStyleKind::Paint,
+                    paints: vec![style_green.clone()],
+                    ..SharedStyle::default()
+                },
+            )]),
+            ..AkDesignDocument::default()
+        };
+
+        let instances = expand_scene(&doc, &page_id).expect("expand_scene succeeds");
+        let occ_empty =
+            OccurrenceId::new(inst_outer_empty_id.as_str()).child(inst_inner_id.as_str());
+        let occ_solid =
+            OccurrenceId::new(inst_outer_solid_id.as_str()).child(inst_inner_id.as_str());
+        let occ_default =
+            OccurrenceId::new(inst_outer_default_id.as_str()).child(inst_inner_id.as_str());
+
+        let (view_tokens, view_bindings) =
+            resolve_view_bindings(&doc, &instances, None).expect("resolve_view_bindings succeeds");
+        let view = ResolvedView {
+            active_modes: view_tokens.active_modes.clone(),
+            tokens: view_tokens,
+            bindings: view_bindings,
+            instances: instances.clone(),
+            ..ResolvedView::default()
+        };
+
+        let (doc_tokens, doc_bindings) =
+            resolve_document_bindings(&doc, None).expect("resolve_document_bindings succeeds");
+        assert!(
+            doc_bindings
+                .resolved_styles
+                .contains_key(&OccurrenceId::new(inst_inner_id.as_str())),
+            "fallback key must carry shared stroke style to exercise fallback gating"
+        );
+        let doc_view = ResolvedView {
+            active_modes: doc_tokens.active_modes.clone(),
+            tokens: doc_tokens,
+            bindings: doc_bindings,
+            instances,
+            ..ResolvedView::default()
+        };
+
+        for resolved in [&view, &doc_view] {
+            let empty_inst = &resolved.instances[&occ_empty];
+            let mat_empty = materialize_node_bindings(
+                &empty_inst.effective_node,
+                &occ_empty,
+                Some(&empty_inst.source_node_id),
+                resolved,
+            );
+            assert!(
+                mat_empty.strokes.is_empty(),
+                "explicit empty StrokePaints must leave 0 strokes"
+            );
+
+            let solid_inst = &resolved.instances[&occ_solid];
+            let mat_solid = materialize_node_bindings(
+                &solid_inst.effective_node,
+                &occ_solid,
+                Some(&solid_inst.source_node_id),
+                resolved,
+            );
+            assert_eq!(mat_solid.strokes.len(), 1);
+            assert_eq!(mat_solid.strokes[0].paint, override_blue);
+            assert!((mat_solid.strokes[0].weight - 2.0).abs() < f32::EPSILON);
+            assert_eq!(mat_solid.strokes[0].align, StrokeAlign::Outside);
+
+            let default_inst = &resolved.instances[&occ_default];
+            let mat_default = materialize_node_bindings(
+                &default_inst.effective_node,
+                &occ_default,
+                Some(&default_inst.source_node_id),
+                resolved,
+            );
+            assert_eq!(mat_default.strokes.len(), 1);
+            assert_eq!(mat_default.strokes[0].paint, style_green);
+            assert!((mat_default.strokes[0].weight - 2.0).abs() < f32::EPSILON);
+        }
+    }
 }

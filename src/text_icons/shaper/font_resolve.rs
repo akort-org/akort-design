@@ -5,21 +5,104 @@ use std::sync::Arc;
 use cosmic_text::{
     Attrs, Family, FeatureTag, FontFeatures, FontSystem, Metrics, Style, UnderlineStyle, Weight,
     fontdb,
+    skrifa::{FontRef, MetadataProvider, Tag},
 };
 
 use crate::error::{DesignError, DesignResult};
 use crate::fixtures::{INTER_FONT_TTF, JETBRAINS_MONO_FONT_TTF};
-use crate::ir::{LetterSpacing, ListStyle, TextCase, TextData, TextDecoration, TextStyle};
+use crate::ir::{
+    CapabilityDiagnostic, LetterSpacing, ListStyle, TextCase, TextData, TextDecoration, TextStyle,
+};
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
 
 use super::truncate::floor_char_boundary;
+
+pub(super) fn push_diagnostic_dedup(
+    out: &mut Vec<CapabilityDiagnostic>,
+    code: &str,
+    message: String,
+) {
+    if out
+        .iter()
+        .any(|diag| diag.code == code && diag.message == message)
+    {
+        return;
+    }
+    out.push(CapabilityDiagnostic {
+        code: code.to_owned(),
+        node_id: None,
+        message,
+    });
+}
+
+#[derive(Default)]
+pub(super) struct ShapingDiagnostics {
+    pub(super) entries: Vec<CapabilityDiagnostic>,
+    reported_family_fallbacks: BTreeSet<String>,
+}
+
+impl ShapingDiagnostics {
+    pub(super) fn push(&mut self, code: &str, message: String) {
+        push_diagnostic_dedup(&mut self.entries, code, message);
+    }
+
+    pub(super) fn record_family_fallback(&mut self, requested_family: &str, resolved_family: &str) {
+        self.reported_family_fallbacks
+            .insert(requested_family.to_ascii_lowercase());
+        self.push(
+            "FontFamilyFallback",
+            format!(
+                "requested font family '{requested_family}' resolved to fallback family '{resolved_family}'"
+            ),
+        );
+    }
+
+    pub(super) fn has_reported_family_fallback(&self, requested_family: &str) -> bool {
+        self.reported_family_fallbacks
+            .contains(&requested_family.to_ascii_lowercase())
+    }
+}
 
 #[derive(Debug, Clone)]
 pub(super) struct FaceEntry {
     pub(super) face_id: String,
     pub(super) family: String,
+    pub(super) families: Vec<String>,
     pub(super) face_index: u32,
+    pub(super) weight: u16,
+    pub(super) weight_range: Option<(u16, u16)>,
     pub(super) italic: bool,
+    pub(super) supports_italic: bool,
+    axes_probed: bool,
+}
+
+impl FaceEntry {
+    pub(super) fn matches_family(&self, requested: &str) -> bool {
+        self.families
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(requested))
+    }
+
+    pub(super) fn resolved_weight(&self, requested_weight: u16) -> u16 {
+        match self.weight_range {
+            Some((min_w, max_w)) => requested_weight.clamp(min_w, max_w),
+            None => self.weight,
+        }
+    }
+
+    pub(super) fn italic_mismatch(&self, requested_italic: bool) -> bool {
+        requested_italic != self.italic && !(requested_italic && self.supports_italic)
+    }
+}
+
+struct FaceRegistrationMeta {
+    id: fontdb::ID,
+    ps_name: String,
+    family: String,
+    families: Vec<String>,
+    face_index: u32,
+    weight: u16,
+    italic: bool,
 }
 
 pub(super) struct ShaperState {
@@ -52,39 +135,39 @@ impl ShaperState {
     }
 
     fn register_all_faces(&mut self) {
-        let mut infos: Vec<(fontdb::ID, String, String, u32, bool, u16)> = self
+        let mut infos: Vec<FaceRegistrationMeta> = self
             .font_system
             .db()
             .faces()
             .map(|face| {
-                let family = face
-                    .families
-                    .first()
-                    .map(|(name, _)| name.clone())
-                    .unwrap_or_default();
+                let families: Vec<String> =
+                    face.families.iter().map(|(name, _)| name.clone()).collect();
+                let family = families.first().cloned().unwrap_or_default();
                 let italic = matches!(face.style, Style::Italic | Style::Oblique);
-                (
-                    face.id,
-                    face.post_script_name.clone(),
+                FaceRegistrationMeta {
+                    id: face.id,
+                    ps_name: face.post_script_name.clone(),
                     family,
-                    face.index,
+                    families,
+                    face_index: face.index,
+                    weight: face.weight.0,
                     italic,
-                    face.weight.0,
-                )
+                }
             })
             .collect();
 
         infos.sort_by(|a, b| {
-            a.2.cmp(&b.2)
-                .then_with(|| a.3.cmp(&b.3))
-                .then_with(|| a.1.cmp(&b.1))
-                .then_with(|| a.5.cmp(&b.5))
-                .then_with(|| a.4.cmp(&b.4))
-                .then_with(|| a.0.cmp(&b.0))
+            a.family
+                .cmp(&b.family)
+                .then_with(|| a.face_index.cmp(&b.face_index))
+                .then_with(|| a.ps_name.cmp(&b.ps_name))
+                .then_with(|| a.weight.cmp(&b.weight))
+                .then_with(|| a.italic.cmp(&b.italic))
+                .then_with(|| a.id.cmp(&b.id))
         });
 
-        for (id, ps_name, family, index, italic, _) in infos {
-            self.register_face_meta(id, &ps_name, family, index, italic);
+        for meta in infos {
+            self.register_face_meta(meta);
         }
     }
 
@@ -92,51 +175,105 @@ impl ShaperState {
         if let Some(existing) = self.faces_by_db_id.get(&id) {
             return Some(existing.face_id.clone());
         }
-        let (ps_name, family, index, italic) = {
+        let meta = {
             let face = self.font_system.db().face(id)?;
-            let family = face
-                .families
-                .first()
-                .map(|(name, _)| name.clone())
-                .unwrap_or_default();
+            let families: Vec<String> =
+                face.families.iter().map(|(name, _)| name.clone()).collect();
+            let family = families.first().cloned().unwrap_or_default();
             let italic = matches!(face.style, Style::Italic | Style::Oblique);
-            (face.post_script_name.clone(), family, face.index, italic)
+            FaceRegistrationMeta {
+                id,
+                ps_name: face.post_script_name.clone(),
+                family,
+                families,
+                face_index: face.index,
+                weight: face.weight.0,
+                italic,
+            }
         };
-        Some(self.register_face_meta(id, &ps_name, family, index, italic))
+        Some(self.register_face_meta(meta))
     }
 
-    fn register_face_meta(
-        &mut self,
-        id: fontdb::ID,
-        ps_name: &str,
-        family: String,
-        face_index: u32,
-        italic: bool,
-    ) -> String {
-        if let Some(existing) = self.faces_by_db_id.get(&id) {
+    pub(super) fn ensure_face_axes(&mut self, id: fontdb::ID) {
+        if self
+            .faces_by_db_id
+            .get(&id)
+            .is_none_or(|entry| entry.axes_probed)
+        {
+            return;
+        }
+        let (weight_range, has_italic_axis) =
+            inspect_face_variation_axes(self.font_system.db(), id);
+        if let Some(entry) = self.faces_by_db_id.get_mut(&id) {
+            entry.weight_range = weight_range;
+            entry.supports_italic = entry.italic || has_italic_axis;
+            entry.axes_probed = true;
+        }
+    }
+
+    fn register_face_meta(&mut self, meta: FaceRegistrationMeta) -> String {
+        if let Some(existing) = self.faces_by_db_id.get(&meta.id) {
             return existing.face_id.clone();
         }
-        let base_slug = if ps_name.trim().is_empty() {
-            slugify(&family)
+        let base_slug = if meta.ps_name.trim().is_empty() {
+            slugify(&meta.family)
         } else {
-            slugify(ps_name)
+            slugify(&meta.ps_name)
         };
-        let mut candidate = format!("{base_slug}#{face_index}");
+        let mut candidate = format!("{base_slug}#{}", meta.face_index);
         let mut suffix = 2usize;
         while self.db_id_by_face_id.contains_key(&candidate) {
-            candidate = format!("{base_slug}-{suffix}#{face_index}");
+            candidate = format!("{base_slug}-{suffix}#{}", meta.face_index);
             suffix += 1;
         }
         let entry = FaceEntry {
             face_id: candidate.clone(),
-            family,
-            face_index,
-            italic,
+            family: meta.family,
+            families: meta.families,
+            face_index: meta.face_index,
+            weight: meta.weight,
+            weight_range: None,
+            italic: meta.italic,
+            supports_italic: meta.italic,
+            axes_probed: false,
         };
-        self.db_id_by_face_id.insert(candidate.clone(), id);
-        self.faces_by_db_id.insert(id, entry);
+        self.db_id_by_face_id.insert(candidate.clone(), meta.id);
+        self.faces_by_db_id.insert(meta.id, entry);
         candidate
     }
+}
+
+fn inspect_face_variation_axes(
+    db: &fontdb::Database,
+    id: fontdb::ID,
+) -> (Option<(u16, u16)>, bool) {
+    db.with_face_data(id, |bytes, face_index| {
+        let Ok(font_ref) = FontRef::from_index(bytes, face_index) else {
+            return (None, false);
+        };
+        let axes = font_ref.axes();
+        let weight_range = axes.get_by_tag(Tag::new(b"wght")).and_then(|axis| {
+            let min_v = axis.min_value();
+            let max_v = axis.max_value();
+            if !min_v.is_finite() || !max_v.is_finite() {
+                return None;
+            }
+            let min_w = min_v.clamp(0.0, f32::from(u16::MAX)).round() as u16;
+            let max_w = max_v.clamp(0.0, f32::from(u16::MAX)).round() as u16;
+            Some((min_w.min(max_w), min_w.max(max_w)))
+        });
+        let has_italic_axis = [Tag::new(b"ital"), Tag::new(b"slnt")]
+            .into_iter()
+            .any(|tag| {
+                axes.get_by_tag(tag).is_some_and(|axis| {
+                    let min_v = axis.min_value();
+                    let max_v = axis.max_value();
+                    min_v.is_finite() && max_v.is_finite() && max_v > min_v
+                })
+            });
+        (weight_range, has_italic_axis)
+    })
+    .unwrap_or((None, false))
 }
 
 pub(super) fn embedded_font_bytes_len() -> usize {
@@ -472,14 +609,43 @@ pub(super) fn build_paragraph(
     }
 }
 
+pub(super) fn font_family_loaded(db: &fontdb::Database, family: &str) -> bool {
+    db.faces().any(|face| {
+        face.families
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case(family))
+    })
+}
+
+fn is_monospace_family_name(family: &str) -> bool {
+    let lower = family.to_ascii_lowercase();
+    const MONO_HINTS: &[&str] = &[
+        "mono",
+        "code",
+        "consolas",
+        "courier",
+        "menlo",
+        "source code",
+        "jetbrains",
+        "sf mono",
+        "ibm plex mono",
+    ];
+    MONO_HINTS.iter().any(|hint| lower.contains(hint))
+        || (lower.contains("fira") && !lower.contains("sans"))
+}
+
 pub(super) fn build_attrs<'a>(
+    db: &fontdb::Database,
     style: &'a TextStyle,
     span_index: usize,
     font_size: f32,
     line_height: f32,
 ) -> Attrs<'a> {
-    let family = if style.font.family.trim().is_empty() {
+    let trimmed = style.font.family.trim();
+    let family = if trimmed.is_empty() {
         Family::SansSerif
+    } else if !font_family_loaded(db, trimmed) && is_monospace_family_name(trimmed) {
+        Family::Monospace
     } else {
         Family::Name(style.font.family.as_str())
     };

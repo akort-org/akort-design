@@ -558,10 +558,15 @@ impl<'a> SvgExportContext<'a> {
                 depth,
             ),
             PaintKind::Video { poster_hash, .. } => {
+                let message = if poster_hash.is_some() {
+                    "video paint rendered via static poster fallback"
+                } else {
+                    "video paint has no decodable poster; skipped"
+                };
                 self.diagnostics.push(CapabilityDiagnostic {
                     code: "UnsupportedPaintDiagnostic".to_owned(),
                     node_id: Some(node.id.as_str().to_owned()),
-                    message: "video paint rendered via static poster fallback".to_owned(),
+                    message: message.to_owned(),
                 });
                 if let Some(hash) = poster_hash {
                     self.emit_image_fill(

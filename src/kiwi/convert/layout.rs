@@ -360,12 +360,12 @@ pub(super) fn import_node_layout_and_grid(
             .field("stackPaddingBottom")
             .and_then(KiwiValue::as_f32)
             .filter(|v| v.is_finite())
-            .unwrap_or(top);
+            .unwrap_or(base_pad);
         let right = nc
             .field("stackPaddingRight")
             .and_then(KiwiValue::as_f32)
             .filter(|v| v.is_finite())
-            .unwrap_or(left);
+            .unwrap_or(base_pad);
 
         let primary_sizing = if nc.field("stackPrimarySizing").is_none()
             && matches!(layout_mode, LayoutMode::Horizontal | LayoutMode::Vertical)

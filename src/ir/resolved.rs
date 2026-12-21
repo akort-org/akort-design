@@ -163,6 +163,8 @@ pub struct ShapedText {
     pub metrics: TextMetrics,
     pub runs: Vec<ShapedGlyphRun>,
     pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diagnostics: Vec<CapabilityDiagnostic>,
     #[serde(skip)]
     pub budget_guard: ReservationHandle,
 }

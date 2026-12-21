@@ -10,7 +10,7 @@ use crate::ir::{
     AkDesignDocument, DocumentColorProfile, ModuleKind, NodeId, ParsedModule, PreservedFigData,
     SourceId, SplitProject, WireGuid,
 };
-use crate::kiwi::{WireStoreReader, decode_binary_schema_with_limits, default_fig_schema};
+use crate::kiwi::{WireStoreReader, decode_binary_schema_with_limits, try_default_fig_schema};
 use crate::limits::{DesignLimits, RequestMemoryBudget};
 use crate::linker::{LoadedManifest, LoadedModule, MANIFEST_FILE, ProjectGraph, link_project};
 
@@ -153,7 +153,7 @@ impl<'a> WireRecordComparer<'a> {
         };
         let schema = match decoded.as_ref() {
             Some((s, _)) => s,
-            None => default_fig_schema(),
+            None => try_default_fig_schema().ok()?,
         };
         WireStoreReader::open(schema, &preserved.wire_store, &budget, &limits).ok()
     }

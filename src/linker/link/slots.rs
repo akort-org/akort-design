@@ -114,7 +114,13 @@ impl LinkerState<'_> {
         };
 
         let mut node = orig_node.clone();
-        rewrite_node_refs(&mut node, module_path, self.graph, self.alias_tables)?;
+        let swapped_components =
+            rewrite_node_refs(&mut node, module_path, self.graph, self.alias_tables)?;
+        for comp_key in swapped_components {
+            if !self.packed_components.contains(&comp_key) {
+                self.pending_components.push_back(comp_key);
+            }
+        }
 
         if node.kind == NodeKind::Instance {
             if let Some(raw_comp_id) = node.component_id.clone() {

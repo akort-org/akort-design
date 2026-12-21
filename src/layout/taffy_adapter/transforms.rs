@@ -6,7 +6,9 @@ use taffy::{Baselines, LayoutInput, LayoutOutput, compute_leaf_layout};
 
 use super::resolve_occ::{resolve_occurrence, resolve_root_occurrence};
 use super::style_map::{is_auto_layout, measure_standalone_text};
-use super::{LayoutContext, NodePlacement, ParentFrame, TextLeafContext};
+use super::{LayoutContext, NodePlacement, ParentFrame, PreservedTextDims, TextLeafContext};
+
+pub(super) const PRESERVED_WIDTH_TOLERANCE: f32 = 1.0;
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     AkDesignDocument, ConstraintAxis, LayoutBox, NodeId, NodeKind, NodeRecord, OccurrenceId,
@@ -199,6 +201,7 @@ impl<'a> LayoutContext<'a> {
     pub(super) fn layout_manual_node(
         &mut self,
         occ_id: &OccurrenceId,
+        source_id: &NodeId,
         node: &NodeRecord,
         children: &[(OccurrenceId, NodeId)],
         placement: NodePlacement,
@@ -213,7 +216,16 @@ impl<'a> LayoutContext<'a> {
         let (raw_w, raw_h) = if node.kind == NodeKind::Text
             && let Some(text) = &node.text
         {
-            measure_standalone_text(node, text, base_w, base_h, placement, self.shaper)?
+            let preserved_dims = self.preserved_text_dims(occ_id, source_id, node);
+            measure_standalone_text(
+                node,
+                text,
+                base_w,
+                base_h,
+                placement,
+                preserved_dims,
+                self.shaper,
+            )?
         } else {
             (base_w, base_h)
         };
@@ -235,10 +247,11 @@ impl<'a> LayoutContext<'a> {
             build_local_transform2d(placement.local_x, placement.local_y, width, height, node);
         let world_ts = compose_transform2d(placement.parent_world_ts, local_ts);
 
+        let (orig_w, orig_h) = self.parent_frame_orig_size(occ_id, node);
         let parent_frame = ParentFrame {
             world_ts,
-            orig_w: node.width,
-            orig_h: node.height,
+            orig_w,
+            orig_h,
             new_w: width,
             new_h: height,
             depth: placement.depth + 1,
@@ -281,6 +294,39 @@ impl<'a> LayoutContext<'a> {
             if !child_node.visible {
                 continue;
             }
+            let mut eff_constraints = child_node.constraints;
+            if matches!(
+                child_node.kind,
+                NodeKind::BooleanOperation | NodeKind::Group
+            ) && (eff_constraints.horizontal == ConstraintAxis::Min
+                || eff_constraints.vertical == ConstraintAxis::Min)
+                && !child_resolved.children.is_empty()
+            {
+                let mut any_visible = false;
+                let mut all_scale_h = true;
+                let mut all_scale_v = true;
+                for (gc_occ, gc_src) in &child_resolved.children {
+                    if let Some(gc) = resolve_occurrence(self.doc, self.resolved, gc_occ, gc_src)
+                        && gc.node.visible
+                    {
+                        any_visible = true;
+                        if gc.node.constraints.horizontal != ConstraintAxis::Scale {
+                            all_scale_h = false;
+                        }
+                        if gc.node.constraints.vertical != ConstraintAxis::Scale {
+                            all_scale_v = false;
+                        }
+                    }
+                }
+                if any_visible {
+                    if eff_constraints.horizontal == ConstraintAxis::Min && all_scale_h {
+                        eff_constraints.horizontal = ConstraintAxis::Scale;
+                    }
+                    if eff_constraints.vertical == ConstraintAxis::Min && all_scale_v {
+                        eff_constraints.vertical = ConstraintAxis::Scale;
+                    }
+                }
+            }
             let (cx, cy, cw, ch) = apply_constraints(
                 sanitize_coord(child_node.transform.m02),
                 sanitize_coord(child_node.transform.m12),
@@ -290,17 +336,17 @@ impl<'a> LayoutContext<'a> {
                 parent.orig_h,
                 parent.new_w,
                 parent.new_h,
-                child_node.constraints,
+                eff_constraints,
             );
 
             let stretch_h = resized_h
                 && matches!(
-                    child_node.constraints.horizontal,
+                    eff_constraints.horizontal,
                     ConstraintAxis::Stretch | ConstraintAxis::Scale
                 );
             let stretch_v = resized_v
                 && matches!(
-                    child_node.constraints.vertical,
+                    eff_constraints.vertical,
                     ConstraintAxis::Stretch | ConstraintAxis::Scale
                 );
 
@@ -408,6 +454,15 @@ pub(super) fn measure_taffy_leaf(
             }
             let kw = known_dimensions.width.or(input_known_w);
             let kh = known_dimensions.height.or(input_known_h);
+            if let Some(preserved) = ctx.preserved_dims
+                && let Some(size) =
+                    resolve_preserved_text_leaf_size(ctx, preserved, kw, kh, available_space)
+            {
+                if let Some(b) = preserved.baseline {
+                    measured_baseline = Some(b);
+                }
+                return size;
+            }
             let (max_w, max_h) = match ctx.text.auto_resize {
                 TextAutoResize::WidthAndHeight => {
                     let mw = if let Some(w) = kw {
@@ -514,4 +569,84 @@ pub(super) fn measure_taffy_leaf(
         output.baselines = Baselines::from_first(Some(baseline));
     }
     output
+}
+
+fn resolve_preserved_text_leaf_size(
+    ctx: &TextLeafContext,
+    preserved: PreservedTextDims,
+    kw: Option<f32>,
+    kh: Option<f32>,
+    available_space: Size<AvailableSpace>,
+) -> Option<Size<f32>> {
+    match ctx.text.auto_resize {
+        TextAutoResize::WidthAndHeight => {
+            if ctx
+                .max_width_clamp
+                .is_some_and(|mx| mx + PRESERVED_WIDTH_TOLERANCE < preserved.width)
+                || ctx
+                    .max_height_clamp
+                    .is_some_and(|mh| mh + PRESERVED_WIDTH_TOLERANCE < preserved.height)
+            {
+                return None;
+            }
+            Some(Size {
+                width: kw.unwrap_or(preserved.width),
+                height: kh.unwrap_or(preserved.height),
+            })
+        }
+        TextAutoResize::Height => {
+            let target_w = kw
+                .or_else(|| match available_space.width {
+                    AvailableSpace::Definite(w) => Some(w),
+                    AvailableSpace::MinContent => Some(0.0),
+                    AvailableSpace::MaxContent => (ctx.authored_width > 0.0)
+                        .then_some(ctx.authored_width)
+                        .or(ctx.max_width_clamp),
+                })
+                .or((ctx.authored_width > 0.0).then_some(ctx.authored_width));
+            let clamped_w = combine_min_opt(target_w, ctx.max_width_clamp).map(sanitize_non_neg);
+            if clamped_w.is_some_and(|w| (w - preserved.width).abs() <= PRESERVED_WIDTH_TOLERANCE) {
+                let width = kw.unwrap_or_else(|| {
+                    if ctx.sizing_h == SizingMode::Fixed && ctx.authored_width > 0.0 {
+                        ctx.authored_width
+                    } else {
+                        preserved.width
+                    }
+                });
+                Some(Size {
+                    width,
+                    height: kh.unwrap_or(preserved.height),
+                })
+            } else {
+                None
+            }
+        }
+        TextAutoResize::None | TextAutoResize::Truncate => {
+            let target_w = kw
+                .or(available_space.width.into_option())
+                .or((ctx.authored_width > 0.0).then_some(ctx.authored_width));
+            let clamped_w = combine_min_opt(target_w, ctx.max_width_clamp).map(sanitize_non_neg);
+            let width_matches =
+                clamped_w.is_none_or(|w| (w - preserved.width).abs() <= PRESERVED_WIDTH_TOLERANCE);
+            if ctx.sizing_v == SizingMode::Hug && !width_matches {
+                None
+            } else {
+                let width = kw.unwrap_or_else(|| {
+                    if ctx.sizing_h == SizingMode::Hug || ctx.authored_width <= 0.0 {
+                        preserved.width
+                    } else {
+                        ctx.authored_width
+                    }
+                });
+                let height = kh.unwrap_or_else(|| {
+                    if ctx.sizing_v == SizingMode::Hug || ctx.authored_height <= 0.0 {
+                        preserved.height
+                    } else {
+                        ctx.authored_height
+                    }
+                });
+                Some(Size { width, height })
+            }
+        }
+    }
 }

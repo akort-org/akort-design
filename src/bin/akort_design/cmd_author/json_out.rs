@@ -1,6 +1,7 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use akort_design::engine::{CommitReport, WatchTickResult};
+use akort_design::error::{DesignError, DesignResult};
 use akort_design::ir::{
     CapabilityDiagnostic, CompiledFigArtifact, LintFixPlan, LintIssue, ViewportSpec,
 };
@@ -101,6 +102,10 @@ pub(super) struct RenderSvgInlineOutput {
     pub(super) diagnostics: Vec<CapabilityDiagnostic>,
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Serialize)]
 pub(super) struct RenderPngOutput {
     pub(super) file: String,
@@ -112,6 +117,8 @@ pub(super) struct RenderPngOutput {
     pub(super) compiled_fig_path: String,
     pub(super) compiled_fig_sha256: String,
     pub(super) cache_hit: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub(super) direct: bool,
     pub(super) out: Option<String>,
     pub(super) diagnostics: Vec<CapabilityDiagnostic>,
 }
@@ -132,8 +139,31 @@ impl RenderOneOutput {
         }
     }
 
-    pub(super) fn summary_json(&self) -> String {
-        serde_json::to_string(self).unwrap_or_default()
+    pub(super) fn diagnostics(&self) -> &[CapabilityDiagnostic] {
+        match self {
+            Self::SvgFile(out) => &out.diagnostics,
+            Self::SvgInline(out) => &out.diagnostics,
+            Self::Png(out) => &out.diagnostics,
+        }
+    }
+
+    pub(super) fn summary_json(&self) -> DesignResult<String> {
+        serde_json::to_string(self).map_err(|err| {
+            DesignError::Internal(format!("failed to serialize render summary: {err}"))
+        })
+    }
+}
+
+pub(super) fn emit_diagnostics_stderr(diagnostics: &[CapabilityDiagnostic]) {
+    let mut seen = BTreeSet::new();
+    for d in diagnostics {
+        if !seen.insert((d.code.as_str(), d.node_id.as_deref(), d.message.as_str())) {
+            continue;
+        }
+        match d.node_id.as_deref() {
+            Some(node_id) => eprintln!("warning[{}] ({node_id}): {}", d.code, d.message),
+            None => eprintln!("warning[{}]: {}", d.code, d.message),
+        }
     }
 }
 

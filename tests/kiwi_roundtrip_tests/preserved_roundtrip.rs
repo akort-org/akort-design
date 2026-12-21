@@ -12,8 +12,8 @@ use akort_design::ir::{
 };
 use akort_design::kiwi::{
     FIG_KIWI_DEFAULT_VERSION, FigContainerKind, KiwiFigCompiler, KiwiValue, WireStoreReader,
-    ZipWriteEntry, decode_binary_schema, default_fig_schema, encode_field_with_budget,
-    encode_fig_container, encode_message, read_zip_archive, write_zip_archive,
+    ZipWriteEntry, decode_binary_schema, encode_field_with_budget, encode_fig_container,
+    encode_message, read_zip_archive, try_default_fig_schema, write_zip_archive,
 };
 use akort_design::limits::{DesignLimits, RequestMemoryBudget};
 use akort_design::traits::FigCompiler;
@@ -278,7 +278,7 @@ fn untouched_fig_preserves_verbatim_node_changes_and_videos() {
 #[test]
 fn unprojected_removed_and_internal_canvas_records_survive_without_resurrecting_deleted_nodes() {
     let compiler = KiwiFigCompiler::new();
-    let schema = default_fig_schema();
+    let schema = try_default_fig_schema().expect("embedded fig.kiwi.bin schema");
     let make_guid = |s: u32, l: u32| {
         KiwiValue::Object(BTreeMap::from([
             ("sessionID".to_owned(), KiwiValue::Uint(s)),
@@ -594,7 +594,7 @@ fn unprojected_removed_and_internal_canvas_records_survive_without_resurrecting_
 #[test]
 fn compact_wire_store_raw_field_derived_text_and_extra_blobs_roundtrip() {
     let compiler = KiwiFigCompiler::new();
-    let schema = default_fig_schema();
+    let schema = try_default_fig_schema().expect("embedded fig.kiwi.bin schema");
     let budget = RequestMemoryBudget::default();
 
     let page_id = NodeId::new("page-compact");
@@ -664,6 +664,7 @@ fn compact_wire_store_raw_field_derived_text_and_extra_blobs_roundtrip() {
             }],
             glyph_blobs: vec![0],
             raw_kiwi_bytes: dt_bytes,
+            truncation_start_index: None,
         },
     );
     preserved.extra_blobs.insert(

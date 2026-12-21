@@ -19,8 +19,9 @@ use self::style_map::{
 use self::transforms::{measure_taffy_leaf, sanitize_coord, sanitize_non_neg};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    AkDesignDocument, LayoutBox, LayoutMode, NodeId, NodeKind, NodeRecord, OccurrenceId,
-    ResolvedView, SizingMode, TextData, Transform2D,
+    AkDesignDocument, LayoutBox, LayoutMode, LetterSpacing, LineHeight, NodeId, NodeKind,
+    NodeRecord, OccurrenceId, ResolvedView, SharedStyle, SizingMode, TextData, TextStyle,
+    Transform2D,
 };
 use crate::layout::bounds::{
     build_local_transform2d, compose_transform2d, compute_transformed_render_bounds,
@@ -82,6 +83,7 @@ pub fn compute_layout_with_limits(
         max_ast_depth,
         layouts: BTreeMap::new(),
         ancestors: BTreeSet::new(),
+        invalidated_nodes: None,
     };
 
     for root_id in &page.root_children {
@@ -148,6 +150,13 @@ struct ParentFlexContext {
     main_is_hug: bool,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct PreservedTextDims {
+    pub(super) width: f32,
+    pub(super) height: f32,
+    pub(super) baseline: Option<f32>,
+}
+
 struct TextLeafContext {
     text: TextData,
     authored_width: f32,
@@ -156,6 +165,7 @@ struct TextLeafContext {
     sizing_v: SizingMode,
     max_width_clamp: Option<f32>,
     max_height_clamp: Option<f32>,
+    preserved_dims: Option<PreservedTextDims>,
 }
 
 struct TaffyNodeMeta {
@@ -175,9 +185,154 @@ struct LayoutContext<'a> {
     max_ast_depth: usize,
     layouts: BTreeMap<OccurrenceId, LayoutBox>,
     ancestors: BTreeSet<OccurrenceId>,
+    invalidated_nodes: Option<BTreeSet<NodeId>>,
 }
 
 impl<'a> LayoutContext<'a> {
+    pub(super) fn parent_frame_orig_size(
+        &self,
+        occ_id: &OccurrenceId,
+        node: &NodeRecord,
+    ) -> (f32, f32) {
+        if node.kind == NodeKind::Instance {
+            let comp_id = self
+                .resolved
+                .instances
+                .get(occ_id)
+                .and_then(|inst| inst.component_id.as_ref())
+                .or(node.component_id.as_ref());
+            if let Some(comp) = comp_id
+                .and_then(|cid| self.doc.nodes.get(cid))
+                .filter(|c| c.kind == NodeKind::Component)
+            {
+                let orig_w = if comp.width.is_finite() && comp.width > 0.0 {
+                    comp.width
+                } else {
+                    node.width
+                };
+                let orig_h = if comp.height.is_finite() && comp.height > 0.0 {
+                    comp.height
+                } else {
+                    node.height
+                };
+                return (orig_w, orig_h);
+            }
+        }
+        (node.width, node.height)
+    }
+
+    pub(super) fn preserved_text_dims(
+        &mut self,
+        occ_id: &OccurrenceId,
+        source_id: &NodeId,
+        node: &NodeRecord,
+    ) -> Option<PreservedTextDims> {
+        if node.kind != NodeKind::Text {
+            return None;
+        }
+        let actual_text = node.text.as_ref()?;
+        let doc = self.doc;
+        let resolved = self.resolved;
+        let preserved = doc.preserved.as_deref()?;
+        if preserved.derived_text.is_empty() && preserved.derived_symbol_text.is_empty() {
+            return None;
+        }
+        let invalidated = self.invalidated_nodes.get_or_insert_with(|| {
+            crate::engine::cache::compute_invalidation_closure(doc, None, None).invalidated_nodes
+        });
+
+        if !preserved.derived_symbol_text.is_empty()
+            && let Some(sym_dt) = preserved.lookup_derived_symbol_text(doc, occ_id, invalidated)
+            && !sym_dt.glyphs.is_empty()
+            && let Some((w, h)) = sym_dt.effective_layout_size()
+            && symbol_text_layout_preserved(doc, resolved, occ_id, actual_text)
+        {
+            let baseline = sym_dt
+                .glyphs
+                .iter()
+                .filter_map(|g| g.position_y.filter(|y| y.is_finite() && *y >= 0.0))
+                .reduce(f32::min)
+                .map(|b| (b + 0.5).floor());
+            return Some(PreservedTextDims {
+                width: w,
+                height: h,
+                baseline,
+            });
+        }
+
+        if preserved.derived_text.is_empty() {
+            return None;
+        }
+        let raw_node = doc
+            .nodes
+            .get(source_id)
+            .or_else(|| doc.nodes.get(&node.id))?;
+        let guid = raw_node
+            .wire_guid
+            .or(node.wire_guid)
+            .or_else(|| preserved.source_to_wire.get(&raw_node.id).copied())
+            .or_else(|| preserved.source_to_wire.get(source_id).copied())
+            .or_else(|| preserved.source_to_wire.get(&node.id).copied())?;
+        let dt = preserved.derived_text.get(&guid)?;
+        if dt.glyphs.is_empty() {
+            return None;
+        }
+
+        if invalidated.contains(&raw_node.id)
+            || invalidated.contains(source_id)
+            || invalidated.contains(&node.id)
+            || invalidated.contains(&NodeId::new(occ_id.as_str()))
+        {
+            return None;
+        }
+        if let Some(src_id) = &node.source_id
+            && invalidated.contains(&NodeId::new(src_id.as_str()))
+        {
+            return None;
+        }
+
+        let raw_text = raw_node.text.as_ref()?;
+        let expected_default_style = baseline_default_text_style(raw_node, doc)?;
+        let matches_expected =
+            text_layout_matches_baseline(actual_text, raw_text, &expected_default_style);
+        let matches_raw_unbound = resolved.bindings.resolved_styles.is_empty()
+            && resolved.bindings.node_values.is_empty()
+            && text_layout_matches_baseline(actual_text, raw_text, &raw_text.default_style);
+        if !matches_expected && !matches_raw_unbound {
+            return None;
+        }
+
+        let (saved_w, saved_h) = match preserved.saved_geometry.get(&guid) {
+            Some(sg) => (
+                if sg.size_x.is_finite() && sg.size_x > 0.0 {
+                    sg.size_x
+                } else {
+                    sanitize_non_neg(node.width)
+                },
+                if sg.size_y.is_finite() && sg.size_y > 0.0 {
+                    sg.size_y
+                } else {
+                    sanitize_non_neg(node.height)
+                },
+            ),
+            None => (sanitize_non_neg(node.width), sanitize_non_neg(node.height)),
+        };
+        if saved_w <= 0.0 || saved_h <= 0.0 {
+            return None;
+        }
+        let baseline = dt
+            .glyphs
+            .iter()
+            .filter_map(|g| g.position_y.filter(|y| y.is_finite() && *y >= 0.0))
+            .reduce(f32::min)
+            .map(|b| (b + 0.5).floor());
+        Some(PreservedTextDims {
+            width: saved_w,
+            height: saved_h,
+            baseline,
+        })
+    }
+
     fn layout_standalone_node(
         &mut self,
         occ_id: &OccurrenceId,
@@ -214,6 +369,7 @@ impl<'a> LayoutContext<'a> {
             }
             let result = self.layout_manual_node(
                 &resolved_occ.occ_id,
+                &resolved_occ.source_id,
                 &resolved_occ.node,
                 &resolved_occ.children,
                 placement,
@@ -396,6 +552,8 @@ impl<'a> LayoutContext<'a> {
                 let taffy_id = if node.kind == NodeKind::Text
                     && let Some(text) = &node.text
                 {
+                    let preserved_dims =
+                        self.preserved_text_dims(occ_id, &resolved_occ.source_id, node);
                     let leaf_ctx = TextLeafContext {
                         text: text.clone(),
                         authored_width: sanitize_non_neg(node.width),
@@ -410,6 +568,7 @@ impl<'a> LayoutContext<'a> {
                             .max_height
                             .filter(|v| v.is_finite())
                             .map(|v| v.max(0.0)),
+                        preserved_dims,
                     };
                     taffy.new_leaf_with_context(style, leaf_ctx)
                 } else {
@@ -488,10 +647,11 @@ impl<'a> LayoutContext<'a> {
                 let bounds = self.extract_taffy_node(taffy, child_meta, world_ts, None)?;
                 child_render_bounds.push(bounds);
             }
+            let (orig_w, orig_h) = self.parent_frame_orig_size(&meta.occ_id, node);
             let parent_frame = ParentFrame {
                 world_ts,
-                orig_w: node.width,
-                orig_h: node.height,
+                orig_w,
+                orig_h,
                 new_w: width,
                 new_h: height,
                 depth: meta.depth + 1,
@@ -529,4 +689,150 @@ impl<'a> LayoutContext<'a> {
         self.layouts.insert(meta.occ_id.clone(), bx);
         Ok((bx.render_x, bx.render_y, bx.render_width, bx.render_height))
     }
+}
+
+fn find_doc_style<'a>(doc: &'a AkDesignDocument, name: &str) -> Option<&'a SharedStyle> {
+    if let Some(style) = doc.styles.get(name) {
+        return Some(style);
+    }
+    doc.styles
+        .values()
+        .find(|s| !s.name.is_empty() && s.name == name)
+}
+
+fn baseline_default_text_style(raw_node: &NodeRecord, doc: &AkDesignDocument) -> Option<TextStyle> {
+    let raw_text = raw_node.text.as_ref()?;
+    let mut expected = raw_text.default_style.clone();
+    let shared_ts = ["text", "text_style", "textStyle", "style"]
+        .into_iter()
+        .find_map(|k| raw_node.style_refs.get(k))
+        .and_then(|name| find_doc_style(doc, name))
+        .and_then(|s| s.text_style.as_ref())
+        .or_else(|| {
+            raw_node
+                .style_refs
+                .values()
+                .filter_map(|name| find_doc_style(doc, name))
+                .find_map(|s| s.text_style.as_ref())
+        });
+    if let Some(ts) = shared_ts {
+        if !ts.font.family.is_empty() {
+            expected.font = ts.font.clone();
+        }
+        if ts.font_size.is_finite() && ts.font_size > 0.0 {
+            expected.font_size = ts.font_size;
+        }
+        expected.line_height = ts.line_height;
+        expected.letter_spacing = ts.letter_spacing;
+        expected.text_case = ts.text_case;
+        expected.decoration = ts.decoration;
+        if !ts.opentype_features.is_empty() {
+            expected.opentype_features = ts.opentype_features.clone();
+        }
+    }
+    Some(expected)
+}
+
+fn approx_f32(a: f32, b: f32) -> bool {
+    (a - b).abs() <= 1e-4
+}
+
+fn line_height_matches(a: LineHeight, b: LineHeight) -> bool {
+    match (a, b) {
+        (LineHeight::Auto, LineHeight::Auto) => true,
+        (LineHeight::Pixels(x), LineHeight::Pixels(y))
+        | (LineHeight::Percent(x), LineHeight::Percent(y)) => approx_f32(x, y),
+        _ => false,
+    }
+}
+
+fn letter_spacing_matches(a: LetterSpacing, b: LetterSpacing) -> bool {
+    match (a, b) {
+        (LetterSpacing::Pixels(x), LetterSpacing::Pixels(y))
+        | (LetterSpacing::Percent(x), LetterSpacing::Percent(y)) => approx_f32(x, y),
+        _ => false,
+    }
+}
+
+fn text_style_layout_matches(a: &TextStyle, b: &TextStyle) -> bool {
+    a.font == b.font
+        && approx_f32(a.font_size, b.font_size)
+        && line_height_matches(a.line_height, b.line_height)
+        && letter_spacing_matches(a.letter_spacing, b.letter_spacing)
+        && a.text_case == b.text_case
+        && a.opentype_features == b.opentype_features
+}
+
+fn symbol_text_layout_preserved(
+    doc: &AkDesignDocument,
+    resolved: &ResolvedView,
+    occ_id: &OccurrenceId,
+    actual_text: &TextData,
+) -> bool {
+    if let Some(inst) = resolved.instances.get(occ_id)
+        && let Some(base_text) = inst.effective_node.text.as_ref()
+    {
+        let expected = baseline_default_text_style(&inst.effective_node, doc);
+        return expected
+            .as_ref()
+            .is_some_and(|exp| text_layout_matches_baseline(actual_text, base_text, exp))
+            || text_layout_matches_baseline(actual_text, base_text, &base_text.default_style);
+    }
+    let has_text_prop = resolved
+        .bindings
+        .node_values
+        .get(occ_id)
+        .is_some_and(|props| {
+            props.keys().any(|k| {
+                matches!(
+                    k.as_str(),
+                    "text"
+                        | "text.content"
+                        | "characters"
+                        | "text.font_size"
+                        | "font_size"
+                        | "fontSize"
+                        | "font_family"
+                        | "fontFamily"
+                        | "line_height"
+                        | "lineHeight"
+                        | "letter_spacing"
+                        | "letterSpacing"
+                )
+            })
+        });
+    if has_text_prop {
+        return false;
+    }
+    let has_text_style = resolved
+        .bindings
+        .resolved_styles
+        .get(occ_id)
+        .is_some_and(|styles| {
+            styles.iter().any(|(slot, snap)| {
+                matches!(slot.as_str(), "text" | "text_style" | "textStyle" | "style")
+                    || snap.text_style.is_some()
+            })
+        });
+    !has_text_style
+}
+
+fn text_layout_matches_baseline(
+    actual: &TextData,
+    raw: &TextData,
+    expected_default_style: &TextStyle,
+) -> bool {
+    actual.content == raw.content
+        && actual.auto_resize == raw.auto_resize
+        && actual.list_style == raw.list_style
+        && actual.max_lines == raw.max_lines
+        && approx_f32(actual.paragraph_spacing, raw.paragraph_spacing)
+        && approx_f32(actual.paragraph_indent, raw.paragraph_indent)
+        && text_style_layout_matches(&actual.default_style, expected_default_style)
+        && actual.runs.len() == raw.runs.len()
+        && actual.runs.iter().zip(raw.runs.iter()).all(|(ar, rr)| {
+            ar.start == rr.start
+                && ar.end == rr.end
+                && text_style_layout_matches(&ar.style, &rr.style)
+        })
 }

@@ -11,12 +11,23 @@ use crate::limits::MAX_POLYGON_SIDES;
 use super::svg_export;
 
 pub(crate) fn build_node_path(node: &NodeRecord, w: f32, h: f32) -> DesignResult<Option<Path>> {
+    Ok(build_node_path_checked(node, w, h)?.0)
+}
+
+pub(super) fn build_node_path_checked(
+    node: &NodeRecord,
+    w: f32,
+    h: f32,
+) -> DesignResult<(Option<Path>, bool)> {
     match node.kind {
         NodeKind::Document | NodeKind::Canvas | NodeKind::Group => {
             if w > 0.0 && h > 0.0 {
-                Ok(Rect::from_xywh(0.0, 0.0, w, h).map(PathBuilder::from_rect))
+                Ok((
+                    Rect::from_xywh(0.0, 0.0, w, h).map(PathBuilder::from_rect),
+                    false,
+                ))
             } else {
-                Ok(None)
+                Ok((None, false))
             }
         }
         NodeKind::Frame
@@ -26,33 +37,82 @@ pub(crate) fn build_node_path(node: &NodeRecord, w: f32, h: f32) -> DesignResult
         | NodeKind::Component
         | NodeKind::ComponentSet
         | NodeKind::Instance
-        | NodeKind::Image => Ok(build_rounded_rect_path(
-            w,
-            h,
-            node.corner_radii,
-            node.corner_smoothing,
+        | NodeKind::Image => Ok((
+            build_rounded_rect_path(w, h, node.corner_radii, node.corner_smoothing),
+            false,
         )),
-        NodeKind::Ellipse => Ok(build_ellipse_path(w, h, node.ellipse_arc)),
+        NodeKind::Ellipse => Ok((build_ellipse_path(w, h, node.ellipse_arc), false)),
         NodeKind::Line => {
             let mut pb = PathBuilder::new();
             pb.move_to(0.0, 0.0);
             pb.line_to(w, h);
-            Ok(pb.finish())
+            Ok((pb.finish(), false))
         }
-        NodeKind::Polygon => build_polygon_path(w, h, node.polygon_sides.unwrap_or(3)),
-        NodeKind::Star => build_star_path(
-            w,
-            h,
-            node.polygon_sides.unwrap_or(5),
-            node.star_inner_radius.unwrap_or(0.382),
-        ),
-        NodeKind::Vector => Ok(node
-            .vector
-            .as_ref()
-            .and_then(|v| build_vector_path(&v.path_commands))),
+        NodeKind::Polygon => Ok((
+            build_polygon_path(w, h, node.polygon_sides.unwrap_or(3))?,
+            false,
+        )),
+        NodeKind::Star => Ok((
+            build_star_path(
+                w,
+                h,
+                node.polygon_sides.unwrap_or(5),
+                node.star_inner_radius.unwrap_or(0.382),
+            )?,
+            false,
+        )),
+        NodeKind::Vector => {
+            let Some(v) = node.vector.as_ref() else {
+                return Ok((None, false));
+            };
+            let (path, truncated) = build_vector_path_inner(&v.path_commands);
+            Ok((
+                path.and_then(|p| scale_vector_path_for_node(node, p, w, h)),
+                truncated,
+            ))
+        }
         NodeKind::BooleanOperation | NodeKind::Text | NodeKind::TextPath | NodeKind::Icon => {
-            Ok(None)
+            Ok((None, false))
         }
+    }
+}
+
+pub(crate) fn vector_scale_transform(node: &NodeRecord, w: f32, h: f32) -> Option<Transform> {
+    if !matches!(node.kind, NodeKind::Vector | NodeKind::BooleanOperation)
+        || !node.width.is_finite()
+        || !node.height.is_finite()
+        || !w.is_finite()
+        || !h.is_finite()
+    {
+        return None;
+    }
+    let scale_x = node.width > 0.0 && w > 0.0 && (w - node.width).abs() > 1e-3;
+    let scale_y = node.height > 0.0 && h > 0.0 && (h - node.height).abs() > 1e-3;
+    if !scale_x && !scale_y {
+        return None;
+    }
+    let sx = if node.width > 0.0 && w > 0.0 {
+        w / node.width
+    } else {
+        1.0
+    };
+    let sy = if node.height > 0.0 && h > 0.0 {
+        h / node.height
+    } else {
+        1.0
+    };
+    Some(Transform::from_scale(sx, sy))
+}
+
+pub(crate) fn scale_vector_path_for_node(
+    node: &NodeRecord,
+    path: Path,
+    w: f32,
+    h: f32,
+) -> Option<Path> {
+    match vector_scale_transform(node, w, h) {
+        Some(scale_ts) => path.transform(scale_ts),
+        None => Some(path),
     }
 }
 
@@ -364,10 +424,19 @@ pub(crate) fn build_star_path(
 }
 
 pub(crate) fn build_vector_path(commands: &[String]) -> Option<Path> {
+    build_vector_path_inner(commands).0
+}
+
+pub(super) fn build_vector_path_checked(commands: &[String]) -> (Option<Path>, bool) {
+    build_vector_path_inner(commands)
+}
+
+fn build_vector_path_inner(commands: &[String]) -> (Option<Path>, bool) {
     if commands.is_empty() {
-        return None;
+        return (None, false);
     }
     let mut pb = PathBuilder::new();
+    let mut truncated = false;
     for cmd_str in commands {
         let mut cur_x = 0.0_f64;
         let mut cur_y = 0.0_f64;
@@ -378,6 +447,7 @@ pub(crate) fn build_vector_path(commands: &[String]) -> Option<Path> {
 
         for seg_res in PathParser::from(cmd_str.as_str()) {
             let Ok(seg) = seg_res else {
+                truncated = true;
                 break;
             };
             match seg {
@@ -534,7 +604,7 @@ pub(crate) fn build_vector_path(commands: &[String]) -> Option<Path> {
             }
         }
     }
-    pb.finish()
+    (pb.finish(), truncated)
 }
 
 pub(crate) fn path_to_svg_d(path: &Path) -> String {
@@ -645,4 +715,92 @@ pub(super) fn build_boolean_paint_rect_path(
         (max_y - min_y).max(1.0),
     )
     .map(PathBuilder::from_rect)
+}
+
+pub(super) enum DecodedGlyphBlob {
+    Path(Path),
+    Empty,
+    Invalid,
+}
+
+pub(super) fn decode_glyph_blob_path(raw: &[u8]) -> DecodedGlyphBlob {
+    if raw.is_empty() {
+        return DecodedGlyphBlob::Empty;
+    }
+    let mut pos = 0_usize;
+    let mut pb = PathBuilder::new();
+    let mut valid_binary = true;
+    let read_f32 = |buf: &[u8], off: &mut usize| -> Option<f32> {
+        let slice = buf.get(*off..(*off + 4))?;
+        *off += 4;
+        let v = f32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]);
+        v.is_finite().then_some(v)
+    };
+    while pos < raw.len() {
+        let cmd = raw[pos];
+        pos += 1;
+        match cmd {
+            0 => pb.close(),
+            1 => {
+                let (Some(x), Some(y)) = (read_f32(raw, &mut pos), read_f32(raw, &mut pos)) else {
+                    valid_binary = false;
+                    break;
+                };
+                pb.move_to(x, y);
+            }
+            2 => {
+                let (Some(x), Some(y)) = (read_f32(raw, &mut pos), read_f32(raw, &mut pos)) else {
+                    valid_binary = false;
+                    break;
+                };
+                pb.line_to(x, y);
+            }
+            3 => {
+                let (Some(x1), Some(y1), Some(x), Some(y)) = (
+                    read_f32(raw, &mut pos),
+                    read_f32(raw, &mut pos),
+                    read_f32(raw, &mut pos),
+                    read_f32(raw, &mut pos),
+                ) else {
+                    valid_binary = false;
+                    break;
+                };
+                pb.quad_to(x1, y1, x, y);
+            }
+            4 => {
+                let (Some(x1), Some(y1), Some(x2), Some(y2), Some(x), Some(y)) = (
+                    read_f32(raw, &mut pos),
+                    read_f32(raw, &mut pos),
+                    read_f32(raw, &mut pos),
+                    read_f32(raw, &mut pos),
+                    read_f32(raw, &mut pos),
+                    read_f32(raw, &mut pos),
+                ) else {
+                    valid_binary = false;
+                    break;
+                };
+                pb.cubic_to(x1, y1, x2, y2, x, y);
+            }
+            _ => {
+                valid_binary = false;
+                break;
+            }
+        }
+    }
+    if valid_binary {
+        return match pb.finish() {
+            Some(path) => DecodedGlyphBlob::Path(path),
+            None => DecodedGlyphBlob::Empty,
+        };
+    }
+    let Ok(svg_str) = std::str::from_utf8(raw) else {
+        return DecodedGlyphBlob::Invalid;
+    };
+    if svg_str.trim().is_empty() {
+        return DecodedGlyphBlob::Empty;
+    }
+    match build_vector_path(&[svg_str.to_owned()]) {
+        Some(path) => DecodedGlyphBlob::Path(path),
+        None => DecodedGlyphBlob::Invalid,
+    }
 }

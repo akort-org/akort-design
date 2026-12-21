@@ -1,5 +1,6 @@
 mod blob_table;
 mod compile_pass;
+mod component_props;
 mod effects;
 mod geometry;
 mod import_pass;
@@ -154,6 +155,8 @@ const MODELED_NODE_CHANGE_FIELDS: &[&str] = &[
     "symbolData",
     "isStateGroup",
     "componentPropDefs",
+    "componentPropRefs",
+    "componentPropAssignments",
     "styleType",
     "styleIdForFill",
     "styleIdForStrokeFill",

@@ -209,12 +209,17 @@ pub(crate) fn node_uses_tokens_or_styles(node: &NodeRecord) -> bool {
         return true;
     }
     node.instance_overrides.iter().any(|ov| match &ov.value {
-        OverrideValue::Fills(paints) => paints.iter().any(paint_uses_token),
+        OverrideValue::Fills(paints) | OverrideValue::StrokePaints(paints) => {
+            paints.iter().any(paint_uses_token)
+        }
         OverrideValue::Text(_)
         | OverrideValue::Icon(_)
         | OverrideValue::ImageAsset(_)
         | OverrideValue::Visible(_)
-        | OverrideValue::Property(_) => false,
+        | OverrideValue::Property(_)
+        | OverrideValue::ComponentSwap(_)
+        | OverrideValue::Opacity(_)
+        | OverrideValue::Size { .. } => false,
     })
 }
 

@@ -439,8 +439,22 @@ fn traverse_emitted_subtree<'a>(
                         1usize.saturating_add(max_paints_raw_depth(paints))
                     }
                 }
+                OverrideValue::StrokePaints(paints) => {
+                    if paints.is_empty() || (paints.len() == 1 && is_inline_solid_paint(&paints[0]))
+                    {
+                        0
+                    } else {
+                        1usize.saturating_add(max_paints_raw_depth(paints))
+                    }
+                }
                 OverrideValue::Property(v) => json_nesting_depth(v),
-                _ => 0,
+                OverrideValue::Text(_)
+                | OverrideValue::Icon(_)
+                | OverrideValue::ImageAsset(_)
+                | OverrideValue::Visible(_)
+                | OverrideValue::ComponentSwap(_)
+                | OverrideValue::Opacity(_)
+                | OverrideValue::Size { .. } => 0,
             });
         }
         *max_depth = (*max_depth).max(depth.saturating_add(extra));

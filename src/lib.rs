@@ -1,4 +1,22 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_types,
+        clippy::disallowed_methods,
+        clippy::disallowed_macros,
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::todo,
+        clippy::unimplemented,
+        clippy::dbg_macro,
+        clippy::exit,
+        clippy::mem_forget,
+        clippy::print_stdout,
+        clippy::print_stderr,
+    )
+)]
 
 pub mod error;
 pub mod fixtures;

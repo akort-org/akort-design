@@ -2,13 +2,17 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    AkDesignDocument, ExpandedInstance, NodeId, NodeKind, OccurrenceId, ResolvedBindings,
-    ResolvedStyleSnapshot, ResolvedTokens, ThemeOverlay, VariableValue,
+    AkDesignDocument, CapabilityDiagnostic, ExpandedInstance, NodeId, NodeKind, OccurrenceId,
+    OverrideValue, ResolvedBindings, ResolvedStyleSnapshot, ResolvedTokens, ThemeOverlay,
+    VariableValue,
 };
 use crate::limits::DesignLimits;
+use crate::scene::tree::{
+    is_fill_binding_field, is_fill_style_key, is_stroke_binding_field, is_stroke_style_key,
+};
 
 use super::overlay::{apply_mode_map, find_style, resolve_mode_id};
-use super::{ResolveCtx, ResolvedSharedStyle};
+use super::{DiagSink, ResolveCtx, ResolvedSharedStyle};
 
 pub fn effective_modes_for_node(
     doc: &AkDesignDocument,
@@ -254,20 +258,57 @@ fn effective_modes_for_occurrence(
     Ok(modes)
 }
 
+fn dedup_diagnostics(diagnostics: Vec<CapabilityDiagnostic>) -> Vec<CapabilityDiagnostic> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::with_capacity(diagnostics.len());
+    for diag in diagnostics {
+        if seen.insert((
+            diag.code.clone(),
+            diag.node_id.clone(),
+            diag.message.clone(),
+        )) {
+            out.push(diag);
+        }
+    }
+    out
+}
+
 pub fn resolve_view_bindings(
     doc: &AkDesignDocument,
     instances: &BTreeMap<OccurrenceId, ExpandedInstance>,
     overlay: Option<&ThemeOverlay>,
 ) -> DesignResult<(ResolvedTokens, ResolvedBindings)> {
+    let (tokens, bindings, _diagnostics) =
+        resolve_view_bindings_with_diagnostics(doc, instances, overlay)?;
+    Ok((tokens, bindings))
+}
+
+pub fn resolve_view_bindings_with_diagnostics(
+    doc: &AkDesignDocument,
+    instances: &BTreeMap<OccurrenceId, ExpandedInstance>,
+    overlay: Option<&ThemeOverlay>,
+) -> DesignResult<(ResolvedTokens, ResolvedBindings, Vec<CapabilityDiagnostic>)> {
     let ctx = ResolveCtx::new(doc, overlay)?;
     let global_modes = build_global_active_modes(doc, overlay)?;
     let parent_map = build_parent_map(doc);
+    let mut diagnostics = Vec::new();
 
     let mut values = BTreeMap::new();
-    for (col_key, col) in &doc.collections {
-        for var_name in col.variables.keys() {
-            let val = ctx.resolve_variable(col_key, var_name, &global_modes)?;
-            values.insert(format!("{col_key}.{var_name}"), val);
+    {
+        let mut sink = DiagSink {
+            node_id: None,
+            out: &mut diagnostics,
+        };
+        for (col_key, col) in &doc.collections {
+            for var_name in col.variables.keys() {
+                let val = ctx.resolve_variable_with_diag(
+                    col_key,
+                    var_name,
+                    &global_modes,
+                    Some(&mut sink),
+                )?;
+                values.insert(format!("{col_key}.{var_name}"), val);
+            }
         }
     }
 
@@ -278,11 +319,16 @@ pub fn resolve_view_bindings(
     for (occ_id, inst) in instances {
         let occ_modes =
             effective_modes_for_occurrence(doc, occ_id, instances, overlay, &parent_map)?;
-        let (props, style_snaps) = ctx.resolve_node_bindings(
+        let mut sink = DiagSink {
+            node_id: Some(occ_id.as_str()),
+            out: &mut diagnostics,
+        };
+        let (props, style_snaps) = ctx.resolve_node_bindings_with_diag(
             &inst.effective_node,
             &occ_modes,
             &mut used_tokens,
             &mut used_styles,
+            Some(&mut sink),
         )?;
         if !props.is_empty() {
             node_values.insert(occ_id.clone(), props);
@@ -302,7 +348,11 @@ pub fn resolve_view_bindings(
         resolved_styles,
     };
     resolved_bindings.normalize();
-    Ok((resolved_tokens, resolved_bindings))
+    Ok((
+        resolved_tokens,
+        resolved_bindings,
+        dedup_diagnostics(diagnostics),
+    ))
 }
 
 pub fn resolve_document_bindings(
@@ -364,6 +414,35 @@ pub fn resolve_document_bindings_with_limits(
                 &mut visited_count,
                 limits.max_nodes,
             )?;
+            for ov in &node.instance_overrides {
+                let (clear_fills, clear_strokes) = match &ov.value {
+                    OverrideValue::Fills(_) => (true, false),
+                    OverrideValue::StrokePaints(_) => (false, true),
+                    _ => continue,
+                };
+                if ov.target_path.is_empty() || ov.target_path.contains("@prop:") {
+                    continue;
+                }
+                let target_occ = occ_id.child(&ov.target_path);
+                if let Some(styles) = resolved_styles.get_mut(&target_occ) {
+                    styles.retain(|k, _| {
+                        (!clear_fills || !is_fill_style_key(k))
+                            && (!clear_strokes || !is_stroke_style_key(k))
+                    });
+                    if styles.is_empty() {
+                        resolved_styles.remove(&target_occ);
+                    }
+                }
+                if let Some(props) = node_values.get_mut(&target_occ) {
+                    props.retain(|k, _| {
+                        (!clear_fills || !is_fill_binding_field(k))
+                            && (!clear_strokes || !is_stroke_binding_field(k))
+                    });
+                    if props.is_empty() {
+                        node_values.remove(&target_occ);
+                    }
+                }
+            }
         }
     }
 

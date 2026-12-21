@@ -11,7 +11,7 @@ use crate::ir::{
 };
 use crate::kiwi::schema_table::{
     KiwiDefKind, KiwiFieldType, KiwiSchema, KiwiValue, MAX_KIWI_DEPTH, SchemaTranscodeError,
-    decode_binary_schema_with_limits, decode_message_exact_with_limits, default_fig_schema,
+    decode_binary_schema_with_limits, decode_message_exact_with_limits, try_default_fig_schema,
     try_transcode_value_between_schemas_with_budget,
 };
 use crate::kiwi::stream::{
@@ -47,7 +47,7 @@ pub(super) fn resolve_schema(
     limits: &DesignLimits,
 ) -> DesignResult<ResolvedSchema> {
     if schema_blob.is_empty() {
-        Ok(ResolvedSchema::Static(default_fig_schema()))
+        Ok(ResolvedSchema::Static(try_default_fig_schema()?))
     } else {
         let (schema, _reservation) = decode_binary_schema_with_limits(schema_blob, budget, limits)?;
         Ok(ResolvedSchema::Owned {
@@ -616,7 +616,7 @@ pub(super) fn remap_theirs_branch_blobs(
             .transpose()?;
         let schema = match resolved_schema.as_ref() {
             Some(s) => s.as_schema(),
-            None => default_fig_schema(),
+            None => try_default_fig_schema()?,
         };
         for dt in preserved.derived_text.values_mut() {
             let _ = remap_derived_text_blobs(schema, dt, theirs_blob_remap, budget, limits)?;

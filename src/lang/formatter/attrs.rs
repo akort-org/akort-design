@@ -166,6 +166,12 @@ pub(super) fn format_node_body_directives(
     for prop in node.component_props.values() {
         format_component_prop(out, prop, child_indent);
     }
+    for (field, def_id) in &node.component_prop_refs {
+        push_indent(out, child_indent);
+        out.push_str("prop-ref ");
+        write_ident_or_string(out, field);
+        let _ = writeln!(out, "=\"{}\"", escape_str(def_id));
+    }
     for ov in &node.instance_overrides {
         format_instance_override(out, ov, child_indent);
     }
@@ -498,6 +504,31 @@ fn format_instance_override(out: &mut String, ov: &InstanceOverride, indent: usi
             out.push_str(" prop=");
             format_property_value(out, val);
             out.push('\n');
+        }
+        OverrideValue::ComponentSwap(id) => {
+            let _ = writeln!(out, " component=\"{}\"", escape_str(id.as_str()));
+        }
+        OverrideValue::StrokePaints(paints) => {
+            if paints.is_empty() {
+                out.push_str(" stroke-paints=[]\n");
+            } else if paints.len() == 1
+                && let Some(inline) = inline_solid_paint(&paints[0])
+            {
+                let _ = writeln!(out, " stroke={inline}");
+            } else {
+                out.push_str(" stroke-paints {\n");
+                for p in paints {
+                    format_fill_directive(out, p, indent + 1);
+                }
+                push_indent(out, indent);
+                out.push_str("}\n");
+            }
+        }
+        OverrideValue::Opacity(o) => {
+            let _ = writeln!(out, " opacity={}", fmt_f32(*o));
+        }
+        OverrideValue::Size { width, height } => {
+            let _ = writeln!(out, " size=[{}, {}]", fmt_f32(*width), fmt_f32(*height));
         }
     }
 }

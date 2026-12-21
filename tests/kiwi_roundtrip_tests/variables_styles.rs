@@ -7,8 +7,8 @@ use akort_design::ir::{
 };
 use akort_design::kiwi::{
     KiwiFigCompiler, KiwiValue, WireStoreReader, build_compact_wire_store, decode_binary_schema,
-    decode_fig_container, decode_message, decode_message_exact, default_fig_schema,
-    encode_message_strict, read_zip_archive,
+    decode_fig_container, decode_message, decode_message_exact, encode_message_strict,
+    read_zip_archive, try_default_fig_schema,
 };
 use akort_design::limits::{DesignLimits, RequestMemoryBudget};
 use akort_design::split_io::populate_baseline_digests;
@@ -563,7 +563,9 @@ fn moving_node_across_pages_reordering_siblings_and_dot_token_normalization() {
     {
         let preserved = rt1.preserved.as_mut().expect("preserved");
         let schema = if preserved.schema_blob.is_empty() {
-            default_fig_schema().clone()
+            try_default_fig_schema()
+                .expect("embedded fig.kiwi.bin schema")
+                .clone()
         } else {
             decode_binary_schema(&preserved.schema_blob).expect("decode preserved schema")
         };

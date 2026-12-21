@@ -7,8 +7,8 @@ use akort_design::ir::{
 };
 use akort_design::kiwi::{
     KiwiField, KiwiFieldType, KiwiSchema, KiwiValue, WireStoreReader, compile_fig,
-    compile_fig_with_budget, default_fig_schema, encode_binary_schema, import_fig,
-    import_fig_with_budget,
+    compile_fig_with_budget, encode_binary_schema, import_fig, import_fig_with_budget,
+    try_default_fig_schema,
 };
 use akort_design::limits::{DesignLimits, RequestMemoryBudget};
 use akort_design::vcs::{merge_scenes, merge_scenes_with_budget, validate_document_invariants};
@@ -136,7 +136,7 @@ fn decode_wire_node(
 
 #[test]
 fn merge_remaps_non_colliding_branch_guids_and_colliding_page_guids() {
-    let schema = default_fig_schema();
+    let schema = try_default_fig_schema().expect("embedded fig.kiwi.bin schema");
     let nc_dash = kv_frame((1, 1), "Dashboard", (0, 1));
     let mut base = sample_base_document();
     base.nodes
@@ -262,7 +262,9 @@ fn merge_remaps_non_colliding_branch_guids_and_colliding_page_guids() {
 
 #[test]
 fn merge_mixed_schema_source_only_field_emits_wire_schema_conflict() {
-    let dst_schema = default_fig_schema().clone();
+    let dst_schema = try_default_fig_schema()
+        .expect("embedded fig.kiwi.bin schema")
+        .clone();
     let mut src_schema = dst_schema.clone();
     add_str_field(&mut src_schema, "NodeChange", "srcOnlyNote", 9999);
     let n1 = kv_frame((1, 1), "n1", (0, 1));
@@ -298,7 +300,9 @@ fn merge_mixed_schema_source_only_field_emits_wire_schema_conflict() {
 
 #[test]
 fn merge_mixed_schema_enum_discriminant_remap_and_missing_variant_conflict() {
-    let dst_schema = default_fig_schema().clone();
+    let dst_schema = try_default_fig_schema()
+        .expect("embedded fig.kiwi.bin schema")
+        .clone();
     let dst_frame = dst_schema.enum_value("NodeType", "FRAME").expect("FRAME");
     let dst_ellipse = dst_schema
         .enum_value("NodeType", "ELLIPSE")
@@ -346,7 +350,7 @@ fn merge_mixed_schema_enum_discriminant_remap_and_missing_variant_conflict() {
 
 #[test]
 fn merge_guid_remint_binary_wire_store_drops_stale_without_corrupting_survivors() {
-    let schema = default_fig_schema();
+    let schema = try_default_fig_schema().expect("embedded fig.kiwi.bin schema");
     let n1 = kv_frame((1, 1), "n1", (0, 1));
     let base = build_wire_doc(schema, std::slice::from_ref(&n1), &[]);
     let ours = build_wire_doc(
@@ -386,7 +390,7 @@ fn merge_guid_remint_binary_wire_store_drops_stale_without_corrupting_survivors(
 
 #[test]
 fn merge_duplicate_guid_and_removed_tombstone_preserves_order() {
-    let schema = default_fig_schema();
+    let schema = try_default_fig_schema().expect("embedded fig.kiwi.bin schema");
     let n1 = kv_frame((1, 1), "n1", (0, 1));
     let base = build_wire_doc(schema, std::slice::from_ref(&n1), &[]);
     let ours = build_wire_doc(

@@ -8,7 +8,7 @@ use tiny_skia::{
 };
 
 use crate::error::{DesignError, DesignResult};
-use crate::ir::{CapabilityDiagnostic, EffectKind, NodeRecord, RgbaImage};
+use crate::ir::{AkDesignDocument, CapabilityDiagnostic, EffectKind, NodeRecord, RgbaImage};
 use crate::layout::ResolvedOccurrence;
 use crate::limits::{
     MAX_IMAGE_DECODED_BYTES, MAX_RENDER_EDGE, MAX_RENDER_PIXELS, MemoryReservation,
@@ -24,6 +24,132 @@ use super::{RasterOptions, RasterOutput, RenderSession};
 
 pub const MAX_SURFACE_BYTES: usize = (MAX_RENDER_PIXELS as usize) * 4;
 pub const MAX_DECODED_IMAGE_BUFFER_BYTES: usize = MAX_IMAGE_DECODED_BYTES;
+const SS_BAND_CAP_BYTES: usize = 6 * 1024 * 1024;
+pub(super) const SS_MAX_PAD_PX: u32 = 64;
+const SS_MIN_BAND_H: u32 = 16;
+
+pub(super) enum SupersamplePlan {
+    Inactive,
+    BudgetFallback {
+        available_bytes: usize,
+        required_bytes: usize,
+    },
+    Active {
+        ss_w: u32,
+        scratch_h: u32,
+        band_h: u32,
+        pad: u32,
+        multi_band: bool,
+    },
+}
+
+pub(super) fn plan_banded_supersample(
+    doc: &AkDesignDocument,
+    budget: &RequestMemoryBudget,
+    px_w: u32,
+    px_h: u32,
+    scale: f32,
+) -> SupersamplePlan {
+    if scale > 2.0 || px_w == 0 || px_h == 0 || px_w.saturating_mul(2) > MAX_RENDER_EDGE {
+        return SupersamplePlan::Inactive;
+    }
+    let pad = super::compute_supersample_halo_pad(doc, scale);
+    let ss_w = px_w.saturating_mul(2);
+    let row_bytes = (ss_w as usize).saturating_mul(4);
+    let min_ss_h = pad
+        .saturating_mul(2)
+        .saturating_add(SS_MIN_BAND_H)
+        .saturating_mul(2);
+    let canvas_bytes = (px_w as usize)
+        .saturating_mul(px_h as usize)
+        .saturating_mul(4);
+    let min_band_bytes = row_bytes.saturating_mul(min_ss_h as usize);
+    let proportional_cap = (canvas_bytes / 2)
+        .max(min_band_bytes.saturating_mul(2))
+        .max(256 * 1024);
+    let available = budget.remaining_bytes() / 2;
+    let cap = SS_BAND_CAP_BYTES.min(proportional_cap).min(available);
+    let max_ss_h = (cap / row_bytes)
+        .min((MAX_RENDER_PIXELS / u64::from(ss_w)) as usize)
+        .min(MAX_RENDER_EDGE as usize) as u32;
+
+    if let Some(full_ss_h) = px_h.checked_mul(2)
+        && full_ss_h <= max_ss_h
+    {
+        return SupersamplePlan::Active {
+            ss_w,
+            scratch_h: full_ss_h,
+            band_h: px_h,
+            pad: 0,
+            multi_band: false,
+        };
+    }
+
+    if max_ss_h < min_ss_h {
+        let needed_ss_h = px_h.saturating_mul(2).min(min_ss_h);
+        return SupersamplePlan::BudgetFallback {
+            available_bytes: available,
+            required_bytes: row_bytes.saturating_mul(needed_ss_h as usize),
+        };
+    }
+
+    let band_h = (max_ss_h / 2)
+        .saturating_sub(pad.saturating_mul(2))
+        .min(px_h)
+        .max(SS_MIN_BAND_H);
+    let scratch_h = band_h
+        .saturating_add(pad.saturating_mul(2))
+        .min(px_h)
+        .saturating_mul(2);
+    SupersamplePlan::Active {
+        ss_w,
+        scratch_h,
+        band_h,
+        pad,
+        multi_band: band_h < px_h,
+    }
+}
+
+pub(super) fn downsample_2x_band_into_canvas(
+    band: &Pixmap,
+    canvas: &mut Pixmap,
+    src_y_offset_px: u32,
+    dst_y0: u32,
+    out_rows: u32,
+) {
+    let dst_w = canvas.width() as usize;
+    let src_w = band.width() as usize;
+    let src_start_row = (src_y_offset_px as usize).saturating_mul(2);
+    let dst_start_row = dst_y0 as usize;
+    let rows = out_rows as usize;
+    if src_w != dst_w.saturating_mul(2)
+        || src_start_row.saturating_add(rows.saturating_mul(2)) > band.height() as usize
+        || dst_start_row.saturating_add(rows) > canvas.height() as usize
+    {
+        return;
+    }
+    let avg4 = |a: u8, b: u8, c: u8, d: u8| -> u8 {
+        ((u16::from(a) + u16::from(b) + u16::from(c) + u16::from(d) + 2) >> 2) as u8
+    };
+    let src_pixels = band.pixels();
+    let dst_pixels = canvas.pixels_mut();
+    for dy in 0..rows {
+        let s_row0 = (src_start_row + dy * 2) * src_w;
+        let s_row1 = s_row0 + src_w;
+        let d_row = (dst_start_row + dy) * dst_w;
+        for dx in 0..dst_w {
+            let sx = dx * 2;
+            let (p00, p10) = (src_pixels[s_row0 + sx], src_pixels[s_row0 + sx + 1]);
+            let (p01, p11) = (src_pixels[s_row1 + sx], src_pixels[s_row1 + sx + 1]);
+            let a = avg4(p00.alpha(), p10.alpha(), p01.alpha(), p11.alpha());
+            let r = avg4(p00.red(), p10.red(), p01.red(), p11.red()).min(a);
+            let g = avg4(p00.green(), p10.green(), p01.green(), p11.green()).min(a);
+            let b = avg4(p00.blue(), p10.blue(), p01.blue(), p11.blue()).min(a);
+            dst_pixels[d_row + dx] = PremultipliedColorU8::from_rgba(r, g, b, a)
+                .unwrap_or(PremultipliedColorU8::TRANSPARENT);
+        }
+    }
+}
 
 pub(crate) fn alloc_budgeted_pixmap(
     budget: &RequestMemoryBudget,
@@ -366,6 +492,62 @@ pub(super) fn lerp_premul_pixel(
 }
 
 impl<'a> RenderSession<'a> {
+    pub(super) fn should_cull_occurrence_for_band(
+        &self,
+        occ: &ResolvedOccurrence<'_>,
+        override_world_ts: Option<Transform>,
+        clip_mask: Option<&Mask>,
+        target_height: u32,
+    ) -> bool {
+        if !self.band_cull_active || override_world_ts.is_some() || clip_mask.is_some() {
+            return false;
+        }
+        let Some(bx) = self.rasterizer.resolved.layout.get(&occ.occ_id) else {
+            return false;
+        };
+        if !bx.render_x.is_finite()
+            || !bx.render_y.is_finite()
+            || !bx.render_width.is_finite()
+            || !bx.render_height.is_finite()
+            || (bx.render_width <= 0.0 && bx.render_height <= 0.0)
+        {
+            return false;
+        }
+        let mut visited = BTreeSet::new();
+        if subtree_has_unbounded_ink(
+            self.rasterizer.doc,
+            self.rasterizer.resolved,
+            occ,
+            &mut visited,
+        ) {
+            return false;
+        }
+        let corners = [
+            Point::from_xy(bx.render_x, bx.render_y),
+            Point::from_xy(bx.render_x + bx.render_width, bx.render_y),
+            Point::from_xy(
+                bx.render_x + bx.render_width,
+                bx.render_y + bx.render_height,
+            ),
+            Point::from_xy(bx.render_x, bx.render_y + bx.render_height),
+        ];
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for mut pt in corners {
+            self.viewport_ts.map_point(&mut pt);
+            if !pt.y.is_finite() {
+                return false;
+            }
+            min_y = min_y.min(pt.y);
+            max_y = max_y.max(pt.y);
+        }
+        let pad_px = 64.0 * self.scale;
+        if !pad_px.is_finite() {
+            return false;
+        }
+        (max_y + pad_px) < 0.0 || (min_y - pad_px) > target_height as f32
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn compute_pass_through_roi(
         &self,

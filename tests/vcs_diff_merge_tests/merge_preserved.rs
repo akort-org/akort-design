@@ -6,7 +6,8 @@ use akort_design::ir::{
 };
 use akort_design::kiwi::{
     KiwiSchema, KiwiValue, WireMessageSplicer, decode_message_exact_with_limits,
-    default_fig_schema, encode_binary_schema, encode_field_with_budget, encode_message_with_budget,
+    encode_binary_schema, encode_field_with_budget, encode_message_with_budget,
+    try_default_fig_schema,
 };
 use akort_design::limits::{DesignLimits, RequestMemoryBudget};
 use akort_design::vcs::{MergeResult, merge_scenes, validate_document_invariants};
@@ -106,6 +107,7 @@ fn make_derived_text_data(schema: &KiwiSchema, commands_blob: u32) -> DerivedTex
         }],
         glyph_blobs: vec![commands_blob],
         raw_kiwi_bytes,
+        truncation_start_index: None,
     }
 }
 
@@ -113,7 +115,10 @@ fn base_with_extra_blob(version: u32, sha: &str, b64: &str) -> AkDesignDocument 
     let mut base = sample_base_document();
     base.preserved = Some(
         PreservedFigData {
-            schema_blob: encode_binary_schema(default_fig_schema()).expect("encode schema"),
+            schema_blob: encode_binary_schema(
+                try_default_fig_schema().expect("embedded fig.kiwi.bin schema"),
+            )
+            .expect("encode schema"),
             container_version: version,
             color_profile: DocumentColorProfile::Srgb,
             extra_blobs: BTreeMap::from([(0, raw_blob(0, sha, b64))]),
@@ -166,7 +171,7 @@ pub(crate) fn has_conflict(merged: &MergeResult, node_id: &str, property: &str) 
 
 #[test]
 fn merge_two_sided_preserves_fig_data_envelope() {
-    let schema = default_fig_schema();
+    let schema = try_default_fig_schema().expect("embedded fig.kiwi.bin schema");
     let schema_blob = encode_binary_schema(schema).expect("encode schema");
     let nc_dash = kv_frame((1, 1), "Dashboard", (0, 1));
     let nc_header = kv_frame((1, 2), "Header", (1, 1));
@@ -380,7 +385,7 @@ fn merge_two_sided_preserves_fig_data_envelope() {
 
 #[test]
 fn merge_reconciles_colliding_blob_indices_across_branches() {
-    let schema = default_fig_schema();
+    let schema = try_default_fig_schema().expect("embedded fig.kiwi.bin schema");
     let base = base_with_extra_blob(21, "sha-base-0", "AAAA");
 
     let mut ours = base.clone();
@@ -476,7 +481,7 @@ fn merge_reconciles_colliding_blob_indices_across_branches() {
 
 #[test]
 fn merge_same_vector_colliding_blob_index_emits_conflict_and_preserves_both_blobs() {
-    let schema = default_fig_schema();
+    let schema = try_default_fig_schema().expect("embedded fig.kiwi.bin schema");
     let mut base = base_with_extra_blob(21, "sha-base-0", "AAAA");
     add_vector_child(
         &mut base,

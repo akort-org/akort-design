@@ -411,7 +411,7 @@ pub(super) fn node_references_invalidated_resource(
     if node.instance_overrides.iter().any(|ov| {
         matches!(
             &ov.value,
-            OverrideValue::Fills(paints)
+            OverrideValue::Fills(paints) | OverrideValue::StrokePaints(paints)
                 if paints
                     .iter()
                     .any(|paint| paint_references_invalidated_token(paint, ctx))

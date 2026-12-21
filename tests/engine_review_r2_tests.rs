@@ -12,8 +12,8 @@ use akort_design::fs::{DirEntryMeta, FileDigest, JailedFs, WorkspaceFs};
 use akort_design::ir::*;
 use akort_design::kiwi::{
     KiwiValue, WireMessageSplicer, WireStoreReader, decode_binary_schema, decode_fig_container,
-    decode_message, default_fig_schema, encode_message, import_fig, is_zip_archive,
-    kiwi_to_property, read_zip_archive,
+    decode_message, encode_message, import_fig, is_zip_archive, kiwi_to_property, read_zip_archive,
+    try_default_fig_schema,
 };
 use akort_design::lang::AkDesignParser;
 use akort_design::limits::{
@@ -440,7 +440,7 @@ fn f169_sidecar_invalidation_updates_dependent_geometry_and_preserves_untouched_
         (!pres.schema_blob.is_empty()).then(|| decode_binary_schema(&pres.schema_blob).unwrap());
     let schema = match owned_schema.as_ref() {
         Some(s) => s,
-        None => default_fig_schema(),
+        None => try_default_fig_schema().expect("embedded fig.kiwi.bin schema"),
     };
     let sentinel_layout = KiwiValue::Object(BTreeMap::from([
         ("x".to_owned(), KiwiValue::Float(77.5)),
@@ -454,6 +454,7 @@ fn f169_sidecar_invalidation_updates_dependent_geometry_and_preserves_untouched_
         glyphs: Vec::new(),
         glyph_blobs: Vec::new(),
         raw_kiwi_bytes: encode_message(schema, "DerivedTextData", &sentinel_dt).unwrap(),
+        truncation_start_index: None,
     };
     if !pres.wire_store.is_empty() {
         let budget = Rmb::default();

@@ -2,18 +2,22 @@ use tiny_skia::{FillRule, FilterQuality, Mask, Path, PathSegment, Pixmap, Pixmap
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    BlendMode, CapabilityDiagnostic, EffectKind, NodeId, NodeKind, NodeRecord, OccurrenceId, Paint,
-    PaintKind, StrokeAlign,
+    BlendMode, CapabilityDiagnostic, CornerRadii, EffectKind, NodeId, NodeKind, NodeRecord,
+    OccurrenceId, Paint, PaintKind, StrokeAlign,
 };
 use crate::layout::resolve_occurrence;
 
 use super::effects::clamp_effect_sigma;
+use super::geometry::{
+    build_vector_path_checked, scale_vector_path_for_node, vector_scale_transform,
+};
 use super::images::collect_node_paint_diagnostics;
 use super::masks::intersect_mask_in_place;
 use super::surface::lerp_premul_pixel;
+use super::text_render::PreservedTextDraw;
 use super::{
-    MemoryReservation, RenderSession, build_node_path, build_vector_path, fill_rule_from_str,
-    paint, resolve_fill_rule, resolve_occurrence_box,
+    MemoryReservation, RenderSession, build_rounded_rect_path, fill_rule_from_str, paint,
+    resolve_fill_rule, resolve_occurrence_box,
 };
 
 impl<'a> RenderSession<'a> {
@@ -38,6 +42,14 @@ impl<'a> RenderSession<'a> {
         };
         let node = resolved_occ.node.as_ref();
         if !node.visible || node.opacity <= 0.0 {
+            return Ok(());
+        }
+        if self.should_cull_occurrence_for_band(
+            &resolved_occ,
+            override_world_ts,
+            clip_mask,
+            target.height(),
+        ) {
             return Ok(());
         }
 
@@ -317,7 +329,7 @@ impl<'a> RenderSession<'a> {
             );
         }
 
-        let shape_path = build_node_path(node, w, h)?;
+        let shape_path = self.build_node_path_for_session(node, w, h)?;
         let fill_rule = resolve_fill_rule(node);
 
         if let Some(path) = &shape_path {
@@ -327,10 +339,21 @@ impl<'a> RenderSession<'a> {
         match node.kind {
             NodeKind::Text => {
                 collect_node_paint_diagnostics(node, true, true, &mut self.diagnostics);
-                let rendered_saved = self.is_saved_text_glyphs_valid(occ_id, source_id, node)
-                    && self.render_prepared_text_glyphs(
-                        target, occ_id, source_id, node, w, h, world_ts, clip_mask,
-                    )?;
+                let saved_valid = self.is_saved_text_glyphs_valid(occ_id, source_id, node);
+                let preserved_ctx = PreservedTextDraw {
+                    occ_id,
+                    source_id,
+                    node,
+                    w,
+                    h,
+                    world_ts,
+                    clip_mask,
+                };
+                let rendered_saved = saved_valid
+                    && (self.render_preserved_derived_text_glyphs(target, &preserved_ctx)?
+                        || self.render_prepared_text_glyphs(
+                            target, occ_id, source_id, node, w, h, world_ts, clip_mask,
+                        )?);
                 if !rendered_saved && let Some(text) = &node.text {
                     self.render_text(target, node, text, w, h, world_ts, clip_mask)?;
                 }
@@ -338,9 +361,17 @@ impl<'a> RenderSession<'a> {
             NodeKind::TextPath => {
                 collect_node_paint_diagnostics(node, true, true, &mut self.diagnostics);
                 let saved_valid = self.is_saved_text_glyphs_valid(occ_id, source_id, node);
+                let preserved_ctx = PreservedTextDraw {
+                    occ_id,
+                    source_id,
+                    node,
+                    w,
+                    h,
+                    world_ts,
+                    clip_mask,
+                };
                 let rendered_saved = saved_valid
-                    && (self
-                        .render_preserved_text_path_glyphs(target, node, world_ts, clip_mask)?
+                    && (self.render_preserved_derived_text_glyphs(target, &preserved_ctx)?
                         || self.render_prepared_text_glyphs(
                             target, occ_id, source_id, node, w, h, world_ts, clip_mask,
                         )?);
@@ -360,29 +391,50 @@ impl<'a> RenderSession<'a> {
                 self.render_icon(target, node, w, h, world_ts, clip_mask)?;
             }
             _ => {
-                let mut baked_stroke_paths: Option<Vec<(Path, FillRule)>> = if node.kind
-                    == NodeKind::Vector
-                    && let Some(vec_data) = node.vector.as_ref()
-                    && !vec_data.baked_stroke_paths.is_empty()
-                {
-                    let paths: Vec<(Path, FillRule)> = vec_data
-                        .baked_stroke_paths
+                // Re-stroke resized vectors from their vectorNetworkBlob centerline so stroke.weight stays unscaled.
+                let resized_vector_stroke_path = if node.kind == NodeKind::Vector
+                    && let Some(scale_ts) = vector_scale_transform(node, w, h)
+                    && node
+                        .strokes
                         .iter()
-                        .enumerate()
-                        .filter_map(|(i, cmd)| {
+                        .any(|s| s.paint.visible && s.paint.opacity > 0.0 && s.weight > 0.0)
+                    && let Some(net_idx) = node.vector.as_ref().and_then(|v| v.network_blob_index)
+                {
+                    self.decode_resized_vector_stroke_path(
+                        node, source_id, net_idx, w, h, scale_ts,
+                    )?
+                } else {
+                    None
+                };
+                let mut baked_stroke_paths: Option<Vec<(Path, FillRule)>> =
+                    if resized_vector_stroke_path.is_none()
+                        && node.kind == NodeKind::Vector
+                        && let Some(vec_data) = node.vector.as_ref()
+                        && !vec_data.baked_stroke_paths.is_empty()
+                    {
+                        let mut paths = Vec::new();
+                        for (i, cmd) in vec_data.baked_stroke_paths.iter().enumerate() {
                             let rule = vec_data
                                 .baked_stroke_windings
                                 .get(i)
                                 .map_or(fill_rule, |w| fill_rule_from_str(w));
-                            build_vector_path(std::slice::from_ref(cmd)).map(|p| (p, rule))
-                        })
-                        .collect();
-                    (!paths.is_empty()).then_some(paths)
-                } else {
-                    None
-                };
+                            if let Some(p) = self
+                                .build_vector_path_for_node(
+                                    std::slice::from_ref(cmd),
+                                    node.id.as_str(),
+                                )
+                                .and_then(|p| scale_vector_path_for_node(node, p, w, h))
+                            {
+                                paths.push((p, rule));
+                            }
+                        }
+                        (!paths.is_empty()).then_some(paths)
+                    } else {
+                        None
+                    };
                 let mut _legacy_baked_paths_res: Option<MemoryReservation> = None;
-                if baked_stroke_paths.is_none()
+                if resized_vector_stroke_path.is_none()
+                    && baked_stroke_paths.is_none()
                     && node.kind == NodeKind::Vector
                     && let Some(vec_data) = node.vector.as_ref()
                     && !vec_data.stroke_path_commands.is_empty()
@@ -459,7 +511,13 @@ impl<'a> RenderSession<'a> {
                         for (cmd, (rule, _)) in
                             vec_data.stroke_path_commands.iter().zip(matched.iter())
                         {
-                            if let Some(p) = build_vector_path(std::slice::from_ref(cmd)) {
+                            if let Some(p) = self
+                                .build_vector_path_for_node(
+                                    std::slice::from_ref(cmd),
+                                    node.id.as_str(),
+                                )
+                                .and_then(|p| scale_vector_path_for_node(node, p, w, h))
+                            {
                                 let verbs_cap = p
                                     .verbs()
                                     .len()
@@ -514,15 +572,25 @@ impl<'a> RenderSession<'a> {
                         }
                     }
                 }
-                let vector_stroke_path =
-                    if node.kind == NodeKind::Vector && baked_stroke_paths.is_none() {
-                        node.vector
-                            .as_ref()
-                            .filter(|v| !v.stroke_path_commands.is_empty())
-                            .and_then(|v| build_vector_path(&v.stroke_path_commands))
+                let vector_stroke_path = if resized_vector_stroke_path.is_some() {
+                    resized_vector_stroke_path
+                } else if node.kind == NodeKind::Vector && baked_stroke_paths.is_none() {
+                    if let Some(vec_data) = node
+                        .vector
+                        .as_ref()
+                        .filter(|v| !v.stroke_path_commands.is_empty())
+                    {
+                        self.build_vector_path_for_node(
+                            &vec_data.stroke_path_commands,
+                            node.id.as_str(),
+                        )
+                        .and_then(|p| scale_vector_path_for_node(node, p, w, h))
                     } else {
                         None
-                    };
+                    }
+                } else {
+                    None
+                };
                 if shape_path.is_some()
                     || baked_stroke_paths.is_some()
                     || vector_stroke_path.is_some()
@@ -534,20 +602,33 @@ impl<'a> RenderSession<'a> {
                             && !vec_data.path_winding_rules.is_empty()
                             && vec_data.path_winding_rules.len() == vec_data.path_commands.len()
                         {
-                            Some(
-                                vec_data
-                                    .path_commands
-                                    .iter()
-                                    .zip(vec_data.path_winding_rules.iter())
-                                    .filter_map(|(cmd, rule)| {
-                                        build_vector_path(std::slice::from_ref(cmd))
-                                            .map(|p| (p, fill_rule_from_str(rule)))
-                                    })
-                                    .collect(),
-                            )
+                            let mut sub_paths = Vec::with_capacity(vec_data.path_commands.len());
+                            for (cmd, rule) in vec_data
+                                .path_commands
+                                .iter()
+                                .zip(vec_data.path_winding_rules.iter())
+                            {
+                                if let Some(p) = self
+                                    .build_vector_path_for_node(
+                                        std::slice::from_ref(cmd),
+                                        node.id.as_str(),
+                                    )
+                                    .and_then(|p| scale_vector_path_for_node(node, p, w, h))
+                                {
+                                    sub_paths.push((p, fill_rule_from_str(rule)));
+                                }
+                            }
+                            Some(sub_paths)
                         } else {
                             None
                         };
+                        let inset_fill_path =
+                            if !node.fills.is_empty() && mixed_fill_paths.is_none() {
+                                inset_fill_path_for_opaque_inside_stroke(node, w, h)
+                            } else {
+                                None
+                            };
+                        let fill_path = inset_fill_path.as_ref().unwrap_or(path);
                         for fill in &node.fills {
                             if let Some(sub_paths) = &mixed_fill_paths {
                                 for (sub_path, sub_rule) in sub_paths {
@@ -566,7 +647,7 @@ impl<'a> RenderSession<'a> {
                             } else {
                                 self.dispatch_paint_fill(
                                     target,
-                                    path,
+                                    fill_path,
                                     fill_rule,
                                     world_ts,
                                     w,
@@ -577,35 +658,40 @@ impl<'a> RenderSession<'a> {
                                 )?;
                             }
                         }
-                        if node.kind == NodeKind::Image
-                            && node.fills.is_empty()
-                            && let Some(asset_hash) = &node.image_asset
-                        {
-                            self.ensure_image_decoded(asset_hash, node.id.as_str())?;
-                            if self.decoded_images.contains_key(asset_hash) {
-                                let synthetic = Paint {
-                                    visible: true,
-                                    opacity: 1.0,
-                                    blend_mode: BlendMode::Normal,
-                                    kind: PaintKind::Image {
-                                        asset_hash: asset_hash.clone(),
-                                        scale_mode: crate::ir::ImageScaleMode::Fill,
-                                        image_transform: None,
-                                        scaling_factor: 1.0,
-                                        filters: None,
-                                    },
-                                };
-                                self.dispatch_paint_fill(
-                                    target,
-                                    path,
-                                    fill_rule,
-                                    world_ts,
-                                    w,
-                                    h,
-                                    clip_mask,
-                                    &synthetic,
+                        if node.kind == NodeKind::Image && node.fills.is_empty() {
+                            if let Some(asset_hash) = &node.image_asset {
+                                self.ensure_image_decoded(asset_hash, node.id.as_str())?;
+                                if self.decoded_images.contains_key(asset_hash) {
+                                    let synthetic = Paint {
+                                        visible: true,
+                                        opacity: 1.0,
+                                        blend_mode: BlendMode::Normal,
+                                        kind: PaintKind::Image {
+                                            asset_hash: asset_hash.clone(),
+                                            scale_mode: crate::ir::ImageScaleMode::Fill,
+                                            image_transform: None,
+                                            scaling_factor: 1.0,
+                                            filters: None,
+                                        },
+                                    };
+                                    self.dispatch_paint_fill(
+                                        target,
+                                        path,
+                                        fill_rule,
+                                        world_ts,
+                                        w,
+                                        h,
+                                        clip_mask,
+                                        &synthetic,
+                                        node.id.as_str(),
+                                    )?;
+                                }
+                            } else {
+                                self.emit_raster_diag(
+                                    "MissingImageAsset",
                                     node.id.as_str(),
-                                )?;
+                                    "image node has no fills or image_asset".to_owned(),
+                                );
                             }
                         }
                         self.apply_inner_shadows(
@@ -711,4 +797,184 @@ impl<'a> RenderSession<'a> {
             active_clip,
         )
     }
+
+    fn decode_resized_vector_stroke_path(
+        &mut self,
+        node: &NodeRecord,
+        source_id: &NodeId,
+        net_idx: u32,
+        w: f32,
+        h: f32,
+        scale_ts: Transform,
+    ) -> DesignResult<Option<Path>> {
+        let Some(preserved) = self.rasterizer.doc.preserved.as_deref() else {
+            return Ok(None);
+        };
+        if !preserved.has_blob(net_idx) {
+            return Ok(None);
+        }
+        let _ = self.ensure_wire_reader()?;
+        let guid_opt = node
+            .wire_guid
+            .or_else(|| preserved.source_to_wire.get(&node.id).copied())
+            .or_else(|| preserved.source_to_wire.get(source_id).copied())
+            .filter(|guid| preserved.has_wire_node(*guid));
+
+        let decode_once = |session: &Self| -> DesignResult<(Option<Path>, bool)> {
+            let budget = &session.budget;
+            let limits = &session.rasterizer.limits;
+            let reader_schema = session
+                .wire_reader
+                .as_ref()
+                .map(|(schema, reader)| (reader, schema.as_schema()));
+            let mut sx = scale_ts.sx;
+            let mut sy = scale_ts.sy;
+            if let (Some(guid), Some((reader, schema))) = (guid_opt, reader_schema)
+                && let Some((raw_nc, _nc_res)) = reader.decode_primary_node_change(
+                    schema,
+                    &preserved.wire_store,
+                    guid,
+                    budget,
+                    limits,
+                )?
+                && let Some(norm) = raw_nc
+                    .field("vectorData")
+                    .and_then(|vd| vd.field("normalizedSize"))
+            {
+                if let Some(nx) = norm.field("x").and_then(crate::kiwi::KiwiValue::as_f32)
+                    && nx.is_finite()
+                    && nx > 0.0
+                    && w > 0.0
+                {
+                    sx = w / nx;
+                }
+                if let Some(ny) = norm.field("y").and_then(crate::kiwi::KiwiValue::as_f32)
+                    && ny.is_finite()
+                    && ny > 0.0
+                    && h > 0.0
+                {
+                    sy = h / ny;
+                }
+            }
+            let reader_opt = reader_schema.map(|(r, _)| r);
+            let Some((raw_bytes, blob_res)) = crate::kiwi::convert::resolve_preserved_blob_payload(
+                reader_opt, preserved, net_idx, budget,
+            )?
+            else {
+                return Ok((None, false));
+            };
+            let decoded = crate::kiwi::convert::decode_vector_network_blob_with_budget(
+                raw_bytes.as_ref(),
+                sx,
+                sy,
+                budget,
+            )?;
+            drop((raw_bytes, blob_res));
+            let Some(net) = decoded else {
+                return Ok((None, false));
+            };
+            let cmds: Vec<String> = if !net.stroke_paths.is_empty() {
+                net.stroke_paths
+            } else {
+                net.fill_regions.into_iter().map(|(_, p)| p).collect()
+            };
+            Ok(build_vector_path_checked(&cmds))
+        };
+
+        let (path, truncated) = match decode_once(self) {
+            Ok(val) => val,
+            Err(DesignError::LimitExceeded { .. }) if !self.decoded_images.is_empty() => {
+                self.evict_decoded_images_until(usize::MAX, None, None);
+                decode_once(self)?
+            }
+            Err(err) => return Err(err),
+        };
+        if truncated {
+            self.emit_raster_diag(
+                "InvalidVectorPathTruncated",
+                node.id.as_str(),
+                "vector path command failed to parse and was truncated".to_owned(),
+            );
+        }
+        if path.is_none() {
+            self.diagnostics.push(CapabilityDiagnostic {
+                code: "ResizedVectorStrokeFallback".to_owned(),
+                node_id: Some(node.id.as_str().to_owned()),
+                message: format!(
+                    "vector network blob {net_idx} yielded no stroke path; falling back to baked stroke paths"
+                ),
+            });
+        }
+        Ok(path)
+    }
+}
+
+// Inset rect fills inside opaque inside strokes to prevent SrcOver corner bleed.
+fn inset_fill_path_for_opaque_inside_stroke(node: &NodeRecord, w: f32, h: f32) -> Option<Path> {
+    if !matches!(
+        node.kind,
+        NodeKind::Frame
+            | NodeKind::Rectangle
+            | NodeKind::RoundedRectangle
+            | NodeKind::Component
+            | NodeKind::ComponentSet
+            | NodeKind::Instance
+    ) || !w.is_finite()
+        || !h.is_finite()
+    {
+        return None;
+    }
+    let min_weight = node
+        .strokes
+        .iter()
+        .filter(|stroke| {
+            stroke.align == StrokeAlign::Inside
+                && stroke.paint.visible
+                && stroke.dash_pattern.is_empty()
+                && matches!(
+                    stroke.paint.blend_mode,
+                    BlendMode::Normal | BlendMode::PassThrough
+                )
+                && matches!(
+                    stroke.paint.kind,
+                    PaintKind::Solid { color, .. } if color.a * stroke.paint.opacity >= 0.999
+                )
+        })
+        .filter_map(|stroke| {
+            let mw = match node.stroke_weights {
+                Some(sw)
+                    if sw.top.is_finite()
+                        && sw.right.is_finite()
+                        && sw.bottom.is_finite()
+                        && sw.left.is_finite() =>
+                {
+                    sw.top.min(sw.right).min(sw.bottom).min(sw.left)
+                }
+                Some(_) => return None,
+                None => stroke.weight,
+            };
+            (mw.is_finite() && mw >= 0.5).then_some(mw)
+        })
+        .fold(0.0_f32, f32::max);
+    if min_weight < 0.5 {
+        return None;
+    }
+    let inset = (min_weight * 0.5).min(0.5);
+    if w <= 2.0 * inset || h <= 2.0 * inset {
+        return None;
+    }
+    let r = node.corner_radii;
+    let inset_radii = CornerRadii {
+        top_left: (r.top_left - inset).max(0.0),
+        top_right: (r.top_right - inset).max(0.0),
+        bottom_right: (r.bottom_right - inset).max(0.0),
+        bottom_left: (r.bottom_left - inset).max(0.0),
+    };
+    build_rounded_rect_path(
+        w - 2.0 * inset,
+        h - 2.0 * inset,
+        inset_radii,
+        node.corner_smoothing,
+    )
+    .and_then(|p| p.transform(Transform::from_translate(inset, inset)))
 }

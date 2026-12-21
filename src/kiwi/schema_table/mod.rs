@@ -20,7 +20,7 @@ pub use message_codec::{
 };
 pub use schema_codec::{
     decode_binary_schema, decode_binary_schema_with_budget, decode_binary_schema_with_limits,
-    default_fig_schema, encode_binary_schema,
+    encode_binary_schema, try_default_fig_schema,
 };
 pub use transcode::{
     SchemaTranscodeError, SchemaTranscodeErrorKind, transcode_value_between_schemas,

@@ -130,6 +130,26 @@ fn feed_instance_override(h: &mut Sha256, ov: &InstanceOverride) {
             feed_str(h, "Property");
             feed_property_value(h, val);
         }
+        OverrideValue::ComponentSwap(comp_id) => {
+            feed_str(h, "ComponentSwap");
+            feed_str(h, comp_id.as_str());
+        }
+        OverrideValue::StrokePaints(paints) => {
+            feed_str(h, "StrokePaints");
+            feed_u64(h, paints.len() as u64);
+            for paint in paints {
+                feed_paint_structure(h, paint, false);
+            }
+        }
+        OverrideValue::Opacity(o) => {
+            feed_str(h, "Opacity");
+            feed_f32(h, *o);
+        }
+        OverrideValue::Size { width, height } => {
+            feed_str(h, "Size");
+            feed_f32(h, *width);
+            feed_f32(h, *height);
+        }
     }
 }
 
@@ -485,7 +505,12 @@ pub(super) fn hash_node_skeleton(
         let prop_overrides: Vec<&InstanceOverride> = node
             .instance_overrides
             .iter()
-            .filter(|ov| matches!(ov.value, OverrideValue::Property(_)))
+            .filter(|ov| {
+                matches!(
+                    ov.value,
+                    OverrideValue::Property(_) | OverrideValue::ComponentSwap(_)
+                )
+            })
             .collect();
         feed_u64(&mut h, prop_overrides.len() as u64);
         for ov in prop_overrides {
@@ -642,6 +667,11 @@ pub(super) fn hash_node_merkle(
     }
     feed_u64(&mut h, node.pinned_modes.len() as u64);
     for (k, v) in &node.pinned_modes {
+        feed_str(&mut h, k);
+        feed_str(&mut h, v);
+    }
+    feed_u64(&mut h, node.component_prop_refs.len() as u64);
+    for (k, v) in &node.component_prop_refs {
         feed_str(&mut h, k);
         feed_str(&mut h, v);
     }

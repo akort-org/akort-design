@@ -503,8 +503,8 @@ mod tests {
     use crate::ir::{AkDesignDocument, PageMeta, PluginDataRecord, RawWireField, SourceId};
     use crate::kiwi::schema_table::{
         KiwiDefKind, KiwiField, KiwiFieldType, KiwiSchema, KiwiValue,
-        decode_message_exact_with_limits, default_fig_schema, encode_binary_schema,
-        encode_field_with_budget,
+        decode_message_exact_with_limits, encode_binary_schema, encode_field_with_budget,
+        try_default_fig_schema,
     };
     use crate::kiwi::stream::WireStoreReader;
     use crate::vcs::merge3::merge_scenes_with_budget_and_limits;
@@ -716,7 +716,9 @@ mod tests {
 
     #[test]
     fn mixed_schema_source_only_field_emits_conflict_and_drops_digest() {
-        let dst = default_fig_schema().clone();
+        let dst = try_default_fig_schema()
+            .expect("embedded fig.kiwi.bin schema")
+            .clone();
         let mut src = dst.clone();
         add_str(&mut src, "NodeChange", "srcOnlyNote", 9999);
         let n1 = frame((1, 1), "n1", (0, 1));
@@ -737,7 +739,9 @@ mod tests {
 
     #[test]
     fn mixed_schema_enum_discriminant_remaps_or_conflicts_without_id_reuse() {
-        let dst = default_fig_schema().clone();
+        let dst = try_default_fig_schema()
+            .expect("embedded fig.kiwi.bin schema")
+            .clone();
         let dst_frame = dst.enum_value("NodeType", "FRAME").unwrap();
         let dst_ellipse = dst.enum_value("NodeType", "ELLIPSE").unwrap();
         let mut src = dst.clone();
@@ -767,7 +771,7 @@ mod tests {
 
     #[test]
     fn guid_remint_binary_merge_drops_stale_records_without_corrupting_survivors() {
-        let sc = default_fig_schema();
+        let sc = try_default_fig_schema().expect("embedded fig.kiwi.bin schema");
         let n1 = frame((1, 1), "n1", (0, 1));
         let base = build_doc(sc, from_ref(&n1), &[]);
         let eo = [("ours-box", None, "a1", (1, 50))];
@@ -798,7 +802,7 @@ mod tests {
 
     #[test]
     fn duplicate_guid_and_removed_tombstone_preserve_global_order() {
-        let sc = default_fig_schema();
+        let sc = try_default_fig_schema().expect("embedded fig.kiwi.bin schema");
         let n1 = frame((1, 1), "n1", (0, 1));
         let base = build_doc(sc, from_ref(&n1), &[]);
         let ours_ncs = [
@@ -826,7 +830,7 @@ mod tests {
 
     #[test]
     fn wire_record_order_preserves_prepends_and_duplicate_guid_insertions() {
-        let sc = default_fig_schema();
+        let sc = try_default_fig_schema().expect("embedded fig.kiwi.bin schema");
         let (n1, n2, n3, n4) = (
             frame((1, 1), "n1", (0, 1)),
             frame((1, 2), "n2", (0, 1)),
@@ -873,7 +877,9 @@ mod tests {
 
     #[test]
     fn stale_mixed_schema_and_sidecar_emit_wire_schema_conflicts() {
-        let dst = default_fig_schema().clone();
+        let dst = try_default_fig_schema()
+            .expect("embedded fig.kiwi.bin schema")
+            .clone();
         let mut src = dst.clone();
         add_str(&mut src, "NodeChange", "srcNote", 9999);
         add_str(&mut src, "NodeChange", "srcSide", 9998);
@@ -923,7 +929,9 @@ mod tests {
 
     #[test]
     fn wire_blob_schema_conflict_and_dedup_gap_preserve_metadata() {
-        let mut dst = default_fig_schema().clone();
+        let mut dst = try_default_fig_schema()
+            .expect("embedded fig.kiwi.bin schema")
+            .clone();
         dst.defs[dst.defs_by_name["Blob"]].kind = KiwiDefKind::Message;
         let mut src = dst.clone();
         add_str(&mut src, "Blob", "srcBlobTag", 9);
@@ -957,7 +965,11 @@ mod tests {
 
     #[test]
     fn merge_enforces_limits_max_peak_request_bytes() {
-        let doc = build_doc(default_fig_schema(), &[frame((1, 1), "n1", (0, 1))], &[]);
+        let doc = build_doc(
+            try_default_fig_schema().expect("embedded fig.kiwi.bin schema"),
+            &[frame((1, 1), "n1", (0, 1))],
+            &[],
+        );
         let mut plain = doc.clone();
         plain.preserved = None;
         let lim = DesignLimits {

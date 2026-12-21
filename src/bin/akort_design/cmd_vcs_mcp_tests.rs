@@ -3,7 +3,8 @@ use std::path::Path;
 
 use akort_design::error::DesignError;
 use akort_design::ir::{
-    AkDesignDocument, AssetStore, NodeId, NodeKind, NodeRecord, PageMeta, SourceId, TextData,
+    AkDesignDocument, AssetStore, InstanceOverride, NodeId, NodeKind, NodeRecord, OverrideValue,
+    PageMeta, Paint, SourceId, TextData,
 };
 use akort_design::kiwi::convert::{
     compile_fig, compile_fig_with_budget_and_limits, import_fig, import_fig_with_budget_and_limits,
@@ -386,4 +387,75 @@ fn retained_uncovered_bytes_charges_modeled_document_data() {
         "text payload must increase modeled retained bytes: before={base_bytes}, after={with_text}"
     );
     assert_eq!(retained_uncovered_bytes(&doc, None), with_text);
+}
+
+#[test]
+fn retained_bytes_charges_prop_refs_and_new_overrides() {
+    let mut doc = build_base_document();
+    let base_bytes = document_retained_bytes(&doc);
+
+    find_node_by_source_id_mut(&mut doc, "node-a")
+        .component_prop_refs
+        .insert("k".repeat(128), "v".repeat(256));
+    let after_props = document_retained_bytes(&doc);
+    assert!(
+        after_props >= base_bytes.saturating_add(128 + 256),
+        "component_prop_refs must increase retained bytes: before={base_bytes}, after={after_props}"
+    );
+
+    let swap_id = NodeId::new("c".repeat(256));
+    let swap_cap = swap_id.capacity();
+    find_node_by_source_id_mut(&mut doc, "node-a")
+        .instance_overrides
+        .push(InstanceOverride {
+            target_path: "swap".to_owned(),
+            value: OverrideValue::ComponentSwap(swap_id),
+        });
+    let after_swap = document_retained_bytes(&doc);
+    assert!(
+        after_swap >= after_props.saturating_add(swap_cap),
+        "ComponentSwap must charge NodeId capacity: before={after_props}, after={after_swap}"
+    );
+
+    let paints = vec![Paint::default(); 8];
+    let paints_bytes = paints.capacity() * std::mem::size_of::<Paint>();
+    find_node_by_source_id_mut(&mut doc, "node-a")
+        .instance_overrides
+        .push(InstanceOverride {
+            target_path: "stroke".to_owned(),
+            value: OverrideValue::StrokePaints(paints),
+        });
+    let after_strokes = document_retained_bytes(&doc);
+    assert!(
+        after_strokes >= after_swap.saturating_add(paints_bytes),
+        "StrokePaints must charge Paint buffer: before={after_swap}, after={after_strokes}"
+    );
+
+    find_node_by_source_id_mut(&mut doc, "node-a")
+        .instance_overrides
+        .push(InstanceOverride {
+            target_path: "o".repeat(64),
+            value: OverrideValue::Opacity(0.5),
+        });
+    let after_opacity = document_retained_bytes(&doc);
+    assert!(
+        after_opacity >= after_strokes.saturating_add(64),
+        "Opacity override must charge target_path: before={after_strokes}, after={after_opacity}"
+    );
+
+    find_node_by_source_id_mut(&mut doc, "node-a")
+        .instance_overrides
+        .push(InstanceOverride {
+            target_path: "s".repeat(64),
+            value: OverrideValue::Size {
+                width: 320.0,
+                height: 180.0,
+            },
+        });
+    let after_size = document_retained_bytes(&doc);
+    assert!(
+        after_size >= after_opacity.saturating_add(64),
+        "Size override must charge target_path: before={after_opacity}, after={after_size}"
+    );
+    assert_eq!(retained_uncovered_bytes(&doc, None), after_size);
 }

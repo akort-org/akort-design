@@ -12,12 +12,16 @@ use super::{
     push_budgeted,
 };
 
-pub fn default_fig_schema() -> &'static KiwiSchema {
-    static SCHEMA: OnceLock<KiwiSchema> = OnceLock::new();
-    SCHEMA.get_or_init(|| {
-        decode_binary_schema(KIWI_SCHEMA_BIN)
-            .expect("embedded assets/kiwi/fig.kiwi.bin must decode cleanly")
-    })
+pub fn try_default_fig_schema() -> DesignResult<&'static KiwiSchema> {
+    static SCHEMA: OnceLock<Result<KiwiSchema, String>> = OnceLock::new();
+    match SCHEMA
+        .get_or_init(|| decode_binary_schema(KIWI_SCHEMA_BIN).map_err(|err| err.to_string()))
+    {
+        Ok(schema) => Ok(schema),
+        Err(msg) => Err(DesignError::Codec(format!(
+            "embedded assets/kiwi/fig.kiwi.bin decode failed: {msg}"
+        ))),
+    }
 }
 
 pub fn decode_binary_schema_with_limits(
@@ -325,7 +329,7 @@ mod tests {
 
     #[test]
     fn decode_binary_schema_with_limits_enforces_max_schema_defs() {
-        let schema = default_fig_schema();
+        let schema = try_default_fig_schema().expect("embedded fig.kiwi.bin schema");
         let encoded = encode_binary_schema(schema).expect("encode default schema");
         let budget = RequestMemoryBudget::default();
         let tight = DesignLimits {

@@ -168,18 +168,31 @@ pub enum OverrideValue {
     Visible(bool),
     Fills(Vec<Paint>),
     Property(PropertyValue),
+    ComponentSwap(NodeId),
+    StrokePaints(Vec<Paint>),
+    Opacity(f32),
+    Size { width: f32, height: f32 },
 }
 
 impl OverrideValue {
     pub fn normalize(&mut self) {
         match self {
-            Self::Fills(paints) => {
+            Self::Fills(paints) | Self::StrokePaints(paints) => {
                 for p in paints {
                     p.normalize();
                 }
             }
             Self::Property(val) => val.normalize(),
-            Self::Text(_) | Self::Icon(_) | Self::ImageAsset(_) | Self::Visible(_) => {}
+            Self::Opacity(o) => *o = normalize_f32(*o),
+            Self::Size { width, height } => {
+                *width = normalize_f32(*width);
+                *height = normalize_f32(*height);
+            }
+            Self::Text(_)
+            | Self::Icon(_)
+            | Self::ImageAsset(_)
+            | Self::Visible(_)
+            | Self::ComponentSwap(_) => {}
         }
     }
 }
@@ -250,6 +263,8 @@ pub struct NodeRecord {
     pub image_asset: Option<String>,
     pub component_id: Option<NodeId>,
     pub component_props: BTreeMap<String, ComponentPropDef>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub component_prop_refs: BTreeMap<String, String>,
     pub instance_overrides: Vec<InstanceOverride>,
     pub slot_name: Option<String>,
     pub variable_bindings: VariableBindings,
@@ -310,6 +325,7 @@ impl Default for NodeRecord {
             image_asset: None,
             component_id: None,
             component_props: BTreeMap::new(),
+            component_prop_refs: BTreeMap::new(),
             instance_overrides: Vec::new(),
             slot_name: None,
             variable_bindings: VariableBindings::default(),

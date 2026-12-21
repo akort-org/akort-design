@@ -3,14 +3,15 @@ use std::rc::Rc;
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    AkDesignDocument, ExpandedInstance, NodeId, NodeKind, NodeRecord, OccurrenceId, SourceId,
+    AkDesignDocument, CapabilityDiagnostic, ExpandedInstance, NodeId, NodeKind, NodeRecord,
+    OccurrenceId, SourceId,
 };
 use crate::limits::DesignLimits;
 
 use super::inherit_component_properties;
 use super::query::{
-    ScopedOverride, apply_matching_overrides, build_nested_overrides, empty_slot_override_name,
-    select_component_variant, slot_anchor_override_info,
+    OverrideFlags, ScopedOverride, apply_matching_overrides, build_nested_overrides,
+    empty_slot_override_name, select_component_variant, slot_anchor_override_info,
 };
 
 #[derive(Clone)]
@@ -55,11 +56,12 @@ impl ExpandScope {
 struct InstanceExpandInput<'a> {
     inst_node: &'a NodeRecord,
     effective_inst: NodeRecord,
-    fills_overridden: bool,
+    comp_swapped: bool,
+    override_flags: OverrideFlags,
     occ_id: OccurrenceId,
     rel_path: Rc<str>,
     source_rel_path: Rc<str>,
-    comp_ref: &'a NodeId,
+    comp_ref: NodeId,
 }
 
 enum ChildrenStep {
@@ -325,6 +327,7 @@ struct ExpandCtx<'a> {
     doc: &'a AkDesignDocument,
     limits: DesignLimits,
     out: BTreeMap<OccurrenceId, ExpandedInstance>,
+    diagnostics: Vec<CapabilityDiagnostic>,
     total_visits: usize,
     component_stack: Vec<NodeId>,
     node_stack: BTreeSet<NodeId>,
@@ -337,6 +340,7 @@ impl<'a> ExpandCtx<'a> {
             doc,
             limits: limits.clamped_to_hard_ceilings(),
             out: BTreeMap::new(),
+            diagnostics: Vec::new(),
             total_visits: 0,
             component_stack: Vec::new(),
             node_stack: BTreeSet::new(),
@@ -417,7 +421,7 @@ impl<'a> ExpandCtx<'a> {
         };
 
         let mut effective = node.clone();
-        let fills_overridden = apply_matching_overrides(
+        let override_flags = apply_matching_overrides(
             &mut effective,
             rel_path.as_ref(),
             source_rel_path.as_ref(),
@@ -426,13 +430,15 @@ impl<'a> ExpandCtx<'a> {
         );
 
         if node.kind == NodeKind::Instance
-            && let Some(comp_ref) = &node.component_id
+            && let Some(comp_ref) = effective.component_id.clone()
         {
+            let comp_swapped = effective.component_id != node.component_id;
             return self.start_instance_node(
                 InstanceExpandInput {
                     inst_node: node,
                     effective_inst: effective,
-                    fills_overridden,
+                    comp_swapped,
+                    override_flags,
                     occ_id,
                     rel_path,
                     source_rel_path,
@@ -502,25 +508,37 @@ impl<'a> ExpandCtx<'a> {
             });
         }
 
-        let target_node = self.doc.nodes.get(input.comp_ref).ok_or_else(|| {
+        let target_node = self.doc.nodes.get(&input.comp_ref).ok_or_else(|| {
             DesignError::NotFound(format!(
                 "instance `{inst_id}` references missing component `{}`",
                 input.comp_ref
             ))
         })?;
 
+        let segment = input.inst_node.id.as_str();
+        let source_segment = input
+            .inst_node
+            .source_id
+            .as_ref()
+            .map_or(segment, SourceId::as_str);
         let combined_overrides: Rc<[ScopedOverride]> = Rc::from(build_nested_overrides(
             &input.inst_node.instance_overrides,
             scope.overrides.as_ref(),
             input.rel_path.as_ref(),
             input.source_rel_path.as_ref(),
+            segment,
+            source_segment,
         ));
 
         let resolved_comp = match target_node.kind {
             NodeKind::Component => target_node,
-            NodeKind::ComponentSet => {
-                select_component_variant(self.doc, target_node, combined_overrides.as_ref())?
-            }
+            NodeKind::ComponentSet => select_component_variant(
+                self.doc,
+                target_node,
+                combined_overrides.as_ref(),
+                Some(&inst_id),
+                Some(&mut self.diagnostics),
+            )?,
             other => {
                 return Err(DesignError::Validation(format!(
                     "instance `{inst_id}` target `{}` has kind `{other:?}`, expected Component or ComponentSet",
@@ -543,7 +561,29 @@ impl<'a> ExpandCtx<'a> {
         }
 
         let mut effective_inst = input.effective_inst;
-        inherit_component_properties(&mut effective_inst, resolved_comp, input.fills_overridden);
+        if input.override_flags.strokes_overridden
+            && input.inst_node.strokes.is_empty()
+            && !effective_inst.strokes.is_empty()
+            && !resolved_comp.strokes.is_empty()
+        {
+            let fallback = resolved_comp.strokes.last().cloned().unwrap_or_default();
+            for (i, stroke) in effective_inst.strokes.iter_mut().enumerate() {
+                let geom = resolved_comp.strokes.get(i).unwrap_or(&fallback);
+                stroke.weight = geom.weight;
+                stroke.align = geom.align;
+                stroke.cap = geom.cap;
+                stroke.join = geom.join;
+                stroke.miter_limit = geom.miter_limit;
+                stroke.dash_pattern = geom.dash_pattern.clone();
+            }
+        }
+        inherit_component_properties(
+            &mut effective_inst,
+            resolved_comp,
+            input.comp_swapped,
+            input.override_flags.fills_overridden,
+            input.override_flags.strokes_overridden,
+        );
 
         let mut inst_slot_fills: BTreeMap<String, Vec<NodeId>> = BTreeMap::new();
         for ov in combined_overrides.iter() {
@@ -724,6 +764,21 @@ impl<'a> ExpandCtx<'a> {
     }
 }
 
+fn dedup_diagnostics(diagnostics: Vec<CapabilityDiagnostic>) -> Vec<CapabilityDiagnostic> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::with_capacity(diagnostics.len());
+    for diag in diagnostics {
+        if seen.insert((
+            diag.code.clone(),
+            diag.node_id.clone(),
+            diag.message.clone(),
+        )) {
+            out.push(diag);
+        }
+    }
+    out
+}
+
 pub fn expand_scene(
     doc: &AkDesignDocument,
     page_id: &NodeId,
@@ -736,6 +791,18 @@ pub fn expand_scene_with_limits(
     page_id: &NodeId,
     limits: &DesignLimits,
 ) -> DesignResult<BTreeMap<OccurrenceId, ExpandedInstance>> {
+    let (instances, _diagnostics) = expand_scene_with_limits_and_diagnostics(doc, page_id, limits)?;
+    Ok(instances)
+}
+
+pub fn expand_scene_with_limits_and_diagnostics(
+    doc: &AkDesignDocument,
+    page_id: &NodeId,
+    limits: &DesignLimits,
+) -> DesignResult<(
+    BTreeMap<OccurrenceId, ExpandedInstance>,
+    Vec<CapabilityDiagnostic>,
+)> {
     let page = doc
         .pages
         .iter()
@@ -749,7 +816,7 @@ pub fn expand_scene_with_limits(
         ctx.start_node(root_id, &root_scope, &mut stack)?;
         ctx.drain_stack(&mut stack)?;
     }
-    Ok(ctx.out)
+    Ok((ctx.out, dedup_diagnostics(ctx.diagnostics)))
 }
 
 pub fn expand_subtree(

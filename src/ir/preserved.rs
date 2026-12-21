@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
@@ -6,7 +7,10 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::ir::node::Transform2D;
 use crate::ir::wire_types::{CompactWireStore, DerivedTextData, DerivedTextGlyph, RawWireField};
-use crate::ir::{DocumentColorProfile, NodeId, PropertyValue, WireGuid};
+use crate::ir::{
+    AkDesignDocument, DocumentColorProfile, NodeId, NodeKind, NodeRecord, OccurrenceId,
+    PropertyValue, WireGuid,
+};
 use crate::limits::ReservationHandle;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -36,6 +40,41 @@ pub struct PluginDataRecord {
     pub value: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct DerivedSymbolText {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout_width: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout_height: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated_height: Option<f32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub glyphs: Vec<DerivedTextGlyph>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncation_start_index: Option<u32>,
+}
+
+impl DerivedSymbolText {
+    pub fn estimated_heap_bytes(&self) -> usize {
+        self.glyphs
+            .capacity()
+            .saturating_mul(std::mem::size_of::<DerivedTextGlyph>())
+    }
+
+    pub fn effective_layout_size(&self) -> Option<(f32, f32)> {
+        let pos = |v: &f32| v.is_finite() && *v > 0.0;
+        let w = self.layout_width.filter(pos)?;
+        let h = if self.truncation_start_index.is_some() {
+            self.truncated_height
+                .filter(pos)
+                .or_else(|| self.layout_height.filter(pos))?
+        } else {
+            self.layout_height.filter(pos)?
+        };
+        Some((w, h))
+    }
+}
+
 // PreservedFigData is opaque wire-preserved data and MUST NOT be normalized.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct PreservedFigData {
@@ -53,6 +92,8 @@ pub struct PreservedFigData {
     pub node_field_presence: BTreeMap<WireGuid, FieldPresenceMask>,
     #[serde(default, with = "crate::ir::wire_types::wire_guid_map")]
     pub derived_text: BTreeMap<WireGuid, DerivedTextData>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub derived_symbol_text: BTreeMap<String, DerivedSymbolText>,
     #[serde(default, with = "crate::ir::wire_types::wire_guid_map")]
     pub saved_geometry: BTreeMap<WireGuid, SavedLayoutGeometry>,
     #[serde(default)]
@@ -158,6 +199,14 @@ impl PreservedFigData {
                 .saturating_add(data.estimated_heap_bytes());
         }
 
+        total = total.saturating_add(btree_base(self.derived_symbol_text.is_empty()));
+        for (key, data) in &self.derived_symbol_text {
+            total = total
+                .saturating_add(key.capacity())
+                .saturating_add(96)
+                .saturating_add(data.estimated_heap_bytes());
+        }
+
         total = total
             .saturating_add(btree_base(self.saved_geometry.is_empty()))
             .saturating_add(self.saved_geometry.len().saturating_mul(64));
@@ -240,6 +289,96 @@ impl PreservedFigData {
         total = total.saturating_add(estimate_string_map_bytes(&self.baseline_style_digests));
 
         total
+    }
+
+    pub fn lookup_derived_symbol_text(
+        &self,
+        doc: &AkDesignDocument,
+        occ_id: &OccurrenceId,
+        invalidated: &BTreeSet<NodeId>,
+    ) -> Option<&DerivedSymbolText> {
+        struct RawSeg<'a> {
+            raw_idx: usize,
+            node_opt: Option<&'a NodeRecord>,
+            guid_opt: Option<WireGuid>,
+            invalidated: bool,
+        }
+        if self.derived_symbol_text.is_empty() {
+            return None;
+        }
+        if invalidated.contains(&NodeId::new(occ_id.as_str())) {
+            return None;
+        }
+        let segs: Vec<&str> = occ_id.as_str().split('/').collect();
+        if segs.len() < 2 {
+            return None;
+        }
+        let raw: Vec<RawSeg<'_>> = segs
+            .iter()
+            .enumerate()
+            .map(|(raw_idx, &seg)| {
+                let base = seg.split_once('#').map_or(seg, |(b, _)| b);
+                let nid = NodeId::new(base);
+                let node_opt = doc.nodes.get(&nid);
+                let is_invalidated = invalidated.contains(&nid)
+                    || (seg != base && invalidated.contains(&NodeId::new(seg)))
+                    || node_opt
+                        .and_then(|n| n.source_id.as_ref())
+                        .is_some_and(|src| invalidated.contains(&NodeId::new(src.as_str())));
+                let guid_opt = node_opt
+                    .and_then(|n| n.wire_guid)
+                    .or_else(|| self.source_to_wire.get(&nid).copied())
+                    .or_else(|| {
+                        let (s, l) = base.split_once(':')?;
+                        Some(WireGuid::new(
+                            s.parse::<u32>().ok()?,
+                            l.parse::<u32>().ok()?,
+                        ))
+                    });
+                RawSeg {
+                    raw_idx,
+                    node_opt,
+                    guid_opt,
+                    invalidated: is_invalidated,
+                }
+            })
+            .collect();
+
+        // Figma derivedSymbolData.guidPath lists only Instance ancestors plus the leaf node.
+        let last_idx = raw.len() - 1;
+        let filtered: Vec<&RawSeg<'_>> = raw
+            .iter()
+            .filter(|seg| {
+                seg.raw_idx == last_idx
+                    || seg.node_opt.is_some_and(|n| n.kind == NodeKind::Instance)
+            })
+            .collect();
+        if filtered.len() < 2 {
+            return None;
+        }
+
+        let mut key = String::new();
+        for start in 0..filtered.len() - 1 {
+            let raw_start = filtered[start].raw_idx;
+            if raw[raw_start..].iter().any(|seg| seg.invalidated) {
+                continue;
+            }
+            let slice = &filtered[start..];
+            if slice.iter().any(|seg| seg.guid_opt.is_none()) {
+                continue;
+            }
+            key.clear();
+            for (idx, guid) in slice.iter().filter_map(|seg| seg.guid_opt).enumerate() {
+                if idx > 0 {
+                    key.push('/');
+                }
+                let _ = write!(&mut key, "{guid}");
+            }
+            if let Some(dt) = self.derived_symbol_text.get(&key) {
+                return Some(dt);
+            }
+        }
+        None
     }
 }
 
@@ -445,5 +584,74 @@ impl<'de> Deserialize<'de> for SharedPreservedFigData {
         D: Deserializer<'de>,
     {
         PreservedFigData::deserialize(deserializer).map(Self::new)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lookup_derived_symbol_text_skips_intermediate_non_instance_frames_and_invalidates() {
+        let mut doc = AkDesignDocument::default();
+        let make_node = |id: &str, kind: NodeKind, guid: WireGuid| NodeRecord {
+            id: NodeId::new(id),
+            kind,
+            wire_guid: Some(guid),
+            ..NodeRecord::default()
+        };
+        doc.nodes.insert(
+            NodeId::new("artboard"),
+            make_node("artboard", NodeKind::Frame, WireGuid::new(1, 1)),
+        );
+        doc.nodes.insert(
+            NodeId::new("inst_outer"),
+            make_node("inst_outer", NodeKind::Instance, WireGuid::new(22, 3760)),
+        );
+        doc.nodes.insert(
+            NodeId::new("inst_inner"),
+            make_node("inst_inner", NodeKind::Instance, WireGuid::new(16, 219)),
+        );
+        doc.nodes.insert(
+            NodeId::new("wrapper_frame"),
+            make_node("wrapper_frame", NodeKind::Frame, WireGuid::new(12, 74)),
+        );
+        doc.nodes.insert(
+            NodeId::new("leaf_text"),
+            make_node("leaf_text", NodeKind::Text, WireGuid::new(12, 75)),
+        );
+
+        let expected = DerivedSymbolText {
+            layout_width: Some(120.0),
+            layout_height: Some(20.0),
+            truncated_height: None,
+            glyphs: Vec::new(),
+            truncation_start_index: None,
+        };
+        let mut preserved = PreservedFigData::default();
+        preserved
+            .derived_symbol_text
+            .insert("22:3760/16:219/12:75".to_owned(), expected.clone());
+
+        let occ_id = OccurrenceId::new("artboard/inst_outer/inst_inner/wrapper_frame/leaf_text");
+        let empty_invalidated = BTreeSet::new();
+        assert_eq!(
+            preserved.lookup_derived_symbol_text(&doc, &occ_id, &empty_invalidated),
+            Some(&expected)
+        );
+
+        let mut invalidated_wrapper = BTreeSet::new();
+        invalidated_wrapper.insert(NodeId::new("wrapper_frame"));
+        assert_eq!(
+            preserved.lookup_derived_symbol_text(&doc, &occ_id, &invalidated_wrapper),
+            None
+        );
+
+        let mut invalidated_artboard = BTreeSet::new();
+        invalidated_artboard.insert(NodeId::new("artboard"));
+        assert_eq!(
+            preserved.lookup_derived_symbol_text(&doc, &occ_id, &invalidated_artboard),
+            Some(&expected)
+        );
     }
 }

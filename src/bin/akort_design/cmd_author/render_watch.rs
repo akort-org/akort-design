@@ -17,6 +17,7 @@ use crate::{normalize_under_root, resolve_workspace_and_file};
 use super::json_out::{
     RenderMatrixCellOutput, RenderMatrixJsonOutput, RenderOneOutput, RenderPngOutput,
     RenderSvgFileOutput, RenderSvgInlineOutput, WatchOnceJsonOutput, WatchRecompiledJsonOutput,
+    emit_diagnostics_stderr,
 };
 use super::{cell_slug, matrix_opts, open_file};
 
@@ -43,6 +44,14 @@ pub(super) fn run_render(cmd: &ParsedCmd) -> DesignResult<u8> {
         cmd.opt_f32("--scale")?.unwrap_or(1.0),
         cmd.opt_num("--max-edge")?,
     );
+    let direct = cmd.has("--direct");
+    let is_fig = rel.to_ascii_lowercase().ends_with(".fig");
+
+    if is_fig && (cmd.theme.is_matrix() || cmd.theme.max_matrix.is_some()) {
+        return Err(invalid_param(
+            "matrix flags (--all-modes, --all-viewports, --matrix, --max-matrix) are not supported when rendering `.fig` files directly",
+        ));
+    }
 
     if cmd.theme.is_matrix() {
         let sweep =
@@ -61,14 +70,18 @@ pub(super) fn run_render(cmd: &ParsedCmd) -> DesignResult<u8> {
             });
             let result = render_one(
                 &engine,
-                &rel,
-                node,
-                fmt,
-                eff,
-                c.viewport.clone(),
-                scale,
-                max_edge,
-                out_p.as_deref(),
+                RenderOneArgs {
+                    rel: &rel,
+                    node,
+                    fmt,
+                    overlay: eff,
+                    viewport: c.viewport.clone(),
+                    scale,
+                    max_edge,
+                    out_p: out_p.as_deref(),
+                    direct,
+                    is_fig,
+                },
             )?;
             cells.push(RenderMatrixCellOutput {
                 active_modes: c.active_modes.clone(),
@@ -84,6 +97,9 @@ pub(super) fn run_render(cmd: &ParsedCmd) -> DesignResult<u8> {
                 cells: &cells,
             })?;
         } else {
+            for cell in &cells {
+                emit_diagnostics_stderr(cell.result.diagnostics());
+            }
             println!(
                 "Rendered {} matrix cell(s) ({fmt}) for `{rel}`",
                 cells.len()
@@ -93,37 +109,69 @@ pub(super) fn run_render(cmd: &ParsedCmd) -> DesignResult<u8> {
     }
 
     let out_p = out.map(Path::new);
-    let meta = render_one(&engine, &rel, node, fmt, ov, vp, scale, max_edge, out_p)?;
+    let meta = render_one(
+        &engine,
+        RenderOneArgs {
+            rel: &rel,
+            node,
+            fmt,
+            overlay: ov,
+            viewport: vp,
+            scale,
+            max_edge,
+            out_p,
+            direct,
+            is_fig,
+        },
+    )?;
     if cmd.json {
         print_json(&meta)?;
     } else if fmt == "svg" && out_p.is_none() {
+        emit_diagnostics_stderr(meta.diagnostics());
         if let Some(s) = meta.inline_svg() {
             print!("{s}");
         }
     } else {
-        println!("Rendered `{rel}` ({fmt}): {}", meta.summary_json());
+        emit_diagnostics_stderr(meta.diagnostics());
+        println!("Rendered `{rel}` ({fmt}): {}", meta.summary_json()?);
     }
     Ok(0)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_one(
-    engine: &DesignEngine,
-    rel: &str,
-    node: Option<&str>,
-    fmt: &str,
+struct RenderOneArgs<'a> {
+    rel: &'a str,
+    node: Option<&'a str>,
+    fmt: &'a str,
     overlay: Option<ThemeOverlay>,
     viewport: Option<ViewportSpec>,
     scale: f32,
     max_edge: Option<u32>,
-    out_p: Option<&Path>,
-) -> DesignResult<RenderOneOutput> {
-    if fmt == "svg" {
-        let svg = engine.export_svg(rel, node, overlay.as_ref(), viewport.as_ref())?;
-        if let Some(p) = out_p {
+    out_p: Option<&'a Path>,
+    direct: bool,
+    is_fig: bool,
+}
+
+fn render_one(engine: &DesignEngine, args: RenderOneArgs<'_>) -> DesignResult<RenderOneOutput> {
+    if args.fmt == "svg" {
+        let svg = if args.direct {
+            engine.export_svg_direct(
+                args.rel,
+                args.node,
+                args.overlay.as_ref(),
+                args.viewport.as_ref(),
+            )?
+        } else {
+            engine.export_svg(
+                args.rel,
+                args.node,
+                args.overlay.as_ref(),
+                args.viewport.as_ref(),
+            )?
+        };
+        if let Some(p) = args.out_p {
             write_file_atomic(p, svg.svg.as_bytes())?;
             return Ok(RenderOneOutput::SvgFile(RenderSvgFileOutput {
-                file: rel.to_owned(),
+                file: args.rel.to_owned(),
                 format: "svg",
                 out: p.to_string_lossy().into_owned(),
                 bytes_len: svg.svg.len(),
@@ -131,25 +179,29 @@ fn render_one(
             }));
         }
         return Ok(RenderOneOutput::SvgInline(RenderSvgInlineOutput {
-            file: rel.to_owned(),
+            file: args.rel.to_owned(),
             format: "svg",
             svg: svg.svg,
             diagnostics: svg.diagnostics,
         }));
     }
     let req = RenderRequest {
-        overlay,
-        viewport,
-        scale,
-        max_edge,
+        overlay: args.overlay,
+        viewport: args.viewport,
+        scale: args.scale,
+        max_edge: args.max_edge,
         background: None,
     };
-    let res = engine.render(rel, node, &req)?;
-    if let Some(p) = out_p {
+    let res = if args.direct {
+        engine.render_direct(args.rel, args.node, &req)?
+    } else {
+        engine.render(args.rel, args.node, &req)?
+    };
+    if let Some(p) = args.out_p {
         write_file_atomic(p, &res.output.png_bytes)?;
     }
     Ok(RenderOneOutput::Png(RenderPngOutput {
-        file: rel.to_owned(),
+        file: args.rel.to_owned(),
         format: "png",
         width: res.output.image.width,
         height: res.output.image.height,
@@ -158,7 +210,8 @@ fn render_one(
         compiled_fig_path: res.artifact.path,
         compiled_fig_sha256: res.artifact.sha256,
         cache_hit: res.artifact.cache_hit,
-        out: out_p.map(|p| p.to_string_lossy().into_owned()),
+        direct: args.direct || args.is_fig,
+        out: args.out_p.map(|p| p.to_string_lossy().into_owned()),
         diagnostics: res.output.diagnostics,
     }))
 }
@@ -202,8 +255,10 @@ pub(super) fn run_diff(cmd: &ParsedCmd) -> DesignResult<u8> {
             max_edge: None,
             background: None,
         };
-        let b_png = engine.render(&base_rel, node, &req)?.output.png_bytes;
-        let h_png = engine.render(&head_rel, node, &req)?.output.png_bytes;
+        let b_out = engine.render(&base_rel, node, &req)?.output;
+        let h_out = engine.render(&head_rel, node, &req)?.output;
+        res.diagnostics.extend(b_out.diagnostics);
+        res.diagnostics.extend(h_out.diagnostics);
         let budget = RequestMemoryBudget::new(engine.limits().max_peak_request_bytes);
         let tgt = ParityTarget {
             name: "diff".to_owned(),
@@ -220,7 +275,14 @@ pub(super) fn run_diff(cmd: &ParsedCmd) -> DesignResult<u8> {
             min_ssim: SSIM_CHECK_DISABLED,
             ignore_aa,
         };
-        res.visual = compare_png_bytes_with_budget(&h_png, &b_png, &tgt, false, &budget)?.diff;
+        res.visual = compare_png_bytes_with_budget(
+            &h_out.png_bytes,
+            &b_out.png_bytes,
+            &tgt,
+            false,
+            &budget,
+        )?
+        .diff;
         res
     } else {
         engine.diff(&base_rel, &head_rel, node, visual, opts)?
@@ -242,6 +304,7 @@ pub(super) fn run_diff(cmd: &ParsedCmd) -> DesignResult<u8> {
                     v.width, v.height, v.diff_pct, v.ssim
                 );
             }
+            emit_diagnostics_stderr(&result.diagnostics);
         }
         "ansi" | "text" => {
             print!("{}", format_diff_ansi(&result.semantic));
@@ -251,6 +314,7 @@ pub(super) fn run_diff(cmd: &ParsedCmd) -> DesignResult<u8> {
                     v.width, v.height, v.diff_pct, v.ssim
                 );
             }
+            emit_diagnostics_stderr(&result.diagnostics);
         }
         other => return Err(invalid_param(format!("invalid diff --format `{other}`"))),
     }

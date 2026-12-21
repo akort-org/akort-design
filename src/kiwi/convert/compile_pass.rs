@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{DesignError, DesignResult};
@@ -7,8 +8,8 @@ use crate::ir::{
     WireByteRange, WireGuid,
 };
 use crate::kiwi::schema_table::{
-    KiwiSchema, KiwiValue, decode_binary_schema_with_limits, default_fig_schema,
-    encode_field_with_budget, encode_message_with_budget,
+    KiwiSchema, KiwiValue, decode_binary_schema_with_limits, encode_field_with_budget,
+    encode_message_with_budget, try_default_fig_schema,
 };
 use crate::kiwi::stream::{WireMessageSplicer, WireStoreReader};
 use crate::kiwi::wire::ByteWriter;
@@ -17,6 +18,10 @@ use crate::limits::{DesignLimits, MemoryReservation, RequestMemoryBudget};
 use super::blob_table::{
     BlobTable, GuidAllocator, apply_preserved_unmodeled, apply_raw_unmodeled_fields,
     push_budgeted_vec,
+};
+use super::component_props::{
+    ComponentPropIdMap, PreservedPropDefs, ScopedPropIdMapGuard, collect_prop_def_canonical_map,
+    resolve_prop_def_canonical_chains,
 };
 use super::layout::extract_grid_track_guids;
 use super::node_export::{
@@ -361,6 +366,49 @@ fn collect_grid_parents(
     Ok((cols, rows, cidx, ridx))
 }
 
+fn collect_preserved_prop_defs(
+    c: &WireCtx<'_>,
+    id_to_g: &BTreeMap<NodeId, WireGuid>,
+) -> DesignResult<(PreservedPropDefs, MemoryReservation)> {
+    let mut out = PreservedPropDefs::default();
+    let mut res = c.budget.try_reserve(0)?;
+    let Some((p, _)) = c.preserved.zip(c.reader) else {
+        return Ok((out, res));
+    };
+    let mut cands = BTreeSet::new();
+    for (nid, node) in &c.doc.nodes {
+        if matches!(node.kind, NodeKind::Component | NodeKind::ComponentSet)
+            || !node.component_props.is_empty()
+        {
+            cands.insert(id_to_g[nid]);
+        }
+    }
+    for (&g, m) in &p.node_field_presence {
+        if m.present_fields.contains("componentPropDefs") {
+            cands.insert(g);
+        }
+    }
+    let mut seen = 0_usize;
+    let max_entries = c.limits.max_nodes.saturating_mul(16);
+    for g in cands {
+        let Some((nc, nc_res)) = c.decode(g)? else {
+            continue;
+        };
+        collect_prop_def_canonical_map(
+            &nc,
+            g,
+            &mut out,
+            &mut seen,
+            max_entries,
+            c.budget,
+            &mut res,
+        )?;
+        drop((nc, nc_res));
+    }
+    resolve_prop_def_canonical_chains(&mut out.def_to_canonical);
+    Ok((out, res))
+}
+
 fn emit_doc_node(
     c: &WireCtx<'_>,
     doc_guid: WireGuid,
@@ -584,7 +632,7 @@ fn compile_fig_inner(
 
     let schema = match owned_schema.as_ref() {
         Some((s, _)) => s,
-        None => default_fig_schema(),
+        None => try_default_fig_schema()?,
     };
     if schema.defs.len() > limits.max_schema_defs {
         return Err(DesignError::LimitExceeded {
@@ -716,6 +764,9 @@ fn compile_fig_inner(
     }
 
     let (grid_cols, grid_rows, grid_col_idx, grid_row_idx) = collect_grid_parents(&wctx, &id_to_g)?;
+    let (preserved_prop_defs, _prop_defs_res) = collect_preserved_prop_defs(&wctx, &id_to_g)?;
+    let prop_id_map = ComponentPropIdMap::build(doc, &id_to_g, &preserved_prop_defs, &mut alloc);
+    let _prop_id_guard = ScopedPropIdMapGuard::install(prop_id_map);
     let empty_w2s = BTreeMap::new();
     let wire_to_sha256 = preserved.map_or(&empty_w2s, |p| &p.asset_wire_to_sha256);
     let proj_ctx = NodeProjectionCtx {
@@ -728,6 +779,10 @@ fn compile_fig_inner(
         wire_to_sha256,
         grid_parent_row_index: &grid_row_idx,
         grid_parent_col_index: &grid_col_idx,
+        prop_def_to_canonical: &preserved_prop_defs.def_to_canonical,
+        max_prop_entries: limits.max_nodes.saturating_mul(16),
+        max_nesting_depth: limits.max_instance_depth,
+        cumulative_prop_entries: Cell::new(0),
     };
     let resolve_var_guid = |tok: &str| -> Option<(WireGuid, VariableType)> {
         let t = tok.strip_prefix(['$', '@']).unwrap_or(tok);

@@ -24,11 +24,14 @@ fn bind_solid_token(node: &mut NodeRecord, paint: &Paint, field: &str) {
     }
 }
 
-fn ensure_first_stroke(node: &mut NodeRecord) -> &mut Stroke {
-    if node.strokes.is_empty() {
-        node.strokes.push(Stroke::default());
+fn with_first_stroke(node: &mut NodeRecord, f: impl FnOnce(&mut Stroke)) {
+    if let Some(stroke) = node.strokes.first_mut() {
+        f(stroke);
+    } else {
+        let mut stroke = Stroke::default();
+        f(&mut stroke);
+        node.strokes.push(stroke);
     }
-    node.strokes.first_mut().expect("stroke pushed above")
 }
 
 impl<'a> Parser<'a> {
@@ -76,7 +79,7 @@ impl<'a> Parser<'a> {
                 } else {
                     let paint = self.parse_inline_fill_value()?;
                     bind_solid_token(node, &paint, "stroke");
-                    ensure_first_stroke(node).paint = paint;
+                    with_first_stroke(node, |stroke| stroke.paint = paint);
                 }
             }
             "stroke-width" | "stroke-weight" => {
@@ -87,11 +90,13 @@ impl<'a> Parser<'a> {
                         .fields
                         .insert("stroke_weight".to_owned(), tok);
                 } else {
-                    ensure_first_stroke(node).weight = self.expect_f32("stroke-width")?;
+                    let weight = self.expect_f32("stroke-width")?;
+                    with_first_stroke(node, |stroke| stroke.weight = weight);
                 }
             }
             "stroke-align" => {
-                ensure_first_stroke(node).align = self.parse_stroke_align()?;
+                let align = self.parse_stroke_align()?;
+                with_first_stroke(node, |stroke| stroke.align = align);
             }
             _ => return Ok(false),
         }
@@ -255,8 +260,19 @@ impl<'a> Parser<'a> {
             })?;
             Ok((bytes, None))
         } else {
+            let val_tok = self.peek().clone();
             let meta = self.parse_property_value()?;
-            Ok((Vec::new(), Some(meta)))
+            match meta {
+                PropertyValue::Object(_) | PropertyValue::Null => Ok((Vec::new(), Some(meta))),
+                _ => Err(self.error_at(
+                    &val_tok,
+                    format!(
+                        "expected `kiwi(\"...\")`, object literal `{{...}}`, or `null` for raw payload, found `{}`",
+                        token_desc(&val_tok.kind)
+                    ),
+                    Some("use `kiwi(\"<base64>\")` or a legacy object `{ ... }` / `null`"),
+                )),
+            }
         }
     }
 
@@ -680,5 +696,53 @@ impl<'a> Parser<'a> {
             _ => return Ok(false),
         }
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::error::DesignError;
+    use crate::ir::{EffectKind, NodeId, PaintKind, ParseMode, PropertyValue, StrokeAlign};
+    use crate::lang::parser::parse_source;
+
+    #[test]
+    fn legacy_raw_payload_rejects_non_object_literals_and_accepts_object_or_null() {
+        for bad_src in [
+            "design \"Bad\" version=1 {\n  rect \"R\" id=\"r\" {\n    fill pattern 42\n  }\n}\n",
+            "design \"Bad\" version=1 {\n  rect \"R\" id=\"r\" {\n    fill custom \"X\" \"str\"\n  }\n}\n",
+            "design \"Bad\" version=1 {\n  rect \"R\" id=\"r\" {\n    fill pattern true\n  }\n}\n",
+            "design \"Bad\" version=1 {\n  rect \"R\" id=\"r\" {\n    fill pattern [1, 2]\n  }\n}\n",
+            "design \"Bad\" version=1 {\n  rect \"R\" id=\"r\" {\n    effect-exotic \"GLASS\" 123\n  }\n}\n",
+        ] {
+            let err = parse_source(bad_src, None, ParseMode::Strict).unwrap_err();
+            assert!(matches!(err, DesignError::Parse(_)), "unexpected: {err:?}");
+        }
+
+        let ok_src = r#"
+design "Ok" version=1 {
+  rect "R" id="r" stroke-width=2 stroke-align=outside stroke=#112233 {
+    fill pattern {"scale": 2.0}
+    fill custom "FOO" null
+    effect-exotic "GLASS" null
+  }
+}
+"#;
+        let parsed = parse_source(ok_src, None, ParseMode::Strict).expect("valid raw payloads");
+        let node = &parsed.document.nodes[&NodeId::new("r")];
+        assert_eq!(node.strokes.len(), 1);
+        assert_eq!(node.strokes[0].weight, 2.0);
+        assert_eq!(node.strokes[0].align, StrokeAlign::Outside);
+        assert!(matches!(
+            &node.fills[0].kind,
+            PaintKind::Pattern { raw } if matches!(raw.metadata, Some(PropertyValue::Object(_)))
+        ));
+        assert!(matches!(
+            &node.fills[1].kind,
+            PaintKind::Custom { raw, .. } if matches!(raw.metadata, Some(PropertyValue::Null))
+        ));
+        assert!(matches!(
+            &node.effects[0].kind,
+            EffectKind::Exotic { raw, .. } if matches!(raw.metadata, Some(PropertyValue::Null))
+        ));
     }
 }

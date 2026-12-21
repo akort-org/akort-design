@@ -511,10 +511,25 @@ fn check_node_floats(node_id: &NodeId, node: &NodeRecord) -> DesignResult<()> {
     }
     check_opt_finite(node.star_inner_radius, &ctx)?;
     for ov in &node.instance_overrides {
-        if let OverrideValue::Fills(paints) = &ov.value {
-            for paint in paints {
-                check_paint(paint, &ctx)?;
+        match &ov.value {
+            OverrideValue::Fills(paints) | OverrideValue::StrokePaints(paints) => {
+                for paint in paints {
+                    check_paint(paint, &ctx)?;
+                }
             }
+            OverrideValue::Opacity(opacity) => {
+                check_finite(*opacity, &ctx)?;
+            }
+            OverrideValue::Size { width, height } => {
+                check_finite(*width, &ctx)?;
+                check_finite(*height, &ctx)?;
+            }
+            OverrideValue::Text(_)
+            | OverrideValue::Icon(_)
+            | OverrideValue::ImageAsset(_)
+            | OverrideValue::Visible(_)
+            | OverrideValue::Property(_)
+            | OverrideValue::ComponentSwap(_) => {}
         }
     }
     Ok(())

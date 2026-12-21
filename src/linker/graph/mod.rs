@@ -11,7 +11,7 @@ use crate::ir::{
     DocumentColorProfile, ModuleKind, OverrideValue, Paint, PaintKind, ParseMode, ParsedModule,
     PreservedFigData, SharedPreservedFigData, WireGuid,
 };
-use crate::kiwi::schema_table::{decode_binary_schema_with_limits, default_fig_schema};
+use crate::kiwi::schema_table::{decode_binary_schema_with_limits, try_default_fig_schema};
 use crate::kiwi::stream::{
     compose_preserved_wire_stores, transcode_and_remap_derived_text,
     transcode_and_remap_raw_wire_field,
@@ -414,7 +414,7 @@ fn merge_preserved(
             .transpose()?;
         let dst_schema = match dst_owned_schema.as_ref() {
             Some((schema, _)) => schema,
-            None => default_fig_schema(),
+            None => try_default_fig_schema()?,
         };
         let src_owned_schema = (!same_schema && !src.schema_blob.is_empty())
             .then(|| decode_binary_schema_with_limits(&src.schema_blob, eff_budget, limits))
@@ -424,7 +424,7 @@ fn merge_preserved(
         } else {
             match src_owned_schema.as_ref() {
                 Some((schema, _)) => schema,
-                None => default_fig_schema(),
+                None => try_default_fig_schema()?,
             }
         };
         for (guid, dt) in src.derived_text.iter_mut() {
@@ -471,6 +471,7 @@ fn merge_preserved(
         node_unmodeled_fields,
         node_field_presence,
         derived_text,
+        derived_symbol_text,
         saved_geometry,
         extra_blobs: _,
         resource_guids,
@@ -509,6 +510,16 @@ fn merge_preserved(
         derived_text,
         &existing_wire_guids,
     );
+    for (key, mut sym_dt) in derived_symbol_text {
+        if !compose.blob_index_remap.is_empty() {
+            for glyph in &mut sym_dt.glyphs {
+                if let Some(&mapped) = compose.blob_index_remap.get(&glyph.commands_blob) {
+                    glyph.commands_blob = mapped;
+                }
+            }
+        }
+        dst_mut.derived_symbol_text.entry(key).or_insert(sym_dt);
+    }
     extend_missing_new_wire_guids(
         &mut dst_mut.saved_geometry,
         saved_geometry,
@@ -632,7 +643,9 @@ fn collect_referenced_assets(
                 collect_video_assets(&mut refs, &stroke.paint, rel_path)?;
             }
             for ov in &node.instance_overrides {
-                if let OverrideValue::Fills(paints) = &ov.value {
+                if let OverrideValue::Fills(paints) | OverrideValue::StrokePaints(paints) =
+                    &ov.value
+                {
                     for paint in paints {
                         collect_video_assets(&mut refs, paint, rel_path)?;
                     }

@@ -5,8 +5,9 @@ use crate::assets::{ValidationMode, WorkspaceAssetStore};
 use crate::error::{DesignError, DesignResult, ParseDiagnostic};
 use crate::fs::{FileDigest, WorkspaceFs as _};
 use crate::ir::{
-    AkDesignDocument, AssetStore, ColorRgba, FilePrecondition, NodeId, OccurrenceId, Paint,
-    PaintKind, ParseMode, ResolvedView, SplitProject, ThemeOverlay, VariableValue,
+    AkDesignDocument, AssetStore, ColorRgba, CompiledFigArtifact, FilePrecondition, NodeId,
+    OccurrenceId, Paint, PaintKind, ParseMode, ResolvedView, SplitProject, ThemeOverlay,
+    VariableValue,
 };
 use crate::kiwi::convert::import_fig_with_budget_and_limits;
 use crate::lang::AkDesignParser;
@@ -192,6 +193,38 @@ impl DesignEngine {
         }
         let fs = self.fs_for_limits(&fs_limits)?;
         crate::assets::png_budget::read_bytes_budgeted(&fs, rel_path, max_bytes, budget)
+    }
+
+    pub(super) fn load_fig_for_render_with_peeked(
+        &self,
+        file: &str,
+        overlay: Option<&ThemeOverlay>,
+        budget: &RequestMemoryBudget,
+        peeked: &PeekedManifestSnapshot,
+    ) -> DesignResult<(
+        AkDesignDocument,
+        AssetStore,
+        Option<ThemeOverlay>,
+        CompiledFigArtifact,
+    )> {
+        let limits = &peeked.effective_limits;
+        let eff_budget = Self::effective_budget(Some(budget), limits);
+        let (fig_bytes, guard) = self.read_bytes_budgeted_with_limits(
+            file,
+            limits.max_fig_input_bytes,
+            limits,
+            &eff_budget,
+        )?;
+        let artifact = CompiledFigArtifact {
+            path: file.to_owned(),
+            sha256: sha256_hex(&fig_bytes),
+            bytes_len: fig_bytes.len(),
+            cache_hit: false,
+        };
+        let (doc, assets) = import_fig_with_budget_and_limits(&fig_bytes, &eff_budget, limits)?;
+        drop((fig_bytes, guard));
+        let (eff_overlay, _) = self.resolve_effective_overlay_with_limits(&doc, overlay, limits)?;
+        Ok((doc, assets, eff_overlay, artifact))
     }
 
     pub(super) fn load_and_link_with_peeked(

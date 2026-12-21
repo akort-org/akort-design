@@ -12,8 +12,8 @@ use akort_design::ir::{
 };
 use akort_design::kiwi::{
     KiwiSchema, KiwiValue, WireMessageSplicer, WireStoreReader, decode_binary_schema,
-    decode_field_exact_with_limits, default_fig_schema, encode_field_with_budget, kiwi_to_property,
-    property_to_kiwi_for_field,
+    decode_field_exact_with_limits, encode_field_with_budget, kiwi_to_property,
+    property_to_kiwi_for_field, try_default_fig_schema,
 };
 use akort_design::limits::{DesignLimits, RequestMemoryBudget};
 use akort_design::traits::DesignFormatter;
@@ -441,7 +441,7 @@ pub fn minimal_f37_project_with_owner(
 }
 
 pub fn build_wire_store_for_guids(guids: &[WireGuid]) -> CompactWireStore {
-    let schema = default_fig_schema();
+    let schema = try_default_fig_schema().expect("embedded fig.kiwi.bin schema");
     let budget = RequestMemoryBudget::default();
     let limits = DesignLimits::default();
     let mut splicer = WireMessageSplicer::new(&budget).expect("wire splicer");
@@ -492,7 +492,7 @@ pub fn read_preserved_nc_field(
         .flatten();
     let schema = match decoded_schema.as_ref() {
         Some(s) => s,
-        None => default_fig_schema(),
+        None => try_default_fig_schema().expect("embedded fig.kiwi.bin schema"),
     };
     let budget = RequestMemoryBudget::default();
     let limits = DesignLimits::default();
@@ -520,7 +520,7 @@ pub fn read_preserved_blob_payload(preserved: &PreservedFigData, idx: u32) -> Op
         .flatten();
     let schema = match decoded_schema.as_ref() {
         Some(s) => s,
-        None => default_fig_schema(),
+        None => try_default_fig_schema().expect("embedded fig.kiwi.bin schema"),
     };
     let budget = RequestMemoryBudget::default();
     let limits = DesignLimits::default();
@@ -549,7 +549,7 @@ pub fn preserved_to_fa253fa_json(
         .flatten();
     let schema = match decoded_schema.as_ref() {
         Some(s) => s,
-        None => default_fig_schema(),
+        None => try_default_fig_schema().expect("embedded fig.kiwi.bin schema"),
     };
     let budget = RequestMemoryBudget::default();
     let limits = DesignLimits::default();

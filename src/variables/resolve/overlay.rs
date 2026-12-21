@@ -2,9 +2,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    AkDesignDocument, ColorRgba, SharedStyle, ThemeOverlay, VariableCollection, VariableDef,
-    VariableType, VariableValue, normalize_f32,
+    AkDesignDocument, CapabilityDiagnostic, ColorRgba, SharedStyle, ThemeOverlay,
+    VariableCollection, VariableDef, VariableType, VariableValue, normalize_f32,
 };
+
+use super::DiagSink;
 
 pub fn parse_token_override_value(
     raw: &str,
@@ -233,6 +235,7 @@ pub(super) fn lookup_mode_value(
     var_name: &str,
     var_def: &VariableDef,
     mode_key: &str,
+    diag: Option<&mut DiagSink<'_>>,
 ) -> DesignResult<VariableValue> {
     if let Some(v) = find_value_in_mode(col, var_def, mode_key) {
         return Ok(v.clone());
@@ -241,6 +244,18 @@ pub(super) fn lookup_mode_value(
         && col.default_mode != mode_key
         && let Some(v) = find_value_in_mode(col, var_def, &col.default_mode)
     {
+        if !mode_key.is_empty()
+            && let Some(sink) = diag
+        {
+            sink.out.push(CapabilityDiagnostic {
+                code: "VariableModeFallback".to_owned(),
+                node_id: sink.node_id.map(str::to_owned),
+                message: format!(
+                    "variable `{col_key}.{var_name}` has no value for mode `{mode_key}`; fell back to default mode `{}`",
+                    col.default_mode
+                ),
+            });
+        }
         return Ok(v.clone());
     }
     if col.default_mode.is_empty()
@@ -252,6 +267,18 @@ pub(super) fn lookup_mode_value(
             first.name.as_str()
         };
         if let Some(v) = find_value_in_mode(col, var_def, first_key) {
+            if !mode_key.is_empty()
+                && first_key != mode_key
+                && let Some(sink) = diag
+            {
+                sink.out.push(CapabilityDiagnostic {
+                    code: "VariableModeFallback".to_owned(),
+                    node_id: sink.node_id.map(str::to_owned),
+                    message: format!(
+                        "variable `{col_key}.{var_name}` has no value for mode `{mode_key}`; fell back to mode `{first_key}`"
+                    ),
+                });
+            }
             return Ok(v.clone());
         }
     }
@@ -380,7 +407,7 @@ pub(crate) fn lookup_effective_raw_value(
         .get(col_key)
         .map(String::as_str)
         .unwrap_or(col.default_mode.as_str());
-    lookup_mode_value(col_key, col, var_name, var_def, mode_key).ok()
+    lookup_mode_value(col_key, col, var_name, var_def, mode_key, None).ok()
 }
 
 pub(crate) fn resolve_alias_target(

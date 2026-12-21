@@ -106,6 +106,7 @@ fn ir_determinism_and_negative_zero() {
             }],
             glyph_blobs: vec![1, 2, 3],
             raw_kiwi_bytes: vec![0x01, 0x02, 0x03, 0x00],
+            truncation_start_index: None,
         },
     );
     preserved.plugin_data.insert(
@@ -218,6 +219,7 @@ fn preserved_fig_data_survives_normalize_verbatim() {
             }],
             glyph_blobs: vec![7],
             raw_kiwi_bytes: raw_neg_zero_bytes.clone(),
+            truncation_start_index: None,
         },
     );
 
@@ -568,6 +570,7 @@ fn property_value_wire_types_and_project_limits_contracts() {
         }],
         glyph_blobs: vec![2],
         raw_kiwi_bytes: vec![9, 8, 7],
+        truncation_start_index: None,
     };
     let derived_rt: DerivedTextData =
         serde_json::from_str(&serde_json::to_string(&derived).expect("ser derived"))

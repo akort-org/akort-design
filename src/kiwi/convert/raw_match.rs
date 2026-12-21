@@ -256,16 +256,22 @@ pub(super) fn canonicalize_node_for_raw_match(
         }
     }
     for ov in &mut rec.instance_overrides {
-        if let OverrideValue::Fills(paints) = &mut ov.value {
-            for paint in paints {
-                normalize_paint_for_raw_match(
-                    paint,
-                    schema,
-                    resolve_var_guid,
-                    var_guid_to_token,
-                    wire_to_sha256,
-                );
+        match &mut ov.value {
+            OverrideValue::Fills(paints) | OverrideValue::StrokePaints(paints) => {
+                for paint in paints {
+                    normalize_paint_for_raw_match(
+                        paint,
+                        schema,
+                        resolve_var_guid,
+                        var_guid_to_token,
+                        wire_to_sha256,
+                    );
+                }
             }
+            OverrideValue::ImageAsset(img) => {
+                *img = resolve_imported_image_hash(img, wire_to_sha256);
+            }
+            _ => {}
         }
     }
     for tok in rec.variable_bindings.fields.values_mut() {

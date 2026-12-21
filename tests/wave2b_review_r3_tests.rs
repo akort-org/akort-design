@@ -21,8 +21,8 @@ use akort_design::ir::{
 use akort_design::kiwi::convert::decode_commands_blob_with_budget;
 use akort_design::kiwi::{
     FIG_KIWI_DEFAULT_VERSION, FigContainerKind, KiwiValue as K, WireMessageSplicer,
-    decode_binary_schema, default_fig_schema, encode_fig_container, encode_message,
-    import_fig_with_budget,
+    decode_binary_schema, encode_fig_container, encode_message, import_fig_with_budget,
+    try_default_fig_schema,
 };
 use akort_design::lang::parse_source;
 use akort_design::limits::{DesignLimits, MAX_FIG_INPUT_BYTES, RequestMemoryBudget};
@@ -468,7 +468,7 @@ fn f222_legacy_text_style_digest_reconstructs_raw_fill_paints() {
     assert_ne!(pre.styles["Hero"], single.styles["Hero"]);
 
     let sg = WireGuid::new(1, 77);
-    let schema = default_fig_schema();
+    let schema = try_default_fig_schema().expect("embedded fig.kiwi.bin schema");
     let (budget, limits) = (RequestMemoryBudget::default(), DesignLimits::default());
     let mut splicer = WireMessageSplicer::new(&budget).expect("splicer");
     let raw_paint = |vis, op, bm, c: ColorRgba| {

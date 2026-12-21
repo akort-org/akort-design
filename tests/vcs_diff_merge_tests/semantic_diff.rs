@@ -586,8 +586,8 @@ fn diff_emits_complete_node_summary_for_added_and_removed_nodes() {
             assert!(!s.is_artboard);
             assert_eq!(s.name, "Footer");
             assert_eq!(s.parent.as_deref(), Some("dashboard"));
-            assert!(s.width.abs() < f32::EPSILON && !s.width.is_sign_negative());
-            assert!((s.height - 48.0).abs() < f32::EPSILON);
+            assert!(s.width.abs() < f64::EPSILON && !s.width.is_sign_negative());
+            assert!((s.height - 48.0).abs() < f64::EPSILON);
         }
         other => panic!("expected NodeSummary for added footer, got {other:?}"),
     }
@@ -607,8 +607,8 @@ fn diff_emits_complete_node_summary_for_added_and_removed_nodes() {
             assert!(!s.is_artboard);
             assert_eq!(s.name, "Banner");
             assert_eq!(s.parent.as_deref(), Some("dashboard"));
-            assert!((s.width - 1440.0).abs() < f32::EPSILON);
-            assert!(s.height.abs() < f32::EPSILON && !s.height.is_sign_negative());
+            assert!((s.width - 1440.0).abs() < f64::EPSILON);
+            assert!(s.height.abs() < f64::EPSILON && !s.height.is_sign_negative());
         }
         other => panic!("expected NodeSummary for removed banner, got {other:?}"),
     }
@@ -805,8 +805,8 @@ fn diff_change_normalize_clears_negative_zero_across_all_diff_value_variants() {
     summary_change.normalize();
     match &summary_change.before {
         Some(DiffValue::NodeSummary(s)) => {
-            assert!(s.width.abs() < f32::EPSILON && !s.width.is_sign_negative());
-            assert!(s.height.abs() < f32::EPSILON && !s.height.is_sign_negative());
+            assert!(s.width.abs() < f64::EPSILON && !s.width.is_sign_negative());
+            assert!(s.height.abs() < f64::EPSILON && !s.height.is_sign_negative());
         }
         other => panic!("expected normalized NodeSummary, got {other:?}"),
     }
@@ -912,15 +912,15 @@ fn diff_summaries_preserve_sorted_widened_keys_and_reject_lossy_coercion() {
     assert_eq!(missing_node_de, missing_node_ser);
 
     let hi_node_json = r#"{"height":48.0,"id":"n1","is_artboard":false,"kind":"Frame","name":"N","parent":null,"source_id":null,"width":0.1234567890123456}"#;
-    let hi_node_prop: PropertyValue = serde_json::from_str(hi_node_json).expect("prop");
-    let hi_node_ser = DiffValue::from_serializable(&hi_node_prop);
     let hi_node_de: DiffValue = serde_json::from_str(hi_node_json).expect("de hi node");
     assert!(matches!(
-        hi_node_ser,
-        DiffValue::Property(PropertyValue::Object(ref m))
-            if m.get("width") == Some(&PropertyValue::Float(0.1234567890123456))
+        hi_node_de,
+        DiffValue::NodeSummary(ref s) if s.width.to_bits() == 0.1234567890123456_f64.to_bits()
     ));
-    assert_eq!(hi_node_de, hi_node_ser);
+    assert_eq!(
+        serde_json::to_string(&hi_node_de).expect("re-ser hi node"),
+        hi_node_json
+    );
 
     let hi_page_json = r#"{"background":{"a":1.0,"b":1.0,"g":0.5,"r":0.1234567890123456},"id":"p2","name":"Details","root_children":[]}"#;
     let hi_page_prop: PropertyValue = serde_json::from_str(hi_page_json).expect("prop");
@@ -940,11 +940,22 @@ fn diff_summaries_preserve_sorted_widened_keys_and_reject_lossy_coercion() {
     let ulp_node_de: DiffValue = serde_json::from_str(ulp_node_json).expect("de 1-ulp node");
     assert!(matches!(
         ulp_node_de,
-        DiffValue::Property(PropertyValue::Object(_))
+        DiffValue::NodeSummary(ref s) if s.width.to_bits() == 1.0000000000000002_f64.to_bits()
     ));
     assert_eq!(
         serde_json::to_string(&ulp_node_de).expect("re-ser 1-ulp node"),
         ulp_node_json
+    );
+    let big_int_node_json = r#"{"height":48.0,"id":"n1","is_artboard":false,"kind":"Frame","name":"N","parent":null,"source_id":null,"width":9007199254740993}"#;
+    let big_int_node_de: DiffValue =
+        serde_json::from_str(big_int_node_json).expect("de big int node");
+    assert!(matches!(
+        big_int_node_de,
+        DiffValue::Property(PropertyValue::Object(_))
+    ));
+    assert_eq!(
+        serde_json::to_string(&big_int_node_de).expect("re-ser big int node"),
+        big_int_node_json
     );
 
     let int_dv = DiffValue::Int(1);

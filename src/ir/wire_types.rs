@@ -559,41 +559,44 @@ fn req<T, E: de::Error>(slot: Option<T>, field: &'static str) -> Result<T, E> {
     slot.ok_or_else(|| E::missing_field(field))
 }
 
-fn json_f64_step(y: f64) -> Option<f64> {
-    let s = serde_json::to_string(&y).ok()?;
-    serde_json::from_str::<f64>(&s).ok()
+pub(crate) fn f32_widened_roundtrips_json(v: f32) -> bool {
+    let widened = f64::from(normalize_f32(v));
+    serde_json::to_string(&widened)
+        .ok()
+        .and_then(|s| serde_json::from_str::<f64>(&s).ok())
+        .is_some_and(|parsed| parsed.to_bits() == widened.to_bits())
 }
 
-pub(crate) fn f32_wire_fixed_point(v: f32) -> f64 {
-    if v == 0.0 || !v.is_finite() {
-        return f64::from(v);
-    }
-    let y0 = f64::from(v);
-    let mut y = y0;
-    for _ in 0..4 {
-        let Some(next) = json_f64_step(y) else {
-            return y;
-        };
-        if next.to_bits() == y.to_bits() {
-            return y;
-        }
-        y = next;
-    }
-    // Rare 2-cycle under non-roundtrip serde_json parser (e.g. f32::MAX): pick nearest
-    // f64 fixed point that still casts back to the exact same f32.
-    let base_bits = y0.to_bits();
-    for delta in 1u64..=64 {
-        for cand_bits in [base_bits.wrapping_sub(delta), base_bits.wrapping_add(delta)] {
-            let cand = f64::from_bits(cand_bits);
-            if cand.is_finite()
-                && (cand as f32).to_bits() == v.to_bits()
-                && json_f64_step(cand).is_some_and(|next| next.to_bits() == cand_bits)
-            {
-                return cand;
+struct StrictF64(f64);
+
+impl<'de> Deserialize<'de> for StrictF64 {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = StrictF64;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a finite lossless f64 number")
+            }
+            fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                v.is_finite()
+                    .then_some(StrictF64(v))
+                    .ok_or_else(|| E::custom("non-finite f64"))
+            }
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                let f = v as f64;
+                (f.is_finite() && (f as i128) == i128::from(v))
+                    .then_some(StrictF64(f))
+                    .ok_or_else(|| E::custom("i64 loses precision as f64"))
+            }
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                let f = v as f64;
+                (f.is_finite() && (f as u128) == u128::from(v))
+                    .then_some(StrictF64(f))
+                    .ok_or_else(|| E::custom("u64 loses precision as f64"))
             }
         }
+        deserializer.deserialize_any(V)
     }
-    y
 }
 
 struct StrictF32(f32);
@@ -604,27 +607,13 @@ impl<'de> Deserialize<'de> for StrictF32 {
         impl<'de> Visitor<'de> for V {
             type Value = StrictF32;
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a finite lossless f32 number")
+                f.write_str("a finite exact f32 number")
             }
             fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
-                if !v.is_finite() {
-                    return Err(E::custom("non-finite f32"));
-                }
                 let f = v as f32;
-                let candidate = if f.is_finite() {
-                    f
-                } else if v > 0.0 && v.to_bits() == f32_wire_fixed_point(f32::MAX).to_bits() {
-                    f32::MAX
-                } else if v < 0.0 && v.to_bits() == f32_wire_fixed_point(f32::MIN).to_bits() {
-                    f32::MIN
-                } else {
-                    return Err(E::custom("f32 out of range"));
-                };
-                if v.to_bits() == f32_wire_fixed_point(candidate).to_bits() {
-                    Ok(StrictF32(candidate))
-                } else {
-                    Err(E::custom("f64 loses precision as f32"))
-                }
+                (v.is_finite() && f.is_finite() && f64::from(f).to_bits() == v.to_bits())
+                    .then_some(StrictF32(f))
+                    .ok_or_else(|| E::custom("f64 loses precision as f32"))
             }
             fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
                 let f = v as f32;
@@ -648,10 +637,10 @@ struct WidenedSortedColor(ColorRgba);
 impl Serialize for WidenedSortedColor {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut s = serializer.serialize_struct("ColorRgba", 4)?;
-        s.serialize_field("a", &f32_wire_fixed_point(self.0.a))?;
-        s.serialize_field("b", &f32_wire_fixed_point(self.0.b))?;
-        s.serialize_field("g", &f32_wire_fixed_point(self.0.g))?;
-        s.serialize_field("r", &f32_wire_fixed_point(self.0.r))?;
+        s.serialize_field("a", &f64::from(self.0.a))?;
+        s.serialize_field("b", &f64::from(self.0.b))?;
+        s.serialize_field("g", &f64::from(self.0.g))?;
+        s.serialize_field("r", &f64::from(self.0.r))?;
         s.end()
     }
 }
@@ -697,8 +686,8 @@ pub struct NodeSummary {
     pub is_artboard: bool,
     pub name: String,
     pub parent: Option<String>,
-    pub width: f32,
-    pub height: f32,
+    pub width: f64,
+    pub height: f64,
 }
 
 impl NodeSummary {
@@ -710,28 +699,28 @@ impl NodeSummary {
             is_artboard: node.is_artboard,
             name: node.name.clone(),
             parent: node.parent.as_ref().map(|p| p.as_str().to_owned()),
-            width: normalize_f32(node.width),
-            height: normalize_f32(node.height),
+            width: f64::from(normalize_f32(node.width)),
+            height: f64::from(normalize_f32(node.height)),
         }
     }
 
     pub fn normalize(&mut self) {
-        self.width = normalize_f32(self.width);
-        self.height = normalize_f32(self.height);
+        self.width = normalize_f64(self.width);
+        self.height = normalize_f64(self.height);
     }
 }
 
 impl Serialize for NodeSummary {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut s = serializer.serialize_struct("NodeSummary", 8)?;
-        s.serialize_field("height", &f32_wire_fixed_point(self.height))?;
+        s.serialize_field("height", &self.height)?;
         s.serialize_field("id", &self.id)?;
         s.serialize_field("is_artboard", &self.is_artboard)?;
         s.serialize_field("kind", &self.kind)?;
         s.serialize_field("name", &self.name)?;
         s.serialize_field("parent", &self.parent)?;
         s.serialize_field("source_id", &self.source_id)?;
-        s.serialize_field("width", &f32_wire_fixed_point(self.width))?;
+        s.serialize_field("width", &self.width)?;
         s.end()
     }
 }
@@ -765,8 +754,8 @@ impl<'de> Deserialize<'de> for NodeSummary {
                         "is_artboard" => set_once(&mut artboard, "is_artboard", map.next_value()?)?,
                         "name" => set_once(&mut name, "name", map.next_value()?)?,
                         "parent" => set_once(&mut parent, "parent", map.next_value()?)?,
-                        "width" => set_once(&mut w, "width", map.next_value::<StrictF32>()?.0)?,
-                        "height" => set_once(&mut h, "height", map.next_value::<StrictF32>()?.0)?,
+                        "width" => set_once(&mut w, "width", map.next_value::<StrictF64>()?.0)?,
+                        "height" => set_once(&mut h, "height", map.next_value::<StrictF64>()?.0)?,
                         other => return Err(de::Error::unknown_field(other, FIELDS)),
                     }
                 }

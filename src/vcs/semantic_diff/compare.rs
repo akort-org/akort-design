@@ -54,7 +54,16 @@ fn page_summary(page: &PageMeta, idx: &DocIndex<'_>) -> DiffValue {
         root_children: roots,
     };
     summary.normalize();
-    DiffValue::from(summary)
+    let exact_bg = summary.background.is_none_or(|bg| {
+        [bg.r, bg.g, bg.b, bg.a]
+            .into_iter()
+            .all(crate::ir::wire_types::f32_widened_roundtrips_json)
+    });
+    if exact_bg {
+        DiffValue::from(summary)
+    } else {
+        DiffValue::from_serializable(&summary)
+    }
 }
 
 fn common_subsequence_reordered<T: Ord>(base: &[T], head: &[T]) -> bool {

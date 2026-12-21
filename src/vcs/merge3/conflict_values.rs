@@ -286,9 +286,8 @@ fn is_exact_widened_f32(v: f32) -> bool {
     serde_json::to_string(&v)
         .ok()
         .and_then(|s| serde_json::from_str::<f64>(&s).ok())
-        .is_some_and(|parsed| {
-            parsed.to_bits() == crate::ir::wire_types::f32_wire_fixed_point(v).to_bits()
-        })
+        .is_some_and(|parsed| parsed.to_bits() == f64::from(v).to_bits())
+        && crate::ir::wire_types::f32_widened_roundtrips_json(v)
 }
 
 fn page_meta_conflict_value(page: &PageMeta) -> DiffValue {

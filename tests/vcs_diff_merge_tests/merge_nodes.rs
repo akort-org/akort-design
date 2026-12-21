@@ -638,8 +638,8 @@ fn merge_conflicts_emit_normalized_node_summary_and_float_diff_values() {
             assert!(!s.is_artboard);
             assert_eq!(s.name, "Body");
             assert_eq!(s.parent.as_deref(), Some("dashboard"));
-            assert!(s.width.abs() < f32::EPSILON && !s.width.is_sign_negative());
-            assert!((s.height - 836.0).abs() < f32::EPSILON);
+            assert!(s.width.abs() < f64::EPSILON && !s.width.is_sign_negative());
+            assert!((s.height - 836.0).abs() < f64::EPSILON);
         }
         other => panic!("expected NodeSummary for base, got {other:?}"),
     }
@@ -651,8 +651,8 @@ fn merge_conflicts_emit_normalized_node_summary_and_float_diff_values() {
             assert!(!s.is_artboard);
             assert_eq!(s.name, "Body");
             assert_eq!(s.parent.as_deref(), Some("dashboard"));
-            assert!(s.width.abs() < f32::EPSILON && !s.width.is_sign_negative());
-            assert!((s.height - 900.0).abs() < f32::EPSILON);
+            assert!(s.width.abs() < f64::EPSILON && !s.width.is_sign_negative());
+            assert!((s.height - 900.0).abs() < f64::EPSILON);
         }
         other => panic!("expected NodeSummary for ours, got {other:?}"),
     }
@@ -834,21 +834,22 @@ fn merge_pages_existence_conflict_emits_sorted_non_widened_page_meta() {
 
 #[test]
 fn f144_f145_summary_wire_fixed_point_parity_and_lossless_roundtrip() {
-    use akort_design::ir::{NodeSummary, PageSummary};
+    use akort_design::ir::{DiffKind, NodeSummary};
     use akort_design::vcs::{
         diff_documents, format_diff_ansi, format_diff_json, format_diff_markdown,
     };
 
-    // F144: all 256 byte-derived RGB channels match legacy 2676472 JSON/ANSI/Markdown output
-    // AND round-trip as typed PageSummary without any rewrite.
+    let base = sample_base_document();
+    // F144 + F153: all 256 byte-derived values match 2676472 on BOTH PageSummary & NodeSummary.
     for byte in 0u8..=255u8 {
         let ch = f32::from(byte) / 255.0_f32;
-        let legacy_val = serde_json::to_string(&f64::from(ch))
-            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s))
-            .expect("legacy channel value");
-        let summary = PageSummary {
-            id: format!("p-{byte}"),
-            name: "Channel".to_owned(),
+        let legacy_page_r: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&f64::from(ch)).expect("s")).expect("v");
+        let legacy_node_w = serde_json::json!(f64::from(ch));
+        let mut head = base.clone();
+        head.pages.push(PageMeta {
+            id: NodeId::new(format!("p-{byte}")),
+            name: "Ch".to_owned(),
             background: Some(ColorRgba {
                 r: ch,
                 g: 0.5,
@@ -856,90 +857,138 @@ fn f144_f145_summary_wire_fixed_point_parity_and_lossless_roundtrip() {
                 a: 1.0,
             }),
             root_children: Vec::new(),
-        };
-        let dv = DiffValue::from(summary.clone());
-        let json = serde_json::to_string(&dv).expect("ser page summary");
-        let parsed_val: serde_json::Value = serde_json::from_str(&json).expect("json value");
-        assert_eq!(
-            parsed_val["background"]["r"], legacy_val,
-            "byte {byte}: page summary r channel must match legacy 2676472 output"
+        });
+        let mut node = make_node(
+            &format!("n-{byte}"),
+            None,
+            NodeKind::Rectangle,
+            "ChN",
+            Some("dashboard"),
+            ch,
+            48.0,
         );
-        let rt: DiffValue = serde_json::from_str(&json).expect("rt page summary");
-        assert_eq!(rt, dv, "byte {byte}: must round-trip as typed PageSummary");
+        node.order_key = format!("z{byte:03}");
+        head.nodes
+            .get_mut(&NodeId::new("dashboard"))
+            .unwrap()
+            .children
+            .push(node.id.clone());
+        head.nodes.insert(node.id.clone(), node);
+
+        let report = diff_documents(&base, &head);
+        let p_ch = report
+            .changes
+            .iter()
+            .find(|c| c.kind == DiffKind::Added && c.node_id == format!("page:p-{byte}"))
+            .unwrap();
+        let p_json = serde_json::to_string(&p_ch.after).unwrap();
         assert_eq!(
-            serde_json::to_string(&rt).expect("re-ser page summary"),
-            json,
-            "byte {byte}: must never rewrite serialized decimal"
+            serde_json::from_str::<serde_json::Value>(&p_json).unwrap()["background"]["r"],
+            legacy_page_r
+        );
+        assert_eq!(
+            Some(serde_json::from_str::<DiffValue>(&p_json).unwrap()),
+            p_ch.after
+        );
+
+        let n_ch = report
+            .changes
+            .iter()
+            .find(|c| c.kind == DiffKind::Added && c.node_id == format!("node:n-{byte}"))
+            .unwrap();
+        let n_json = serde_json::to_string(&n_ch.after).unwrap();
+        let expected_w_frag = format!(
+            "\"width\":{}",
+            serde_json::to_string(&legacy_node_w).unwrap()
+        );
+        assert!(
+            n_json.contains(&expected_w_frag),
+            "byte {byte}: expected {expected_w_frag} in {n_json}"
         );
     }
 
-    // Check explicit 31/255 channel through diff_documents across JSON, ANSI, and Markdown.
-    let base = sample_base_document();
-    let mut head = base.clone();
-    head.pages.push(PageMeta {
+    // Explicit 31/255 check across JSON, ANSI, Markdown & node-existence merge conflicts.
+    let mut head31 = base.clone();
+    head31.pages.push(PageMeta {
         id: NodeId::new("page-31"),
-        name: "Channel31".to_owned(),
+        name: "Ch31".to_owned(),
         background: Some(ColorRgba::new(31.0 / 255.0, 0.5, 1.0, 1.0)),
         root_children: Vec::new(),
     });
-    let report = diff_documents(&base, &head);
-    let expected_r = r#""r":0.12156862765550612"#;
-    let json_out = format_diff_json(&report).expect("diff json");
-    let compact_json: String = json_out.chars().filter(|c| !c.is_whitespace()).collect();
-    assert!(compact_json.contains(expected_r), "json: {json_out}");
-    assert!(format_diff_ansi(&report).contains(expected_r));
-    assert!(format_diff_markdown(&report).contains(expected_r));
+    let mut n31 = make_node(
+        "node-31",
+        Some("node.c31"),
+        NodeKind::Rectangle,
+        "N31",
+        Some("dashboard"),
+        31.0 / 255.0,
+        48.0,
+    );
+    n31.order_key = "z31".to_owned();
+    head31
+        .nodes
+        .get_mut(&NodeId::new("dashboard"))
+        .unwrap()
+        .children
+        .push(n31.id.clone());
+    head31.nodes.insert(n31.id.clone(), n31);
+    let r31 = diff_documents(&base, &head31);
+    let (exp_p, exp_n) = (
+        r#""r":0.12156862765550612"#,
+        r#""width":0.12156862765550613"#,
+    );
+    let compact31: String = format_diff_json(&r31)
+        .unwrap()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    assert!(compact31.contains(exp_p) && compact31.contains(exp_n));
+    assert!(format_diff_ansi(&r31).contains(exp_p) && format_diff_ansi(&r31).contains(exp_n));
+    assert!(
+        format_diff_markdown(&r31).contains(exp_p) && format_diff_markdown(&r31).contains(exp_n)
+    );
+    let mut theirs31 = head31.clone();
+    theirs31
+        .nodes
+        .get_mut(&NodeId::new("node-31"))
+        .unwrap()
+        .name = "N31B".to_owned();
+    let m31 = merge_scenes(&base, &head31, &theirs31).unwrap();
+    let c31 = m31
+        .conflicts
+        .iter()
+        .find(|c| c.node_id == "source:node.c31" && c.property == "existence")
+        .unwrap();
+    assert!(serde_json::to_string(&c31.ours).unwrap().contains(exp_n));
 
-    // F145: 2-ULP drift values (-9.479744919641937e-35) and boundary f32s round-trip cleanly as NodeSummary.
-    let tricky_f32s: [f32; 9] = [
-        -9.479_745e-35_f32,
-        31.0_f32 / 255.0,
-        5.0_f32 / 255.0,
-        0.1_f32,
-        1.0_f32 / 3.0,
-        f32::MAX,
-        f32::MIN,
-        f32::MIN_POSITIVE,
-        f32::from_bits(1),
-    ];
-    for w in tricky_f32s {
-        let summary = NodeSummary {
-            id: "n-tricky".to_owned(),
-            source_id: None,
-            kind: NodeKind::Frame,
-            is_artboard: false,
-            name: "Tricky".to_owned(),
-            parent: None,
-            width: w,
-            height: 48.0,
-        };
-        let dv = DiffValue::from(summary);
-        let json = serde_json::to_string(&dv).expect("ser tricky node summary");
-        let rt: DiffValue = serde_json::from_str(&json).expect("rt tricky node summary");
-        assert_eq!(rt, dv, "f32 {w:e} must round-trip as typed NodeSummary");
-        assert_eq!(
-            serde_json::to_string(&rt).expect("re-ser tricky node summary"),
-            json,
-            "f32 {w:e} must preserve exact serialized wire text"
+    // F145: exact f64 -9.479744919641935e-35 is preserved bit-exact in NodeSummary and rejected by PageSummary StrictF32.
+    let two_ulp: f64 = -9.479744919641935e-35_f64;
+    let node_json = r#"{"height":48.0,"id":"n-2u","is_artboard":false,"kind":"Frame","name":"N","parent":null,"source_id":null,"width":-9.479744919641935e-35}"#;
+    let node_dv: DiffValue = serde_json::from_str(node_json).unwrap();
+    assert!(
+        matches!(node_dv, DiffValue::NodeSummary(ref s) if s.width.to_bits() == two_ulp.to_bits())
+    );
+    let tricky_node = DiffValue::from(NodeSummary {
+        id: "n-t".to_owned(),
+        source_id: None,
+        kind: NodeKind::Frame,
+        is_artboard: false,
+        name: "T".to_owned(),
+        parent: None,
+        width: f64::from(-9.479_745e-35_f32),
+        height: 48.0,
+    });
+    assert!(matches!(
+        serde_json::from_str::<DiffValue>(&serde_json::to_string(&tricky_node).unwrap()).unwrap(),
+        DiffValue::NodeSummary(_)
+    ));
+    for raw_r in ["0.12156862765550612", "-9.479744919641935e-35"] {
+        let pj = format!(
+            r#"{{"background":{{"a":1.0,"b":1.0,"g":0.5,"r":{raw_r}}},"id":"p1","name":"P","root_children":[]}}"#
         );
-    }
-
-    // Non-fixed-point f64 values must NOT be accepted or rewritten by StrictF32.
-    for raw_w in ["0.1", "0.12156862765550615", "1.0000000000000002"] {
-        let json = format!(
-            r#"{{"height":48.0,"id":"n1","is_artboard":false,"kind":"Frame","name":"N","parent":null,"source_id":null,"width":{raw_w}}}"#
-        );
-        let expected_prop: akort_design::ir::PropertyValue =
-            serde_json::from_str(&json).expect("de expected prop");
-        let dv: DiffValue = serde_json::from_str(&json).expect("de generic property");
-        assert!(
-            matches!(dv, DiffValue::Property(_)),
-            "non-fixed-point f64 {raw_w} must remain DiffValue::Property, got {dv:?}"
-        );
-        assert_eq!(
-            serde_json::to_string(&dv).expect("re-ser generic property"),
-            serde_json::to_string(&expected_prop).expect("ser expected prop"),
-            "non-fixed-point f64 {raw_w} must not be rewritten"
-        );
+        assert!(matches!(
+            serde_json::from_str::<DiffValue>(&pj).unwrap(),
+            DiffValue::Property(_)
+        ));
     }
 }

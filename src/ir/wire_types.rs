@@ -656,13 +656,43 @@ fn deserialize_strict_opt_color_rgba<'de, D>(deserializer: D) -> Result<Option<C
 where
     D: Deserializer<'de>,
 {
-    let opt = Option::<StrictColorRgba>::deserialize(deserializer)?;
-    Ok(opt.map(|c| ColorRgba {
-        r: c.r,
-        g: c.g,
-        b: c.b,
-        a: c.a,
-    }))
+    struct OptStrictColorVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for OptStrictColorVisitor {
+        type Value = Option<ColorRgba>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("null or a ColorRgba JSON object")
+        }
+
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D2: Deserializer<'de>>(
+            self,
+            deserializer: D2,
+        ) -> Result<Self::Value, D2::Error> {
+            deserializer.deserialize_map(Self)
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            let c =
+                StrictColorRgba::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+            Ok(Some(ColorRgba {
+                r: c.r,
+                g: c.g,
+                b: c.b,
+                a: c.a,
+            }))
+        }
+    }
+
+    deserializer.deserialize_option(OptStrictColorVisitor)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

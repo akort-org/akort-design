@@ -809,14 +809,36 @@ fn mcp_followups_utf8_object_only_and_nested_content_strictness() {
     ));
     assert!(serde_json::from_slice::<TypedMcpRequest>(bad_array).is_err());
 
-    // F20: Positional arrays must never deserialize into McpStructuredContent or McpResponseResult
+    // F20 & F23: Positional arrays (with all required fields) must never deserialize into MCP result enums
     assert!(serde_json::from_str::<McpStructuredContent>(r#"["<xml/>","a.fig",null]"#).is_err());
     assert!(
         serde_json::from_str::<McpResponseResult>(
-            r#"["2025-03-26",{"tools":{}},{"name":"a","version":"1"}]"#
+            r#"["2025-03-26",{"tools":{"listChanged":false}},{"name":"a","version":"1"}]"#
         )
         .is_err()
     );
+
+    // F22: Single-pass MapAccessDeserializer must preserve exact f64 bit patterns without double-parse drift
+    let probe_json = r#"{"metric":6.9908432209997421e-8}"#;
+    let expected_f64: f64 = serde_json::from_str("6.9908432209997421e-8").expect("expected f64");
+    let structured_probe: McpStructuredContent =
+        serde_json::from_str(probe_json).expect("de structured probe");
+    match structured_probe {
+        McpStructuredContent::Custom(map) => match map.get("metric") {
+            Some(PropertyValue::Float(v)) => assert_eq!(v.to_bits(), expected_f64.to_bits()),
+            other => panic!("expected exact float, got {other:?}"),
+        },
+        other => panic!("expected Custom, got {other:?}"),
+    }
+    let result_probe: McpResponseResult =
+        serde_json::from_str(probe_json).expect("de response result probe");
+    match result_probe {
+        McpResponseResult::Custom(map) => match map.get("metric") {
+            Some(PropertyValue::Float(v)) => assert_eq!(v.to_bits(), expected_f64.to_bits()),
+            other => panic!("expected exact float, got {other:?}"),
+        },
+        other => panic!("expected Custom, got {other:?}"),
+    }
 
     // F21: Unknown fields nested inside content blocks must fall through to Custom without loss
     let nested_ext = serde_json::json!({

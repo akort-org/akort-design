@@ -351,26 +351,58 @@ impl<'de> Deserialize<'de> for McpStructuredContent {
     where
         D: Deserializer<'de>,
     {
-        let obj = BTreeMap::<String, PropertyValue>::deserialize(deserializer)?;
-        let encoded = serde_json::to_string(&obj).map_err(serde::de::Error::custom)?;
-        let wire: McpStructuredContentWire =
-            serde_json::from_str(&encoded).map_err(serde::de::Error::custom)?;
-        Ok(match wire {
-            McpStructuredContentWire::Empty(v) => Self::Empty(v),
-            McpStructuredContentWire::Error(v) => Self::Error(v),
-            McpStructuredContentWire::VerifyLint(v) => Self::VerifyLint(v),
-            McpStructuredContentWire::VerifyLintMatrix(v) => Self::VerifyLintMatrix(v),
-            McpStructuredContentWire::VerifyOverlaps(v) => Self::VerifyOverlaps(v),
-            McpStructuredContentWire::VerifyOverlapsMatrix(v) => Self::VerifyOverlapsMatrix(v),
-            McpStructuredContentWire::VerifyDiffPixels(v) => Self::VerifyDiffPixels(v),
-            McpStructuredContentWire::VerifyDiffDesign(v) => Self::VerifyDiffDesign(v),
-            McpStructuredContentWire::Screenshot(v) => Self::Screenshot(v),
-            McpStructuredContentWire::DesignContext(v) => Self::DesignContext(v),
-            McpStructuredContentWire::VariableDefs(v) => Self::VariableDefs(v),
-            McpStructuredContentWire::Metadata(v) => Self::Metadata(v),
-            McpStructuredContentWire::CodeConnectMap(v) => Self::CodeConnectMap(v),
-            McpStructuredContentWire::Custom(v) => Self::Custom(v),
-        })
+        struct ObjectOnlyStructuredVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for ObjectOnlyStructuredVisitor {
+            type Value = McpStructuredContent;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object for MCP structuredContent")
+            }
+
+            fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let wire = McpStructuredContentWire::deserialize(
+                    serde::de::value::MapAccessDeserializer::new(map),
+                )?;
+                Ok(match wire {
+                    McpStructuredContentWire::Empty(v) => McpStructuredContent::Empty(v),
+                    McpStructuredContentWire::Error(v) => McpStructuredContent::Error(v),
+                    McpStructuredContentWire::VerifyLint(v) => McpStructuredContent::VerifyLint(v),
+                    McpStructuredContentWire::VerifyLintMatrix(v) => {
+                        McpStructuredContent::VerifyLintMatrix(v)
+                    }
+                    McpStructuredContentWire::VerifyOverlaps(v) => {
+                        McpStructuredContent::VerifyOverlaps(v)
+                    }
+                    McpStructuredContentWire::VerifyOverlapsMatrix(v) => {
+                        McpStructuredContent::VerifyOverlapsMatrix(v)
+                    }
+                    McpStructuredContentWire::VerifyDiffPixels(v) => {
+                        McpStructuredContent::VerifyDiffPixels(v)
+                    }
+                    McpStructuredContentWire::VerifyDiffDesign(v) => {
+                        McpStructuredContent::VerifyDiffDesign(v)
+                    }
+                    McpStructuredContentWire::Screenshot(v) => McpStructuredContent::Screenshot(v),
+                    McpStructuredContentWire::DesignContext(v) => {
+                        McpStructuredContent::DesignContext(v)
+                    }
+                    McpStructuredContentWire::VariableDefs(v) => {
+                        McpStructuredContent::VariableDefs(v)
+                    }
+                    McpStructuredContentWire::Metadata(v) => McpStructuredContent::Metadata(v),
+                    McpStructuredContentWire::CodeConnectMap(v) => {
+                        McpStructuredContent::CodeConnectMap(v)
+                    }
+                    McpStructuredContentWire::Custom(v) => McpStructuredContent::Custom(v),
+                })
+            }
+        }
+
+        deserializer.deserialize_map(ObjectOnlyStructuredVisitor)
     }
 }
 

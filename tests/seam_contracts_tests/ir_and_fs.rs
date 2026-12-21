@@ -769,6 +769,22 @@ fn diff_value_summaries_reject_extra_fields_without_loss() {
         serde_json::from_str(&serde_json::to_string(&page_bg_exact).expect("ser page bg exact"))
             .expect("de page bg exact");
     assert!(matches!(page_bg_exact_dv, DiffValue::PageSummary(_)));
+
+    // F24: Positional array for background must NOT coerce into ColorRgba
+    let page_bg_array_json = serde_json::json!({
+        "id": "p3",
+        "name": "Page 3",
+        "background": [1.0, 0.5, 0.25, 1.0],
+        "root_children": []
+    })
+    .to_string();
+    let page_bg_array_dv: DiffValue =
+        serde_json::from_str(&page_bg_array_json).expect("de page with array bg");
+    assert!(matches!(page_bg_array_dv, DiffValue::Property(_)));
+    let page_bg_array_rt: serde_json::Value =
+        serde_json::from_str(&serde_json::to_string(&page_bg_array_dv).expect("ser array bg"))
+            .expect("parse array bg rt");
+    assert!(page_bg_array_rt["background"].is_array());
 }
 
 #[test]

@@ -517,59 +517,44 @@ struct RawRequestEnvelopeVisitor;
 struct StrictIgnored;
 
 impl<'de> Deserialize<'de> for StrictIgnored {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct StrictIgnoredVisitor;
-
-        impl<'de> Visitor<'de> for StrictIgnoredVisitor {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
             type Value = StrictIgnored;
-
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str("any valid UTF-8 JSON value")
             }
-
             fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
                 Ok(StrictIgnored)
             }
-
             fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
                 Ok(StrictIgnored)
             }
-
             fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
                 Ok(StrictIgnored)
             }
-
             fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
                 Ok(StrictIgnored)
             }
-
             fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
                 Ok(StrictIgnored)
             }
-
             fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
                 Ok(StrictIgnored)
             }
-
             fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
                 Ok(StrictIgnored)
             }
-
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
                 while seq.next_element::<StrictIgnored>()?.is_some() {}
                 Ok(StrictIgnored)
             }
-
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 while map.next_entry::<StrictIgnored, StrictIgnored>()?.is_some() {}
                 Ok(StrictIgnored)
             }
         }
-
-        deserializer.deserialize_any(StrictIgnoredVisitor)
+        deserializer.deserialize_any(V)
     }
 }
 
@@ -938,21 +923,26 @@ pub enum McpResponseResult {
 }
 
 impl<'de> Deserialize<'de> for McpResponseResult {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let obj = BTreeMap::<String, PropertyValue>::deserialize(deserializer)?;
-        let encoded = serde_json::to_string(&obj).map_err(de::Error::custom)?;
-        let wire: McpResponseResultWire =
-            serde_json::from_str(&encoded).map_err(de::Error::custom)?;
-        Ok(match wire {
-            McpResponseResultWire::Empty(v) => Self::Empty(v),
-            McpResponseResultWire::Initialize(v) => Self::Initialize(v),
-            McpResponseResultWire::ToolsList(v) => Self::ToolsList(v),
-            McpResponseResultWire::ToolCall(v) => Self::ToolCall(v),
-            McpResponseResultWire::Custom(v) => Self::Custom(v),
-        })
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = McpResponseResult;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON object for MCP response result")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                let wire =
+                    McpResponseResultWire::deserialize(de::value::MapAccessDeserializer::new(map))?;
+                Ok(match wire {
+                    McpResponseResultWire::Empty(v) => McpResponseResult::Empty(v),
+                    McpResponseResultWire::Initialize(v) => McpResponseResult::Initialize(v),
+                    McpResponseResultWire::ToolsList(v) => McpResponseResult::ToolsList(v),
+                    McpResponseResultWire::ToolCall(v) => McpResponseResult::ToolCall(v),
+                    McpResponseResultWire::Custom(v) => McpResponseResult::Custom(v),
+                })
+            }
+        }
+        deserializer.deserialize_map(V)
     }
 }
 

@@ -327,6 +327,18 @@ pub fn single_file_sidecar_path(entrypoint: &str) -> String {
     format!("{entrypoint}.fig-envelope.json")
 }
 
+fn annotate_sidecar_error(rel_path: &str, err: DesignError) -> DesignError {
+    match err {
+        DesignError::Validation(msg) => match msg.strip_prefix("invalid preservation sidecar: ") {
+            Some(rest) => DesignError::Validation(format!(
+                "invalid preservation sidecar `{rel_path}`: {rest}"
+            )),
+            None => DesignError::Validation(msg),
+        },
+        other => other,
+    }
+}
+
 pub fn load_preservation_sidecar_with_budget_and_limits(
     fs: &dyn WorkspaceFs,
     rel_path: &str,
@@ -336,30 +348,24 @@ pub fn load_preservation_sidecar_with_budget_and_limits(
     if !fs.exists(rel_path)? {
         return Ok(None);
     }
-    let max_total = limits.clamped_to_hard_ceilings().max_project_total_bytes;
+    let clamped_limits = limits.clamped_to_hard_ceilings();
+    let max_total = clamped_limits.max_project_total_bytes;
     if let Some(budget) = budget {
         let (bytes, raw_res) = crate::assets::read_bytes_budgeted(fs, rel_path, max_total, budget)?;
         let byte_len = bytes.len();
         let digest = sha256_hex(&bytes);
-        let preflight_u64 = estimate_sidecar_json_parse_peak_bytes(&bytes);
-        let parse_ceiling = usize::try_from(preflight_u64)
-            .map_err(|_| DesignError::LimitExceeded {
-                limit: "MAX_PEAK_REQUEST_BYTES",
-                actual: preflight_u64,
-                max: budget.limit_bytes() as u64,
-            })?
-            .max(byte_len);
-        let mut parsed_res = budget.try_reserve(parse_ceiling)?;
-        let preserved: PreservedFigData = serde_json::from_slice(&bytes).map_err(|err| {
-            DesignError::Validation(format!("invalid preservation sidecar `{rel_path}`: {err}"))
-        })?;
+        let (preserved, preserved_res) =
+            crate::kiwi::convert::upgrade_legacy_preserved_envelope_with_budget(
+                &bytes,
+                budget,
+                &clamped_limits,
+            )
+            .map_err(|err| annotate_sidecar_error(rel_path, err))?;
         drop((bytes, raw_res));
-        let resident = preserved.estimated_heap_bytes().max(byte_len);
-        parsed_res.resize(resident)?;
         return Ok(Some((
             SharedPreservedFigData::with_budget_guard(
                 preserved,
-                ReservationHandle::from_reservation(parsed_res),
+                ReservationHandle::from(preserved_res),
             ),
             digest,
             byte_len,
@@ -368,9 +374,15 @@ pub fn load_preservation_sidecar_with_budget_and_limits(
     let bytes = fs.read_bytes(rel_path, max_total)?;
     let byte_len = bytes.len();
     let digest = sha256_hex(&bytes);
-    let preserved: PreservedFigData = serde_json::from_slice(&bytes).map_err(|err| {
-        DesignError::Validation(format!("invalid preservation sidecar `{rel_path}`: {err}"))
-    })?;
+    let local_budget = RequestMemoryBudget::new(clamped_limits.max_peak_request_bytes);
+    let (preserved, local_res) =
+        crate::kiwi::convert::upgrade_legacy_preserved_envelope_with_budget(
+            &bytes,
+            &local_budget,
+            &clamped_limits,
+        )
+        .map_err(|err| annotate_sidecar_error(rel_path, err))?;
+    drop((bytes, local_res));
     Ok(Some((
         SharedPreservedFigData::new(preserved),
         digest,

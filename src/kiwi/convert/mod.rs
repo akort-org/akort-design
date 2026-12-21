@@ -1,8 +1,10 @@
 mod blob_table;
 mod compile_pass;
+mod effects;
 mod geometry;
 mod import_pass;
 mod layout;
+mod legacy_upgrade;
 mod node_export;
 mod node_import;
 mod paints;
@@ -10,7 +12,9 @@ mod raw_match;
 mod text;
 mod utf;
 mod variables;
+mod zip_pack;
 
+pub(crate) use blob_table::resolve_preserved_blob_payload;
 pub use compile_pass::{
     compile_fig, compile_fig_with_budget, compile_fig_with_budget_and_limits,
     compile_fig_with_limits,
@@ -22,8 +26,11 @@ pub use geometry::{
 pub use import_pass::{
     import_fig, import_fig_with_budget, import_fig_with_budget_and_limits, import_fig_with_limits,
 };
+pub use legacy_upgrade::{
+    estimate_sidecar_json_parse_peak_bytes, upgrade_legacy_preserved_envelope_with_budget,
+};
 pub(crate) use paints::RawStylePaintDecoder;
-pub(crate) use raw_match::match_preserved_stroke_geometry_from_preserved;
+pub(crate) use raw_match::match_preserved_stroke_geometry_with_reader;
 pub use utf::{utf8_offset_to_utf16, utf16_offset_to_utf8};
 
 const AKORT_PLUGIN_ID: &str = "akort.design";

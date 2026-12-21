@@ -7,12 +7,15 @@ use crate::ir::{
     TextDecoration, Transform2D, VariableMode, VariableType, VariableValue, WireGuid,
 };
 use crate::kiwi::schema_table::{KiwiSchema, KiwiValue};
+use crate::kiwi::stream::WireStoreReader;
+use crate::limits::{DesignLimits, MemoryReservation, RequestMemoryBudget};
 
-use super::blob_table::{GuidAllocator, apply_preserved_unmodeled, emit_raw_records_for_guid};
-use super::paints::{effect_to_kiwi, paint_to_kiwi};
-use super::raw_match::{
-    collection_matches_raw_nc, raw_node_change_for, style_matches_raw_nc, variable_matches_raw_nc,
+use super::blob_table::{GuidAllocator, apply_preserved_unmodeled, apply_raw_unmodeled_fields};
+use super::compile_pass::{
+    PendingNodeEmissions, splice_all_records_for_guid, splice_primary_with_companions,
 };
+use super::paints::{effect_to_kiwi, paint_to_kiwi};
+use super::raw_match::{collection_matches_raw_nc, style_matches_raw_nc, variable_matches_raw_nc};
 use super::text::{
     emit_ot_features, font_name_to_kiwi, letter_spacing_to_kiwi, line_height_to_kiwi,
     text_case_to_wire, text_decoration_to_wire,
@@ -137,19 +140,48 @@ pub(super) fn extract_alias_guid(var_data: &KiwiValue) -> Option<WireGuid> {
     None
 }
 
+fn kv_map<const N: usize>(entries: [(&str, KiwiValue); N]) -> BTreeMap<String, KiwiValue> {
+    entries
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v))
+        .collect()
+}
+
+fn kv_obj<const N: usize>(entries: [(&str, KiwiValue); N]) -> KiwiValue {
+    KiwiValue::Object(kv_map(entries))
+}
+
+fn new_resource_nc(
+    guid: WireGuid,
+    parent_guid: WireGuid,
+    pos: usize,
+    node_type: &str,
+    name: String,
+) -> BTreeMap<String, KiwiValue> {
+    kv_map([
+        ("guid", guid_to_kiwi(guid)),
+        ("phase", KiwiValue::enum_named("CREATED")),
+        (
+            "parentIndex",
+            kv_obj([
+                ("guid", guid_to_kiwi(parent_guid)),
+                ("position", KiwiValue::String(fractional_position(pos))),
+            ]),
+        ),
+        ("type", KiwiValue::enum_named(node_type)),
+        ("name", KiwiValue::String(name)),
+    ])
+}
+
 pub(super) fn make_variable_alias_data(var_guid: WireGuid, resolved_type: &str) -> KiwiValue {
-    let mut alias_obj = BTreeMap::new();
-    alias_obj.insert("guid".to_owned(), guid_to_kiwi(var_guid));
-    let mut any_val = BTreeMap::new();
-    any_val.insert("alias".to_owned(), KiwiValue::Object(alias_obj));
-    let mut vd = BTreeMap::new();
-    vd.insert("value".to_owned(), KiwiValue::Object(any_val));
-    vd.insert("dataType".to_owned(), KiwiValue::enum_named("ALIAS"));
-    vd.insert(
-        "resolvedDataType".to_owned(),
-        KiwiValue::enum_named(resolved_type),
-    );
-    KiwiValue::Object(vd)
+    kv_obj([
+        (
+            "value",
+            kv_obj([("alias", kv_obj([("guid", guid_to_kiwi(var_guid))]))]),
+        ),
+        ("dataType", KiwiValue::enum_named("ALIAS")),
+        ("resolvedDataType", KiwiValue::enum_named(resolved_type)),
+    ])
 }
 
 pub(super) fn import_variable_value(
@@ -268,56 +300,38 @@ pub(super) fn variable_value_to_kiwi(
     var_pair_to_guid: &BTreeMap<(String, String), WireGuid>,
 ) -> KiwiValue {
     let mut any_val = BTreeMap::new();
-    let mut vd = BTreeMap::new();
-    let resolved = variable_type_to_wire(var_type);
-    match val {
+    let (dtype, resolved) = match val {
         VariableValue::Color(c) => {
             any_val.insert("colorValue".to_owned(), color_to_kiwi(*c));
-            vd.insert("dataType".to_owned(), KiwiValue::enum_named("COLOR"));
-            vd.insert(
-                "resolvedDataType".to_owned(),
-                KiwiValue::enum_named("COLOR"),
-            );
+            ("COLOR", "COLOR")
         }
         VariableValue::Float(f) => {
             any_val.insert("floatValue".to_owned(), KiwiValue::Float(*f));
-            vd.insert("dataType".to_owned(), KiwiValue::enum_named("FLOAT"));
-            vd.insert(
-                "resolvedDataType".to_owned(),
-                KiwiValue::enum_named("FLOAT"),
-            );
+            ("FLOAT", "FLOAT")
         }
         VariableValue::String(s) => {
             any_val.insert("textValue".to_owned(), KiwiValue::String(s.clone()));
-            vd.insert("dataType".to_owned(), KiwiValue::enum_named("STRING"));
-            vd.insert(
-                "resolvedDataType".to_owned(),
-                KiwiValue::enum_named("STRING"),
-            );
+            ("STRING", "STRING")
         }
         VariableValue::Boolean(b) => {
             any_val.insert("boolValue".to_owned(), KiwiValue::Bool(*b));
-            vd.insert("dataType".to_owned(), KiwiValue::enum_named("BOOLEAN"));
-            vd.insert(
-                "resolvedDataType".to_owned(),
-                KiwiValue::enum_named("BOOLEAN"),
-            );
+            ("BOOLEAN", "BOOLEAN")
         }
         VariableValue::Alias { collection, name } => {
             if let Some(&target_guid) = var_pair_to_guid.get(&(collection.clone(), name.clone())) {
-                let mut alias_obj = BTreeMap::new();
-                alias_obj.insert("guid".to_owned(), guid_to_kiwi(target_guid));
-                any_val.insert("alias".to_owned(), KiwiValue::Object(alias_obj));
+                any_val.insert(
+                    "alias".to_owned(),
+                    kv_obj([("guid", guid_to_kiwi(target_guid))]),
+                );
             }
-            vd.insert("dataType".to_owned(), KiwiValue::enum_named("ALIAS"));
-            vd.insert(
-                "resolvedDataType".to_owned(),
-                KiwiValue::enum_named(resolved),
-            );
+            ("ALIAS", variable_type_to_wire(var_type))
         }
-    }
-    vd.insert("value".to_owned(), KiwiValue::Object(any_val));
-    KiwiValue::Object(vd)
+    };
+    kv_obj([
+        ("dataType", KiwiValue::enum_named(dtype)),
+        ("resolvedDataType", KiwiValue::enum_named(resolved)),
+        ("value", KiwiValue::Object(any_val)),
+    ])
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -338,20 +352,12 @@ pub(super) fn export_node_props_overrides_vars_styles(
         let mut defs = Vec::with_capacity(node.component_props.len());
         for (pidx, (pname, pdef)) in node.component_props.iter().enumerate() {
             let pguid = alloc.alloc_deterministic(&format!("prop:{}:{pname}", nid.as_str()), 3);
-            let mut pm = BTreeMap::new();
-            pm.insert("id".to_owned(), guid_to_kiwi(pguid));
-            pm.insert("name".to_owned(), KiwiValue::String(pname.clone()));
-            pm.insert(
-                "sortPosition".to_owned(),
-                KiwiValue::String(fractional_position(pidx)),
-            );
             let ptype_wire = match pdef.prop_type {
                 ComponentPropType::Boolean => "BOOL",
                 ComponentPropType::Text => "TEXT",
                 ComponentPropType::InstanceSwap => "INSTANCE_SWAP",
                 ComponentPropType::Variant => "VARIANT",
             };
-            pm.insert("type".to_owned(), KiwiValue::enum_named(ptype_wire));
             let mut iv = BTreeMap::new();
             match pdef.prop_type {
                 ComponentPropType::Boolean => {
@@ -361,12 +367,11 @@ pub(super) fn export_node_props_overrides_vars_styles(
                     );
                 }
                 ComponentPropType::Text | ComponentPropType::Variant => {
-                    let mut td = BTreeMap::new();
-                    td.insert(
-                        "characters".to_owned(),
-                        KiwiValue::String(pdef.default_value.as_str().unwrap_or("").to_owned()),
+                    let chars = pdef.default_value.as_str().unwrap_or("").to_owned();
+                    iv.insert(
+                        "textValue".to_owned(),
+                        kv_obj([("characters", KiwiValue::String(chars))]),
                     );
-                    iv.insert("textValue".to_owned(), KiwiValue::Object(td));
                 }
                 ComponentPropType::InstanceSwap => {
                     if let Some(target_str) = pdef.default_value.as_str()
@@ -376,8 +381,13 @@ pub(super) fn export_node_props_overrides_vars_styles(
                     }
                 }
             }
-            pm.insert("initialValue".to_owned(), KiwiValue::Object(iv));
-            defs.push(KiwiValue::Object(pm));
+            defs.push(kv_obj([
+                ("id", guid_to_kiwi(pguid)),
+                ("name", KiwiValue::String(pname.clone())),
+                ("sortPosition", KiwiValue::String(fractional_position(pidx))),
+                ("type", KiwiValue::enum_named(ptype_wire)),
+                ("initialValue", KiwiValue::Object(iv)),
+            ]));
         }
         nc.insert("componentPropDefs".to_owned(), KiwiValue::Array(defs));
     }
@@ -386,8 +396,7 @@ pub(super) fn export_node_props_overrides_vars_styles(
         && let Some(comp_id) = &node.component_id
         && let Some(&comp_guid) = node_id_to_guid.get(comp_id)
     {
-        let mut sd = BTreeMap::new();
-        sd.insert("symbolID".to_owned(), guid_to_kiwi(comp_guid));
+        let mut sd = kv_map([("symbolID", guid_to_kiwi(comp_guid))]);
         if !node.instance_overrides.is_empty() {
             let mut ov_list = Vec::new();
             for ov in &node.instance_overrides {
@@ -405,15 +414,14 @@ pub(super) fn export_node_props_overrides_vars_styles(
                 if guids.is_empty() {
                     continue;
                 }
-                let mut gp = BTreeMap::new();
-                gp.insert("guids".to_owned(), KiwiValue::Array(guids));
-                let mut entry = BTreeMap::new();
-                entry.insert("guidPath".to_owned(), KiwiValue::Object(gp));
+                let mut entry =
+                    kv_map([("guidPath", kv_obj([("guids", KiwiValue::Array(guids))]))]);
                 match &ov.value {
                     OverrideValue::Text(s) => {
-                        let mut td = BTreeMap::new();
-                        td.insert("characters".to_owned(), KiwiValue::String(s.clone()));
-                        entry.insert("textData".to_owned(), KiwiValue::Object(td));
+                        entry.insert(
+                            "textData".to_owned(),
+                            kv_obj([("characters", KiwiValue::String(s.clone()))]),
+                        );
                     }
                     OverrideValue::Visible(v) => {
                         entry.insert("visible".to_owned(), KiwiValue::Bool(*v));
@@ -439,52 +447,52 @@ pub(super) fn export_node_props_overrides_vars_styles(
     }
 
     if !node.variable_bindings.fields.is_empty() {
-        let mut entries = Vec::new();
-        for (field, tok) in &node.variable_bindings.fields {
-            let Some(vf) = ir_field_to_variable_field(field) else {
-                continue;
-            };
-            let Some((vg, vtype)) = resolve_var_guid(tok) else {
-                continue;
-            };
-            let mut em = BTreeMap::new();
-            em.insert("variableField".to_owned(), KiwiValue::enum_named(vf));
-            em.insert(
-                "variableData".to_owned(),
-                make_variable_alias_data(vg, variable_type_to_wire(vtype)),
-            );
-            entries.push(KiwiValue::Object(em));
-        }
+        let entries: Vec<KiwiValue> = node
+            .variable_bindings
+            .fields
+            .iter()
+            .filter_map(|(field, tok)| {
+                let vf = ir_field_to_variable_field(field)?;
+                let (vg, vtype) = resolve_var_guid(tok)?;
+                Some(kv_obj([
+                    ("variableField", KiwiValue::enum_named(vf)),
+                    (
+                        "variableData",
+                        make_variable_alias_data(vg, variable_type_to_wire(vtype)),
+                    ),
+                ]))
+            })
+            .collect();
         if !entries.is_empty() {
-            let mut vcm = BTreeMap::new();
-            vcm.insert("entries".to_owned(), KiwiValue::Array(entries.clone()));
-            nc.insert("variableConsumptionMap".to_owned(), KiwiValue::Object(vcm));
-            let mut pcm = BTreeMap::new();
-            pcm.insert("entries".to_owned(), KiwiValue::Array(entries));
-            nc.insert("parameterConsumptionMap".to_owned(), KiwiValue::Object(pcm));
+            nc.insert(
+                "variableConsumptionMap".to_owned(),
+                kv_obj([("entries", KiwiValue::Array(entries.clone()))]),
+            );
+            nc.insert(
+                "parameterConsumptionMap".to_owned(),
+                kv_obj([("entries", KiwiValue::Array(entries))]),
+            );
         }
     }
 
     if !node.pinned_modes.is_empty() {
-        let mut entries = Vec::new();
-        for (col_name, mode_id) in &node.pinned_modes {
-            let Some(&cg) = col_name_to_guid.get(col_name) else {
-                continue;
-            };
-            let Some(&mg) = mode_key_to_guid.get(&(col_name.clone(), mode_id.clone())) else {
-                continue;
-            };
-            let mut vsid = BTreeMap::new();
-            vsid.insert("guid".to_owned(), guid_to_kiwi(cg));
-            let mut em = BTreeMap::new();
-            em.insert("variableSetID".to_owned(), KiwiValue::Object(vsid));
-            em.insert("variableModeID".to_owned(), guid_to_kiwi(mg));
-            entries.push(KiwiValue::Object(em));
-        }
+        let entries: Vec<KiwiValue> = node
+            .pinned_modes
+            .iter()
+            .filter_map(|(col_name, mode_id)| {
+                let &cg = col_name_to_guid.get(col_name)?;
+                let &mg = mode_key_to_guid.get(&(col_name.clone(), mode_id.clone()))?;
+                Some(kv_obj([
+                    ("variableSetID", kv_obj([("guid", guid_to_kiwi(cg))])),
+                    ("variableModeID", guid_to_kiwi(mg)),
+                ]))
+            })
+            .collect();
         if !entries.is_empty() {
-            let mut mm = BTreeMap::new();
-            mm.insert("entries".to_owned(), KiwiValue::Array(entries));
-            nc.insert("variableModeBySetMap".to_owned(), KiwiValue::Object(mm));
+            nc.insert(
+                "variableModeBySetMap".to_owned(),
+                kv_obj([("entries", KiwiValue::Array(entries))]),
+            );
         }
     }
 
@@ -502,9 +510,7 @@ pub(super) fn export_node_props_overrides_vars_styles(
                 .or_else(|| sname.strip_prefix('$'))
                 .unwrap_or(sname);
             if let Some(&sg) = style_name_to_guid.get(clean_sname) {
-                let mut sr = BTreeMap::new();
-                sr.insert("guid".to_owned(), guid_to_kiwi(sg));
-                nc.insert(wire_field.to_owned(), KiwiValue::Object(sr));
+                nc.insert(wire_field.to_owned(), kv_obj([("guid", guid_to_kiwi(sg))]));
             }
         }
     }
@@ -530,39 +536,96 @@ pub(super) struct InternalCanvasEmitCtx<'a> {
     pub(super) resolve_var_guid: &'a dyn Fn(&str) -> Option<(WireGuid, VariableType)>,
 }
 
+fn decode_raw_primary(
+    schema: &KiwiSchema,
+    preserved: Option<&PreservedFigData>,
+    wire_reader: Option<&WireStoreReader>,
+    guid: WireGuid,
+    budget: &RequestMemoryBudget,
+    limits: &DesignLimits,
+) -> DesignResult<Option<(KiwiValue, MemoryReservation)>> {
+    let Some((p, reader)) = preserved.zip(wire_reader) else {
+        return Ok(None);
+    };
+    reader.decode_primary_node_change(schema, &p.wire_store, guid, budget, limits)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_and_splice_resource(
+    ctx: &InternalCanvasEmitCtx<'_>,
+    mut nc: BTreeMap<String, KiwiValue>,
+    guid: WireGuid,
+    raw_entry: Option<(KiwiValue, MemoryReservation)>,
+    wire_reader: Option<&WireStoreReader>,
+    pending: &mut PendingNodeEmissions<'_>,
+    emitted_guids: &mut BTreeSet<WireGuid>,
+    budget: &RequestMemoryBudget,
+    limits: &DesignLimits,
+) -> DesignResult<()> {
+    let mut nc_res = budget.try_reserve(0)?;
+    let raw_ref = raw_entry.as_ref().map(|(v, _)| v);
+    let plugins = ctx
+        .preserved
+        .and_then(|p| p.plugin_data.get(&guid))
+        .cloned()
+        .unwrap_or_default();
+    emit_plugin_and_shared_data(
+        &mut nc,
+        plugins,
+        ctx.preserved.and_then(|p| p.shared_plugin_data.get(&guid)),
+        raw_ref,
+        ctx.schema,
+        budget,
+        &mut nc_res,
+    )?;
+    apply_preserved_unmodeled(
+        ctx.schema,
+        ctx.preserved,
+        guid,
+        false,
+        &mut nc,
+        budget,
+        limits,
+        &mut nc_res,
+    )?;
+    apply_raw_unmodeled_fields(raw_ref, false, &mut nc, budget, &mut nc_res)?;
+    drop(raw_entry);
+    let val = KiwiValue::Object(nc);
+    splice_primary_with_companions(
+        wire_reader,
+        ctx.preserved.map(|p| &p.wire_store),
+        guid,
+        &val,
+        ctx.schema,
+        pending,
+    )?;
+    drop((val, nc_res));
+    emitted_guids.insert(guid);
+    Ok(())
+}
+
 pub(super) fn emit_internal_canvas_resources(
     ctx: &InternalCanvasEmitCtx<'_>,
-    node_changes: &mut Vec<KiwiValue>,
+    wire_reader: Option<&WireStoreReader>,
+    pending: &mut PendingNodeEmissions<'_>,
     emitted_guids: &mut BTreeSet<WireGuid>,
+    budget: &RequestMemoryBudget,
+    limits: &DesignLimits,
 ) -> DesignResult<()> {
-    let preserved = ctx.preserved;
-    let schema = ctx.schema;
-    let internal_canvas_guid = ctx.internal_canvas_guid;
+    let (preserved, schema, ic_guid) = (ctx.preserved, ctx.schema, ctx.internal_canvas_guid);
 
-    if let Some(raw_ic) = raw_node_change_for(schema, preserved, internal_canvas_guid) {
-        emit_raw_records_for_guid(
-            schema,
-            preserved,
-            internal_canvas_guid,
-            raw_ic,
-            node_changes,
-        );
-        emitted_guids.insert(internal_canvas_guid);
+    if let Some((p, _)) = preserved.zip(wire_reader)
+        && p.has_wire_node(ic_guid)
+    {
+        splice_all_records_for_guid(&p.wire_store, ic_guid, pending)?;
+        emitted_guids.insert(ic_guid);
     } else {
-        let mut ic = BTreeMap::new();
-        ic.insert("guid".to_owned(), guid_to_kiwi(internal_canvas_guid));
-        ic.insert("phase".to_owned(), KiwiValue::enum_named("CREATED"));
-        let mut pi = BTreeMap::new();
-        pi.insert("guid".to_owned(), guid_to_kiwi(ctx.doc_guid));
-        pi.insert(
-            "position".to_owned(),
-            KiwiValue::String(fractional_position(ctx.effective_page_count)),
-        );
-        ic.insert("parentIndex".to_owned(), KiwiValue::Object(pi));
-        ic.insert("type".to_owned(), KiwiValue::enum_named("CANVAS"));
-        ic.insert(
-            "name".to_owned(),
-            KiwiValue::String("Internal Only Canvas".to_owned()),
+        let mut ic = new_resource_nc(
+            ic_guid,
+            ctx.doc_guid,
+            ctx.effective_page_count,
+            "CANVAS",
+            "Internal Only Canvas".to_owned(),
         );
         ic.insert("visible".to_owned(), KiwiValue::Bool(true));
         ic.insert("opacity".to_owned(), KiwiValue::Float(1.0));
@@ -571,51 +634,36 @@ pub(super) fn emit_internal_canvas_resources(
             "transform".to_owned(),
             matrix_to_kiwi(Transform2D::identity()),
         );
-        let ic_plugins = preserved
-            .and_then(|p| p.plugin_data.get(&internal_canvas_guid))
-            .cloned()
-            .unwrap_or_default();
-        emit_plugin_and_shared_data(
-            &mut ic,
-            ic_plugins,
-            preserved.and_then(|p| p.shared_plugin_data.get(&internal_canvas_guid)),
-            schema,
-        );
-        apply_preserved_unmodeled(&mut ic, preserved, internal_canvas_guid, false, schema);
-        emit_raw_records_for_guid(
-            schema,
-            preserved,
-            internal_canvas_guid,
-            KiwiValue::Object(ic),
-            node_changes,
-        );
-        emitted_guids.insert(internal_canvas_guid);
+        finish_and_splice_resource(
+            ctx,
+            ic,
+            ic_guid,
+            None,
+            wire_reader,
+            pending,
+            emitted_guids,
+            budget,
+            limits,
+        )?;
     }
 
     let mut internal_idx = 0_usize;
 
     for (col_name, col) in &ctx.doc.collections {
         let cg = ctx.col_name_to_guid[col_name];
-        if let Some(raw_col) = raw_node_change_for(schema, preserved, cg)
-            && collection_matches_raw_nc(col, &raw_col)
-        {
+        let raw_entry = decode_raw_primary(schema, preserved, wire_reader, cg, budget, limits)?;
+        let col_matches = raw_entry
+            .as_ref()
+            .is_some_and(|(raw_col, _)| collection_matches_raw_nc(col, raw_col));
+        if col_matches && let Some((p, _)) = preserved.zip(wire_reader) {
+            drop(raw_entry);
             internal_idx += 1;
-            emit_raw_records_for_guid(schema, preserved, cg, raw_col, node_changes);
+            splice_all_records_for_guid(&p.wire_store, cg, pending)?;
             emitted_guids.insert(cg);
         } else {
-            let mut c_nc = BTreeMap::new();
-            c_nc.insert("guid".to_owned(), guid_to_kiwi(cg));
-            c_nc.insert("phase".to_owned(), KiwiValue::enum_named("CREATED"));
-            let mut cpi = BTreeMap::new();
-            cpi.insert("guid".to_owned(), guid_to_kiwi(internal_canvas_guid));
-            cpi.insert(
-                "position".to_owned(),
-                KiwiValue::String(fractional_position(internal_idx)),
-            );
+            let mut c_nc =
+                new_resource_nc(cg, ic_guid, internal_idx, "VARIABLE_SET", col.name.clone());
             internal_idx += 1;
-            c_nc.insert("parentIndex".to_owned(), KiwiValue::Object(cpi));
-            c_nc.insert("type".to_owned(), KiwiValue::enum_named("VARIABLE_SET"));
-            c_nc.insert("name".to_owned(), KiwiValue::String(col.name.clone()));
 
             // Always place col.default_mode first; order remaining modes by preserved.mode_order when present.
             let mut ordered_modes: Vec<&VariableMode> = Vec::with_capacity(col.modes.len());
@@ -648,142 +696,121 @@ pub(super) fn emit_internal_canvas_resources(
                 .enumerate()
                 .map(|(midx, m)| {
                     let mg = ctx.mode_key_to_guid[&(col_name.clone(), m.id.clone())];
-                    let mut mm = BTreeMap::new();
-                    mm.insert("id".to_owned(), guid_to_kiwi(mg));
-                    mm.insert("name".to_owned(), KiwiValue::String(m.name.clone()));
-                    mm.insert(
-                        "sortPosition".to_owned(),
-                        KiwiValue::String(fractional_position(midx)),
-                    );
-                    KiwiValue::Object(mm)
+                    kv_obj([
+                        ("id", guid_to_kiwi(mg)),
+                        ("name", KiwiValue::String(m.name.clone())),
+                        ("sortPosition", KiwiValue::String(fractional_position(midx))),
+                    ])
                 })
                 .collect();
             c_nc.insert("variableSetModes".to_owned(), KiwiValue::Array(mode_vals));
-            let col_plugins = preserved
-                .and_then(|p| p.plugin_data.get(&cg))
-                .cloned()
-                .unwrap_or_default();
-            emit_plugin_and_shared_data(
-                &mut c_nc,
-                col_plugins,
-                preserved.and_then(|p| p.shared_plugin_data.get(&cg)),
-                schema,
-            );
-            apply_preserved_unmodeled(&mut c_nc, preserved, cg, false, schema);
-            emit_raw_records_for_guid(schema, preserved, cg, KiwiValue::Object(c_nc), node_changes);
-            emitted_guids.insert(cg);
+            finish_and_splice_resource(
+                ctx,
+                c_nc,
+                cg,
+                raw_entry,
+                wire_reader,
+                pending,
+                emitted_guids,
+                budget,
+                limits,
+            )?;
         }
 
         for (vidx, (var_name, var_def)) in col.variables.iter().enumerate() {
             let vg = ctx.var_pair_to_guid[&(col_name.clone(), var_name.clone())];
-            if let Some(raw_var) = raw_node_change_for(schema, preserved, vg)
-                && variable_matches_raw_nc(
+            let raw_entry = decode_raw_primary(schema, preserved, wire_reader, vg, budget, limits)?;
+            let var_matches = raw_entry.as_ref().is_some_and(|(raw_var, _)| {
+                variable_matches_raw_nc(
                     var_def,
-                    &raw_var,
+                    raw_var,
                     cg,
                     ctx.mode_guid_to_id,
                     ctx.var_guid_to_pair,
                 )
-            {
-                emit_raw_records_for_guid(schema, preserved, vg, raw_var, node_changes);
+            });
+            if var_matches && let Some((p, _)) = preserved.zip(wire_reader) {
+                drop(raw_entry);
+                splice_all_records_for_guid(&p.wire_store, vg, pending)?;
                 emitted_guids.insert(vg);
                 continue;
             }
-            let mut v_nc = BTreeMap::new();
-            v_nc.insert("guid".to_owned(), guid_to_kiwi(vg));
-            v_nc.insert("phase".to_owned(), KiwiValue::enum_named("CREATED"));
-            let mut vpi = BTreeMap::new();
-            vpi.insert("guid".to_owned(), guid_to_kiwi(cg));
-            vpi.insert(
-                "position".to_owned(),
-                KiwiValue::String(fractional_position(vidx)),
-            );
-            v_nc.insert("parentIndex".to_owned(), KiwiValue::Object(vpi));
-            v_nc.insert("type".to_owned(), KiwiValue::enum_named("VARIABLE"));
-            v_nc.insert("name".to_owned(), KiwiValue::String(var_def.name.clone()));
+            let mut v_nc = new_resource_nc(vg, cg, vidx, "VARIABLE", var_def.name.clone());
             if let Some(desc) = &var_def.description {
                 v_nc.insert("description".to_owned(), KiwiValue::String(desc.clone()));
             }
-            let mut vsid = BTreeMap::new();
-            vsid.insert("guid".to_owned(), guid_to_kiwi(cg));
-            v_nc.insert("variableSetID".to_owned(), KiwiValue::Object(vsid));
+            v_nc.insert(
+                "variableSetID".to_owned(),
+                kv_obj([("guid", guid_to_kiwi(cg))]),
+            );
             v_nc.insert(
                 "variableResolvedType".to_owned(),
                 KiwiValue::enum_named(variable_type_to_wire(var_def.var_type)),
             );
 
-            let mut entries = Vec::new();
-            for (mode_id, val) in &var_def.values_by_mode {
-                let Some(&mg) = ctx
-                    .mode_key_to_guid
-                    .get(&(col_name.clone(), mode_id.clone()))
-                else {
-                    continue;
-                };
-                let mut em = BTreeMap::new();
-                em.insert("modeID".to_owned(), guid_to_kiwi(mg));
-                em.insert(
-                    "variableData".to_owned(),
-                    variable_value_to_kiwi(val, var_def.var_type, ctx.var_pair_to_guid),
-                );
-                entries.push(KiwiValue::Object(em));
-            }
-            let mut vdv = BTreeMap::new();
-            vdv.insert("entries".to_owned(), KiwiValue::Array(entries));
-            v_nc.insert("variableDataValues".to_owned(), KiwiValue::Object(vdv));
-            let var_plugins = preserved
-                .and_then(|p| p.plugin_data.get(&vg))
-                .cloned()
-                .unwrap_or_default();
-            emit_plugin_and_shared_data(
-                &mut v_nc,
-                var_plugins,
-                preserved.and_then(|p| p.shared_plugin_data.get(&vg)),
-                schema,
+            let entries: Vec<KiwiValue> = var_def
+                .values_by_mode
+                .iter()
+                .filter_map(|(mode_id, val)| {
+                    let &mg = ctx
+                        .mode_key_to_guid
+                        .get(&(col_name.clone(), mode_id.clone()))?;
+                    Some(kv_obj([
+                        ("modeID", guid_to_kiwi(mg)),
+                        (
+                            "variableData",
+                            variable_value_to_kiwi(val, var_def.var_type, ctx.var_pair_to_guid),
+                        ),
+                    ]))
+                })
+                .collect();
+            v_nc.insert(
+                "variableDataValues".to_owned(),
+                kv_obj([("entries", KiwiValue::Array(entries))]),
             );
-            apply_preserved_unmodeled(&mut v_nc, preserved, vg, false, schema);
-            emit_raw_records_for_guid(schema, preserved, vg, KiwiValue::Object(v_nc), node_changes);
-            emitted_guids.insert(vg);
+            finish_and_splice_resource(
+                ctx,
+                v_nc,
+                vg,
+                raw_entry,
+                wire_reader,
+                pending,
+                emitted_guids,
+                budget,
+                limits,
+            )?;
         }
     }
 
     for (style_name, style) in &ctx.doc.styles {
         let sg = ctx.style_name_to_guid[style_name];
-        if let Some(raw_style) = raw_node_change_for(schema, preserved, sg)
-            && style_matches_raw_nc(
+        let raw_entry = decode_raw_primary(schema, preserved, wire_reader, sg, budget, limits)?;
+        let style_matches = raw_entry.as_ref().is_some_and(|(raw_style, _)| {
+            style_matches_raw_nc(
                 style,
-                &raw_style,
+                raw_style,
                 schema,
                 ctx.var_guid_to_token,
                 ctx.wire_to_sha256,
                 ctx.resolve_var_guid,
             )
-        {
+        });
+        if style_matches && let Some((p, _)) = preserved.zip(wire_reader) {
+            drop(raw_entry);
             internal_idx += 1;
-            emit_raw_records_for_guid(schema, preserved, sg, raw_style, node_changes);
+            splice_all_records_for_guid(&p.wire_store, sg, pending)?;
             emitted_guids.insert(sg);
             continue;
         }
-        let mut s_nc = BTreeMap::new();
-        s_nc.insert("guid".to_owned(), guid_to_kiwi(sg));
-        s_nc.insert("phase".to_owned(), KiwiValue::enum_named("CREATED"));
-        let mut spi = BTreeMap::new();
-        spi.insert("guid".to_owned(), guid_to_kiwi(internal_canvas_guid));
-        spi.insert(
-            "position".to_owned(),
-            KiwiValue::String(fractional_position(internal_idx)),
-        );
-        internal_idx += 1;
-        s_nc.insert("parentIndex".to_owned(), KiwiValue::Object(spi));
         let (node_type, style_type) = match style.kind {
             SharedStyleKind::Paint => ("RECTANGLE", "FILL"),
             SharedStyleKind::Text => ("TEXT", "TEXT"),
             SharedStyleKind::Effect => ("RECTANGLE", "EFFECT"),
             SharedStyleKind::Grid => ("FRAME", "GRID"),
         };
-        s_nc.insert("type".to_owned(), KiwiValue::enum_named(node_type));
+        let mut s_nc = new_resource_nc(sg, ic_guid, internal_idx, node_type, style.name.clone());
+        internal_idx += 1;
         s_nc.insert("styleType".to_owned(), KiwiValue::enum_named(style_type));
-        s_nc.insert("name".to_owned(), KiwiValue::String(style.name.clone()));
         s_nc.insert("internalOnly".to_owned(), KiwiValue::Bool(true));
         if !style.paints.is_empty() {
             let kp: Vec<KiwiValue> = style
@@ -845,19 +872,17 @@ pub(super) fn emit_internal_canvas_resources(
                 .collect::<DesignResult<_>>()?;
             s_nc.insert("effects".to_owned(), KiwiValue::Array(ke));
         }
-        let style_plugins = preserved
-            .and_then(|p| p.plugin_data.get(&sg))
-            .cloned()
-            .unwrap_or_default();
-        emit_plugin_and_shared_data(
-            &mut s_nc,
-            style_plugins,
-            preserved.and_then(|p| p.shared_plugin_data.get(&sg)),
-            schema,
-        );
-        apply_preserved_unmodeled(&mut s_nc, preserved, sg, false, schema);
-        emit_raw_records_for_guid(schema, preserved, sg, KiwiValue::Object(s_nc), node_changes);
-        emitted_guids.insert(sg);
+        finish_and_splice_resource(
+            ctx,
+            s_nc,
+            sg,
+            raw_entry,
+            wire_reader,
+            pending,
+            emitted_guids,
+            budget,
+            limits,
+        )?;
     }
     Ok(())
 }

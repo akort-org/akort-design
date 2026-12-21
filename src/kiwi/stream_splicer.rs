@@ -264,12 +264,12 @@ fn is_numeric_blob_type(field: &KiwiField) -> bool {
     )
 }
 
-fn is_known_blob_index_field(def_name: &str, field: &KiwiField) -> bool {
+pub(super) fn is_known_blob_index_field(def_name: &str, field: &KiwiField) -> bool {
     is_numeric_blob_type(field)
         && KNOWN_BLOB_INDEX_FIELDS.contains(&(def_name, field.name.as_str()))
 }
 
-fn is_ambiguous_blob_numeric_field(def_name: &str, field: &KiwiField) -> bool {
+pub(super) fn is_ambiguous_blob_numeric_field(def_name: &str, field: &KiwiField) -> bool {
     is_numeric_blob_type(field)
         && !KNOWN_BLOB_INDEX_FIELDS.contains(&(def_name, field.name.as_str()))
         && field
@@ -354,6 +354,50 @@ fn remap_blob_scalar(val: &mut KiwiValue, remap: &BTreeMap<u32, u32>) -> DesignR
     }
 }
 
+pub(super) fn rewrite_field_blob_indices(
+    schema: &KiwiSchema,
+    def_name: &str,
+    field: &KiwiField,
+    v: &mut KiwiValue,
+    remap: &BTreeMap<u32, u32>,
+    depth: usize,
+) -> DesignResult<bool> {
+    let mut changed = false;
+    if is_known_blob_index_field(def_name, field) {
+        if field.is_array {
+            if let KiwiValue::Array(items) = v {
+                for item in items.iter_mut() {
+                    changed |= remap_blob_scalar(item, remap)?;
+                }
+            }
+        } else {
+            changed |= remap_blob_scalar(v, remap)?;
+        }
+    } else if is_ambiguous_blob_numeric_field(def_name, field) {
+        if field.is_array {
+            if let KiwiValue::Array(items) = v {
+                for item in items.iter() {
+                    check_ambiguous_blob_scalar(def_name, &field.name, item, remap)?;
+                }
+            }
+        } else {
+            check_ambiguous_blob_scalar(def_name, &field.name, v, remap)?;
+        }
+    } else if let Some(KiwiFieldType::Named(child)) = field.field_type.as_ref() {
+        if field.is_array {
+            if let KiwiValue::Array(items) = v {
+                for item in items.iter_mut() {
+                    changed |=
+                        rewrite_kiwi_blob_indices_inner(schema, child, item, remap, depth + 1)?;
+                }
+            }
+        } else {
+            changed |= rewrite_kiwi_blob_indices_inner(schema, child, v, remap, depth + 1)?;
+        }
+    }
+    Ok(changed)
+}
+
 fn rewrite_kiwi_blob_indices_inner(
     schema: &KiwiSchema,
     def_name: &str,
@@ -374,39 +418,7 @@ fn rewrite_kiwi_blob_indices_inner(
         let Some(&idx) = def.fields_by_name.get(k) else {
             continue;
         };
-        let field = &def.fields[idx];
-        if is_known_blob_index_field(def_name, field) {
-            if field.is_array {
-                if let KiwiValue::Array(items) = v {
-                    for item in items.iter_mut() {
-                        changed |= remap_blob_scalar(item, remap)?;
-                    }
-                }
-            } else {
-                changed |= remap_blob_scalar(v, remap)?;
-            }
-        } else if is_ambiguous_blob_numeric_field(def_name, field) {
-            if field.is_array {
-                if let KiwiValue::Array(items) = v {
-                    for item in items.iter() {
-                        check_ambiguous_blob_scalar(def_name, &field.name, item, remap)?;
-                    }
-                }
-            } else {
-                check_ambiguous_blob_scalar(def_name, &field.name, v, remap)?;
-            }
-        } else if let Some(KiwiFieldType::Named(child)) = field.field_type.as_ref() {
-            if field.is_array {
-                if let KiwiValue::Array(items) = v {
-                    for item in items.iter_mut() {
-                        changed |=
-                            rewrite_kiwi_blob_indices_inner(schema, child, item, remap, depth + 1)?;
-                    }
-                }
-            } else {
-                changed |= rewrite_kiwi_blob_indices_inner(schema, child, v, remap, depth + 1)?;
-            }
-        }
+        changed |= rewrite_field_blob_indices(schema, def_name, &def.fields[idx], v, remap, depth)?;
     }
     Ok(changed)
 }
@@ -430,8 +442,7 @@ pub(super) fn insert_blob_hash_budgeted(
     if map.contains_key(&digest) {
         return Ok(());
     }
-    let extra = std::mem::size_of::<(String, u32)>().saturating_add(digest.capacity());
-    reserve_btree_entry(map.is_empty(), extra, b, res)?;
+    reserve_btree_entry::<String, u32>(map.is_empty(), digest.capacity(), b, res)?;
     map.insert(digest, idx);
     Ok(())
 }
@@ -444,7 +455,7 @@ pub(super) fn collect_ordered_slices<'a>(
     let mut res = budget.try_reserve(0)?;
     let mut out = Vec::new();
     for &s in iter {
-        push_vec_budgeted(&mut out, s, hint, budget, &mut res)?;
+        push_vec_budgeted(&mut out, s, Some(hint), budget, &mut res)?;
     }
     out.sort_unstable_by_key(|s| (s.record_order, s.range.offset));
     Ok((out, res))

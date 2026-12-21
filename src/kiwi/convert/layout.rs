@@ -190,36 +190,6 @@ pub(super) fn grid_sizing_func_to_kiwi(kind: &str, value: f32) -> KiwiValue {
     KiwiValue::Object(m)
 }
 
-pub(super) fn extract_grid_track_guids_from_json(
-    raw_nc: &serde_json::Value,
-    field: &str,
-) -> Vec<WireGuid> {
-    let Some(entries) = raw_nc
-        .get(field)
-        .and_then(|m| m.get("entries"))
-        .and_then(serde_json::Value::as_array)
-    else {
-        return Vec::new();
-    };
-    let mut pairs: Vec<(String, WireGuid)> = entries
-        .iter()
-        .filter_map(|e| {
-            let id_obj = e.get("id")?.as_object()?;
-            let sid = id_obj.get("sessionID")?.as_u64()?;
-            let lid = id_obj.get("localID")?.as_u64()?;
-            let id = WireGuid::new(u32::try_from(sid).ok()?, u32::try_from(lid).ok()?);
-            let pos = e
-                .get("position")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            Some((pos, id))
-        })
-        .collect();
-    pairs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    pairs.into_iter().map(|(_, g)| g).collect()
-}
-
 pub(super) fn build_grid_tracks_kiwi(
     tracks: &[GridTrack],
     prefix: &str,

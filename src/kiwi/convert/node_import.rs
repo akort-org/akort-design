@@ -313,13 +313,20 @@ pub(super) fn project_node_record_from_nc(
                 }
                 if let Some(bidx) = p.field("commandsBlob").and_then(KiwiValue::as_u32) {
                     push_budgeted_vec(&mut fill_geometry_blobs, bidx, budget, retained_vector_res)?;
-                    if let Some(blob) = blobs.get(bidx as usize)
-                        && let Some(cmd) =
-                            decode_commands_blob_with_budget(blob, budget, retained_vector_res)?
-                    {
-                        let rule = entry_rule.or(winding_rule.as_deref()).unwrap_or("NONZERO");
-                        push_budgeted_rule(&mut fg_rules, rule, budget, &mut fg_rules_scratch)?;
-                        push_budgeted_vec(&mut path_commands, cmd, budget, retained_vector_res)?;
+                    if let Some((blob, blob_res)) = blobs.get_payload(bidx, budget)? {
+                        let decoded =
+                            decode_commands_blob_with_budget(&blob, budget, retained_vector_res)?;
+                        drop((blob, blob_res));
+                        if let Some(cmd) = decoded {
+                            let rule = entry_rule.or(winding_rule.as_deref()).unwrap_or("NONZERO");
+                            push_budgeted_rule(&mut fg_rules, rule, budget, &mut fg_rules_scratch)?;
+                            push_budgeted_vec(
+                                &mut path_commands,
+                                cmd,
+                                budget,
+                                retained_vector_res,
+                            )?;
+                        }
                     }
                 }
             }
@@ -344,18 +351,20 @@ pub(super) fn project_node_record_from_nc(
                         budget,
                         retained_vector_res,
                     )?;
-                    if let Some(blob) = blobs.get(bidx as usize)
-                        && let Some(cmd) =
-                            decode_commands_blob_with_budget(blob, budget, retained_vector_res)?
-                    {
-                        let rule = entry_rule.or(winding_rule.as_deref()).unwrap_or("NONZERO");
-                        push_budgeted_rule(&mut sg_rules, rule, budget, &mut sg_rules_scratch)?;
-                        push_budgeted_vec(
-                            &mut baked_stroke_paths,
-                            cmd,
-                            budget,
-                            retained_vector_res,
-                        )?;
+                    if let Some((blob, blob_res)) = blobs.get_payload(bidx, budget)? {
+                        let decoded =
+                            decode_commands_blob_with_budget(&blob, budget, retained_vector_res)?;
+                        drop((blob, blob_res));
+                        if let Some(cmd) = decoded {
+                            let rule = entry_rule.or(winding_rule.as_deref()).unwrap_or("NONZERO");
+                            push_budgeted_rule(&mut sg_rules, rule, budget, &mut sg_rules_scratch)?;
+                            push_budgeted_vec(
+                                &mut baked_stroke_paths,
+                                cmd,
+                                budget,
+                                retained_vector_res,
+                            )?;
+                        }
                     }
                 }
             }
@@ -377,7 +386,7 @@ pub(super) fn project_node_record_from_nc(
             && fill_geometry_blobs.is_empty()
             && stroke_geometry_blobs.is_empty()
             && let Some(net_idx) = network_blob_index
-            && let Some(blob) = blobs.get(net_idx as usize)
+            && let Some((blob, blob_res)) = blobs.get_payload(net_idx, budget)?
         {
             let (scale_x, scale_y) = nc
                 .field("vectorData")
@@ -385,13 +394,15 @@ pub(super) fn project_node_record_from_nc(
                 .and_then(vector_from_kiwi)
                 .filter(|(nx, ny)| *nx > 0.0 && *ny > 0.0 && width > 0.0 && height > 0.0)
                 .map_or((1.0, 1.0), |(nx, ny)| (width / nx, height / ny));
-            if let Some(net) = decode_vector_network_blob_into_reservation(
-                blob,
+            let decoded_net = decode_vector_network_blob_into_reservation(
+                &blob,
                 scale_x,
                 scale_y,
                 budget,
                 retained_vector_res,
-            )? {
+            )?;
+            drop((blob, blob_res));
+            if let Some(net) = decoded_net {
                 if !net.fill_regions.is_empty() {
                     let region_count = net.fill_regions.len();
                     let has_mixed_winding = region_count > 1

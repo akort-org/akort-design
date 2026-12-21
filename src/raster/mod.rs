@@ -43,7 +43,11 @@ use crate::ir::{
     OccurrenceId, PageMeta, Paint, PaintKind, PreparedRenderData, ResolvedView, RgbaImage, Stroke,
     Transform2D,
 };
+use crate::kiwi::{
+    KiwiSchema, WireStoreReader, decode_binary_schema_with_limits, default_fig_schema,
+};
 use crate::layout::resolve_root_occurrence;
+use crate::limits::DesignLimits;
 use crate::traits::{AssetLookup, IconResolver, TextShaper};
 
 use images::{emit_unsupported_paint_diagnostic, paint_image_asset_hash};
@@ -106,6 +110,7 @@ pub struct Rasterizer<'a> {
     icons: &'a dyn IconResolver,
     prepared: Option<&'a PreparedRenderData>,
     cosmic_shaper: Option<&'a crate::text_icons::CosmicTextShaper>,
+    limits: DesignLimits,
 }
 
 impl<'a> Rasterizer<'a> {
@@ -124,6 +129,7 @@ impl<'a> Rasterizer<'a> {
             icons,
             prepared: None,
             cosmic_shaper: None,
+            limits: DesignLimits::default(),
         }
     }
 
@@ -142,6 +148,7 @@ impl<'a> Rasterizer<'a> {
             icons,
             prepared: None,
             cosmic_shaper: Some(shaper),
+            limits: DesignLimits::default(),
         }
     }
 
@@ -152,6 +159,11 @@ impl<'a> Rasterizer<'a> {
 
     pub fn with_cosmic_shaper(mut self, shaper: &'a crate::text_icons::CosmicTextShaper) -> Self {
         self.cosmic_shaper = Some(shaper);
+        self
+    }
+
+    pub fn with_limits(mut self, limits: DesignLimits) -> Self {
+        self.limits = limits;
         self
     }
 
@@ -276,6 +288,23 @@ impl<'a> Rasterizer<'a> {
     }
 }
 
+enum SessionWireSchema {
+    Static(&'static KiwiSchema),
+    Owned {
+        schema: KiwiSchema,
+        _reservation: MemoryReservation,
+    },
+}
+
+impl SessionWireSchema {
+    fn as_schema(&self) -> &KiwiSchema {
+        match self {
+            Self::Static(schema) => schema,
+            Self::Owned { schema, .. } => schema,
+        }
+    }
+}
+
 struct RenderSession<'a> {
     rasterizer: &'a Rasterizer<'a>,
     budget: RequestMemoryBudget,
@@ -286,6 +315,7 @@ struct RenderSession<'a> {
     decoded_images: BTreeMap<String, (Pixmap, MemoryReservation)>,
     decoded_image_lru: VecDeque<String>,
     decoded_images_total_bytes: usize,
+    wire_reader: Option<(SessionWireSchema, WireStoreReader)>,
     diagnostics: Vec<CapabilityDiagnostic>,
 }
 
@@ -306,8 +336,47 @@ impl<'a> RenderSession<'a> {
             decoded_images: BTreeMap::new(),
             decoded_image_lru: VecDeque::new(),
             decoded_images_total_bytes: 0,
+            wire_reader: None,
             diagnostics: Vec::new(),
         }
+    }
+
+    pub(super) fn ensure_wire_reader(
+        &mut self,
+    ) -> DesignResult<Option<(&WireStoreReader, &KiwiSchema)>> {
+        if self.wire_reader.is_none() {
+            let Some(preserved) = self.rasterizer.doc.preserved.as_deref() else {
+                return Ok(None);
+            };
+            if preserved.wire_store.is_empty() {
+                return Ok(None);
+            }
+            let limits = self.rasterizer.limits;
+            let (schema, reader) = self.run_with_image_eviction_retry(|budget| {
+                let schema = if preserved.schema_blob.is_empty() {
+                    SessionWireSchema::Static(default_fig_schema())
+                } else {
+                    let (schema, reservation) =
+                        decode_binary_schema_with_limits(&preserved.schema_blob, budget, &limits)?;
+                    SessionWireSchema::Owned {
+                        schema,
+                        _reservation: reservation,
+                    }
+                };
+                let reader = WireStoreReader::open(
+                    schema.as_schema(),
+                    &preserved.wire_store,
+                    budget,
+                    &limits,
+                )?;
+                Ok((schema, reader))
+            })?;
+            self.wire_reader = Some((schema, reader));
+        }
+        Ok(self
+            .wire_reader
+            .as_ref()
+            .map(|(schema, reader)| (reader, schema.as_schema())))
     }
 
     #[allow(clippy::too_many_arguments)]

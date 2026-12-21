@@ -1,17 +1,15 @@
 use std::collections::BTreeMap;
 
-use crate::error::DesignResult;
+use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     BlendMode, CompiledGeometry, FontFaceData, FontSpec, LetterSpacing, LineHeight, ListStyle,
     Paint, PaintKind, PreservedFigData, TextAlign, TextAlignVertical, TextAutoResize, TextCase,
     TextData, TextDecoration, TextRun, TextStyle, VariableType, WireGuid,
 };
-use crate::kiwi::schema_table::{
-    KiwiFieldType, KiwiSchema, KiwiValue, json_to_kiwi_for_field, json_to_kiwi_for_type,
-};
+use crate::kiwi::schema_table::{KiwiSchema, KiwiValue, decode_message_exact_with_budget};
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
 
-use super::blob_table::{BlobTable, build_derived_text_from_shaped, primary_raw_nc};
+use super::blob_table::{BlobTable, build_derived_text_from_shaped, reserve_kiwi_entry};
 
 use super::paints::{
     extract_raw_override_non_solid_paints, paint_from_kiwi, paint_to_kiwi,
@@ -439,7 +437,7 @@ pub(super) fn build_text_data_kiwi(
     schema: &KiwiSchema,
     resolve_var_guid: &dyn Fn(&str) -> Option<(WireGuid, VariableType)>,
     sha256_to_wire: &BTreeMap<String, String>,
-    raw_text_data: Option<&serde_json::Value>,
+    raw_text_data: Option<&KiwiValue>,
 ) -> DesignResult<KiwiValue> {
     let mut td = BTreeMap::new();
     td.insert(
@@ -472,16 +470,11 @@ pub(super) fn build_text_data_kiwi(
     }
     td.insert("lines".to_owned(), KiwiValue::Array(lines));
 
-    let raw_non_solid_paints =
-        extract_raw_override_non_solid_paints(raw_text_data, schema, sha256_to_wire);
+    let raw_non_solid_paints = extract_raw_override_non_solid_paints(raw_text_data, sha256_to_wire);
     let raw_char_ids: Vec<u32> = raw_text_data
-        .and_then(|r| r.get("characterStyleIDs"))
-        .and_then(serde_json::Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok()).unwrap_or(0))
-                .collect()
-        })
+        .and_then(|r| r.field("characterStyleIDs"))
+        .and_then(KiwiValue::as_array)
+        .map(|arr| arr.iter().map(|v| v.as_u32().unwrap_or(0)).collect())
         .unwrap_or_default();
 
     if !text.runs.is_empty() {
@@ -613,8 +606,7 @@ pub(super) fn build_text_data_kiwi(
         );
     } else if !raw_non_solid_paints.is_empty()
         && let Some(raw_td) = raw_text_data
-        && raw_td.get("characters").and_then(serde_json::Value::as_str)
-            == Some(text.content.as_str())
+        && raw_td.field("characters").and_then(KiwiValue::as_str) == Some(text.content.as_str())
     {
         if !raw_char_ids.is_empty() {
             td.insert(
@@ -622,10 +614,11 @@ pub(super) fn build_text_data_kiwi(
                 KiwiValue::Array(raw_char_ids.into_iter().map(KiwiValue::Uint).collect()),
             );
         }
-        if let Some(raw_table) = raw_td.get("styleOverrideTable")
-            && let Some(field) = schema.field_of("TextData", "styleOverrideTable")
-            && let Ok(mut table_val) = json_to_kiwi_for_field(schema, field, raw_table)
+        if let Some(raw_table) = raw_td
+            .field("styleOverrideTable")
+            .filter(|v| !matches!(v, KiwiValue::Null))
         {
+            let mut table_val = raw_table.clone();
             if let KiwiValue::Array(entries) = &mut table_val {
                 for entry in entries {
                     if let KiwiValue::Object(em) = entry
@@ -652,13 +645,14 @@ pub(super) fn export_node_text_and_derived(
     text_shaping_unchanged: bool,
     compiled_geom: Option<&CompiledGeometry>,
     preserved: Option<&PreservedFigData>,
+    raw_nc: Option<&KiwiValue>,
     font_faces: &BTreeMap<String, FontFaceData>,
     schema: &KiwiSchema,
     resolve_var_guid: &dyn Fn(&str) -> Option<(WireGuid, VariableType)>,
     sha256_to_wire: &BTreeMap<String, String>,
-    blobs: &mut BlobTable,
+    blobs: &mut BlobTable<'_>,
     budget: &RequestMemoryBudget,
-    blobs_reservation: &mut MemoryReservation,
+    nc_res: &mut MemoryReservation,
 ) -> DesignResult<()> {
     nc.insert(
         "fontSize".to_owned(),
@@ -739,10 +733,7 @@ pub(super) fn export_node_text_and_derived(
         nc.insert("maxLines".to_owned(), KiwiValue::Int(ml as i32));
     }
     emit_ot_features(nc, &text.default_style.opentype_features, schema);
-    let raw_text_data = preserved
-        .and_then(|p| p.raw_node_changes.get(&guid))
-        .and_then(primary_raw_nc)
-        .and_then(|raw| raw.get("textData"));
+    let raw_text_data = raw_nc.and_then(|raw| raw.field("textData"));
     nc.insert(
         "textData".to_owned(),
         build_text_data_kiwi(
@@ -755,28 +746,41 @@ pub(super) fn export_node_text_and_derived(
     );
 
     // Reuse preserved derivedTextData verbatim when text shaping is unchanged; otherwise consume PreparedRenderData.
-    if text_shaping_unchanged
-        && let Some(snap) = preserved.and_then(|p| p.derived_text.get(&guid))
-        && let Ok(dt_val) = json_to_kiwi_for_type(
-            schema,
-            &KiwiFieldType::Named("DerivedTextData".to_owned()),
-            &snap.raw_json,
-            0,
-        )
-    {
+    let mut preserved_derived = None;
+    if text_shaping_unchanged {
+        if let Some(snap) = preserved
+            .and_then(|p| p.derived_text.get(&guid))
+            .filter(|snap| !snap.raw_kiwi_bytes.is_empty())
+        {
+            match decode_message_exact_with_budget(
+                schema,
+                "DerivedTextData",
+                &snap.raw_kiwi_bytes,
+                budget,
+            ) {
+                Ok((dt_val, dt_res)) => {
+                    nc_res.absorb(dt_res);
+                    preserved_derived = Some(dt_val);
+                }
+                Err(err @ DesignError::LimitExceeded { .. }) => return Err(err),
+                Err(_) => {}
+            }
+        }
+        if preserved_derived.is_none()
+            && let Some(raw_dt) = raw_nc
+                .and_then(|raw| raw.field("derivedTextData"))
+                .filter(|v| !matches!(v, KiwiValue::Null))
+        {
+            reserve_kiwi_entry("derivedTextData", raw_dt, budget, nc_res)?;
+            preserved_derived = Some(raw_dt.clone());
+        }
+    }
+    if let Some(dt_val) = preserved_derived {
         nc.insert("derivedTextData".to_owned(), dt_val);
     } else if let Some(shaped) = compiled_geom.and_then(|g| g.derived_text.as_ref()) {
-        nc.insert(
-            "derivedTextData".to_owned(),
-            build_derived_text_from_shaped(
-                text,
-                shaped,
-                font_faces,
-                blobs,
-                budget,
-                blobs_reservation,
-            )?,
-        );
+        let dt_val = build_derived_text_from_shaped(text, shaped, font_faces, blobs)?;
+        reserve_kiwi_entry("derivedTextData", &dt_val, budget, nc_res)?;
+        nc.insert("derivedTextData".to_owned(), dt_val);
     }
     Ok(())
 }

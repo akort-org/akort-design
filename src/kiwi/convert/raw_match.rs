@@ -1,43 +1,36 @@
 use std::collections::BTreeMap;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-
 use crate::error::DesignResult;
 use crate::ir::{
-    AkDesignDocument, BlendMode, ColorRgba, DocumentColorProfile, Effect, EffectKind,
+    AkDesignDocument, BlendMode, CompactWireStore, DocumentColorProfile, Effect, EffectKind,
     ImageScaleMode, NodeId, NodeKind, NodeRecord, OverrideValue, PageMeta, Paint, PaintKind,
     PreservedFigData, SharedStyle, SharedStyleKind, TextData, TextStyle, VariableCollection,
     VariableDef, VariableType, WireGuid,
 };
 use crate::kiwi::schema_table::{
-    KiwiFieldType, KiwiSchema, KiwiValue, encode_message, json_to_kiwi_for_type,
-    property_to_kiwi_for_type,
+    KiwiFieldType, KiwiSchema, KiwiValue, encode_message, property_to_kiwi_for_type,
 };
-use crate::kiwi::wire::reserve_additional;
-use crate::limits::{MemoryReservation, RequestMemoryBudget};
+use crate::kiwi::stream::{WireStoreReader, scan_parent_index};
+use crate::limits::{DesignLimits, MemoryReservation, RequestMemoryBudget};
 
-use super::blob_table::{BlobTable, primary_raw_nc, push_budgeted_string_pair};
+use super::blob_table::{BlobBytesLookup, push_budgeted_string_pair};
 use super::geometry::decode_commands_blob_with_budget;
 use super::paints::{effect_from_kiwi, paint_from_kiwi, resolve_imported_image_hash};
 use super::text::{text_data_from_nc, text_style_from_nc};
-use super::utf::{guid_from_kiwi, guid_to_kiwi, vector_from_kiwi};
+use super::utf::{color_from_kiwi, guid_from_kiwi, guid_to_kiwi, vector_from_kiwi};
 use super::variables::import_variable_value;
 
 pub(crate) type MatchedStrokeGeometry = (Vec<(String, u32)>, MemoryReservation);
 
 pub(super) fn match_preserved_stroke_geometry(
-    preserved: Option<&PreservedFigData>,
-    guid: WireGuid,
-    blobs: &BlobTable,
+    raw_nc: Option<&KiwiValue>,
+    blobs: BlobBytesLookup<'_>,
     stroke_path_commands: &[String],
     budget: &RequestMemoryBudget,
 ) -> DesignResult<Option<MatchedStrokeGeometry>> {
-    let Some(raw_sg) = preserved
-        .and_then(|p| p.raw_node_changes.get(&guid))
-        .and_then(primary_raw_nc)
-        .and_then(|raw| raw.get("strokeGeometry"))
-        .and_then(serde_json::Value::as_array)
+    let Some(raw_sg) = raw_nc
+        .and_then(|raw| raw.field("strokeGeometry"))
+        .and_then(KiwiValue::as_array)
     else {
         return Ok(None);
     };
@@ -49,17 +42,18 @@ pub(super) fn match_preserved_stroke_geometry(
     let mut matched: Vec<(String, u32)> = Vec::new();
     let mut decoded_idx = 0_usize;
     for entry in raw_sg {
-        let Some(bidx) = entry
-            .get("commandsBlob")
-            .and_then(serde_json::Value::as_u64)
-            .and_then(|v| u32::try_from(v).ok())
-        else {
+        let Some(bidx) = entry.field("commandsBlob").and_then(KiwiValue::as_u32) else {
             continue;
         };
-        let Some(blob) = blobs.blobs.get(bidx as usize).filter(|b| !b.is_empty()) else {
+        let Some((blob, blob_res)) = blobs.get_payload(bidx, budget)? else {
             return Ok(None);
         };
-        let decoded = decode_commands_blob_with_budget(blob, budget, &mut scratch_res)?;
+        if blob.is_empty() {
+            drop((blob, blob_res));
+            return Ok(None);
+        }
+        let decoded = decode_commands_blob_with_budget(&blob, budget, &mut scratch_res)?;
+        drop((blob, blob_res));
         let Some(cmd) = decoded else {
             continue;
         };
@@ -72,8 +66,8 @@ pub(super) fn match_preserved_stroke_geometry(
             return Ok(None);
         }
         let rule = entry
-            .get("windingRule")
-            .and_then(serde_json::Value::as_str)
+            .field("windingRule")
+            .and_then(KiwiValue::as_str)
             .unwrap_or("NONZERO");
         push_budgeted_string_pair(&mut matched, rule, bidx, budget, &mut matched_res)?;
         decoded_idx += 1;
@@ -85,96 +79,29 @@ pub(super) fn match_preserved_stroke_geometry(
     }
 }
 
-pub(crate) fn match_preserved_stroke_geometry_from_preserved(
+pub(crate) fn match_preserved_stroke_geometry_with_reader(
+    reader: &WireStoreReader,
+    schema: &KiwiSchema,
     preserved: &PreservedFigData,
     guid: WireGuid,
     stroke_path_commands: &[String],
     budget: &RequestMemoryBudget,
+    limits: &DesignLimits,
 ) -> DesignResult<Option<MatchedStrokeGeometry>> {
-    let Some(raw_sg) = preserved
-        .raw_node_changes
-        .get(&guid)
-        .and_then(primary_raw_nc)
-        .and_then(|raw| raw.get("strokeGeometry"))
-        .and_then(serde_json::Value::as_array)
+    let Some((raw_nc, _nc_res)) =
+        reader.decode_primary_node_change(schema, &preserved.wire_store, guid, budget, limits)?
     else {
         return Ok(None);
     };
-    if raw_sg.is_empty() {
-        return Ok(None);
-    }
-    let mut scratch_res = budget.try_reserve(0)?;
-    let mut matched_res = budget.try_reserve(0)?;
-    let mut matched: Vec<(String, u32)> = Vec::new();
-    let mut decoded_idx = 0_usize;
-    for entry in raw_sg {
-        let Some(bidx) = entry
-            .get("commandsBlob")
-            .and_then(serde_json::Value::as_u64)
-            .and_then(|v| u32::try_from(v).ok())
-        else {
-            continue;
-        };
-        let Some(raw_blob) = preserved.blobs.get(&bidx) else {
-            return Ok(None);
-        };
-        let est_decoded = (raw_blob.bytes_b64.len() / 4)
-            .saturating_mul(3)
-            .saturating_add(3);
-        let mut blob_res = budget.try_reserve(est_decoded)?;
-        let Ok(blob) = BASE64_STANDARD.decode(&raw_blob.bytes_b64) else {
-            return Ok(None);
-        };
-        if blob.capacity() > est_decoded {
-            reserve_additional(budget, &mut blob_res, blob.capacity() - est_decoded)?;
-        }
-        if blob.is_empty() {
-            return Ok(None);
-        }
-        let decoded = decode_commands_blob_with_budget(&blob, budget, &mut scratch_res)?;
-        drop(blob);
-        drop(blob_res);
-        let Some(cmd) = decoded else {
-            continue;
-        };
-        let same = stroke_path_commands
-            .get(decoded_idx)
-            .is_some_and(|expected| expected == &cmd);
-        drop(cmd);
-        scratch_res.resize(0)?;
-        if !same {
-            return Ok(None);
-        }
-        let rule = entry
-            .get("windingRule")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("NONZERO");
-        push_budgeted_string_pair(&mut matched, rule, bidx, budget, &mut matched_res)?;
-        decoded_idx += 1;
-    }
-    if decoded_idx == stroke_path_commands.len() && !matched.is_empty() {
-        Ok(Some((matched, matched_res)))
-    } else {
-        Ok(None)
-    }
-}
-
-pub(super) fn raw_node_change_for(
-    schema: &KiwiSchema,
-    preserved: Option<&PreservedFigData>,
-    guid: WireGuid,
-) -> Option<KiwiValue> {
-    let raw = preserved?
-        .raw_node_changes
-        .get(&guid)
-        .and_then(primary_raw_nc)?;
-    json_to_kiwi_for_type(
-        schema,
-        &KiwiFieldType::Named("NodeChange".to_owned()),
-        raw,
-        0,
+    match_preserved_stroke_geometry(
+        Some(&raw_nc),
+        BlobBytesLookup::Reader {
+            reader: Some(reader),
+            preserved,
+        },
+        stroke_path_commands,
+        budget,
     )
-    .ok()
 }
 
 pub(super) fn normalize_token_ref_for_match(
@@ -386,13 +313,13 @@ pub(super) fn text_shaping_matches_raw_nc(
     strip_text_colors_for_shaping(raw_text) == strip_text_colors_for_shaping(cur_text.clone())
 }
 
-pub(super) fn document_matches_raw_nc(doc: &AkDesignDocument, raw_nc: &serde_json::Value) -> bool {
-    let Some(obj) = raw_nc.as_object() else {
+pub(super) fn document_matches_raw_nc(doc: &AkDesignDocument, raw_nc: &KiwiValue) -> bool {
+    if raw_nc.as_object().is_none() {
         return false;
-    };
-    let raw_profile = match obj
-        .get("documentColorProfile")
-        .and_then(serde_json::Value::as_str)
+    }
+    let raw_profile = match raw_nc
+        .field("documentColorProfile")
+        .and_then(KiwiValue::as_str)
     {
         Some("DISPLAY_P3") => DocumentColorProfile::DisplayP3,
         _ => DocumentColorProfile::Srgb,
@@ -400,41 +327,30 @@ pub(super) fn document_matches_raw_nc(doc: &AkDesignDocument, raw_nc: &serde_jso
     if doc.color_profile != raw_profile {
         return false;
     }
-    let raw_name = obj
-        .get("name")
-        .and_then(serde_json::Value::as_str)
+    let raw_name = raw_nc
+        .field("name")
+        .and_then(KiwiValue::as_str)
         .unwrap_or("Document");
     raw_name == "Document" || raw_name == doc.name
 }
 
-pub(super) fn page_matches_raw_nc(page: &PageMeta, raw_nc: &serde_json::Value) -> bool {
-    let Some(obj) = raw_nc.as_object() else {
+pub(super) fn page_matches_raw_nc(page: &PageMeta, raw_nc: &KiwiValue) -> bool {
+    if raw_nc.as_object().is_none() {
         return false;
-    };
-    let raw_name = obj
-        .get("name")
-        .and_then(serde_json::Value::as_str)
+    }
+    let raw_name = raw_nc
+        .field("name")
+        .and_then(KiwiValue::as_str)
         .unwrap_or("Page");
     if raw_name != page.name {
         return false;
     }
-    let bg_enabled = obj
-        .get("backgroundEnabled")
-        .and_then(serde_json::Value::as_bool)
+    let bg_enabled = raw_nc
+        .field("backgroundEnabled")
+        .and_then(KiwiValue::as_bool)
         .unwrap_or(true);
     let raw_bg = if bg_enabled {
-        obj.get("backgroundColor")
-            .and_then(serde_json::Value::as_object)
-            .and_then(|c| {
-                Some(ColorRgba::new(
-                    c.get("r")?.as_f64()? as f32,
-                    c.get("g")?.as_f64()? as f32,
-                    c.get("b")?.as_f64()? as f32,
-                    c.get("a")
-                        .and_then(serde_json::Value::as_f64)
-                        .unwrap_or(1.0) as f32,
-                ))
-            })
+        raw_nc.field("backgroundColor").and_then(color_from_kiwi)
     } else {
         None
     };
@@ -689,85 +605,89 @@ pub(super) fn style_matches_raw_nc(
     projected == current
 }
 
-fn raw_parent_guid_from_json(raw_nc: &serde_json::Value) -> Option<WireGuid> {
-    let g = raw_nc.get("parentIndex")?.get("guid")?.as_object()?;
-    let sid = u32::try_from(g.get("sessionID")?.as_u64()?).ok()?;
-    let lid = u32::try_from(g.get("localID")?.as_u64()?).ok()?;
-    Some(WireGuid::new(sid, lid))
+pub(super) fn scan_primary_parent_index(
+    schema: &KiwiSchema,
+    reader: &WireStoreReader,
+    store: &CompactWireStore,
+    guid: WireGuid,
+) -> Option<(WireGuid, String)> {
+    let slice_bytes = reader.primary_node_slice_bytes(store, guid).ok()??;
+    scan_parent_index(schema, slice_bytes).ok()?
 }
 
-pub(super) fn raw_parent_pos_from_json(raw_nc: &serde_json::Value) -> Option<&str> {
-    raw_nc
-        .get("parentIndex")?
-        .get("position")?
-        .as_str()
-        .filter(|s| !s.is_empty())
+pub(super) fn raw_parent_pos(
+    schema: &KiwiSchema,
+    reader: &WireStoreReader,
+    store: &CompactWireStore,
+    guid: WireGuid,
+) -> Option<String> {
+    let (_, pos) = scan_primary_parent_index(schema, reader, store, guid)?;
+    (!pos.is_empty()).then_some(pos)
+}
+
+fn validate_raw_positions(
+    schema: &KiwiSchema,
+    reader: &WireStoreReader,
+    store: &CompactWireStore,
+    expected_parent_guid: WireGuid,
+    guids: impl Iterator<Item = Option<WireGuid>>,
+) -> bool {
+    let mut prev_pos: Option<String> = None;
+    for guid_opt in guids {
+        let Some(guid) = guid_opt else {
+            return false;
+        };
+        let Some((parent_guid, pos)) = scan_primary_parent_index(schema, reader, store, guid)
+        else {
+            return false;
+        };
+        if parent_guid != expected_parent_guid || pos.is_empty() {
+            return false;
+        }
+        if let Some(prev) = prev_pos.as_deref()
+            && pos.as_str() <= prev
+        {
+            return false;
+        }
+        prev_pos = Some(pos);
+    }
+    true
 }
 
 pub(super) fn children_raw_positions_valid(
+    schema: &KiwiSchema,
+    reader: &WireStoreReader,
+    store: &CompactWireStore,
     child_ids: &[NodeId],
     expected_parent_guid: WireGuid,
     id_to_guid: &BTreeMap<NodeId, WireGuid>,
-    preserved: Option<&PreservedFigData>,
 ) -> bool {
-    let Some(p) = preserved else {
-        return false;
-    };
-    let mut prev_pos: Option<&str> = None;
-    for cid in child_ids {
-        let Some(cguid) = id_to_guid.get(cid) else {
-            return false;
-        };
-        let Some(raw) = p.raw_node_changes.get(cguid).and_then(primary_raw_nc) else {
-            return false;
-        };
-        if raw_parent_guid_from_json(raw) != Some(expected_parent_guid) {
-            return false;
-        }
-        let Some(pos) = raw_parent_pos_from_json(raw) else {
-            return false;
-        };
-        if let Some(prev) = prev_pos
-            && pos <= prev
-        {
-            return false;
-        }
-        prev_pos = Some(pos);
-    }
-    true
+    validate_raw_positions(
+        schema,
+        reader,
+        store,
+        expected_parent_guid,
+        child_ids.iter().map(|cid| id_to_guid.get(cid).copied()),
+    )
 }
 
 pub(super) fn pages_raw_positions_valid(
+    schema: &KiwiSchema,
+    reader: &WireStoreReader,
+    store: &CompactWireStore,
     pages: &[PageMeta],
     doc_guid: WireGuid,
     page_id_to_guid: &BTreeMap<NodeId, WireGuid>,
-    preserved: Option<&PreservedFigData>,
 ) -> bool {
-    let Some(p) = preserved else {
-        return false;
-    };
-    let mut prev_pos: Option<&str> = None;
-    for page in pages {
-        let Some(pguid) = page_id_to_guid.get(&page.id) else {
-            return false;
-        };
-        let Some(raw) = p.raw_node_changes.get(pguid).and_then(primary_raw_nc) else {
-            return false;
-        };
-        if raw_parent_guid_from_json(raw) != Some(doc_guid) {
-            return false;
-        }
-        let Some(pos) = raw_parent_pos_from_json(raw) else {
-            return false;
-        };
-        if let Some(prev) = prev_pos
-            && pos <= prev
-        {
-            return false;
-        }
-        prev_pos = Some(pos);
-    }
-    true
+    validate_raw_positions(
+        schema,
+        reader,
+        store,
+        doc_guid,
+        pages
+            .iter()
+            .map(|page| page_id_to_guid.get(&page.id).copied()),
+    )
 }
 
 pub(super) fn set_parent_index_on_nc(nc: &mut KiwiValue, parent_guid: WireGuid, position: String) {

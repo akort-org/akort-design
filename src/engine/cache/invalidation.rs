@@ -4,6 +4,11 @@ use crate::ir::{
     AkDesignDocument, ConstraintAxis, NodeId, NodeKind, PreservedFigData, SizingMode, ThemeOverlay,
     ViewportSpec, WireGuid,
 };
+use crate::kiwi::schema_table::{
+    KiwiSchema, KiwiValue, decode_binary_schema_with_limits, default_fig_schema,
+};
+use crate::kiwi::stream::WireStoreReader;
+use crate::limits::{DesignLimits, MemoryReservation, RequestMemoryBudget};
 use crate::split_io::baselines::compute_legacy_baseline_digest_candidates;
 use crate::split_io::compute_baseline_digests;
 
@@ -68,17 +73,20 @@ pub fn compute_invalidation_closure(
 
     let mut invalidated_variables = diffed_variables.clone();
 
+    let mut wire_cache = LazyWireStore::new();
+
     // Invalidate an entire collection when added/removed, metadata changed, or no per-variable diff explains it.
     for col_key in &invalidated_collections {
         let prefix = format!("{col_key}.");
         if !current.collections.contains_key(col_key)
             || !preserved.baseline_collection_digests.contains_key(col_key)
             || !diffed_variables.iter().any(|v| v.starts_with(&prefix))
-            || collection_metadata_changed(doc, preserved, col_key)
+            || collection_metadata_changed(doc, preserved, col_key, &mut wire_cache)
         {
             whole_collection_invalidated.insert(col_key.clone());
         }
     }
+    drop(wire_cache);
 
     if let Some(ov) = overlay {
         for (col_name, mode) in &ov.active_modes {
@@ -321,24 +329,86 @@ fn diff_digest_maps_with_legacy<K: Ord + Clone>(
     }
 }
 
-fn primary_raw_nc_json(val: &serde_json::Value) -> Option<&serde_json::Value> {
-    match val {
-        serde_json::Value::Object(_) => Some(val),
-        serde_json::Value::Array(arr) => arr
-            .iter()
-            .rev()
-            .find(|v| v.get("phase").and_then(serde_json::Value::as_str) != Some("REMOVED"))
-            .or_else(|| arr.last()),
-        _ => None,
+enum CachedSchema {
+    Static(&'static KiwiSchema),
+    Owned {
+        schema: KiwiSchema,
+        _reservation: MemoryReservation,
+    },
+}
+
+impl CachedSchema {
+    fn as_schema(&self) -> &KiwiSchema {
+        match self {
+            Self::Static(schema) => schema,
+            Self::Owned { schema, .. } => schema,
+        }
     }
 }
 
-fn json_wire_guid(val: &serde_json::Value) -> Option<WireGuid> {
-    let sid = u32::try_from(val.get("sessionID")?.as_u64()?).ok()?;
-    let lid = u32::try_from(val.get("localID")?.as_u64()?).ok()?;
+struct LazyWireStore {
+    budget: RequestMemoryBudget,
+    limits: DesignLimits,
+    opened: Option<Option<(CachedSchema, WireStoreReader)>>,
+}
+
+impl LazyWireStore {
+    fn new() -> Self {
+        Self {
+            budget: RequestMemoryBudget::default(),
+            limits: DesignLimits::default(),
+            opened: None,
+        }
+    }
+
+    fn decode_primary_node_change(
+        &mut self,
+        preserved: &PreservedFigData,
+        guid: WireGuid,
+    ) -> Option<(KiwiValue, MemoryReservation)> {
+        let opened = self.opened.get_or_insert_with(|| {
+            let schema = if preserved.schema_blob.is_empty() {
+                CachedSchema::Static(default_fig_schema())
+            } else {
+                let (schema, _reservation) = decode_binary_schema_with_limits(
+                    &preserved.schema_blob,
+                    &self.budget,
+                    &self.limits,
+                )
+                .ok()?;
+                CachedSchema::Owned {
+                    schema,
+                    _reservation,
+                }
+            };
+            let reader = WireStoreReader::open(
+                schema.as_schema(),
+                &preserved.wire_store,
+                &self.budget,
+                &self.limits,
+            )
+            .ok()?;
+            Some((schema, reader))
+        });
+        let (schema, reader) = opened.as_ref()?;
+        reader
+            .decode_primary_node_change(
+                schema.as_schema(),
+                &preserved.wire_store,
+                guid,
+                &self.budget,
+                &self.limits,
+            )
+            .ok()?
+    }
+}
+
+fn kiwi_wire_guid(val: &KiwiValue) -> Option<WireGuid> {
+    let session_id = val.field("sessionID")?.as_u32()?;
+    let local_id = val.field("localID")?.as_u32()?;
     Some(WireGuid {
-        session_id: sid,
-        local_id: lid,
+        session_id,
+        local_id,
     })
 }
 
@@ -346,6 +416,7 @@ fn collection_metadata_changed(
     doc: &AkDesignDocument,
     preserved: &PreservedFigData,
     col_key: &str,
+    wire_cache: &mut LazyWireStore,
 ) -> bool {
     let Some(col) = doc.collections.get(col_key) else {
         return true;
@@ -371,33 +442,34 @@ fn collection_metadata_changed(
         }
     }
 
-    if let Some(raw_nc) = preserved
+    if let Some(&guid) = preserved
         .resource_guids
         .get(&format!("collection:{col_key}"))
-        .and_then(|guid| preserved.raw_node_changes.get(guid))
-        .and_then(primary_raw_nc_json)
     {
-        if let Some(raw_name) = raw_nc.get("name").and_then(serde_json::Value::as_str)
+        let Some((raw_nc, _nc_res)) = wire_cache.decode_primary_node_change(preserved, guid) else {
+            return true;
+        };
+        if let Some(raw_name) = raw_nc.field("name").and_then(KiwiValue::as_str)
             && raw_name != col.name
         {
             return true;
         }
         if let Some(modes_arr) = raw_nc
-            .get("variableSetModes")
-            .and_then(serde_json::Value::as_array)
+            .field("variableSetModes")
+            .and_then(KiwiValue::as_array)
         {
             let mut raw_modes: Vec<(usize, &str, &str)> = modes_arr
                 .iter()
                 .enumerate()
                 .filter_map(|(idx, m)| {
-                    m.get("id").and_then(json_wire_guid)?;
+                    m.field("id").and_then(kiwi_wire_guid)?;
                     let mname = m
-                        .get("name")
-                        .and_then(serde_json::Value::as_str)
+                        .field("name")
+                        .and_then(KiwiValue::as_str)
                         .unwrap_or("Mode");
                     let sort_pos = m
-                        .get("sortPosition")
-                        .and_then(serde_json::Value::as_str)
+                        .field("sortPosition")
+                        .and_then(KiwiValue::as_str)
                         .unwrap_or("");
                     Some((idx, sort_pos, mname))
                 })
@@ -419,20 +491,20 @@ fn collection_metadata_changed(
                 return true;
             }
         }
-        if let Some(raw_default_mode_id) = raw_nc.get("defaultModeID").and_then(json_wire_guid) {
+        if let Some(raw_default_mode_id) = raw_nc.field("defaultModeID").and_then(kiwi_wire_guid) {
             let expected_mode_guid = preserved
                 .resource_guids
                 .get(&format!("mode:{col_key}:{resolved_default}"))
                 .copied()
                 .or_else(|| {
                     raw_nc
-                        .get("variableSetModes")
-                        .and_then(serde_json::Value::as_array)
+                        .field("variableSetModes")
+                        .and_then(KiwiValue::as_array)
                         .and_then(|arr| {
                             arr.iter().find_map(|m| {
-                                let name = m.get("name").and_then(serde_json::Value::as_str)?;
+                                let name = m.field("name").and_then(KiwiValue::as_str)?;
                                 (name == resolved_default)
-                                    .then(|| m.get("id").and_then(json_wire_guid))
+                                    .then(|| m.field("id").and_then(kiwi_wire_guid))
                                     .flatten()
                             })
                         })

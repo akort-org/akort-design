@@ -386,92 +386,132 @@ impl<'a> RenderSession<'a> {
                     && node.kind == NodeKind::Vector
                     && let Some(vec_data) = node.vector.as_ref()
                     && !vec_data.stroke_path_commands.is_empty()
-                    && let Some(preserved) = self.rasterizer.doc.preserved.as_ref()
+                    && let Some(preserved) = self.rasterizer.doc.preserved.as_deref()
                     && let Some(guid) = node
                         .wire_guid
                         .or_else(|| preserved.source_to_wire.get(&node.id).copied())
-                    && let Some((matched, _matched_res)) =
-                        crate::kiwi::convert::match_preserved_stroke_geometry_from_preserved(
-                            preserved,
-                            guid,
-                            &vec_data.stroke_path_commands,
-                            &self.budget,
-                        )?
+                    && preserved.has_wire_node(guid)
                 {
-                    let est_paths_bytes = vec_data
-                        .stroke_path_commands
-                        .iter()
-                        .try_fold(0_usize, |acc, cmd| {
-                            let path_est = cmd
-                                .len()
-                                .checked_mul(16)?
-                                .max(128)
-                                .checked_add(std::mem::size_of::<(Path, FillRule)>())?;
-                            acc.checked_add(path_est)
-                        })
-                        .ok_or(DesignError::LimitExceeded {
-                            limit: "MAX_PEAK_REQUEST_BYTES",
-                            actual: u64::MAX,
-                            max: self.budget.limit_bytes() as u64,
-                        })?;
-                    let mut paths_res = self.budget.try_reserve(est_paths_bytes)?;
-                    let mut paths: Vec<(Path, FillRule)> = Vec::new();
-                    paths.reserve_exact(vec_data.stroke_path_commands.len());
-                    let mut retained_path_heap = 0_usize;
-                    for (cmd, (rule, _)) in vec_data.stroke_path_commands.iter().zip(matched.iter())
-                    {
-                        if let Some(p) = build_vector_path(std::slice::from_ref(cmd)) {
-                            let verbs_cap = p
-                                .verbs()
-                                .len()
-                                .checked_next_power_of_two()
-                                .unwrap_or(usize::MAX)
-                                .max(4);
-                            let points_cap = p
-                                .points()
-                                .len()
-                                .checked_next_power_of_two()
-                                .unwrap_or(usize::MAX)
-                                .max(4);
-                            let path_heap = points_cap
-                                .checked_mul(std::mem::size_of::<tiny_skia::Point>())
-                                .and_then(|b| b.checked_add(verbs_cap))
-                                .ok_or(DesignError::LimitExceeded {
-                                    limit: "MAX_PEAK_REQUEST_BYTES",
-                                    actual: u64::MAX,
-                                    max: self.budget.limit_bytes() as u64,
-                                })?;
-                            retained_path_heap = retained_path_heap.checked_add(path_heap).ok_or(
-                                DesignError::LimitExceeded {
-                                    limit: "MAX_PEAK_REQUEST_BYTES",
-                                    actual: u64::MAX,
-                                    max: self.budget.limit_bytes() as u64,
-                                },
-                            )?;
-                            paths.push((p, fill_rule_from_str(rule)));
+                    let matched_opt = {
+                        let budget = self.budget.clone();
+                        let limits = self.rasterizer.limits;
+                        match self.ensure_wire_reader()? {
+                            Some((reader, schema)) => {
+                                crate::kiwi::convert::match_preserved_stroke_geometry_with_reader(
+                                    reader,
+                                    schema,
+                                    preserved,
+                                    guid,
+                                    &vec_data.stroke_path_commands,
+                                    &budget,
+                                    &limits,
+                                )
+                            }
+                            None => Ok(None),
                         }
-                    }
-                    let vec_backing = paths
-                        .capacity()
-                        .checked_mul(std::mem::size_of::<(Path, FillRule)>())
-                        .ok_or(DesignError::LimitExceeded {
-                            limit: "MAX_PEAK_REQUEST_BYTES",
-                            actual: u64::MAX,
-                            max: self.budget.limit_bytes() as u64,
-                        })?;
-                    let total_retained = retained_path_heap.checked_add(vec_backing).ok_or(
-                        DesignError::LimitExceeded {
-                            limit: "MAX_PEAK_REQUEST_BYTES",
-                            actual: u64::MAX,
-                            max: self.budget.limit_bytes() as u64,
-                        },
-                    )?;
-                    if total_retained > paths_res.bytes() {
-                        paths_res.resize(total_retained)?;
-                    }
-                    if !paths.is_empty() {
-                        _legacy_baked_paths_res = Some(paths_res);
-                        baked_stroke_paths = Some(paths);
+                    };
+                    let matched_opt = match matched_opt {
+                        Ok(val) => val,
+                        Err(DesignError::LimitExceeded { .. })
+                            if !self.decoded_images.is_empty() =>
+                        {
+                            self.evict_decoded_images_until(usize::MAX, None, None);
+                            let budget = self.budget.clone();
+                            let limits = self.rasterizer.limits;
+                            match self.ensure_wire_reader()? {
+                                Some((reader, schema)) => {
+                                    crate::kiwi::convert::match_preserved_stroke_geometry_with_reader(
+                                        reader,
+                                        schema,
+                                        preserved,
+                                        guid,
+                                        &vec_data.stroke_path_commands,
+                                        &budget,
+                                        &limits,
+                                    )?
+                                }
+                                None => None,
+                            }
+                        }
+                        Err(err) => return Err(err),
+                    };
+                    if let Some((matched, _matched_res)) = matched_opt {
+                        let est_paths_bytes = vec_data
+                            .stroke_path_commands
+                            .iter()
+                            .try_fold(0_usize, |acc, cmd| {
+                                let path_est = cmd
+                                    .len()
+                                    .checked_mul(16)?
+                                    .max(128)
+                                    .checked_add(std::mem::size_of::<(Path, FillRule)>())?;
+                                acc.checked_add(path_est)
+                            })
+                            .ok_or(DesignError::LimitExceeded {
+                                limit: "MAX_PEAK_REQUEST_BYTES",
+                                actual: u64::MAX,
+                                max: self.budget.limit_bytes() as u64,
+                            })?;
+                        let mut paths_res = self.budget.try_reserve(est_paths_bytes)?;
+                        let mut paths: Vec<(Path, FillRule)> = Vec::new();
+                        paths.reserve_exact(vec_data.stroke_path_commands.len());
+                        let mut retained_path_heap = 0_usize;
+                        for (cmd, (rule, _)) in
+                            vec_data.stroke_path_commands.iter().zip(matched.iter())
+                        {
+                            if let Some(p) = build_vector_path(std::slice::from_ref(cmd)) {
+                                let verbs_cap = p
+                                    .verbs()
+                                    .len()
+                                    .checked_next_power_of_two()
+                                    .unwrap_or(usize::MAX)
+                                    .max(4);
+                                let points_cap = p
+                                    .points()
+                                    .len()
+                                    .checked_next_power_of_two()
+                                    .unwrap_or(usize::MAX)
+                                    .max(4);
+                                let path_heap = points_cap
+                                    .checked_mul(std::mem::size_of::<tiny_skia::Point>())
+                                    .and_then(|b| b.checked_add(verbs_cap))
+                                    .ok_or(DesignError::LimitExceeded {
+                                        limit: "MAX_PEAK_REQUEST_BYTES",
+                                        actual: u64::MAX,
+                                        max: self.budget.limit_bytes() as u64,
+                                    })?;
+                                retained_path_heap = retained_path_heap
+                                    .checked_add(path_heap)
+                                    .ok_or(DesignError::LimitExceeded {
+                                        limit: "MAX_PEAK_REQUEST_BYTES",
+                                        actual: u64::MAX,
+                                        max: self.budget.limit_bytes() as u64,
+                                    })?;
+                                paths.push((p, fill_rule_from_str(rule)));
+                            }
+                        }
+                        let vec_backing = paths
+                            .capacity()
+                            .checked_mul(std::mem::size_of::<(Path, FillRule)>())
+                            .ok_or(DesignError::LimitExceeded {
+                                limit: "MAX_PEAK_REQUEST_BYTES",
+                                actual: u64::MAX,
+                                max: self.budget.limit_bytes() as u64,
+                            })?;
+                        let total_retained = retained_path_heap.checked_add(vec_backing).ok_or(
+                            DesignError::LimitExceeded {
+                                limit: "MAX_PEAK_REQUEST_BYTES",
+                                actual: u64::MAX,
+                                max: self.budget.limit_bytes() as u64,
+                            },
+                        )?;
+                        if total_retained > paths_res.bytes() {
+                            paths_res.resize(total_retained)?;
+                        }
+                        if !paths.is_empty() {
+                            _legacy_baked_paths_res = Some(paths_res);
+                            baked_stroke_paths = Some(paths);
+                        }
                     }
                 }
                 let vector_stroke_path =

@@ -1,247 +1,516 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{DesignError, DesignResult};
+use crate::ir::hash::sha256_hex;
 use crate::ir::{
-    AkDesignDocument, DerivedTextSnapshot, DocumentColorProfile, NodeId, NodeRecord,
-    PreservedFigData, RawBlobRef, WireGuid,
+    DiffValue, DocumentColorProfile, NodeId, NodeRecord, PreservedFigData, RawBlobRef,
+    RawWireField, WireGuid,
 };
+use crate::kiwi::schema_table::{
+    KiwiSchema, SchemaTranscodeError, decode_message_exact_with_limits,
+    encode_message_strict_with_budget, try_transcode_value_between_schemas_with_budget,
+};
+use crate::kiwi::stream::WireStoreReader;
+use crate::limits::{DesignLimits, RequestMemoryBudget};
 
 use super::conflict_values::MergeState;
 use super::guid_reconcile::{
-    SurvivingEntityMeta, WireGuidReconcilePlan, remap_wire_guid_map, remap_wire_guid_raw_changes,
+    BranchWireCtx, ResolvedSchema, SurvivingEntityMeta, WireGuidReconcilePlan,
+    allocate_fresh_blob_index, collect_required_blobs, push_transcode_conflict,
+    read_wire_blob_as_raw_ref, remap_wire_guid_map, resolve_schema,
+    resolve_target_container_version, resolve_target_schema_blob,
 };
 use super::preserved_baselines::{
-    merge_preserved_baselines, merge_preserved_guid_map, merge_preserved_guid_nested_map,
-    merge_preserved_guid_nested2_map, merge_preserved_map, merge_preserved_plugin_data,
-    remap_single_preserved,
+    canonical_bare_blob_entry_sha256, collect_stale_wire_guids, merge_preserved_baselines,
+    merge_preserved_guid_map, merge_preserved_guid_nested_map, merge_preserved_guid_nested2_map,
+    merge_preserved_map, merge_preserved_plugin_data, remap_single_preserved,
+    transcode_merged_sidecars,
 };
+use super::preserved_wire_store::{WireStoreMergeArgs, merge_wire_stores};
 
-fn rewrite_json_known_blob_refs(value: &mut serde_json::Value, remap: &BTreeMap<u32, u32>) -> bool {
-    let mut has_unknown_collision = false;
-    match value {
-        serde_json::Value::Object(map) => {
-            for (k, v) in map.iter_mut() {
-                if k == "commandsBlob" || k == "vectorNetworkBlob" {
-                    if let Some(raw_idx) = v.as_u64().and_then(|n| u32::try_from(n).ok())
-                        && let Some(&mapped) = remap.get(&raw_idx)
-                    {
-                        *v = serde_json::Value::from(mapped);
-                    }
-                } else {
-                    if k.to_ascii_lowercase().contains("blob")
-                        && let Some(raw_idx) = v.as_u64().and_then(|n| u32::try_from(n).ok())
-                        && remap.contains_key(&raw_idx)
-                    {
-                        has_unknown_collision = true;
-                    }
-                    if rewrite_json_known_blob_refs(v, remap) {
-                        has_unknown_collision = true;
-                    }
-                }
-            }
-        }
-        serde_json::Value::Array(items) => {
-            for item in items {
-                if rewrite_json_known_blob_refs(item, remap) {
-                    has_unknown_collision = true;
-                }
-            }
-        }
-        _ => {}
-    }
-    has_unknown_collision
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BlobBranch {
+    Base,
+    Ours,
+    Theirs,
 }
 
-fn allocate_fresh_blob_index(used_indices: &mut BTreeSet<u32>) -> DesignResult<u32> {
-    if let Some(candidate) = used_indices
-        .last()
-        .copied()
-        .map_or(Some(0u32), |m| m.checked_add(1))
-    {
-        used_indices.insert(candidate);
-        return Ok(candidate);
-    }
-    let mut expected = 0u32;
-    let mut gap = None;
-    for &existing in used_indices.iter() {
-        if existing > expected {
-            gap = Some(expected);
-            break;
+#[derive(Debug, Clone)]
+pub(super) enum PlannedBlob {
+    WireRef {
+        branch: BlobBranch,
+        src_index: u32,
+        dedup_sha256: Option<String>,
+        raw_entry_sha256: String,
+        transcode_error: Option<SchemaTranscodeError>,
+    },
+    Extra {
+        raw: RawBlobRef,
+        canonical_entry_sha256: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct MergedBlobPlan {
+    pub(super) blobs: BTreeMap<u32, PlannedBlob>,
+}
+
+pub(super) fn rescue_required_wire_blobs(
+    branches: [(BlobBranch, Option<&BranchWireCtx<'_>>); 3],
+    target_schema_blob: &[u8],
+    blob_plan: &mut MergedBlobPlan,
+    required: BTreeSet<u32>,
+    state: &mut MergeState,
+) -> DesignResult<()> {
+    for idx in required {
+        if blob_plan.blobs.contains_key(&idx) {
+            continue;
         }
-        expected = existing.checked_add(1).ok_or_else(|| {
-            DesignError::Merge(
-                "blob index space exhausted while reconciling colliding blobs".to_owned(),
-            )
-        })?;
+        let mut found = None;
+        for (branch, ctx_opt) in branches {
+            let Some(ctx) = ctx_opt else {
+                continue;
+            };
+            if ctx.preserved.wire_store.has_blob(idx) {
+                let rd = ctx.reader()?;
+                let entry = rd
+                    .blob_entry_bytes(&ctx.preserved.wire_store, idx)?
+                    .unwrap_or(&[]);
+                let raw_entry_sha256 = sha256_hex(entry);
+                found = Some(PlannedBlob::WireRef {
+                    branch,
+                    src_index: idx,
+                    dedup_sha256: (ctx.preserved.schema_blob == target_schema_blob)
+                        .then(|| raw_entry_sha256.clone()),
+                    raw_entry_sha256,
+                    transcode_error: None,
+                });
+                break;
+            }
+            if let Some(raw) = ctx.preserved.extra_blobs.get(&idx) {
+                found = Some(PlannedBlob::Extra {
+                    raw: raw.clone(),
+                    canonical_entry_sha256: None,
+                });
+                break;
+            }
+        }
+        if let Some(planned) = found {
+            blob_plan.blobs.insert(idx, planned);
+        } else {
+            state.push_conflict(
+                format!("blob:{idx}"),
+                "existence",
+                DiffValue::Null,
+                DiffValue::Null,
+                DiffValue::Null,
+            );
+        }
     }
-    if let Some(found) = gap {
-        used_indices.insert(found);
-        return Ok(found);
+    Ok(())
+}
+
+fn collect_branch_blobs(
+    branch: BlobBranch,
+    preserved: &PreservedFigData,
+    target: Option<(&[u8], &KiwiSchema)>,
+    budget: &RequestMemoryBudget,
+    limits: &DesignLimits,
+) -> DesignResult<BTreeMap<u32, PlannedBlob>> {
+    let mut out = BTreeMap::new();
+    if !preserved.wire_store.blob_slices.is_empty() {
+        let src_resolved = resolve_schema(&preserved.schema_blob, budget, limits)?;
+        let src_sc = src_resolved.as_schema();
+        let reader = WireStoreReader::open(src_sc, &preserved.wire_store, budget, limits)?;
+        for i in 0..preserved.wire_store.blob_slices.len() {
+            let idx = u32::try_from(i)
+                .map_err(|_| DesignError::Codec("wire blob index overflow".to_owned()))?;
+            let entry = reader
+                .blob_entry_bytes(&preserved.wire_store, idx)?
+                .unwrap_or(&[]);
+            let raw_entry_sha256 = sha256_hex(entry);
+            let (dedup_sha256, transcode_error) = match target {
+                Some((target_blob, _)) if preserved.schema_blob == target_blob => {
+                    (Some(raw_entry_sha256.clone()), None)
+                }
+                Some((_, dst_sc)) => {
+                    let (bval, bres) =
+                        decode_message_exact_with_limits(src_sc, "Blob", entry, budget, limits)?;
+                    match try_transcode_value_between_schemas_with_budget(
+                        src_sc, dst_sc, "Blob", &bval, budget,
+                    )? {
+                        Ok((tc, tres)) => {
+                            let (enc, eres) =
+                                encode_message_strict_with_budget(dst_sc, "Blob", &tc, budget)?;
+                            let sha = sha256_hex(&enc);
+                            drop((bval, bres, tc, tres, enc, eres));
+                            (Some(sha), None)
+                        }
+                        Err(tc_err) => {
+                            drop((bval, bres));
+                            (None, Some(tc_err))
+                        }
+                    }
+                }
+                None => (None, None),
+            };
+            out.insert(
+                idx,
+                PlannedBlob::WireRef {
+                    branch,
+                    src_index: idx,
+                    dedup_sha256,
+                    raw_entry_sha256,
+                    transcode_error,
+                },
+            );
+        }
     }
-    Err(DesignError::Merge(
-        "blob index space exhausted while reconciling colliding blobs".to_owned(),
-    ))
+    for (&idx, raw) in &preserved.extra_blobs {
+        if let std::collections::btree_map::Entry::Vacant(e) = out.entry(idx) {
+            let canonical_entry_sha256 = match target {
+                Some((_, dst_sc)) => canonical_bare_blob_entry_sha256(dst_sc, raw, budget)?,
+                None => None,
+            };
+            e.insert(PlannedBlob::Extra {
+                raw: raw.clone(),
+                canonical_entry_sha256,
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn planned_blob_equal(
+    a: Option<&PlannedBlob>,
+    b: Option<&PlannedBlob>,
+    schemas_match: bool,
+) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (
+            Some(PlannedBlob::WireRef {
+                dedup_sha256: Some(sa),
+                ..
+            }),
+            Some(PlannedBlob::WireRef {
+                dedup_sha256: Some(sb),
+                ..
+            }),
+        ) => sa == sb,
+        (
+            Some(PlannedBlob::WireRef {
+                dedup_sha256: None,
+                raw_entry_sha256: ra,
+                ..
+            }),
+            Some(PlannedBlob::WireRef {
+                dedup_sha256: None,
+                raw_entry_sha256: rb,
+                ..
+            }),
+        ) => schemas_match && ra == rb,
+        (Some(PlannedBlob::Extra { raw: ea, .. }), Some(PlannedBlob::Extra { raw: eb, .. })) => {
+            ea.sha256 == eb.sha256 && ea.bytes_b64 == eb.bytes_b64
+        }
+        (
+            Some(PlannedBlob::WireRef {
+                dedup_sha256: Some(ws),
+                ..
+            }),
+            Some(PlannedBlob::Extra {
+                canonical_entry_sha256: Some(cs),
+                ..
+            }),
+        )
+        | (
+            Some(PlannedBlob::Extra {
+                canonical_entry_sha256: Some(cs),
+                ..
+            }),
+            Some(PlannedBlob::WireRef {
+                dedup_sha256: Some(ws),
+                ..
+            }),
+        ) => ws == cs,
+        _ => false,
+    }
+}
+
+fn planned_blob_sha(blob: &PlannedBlob) -> Option<&str> {
+    match blob {
+        PlannedBlob::WireRef { dedup_sha256, .. } => dedup_sha256.as_deref(),
+        PlannedBlob::Extra {
+            canonical_entry_sha256: Some(sha),
+            ..
+        } => Some(sha.as_str()),
+        PlannedBlob::Extra { raw, .. } if !raw.sha256.is_empty() => Some(raw.sha256.as_str()),
+        PlannedBlob::Extra { .. } => None,
+    }
+}
+
+fn find_dedup_index(
+    by_sha: &BTreeMap<String, u32>,
+    out: &BTreeMap<u32, PlannedBlob>,
+    cand: &PlannedBlob,
+) -> Option<u32> {
+    let &existing = by_sha.get(planned_blob_sha(cand)?)?;
+    planned_blob_equal(out.get(&existing), Some(cand), false).then_some(existing)
+}
+
+fn place_planned_blob(
+    idx: u32,
+    v: PlannedBlob,
+    by_sha: &mut BTreeMap<String, u32>,
+    reserved_indices: &mut BTreeSet<u32>,
+    out: &mut BTreeMap<u32, PlannedBlob>,
+) {
+    if let Some(sha) = planned_blob_sha(&v) {
+        by_sha.entry(sha.to_owned()).or_insert(idx);
+    }
+    reserved_indices.insert(idx);
+    out.insert(idx, v);
 }
 
 pub(super) fn merge_preserved_blobs_with_remap(
-    base: Option<&BTreeMap<u32, RawBlobRef>>,
-    ours: &BTreeMap<u32, RawBlobRef>,
-    theirs: &BTreeMap<u32, RawBlobRef>,
-) -> DesignResult<(BTreeMap<u32, RawBlobRef>, BTreeMap<u32, u32>)> {
-    let mut used_indices: BTreeSet<u32> = ours.keys().chain(theirs.keys()).copied().collect();
-    if let Some(b) = base {
-        used_indices.extend(b.keys().copied());
+    base: Option<&PreservedFigData>,
+    ours: &PreservedFigData,
+    theirs: &PreservedFigData,
+    budget: &RequestMemoryBudget,
+    limits: &DesignLimits,
+) -> DesignResult<(MergedBlobPlan, BTreeMap<u32, u32>)> {
+    let any_wire_blobs = !ours.wire_store.blob_slices.is_empty()
+        || !theirs.wire_store.blob_slices.is_empty()
+        || base.is_some_and(|b| !b.wire_store.blob_slices.is_empty());
+    let target_blob = resolve_target_schema_blob(base, ours, theirs);
+    let target_resolved = if any_wire_blobs {
+        target_blob
+            .as_deref()
+            .map(|tb| resolve_schema(tb, budget, limits))
+            .transpose()?
+    } else {
+        None
+    };
+    let target_ref = target_blob
+        .as_deref()
+        .zip(target_resolved.as_ref().map(ResolvedSchema::as_schema));
+    let b_map = base
+        .map(|b| collect_branch_blobs(BlobBranch::Base, b, target_ref, budget, limits))
+        .transpose()?;
+    let o_map = collect_branch_blobs(BlobBranch::Ours, ours, target_ref, budget, limits)?;
+    let t_map = collect_branch_blobs(BlobBranch::Theirs, theirs, target_ref, budget, limits)?;
+
+    let mut all_keys: BTreeSet<u32> = o_map.keys().chain(t_map.keys()).copied().collect();
+    let mut reserved_indices: BTreeSet<u32> = o_map.keys().copied().collect();
+    if let Some(b) = &b_map {
+        all_keys.extend(b.keys().copied());
+        reserved_indices.extend(b.keys().copied());
     }
-    let all_keys: Vec<u32> = used_indices.iter().copied().collect();
-    let mut out = BTreeMap::new();
-    let mut theirs_blob_remap = BTreeMap::new();
+    let prefer_theirs_on_eq = target_blob
+        .as_deref()
+        .is_some_and(|target| ours.schema_blob != target && theirs.schema_blob == target);
+    let o_t_same_sc = ours.schema_blob == theirs.schema_blob;
+    let o_b_same_sc = base.is_some_and(|b| ours.schema_blob == b.schema_blob);
+    let t_b_same_sc = base.is_some_and(|b| theirs.schema_blob == b.schema_blob);
+
+    let (mut out, mut by_sha, mut theirs_remap, mut deferred) = (
+        BTreeMap::new(),
+        BTreeMap::new(),
+        BTreeMap::new(),
+        Vec::new(),
+    );
 
     for idx in all_keys {
-        let b_val = base.and_then(|m| m.get(&idx));
-        let o_val = ours.get(&idx);
-        let t_val = theirs.get(&idx);
-        if o_val == t_val {
-            if let Some(v) = o_val {
-                out.insert(idx, v.clone());
+        let b_val = b_map.as_ref().and_then(|m| m.get(&idx));
+        let (o_val, t_val) = (o_map.get(&idx), t_map.get(&idx));
+        if planned_blob_equal(o_val, t_val, o_t_same_sc) {
+            if let Some(v) = if prefer_theirs_on_eq {
+                t_val.or(o_val)
+            } else {
+                o_val
+            } {
+                place_planned_blob(idx, v.clone(), &mut by_sha, &mut reserved_indices, &mut out);
             }
-        } else if o_val == b_val {
-            if let Some(v) = t_val {
-                out.insert(idx, v.clone());
-            }
-        } else if t_val == b_val {
-            if let Some(v) = o_val {
-                out.insert(idx, v.clone());
-            }
-        } else {
-            match (o_val, t_val) {
-                (Some(ov), Some(tv)) => {
-                    out.insert(idx, ov.clone());
-                    if ov.sha256 != tv.sha256 || ov.bytes_b64 != tv.bytes_b64 {
-                        let fresh = allocate_fresh_blob_index(&mut used_indices)?;
-                        let mut remapped_blob = tv.clone();
-                        remapped_blob.index = fresh;
-                        out.insert(fresh, remapped_blob);
-                        theirs_blob_remap.insert(idx, fresh);
+        } else if planned_blob_equal(o_val, b_val, o_b_same_sc) {
+            if let Some(tv) = t_val {
+                if b_val.is_none()
+                    && let Some(existing) = find_dedup_index(&by_sha, &out, tv)
+                {
+                    if existing != idx {
+                        theirs_remap.insert(idx, existing);
                     }
+                } else {
+                    place_planned_blob(
+                        idx,
+                        tv.clone(),
+                        &mut by_sha,
+                        &mut reserved_indices,
+                        &mut out,
+                    );
                 }
-                (Some(ov), None) => {
-                    out.insert(idx, ov.clone());
-                }
-                (None, Some(tv)) => {
-                    out.insert(idx, tv.clone());
-                }
-                (None, None) => {}
             }
+        } else if planned_blob_equal(t_val, b_val, t_b_same_sc) {
+            if let Some(ov) = o_val {
+                place_planned_blob(
+                    idx,
+                    ov.clone(),
+                    &mut by_sha,
+                    &mut reserved_indices,
+                    &mut out,
+                );
+            }
+        } else if let (Some(ov), Some(tv)) = (o_val, t_val) {
+            place_planned_blob(
+                idx,
+                ov.clone(),
+                &mut by_sha,
+                &mut reserved_indices,
+                &mut out,
+            );
+            deferred.push((idx, tv.clone()));
+        } else if let Some(v) = o_val.or(t_val) {
+            place_planned_blob(idx, v.clone(), &mut by_sha, &mut reserved_indices, &mut out);
         }
     }
 
-    Ok((out, theirs_blob_remap))
+    for (idx, tv) in deferred {
+        if let Some(existing) = find_dedup_index(&by_sha, &out, &tv) {
+            if existing != idx {
+                theirs_remap.insert(idx, existing);
+            }
+            continue;
+        }
+        let fresh = allocate_fresh_blob_index(&mut reserved_indices)?;
+        let placed = match tv {
+            PlannedBlob::Extra {
+                mut raw,
+                canonical_entry_sha256,
+            } => {
+                raw.index = fresh;
+                PlannedBlob::Extra {
+                    raw,
+                    canonical_entry_sha256,
+                }
+            }
+            wire @ PlannedBlob::WireRef { .. } => wire,
+        };
+        place_planned_blob(fresh, placed, &mut by_sha, &mut reserved_indices, &mut out);
+        theirs_remap.insert(idx, fresh);
+    }
+    Ok((MergedBlobPlan { blobs: out }, theirs_remap))
 }
 
-pub(super) fn remap_theirs_branch_blobs(
-    theirs: &mut AkDesignDocument,
-    theirs_blob_remap: &BTreeMap<u32, u32>,
-) -> BTreeMap<(WireGuid, String), serde_json::Value> {
-    let mut opaque_unmodeled_conflicts = BTreeMap::new();
-    if theirs_blob_remap.is_empty() {
-        return opaque_unmodeled_conflicts;
+#[allow(clippy::too_many_arguments)]
+fn materialize_plan_into_fallback(
+    fallback: &mut PreservedFigData,
+    plan: &MergedBlobPlan,
+    base: Option<&PreservedFigData>,
+    ours: &PreservedFigData,
+    theirs: &PreservedFigData,
+    emit_transcode_conflicts: bool,
+    state: &mut MergeState,
+    budget: &RequestMemoryBudget,
+    limits: &DesignLimits,
+) -> DesignResult<()> {
+    let mut new_extra = BTreeMap::new();
+    for (&idx, planned) in &plan.blobs {
+        if emit_transcode_conflicts
+            && let PlannedBlob::WireRef {
+                transcode_error: Some(tc_err),
+                ..
+            } = planned
+        {
+            push_transcode_conflict(&format!("blob:{idx}"), None, tc_err, state);
+        }
+        if fallback.wire_store.has_blob(idx) {
+            continue;
+        }
+        match planned {
+            PlannedBlob::Extra { raw, .. } => {
+                let mut cloned = raw.clone();
+                cloned.index = idx;
+                new_extra.insert(idx, cloned);
+            }
+            PlannedBlob::WireRef {
+                branch,
+                src_index,
+                raw_entry_sha256,
+                transcode_error,
+                ..
+            } => {
+                let src = match branch {
+                    BlobBranch::Base => base,
+                    BlobBranch::Ours => Some(ours),
+                    BlobBranch::Theirs => Some(theirs),
+                };
+                if let Some(p) = src
+                    && let Some(raw) =
+                        read_wire_blob_as_raw_ref(p, *src_index, idx, budget, limits)?
+                {
+                    if (!emit_transcode_conflicts || transcode_error.is_none())
+                        && let Ok(sc) = resolve_schema(&p.schema_blob, budget, limits)
+                        && canonical_bare_blob_entry_sha256(sc.as_schema(), &raw, budget)?
+                            .as_deref()
+                            != Some(raw_entry_sha256.as_str())
+                    {
+                        state.push_conflict(
+                            format!("blob:{idx}"),
+                            "preserved.wire_schema",
+                            DiffValue::Null,
+                            DiffValue::String(
+                                "fallback extra_blobs cannot represent Blob metadata".to_owned(),
+                            ),
+                            DiffValue::String(raw_entry_sha256.clone()),
+                        );
+                    }
+                    new_extra.insert(idx, raw);
+                }
+            }
+        }
     }
-
-    for node in theirs.nodes.values_mut() {
-        if let Some(vec_data) = &mut node.vector {
-            if let Some(idx) = &mut vec_data.network_blob_index
-                && let Some(&mapped) = theirs_blob_remap.get(idx)
-            {
-                *idx = mapped;
-            }
-            for idx in &mut vec_data.fill_geometry_blobs {
-                if let Some(&mapped) = theirs_blob_remap.get(idx) {
-                    *idx = mapped;
-                }
-            }
-            for idx in &mut vec_data.stroke_geometry_blobs {
-                if let Some(&mapped) = theirs_blob_remap.get(idx) {
-                    *idx = mapped;
-                }
-            }
-        }
-    }
-
-    if let Some(preserved) = &mut theirs.preserved {
-        for dt in preserved.derived_text.values_mut() {
-            for idx in &mut dt.glyph_blobs {
-                if let Some(&mapped) = theirs_blob_remap.get(idx) {
-                    *idx = mapped;
-                }
-            }
-            let _ = rewrite_json_known_blob_refs(&mut dt.raw_json, theirs_blob_remap);
-        }
-
-        let mut drop_raw_guids = Vec::new();
-        for (&guid, raw_val) in &mut preserved.raw_node_changes {
-            if rewrite_json_known_blob_refs(raw_val, theirs_blob_remap) {
-                drop_raw_guids.push(guid);
-            }
-        }
-        for guid in drop_raw_guids {
-            preserved.raw_node_changes.remove(&guid);
-        }
-
-        for (&guid, fields) in &mut preserved.node_unmodeled_fields {
-            for (field_name, field_val) in fields.iter_mut() {
-                if rewrite_json_known_blob_refs(field_val, theirs_blob_remap) {
-                    opaque_unmodeled_conflicts
-                        .insert((guid, field_name.clone()), field_val.clone());
-                }
-            }
-        }
-    }
-
-    opaque_unmodeled_conflicts
+    fallback.extra_blobs = new_extra;
+    Ok(())
 }
 
-fn ensure_required_blobs_or_conflict(
-    blobs: &mut BTreeMap<u32, RawBlobRef>,
+#[allow(clippy::too_many_arguments)]
+fn ensure_required_blobs_on_preserved(
+    preserved: &mut PreservedFigData,
     nodes: &BTreeMap<NodeId, NodeRecord>,
-    derived_text: &BTreeMap<WireGuid, DerivedTextSnapshot>,
     base: Option<&PreservedFigData>,
     ours: Option<&PreservedFigData>,
     theirs: Option<&PreservedFigData>,
     state: &mut MergeState,
-) {
-    let mut required_blobs: BTreeSet<u32> = BTreeSet::new();
-    for node in nodes.values() {
-        if let Some(vec_data) = &node.vector {
-            if let Some(idx) = vec_data.network_blob_index {
-                required_blobs.insert(idx);
-            }
-            required_blobs.extend(vec_data.fill_geometry_blobs.iter().copied());
-            required_blobs.extend(vec_data.stroke_geometry_blobs.iter().copied());
-        }
-    }
-    for dt in derived_text.values() {
-        required_blobs.extend(dt.glyph_blobs.iter().copied());
-    }
-    for blob_idx in required_blobs {
-        if blobs.contains_key(&blob_idx) {
+    budget: &RequestMemoryBudget,
+    limits: &DesignLimits,
+) -> DesignResult<()> {
+    for blob_idx in collect_required_blobs(nodes, &preserved.derived_text) {
+        if preserved.has_blob(blob_idx) {
             continue;
         }
-        if let Some(raw_blob) = ours
-            .and_then(|o| o.blobs.get(&blob_idx))
-            .or_else(|| theirs.and_then(|t| t.blobs.get(&blob_idx)))
-            .or_else(|| base.and_then(|b| b.blobs.get(&blob_idx)))
-        {
-            blobs.insert(blob_idx, raw_blob.clone());
+        let mut rescued = None;
+        for src in [ours, theirs, base].into_iter().flatten() {
+            if let Some(raw) = src.extra_blobs.get(&blob_idx) {
+                rescued = Some(raw.clone());
+                break;
+            }
+            if let Some(raw) = read_wire_blob_as_raw_ref(src, blob_idx, blob_idx, budget, limits)? {
+                rescued = Some(raw);
+                break;
+            }
+        }
+        if let Some(raw) = rescued {
+            preserved.extra_blobs.insert(blob_idx, raw);
         } else {
-            state.push_opt_serializable_conflict(
+            state.push_conflict(
                 format!("blob:{blob_idx}"),
                 "existence",
-                base.and_then(|b| b.blobs.get(&blob_idx)),
-                ours.and_then(|o| o.blobs.get(&blob_idx)),
-                theirs.and_then(|t| t.blobs.get(&blob_idx)),
+                DiffValue::Null,
+                DiffValue::Null,
+                DiffValue::Null,
             );
         }
     }
+    Ok(())
 }
 
 pub(super) struct PreservedMergeContext<'a> {
@@ -250,14 +519,65 @@ pub(super) struct PreservedMergeContext<'a> {
     pub(super) theirs_remap: &'a BTreeMap<NodeId, NodeId>,
     pub(super) guid_plan: &'a WireGuidReconcilePlan,
     pub(super) merged_color_profile: DocumentColorProfile,
-    pub(super) premerged_blobs: Option<BTreeMap<u32, RawBlobRef>>,
-    pub(super) theirs_opaque_blob_conflicts: &'a BTreeMap<(WireGuid, String), serde_json::Value>,
+    pub(super) premerged_blobs: Option<MergedBlobPlan>,
+    pub(super) theirs_blob_remap: &'a BTreeMap<u32, u32>,
+    pub(super) theirs_opaque_blob_conflicts: &'a BTreeMap<(WireGuid, String), RawWireField>,
     pub(super) surviving_ids: &'a BTreeSet<NodeId>,
     pub(super) surviving_collections: &'a BTreeSet<String>,
     pub(super) surviving_styles: &'a BTreeSet<String>,
     pub(super) surviving_meta: &'a BTreeMap<NodeId, SurvivingEntityMeta>,
 }
 
+type RemappedGuidMaps<V> = (
+    Option<BTreeMap<WireGuid, V>>,
+    BTreeMap<WireGuid, V>,
+    BTreeMap<WireGuid, V>,
+);
+
+fn remap_branch_guid_maps<V: Clone>(
+    base: Option<&BTreeMap<WireGuid, V>>,
+    ours: &BTreeMap<WireGuid, V>,
+    theirs: &BTreeMap<WireGuid, V>,
+    gp: &WireGuidReconcilePlan,
+) -> RemappedGuidMaps<V> {
+    (
+        base.map(|b| remap_wire_guid_map(b, &gp.base_guid_remap)),
+        remap_wire_guid_map(ours, &gp.ours_guid_remap),
+        remap_wire_guid_map(theirs, &gp.theirs_guid_remap),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_single_preserved(
+    src: &PreservedFigData,
+    remap: &BTreeMap<NodeId, NodeId>,
+    guid_remap: &BTreeMap<WireGuid, WireGuid>,
+    ctx: &PreservedMergeContext<'_>,
+    nodes: &BTreeMap<NodeId, NodeRecord>,
+    base: Option<&PreservedFigData>,
+    ours: Option<&PreservedFigData>,
+    theirs: Option<&PreservedFigData>,
+    state: &mut MergeState,
+    budget: &RequestMemoryBudget,
+    limits: &DesignLimits,
+) -> DesignResult<Option<PreservedFigData>> {
+    let mut out = remap_single_preserved(
+        src,
+        remap,
+        guid_remap,
+        &ctx.guid_plan.page_guids,
+        ctx.surviving_ids,
+        ctx.surviving_collections,
+        ctx.surviving_styles,
+        ctx.surviving_meta,
+        budget,
+        limits,
+    )?;
+    ensure_required_blobs_on_preserved(&mut out, nodes, base, ours, theirs, state, budget, limits)?;
+    Ok(Some(out))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn merge_preserved(
     base: Option<&PreservedFigData>,
     ours: Option<&PreservedFigData>,
@@ -265,93 +585,92 @@ pub(super) fn merge_preserved(
     mut ctx: PreservedMergeContext<'_>,
     nodes: &BTreeMap<NodeId, NodeRecord>,
     state: &mut MergeState,
-) -> Option<PreservedFigData> {
-    let mut merged_out = match (base, ours, theirs) {
-        (None, None, None) | (Some(_), None, None) => None,
-        (None, Some(o), None) => Some(remap_single_preserved(
+    budget: &RequestMemoryBudget,
+    limits: &DesignLimits,
+) -> DesignResult<Option<PreservedFigData>> {
+    match (base, ours, theirs) {
+        (None, None, None) | (Some(_), None, None) => Ok(None),
+        (None, Some(o), None) => finalize_single_preserved(
             o,
             ctx.ours_remap,
             &ctx.guid_plan.ours_guid_remap,
-            &ctx.guid_plan.page_guids,
-            ctx.surviving_ids,
-            ctx.surviving_collections,
-            ctx.surviving_styles,
-            ctx.surviving_meta,
-        )),
-        (None, None, Some(t)) => Some(remap_single_preserved(
+            &ctx,
+            nodes,
+            base,
+            ours,
+            theirs,
+            state,
+            budget,
+            limits,
+        ),
+        (None, None, Some(t)) => finalize_single_preserved(
             t,
             ctx.theirs_remap,
             &ctx.guid_plan.theirs_guid_remap,
-            &ctx.guid_plan.page_guids,
-            ctx.surviving_ids,
-            ctx.surviving_collections,
-            ctx.surviving_styles,
-            ctx.surviving_meta,
-        )),
+            &ctx,
+            nodes,
+            base,
+            ours,
+            theirs,
+            state,
+            budget,
+            limits,
+        ),
         (Some(b), Some(o), None) => {
             if o == b && ctx.guid_plan.surviving_ours_only_guids.is_empty() {
-                None
-            } else {
-                Some(remap_single_preserved(
-                    o,
-                    ctx.ours_remap,
-                    &ctx.guid_plan.ours_guid_remap,
-                    &ctx.guid_plan.page_guids,
-                    ctx.surviving_ids,
-                    ctx.surviving_collections,
-                    ctx.surviving_styles,
-                    ctx.surviving_meta,
-                ))
+                return Ok(None);
             }
+            finalize_single_preserved(
+                o,
+                ctx.ours_remap,
+                &ctx.guid_plan.ours_guid_remap,
+                &ctx,
+                nodes,
+                base,
+                ours,
+                theirs,
+                state,
+                budget,
+                limits,
+            )
         }
         (Some(b), None, Some(t)) => {
             if t == b && ctx.guid_plan.surviving_theirs_only_guids.is_empty() {
-                None
-            } else {
-                Some(remap_single_preserved(
-                    t,
-                    ctx.theirs_remap,
-                    &ctx.guid_plan.theirs_guid_remap,
-                    &ctx.guid_plan.page_guids,
-                    ctx.surviving_ids,
-                    ctx.surviving_collections,
-                    ctx.surviving_styles,
-                    ctx.surviving_meta,
-                ))
+                return Ok(None);
             }
+            finalize_single_preserved(
+                t,
+                ctx.theirs_remap,
+                &ctx.guid_plan.theirs_guid_remap,
+                &ctx,
+                nodes,
+                base,
+                ours,
+                theirs,
+                state,
+                budget,
+                limits,
+            )
         }
         (b_opt, Some(o), Some(t)) => {
-            let schema_blob = if o.schema_blob == t.schema_blob {
-                Some(o.schema_blob.clone())
-            } else if b_opt.is_some_and(|b| o.schema_blob == b.schema_blob) {
-                Some(t.schema_blob.clone())
-            } else if b_opt.is_some_and(|b| t.schema_blob == b.schema_blob) {
-                Some(o.schema_blob.clone())
-            } else if o.schema_blob.is_empty() {
-                Some(t.schema_blob.clone())
-            } else if t.schema_blob.is_empty() {
-                Some(o.schema_blob.clone())
-            } else {
-                None
-            };
+            let schema_blob = resolve_target_schema_blob(b_opt, o, t);
+            let container_version = resolve_target_container_version(b_opt, o, t);
 
-            let container_version = if o.container_version == t.container_version {
-                Some(o.container_version)
-            } else if b_opt.is_some_and(|b| o.container_version == b.container_version) {
-                Some(t.container_version)
-            } else if b_opt.is_some_and(|b| t.container_version == b.container_version) {
-                Some(o.container_version)
-            } else if o.container_version == 0 {
-                Some(t.container_version)
-            } else if t.container_version == 0 {
-                Some(o.container_version)
-            } else {
-                None
-            };
-
-            // Keep ours remapped if binary schemas/versions diverged incompatibly, while retaining premerged blobs.
+            // Retain remapped ours + premerged blobs when binary schemas or container versions diverge incompatibly.
+            let schema_compatible = schema_blob.is_some();
             let (Some(schema_blob), Some(container_version)) = (schema_blob, container_version)
             else {
+                if !schema_compatible {
+                    state.push_conflict(
+                        "preserved:schema",
+                        "preserved.wire_schema",
+                        b_opt.map_or(DiffValue::Null, |b| {
+                            DiffValue::String(sha256_hex(&b.schema_blob))
+                        }),
+                        DiffValue::String(sha256_hex(&o.schema_blob)),
+                        DiffValue::String(sha256_hex(&t.schema_blob)),
+                    );
+                }
                 let mut fallback = remap_single_preserved(
                     o,
                     ctx.ours_remap,
@@ -361,20 +680,33 @@ pub(super) fn merge_preserved(
                     ctx.surviving_collections,
                     ctx.surviving_styles,
                     ctx.surviving_meta,
-                );
-                if let Some(merged_blobs) = ctx.premerged_blobs.take() {
-                    fallback.blobs = merged_blobs;
+                    budget,
+                    limits,
+                )?;
+                if let Some(plan) = ctx.premerged_blobs.take() {
+                    materialize_plan_into_fallback(
+                        &mut fallback,
+                        &plan,
+                        b_opt,
+                        o,
+                        t,
+                        schema_compatible,
+                        state,
+                        budget,
+                        limits,
+                    )?;
                 }
-                ensure_required_blobs_or_conflict(
-                    &mut fallback.blobs,
+                ensure_required_blobs_on_preserved(
+                    &mut fallback,
                     nodes,
-                    &fallback.derived_text,
                     b_opt,
                     Some(o),
                     Some(t),
                     state,
-                );
-                return Some(fallback);
+                    budget,
+                    limits,
+                )?;
+                return Ok(Some(fallback));
             };
 
             let color_profile = if o.color_profile == t.color_profile {
@@ -387,28 +719,22 @@ pub(super) fn merge_preserved(
                 ctx.merged_color_profile
             };
 
-            let blobs = ctx.premerged_blobs.take().unwrap_or_else(|| {
-                merge_preserved_map(b_opt.map(|b| &b.blobs), &o.blobs, &t.blobs)
-            });
-
-            let b_unmodeled = b_opt.map(|b| {
-                remap_wire_guid_map(&b.node_unmodeled_fields, &ctx.guid_plan.base_guid_remap)
-            });
-            let o_unmodeled =
-                remap_wire_guid_map(&o.node_unmodeled_fields, &ctx.guid_plan.ours_guid_remap);
-            let t_unmodeled =
-                remap_wire_guid_map(&t.node_unmodeled_fields, &ctx.guid_plan.theirs_guid_remap);
-            let (node_unmodeled_fields, _) = merge_preserved_guid_nested_map(
-                b_unmodeled.as_ref(),
-                &o_unmodeled,
-                &t_unmodeled,
-                &ctx.guid_plan.surviving_ours_only_guids,
-                &ctx.guid_plan.surviving_theirs_only_guids,
+            let gp = ctx.guid_plan;
+            let (b_unm, o_unm, t_unm) = remap_branch_guid_maps(
+                b_opt.map(|b| &b.node_unmodeled_fields),
+                &o.node_unmodeled_fields,
+                &t.node_unmodeled_fields,
+                gp,
             );
-
+            let mut node_unmodeled_fields = merge_preserved_guid_nested_map(
+                b_unm.as_ref(),
+                &o_unm,
+                &t_unm,
+                &gp.surviving_ours_only_guids,
+                &gp.surviving_theirs_only_guids,
+            );
             for ((raw_guid, field_name), conflict_val) in ctx.theirs_opaque_blob_conflicts {
-                let mapped_guid = ctx
-                    .guid_plan
+                let mapped_guid = gp
                     .theirs_guid_remap
                     .get(raw_guid)
                     .copied()
@@ -418,133 +744,176 @@ pub(super) fn merge_preserved(
                     .and_then(|fields| fields.get(field_name))
                     == Some(conflict_val)
                 {
-                    state.push_opt_serializable_conflict(
+                    state.push_conflict(
                         format!("preserved:{mapped_guid}"),
                         format!("node_unmodeled_fields.{field_name}"),
-                        None::<&serde_json::Value>,
-                        None::<&serde_json::Value>,
-                        Some(conflict_val),
+                        DiffValue::Null,
+                        DiffValue::Null,
+                        DiffValue::from_serializable(conflict_val),
                     );
                 }
             }
 
-            let b_presence = b_opt.map(|b| {
-                remap_wire_guid_map(&b.node_field_presence, &ctx.guid_plan.base_guid_remap)
-            });
-            let o_presence =
-                remap_wire_guid_map(&o.node_field_presence, &ctx.guid_plan.ours_guid_remap);
-            let t_presence =
-                remap_wire_guid_map(&t.node_field_presence, &ctx.guid_plan.theirs_guid_remap);
-            let (node_field_presence, _) = merge_preserved_guid_map(
-                b_presence.as_ref(),
-                &o_presence,
-                &t_presence,
-                &ctx.guid_plan.surviving_ours_only_guids,
-                &ctx.guid_plan.surviving_theirs_only_guids,
+            let (b_pres, o_pres, t_pres) = remap_branch_guid_maps(
+                b_opt.map(|b| &b.node_field_presence),
+                &o.node_field_presence,
+                &t.node_field_presence,
+                gp,
+            );
+            let node_field_presence = merge_preserved_guid_map(
+                b_pres.as_ref(),
+                &o_pres,
+                &t_pres,
+                &gp.surviving_ours_only_guids,
+                &gp.surviving_theirs_only_guids,
             );
 
-            let b_dt =
-                b_opt.map(|b| remap_wire_guid_map(&b.derived_text, &ctx.guid_plan.base_guid_remap));
-            let o_dt = remap_wire_guid_map(&o.derived_text, &ctx.guid_plan.ours_guid_remap);
-            let t_dt = remap_wire_guid_map(&t.derived_text, &ctx.guid_plan.theirs_guid_remap);
-            let (derived_text, _) = merge_preserved_guid_map(
+            let (b_dt, o_dt, t_dt) = remap_branch_guid_maps(
+                b_opt.map(|b| &b.derived_text),
+                &o.derived_text,
+                &t.derived_text,
+                gp,
+            );
+            let mut derived_text = merge_preserved_guid_map(
                 b_dt.as_ref(),
                 &o_dt,
                 &t_dt,
-                &ctx.guid_plan.surviving_ours_only_guids,
-                &ctx.guid_plan.surviving_theirs_only_guids,
+                &gp.surviving_ours_only_guids,
+                &gp.surviving_theirs_only_guids,
             );
 
-            let b_geom = b_opt
-                .map(|b| remap_wire_guid_map(&b.saved_geometry, &ctx.guid_plan.base_guid_remap));
-            let o_geom = remap_wire_guid_map(&o.saved_geometry, &ctx.guid_plan.ours_guid_remap);
-            let t_geom = remap_wire_guid_map(&t.saved_geometry, &ctx.guid_plan.theirs_guid_remap);
-            let (saved_geometry, _) = merge_preserved_guid_map(
+            let (b_geom, o_geom, t_geom) = remap_branch_guid_maps(
+                b_opt.map(|b| &b.saved_geometry),
+                &o.saved_geometry,
+                &t.saved_geometry,
+                gp,
+            );
+            let saved_geometry = merge_preserved_guid_map(
                 b_geom.as_ref(),
                 &o_geom,
                 &t_geom,
-                &ctx.guid_plan.surviving_ours_only_guids,
-                &ctx.guid_plan.surviving_theirs_only_guids,
+                &gp.surviving_ours_only_guids,
+                &gp.surviving_theirs_only_guids,
             );
 
-            let b_plugin =
-                b_opt.map(|b| remap_wire_guid_map(&b.plugin_data, &ctx.guid_plan.base_guid_remap));
-            let o_plugin = remap_wire_guid_map(&o.plugin_data, &ctx.guid_plan.ours_guid_remap);
-            let t_plugin = remap_wire_guid_map(&t.plugin_data, &ctx.guid_plan.theirs_guid_remap);
+            let (b_plug, o_plug, t_plug) = remap_branch_guid_maps(
+                b_opt.map(|b| &b.plugin_data),
+                &o.plugin_data,
+                &t.plugin_data,
+                gp,
+            );
             let plugin_data = merge_preserved_plugin_data(
-                b_plugin.as_ref(),
-                &o_plugin,
-                &t_plugin,
-                &ctx.guid_plan.surviving_ours_only_guids,
-                &ctx.guid_plan.surviving_theirs_only_guids,
+                b_plug.as_ref(),
+                &o_plug,
+                &t_plug,
+                &gp.surviving_ours_only_guids,
+                &gp.surviving_theirs_only_guids,
             );
 
-            let b_shared_plugin = b_opt.map(|b| {
-                remap_wire_guid_map(&b.shared_plugin_data, &ctx.guid_plan.base_guid_remap)
-            });
-            let o_shared_plugin =
-                remap_wire_guid_map(&o.shared_plugin_data, &ctx.guid_plan.ours_guid_remap);
-            let t_shared_plugin =
-                remap_wire_guid_map(&t.shared_plugin_data, &ctx.guid_plan.theirs_guid_remap);
+            let (b_sh, o_sh, t_sh) = remap_branch_guid_maps(
+                b_opt.map(|b| &b.shared_plugin_data),
+                &o.shared_plugin_data,
+                &t.shared_plugin_data,
+                gp,
+            );
             let shared_plugin_data = merge_preserved_guid_nested2_map(
-                b_shared_plugin.as_ref(),
-                &o_shared_plugin,
-                &t_shared_plugin,
-                &ctx.guid_plan.surviving_ours_only_guids,
-                &ctx.guid_plan.surviving_theirs_only_guids,
+                b_sh.as_ref(),
+                &o_sh,
+                &t_sh,
+                &gp.surviving_ours_only_guids,
+                &gp.surviving_theirs_only_guids,
             );
 
-            let b_raw = b_opt.map(|b| {
-                remap_wire_guid_raw_changes(&b.raw_node_changes, &ctx.guid_plan.base_guid_remap)
-            });
-            let o_raw =
-                remap_wire_guid_raw_changes(&o.raw_node_changes, &ctx.guid_plan.ours_guid_remap);
-            let t_raw =
-                remap_wire_guid_raw_changes(&t.raw_node_changes, &ctx.guid_plan.theirs_guid_remap);
-            let (mut raw_node_changes, raw_from_theirs) = merge_preserved_guid_map(
-                b_raw.as_ref(),
-                &o_raw,
-                &t_raw,
-                &ctx.guid_plan.surviving_ours_only_guids,
-                &ctx.guid_plan.surviving_theirs_only_guids,
-            );
-            for reminted in &ctx.guid_plan.reminted_guids {
-                raw_node_changes.remove(reminted);
-            }
-
-            // Drop stale raw_node_changes whenever merged sidecars diverge from the kept raw side.
-            let stale_raw_guids: Vec<WireGuid> = raw_node_changes
-                .keys()
-                .copied()
-                .filter(|guid| {
-                    if raw_from_theirs.contains(guid) {
-                        plugin_data.get(guid) != t_plugin.get(guid)
-                            || shared_plugin_data.get(guid) != t_shared_plugin.get(guid)
-                            || derived_text.get(guid) != t_dt.get(guid)
-                            || node_unmodeled_fields.get(guid) != t_unmodeled.get(guid)
-                    } else {
-                        plugin_data.get(guid) != o_plugin.get(guid)
-                            || shared_plugin_data.get(guid) != o_shared_plugin.get(guid)
-                            || derived_text.get(guid) != o_dt.get(guid)
-                            || node_unmodeled_fields.get(guid) != o_unmodeled.get(guid)
-                    }
+            let mut baselines = merge_preserved_baselines(b_opt, o, t, &ctx);
+            let (mut tc_failed_ours, mut tc_failed_theirs) = (BTreeSet::new(), BTreeSet::new());
+            if let Some((src_sc, dst_unm, dst_dt, is_theirs)) = (t.schema_blob != schema_blob)
+                .then_some((&t.schema_blob, &o_unm, &o_dt, true))
+                .or_else(|| {
+                    (o.schema_blob != schema_blob).then_some((&o.schema_blob, &t_unm, &t_dt, false))
                 })
-                .collect();
-            for guid in stale_raw_guids {
-                raw_node_changes.remove(&guid);
+            {
+                let failed = transcode_merged_sidecars(
+                    src_sc,
+                    &schema_blob,
+                    dst_unm,
+                    dst_dt,
+                    &mut node_unmodeled_fields,
+                    &mut derived_text,
+                    &baselines.source_to_wire,
+                    &mut baselines.baseline_node_digests,
+                    state,
+                    budget,
+                    limits,
+                )?;
+                if is_theirs {
+                    tc_failed_theirs = failed;
+                } else {
+                    tc_failed_ours = failed;
+                }
             }
+            let mut stale_ours = collect_stale_wire_guids(
+                &o.wire_store,
+                &plugin_data,
+                &o_plug,
+                &shared_plugin_data,
+                &o_sh,
+                &derived_text,
+                &o_dt,
+                &node_unmodeled_fields,
+                &o_unm,
+            );
+            stale_ours.extend(tc_failed_ours);
+            let mut stale_theirs = collect_stale_wire_guids(
+                &t.wire_store,
+                &plugin_data,
+                &t_plug,
+                &shared_plugin_data,
+                &t_sh,
+                &derived_text,
+                &t_dt,
+                &node_unmodeled_fields,
+                &t_unm,
+            );
+            stale_theirs.extend(tc_failed_theirs);
+            let blob_plan = ctx.premerged_blobs.take().unwrap_or_default();
+            let is_stale = |guid: WireGuid, from_theirs: bool| -> bool {
+                if from_theirs {
+                    stale_theirs.contains(&guid)
+                } else {
+                    stale_ours.contains(&guid)
+                }
+            };
 
-            let baselines = merge_preserved_baselines(b_opt, o, t, &ctx);
+            let (wire_store, extra_blobs) = merge_wire_stores(
+                WireStoreMergeArgs {
+                    base: b_opt,
+                    ours: o,
+                    theirs: t,
+                    target_schema_blob: &schema_blob,
+                    guid_plan: gp,
+                    theirs_blob_remap: ctx.theirs_blob_remap,
+                    blob_plan,
+                    nodes,
+                    merged_derived_text: &derived_text,
+                    source_to_wire: &baselines.source_to_wire,
+                },
+                is_stale,
+                &mut baselines.baseline_node_digests,
+                state,
+                budget,
+                limits,
+            )?;
 
-            Some(PreservedFigData {
+            let mut out = PreservedFigData {
                 schema_blob,
                 container_version,
                 color_profile,
+                wire_store,
                 node_unmodeled_fields,
                 node_field_presence,
                 derived_text,
                 saved_geometry,
-                blobs,
+                extra_blobs,
                 resource_guids: merge_preserved_map(
                     b_opt.map(|b| &b.resource_guids),
                     &o.resource_guids,
@@ -557,7 +926,6 @@ pub(super) fn merge_preserved(
                 ),
                 plugin_data,
                 shared_plugin_data,
-                raw_node_changes,
                 preserved_videos: merge_preserved_map(
                     b_opt.map(|b| &b.preserved_videos),
                     &o.preserved_videos,
@@ -573,19 +941,20 @@ pub(super) fn merge_preserved(
                 baseline_collection_digests: baselines.baseline_collection_digests,
                 baseline_variable_digests: baselines.baseline_variable_digests,
                 baseline_style_digests: baselines.baseline_style_digests,
-            })
+            };
+            if out.wire_store.is_empty() {
+                ensure_required_blobs_on_preserved(
+                    &mut out,
+                    nodes,
+                    b_opt,
+                    Some(o),
+                    Some(t),
+                    state,
+                    budget,
+                    limits,
+                )?;
+            }
+            Ok(Some(out))
         }
-    };
-    if let Some(p) = &mut merged_out {
-        ensure_required_blobs_or_conflict(
-            &mut p.blobs,
-            nodes,
-            &p.derived_text,
-            base,
-            ours,
-            theirs,
-            state,
-        );
     }
-    merged_out
 }

@@ -1,18 +1,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+#[path = "baselines_legacy.rs"]
+mod baselines_legacy;
+
 use super::envelope::{
     OldNodeIndices, has_retained_collection_record, has_retained_style_record,
     has_retained_variable_record, has_retained_wire_record,
 };
 use super::sha256_canonical_json;
 use crate::ir::{
-    AkDesignDocument, DocumentColorProfile, Effect, EffectKind, NodeId, NodeRecord, OverrideValue,
-    Paint, PaintKind, PreservedFigData, PropertyValue, SharedStyle, SplitProject,
-    VariableCollection, VariableDef, VariableMode, VariableValue, WireGuid, to_property_value,
+    AkDesignDocument, DocumentColorProfile, NodeId, NodeRecord, OverrideValue, Paint, PaintKind,
+    PreservedFigData, SplitProject, VariableCollection, VariableDef, VariableMode, VariableValue,
+    WireGuid,
 };
-use crate::kiwi::{
-    KiwiSchema, decode_binary_schema, decode_message, default_fig_schema, kiwi_to_property,
-};
+use baselines_legacy::{LegacyRawSchema, hash_node_legacy_raw, hash_style_legacy_raw};
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct BaselineDigests {
@@ -35,32 +36,6 @@ enum DigestMode {
     Current,
     LegacyPreHardeningV2,
     LegacyPreTokenCanonV1,
-}
-
-struct LegacyRawSchema<'a> {
-    preserved: Option<&'a PreservedFigData>,
-    decoded: Option<Option<KiwiSchema>>,
-}
-
-impl<'a> LegacyRawSchema<'a> {
-    fn new(preserved: Option<&'a PreservedFigData>) -> Self {
-        Self {
-            preserved,
-            decoded: None,
-        }
-    }
-
-    fn get(&mut self) -> &KiwiSchema {
-        let decoded = self.decoded.get_or_insert_with(|| {
-            self.preserved
-                .filter(|p| !p.schema_blob.is_empty())
-                .and_then(|p| decode_binary_schema(&p.schema_blob).ok())
-        });
-        match decoded.as_ref() {
-            Some(schema) => schema,
-            None => default_fig_schema(),
-        }
-    }
 }
 
 pub fn compute_baseline_digests(doc: &AkDesignDocument) -> BaselineDigests {
@@ -142,12 +117,6 @@ fn compute_node_digests(
         canonical.order_key = String::new();
         canonical.wire_guid = None;
         canonical.source_id = None;
-        if !canonicalize_refs && let Some(vec_data) = &mut canonical.vector {
-            vec_data.path_winding_rules.clear();
-            vec_data.stroke_path_commands.clear();
-            vec_data.baked_stroke_paths.clear();
-            vec_data.baked_stroke_windings.clear();
-        }
         if canonical
             .parent
             .as_ref()
@@ -158,9 +127,11 @@ fn compute_node_digests(
         let digest = if project_legacy_raw {
             hash_node_legacy_raw(&canonical, schema)
         } else {
-            sha256_canonical_json(&canonical)
+            Some(sha256_canonical_json(&canonical))
         };
-        nodes.insert(node_id.clone(), digest);
+        if let Some(digest) = digest {
+            nodes.insert(node_id.clone(), digest);
+        }
     }
     nodes
 }
@@ -263,192 +234,13 @@ fn compute_style_digests(
         let digest = if project_legacy_raw {
             hash_style_legacy_raw(&canonical_style, schema)
         } else {
-            sha256_canonical_json(&canonical_style)
+            Some(sha256_canonical_json(&canonical_style))
         };
-        styles.insert(style_name.clone(), digest);
+        if let Some(digest) = digest {
+            styles.insert(style_name.clone(), digest);
+        }
     }
     styles
-}
-
-fn paint_has_legacy_raw(paint: &Paint) -> bool {
-    matches!(
-        paint.kind,
-        PaintKind::Pattern { .. } | PaintKind::Custom { .. }
-    )
-}
-
-fn effect_has_legacy_raw(effect: &Effect) -> bool {
-    matches!(effect.kind, EffectKind::Exotic { .. })
-}
-
-fn node_has_legacy_raw(node: &NodeRecord) -> bool {
-    node.fills.iter().any(paint_has_legacy_raw)
-        || node.strokes.iter().any(|s| paint_has_legacy_raw(&s.paint))
-        || node.effects.iter().any(effect_has_legacy_raw)
-        || node.instance_overrides.iter().any(|ov| {
-            matches!(&ov.value, OverrideValue::Fills(paints) if paints.iter().any(paint_has_legacy_raw))
-        })
-}
-
-fn style_has_legacy_raw(style: &SharedStyle) -> bool {
-    style.paints.iter().any(paint_has_legacy_raw) || style.effects.iter().any(effect_has_legacy_raw)
-}
-
-fn project_unknown_raw_to_property(
-    kiwi_bytes: &[u8],
-    metadata: Option<&PropertyValue>,
-    type_name: &str,
-    schema: &mut LegacyRawSchema<'_>,
-) -> PropertyValue {
-    if let Some(meta) = metadata {
-        let mut p = meta.clone();
-        p.normalize();
-        p
-    } else if !kiwi_bytes.is_empty() {
-        decode_message(schema.get(), type_name, kiwi_bytes)
-            .map(|kv| {
-                let mut p = kiwi_to_property(&kv);
-                p.normalize();
-                p
-            })
-            .unwrap_or(PropertyValue::Null)
-    } else {
-        PropertyValue::Null
-    }
-}
-
-fn rewrite_paint_raw(
-    paint_prop: &mut PropertyValue,
-    paint: &Paint,
-    schema: &mut LegacyRawSchema<'_>,
-) {
-    let (variant_key, raw) = match &paint.kind {
-        PaintKind::Pattern { raw } => ("Pattern", raw),
-        PaintKind::Custom { raw, .. } => ("Custom", raw),
-        _ => return,
-    };
-    let projected =
-        project_unknown_raw_to_property(&raw.kiwi_bytes, raw.metadata.as_ref(), "Paint", schema);
-    if let Some(paint_obj) = paint_prop.as_object_mut()
-        && let Some(kind_obj) = paint_obj
-            .get_mut("kind")
-            .and_then(PropertyValue::as_object_mut)
-        && let Some(var_obj) = kind_obj
-            .get_mut(variant_key)
-            .and_then(PropertyValue::as_object_mut)
-    {
-        var_obj.insert("raw".to_owned(), projected);
-    }
-}
-
-fn rewrite_effect_raw(
-    effect_prop: &mut PropertyValue,
-    effect: &Effect,
-    schema: &mut LegacyRawSchema<'_>,
-) {
-    let EffectKind::Exotic { raw, .. } = &effect.kind else {
-        return;
-    };
-    let projected =
-        project_unknown_raw_to_property(&raw.kiwi_bytes, raw.metadata.as_ref(), "Effect", schema);
-    if let Some(effect_obj) = effect_prop.as_object_mut()
-        && let Some(kind_obj) = effect_obj
-            .get_mut("kind")
-            .and_then(PropertyValue::as_object_mut)
-        && let Some(var_obj) = kind_obj
-            .get_mut("Exotic")
-            .and_then(PropertyValue::as_object_mut)
-    {
-        var_obj.insert("raw".to_owned(), projected);
-    }
-}
-
-fn hash_node_legacy_raw(canonical: &NodeRecord, schema: &mut LegacyRawSchema<'_>) -> String {
-    if !node_has_legacy_raw(canonical) {
-        return sha256_canonical_json(canonical);
-    }
-    let Ok(mut root) = to_property_value(canonical) else {
-        return sha256_canonical_json(canonical);
-    };
-    if let Some(root_obj) = root.as_object_mut() {
-        if let Some(fills) = root_obj
-            .get_mut("fills")
-            .and_then(PropertyValue::as_array_mut)
-        {
-            for (prop, paint) in fills.iter_mut().zip(&canonical.fills) {
-                rewrite_paint_raw(prop, paint, schema);
-            }
-        }
-        if let Some(strokes) = root_obj
-            .get_mut("strokes")
-            .and_then(PropertyValue::as_array_mut)
-        {
-            for (stroke_prop, stroke) in strokes.iter_mut().zip(&canonical.strokes) {
-                if let Some(paint_prop) = stroke_prop
-                    .as_object_mut()
-                    .and_then(|obj| obj.get_mut("paint"))
-                {
-                    rewrite_paint_raw(paint_prop, &stroke.paint, schema);
-                }
-            }
-        }
-        if let Some(effects) = root_obj
-            .get_mut("effects")
-            .and_then(PropertyValue::as_array_mut)
-        {
-            for (prop, effect) in effects.iter_mut().zip(&canonical.effects) {
-                rewrite_effect_raw(prop, effect, schema);
-            }
-        }
-        if let Some(overrides) = root_obj
-            .get_mut("instance_overrides")
-            .and_then(PropertyValue::as_array_mut)
-        {
-            for (ov_prop, ov) in overrides.iter_mut().zip(&canonical.instance_overrides) {
-                if let OverrideValue::Fills(paints) = &ov.value
-                    && let Some(fills_arr) = ov_prop
-                        .as_object_mut()
-                        .and_then(|obj| obj.get_mut("value"))
-                        .and_then(PropertyValue::as_object_mut)
-                        .and_then(|val_obj| val_obj.get_mut("Fills"))
-                        .and_then(PropertyValue::as_array_mut)
-                {
-                    for (prop, paint) in fills_arr.iter_mut().zip(paints) {
-                        rewrite_paint_raw(prop, paint, schema);
-                    }
-                }
-            }
-        }
-    }
-    sha256_canonical_json(&root)
-}
-
-fn hash_style_legacy_raw(canonical: &SharedStyle, schema: &mut LegacyRawSchema<'_>) -> String {
-    if !style_has_legacy_raw(canonical) {
-        return sha256_canonical_json(canonical);
-    }
-    let Ok(mut root) = to_property_value(canonical) else {
-        return sha256_canonical_json(canonical);
-    };
-    if let Some(root_obj) = root.as_object_mut() {
-        if let Some(paints) = root_obj
-            .get_mut("paints")
-            .and_then(PropertyValue::as_array_mut)
-        {
-            for (prop, paint) in paints.iter_mut().zip(&canonical.paints) {
-                rewrite_paint_raw(prop, paint, schema);
-            }
-        }
-        if let Some(effects) = root_obj
-            .get_mut("effects")
-            .and_then(PropertyValue::as_array_mut)
-        {
-            for (prop, effect) in effects.iter_mut().zip(&canonical.effects) {
-                rewrite_effect_raw(prop, effect, schema);
-            }
-        }
-    }
-    sha256_canonical_json(&root)
 }
 
 fn canonicalize_token_ref_str(
@@ -516,7 +308,7 @@ fn canonicalize_node_token_refs(
         canonicalize_token_ref_str(tok, doc_collections);
     }
     for ov in &mut node.instance_overrides {
-        if let crate::ir::OverrideValue::Fills(paints) = &mut ov.value {
+        if let OverrideValue::Fills(paints) = &mut ov.value {
             for paint in paints {
                 canonicalize_paint_token_refs(paint, doc_collections);
             }
@@ -711,7 +503,7 @@ pub(super) fn reconcile_preserved_baselines(
             .is_some_and(|&wg| is_wg_claimed_by_other(wg, target_id))
     };
 
-    let strict_wire_records = !out.raw_node_changes.is_empty();
+    let strict_wire_records = out.has_any_wire_records();
     let mut new_baseline_nodes: BTreeMap<NodeId, String> = BTreeMap::new();
 
     for (new_id, node) in &doc.nodes {
@@ -793,7 +585,7 @@ pub(super) fn reconcile_preserved_baselines(
         }
     }
 
-    let strict_collection_records = !out.raw_node_changes.is_empty()
+    let strict_collection_records = out.has_any_wire_records()
         || out
             .resource_guids
             .keys()
@@ -809,7 +601,7 @@ pub(super) fn reconcile_preserved_baselines(
         }
     }
 
-    let strict_variable_records = !out.raw_node_changes.is_empty()
+    let strict_variable_records = out.has_any_wire_records()
         || out
             .resource_guids
             .keys()
@@ -833,8 +625,8 @@ pub(super) fn reconcile_preserved_baselines(
         }
     }
 
-    let strict_style_records = !out.raw_node_changes.is_empty()
-        || out.resource_guids.keys().any(|k| k.starts_with("style:"));
+    let strict_style_records =
+        out.has_any_wire_records() || out.resource_guids.keys().any(|k| k.starts_with("style:"));
     let mut new_baseline_styles = BTreeMap::new();
     for (style_key, style) in &doc.styles {
         if let Some(digest) = source_baselines.styles.get(style_key)

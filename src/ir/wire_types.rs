@@ -208,6 +208,7 @@ impl CompactWireStore {
 
     pub fn estimated_heap_bytes(&self) -> usize {
         const BTREE_FIRST_LEAF_BYTES: usize = 640;
+        const ENTRY_BYTES: usize = 96;
         let mut total = self
             .message_deflated
             .capacity()
@@ -225,7 +226,7 @@ impl CompactWireStore {
         if !self.node_slices.is_empty() {
             total = total.saturating_add(BTREE_FIRST_LEAF_BYTES);
             for slices in self.node_slices.values() {
-                total = total.saturating_add(48).saturating_add(
+                total = total.saturating_add(ENTRY_BYTES).saturating_add(
                     slices
                         .capacity()
                         .saturating_mul(std::mem::size_of::<WireNodeSlice>()),

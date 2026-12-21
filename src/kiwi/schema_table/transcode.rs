@@ -133,10 +133,11 @@ impl<'a> PathStack<'a> {
     }
 
     fn render_or(&self, fallback: &str) -> String {
-        if self.len == 0 {
+        let rendered = self.render();
+        if rendered.is_empty() {
             fallback.to_owned()
         } else {
-            self.render()
+            rendered
         }
     }
 
@@ -286,7 +287,7 @@ impl<'a> TranscodeCtx<'a> {
         use SchemaTranscodeErrorKind as Tk;
         match (src_ft, dst_ft) {
             (KiwiFieldType::Named(s), KiwiFieldType::Named(d)) => {
-                self.resolve_defs(s, d, path, None).map(|_| ())
+                self.resolve_defs(s, d, path, Some(d)).map(|_| ())
             }
             (a, b) if a == b => Ok(()),
             _ => {
@@ -544,13 +545,13 @@ pub fn transcode_value_between_schemas(
     }
 }
 
-pub fn transcode_value_between_schemas_with_budget(
+pub fn try_transcode_value_between_schemas_with_budget(
     src_schema: &KiwiSchema,
     dst_schema: &KiwiSchema,
     def_name: &str,
     value: &KiwiValue,
     budget: &RequestMemoryBudget,
-) -> DesignResult<(KiwiValue, MemoryReservation)> {
+) -> DesignResult<Result<(KiwiValue, MemoryReservation), SchemaTranscodeError>> {
     let res = budget.try_reserve(std::mem::size_of::<KiwiValue>())?;
     let mut ctx = TranscodeCtx {
         source: src_schema,
@@ -560,11 +561,26 @@ pub fn transcode_value_between_schemas_with_budget(
     let mut path = PathStack::new();
     let out = match ctx.transcode_named(def_name, def_name, value, &mut path, 0) {
         Ok(v) => v,
-        Err(TcErr::Schema(e)) => return Err(DesignError::from(e)),
+        Err(TcErr::Schema(e)) => return Ok(Err(e)),
         Err(TcErr::Budget(e)) => return Err(e),
     };
     let (_, res) = ctx.budget.ok_or_else(|| {
         DesignError::Codec("missing budget reservation in budgeted transcode".to_owned())
     })?;
-    Ok((out, res))
+    Ok(Ok((out, res)))
+}
+
+pub fn transcode_value_between_schemas_with_budget(
+    src_schema: &KiwiSchema,
+    dst_schema: &KiwiSchema,
+    def_name: &str,
+    value: &KiwiValue,
+    budget: &RequestMemoryBudget,
+) -> DesignResult<(KiwiValue, MemoryReservation)> {
+    match try_transcode_value_between_schemas_with_budget(
+        src_schema, dst_schema, def_name, value, budget,
+    )? {
+        Ok(pair) => Ok(pair),
+        Err(err) => Err(DesignError::from(err)),
+    }
 }

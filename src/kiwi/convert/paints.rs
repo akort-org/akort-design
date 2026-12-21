@@ -1,24 +1,23 @@
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    BlendMode, Effect, EffectKind, GradientStop, ImageFilters, ImageScaleMode, NodeKind,
-    NodeRecord, Paint, PaintKind, PreservedFigData, PropertyValue, StrokeCap, Transform2D,
-    UnknownEffectRaw, UnknownPaintRaw, VariableType, WireGuid,
+    BlendMode, GradientStop, ImageFilters, ImageScaleMode, NodeKind, NodeRecord, Paint, PaintKind,
+    PreservedFigData, PropertyValue, StrokeCap, Transform2D, UnknownPaintRaw, VariableType,
+    WireGuid,
 };
 use crate::kiwi::schema_table::{
-    KiwiFieldType, KiwiSchema, KiwiValue, decode_binary_schema, decode_message, default_fig_schema,
-    encode_message, json_to_kiwi, json_to_kiwi_for_type, kiwi_to_property,
+    KiwiFieldType, KiwiSchema, KiwiValue, decode_message_exact, encode_message, kiwi_to_property,
     property_to_kiwi_for_type,
 };
 
 use super::PAINT_FILTER_CONTRAST_SCALE;
-use super::blob_table::primary_raw_nc;
+pub(crate) use super::effects::RawStylePaintDecoder;
+pub(super) use super::effects::{effect_from_kiwi, effect_to_kiwi};
 use super::utf::{
-    blend_mode_from_wire, blend_mode_to_wire, color_from_kiwi, color_to_kiwi, guid_from_json,
-    hex_or_utf8_bytes, matrix_from_kiwi, matrix_to_kiwi, should_omit_default, stroke_align_to_wire,
-    stroke_cap_to_wire, stroke_join_to_wire, vector_from_kiwi, vector_to_kiwi,
+    blend_mode_from_wire, blend_mode_to_wire, color_from_kiwi, color_to_kiwi, hex_or_utf8_bytes,
+    matrix_from_kiwi, matrix_to_kiwi, should_omit_default, stroke_align_to_wire,
+    stroke_cap_to_wire, stroke_join_to_wire,
 };
 use super::variables::{extract_alias_guid, make_variable_alias_data};
 
@@ -46,14 +45,7 @@ fn encode_unknown_paint_raw(schema: &KiwiSchema, p: &KiwiValue) -> UnknownPaintR
     }
 }
 
-fn encode_unknown_effect_raw(schema: &KiwiSchema, e: &KiwiValue) -> UnknownEffectRaw {
-    match encode_message(schema, "Effect", e) {
-        Ok(kiwi_bytes) => UnknownEffectRaw::from_kiwi_bytes(kiwi_bytes),
-        Err(_) => UnknownEffectRaw::from_metadata(kiwi_to_property(e)),
-    }
-}
-
-fn decode_unknown_raw(
+pub(super) fn decode_unknown_raw(
     schema: &KiwiSchema,
     type_name: &str,
     kiwi_bytes: &[u8],
@@ -74,7 +66,7 @@ fn decode_unknown_raw(
         ))),
     };
     if !kiwi_bytes.is_empty() {
-        return match decode_message(schema, type_name, kiwi_bytes) {
+        return match decode_message_exact(schema, type_name, kiwi_bytes) {
             Ok(KiwiValue::Object(m)) => Ok(Some(m)),
             Ok(other) => Err(DesignError::Codec(format!(
                 "invalid {type_name} kiwi_bytes: expected object, got {other:?}"
@@ -105,14 +97,7 @@ fn decode_unknown_paint_raw(
     decode_unknown_raw(schema, "Paint", &raw.kiwi_bytes, raw.metadata.as_ref())
 }
 
-fn decode_unknown_effect_raw(
-    schema: &KiwiSchema,
-    raw: &UnknownEffectRaw,
-) -> DesignResult<Option<BTreeMap<String, KiwiValue>>> {
-    decode_unknown_raw(schema, "Effect", &raw.kiwi_bytes, raw.metadata.as_ref())
-}
-
-fn unknown_kind_enum(schema: &KiwiSchema, enum_name: &str, kind: &str) -> KiwiValue {
+pub(super) fn unknown_kind_enum(schema: &KiwiSchema, enum_name: &str, kind: &str) -> KiwiValue {
     if schema.enum_value(enum_name, kind).is_some() {
         KiwiValue::enum_named(kind)
     } else if let Some(num) = kind
@@ -511,260 +496,6 @@ pub(super) fn paint_to_kiwi(
     Ok(KiwiValue::Object(map))
 }
 
-pub(super) fn effect_from_kiwi(e: &KiwiValue, schema: &KiwiSchema) -> Effect {
-    let visible = e
-        .field("visible")
-        .and_then(KiwiValue::as_bool)
-        .unwrap_or(true);
-    let blend_mode = e
-        .field("blendMode")
-        .and_then(KiwiValue::as_str)
-        .map_or(BlendMode::Normal, blend_mode_from_wire);
-    let etype = e
-        .field("type")
-        .and_then(KiwiValue::as_str)
-        .unwrap_or("DROP_SHADOW");
-    let radius = e.field("radius").and_then(KiwiValue::as_f32).unwrap_or(0.0);
-
-    let kind = match etype {
-        "DROP_SHADOW" => {
-            let (offset_x, offset_y) = e
-                .field("offset")
-                .and_then(vector_from_kiwi)
-                .unwrap_or((0.0, 0.0));
-            EffectKind::DropShadow {
-                color: e
-                    .field("color")
-                    .and_then(color_from_kiwi)
-                    .unwrap_or_default(),
-                offset_x,
-                offset_y,
-                radius,
-                spread: e.field("spread").and_then(KiwiValue::as_f32).unwrap_or(0.0),
-                show_shadow_behind_node: e
-                    .field("showShadowBehindNode")
-                    .and_then(KiwiValue::as_bool)
-                    .unwrap_or(true),
-            }
-        }
-        "INNER_SHADOW" => {
-            let (offset_x, offset_y) = e
-                .field("offset")
-                .and_then(vector_from_kiwi)
-                .unwrap_or((0.0, 0.0));
-            EffectKind::InnerShadow {
-                color: e
-                    .field("color")
-                    .and_then(color_from_kiwi)
-                    .unwrap_or_default(),
-                offset_x,
-                offset_y,
-                radius,
-                spread: e.field("spread").and_then(KiwiValue::as_f32).unwrap_or(0.0),
-            }
-        }
-        "FOREGROUND_BLUR" | "LAYER_BLUR" => EffectKind::LayerBlur { radius },
-        "BACKGROUND_BLUR" => EffectKind::BackgroundBlur { radius },
-        other => EffectKind::Exotic {
-            kind: other.to_owned(),
-            raw: encode_unknown_effect_raw(schema, e),
-        },
-    };
-
-    Effect {
-        visible,
-        blend_mode,
-        kind,
-    }
-}
-
-pub(super) fn effect_to_kiwi(effect: &Effect, schema: &KiwiSchema) -> DesignResult<KiwiValue> {
-    let mut map = BTreeMap::new();
-    map.insert("visible".to_owned(), KiwiValue::Bool(effect.visible));
-    map.insert(
-        "blendMode".to_owned(),
-        KiwiValue::enum_named(blend_mode_to_wire(effect.blend_mode)),
-    );
-    match &effect.kind {
-        EffectKind::DropShadow {
-            color,
-            offset_x,
-            offset_y,
-            radius,
-            spread,
-            show_shadow_behind_node,
-        } => {
-            map.insert("type".to_owned(), KiwiValue::enum_named("DROP_SHADOW"));
-            map.insert("color".to_owned(), color_to_kiwi(*color));
-            map.insert("offset".to_owned(), vector_to_kiwi(*offset_x, *offset_y));
-            map.insert("radius".to_owned(), KiwiValue::Float(*radius));
-            map.insert("spread".to_owned(), KiwiValue::Float(*spread));
-            map.insert(
-                "showShadowBehindNode".to_owned(),
-                KiwiValue::Bool(*show_shadow_behind_node),
-            );
-        }
-        EffectKind::InnerShadow {
-            color,
-            offset_x,
-            offset_y,
-            radius,
-            spread,
-        } => {
-            map.insert("type".to_owned(), KiwiValue::enum_named("INNER_SHADOW"));
-            map.insert("color".to_owned(), color_to_kiwi(*color));
-            map.insert("offset".to_owned(), vector_to_kiwi(*offset_x, *offset_y));
-            map.insert("radius".to_owned(), KiwiValue::Float(*radius));
-            map.insert("spread".to_owned(), KiwiValue::Float(*spread));
-        }
-        EffectKind::LayerBlur { radius } => {
-            map.insert("type".to_owned(), KiwiValue::enum_named("FOREGROUND_BLUR"));
-            map.insert("radius".to_owned(), KiwiValue::Float(*radius));
-        }
-        EffectKind::BackgroundBlur { radius } => {
-            map.insert("type".to_owned(), KiwiValue::enum_named("BACKGROUND_BLUR"));
-            map.insert("radius".to_owned(), KiwiValue::Float(*radius));
-        }
-        EffectKind::Exotic { kind, raw } => {
-            if let Some(raw_map) = decode_unknown_effect_raw(schema, raw)? {
-                map.extend(raw_map);
-            }
-            map.insert(
-                "type".to_owned(),
-                unknown_kind_enum(schema, "EffectType", kind),
-            );
-            map.insert("visible".to_owned(), KiwiValue::Bool(effect.visible));
-            map.insert(
-                "blendMode".to_owned(),
-                KiwiValue::enum_named(blend_mode_to_wire(effect.blend_mode)),
-            );
-        }
-    }
-    Ok(KiwiValue::Object(map))
-}
-
-pub(crate) struct RawStylePaintDecoder<'a> {
-    preserved: &'a PreservedFigData,
-    schema: Cow<'static, KiwiSchema>,
-    var_guid_to_token: BTreeMap<WireGuid, String>,
-}
-
-impl<'a> RawStylePaintDecoder<'a> {
-    pub(crate) fn new(preserved: &'a PreservedFigData) -> Self {
-        let mut col_guid_to_name: BTreeMap<WireGuid, String> = BTreeMap::new();
-        for (&guid, raw) in &preserved.raw_node_changes {
-            let Some(nc) = primary_raw_nc(raw) else {
-                continue;
-            };
-            if nc.get("type").and_then(serde_json::Value::as_str) == Some("VARIABLE_SET") {
-                let name = nc
-                    .get("name")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("Variables");
-                col_guid_to_name.insert(guid, name.to_owned());
-            }
-        }
-        let mut known_cols: Vec<&str> = preserved
-            .resource_guids
-            .keys()
-            .filter_map(|k| k.strip_prefix("collection:"))
-            .collect();
-        known_cols.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-        known_cols.dedup();
-
-        let mut var_guid_to_token: BTreeMap<WireGuid, String> = BTreeMap::new();
-        for (&guid, raw) in &preserved.raw_node_changes {
-            let Some(nc) = primary_raw_nc(raw) else {
-                continue;
-            };
-            if nc.get("type").and_then(serde_json::Value::as_str) != Some("VARIABLE") {
-                continue;
-            }
-            let col_guid = nc
-                .get("variableSetID")
-                .and_then(|vs| vs.get("guid"))
-                .and_then(guid_from_json)
-                .or_else(|| {
-                    nc.get("parentIndex")
-                        .and_then(|pi| pi.get("guid"))
-                        .and_then(guid_from_json)
-                });
-            let Some(col_name) = col_guid.and_then(|cg| col_guid_to_name.get(&cg)) else {
-                continue;
-            };
-            let var_name = nc
-                .get("name")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("variable");
-            var_guid_to_token.insert(guid, format!("{col_name}/{var_name}"));
-        }
-
-        for (k, &vg) in &preserved.resource_guids {
-            if var_guid_to_token.contains_key(&vg) {
-                continue;
-            }
-            if let Some(rest) = k
-                .strip_prefix("variable:")
-                .or_else(|| k.strip_prefix("var:"))
-            {
-                let token = known_cols
-                    .iter()
-                    .find_map(|col| {
-                        rest.strip_prefix(col)
-                            .and_then(|tail| tail.strip_prefix(':'))
-                            .map(|var| format!("{col}/{var}"))
-                    })
-                    .unwrap_or_else(|| match rest.split_once(':') {
-                        Some((col, name)) => format!("{col}/{name}"),
-                        None => rest.to_owned(),
-                    });
-                var_guid_to_token.insert(vg, token);
-            }
-        }
-        let schema = if !preserved.schema_blob.is_empty() {
-            decode_binary_schema(&preserved.schema_blob)
-                .map(Cow::Owned)
-                .unwrap_or_else(|_| Cow::Borrowed(default_fig_schema()))
-        } else {
-            Cow::Borrowed(default_fig_schema())
-        };
-        Self {
-            preserved,
-            schema,
-            var_guid_to_token,
-        }
-    }
-
-    pub(crate) fn decode_fill_paints(&self, style_name: &str) -> Option<Vec<Paint>> {
-        let guid = self
-            .preserved
-            .resource_guids
-            .get(&format!("style:{style_name}"))?;
-        let raw_json = self
-            .preserved
-            .raw_node_changes
-            .get(guid)
-            .and_then(primary_raw_nc)?;
-        let Some(raw_paints) = raw_json.get("fillPaints").filter(|v| !v.is_null()) else {
-            return Some(Vec::new());
-        };
-        let kiwi_paints = json_to_kiwi(raw_paints).ok()?;
-        let paints = kiwi_paints
-            .as_array()?
-            .iter()
-            .map(|p| {
-                paint_from_kiwi(
-                    p,
-                    &self.schema,
-                    &self.var_guid_to_token,
-                    &self.preserved.asset_wire_to_sha256,
-                )
-            })
-            .collect();
-        Some(paints)
-    }
-}
-
 pub(super) fn remap_raw_paint_image_hash(
     paint: &mut KiwiValue,
     sha256_to_wire: &BTreeMap<String, String>,
@@ -785,53 +516,44 @@ pub(super) fn remap_raw_paint_image_hash(
 }
 
 pub(super) fn extract_raw_override_non_solid_paints(
-    raw_text_data: Option<&serde_json::Value>,
-    schema: &KiwiSchema,
+    raw_text_data: Option<&KiwiValue>,
     sha256_to_wire: &BTreeMap<String, String>,
 ) -> BTreeMap<u32, Vec<(bool, KiwiValue)>> {
     let mut out = BTreeMap::new();
     let Some(table) = raw_text_data
-        .and_then(|r| r.get("styleOverrideTable"))
-        .and_then(serde_json::Value::as_array)
+        .and_then(|r| r.field("styleOverrideTable"))
+        .and_then(KiwiValue::as_array)
     else {
         return out;
     };
     for entry in table {
         let Some(orig_sid) = entry
-            .get("styleID")
-            .and_then(serde_json::Value::as_u64)
-            .and_then(|v| u32::try_from(v).ok())
+            .field("styleID")
+            .and_then(KiwiValue::as_u32)
             .filter(|&v| v > 0)
         else {
             continue;
         };
-        let Some(paints_json) = entry
-            .get("fillPaints")
-            .and_then(serde_json::Value::as_array)
+        let Some(paints) = entry
+            .field("fillPaints")
+            .and_then(KiwiValue::as_array)
             .filter(|arr| !arr.is_empty())
         else {
             continue;
         };
-        let has_non_solid = paints_json
+        let has_non_solid = paints
             .iter()
-            .any(|p| p.get("type").and_then(serde_json::Value::as_str) != Some("SOLID"));
+            .any(|p| p.field("type").and_then(KiwiValue::as_str) != Some("SOLID"));
         if !has_non_solid {
             continue;
         }
-        let converted: Vec<(bool, KiwiValue)> = paints_json
+        let converted: Vec<(bool, KiwiValue)> = paints
             .iter()
-            .filter_map(|p_json| {
-                let is_solid =
-                    p_json.get("type").and_then(serde_json::Value::as_str) == Some("SOLID");
-                let mut val = json_to_kiwi_for_type(
-                    schema,
-                    &KiwiFieldType::Named("Paint".to_owned()),
-                    p_json,
-                    0,
-                )
-                .ok()?;
+            .map(|p| {
+                let is_solid = p.field("type").and_then(KiwiValue::as_str) == Some("SOLID");
+                let mut val = p.clone();
                 remap_raw_paint_image_hash(&mut val, sha256_to_wire);
-                Some((is_solid, val))
+                (is_solid, val)
             })
             .collect();
         if !converted.is_empty() {

@@ -8,22 +8,27 @@ use crate::ir::{AkDesignDocument, AssetStore, PreparedRenderData};
 use crate::traits::FigCompiler;
 
 pub use convert::{
-    compile_fig, compile_fig_with_budget, decode_commands_blob, import_fig, import_fig_with_budget,
-    utf8_offset_to_utf16, utf16_offset_to_utf8,
+    compile_fig, compile_fig_with_budget, compile_fig_with_budget_and_limits,
+    compile_fig_with_limits, decode_commands_blob, import_fig, import_fig_with_budget,
+    import_fig_with_budget_and_limits, import_fig_with_limits,
+    upgrade_legacy_preserved_envelope_with_budget, utf8_offset_to_utf16, utf16_offset_to_utf8,
 };
 pub use schema_table::{
     KiwiDef, KiwiDefKind, KiwiField, KiwiFieldType, KiwiSchema, KiwiValue, SchemaTranscodeError,
     SchemaTranscodeErrorKind, decode_binary_schema, decode_binary_schema_with_budget,
-    decode_binary_schema_with_limits, decode_message, decode_message_with_budget,
-    decode_message_with_limits, default_fig_schema, encode_binary_schema, encode_message,
-    encode_message_strict, encode_message_strict_with_budget, encode_message_with_budget,
-    json_to_kiwi, kiwi_to_json, kiwi_to_property, property_to_kiwi, property_to_kiwi_for_field,
-    property_to_kiwi_for_type, transcode_value_between_schemas,
-    transcode_value_between_schemas_with_budget,
+    decode_binary_schema_with_limits, decode_field_exact_with_limits, decode_message,
+    decode_message_exact, decode_message_exact_with_budget, decode_message_exact_with_limits,
+    decode_message_with_budget, decode_message_with_limits, default_fig_schema,
+    encode_binary_schema, encode_field_with_budget, encode_message, encode_message_strict,
+    encode_message_strict_with_budget, encode_message_with_budget, kiwi_to_property,
+    property_to_kiwi, property_to_kiwi_for_field, property_to_kiwi_for_type,
+    transcode_value_between_schemas, transcode_value_between_schemas_with_budget,
+    try_transcode_value_between_schemas_with_budget,
 };
 pub use stream::{
     ScannedWireMessage, WireComposeResult, WireMessageSplicer, WireStoreReader,
-    build_compact_wire_store, compose_wire_stores, scan_message_wire, scan_parent_index,
+    build_compact_wire_store, compose_preserved_wire_stores, compose_wire_stores,
+    remap_derived_text_blobs, remap_raw_wire_field_blobs, scan_message_wire, scan_parent_index,
 };
 pub use wire::{
     ByteReader, ByteWriter, DEFLATE_ENCODE_SCRATCH_BYTES, DEFLATE_INFLATE_SCRATCH_BYTES,

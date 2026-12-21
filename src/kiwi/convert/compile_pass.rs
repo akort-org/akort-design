@@ -1,81 +1,507 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use serde::Serialize;
-
 use crate::error::{DesignError, DesignResult};
-use crate::fixtures::KIWI_SCHEMA_BIN;
 use crate::ir::{
-    AkDesignDocument, AssetStore, ColorRgba, DocumentColorProfile, NodeId, NodeKind, PageMeta,
-    PreparedRenderData, Transform2D, VariableType, WireGuid,
+    AkDesignDocument, AssetStore, CompactWireStore, DocumentColorProfile, LayoutMode, NodeId,
+    NodeKind, PageMeta, PreparedRenderData, PreservedFigData, Transform2D, VariableType,
+    WireByteRange, WireGuid,
 };
 use crate::kiwi::schema_table::{
-    KiwiFieldType, KiwiSchema, KiwiValue, decode_binary_schema_with_budget, default_fig_schema,
-    encode_message, json_to_kiwi_for_type,
+    KiwiSchema, KiwiValue, decode_binary_schema_with_limits, default_fig_schema,
+    encode_field_with_budget, encode_message_with_budget,
 };
-use crate::kiwi::wire::{
-    FIG_KIWI_DEFAULT_VERSION, FigContainerKind, ZIP_EOCD_BYTES, ZipWriteEntry,
-    encode_fig_container_with_budget, reserve_additional, write_zip_archive_with_budget_and_limit,
-    zip_entry_framing_bytes,
-};
+use crate::kiwi::stream::{WireMessageSplicer, WireStoreReader};
+use crate::kiwi::wire::ByteWriter;
 use crate::limits::{DesignLimits, MemoryReservation, RequestMemoryBudget};
+use crate::split_io::compute_baseline_digests;
 
-use super::MINIMAL_THUMBNAIL_PNG;
 use super::blob_table::{
-    BlobTable, GuidAllocator, apply_preserved_unmodeled, emit_raw_records_for_guid,
-    estimate_kiwi_encoded_bytes, primary_raw_nc, raw_nc_records,
+    BlobTable, GuidAllocator, apply_preserved_unmodeled, apply_raw_unmodeled_fields,
+    push_budgeted_vec,
 };
-use super::layout::extract_grid_track_guids_from_json;
+use super::layout::extract_grid_track_guids;
 use super::node_export::{
     ExportStackItem, NodeExportCtx, NodeExportState, export_page_subtree_nodes,
 };
 use super::node_import::NodeProjectionCtx;
 use super::raw_match::{
     children_raw_positions_valid, document_matches_raw_nc, page_matches_raw_nc,
-    pages_raw_positions_valid, raw_node_change_for, raw_parent_pos_from_json,
-    set_parent_index_on_nc,
+    pages_raw_positions_valid, raw_parent_pos, scan_primary_parent_index, set_parent_index_on_nc,
 };
 use super::utf::{
     color_to_kiwi, emit_plugin_and_shared_data, fractional_position, guid_to_kiwi, matrix_to_kiwi,
 };
 use super::variables::{InternalCanvasEmitCtx, emit_internal_canvas_resources};
+use super::zip_pack::pack_fig_container_and_zip;
 
-#[derive(Serialize)]
-struct FigMetaColor {
-    a: f64,
-    b: f64,
-    g: f64,
-    r: f64,
+type GridMaps = (
+    BTreeMap<WireGuid, Vec<WireGuid>>,
+    BTreeMap<WireGuid, Vec<WireGuid>>,
+    BTreeMap<WireGuid, BTreeMap<WireGuid, u32>>,
+    BTreeMap<WireGuid, BTreeMap<WireGuid, u32>>,
+);
+
+fn kv<const N: usize>(entries: [(&str, KiwiValue); N]) -> BTreeMap<String, KiwiValue> {
+    entries
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v))
+        .collect()
 }
 
-#[derive(Serialize)]
-struct FigMetaRect {
-    height: i32,
-    width: i32,
-    x: i32,
-    y: i32,
+pub(super) enum PendingNodePayload {
+    RawSlice(WireByteRange),
+    Encoded {
+        bytes: Vec<u8>,
+        _res: MemoryReservation,
+    },
 }
 
-#[derive(Serialize)]
-struct FigMetaSize {
-    height: u32,
-    width: u32,
+pub(super) struct PendingNodeRecord {
+    pub(super) record_order: u32,
+    pub(super) seq: usize,
+    pub(super) payload: PendingNodePayload,
 }
 
-#[derive(Serialize)]
-struct FigMetaClientMeta {
-    background_color: FigMetaColor,
-    render_coordinates: FigMetaRect,
-    thumbnail_size: FigMetaSize,
+pub(super) struct PendingNodeEmissions<'a> {
+    pub(super) records: Vec<PendingNodeRecord>,
+    budget: &'a RequestMemoryBudget,
+    reservation: MemoryReservation,
+    max_node_changes: usize,
 }
 
-#[derive(Serialize)]
-struct FigMetaJson<'a> {
-    client_meta: FigMetaClientMeta,
-    developer_related_links: [(); 0],
-    exported_at: &'static str,
-    file_name: &'a str,
+impl<'a> PendingNodeEmissions<'a> {
+    pub(super) fn new(
+        budget: &'a RequestMemoryBudget,
+        max_node_changes: usize,
+    ) -> DesignResult<Self> {
+        Ok(Self {
+            records: Vec::new(),
+            budget,
+            reservation: budget.try_reserve(0)?,
+            max_node_changes,
+        })
+    }
+
+    pub(super) fn check_cap(&self) -> DesignResult<()> {
+        if self.records.len() >= self.max_node_changes {
+            return Err(DesignError::LimitExceeded {
+                limit: "MAX_NODE_CHANGES",
+                actual: (self.records.len() as u64).saturating_add(1),
+                max: self.max_node_changes as u64,
+            });
+        }
+        Ok(())
+    }
+
+    pub(super) fn push_raw(&mut self, record_order: u32, range: WireByteRange) -> DesignResult<()> {
+        self.check_cap()?;
+        let seq = self.records.len();
+        push_budgeted_vec(
+            &mut self.records,
+            PendingNodeRecord {
+                record_order,
+                seq,
+                payload: PendingNodePayload::RawSlice(range),
+            },
+            self.budget,
+            &mut self.reservation,
+        )
+    }
+
+    pub(super) fn push_encoded(
+        &mut self,
+        record_order: u32,
+        schema: &KiwiSchema,
+        nc: &KiwiValue,
+    ) -> DesignResult<()> {
+        self.check_cap()?;
+        let (bytes, res) = encode_message_with_budget(schema, "NodeChange", nc, self.budget)?;
+        let seq = self.records.len();
+        push_budgeted_vec(
+            &mut self.records,
+            PendingNodeRecord {
+                record_order,
+                seq,
+                payload: PendingNodePayload::Encoded { bytes, _res: res },
+            },
+            self.budget,
+            &mut self.reservation,
+        )
+    }
+
+    pub(super) fn flush_into(
+        mut self,
+        reader: Option<&WireStoreReader>,
+        splicer: &mut WireMessageSplicer<'_>,
+    ) -> DesignResult<()> {
+        self.records
+            .sort_unstable_by_key(|r| (r.record_order, r.seq));
+        for rec in self.records.drain(..) {
+            match rec.payload {
+                PendingNodePayload::RawSlice(range) => {
+                    let r = reader.ok_or_else(|| {
+                        DesignError::Codec("missing WireStoreReader for raw node slice".to_owned())
+                    })?;
+                    splicer.push_node_change_raw(r.slice(range)?)?;
+                }
+                PendingNodePayload::Encoded { bytes, _res } => {
+                    splicer.push_node_change_raw(&bytes)?;
+                    drop((bytes, _res));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn splice_all_records_for_guid(
+    store: &CompactWireStore,
+    guid: WireGuid,
+    pending: &mut PendingNodeEmissions<'_>,
+) -> DesignResult<usize> {
+    let slices = store.node_slices.get(&guid).map_or(&[][..], Vec::as_slice);
+    for slice in slices {
+        pending.push_raw(slice.record_order, slice.range)?;
+    }
+    Ok(slices.len())
+}
+
+pub(super) fn splice_primary_with_companions(
+    reader: Option<&WireStoreReader>,
+    store: Option<&CompactWireStore>,
+    guid: WireGuid,
+    primary_nc: &KiwiValue,
+    schema: &KiwiSchema,
+    pending: &mut PendingNodeEmissions<'_>,
+) -> DesignResult<usize> {
+    let Some(slices) = reader
+        .zip(store.and_then(|s| s.node_slices.get(&guid)))
+        .map(|(_, s)| s)
+        .filter(|s| !s.is_empty())
+    else {
+        pending.push_encoded(u32::MAX, schema, primary_nc)?;
+        return Ok(1);
+    };
+    let primary_idx = slices
+        .iter()
+        .rposition(|s| !s.is_removed)
+        .unwrap_or(slices.len() - 1);
+    for (idx, slice) in slices.iter().enumerate() {
+        if idx == primary_idx {
+            pending.push_encoded(slice.record_order, schema, primary_nc)?;
+        } else {
+            pending.push_raw(slice.record_order, slice.range)?;
+        }
+    }
+    Ok(slices.len())
+}
+
+fn base_container_nc(guid: WireGuid, kind: &str, name: String) -> BTreeMap<String, KiwiValue> {
+    let en = KiwiValue::enum_named;
+    kv([
+        ("guid", guid_to_kiwi(guid)),
+        ("phase", en("CREATED")),
+        ("type", en(kind)),
+        ("name", KiwiValue::String(name)),
+        ("visible", KiwiValue::Bool(true)),
+        ("opacity", KiwiValue::Float(1.0)),
+        ("transform", matrix_to_kiwi(Transform2D::identity())),
+        ("strokeWeight", KiwiValue::Float(1.0)),
+        ("strokeAlign", en("CENTER")),
+        ("strokeJoin", en("MITER")),
+    ])
+}
+
+struct WireCtx<'a> {
+    doc: &'a AkDesignDocument,
+    preserved: Option<&'a PreservedFigData>,
+    reader: Option<&'a WireStoreReader>,
+    schema: &'a KiwiSchema,
+    budget: &'a RequestMemoryBudget,
+    limits: &'a DesignLimits,
+}
+
+impl<'a> WireCtx<'a> {
+    fn decode(&self, g: WireGuid) -> DesignResult<Option<(KiwiValue, MemoryReservation)>> {
+        let Some((p, r)) = self.preserved.zip(self.reader) else {
+            return Ok(None);
+        };
+        r.decode_primary_node_change(self.schema, &p.wire_store, g, self.budget, self.limits)
+    }
+    fn has_override(&self, g: WireGuid) -> bool {
+        self.preserved
+            .and_then(|p| p.node_unmodeled_fields.get(&g))
+            .is_some_and(|m| !m.is_empty())
+    }
+    fn splice_container(
+        &self,
+        mut nc: BTreeMap<String, KiwiValue>,
+        g: WireGuid,
+        raw: Option<(KiwiValue, MemoryReservation)>,
+        pending: &mut PendingNodeEmissions<'_>,
+        emitted: &mut BTreeSet<WireGuid>,
+    ) -> DesignResult<()> {
+        let mut nc_res = self.budget.try_reserve(0)?;
+        let raw_ref = raw.as_ref().map(|(v, _)| v);
+        let p = self.preserved;
+        let plugins = p
+            .and_then(|p| p.plugin_data.get(&g))
+            .cloned()
+            .unwrap_or_default();
+        emit_plugin_and_shared_data(
+            &mut nc,
+            plugins,
+            p.and_then(|p| p.shared_plugin_data.get(&g)),
+            raw_ref,
+            self.schema,
+            self.budget,
+            &mut nc_res,
+        )?;
+        apply_preserved_unmodeled(
+            self.schema,
+            p,
+            g,
+            false,
+            &mut nc,
+            self.budget,
+            self.limits,
+            &mut nc_res,
+        )?;
+        apply_raw_unmodeled_fields(raw_ref, false, &mut nc, self.budget, &mut nc_res)?;
+        drop(raw);
+        let val = KiwiValue::Object(nc);
+        let store = p.map(|p| &p.wire_store);
+        splice_primary_with_companions(self.reader, store, g, &val, self.schema, pending)?;
+        drop((val, nc_res));
+        emitted.insert(g);
+        Ok(())
+    }
+}
+
+fn write_header_fields(c: &WireCtx<'_>, splicer: &mut WireMessageSplicer<'_>) -> DesignResult<()> {
+    if let Some((p, r)) = c.preserved.zip(c.reader)
+        && !p.wire_store.header_field_ranges.is_empty()
+    {
+        for &range in &p.wire_store.header_field_ranges {
+            splicer.push_header_field_raw(r.slice(range)?)?;
+        }
+        return Ok(());
+    }
+    for (name, val) in [
+        ("type", KiwiValue::enum_named("NODE_CHANGES")),
+        ("sessionID", KiwiValue::Uint(0)),
+        ("ackID", KiwiValue::Uint(0)),
+    ] {
+        let Some(f) = c.schema.field_of("Message", name) else {
+            continue;
+        };
+        let (bytes, res) = encode_field_with_budget(c.schema, f, &val, c.budget)?;
+        let mut raw = ByteWriter::with_capacity(bytes.len().saturating_add(5));
+        raw.write_var_uint(f.value);
+        raw.write_raw_bytes(&bytes);
+        drop((bytes, res));
+        splicer.push_header_field_raw(raw.as_slice())?;
+    }
+    Ok(())
+}
+
+fn collect_grid_parents(
+    c: &WireCtx<'_>,
+    id_to_g: &BTreeMap<NodeId, WireGuid>,
+) -> DesignResult<GridMaps> {
+    let (mut cols, mut rows) = (BTreeMap::new(), BTreeMap::new());
+    let (mut cidx, mut ridx) = (BTreeMap::new(), BTreeMap::new());
+    let Some((p, r)) = c.preserved.zip(c.reader) else {
+        return Ok((cols, rows, cidx, ridx));
+    };
+    let mut cands = BTreeSet::new();
+    for (nid, node) in &c.doc.nodes {
+        let g = id_to_g[nid];
+        if node
+            .auto_layout
+            .as_ref()
+            .is_some_and(|a| a.mode == LayoutMode::Grid)
+        {
+            cands.insert(g);
+        }
+        if node.grid_placement.is_some() {
+            if let Some(&pg) = node.parent.as_ref().and_then(|pid| id_to_g.get(pid)) {
+                cands.insert(pg);
+            }
+            if let Some((pg, _)) = scan_primary_parent_index(c.schema, r, &p.wire_store, g) {
+                cands.insert(pg);
+            }
+        }
+    }
+    for (&g, m) in &p.node_field_presence {
+        if m.present_fields.contains("gridColumns") || m.present_fields.contains("gridRows") {
+            cands.insert(g);
+        }
+    }
+    for g in cands {
+        let Some((nc, res)) = c.decode(g)? else {
+            continue;
+        };
+        for (f, im, gm) in [
+            ("gridColumns", &mut cidx, &mut cols),
+            ("gridRows", &mut ridx, &mut rows),
+        ] {
+            let t = extract_grid_track_guids(&nc, f);
+            if !t.is_empty() {
+                let idx = t
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &x)| (x, (i + 1) as u32))
+                    .collect();
+                im.insert(g, idx);
+                gm.insert(g, t);
+            }
+        }
+        drop((nc, res));
+    }
+    Ok((cols, rows, cidx, ridx))
+}
+
+fn emit_doc_node(
+    c: &WireCtx<'_>,
+    doc_guid: WireGuid,
+    pending: &mut PendingNodeEmissions<'_>,
+    emitted: &mut BTreeSet<WireGuid>,
+) -> DesignResult<()> {
+    pending.check_cap()?;
+    let raw = c.decode(doc_guid)?;
+    if !c.has_override(doc_guid)
+        && let (Some(p), Some(_), Some((nc, _))) = (c.preserved, c.reader, raw.as_ref())
+        && document_matches_raw_nc(c.doc, nc)
+    {
+        drop(raw);
+        splice_all_records_for_guid(&p.wire_store, doc_guid, pending)?;
+        emitted.insert(doc_guid);
+        return Ok(());
+    }
+    let name = if c.doc.name.is_empty() {
+        "Document"
+    } else {
+        &c.doc.name
+    };
+    let mut nc = base_container_nc(doc_guid, "DOCUMENT", name.to_owned());
+    let prof = match c.doc.color_profile {
+        DocumentColorProfile::DisplayP3 => "DISPLAY_P3",
+        DocumentColorProfile::Srgb => "SRGB",
+    };
+    nc.insert(
+        "documentColorProfile".to_owned(),
+        KiwiValue::enum_named(prof),
+    );
+    c.splice_container(nc, doc_guid, raw, pending, emitted)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_page_node(
+    c: &WireCtx<'_>,
+    page: &PageMeta,
+    idx: usize,
+    pg: WireGuid,
+    doc_guid: WireGuid,
+    keep_pos: bool,
+    pending: &mut PendingNodeEmissions<'_>,
+    emitted: &mut BTreeSet<WireGuid>,
+) -> DesignResult<()> {
+    pending.check_cap()?;
+    let mut raw = c.decode(pg)?;
+    if !c.has_override(pg)
+        && raw
+            .as_ref()
+            .is_some_and(|(nc, _)| page_matches_raw_nc(page, nc))
+        && let (Some(p), Some(r), Some((mut nc, res))) = (c.preserved, c.reader, raw.take())
+    {
+        if keep_pos {
+            drop((nc, res));
+            splice_all_records_for_guid(&p.wire_store, pg, pending)?;
+        } else {
+            set_parent_index_on_nc(&mut nc, doc_guid, fractional_position(idx));
+            let s = Some(&p.wire_store);
+            splice_primary_with_companions(Some(r), s, pg, &nc, c.schema, pending)?;
+            drop((nc, res));
+        }
+        emitted.insert(pg);
+        return Ok(());
+    }
+    let pos = if keep_pos
+        && let Some((p, r)) = c.preserved.zip(c.reader)
+        && let Some(rp) = raw_parent_pos(c.schema, r, &p.wire_store, pg)
+    {
+        rp
+    } else {
+        fractional_position(idx)
+    };
+    let mut nc = base_container_nc(pg, "CANVAS", page.name.clone());
+    let pi = kv([
+        ("guid", guid_to_kiwi(doc_guid)),
+        ("position", KiwiValue::String(pos)),
+    ]);
+    nc.insert("parentIndex".to_owned(), KiwiValue::Object(pi));
+    if let Some(bg) = page.background {
+        nc.insert("backgroundColor".to_owned(), color_to_kiwi(bg));
+        nc.insert("backgroundOpacity".to_owned(), KiwiValue::Float(bg.a));
+        nc.insert("backgroundEnabled".to_owned(), KiwiValue::Bool(true));
+    }
+    let has_pt = raw
+        .as_ref()
+        .is_some_and(|(r, _)| r.field("pageType").is_some())
+        || c.preserved
+            .and_then(|p| p.node_unmodeled_fields.get(&pg))
+            .is_some_and(|m| m.contains_key("pageType"));
+    if !has_pt {
+        nc.insert("pageType".to_owned(), KiwiValue::enum_named("DESIGN"));
+    }
+    c.splice_container(nc, pg, raw, pending, emitted)
+}
+
+fn splice_remaining(
+    p: &PreservedFigData,
+    pending: &mut PendingNodeEmissions<'_>,
+    emitted: &mut BTreeSet<WireGuid>,
+) -> DesignResult<()> {
+    let mut projected: BTreeSet<WireGuid> = p.source_to_wire.values().copied().collect();
+    for (k, &g) in &p.resource_guids {
+        if matches!(k.as_str(), "document" | "internal_canvas")
+            || k.starts_with("collection:")
+            || k.starts_with("variable:")
+            || k.starts_with("style:")
+        {
+            projected.insert(g);
+        }
+    }
+    let mut rem: Vec<(u32, WireGuid)> = p
+        .wire_store
+        .node_slices
+        .iter()
+        .filter(|(g, _)| !emitted.contains(g))
+        .map(|(&g, s)| {
+            (
+                s.iter().map(|x| x.record_order).min().unwrap_or(u32::MAX),
+                g,
+            )
+        })
+        .collect();
+    rem.sort_unstable();
+    for (_, g) in rem {
+        if !projected.contains(&g) {
+            splice_all_records_for_guid(&p.wire_store, g, pending)?;
+            emitted.insert(g);
+        } else if let Some(slices) = p.wire_store.node_slices.get(&g) {
+            let mut pushed = false;
+            for sl in slices.iter().filter(|s| s.is_removed) {
+                pending.push_raw(sl.record_order, sl.range)?;
+                pushed = true;
+            }
+            if pushed {
+                emitted.insert(g);
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn compile_fig(
@@ -83,8 +509,7 @@ pub fn compile_fig(
     assets: &AssetStore,
     prepared: Option<&PreparedRenderData>,
 ) -> DesignResult<Vec<u8>> {
-    let budget = RequestMemoryBudget::default();
-    compile_fig_with_budget(doc, assets, prepared, &budget)
+    compile_fig_with_budget(doc, assets, prepared, &RequestMemoryBudget::default())
 }
 
 pub fn compile_fig_with_budget(
@@ -93,8 +518,7 @@ pub fn compile_fig_with_budget(
     prepared: Option<&PreparedRenderData>,
     budget: &RequestMemoryBudget,
 ) -> DesignResult<Vec<u8>> {
-    let limits = DesignLimits::default();
-    compile_fig_inner(doc, assets, prepared, budget, &limits, false)
+    compile_fig_inner(doc, assets, prepared, budget, &DesignLimits::default())
 }
 
 pub fn compile_fig_with_limits(
@@ -103,9 +527,9 @@ pub fn compile_fig_with_limits(
     prepared: Option<&PreparedRenderData>,
     limits: &DesignLimits,
 ) -> DesignResult<Vec<u8>> {
-    let limits = limits.clamped_to_hard_ceilings();
-    let budget = RequestMemoryBudget::new(limits.max_peak_request_bytes);
-    compile_fig_inner(doc, assets, prepared, &budget, &limits, true)
+    let l = limits.clamped_to_hard_ceilings();
+    let b = RequestMemoryBudget::new(l.max_peak_request_bytes);
+    compile_fig_inner(doc, assets, prepared, &b, &l)
 }
 
 pub fn compile_fig_with_budget_and_limits(
@@ -115,9 +539,9 @@ pub fn compile_fig_with_budget_and_limits(
     budget: &RequestMemoryBudget,
     limits: &DesignLimits,
 ) -> DesignResult<Vec<u8>> {
-    let limits = limits.clamped_to_hard_ceilings();
-    let effective_budget = budget.with_effective_cap(limits.max_peak_request_bytes);
-    compile_fig_inner(doc, assets, prepared, &effective_budget, &limits, true)
+    let l = limits.clamped_to_hard_ceilings();
+    let eff = budget.with_effective_cap(l.max_peak_request_bytes);
+    compile_fig_inner(doc, assets, prepared, &eff, &l)
 }
 
 fn compile_fig_inner(
@@ -126,31 +550,14 @@ fn compile_fig_inner(
     prepared: Option<&PreparedRenderData>,
     budget: &RequestMemoryBudget,
     limits: &DesignLimits,
-    enforce_node_changes_limit: bool,
 ) -> DesignResult<Vec<u8>> {
     let preserved = doc.preserved.as_deref();
-
-    let owned_schema: Option<(KiwiSchema, MemoryReservation)> = if let Some(p) = preserved
-        && !p.schema_blob.is_empty()
-    {
-        Some(decode_binary_schema_with_budget(&p.schema_blob, budget)?)
-    } else {
-        None
-    };
-    let schema_raw_bytes: &[u8] = if let Some(p) = preserved
-        && !p.schema_blob.is_empty()
-    {
-        p.schema_blob.as_slice()
-    } else {
-        KIWI_SCHEMA_BIN
-    };
-    let container_version = preserved
-        .map(|p| p.container_version)
-        .filter(|&v| v > 0)
-        .unwrap_or(FIG_KIWI_DEFAULT_VERSION);
-
+    let owned_schema = preserved
+        .filter(|p| !p.schema_blob.is_empty())
+        .map(|p| decode_binary_schema_with_limits(&p.schema_blob, budget, limits))
+        .transpose()?;
     let effective_pages: Vec<PageMeta> = if doc.pages.is_empty() {
-        let root_children: Vec<NodeId> = doc
+        let roots = doc
             .nodes
             .values()
             .filter(|n| {
@@ -162,749 +569,326 @@ fn compile_fig_inner(
             id: NodeId::new("page-1"),
             name: "Page 1".to_owned(),
             background: None,
-            root_children,
+            root_children: roots,
         }]
     } else {
         doc.pages.clone()
     };
-
-    let mut sha256_to_wire: BTreeMap<String, String> = BTreeMap::new();
-    let mut sha256_to_wire_all: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut sha256_to_wire = BTreeMap::new();
     if let Some(p) = preserved {
-        for (wire_key, sha) in &p.asset_wire_to_sha256 {
-            let sha_lower = sha.to_ascii_lowercase();
-            let wire_lower = wire_key.to_ascii_lowercase();
+        for (wk, sha) in &p.asset_wire_to_sha256 {
             sha256_to_wire
-                .entry(sha_lower.clone())
-                .or_insert_with(|| wire_lower.clone());
-            sha256_to_wire_all
-                .entry(sha_lower)
-                .or_default()
-                .push(wire_lower);
+                .entry(sha.to_ascii_lowercase())
+                .or_insert_with(|| wk.to_ascii_lowercase());
         }
     }
 
-    let (data_raw, mut export_reservation): (Vec<u8>, MemoryReservation) = {
-        let schema: &KiwiSchema = match owned_schema.as_ref() {
-            Some((s, _)) => s,
-            None => default_fig_schema(),
-        };
-
-        let mut alloc = GuidAllocator::new();
-        let doc_guid = preserved
-            .and_then(|p| p.resource_guids.get("document").copied())
-            .unwrap_or_else(|| WireGuid::new(0, 0));
-        alloc.reserve(doc_guid);
-
-        // Reserve all known preserved and explicit GUIDs first to prevent collisions.
-        if let Some(p) = preserved {
-            for &g in p.resource_guids.values() {
-                alloc.reserve(g);
-            }
-            for &g in p.source_to_wire.values() {
-                alloc.reserve(g);
-            }
-        }
-        for node in doc.nodes.values() {
-            if let Some(g) = node.wire_guid {
-                alloc.reserve(g);
-            }
-        }
-
-        let mut node_id_to_guid: BTreeMap<NodeId, WireGuid> = BTreeMap::new();
-        for (nid, node) in &doc.nodes {
-            let g = node
-                .wire_guid
-                .or_else(|| preserved.and_then(|p| p.source_to_wire.get(nid).copied()))
-                .unwrap_or_else(|| alloc.alloc_deterministic(&format!("node:{}", nid.as_str()), 1));
-            node_id_to_guid.insert(nid.clone(), g);
-        }
-
-        let mut page_id_to_guid: BTreeMap<NodeId, WireGuid> = BTreeMap::new();
-        for page in &effective_pages {
-            let g = preserved
-                .and_then(|p| p.source_to_wire.get(&page.id).copied())
-                .or_else(|| doc.nodes.get(&page.id).and_then(|n| n.wire_guid))
-                .unwrap_or_else(|| {
-                    alloc.alloc_deterministic(&format!("page:{}", page.id.as_str()), 1)
-                });
-            page_id_to_guid.insert(page.id.clone(), g);
-            node_id_to_guid.entry(page.id.clone()).or_insert(g);
-        }
-
-        let needs_internal_canvas = !doc.collections.is_empty()
-            || !doc.styles.is_empty()
-            || preserved.is_some_and(|p| p.resource_guids.contains_key("internal_canvas"));
-        let internal_canvas_guid = preserved
-            .and_then(|p| p.resource_guids.get("internal_canvas").copied())
-            .unwrap_or_else(|| {
-                let candidate = WireGuid::new(0, 1);
-                let in_use = candidate == doc_guid
-                    || preserved.is_some_and(|p| {
-                        p.resource_guids.values().any(|&g| g == candidate)
-                            || p.source_to_wire.values().any(|&g| g == candidate)
-                    })
-                    || node_id_to_guid.values().any(|&g| g == candidate)
-                    || page_id_to_guid.values().any(|&g| g == candidate);
-                if !in_use {
-                    alloc.reserve(candidate);
-                    candidate
-                } else {
-                    alloc.alloc_deterministic("internal_canvas", 0)
-                }
-            });
-
-        let mut col_name_to_guid: BTreeMap<String, WireGuid> = BTreeMap::new();
-        let mut mode_key_to_guid: BTreeMap<(String, String), WireGuid> = BTreeMap::new();
-        let mut var_pair_to_guid: BTreeMap<(String, String), WireGuid> = BTreeMap::new();
-        let mut var_token_to_info: BTreeMap<String, (WireGuid, VariableType)> = BTreeMap::new();
-        let mut var_short_to_info: BTreeMap<String, Option<(WireGuid, VariableType)>> =
-            BTreeMap::new();
-        let mut style_name_to_guid: BTreeMap<String, WireGuid> = BTreeMap::new();
-
-        let mut col_guid_to_name: BTreeMap<WireGuid, String> = BTreeMap::new();
-        let mut mode_guid_to_id: BTreeMap<(WireGuid, WireGuid), String> = BTreeMap::new();
-        let mut var_guid_to_pair: BTreeMap<WireGuid, (String, String)> = BTreeMap::new();
-        let mut var_guid_to_token: BTreeMap<WireGuid, String> = BTreeMap::new();
-        let mut style_guid_to_name: BTreeMap<WireGuid, String> = BTreeMap::new();
-
-        for (col_name, col) in &doc.collections {
-            let cg = preserved
-                .and_then(|p| {
-                    p.resource_guids
-                        .get(&format!("collection:{col_name}"))
-                        .copied()
-                })
-                .unwrap_or_else(|| alloc.alloc_deterministic(&format!("collection:{col_name}"), 2));
-            col_name_to_guid.insert(col_name.clone(), cg);
-            col_guid_to_name.insert(cg, col_name.clone());
-            for mode in &col.modes {
-                let mg = preserved
-                    .and_then(|p| {
-                        p.resource_guids
-                            .get(&format!("mode:{col_name}:{}", mode.id))
-                            .copied()
-                    })
-                    .unwrap_or_else(|| {
-                        alloc.alloc_deterministic(&format!("mode:{col_name}:{}", mode.id), 2)
-                    });
-                mode_key_to_guid.insert((col_name.clone(), mode.id.clone()), mg);
-                mode_key_to_guid
-                    .entry((col_name.clone(), mode.name.clone()))
-                    .or_insert(mg);
-                mode_guid_to_id.insert((cg, mg), mode.id.clone());
-            }
-            for (var_name, var_def) in &col.variables {
-                let vg = preserved
-                    .and_then(|p| {
-                        p.resource_guids
-                            .get(&format!("variable:{col_name}:{var_name}"))
-                            .copied()
-                    })
-                    .unwrap_or_else(|| {
-                        alloc.alloc_deterministic(&format!("variable:{col_name}:{var_name}"), 2)
-                    });
-                var_pair_to_guid.insert((col_name.clone(), var_name.clone()), vg);
-                var_guid_to_pair.insert(vg, (col_name.clone(), var_name.clone()));
-                let canonical_tok = format!("{col_name}/{var_name}");
-                var_guid_to_token.insert(vg, canonical_tok.clone());
-                let info = (vg, var_def.var_type);
-                var_token_to_info.insert(canonical_tok, info);
-                var_token_to_info.insert(format!("{col_name}.{var_name}"), info);
-                if var_name.contains('/') {
-                    var_token_to_info
-                        .entry(format!("{col_name}.{}", var_name.replace('/', ".")))
-                        .or_insert(info);
-                }
-                var_short_to_info
-                    .entry(var_name.clone())
-                    .and_modify(|slot| *slot = None)
-                    .or_insert(Some(info));
-            }
-        }
-
-        for style_name in doc.styles.keys() {
-            let sg = preserved
-                .and_then(|p| {
-                    p.resource_guids
-                        .get(&format!("style:{style_name}"))
-                        .copied()
-                })
-                .unwrap_or_else(|| alloc.alloc_deterministic(&format!("style:{style_name}"), 2));
-            style_name_to_guid.insert(style_name.clone(), sg);
-            style_guid_to_name.insert(sg, style_name.clone());
-        }
-
-        let mut guid_to_node_id: BTreeMap<WireGuid, NodeId> = BTreeMap::new();
-        for (nid, &g) in &node_id_to_guid {
-            guid_to_node_id.entry(g).or_insert_with(|| nid.clone());
-        }
-
-        let mut raw_grid_parent_col_guids: BTreeMap<WireGuid, Vec<WireGuid>> = BTreeMap::new();
-        let mut raw_grid_parent_row_guids: BTreeMap<WireGuid, Vec<WireGuid>> = BTreeMap::new();
-        let mut raw_grid_parent_col_index: BTreeMap<WireGuid, BTreeMap<WireGuid, u32>> =
-            BTreeMap::new();
-        let mut raw_grid_parent_row_index: BTreeMap<WireGuid, BTreeMap<WireGuid, u32>> =
-            BTreeMap::new();
-        if let Some(p) = preserved {
-            for (&raw_guid, raw_val) in &p.raw_node_changes {
-                let Some(raw_json) = primary_raw_nc(raw_val) else {
-                    continue;
-                };
-                let cols = extract_grid_track_guids_from_json(raw_json, "gridColumns");
-                if !cols.is_empty() {
-                    let idx_map: BTreeMap<WireGuid, u32> = cols
-                        .iter()
-                        .enumerate()
-                        .map(|(i, &g)| (g, (i + 1) as u32))
-                        .collect();
-                    raw_grid_parent_col_index.insert(raw_guid, idx_map);
-                    raw_grid_parent_col_guids.insert(raw_guid, cols);
-                }
-                let rows = extract_grid_track_guids_from_json(raw_json, "gridRows");
-                if !rows.is_empty() {
-                    let idx_map: BTreeMap<WireGuid, u32> = rows
-                        .iter()
-                        .enumerate()
-                        .map(|(i, &g)| (g, (i + 1) as u32))
-                        .collect();
-                    raw_grid_parent_row_index.insert(raw_guid, idx_map);
-                    raw_grid_parent_row_guids.insert(raw_guid, rows);
-                }
-            }
-        }
-
-        let empty_wire_to_sha256: BTreeMap<String, String> = BTreeMap::new();
-        let wire_to_sha256 = preserved.map_or(&empty_wire_to_sha256, |p| &p.asset_wire_to_sha256);
-
-        let proj_ctx = NodeProjectionCtx {
-            schema,
-            guid_to_node_id: &guid_to_node_id,
-            col_guid_to_name: &col_guid_to_name,
-            mode_guid_to_id: &mode_guid_to_id,
-            var_guid_to_token: &var_guid_to_token,
-            style_guid_to_name: &style_guid_to_name,
-            wire_to_sha256,
-            grid_parent_row_index: &raw_grid_parent_row_index,
-            grid_parent_col_index: &raw_grid_parent_col_index,
-        };
-
-        let resolve_var_guid = |tok: &str| -> Option<(WireGuid, VariableType)> {
-            let trimmed = tok
-                .strip_prefix('$')
-                .or_else(|| tok.strip_prefix('@'))
-                .unwrap_or(tok);
-            if let Some(&info) = var_token_to_info.get(trimmed) {
-                return Some(info);
-            }
-            if let Some((col, rest)) = trimmed.split_once('.')
-                && let Some(&info) = var_token_to_info.get(&format!("{col}/{rest}"))
-            {
-                return Some(info);
-            }
-            if let Some(Some(info)) = var_short_to_info.get(trimmed) {
-                return Some(*info);
-            }
-            if let Some((s, l)) = trimmed.split_once(':')
-                && let (Ok(sid), Ok(lid)) = (s.parse::<u32>(), l.parse::<u32>())
-            {
-                return Some((WireGuid::new(sid, lid), VariableType::Float));
-            }
-            None
-        };
-
-        let (mut blobs, mut blobs_reservation) =
-            BlobTable::new(preserved, budget, limits.max_node_changes)?;
-        let mut node_changes: Vec<KiwiValue> = Vec::new();
-        let mut emitted_guids: BTreeSet<WireGuid> = BTreeSet::new();
-        let invalidated_set = prepared.map(|p| &p.invalidated_nodes);
-        let empty_fonts = BTreeMap::new();
-        let font_faces = prepared.map_or(&empty_fonts, |p| &p.font_faces);
-
-        // 1. DOCUMENT NodeChange
-        if let Some(p) = preserved
-            && let Some(raw_json) = p.raw_node_changes.get(&doc_guid).and_then(primary_raw_nc)
-            && document_matches_raw_nc(doc, raw_json)
-            && let Some(raw_nc) = raw_node_change_for(schema, preserved, doc_guid)
-        {
-            emit_raw_records_for_guid(schema, preserved, doc_guid, raw_nc, &mut node_changes);
-            emitted_guids.insert(doc_guid);
-        } else {
-            let mut nc = BTreeMap::new();
-            nc.insert("guid".to_owned(), guid_to_kiwi(doc_guid));
-            nc.insert("phase".to_owned(), KiwiValue::enum_named("CREATED"));
-            nc.insert("type".to_owned(), KiwiValue::enum_named("DOCUMENT"));
-            nc.insert(
-                "name".to_owned(),
-                KiwiValue::String(if doc.name.is_empty() {
-                    "Document".to_owned()
-                } else {
-                    doc.name.clone()
-                }),
-            );
-            nc.insert("visible".to_owned(), KiwiValue::Bool(true));
-            nc.insert("opacity".to_owned(), KiwiValue::Float(1.0));
-            nc.insert(
-                "transform".to_owned(),
-                matrix_to_kiwi(Transform2D::identity()),
-            );
-            nc.insert("strokeWeight".to_owned(), KiwiValue::Float(1.0));
-            nc.insert("strokeAlign".to_owned(), KiwiValue::enum_named("CENTER"));
-            nc.insert("strokeJoin".to_owned(), KiwiValue::enum_named("MITER"));
-            nc.insert(
-                "documentColorProfile".to_owned(),
-                KiwiValue::enum_named(match doc.color_profile {
-                    DocumentColorProfile::DisplayP3 => "DISPLAY_P3",
-                    DocumentColorProfile::Srgb => "SRGB",
-                }),
-            );
-            let doc_plugins = preserved
-                .and_then(|p| p.plugin_data.get(&doc_guid))
-                .cloned()
-                .unwrap_or_default();
-            emit_plugin_and_shared_data(
-                &mut nc,
-                doc_plugins,
-                preserved.and_then(|p| p.shared_plugin_data.get(&doc_guid)),
-                schema,
-            );
-            apply_preserved_unmodeled(&mut nc, preserved, doc_guid, false, schema);
-            emit_raw_records_for_guid(
-                schema,
-                preserved,
-                doc_guid,
-                KiwiValue::Object(nc),
-                &mut node_changes,
-            );
-            emitted_guids.insert(doc_guid);
-        }
-
-        // 2. Pages (CANVAS) and their scene subtrees.
-        let keep_raw_page_positions =
-            pages_raw_positions_valid(&effective_pages, doc_guid, &page_id_to_guid, preserved);
-        let mut emitted_nodes: BTreeSet<NodeId> = BTreeSet::new();
-        let mut grid_col_track_guids: BTreeMap<NodeId, Vec<WireGuid>> = BTreeMap::new();
-        let mut grid_row_track_guids: BTreeMap<NodeId, Vec<WireGuid>> = BTreeMap::new();
-        let export_ctx = NodeExportCtx {
-            doc,
-            prepared,
-            preserved,
-            schema,
-            budget,
-            invalidated_set,
-            font_faces,
-            node_id_to_guid: &node_id_to_guid,
-            col_name_to_guid: &col_name_to_guid,
-            mode_key_to_guid: &mode_key_to_guid,
-            style_name_to_guid: &style_name_to_guid,
-            var_guid_to_token: &var_guid_to_token,
-            wire_to_sha256,
-            sha256_to_wire: &sha256_to_wire,
-            raw_grid_parent_col_guids: &raw_grid_parent_col_guids,
-            raw_grid_parent_row_guids: &raw_grid_parent_row_guids,
-            proj_ctx: &proj_ctx,
-            resolve_var_guid: &resolve_var_guid,
-        };
-        for (page_idx, page) in effective_pages.iter().enumerate() {
-            let page_guid = page_id_to_guid[&page.id];
-            if let Some(p) = preserved
-                && let Some(raw_json) = p.raw_node_changes.get(&page_guid).and_then(primary_raw_nc)
-                && page_matches_raw_nc(page, raw_json)
-                && let Some(mut raw_nc) = raw_node_change_for(schema, preserved, page_guid)
-            {
-                if !keep_raw_page_positions {
-                    set_parent_index_on_nc(&mut raw_nc, doc_guid, fractional_position(page_idx));
-                }
-                emit_raw_records_for_guid(schema, preserved, page_guid, raw_nc, &mut node_changes);
-                emitted_guids.insert(page_guid);
-            } else {
-                let mut nc = BTreeMap::new();
-                nc.insert("guid".to_owned(), guid_to_kiwi(page_guid));
-                nc.insert("phase".to_owned(), KiwiValue::enum_named("CREATED"));
-                let page_pos = if keep_raw_page_positions
-                    && let Some(raw_pos) = preserved
-                        .and_then(|p| p.raw_node_changes.get(&page_guid))
-                        .and_then(primary_raw_nc)
-                        .and_then(raw_parent_pos_from_json)
-                {
-                    raw_pos.to_owned()
-                } else {
-                    fractional_position(page_idx)
-                };
-                let mut pi = BTreeMap::new();
-                pi.insert("guid".to_owned(), guid_to_kiwi(doc_guid));
-                pi.insert("position".to_owned(), KiwiValue::String(page_pos));
-                nc.insert("parentIndex".to_owned(), KiwiValue::Object(pi));
-                nc.insert("type".to_owned(), KiwiValue::enum_named("CANVAS"));
-                nc.insert("name".to_owned(), KiwiValue::String(page.name.clone()));
-                nc.insert("visible".to_owned(), KiwiValue::Bool(true));
-                nc.insert("opacity".to_owned(), KiwiValue::Float(1.0));
-                nc.insert(
-                    "transform".to_owned(),
-                    matrix_to_kiwi(Transform2D::identity()),
-                );
-                nc.insert("strokeWeight".to_owned(), KiwiValue::Float(1.0));
-                nc.insert("strokeAlign".to_owned(), KiwiValue::enum_named("CENTER"));
-                nc.insert("strokeJoin".to_owned(), KiwiValue::enum_named("MITER"));
-                if let Some(bg) = page.background {
-                    nc.insert("backgroundColor".to_owned(), color_to_kiwi(bg));
-                    nc.insert("backgroundOpacity".to_owned(), KiwiValue::Float(bg.a));
-                    nc.insert("backgroundEnabled".to_owned(), KiwiValue::Bool(true));
-                }
-                let page_plugins = preserved
-                    .and_then(|p| p.plugin_data.get(&page_guid))
-                    .cloned()
-                    .unwrap_or_default();
-                emit_plugin_and_shared_data(
-                    &mut nc,
-                    page_plugins,
-                    preserved.and_then(|p| p.shared_plugin_data.get(&page_guid)),
-                    schema,
-                );
-                apply_preserved_unmodeled(&mut nc, preserved, page_guid, false, schema);
-                if !nc.contains_key("pageType") {
-                    nc.insert("pageType".to_owned(), KiwiValue::enum_named("DESIGN"));
-                }
-                emit_raw_records_for_guid(
-                    schema,
-                    preserved,
-                    page_guid,
-                    KiwiValue::Object(nc),
-                    &mut node_changes,
-                );
-                emitted_guids.insert(page_guid);
-            }
-
-            let roots: Vec<NodeId> = if !page.root_children.is_empty() {
-                page.root_children.clone()
-            } else if let Some(page_rec) = doc.nodes.get(&page.id) {
-                page_rec.children.clone()
-            } else {
-                Vec::new()
-            };
-            let keep_root_positions =
-                children_raw_positions_valid(&roots, page_guid, &node_id_to_guid, preserved);
-
-            let mut stack: Vec<ExportStackItem> = Vec::new();
-            for (idx, child_id) in roots.iter().enumerate().rev() {
-                stack.push(ExportStackItem {
-                    nid: child_id.clone(),
-                    parent_guid: page_guid,
-                    parent_node_id: None,
-                    parent_occ: None,
-                    parent_world_origin: (0.0, 0.0),
-                    parent_resized: (false, false),
-                    sibling_idx: idx,
-                    keep_raw_positions: keep_root_positions,
-                });
-            }
-
-            let mut export_state = NodeExportState {
-                alloc: &mut alloc,
-                blobs: &mut blobs,
-                blobs_reservation: &mut blobs_reservation,
-                node_changes: &mut node_changes,
-                emitted_guids: &mut emitted_guids,
-                emitted_nodes: &mut emitted_nodes,
-                grid_col_track_guids: &mut grid_col_track_guids,
-                grid_row_track_guids: &mut grid_row_track_guids,
-            };
-            export_page_subtree_nodes(&mut stack, &export_ctx, &mut export_state)?;
-        }
-
-        // 3. Internal canvas for VariableCollections, Variables, and SharedStyles.
-        if needs_internal_canvas {
-            let ic_ctx = InternalCanvasEmitCtx {
-                doc,
-                preserved,
-                schema,
-                doc_guid,
-                internal_canvas_guid,
-                effective_page_count: effective_pages.len(),
-                col_name_to_guid: &col_name_to_guid,
-                mode_key_to_guid: &mode_key_to_guid,
-                var_pair_to_guid: &var_pair_to_guid,
-                style_name_to_guid: &style_name_to_guid,
-                mode_guid_to_id: &mode_guid_to_id,
-                var_guid_to_pair: &var_guid_to_pair,
-                var_guid_to_token: &var_guid_to_token,
-                wire_to_sha256,
-                sha256_to_wire: &sha256_to_wire,
-                resolve_var_guid: &resolve_var_guid,
-            };
-            emit_internal_canvas_resources(&ic_ctx, &mut node_changes, &mut emitted_guids)?;
-        }
-
-        // 4. Re-emit non-IR wire records (REMOVED tombstones & unrecognized internal-canvas records).
-        if let Some(p) = preserved {
-            let mut known_projected_guids: BTreeSet<WireGuid> = BTreeSet::new();
-            known_projected_guids.extend(p.source_to_wire.values().copied());
-            for (k, &g) in &p.resource_guids {
-                if k == "document"
-                    || k == "internal_canvas"
-                    || k.starts_with("collection:")
-                    || k.starts_with("variable:")
-                    || k.starts_with("style:")
-                {
-                    known_projected_guids.insert(g);
-                }
-            }
-            for (&raw_guid, raw_val) in &p.raw_node_changes {
-                if emitted_guids.contains(&raw_guid) {
-                    continue;
-                }
-                let mut pushed_any = false;
-                for raw_json in raw_nc_records(raw_val) {
-                    let is_removed = raw_json.get("phase").and_then(serde_json::Value::as_str)
-                        == Some("REMOVED");
-                    if !is_removed && known_projected_guids.contains(&raw_guid) {
-                        continue;
-                    }
-                    if let Ok(raw_nc) = json_to_kiwi_for_type(
-                        schema,
-                        &KiwiFieldType::Named("NodeChange".to_owned()),
-                        raw_json,
-                        0,
-                    ) {
-                        node_changes.push(raw_nc);
-                        pushed_any = true;
-                    }
-                }
-                if pushed_any {
-                    emitted_guids.insert(raw_guid);
-                }
-            }
-        }
-
-        if enforce_node_changes_limit && node_changes.len() > limits.max_node_changes {
-            return Err(DesignError::LimitExceeded {
-                limit: "MAX_NODE_CHANGES",
-                actual: node_changes.len() as u64,
-                max: limits.max_node_changes as u64,
-            });
-        }
-
-        let mut message = BTreeMap::new();
-        message.insert("type".to_owned(), KiwiValue::enum_named("NODE_CHANGES"));
-        message.insert("sessionID".to_owned(), KiwiValue::Uint(0));
-        message.insert("ackID".to_owned(), KiwiValue::Uint(0));
-        message.insert("nodeChanges".to_owned(), KiwiValue::Array(node_changes));
-        if !blobs.blobs.is_empty() {
-            message.insert("blobs".to_owned(), blobs.into_kiwi_array());
-        }
-
-        let message_val = KiwiValue::Object(message);
-        let est_encoded = estimate_kiwi_encoded_bytes(&message_val);
-        let mut export_res = budget.try_reserve(est_encoded)?;
-        let encoded = encode_message(schema, "Message", &message_val)?;
-        export_res.resize(encoded.len())?;
-        drop(message_val);
-        drop(blobs_reservation);
-        (encoded, export_res)
+    let schema = match owned_schema.as_ref() {
+        Some((s, _)) => s,
+        None => default_fig_schema(),
     };
-    drop(owned_schema);
-
-    let canvas_fig = encode_fig_container_with_budget(
-        FigContainerKind::Design,
-        container_version,
-        schema_raw_bytes,
-        &data_raw,
-        budget,
-    )?;
-    drop(data_raw);
-    export_reservation.resize(canvas_fig.len())?;
-
-    let bg = effective_pages
-        .first()
-        .and_then(|p| p.background)
-        .unwrap_or_else(|| ColorRgba::new(0.96, 0.96, 0.96, 1.0));
-    let meta_json = FigMetaJson {
-        client_meta: FigMetaClientMeta {
-            background_color: FigMetaColor {
-                a: f64::from(bg.a),
-                b: f64::from(bg.b),
-                g: f64::from(bg.g),
-                r: f64::from(bg.r),
-            },
-            render_coordinates: FigMetaRect {
-                height: 0,
-                width: 0,
-                x: 0,
-                y: 0,
-            },
-            thumbnail_size: FigMetaSize {
-                height: 1,
-                width: 1,
-            },
-        },
-        developer_related_links: [],
-        exported_at: "1980-01-01T00:00:00.000Z",
-        file_name: if doc.name.is_empty() {
-            "Untitled"
-        } else {
-            doc.name.as_str()
-        },
-    };
-    let meta_bytes = serde_json::to_vec(&meta_json)
-        .map_err(|err| DesignError::Codec(format!("failed to serialize meta.json: {err}")))?;
-    reserve_additional(
-        budget,
-        &mut export_reservation,
-        meta_bytes.len().saturating_add(MINIMAL_THUMBNAIL_PNG.len()),
-    )?;
-
-    let max_fig_bytes = limits.max_fig_input_bytes;
-    let mut zip_entries = BTreeMap::new();
-    let mut min_archive_bytes = ZIP_EOCD_BYTES;
-    for (name, data, deflate) in [
-        ("canvas.fig".to_owned(), canvas_fig, true),
-        ("meta.json".to_owned(), meta_bytes, true),
-        (
-            "thumbnail.png".to_owned(),
-            MINIMAL_THUMBNAIL_PNG.to_vec(),
-            false,
-        ),
-    ] {
-        min_archive_bytes = insert_zip_entry(
-            min_archive_bytes,
-            &mut zip_entries,
-            name,
-            data,
-            deflate,
-            max_fig_bytes,
-        )?;
-    }
-
-    for (hash, data) in &assets.blobs {
-        let lower = hash.to_ascii_lowercase();
-        let fallback = [lower.clone()];
-        let keys = sha256_to_wire_all
-            .get(&lower)
-            .map_or(&fallback[..], Vec::as_slice);
-        for wire_key in keys {
-            let entry_name = format!("images/{wire_key}");
-            min_archive_bytes = check_min_stored_zip_bytes(
-                min_archive_bytes,
-                &zip_entries,
-                &entry_name,
-                data.len(),
-                max_fig_bytes,
-            )?;
-            reserve_additional(budget, &mut export_reservation, data.len())?;
-            zip_entries.insert(
-                entry_name,
-                ZipWriteEntry {
-                    data: data.clone(),
-                    deflate: false,
-                },
-            );
-        }
-    }
-    if let Some(p) = preserved {
-        for (video_path, bytes_b64) in &p.preserved_videos {
-            let min_decoded = (bytes_b64.len() / 4).saturating_mul(3).saturating_sub(2);
-            let _ = check_min_stored_zip_bytes(
-                min_archive_bytes,
-                &zip_entries,
-                video_path,
-                min_decoded,
-                max_fig_bytes,
-            )?;
-            let est_decoded = (bytes_b64.len() / 4).saturating_mul(3).saturating_add(3);
-            if est_decoded > budget.remaining_bytes() {
-                return Err(DesignError::LimitExceeded {
-                    limit: "MAX_PEAK_REQUEST_BYTES",
-                    actual: budget.current_bytes().saturating_add(est_decoded) as u64,
-                    max: budget.limit_bytes() as u64,
-                });
-            }
-            let bytes = BASE64_STANDARD.decode(bytes_b64).map_err(|err| {
-                DesignError::Codec(format!(
-                    "invalid preserved video base64 for `{video_path}`: {err}"
-                ))
-            })?;
-            min_archive_bytes = check_min_stored_zip_bytes(
-                min_archive_bytes,
-                &zip_entries,
-                video_path,
-                bytes.len(),
-                max_fig_bytes,
-            )?;
-            reserve_additional(budget, &mut export_reservation, bytes.len())?;
-            zip_entries.insert(
-                video_path.clone(),
-                ZipWriteEntry {
-                    data: bytes,
-                    deflate: false,
-                },
-            );
-        }
-    }
-    debug_assert!(min_archive_bytes <= max_fig_bytes);
-
-    let zip_out =
-        write_zip_archive_with_budget_and_limit(&zip_entries, budget, Some(max_fig_bytes))?;
-    drop(zip_entries);
-    Ok(zip_out)
-}
-
-fn insert_zip_entry(
-    current_min_bytes: usize,
-    entries: &mut BTreeMap<String, ZipWriteEntry>,
-    name: String,
-    data: Vec<u8>,
-    deflate: bool,
-    max_fig_input_bytes: usize,
-) -> DesignResult<usize> {
-    let min_payload = if deflate { 0 } else { data.len() };
-    let next = check_min_stored_zip_bytes(
-        current_min_bytes,
-        entries,
-        &name,
-        min_payload,
-        max_fig_input_bytes,
-    )?;
-    entries.insert(name, ZipWriteEntry { data, deflate });
-    Ok(next)
-}
-
-fn check_min_stored_zip_bytes(
-    current_min_bytes: usize,
-    entries: &BTreeMap<String, ZipWriteEntry>,
-    name: &str,
-    min_payload_len: usize,
-    max_fig_input_bytes: usize,
-) -> DesignResult<usize> {
-    let framing = zip_entry_framing_bytes(name.len()).ok_or(DesignError::LimitExceeded {
-        limit: "MAX_FIG_INPUT_BYTES",
-        actual: u64::MAX,
-        max: max_fig_input_bytes as u64,
-    })?;
-    let added = framing
-        .checked_add(min_payload_len)
-        .ok_or(DesignError::LimitExceeded {
-            limit: "MAX_FIG_INPUT_BYTES",
-            actual: u64::MAX,
-            max: max_fig_input_bytes as u64,
-        })?;
-    let existing = entries.get(name).map_or(0, |prev| {
-        let prev_payload = if prev.deflate { 0 } else { prev.data.len() };
-        framing.saturating_add(prev_payload)
-    });
-    let next = current_min_bytes
-        .saturating_sub(existing)
-        .checked_add(added)
-        .ok_or(DesignError::LimitExceeded {
-            limit: "MAX_FIG_INPUT_BYTES",
-            actual: u64::MAX,
-            max: max_fig_input_bytes as u64,
-        })?;
-    if next > max_fig_input_bytes {
+    if schema.defs.len() > limits.max_schema_defs {
         return Err(DesignError::LimitExceeded {
-            limit: "MAX_FIG_INPUT_BYTES",
-            actual: next as u64,
-            max: max_fig_input_bytes as u64,
+            limit: "MAX_SCHEMA_DEFS",
+            actual: schema.defs.len() as u64,
+            max: limits.max_schema_defs as u64,
         });
     }
-    Ok(next)
+    let wire_reader = preserved
+        .filter(|p| !p.wire_store.is_empty())
+        .map(|p| WireStoreReader::open(schema, &p.wire_store, budget, limits))
+        .transpose()?;
+    let wctx = WireCtx {
+        doc,
+        preserved,
+        reader: wire_reader.as_ref(),
+        schema,
+        budget,
+        limits,
+    };
+    let mut splicer = WireMessageSplicer::new(budget)?;
+    write_header_fields(&wctx, &mut splicer)?;
+    let mut pending = PendingNodeEmissions::new(budget, limits.max_node_changes)?;
+
+    let mut alloc = GuidAllocator::new();
+    let res_g = |k: &str| preserved.and_then(|p| p.resource_guids.get(k).copied());
+    let doc_guid = res_g("document").unwrap_or_else(|| WireGuid::new(0, 0));
+    alloc.reserve(doc_guid);
+    // Reserve all known preserved and explicit GUIDs first to prevent collisions.
+    if let Some(p) = preserved {
+        for &g in p.resource_guids.values().chain(p.source_to_wire.values()) {
+            alloc.reserve(g);
+        }
+    }
+    for g in doc.nodes.values().filter_map(|n| n.wire_guid) {
+        alloc.reserve(g);
+    }
+
+    let mut id_to_g: BTreeMap<NodeId, WireGuid> = BTreeMap::new();
+    for (nid, n) in &doc.nodes {
+        let g = n
+            .wire_guid
+            .or_else(|| preserved.and_then(|p| p.source_to_wire.get(nid).copied()))
+            .unwrap_or_else(|| alloc.alloc_deterministic(&format!("node:{}", nid.as_str()), 1));
+        id_to_g.insert(nid.clone(), g);
+    }
+    let mut page_to_g = BTreeMap::new();
+    for page in &effective_pages {
+        let g = preserved
+            .and_then(|p| p.source_to_wire.get(&page.id).copied())
+            .or_else(|| doc.nodes.get(&page.id).and_then(|n| n.wire_guid))
+            .unwrap_or_else(|| alloc.alloc_deterministic(&format!("page:{}", page.id.as_str()), 1));
+        page_to_g.insert(page.id.clone(), g);
+        id_to_g.entry(page.id.clone()).or_insert(g);
+    }
+
+    let needs_ic = !doc.collections.is_empty()
+        || !doc.styles.is_empty()
+        || preserved.is_some_and(|p| p.resource_guids.contains_key("internal_canvas"));
+    let ic_guid = res_g("internal_canvas").unwrap_or_else(|| {
+        let cand = WireGuid::new(0, 1);
+        let in_p = preserved.is_some_and(|p| {
+            p.resource_guids
+                .values()
+                .chain(p.source_to_wire.values())
+                .any(|&g| g == cand)
+        });
+        let used = cand == doc_guid
+            || in_p
+            || id_to_g
+                .values()
+                .chain(page_to_g.values())
+                .any(|&g| g == cand);
+        if !used {
+            alloc.reserve(cand);
+            cand
+        } else {
+            alloc.alloc_deterministic("internal_canvas", 0)
+        }
+    });
+
+    let (mut col_to_g, mut mode_to_g, mut var_to_g) =
+        (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+    let (mut tok_info, mut short_info, mut style_to_g) =
+        (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+    let (mut g_to_col, mut g_to_mode) = (BTreeMap::new(), BTreeMap::new());
+    let (mut g_to_var_pair, mut g_to_var_tok, mut g_to_style) =
+        (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+
+    let mut alloc_res = |k: &str| res_g(k).unwrap_or_else(|| alloc.alloc_deterministic(k, 2));
+    for (cn, col) in &doc.collections {
+        let cg = alloc_res(&format!("collection:{cn}"));
+        col_to_g.insert(cn.clone(), cg);
+        g_to_col.insert(cg, cn.clone());
+        for m in &col.modes {
+            let mg = alloc_res(&format!("mode:{cn}:{}", m.id));
+            mode_to_g.insert((cn.clone(), m.id.clone()), mg);
+            mode_to_g.entry((cn.clone(), m.name.clone())).or_insert(mg);
+            g_to_mode.insert((cg, mg), m.id.clone());
+        }
+        for (vn, vd) in &col.variables {
+            let vg = alloc_res(&format!("variable:{cn}:{vn}"));
+            var_to_g.insert((cn.clone(), vn.clone()), vg);
+            g_to_var_pair.insert(vg, (cn.clone(), vn.clone()));
+            let canon = format!("{cn}/{vn}");
+            g_to_var_tok.insert(vg, canon.clone());
+            let info = (vg, vd.var_type);
+            tok_info.insert(canon, info);
+            tok_info.insert(format!("{cn}.{vn}"), info);
+            if vn.contains('/') {
+                tok_info
+                    .entry(format!("{cn}.{}", vn.replace('/', ".")))
+                    .or_insert(info);
+            }
+            short_info
+                .entry(vn.clone())
+                .and_modify(|s: &mut Option<_>| *s = None)
+                .or_insert(Some(info));
+        }
+    }
+    for sn in doc.styles.keys() {
+        let sg = alloc_res(&format!("style:{sn}"));
+        style_to_g.insert(sn.clone(), sg);
+        g_to_style.insert(sg, sn.clone());
+    }
+    let mut g_to_nid = BTreeMap::new();
+    for (nid, &g) in &id_to_g {
+        g_to_nid.entry(g).or_insert_with(|| nid.clone());
+    }
+
+    let (grid_cols, grid_rows, grid_col_idx, grid_row_idx) = collect_grid_parents(&wctx, &id_to_g)?;
+    let empty_w2s = BTreeMap::new();
+    let wire_to_sha256 = preserved.map_or(&empty_w2s, |p| &p.asset_wire_to_sha256);
+    let proj_ctx = NodeProjectionCtx {
+        schema,
+        guid_to_node_id: &g_to_nid,
+        col_guid_to_name: &g_to_col,
+        mode_guid_to_id: &g_to_mode,
+        var_guid_to_token: &g_to_var_tok,
+        style_guid_to_name: &g_to_style,
+        wire_to_sha256,
+        grid_parent_row_index: &grid_row_idx,
+        grid_parent_col_index: &grid_col_idx,
+    };
+    let resolve_var_guid = |tok: &str| -> Option<(WireGuid, VariableType)> {
+        let t = tok.strip_prefix(['$', '@']).unwrap_or(tok);
+        if let Some(&info) = tok_info.get(t) {
+            return Some(info);
+        }
+        if let Some((c, r)) = t.split_once('.')
+            && let Some(&info) = tok_info.get(&format!("{c}/{r}"))
+        {
+            return Some(info);
+        }
+        if let Some(Some(info)) = short_info.get(t) {
+            return Some(*info);
+        }
+        let (s, l) = t.split_once(':')?;
+        let g = WireGuid::new(s.parse().ok()?, l.parse().ok()?);
+        Some((g, VariableType::Float))
+    };
+
+    let mut blobs = BlobTable::new(
+        preserved,
+        wire_reader.as_ref(),
+        budget,
+        limits.max_node_changes,
+    )?;
+    let (mut emitted_guids, mut emitted_nodes) = (BTreeSet::new(), BTreeSet::new());
+    let (empty_fonts, mut grid_col_track_guids, mut grid_row_track_guids) =
+        (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+    let has_baselines =
+        preserved.is_some_and(|p| !p.baseline_node_digests.is_empty() && !p.wire_store.is_empty());
+    let current_node_digests = if has_baselines {
+        compute_baseline_digests(doc).nodes
+    } else {
+        BTreeMap::new()
+    };
+
+    emit_doc_node(&wctx, doc_guid, &mut pending, &mut emitted_guids)?;
+    let keep_page_pos = preserved.zip(wire_reader.as_ref()).is_some_and(|(p, r)| {
+        let s = &p.wire_store;
+        pages_raw_positions_valid(schema, r, s, &effective_pages, doc_guid, &page_to_g)
+    });
+    let export_ctx = NodeExportCtx {
+        doc,
+        prepared,
+        preserved,
+        wire_reader: wire_reader.as_ref(),
+        schema,
+        budget,
+        limits,
+        invalidated_set: prepared.map(|p| &p.invalidated_nodes),
+        current_node_digests: &current_node_digests,
+        font_faces: prepared.map_or(&empty_fonts, |p| &p.font_faces),
+        node_id_to_guid: &id_to_g,
+        col_name_to_guid: &col_to_g,
+        mode_key_to_guid: &mode_to_g,
+        style_name_to_guid: &style_to_g,
+        var_guid_to_token: &g_to_var_tok,
+        wire_to_sha256,
+        sha256_to_wire: &sha256_to_wire,
+        raw_grid_parent_col_guids: &grid_cols,
+        raw_grid_parent_row_guids: &grid_rows,
+        proj_ctx: &proj_ctx,
+        resolve_var_guid: &resolve_var_guid,
+    };
+    for (page_idx, page) in effective_pages.iter().enumerate() {
+        let pg = page_to_g[&page.id];
+        emit_page_node(
+            &wctx,
+            page,
+            page_idx,
+            pg,
+            doc_guid,
+            keep_page_pos,
+            &mut pending,
+            &mut emitted_guids,
+        )?;
+        let roots: Vec<NodeId> = if !page.root_children.is_empty() {
+            page.root_children.clone()
+        } else {
+            doc.nodes
+                .get(&page.id)
+                .map_or_else(Vec::new, |r| r.children.clone())
+        };
+        let keep_roots = preserved.zip(wire_reader.as_ref()).is_some_and(|(p, r)| {
+            children_raw_positions_valid(schema, r, &p.wire_store, &roots, pg, &id_to_g)
+        });
+        let mut stack: Vec<ExportStackItem> = roots
+            .iter()
+            .enumerate()
+            .rev()
+            .map(|(idx, cid)| ExportStackItem {
+                nid: cid.clone(),
+                parent_guid: pg,
+                parent_node_id: None,
+                parent_occ: None,
+                parent_world_origin: (0.0, 0.0),
+                parent_resized: (false, false),
+                sibling_idx: idx,
+                keep_raw_positions: keep_roots,
+            })
+            .collect();
+        let mut state = NodeExportState {
+            alloc: &mut alloc,
+            blobs: &mut blobs,
+            pending: &mut pending,
+            emitted_guids: &mut emitted_guids,
+            emitted_nodes: &mut emitted_nodes,
+            grid_col_track_guids: &mut grid_col_track_guids,
+            grid_row_track_guids: &mut grid_row_track_guids,
+        };
+        export_page_subtree_nodes(&mut stack, &export_ctx, &mut state)?;
+    }
+    drop(current_node_digests);
+
+    if needs_ic {
+        let ic_ctx = InternalCanvasEmitCtx {
+            doc,
+            preserved,
+            schema,
+            doc_guid,
+            internal_canvas_guid: ic_guid,
+            effective_page_count: effective_pages.len(),
+            col_name_to_guid: &col_to_g,
+            mode_key_to_guid: &mode_to_g,
+            var_pair_to_guid: &var_to_g,
+            style_name_to_guid: &style_to_g,
+            mode_guid_to_id: &g_to_mode,
+            var_guid_to_pair: &g_to_var_pair,
+            var_guid_to_token: &g_to_var_tok,
+            wire_to_sha256,
+            sha256_to_wire: &sha256_to_wire,
+            resolve_var_guid: &resolve_var_guid,
+        };
+        emit_internal_canvas_resources(
+            &ic_ctx,
+            wire_reader.as_ref(),
+            &mut pending,
+            &mut emitted_guids,
+            budget,
+            limits,
+        )?;
+    }
+    if let Some((p, _)) = preserved.zip(wire_reader.as_ref()) {
+        splice_remaining(p, &mut pending, &mut emitted_guids)?;
+    }
+
+    pending.flush_into(wire_reader.as_ref(), &mut splicer)?;
+    blobs.splice_into(schema, &mut splicer)?;
+    drop(blobs);
+    drop(wire_reader);
+    let (data_raw, mut export_res) = splicer.finish_message_bytes(schema, limits)?;
+    drop(owned_schema);
+    pack_fig_container_and_zip(
+        doc,
+        &effective_pages,
+        assets,
+        preserved,
+        data_raw,
+        &mut export_res,
+        budget,
+        limits,
+    )
 }

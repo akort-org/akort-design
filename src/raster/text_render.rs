@@ -1,4 +1,3 @@
-use base64::Engine as _;
 use cosmic_text::skrifa::{
     FontRef, GlyphId, MetadataProvider, Tag,
     instance::Size as SkrifaSize,
@@ -207,13 +206,13 @@ impl<'a> RenderSession<'a> {
     }
 
     pub(super) fn render_preserved_text_path_glyphs(
-        &self,
+        &mut self,
         target: &mut Pixmap,
         node: &NodeRecord,
         world_ts: Transform,
         clip_mask: Option<&Mask>,
     ) -> DesignResult<bool> {
-        let Some(preserved) = self.rasterizer.doc.preserved.as_ref() else {
+        let Some(preserved) = self.rasterizer.doc.preserved.as_deref() else {
             return Ok(false);
         };
         let Some(guid) = node
@@ -225,6 +224,9 @@ impl<'a> RenderSession<'a> {
         let Some(snap) = preserved.derived_text.get(&guid) else {
             return Ok(false);
         };
+        if snap.glyphs.is_empty() && snap.glyph_blobs.is_empty() {
+            return Ok(false);
+        }
         let default_color = node
             .text
             .as_ref()
@@ -232,111 +234,83 @@ impl<'a> RenderSession<'a> {
             .or_else(|| first_solid_fill_color(node))
             .unwrap_or_default();
 
+        let budget = self.budget.clone();
+        let reader_opt = self.ensure_wire_reader()?.map(|(reader, _)| reader);
         let mut drawn = 0_usize;
-        if let Some(glyphs) = snap
-            .raw_json
-            .get("glyphs")
-            .and_then(serde_json::Value::as_array)
-        {
-            for glyph_val in glyphs {
-                let Some(blob_idx) = glyph_val
-                    .get("commandsBlob")
-                    .and_then(serde_json::Value::as_u64)
-                    .and_then(|v| u32::try_from(v).ok())
-                else {
-                    continue;
-                };
-                let Some(raw_blob) = preserved.blobs.get(&blob_idx) else {
-                    continue;
-                };
-                let Ok(raw_bytes) =
-                    base64::engine::general_purpose::STANDARD.decode(&raw_blob.bytes_b64)
-                else {
-                    continue;
-                };
-                let Some(path) = decode_glyph_blob_path(&raw_bytes) else {
-                    continue;
-                };
+        for glyph in &snap.glyphs {
+            let Some((raw_bytes, _blob_res)) =
+                crate::kiwi::convert::resolve_preserved_blob_payload(
+                    reader_opt,
+                    preserved,
+                    glyph.commands_blob,
+                    &budget,
+                )?
+            else {
+                continue;
+            };
+            let Some(path) = decode_glyph_blob_path(raw_bytes.as_ref()) else {
+                continue;
+            };
 
-                let pos_obj = glyph_val.get("position");
-                let has_pos = pos_obj.is_some();
-                let px = pos_obj
-                    .and_then(|p| p.get("x"))
-                    .and_then(serde_json::Value::as_f64)
-                    .map(|v| v as f32)
-                    .unwrap_or(0.0);
-                let py = pos_obj
-                    .and_then(|p| p.get("y"))
-                    .and_then(serde_json::Value::as_f64)
-                    .map(|v| v as f32)
-                    .unwrap_or(0.0);
-                let rot_rad = glyph_val
-                    .get("rotation")
-                    .and_then(serde_json::Value::as_f64)
-                    .map(|v| v as f32)
-                    .unwrap_or(0.0);
-                let font_size = glyph_val
-                    .get("fontSize")
-                    .and_then(serde_json::Value::as_f64)
-                    .map(|v| v as f32)
-                    .unwrap_or(0.0);
+            let has_pos = glyph.position_x.is_some() || glyph.position_y.is_some();
+            let px = glyph.position_x.unwrap_or(0.0);
+            let py = glyph.position_y.unwrap_or(0.0);
+            let rot_rad = glyph.rotation;
+            let font_size = glyph.font_size;
 
-                let b = path.bounds();
-                let max_abs = b
-                    .left()
-                    .abs()
-                    .max(b.right().abs())
-                    .max(b.top().abs())
-                    .max(b.bottom().abs());
-                let mut glyph_ts = Transform::from_translate(
-                    if px.is_finite() { px } else { 0.0 },
-                    if py.is_finite() { py } else { 0.0 },
-                );
-                if rot_rad.is_finite() && rot_rad.abs() > 1e-5 {
-                    glyph_ts = glyph_ts.pre_rotate(rot_rad.to_degrees());
-                }
-                if has_pos && font_size.is_finite() && font_size > 0.0 && max_abs <= 4.0 {
-                    glyph_ts = glyph_ts.pre_scale(font_size, font_size);
-                }
-
-                let glyph_color = glyph_val
-                    .get("firstCharacter")
-                    .and_then(serde_json::Value::as_u64)
-                    .and_then(|fc| {
-                        let text = node.text.as_ref()?;
-                        let byte_idx = utf16_offset_to_utf8(&text.content, fc as usize);
-                        run_style_for_cluster(text, byte_idx).and_then(|s| s.color)
-                    })
-                    .unwrap_or(default_color);
-
-                let skia_paint = SkiaPaint {
-                    shader: Shader::SolidColor(paint::color_to_skia(glyph_color, 1.0)),
-                    blend_mode: SkiaBlendMode::SourceOver,
-                    anti_alias: true,
-                    ..SkiaPaint::default()
-                };
-                target.fill_path(
-                    &path,
-                    &skia_paint,
-                    FillRule::Winding,
-                    world_ts.pre_concat(glyph_ts),
-                    clip_mask,
-                );
-                drawn += 1;
+            let b = path.bounds();
+            let max_abs = b
+                .left()
+                .abs()
+                .max(b.right().abs())
+                .max(b.top().abs())
+                .max(b.bottom().abs());
+            let mut glyph_ts = Transform::from_translate(
+                if px.is_finite() { px } else { 0.0 },
+                if py.is_finite() { py } else { 0.0 },
+            );
+            if rot_rad.is_finite() && rot_rad.abs() > 1e-5 {
+                glyph_ts = glyph_ts.pre_rotate(rot_rad.to_degrees());
             }
+            if has_pos && font_size.is_finite() && font_size > 0.0 && max_abs <= 4.0 {
+                glyph_ts = glyph_ts.pre_scale(font_size, font_size);
+            }
+
+            let glyph_color = glyph
+                .first_character
+                .and_then(|fc| {
+                    let text = node.text.as_ref()?;
+                    let byte_idx = utf16_offset_to_utf8(&text.content, fc as usize);
+                    run_style_for_cluster(text, byte_idx).and_then(|s| s.color)
+                })
+                .unwrap_or(default_color);
+
+            let skia_paint = SkiaPaint {
+                shader: Shader::SolidColor(paint::color_to_skia(glyph_color, 1.0)),
+                blend_mode: SkiaBlendMode::SourceOver,
+                anti_alias: true,
+                ..SkiaPaint::default()
+            };
+            target.fill_path(
+                &path,
+                &skia_paint,
+                FillRule::Winding,
+                world_ts.pre_concat(glyph_ts),
+                clip_mask,
+            );
+            drawn += 1;
         }
 
         if drawn == 0 {
             for &blob_idx in &snap.glyph_blobs {
-                let Some(raw_blob) = preserved.blobs.get(&blob_idx) else {
-                    continue;
-                };
-                let Ok(raw_bytes) =
-                    base64::engine::general_purpose::STANDARD.decode(&raw_blob.bytes_b64)
+                let Some((raw_bytes, _blob_res)) =
+                    crate::kiwi::convert::resolve_preserved_blob_payload(
+                        reader_opt, preserved, blob_idx, &budget,
+                    )?
                 else {
                     continue;
                 };
-                let Some(path) = decode_glyph_blob_path(&raw_bytes) else {
+                let Some(path) = decode_glyph_blob_path(raw_bytes.as_ref()) else {
                     continue;
                 };
                 let skia_paint = SkiaPaint {

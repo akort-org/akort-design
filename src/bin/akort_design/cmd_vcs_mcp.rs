@@ -11,8 +11,9 @@ use akort_design::assets::{
 use akort_design::engine::DesignEngine;
 use akort_design::error::{DesignError, DesignResult};
 use akort_design::ir::{
-    AkDesignDocument, AssetStore, DiffOptions, ParityReport, ParityTarget, ParseMode,
-    PixelDiffReport, ThemeOverlay, normalize_f64,
+    AkDesignDocument, AssetStore, DiffOptions, Effect, InstanceOverride, NodeId,
+    OverrideValue as Ov, PageMeta, Paint, ParityReport, ParityTarget, ParseMode, PixelDiffReport,
+    SourceId, Stroke, TextRun, ThemeOverlay, VariableMode, VariableValue as Vv, normalize_f64,
 };
 use akort_design::kiwi::convert::{
     compile_fig_with_budget_and_limits, import_fig_with_budget_and_limits,
@@ -30,7 +31,8 @@ use akort_design::parity::{
 use akort_design::raster::diff_rgba_with_bounds_precharged;
 use akort_design::traits::{DesignFormatter as _, RenderAndCompare};
 use akort_design::vcs::{
-    MergeConflict, format_textconv_summary, gitattributes_snippet, merge_scenes,
+    MergeConflict, format_textconv_summary, gitattributes_snippet,
+    merge_scenes_with_budget_and_limits,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -79,18 +81,7 @@ pub fn dispatch(cmd: &ParsedCmd) -> DesignResult<u8> {
             let limits = cmd.engine_config().limits;
             run_vcs_textconv(cmd.pos(0), &limits)
         }
-        "vcs merge" => {
-            let limits = cmd.engine_config().limits;
-            run_vcs_merge(
-                cmd.pos(0),
-                cmd.pos(1),
-                cmd.pos(2),
-                cmd.opt("--path"),
-                cmd.opt("--out"),
-                cmd.json,
-                &limits,
-            )
-        }
+        "vcs merge" => run_vcs_merge(cmd),
         "vcs recover" => {
             let r =
                 DesignEngine::with_config(cmd.root.as_deref().unwrap_or("."), cmd.engine_config())?
@@ -537,66 +528,185 @@ fn run_vcs_textconv(path_str: &str, limits: &DesignLimits) -> DesignResult<u8> {
     Ok(0)
 }
 
-fn run_vcs_merge(
+fn mb<K, V>(m: &BTreeMap<K, V>) -> usize {
+    let e = std::mem::size_of::<(K, V)>() + 64;
+    usize::from(!m.is_empty()).saturating_mul(640usize.saturating_add(m.len().saturating_mul(e)))
+}
+
+fn document_retained_bytes(doc: &AkDesignDocument) -> usize {
+    use std::mem::size_of as sz;
+    let c = String::capacity;
+    let opt = |o: &Option<String>| o.as_ref().map_or(0, c);
+    let oid = |o: &Option<NodeId>| o.as_ref().map_or(0, NodeId::capacity);
+    let nid = |v: &Vec<NodeId>| {
+        v.capacity() * sz::<NodeId>() + v.iter().map(NodeId::capacity).sum::<usize>()
+    };
+    let sv = |a: &Vec<String>| a.capacity() * sz::<String>() + a.iter().map(c).sum::<usize>();
+    let sm = |m: &BTreeMap<String, String>| m.iter().fold(mb(m), |a, (k, v)| a + c(k) + c(v));
+    let mut t = c(&doc.name) + doc.pages.capacity() * sz::<PageMeta>();
+    let mut add = |x: usize| t = t.saturating_add(x);
+    for p in &doc.pages {
+        add(p.id.capacity() + c(&p.name) + nid(&p.root_children));
+    }
+    add(mb(&doc.nodes) + mb(&doc.collections) + mb(&doc.styles) + mb(&doc.code_connect));
+    for (id, n) in &doc.nodes {
+        add(id.capacity() + n.id.capacity() + c(&n.name) + c(&n.order_key) + nid(&n.children));
+        add(n.source_id.as_ref().map_or(0, SourceId::capacity) + oid(&n.parent));
+        add(oid(&n.component_id) + opt(&n.icon_name) + opt(&n.image_asset) + opt(&n.slot_name));
+        add(n.fills.capacity() * sz::<Paint>() + n.strokes.capacity() * sz::<Stroke>());
+        add(n.effects.capacity() * sz::<Effect>() + mb(&n.component_props));
+        add(n.instance_overrides.capacity() * sz::<InstanceOverride>() + sm(&n.style_refs));
+        add(sm(&n.variable_bindings.fields) + sm(&n.pinned_modes));
+        if let Some(tx) = &n.text {
+            let (f, r) = (&tx.default_style.font, tx.runs.capacity() * sz::<TextRun>());
+            add(c(&tx.content) + c(&f.family) + c(&f.style) + r);
+        }
+        if let Some(v) = &n.vector {
+            let b = (v.fill_geometry_blobs.capacity() + v.stroke_geometry_blobs.capacity()) * 4;
+            let p = sv(&v.path_commands) + sv(&v.path_winding_rules) + sv(&v.stroke_path_commands);
+            let q = sv(&v.baked_stroke_paths) + sv(&v.baked_stroke_windings);
+            add(opt(&v.winding_rule) + b + p + q);
+        }
+        for (k, p) in &n.component_props {
+            add(c(k) + c(&p.name) + p.default_value.estimated_heap_bytes());
+        }
+        for ov in &n.instance_overrides {
+            add(c(&ov.target_path));
+            match &ov.value {
+                Ov::Text(s) | Ov::Icon(s) | Ov::ImageAsset(s) => add(c(s)),
+                Ov::Fills(ps) => add(ps.capacity() * sz::<Paint>()),
+                Ov::Property(pv) => add(pv.estimated_heap_bytes()),
+                Ov::Visible(_) => {}
+            }
+        }
+    }
+    for (k, col) in &doc.collections {
+        add(c(k) + c(&col.name) + c(&col.default_mode) + mb(&col.variables));
+        add(col.modes.capacity() * sz::<VariableMode>());
+        for (vk, v) in &col.variables {
+            add(c(vk) + c(&v.name) + opt(&v.description) + mb(&v.values_by_mode));
+            for (mk, mv) in &v.values_by_mode {
+                let x = match mv {
+                    Vv::String(s) => c(s),
+                    Vv::Alias { collection, name } => c(collection) + c(name),
+                    _ => 0,
+                };
+                add(c(mk) + x);
+            }
+        }
+    }
+    for (k, s) in &doc.styles {
+        let p = s.paints.capacity() * sz::<Paint>() + s.effects.capacity() * sz::<Effect>();
+        add(c(k) + c(&s.name) + p);
+    }
+    for (k, e) in &doc.code_connect {
+        add(c(k) + c(&e.node_id) + c(&e.source) + c(&e.component_name) + sm(&e.prop_map));
+    }
+    if let Some(p) = &doc.provenance {
+        add(opt(&p.root_manifest) + sm(&p.module_files) + mb(&p.node_sources));
+    }
+    t
+}
+
+fn assets_retained_bytes(a: &AssetStore) -> usize {
+    a.blobs
+        .iter()
+        .map(|(k, b)| k.capacity() + b.capacity() + 96)
+        .sum()
+}
+
+fn retained_uncovered_bytes(doc: &AkDesignDocument, assets: Option<&AssetStore>) -> usize {
+    let p = doc.preserved.as_ref().map_or(0, |p| {
+        p.estimated_heap_bytes()
+            .saturating_sub(p.budget_guard().reserved_bytes())
+    });
+    let a = assets.map_or(0, |s| {
+        assets_retained_bytes(s).saturating_sub(s.budget_guard.reserved_bytes())
+    });
+    document_retained_bytes(doc)
+        .saturating_add(p)
+        .saturating_add(a)
+}
+
+fn run_vcs_merge(cmd: &ParsedCmd) -> DesignResult<u8> {
+    let limits = cmd.engine_config().limits;
+    let budget = RequestMemoryBudget::new(limits.max_peak_request_bytes);
+    Ok(run_vcs_merge_with_budget(
+        cmd.pos(0),
+        cmd.pos(1),
+        cmd.pos(2),
+        cmd.opt("--path"),
+        cmd.opt("--out"),
+        cmd.json,
+        &budget,
+        &limits,
+    )? as u8)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_vcs_merge_with_budget(
     base_p: &str,
     ours_p: &str,
     theirs_p: &str,
     orig_path: Option<&str>,
     out_path: Option<&str>,
     json_mode: bool,
+    budget: &RequestMemoryBudget,
     limits: &DesignLimits,
-) -> DesignResult<u8> {
-    let budget = RequestMemoryBudget::new(limits.max_peak_request_bytes);
+) -> DesignResult<i32> {
+    enforce_budget_ceiling(budget)?;
+    let limits = limits.clamped_to_hard_ceilings();
+    let budget = budget.with_effective_cap(limits.max_peak_request_bytes);
     let mut detected_fig: Option<bool> = None;
-    let mut load_one = |p: &str| -> DesignResult<(AkDesignDocument, Option<AssetStore>)> {
-        let (bytes, res) =
-            io_util::read_regular_file_budgeted(Path::new(p), limits.max_fig_input_bytes, &budget)?;
-        let decoded = if bytes.is_empty() {
-            (AkDesignDocument::default(), None)
-        } else {
-            let file_is_fig = match detected_fig {
-                Some(flag) => flag,
-                None => {
-                    let flag = is_fig_bytes(&bytes);
-                    detected_fig = Some(flag);
-                    flag
-                }
-            };
-            if file_is_fig {
-                let (doc, assets) = import_fig_with_budget_and_limits(&bytes, &budget, limits)?;
-                (doc, Some(assets))
+    let mut load_one =
+        |p: &str| -> DesignResult<(AkDesignDocument, Option<AssetStore>, MemoryReservation)> {
+            let (bytes, res) = io_util::read_regular_file_budgeted(
+                Path::new(p),
+                limits.max_fig_input_bytes,
+                &budget,
+            )?;
+            let (doc, assets) = if bytes.is_empty() {
+                (AkDesignDocument::default(), None)
+            } else if *detected_fig.get_or_insert_with(|| is_fig_bytes(&bytes)) {
+                let (d, a) = import_fig_with_budget_and_limits(&bytes, &budget, &limits)?;
+                (d, Some(a))
             } else {
-                (decode_akdesign_or_empty(&bytes, p, limits)?, None)
-            }
+                (decode_akdesign_or_empty(&bytes, p, &limits)?, None)
+            };
+            drop((bytes, res));
+            let retained = budget.try_reserve(retained_uncovered_bytes(&doc, assets.as_ref()))?;
+            Ok((doc, assets, retained))
         };
-        drop((bytes, res));
-        Ok(decoded)
-    };
 
-    let (od, oa) = load_one(ours_p)?;
-    let (td, ta) = load_one(theirs_p)?;
-    let (bd, ba) = load_one(base_p)?;
+    let (od, oa, o_res) = load_one(ours_p)?;
+    let (td, ta, t_res) = load_one(theirs_p)?;
+    let (bd, ba, b_res) = load_one(base_p)?;
     let is_fig = detected_fig
         .unwrap_or_else(|| orig_path.is_some_and(|p| p.to_ascii_lowercase().ends_with(".fig")));
     let target_out = Path::new(out_path.unwrap_or(ours_p));
 
-    let merged = merge_scenes(&bd, &od, &td)?;
-    drop((bd, od, td));
-    let merged_assets = if is_fig {
+    let merged = merge_scenes_with_budget_and_limits(&bd, &od, &td, &budget, &limits)?;
+    let merged_doc_res = budget.try_reserve(retained_uncovered_bytes(&merged.document, None))?;
+    let merged_assets = is_fig.then(|| {
         let mut combined = AssetStore::new();
         for store in [ba, ta, oa].into_iter().flatten() {
-            combined.merge_from(store);
+            combined.blobs.extend(store.blobs);
+            combined.meta.extend(store.meta);
+            drop(store.budget_guard);
         }
-        Some(combined)
-    } else {
-        None
-    };
+        combined
+    });
+    // Release input docs and superseded reservations before reserving merged assets for compile.
+    drop((bd, od, td, o_res, t_res, b_res));
 
-    if let Some(assets) = merged_assets {
+    if let Some(mut assets) = merged_assets {
+        assets.attach_reservation(budget.try_reserve(assets_retained_bytes(&assets))?);
         let compiled =
-            compile_fig_with_budget_and_limits(&merged.document, &assets, None, &budget, limits)?;
+            compile_fig_with_budget_and_limits(&merged.document, &assets, None, &budget, &limits)?;
+        drop((assets, merged_doc_res));
         write_file_atomic(target_out, &compiled)?;
     } else {
+        drop(merged_doc_res);
         let mut formatted = AkDesignFormatter::new().format(&merged.document);
         if !merged.conflicts.is_empty() {
             if !formatted.ends_with('\n') {
@@ -825,3 +935,7 @@ fn merge_gitattributes(existing: &str, snippet: &str) -> String {
     }
     out
 }
+
+#[cfg(test)]
+#[path = "cmd_vcs_mcp_tests.rs"]
+mod tests;

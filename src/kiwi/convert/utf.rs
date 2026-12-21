@@ -2,18 +2,36 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use sha2::{Digest, Sha256};
 
+use crate::error::DesignResult;
 use crate::ir::{
-    BlendMode, ColorRgba, MaskKind, NodeId, NodeKind, NodeRecord, PluginDataRecord,
-    PreservedFigData, SourceId, StrokeAlign, StrokeCap, StrokeJoin, Transform2D, WireGuid,
+    BlendMode, ColorRgba, InstanceOverride, MaskKind, NodeId, NodeKind, NodeRecord, OverrideValue,
+    PaintKind, PluginDataRecord, PreservedFigData, SourceId, StrokeAlign, StrokeCap, StrokeJoin,
+    Transform2D, WireGuid,
 };
 use crate::kiwi::schema_table::{KiwiFieldType, KiwiSchema, KiwiValue};
+use crate::kiwi::wire::reserve_additional;
+use crate::limits::{MemoryReservation, RequestMemoryBudget};
 
-use super::paints::resolve_export_image_wire_key;
+use super::blob_table::{push_budgeted_vec, reserve_kiwi_entry};
+use super::paints::{resolve_export_image_wire_key, resolve_imported_image_hash};
 use super::{
     AKORT_FLIP_KEY, AKORT_ICON_NAME_KEY, AKORT_IMAGE_ASSET_KEY, AKORT_NODE_KIND_KEY,
     AKORT_OVERRIDES_KEY, AKORT_PLUGIN_ID, AKORT_SEMANTIC_ID_KEY, AKORT_SLOT_NAME_KEY,
     SHARED_PLUGIN_DATA_PREFIX,
 };
+
+const AKORT_MANAGED_PLUGIN_KEYS: [&str; 7] = [
+    AKORT_SEMANTIC_ID_KEY,
+    AKORT_NODE_KIND_KEY,
+    AKORT_ICON_NAME_KEY,
+    AKORT_IMAGE_ASSET_KEY,
+    AKORT_SLOT_NAME_KEY,
+    AKORT_OVERRIDES_KEY,
+    AKORT_FLIP_KEY,
+];
+
+const KIWI_MAP_ENTRY_BASE: usize =
+    std::mem::size_of::<String>() + std::mem::size_of::<KiwiValue>() + 32;
 
 pub fn utf8_offset_to_utf16(text: &str, utf8_byte: usize) -> usize {
     let clamped = utf8_byte.min(text.len());
@@ -255,18 +273,6 @@ pub(super) fn hex_or_utf8_bytes(s: &str) -> Vec<u8> {
     s.as_bytes().to_vec()
 }
 
-pub(super) fn guid_from_json(val: &serde_json::Value) -> Option<WireGuid> {
-    let s = val
-        .get("sessionID")?
-        .as_u64()
-        .and_then(|v| u32::try_from(v).ok())?;
-    let l = val
-        .get("localID")?
-        .as_u64()
-        .and_then(|v| u32::try_from(v).ok())?;
-    Some(WireGuid::new(s, l))
-}
-
 pub(super) fn find_canvas_entry_name(entries: &BTreeMap<String, Vec<u8>>) -> Option<String> {
     if entries.contains_key("canvas.fig") {
         return Some("canvas.fig".to_owned());
@@ -296,12 +302,37 @@ pub(super) fn should_omit_default(
     invalidated: bool,
     field: &str,
 ) -> bool {
-    if invalidated {
-        return false;
+    should_omit_default_with_raw(preserved, guid, None, invalidated, field)
+}
+
+pub(super) fn should_omit_default_with_raw(
+    preserved: Option<&PreservedFigData>,
+    guid: WireGuid,
+    raw_nc: Option<&KiwiValue>,
+    invalidated: bool,
+    field: &str,
+) -> bool {
+    if let Some(mask) = preserved.and_then(|p| p.node_field_presence.get(&guid)) {
+        return !invalidated && mask.omitted_fields.contains(field);
     }
-    preserved
-        .and_then(|p| p.node_field_presence.get(&guid))
-        .is_some_and(|mask| mask.omitted_fields.contains(field))
+    raw_nc
+        .and_then(KiwiValue::as_object)
+        .is_some_and(|obj| !obj.contains_key(field))
+}
+
+pub(super) fn field_was_present_with_raw(
+    preserved: Option<&PreservedFigData>,
+    guid: WireGuid,
+    raw_nc: Option<&KiwiValue>,
+    invalidated: bool,
+    field: &str,
+) -> bool {
+    if let Some(mask) = preserved.and_then(|p| p.node_field_presence.get(&guid)) {
+        return !invalidated && mask.present_fields.contains(field);
+    }
+    raw_nc
+        .and_then(KiwiValue::as_object)
+        .is_some_and(|obj| obj.contains_key(field))
 }
 
 pub(super) fn disambiguate_source_id(
@@ -351,13 +382,9 @@ pub(super) fn plugin_data_from_nc(nc: &KiwiValue) -> Vec<PluginDataRecord> {
     plugins
 }
 
-pub(super) fn extract_plugin_and_shared_data(
+pub(super) fn extract_shared_plugin_data(
     nc: &KiwiValue,
-) -> (
-    Vec<PluginDataRecord>,
-    BTreeMap<String, BTreeMap<String, String>>,
-) {
-    let plugins = plugin_data_from_nc(nc);
+) -> BTreeMap<String, BTreeMap<String, String>> {
     let mut shared: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
 
     if let Some(spd) = nc.field("sharedPluginData") {
@@ -421,24 +448,41 @@ pub(super) fn extract_plugin_and_shared_data(
         }
     }
 
-    (plugins, shared)
+    shared
 }
 
-pub(super) fn plugin_data_to_kiwi(records: &[PluginDataRecord]) -> KiwiValue {
-    let items = records
-        .iter()
-        .map(|r| {
-            let mut m = BTreeMap::new();
-            m.insert(
-                "pluginID".to_owned(),
-                KiwiValue::String(r.plugin_id.clone()),
-            );
-            m.insert("key".to_owned(), KiwiValue::String(r.key.clone()));
-            m.insert("value".to_owned(), KiwiValue::String(r.value.clone()));
-            KiwiValue::Object(m)
-        })
-        .collect();
-    KiwiValue::Array(items)
+pub(super) fn extract_plugin_and_shared_data(
+    nc: &KiwiValue,
+) -> (
+    Vec<PluginDataRecord>,
+    BTreeMap<String, BTreeMap<String, String>>,
+) {
+    (plugin_data_from_nc(nc), extract_shared_plugin_data(nc))
+}
+
+fn push_budgeted_plugin_item(
+    items: &mut Vec<KiwiValue>,
+    plugin_id: &str,
+    key: &str,
+    value: &str,
+    budget: &RequestMemoryBudget,
+    nc_res: &mut MemoryReservation,
+) -> DesignResult<()> {
+    let item_bytes = KIWI_MAP_ENTRY_BASE
+        .saturating_mul(3)
+        .saturating_add("pluginID".len() + "key".len() + "value".len())
+        .saturating_add(plugin_id.len())
+        .saturating_add(key.len())
+        .saturating_add(value.len());
+    reserve_additional(budget, nc_res, item_bytes)?;
+    let mut m = BTreeMap::new();
+    m.insert(
+        "pluginID".to_owned(),
+        KiwiValue::String(plugin_id.to_owned()),
+    );
+    m.insert("key".to_owned(), KiwiValue::String(key.to_owned()));
+    m.insert("value".to_owned(), KiwiValue::String(value.to_owned()));
+    push_budgeted_vec(items, KiwiValue::Object(m), budget, nc_res)
 }
 
 pub(super) fn shared_plugin_data_entries_to_kiwi(
@@ -512,38 +556,83 @@ pub(super) fn shared_plugin_data_for_schema(
     None
 }
 
-pub(super) fn emit_plugin_and_shared_data(
+fn emit_shared_and_plugin_items(
     nc: &mut BTreeMap<String, KiwiValue>,
-    mut plugins: Vec<PluginDataRecord>,
+    mut items: Vec<KiwiValue>,
     shared: Option<&BTreeMap<String, BTreeMap<String, String>>>,
+    raw_nc: Option<&KiwiValue>,
     schema: &KiwiSchema,
-) {
-    if let Some(shared_map) = shared
+    budget: &RequestMemoryBudget,
+    nc_res: &mut MemoryReservation,
+) -> DesignResult<()> {
+    let preserved_raw_shared = if let Some(raw) = raw_nc
+        && let Some(raw_spd) = raw
+            .field("sharedPluginData")
+            .filter(|v| !matches!(v, KiwiValue::Null))
+    {
+        let raw_projected = extract_shared_plugin_data(raw);
+        let unchanged = match shared {
+            Some(m) => *m == raw_projected,
+            None => raw_projected.is_empty(),
+        };
+        if unchanged {
+            reserve_kiwi_entry("sharedPluginData", raw_spd, budget, nc_res)?;
+            nc.insert("sharedPluginData".to_owned(), raw_spd.clone());
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if !preserved_raw_shared
+        && let Some(shared_map) = shared
         && !shared_map.is_empty()
     {
         if let Some(val) = shared_plugin_data_for_schema(shared_map, schema) {
+            reserve_kiwi_entry("sharedPluginData", &val, budget, nc_res)?;
             nc.insert("sharedPluginData".to_owned(), val);
         } else {
             for (ns, kv) in shared_map {
                 let encoded_id = format!("{SHARED_PLUGIN_DATA_PREFIX}{ns}");
                 for (k, v) in kv {
-                    if !plugins
-                        .iter()
-                        .any(|r| r.plugin_id == encoded_id && r.key == *k)
-                    {
-                        plugins.push(PluginDataRecord {
-                            plugin_id: encoded_id.clone(),
-                            key: k.clone(),
-                            value: v.clone(),
-                        });
+                    let exists = items.iter().any(|item| {
+                        item.field("pluginID").and_then(KiwiValue::as_str)
+                            == Some(encoded_id.as_str())
+                            && item.field("key").and_then(KiwiValue::as_str) == Some(k.as_str())
+                    });
+                    if !exists {
+                        push_budgeted_plugin_item(&mut items, &encoded_id, k, v, budget, nc_res)?;
                     }
                 }
             }
         }
     }
-    if !plugins.is_empty() {
-        nc.insert("pluginData".to_owned(), plugin_data_to_kiwi(&plugins));
+    if !items.is_empty() {
+        reserve_additional(
+            budget,
+            nc_res,
+            KIWI_MAP_ENTRY_BASE.saturating_add("pluginData".len()),
+        )?;
+        nc.insert("pluginData".to_owned(), KiwiValue::Array(items));
     }
+    Ok(())
+}
+
+pub(super) fn emit_plugin_and_shared_data(
+    nc: &mut BTreeMap<String, KiwiValue>,
+    plugins: Vec<PluginDataRecord>,
+    shared: Option<&BTreeMap<String, BTreeMap<String, String>>>,
+    raw_nc: Option<&KiwiValue>,
+    schema: &KiwiSchema,
+    budget: &RequestMemoryBudget,
+    nc_res: &mut MemoryReservation,
+) -> DesignResult<()> {
+    let mut items = Vec::new();
+    for r in plugins {
+        push_budgeted_plugin_item(&mut items, &r.plugin_id, &r.key, &r.value, budget, nc_res)?;
+    }
+    emit_shared_and_plugin_items(nc, items, shared, raw_nc, schema, budget, nc_res)
 }
 
 pub(super) fn read_akort_plugin<'a>(records: &'a [PluginDataRecord], key: &str) -> Option<&'a str> {
@@ -553,27 +642,13 @@ pub(super) fn read_akort_plugin<'a>(records: &'a [PluginDataRecord], key: &str) 
         .map(|r| r.value.as_str())
 }
 
-pub(super) fn upsert_akort_plugin(records: &mut Vec<PluginDataRecord>, key: &str, value: String) {
-    if let Some(existing) = records
-        .iter_mut()
-        .find(|r| r.plugin_id == AKORT_PLUGIN_ID && r.key == key)
-    {
-        existing.value = value;
-    } else {
-        records.push(PluginDataRecord {
-            plugin_id: AKORT_PLUGIN_ID.to_owned(),
-            key: key.to_owned(),
-            value,
-        });
-    }
-}
-
 pub(super) fn export_node_base_props(
     nc: &mut BTreeMap<String, KiwiValue>,
     node: &NodeRecord,
     guid: WireGuid,
     is_invalidated: bool,
     preserved: Option<&PreservedFigData>,
+    raw_nc: Option<&KiwiValue>,
 ) {
     let wire_type = match node.kind {
         NodeKind::Document => "DOCUMENT",
@@ -602,27 +677,22 @@ pub(super) fn export_node_base_props(
     }
 
     nc.insert("name".to_owned(), KiwiValue::String(node.name.clone()));
-    if !node.visible || !should_omit_default(preserved, guid, is_invalidated, "visible") {
+    if !node.visible
+        || !should_omit_default_with_raw(preserved, guid, raw_nc, is_invalidated, "visible")
+    {
         nc.insert("visible".to_owned(), KiwiValue::Bool(node.visible));
     }
-    if node.locked
-        || (!is_invalidated
-            && preserved
-                .and_then(|p| p.node_field_presence.get(&guid))
-                .is_some_and(|m| m.present_fields.contains("locked")))
+    if node.locked || field_was_present_with_raw(preserved, guid, raw_nc, is_invalidated, "locked")
     {
         nc.insert("locked".to_owned(), KiwiValue::Bool(node.locked));
     }
     if (node.opacity - 1.0).abs() > 1e-6
-        || !should_omit_default(preserved, guid, is_invalidated, "opacity")
+        || !should_omit_default_with_raw(preserved, guid, raw_nc, is_invalidated, "opacity")
     {
         nc.insert("opacity".to_owned(), KiwiValue::Float(node.opacity));
     }
     if node.blend_mode != BlendMode::PassThrough
-        || (!is_invalidated
-            && preserved
-                .and_then(|p| p.node_field_presence.get(&guid))
-                .is_some_and(|m| m.present_fields.contains("blendMode")))
+        || field_was_present_with_raw(preserved, guid, raw_nc, is_invalidated, "blendMode")
     {
         nc.insert(
             "blendMode".to_owned(),
@@ -632,7 +702,15 @@ pub(super) fn export_node_base_props(
 
     if node.kind != NodeKind::Vector {
         let disabled = !node.clips_content;
-        if !disabled || !should_omit_default(preserved, guid, is_invalidated, "frameMaskDisabled") {
+        if !disabled
+            || !should_omit_default_with_raw(
+                preserved,
+                guid,
+                raw_nc,
+                is_invalidated,
+                "frameMaskDisabled",
+            )
+        {
             nc.insert("frameMaskDisabled".to_owned(), KiwiValue::Bool(disabled));
         }
     }
@@ -685,53 +763,170 @@ pub(super) fn export_node_base_props(
     }
 }
 
+enum ManagedPluginPlan {
+    KeepOriginal,
+    Replace {
+        value: Option<String>,
+        emitted: bool,
+    },
+}
+
+fn overrides_match_preserved(
+    raw_json: &str,
+    node: &NodeRecord,
+    preserved: Option<&PreservedFigData>,
+) -> bool {
+    let Ok(mut parsed) = serde_json::from_str::<Vec<InstanceOverride>>(raw_json) else {
+        return node.instance_overrides.is_empty();
+    };
+    if let Some(wire_to_sha256) = preserved.map(|p| &p.asset_wire_to_sha256) {
+        let resolve = |h: &mut String| *h = resolve_imported_image_hash(h, wire_to_sha256);
+        for ov in &mut parsed {
+            match &mut ov.value {
+                OverrideValue::ImageAsset(h) => resolve(h),
+                OverrideValue::Fills(paints) => {
+                    for paint in paints {
+                        match &mut paint.kind {
+                            PaintKind::Image { asset_hash, .. } => resolve(asset_hash),
+                            PaintKind::Video {
+                                poster_hash: Some(poster),
+                                ..
+                            } => resolve(poster),
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    parsed == node.instance_overrides
+}
+
+fn plan_managed_akort_key(
+    key: &str,
+    existing: &[PluginDataRecord],
+    node: &NodeRecord,
+    preserved: Option<&PreservedFigData>,
+    sha256_to_wire: &BTreeMap<String, String>,
+) -> ManagedPluginPlan {
+    let prev = read_akort_plugin(existing, key);
+    let unchanged = match (key, prev) {
+        (AKORT_SEMANTIC_ID_KEY, Some(p)) => node.source_id == SourceId::new(p).ok(),
+        (AKORT_NODE_KIND_KEY, Some(p)) => match p {
+            "icon" => node.kind == NodeKind::Icon,
+            "image" => node.kind == NodeKind::Image,
+            _ => !matches!(node.kind, NodeKind::Icon | NodeKind::Image),
+        },
+        (AKORT_ICON_NAME_KEY, Some(p)) => node.icon_name.as_deref() == Some(p),
+        (AKORT_IMAGE_ASSET_KEY, Some(p)) => {
+            let imported = preserved.map_or_else(
+                || p.to_ascii_lowercase(),
+                |pr| resolve_imported_image_hash(p, &pr.asset_wire_to_sha256),
+            );
+            node.image_asset.as_deref().is_some_and(|img| {
+                img == imported || resolve_export_image_wire_key(img, sha256_to_wire) == p
+            })
+        }
+        (AKORT_SLOT_NAME_KEY, Some(p)) => node.slot_name.as_deref() == Some(p),
+        (AKORT_OVERRIDES_KEY, Some(p)) => overrides_match_preserved(p, node, preserved),
+        (AKORT_FLIP_KEY, Some(p)) => (p == "xy") == (node.flip_x && node.flip_y),
+        _ => false,
+    };
+    if unchanged {
+        return ManagedPluginPlan::KeepOriginal;
+    }
+    let desired = match key {
+        AKORT_SEMANTIC_ID_KEY => node.source_id.as_ref().map(|sid| sid.as_str().to_owned()),
+        AKORT_NODE_KIND_KEY => match node.kind {
+            NodeKind::Icon => Some("icon".to_owned()),
+            NodeKind::Image => Some("image".to_owned()),
+            _ => None,
+        },
+        AKORT_ICON_NAME_KEY => node.icon_name.clone(),
+        AKORT_IMAGE_ASSET_KEY => node
+            .image_asset
+            .as_deref()
+            .map(|img| resolve_export_image_wire_key(img, sha256_to_wire)),
+        AKORT_SLOT_NAME_KEY => node.slot_name.clone(),
+        AKORT_OVERRIDES_KEY => (!node.instance_overrides.is_empty())
+            .then(|| serde_json::to_string(&node.instance_overrides).ok())
+            .flatten(),
+        AKORT_FLIP_KEY => (node.flip_x && node.flip_y).then(|| "xy".to_owned()),
+        _ => None,
+    };
+    ManagedPluginPlan::Replace {
+        value: desired,
+        emitted: false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn export_node_plugins(
     nc: &mut BTreeMap<String, KiwiValue>,
     node: &NodeRecord,
     guid: WireGuid,
     preserved: Option<&PreservedFigData>,
+    raw_nc: Option<&KiwiValue>,
     sha256_to_wire: &BTreeMap<String, String>,
     schema: &KiwiSchema,
-) {
-    // Preserve all foreign plugin entries verbatim even across edits and invalidations.
-    let mut plugins = preserved
+    budget: &RequestMemoryBudget,
+    nc_res: &mut MemoryReservation,
+) -> DesignResult<()> {
+    let existing = preserved
         .and_then(|p| p.plugin_data.get(&guid))
-        .cloned()
-        .unwrap_or_default();
-    plugins.retain(|r| r.plugin_id != AKORT_PLUGIN_ID);
-    if let Some(sid) = &node.source_id {
-        upsert_akort_plugin(&mut plugins, AKORT_SEMANTIC_ID_KEY, sid.as_str().to_owned());
+        .map_or(&[][..], Vec::as_slice);
+    let mut plans: [ManagedPluginPlan; AKORT_MANAGED_PLUGIN_KEYS.len()] =
+        std::array::from_fn(|i| {
+            plan_managed_akort_key(
+                AKORT_MANAGED_PLUGIN_KEYS[i],
+                existing,
+                node,
+                preserved,
+                sha256_to_wire,
+            )
+        });
+    let mut items = Vec::new();
+    let mut push = |pid: &str, key: &str, val: &str| {
+        push_budgeted_plugin_item(&mut items, pid, key, val, budget, nc_res)
+    };
+    for r in existing {
+        if r.plugin_id == AKORT_PLUGIN_ID
+            && let Some(idx) = AKORT_MANAGED_PLUGIN_KEYS
+                .iter()
+                .position(|&k| k == r.key.as_str())
+        {
+            match &mut plans[idx] {
+                ManagedPluginPlan::KeepOriginal => push(&r.plugin_id, &r.key, &r.value)?,
+                ManagedPluginPlan::Replace { value, emitted } => {
+                    if !*emitted {
+                        *emitted = true;
+                        if let Some(val) = value.as_deref() {
+                            push(AKORT_PLUGIN_ID, &r.key, val)?;
+                        }
+                    }
+                }
+            }
+        } else {
+            push(&r.plugin_id, &r.key, &r.value)?;
+        }
     }
-    if node.kind == NodeKind::Icon {
-        upsert_akort_plugin(&mut plugins, AKORT_NODE_KIND_KEY, "icon".to_owned());
-    } else if node.kind == NodeKind::Image {
-        upsert_akort_plugin(&mut plugins, AKORT_NODE_KIND_KEY, "image".to_owned());
+    for (idx, plan) in plans.iter().enumerate() {
+        if let ManagedPluginPlan::Replace {
+            value: Some(val),
+            emitted: false,
+        } = plan
+        {
+            push(AKORT_PLUGIN_ID, AKORT_MANAGED_PLUGIN_KEYS[idx], val)?;
+        }
     }
-    if let Some(icon) = &node.icon_name {
-        upsert_akort_plugin(&mut plugins, AKORT_ICON_NAME_KEY, icon.clone());
-    }
-    if let Some(img) = &node.image_asset {
-        upsert_akort_plugin(
-            &mut plugins,
-            AKORT_IMAGE_ASSET_KEY,
-            resolve_export_image_wire_key(img, sha256_to_wire),
-        );
-    }
-    if let Some(slot) = &node.slot_name {
-        upsert_akort_plugin(&mut plugins, AKORT_SLOT_NAME_KEY, slot.clone());
-    }
-    if !node.instance_overrides.is_empty()
-        && let Ok(ov_json) = serde_json::to_string(&node.instance_overrides)
-    {
-        upsert_akort_plugin(&mut plugins, AKORT_OVERRIDES_KEY, ov_json);
-    }
-    if node.flip_x && node.flip_y {
-        upsert_akort_plugin(&mut plugins, AKORT_FLIP_KEY, "xy".to_owned());
-    }
-    emit_plugin_and_shared_data(
+    emit_shared_and_plugin_items(
         nc,
-        plugins,
+        items,
         preserved.and_then(|p| p.shared_plugin_data.get(&guid)),
+        raw_nc,
         schema,
-    );
+        budget,
+        nc_res,
+    )
 }

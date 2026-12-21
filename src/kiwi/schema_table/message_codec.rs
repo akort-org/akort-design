@@ -6,7 +6,7 @@ use crate::limits::{DesignLimits, MemoryReservation, RequestMemoryBudget};
 
 pub use super::transcode::{
     SchemaTranscodeError, SchemaTranscodeErrorKind, transcode_value_between_schemas,
-    transcode_value_between_schemas_with_budget,
+    transcode_value_between_schemas_with_budget, try_transcode_value_between_schemas_with_budget,
 };
 use super::{
     KiwiDefKind, KiwiField, KiwiFieldType, KiwiSchema, KiwiValue, MAP_ENTRY_BASE_BYTES,
@@ -245,6 +245,67 @@ pub fn decode_message(
     let budget = RequestMemoryBudget::default();
     let (value, _reservation) = decode_message_with_budget(schema, type_name, bytes, &budget)?;
     Ok(value)
+}
+
+pub fn decode_message_exact_with_limits(
+    schema: &KiwiSchema,
+    type_name: &str,
+    bytes: &[u8],
+    budget: &RequestMemoryBudget,
+    limits: &DesignLimits,
+) -> DesignResult<(KiwiValue, MemoryReservation)> {
+    let mut reader = ByteReader::new(bytes);
+    let mut state = DecodeState::new(budget, limits.max_node_changes)?;
+    state.reserve(std::mem::size_of::<KiwiValue>())?;
+    let value = decode_named(schema, type_name, &mut reader, 0, &mut state)?;
+    if reader.remaining() != 0 {
+        return Err(codec(format!(
+            "trailing {} unread byte(s) after Kiwi `{type_name}`",
+            reader.remaining()
+        )));
+    }
+    Ok((value, state.reservation))
+}
+
+pub fn decode_message_exact_with_budget(
+    schema: &KiwiSchema,
+    type_name: &str,
+    bytes: &[u8],
+    budget: &RequestMemoryBudget,
+) -> DesignResult<(KiwiValue, MemoryReservation)> {
+    decode_message_exact_with_limits(schema, type_name, bytes, budget, &DesignLimits::default())
+}
+
+pub fn decode_message_exact(
+    schema: &KiwiSchema,
+    type_name: &str,
+    bytes: &[u8],
+) -> DesignResult<KiwiValue> {
+    let budget = RequestMemoryBudget::default();
+    let (value, _reservation) =
+        decode_message_exact_with_budget(schema, type_name, bytes, &budget)?;
+    Ok(value)
+}
+
+pub fn decode_field_exact_with_limits(
+    schema: &KiwiSchema,
+    field: &KiwiField,
+    bytes: &[u8],
+    budget: &RequestMemoryBudget,
+    limits: &DesignLimits,
+) -> DesignResult<(KiwiValue, MemoryReservation)> {
+    let mut reader = ByteReader::new(bytes);
+    let mut state = DecodeState::new(budget, limits.max_node_changes)?;
+    state.reserve(std::mem::size_of::<KiwiValue>())?;
+    let value = decode_field(schema, field, &mut reader, 0, &mut state)?;
+    if reader.remaining() != 0 {
+        return Err(codec(format!(
+            "trailing {} unread byte(s) after Kiwi field `{}`",
+            reader.remaining(),
+            field.name
+        )));
+    }
+    Ok((value, state.reservation))
 }
 
 fn var_uint_len(v: u32) -> usize {
@@ -577,4 +638,23 @@ pub fn encode_message_strict_with_budget(
     budget: &RequestMemoryBudget,
 ) -> DesignResult<(Vec<u8>, MemoryReservation)> {
     encode_budgeted(schema, type_name, value, budget, true)
+}
+
+pub fn encode_field_with_budget(
+    schema: &KiwiSchema,
+    field: &KiwiField,
+    value: &KiwiValue,
+    budget: &RequestMemoryBudget,
+) -> DesignResult<(Vec<u8>, MemoryReservation)> {
+    let mut writer = EncodeWriter {
+        w: ByteWriter::new(),
+        budget: Some((budget, budget.try_reserve(0)?)),
+    };
+    encode_field(schema, field, value, &mut writer, 0, false)?;
+    let (_, mut res) = writer
+        .budget
+        .ok_or_else(|| codec("missing budget reservation in budgeted encode"))?;
+    let mut out = writer.w.into_vec();
+    finalize_budgeted_vec(&mut out, 0, budget, &mut res)?;
+    Ok((out, res))
 }

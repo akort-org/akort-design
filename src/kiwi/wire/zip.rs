@@ -20,6 +20,11 @@ const FIXED_DOS_TIME: u16 = 0x0000;
 const FIXED_DOS_DATE: u16 = 0x0021;
 
 pub(crate) const ZIP_EOCD_BYTES: usize = 22;
+const ZIP_ENTRIES_LEAF_BYTES: usize =
+    32 + 11 * (std::mem::size_of::<String>() + std::mem::size_of::<Vec<u8>>());
+const ZIP_ENTRIES_INTERNAL_BYTES: usize =
+    ZIP_ENTRIES_LEAF_BYTES + 12 * std::mem::size_of::<usize>();
+const ZIP_ENTRIES_PER_ENTRY_BYTES: usize = ZIP_ENTRIES_INTERNAL_BYTES.div_ceil(5);
 
 pub(crate) fn zip_entry_framing_bytes(name_len: usize) -> Option<usize> {
     76_usize.checked_add(name_len.checked_mul(2)?)
@@ -267,6 +272,14 @@ pub fn read_zip_archive_with_limits(
             )));
         }
         total_uncompressed = total_uncompressed.saturating_add(payload.len());
+        if !entries.contains_key(&name_owned) {
+            let map_bytes = if entries.is_empty() {
+                ZIP_ENTRIES_INTERNAL_BYTES.saturating_add(ZIP_ENTRIES_PER_ENTRY_BYTES)
+            } else {
+                ZIP_ENTRIES_PER_ENTRY_BYTES
+            };
+            reserve_additional(budget, &mut reservation, map_bytes)?;
+        }
         let name_cap = name_owned.capacity();
         if let Some(prev) = entries.insert(name_owned, payload) {
             let released = prev.capacity().saturating_add(name_cap);
@@ -302,6 +315,7 @@ fn write_zip_archive_inner(
     budget: &RequestMemoryBudget,
     max_entries: usize,
     max_archive_bytes: Option<usize>,
+    max_uncompressed_bytes: Option<usize>,
 ) -> DesignResult<Vec<u8>> {
     if entries.len() > max_entries {
         return Err(DesignError::LimitExceeded {
@@ -352,12 +366,34 @@ fn write_zip_archive_inner(
         }
     }
 
-    let (mut local_total, mut cd_total) = (0_usize, 0_usize);
+    let (mut local_total, mut cd_total, mut total_uncompressed) = (0_usize, 0_usize, 0_usize);
     for (name, entry) in entries {
         validate_zip_entry_name(name)?;
         let name_bytes = name.as_bytes();
         let _ = u16::try_from(name_bytes.len())
             .map_err(|_| codec_err("ZIP entry name exceeds u16::MAX"))?;
+        total_uncompressed = total_uncompressed
+            .checked_add(entry.data.len())
+            .ok_or_else(|| {
+                if let Some(max_uncomp) = max_uncompressed_bytes {
+                    DesignError::LimitExceeded {
+                        limit: "MAX_ZIP_UNCOMPRESSED_BYTES",
+                        actual: u64::MAX,
+                        max: max_uncomp as u64,
+                    }
+                } else {
+                    budget_overflow(budget)
+                }
+            })?;
+        if let Some(max_uncomp) = max_uncompressed_bytes
+            && total_uncompressed > max_uncomp
+        {
+            return Err(DesignError::LimitExceeded {
+                limit: "MAX_ZIP_UNCOMPRESSED_BYTES",
+                actual: total_uncompressed as u64,
+                max: max_uncomp as u64,
+            });
+        }
         let flags = if name.is_ascii() { 0 } else { ZIP_FLAG_UTF8 };
         let crc = crc32fast::hash(&entry.data);
         let (method, payload) = if entry.deflate {
@@ -496,6 +532,7 @@ pub fn write_zip_archive_with_limits(
         budget,
         limits.max_zip_entries,
         Some(limits.max_fig_input_bytes),
+        Some(limits.max_zip_uncompressed_bytes),
     )
 }
 
@@ -504,7 +541,7 @@ pub fn write_zip_archive_with_budget_and_limit(
     budget: &RequestMemoryBudget,
     max_archive_bytes: Option<usize>,
 ) -> DesignResult<Vec<u8>> {
-    write_zip_archive_inner(entries, budget, MAX_ZIP_ENTRIES, max_archive_bytes)
+    write_zip_archive_inner(entries, budget, MAX_ZIP_ENTRIES, max_archive_bytes, None)
 }
 
 pub fn write_zip_archive_with_budget(
@@ -516,4 +553,44 @@ pub fn write_zip_archive_with_budget(
 
 pub fn write_zip_archive(entries: &BTreeMap<String, ZipWriteEntry>) -> DesignResult<Vec<u8>> {
     write_zip_archive_with_budget(entries, &RequestMemoryBudget::default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_zip_archive_with_limits_enforces_max_uncompressed_bytes() {
+        let budget = RequestMemoryBudget::default();
+        let limits = DesignLimits {
+            max_zip_uncompressed_bytes: 1_024,
+            ..DesignLimits::default()
+        };
+        let entries = BTreeMap::from([
+            (
+                "a.bin".to_owned(),
+                ZipWriteEntry {
+                    data: vec![0_u8; 600],
+                    deflate: true,
+                },
+            ),
+            (
+                "b.bin".to_owned(),
+                ZipWriteEntry {
+                    data: vec![0_u8; 500],
+                    deflate: true,
+                },
+            ),
+        ]);
+        let err = write_zip_archive_with_limits(&entries, &budget, &limits).unwrap_err();
+        assert!(matches!(
+            err,
+            DesignError::LimitExceeded {
+                limit: "MAX_ZIP_UNCOMPRESSED_BYTES",
+                actual: 1_100,
+                max: 1_024,
+            }
+        ));
+        assert_eq!(budget.current_bytes(), 0);
+    }
 }

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use base64::Engine as _;
@@ -11,15 +12,17 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    DerivedTextSnapshot, FieldPresenceMask, FontFaceData, FontSpec, LineHeight, PreservedFigData,
-    SavedLayoutGeometry, ShapedText, TextData, WireGuid, normalize_f32,
+    DerivedTextData, DerivedTextGlyph, FontFaceData, FontSpec, LineHeight, PluginDataRecord,
+    PreservedFigData, SavedLayoutGeometry, ShapedGlyphRun, ShapedText, TextData, WireBlobSlice,
+    WireGuid, normalize_f32,
 };
 use crate::kiwi::schema_table::{
-    KiwiFieldType, KiwiSchema, KiwiValue, json_to_kiwi_for_field, json_to_kiwi_for_type,
-    kiwi_to_json,
+    KiwiFieldType, KiwiSchema, KiwiValue, decode_field_exact_with_limits,
+    encode_message_with_budget,
 };
+use crate::kiwi::stream::{WireMessageSplicer, WireStoreReader};
 use crate::kiwi::wire::reserve_additional;
-use crate::limits::{MemoryReservation, RequestMemoryBudget};
+use crate::limits::{DesignLimits, MemoryReservation, RequestMemoryBudget};
 
 use super::text::font_name_to_kiwi;
 use super::utf::{
@@ -28,297 +31,178 @@ use super::utf::{
 };
 use super::{INVALIDATED_STALE_UNMODELED_FIELDS, MODELED_NODE_CHANGE_FIELDS};
 
+fn codec(msg: impl Into<String>) -> DesignError {
+    DesignError::Codec(msg.into())
+}
+
+fn limit_err(limit: &'static str, actual: u64, max: u64) -> DesignError {
+    DesignError::LimitExceeded { limit, actual, max }
+}
+
+fn to_blob_u32(idx: usize) -> DesignResult<u32> {
+    u32::try_from(idx).map_err(|_| codec("blob index exceeds u32::MAX"))
+}
+
+fn kv_map<const N: usize>(entries: [(&str, KiwiValue); N]) -> BTreeMap<String, KiwiValue> {
+    entries
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v))
+        .collect()
+}
+
 pub(super) fn push_budgeted_vec<T>(
     vec: &mut Vec<T>,
     value: T,
-    budget: &RequestMemoryBudget,
+    b: &RequestMemoryBudget,
     res: &mut MemoryReservation,
 ) -> DesignResult<()> {
-    let limit_overflow = || DesignError::LimitExceeded {
-        limit: "MAX_PEAK_REQUEST_BYTES",
-        actual: u64::MAX,
-        max: budget.limit_bytes() as u64,
-    };
-    let old_cap = vec.capacity();
-    if vec.len() == old_cap {
-        let next_cap = if old_cap == 0 {
+    let ovf = || limit_err("MAX_PEAK_REQUEST_BYTES", u64::MAX, b.limit_bytes() as u64);
+    let old = vec.capacity();
+    if vec.len() == old {
+        let next = if old == 0 {
             4
         } else {
-            old_cap.checked_mul(2).ok_or_else(limit_overflow)?
+            old.checked_mul(2).ok_or_else(ovf)?
         };
-        let delta = (next_cap - old_cap)
-            .checked_mul(std::mem::size_of::<T>())
-            .ok_or_else(limit_overflow)?;
-        reserve_additional(budget, res, delta)?;
-        vec.reserve_exact(next_cap - vec.len());
-        if vec.capacity() > next_cap {
-            let extra = (vec.capacity() - next_cap)
-                .checked_mul(std::mem::size_of::<T>())
-                .ok_or_else(limit_overflow)?;
-            reserve_additional(budget, res, extra)?;
+        let elem = std::mem::size_of::<T>();
+        let delta = (next - old).checked_mul(elem).ok_or_else(ovf)?;
+        reserve_additional(b, res, delta)?;
+        vec.reserve_exact(next - vec.len());
+        if vec.capacity() > next {
+            let extra = (vec.capacity() - next).checked_mul(elem).ok_or_else(ovf)?;
+            reserve_additional(b, res, extra)?;
         }
     }
     vec.push(value);
     Ok(())
 }
 
+fn alloc_str(s: &str, b: &RequestMemoryBudget, r: &mut MemoryReservation) -> DesignResult<String> {
+    reserve_additional(b, r, s.len())?;
+    let mut out = String::with_capacity(s.len());
+    out.push_str(s);
+    if out.capacity() > s.len() {
+        reserve_additional(b, r, out.capacity() - s.len())?;
+    }
+    Ok(out)
+}
+
 pub(super) fn push_budgeted_rule(
     vec: &mut Vec<String>,
     rule: &str,
-    budget: &RequestMemoryBudget,
-    res: &mut MemoryReservation,
+    b: &RequestMemoryBudget,
+    r: &mut MemoryReservation,
 ) -> DesignResult<()> {
-    reserve_additional(budget, res, rule.len())?;
-    let mut owned = String::with_capacity(rule.len());
-    owned.push_str(rule);
-    if owned.capacity() > rule.len() {
-        reserve_additional(budget, res, owned.capacity() - rule.len())?;
-    }
-    push_budgeted_vec(vec, owned, budget, res)
+    let owned = alloc_str(rule, b, r)?;
+    push_budgeted_vec(vec, owned, b, r)
 }
 
 pub(super) fn push_budgeted_string_pair(
     vec: &mut Vec<(String, u32)>,
     rule: &str,
     bidx: u32,
-    budget: &RequestMemoryBudget,
-    res: &mut MemoryReservation,
+    b: &RequestMemoryBudget,
+    r: &mut MemoryReservation,
 ) -> DesignResult<()> {
-    reserve_additional(budget, res, rule.len())?;
-    let mut owned = String::with_capacity(rule.len());
-    owned.push_str(rule);
-    if owned.capacity() > rule.len() {
-        reserve_additional(budget, res, owned.capacity() - rule.len())?;
-    }
-    push_budgeted_vec(vec, (owned, bidx), budget, res)
+    let owned = alloc_str(rule, b, r)?;
+    push_budgeted_vec(vec, (owned, bidx), b, r)
 }
 
-pub(super) fn estimate_json_bytes(val: &serde_json::Value) -> usize {
-    match val {
-        serde_json::Value::Null | serde_json::Value::Bool(_) => 8,
-        serde_json::Value::Number(_) => 16,
-        serde_json::Value::String(s) => std::mem::size_of::<String>().saturating_add(s.len()),
-        serde_json::Value::Array(items) => std::mem::size_of::<Vec<serde_json::Value>>()
-            .saturating_add(
-                items
-                    .iter()
-                    .map(estimate_json_bytes)
-                    .fold(0_usize, usize::saturating_add),
-            ),
-        serde_json::Value::Object(map) => map.iter().fold(32_usize, |acc, (k, v)| {
-            acc.saturating_add(std::mem::size_of::<String>())
-                .saturating_add(k.len())
-                .saturating_add(estimate_json_bytes(v))
-        }),
+fn decode_base64_budgeted(
+    b64: &str,
+    budget: &RequestMemoryBudget,
+    idx: u32,
+) -> DesignResult<(Vec<u8>, MemoryReservation)> {
+    let est = (b64.len() / 4).saturating_mul(3).saturating_add(3);
+    let mut res = budget.try_reserve(est)?;
+    let bytes = BASE64_STANDARD
+        .decode(b64)
+        .map_err(|e| codec(format!("invalid preserved extra blob {idx} base64: {e}")))?;
+    if bytes.capacity() > est {
+        reserve_additional(budget, &mut res, bytes.capacity() - est)?;
+    } else {
+        res.resize(bytes.capacity())?;
     }
+    Ok((bytes, res))
 }
 
-pub(super) fn estimate_kiwi_json_bytes(val: &KiwiValue) -> usize {
-    match val {
-        KiwiValue::Null | KiwiValue::Bool(_) | KiwiValue::Byte(_) => 8,
-        KiwiValue::Int(_)
-        | KiwiValue::Uint(_)
-        | KiwiValue::Int64(_)
-        | KiwiValue::Uint64(_)
-        | KiwiValue::Float(_) => 16,
-        KiwiValue::String(s) => std::mem::size_of::<String>().saturating_add(s.len()),
-        KiwiValue::Bytes(bytes) => {
-            64_usize.saturating_add(bytes.len().div_ceil(3).saturating_mul(4))
-        }
-        KiwiValue::Enum(name, _) => std::mem::size_of::<String>()
-            .saturating_add(name.len())
-            .saturating_add(16),
-        KiwiValue::Array(items) => std::mem::size_of::<Vec<serde_json::Value>>().saturating_add(
-            items
-                .iter()
-                .map(estimate_kiwi_json_bytes)
-                .fold(0_usize, usize::saturating_add),
-        ),
-        KiwiValue::Object(map) => map.iter().fold(32_usize, |acc, (k, v)| {
-            acc.saturating_add(std::mem::size_of::<String>())
-                .saturating_add(k.len())
-                .saturating_add(estimate_kiwi_json_bytes(v))
-        }),
+pub(crate) fn resolve_preserved_blob_payload<'a>(
+    reader: Option<&'a WireStoreReader>,
+    preserved: &'a PreservedFigData,
+    idx: u32,
+    budget: &RequestMemoryBudget,
+) -> DesignResult<Option<(Cow<'a, [u8]>, MemoryReservation)>> {
+    if let Some(r) = reader
+        && let Some(bytes) = r.blob_payload(&preserved.wire_store, idx)?
+    {
+        return Ok(Some((Cow::Borrowed(bytes), budget.try_reserve(0)?)));
     }
-}
-
-pub(super) fn estimate_kiwi_encoded_bytes(val: &KiwiValue) -> usize {
-    match val {
-        KiwiValue::Null => 0,
-        KiwiValue::Bool(_) | KiwiValue::Byte(_) => 1,
-        KiwiValue::Int(_) | KiwiValue::Uint(_) | KiwiValue::Float(_) | KiwiValue::Enum(_, _) => 5,
-        KiwiValue::Int64(_) | KiwiValue::Uint64(_) => 10,
-        KiwiValue::String(s) => s.len().saturating_add(1),
-        KiwiValue::Bytes(bytes) => bytes.len().saturating_add(5),
-        KiwiValue::Array(items) => 5_usize.saturating_add(
-            items
-                .iter()
-                .map(estimate_kiwi_encoded_bytes)
-                .fold(0_usize, usize::saturating_add),
-        ),
-        KiwiValue::Object(map) => 1_usize.saturating_add(map.values().fold(0_usize, |acc, v| {
-            acc.saturating_add(2)
-                .saturating_add(estimate_kiwi_encoded_bytes(v))
-        })),
-    }
-}
-
-pub(super) fn push_raw_node_change(
-    map: &mut BTreeMap<WireGuid, serde_json::Value>,
-    guid: WireGuid,
-    raw_json: serde_json::Value,
-) {
-    match map.entry(guid) {
-        std::collections::btree_map::Entry::Vacant(e) => {
-            e.insert(raw_json);
-        }
-        std::collections::btree_map::Entry::Occupied(mut e) => {
-            let slot = e.get_mut();
-            if let serde_json::Value::Array(arr) = slot {
-                arr.push(raw_json);
-            } else {
-                let first = std::mem::replace(slot, serde_json::Value::Null);
-                *slot = serde_json::Value::Array(vec![first, raw_json]);
-            }
-        }
-    }
-}
-
-pub(super) fn raw_nc_records(val: &serde_json::Value) -> Vec<&serde_json::Value> {
-    match val {
-        serde_json::Value::Array(arr) => arr.iter().collect(),
-        serde_json::Value::Object(_) => vec![val],
-        _ => Vec::new(),
-    }
-}
-
-pub(super) fn primary_raw_nc(val: &serde_json::Value) -> Option<&serde_json::Value> {
-    match val {
-        serde_json::Value::Object(_) => Some(val),
-        serde_json::Value::Array(arr) => arr
-            .iter()
-            .rev()
-            .find(|v| v.get("phase").and_then(serde_json::Value::as_str) != Some("REMOVED"))
-            .or_else(|| arr.last()),
-        _ => None,
-    }
-}
-
-pub(super) fn emit_raw_records_for_guid(
-    schema: &KiwiSchema,
-    preserved: Option<&PreservedFigData>,
-    guid: WireGuid,
-    primary_nc: KiwiValue,
-    out: &mut Vec<KiwiValue>,
-) {
-    let Some(serde_json::Value::Array(arr)) = preserved.and_then(|p| p.raw_node_changes.get(&guid))
-    else {
-        out.push(primary_nc);
-        return;
+    let Some(raw_ref) = preserved.extra_blobs.get(&idx) else {
+        return Ok(None);
     };
-    if arr.is_empty() {
-        out.push(primary_nc);
-        return;
-    }
-    let primary_idx = arr
-        .iter()
-        .rposition(|v| v.get("phase").and_then(serde_json::Value::as_str) != Some("REMOVED"))
-        .unwrap_or(arr.len() - 1);
-    let mut primary_slot = Some(primary_nc);
-    for (idx, rec_json) in arr.iter().enumerate() {
-        if idx == primary_idx {
-            if let Some(pnc) = primary_slot.take() {
-                out.push(pnc);
+    let (bytes, res) = decode_base64_budgeted(&raw_ref.bytes_b64, budget, idx)?;
+    Ok(Some((Cow::Owned(bytes), res)))
+}
+
+pub(super) fn extract_derived_text_data(
+    schema: &KiwiSchema,
+    dt_val: &KiwiValue,
+    budget: &RequestMemoryBudget,
+) -> DesignResult<(DerivedTextData, MemoryReservation)> {
+    let type_name = schema
+        .field_of("NodeChange", "derivedTextData")
+        .and_then(|f| match f.field_type.as_ref() {
+            Some(KiwiFieldType::Named(name)) => Some(name.as_str()),
+            _ => None,
+        })
+        .unwrap_or("DerivedTextData");
+    let (raw_kiwi_bytes, mut res) = encode_message_with_budget(schema, type_name, dt_val, budget)?;
+    let (mut glyphs, mut glyph_blobs, mut seen) = (Vec::new(), Vec::new(), BTreeSet::new());
+    if let Some(glyph_arr) = dt_val.field("glyphs").and_then(KiwiValue::as_array) {
+        for g in glyph_arr {
+            let Some(commands_blob) = g.field("commandsBlob").and_then(KiwiValue::as_u32) else {
+                continue;
+            };
+            if seen.insert(commands_blob) {
+                push_budgeted_vec(&mut glyph_blobs, commands_blob, budget, &mut res)?;
             }
-        } else if let Ok(companion) = json_to_kiwi_for_type(
-            schema,
-            &KiwiFieldType::Named("NodeChange".to_owned()),
-            rec_json,
-            0,
-        ) {
-            out.push(companion);
+            let pos = g.field("position");
+            let f32_f = |k| g.field(k).and_then(KiwiValue::as_f32).unwrap_or(0.0);
+            let glyph = DerivedTextGlyph {
+                commands_blob,
+                position_x: pos.and_then(|p| p.field("x")).and_then(KiwiValue::as_f32),
+                position_y: pos.and_then(|p| p.field("y")).and_then(KiwiValue::as_f32),
+                rotation: f32_f("rotation"),
+                font_size: f32_f("fontSize"),
+                first_character: g.field("firstCharacter").and_then(KiwiValue::as_u32),
+            };
+            push_budgeted_vec(&mut glyphs, glyph, budget, &mut res)?;
         }
     }
-    if let Some(pnc) = primary_slot {
-        out.push(pnc);
-    }
+    let dt = DerivedTextData {
+        glyphs,
+        glyph_blobs,
+        raw_kiwi_bytes,
+    };
+    Ok((dt, res))
 }
 
 pub(super) fn capture_preserved_fields(
+    schema: &KiwiSchema,
     nc: &KiwiValue,
     guid: WireGuid,
     preserved: &mut PreservedFigData,
     budget: &RequestMemoryBudget,
-    reservation: &mut MemoryReservation,
+    res: &mut MemoryReservation,
 ) -> DesignResult<()> {
     let Some(obj) = nc.as_object() else {
         return Ok(());
     };
-    if !preserved.raw_node_changes.contains_key(&guid) {
-        let pre_est = estimate_kiwi_json_bytes(nc);
-        reserve_additional(budget, reservation, pre_est)?;
-        let raw_json = kiwi_to_json(nc);
-        let actual = estimate_json_bytes(&raw_json);
-        if actual > pre_est {
-            reserve_additional(budget, reservation, actual - pre_est)?;
-        }
-        push_raw_node_change(&mut preserved.raw_node_changes, guid, raw_json);
-    }
-    let modeled_set: BTreeSet<&str> = MODELED_NODE_CHANGE_FIELDS.iter().copied().collect();
-    let mut present_fields = BTreeSet::new();
-    let mut unmodeled = BTreeMap::new();
-    for (k, v) in obj {
-        present_fields.insert(k.clone());
-        if !modeled_set.contains(k.as_str()) {
-            let pre_est = k.len().saturating_add(estimate_kiwi_json_bytes(v));
-            reserve_additional(budget, reservation, pre_est)?;
-            let jv = kiwi_to_json(v);
-            let actual = k.len().saturating_add(estimate_json_bytes(&jv));
-            if actual > pre_est {
-                reserve_additional(budget, reservation, actual - pre_est)?;
-            }
-            unmodeled.insert(k.clone(), jv);
-        }
-    }
-    let mut omitted_fields = BTreeSet::new();
-    for &field in MODELED_NODE_CHANGE_FIELDS {
-        if !present_fields.contains(field) {
-            omitted_fields.insert(field.to_owned());
-        }
-    }
-    preserved.node_field_presence.insert(
-        guid,
-        FieldPresenceMask {
-            present_fields,
-            omitted_fields,
-        },
-    );
-    if !unmodeled.is_empty() {
-        preserved.node_unmodeled_fields.insert(guid, unmodeled);
-    }
     if let Some(dt) = obj.get("derivedTextData") {
-        let mut glyph_blobs = Vec::new();
-        if let Some(glyphs) = dt.field("glyphs").and_then(KiwiValue::as_array) {
-            for g in glyphs {
-                if let Some(idx) = g.field("commandsBlob").and_then(KiwiValue::as_u32) {
-                    glyph_blobs.push(idx);
-                }
-            }
-        }
-        let pre_est = estimate_kiwi_json_bytes(dt);
-        reserve_additional(budget, reservation, pre_est)?;
-        let dt_json = kiwi_to_json(dt);
-        let actual = estimate_json_bytes(&dt_json);
-        if actual > pre_est {
-            reserve_additional(budget, reservation, actual - pre_est)?;
-        }
-        preserved.derived_text.insert(
-            guid,
-            DerivedTextSnapshot {
-                raw_json: dt_json,
-                glyph_blobs,
-            },
-        );
+        let (dt_data, dt_res) = extract_derived_text_data(schema, dt, budget)?;
+        res.absorb(dt_res);
+        reserve_additional(budget, res, 128)?;
+        preserved.derived_text.insert(guid, dt_data);
     }
     if obj.contains_key("size") || obj.contains_key("transform") {
         let (size_x, size_y) = obj
@@ -329,86 +213,198 @@ pub(super) fn capture_preserved_fields(
             .get("transform")
             .and_then(matrix_from_kiwi)
             .unwrap_or_default();
-        preserved.saved_geometry.insert(
-            guid,
-            SavedLayoutGeometry {
-                size_x,
-                size_y,
-                transform,
-            },
-        );
+        reserve_additional(budget, res, 64)?;
+        let geom = SavedLayoutGeometry {
+            size_x,
+            size_y,
+            transform,
+        };
+        preserved.saved_geometry.insert(guid, geom);
     }
     let (plugins, shared) = extract_plugin_and_shared_data(nc);
     if !plugins.is_empty() {
+        let base = 48 + plugins.capacity() * std::mem::size_of::<PluginDataRecord>();
+        let est = plugins.iter().fold(base, |a, r| {
+            a + r.plugin_id.capacity() + r.key.capacity() + r.value.capacity() + 72
+        });
+        reserve_additional(budget, res, est)?;
         preserved.plugin_data.insert(guid, plugins);
     }
     if !shared.is_empty() {
+        let est = shared.iter().fold(64_usize, |acc, (ns, entries)| {
+            let e = entries
+                .iter()
+                .fold(64, |a, (k, v)| a + k.capacity() + v.capacity() + 96);
+            acc + ns.capacity() + 64 + e
+        });
+        reserve_additional(budget, res, est)?;
         preserved.shared_plugin_data.insert(guid, shared);
     }
     Ok(())
 }
 
-pub(super) fn apply_preserved_unmodeled(
-    map: &mut BTreeMap<String, KiwiValue>,
-    preserved: Option<&PreservedFigData>,
-    guid: WireGuid,
+pub(super) fn estimate_kiwi_value_bytes(val: &KiwiValue) -> usize {
+    match val {
+        KiwiValue::Null
+        | KiwiValue::Bool(_)
+        | KiwiValue::Byte(_)
+        | KiwiValue::Int(_)
+        | KiwiValue::Uint(_)
+        | KiwiValue::Int64(_)
+        | KiwiValue::Uint64(_)
+        | KiwiValue::Float(_) => 0,
+        KiwiValue::String(s) | KiwiValue::Enum(s, _) => s.len(),
+        KiwiValue::Bytes(b) => b.len(),
+        KiwiValue::Array(items) => items.iter().fold(
+            items.len().saturating_mul(std::mem::size_of::<KiwiValue>()),
+            |acc, item| acc.saturating_add(estimate_kiwi_value_bytes(item)),
+        ),
+        KiwiValue::Object(map) => {
+            let entry = std::mem::size_of::<String>()
+                .saturating_add(std::mem::size_of::<KiwiValue>())
+                .saturating_add(32);
+            map.iter().fold(0_usize, |acc, (k, v)| {
+                acc.saturating_add(entry)
+                    .saturating_add(k.len())
+                    .saturating_add(estimate_kiwi_value_bytes(v))
+            })
+        }
+    }
+}
+
+pub(super) fn reserve_kiwi_entry(
+    field_name: &str,
+    val: &KiwiValue,
+    budget: &RequestMemoryBudget,
+    nc_res: &mut MemoryReservation,
+) -> DesignResult<()> {
+    let entry_base = std::mem::size_of::<String>()
+        .saturating_add(std::mem::size_of::<KiwiValue>())
+        .saturating_add(32);
+    let bytes = entry_base
+        .saturating_add(field_name.len())
+        .saturating_add(estimate_kiwi_value_bytes(val));
+    reserve_additional(budget, nc_res, bytes)
+}
+
+pub(super) fn apply_raw_unmodeled_fields(
+    raw_nc: Option<&KiwiValue>,
     invalidated: bool,
-    schema: &KiwiSchema,
-) {
-    let Some(unmodeled) = preserved.and_then(|p| p.node_unmodeled_fields.get(&guid)) else {
-        return;
+    nc_obj: &mut BTreeMap<String, KiwiValue>,
+    budget: &RequestMemoryBudget,
+    nc_res: &mut MemoryReservation,
+) -> DesignResult<()> {
+    let Some(raw_obj) = raw_nc.and_then(KiwiValue::as_object) else {
+        return Ok(());
     };
-    for (field_name, json_val) in unmodeled {
-        if map.contains_key(field_name)
+    for (field_name, val) in raw_obj {
+        if MODELED_NODE_CHANGE_FIELDS.contains(&field_name.as_str())
+            || nc_obj.contains_key(field_name)
             || (invalidated && INVALIDATED_STALE_UNMODELED_FIELDS.contains(&field_name.as_str()))
         {
             continue;
         }
-        if let Some(field) = schema.field_of("NodeChange", field_name)
-            && let Ok(val) = json_to_kiwi_for_field(schema, field, json_val)
+        reserve_kiwi_entry(field_name, val, budget, nc_res)?;
+        nc_obj.insert(field_name.clone(), val.clone());
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn apply_preserved_unmodeled(
+    schema: &KiwiSchema,
+    preserved: Option<&PreservedFigData>,
+    guid: WireGuid,
+    invalidated: bool,
+    nc_obj: &mut BTreeMap<String, KiwiValue>,
+    budget: &RequestMemoryBudget,
+    limits: &DesignLimits,
+    nc_res: &mut MemoryReservation,
+) -> DesignResult<()> {
+    let Some(unmodeled) = preserved.and_then(|p| p.node_unmodeled_fields.get(&guid)) else {
+        return Ok(());
+    };
+    let entry_base = std::mem::size_of::<String>()
+        .saturating_add(std::mem::size_of::<KiwiValue>())
+        .saturating_add(32);
+    for (field_name, raw_field) in unmodeled {
+        if nc_obj.contains_key(field_name)
+            || (invalidated && INVALIDATED_STALE_UNMODELED_FIELDS.contains(&field_name.as_str()))
         {
-            map.insert(field_name.clone(), val);
+            continue;
+        }
+        if let Some(field) = schema.field_of("NodeChange", field_name) {
+            let (val, field_res) = decode_field_exact_with_limits(
+                schema,
+                field,
+                &raw_field.kiwi_bytes,
+                budget,
+                limits,
+            )?;
+            nc_res.absorb(field_res);
+            reserve_additional(budget, nc_res, entry_base.saturating_add(field_name.len()))?;
+            nc_obj.insert(field_name.clone(), val);
         }
     }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum BlobBytesLookup<'b> {
-    Raw(&'b [&'b [u8]]),
-    Owned(&'b [Vec<u8>]),
+pub(super) enum BlobBytesLookup<'a> {
+    WireSlices {
+        raw: &'a [u8],
+        blob_slices: &'a [WireBlobSlice],
+    },
+    Reader {
+        reader: Option<&'a WireStoreReader>,
+        preserved: &'a PreservedFigData,
+    },
+    Table(&'a BlobTable<'a>),
 }
 
-impl<'b> BlobBytesLookup<'b> {
-    pub(super) fn get(&self, idx: usize) -> Option<&'b [u8]> {
-        match self {
-            Self::Raw(slice) => slice.get(idx).copied(),
-            Self::Owned(slice) => slice.get(idx).map(Vec::as_slice),
+impl<'a> BlobBytesLookup<'a> {
+    pub(super) fn get_payload(
+        &self,
+        idx: u32,
+        budget: &RequestMemoryBudget,
+    ) -> DesignResult<Option<(Cow<'a, [u8]>, MemoryReservation)>> {
+        match *self {
+            Self::WireSlices { raw, blob_slices } => {
+                let Some(s) = usize::try_from(idx).ok().and_then(|i| blob_slices.get(i)) else {
+                    return Ok(None);
+                };
+                let r = s
+                    .payload_range
+                    .as_range()
+                    .ok_or_else(|| codec("wire blob payload range overflow"))?;
+                let bytes = raw
+                    .get(r)
+                    .ok_or_else(|| codec("wire blob payload range out of bounds"))?;
+                Ok(Some((Cow::Borrowed(bytes), budget.try_reserve(0)?)))
+            }
+            Self::Reader { reader, preserved } => {
+                resolve_preserved_blob_payload(reader, preserved, idx, budget)
+            }
+            Self::Table(table) => table.get_payload_with_reservation(idx, budget),
         }
     }
 }
 
+#[derive(Default)]
 pub(super) struct GuidAllocator {
     used: BTreeSet<WireGuid>,
 }
 
 impl GuidAllocator {
     pub(super) fn new() -> Self {
-        Self {
-            used: BTreeSet::new(),
-        }
+        Self::default()
     }
-
     pub(super) fn reserve(&mut self, guid: WireGuid) {
         self.used.insert(guid);
     }
-
     pub(super) fn alloc_deterministic(&mut self, key: &str, session_id: u32) -> WireGuid {
-        let digest = Sha256::digest(key.as_bytes());
-        let mut local_id =
-            u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]]) & 0x7fff_ffff;
-        if local_id == 0 {
-            local_id = 1;
-        }
+        let d = Sha256::digest(key.as_bytes());
+        let mut local_id = (u32::from_le_bytes([d[0], d[1], d[2], d[3]]) & 0x7fff_ffff).max(1);
         loop {
             let candidate = WireGuid::new(session_id, local_id);
             if self.used.insert(candidate) {
@@ -422,117 +418,193 @@ impl GuidAllocator {
     }
 }
 
-pub(super) struct BlobTable {
-    pub(super) blobs: Vec<Vec<u8>>,
+pub(super) struct BlobTable<'a> {
+    preserved: Option<&'a PreservedFigData>,
+    reader: Option<&'a WireStoreReader>,
+    preserved_count: usize,
+    base_count: usize,
+    appended_blobs: Vec<Vec<u8>>,
     by_hash: BTreeMap<String, u32>,
-    max_node_changes: usize,
+    budget: &'a RequestMemoryBudget,
+    reservation: MemoryReservation,
+    max_blobs: usize,
 }
 
-impl BlobTable {
+impl<'a> BlobTable<'a> {
     pub(super) fn new(
-        preserved: Option<&PreservedFigData>,
-        budget: &RequestMemoryBudget,
-        max_node_changes: usize,
-    ) -> DesignResult<(Self, MemoryReservation)> {
-        let mut blobs = Vec::new();
-        let mut by_hash = BTreeMap::new();
-        let mut reservation = budget.try_reserve(0)?;
-        if let Some(p) = preserved
-            && !p.blobs.is_empty()
-        {
-            let max_idx = *p.blobs.keys().next_back().unwrap_or(&0) as usize;
-            let len = max_idx.checked_add(1).ok_or(DesignError::LimitExceeded {
-                limit: "MAX_NODE_CHANGES",
-                actual: u64::MAX,
-                max: max_node_changes as u64,
-            })?;
-            if len > max_node_changes {
-                return Err(DesignError::LimitExceeded {
-                    limit: "MAX_NODE_CHANGES",
-                    actual: len as u64,
-                    max: max_node_changes as u64,
-                });
-            }
-            let table_bytes = len.checked_mul(std::mem::size_of::<Vec<u8>>()).ok_or(
-                DesignError::LimitExceeded {
-                    limit: "MAX_PEAK_REQUEST_BYTES",
-                    actual: u64::MAX,
-                    max: budget.limit_bytes() as u64,
-                },
-            )?;
-            reserve_additional(budget, &mut reservation, table_bytes)?;
-            blobs.resize_with(len, Vec::new);
-            for (&idx, raw_ref) in &p.blobs {
-                let est_decoded = (raw_ref.bytes_b64.len() / 4)
-                    .saturating_mul(3)
-                    .saturating_add(3);
-                if est_decoded > budget.remaining_bytes() {
-                    return Err(DesignError::LimitExceeded {
-                        limit: "MAX_PEAK_REQUEST_BYTES",
-                        actual: budget.current_bytes().saturating_add(est_decoded) as u64,
-                        max: budget.limit_bytes() as u64,
-                    });
+        preserved: Option<&'a PreservedFigData>,
+        reader: Option<&'a WireStoreReader>,
+        budget: &'a RequestMemoryBudget,
+        max_blobs: usize,
+    ) -> DesignResult<Self> {
+        let (mut reservation, mut by_hash) = (budget.try_reserve(0)?, BTreeMap::new());
+        let preserved_count = preserved.map_or(0, |p| p.wire_store.blob_count());
+        if preserved_count > 0 && reader.is_none() {
+            return Err(codec("missing WireStoreReader for wire_store blobs"));
+        }
+        let extra_end = match preserved.and_then(|p| p.extra_blobs.keys().next_back()) {
+            Some(&m) => (m as usize)
+                .checked_add(1)
+                .ok_or_else(|| limit_err("MAX_NODE_CHANGES", u64::MAX, max_blobs as u64))?,
+            None => 0,
+        };
+        let base_count = preserved_count.max(extra_end);
+        if base_count > max_blobs {
+            return Err(limit_err(
+                "MAX_NODE_CHANGES",
+                base_count as u64,
+                max_blobs as u64,
+            ));
+        }
+        if let Some(p) = preserved {
+            if let Some(r) = reader {
+                for idx in 0..preserved_count {
+                    let u = to_blob_u32(idx)?;
+                    let bytes = r
+                        .blob_payload(&p.wire_store, u)?
+                        .ok_or_else(|| codec(format!("missing blob payload {u}")))?;
+                    insert_hash(&mut by_hash, sha256_hex(bytes), u, budget, &mut reservation)?;
                 }
-                let bytes = BASE64_STANDARD.decode(&raw_ref.bytes_b64).map_err(|err| {
-                    DesignError::Codec(format!("invalid preserved blob base64: {err}"))
-                })?;
-                reserve_additional(budget, &mut reservation, bytes.len())?;
-                let hash = sha256_hex(&bytes);
-                by_hash.entry(hash).or_insert(idx);
-                blobs[idx as usize] = bytes;
+            }
+            for (&idx, raw) in &p.extra_blobs {
+                if (idx as usize) < preserved_count {
+                    continue;
+                }
+                let hash = if !raw.sha256.is_empty() {
+                    raw.sha256.to_ascii_lowercase()
+                } else {
+                    let (dec, tmp) = decode_base64_budgeted(&raw.bytes_b64, budget, idx)?;
+                    let h = sha256_hex(&dec);
+                    drop((dec, tmp));
+                    h
+                };
+                insert_hash(&mut by_hash, hash, idx, budget, &mut reservation)?;
             }
         }
-        Ok((
-            Self {
-                blobs,
-                by_hash,
-                max_node_changes,
-            },
+        Ok(Self {
+            preserved,
+            reader,
+            preserved_count,
+            base_count,
+            appended_blobs: Vec::new(),
+            by_hash,
+            budget,
             reservation,
-        ))
+            max_blobs,
+        })
     }
 
-    pub(super) fn add(
-        &mut self,
-        bytes: Vec<u8>,
-        budget: &RequestMemoryBudget,
-        reservation: &mut MemoryReservation,
-    ) -> DesignResult<u32> {
+    pub(super) fn len(&self) -> usize {
+        self.base_count.saturating_add(self.appended_blobs.len())
+    }
+    pub(super) fn intern(&mut self, bytes: Vec<u8>) -> DesignResult<u32> {
         let hash = sha256_hex(&bytes);
         if let Some(&idx) = self.by_hash.get(&hash) {
             return Ok(idx);
         }
-        if self.blobs.len() >= self.max_node_changes {
-            return Err(DesignError::LimitExceeded {
-                limit: "MAX_NODE_CHANGES",
-                actual: self.blobs.len().saturating_add(1) as u64,
-                max: self.max_node_changes as u64,
-            });
+        let total = self.len();
+        if total >= self.max_blobs {
+            return Err(limit_err(
+                "MAX_NODE_CHANGES",
+                (total + 1) as u64,
+                self.max_blobs as u64,
+            ));
         }
-        reserve_additional(
-            budget,
-            reservation,
-            bytes.len().saturating_add(std::mem::size_of::<Vec<u8>>()),
+        let idx = to_blob_u32(total)?;
+        let delta = bytes
+            .capacity()
+            .saturating_add(std::mem::size_of::<Vec<u8>>());
+        reserve_additional(self.budget, &mut self.reservation, delta)?;
+        insert_hash(
+            &mut self.by_hash,
+            hash,
+            idx,
+            self.budget,
+            &mut self.reservation,
         )?;
-        let idx = u32::try_from(self.blobs.len())
-            .map_err(|_| DesignError::Codec("blob table index exceeds u32::MAX".to_owned()))?;
-        self.by_hash.insert(hash, idx);
-        self.blobs.push(bytes);
+        self.appended_blobs.push(bytes);
         Ok(idx)
     }
-
-    pub(super) fn into_kiwi_array(self) -> KiwiValue {
-        let items = self
-            .blobs
-            .into_iter()
-            .map(|bytes| {
-                let mut obj = BTreeMap::new();
-                obj.insert("bytes".to_owned(), KiwiValue::Bytes(bytes));
-                KiwiValue::Object(obj)
-            })
-            .collect();
-        KiwiValue::Array(items)
+    pub(super) fn get_payload_with_reservation(
+        &self,
+        idx: u32,
+        budget: &RequestMemoryBudget,
+    ) -> DesignResult<Option<(Cow<'_, [u8]>, MemoryReservation)>> {
+        let i = idx as usize;
+        if i < self.preserved_count {
+            let Some((p, r)) = self.preserved.zip(self.reader) else {
+                return Ok(None);
+            };
+            return r
+                .blob_payload(&p.wire_store, idx)?
+                .map(|b| Ok((Cow::Borrowed(b), budget.try_reserve(0)?)))
+                .transpose();
+        }
+        if i < self.base_count {
+            return match self.preserved.and_then(|p| p.extra_blobs.get(&idx)) {
+                Some(raw) => {
+                    let (bytes, res) = decode_base64_budgeted(&raw.bytes_b64, budget, idx)?;
+                    Ok(Some((Cow::Owned(bytes), res)))
+                }
+                None => Ok(Some((Cow::Borrowed(&[]), budget.try_reserve(0)?))),
+            };
+        }
+        self.appended_blobs
+            .get(i - self.base_count)
+            .map(|b| Ok((Cow::Borrowed(b.as_slice()), budget.try_reserve(0)?)))
+            .transpose()
     }
+
+    pub(super) fn splice_into(
+        &self,
+        schema: &KiwiSchema,
+        splicer: &mut WireMessageSplicer<'_>,
+    ) -> DesignResult<()> {
+        if let Some(p) = self.preserved {
+            if self.preserved_count > 0 {
+                let r = self
+                    .reader
+                    .ok_or_else(|| codec("missing WireStoreReader for wire_store blobs"))?;
+                for idx in 0..self.preserved_count {
+                    let u = to_blob_u32(idx)?;
+                    let e = r
+                        .blob_entry_bytes(&p.wire_store, u)?
+                        .ok_or_else(|| codec(format!("missing blob entry {u}")))?;
+                    splicer.push_blob_entry_raw(e)?;
+                }
+            }
+            for idx in self.preserved_count..self.base_count {
+                let u = to_blob_u32(idx)?;
+                if let Some(raw) = p.extra_blobs.get(&u) {
+                    let (dec, tmp) = decode_base64_budgeted(&raw.bytes_b64, self.budget, u)?;
+                    splicer.push_blob_payload(schema, &dec)?;
+                    drop((dec, tmp));
+                } else {
+                    splicer.push_blob_payload(schema, &[])?;
+                }
+            }
+        }
+        for bytes in &self.appended_blobs {
+            splicer.push_blob_payload(schema, bytes)?;
+        }
+        Ok(())
+    }
+}
+
+fn insert_hash(
+    by_hash: &mut BTreeMap<String, u32>,
+    hash: String,
+    idx: u32,
+    b: &RequestMemoryBudget,
+    res: &mut MemoryReservation,
+) -> DesignResult<()> {
+    if by_hash.contains_key(&hash) {
+        return Ok(());
+    }
+    let base: usize = if by_hash.is_empty() { 736 } else { 96 };
+    reserve_additional(b, res, base.saturating_add(hash.capacity()))?;
+    by_hash.insert(hash, idx);
+    Ok(())
 }
 
 struct KiwiGlyphOutlinePen {
@@ -540,48 +612,93 @@ struct KiwiGlyphOutlinePen {
     has_drawing_cmd: bool,
 }
 
+impl KiwiGlyphOutlinePen {
+    fn push_cmd(&mut self, cmd: u8, drawing: bool, pts: &[(f32, f32)]) {
+        self.has_drawing_cmd |= drawing;
+        self.buf.push(cmd);
+        for &(x, y) in pts {
+            self.buf.extend_from_slice(&normalize_f32(x).to_le_bytes());
+            self.buf.extend_from_slice(&normalize_f32(-y).to_le_bytes());
+        }
+    }
+}
+
 impl OutlinePen for KiwiGlyphOutlinePen {
     fn move_to(&mut self, x: f32, y: f32) {
-        self.buf.push(1);
-        self.buf.extend_from_slice(&normalize_f32(x).to_le_bytes());
-        self.buf.extend_from_slice(&normalize_f32(-y).to_le_bytes());
+        self.push_cmd(1, false, &[(x, y)]);
     }
-
     fn line_to(&mut self, x: f32, y: f32) {
-        self.has_drawing_cmd = true;
-        self.buf.push(2);
-        self.buf.extend_from_slice(&normalize_f32(x).to_le_bytes());
-        self.buf.extend_from_slice(&normalize_f32(-y).to_le_bytes());
+        self.push_cmd(2, true, &[(x, y)]);
     }
-
     fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) {
-        self.has_drawing_cmd = true;
-        self.buf.push(3);
-        self.buf
-            .extend_from_slice(&normalize_f32(cx0).to_le_bytes());
-        self.buf
-            .extend_from_slice(&normalize_f32(-cy0).to_le_bytes());
-        self.buf.extend_from_slice(&normalize_f32(x).to_le_bytes());
-        self.buf.extend_from_slice(&normalize_f32(-y).to_le_bytes());
+        self.push_cmd(3, true, &[(cx0, cy0), (x, y)]);
     }
-
     fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
-        self.has_drawing_cmd = true;
-        self.buf.push(4);
-        self.buf
-            .extend_from_slice(&normalize_f32(cx0).to_le_bytes());
-        self.buf
-            .extend_from_slice(&normalize_f32(-cy0).to_le_bytes());
-        self.buf
-            .extend_from_slice(&normalize_f32(cx1).to_le_bytes());
-        self.buf
-            .extend_from_slice(&normalize_f32(-cy1).to_le_bytes());
-        self.buf.extend_from_slice(&normalize_f32(x).to_le_bytes());
-        self.buf.extend_from_slice(&normalize_f32(-y).to_le_bytes());
+        self.push_cmd(4, true, &[(cx0, cy0), (cx1, cy1), (x, y)]);
     }
-
     fn close(&mut self) {
         self.buf.push(0);
+    }
+}
+
+fn match_run_font_style(text: &TextData, run: &ShapedGlyphRun) -> String {
+    let matches = |f: &FontSpec| {
+        f.family == run.font_family
+            && f.weight == run.font_weight
+            && f.italic == run.font_italic
+            && !f.style.is_empty()
+    };
+    if matches(&text.default_style.font) {
+        return text.default_style.font.style.clone();
+    }
+    text.runs
+        .iter()
+        .find(|r| matches(&r.style.font))
+        .map(|r| r.style.font.style.clone())
+        .unwrap_or_default()
+}
+
+fn font_meta_entry(spec: &FontSpec, face_opt: Option<&FontFaceData>) -> KiwiValue {
+    let style_name = if spec.italic { "ITALIC" } else { "NORMAL" };
+    let mut fm = kv_map([
+        ("key", font_name_to_kiwi(spec)),
+        ("fontLineHeight", KiwiValue::Float(1.2)),
+        ("fontStyle", KiwiValue::enum_named(style_name)),
+        ("fontWeight", KiwiValue::Int(i32::from(spec.weight))),
+    ]);
+    if let Some(face) = face_opt {
+        fm.insert(
+            "fontDigest".to_owned(),
+            KiwiValue::Bytes(Sha256::digest(&face.bytes)[..20].to_vec()),
+        );
+    }
+    KiwiValue::Object(fm)
+}
+
+fn intern_glyph_outline(
+    font_ref: Option<&FontRef<'_>>,
+    weight: u16,
+    font_size: f32,
+    glyph_id: u16,
+    blobs: &mut BlobTable<'_>,
+) -> DesignResult<Option<u32>> {
+    let Some(fr) = font_ref else { return Ok(None) };
+    let Some(outline) = fr.outline_glyphs().get(GlyphId::from(glyph_id)) else {
+        return Ok(None);
+    };
+    let loc = fr.axes().location([
+        (Tag::new(b"wght"), f32::from(weight)),
+        (Tag::new(b"opsz"), font_size),
+    ]);
+    let mut pen = KiwiGlyphOutlinePen {
+        buf: Vec::new(),
+        has_drawing_cmd: false,
+    };
+    let settings = DrawSettings::unhinted(SkrifaSize::new(1.0), &loc);
+    if outline.draw(settings, &mut pen).is_ok() && pen.has_drawing_cmd && !pen.buf.is_empty() {
+        Ok(Some(blobs.intern(pen.buf)?))
+    } else {
+        Ok(None)
     }
 }
 
@@ -589,34 +706,24 @@ pub(super) fn build_derived_text_from_shaped(
     text: &TextData,
     shaped: &ShapedText,
     font_faces: &BTreeMap<String, FontFaceData>,
-    blobs: &mut BlobTable,
-    budget: &RequestMemoryBudget,
-    blobs_reservation: &mut MemoryReservation,
+    blobs: &mut BlobTable<'_>,
 ) -> DesignResult<KiwiValue> {
-    let mut dt = BTreeMap::new();
-    dt.insert(
-        "layoutSize".to_owned(),
-        vector_to_kiwi(shaped.metrics.width, shaped.metrics.height),
-    );
-
     let u16_len = text.content.encode_utf16().count();
     let mut logical_offsets = vec![0.0_f32; u16_len];
-    let mut glyph_blob_cache: BTreeMap<(String, u32, u16, u16), Option<u32>> = BTreeMap::new();
-
-    let mut baselines = Vec::new();
-    let mut glyphs = Vec::new();
-    let mut derived_lines = Vec::new();
+    let mut glyph_cache: BTreeMap<(String, u32, u16, u16), Option<u32>> = BTreeMap::new();
+    let (mut baselines, mut glyphs, mut derived_lines, mut font_meta) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut seen_fonts = BTreeSet::new();
-    let mut font_meta = Vec::new();
 
     // Group shaped runs by quantized line_y so multi-run lines share one Baseline.
-    let mut line_groups: BTreeMap<i64, Vec<&crate::ir::ShapedGlyphRun>> = BTreeMap::new();
+    let mut line_groups: BTreeMap<i64, Vec<&ShapedGlyphRun>> = BTreeMap::new();
     for run in &shaped.runs {
-        let key = (run.line_y * 100.0).round() as i64;
-        line_groups.entry(key).or_default().push(run);
+        line_groups
+            .entry((run.line_y * 100.0).round() as i64)
+            .or_default()
+            .push(run);
     }
-
-    let default_line_height = match text.default_style.line_height {
+    let default_lh = match text.default_style.line_height {
         LineHeight::Pixels(px) => px,
         LineHeight::Percent(pct) => text.default_style.font_size * (pct / 100.0),
         LineHeight::Auto => (text.default_style.font_size * 1.2).max(1.0),
@@ -624,216 +731,116 @@ pub(super) fn build_derived_text_from_shaped(
 
     for runs in line_groups.values() {
         let first_run = runs[0];
-        let mut first_char_u16 = u32::MAX;
-        let mut end_char_u16 = 0_u32;
-        let mut line_x = f32::INFINITY;
-        let mut line_width = 0.0_f32;
+        let (mut first_c, mut end_c) = (u32::MAX, 0_u32);
+        let (mut line_x, mut line_w) = (f32::INFINITY, 0.0_f32);
 
         for run in runs {
             line_x = line_x.min(run.x);
-            line_width += run.width;
+            line_w += run.width;
+            let face = font_faces.get(&run.face_id);
+            let fidx = face
+                .filter(|f| f.face_index != 0)
+                .map_or(run.face_index, |f| f.face_index);
+            let fref = face.and_then(|f| FontRef::from_index(&f.bytes, fidx).ok());
 
-            let face_opt = font_faces.get(&run.face_id);
-            let face_index = face_opt.map_or(run.face_index, |f| {
-                if f.face_index != 0 {
-                    f.face_index
-                } else {
-                    run.face_index
-                }
-            });
-            let font_ref = face_opt.and_then(|f| FontRef::from_index(&f.bytes, face_index).ok());
-            let location_opt = font_ref.as_ref().map(|fr| {
-                fr.axes().location([
-                    (Tag::new(b"wght"), f32::from(run.font_weight)),
-                    (Tag::new(b"opsz"), run.font_size),
-                ])
-            });
-            let outlines_opt = font_ref.as_ref().map(|fr| fr.outline_glyphs());
-
-            let font_key = (
+            let fkey = (
                 run.font_family.clone(),
                 run.font_weight,
                 run.font_italic,
                 run.face_id.clone(),
             );
-            if seen_fonts.insert(font_key) {
-                let matched_style = if run.font_family == text.default_style.font.family
-                    && run.font_weight == text.default_style.font.weight
-                    && run.font_italic == text.default_style.font.italic
-                    && !text.default_style.font.style.is_empty()
-                {
-                    text.default_style.font.style.clone()
-                } else {
-                    text.runs
-                        .iter()
-                        .find(|r| {
-                            r.style.font.family == run.font_family
-                                && r.style.font.weight == run.font_weight
-                                && r.style.font.italic == run.font_italic
-                                && !r.style.font.style.is_empty()
-                        })
-                        .map(|r| r.style.font.style.clone())
-                        .unwrap_or_default()
-                };
+            if seen_fonts.insert(fkey) {
                 let spec = FontSpec {
                     family: run.font_family.clone(),
-                    style: matched_style,
+                    style: match_run_font_style(text, run),
                     weight: run.font_weight,
                     italic: run.font_italic,
                 };
-                let mut fm = BTreeMap::new();
-                fm.insert("key".to_owned(), font_name_to_kiwi(&spec));
-                fm.insert("fontLineHeight".to_owned(), KiwiValue::Float(1.2));
-                if let Some(face) = face_opt {
-                    let digest = Sha256::digest(&face.bytes);
-                    fm.insert(
-                        "fontDigest".to_owned(),
-                        KiwiValue::Bytes(digest[..20].to_vec()),
-                    );
-                }
-                fm.insert(
-                    "fontStyle".to_owned(),
-                    KiwiValue::enum_named(if run.font_italic { "ITALIC" } else { "NORMAL" }),
-                );
-                fm.insert(
-                    "fontWeight".to_owned(),
-                    KiwiValue::Int(i32::from(run.font_weight)),
-                );
-                font_meta.push(KiwiValue::Object(fm));
+                font_meta.push(font_meta_entry(&spec, face));
             }
 
             for g in &run.glyphs {
-                let u16_idx = utf8_offset_to_utf16(&text.content, g.cluster as usize);
-                first_char_u16 = first_char_u16.min(u16_idx as u32);
-                end_char_u16 = end_char_u16.max((u16_idx + 1) as u32);
-                if u16_idx < logical_offsets.len() {
-                    logical_offsets[u16_idx] = (g.x - run.x).max(0.0);
+                let u16_i = utf8_offset_to_utf16(&text.content, g.cluster as usize);
+                first_c = first_c.min(u16_i as u32);
+                end_c = end_c.max((u16_i + 1) as u32);
+                if u16_i < logical_offsets.len() {
+                    logical_offsets[u16_i] = (g.x - run.x).max(0.0);
                 }
-                let advance_em = if run.font_size > 0.0 {
+                let adv = if run.font_size > 0.0 {
                     g.x_advance / run.font_size
                 } else {
                     0.0
                 };
-                let cache_key = (run.face_id.clone(), face_index, run.font_weight, g.glyph_id);
-                let blob_idx_opt = if let Some(&cached) = glyph_blob_cache.get(&cache_key) {
-                    cached
-                } else {
-                    let computed = if let (Some(outlines), Some(location)) =
-                        (outlines_opt.as_ref(), location_opt.as_ref())
-                        && let Some(outline_glyph) = outlines.get(GlyphId::from(g.glyph_id))
-                    {
-                        let mut pen = KiwiGlyphOutlinePen {
-                            buf: Vec::new(),
-                            has_drawing_cmd: false,
-                        };
-                        if outline_glyph
-                            .draw(
-                                DrawSettings::unhinted(SkrifaSize::new(1.0), location),
-                                &mut pen,
-                            )
-                            .is_ok()
-                            && pen.has_drawing_cmd
-                            && !pen.buf.is_empty()
-                        {
-                            Some(blobs.add(pen.buf, budget, blobs_reservation)?)
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
-                    glyph_blob_cache.insert(cache_key, computed);
-                    computed
+                let ckey = (run.face_id.clone(), fidx, run.font_weight, g.glyph_id);
+                let bidx = match glyph_cache.get(&ckey) {
+                    Some(&c) => c,
+                    None => {
+                        let i = intern_glyph_outline(
+                            fref.as_ref(),
+                            run.font_weight,
+                            run.font_size,
+                            g.glyph_id,
+                            blobs,
+                        )?;
+                        glyph_cache.insert(ckey, i);
+                        i
+                    }
                 };
-                let mut gm = BTreeMap::new();
-                if let Some(blob_idx) = blob_idx_opt {
-                    gm.insert("commandsBlob".to_owned(), KiwiValue::Uint(blob_idx));
+                let mut gm = kv_map([
+                    ("position", vector_to_kiwi(g.x, g.y)),
+                    ("fontSize", KiwiValue::Float(run.font_size)),
+                    ("firstCharacter", KiwiValue::Uint(u16_i as u32)),
+                    ("advance", KiwiValue::Float(adv)),
+                    ("rotation", KiwiValue::Float(0.0)),
+                ]);
+                if let Some(b) = bidx {
+                    gm.insert("commandsBlob".to_owned(), KiwiValue::Uint(b));
                 }
-                gm.insert("position".to_owned(), vector_to_kiwi(g.x, g.y));
-                gm.insert("fontSize".to_owned(), KiwiValue::Float(run.font_size));
-                gm.insert("firstCharacter".to_owned(), KiwiValue::Uint(u16_idx as u32));
-                gm.insert("advance".to_owned(), KiwiValue::Float(advance_em));
-                gm.insert("rotation".to_owned(), KiwiValue::Float(0.0));
                 glyphs.push(KiwiValue::Object(gm));
             }
         }
 
-        if first_char_u16 == u32::MAX {
-            first_char_u16 = 0;
-        }
-        if !line_x.is_finite() {
-            line_x = 0.0;
-        }
+        let fc = if first_c == u32::MAX { 0 } else { first_c };
+        let lx = if line_x.is_finite() { line_x } else { 0.0 };
         let ascent = shaped
             .metrics
             .baseline
-            .max(default_line_height - first_run.font_size * 0.2)
+            .max(default_lh - first_run.font_size * 0.2)
             .max(0.0);
-        let mut bm = BTreeMap::new();
-        bm.insert(
-            "position".to_owned(),
-            vector_to_kiwi(line_x, first_run.line_y + ascent),
-        );
-        bm.insert("width".to_owned(), KiwiValue::Float(line_width));
-        bm.insert("lineY".to_owned(), KiwiValue::Float(first_run.line_y));
-        bm.insert(
-            "lineHeight".to_owned(),
-            KiwiValue::Float(default_line_height),
-        );
-        bm.insert("lineAscent".to_owned(), KiwiValue::Float(ascent));
-        bm.insert("firstCharacter".to_owned(), KiwiValue::Uint(first_char_u16));
-        bm.insert(
-            "endCharacter".to_owned(),
-            KiwiValue::Uint(end_char_u16.min(u16_len as u32)),
-        );
-        baselines.push(KiwiValue::Object(bm));
-
-        let mut dl = BTreeMap::new();
-        dl.insert("directionality".to_owned(), KiwiValue::enum_named("LTR"));
+        let ec = end_c.min(u16_len as u32);
+        baselines.push(KiwiValue::Object(kv_map([
+            ("position", vector_to_kiwi(lx, first_run.line_y + ascent)),
+            ("width", KiwiValue::Float(line_w)),
+            ("lineY", KiwiValue::Float(first_run.line_y)),
+            ("lineHeight", KiwiValue::Float(default_lh)),
+            ("lineAscent", KiwiValue::Float(ascent)),
+            ("firstCharacter", KiwiValue::Uint(fc)),
+            ("endCharacter", KiwiValue::Uint(ec)),
+        ])));
+        let dl = kv_map([("directionality", KiwiValue::enum_named("LTR"))]);
         derived_lines.push(KiwiValue::Object(dl));
     }
 
     if font_meta.is_empty() {
-        let mut fm = BTreeMap::new();
-        fm.insert(
-            "key".to_owned(),
-            font_name_to_kiwi(&text.default_style.font),
-        );
-        fm.insert("fontLineHeight".to_owned(), KiwiValue::Float(1.2));
-        fm.insert(
-            "fontStyle".to_owned(),
-            KiwiValue::enum_named(if text.default_style.font.italic {
-                "ITALIC"
-            } else {
-                "NORMAL"
-            }),
-        );
-        fm.insert(
-            "fontWeight".to_owned(),
-            KiwiValue::Int(i32::from(text.default_style.font.weight)),
-        );
-        font_meta.push(KiwiValue::Object(fm));
+        font_meta.push(font_meta_entry(&text.default_style.font, None));
     }
 
-    dt.insert("baselines".to_owned(), KiwiValue::Array(baselines));
-    dt.insert("glyphs".to_owned(), KiwiValue::Array(glyphs));
-    dt.insert("fontMetaData".to_owned(), KiwiValue::Array(font_meta));
-    dt.insert(
-        "truncationStartIndex".to_owned(),
-        KiwiValue::Int(if shaped.truncated { u16_len as i32 } else { -1 }),
-    );
-    dt.insert(
-        "truncatedHeight".to_owned(),
-        KiwiValue::Float(if shaped.truncated {
-            shaped.metrics.height
-        } else {
-            -1.0
-        }),
-    );
-    dt.insert(
-        "logicalIndexToCharacterOffsetMap".to_owned(),
-        KiwiValue::Array(logical_offsets.into_iter().map(KiwiValue::Float).collect()),
-    );
-    dt.insert("derivedLines".to_owned(), KiwiValue::Array(derived_lines));
-    Ok(KiwiValue::Object(dt))
+    let layout_sz = vector_to_kiwi(shaped.metrics.width, shaped.metrics.height);
+    let trunc_i = if shaped.truncated { u16_len as i32 } else { -1 };
+    let trunc_h = if shaped.truncated {
+        shaped.metrics.height
+    } else {
+        -1.0
+    };
+    let offsets = KiwiValue::Array(logical_offsets.into_iter().map(KiwiValue::Float).collect());
+    Ok(KiwiValue::Object(kv_map([
+        ("layoutSize", layout_sz),
+        ("baselines", KiwiValue::Array(baselines)),
+        ("glyphs", KiwiValue::Array(glyphs)),
+        ("fontMetaData", KiwiValue::Array(font_meta)),
+        ("truncationStartIndex", KiwiValue::Int(trunc_i)),
+        ("truncatedHeight", KiwiValue::Float(trunc_h)),
+        ("logicalIndexToCharacterOffsetMap", offsets),
+        ("derivedLines", KiwiValue::Array(derived_lines)),
+    ])))
 }

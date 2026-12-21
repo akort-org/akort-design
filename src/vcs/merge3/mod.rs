@@ -6,6 +6,7 @@ mod node_fields;
 mod order;
 mod preserved_baselines;
 mod preserved_wire;
+mod preserved_wire_store;
 mod resources;
 mod variants;
 
@@ -15,12 +16,16 @@ pub use invariants::{validate_document_invariants, validate_document_invariants_
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::DesignResult;
-use crate::ir::{AkDesignDocument, DiffValue, NodeId, NodeKind, NodeRecord, NodeSummary};
+use crate::ir::{
+    AkDesignDocument, DiffValue, Effect, InstanceOverride, NodeId, NodeKind, NodeRecord,
+    NodeSummary, OverrideValue, PageMeta, Paint, Stroke, TextRun, VariableMode, VariableValue,
+};
+use crate::limits::{DesignLimits, RequestMemoryBudget};
 use crate::vcs::MergeEntityKey;
 use crate::vcs::semantic_diff::collect_ambiguous_source_ids;
 
 use conflict_values::{MergeState, break_reparent_cycles, merge_pages};
-use guid_reconcile::reconcile_wire_guids;
+use guid_reconcile::{reconcile_wire_guids, remap_theirs_branch_blobs};
 use index::{
     EntityOrigin, LogicalParent, MergeDocIndex, MergedNodeEntry, ParentRef, allocate_fresh_node_id,
     build_id_remap, compute_surviving_keys, find_resurrectable_variant_key,
@@ -29,10 +34,7 @@ use index::{
 use node_fields::{clone_node_for_output, merge_three_nodes, node_semantically_equal};
 use order::reconcile_sibling_order_keys;
 use preserved_baselines::merge_provenance;
-use preserved_wire::{
-    PreservedMergeContext, merge_preserved, merge_preserved_blobs_with_remap,
-    remap_theirs_branch_blobs,
-};
+use preserved_wire::{PreservedMergeContext, merge_preserved, merge_preserved_blobs_with_remap};
 use resources::{
     merge_code_connect, merge_collections, merge_styles, preserve_referenced_deleted_pinned_modes,
     preserve_referenced_deleted_styles, preserve_referenced_deleted_tokens,
@@ -43,6 +45,151 @@ pub fn merge_scenes(
     ours: &AkDesignDocument,
     theirs: &AkDesignDocument,
 ) -> DesignResult<MergeResult> {
+    merge_scenes_with_budget_and_limits(
+        base,
+        ours,
+        theirs,
+        &RequestMemoryBudget::default(),
+        &DesignLimits::default(),
+    )
+}
+
+pub fn merge_scenes_with_budget(
+    base: &AkDesignDocument,
+    ours: &AkDesignDocument,
+    theirs: &AkDesignDocument,
+    budget: &RequestMemoryBudget,
+) -> DesignResult<MergeResult> {
+    merge_scenes_with_budget_and_limits(base, ours, theirs, budget, &DesignLimits::default())
+}
+
+fn mb<K, V>(m: &BTreeMap<K, V>) -> usize {
+    let e = std::mem::size_of::<(K, V)>() + 64;
+    usize::from(!m.is_empty()).saturating_mul(640usize.saturating_add(m.len().saturating_mul(e)))
+}
+
+fn estimate_document_clone_bytes(doc: &AkDesignDocument) -> usize {
+    use std::mem::size_of as sz;
+    let opt = |o: &Option<String>| o.as_ref().map_or(0, String::len);
+    let oid = |o: &Option<NodeId>| o.as_ref().map_or(0, |id| id.as_str().len());
+    let nid = |v: &[NodeId]| {
+        std::mem::size_of_val(v) + v.iter().map(|id| id.as_str().len()).sum::<usize>()
+    };
+    let sv = |a: &[String]| std::mem::size_of_val(a) + a.iter().map(String::len).sum::<usize>();
+    let sm = |m: &BTreeMap<String, String>| {
+        m.iter()
+            .fold(mb(m), |a, (k, v)| a.saturating_add(k.len() + v.len()))
+    };
+    let mut t = doc.name.len() + doc.pages.len() * sz::<PageMeta>();
+    let mut add = |x: usize| t = t.saturating_add(x);
+    for p in &doc.pages {
+        add(p.id.as_str().len() + p.name.len() + nid(&p.root_children));
+    }
+    add(mb(&doc.nodes) + mb(&doc.collections) + mb(&doc.styles) + mb(&doc.code_connect));
+    for (id, n) in &doc.nodes {
+        add(id.as_str().len() + n.id.as_str().len() + n.name.len() + n.order_key.len());
+        add(nid(&n.children)
+            + n.source_id.as_ref().map_or(0, |s| s.as_str().len())
+            + oid(&n.parent));
+        add(oid(&n.component_id) + opt(&n.icon_name) + opt(&n.image_asset) + opt(&n.slot_name));
+        add(n.fills.len() * sz::<Paint>()
+            + n.strokes.len() * sz::<Stroke>()
+            + n.effects.len() * sz::<Effect>()
+            + mb(&n.component_props));
+        add(n.instance_overrides.len() * sz::<InstanceOverride>()
+            + sm(&n.style_refs)
+            + sm(&n.variable_bindings.fields)
+            + sm(&n.pinned_modes));
+        if let Some(tx) = &n.text {
+            let f = &tx.default_style.font;
+            add(tx.content.len()
+                + f.family.len()
+                + f.style.len()
+                + tx.runs.len() * sz::<TextRun>());
+        }
+        if let Some(v) = &n.vector {
+            let b = (v.fill_geometry_blobs.len() + v.stroke_geometry_blobs.len()) * 4;
+            let p = sv(&v.path_commands) + sv(&v.path_winding_rules) + sv(&v.stroke_path_commands);
+            add(opt(&v.winding_rule)
+                + b
+                + p
+                + sv(&v.baked_stroke_paths)
+                + sv(&v.baked_stroke_windings));
+        }
+        for (k, p) in &n.component_props {
+            add(k.len()
+                + p.name.len()
+                + p.default_value.estimated_heap_bytes()
+                + sv(&p.variant_options));
+        }
+        for ov in &n.instance_overrides {
+            add(ov.target_path.len());
+            match &ov.value {
+                OverrideValue::Text(s) | OverrideValue::Icon(s) | OverrideValue::ImageAsset(s) => {
+                    add(s.len())
+                }
+                OverrideValue::Fills(ps) => add(ps.len() * sz::<Paint>()),
+                OverrideValue::Property(pv) => add(pv.estimated_heap_bytes()),
+                OverrideValue::Visible(_) => {}
+            }
+        }
+    }
+    for (k, col) in &doc.collections {
+        add(k.len() + col.name.len() + col.default_mode.len() + mb(&col.variables));
+        add(col.modes.len() * sz::<VariableMode>());
+        for m in &col.modes {
+            add(m.id.len() + m.name.len());
+        }
+        for (vk, v) in &col.variables {
+            add(vk.len() + v.name.len() + opt(&v.description) + mb(&v.values_by_mode));
+            for (mk, mv) in &v.values_by_mode {
+                let x = match mv {
+                    VariableValue::String(s) => s.len(),
+                    VariableValue::Alias { collection, name } => collection.len() + name.len(),
+                    _ => 0,
+                };
+                add(mk.len() + x);
+            }
+        }
+    }
+    for (k, s) in &doc.styles {
+        let tf = s
+            .text_style
+            .as_ref()
+            .map_or(0, |ts| ts.font.family.len() + ts.font.style.len());
+        add(k.len()
+            + s.name.len()
+            + tf
+            + s.paints.len() * sz::<Paint>()
+            + s.effects.len() * sz::<Effect>());
+    }
+    for (k, e) in &doc.code_connect {
+        add(k.len() + e.node_id.len() + e.source.len() + e.component_name.len() + sm(&e.prop_map));
+    }
+    if let Some(p) = &doc.provenance {
+        add(opt(&p.root_manifest) + sm(&p.module_files) + mb(&p.node_sources));
+        add(p
+            .node_sources
+            .keys()
+            .map(|id| id.as_str().len())
+            .sum::<usize>());
+    }
+    t
+}
+
+pub fn merge_scenes_with_budget_and_limits(
+    base: &AkDesignDocument,
+    ours: &AkDesignDocument,
+    theirs: &AkDesignDocument,
+    budget: &RequestMemoryBudget,
+    limits: &DesignLimits,
+) -> DesignResult<MergeResult> {
+    let clamped_limits = limits.clamped_to_hard_ceilings();
+    let eff_budget = budget.with_effective_cap(clamped_limits.max_peak_request_bytes);
+    let clone_bytes = estimate_document_clone_bytes(base)
+        .saturating_add(estimate_document_clone_bytes(ours))
+        .saturating_add(estimate_document_clone_bytes(theirs));
+    let _clone_res = eff_budget.try_reserve(clone_bytes)?;
     let mut base_n = base.clone();
     base_n.normalize();
     let mut ours_n = ours.clone();
@@ -55,15 +202,22 @@ pub fn merge_scenes(
         (ours_n.preserved.as_deref(), theirs_n.preserved.as_deref())
     {
         let (blobs, remap) = merge_preserved_blobs_with_remap(
-            base_n.preserved.as_deref().map(|b| &b.blobs),
-            &o_p.blobs,
-            &t_p.blobs,
+            base_n.preserved.as_deref(),
+            o_p,
+            t_p,
+            &eff_budget,
+            &clamped_limits,
         )?;
         (Some(blobs), remap)
     } else {
         (None, BTreeMap::new())
     };
-    let theirs_opaque_blob_conflicts = remap_theirs_branch_blobs(&mut theirs_n, &theirs_blob_remap);
+    let theirs_opaque_blob_conflicts = remap_theirs_branch_blobs(
+        &mut theirs_n,
+        &theirs_blob_remap,
+        &eff_budget,
+        &clamped_limits,
+    )?;
 
     let mut state = MergeState::default();
 
@@ -616,6 +770,7 @@ pub fn merge_scenes(
         guid_plan: &guid_plan,
         merged_color_profile: doc_color_profile,
         premerged_blobs,
+        theirs_blob_remap: &theirs_blob_remap,
         theirs_opaque_blob_conflicts: &theirs_opaque_blob_conflicts,
         surviving_ids: &surviving_ids_with_pages,
         surviving_collections: &surviving_collections,
@@ -629,7 +784,9 @@ pub fn merge_scenes(
         preserved_ctx,
         &nodes,
         &mut state,
-    )
+        &eff_budget,
+        &clamped_limits,
+    )?
     .map(Into::into);
 
     let provenance = merge_provenance(
@@ -655,7 +812,7 @@ pub fn merge_scenes(
     };
     document.normalize();
 
-    validate_document_invariants(&document)?;
+    validate_document_invariants_with_limits(&document, &clamped_limits)?;
 
     state.conflicts.sort_by(|a, b| {
         a.node_id
@@ -668,4 +825,154 @@ pub fn merge_scenes(
         conflicts: state.conflicts,
         auto_merged_count: state.auto_merged_count,
     })
+}
+
+#[cfg(test)]
+mod budget_and_sidecar_tests {
+    use super::*;
+    use crate::error::DesignError;
+    use crate::ir::{DerivedTextData, PreservedFigData, SourceId, WireGuid};
+    use crate::kiwi::schema_table::{
+        KiwiField, KiwiFieldType, KiwiValue, decode_message_exact_with_limits, default_fig_schema,
+        encode_binary_schema, encode_message_strict_with_budget,
+    };
+
+    #[test]
+    fn merge_reserves_modeled_document_clone_bytes_before_cloning() {
+        let doc = AkDesignDocument {
+            name: "n".repeat(2 * 1024 * 1024),
+            version: 1,
+            ..AkDesignDocument::default()
+        };
+        let err = merge_scenes_with_budget_and_limits(
+            &doc,
+            &doc,
+            &doc,
+            &RequestMemoryBudget::new(1),
+            &DesignLimits::default(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            DesignError::LimitExceeded {
+                limit: "MAX_PEAK_REQUEST_BYTES",
+                ..
+            }
+        ));
+        let roomy = RequestMemoryBudget::new(64 * 1024 * 1024);
+        let _ =
+            merge_scenes_with_budget_and_limits(&doc, &doc, &doc, &roomy, &DesignLimits::default())
+                .unwrap();
+        assert!(roomy.peak_bytes() >= 6 * 1024 * 1024);
+        assert_eq!(roomy.current_bytes(), 0);
+    }
+
+    #[test]
+    fn derived_text_transcode_uses_target_renamed_definition() {
+        let mut src = default_fig_schema().clone();
+        let add_note = |sc: &mut crate::kiwi::schema_table::KiwiSchema, def: &str, id: u32| {
+            let d = &mut sc.defs[sc.defs_by_name[def]];
+            let idx = d.fields.len();
+            d.fields.push(KiwiField {
+                name: "dtNote".into(),
+                field_type: Some(KiwiFieldType::String),
+                is_array: false,
+                value: id,
+            });
+            d.fields_by_id.insert(id, idx);
+            d.fields_by_name.insert("dtNote".into(), idx);
+        };
+        add_note(&mut src, "DerivedTextData", 77);
+        let mut dst = src.clone();
+        let mut v2 = dst.defs[dst.defs_by_name["DerivedTextData"]].clone();
+        v2.name = "DerivedTextDataV2".into();
+        let note_idx = v2.fields_by_name["dtNote"];
+        v2.fields[note_idx].value = 88;
+        v2.fields_by_id.remove(&77);
+        v2.fields_by_id.insert(88, note_idx);
+        let v2_idx = dst.defs.len();
+        dst.defs.push(v2);
+        dst.defs_by_name.insert("DerivedTextDataV2".into(), v2_idx);
+        let nc = &mut dst.defs[dst.defs_by_name["NodeChange"]];
+        let dt_fi = nc.fields_by_name["derivedTextData"];
+        nc.fields[dt_fi].field_type = Some(KiwiFieldType::Named("DerivedTextDataV2".into()));
+
+        let mk_doc = |sc: &crate::kiwi::schema_table::KiwiSchema, dt: Option<Vec<u8>>| {
+            let g = WireGuid::new(1, 1);
+            let mut derived_text = BTreeMap::new();
+            if let Some(raw_kiwi_bytes) = dt {
+                derived_text.insert(
+                    g,
+                    DerivedTextData {
+                        raw_kiwi_bytes,
+                        ..DerivedTextData::default()
+                    },
+                );
+            }
+            let preserved = PreservedFigData {
+                schema_blob: encode_binary_schema(sc).unwrap(),
+                container_version: 21,
+                derived_text,
+                source_to_wire: BTreeMap::from([
+                    (NodeId::new("page-1"), WireGuid::new(0, 1)),
+                    (NodeId::new("n1"), g),
+                ]),
+                ..PreservedFigData::default()
+            };
+            AkDesignDocument {
+                name: "dt".into(),
+                version: 1,
+                pages: vec![PageMeta {
+                    id: NodeId::new("page-1"),
+                    name: "P1".into(),
+                    background: None,
+                    root_children: vec![NodeId::new("n1")],
+                }],
+                nodes: BTreeMap::from([(
+                    NodeId::new("n1"),
+                    NodeRecord {
+                        id: NodeId::new("n1"),
+                        source_id: Some(SourceId::new("root.n1").unwrap()),
+                        kind: NodeKind::Frame,
+                        name: "n1".into(),
+                        width: 10.0,
+                        height: 10.0,
+                        visible: true,
+                        opacity: 1.0,
+                        order_key: "a0".into(),
+                        wire_guid: Some(g),
+                        ..NodeRecord::default()
+                    },
+                )]),
+                preserved: Some(preserved.into()),
+                ..AkDesignDocument::default()
+            }
+        };
+        let (bud, lim) = (RequestMemoryBudget::default(), DesignLimits::default());
+        let dt_val = KiwiValue::Object(BTreeMap::from([(
+            "dtNote".into(),
+            KiwiValue::String("hello-v2".into()),
+        )]));
+        let (src_bytes, _) =
+            encode_message_strict_with_budget(&src, "DerivedTextData", &dt_val, &bud).unwrap();
+        let merged = merge_scenes_with_budget_and_limits(
+            &mk_doc(&src, None),
+            &mk_doc(&dst, None),
+            &mk_doc(&src, Some(src_bytes)),
+            &bud,
+            &lim,
+        )
+        .unwrap();
+        assert!(merged.conflicts.is_empty());
+        let out_bytes = &merged.document.preserved.as_ref().unwrap().derived_text
+            [&WireGuid::new(1, 1)]
+            .raw_kiwi_bytes;
+        let (decoded, _) =
+            decode_message_exact_with_limits(&dst, "DerivedTextDataV2", out_bytes, &bud, &lim)
+                .unwrap();
+        assert_eq!(
+            decoded.field("dtNote"),
+            Some(&KiwiValue::String("hello-v2".into()))
+        );
+    }
 }

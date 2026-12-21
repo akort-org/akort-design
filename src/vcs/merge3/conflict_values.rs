@@ -54,23 +54,6 @@ impl MergeState {
         });
     }
 
-    pub(super) fn push_opt_serializable_conflict<B: Serialize, O: Serialize, T: Serialize>(
-        &mut self,
-        node_id: impl Into<String>,
-        property: impl Into<String>,
-        base: Option<&B>,
-        ours: Option<&O>,
-        theirs: Option<&T>,
-    ) {
-        self.push_conflict(
-            node_id,
-            property,
-            opt_diff_value(base),
-            opt_diff_value(ours),
-            opt_diff_value(theirs),
-        );
-    }
-
     pub(super) fn merge_field<T: Clone + PartialEq + Serialize>(
         &mut self,
         node_id: &str,

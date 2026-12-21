@@ -5,10 +5,13 @@ use super::baselines::{
     reconcile_preserved_baselines,
 };
 use crate::error::{DesignError, DesignResult};
+use crate::fixtures::KIWI_SCHEMA_BIN;
 use crate::ir::{
     AkDesignDocument, DocumentColorProfile, ModuleKind, NodeId, ParsedModule, PreservedFigData,
     SourceId, SplitProject, WireGuid,
 };
+use crate::kiwi::{WireStoreReader, decode_binary_schema_with_limits, default_fig_schema};
+use crate::limits::{DesignLimits, RequestMemoryBudget};
 use crate::linker::{LoadedManifest, LoadedModule, MANIFEST_FILE, ProjectGraph, link_project};
 
 pub fn serialize_fig_envelope_sidecar(
@@ -100,18 +103,13 @@ pub fn serialize_sync_back_fig_envelope_sidecar(
 }
 
 fn encode_fig_envelope_sidecar(preserved: &PreservedFigData) -> DesignResult<Vec<u8>> {
-    let canonical_value = serde_json::to_value(preserved).map_err(|err| {
-        DesignError::Codec(format!(
-            "failed to encode fig envelope sidecar value: {err}"
-        ))
-    })?;
-    serde_json::to_vec_pretty(&canonical_value).map_err(|err| {
+    serde_json::to_vec_pretty(preserved).map_err(|err| {
         DesignError::Codec(format!("failed to serialize fig envelope sidecar: {err}"))
     })
 }
 
 pub(super) fn has_retained_wire_record(preserved: &PreservedFigData, wg: WireGuid) -> bool {
-    preserved.raw_node_changes.contains_key(&wg)
+    preserved.has_wire_node(wg)
         || preserved.node_unmodeled_fields.contains_key(&wg)
         || preserved.node_field_presence.contains_key(&wg)
         || preserved.derived_text.contains_key(&wg)
@@ -120,14 +118,127 @@ pub(super) fn has_retained_wire_record(preserved: &PreservedFigData, wg: WireGui
         || preserved.shared_plugin_data.contains_key(&wg)
 }
 
-fn same_retained_wire_record(a: &PreservedFigData, b: &PreservedFigData, wg: WireGuid) -> bool {
-    a.raw_node_changes.get(&wg) == b.raw_node_changes.get(&wg)
-        && a.node_unmodeled_fields.get(&wg) == b.node_unmodeled_fields.get(&wg)
-        && a.node_field_presence.get(&wg) == b.node_field_presence.get(&wg)
-        && a.derived_text.get(&wg) == b.derived_text.get(&wg)
-        && a.saved_geometry.get(&wg) == b.saved_geometry.get(&wg)
-        && a.plugin_data.get(&wg) == b.plugin_data.get(&wg)
-        && a.shared_plugin_data.get(&wg) == b.shared_plugin_data.get(&wg)
+fn effective_schema_bytes(preserved: &PreservedFigData) -> &[u8] {
+    if preserved.schema_blob.is_empty() {
+        KIWI_SCHEMA_BIN
+    } else {
+        &preserved.schema_blob
+    }
+}
+
+struct WireRecordComparer<'a> {
+    a: &'a PreservedFigData,
+    b: &'a PreservedFigData,
+    a_reader: Option<Option<WireStoreReader>>,
+    b_reader: Option<Option<WireStoreReader>>,
+}
+
+impl<'a> WireRecordComparer<'a> {
+    fn new(a: &'a PreservedFigData, b: &'a PreservedFigData) -> Self {
+        Self {
+            a,
+            b,
+            a_reader: None,
+            b_reader: None,
+        }
+    }
+
+    fn open_reader(preserved: &PreservedFigData) -> Option<WireStoreReader> {
+        let budget = RequestMemoryBudget::default();
+        let limits = DesignLimits::default();
+        let decoded = if preserved.schema_blob.is_empty() {
+            None
+        } else {
+            Some(decode_binary_schema_with_limits(&preserved.schema_blob, &budget, &limits).ok()?)
+        };
+        let schema = match decoded.as_ref() {
+            Some((s, _)) => s,
+            None => default_fig_schema(),
+        };
+        WireStoreReader::open(schema, &preserved.wire_store, &budget, &limits).ok()
+    }
+
+    fn same_wire_node_slices(&mut self, wg: WireGuid) -> bool {
+        let a_slices = self
+            .a
+            .wire_store
+            .node_slices
+            .get(&wg)
+            .map_or(&[][..], Vec::as_slice);
+        let b_slices = self
+            .b
+            .wire_store
+            .node_slices
+            .get(&wg)
+            .map_or(&[][..], Vec::as_slice);
+        if a_slices.is_empty() && b_slices.is_empty() {
+            return true;
+        }
+        if a_slices.len() != b_slices.len()
+            || !a_slices
+                .iter()
+                .zip(b_slices)
+                .all(|(x, y)| x.is_removed == y.is_removed && x.range.len == y.range.len)
+        {
+            return false;
+        }
+        if !self.a.wire_store.data_sha256.is_empty()
+            && self.a.wire_store.data_sha256 == self.b.wire_store.data_sha256
+            && a_slices == b_slices
+        {
+            return true;
+        }
+        let a_preserved = self.a;
+        let b_preserved = self.b;
+        let Some(a_reader) = self
+            .a_reader
+            .get_or_insert_with(|| Self::open_reader(a_preserved))
+            .as_ref()
+        else {
+            return false;
+        };
+        let Some(b_reader) = self
+            .b_reader
+            .get_or_insert_with(|| Self::open_reader(b_preserved))
+            .as_ref()
+        else {
+            return false;
+        };
+        let a_iter = a_reader.node_slice_bytes(&a_preserved.wire_store, wg);
+        let b_iter = b_reader.node_slice_bytes(&b_preserved.wire_store, wg);
+        a_iter.len() == b_iter.len()
+            && a_iter.zip(b_iter).all(|(x, y)| match (x, y) {
+                (Ok(xb), Ok(yb)) => xb == yb,
+                _ => false,
+            })
+    }
+
+    fn same_retained_wire_record(&mut self, wg: WireGuid) -> bool {
+        if self.a.node_unmodeled_fields.get(&wg) != self.b.node_unmodeled_fields.get(&wg)
+            || self.a.node_field_presence.get(&wg) != self.b.node_field_presence.get(&wg)
+            || self.a.derived_text.get(&wg) != self.b.derived_text.get(&wg)
+            || self.a.saved_geometry.get(&wg) != self.b.saved_geometry.get(&wg)
+            || self.a.plugin_data.get(&wg) != self.b.plugin_data.get(&wg)
+            || self.a.shared_plugin_data.get(&wg) != self.b.shared_plugin_data.get(&wg)
+        {
+            return false;
+        }
+        let has_kiwi_payload = self.a.has_wire_node(wg)
+            || self
+                .a
+                .node_unmodeled_fields
+                .get(&wg)
+                .is_some_and(|fields| fields.values().any(|f| !f.is_empty()))
+            || self
+                .a
+                .derived_text
+                .get(&wg)
+                .is_some_and(|dt| !dt.raw_kiwi_bytes.is_empty());
+        if has_kiwi_payload && effective_schema_bytes(self.a) != effective_schema_bytes(self.b) {
+            return false;
+        }
+        self.same_wire_node_slices(wg)
+    }
 }
 
 pub(super) fn has_retained_node_record(
@@ -138,7 +249,7 @@ pub(super) fn has_retained_node_record(
     if has_retained_wire_record(preserved, wg) {
         return true;
     }
-    if !preserved.raw_node_changes.is_empty() {
+    if preserved.has_any_wire_records() {
         return false;
     }
     tracked_source_to_wire_guids.contains(&wg)
@@ -152,8 +263,7 @@ pub(super) fn has_retained_collection_record(
     let check = |key: &str| {
         let guid_key = format!("collection:{key}");
         if let Some(&wg) = preserved.resource_guids.get(&guid_key) {
-            return preserved.raw_node_changes.is_empty()
-                || has_retained_wire_record(preserved, wg);
+            return !preserved.has_any_wire_records() || has_retained_wire_record(preserved, wg);
         }
         preserved.mode_order.contains_key(key)
     };
@@ -170,7 +280,7 @@ pub(super) fn has_retained_variable_record(
     let check = |col: &str, var: &str| {
         let guid_key = format!("variable:{col}:{var}");
         preserved.resource_guids.get(&guid_key).is_some_and(|&wg| {
-            preserved.raw_node_changes.is_empty() || has_retained_wire_record(preserved, wg)
+            !preserved.has_any_wire_records() || has_retained_wire_record(preserved, wg)
         })
     };
     if check(col_key, var_key) {
@@ -198,7 +308,7 @@ pub(super) fn has_retained_style_record(
     let check = |key: &str| {
         let guid_key = format!("style:{key}");
         preserved.resource_guids.get(&guid_key).is_some_and(|&wg| {
-            preserved.raw_node_changes.is_empty() || has_retained_wire_record(preserved, wg)
+            !preserved.has_any_wire_records() || has_retained_wire_record(preserved, wg)
         })
     };
     check(style_key) || (!style_name.is_empty() && style_name != style_key && check(style_name))
@@ -295,6 +405,7 @@ fn carry_over_project_baselines(
 ) -> BaselineDigests {
     let envelope_matches = out.schema_blob == project_preserved.schema_blob
         && out.container_version == project_preserved.container_version;
+    let mut comparer = WireRecordComparer::new(out, project_preserved);
     let mut carried = BaselineDigests::default();
 
     for (old_id, digest) in &project_preserved.baseline_node_digests {
@@ -305,7 +416,7 @@ fn carry_over_project_baselines(
             .or_else(|| indices.old_id_to_wg.get(old_id))
             .copied();
         let matches = match wg {
-            Some(g) => same_retained_wire_record(out, project_preserved, g),
+            Some(g) => comparer.same_retained_wire_record(g),
             None => envelope_matches,
         };
         if matches {
@@ -320,7 +431,7 @@ fn carry_over_project_baselines(
         let matches = out_wg == proj_wg
             && out.mode_order.get(col_key) == project_preserved.mode_order.get(col_key)
             && match out_wg {
-                Some(g) => same_retained_wire_record(out, project_preserved, g),
+                Some(g) => comparer.same_retained_wire_record(g),
                 None => envelope_matches,
             };
         if matches {
@@ -333,7 +444,7 @@ fn carry_over_project_baselines(
         let proj_wg = find_variable_resource_guid(project_preserved, composite_key);
         let matches = out_wg == proj_wg
             && match out_wg {
-                Some(g) => same_retained_wire_record(out, project_preserved, g),
+                Some(g) => comparer.same_retained_wire_record(g),
                 None => envelope_matches,
             };
         if matches {
@@ -349,7 +460,7 @@ fn carry_over_project_baselines(
         let proj_wg = project_preserved.resource_guids.get(&guid_key).copied();
         let matches = out_wg == proj_wg
             && match out_wg {
-                Some(g) => same_retained_wire_record(out, project_preserved, g),
+                Some(g) => comparer.same_retained_wire_record(g),
                 None => envelope_matches,
             };
         if matches {

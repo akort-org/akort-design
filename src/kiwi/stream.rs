@@ -8,8 +8,8 @@ use crate::ir::hash::sha256_hex;
 use crate::ir::{CompactWireStore, WireBlobSlice, WireByteRange, WireGuid, WireNodeSlice};
 use crate::kiwi::schema_table::{
     KiwiDef, KiwiDefKind, KiwiField, KiwiFieldType, KiwiSchema, KiwiValue, MAX_KIWI_DEPTH,
-    decode_message_with_limits, encode_message_strict_with_budget, encode_message_with_budget,
-    transcode_value_between_schemas_with_budget,
+    decode_message_exact_with_limits, encode_message_strict_with_budget,
+    encode_message_with_budget,
 };
 use crate::kiwi::wire::{
     ByteReader, ByteWriter, DEFLATE_INFLATE_SCRATCH_BYTES, compress_raw_deflate_into_reservation,
@@ -19,8 +19,6 @@ use crate::limits::{DesignLimits, MemoryReservation, RequestMemoryBudget};
 
 const MAX_INITIAL_VEC_CAP: usize = 4_096;
 const MAX_KIWI_ARRAY_LEN: usize = 1_048_576;
-const BTREE_FIRST_LEAF_BYTES: usize = 640;
-const BTREE_ENTRY_OVERHEAD_BYTES: usize = 48;
 
 #[derive(Debug)]
 pub struct ScannedWireMessage {
@@ -28,6 +26,7 @@ pub struct ScannedWireMessage {
     pub blob_slices: Vec<WireBlobSlice>,
     pub header_field_ranges: Vec<WireByteRange>,
     pub total_node_changes: usize,
+    pub has_node_changes_field: bool,
     pub reservation: MemoryReservation,
 }
 
@@ -40,13 +39,10 @@ pub struct WireStoreReader {
 #[path = "stream_splicer.rs"]
 mod splicer;
 pub use splicer::{WireMessageSplicer, rewrite_kiwi_blob_indices};
-use splicer::{collect_ordered_slices, insert_blob_hash_budgeted};
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct WireComposeResult {
-    pub blob_index_remap: BTreeMap<u32, u32>,
-    pub appended_nodes: usize,
-}
+#[path = "stream_compose.rs"]
+mod compose;
+pub use compose::*;
 
 fn codec(msg: impl Into<String>) -> DesignError {
     DesignError::Codec(msg.into())
@@ -67,32 +63,54 @@ fn check_depth(d: usize) -> DesignResult<()> {
     }
 }
 
+const fn btree_first_leaf_bytes<K, V>() -> usize {
+    let leaf = 32 + 11 * (std::mem::size_of::<K>() + std::mem::size_of::<V>());
+    leaf + 12 * std::mem::size_of::<usize>()
+}
+
+const fn btree_entry_bytes<K, V>() -> usize {
+    btree_first_leaf_bytes::<K, V>().div_ceil(5)
+}
+
 fn push_vec_budgeted<T>(
     vec: &mut Vec<T>,
     val: T,
-    hint: usize,
+    hint: Option<usize>,
     b: &RequestMemoryBudget,
     res: &mut MemoryReservation,
 ) -> DesignResult<()> {
     if vec.len() == vec.capacity() {
         let cur = vec.capacity();
-        let target = if cur == 0 {
-            hint.clamp(1, MAX_INITIAL_VEC_CAP)
-        } else {
-            cur.saturating_mul(2).min(hint.max(cur.saturating_add(1)))
+        let elem = std::mem::size_of::<T>();
+        let needed = cur.saturating_add(1);
+        let mut target = match hint {
+            Some(h) if cur == 0 => h.clamp(1, MAX_INITIAL_VEC_CAP),
+            Some(h) => cur.saturating_mul(2).min(h.max(needed)),
+            None if cur == 0 => 1,
+            None => {
+                let max_cap = b
+                    .remaining_bytes()
+                    .checked_div(elem)
+                    .map_or(usize::MAX, |extra| cur.saturating_add(extra));
+                if needed > max_cap {
+                    needed
+                } else {
+                    cur.saturating_mul(2).max(needed).min(max_cap)
+                }
+            }
         };
-        reserve_additional(
-            b,
-            res,
-            mul_bytes(target.saturating_sub(cur), std::mem::size_of::<T>(), b)?,
-        )?;
+        let delta = mul_bytes(target.saturating_sub(cur), elem, b)?;
+        if let Err(err) = reserve_additional(b, res, delta) {
+            if hint.is_none() && target > needed {
+                reserve_additional(b, res, mul_bytes(needed.saturating_sub(cur), elem, b)?)?;
+                target = needed;
+            } else {
+                return Err(err);
+            }
+        }
         vec.reserve_exact(target.saturating_sub(vec.len()));
         if vec.capacity() > target {
-            reserve_additional(
-                b,
-                res,
-                mul_bytes(vec.capacity() - target, std::mem::size_of::<T>(), b)?,
-            )?;
+            reserve_additional(b, res, mul_bytes(vec.capacity() - target, elem, b)?)?;
         }
     }
     vec.push(val);
@@ -134,18 +152,18 @@ fn reserve_buf(
     Ok(())
 }
 
-fn reserve_btree_entry(
+fn reserve_btree_entry<K, V>(
     is_empty: bool,
-    extra: usize,
+    extra_heap_bytes: usize,
     b: &RequestMemoryBudget,
     res: &mut MemoryReservation,
 ) -> DesignResult<()> {
     let base = if is_empty {
-        BTREE_FIRST_LEAF_BYTES.saturating_add(BTREE_ENTRY_OVERHEAD_BYTES)
+        btree_first_leaf_bytes::<K, V>().saturating_add(btree_entry_bytes::<K, V>())
     } else {
-        BTREE_ENTRY_OVERHEAD_BYTES
+        btree_entry_bytes::<K, V>()
     };
-    reserve_additional(b, res, base.saturating_add(extra))
+    reserve_additional(b, res, base.saturating_add(extra_heap_bytes))
 }
 
 fn check_node_limit(actual: usize, limits: &DesignLimits) -> DesignResult<()> {
@@ -241,7 +259,13 @@ fn skip_field(
             MAX_KIWI_ARRAY_LEN as u64,
         ));
     }
-    let zero_struct = matches!(ft, KiwiFieldType::Named(n) if schema.definition(n).is_ok_and(|x| x.kind == KiwiDefKind::Struct && x.fields.is_empty()));
+    let zero_struct = matches!(
+        ft,
+        KiwiFieldType::Named(n)
+            if schema
+                .definition(n)
+                .is_ok_and(|x| x.kind == KiwiDefKind::Struct && x.fields.is_empty())
+    );
     if zero_struct {
         return if len > 0 { check_depth(d + 1) } else { Ok(()) };
     }
@@ -367,12 +391,28 @@ fn scan_blob_entry(
     })
 }
 
-pub fn scan_message_wire(
+enum WireEvent {
+    Node(WireGuid, WireNodeSlice),
+    Blob {
+        index: usize,
+        slice: WireBlobSlice,
+        target_len: usize,
+    },
+    Header {
+        index: usize,
+        range: WireByteRange,
+    },
+}
+
+fn walk_message_wire<F>(
     schema: &KiwiSchema,
     message_bytes: &[u8],
-    budget: &RequestMemoryBudget,
     limits: &DesignLimits,
-) -> DesignResult<ScannedWireMessage> {
+    mut on_event: F,
+) -> DesignResult<(usize, usize, usize, bool)>
+where
+    F: FnMut(WireEvent) -> DesignResult<()>,
+{
     let _ =
         u32::try_from(message_bytes.len()).map_err(|_| codec("Kiwi message exceeds u32::MAX"))?;
     let msg_def = schema.definition("Message")?;
@@ -380,16 +420,12 @@ pub fn scan_message_wire(
         return Err(codec("Kiwi `Message` must be a message"));
     }
     let mut reader = ByteReader::new(message_bytes);
-    let mut res = budget.try_reserve(0)?;
-    let (mut node_slices, mut blob_slices, mut header_field_ranges) = (
-        BTreeMap::<WireGuid, Vec<WireNodeSlice>>::new(),
-        Vec::new(),
-        Vec::new(),
-    );
-    let mut total_node_changes = 0_usize;
+    let (mut matched_nodes, mut matched_blobs, mut matched_headers) = (0_usize, 0_usize, 0_usize);
+    let mut has_node_changes_field = false;
 
     walk_def_fields(msg_def, &mut reader, |field_start, field, r| {
         if field.name == "nodeChanges" && field.is_array {
+            has_node_changes_field = true;
             let Some(KiwiFieldType::Named(nc_name)) = field.field_type.as_ref() else {
                 return Err(codec("`nodeChanges` not named"));
             };
@@ -401,7 +437,7 @@ pub fn scan_message_wire(
                 }
             });
             let len = r.read_var_uint()? as usize;
-            check_node_limit(total_node_changes.saturating_add(len), limits)?;
+            check_node_limit(matched_nodes.saturating_add(len), limits)?;
             if len > r.remaining() {
                 return Err(codec(format!(
                     "`nodeChanges` len {len} > remaining {}",
@@ -413,22 +449,16 @@ pub fn scan_message_wire(
                 let (guid, is_removed) = scan_node_change_meta(schema, nc_def, removed, r)?;
                 let range = WireByteRange::new(start as u32, (r.offset() - start) as u32);
                 let order =
-                    u32::try_from(total_node_changes).map_err(|_| codec("node index overflow"))?;
-                if !node_slices.contains_key(&guid) {
-                    reserve_btree_entry(node_slices.is_empty(), 0, budget, &mut res)?;
-                }
-                push_vec_budgeted(
-                    node_slices.entry(guid).or_default(),
+                    u32::try_from(matched_nodes).map_err(|_| codec("node index overflow"))?;
+                on_event(WireEvent::Node(
+                    guid,
                     WireNodeSlice {
                         range,
                         record_order: order,
                         is_removed,
                     },
-                    1,
-                    budget,
-                    &mut res,
-                )?;
-                total_node_changes += 1;
+                ))?;
+                matched_nodes += 1;
             }
         } else if field.name == "blobs" && field.is_array {
             let Some(KiwiFieldType::Named(bname)) = field.field_type.as_ref() else {
@@ -451,38 +481,95 @@ pub fn scan_message_wire(
                     r.remaining()
                 )));
             }
-            let target = blob_slices.len().saturating_add(len);
+            let target_len = matched_blobs.saturating_add(len);
             for _ in 0..len {
-                push_vec_budgeted(
-                    &mut blob_slices,
-                    scan_blob_entry(schema, blob_def, r)?,
-                    target,
-                    budget,
-                    &mut res,
-                )?;
+                let slice = scan_blob_entry(schema, blob_def, r)?;
+                on_event(WireEvent::Blob {
+                    index: matched_blobs,
+                    slice,
+                    target_len,
+                })?;
+                matched_blobs += 1;
             }
         } else {
             skip_field(schema, field, r, 0)?;
             let range = WireByteRange::new(field_start as u32, (r.offset() - field_start) as u32);
-            let next_len = header_field_ranges.len().saturating_add(1);
-            push_vec_budgeted(&mut header_field_ranges, range, next_len, budget, &mut res)?;
+            on_event(WireEvent::Header {
+                index: matched_headers,
+                range,
+            })?;
+            matched_headers += 1;
         }
         Ok(())
     })?;
+    if reader.remaining() != 0 {
+        return Err(codec(format!(
+            "trailing {} bytes after Kiwi `Message`",
+            reader.remaining()
+        )));
+    }
+    Ok((
+        matched_nodes,
+        matched_blobs,
+        matched_headers,
+        has_node_changes_field,
+    ))
+}
+
+pub fn scan_message_wire(
+    schema: &KiwiSchema,
+    message_bytes: &[u8],
+    budget: &RequestMemoryBudget,
+    limits: &DesignLimits,
+) -> DesignResult<ScannedWireMessage> {
+    let mut res = budget.try_reserve(0)?;
+    let (mut node_slices, mut blob_slices, mut header_field_ranges) = (
+        BTreeMap::<WireGuid, Vec<WireNodeSlice>>::new(),
+        Vec::new(),
+        Vec::new(),
+    );
+    let (total_node_changes, _, _, has_node_changes_field) =
+        walk_message_wire(schema, message_bytes, limits, |ev| match ev {
+            WireEvent::Node(guid, slice) => {
+                if !node_slices.contains_key(&guid) {
+                    reserve_btree_entry::<WireGuid, Vec<WireNodeSlice>>(
+                        node_slices.is_empty(),
+                        0,
+                        budget,
+                        &mut res,
+                    )?;
+                }
+                push_vec_budgeted(
+                    node_slices.entry(guid).or_default(),
+                    slice,
+                    None,
+                    budget,
+                    &mut res,
+                )
+            }
+            WireEvent::Blob {
+                slice, target_len, ..
+            } => push_vec_budgeted(&mut blob_slices, slice, Some(target_len), budget, &mut res),
+            WireEvent::Header { range, .. } => {
+                push_vec_budgeted(&mut header_field_ranges, range, None, budget, &mut res)
+            }
+        })?;
     Ok(ScannedWireMessage {
         node_slices,
         blob_slices,
         header_field_ranges,
         total_node_changes,
+        has_node_changes_field,
         reservation: res,
     })
 }
 
-pub fn build_compact_wire_store(
+fn build_compact_wire_store_inner(
     schema: &KiwiSchema,
     message_bytes: &[u8],
     budget: &RequestMemoryBudget,
     limits: &DesignLimits,
+    require_node_changes: bool,
 ) -> DesignResult<(CompactWireStore, MemoryReservation)> {
     if message_bytes.len() > limits.max_kiwi_decompressed_bytes {
         return Err(limit_err(
@@ -494,6 +581,9 @@ pub fn build_compact_wire_store(
     let message_uncompressed_len =
         u32::try_from(message_bytes.len()).map_err(|_| codec("message > u32::MAX"))?;
     let scanned = scan_message_wire(schema, message_bytes, budget, limits)?;
+    if require_node_changes && !scanned.has_node_changes_field {
+        return Err(codec("Kiwi Message missing `nodeChanges` field"));
+    }
     let mut res = scanned.reservation;
     let message_deflated = compress_raw_deflate_into_reservation(message_bytes, budget, &mut res)?;
     let data_sha256 = sha256_hex(message_bytes);
@@ -507,6 +597,24 @@ pub fn build_compact_wire_store(
         header_field_ranges: scanned.header_field_ranges,
     };
     Ok((store, res))
+}
+
+pub fn build_compact_wire_store(
+    schema: &KiwiSchema,
+    message_bytes: &[u8],
+    budget: &RequestMemoryBudget,
+    limits: &DesignLimits,
+) -> DesignResult<(CompactWireStore, MemoryReservation)> {
+    build_compact_wire_store_inner(schema, message_bytes, budget, limits, false)
+}
+
+pub(crate) fn build_compact_wire_store_requiring_node_changes(
+    schema: &KiwiSchema,
+    message_bytes: &[u8],
+    budget: &RequestMemoryBudget,
+    limits: &DesignLimits,
+) -> DesignResult<(CompactWireStore, MemoryReservation)> {
+    build_compact_wire_store_inner(schema, message_bytes, budget, limits, true)
 }
 
 pub fn scan_parent_index(
@@ -528,21 +636,83 @@ pub fn scan_parent_index(
     Ok(result)
 }
 
-fn validate_range(range: WireByteRange, total: usize, label: &str) -> DesignResult<()> {
-    let r = range
-        .as_range()
-        .ok_or_else(|| codec(format!("wire store {label} range overflow")))?;
-    if r.end > total {
-        return Err(codec(format!(
-            "wire store {label} range {}..+{} > {total}",
-            range.offset, range.len
-        )));
+fn verify_wire_store_index(
+    schema: &KiwiSchema,
+    store: &CompactWireStore,
+    inflated: &[u8],
+    limits: &DesignLimits,
+) -> DesignResult<()> {
+    let mut stored_node_total = 0_usize;
+    for slices in store.node_slices.values() {
+        if slices.is_empty() {
+            return Err(codec("wire store contains empty node slice list"));
+        }
+        for pair in slices.windows(2) {
+            if pair[0].record_order >= pair[1].record_order {
+                return Err(codec(
+                    "wire store node slices are not strictly ascending by record_order",
+                ));
+            }
+        }
+        stored_node_total = stored_node_total
+            .checked_add(slices.len())
+            .ok_or_else(|| codec("wire store node slice count overflow"))?;
+    }
+    let (matched_nodes, matched_blobs, matched_headers, _) =
+        walk_message_wire(schema, inflated, limits, |ev| match ev {
+            WireEvent::Node(guid, expected) => {
+                let slices = store.node_slices.get(&guid).ok_or_else(|| {
+                    codec(format!(
+                        "wire store missing node slice for guid {}:{}",
+                        guid.session_id, guid.local_id
+                    ))
+                })?;
+                let idx = slices
+                    .binary_search_by_key(&expected.record_order, |s| s.record_order)
+                    .map_err(|_| codec("wire store missing node slice record_order"))?;
+                if slices[idx] != expected {
+                    return Err(codec("wire store node slice metadata mismatch"));
+                }
+                Ok(())
+            }
+            WireEvent::Blob { index, slice, .. } => {
+                if store.blob_slices.get(index) != Some(&slice) {
+                    return Err(codec("wire store blob slice metadata mismatch"));
+                }
+                Ok(())
+            }
+            WireEvent::Header { index, range } => {
+                if store.header_field_ranges.get(index) != Some(&range) {
+                    return Err(codec("wire store header field range metadata mismatch"));
+                }
+                Ok(())
+            }
+        })?;
+    if matched_nodes != stored_node_total {
+        return Err(codec("wire store node slice count mismatch"));
+    }
+    if matched_blobs != store.blob_slices.len() {
+        return Err(codec("wire store blob slice count mismatch"));
+    }
+    if matched_headers != store.header_field_ranges.len() {
+        return Err(codec("wire store header field count mismatch"));
     }
     Ok(())
 }
 
+fn primary_node_slice(store: &CompactWireStore, guid: WireGuid) -> Option<WireNodeSlice> {
+    let slices = store.node_slices.get(&guid)?;
+    slices
+        .iter()
+        .rev()
+        .find(|s| !s.is_removed)
+        .or_else(|| slices.last())
+        .copied()
+}
+
 impl WireStoreReader {
     pub fn open(
+        schema: &KiwiSchema,
         store: &CompactWireStore,
         budget: &RequestMemoryBudget,
         limits: &DesignLimits,
@@ -594,6 +764,14 @@ impl WireStoreReader {
                 }
                 inflated.extend_from_slice(&chunk[..n]);
             }
+            let dec = dec.into_inner();
+            let remaining = dec.into_inner();
+            if !remaining.is_empty() {
+                return Err(codec(format!(
+                    "trailing {} byte(s) after compressed wire store stream",
+                    remaining.len()
+                )));
+            }
         }
         drop(scratch_res);
         if inflated.len() != expected_len {
@@ -606,22 +784,7 @@ impl WireStoreReader {
             return Err(codec("wire store SHA-256 mismatch"));
         }
         finalize_budgeted_vec(&mut inflated, 0, budget, &mut out_res)?;
-        let total = inflated.len();
-        for s in store.node_slices.values().flatten() {
-            validate_range(s.range, total, "node")?;
-        }
-        for b in &store.blob_slices {
-            validate_range(b.entry_range, total, "blob entry")?;
-            validate_range(b.payload_range, total, "blob payload")?;
-            if let (Some(er), Some(pr)) = (b.entry_range.as_range(), b.payload_range.as_range())
-                && (pr.start < er.start || pr.end > er.end)
-            {
-                return Err(codec("blob payload outside entry range"));
-            }
-        }
-        for &r in &store.header_field_ranges {
-            validate_range(r, total, "header field")?;
-        }
+        verify_wire_store_index(schema, store, &inflated, limits)?;
         Ok(Self {
             raw_message: inflated,
             _reservation: out_res,
@@ -642,15 +805,22 @@ impl WireStoreReader {
             ))
         })
     }
-    pub fn node_slice_bytes(
+    pub fn node_slice_bytes<'a>(
+        &'a self,
+        store: &'a CompactWireStore,
+        guid: WireGuid,
+    ) -> impl DoubleEndedIterator<Item = DesignResult<&'a [u8]>> + ExactSizeIterator + 'a {
+        let slices = store.node_slices.get(&guid).map_or(&[][..], Vec::as_slice);
+        slices.iter().map(move |s| self.slice(s.range))
+    }
+    pub fn primary_node_slice_bytes(
         &self,
         store: &CompactWireStore,
         guid: WireGuid,
-    ) -> DesignResult<Vec<&[u8]>> {
-        store.node_slices.get(&guid).map_or_else(
-            || Ok(Vec::new()),
-            |v| v.iter().map(|s| self.slice(s.range)).collect(),
-        )
+    ) -> DesignResult<Option<&[u8]>> {
+        primary_node_slice(store, guid)
+            .map(|chosen| self.slice(chosen.range))
+            .transpose()
     }
     pub fn blob_entry_bytes(
         &self,
@@ -677,7 +847,7 @@ impl WireStoreReader {
         budget: &RequestMemoryBudget,
         limits: &DesignLimits,
     ) -> DesignResult<(KiwiValue, MemoryReservation)> {
-        decode_message_with_limits(
+        decode_message_exact_with_limits(
             schema,
             "NodeChange",
             self.slice(slice.range)?,
@@ -693,179 +863,16 @@ impl WireStoreReader {
         budget: &RequestMemoryBudget,
         limits: &DesignLimits,
     ) -> DesignResult<Option<(KiwiValue, MemoryReservation)>> {
-        let Some(slices) = store.node_slices.get(&guid) else {
-            return Ok(None);
-        };
-        let Some(&chosen) = slices
-            .iter()
-            .rev()
-            .find(|s| !s.is_removed)
-            .or_else(|| slices.last())
-        else {
-            return Ok(None);
-        };
-        self.decode_node_slice(schema, chosen, budget, limits)
-            .map(Some)
+        primary_node_slice(store, guid)
+            .map(|chosen| self.decode_node_slice(schema, chosen, budget, limits))
+            .transpose()
     }
-}
-
-pub fn compose_wire_stores(
-    dst_schema: &KiwiSchema,
-    dst: &mut CompactWireStore,
-    src_schema: &KiwiSchema,
-    src: &CompactWireStore,
-    same_schema: bool,
-    budget: &RequestMemoryBudget,
-    limits: &DesignLimits,
-) -> DesignResult<WireComposeResult> {
-    if src.is_empty() {
-        return Ok(WireComposeResult::default());
-    }
-    if dst.is_empty() && same_schema {
-        drop(WireStoreReader::open(src, budget, limits)?);
-        let appended_nodes: usize = src.node_slices.values().map(Vec::len).sum();
-        check_node_limit(appended_nodes, limits)?;
-        let mut clone_res = budget.try_reserve(src.estimated_heap_bytes())?;
-        let cloned = src.clone();
-        let actual = cloned.estimated_heap_bytes();
-        let reserved = clone_res.bytes();
-        if actual > reserved {
-            reserve_additional(budget, &mut clone_res, actual - reserved)?;
-        }
-        *dst = cloned;
-        drop(clone_res);
-        return Ok(WireComposeResult {
-            blob_index_remap: BTreeMap::new(),
-            appended_nodes,
-        });
-    }
-    let dst_reader = WireStoreReader::open(dst, budget, limits)?;
-    let src_reader = WireStoreReader::open(src, budget, limits)?;
-    let mut splicer = WireMessageSplicer::new(budget)?;
-    for &r in &dst.header_field_ranges {
-        splicer.push_header_field_raw(dst_reader.slice(r)?)?;
-    }
-    let (mut blob_by_hash, mut blob_index_remap) =
-        (BTreeMap::<String, u32>::new(), BTreeMap::<u32, u32>::new());
-    let (mut hash_res, mut remap_res) = (budget.try_reserve(0)?, budget.try_reserve(0)?);
-    for (idx, b) in dst.blob_slices.iter().enumerate() {
-        let idx_u32 = u32::try_from(idx).map_err(|_| codec("dst blob index overflow"))?;
-        let entry = dst_reader.slice(b.entry_range)?;
-        splicer.push_blob_entry_raw(entry)?;
-        insert_blob_hash_budgeted(
-            &mut blob_by_hash,
-            sha256_hex(entry),
-            idx_u32,
-            budget,
-            &mut hash_res,
-        )?;
-    }
-    for (sidx, b) in src.blob_slices.iter().enumerate() {
-        let su32 = u32::try_from(sidx).map_err(|_| codec("src blob index overflow"))?;
-        let src_entry = src_reader.slice(b.entry_range)?;
-        let (encoded_owned, enc_res) = if same_schema {
-            (None, None)
-        } else {
-            let (bval, bres) =
-                decode_message_with_limits(src_schema, "Blob", src_entry, budget, limits)?;
-            let (transcoded, tres) = transcode_value_between_schemas_with_budget(
-                src_schema, dst_schema, "Blob", &bval, budget,
-            )?;
-            drop((bval, bres));
-            let (enc, eres) =
-                encode_message_strict_with_budget(dst_schema, "Blob", &transcoded, budget)?;
-            drop((transcoded, tres));
-            (Some(enc), Some(eres))
-        };
-        let entry_bytes = encoded_owned.as_deref().unwrap_or(src_entry);
-        let digest = sha256_hex(entry_bytes);
-        let didx = if let Some(&existing) = blob_by_hash.get(&digest) {
-            existing
-        } else {
-            let assigned = splicer.blob_count();
-            splicer.push_blob_entry_raw(entry_bytes)?;
-            insert_blob_hash_budgeted(&mut blob_by_hash, digest, assigned, budget, &mut hash_res)?;
-            assigned
-        };
-        drop((encoded_owned, enc_res));
-        if su32 != didx {
-            if !blob_index_remap.contains_key(&su32) {
-                reserve_btree_entry(
-                    blob_index_remap.is_empty(),
-                    std::mem::size_of::<(u32, u32)>(),
-                    budget,
-                    &mut remap_res,
-                )?;
-            }
-            blob_index_remap.insert(su32, didx);
-        }
-    }
-    drop((blob_by_hash, hash_res));
-    let dst_total: usize = dst.node_slices.values().map(Vec::len).sum();
-    let src_total: usize = src
-        .node_slices
-        .iter()
-        .filter(|(g, _)| !dst.node_slices.contains_key(*g))
-        .map(|(_, v)| v.len())
-        .sum();
-    check_node_limit(dst_total.saturating_add(src_total), limits)?;
-    let (dst_ordered, dst_ord_res) =
-        collect_ordered_slices(dst.node_slices.values().flatten(), dst_total, budget)?;
-    for s in dst_ordered {
-        splicer.push_node_change_raw(dst_reader.slice(s.range)?)?;
-    }
-    drop((dst_ord_res, dst_reader));
-    let (src_ordered, src_ord_res) = collect_ordered_slices(
-        src.node_slices
-            .iter()
-            .filter(|(g, _)| !dst.node_slices.contains_key(*g))
-            .flat_map(|(_, v)| v.iter()),
-        src_total,
-        budget,
-    )?;
-    let appended_nodes = src_ordered.len();
-    for s in src_ordered {
-        if same_schema && blob_index_remap.is_empty() {
-            splicer.push_node_change_raw(src_reader.slice(s.range)?)?;
-        } else {
-            let (mut val, dres) = src_reader.decode_node_slice(src_schema, s, budget, limits)?;
-            let changed = if !blob_index_remap.is_empty() {
-                rewrite_kiwi_blob_indices(src_schema, "NodeChange", &mut val, &blob_index_remap)?
-            } else {
-                false
-            };
-            if same_schema {
-                if changed {
-                    splicer.push_node_change_value(dst_schema, &val)?;
-                    drop((val, dres));
-                } else {
-                    drop((val, dres));
-                    splicer.push_node_change_raw(src_reader.slice(s.range)?)?;
-                }
-            } else {
-                let (transcoded, tres) = transcode_value_between_schemas_with_budget(
-                    src_schema,
-                    dst_schema,
-                    "NodeChange",
-                    &val,
-                    budget,
-                )?;
-                drop((val, dres));
-                splicer.push_node_change_strict(dst_schema, &transcoded)?;
-                drop((transcoded, tres));
-            }
-        }
-    }
-    drop((src_ord_res, src_reader));
-    let (built, built_res) = splicer.finish_compact_store(dst_schema, limits)?;
-    *dst = built;
-    drop((built_res, remap_res));
-    Ok(WireComposeResult {
-        blob_index_remap,
-        appended_nodes,
-    })
 }
 
 #[cfg(test)]
 #[path = "stream_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "stream_compose_tests.rs"]
+mod compose_tests;

@@ -9,9 +9,14 @@ use crate::error::{DesignError, DesignResult};
 use crate::fs::WorkspaceFs;
 use crate::ir::{
     DocumentColorProfile, ModuleKind, OverrideValue, Paint, PaintKind, ParseMode, ParsedModule,
-    PreservedFigData, SharedPreservedFigData,
+    PreservedFigData, SharedPreservedFigData, WireGuid,
 };
-use crate::limits::{DesignLimits, RequestMemoryBudget};
+use crate::kiwi::schema_table::{decode_binary_schema_with_limits, default_fig_schema};
+use crate::kiwi::stream::{
+    compose_preserved_wire_stores, transcode_and_remap_derived_text,
+    transcode_and_remap_raw_wire_field,
+};
+use crate::limits::{DesignLimits, RequestMemoryBudget, ReservationHandle};
 use crate::linker::manifest::{
     LoadedManifest, MANIFEST_FILE, PRESERVATION_SIDECAR_PATH, load_manifest_with_size_and_expected,
     load_preservation_sidecar_with_budget_and_limits, sha256_hex, single_file_sidecar_path,
@@ -245,9 +250,7 @@ fn load_project_graph_impl(
         sidecar_digests.insert(normalized_ref, digest);
         match &mut preservation {
             Some(existing) => {
-                let (incoming_data, incoming_guard) = preserved.into_parts();
-                merge_preserved(existing, incoming_data);
-                existing.extend_budget_guard(incoming_guard);
+                merge_preserved(existing, preserved, budget, &limits)?;
             }
             None => preservation = Some(preserved),
         }
@@ -322,21 +325,158 @@ fn record_file(
     Ok(())
 }
 
-fn merge_preserved(dst: &mut PreservedFigData, src: PreservedFigData) {
+fn extend_missing<K: Ord, V>(dst: &mut BTreeMap<K, V>, src: BTreeMap<K, V>) {
+    for (k, v) in src {
+        dst.entry(k).or_insert(v);
+    }
+}
+
+fn extend_missing_new_wire_guids<V>(
+    dst: &mut BTreeMap<WireGuid, V>,
+    src: BTreeMap<WireGuid, V>,
+    existing_wire_guids: &BTreeSet<WireGuid>,
+) {
+    for (guid, val) in src {
+        if !existing_wire_guids.contains(&guid) {
+            dst.entry(guid).or_insert(val);
+        }
+    }
+}
+
+fn resource_wire_kept(
+    prefix: &str,
+    key: &str,
+    src_resource_guids: &BTreeMap<String, WireGuid>,
+    dst_resource_guids: &BTreeMap<String, WireGuid>,
+    existing_wire_guids: &BTreeSet<WireGuid>,
+) -> bool {
+    let rkey = format!("{prefix}{key}");
+    src_resource_guids
+        .get(&rkey)
+        .is_some_and(|g| existing_wire_guids.contains(g))
+        || dst_resource_guids
+            .get(&rkey)
+            .is_some_and(|g| existing_wire_guids.contains(g))
+}
+
+fn variable_wire_kept(
+    composite_key: &str,
+    src_resource_guids: &BTreeMap<String, WireGuid>,
+    dst_resource_guids: &BTreeMap<String, WireGuid>,
+    existing_wire_guids: &BTreeSet<WireGuid>,
+) -> bool {
+    let check = |rkey: &str| {
+        src_resource_guids
+            .get(rkey)
+            .is_some_and(|g| existing_wire_guids.contains(g))
+            || dst_resource_guids
+                .get(rkey)
+                .is_some_and(|g| existing_wire_guids.contains(g))
+    };
+    if check(&format!("variable:{composite_key}")) || check(&format!("var:{composite_key}")) {
+        return true;
+    }
+    for (idx, _) in composite_key.match_indices('.') {
+        let col = &composite_key[..idx];
+        let var = &composite_key[idx + 1..];
+        if check(&format!("variable:{col}:{var}")) || check(&format!("var:{col}:{var}")) {
+            return true;
+        }
+    }
+    false
+}
+
+fn merge_preserved(
+    dst: &mut SharedPreservedFigData,
+    incoming: SharedPreservedFigData,
+    budget: Option<&RequestMemoryBudget>,
+    limits: &DesignLimits,
+) -> DesignResult<()> {
+    let (mut src, incoming_guard) = incoming.into_parts();
+    let local_budget;
+    let eff_budget = match budget {
+        Some(b) => b,
+        None => {
+            local_budget = RequestMemoryBudget::new(limits.max_peak_request_bytes);
+            &local_budget
+        }
+    };
+    let dst_mut: &mut PreservedFigData = dst;
+    let existing_wire_guids: BTreeSet<WireGuid> =
+        dst_mut.wire_store.node_slices.keys().copied().collect();
+    let compose = compose_preserved_wire_stores(dst_mut, &src, eff_budget, limits)?;
+    let same_schema = dst_mut.schema_blob == src.schema_blob;
+    if (!same_schema || !compose.blob_index_remap.is_empty())
+        && (!src.derived_text.is_empty() || !src.node_unmodeled_fields.is_empty())
+    {
+        let dst_owned_schema = (!dst_mut.schema_blob.is_empty())
+            .then(|| decode_binary_schema_with_limits(&dst_mut.schema_blob, eff_budget, limits))
+            .transpose()?;
+        let dst_schema = match dst_owned_schema.as_ref() {
+            Some((schema, _)) => schema,
+            None => default_fig_schema(),
+        };
+        let src_owned_schema = (!same_schema && !src.schema_blob.is_empty())
+            .then(|| decode_binary_schema_with_limits(&src.schema_blob, eff_budget, limits))
+            .transpose()?;
+        let src_schema = if same_schema {
+            dst_schema
+        } else {
+            match src_owned_schema.as_ref() {
+                Some((schema, _)) => schema,
+                None => default_fig_schema(),
+            }
+        };
+        for (guid, dt) in src.derived_text.iter_mut() {
+            if existing_wire_guids.contains(guid) || dst_mut.derived_text.contains_key(guid) {
+                continue;
+            }
+            let _ = transcode_and_remap_derived_text(
+                src_schema,
+                dst_schema,
+                same_schema,
+                dt,
+                &compose.blob_index_remap,
+                eff_budget,
+                limits,
+            )?;
+        }
+        for (guid, fields) in src.node_unmodeled_fields.iter_mut() {
+            if existing_wire_guids.contains(guid)
+                || dst_mut.node_unmodeled_fields.contains_key(guid)
+            {
+                continue;
+            }
+            for (field_name, raw_field) in fields.iter_mut() {
+                let _ = transcode_and_remap_raw_wire_field(
+                    src_schema,
+                    dst_schema,
+                    same_schema,
+                    field_name,
+                    raw_field,
+                    &compose.blob_index_remap,
+                    eff_budget,
+                    limits,
+                )?;
+            }
+        }
+        drop((src_owned_schema, dst_owned_schema));
+    }
+
     let PreservedFigData {
-        schema_blob,
+        schema_blob: _,
         container_version,
         color_profile,
+        wire_store: _,
         node_unmodeled_fields,
         node_field_presence,
         derived_text,
         saved_geometry,
-        blobs,
+        extra_blobs: _,
         resource_guids,
         mode_order,
         plugin_data,
         shared_plugin_data,
-        raw_node_changes,
         preserved_videos,
         asset_wire_to_sha256,
         source_to_wire,
@@ -346,36 +486,128 @@ fn merge_preserved(dst: &mut PreservedFigData, src: PreservedFigData) {
         baseline_style_digests,
     } = src;
 
-    if dst.schema_blob.is_empty() && !schema_blob.is_empty() {
-        dst.schema_blob = schema_blob;
+    if dst_mut.container_version == 0 && container_version != 0 {
+        dst_mut.container_version = container_version;
     }
-    if dst.container_version == 0 && container_version != 0 {
-        dst.container_version = container_version;
-    }
-    if dst.color_profile == DocumentColorProfile::Srgb
+    if dst_mut.color_profile == DocumentColorProfile::Srgb
         && color_profile != DocumentColorProfile::Srgb
     {
-        dst.color_profile = color_profile;
+        dst_mut.color_profile = color_profile;
     }
-    dst.node_unmodeled_fields.extend(node_unmodeled_fields);
-    dst.node_field_presence.extend(node_field_presence);
-    dst.derived_text.extend(derived_text);
-    dst.saved_geometry.extend(saved_geometry);
-    dst.blobs.extend(blobs);
-    dst.resource_guids.extend(resource_guids);
-    dst.mode_order.extend(mode_order);
-    dst.plugin_data.extend(plugin_data);
-    dst.shared_plugin_data.extend(shared_plugin_data);
-    dst.raw_node_changes.extend(raw_node_changes);
-    dst.preserved_videos.extend(preserved_videos);
-    dst.asset_wire_to_sha256.extend(asset_wire_to_sha256);
-    dst.source_to_wire.extend(source_to_wire);
-    dst.baseline_node_digests.extend(baseline_node_digests);
-    dst.baseline_collection_digests
-        .extend(baseline_collection_digests);
-    dst.baseline_variable_digests
-        .extend(baseline_variable_digests);
-    dst.baseline_style_digests.extend(baseline_style_digests);
+    extend_missing_new_wire_guids(
+        &mut dst_mut.node_unmodeled_fields,
+        node_unmodeled_fields,
+        &existing_wire_guids,
+    );
+    extend_missing_new_wire_guids(
+        &mut dst_mut.node_field_presence,
+        node_field_presence,
+        &existing_wire_guids,
+    );
+    extend_missing_new_wire_guids(
+        &mut dst_mut.derived_text,
+        derived_text,
+        &existing_wire_guids,
+    );
+    extend_missing_new_wire_guids(
+        &mut dst_mut.saved_geometry,
+        saved_geometry,
+        &existing_wire_guids,
+    );
+    extend_missing_new_wire_guids(&mut dst_mut.plugin_data, plugin_data, &existing_wire_guids);
+    extend_missing_new_wire_guids(
+        &mut dst_mut.shared_plugin_data,
+        shared_plugin_data,
+        &existing_wire_guids,
+    );
+    for (node_id, digest) in baseline_node_digests {
+        let wire_kept = source_to_wire
+            .get(&node_id)
+            .is_some_and(|g| existing_wire_guids.contains(g))
+            || dst_mut
+                .source_to_wire
+                .get(&node_id)
+                .is_some_and(|g| existing_wire_guids.contains(g));
+        if !wire_kept {
+            dst_mut
+                .baseline_node_digests
+                .entry(node_id)
+                .or_insert(digest);
+        }
+    }
+    for (k, v) in mode_order {
+        if !resource_wire_kept(
+            "collection:",
+            &k,
+            &resource_guids,
+            &dst_mut.resource_guids,
+            &existing_wire_guids,
+        ) {
+            dst_mut.mode_order.entry(k).or_insert(v);
+        }
+    }
+    for (k, v) in baseline_collection_digests {
+        if !resource_wire_kept(
+            "collection:",
+            &k,
+            &resource_guids,
+            &dst_mut.resource_guids,
+            &existing_wire_guids,
+        ) {
+            dst_mut.baseline_collection_digests.entry(k).or_insert(v);
+        }
+    }
+    for (k, v) in baseline_variable_digests {
+        if !variable_wire_kept(
+            &k,
+            &resource_guids,
+            &dst_mut.resource_guids,
+            &existing_wire_guids,
+        ) {
+            dst_mut.baseline_variable_digests.entry(k).or_insert(v);
+        }
+    }
+    for (k, v) in baseline_style_digests {
+        if !resource_wire_kept(
+            "style:",
+            &k,
+            &resource_guids,
+            &dst_mut.resource_guids,
+            &existing_wire_guids,
+        ) {
+            dst_mut.baseline_style_digests.entry(k).or_insert(v);
+        }
+    }
+    for (k, g) in resource_guids {
+        let collides_wire = (k.starts_with("collection:")
+            || k.starts_with("variable:")
+            || k.starts_with("var:")
+            || k.starts_with("style:"))
+            && existing_wire_guids.contains(&g);
+        if !collides_wire {
+            dst_mut.resource_guids.entry(k).or_insert(g);
+        }
+    }
+    extend_missing(&mut dst_mut.preserved_videos, preserved_videos);
+    extend_missing(&mut dst_mut.asset_wire_to_sha256, asset_wire_to_sha256);
+    extend_missing(&mut dst_mut.source_to_wire, source_to_wire);
+
+    drop(incoming_guard);
+    if let Some(budget) = budget {
+        let target = dst.estimated_heap_bytes();
+        let reserved = dst.budget_guard().reserved_bytes();
+        if target > reserved {
+            let delta = budget.try_reserve(target - reserved)?;
+            dst.extend_budget_guard(ReservationHandle::from(delta));
+        } else if target < reserved {
+            let (dst_data, old_guard) = std::mem::take(dst).into_parts();
+            drop(old_guard);
+            let res = budget.try_reserve(target)?;
+            *dst =
+                SharedPreservedFigData::with_budget_guard(dst_data, ReservationHandle::from(res));
+        }
+    }
+    Ok(())
 }
 
 fn collect_referenced_assets(

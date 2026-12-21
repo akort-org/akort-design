@@ -5,19 +5,14 @@ use std::sync::Arc;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::ir::node::Transform2D;
-use crate::ir::{DocumentColorProfile, NodeId, WireGuid};
+use crate::ir::wire_types::{CompactWireStore, DerivedTextData, DerivedTextGlyph, RawWireField};
+use crate::ir::{DocumentColorProfile, NodeId, PropertyValue, WireGuid};
 use crate::limits::ReservationHandle;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct FieldPresenceMask {
     pub present_fields: BTreeSet<String>,
     pub omitted_fields: BTreeSet<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
-pub struct DerivedTextSnapshot {
-    pub raw_json: serde_json::Value,
-    pub glyph_blobs: Vec<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
@@ -44,32 +39,32 @@ pub struct PluginDataRecord {
 // PreservedFigData is opaque wire-preserved data and MUST NOT be normalized.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct PreservedFigData {
-    #[serde(default)]
+    #[serde(default, with = "crate::ir::wire_types::bytes_b64")]
     pub schema_blob: Vec<u8>,
     #[serde(default)]
     pub container_version: u32,
     #[serde(default)]
     pub color_profile: DocumentColorProfile,
-    #[serde(default, with = "wire_guid_map")]
-    pub node_unmodeled_fields: BTreeMap<WireGuid, BTreeMap<String, serde_json::Value>>,
-    #[serde(default, with = "wire_guid_map")]
+    #[serde(default)]
+    pub wire_store: CompactWireStore,
+    #[serde(default, with = "crate::ir::wire_types::wire_guid_map")]
+    pub node_unmodeled_fields: BTreeMap<WireGuid, BTreeMap<String, RawWireField>>,
+    #[serde(default, with = "crate::ir::wire_types::wire_guid_map")]
     pub node_field_presence: BTreeMap<WireGuid, FieldPresenceMask>,
-    #[serde(default, with = "wire_guid_map")]
-    pub derived_text: BTreeMap<WireGuid, DerivedTextSnapshot>,
-    #[serde(default, with = "wire_guid_map")]
+    #[serde(default, with = "crate::ir::wire_types::wire_guid_map")]
+    pub derived_text: BTreeMap<WireGuid, DerivedTextData>,
+    #[serde(default, with = "crate::ir::wire_types::wire_guid_map")]
     pub saved_geometry: BTreeMap<WireGuid, SavedLayoutGeometry>,
     #[serde(default)]
-    pub blobs: BTreeMap<u32, RawBlobRef>,
+    pub extra_blobs: BTreeMap<u32, RawBlobRef>,
     #[serde(default)]
     pub resource_guids: BTreeMap<String, WireGuid>,
     #[serde(default)]
     pub mode_order: BTreeMap<String, Vec<String>>,
-    #[serde(default, with = "wire_guid_map")]
+    #[serde(default, with = "crate::ir::wire_types::wire_guid_map")]
     pub plugin_data: BTreeMap<WireGuid, Vec<PluginDataRecord>>,
-    #[serde(default, with = "wire_guid_map")]
+    #[serde(default, with = "crate::ir::wire_types::wire_guid_map")]
     pub shared_plugin_data: BTreeMap<WireGuid, BTreeMap<String, BTreeMap<String, String>>>,
-    #[serde(default, with = "wire_guid_map")]
-    pub raw_node_changes: BTreeMap<WireGuid, serde_json::Value>,
     #[serde(default)]
     pub preserved_videos: BTreeMap<String, String>,
     #[serde(default)]
@@ -87,6 +82,31 @@ pub struct PreservedFigData {
 }
 
 impl PreservedFigData {
+    pub fn has_wire_node(&self, guid: WireGuid) -> bool {
+        self.wire_store.has_node(guid)
+    }
+
+    pub fn wire_node_count(&self) -> usize {
+        self.wire_store.node_count()
+    }
+
+    pub fn has_blob(&self, idx: u32) -> bool {
+        self.wire_store.has_blob(idx) || self.extra_blobs.contains_key(&idx)
+    }
+
+    pub fn blob_count(&self) -> usize {
+        self.wire_store.blob_count().saturating_add(
+            self.extra_blobs
+                .keys()
+                .filter(|&&idx| !self.wire_store.has_blob(idx))
+                .count(),
+        )
+    }
+
+    pub fn has_any_wire_records(&self) -> bool {
+        !self.wire_store.node_slices.is_empty()
+    }
+
     pub fn estimated_heap_bytes(&self) -> usize {
         const BTREE_FIRST_LEAF_BYTES: usize = 640;
         const BTREE_SET_FIRST_LEAF_BYTES: usize = 320;
@@ -99,7 +119,10 @@ impl PreservedFigData {
             }
         };
 
-        let mut total = self.schema_blob.capacity();
+        let mut total = self
+            .schema_blob
+            .capacity()
+            .saturating_add(self.wire_store.estimated_heap_bytes());
 
         total = total.saturating_add(btree_base(self.node_unmodeled_fields.is_empty()));
         for fields in self.node_unmodeled_fields.values() {
@@ -110,7 +133,7 @@ impl PreservedFigData {
                 total = total
                     .saturating_add(k.capacity())
                     .saturating_add(96)
-                    .saturating_add(estimate_json_value_bytes(v));
+                    .saturating_add(v.estimated_heap_bytes());
             }
         }
 
@@ -129,24 +152,18 @@ impl PreservedFigData {
         }
 
         total = total.saturating_add(btree_base(self.derived_text.is_empty()));
-        for snapshot in self.derived_text.values() {
+        for data in self.derived_text.values() {
             total = total
-                .saturating_add(64)
-                .saturating_add(estimate_json_value_bytes(&snapshot.raw_json))
-                .saturating_add(
-                    snapshot
-                        .glyph_blobs
-                        .capacity()
-                        .saturating_mul(std::mem::size_of::<u32>()),
-                );
+                .saturating_add(128)
+                .saturating_add(data.estimated_heap_bytes());
         }
 
         total = total
             .saturating_add(btree_base(self.saved_geometry.is_empty()))
             .saturating_add(self.saved_geometry.len().saturating_mul(64));
 
-        total = total.saturating_add(btree_base(self.blobs.is_empty()));
-        for blob in self.blobs.values() {
+        total = total.saturating_add(btree_base(self.extra_blobs.is_empty()));
+        for blob in self.extra_blobs.values() {
             total = total
                 .saturating_add(blob.sha256.capacity())
                 .saturating_add(blob.bytes_b64.capacity())
@@ -202,13 +219,6 @@ impl PreservedFigData {
             }
         }
 
-        total = total.saturating_add(btree_base(self.raw_node_changes.is_empty()));
-        for value in self.raw_node_changes.values() {
-            total = total
-                .saturating_add(64)
-                .saturating_add(estimate_json_value_bytes(value));
-        }
-
         total = total.saturating_add(estimate_string_map_bytes(&self.preserved_videos));
         total = total.saturating_add(estimate_string_map_bytes(&self.asset_wire_to_sha256));
 
@@ -218,7 +228,6 @@ impl PreservedFigData {
         }
 
         total = total.saturating_add(btree_base(self.baseline_node_digests.is_empty()));
-
         for (k, v) in &self.baseline_node_digests {
             total = total
                 .saturating_add(k.capacity())
@@ -249,36 +258,90 @@ fn estimate_string_map_bytes(map: &BTreeMap<String, String>) -> usize {
     total
 }
 
-fn estimate_json_value_bytes(value: &serde_json::Value) -> usize {
-    const BTREE_FIRST_LEAF_BYTES: usize = 640;
-    match value {
-        serde_json::Value::Null | serde_json::Value::Bool(_) => 16,
-        serde_json::Value::Number(_) => 24,
-        serde_json::Value::String(s) => s.capacity().saturating_add(32),
-        serde_json::Value::Array(items) => {
-            let mut total = items
-                .capacity()
-                .saturating_mul(std::mem::size_of::<serde_json::Value>())
-                .saturating_add(32);
-            for item in items {
-                total = total.saturating_add(estimate_json_value_bytes(item));
-            }
-            total
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct LegacyDerivedTextEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_json: Option<PropertyValue>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub glyphs: Vec<DerivedTextGlyph>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub glyph_blobs: Vec<u32>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        with = "crate::ir::wire_types::bytes_b64"
+    )]
+    pub raw_kiwi_bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct LegacyPreservedEnvelope {
+    #[serde(default, with = "crate::ir::wire_types::bytes_b64")]
+    pub schema_blob: Vec<u8>,
+    #[serde(default)]
+    pub container_version: u32,
+    #[serde(default)]
+    pub color_profile: DocumentColorProfile,
+    #[serde(default)]
+    pub wire_store: CompactWireStore,
+    #[serde(default, with = "crate::ir::wire_types::wire_guid_map")]
+    pub node_unmodeled_fields: BTreeMap<WireGuid, BTreeMap<String, PropertyValue>>,
+    #[serde(default, with = "crate::ir::wire_types::wire_guid_map")]
+    pub node_field_presence: BTreeMap<WireGuid, FieldPresenceMask>,
+    #[serde(default, with = "crate::ir::wire_types::wire_guid_map")]
+    pub derived_text: BTreeMap<WireGuid, LegacyDerivedTextEntry>,
+    #[serde(default, with = "crate::ir::wire_types::wire_guid_map")]
+    pub saved_geometry: BTreeMap<WireGuid, SavedLayoutGeometry>,
+    #[serde(default)]
+    pub blobs: BTreeMap<u32, RawBlobRef>,
+    #[serde(default)]
+    pub extra_blobs: BTreeMap<u32, RawBlobRef>,
+    #[serde(default)]
+    pub resource_guids: BTreeMap<String, WireGuid>,
+    #[serde(default)]
+    pub mode_order: BTreeMap<String, Vec<String>>,
+    #[serde(default, with = "crate::ir::wire_types::wire_guid_map")]
+    pub plugin_data: BTreeMap<WireGuid, Vec<PluginDataRecord>>,
+    #[serde(default, with = "crate::ir::wire_types::wire_guid_map")]
+    pub shared_plugin_data: BTreeMap<WireGuid, BTreeMap<String, BTreeMap<String, String>>>,
+    #[serde(default, with = "crate::ir::wire_types::wire_guid_map")]
+    pub raw_node_changes: BTreeMap<WireGuid, PropertyValue>,
+    #[serde(default)]
+    pub preserved_videos: BTreeMap<String, String>,
+    #[serde(default)]
+    pub asset_wire_to_sha256: BTreeMap<String, String>,
+    #[serde(default)]
+    pub source_to_wire: BTreeMap<NodeId, WireGuid>,
+    #[serde(default)]
+    pub baseline_node_digests: BTreeMap<NodeId, String>,
+    #[serde(default)]
+    pub baseline_collection_digests: BTreeMap<String, String>,
+    #[serde(default)]
+    pub baseline_variable_digests: BTreeMap<String, String>,
+    #[serde(default)]
+    pub baseline_style_digests: BTreeMap<String, String>,
+}
+
+impl LegacyPreservedEnvelope {
+    pub fn needs_legacy_upgrade(&self) -> bool {
+        if self.wire_store.is_empty()
+            && (!self.raw_node_changes.is_empty() || !self.blobs.is_empty())
+        {
+            return true;
         }
-        serde_json::Value::Object(map) => {
-            let base = if map.is_empty() {
-                32
-            } else {
-                BTREE_FIRST_LEAF_BYTES
-            };
-            let mut total = map.len().saturating_mul(96).saturating_add(base);
-            for (k, v) in map {
-                total = total
-                    .saturating_add(k.capacity())
-                    .saturating_add(estimate_json_value_bytes(v));
-            }
-            total
+        if self.derived_text.values().any(|e| e.raw_json.is_some()) {
+            return true;
         }
+        self.node_unmodeled_fields.values().any(|fields| {
+            fields.values().any(|val| {
+                !matches!(
+                    val,
+                    PropertyValue::Object(map)
+                        if map.len() == 1
+                            && matches!(map.get("kiwi_bytes"), Some(PropertyValue::String(_)))
+                )
+            })
+        })
     }
 }
 
@@ -382,67 +445,5 @@ impl<'de> Deserialize<'de> for SharedPreservedFigData {
         D: Deserializer<'de>,
     {
         PreservedFigData::deserialize(deserializer).map(Self::new)
-    }
-}
-
-// JSON requires string map keys; encode WireGuid keys as "session_id:local_id" in BTreeMap order.
-mod wire_guid_map {
-    use std::collections::BTreeMap;
-    use std::fmt;
-    use std::marker::PhantomData;
-
-    use serde::de::{MapAccess, Visitor};
-    use serde::ser::SerializeMap;
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-
-    use crate::ir::WireGuid;
-
-    pub fn serialize<S, V>(map: &BTreeMap<WireGuid, V>, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-        V: Serialize,
-    {
-        let mut out = serializer.serialize_map(Some(map.len()))?;
-        for (k, v) in map {
-            out.serialize_entry(&format!("{}:{}", k.session_id, k.local_id), v)?;
-        }
-        out.end()
-    }
-
-    pub fn deserialize<'de, D, V>(deserializer: D) -> Result<BTreeMap<WireGuid, V>, D::Error>
-    where
-        D: Deserializer<'de>,
-        V: Deserialize<'de>,
-    {
-        struct WireGuidMapVisitor<V>(PhantomData<V>);
-
-        impl<'de, V: Deserialize<'de>> Visitor<'de> for WireGuidMapVisitor<V> {
-            type Value = BTreeMap<WireGuid, V>;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a map keyed by \"session_id:local_id\"")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
-                let mut out = BTreeMap::new();
-                while let Some((k, v)) = access.next_entry::<String, V>()? {
-                    let (s, l) = k.split_once(':').ok_or_else(|| {
-                        serde::de::Error::custom(format!("invalid WireGuid map key `{k}`"))
-                    })?;
-                    let session_id = s.parse::<u32>().map_err(serde::de::Error::custom)?;
-                    let local_id = l.parse::<u32>().map_err(serde::de::Error::custom)?;
-                    out.insert(
-                        WireGuid {
-                            session_id,
-                            local_id,
-                        },
-                        v,
-                    );
-                }
-                Ok(out)
-            }
-        }
-
-        deserializer.deserialize_map(WireGuidMapVisitor(PhantomData))
     }
 }

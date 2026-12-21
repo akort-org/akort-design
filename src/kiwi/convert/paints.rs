@@ -81,6 +81,7 @@ fn decode_unknown_raw(
             ))),
             Err(decode_err) => {
                 if let Some(meta) = metadata
+                    && !matches!(meta, PropertyValue::Null)
                     && let Ok(Some(m)) = from_meta(meta)
                 {
                     return Ok(Some(m));
@@ -92,8 +93,8 @@ fn decode_unknown_raw(
         };
     }
     match metadata {
+        None | Some(PropertyValue::Null) => Ok(None),
         Some(meta) => from_meta(meta),
-        None => Ok(None),
     }
 }
 
@@ -494,12 +495,10 @@ pub(super) fn paint_to_kiwi(
             if let Some(raw_map) = decode_unknown_paint_raw(schema, raw)? {
                 map.extend(raw_map);
             }
-            if !map.contains_key("type") {
-                map.insert(
-                    "type".to_owned(),
-                    unknown_kind_enum(schema, "PaintType", kind),
-                );
-            }
+            map.insert(
+                "type".to_owned(),
+                unknown_kind_enum(schema, "PaintType", kind),
+            );
             map.insert("opacity".to_owned(), KiwiValue::Float(paint.opacity));
             map.insert("visible".to_owned(), KiwiValue::Bool(paint.visible));
             map.insert(
@@ -630,12 +629,10 @@ pub(super) fn effect_to_kiwi(effect: &Effect, schema: &KiwiSchema) -> DesignResu
             if let Some(raw_map) = decode_unknown_effect_raw(schema, raw)? {
                 map.extend(raw_map);
             }
-            if !map.contains_key("type") {
-                map.insert(
-                    "type".to_owned(),
-                    unknown_kind_enum(schema, "EffectType", kind),
-                );
-            }
+            map.insert(
+                "type".to_owned(),
+                unknown_kind_enum(schema, "EffectType", kind),
+            );
             map.insert("visible".to_owned(), KiwiValue::Bool(effect.visible));
             map.insert(
                 "blendMode".to_owned(),

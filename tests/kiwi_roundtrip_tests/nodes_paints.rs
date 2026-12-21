@@ -825,4 +825,118 @@ fn corrupt_unknown_paint_and_effect_kiwi_bytes_fail_compilation() {
             "expected DesignError::Codec, got {err:?}"
         );
     }
+
+    // Corrupt kiwi_bytes with Null metadata must still fail closed.
+    let doc_null_meta = single_rect_doc(
+        vec![Paint {
+            kind: PaintKind::Pattern {
+                raw: UnknownPaintRaw {
+                    kiwi_bytes: vec![0xFF, 0xFF],
+                    metadata: Some(PropertyValue::Null),
+                },
+            },
+            ..Paint::default()
+        }],
+        Vec::new(),
+    );
+    assert!(matches!(
+        compiler.compile_fig(&doc_null_meta, &AssetStore::new(), None),
+        Err(DesignError::Codec(_))
+    ));
+}
+
+#[test]
+fn legacy_null_payload_and_authored_kind_precedence_roundtrip() {
+    let compiler = KiwiFigCompiler::new();
+    let schema = default_fig_schema();
+
+    // F129: legacy null metadata (as emitted by formatter for empty raw payloads) compiles cleanly.
+    let null_doc = single_rect_doc(
+        vec![
+            Paint {
+                kind: PaintKind::Pattern {
+                    raw: UnknownPaintRaw::from_metadata(PropertyValue::Null),
+                },
+                ..Paint::default()
+            },
+            Paint {
+                kind: PaintKind::Custom {
+                    kind: "UNKNOWN_987".to_owned(),
+                    raw: UnknownPaintRaw::from_metadata(PropertyValue::Null),
+                },
+                ..Paint::default()
+            },
+        ],
+        vec![Effect {
+            visible: true,
+            blend_mode: BlendMode::Normal,
+            kind: EffectKind::Exotic {
+                kind: "GLASS".to_owned(),
+                raw: UnknownEffectRaw::from_metadata(PropertyValue::Null),
+            },
+        }],
+    );
+    let fig = compiler
+        .compile_fig(&null_doc, &AssetStore::new(), None)
+        .expect("legacy null payloads must compile");
+    let (rt_null, _) = compiler.import_fig(&fig).expect("reimport null payloads");
+    let rt_node = rt_null
+        .nodes
+        .values()
+        .find(|n| n.name == "ExoticRect")
+        .expect("ExoticRect");
+    assert!(matches!(rt_node.fills[0].kind, PaintKind::Pattern { .. }));
+    assert!(matches!(
+        &rt_node.fills[1].kind,
+        PaintKind::Custom { kind, .. } if kind == "UNKNOWN_987"
+    ));
+    assert!(matches!(
+        &rt_node.effects[0].kind,
+        EffectKind::Exotic { kind, .. } if kind == "GLASS"
+    ));
+
+    // F130: authored kind always wins over stale `type` inside legacy metadata or kiwi_bytes.
+    let noise_kiwi = encode_message(
+        schema,
+        "Effect",
+        &KiwiValue::Object(BTreeMap::from([
+            ("type".to_owned(), KiwiValue::enum_named("NOISE")),
+            ("visible".to_owned(), KiwiValue::Bool(true)),
+            ("radius".to_owned(), KiwiValue::Float(4.0)),
+        ])),
+    )
+    .expect("encode noise effect");
+    let noise_meta = PropertyValue::Object(BTreeMap::from([
+        ("type".to_owned(), PropertyValue::String("NOISE".to_owned())),
+        ("radius".to_owned(), PropertyValue::Float(4.0)),
+    ]));
+    for raw in [
+        UnknownEffectRaw::from_metadata(noise_meta),
+        UnknownEffectRaw::from_kiwi_bytes(noise_kiwi),
+    ] {
+        let doc = single_rect_doc(
+            Vec::new(),
+            vec![Effect {
+                visible: true,
+                blend_mode: BlendMode::Normal,
+                kind: EffectKind::Exotic {
+                    kind: "GLASS".to_owned(),
+                    raw,
+                },
+            }],
+        );
+        let fig = compiler
+            .compile_fig(&doc, &AssetStore::new(), None)
+            .expect("compile authored GLASS over stale NOISE");
+        let (rt, _) = compiler.import_fig(&fig).expect("reimport GLASS");
+        let node = rt
+            .nodes
+            .values()
+            .find(|n| n.name == "ExoticRect")
+            .expect("ExoticRect");
+        assert!(matches!(
+            &node.effects[0].kind,
+            EffectKind::Exotic { kind, .. } if kind == "GLASS"
+        ));
+    }
 }

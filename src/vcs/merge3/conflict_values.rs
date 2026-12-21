@@ -3,7 +3,7 @@ use std::fmt::Display;
 
 use serde::{Deserialize, Serialize};
 
-use crate::ir::{AkDesignDocument, DiffValue, NodeId, PageMeta, PageSummary, normalize_f32};
+use crate::ir::{AkDesignDocument, DiffValue, NodeId, PageMeta, PageSummary, SummaryColorRgba};
 use crate::vcs::MergeEntityKey;
 
 use super::index::{MergeDocIndex, MergedNodeEntry, ParentRef};
@@ -281,37 +281,19 @@ pub(super) fn opt_diff_value<T: Serialize>(val: Option<&T>) -> DiffValue {
     val.map_or(DiffValue::Null, DiffValue::from_serializable)
 }
 
-fn is_exact_widened_f32(v: f32) -> bool {
-    let v = normalize_f32(v);
-    serde_json::to_string(&v)
-        .ok()
-        .and_then(|s| serde_json::from_str::<f64>(&s).ok())
-        .is_some_and(|parsed| parsed.to_bits() == f64::from(v).to_bits())
-        && crate::ir::wire_types::f32_widened_roundtrips_json(v)
-}
-
 fn page_meta_conflict_value(page: &PageMeta) -> DiffValue {
-    let exact_bg = page.background.is_none_or(|bg| {
-        [bg.r, bg.g, bg.b, bg.a]
-            .into_iter()
-            .all(is_exact_widened_f32)
-    });
-    if exact_bg {
-        let mut summary = PageSummary {
-            id: page.id.as_str().to_owned(),
-            name: page.name.clone(),
-            background: page.background,
-            root_children: page
-                .root_children
-                .iter()
-                .map(|id| id.as_str().to_owned())
-                .collect(),
-        };
-        summary.normalize();
-        DiffValue::from(summary)
-    } else {
-        DiffValue::from_serializable(page)
-    }
+    let mut summary = PageSummary {
+        id: page.id.as_str().to_owned(),
+        name: page.name.clone(),
+        background: page.background.map(SummaryColorRgba::from_color_short_json),
+        root_children: page
+            .root_children
+            .iter()
+            .map(|id| id.as_str().to_owned())
+            .collect(),
+    };
+    summary.normalize();
+    DiffValue::from(summary)
 }
 
 pub(super) fn parent_ref_diff_value(parent: &ParentRef) -> DiffValue {

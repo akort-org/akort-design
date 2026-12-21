@@ -50,20 +50,13 @@ fn page_summary(page: &PageMeta, idx: &DocIndex<'_>) -> DiffValue {
     let mut summary = PageSummary {
         id: page.id.as_str().to_owned(),
         name: page.name.clone(),
-        background: page.background,
+        background: page
+            .background
+            .map(crate::ir::SummaryColorRgba::from_color_legacy_json),
         root_children: roots,
     };
     summary.normalize();
-    let exact_bg = summary.background.is_none_or(|bg| {
-        [bg.r, bg.g, bg.b, bg.a]
-            .into_iter()
-            .all(crate::ir::wire_types::f32_widened_roundtrips_json)
-    });
-    if exact_bg {
-        DiffValue::from(summary)
-    } else {
-        DiffValue::from_serializable(&summary)
-    }
+    DiffValue::from(summary)
 }
 
 fn common_subsequence_reordered<T: Ord>(base: &[T], head: &[T]) -> bool {

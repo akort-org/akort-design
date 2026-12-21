@@ -762,7 +762,7 @@ fn diff_value_summaries_reject_extra_fields_without_loss() {
     let page_bg_exact = PageSummary {
         id: "p2".into(),
         name: "Page 2".into(),
-        background: Some(ColorRgba::new(0.25, 0.5, 0.75, 1.0)),
+        background: Some(ColorRgba::new(0.25, 0.5, 0.75, 1.0).into()),
         root_children: vec![],
     };
     let page_bg_exact_dv: DiffValue =

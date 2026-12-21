@@ -559,12 +559,64 @@ fn req<T, E: de::Error>(slot: Option<T>, field: &'static str) -> Result<T, E> {
     slot.ok_or_else(|| E::missing_field(field))
 }
 
-pub(crate) fn f32_widened_roundtrips_json(v: f32) -> bool {
-    let widened = f64::from(normalize_f32(v));
-    serde_json::to_string(&widened)
-        .ok()
+fn parse_json_f64_or(val: f64, json: Result<String, serde_json::Error>) -> f64 {
+    json.ok()
         .and_then(|s| serde_json::from_str::<f64>(&s).ok())
-        .is_some_and(|parsed| parsed.to_bits() == widened.to_bits())
+        .map_or(val, normalize_f64)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SummaryColorRgba {
+    pub r: f64,
+    pub g: f64,
+    pub b: f64,
+    pub a: f64,
+}
+
+impl SummaryColorRgba {
+    pub fn from_color_legacy_json(c: ColorRgba) -> Self {
+        let ch = |v: f32| {
+            let w = f64::from(normalize_f32(v));
+            parse_json_f64_or(w, serde_json::to_string(&w))
+        };
+        Self {
+            r: ch(c.r),
+            g: ch(c.g),
+            b: ch(c.b),
+            a: ch(c.a),
+        }
+    }
+
+    pub fn from_color_short_json(c: ColorRgba) -> Self {
+        let ch = |v: f32| {
+            let v = normalize_f32(v);
+            parse_json_f64_or(f64::from(v), serde_json::to_string(&v))
+        };
+        Self {
+            r: ch(c.r),
+            g: ch(c.g),
+            b: ch(c.b),
+            a: ch(c.a),
+        }
+    }
+
+    pub fn normalize(&mut self) {
+        self.r = normalize_f64(self.r);
+        self.g = normalize_f64(self.g);
+        self.b = normalize_f64(self.b);
+        self.a = normalize_f64(self.a);
+    }
+}
+
+impl From<ColorRgba> for SummaryColorRgba {
+    fn from(c: ColorRgba) -> Self {
+        Self {
+            r: f64::from(c.r),
+            g: f64::from(c.g),
+            b: f64::from(c.b),
+            a: f64::from(c.a),
+        }
+    }
 }
 
 struct StrictF64(f64);
@@ -599,79 +651,44 @@ impl<'de> Deserialize<'de> for StrictF64 {
     }
 }
 
-struct StrictF32(f32);
-
-impl<'de> Deserialize<'de> for StrictF32 {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = StrictF32;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a finite exact f32 number")
-            }
-            fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
-                let f = v as f32;
-                (v.is_finite() && f.is_finite() && f64::from(f).to_bits() == v.to_bits())
-                    .then_some(StrictF32(f))
-                    .ok_or_else(|| E::custom("f64 loses precision as f32"))
-            }
-            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
-                let f = v as f32;
-                (f.is_finite() && (f as i128) == i128::from(v) && f64::from(f) == (v as f64))
-                    .then_some(StrictF32(f))
-                    .ok_or_else(|| E::custom("i64 loses precision as f32"))
-            }
-            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
-                let f = v as f32;
-                (f.is_finite() && (f as u128) == u128::from(v) && f64::from(f) == (v as f64))
-                    .then_some(StrictF32(f))
-                    .ok_or_else(|| E::custom("u64 loses precision as f32"))
-            }
-        }
-        deserializer.deserialize_any(V)
-    }
-}
-
-struct WidenedSortedColor(ColorRgba);
-
-impl Serialize for WidenedSortedColor {
+impl Serialize for SummaryColorRgba {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut s = serializer.serialize_struct("ColorRgba", 4)?;
-        s.serialize_field("a", &f64::from(self.0.a))?;
-        s.serialize_field("b", &f64::from(self.0.b))?;
-        s.serialize_field("g", &f64::from(self.0.g))?;
-        s.serialize_field("r", &f64::from(self.0.r))?;
+        let mut s = serializer.serialize_struct("SummaryColorRgba", 4)?;
+        s.serialize_field("a", &self.a)?;
+        s.serialize_field("b", &self.b)?;
+        s.serialize_field("g", &self.g)?;
+        s.serialize_field("r", &self.r)?;
         s.end()
     }
 }
 
-impl<'de> Deserialize<'de> for WidenedSortedColor {
+impl<'de> Deserialize<'de> for SummaryColorRgba {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct V;
         impl<'de> Visitor<'de> for V {
-            type Value = WidenedSortedColor;
+            type Value = SummaryColorRgba;
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a ColorRgba JSON object")
+                f.write_str("a SummaryColorRgba JSON object")
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let (mut r, mut g, mut b, mut a) = (None, None, None, None);
                 while let Some(k) = map.next_key::<String>()? {
                     match k.as_str() {
-                        "r" => set_once(&mut r, "r", map.next_value::<StrictF32>()?.0)?,
-                        "g" => set_once(&mut g, "g", map.next_value::<StrictF32>()?.0)?,
-                        "b" => set_once(&mut b, "b", map.next_value::<StrictF32>()?.0)?,
-                        "a" => set_once(&mut a, "a", map.next_value::<StrictF32>()?.0)?,
+                        "r" => set_once(&mut r, "r", map.next_value::<StrictF64>()?.0)?,
+                        "g" => set_once(&mut g, "g", map.next_value::<StrictF64>()?.0)?,
+                        "b" => set_once(&mut b, "b", map.next_value::<StrictF64>()?.0)?,
+                        "a" => set_once(&mut a, "a", map.next_value::<StrictF64>()?.0)?,
                         other => {
                             return Err(de::Error::unknown_field(other, &["a", "b", "g", "r"]));
                         }
                     }
                 }
-                Ok(WidenedSortedColor(ColorRgba {
+                Ok(SummaryColorRgba {
                     r: req(r, "r")?,
                     g: req(g, "g")?,
                     b: req(b, "b")?,
                     a: req(a, "a")?,
-                }))
+                })
             }
         }
         deserializer.deserialize_map(V)
@@ -779,7 +796,7 @@ impl<'de> Deserialize<'de> for NodeSummary {
 pub struct PageSummary {
     pub id: String,
     pub name: String,
-    pub background: Option<ColorRgba>,
+    pub background: Option<SummaryColorRgba>,
     pub root_children: Vec<String>,
 }
 
@@ -794,7 +811,7 @@ impl PageSummary {
 impl Serialize for PageSummary {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut s = serializer.serialize_struct("PageSummary", 4)?;
-        s.serialize_field("background", &self.background.map(WidenedSortedColor))?;
+        s.serialize_field("background", &self.background)?;
         s.serialize_field("id", &self.id)?;
         s.serialize_field("name", &self.name)?;
         s.serialize_field("root_children", &self.root_children)?;
@@ -818,7 +835,7 @@ impl<'de> Deserialize<'de> for PageSummary {
                         "id" => set_once(&mut id, "id", map.next_value()?)?,
                         "name" => set_once(&mut name, "name", map.next_value()?)?,
                         "background" => {
-                            let c = map.next_value::<Option<WidenedSortedColor>>()?.map(|c| c.0);
+                            let c = map.next_value::<Option<SummaryColorRgba>>()?;
                             set_once(&mut bg, "background", c)?;
                         }
                         "root_children" => set_once(&mut kids, "root_children", map.next_value()?)?,

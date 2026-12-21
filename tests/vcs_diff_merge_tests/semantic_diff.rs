@@ -694,10 +694,10 @@ fn diff_emits_complete_page_summary_for_added_and_removed_pages() {
             assert_eq!(ps.id, "page-2");
             assert_eq!(ps.name, "Settings");
             let bg = ps.background.expect("added page background");
-            assert!(bg.r.abs() < f32::EPSILON && !bg.r.is_sign_negative());
-            assert!((bg.g - 0.5).abs() < f32::EPSILON);
-            assert!((bg.b - 1.0).abs() < f32::EPSILON);
-            assert!((bg.a - 1.0).abs() < f32::EPSILON);
+            assert!(bg.r.abs() < f64::EPSILON && !bg.r.is_sign_negative());
+            assert!((bg.g - 0.5).abs() < f64::EPSILON);
+            assert!((bg.b - 1.0).abs() < f64::EPSILON);
+            assert!((bg.a - 1.0).abs() < f64::EPSILON);
             assert_eq!(ps.root_children, vec!["source:settings".to_owned()]);
         }
         other => panic!("expected PageSummary for added page, got {other:?}"),
@@ -715,10 +715,10 @@ fn diff_emits_complete_page_summary_for_added_and_removed_pages() {
             assert_eq!(ps.id, "page-old");
             assert_eq!(ps.name, "Archive");
             let bg = ps.background.expect("removed page background");
-            assert!(bg.r.abs() < f32::EPSILON && !bg.r.is_sign_negative());
-            assert!((bg.g - 0.25).abs() < f32::EPSILON);
-            assert!((bg.b - 0.75).abs() < f32::EPSILON);
-            assert!((bg.a - 1.0).abs() < f32::EPSILON);
+            assert!(bg.r.abs() < f64::EPSILON && !bg.r.is_sign_negative());
+            assert!((bg.g - 0.25).abs() < f64::EPSILON);
+            assert!((bg.b - 0.75).abs() < f64::EPSILON);
+            assert!((bg.a - 1.0).abs() < f64::EPSILON);
             assert_eq!(ps.root_children, vec!["source:archive".to_owned()]);
         }
         other => panic!("expected PageSummary for removed page, got {other:?}"),
@@ -788,12 +788,15 @@ fn diff_change_normalize_clears_negative_zero_across_all_diff_value_variants() {
         after: Some(DiffValue::PageSummary(Box::new(PageSummary {
             id: "page-2".to_owned(),
             name: "P2".to_owned(),
-            background: Some(ColorRgba {
-                r: -0.0,
-                g: -0.0,
-                b: -0.0,
-                a: 1.0,
-            }),
+            background: Some(
+                ColorRgba {
+                    r: -0.0,
+                    g: -0.0,
+                    b: -0.0,
+                    a: 1.0,
+                }
+                .into(),
+            ),
             root_children: Vec::new(),
         }))),
     };
@@ -813,10 +816,10 @@ fn diff_change_normalize_clears_negative_zero_across_all_diff_value_variants() {
     match &summary_change.after {
         Some(DiffValue::PageSummary(ps)) => {
             let bg = ps.background.expect("background");
-            assert!(bg.r.abs() < f32::EPSILON && !bg.r.is_sign_negative());
-            assert!(bg.g.abs() < f32::EPSILON && !bg.g.is_sign_negative());
-            assert!(bg.b.abs() < f32::EPSILON && !bg.b.is_sign_negative());
-            assert!((bg.a - 1.0).abs() < f32::EPSILON);
+            assert!(bg.r.abs() < f64::EPSILON && !bg.r.is_sign_negative());
+            assert!(bg.g.abs() < f64::EPSILON && !bg.g.is_sign_negative());
+            assert!(bg.b.abs() < f64::EPSILON && !bg.b.is_sign_negative());
+            assert!((bg.a - 1.0).abs() < f64::EPSILON);
         }
         other => panic!("expected normalized PageSummary, got {other:?}"),
     }
@@ -923,14 +926,12 @@ fn diff_summaries_preserve_sorted_widened_keys_and_reject_lossy_coercion() {
     );
 
     let hi_page_json = r#"{"background":{"a":1.0,"b":1.0,"g":0.5,"r":0.1234567890123456},"id":"p2","name":"Details","root_children":[]}"#;
-    let hi_page_prop: PropertyValue = serde_json::from_str(hi_page_json).expect("prop");
-    let hi_page_ser = DiffValue::from_serializable(&hi_page_prop);
     let hi_page_de: DiffValue = serde_json::from_str(hi_page_json).expect("de hi page");
     assert!(matches!(
-        hi_page_ser,
-        DiffValue::Property(PropertyValue::Object(_))
+        hi_page_de,
+        DiffValue::PageSummary(ref p)
+            if p.background.is_some_and(|bg| bg.r.to_bits() == 0.1234567890123456_f64.to_bits())
     ));
-    assert_eq!(hi_page_de, hi_page_ser);
     assert_eq!(
         serde_json::to_string(&hi_page_de).expect("ser hi page"),
         hi_page_json

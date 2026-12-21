@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 
 use akort_design::ir::{
     ColorRgba, DiffValue, DocumentColorProfile, NodeId, NodeKind, PageMeta, PluginDataRecord,
-    PreservedFigData, PropertyValue, SharedStyle, SharedStyleKind, SourceId, TextStyle,
-    VariableDef, VariableType, VariableValue, WireGuid,
+    PreservedFigData, SharedStyle, SharedStyleKind, SourceId, TextStyle, VariableDef, VariableType,
+    VariableValue, WireGuid,
 };
 use akort_design::vcs::{MergeConflict, merge_scenes, validate_document_invariants};
 
@@ -775,10 +775,7 @@ fn merge_pages_existence_conflict_emits_sorted_non_widened_page_meta() {
         .find(|c| c.node_id == "page:page-2" && c.property == "existence")
         .expect("page existence conflict");
     assert_eq!(conflict.base, DiffValue::Null);
-    assert!(matches!(
-        conflict.ours,
-        DiffValue::Property(PropertyValue::Object(_))
-    ));
+    assert!(matches!(conflict.ours, DiffValue::PageSummary(_)));
     assert_eq!(
         serde_json::to_string(&conflict.ours).expect("ser ours page"),
         r#"{"background":{"a":1.0,"b":1.0,"g":0.5,"r":0.1},"id":"page-2","name":"Ours Details","root_children":[]}"#
@@ -834,7 +831,7 @@ fn merge_pages_existence_conflict_emits_sorted_non_widened_page_meta() {
 
 #[test]
 fn f144_f145_summary_wire_fixed_point_parity_and_lossless_roundtrip() {
-    use akort_design::ir::{DiffKind, NodeSummary};
+    use akort_design::ir::DiffKind;
     use akort_design::vcs::{
         diff_documents, format_diff_ansi, format_diff_json, format_diff_markdown,
     };
@@ -882,10 +879,12 @@ fn f144_f145_summary_wire_fixed_point_parity_and_lossless_roundtrip() {
             .find(|c| c.kind == DiffKind::Added && c.node_id == format!("page:p-{byte}"))
             .unwrap();
         let p_json = serde_json::to_string(&p_ch.after).unwrap();
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&p_json).unwrap()["background"]["r"],
-            legacy_page_r
+        let exp_r = format!("\"r\":{}", serde_json::to_string(&legacy_page_r).unwrap());
+        assert!(
+            p_json.contains(&exp_r),
+            "byte {byte}: expected {exp_r} in {p_json}"
         );
+        assert!(matches!(p_ch.after, Some(DiffValue::PageSummary(_))));
         assert_eq!(
             Some(serde_json::from_str::<DiffValue>(&p_json).unwrap()),
             p_ch.after
@@ -961,34 +960,33 @@ fn f144_f145_summary_wire_fixed_point_parity_and_lossless_roundtrip() {
         .unwrap();
     assert!(serde_json::to_string(&c31.ours).unwrap().contains(exp_n));
 
-    // F145: exact f64 -9.479744919641935e-35 is preserved bit-exact in NodeSummary and rejected by PageSummary StrictF32.
+    // F145 + F153: exact f64 -9.479744919641935e-35 is preserved bit-exact in BOTH NodeSummary and PageSummary;
+    // direct PageSummary with 31/255 stays typed PageSummary on JSON round-trip, and >53-bit ints stay Property.
     let two_ulp: f64 = -9.479744919641935e-35_f64;
     let node_json = r#"{"height":48.0,"id":"n-2u","is_artboard":false,"kind":"Frame","name":"N","parent":null,"source_id":null,"width":-9.479744919641935e-35}"#;
     let node_dv: DiffValue = serde_json::from_str(node_json).unwrap();
     assert!(
         matches!(node_dv, DiffValue::NodeSummary(ref s) if s.width.to_bits() == two_ulp.to_bits())
     );
-    let tricky_node = DiffValue::from(NodeSummary {
-        id: "n-t".to_owned(),
-        source_id: None,
-        kind: NodeKind::Frame,
-        is_artboard: false,
-        name: "T".to_owned(),
-        parent: None,
-        width: f64::from(-9.479_745e-35_f32),
-        height: 48.0,
+    assert_eq!(serde_json::to_string(&node_dv).unwrap(), node_json);
+    let direct_page = DiffValue::from(akort_design::ir::PageSummary {
+        id: "p-31".to_owned(),
+        name: "P".to_owned(),
+        background: Some(ColorRgba::new(31.0 / 255.0, 0.5, 1.0, 1.0).into()),
+        root_children: Vec::new(),
     });
+    let direct_page_rt: DiffValue =
+        serde_json::from_str(&serde_json::to_string(&direct_page).unwrap()).unwrap();
+    assert!(matches!(direct_page_rt, DiffValue::PageSummary(_)));
+    let pj = r#"{"background":{"a":1.0,"b":1.0,"g":0.5,"r":-9.479744919641935e-35},"id":"p1","name":"P","root_children":[]}"#;
+    let pdv: DiffValue = serde_json::from_str(pj).unwrap();
+    assert!(
+        matches!(pdv, DiffValue::PageSummary(ref p) if p.background.is_some_and(|b| b.r.to_bits() == two_ulp.to_bits()))
+    );
+    assert_eq!(serde_json::to_string(&pdv).unwrap(), pj);
+    let big_int_page = r#"{"background":{"a":1.0,"b":1.0,"g":0.5,"r":9007199254740993},"id":"p1","name":"P","root_children":[]}"#;
     assert!(matches!(
-        serde_json::from_str::<DiffValue>(&serde_json::to_string(&tricky_node).unwrap()).unwrap(),
-        DiffValue::NodeSummary(_)
+        serde_json::from_str::<DiffValue>(big_int_page).unwrap(),
+        DiffValue::Property(_)
     ));
-    for raw_r in ["0.12156862765550612", "-9.479744919641935e-35"] {
-        let pj = format!(
-            r#"{{"background":{{"a":1.0,"b":1.0,"g":0.5,"r":{raw_r}}},"id":"p1","name":"P","root_children":[]}}"#
-        );
-        assert!(matches!(
-            serde_json::from_str::<DiffValue>(&pj).unwrap(),
-            DiffValue::Property(_)
-        ));
-    }
 }

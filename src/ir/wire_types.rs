@@ -627,24 +627,12 @@ impl<'de> Deserialize<'de> for StrictF64 {
         impl<'de> Visitor<'de> for V {
             type Value = StrictF64;
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a finite lossless f64 number")
+                f.write_str("a finite JSON float (f64)")
             }
             fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
                 v.is_finite()
                     .then_some(StrictF64(v))
                     .ok_or_else(|| E::custom("non-finite f64"))
-            }
-            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
-                let f = v as f64;
-                (f.is_finite() && (f as i128) == i128::from(v))
-                    .then_some(StrictF64(f))
-                    .ok_or_else(|| E::custom("i64 loses precision as f64"))
-            }
-            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
-                let f = v as f64;
-                (f.is_finite() && (f as u128) == u128::from(v))
-                    .then_some(StrictF64(f))
-                    .ok_or_else(|| E::custom("u64 loses precision as f64"))
             }
         }
         deserializer.deserialize_any(V)

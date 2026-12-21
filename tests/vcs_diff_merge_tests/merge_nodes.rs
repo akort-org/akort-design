@@ -984,9 +984,12 @@ fn f144_f145_summary_wire_fixed_point_parity_and_lossless_roundtrip() {
         matches!(pdv, DiffValue::PageSummary(ref p) if p.background.is_some_and(|b| b.r.to_bits() == two_ulp.to_bits()))
     );
     assert_eq!(serde_json::to_string(&pdv).unwrap(), pj);
-    let big_int_page = r#"{"background":{"a":1.0,"b":1.0,"g":0.5,"r":9007199254740993},"id":"p1","name":"P","root_children":[]}"#;
-    assert!(matches!(
-        serde_json::from_str::<DiffValue>(big_int_page).unwrap(),
-        DiffValue::Property(_)
-    ));
+    for int_tok in ["1", "9007199254740993", "9223372036854777856"] {
+        let int_page = format!(
+            r#"{{"background":{{"a":1.0,"b":1.0,"g":0.5,"r":{int_tok}}},"id":"p1","name":"P","root_children":[]}}"#
+        );
+        let dv: DiffValue = serde_json::from_str(&int_page).unwrap();
+        assert!(matches!(dv, DiffValue::Property(_)));
+        assert_eq!(serde_json::to_string(&dv).unwrap(), int_page);
+    }
 }

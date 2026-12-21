@@ -794,7 +794,7 @@ fn manifest_budget_cap_and_injected_request_budget_accounting() {
     write_workspace_file(
         tighten_dir.path(),
         MANIFEST_FILE,
-        b"name = \"Tighten\"\n[limits]\nmax_peak_request_bytes = 4096\n",
+        b"name = \"Tighten\"\n[limits]\nmax_peak_request_bytes = 2097152\n",
     );
     write_workspace_file(
         tighten_dir.path(),
@@ -804,13 +804,23 @@ fn manifest_budget_cap_and_injected_request_budget_accounting() {
     let tighten_engine = DesignEngine::new(tighten_dir.path()).expect("tighten engine");
     let big_budget = RequestMemoryBudget::new(64 * 1024 * 1024);
     let hold_1k = big_budget.try_reserve(1024).expect("reserve 1024");
+    tighten_engine
+        .compile_to_fig_with_budget("screens/home.akdesign", None, None, &big_budget)
+        .expect("manifest-tightened 2 MiB cap should compile and charge shared handle");
+    assert_eq!(big_budget.current_bytes(), 1024);
+    assert!(
+        big_budget.peak_bytes() > 1024,
+        "manifest-tightened cap must share peak accounting with caller handle"
+    );
+    let hold_near_cap = big_budget
+        .try_reserve(2 * 1024 * 1024 - 2048)
+        .expect("reserve up to 2 MiB - 1 KiB on 64 MiB handle");
     assert_limit_err(
         tighten_engine.compile_to_fig_with_budget("screens/home.akdesign", None, None, &big_budget),
         "MAX_PEAK_REQUEST_BYTES",
     );
-    assert_eq!(big_budget.current_bytes(), 1024);
-    assert!(big_budget.peak_bytes() >= 1024);
-    drop(hold_1k);
+    assert_eq!(big_budget.current_bytes(), 2 * 1024 * 1024 - 1024);
+    drop((hold_near_cap, hold_1k));
     assert_eq!(big_budget.current_bytes(), 0);
 
     let large_dir = TempDir::new().expect("large budget tempdir");

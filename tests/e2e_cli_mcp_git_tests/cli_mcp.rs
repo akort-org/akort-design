@@ -358,3 +358,94 @@ fn e2e_parity_openpencil_adapter_passes_font_policy_and_consumes_output() {
             > 0
     );
 }
+
+#[test]
+fn cli_openpencil_direct_fig_parity_and_relative_import_enforce_source_digest_limits() {
+    let ws = TempDir::new().expect("ws");
+    let dest = TempDir::new().expect("dest");
+    let ws_str = ws.path().to_str().expect("ws utf8");
+    write_file(ws.path(), MANIFEST_FILE, b"name = \"Seed\"\n");
+    write_file(
+        ws.path(),
+        "screens/main.akdesign",
+        b"artboard \"Sample\" id=\"sample\" w=64 h=64 fill=#ffffff {\n  rect \"Box\" id=\"sample.box\" x=8 y=8 w=24 h=24 fill=#3366ff\n}\n",
+    );
+
+    let direct_fig = ws.path().join("direct.fig");
+    let target_png = ws.path().join("target.png");
+    let _ = run_akort_ok(&[
+        "--root",
+        ws_str,
+        "build",
+        "screens/main.akdesign",
+        "--out",
+        direct_fig.to_str().expect("fig utf8"),
+    ]);
+    let _ = run_akort_ok(&[
+        "--root",
+        ws_str,
+        "render",
+        "screens/main.akdesign",
+        "--format",
+        "png",
+        "--out",
+        target_png.to_str().expect("png utf8"),
+    ]);
+    write_file(
+        ws.path(),
+        MANIFEST_FILE,
+        b"name = \"TightSource\"\n[limits]\nmax_project_files = 1\n",
+    );
+    write_file(
+        ws.path(),
+        "parity.toml",
+        b"[[targets]]\nname = \"direct\"\nsource = \"direct.fig\"\nnode_id = \"sample\"\ntarget_png = \"target.png\"\nmax_diff_pct = 0.0\nmin_ssim = 0.99\n",
+    );
+
+    // F107: OpenPencil parity with a direct `.fig` must enforce cumulative workspace file limits.
+    let mut parity_cmd = Command::new(AKORT_BIN);
+    parity_cmd.current_dir(ws.path()).args([
+        "--root",
+        ws_str,
+        "parity",
+        "parity.toml",
+        "--engine",
+        "openpencil",
+        "--openpencil-bin",
+        "/bin/true",
+    ]);
+    let parity = run_bounded(parity_cmd, CMD_TIMEOUT, "f107-parity");
+    assert!(
+        !parity.status.success(),
+        "direct `.fig` OpenPencil parity must fail when max_project_files = 1"
+    );
+    assert!(
+        parity.stderr.contains("MAX_PROJECT_FILES") || parity.stdout.contains("MAX_PROJECT_FILES"),
+        "expected MAX_PROJECT_FILES, got stderr={} stdout={}",
+        parity.stderr,
+        parity.stdout
+    );
+
+    // F116: Relative `.fig` import into a separate destination must enforce source workspace limits.
+    let dest_out = dest.path().join("imported.akdesign");
+    let mut import_cmd = Command::new(AKORT_BIN);
+    import_cmd.current_dir(ws.path()).args([
+        "--root",
+        ws_str,
+        "import",
+        "direct.fig",
+        "--out",
+        dest_out.to_str().expect("utf8 dest"),
+    ]);
+    let import = run_bounded(import_cmd, CMD_TIMEOUT, "f116-import");
+    assert!(
+        !import.status.success(),
+        "relative `.fig` import into separate dest must fail when source max_project_files = 1"
+    );
+    assert!(
+        import.stderr.contains("MAX_PROJECT_FILES") || import.stdout.contains("MAX_PROJECT_FILES"),
+        "expected MAX_PROJECT_FILES, got stderr={} stdout={}",
+        import.stderr,
+        import.stdout
+    );
+}

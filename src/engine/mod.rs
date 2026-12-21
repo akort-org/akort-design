@@ -266,6 +266,16 @@ impl DesignEngine {
         self.tx.with_read_lock(|| self.peek_manifest_under_fence())
     }
 
+    pub fn with_peeked_read_fence<T>(
+        &self,
+        mut f: impl FnMut(&crate::linker::PeekedManifestSnapshot) -> DesignResult<T>,
+    ) -> DesignResult<T> {
+        self.tx.with_read_lock(|| {
+            let peeked = self.peek_manifest_under_fence()?;
+            f(&peeked)
+        })
+    }
+
     pub fn peek_effective_limits(&self) -> DesignResult<DesignLimits> {
         Ok(self.peek_manifest_snapshot()?.effective_limits)
     }

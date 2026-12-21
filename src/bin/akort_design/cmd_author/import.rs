@@ -9,7 +9,7 @@ use akort_design::ir::FilePrecondition;
 use akort_design::kiwi::convert::import_fig_with_budget_and_limits;
 use akort_design::lang::AkDesignFormatter;
 use akort_design::limits::{DesignLimits, MemoryReservation, RequestMemoryBudget};
-use akort_design::linker::{MANIFEST_FILE, PeekedManifestSnapshot};
+use akort_design::linker::MANIFEST_FILE;
 use akort_design::split_io::{plan_single_file_import_with_limits, split_import_with_limits};
 
 use crate::args::{ParsedCmd, invalid_param};
@@ -243,26 +243,6 @@ fn read_jailed_fig_once(
     Ok((bytes, reservation))
 }
 
-fn verify_manifest_unchanged(
-    engine: &DesignEngine,
-    peeked: &PeekedManifestSnapshot,
-) -> DesignResult<()> {
-    let current_sha = match engine
-        .fs()
-        .stat_digest_with_limit(MANIFEST_FILE, peeked.effective_limits.max_source_bytes)
-    {
-        Ok(digest) => Some(digest.sha256),
-        Err(DesignError::NotFound(_)) => None,
-        Err(err) => return Err(err),
-    };
-    if current_sha.as_deref() != peeked.manifest_sha256.as_deref() {
-        return Err(DesignError::Merge(
-            "manifest `akdesign.toml` changed concurrently after limits peek".to_owned(),
-        ));
-    }
-    Ok(())
-}
-
 fn commit_imported_fig_bytes(
     dest_engine: &DesignEngine,
     fig_bytes: Vec<u8>,
@@ -334,11 +314,10 @@ fn read_jailed_fig_locked(
     fig_rel: &str,
     budget: &RequestMemoryBudget,
 ) -> DesignResult<(Vec<u8>, MemoryReservation)> {
-    let peeked = engine.peek_manifest_snapshot()?;
-    let max_fig = peeked.effective_limits.max_fig_input_bytes;
-    let eff_budget = budget.with_effective_cap(peeked.effective_limits.max_peak_request_bytes);
-    engine.tx().with_read_lock(|| {
-        verify_manifest_unchanged(engine, &peeked)?;
+    engine.with_peeked_read_fence(|peeked| {
+        let max_fig = peeked.effective_limits.max_fig_input_bytes;
+        let eff_budget = budget.with_effective_cap(peeked.effective_limits.max_peak_request_bytes);
+        let _digests = engine.collect_workspace_digests_for_limits(&peeked.effective_limits)?;
         read_jailed_fig_once(
             engine,
             fig_rel,

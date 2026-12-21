@@ -481,18 +481,23 @@ fn splicer_and_compose_enforce_peak_memory_budget() {
 
     let build_n = |base: u32, tag: u8| {
         let mut sp = WireMessageSplicer::new(&full).unwrap();
-        for i in 0..20_u32 {
+        for i in 0..40_u32 {
             sp.push_node_change_value(schema, &kv_nc((1, base + i), "CREATED", "FRAME", None))
                 .unwrap();
         }
-        for i in 0..16_u8 {
-            sp.push_blob_payload(schema, &[tag, i, 1, 2, 3, 4, 5, 6])
-                .unwrap();
+        for i in 0..32_u16 {
+            let mut payload = vec![tag; 4_096];
+            payload[1] = (i & 0xff) as u8;
+            payload[2] = (i >> 8) as u8;
+            sp.push_blob_payload(schema, &payload).unwrap();
         }
         sp.finish_compact_store(schema, &limits).unwrap().0
     };
     let (dst_orig, src_merge) = (build_n(1, 10), build_n(100, 20));
     let same_open_floor = DEFLATE_INFLATE_SCRATCH_BYTES
+        + dst_orig.message_uncompressed_len as usize
+        + src_merge.message_uncompressed_len as usize;
+    let same_encode_floor = DEFLATE_ENCODE_SCRATCH_BYTES
         + dst_orig.message_uncompressed_len as usize
         + src_merge.message_uncompressed_len as usize;
     let probe = RequestMemoryBudget::default();
@@ -508,8 +513,9 @@ fn splicer_and_compose_enforce_peak_memory_budget() {
     )
     .unwrap();
     assert_eq!(probe.current_bytes(), 0);
-    assert!(probe.peak_bytes() > same_open_floor + 1024);
-    let tight_merge = RequestMemoryBudget::new(same_open_floor + 1024);
+    assert!(probe.peak_bytes() > same_open_floor + 4096);
+    assert!(probe.peak_bytes() > same_encode_floor);
+    let tight_merge = RequestMemoryBudget::new(probe.peak_bytes() - 1);
     let mut dst_tight = dst_orig.clone();
     assert_peak_err(compose_wire_stores(
         schema,

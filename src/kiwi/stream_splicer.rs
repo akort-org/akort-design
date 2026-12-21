@@ -268,8 +268,12 @@ fn is_known_blob_index_field(def_name: &str, field: &KiwiField) -> bool {
 }
 
 fn is_ambiguous_blob_numeric_field(def_name: &str, field: &KiwiField) -> bool {
-    is_numeric_blob_type(field)
-        && !KNOWN_BLOB_INDEX_FIELDS.contains(&(def_name, field.name.as_str()))
+    matches!(
+        field.field_type,
+        Some(
+            KiwiFieldType::Uint | KiwiFieldType::Int | KiwiFieldType::Uint64 | KiwiFieldType::Int64
+        )
+    ) && !KNOWN_BLOB_INDEX_FIELDS.contains(&(def_name, field.name.as_str()))
         && field.name.to_ascii_lowercase().contains("blob")
 }
 
@@ -282,6 +286,8 @@ fn check_ambiguous_blob_scalar(
     let idx = match val {
         KiwiValue::Uint(u) => Some(*u),
         KiwiValue::Int(i) => u32::try_from(*i).ok(),
+        KiwiValue::Uint64(u) => u32::try_from(*u).ok(),
+        KiwiValue::Int64(i) => u32::try_from(*i).ok(),
         _ => None,
     };
     if let Some(idx) = idx

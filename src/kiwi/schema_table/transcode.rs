@@ -80,18 +80,86 @@ fn tc(
     }
 }
 
-fn join_path(base: &str, seg: &str) -> String {
-    if base.is_empty() {
-        seg.to_owned()
-    } else {
-        format!("{base}.{seg}")
+#[derive(Clone, Copy)]
+enum PathSeg<'a> {
+    Field(&'a str),
+    Index(usize),
+}
+
+const MAX_PATH_SEGS: usize = MAX_KIWI_DEPTH * 2 + 4;
+
+struct PathStack<'a> {
+    segs: [PathSeg<'a>; MAX_PATH_SEGS],
+    len: usize,
+}
+
+impl<'a> PathStack<'a> {
+    fn new() -> Self {
+        Self {
+            segs: [PathSeg::Index(0); MAX_PATH_SEGS],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, seg: PathSeg<'a>) {
+        if self.len < MAX_PATH_SEGS {
+            self.segs[self.len] = seg;
+            self.len += 1;
+        }
+    }
+
+    fn pop(&mut self) {
+        if self.len > 0 {
+            self.len -= 1;
+        }
+    }
+
+    fn render(&self) -> String {
+        let mut out = String::new();
+        for seg in &self.segs[..self.len] {
+            match *seg {
+                PathSeg::Field(name) => {
+                    if !out.is_empty() {
+                        out.push('.');
+                    }
+                    out.push_str(name);
+                }
+                PathSeg::Index(idx) => {
+                    let _ = fmt::Write::write_fmt(&mut out, format_args!("[{idx}]"));
+                }
+            }
+        }
+        out
+    }
+
+    fn render_or(&self, fallback: &str) -> String {
+        if self.len == 0 {
+            fallback.to_owned()
+        } else {
+            self.render()
+        }
+    }
+
+    fn render_with_field(&self, field: &str) -> String {
+        let mut out = self.render();
+        if !out.is_empty() {
+            out.push('.');
+        }
+        out.push_str(field);
+        out
+    }
+
+    fn render_with_index(&self, idx: usize) -> String {
+        let mut out = self.render();
+        let _ = fmt::Write::write_fmt(&mut out, format_args!("[{idx}]"));
+        out
     }
 }
 
-fn tc_shape(path: &str, expected: &str, value: &KiwiValue) -> SchemaTranscodeError {
+fn tc_shape(path: &PathStack<'_>, expected: &str, value: &KiwiValue) -> SchemaTranscodeError {
     tc(
         SchemaTranscodeErrorKind::InvalidValueShape,
-        path,
+        path.render(),
         format!("expected {expected}, got {value:?}"),
     )
 }
@@ -160,10 +228,14 @@ impl<'a> TranscodeCtx<'a> {
         Ok(())
     }
 
-    fn check_depth_tc(depth: usize, path: &str) -> Result<(), SchemaTranscodeError> {
+    fn check_depth_tc(depth: usize, path: &PathStack<'_>) -> Result<(), SchemaTranscodeError> {
         if depth > MAX_KIWI_DEPTH {
             let msg = format!("Kiwi transcode depth {depth} exceeds MAX_KIWI_DEPTH");
-            Err(tc(SchemaTranscodeErrorKind::DepthExceeded, path, msg))
+            Err(tc(
+                SchemaTranscodeErrorKind::DepthExceeded,
+                path.render(),
+                msg,
+            ))
         } else {
             Ok(())
         }
@@ -173,20 +245,25 @@ impl<'a> TranscodeCtx<'a> {
         &self,
         src_type: &str,
         dst_type: &str,
-        path: &str,
+        path: &PathStack<'_>,
+        fallback: Option<&str>,
     ) -> Result<(&'a KiwiDef, &'a KiwiDef), SchemaTranscodeError> {
         use SchemaTranscodeErrorKind as Tk;
+        let err_path = || match fallback {
+            Some(fb) => path.render_or(fb),
+            None => path.render(),
+        };
         let dst_def = self.target.definition(dst_type).map_err(|_| {
             tc(
                 Tk::MissingTargetType,
-                path,
+                err_path(),
                 format!("target schema missing type `{dst_type}`"),
             )
         })?;
         let src_def = self.source.definition(src_type).map_err(|_| {
             tc(
                 Tk::IncompatibleFieldType,
-                path,
+                err_path(),
                 format!("source schema missing type `{src_type}`"),
             )
         })?;
@@ -195,7 +272,7 @@ impl<'a> TranscodeCtx<'a> {
                 "type kind mismatch: `{src_type}` ({:?}) vs `{dst_type}` ({:?})",
                 src_def.kind, dst_def.kind
             );
-            return Err(tc(Tk::IncompatibleFieldType, path, msg));
+            return Err(tc(Tk::IncompatibleFieldType, err_path(), msg));
         }
         Ok((src_def, dst_def))
     }
@@ -204,33 +281,33 @@ impl<'a> TranscodeCtx<'a> {
         &self,
         src_ft: &KiwiFieldType,
         dst_ft: &KiwiFieldType,
-        path: &str,
+        path: &PathStack<'_>,
     ) -> Result<(), SchemaTranscodeError> {
         use SchemaTranscodeErrorKind as Tk;
         match (src_ft, dst_ft) {
             (KiwiFieldType::Named(s), KiwiFieldType::Named(d)) => {
-                self.resolve_defs(s, d, path).map(|_| ())
+                self.resolve_defs(s, d, path, None).map(|_| ())
             }
             (a, b) if a == b => Ok(()),
             _ => {
                 let msg = format!("incompatible field types: {src_ft:?} vs {dst_ft:?}");
-                Err(tc(Tk::IncompatibleFieldType, path, msg))
+                Err(tc(Tk::IncompatibleFieldType, path.render(), msg))
             }
         }
     }
 
-    fn transcode_type(
+    fn transcode_type<'v>(
         &mut self,
         src_ft: &KiwiFieldType,
         dst_ft: &KiwiFieldType,
-        value: &KiwiValue,
-        path: &str,
+        value: &'v KiwiValue,
+        path: &mut PathStack<'v>,
         depth: usize,
     ) -> Result<KiwiValue, TcErr> {
         use SchemaTranscodeErrorKind as Tk;
         Self::check_depth_tc(depth, path)?;
         self.check_types_compatible(src_ft, dst_ft, path)?;
-        let shape = |msg| TcErr::Schema(tc(Tk::InvalidValueShape, path, msg));
+        let shape = |msg| TcErr::Schema(tc(Tk::InvalidValueShape, path.render(), msg));
         match (src_ft, dst_ft) {
             (KiwiFieldType::Named(s), KiwiFieldType::Named(d)) => {
                 self.transcode_named(s, d, value, path, depth + 1)
@@ -269,17 +346,17 @@ impl<'a> TranscodeCtx<'a> {
             }
             _ => {
                 let msg = format!("incompatible field types: {src_ft:?} vs {dst_ft:?}");
-                Err(tc(Tk::IncompatibleFieldType, path, msg).into())
+                Err(tc(Tk::IncompatibleFieldType, path.render(), msg).into())
             }
         }
     }
 
-    fn transcode_field(
+    fn transcode_field<'v>(
         &mut self,
         src_field: &KiwiField,
         dst_field: &KiwiField,
-        value: &KiwiValue,
-        path: &str,
+        value: &'v KiwiValue,
+        path: &mut PathStack<'v>,
         depth: usize,
     ) -> Result<KiwiValue, TcErr> {
         use SchemaTranscodeErrorKind as Tk;
@@ -288,7 +365,7 @@ impl<'a> TranscodeCtx<'a> {
         else {
             return Err(tc(
                 Tk::IncompatibleFieldType,
-                path,
+                path.render(),
                 "field is missing a Kiwi field type",
             )
             .into());
@@ -304,7 +381,7 @@ impl<'a> TranscodeCtx<'a> {
                     let mut out = self.alloc_vec::<u8>(items.len())?;
                     for (idx, item) in items.iter().enumerate() {
                         let b = item.to_u8_strict().map_err(|m| {
-                            TcErr::Schema(tc(Tk::InvalidValueShape, format!("{path}[{idx}]"), m))
+                            TcErr::Schema(tc(Tk::InvalidValueShape, path.render_with_index(idx), m))
                         })?;
                         out.push(b);
                     }
@@ -318,33 +395,34 @@ impl<'a> TranscodeCtx<'a> {
             .ok_or_else(|| tc_shape(path, "array", value))?;
         let mut out = self.alloc_vec::<KiwiValue>(items.len())?;
         for (idx, item) in items.iter().enumerate() {
-            out.push(self.transcode_type(
-                src_ft,
-                dst_ft,
-                item,
-                &format!("{path}[{idx}]"),
-                depth,
-            )?);
+            path.push(PathSeg::Index(idx));
+            let res = self.transcode_type(src_ft, dst_ft, item, path, depth);
+            path.pop();
+            out.push(res?);
         }
         Ok(KiwiValue::Array(out))
     }
 
-    fn transcode_named(
+    fn transcode_named<'v>(
         &mut self,
         src_type: &str,
         dst_type: &str,
-        value: &KiwiValue,
-        path: &str,
+        value: &'v KiwiValue,
+        path: &mut PathStack<'v>,
         depth: usize,
     ) -> Result<KiwiValue, TcErr> {
         use SchemaTranscodeErrorKind as Tk;
         Self::check_depth_tc(depth, path)?;
-        let err_path = if path.is_empty() { dst_type } else { path };
-        let (src_def, dst_def) = self.resolve_defs(src_type, dst_type, err_path)?;
+        let (src_def, dst_def) = self.resolve_defs(src_type, dst_type, path, Some(dst_type))?;
         match src_def.kind {
             KiwiDefKind::Enum => {
-                let unk_src =
-                    |m: String| TcErr::Schema(tc(Tk::UnknownSourceEnumDiscriminant, err_path, m));
+                let unk_src = |m: String| {
+                    TcErr::Schema(tc(
+                        Tk::UnknownSourceEnumDiscriminant,
+                        path.render_or(dst_type),
+                        m,
+                    ))
+                };
                 let variant_name = match value {
                     KiwiValue::Enum(label, _) | KiwiValue::String(label) => {
                         if label.starts_with("UNKNOWN_")
@@ -376,30 +454,31 @@ impl<'a> TranscodeCtx<'a> {
                     }
                     _ => {
                         let m = format!("expected enum value for `{src_type}`, got {value:?}");
-                        return Err(tc(Tk::InvalidValueShape, err_path, m).into());
+                        return Err(tc(Tk::InvalidValueShape, path.render_or(dst_type), m).into());
                     }
                 };
                 let Some(&target_disc) = dst_def.enum_by_name.get(variant_name) else {
                     let m = format!("target enum `{dst_type}` missing variant `{variant_name}`");
-                    return Err(tc(Tk::MissingTargetEnumVariant, err_path, m).into());
+                    return Err(
+                        tc(Tk::MissingTargetEnumVariant, path.render_or(dst_type), m).into(),
+                    );
                 };
                 Ok(KiwiValue::Enum(self.clone_str(variant_name)?, target_disc))
             }
             KiwiDefKind::Message | KiwiDefKind::Struct => {
                 let map = value.as_object().ok_or_else(|| {
                     let m = format!("expected object for `{src_type}`, got {value:?}");
-                    tc(Tk::InvalidValueShape, err_path, m)
+                    tc(Tk::InvalidValueShape, path.render_or(dst_type), m)
                 })?;
                 let mut out = BTreeMap::new();
                 for (k, v) in map {
                     if src_def.kind == KiwiDefKind::Message && matches!(v, KiwiValue::Null) {
                         continue;
                     }
-                    let fp = join_path(path, k);
                     let Some(&di) = dst_def.fields_by_name.get(k) else {
                         return Err(tc(
                             Tk::SourceOnlyField,
-                            fp,
+                            path.render_with_field(k),
                             format!("target `{dst_type}` missing field `{k}`"),
                         )
                         .into());
@@ -407,7 +486,7 @@ impl<'a> TranscodeCtx<'a> {
                     let Some(&si) = src_def.fields_by_name.get(k) else {
                         return Err(tc(
                             Tk::SourceOnlyField,
-                            fp,
+                            path.render_with_field(k),
                             format!("source `{src_type}` missing field `{k}`"),
                         )
                         .into());
@@ -416,22 +495,27 @@ impl<'a> TranscodeCtx<'a> {
                     if sf.is_array != df.is_array {
                         return Err(tc(
                             Tk::ArrayMismatch,
-                            fp,
+                            path.render_with_field(k),
                             format!("array mismatch on `{dst_type}.{k}`"),
                         )
                         .into());
                     }
-                    let tv = self.transcode_field(sf, df, v, &fp, depth)?;
-                    self.insert_map_entry(&mut out, k, tv)?;
+                    path.push(PathSeg::Field(k.as_str()));
+                    let tv = self.transcode_field(sf, df, v, path, depth);
+                    path.pop();
+                    self.insert_map_entry(&mut out, k, tv?)?;
                 }
                 if dst_def.kind == KiwiDefKind::Struct {
                     for df in &dst_def.fields {
                         if !out.contains_key(&df.name) {
                             let m =
                                 format!("missing required struct field `{dst_type}.{}`", df.name);
-                            return Err(
-                                tc(Tk::InvalidValueShape, join_path(path, &df.name), m).into()
-                            );
+                            return Err(tc(
+                                Tk::InvalidValueShape,
+                                path.render_with_field(&df.name),
+                                m,
+                            )
+                            .into());
                         }
                     }
                 }
@@ -452,7 +536,8 @@ pub fn transcode_value_between_schemas(
         target: target_schema,
         budget: None,
     };
-    match ctx.transcode_named(type_name, type_name, value, "", 0) {
+    let mut path = PathStack::new();
+    match ctx.transcode_named(type_name, type_name, value, &mut path, 0) {
         Ok(v) => Ok(v),
         Err(TcErr::Schema(e)) => Err(e),
         Err(TcErr::Budget(_)) => unreachable!("unbudgeted transcode cannot hit budget error"),
@@ -472,7 +557,8 @@ pub fn transcode_value_between_schemas_with_budget(
         target: dst_schema,
         budget: Some((budget, res)),
     };
-    let out = match ctx.transcode_named(def_name, def_name, value, "", 0) {
+    let mut path = PathStack::new();
+    let out = match ctx.transcode_named(def_name, def_name, value, &mut path, 0) {
         Ok(v) => v,
         Err(TcErr::Schema(e)) => return Err(DesignError::from(e)),
         Err(TcErr::Budget(e)) => return Err(e),

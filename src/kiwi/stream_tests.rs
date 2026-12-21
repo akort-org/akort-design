@@ -388,6 +388,96 @@ fn splicer_and_compose_enforce_peak_memory_budget() {
         &limits,
     ));
     assert!(empty_dst.is_empty() && tight_fast.current_bytes() == 0);
+    let ok_fast = RequestMemoryBudget::new(src_big.estimated_heap_bytes());
+    compose_wire_stores(
+        schema,
+        &mut empty_dst,
+        schema,
+        &src_big,
+        true,
+        &ok_fast,
+        &limits,
+    )
+    .unwrap();
+    assert_eq!(ok_fast.current_bytes(), 0);
+
+    let small_blob = kv_obj([("bytes", KiwiValue::Bytes(vec![7_u8; 64]))]);
+    let tc_probe = RequestMemoryBudget::default();
+    let (_tv, tres) =
+        transcode_value_between_schemas_with_budget(schema, schema, "Blob", &small_blob, &tc_probe)
+            .unwrap();
+    let tc_used = tres.bytes();
+    assert!(tc_used >= 640 + 64);
+    drop(tres);
+    let tc_tight = RequestMemoryBudget::new(tc_used - 1);
+    assert_peak_err(transcode_value_between_schemas_with_budget(
+        schema,
+        schema,
+        "Blob",
+        &small_blob,
+        &tc_tight,
+    ));
+    assert_eq!(tc_tight.current_bytes(), 0);
+    let tc_ok = RequestMemoryBudget::new(tc_used);
+    transcode_value_between_schemas_with_budget(schema, schema, "Blob", &small_blob, &tc_ok)
+        .unwrap();
+    assert_eq!(tc_ok.current_bytes(), 0);
+
+    let mut sp_d = WireMessageSplicer::new(&full).unwrap();
+    sp_d.push_node_change_value(schema, &kv_nc((1, 1), "CREATED", "FRAME", None))
+        .unwrap();
+    sp_d.push_blob_payload(schema, b"d").unwrap();
+    let dst_mix = sp_d.finish_compact_store(schema, &limits).unwrap().0;
+    let mut sp_s = WireMessageSplicer::new(&full).unwrap();
+    sp_s.push_node_change_value(schema, &kv_nc((1, 2), "CREATED", "FRAME", None))
+        .unwrap();
+    sp_s.push_blob_payload(schema, &vec![0_u8; 300 * 1024])
+        .unwrap();
+    let src_mix = sp_s.finish_compact_store(schema, &limits).unwrap().0;
+    let open_floor = DEFLATE_INFLATE_SCRATCH_BYTES
+        + dst_mix.message_uncompressed_len as usize
+        + src_mix.message_uncompressed_len as usize;
+    let probe_mix = RequestMemoryBudget::default();
+    let mut dst_probe_mix = dst_mix.clone();
+    compose_wire_stores(
+        schema,
+        &mut dst_probe_mix,
+        schema,
+        &src_mix,
+        false,
+        &probe_mix,
+        &limits,
+    )
+    .unwrap();
+    assert_eq!(probe_mix.current_bytes(), 0);
+    let mix_peak = probe_mix.peak_bytes();
+    assert!(mix_peak > open_floor + 640);
+    assert!(mix_peak > DEFLATE_ENCODE_SCRATCH_BYTES + src_mix.message_uncompressed_len as usize);
+    let tight_mix = RequestMemoryBudget::new(mix_peak - 1);
+    let mut dst_tight_mix = dst_mix.clone();
+    assert_peak_err(compose_wire_stores(
+        schema,
+        &mut dst_tight_mix,
+        schema,
+        &src_mix,
+        false,
+        &tight_mix,
+        &limits,
+    ));
+    assert_eq!(tight_mix.current_bytes(), 0);
+    let ok_mix = RequestMemoryBudget::new(mix_peak);
+    let mut dst_ok_mix = dst_mix.clone();
+    compose_wire_stores(
+        schema,
+        &mut dst_ok_mix,
+        schema,
+        &src_mix,
+        false,
+        &ok_mix,
+        &limits,
+    )
+    .unwrap();
+    assert_eq!(ok_mix.current_bytes(), 0);
 
     let build_n = |base: u32, tag: u8| {
         let mut sp = WireMessageSplicer::new(&full).unwrap();
@@ -402,6 +492,9 @@ fn splicer_and_compose_enforce_peak_memory_budget() {
         sp.finish_compact_store(schema, &limits).unwrap().0
     };
     let (dst_orig, src_merge) = (build_n(1, 10), build_n(100, 20));
+    let same_open_floor = DEFLATE_INFLATE_SCRATCH_BYTES
+        + dst_orig.message_uncompressed_len as usize
+        + src_merge.message_uncompressed_len as usize;
     let probe = RequestMemoryBudget::default();
     let mut dst_probe = dst_orig.clone();
     compose_wire_stores(
@@ -415,12 +508,8 @@ fn splicer_and_compose_enforce_peak_memory_budget() {
     )
     .unwrap();
     assert_eq!(probe.current_bytes(), 0);
-    assert!(probe.peak_bytes() >= DEFLATE_ENCODE_SCRATCH_BYTES);
-    let tight_cap = DEFLATE_INFLATE_SCRATCH_BYTES
-        + dst_orig.message_uncompressed_len as usize
-        + src_merge.message_uncompressed_len as usize
-        + 1024;
-    let tight_merge = RequestMemoryBudget::new(tight_cap);
+    assert!(probe.peak_bytes() > same_open_floor + 1024);
+    let tight_merge = RequestMemoryBudget::new(same_open_floor + 1024);
     let mut dst_tight = dst_orig.clone();
     assert_peak_err(compose_wire_stores(
         schema,
@@ -432,6 +521,19 @@ fn splicer_and_compose_enforce_peak_memory_budget() {
         &limits,
     ));
     assert_eq!(tight_merge.current_bytes(), 0);
+    let ok_same = RequestMemoryBudget::new(probe.peak_bytes());
+    let mut dst_ok = dst_orig.clone();
+    compose_wire_stores(
+        schema,
+        &mut dst_ok,
+        schema,
+        &src_merge,
+        true,
+        &ok_same,
+        &limits,
+    )
+    .unwrap();
+    assert_eq!(ok_same.current_bytes(), 0);
 }
 
 #[test]
@@ -561,18 +663,89 @@ fn compose_remaps_schema_aware_blob_fields_and_preserves_unknown_enums() {
         true,
         9992,
     );
-    let mut cv = kv_obj([
-        ("customBlob", KiwiValue::Int(0)),
-        ("extraBlobs", KiwiValue::Array(vec![KiwiValue::Uint(2)])),
-    ]);
-    let changed =
-        rewrite_kiwi_blob_indices(&custom, "NodeChange", &mut cv, &res.blob_index_remap).unwrap();
-    assert!(changed);
-    assert_eq!(cv.field("customBlob"), Some(&KiwiValue::Int(2)));
-    assert_eq!(
-        cv.field("extraBlobs"),
-        Some(&KiwiValue::Array(vec![KiwiValue::Uint(3)]))
+    add_field(
+        &mut custom,
+        "NodeChange",
+        "numBlobRef",
+        KiwiFieldType::Uint,
+        false,
+        9993,
     );
+    let mut safe_nc = kv_nc((1, 4), "CREATED", "FRAME", None);
+    if let KiwiValue::Object(m) = &mut safe_nc {
+        m.insert("customBlob".into(), KiwiValue::Int(1));
+        m.insert(
+            "extraBlobs".into(),
+            KiwiValue::Array(vec![KiwiValue::Uint(1), KiwiValue::Uint(99)]),
+        );
+        m.insert("numBlobRef".into(), KiwiValue::Uint(7));
+    }
+    let mut sp_safe = WireMessageSplicer::new(&budget).unwrap();
+    sp_safe.push_node_change_value(&custom, &safe_nc).unwrap();
+    for b in [b"s0".as_slice(), b"d1", b"s2"] {
+        sp_safe.push_blob_payload(&custom, b).unwrap();
+    }
+    let src_safe = sp_safe.finish_compact_store(&custom, &limits).unwrap().0;
+    let mut dst_safe = dst.clone();
+    compose_wire_stores(
+        &custom,
+        &mut dst_safe,
+        &custom,
+        &src_safe,
+        true,
+        &budget,
+        &limits,
+    )
+    .unwrap();
+    let rd_safe = WireStoreReader::open(&dst_safe, &budget, &limits).unwrap();
+    let (ds, _rsf) = rd_safe
+        .decode_primary_node_change(&custom, &dst_safe, WireGuid::new(1, 4), &budget, &limits)
+        .unwrap()
+        .unwrap();
+    assert_eq!(ds.field("customBlob"), Some(&KiwiValue::Int(1)));
+    assert_eq!(
+        ds.field("extraBlobs"),
+        Some(&KiwiValue::Array(vec![
+            KiwiValue::Uint(1),
+            KiwiValue::Uint(99)
+        ]))
+    );
+    assert_eq!(ds.field("numBlobRef"), Some(&KiwiValue::Uint(7)));
+    drop(rd_safe);
+
+    for (field, bad_val) in [
+        ("customBlob", KiwiValue::Int(0)),
+        (
+            "extraBlobs",
+            KiwiValue::Array(vec![KiwiValue::Uint(1), KiwiValue::Uint(2)]),
+        ),
+        ("numBlobRef", KiwiValue::Uint(0)),
+    ] {
+        let mut bad_nc = kv_nc((1, 5), "CREATED", "FRAME", None);
+        if let KiwiValue::Object(m) = &mut bad_nc {
+            m.insert(field.into(), bad_val);
+        }
+        let mut sp_bad = WireMessageSplicer::new(&budget).unwrap();
+        sp_bad.push_node_change_value(&custom, &bad_nc).unwrap();
+        for b in [b"s0".as_slice(), b"d1", b"s2"] {
+            sp_bad.push_blob_payload(&custom, b).unwrap();
+        }
+        let src_bad = sp_bad.finish_compact_store(&custom, &limits).unwrap().0;
+        let mut dst_bad = dst.clone();
+        let err = compose_wire_stores(
+            &custom,
+            &mut dst_bad,
+            &custom,
+            &src_bad,
+            true,
+            &budget,
+            &limits,
+        );
+        assert!(
+            matches!(err, Err(DesignError::Codec(_))),
+            "field {field} must fail closed"
+        );
+    }
 }
 
 #[test]

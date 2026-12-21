@@ -248,19 +248,50 @@ impl<'a> WireMessageSplicer<'a> {
     }
 }
 
-fn is_blob_index_field(field: &KiwiField) -> bool {
-    if !matches!(
+const KNOWN_BLOB_INDEX_FIELDS: &[(&str, &str)] = &[
+    ("Image", "dataBlob"),
+    ("Glyph", "commandsBlob"),
+    ("VectorData", "vectorNetworkBlob"),
+    ("Path", "commandsBlob"),
+];
+
+fn is_numeric_blob_type(field: &KiwiField) -> bool {
+    matches!(
         field.field_type,
         Some(KiwiFieldType::Uint | KiwiFieldType::Int)
-    ) {
-        return false;
+    )
+}
+
+fn is_known_blob_index_field(def_name: &str, field: &KiwiField) -> bool {
+    is_numeric_blob_type(field)
+        && KNOWN_BLOB_INDEX_FIELDS.contains(&(def_name, field.name.as_str()))
+}
+
+fn is_ambiguous_blob_numeric_field(def_name: &str, field: &KiwiField) -> bool {
+    is_numeric_blob_type(field)
+        && !KNOWN_BLOB_INDEX_FIELDS.contains(&(def_name, field.name.as_str()))
+        && field.name.to_ascii_lowercase().contains("blob")
+}
+
+fn check_ambiguous_blob_scalar(
+    def_name: &str,
+    field_name: &str,
+    val: &KiwiValue,
+    remap: &BTreeMap<u32, u32>,
+) -> DesignResult<()> {
+    let idx = match val {
+        KiwiValue::Uint(u) => Some(*u),
+        KiwiValue::Int(i) => u32::try_from(*i).ok(),
+        _ => None,
+    };
+    if let Some(idx) = idx
+        && remap.get(&idx).is_some_and(|&mapped| mapped != idx)
+    {
+        return Err(codec(format!(
+            "ambiguous blob-index field `{def_name}.{field_name}` references moved blob index {idx}"
+        )));
     }
-    let n = field.name.as_str();
-    matches!(n, "blob" | "blobs" | "blobIndex" | "blobIndices")
-        || n.ends_with("Blob")
-        || n.ends_with("Blobs")
-        || n.ends_with("BlobIndex")
-        || n.ends_with("BlobIndices")
+    Ok(())
 }
 
 fn remap_blob_scalar(val: &mut KiwiValue, remap: &BTreeMap<u32, u32>) -> DesignResult<bool> {
@@ -312,7 +343,7 @@ fn rewrite_kiwi_blob_indices_inner(
             continue;
         };
         let field = &def.fields[idx];
-        if is_blob_index_field(field) {
+        if is_known_blob_index_field(def_name, field) {
             if field.is_array {
                 if let KiwiValue::Array(items) = v {
                     for item in items.iter_mut() {
@@ -321,6 +352,16 @@ fn rewrite_kiwi_blob_indices_inner(
                 }
             } else {
                 changed |= remap_blob_scalar(v, remap)?;
+            }
+        } else if is_ambiguous_blob_numeric_field(def_name, field) {
+            if field.is_array {
+                if let KiwiValue::Array(items) = v {
+                    for item in items.iter() {
+                        check_ambiguous_blob_scalar(def_name, &field.name, item, remap)?;
+                    }
+                }
+            } else {
+                check_ambiguous_blob_scalar(def_name, &field.name, v, remap)?;
             }
         } else if let Some(KiwiFieldType::Named(child)) = field.field_type.as_ref() {
             if field.is_array {

@@ -6,12 +6,10 @@ use flate2::bufread::DeflateDecoder;
 use crate::error::{DesignError, DesignResult};
 use crate::ir::hash::sha256_hex;
 use crate::ir::{CompactWireStore, WireBlobSlice, WireByteRange, WireGuid, WireNodeSlice};
-use crate::kiwi::schema_table::message_codec::{
-    encode_message_strict_with_budget, encode_message_with_budget,
-};
 use crate::kiwi::schema_table::{
     KiwiDef, KiwiDefKind, KiwiField, KiwiFieldType, KiwiSchema, KiwiValue, MAX_KIWI_DEPTH,
-    decode_message_with_limits, transcode_value_between_schemas,
+    decode_message_with_limits, encode_message_strict_with_budget, encode_message_with_budget,
+    transcode_value_between_schemas_with_budget,
 };
 use crate::kiwi::wire::{
     ByteReader, ByteWriter, DEFLATE_INFLATE_SCRATCH_BYTES, compress_raw_deflate_into_reservation,
@@ -770,9 +768,9 @@ pub fn compose_wire_stores(
         } else {
             let (bval, bres) =
                 decode_message_with_limits(src_schema, "Blob", src_entry, budget, limits)?;
-            let tres = budget.try_reserve(bres.bytes())?;
-            let transcoded =
-                transcode_value_between_schemas(src_schema, dst_schema, "Blob", &bval)?;
+            let (transcoded, tres) = transcode_value_between_schemas_with_budget(
+                src_schema, dst_schema, "Blob", &bval, budget,
+            )?;
             drop((bval, bres));
             let (enc, eres) =
                 encode_message_strict_with_budget(dst_schema, "Blob", &transcoded, budget)?;
@@ -845,9 +843,13 @@ pub fn compose_wire_stores(
                     splicer.push_node_change_raw(src_reader.slice(s.range)?)?;
                 }
             } else {
-                let tres = budget.try_reserve(dres.bytes())?;
-                let transcoded =
-                    transcode_value_between_schemas(src_schema, dst_schema, "NodeChange", &val)?;
+                let (transcoded, tres) = transcode_value_between_schemas_with_budget(
+                    src_schema,
+                    dst_schema,
+                    "NodeChange",
+                    &val,
+                    budget,
+                )?;
                 drop((val, dres));
                 splicer.push_node_change_strict(dst_schema, &transcoded)?;
                 drop((transcoded, tres));

@@ -16,8 +16,10 @@ pub use schema_table::{
     SchemaTranscodeErrorKind, decode_binary_schema, decode_binary_schema_with_budget,
     decode_binary_schema_with_limits, decode_message, decode_message_with_budget,
     decode_message_with_limits, default_fig_schema, encode_binary_schema, encode_message,
-    encode_message_strict, json_to_kiwi, kiwi_to_json, kiwi_to_property, property_to_kiwi,
-    property_to_kiwi_for_field, property_to_kiwi_for_type, transcode_value_between_schemas,
+    encode_message_strict, encode_message_strict_with_budget, encode_message_with_budget,
+    json_to_kiwi, kiwi_to_json, kiwi_to_property, property_to_kiwi, property_to_kiwi_for_field,
+    property_to_kiwi_for_type, transcode_value_between_schemas,
+    transcode_value_between_schemas_with_budget,
 };
 pub use stream::{
     ScannedWireMessage, WireComposeResult, WireMessageSplicer, WireStoreReader,

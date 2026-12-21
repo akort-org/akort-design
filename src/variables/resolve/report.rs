@@ -94,16 +94,27 @@ fn collect_expanded_node_defs(
     used_style_modes: &mut BTreeMap<String, BTreeMap<String, String>>,
     visiting: &mut BTreeSet<NodeId>,
     visited_count: &mut usize,
-    max_nodes: usize,
+    max_expanded_instances: usize,
+    instance_depth: usize,
+    max_instance_depth: usize,
 ) -> DesignResult<()> {
-    if *visited_count >= max_nodes || !visiting.insert(node_id.clone()) {
+    if !visiting.insert(node_id.clone()) {
         return Ok(());
     }
     let Some(node) = ctx.doc.nodes.get(node_id) else {
         visiting.remove(node_id);
         return Ok(());
     };
-    *visited_count += 1;
+    let next_count = visited_count.saturating_add(1);
+    if next_count > max_expanded_instances {
+        visiting.remove(node_id);
+        return Err(DesignError::LimitExceeded {
+            limit: "MAX_EXPANDED_INSTANCES",
+            actual: next_count as u64,
+            max: max_expanded_instances as u64,
+        });
+    }
+    *visited_count = next_count;
 
     for col in node.pinned_modes.keys() {
         if let Some((col_key, _)) = find_collection(ctx.doc, col) {
@@ -144,7 +155,16 @@ fn collect_expanded_node_defs(
         && let Some(comp_id) = &node.component_id
         && ctx.doc.nodes.contains_key(comp_id)
     {
-        collect_expanded_node_defs(
+        let next_depth = instance_depth.saturating_add(1);
+        if next_depth > max_instance_depth {
+            visiting.remove(node_id);
+            return Err(DesignError::LimitExceeded {
+                limit: "MAX_INSTANCE_DEPTH",
+                actual: next_depth as u64,
+                max: max_instance_depth as u64,
+            });
+        }
+        if let Err(err) = collect_expanded_node_defs(
             ctx,
             occ_id,
             comp_id,
@@ -155,16 +175,18 @@ fn collect_expanded_node_defs(
             used_style_modes,
             visiting,
             visited_count,
-            max_nodes,
-        )?;
+            max_expanded_instances,
+            next_depth,
+            max_instance_depth,
+        ) {
+            visiting.remove(node_id);
+            return Err(err);
+        }
     }
 
     for child_id in &node.children {
-        if *visited_count >= max_nodes {
-            break;
-        }
         let child_occ = occ_id.child(child_id.as_str());
-        collect_expanded_node_defs(
+        if let Err(err) = collect_expanded_node_defs(
             ctx,
             &child_occ,
             child_id,
@@ -175,8 +197,13 @@ fn collect_expanded_node_defs(
             used_style_modes,
             visiting,
             visited_count,
-            max_nodes,
-        )?;
+            max_expanded_instances,
+            instance_depth,
+            max_instance_depth,
+        ) {
+            visiting.remove(node_id);
+            return Err(err);
+        }
     }
 
     visiting.remove(node_id);
@@ -199,7 +226,9 @@ pub fn get_variable_defs_with_limits(
     format: Option<&str>,
     limits: &DesignLimits,
 ) -> DesignResult<VariableDefsReport> {
-    let max_nodes = limits.clamped_to_hard_ceilings().max_nodes;
+    let clamped = limits.clamped_to_hard_ceilings();
+    let max_expanded_instances = clamped.max_expanded_instances;
+    let max_instance_depth = clamped.max_instance_depth;
     let ctx = ResolveCtx::new(doc, overlay)?;
     let parent_map = build_parent_map(doc);
 
@@ -319,7 +348,9 @@ pub fn get_variable_defs_with_limits(
                             &mut used_style_modes,
                             &mut visiting,
                             &mut visited_count,
-                            max_nodes,
+                            max_expanded_instances,
+                            1,
+                            max_instance_depth,
                         );
                         visiting.remove(nid);
                         res?;

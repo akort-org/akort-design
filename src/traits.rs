@@ -133,6 +133,14 @@ pub trait DesignService: Send + Sync {
         file: &str,
         node_ids: Option<&[String]>,
     ) -> DesignResult<BTreeMap<String, CodeConnectEntry>>;
+    fn get_code_connect_map_with_limit(
+        &self,
+        file: &str,
+        node_ids: Option<&[String]>,
+    ) -> DesignResult<(BTreeMap<String, CodeConnectEntry>, Option<usize>)> {
+        self.get_code_connect_map(file, node_ids)
+            .map(|map| (map, None))
+    }
     fn verify_design(&self, file: &str, params: &VerifyDesignParams)
     -> DesignResult<McpToolResult>;
 }

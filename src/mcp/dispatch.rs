@@ -257,8 +257,14 @@ fn dispatch_parsed_call(
             args.viewport.as_ref(),
         ),
         ParsedToolCall::GetCodeConnectMap(args) => service
-            .get_code_connect_map(&args.file, args.node_ids.as_deref())
-            .map(|map| code_connect_map_to_mcp_result(&map)),
+            .get_code_connect_map_with_limit(&args.file, args.node_ids.as_deref())
+            .map(|(map, limit)| {
+                let res = code_connect_map_to_mcp_result(&map);
+                match limit {
+                    Some(max_bytes) => res.with_response_limit_bytes(max_bytes),
+                    None => res,
+                }
+            }),
         ParsedToolCall::VerifyDesign(args) => service.verify_design(&args.file, &args.params),
     };
 
@@ -291,12 +297,15 @@ pub fn dispatch_grouped(
     match parse_grouped_call(raw_args) {
         Ok((spec, parsed)) => {
             let result = dispatch_parsed_call(service, spec, parsed);
+            let max_response_bytes = result
+                .response_limit_bytes()
+                .unwrap_or(MAX_MCP_RESPONSE_BYTES);
             let encoded_len = serde_json::to_string(&result).map_or(usize::MAX, |s| s.len());
-            if encoded_len > MAX_MCP_RESPONSE_BYTES {
+            if encoded_len > max_response_bytes {
                 return Ok(oversized_tool_result(
                     spec.name,
                     encoded_len,
-                    MAX_MCP_RESPONSE_BYTES,
+                    max_response_bytes,
                 ));
             }
             Ok(result)
@@ -489,6 +498,7 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result
 pub struct McpServer<'a> {
     service: &'a dyn DesignService,
     config: McpServerConfig,
+    has_explicit_config: bool,
 }
 
 impl<'a> McpServer<'a> {
@@ -496,21 +506,34 @@ impl<'a> McpServer<'a> {
         Self {
             service,
             config: McpServerConfig::default(),
+            has_explicit_config: false,
         }
     }
 
     pub fn with_config(service: &'a dyn DesignService, config: McpServerConfig) -> Self {
-        Self { service, config }
+        Self {
+            service,
+            config,
+            has_explicit_config: true,
+        }
     }
 
     pub fn config(&self) -> McpServerConfig {
         self.config
     }
 
+    fn effective_response_budget(&self, tool_limit: Option<usize>) -> usize {
+        match tool_limit {
+            Some(limit) if self.has_explicit_config => self.config.max_response_bytes.min(limit),
+            Some(limit) => limit,
+            None => self.config.max_response_bytes,
+        }
+    }
+
     pub fn handle_request(&self, request: &McpRequest) -> Option<McpResponse> {
-        let (resp, tool_name) = self.dispatch_request(request)?;
-        let (bounded, _) =
-            enforce_response_budget(resp, tool_name.as_deref(), self.config.max_response_bytes);
+        let (resp, tool_name, tool_limit) = self.dispatch_request(request)?;
+        let max_response_bytes = self.effective_response_budget(tool_limit);
+        let (bounded, _) = enforce_response_budget(resp, tool_name.as_deref(), max_response_bytes);
         Some(bounded)
     }
 
@@ -547,9 +570,9 @@ impl<'a> McpServer<'a> {
             }
         };
 
-        let (resp, tool_name) = self.dispatch_request(&request)?;
-        let (_, encoded) =
-            enforce_response_budget(resp, tool_name.as_deref(), self.config.max_response_bytes);
+        let (resp, tool_name, tool_limit) = self.dispatch_request(&request)?;
+        let max_response_bytes = self.effective_response_budget(tool_limit);
+        let (_, encoded) = enforce_response_budget(resp, tool_name.as_deref(), max_response_bytes);
         Some(encoded)
     }
 
@@ -580,7 +603,10 @@ impl<'a> McpServer<'a> {
         Ok(())
     }
 
-    fn dispatch_request(&self, request: &McpRequest) -> Option<(McpResponse, Option<String>)> {
+    fn dispatch_request(
+        &self,
+        request: &McpRequest,
+    ) -> Option<(McpResponse, Option<String>, Option<usize>)> {
         if request.jsonrpc != "2.0" || request.method.trim().is_empty() {
             return Some((
                 error_response(
@@ -589,6 +615,7 @@ impl<'a> McpServer<'a> {
                         "expected JSON-RPC 2.0 request with non-empty method",
                     ),
                 ),
+                None,
                 None,
             ));
         }
@@ -605,6 +632,7 @@ impl<'a> McpServer<'a> {
                         initialize_result(request.params.as_ref()),
                     ),
                     None,
+                    None,
                 ))
             }
             "notifications/initialized" | "ping" => {
@@ -613,6 +641,7 @@ impl<'a> McpServer<'a> {
                 }
                 Some((
                     ok_response(request.id.clone(), McpResponseResult::empty()),
+                    None,
                     None,
                 ))
             }
@@ -625,6 +654,7 @@ impl<'a> McpServer<'a> {
                         request.id.clone(),
                         McpResponseResult::ToolsList(tools_list_payload()),
                     ),
+                    None,
                     None,
                 ))
             }
@@ -644,6 +674,7 @@ impl<'a> McpServer<'a> {
                         JsonRpcError::method_not_found(format!("unknown method `{other}`")),
                     ),
                     None,
+                    None,
                 ))
             }
         }
@@ -653,7 +684,7 @@ impl<'a> McpServer<'a> {
         &self,
         id: Option<JsonRpcId>,
         params: Option<&McpRequestParams>,
-    ) -> (McpResponse, Option<String>) {
+    ) -> (McpResponse, Option<String>, Option<usize>) {
         let (name, arguments) = match params {
             Some(McpRequestParams::ToolsCall(call)) => {
                 (call.name.as_str(), call.arguments.as_ref())
@@ -669,6 +700,7 @@ impl<'a> McpServer<'a> {
                                 )),
                             ),
                             None,
+                            None,
                         );
                     }
                 }
@@ -680,6 +712,7 @@ impl<'a> McpServer<'a> {
                                 "`tools/call` requires string parameter `name`",
                             ),
                         ),
+                        None,
                         None,
                     );
                 };
@@ -694,6 +727,7 @@ impl<'a> McpServer<'a> {
                         ),
                     ),
                     None,
+                    None,
                 );
             }
             None | Some(McpRequestParams::Raw(_)) | Some(McpRequestParams::Initialize(_)) => {
@@ -703,16 +737,21 @@ impl<'a> McpServer<'a> {
                         JsonRpcError::invalid_params("`tools/call` params must be a JSON object"),
                     ),
                     None,
+                    None,
                 );
             }
         };
 
         match dispatch_tool_call(self.service, name, arguments) {
-            Ok(tool_result) => (
-                ok_response(id, McpResponseResult::ToolCall(Box::new(tool_result))),
-                Some(name.to_owned()),
-            ),
-            Err(rpc_err) => (error_response(id, rpc_err), None),
+            Ok(tool_result) => {
+                let tool_limit = tool_result.response_limit_bytes();
+                (
+                    ok_response(id, McpResponseResult::ToolCall(Box::new(tool_result))),
+                    Some(name.to_owned()),
+                    tool_limit,
+                )
+            }
+            Err(rpc_err) => (error_response(id, rpc_err), None, None),
         }
     }
 }

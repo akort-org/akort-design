@@ -629,3 +629,97 @@ fn f75_mcp_enforces_manifest_lowered_max_mcp_response_bytes() {
         "verify_design(diff_pixels) expected ResponseTooLarge(max=16), got {diff_err:?}"
     );
 }
+
+#[test]
+fn f135_mcp_stdio_enforces_manifest_response_cap_on_complete_reply() {
+    use akort_design::error::ErrorCode;
+    use akort_design::ir::{McpResponse, McpResponseResult, McpStructuredContent};
+    use akort_design::mcp::{McpServer, McpServerConfig};
+
+    let dir = TempDir::new().expect("tempdir");
+    write_workspace_file(
+        dir.path(),
+        "screens/minimal.akdesign",
+        F75_SCREEN_SOURCE.as_bytes(),
+    );
+    write_workspace_file(
+        dir.path(),
+        "akdesign.toml",
+        b"name = \"F135 Stdio Cap\"\n\n[limits]\nmax_mcp_response_bytes = 512\n",
+    );
+
+    let engine = DesignEngine::new(dir.path()).expect("engine");
+    let server = McpServer::new(&engine);
+
+    for (label, line) in [
+        (
+            "get_metadata",
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_metadata","arguments":{"file":"screens/minimal.akdesign"}}}"#,
+        ),
+        (
+            "get_screenshot",
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_screenshot","arguments":{"file":"screens/minimal.akdesign","nodeId":"header","maxEdge":8}}}"#,
+        ),
+        (
+            "get_design_context",
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_design_context","arguments":{"file":"screens/minimal.akdesign","nodeId":"header"}}}"#,
+        ),
+        (
+            "verify_design(lint)",
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"verify_design","arguments":{"file":"screens/minimal.akdesign","mode":"lint"}}}"#,
+        ),
+    ] {
+        let reply = server
+            .handle_line(line.as_bytes())
+            .unwrap_or_else(|| panic!("{label}: expected JSON-RPC reply"));
+        assert!(
+            reply.len() <= 512,
+            "{label}: complete JSON-RPC reply ({} bytes) exceeded 512-byte manifest cap: {reply}",
+            reply.len()
+        );
+        let parsed: McpResponse = serde_json::from_str(&reply).expect("parse reply");
+        match parsed.result {
+            Some(McpResponseResult::ToolCall(res)) => {
+                assert!(
+                    res.is_error(),
+                    "{label}: expected isError=true on 512-byte cap"
+                );
+                assert!(
+                    matches!(
+                        res.structured_content(),
+                        McpStructuredContent::Error(err)
+                            if err.error.code == ErrorCode::LimitExceeded
+                    ),
+                    "{label}: expected LIMIT_EXCEEDED structured error, got {:?}",
+                    res.structured_content()
+                );
+            }
+            other => panic!("{label}: expected ToolCall response, got {other:?}"),
+        }
+    }
+
+    // Explicit McpServer::with_config still caps lower than workspace defaults.
+    write_workspace_file(
+        dir.path(),
+        "akdesign.toml",
+        b"name = \"F135 Default Cap\"\n",
+    );
+    let strict_server = McpServer::with_config(
+        &engine,
+        McpServerConfig {
+            max_response_bytes: 512,
+            ..McpServerConfig::default()
+        },
+    );
+    let strict_reply = strict_server
+        .handle_line(
+            br#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"get_metadata","arguments":{"file":"screens/minimal.akdesign"}}}"#,
+        )
+        .expect("strict reply");
+    assert!(strict_reply.len() <= 512);
+    let strict_parsed: McpResponse = serde_json::from_str(&strict_reply).expect("parse");
+    assert!(matches!(
+        strict_parsed.result,
+        Some(McpResponseResult::ToolCall(res)) if res.is_error()
+    ));
+}

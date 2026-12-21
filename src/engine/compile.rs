@@ -254,6 +254,18 @@ impl DesignEngine {
         visual: bool,
         opts: DiffOptions,
     ) -> DesignResult<DesignDiffResult> {
+        self.diff_with_effective_limits(base_file, head_file, node_id, visual, opts)
+            .map(|(result, _)| result)
+    }
+
+    pub(super) fn diff_with_effective_limits(
+        &self,
+        base_file: &str,
+        head_file: &str,
+        node_id: Option<&str>,
+        visual: bool,
+        opts: DiffOptions,
+    ) -> DesignResult<(DesignDiffResult, DesignLimits)> {
         let (base, head, effective_limits, effective_budget) = self.tx.with_read_lock(|| {
             let peeked = self.peek_manifest_under_fence()?;
             let effective_budget =
@@ -313,10 +325,13 @@ impl DesignEngine {
             None
         };
 
-        Ok(DesignDiffResult {
-            semantic,
-            visual: visual_report,
-        })
+        Ok((
+            DesignDiffResult {
+                semantic,
+                visual: visual_report,
+            },
+            effective_limits,
+        ))
     }
 
     pub fn diff_png_files(

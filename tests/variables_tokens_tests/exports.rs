@@ -597,3 +597,123 @@ fn css_export_implicit_overlay_does_not_freeze_dependent_aliases() {
         )
     );
 }
+
+#[test]
+fn f138_scoped_variable_defs_honors_max_expanded_instances_without_silent_drop() {
+    use crate::common::make_collection;
+    use akort_design::error::DesignError;
+    use akort_design::ir::{AkDesignDocument, PageMeta};
+    use akort_design::limits::DesignLimits;
+    use akort_design::variables::resolve::get_variable_defs_with_limits;
+
+    let mut doc = AkDesignDocument {
+        name: "F138 Scoped Expansion".to_owned(),
+        ..AkDesignDocument::default()
+    };
+    let (col_k, col_v) = make_collection(
+        "Color",
+        "light",
+        vec![("light", "Light")],
+        vec![make_var(
+            "accent",
+            VariableType::Color,
+            vec![("light", VariableValue::Color(hex("#2563eb")))],
+            None,
+        )],
+    );
+    doc.collections.insert(col_k, col_v);
+
+    let comp_id = NodeId::new("comp.chip");
+    let comp_child_id = NodeId::new("comp.chip.dot");
+    let mut comp_child = NodeRecord {
+        kind: NodeKind::Rectangle,
+        name: "Dot".to_owned(),
+        ..NodeRecord::default()
+    };
+    comp_child
+        .variable_bindings
+        .fields
+        .insert("fill".to_owned(), "Color.accent".to_owned());
+    let mut comp = NodeRecord {
+        kind: NodeKind::Component,
+        name: "Chip".to_owned(),
+        children: vec![comp_child_id.clone()],
+        ..NodeRecord::default()
+    };
+    comp.variable_bindings
+        .fields
+        .insert("stroke".to_owned(), "Color.accent".to_owned());
+
+    let board_id = NodeId::new("screen.board");
+    let mut board = NodeRecord {
+        kind: NodeKind::Frame,
+        name: "Board".to_owned(),
+        ..NodeRecord::default()
+    };
+    doc.nodes.insert(comp_child_id, comp_child);
+    doc.nodes.insert(comp_id.clone(), comp);
+
+    for i in 0..12 {
+        let inst_id = NodeId::new(format!("inst.chip.{i}"));
+        let inst = NodeRecord {
+            kind: NodeKind::Instance,
+            name: format!("Chip{i}"),
+            component_id: Some(comp_id.clone()),
+            ..NodeRecord::default()
+        };
+        board.children.push(inst_id.clone());
+        doc.nodes.insert(inst_id, inst);
+    }
+    doc.nodes.insert(board_id.clone(), board);
+    doc.pages.push(PageMeta {
+        id: NodeId::new("page.1"),
+        name: "Page 1".to_owned(),
+        background: None,
+        root_children: vec![comp_id, board_id.clone()],
+    });
+    // 15 authored nodes total (1 artboard + 2 component nodes + 12 instances),
+    // expanding to 24 bound occurrences (12 component roots + 12 component children).
+    assert_eq!(doc.nodes.len(), 15);
+
+    let low_authored = DesignLimits {
+        max_nodes: 15,
+        ..DesignLimits::default()
+    };
+    let ok_report = get_variable_defs_with_limits(
+        &doc,
+        Some(board_id.as_str()),
+        None,
+        Some("json"),
+        &low_authored,
+    )
+    .expect("max_nodes=15 must not truncate 24 valid expanded component bindings");
+    assert_eq!(
+        ok_report.bindings.len(),
+        24,
+        "all 24 expanded component bindings must be reported"
+    );
+
+    let low_expanded = DesignLimits {
+        max_expanded_instances: 15,
+        ..DesignLimits::default()
+    };
+    let err = get_variable_defs_with_limits(
+        &doc,
+        Some(board_id.as_str()),
+        None,
+        Some("json"),
+        &low_expanded,
+    )
+    .expect_err("max_expanded_instances=15 must return LimitExceeded instead of silently stopping");
+    assert!(
+        matches!(
+            err,
+            DesignError::LimitExceeded {
+                limit: "MAX_EXPANDED_INSTANCES",
+                actual: 16,
+                max: 15,
+            }
+        ),
+        "expected MAX_EXPANDED_INSTANCES LimitExceeded(actual=16, max=15), got {err:?}"
+    );
+}

@@ -439,12 +439,22 @@ pub enum McpContentBlock {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpToolResult {
     is_error: bool,
     content: Vec<McpContentBlock>,
     structured_content: McpStructuredContent,
+    #[serde(skip)]
+    response_limit_bytes: Option<usize>,
+}
+
+impl PartialEq for McpToolResult {
+    fn eq(&self, other: &Self) -> bool {
+        self.is_error == other.is_error
+            && self.content == other.content
+            && self.structured_content == other.structured_content
+    }
 }
 
 #[derive(Deserialize)]
@@ -476,6 +486,7 @@ impl McpToolResult {
             is_error,
             content,
             structured_content,
+            response_limit_bytes: None,
         };
         if !result.has_text_content() {
             return Err("McpToolResult.content must contain at least one non-empty text block");
@@ -505,6 +516,7 @@ impl McpToolResult {
             is_error: false,
             content,
             structured_content,
+            response_limit_bytes: None,
         }
     }
 
@@ -521,7 +533,17 @@ impl McpToolResult {
                 text: message.clone(),
             }],
             structured_content: McpStructuredContent::error(code, message),
+            response_limit_bytes: None,
         }
+    }
+
+    pub fn with_response_limit_bytes(mut self, max_bytes: usize) -> Self {
+        self.response_limit_bytes = Some(max_bytes);
+        self
+    }
+
+    pub fn response_limit_bytes(&self) -> Option<usize> {
+        self.response_limit_bytes
     }
 
     pub fn is_error(&self) -> bool {

@@ -139,7 +139,8 @@ impl DesignEngine {
                         passed: total_errors == 0,
                         cells: report.cells.into_iter().map(matrix_cell_to_mcp).collect(),
                     });
-                return Ok(McpToolResult::ok(summary, structured));
+                return Ok(McpToolResult::ok(summary, structured)
+                    .with_response_limit_bytes(peek.effective_limits.max_mcp_response_bytes));
             }
 
             let resolved = self.resolve_linked_view_with_limits(
@@ -176,7 +177,8 @@ impl DesignEngine {
                 issues: lint.issues,
                 overlaps: overlap_analysis_to_mcp(lint.overlaps),
             });
-            Ok(McpToolResult::ok(summary, structured))
+            Ok(McpToolResult::ok(summary, structured)
+                .with_response_limit_bytes(peek.effective_limits.max_mcp_response_bytes))
         })
     }
 
@@ -249,7 +251,8 @@ impl DesignEngine {
                         passed: total_overlaps == 0 && !any_truncated,
                         cells: report.cells.into_iter().map(matrix_cell_to_mcp).collect(),
                     });
-                return Ok(McpToolResult::ok(summary, structured));
+                return Ok(McpToolResult::ok(summary, structured)
+                    .with_response_limit_bytes(peek.effective_limits.max_mcp_response_bytes));
             }
 
             let resolved = self.resolve_linked_view_with_limits(
@@ -294,7 +297,8 @@ impl DesignEngine {
                 truncated: overlaps.truncated,
                 reports: overlaps.reports,
             });
-            Ok(McpToolResult::ok(summary, structured))
+            Ok(McpToolResult::ok(summary, structured)
+                .with_response_limit_bytes(peek.effective_limits.max_mcp_response_bytes))
         })
     }
 
@@ -379,11 +383,10 @@ impl DesignEngine {
             ssim: report.ssim,
             diff_bounds: bounds.map(diff_bounds_to_mcp),
         });
-        Ok(McpToolResult::ok_with_blocks(
-            summary,
-            extra_blocks,
-            structured,
-        ))
+        Ok(
+            McpToolResult::ok_with_blocks(summary, extra_blocks, structured)
+                .with_response_limit_bytes(effective_limits.max_mcp_response_bytes),
+        )
     }
 
     fn verify_diff_design(
@@ -409,7 +412,7 @@ impl DesignEngine {
             }
         };
 
-        let result = self.diff(
+        let (result, effective_limits) = self.diff_with_effective_limits(
             base,
             file,
             node_id,
@@ -438,7 +441,8 @@ impl DesignEngine {
             semantic: result.semantic,
             visual: result.visual,
         });
-        Ok(McpToolResult::ok(summary, structured))
+        Ok(McpToolResult::ok(summary, structured)
+            .with_response_limit_bytes(effective_limits.max_mcp_response_bytes))
     }
 }
 
@@ -488,7 +492,8 @@ impl DesignService for DesignEngine {
             file: file.to_owned(),
             node_id: node_id.map(str::to_owned),
         });
-        Ok(McpToolResult::ok(xml, structured))
+        Ok(McpToolResult::ok(xml, structured)
+            .with_response_limit_bytes(effective_limits.max_mcp_response_bytes))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -531,6 +536,7 @@ impl DesignService for DesignEngine {
             client_frameworks,
             client_languages,
         )
+        .map(|res| res.with_response_limit_bytes(effective_limits.max_mcp_response_bytes))
     }
 
     fn get_variable_defs(
@@ -564,6 +570,7 @@ impl DesignService for DesignEngine {
             format,
             &effective_limits,
         )
+        .map(|res| res.with_response_limit_bytes(effective_limits.max_mcp_response_bytes))
     }
 
     // Read-only MCP contract (`persist_cache: false`): cold compiles stay strictly in memory.
@@ -632,11 +639,10 @@ impl DesignService for DesignEngine {
             cache_hit: rendered.artifact.cache_hit,
             diagnostics: rendered.output.diagnostics,
         });
-        Ok(McpToolResult::ok_with_blocks(
-            summary,
-            vec![image_block],
-            structured,
-        ))
+        Ok(
+            McpToolResult::ok_with_blocks(summary, vec![image_block], structured)
+                .with_response_limit_bytes(effective_limits.max_mcp_response_bytes),
+        )
     }
 
     fn get_code_connect_map(
@@ -644,18 +650,29 @@ impl DesignService for DesignEngine {
         file: &str,
         node_ids: Option<&[String]>,
     ) -> DesignResult<BTreeMap<String, CodeConnectEntry>> {
-        let linked = self.tx.with_read_lock(|| {
+        self.get_code_connect_map_with_limit(file, node_ids)
+            .map(|(map, _)| map)
+    }
+
+    fn get_code_connect_map_with_limit(
+        &self,
+        file: &str,
+        node_ids: Option<&[String]>,
+    ) -> DesignResult<(BTreeMap<String, CodeConnectEntry>, Option<usize>)> {
+        let (linked, max_response_bytes) = self.tx.with_read_lock(|| {
             let peek = self.peek_manifest_under_fence()?;
             let effective_budget =
                 RequestMemoryBudget::new(peek.effective_limits.max_peak_request_bytes);
-            self.load_and_link_with_peeked(
+            let linked = self.load_and_link_with_peeked(
                 file,
                 ParseMode::LosslessImport,
                 Some(&effective_budget),
                 &peek,
-            )
+            )?;
+            Ok((linked, peek.effective_limits.max_mcp_response_bytes))
         })?;
-        get_code_connect_map(&linked.document, node_ids)
+        let map = get_code_connect_map(&linked.document, node_ids)?;
+        Ok((map, Some(max_response_bytes)))
     }
 
     fn verify_design(

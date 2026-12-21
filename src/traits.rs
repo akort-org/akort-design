@@ -141,6 +141,9 @@ pub trait DesignService: Send + Sync {
         self.get_code_connect_map(file, node_ids)
             .map(|map| (map, None))
     }
+    fn effective_mcp_response_limit_bytes(&self) -> Option<usize> {
+        None
+    }
     fn verify_design(&self, file: &str, params: &VerifyDesignParams)
     -> DesignResult<McpToolResult>;
 }

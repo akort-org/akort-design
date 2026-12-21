@@ -698,6 +698,66 @@ fn f135_mcp_stdio_enforces_manifest_response_cap_on_complete_reply() {
         }
     }
 
+    // `tools/list` under a 512-byte manifest cap must also respect the cap.
+    let list_reply = server
+        .handle_line(br#"{"jsonrpc":"2.0","id":10,"method":"tools/list"}"#)
+        .expect("tools/list reply");
+    assert!(
+        list_reply.len() <= 512,
+        "tools/list reply ({} bytes) exceeded 512-byte manifest cap: {list_reply}",
+        list_reply.len()
+    );
+    let list_parsed: McpResponse = serde_json::from_str(&list_reply).expect("parse tools/list");
+    assert!(
+        list_parsed.error.as_ref().is_some_and(|e| e.code == -32603),
+        "tools/list under 512-byte cap must emit JSON-RPC -32603 LIMIT_EXCEEDED, got {list_parsed:?}"
+    );
+
+    // Under a 256-byte cap, replacement limit errors AND service NOT_FOUND errors must still fit <= 256 bytes.
+    write_workspace_file(
+        dir.path(),
+        "akdesign.toml",
+        b"name = \"F135 Tiny Cap\"\n\n[limits]\nmax_mcp_response_bytes = 256\n",
+    );
+    let long_missing_node = format!("missing_{}", "node_".repeat(24));
+    let missing_req = format!(
+        r#"{{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{{"name":"get_metadata","arguments":{{"file":"screens/minimal.akdesign","nodeId":"{long_missing_node}"}}}}}}"#
+    );
+    for (label, req) in [
+        (
+            "metadata_256",
+            r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"get_metadata","arguments":{"file":"screens/minimal.akdesign"}}}"#,
+        ),
+        (
+            "screenshot_256",
+            r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"get_screenshot","arguments":{"file":"screens/minimal.akdesign","nodeId":"header","maxEdge":8}}}"#,
+        ),
+        ("not_found_256", missing_req.as_str()),
+    ] {
+        let reply = server
+            .handle_line(req.as_bytes())
+            .unwrap_or_else(|| panic!("{label}: expected reply"));
+        assert!(
+            reply.len() <= 256,
+            "{label}: final reply ({} bytes) exceeded 256-byte cap: {reply}",
+            reply.len()
+        );
+        let parsed: McpResponse = serde_json::from_str(&reply).expect("parse 256 reply");
+        assert!(
+            matches!(
+                parsed.result,
+                Some(McpResponseResult::ToolCall(ref res))
+                    if res.is_error()
+                        && matches!(
+                            res.structured_content(),
+                            McpStructuredContent::Error(err)
+                                if err.error.code == ErrorCode::LimitExceeded
+                        )
+            ),
+            "{label}: expected compact LIMIT_EXCEEDED tool error <=256B, got {parsed:?}"
+        );
+    }
+
     // Explicit McpServer::with_config still caps lower than workspace defaults.
     write_workspace_file(
         dir.path(),

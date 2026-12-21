@@ -299,13 +299,17 @@ pub fn dispatch_grouped(
             let result = dispatch_parsed_call(service, spec, parsed);
             let max_response_bytes = result
                 .response_limit_bytes()
+                .or_else(|| service.effective_mcp_response_limit_bytes())
                 .unwrap_or(MAX_MCP_RESPONSE_BYTES);
             let encoded_len = serde_json::to_string(&result).map_or(usize::MAX, |s| s.len());
             if encoded_len > max_response_bytes {
-                return Ok(oversized_tool_result(
-                    spec.name,
-                    encoded_len,
-                    max_response_bytes,
+                let detailed = oversized_tool_result(spec.name, encoded_len, max_response_bytes);
+                if serde_json::to_string(&detailed).is_ok_and(|s| s.len() <= max_response_bytes) {
+                    return Ok(detailed);
+                }
+                return Ok(McpToolResult::err(
+                    ErrorCode::LimitExceeded,
+                    "LIMIT_EXCEEDED",
                 ));
             }
             Ok(result)
@@ -388,16 +392,17 @@ fn enforce_response_budget(
     }
 
     let actual_bytes = serialized.len();
+    let resp_id = response.id;
     let fallback = match tool_name {
         Some(tool) => {
             let err_result = oversized_tool_result(tool, actual_bytes, max_response_bytes);
             ok_response(
-                response.id,
+                resp_id.clone(),
                 McpResponseResult::ToolCall(Box::new(err_result)),
             )
         }
         None => error_response(
-            response.id,
+            resp_id.clone(),
             JsonRpcError::with_data(
                 JSONRPC_INTERNAL_ERROR,
                 format!(
@@ -407,11 +412,46 @@ fn enforce_response_budget(
             ),
         ),
     };
-    let encoded = serde_json::to_string(&fallback).unwrap_or_else(|_| {
+    if let Ok(encoded) = serde_json::to_string(&fallback)
+        && encoded.len() <= max_response_bytes
+    {
+        return (fallback, encoded);
+    }
+
+    if tool_name.is_some() {
+        let compact_tool = ok_response(
+            resp_id.clone(),
+            McpResponseResult::ToolCall(Box::new(McpToolResult::err(
+                ErrorCode::LimitExceeded,
+                "LIMIT_EXCEEDED",
+            ))),
+        );
+        if let Ok(encoded) = serde_json::to_string(&compact_tool)
+            && encoded.len() <= max_response_bytes
+        {
+            return (compact_tool, encoded);
+        }
+    }
+
+    let compact_rpc = error_response(
+        resp_id,
+        JsonRpcError::new(JSONRPC_INTERNAL_ERROR, "LIMIT_EXCEEDED"),
+    );
+    if let Ok(encoded) = serde_json::to_string(&compact_rpc)
+        && encoded.len() <= max_response_bytes
+    {
+        return (compact_rpc, encoded);
+    }
+
+    let minimal_rpc = error_response(
+        Some(JsonRpcId::Null),
+        JsonRpcError::new(JSONRPC_INTERNAL_ERROR, "LIMIT_EXCEEDED"),
+    );
+    let encoded = serde_json::to_string(&minimal_rpc).unwrap_or_else(|_| {
         r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"LIMIT_EXCEEDED"}}"#
             .to_owned()
     });
-    (fallback, encoded)
+    (minimal_rpc, encoded)
 }
 
 fn oversized_request_error_json(actual_bytes: usize, max_bytes: usize) -> String {
@@ -523,7 +563,9 @@ impl<'a> McpServer<'a> {
     }
 
     fn effective_response_budget(&self, tool_limit: Option<usize>) -> usize {
-        match tool_limit {
+        let workspace_limit =
+            tool_limit.or_else(|| self.service.effective_mcp_response_limit_bytes());
+        match workspace_limit {
             Some(limit) if self.has_explicit_config => self.config.max_response_bytes.min(limit),
             Some(limit) => limit,
             None => self.config.max_response_bytes,
@@ -555,8 +597,8 @@ impl<'a> McpServer<'a> {
                     Some(JsonRpcId::Null),
                     JsonRpcError::parse_error(format!("invalid JSON: {msg}")),
                 );
-                let (_, encoded) =
-                    enforce_response_budget(resp, None, self.config.max_response_bytes);
+                let max_response_bytes = self.effective_response_budget(None);
+                let (_, encoded) = enforce_response_budget(resp, None, max_response_bytes);
                 return Some(encoded);
             }
             Err(McpRequestParseError::InvalidRequest { id, message }) => {
@@ -564,8 +606,8 @@ impl<'a> McpServer<'a> {
                     Some(id.unwrap_or(JsonRpcId::Null)),
                     JsonRpcError::invalid_request(message),
                 );
-                let (_, encoded) =
-                    enforce_response_budget(resp, None, self.config.max_response_bytes);
+                let max_response_bytes = self.effective_response_budget(None);
+                let (_, encoded) = enforce_response_budget(resp, None, max_response_bytes);
                 return Some(encoded);
             }
         };

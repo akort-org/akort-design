@@ -675,6 +675,16 @@ impl DesignService for DesignEngine {
         Ok((map, Some(max_response_bytes)))
     }
 
+    fn effective_mcp_response_limit_bytes(&self) -> Option<usize> {
+        self.tx
+            .with_read_lock(|| {
+                let peek = self.peek_manifest_under_fence()?;
+                Ok(peek.effective_limits.max_mcp_response_bytes)
+            })
+            .ok()
+            .or(Some(self.config.limits.max_mcp_response_bytes))
+    }
+
     fn verify_design(
         &self,
         file: &str,

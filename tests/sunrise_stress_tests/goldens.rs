@@ -248,13 +248,13 @@ fn sunrise_official_figma_1x_goldens_parity() {
         let d = rep.diff.as_ref().expect("PixelDiffReport");
         assert_eq!((d.width, d.height), dims, "golden dims `{name}`");
         eprintln!(
-            "FIGMA_GOLDEN {name} ({node_id}): diff={:.4}% ssim={:.4}",
-            d.diff_pct, d.ssim
+            "FIGMA_GOLDEN {name} ({node_id}): changed_px={}/{} ssim={:.4}",
+            d.changed_pixels, d.total_pixels, d.ssim
         );
         if !(d.diff_pct <= FIGMA_GOLDEN_MAX_DIFF && d.ssim >= FIGMA_GOLDEN_MIN_SSIM && rep.passed) {
             failures.push(format!(
-                "{name} ({node_id}): diff={:.4}% ssim={:.4} passed={} diag={:?}",
-                d.diff_pct, d.ssim, rep.passed, rep.diagnostics
+                "{name} ({node_id}): changed_px={}/{} ssim={:.4} passed={} diag={:?}",
+                d.changed_pixels, d.total_pixels, d.ssim, rep.passed, rep.diagnostics
             ));
         }
     }

@@ -439,6 +439,7 @@ fn inherit_component_properties(
         strokes_overridden,
         opacity_overridden,
         size_overridden,
+        component_swapped: _,
     } = override_flags;
     if effective_inst.auto_layout.is_none() {
         effective_inst.auto_layout = resolved_comp.auto_layout.clone();

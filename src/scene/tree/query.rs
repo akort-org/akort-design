@@ -265,6 +265,7 @@ pub(super) struct OverrideFlags {
     pub(super) strokes_overridden: bool,
     pub(super) opacity_overridden: bool,
     pub(super) size_overridden: bool,
+    pub(super) component_swapped: bool,
 }
 
 #[derive(Clone)]
@@ -386,6 +387,7 @@ pub(super) fn apply_matching_overrides(
                         == Some(def_id) =>
                 {
                     node.component_id = Some(comp_id.clone());
+                    flags.component_swapped = true;
                 }
                 _ => {}
             }
@@ -421,6 +423,7 @@ pub(super) fn apply_matching_overrides(
             }
             OverrideValue::ComponentSwap(comp_id) => {
                 node.component_id = Some(comp_id.clone());
+                flags.component_swapped = true;
             }
             OverrideValue::StrokePaints(paints) => {
                 if paints.is_empty() {

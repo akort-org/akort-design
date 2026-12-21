@@ -336,6 +336,12 @@ impl<'a> RenderSession<'a> {
             self.apply_drop_shadows(target, node, path, fill_rule, world_ts, clip_mask)?;
         }
 
+        struct DeferredStrokes {
+            baked: Option<Vec<(Path, FillRule)>>,
+            vector_path: Option<Path>,
+            _legacy_res: Option<MemoryReservation>,
+        }
+        let mut deferred_strokes: Option<DeferredStrokes> = None;
         match node.kind {
             NodeKind::Text => {
                 collect_node_paint_diagnostics(node, true, true, &mut self.diagnostics);
@@ -406,9 +412,13 @@ impl<'a> RenderSession<'a> {
                 } else {
                     None
                 };
+                let has_unresized_dashed_stroke = node.strokes.iter().any(|s| {
+                    s.paint.visible && s.paint.opacity > 0.0 && !s.dash_pattern.is_empty()
+                }) && (w - node.width).abs() <= 1e-3
+                    && (h - node.height).abs() <= 1e-3;
                 let mut baked_stroke_paths: Option<Vec<(Path, FillRule)>> =
                     if resized_vector_stroke_path.is_none()
-                        && node.kind == NodeKind::Vector
+                        && (node.kind == NodeKind::Vector || has_unresized_dashed_stroke)
                         && let Some(vec_data) = node.vector.as_ref()
                         && !vec_data.baked_stroke_paths.is_empty()
                     {
@@ -671,102 +681,134 @@ impl<'a> RenderSession<'a> {
                     } else {
                         collect_node_paint_diagnostics(node, true, false, &mut self.diagnostics);
                     }
-                    if let Some(baked) = &baked_stroke_paths {
-                        for stroke in &node.strokes {
-                            if !stroke.paint.visible || stroke.paint.opacity <= 0.0 {
-                                continue;
-                            }
-                            for (sub_path, sub_rule) in baked {
-                                self.dispatch_paint_fill(
-                                    target,
-                                    sub_path,
-                                    *sub_rule,
-                                    world_ts,
-                                    w,
-                                    h,
-                                    clip_mask,
-                                    &stroke.paint,
-                                    node.id.as_str(),
-                                )?;
-                            }
-                        }
-                    } else if let Some(stroke_path) =
-                        vector_stroke_path.as_ref().or(shape_path.as_ref())
-                    {
-                        let force_center = vector_stroke_path.is_some()
-                            && !stroke_path
-                                .segments()
-                                .any(|s| matches!(s, PathSegment::Close));
-                        for stroke in &node.strokes {
-                            if force_center && stroke.align != StrokeAlign::Center {
-                                let mut centered = stroke.clone();
-                                centered.align = StrokeAlign::Center;
-                                self.dispatch_paint_stroke(
-                                    target,
-                                    stroke_path,
-                                    fill_rule,
-                                    world_ts,
-                                    w,
-                                    h,
-                                    clip_mask,
-                                    node,
-                                    &centered,
-                                )?;
-                            } else {
-                                self.dispatch_paint_stroke(
-                                    target,
-                                    stroke_path,
-                                    fill_rule,
-                                    world_ts,
-                                    w,
-                                    h,
-                                    clip_mask,
-                                    node,
-                                    stroke,
-                                )?;
-                            }
-                        }
-                    }
+                    deferred_strokes = Some(DeferredStrokes {
+                        baked: baked_stroke_paths,
+                        vector_path: vector_stroke_path,
+                        _legacy_res: _legacy_baked_paths_res,
+                    });
                 } else {
                     collect_node_paint_diagnostics(node, true, true, &mut self.diagnostics);
                 }
             }
         }
 
-        if children.is_empty() {
-            return Ok(());
-        }
-        let mut ordered_children = children.to_vec();
-        if node
-            .auto_layout
-            .as_ref()
-            .is_some_and(|al| al.reverse_z_index)
-        {
-            ordered_children.reverse();
-        }
-
-        let own_clip = if node.clips_content {
-            let Some(path) = &shape_path else {
-                return Ok(());
-            };
-            let (mut mask, res) = self.alloc_mask_evicting(target.width(), target.height())?;
-            mask.fill_path(path, fill_rule, true, world_ts);
-            if let Some(parent_mask) = clip_mask {
-                intersect_mask_in_place(&mut mask, parent_mask);
+        if !children.is_empty() {
+            let mut ordered_children = children.to_vec();
+            if node
+                .auto_layout
+                .as_ref()
+                .is_some_and(|al| al.reverse_z_index)
+            {
+                ordered_children.reverse();
             }
-            Some((mask, res))
-        } else {
-            None
-        };
-        let active_clip = own_clip.as_ref().map_or(clip_mask, |(m, _)| Some(m));
 
-        self.render_children_with_masks(
-            target,
-            &ordered_children,
-            world_ts,
-            Some(abs_origin),
-            active_clip,
-        )
+            let own_clip = if node.clips_content {
+                if let Some(path) = &shape_path {
+                    let (mut mask, res) =
+                        self.alloc_mask_evicting(target.width(), target.height())?;
+                    mask.fill_path(path, fill_rule, true, world_ts);
+                    if let Some(parent_mask) = clip_mask {
+                        intersect_mask_in_place(&mut mask, parent_mask);
+                    }
+                    Some((mask, res))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if !node.clips_content || own_clip.is_some() {
+                let active_clip = own_clip.as_ref().map_or(clip_mask, |(m, _)| Some(m));
+                self.render_children_with_masks(
+                    target,
+                    &ordered_children,
+                    world_ts,
+                    Some(abs_origin),
+                    active_clip,
+                )?;
+            }
+        }
+
+        if let Some(DeferredStrokes {
+            baked: baked_stroke_paths,
+            vector_path: vector_stroke_path,
+            _legacy_res: _legacy_baked_paths_res,
+        }) = deferred_strokes
+        {
+            if let Some(baked) = &baked_stroke_paths {
+                let mut inside_mask_cache: Option<(tiny_skia::Mask, MemoryReservation)> = None;
+                for stroke in &node.strokes {
+                    if !stroke.paint.visible || stroke.paint.opacity <= 0.0 {
+                        continue;
+                    }
+                    let stroke_clip = if node.kind != NodeKind::Vector
+                        && stroke.align == StrokeAlign::Inside
+                        && let Some(path) = &shape_path
+                    {
+                        if inside_mask_cache.is_none() {
+                            let (mut mask, res) =
+                                self.alloc_mask_evicting(target.width(), target.height())?;
+                            mask.fill_path(path, fill_rule, true, world_ts);
+                            if let Some(parent_mask) = clip_mask {
+                                intersect_mask_in_place(&mut mask, parent_mask);
+                            }
+                            inside_mask_cache = Some((mask, res));
+                        }
+                        inside_mask_cache.as_ref().map(|(m, _)| m)
+                    } else {
+                        clip_mask
+                    };
+                    for (sub_path, sub_rule) in baked {
+                        self.dispatch_paint_fill(
+                            target,
+                            sub_path,
+                            *sub_rule,
+                            world_ts,
+                            w,
+                            h,
+                            stroke_clip,
+                            &stroke.paint,
+                            node.id.as_str(),
+                        )?;
+                    }
+                }
+            } else if let Some(stroke_path) = vector_stroke_path.as_ref().or(shape_path.as_ref()) {
+                let force_center = vector_stroke_path.is_some()
+                    && !stroke_path
+                        .segments()
+                        .any(|s| matches!(s, PathSegment::Close));
+                for stroke in &node.strokes {
+                    if force_center && stroke.align != StrokeAlign::Center {
+                        let mut centered = stroke.clone();
+                        centered.align = StrokeAlign::Center;
+                        self.dispatch_paint_stroke(
+                            target,
+                            stroke_path,
+                            fill_rule,
+                            world_ts,
+                            w,
+                            h,
+                            clip_mask,
+                            node,
+                            &centered,
+                        )?;
+                    } else {
+                        self.dispatch_paint_stroke(
+                            target,
+                            stroke_path,
+                            fill_rule,
+                            world_ts,
+                            w,
+                            h,
+                            clip_mask,
+                            node,
+                            stroke,
+                        )?;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn decode_resized_vector_stroke_path(

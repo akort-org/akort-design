@@ -3,8 +3,8 @@ use std::rc::Rc;
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    AkDesignDocument, CapabilityDiagnostic, ExpandedInstance, NodeId, NodeKind, NodeRecord,
-    OccurrenceId, SourceId,
+    AkDesignDocument, CapabilityDiagnostic, ExpandedInstance, InstanceOverride, NodeId, NodeKind,
+    NodeRecord, OccurrenceId, OverrideValue, SourceId,
 };
 use crate::limits::DesignLimits;
 
@@ -432,7 +432,8 @@ impl<'a> ExpandCtx<'a> {
         if node.kind == NodeKind::Instance
             && let Some(comp_ref) = effective.component_id.clone()
         {
-            let comp_swapped = effective.component_id != node.component_id;
+            let comp_swapped =
+                override_flags.component_swapped || effective.component_id != node.component_id;
             return self.start_instance_node(
                 InstanceExpandInput {
                     inst_node: node,
@@ -521,8 +522,25 @@ impl<'a> ExpandCtx<'a> {
             .source_id
             .as_ref()
             .map_or(segment, SourceId::as_str);
+        let filtered_local_overrides: Vec<InstanceOverride>;
+        let local_overrides_slice: &[InstanceOverride] = if input.comp_swapped {
+            filtered_local_overrides = input
+                .inst_node
+                .instance_overrides
+                .iter()
+                .filter(|ov| {
+                    ov.target_path.starts_with("@prop:")
+                        || ov.target_path.contains("/@prop:")
+                        || matches!(ov.value, OverrideValue::Property(_))
+                })
+                .cloned()
+                .collect();
+            &filtered_local_overrides
+        } else {
+            &input.inst_node.instance_overrides
+        };
         let combined_overrides: Rc<[ScopedOverride]> = Rc::from(build_nested_overrides(
-            &input.inst_node.instance_overrides,
+            local_overrides_slice,
             scope.overrides.as_ref(),
             input.rel_path.as_ref(),
             input.source_rel_path.as_ref(),

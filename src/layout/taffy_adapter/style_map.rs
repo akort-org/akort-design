@@ -252,15 +252,29 @@ pub(super) fn build_node_style(
     }
 
     if !ignore_min_max {
+        let empty_grow_frame =
+            node.kind == NodeKind::Frame && node.children.is_empty() && node.layout_grow > 0.0;
         style.min_size = Size {
             width: match node.min_width.filter(|v| v.is_finite()) {
                 Some(v) => LengthPercentageAuto::length(v.max(0.0)),
-                None if fill_h => LengthPercentageAuto::length(0.0),
+                None if fill_h => {
+                    LengthPercentageAuto::length(if empty_grow_frame && node.width >= 1.0 {
+                        1.0
+                    } else {
+                        0.0
+                    })
+                }
                 None => LengthPercentageAuto::AUTO,
             },
             height: match node.min_height.filter(|v| v.is_finite()) {
                 Some(v) => LengthPercentageAuto::length(v.max(0.0)),
-                None if fill_v => LengthPercentageAuto::length(0.0),
+                None if fill_v => {
+                    LengthPercentageAuto::length(if empty_grow_frame && node.height >= 1.0 {
+                        1.0
+                    } else {
+                        0.0
+                    })
+                }
                 None => LengthPercentageAuto::AUTO,
             },
         };

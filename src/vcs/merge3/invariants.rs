@@ -13,9 +13,10 @@ use super::index::{
 };
 use super::order::{check_children_cycles, check_parent_cycles, validate_sibling_order_keys};
 use super::variants::{
+    ActiveOverride, active_override_values, active_overrides_from_root,
     canonical_property_override_key, collect_relevant_property_overrides,
-    resolve_instance_target_component, scope_overrides_for_child,
-    scope_overrides_for_slot_children, validate_instance_overrides_with_limits,
+    resolve_instance_target_component, scope_active_overrides_for_node,
+    validate_instance_overrides_with_limits,
 };
 
 pub(super) fn collect_paint_token_refs(
@@ -229,10 +230,11 @@ impl<'a> InstanceCycleCheckCtx<'a> {
         let mut reachable = CompBitSet::new(self.comp_ids.len());
         reachable.insert(comp_idx);
 
-        let mut stack: Vec<(&NodeId, Vec<InstanceOverride>)> = resolved_comp
+        let initial_outer = active_overrides_from_root(scoped_props);
+        let mut stack: Vec<(&NodeId, Vec<ActiveOverride>)> = resolved_comp
             .children
             .iter()
-            .map(|cid| (cid, scoped_props.clone()))
+            .map(|cid| (cid, initial_outer.clone()))
             .collect();
         let mut seen: BTreeSet<&NodeId> = BTreeSet::new();
         while let Some((nid, cur_outer)) = stack.pop() {
@@ -246,9 +248,11 @@ impl<'a> InstanceCycleCheckCtx<'a> {
             let Some(node) = self.doc.nodes.get(nid) else {
                 continue;
             };
-            let child_outer = scope_overrides_for_child(node, &cur_outer);
             if node.kind == NodeKind::Instance {
-                match self.check_instance(node, &child_outer, current_depth + 1, component_stack) {
+                let inst_outer = active_override_values(&scope_active_overrides_for_node(
+                    node, &cur_outer, true,
+                ));
+                match self.check_instance(node, &inst_outer, current_depth + 1, component_stack) {
                     Ok(Some((child_depth, child_reachable))) => {
                         max_subtree_depth = max_subtree_depth.max(1 + child_depth);
                         reachable.union_with(&child_reachable);
@@ -261,11 +265,7 @@ impl<'a> InstanceCycleCheckCtx<'a> {
                 }
             }
             if !node.children.is_empty() {
-                let children_outer = if node.kind == NodeKind::Instance {
-                    scope_overrides_for_slot_children(node, &cur_outer)
-                } else {
-                    child_outer
-                };
+                let children_outer = scope_active_overrides_for_node(node, &cur_outer, false);
                 for child_id in &node.children {
                     stack.push((child_id, children_outer.clone()));
                 }

@@ -671,3 +671,233 @@ fn f197_empty_hug_keeps_authored_size_when_unstretched_and_stretches_on_cross_ax
         "parent col stretch main height",
     );
 }
+
+fn make_empty_hug_frame(id: &str, w: f32, h: f32, align_self: Option<Align>) -> NodeRecord {
+    let mut f = make_frame(id, 0.0, 0.0, w, h, vec![]);
+    f.layout_sizing_h = SizingMode::Hug;
+    f.layout_sizing_v = SizingMode::Hug;
+    f.align_self = align_self;
+    f.auto_layout = Some(AutoLayout {
+        mode: LayoutMode::Vertical,
+        ..Default::default()
+    });
+    f
+}
+
+fn make_hug_parent(
+    id: &str,
+    mode: LayoutMode,
+    align_items: Align,
+    children: Vec<&str>,
+) -> NodeRecord {
+    let mut f = make_frame(id, 0.0, 0.0, 0.0, 0.0, children);
+    f.layout_sizing_h = SizingMode::Hug;
+    f.layout_sizing_v = SizingMode::Hug;
+    f.auto_layout = Some(AutoLayout {
+        mode,
+        align_items,
+        ..Default::default()
+    });
+    f
+}
+
+#[test]
+fn f197_hug_parent_with_single_stretched_empty_hug_child_keeps_authored_cross_size() {
+    let row_items = make_hug_parent(
+        "row-items",
+        LayoutMode::Horizontal,
+        Align::Stretch,
+        vec!["child-items"],
+    );
+    let child_items = make_empty_hug_frame("child-items", 40.0, 20.0, None);
+
+    let row_self = make_hug_parent(
+        "row-self",
+        LayoutMode::Horizontal,
+        Align::Start,
+        vec!["child-self"],
+    );
+    let child_self = make_empty_hug_frame("child-self", 40.0, 20.0, Some(Align::Stretch));
+
+    let col_items = make_hug_parent(
+        "col-items",
+        LayoutMode::Vertical,
+        Align::Stretch,
+        vec!["child-col"],
+    );
+    let child_col = make_empty_hug_frame("child-col", 40.0, 20.0, None);
+
+    let doc = make_doc(
+        vec!["row-items", "row-self", "col-items"],
+        vec![
+            row_items,
+            child_items,
+            row_self,
+            child_self,
+            col_items,
+            child_col,
+        ],
+    );
+    let map = TaffyLayoutEngine
+        .compute_layout(
+            &doc,
+            &NodeId::new("page-1"),
+            &ResolvedView::default(),
+            &MockTextShaper,
+        )
+        .expect("f197 hug parent single stretched empty child layout succeeds");
+
+    assert_approx(
+        map[&OccurrenceId::new("row-items")].height,
+        20.0,
+        "row-items.h",
+    );
+    assert_approx(
+        map[&OccurrenceId::new("child-items")].height,
+        20.0,
+        "child-items.h",
+    );
+    assert_approx(
+        map[&OccurrenceId::new("child-items")].width,
+        40.0,
+        "child-items.w",
+    );
+
+    assert_approx(
+        map[&OccurrenceId::new("row-self")].height,
+        20.0,
+        "row-self.h",
+    );
+    assert_approx(
+        map[&OccurrenceId::new("child-self")].height,
+        20.0,
+        "child-self.h",
+    );
+    assert_approx(
+        map[&OccurrenceId::new("child-self")].width,
+        40.0,
+        "child-self.w",
+    );
+
+    assert_approx(
+        map[&OccurrenceId::new("col-items")].width,
+        40.0,
+        "col-items.w",
+    );
+    assert_approx(
+        map[&OccurrenceId::new("child-col")].width,
+        40.0,
+        "child-col.w",
+    );
+    assert_approx(
+        map[&OccurrenceId::new("child-col")].height,
+        20.0,
+        "child-col.h",
+    );
+}
+
+#[test]
+fn f197_hug_parent_with_stretched_empty_hug_child_and_taller_sibling_stretches_to_sibling() {
+    let row_items = make_hug_parent(
+        "row-items",
+        LayoutMode::Horizontal,
+        Align::Stretch,
+        vec!["empty-a", "tall-a"],
+    );
+    let empty_a = make_empty_hug_frame("empty-a", 40.0, 20.0, None);
+    let tall_a = make_rect("tall-a", 0.0, 0.0, 50.0, 100.0);
+
+    let row_self = make_hug_parent(
+        "row-self",
+        LayoutMode::Horizontal,
+        Align::Start,
+        vec!["empty-b", "tall-b"],
+    );
+    let empty_b = make_empty_hug_frame("empty-b", 40.0, 20.0, Some(Align::Stretch));
+    let tall_b = make_rect("tall-b", 0.0, 0.0, 50.0, 100.0);
+
+    let doc = make_doc(
+        vec!["row-items", "row-self"],
+        vec![row_items, empty_a, tall_a, row_self, empty_b, tall_b],
+    );
+    let map = TaffyLayoutEngine
+        .compute_layout(
+            &doc,
+            &NodeId::new("page-1"),
+            &ResolvedView::default(),
+            &MockTextShaper,
+        )
+        .expect("f197 hug parent with taller sibling layout succeeds");
+
+    assert_approx(
+        map[&OccurrenceId::new("row-items")].height,
+        100.0,
+        "row-items.h",
+    );
+    assert_approx(
+        map[&OccurrenceId::new("empty-a")].height,
+        100.0,
+        "empty-a.h",
+    );
+    assert_approx(map[&OccurrenceId::new("empty-a")].width, 40.0, "empty-a.w");
+
+    assert_approx(
+        map[&OccurrenceId::new("row-self")].height,
+        100.0,
+        "row-self.h",
+    );
+    assert_approx(
+        map[&OccurrenceId::new("empty-b")].height,
+        100.0,
+        "empty-b.h",
+    );
+    assert_approx(map[&OccurrenceId::new("empty-b")].width, 40.0, "empty-b.w");
+}
+
+#[test]
+fn f197_fixed_small_parent_with_stretched_empty_hug_child_stretches_to_parent() {
+    let mut row_items = make_frame("row-fixed-items", 0.0, 0.0, 200.0, 10.0, vec!["empty-a"]);
+    row_items.auto_layout = Some(AutoLayout {
+        mode: LayoutMode::Horizontal,
+        align_items: Align::Stretch,
+        ..Default::default()
+    });
+    let empty_a = make_empty_hug_frame("empty-a", 40.0, 20.0, None);
+
+    let mut row_self = make_frame("row-fixed-self", 0.0, 0.0, 200.0, 10.0, vec!["empty-b"]);
+    row_self.auto_layout = Some(AutoLayout {
+        mode: LayoutMode::Horizontal,
+        align_items: Align::Start,
+        ..Default::default()
+    });
+    let empty_b = make_empty_hug_frame("empty-b", 40.0, 20.0, Some(Align::Stretch));
+
+    let doc = make_doc(
+        vec!["row-fixed-items", "row-fixed-self"],
+        vec![row_items, empty_a, row_self, empty_b],
+    );
+    let map = TaffyLayoutEngine
+        .compute_layout(
+            &doc,
+            &NodeId::new("page-1"),
+            &ResolvedView::default(),
+            &MockTextShaper,
+        )
+        .expect("f197 fixed 10px parent layout succeeds");
+
+    assert_approx(
+        map[&OccurrenceId::new("row-fixed-items")].height,
+        10.0,
+        "fixed-items.h",
+    );
+    assert_approx(map[&OccurrenceId::new("empty-a")].height, 10.0, "empty-a.h");
+    assert_approx(map[&OccurrenceId::new("empty-a")].width, 40.0, "empty-a.w");
+
+    assert_approx(
+        map[&OccurrenceId::new("row-fixed-self")].height,
+        10.0,
+        "fixed-self.h",
+    );
+    assert_approx(map[&OccurrenceId::new("empty-b")].height, 10.0, "empty-b.h");
+    assert_approx(map[&OccurrenceId::new("empty-b")].width, 40.0, "empty-b.w");
+}

@@ -564,3 +564,157 @@ fn dirty_instance_reconciles_empty_guid_path_symbol_override_assignments() {
         0
     );
 }
+
+#[test]
+fn dirty_instance_unmodeled_assignment_does_not_steal_modeled_def_slot() {
+    let compiler = KiwiFigCompiler::new();
+    let mk_txt = |l: u32, text: &str, lx: f32| {
+        kv_obj([
+            ("defID", mk_guid(1, l)),
+            (
+                "value",
+                kv_obj([(
+                    "textValue",
+                    kv_obj([("characters", KiwiValue::String(text.to_owned()))]),
+                )]),
+            ),
+            (
+                "legacyDerivedTextData",
+                kv_obj([("layoutSize", mk_sz(lx, 12.0))]),
+            ),
+        ])
+    };
+    let mk_float = |l: u32, v: f32| {
+        kv_obj([
+            ("defID", mk_guid(1, l)),
+            ("value", kv_obj([("floatValue", KiwiValue::Float(v))])),
+        ])
+    };
+    let ncs = vec![
+        mk_nc(0, 0, "DOCUMENT", "Document", vec![]),
+        mk_nc(
+            1,
+            1,
+            "CANVAS",
+            "Page 1",
+            vec![("parentIndex", mk_pi(0, 0, "!"))],
+        ),
+        mk_nc(
+            1,
+            10,
+            "SYMBOL",
+            "CardComp",
+            vec![
+                ("parentIndex", mk_pi(1, 1, "!")),
+                ("size", mk_sz(120.0, 40.0)),
+            ],
+        ),
+        mk_nc(
+            1,
+            20,
+            "INSTANCE",
+            "CardInst",
+            vec![
+                ("parentIndex", mk_pi(1, 1, "\"")),
+                ("size", mk_sz(120.0, 40.0)),
+                (
+                    "componentPropAssignments",
+                    KiwiValue::Array(vec![
+                        mk_float(100, 16.5),
+                        mk_float(102, 8.25),
+                        mk_txt(102, "KeepTop", 60.0),
+                    ]),
+                ),
+                (
+                    "symbolData",
+                    kv_obj([
+                        ("symbolID", mk_guid(1, 10)),
+                        (
+                            "symbolOverrides",
+                            KiwiValue::Array(vec![kv_obj([
+                                ("guidPath", kv_obj([("guids", KiwiValue::Array(vec![]))])),
+                                (
+                                    "componentPropAssignments",
+                                    KiwiValue::Array(vec![
+                                        mk_txt(100, "KeepEmptyPath", 40.0),
+                                        mk_txt(101, "OldSub", 50.0),
+                                    ]),
+                                ),
+                            ])]),
+                        ),
+                    ]),
+                ),
+            ],
+        ),
+    ];
+    let container = encode_test_fig(ncs, vec![]);
+
+    let (mut doc, assets) = compiler.import_fig(&container).expect("import");
+    let inst_id = doc
+        .nodes
+        .values()
+        .find(|n| n.wire_guid == Some(WireGuid::new(1, 20)))
+        .expect("CardInst")
+        .id
+        .clone();
+    let inst = doc.nodes.get_mut(&inst_id).expect("mut CardInst");
+    let mut edited = false;
+    for ov in &mut inst.instance_overrides {
+        if ov.target_path == "@prop:1:101" {
+            ov.value = OverrideValue::Text("NewSub".to_owned());
+            edited = true;
+        }
+    }
+    assert!(edited, "expected flattened @prop:1:101 override");
+
+    let fig_dirty = compiler
+        .compile_fig(&doc, &assets, None)
+        .expect("compile dirty");
+    let (ncs_dirty, _) = decode_fig_message_parts(&fig_dirty);
+    let wire_inst = ncs_dirty[&(1, 20)].last().expect("wire CardInst");
+    let top = wire_inst["componentPropAssignments"]
+        .as_array()
+        .expect("top assigns");
+    assert_eq!(top.len(), 5);
+
+    let rows_for = |lid: u64| -> Vec<&serde_json::Value> {
+        top.iter()
+            .filter(|a| a["defID"]["localID"].as_u64() == Some(lid))
+            .collect()
+    };
+
+    let rows_100 = rows_for(100);
+    assert_eq!(rows_100.len(), 2);
+    assert_eq!(rows_100[0]["value"]["floatValue"], 16.5);
+    assert!(rows_100[0]["value"].get("textValue").is_none());
+    assert_eq!(
+        rows_100[1]["value"]["textValue"]["characters"],
+        "KeepEmptyPath"
+    );
+    assert_eq!(
+        rows_100[1]["legacyDerivedTextData"]["layoutSize"]["x"],
+        40.0
+    );
+
+    let rows_102 = rows_for(102);
+    assert_eq!(rows_102.len(), 2);
+    assert_eq!(rows_102[0]["value"]["floatValue"], 8.25);
+    assert!(rows_102[0]["value"].get("textValue").is_none());
+    assert_eq!(rows_102[1]["value"]["textValue"]["characters"], "KeepTop");
+    assert_eq!(
+        rows_102[1]["legacyDerivedTextData"]["layoutSize"]["x"],
+        60.0
+    );
+
+    let rows_101 = rows_for(101);
+    assert_eq!(rows_101.len(), 1);
+    assert_eq!(rows_101[0]["value"]["textValue"]["characters"], "NewSub");
+    assert!(rows_101[0].get("legacyDerivedTextData").is_none());
+    assert_eq!(
+        wire_inst["symbolData"]
+            .get("symbolOverrides")
+            .and_then(|v| v.as_array())
+            .map_or(0, Vec::len),
+        0
+    );
+}

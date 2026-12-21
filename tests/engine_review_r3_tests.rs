@@ -900,33 +900,68 @@ fn f196_edited_dashed_frame_stroke_ignores_and_omits_stale_baked_outline() {
             .image
     };
     let is_blue = |c: [u8; 4]| c[2] > 200 && c[0] < 40 && c[3] > 200;
-    let top_blue = |im: &RgbaImage, y_off: u32| -> usize {
-        let (dx, dy) = ((im.width - 100) / 2, (im.height - 60) / 2);
-        (12..88)
+    let top_blue = |im: &RgbaImage, w: u32, h: u32, y_off: u32| -> usize {
+        let (dx, dy) = ((im.width - w) / 2, (im.height - h) / 2);
+        (12..w - 12)
             .filter(|&x| is_blue(px(im, dx + x, dy + y_off)))
             .count()
     };
-    let center = |im: &RgbaImage| -> [u8; 4] {
-        px(im, (im.width - 100) / 2 + 50, (im.height - 60) / 2 + 30)
+    let center = |im: &RgbaImage, w: u32, h: u32| -> [u8; 4] {
+        px(im, (im.width - w) / 2 + 50, (im.height - h) / 2 + 30)
     };
 
     // Unmodified imported dashed frame retains and renders its baked stroke paths.
     let orig_im = render_card(&base_doc, &card_id);
-    assert!(is_blue(center(&orig_im)), "unmodified must use baked path");
-    assert_eq!(top_blue(&orig_im, 1), 0);
+    assert!(is_blue(center(&orig_im, 100, 60)), "unmodified baked path");
+    assert_eq!(top_blue(&orig_im, 100, 60, 1), 0);
 
-    // Editing dash_pattern or stroke.weight invalidates baked paths on direct render and compiled .fig.
-    let edit_dash: fn(&mut Stroke) = |s| s.dash_pattern = vec![40.0, 2.0];
-    let edit_weight: fn(&mut Stroke) = |s| s.weight = 8.0;
-    for (label, mutate, check_y, min_px) in [
-        ("dash_pattern", edit_dash, 1_u32, 50_usize),
-        ("stroke.weight", edit_weight, 5_u32, 20_usize),
-    ] {
+    // Editing stroke geometry (hidden first stroke too), size, or radii invalidates baked paths.
+    type StrokeInvalidationCase = (&'static str, fn(&mut NodeRecord), u32, usize);
+    let cases: [StrokeInvalidationCase; 7] = [
+        (
+            "dash_pattern",
+            |n| n.strokes[0].dash_pattern = vec![40.0, 2.0],
+            1,
+            50,
+        ),
+        ("stroke.weight", |n| n.strokes[0].weight = 8.0, 5, 20),
+        (
+            "hidden_first_stroke",
+            |n| {
+                let vis = n.strokes[0].clone();
+                n.strokes[0].paint.visible = false;
+                n.strokes[0].weight = 8.0;
+                n.strokes.push(vis);
+            },
+            1,
+            20,
+        ),
+        ("width", |n| n.width = 140.0, 1, 20),
+        ("height", |n| n.height = 80.0, 1, 20),
+        (
+            "corner_radius",
+            |n| n.corner_radii = CornerRadii::uniform(16.0),
+            1,
+            20,
+        ),
+        (
+            "corner_radii",
+            |n| n.corner_radii.bottom_right = 20.0,
+            1,
+            20,
+        ),
+    ];
+    for (label, mutate, check_y, min_px) in cases {
         let mut edited = base_doc.clone();
-        mutate(&mut edited.nodes.get_mut(&card_id).unwrap().strokes[0]);
+        let card = edited.nodes.get_mut(&card_id).unwrap();
+        mutate(card);
+        let (w, h) = (card.width as u32, card.height as u32);
         let direct_im = render_card(&edited, &card_id);
-        assert_eq!(center(&direct_im)[3], 0, "{label}: stale outline reused");
-        assert!(top_blue(&direct_im, check_y) > min_px, "{label}: no stroke");
+        assert_eq!(center(&direct_im, w, h)[3], 0, "{label}: stale outline");
+        assert!(
+            top_blue(&direct_im, w, h, check_y) > min_px,
+            "{label}: miss"
+        );
 
         let fig = compile_fig_with_budget(&edited, &base_assets, None, &mem).unwrap();
         let (reimp, _) = import_fig_with_budget(&fig, &mem).unwrap();
@@ -940,7 +975,10 @@ fn f196_edited_dashed_frame_stroke_ignores_and_omits_stale_baked_outline() {
             "{label}: compiled .fig kept stale strokeGeometry"
         );
         let reimp_im = render_card(&reimp, &rid);
-        assert_eq!(center(&reimp_im)[3], 0, "{label}: reimp reused outline");
-        assert!(top_blue(&reimp_im, check_y) > min_px, "{label}: reimp miss");
+        assert_eq!(center(&reimp_im, w, h)[3], 0, "{label}: reimp outline");
+        assert!(
+            top_blue(&reimp_im, w, h, check_y) > min_px,
+            "{label}: reimp"
+        );
     }
 }

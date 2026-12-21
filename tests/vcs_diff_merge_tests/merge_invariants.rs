@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 
 use akort_design::error::DesignError;
 use akort_design::ir::{
-    ColorRgba, NodeId, NodeKind, SharedStyle, SharedStyleKind, SourceId, VariableCollection,
-    VariableDef, VariableMode, VariableType, VariableValue,
+    ColorRgba, InstanceOverride, NodeId, NodeKind, OverrideValue, SharedStyle, SharedStyleKind,
+    SourceId, VariableCollection, VariableDef, VariableMode, VariableType, VariableValue,
 };
 use akort_design::limits::DesignLimits;
 use akort_design::vcs::{validate_document_invariants, validate_document_invariants_with_limits};
@@ -744,4 +744,208 @@ fn validate_document_invariants_with_limits_honors_custom_caps() {
     ));
     validate_document_invariants_with_limits(&doc, &DesignLimits::large_file())
         .expect("large_file limits accept 3-level chain");
+}
+
+#[test]
+fn validate_invariants_rejects_wrapper_elided_override_component_swap_cycle() {
+    let mut base = sample_base_document();
+
+    let mut comp_a = make_node(
+        "comp-a",
+        Some("components.f187.a"),
+        NodeKind::Component,
+        "CompA",
+        None,
+        160.0,
+        80.0,
+    );
+    comp_a.order_key = "b0".to_owned();
+    comp_a.children = vec![NodeId::new("wrapper")];
+
+    let mut wrapper = make_node(
+        "wrapper",
+        Some("components.f187.a.wrapper"),
+        NodeKind::Frame,
+        "Wrapper",
+        Some("comp-a"),
+        140.0,
+        60.0,
+    );
+    wrapper.order_key = "a0".to_owned();
+    wrapper.children = vec![NodeId::new("slot")];
+
+    let mut slot = make_node(
+        "slot",
+        Some("components.f187.a.slot"),
+        NodeKind::Instance,
+        "Slot",
+        Some("wrapper"),
+        120.0,
+        40.0,
+    );
+    slot.order_key = "a0".to_owned();
+    slot.component_id = Some(NodeId::new("comp-b"));
+
+    let mut comp_b = make_node(
+        "comp-b",
+        Some("components.f187.b"),
+        NodeKind::Component,
+        "CompB",
+        None,
+        120.0,
+        40.0,
+    );
+    comp_b.order_key = "b1".to_owned();
+    comp_b.children = vec![NodeId::new("inner")];
+
+    let mut inner = make_node(
+        "inner",
+        Some("components.f187.b.inner"),
+        NodeKind::Instance,
+        "Inner",
+        Some("comp-b"),
+        80.0,
+        24.0,
+    );
+    inner.order_key = "a0".to_owned();
+    inner.component_id = Some(NodeId::new("comp-c"));
+
+    let mut comp_c = make_node(
+        "comp-c",
+        Some("components.f187.c"),
+        NodeKind::Component,
+        "CompC",
+        None,
+        80.0,
+        24.0,
+    );
+    comp_c.order_key = "b2".to_owned();
+    comp_c.children = vec![NodeId::new("leaf-c")];
+
+    let mut leaf_c = make_node(
+        "leaf-c",
+        Some("components.f187.c.leaf"),
+        NodeKind::Frame,
+        "LeafC",
+        Some("comp-c"),
+        40.0,
+        16.0,
+    );
+    leaf_c.order_key = "a0".to_owned();
+
+    let mut comp_d = make_node(
+        "comp-d",
+        Some("components.f187.d"),
+        NodeKind::Component,
+        "CompD",
+        None,
+        80.0,
+        24.0,
+    );
+    comp_d.order_key = "b3".to_owned();
+    comp_d.children = vec![NodeId::new("leaf-d")];
+
+    let mut leaf_d = make_node(
+        "leaf-d",
+        Some("components.f187.d.leaf"),
+        NodeKind::Frame,
+        "LeafD",
+        Some("comp-d"),
+        40.0,
+        16.0,
+    );
+    leaf_d.order_key = "a0".to_owned();
+
+    let mut outer_inst = make_node(
+        "outer-inst",
+        Some("dashboard.f187.outer"),
+        NodeKind::Instance,
+        "OuterInst",
+        Some("body"),
+        160.0,
+        80.0,
+    );
+    outer_inst.order_key = "a0".to_owned();
+    outer_inst.component_id = Some(NodeId::new("comp-a"));
+    outer_inst.instance_overrides = vec![InstanceOverride {
+        target_path: "slot/inner".to_owned(),
+        value: OverrideValue::ComponentSwap(NodeId::new("comp-d")),
+    }];
+
+    base.pages[0].root_children.extend([
+        comp_a.id.clone(),
+        comp_b.id.clone(),
+        comp_c.id.clone(),
+        comp_d.id.clone(),
+    ]);
+    base.nodes
+        .get_mut(&NodeId::new("body"))
+        .expect("body")
+        .children
+        .push(outer_inst.id.clone());
+    for node in [
+        comp_a, wrapper, slot, comp_b, inner, comp_c, leaf_c, comp_d, leaf_d, outer_inst,
+    ] {
+        base.nodes.insert(node.id.clone(), node);
+    }
+
+    validate_document_invariants_with_limits(&base, &DesignLimits::default())
+        .expect("acyclic wrapper-elided ComponentSwap must pass invariants");
+
+    let mut cyclic = base.clone();
+    cyclic
+        .nodes
+        .get_mut(&NodeId::new("outer-inst"))
+        .expect("outer-inst")
+        .instance_overrides[0]
+        .value = OverrideValue::ComponentSwap(NodeId::new("comp-a"));
+    match validate_document_invariants_with_limits(&cyclic, &DesignLimits::default()) {
+        Err(DesignError::Validation(msg)) => assert!(
+            msg.contains("component instancing cycle"),
+            "expected component instancing cycle error, got: {msg}"
+        ),
+        other => panic!("expected component instancing cycle validation error, got: {other:?}"),
+    }
+
+    // Also verify double-wrapped elision: comp-b wraps `inner` in a Frame as well.
+    let mut double_wrapped = base;
+    let mut b_wrapper = make_node(
+        "b-wrapper",
+        Some("components.f187.b.wrapper"),
+        NodeKind::Frame,
+        "BWrapper",
+        Some("comp-b"),
+        100.0,
+        32.0,
+    );
+    b_wrapper.order_key = "a0".to_owned();
+    b_wrapper.children = vec![NodeId::new("inner")];
+    double_wrapped
+        .nodes
+        .get_mut(&NodeId::new("comp-b"))
+        .expect("comp-b")
+        .children = vec![b_wrapper.id.clone()];
+    double_wrapped
+        .nodes
+        .get_mut(&NodeId::new("inner"))
+        .expect("inner")
+        .parent = Some(b_wrapper.id.clone());
+    double_wrapped.nodes.insert(b_wrapper.id.clone(), b_wrapper);
+
+    validate_document_invariants_with_limits(&double_wrapped, &DesignLimits::default())
+        .expect("acyclic double-wrapped elided ComponentSwap must pass invariants");
+
+    double_wrapped
+        .nodes
+        .get_mut(&NodeId::new("outer-inst"))
+        .expect("outer-inst")
+        .instance_overrides[0]
+        .value = OverrideValue::ComponentSwap(NodeId::new("comp-a"));
+    match validate_document_invariants_with_limits(&double_wrapped, &DesignLimits::default()) {
+        Err(DesignError::Validation(msg)) => assert!(
+            msg.contains("component instancing cycle"),
+            "expected component instancing cycle error, got: {msg}"
+        ),
+        other => panic!("expected component instancing cycle validation error, got: {other:?}"),
+    }
 }

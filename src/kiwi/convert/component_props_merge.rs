@@ -346,19 +346,17 @@ fn merge_assignment_arrays<'a>(
     let raw_iter = raw_entries.into_iter();
     let mut out = Vec::with_capacity(raw_iter.size_hint().0.max(mod_slots.len()));
     for raw_entry in raw_iter {
+        let Some(raw_val) = extract_modeled_assign_value(raw_entry) else {
+            out.push(raw_entry.clone());
+            continue;
+        };
         let raw_cid = entry_canon_def_id(raw_entry, def_to_canonical);
-        let raw_val = extract_modeled_assign_value(raw_entry);
         let matched_idx = raw_cid.and_then(|cid| by_def.get_mut(&cid)?.pop_front());
         if let Some(idx) = matched_idx
             && let Some(mod_entry) = mod_slots[idx].take()
         {
-            let mod_val = extract_modeled_assign_value(&mod_entry);
-            let unchanged = raw_val.is_some() && raw_val == mod_val;
+            let unchanged = extract_modeled_assign_value(&mod_entry) == Some(raw_val);
             out.push(merge_matched_assignment(raw_entry, &mod_entry, unchanged));
-            continue;
-        }
-        if raw_val.is_none() {
-            out.push(raw_entry.clone());
         }
     }
     for entry in mod_slots.into_iter().flatten() {

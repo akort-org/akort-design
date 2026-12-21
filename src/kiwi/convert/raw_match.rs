@@ -268,11 +268,9 @@ pub(super) fn raw_nc_matches_non_vector_stroke_geometry(
 
     let mut has_active = false;
     for stroke in &node.strokes {
-        if !stroke.paint.visible || !stroke.paint.opacity.is_finite() || stroke.paint.opacity <= 0.0
-        {
-            continue;
+        if stroke.paint.visible && stroke.paint.opacity.is_finite() && stroke.paint.opacity > 0.0 {
+            has_active = true;
         }
-        has_active = true;
         if !approx_stroke_f32(stroke.weight, raw_weight)
             || stroke.align != raw_align
             || stroke.cap != raw_cap

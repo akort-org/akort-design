@@ -210,41 +210,6 @@ pub(super) fn scope_overrides_for_child(
     scoped
 }
 
-pub(super) fn scope_overrides_for_slot_children(
-    inst: &NodeRecord,
-    outer_overrides: &[InstanceOverride],
-) -> Vec<InstanceOverride> {
-    if outer_overrides.is_empty() {
-        return Vec::new();
-    }
-    let mut scoped = Vec::new();
-    for ov in outer_overrides {
-        if ov.target_path.is_empty() {
-            continue;
-        }
-        if is_prop_component_swap(ov) {
-            scoped.push(ov.clone());
-            continue;
-        }
-        if ov.target_path.starts_with(PROP_TARGET_PREFIX) {
-            continue;
-        }
-        if let Some((first, rest)) = ov.target_path.split_once('/') {
-            if node_matches_override_segment(inst, first) {
-                scoped.push(InstanceOverride {
-                    target_path: rest.to_owned(),
-                    value: ov.value.clone(),
-                });
-            } else if is_single_seg_retargeted_prop_swap(ov) {
-                scoped.push(ov.clone());
-            }
-        } else if matches!(ov.value, OverrideValue::ComponentSwap(_)) {
-            scoped.push(ov.clone());
-        }
-    }
-    scoped
-}
-
 fn resolve_instance_target_node<'a>(
     doc: &'a AkDesignDocument,
     inst: &NodeRecord,
@@ -305,7 +270,7 @@ fn collect_override_root_targets<'a>(
         if is_direct || node.kind == NodeKind::Instance {
             targets.push(node);
         }
-        if node.kind != NodeKind::Instance {
+        if !matches!(node.kind, NodeKind::Component | NodeKind::ComponentSet) {
             for child_id in &node.children {
                 stack.push((child_id, false));
             }
@@ -405,14 +370,14 @@ enum OverrideScopeState {
 }
 
 #[derive(Clone)]
-struct ActiveOverride {
+pub(super) struct ActiveOverride {
     ov: InstanceOverride,
     state: OverrideScopeState,
 }
 
 type ActiveOverrideKey = Vec<(String, String, OverrideScopeState)>;
 
-fn active_overrides_from_root(overrides: Vec<InstanceOverride>) -> Vec<ActiveOverride> {
+pub(super) fn active_overrides_from_root(overrides: Vec<InstanceOverride>) -> Vec<ActiveOverride> {
     overrides
         .into_iter()
         .map(|ov| ActiveOverride {
@@ -422,7 +387,7 @@ fn active_overrides_from_root(overrides: Vec<InstanceOverride>) -> Vec<ActiveOve
         .collect()
 }
 
-fn active_override_values(overrides: &[ActiveOverride]) -> Vec<InstanceOverride> {
+pub(super) fn active_override_values(overrides: &[ActiveOverride]) -> Vec<InstanceOverride> {
     overrides.iter().map(|entry| entry.ov.clone()).collect()
 }
 
@@ -438,7 +403,7 @@ fn canonical_active_override_key(overrides: &[ActiveOverride]) -> ActiveOverride
         .collect()
 }
 
-fn scope_active_overrides_for_node(
+pub(super) fn scope_active_overrides_for_node(
     node: &NodeRecord,
     outer: &[ActiveOverride],
     as_instance: bool,

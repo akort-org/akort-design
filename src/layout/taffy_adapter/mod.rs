@@ -10,13 +10,13 @@ pub use transforms::{compute_world_transforms, compute_world_transforms_with_lim
 use std::collections::{BTreeMap, BTreeSet};
 
 use taffy::geometry::Size;
-use taffy::style::{AvailableSpace, Style};
+use taffy::style::{AvailableSpace, LengthPercentageAuto, Style};
 use taffy::{NodeId as TaffyNodeId, TaffyTree};
 
 use self::style_map::{
     build_node_style, effective_text_sizing_h, effective_text_sizing_v, is_auto_layout,
 };
-use self::transforms::{measure_taffy_leaf, sanitize_coord, sanitize_non_neg};
+use self::transforms::{clamp_if_allowed, measure_taffy_leaf, sanitize_coord, sanitize_non_neg};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     AkDesignDocument, Align, LayoutBox, LayoutMode, LetterSpacing, LineHeight, NodeId, NodeKind,
@@ -148,6 +148,7 @@ struct ParentFrame {
 pub(super) struct ParentFlexContext {
     pub(super) mode: LayoutMode,
     pub(super) main_is_hug: bool,
+    pub(super) cross_is_hug: bool,
     pub(super) cross_is_stretch: bool,
 }
 
@@ -499,9 +500,21 @@ impl<'a> LayoutContext<'a> {
                     }
                     LayoutMode::Grid | LayoutMode::None => false,
                 };
+                let cross_is_hug = match al.mode {
+                    LayoutMode::Horizontal => {
+                        root_placement.is_none_or(|p| p.forced_h.is_none())
+                            && node.layout_sizing_v == SizingMode::Hug
+                    }
+                    LayoutMode::Vertical => {
+                        root_placement.is_none_or(|p| p.forced_w.is_none())
+                            && node.layout_sizing_h == SizingMode::Hug
+                    }
+                    LayoutMode::Grid | LayoutMode::None => false,
+                };
                 let child_parent_ctx = ParentFlexContext {
                     mode: al.mode,
                     main_is_hug,
+                    cross_is_hug,
                     cross_is_stretch: al.align_items == Align::Stretch,
                 };
 
@@ -553,24 +566,47 @@ impl<'a> LayoutContext<'a> {
                         }) if node.align_self == Some(Align::Stretch)
                             || (node.align_self.is_none() && cross_is_stretch)
                     );
-                    // Empty Hug auto-layout frames retain authored non-zero size unless cross-axis stretched.
+                    let ignore_min_max = root_placement.is_some_and(|p| p.ignore_min_max);
+                    // Empty Hug frames keep authored size, or min_size if stretched in a Hug parent.
                     if node.layout_sizing_h == SizingMode::Hug
                         && node.layout_grow <= 0.0
                         && style.size.width.is_auto()
-                        && !stretched_h
                         && node.width.is_finite()
                         && node.width > 0.0
                     {
-                        style.size.width = taffy::Dimension::length(node.width);
+                        if !stretched_h {
+                            style.size.width = taffy::Dimension::length(node.width);
+                        } else if parent_ctx.is_some_and(|p| p.cross_is_hug)
+                            && (style.min_size.width.is_auto()
+                                || node.min_width.is_none_or(|v| !v.is_finite()))
+                        {
+                            style.min_size.width = LengthPercentageAuto::length(clamp_if_allowed(
+                                node.width,
+                                node.min_width,
+                                node.max_width,
+                                ignore_min_max,
+                            ));
+                        }
                     }
                     if node.layout_sizing_v == SizingMode::Hug
                         && node.layout_grow <= 0.0
                         && style.size.height.is_auto()
-                        && !stretched_v
                         && node.height.is_finite()
                         && node.height > 0.0
                     {
-                        style.size.height = taffy::Dimension::length(node.height);
+                        if !stretched_v {
+                            style.size.height = taffy::Dimension::length(node.height);
+                        } else if parent_ctx.is_some_and(|p| p.cross_is_hug)
+                            && (style.min_size.height.is_auto()
+                                || node.min_height.is_none_or(|v| !v.is_finite()))
+                        {
+                            style.min_size.height = LengthPercentageAuto::length(clamp_if_allowed(
+                                node.height,
+                                node.min_height,
+                                node.max_height,
+                                ignore_min_max,
+                            ));
+                        }
                     }
                     taffy.new_leaf(style)
                 } else {

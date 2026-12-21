@@ -1,8 +1,10 @@
 use std::collections::BTreeMap;
 
+use akort_design::error::DesignError;
 use akort_design::ir::{
     AkDesignDocument, CompactWireStore, DerivedTextData, DerivedTextGlyph, DocumentColorProfile,
-    NodeId, NodeKind, PreservedFigData, RawWireField, VectorData, WireGuid,
+    InstanceOverride, NodeId, NodeKind, OverrideValue, PreservedFigData, RawWireField, VectorData,
+    WireGuid,
 };
 use akort_design::kiwi::{
     KiwiSchema, KiwiValue, WireMessageSplicer, decode_message_exact_with_limits,
@@ -10,7 +12,9 @@ use akort_design::kiwi::{
     try_default_fig_schema,
 };
 use akort_design::limits::{DesignLimits, RequestMemoryBudget};
-use akort_design::vcs::{MergeResult, merge_scenes, validate_document_invariants};
+use akort_design::vcs::{
+    MergeResult, merge_scenes, merge_scenes_with_budget_and_limits, validate_document_invariants,
+};
 
 use crate::common::{make_node, plugin_rec, raw_blob, sample_base_document};
 
@@ -633,4 +637,317 @@ fn merge_incompatible_container_version_retains_premerged_blobs() {
     let merged_missing = merge_scenes(&base, &ours, &theirs_missing)
         .expect("missing blob produces conflict instead of silent dangling ref");
     assert!(has_conflict(&merged_missing, "blob:99", "existence"));
+}
+
+fn prop_swap_fixture() -> AkDesignDocument {
+    let mut doc = sample_base_document();
+
+    let mut comp_icon_a = make_node(
+        "comp-icon-a",
+        Some("components.icon-a"),
+        NodeKind::Component,
+        "IconA",
+        None,
+        24.0,
+        24.0,
+    );
+    comp_icon_a.order_key = "b0".to_owned();
+    comp_icon_a.children = vec![NodeId::new("icon-a-vec")];
+    let mut icon_a_vec = make_node(
+        "icon-a-vec",
+        Some("components.icon-a.vec"),
+        NodeKind::Vector,
+        "IconAVec",
+        Some("comp-icon-a"),
+        24.0,
+        24.0,
+    );
+    icon_a_vec.order_key = "a0".to_owned();
+
+    let mut comp_icon_b = make_node(
+        "comp-icon-b",
+        Some("components.icon-b"),
+        NodeKind::Component,
+        "IconB",
+        None,
+        24.0,
+        24.0,
+    );
+    comp_icon_b.order_key = "b1".to_owned();
+    comp_icon_b.children = vec![NodeId::new("icon-b-badge")];
+    let mut icon_b_badge = make_node(
+        "icon-b-badge",
+        Some("components.icon-b.badge"),
+        NodeKind::Text,
+        "IconBBadge",
+        Some("comp-icon-b"),
+        20.0,
+        16.0,
+    );
+    icon_b_badge.order_key = "a0".to_owned();
+
+    let mut comp_inner = make_node(
+        "comp-inner",
+        Some("components.inner"),
+        NodeKind::Component,
+        "Inner",
+        None,
+        64.0,
+        32.0,
+    );
+    comp_inner.order_key = "b2".to_owned();
+    comp_inner.children = vec![NodeId::new("inner-slot")];
+    let mut inner_slot = make_node(
+        "inner-slot",
+        Some("components.inner.slot"),
+        NodeKind::Instance,
+        "InnerSlot",
+        Some("comp-inner"),
+        24.0,
+        24.0,
+    );
+    inner_slot.order_key = "a0".to_owned();
+    inner_slot.component_id = Some(NodeId::new("comp-icon-a"));
+    inner_slot
+        .component_prop_refs
+        .insert("OVERRIDDEN_SYMBOL_ID".to_owned(), "icon_swap".to_owned());
+
+    let mut comp_card = make_node(
+        "comp-card",
+        Some("components.card"),
+        NodeKind::Component,
+        "Card",
+        None,
+        240.0,
+        80.0,
+    );
+    comp_card.order_key = "b3".to_owned();
+    comp_card.children = vec![NodeId::new("card-wrap"), NodeId::new("inner-inst")];
+
+    let mut card_wrap = make_node(
+        "card-wrap",
+        Some("components.card.wrap"),
+        NodeKind::Frame,
+        "CardWrap",
+        Some("comp-card"),
+        120.0,
+        40.0,
+    );
+    card_wrap.order_key = "a0".to_owned();
+    card_wrap.children = vec![NodeId::new("icon-slot")];
+
+    let mut icon_slot = make_node(
+        "icon-slot",
+        Some("components.card.icon-slot"),
+        NodeKind::Instance,
+        "IconSlot",
+        Some("card-wrap"),
+        24.0,
+        24.0,
+    );
+    icon_slot.order_key = "a0".to_owned();
+    icon_slot.component_id = Some(NodeId::new("comp-icon-a"));
+    icon_slot
+        .component_prop_refs
+        .insert("OVERRIDDEN_SYMBOL_ID".to_owned(), "icon_swap".to_owned());
+
+    let mut inner_inst = make_node(
+        "inner-inst",
+        Some("components.card.inner-inst"),
+        NodeKind::Instance,
+        "InnerInst",
+        Some("comp-card"),
+        64.0,
+        32.0,
+    );
+    inner_inst.order_key = "a1".to_owned();
+    inner_inst.component_id = Some(NodeId::new("comp-inner"));
+
+    let mut card_inst = make_node(
+        "card-inst",
+        Some("dashboard.body.card-inst"),
+        NodeKind::Instance,
+        "CardInst",
+        Some("body"),
+        240.0,
+        80.0,
+    );
+    card_inst.order_key = "a0".to_owned();
+    card_inst.component_id = Some(NodeId::new("comp-card"));
+    card_inst.instance_overrides = vec![
+        InstanceOverride {
+            target_path: "@prop:icon_swap".to_owned(),
+            value: OverrideValue::ComponentSwap(NodeId::new("comp-icon-b")),
+        },
+        InstanceOverride {
+            target_path: "card-wrap/icon-slot/icon-b-badge".to_owned(),
+            value: OverrideValue::Text("Swapped".to_owned()),
+        },
+    ];
+
+    doc.pages[0].root_children.extend([
+        comp_icon_a.id.clone(),
+        comp_icon_b.id.clone(),
+        comp_inner.id.clone(),
+        comp_card.id.clone(),
+    ]);
+    doc.nodes
+        .get_mut(&NodeId::new("body"))
+        .expect("body")
+        .children
+        .push(card_inst.id.clone());
+    for node in [
+        comp_icon_a,
+        icon_a_vec,
+        comp_icon_b,
+        icon_b_badge,
+        comp_inner,
+        inner_slot,
+        comp_card,
+        card_wrap,
+        icon_slot,
+        inner_inst,
+        card_inst,
+    ] {
+        doc.nodes.insert(node.id.clone(), node);
+    }
+    doc
+}
+
+#[test]
+fn merge_prop_component_swap_honors_descendant_overrides_scoping_and_precedence() {
+    let base = prop_swap_fixture();
+    validate_document_invariants(&base)
+        .expect("@prop OVERRIDDEN_SYMBOL_ID swap must validate replacement child override");
+
+    let mut ours = base.clone();
+    ours.nodes
+        .get_mut(&NodeId::new("header"))
+        .expect("header")
+        .width = 1280.0;
+    let mut theirs = base.clone();
+    theirs
+        .nodes
+        .get_mut(&NodeId::new("card-inst"))
+        .expect("card-inst")
+        .instance_overrides[1]
+        .value = OverrideValue::Text("MergedSwapped".to_owned());
+
+    let merged = merge_scenes_with_budget_and_limits(
+        &base,
+        &ours,
+        &theirs,
+        &RequestMemoryBudget::default(),
+        &DesignLimits::default(),
+    )
+    .expect("merge with @prop ComponentSwap and replacement-child override must succeed");
+    assert!(merged.conflicts.is_empty());
+    validate_document_invariants(&merged.document).expect("merged doc must satisfy invariants");
+    assert_eq!(
+        merged.document.nodes[&NodeId::new("card-inst")].instance_overrides[1].value,
+        OverrideValue::Text("MergedSwapped".to_owned())
+    );
+
+    // Outer @prop swap must not leak across a nested instance boundary unless re-targeted.
+    let mut leaked = base.clone();
+    leaked
+        .nodes
+        .get_mut(&NodeId::new("card-inst"))
+        .expect("card-inst")
+        .instance_overrides
+        .push(InstanceOverride {
+            target_path: "inner-inst/inner-slot/icon-b-badge".to_owned(),
+            value: OverrideValue::Text("ShouldNotLeak".to_owned()),
+        });
+    assert!(
+        matches!(
+            validate_document_invariants(&leaked),
+            Err(DesignError::Validation(_))
+        ),
+        "outer @prop swap must not leak into nested instance subtree"
+    );
+
+    leaked
+        .nodes
+        .get_mut(&NodeId::new("card-inst"))
+        .expect("card-inst")
+        .instance_overrides
+        .insert(
+            1,
+            InstanceOverride {
+                target_path: "inner-inst/@prop:icon_swap".to_owned(),
+                value: OverrideValue::ComponentSwap(NodeId::new("comp-icon-b")),
+            },
+        );
+    validate_document_invariants(&leaked)
+        .expect("re-targeted nested @prop swap must validate child inside nested replacement");
+
+    // Precedence: later swap in override slice wins between direct path and @prop.
+    let mut direct_wins = base.clone();
+    direct_wins
+        .nodes
+        .get_mut(&NodeId::new("card-inst"))
+        .expect("card-inst")
+        .instance_overrides = vec![
+        InstanceOverride {
+            target_path: "@prop:icon_swap".to_owned(),
+            value: OverrideValue::ComponentSwap(NodeId::new("comp-icon-b")),
+        },
+        InstanceOverride {
+            target_path: "card-wrap/icon-slot".to_owned(),
+            value: OverrideValue::ComponentSwap(NodeId::new("comp-icon-a")),
+        },
+        InstanceOverride {
+            target_path: "card-wrap/icon-slot/icon-b-badge".to_owned(),
+            value: OverrideValue::Text("StaleTarget".to_owned()),
+        },
+    ];
+    assert!(
+        matches!(
+            validate_document_invariants(&direct_wins),
+            Err(DesignError::Validation(_))
+        ),
+        "later direct ComponentSwap to IconA must override earlier @prop swap to IconB"
+    );
+
+    let mut prop_wins = base;
+    prop_wins
+        .nodes
+        .get_mut(&NodeId::new("card-inst"))
+        .expect("card-inst")
+        .instance_overrides = vec![
+        InstanceOverride {
+            target_path: "card-wrap/icon-slot".to_owned(),
+            value: OverrideValue::ComponentSwap(NodeId::new("comp-icon-a")),
+        },
+        InstanceOverride {
+            target_path: "@prop:icon_swap".to_owned(),
+            value: OverrideValue::ComponentSwap(NodeId::new("comp-icon-b")),
+        },
+        InstanceOverride {
+            target_path: "card-wrap/icon-slot/icon-b-badge".to_owned(),
+            value: OverrideValue::Text("PropWins".to_owned()),
+        },
+    ];
+    validate_document_invariants(&prop_wins)
+        .expect("later @prop ComponentSwap to IconB must override earlier direct swap to IconA");
+}
+
+#[test]
+fn validate_invariants_rejects_cyclic_prop_component_swap() {
+    let mut doc = prop_swap_fixture();
+    doc.nodes
+        .get_mut(&NodeId::new("card-inst"))
+        .expect("card-inst")
+        .instance_overrides = vec![InstanceOverride {
+        target_path: "@prop:icon_swap".to_owned(),
+        value: OverrideValue::ComponentSwap(NodeId::new("comp-card")),
+    }];
+    assert!(
+        matches!(
+            validate_document_invariants(&doc),
+            Err(DesignError::Validation(_))
+        ),
+        "cyclic @prop ComponentSwap back to enclosing component must be rejected"
+    );
 }

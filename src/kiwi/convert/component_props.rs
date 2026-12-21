@@ -4,23 +4,25 @@ use std::collections::BTreeMap;
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     AkDesignDocument, ComponentPropDef, ComponentPropType as PT, InstanceOverride, NodeId,
-    NodeKind, NodeRecord, OverrideValue as OV, Paint, PaintKind as PK, PropertyValue as PV,
-    VariableType, WireGuid,
+    NodeKind, OverrideValue as OV, Paint, PaintKind as PK, PropertyValue as PV, WireGuid,
 };
-use crate::kiwi::schema_table::{KiwiSchema, KiwiValue as K};
+use crate::kiwi::schema_table::KiwiValue as K;
 use crate::kiwi::wire::reserve_additional;
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
 
 use super::blob_table::{GuidAllocator, push_budgeted_vec};
+pub(super) use super::component_props_merge::export_component_props_and_overrides;
 use super::node_import::NodeProjectionCtx;
-use super::paints::{paint_from_kiwi, paint_to_kiwi};
-use super::utf::{
-    fractional_position, guid_from_kiwi, guid_to_kiwi as g2k, is_unset_guid, vector_from_kiwi,
-    vector_to_kiwi,
-};
+use super::paints::paint_from_kiwi;
+use super::utf::{guid_from_kiwi, is_unset_guid, vector_from_kiwi};
 
 const STR_ENTRY: usize = std::mem::size_of::<String>() * 2 + 48;
 const OWNER_ENTRY: usize = std::mem::size_of::<((WireGuid, String), WireGuid)>() + 48;
+const DEF_ID_ENTRY: usize =
+    std::mem::size_of::<((NodeId, String), (WireGuid, Option<WireGuid>))>() + 48;
+const OWNER_LOOKUP_ENTRY: usize = std::mem::size_of::<((NodeId, String), WireGuid)>() + 48;
+const NODE_PAIR_ENTRY: usize = std::mem::size_of::<(NodeId, NodeId)>() + 48;
+const GLOBAL_REF_ENTRY: usize = std::mem::size_of::<(String, WireGuid)>() + 48;
 const PROP_FIELDS: [&str; 5] = [
     "VISIBLE",
     "TEXT_DATA",
@@ -30,19 +32,12 @@ const PROP_FIELDS: [&str; 5] = [
 ];
 type GMap = BTreeMap<NodeId, WireGuid>;
 type OMap = BTreeMap<(WireGuid, String), WireGuid>;
-type Row = (Vec<WireGuid>, BTreeMap<String, K>, Vec<K>);
 
 thread_local! {
     static ACTIVE_PROP_ID_MAP: RefCell<Option<ComponentPropIdMap>> = const { RefCell::new(None) };
 }
 
-macro_rules! kmap {
-    () => { BTreeMap::new() };
-    ($($k:expr => $v:expr),+ $(,)?) => {{ let mut m = BTreeMap::new(); $(m.insert($k.to_owned(), $v);)+ m }};
-}
-macro_rules! kobj { ($($k:expr => $v:expr),* $(,)?) => { K::Object(kmap!($($k => $v),*)) }; }
-
-fn vguid(v: &K) -> Option<WireGuid> {
+pub(super) fn vguid(v: &K) -> Option<WireGuid> {
     guid_from_kiwi(v).filter(|g| !is_unset_guid(*g))
 }
 fn arr<'a>(v: &'a K, k: &str) -> Option<&'a [K]> {
@@ -64,7 +59,7 @@ pub(super) fn parse_wire_guid_str(s: &str) -> Option<WireGuid> {
     let g = WireGuid::new(a.parse().ok()?, b.parse().ok()?);
     (!is_unset_guid(g)).then_some(g)
 }
-fn emb_guid(s: &str) -> Option<WireGuid> {
+pub(super) fn emb_guid(s: &str) -> Option<WireGuid> {
     parse_wire_guid_str(s).or_else(|| s.rsplit_once('#').and_then(|(_, x)| parse_wire_guid_str(x)))
 }
 fn base_name(s: &str) -> &str {
@@ -73,7 +68,7 @@ fn base_name(s: &str) -> &str {
         _ => s,
     }
 }
-fn split_prop(path: &str) -> Option<(&str, &str)> {
+pub(super) fn split_prop(path: &str) -> Option<(&str, &str)> {
     let pair = path.strip_prefix("@prop:").map(|k| ("", k));
     let (p, k) = pair.or_else(|| path.rsplit_once("/@prop:"))?;
     (!k.is_empty()).then_some((p, k))
@@ -388,7 +383,7 @@ pub(super) fn import_native_instance_overrides(
 
 #[derive(Debug, Default)]
 pub(super) struct ComponentPropIdMap {
-    def_ids: BTreeMap<(NodeId, String), (WireGuid, Option<WireGuid>)>,
+    pub(super) def_ids: BTreeMap<(NodeId, String), (WireGuid, Option<WireGuid>)>,
     owner_lookup: BTreeMap<(NodeId, String), WireGuid>,
     node_parents: BTreeMap<NodeId, NodeId>,
     instance_components: BTreeMap<NodeId, NodeId>,
@@ -419,7 +414,7 @@ impl ComponentPropIdMap {
             Some(cg.unwrap_or(eg))
         })
     }
-    fn nested(&self, pfx: &str) -> Option<&NodeId> {
+    pub(super) fn nested(&self, pfx: &str) -> Option<&NodeId> {
         let last = pfx.rsplit('/').next().filter(|s| !s.is_empty())?;
         self.instance_components.get(&NodeId::new(last))
     }
@@ -429,15 +424,20 @@ impl ComponentPropIdMap {
         id_to_g: &GMap,
         pres: &PreservedPropDefs,
         alloc: &mut GuidAllocator,
-    ) -> Self {
+        budget: &RequestMemoryBudget,
+    ) -> DesignResult<(Self, MemoryReservation)> {
         let mut m = Self::default();
+        let mut res = budget.try_reserve(0)?;
         for (ds, cs) in &pres.def_to_canonical {
             if let Some(dg) = parse_wire_guid_str(ds) {
                 alloc.reserve(dg);
             }
             if let Some(cg) = parse_wire_guid_str(cs) {
                 alloc.reserve(cg);
-                m.global_ref_ids.insert(ds.clone(), cg);
+                if !m.global_ref_ids.contains_key(ds) {
+                    reserve_additional(budget, &mut res, GLOBAL_REF_ENTRY + ds.len())?;
+                    m.global_ref_ids.insert(ds.clone(), cg);
+                }
             }
         }
         let pvals = pres.owner_name_to_guid.values();
@@ -451,9 +451,11 @@ impl ComponentPropIdMap {
         };
         for (nid, n) in &doc.nodes {
             if let Some(p) = &n.parent {
+                reserve_additional(budget, &mut res, NODE_PAIR_ENTRY + nid.0.len() + p.0.len())?;
                 m.node_parents.insert(nid.clone(), p.clone());
             }
             if let Some(c) = &n.component_id {
+                reserve_additional(budget, &mut res, NODE_PAIR_ENTRY + nid.0.len() + c.0.len())?;
                 m.instance_components.insert(nid.clone(), c.clone());
             }
             for (k, d) in &n.component_props {
@@ -494,12 +496,23 @@ impl ComponentPropIdMap {
                     };
                     let key = format!("prop:{}:{pn}", nid.0);
                     let dg = cand.unwrap_or_else(|| alloc_det(alloc, &key));
+                    reserve_additional(budget, &mut res, DEF_ID_ENTRY + nid.0.len() + pn.len())?;
                     m.def_ids.insert((nid.clone(), pn.clone()), (dg, pg));
                     let (c, ds) = (pg.unwrap_or(dg), dg.to_string());
                     let (b1, b2) = (base_name(pn), base_name(&pd.name));
                     for k in [pn.as_str(), b1, &pd.name, b2, &ds] {
                         if !k.is_empty() {
-                            m.owner_lookup.entry((nid.clone(), k.into())).or_insert(c);
+                            let lk = (nid.clone(), k.to_owned());
+                            if let std::collections::btree_map::Entry::Vacant(slot) =
+                                m.owner_lookup.entry(lk)
+                            {
+                                reserve_additional(
+                                    budget,
+                                    &mut res,
+                                    OWNER_LOOKUP_ENTRY + nid.0.len() + k.len(),
+                                )?;
+                                slot.insert(c);
+                            }
                         }
                     }
                 }
@@ -507,34 +520,39 @@ impl ComponentPropIdMap {
         }
         for (nid, n) in ns {
             for r in n.component_prop_refs.values() {
-                if m.resolve(Some(nid), None, r).is_none() {
+                if m.resolve(Some(nid), None, r).is_none() && !m.global_ref_ids.contains_key(r) {
+                    reserve_additional(budget, &mut res, GLOBAL_REF_ENTRY + r.len())?;
                     m.global_ref_ids
-                        .entry(r.into())
-                        .or_insert_with(|| alloc_det(alloc, &format!("prop-ref:{r}")));
+                        .insert(r.clone(), alloc_det(alloc, &format!("prop-ref:{r}")));
                 }
             }
             for ov in &n.instance_overrides {
                 if let Some((pfx, k)) = split_prop(&ov.target_path)
                     && m.resolve(m.nested(pfx), n.component_id.as_ref(), k)
                         .is_none()
+                    && !m.global_ref_ids.contains_key(k)
                 {
+                    reserve_additional(budget, &mut res, GLOBAL_REF_ENTRY + k.len())?;
                     m.global_ref_ids
-                        .entry(k.into())
-                        .or_insert_with(|| alloc_det(alloc, &format!("prop-ref:{k}")));
+                        .insert(k.to_owned(), alloc_det(alloc, &format!("prop-ref:{k}")));
                 }
             }
         }
-        m
+        Ok((m, res))
     }
 }
 
 pub(super) struct ScopedPropIdMapGuard {
     prev: Option<ComponentPropIdMap>,
+    _reservation: MemoryReservation,
 }
 impl ScopedPropIdMapGuard {
-    pub(super) fn install(map: ComponentPropIdMap) -> Self {
+    pub(super) fn install(map: ComponentPropIdMap, reservation: MemoryReservation) -> Self {
         let prev = ACTIVE_PROP_ID_MAP.with(|c| c.borrow_mut().replace(map));
-        Self { prev }
+        Self {
+            prev,
+            _reservation: reservation,
+        }
     }
 }
 impl Drop for ScopedPropIdMapGuard {
@@ -544,193 +562,25 @@ impl Drop for ScopedPropIdMapGuard {
     }
 }
 
-fn with_map<R>(f: impl FnOnce(&ComponentPropIdMap) -> Option<R>) -> Option<R> {
+pub(super) fn with_map<R>(f: impl FnOnce(&ComponentPropIdMap) -> Option<R>) -> Option<R> {
     ACTIVE_PROP_ID_MAP.with(|c| c.borrow().as_ref().and_then(f))
 }
-fn alloc_det(a: &mut GuidAllocator, k: &str) -> WireGuid {
+pub(super) fn alloc_det(a: &mut GuidAllocator, k: &str) -> WireGuid {
     a.alloc_deterministic(k, 3)
 }
-fn res_id(s: &str, ids: &GMap) -> Option<WireGuid> {
+pub(super) fn res_id(s: &str, ids: &GMap) -> Option<WireGuid> {
     ids.get(&NodeId::new(s))
         .copied()
         .or_else(|| parse_wire_guid_str(s))
 }
-fn ref_g(a: Option<&NodeId>, b: Option<&NodeId>, k: &str, al: &mut GuidAllocator) -> WireGuid {
+pub(super) fn ref_g(
+    a: Option<&NodeId>,
+    b: Option<&NodeId>,
+    k: &str,
+    al: &mut GuidAllocator,
+) -> WireGuid {
     let g = with_map(|m| m.resolve(a, b, k)).or_else(|| emb_guid(k));
     g.unwrap_or_else(|| alloc_det(al, &format!("prop-ref:{k}")))
-}
-
-fn prop_assign_kiwi(dg: WireGuid, val: &OV, ids: &GMap, sc: &KiwiSchema) -> Option<K> {
-    let (pv, dt, av) = match val {
-        OV::Text(s) | OV::Property(PV::String(s)) => {
-            let td = kobj!("characters" => K::String(s.clone()));
-            let tv = kobj!("textValue" => td.clone());
-            (tv, "TEXT_DATA", kobj!("textDataValue" => td))
-        }
-        OV::Visible(b) | OV::Property(PV::Bool(b)) => {
-            let bv = kobj!("boolValue" => K::Bool(*b));
-            (bv.clone(), "BOOLEAN", bv)
-        }
-        OV::ComponentSwap(tid) => {
-            let tg = g2k(res_id(tid.as_str(), ids)?);
-            let sv = kobj!("symbolIdValue" => kobj!("guid" => tg.clone()));
-            (kobj!("guidValue" => tg), "SYMBOL_ID", sv)
-        }
-        OV::Icon(_) | OV::ImageAsset(_) | OV::Fills(_) | OV::StrokePaints(_) => return None,
-        OV::Opacity(_) | OV::Size { .. } | OV::Property(_) => return None,
-    };
-    let mut m = kmap!("defID" => g2k(dg), "value" => pv);
-    let ok = sc.enum_value("VariableDataType", dt).is_some()
-        && sc.enum_value("VariableResolvedDataType", dt).is_some();
-    if ok {
-        let vv = kobj!("dataType" => K::enum_named(dt), "resolvedDataType" => K::enum_named(dt), "value" => av);
-        m.insert("varValue".into(), vv);
-    }
-    Some(K::Object(m))
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn export_component_props_and_overrides(
-    nc: &mut BTreeMap<String, K>,
-    node: &NodeRecord,
-    nid: &NodeId,
-    ids: &GMap,
-    schema: &KiwiSchema,
-    rvar: &dyn Fn(&str) -> Option<(WireGuid, VariableType)>,
-    s2w: &BTreeMap<String, String>,
-    alloc: &mut GuidAllocator,
-) -> DesignResult<()> {
-    if !node.component_props.is_empty() {
-        let mut defs = Vec::with_capacity(node.component_props.len());
-        for (i, (pn, pd)) in node.component_props.iter().enumerate() {
-            let key = (nid.clone(), pn.clone());
-            let (pg, par) = with_map(|m| m.def_ids.get(&key).copied()).unwrap_or_else(|| {
-                let g = emb_guid(pn)
-                    .unwrap_or_else(|| alloc_det(alloc, &format!("prop:{}:{pn}", nid.0)));
-                (g, None)
-            });
-            let (dv, s) = (&pd.default_value, pd.default_value.as_str().unwrap_or(""));
-            let tv = || kobj!("textValue" => kobj!("characters" => K::String(s.into())));
-            let (pt, iv) = match pd.prop_type {
-                PT::Boolean => (
-                    "BOOL",
-                    kobj!("boolValue" => K::Bool(dv.as_bool().unwrap_or(false))),
-                ),
-                PT::Text => ("TEXT", tv()),
-                PT::Variant => ("VARIANT", tv()),
-                PT::InstanceSwap => {
-                    let g = res_id(s, ids);
-                    (
-                        "INSTANCE_SWAP",
-                        g.map_or_else(|| kobj!(), |x| kobj!("guidValue" => g2k(x))),
-                    )
-                }
-            };
-            let mut dm = kmap!("id" => g2k(pg), "name" => K::String(pn.clone()), "sortPosition" => K::String(fractional_position(i)), "type" => K::enum_named(pt), "initialValue" => iv);
-            if let Some(p) = par {
-                dm.insert("parentPropDefId".into(), g2k(p));
-            }
-            defs.push(K::Object(dm));
-        }
-        nc.insert("componentPropDefs".into(), K::Array(defs));
-    }
-    if !node.component_prop_refs.is_empty()
-        && let Ok(fe) = schema.definition("ComponentPropNodeField")
-    {
-        let mut refs = Vec::new();
-        for (fnm, dr) in &node.component_prop_refs {
-            if let Some(&ev) = fe.enum_by_name.get(fnm) {
-                let dg = ref_g(Some(nid), None, dr, alloc);
-                refs.push(kobj!("nodeField" => K::Uint(ev), "defID" => g2k(dg), "componentPropNodeField" => K::Enum(fnm.clone(), ev)));
-            }
-        }
-        if !refs.is_empty() {
-            nc.insert("componentPropRefs".into(), K::Array(refs));
-        }
-    }
-    let cid = (node.kind == NodeKind::Instance).then_some(node.component_id.as_ref());
-    let Some((cid, &comp_g)) = cid.flatten().and_then(|c| ids.get(c).map(|g| (c, g))) else {
-        return Ok(());
-    };
-    let (mut sd, mut top, mut rows) = (kmap!("symbolID" => g2k(comp_g)), vec![], Vec::<Row>::new());
-    let path_gs = |p: &str| -> Vec<_> {
-        p.split('/')
-            .filter(|s| !s.is_empty())
-            .filter_map(|s| res_id(s, ids))
-            .collect()
-    };
-    let enc = |ps: &[Paint]| -> DesignResult<Vec<_>> {
-        ps.iter()
-            .map(|p| paint_to_kiwi(p, schema, rvar, s2w))
-            .collect()
-    };
-    let row_i = |rs: &mut Vec<Row>, gs| match rs.iter().position(|r| r.0 == gs) {
-        Some(i) => i,
-        None => {
-            rs.push((gs, BTreeMap::new(), vec![]));
-            rs.len() - 1
-        }
-    };
-    for ov in &node.instance_overrides {
-        if let Some((pfx, key)) = split_prop(&ov.target_path) {
-            let ncid = with_map(|m| m.nested(pfx).cloned());
-            let dg = ref_g(ncid.as_ref(), Some(cid), key, alloc);
-            let Some(a) = prop_assign_kiwi(dg, &ov.value, ids, schema) else {
-                continue;
-            };
-            if pfx.is_empty() {
-                top.push(a);
-            } else {
-                let gs = path_gs(pfx);
-                if !gs.is_empty() {
-                    let i = row_i(&mut rows, gs);
-                    rows[i].2.push(a);
-                }
-            }
-            continue;
-        }
-        let gs = path_gs(&ov.target_path);
-        if gs.is_empty() {
-            continue;
-        }
-        let kv: Option<(&str, K)> = match &ov.value {
-            OV::Text(s) => Some(("textData", kobj!("characters" => K::String(s.clone())))),
-            OV::Visible(v) => Some(("visible", K::Bool(*v))),
-            OV::Fills(ps) => Some(("fillPaints", K::Array(enc(ps)?))),
-            OV::StrokePaints(ps) => Some(("strokePaints", K::Array(enc(ps)?))),
-            OV::ComponentSwap(t) => res_id(&t.0, ids).map(|g| ("overriddenSymbolID", g2k(g))),
-            OV::Opacity(op) if op.is_finite() => Some(("opacity", K::Float(*op))),
-            OV::Size {
-                width: w,
-                height: h,
-            } if w.is_finite() && h.is_finite() => Some(("size", vector_to_kiwi(*w, *h))),
-            OV::Opacity(_) | OV::Size { .. } => None,
-            OV::Icon(_) | OV::ImageAsset(_) | OV::Property(_) => None,
-        };
-        if let Some((k, v)) = kv {
-            let i = row_i(&mut rows, gs);
-            rows[i].1.insert(k.into(), v);
-        }
-    }
-    if !top.is_empty() {
-        nc.insert("componentPropAssignments".into(), K::Array(top));
-    }
-    let mut ovs = Vec::new();
-    for (gs, mut e, nested) in rows {
-        if !nested.is_empty() {
-            e.insert("componentPropAssignments".into(), K::Array(nested));
-        }
-        if !e.is_empty() {
-            let guids = K::Array(gs.into_iter().map(g2k).collect());
-            e.insert("guidPath".into(), kobj!("guids" => guids));
-            ovs.push(K::Object(e));
-        }
-    }
-    if !ovs.is_empty() {
-        sd.insert("symbolOverrides".into(), K::Array(ovs));
-    }
-    nc.insert("symbolData".into(), K::Object(sd));
-    Ok(())
 }
 
 #[cfg(test)]
@@ -740,6 +590,7 @@ mod tests {
 
     use crate::ir::{NodeKind as NK, *};
     use crate::kiwi::convert::compile_fig;
+    use crate::kiwi::convert::utf::{guid_to_kiwi as g2k, vector_to_kiwi};
     use crate::kiwi::schema_table::{
         KiwiValue as K, decode_binary_schema_with_limits as dec_sc,
         decode_message_exact_with_limits as dec_msg, try_default_fig_schema,
@@ -750,6 +601,12 @@ mod tests {
     use crate::limits::{DesignLimits, RequestMemoryBudget};
 
     use super::*;
+
+    macro_rules! kmap {
+        () => { BTreeMap::new() };
+        ($($k:expr => $v:expr),+ $(,)?) => {{ let mut m = BTreeMap::new(); $(m.insert($k.to_owned(), $v);)+ m }};
+    }
+    macro_rules! kobj { ($($k:expr => $v:expr),* $(,)?) => { K::Object(kmap!($($k => $v),*)) }; }
 
     macro_rules! with_ctx {
         ($ctx:ident = ($sc:expr, $ids:expr, $vars:expr, $can:expr); $($body:tt)*) => {{

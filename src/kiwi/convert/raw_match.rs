@@ -181,16 +181,29 @@ pub(super) fn normalize_paint_for_raw_match(
 pub(super) fn canonicalize_node_for_raw_match(
     rec: &mut NodeRecord,
     schema: &KiwiSchema,
+    node_id_to_guid: &BTreeMap<NodeId, WireGuid>,
+    style_name_to_guid: &BTreeMap<String, WireGuid>,
     resolve_var_guid: &dyn Fn(&str) -> Option<(WireGuid, VariableType)>,
     var_guid_to_token: &BTreeMap<WireGuid, String>,
     wire_to_sha256: &BTreeMap<String, String>,
 ) {
     rec.id = NodeId::default();
+    rec.source_id = None;
     rec.wire_guid = None;
     rec.parent = None;
     rec.order_key.clear();
     rec.children.clear();
     rec.is_artboard = false;
+
+    let canon_node_ref = |raw: &str| -> String {
+        if let Some(g) = node_id_to_guid.get(&NodeId::new(raw)) {
+            return g.to_string();
+        }
+        raw.to_owned()
+    };
+    if let Some(cid) = rec.component_id.as_mut() {
+        *cid = NodeId::new(canon_node_ref(cid.as_str()));
+    }
 
     if rec.fills.is_empty()
         && let Some(t) = &rec.text
@@ -256,6 +269,20 @@ pub(super) fn canonicalize_node_for_raw_match(
         }
     }
     for ov in &mut rec.instance_overrides {
+        if !ov.target_path.is_empty() {
+            ov.target_path = ov
+                .target_path
+                .split('/')
+                .map(|seg| {
+                    if seg.starts_with("@prop:") {
+                        seg.to_owned()
+                    } else {
+                        canon_node_ref(seg)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("/");
+        }
         match &mut ov.value {
             OverrideValue::Fills(paints) | OverrideValue::StrokePaints(paints) => {
                 for paint in paints {
@@ -268,6 +295,9 @@ pub(super) fn canonicalize_node_for_raw_match(
                     );
                 }
             }
+            OverrideValue::ComponentSwap(id) => {
+                *id = NodeId::new(canon_node_ref(id.as_str()));
+            }
             OverrideValue::ImageAsset(img) => {
                 *img = resolve_imported_image_hash(img, wire_to_sha256);
             }
@@ -278,7 +308,13 @@ pub(super) fn canonicalize_node_for_raw_match(
         *tok = normalize_token_ref_for_match(tok, resolve_var_guid, var_guid_to_token);
     }
     for sref in rec.style_refs.values_mut() {
-        if let Some(clean) = sref.strip_prefix('@').or_else(|| sref.strip_prefix('$')) {
+        let clean = sref
+            .strip_prefix('@')
+            .or_else(|| sref.strip_prefix('$'))
+            .unwrap_or(sref.as_str());
+        if let Some(g) = style_name_to_guid.get(clean) {
+            *sref = g.to_string();
+        } else {
             *sref = clean.to_owned();
         }
     }

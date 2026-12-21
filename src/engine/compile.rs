@@ -22,7 +22,7 @@ use crate::vcs::{diff_document_subtrees, diff_documents};
 
 use super::cache::{
     build_prepared_render_data, cache_rel_path, compute_invalidation_closure,
-    compute_project_cache_key,
+    compute_project_cache_key, read_cached_diagnostics, write_cached_diagnostics,
 };
 use super::filter::{
     build_parity_overlay, format_capability_diagnostics, render_target_from_rasterizer,
@@ -515,6 +515,7 @@ impl DesignEngine {
                 &effective_budget,
             ) {
                 Ok((fig_bytes, guard)) => {
+                    let diagnostics = read_cached_diagnostics(&fs, &cache_key, &effective_budget)?;
                     let sha256 = sha256_hex(&fig_bytes);
                     let artifact = CompiledFigArtifact {
                         path: cache_rel,
@@ -526,6 +527,7 @@ impl DesignEngine {
                         artifact,
                         fig_bytes,
                         guard,
+                        diagnostics,
                     });
                 }
                 Err(DesignError::NotFound(_)) => {}
@@ -589,6 +591,14 @@ impl DesignEngine {
             None
         };
 
+        let mut compile_diagnostics = Vec::new();
+        if let Some(resolved) = resolved_ref {
+            extend_diagnostics_dedup(&mut compile_diagnostics, resolved.diagnostics.clone());
+        }
+        if let Some(prep) = prepared.as_ref() {
+            extend_diagnostics_dedup(&mut compile_diagnostics, prep.diagnostics.clone());
+        }
+
         let fig_bytes = compile_fig_with_budget_and_limits(
             doc_to_compile.as_ref(),
             asset_store.as_asset_store(),
@@ -610,6 +620,7 @@ impl DesignEngine {
         }
 
         let artifact = if opts.persist_cache {
+            write_cached_diagnostics(&fs, &cache_key, &compile_diagnostics)?;
             fs.write_atomic(&cache_rel, &fig_bytes)?;
             CompiledFigArtifact {
                 path: cache_rel,
@@ -630,6 +641,7 @@ impl DesignEngine {
             artifact,
             fig_bytes,
             guard,
+            diagnostics: compile_diagnostics,
         })
     }
 
@@ -677,7 +689,7 @@ impl DesignEngine {
         render_target_from_rasterizer(doc, &resolved, &rasterizer, node_id, &opts)
     }
 
-    fn render_compiled_fig_to_png_payload_with_limits(
+    pub(super) fn render_compiled_fig_to_png_payload_with_limits(
         &self,
         compiled: CompiledFigBytes,
         node_id: Option<&str>,
@@ -719,11 +731,12 @@ impl DesignEngine {
             artifact,
             fig_bytes,
             guard,
+            diagnostics: compile_diagnostics,
         } = compiled;
         let (compiled_doc, compiled_assets) =
             import_fig_with_budget_and_limits(&fig_bytes, budget, limits)?;
         drop((fig_bytes, guard));
-        let output = self.render_doc_to_raster_output_with_limits(
+        let mut output = self.render_doc_to_raster_output_with_limits(
             &compiled_doc,
             compiled_assets,
             None,
@@ -732,6 +745,7 @@ impl DesignEngine {
             budget,
             limits,
         )?;
+        extend_diagnostics_dedup(&mut output.diagnostics, compile_diagnostics);
         Ok(RenderResult { artifact, output })
     }
 

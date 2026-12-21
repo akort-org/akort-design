@@ -6,18 +6,21 @@ pub use prepare::build_prepared_render_data;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use crate::assets::png_budget::read_bytes_budgeted;
 use crate::error::{DesignError, DesignResult};
 use crate::fs::WorkspaceFs;
 use crate::ir::{
-    AkDesignDocument, CompiledFigArtifact, LayoutMode, NodeId, NodeRecord, OverrideValue, Paint,
-    PaintKind, SharedStyle, ThemeOverlay, VariableCollection, VariableValue, ViewportSpec,
+    AkDesignDocument, CapabilityDiagnostic, CompiledFigArtifact, LayoutMode, NodeId, NodeRecord,
+    OverrideValue, Paint, PaintKind, SharedStyle, ThemeOverlay, VariableCollection, VariableValue,
+    ViewportSpec,
 };
-use crate::limits::MAX_FIG_INPUT_BYTES;
+use crate::limits::{MAX_FIG_INPUT_BYTES, RequestMemoryBudget};
 use crate::linker::{LinkedProject, build_cache_key_for_project, sha256_hex};
 
-pub const COMPILER_VERSION: &str = concat!("akort-design-", env!("CARGO_PKG_VERSION"), "-r5");
+pub const COMPILER_VERSION: &str = concat!("akort-design-", env!("CARGO_PKG_VERSION"), "-r6");
 pub const SCHEMA_VERSION: &str = "fig-kiwi-101";
 pub const DESIGN_CACHE_DIR: &str = ".akort/design-cache";
+const MAX_CACHE_DIAG_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InvalidationReport {
@@ -32,6 +35,59 @@ pub struct InvalidationReport {
 
 pub fn cache_rel_path(cache_key: &str) -> String {
     format!("{DESIGN_CACHE_DIR}/{cache_key}.fig")
+}
+
+pub(crate) fn cache_diag_rel_path(cache_key: &str) -> String {
+    format!("{DESIGN_CACHE_DIR}/{cache_key}.diag.json")
+}
+
+pub(crate) fn write_cached_diagnostics(
+    fs: &dyn WorkspaceFs,
+    cache_key: &str,
+    diagnostics: &[CapabilityDiagnostic],
+) -> DesignResult<()> {
+    let rel_path = cache_diag_rel_path(cache_key);
+    if diagnostics.is_empty() {
+        if fs.exists(&rel_path)? {
+            fs.write_atomic(&rel_path, b"[]")?;
+        }
+        return Ok(());
+    }
+    let bytes = serde_json::to_vec(diagnostics).map_err(|err| {
+        DesignError::Internal(format!("failed to serialize compile diagnostics: {err}"))
+    })?;
+    if bytes.len() > MAX_CACHE_DIAG_BYTES {
+        return Err(DesignError::LimitExceeded {
+            limit: "MAX_CACHE_DIAG_BYTES",
+            actual: bytes.len() as u64,
+            max: MAX_CACHE_DIAG_BYTES as u64,
+        });
+    }
+    fs.write_atomic(&rel_path, &bytes)
+}
+
+pub(crate) fn read_cached_diagnostics(
+    fs: &dyn WorkspaceFs,
+    cache_key: &str,
+    budget: &RequestMemoryBudget,
+) -> DesignResult<Vec<CapabilityDiagnostic>> {
+    let rel_path = cache_diag_rel_path(cache_key);
+    if !fs.exists(&rel_path)? {
+        return Ok(Vec::new());
+    }
+    let (bytes, _res) = match read_bytes_budgeted(fs, &rel_path, MAX_CACHE_DIAG_BYTES, budget) {
+        Ok(pair) => pair,
+        Err(DesignError::NotFound(_)) => return Ok(Vec::new()),
+        Err(err) => return Err(err),
+    };
+    match serde_json::from_slice::<Vec<CapabilityDiagnostic>>(&bytes) {
+        Ok(diags) => Ok(diags),
+        Err(err) => Ok(vec![CapabilityDiagnostic {
+            code: "CompileCacheDiagnosticsCorrupt".to_owned(),
+            node_id: None,
+            message: format!("failed to parse cached compile diagnostics `{rel_path}`: {err}"),
+        }]),
+    }
 }
 
 pub fn compute_project_cache_key(

@@ -8,7 +8,8 @@ use crate::ir::{
 use crate::limits::DesignLimits;
 
 use super::{
-    is_fill_binding_field, is_fill_style_key, is_stroke_binding_field, is_stroke_style_key,
+    is_fill_binding_field, is_fill_style_key, is_opacity_binding_field, is_size_binding_field,
+    is_stroke_binding_field, is_stroke_style_key,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -262,6 +263,8 @@ pub(super) fn empty_slot_override_name<'a>(
 pub(super) struct OverrideFlags {
     pub(super) fills_overridden: bool,
     pub(super) strokes_overridden: bool,
+    pub(super) opacity_overridden: bool,
+    pub(super) size_overridden: bool,
 }
 
 #[derive(Clone)]
@@ -444,10 +447,18 @@ pub(super) fn apply_matching_overrides(
             }
             OverrideValue::Opacity(opacity) => {
                 node.opacity = *opacity;
+                node.variable_bindings
+                    .fields
+                    .retain(|k, _| !is_opacity_binding_field(k));
+                flags.opacity_overridden = true;
             }
             OverrideValue::Size { width, height } => {
                 node.width = *width;
                 node.height = *height;
+                node.variable_bindings
+                    .fields
+                    .retain(|k, _| !is_size_binding_field(k));
+                flags.size_overridden = true;
             }
             OverrideValue::Property(_) => {}
         }

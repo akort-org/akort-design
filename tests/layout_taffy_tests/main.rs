@@ -167,7 +167,11 @@ fn layout_honors_resolved_variable_bindings() {
     let mut inst_placeholder = make_frame("inst-override", 0.0, 0.0, 20.0, 20.0, vec![]);
     inst_placeholder.kind = NodeKind::Instance;
 
-    let eff_box = make_rect("comp-box", 0.0, 0.0, 20.0, 20.0);
+    let mut eff_box = make_rect("comp-box", 0.0, 0.0, 20.0, 20.0);
+    eff_box
+        .variable_bindings
+        .fields
+        .insert("height".to_owned(), "tokens.h".to_owned());
     let occ_inst = OccurrenceId::new("row").child("inst-override");
 
     let mut resolved = ResolvedView::default();

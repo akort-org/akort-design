@@ -15,7 +15,7 @@ use super::order::{check_children_cycles, check_parent_cycles, validate_sibling_
 use super::variants::{
     canonical_property_override_key, collect_relevant_property_overrides,
     resolve_instance_target_component, scope_overrides_for_child,
-    validate_instance_overrides_with_limits,
+    scope_overrides_for_slot_children, validate_instance_overrides_with_limits,
 };
 
 pub(super) fn collect_paint_token_refs(
@@ -260,8 +260,15 @@ impl<'a> InstanceCycleCheckCtx<'a> {
                     }
                 }
             }
-            for child_id in &node.children {
-                stack.push((child_id, child_outer.clone()));
+            if !node.children.is_empty() {
+                let children_outer = if node.kind == NodeKind::Instance {
+                    scope_overrides_for_slot_children(node, &cur_outer)
+                } else {
+                    child_outer
+                };
+                for child_id in &node.children {
+                    stack.push((child_id, children_outer.clone()));
+                }
             }
         }
         component_stack.pop();

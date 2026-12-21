@@ -591,6 +591,40 @@ pub fn compile_fig_with_budget_and_limits(
     compile_fig_inner(doc, assets, prepared, &eff, &l)
 }
 
+fn estimate_export_aux_maps_bytes(
+    id_to_g: &BTreeMap<NodeId, WireGuid>,
+    g_to_nid: &BTreeMap<WireGuid, NodeId>,
+    grid_cols: &BTreeMap<WireGuid, Vec<WireGuid>>,
+    grid_rows: &BTreeMap<WireGuid, Vec<WireGuid>>,
+    grid_col_idx: &BTreeMap<WireGuid, BTreeMap<WireGuid, u32>>,
+    grid_row_idx: &BTreeMap<WireGuid, BTreeMap<WireGuid, u32>>,
+) -> usize {
+    let nid_g_base = std::mem::size_of::<(NodeId, WireGuid)>().saturating_add(48);
+    let vec_base = std::mem::size_of::<(WireGuid, Vec<WireGuid>)>().saturating_add(48);
+    let idx_outer = std::mem::size_of::<(WireGuid, BTreeMap<WireGuid, u32>)>().saturating_add(48);
+    let idx_inner = std::mem::size_of::<(WireGuid, u32)>().saturating_add(32);
+    let mut total = 0_usize;
+    for k in id_to_g.keys() {
+        total = total.saturating_add(nid_g_base.saturating_add(k.0.len()));
+    }
+    for v in g_to_nid.values() {
+        total = total.saturating_add(nid_g_base.saturating_add(v.0.len()));
+    }
+    for map in [grid_cols, grid_rows] {
+        for v in map.values() {
+            let elem = v.len().saturating_mul(std::mem::size_of::<WireGuid>());
+            total = total.saturating_add(vec_base.saturating_add(elem));
+        }
+    }
+    for map in [grid_col_idx, grid_row_idx] {
+        for inner in map.values() {
+            let elem = inner.len().saturating_mul(idx_inner);
+            total = total.saturating_add(idx_outer.saturating_add(elem));
+        }
+    }
+    total
+}
+
 fn compile_fig_inner(
     doc: &AkDesignDocument,
     assets: &AssetStore,
@@ -765,8 +799,17 @@ fn compile_fig_inner(
 
     let (grid_cols, grid_rows, grid_col_idx, grid_row_idx) = collect_grid_parents(&wctx, &id_to_g)?;
     let (preserved_prop_defs, _prop_defs_res) = collect_preserved_prop_defs(&wctx, &id_to_g)?;
-    let prop_id_map = ComponentPropIdMap::build(doc, &id_to_g, &preserved_prop_defs, &mut alloc);
-    let _prop_id_guard = ScopedPropIdMapGuard::install(prop_id_map);
+    let (prop_id_map, prop_id_res) =
+        ComponentPropIdMap::build(doc, &id_to_g, &preserved_prop_defs, &mut alloc, budget)?;
+    let _export_maps_res = budget.try_reserve(estimate_export_aux_maps_bytes(
+        &id_to_g,
+        &g_to_nid,
+        &grid_cols,
+        &grid_rows,
+        &grid_col_idx,
+        &grid_row_idx,
+    ))?;
+    let _prop_id_guard = ScopedPropIdMapGuard::install(prop_id_map, prop_id_res);
     let empty_w2s = BTreeMap::new();
     let wire_to_sha256 = preserved.map_or(&empty_w2s, |p| &p.asset_wire_to_sha256);
     let proj_ctx = NodeProjectionCtx {

@@ -397,6 +397,14 @@ pub(crate) fn is_stroke_binding_field(field: &str) -> bool {
         || field.starts_with("strokes/")
 }
 
+pub(crate) fn is_opacity_binding_field(field: &str) -> bool {
+    matches!(field, "opacity" | "OPACITY")
+}
+
+pub(crate) fn is_size_binding_field(field: &str) -> bool {
+    matches!(field, "width" | "WIDTH" | "height" | "HEIGHT")
+}
+
 fn is_radius_binding_field(field: &str) -> bool {
     matches!(
         field,
@@ -424,9 +432,14 @@ fn inherit_component_properties(
     effective_inst: &mut NodeRecord,
     resolved_comp: &NodeRecord,
     comp_swapped: bool,
-    fills_overridden: bool,
-    strokes_overridden: bool,
+    override_flags: query::OverrideFlags,
 ) {
+    let query::OverrideFlags {
+        fills_overridden,
+        strokes_overridden,
+        opacity_overridden,
+        size_overridden,
+    } = override_flags;
     if effective_inst.auto_layout.is_none() {
         effective_inst.auto_layout = resolved_comp.auto_layout.clone();
     }
@@ -502,10 +515,10 @@ fn inherit_component_properties(
     if !effective_inst.clips_content {
         effective_inst.clips_content = resolved_comp.clips_content;
     }
-    if !effective_inst.width.is_finite() || effective_inst.width <= 0.0 {
+    if !size_overridden && (!effective_inst.width.is_finite() || effective_inst.width <= 0.0) {
         effective_inst.width = resolved_comp.width;
     }
-    if !effective_inst.height.is_finite() || effective_inst.height <= 0.0 {
+    if !size_overridden && (!effective_inst.height.is_finite() || effective_inst.height <= 0.0) {
         effective_inst.height = resolved_comp.height;
     }
     if effective_inst.min_width.is_none() {
@@ -547,6 +560,12 @@ fn inherit_component_properties(
             continue;
         }
         if (skip_stroke_inheritance || has_own_stroke_style) && is_stroke_binding_field(field) {
+            continue;
+        }
+        if opacity_overridden && is_opacity_binding_field(field) {
+            continue;
+        }
+        if size_overridden && is_size_binding_field(field) {
             continue;
         }
         effective_inst

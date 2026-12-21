@@ -581,8 +581,7 @@ impl<'a> ExpandCtx<'a> {
             &mut effective_inst,
             resolved_comp,
             input.comp_swapped,
-            input.override_flags.fills_overridden,
-            input.override_flags.strokes_overridden,
+            input.override_flags,
         );
 
         let mut inst_slot_fills: BTreeMap<String, Vec<NodeId>> = BTreeMap::new();

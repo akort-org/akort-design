@@ -181,6 +181,7 @@ struct CompiledFigBytes {
     artifact: CompiledFigArtifact,
     fig_bytes: Vec<u8>,
     guard: MemoryReservation,
+    pub(super) diagnostics: Vec<CapabilityDiagnostic>,
 }
 
 struct CompileFigOptions<'a> {
@@ -513,6 +514,7 @@ impl DesignEngine {
                         artifact,
                         fig_bytes,
                         guard,
+                        diagnostics: _diagnostics,
                     } = self.compile_fig_bytes_with_peeked(
                         &entrypoint,
                         overlay,

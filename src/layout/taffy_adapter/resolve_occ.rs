@@ -5,7 +5,10 @@ use crate::ir::{
     AkDesignDocument, BlendMode, ColorRgba, CornerRadii, NodeId, NodeRecord, OccurrenceId, Padding,
     Paint, PaintKind, ResolvedStyleSnapshot, ResolvedView, Stroke, VariableValue,
 };
-use crate::scene::tree::{is_fill_binding_field, is_stroke_binding_field, is_stroke_style_key};
+use crate::scene::tree::{
+    is_fill_binding_field, is_opacity_binding_field, is_size_binding_field,
+    is_stroke_binding_field, is_stroke_style_key,
+};
 
 #[derive(Debug, Clone)]
 pub struct ResolvedOccurrence<'a> {
@@ -403,7 +406,10 @@ fn apply_node_value_bindings(
 
     for (key, value) in props {
         if is_fallback
-            && (is_fill_binding_field(key) || is_stroke_binding_field(key))
+            && (is_fill_binding_field(key)
+                || is_stroke_binding_field(key)
+                || is_opacity_binding_field(key)
+                || is_size_binding_field(key))
             && !node.variable_bindings.fields.contains_key(key)
         {
             continue;
@@ -415,8 +421,8 @@ fn apply_node_value_bindings(
                     continue;
                 }
                 match key.as_str() {
-                    "width" => node.to_mut().width = v.max(0.0),
-                    "height" => node.to_mut().height = v.max(0.0),
+                    "width" | "WIDTH" => node.to_mut().width = v.max(0.0),
+                    "height" | "HEIGHT" => node.to_mut().height = v.max(0.0),
                     "min_width" | "minWidth" => node.to_mut().min_width = Some(v.max(0.0)),
                     "max_width" | "maxWidth" => node.to_mut().max_width = Some(v.max(0.0)),
                     "min_height" | "minHeight" => node.to_mut().min_height = Some(v.max(0.0)),
@@ -483,7 +489,7 @@ fn apply_node_value_bindings(
                             text.default_style.font_size = v;
                         }
                     }
-                    "opacity" => node.to_mut().opacity = v.clamp(0.0, 1.0),
+                    "opacity" | "OPACITY" => node.to_mut().opacity = v.clamp(0.0, 1.0),
                     "stroke_weight" | "strokeWeight" if !node.strokes.is_empty() => {
                         let weight = v.max(0.0);
                         for stroke in &mut node.to_mut().strokes {

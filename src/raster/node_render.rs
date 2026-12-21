@@ -2,8 +2,8 @@ use tiny_skia::{FillRule, FilterQuality, Mask, Path, PathSegment, Pixmap, Pixmap
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    BlendMode, CapabilityDiagnostic, CornerRadii, EffectKind, NodeId, NodeKind, NodeRecord,
-    OccurrenceId, Paint, PaintKind, StrokeAlign,
+    BlendMode, CapabilityDiagnostic, EffectKind, NodeId, NodeKind, NodeRecord, OccurrenceId, Paint,
+    PaintKind, StrokeAlign,
 };
 use crate::layout::resolve_occurrence;
 
@@ -13,11 +13,11 @@ use super::geometry::{
 };
 use super::images::collect_node_paint_diagnostics;
 use super::masks::intersect_mask_in_place;
-use super::surface::lerp_premul_pixel;
+use super::surface::{inset_fill_path_for_opaque_inside_stroke, lerp_premul_pixel};
 use super::text_render::PreservedTextDraw;
 use super::{
-    MemoryReservation, RenderSession, build_rounded_rect_path, fill_rule_from_str, paint,
-    resolve_fill_rule, resolve_occurrence_box,
+    MemoryReservation, RenderSession, fill_rule_from_str, paint, resolve_fill_rule,
+    resolve_occurrence_box,
 };
 
 impl<'a> RenderSession<'a> {
@@ -444,10 +444,10 @@ impl<'a> RenderSession<'a> {
                         .or_else(|| preserved.source_to_wire.get(&node.id).copied())
                     && preserved.has_wire_node(guid)
                 {
-                    let matched_opt = {
-                        let budget = self.budget.clone();
-                        let limits = self.rasterizer.limits;
-                        match self.ensure_wire_reader()? {
+                    let match_once = |session: &mut Self| {
+                        let budget = session.budget.clone();
+                        let limits = session.rasterizer.limits;
+                        match session.ensure_wire_reader()? {
                             Some((reader, schema)) => {
                                 crate::kiwi::convert::match_preserved_stroke_geometry_with_reader(
                                     reader,
@@ -462,32 +462,23 @@ impl<'a> RenderSession<'a> {
                             None => Ok(None),
                         }
                     };
-                    let matched_opt = match matched_opt {
+                    let matched_opt = match match_once(self) {
                         Ok(val) => val,
                         Err(DesignError::LimitExceeded { .. })
                             if !self.decoded_images.is_empty() =>
                         {
                             self.evict_decoded_images_until(usize::MAX, None, None);
-                            let budget = self.budget.clone();
-                            let limits = self.rasterizer.limits;
-                            match self.ensure_wire_reader()? {
-                                Some((reader, schema)) => {
-                                    crate::kiwi::convert::match_preserved_stroke_geometry_with_reader(
-                                        reader,
-                                        schema,
-                                        preserved,
-                                        guid,
-                                        &vec_data.stroke_path_commands,
-                                        &budget,
-                                        &limits,
-                                    )?
-                                }
-                                None => None,
-                            }
+                            match_once(self)?
                         }
                         Err(err) => return Err(err),
                     };
                     if let Some((matched, _matched_res)) = matched_opt {
+                        let max_peak_bytes = self.budget.limit_bytes() as u64;
+                        let limit_err = || DesignError::LimitExceeded {
+                            limit: "MAX_PEAK_REQUEST_BYTES",
+                            actual: u64::MAX,
+                            max: max_peak_bytes,
+                        };
                         let est_paths_bytes = vec_data
                             .stroke_path_commands
                             .iter()
@@ -499,11 +490,7 @@ impl<'a> RenderSession<'a> {
                                     .checked_add(std::mem::size_of::<(Path, FillRule)>())?;
                                 acc.checked_add(path_est)
                             })
-                            .ok_or(DesignError::LimitExceeded {
-                                limit: "MAX_PEAK_REQUEST_BYTES",
-                                actual: u64::MAX,
-                                max: self.budget.limit_bytes() as u64,
-                            })?;
+                            .ok_or_else(limit_err)?;
                         let mut paths_res = self.budget.try_reserve(est_paths_bytes)?;
                         let mut paths: Vec<(Path, FillRule)> = Vec::new();
                         paths.reserve_exact(vec_data.stroke_path_commands.len());
@@ -533,36 +520,20 @@ impl<'a> RenderSession<'a> {
                                 let path_heap = points_cap
                                     .checked_mul(std::mem::size_of::<tiny_skia::Point>())
                                     .and_then(|b| b.checked_add(verbs_cap))
-                                    .ok_or(DesignError::LimitExceeded {
-                                        limit: "MAX_PEAK_REQUEST_BYTES",
-                                        actual: u64::MAX,
-                                        max: self.budget.limit_bytes() as u64,
-                                    })?;
+                                    .ok_or_else(limit_err)?;
                                 retained_path_heap = retained_path_heap
                                     .checked_add(path_heap)
-                                    .ok_or(DesignError::LimitExceeded {
-                                        limit: "MAX_PEAK_REQUEST_BYTES",
-                                        actual: u64::MAX,
-                                        max: self.budget.limit_bytes() as u64,
-                                    })?;
+                                    .ok_or_else(limit_err)?;
                                 paths.push((p, fill_rule_from_str(rule)));
                             }
                         }
                         let vec_backing = paths
                             .capacity()
                             .checked_mul(std::mem::size_of::<(Path, FillRule)>())
-                            .ok_or(DesignError::LimitExceeded {
-                                limit: "MAX_PEAK_REQUEST_BYTES",
-                                actual: u64::MAX,
-                                max: self.budget.limit_bytes() as u64,
-                            })?;
-                        let total_retained = retained_path_heap.checked_add(vec_backing).ok_or(
-                            DesignError::LimitExceeded {
-                                limit: "MAX_PEAK_REQUEST_BYTES",
-                                actual: u64::MAX,
-                                max: self.budget.limit_bytes() as u64,
-                            },
-                        )?;
+                            .ok_or_else(limit_err)?;
+                        let total_retained = retained_path_heap
+                            .checked_add(vec_backing)
+                            .ok_or_else(limit_err)?;
                         if total_retained > paths_res.bytes() {
                             paths_res.resize(total_retained)?;
                         }
@@ -807,12 +778,25 @@ impl<'a> RenderSession<'a> {
         h: f32,
         scale_ts: Transform,
     ) -> DesignResult<Option<Path>> {
-        let Some(preserved) = self.rasterizer.doc.preserved.as_deref() else {
+        let Some(preserved) = self
+            .rasterizer
+            .doc
+            .preserved
+            .as_deref()
+            .filter(|p| p.has_blob(net_idx))
+        else {
+            let reason = if self.rasterizer.doc.preserved.is_none() {
+                format!("preserved data missing for vector network blob {net_idx}")
+            } else {
+                format!("vector network blob {net_idx} missing from preserved blobs")
+            };
+            self.diagnostics.push(CapabilityDiagnostic {
+                code: "ResizedVectorStrokeFallback".to_owned(),
+                node_id: Some(node.id.as_str().to_owned()),
+                message: format!("{reason}; falling back to baked stroke paths"),
+            });
             return Ok(None);
         };
-        if !preserved.has_blob(net_idx) {
-            return Ok(None);
-        }
         let _ = self.ensure_wire_reader()?;
         let guid_opt = node
             .wire_guid
@@ -907,74 +891,4 @@ impl<'a> RenderSession<'a> {
         }
         Ok(path)
     }
-}
-
-// Inset rect fills inside opaque inside strokes to prevent SrcOver corner bleed.
-fn inset_fill_path_for_opaque_inside_stroke(node: &NodeRecord, w: f32, h: f32) -> Option<Path> {
-    if !matches!(
-        node.kind,
-        NodeKind::Frame
-            | NodeKind::Rectangle
-            | NodeKind::RoundedRectangle
-            | NodeKind::Component
-            | NodeKind::ComponentSet
-            | NodeKind::Instance
-    ) || !w.is_finite()
-        || !h.is_finite()
-    {
-        return None;
-    }
-    let min_weight = node
-        .strokes
-        .iter()
-        .filter(|stroke| {
-            stroke.align == StrokeAlign::Inside
-                && stroke.paint.visible
-                && stroke.dash_pattern.is_empty()
-                && matches!(
-                    stroke.paint.blend_mode,
-                    BlendMode::Normal | BlendMode::PassThrough
-                )
-                && matches!(
-                    stroke.paint.kind,
-                    PaintKind::Solid { color, .. } if color.a * stroke.paint.opacity >= 0.999
-                )
-        })
-        .filter_map(|stroke| {
-            let mw = match node.stroke_weights {
-                Some(sw)
-                    if sw.top.is_finite()
-                        && sw.right.is_finite()
-                        && sw.bottom.is_finite()
-                        && sw.left.is_finite() =>
-                {
-                    sw.top.min(sw.right).min(sw.bottom).min(sw.left)
-                }
-                Some(_) => return None,
-                None => stroke.weight,
-            };
-            (mw.is_finite() && mw >= 0.5).then_some(mw)
-        })
-        .fold(0.0_f32, f32::max);
-    if min_weight < 0.5 {
-        return None;
-    }
-    let inset = (min_weight * 0.5).min(0.5);
-    if w <= 2.0 * inset || h <= 2.0 * inset {
-        return None;
-    }
-    let r = node.corner_radii;
-    let inset_radii = CornerRadii {
-        top_left: (r.top_left - inset).max(0.0),
-        top_right: (r.top_right - inset).max(0.0),
-        bottom_right: (r.bottom_right - inset).max(0.0),
-        bottom_left: (r.bottom_left - inset).max(0.0),
-    };
-    build_rounded_rect_path(
-        w - 2.0 * inset,
-        h - 2.0 * inset,
-        inset_radii,
-        node.corner_smoothing,
-    )
-    .and_then(|p| p.transform(Transform::from_translate(inset, inset)))
 }

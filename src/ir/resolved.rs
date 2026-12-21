@@ -185,6 +185,8 @@ pub struct PreparedRenderData {
     #[serde(default)]
     pub font_faces: BTreeMap<String, FontFaceData>,
     pub invalidated_nodes: BTreeSet<NodeId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diagnostics: Vec<CapabilityDiagnostic>,
     #[serde(skip)]
     pub budget_guard: ReservationHandle,
 }
@@ -194,6 +196,10 @@ impl PreparedRenderData {
         for geom in self.geometries.values_mut() {
             geom.normalize();
         }
+        self.diagnostics.sort_by(|a, b| {
+            (&a.code, &a.node_id, &a.message).cmp(&(&b.code, &b.node_id, &b.message))
+        });
+        self.diagnostics.dedup();
     }
 }
 

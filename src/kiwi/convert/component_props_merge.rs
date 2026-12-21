@@ -1,0 +1,504 @@
+use std::collections::{BTreeMap, VecDeque};
+
+use crate::error::DesignResult;
+use crate::ir::{
+    ComponentPropType as PT, NodeId, NodeKind, NodeRecord, OverrideValue as OV, Paint,
+    PropertyValue as PV, VariableType, WireGuid,
+};
+use crate::kiwi::schema_table::{KiwiSchema, KiwiValue as K};
+use crate::kiwi::wire::reserve_additional;
+use crate::limits::{MemoryReservation, RequestMemoryBudget};
+
+use super::blob_table::{GuidAllocator, estimate_kiwi_value_bytes};
+use super::component_props::{
+    alloc_det, emb_guid, parse_wire_guid_str, ref_g, res_id, split_prop, vguid, with_map,
+};
+use super::paints::paint_to_kiwi;
+use super::utf::{fractional_position, guid_to_kiwi as g2k, vector_to_kiwi};
+
+type GMap = BTreeMap<NodeId, WireGuid>;
+type Row = (Vec<WireGuid>, BTreeMap<String, K>, Vec<K>);
+
+macro_rules! kmap {
+    () => { BTreeMap::new() };
+    ($($k:expr => $v:expr),+ $(,)?) => {{ let mut m = BTreeMap::new(); $(m.insert($k.to_owned(), $v);)+ m }};
+}
+macro_rules! kobj { ($($k:expr => $v:expr),* $(,)?) => { K::Object(kmap!($($k => $v),*)) }; }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ModeledAssignValue {
+    Text(String),
+    Bool(bool),
+    Guid(WireGuid),
+}
+
+fn prop_assign_kiwi(dg: WireGuid, val: &OV, ids: &GMap, sc: &KiwiSchema) -> Option<K> {
+    let (pv, dt, av) = match val {
+        OV::Text(s) | OV::Property(PV::String(s)) => {
+            let td = kobj!("characters" => K::String(s.clone()));
+            let tv = kobj!("textValue" => td.clone());
+            (tv, "TEXT_DATA", kobj!("textDataValue" => td))
+        }
+        OV::Visible(b) | OV::Property(PV::Bool(b)) => {
+            let bv = kobj!("boolValue" => K::Bool(*b));
+            (bv.clone(), "BOOLEAN", bv)
+        }
+        OV::ComponentSwap(tid) => {
+            let tg = g2k(res_id(tid.as_str(), ids)?);
+            let sv = kobj!("symbolIdValue" => kobj!("guid" => tg.clone()));
+            (kobj!("guidValue" => tg), "SYMBOL_ID", sv)
+        }
+        OV::Icon(_) | OV::ImageAsset(_) | OV::Fills(_) | OV::StrokePaints(_) => return None,
+        OV::Opacity(_) | OV::Size { .. } | OV::Property(_) => return None,
+    };
+    let mut m = kmap!("defID" => g2k(dg), "value" => pv);
+    let ok = sc.enum_value("VariableDataType", dt).is_some()
+        && sc.enum_value("VariableResolvedDataType", dt).is_some();
+    if ok {
+        let vv = kobj!(
+            "dataType" => K::enum_named(dt),
+            "resolvedDataType" => K::enum_named(dt),
+            "value" => av,
+        );
+        m.insert("varValue".into(), vv);
+    }
+    Some(K::Object(m))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn export_component_props_and_overrides(
+    nc: &mut BTreeMap<String, K>,
+    node: &NodeRecord,
+    nid: &NodeId,
+    ids: &GMap,
+    schema: &KiwiSchema,
+    rvar: &dyn Fn(&str) -> Option<(WireGuid, VariableType)>,
+    s2w: &BTreeMap<String, String>,
+    alloc: &mut GuidAllocator,
+) -> DesignResult<()> {
+    if !node.component_props.is_empty() {
+        let mut defs = Vec::with_capacity(node.component_props.len());
+        for (i, (pn, pd)) in node.component_props.iter().enumerate() {
+            let key = (nid.clone(), pn.clone());
+            let (pg, par) = with_map(|m| m.def_ids.get(&key).copied()).unwrap_or_else(|| {
+                let g = emb_guid(pn)
+                    .unwrap_or_else(|| alloc_det(alloc, &format!("prop:{}:{pn}", nid.0)));
+                (g, None)
+            });
+            let (dv, s) = (&pd.default_value, pd.default_value.as_str().unwrap_or(""));
+            let tv = || kobj!("textValue" => kobj!("characters" => K::String(s.into())));
+            let (pt, iv) = match pd.prop_type {
+                PT::Boolean => (
+                    "BOOL",
+                    kobj!("boolValue" => K::Bool(dv.as_bool().unwrap_or(false))),
+                ),
+                PT::Text => ("TEXT", tv()),
+                PT::Variant => ("VARIANT", tv()),
+                PT::InstanceSwap => {
+                    let g = res_id(s, ids);
+                    (
+                        "INSTANCE_SWAP",
+                        g.map_or_else(|| kobj!(), |x| kobj!("guidValue" => g2k(x))),
+                    )
+                }
+            };
+            let mut dm = kmap!(
+                "id" => g2k(pg),
+                "name" => K::String(pn.clone()),
+                "sortPosition" => K::String(fractional_position(i)),
+                "type" => K::enum_named(pt),
+                "initialValue" => iv,
+            );
+            if let Some(p) = par {
+                dm.insert("parentPropDefId".into(), g2k(p));
+            }
+            defs.push(K::Object(dm));
+        }
+        nc.insert("componentPropDefs".into(), K::Array(defs));
+    }
+    if !node.component_prop_refs.is_empty()
+        && let Ok(fe) = schema.definition("ComponentPropNodeField")
+    {
+        let mut refs = Vec::new();
+        for (fnm, dr) in &node.component_prop_refs {
+            if let Some(&ev) = fe.enum_by_name.get(fnm) {
+                let dg = ref_g(Some(nid), None, dr, alloc);
+                refs.push(kobj!(
+                    "nodeField" => K::Uint(ev),
+                    "defID" => g2k(dg),
+                    "componentPropNodeField" => K::Enum(fnm.clone(), ev),
+                ));
+            }
+        }
+        if !refs.is_empty() {
+            nc.insert("componentPropRefs".into(), K::Array(refs));
+        }
+    }
+    let cid = (node.kind == NodeKind::Instance).then_some(node.component_id.as_ref());
+    let Some((cid, &comp_g)) = cid.flatten().and_then(|c| ids.get(c).map(|g| (c, g))) else {
+        return Ok(());
+    };
+    let (mut sd, mut top, mut rows) = (kmap!("symbolID" => g2k(comp_g)), vec![], Vec::<Row>::new());
+    let path_gs = |p: &str| -> Vec<_> {
+        p.split('/')
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| res_id(s, ids))
+            .collect()
+    };
+    let enc = |ps: &[Paint]| -> DesignResult<Vec<_>> {
+        ps.iter()
+            .map(|p| paint_to_kiwi(p, schema, rvar, s2w))
+            .collect()
+    };
+    let row_i = |rs: &mut Vec<Row>, gs| match rs.iter().position(|r| r.0 == gs) {
+        Some(i) => i,
+        None => {
+            rs.push((gs, BTreeMap::new(), vec![]));
+            rs.len() - 1
+        }
+    };
+    for ov in &node.instance_overrides {
+        if let Some((pfx, key)) = split_prop(&ov.target_path) {
+            let ncid = with_map(|m| m.nested(pfx).cloned());
+            let dg = ref_g(ncid.as_ref(), Some(cid), key, alloc);
+            let Some(a) = prop_assign_kiwi(dg, &ov.value, ids, schema) else {
+                continue;
+            };
+            if pfx.is_empty() {
+                top.push(a);
+            } else {
+                let gs = path_gs(pfx);
+                if !gs.is_empty() {
+                    let i = row_i(&mut rows, gs);
+                    rows[i].2.push(a);
+                }
+            }
+            continue;
+        }
+        let gs = path_gs(&ov.target_path);
+        if gs.is_empty() {
+            continue;
+        }
+        let kv: Option<(&str, K)> = match &ov.value {
+            OV::Text(s) => Some(("textData", kobj!("characters" => K::String(s.clone())))),
+            OV::Visible(v) => Some(("visible", K::Bool(*v))),
+            OV::Fills(ps) => Some(("fillPaints", K::Array(enc(ps)?))),
+            OV::StrokePaints(ps) => Some(("strokePaints", K::Array(enc(ps)?))),
+            OV::ComponentSwap(t) => res_id(&t.0, ids).map(|g| ("overriddenSymbolID", g2k(g))),
+            OV::Opacity(op) if op.is_finite() => Some(("opacity", K::Float(*op))),
+            OV::Size {
+                width: w,
+                height: h,
+            } if w.is_finite() && h.is_finite() => Some(("size", vector_to_kiwi(*w, *h))),
+            OV::Opacity(_) | OV::Size { .. } => None,
+            OV::Icon(_) | OV::ImageAsset(_) | OV::Property(_) => None,
+        };
+        if let Some((k, v)) = kv {
+            let i = row_i(&mut rows, gs);
+            rows[i].1.insert(k.into(), v);
+        }
+    }
+    if !top.is_empty() {
+        nc.insert("componentPropAssignments".into(), K::Array(top));
+    }
+    let mut ovs = Vec::new();
+    for (gs, mut e, nested) in rows {
+        if !nested.is_empty() {
+            e.insert("componentPropAssignments".into(), K::Array(nested));
+        }
+        if !e.is_empty() {
+            let guids = K::Array(gs.into_iter().map(g2k).collect());
+            e.insert("guidPath".into(), kobj!("guids" => guids));
+            ovs.push(K::Object(e));
+        }
+    }
+    if !ovs.is_empty() {
+        sd.insert("symbolOverrides".into(), K::Array(ovs));
+    }
+    nc.insert("symbolData".into(), K::Object(sd));
+    Ok(())
+}
+
+fn canonical_def_guid(g: WireGuid, def_to_canonical: &BTreeMap<String, String>) -> WireGuid {
+    def_to_canonical
+        .get(&g.to_string())
+        .and_then(|s| parse_wire_guid_str(s))
+        .unwrap_or(g)
+}
+
+fn entry_canon_def_id(entry: &K, def_to_canonical: &BTreeMap<String, String>) -> Option<WireGuid> {
+    let g = entry.field("defID").and_then(vguid)?;
+    Some(canonical_def_guid(g, def_to_canonical))
+}
+
+fn extract_modeled_assign_value(entry: &K) -> Option<ModeledAssignValue> {
+    let txt = |v: &K, k: &str| {
+        v.field(k)?
+            .field("characters")?
+            .as_str()
+            .map(|s| ModeledAssignValue::Text(s.to_owned()))
+    };
+    let bl = |v: &K| {
+        v.field("boolValue")
+            .and_then(K::as_bool)
+            .map(ModeledAssignValue::Bool)
+    };
+    let from_value = entry.field("value").and_then(|v| {
+        let g = || {
+            v.field("guidValue")
+                .and_then(vguid)
+                .map(ModeledAssignValue::Guid)
+        };
+        txt(v, "textValue").or_else(|| bl(v)).or_else(g)
+    });
+    from_value.or_else(|| {
+        let vv = entry.field("varValue")?.field("value")?;
+        let ts = || {
+            vv.field("textValue")
+                .and_then(K::as_str)
+                .map(|s| ModeledAssignValue::Text(s.to_owned()))
+        };
+        let sg = || vguid(vv.field("symbolIdValue")?.field("guid")?).map(ModeledAssignValue::Guid);
+        txt(vv, "textDataValue")
+            .or_else(ts)
+            .or_else(|| bl(vv))
+            .or_else(sg)
+    })
+}
+
+fn merge_matched_assignment(raw_entry: &K, mod_entry: &K, unchanged: bool) -> K {
+    let Some(raw_obj) = raw_entry.as_object() else {
+        return mod_entry.clone();
+    };
+    let Some(mod_obj) = mod_entry.as_object() else {
+        return raw_entry.clone();
+    };
+    let mut out = raw_obj.clone();
+    if unchanged {
+        if let Some(mod_val) = mod_obj.get("value") {
+            match out.get_mut("value") {
+                Some(K::Object(raw_val_map)) if !raw_val_map.is_empty() => {
+                    if let Some(mod_val_map) = mod_val.as_object() {
+                        for (k, v) in mod_val_map {
+                            raw_val_map.entry(k.clone()).or_insert_with(|| v.clone());
+                        }
+                    }
+                }
+                _ => {
+                    out.insert("value".to_owned(), mod_val.clone());
+                }
+            }
+        }
+        if let Some(mod_vv) = mod_obj.get("varValue")
+            && !out.contains_key("varValue")
+        {
+            out.insert("varValue".to_owned(), mod_vv.clone());
+        }
+        return K::Object(out);
+    }
+    // Drop stale derived text when the modeled value changed while preserving unrelated fields.
+    out.remove("legacyDerivedTextData");
+    if let Some(def_id) = mod_obj.get("defID") {
+        out.insert("defID".to_owned(), def_id.clone());
+    }
+    if let Some(mod_val) = mod_obj.get("value") {
+        let merged_val = match (out.get("value").and_then(K::as_object), mod_val.as_object()) {
+            (Some(raw_val_map), Some(mod_val_map)) => {
+                let mut m = raw_val_map.clone();
+                for stale in ["textValue", "boolValue", "guidValue"] {
+                    m.remove(stale);
+                }
+                for (k, v) in mod_val_map {
+                    m.insert(k.clone(), v.clone());
+                }
+                K::Object(m)
+            }
+            _ => mod_val.clone(),
+        };
+        out.insert("value".to_owned(), merged_val);
+    }
+    match mod_obj.get("varValue") {
+        Some(mod_vv) => {
+            out.insert("varValue".to_owned(), mod_vv.clone());
+        }
+        None => {
+            out.remove("varValue");
+        }
+    }
+    K::Object(out)
+}
+
+fn merge_assignment_arrays(
+    modeled: Vec<K>,
+    raw_entries: &[K],
+    def_to_canonical: &BTreeMap<String, String>,
+) -> Vec<K> {
+    let mut mod_slots: Vec<Option<K>> = modeled.into_iter().map(Some).collect();
+    let mut by_def: BTreeMap<WireGuid, VecDeque<usize>> = BTreeMap::new();
+    for (idx, slot) in mod_slots.iter().enumerate() {
+        if let Some(entry) = slot.as_ref()
+            && let Some(cid) = entry_canon_def_id(entry, def_to_canonical)
+        {
+            by_def.entry(cid).or_default().push_back(idx);
+        }
+    }
+
+    let mut out = Vec::with_capacity(raw_entries.len().max(mod_slots.len()));
+    for raw_entry in raw_entries {
+        let raw_cid = entry_canon_def_id(raw_entry, def_to_canonical);
+        let raw_val = extract_modeled_assign_value(raw_entry);
+        let matched_idx = raw_cid.and_then(|cid| by_def.get_mut(&cid)?.pop_front());
+        if let Some(idx) = matched_idx
+            && let Some(mod_entry) = mod_slots[idx].take()
+        {
+            let mod_val = extract_modeled_assign_value(&mod_entry);
+            let unchanged = raw_val.is_some() && raw_val == mod_val;
+            out.push(merge_matched_assignment(raw_entry, &mod_entry, unchanged));
+            continue;
+        }
+        if raw_val.is_none() {
+            out.push(raw_entry.clone());
+        }
+    }
+    for entry in mod_slots.into_iter().flatten() {
+        out.push(entry);
+    }
+    out
+}
+
+fn symbol_override_guid_path(ov: &K) -> Option<Vec<WireGuid>> {
+    let guids = ov.field("guidPath")?.field("guids")?.as_array()?;
+    let mut path = Vec::with_capacity(guids.len());
+    for g in guids {
+        path.push(vguid(g)?);
+    }
+    Some(path)
+}
+
+fn merge_symbol_overrides_assignments(
+    nc: &mut BTreeMap<String, K>,
+    raw_ref: &K,
+    def_to_canonical: &BTreeMap<String, String>,
+    budget: &RequestMemoryBudget,
+    nc_res: &mut MemoryReservation,
+) -> DesignResult<()> {
+    let Some(raw_ovs) = raw_ref
+        .field("symbolData")
+        .and_then(|sd| sd.field("symbolOverrides"))
+        .and_then(K::as_array)
+    else {
+        return Ok(());
+    };
+    if raw_ovs.is_empty() {
+        return Ok(());
+    }
+    let Some(K::Object(sd_map)) = nc.get_mut("symbolData") else {
+        return Ok(());
+    };
+    let prev_bytes = sd_map
+        .get("symbolOverrides")
+        .map_or(0, estimate_kiwi_value_bytes);
+    let existing_ovs = match sd_map.remove("symbolOverrides") {
+        Some(K::Array(items)) => items,
+        _ => Vec::new(),
+    };
+
+    let mut mod_slots: Vec<Option<K>> = existing_ovs.into_iter().map(Some).collect();
+    let mut by_path: BTreeMap<Vec<WireGuid>, VecDeque<usize>> = BTreeMap::new();
+    for (idx, slot) in mod_slots.iter().enumerate() {
+        if let Some(ov) = slot.as_ref()
+            && let Some(gp) = symbol_override_guid_path(ov)
+        {
+            by_path.entry(gp).or_default().push_back(idx);
+        }
+    }
+
+    let mut merged_ovs = Vec::with_capacity(raw_ovs.len().max(mod_slots.len()));
+    for raw_ov in raw_ovs {
+        let raw_assigns = raw_ov
+            .field("componentPropAssignments")
+            .and_then(K::as_array);
+        let raw_gp = symbol_override_guid_path(raw_ov);
+        let matched_idx = raw_gp
+            .as_ref()
+            .and_then(|gp| by_path.get_mut(gp)?.pop_front());
+
+        if let Some(idx) = matched_idx
+            && let Some(mut mod_ov) = mod_slots[idx].take()
+        {
+            if let Some(raw_a) = raw_assigns
+                && let K::Object(ref mut mod_map) = mod_ov
+            {
+                let mod_a = match mod_map.remove("componentPropAssignments") {
+                    Some(K::Array(items)) => items,
+                    _ => Vec::new(),
+                };
+                let merged_a = merge_assignment_arrays(mod_a, raw_a, def_to_canonical);
+                if !merged_a.is_empty() {
+                    mod_map.insert("componentPropAssignments".to_owned(), K::Array(merged_a));
+                }
+            }
+            merged_ovs.push(mod_ov);
+            continue;
+        }
+
+        if let Some(raw_a) = raw_assigns {
+            let preserved_a = merge_assignment_arrays(Vec::new(), raw_a, def_to_canonical);
+            if !preserved_a.is_empty()
+                && let Some(gp_val) = raw_ov.field("guidPath")
+            {
+                let entry = kobj!(
+                    "guidPath" => gp_val.clone(),
+                    "componentPropAssignments" => K::Array(preserved_a),
+                );
+                merged_ovs.push(entry);
+            }
+        }
+    }
+    for ov in mod_slots.into_iter().flatten() {
+        merged_ovs.push(ov);
+    }
+
+    if !merged_ovs.is_empty() {
+        let arr_val = K::Array(merged_ovs);
+        let new_bytes = estimate_kiwi_value_bytes(&arr_val);
+        if new_bytes > prev_bytes {
+            reserve_additional(budget, nc_res, new_bytes - prev_bytes)?;
+        }
+        sd_map.insert("symbolOverrides".to_owned(), arr_val);
+    }
+    Ok(())
+}
+
+pub(super) fn merge_raw_component_prop_assignments(
+    nc: &mut BTreeMap<String, K>,
+    raw_ref: Option<&K>,
+    def_to_canonical: &BTreeMap<String, String>,
+    budget: &RequestMemoryBudget,
+    nc_res: &mut MemoryReservation,
+) -> DesignResult<()> {
+    let Some(raw) = raw_ref else {
+        return Ok(());
+    };
+    if let Some(raw_assigns) = raw.field("componentPropAssignments").and_then(K::as_array)
+        && !raw_assigns.is_empty()
+    {
+        let prev_bytes = nc
+            .get("componentPropAssignments")
+            .map_or(0, estimate_kiwi_value_bytes);
+        let mod_assigns = match nc.remove("componentPropAssignments") {
+            Some(K::Array(items)) => items,
+            _ => Vec::new(),
+        };
+        let merged = merge_assignment_arrays(mod_assigns, raw_assigns, def_to_canonical);
+        if !merged.is_empty() {
+            let arr_val = K::Array(merged);
+            let new_bytes = estimate_kiwi_value_bytes(&arr_val);
+            if new_bytes > prev_bytes {
+                reserve_additional(budget, nc_res, new_bytes - prev_bytes)?;
+            }
+            nc.insert("componentPropAssignments".to_owned(), arr_val);
+        }
+    }
+    merge_symbol_overrides_assignments(nc, raw, def_to_canonical, budget, nc_res)
+}

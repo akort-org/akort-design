@@ -17,6 +17,7 @@ use super::blob_table::{
 use super::compile_pass::{
     PendingNodeEmissions, splice_all_records_for_guid, splice_primary_with_companions,
 };
+use super::component_props_merge::merge_raw_component_prop_assignments;
 use super::geometry::{
     compose_export_transform, encode_commands_blob, expand_stroke_centerline_to_commands_blob,
     find_compiled_geometry, transforms_approx_eq,
@@ -696,6 +697,8 @@ fn export_one_node(
             canonicalize_node_for_raw_match(
                 rec,
                 schema,
+                c.node_id_to_guid,
+                c.style_name_to_guid,
                 c.resolve_var_guid,
                 c.var_guid_to_token,
                 c.wire_to_sha256,
@@ -831,6 +834,13 @@ fn export_one_node(
         c.sha256_to_wire,
         s.alloc,
     )?;
+    merge_raw_component_prop_assignments(
+        &mut nc,
+        raw_ref,
+        c.proj_ctx.prop_def_to_canonical,
+        budget,
+        &mut nc_res,
+    )?;
     export_node_plugins(
         &mut nc,
         node,
@@ -846,13 +856,13 @@ fn export_one_node(
         schema,
         preserved,
         guid,
-        is_invalidated,
+        is_modified,
         &mut nc,
         budget,
         c.limits,
         &mut nc_res,
     )?;
-    apply_raw_unmodeled_fields(raw_ref, is_invalidated, &mut nc, budget, &mut nc_res)?;
+    apply_raw_unmodeled_fields(raw_ref, is_modified, &mut nc, budget, &mut nc_res)?;
     drop(raw_pair);
 
     let val = KiwiValue::Object(nc);

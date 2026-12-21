@@ -1,10 +1,11 @@
 use akort_design::fixtures::INTER_FONT_TTF;
 use akort_design::ir::{
-    AkDesignDocument, ColorRgba, CompiledGeometry, DerivedTextData, DerivedTextGlyph, FontFaceData,
-    FontSpec, LayoutBox, NodeId, NodeKind, OccurrenceId, PreparedRenderData, PreservedFigData,
-    RawBlobRef, ResolvedView, RgbaImage, TextData, TextRun, TextStyle, WireGuid,
+    AkDesignDocument, BlendMode, ColorRgba, CompiledGeometry, DerivedTextData, DerivedTextGlyph,
+    Effect, EffectKind, FontFaceData, FontSpec, LayoutBox, NodeId, NodeKind, OccurrenceId,
+    PreparedRenderData, PreservedFigData, RawBlobRef, ResolvedView, RgbaImage, Stroke, StrokeAlign,
+    StrokeCap, StrokeJoin, TextData, TextRun, TextStyle, VectorData, WireGuid,
 };
-use akort_design::raster::{RasterOptions, Rasterizer, export_svg};
+use akort_design::raster::{RasterOptions, Rasterizer, RequestMemoryBudget, export_svg};
 use akort_design::text_icons::CosmicTextShaper;
 use akort_design::traits::TextShaper;
 use base64::Engine as _;
@@ -455,4 +456,150 @@ fn f56_invalidated_text_path_skips_stale_glyphs_and_emits_fallback_diagnostic() 
         .filter(|px| px[0] > 180 && px[3] > 100)
         .count();
     assert!(red_pixels > 10);
+}
+
+#[test]
+fn f183_large_layer_blur_renders_without_band_seam_at_row_160() {
+    let shaper = MockTextShaper::new();
+    let assets = MockAssets::new();
+    let icons = MockIcons;
+    let resolved = ResolvedView::default();
+
+    let mut doc = AkDesignDocument::default();
+    let mut root = make_node("blur-frame", NodeKind::Frame, 0.0, 0.0, 1280.0, 800.0);
+    root.is_artboard = true;
+    root.clips_content = true;
+    let mut rect = make_node("blur-rect", NodeKind::Rectangle, 0.0, 0.0, 1280.0, 95.0);
+    rect.fills.push(solid_paint(1.0, 0.0, 0.0, 1.0));
+    rect.effects.push(Effect {
+        visible: true,
+        blend_mode: BlendMode::Normal,
+        kind: EffectKind::LayerBlur { radius: 128.0 },
+    });
+    root.children = vec![rect.id.clone()];
+    doc.nodes.insert(root.id.clone(), root);
+    doc.nodes.insert(rect.id.clone(), rect);
+
+    let out = Rasterizer::new(&doc, &resolved, &assets, &shaper, &icons)
+        .render_node(&NodeId::new("blur-frame"), &RasterOptions::default())
+        .expect("render 1280x800 frame with 128px layer blur");
+    assert_eq!((out.image.width, out.image.height), (1280, 800));
+    assert!(
+        !out.diagnostics
+            .iter()
+            .any(|d| d.code == "SupersampleBudgetFallback"),
+        "expected banded 2x render with uncapped 128px halo, got {:?}",
+        out.diagnostics
+    );
+
+    let alpha_at_160 = pixel_at(&out.image, 640, 160)[3];
+    assert!(
+        alpha_at_160 >= 20,
+        "expected smooth non-zero blur alpha at row 160, got {alpha_at_160}"
+    );
+    for y in 140..180 {
+        let a0 = pixel_at(&out.image, 640, y)[3];
+        let a1 = pixel_at(&out.image, 640, y + 1)[3];
+        assert!(
+            a0 >= a1 && a0.abs_diff(a1) <= 2,
+            "detected blur seam between rows {y} ({a0}) and {} ({a1})",
+            y + 1
+        );
+    }
+}
+
+#[test]
+fn f184_nested_isolated_layers_retry_at_1x_on_in_pass_limit_exceeded() {
+    let shaper = MockTextShaper::new();
+    let assets = MockAssets::new();
+    let icons = MockIcons;
+    let resolved = ResolvedView::default();
+
+    let mut doc = AkDesignDocument::default();
+    let mut outer = make_node("outer", NodeKind::Frame, 0.0, 0.0, 128.0, 128.0);
+    outer.blend_mode = BlendMode::Normal;
+    outer.opacity = 0.8;
+    let mut inner = make_node("inner", NodeKind::Frame, 0.0, 0.0, 128.0, 128.0);
+    inner.blend_mode = BlendMode::Normal;
+    inner.opacity = 0.8;
+    let mut rect = make_node("box", NodeKind::Rectangle, 32.0, 32.0, 64.0, 64.0);
+    rect.fills.push(solid_paint(1.0, 0.0, 0.0, 1.0));
+    inner.children = vec![rect.id.clone()];
+    outer.children = vec![inner.id.clone()];
+    doc.nodes.insert(outer.id.clone(), outer);
+    doc.nodes.insert(inner.id.clone(), inner);
+    doc.nodes.insert(rect.id.clone(), rect);
+
+    let opts = RasterOptions {
+        budget: RequestMemoryBudget::new(768 * 1024),
+        ..RasterOptions::default()
+    };
+    let out = Rasterizer::new(&doc, &resolved, &assets, &shaper, &icons)
+        .render_node(&NodeId::new("outer"), &opts)
+        .expect("1x retry should succeed under 768 KiB budget");
+    assert!(
+        out.diagnostics
+            .iter()
+            .any(|d| d.code == "SupersampleBudgetFallback"),
+        "expected SupersampleBudgetFallback diagnostic, got {:?}",
+        out.diagnostics
+    );
+    let center = pixel_at(&out.image, 64, 64);
+    assert!(
+        center[0] > 200 && center[3] > 120,
+        "expected blended red center pixel from 1x retry, got {center:?}"
+    );
+}
+
+#[test]
+fn f191_resized_vector_missing_network_blob_emits_diagnostic() {
+    let shaper = MockTextShaper::new();
+    let assets = MockAssets::new();
+    let icons = MockIcons;
+
+    let mut doc = AkDesignDocument::default();
+    let mut vec_node = make_node("vec-resized", NodeKind::Vector, 0.0, 0.0, 20.0, 20.0);
+    vec_node.vector = Some(VectorData {
+        path_commands: vec!["M 0 0 L 20 0 L 20 20 L 0 20 Z".to_owned()],
+        stroke_path_commands: vec!["M 0 0 L 20 0 L 20 20 L 0 20 Z".to_owned()],
+        network_blob_index: Some(0),
+        ..VectorData::default()
+    });
+    vec_node.strokes.push(Stroke {
+        paint: solid_paint(0.0, 0.0, 0.0, 1.0),
+        weight: 2.0,
+        align: StrokeAlign::Center,
+        cap: StrokeCap::None,
+        join: StrokeJoin::Miter,
+        miter_limit: 4.0,
+        dash_pattern: Vec::new(),
+    });
+    doc.nodes.insert(vec_node.id.clone(), vec_node);
+
+    let mut resolved = ResolvedView::default();
+    resolved.layout.insert(
+        OccurrenceId::new("vec-resized"),
+        LayoutBox {
+            x: 0.0,
+            y: 0.0,
+            width: 40.0,
+            height: 40.0,
+            render_x: 0.0,
+            render_y: 0.0,
+            render_width: 40.0,
+            render_height: 40.0,
+        },
+    );
+
+    let out = Rasterizer::new(&doc, &resolved, &assets, &shaper, &icons)
+        .render_node(&NodeId::new("vec-resized"), &RasterOptions::default())
+        .expect("render resized vector without preserved blob");
+    assert!(
+        out.diagnostics
+            .iter()
+            .any(|d| d.code == "ResizedVectorStrokeFallback"
+                && d.node_id.as_deref() == Some("vec-resized")),
+        "expected ResizedVectorStrokeFallback diagnostic, got {:?}",
+        out.diagnostics
+    );
 }

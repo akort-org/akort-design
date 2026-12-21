@@ -1,6 +1,7 @@
 mod blob_table;
 mod compile_pass;
 mod component_props;
+mod component_props_merge;
 mod effects;
 mod geometry;
 mod import_pass;
@@ -182,5 +183,10 @@ const MODELED_NODE_CHANGE_FIELDS: &[&str] = &[
     "internalOnly",
 ];
 
-const INVALIDATED_STALE_UNMODELED_FIELDS: &[&str] =
-    &["derivedTextData", "size", "transform", "textData"];
+const INVALIDATED_STALE_UNMODELED_FIELDS: &[&str] = &[
+    "derivedTextData",
+    "derivedSymbolData",
+    "size",
+    "transform",
+    "textData",
+];

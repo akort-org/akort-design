@@ -368,7 +368,7 @@ fn f175_compiler_version_r3_invalidates_r2_cache() {
         build_cache_key_for_project, link_project, load_project_graph_with_budget,
     };
 
-    assert!(COMPILER_VERSION.ends_with("-r5"));
+    assert!(COMPILER_VERSION.ends_with("-r6"));
     let d = TempDir::new().unwrap();
     let src = br##"design "K" version=1 { page "P" id="p" { frame "F" id="f" w=32 h=32 fill=#123456 {} } }"##;
     wf(d.path(), "a.akdesign", src);
@@ -550,4 +550,247 @@ fn f177_retained_estimate_charges_vec_and_string_backing_capacity() {
         "estimated_heap_bytes ({}) must charge NodeId key, Vec, and String backing capacities (>= {expected_min})",
         cap_doc.estimated_heap_bytes()
     );
+}
+
+#[test]
+fn f186_f188_compile_diagnostics_propagate_on_fresh_and_cached_render() {
+    assert!(COMPILER_VERSION.ends_with("-r6"));
+    let dir = TempDir::new().unwrap();
+    let src = r##"design "MissingFont" version=1 {
+  page "P" id="p" {
+    frame "Root" id="root" x=0 y=0 w=200 h=60 fill=#ffffff {
+      text "Hello" id="txt.missing" x=8 y=8 w=160 h=32 font="MissingFontFamilyF186" size=16 color=#111111
+    }
+  }
+}"##;
+    wf(dir.path(), "app.akdesign", src.as_bytes());
+
+    let eng = DesignEngine::new(dir.path()).unwrap();
+    let req = RenderRequest::default();
+
+    let first = eng.render("app.akdesign", None, &req).unwrap();
+    assert!(!first.artifact.cache_hit);
+    assert!(
+        first.output.diagnostics.iter().any(|d| {
+            d.code == "FontFamilyFallback" && d.message.contains("MissingFontFamilyF186")
+        }),
+        "fresh compile render must report FontFamilyFallback, got: {:?}",
+        first.output.diagnostics
+    );
+
+    let diag_rel = first
+        .artifact
+        .path
+        .strip_suffix(".fig")
+        .map(|prefix| format!("{prefix}.diag.json"))
+        .expect("cached fig path ends with .fig");
+    assert!(dir.path().join(&diag_rel).exists());
+
+    let second = eng.render("app.akdesign", None, &req).unwrap();
+    assert!(second.artifact.cache_hit);
+    assert!(
+        second.output.diagnostics.iter().any(|d| {
+            d.code == "FontFamilyFallback" && d.message.contains("MissingFontFamilyF186")
+        }),
+        "cached fig render must preserve FontFamilyFallback, got: {:?}",
+        second.output.diagnostics
+    );
+
+    wf(dir.path(), &diag_rel, b"{corrupt-json");
+    let third = eng.render("app.akdesign", None, &req).unwrap();
+    assert!(third.artifact.cache_hit);
+    assert!(
+        third
+            .output
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CompileCacheDiagnosticsCorrupt"),
+        "corrupt cached diagnostics sidecar must emit CompileCacheDiagnosticsCorrupt, got: {:?}",
+        third.output.diagnostics
+    );
+}
+
+#[test]
+fn f193_size_and_opacity_overrides_win_over_component_variable_bindings() {
+    use akort_design::layout::materialize_node_bindings;
+    use akort_design::scene::expand_scene;
+    use akort_design::variables::{resolve_document_bindings, resolve_view_bindings};
+
+    let page_id = NodeId::new("page-1");
+    let comp_inner_id = NodeId::new("comp-inner");
+    let comp_outer_id = NodeId::new("comp-outer");
+    let inst_inner_id = NodeId::new("inst-inner");
+    let inst_outer_override_id = NodeId::new("inst-outer-override");
+    let inst_outer_default_id = NodeId::new("inst-outer-default");
+
+    let comp_inner = NodeRecord {
+        id: comp_inner_id.clone(),
+        kind: NodeKind::Component,
+        name: "Inner".to_owned(),
+        width: 80.0,
+        height: 40.0,
+        opacity: 1.0,
+        variable_bindings: VariableBindings {
+            fields: BTreeMap::from([
+                ("width".to_owned(), "$metrics.w".to_owned()),
+                ("height".to_owned(), "$metrics.h".to_owned()),
+                ("opacity".to_owned(), "$metrics.alpha".to_owned()),
+            ]),
+        },
+        ..NodeRecord::default()
+    };
+
+    let inst_inner = NodeRecord {
+        id: inst_inner_id.clone(),
+        parent: Some(comp_outer_id.clone()),
+        kind: NodeKind::Instance,
+        name: "InnerInst".to_owned(),
+        component_id: Some(comp_inner_id.clone()),
+        variable_bindings: VariableBindings {
+            fields: BTreeMap::from([
+                ("WIDTH".to_owned(), "$metrics.w".to_owned()),
+                ("HEIGHT".to_owned(), "$metrics.h".to_owned()),
+                ("OPACITY".to_owned(), "$metrics.alpha".to_owned()),
+            ]),
+        },
+        ..NodeRecord::default()
+    };
+
+    let comp_outer = NodeRecord {
+        id: comp_outer_id.clone(),
+        kind: NodeKind::Component,
+        name: "Outer".to_owned(),
+        children: vec![inst_inner_id.clone()],
+        width: 300.0,
+        height: 200.0,
+        ..NodeRecord::default()
+    };
+
+    let inst_outer_override = NodeRecord {
+        id: inst_outer_override_id.clone(),
+        parent: Some(page_id.clone()),
+        kind: NodeKind::Instance,
+        name: "OuterOverride".to_owned(),
+        component_id: Some(comp_outer_id.clone()),
+        instance_overrides: vec![
+            InstanceOverride {
+                target_path: inst_inner_id.as_str().to_owned(),
+                value: OverrideValue::Size {
+                    width: 64.0,
+                    height: 32.0,
+                },
+            },
+            InstanceOverride {
+                target_path: inst_inner_id.as_str().to_owned(),
+                value: OverrideValue::Opacity(0.8),
+            },
+        ],
+        ..NodeRecord::default()
+    };
+
+    let inst_outer_default = NodeRecord {
+        id: inst_outer_default_id.clone(),
+        parent: Some(page_id.clone()),
+        kind: NodeKind::Instance,
+        name: "OuterDefault".to_owned(),
+        component_id: Some(comp_outer_id.clone()),
+        ..NodeRecord::default()
+    };
+
+    let float_var = |name: &str, v: f32| VariableDef {
+        name: name.to_owned(),
+        var_type: VariableType::Float,
+        values_by_mode: BTreeMap::from([("default".to_owned(), VariableValue::Float(v))]),
+        description: None,
+    };
+    let doc = AkDesignDocument {
+        pages: vec![PageMeta {
+            id: page_id.clone(),
+            name: "Page 1".to_owned(),
+            root_children: vec![
+                inst_outer_override_id.clone(),
+                inst_outer_default_id.clone(),
+            ],
+            ..PageMeta::default()
+        }],
+        nodes: BTreeMap::from([
+            (comp_inner_id, comp_inner),
+            (inst_inner_id.clone(), inst_inner),
+            (comp_outer_id, comp_outer),
+            (inst_outer_override_id.clone(), inst_outer_override),
+            (inst_outer_default_id.clone(), inst_outer_default),
+        ]),
+        collections: BTreeMap::from([(
+            "metrics".to_owned(),
+            VariableCollection {
+                name: "metrics".to_owned(),
+                default_mode: "default".to_owned(),
+                modes: vec![VariableMode {
+                    id: "default".to_owned(),
+                    name: "default".to_owned(),
+                }],
+                variables: BTreeMap::from([
+                    ("w".to_owned(), float_var("w", 240.0)),
+                    ("h".to_owned(), float_var("h", 120.0)),
+                    ("alpha".to_owned(), float_var("alpha", 0.25)),
+                ]),
+            },
+        )]),
+        ..AkDesignDocument::default()
+    };
+
+    let instances = expand_scene(&doc, &page_id).unwrap();
+    let occ_override =
+        OccurrenceId::new(inst_outer_override_id.as_str()).child(inst_inner_id.as_str());
+    let occ_default =
+        OccurrenceId::new(inst_outer_default_id.as_str()).child(inst_inner_id.as_str());
+
+    let (view_tokens, view_bindings) = resolve_view_bindings(&doc, &instances, None).unwrap();
+    let view = ResolvedView {
+        active_modes: view_tokens.active_modes.clone(),
+        tokens: view_tokens,
+        bindings: view_bindings,
+        instances: instances.clone(),
+        ..ResolvedView::default()
+    };
+
+    let (doc_tokens, doc_bindings) = resolve_document_bindings(&doc, None).unwrap();
+    assert!(
+        doc_bindings
+            .node_values
+            .contains_key(&OccurrenceId::new(inst_inner_id.as_str())),
+        "fallback key must carry bound width/height/opacity to exercise fallback gating"
+    );
+    let doc_view = ResolvedView {
+        active_modes: doc_tokens.active_modes.clone(),
+        tokens: doc_tokens,
+        bindings: doc_bindings,
+        instances,
+        ..ResolvedView::default()
+    };
+
+    for resolved in [&view, &doc_view] {
+        let ov_inst = &resolved.instances[&occ_override];
+        assert!(ov_inst.effective_node.variable_bindings.fields.is_empty());
+        let mat_ov = materialize_node_bindings(
+            &ov_inst.effective_node,
+            &occ_override,
+            Some(&ov_inst.source_node_id),
+            resolved,
+        );
+        assert!((mat_ov.width - 64.0).abs() < 1e-4);
+        assert!((mat_ov.height - 32.0).abs() < 1e-4);
+        assert!((mat_ov.opacity - 0.8).abs() < 1e-4);
+
+        let def_inst = &resolved.instances[&occ_default];
+        let mat_def = materialize_node_bindings(
+            &def_inst.effective_node,
+            &occ_default,
+            Some(&def_inst.source_node_id),
+            resolved,
+        );
+        assert!((mat_def.width - 240.0).abs() < 1e-4);
+        assert!((mat_def.height - 120.0).abs() < 1e-4);
+        assert!((mat_def.opacity - 0.25).abs() < 1e-4);
+    }
 }

@@ -8,7 +8,8 @@ use crate::ir::{
 };
 use crate::limits::DesignLimits;
 use crate::scene::tree::{
-    is_fill_binding_field, is_fill_style_key, is_stroke_binding_field, is_stroke_style_key,
+    is_fill_binding_field, is_fill_style_key, is_opacity_binding_field, is_size_binding_field,
+    is_stroke_binding_field, is_stroke_style_key,
 };
 
 use super::overlay::{apply_mode_map, find_style, resolve_mode_id};
@@ -415,9 +416,11 @@ pub fn resolve_document_bindings_with_limits(
                 limits.max_nodes,
             )?;
             for ov in &node.instance_overrides {
-                let (clear_fills, clear_strokes) = match &ov.value {
-                    OverrideValue::Fills(_) => (true, false),
-                    OverrideValue::StrokePaints(_) => (false, true),
+                let (clear_fills, clear_strokes, clear_opacity, clear_size) = match &ov.value {
+                    OverrideValue::Fills(_) => (true, false, false, false),
+                    OverrideValue::StrokePaints(_) => (false, true, false, false),
+                    OverrideValue::Opacity(_) => (false, false, true, false),
+                    OverrideValue::Size { .. } => (false, false, false, true),
                     _ => continue,
                 };
                 if ov.target_path.is_empty() || ov.target_path.contains("@prop:") {
@@ -437,6 +440,8 @@ pub fn resolve_document_bindings_with_limits(
                     props.retain(|k, _| {
                         (!clear_fills || !is_fill_binding_field(k))
                             && (!clear_strokes || !is_stroke_binding_field(k))
+                            && (!clear_opacity || !is_opacity_binding_field(k))
+                            && (!clear_size || !is_size_binding_field(k))
                     });
                     if props.is_empty() {
                         node_values.remove(&target_occ);

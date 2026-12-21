@@ -1,15 +1,17 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::ir::{
-    AkDesignDocument, ConstraintAxis, NodeId, NodeKind, PreservedFigData, SizingMode, ThemeOverlay,
-    ViewportSpec, WireGuid,
+    AkDesignDocument, ConstraintAxis, NodeId, NodeKind, OverrideValue, PreservedFigData,
+    SizingMode, ThemeOverlay, ViewportSpec, WireGuid,
 };
 use crate::kiwi::schema_table::{
     KiwiSchema, KiwiValue, decode_binary_schema_with_limits, try_default_fig_schema,
 };
 use crate::kiwi::stream::WireStoreReader;
 use crate::limits::{DesignLimits, MemoryReservation, RequestMemoryBudget};
-use crate::split_io::baselines::compute_legacy_baseline_digest_candidates;
+use crate::split_io::baselines::{
+    compute_legacy_baseline_digest_candidates, compute_single_node_baseline_digest,
+};
 use crate::split_io::compute_baseline_digests;
 
 use super::{
@@ -73,7 +75,7 @@ pub fn compute_invalidation_closure(
 
     let mut invalidated_variables = diffed_variables.clone();
 
-    let mut wire_cache = LazyWireStore::new();
+    let mut wire_cache = LazyWireStore::for_doc(doc);
 
     // Invalidate an entire collection when added/removed, metadata changed, or no per-variable diff explains it.
     for col_key in &invalidated_collections {
@@ -86,7 +88,6 @@ pub fn compute_invalidation_closure(
             whole_collection_invalidated.insert(col_key.clone());
         }
     }
-    drop(wire_cache);
 
     if let Some(ov) = overlay {
         for (col_name, mode) in &ov.active_modes {
@@ -143,10 +144,12 @@ pub fn compute_invalidation_closure(
     let mut queue = VecDeque::new();
 
     if preserved.baseline_node_digests.is_empty() && !doc.nodes.is_empty() {
+        drop(wire_cache);
         for nid in doc.nodes.keys() {
             enqueue_node(nid, doc, &mut invalidated_nodes, &mut queue);
         }
     } else {
+        let mut wire_to_node: Option<BTreeMap<WireGuid, NodeId>> = None;
         for (nid, cur_digest) in &current.nodes {
             let matches_baseline = preserved.baseline_node_digests.get(nid).is_some_and(|b| {
                 b == cur_digest
@@ -156,9 +159,20 @@ pub fn compute_invalidation_closure(
                         .is_some_and(|cands| cands.iter().any(|leg| b == leg))
             });
             if !matches_baseline {
-                enqueue_node(nid, doc, &mut invalidated_nodes, &mut queue);
+                if is_reparent_only_component(
+                    doc,
+                    preserved,
+                    nid,
+                    &mut wire_cache,
+                    &mut wire_to_node,
+                ) {
+                    invalidated_nodes.insert(nid.clone());
+                } else {
+                    enqueue_node(nid, doc, &mut invalidated_nodes, &mut queue);
+                }
             }
         }
+        drop(wire_cache);
 
         removed_nodes = preserved
             .baseline_node_digests
@@ -207,22 +221,30 @@ pub fn compute_invalidation_closure(
     }
 
     let mut component_instances: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
+    let mut register_comp_ref = |comp_id: &NodeId, inst_id: &NodeId| {
+        if doc.nodes.contains_key(comp_id) {
+            component_instances
+                .entry(comp_id.clone())
+                .or_default()
+                .push(inst_id.clone());
+        } else if let Some(target) = doc.nodes.values().find(|n| {
+            n.source_id
+                .as_ref()
+                .is_some_and(|s| s.as_str() == comp_id.as_str())
+        }) {
+            component_instances
+                .entry(target.id.clone())
+                .or_default()
+                .push(inst_id.clone());
+        }
+    };
     for (nid, node) in &doc.nodes {
         if let Some(comp_id) = &node.component_id {
-            if doc.nodes.contains_key(comp_id) {
-                component_instances
-                    .entry(comp_id.clone())
-                    .or_default()
-                    .push(nid.clone());
-            } else if let Some(target) = doc.nodes.values().find(|n| {
-                n.source_id
-                    .as_ref()
-                    .is_some_and(|s| s.as_str() == comp_id.as_str())
-            }) {
-                component_instances
-                    .entry(target.id.clone())
-                    .or_default()
-                    .push(nid.clone());
+            register_comp_ref(comp_id, nid);
+        }
+        for ov in &node.instance_overrides {
+            if let OverrideValue::ComponentSwap(swap_id) = &ov.value {
+                register_comp_ref(swap_id, nid);
             }
         }
     }
@@ -353,10 +375,15 @@ struct LazyWireStore {
 }
 
 impl LazyWireStore {
-    fn new() -> Self {
+    fn for_doc(doc: &AkDesignDocument) -> Self {
+        let limits = if doc.nodes.len() > DesignLimits::default().max_nodes {
+            DesignLimits::large_file()
+        } else {
+            DesignLimits::default()
+        };
         Self {
-            budget: RequestMemoryBudget::default(),
-            limits: DesignLimits::default(),
+            budget: RequestMemoryBudget::new(limits.max_peak_request_bytes),
+            limits,
             opened: None,
         }
     }
@@ -401,6 +428,62 @@ impl LazyWireStore {
             )
             .ok()?
     }
+}
+
+fn is_reparent_only_component(
+    doc: &AkDesignDocument,
+    preserved: &PreservedFigData,
+    nid: &NodeId,
+    wire_cache: &mut LazyWireStore,
+    wire_to_node: &mut Option<BTreeMap<WireGuid, NodeId>>,
+) -> bool {
+    let Some(node) = doc.nodes.get(nid) else {
+        return false;
+    };
+    if !matches!(node.kind, NodeKind::Component | NodeKind::ComponentSet) {
+        return false;
+    }
+    let Some(expected_digest) = preserved.baseline_node_digests.get(nid) else {
+        return false;
+    };
+    let Some(guid) = node
+        .wire_guid
+        .or_else(|| preserved.source_to_wire.get(nid).copied())
+    else {
+        return false;
+    };
+    let Some((raw_nc, _res)) = wire_cache.decode_primary_node_change(preserved, guid) else {
+        return false;
+    };
+    let Some(raw_parent_guid) = raw_nc
+        .field("parentIndex")
+        .and_then(|pi| pi.field("guid"))
+        .and_then(kiwi_wire_guid)
+    else {
+        return false;
+    };
+    let map = wire_to_node.get_or_insert_with(|| {
+        let mut m = BTreeMap::new();
+        for (id, &g) in &preserved.source_to_wire {
+            m.entry(g).or_insert_with(|| id.clone());
+        }
+        for (id, n) in &doc.nodes {
+            if let Some(g) = n.wire_guid {
+                m.entry(g).or_insert_with(|| id.clone());
+            }
+        }
+        m
+    });
+    let orig_parent_id = map
+        .get(&raw_parent_guid)
+        .filter(|pid| doc.nodes.contains_key(*pid))
+        .cloned();
+    if node.parent == orig_parent_id {
+        return false;
+    }
+    let mut restored = node.clone();
+    restored.parent = orig_parent_id;
+    compute_single_node_baseline_digest(doc, &restored) == *expected_digest
 }
 
 fn kiwi_wire_guid(val: &KiwiValue) -> Option<WireGuid> {

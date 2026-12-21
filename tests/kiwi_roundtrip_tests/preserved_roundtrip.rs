@@ -278,199 +278,97 @@ fn untouched_fig_preserves_verbatim_node_changes_and_videos() {
 #[test]
 fn unprojected_removed_and_internal_canvas_records_survive_without_resurrecting_deleted_nodes() {
     let compiler = KiwiFigCompiler::new();
-    let schema = try_default_fig_schema().expect("embedded fig.kiwi.bin schema");
-    let make_guid = |s: u32, l: u32| {
-        KiwiValue::Object(BTreeMap::from([
-            ("sessionID".to_owned(), KiwiValue::Uint(s)),
-            ("localID".to_owned(), KiwiValue::Uint(l)),
-        ]))
+    let rm = |s: u32, l: u32, name: &str| {
+        kv_obj([
+            ("guid", mk_guid(s, l)),
+            ("phase", KiwiValue::enum_named("REMOVED")),
+            ("type", KiwiValue::enum_named("RECTANGLE")),
+            ("name", KiwiValue::String(name.to_owned())),
+        ])
     };
-    let make_pi = |s: u32, l: u32, pos: &str| {
-        KiwiValue::Object(BTreeMap::from([
-            ("guid".to_owned(), make_guid(s, l)),
-            ("position".to_owned(), KiwiValue::String(pos.to_owned())),
-        ]))
-    };
-
-    let doc_nc = KiwiValue::Object(BTreeMap::from([
-        ("guid".to_owned(), make_guid(0, 0)),
-        ("phase".to_owned(), KiwiValue::enum_named("CREATED")),
-        ("type".to_owned(), KiwiValue::enum_named("DOCUMENT")),
-        ("name".to_owned(), KiwiValue::String("Document".to_owned())),
-    ]));
-    let page_nc = KiwiValue::Object(BTreeMap::from([
-        ("guid".to_owned(), make_guid(1, 1)),
-        ("phase".to_owned(), KiwiValue::enum_named("CREATED")),
-        ("type".to_owned(), KiwiValue::enum_named("CANVAS")),
-        ("name".to_owned(), KiwiValue::String("Page 1".to_owned())),
-        ("parentIndex".to_owned(), make_pi(0, 0, "!")),
-    ]));
-    let holder_nc = KiwiValue::Object(BTreeMap::from([
-        ("guid".to_owned(), make_guid(1, 5)),
-        ("phase".to_owned(), KiwiValue::enum_named("CREATED")),
-        ("type".to_owned(), KiwiValue::enum_named("FRAME")),
-        (
-            "name".to_owned(),
-            KiwiValue::String("HolderFrame".to_owned()),
+    let ncs = vec![
+        mk_nc(0, 0, "DOCUMENT", "Document", vec![]),
+        mk_nc(
+            1,
+            1,
+            "CANVAS",
+            "Page 1",
+            vec![("parentIndex", mk_pi(0, 0, "!"))],
         ),
-        ("parentIndex".to_owned(), make_pi(1, 1, "#")),
-        (
-            "size".to_owned(),
-            KiwiValue::Object(BTreeMap::from([
-                ("x".to_owned(), KiwiValue::Float(100.0)),
-                ("y".to_owned(), KiwiValue::Float(100.0)),
-            ])),
+        mk_nc(
+            1,
+            5,
+            "FRAME",
+            "HolderFrame",
+            vec![
+                ("parentIndex", mk_pi(1, 1, "#")),
+                ("size", mk_sz(100.0, 100.0)),
+            ],
         ),
-    ]));
-    // CREATED -> REMOVED -> CREATED on GUID (1, 2): must project ONCE under HolderFrame, preserving all 3 wire records.
-    let keep_old_nc = KiwiValue::Object(BTreeMap::from([
-        ("guid".to_owned(), make_guid(1, 2)),
-        ("phase".to_owned(), KiwiValue::enum_named("CREATED")),
-        ("type".to_owned(), KiwiValue::enum_named("RECTANGLE")),
-        (
-            "name".to_owned(),
-            KiwiValue::String("KeepRectOld".to_owned()),
+        // CREATED -> REMOVED -> CREATED on GUID (1, 2): must project ONCE under HolderFrame, preserving all 3 wire records.
+        mk_nc(
+            1,
+            2,
+            "RECTANGLE",
+            "KeepRectOld",
+            vec![
+                ("parentIndex", mk_pi(1, 1, "!")),
+                ("size", mk_sz(50.0, 50.0)),
+            ],
         ),
-        ("parentIndex".to_owned(), make_pi(1, 1, "!")),
-        (
-            "size".to_owned(),
-            KiwiValue::Object(BTreeMap::from([
-                ("x".to_owned(), KiwiValue::Float(50.0)),
-                ("y".to_owned(), KiwiValue::Float(50.0)),
-            ])),
+        rm(1, 2, "KeepRectMidRemoved"),
+        mk_nc(
+            1,
+            2,
+            "RECTANGLE",
+            "KeepRectFinal",
+            vec![
+                ("parentIndex", mk_pi(1, 5, "!")),
+                ("size", mk_sz(60.0, 60.0)),
+            ],
         ),
-    ]));
-    let keep_mid_removed_nc = KiwiValue::Object(BTreeMap::from([
-        ("guid".to_owned(), make_guid(1, 2)),
-        ("phase".to_owned(), KiwiValue::enum_named("REMOVED")),
-        ("type".to_owned(), KiwiValue::enum_named("RECTANGLE")),
-        (
-            "name".to_owned(),
-            KiwiValue::String("KeepRectMidRemoved".to_owned()),
+        // Terminal CREATED -> REMOVED on GUID (1, 4): must NOT project into doc.nodes/children, while both wire records survive.
+        mk_nc(
+            1,
+            4,
+            "RECTANGLE",
+            "TerminalRemovedRect",
+            vec![
+                ("parentIndex", mk_pi(1, 1, "$")),
+                ("size", mk_sz(30.0, 30.0)),
+            ],
         ),
-    ]));
-    let keep_final_nc = KiwiValue::Object(BTreeMap::from([
-        ("guid".to_owned(), make_guid(1, 2)),
-        ("phase".to_owned(), KiwiValue::enum_named("CREATED")),
-        ("type".to_owned(), KiwiValue::enum_named("RECTANGLE")),
-        (
-            "name".to_owned(),
-            KiwiValue::String("KeepRectFinal".to_owned()),
+        rm(1, 4, "TerminalRemovedRect"),
+        mk_nc(
+            1,
+            3,
+            "RECTANGLE",
+            "DeleteRect",
+            vec![
+                ("parentIndex", mk_pi(1, 1, "\"")),
+                ("size", mk_sz(40.0, 40.0)),
+            ],
         ),
-        ("parentIndex".to_owned(), make_pi(1, 5, "!")),
-        (
-            "size".to_owned(),
-            KiwiValue::Object(BTreeMap::from([
-                ("x".to_owned(), KiwiValue::Float(60.0)),
-                ("y".to_owned(), KiwiValue::Float(60.0)),
-            ])),
+        mk_nc(
+            0,
+            1,
+            "CANVAS",
+            "Internal Only Canvas",
+            vec![
+                ("internalOnly", KiwiValue::Bool(true)),
+                ("parentIndex", mk_pi(0, 0, "#")),
+            ],
         ),
-    ]));
-    // Terminal CREATED -> REMOVED on GUID (1, 4): must NOT project into doc.nodes/children, while both wire records survive.
-    let terminal_created_nc = KiwiValue::Object(BTreeMap::from([
-        ("guid".to_owned(), make_guid(1, 4)),
-        ("phase".to_owned(), KiwiValue::enum_named("CREATED")),
-        ("type".to_owned(), KiwiValue::enum_named("RECTANGLE")),
-        (
-            "name".to_owned(),
-            KiwiValue::String("TerminalRemovedRect".to_owned()),
+        rm(9, 100, "DeletedTombstone"),
+        mk_nc(
+            9,
+            101,
+            "STICKY",
+            "InternalSticky",
+            vec![("parentIndex", mk_pi(0, 1, "!"))],
         ),
-        ("parentIndex".to_owned(), make_pi(1, 1, "$")),
-        (
-            "size".to_owned(),
-            KiwiValue::Object(BTreeMap::from([
-                ("x".to_owned(), KiwiValue::Float(30.0)),
-                ("y".to_owned(), KiwiValue::Float(30.0)),
-            ])),
-        ),
-    ]));
-    let terminal_removed_nc = KiwiValue::Object(BTreeMap::from([
-        ("guid".to_owned(), make_guid(1, 4)),
-        ("phase".to_owned(), KiwiValue::enum_named("REMOVED")),
-        ("type".to_owned(), KiwiValue::enum_named("RECTANGLE")),
-        (
-            "name".to_owned(),
-            KiwiValue::String("TerminalRemovedRect".to_owned()),
-        ),
-    ]));
-    let delete_nc = KiwiValue::Object(BTreeMap::from([
-        ("guid".to_owned(), make_guid(1, 3)),
-        ("phase".to_owned(), KiwiValue::enum_named("CREATED")),
-        ("type".to_owned(), KiwiValue::enum_named("RECTANGLE")),
-        (
-            "name".to_owned(),
-            KiwiValue::String("DeleteRect".to_owned()),
-        ),
-        ("parentIndex".to_owned(), make_pi(1, 1, "\"")),
-        (
-            "size".to_owned(),
-            KiwiValue::Object(BTreeMap::from([
-                ("x".to_owned(), KiwiValue::Float(40.0)),
-                ("y".to_owned(), KiwiValue::Float(40.0)),
-            ])),
-        ),
-    ]));
-    let internal_canvas_nc = KiwiValue::Object(BTreeMap::from([
-        ("guid".to_owned(), make_guid(0, 1)),
-        ("phase".to_owned(), KiwiValue::enum_named("CREATED")),
-        ("type".to_owned(), KiwiValue::enum_named("CANVAS")),
-        (
-            "name".to_owned(),
-            KiwiValue::String("Internal Only Canvas".to_owned()),
-        ),
-        ("internalOnly".to_owned(), KiwiValue::Bool(true)),
-        ("parentIndex".to_owned(), make_pi(0, 0, "#")),
-    ]));
-    let removed_nc = KiwiValue::Object(BTreeMap::from([
-        ("guid".to_owned(), make_guid(9, 100)),
-        ("phase".to_owned(), KiwiValue::enum_named("REMOVED")),
-        ("type".to_owned(), KiwiValue::enum_named("RECTANGLE")),
-        (
-            "name".to_owned(),
-            KiwiValue::String("DeletedTombstone".to_owned()),
-        ),
-    ]));
-    let internal_sticky_nc = KiwiValue::Object(BTreeMap::from([
-        ("guid".to_owned(), make_guid(9, 101)),
-        ("phase".to_owned(), KiwiValue::enum_named("CREATED")),
-        ("type".to_owned(), KiwiValue::enum_named("STICKY")),
-        (
-            "name".to_owned(),
-            KiwiValue::String("InternalSticky".to_owned()),
-        ),
-        ("parentIndex".to_owned(), make_pi(0, 1, "!")),
-    ]));
-
-    let msg = KiwiValue::Object(BTreeMap::from([
-        ("type".to_owned(), KiwiValue::enum_named("NODE_CHANGES")),
-        ("sessionID".to_owned(), KiwiValue::Uint(0)),
-        ("ackID".to_owned(), KiwiValue::Uint(0)),
-        (
-            "nodeChanges".to_owned(),
-            KiwiValue::Array(vec![
-                doc_nc,
-                page_nc,
-                holder_nc,
-                keep_old_nc,
-                keep_mid_removed_nc,
-                keep_final_nc,
-                terminal_created_nc,
-                terminal_removed_nc,
-                delete_nc,
-                internal_canvas_nc,
-                removed_nc,
-                internal_sticky_nc,
-            ]),
-        ),
-    ]));
-    let data = encode_message(schema, "Message", &msg).expect("encode msg");
-    let container = encode_fig_container(
-        FigContainerKind::Design,
-        FIG_KIWI_DEFAULT_VERSION,
-        KIWI_SCHEMA_BIN,
-        &data,
-    )
-    .expect("encode container");
+    ];
+    let container = encode_test_fig(ncs, vec![]);
 
     let (mut doc, assets) = compiler.import_fig(&container).expect("import");
 
@@ -763,4 +661,75 @@ fn compact_wire_store_raw_field_derived_text_and_extra_blobs_roundtrip() {
     );
     drop(rd);
     assert_eq!(rd_budget.current_bytes(), 0);
+}
+
+pub(super) fn kv_obj<const N: usize>(entries: [(&str, KiwiValue); N]) -> KiwiValue {
+    KiwiValue::Object(
+        entries
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v))
+            .collect(),
+    )
+}
+
+pub(super) fn mk_guid(s: u32, l: u32) -> KiwiValue {
+    kv_obj([
+        ("sessionID", KiwiValue::Uint(s)),
+        ("localID", KiwiValue::Uint(l)),
+    ])
+}
+
+pub(super) fn mk_pi(s: u32, l: u32, pos: &str) -> KiwiValue {
+    kv_obj([
+        ("guid", mk_guid(s, l)),
+        ("position", KiwiValue::String(pos.to_owned())),
+    ])
+}
+
+pub(super) fn mk_sz(x: f32, y: f32) -> KiwiValue {
+    kv_obj([("x", KiwiValue::Float(x)), ("y", KiwiValue::Float(y))])
+}
+
+pub(super) fn mk_nc(
+    s: u32,
+    l: u32,
+    ty: &str,
+    name: &str,
+    extra: Vec<(&str, KiwiValue)>,
+) -> KiwiValue {
+    let mut map = BTreeMap::from([
+        ("guid".to_owned(), mk_guid(s, l)),
+        ("phase".to_owned(), KiwiValue::enum_named("CREATED")),
+        ("type".to_owned(), KiwiValue::enum_named(ty)),
+        ("name".to_owned(), KiwiValue::String(name.to_owned())),
+    ]);
+    for (k, v) in extra {
+        map.insert(k.to_owned(), v);
+    }
+    KiwiValue::Object(map)
+}
+
+pub(super) fn encode_test_fig(ncs: Vec<KiwiValue>, blobs: Vec<Vec<u8>>) -> Vec<u8> {
+    let schema = try_default_fig_schema().expect("embedded fig.kiwi.bin schema");
+    let mut map = BTreeMap::from([
+        ("type".to_owned(), KiwiValue::enum_named("NODE_CHANGES")),
+        ("sessionID".to_owned(), KiwiValue::Uint(0)),
+        ("ackID".to_owned(), KiwiValue::Uint(0)),
+        ("nodeChanges".to_owned(), KiwiValue::Array(ncs)),
+    ]);
+    if !blobs.is_empty() {
+        let arr = blobs
+            .into_iter()
+            .map(|b| kv_obj([("bytes", KiwiValue::Bytes(b))]))
+            .collect();
+        map.insert("blobs".to_owned(), KiwiValue::Array(arr));
+    }
+    let data = encode_message(schema, "Message", &KiwiValue::Object(map)).expect("encode msg");
+    encode_fig_container(
+        FigContainerKind::Design,
+        FIG_KIWI_DEFAULT_VERSION,
+        KIWI_SCHEMA_BIN,
+        &data,
+    )
+    .expect("encode container")
 }

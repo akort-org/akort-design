@@ -100,6 +100,26 @@ fn merge_digest_candidates<K: Ord>(
     out
 }
 
+pub(crate) fn compute_single_node_baseline_digest(
+    doc: &AkDesignDocument,
+    node: &NodeRecord,
+) -> String {
+    let mut canonical = node.clone();
+    canonicalize_node_token_refs(&mut canonical, &doc.collections);
+    canonical.normalize();
+    canonical.order_key = String::new();
+    canonical.wire_guid = None;
+    canonical.source_id = None;
+    if canonical
+        .parent
+        .as_ref()
+        .is_some_and(|pid| !doc.nodes.contains_key(pid))
+    {
+        canonical.parent = None;
+    }
+    sha256_canonical_json(&canonical)
+}
+
 fn compute_node_digests(
     doc: &AkDesignDocument,
     mode: DigestMode,

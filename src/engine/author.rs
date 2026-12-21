@@ -604,6 +604,7 @@ impl DesignEngine {
                     artifact: _artifact,
                     fig_bytes,
                     guard,
+                    diagnostics: _diagnostics,
                 } = self.compile_fig_bytes_with_peeked(
                     file,
                     overlay,
@@ -760,6 +761,7 @@ impl DesignEngine {
                         artifact,
                         fig_bytes,
                         guard,
+                        diagnostics: _diagnostics,
                     } = self.compile_linked_to_fig_bytes_with_limits(
                         linked,
                         CompileFigOptions {

@@ -21,10 +21,7 @@ use crate::linker::{
     load_project_graph_with_limits, parse_manifest_toml, sha256_hex,
 };
 
-use super::{
-    CompileFigOptions, CompiledFigBytes, DIGEST_IGNORE_DIRS, DesignEngine, LoadedDocAndPng,
-    RenderRequest,
-};
+use super::{CompileFigOptions, DIGEST_IGNORE_DIRS, DesignEngine, LoadedDocAndPng, RenderRequest};
 
 impl DesignEngine {
     pub(super) fn effective_budget(
@@ -461,11 +458,7 @@ impl DesignEngine {
                 peeked,
             )?;
             let png = if render_png {
-                let CompiledFigBytes {
-                    artifact: _artifact,
-                    fig_bytes,
-                    guard,
-                } = self.compile_linked_to_fig_bytes_with_limits(
+                let compiled = self.compile_linked_to_fig_bytes_with_limits(
                     &linked,
                     CompileFigOptions {
                         eff_overlay: None,
@@ -477,18 +470,14 @@ impl DesignEngine {
                     &eff_budget,
                     limits,
                 )?;
-                let (compiled_doc, compiled_assets) =
-                    import_fig_with_budget_and_limits(&fig_bytes, &eff_budget, limits)?;
-                drop((fig_bytes, guard));
-                Some(self.render_doc_to_png_payload_with_limits(
-                    &compiled_doc,
-                    compiled_assets,
-                    None,
+                let (_artifact, payload) = self.render_compiled_fig_to_png_payload_with_limits(
+                    compiled,
                     node_id,
                     &req,
                     &eff_budget,
                     limits,
-                )?)
+                )?;
+                Some(payload)
             } else {
                 None
             };

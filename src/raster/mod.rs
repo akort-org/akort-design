@@ -7,6 +7,7 @@ mod geometry;
 mod images;
 mod masks;
 mod node_render;
+mod supersample;
 mod surface;
 mod text_render;
 mod transforms;
@@ -39,9 +40,9 @@ use tiny_skia::{
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    AkDesignDocument, CapabilityDiagnostic, ColorRgba, EffectKind, FontFaceData, NodeId,
-    NodeRecord, OccurrenceId, PageMeta, Paint, PaintKind, PositionedGlyph, PreparedRenderData,
-    ResolvedView, RgbaImage, ShapedGlyphRun, ShapedText, Stroke, TextData, TextStyle, Transform2D,
+    AkDesignDocument, CapabilityDiagnostic, ColorRgba, FontFaceData, NodeId, NodeRecord,
+    OccurrenceId, PageMeta, Paint, PaintKind, PositionedGlyph, PreparedRenderData, ResolvedView,
+    RgbaImage, ShapedGlyphRun, ShapedText, Stroke, TextData, TextStyle, Transform2D,
 };
 use crate::kiwi::{
     KiwiSchema, WireStoreReader, decode_binary_schema_with_limits, try_default_fig_schema,
@@ -51,10 +52,6 @@ use crate::limits::DesignLimits;
 use crate::traits::{AssetLookup, IconResolver, TextShaper};
 
 use images::{emit_unsupported_paint_diagnostic, paint_image_asset_hash};
-use surface::{
-    SS_MAX_PAD_PX, SupersamplePlan, compute_surface_size, downsample_2x_band_into_canvas,
-    finalize_raster_output, plan_banded_supersample,
-};
 
 #[derive(Debug, Clone)]
 pub struct RasterOptions {
@@ -182,10 +179,12 @@ impl<'a> Rasterizer<'a> {
         let target = resolve_standalone_target(self.doc, self.resolved, node_id)
             .ok_or_else(|| DesignError::NotFound(format!("node `{node_id}` not found")))?;
         let root_world_skia = transform2d_to_skia(target.root_world_ts);
+        let root_occ = [(target.occ.occ_id.clone(), target.occ.source_id.clone())];
         self.render_surface_with_banded_supersample(
             target.crop_bounds,
             opts.background,
             opts,
+            Some(&root_occ),
             |session, surface, viewport_ts| {
                 let override_world_ts = viewport_ts.pre_concat(root_world_skia);
                 session.render_occurrence(
@@ -272,122 +271,11 @@ impl<'a> Rasterizer<'a> {
             crop_bounds,
             opts.background.or(page.background),
             opts,
+            Some(&ordered),
             |session, surface, viewport_ts| {
                 session.render_children_with_masks(surface, &ordered, viewport_ts, None, None)
             },
         )
-    }
-
-    fn render_surface_with_banded_supersample<F>(
-        &self,
-        crop_bounds: (f32, f32, f32, f32),
-        background: Option<ColorRgba>,
-        opts: &RasterOptions,
-        mut render_pass: F,
-    ) -> DesignResult<RasterOutput>
-    where
-        F: FnMut(&mut RenderSession<'_>, &mut Pixmap, Transform) -> DesignResult<()>,
-    {
-        let (crop_x, crop_y, base_w, base_h) = crop_bounds;
-        let (px_w, px_h, scale) = compute_surface_size(base_w.max(1.0), base_h.max(1.0), opts)?;
-        let (mut canvas, canvas_res) = alloc_budgeted_pixmap(&opts.budget, px_w, px_h)?;
-        let bg_skia = background.map(|bg| paint::color_to_skia(bg, 1.0));
-        let base_viewport_ts = Transform::from_scale(scale, scale).pre_translate(-crop_x, -crop_y);
-
-        let mut session = RenderSession::new(self, opts.budget.clone(), scale, base_viewport_ts);
-        let plan = plan_banded_supersample(self.doc, &opts.budget, px_w, px_h, scale);
-
-        let mut use_1x = false;
-        match plan {
-            SupersamplePlan::Active {
-                ss_w,
-                scratch_h,
-                band_h,
-                pad,
-                multi_band,
-            } => match alloc_budgeted_pixmap(&opts.budget, ss_w, scratch_h) {
-                Ok((mut band_pixmap, band_res)) => {
-                    let eff_scale = scale * 2.0;
-                    let ss_base_ts =
-                        Transform::from_scale(eff_scale, eff_scale).pre_translate(-crop_x, -crop_y);
-                    let clear_color = bg_skia.unwrap_or(tiny_skia::Color::TRANSPARENT);
-                    session.scale = eff_scale;
-                    session.band_cull_active = multi_band;
-
-                    let mut y0: u32 = 0;
-                    while y0 < px_h {
-                        let y1 = y0.saturating_add(band_h).min(px_h);
-                        let pad_top = if y0 == 0 { 0 } else { pad.min(y0) };
-                        let src_y0 = y0 - pad_top;
-                        band_pixmap.fill(clear_color);
-                        let band_viewport_ts =
-                            Transform::from_translate(0.0, -(src_y0 as f32) * 2.0)
-                                .pre_concat(ss_base_ts);
-                        session.viewport_ts = band_viewport_ts;
-                        render_pass(&mut session, &mut band_pixmap, band_viewport_ts)?;
-                        downsample_2x_band_into_canvas(
-                            &band_pixmap,
-                            &mut canvas,
-                            pad_top,
-                            y0,
-                            y1 - y0,
-                        );
-                        y0 = y1;
-                    }
-
-                    drop(band_pixmap);
-                    drop(band_res);
-                    if multi_band {
-                        let raw_diags = std::mem::take(&mut session.diagnostics);
-                        for diag in raw_diags {
-                            session.push_diagnostic_dedup(diag);
-                        }
-                    }
-                }
-                Err(DesignError::LimitExceeded { .. }) => {
-                    session.push_diagnostic_dedup(CapabilityDiagnostic {
-                        code: "SupersampleBudgetFallback".to_owned(),
-                        node_id: None,
-                        message: format!(
-                            "insufficient memory budget for 2x supersample band ({ss_w}x{scratch_h}); falling back to 1x rendering"
-                        ),
-                    });
-                    use_1x = true;
-                }
-                Err(err) => return Err(err),
-            },
-            SupersamplePlan::BudgetFallback {
-                available_bytes,
-                required_bytes,
-            } => {
-                session.push_diagnostic_dedup(CapabilityDiagnostic {
-                    code: "SupersampleBudgetFallback".to_owned(),
-                    node_id: None,
-                    message: format!(
-                        "available supersample budget ({available_bytes} bytes) below minimum 2x band requirement ({required_bytes} bytes); falling back to 1x rendering"
-                    ),
-                });
-                use_1x = true;
-            }
-            SupersamplePlan::Inactive => {
-                use_1x = true;
-            }
-        }
-
-        if use_1x {
-            if let Some(bg) = bg_skia {
-                canvas.fill(bg);
-            }
-            session.scale = scale;
-            session.viewport_ts = base_viewport_ts;
-            session.band_cull_active = false;
-            render_pass(&mut session, &mut canvas, base_viewport_ts)?;
-        }
-
-        let diagnostics = std::mem::take(&mut session.diagnostics);
-        drop(session);
-
-        finalize_raster_output(canvas, canvas_res, scale, diagnostics, &opts.budget)
     }
 }
 
@@ -414,6 +302,7 @@ struct RenderSession<'a> {
     scale: f32,
     viewport_ts: Transform,
     band_cull_active: bool,
+    band_cull_pad_px: f32,
     retained_fonts: BTreeMap<String, (FontFaceData, MemoryReservation)>,
     prepared_font_reservations: BTreeMap<String, MemoryReservation>,
     decoded_images: BTreeMap<String, (Pixmap, MemoryReservation)>,
@@ -437,6 +326,7 @@ impl<'a> RenderSession<'a> {
             scale,
             viewport_ts,
             band_cull_active: false,
+            band_cull_pad_px: 0.0,
             retained_fonts: BTreeMap::new(),
             prepared_font_reservations: BTreeMap::new(),
             decoded_images: BTreeMap::new(),
@@ -790,55 +680,6 @@ impl<'a> RenderSession<'a> {
         );
         Ok(())
     }
-}
-
-pub(super) fn compute_supersample_halo_pad(doc: &AkDesignDocument, scale: f32) -> u32 {
-    if !scale.is_finite() || scale <= 0.0 {
-        return 0;
-    }
-    let s = f64::from(scale);
-    let scaled_abs = |v: f32| {
-        if v.is_finite() {
-            (f64::from(v) * s).abs()
-        } else {
-            0.0
-        }
-    };
-    let mut max_halo: u32 = 0;
-    for effect in doc
-        .nodes
-        .values()
-        .flat_map(|n| &n.effects)
-        .filter(|e| e.visible)
-    {
-        let raw = match effect.kind {
-            EffectKind::DropShadow {
-                offset_y,
-                radius,
-                spread,
-                ..
-            }
-            | EffectKind::InnerShadow {
-                offset_y,
-                radius,
-                spread,
-                ..
-            } => {
-                f64::from(effects::clamp_effect_sigma(radius, scale)) * 3.0
-                    + scaled_abs(offset_y)
-                    + scaled_abs(spread)
-            }
-            EffectKind::LayerBlur { radius } | EffectKind::BackgroundBlur { radius } => {
-                f64::from(effects::clamp_effect_sigma(radius, scale)) * 3.0
-            }
-            EffectKind::Exotic { .. } => 0.0,
-        };
-        max_halo = max_halo.max(raw.ceil().clamp(0.0, f64::from(SS_MAX_PAD_PX)) as u32);
-        if max_halo >= SS_MAX_PAD_PX {
-            return SS_MAX_PAD_PX;
-        }
-    }
-    max_halo
 }
 
 pub(super) fn push_diagnostic_dedup_into(

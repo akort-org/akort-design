@@ -626,6 +626,15 @@ fn fix_replacement_widened_f64_and_bounds() {
         serde_json::from_str::<FixReplacement>("-5").expect("de -5"),
         FixReplacement::Float(-5.0)
     );
+
+    // F9: Both signed f32 extrema must round-trip losslessly (even when JSON parses 1 f64 ULP above f32::MAX)
+    for extreme in [f32::MAX, f32::MIN] {
+        let s = serde_json::to_string(&FixReplacement::Float(extreme)).expect("ser extreme");
+        let rt: FixReplacement = serde_json::from_str(&s).expect("de extreme");
+        assert_eq!(rt, FixReplacement::Float(extreme));
+    }
+    assert!(serde_json::from_str::<FixReplacement>("3.5e38").is_err());
+    assert!(serde_json::from_str::<FixReplacement>("-3.5e38").is_err());
 }
 
 #[test]
@@ -730,6 +739,36 @@ fn diff_value_summaries_reject_extra_fields_without_loss() {
             .and_then(serde_json::Value::as_str),
         Some("keep-me")
     );
+
+    // F11: PageSummary.background with unknown nested fields must NOT drop fields
+    let page_bg_extra_json = serde_json::json!({
+        "id": "p1",
+        "name": "Page 1",
+        "background": {"r": 1.0, "g": 0.5, "b": 0.25, "a": 1.0, "space": "display-p3"},
+        "root_children": ["n1"]
+    })
+    .to_string();
+    let page_bg_extra_dv: DiffValue =
+        serde_json::from_str(&page_bg_extra_json).expect("de page with nested bg extra");
+    assert!(matches!(page_bg_extra_dv, DiffValue::Property(_)));
+    let page_bg_rt: serde_json::Value =
+        serde_json::from_str(&serde_json::to_string(&page_bg_extra_dv).expect("ser page bg extra"))
+            .expect("parse page bg extra rt");
+    assert_eq!(
+        page_bg_rt["background"]["space"].as_str(),
+        Some("display-p3")
+    );
+
+    let page_bg_exact = PageSummary {
+        id: "p2".into(),
+        name: "Page 2".into(),
+        background: Some(ColorRgba::new(0.25, 0.5, 0.75, 1.0)),
+        root_children: vec![],
+    };
+    let page_bg_exact_dv: DiffValue =
+        serde_json::from_str(&serde_json::to_string(&page_bg_exact).expect("ser page bg exact"))
+            .expect("de page bg exact");
+    assert!(matches!(page_bg_exact_dv, DiffValue::PageSummary(_)));
 }
 
 #[test]

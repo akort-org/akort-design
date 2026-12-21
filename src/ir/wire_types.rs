@@ -517,7 +517,7 @@ impl<'de> Deserialize<'de> for FixReplacement {
 
         impl FixReplacementVisitor {
             fn float_from_f64<E: serde::de::Error>(v: f64) -> Result<FixReplacement, E> {
-                if !v.is_finite() || v.abs() > f64::from(f32::MAX) {
+                if !v.is_finite() {
                     return Err(E::custom(
                         "FixReplacement float must be finite and within f32 range",
                     ));
@@ -643,11 +643,34 @@ impl NodeSummary {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StrictColorRgba {
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+}
+
+fn deserialize_strict_opt_color_rgba<'de, D>(deserializer: D) -> Result<Option<ColorRgba>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let opt = Option::<StrictColorRgba>::deserialize(deserializer)?;
+    Ok(opt.map(|c| ColorRgba {
+        r: c.r,
+        g: c.g,
+        b: c.b,
+        a: c.a,
+    }))
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PageSummary {
     pub id: String,
     pub name: String,
+    #[serde(default, deserialize_with = "deserialize_strict_opt_color_rgba")]
     pub background: Option<ColorRgba>,
     pub root_children: Vec<String>,
 }

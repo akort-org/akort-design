@@ -307,8 +307,27 @@ pub struct McpCodeConnectEntry {
     pub label: String,
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum McpStructuredContentWire {
+    Empty(EmptyObject),
+    Error(McpErrorEnvelope),
+    VerifyLint(McpVerifyLintContent),
+    VerifyLintMatrix(McpVerifyLintMatrixContent),
+    VerifyOverlaps(McpVerifyOverlapsContent),
+    VerifyOverlapsMatrix(McpVerifyOverlapsMatrixContent),
+    VerifyDiffPixels(McpVerifyDiffPixelsContent),
+    VerifyDiffDesign(McpVerifyDiffDesignContent),
+    Screenshot(McpScreenshotContent),
+    DesignContext(Box<McpDesignContextContent>),
+    VariableDefs(Box<McpVariableDefsContent>),
+    Metadata(McpMetadataContent),
+    CodeConnectMap(BTreeMap<String, McpCodeConnectEntry>),
+    Custom(BTreeMap<String, PropertyValue>),
+}
+
 // `Empty` must stay first so `{}` never gets captured by `CodeConnectMap` or `Custom`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum McpStructuredContent {
     Empty(EmptyObject),
@@ -325,6 +344,34 @@ pub enum McpStructuredContent {
     Metadata(McpMetadataContent),
     CodeConnectMap(BTreeMap<String, McpCodeConnectEntry>),
     Custom(BTreeMap<String, PropertyValue>),
+}
+
+impl<'de> Deserialize<'de> for McpStructuredContent {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let obj = BTreeMap::<String, PropertyValue>::deserialize(deserializer)?;
+        let encoded = serde_json::to_string(&obj).map_err(serde::de::Error::custom)?;
+        let wire: McpStructuredContentWire =
+            serde_json::from_str(&encoded).map_err(serde::de::Error::custom)?;
+        Ok(match wire {
+            McpStructuredContentWire::Empty(v) => Self::Empty(v),
+            McpStructuredContentWire::Error(v) => Self::Error(v),
+            McpStructuredContentWire::VerifyLint(v) => Self::VerifyLint(v),
+            McpStructuredContentWire::VerifyLintMatrix(v) => Self::VerifyLintMatrix(v),
+            McpStructuredContentWire::VerifyOverlaps(v) => Self::VerifyOverlaps(v),
+            McpStructuredContentWire::VerifyOverlapsMatrix(v) => Self::VerifyOverlapsMatrix(v),
+            McpStructuredContentWire::VerifyDiffPixels(v) => Self::VerifyDiffPixels(v),
+            McpStructuredContentWire::VerifyDiffDesign(v) => Self::VerifyDiffDesign(v),
+            McpStructuredContentWire::Screenshot(v) => Self::Screenshot(v),
+            McpStructuredContentWire::DesignContext(v) => Self::DesignContext(v),
+            McpStructuredContentWire::VariableDefs(v) => Self::VariableDefs(v),
+            McpStructuredContentWire::Metadata(v) => Self::Metadata(v),
+            McpStructuredContentWire::CodeConnectMap(v) => Self::CodeConnectMap(v),
+            McpStructuredContentWire::Custom(v) => Self::Custom(v),
+        })
+    }
 }
 
 impl Default for McpStructuredContent {

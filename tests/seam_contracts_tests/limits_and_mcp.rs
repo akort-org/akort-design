@@ -790,3 +790,45 @@ fn estimate_image_decode_scratch_and_total_bytes_contracts() {
         None
     );
 }
+
+#[test]
+fn mcp_followups_utf8_object_only_and_nested_content_strictness() {
+    use akort_design::ir::mcp::McpRequest as TypedMcpRequest;
+    // F19: Invalid UTF-8 in ignored JSON values is rejected across both slice and serde entry points
+    let bad_extra: &[u8] = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"extra\":\"\xff\"}";
+    assert!(matches!(
+        TypedMcpRequest::parse_json_slice(bad_extra),
+        Err(McpRequestParseError::ParseError(_))
+    ));
+    assert!(serde_json::from_slice::<TypedMcpRequest>(bad_extra).is_err());
+
+    let bad_array: &[u8] = b"[\"\xff\"]";
+    assert!(matches!(
+        TypedMcpRequest::parse_json_slice(bad_array),
+        Err(McpRequestParseError::ParseError(_))
+    ));
+    assert!(serde_json::from_slice::<TypedMcpRequest>(bad_array).is_err());
+
+    // F20: Positional arrays must never deserialize into McpStructuredContent or McpResponseResult
+    assert!(serde_json::from_str::<McpStructuredContent>(r#"["<xml/>","a.fig",null]"#).is_err());
+    assert!(
+        serde_json::from_str::<McpResponseResult>(
+            r#"["2025-03-26",{"tools":{}},{"name":"a","version":"1"}]"#
+        )
+        .is_err()
+    );
+
+    // F21: Unknown fields nested inside content blocks must fall through to Custom without loss
+    let nested_ext = serde_json::json!({
+        "isError": false,
+        "content": [{"type": "text", "text": "ok", "annotations": {"audience": ["user"]}}],
+        "structuredContent": {}
+    })
+    .to_string();
+    let res: McpResponseResult = serde_json::from_str(&nested_ext).expect("de nested ext");
+    assert!(matches!(res, McpResponseResult::Custom(_)));
+    let rt: serde_json::Value =
+        serde_json::from_str(&serde_json::to_string(&res).expect("ser nested ext"))
+            .expect("parse nested ext rt");
+    assert_eq!(rt["content"][0]["annotations"]["audience"][0], "user");
+}

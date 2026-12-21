@@ -35,6 +35,34 @@ pub const MAX_MCP_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_INSPECTOR_JSON_BYTES: usize = 1024 * 1024;
 pub const MAX_INSPECTOR_DEPTH: usize = 16;
 
+pub const HARD_MAX_FIG_INPUT_BYTES: usize = 64 * 1024 * 1024;
+pub const HARD_MAX_ZIP_UNCOMPRESSED_BYTES: usize = 128 * 1024 * 1024;
+pub const HARD_MAX_ZIP_ENTRIES: usize = 8_192;
+pub const HARD_MAX_KIWI_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+pub const HARD_MAX_ZSTD_WINDOW_BYTES: usize = 16 * 1024 * 1024;
+pub const HARD_MAX_SCHEMA_DEFS: usize = 8_192;
+pub const HARD_MAX_NODE_CHANGES: usize = 100_000;
+pub const HARD_MAX_SOURCE_BYTES: usize = 32 * 1024 * 1024;
+pub const HARD_MAX_AST_DEPTH: usize = 256;
+pub const HARD_MAX_NODES: usize = 100_000;
+pub const HARD_MAX_ARTBOARDS: usize = 2_048;
+pub const HARD_MAX_PROJECT_FILES: usize = 4_096;
+pub const HARD_MAX_PROJECT_TOTAL_BYTES: usize = 256 * 1024 * 1024;
+pub const HARD_MAX_IMAGE_EDGE: u32 = 8_192;
+pub const HARD_MAX_IMAGE_DECODED_BYTES: usize = 16 * 1024 * 1024;
+pub const HARD_MAX_EXPANDED_INSTANCES: usize = 200_000;
+pub const HARD_MAX_INSTANCE_DEPTH: usize = 64;
+pub const HARD_MAX_RENDER_EDGE: u32 = 4_096;
+pub const HARD_MAX_RENDER_PIXELS: u64 = 4_194_304;
+pub const HARD_MAX_PEAK_REQUEST_BYTES: usize = 64 * 1024 * 1024;
+pub const HARD_MAX_OVERLAP_CHECKS: usize = 500_000;
+pub const HARD_MAX_OVERLAP_REPORTS: usize = 2_000;
+pub const HARD_MAX_DEFAULT_MAX_MATRIX: usize = 256;
+pub const HARD_MAX_MCP_REQUEST_BYTES: usize = 1024 * 1024;
+pub const HARD_MAX_MCP_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+pub const HARD_MAX_INSPECTOR_JSON_BYTES: usize = 1024 * 1024;
+pub const HARD_MAX_INSPECTOR_DEPTH: usize = 16;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DesignLimits {
     pub max_fig_input_bytes: usize,
@@ -100,9 +128,200 @@ impl Default for DesignLimits {
     }
 }
 
+impl DesignLimits {
+    pub fn large_file() -> Self {
+        Self {
+            max_fig_input_bytes: 32 * 1024 * 1024,
+            max_zip_uncompressed_bytes: 64 * 1024 * 1024,
+            max_zip_entries: 4_096,
+            max_kiwi_decompressed_bytes: 64 * 1024 * 1024,
+            max_zstd_window_bytes: 8 * 1024 * 1024,
+            max_schema_defs: 4_096,
+            max_node_changes: 50_000,
+            max_source_bytes: 16 * 1024 * 1024,
+            max_ast_depth: 256,
+            max_nodes: 50_000,
+            max_artboards: 512,
+            max_project_files: 2_048,
+            max_project_total_bytes: 128 * 1024 * 1024,
+            max_image_edge: 8_192,
+            max_image_decoded_bytes: 16 * 1024 * 1024,
+            max_expanded_instances: 100_000,
+            max_instance_depth: 64,
+            max_render_edge: 4_096,
+            max_render_pixels: 4_194_304,
+            max_peak_request_bytes: 64 * 1024 * 1024,
+            max_overlap_checks: 250_000,
+            max_overlap_reports: 1_000,
+            default_max_matrix: 16,
+            max_mcp_request_bytes: 256 * 1024,
+            max_mcp_response_bytes: 4 * 1024 * 1024,
+            max_inspector_json_bytes: 1024 * 1024,
+            max_inspector_depth: 16,
+        }
+    }
+
+    pub fn hard_max() -> Self {
+        Self {
+            max_fig_input_bytes: HARD_MAX_FIG_INPUT_BYTES,
+            max_zip_uncompressed_bytes: HARD_MAX_ZIP_UNCOMPRESSED_BYTES,
+            max_zip_entries: HARD_MAX_ZIP_ENTRIES,
+            max_kiwi_decompressed_bytes: HARD_MAX_KIWI_DECOMPRESSED_BYTES,
+            max_zstd_window_bytes: HARD_MAX_ZSTD_WINDOW_BYTES,
+            max_schema_defs: HARD_MAX_SCHEMA_DEFS,
+            max_node_changes: HARD_MAX_NODE_CHANGES,
+            max_source_bytes: HARD_MAX_SOURCE_BYTES,
+            max_ast_depth: HARD_MAX_AST_DEPTH,
+            max_nodes: HARD_MAX_NODES,
+            max_artboards: HARD_MAX_ARTBOARDS,
+            max_project_files: HARD_MAX_PROJECT_FILES,
+            max_project_total_bytes: HARD_MAX_PROJECT_TOTAL_BYTES,
+            max_image_edge: HARD_MAX_IMAGE_EDGE,
+            max_image_decoded_bytes: HARD_MAX_IMAGE_DECODED_BYTES,
+            max_expanded_instances: HARD_MAX_EXPANDED_INSTANCES,
+            max_instance_depth: HARD_MAX_INSTANCE_DEPTH,
+            max_render_edge: HARD_MAX_RENDER_EDGE,
+            max_render_pixels: HARD_MAX_RENDER_PIXELS,
+            max_peak_request_bytes: HARD_MAX_PEAK_REQUEST_BYTES,
+            max_overlap_checks: HARD_MAX_OVERLAP_CHECKS,
+            max_overlap_reports: HARD_MAX_OVERLAP_REPORTS,
+            default_max_matrix: HARD_MAX_DEFAULT_MAX_MATRIX,
+            max_mcp_request_bytes: HARD_MAX_MCP_REQUEST_BYTES,
+            max_mcp_response_bytes: HARD_MAX_MCP_RESPONSE_BYTES,
+            max_inspector_json_bytes: HARD_MAX_INSPECTOR_JSON_BYTES,
+            max_inspector_depth: HARD_MAX_INSPECTOR_DEPTH,
+        }
+    }
+
+    pub fn clamped_to_hard_ceilings(self) -> Self {
+        Self {
+            max_fig_input_bytes: self.max_fig_input_bytes.clamp(1, HARD_MAX_FIG_INPUT_BYTES),
+            max_zip_uncompressed_bytes: self
+                .max_zip_uncompressed_bytes
+                .clamp(1, HARD_MAX_ZIP_UNCOMPRESSED_BYTES),
+            max_zip_entries: self.max_zip_entries.clamp(1, HARD_MAX_ZIP_ENTRIES),
+            max_kiwi_decompressed_bytes: self
+                .max_kiwi_decompressed_bytes
+                .clamp(1, HARD_MAX_KIWI_DECOMPRESSED_BYTES),
+            max_zstd_window_bytes: self
+                .max_zstd_window_bytes
+                .clamp(1, HARD_MAX_ZSTD_WINDOW_BYTES),
+            max_schema_defs: self.max_schema_defs.clamp(1, HARD_MAX_SCHEMA_DEFS),
+            max_node_changes: self.max_node_changes.clamp(1, HARD_MAX_NODE_CHANGES),
+            max_source_bytes: self.max_source_bytes.clamp(1, HARD_MAX_SOURCE_BYTES),
+            max_ast_depth: self.max_ast_depth.clamp(1, HARD_MAX_AST_DEPTH),
+            max_nodes: self.max_nodes.clamp(1, HARD_MAX_NODES),
+            max_artboards: self.max_artboards.clamp(1, HARD_MAX_ARTBOARDS),
+            max_project_files: self.max_project_files.clamp(1, HARD_MAX_PROJECT_FILES),
+            max_project_total_bytes: self
+                .max_project_total_bytes
+                .clamp(1, HARD_MAX_PROJECT_TOTAL_BYTES),
+            max_image_edge: self.max_image_edge.clamp(1, HARD_MAX_IMAGE_EDGE),
+            max_image_decoded_bytes: self
+                .max_image_decoded_bytes
+                .clamp(1, HARD_MAX_IMAGE_DECODED_BYTES),
+            max_expanded_instances: self
+                .max_expanded_instances
+                .clamp(1, HARD_MAX_EXPANDED_INSTANCES),
+            max_instance_depth: self.max_instance_depth.clamp(1, HARD_MAX_INSTANCE_DEPTH),
+            max_render_edge: self.max_render_edge.clamp(1, HARD_MAX_RENDER_EDGE),
+            max_render_pixels: self.max_render_pixels.clamp(1, HARD_MAX_RENDER_PIXELS),
+            max_peak_request_bytes: self
+                .max_peak_request_bytes
+                .clamp(1, HARD_MAX_PEAK_REQUEST_BYTES),
+            max_overlap_checks: self.max_overlap_checks.clamp(1, HARD_MAX_OVERLAP_CHECKS),
+            max_overlap_reports: self.max_overlap_reports.clamp(1, HARD_MAX_OVERLAP_REPORTS),
+            default_max_matrix: self
+                .default_max_matrix
+                .clamp(1, HARD_MAX_DEFAULT_MAX_MATRIX),
+            max_mcp_request_bytes: self
+                .max_mcp_request_bytes
+                .clamp(1, HARD_MAX_MCP_REQUEST_BYTES),
+            max_mcp_response_bytes: self
+                .max_mcp_response_bytes
+                .clamp(1, HARD_MAX_MCP_RESPONSE_BYTES),
+            max_inspector_json_bytes: self
+                .max_inspector_json_bytes
+                .clamp(1, HARD_MAX_INSPECTOR_JSON_BYTES),
+            max_inspector_depth: self.max_inspector_depth.clamp(1, HARD_MAX_INSPECTOR_DEPTH),
+        }
+    }
+
+    pub fn resolve_with_manifest(
+        caller: &Self,
+        allow_manifest_limits: bool,
+        manifest: Option<&Self>,
+    ) -> Self {
+        let def = Self::default();
+        let hard = Self::hard_max();
+        macro_rules! resolve {
+            ($field:ident) => {
+                resolve_limit_field(
+                    caller.$field,
+                    def.$field,
+                    hard.$field,
+                    1,
+                    allow_manifest_limits,
+                    manifest.map(|m| m.$field),
+                )
+            };
+        }
+        Self {
+            max_fig_input_bytes: resolve!(max_fig_input_bytes),
+            max_zip_uncompressed_bytes: resolve!(max_zip_uncompressed_bytes),
+            max_zip_entries: resolve!(max_zip_entries),
+            max_kiwi_decompressed_bytes: resolve!(max_kiwi_decompressed_bytes),
+            max_zstd_window_bytes: resolve!(max_zstd_window_bytes),
+            max_schema_defs: resolve!(max_schema_defs),
+            max_node_changes: resolve!(max_node_changes),
+            max_source_bytes: resolve!(max_source_bytes),
+            max_ast_depth: resolve!(max_ast_depth),
+            max_nodes: resolve!(max_nodes),
+            max_artboards: resolve!(max_artboards),
+            max_project_files: resolve!(max_project_files),
+            max_project_total_bytes: resolve!(max_project_total_bytes),
+            max_image_edge: resolve!(max_image_edge),
+            max_image_decoded_bytes: resolve!(max_image_decoded_bytes),
+            max_expanded_instances: resolve!(max_expanded_instances),
+            max_instance_depth: resolve!(max_instance_depth),
+            max_render_edge: resolve!(max_render_edge),
+            max_render_pixels: resolve!(max_render_pixels),
+            max_peak_request_bytes: resolve!(max_peak_request_bytes),
+            max_overlap_checks: resolve!(max_overlap_checks),
+            max_overlap_reports: resolve!(max_overlap_reports),
+            default_max_matrix: resolve!(default_max_matrix),
+            max_mcp_request_bytes: resolve!(max_mcp_request_bytes),
+            max_mcp_response_bytes: resolve!(max_mcp_response_bytes),
+            max_inspector_json_bytes: resolve!(max_inspector_json_bytes),
+            max_inspector_depth: resolve!(max_inspector_depth),
+        }
+    }
+}
+
+fn resolve_limit_field<T: Ord + Copy>(
+    caller: T,
+    default: T,
+    hard_max: T,
+    min_value: T,
+    allow_manifest_limits: bool,
+    manifest: Option<T>,
+) -> T {
+    let c = caller.clamp(min_value, hard_max);
+    let Some(m_raw) = manifest else {
+        return c;
+    };
+    let m = m_raw.clamp(min_value, hard_max);
+    if !allow_manifest_limits || c < default {
+        c.min(m)
+    } else if c == default {
+        m
+    } else {
+        c.max(m)
+    }
+}
+
 #[derive(Debug)]
 struct RequestMemoryBudgetInner {
-    limit_bytes: usize,
     current_bytes: AtomicUsize,
     peak_bytes: AtomicUsize,
 }
@@ -112,6 +331,7 @@ struct RequestMemoryBudgetInner {
 #[derive(Debug, Clone)]
 pub struct RequestMemoryBudget {
     inner: Arc<RequestMemoryBudgetInner>,
+    cap_bytes: usize,
 }
 
 impl Default for RequestMemoryBudget {
@@ -124,15 +344,22 @@ impl RequestMemoryBudget {
     pub fn new(limit_bytes: usize) -> Self {
         Self {
             inner: Arc::new(RequestMemoryBudgetInner {
-                limit_bytes,
                 current_bytes: AtomicUsize::new(0),
                 peak_bytes: AtomicUsize::new(0),
             }),
+            cap_bytes: limit_bytes,
+        }
+    }
+
+    pub fn with_effective_cap(&self, cap: usize) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            cap_bytes: self.cap_bytes.min(cap),
         }
     }
 
     pub fn limit_bytes(&self) -> usize {
-        self.inner.limit_bytes
+        self.cap_bytes
     }
 
     pub fn current_bytes(&self) -> usize {
@@ -144,7 +371,7 @@ impl RequestMemoryBudget {
     }
 
     pub fn remaining_bytes(&self) -> usize {
-        self.inner.limit_bytes.saturating_sub(self.current_bytes())
+        self.cap_bytes.saturating_sub(self.current_bytes())
     }
 
     /// Reserves `bytes` against this request budget BEFORE allocation. The returned
@@ -153,6 +380,7 @@ impl RequestMemoryBudget {
         if bytes == 0 {
             return Ok(MemoryReservation {
                 inner: Arc::clone(&self.inner),
+                cap_bytes: self.cap_bytes,
                 bytes: 0,
             });
         }
@@ -161,13 +389,13 @@ impl RequestMemoryBudget {
             let next = cur.checked_add(bytes).ok_or(DesignError::LimitExceeded {
                 limit: "MAX_PEAK_REQUEST_BYTES",
                 actual: u64::MAX,
-                max: self.inner.limit_bytes as u64,
+                max: self.cap_bytes as u64,
             })?;
-            if next > self.inner.limit_bytes {
+            if next > self.cap_bytes {
                 return Err(DesignError::LimitExceeded {
                     limit: "MAX_PEAK_REQUEST_BYTES",
                     actual: next as u64,
-                    max: self.inner.limit_bytes as u64,
+                    max: self.cap_bytes as u64,
                 });
             }
             if self
@@ -179,6 +407,7 @@ impl RequestMemoryBudget {
                 self.inner.peak_bytes.fetch_max(next, Ordering::AcqRel);
                 return Ok(MemoryReservation {
                     inner: Arc::clone(&self.inner),
+                    cap_bytes: self.cap_bytes,
                     bytes,
                 });
             }
@@ -190,6 +419,7 @@ impl RequestMemoryBudget {
 #[derive(Debug)]
 pub struct MemoryReservation {
     inner: Arc<RequestMemoryBudgetInner>,
+    cap_bytes: usize,
     bytes: usize,
 }
 
@@ -214,13 +444,13 @@ impl MemoryReservation {
             let next = cur.checked_add(delta).ok_or(DesignError::LimitExceeded {
                 limit: "MAX_PEAK_REQUEST_BYTES",
                 actual: u64::MAX,
-                max: self.inner.limit_bytes as u64,
+                max: self.cap_bytes as u64,
             })?;
-            if next > self.inner.limit_bytes {
+            if next > self.cap_bytes {
                 return Err(DesignError::LimitExceeded {
                     limit: "MAX_PEAK_REQUEST_BYTES",
                     actual: next as u64,
-                    max: self.inner.limit_bytes as u64,
+                    max: self.cap_bytes as u64,
                 });
             }
             if self
@@ -241,6 +471,7 @@ impl MemoryReservation {
             Arc::ptr_eq(&self.inner, &other.inner),
             "MemoryReservation::absorb requires reservations from the same RequestMemoryBudget"
         );
+        self.cap_bytes = self.cap_bytes.min(other.cap_bytes);
         if other.bytes > 0 {
             self.bytes = self.bytes.saturating_add(other.bytes);
             other.bytes = 0;

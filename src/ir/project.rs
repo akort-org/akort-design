@@ -2,11 +2,138 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::error::{DesignError, DesignResult};
 use crate::ir::layout::ViewportSpec;
 use crate::ir::preserved::SharedPreservedFigData;
 use crate::ir::resolved::{AssetStore, ParityManifest};
 use crate::ir::variable::VariableValue;
 use crate::ir::{AkDesignDocument, DocumentColorProfile, NodeId};
+use crate::limits::DesignLimits;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LimitsProfile {
+    #[default]
+    Default,
+    LargeFile,
+}
+
+impl LimitsProfile {
+    pub fn to_limits(self) -> DesignLimits {
+        match self {
+            Self::Default => DesignLimits::default(),
+            Self::LargeFile => DesignLimits::large_file(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectLimitsConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<LimitsProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_fig_input_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_zip_uncompressed_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_zip_entries: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_kiwi_decompressed_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_zstd_window_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_schema_defs: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_node_changes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_source_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_ast_depth: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_nodes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_artboards: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_project_files: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_project_total_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_image_edge: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_image_decoded_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_expanded_instances: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_instance_depth: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_render_edge: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_render_pixels: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_peak_request_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_overlap_checks: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_overlap_reports: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_max_matrix: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_mcp_request_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_mcp_response_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_inspector_json_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_inspector_depth: Option<usize>,
+}
+
+impl ProjectLimitsConfig {
+    pub fn to_validated_limits(&self) -> DesignResult<DesignLimits> {
+        let mut limits = self.profile.unwrap_or_default().to_limits();
+        macro_rules! apply_override {
+            ($field:ident) => {
+                if let Some(value) = self.$field {
+                    if value == 0 {
+                        return Err(DesignError::Validation(format!(
+                            "limits.{} must be >= 1",
+                            stringify!($field)
+                        )));
+                    }
+                    limits.$field = value;
+                }
+            };
+        }
+        apply_override!(max_fig_input_bytes);
+        apply_override!(max_zip_uncompressed_bytes);
+        apply_override!(max_zip_entries);
+        apply_override!(max_kiwi_decompressed_bytes);
+        apply_override!(max_zstd_window_bytes);
+        apply_override!(max_schema_defs);
+        apply_override!(max_node_changes);
+        apply_override!(max_source_bytes);
+        apply_override!(max_ast_depth);
+        apply_override!(max_nodes);
+        apply_override!(max_artboards);
+        apply_override!(max_project_files);
+        apply_override!(max_project_total_bytes);
+        apply_override!(max_image_edge);
+        apply_override!(max_image_decoded_bytes);
+        apply_override!(max_expanded_instances);
+        apply_override!(max_instance_depth);
+        apply_override!(max_render_edge);
+        apply_override!(max_render_pixels);
+        apply_override!(max_peak_request_bytes);
+        apply_override!(max_overlap_checks);
+        apply_override!(max_overlap_reports);
+        apply_override!(default_max_matrix);
+        apply_override!(max_mcp_request_bytes);
+        apply_override!(max_mcp_response_bytes);
+        apply_override!(max_inspector_json_bytes);
+        apply_override!(max_inspector_depth);
+        Ok(limits.clamped_to_hard_ceilings())
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProjectRules {
@@ -76,6 +203,8 @@ pub struct ProjectManifest {
     pub parity: Option<ParityManifest>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub page_root_order: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<ProjectLimitsConfig>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]

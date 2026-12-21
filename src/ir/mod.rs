@@ -1,22 +1,41 @@
 pub mod code_connect;
+pub mod hash;
 pub mod layout;
+pub mod mcp;
 pub mod node;
 pub mod paint;
 pub mod preserved;
 pub mod project;
+pub mod property;
 pub mod resolved;
 pub mod text;
 pub mod variable;
+pub mod wire_types;
 
 pub use code_connect::*;
+pub use hash::{CanonicalJsonSerializer, sha256_canonical_json, try_sha256_canonical_json};
 pub use layout::*;
+pub use mcp::{
+    ConditionalIf, ConditionalSchema, ConditionalThen, EmptyObject, GroupedToolSchema, InputSchema,
+    JsonRpcErrorObject, JsonRpcId, McpCodeConnectEntry, McpDesignContextContent, McpDiffBounds,
+    McpErrorDetail, McpErrorEnvelope, McpInitializeParams, McpInitializeResult, McpLintReport,
+    McpMatrixSweepCell, McpMetadataContent, McpOverlapAnalysis, McpRequestParams,
+    McpRequestParseError, McpResolvedSharedStyle, McpResponseResult, McpScreenshotContent,
+    McpServerCapabilities, McpServerInfo, McpStructuredContent, McpToolsCallParams,
+    McpToolsCapability, McpToolsListPayload, McpVariableCollectionSummary, McpVariableDefsContent,
+    McpVerifyDiffDesignContent, McpVerifyDiffPixelsContent, McpVerifyLintContent,
+    McpVerifyLintMatrixContent, McpVerifyOverlapsContent, McpVerifyOverlapsMatrixContent,
+    PendingMcpParams, PropertySchema, ResolvedTokenValue, ToolSchema, VerifyDesignParams,
+};
 pub use node::*;
 pub use paint::*;
 pub use preserved::*;
 pub use project::*;
+pub use property::*;
 pub use resolved::*;
 pub use text::*;
 pub use variable::*;
+pub use wire_types::*;
 
 use std::collections::BTreeMap;
 use std::fmt;

@@ -10,6 +10,15 @@ use crate::ir::{
 
 pub trait DesignParser: Send + Sync {
     fn parse(&self, source: &str, mode: ParseMode) -> DesignResult<ParsedModule>;
+
+    fn parse_with_limits(
+        &self,
+        source: &str,
+        mode: ParseMode,
+        _limits: &crate::limits::DesignLimits,
+    ) -> DesignResult<ParsedModule> {
+        self.parse(source, mode)
+    }
 }
 
 pub trait DesignFormatter: Send + Sync {

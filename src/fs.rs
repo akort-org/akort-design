@@ -3,6 +3,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{DesignError, DesignResult};
+use crate::limits::DesignLimits;
 
 #[cfg(unix)]
 use std::io::{Read, Write};
@@ -21,9 +22,6 @@ use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, Stat};
 use rustix::io::{Errno, retry_on_intr};
 #[cfg(unix)]
 use sha2::{Digest, Sha256};
-
-#[cfg(unix)]
-use crate::limits::{MAX_PROJECT_FILES, MAX_PROJECT_TOTAL_BYTES};
 
 #[cfg(unix)]
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -77,13 +75,40 @@ pub trait WorkspaceFs: Send + Sync {
     fn read_to_string(&self, rel_path: &str, max_bytes: usize) -> DesignResult<String>;
     fn exists(&self, rel_path: &str) -> DesignResult<bool>;
     fn list_dir(&self, rel_path: &str) -> DesignResult<Vec<DirEntryMeta>>;
+    fn list_dir_with_limit(
+        &self,
+        rel_path: &str,
+        max_entries: usize,
+    ) -> DesignResult<Vec<DirEntryMeta>> {
+        let entries = self.list_dir(rel_path)?;
+        if entries.len() > max_entries {
+            return Err(DesignError::LimitExceeded {
+                limit: "MAX_PROJECT_FILES",
+                actual: entries.len() as u64,
+                max: max_entries as u64,
+            });
+        }
+        Ok(entries)
+    }
     fn write_atomic(&self, rel_path: &str, contents: &[u8]) -> DesignResult<()>;
     fn stat_digest(&self, rel_path: &str) -> DesignResult<FileDigest>;
+    fn stat_digest_with_limit(&self, rel_path: &str, max_bytes: usize) -> DesignResult<FileDigest> {
+        let digest = self.stat_digest(rel_path)?;
+        if digest.len > max_bytes as u64 {
+            return Err(DesignError::LimitExceeded {
+                limit: "MAX_PROJECT_TOTAL_BYTES",
+                actual: digest.len,
+                max: max_bytes as u64,
+            });
+        }
+        Ok(digest)
+    }
 }
 
 #[derive(Debug)]
 pub struct JailedFs {
     root_display: String,
+    limits: DesignLimits,
     #[cfg(unix)]
     root_fd: OwnedFd,
 }
@@ -197,6 +222,7 @@ impl JailedFs {
         }
         Ok(Self {
             root_display,
+            limits: DesignLimits::default(),
             root_fd,
         })
     }
@@ -257,6 +283,7 @@ impl JailedFs {
         }
         Ok(Self {
             root_display,
+            limits: DesignLimits::default(),
             root_fd: cur,
         })
     }
@@ -264,6 +291,19 @@ impl JailedFs {
     #[cfg(not(unix))]
     pub fn new(_root: impl AsRef<Path>) -> DesignResult<Self> {
         Err(DesignError::UnsupportedPlatformJail)
+    }
+
+    pub fn with_limits(mut self, limits: DesignLimits) -> Self {
+        self.limits = limits.clamped_to_hard_ceilings();
+        self
+    }
+
+    pub fn new_with_limits(root: impl AsRef<Path>, limits: DesignLimits) -> DesignResult<Self> {
+        Self::new(root).map(|fs| fs.with_limits(limits))
+    }
+
+    pub fn limits(&self) -> DesignLimits {
+        self.limits
     }
 
     #[cfg(unix)]
@@ -491,6 +531,14 @@ impl WorkspaceFs for JailedFs {
     }
 
     fn list_dir(&self, rel_path: &str) -> DesignResult<Vec<DirEntryMeta>> {
+        self.list_dir_with_limit(rel_path, self.limits.max_project_files)
+    }
+
+    fn list_dir_with_limit(
+        &self,
+        rel_path: &str,
+        max_entries: usize,
+    ) -> DesignResult<Vec<DirEntryMeta>> {
         let components = sanitize_rel_path(rel_path, true)?;
         let dir_handle = self.open_dir_components(rel_path, &components)?;
         let dir_iter =
@@ -518,11 +566,11 @@ impl WorkspaceFs for JailedFs {
             let Ok(name) = raw_name.to_str() else {
                 continue;
             };
-            if entries.len() >= MAX_PROJECT_FILES {
+            if entries.len() >= max_entries {
                 return Err(DesignError::LimitExceeded {
                     limit: "MAX_PROJECT_FILES",
                     actual: (entries.len() + 1) as u64,
-                    max: MAX_PROJECT_FILES as u64,
+                    max: max_entries as u64,
                 });
             }
             let entry_rel = if prefix.is_empty() {
@@ -644,9 +692,13 @@ impl WorkspaceFs for JailedFs {
     }
 
     fn stat_digest(&self, rel_path: &str) -> DesignResult<FileDigest> {
+        self.stat_digest_with_limit(rel_path, self.limits.max_project_total_bytes)
+    }
+
+    fn stat_digest_with_limit(&self, rel_path: &str, max_bytes: usize) -> DesignResult<FileDigest> {
         let (fd, st) = self.open_regular_file(rel_path)?;
         let mtime_nanos = i128::from(st.st_mtime) * 1_000_000_000 + i128::from(st.st_mtime_nsec);
-        let max_bytes = MAX_PROJECT_TOTAL_BYTES as u64;
+        let max_bytes = max_bytes as u64;
         if let Ok(size) = u64::try_from(st.st_size)
             && size > max_bytes
         {
@@ -713,11 +765,27 @@ impl WorkspaceFs for JailedFs {
         Err(DesignError::UnsupportedPlatformJail)
     }
 
+    fn list_dir_with_limit(
+        &self,
+        _rel_path: &str,
+        _max_entries: usize,
+    ) -> DesignResult<Vec<DirEntryMeta>> {
+        Err(DesignError::UnsupportedPlatformJail)
+    }
+
     fn write_atomic(&self, _rel_path: &str, _contents: &[u8]) -> DesignResult<()> {
         Err(DesignError::UnsupportedPlatformJail)
     }
 
     fn stat_digest(&self, _rel_path: &str) -> DesignResult<FileDigest> {
+        Err(DesignError::UnsupportedPlatformJail)
+    }
+
+    fn stat_digest_with_limit(
+        &self,
+        _rel_path: &str,
+        _max_bytes: usize,
+    ) -> DesignResult<FileDigest> {
         Err(DesignError::UnsupportedPlatformJail)
     }
 }

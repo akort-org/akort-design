@@ -1,7 +1,7 @@
 use std::fmt::Write as _;
 
 use crate::error::{DesignError, DesignResult};
-use crate::ir::{DiffChange, DiffKind, DiffReport};
+use crate::ir::{DiffChange, DiffKind, DiffReport, DiffValue};
 
 fn kind_rank(kind: DiffKind) -> u8 {
     match kind {
@@ -72,10 +72,10 @@ pub fn format_diff_json(report: &DiffReport) -> DesignResult<String> {
         .map_err(|e| DesignError::Codec(format!("failed to serialize diff report: {e}")))
 }
 
-fn format_compact_value(val: Option<&serde_json::Value>) -> String {
+fn format_compact_value(val: Option<&DiffValue>) -> String {
     match val {
         None => "-".to_owned(),
-        Some(v) => serde_json::to_string(v).unwrap_or_else(|_| "null".to_owned()),
+        Some(v) => v.to_compact_string(),
     }
 }
 

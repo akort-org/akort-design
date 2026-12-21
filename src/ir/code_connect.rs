@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::ir::{OccurrenceId, normalize_f32, normalize_f64, normalize_json_value};
+use crate::ir::{DiffValue, OccurrenceId, normalize_f32, normalize_f64};
 use crate::limits::ReservationHandle;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -76,17 +76,17 @@ pub struct DiffChange {
     pub kind: DiffKind,
     pub node_id: String,
     pub property: Option<String>,
-    pub before: Option<serde_json::Value>,
-    pub after: Option<serde_json::Value>,
+    pub before: Option<DiffValue>,
+    pub after: Option<DiffValue>,
 }
 
 impl DiffChange {
     pub fn normalize(&mut self) {
         if let Some(v) = &mut self.before {
-            normalize_json_value(v);
+            v.normalize();
         }
         if let Some(v) = &mut self.after {
-            normalize_json_value(v);
+            v.normalize();
         }
     }
 }

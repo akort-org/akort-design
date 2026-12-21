@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
 
 use akort_design::ir::{
-    DocumentColorProfile, NodeId, NodeKind, PluginDataRecord, PreservedFigData, SharedStyle,
-    SharedStyleKind, SourceId, TextStyle, VariableDef, VariableType, VariableValue, WireGuid,
+    ColorRgba, DiffValue, DocumentColorProfile, NodeId, NodeKind, PageMeta, PluginDataRecord,
+    PreservedFigData, PropertyValue, SharedStyle, SharedStyleKind, SourceId, TextStyle,
+    VariableDef, VariableType, VariableValue, WireGuid,
 };
-use akort_design::vcs::{merge_scenes, validate_document_invariants};
+use akort_design::vcs::{MergeConflict, merge_scenes, validate_document_invariants};
 
 use crate::common::{make_node, sample_base_document, solid_paint};
 
@@ -132,9 +133,9 @@ fn merge_same_property_divergence_reports_crisp_conflict() {
     let conflict = &result.conflicts[0];
     assert_eq!(conflict.node_id, "source:dashboard.body");
     assert_eq!(conflict.property, "width");
-    assert_eq!(conflict.base, serde_json::json!(1440.0));
-    assert_eq!(conflict.ours, serde_json::json!(1024.0));
-    assert_eq!(conflict.theirs, serde_json::json!(1280.0));
+    assert_eq!(conflict.base, DiffValue::Float(1440.0));
+    assert_eq!(conflict.ours, DiffValue::Float(1024.0));
+    assert_eq!(conflict.theirs, DiffValue::Float(1280.0));
     assert!(
         (result
             .document
@@ -596,4 +597,237 @@ fn merge_resurrected_raw_component_preserves_id_over_colliding_sourced_node() {
         .get(&NodeId::new("btn-inst"))
         .expect("instance survives");
     assert_eq!(inst_node.component_id, Some(NodeId::new("btn")));
+}
+
+#[test]
+fn merge_conflicts_emit_normalized_node_summary_and_float_diff_values() {
+    let mut base = sample_base_document();
+    base.nodes
+        .get_mut(&NodeId::new("body"))
+        .expect("body")
+        .width = -0.0;
+
+    let mut ours_del = base.clone();
+    let ours_body = ours_del.nodes.get_mut(&NodeId::new("body")).expect("body");
+    ours_body.width = -0.0;
+    ours_body.height = 900.0;
+
+    let mut theirs_del = base.clone();
+    theirs_del
+        .nodes
+        .get_mut(&NodeId::new("dashboard"))
+        .expect("dashboard")
+        .children
+        .retain(|id| id != &NodeId::new("body"));
+    theirs_del.nodes.remove(&NodeId::new("body"));
+
+    let del_res = merge_scenes(&base, &ours_del, &theirs_del)
+        .expect("delete-vs-modify must emit existence conflict");
+    let existence = del_res
+        .conflicts
+        .iter()
+        .find(|c| c.node_id == "source:dashboard.body" && c.property == "existence")
+        .expect("existence conflict");
+    assert_eq!(existence.theirs, DiffValue::Null);
+
+    match &existence.base {
+        DiffValue::NodeSummary(s) => {
+            assert_eq!(s.id, "body");
+            assert_eq!(s.source_id.as_deref(), Some("dashboard.body"));
+            assert_eq!(s.kind, NodeKind::Frame);
+            assert!(!s.is_artboard);
+            assert_eq!(s.name, "Body");
+            assert_eq!(s.parent.as_deref(), Some("dashboard"));
+            assert!(s.width.abs() < f32::EPSILON && !s.width.is_sign_negative());
+            assert!((s.height - 836.0).abs() < f32::EPSILON);
+        }
+        other => panic!("expected NodeSummary for base, got {other:?}"),
+    }
+    match &existence.ours {
+        DiffValue::NodeSummary(s) => {
+            assert_eq!(s.id, "body");
+            assert_eq!(s.source_id.as_deref(), Some("dashboard.body"));
+            assert_eq!(s.kind, NodeKind::Frame);
+            assert!(!s.is_artboard);
+            assert_eq!(s.name, "Body");
+            assert_eq!(s.parent.as_deref(), Some("dashboard"));
+            assert!(s.width.abs() < f32::EPSILON && !s.width.is_sign_negative());
+            assert!((s.height - 900.0).abs() < f32::EPSILON);
+        }
+        other => panic!("expected NodeSummary for ours, got {other:?}"),
+    }
+
+    let existence_json = serde_json::to_string(existence).expect("serialize existence conflict");
+    assert!(!existence_json.contains("-0.0"));
+    let parsed_existence: MergeConflict =
+        serde_json::from_str(&existence_json).expect("deserialize existence conflict");
+    assert_eq!(&parsed_existence, existence);
+
+    let mut float_base = sample_base_document();
+    float_base
+        .nodes
+        .get_mut(&NodeId::new("header"))
+        .expect("header")
+        .width = -0.0;
+    float_base
+        .nodes
+        .get_mut(&NodeId::new("body"))
+        .expect("body")
+        .width = 100.0;
+
+    let mut float_ours = float_base.clone();
+    float_ours
+        .nodes
+        .get_mut(&NodeId::new("header"))
+        .expect("header")
+        .width = 1024.0;
+    float_ours
+        .nodes
+        .get_mut(&NodeId::new("body"))
+        .expect("body")
+        .width = -0.0;
+
+    let mut float_theirs = float_base.clone();
+    float_theirs
+        .nodes
+        .get_mut(&NodeId::new("header"))
+        .expect("header")
+        .width = 1280.0;
+    float_theirs
+        .nodes
+        .get_mut(&NodeId::new("body"))
+        .expect("body")
+        .width = 200.0;
+
+    let float_res = merge_scenes(&float_base, &float_ours, &float_theirs)
+        .expect("divergent float merge should return conflicts");
+
+    let header_conflict = float_res
+        .conflicts
+        .iter()
+        .find(|c| c.node_id == "source:dashboard.header" && c.property == "width")
+        .expect("header width conflict");
+    match &header_conflict.base {
+        DiffValue::Float(f) => {
+            assert!(f.abs() < f64::EPSILON && !f.is_sign_negative());
+        }
+        other => panic!("expected Float(0.0) for header base, got {other:?}"),
+    }
+    let header_json = serde_json::to_string(header_conflict).expect("serialize header conflict");
+    assert!(header_json.contains("0.0"));
+    assert!(!header_json.contains("-0.0"));
+    let parsed_header: MergeConflict =
+        serde_json::from_str(&header_json).expect("deserialize header conflict");
+    assert_eq!(&parsed_header, header_conflict);
+
+    let body_conflict = float_res
+        .conflicts
+        .iter()
+        .find(|c| c.node_id == "source:dashboard.body" && c.property == "width")
+        .expect("body width conflict");
+    match &body_conflict.ours {
+        DiffValue::Float(f) => {
+            assert!(f.abs() < f64::EPSILON && !f.is_sign_negative());
+        }
+        other => panic!("expected Float(0.0) for body ours, got {other:?}"),
+    }
+    let body_json = serde_json::to_string(body_conflict).expect("serialize body conflict");
+    assert!(body_json.contains("0.0"));
+    assert!(!body_json.contains("-0.0"));
+    let parsed_body: MergeConflict =
+        serde_json::from_str(&body_json).expect("deserialize body conflict");
+    assert_eq!(&parsed_body, body_conflict);
+}
+
+#[test]
+fn merge_pages_existence_conflict_emits_sorted_non_widened_page_meta() {
+    let base = sample_base_document();
+    let mut ours = base.clone();
+    let mut theirs = base.clone();
+
+    ours.pages.push(PageMeta {
+        id: NodeId::new("page-2"),
+        name: "Ours Details".to_owned(),
+        background: Some(ColorRgba {
+            r: 0.1,
+            g: 0.5,
+            b: 1.0,
+            a: 1.0,
+        }),
+        root_children: Vec::new(),
+    });
+    theirs.pages.push(PageMeta {
+        id: NodeId::new("page-2"),
+        name: "Theirs Details".to_owned(),
+        background: Some(ColorRgba {
+            r: 0.2,
+            g: 0.5,
+            b: 1.0,
+            a: 1.0,
+        }),
+        root_children: Vec::new(),
+    });
+
+    let merged = merge_scenes(&base, &ours, &theirs).expect("merge conflicting page addition");
+    let conflict = merged
+        .conflicts
+        .iter()
+        .find(|c| c.node_id == "page:page-2" && c.property == "existence")
+        .expect("page existence conflict");
+    assert_eq!(conflict.base, DiffValue::Null);
+    assert!(matches!(
+        conflict.ours,
+        DiffValue::Property(PropertyValue::Object(_))
+    ));
+    assert_eq!(
+        serde_json::to_string(&conflict.ours).expect("ser ours page"),
+        r#"{"background":{"a":1.0,"b":1.0,"g":0.5,"r":0.1},"id":"page-2","name":"Ours Details","root_children":[]}"#
+    );
+    assert_eq!(
+        serde_json::to_string(&conflict.theirs).expect("ser theirs page"),
+        r#"{"background":{"a":1.0,"b":1.0,"g":0.5,"r":0.2},"id":"page-2","name":"Theirs Details","root_children":[]}"#
+    );
+
+    let raw = serde_json::to_string(conflict).expect("ser conflict");
+    let parsed: MergeConflict = serde_json::from_str(&raw).expect("de conflict");
+    assert_eq!(&parsed, conflict);
+    assert_eq!(
+        serde_json::to_string(&parsed).expect("re-ser conflict"),
+        raw
+    );
+
+    let mut ours_exact = base.clone();
+    let mut theirs_exact = base.clone();
+    ours_exact.pages.push(PageMeta {
+        id: NodeId::new("page-3"),
+        name: "Ours Exact".to_owned(),
+        background: None,
+        root_children: Vec::new(),
+    });
+    theirs_exact.pages.push(PageMeta {
+        id: NodeId::new("page-3"),
+        name: "Theirs Exact".to_owned(),
+        background: Some(ColorRgba::new(0.5, 0.5, 0.5, 1.0)),
+        root_children: Vec::new(),
+    });
+    let merged_exact =
+        merge_scenes(&base, &ours_exact, &theirs_exact).expect("merge exact page addition");
+    let exact_conflict = merged_exact
+        .conflicts
+        .iter()
+        .find(|c| c.node_id == "page:page-3" && c.property == "existence")
+        .expect("exact page existence conflict");
+    assert!(matches!(exact_conflict.ours, DiffValue::PageSummary(_)));
+    assert!(matches!(exact_conflict.theirs, DiffValue::PageSummary(_)));
+    assert_eq!(
+        serde_json::to_string(&exact_conflict.ours).expect("ser ours exact"),
+        r#"{"background":null,"id":"page-3","name":"Ours Exact","root_children":[]}"#
+    );
+    assert_eq!(
+        serde_json::to_string(&exact_conflict.theirs).expect("ser theirs exact"),
+        r#"{"background":{"a":1.0,"b":0.5,"g":0.5,"r":0.5},"id":"page-3","name":"Theirs Exact","root_children":[]}"#
+    );
+    let exact_raw = serde_json::to_string(exact_conflict).expect("ser exact conflict");
+    let exact_parsed: MergeConflict = serde_json::from_str(&exact_raw).expect("de exact conflict");
+    assert_eq!(&exact_parsed, exact_conflict);
 }

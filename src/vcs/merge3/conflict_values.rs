@@ -3,8 +3,8 @@ use std::fmt::Display;
 
 use serde::{Deserialize, Serialize};
 
-use crate::ir::{AkDesignDocument, NodeId, PageMeta, normalize_json_value};
-use crate::vcs::{MergeEntityKey, to_normalized_json};
+use crate::ir::{AkDesignDocument, DiffValue, NodeId, PageMeta, PageSummary, normalize_f32};
+use crate::vcs::MergeEntityKey;
 
 use super::index::{MergeDocIndex, MergedNodeEntry, ParentRef};
 use super::order::{
@@ -15,9 +15,9 @@ use super::order::{
 pub struct MergeConflict {
     pub node_id: String,
     pub property: String,
-    pub base: serde_json::Value,
-    pub ours: serde_json::Value,
-    pub theirs: serde_json::Value,
+    pub base: DiffValue,
+    pub ours: DiffValue,
+    pub theirs: DiffValue,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -38,13 +38,13 @@ impl MergeState {
         &mut self,
         node_id: impl Into<String>,
         property: impl Into<String>,
-        mut base: serde_json::Value,
-        mut ours: serde_json::Value,
-        mut theirs: serde_json::Value,
+        mut base: DiffValue,
+        mut ours: DiffValue,
+        mut theirs: DiffValue,
     ) {
-        normalize_json_value(&mut base);
-        normalize_json_value(&mut ours);
-        normalize_json_value(&mut theirs);
+        base.normalize();
+        ours.normalize();
+        theirs.normalize();
         self.conflicts.push(MergeConflict {
             node_id: node_id.into(),
             property: property.into(),
@@ -65,9 +65,9 @@ impl MergeState {
         self.push_conflict(
             node_id,
             property,
-            opt_json(base),
-            opt_json(ours),
-            opt_json(theirs),
+            opt_diff_value(base),
+            opt_diff_value(ours),
+            opt_diff_value(theirs),
         );
     }
 
@@ -94,9 +94,9 @@ impl MergeState {
             self.push_conflict(
                 node_id,
                 property,
-                to_normalized_json(base),
-                to_normalized_json(ours),
-                to_normalized_json(theirs),
+                DiffValue::from_serializable(base),
+                DiffValue::from_serializable(ours),
+                DiffValue::from_serializable(theirs),
             );
             ours.clone()
         }
@@ -141,9 +141,9 @@ impl MergeState {
                 self.push_conflict(
                     node_id,
                     format!("{prop_prefix}.{key}"),
-                    opt_json(b),
-                    opt_json(o),
-                    opt_json(t),
+                    opt_diff_value(b),
+                    opt_diff_value(o),
+                    opt_diff_value(t),
                 );
                 if let Some(v) = o {
                     out.insert(key.clone(), v.clone());
@@ -201,9 +201,9 @@ impl MergeState {
             self.push_conflict(
                 owner_label,
                 property,
-                to_normalized_json(&b_labels),
-                to_normalized_json(&o_labels),
-                to_normalized_json(&t_labels),
+                DiffValue::from_serializable(&b_labels),
+                DiffValue::from_serializable(&o_labels),
+                DiffValue::from_serializable(&t_labels),
             );
             o_common
         };
@@ -277,17 +277,47 @@ impl MergeState {
     }
 }
 
-pub(super) fn opt_json<T: Serialize>(val: Option<&T>) -> serde_json::Value {
-    val.map_or(serde_json::Value::Null, to_normalized_json)
+pub(super) fn opt_diff_value<T: Serialize>(val: Option<&T>) -> DiffValue {
+    val.map_or(DiffValue::Null, DiffValue::from_serializable)
 }
 
-pub(super) fn parent_ref_json(parent: &ParentRef) -> serde_json::Value {
+fn is_exact_widened_f32(v: f32) -> bool {
+    let v = normalize_f32(v);
+    serde_json::to_string(&v)
+        .ok()
+        .and_then(|s| serde_json::from_str::<f64>(&s).ok())
+        .is_some_and(|parsed| parsed.to_bits() == f64::from(v).to_bits())
+}
+
+fn page_meta_conflict_value(page: &PageMeta) -> DiffValue {
+    let exact_bg = page.background.is_none_or(|bg| {
+        [bg.r, bg.g, bg.b, bg.a]
+            .into_iter()
+            .all(is_exact_widened_f32)
+    });
+    if exact_bg {
+        let mut summary = PageSummary {
+            id: page.id.as_str().to_owned(),
+            name: page.name.clone(),
+            background: page.background,
+            root_children: page
+                .root_children
+                .iter()
+                .map(|id| id.as_str().to_owned())
+                .collect(),
+        };
+        summary.normalize();
+        DiffValue::from(summary)
+    } else {
+        DiffValue::from_serializable(page)
+    }
+}
+
+pub(super) fn parent_ref_diff_value(parent: &ParentRef) -> DiffValue {
     match parent {
-        ParentRef::Node(k) => serde_json::Value::String(k.to_string()),
-        ParentRef::Page { page_id, .. } => {
-            serde_json::Value::String(format!("page:{}", page_id.as_str()))
-        }
-        ParentRef::None => serde_json::Value::Null,
+        ParentRef::Node(k) => DiffValue::String(k.to_string()),
+        ParentRef::Page { page_id, .. } => DiffValue::String(format!("page:{}", page_id.as_str())),
+        ParentRef::None => DiffValue::Null,
     }
 }
 
@@ -314,26 +344,20 @@ pub(super) fn break_reparent_cycles(
             if let Some(entry) = merged_nodes.get_mut(&key)
                 && let Some(ours_parent) = entry.ours_parent.clone()
             {
-                let base_json = entry
+                let base_val = entry
                     .base_parent
                     .as_ref()
-                    .map_or(serde_json::Value::Null, parent_ref_json);
-                let ours_json = parent_ref_json(&ours_parent);
-                let theirs_json = entry
+                    .map_or(DiffValue::Null, parent_ref_diff_value);
+                let ours_val = parent_ref_diff_value(&ours_parent);
+                let theirs_val = entry
                     .theirs_parent
                     .as_ref()
-                    .map_or(serde_json::Value::Null, parent_ref_json);
+                    .map_or(DiffValue::Null, parent_ref_diff_value);
                 entry.parent = ours_parent;
                 entry.parent_from_theirs = false;
                 state.auto_merged_count = state.auto_merged_count.saturating_sub(1);
                 if reported_parent_conflicts.insert(key.clone()) {
-                    state.push_conflict(
-                        key.to_string(),
-                        "parent",
-                        base_json,
-                        ours_json,
-                        theirs_json,
-                    );
+                    state.push_conflict(key.to_string(), "parent", base_val, ours_val, theirs_val);
                 }
             }
         }
@@ -392,9 +416,9 @@ pub(super) fn merge_pages(
                     state.push_conflict(
                         &target,
                         "existence",
-                        serde_json::Value::Null,
-                        to_normalized_json(o),
-                        to_normalized_json(t),
+                        DiffValue::Null,
+                        page_meta_conflict_value(o),
+                        page_meta_conflict_value(t),
                     );
                 }
                 Some(o.clone())
@@ -407,9 +431,9 @@ pub(super) fn merge_pages(
                     state.push_conflict(
                         &target,
                         "existence",
-                        to_normalized_json(b),
-                        to_normalized_json(o),
-                        serde_json::Value::Null,
+                        page_meta_conflict_value(b),
+                        page_meta_conflict_value(o),
+                        DiffValue::Null,
                     );
                     Some(o.clone())
                 }
@@ -422,9 +446,9 @@ pub(super) fn merge_pages(
                     state.push_conflict(
                         &target,
                         "existence",
-                        to_normalized_json(b),
-                        serde_json::Value::Null,
-                        to_normalized_json(t),
+                        page_meta_conflict_value(b),
+                        DiffValue::Null,
+                        page_meta_conflict_value(t),
                     );
                     has_surviving_roots.then(|| t.clone())
                 }

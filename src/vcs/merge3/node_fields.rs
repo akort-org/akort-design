@@ -6,7 +6,7 @@ use crate::ir::{
 };
 use crate::vcs::MergeEntityKey;
 
-use super::conflict_values::{MergeState, opt_json, parent_ref_json};
+use super::conflict_values::{MergeState, opt_diff_value, parent_ref_diff_value};
 use super::index::{EntityOrigin, MergeDocIndex, MergedNodeEntry};
 use super::variants::{
     is_valid_component_property_target, resolve_instance_target_component,
@@ -319,9 +319,9 @@ pub(super) fn merge_three_nodes(
         state.push_conflict(
             key,
             "parent",
-            parent_ref_json(&bp),
-            parent_ref_json(&op),
-            parent_ref_json(&tp),
+            parent_ref_diff_value(&bp),
+            parent_ref_diff_value(&op),
+            parent_ref_diff_value(&tp),
         );
         (op.clone(), false)
     };
@@ -353,9 +353,9 @@ pub(super) fn merge_three_nodes(
         state.push_conflict(
             key,
             "component_id",
-            opt_json(b_comp.as_ref().map(ToString::to_string).as_ref()),
-            opt_json(o_comp.as_ref().map(ToString::to_string).as_ref()),
-            opt_json(t_comp.as_ref().map(ToString::to_string).as_ref()),
+            opt_diff_value(b_comp.as_ref().map(ToString::to_string).as_ref()),
+            opt_diff_value(o_comp.as_ref().map(ToString::to_string).as_ref()),
+            opt_diff_value(t_comp.as_ref().map(ToString::to_string).as_ref()),
         );
         o_comp
     };

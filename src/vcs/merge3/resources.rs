@@ -1,11 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{
-    CodeConnectEntry, NodeId, SharedStyle, VariableCollection, VariableDef, VariableMode,
+    CodeConnectEntry, DiffValue, NodeId, SharedStyle, VariableCollection, VariableDef, VariableMode,
 };
-use crate::vcs::{MergeEntityKey, to_normalized_json};
+use crate::vcs::MergeEntityKey;
 
-use super::conflict_values::{MergeState, opt_json};
+use super::conflict_values::{MergeState, opt_diff_value};
 use super::index::{
     MergedNodeEntry, collection_mode_matches, find_collection_in, find_style_in,
     token_ref_exists_in,
@@ -48,9 +48,9 @@ fn merge_variable_modes(
                     state.push_conflict(
                         col_target,
                         format!("modes.{id}"),
-                        serde_json::Value::Null,
-                        to_normalized_json(o),
-                        to_normalized_json(t),
+                        DiffValue::Null,
+                        DiffValue::from_serializable(o),
+                        DiffValue::from_serializable(t),
                     );
                 }
                 merged_map.insert(id.to_owned(), (*o).clone());
@@ -62,9 +62,9 @@ fn merge_variable_modes(
                     state.push_conflict(
                         col_target,
                         format!("modes.{id}"),
-                        to_normalized_json(b),
-                        to_normalized_json(o),
-                        serde_json::Value::Null,
+                        DiffValue::from_serializable(b),
+                        DiffValue::from_serializable(o),
+                        DiffValue::Null,
                     );
                     merged_map.insert(id.to_owned(), (*o).clone());
                 }
@@ -76,9 +76,9 @@ fn merge_variable_modes(
                     state.push_conflict(
                         col_target,
                         format!("modes.{id}"),
-                        to_normalized_json(b),
-                        serde_json::Value::Null,
-                        to_normalized_json(t),
+                        DiffValue::from_serializable(b),
+                        DiffValue::Null,
+                        DiffValue::from_serializable(t),
                     );
                 }
             }
@@ -186,9 +186,9 @@ pub(super) fn merge_collections(
                     state.push_conflict(
                         &col_target,
                         "existence",
-                        serde_json::Value::Null,
-                        to_normalized_json(o),
-                        to_normalized_json(t),
+                        DiffValue::Null,
+                        DiffValue::from_serializable(o),
+                        DiffValue::from_serializable(t),
                     );
                 }
                 out.insert(col_name.clone(), o.clone());
@@ -200,9 +200,9 @@ pub(super) fn merge_collections(
                     state.push_conflict(
                         &col_target,
                         "existence",
-                        to_normalized_json(b),
-                        to_normalized_json(o),
-                        serde_json::Value::Null,
+                        DiffValue::from_serializable(b),
+                        DiffValue::from_serializable(o),
+                        DiffValue::Null,
                     );
                     out.insert(col_name.clone(), o.clone());
                 }
@@ -214,9 +214,9 @@ pub(super) fn merge_collections(
                     state.push_conflict(
                         &col_target,
                         "existence",
-                        to_normalized_json(b),
-                        serde_json::Value::Null,
-                        to_normalized_json(t),
+                        DiffValue::from_serializable(b),
+                        DiffValue::Null,
+                        DiffValue::from_serializable(t),
                     );
                 }
             }
@@ -259,9 +259,9 @@ pub(super) fn merge_collections(
                                 state.push_conflict(
                                     &tok_target,
                                     "existence",
-                                    serde_json::Value::Null,
-                                    to_normalized_json(ov),
-                                    to_normalized_json(tv),
+                                    DiffValue::Null,
+                                    DiffValue::from_serializable(ov),
+                                    DiffValue::from_serializable(tv),
                                 );
                             }
                             variables.insert(vk.clone(), ov.clone());
@@ -273,9 +273,9 @@ pub(super) fn merge_collections(
                                 state.push_conflict(
                                     &tok_target,
                                     "existence",
-                                    to_normalized_json(bv),
-                                    to_normalized_json(ov),
-                                    serde_json::Value::Null,
+                                    DiffValue::from_serializable(bv),
+                                    DiffValue::from_serializable(ov),
+                                    DiffValue::Null,
                                 );
                                 variables.insert(vk.clone(), ov.clone());
                             }
@@ -287,9 +287,9 @@ pub(super) fn merge_collections(
                                 state.push_conflict(
                                     &tok_target,
                                     "existence",
-                                    to_normalized_json(bv),
-                                    serde_json::Value::Null,
-                                    to_normalized_json(tv),
+                                    DiffValue::from_serializable(bv),
+                                    DiffValue::Null,
+                                    DiffValue::from_serializable(tv),
                                 );
                             }
                         }
@@ -349,9 +349,9 @@ pub(super) fn merge_styles(
                     state.push_conflict(
                         &target,
                         "existence",
-                        serde_json::Value::Null,
-                        to_normalized_json(o),
-                        to_normalized_json(t),
+                        DiffValue::Null,
+                        DiffValue::from_serializable(o),
+                        DiffValue::from_serializable(t),
                     );
                 }
                 out.insert(name.clone(), o.clone());
@@ -363,9 +363,9 @@ pub(super) fn merge_styles(
                     state.push_conflict(
                         &target,
                         "existence",
-                        to_normalized_json(b),
-                        to_normalized_json(o),
-                        serde_json::Value::Null,
+                        DiffValue::from_serializable(b),
+                        DiffValue::from_serializable(o),
+                        DiffValue::Null,
                     );
                     out.insert(name.clone(), o.clone());
                 }
@@ -377,9 +377,9 @@ pub(super) fn merge_styles(
                     state.push_conflict(
                         &target,
                         "existence",
-                        to_normalized_json(b),
-                        serde_json::Value::Null,
-                        to_normalized_json(t),
+                        DiffValue::from_serializable(b),
+                        DiffValue::Null,
+                        DiffValue::from_serializable(t),
                     );
                 }
             }
@@ -460,9 +460,9 @@ pub(super) fn merge_code_connect(
                     state.push_conflict(
                         &target,
                         "existence",
-                        serde_json::Value::Null,
-                        to_normalized_json(o),
-                        to_normalized_json(t),
+                        DiffValue::Null,
+                        DiffValue::from_serializable(o),
+                        DiffValue::from_serializable(t),
                     );
                 }
                 out.insert(key.clone(), o.clone());
@@ -474,9 +474,9 @@ pub(super) fn merge_code_connect(
                     state.push_conflict(
                         &target,
                         "existence",
-                        to_normalized_json(b),
-                        to_normalized_json(o),
-                        serde_json::Value::Null,
+                        DiffValue::from_serializable(b),
+                        DiffValue::from_serializable(o),
+                        DiffValue::Null,
                     );
                     out.insert(key.clone(), o.clone());
                 }
@@ -488,9 +488,9 @@ pub(super) fn merge_code_connect(
                     state.push_conflict(
                         &target,
                         "existence",
-                        to_normalized_json(b),
-                        serde_json::Value::Null,
-                        to_normalized_json(t),
+                        DiffValue::from_serializable(b),
+                        DiffValue::Null,
+                        DiffValue::from_serializable(t),
                     );
                 }
             }
@@ -582,9 +582,9 @@ pub(super) fn preserve_referenced_deleted_styles(
                     state.push_conflict(
                         target,
                         "existence",
-                        opt_json(base_styles.get(&style_key)),
-                        opt_json(ours_styles.get(&style_key)),
-                        opt_json(theirs_styles.get(&style_key)),
+                        opt_diff_value(base_styles.get(&style_key)),
+                        opt_diff_value(ours_styles.get(&style_key)),
+                        opt_diff_value(theirs_styles.get(&style_key)),
                     );
                 }
             }
@@ -619,9 +619,9 @@ pub(super) fn preserve_referenced_deleted_pinned_modes(
                             state.push_conflict(
                                 target,
                                 "existence",
-                                opt_json(base_cols.get(&col_key)),
-                                opt_json(ours_cols.get(&col_key)),
-                                opt_json(theirs_cols.get(&col_key)),
+                                opt_diff_value(base_cols.get(&col_key)),
+                                opt_diff_value(ours_cols.get(&col_key)),
+                                opt_diff_value(theirs_cols.get(&col_key)),
                             );
                         }
                         Some(col_key)
@@ -660,9 +660,9 @@ pub(super) fn preserve_referenced_deleted_pinned_modes(
                         state.push_conflict(
                             format!("collection:{col_key}"),
                             format!("modes.{mode_id}"),
-                            opt_json(find_mode(base_cols).as_ref()),
-                            opt_json(find_mode(ours_cols).as_ref()),
-                            opt_json(find_mode(theirs_cols).as_ref()),
+                            opt_diff_value(find_mode(base_cols).as_ref()),
+                            opt_diff_value(find_mode(ours_cols).as_ref()),
+                            opt_diff_value(find_mode(theirs_cols).as_ref()),
                         );
                     }
                 }
@@ -727,9 +727,9 @@ pub(super) fn preserve_referenced_deleted_tokens(
                 state.push_conflict(
                     tok_target,
                     "existence",
-                    opt_json(b_val),
-                    opt_json(o_val),
-                    opt_json(t_val),
+                    opt_diff_value(b_val),
+                    opt_diff_value(o_val),
+                    opt_diff_value(t_val),
                 );
             }
         }

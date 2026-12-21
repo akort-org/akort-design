@@ -2,11 +2,13 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::Range;
 
+use serde::de::{self, MapAccess, Visitor};
+use serde::ser::SerializeStruct;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::ir::node::{NodeKind, NodeRecord};
 use crate::ir::paint::ColorRgba;
-use crate::ir::property::{PropertyValue, to_property_value};
+use crate::ir::property::PropertyValue;
 use crate::ir::{NodeId, SourceId, WireGuid, normalize_f32, normalize_f64};
 
 /// Serde helper serializing `Vec<u8>` as compact standard base64 while deserializing BOTH
@@ -19,17 +21,11 @@ pub mod bytes_b64 {
     use serde::de::{SeqAccess, Visitor};
     use serde::{Deserializer, Serializer};
 
-    pub fn serialize<S>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
+    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(&STANDARD.encode(bytes))
     }
 
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
         struct BytesB64Visitor;
 
         impl<'de> Visitor<'de> for BytesB64Visitor {
@@ -39,24 +35,15 @@ pub mod bytes_b64 {
                 f.write_str("a standard base64 string or a legacy JSON byte array")
             }
 
-            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
-            where
-                E: serde::de::Error,
-            {
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
                 STANDARD.decode(v).map_err(serde::de::Error::custom)
             }
 
-            fn visit_string<E>(self, v: String) -> Result<Self::Value, E>
-            where
-                E: serde::de::Error,
-            {
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
                 self.visit_str(&v)
             }
 
-            fn visit_seq<A>(self, mut access: A) -> Result<Self::Value, A::Error>
-            where
-                A: SeqAccess<'de>,
-            {
+            fn visit_seq<A: SeqAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
                 let mut out = Vec::with_capacity(access.size_hint().unwrap_or(0));
                 while let Some(byte) = access.next_element::<u8>()? {
                     out.push(byte);
@@ -81,11 +68,10 @@ pub mod wire_guid_map {
 
     use crate::ir::WireGuid;
 
-    pub fn serialize<S, V>(map: &BTreeMap<WireGuid, V>, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-        V: Serialize,
-    {
+    pub fn serialize<S: Serializer, V: Serialize>(
+        map: &BTreeMap<WireGuid, V>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
         let mut out = serializer.serialize_map(Some(map.len()))?;
         for (k, v) in map {
             out.serialize_entry(&format!("{}:{}", k.session_id, k.local_id), v)?;
@@ -93,11 +79,9 @@ pub mod wire_guid_map {
         out.end()
     }
 
-    pub fn deserialize<'de, D, V>(deserializer: D) -> Result<BTreeMap<WireGuid, V>, D::Error>
-    where
-        D: Deserializer<'de>,
-        V: Deserialize<'de>,
-    {
+    pub fn deserialize<'de, D: Deserializer<'de>, V: Deserialize<'de>>(
+        deserializer: D,
+    ) -> Result<BTreeMap<WireGuid, V>, D::Error> {
         struct WireGuidMapVisitor<V>(PhantomData<V>);
 
         impl<'de, V: Deserialize<'de>> Visitor<'de> for WireGuidMapVisitor<V> {
@@ -532,52 +516,34 @@ impl<'de> Deserialize<'de> for FixReplacement {
             }
         }
 
-        impl<'de> serde::de::Visitor<'de> for FixReplacementVisitor {
+        impl<'de> Visitor<'de> for FixReplacementVisitor {
             type Value = FixReplacement;
 
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str("a string, finite f32 number, or boolean")
             }
 
-            fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E>
-            where
-                E: serde::de::Error,
-            {
+            fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
                 Ok(FixReplacement::Bool(v))
             }
 
-            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
-            where
-                E: serde::de::Error,
-            {
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
                 Ok(FixReplacement::String(v.to_owned()))
             }
 
-            fn visit_string<E>(self, v: String) -> Result<Self::Value, E>
-            where
-                E: serde::de::Error,
-            {
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
                 Ok(FixReplacement::String(v))
             }
 
-            fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E>
-            where
-                E: serde::de::Error,
-            {
+            fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
                 Self::float_from_f64(v)
             }
 
-            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E>
-            where
-                E: serde::de::Error,
-            {
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
                 Self::float_from_f64(v as f64)
             }
 
-            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E>
-            where
-                E: serde::de::Error,
-            {
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
                 Self::float_from_f64(v as f64)
             }
         }
@@ -610,8 +576,118 @@ impl From<bool> for FixReplacement {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+fn set_once<T, E: de::Error>(slot: &mut Option<T>, field: &'static str, v: T) -> Result<(), E> {
+    if slot.replace(v).is_some() {
+        return Err(E::duplicate_field(field));
+    }
+    Ok(())
+}
+
+fn req<T, E: de::Error>(slot: Option<T>, field: &'static str) -> Result<T, E> {
+    slot.ok_or_else(|| E::missing_field(field))
+}
+
+struct StrictF32(f32);
+
+impl<'de> Deserialize<'de> for StrictF32 {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = StrictF32;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a finite lossless f32 number")
+            }
+            fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                if !v.is_finite() {
+                    return Err(E::custom("non-finite f32"));
+                }
+                let f = v as f32;
+                let candidate = if f.is_finite() {
+                    f
+                } else if v > 0.0 && v.to_bits().abs_diff(f64::from(f32::MAX).to_bits()) <= 1 {
+                    f32::MAX
+                } else if v < 0.0 && v.to_bits().abs_diff(f64::from(f32::MIN).to_bits()) <= 1 {
+                    f32::MIN
+                } else {
+                    return Err(E::custom("f32 out of range"));
+                };
+                let widened = f64::from(candidate);
+                if widened.to_bits() == v.to_bits()
+                    || (widened.to_bits().abs_diff(v.to_bits()) == 1
+                        && serde_json::to_string(&widened)
+                            .ok()
+                            .and_then(|s| serde_json::from_str::<f64>(&s).ok())
+                            .is_some_and(|reparsed| reparsed.to_bits() == v.to_bits()))
+                {
+                    Ok(StrictF32(candidate))
+                } else {
+                    Err(E::custom("f64 loses precision as f32"))
+                }
+            }
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                let f = v as f32;
+                (f.is_finite() && (f as i128) == i128::from(v) && f64::from(f) == (v as f64))
+                    .then_some(StrictF32(f))
+                    .ok_or_else(|| E::custom("i64 loses precision as f32"))
+            }
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                let f = v as f32;
+                (f.is_finite() && (f as u128) == u128::from(v) && f64::from(f) == (v as f64))
+                    .then_some(StrictF32(f))
+                    .ok_or_else(|| E::custom("u64 loses precision as f32"))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct WidenedSortedColor(ColorRgba);
+
+impl Serialize for WidenedSortedColor {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut s = serializer.serialize_struct("ColorRgba", 4)?;
+        s.serialize_field("a", &f64::from(self.0.a))?;
+        s.serialize_field("b", &f64::from(self.0.b))?;
+        s.serialize_field("g", &f64::from(self.0.g))?;
+        s.serialize_field("r", &f64::from(self.0.r))?;
+        s.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for WidenedSortedColor {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = WidenedSortedColor;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a ColorRgba JSON object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let (mut r, mut g, mut b, mut a) = (None, None, None, None);
+                while let Some(k) = map.next_key::<String>()? {
+                    match k.as_str() {
+                        "r" => set_once(&mut r, "r", map.next_value::<StrictF32>()?.0)?,
+                        "g" => set_once(&mut g, "g", map.next_value::<StrictF32>()?.0)?,
+                        "b" => set_once(&mut b, "b", map.next_value::<StrictF32>()?.0)?,
+                        "a" => set_once(&mut a, "a", map.next_value::<StrictF32>()?.0)?,
+                        other => {
+                            return Err(de::Error::unknown_field(other, &["a", "b", "g", "r"]));
+                        }
+                    }
+                }
+                Ok(WidenedSortedColor(ColorRgba {
+                    r: req(r, "r")?,
+                    g: req(g, "g")?,
+                    b: req(b, "b")?,
+                    a: req(a, "a")?,
+                }))
+            }
+        }
+        deserializer.deserialize_map(V)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct NodeSummary {
     pub id: String,
     pub source_id: Option<String>,
@@ -643,64 +719,75 @@ impl NodeSummary {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct StrictColorRgba {
-    r: f32,
-    g: f32,
-    b: f32,
-    a: f32,
-}
-
-fn deserialize_strict_opt_color_rgba<'de, D>(deserializer: D) -> Result<Option<ColorRgba>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    struct OptStrictColorVisitor;
-
-    impl<'de> serde::de::Visitor<'de> for OptStrictColorVisitor {
-        type Value = Option<ColorRgba>;
-
-        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("null or a ColorRgba JSON object")
-        }
-
-        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_some<D2: Deserializer<'de>>(
-            self,
-            deserializer: D2,
-        ) -> Result<Self::Value, D2::Error> {
-            deserializer.deserialize_map(Self)
-        }
-
-        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
-            let c =
-                StrictColorRgba::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
-            Ok(Some(ColorRgba {
-                r: c.r,
-                g: c.g,
-                b: c.b,
-                a: c.a,
-            }))
-        }
+impl Serialize for NodeSummary {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut s = serializer.serialize_struct("NodeSummary", 8)?;
+        s.serialize_field("height", &f64::from(self.height))?;
+        s.serialize_field("id", &self.id)?;
+        s.serialize_field("is_artboard", &self.is_artboard)?;
+        s.serialize_field("kind", &self.kind)?;
+        s.serialize_field("name", &self.name)?;
+        s.serialize_field("parent", &self.parent)?;
+        s.serialize_field("source_id", &self.source_id)?;
+        s.serialize_field("width", &f64::from(self.width))?;
+        s.end()
     }
-
-    deserializer.deserialize_option(OptStrictColorVisitor)
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+impl<'de> Deserialize<'de> for NodeSummary {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        const FIELDS: &[&str] = &[
+            "height",
+            "id",
+            "is_artboard",
+            "kind",
+            "name",
+            "parent",
+            "source_id",
+            "width",
+        ];
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = NodeSummary;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a NodeSummary JSON object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let (mut id, mut source_id, mut kind, mut artboard) = (None, None, None, None);
+                let (mut name, mut parent, mut w, mut h) = (None, None, None, None);
+                while let Some(k) = map.next_key::<String>()? {
+                    match k.as_str() {
+                        "id" => set_once(&mut id, "id", map.next_value()?)?,
+                        "source_id" => set_once(&mut source_id, "source_id", map.next_value()?)?,
+                        "kind" => set_once(&mut kind, "kind", map.next_value()?)?,
+                        "is_artboard" => set_once(&mut artboard, "is_artboard", map.next_value()?)?,
+                        "name" => set_once(&mut name, "name", map.next_value()?)?,
+                        "parent" => set_once(&mut parent, "parent", map.next_value()?)?,
+                        "width" => set_once(&mut w, "width", map.next_value::<StrictF32>()?.0)?,
+                        "height" => set_once(&mut h, "height", map.next_value::<StrictF32>()?.0)?,
+                        other => return Err(de::Error::unknown_field(other, FIELDS)),
+                    }
+                }
+                Ok(NodeSummary {
+                    id: req(id, "id")?,
+                    source_id: req(source_id, "source_id")?,
+                    kind: req(kind, "kind")?,
+                    is_artboard: req(artboard, "is_artboard")?,
+                    name: req(name, "name")?,
+                    parent: req(parent, "parent")?,
+                    width: req(w, "width")?,
+                    height: req(h, "height")?,
+                })
+            }
+        }
+        deserializer.deserialize_map(V)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct PageSummary {
     pub id: String,
     pub name: String,
-    #[serde(default, deserialize_with = "deserialize_strict_opt_color_rgba")]
     pub background: Option<ColorRgba>,
     pub root_children: Vec<String>,
 }
@@ -710,6 +797,52 @@ impl PageSummary {
         if let Some(bg) = &mut self.background {
             bg.normalize();
         }
+    }
+}
+
+impl Serialize for PageSummary {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut s = serializer.serialize_struct("PageSummary", 4)?;
+        s.serialize_field("background", &self.background.map(WidenedSortedColor))?;
+        s.serialize_field("id", &self.id)?;
+        s.serialize_field("name", &self.name)?;
+        s.serialize_field("root_children", &self.root_children)?;
+        s.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for PageSummary {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        const FIELDS: &[&str] = &["background", "id", "name", "root_children"];
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = PageSummary;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a PageSummary JSON object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let (mut id, mut name, mut bg, mut kids) = (None, None, None, None);
+                while let Some(k) = map.next_key::<String>()? {
+                    match k.as_str() {
+                        "id" => set_once(&mut id, "id", map.next_value()?)?,
+                        "name" => set_once(&mut name, "name", map.next_value()?)?,
+                        "background" => {
+                            let c = map.next_value::<Option<WidenedSortedColor>>()?.map(|c| c.0);
+                            set_once(&mut bg, "background", c)?;
+                        }
+                        "root_children" => set_once(&mut kids, "root_children", map.next_value()?)?,
+                        other => return Err(de::Error::unknown_field(other, FIELDS)),
+                    }
+                }
+                Ok(PageSummary {
+                    id: req(id, "id")?,
+                    name: req(name, "name")?,
+                    background: req(bg, "background")?,
+                    root_children: req(kids, "root_children")?,
+                })
+            }
+        }
+        deserializer.deserialize_map(V)
     }
 }
 
@@ -731,13 +864,11 @@ pub enum DiffValue {
 
 impl DiffValue {
     pub fn from_serializable<T: Serialize + ?Sized>(value: &T) -> Self {
-        match to_property_value(value) {
-            Ok(mut prop) => {
-                prop.normalize();
-                Self::from(prop)
-            }
-            Err(_) => Self::Null,
-        }
+        let mut prop = serde_json::to_string(value)
+            .and_then(|s| serde_json::from_str::<PropertyValue>(&s))
+            .unwrap_or(PropertyValue::Null);
+        prop.normalize();
+        Self::from(prop)
     }
 
     pub fn normalize(&mut self) {
@@ -815,7 +946,10 @@ impl From<PropertyValue> for DiffValue {
             PropertyValue::Null => Self::Null,
             PropertyValue::Bool(b) => Self::Bool(b),
             PropertyValue::Int(i) => Self::Int(i),
-            PropertyValue::Uint(u) => Self::Uint(u),
+            PropertyValue::Uint(u) => match i64::try_from(u) {
+                Ok(i) => Self::Int(i),
+                Err(_) => Self::Uint(u),
+            },
             PropertyValue::Float(f) => Self::Float(normalize_f64(f)),
             PropertyValue::String(s) => Self::String(s),
             other @ (PropertyValue::Array(_) | PropertyValue::Object(_)) => Self::Property(other),
@@ -823,68 +957,24 @@ impl From<PropertyValue> for DiffValue {
     }
 }
 
-impl From<NodeSummary> for DiffValue {
-    fn from(v: NodeSummary) -> Self {
-        Self::NodeSummary(Box::new(v))
-    }
+macro_rules! impl_diff_from {
+    ($($src:ty => |$v:ident| $body:expr),+ $(,)?) => {
+        $(impl From<$src> for DiffValue {
+            fn from($v: $src) -> Self { $body }
+        })+
+    };
 }
 
-impl From<PageSummary> for DiffValue {
-    fn from(v: PageSummary) -> Self {
-        Self::PageSummary(Box::new(v))
-    }
-}
-
-impl From<bool> for DiffValue {
-    fn from(v: bool) -> Self {
-        Self::Bool(v)
-    }
-}
-
-impl From<i64> for DiffValue {
-    fn from(v: i64) -> Self {
-        Self::Int(v)
-    }
-}
-
-impl From<u64> for DiffValue {
-    fn from(v: u64) -> Self {
-        Self::Uint(v)
-    }
-}
-
-impl From<f64> for DiffValue {
-    fn from(v: f64) -> Self {
-        Self::Float(normalize_f64(v))
-    }
-}
-
-impl From<f32> for DiffValue {
-    fn from(v: f32) -> Self {
-        Self::Float(normalize_f64(f64::from(v)))
-    }
-}
-
-impl From<String> for DiffValue {
-    fn from(v: String) -> Self {
-        Self::String(v)
-    }
-}
-
-impl From<&str> for DiffValue {
-    fn from(v: &str) -> Self {
-        Self::String(v.to_owned())
-    }
-}
-
-impl From<&NodeId> for DiffValue {
-    fn from(v: &NodeId) -> Self {
-        Self::String(v.as_str().to_owned())
-    }
-}
-
-impl From<&SourceId> for DiffValue {
-    fn from(v: &SourceId) -> Self {
-        Self::String(v.as_str().to_owned())
-    }
-}
+impl_diff_from!(
+    NodeSummary => |v| DiffValue::NodeSummary(Box::new(v)),
+    PageSummary => |v| DiffValue::PageSummary(Box::new(v)),
+    bool => |v| DiffValue::Bool(v),
+    i64 => |v| DiffValue::Int(v),
+    u64 => |v| DiffValue::Uint(v),
+    f64 => |v| DiffValue::Float(normalize_f64(v)),
+    f32 => |v| DiffValue::Float(normalize_f64(f64::from(v))),
+    String => |v| DiffValue::String(v),
+    &str => |v| DiffValue::String(v.to_owned()),
+    &NodeId => |v| DiffValue::String(v.as_str().to_owned()),
+    &SourceId => |v| DiffValue::String(v.as_str().to_owned()),
+);

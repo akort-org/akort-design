@@ -2,8 +2,9 @@ use std::collections::BTreeMap;
 
 use akort_design::error::DesignError;
 use akort_design::ir::{
-    CodeConnectEntry, CodeConnectLabel, DiffKind, DocumentColorProfile, NodeId, NodeKind,
-    PreservedFigData, SourceId, VariableValue, WireGuid,
+    CodeConnectEntry, CodeConnectLabel, ColorRgba, DiffChange, DiffKind, DiffReport, DiffValue,
+    DocumentColorProfile, NodeId, NodeKind, NodeSummary, PageMeta, PageSummary, PreservedFigData,
+    PropertyValue, SourceId, VariableValue, WireGuid,
 };
 use akort_design::vcs::{
     MergeEntityKey, diff_documents, format_diff_ansi, format_diff_json, format_diff_markdown,
@@ -529,4 +530,431 @@ fn duplicate_source_id_does_not_silently_drop_nodes_in_diff_or_merge() {
         Some("dashboard.body")
     );
     validate_document_invariants(&repaired.document).expect("repaired merge must be valid");
+}
+
+#[test]
+fn diff_emits_complete_node_summary_for_added_and_removed_nodes() {
+    let mut base = sample_base_document();
+    let mut banner = make_node(
+        "banner",
+        Some("dashboard.banner"),
+        NodeKind::Rectangle,
+        "Banner",
+        Some("dashboard"),
+        1440.0,
+        -0.0,
+    );
+    banner.order_key = "a2".to_owned();
+    base.nodes
+        .get_mut(&NodeId::new("dashboard"))
+        .expect("dashboard")
+        .children
+        .push(banner.id.clone());
+    base.nodes.insert(banner.id.clone(), banner);
+
+    let mut head = sample_base_document();
+    let mut footer = make_node(
+        "footer",
+        Some("dashboard.footer"),
+        NodeKind::Frame,
+        "Footer",
+        Some("dashboard"),
+        -0.0,
+        48.0,
+    );
+    footer.order_key = "a2".to_owned();
+    head.nodes
+        .get_mut(&NodeId::new("dashboard"))
+        .expect("dashboard")
+        .children
+        .push(footer.id.clone());
+    head.nodes.insert(footer.id.clone(), footer);
+
+    let report = diff_documents(&base, &head);
+    let added = report
+        .changes
+        .iter()
+        .find(|c| c.kind == DiffKind::Added && c.node_id == "source:dashboard.footer")
+        .expect("added footer change");
+    assert!(added.property.is_none());
+    assert!(added.before.is_none());
+    match &added.after {
+        Some(DiffValue::NodeSummary(s)) => {
+            assert_eq!(s.id, "footer");
+            assert_eq!(s.source_id.as_deref(), Some("dashboard.footer"));
+            assert_eq!(s.kind, NodeKind::Frame);
+            assert!(!s.is_artboard);
+            assert_eq!(s.name, "Footer");
+            assert_eq!(s.parent.as_deref(), Some("dashboard"));
+            assert!(s.width.abs() < f32::EPSILON && !s.width.is_sign_negative());
+            assert!((s.height - 48.0).abs() < f32::EPSILON);
+        }
+        other => panic!("expected NodeSummary for added footer, got {other:?}"),
+    }
+
+    let removed = report
+        .changes
+        .iter()
+        .find(|c| c.kind == DiffKind::Removed && c.node_id == "source:dashboard.banner")
+        .expect("removed banner change");
+    assert!(removed.property.is_none());
+    assert!(removed.after.is_none());
+    match &removed.before {
+        Some(DiffValue::NodeSummary(s)) => {
+            assert_eq!(s.id, "banner");
+            assert_eq!(s.source_id.as_deref(), Some("dashboard.banner"));
+            assert_eq!(s.kind, NodeKind::Rectangle);
+            assert!(!s.is_artboard);
+            assert_eq!(s.name, "Banner");
+            assert_eq!(s.parent.as_deref(), Some("dashboard"));
+            assert!((s.width - 1440.0).abs() < f32::EPSILON);
+            assert!(s.height.abs() < f32::EPSILON && !s.height.is_sign_negative());
+        }
+        other => panic!("expected NodeSummary for removed banner, got {other:?}"),
+    }
+
+    let json_text = format_diff_json(&report).expect("json format");
+    assert!(!json_text.contains("-0.0"));
+    let parsed: DiffReport = serde_json::from_str(&json_text).expect("valid diff report json");
+    assert_eq!(parsed, report);
+
+    let ansi = format_diff_ansi(&report);
+    assert!(ansi.contains("+ [added] source:dashboard.footer:"));
+    assert!(ansi.contains("- [removed] source:dashboard.banner:"));
+    assert!(ansi.contains("\"name\":\"Footer\""));
+    assert!(ansi.contains("\"name\":\"Banner\""));
+
+    let md = format_diff_markdown(&report);
+    assert!(md.contains("| added | `source:dashboard.footer` | `-` | `-` |"));
+    assert!(md.contains("| removed | `source:dashboard.banner` | `-` |"));
+}
+
+#[test]
+fn diff_emits_complete_page_summary_for_added_and_removed_pages() {
+    let mut base = sample_base_document();
+    let mut archive = make_node(
+        "archive",
+        Some("archive"),
+        NodeKind::Frame,
+        "Archive Root",
+        None,
+        1280.0,
+        720.0,
+    );
+    archive.is_artboard = true;
+    archive.order_key = "a0".to_owned();
+    base.pages.push(PageMeta {
+        id: NodeId::new("page-old"),
+        name: "Archive".to_owned(),
+        background: Some(ColorRgba {
+            r: -0.0,
+            g: 0.25,
+            b: 0.75,
+            a: 1.0,
+        }),
+        root_children: vec![archive.id.clone()],
+    });
+    base.nodes.insert(archive.id.clone(), archive);
+
+    let mut head = sample_base_document();
+    let mut settings = make_node(
+        "settings",
+        Some("settings"),
+        NodeKind::Frame,
+        "Settings Root",
+        None,
+        1440.0,
+        900.0,
+    );
+    settings.is_artboard = true;
+    settings.order_key = "a0".to_owned();
+    head.pages.push(PageMeta {
+        id: NodeId::new("page-2"),
+        name: "Settings".to_owned(),
+        background: Some(ColorRgba {
+            r: -0.0,
+            g: 0.5,
+            b: 1.0,
+            a: 1.0,
+        }),
+        root_children: vec![settings.id.clone()],
+    });
+    head.nodes.insert(settings.id.clone(), settings);
+
+    let report = diff_documents(&base, &head);
+    let added = report
+        .changes
+        .iter()
+        .find(|c| c.kind == DiffKind::Added && c.node_id == "page:page-2")
+        .expect("added page change");
+    assert!(added.property.is_none());
+    assert!(added.before.is_none());
+    match &added.after {
+        Some(DiffValue::PageSummary(ps)) => {
+            assert_eq!(ps.id, "page-2");
+            assert_eq!(ps.name, "Settings");
+            let bg = ps.background.expect("added page background");
+            assert!(bg.r.abs() < f32::EPSILON && !bg.r.is_sign_negative());
+            assert!((bg.g - 0.5).abs() < f32::EPSILON);
+            assert!((bg.b - 1.0).abs() < f32::EPSILON);
+            assert!((bg.a - 1.0).abs() < f32::EPSILON);
+            assert_eq!(ps.root_children, vec!["source:settings".to_owned()]);
+        }
+        other => panic!("expected PageSummary for added page, got {other:?}"),
+    }
+
+    let removed = report
+        .changes
+        .iter()
+        .find(|c| c.kind == DiffKind::Removed && c.node_id == "page:page-old")
+        .expect("removed page change");
+    assert!(removed.property.is_none());
+    assert!(removed.after.is_none());
+    match &removed.before {
+        Some(DiffValue::PageSummary(ps)) => {
+            assert_eq!(ps.id, "page-old");
+            assert_eq!(ps.name, "Archive");
+            let bg = ps.background.expect("removed page background");
+            assert!(bg.r.abs() < f32::EPSILON && !bg.r.is_sign_negative());
+            assert!((bg.g - 0.25).abs() < f32::EPSILON);
+            assert!((bg.b - 0.75).abs() < f32::EPSILON);
+            assert!((bg.a - 1.0).abs() < f32::EPSILON);
+            assert_eq!(ps.root_children, vec!["source:archive".to_owned()]);
+        }
+        other => panic!("expected PageSummary for removed page, got {other:?}"),
+    }
+
+    let json_text = format_diff_json(&report).expect("json format");
+    assert!(!json_text.contains("-0.0"));
+    let parsed: DiffReport = serde_json::from_str(&json_text).expect("valid diff report json");
+    assert_eq!(parsed, report);
+
+    let ansi = format_diff_ansi(&report);
+    assert!(ansi.contains("+ [added] page:page-2:"));
+    assert!(ansi.contains("- [removed] page:page-old:"));
+    assert!(ansi.contains("\"name\":\"Settings\""));
+    assert!(ansi.contains("\"name\":\"Archive\""));
+
+    let md = format_diff_markdown(&report);
+    assert!(md.contains("| added | `page:page-2` | `-` | `-` |"));
+    assert!(md.contains("| removed | `page:page-old` | `-` |"));
+}
+
+#[test]
+fn diff_change_normalize_clears_negative_zero_across_all_diff_value_variants() {
+    let mut scalar_change = DiffChange {
+        kind: DiffKind::PropertyChanged,
+        node_id: "node:n".to_owned(),
+        property: Some("x".to_owned()),
+        before: Some(DiffValue::Float(-0.0)),
+        after: Some(DiffValue::Property(PropertyValue::Float(-0.0))),
+    };
+    assert!(
+        serde_json::to_string(&scalar_change)
+            .expect("serialize raw scalar change")
+            .contains("-0.0")
+    );
+    scalar_change.normalize();
+    match &scalar_change.before {
+        Some(DiffValue::Float(f)) => assert!(f.abs() < f64::EPSILON && !f.is_sign_negative()),
+        other => panic!("expected normalized Float, got {other:?}"),
+    }
+    match &scalar_change.after {
+        Some(DiffValue::Property(PropertyValue::Float(f))) => {
+            assert!(f.abs() < f64::EPSILON && !f.is_sign_negative());
+        }
+        other => panic!("expected normalized Property Float, got {other:?}"),
+    }
+    assert!(
+        !serde_json::to_string(&scalar_change)
+            .expect("serialize normalized scalar change")
+            .contains("-0.0")
+    );
+
+    let mut summary_change = DiffChange {
+        kind: DiffKind::Added,
+        node_id: "page:page-2".to_owned(),
+        property: None,
+        before: Some(DiffValue::NodeSummary(Box::new(NodeSummary {
+            id: "n".to_owned(),
+            source_id: Some("n".to_owned()),
+            kind: NodeKind::Frame,
+            is_artboard: false,
+            name: "N".to_owned(),
+            parent: None,
+            width: -0.0,
+            height: -0.0,
+        }))),
+        after: Some(DiffValue::PageSummary(Box::new(PageSummary {
+            id: "page-2".to_owned(),
+            name: "P2".to_owned(),
+            background: Some(ColorRgba {
+                r: -0.0,
+                g: -0.0,
+                b: -0.0,
+                a: 1.0,
+            }),
+            root_children: Vec::new(),
+        }))),
+    };
+    assert!(
+        serde_json::to_string(&summary_change)
+            .expect("serialize raw summary change")
+            .contains("-0.0")
+    );
+    summary_change.normalize();
+    match &summary_change.before {
+        Some(DiffValue::NodeSummary(s)) => {
+            assert!(s.width.abs() < f32::EPSILON && !s.width.is_sign_negative());
+            assert!(s.height.abs() < f32::EPSILON && !s.height.is_sign_negative());
+        }
+        other => panic!("expected normalized NodeSummary, got {other:?}"),
+    }
+    match &summary_change.after {
+        Some(DiffValue::PageSummary(ps)) => {
+            let bg = ps.background.expect("background");
+            assert!(bg.r.abs() < f32::EPSILON && !bg.r.is_sign_negative());
+            assert!(bg.g.abs() < f32::EPSILON && !bg.g.is_sign_negative());
+            assert!(bg.b.abs() < f32::EPSILON && !bg.b.is_sign_negative());
+            assert!((bg.a - 1.0).abs() < f32::EPSILON);
+        }
+        other => panic!("expected normalized PageSummary, got {other:?}"),
+    }
+    assert!(
+        !serde_json::to_string(&summary_change)
+            .expect("serialize normalized summary change")
+            .contains("-0.0")
+    );
+}
+
+#[test]
+fn diff_summaries_preserve_sorted_widened_keys_and_reject_lossy_coercion() {
+    let base = sample_base_document();
+    let mut head = base.clone();
+    let mut badge = make_node(
+        "badge",
+        Some("dashboard.badge"),
+        NodeKind::Rectangle,
+        "Badge",
+        Some("dashboard"),
+        0.1_f32,
+        48.0_f32,
+    );
+    badge.order_key = "a2".to_owned();
+    head.nodes
+        .get_mut(&NodeId::new("dashboard"))
+        .expect("dashboard")
+        .children
+        .push(badge.id.clone());
+    head.nodes.insert(badge.id.clone(), badge);
+    head.pages.push(PageMeta {
+        id: NodeId::new("page-2"),
+        name: "Details".to_owned(),
+        background: Some(ColorRgba {
+            r: 0.1_f32,
+            g: 0.5_f32,
+            b: 1.0_f32,
+            a: 1.0_f32,
+        }),
+        root_children: Vec::new(),
+    });
+
+    let report = diff_documents(&base, &head);
+    let expected_node = r#"{"height":48.0,"id":"badge","is_artboard":false,"kind":"Rectangle","name":"Badge","parent":"dashboard","source_id":"dashboard.badge","width":0.10000000149011612}"#;
+    let expected_page = r#"{"background":{"a":1.0,"b":1.0,"g":0.5,"r":0.10000000149011612},"id":"page-2","name":"Details","root_children":[]}"#;
+
+    let json_text = format_diff_json(&report).expect("json format");
+    let compact_json: String = json_text.chars().filter(|c| !c.is_whitespace()).collect();
+    assert!(compact_json.contains(expected_node), "json: {json_text}");
+    assert!(compact_json.contains(expected_page), "json: {json_text}");
+    let parsed: DiffReport = serde_json::from_str(&json_text).expect("round-trip diff report");
+    assert_eq!(parsed, report);
+
+    let ansi = format_diff_ansi(&report);
+    assert!(ansi.contains(expected_node), "ansi: {ansi}");
+    assert!(ansi.contains(expected_page), "ansi: {ansi}");
+
+    let md = format_diff_markdown(&report);
+    assert!(md.contains(expected_node), "md: {md}");
+    assert!(md.contains(expected_page), "md: {md}");
+
+    let tuple_dv =
+        DiffValue::from_serializable(&("p2", "Details", None::<()>, Vec::<String>::new()));
+    let array_dv: DiffValue =
+        serde_json::from_str(r#"["p2","Details",null,[]]"#).expect("de array");
+    assert!(matches!(
+        tuple_dv,
+        DiffValue::Property(PropertyValue::Array(_))
+    ));
+    assert_eq!(array_dv, tuple_dv);
+
+    let missing_bg_json = r#"{"id":"p2","name":"Details","root_children":[]}"#;
+    let missing_bg_prop: PropertyValue = serde_json::from_str(missing_bg_json).expect("prop");
+    let missing_bg_ser = DiffValue::from_serializable(&missing_bg_prop);
+    let missing_bg_de: DiffValue = serde_json::from_str(missing_bg_json).expect("de missing bg");
+    assert!(matches!(
+        missing_bg_ser,
+        DiffValue::Property(PropertyValue::Object(ref m)) if !m.contains_key("background")
+    ));
+    assert_eq!(missing_bg_de, missing_bg_ser);
+
+    let missing_node_opt =
+        r#"{"height":48.0,"id":"n1","is_artboard":false,"kind":"Frame","name":"N","width":100.0}"#;
+    let missing_node_prop: PropertyValue = serde_json::from_str(missing_node_opt).expect("prop");
+    let missing_node_ser = DiffValue::from_serializable(&missing_node_prop);
+    let missing_node_de: DiffValue =
+        serde_json::from_str(missing_node_opt).expect("de missing node opt");
+    assert!(matches!(
+        missing_node_ser,
+        DiffValue::Property(PropertyValue::Object(ref m))
+            if !m.contains_key("source_id") && !m.contains_key("parent")
+    ));
+    assert_eq!(missing_node_de, missing_node_ser);
+
+    let hi_node_json = r#"{"height":48.0,"id":"n1","is_artboard":false,"kind":"Frame","name":"N","parent":null,"source_id":null,"width":0.1234567890123456}"#;
+    let hi_node_prop: PropertyValue = serde_json::from_str(hi_node_json).expect("prop");
+    let hi_node_ser = DiffValue::from_serializable(&hi_node_prop);
+    let hi_node_de: DiffValue = serde_json::from_str(hi_node_json).expect("de hi node");
+    assert!(matches!(
+        hi_node_ser,
+        DiffValue::Property(PropertyValue::Object(ref m))
+            if m.get("width") == Some(&PropertyValue::Float(0.1234567890123456))
+    ));
+    assert_eq!(hi_node_de, hi_node_ser);
+
+    let hi_page_json = r#"{"background":{"a":1.0,"b":1.0,"g":0.5,"r":0.1234567890123456},"id":"p2","name":"Details","root_children":[]}"#;
+    let hi_page_prop: PropertyValue = serde_json::from_str(hi_page_json).expect("prop");
+    let hi_page_ser = DiffValue::from_serializable(&hi_page_prop);
+    let hi_page_de: DiffValue = serde_json::from_str(hi_page_json).expect("de hi page");
+    assert!(matches!(
+        hi_page_ser,
+        DiffValue::Property(PropertyValue::Object(_))
+    ));
+    assert_eq!(hi_page_de, hi_page_ser);
+    assert_eq!(
+        serde_json::to_string(&hi_page_de).expect("ser hi page"),
+        hi_page_json
+    );
+
+    let ulp_node_json = r#"{"height":48.0,"id":"n1","is_artboard":false,"kind":"Frame","name":"N","parent":null,"source_id":null,"width":1.0000000000000002}"#;
+    let ulp_node_de: DiffValue = serde_json::from_str(ulp_node_json).expect("de 1-ulp node");
+    assert!(matches!(
+        ulp_node_de,
+        DiffValue::Property(PropertyValue::Object(_))
+    ));
+    assert_eq!(
+        serde_json::to_string(&ulp_node_de).expect("re-ser 1-ulp node"),
+        ulp_node_json
+    );
+
+    let int_dv = DiffValue::Int(1);
+    let int_json = serde_json::to_string(&int_dv).expect("ser int");
+    let int_de: DiffValue = serde_json::from_str(&int_json).expect("de int");
+    assert_eq!(int_de, DiffValue::Int(1));
+    let u32_dv = DiffValue::from_serializable(&1u32);
+    assert_eq!(u32_dv, DiffValue::Int(1));
+    let u32_de: DiffValue =
+        serde_json::from_str(&serde_json::to_string(&u32_dv).expect("ser u32 dv"))
+            .expect("de u32 dv");
+    assert_eq!(u32_de, DiffValue::Int(1));
 }

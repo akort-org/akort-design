@@ -53,31 +53,6 @@ pub fn normalize_f64(v: f64) -> f64 {
     if v == 0.0 { 0.0 } else { v }
 }
 
-pub(crate) fn normalize_json_value(v: &mut serde_json::Value) {
-    match v {
-        serde_json::Value::Number(n) => {
-            if let Some(f) = n.as_f64()
-                && f == 0.0
-                && f.is_sign_negative()
-                && let Some(pos_zero) = serde_json::Number::from_f64(0.0)
-            {
-                *n = pos_zero;
-            }
-        }
-        serde_json::Value::Array(items) => {
-            for item in items {
-                normalize_json_value(item);
-            }
-        }
-        serde_json::Value::Object(map) => {
-            for val in map.values_mut() {
-                normalize_json_value(val);
-            }
-        }
-        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::String(_) => {}
-    }
-}
-
 pub fn is_valid_source_id(s: &str) -> bool {
     if s.is_empty() {
         return false;

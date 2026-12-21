@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ir::{
     AkDesignDocument, DocumentColorProfile, NodeId, NodeRecord, PaintKind, SourceId, VariableValue,
-    normalize_f32, normalize_json_value,
+    normalize_f32,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -43,29 +43,6 @@ pub fn stable_node_key(node: &NodeRecord) -> MergeEntityKey {
         Some(sid) => MergeEntityKey::Source(sid.clone()),
         None => MergeEntityKey::RawNode(node.id.clone()),
     }
-}
-
-pub(crate) fn to_normalized_json<T: Serialize>(value: &T) -> serde_json::Value {
-    let mut json = serde_json::to_string(value)
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s))
-        .unwrap_or(serde_json::Value::Null);
-    normalize_json_value(&mut json);
-    json
-}
-
-pub(crate) fn node_summary_json(node: &NodeRecord) -> serde_json::Value {
-    let mut val = serde_json::json!({
-        "id": node.id.as_str(),
-        "source_id": node.source_id.as_ref().map(SourceId::as_str),
-        "kind": node.kind,
-        "is_artboard": node.is_artboard,
-        "name": node.name,
-        "parent": node.parent.as_ref().map(NodeId::as_str),
-        "width": normalize_f32(node.width),
-        "height": normalize_f32(node.height),
-    });
-    normalize_json_value(&mut val);
-    val
 }
 
 fn format_f32_compact(v: f32) -> String {

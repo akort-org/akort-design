@@ -3,8 +3,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Serialize;
 
 use super::DocIndex;
-use crate::ir::{AkDesignDocument, DiffChange, DiffKind, NodeRecord, PageMeta, VariableCollection};
-use crate::vcs::{MergeEntityKey, node_summary_json, to_normalized_json};
+use crate::ir::{
+    AkDesignDocument, DiffChange, DiffKind, DiffValue, NodeRecord, NodeSummary, PageMeta,
+    PageSummary, VariableCollection,
+};
+use crate::vcs::MergeEntityKey;
+
+#[derive(Serialize)]
+struct SiblingOrderDiff<'a> {
+    index: Option<usize>,
+    order_key: &'a str,
+}
 
 fn push_change(changes: &mut Vec<DiffChange>, mut change: DiffChange) {
     change.normalize();
@@ -25,25 +34,27 @@ pub(super) fn push_prop_change<T: PartialEq + Serialize>(
                 kind: DiffKind::PropertyChanged,
                 node_id: node_id.to_owned(),
                 property: Some(property.to_owned()),
-                before: Some(to_normalized_json(before)),
-                after: Some(to_normalized_json(after)),
+                before: Some(DiffValue::from_serializable(before)),
+                after: Some(DiffValue::from_serializable(after)),
             },
         );
     }
 }
 
-fn page_summary_json(page: &PageMeta, idx: &DocIndex<'_>) -> serde_json::Value {
+fn page_summary(page: &PageMeta, idx: &DocIndex<'_>) -> DiffValue {
     let roots: Vec<String> = page
         .root_children
         .iter()
         .map(|id| idx.resolve_node_ref(id).to_string())
         .collect();
-    to_normalized_json(&serde_json::json!({
-        "id": page.id.as_str(),
-        "name": page.name,
-        "background": page.background,
-        "root_children": roots,
-    }))
+    let mut summary = PageSummary {
+        id: page.id.as_str().to_owned(),
+        name: page.name.clone(),
+        background: page.background,
+        root_children: roots,
+    };
+    summary.normalize();
+    DiffValue::from(summary)
 }
 
 fn common_subsequence_reordered<T: Ord>(base: &[T], head: &[T]) -> bool {
@@ -71,7 +82,7 @@ pub(super) fn diff_page_entry(
                 node_id: target,
                 property: None,
                 before: None,
-                after: Some(page_summary_json(hp, head_idx)),
+                after: Some(page_summary(hp, head_idx)),
             },
         ),
         (Some(bp), None) => push_change(
@@ -80,7 +91,7 @@ pub(super) fn diff_page_entry(
                 kind: DiffKind::Removed,
                 node_id: target,
                 property: None,
-                before: Some(page_summary_json(bp, base_idx)),
+                before: Some(page_summary(bp, base_idx)),
                 after: None,
             },
         ),
@@ -92,8 +103,8 @@ pub(super) fn diff_page_entry(
                         kind: DiffKind::Renamed,
                         node_id: target.clone(),
                         property: Some("name".to_owned()),
-                        before: Some(to_normalized_json(&bp.name)),
-                        after: Some(to_normalized_json(&hp.name)),
+                        before: Some(DiffValue::from_serializable(&bp.name)),
+                        after: Some(DiffValue::from_serializable(&hp.name)),
                     },
                 );
             }
@@ -124,8 +135,8 @@ pub(super) fn diff_page_entry(
                         kind: DiffKind::Reordered,
                         node_id: target,
                         property: Some("root_children".to_owned()),
-                        before: Some(to_normalized_json(&b_root_labels)),
-                        after: Some(to_normalized_json(&h_root_labels)),
+                        before: Some(DiffValue::from_serializable(&b_root_labels)),
+                        after: Some(DiffValue::from_serializable(&h_root_labels)),
                     },
                 );
             }
@@ -171,8 +182,8 @@ pub(super) fn diff_pages(
                 kind: DiffKind::Reordered,
                 node_id: "document".to_owned(),
                 property: Some("pages".to_owned()),
-                before: Some(to_normalized_json(&base_page_order)),
-                after: Some(to_normalized_json(&head_page_order)),
+                before: Some(DiffValue::from_serializable(&base_page_order)),
+                after: Some(DiffValue::from_serializable(&head_page_order)),
             },
         );
     }
@@ -214,8 +225,8 @@ fn diff_node_pair(
                 kind: DiffKind::Reparented,
                 node_id: key.to_owned(),
                 property: Some("parent".to_owned()),
-                before: Some(to_normalized_json(&b_parent)),
-                after: Some(to_normalized_json(&h_parent)),
+                before: Some(DiffValue::from_serializable(&b_parent)),
+                after: Some(DiffValue::from_serializable(&h_parent)),
             },
         );
     } else {
@@ -228,13 +239,13 @@ fn diff_node_pair(
                     kind: DiffKind::Reordered,
                     node_id: key.to_owned(),
                     property: Some("order".to_owned()),
-                    before: Some(serde_json::json!({
-                        "index": b_pos,
-                        "order_key": b.order_key,
+                    before: Some(DiffValue::from_serializable(&SiblingOrderDiff {
+                        index: b_pos,
+                        order_key: &b.order_key,
                     })),
-                    after: Some(serde_json::json!({
-                        "index": h_pos,
-                        "order_key": h.order_key,
+                    after: Some(DiffValue::from_serializable(&SiblingOrderDiff {
+                        index: h_pos,
+                        order_key: &h.order_key,
                     })),
                 },
             );
@@ -248,8 +259,8 @@ fn diff_node_pair(
                 kind: DiffKind::Renamed,
                 node_id: key.to_owned(),
                 property: Some("name".to_owned()),
-                before: Some(to_normalized_json(&b.name)),
-                after: Some(to_normalized_json(&h.name)),
+                before: Some(DiffValue::from_serializable(&b.name)),
+                after: Some(DiffValue::from_serializable(&h.name)),
             },
         );
     }
@@ -413,8 +424,8 @@ fn diff_collection_pair(
                 kind: DiffKind::TokenChanged,
                 node_id: col_target.clone(),
                 property: Some("default_mode".to_owned()),
-                before: Some(to_normalized_json(&b_col.default_mode)),
-                after: Some(to_normalized_json(&h_col.default_mode)),
+                before: Some(DiffValue::from_serializable(&b_col.default_mode)),
+                after: Some(DiffValue::from_serializable(&h_col.default_mode)),
             },
         );
     }
@@ -425,8 +436,8 @@ fn diff_collection_pair(
                 kind: DiffKind::TokenChanged,
                 node_id: col_target,
                 property: Some("modes".to_owned()),
-                before: Some(to_normalized_json(&b_col.modes)),
-                after: Some(to_normalized_json(&h_col.modes)),
+                before: Some(DiffValue::from_serializable(&b_col.modes)),
+                after: Some(DiffValue::from_serializable(&h_col.modes)),
             },
         );
     }
@@ -446,7 +457,7 @@ fn diff_collection_pair(
                     node_id: token_target,
                     property: Some("variable".to_owned()),
                     before: None,
-                    after: Some(to_normalized_json(hv)),
+                    after: Some(DiffValue::from_serializable(hv)),
                 },
             ),
             (Some(bv), None) => push_change(
@@ -455,7 +466,7 @@ fn diff_collection_pair(
                     kind: DiffKind::TokenChanged,
                     node_id: token_target,
                     property: Some("variable".to_owned()),
-                    before: Some(to_normalized_json(bv)),
+                    before: Some(DiffValue::from_serializable(bv)),
                     after: None,
                 },
             ),
@@ -467,8 +478,8 @@ fn diff_collection_pair(
                             kind: DiffKind::TokenChanged,
                             node_id: token_target.clone(),
                             property: Some("var_type".to_owned()),
-                            before: Some(to_normalized_json(&bv.var_type)),
-                            after: Some(to_normalized_json(&hv.var_type)),
+                            before: Some(DiffValue::from_serializable(&bv.var_type)),
+                            after: Some(DiffValue::from_serializable(&hv.var_type)),
                         },
                     );
                 }
@@ -479,8 +490,8 @@ fn diff_collection_pair(
                             kind: DiffKind::TokenChanged,
                             node_id: token_target.clone(),
                             property: Some("description".to_owned()),
-                            before: Some(to_normalized_json(&bv.description)),
-                            after: Some(to_normalized_json(&hv.description)),
+                            before: Some(DiffValue::from_serializable(&bv.description)),
+                            after: Some(DiffValue::from_serializable(&hv.description)),
                         },
                     );
                 }
@@ -499,8 +510,8 @@ fn diff_collection_pair(
                                 kind: DiffKind::TokenChanged,
                                 node_id: token_target.clone(),
                                 property: Some(format!("mode.{mode}")),
-                                before: b_val.map(to_normalized_json),
-                                after: h_val.map(to_normalized_json),
+                                before: b_val.map(DiffValue::from_serializable),
+                                after: h_val.map(DiffValue::from_serializable),
                             },
                         );
                     }
@@ -531,7 +542,7 @@ pub(super) fn diff_tokens_and_styles(
                     node_id: target,
                     property: Some("collection".to_owned()),
                     before: None,
-                    after: Some(to_normalized_json(hc)),
+                    after: Some(DiffValue::from_serializable(hc)),
                 },
             ),
             (Some(bc), None) => push_change(
@@ -540,7 +551,7 @@ pub(super) fn diff_tokens_and_styles(
                     kind: DiffKind::TokenChanged,
                     node_id: target,
                     property: Some("collection".to_owned()),
-                    before: Some(to_normalized_json(bc)),
+                    before: Some(DiffValue::from_serializable(bc)),
                     after: None,
                 },
             ),
@@ -560,7 +571,7 @@ pub(super) fn diff_tokens_and_styles(
                     node_id: target,
                     property: Some("style".to_owned()),
                     before: None,
-                    after: Some(to_normalized_json(hs)),
+                    after: Some(DiffValue::from_serializable(hs)),
                 },
             ),
             (Some(bs), None) => push_change(
@@ -569,7 +580,7 @@ pub(super) fn diff_tokens_and_styles(
                     kind: DiffKind::TokenChanged,
                     node_id: target,
                     property: Some("style".to_owned()),
-                    before: Some(to_normalized_json(bs)),
+                    before: Some(DiffValue::from_serializable(bs)),
                     after: None,
                 },
             ),
@@ -581,8 +592,8 @@ pub(super) fn diff_tokens_and_styles(
                             kind: DiffKind::TokenChanged,
                             node_id: target.clone(),
                             property: Some("name".to_owned()),
-                            before: Some(to_normalized_json(&bs.name)),
-                            after: Some(to_normalized_json(&hs.name)),
+                            before: Some(DiffValue::from_serializable(&bs.name)),
+                            after: Some(DiffValue::from_serializable(&hs.name)),
                         },
                     );
                 }
@@ -593,8 +604,8 @@ pub(super) fn diff_tokens_and_styles(
                             kind: DiffKind::TokenChanged,
                             node_id: target.clone(),
                             property: Some("kind".to_owned()),
-                            before: Some(to_normalized_json(&bs.kind)),
-                            after: Some(to_normalized_json(&hs.kind)),
+                            before: Some(DiffValue::from_serializable(&bs.kind)),
+                            after: Some(DiffValue::from_serializable(&hs.kind)),
                         },
                     );
                 }
@@ -605,8 +616,8 @@ pub(super) fn diff_tokens_and_styles(
                             kind: DiffKind::TokenChanged,
                             node_id: target.clone(),
                             property: Some("paints".to_owned()),
-                            before: Some(to_normalized_json(&bs.paints)),
-                            after: Some(to_normalized_json(&hs.paints)),
+                            before: Some(DiffValue::from_serializable(&bs.paints)),
+                            after: Some(DiffValue::from_serializable(&hs.paints)),
                         },
                     );
                 }
@@ -617,8 +628,8 @@ pub(super) fn diff_tokens_and_styles(
                             kind: DiffKind::TokenChanged,
                             node_id: target.clone(),
                             property: Some("text_style".to_owned()),
-                            before: Some(to_normalized_json(&bs.text_style)),
-                            after: Some(to_normalized_json(&hs.text_style)),
+                            before: Some(DiffValue::from_serializable(&bs.text_style)),
+                            after: Some(DiffValue::from_serializable(&hs.text_style)),
                         },
                     );
                 }
@@ -629,8 +640,8 @@ pub(super) fn diff_tokens_and_styles(
                             kind: DiffKind::TokenChanged,
                             node_id: target,
                             property: Some("effects".to_owned()),
-                            before: Some(to_normalized_json(&bs.effects)),
-                            after: Some(to_normalized_json(&hs.effects)),
+                            before: Some(DiffValue::from_serializable(&bs.effects)),
+                            after: Some(DiffValue::from_serializable(&hs.effects)),
                         },
                     );
                 }
@@ -660,7 +671,7 @@ pub(super) fn diff_code_connect(
                     node_id: target,
                     property: Some("entry".to_owned()),
                     before: None,
-                    after: Some(to_normalized_json(he)),
+                    after: Some(DiffValue::from_serializable(he)),
                 },
             ),
             (Some(be), None) => push_change(
@@ -669,7 +680,7 @@ pub(super) fn diff_code_connect(
                     kind: DiffKind::CodeConnectChanged,
                     node_id: target,
                     property: Some("entry".to_owned()),
-                    before: Some(to_normalized_json(be)),
+                    before: Some(DiffValue::from_serializable(be)),
                     after: None,
                 },
             ),
@@ -679,8 +690,8 @@ pub(super) fn diff_code_connect(
                     kind: DiffKind::CodeConnectChanged,
                     node_id: target,
                     property: Some("entry".to_owned()),
-                    before: Some(to_normalized_json(be)),
-                    after: Some(to_normalized_json(he)),
+                    before: Some(DiffValue::from_serializable(be)),
+                    after: Some(DiffValue::from_serializable(he)),
                 },
             ),
             _ => {}
@@ -704,7 +715,7 @@ pub(super) fn diff_node_entry(
                 node_id: key.to_string(),
                 property: None,
                 before: None,
-                after: Some(node_summary_json(hn)),
+                after: Some(DiffValue::from(NodeSummary::from_node(hn))),
             },
         ),
         (Some(bn), None) => push_change(
@@ -713,7 +724,7 @@ pub(super) fn diff_node_entry(
                 kind: DiffKind::Removed,
                 node_id: key.to_string(),
                 property: None,
-                before: Some(node_summary_json(bn)),
+                before: Some(DiffValue::from(NodeSummary::from_node(bn))),
                 after: None,
             },
         ),

@@ -15,9 +15,9 @@ pub use invariants::{validate_document_invariants, validate_document_invariants_
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::DesignResult;
-use crate::ir::{AkDesignDocument, NodeId, NodeKind, NodeRecord};
+use crate::ir::{AkDesignDocument, DiffValue, NodeId, NodeKind, NodeRecord, NodeSummary};
+use crate::vcs::MergeEntityKey;
 use crate::vcs::semantic_diff::collect_ambiguous_source_ids;
-use crate::vcs::{MergeEntityKey, node_summary_json};
 
 use conflict_values::{MergeState, break_reparent_cycles, merge_pages};
 use guid_reconcile::reconcile_wire_guids;
@@ -232,9 +232,9 @@ pub fn merge_scenes(
                     state.push_conflict(
                         key.to_string(),
                         "existence",
-                        serde_json::Value::Null,
-                        node_summary_json(on),
-                        node_summary_json(tn),
+                        DiffValue::Null,
+                        DiffValue::from(NodeSummary::from_node(on)),
+                        DiffValue::from(NodeSummary::from_node(tn)),
                     );
                 }
                 let op = ours_idx.parent_ref(on);
@@ -266,9 +266,9 @@ pub fn merge_scenes(
                     state.push_conflict(
                         key.to_string(),
                         "existence",
-                        node_summary_json(bn),
-                        node_summary_json(on),
-                        serde_json::Value::Null,
+                        DiffValue::from(NodeSummary::from_node(bn)),
+                        DiffValue::from(NodeSummary::from_node(on)),
+                        DiffValue::Null,
                     );
                     let bp = base_idx.parent_ref(bn);
                     let op = ours_idx.parent_ref(on);
@@ -300,9 +300,9 @@ pub fn merge_scenes(
                     state.push_conflict(
                         key.to_string(),
                         "existence",
-                        node_summary_json(bn),
-                        serde_json::Value::Null,
-                        node_summary_json(tn),
+                        DiffValue::from(NodeSummary::from_node(bn)),
+                        DiffValue::Null,
+                        DiffValue::from(NodeSummary::from_node(tn)),
                     );
                 }
             }
@@ -424,18 +424,18 @@ pub fn merge_scenes(
                 state.push_conflict(
                     dep_key.to_string(),
                     "existence",
-                    base_idx
-                        .by_key
-                        .get(&dep_key)
-                        .map_or(serde_json::Value::Null, |n| node_summary_json(n)),
-                    ours_idx
-                        .by_key
-                        .get(&dep_key)
-                        .map_or(serde_json::Value::Null, |n| node_summary_json(n)),
+                    base_idx.by_key.get(&dep_key).map_or(DiffValue::Null, |n| {
+                        DiffValue::from(NodeSummary::from_node(n))
+                    }),
+                    ours_idx.by_key.get(&dep_key).map_or(DiffValue::Null, |n| {
+                        DiffValue::from(NodeSummary::from_node(n))
+                    }),
                     theirs_idx
                         .by_key
                         .get(&dep_key)
-                        .map_or(serde_json::Value::Null, |n| node_summary_json(n)),
+                        .map_or(DiffValue::Null, |n| {
+                            DiffValue::from(NodeSummary::from_node(n))
+                        }),
                 );
             }
         }

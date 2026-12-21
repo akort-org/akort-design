@@ -258,7 +258,9 @@ const KNOWN_BLOB_INDEX_FIELDS: &[(&str, &str)] = &[
 fn is_numeric_blob_type(field: &KiwiField) -> bool {
     matches!(
         field.field_type,
-        Some(KiwiFieldType::Uint | KiwiFieldType::Int)
+        Some(
+            KiwiFieldType::Uint | KiwiFieldType::Int | KiwiFieldType::Uint64 | KiwiFieldType::Int64
+        )
     )
 }
 
@@ -268,13 +270,13 @@ fn is_known_blob_index_field(def_name: &str, field: &KiwiField) -> bool {
 }
 
 fn is_ambiguous_blob_numeric_field(def_name: &str, field: &KiwiField) -> bool {
-    matches!(
-        field.field_type,
-        Some(
-            KiwiFieldType::Uint | KiwiFieldType::Int | KiwiFieldType::Uint64 | KiwiFieldType::Int64
-        )
-    ) && !KNOWN_BLOB_INDEX_FIELDS.contains(&(def_name, field.name.as_str()))
-        && field.name.to_ascii_lowercase().contains("blob")
+    is_numeric_blob_type(field)
+        && !KNOWN_BLOB_INDEX_FIELDS.contains(&(def_name, field.name.as_str()))
+        && field
+            .name
+            .as_bytes()
+            .windows(4)
+            .any(|w| w.eq_ignore_ascii_case(b"blob"))
 }
 
 fn check_ambiguous_blob_scalar(
@@ -319,6 +321,30 @@ fn remap_blob_scalar(val: &mut KiwiValue, remap: &BTreeMap<u32, u32>) -> DesignR
                     .map_err(|_| codec(format!("remapped blob index {mapped} overflows i32")))?;
                 if *idx != mapped_i {
                     *idx = mapped_i;
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        KiwiValue::Uint64(idx) => {
+            if let Ok(u) = u32::try_from(*idx)
+                && let Some(&mapped) = remap.get(&u)
+            {
+                let mapped_u64 = u64::from(mapped);
+                if *idx != mapped_u64 {
+                    *idx = mapped_u64;
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        KiwiValue::Int64(idx) => {
+            if let Ok(u) = u32::try_from(*idx)
+                && let Some(&mapped) = remap.get(&u)
+            {
+                let mapped_i64 = i64::from(mapped);
+                if *idx != mapped_i64 {
+                    *idx = mapped_i64;
                     return Ok(true);
                 }
             }

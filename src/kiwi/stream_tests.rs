@@ -485,8 +485,8 @@ fn splicer_and_compose_enforce_peak_memory_budget() {
             sp.push_node_change_value(schema, &kv_nc((1, base + i), "CREATED", "FRAME", None))
                 .unwrap();
         }
-        for i in 0..32_u16 {
-            let mut payload = vec![tag; 4_096];
+        for i in 0..48_u16 {
+            let mut payload = vec![tag; 8_192];
             payload[1] = (i & 0xff) as u8;
             payload[2] = (i >> 8) as u8;
             sp.push_blob_payload(schema, &payload).unwrap();
@@ -494,12 +494,9 @@ fn splicer_and_compose_enforce_peak_memory_budget() {
         sp.finish_compact_store(schema, &limits).unwrap().0
     };
     let (dst_orig, src_merge) = (build_n(1, 10), build_n(100, 20));
-    let same_open_floor = DEFLATE_INFLATE_SCRATCH_BYTES
-        + dst_orig.message_uncompressed_len as usize
-        + src_merge.message_uncompressed_len as usize;
-    let same_encode_floor = DEFLATE_ENCODE_SCRATCH_BYTES
-        + dst_orig.message_uncompressed_len as usize
-        + src_merge.message_uncompressed_len as usize;
+    let combined_raw =
+        dst_orig.message_uncompressed_len as usize + src_merge.message_uncompressed_len as usize;
+    let same_open_floor = DEFLATE_INFLATE_SCRATCH_BYTES + combined_raw;
     let probe = RequestMemoryBudget::default();
     let mut dst_probe = dst_orig.clone();
     compose_wire_stores(
@@ -513,8 +510,23 @@ fn splicer_and_compose_enforce_peak_memory_budget() {
     )
     .unwrap();
     assert_eq!(probe.current_bytes(), 0);
-    assert!(probe.peak_bytes() > same_open_floor + 4096);
-    assert!(probe.peak_bytes() > same_encode_floor);
+    // Final compression holds `out_msg (~combined_raw) + DEFLATE_ENCODE_SCRATCH_BYTES + compressed_out`.
+    // Staging holds `dst_raw + src_raw + splicer buffers (~combined_raw) + work maps`.
+    // Because combined_raw (~786 KiB) >> DEFLATE_ENCODE_SCRATCH_BYTES (384 KiB), peak MUST
+    // exceed the compression-phase ceiling by at least combined_raw / 4 (~196 KiB), proving
+    // splicer staging buffers themselves are actively charged.
+    let compression_phase_ceiling = DEFLATE_ENCODE_SCRATCH_BYTES
+        + dst_probe.message_uncompressed_len as usize
+        + dst_probe.message_deflated.len()
+        + 64 * 1024;
+    assert!(probe.peak_bytes() > same_open_floor + combined_raw / 2);
+    assert!(
+        probe.peak_bytes() > compression_phase_ceiling + combined_raw / 4,
+        "peak {} must exceed compression ceiling {} + staging margin (combined_raw={})",
+        probe.peak_bytes(),
+        compression_phase_ceiling,
+        combined_raw
+    );
     let tight_merge = RequestMemoryBudget::new(probe.peak_bytes() - 1);
     let mut dst_tight = dst_orig.clone();
     assert_peak_err(compose_wire_stores(

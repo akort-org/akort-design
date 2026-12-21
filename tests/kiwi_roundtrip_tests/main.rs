@@ -10,3 +10,4 @@ mod regressions_b;
 mod text_layout;
 mod variables_styles;
 mod wire_schema;
+mod zstd_preflight_budgets;

@@ -4,13 +4,22 @@ use akort_design::error::{DesignError, DesignResult};
 use akort_design::fs::FileDigest;
 use akort_design::ir::{
     AkDesignDocument, AssetSnapshot, AssetStore, CodeConnectEntry, CodeConnectLabel, ColorRgba,
-    DocumentColorProfile, EditPlan, ModuleKind, NodeId, NodeKind, NodeRecord, PageMeta, Paint,
-    PaintKind, ParsedModule, PreservedFigData, ProjectManifest, RawBlobRef, SharedStyle,
-    SharedStyleKind, SizingMode, SourceId, SplitProject, TextData, Transform2D, UseDecl,
-    VariableBindings, VariableCollection, VariableDef, VariableMode, VariableType, VariableValue,
-    WireGuid,
+    CompactWireStore, DocumentColorProfile, EditPlan, ModuleKind, NodeId, NodeKind, NodeRecord,
+    PageMeta, Paint, PaintKind, ParsedModule, PreservedFigData, ProjectManifest, PropertyValue,
+    RawBlobRef, RawWireField, SharedStyle, SharedStyleKind, SizingMode, SourceId, SplitProject,
+    TextData, Transform2D, UseDecl, VariableBindings, VariableCollection, VariableDef,
+    VariableMode, VariableType, VariableValue, WireGuid,
 };
+use akort_design::kiwi::{
+    KiwiSchema, KiwiValue, WireMessageSplicer, WireStoreReader, decode_binary_schema,
+    decode_field_exact_with_limits, default_fig_schema, encode_field_with_budget, kiwi_to_property,
+    property_to_kiwi_for_field,
+};
+use akort_design::limits::{DesignLimits, RequestMemoryBudget};
 use akort_design::traits::DesignFormatter;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use sha2::{Digest, Sha256};
 
 pub struct MockFormatter {
     pad_bytes: usize,
@@ -302,7 +311,7 @@ pub fn build_rich_document() -> (AkDesignDocument, AssetStore) {
         color_profile: DocumentColorProfile::Srgb,
         ..PreservedFigData::default()
     };
-    preserved.blobs.insert(
+    preserved.extra_blobs.insert(
         0,
         RawBlobRef {
             index: 0,
@@ -315,7 +324,12 @@ pub fn build_rich_document() -> (AkDesignDocument, AssetStore) {
         .insert(NodeId::new("screen.home"), WireGuid::new(3, 1));
     preserved.node_unmodeled_fields.insert(
         WireGuid::new(3, 1),
-        BTreeMap::from([("customFlag".to_owned(), serde_json::json!(true))]),
+        BTreeMap::from([(
+            "customFlag".to_owned(),
+            RawWireField {
+                kiwi_bytes: vec![1],
+            },
+        )]),
     );
     doc.preserved = Some(preserved.into());
 
@@ -424,4 +438,195 @@ pub fn minimal_f37_project_with_owner(
         },
         digests,
     )
+}
+
+pub fn build_wire_store_for_guids(guids: &[WireGuid]) -> CompactWireStore {
+    let schema = default_fig_schema();
+    let budget = RequestMemoryBudget::default();
+    let limits = DesignLimits::default();
+    let mut splicer = WireMessageSplicer::new(&budget).expect("wire splicer");
+    for &guid in guids {
+        let nc = KiwiValue::Object(BTreeMap::from([
+            (
+                "guid".to_owned(),
+                KiwiValue::Object(BTreeMap::from([
+                    ("sessionID".to_owned(), KiwiValue::Uint(guid.session_id)),
+                    ("localID".to_owned(), KiwiValue::Uint(guid.local_id)),
+                ])),
+            ),
+            ("phase".to_owned(), KiwiValue::enum_named("CREATED")),
+            ("type".to_owned(), KiwiValue::enum_named("FRAME")),
+        ]));
+        splicer
+            .push_node_change_value(schema, &nc)
+            .expect("push node change");
+    }
+    let (store, _res) = splicer
+        .finish_compact_store(schema, &limits)
+        .expect("finish compact wire store");
+    store
+}
+
+pub fn encode_node_change_field(
+    schema: &KiwiSchema,
+    field_name: &str,
+    value: &PropertyValue,
+) -> RawWireField {
+    let field = schema
+        .field_of("NodeChange", field_name)
+        .expect("NodeChange field");
+    let kv = property_to_kiwi_for_field(schema, field, value).expect("property to kiwi");
+    let budget = RequestMemoryBudget::default();
+    let (kiwi_bytes, _res) =
+        encode_field_with_budget(schema, field, &kv, &budget).expect("encode field");
+    RawWireField { kiwi_bytes }
+}
+
+pub fn read_preserved_nc_field(
+    preserved: &PreservedFigData,
+    wg: WireGuid,
+    field_name: &str,
+) -> Option<PropertyValue> {
+    let decoded_schema = (!preserved.schema_blob.is_empty())
+        .then(|| decode_binary_schema(&preserved.schema_blob).ok())
+        .flatten();
+    let schema = match decoded_schema.as_ref() {
+        Some(s) => s,
+        None => default_fig_schema(),
+    };
+    let budget = RequestMemoryBudget::default();
+    let limits = DesignLimits::default();
+    if let Some(raw_field) = preserved
+        .node_unmodeled_fields
+        .get(&wg)
+        .and_then(|m| m.get(field_name))
+    {
+        let field = schema.field_of("NodeChange", field_name)?;
+        let (kv, _res) =
+            decode_field_exact_with_limits(schema, field, &raw_field.kiwi_bytes, &budget, &limits)
+                .ok()?;
+        return Some(kiwi_to_property(&kv));
+    }
+    let reader = WireStoreReader::open(schema, &preserved.wire_store, &budget, &limits).ok()?;
+    let (nc, _res) = reader
+        .decode_primary_node_change(schema, &preserved.wire_store, wg, &budget, &limits)
+        .ok()??;
+    nc.field(field_name).map(kiwi_to_property)
+}
+
+pub fn read_preserved_blob_payload(preserved: &PreservedFigData, idx: u32) -> Option<Vec<u8>> {
+    let decoded_schema = (!preserved.schema_blob.is_empty())
+        .then(|| decode_binary_schema(&preserved.schema_blob).ok())
+        .flatten();
+    let schema = match decoded_schema.as_ref() {
+        Some(s) => s,
+        None => default_fig_schema(),
+    };
+    let budget = RequestMemoryBudget::default();
+    let limits = DesignLimits::default();
+    if preserved.wire_store.has_blob(idx) {
+        let reader = WireStoreReader::open(schema, &preserved.wire_store, &budget, &limits).ok()?;
+        return reader
+            .blob_payload(&preserved.wire_store, idx)
+            .ok()?
+            .map(|b| b.to_vec());
+    }
+    preserved
+        .extra_blobs
+        .get(&idx)
+        .and_then(|raw| BASE64_STANDARD.decode(&raw.bytes_b64).ok())
+}
+
+pub fn preserved_to_fa253fa_json(
+    sc: &PreservedFigData,
+    fallback_blob0: &[u8],
+    glass_wg: WireGuid,
+    export_settings_json: &serde_json::Value,
+    extra_glass_fields: &[(&str, serde_json::Value)],
+) -> Vec<u8> {
+    let decoded_schema = (!sc.schema_blob.is_empty())
+        .then(|| decode_binary_schema(&sc.schema_blob).ok())
+        .flatten();
+    let schema = match decoded_schema.as_ref() {
+        Some(s) => s,
+        None => default_fig_schema(),
+    };
+    let budget = RequestMemoryBudget::default();
+    let limits = DesignLimits::default();
+    let reader =
+        WireStoreReader::open(schema, &sc.wire_store, &budget, &limits).expect("wire reader");
+
+    let mut raw_nc_map = serde_json::Map::new();
+    for (&wg, slices) in &sc.wire_store.node_slices {
+        let mut decoded = Vec::with_capacity(slices.len());
+        for &slice in slices {
+            let (kv, _res) = reader
+                .decode_node_slice(schema, slice, &budget, &limits)
+                .expect("decode slice");
+            let mut val = serde_json::to_value(kiwi_to_property(&kv)).expect("prop to json");
+            if wg == glass_wg
+                && let Some(obj) = val.as_object_mut()
+            {
+                obj.remove("exportSettings");
+                for (k, v) in extra_glass_fields {
+                    obj.insert((*k).to_owned(), v.clone());
+                }
+            }
+            decoded.push(val);
+        }
+        let entry = if decoded.len() == 1 {
+            decoded.pop().expect("single slice")
+        } else {
+            serde_json::Value::Array(decoded)
+        };
+        raw_nc_map.insert(format!("{}:{}", wg.session_id, wg.local_id), entry);
+    }
+
+    let mut blobs_map = serde_json::Map::new();
+    if sc.wire_store.blob_count() > 0 {
+        for idx in 0..sc.wire_store.blob_count() as u32 {
+            let bytes = reader
+                .blob_payload(&sc.wire_store, idx)
+                .expect("blob payload")
+                .expect("blob present");
+            let blob_ref = RawBlobRef {
+                index: idx,
+                sha256: hex::encode(Sha256::digest(bytes)),
+                bytes_b64: BASE64_STANDARD.encode(bytes),
+            };
+            blobs_map.insert(
+                idx.to_string(),
+                serde_json::to_value(&blob_ref).expect("blob json"),
+            );
+        }
+    } else {
+        let blob_ref = RawBlobRef {
+            index: 0,
+            sha256: hex::encode(Sha256::digest(fallback_blob0)),
+            bytes_b64: BASE64_STANDARD.encode(fallback_blob0),
+        };
+        blobs_map.insert(
+            "0".to_owned(),
+            serde_json::to_value(&blob_ref).expect("blob0 json"),
+        );
+    }
+
+    let mut root = serde_json::to_value(sc).expect("sc to json");
+    let obj = root.as_object_mut().expect("sidecar root object");
+    obj.remove("wire_store");
+    obj.remove("extra_blobs");
+    obj.insert(
+        "raw_node_changes".to_owned(),
+        serde_json::Value::Object(raw_nc_map),
+    );
+    obj.insert("blobs".to_owned(), serde_json::Value::Object(blobs_map));
+    obj.insert(
+        "node_unmodeled_fields".to_owned(),
+        serde_json::json!({
+            format!("{}:{}", glass_wg.session_id, glass_wg.local_id): {
+                "exportSettings": export_settings_json,
+            }
+        }),
+    );
+    serde_json::to_vec_pretty(&root).expect("serialize legacy fa253fa sidecar")
 }

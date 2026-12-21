@@ -497,6 +497,8 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::slice::from_ref;
+
     use super::*;
     use crate::ir::{AkDesignDocument, PageMeta, PluginDataRecord, RawWireField, SourceId};
     use crate::kiwi::schema_table::{
@@ -579,11 +581,13 @@ mod tests {
         nc
     }
 
+    type ExtraNodeSpec<'a> = (&'a str, Option<&'a str>, &'a str, (u32, u32));
+
     fn build_doc_blobs(
         sc: &KiwiSchema,
         ncs: &[KiwiValue],
         blobs: &[KiwiValue],
-        extras: &[(&str, Option<&str>, &str, (u32, u32))],
+        extras: &[ExtraNodeSpec<'_>],
     ) -> AkDesignDocument {
         let (b, l) = (RequestMemoryBudget::default(), DesignLimits::default());
         let mut sp = WireMessageSplicer::new(&b).unwrap();
@@ -653,7 +657,7 @@ mod tests {
     fn build_doc(
         sc: &KiwiSchema,
         ncs: &[KiwiValue],
-        extras: &[(&str, Option<&str>, &str, (u32, u32))],
+        extras: &[ExtraNodeSpec<'_>],
     ) -> AkDesignDocument {
         build_doc_blobs(sc, ncs, &[], extras)
     }
@@ -716,8 +720,8 @@ mod tests {
         let mut src = dst.clone();
         add_str(&mut src, "NodeChange", "srcOnlyNote", 9999);
         let n1 = frame((1, 1), "n1", (0, 1));
-        let base = build_doc(&src, &[n1.clone()], &[]);
-        let ours = build_doc(&dst, &[n1.clone()], &[]);
+        let base = build_doc(&src, from_ref(&n1), &[]);
+        let ours = build_doc(&dst, from_ref(&n1), &[]);
         let t1 = with_str(n1, "srcOnlyNote", "cannot-drop");
         let t2 = with_str(frame((1, 2), "n2", (0, 1)), "srcOnlyNote", "new");
         let e2 = [("n2", None, "a1", (1, 2))];
@@ -741,8 +745,8 @@ mod tests {
         set_enum(&mut src, "NodeType", "ELLIPSE", 997);
         set_enum(&mut src, "NodeType", "ONLY_IN_SRC", dst_ellipse);
         let n1 = frame((1, 1), "n1", (0, 1));
-        let base = build_doc(&src, &[n1.clone()], &[]);
-        let ours = build_doc(&dst, &[n1.clone()], &[]);
+        let base = build_doc(&src, from_ref(&n1), &[]);
+        let ours = build_doc(&dst, from_ref(&n1), &[]);
         let e2 = [("n2", None, "a1", (1, 2))];
         let t_ok = build_doc(&src, &[n1.clone(), frame((1, 2), "n2", (0, 1))], &e2);
         let m_ok = run_merge(&base, &ours, &t_ok);
@@ -765,7 +769,7 @@ mod tests {
     fn guid_remint_binary_merge_drops_stale_records_without_corrupting_survivors() {
         let sc = default_fig_schema();
         let n1 = frame((1, 1), "n1", (0, 1));
-        let base = build_doc(sc, &[n1.clone()], &[]);
+        let base = build_doc(sc, from_ref(&n1), &[]);
         let eo = [("ours-box", None, "a1", (1, 50))];
         let ours = build_doc(sc, &[n1.clone(), frame((1, 50), "ours-box", (0, 1))], &eo);
         let et = [
@@ -796,7 +800,7 @@ mod tests {
     fn duplicate_guid_and_removed_tombstone_preserve_global_order() {
         let sc = default_fig_schema();
         let n1 = frame((1, 1), "n1", (0, 1));
-        let base = build_doc(sc, &[n1.clone()], &[]);
+        let base = build_doc(sc, from_ref(&n1), &[]);
         let ours_ncs = [
             n1.clone(),
             frame((1, 2), "tmp", (0, 1)),
@@ -874,8 +878,8 @@ mod tests {
         add_str(&mut src, "NodeChange", "srcNote", 9999);
         add_str(&mut src, "NodeChange", "srcSide", 9998);
         let n1 = frame((1, 1), "n1", (0, 1));
-        let base = build_doc(&src, &[n1.clone()], &[]);
-        let mut ours = build_doc(&dst, &[n1.clone()], &[]);
+        let base = build_doc(&src, from_ref(&n1), &[]);
+        let mut ours = build_doc(&dst, from_ref(&n1), &[]);
         let rec = PluginDataRecord {
             plugin_id: "p".into(),
             key: "k".into(),
@@ -911,7 +915,7 @@ mod tests {
         add_str(&mut src2, "NodeChange", "other", 9997);
         let m3 = run_merge(
             &base,
-            &build_doc(&dst, &[n1.clone()], &[]),
+            &build_doc(&dst, from_ref(&n1), &[]),
             &build_doc(&src2, &[n1], &[]),
         );
         assert!(has_c(&m3, "preserved:schema", "preserved.wire_schema"));
@@ -925,9 +929,9 @@ mod tests {
         add_str(&mut src, "Blob", "srcBlobTag", 9);
         let (n1, b0) = (frame((1, 1), "n1", (0, 1)), bare_blob(b"same"));
         let tagged = with_str(b0.clone(), "srcBlobTag", "meta");
-        let b_src = build_doc_blobs(&src, &[n1.clone()], &[b0.clone()], &[]);
-        let o_dst = build_doc_blobs(&dst, &[n1.clone()], &[b0.clone()], &[]);
-        let t_src = build_doc_blobs(&src, &[n1.clone()], &[b0.clone(), tagged], &[]);
+        let b_src = build_doc_blobs(&src, from_ref(&n1), from_ref(&b0), &[]);
+        let o_dst = build_doc_blobs(&dst, from_ref(&n1), from_ref(&b0), &[]);
+        let t_src = build_doc_blobs(&src, from_ref(&n1), &[b0.clone(), tagged], &[]);
         assert!(has_c(
             &run_merge(&b_src, &o_dst, &t_src),
             "blob:1",

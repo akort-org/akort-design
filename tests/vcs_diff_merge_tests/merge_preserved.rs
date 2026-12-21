@@ -1,37 +1,192 @@
 use std::collections::BTreeMap;
 
 use akort_design::ir::{
-    DerivedTextSnapshot, DocumentColorProfile, NodeId, NodeKind, PageMeta, PreservedFigData,
-    VectorData, WireGuid,
+    AkDesignDocument, CompactWireStore, DerivedTextData, DerivedTextGlyph, DocumentColorProfile,
+    NodeId, NodeKind, PreservedFigData, RawWireField, VectorData, WireGuid,
 };
-use akort_design::vcs::{merge_scenes, validate_document_invariants};
+use akort_design::kiwi::{
+    KiwiSchema, KiwiValue, WireMessageSplicer, decode_message_exact_with_limits,
+    default_fig_schema, encode_binary_schema, encode_field_with_budget, encode_message_with_budget,
+};
+use akort_design::limits::{DesignLimits, RequestMemoryBudget};
+use akort_design::vcs::{MergeResult, merge_scenes, validate_document_invariants};
 
 use crate::common::{make_node, plugin_rec, raw_blob, sample_base_document};
 
-#[test]
-fn merge_two_sided_preserves_fig_data_envelope() {
+pub(crate) fn wg(session_id: u32, local_id: u32) -> WireGuid {
+    WireGuid::new(session_id, local_id)
+}
+
+fn kv_obj<const N: usize>(entries: [(&str, KiwiValue); N]) -> KiwiValue {
+    KiwiValue::Object(
+        entries
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v))
+            .collect(),
+    )
+}
+
+pub(crate) fn kv_nc(
+    guid: (u32, u32),
+    phase: &str,
+    kind: &str,
+    name: &str,
+    parent: (u32, u32),
+) -> KiwiValue {
+    let g = |s, l| {
+        kv_obj([
+            ("sessionID", KiwiValue::Uint(s)),
+            ("localID", KiwiValue::Uint(l)),
+        ])
+    };
+    kv_obj([
+        ("guid", g(guid.0, guid.1)),
+        ("phase", KiwiValue::enum_named(phase)),
+        ("type", KiwiValue::enum_named(kind)),
+        ("name", KiwiValue::String(name.to_owned())),
+        (
+            "parentIndex",
+            kv_obj([
+                ("guid", g(parent.0, parent.1)),
+                ("position", KiwiValue::String("a0".to_owned())),
+            ]),
+        ),
+    ])
+}
+
+pub(crate) fn kv_frame(guid: (u32, u32), name: &str, parent: (u32, u32)) -> KiwiValue {
+    kv_nc(guid, "CREATED", "FRAME", name, parent)
+}
+
+pub(crate) fn build_wire_store(schema: &KiwiSchema, ncs: &[KiwiValue]) -> CompactWireStore {
+    let (budget, limits) = (RequestMemoryBudget::default(), DesignLimits::default());
+    let mut splicer = WireMessageSplicer::new(&budget).expect("splicer");
+    for nc in ncs {
+        splicer.push_node_change_value(schema, nc).expect("push nc");
+    }
+    splicer
+        .finish_compact_store(schema, &limits)
+        .expect("finish")
+        .0
+}
+
+fn raw_vector_data_field(schema: &KiwiSchema, blob_idx: u32) -> RawWireField {
+    let budget = RequestMemoryBudget::default();
+    let field = schema
+        .field_of("NodeChange", "vectorData")
+        .expect("vectorData");
+    let (kiwi_bytes, res) = encode_field_with_budget(
+        schema,
+        field,
+        &kv_obj([("vectorNetworkBlob", KiwiValue::Uint(blob_idx))]),
+        &budget,
+    )
+    .expect("encode vectorData");
+    drop(res);
+    RawWireField { kiwi_bytes }
+}
+
+fn make_derived_text_data(schema: &KiwiSchema, commands_blob: u32) -> DerivedTextData {
+    let budget = RequestMemoryBudget::default();
+    let dt_val = kv_obj([(
+        "glyphs",
+        KiwiValue::Array(vec![kv_obj([(
+            "commandsBlob",
+            KiwiValue::Uint(commands_blob),
+        )])]),
+    )]);
+    let (raw_kiwi_bytes, res) =
+        encode_message_with_budget(schema, "DerivedTextData", &dt_val, &budget)
+            .expect("encode DerivedTextData");
+    drop(res);
+    DerivedTextData {
+        glyphs: vec![DerivedTextGlyph {
+            commands_blob,
+            ..Default::default()
+        }],
+        glyph_blobs: vec![commands_blob],
+        raw_kiwi_bytes,
+    }
+}
+
+fn base_with_extra_blob(version: u32, sha: &str, b64: &str) -> AkDesignDocument {
     let mut base = sample_base_document();
     base.preserved = Some(
         PreservedFigData {
-            schema_blob: vec![0x10, 0x20, 0x30],
+            schema_blob: encode_binary_schema(default_fig_schema()).expect("encode schema"),
+            container_version: version,
+            color_profile: DocumentColorProfile::Srgb,
+            extra_blobs: BTreeMap::from([(0, raw_blob(0, sha, b64))]),
+            ..PreservedFigData::default()
+        }
+        .into(),
+    );
+    base
+}
+
+fn add_vector_child(
+    doc: &mut AkDesignDocument,
+    id: &str,
+    src_id: &str,
+    name: &str,
+    order_key: &str,
+    guid: Option<WireGuid>,
+    vector: VectorData,
+) {
+    let mut node = make_node(
+        id,
+        Some(src_id),
+        NodeKind::Vector,
+        name,
+        Some("body"),
+        48.0,
+        48.0,
+    );
+    node.order_key = order_key.to_owned();
+    node.wire_guid = guid;
+    node.vector = Some(vector);
+    doc.nodes
+        .get_mut(&NodeId::new("body"))
+        .expect("body")
+        .children
+        .push(node.id.clone());
+    doc.nodes.insert(node.id.clone(), node);
+}
+
+fn extra_sha(preserved: &PreservedFigData, idx: u32) -> Option<&str> {
+    preserved.extra_blobs.get(&idx).map(|b| b.sha256.as_str())
+}
+
+pub(crate) fn has_conflict(merged: &MergeResult, node_id: &str, property: &str) -> bool {
+    merged
+        .conflicts
+        .iter()
+        .any(|c| c.node_id == node_id && c.property == property)
+}
+
+#[test]
+fn merge_two_sided_preserves_fig_data_envelope() {
+    let schema = default_fig_schema();
+    let schema_blob = encode_binary_schema(schema).expect("encode schema");
+    let nc_dash = kv_frame((1, 1), "Dashboard", (0, 1));
+    let nc_header = kv_frame((1, 2), "Header", (1, 1));
+    let nc_body = kv_frame((1, 3), "Body", (1, 1));
+    let nc_title = kv_nc((1, 4), "CREATED", "TEXT", "Title", (1, 2));
+
+    let mut base = sample_base_document();
+    base.preserved = Some(
+        PreservedFigData {
+            schema_blob: schema_blob.clone(),
             container_version: 21,
             color_profile: DocumentColorProfile::Srgb,
-            blobs: BTreeMap::from([(0, raw_blob(0, "sha-base-blob", "AQID"))]),
-            asset_wire_to_sha256: BTreeMap::from([(
-                "wire-base".to_owned(),
-                "sha-asset-base".to_owned(),
-            )]),
-            preserved_videos: BTreeMap::from([(
-                "video-base".to_owned(),
-                "sha-video-base".to_owned(),
-            )]),
+            wire_store: build_wire_store(schema, &[nc_dash.clone(), nc_title.clone()]),
+            extra_blobs: BTreeMap::from([(0, raw_blob(0, "sha-base-blob", "AQID"))]),
+            asset_wire_to_sha256: BTreeMap::from([("wire-base".into(), "sha-asset-base".into())]),
+            preserved_videos: BTreeMap::from([("video-base".into(), "sha-video-base".into())]),
             plugin_data: BTreeMap::from([
+                (wg(1, 1), vec![plugin_rec("akort", "base_key", "base_val")]),
                 (
-                    WireGuid::new(1, 1),
-                    vec![plugin_rec("akort", "base_key", "base_val")],
-                ),
-                (
-                    WireGuid::new(1, 4),
+                    wg(1, 4),
                     vec![
                         plugin_rec("akort", "tag", "first"),
                         plugin_rec("akort", "tag", "second"),
@@ -39,68 +194,80 @@ fn merge_two_sided_preserves_fig_data_envelope() {
                 ),
             ]),
             shared_plugin_data: BTreeMap::from([(
-                WireGuid::new(1, 1),
+                wg(1, 1),
                 BTreeMap::from([(
-                    "ns.base".to_owned(),
-                    BTreeMap::from([("k0".to_owned(), "v0".to_owned())]),
+                    "ns.base".into(),
+                    BTreeMap::from([("k0".into(), "v0".into())]),
                 )]),
             )]),
-            raw_node_changes: BTreeMap::from([
-                (
-                    WireGuid::new(1, 1),
-                    serde_json::json!({"name": "Dashboard"}),
-                ),
-                (WireGuid::new(1, 4), serde_json::json!({"name": "Title"})),
-            ]),
             source_to_wire: BTreeMap::from([
-                (NodeId::new("page-1"), WireGuid::new(0, 1)),
-                (NodeId::new("dashboard"), WireGuid::new(1, 1)),
-                (NodeId::new("header"), WireGuid::new(1, 2)),
-                (NodeId::new("body"), WireGuid::new(1, 3)),
-                (NodeId::new("title"), WireGuid::new(1, 4)),
+                (NodeId::new("page-1"), wg(0, 1)),
+                (NodeId::new("dashboard"), wg(1, 1)),
+                (NodeId::new("header"), wg(1, 2)),
+                (NodeId::new("body"), wg(1, 3)),
+                (NodeId::new("title"), wg(1, 4)),
             ]),
             baseline_node_digests: BTreeMap::from([(
                 NodeId::new("dashboard"),
-                "digest-dash".to_owned(),
+                "digest-dash".into(),
             )]),
             ..PreservedFigData::default()
         }
         .into(),
     );
 
+    let add_side = |doc: &mut AkDesignDocument,
+                    blob_idx: u32,
+                    tag: &str,
+                    b64: &str,
+                    guid: WireGuid,
+                    ns_k: &str,
+                    ns_v: &str,
+                    extra_nc: KiwiValue| {
+        let p = doc.preserved.as_mut().expect("preserved");
+        p.extra_blobs.insert(
+            blob_idx,
+            raw_blob(blob_idx, &format!("sha-{tag}-blob"), b64),
+        );
+        p.asset_wire_to_sha256
+            .insert(format!("wire-{tag}"), format!("sha-asset-{tag}"));
+        p.preserved_videos
+            .insert(format!("video-{tag}"), format!("sha-video-{tag}"));
+        p.plugin_data.entry(wg(1, 1)).or_default().push(plugin_rec(
+            "akort",
+            &format!("{tag}_shared_key"),
+            &format!("{tag}_shared_val"),
+        ));
+        p.plugin_data.insert(
+            guid,
+            vec![plugin_rec(
+                "akort",
+                &format!("{tag}_key"),
+                &format!("{tag}_val"),
+            )],
+        );
+        p.shared_plugin_data.entry(wg(1, 1)).or_default().insert(
+            format!("ns.{tag}"),
+            BTreeMap::from([(ns_k.into(), ns_v.into())]),
+        );
+        p.wire_store = build_wire_store(schema, &[nc_dash.clone(), nc_title.clone(), extra_nc]);
+    };
+
     let mut ours = base.clone();
     ours.nodes
         .get_mut(&NodeId::new("header"))
         .expect("header")
         .width = 1280.0;
-    let ours_p = ours.preserved.as_mut().expect("ours preserved");
-    ours_p.blobs.insert(1, raw_blob(1, "sha-ours-blob", "BAUG"));
-    ours_p
-        .asset_wire_to_sha256
-        .insert("wire-ours".to_owned(), "sha-asset-ours".to_owned());
-    ours_p
-        .preserved_videos
-        .insert("video-ours".to_owned(), "sha-video-ours".to_owned());
-    ours_p
-        .plugin_data
-        .entry(WireGuid::new(1, 1))
-        .or_default()
-        .push(plugin_rec("akort", "ours_shared_key", "ours_shared_val"));
-    ours_p.plugin_data.insert(
-        WireGuid::new(1, 2),
-        vec![plugin_rec("akort", "ours_key", "ours_val")],
+    add_side(
+        &mut ours,
+        1,
+        "ours",
+        "BAUG",
+        wg(1, 2),
+        "k1",
+        "v1",
+        nc_header,
     );
-    ours_p
-        .shared_plugin_data
-        .entry(WireGuid::new(1, 1))
-        .or_default()
-        .insert(
-            "ns.ours".to_owned(),
-            BTreeMap::from([("k1".to_owned(), "v1".to_owned())]),
-        );
-    ours_p
-        .raw_node_changes
-        .insert(WireGuid::new(1, 2), serde_json::json!({"name": "Header"}));
 
     let mut theirs = base.clone();
     theirs
@@ -108,159 +275,103 @@ fn merge_two_sided_preserves_fig_data_envelope() {
         .get_mut(&NodeId::new("body"))
         .expect("body")
         .name = "Main Content".to_owned();
-    let theirs_p = theirs.preserved.as_mut().expect("theirs preserved");
-    theirs_p
-        .blobs
-        .insert(2, raw_blob(2, "sha-theirs-blob", "BwgJ"));
-    theirs_p
-        .asset_wire_to_sha256
-        .insert("wire-theirs".to_owned(), "sha-asset-theirs".to_owned());
-    theirs_p
-        .preserved_videos
-        .insert("video-theirs".to_owned(), "sha-video-theirs".to_owned());
-    theirs_p
-        .plugin_data
-        .entry(WireGuid::new(1, 1))
-        .or_default()
-        .push(plugin_rec(
-            "akort",
-            "theirs_shared_key",
-            "theirs_shared_val",
-        ));
-    theirs_p.plugin_data.insert(
-        WireGuid::new(1, 3),
-        vec![plugin_rec("akort", "theirs_key", "theirs_val")],
+    add_side(
+        &mut theirs,
+        2,
+        "theirs",
+        "BwgJ",
+        wg(1, 3),
+        "k2",
+        "v2",
+        nc_body,
     );
-    theirs_p
-        .shared_plugin_data
-        .entry(WireGuid::new(1, 1))
-        .or_default()
-        .insert(
-            "ns.theirs".to_owned(),
-            BTreeMap::from([("k2".to_owned(), "v2".to_owned())]),
-        );
-    theirs_p
-        .raw_node_changes
-        .insert(WireGuid::new(1, 3), serde_json::json!({"name": "Body"}));
 
     let merged = merge_scenes(&base, &ours, &theirs).expect("two-sided merge must succeed");
     assert!(merged.conflicts.is_empty());
     validate_document_invariants(&merged.document).expect("merged doc must satisfy invariants");
 
-    let preserved = merged
+    let p = merged
         .document
         .preserved
         .as_ref()
-        .expect("two-sided clean merge must retain PreservedFigData");
-    assert_eq!(preserved.schema_blob, vec![0x10, 0x20, 0x30]);
-    assert_eq!(preserved.container_version, 21);
-    assert!(preserved.blobs.contains_key(&0));
-    assert!(preserved.blobs.contains_key(&1));
-    assert!(preserved.blobs.contains_key(&2));
+        .expect("preserved retained");
+    fn get_str<'a>(m: &'a BTreeMap<String, String>, k: &str) -> Option<&'a str> {
+        m.get(k).map(String::as_str)
+    }
+    assert_eq!(p.schema_blob, schema_blob);
+    assert_eq!(p.container_version, 21);
+    assert!(p.has_blob(0) && p.has_blob(1) && p.has_blob(2));
     assert_eq!(
-        preserved
-            .asset_wire_to_sha256
-            .get("wire-base")
-            .map(String::as_str),
+        get_str(&p.asset_wire_to_sha256, "wire-base"),
         Some("sha-asset-base")
     );
     assert_eq!(
-        preserved
-            .asset_wire_to_sha256
-            .get("wire-ours")
-            .map(String::as_str),
+        get_str(&p.asset_wire_to_sha256, "wire-ours"),
         Some("sha-asset-ours")
     );
     assert_eq!(
-        preserved
-            .asset_wire_to_sha256
-            .get("wire-theirs")
-            .map(String::as_str),
+        get_str(&p.asset_wire_to_sha256, "wire-theirs"),
         Some("sha-asset-theirs")
     );
     assert_eq!(
-        preserved
-            .preserved_videos
-            .get("video-base")
-            .map(String::as_str),
+        get_str(&p.preserved_videos, "video-base"),
         Some("sha-video-base")
     );
     assert_eq!(
-        preserved
-            .preserved_videos
-            .get("video-ours")
-            .map(String::as_str),
+        get_str(&p.preserved_videos, "video-ours"),
         Some("sha-video-ours")
     );
     assert_eq!(
-        preserved
-            .preserved_videos
-            .get("video-theirs")
-            .map(String::as_str),
+        get_str(&p.preserved_videos, "video-theirs"),
         Some("sha-video-theirs")
     );
-    assert!(preserved.plugin_data.contains_key(&WireGuid::new(1, 1)));
-    assert!(preserved.plugin_data.contains_key(&WireGuid::new(1, 2)));
-    assert!(preserved.plugin_data.contains_key(&WireGuid::new(1, 3)));
-    let dash_plugins = preserved
-        .plugin_data
-        .get(&WireGuid::new(1, 1))
-        .expect("dashboard plugin_data");
+
+    let dash_plugins = p.plugin_data.get(&wg(1, 1)).expect("dashboard plugin_data");
     assert!(
         dash_plugins
             .iter()
-            .any(|r| r.plugin_id == "akort" && r.key == "base_key" && r.value == "base_val")
+            .any(|r| r.key == "base_key" && r.value == "base_val")
     );
-    assert!(dash_plugins.iter().any(|r| {
-        r.plugin_id == "akort" && r.key == "ours_shared_key" && r.value == "ours_shared_val"
-    }));
-    assert!(dash_plugins.iter().any(|r| {
-        r.plugin_id == "akort" && r.key == "theirs_shared_key" && r.value == "theirs_shared_val"
-    }));
-    let shared_ns = preserved
+    assert!(
+        dash_plugins
+            .iter()
+            .any(|r| r.key == "ours_shared_key" && r.value == "ours_shared_val")
+    );
+    assert!(
+        dash_plugins
+            .iter()
+            .any(|r| r.key == "theirs_shared_key" && r.value == "theirs_shared_val")
+    );
+    assert!(p.plugin_data.contains_key(&wg(1, 2)) && p.plugin_data.contains_key(&wg(1, 3)));
+    let shared_ns = p
         .shared_plugin_data
-        .get(&WireGuid::new(1, 1))
-        .expect("shared_plugin_data for dashboard");
-    assert!(shared_ns.contains_key("ns.base"));
-    assert!(shared_ns.contains_key("ns.ours"));
-    assert!(shared_ns.contains_key("ns.theirs"));
+        .get(&wg(1, 1))
+        .expect("shared_plugin_data");
+    assert!(
+        shared_ns.contains_key("ns.base")
+            && shared_ns.contains_key("ns.ours")
+            && shared_ns.contains_key("ns.theirs")
+    );
     // Untouched identical plugin_data with repeated keys must be preserved verbatim.
-    let title_plugins = preserved
-        .plugin_data
-        .get(&WireGuid::new(1, 4))
-        .expect("title plugin_data");
+    let title_plugins = p.plugin_data.get(&wg(1, 4)).expect("title plugin_data");
     assert_eq!(title_plugins.len(), 2);
-    assert_eq!(title_plugins[0].value, "first");
-    assert_eq!(title_plugins[1].value, "second");
+    assert_eq!(
+        (
+            title_plugins[0].value.as_str(),
+            title_plugins[1].value.as_str()
+        ),
+        ("first", "second")
+    );
 
-    // Stale raw_node_changes on 1:1 must be invalidated after two-sided sidecar merge, while untouched/single-sided nodes keep theirs.
-    assert!(
-        !preserved
-            .raw_node_changes
-            .contains_key(&WireGuid::new(1, 1))
-    );
-    assert!(
-        preserved
-            .raw_node_changes
-            .contains_key(&WireGuid::new(1, 2))
-    );
-    assert!(
-        preserved
-            .raw_node_changes
-            .contains_key(&WireGuid::new(1, 3))
-    );
-    assert!(
-        preserved
-            .raw_node_changes
-            .contains_key(&WireGuid::new(1, 4))
+    // Stale wire slice on 1:1 must be dropped after two-sided sidecar merge; untouched/single-sided stay.
+    assert!(!p.has_wire_node(wg(1, 1)));
+    assert!(p.has_wire_node(wg(1, 2)) && p.has_wire_node(wg(1, 3)) && p.has_wire_node(wg(1, 4)));
+    assert_eq!(
+        p.source_to_wire.get(&NodeId::new("page-1")),
+        Some(&wg(0, 1))
     );
     assert_eq!(
-        preserved.source_to_wire.get(&NodeId::new("page-1")),
-        Some(&WireGuid::new(0, 1))
-    );
-    assert_eq!(
-        preserved
-            .baseline_node_digests
+        p.baseline_node_digests
             .get(&NodeId::new("dashboard"))
             .map(String::as_str),
         Some("digest-dash")
@@ -269,82 +380,51 @@ fn merge_two_sided_preserves_fig_data_envelope() {
 
 #[test]
 fn merge_reconciles_colliding_blob_indices_across_branches() {
-    let mut base = sample_base_document();
-    base.preserved = Some(
-        PreservedFigData {
-            schema_blob: vec![1, 2, 3],
-            container_version: 21,
-            color_profile: DocumentColorProfile::Srgb,
-            blobs: BTreeMap::from([(0, raw_blob(0, "sha-base-0", "AAAA"))]),
-            ..PreservedFigData::default()
-        }
-        .into(),
-    );
+    let schema = default_fig_schema();
+    let base = base_with_extra_blob(21, "sha-base-0", "AAAA");
 
     let mut ours = base.clone();
-    let mut vec_ours = make_node(
+    add_vector_child(
+        &mut ours,
         "vec-ours",
-        Some("dashboard.vec-ours"),
-        NodeKind::Vector,
+        "dashboard.vec-ours",
         "Ours Vector",
-        Some("body"),
-        48.0,
-        48.0,
+        "a0",
+        None,
+        VectorData {
+            network_blob_index: Some(1),
+            fill_geometry_blobs: vec![1],
+            ..VectorData::default()
+        },
     );
-    vec_ours.order_key = "a0".to_owned();
-    vec_ours.vector = Some(VectorData {
-        network_blob_index: Some(1),
-        fill_geometry_blobs: vec![1],
-        ..VectorData::default()
-    });
-    ours.nodes
-        .get_mut(&NodeId::new("body"))
-        .expect("body")
-        .children
-        .push(vec_ours.id.clone());
-    ours.nodes.insert(vec_ours.id.clone(), vec_ours);
     ours.preserved
         .as_mut()
-        .expect("ours preserved")
-        .blobs
+        .expect("ours")
+        .extra_blobs
         .insert(1, raw_blob(1, "sha-ours-blob-1", "T1VSUw=="));
 
     let mut theirs = base.clone();
-    let mut vec_theirs = make_node(
+    add_vector_child(
+        &mut theirs,
         "vec-theirs",
-        Some("dashboard.vec-theirs"),
-        NodeKind::Vector,
+        "dashboard.vec-theirs",
         "Theirs Vector",
-        Some("body"),
-        64.0,
-        64.0,
-    );
-    vec_theirs.order_key = "a1".to_owned();
-    vec_theirs.wire_guid = Some(WireGuid::new(1, 77));
-    vec_theirs.vector = Some(VectorData {
-        network_blob_index: Some(1),
-        fill_geometry_blobs: vec![1],
-        stroke_geometry_blobs: vec![1],
-        ..VectorData::default()
-    });
-    theirs
-        .nodes
-        .get_mut(&NodeId::new("body"))
-        .expect("body")
-        .children
-        .push(vec_theirs.id.clone());
-    theirs.nodes.insert(vec_theirs.id.clone(), vec_theirs);
-    let theirs_p = theirs.preserved.as_mut().expect("theirs preserved");
-    theirs_p
-        .blobs
-        .insert(1, raw_blob(1, "sha-theirs-blob-1", "VEhFSVJT"));
-    theirs_p.derived_text.insert(
-        WireGuid::new(1, 77),
-        DerivedTextSnapshot {
-            raw_json: serde_json::json!({ "glyphs": [{ "commandsBlob": 1 }] }),
-            glyph_blobs: vec![1],
+        "a1",
+        Some(wg(1, 77)),
+        VectorData {
+            network_blob_index: Some(1),
+            fill_geometry_blobs: vec![1],
+            stroke_geometry_blobs: vec![1],
+            ..VectorData::default()
         },
     );
+    let theirs_p = theirs.preserved.as_mut().expect("theirs");
+    theirs_p
+        .extra_blobs
+        .insert(1, raw_blob(1, "sha-theirs-blob-1", "VEhFSVJT"));
+    theirs_p
+        .derived_text
+        .insert(wg(1, 77), make_derived_text_data(schema, 1));
 
     let merged = merge_scenes(&base, &ours, &theirs).expect("blob collision merge must succeed");
     assert!(merged.conflicts.is_empty());
@@ -355,93 +435,68 @@ fn merge_reconciles_colliding_blob_indices_across_branches() {
         .preserved
         .as_ref()
         .expect("preserved retained");
-    assert_eq!(
-        preserved.blobs.get(&1).map(|b| b.sha256.as_str()),
-        Some("sha-ours-blob-1")
-    );
-    let theirs_vec_node = merged
-        .document
-        .nodes
-        .get(&NodeId::new("vec-theirs"))
-        .expect("vec-theirs");
-    let remapped_idx = theirs_vec_node
+    assert_eq!(extra_sha(preserved, 1), Some("sha-ours-blob-1"));
+    let vec_data = merged.document.nodes[&NodeId::new("vec-theirs")]
         .vector
         .as_ref()
-        .expect("vec-theirs vector")
+        .expect("vec-theirs vector");
+    let remapped = vec_data
         .network_blob_index
         .expect("remapped network_blob_index");
-    assert_ne!(remapped_idx, 1);
-    assert_eq!(
-        preserved
-            .blobs
-            .get(&remapped_idx)
-            .map(|b| b.sha256.as_str()),
-        Some("sha-theirs-blob-1")
-    );
-    assert_eq!(
-        theirs_vec_node
-            .vector
-            .as_ref()
-            .expect("vector")
-            .fill_geometry_blobs,
-        vec![remapped_idx]
-    );
-    assert_eq!(
-        theirs_vec_node
-            .vector
-            .as_ref()
-            .expect("vector")
-            .stroke_geometry_blobs,
-        vec![remapped_idx]
-    );
+    assert_ne!(remapped, 1);
+    assert_eq!(extra_sha(preserved, remapped), Some("sha-theirs-blob-1"));
+    assert_eq!(vec_data.fill_geometry_blobs, vec![remapped]);
+    assert_eq!(vec_data.stroke_geometry_blobs, vec![remapped]);
+
     let dt = preserved
         .derived_text
-        .get(&WireGuid::new(1, 77))
+        .get(&wg(1, 77))
         .expect("theirs derived_text");
-    assert_eq!(dt.glyph_blobs, vec![remapped_idx]);
+    assert_eq!(dt.glyph_blobs, vec![remapped]);
+    assert_eq!(dt.glyphs[0].commands_blob, remapped);
+    let (budget, limits) = (RequestMemoryBudget::default(), DesignLimits::default());
+    let (dec_dt, _res) = decode_message_exact_with_limits(
+        schema,
+        "DerivedTextData",
+        &dt.raw_kiwi_bytes,
+        &budget,
+        &limits,
+    )
+    .expect("decode remapped derived_text");
     assert_eq!(
-        dt.raw_json["glyphs"][0]["commandsBlob"],
-        serde_json::json!(remapped_idx)
+        dec_dt
+            .field("glyphs")
+            .and_then(KiwiValue::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(|g| g.field("commandsBlob"))
+            .and_then(KiwiValue::as_u32),
+        Some(remapped)
     );
 }
 
 #[test]
 fn merge_same_vector_colliding_blob_index_emits_conflict_and_preserves_both_blobs() {
-    let mut base = sample_base_document();
-    let mut shared_vec = make_node(
+    let schema = default_fig_schema();
+    let mut base = base_with_extra_blob(21, "sha-base-0", "AAAA");
+    add_vector_child(
+        &mut base,
         "shared-vec",
-        Some("dashboard.shared-vec"),
-        NodeKind::Vector,
+        "dashboard.shared-vec",
         "Shared Vector",
-        Some("body"),
-        48.0,
-        48.0,
+        "a0",
+        Some(wg(1, 88)),
+        VectorData {
+            network_blob_index: Some(0),
+            ..VectorData::default()
+        },
     );
-    shared_vec.order_key = "a0".to_owned();
-    shared_vec.wire_guid = Some(WireGuid::new(1, 88));
-    shared_vec.vector = Some(VectorData {
-        network_blob_index: Some(0),
-        ..VectorData::default()
-    });
-    base.nodes
-        .get_mut(&NodeId::new("body"))
-        .expect("body")
-        .children
-        .push(shared_vec.id.clone());
-    base.nodes.insert(shared_vec.id.clone(), shared_vec);
-    base.preserved = Some(
-        PreservedFigData {
-            schema_blob: vec![1, 2, 3],
-            container_version: 21,
-            color_profile: DocumentColorProfile::Srgb,
-            blobs: BTreeMap::from([(0, raw_blob(0, "sha-base-0", "AAAA"))]),
-            source_to_wire: BTreeMap::from([(NodeId::new("shared-vec"), WireGuid::new(1, 88))]),
-            ..PreservedFigData::default()
-        }
-        .into(),
-    );
+    base.preserved
+        .as_mut()
+        .expect("base")
+        .source_to_wire
+        .insert(NodeId::new("shared-vec"), wg(1, 88));
 
-    // Both branches edit the same vector to blob index 1 with DIFFERENT payloads.
+    let ours_raw_vd = raw_vector_data_field(schema, 1);
     let mut ours = base.clone();
     ours.nodes
         .get_mut(&NodeId::new("shared-vec"))
@@ -450,13 +505,13 @@ fn merge_same_vector_colliding_blob_index_emits_conflict_and_preserves_both_blob
         network_blob_index: Some(1),
         ..VectorData::default()
     });
-    let ours_p = ours.preserved.as_mut().expect("ours preserved");
+    let ours_p = ours.preserved.as_mut().expect("ours");
     ours_p
-        .blobs
+        .extra_blobs
         .insert(1, raw_blob(1, "sha-ours-1", "T1VSUw=="));
     ours_p.node_unmodeled_fields.insert(
-        WireGuid::new(1, 88),
-        BTreeMap::from([("commandsBlob".to_owned(), serde_json::json!(1))]),
+        wg(1, 88),
+        BTreeMap::from([("vectorData".to_owned(), ours_raw_vd.clone())]),
     );
 
     let mut theirs = base.clone();
@@ -468,285 +523,77 @@ fn merge_same_vector_colliding_blob_index_emits_conflict_and_preserves_both_blob
         network_blob_index: Some(1),
         ..VectorData::default()
     });
-    let theirs_p = theirs.preserved.as_mut().expect("theirs preserved");
-    theirs_p
-        .blobs
+    theirs
+        .preserved
+        .as_mut()
+        .expect("theirs")
+        .extra_blobs
         .insert(1, raw_blob(1, "sha-theirs-1", "VEhFSVJT"));
 
     let merged = merge_scenes(&base, &ours, &theirs).expect("merge returns conflict + both blobs");
     validate_document_invariants(&merged.document).expect("merged doc valid");
-
-    // Must detect a vector conflict (`1` vs remapped `2`) instead of silently treating them equal.
-    assert!(
-        merged
-            .conflicts
-            .iter()
-            .any(|c| c.node_id == "source:dashboard.shared-vec" && c.property == "vector")
-    );
+    assert!(has_conflict(
+        &merged,
+        "source:dashboard.shared-vec",
+        "vector"
+    ));
     let preserved = merged
         .document
         .preserved
         .as_ref()
         .expect("preserved retained");
-    assert_eq!(
-        preserved.blobs.get(&1).map(|b| b.sha256.as_str()),
-        Some("sha-ours-1")
-    );
-    assert_eq!(
-        preserved.blobs.get(&2).map(|b| b.sha256.as_str()),
-        Some("sha-theirs-1")
-    );
-    // Ours-only unmodeled field must stay at `1`, never rewritten to `theirs`'s `2`.
+    assert_eq!(extra_sha(preserved, 1), Some("sha-ours-1"));
+    assert_eq!(extra_sha(preserved, 2), Some("sha-theirs-1"));
+    // Ours-only unmodeled field must stay at blob 1, never rewritten to theirs's remapped blob 2.
     assert_eq!(
         preserved
             .node_unmodeled_fields
-            .get(&WireGuid::new(1, 88))
-            .and_then(|m| m.get("commandsBlob")),
-        Some(&serde_json::json!(1))
-    );
-}
-
-#[test]
-fn merge_remaps_non_colliding_branch_guids_and_colliding_page_guids() {
-    let mut base = sample_base_document();
-    base.nodes
-        .get_mut(&NodeId::new("dashboard"))
-        .expect("dashboard")
-        .wire_guid = Some(WireGuid::new(1, 1));
-    base.nodes
-        .get_mut(&NodeId::new("header"))
-        .expect("header")
-        .wire_guid = Some(WireGuid::new(1, 2));
-    base.preserved = Some(
-        PreservedFigData {
-            schema_blob: vec![7, 8, 9],
-            container_version: 21,
-            color_profile: DocumentColorProfile::Srgb,
-            source_to_wire: BTreeMap::from([
-                (NodeId::new("page-1"), WireGuid::new(0, 1)),
-                (NodeId::new("dashboard"), WireGuid::new(1, 1)),
-                (NodeId::new("header"), WireGuid::new(1, 2)),
-            ]),
-            raw_node_changes: BTreeMap::from([(
-                WireGuid::new(1, 1),
-                serde_json::json!({
-                    "guid": { "sessionID": 1, "localID": 1 },
-                    "parentIndex": { "guid": { "sessionID": 0, "localID": 1 }, "position": "a0" },
-                }),
-            )]),
-            ..PreservedFigData::default()
-        }
-        .into(),
-    );
-
-    // Ours adds page-ours with GUID 0:10 and keeps header at GUID 1:2.
-    let mut ours = base.clone();
-    ours.pages.push(PageMeta {
-        id: NodeId::new("page-ours"),
-        name: "Ours Page".to_owned(),
-        background: None,
-        root_children: Vec::new(),
-    });
-    let ours_p = ours.preserved.as_mut().expect("ours preserved");
-    ours_p
-        .source_to_wire
-        .insert(NodeId::new("page-ours"), WireGuid::new(0, 10));
-    ours_p.plugin_data.insert(
-        WireGuid::new(0, 10),
-        vec![plugin_rec("akort", "page_owner", "ours")],
-    );
-
-    // Theirs adds page-theirs (GUID 0:10) with a child carrying raw_node_changes pointing to 0:10, and renumbers header to 2:99.
-    let mut theirs = base.clone();
-    let mut theirs_child = make_node(
-        "theirs-page-child",
-        Some("theirs.page-child"),
-        NodeKind::Frame,
-        "Theirs Child",
-        None,
-        320.0,
-        200.0,
-    );
-    theirs_child.is_artboard = true;
-    theirs_child.order_key = "a0".to_owned();
-    theirs_child.wire_guid = Some(WireGuid::new(1, 60));
-    theirs.nodes.insert(theirs_child.id.clone(), theirs_child);
-    theirs.pages.push(PageMeta {
-        id: NodeId::new("page-theirs"),
-        name: "Theirs Page".to_owned(),
-        background: None,
-        root_children: vec![NodeId::new("theirs-page-child")],
-    });
-    theirs
-        .nodes
-        .get_mut(&NodeId::new("header"))
-        .expect("header")
-        .wire_guid = Some(WireGuid::new(2, 99));
-    let theirs_p = theirs.preserved.as_mut().expect("theirs preserved");
-    theirs_p
-        .source_to_wire
-        .insert(NodeId::new("page-theirs"), WireGuid::new(0, 10));
-    theirs_p
-        .source_to_wire
-        .insert(NodeId::new("theirs-page-child"), WireGuid::new(1, 60));
-    theirs_p
-        .source_to_wire
-        .insert(NodeId::new("header"), WireGuid::new(2, 99));
-    theirs_p.plugin_data.insert(
-        WireGuid::new(0, 10),
-        vec![plugin_rec("akort", "page_owner", "theirs")],
-    );
-    theirs_p.plugin_data.insert(
-        WireGuid::new(2, 99),
-        vec![plugin_rec("akort", "from_theirs", "merged_on_header")],
-    );
-    theirs_p.raw_node_changes.insert(
-        WireGuid::new(1, 60),
-        serde_json::json!({
-            "guid": { "sessionID": 1, "localID": 60 },
-            "parentIndex": { "guid": { "sessionID": 0, "localID": 10 }, "position": "a0" },
-        }),
-    );
-
-    let merged =
-        merge_scenes(&base, &ours, &theirs).expect("merge must reconcile branch & page guids");
-    assert!(merged.conflicts.is_empty());
-    validate_document_invariants(&merged.document).expect("merged doc valid");
-
-    let preserved = merged
-        .document
-        .preserved
-        .as_ref()
-        .expect("preserved retained");
-
-    // Non-colliding branch GUID 2:99 on theirs's `header` must merge its sidecars onto authoritative 1:2.
-    assert_eq!(
-        merged.document.nodes[&NodeId::new("header")].wire_guid,
-        Some(WireGuid::new(1, 2))
-    );
-    assert!(
-        preserved
-            .plugin_data
-            .get(&WireGuid::new(1, 2))
-            .is_some_and(|recs| recs
-                .iter()
-                .any(|r| r.key == "from_theirs" && r.value == "merged_on_header"))
-    );
-    assert!(!preserved.plugin_data.contains_key(&WireGuid::new(2, 99)));
-
-    // Colliding page GUIDs 0:10 on page-ours and page-theirs must be separated cleanly.
-    let g_ours = *preserved
-        .source_to_wire
-        .get(&NodeId::new("page-ours"))
-        .expect("page-ours guid");
-    let g_theirs = *preserved
-        .source_to_wire
-        .get(&NodeId::new("page-theirs"))
-        .expect("page-theirs guid");
-    assert_ne!(g_ours, g_theirs);
-    assert_eq!(
-        preserved
-            .plugin_data
-            .get(&g_ours)
-            .and_then(|v| v.first())
-            .map(|r| r.value.as_str()),
-        Some("ours")
-    );
-    assert_eq!(
-        preserved
-            .plugin_data
-            .get(&g_theirs)
-            .and_then(|v| v.first())
-            .map(|r| r.value.as_str()),
-        Some("theirs")
-    );
-
-    // Child's stale raw_node_changes referencing reminted page GUID 0:10 must be dropped; untouched dashboard raw_node_changes stays.
-    assert!(
-        merged
-            .document
-            .nodes
-            .contains_key(&NodeId::new("theirs-page-child"))
-    );
-    assert!(
-        !preserved
-            .raw_node_changes
-            .contains_key(&WireGuid::new(1, 60))
-    );
-    assert!(
-        preserved
-            .raw_node_changes
-            .contains_key(&WireGuid::new(1, 1))
+            .get(&wg(1, 88))
+            .and_then(|m| m.get("vectorData")),
+        Some(&ours_raw_vd)
     );
 }
 
 #[test]
 fn merge_incompatible_container_version_retains_premerged_blobs() {
-    let mut base = sample_base_document();
-    base.preserved = Some(
-        PreservedFigData {
-            schema_blob: vec![7, 8, 9],
-            container_version: 20,
-            color_profile: DocumentColorProfile::Srgb,
-            blobs: BTreeMap::from([(0, raw_blob(0, "sha-base-0", "QkFTRTA="))]),
-            ..PreservedFigData::default()
-        }
-        .into(),
-    );
+    let base = base_with_extra_blob(20, "sha-base-0", "QkFTRTA=");
 
     let mut ours = base.clone();
-    let mut vec_ours = make_node(
+    add_vector_child(
+        &mut ours,
         "vec-ours",
-        Some("dashboard.vec-ours"),
-        NodeKind::Vector,
+        "dashboard.vec-ours",
         "Ours Vector",
-        Some("body"),
-        24.0,
-        24.0,
+        "a0",
+        None,
+        VectorData {
+            network_blob_index: Some(1),
+            ..VectorData::default()
+        },
     );
-    vec_ours.order_key = "a0".to_owned();
-    vec_ours.vector = Some(VectorData {
-        network_blob_index: Some(1),
-        ..VectorData::default()
-    });
-    ours.nodes
-        .get_mut(&NodeId::new("body"))
-        .expect("body")
-        .children
-        .push(vec_ours.id.clone());
-    ours.nodes.insert(vec_ours.id.clone(), vec_ours);
-    let ours_p = ours.preserved.as_mut().expect("ours preserved");
+    let ours_p = ours.preserved.as_mut().expect("ours");
     ours_p.container_version = 21;
     ours_p
-        .blobs
+        .extra_blobs
         .insert(1, raw_blob(1, "sha-ours-1", "T1VSUzE="));
 
     let mut theirs = base.clone();
-    let mut vec_theirs = make_node(
+    add_vector_child(
+        &mut theirs,
         "vec-theirs",
-        Some("dashboard.vec-theirs"),
-        NodeKind::Vector,
+        "dashboard.vec-theirs",
         "Theirs Vector",
-        Some("body"),
-        24.0,
-        24.0,
+        "a1",
+        None,
+        VectorData {
+            network_blob_index: Some(1),
+            ..VectorData::default()
+        },
     );
-    vec_theirs.order_key = "a1".to_owned();
-    vec_theirs.vector = Some(VectorData {
-        network_blob_index: Some(1),
-        ..VectorData::default()
-    });
-    theirs
-        .nodes
-        .get_mut(&NodeId::new("body"))
-        .expect("body")
-        .children
-        .push(vec_theirs.id.clone());
-    theirs.nodes.insert(vec_theirs.id.clone(), vec_theirs);
-    let theirs_p = theirs.preserved.as_mut().expect("theirs preserved");
+    let theirs_p = theirs.preserved.as_mut().expect("theirs");
     theirs_p.container_version = 22;
     theirs_p
-        .blobs
+        .extra_blobs
         .insert(1, raw_blob(1, "sha-theirs-1", "VEhFSVJTMQ=="));
 
     let merged = merge_scenes(&base, &ours, &theirs)
@@ -760,25 +607,15 @@ fn merge_incompatible_container_version_retains_premerged_blobs() {
         .as_ref()
         .expect("preserved retained");
     assert_eq!(preserved.container_version, 21);
-    assert_eq!(
-        preserved.blobs.get(&1).map(|b| b.sha256.as_str()),
-        Some("sha-ours-1")
-    );
-    let remapped_idx = merged.document.nodes[&NodeId::new("vec-theirs")]
+    assert_eq!(extra_sha(preserved, 1), Some("sha-ours-1"));
+    let remapped = merged.document.nodes[&NodeId::new("vec-theirs")]
         .vector
         .as_ref()
         .and_then(|v| v.network_blob_index)
         .expect("theirs vector retains remapped blob index");
-    assert_ne!(remapped_idx, 1);
-    assert_eq!(
-        preserved
-            .blobs
-            .get(&remapped_idx)
-            .map(|b| b.sha256.as_str()),
-        Some("sha-theirs-1")
-    );
+    assert_ne!(remapped, 1);
+    assert_eq!(extra_sha(preserved, remapped), Some("sha-theirs-1"));
 
-    // If a surviving vector still references a truly missing blob index, emit an explicit conflict.
     let mut theirs_missing = theirs.clone();
     theirs_missing
         .nodes
@@ -790,10 +627,5 @@ fn merge_incompatible_container_version_retains_premerged_blobs() {
     });
     let merged_missing = merge_scenes(&base, &ours, &theirs_missing)
         .expect("missing blob produces conflict instead of silent dangling ref");
-    assert!(
-        merged_missing
-            .conflicts
-            .iter()
-            .any(|c| c.node_id == "blob:99" && c.property == "existence")
-    );
+    assert!(has_conflict(&merged_missing, "blob:99", "existence"));
 }

@@ -345,7 +345,7 @@ fn reader_open_rejects_tampered_index_and_trailing_bytes() {
     unsorted.node_slices.get_mut(&g2).unwrap().reverse();
 
     let mut bad_blob = store.clone();
-    bad_blob.blob_slices[0].payload_range.len = bad_blob.blob_slices[0].payload_range.len - 1;
+    bad_blob.blob_slices[0].payload_range.len -= 1;
 
     let mut bad_header = store.clone();
     bad_header.header_field_ranges[0].len = 1;

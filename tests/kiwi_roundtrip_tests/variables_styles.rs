@@ -5,11 +5,39 @@ use akort_design::ir::{
     NodeRecord, PageMeta, Paint, PaintKind, SharedStyle, SharedStyleKind, SourceId,
     VariableBindings, VariableCollection, VariableDef, VariableMode, VariableType, VariableValue,
 };
-use akort_design::kiwi::KiwiFigCompiler;
+use akort_design::kiwi::{
+    KiwiFigCompiler, KiwiValue, WireStoreReader, build_compact_wire_store, decode_binary_schema,
+    decode_fig_container, decode_message, decode_message_exact, default_fig_schema,
+    encode_message_strict, read_zip_archive,
+};
+use akort_design::limits::{DesignLimits, RequestMemoryBudget};
 use akort_design::split_io::populate_baseline_digests;
 use akort_design::traits::FigCompiler;
 
-use crate::common::{KITCHEN_SINK_FIG_BYTES, decode_fig_message_parts};
+use crate::common::KITCHEN_SINK_FIG_BYTES;
+
+fn decode_fig_node_changes(fig_bytes: &[u8]) -> BTreeMap<(u32, u32), Vec<KiwiValue>> {
+    let zip = read_zip_archive(fig_bytes).expect("read fig zip");
+    let container = decode_fig_container(&zip["canvas.fig"]).expect("decode canvas.fig");
+    let schema = decode_binary_schema(&container.schema_raw).expect("decode schema");
+    let msg = decode_message(&schema, "Message", &container.data_raw).expect("decode message");
+    let mut by_guid: BTreeMap<(u32, u32), Vec<KiwiValue>> = BTreeMap::new();
+    for nc in msg
+        .field("nodeChanges")
+        .and_then(KiwiValue::as_array)
+        .expect("nodeChanges")
+    {
+        let g = nc.field("guid").expect("guid");
+        let key = (
+            g.field("sessionID")
+                .and_then(KiwiValue::as_u32)
+                .expect("sid"),
+            g.field("localID").and_then(KiwiValue::as_u32).expect("lid"),
+        );
+        by_guid.entry(key).or_default().push(nc.clone());
+    }
+    by_guid
+}
 
 pub(crate) fn add_comprehensive_doc_variables_and_styles(doc: &mut AkDesignDocument) {
     // Variable collection with 2 modes and all 4 types + alias
@@ -393,7 +421,7 @@ fn sync_back_overwritten_baseline_digests_do_not_mask_edits() {
         .expect("col")
         .default_mode = new_default_mode.clone();
 
-    // Simulate sync_back overwriting baseline_*_digests with the edited IR while keeping old raw_node_changes.
+    // Simulate sync_back overwriting baseline_*_digests with the edited IR while keeping old wire_store.
     let mut preserved = doc.preserved.take().expect("preserved");
     populate_baseline_digests(&mut preserved, &doc);
     doc.preserved = Some(preserved);
@@ -530,28 +558,56 @@ fn moving_node_across_pages_reordering_siblings_and_dot_token_normalization() {
         *token_ref = Some("Palette.primary".to_owned());
     }
 
-    // Inject an unmodeled raw field on A so we prove dot-qualified token normalization keeps raw reuse intact.
+    // Inject an unmodeled raw field on A in wire_store so dot-qualified token normalization proves raw reuse stays intact.
     let a_guid = rt1.nodes[&a_id].wire_guid.expect("a guid");
-    if let Some(raw_a) = rt1
-        .preserved
-        .as_mut()
-        .expect("preserved")
-        .raw_node_changes
-        .get_mut(&a_guid)
-        && let Some(obj) = raw_a.as_object_mut()
     {
-        obj.insert("exportSettings".to_owned(), serde_json::json!([]));
+        let preserved = rt1.preserved.as_mut().expect("preserved");
+        let schema = if preserved.schema_blob.is_empty() {
+            default_fig_schema().clone()
+        } else {
+            decode_binary_schema(&preserved.schema_blob).expect("decode preserved schema")
+        };
+        let budget = RequestMemoryBudget::default();
+        let limits = DesignLimits::default();
+        let reader = WireStoreReader::open(&schema, &preserved.wire_store, &budget, &limits)
+            .expect("open wire_store reader");
+        let mut msg = decode_message_exact(&schema, "Message", reader.raw_bytes())
+            .expect("decode wire_store message");
+        let ncs = match &mut msg {
+            KiwiValue::Object(map) => match map.get_mut("nodeChanges") {
+                Some(KiwiValue::Array(items)) => items,
+                _ => panic!("wire_store message missing nodeChanges array"),
+            },
+            _ => panic!("wire_store message not an object"),
+        };
+        let raw_a = ncs
+            .iter_mut()
+            .find(|nc| {
+                nc.field("guid").is_some_and(|g| {
+                    g.field("sessionID").and_then(KiwiValue::as_u32) == Some(a_guid.session_id)
+                        && g.field("localID").and_then(KiwiValue::as_u32) == Some(a_guid.local_id)
+                })
+            })
+            .expect("wire_store missing NodeChange for A");
+        if let KiwiValue::Object(obj) = raw_a {
+            obj.insert("exportSettings".to_owned(), KiwiValue::Array(Vec::new()));
+        }
+        let encoded_msg = encode_message_strict(&schema, "Message", &msg)
+            .expect("re-encode mutated wire_store message");
+        let (new_store, _res) = build_compact_wire_store(&schema, &encoded_msg, &budget, &limits)
+            .expect("rebuild CompactWireStore");
+        preserved.wire_store = new_store;
     }
 
     let fig2 = compiler
         .compile_fig(&rt1, &AssetStore::new(), None)
         .expect("compile moved & reordered");
-    let (wire_ncs2, _) = decode_fig_message_parts(&fig2);
+    let wire_ncs2 = decode_fig_node_changes(&fig2);
     let wire_a = wire_ncs2[&(a_guid.session_id, a_guid.local_id)]
         .last()
         .expect("wire A");
     assert!(
-        wire_a.get("exportSettings").is_some(),
+        wire_a.field("exportSettings").is_some(),
         "dot-qualified token ref must not spuriously break untouched raw reuse"
     );
 

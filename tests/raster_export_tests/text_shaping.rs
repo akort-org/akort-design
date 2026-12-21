@@ -1,8 +1,8 @@
 use akort_design::fixtures::INTER_FONT_TTF;
 use akort_design::ir::{
-    AkDesignDocument, ColorRgba, CompiledGeometry, DerivedTextSnapshot, FontFaceData, FontSpec,
-    LayoutBox, NodeId, NodeKind, OccurrenceId, PreparedRenderData, PreservedFigData, RawBlobRef,
-    ResolvedView, RgbaImage, TextData, TextRun, TextStyle, WireGuid,
+    AkDesignDocument, ColorRgba, CompiledGeometry, DerivedTextData, DerivedTextGlyph, FontFaceData,
+    FontSpec, LayoutBox, NodeId, NodeKind, OccurrenceId, PreparedRenderData, PreservedFigData,
+    RawBlobRef, ResolvedView, RgbaImage, TextData, TextRun, TextStyle, WireGuid,
 };
 use akort_design::raster::{RasterOptions, Rasterizer, export_svg};
 use akort_design::text_icons::CosmicTextShaper;
@@ -85,7 +85,7 @@ fn text_path_renders_preserved_glyph_outlines_without_fallback() {
 
     let guid = WireGuid::new(1, 42);
     let mut preserved = PreservedFigData::default();
-    preserved.blobs.insert(
+    preserved.extra_blobs.insert(
         0,
         RawBlobRef {
             index: 0,
@@ -95,11 +95,13 @@ fn text_path_renders_preserved_glyph_outlines_without_fallback() {
     );
     preserved.derived_text.insert(
         guid,
-        DerivedTextSnapshot {
-            raw_json: serde_json::json!({
-                "glyphs": [{ "commandsBlob": 0 }]
-            }),
+        DerivedTextData {
+            glyphs: vec![DerivedTextGlyph {
+                commands_blob: 0,
+                ..DerivedTextGlyph::default()
+            }],
             glyph_blobs: vec![0],
+            raw_kiwi_bytes: Vec::new(),
         },
     );
 
@@ -347,7 +349,7 @@ fn f56_invalidated_text_path_skips_stale_glyphs_and_emits_fallback_diagnostic() 
 
     let guid = WireGuid::new(9, 56);
     let mut preserved = PreservedFigData::default();
-    preserved.blobs.insert(
+    preserved.extra_blobs.insert(
         0,
         RawBlobRef {
             index: 0,
@@ -357,9 +359,13 @@ fn f56_invalidated_text_path_skips_stale_glyphs_and_emits_fallback_diagnostic() 
     );
     preserved.derived_text.insert(
         guid,
-        DerivedTextSnapshot {
-            raw_json: serde_json::json!({ "glyphs": [{ "commandsBlob": 0 }] }),
+        DerivedTextData {
+            glyphs: vec![DerivedTextGlyph {
+                commands_blob: 0,
+                ..DerivedTextGlyph::default()
+            }],
             glyph_blobs: vec![0],
+            raw_kiwi_bytes: Vec::new(),
         },
     );
 

@@ -11,8 +11,8 @@ use akort_design::ir::{
 };
 use akort_design::kiwi::{
     KiwiDef, KiwiDefKind, KiwiField, KiwiFieldType, KiwiSchema, KiwiValue, decode_binary_schema,
-    decode_fig_container, decode_message, default_fig_schema, encode_binary_schema, kiwi_to_json,
-    read_zip_archive,
+    decode_fig_container, decode_message, default_fig_schema, encode_binary_schema,
+    kiwi_to_property, read_zip_archive,
 };
 use akort_design::layout::{build_local_transform2d, transform_point_2d};
 
@@ -42,7 +42,8 @@ pub(crate) fn decode_fig_message_parts(fig_bytes: &[u8]) -> DecodedFigParts {
                 .expect("sid"),
             g.field("localID").and_then(KiwiValue::as_u32).expect("lid"),
         );
-        by_guid.entry(key).or_default().push(kiwi_to_json(nc));
+        let json = serde_json::to_value(kiwi_to_property(nc)).expect("kiwi_to_property to json");
+        by_guid.entry(key).or_default().push(json);
     }
     let blobs = msg
         .field("blobs")

@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use akort_design::assets::{
@@ -11,8 +11,9 @@ use akort_design::error::{DesignError as DE, DesignResult};
 use akort_design::fs::{DirEntryMeta, FileDigest, JailedFs, WorkspaceFs};
 use akort_design::ir::*;
 use akort_design::kiwi::{
-    decode_binary_schema, decode_fig_container, decode_message, import_fig, is_zip_archive,
-    kiwi_to_json, read_zip_archive,
+    KiwiValue, WireMessageSplicer, WireStoreReader, decode_binary_schema, decode_fig_container,
+    decode_message, default_fig_schema, encode_message, import_fig, is_zip_archive,
+    kiwi_to_property, read_zip_archive,
 };
 use akort_design::lang::AkDesignParser;
 use akort_design::limits::{
@@ -23,7 +24,7 @@ use akort_design::linker::*;
 use akort_design::lint::{LintConfig, detect_overlaps_scoped};
 use akort_design::traits::{DesignService as DS, RenderAndCompare as RC};
 use image::{ExtendedColorType, ImageEncoder as _, codecs::png::PngEncoder};
-use serde_json::{Value, json};
+use serde_json::json;
 use tempfile::TempDir;
 
 fn wf(r: &Path, rel: &str, b: &[u8]) {
@@ -65,7 +66,7 @@ fn load_doc(fs: &JailedFs, ent: &str) -> AkDesignDocument {
     link_project(g).unwrap().document
 }
 
-fn decode_fig_json(b: &[u8]) -> Value {
+fn decode_fig_property(b: &[u8]) -> PropertyValue {
     let raw = if is_zip_archive(b) {
         read_zip_archive(b).unwrap().remove("canvas.fig").unwrap()
     } else {
@@ -73,17 +74,24 @@ fn decode_fig_json(b: &[u8]) -> Value {
     };
     let c = decode_fig_container(&raw).unwrap();
     let s = decode_binary_schema(&c.schema_raw).unwrap();
-    kiwi_to_json(&decode_message(&s, "Message", &c.data_raw).unwrap())
+    kiwi_to_property(&decode_message(&s, "Message", &c.data_raw).unwrap())
 }
 
-fn find_node_change(msg: &Value, g: WireGuid) -> &Value {
-    msg["nodeChanges"]
-        .as_array()
+fn find_node_change(msg: &PropertyValue, g: WireGuid) -> &PropertyValue {
+    msg.get("nodeChanges")
+        .and_then(PropertyValue::as_array)
         .unwrap()
         .iter()
         .find(|nc| {
-            nc["guid"]["sessionID"].as_u64() == Some(u64::from(g.session_id))
-                && nc["guid"]["localID"].as_u64() == Some(u64::from(g.local_id))
+            nc.get("guid")
+                .and_then(|gv| gv.get("sessionID"))
+                .and_then(PropertyValue::as_u64)
+                == Some(u64::from(g.session_id))
+                && nc
+                    .get("guid")
+                    .and_then(|gv| gv.get("localID"))
+                    .and_then(PropertyValue::as_u64)
+                    == Some(u64::from(g.local_id))
         })
         .unwrap()
 }
@@ -423,17 +431,63 @@ fn f169_sidecar_invalidation_updates_dependent_geometry_and_preserves_untouched_
         .unwrap()
         .id
         .clone();
-    // DerivedTextData is stored and re-emitted via PreservedFigData::derived_text when no raw_nc shadows it.
+    // DerivedTextData is re-emitted via PreservedFigData::derived_text when no wire_store slice shadows it.
     let sc_rel = single_file_sidecar_path("app.akdesign");
     let mut pres: PreservedFigData =
         serde_json::from_slice(&read_f(&d.path().join(&sc_rel))).unwrap();
     let keep_guid = *pres.source_to_wire.get(&keep_nid).unwrap();
-    let sentinel = json!({ "layoutSize": { "x": 77.5, "y": 19.25 } });
-    let snap = DerivedTextSnapshot {
-        raw_json: sentinel.clone(),
-        glyph_blobs: Vec::new(),
+    let owned_schema =
+        (!pres.schema_blob.is_empty()).then(|| decode_binary_schema(&pres.schema_blob).unwrap());
+    let schema = match owned_schema.as_ref() {
+        Some(s) => s,
+        None => default_fig_schema(),
     };
-    pres.raw_node_changes.remove(&keep_guid);
+    let sentinel_layout = KiwiValue::Object(BTreeMap::from([
+        ("x".to_owned(), KiwiValue::Float(77.5)),
+        ("y".to_owned(), KiwiValue::Float(19.25)),
+    ]));
+    let sentinel_dt = KiwiValue::Object(BTreeMap::from([(
+        "layoutSize".to_owned(),
+        sentinel_layout.clone(),
+    )]));
+    let snap = DerivedTextData {
+        glyphs: Vec::new(),
+        glyph_blobs: Vec::new(),
+        raw_kiwi_bytes: encode_message(schema, "DerivedTextData", &sentinel_dt).unwrap(),
+    };
+    if !pres.wire_store.is_empty() {
+        let budget = Rmb::default();
+        let limits = DesignLimits::default();
+        let reader = WireStoreReader::open(schema, &pres.wire_store, &budget, &limits).unwrap();
+        let mut splicer = WireMessageSplicer::new(&budget).unwrap();
+        for &range in &pres.wire_store.header_field_ranges {
+            splicer
+                .push_header_field_raw(reader.slice(range).unwrap())
+                .unwrap();
+        }
+        let mut slices: Vec<(u32, WireByteRange)> = pres
+            .wire_store
+            .node_slices
+            .iter()
+            .filter(|&(&g, _)| g != keep_guid)
+            .flat_map(|(_, list)| list.iter().map(|s| (s.record_order, s.range)))
+            .collect();
+        slices.sort_unstable_by_key(|(order, _)| *order);
+        for (_, range) in slices {
+            splicer
+                .push_node_change_raw(reader.slice(range).unwrap())
+                .unwrap();
+        }
+        for idx in 0..pres.wire_store.blob_count() {
+            let entry = reader
+                .blob_entry_bytes(&pres.wire_store, idx as u32)
+                .unwrap()
+                .unwrap();
+            splicer.push_blob_entry_raw(entry).unwrap();
+        }
+        let (rebuilt_store, _res) = splicer.finish_compact_store(schema, &limits).unwrap();
+        pres.wire_store = rebuilt_store;
+    }
     pres.derived_text.insert(keep_guid, snap);
     wf(d.path(), &sc_rel, &serde_json::to_vec(&pres).unwrap());
     let ak_path = d.path().join("app.akdesign");
@@ -456,9 +510,12 @@ fn f169_sidecar_invalidation_updates_dependent_geometry_and_preserves_untouched_
     let out_doc = import_fig(&out_fig).unwrap().0;
     let dep = out_doc.nodes.values().find(|n| n.name == "Dep").unwrap();
     assert!((dep.transform.m02 - 150.0).abs() < 0.5);
-    let msg = decode_fig_json(&out_fig);
-    let got = &find_node_change(&msg, keep_guid)["derivedTextData"]["layoutSize"];
-    assert_eq!(got, &sentinel["layoutSize"]);
+    let msg = decode_fig_property(&out_fig);
+    let got = find_node_change(&msg, keep_guid)
+        .get("derivedTextData")
+        .and_then(|dt| dt.get("layoutSize"))
+        .unwrap();
+    assert_eq!(got, &kiwi_to_property(&sentinel_layout));
 }
 
 #[test]

@@ -1,22 +1,25 @@
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use akort_design::error::DesignError;
 use akort_design::fixtures::KIWI_SCHEMA_BIN;
 use akort_design::ir::{
     AkDesignDocument, AssetSnapshot, AssetStore, NodeId, NodeKind, NodeRecord, PageMeta,
-    PreservedFigData, RawBlobRef,
+    PreservedFigData, RawBlobRef, WireGuid,
 };
 use akort_design::kiwi::{
-    ByteReader, ByteWriter, FIG_KIWI_DEFAULT_VERSION, FigContainerKind, KiwiFigCompiler,
-    ZipWriteEntry, compile_fig_with_budget, compress_raw_deflate, decode_binary_schema_with_budget,
+    ByteReader, ByteWriter, DEFLATE_ENCODE_SCRATCH_BYTES, DEFLATE_INFLATE_SCRATCH_BYTES,
+    FIG_KIWI_DEFAULT_VERSION, FigContainerKind, KiwiFigCompiler, KiwiValue, WireStoreReader,
+    ZipWriteEntry, build_compact_wire_store, compile_fig_with_budget, compress_raw_deflate,
+    compress_raw_deflate_with_budget, decode_binary_schema, decode_binary_schema_with_budget,
     decode_fig_container, decode_fig_container_with_budget, decode_message,
-    decode_message_with_budget, decompress_zstd_with_budget, default_fig_schema,
-    encode_fig_container, import_fig_with_budget, read_zip_archive, validate_zstd_frame_header,
-    write_zip_archive,
+    decode_message_with_budget, decompress_raw_deflate_with_budget, default_fig_schema,
+    encode_fig_container, encode_message, import_fig_with_budget, read_zip_archive,
+    validate_zstd_frame_header, write_zip_archive,
 };
 use akort_design::limits::{
-    MAX_FIG_INPUT_BYTES, MAX_KIWI_DECOMPRESSED_BYTES, MAX_NODE_CHANGES, MAX_ZIP_ENTRIES,
-    MAX_ZIP_UNCOMPRESSED_BYTES, MAX_ZSTD_WINDOW_BYTES, RequestMemoryBudget,
+    DesignLimits, MAX_FIG_INPUT_BYTES, MAX_KIWI_DECOMPRESSED_BYTES, MAX_NODE_CHANGES,
+    MAX_ZIP_ENTRIES, MAX_ZIP_UNCOMPRESSED_BYTES, MAX_ZSTD_WINDOW_BYTES, RequestMemoryBudget,
 };
 use akort_design::traits::FigCompiler;
 
@@ -207,9 +210,9 @@ fn memory_budget_node_changes_limit_and_forged_blob_index_rejected() {
         })
     ));
 
-    // 4. Forged huge blob index in PreservedFigData::blobs rejected cleanly before allocation.
+    // 4. Forged huge blob index in PreservedFigData::extra_blobs rejected cleanly before allocation.
     let mut forged_preserved = PreservedFigData::default();
-    forged_preserved.blobs.insert(
+    forged_preserved.extra_blobs.insert(
         100_000_000,
         RawBlobRef {
             index: 100_000_000,
@@ -306,110 +309,6 @@ fn memory_budget_node_changes_limit_and_forged_blob_index_rejected() {
             ..
         })
     ));
-}
-
-#[test]
-fn zstd_decoder_window_is_reserved_against_request_memory_budget() {
-    let payload = b"small-zstd-payload";
-    let window_bytes = 4 * 1024 * 1024_usize;
-    let mut frame = vec![0x28_u8, 0xb5, 0x2f, 0xfd, 0x00, 12 << 3];
-    let block_hdr = 1_u32 | ((payload.len() as u32) << 3);
-    frame.extend_from_slice(&[
-        block_hdr as u8,
-        (block_hdr >> 8) as u8,
-        (block_hdr >> 16) as u8,
-    ]);
-    frame.extend_from_slice(payload);
-
-    let tight_budget = RequestMemoryBudget::new(2 * 1024 * 1024);
-    assert!(matches!(
-        decompress_zstd_with_budget(
-            &frame,
-            MAX_ZSTD_WINDOW_BYTES,
-            MAX_KIWI_DECOMPRESSED_BYTES,
-            &tight_budget,
-        ),
-        Err(DesignError::LimitExceeded {
-            limit: "MAX_PEAK_REQUEST_BYTES",
-            ..
-        })
-    ));
-    assert_eq!(tight_budget.current_bytes(), 0);
-
-    let ok_budget = RequestMemoryBudget::new(20 * 1024 * 1024);
-    let decoded = decompress_zstd_with_budget(
-        &frame,
-        MAX_ZSTD_WINDOW_BYTES,
-        MAX_KIWI_DECOMPRESSED_BYTES,
-        &ok_budget,
-    )
-    .expect("zstd decompress under sufficient budget");
-    assert_eq!(decoded, payload);
-    assert!(
-        ok_budget.peak_bytes() >= window_bytes,
-        "peak_bytes ({}) must include Zstd decoder window ({})",
-        ok_budget.peak_bytes(),
-        window_bytes
-    );
-    assert_eq!(ok_budget.current_bytes(), 0);
-
-    // Single-segment frame with 4 MiB FCS requires 4 MiB window + 4 MiB output (> 5 MiB budget).
-    let mut single_seg_frame = vec![0x28_u8, 0xb5, 0x2f, 0xfd, (2 << 6) | (1 << 5)];
-    single_seg_frame.extend_from_slice(&(window_bytes as u32).to_le_bytes());
-    const RLE_BLOCK_BYTES: u32 = 128 * 1024;
-    let block_count = (window_bytes as u32) / RLE_BLOCK_BYTES;
-    for idx in 0..block_count {
-        let last_block = u32::from(idx + 1 == block_count);
-        // Block_Type = 1 (RLE), Block_Size = 128 KiB (<= min(128 KiB, 4 MiB)).
-        let block_hdr = last_block | (1_u32 << 1) | (RLE_BLOCK_BYTES << 3);
-        single_seg_frame.extend_from_slice(&[
-            block_hdr as u8,
-            (block_hdr >> 8) as u8,
-            (block_hdr >> 16) as u8,
-            0x41_u8,
-        ]);
-    }
-    let combined_tight = RequestMemoryBudget::new(5 * 1024 * 1024);
-    assert!(matches!(
-        decompress_zstd_with_budget(
-            &single_seg_frame,
-            MAX_ZSTD_WINDOW_BYTES,
-            MAX_KIWI_DECOMPRESSED_BYTES,
-            &combined_tight,
-        ),
-        Err(DesignError::LimitExceeded {
-            limit: "MAX_PEAK_REQUEST_BYTES",
-            ..
-        })
-    ));
-    assert_eq!(combined_tight.current_bytes(), 0);
-
-    // Budget large enough for the 4 MiB decoder peak (15,728,642 B) alone, but below
-    // decoder peak + 4 MiB output (19,922,946 B), exercising the combined pre-decode check.
-    let expected_decoder_peak = 8 * 1024 * 1024 + 1 + 4 * 1024 * 1024 + 1 + 3 * 1024 * 1024;
-    let combined_limit = 19 * 1024 * 1024;
-    let combined_budget = RequestMemoryBudget::new(combined_limit);
-    let err = decompress_zstd_with_budget(
-        &single_seg_frame,
-        MAX_ZSTD_WINDOW_BYTES,
-        MAX_KIWI_DECOMPRESSED_BYTES,
-        &combined_budget,
-    )
-    .expect_err("combined decoder + 4 MiB output must exceed 19 MiB budget");
-    assert!(
-        matches!(
-            err,
-            DesignError::LimitExceeded {
-                limit: "MAX_PEAK_REQUEST_BYTES",
-                actual,
-                max,
-            } if actual == (expected_decoder_peak + window_bytes) as u64
-                && max == combined_limit as u64
-        ),
-        "unexpected error for combined decoder+output check: {err:?}"
-    );
-    assert_eq!(combined_budget.peak_bytes(), expected_decoder_peak);
-    assert_eq!(combined_budget.current_bytes(), 0);
 }
 
 #[test]
@@ -519,4 +418,245 @@ fn compile_fig_with_budget_rejects_archive_exceeding_max_fig_input_bytes() {
         })
     ));
     assert_eq!(boundary_budget.current_bytes(), 0);
+}
+
+fn kv_node(session_id: u32, local_id: u32, name: Option<String>) -> KiwiValue {
+    let mut map = BTreeMap::from([
+        (
+            "guid".to_owned(),
+            KiwiValue::Object(BTreeMap::from([
+                ("sessionID".to_owned(), KiwiValue::Uint(session_id)),
+                ("localID".to_owned(), KiwiValue::Uint(local_id)),
+            ])),
+        ),
+        ("phase".to_owned(), KiwiValue::enum_named("CREATED")),
+        ("type".to_owned(), KiwiValue::enum_named("FRAME")),
+    ]);
+    if let Some(n) = name {
+        map.insert("name".to_owned(), KiwiValue::String(n));
+    }
+    KiwiValue::Object(map)
+}
+
+#[test]
+fn cargo_lock_pins_deflate_scratch_and_wire_store_reader_guards() {
+    let lock_text =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.lock"))
+            .expect("read Cargo.lock");
+    let packages: Vec<&str> = lock_text.split("[[package]]").skip(1).collect();
+    let flate2_pkg = packages
+        .iter()
+        .copied()
+        .find(|p| p.contains("name = \"flate2\""))
+        .expect("flate2 in Cargo.lock");
+    assert!(
+        flate2_pkg.contains("version = \"1.1.11\"") && flate2_pkg.contains("\"miniz_oxide 0.9.1\""),
+        "flate2 1.1.11 -> miniz_oxide 0.9.1 pin drifted"
+    );
+    assert!(
+        packages
+            .iter()
+            .any(|p| p.contains("name = \"miniz_oxide\"") && p.contains("version = \"0.9.1\"")),
+        "miniz_oxide 0.9.1 pin missing in Cargo.lock"
+    );
+    assert!(
+        packages
+            .iter()
+            .any(|p| p.contains("name = \"ruzstd\"") && p.contains("version = \"0.8.3\"")),
+        "ruzstd 0.8.3 pin drifted"
+    );
+
+    assert_eq!(DEFLATE_ENCODE_SCRATCH_BYTES, 384 * 1024);
+    assert_eq!(DEFLATE_INFLATE_SCRATCH_BYTES, 96 * 1024);
+    let probe = b"akort-design deflate scratch guard payload";
+
+    let enc_fail = RequestMemoryBudget::new(DEFLATE_ENCODE_SCRATCH_BYTES - 1);
+    assert!(matches!(
+        compress_raw_deflate_with_budget(probe, &enc_fail),
+        Err(DesignError::LimitExceeded {
+            limit: "MAX_PEAK_REQUEST_BYTES",
+            ..
+        })
+    ));
+    assert_eq!(enc_fail.current_bytes(), 0);
+    let enc_ok = RequestMemoryBudget::new(DEFLATE_ENCODE_SCRATCH_BYTES + 4096);
+    let deflated = compress_raw_deflate_with_budget(probe, &enc_ok).expect("deflate with scratch");
+    assert!(enc_ok.peak_bytes() >= DEFLATE_ENCODE_SCRATCH_BYTES && enc_ok.current_bytes() == 0);
+
+    let dec_fail = RequestMemoryBudget::new(DEFLATE_INFLATE_SCRATCH_BYTES - 1);
+    assert!(matches!(
+        decompress_raw_deflate_with_budget(&deflated, 4096, &dec_fail),
+        Err(DesignError::LimitExceeded {
+            limit: "MAX_PEAK_REQUEST_BYTES",
+            ..
+        })
+    ));
+    assert_eq!(dec_fail.current_bytes(), 0);
+    let dec_ok = RequestMemoryBudget::new(DEFLATE_INFLATE_SCRATCH_BYTES + 4096);
+    let inflated =
+        decompress_raw_deflate_with_budget(&deflated, 4096, &dec_ok).expect("inflate with scratch");
+    assert_eq!(inflated, probe);
+    assert!(dec_ok.peak_bytes() >= DEFLATE_INFLATE_SCRATCH_BYTES && dec_ok.current_bytes() == 0);
+
+    // WireStoreReader::open scratch-release, inflated.capacity() accounting, and corruption checks.
+    let (schema, limits) = (default_fig_schema(), DesignLimits::default());
+    let msg = KiwiValue::Object(BTreeMap::from([(
+        "nodeChanges".to_owned(),
+        KiwiValue::Array(vec![kv_node(1, 5, None)]),
+    )]));
+    let raw = encode_message(schema, "Message", &msg).expect("encode msg");
+    let (store, _store_res) =
+        build_compact_wire_store(schema, &raw, &RequestMemoryBudget::default(), &limits)
+            .expect("build wire store");
+
+    let open_budget = RequestMemoryBudget::default();
+    let rd = WireStoreReader::open(schema, &store, &open_budget, &limits).expect("open reader");
+    let expected_len = store.message_uncompressed_len as usize;
+    assert_eq!(rd.raw_bytes().len(), expected_len);
+    assert!(open_budget.current_bytes() >= expected_len);
+    assert!(
+        open_budget.peak_bytes() >= open_budget.current_bytes() + DEFLATE_INFLATE_SCRATCH_BYTES
+    );
+    drop(rd);
+    assert_eq!(open_budget.current_bytes(), 0);
+
+    let tight_open = RequestMemoryBudget::new(DEFLATE_INFLATE_SCRATCH_BYTES + expected_len - 1);
+    assert!(matches!(
+        WireStoreReader::open(schema, &store, &tight_open, &limits),
+        Err(DesignError::LimitExceeded {
+            limit: "MAX_PEAK_REQUEST_BYTES",
+            ..
+        })
+    ));
+    assert_eq!(tight_open.current_bytes(), 0);
+
+    let (mut bad_sha, mut bad_trunc, mut bad_trail, mut bad_len) =
+        (store.clone(), store.clone(), store.clone(), store.clone());
+    bad_sha.data_sha256 = "0".repeat(64);
+    bad_trunc.message_deflated.pop();
+    bad_trail.message_deflated.push(0xaa);
+    bad_len.message_uncompressed_len = (expected_len - 1) as u32;
+    for bad in [&bad_sha, &bad_trunc, &bad_trail, &bad_len] {
+        let b = RequestMemoryBudget::default();
+        assert!(matches!(
+            WireStoreReader::open(schema, bad, &b, &limits),
+            Err(DesignError::Codec(_))
+        ));
+        assert_eq!(b.current_bytes(), 0);
+    }
+}
+
+#[test]
+fn single_wire_store_reader_reuse_across_nodes_blobs_and_compile() {
+    let (schema, limits) = (default_fig_schema(), DesignLimits::default());
+    let ncs: Vec<KiwiValue> = (1..=32_u32)
+        .map(|i| kv_node(1, i, Some(format!("Node{i}"))))
+        .collect();
+    let blobs: Vec<KiwiValue> = (0..4_u8)
+        .map(|i| {
+            KiwiValue::Object(BTreeMap::from([(
+                "bytes".to_owned(),
+                KiwiValue::Bytes(vec![i; 16]),
+            )]))
+        })
+        .collect();
+    let raw = encode_message(
+        schema,
+        "Message",
+        &KiwiValue::Object(BTreeMap::from([
+            ("nodeChanges".to_owned(), KiwiValue::Array(ncs)),
+            ("blobs".to_owned(), KiwiValue::Array(blobs)),
+        ])),
+    )
+    .expect("encode multi-node message");
+    let (store, _sres) =
+        build_compact_wire_store(schema, &raw, &RequestMemoryBudget::default(), &limits)
+            .expect("build multi-node store");
+
+    let budget = RequestMemoryBudget::default();
+    let rd = WireStoreReader::open(schema, &store, &budget, &limits).expect("open single reader");
+    let (peak_after_open, cur_after_open) = (budget.peak_bytes(), budget.current_bytes());
+    for i in 1..=32_u32 {
+        let g = WireGuid::new(1, i);
+        assert_eq!(rd.node_slice_bytes(&store, g).len(), 1);
+        assert!(
+            rd.primary_node_slice_bytes(&store, g)
+                .expect("primary")
+                .is_some()
+        );
+    }
+    for i in 0..4_u32 {
+        assert!(
+            rd.blob_entry_bytes(&store, i)
+                .expect("blob entry")
+                .is_some()
+        );
+        assert_eq!(
+            rd.blob_payload(&store, i).expect("blob payload"),
+            Some([i as u8; 16].as_slice())
+        );
+    }
+    assert_eq!(
+        (budget.peak_bytes(), budget.current_bytes()),
+        (peak_after_open, cur_after_open)
+    );
+    for i in 1..=32_u32 {
+        let expected_name = format!("Node{i}");
+        let (nc, res) = rd
+            .decode_primary_node_change(schema, &store, WireGuid::new(1, i), &budget, &limits)
+            .expect("decode primary")
+            .expect("present");
+        assert_eq!(
+            nc.field("name").and_then(KiwiValue::as_str),
+            Some(expected_name.as_str())
+        );
+        drop((nc, res));
+        assert_eq!(budget.current_bytes(), cur_after_open);
+    }
+    assert_eq!(budget.peak_bytes(), peak_after_open);
+    drop(rd);
+    assert_eq!(budget.current_bytes(), 0);
+
+    // End-to-end compile_fig_with_budget reuses a single WireStoreReader across kitchen_sink.
+    let (mut doc, assets) =
+        import_fig_with_budget(KITCHEN_SINK_FIG_BYTES, &RequestMemoryBudget::default())
+            .expect("import kitchen_sink");
+    {
+        let p = doc.preserved.as_ref().expect("preserved");
+        let ks_schema = decode_binary_schema(&p.schema_blob).expect("decode ks schema");
+        let ks_budget = RequestMemoryBudget::default();
+        let ks_rd = WireStoreReader::open(&ks_schema, &p.wire_store, &ks_budget, &limits)
+            .expect("open ks reader");
+        let (ks_peak, ks_cur) = (ks_budget.peak_bytes(), ks_budget.current_bytes());
+        for &g in p.wire_store.node_slices.keys() {
+            assert!(
+                ks_rd
+                    .primary_node_slice_bytes(&p.wire_store, g)
+                    .expect("ks slice")
+                    .is_some()
+            );
+        }
+        for i in 0..(p.wire_store.blob_count() as u32) {
+            assert!(
+                ks_rd
+                    .blob_payload(&p.wire_store, i)
+                    .expect("ks blob")
+                    .is_some()
+            );
+        }
+        assert_eq!(
+            (ks_budget.peak_bytes(), ks_budget.current_bytes()),
+            (ks_peak, ks_cur)
+        );
+        drop(ks_rd);
+        assert_eq!(ks_budget.current_bytes(), 0);
+    }
+    if let Some(first_node) = doc.nodes.values_mut().next() {
+        first_node.opacity = 0.77;
+    }
+    let compile_budget = RequestMemoryBudget::default();
+    let compiled = compile_fig_with_budget(&doc, &assets, None, &compile_budget)
+        .expect("compile edited kitchen_sink");
+    assert!(!compiled.is_empty());
+    assert_eq!(compile_budget.current_bytes(), 0);
 }

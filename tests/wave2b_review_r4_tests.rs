@@ -21,13 +21,13 @@ use akort_design::ir::{
     WireGuid,
 };
 use akort_design::kiwi::{
-    FIG_KIWI_DEFAULT_VERSION, FigContainerKind, KiwiValue as K, compile_fig_with_budget,
-    decode_binary_schema, encode_fig_container, encode_message, import_fig_with_budget,
+    FIG_KIWI_DEFAULT_VERSION, FigContainerKind, KiwiValue as K, WireMessageSplicer,
+    compile_fig_with_budget, decode_binary_schema, default_fig_schema, encode_fig_container,
+    encode_message, import_fig_with_budget,
 };
 use akort_design::lang::parse_source;
-use akort_design::limits::RequestMemoryBudget;
+use akort_design::limits::{DesignLimits, RequestMemoryBudget};
 use akort_design::split_io::compute_legacy_baseline_digests;
-use serde_json::json;
 use tempfile::TempDir;
 
 #[cfg(unix)]
@@ -756,49 +756,91 @@ fn f230_raw_style_paint_decoder_multi_text_styles() {
     let col_guid = WireGuid::new(2, 1);
     let (vg1, vg2) = (WireGuid::new(2, 10), WireGuid::new(2, 11));
     let (sg1, sg2) = (WireGuid::new(1, 80), WireGuid::new(1, 81));
+    let schema = default_fig_schema();
+    let (budget, limits) = (RequestMemoryBudget::default(), DesignLimits::default());
+    let mut splicer = WireMessageSplicer::new(&budget).expect("splicer");
+    let guid_kv = |g: WireGuid| {
+        kv([
+            ("sessionID", K::Uint(g.session_id)),
+            ("localID", K::Uint(g.local_id)),
+        ])
+    };
+    // F238: S1 resolves colon-bearing collection via wire_store; S2 via resource_guids fallback.
+    splicer
+        .push_node_change_strict(
+            schema,
+            &kv([
+                ("guid", guid_kv(col_guid)),
+                ("phase", K::enum_named("CREATED")),
+                ("type", K::enum_named("VARIABLE_SET")),
+                ("name", K::String("Brand:Core".into())),
+            ]),
+        )
+        .expect("push col nc");
+    splicer
+        .push_node_change_strict(
+            schema,
+            &kv([
+                ("guid", guid_kv(vg1)),
+                ("phase", K::enum_named("CREATED")),
+                ("type", K::enum_named("VARIABLE")),
+                ("name", K::String("Primary".into())),
+                ("variableSetID", kv([("guid", guid_kv(col_guid))])),
+            ]),
+        )
+        .expect("push var nc");
+    for (sg, vg, c) in [(sg1, vg1, c1), (sg2, vg2, c2)] {
+        let color_var = kv([
+            ("value", kv([("alias", kv([("guid", guid_kv(vg))]))])),
+            ("dataType", K::enum_named("ALIAS")),
+            ("resolvedDataType", K::enum_named("COLOR")),
+        ]);
+        let paint = kv([
+            ("type", K::enum_named("SOLID")),
+            ("visible", K::Bool(true)),
+            ("opacity", K::Float(0.6)),
+            ("blendMode", K::enum_named("MULTIPLY")),
+            (
+                "color",
+                kv([
+                    ("r", K::Float(c.r)),
+                    ("g", K::Float(c.g)),
+                    ("b", K::Float(c.b)),
+                    ("a", K::Float(c.a)),
+                ]),
+            ),
+            ("colorVar", color_var),
+        ]);
+        splicer
+            .push_node_change_strict(
+                schema,
+                &kv([
+                    ("guid", guid_kv(sg)),
+                    ("phase", K::enum_named("CREATED")),
+                    ("type", K::enum_named("TEXT")),
+                    ("styleType", K::enum_named("TEXT")),
+                    ("fillPaints", K::Array(vec![paint])),
+                ]),
+            )
+            .expect("push style nc");
+    }
+    let (wire_store, _res) = splicer
+        .finish_compact_store(schema, &limits)
+        .expect("wire store");
     let mut p = PreservedFigData {
+        wire_store,
         baseline_node_digests: pre.nodes,
         baseline_collection_digests: pre.collections,
         baseline_variable_digests: pre.variables,
         baseline_style_digests: pre.styles.clone(),
         ..PreservedFigData::default()
     };
-    // F238: S1 resolves colon-bearing collection via raw_node_changes (no resource_guids entry);
-    // S2 resolves colon-bearing collection via the resource_guids collection-key fallback.
-    p.raw_node_changes.insert(
-        col_guid,
-        json!({ "type": "VARIABLE_SET", "name": "Brand:Core" }),
-    );
-    p.raw_node_changes.insert(
-        vg1,
-        json!({
-            "type": "VARIABLE",
-            "name": "Primary",
-            "variableSetID": { "guid": { "sessionID": col_guid.session_id, "localID": col_guid.local_id } }
-        }),
-    );
     p.resource_guids
         .insert("collection:Fallback:Col".into(), WireGuid::new(2, 2));
     p.resource_guids
         .insert("variable:Fallback:Col:Secondary".into(), vg2);
     p.resource_guids.insert("style:S1".into(), sg1);
     p.resource_guids.insert("style:S2".into(), sg2);
-    for (sg, vg, c) in [(sg1, vg1, c1), (sg2, vg2, c2)] {
-        p.raw_node_changes.insert(
-            sg,
-            json!({
-                "styleType": "TEXT",
-                "fillPaints": [{
-                    "type": "SOLID",
-                    "visible": true,
-                    "opacity": 0.6,
-                    "blendMode": "MULTIPLY",
-                    "color": {"r": c.r, "g": c.g, "b": c.b, "a": c.a},
-                    "colorVar": {"value": {"alias": {"guid": {"sessionID": vg.session_id, "localID": vg.local_id}}}}
-                }]
-            }),
-        );
-    }
     doc.preserved = Some(SharedPreservedFigData::new(p));
     let recon = compute_legacy_baseline_digests(&doc);
     assert_eq!(recon.styles["S1"], pre.styles["S1"]);

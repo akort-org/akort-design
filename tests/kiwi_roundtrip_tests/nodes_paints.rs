@@ -596,7 +596,7 @@ fn wire_image_keys_and_canonical_sha256_roundtrip() {
         .expect("image paint");
     assert_eq!(png_paint_hash, png_expected_sha);
 
-    // Edit image-fill-png so export synthesizes its NodeChange (not verbatim raw_node_changes).
+    // Edit image-fill-png so export synthesizes its NodeChange (not verbatim wire_store).
     doc.nodes.get_mut(&png_node_id).expect("png node").opacity = 0.85;
     let compiled = compiler
         .compile_fig(&doc, &assets, None)
@@ -843,6 +843,47 @@ fn corrupt_unknown_paint_and_effect_kiwi_bytes_fail_compilation() {
         compiler.compile_fig(&doc_null_meta, &AssetStore::new(), None),
         Err(DesignError::Codec(_))
     ));
+
+    // Non-object legacy metadata (e.g. numeric literal) must fail compilation with Codec error.
+    let bad = PropertyValue::Int(42);
+    let non_object_cases = [
+        single_rect_doc(
+            vec![Paint {
+                kind: PaintKind::Pattern {
+                    raw: UnknownPaintRaw::from_metadata(bad.clone()),
+                },
+                ..Paint::default()
+            }],
+            Vec::new(),
+        ),
+        single_rect_doc(
+            vec![Paint {
+                kind: PaintKind::Custom {
+                    kind: "UNKNOWN_987".to_owned(),
+                    raw: UnknownPaintRaw::from_metadata(bad.clone()),
+                },
+                ..Paint::default()
+            }],
+            Vec::new(),
+        ),
+        single_rect_doc(
+            Vec::new(),
+            vec![Effect {
+                visible: true,
+                blend_mode: BlendMode::Normal,
+                kind: EffectKind::Exotic {
+                    kind: "GLASS".to_owned(),
+                    raw: UnknownEffectRaw::from_metadata(bad),
+                },
+            }],
+        ),
+    ];
+    for doc in non_object_cases {
+        assert!(matches!(
+            compiler.compile_fig(&doc, &AssetStore::new(), None),
+            Err(DesignError::Codec(_))
+        ));
+    }
 }
 
 #[test]

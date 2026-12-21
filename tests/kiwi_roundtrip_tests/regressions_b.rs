@@ -2,17 +2,41 @@ use std::collections::BTreeMap;
 
 use akort_design::fixtures::KIWI_SCHEMA_BIN;
 use akort_design::ir::{
-    AkDesignDocument, AssetStore, AutoLayout, BlendMode, ColorRgba, GridPlacement, GridTrack,
-    LayoutMode, NodeId, NodeKind, NodeRecord, PageMeta, Paint, PaintKind, PluginDataRecord,
-    PreservedFigData, SourceId, WireGuid,
+    AkDesignDocument, AssetStore, AutoLayout, BlendMode, ColorRgba, CompactWireStore,
+    GridPlacement, GridTrack, LayoutMode, NodeId, NodeKind, NodeRecord, PageMeta, Paint, PaintKind,
+    PluginDataRecord, PreservedFigData, SourceId, WireGuid,
 };
 use akort_design::kiwi::{
-    FIG_KIWI_DEFAULT_VERSION, FigContainerKind, KiwiFigCompiler, KiwiValue, default_fig_schema,
-    encode_fig_container, encode_message,
+    FIG_KIWI_DEFAULT_VERSION, FigContainerKind, KiwiFigCompiler, KiwiValue, decode_binary_schema,
+    decode_fig_container, decode_message, default_fig_schema, encode_fig_container, encode_message,
+    read_zip_archive,
 };
 use akort_design::traits::FigCompiler;
 
-use crate::common::{decode_fig_message_parts, schema_with_shared_plugin_data};
+use crate::common::schema_with_shared_plugin_data;
+
+fn decode_fig_node_changes(fig_bytes: &[u8]) -> BTreeMap<(u32, u32), Vec<KiwiValue>> {
+    let zip = read_zip_archive(fig_bytes).expect("read fig zip");
+    let container = decode_fig_container(&zip["canvas.fig"]).expect("decode canvas.fig");
+    let schema = decode_binary_schema(&container.schema_raw).expect("decode schema");
+    let msg = decode_message(&schema, "Message", &container.data_raw).expect("decode message");
+    let mut by_guid: BTreeMap<(u32, u32), Vec<KiwiValue>> = BTreeMap::new();
+    for nc in msg
+        .field("nodeChanges")
+        .and_then(KiwiValue::as_array)
+        .expect("nodeChanges")
+    {
+        let g = nc.field("guid").expect("guid");
+        let key = (
+            g.field("sessionID")
+                .and_then(KiwiValue::as_u32)
+                .expect("sid"),
+            g.field("localID").and_then(KiwiValue::as_u32).expect("lid"),
+        );
+        by_guid.entry(key).or_default().push(nc.clone());
+    }
+    by_guid
+}
 
 #[test]
 fn editing_grid_parent_preserves_untouched_child_placement() {
@@ -209,16 +233,42 @@ fn editing_grid_parent_preserves_untouched_child_placement() {
     let fig2 = compiler
         .compile_fig(&rt1, &AssetStore::new(), None)
         .expect("recompile after grid parent edit");
-    let (wire_ncs2, _) = decode_fig_message_parts(&fig2);
+    let wire_ncs2 = decode_fig_node_changes(&fig2);
     let wire_grid = wire_ncs2[&(1, 10)].last().expect("wire GridParent");
-    let col_entries = wire_grid["gridColumns"]["entries"]
-        .as_array()
+    let col_entries = wire_grid
+        .field("gridColumns")
+        .and_then(|gc| gc.field("entries"))
+        .and_then(KiwiValue::as_array)
         .expect("gridColumns entries");
     assert_eq!(col_entries.len(), 4);
-    assert_eq!(col_entries[0]["id"]["sessionID"].as_u64(), Some(77));
-    assert_eq!(col_entries[0]["id"]["localID"].as_u64(), Some(101));
-    assert_eq!(col_entries[2]["id"]["sessionID"].as_u64(), Some(77));
-    assert_eq!(col_entries[2]["id"]["localID"].as_u64(), Some(103));
+    assert_eq!(
+        col_entries[0]
+            .field("id")
+            .and_then(|id| id.field("sessionID"))
+            .and_then(KiwiValue::as_u32),
+        Some(77)
+    );
+    assert_eq!(
+        col_entries[0]
+            .field("id")
+            .and_then(|id| id.field("localID"))
+            .and_then(KiwiValue::as_u32),
+        Some(101)
+    );
+    assert_eq!(
+        col_entries[2]
+            .field("id")
+            .and_then(|id| id.field("sessionID"))
+            .and_then(KiwiValue::as_u32),
+        Some(77)
+    );
+    assert_eq!(
+        col_entries[2]
+            .field("id")
+            .and_then(|id| id.field("localID"))
+            .and_then(KiwiValue::as_u32),
+        Some(103)
+    );
 
     let (rt2, _) = compiler
         .import_fig(&fig2)
@@ -386,23 +436,38 @@ fn foreign_plugin_data_with_shared_prefix_keeps_exact_order_across_edits() {
         let fig2 = compiler
             .compile_fig(&rt1, &AssetStore::new(), None)
             .expect("compile edited mixed pluginData");
-        let (wire_ncs, _) = decode_fig_message_parts(&fig2);
+        let wire_ncs = decode_fig_node_changes(&fig2);
         let wire_rect = wire_ncs[&(rect_guid.session_id, rect_guid.local_id)]
             .last()
             .expect("wire rect");
         assert!(
-            wire_rect.get("sharedPluginData").is_none(),
+            wire_rect.field("sharedPluginData").is_none(),
             "foreign shared_plugin_data_* pluginData must not be moved to sharedPluginData"
         );
-        let wire_foreign: Vec<PluginDataRecord> = wire_rect["pluginData"]
-            .as_array()
+        let wire_foreign: Vec<PluginDataRecord> = wire_rect
+            .field("pluginData")
+            .and_then(KiwiValue::as_array)
             .expect("wire pluginData")
             .iter()
-            .filter(|item| item["pluginID"].as_str() != Some("akort.design"))
+            .filter(|item| {
+                item.field("pluginID").and_then(KiwiValue::as_str) != Some("akort.design")
+            })
             .map(|item| PluginDataRecord {
-                plugin_id: item["pluginID"].as_str().unwrap_or("").to_owned(),
-                key: item["key"].as_str().unwrap_or("").to_owned(),
-                value: item["value"].as_str().unwrap_or("").to_owned(),
+                plugin_id: item
+                    .field("pluginID")
+                    .and_then(KiwiValue::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                key: item
+                    .field("key")
+                    .and_then(KiwiValue::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                value: item
+                    .field("value")
+                    .and_then(KiwiValue::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
             })
             .collect();
         assert_eq!(wire_foreign, expected_foreign);
@@ -585,6 +650,8 @@ fn plugin_data_shared_prefix_and_native_shared_plugin_data_coexist_without_overw
     let mut fallback_doc = doc.clone();
     let fb_preserved = fallback_doc.preserved.as_mut().expect("fb preserved");
     fb_preserved.schema_blob.clear();
+    // Clear ext_schema-encoded wire_store so compile_fig targets default_fig_schema().
+    fb_preserved.wire_store = CompactWireStore::default();
     fb_preserved
         .shared_plugin_data
         .entry(rect_guid)
@@ -596,19 +663,32 @@ fn plugin_data_shared_prefix_and_native_shared_plugin_data_coexist_without_overw
     let fallback_fig = compiler
         .compile_fig(&fallback_doc, &assets, None)
         .expect("compile fallback");
-    let (fb_wire, _) = decode_fig_message_parts(&fallback_fig);
+    let fb_wire = decode_fig_node_changes(&fallback_fig);
     let fb_rect = fb_wire[&(rect_guid.session_id, rect_guid.local_id)]
         .last()
         .expect("fb rect");
-    let fb_foreign: Vec<PluginDataRecord> = fb_rect["pluginData"]
-        .as_array()
+    let fb_foreign: Vec<PluginDataRecord> = fb_rect
+        .field("pluginData")
+        .and_then(KiwiValue::as_array)
         .expect("fb pluginData")
         .iter()
-        .filter(|item| item["pluginID"].as_str() != Some("akort.design"))
+        .filter(|item| item.field("pluginID").and_then(KiwiValue::as_str) != Some("akort.design"))
         .map(|item| PluginDataRecord {
-            plugin_id: item["pluginID"].as_str().unwrap_or("").to_owned(),
-            key: item["key"].as_str().unwrap_or("").to_owned(),
-            value: item["value"].as_str().unwrap_or("").to_owned(),
+            plugin_id: item
+                .field("pluginID")
+                .and_then(KiwiValue::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            key: item
+                .field("key")
+                .and_then(KiwiValue::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            value: item
+                .field("value")
+                .and_then(KiwiValue::as_str)
+                .unwrap_or("")
+                .to_owned(),
         })
         .collect();
     let mut expected_fallback = expected_plugins;

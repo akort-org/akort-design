@@ -5,5 +5,6 @@ mod merge_invariants;
 mod merge_nodes;
 mod merge_order;
 mod merge_preserved;
+mod merge_preserved_wire;
 mod merge_variants;
 mod semantic_diff;

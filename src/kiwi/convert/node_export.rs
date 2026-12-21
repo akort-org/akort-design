@@ -4,13 +4,12 @@ use crate::error::DesignResult;
 use crate::ir::{
     AkDesignDocument, Align, BooleanOp, CompiledGeometry, ConstraintAxis, FontFaceData, LayoutMode,
     NodeId, NodeKind, NodeRecord, OccurrenceId, PreparedRenderData, PreservedFigData, SizingMode,
-    SourceId, TextAutoResize, Transform2D, VariableType, VectorData, WireGuid,
+    TextAutoResize, Transform2D, VariableType, VectorData, WireGuid,
 };
 use crate::kiwi::schema_table::{KiwiSchema, KiwiValue};
 use crate::kiwi::stream::WireStoreReader;
 use crate::limits::{DesignLimits, MemoryReservation, RequestMemoryBudget};
 
-use super::AKORT_SEMANTIC_ID_KEY;
 use super::blob_table::{
     BlobBytesLookup, BlobTable, GuidAllocator, apply_preserved_unmodeled,
     apply_raw_unmodeled_fields,
@@ -31,13 +30,13 @@ use super::node_import::{NodeProjectionCtx, project_node_record_from_nc};
 use super::paints::export_node_fills_strokes_effects;
 use super::raw_match::{
     canonicalize_node_for_raw_match, children_raw_positions_valid, match_preserved_stroke_geometry,
-    raw_parent_pos, scan_primary_parent_index, set_parent_index_on_nc, text_shaping_matches_raw_nc,
+    raw_parent_pos, set_parent_index_on_nc, text_shaping_matches_raw_nc,
 };
 use super::text::export_node_text_and_derived;
 use super::utf::{
     export_node_base_props, export_node_plugins, fractional_position, guid_from_kiwi, guid_to_kiwi,
-    matrix_from_kiwi, matrix_to_kiwi, read_akort_plugin, should_omit_default_with_raw,
-    vector_from_kiwi, vector_to_kiwi,
+    matrix_from_kiwi, matrix_to_kiwi, should_omit_default_with_raw, vector_from_kiwi,
+    vector_to_kiwi,
 };
 use super::variables::export_node_props_overrides_vars_styles;
 
@@ -61,7 +60,6 @@ pub(super) struct NodeExportCtx<'a> {
     pub(super) budget: &'a RequestMemoryBudget,
     pub(super) limits: &'a DesignLimits,
     pub(super) invalidated_set: Option<&'a BTreeSet<NodeId>>,
-    pub(super) current_node_digests: &'a BTreeMap<NodeId, String>,
     pub(super) font_faces: &'a BTreeMap<String, FontFaceData>,
     pub(super) node_id_to_guid: &'a BTreeMap<NodeId, WireGuid>,
     pub(super) col_name_to_guid: &'a BTreeMap<String, WireGuid>,
@@ -177,68 +175,6 @@ fn push_children(
             keep_raw_positions: keep,
         });
     }
-}
-
-fn try_fast_splice(
-    step: &NodeStep<'_>,
-    c: &NodeExportCtx<'_>,
-    s: &mut NodeExportState<'_, '_, '_>,
-) -> DesignResult<bool> {
-    if step.is_invalidated
-        || step.has_override
-        || !step.item.keep_raw_positions
-        || !step.grid_stable
-    {
-        return Ok(false);
-    }
-    let Some((p, r)) = c.preserved.zip(c.wire_reader) else {
-        return Ok(false);
-    };
-    let (nid, g) = (&step.item.nid, step.guid);
-    let sid = p
-        .plugin_data
-        .get(&g)
-        .and_then(|rc| read_akort_plugin(rc, AKORT_SEMANTIC_ID_KEY))
-        .and_then(|v| SourceId::new(v).ok());
-    let base_ok = p.wire_store.has_node(g)
-        && p.source_to_wire.get(nid) == Some(&g)
-        && p.baseline_node_digests
-            .get(nid)
-            .is_some_and(|b| c.current_node_digests.get(nid) == Some(b))
-        && step.node.source_id == sid
-        && scan_primary_parent_index(c.schema, r, &p.wire_store, g)
-            .is_some_and(|(pg, _)| pg == step.item.parent_guid);
-    let geom_ok = base_ok
-        && step.compiled_geom.is_none_or(|cg| {
-            p.saved_geometry.get(&g).is_some_and(|sg| {
-                let (ox, oy) = step.item.parent_world_origin;
-                let (w, h) = (cg.layout.width, cg.layout.height);
-                let tf =
-                    compose_export_transform(step.node, cg.layout.x - ox, cg.layout.y - oy, w, h);
-                (w - sg.size_x).abs() <= 1e-3
-                    && (h - sg.size_y).abs() <= 1e-3
-                    && tf_close(tf, sg.transform)
-            })
-        });
-    if !geom_ok {
-        return Ok(false);
-    }
-    if step
-        .node
-        .auto_layout
-        .as_ref()
-        .is_some_and(|a| a.mode == LayoutMode::Grid)
-    {
-        if let Some(v) = c.raw_grid_parent_col_guids.get(&g) {
-            s.grid_col_track_guids.insert(nid.clone(), v.clone());
-        }
-        if let Some(v) = c.raw_grid_parent_row_guids.get(&g) {
-            s.grid_row_track_guids.insert(nid.clone(), v.clone());
-        }
-    }
-    splice_all_records_for_guid(&p.wire_store, g, s.pending)?;
-    s.emitted_guids.insert(g);
-    Ok(true)
 }
 
 fn layout_matches_raw(
@@ -707,11 +643,6 @@ fn export_one_node(
         has_override,
         grid_stable,
     };
-
-    if try_fast_splice(&step, c, s)? {
-        push_children(stack, &step, (false, false), c);
-        return Ok(());
-    }
 
     let mut raw_pair = match preserved.zip(c.wire_reader) {
         Some((p, r)) => {

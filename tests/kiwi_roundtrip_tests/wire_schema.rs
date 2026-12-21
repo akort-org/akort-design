@@ -1,19 +1,21 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use akort_design::fixtures::{KIWI_SCHEMA_BIN, openpencil_golden_fig_bytes};
+use akort_design::ir::hash::sha256_hex;
 use akort_design::ir::{
     AkDesignDocument, AssetStore, CompiledGeometry, DocumentColorProfile, InstanceOverride,
     LayoutBox, LayoutMode, LineHeight, NodeId, NodeKind, NodeRecord, OccurrenceId, OverrideValue,
-    PageMeta, PluginDataRecord, PreparedRenderData, PreservedFigData, SourceId, TextData, WireGuid,
+    PageMeta, PluginDataRecord, PreparedRenderData, PreservedFigData, RawWireField, SourceId,
+    TextData, WireGuid,
 };
 use akort_design::kiwi::{
-    ByteReader, ByteWriter, KiwiFigCompiler, decode_binary_schema, encode_binary_schema,
-    read_zip_archive,
+    ByteReader, ByteWriter, KiwiFigCompiler, KiwiValue, WireStoreReader, decode_binary_schema,
+    decode_fig_container, decode_message, default_fig_schema, encode_binary_schema,
+    encode_field_with_budget, read_zip_archive,
 };
+use akort_design::limits::{DesignLimits, RequestMemoryBudget};
 use akort_design::traits::FigCompiler;
 use akort_design::vcs::validate_document_invariants;
-
-use crate::common::{decode_fig_message_parts, sha256_hex};
 
 #[test]
 fn wire_primitives_and_schema_roundtrip() {
@@ -149,7 +151,7 @@ fn decode_openpencil_golden_fig_and_compile_deterministically() {
     let title_guid = title.wire_guid.expect("title wire guid");
     assert!(preserved.derived_text.contains_key(&title_guid));
     assert!(preserved.saved_geometry.contains_key(&title_guid));
-    assert!(preserved.node_field_presence.contains_key(&title_guid));
+    assert!(preserved.has_wire_node(title_guid));
     let doc_guid = preserved
         .resource_guids
         .get("document")
@@ -473,16 +475,39 @@ fn invalidated_node_preserves_export_settings_and_drops_stale_layout_fields() {
     let (mut rt1, _) = compiler.import_fig(&fig1).expect("import initial");
     let card_guid = rt1.nodes[&card_id].wire_guid.expect("card guid");
 
-    let export_settings = serde_json::json!([
-        {
-            "suffix": "@2x",
-            "imageType": "PNG",
-            "constraint": {
-                "type": "CONTENT_SCALE",
-                "value": 2.0
-            }
-        }
-    ]);
+    let schema = default_fig_schema();
+    let budget = RequestMemoryBudget::default();
+    let limits = DesignLimits::default();
+    let es_field = schema
+        .field_of("NodeChange", "exportSettings")
+        .expect("NodeChange.exportSettings schema field");
+    let export_settings = KiwiValue::Array(vec![KiwiValue::Object(BTreeMap::from([
+        ("suffix".to_owned(), KiwiValue::String("@2x".to_owned())),
+        ("imageType".to_owned(), KiwiValue::enum_named("PNG")),
+        (
+            "constraint".to_owned(),
+            KiwiValue::Object(BTreeMap::from([
+                ("type".to_owned(), KiwiValue::enum_named("CONTENT_SCALE")),
+                ("value".to_owned(), KiwiValue::Float(2.0)),
+            ])),
+        ),
+    ]))]);
+    let (es_bytes, _es_res) = encode_field_with_budget(schema, es_field, &export_settings, &budget)
+        .expect("encode exportSettings field");
+
+    let dt_field = schema
+        .field_of("NodeChange", "derivedTextData")
+        .expect("NodeChange.derivedTextData schema field");
+    let stale_dt = KiwiValue::Object(BTreeMap::from([(
+        "layoutSize".to_owned(),
+        KiwiValue::Object(BTreeMap::from([
+            ("x".to_owned(), KiwiValue::Float(1.0)),
+            ("y".to_owned(), KiwiValue::Float(1.0)),
+        ])),
+    )]));
+    let (dt_bytes, _dt_res) = encode_field_with_budget(schema, dt_field, &stale_dt, &budget)
+        .expect("encode derivedTextData field");
+
     let unmodeled = rt1
         .preserved
         .as_mut()
@@ -490,10 +515,17 @@ fn invalidated_node_preserves_export_settings_and_drops_stale_layout_fields() {
         .node_unmodeled_fields
         .entry(card_guid)
         .or_default();
-    unmodeled.insert("exportSettings".to_owned(), export_settings);
+    unmodeled.insert(
+        "exportSettings".to_owned(),
+        RawWireField {
+            kiwi_bytes: es_bytes,
+        },
+    );
     unmodeled.insert(
         "derivedTextData".to_owned(),
-        serde_json::json!({ "layoutSize": { "x": 1.0, "y": 1.0 } }),
+        RawWireField {
+            kiwi_bytes: dt_bytes,
+        },
     );
 
     let occ = OccurrenceId::new(card_id.as_str());
@@ -520,28 +552,74 @@ fn invalidated_node_preserves_export_settings_and_drops_stale_layout_fields() {
     let fig2 = compiler
         .compile_fig(&rt1, &AssetStore::new(), Some(&prepared))
         .expect("compile invalidated");
-    let (wire_ncs, _) = decode_fig_message_parts(&fig2);
-    let wire_card = wire_ncs[&(card_guid.session_id, card_guid.local_id)]
-        .last()
+    let zip = read_zip_archive(&fig2).expect("read fig2 zip");
+    let container = decode_fig_container(&zip["canvas.fig"]).expect("decode fig2 canvas.fig");
+    let wire_schema = decode_binary_schema(&container.schema_raw).expect("decode fig2 schema");
+    let wire_msg =
+        decode_message(&wire_schema, "Message", &container.data_raw).expect("decode fig2 msg");
+    let wire_card = wire_msg
+        .field("nodeChanges")
+        .and_then(KiwiValue::as_array)
+        .expect("nodeChanges")
+        .iter()
+        .rev()
+        .find(|nc| {
+            nc.field("guid").is_some_and(|g| {
+                g.field("sessionID").and_then(KiwiValue::as_u32) == Some(card_guid.session_id)
+                    && g.field("localID").and_then(KiwiValue::as_u32) == Some(card_guid.local_id)
+            })
+        })
         .expect("wire card");
     let wire_es = wire_card
-        .get("exportSettings")
+        .field("exportSettings")
+        .and_then(KiwiValue::as_array)
         .expect("exportSettings must survive layout invalidation");
-    assert_eq!(wire_es[0]["suffix"], "@2x");
-    assert_eq!(wire_es[0]["imageType"], "PNG");
+    assert_eq!(
+        wire_es[0].field("suffix").and_then(KiwiValue::as_str),
+        Some("@2x")
+    );
+    assert_eq!(
+        wire_es[0].field("imageType").and_then(KiwiValue::as_str),
+        Some("PNG")
+    );
     assert!(
-        wire_card.get("derivedTextData").is_none(),
+        wire_card.field("derivedTextData").is_none(),
         "stale derivedTextData must be dropped on invalidation"
     );
-    assert!((wire_card["size"]["x"].as_f64().expect("size x") - 220.0).abs() < 1e-3);
+    assert!(
+        (wire_card
+            .field("size")
+            .and_then(|s| s.field("x"))
+            .and_then(KiwiValue::as_f32)
+            .expect("size x")
+            - 220.0)
+            .abs()
+            < 1e-3
+    );
 
     let (rt2, _) = compiler.import_fig(&fig2).expect("import invalidated");
-    assert!(
-        rt2.preserved
-            .as_ref()
-            .and_then(|p| p.node_unmodeled_fields.get(&card_guid))
-            .and_then(|m| m.get("exportSettings"))
-            .is_some(),
-        "exportSettings must remain preserved after round-trip of invalidated node"
+    let rt2_p = rt2.preserved.as_ref().expect("rt2 preserved");
+    let rt2_schema = if rt2_p.schema_blob.is_empty() {
+        default_fig_schema().clone()
+    } else {
+        decode_binary_schema(&rt2_p.schema_blob).expect("decode rt2 schema")
+    };
+    let rt2_reader = WireStoreReader::open(&rt2_schema, &rt2_p.wire_store, &budget, &limits)
+        .expect("open rt2 wire_store");
+    let (rt2_card_nc, _rt2_res) = rt2_reader
+        .decode_primary_node_change(&rt2_schema, &rt2_p.wire_store, card_guid, &budget, &limits)
+        .expect("decode rt2 card NodeChange")
+        .expect("rt2 card NodeChange present in wire_store");
+    let rt2_es = rt2_card_nc
+        .field("exportSettings")
+        .and_then(KiwiValue::as_array)
+        .expect("exportSettings must remain preserved in wire_store after round-trip of invalidated node");
+    assert_eq!(
+        rt2_es[0].field("suffix").and_then(KiwiValue::as_str),
+        Some("@2x")
+    );
+    assert_eq!(
+        rt2_es[0].field("imageType").and_then(KiwiValue::as_str),
+        Some("PNG")
     );
 }

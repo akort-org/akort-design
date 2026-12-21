@@ -4,14 +4,13 @@ use akort_design::error::DesignError;
 use akort_design::ir::hash::sha256_hex;
 use akort_design::ir::{
     AkDesignDocument, Align, AutoLayout, CanonicalJsonSerializer, ColorRgba, CompactWireStore,
-    DerivedTextData, DerivedTextGlyph, DerivedTextSnapshot, DiffValue, FieldPresenceMask,
-    FigClientMeta, FigMetaJson, FigRenderCoordinates, FigThumbnailSize, FixReplacement, FontSpec,
-    LayoutMode, NodeId, NodeKind, NodeRecord, NodeSummary, OccurrenceId, PageSummary, Paint,
-    PaintKind, PluginDataRecord, PreservedFigData, PropertyValue, RawWireField,
-    SavedLayoutGeometry, SharedStyle, SharedStyleKind, SourceId, TextData, TextStyle, Transform2D,
-    UnknownEffectRaw, UnknownPaintRaw, VariableCollection, VariableDef, VariableMode, VariableType,
-    VariableValue, WireBlobSlice, WireByteRange, WireGuid, WireNodeSlice, sha256_canonical_json,
-    to_property_value,
+    DerivedTextData, DerivedTextGlyph, DiffValue, FieldPresenceMask, FigClientMeta, FigMetaJson,
+    FigRenderCoordinates, FigThumbnailSize, FixReplacement, FontSpec, LayoutMode, NodeId, NodeKind,
+    NodeRecord, NodeSummary, OccurrenceId, PageSummary, Paint, PaintKind, PluginDataRecord,
+    PreservedFigData, PropertyValue, RawWireField, SavedLayoutGeometry, SharedStyle,
+    SharedStyleKind, SourceId, TextData, TextStyle, Transform2D, UnknownEffectRaw, UnknownPaintRaw,
+    VariableCollection, VariableDef, VariableMode, VariableType, VariableValue, WireBlobSlice,
+    WireByteRange, WireGuid, WireNodeSlice, sha256_canonical_json, to_property_value,
 };
 
 #[test]
@@ -96,9 +95,17 @@ fn ir_determinism_and_negative_zero() {
     );
     preserved.derived_text.insert(
         guid_b,
-        DerivedTextSnapshot {
-            raw_json: serde_json::json!({ "baselines": [12.5] }),
+        DerivedTextData {
+            glyphs: vec![DerivedTextGlyph {
+                commands_blob: 1,
+                position_x: Some(12.5),
+                position_y: Some(0.0),
+                rotation: 0.0,
+                font_size: 14.0,
+                first_character: Some(0),
+            }],
             glyph_blobs: vec![1, 2, 3],
+            raw_kiwi_bytes: vec![0x01, 0x02, 0x03, 0x00],
         },
     );
     preserved.plugin_data.insert(
@@ -162,16 +169,24 @@ fn ir_determinism_and_negative_zero() {
     let derived = rt_preserved
         .derived_text
         .get(&guid_b)
-        .expect("derived text snapshot retained");
+        .expect("derived text retained");
     assert_eq!(derived.glyph_blobs, vec![1, 2, 3]);
-    assert_eq!(derived.raw_json, serde_json::json!({ "baselines": [12.5] }));
+    assert_eq!(derived.raw_kiwi_bytes, vec![0x01, 0x02, 0x03, 0x00]);
+    assert_eq!(derived.glyphs.len(), 1);
+    assert_eq!(derived.glyphs[0].position_x, Some(12.5));
 }
 
 #[test]
 fn preserved_fig_data_survives_normalize_verbatim() {
     let guid = WireGuid::new(2, 42);
+    let raw_neg_zero_bytes = (-0.0_f32).to_le_bytes().to_vec();
     let mut unmodeled = BTreeMap::new();
-    unmodeled.insert("rawOffset".into(), serde_json::json!(-0.0_f64));
+    unmodeled.insert(
+        "rawOffset".into(),
+        RawWireField {
+            kiwi_bytes: raw_neg_zero_bytes.clone(),
+        },
+    );
 
     let mut preserved = PreservedFigData::default();
     preserved.saved_geometry.insert(
@@ -192,9 +207,17 @@ fn preserved_fig_data_survives_normalize_verbatim() {
     preserved.node_unmodeled_fields.insert(guid, unmodeled);
     preserved.derived_text.insert(
         guid,
-        DerivedTextSnapshot {
-            raw_json: serde_json::json!({ "baselineOffset": -0.0_f64 }),
+        DerivedTextData {
+            glyphs: vec![DerivedTextGlyph {
+                commands_blob: 7,
+                position_x: Some(-0.0),
+                position_y: Some(-0.0),
+                rotation: -0.0,
+                font_size: -0.0,
+                first_character: Some(0),
+            }],
             glyph_blobs: vec![7],
+            raw_kiwi_bytes: raw_neg_zero_bytes.clone(),
         },
     );
 
@@ -229,21 +252,27 @@ fn preserved_fig_data_survives_normalize_verbatim() {
     assert_eq!(geom.transform.m10.to_bits(), (-0.0_f32).to_bits());
     assert_eq!(geom.transform.m12.to_bits(), (-0.0_f32).to_bits());
 
-    let unmodeled_val = kept
+    let unmodeled_field = kept
         .node_unmodeled_fields
         .get(&guid)
         .and_then(|fields| fields.get("rawOffset"))
-        .and_then(serde_json::Value::as_f64)
         .expect("node_unmodeled_fields rawOffset retained");
-    assert_eq!(unmodeled_val.to_bits(), (-0.0_f64).to_bits());
+    assert_eq!(unmodeled_field.kiwi_bytes, raw_neg_zero_bytes);
 
-    let derived_val = kept
-        .derived_text
-        .get(&guid)
-        .and_then(|snap| snap.raw_json.get("baselineOffset"))
-        .and_then(serde_json::Value::as_f64)
-        .expect("derived_text baselineOffset retained");
-    assert_eq!(derived_val.to_bits(), (-0.0_f64).to_bits());
+    let derived = kept.derived_text.get(&guid).expect("derived_text retained");
+    assert_eq!(derived.glyph_blobs, vec![7]);
+    assert_eq!(derived.raw_kiwi_bytes, raw_neg_zero_bytes);
+    let glyph = derived.glyphs.first().expect("derived glyph retained");
+    assert_eq!(
+        glyph.position_x.expect("position_x").to_bits(),
+        (-0.0_f32).to_bits()
+    );
+    assert_eq!(
+        glyph.position_y.expect("position_y").to_bits(),
+        (-0.0_f32).to_bits()
+    );
+    assert_eq!(glyph.rotation.to_bits(), (-0.0_f32).to_bits());
+    assert_eq!(glyph.font_size.to_bits(), (-0.0_f32).to_bits());
 }
 
 #[cfg(unix)]

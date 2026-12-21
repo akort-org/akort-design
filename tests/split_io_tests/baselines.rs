@@ -2,16 +2,18 @@ use std::collections::BTreeMap;
 
 use akort_design::engine::{DesignEngine, compute_invalidation_closure};
 use akort_design::ir::{
-    AkDesignDocument, AssetStore, BlendMode, ColorRgba, Effect, EffectKind, InstanceOverride,
-    NodeId, NodeKind, OverrideValue, Paint, PaintKind, ParseMode, PluginDataRecord,
-    PreservedFigData, PropertyValue, SharedStyle, SharedStyleKind, SourceId, Stroke,
-    UnknownEffectRaw, UnknownPaintRaw, VariableCollection, VariableDef, VariableMode, VariableType,
-    VariableValue, WireGuid,
+    AkDesignDocument, AssetStore, BlendMode, ColorRgba, EditPlan, Effect, EffectKind,
+    InstanceOverride, NodeId, NodeKind, OverrideValue, Paint, PaintKind, ParseMode,
+    PluginDataRecord, PreservedFigData, PropertyValue, SharedStyle, SharedStyleKind, SourceId,
+    Stroke, UnknownEffectRaw, UnknownPaintRaw, VariableCollection, VariableDef, VariableMode,
+    VariableType, VariableValue, WireGuid,
 };
 use akort_design::kiwi::{
     KiwiFigCompiler, decode_binary_schema, decode_message, default_fig_schema, kiwi_to_property,
+    upgrade_legacy_preserved_envelope_with_budget,
 };
 use akort_design::lang::{AkDesignFormatter, AkDesignParser};
+use akort_design::limits::{DesignLimits, RequestMemoryBudget};
 use akort_design::linker::{MANIFEST_FILE, link_project, load_project_graph};
 use akort_design::split_io::baselines::compute_legacy_baseline_digest_candidates;
 use akort_design::split_io::{
@@ -22,7 +24,11 @@ use akort_design::traits::{DesignFormatter, DesignParser, FigCompiler};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
-use crate::common::{MockFormatter, build_rich_document, make_node, plan_to_split_project};
+use crate::common::{
+    MockFormatter, build_rich_document, build_wire_store_for_guids, encode_node_change_field,
+    make_node, plan_to_split_project, preserved_to_fa253fa_json, read_preserved_blob_payload,
+    read_preserved_nc_field,
+};
 
 fn single_float_collection(name: &str, var: &str, val: f32) -> VariableCollection {
     VariableCollection {
@@ -44,56 +50,42 @@ fn single_float_collection(name: &str, var: &str, val: f32) -> VariableCollectio
     }
 }
 
-#[test]
-fn f13_sync_back_binds_baselines_to_retained_figma_records() {
-    let (mut doc, assets) = build_rich_document();
-    doc.collections.insert(
-        "spacing".to_owned(),
-        single_float_collection("spacing", "sm", 8.0),
-    );
-    doc.styles.insert(
-        "surface.muted".to_owned(),
-        SharedStyle {
-            name: "surface.muted".to_owned(),
-            kind: SharedStyleKind::Paint,
-            paints: vec![Paint {
-                kind: PaintKind::Solid {
-                    color: ColorRgba::new(0.8, 0.8, 0.8, 1.0),
-                    token_ref: None,
-                },
-                ..Paint::default()
-            }],
-            text_style: None,
-            effects: Vec::new(),
+fn solid_paint_style(name: &str, color: Option<ColorRgba>) -> SharedStyle {
+    let paint = match color {
+        Some(c) => Paint {
+            kind: PaintKind::Solid {
+                color: c,
+                token_ref: None,
+            },
+            ..Paint::default()
         },
-    );
+        None => Paint::default(),
+    };
+    SharedStyle {
+        name: name.to_owned(),
+        kind: SharedStyleKind::Paint,
+        paints: vec![paint],
+        text_style: None,
+        effects: Vec::new(),
+    }
+}
 
-    let retained_guids = [
-        WireGuid::new(0, 1),
-        WireGuid::new(3, 1),
-        WireGuid::new(3, 3),
-        WireGuid::new(4, 1),
-        WireGuid::new(5, 1),
-        WireGuid::new(10, 1),
-        WireGuid::new(10, 2),
-        WireGuid::new(10, 3),
-        WireGuid::new(11, 1),
-        WireGuid::new(11, 2),
-        WireGuid::new(11, 3),
-    ];
-    let preserved = doc.preserved.as_mut().expect("preserved");
-    preserved
-        .source_to_wire
-        .insert(NodeId::new("page.app"), WireGuid::new(0, 1));
+fn parse_sidecar_write(plan: &EditPlan, rel_path: &str) -> PreservedFigData {
+    serde_json::from_slice(
+        &plan
+            .writes
+            .iter()
+            .find(|w| w.rel_path == rel_path)
+            .expect("sidecar write")
+            .contents,
+    )
+    .expect("parse sidecar")
+}
+
+fn seed_core_retained_records(preserved: &mut PreservedFigData, extra_guids: &[WireGuid]) {
     preserved
         .source_to_wire
         .insert(NodeId::new("screen.home.hero.title"), WireGuid::new(3, 3));
-    preserved
-        .source_to_wire
-        .insert(NodeId::new("note.scratch"), WireGuid::new(4, 1));
-    preserved
-        .source_to_wire
-        .insert(NodeId::new("screen.settings"), WireGuid::new(5, 1));
     preserved
         .resource_guids
         .insert("collection:colors".to_owned(), WireGuid::new(10, 1));
@@ -104,6 +96,39 @@ fn f13_sync_back_binds_baselines_to_retained_figma_records() {
     preserved
         .resource_guids
         .insert("style:surface.card".to_owned(), WireGuid::new(10, 3));
+    let mut guids = vec![
+        WireGuid::new(3, 1),
+        WireGuid::new(3, 3),
+        WireGuid::new(10, 1),
+        WireGuid::new(10, 2),
+        WireGuid::new(10, 3),
+    ];
+    guids.extend_from_slice(extra_guids);
+    preserved.wire_store = build_wire_store_for_guids(&guids);
+}
+
+#[test]
+fn f13_sync_back_binds_baselines_to_retained_figma_records() {
+    let (mut doc, assets) = build_rich_document();
+    doc.collections.insert(
+        "spacing".to_owned(),
+        single_float_collection("spacing", "sm", 8.0),
+    );
+    doc.styles.insert(
+        "surface.muted".to_owned(),
+        solid_paint_style("surface.muted", Some(ColorRgba::new(0.8, 0.8, 0.8, 1.0))),
+    );
+
+    let preserved = doc.preserved.as_mut().expect("preserved");
+    preserved
+        .source_to_wire
+        .insert(NodeId::new("page.app"), WireGuid::new(0, 1));
+    preserved
+        .source_to_wire
+        .insert(NodeId::new("note.scratch"), WireGuid::new(4, 1));
+    preserved
+        .source_to_wire
+        .insert(NodeId::new("screen.settings"), WireGuid::new(5, 1));
     preserved
         .resource_guids
         .insert("collection:spacing".to_owned(), WireGuid::new(11, 1));
@@ -113,23 +138,21 @@ fn f13_sync_back_binds_baselines_to_retained_figma_records() {
     preserved
         .resource_guids
         .insert("style:surface.muted".to_owned(), WireGuid::new(11, 3));
-    for wg in retained_guids {
-        preserved
-            .raw_node_changes
-            .insert(wg, serde_json::json!({"type": "FRAME"}));
-    }
+    seed_core_retained_records(
+        preserved,
+        &[
+            WireGuid::new(0, 1),
+            WireGuid::new(4, 1),
+            WireGuid::new(5, 1),
+            WireGuid::new(11, 1),
+            WireGuid::new(11, 2),
+            WireGuid::new(11, 3),
+        ],
+    );
 
     let formatter = MockFormatter::new();
     let initial_plan = split_import(&doc, &assets, &formatter).expect("split import");
-    let initial_sidecar: PreservedFigData = serde_json::from_slice(
-        &initial_plan
-            .writes
-            .iter()
-            .find(|w| w.rel_path == "preservation/fig-envelope.json")
-            .expect("initial sidecar")
-            .contents,
-    )
-    .expect("parse initial sidecar");
+    let initial_sidecar = parse_sidecar_write(&initial_plan, "preservation/fig-envelope.json");
     let (project, digests) = plan_to_split_project(&initial_plan, assets);
 
     let mut edited = doc;
@@ -199,31 +222,11 @@ fn f13_sync_back_binds_baselines_to_retained_figma_records() {
     );
     edited.styles.insert(
         "surface.accent".to_owned(),
-        SharedStyle {
-            name: "surface.accent".to_owned(),
-            kind: SharedStyleKind::Paint,
-            paints: vec![Paint {
-                kind: PaintKind::Solid {
-                    color: ColorRgba::new(0.1, 0.7, 0.3, 1.0),
-                    token_ref: None,
-                },
-                ..Paint::default()
-            }],
-            text_style: None,
-            effects: Vec::new(),
-        },
+        solid_paint_style("surface.accent", Some(ColorRgba::new(0.1, 0.7, 0.3, 1.0))),
     );
 
     let plan = sync_back(&edited, &project, &digests, &formatter).expect("sync back");
-    let refreshed: PreservedFigData = serde_json::from_slice(
-        &plan
-            .writes
-            .iter()
-            .find(|w| w.rel_path == "preservation/fig-envelope.json")
-            .expect("refreshed sidecar")
-            .contents,
-    )
-    .expect("parse refreshed sidecar");
+    let refreshed = parse_sidecar_write(&plan, "preservation/fig-envelope.json");
     let edited_digests = compute_baseline_digests(&edited);
 
     let title_id = NodeId::new("screen.home.hero.title");
@@ -282,49 +285,32 @@ fn f13_sync_back_binds_baselines_to_retained_figma_records() {
         !refreshed
             .baseline_node_digests
             .contains_key(&NodeId::new("note.scratch"))
-    );
-    assert!(
-        !refreshed
-            .source_to_wire
-            .contains_key(&NodeId::new("note.scratch"))
-    );
-    assert!(
-        !refreshed
-            .baseline_node_digests
-            .contains_key(&NodeId::new("screen.settings"))
-    );
-    assert!(
-        !refreshed
-            .baseline_collection_digests
-            .contains_key("spacing")
-    );
-    assert!(
-        !refreshed
-            .baseline_variable_digests
-            .contains_key("spacing.sm")
-    );
-    assert!(
-        !refreshed
-            .baseline_style_digests
-            .contains_key("surface.muted")
-    );
-
-    assert!(
-        !refreshed
-            .baseline_node_digests
-            .contains_key(&NodeId::new("screen.profile"))
-    );
-    assert!(
-        !refreshed
-            .source_to_wire
-            .contains_key(&NodeId::new("screen.profile"))
-    );
-    assert!(!refreshed.baseline_collection_digests.contains_key("radii"));
-    assert!(!refreshed.baseline_variable_digests.contains_key("radii.md"));
-    assert!(
-        !refreshed
-            .baseline_style_digests
-            .contains_key("surface.accent")
+            && !refreshed
+                .source_to_wire
+                .contains_key(&NodeId::new("note.scratch"))
+            && !refreshed
+                .baseline_node_digests
+                .contains_key(&NodeId::new("screen.settings"))
+            && !refreshed
+                .baseline_collection_digests
+                .contains_key("spacing")
+            && !refreshed
+                .baseline_variable_digests
+                .contains_key("spacing.sm")
+            && !refreshed
+                .baseline_style_digests
+                .contains_key("surface.muted")
+            && !refreshed
+                .baseline_node_digests
+                .contains_key(&NodeId::new("screen.profile"))
+            && !refreshed
+                .source_to_wire
+                .contains_key(&NodeId::new("screen.profile"))
+            && !refreshed.baseline_collection_digests.contains_key("radii")
+            && !refreshed.baseline_variable_digests.contains_key("radii.md")
+            && !refreshed
+                .baseline_style_digests
+                .contains_key("surface.accent")
     );
     assert_eq!(
         refreshed.source_to_wire.get(&NodeId::new("page.app")),
@@ -335,31 +321,7 @@ fn f13_sync_back_binds_baselines_to_retained_figma_records() {
 #[test]
 fn f13_sync_back_unpopulated_baselines_derive_from_pre_edit_project_only() {
     let (mut doc, assets) = build_rich_document();
-    let preserved = doc.preserved.as_mut().expect("preserved");
-    preserved
-        .source_to_wire
-        .insert(NodeId::new("screen.home.hero.title"), WireGuid::new(3, 3));
-    preserved
-        .resource_guids
-        .insert("collection:colors".to_owned(), WireGuid::new(10, 1));
-    preserved.resource_guids.insert(
-        "variable:colors:brand.primary".to_owned(),
-        WireGuid::new(10, 2),
-    );
-    preserved
-        .resource_guids
-        .insert("style:surface.card".to_owned(), WireGuid::new(10, 3));
-    for wg in [
-        WireGuid::new(3, 1),
-        WireGuid::new(3, 3),
-        WireGuid::new(10, 1),
-        WireGuid::new(10, 2),
-        WireGuid::new(10, 3),
-    ] {
-        preserved
-            .raw_node_changes
-            .insert(wg, serde_json::json!({"type": "FRAME"}));
-    }
+    seed_core_retained_records(doc.preserved.as_mut().expect("preserved"), &[]);
 
     let formatter = MockFormatter::new();
     let initial_plan = split_import(&doc, &assets, &formatter).expect("split import");
@@ -404,27 +366,12 @@ fn f13_sync_back_unpopulated_baselines_derive_from_pre_edit_project_only() {
         "newcol".to_owned(),
         single_float_collection("newcol", "tok", 4.0),
     );
-    edited.styles.insert(
-        "new.style".to_owned(),
-        SharedStyle {
-            name: "new.style".to_owned(),
-            kind: SharedStyleKind::Paint,
-            paints: vec![Paint::default()],
-            text_style: None,
-            effects: Vec::new(),
-        },
-    );
+    edited
+        .styles
+        .insert("new.style".to_owned(), solid_paint_style("new.style", None));
 
     let plan = sync_back(&edited, &project, &digests, &formatter).expect("sync back");
-    let refreshed: PreservedFigData = serde_json::from_slice(
-        &plan
-            .writes
-            .iter()
-            .find(|w| w.rel_path == "preservation/fig-envelope.json")
-            .expect("refreshed sidecar")
-            .contents,
-    )
-    .expect("parse refreshed sidecar");
+    let refreshed = parse_sidecar_write(&plan, "preservation/fig-envelope.json");
     let edited_digests = compute_baseline_digests(&edited);
 
     let title_id = NodeId::new("screen.home.hero.title");
@@ -455,51 +402,21 @@ fn f13_sync_back_unpopulated_baselines_derive_from_pre_edit_project_only() {
         !refreshed
             .baseline_node_digests
             .contains_key(&NodeId::new("note.scratch"))
+            && !refreshed
+                .baseline_node_digests
+                .contains_key(&NodeId::new("screen.profile"))
+            && !refreshed.baseline_collection_digests.contains_key("newcol")
+            && !refreshed
+                .baseline_variable_digests
+                .contains_key("newcol.tok")
+            && !refreshed.baseline_style_digests.contains_key("new.style")
     );
-    assert!(
-        !refreshed
-            .baseline_node_digests
-            .contains_key(&NodeId::new("screen.profile"))
-    );
-    assert!(!refreshed.baseline_collection_digests.contains_key("newcol"));
-    assert!(
-        !refreshed
-            .baseline_variable_digests
-            .contains_key("newcol.tok")
-    );
-    assert!(!refreshed.baseline_style_digests.contains_key("new.style"));
 }
 
 #[test]
 fn f13_split_import_preserves_existing_retained_baselines() {
     let (mut doc, assets) = build_rich_document();
-    {
-        let preserved = doc.preserved.as_mut().expect("preserved");
-        preserved
-            .source_to_wire
-            .insert(NodeId::new("screen.home.hero.title"), WireGuid::new(3, 3));
-        preserved
-            .resource_guids
-            .insert("collection:colors".to_owned(), WireGuid::new(10, 1));
-        preserved.resource_guids.insert(
-            "variable:colors:brand.primary".to_owned(),
-            WireGuid::new(10, 2),
-        );
-        preserved
-            .resource_guids
-            .insert("style:surface.card".to_owned(), WireGuid::new(10, 3));
-        for wg in [
-            WireGuid::new(3, 1),
-            WireGuid::new(3, 3),
-            WireGuid::new(10, 1),
-            WireGuid::new(10, 2),
-            WireGuid::new(10, 3),
-        ] {
-            preserved
-                .raw_node_changes
-                .insert(wg, serde_json::json!({"type": "FRAME"}));
-        }
-    }
+    seed_core_retained_records(doc.preserved.as_mut().expect("preserved"), &[]);
     let mut initial_preserved = doc.preserved.clone().expect("preserved");
     populate_baseline_digests(&mut initial_preserved, &doc);
     doc.preserved = Some(initial_preserved.clone());
@@ -541,16 +458,8 @@ fn f13_split_import_preserves_existing_retained_baselines() {
         "newcol".to_owned(),
         single_float_collection("newcol", "tok", 2.0),
     );
-    doc.styles.insert(
-        "new.style".to_owned(),
-        SharedStyle {
-            name: "new.style".to_owned(),
-            kind: SharedStyleKind::Paint,
-            paints: vec![Paint::default()],
-            text_style: None,
-            effects: Vec::new(),
-        },
-    );
+    doc.styles
+        .insert("new.style".to_owned(), solid_paint_style("new.style", None));
 
     let edited_digests = compute_baseline_digests(&doc);
     let formatter = MockFormatter::new();
@@ -564,15 +473,7 @@ fn f13_split_import_preserves_existing_retained_baselines() {
         (&split_plan, "preservation/fig-envelope.json"),
         (&single_plan, "edited.akdesign.fig-envelope.json"),
     ] {
-        let sidecar: PreservedFigData = serde_json::from_slice(
-            &plan
-                .writes
-                .iter()
-                .find(|w| w.rel_path == sidecar_path)
-                .expect("sidecar write")
-                .contents,
-        )
-        .expect("parse sidecar");
+        let sidecar = parse_sidecar_write(plan, sidecar_path);
         assert_eq!(
             sidecar.baseline_node_digests.get(&title_id),
             initial_preserved.baseline_node_digests.get(&title_id)
@@ -601,10 +502,10 @@ fn f13_split_import_preserves_existing_retained_baselines() {
             !sidecar
                 .baseline_node_digests
                 .contains_key(&NodeId::new("screen.profile"))
+                && !sidecar.baseline_collection_digests.contains_key("newcol")
+                && !sidecar.baseline_variable_digests.contains_key("newcol.tok")
+                && !sidecar.baseline_style_digests.contains_key("new.style")
         );
-        assert!(!sidecar.baseline_collection_digests.contains_key("newcol"));
-        assert!(!sidecar.baseline_variable_digests.contains_key("newcol.tok"));
-        assert!(!sidecar.baseline_style_digests.contains_key("new.style"));
     }
 }
 
@@ -658,18 +559,21 @@ fn reload_doc(engine: &DesignEngine, p: &AkDesignParser) -> AkDesignDocument {
     link_project(g).expect("link project").document
 }
 
-fn assert_glass_preserved(
-    doc: &AkDesignDocument,
-    g_id: &NodeId,
+struct ExpectedGlass<'a> {
+    g_id: &'a NodeId,
     wg: WireGuid,
-    expected_exp: &serde_json::Value,
-    orig_pat_bytes: &[u8],
-    orig_glass_bytes: &[u8],
-) {
+    export_settings: &'a PropertyValue,
+    sentinels: &'a [(&'a str, PropertyValue)],
+    blob0: &'a [u8],
+    pat_bytes: &'a [u8],
+    glass_bytes: &'a [u8],
+}
+
+fn assert_glass_preserved(doc: &AkDesignDocument, exp: &ExpectedGlass<'_>) {
     let p = doc.preserved.as_deref().expect("preserved fig data");
     let foreign: Vec<&PluginDataRecord> = p
         .plugin_data
-        .get(&wg)
+        .get(&exp.wg)
         .expect("plugin data for glass")
         .iter()
         .filter(|r| r.plugin_id != "akort.design")
@@ -679,21 +583,30 @@ fn assert_glass_preserved(
         vec![&PluginDataRecord {
             plugin_id: "com.thirdparty.qa".to_owned(),
             key: "opaque".to_owned(),
-            value: format!("{{\"guid\":\"{wg}\"}}"),
+            value: format!("{{\"guid\":\"{}\"}}", exp.wg),
         }]
     );
     assert_eq!(
-        p.node_unmodeled_fields
-            .get(&wg)
-            .and_then(|m| m.get("exportSettings")),
-        Some(expected_exp)
+        read_preserved_nc_field(p, exp.wg, "exportSettings").as_ref(),
+        Some(exp.export_settings)
     );
-    let g = &doc.nodes[g_id];
+    for (fname, expected) in exp.sentinels {
+        assert_eq!(
+            read_preserved_nc_field(p, exp.wg, fname).as_ref(),
+            Some(expected),
+            "expected preserved sentinel field `{fname}`"
+        );
+    }
+    assert_eq!(
+        read_preserved_blob_payload(p, 0).as_deref(),
+        Some(exp.blob0)
+    );
+    let g = &doc.nodes[exp.g_id];
     assert!(
-        matches!(&g.fills[0].kind, PaintKind::Pattern { raw } if raw.kiwi_bytes == orig_pat_bytes)
+        matches!(&g.fills[0].kind, PaintKind::Pattern { raw } if raw.kiwi_bytes == exp.pat_bytes)
     );
     assert!(
-        matches!(&g.effects[0].kind, EffectKind::Exotic { kind, raw } if kind == "GLASS" && raw.kiwi_bytes == orig_glass_bytes)
+        matches!(&g.effects[0].kind, EffectKind::Exotic { kind, raw } if kind == "GLASS" && raw.kiwi_bytes == exp.glass_bytes)
     );
 }
 
@@ -728,9 +641,11 @@ fn fa253fa_legacy_baseline_raw_paint_effect_build_and_sync_back() {
             .expect("node")
             .wire_guid = Some(WireGuid::new(3, lid));
     }
-    let exp = serde_json::json!([
+    let exp_json = serde_json::json!([
         {"suffix": "@2x", "imageType": "PNG", "constraint": {"type": "CONTENT_SCALE", "value": 2.0}}
     ]);
+    let exp_prop: PropertyValue = serde_json::from_value(exp_json.clone()).expect("exp prop");
+    let exp_raw = encode_node_change_field(default_fig_schema(), "exportSettings", &exp_prop);
     let mut pres = PreservedFigData::default();
     for wg in [WireGuid::new(3, 2), WireGuid::new(3, 3)] {
         pres.plugin_data.insert(
@@ -743,7 +658,7 @@ fn fa253fa_legacy_baseline_raw_paint_effect_build_and_sync_back() {
         );
         pres.node_unmodeled_fields.insert(
             wg,
-            BTreeMap::from([("exportSettings".to_owned(), exp.clone())]),
+            BTreeMap::from([("exportSettings".to_owned(), exp_raw.clone())]),
         );
     }
     seed.preserved = Some(pres.into());
@@ -813,22 +728,63 @@ fn fa253fa_legacy_baseline_raw_paint_effect_build_and_sync_back() {
     );
     assert!(
         compute_legacy_baseline_digest_candidates(&base).nodes[&g_id].contains(&fa_digests[&g_id])
-    );
-    assert!(
-        compute_legacy_baseline_digest_candidates(&imp_doc).nodes[&g_id]
-            .contains(&fa_digests[&g_id])
+            && compute_legacy_baseline_digest_candidates(&imp_doc).nodes[&g_id]
+                .contains(&fa_digests[&g_id])
     );
 
-    let fa_g_digest = fa_digests[&g_id].clone();
-    let fa_e_digest = fa_digests[&e_id].clone();
+    let legacy_blob0: &[u8] = b"\x01\x02\x03\x04";
+    let sentinel_fields: [(&str, serde_json::Value); 3] = [
+        (
+            "backgroundOpacity",
+            serde_json::json!({"$kiwiFloat": "Infinity"}),
+        ),
+        ("blobRef", serde_json::json!({"$kiwiBytes": "AQID"})),
+        ("leadingTrim", serde_json::json!({"$kiwiEnum": 999})),
+    ];
+    let expected_sentinels: [(&str, PropertyValue); 3] = [
+        (
+            "backgroundOpacity",
+            serde_json::from_value(sentinel_fields[0].1.clone()).expect("float sentinel"),
+        ),
+        (
+            "blobRef",
+            serde_json::from_value(sentinel_fields[1].1.clone()).expect("bytes sentinel"),
+        ),
+        (
+            "leadingTrim",
+            serde_json::from_value(sentinel_fields[2].1.clone()).expect("enum sentinel"),
+        ),
+    ];
+    let (fa_g_digest, fa_e_digest) = (fa_digests[&g_id].clone(), fa_digests[&e_id].clone());
     let sc_path = ws.path().join("preservation/fig-envelope.json");
     let mut sc: PreservedFigData =
         serde_json::from_slice(&std::fs::read(&sc_path).expect("read")).expect("sidecar");
     sc.baseline_node_digests = fa_digests;
-    std::fs::write(&sc_path, serde_json::to_vec_pretty(&sc).expect("json")).expect("write");
+    let legacy_sidecar_bytes =
+        preserved_to_fa253fa_json(&sc, legacy_blob0, glass_wg, &exp_json, &sentinel_fields);
+    let legacy_sidecar_str = std::str::from_utf8(&legacy_sidecar_bytes).expect("utf8 sidecar");
+    assert!(
+        legacy_sidecar_str.contains("\"raw_node_changes\"")
+            && legacy_sidecar_str.contains("\"blobs\"")
+            && !legacy_sidecar_str.contains("\"wire_store\"")
+    );
+    std::fs::write(&sc_path, &legacy_sidecar_bytes).expect("write legacy sidecar");
 
-    // 1. Build path: untouched raw-paint/effect node must not drift; edited node must invalidate.
+    // 1. Build path: legacy JSON sidecar upgrades cleanly; untouched node has 0 drift; edited invalidates.
     let clean = reload_doc(&engine, &p);
+    let clean_p = clean.preserved.as_deref().expect("upgraded preserved");
+    assert!(clean_p.has_wire_node(glass_wg));
+    assert_eq!(
+        read_preserved_blob_payload(clean_p, 0).as_deref(),
+        Some(legacy_blob0)
+    );
+    assert!(
+        clean_p
+            .node_unmodeled_fields
+            .get(&glass_wg)
+            .and_then(|m| m.get("exportSettings"))
+            .is_some_and(|raw| !raw.is_empty())
+    );
     assert!(compute_invalidation_closure(&clean, None, None).is_clean_roundtrip);
     let mut h_mod = p
         .parse_with_file(
@@ -851,23 +807,28 @@ fn fa253fa_legacy_baseline_raw_paint_effect_build_and_sync_back() {
         .import_fig(&std::fs::read(ws.path().join(&built.path)).expect("fig"))
         .expect("import built");
     assert!((built_doc.nodes[&e_id].width - 240.0).abs() < 1e-3);
-    assert!(
-        matches!(&built_doc.nodes[&g_id].fills[0].kind, PaintKind::Pattern { raw } if !raw.kiwi_bytes.is_empty())
+    assert_eq!(
+        read_preserved_nc_field(
+            built_doc.preserved.as_deref().expect("built preserved"),
+            WireGuid::new(3, 3),
+            "exportSettings"
+        )
+        .as_ref(),
+        Some(&exp_prop)
     );
-    assert!(
-        matches!(&built_doc.nodes[&g_id].effects[0].kind, EffectKind::Exotic { kind, raw } if kind == "GLASS" && !raw.kiwi_bytes.is_empty())
-    );
-    assert_glass_preserved(
-        &built_doc,
-        &g_id,
-        glass_wg,
-        &exp,
-        &orig_pat_bytes,
-        &orig_glass_bytes,
-    );
+    let glass_exp = ExpectedGlass {
+        g_id: &g_id,
+        wg: glass_wg,
+        export_settings: &exp_prop,
+        sentinels: &expected_sentinels,
+        blob0: legacy_blob0,
+        pat_bytes: &orig_pat_bytes,
+        glass_bytes: &orig_glass_bytes,
+    };
+    assert_glass_preserved(&built_doc, &glass_exp);
 
-    // 2. sync_back path: kiwi("<b64>") raw node must still match carried-over fa253fa baseline.
-    let mut inc = imp_doc;
+    // 2. sync_back path: upgrades legacy sidecar on disk, preserves untouched node, updates edited node.
+    let mut inc = built_doc;
     inc.nodes.get_mut(&e_id).expect("edited").width = 300.0;
     let inc_fig = c
         .compile_fig(&inc, &imp_assets, None)
@@ -875,6 +836,11 @@ fn fa253fa_legacy_baseline_raw_paint_effect_build_and_sync_back() {
     std::fs::write(ws.path().join("incoming.fig"), &inc_fig).expect("write fig");
 
     engine.sync_back("incoming.fig").expect("sync_back");
+    let synced_sidecar_str = std::fs::read_to_string(&sc_path).expect("read synced sidecar");
+    assert!(
+        synced_sidecar_str.contains("\"wire_store\"")
+            && !synced_sidecar_str.contains("\"raw_node_changes\"")
+    );
     let synced_src = std::fs::read_to_string(&home_path).expect("synced");
     assert!(synced_src.contains("fill pattern kiwi(\""));
     assert!(synced_src.contains("effect-exotic \"GLASS\" kiwi(\""));
@@ -893,17 +859,9 @@ fn fa253fa_legacy_baseline_raw_paint_effect_build_and_sync_back() {
     let sync_inv = compute_invalidation_closure(&synced_doc, None, None);
     assert!(sync_inv.is_clean_roundtrip, "{sync_inv:?}");
     assert!(!sync_inv.invalidated_nodes.contains(&g_id));
-    assert_glass_preserved(
-        &synced_doc,
-        &g_id,
-        glass_wg,
-        &exp,
-        &orig_pat_bytes,
-        &orig_glass_bytes,
-    );
+    assert_glass_preserved(&synced_doc, &glass_exp);
 
-    // Even when a synced kiwi("<b64>") node is checked against its carried-over fa253fa digest
-    // alongside a further edit, only the edited node invalidates.
+    // Synced kiwi("<b64>") node checked against carried-over fa253fa digest still has 0 drift.
     let mut post_sync_legacy = synced_doc;
     let mut post_p = (**post_sync_legacy.preserved.as_ref().expect("p")).clone();
     post_p
@@ -914,6 +872,19 @@ fn fa253fa_legacy_baseline_raw_paint_effect_build_and_sync_back() {
     let post_inv = compute_invalidation_closure(&post_sync_legacy, None, None);
     assert!(!post_inv.invalidated_nodes.contains(&g_id));
     assert!(post_inv.invalidated_nodes.contains(&e_id));
+
+    // Legacy derived_text raw_json + blobs upgrade populates typed DerivedTextData and wire_store blobs.
+    let dt_json = br#"{"blobs":{"0":{"index":0,"sha256":"","bytes_b64":"AQID"}},"derived_text":{"9:1":{"raw_json":{"glyphs":[{"commandsBlob":0,"position":{"x":4.0,"y":12.0},"fontSize":14.0,"firstCharacter":0}]},"glyph_blobs":[0]}}}"#;
+    let (dt_budget, dt_limits) = (RequestMemoryBudget::default(), DesignLimits::default());
+    let (upgraded_dt, _dt_res) =
+        upgrade_legacy_preserved_envelope_with_budget(dt_json, &dt_budget, &dt_limits)
+            .expect("upgrade legacy derived_text");
+    let dt = &upgraded_dt.derived_text[&WireGuid::new(9, 1)];
+    assert!(!dt.raw_kiwi_bytes.is_empty() && dt.glyph_blobs == vec![0] && dt.glyphs.len() == 1);
+    assert_eq!(
+        read_preserved_blob_payload(&upgraded_dt, 0).as_deref(),
+        Some(&[1u8, 2, 3][..])
+    );
 }
 
 #[test]

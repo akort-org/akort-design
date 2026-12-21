@@ -20,15 +20,15 @@ use akort_design::ir::{
 };
 use akort_design::kiwi::convert::decode_commands_blob_with_budget;
 use akort_design::kiwi::{
-    FIG_KIWI_DEFAULT_VERSION, FigContainerKind, KiwiValue as K, decode_binary_schema,
-    encode_fig_container, encode_message, import_fig_with_budget,
+    FIG_KIWI_DEFAULT_VERSION, FigContainerKind, KiwiValue as K, WireMessageSplicer,
+    decode_binary_schema, default_fig_schema, encode_fig_container, encode_message,
+    import_fig_with_budget,
 };
 use akort_design::lang::parse_source;
-use akort_design::limits::{MAX_FIG_INPUT_BYTES, RequestMemoryBudget};
+use akort_design::limits::{DesignLimits, MAX_FIG_INPUT_BYTES, RequestMemoryBudget};
 use akort_design::parity::decode_png_to_rgba;
 use akort_design::raster::{RasterOptions, Rasterizer};
 use akort_design::split_io::compute_legacy_baseline_digests;
-use serde_json::json;
 use tempfile::TempDir;
 
 #[cfg(unix)]
@@ -468,7 +468,53 @@ fn f222_legacy_text_style_digest_reconstructs_raw_fill_paints() {
     assert_ne!(pre.styles["Hero"], single.styles["Hero"]);
 
     let sg = WireGuid::new(1, 77);
+    let schema = default_fig_schema();
+    let (budget, limits) = (RequestMemoryBudget::default(), DesignLimits::default());
+    let mut splicer = WireMessageSplicer::new(&budget).expect("splicer");
+    let raw_paint = |vis, op, bm, c: ColorRgba| {
+        kv([
+            ("type", K::enum_named("SOLID")),
+            ("visible", K::Bool(vis)),
+            ("opacity", K::Float(op)),
+            ("blendMode", K::enum_named(bm)),
+            (
+                "color",
+                kv([
+                    ("r", K::Float(c.r)),
+                    ("g", K::Float(c.g)),
+                    ("b", K::Float(c.b)),
+                    ("a", K::Float(c.a)),
+                ]),
+            ),
+        ])
+    };
+    let style_nc = kv([
+        (
+            "guid",
+            kv([
+                ("sessionID", K::Uint(sg.session_id)),
+                ("localID", K::Uint(sg.local_id)),
+            ]),
+        ),
+        ("phase", K::enum_named("CREATED")),
+        ("type", K::enum_named("TEXT")),
+        ("styleType", K::enum_named("TEXT")),
+        (
+            "fillPaints",
+            K::Array(vec![
+                raw_paint(true, 0.5, "MULTIPLY", c1),
+                raw_paint(false, 0.75, "NORMAL", c2),
+            ]),
+        ),
+    ]);
+    splicer
+        .push_node_change_strict(schema, &style_nc)
+        .expect("push style nc");
+    let (wire_store, _res) = splicer
+        .finish_compact_store(schema, &limits)
+        .expect("wire store");
     let mut p = PreservedFigData {
+        wire_store,
         baseline_node_digests: pre.nodes,
         baseline_collection_digests: pre.collections,
         baseline_variable_digests: pre.variables,
@@ -476,13 +522,6 @@ fn f222_legacy_text_style_digest_reconstructs_raw_fill_paints() {
         ..PreservedFigData::default()
     };
     p.resource_guids.insert("style:Hero".into(), sg);
-    p.raw_node_changes.insert(sg, json!({
-        "styleType": "TEXT",
-        "fillPaints": [
-            {"type": "SOLID", "visible": true, "opacity": 0.5, "blendMode": "MULTIPLY", "color": {"r": 0.25, "g": 0.5, "b": 0.75, "a": 1.0}},
-            {"type": "SOLID", "visible": false, "opacity": 0.75, "blendMode": "NORMAL", "color": {"r": 0.875, "g": 0.125, "b": 0.25, "a": 1.0}}
-        ]
-    }));
     doc.preserved = Some(SharedPreservedFigData::new(p));
     let recon = compute_legacy_baseline_digests(&doc);
     assert_eq!(recon.styles["Hero"], pre.styles["Hero"]);

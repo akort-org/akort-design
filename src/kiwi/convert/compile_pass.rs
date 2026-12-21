@@ -13,7 +13,6 @@ use crate::kiwi::schema_table::{
 use crate::kiwi::stream::{WireMessageSplicer, WireStoreReader};
 use crate::kiwi::wire::ByteWriter;
 use crate::limits::{DesignLimits, MemoryReservation, RequestMemoryBudget};
-use crate::split_io::compute_baseline_digests;
 
 use super::blob_table::{
     BlobTable, GuidAllocator, apply_preserved_unmodeled, apply_raw_unmodeled_fields,
@@ -757,13 +756,6 @@ fn compile_fig_inner(
     let (mut emitted_guids, mut emitted_nodes) = (BTreeSet::new(), BTreeSet::new());
     let (empty_fonts, mut grid_col_track_guids, mut grid_row_track_guids) =
         (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
-    let has_baselines =
-        preserved.is_some_and(|p| !p.baseline_node_digests.is_empty() && !p.wire_store.is_empty());
-    let current_node_digests = if has_baselines {
-        compute_baseline_digests(doc).nodes
-    } else {
-        BTreeMap::new()
-    };
 
     emit_doc_node(&wctx, doc_guid, &mut pending, &mut emitted_guids)?;
     let keep_page_pos = preserved.zip(wire_reader.as_ref()).is_some_and(|(p, r)| {
@@ -779,7 +771,6 @@ fn compile_fig_inner(
         budget,
         limits,
         invalidated_set: prepared.map(|p| &p.invalidated_nodes),
-        current_node_digests: &current_node_digests,
         font_faces: prepared.map_or(&empty_fonts, |p| &p.font_faces),
         node_id_to_guid: &id_to_g,
         col_name_to_guid: &col_to_g,
@@ -841,7 +832,6 @@ fn compile_fig_inner(
         };
         export_page_subtree_nodes(&mut stack, &export_ctx, &mut state)?;
     }
-    drop(current_node_digests);
 
     if needs_ic {
         let ic_ctx = InternalCanvasEmitCtx {

@@ -11,12 +11,11 @@ use akort_design::ir::{
 use akort_design::kiwi::{
     FIG_KIWI_DEFAULT_VERSION, FigContainerKind, KiwiFigCompiler, KiwiValue, ZipWriteEntry,
     decode_binary_schema, decode_commands_blob, decode_fig_container, decode_message,
-    default_fig_schema, encode_fig_container, encode_message, read_zip_archive, write_zip_archive,
+    decode_message_exact, default_fig_schema, encode_fig_container, encode_message,
+    read_zip_archive, write_zip_archive,
 };
 use akort_design::text_icons::CosmicTextShaper;
 use akort_design::traits::{FigCompiler, TextShaper};
-
-use crate::common::decode_fig_message_parts;
 
 #[test]
 fn prepared_render_data_emits_derived_text_for_invalidated_nodes() {
@@ -153,8 +152,15 @@ fn prepared_render_data_emits_derived_text_for_invalidated_nodes() {
         .get(&guid)
         .expect("derived_text snapshot populated from PreparedRenderData");
     assert_eq!(dt_snap.glyph_blobs.len(), 3);
-    assert!(dt_snap.raw_json.get("baselines").is_some());
-    assert!(dt_snap.raw_json.get("fontMetaData").is_some());
+    let dt_schema = if rt_preserved.schema_blob.is_empty() {
+        default_fig_schema().clone()
+    } else {
+        decode_binary_schema(&rt_preserved.schema_blob).expect("decode preserved schema")
+    };
+    let dt_val = decode_message_exact(&dt_schema, "DerivedTextData", &dt_snap.raw_kiwi_bytes)
+        .expect("decode preserved derived_text raw_kiwi_bytes");
+    assert!(dt_val.field("baselines").is_some());
+    assert!(dt_val.field("fontMetaData").is_some());
 }
 
 #[test]
@@ -477,7 +483,7 @@ fn editing_text_node_preserves_inline_style_override_image_paint() {
         .id
         .clone();
 
-    // Move & resize the Text node so export rebuilds its NodeChange instead of reusing raw_node_changes.
+    // Move & resize the Text node so export rebuilds its NodeChange instead of reusing wire_store.
     {
         let tn = doc.nodes.get_mut(&text_id).expect("text node");
         tn.transform.m02 = 42.0;
@@ -621,14 +627,27 @@ fn wrapped_auto_layout_space_between_align_content_roundtrips() {
         .expect("compile wrapped frame");
     let (rt, _) = compiler.import_fig(&fig).expect("import wrapped frame");
     let frame_guid = rt.nodes[&frame_id].wire_guid.expect("frame guid");
-    let (wire_ncs, _) = decode_fig_message_parts(&fig);
-    let wire_frame = wire_ncs[&(frame_guid.session_id, frame_guid.local_id)]
-        .last()
+    let zip = read_zip_archive(&fig).expect("read fig zip");
+    let container = decode_fig_container(&zip["canvas.fig"]).expect("decode canvas.fig");
+    let schema = decode_binary_schema(&container.schema_raw).expect("decode schema");
+    let msg = decode_message(&schema, "Message", &container.data_raw).expect("decode message");
+    let wire_frame = msg
+        .field("nodeChanges")
+        .and_then(KiwiValue::as_array)
+        .expect("nodeChanges")
+        .iter()
+        .rev()
+        .find(|nc| {
+            nc.field("guid").is_some_and(|g| {
+                g.field("sessionID").and_then(KiwiValue::as_u32) == Some(frame_guid.session_id)
+                    && g.field("localID").and_then(KiwiValue::as_u32) == Some(frame_guid.local_id)
+            })
+        })
         .expect("wire frame");
     assert_eq!(
         wire_frame
-            .get("stackCounterAlignContent")
-            .and_then(serde_json::Value::as_str),
+            .field("stackCounterAlignContent")
+            .and_then(KiwiValue::as_str),
         Some("SPACE_BETWEEN")
     );
     assert_eq!(

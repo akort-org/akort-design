@@ -2,9 +2,10 @@ use std::collections::BTreeMap;
 
 use akort_design::error::DesignError;
 use akort_design::ir::{
-    AkDesignDocument, AssetSnapshot, AssetStore, BlendMode, ColorRgba, FilePrecondition,
-    InstanceOverride, LimitsProfile, NodeId, NodeKind, OverrideValue, PageMeta, Paint, PaintKind,
-    ParseMode, PreservedFigData, ProjectLimitsConfig, ProjectManifest,
+    AkDesignDocument, AssetSnapshot, AssetStore, BlendMode, ColorRgba, DerivedTextData,
+    DerivedTextGlyph, FilePrecondition, InstanceOverride, LimitsProfile, NodeId, NodeKind,
+    OverrideValue, PageMeta, Paint, PaintKind, ParseMode, PreservedFigData, ProjectLimitsConfig,
+    ProjectManifest, WireGuid,
 };
 use akort_design::lang::{AkDesignFormatter, AkDesignParser};
 use akort_design::limits::{
@@ -16,11 +17,31 @@ use akort_design::split_io::{
     split_import, split_import_with_limits,
 };
 
-use crate::common::{MockFormatter, build_rich_document, make_digest, make_node};
+use crate::common::{
+    MockFormatter, build_rich_document, build_wire_store_for_guids, make_digest, make_node,
+};
 
 #[test]
 fn single_file_import_emits_source_sidecar_and_assets() {
-    let (doc, assets) = build_rich_document();
+    let (mut doc, assets) = build_rich_document();
+    if let Some(pres) = doc.preserved.as_mut() {
+        pres.wire_store = build_wire_store_for_guids(&[WireGuid::new(3, 1), WireGuid::new(3, 3)]);
+        pres.derived_text.insert(
+            WireGuid::new(3, 3),
+            DerivedTextData {
+                glyphs: vec![DerivedTextGlyph {
+                    commands_blob: 0,
+                    position_x: Some(4.0),
+                    position_y: Some(12.0),
+                    rotation: 0.0,
+                    font_size: 14.0,
+                    first_character: Some(0),
+                }],
+                glyph_blobs: vec![0],
+                raw_kiwi_bytes: vec![0],
+            },
+        );
+    }
     let formatter = MockFormatter::new();
     let existing_main = make_digest(7, 1_700_000_000_123_456_789);
     let mut existing_digests = BTreeMap::new();
@@ -52,6 +73,14 @@ fn single_file_import_emits_source_sidecar_and_assets() {
     let mut expected_preserved = doc.preserved.clone().expect("preserved");
     populate_baseline_digests(&mut expected_preserved, &doc);
     assert_eq!(as_preserved, *expected_preserved);
+    assert!(as_preserved.wire_store.has_node(WireGuid::new(3, 1)));
+    assert!(as_preserved.extra_blobs.contains_key(&0));
+    assert!(
+        as_preserved
+            .node_unmodeled_fields
+            .contains_key(&WireGuid::new(3, 1))
+    );
+    assert!(as_preserved.derived_text.contains_key(&WireGuid::new(3, 3)));
     assert!(
         as_preserved
             .baseline_node_digests

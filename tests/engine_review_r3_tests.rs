@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -95,10 +96,10 @@ fn f171_sidecar_shape_preflight_bounds_compact_arrays_and_allows_large_strings()
     let fs = JailedFs::new(dir.path()).unwrap();
     let sc_rel = single_file_sidecar_path("app.akdesign");
 
-    let compact_elems = std::iter::repeat_n("0", 12_000)
+    let compact_elems = std::iter::repeat_n(r#""""#, 12_000)
         .collect::<Vec<_>>()
         .join(",");
-    let valid_compact = format!(r#"{{"raw_node_changes":{{"0:1":[{compact_elems}]}}}}"#);
+    let valid_compact = format!(r#"{{"mode_order":{{"m":[{compact_elems}]}}}}"#);
     let compact_bytes = valid_compact.as_bytes();
     let tight_budget_bytes = 256 << 10;
     assert!(
@@ -115,32 +116,48 @@ fn f171_sidecar_shape_preflight_bounds_compact_arrays_and_allows_large_strings()
     assert!(preflight_compact > tight_budget_bytes as u64);
 
     // Invalid trailing syntax proves rejection happens in preflight BEFORE serde_json::from_slice.
-    let malformed_compact = format!(r#"{{"raw_node_changes":{{"0:1":[{compact_elems}]}}BROKEN"#);
-    wf(dir.path(), &sc_rel, malformed_compact.as_bytes());
+    let malformed_compact = format!(r#"{{"mode_order":{{"m":[{compact_elems}]}}BROKEN"#);
     let tight = Rmb::new(tight_budget_bytes);
-    let err = load_preservation_sidecar_with_budget(&fs, &sc_rel, Some(&tight)).unwrap_err();
-    assert!(matches!(
-        err,
-        DE::LimitExceeded {
-            limit: "MAX_PEAK_REQUEST_BYTES",
-            ..
-        }
-    ));
-    assert_eq!(tight.current_bytes(), 0);
+    for raw in [malformed_compact.as_bytes(), compact_bytes] {
+        wf(dir.path(), &sc_rel, raw);
+        let err = load_preservation_sidecar_with_budget(&fs, &sc_rel, Some(&tight)).unwrap_err();
+        assert!(matches!(
+            err,
+            DE::LimitExceeded {
+                limit: "MAX_PEAK_REQUEST_BYTES",
+                ..
+            }
+        ));
+        assert_eq!(tight.current_bytes(), 0);
+    }
 
-    wf(dir.path(), &sc_rel, compact_bytes);
-    let err_valid = load_preservation_sidecar_with_budget(&fs, &sc_rel, Some(&tight)).unwrap_err();
-    assert!(matches!(
-        err_valid,
-        DE::LimitExceeded {
-            limit: "MAX_PEAK_REQUEST_BYTES",
-            ..
-        }
-    ));
-    assert_eq!(tight.current_bytes(), 0);
+    let legacy_elems = std::iter::repeat_n("0", 12_000)
+        .collect::<Vec<_>>()
+        .join(",");
+    let legacy_compact = format!(r#"{{"raw_node_changes":{{"0:1":[{legacy_elems}]}}}}"#);
+    let legacy_malformed = format!(r#"{{"raw_node_changes":{{"0:1":[{legacy_elems}]}}BROKEN"#);
+    assert!(legacy_compact.len() * 7 < tight_budget_bytes);
+    let legacy_prop: PropertyValue = serde_json::from_str(&format!("[{legacy_elems}]")).unwrap();
+    let legacy_estimated = legacy_prop.estimated_heap_bytes();
+    assert!(legacy_estimated > tight_budget_bytes);
+    let preflight_legacy = estimate_sidecar_json_parse_peak_bytes(legacy_compact.as_bytes());
+    assert!(preflight_legacy >= legacy_estimated as u64);
+    assert!(preflight_legacy > tight_budget_bytes as u64);
+    for raw in [legacy_malformed.as_bytes(), legacy_compact.as_bytes()] {
+        wf(dir.path(), &sc_rel, raw);
+        let err = load_preservation_sidecar_with_budget(&fs, &sc_rel, Some(&tight)).unwrap_err();
+        assert!(matches!(
+            err,
+            DE::LimitExceeded {
+                limit: "MAX_PEAK_REQUEST_BYTES",
+                ..
+            }
+        ));
+        assert_eq!(tight.current_bytes(), 0);
+    }
 
     let mut string_heavy = PreservedFigData::default();
-    string_heavy.blobs.insert(
+    string_heavy.extra_blobs.insert(
         0,
         RawBlobRef {
             index: 0,
@@ -164,7 +181,7 @@ fn f171_sidecar_shape_preflight_bounds_compact_arrays_and_allows_large_strings()
             .unwrap()
             .unwrap();
     assert_eq!(raw_len, string_bytes.len());
-    assert_eq!(loaded.blobs[&0].bytes_b64.len(), 400 << 10);
+    assert_eq!(loaded.extra_blobs[&0].bytes_b64.len(), 400 << 10);
     assert!(budget.peak_bytes() <= budget_2mib);
     drop(loaded);
     assert_eq!(budget.current_bytes(), 0);
@@ -281,11 +298,14 @@ fn f174_sidecar_preflight_and_retained_cover_btree_leaves_and_escaped_strings() 
     let fs = JailedFs::new(dir.path()).unwrap();
     let sc_rel = single_file_sidecar_path("objs.akdesign");
 
-    // Array of 1-field JSON objects: each allocates a ~632B BTreeMap leaf in Rust 1.100.1.
-    let obj_elems = std::iter::repeat_n(r#"{"a":1}"#, 400)
-        .collect::<Vec<_>>()
-        .join(",");
-    let obj_json = format!(r#"{{"raw_node_changes":{{"0:1":[{obj_elems}]}}}}"#);
+    // 400 1-entry nested maps: each allocates a ~632B BTreeMap first leaf in Rust 1.100.1.
+    let ns_entries: Vec<String> = (0..400u32)
+        .map(|i| format!(r#""n{i}":{{"a":"1"}}"#))
+        .collect();
+    let obj_json = format!(
+        r#"{{"shared_plugin_data":{{"0:1":{{{}}}}}}}"#,
+        ns_entries.join(",")
+    );
     let obj_bytes = obj_json.as_bytes();
     let parsed_objs: PreservedFigData = serde_json::from_slice(obj_bytes).unwrap();
     let retained_objs = parsed_objs.estimated_heap_bytes();
@@ -312,10 +332,25 @@ fn f174_sidecar_preflight_and_retained_cover_btree_leaves_and_escaped_strings() 
     ));
     assert_eq!(tight.current_bytes(), 0);
 
+    let legacy_elems = std::iter::repeat_n(r#"{"a":1}"#, 400)
+        .collect::<Vec<_>>()
+        .join(",");
+    let legacy_obj_json = format!(r#"{{"raw_node_changes":{{"0:1":[{legacy_elems}]}}}}"#);
+    wf(dir.path(), &sc_rel, legacy_obj_json.as_bytes());
+    let err_legacy = load_preservation_sidecar_with_budget(&fs, &sc_rel, Some(&tight)).unwrap_err();
+    assert!(matches!(
+        err_legacy,
+        DE::LimitExceeded {
+            limit: "MAX_PEAK_REQUEST_BYTES",
+            ..
+        }
+    ));
+    assert_eq!(tight.current_bytes(), 0);
+
     // Escaped string charges 4x bytes (scratch Vec + owned String coexistence) vs 2x for plain.
-    let plain_json = format!(r#"{{"raw_node_changes":{{"0:1":"{}"}}}}"#, "x".repeat(4096));
+    let plain_json = format!(r#"{{"preserved_videos":{{"v":"{}"}}}}"#, "x".repeat(4096));
     let escaped_json = format!(
-        r#"{{"raw_node_changes":{{"0:1":"{}"}}}}"#,
+        r#"{{"preserved_videos":{{"v":"{}"}}}}"#,
         r#"\n"#.repeat(2048)
     );
     let preflight_plain = estimate_sidecar_json_parse_peak_bytes(plain_json.as_bytes());
@@ -356,12 +391,11 @@ fn f176_retained_estimate_covers_unmodeled_fields_and_field_presence_leaves() {
     let dir = TempDir::new().unwrap();
     let fs = JailedFs::new(dir.path()).unwrap();
 
-    // 250 nodes with 1-entry node_unmodeled_fields maps (~632B first leaf each)
-    // and non-empty present_fields + omitted_fields sets (~280B first leaf each).
+    // 250 nodes with 1-entry RawWireField maps (~632B leaf) and field-presence sets (~280B leaf).
     let mut unmodeled = Vec::with_capacity(250);
     let mut presence = Vec::with_capacity(250);
     for i in 0..250u32 {
-        unmodeled.push(format!(r#""1:{i}":{{"a":1}}"#));
+        unmodeled.push(format!(r#""1:{i}":{{"a":{{"kiwi_bytes":"AQ=="}}}}"#));
         presence.push(format!(
             r#""1:{i}":{{"present_fields":["x"],"omitted_fields":["y"]}}"#
         ));
@@ -408,20 +442,18 @@ fn f177_retained_estimate_charges_vec_and_string_backing_capacity() {
     let dir = TempDir::new().unwrap();
     let fs = JailedFs::new(dir.path()).unwrap();
 
-    // 1,000 one-element JSON arrays [null]: each Vec<Value> retains capacity(>=4) * size_of::<Value>() (>=128B).
-    let arrs = std::iter::repeat_n("[null]", 1_000)
-        .collect::<Vec<_>>()
-        .join(",");
-    let json = format!(r#"{{"raw_node_changes":{{"0:1":[{arrs}]}}}}"#);
+    // 1,000 one-element arrays: each Vec<String> retains capacity(>=4) * size_of::<String>().
+    let entries: Vec<String> = (0..1_000u32).map(|i| format!(r#""m{i}":["a"]"#)).collect();
+    let json = format!(r#"{{"mode_order":{{{}}}}}"#, entries.join(","));
     let bytes = json.as_bytes();
     let parsed: PreservedFigData = serde_json::from_slice(bytes).unwrap();
     let retained = parsed.estimated_heap_bytes();
     let preflight = estimate_sidecar_json_parse_peak_bytes(bytes);
 
-    let min_backing = 1_000 * 4 * std::mem::size_of::<serde_json::Value>();
+    let min_backing = 1_000 * 4 * std::mem::size_of::<String>();
     assert!(
         retained >= min_backing,
-        "retained estimate ({retained}) must cover 1,000 array backing capacities ({min_backing})"
+        "retained estimate ({retained}) must cover 1,000 Vec<String> backing capacities ({min_backing})"
     );
     assert!(
         preflight >= retained as u64,
@@ -443,7 +475,7 @@ fn f177_retained_estimate_charges_vec_and_string_backing_capacity() {
     drop(loaded);
     assert_eq!(budget.current_bytes(), 0);
 
-    // Also verify NodeId key capacity in source_to_wire & baseline_node_digests, plus spare Vec/String capacities.
+    // Also verify NodeId key capacity and spare capacities across binary wire store fields.
     let mut cap_doc = PreservedFigData::default();
     let mut s2w_key = String::with_capacity(64 << 10);
     s2w_key.push('a');
@@ -467,15 +499,35 @@ fn f177_retained_estimate_charges_vec_and_string_backing_capacity() {
         value: "v".to_owned(),
     });
     cap_doc.plugin_data.insert(WireGuid::new(1, 2), recs);
-    let mut json_obj = serde_json::Map::new();
-    let mut json_key = String::with_capacity(16 << 10);
-    json_key.push('k');
-    let mut json_val = String::with_capacity(16 << 10);
-    json_val.push('v');
-    json_obj.insert(json_key, serde_json::Value::String(json_val));
-    cap_doc
-        .raw_node_changes
-        .insert(WireGuid::new(1, 3), serde_json::Value::Object(json_obj));
+    cap_doc.wire_store.message_deflated = Vec::with_capacity(16 << 10);
+    cap_doc.wire_store.blob_slices = Vec::with_capacity(256);
+    let mut unmodeled_key = String::with_capacity(16 << 10);
+    unmodeled_key.push('k');
+    cap_doc.node_unmodeled_fields.insert(
+        WireGuid::new(1, 3),
+        BTreeMap::from([(
+            unmodeled_key,
+            RawWireField {
+                kiwi_bytes: Vec::with_capacity(16 << 10),
+            },
+        )]),
+    );
+    cap_doc.derived_text.insert(
+        WireGuid::new(1, 4),
+        DerivedTextData {
+            glyphs: Vec::with_capacity(128),
+            glyph_blobs: Vec::with_capacity(256),
+            raw_kiwi_bytes: Vec::with_capacity(8 << 10),
+        },
+    );
+    cap_doc.extra_blobs.insert(
+        0,
+        RawBlobRef {
+            index: 0,
+            sha256: String::with_capacity(4 << 10),
+            bytes_b64: String::with_capacity(8 << 10),
+        },
+    );
     let expected_min = (64 << 10)
         + (64 << 10)
         + (32 << 10)
@@ -483,8 +535,15 @@ fn f177_retained_estimate_charges_vec_and_string_backing_capacity() {
         + (8 << 10)
         + (16 << 10)
         + (16 << 10)
+        + (16 << 10)
+        + (8 << 10)
+        + (4 << 10)
+        + (8 << 10)
         + 1024 * std::mem::size_of::<String>()
-        + 256 * std::mem::size_of::<PluginDataRecord>();
+        + 256 * std::mem::size_of::<PluginDataRecord>()
+        + 256 * std::mem::size_of::<WireBlobSlice>()
+        + 128 * std::mem::size_of::<DerivedTextGlyph>()
+        + 256 * std::mem::size_of::<u32>();
     assert!(
         cap_doc.estimated_heap_bytes() >= expected_min,
         "estimated_heap_bytes ({}) must charge NodeId key, Vec, and String backing capacities (>= {expected_min})",

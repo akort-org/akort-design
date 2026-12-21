@@ -1,0 +1,599 @@
+use std::collections::BTreeMap;
+
+use akort_design::ir::{
+    DocumentColorProfile, NodeId, NodeKind, PluginDataRecord, PreservedFigData, SharedStyle,
+    SharedStyleKind, SourceId, TextStyle, VariableDef, VariableType, VariableValue, WireGuid,
+};
+use akort_design::vcs::{merge_scenes, validate_document_invariants};
+
+use crate::common::{make_node, sample_base_document, solid_paint};
+
+#[test]
+fn merge_disjoint_artboards_auto_merges_deterministically() {
+    let base = sample_base_document();
+    let mut ours = base.clone();
+    let mut theirs = base.clone();
+
+    let mut settings_ab = make_node(
+        "settings",
+        Some("settings"),
+        NodeKind::Frame,
+        "Settings",
+        None,
+        1440.0,
+        900.0,
+    );
+    settings_ab.is_artboard = true;
+    settings_ab.order_key = "b0".to_owned();
+    ours.pages[0].root_children.push(settings_ab.id.clone());
+    ours.nodes.insert(settings_ab.id.clone(), settings_ab);
+
+    let mut profile_ab = make_node(
+        "profile",
+        Some("profile"),
+        NodeKind::Frame,
+        "Profile",
+        None,
+        1440.0,
+        900.0,
+    );
+    profile_ab.is_artboard = true;
+    profile_ab.order_key = "a5".to_owned();
+    theirs.pages[0].root_children.push(profile_ab.id.clone());
+    theirs.nodes.insert(profile_ab.id.clone(), profile_ab);
+
+    let forward = merge_scenes(&base, &ours, &theirs).expect("forward merge");
+    let reversed = merge_scenes(&base, &theirs, &ours).expect("reversed merge");
+
+    assert!(forward.conflicts.is_empty());
+    assert!(reversed.conflicts.is_empty());
+    assert!(forward.auto_merged_count >= 2);
+    assert_eq!(
+        forward.document.pages[0].root_children,
+        vec![
+            NodeId::new("dashboard"),
+            NodeId::new("profile"),
+            NodeId::new("settings"),
+        ]
+    );
+    assert_eq!(
+        forward.document.pages[0].root_children,
+        reversed.document.pages[0].root_children
+    );
+}
+
+#[test]
+fn merge_disjoint_properties_on_same_node_has_zero_conflicts() {
+    let base = sample_base_document();
+    let mut ours = base.clone();
+    let mut theirs = base.clone();
+
+    let o_body = ours.nodes.get_mut(&NodeId::new("body")).expect("body");
+    o_body.width = 1200.0;
+    o_body.fills = vec![solid_paint("#161a22", Some("$Theme.bg.surface"))];
+
+    let t_body = theirs.nodes.get_mut(&NodeId::new("body")).expect("body");
+    t_body.name = "Main Body".to_owned();
+    t_body.opacity = 0.85;
+    t_body
+        .variable_bindings
+        .fields
+        .insert("fill".to_owned(), "$Theme.bg.surface".to_owned());
+
+    let result = merge_scenes(&base, &ours, &theirs).expect("merge should succeed");
+    assert!(result.conflicts.is_empty());
+    assert!(result.auto_merged_count >= 5);
+
+    let merged_body = result
+        .document
+        .nodes
+        .get(&NodeId::new("body"))
+        .expect("merged body");
+    assert!((merged_body.width - 1200.0).abs() < f32::EPSILON);
+    assert_eq!(merged_body.fills.len(), 1);
+    assert_eq!(merged_body.name, "Main Body");
+    assert!((merged_body.opacity - 0.85).abs() < f32::EPSILON);
+    assert_eq!(
+        merged_body
+            .variable_bindings
+            .fields
+            .get("gap")
+            .map(String::as_str),
+        Some("$Theme.space.md")
+    );
+    assert_eq!(
+        merged_body
+            .variable_bindings
+            .fields
+            .get("fill")
+            .map(String::as_str),
+        Some("$Theme.bg.surface")
+    );
+}
+
+#[test]
+fn merge_same_property_divergence_reports_crisp_conflict() {
+    let base = sample_base_document();
+    let mut ours = base.clone();
+    let mut theirs = base.clone();
+
+    ours.nodes
+        .get_mut(&NodeId::new("body"))
+        .expect("body")
+        .width = 1024.0;
+    theirs
+        .nodes
+        .get_mut(&NodeId::new("body"))
+        .expect("body")
+        .width = 1280.0;
+
+    let result = merge_scenes(&base, &ours, &theirs).expect("merge returns candidate + conflict");
+    assert_eq!(result.conflicts.len(), 1);
+    let conflict = &result.conflicts[0];
+    assert_eq!(conflict.node_id, "source:dashboard.body");
+    assert_eq!(conflict.property, "width");
+    assert_eq!(conflict.base, serde_json::json!(1440.0));
+    assert_eq!(conflict.ours, serde_json::json!(1024.0));
+    assert_eq!(conflict.theirs, serde_json::json!(1280.0));
+    assert!(
+        (result
+            .document
+            .nodes
+            .get(&NodeId::new("body"))
+            .expect("body")
+            .width
+            - 1024.0)
+            .abs()
+            < f32::EPSILON
+    );
+}
+
+#[test]
+fn merge_tokens_styles_and_code_connect_disjoint_and_conflicting() {
+    let base = sample_base_document();
+    let mut ours = base.clone();
+    let mut theirs = base.clone();
+
+    // Disjoint token additions + disjoint style + disjoint code-connect.
+    ours.collections
+        .get_mut("Theme")
+        .expect("Theme")
+        .variables
+        .insert(
+            "radius.lg".to_owned(),
+            VariableDef {
+                name: "radius.lg".to_owned(),
+                var_type: VariableType::Float,
+                values_by_mode: BTreeMap::from([("dark".to_owned(), VariableValue::Float(16.0))]),
+                description: None,
+            },
+        );
+    theirs
+        .collections
+        .get_mut("Theme")
+        .expect("Theme")
+        .variables
+        .insert(
+            "radius.sm".to_owned(),
+            VariableDef {
+                name: "radius.sm".to_owned(),
+                var_type: VariableType::Float,
+                values_by_mode: BTreeMap::from([("dark".to_owned(), VariableValue::Float(4.0))]),
+                description: None,
+            },
+        );
+    theirs.styles.insert(
+        "HeroText".to_owned(),
+        SharedStyle {
+            name: "HeroText".to_owned(),
+            kind: SharedStyleKind::Text,
+            paints: Vec::new(),
+            text_style: Some(TextStyle::default()),
+            effects: Vec::new(),
+        },
+    );
+    ours.code_connect
+        .get_mut("header")
+        .expect("header cc")
+        .prop_map
+        .insert("subtitle".to_owned(), "headerSubtitle".to_owned());
+    theirs
+        .code_connect
+        .get_mut("header")
+        .expect("header cc")
+        .prop_map
+        .insert("actions".to_owned(), "headerActions".to_owned());
+
+    // Conflicting edit on `Theme.space.md` dark mode.
+    ours.collections
+        .get_mut("Theme")
+        .expect("Theme")
+        .variables
+        .get_mut("space.md")
+        .expect("space.md")
+        .values_by_mode
+        .insert("dark".to_owned(), VariableValue::Float(20.0));
+    theirs
+        .collections
+        .get_mut("Theme")
+        .expect("Theme")
+        .variables
+        .get_mut("space.md")
+        .expect("space.md")
+        .values_by_mode
+        .insert("dark".to_owned(), VariableValue::Float(24.0));
+
+    let res = merge_scenes(&base, &ours, &theirs).expect("merge tokens");
+    let theme = res.document.collections.get("Theme").expect("Theme");
+    assert!(theme.variables.contains_key("radius.lg"));
+    assert!(theme.variables.contains_key("radius.sm"));
+    assert!(res.document.styles.contains_key("HeroText"));
+
+    let cc = res.document.code_connect.get("header").expect("header cc");
+    assert_eq!(
+        cc.prop_map.get("subtitle").map(String::as_str),
+        Some("headerSubtitle")
+    );
+    assert_eq!(
+        cc.prop_map.get("actions").map(String::as_str),
+        Some("headerActions")
+    );
+
+    assert_eq!(res.conflicts.len(), 1);
+    assert_eq!(res.conflicts[0].node_id, "token:Theme.space.md");
+    assert_eq!(res.conflicts[0].property, "mode.dark");
+}
+
+#[test]
+fn merge_conflicting_reparent_never_produces_cycle() {
+    let base = sample_base_document();
+    let mut ours = base.clone();
+    let mut theirs = base.clone();
+
+    // `ours` moves `header` under `body`.
+    ours.nodes
+        .get_mut(&NodeId::new("dashboard"))
+        .expect("dashboard")
+        .children
+        .retain(|id| id != &NodeId::new("header"));
+    ours.nodes
+        .get_mut(&NodeId::new("header"))
+        .expect("header")
+        .parent = Some(NodeId::new("body"));
+    ours.nodes
+        .get_mut(&NodeId::new("body"))
+        .expect("body")
+        .children
+        .push(NodeId::new("header"));
+
+    // `theirs` moves `body` under `header`.
+    theirs
+        .nodes
+        .get_mut(&NodeId::new("dashboard"))
+        .expect("dashboard")
+        .children
+        .retain(|id| id != &NodeId::new("body"));
+    theirs
+        .nodes
+        .get_mut(&NodeId::new("body"))
+        .expect("body")
+        .parent = Some(NodeId::new("header"));
+    theirs
+        .nodes
+        .get_mut(&NodeId::new("header"))
+        .expect("header")
+        .children
+        .push(NodeId::new("body"));
+
+    let result = merge_scenes(&base, &ours, &theirs).expect("must break cycle cleanly");
+    assert!(
+        result
+            .conflicts
+            .iter()
+            .any(|c| c.property == "parent" && c.node_id == "source:dashboard.body")
+    );
+    validate_document_invariants(&result.document)
+        .expect("post-merge document must be acyclic and valid");
+}
+
+#[test]
+fn merge_delete_vs_modify_emits_existence_conflict_with_valid_ir() {
+    let base = sample_base_document();
+    let mut ours = base.clone();
+    let mut theirs = base.clone();
+
+    ours.nodes
+        .get_mut(&NodeId::new("body"))
+        .expect("body")
+        .width = 960.0;
+
+    theirs
+        .nodes
+        .get_mut(&NodeId::new("dashboard"))
+        .expect("dashboard")
+        .children
+        .retain(|id| id != &NodeId::new("body"));
+    theirs.nodes.remove(&NodeId::new("body"));
+
+    let result = merge_scenes(&base, &ours, &theirs).expect("delete-vs-modify must keep valid IR");
+    assert!(
+        result
+            .conflicts
+            .iter()
+            .any(|c| c.node_id == "source:dashboard.body" && c.property == "existence")
+    );
+    assert!(result.document.nodes.contains_key(&NodeId::new("body")));
+    validate_document_invariants(&result.document).expect("candidate document must remain valid");
+}
+
+#[test]
+fn merge_reconciles_colliding_wire_guids_and_delete_vs_edit_sidecars() {
+    let mut base = sample_base_document();
+    base.nodes
+        .get_mut(&NodeId::new("body"))
+        .expect("body")
+        .wire_guid = Some(WireGuid::new(1, 3));
+    base.preserved = Some(
+        PreservedFigData {
+            schema_blob: vec![0xAA, 0xBB],
+            container_version: 21,
+            color_profile: DocumentColorProfile::Srgb,
+            plugin_data: BTreeMap::from([(
+                WireGuid::new(1, 3),
+                vec![PluginDataRecord {
+                    plugin_id: "akort".to_owned(),
+                    key: "body_meta".to_owned(),
+                    value: "keep-me".to_owned(),
+                }],
+            )]),
+            source_to_wire: BTreeMap::from([
+                (NodeId::new("page-1"), WireGuid::new(0, 1)),
+                (NodeId::new("body"), WireGuid::new(1, 3)),
+            ]),
+            baseline_node_digests: BTreeMap::from([(
+                NodeId::new("body"),
+                "digest-body".to_owned(),
+            )]),
+            ..PreservedFigData::default()
+        }
+        .into(),
+    );
+
+    // Part A: both branches add distinct nodes with colliding WireGuid(1, 50).
+    let mut ours = base.clone();
+    let mut node_a = make_node(
+        "card-a",
+        Some("dashboard.card-a"),
+        NodeKind::Frame,
+        "Card A",
+        Some("header"),
+        100.0,
+        40.0,
+    );
+    node_a.order_key = "a1".to_owned();
+    node_a.wire_guid = Some(WireGuid::new(1, 50));
+    ours.nodes
+        .get_mut(&NodeId::new("header"))
+        .expect("header")
+        .children
+        .push(node_a.id.clone());
+    ours.nodes.insert(node_a.id.clone(), node_a);
+    let ours_p = ours.preserved.as_mut().expect("ours preserved");
+    ours_p
+        .source_to_wire
+        .insert(NodeId::new("card-a"), WireGuid::new(1, 50));
+    ours_p.plugin_data.insert(
+        WireGuid::new(1, 50),
+        vec![PluginDataRecord {
+            plugin_id: "akort".to_owned(),
+            key: "owner".to_owned(),
+            value: "ours".to_owned(),
+        }],
+    );
+
+    // Part B: ours modifies `body`, while theirs deletes `body` and removes its sidecar entries.
+    ours.nodes
+        .get_mut(&NodeId::new("body"))
+        .expect("body")
+        .width = 1000.0;
+
+    let mut theirs = base.clone();
+    let mut node_b = make_node(
+        "card-b",
+        Some("dashboard.card-b"),
+        NodeKind::Frame,
+        "Card B",
+        Some("header"),
+        100.0,
+        40.0,
+    );
+    node_b.order_key = "a2".to_owned();
+    node_b.wire_guid = Some(WireGuid::new(1, 50));
+    theirs
+        .nodes
+        .get_mut(&NodeId::new("header"))
+        .expect("header")
+        .children
+        .push(node_b.id.clone());
+    theirs.nodes.insert(node_b.id.clone(), node_b);
+    theirs
+        .nodes
+        .get_mut(&NodeId::new("dashboard"))
+        .expect("dashboard")
+        .children
+        .retain(|id| id != &NodeId::new("body"));
+    theirs.nodes.remove(&NodeId::new("body"));
+    let theirs_p = theirs.preserved.as_mut().expect("theirs preserved");
+    theirs_p.source_to_wire.remove(&NodeId::new("body"));
+    theirs_p.baseline_node_digests.remove(&NodeId::new("body"));
+    theirs_p.plugin_data.remove(&WireGuid::new(1, 3));
+    theirs_p
+        .source_to_wire
+        .insert(NodeId::new("card-b"), WireGuid::new(1, 50));
+    theirs_p.plugin_data.insert(
+        WireGuid::new(1, 50),
+        vec![PluginDataRecord {
+            plugin_id: "akort".to_owned(),
+            key: "owner".to_owned(),
+            value: "theirs".to_owned(),
+        }],
+    );
+
+    let merged = merge_scenes(&base, &ours, &theirs).expect("merge must reconcile wire guids");
+    validate_document_invariants(&merged.document).expect("merged doc valid");
+
+    let preserved = merged
+        .document
+        .preserved
+        .as_ref()
+        .expect("preserved retained");
+
+    // Colliding WireGuid(1, 50) must be split into two distinct GUIDs matching source_to_wire.
+    let guid_a = merged.document.nodes[&NodeId::new("card-a")]
+        .wire_guid
+        .expect("card-a guid");
+    let guid_b = merged.document.nodes[&NodeId::new("card-b")]
+        .wire_guid
+        .expect("card-b guid");
+    assert_ne!(guid_a, guid_b);
+    assert_eq!(
+        preserved.source_to_wire.get(&NodeId::new("card-a")),
+        Some(&guid_a)
+    );
+    assert_eq!(
+        preserved.source_to_wire.get(&NodeId::new("card-b")),
+        Some(&guid_b)
+    );
+    assert_eq!(
+        preserved
+            .plugin_data
+            .get(&guid_a)
+            .and_then(|v| v.first())
+            .map(|r| r.value.as_str()),
+        Some("ours")
+    );
+    assert_eq!(
+        preserved
+            .plugin_data
+            .get(&guid_b)
+            .and_then(|v| v.first())
+            .map(|r| r.value.as_str()),
+        Some("theirs")
+    );
+
+    // Resurrected delete-vs-modify `body` must retain wire_guid, source_to_wire, digest, and plugin_data.
+    let body_node = merged
+        .document
+        .nodes
+        .get(&NodeId::new("body"))
+        .expect("body survives");
+    assert_eq!(body_node.wire_guid, Some(WireGuid::new(1, 3)));
+    assert_eq!(
+        preserved.source_to_wire.get(&NodeId::new("body")),
+        Some(&WireGuid::new(1, 3))
+    );
+    assert_eq!(
+        preserved
+            .baseline_node_digests
+            .get(&NodeId::new("body"))
+            .map(String::as_str),
+        Some("digest-body")
+    );
+    assert_eq!(
+        preserved
+            .plugin_data
+            .get(&WireGuid::new(1, 3))
+            .and_then(|v| v.first())
+            .map(|r| r.value.as_str()),
+        Some("keep-me")
+    );
+}
+
+#[test]
+fn merge_resurrected_raw_component_preserves_id_over_colliding_sourced_node() {
+    let mut base = sample_base_document();
+    let mut raw_comp = make_node(
+        "btn",
+        None,
+        NodeKind::Component,
+        "Raw Button",
+        None,
+        120.0,
+        40.0,
+    );
+    raw_comp.order_key = "b0".to_owned();
+    base.pages[0].root_children.push(raw_comp.id.clone());
+    base.nodes.insert(raw_comp.id.clone(), raw_comp);
+    validate_document_invariants(&base).expect("base valid");
+
+    // Ours deletes raw component `btn` and reuses NodeId("btn") for a newly added sourced node.
+    let mut ours = base.clone();
+    ours.pages[0]
+        .root_children
+        .retain(|id| id != &NodeId::new("btn"));
+    ours.nodes.remove(&NodeId::new("btn"));
+    let mut sourced_reuser = make_node(
+        "btn",
+        Some("hero.btn"),
+        NodeKind::Rectangle,
+        "Hero CTA",
+        Some("body"),
+        140.0,
+        44.0,
+    );
+    sourced_reuser.order_key = "a0".to_owned();
+    ours.nodes
+        .get_mut(&NodeId::new("body"))
+        .expect("body")
+        .children
+        .push(sourced_reuser.id.clone());
+    ours.nodes.insert(sourced_reuser.id.clone(), sourced_reuser);
+
+    // Theirs keeps raw component `btn` unchanged and adds an Instance referencing `btn`.
+    let mut theirs = base.clone();
+    let mut inst = make_node(
+        "btn-inst",
+        Some("dashboard.btn-inst"),
+        NodeKind::Instance,
+        "Button Instance",
+        Some("body"),
+        120.0,
+        40.0,
+    );
+    inst.order_key = "a1".to_owned();
+    inst.component_id = Some(NodeId::new("btn"));
+    theirs
+        .nodes
+        .get_mut(&NodeId::new("body"))
+        .expect("body")
+        .children
+        .push(inst.id.clone());
+    theirs.nodes.insert(inst.id.clone(), inst);
+
+    let merged = merge_scenes(&base, &ours, &theirs)
+        .expect("resurrected raw component must keep original NodeId");
+    validate_document_invariants(&merged.document).expect("merged doc valid");
+
+    let comp_node = merged
+        .document
+        .nodes
+        .get(&NodeId::new("btn"))
+        .expect("resurrected raw component must keep NodeId(\"btn\")");
+    assert_eq!(comp_node.kind, NodeKind::Component);
+    assert!(comp_node.source_id.is_none());
+
+    let sourced_node = merged
+        .document
+        .nodes
+        .values()
+        .find(|n| n.source_id.as_ref().map(SourceId::as_str) == Some("hero.btn"))
+        .expect("sourced node survives");
+    assert_ne!(sourced_node.id, NodeId::new("btn"));
+
+    let inst_node = merged
+        .document
+        .nodes
+        .get(&NodeId::new("btn-inst"))
+        .expect("instance survives");
+    assert_eq!(inst_node.component_id, Some(NodeId::new("btn")));
+}

@@ -1,0 +1,596 @@
+use crate::error::DesignResult;
+use crate::ir::{
+    AutoLayout, GridPlacement, Justify, LayoutMode, LetterSpacing, LineHeight, ListStyle, NodeKind,
+    NodeRecord, Padding, SizingMode, TextAlign, TextAlignVertical, TextAutoResize, TextCase,
+    TextData, TextDecoration, TextRun, TextStyle,
+};
+use crate::lang::lexer::{Token, TokenKind};
+
+use super::Parser;
+
+impl<'a> Parser<'a> {
+    pub(super) fn apply_layout_node_attr(
+        &mut self,
+        node: &mut NodeRecord,
+        key: &str,
+    ) -> DesignResult<bool> {
+        match key {
+            "x" => node.transform.m02 = self.expect_f32("x")?,
+            "y" => node.transform.m12 = self.expect_f32("y")?,
+            "transform" => node.transform = self.parse_transform2d()?,
+            "w" => match &self.peek().kind {
+                TokenKind::Ident(s) if s == "fill" => {
+                    self.advance();
+                    node.layout_sizing_h = SizingMode::Fill;
+                }
+                TokenKind::Ident(s) if s == "hug" => {
+                    self.advance();
+                    node.layout_sizing_h = SizingMode::Hug;
+                }
+                TokenKind::TokenRef(tok) => {
+                    let tok = tok.clone();
+                    self.advance();
+                    node.variable_bindings
+                        .fields
+                        .insert("width".to_owned(), tok);
+                }
+                _ => {
+                    node.layout_sizing_h = SizingMode::Fixed;
+                    node.width = self.expect_f32("width")?;
+                }
+            },
+            "h" => match &self.peek().kind {
+                TokenKind::Ident(s) if s == "fill" => {
+                    self.advance();
+                    node.layout_sizing_v = SizingMode::Fill;
+                }
+                TokenKind::Ident(s) if s == "hug" => {
+                    self.advance();
+                    node.layout_sizing_v = SizingMode::Hug;
+                }
+                TokenKind::TokenRef(tok) => {
+                    let tok = tok.clone();
+                    self.advance();
+                    node.variable_bindings
+                        .fields
+                        .insert("height".to_owned(), tok);
+                }
+                _ => {
+                    node.layout_sizing_v = SizingMode::Fixed;
+                    node.height = self.expect_f32("height")?;
+                }
+            },
+            "width" => node.width = self.expect_f32("width")?,
+            "height" => node.height = self.expect_f32("height")?,
+            "size" => {
+                if matches!(node.kind, NodeKind::Text | NodeKind::TextPath) {
+                    if let TokenKind::TokenRef(tok) = &self.peek().kind {
+                        let tok = tok.clone();
+                        self.advance();
+                        node.variable_bindings
+                            .fields
+                            .insert("font_size".to_owned(), tok);
+                    } else {
+                        let sz = self.expect_f32("font size")?;
+                        node.text
+                            .get_or_insert_with(TextData::default)
+                            .default_style
+                            .font_size = sz;
+                    }
+                } else if let TokenKind::TokenRef(tok) = &self.peek().kind {
+                    let tok = tok.clone();
+                    self.advance();
+                    node.variable_bindings.fields.insert("size".to_owned(), tok);
+                } else {
+                    let sz = self.expect_f32("size")?;
+                    node.width = sz;
+                    node.height = sz;
+                }
+            }
+            "rotation" | "rotate" => node.rotation = self.expect_f32("rotation")?,
+            "flip-x" => node.flip_x = self.expect_bool("flip-x")?,
+            "flip-y" => node.flip_y = self.expect_bool("flip-y")?,
+            "min-w" => node.min_width = Some(self.expect_f32("min-w")?),
+            "max-w" => node.max_width = Some(self.expect_f32("max-w")?),
+            "min-h" => node.min_height = Some(self.expect_f32("min-h")?),
+            "max-h" => node.max_height = Some(self.expect_f32("max-h")?),
+            "constraints-h" => node.constraints.horizontal = self.parse_constraint_axis()?,
+            "constraints-v" => node.constraints.vertical = self.parse_constraint_axis()?,
+            "constraints" => {
+                self.expect_token(TokenKind::LBracket, "`[`")?;
+                node.constraints.horizontal = self.parse_constraint_axis()?;
+                self.expect_token(TokenKind::Comma, "`,`")?;
+                node.constraints.vertical = self.parse_constraint_axis()?;
+                self.expect_token(TokenKind::RBracket, "`]`")?;
+            }
+            "grow" => node.layout_grow = self.expect_f32("grow")?,
+            "align-self" => node.align_self = Some(self.parse_align()?),
+            "position" => {
+                let tok = self.peek().clone();
+                let s = self.expect_ident("position")?;
+                match s.as_str() {
+                    "absolute" => node.layout_positioning_absolute = true,
+                    "auto" | "relative" => node.layout_positioning_absolute = false,
+                    _ => {
+                        return Err(self.error_at(
+                            &tok,
+                            format!("unknown position `{s}`"),
+                            Some("expected `absolute` or `auto`"),
+                        ));
+                    }
+                }
+            }
+            "absolute" => node.layout_positioning_absolute = self.expect_bool("absolute")?,
+            "grid-row" => {
+                node.grid_placement
+                    .get_or_insert_with(GridPlacement::default)
+                    .row = Some(self.expect_u32("grid-row")?);
+            }
+            "grid-col" => {
+                node.grid_placement
+                    .get_or_insert_with(GridPlacement::default)
+                    .col = Some(self.expect_u32("grid-col")?);
+            }
+            "row-span" => {
+                node.grid_placement
+                    .get_or_insert_with(GridPlacement::default)
+                    .row_span = self.expect_u32("row-span")?;
+            }
+            "col-span" => {
+                node.grid_placement
+                    .get_or_insert_with(GridPlacement::default)
+                    .col_span = self.expect_u32("col-span")?;
+            }
+            "layout" => {
+                let tok = self.peek().clone();
+                let s = self.expect_ident("layout mode")?;
+                let mode = match s.as_str() {
+                    "none" => LayoutMode::None,
+                    "row" | "horizontal" => LayoutMode::Horizontal,
+                    "column" | "col" | "vertical" => LayoutMode::Vertical,
+                    "grid" => LayoutMode::Grid,
+                    _ => {
+                        return Err(self.error_at(
+                            &tok,
+                            format!("unknown layout mode `{s}`"),
+                            Some("expected row, column, grid, or none"),
+                        ));
+                    }
+                };
+                node.auto_layout
+                    .get_or_insert_with(AutoLayout::default)
+                    .mode = mode;
+            }
+            "wrap" => {
+                node.auto_layout
+                    .get_or_insert_with(AutoLayout::default)
+                    .wrap = self.expect_bool("wrap")?;
+            }
+            "justify" => {
+                let tok = self.peek().clone();
+                let s = self.expect_ident("justify")?;
+                let j = match s.as_str() {
+                    "start" => Justify::Start,
+                    "center" => Justify::Center,
+                    "end" => Justify::End,
+                    "between" | "space-between" => Justify::SpaceBetween,
+                    "around" | "space-around" => Justify::SpaceAround,
+                    "evenly" | "space-evenly" => Justify::SpaceEvenly,
+                    _ => {
+                        return Err(self.error_at(
+                            &tok,
+                            format!("unknown justify `{s}`"),
+                            Some("expected start, center, end, between, around, or evenly"),
+                        ));
+                    }
+                };
+                node.auto_layout
+                    .get_or_insert_with(AutoLayout::default)
+                    .justify = j;
+            }
+            "items" | "align-items" => {
+                let a = self.parse_align()?;
+                node.auto_layout
+                    .get_or_insert_with(AutoLayout::default)
+                    .align_items = a;
+            }
+            "align-content" => {
+                let a = self.parse_align()?;
+                node.auto_layout
+                    .get_or_insert_with(AutoLayout::default)
+                    .align_content = Some(a);
+            }
+            "gap" => {
+                if let TokenKind::TokenRef(tok) = &self.peek().kind {
+                    let tok = tok.clone();
+                    self.advance();
+                    node.variable_bindings.fields.insert("gap".to_owned(), tok);
+                } else {
+                    let g = self.expect_f32("gap")?;
+                    node.auto_layout.get_or_insert_with(AutoLayout::default).gap = g;
+                }
+            }
+            "row-gap" | "counter-gap" => {
+                let g = self.expect_f32("row-gap")?;
+                node.auto_layout
+                    .get_or_insert_with(AutoLayout::default)
+                    .counter_axis_spacing = Some(g);
+            }
+            "p" => {
+                if let TokenKind::TokenRef(tok) = &self.peek().kind {
+                    let tok = tok.clone();
+                    self.advance();
+                    node.variable_bindings
+                        .fields
+                        .insert("padding".to_owned(), tok);
+                } else {
+                    let v = self.expect_f32("padding")?;
+                    node.auto_layout
+                        .get_or_insert_with(AutoLayout::default)
+                        .padding = Padding::uniform(v);
+                }
+            }
+            "px" => {
+                if let TokenKind::TokenRef(tok) = &self.peek().kind {
+                    let tok = tok.clone();
+                    self.advance();
+                    node.variable_bindings
+                        .fields
+                        .insert("padding_x".to_owned(), tok);
+                } else {
+                    let v = self.expect_f32("horizontal padding")?;
+                    let al = node.auto_layout.get_or_insert_with(AutoLayout::default);
+                    al.padding.left = v;
+                    al.padding.right = v;
+                }
+            }
+            "py" => {
+                if let TokenKind::TokenRef(tok) = &self.peek().kind {
+                    let tok = tok.clone();
+                    self.advance();
+                    node.variable_bindings
+                        .fields
+                        .insert("padding_y".to_owned(), tok);
+                } else {
+                    let v = self.expect_f32("vertical padding")?;
+                    let al = node.auto_layout.get_or_insert_with(AutoLayout::default);
+                    al.padding.top = v;
+                    al.padding.bottom = v;
+                }
+            }
+            "pt" => {
+                let v = self.expect_f32("padding top")?;
+                node.auto_layout
+                    .get_or_insert_with(AutoLayout::default)
+                    .padding
+                    .top = v;
+            }
+            "pr" => {
+                let v = self.expect_f32("padding right")?;
+                node.auto_layout
+                    .get_or_insert_with(AutoLayout::default)
+                    .padding
+                    .right = v;
+            }
+            "pb" => {
+                let v = self.expect_f32("padding bottom")?;
+                node.auto_layout
+                    .get_or_insert_with(AutoLayout::default)
+                    .padding
+                    .bottom = v;
+            }
+            "pl" => {
+                let v = self.expect_f32("padding left")?;
+                node.auto_layout
+                    .get_or_insert_with(AutoLayout::default)
+                    .padding
+                    .left = v;
+            }
+            "padding" => {
+                let vals = self.parse_f32_array(4, "padding")?;
+                let al = node.auto_layout.get_or_insert_with(AutoLayout::default);
+                al.padding.top = vals[0];
+                al.padding.right = vals[1];
+                al.padding.bottom = vals[2];
+                al.padding.left = vals[3];
+            }
+            "reverse-z" => {
+                node.auto_layout
+                    .get_or_insert_with(AutoLayout::default)
+                    .reverse_z_index = self.expect_bool("reverse-z")?;
+            }
+            "strokes-in-layout" => {
+                node.auto_layout
+                    .get_or_insert_with(AutoLayout::default)
+                    .strokes_included_in_layout = self.expect_bool("strokes-in-layout")?;
+            }
+            "cols" | "grid-cols" => {
+                let tracks = self.parse_grid_track_list()?;
+                node.auto_layout
+                    .get_or_insert_with(AutoLayout::default)
+                    .grid_columns = tracks;
+            }
+            "rows" | "grid-rows" => {
+                let tracks = self.parse_grid_track_list()?;
+                node.auto_layout
+                    .get_or_insert_with(AutoLayout::default)
+                    .grid_rows = tracks;
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    pub(super) fn apply_text_node_attr(
+        &mut self,
+        node: &mut NodeRecord,
+        key: &str,
+        key_tok: &Token,
+    ) -> DesignResult<()> {
+        match key {
+            "align" => {
+                let tok = self.peek().clone();
+                let s = self.expect_ident("text align")?;
+                let a = match s.as_str() {
+                    "left" => TextAlign::Left,
+                    "center" => TextAlign::Center,
+                    "right" => TextAlign::Right,
+                    "justified" | "justify" => TextAlign::Justified,
+                    _ => {
+                        return Err(self.error_at(&tok, format!("unknown text align `{s}`"), None));
+                    }
+                };
+                node.text.get_or_insert_with(TextData::default).align = a;
+            }
+            "align-v" => {
+                let tok = self.peek().clone();
+                let s = self.expect_ident("vertical text align")?;
+                let a = match s.as_str() {
+                    "top" => TextAlignVertical::Top,
+                    "center" => TextAlignVertical::Center,
+                    "bottom" => TextAlignVertical::Bottom,
+                    _ => {
+                        return Err(self.error_at(
+                            &tok,
+                            format!("unknown vertical text align `{s}`"),
+                            None,
+                        ));
+                    }
+                };
+                node.text
+                    .get_or_insert_with(TextData::default)
+                    .align_vertical = a;
+            }
+            "auto-resize" => {
+                let tok = self.peek().clone();
+                let s = self.expect_ident("text auto-resize")?;
+                let r = match s.as_str() {
+                    "none" => TextAutoResize::None,
+                    "width-and-height" => TextAutoResize::WidthAndHeight,
+                    "height" => TextAutoResize::Height,
+                    "truncate" => TextAutoResize::Truncate,
+                    _ => {
+                        return Err(self.error_at(
+                            &tok,
+                            format!("unknown auto-resize `{s}`"),
+                            None,
+                        ));
+                    }
+                };
+                node.text.get_or_insert_with(TextData::default).auto_resize = r;
+            }
+            "paragraph-spacing" => {
+                let v = self.expect_f32("paragraph-spacing")?;
+                node.text
+                    .get_or_insert_with(TextData::default)
+                    .paragraph_spacing = v;
+            }
+            "paragraph-indent" => {
+                let v = self.expect_f32("paragraph-indent")?;
+                node.text
+                    .get_or_insert_with(TextData::default)
+                    .paragraph_indent = v;
+            }
+            "list" => {
+                let tok = self.peek().clone();
+                let s = self.expect_ident("list style")?;
+                let l = match s.as_str() {
+                    "none" => ListStyle::None,
+                    "ordered" => ListStyle::Ordered,
+                    "unordered" => ListStyle::Unordered,
+                    _ => {
+                        return Err(self.error_at(&tok, format!("unknown list style `{s}`"), None));
+                    }
+                };
+                node.text.get_or_insert_with(TextData::default).list_style = l;
+            }
+            "max-lines" => {
+                let v = self.expect_u32("max-lines")?;
+                node.text.get_or_insert_with(TextData::default).max_lines = Some(v);
+            }
+            _ => {
+                let text = node.text.get_or_insert_with(TextData::default);
+                if !self.apply_text_style_attr(&mut text.default_style, key)? {
+                    if !matches!(node.kind, NodeKind::Text | NodeKind::TextPath) {
+                        node.text = None;
+                    }
+                    return Err(self.error_at(key_tok, format!("unknown attribute `{key}`"), None));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn apply_text_style_attr(
+        &mut self,
+        ts: &mut TextStyle,
+        key: &str,
+    ) -> DesignResult<bool> {
+        match key {
+            "font" => ts.font.family = self.expect_string("font family")?,
+            "font-style" => ts.font.style = self.expect_string("font style")?,
+            "weight" => {
+                let w = self.expect_u32("font weight")?;
+                ts.font.weight = u16::try_from(w).unwrap_or(u16::MAX);
+            }
+            "italic" => ts.font.italic = self.expect_bool("italic")?,
+            "size" => ts.font_size = self.expect_f32("font size")?,
+            "line-height" => {
+                if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "auto") {
+                    self.advance();
+                    ts.line_height = LineHeight::Auto;
+                } else {
+                    let v = self.expect_f32("line-height")?;
+                    if self.peek().kind == TokenKind::Percent {
+                        self.advance();
+                        ts.line_height = LineHeight::Percent(v);
+                    } else {
+                        ts.line_height = LineHeight::Pixels(v);
+                    }
+                }
+            }
+            "letter-spacing" => {
+                let v = self.expect_f32("letter-spacing")?;
+                if self.peek().kind == TokenKind::Percent {
+                    self.advance();
+                    ts.letter_spacing = LetterSpacing::Percent(v);
+                } else {
+                    ts.letter_spacing = LetterSpacing::Pixels(v);
+                }
+            }
+            "color" => {
+                if let TokenKind::TokenRef(tok) = &self.peek().kind {
+                    let tok = tok.clone();
+                    self.advance();
+                    ts.color_token = Some(tok);
+                } else {
+                    ts.color = Some(self.expect_color()?);
+                }
+            }
+            "color-token" => {
+                if let TokenKind::TokenRef(tok) = &self.peek().kind {
+                    let tok = tok.clone();
+                    self.advance();
+                    ts.color_token = Some(tok);
+                } else {
+                    ts.color_token = Some(self.expect_string("color token")?);
+                }
+            }
+            "case" => {
+                let tok = self.peek().clone();
+                let s = self.expect_ident("text case")?;
+                ts.text_case = match s.as_str() {
+                    "original" => TextCase::Original,
+                    "upper" => TextCase::Upper,
+                    "lower" => TextCase::Lower,
+                    "title" => TextCase::Title,
+                    "small-caps" => TextCase::SmallCaps,
+                    "small-caps-forced" => TextCase::SmallCapsForced,
+                    _ => {
+                        return Err(self.error_at(&tok, format!("unknown text case `{s}`"), None));
+                    }
+                };
+            }
+            "decoration" => {
+                let tok = self.peek().clone();
+                let s = self.expect_ident("text decoration")?;
+                ts.decoration = match s.as_str() {
+                    "none" => TextDecoration::None,
+                    "underline" => TextDecoration::Underline,
+                    "strikethrough" => TextDecoration::Strikethrough,
+                    _ => {
+                        return Err(self.error_at(
+                            &tok,
+                            format!("unknown text decoration `{s}`"),
+                            None,
+                        ));
+                    }
+                };
+            }
+            "opentype" => {
+                self.expect_token(TokenKind::LBrace, "`{`")?;
+                while !self.is_eof() && self.peek().kind != TokenKind::RBrace {
+                    let tag = self.expect_ident_or_string("opentype feature tag")?;
+                    if matches!(self.peek().kind, TokenKind::Eq | TokenKind::Colon) {
+                        self.advance();
+                    }
+                    let val = self.expect_u32("opentype feature value")?;
+                    ts.opentype_features.insert(tag, val);
+                    if self.peek().kind == TokenKind::Comma {
+                        self.advance();
+                    }
+                }
+                self.expect_token(TokenKind::RBrace, "`}`")?;
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    pub(super) fn parse_text_span(
+        &mut self,
+        text: &mut TextData,
+        span_tok: &Token,
+    ) -> DesignResult<()> {
+        let mut start_opt: Option<usize> = None;
+        let mut end_opt: Option<usize> = None;
+        let mut style = if matches!(self.peek().kind, TokenKind::StringLit(_)) {
+            let chunk = self.expect_string("span text")?;
+            let start = text.content.len();
+            text.content.push_str(&chunk);
+            let end = text.content.len();
+            start_opt = Some(start);
+            end_opt = Some(end);
+            text.default_style.clone()
+        } else {
+            TextStyle::default()
+        };
+
+        while self.is_attr_start() {
+            let key_tok = self.advance().clone();
+            let key = self.expect_ident_str(&key_tok)?;
+            self.expect_token(TokenKind::Eq, "`=`")?;
+            match key.as_str() {
+                "start" => start_opt = Some(self.expect_u32("span start")? as usize),
+                "end" => end_opt = Some(self.expect_u32("span end")? as usize),
+                _ => {
+                    if !self.apply_text_style_attr(&mut style, &key)? {
+                        return Err(self.error_at(
+                            &key_tok,
+                            format!("unknown `span` attribute `{key}`"),
+                            None,
+                        ));
+                    }
+                }
+            }
+        }
+
+        let start = start_opt.ok_or_else(|| {
+            self.error_at(
+                span_tok,
+                "`span` requires either inline text or `start=...` and `end=...`",
+                None,
+            )
+        })?;
+        let end =
+            end_opt.ok_or_else(|| self.error_at(span_tok, "`span` requires `end=...`", None))?;
+
+        if start > end
+            || end > text.content.len()
+            || !text.content.is_char_boundary(start)
+            || !text.content.is_char_boundary(end)
+        {
+            return Err(self.error_at(
+                span_tok,
+                format!(
+                    "invalid span byte range [{start}..{end}] for text of length {}",
+                    text.content.len()
+                ),
+                None,
+            ));
+        }
+
+        text.runs.push(TextRun { start, end, style });
+        Ok(())
+    }
+}

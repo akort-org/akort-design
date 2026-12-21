@@ -10,8 +10,8 @@ use crate::ir::{
     AkDesignDocument, ExpandedInstance, LayoutBox, NodeId, NodeKind, NodeRecord, OccurrenceId,
     PageMeta, SourceId, normalize_f32,
 };
-use crate::limits::MAX_AST_DEPTH;
-use crate::scene::tree::expand_subtree;
+use crate::limits::DesignLimits;
+use crate::scene::tree::expand_subtree_with_limits;
 
 fn node_kind_tag(kind: NodeKind) -> &'static str {
     match kind {
@@ -135,6 +135,7 @@ fn resolve_initial_parent_occ(
     root_id: &NodeId,
     layout: &BTreeMap<OccurrenceId, LayoutBox>,
     suffix_index: &BTreeMap<&str, Vec<&OccurrenceId>>,
+    max_ast_depth: usize,
 ) -> DesignResult<Option<OccurrenceId>> {
     let mut chain: Vec<&NodeId> = Vec::new();
     let mut seen: BTreeSet<&NodeId> = BTreeSet::new();
@@ -150,11 +151,11 @@ fn resolve_initial_parent_occ(
                 "cycle detected while resolving occurrence path for `{root_id}` at `{parent_id}`"
             )));
         }
-        if chain.len() + 1 > MAX_AST_DEPTH {
+        if chain.len() + 1 > max_ast_depth {
             return Err(DesignError::LimitExceeded {
                 limit: "MAX_AST_DEPTH",
                 actual: (chain.len() + 1) as u64,
-                max: MAX_AST_DEPTH as u64,
+                max: max_ast_depth as u64,
             });
         }
         chain.push(parent_id);
@@ -228,6 +229,7 @@ struct XmlEmitCtx<'a> {
     layout: &'a BTreeMap<OccurrenceId, LayoutBox>,
     suffix_index: BTreeMap<&'a str, Vec<&'a OccurrenceId>>,
     max_depth: Option<u32>,
+    limits: DesignLimits,
     active: BTreeSet<NodeId>,
 }
 
@@ -236,6 +238,7 @@ impl<'a> XmlEmitCtx<'a> {
         doc: &'a AkDesignDocument,
         layout: &'a BTreeMap<OccurrenceId, LayoutBox>,
         max_depth: Option<u32>,
+        limits: &DesignLimits,
     ) -> Self {
         Self {
             writer: Writer::new_with_indent(Cursor::new(Vec::new()), b' ', 2),
@@ -243,6 +246,7 @@ impl<'a> XmlEmitCtx<'a> {
             layout,
             suffix_index: build_suffix_index(layout),
             max_depth,
+            limits: limits.clamped_to_hard_ceilings(),
             active: BTreeSet::new(),
         }
     }
@@ -292,11 +296,11 @@ impl<'a> XmlEmitCtx<'a> {
         depth: u32,
         is_expanded_descendant: bool,
     ) -> DesignResult<()> {
-        if depth as usize > MAX_AST_DEPTH {
+        if depth as usize > self.limits.max_ast_depth {
             return Err(DesignError::LimitExceeded {
                 limit: "MAX_AST_DEPTH",
                 actual: u64::from(depth),
-                max: MAX_AST_DEPTH as u64,
+                max: self.limits.max_ast_depth as u64,
             });
         }
         let entry = expanded.get(exp_occ).ok_or_else(|| {
@@ -350,11 +354,11 @@ impl<'a> XmlEmitCtx<'a> {
         parent_occ: Option<&OccurrenceId>,
         depth: u32,
     ) -> DesignResult<()> {
-        if depth as usize > MAX_AST_DEPTH {
+        if depth as usize > self.limits.max_ast_depth {
             return Err(DesignError::LimitExceeded {
                 limit: "MAX_AST_DEPTH",
                 actual: u64::from(depth),
-                max: MAX_AST_DEPTH as u64,
+                max: self.limits.max_ast_depth as u64,
             });
         }
         if !self.active.insert(node_id.clone()) {
@@ -368,10 +372,11 @@ impl<'a> XmlEmitCtx<'a> {
         };
 
         if node.kind == NodeKind::Instance && node.component_id.is_some() {
-            let res = expand_subtree(self.doc, node_id).and_then(|expanded| {
-                let root_exp_occ = OccurrenceId::new(node.id.as_str());
-                self.write_expanded_node(&expanded, &root_exp_occ, parent_occ, depth, false)
-            });
+            let res =
+                expand_subtree_with_limits(self.doc, node_id, &self.limits).and_then(|expanded| {
+                    let root_exp_occ = OccurrenceId::new(node.id.as_str());
+                    self.write_expanded_node(&expanded, &root_exp_occ, parent_occ, depth, false)
+                });
             self.active.remove(node_id);
             return res;
         }
@@ -450,12 +455,27 @@ pub fn emit_metadata_xml(
     root_node: Option<&NodeId>,
     max_depth: Option<u32>,
 ) -> DesignResult<String> {
-    let mut ctx = XmlEmitCtx::new(doc, layout, max_depth);
+    emit_metadata_xml_with_limits(doc, layout, root_node, max_depth, &DesignLimits::default())
+}
+
+pub fn emit_metadata_xml_with_limits(
+    doc: &AkDesignDocument,
+    layout: &BTreeMap<OccurrenceId, LayoutBox>,
+    root_node: Option<&NodeId>,
+    max_depth: Option<u32>,
+    limits: &DesignLimits,
+) -> DesignResult<String> {
+    let mut ctx = XmlEmitCtx::new(doc, layout, max_depth, limits);
 
     if let Some(root_id) = root_node {
         if doc.nodes.contains_key(root_id) {
-            let parent_occ =
-                resolve_initial_parent_occ(doc, root_id, ctx.layout, &ctx.suffix_index)?;
+            let parent_occ = resolve_initial_parent_occ(
+                doc,
+                root_id,
+                ctx.layout,
+                &ctx.suffix_index,
+                ctx.limits.max_ast_depth,
+            )?;
             ctx.write_node(root_id, parent_occ.as_ref(), 0)?;
         } else if let Some(page) = doc.pages.iter().find(|p| &p.id == root_id) {
             ctx.write_page(page, 0)?;

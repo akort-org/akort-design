@@ -2,12 +2,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::str::FromStr;
 
-use akort_design::error::{DesignError, DesignResult};
+use akort_design::engine::DesignEngineConfig;
+use akort_design::error::{DesignError, DesignResult, ErrorCode};
 use akort_design::ir::{ThemeOverlay, ViewportSpec};
+use akort_design::limits::DesignLimits;
 use akort_design::parity::parse_size_spec;
 use akort_design::variables::parse_token_override_value;
 use serde::Serialize;
-use serde_json::json;
 
 #[derive(Debug, Clone, Default)]
 pub struct ThemeFlags {
@@ -109,6 +110,7 @@ pub struct ParsedCmd {
     pub name: &'static str,
     pub root: Option<String>,
     pub json: bool,
+    pub large_file: bool,
     pub pos: Vec<String>,
     pub vals: BTreeMap<String, Vec<String>>,
     pub bools: BTreeSet<String>,
@@ -116,6 +118,14 @@ pub struct ParsedCmd {
 }
 
 impl ParsedCmd {
+    pub fn engine_config(&self) -> DesignEngineConfig {
+        let mut cfg = DesignEngineConfig::default();
+        if self.large_file {
+            cfg.limits = DesignLimits::large_file();
+        }
+        cfg
+    }
+
     pub fn pos(&self, idx: usize) -> &str {
         self.pos.get(idx).map_or("", String::as_str)
     }
@@ -334,6 +344,7 @@ fn take_global(
     cur: &mut Cursor,
     root: &mut Option<String>,
     json: &mut bool,
+    large_file: &mut bool,
 ) -> DesignResult<bool> {
     match flag {
         "--root" => {
@@ -342,6 +353,10 @@ fn take_global(
         }
         "--json" => {
             *json = true;
+            Ok(true)
+        }
+        "--large-file" => {
+            *large_file = true;
             Ok(true)
         }
         _ => Ok(false),
@@ -374,10 +389,10 @@ pub fn parse_args_os(raw: impl IntoIterator<Item = OsString>) -> DesignResult<Cl
 
 pub fn parse_args(raw: impl IntoIterator<Item = String>) -> DesignResult<CliAction> {
     let mut cur = Cursor::new(raw);
-    let (mut root, mut json, mut cmd_name) = (None, false, None);
+    let (mut root, mut json, mut large_file, mut cmd_name) = (None, false, false, None);
 
     while let Some(tok) = cur.next_tok() {
-        if take_global(&tok, &mut cur, &mut root, &mut json)? {
+        if take_global(&tok, &mut cur, &mut root, &mut json, &mut large_file)? {
             continue;
         }
         match tok.as_str() {
@@ -392,7 +407,7 @@ pub fn parse_args(raw: impl IntoIterator<Item = String>) -> DesignResult<CliActi
                             "`vcs` requires: textconv, merge, recover, install-git-drivers",
                         ));
                     };
-                    if take_global(&t, &mut cur, &mut root, &mut json)? {
+                    if take_global(&t, &mut cur, &mut root, &mut json, &mut large_file)? {
                         continue;
                     }
                     if matches!(t.as_str(), "-h" | "--help") {
@@ -434,7 +449,7 @@ pub fn parse_args(raw: impl IntoIterator<Item = String>) -> DesignResult<CliActi
     );
 
     while let Some(tok) = cur.next_tok() {
-        if take_global(&tok, &mut cur, &mut root, &mut json)? {
+        if take_global(&tok, &mut cur, &mut root, &mut json, &mut large_file)? {
             continue;
         }
         if matches!(tok.as_str(), "-h" | "--help") {
@@ -511,6 +526,7 @@ pub fn parse_args(raw: impl IntoIterator<Item = String>) -> DesignResult<CliActi
         name: spec_name,
         root,
         json,
+        large_file,
         pos,
         vals,
         bools,
@@ -565,9 +581,25 @@ pub fn print_json<T: Serialize>(value: &T) -> DesignResult<()> {
     Ok(())
 }
 
+#[derive(Serialize)]
+struct CliErrorDetail {
+    code: ErrorCode,
+    message: String,
+}
+
+#[derive(Serialize)]
+struct CliErrorOutput {
+    error: CliErrorDetail,
+}
+
 pub fn print_error(err: &DesignError, json_mode: bool, is_mcp: bool) {
     if json_mode && !is_mcp {
-        let payload = json!({ "error": { "code": err.code(), "message": err.to_string() } });
+        let payload = CliErrorOutput {
+            error: CliErrorDetail {
+                code: err.code(),
+                message: err.to_string(),
+            },
+        };
         if let Ok(s) = serde_json::to_string_pretty(&payload) {
             eprintln!("{s}");
             return;
@@ -582,7 +614,7 @@ pub fn usage_text(topic: Option<&str>) -> &'static str {
             "Usage: akort-design vcs <textconv|merge|recover|install-git-drivers> [options]\n"
         }
         _ => {
-            "Usage: akort-design [--root DIR] [--json] <command> [options]\n\
+            "Usage: akort-design [--root DIR] [--json] [--large-file] <command> [options]\n\
 Commands: check, build|compile, import, sync-back, extract, tokens, fmt, lint,\n\
           render|export, diff, watch, mcp, parity, vcs\n"
         }

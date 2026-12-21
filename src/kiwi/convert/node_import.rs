@@ -1,0 +1,792 @@
+use std::collections::BTreeMap;
+
+use crate::error::{DesignError, DesignResult};
+use crate::ir::{
+    BlendMode, BooleanOp, Constraints, CornerRadii, Effect, EllipseArc, InstanceOverride, MaskKind,
+    NodeId, NodeKind, NodeRecord, OverrideValue, Paint, PaintKind, SourceId, Stroke, StrokeWeights,
+    VariableBindings, VectorData, WireGuid,
+};
+use crate::kiwi::schema_table::KiwiValue;
+use crate::kiwi::wire::reserve_additional;
+use crate::limits::{MemoryReservation, RequestMemoryBudget};
+
+use super::blob_table::{BlobBytesLookup, push_budgeted_rule, push_budgeted_vec};
+use super::geometry::{
+    decode_commands_blob_with_budget, decode_vector_network_blob_into_reservation,
+    decompose_wire_transform,
+};
+use super::layout::{constraint_from_wire, import_node_layout_and_grid};
+use super::paints::{effect_from_kiwi, paint_from_kiwi, resolve_imported_image_hash};
+use super::text::text_data_from_nc;
+use super::utf::{
+    blend_mode_from_wire, guid_from_kiwi, is_unset_guid, matrix_from_kiwi, plugin_data_from_nc,
+    read_akort_plugin, stroke_align_from_wire, stroke_cap_from_wire, stroke_join_from_wire,
+    vector_from_kiwi,
+};
+use super::variables::{component_prop_defs_from_nc, extract_alias_guid, variable_field_to_ir};
+use super::{
+    AKORT_FLIP_KEY, AKORT_ICON_NAME_KEY, AKORT_IMAGE_ASSET_KEY, AKORT_NODE_KIND_KEY,
+    AKORT_OVERRIDES_KEY, AKORT_SEMANTIC_ID_KEY, AKORT_SLOT_NAME_KEY,
+};
+
+pub(super) struct NodeProjectionCtx<'a> {
+    pub(super) guid_to_node_id: &'a BTreeMap<WireGuid, NodeId>,
+    pub(super) col_guid_to_name: &'a BTreeMap<WireGuid, String>,
+    pub(super) mode_guid_to_id: &'a BTreeMap<(WireGuid, WireGuid), String>,
+    pub(super) var_guid_to_token: &'a BTreeMap<WireGuid, String>,
+    pub(super) style_guid_to_name: &'a BTreeMap<WireGuid, String>,
+    pub(super) wire_to_sha256: &'a BTreeMap<String, String>,
+    pub(super) grid_parent_row_index: &'a BTreeMap<WireGuid, BTreeMap<WireGuid, u32>>,
+    pub(super) grid_parent_col_index: &'a BTreeMap<WireGuid, BTreeMap<WireGuid, u32>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn project_node_record_from_nc(
+    nc: &KiwiValue,
+    guid: WireGuid,
+    node_id: NodeId,
+    parent: Option<NodeId>,
+    parent_guid: Option<WireGuid>,
+    parent_stack_mode: Option<&str>,
+    parent_is_canvas_or_section: bool,
+    order_key: String,
+    children: Vec<NodeId>,
+    ctx: &NodeProjectionCtx<'_>,
+    blobs: BlobBytesLookup<'_>,
+    budget: &RequestMemoryBudget,
+    retained_vector_res: &mut MemoryReservation,
+) -> DesignResult<NodeRecord> {
+    let plugins = plugin_data_from_nc(nc);
+    let source_id =
+        read_akort_plugin(&plugins, AKORT_SEMANTIC_ID_KEY).and_then(|s| SourceId::new(s).ok());
+    let raw_type = nc
+        .field("type")
+        .and_then(KiwiValue::as_str)
+        .unwrap_or("FRAME");
+    let stack_mode_str = nc.field("stackMode").and_then(KiwiValue::as_str);
+    let resize_to_fit = nc.field("resizeToFit").and_then(KiwiValue::as_bool) == Some(true);
+    let is_state_group = nc.field("isStateGroup").and_then(KiwiValue::as_bool) == Some(true);
+    let akort_kind_hint = read_akort_plugin(&plugins, AKORT_NODE_KIND_KEY);
+
+    let kind = match akort_kind_hint {
+        Some("icon") => NodeKind::Icon,
+        Some("image") => NodeKind::Image,
+        _ => match raw_type {
+            "SECTION" => NodeKind::Section,
+            "GROUP" => NodeKind::Group,
+            "FRAME" if is_state_group => NodeKind::ComponentSet,
+            "FRAME"
+                if resize_to_fit
+                    && (stack_mode_str.is_none() || stack_mode_str == Some("NONE")) =>
+            {
+                NodeKind::Group
+            }
+            "FRAME" => NodeKind::Frame,
+            "RECTANGLE" => NodeKind::Rectangle,
+            "ROUNDED_RECTANGLE" => NodeKind::RoundedRectangle,
+            "ELLIPSE" => NodeKind::Ellipse,
+            "LINE" => NodeKind::Line,
+            "REGULAR_POLYGON" => NodeKind::Polygon,
+            "STAR" => NodeKind::Star,
+            "VECTOR" => NodeKind::Vector,
+            "BOOLEAN_OPERATION" => NodeKind::BooleanOperation,
+            "TEXT" => NodeKind::Text,
+            "TEXT_PATH" => NodeKind::TextPath,
+            "SYMBOL" => NodeKind::Component,
+            "INSTANCE" => NodeKind::Instance,
+            _ => NodeKind::Frame,
+        },
+    };
+
+    let is_artboard = kind == NodeKind::Frame && parent_is_canvas_or_section;
+
+    let (width, height) = nc
+        .field("size")
+        .and_then(vector_from_kiwi)
+        .map(|(w, h)| {
+            (
+                if w.is_finite() { w } else { 0.0 },
+                if h.is_finite() { h } else { 0.0 },
+            )
+        })
+        .unwrap_or((0.0, 0.0));
+    let wire_transform = nc
+        .field("transform")
+        .and_then(matrix_from_kiwi)
+        .unwrap_or_default();
+    let force_flip_xy = read_akort_plugin(&plugins, AKORT_FLIP_KEY) == Some("xy");
+    let (transform, rotation, flip_x, flip_y) =
+        decompose_wire_transform(wire_transform, width, height, force_flip_xy);
+
+    let base_r = nc
+        .field("cornerRadius")
+        .and_then(KiwiValue::as_f32)
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0);
+    let corner_radii = CornerRadii {
+        top_left: nc
+            .field("rectangleTopLeftCornerRadius")
+            .and_then(KiwiValue::as_f32)
+            .filter(|v| v.is_finite())
+            .unwrap_or(base_r),
+        top_right: nc
+            .field("rectangleTopRightCornerRadius")
+            .and_then(KiwiValue::as_f32)
+            .filter(|v| v.is_finite())
+            .unwrap_or(base_r),
+        bottom_right: nc
+            .field("rectangleBottomRightCornerRadius")
+            .and_then(KiwiValue::as_f32)
+            .filter(|v| v.is_finite())
+            .unwrap_or(base_r),
+        bottom_left: nc
+            .field("rectangleBottomLeftCornerRadius")
+            .and_then(KiwiValue::as_f32)
+            .filter(|v| v.is_finite())
+            .unwrap_or(base_r),
+    };
+    let corner_smoothing = nc
+        .field("cornerSmoothing")
+        .and_then(KiwiValue::as_f32)
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0);
+
+    let fills: Vec<Paint> = nc
+        .field("fillPaints")
+        .and_then(KiwiValue::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|p| paint_from_kiwi(p, ctx.var_guid_to_token, ctx.wire_to_sha256))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let stroke_weight = nc
+        .field("strokeWeight")
+        .and_then(KiwiValue::as_f32)
+        .filter(|v| v.is_finite())
+        .unwrap_or(1.0);
+    let stroke_align = stroke_align_from_wire(nc.field("strokeAlign").and_then(KiwiValue::as_str));
+    let stroke_cap = stroke_cap_from_wire(nc.field("strokeCap").and_then(KiwiValue::as_str));
+    let stroke_join = stroke_join_from_wire(nc.field("strokeJoin").and_then(KiwiValue::as_str));
+    let miter_limit = nc
+        .field("miterLimit")
+        .and_then(KiwiValue::as_f32)
+        .filter(|v| v.is_finite())
+        .unwrap_or(4.0);
+    let dash_pattern: Vec<f32> = nc
+        .field("dashPattern")
+        .and_then(KiwiValue::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(KiwiValue::as_f32)
+                .filter(|v| v.is_finite())
+                .collect()
+        })
+        .unwrap_or_default();
+    let strokes: Vec<Stroke> = nc
+        .field("strokePaints")
+        .and_then(KiwiValue::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|p| Stroke {
+                    paint: paint_from_kiwi(p, ctx.var_guid_to_token, ctx.wire_to_sha256),
+                    weight: stroke_weight,
+                    align: stroke_align,
+                    cap: stroke_cap,
+                    join: stroke_join,
+                    miter_limit,
+                    dash_pattern: dash_pattern.clone(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let stroke_weights = if nc
+        .field("borderStrokeWeightsIndependent")
+        .and_then(KiwiValue::as_bool)
+        == Some(true)
+        || nc.field("borderTopWeight").is_some()
+        || nc.field("borderRightWeight").is_some()
+        || nc.field("borderBottomWeight").is_some()
+        || nc.field("borderLeftWeight").is_some()
+    {
+        Some(StrokeWeights {
+            top: nc
+                .field("borderTopWeight")
+                .and_then(KiwiValue::as_f32)
+                .unwrap_or(stroke_weight),
+            right: nc
+                .field("borderRightWeight")
+                .and_then(KiwiValue::as_f32)
+                .unwrap_or(stroke_weight),
+            bottom: nc
+                .field("borderBottomWeight")
+                .and_then(KiwiValue::as_f32)
+                .unwrap_or(stroke_weight),
+            left: nc
+                .field("borderLeftWeight")
+                .and_then(KiwiValue::as_f32)
+                .unwrap_or(stroke_weight),
+        })
+    } else {
+        None
+    };
+
+    let effects: Vec<Effect> = nc
+        .field("effects")
+        .and_then(KiwiValue::as_array)
+        .map(|arr| arr.iter().map(effect_from_kiwi).collect())
+        .unwrap_or_default();
+
+    let layout = import_node_layout_and_grid(
+        nc,
+        stack_mode_str,
+        parent_guid,
+        parent_stack_mode,
+        ctx.grid_parent_row_index,
+        ctx.grid_parent_col_index,
+    );
+
+    let text =
+        if matches!(kind, NodeKind::Text | NodeKind::TextPath) || nc.field("textData").is_some() {
+            Some(text_data_from_nc(
+                nc,
+                ctx.var_guid_to_token,
+                ctx.wire_to_sha256,
+            ))
+        } else {
+            None
+        };
+
+    let vector = if kind == NodeKind::Vector
+        || nc.field("vectorData").is_some()
+        || nc.field("fillGeometry").is_some()
+        || nc.field("strokeGeometry").is_some()
+    {
+        let network_blob_index = nc
+            .field("vectorData")
+            .and_then(|vd| vd.field("vectorNetworkBlob"))
+            .and_then(KiwiValue::as_u32);
+        let mut winding_rule = None;
+        let mut path_commands = Vec::new();
+        let mut path_winding_rules = Vec::new();
+        let mut stroke_path_commands = Vec::new();
+        let mut baked_stroke_paths = Vec::new();
+        let mut baked_stroke_windings = Vec::new();
+        let mut fill_geometry_blobs = Vec::new();
+        let limit_overflow = || DesignError::LimitExceeded {
+            limit: "MAX_PEAK_REQUEST_BYTES",
+            actual: u64::MAX,
+            max: budget.limit_bytes() as u64,
+        };
+        if let Some(fg) = nc.field("fillGeometry").and_then(KiwiValue::as_array) {
+            let mut fg_rules: Vec<String> = Vec::new();
+            let mut fg_rules_scratch = budget.try_reserve(0)?;
+            for p in fg {
+                let entry_rule = p.field("windingRule").and_then(KiwiValue::as_str);
+                if winding_rule.is_none()
+                    && let Some(r) = entry_rule
+                {
+                    reserve_additional(budget, retained_vector_res, r.len())?;
+                    let mut owned = String::with_capacity(r.len());
+                    owned.push_str(r);
+                    if owned.capacity() > r.len() {
+                        reserve_additional(
+                            budget,
+                            retained_vector_res,
+                            owned.capacity() - r.len(),
+                        )?;
+                    }
+                    winding_rule = Some(owned);
+                }
+                if let Some(bidx) = p.field("commandsBlob").and_then(KiwiValue::as_u32) {
+                    push_budgeted_vec(&mut fill_geometry_blobs, bidx, budget, retained_vector_res)?;
+                    if let Some(blob) = blobs.get(bidx as usize)
+                        && let Some(cmd) =
+                            decode_commands_blob_with_budget(blob, budget, retained_vector_res)?
+                    {
+                        let rule = entry_rule.or(winding_rule.as_deref()).unwrap_or("NONZERO");
+                        push_budgeted_rule(&mut fg_rules, rule, budget, &mut fg_rules_scratch)?;
+                        push_budgeted_vec(&mut path_commands, cmd, budget, retained_vector_res)?;
+                    }
+                }
+            }
+            if fg_rules.len() > 1 && fg_rules.iter().any(|r| r != &fg_rules[0]) {
+                retained_vector_res.absorb(fg_rules_scratch);
+                path_winding_rules = fg_rules;
+            } else {
+                drop(fg_rules);
+                drop(fg_rules_scratch);
+            }
+        }
+        let mut stroke_geometry_blobs = Vec::new();
+        if let Some(sg) = nc.field("strokeGeometry").and_then(KiwiValue::as_array) {
+            let mut sg_rules: Vec<String> = Vec::new();
+            let mut sg_rules_scratch = budget.try_reserve(0)?;
+            for p in sg {
+                let entry_rule = p.field("windingRule").and_then(KiwiValue::as_str);
+                if let Some(bidx) = p.field("commandsBlob").and_then(KiwiValue::as_u32) {
+                    push_budgeted_vec(
+                        &mut stroke_geometry_blobs,
+                        bidx,
+                        budget,
+                        retained_vector_res,
+                    )?;
+                    if let Some(blob) = blobs.get(bidx as usize)
+                        && let Some(cmd) =
+                            decode_commands_blob_with_budget(blob, budget, retained_vector_res)?
+                    {
+                        let rule = entry_rule.or(winding_rule.as_deref()).unwrap_or("NONZERO");
+                        push_budgeted_rule(&mut sg_rules, rule, budget, &mut sg_rules_scratch)?;
+                        push_budgeted_vec(
+                            &mut baked_stroke_paths,
+                            cmd,
+                            budget,
+                            retained_vector_res,
+                        )?;
+                    }
+                }
+            }
+            let default_winding = winding_rule.as_deref().unwrap_or("NONZERO");
+            if !sg_rules.is_empty()
+                && (sg_rules.iter().any(|r| r != default_winding)
+                    || (sg_rules.len() > 1 && sg_rules.iter().any(|r| r != &sg_rules[0])))
+            {
+                retained_vector_res.absorb(sg_rules_scratch);
+                baked_stroke_windings = sg_rules;
+            } else {
+                drop(sg_rules);
+                drop(sg_rules_scratch);
+            }
+        }
+        if path_commands.is_empty()
+            && stroke_path_commands.is_empty()
+            && baked_stroke_paths.is_empty()
+            && fill_geometry_blobs.is_empty()
+            && stroke_geometry_blobs.is_empty()
+            && let Some(net_idx) = network_blob_index
+            && let Some(blob) = blobs.get(net_idx as usize)
+        {
+            let (scale_x, scale_y) = nc
+                .field("vectorData")
+                .and_then(|vd| vd.field("normalizedSize"))
+                .and_then(vector_from_kiwi)
+                .filter(|(nx, ny)| *nx > 0.0 && *ny > 0.0 && width > 0.0 && height > 0.0)
+                .map_or((1.0, 1.0), |(nx, ny)| (width / nx, height / ny));
+            if let Some(net) = decode_vector_network_blob_into_reservation(
+                blob,
+                scale_x,
+                scale_y,
+                budget,
+                retained_vector_res,
+            )? {
+                if !net.fill_regions.is_empty() {
+                    let region_count = net.fill_regions.len();
+                    let has_mixed_winding = region_count > 1
+                        && net
+                            .fill_regions
+                            .iter()
+                            .any(|(w, _)| w != &net.fill_regions[0].0);
+                    let unpack_vecs = if has_mixed_winding { 2_usize } else { 1_usize };
+                    let unpack_scratch_bytes = region_count
+                        .checked_mul(unpack_vecs)
+                        .and_then(|n| n.checked_mul(std::mem::size_of::<String>()))
+                        .ok_or_else(limit_overflow)?;
+                    let unpack_scratch_res = budget.try_reserve(unpack_scratch_bytes)?;
+                    path_commands = Vec::with_capacity(region_count);
+                    if has_mixed_winding {
+                        path_winding_rules = Vec::with_capacity(region_count);
+                    }
+                    let unpack_cap_slots = path_commands.capacity() + path_winding_rules.capacity();
+                    let covered_slots = region_count.saturating_mul(2);
+                    if unpack_cap_slots > covered_slots {
+                        let extra = (unpack_cap_slots - covered_slots)
+                            .checked_mul(std::mem::size_of::<String>())
+                            .ok_or_else(limit_overflow)?;
+                        reserve_additional(budget, retained_vector_res, extra)?;
+                    }
+                    for (w, p) in net.fill_regions {
+                        path_commands.push(p);
+                        if has_mixed_winding {
+                            if winding_rule.is_none() {
+                                reserve_additional(budget, retained_vector_res, w.len())?;
+                                let mut cloned = String::with_capacity(w.len());
+                                cloned.push_str(&w);
+                                if cloned.capacity() > w.len() {
+                                    reserve_additional(
+                                        budget,
+                                        retained_vector_res,
+                                        cloned.capacity() - w.len(),
+                                    )?;
+                                }
+                                winding_rule = Some(cloned);
+                            }
+                            path_winding_rules.push(w);
+                        } else if winding_rule.is_none() {
+                            winding_rule = Some(w);
+                        }
+                    }
+                    drop(unpack_scratch_res);
+                    if stroke_geometry_blobs.is_empty() && !net.stroke_paths.is_empty() {
+                        stroke_path_commands = net.stroke_paths;
+                    }
+                } else {
+                    path_commands = net.stroke_paths;
+                }
+            }
+        }
+        Some(VectorData {
+            winding_rule,
+            path_commands,
+            path_winding_rules,
+            stroke_path_commands,
+            baked_stroke_paths,
+            baked_stroke_windings,
+            network_blob_index,
+            fill_geometry_blobs,
+            stroke_geometry_blobs,
+        })
+    } else {
+        None
+    };
+
+    let boolean_op = if kind == NodeKind::BooleanOperation {
+        Some(
+            match nc.field("booleanOperation").and_then(KiwiValue::as_str) {
+                Some("SUBTRACT") => BooleanOp::Subtract,
+                Some("INTERSECT") => BooleanOp::Intersect,
+                Some("XOR" | "EXCLUDE") => BooleanOp::Exclude,
+                _ => BooleanOp::Union,
+            },
+        )
+    } else {
+        None
+    };
+
+    let ellipse_arc = nc.field("arcData").map(|ad| EllipseArc {
+        start_angle: ad
+            .field("startingAngle")
+            .and_then(KiwiValue::as_f32)
+            .unwrap_or(0.0),
+        end_angle: ad
+            .field("endingAngle")
+            .and_then(KiwiValue::as_f32)
+            .unwrap_or(std::f32::consts::TAU),
+        inner_radius: ad
+            .field("innerRadius")
+            .and_then(KiwiValue::as_f32)
+            .unwrap_or(0.0),
+    });
+
+    let polygon_sides = if matches!(kind, NodeKind::Polygon | NodeKind::Star) {
+        nc.field("count").and_then(KiwiValue::as_u32)
+    } else {
+        None
+    };
+    let star_inner_radius = if kind == NodeKind::Star {
+        nc.field("starInnerScale")
+            .and_then(KiwiValue::as_f32)
+            .filter(|v| v.is_finite())
+    } else {
+        None
+    };
+
+    let is_mask = nc
+        .field("mask")
+        .and_then(KiwiValue::as_bool)
+        .unwrap_or(false);
+    let mask_kind = if is_mask {
+        Some(match nc.field("maskType").and_then(KiwiValue::as_str) {
+            Some("OUTLINE") => MaskKind::Vector,
+            Some("LUMINANCE") => MaskKind::Luminance,
+            _ => MaskKind::Alpha,
+        })
+    } else {
+        None
+    };
+
+    let clips_content =
+        nc.field("frameMaskDisabled").and_then(KiwiValue::as_bool) == Some(false) && !resize_to_fit;
+
+    let component_id = nc
+        .field("symbolData")
+        .and_then(|sd| sd.field("symbolID"))
+        .and_then(guid_from_kiwi)
+        .filter(|g| !is_unset_guid(*g))
+        .map(|g| {
+            ctx.guid_to_node_id
+                .get(&g)
+                .cloned()
+                .unwrap_or_else(|| NodeId::new(g.to_string()))
+        });
+
+    let component_props = component_prop_defs_from_nc(nc);
+
+    let mut instance_overrides = Vec::new();
+    if let Some(ov_json) = read_akort_plugin(&plugins, AKORT_OVERRIDES_KEY)
+        && let Ok(mut parsed) = serde_json::from_str::<Vec<InstanceOverride>>(ov_json)
+    {
+        for ov in &mut parsed {
+            match &mut ov.value {
+                OverrideValue::ImageAsset(h) => {
+                    *h = resolve_imported_image_hash(h, ctx.wire_to_sha256);
+                }
+                OverrideValue::Fills(paints) => {
+                    for paint in paints {
+                        match &mut paint.kind {
+                            PaintKind::Image { asset_hash, .. } => {
+                                *asset_hash =
+                                    resolve_imported_image_hash(asset_hash, ctx.wire_to_sha256);
+                            }
+                            PaintKind::Video {
+                                poster_hash: Some(poster),
+                                ..
+                            } => {
+                                *poster = resolve_imported_image_hash(poster, ctx.wire_to_sha256);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        instance_overrides = parsed;
+    } else if let Some(sym_ovs) = nc
+        .field("symbolData")
+        .and_then(|sd| sd.field("symbolOverrides"))
+        .and_then(KiwiValue::as_array)
+    {
+        for ov in sym_ovs {
+            let target_path = ov
+                .field("guidPath")
+                .and_then(|gp| gp.field("guids"))
+                .and_then(KiwiValue::as_array)
+                .map(|gs| {
+                    gs.iter()
+                        .filter_map(guid_from_kiwi)
+                        .map(|g| {
+                            ctx.guid_to_node_id
+                                .get(&g)
+                                .map_or_else(|| g.to_string(), |nid| nid.as_str().to_owned())
+                        })
+                        .collect::<Vec<_>>()
+                        .join("/")
+                })
+                .unwrap_or_default();
+            if let Some(chars) = ov
+                .field("textData")
+                .and_then(|td| td.field("characters"))
+                .and_then(KiwiValue::as_str)
+            {
+                instance_overrides.push(InstanceOverride {
+                    target_path: target_path.clone(),
+                    value: OverrideValue::Text(chars.to_owned()),
+                });
+            }
+            if let Some(vis) = ov.field("visible").and_then(KiwiValue::as_bool) {
+                instance_overrides.push(InstanceOverride {
+                    target_path: target_path.clone(),
+                    value: OverrideValue::Visible(vis),
+                });
+            }
+            if let Some(fp) = ov.field("fillPaints").and_then(KiwiValue::as_array) {
+                let paints = fp
+                    .iter()
+                    .map(|p| paint_from_kiwi(p, ctx.var_guid_to_token, ctx.wire_to_sha256))
+                    .collect();
+                instance_overrides.push(InstanceOverride {
+                    target_path: target_path.clone(),
+                    value: OverrideValue::Fills(paints),
+                });
+            }
+        }
+    }
+
+    let mut variable_bindings = VariableBindings::default();
+    for map_key in ["variableConsumptionMap", "parameterConsumptionMap"] {
+        if let Some(entries) = nc
+            .field(map_key)
+            .and_then(|m| m.field("entries"))
+            .and_then(KiwiValue::as_array)
+        {
+            for entry in entries {
+                let Some(vf) = entry.field("variableField").and_then(KiwiValue::as_str) else {
+                    continue;
+                };
+                if let Some(vd) = entry.field("variableData")
+                    && let Some(vg) = extract_alias_guid(vd)
+                {
+                    let tok = ctx
+                        .var_guid_to_token
+                        .get(&vg)
+                        .cloned()
+                        .unwrap_or_else(|| vg.to_string());
+                    variable_bindings
+                        .fields
+                        .insert(variable_field_to_ir(vf), tok);
+                }
+            }
+        }
+    }
+
+    let mut pinned_modes = BTreeMap::new();
+    if let Some(entries) = nc
+        .field("variableModeBySetMap")
+        .and_then(|m| m.field("entries"))
+        .and_then(KiwiValue::as_array)
+    {
+        for entry in entries {
+            let Some(cg) = entry
+                .field("variableSetID")
+                .and_then(|vs| vs.field("guid"))
+                .and_then(guid_from_kiwi)
+            else {
+                continue;
+            };
+            let Some(mg) = entry.field("variableModeID").and_then(guid_from_kiwi) else {
+                continue;
+            };
+            let col_key = ctx
+                .col_guid_to_name
+                .get(&cg)
+                .cloned()
+                .unwrap_or_else(|| cg.to_string());
+            let mode_val = ctx
+                .mode_guid_to_id
+                .get(&(cg, mg))
+                .cloned()
+                .unwrap_or_else(|| mg.to_string());
+            pinned_modes.insert(col_key, mode_val);
+        }
+    }
+
+    let mut style_refs = BTreeMap::new();
+    let style_pairs = [
+        ("fill", "styleIdForFill", "inheritFillStyleID"),
+        (
+            "stroke",
+            "styleIdForStrokeFill",
+            "inheritFillStyleIDForStroke",
+        ),
+        ("text", "styleIdForText", "inheritTextStyleID"),
+        ("effect", "styleIdForEffect", "inheritEffectStyleID"),
+        ("grid", "styleIdForGrid", "inheritGridStyleID"),
+    ];
+    for (slot, modern_field, legacy_field) in style_pairs {
+        let sguid = nc
+            .field(modern_field)
+            .and_then(|s| s.field("guid"))
+            .and_then(guid_from_kiwi)
+            .or_else(|| nc.field(legacy_field).and_then(guid_from_kiwi))
+            .filter(|g| !is_unset_guid(*g));
+        if let Some(sg) = sguid {
+            let sname = ctx
+                .style_guid_to_name
+                .get(&sg)
+                .cloned()
+                .unwrap_or_else(|| sg.to_string());
+            style_refs.insert(slot.to_owned(), sname);
+        }
+    }
+
+    let icon_name = read_akort_plugin(&plugins, AKORT_ICON_NAME_KEY).map(str::to_owned);
+    let image_asset = read_akort_plugin(&plugins, AKORT_IMAGE_ASSET_KEY)
+        .map(|h| resolve_imported_image_hash(h, ctx.wire_to_sha256))
+        .or_else(|| {
+            if kind == NodeKind::Image {
+                fills.iter().find_map(|f| match &f.kind {
+                    PaintKind::Image { asset_hash, .. } if !asset_hash.is_empty() => {
+                        Some(asset_hash.clone())
+                    }
+                    _ => None,
+                })
+            } else {
+                None
+            }
+        });
+    let slot_name = read_akort_plugin(&plugins, AKORT_SLOT_NAME_KEY).map(str::to_owned);
+
+    Ok(NodeRecord {
+        id: node_id,
+        source_id,
+        wire_guid: Some(guid),
+        parent,
+        order_key,
+        children,
+        kind,
+        is_artboard,
+        name: nc
+            .field("name")
+            .and_then(KiwiValue::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        visible: nc
+            .field("visible")
+            .and_then(KiwiValue::as_bool)
+            .unwrap_or(true),
+        locked: nc
+            .field("locked")
+            .and_then(KiwiValue::as_bool)
+            .unwrap_or(false),
+        opacity: nc
+            .field("opacity")
+            .and_then(KiwiValue::as_f32)
+            .filter(|v| v.is_finite())
+            .unwrap_or(1.0),
+        blend_mode: nc
+            .field("blendMode")
+            .and_then(KiwiValue::as_str)
+            .map_or(BlendMode::PassThrough, blend_mode_from_wire),
+        clips_content,
+        is_mask,
+        mask_kind,
+        transform,
+        width,
+        height,
+        rotation,
+        flip_x,
+        flip_y,
+        constraints: Constraints {
+            horizontal: constraint_from_wire(
+                nc.field("horizontalConstraint").and_then(KiwiValue::as_str),
+            ),
+            vertical: constraint_from_wire(
+                nc.field("verticalConstraint").and_then(KiwiValue::as_str),
+            ),
+        },
+        corner_radii,
+        corner_smoothing,
+        fills,
+        strokes,
+        stroke_weights,
+        effects,
+        auto_layout: layout.auto_layout,
+        layout_sizing_h: layout.layout_sizing_h,
+        layout_sizing_v: layout.layout_sizing_v,
+        layout_grow: layout.layout_grow,
+        align_self: layout.align_self,
+        layout_positioning_absolute: layout.layout_positioning_absolute,
+        min_width: layout.min_width,
+        max_width: layout.max_width,
+        min_height: layout.min_height,
+        max_height: layout.max_height,
+        grid_placement: layout.grid_placement,
+        text,
+        vector,
+        boolean_op,
+        ellipse_arc,
+        polygon_sides,
+        star_inner_radius,
+        icon_name,
+        image_asset,
+        component_id,
+        component_props,
+        instance_overrides,
+        slot_name,
+        variable_bindings,
+        pinned_modes,
+        style_refs,
+    })
+}

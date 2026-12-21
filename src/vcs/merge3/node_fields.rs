@@ -1,0 +1,601 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::ir::{
+    AkDesignDocument, InstanceOverride, NodeId, NodeKind, NodeRecord, OverrideValue,
+    VariableBindings, normalize_f32,
+};
+use crate::vcs::MergeEntityKey;
+
+use super::conflict_values::{MergeState, opt_json, parent_ref_json};
+use super::index::{EntityOrigin, MergeDocIndex, MergedNodeEntry};
+use super::variants::{
+    is_valid_component_property_target, resolve_instance_target_component,
+    scope_overrides_for_child,
+};
+
+fn f32_eq(a: f32, b: f32) -> bool {
+    normalize_f32(a).to_bits() == normalize_f32(b).to_bits()
+}
+
+pub(super) fn node_semantically_equal(
+    a_idx: &MergeDocIndex<'_>,
+    a: &NodeRecord,
+    b_idx: &MergeDocIndex<'_>,
+    b: &NodeRecord,
+) -> bool {
+    a_idx.parent_ref(a).logical() == b_idx.parent_ref(b).logical()
+        && a.source_id == b.source_id
+        && a.order_key == b.order_key
+        && a_idx.resolved_children_keys(a) == b_idx.resolved_children_keys(b)
+        && a.kind == b.kind
+        && a.is_artboard == b.is_artboard
+        && a.name == b.name
+        && a.visible == b.visible
+        && a.locked == b.locked
+        && f32_eq(a.opacity, b.opacity)
+        && a.blend_mode == b.blend_mode
+        && a.clips_content == b.clips_content
+        && a.is_mask == b.is_mask
+        && a.mask_kind == b.mask_kind
+        && a.transform == b.transform
+        && f32_eq(a.width, b.width)
+        && f32_eq(a.height, b.height)
+        && f32_eq(a.rotation, b.rotation)
+        && a.flip_x == b.flip_x
+        && a.flip_y == b.flip_y
+        && a.constraints == b.constraints
+        && a.corner_radii == b.corner_radii
+        && f32_eq(a.corner_smoothing, b.corner_smoothing)
+        && a.fills == b.fills
+        && a.strokes == b.strokes
+        && a.stroke_weights == b.stroke_weights
+        && a.effects == b.effects
+        && a.auto_layout == b.auto_layout
+        && a.layout_sizing_h == b.layout_sizing_h
+        && a.layout_sizing_v == b.layout_sizing_v
+        && f32_eq(a.layout_grow, b.layout_grow)
+        && a.align_self == b.align_self
+        && a.layout_positioning_absolute == b.layout_positioning_absolute
+        && a.min_width == b.min_width
+        && a.max_width == b.max_width
+        && a.min_height == b.min_height
+        && a.max_height == b.max_height
+        && a.grid_placement == b.grid_placement
+        && a.text == b.text
+        && a.vector == b.vector
+        && a.boolean_op == b.boolean_op
+        && a.ellipse_arc == b.ellipse_arc
+        && a.polygon_sides == b.polygon_sides
+        && a.star_inner_radius == b.star_inner_radius
+        && a.icon_name == b.icon_name
+        && a.image_asset == b.image_asset
+        && a.component_id.as_ref().map(|id| a_idx.resolve_node_key(id))
+            == b.component_id.as_ref().map(|id| b_idx.resolve_node_key(id))
+        && a.component_props == b.component_props
+        && a.instance_overrides == b.instance_overrides
+        && a.slot_name == b.slot_name
+        && a.variable_bindings == b.variable_bindings
+        && a.pinned_modes == b.pinned_modes
+        && a.style_refs == b.style_refs
+}
+
+pub(super) fn remap_id_str(raw: &str, remap: &BTreeMap<NodeId, NodeId>) -> String {
+    if remap.is_empty() {
+        return raw.to_owned();
+    }
+    remap
+        .get(&NodeId::new(raw))
+        .map_or_else(|| raw.to_owned(), |id| id.as_str().to_owned())
+}
+
+fn remap_single_segment_in_subtree(
+    doc: &AkDesignDocument,
+    comp: &NodeRecord,
+    seg: &str,
+    outer_overrides: &[InstanceOverride],
+    remap: &BTreeMap<NodeId, NodeId>,
+) -> Option<String> {
+    let mut stack: Vec<(&NodeId, Vec<InstanceOverride>)> = comp
+        .children
+        .iter()
+        .map(|cid| (cid, outer_overrides.to_vec()))
+        .collect();
+    let mut visited: BTreeSet<&NodeId> = BTreeSet::new();
+    let mut matched_id: Option<&NodeId> = None;
+
+    while let Some((nid, cur_outer)) = stack.pop() {
+        if !visited.insert(nid) {
+            continue;
+        }
+        let Some(node) = doc.nodes.get(nid) else {
+            continue;
+        };
+        let matches_non_id = node.source_id.as_ref().is_some_and(|s| s.as_str() == seg)
+            || (!node.name.is_empty() && node.name == seg);
+        if matches_non_id {
+            return None;
+        }
+        if node.id.as_str() == seg {
+            matched_id = Some(&node.id);
+        }
+        let child_outer = scope_overrides_for_child(node, &cur_outer);
+        for child_id in &node.children {
+            stack.push((child_id, child_outer.clone()));
+        }
+        if node.kind == NodeKind::Instance
+            && let Some(sub_comp) = resolve_instance_target_component(doc, node, &child_outer)
+        {
+            let mut combined = node.instance_overrides.clone();
+            combined.extend(child_outer);
+            for child_id in &sub_comp.children {
+                stack.push((child_id, combined.clone()));
+            }
+        }
+    }
+
+    matched_id.and_then(|id| remap.get(id).map(|m| m.as_str().to_owned()))
+}
+
+fn remap_instance_overrides_for_instance(
+    doc: &AkDesignDocument,
+    inst: &NodeRecord,
+    remap: &BTreeMap<NodeId, NodeId>,
+) -> Vec<InstanceOverride> {
+    if remap.is_empty() || inst.instance_overrides.is_empty() || inst.kind != NodeKind::Instance {
+        return inst.instance_overrides.clone();
+    }
+    let Some(comp_id) = &inst.component_id else {
+        return inst.instance_overrides.clone();
+    };
+    let Some(target_comp_or_set) = doc.nodes.get(comp_id) else {
+        return inst.instance_overrides.clone();
+    };
+    let Some(selected_comp) = resolve_instance_target_component(doc, inst, &[]) else {
+        return inst.instance_overrides.clone();
+    };
+
+    inst.instance_overrides
+        .iter()
+        .map(|ov| {
+            if ov.target_path.is_empty() {
+                return ov.clone();
+            }
+            if matches!(ov.value, OverrideValue::Property(_))
+                && is_valid_component_property_target(doc, target_comp_or_set, &ov.target_path)
+            {
+                return ov.clone();
+            }
+            let segments: Vec<&str> = ov.target_path.split('/').collect();
+            if segments.iter().any(|s| s.is_empty()) {
+                return ov.clone();
+            }
+            if segments.len() == 1 {
+                let target_path = remap_single_segment_in_subtree(
+                    doc,
+                    selected_comp,
+                    segments[0],
+                    &inst.instance_overrides,
+                    remap,
+                )
+                .unwrap_or_else(|| ov.target_path.clone());
+                return InstanceOverride {
+                    target_path,
+                    value: ov.value.clone(),
+                };
+            }
+
+            let mut remapped_segments: Vec<String> = Vec::with_capacity(segments.len());
+            let mut candidates: Vec<(&NodeId, Vec<InstanceOverride>)> = selected_comp
+                .children
+                .iter()
+                .map(|cid| (cid, inst.instance_overrides.clone()))
+                .collect();
+
+            for (idx, seg) in segments.iter().enumerate() {
+                let mut matched_non_id = false;
+                let mut matched_by_id = false;
+                let mut matched_nodes: Vec<(&NodeRecord, Vec<InstanceOverride>)> = Vec::new();
+                let mut seen: BTreeSet<&NodeId> = BTreeSet::new();
+
+                for (cid, cur_outer) in &candidates {
+                    if !seen.insert(*cid) {
+                        continue;
+                    }
+                    let Some(node) = doc.nodes.get(*cid) else {
+                        continue;
+                    };
+                    let non_id = node.source_id.as_ref().is_some_and(|s| s.as_str() == *seg)
+                        || (!node.name.is_empty() && node.name == *seg);
+                    let by_id = node.id.as_str() == *seg;
+                    if non_id || by_id {
+                        if non_id {
+                            matched_non_id = true;
+                        }
+                        if by_id {
+                            matched_by_id = true;
+                        }
+                        matched_nodes.push((node, cur_outer.clone()));
+                    }
+                }
+
+                if matched_nodes.is_empty() {
+                    for rest in &segments[idx..] {
+                        remapped_segments.push((*rest).to_owned());
+                    }
+                    break;
+                }
+
+                let out_seg = if !matched_non_id && matched_by_id {
+                    remap
+                        .get(&NodeId::new(*seg))
+                        .map_or_else(|| (*seg).to_owned(), |id| id.as_str().to_owned())
+                } else {
+                    (*seg).to_owned()
+                };
+                remapped_segments.push(out_seg);
+
+                let mut next_candidates = Vec::new();
+                for (node, cur_outer) in matched_nodes {
+                    let child_outer = scope_overrides_for_child(node, &cur_outer);
+                    for child_id in &node.children {
+                        next_candidates.push((child_id, child_outer.clone()));
+                    }
+                    if node.kind == NodeKind::Instance
+                        && let Some(sub_comp) =
+                            resolve_instance_target_component(doc, node, &child_outer)
+                    {
+                        let mut combined = node.instance_overrides.clone();
+                        combined.extend(child_outer);
+                        for child_id in &sub_comp.children {
+                            next_candidates.push((child_id, combined.clone()));
+                        }
+                    }
+                }
+                candidates = next_candidates;
+            }
+
+            InstanceOverride {
+                target_path: remapped_segments.join("/"),
+                value: ov.value.clone(),
+            }
+        })
+        .collect()
+}
+
+pub(super) fn clone_node_for_output(
+    src_idx: &MergeDocIndex<'_>,
+    node: &NodeRecord,
+    output_id: NodeId,
+    key_to_output_id: &BTreeMap<MergeEntityKey, NodeId>,
+    src_remap: &BTreeMap<NodeId, NodeId>,
+) -> NodeRecord {
+    let mut rec = node.clone();
+    rec.id = output_id;
+    rec.children.clear();
+    rec.component_id = node.component_id.as_ref().map(|cid| {
+        let k = src_idx.resolve_node_key(cid);
+        key_to_output_id
+            .get(&k)
+            .cloned()
+            .unwrap_or_else(|| cid.clone())
+    });
+    rec.instance_overrides = remap_instance_overrides_for_instance(src_idx.doc, node, src_remap);
+    rec
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn merge_three_nodes(
+    entity_key: &MergeEntityKey,
+    b: &NodeRecord,
+    o: &NodeRecord,
+    t: &NodeRecord,
+    base_idx: &MergeDocIndex<'_>,
+    ours_idx: &MergeDocIndex<'_>,
+    theirs_idx: &MergeDocIndex<'_>,
+    key_to_output_id: &BTreeMap<MergeEntityKey, NodeId>,
+    base_remap: &BTreeMap<NodeId, NodeId>,
+    ours_remap: &BTreeMap<NodeId, NodeId>,
+    theirs_remap: &BTreeMap<NodeId, NodeId>,
+    state: &mut MergeState,
+) -> MergedNodeEntry {
+    let key_owned = entity_key.to_string();
+    let key = key_owned.as_str();
+    let bp = base_idx.parent_ref(b);
+    let op = ours_idx.parent_ref(o);
+    let tp = theirs_idx.parent_ref(t);
+
+    let (parent, parent_from_theirs) = if op.logical() == tp.logical() {
+        if op.logical() != bp.logical() {
+            state.auto_merged_count += 1;
+        }
+        (op.clone(), false)
+    } else if op.logical() == bp.logical() {
+        state.auto_merged_count += 1;
+        (tp.clone(), true)
+    } else if tp.logical() == bp.logical() {
+        state.auto_merged_count += 1;
+        (op.clone(), false)
+    } else {
+        state.push_conflict(
+            key,
+            "parent",
+            parent_ref_json(&bp),
+            parent_ref_json(&op),
+            parent_ref_json(&tp),
+        );
+        (op.clone(), false)
+    };
+
+    let b_comp = b
+        .component_id
+        .as_ref()
+        .map(|id| base_idx.resolve_node_key(id));
+    let o_comp = o
+        .component_id
+        .as_ref()
+        .map(|id| ours_idx.resolve_node_key(id));
+    let t_comp = t
+        .component_id
+        .as_ref()
+        .map(|id| theirs_idx.resolve_node_key(id));
+    let merged_comp_key = if o_comp == t_comp {
+        if o_comp != b_comp {
+            state.auto_merged_count += 1;
+        }
+        o_comp
+    } else if o_comp == b_comp {
+        state.auto_merged_count += 1;
+        t_comp
+    } else if t_comp == b_comp {
+        state.auto_merged_count += 1;
+        o_comp
+    } else {
+        state.push_conflict(
+            key,
+            "component_id",
+            opt_json(b_comp.as_ref().map(ToString::to_string).as_ref()),
+            opt_json(o_comp.as_ref().map(ToString::to_string).as_ref()),
+            opt_json(t_comp.as_ref().map(ToString::to_string).as_ref()),
+        );
+        o_comp
+    };
+    let component_id = merged_comp_key.map(|ck| {
+        key_to_output_id
+            .get(&ck)
+            .cloned()
+            .unwrap_or_else(|| NodeId::new(ck.as_str()))
+    });
+
+    let b_overrides = remap_instance_overrides_for_instance(base_idx.doc, b, base_remap);
+    let o_overrides = remap_instance_overrides_for_instance(ours_idx.doc, o, ours_remap);
+    let t_overrides = remap_instance_overrides_for_instance(theirs_idx.doc, t, theirs_remap);
+
+    let record = NodeRecord {
+        id: key_to_output_id
+            .get(entity_key)
+            .cloned()
+            .unwrap_or_else(|| o.id.clone()),
+        source_id: state.merge_field(key, "source_id", &b.source_id, &o.source_id, &t.source_id),
+        wire_guid: o.wire_guid.or(t.wire_guid).or(b.wire_guid),
+        parent: None,
+        order_key: state.merge_field(key, "order_key", &b.order_key, &o.order_key, &t.order_key),
+        children: Vec::new(),
+        kind: state.merge_field(key, "kind", &b.kind, &o.kind, &t.kind),
+        is_artboard: state.merge_field(
+            key,
+            "is_artboard",
+            &b.is_artboard,
+            &o.is_artboard,
+            &t.is_artboard,
+        ),
+        name: state.merge_field(key, "name", &b.name, &o.name, &t.name),
+        visible: state.merge_field(key, "visible", &b.visible, &o.visible, &t.visible),
+        locked: state.merge_field(key, "locked", &b.locked, &o.locked, &t.locked),
+        opacity: state.merge_field(key, "opacity", &b.opacity, &o.opacity, &t.opacity),
+        blend_mode: state.merge_field(
+            key,
+            "blend_mode",
+            &b.blend_mode,
+            &o.blend_mode,
+            &t.blend_mode,
+        ),
+        clips_content: state.merge_field(
+            key,
+            "clips_content",
+            &b.clips_content,
+            &o.clips_content,
+            &t.clips_content,
+        ),
+        is_mask: state.merge_field(key, "is_mask", &b.is_mask, &o.is_mask, &t.is_mask),
+        mask_kind: state.merge_field(key, "mask_kind", &b.mask_kind, &o.mask_kind, &t.mask_kind),
+        transform: state.merge_field(key, "transform", &b.transform, &o.transform, &t.transform),
+        width: state.merge_field(key, "width", &b.width, &o.width, &t.width),
+        height: state.merge_field(key, "height", &b.height, &o.height, &t.height),
+        rotation: state.merge_field(key, "rotation", &b.rotation, &o.rotation, &t.rotation),
+        flip_x: state.merge_field(key, "flip_x", &b.flip_x, &o.flip_x, &t.flip_x),
+        flip_y: state.merge_field(key, "flip_y", &b.flip_y, &o.flip_y, &t.flip_y),
+        constraints: state.merge_field(
+            key,
+            "constraints",
+            &b.constraints,
+            &o.constraints,
+            &t.constraints,
+        ),
+        corner_radii: state.merge_field(
+            key,
+            "corner_radii",
+            &b.corner_radii,
+            &o.corner_radii,
+            &t.corner_radii,
+        ),
+        corner_smoothing: state.merge_field(
+            key,
+            "corner_smoothing",
+            &b.corner_smoothing,
+            &o.corner_smoothing,
+            &t.corner_smoothing,
+        ),
+        fills: state.merge_field(key, "fills", &b.fills, &o.fills, &t.fills),
+        strokes: state.merge_field(key, "strokes", &b.strokes, &o.strokes, &t.strokes),
+        stroke_weights: state.merge_field(
+            key,
+            "stroke_weights",
+            &b.stroke_weights,
+            &o.stroke_weights,
+            &t.stroke_weights,
+        ),
+        effects: state.merge_field(key, "effects", &b.effects, &o.effects, &t.effects),
+        auto_layout: state.merge_field(
+            key,
+            "auto_layout",
+            &b.auto_layout,
+            &o.auto_layout,
+            &t.auto_layout,
+        ),
+        layout_sizing_h: state.merge_field(
+            key,
+            "layout_sizing_h",
+            &b.layout_sizing_h,
+            &o.layout_sizing_h,
+            &t.layout_sizing_h,
+        ),
+        layout_sizing_v: state.merge_field(
+            key,
+            "layout_sizing_v",
+            &b.layout_sizing_v,
+            &o.layout_sizing_v,
+            &t.layout_sizing_v,
+        ),
+        layout_grow: state.merge_field(
+            key,
+            "layout_grow",
+            &b.layout_grow,
+            &o.layout_grow,
+            &t.layout_grow,
+        ),
+        align_self: state.merge_field(
+            key,
+            "align_self",
+            &b.align_self,
+            &o.align_self,
+            &t.align_self,
+        ),
+        layout_positioning_absolute: state.merge_field(
+            key,
+            "layout_positioning_absolute",
+            &b.layout_positioning_absolute,
+            &o.layout_positioning_absolute,
+            &t.layout_positioning_absolute,
+        ),
+        min_width: state.merge_field(key, "min_width", &b.min_width, &o.min_width, &t.min_width),
+        max_width: state.merge_field(key, "max_width", &b.max_width, &o.max_width, &t.max_width),
+        min_height: state.merge_field(
+            key,
+            "min_height",
+            &b.min_height,
+            &o.min_height,
+            &t.min_height,
+        ),
+        max_height: state.merge_field(
+            key,
+            "max_height",
+            &b.max_height,
+            &o.max_height,
+            &t.max_height,
+        ),
+        grid_placement: state.merge_field(
+            key,
+            "grid_placement",
+            &b.grid_placement,
+            &o.grid_placement,
+            &t.grid_placement,
+        ),
+        text: state.merge_field(key, "text", &b.text, &o.text, &t.text),
+        vector: state.merge_field(key, "vector", &b.vector, &o.vector, &t.vector),
+        boolean_op: state.merge_field(
+            key,
+            "boolean_op",
+            &b.boolean_op,
+            &o.boolean_op,
+            &t.boolean_op,
+        ),
+        ellipse_arc: state.merge_field(
+            key,
+            "ellipse_arc",
+            &b.ellipse_arc,
+            &o.ellipse_arc,
+            &t.ellipse_arc,
+        ),
+        polygon_sides: state.merge_field(
+            key,
+            "polygon_sides",
+            &b.polygon_sides,
+            &o.polygon_sides,
+            &t.polygon_sides,
+        ),
+        star_inner_radius: state.merge_field(
+            key,
+            "star_inner_radius",
+            &b.star_inner_radius,
+            &o.star_inner_radius,
+            &t.star_inner_radius,
+        ),
+        icon_name: state.merge_field(key, "icon_name", &b.icon_name, &o.icon_name, &t.icon_name),
+        image_asset: state.merge_field(
+            key,
+            "image_asset",
+            &b.image_asset,
+            &o.image_asset,
+            &t.image_asset,
+        ),
+        component_id,
+        component_props: state.merge_btree_map(
+            key,
+            "component_props",
+            &b.component_props,
+            &o.component_props,
+            &t.component_props,
+        ),
+        instance_overrides: state.merge_field(
+            key,
+            "instance_overrides",
+            &b_overrides,
+            &o_overrides,
+            &t_overrides,
+        ),
+        slot_name: state.merge_field(key, "slot_name", &b.slot_name, &o.slot_name, &t.slot_name),
+        variable_bindings: VariableBindings {
+            fields: state.merge_btree_map(
+                key,
+                "variable_bindings",
+                &b.variable_bindings.fields,
+                &o.variable_bindings.fields,
+                &t.variable_bindings.fields,
+            ),
+        },
+        pinned_modes: state.merge_btree_map(
+            key,
+            "pinned_modes",
+            &b.pinned_modes,
+            &o.pinned_modes,
+            &t.pinned_modes,
+        ),
+        style_refs: state.merge_btree_map(
+            key,
+            "style_refs",
+            &b.style_refs,
+            &o.style_refs,
+            &t.style_refs,
+        ),
+    };
+
+    MergedNodeEntry {
+        record,
+        parent,
+        parent_from_theirs,
+        base_parent: Some(bp),
+        ours_parent: Some(op),
+        theirs_parent: Some(tp),
+        origin: EntityOrigin::Merged,
+    }
+}

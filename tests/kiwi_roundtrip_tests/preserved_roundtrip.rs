@@ -1,0 +1,553 @@
+use std::collections::BTreeMap;
+
+use akort_design::fixtures::KIWI_SCHEMA_BIN;
+use akort_design::ir::{
+    AkDesignDocument, AssetStore, BlendMode, Effect, EffectKind, NodeId, NodeKind, NodeRecord,
+    PageMeta, Paint, PaintKind, PluginDataRecord, PreservedFigData, SourceId, TextData, WireGuid,
+};
+use akort_design::kiwi::{
+    FIG_KIWI_DEFAULT_VERSION, FigContainerKind, KiwiFigCompiler, KiwiValue, ZipWriteEntry,
+    default_fig_schema, encode_fig_container, encode_message, read_zip_archive, write_zip_archive,
+};
+use akort_design::traits::FigCompiler;
+
+use crate::common::{KITCHEN_SINK_FIG_BYTES, decode_fig_message_parts};
+
+#[test]
+fn preserved_foreign_plugin_data_and_exotic_wire_types_roundtrip() {
+    let compiler = KiwiFigCompiler::new();
+    let page_id = NodeId::new("page-exotic");
+    let exotic_sid = SourceId::new("exotic.layer").expect("sid");
+    let exotic_id = NodeId::from(exotic_sid.clone());
+    let text_path_sid = SourceId::new("exotic.curved-text").expect("sid");
+    let text_path_id = NodeId::from(text_path_sid.clone());
+    let exotic_guid = WireGuid::new(9, 42);
+
+    let mut preserved = PreservedFigData::default();
+    preserved.plugin_data.insert(
+        exotic_guid,
+        vec![PluginDataRecord {
+            plugin_id: "com.thirdparty.design-tokens".to_owned(),
+            key: "opaque-blob".to_owned(),
+            value: "{\"version\":3}".to_owned(),
+        }],
+    );
+
+    let mut doc = AkDesignDocument {
+        name: "Exotic Roundtrip".to_owned(),
+        version: 1,
+        pages: vec![PageMeta {
+            id: page_id.clone(),
+            name: "Exotic Page".to_owned(),
+            background: None,
+            root_children: vec![exotic_id.clone(), text_path_id.clone()],
+        }],
+        preserved: Some(preserved.into()),
+        ..Default::default()
+    };
+
+    doc.nodes.insert(
+        exotic_id.clone(),
+        NodeRecord {
+            id: exotic_id.clone(),
+            source_id: Some(exotic_sid.clone()),
+            wire_guid: Some(exotic_guid),
+            parent: Some(page_id.clone()),
+            kind: NodeKind::Rectangle,
+            name: "ExoticCard".to_owned(),
+            width: 100.0,
+            height: 100.0,
+            fills: vec![
+                Paint {
+                    visible: true,
+                    opacity: 1.0,
+                    blend_mode: BlendMode::Normal,
+                    kind: PaintKind::Pattern {
+                        raw: serde_json::json!({
+                            "type": "PATTERN",
+                            "scale": 2.0,
+                            "spacing": 4.0
+                        }),
+                    },
+                },
+                Paint {
+                    visible: true,
+                    opacity: 0.9,
+                    blend_mode: BlendMode::Normal,
+                    kind: PaintKind::Video {
+                        video_hash: "aabbccddeeff00112233445566778899aabbccdd".to_owned(),
+                        poster_hash: Some("1122334455667788990011223344556677889900".to_owned()),
+                    },
+                },
+            ],
+            effects: vec![Effect {
+                visible: true,
+                blend_mode: BlendMode::Normal,
+                kind: EffectKind::Exotic {
+                    kind: "GLASS".to_owned(),
+                    raw: serde_json::json!({
+                        "type": "GLASS",
+                        "radius": 6.0,
+                        "refractionRadius": 12.0
+                    }),
+                },
+            }],
+            ..Default::default()
+        },
+    );
+
+    doc.nodes.insert(
+        text_path_id.clone(),
+        NodeRecord {
+            id: text_path_id.clone(),
+            source_id: Some(text_path_sid),
+            parent: Some(page_id),
+            kind: NodeKind::TextPath,
+            name: "Curved".to_owned(),
+            width: 200.0,
+            height: 60.0,
+            text: Some(TextData {
+                content: "Curved Path Text".to_owned(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    );
+
+    let fig_bytes = compiler
+        .compile_fig(&doc, &AssetStore::new(), None)
+        .expect("compile exotic doc");
+    let (rt_doc, _) = compiler
+        .import_fig(&fig_bytes)
+        .expect("reimport exotic doc");
+
+    let rt_exotic = rt_doc.nodes.get(&exotic_id).expect("rt exotic node");
+    assert_eq!(rt_exotic.source_id, Some(exotic_sid));
+    assert!(matches!(rt_exotic.fills[0].kind, PaintKind::Pattern { .. }));
+    assert!(matches!(
+        &rt_exotic.fills[1].kind,
+        PaintKind::Video { video_hash, poster_hash }
+            if video_hash == "aabbccddeeff00112233445566778899aabbccdd"
+            && poster_hash.as_deref() == Some("1122334455667788990011223344556677889900")
+    ));
+    assert!(matches!(
+        &rt_exotic.effects[0].kind,
+        EffectKind::Exotic { kind, .. } if kind == "GLASS"
+    ));
+
+    let rt_plugins = rt_doc
+        .preserved
+        .as_ref()
+        .and_then(|p| p.plugin_data.get(&exotic_guid))
+        .expect("plugin data retained");
+    assert!(
+        rt_plugins
+            .iter()
+            .any(|p| p.plugin_id == "com.thirdparty.design-tokens"
+                && p.key == "opaque-blob"
+                && p.value == "{\"version\":3}")
+    );
+    assert!(rt_plugins.iter().any(|p| p.plugin_id == "akort.design"
+        && p.key == "semantic_id"
+        && p.value == "exotic.layer"));
+
+    let rt_tp = rt_doc.nodes.get(&text_path_id).expect("rt text path");
+    assert_eq!(rt_tp.kind, NodeKind::TextPath);
+    assert_eq!(
+        rt_tp.text.as_ref().expect("text path text").content,
+        "Curved Path Text"
+    );
+}
+
+#[test]
+fn untouched_fig_preserves_verbatim_node_changes_and_videos() {
+    let compiler = KiwiFigCompiler::new();
+    let orig_zip = read_zip_archive(KITCHEN_SINK_FIG_BYTES).expect("read kitchen_sink zip");
+    let video_path = "videos/deadbeef00112233445566778899aabbccddeeff";
+    let video_bytes = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom".to_vec();
+
+    let mut augmented_entries = BTreeMap::new();
+    for (k, v) in &orig_zip {
+        augmented_entries.insert(
+            k.clone(),
+            ZipWriteEntry {
+                data: v.clone(),
+                deflate: k == "canvas.fig" || k == "meta.json",
+            },
+        );
+    }
+    augmented_entries.insert(
+        video_path.to_owned(),
+        ZipWriteEntry {
+            data: video_bytes.clone(),
+            deflate: false,
+        },
+    );
+    let augmented_fig = write_zip_archive(&augmented_entries).expect("write augmented fig");
+
+    let (doc, assets) = compiler
+        .import_fig(&augmented_fig)
+        .expect("import kitchen_sink with video");
+    let preserved = doc.preserved.as_ref().expect("preserved data");
+    assert!(!preserved.raw_node_changes.is_empty());
+    assert!(!preserved.baseline_node_digests.is_empty());
+    assert!(!preserved.baseline_collection_digests.is_empty());
+    assert!(!preserved.baseline_variable_digests.is_empty());
+    assert!(!preserved.baseline_style_digests.is_empty());
+    assert!(preserved.preserved_videos.contains_key(video_path));
+
+    let compiled = compiler
+        .compile_fig(&doc, &assets, None)
+        .expect("compile untouched kitchen_sink");
+
+    let (orig_ncs, orig_blobs) = decode_fig_message_parts(&augmented_fig);
+    let (comp_ncs, comp_blobs) = decode_fig_message_parts(&compiled);
+    assert_eq!(orig_ncs.len(), comp_ncs.len());
+    for (guid, orig_json) in &orig_ncs {
+        let comp_json = comp_ncs
+            .get(guid)
+            .unwrap_or_else(|| panic!("missing compiled NodeChange for guid {guid:?}"));
+        assert_eq!(
+            comp_json, orig_json,
+            "untouched NodeChange {guid:?} drifted from original wire payload"
+        );
+    }
+    assert_eq!(comp_blobs, orig_blobs);
+
+    let vec_nc = comp_ncs
+        .values()
+        .flatten()
+        .find(|nc| nc.get("name").and_then(serde_json::Value::as_str) == Some("cubic-vector"))
+        .expect("cubic-vector NodeChange");
+    let norm_size = vec_nc
+        .get("vectorData")
+        .and_then(|vd| vd.get("normalizedSize"))
+        .expect("vectorData.normalizedSize");
+    assert_eq!(
+        norm_size.get("x").and_then(serde_json::Value::as_f64),
+        Some(160.0)
+    );
+    assert_eq!(
+        norm_size.get("y").and_then(serde_json::Value::as_f64),
+        Some(140.0)
+    );
+
+    let comp_zip = read_zip_archive(&compiled).expect("read compiled zip");
+    assert_eq!(comp_zip.get(video_path), Some(&video_bytes));
+}
+
+#[test]
+fn unprojected_removed_and_internal_canvas_records_survive_without_resurrecting_deleted_nodes() {
+    let compiler = KiwiFigCompiler::new();
+    let schema = default_fig_schema();
+    let make_guid = |s: u32, l: u32| {
+        KiwiValue::Object(BTreeMap::from([
+            ("sessionID".to_owned(), KiwiValue::Uint(s)),
+            ("localID".to_owned(), KiwiValue::Uint(l)),
+        ]))
+    };
+    let make_pi = |s: u32, l: u32, pos: &str| {
+        KiwiValue::Object(BTreeMap::from([
+            ("guid".to_owned(), make_guid(s, l)),
+            ("position".to_owned(), KiwiValue::String(pos.to_owned())),
+        ]))
+    };
+
+    let doc_nc = KiwiValue::Object(BTreeMap::from([
+        ("guid".to_owned(), make_guid(0, 0)),
+        ("phase".to_owned(), KiwiValue::enum_named("CREATED")),
+        ("type".to_owned(), KiwiValue::enum_named("DOCUMENT")),
+        ("name".to_owned(), KiwiValue::String("Document".to_owned())),
+    ]));
+    let page_nc = KiwiValue::Object(BTreeMap::from([
+        ("guid".to_owned(), make_guid(1, 1)),
+        ("phase".to_owned(), KiwiValue::enum_named("CREATED")),
+        ("type".to_owned(), KiwiValue::enum_named("CANVAS")),
+        ("name".to_owned(), KiwiValue::String("Page 1".to_owned())),
+        ("parentIndex".to_owned(), make_pi(0, 0, "!")),
+    ]));
+    let holder_nc = KiwiValue::Object(BTreeMap::from([
+        ("guid".to_owned(), make_guid(1, 5)),
+        ("phase".to_owned(), KiwiValue::enum_named("CREATED")),
+        ("type".to_owned(), KiwiValue::enum_named("FRAME")),
+        (
+            "name".to_owned(),
+            KiwiValue::String("HolderFrame".to_owned()),
+        ),
+        ("parentIndex".to_owned(), make_pi(1, 1, "#")),
+        (
+            "size".to_owned(),
+            KiwiValue::Object(BTreeMap::from([
+                ("x".to_owned(), KiwiValue::Float(100.0)),
+                ("y".to_owned(), KiwiValue::Float(100.0)),
+            ])),
+        ),
+    ]));
+    // CREATED -> REMOVED -> CREATED on GUID (1, 2): must project ONCE under HolderFrame, preserving all 3 wire records.
+    let keep_old_nc = KiwiValue::Object(BTreeMap::from([
+        ("guid".to_owned(), make_guid(1, 2)),
+        ("phase".to_owned(), KiwiValue::enum_named("CREATED")),
+        ("type".to_owned(), KiwiValue::enum_named("RECTANGLE")),
+        (
+            "name".to_owned(),
+            KiwiValue::String("KeepRectOld".to_owned()),
+        ),
+        ("parentIndex".to_owned(), make_pi(1, 1, "!")),
+        (
+            "size".to_owned(),
+            KiwiValue::Object(BTreeMap::from([
+                ("x".to_owned(), KiwiValue::Float(50.0)),
+                ("y".to_owned(), KiwiValue::Float(50.0)),
+            ])),
+        ),
+    ]));
+    let keep_mid_removed_nc = KiwiValue::Object(BTreeMap::from([
+        ("guid".to_owned(), make_guid(1, 2)),
+        ("phase".to_owned(), KiwiValue::enum_named("REMOVED")),
+        ("type".to_owned(), KiwiValue::enum_named("RECTANGLE")),
+        (
+            "name".to_owned(),
+            KiwiValue::String("KeepRectMidRemoved".to_owned()),
+        ),
+    ]));
+    let keep_final_nc = KiwiValue::Object(BTreeMap::from([
+        ("guid".to_owned(), make_guid(1, 2)),
+        ("phase".to_owned(), KiwiValue::enum_named("CREATED")),
+        ("type".to_owned(), KiwiValue::enum_named("RECTANGLE")),
+        (
+            "name".to_owned(),
+            KiwiValue::String("KeepRectFinal".to_owned()),
+        ),
+        ("parentIndex".to_owned(), make_pi(1, 5, "!")),
+        (
+            "size".to_owned(),
+            KiwiValue::Object(BTreeMap::from([
+                ("x".to_owned(), KiwiValue::Float(60.0)),
+                ("y".to_owned(), KiwiValue::Float(60.0)),
+            ])),
+        ),
+    ]));
+    // Terminal CREATED -> REMOVED on GUID (1, 4): must NOT project into doc.nodes/children, while both wire records survive.
+    let terminal_created_nc = KiwiValue::Object(BTreeMap::from([
+        ("guid".to_owned(), make_guid(1, 4)),
+        ("phase".to_owned(), KiwiValue::enum_named("CREATED")),
+        ("type".to_owned(), KiwiValue::enum_named("RECTANGLE")),
+        (
+            "name".to_owned(),
+            KiwiValue::String("TerminalRemovedRect".to_owned()),
+        ),
+        ("parentIndex".to_owned(), make_pi(1, 1, "$")),
+        (
+            "size".to_owned(),
+            KiwiValue::Object(BTreeMap::from([
+                ("x".to_owned(), KiwiValue::Float(30.0)),
+                ("y".to_owned(), KiwiValue::Float(30.0)),
+            ])),
+        ),
+    ]));
+    let terminal_removed_nc = KiwiValue::Object(BTreeMap::from([
+        ("guid".to_owned(), make_guid(1, 4)),
+        ("phase".to_owned(), KiwiValue::enum_named("REMOVED")),
+        ("type".to_owned(), KiwiValue::enum_named("RECTANGLE")),
+        (
+            "name".to_owned(),
+            KiwiValue::String("TerminalRemovedRect".to_owned()),
+        ),
+    ]));
+    let delete_nc = KiwiValue::Object(BTreeMap::from([
+        ("guid".to_owned(), make_guid(1, 3)),
+        ("phase".to_owned(), KiwiValue::enum_named("CREATED")),
+        ("type".to_owned(), KiwiValue::enum_named("RECTANGLE")),
+        (
+            "name".to_owned(),
+            KiwiValue::String("DeleteRect".to_owned()),
+        ),
+        ("parentIndex".to_owned(), make_pi(1, 1, "\"")),
+        (
+            "size".to_owned(),
+            KiwiValue::Object(BTreeMap::from([
+                ("x".to_owned(), KiwiValue::Float(40.0)),
+                ("y".to_owned(), KiwiValue::Float(40.0)),
+            ])),
+        ),
+    ]));
+    let internal_canvas_nc = KiwiValue::Object(BTreeMap::from([
+        ("guid".to_owned(), make_guid(0, 1)),
+        ("phase".to_owned(), KiwiValue::enum_named("CREATED")),
+        ("type".to_owned(), KiwiValue::enum_named("CANVAS")),
+        (
+            "name".to_owned(),
+            KiwiValue::String("Internal Only Canvas".to_owned()),
+        ),
+        ("internalOnly".to_owned(), KiwiValue::Bool(true)),
+        ("parentIndex".to_owned(), make_pi(0, 0, "#")),
+    ]));
+    let removed_nc = KiwiValue::Object(BTreeMap::from([
+        ("guid".to_owned(), make_guid(9, 100)),
+        ("phase".to_owned(), KiwiValue::enum_named("REMOVED")),
+        ("type".to_owned(), KiwiValue::enum_named("RECTANGLE")),
+        (
+            "name".to_owned(),
+            KiwiValue::String("DeletedTombstone".to_owned()),
+        ),
+    ]));
+    let internal_sticky_nc = KiwiValue::Object(BTreeMap::from([
+        ("guid".to_owned(), make_guid(9, 101)),
+        ("phase".to_owned(), KiwiValue::enum_named("CREATED")),
+        ("type".to_owned(), KiwiValue::enum_named("STICKY")),
+        (
+            "name".to_owned(),
+            KiwiValue::String("InternalSticky".to_owned()),
+        ),
+        ("parentIndex".to_owned(), make_pi(0, 1, "!")),
+    ]));
+
+    let msg = KiwiValue::Object(BTreeMap::from([
+        ("type".to_owned(), KiwiValue::enum_named("NODE_CHANGES")),
+        ("sessionID".to_owned(), KiwiValue::Uint(0)),
+        ("ackID".to_owned(), KiwiValue::Uint(0)),
+        (
+            "nodeChanges".to_owned(),
+            KiwiValue::Array(vec![
+                doc_nc,
+                page_nc,
+                holder_nc,
+                keep_old_nc,
+                keep_mid_removed_nc,
+                keep_final_nc,
+                terminal_created_nc,
+                terminal_removed_nc,
+                delete_nc,
+                internal_canvas_nc,
+                removed_nc,
+                internal_sticky_nc,
+            ]),
+        ),
+    ]));
+    let data = encode_message(schema, "Message", &msg).expect("encode msg");
+    let container = encode_fig_container(
+        FigContainerKind::Design,
+        FIG_KIWI_DEFAULT_VERSION,
+        KIWI_SCHEMA_BIN,
+        &data,
+    )
+    .expect("encode container");
+
+    let (mut doc, assets) = compiler.import_fig(&container).expect("import");
+
+    // Verify CREATED -> REMOVED -> CREATED projects ONCE under HolderFrame (never under Page 1 or duplicated).
+    let keep_nodes: Vec<&NodeRecord> = doc
+        .nodes
+        .values()
+        .filter(|n| n.wire_guid == Some(WireGuid::new(1, 2)))
+        .collect();
+    assert_eq!(keep_nodes.len(), 1);
+    assert_eq!(keep_nodes[0].name, "KeepRectFinal");
+    let keep_id = keep_nodes[0].id.clone();
+    let holder_node = doc
+        .nodes
+        .values()
+        .find(|n| n.name == "HolderFrame")
+        .expect("HolderFrame");
+    assert_eq!(holder_node.children, vec![keep_id.clone()]);
+    assert!(
+        !doc.pages[0].root_children.contains(&keep_id),
+        "re-created GUID must not remain under its old parent"
+    );
+
+    // Verify terminal CREATED -> REMOVED is NOT projected into doc.nodes or children.
+    assert!(
+        !doc.nodes
+            .values()
+            .any(|n| n.wire_guid == Some(WireGuid::new(1, 4))),
+        "terminal CREATED -> REMOVED GUID must not be projected into doc.nodes"
+    );
+
+    let untouched = compiler
+        .compile_fig(&doc, &assets, None)
+        .expect("compile untouched");
+    let (untouched_ncs, _) = decode_fig_message_parts(&untouched);
+    assert_eq!(
+        untouched_ncs.get(&(1, 2)).map(Vec::len),
+        Some(3),
+        "CREATED -> REMOVED -> CREATED wire records must all survive untouched round-trip"
+    );
+    assert_eq!(
+        untouched_ncs[&(1, 2)][0]
+            .get("phase")
+            .and_then(serde_json::Value::as_str),
+        Some("CREATED")
+    );
+    assert_eq!(
+        untouched_ncs[&(1, 2)][1]
+            .get("phase")
+            .and_then(serde_json::Value::as_str),
+        Some("REMOVED")
+    );
+    assert_eq!(
+        untouched_ncs[&(1, 2)][2]
+            .get("phase")
+            .and_then(serde_json::Value::as_str),
+        Some("CREATED")
+    );
+    assert_eq!(
+        untouched_ncs.get(&(1, 4)).map(Vec::len),
+        Some(2),
+        "terminal CREATED -> REMOVED wire records must both survive untouched round-trip"
+    );
+    assert_eq!(
+        untouched_ncs[&(1, 4)][0]
+            .get("phase")
+            .and_then(serde_json::Value::as_str),
+        Some("CREATED")
+    );
+    assert_eq!(
+        untouched_ncs[&(1, 4)][1]
+            .get("phase")
+            .and_then(serde_json::Value::as_str),
+        Some("REMOVED")
+    );
+    assert_eq!(
+        untouched_ncs
+            .get(&(9, 100))
+            .and_then(|list| list.first())
+            .and_then(|v| v.get("phase"))
+            .and_then(serde_json::Value::as_str),
+        Some("REMOVED"),
+        "REMOVED tombstone must survive untouched round-trip"
+    );
+    assert_eq!(
+        untouched_ncs
+            .get(&(9, 101))
+            .and_then(|list| list.first())
+            .and_then(|v| v.get("type"))
+            .and_then(serde_json::Value::as_str),
+        Some("STICKY"),
+        "unrecognized internal-canvas child must survive untouched round-trip"
+    );
+
+    // Explicitly delete projected scene node DeleteRect; it must NOT be resurrected.
+    let del_id = doc
+        .nodes
+        .values()
+        .find(|n| n.name == "DeleteRect")
+        .expect("DeleteRect")
+        .id
+        .clone();
+    doc.nodes.remove(&del_id);
+    for p in &mut doc.pages {
+        p.root_children.retain(|id| id != &del_id);
+    }
+    let after_delete = compiler
+        .compile_fig(&doc, &assets, None)
+        .expect("compile after delete");
+    let (after_delete_ncs, _) = decode_fig_message_parts(&after_delete);
+    assert!(
+        !after_delete_ncs.contains_key(&(1, 3)),
+        "explicitly deleted projected scene node must never be resurrected"
+    );
+    assert_eq!(after_delete_ncs.get(&(1, 2)).map(Vec::len), Some(3));
+    assert_eq!(after_delete_ncs.get(&(1, 4)).map(Vec::len), Some(2));
+    assert!(after_delete_ncs.contains_key(&(9, 100)));
+    assert!(after_delete_ncs.contains_key(&(9, 101)));
+}

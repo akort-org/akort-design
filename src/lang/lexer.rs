@@ -1,5 +1,5 @@
 use crate::error::{DesignError, DesignResult, ParseDiagnostic};
-use crate::limits::MAX_SOURCE_BYTES;
+use crate::limits::DesignLimits;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum TokenKind {
@@ -32,11 +32,20 @@ pub struct Token {
 }
 
 pub fn lex(source: &str, file: Option<&str>) -> DesignResult<Vec<Token>> {
-    if source.len() > MAX_SOURCE_BYTES {
+    lex_with_limits(source, file, &DesignLimits::default())
+}
+
+pub fn lex_with_limits(
+    source: &str,
+    file: Option<&str>,
+    limits: &DesignLimits,
+) -> DesignResult<Vec<Token>> {
+    let limits = limits.clamped_to_hard_ceilings();
+    if source.len() > limits.max_source_bytes {
         return Err(DesignError::LimitExceeded {
             limit: "MAX_SOURCE_BYTES",
             actual: source.len() as u64,
-            max: MAX_SOURCE_BYTES as u64,
+            max: limits.max_source_bytes as u64,
         });
     }
     let mut lexer = Lexer {

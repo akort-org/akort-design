@@ -1,0 +1,640 @@
+mod checks;
+mod overlap;
+#[cfg(test)]
+mod tests;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
+
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+
+use crate::ir::{
+    AkDesignDocument, AutoLayout, ColorRgba, CornerRadii, LintIssue, LintSeverity, NodeId,
+    NodeKind, NodeRecord, OccurrenceId, ProjectSourceIndex, ResolvedView, SharedStyle, TextRun,
+    TextStyle, VariableValue,
+};
+use crate::limits::{MAX_OVERLAP_CHECKS, MAX_OVERLAP_REPORTS};
+
+pub(crate) use checks::run_rules;
+pub use overlap::{
+    OverlapAnalysis, detect_overlaps, detect_overlaps_scoped, detect_overlaps_scoped_with_limits,
+};
+
+pub const RULE_WCAG_CONTRAST: &str = "wcag-contrast";
+pub const RULE_NO_HARDCODED_COLORS: &str = "no-hardcoded-colors";
+pub const RULE_PIXEL_PERFECT: &str = "pixel-perfect";
+pub const RULE_CONSISTENT_SPACING: &str = "consistent-spacing";
+pub const RULE_CONSISTENT_RADIUS: &str = "consistent-radius";
+pub const RULE_MIN_TEXT_SIZE: &str = "min-text-size";
+pub const RULE_TOUCH_TARGET_SIZE: &str = "touch-target-size";
+pub const RULE_NO_PLACEHOLDER_NAMES: &str = "no-placeholder-names";
+pub const RULE_NO_EMPTY_FRAMES: &str = "no-empty-frames";
+pub const RULE_NO_HIDDEN_LAYERS: &str = "no-hidden-layers";
+pub const RULE_MAX_NESTING_DEPTH: &str = "max-nesting-depth";
+pub const RULE_NO_REDUNDANT_GROUPS: &str = "no-redundant-groups";
+pub const RULE_NO_ZERO_SIZE: &str = "no-zero-size";
+pub const RULE_CONSISTENT_TYPOGRAPHY: &str = "consistent-typography";
+pub const RULE_NO_DETACHED_OPACITY: &str = "no-detached-opacity";
+pub const RULE_NO_OVERLAPPING_SIBLINGS: &str = "no-overlapping-siblings";
+pub const RULE_NO_PARENT_OVERFLOW: &str = "no-parent-overflow";
+pub const RULE_PREFER_EXISTING_COMPONENT: &str = "prefer-existing-component";
+pub const RULE_NO_DUPLICATE_SUBTREE: &str = "no-duplicate-subtree";
+
+pub const OPENPENCIL_RULE_IDS: &[&str] = &[
+    RULE_WCAG_CONTRAST,
+    RULE_NO_HARDCODED_COLORS,
+    RULE_PIXEL_PERFECT,
+    RULE_CONSISTENT_SPACING,
+    RULE_CONSISTENT_RADIUS,
+    RULE_MIN_TEXT_SIZE,
+    RULE_TOUCH_TARGET_SIZE,
+    RULE_NO_PLACEHOLDER_NAMES,
+    RULE_NO_EMPTY_FRAMES,
+    RULE_NO_HIDDEN_LAYERS,
+    RULE_MAX_NESTING_DEPTH,
+    RULE_NO_REDUNDANT_GROUPS,
+    RULE_NO_ZERO_SIZE,
+    RULE_CONSISTENT_TYPOGRAPHY,
+    RULE_NO_DETACHED_OPACITY,
+    RULE_NO_OVERLAPPING_SIBLINGS,
+    RULE_NO_PARENT_OVERFLOW,
+];
+
+pub const ALL_RULE_IDS: &[&str] = &[
+    RULE_WCAG_CONTRAST,
+    RULE_NO_HARDCODED_COLORS,
+    RULE_PIXEL_PERFECT,
+    RULE_CONSISTENT_SPACING,
+    RULE_CONSISTENT_RADIUS,
+    RULE_MIN_TEXT_SIZE,
+    RULE_TOUCH_TARGET_SIZE,
+    RULE_NO_PLACEHOLDER_NAMES,
+    RULE_NO_EMPTY_FRAMES,
+    RULE_NO_HIDDEN_LAYERS,
+    RULE_MAX_NESTING_DEPTH,
+    RULE_NO_REDUNDANT_GROUPS,
+    RULE_NO_ZERO_SIZE,
+    RULE_CONSISTENT_TYPOGRAPHY,
+    RULE_NO_DETACHED_OPACITY,
+    RULE_NO_OVERLAPPING_SIBLINGS,
+    RULE_NO_PARENT_OVERFLOW,
+    RULE_PREFER_EXISTING_COMPONENT,
+    RULE_NO_DUPLICATE_SUBTREE,
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum LintPreset {
+    #[default]
+    All,
+    Recommended,
+    Strict,
+    Accessibility,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LintConfig {
+    pub preset: LintPreset,
+    pub min_text_size: f32,
+    pub min_touch_target: f32,
+    pub max_nesting_depth: usize,
+    pub min_duplicate_nodes: usize,
+    pub max_overlap_checks: usize,
+    pub max_overlap_reports: usize,
+    pub spacing_grid: f32,
+    pub color_match_tolerance: f32,
+    pub radius_match_tolerance: f32,
+    pub overlap_epsilon: f32,
+    pub overflow_tolerance: f32,
+    pub min_opacity_threshold: f32,
+    pub radius_scale: Vec<f32>,
+    pub disabled_rules: BTreeSet<String>,
+}
+
+impl Default for LintConfig {
+    fn default() -> Self {
+        Self {
+            preset: LintPreset::All,
+            min_text_size: 12.0,
+            min_touch_target: 44.0,
+            max_nesting_depth: 8,
+            min_duplicate_nodes: 4,
+            max_overlap_checks: MAX_OVERLAP_CHECKS,
+            max_overlap_reports: MAX_OVERLAP_REPORTS,
+            spacing_grid: 4.0,
+            color_match_tolerance: 0.01,
+            radius_match_tolerance: 0.5,
+            overlap_epsilon: 0.5,
+            overflow_tolerance: 0.5,
+            min_opacity_threshold: 0.05,
+            radius_scale: vec![
+                0.0, 2.0, 4.0, 6.0, 8.0, 12.0, 16.0, 20.0, 24.0, 32.0, 9999.0,
+            ],
+            disabled_rules: BTreeSet::new(),
+        }
+    }
+}
+
+impl LintConfig {
+    pub fn for_preset(preset: LintPreset) -> Self {
+        Self {
+            preset,
+            ..Self::default()
+        }
+    }
+
+    pub fn is_rule_enabled(&self, rule_id: &str) -> bool {
+        if self.disabled_rules.contains(rule_id) {
+            return false;
+        }
+        match self.preset {
+            LintPreset::All | LintPreset::Strict => true,
+            LintPreset::Recommended => rule_id != RULE_NO_HIDDEN_LAYERS,
+            LintPreset::Accessibility => matches!(
+                rule_id,
+                RULE_WCAG_CONTRAST
+                    | RULE_MIN_TEXT_SIZE
+                    | RULE_TOUCH_TARGET_SIZE
+                    | RULE_NO_ZERO_SIZE
+            ),
+        }
+    }
+
+    pub fn effective_severity(&self, base: LintSeverity) -> LintSeverity {
+        if self.preset == LintPreset::Strict && base == LintSeverity::Warning {
+            LintSeverity::Error
+        } else {
+            base
+        }
+    }
+}
+
+pub(crate) const RADIUS_SHORTHAND_BINDING_KEYS: &[&str] =
+    &["corner_radii", "corner_radius", "cornerRadius", "radius"];
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RadiusFieldSpec {
+    pub(crate) bind_key: &'static str,
+    pub(crate) field_prop: &'static str,
+    pub(crate) accepted_keys: &'static [&'static str],
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SpacingFieldSpec {
+    pub(crate) bind_key: &'static str,
+    pub(crate) field_prop: &'static str,
+    pub(crate) accepted_keys: &'static [&'static str],
+}
+
+pub(crate) const RADIUS_FIELD_SPECS: [RadiusFieldSpec; 4] = [
+    RadiusFieldSpec {
+        bind_key: "corner_radius.top_left",
+        field_prop: "corner_radii.top_left",
+        accepted_keys: &[
+            "corner_radius.top_left",
+            "topLeftRadius",
+            "corner_radii.top_left",
+        ],
+    },
+    RadiusFieldSpec {
+        bind_key: "corner_radius.top_right",
+        field_prop: "corner_radii.top_right",
+        accepted_keys: &[
+            "corner_radius.top_right",
+            "topRightRadius",
+            "corner_radii.top_right",
+        ],
+    },
+    RadiusFieldSpec {
+        bind_key: "corner_radius.bottom_right",
+        field_prop: "corner_radii.bottom_right",
+        accepted_keys: &[
+            "corner_radius.bottom_right",
+            "bottomRightRadius",
+            "corner_radii.bottom_right",
+        ],
+    },
+    RadiusFieldSpec {
+        bind_key: "corner_radius.bottom_left",
+        field_prop: "corner_radii.bottom_left",
+        accepted_keys: &[
+            "corner_radius.bottom_left",
+            "bottomLeftRadius",
+            "corner_radii.bottom_left",
+        ],
+    },
+];
+
+pub(crate) fn radius_fields_for(radii: &CornerRadii) -> [(RadiusFieldSpec, f32); 4] {
+    [
+        (RADIUS_FIELD_SPECS[0], radii.top_left),
+        (RADIUS_FIELD_SPECS[1], radii.top_right),
+        (RADIUS_FIELD_SPECS[2], radii.bottom_right),
+        (RADIUS_FIELD_SPECS[3], radii.bottom_left),
+    ]
+}
+
+const SPACING_GAP_SPEC: SpacingFieldSpec = SpacingFieldSpec {
+    bind_key: "gap",
+    field_prop: "auto_layout.gap",
+    accepted_keys: &["gap", "item_spacing", "itemSpacing", "auto_layout.gap"],
+};
+const SPACING_PADDING_TOP_SPEC: SpacingFieldSpec = SpacingFieldSpec {
+    bind_key: "padding.top",
+    field_prop: "auto_layout.padding.top",
+    accepted_keys: &[
+        "padding",
+        "padding.top",
+        "paddingTop",
+        "auto_layout.padding.top",
+    ],
+};
+const SPACING_PADDING_RIGHT_SPEC: SpacingFieldSpec = SpacingFieldSpec {
+    bind_key: "padding.right",
+    field_prop: "auto_layout.padding.right",
+    accepted_keys: &[
+        "padding",
+        "padding.right",
+        "paddingRight",
+        "auto_layout.padding.right",
+    ],
+};
+const SPACING_PADDING_BOTTOM_SPEC: SpacingFieldSpec = SpacingFieldSpec {
+    bind_key: "padding.bottom",
+    field_prop: "auto_layout.padding.bottom",
+    accepted_keys: &[
+        "padding",
+        "padding.bottom",
+        "paddingBottom",
+        "auto_layout.padding.bottom",
+    ],
+};
+const SPACING_PADDING_LEFT_SPEC: SpacingFieldSpec = SpacingFieldSpec {
+    bind_key: "padding.left",
+    field_prop: "auto_layout.padding.left",
+    accepted_keys: &[
+        "padding",
+        "padding.left",
+        "paddingLeft",
+        "auto_layout.padding.left",
+    ],
+};
+const SPACING_COUNTER_AXIS_SPEC: SpacingFieldSpec = SpacingFieldSpec {
+    bind_key: "counter_axis_spacing",
+    field_prop: "auto_layout.counter_axis_spacing",
+    accepted_keys: &[
+        "counter_axis_spacing",
+        "counterAxisSpacing",
+        "auto_layout.counter_axis_spacing",
+    ],
+};
+
+pub(crate) fn spacing_fields_for(al: &AutoLayout) -> Vec<(SpacingFieldSpec, f32)> {
+    let mut fields = Vec::with_capacity(6);
+    fields.push((SPACING_GAP_SPEC, al.gap));
+    fields.push((SPACING_PADDING_TOP_SPEC, al.padding.top));
+    fields.push((SPACING_PADDING_RIGHT_SPEC, al.padding.right));
+    fields.push((SPACING_PADDING_BOTTOM_SPEC, al.padding.bottom));
+    fields.push((SPACING_PADDING_LEFT_SPEC, al.padding.left));
+    if let Some(cas) = al.counter_axis_spacing {
+        fields.push((SPACING_COUNTER_AXIS_SPEC, cas));
+    }
+    fields
+}
+
+pub(crate) fn node_location(
+    doc: &AkDesignDocument,
+    source_id: &NodeId,
+    source_index: Option<&ProjectSourceIndex>,
+) -> (Option<String>, Option<u32>) {
+    if let Some(span) = source_index.and_then(|idx| idx.node_to_file.get(source_id)) {
+        return (Some(span.file.clone()), Some(span.line));
+    }
+    if let Some(span) = doc
+        .provenance
+        .as_ref()
+        .and_then(|prov| prov.node_sources.get(source_id))
+    {
+        return (Some(span.file.clone()), Some(span.line));
+    }
+    (None, None)
+}
+
+pub(crate) fn make_issue(
+    rule: &str,
+    severity: LintSeverity,
+    node_id: Option<&NodeId>,
+    doc: &AkDesignDocument,
+    source_index: Option<&ProjectSourceIndex>,
+    message: String,
+    fix_hint: Option<String>,
+) -> LintIssue {
+    let (file, line) = node_id
+        .map(|id| node_location(doc, id, source_index))
+        .unwrap_or((None, None));
+    LintIssue {
+        rule: rule.to_owned(),
+        severity,
+        node_id: node_id.map(|id| id.as_str().to_owned()),
+        file,
+        line,
+        message,
+        fix_hint,
+    }
+}
+
+pub(crate) fn collect_color_tokens(resolved: &ResolvedView) -> Vec<(String, ColorRgba)> {
+    let mut tokens = Vec::new();
+    for (name, value) in &resolved.tokens.values {
+        if let VariableValue::Color(color) = value {
+            tokens.push((name.clone(), *color));
+        }
+    }
+    tokens.sort_by(|a, b| a.0.cmp(&b.0));
+    tokens
+}
+
+pub(crate) fn find_matching_color_token(
+    color: ColorRgba,
+    tokens: &[(String, ColorRgba)],
+    tolerance: f32,
+) -> Option<&str> {
+    let mut best: Option<(&str, f32)> = None;
+    for (name, tok) in tokens {
+        let dr = (color.r - tok.r).abs();
+        let dg = (color.g - tok.g).abs();
+        let db = (color.b - tok.b).abs();
+        let da = (color.a - tok.a).abs();
+        let max_delta = dr.max(dg).max(db).max(da);
+        if max_delta <= tolerance {
+            match best {
+                Some((_, best_delta)) if max_delta >= best_delta => {}
+                _ => best = Some((name.as_str(), max_delta)),
+            }
+        }
+    }
+    best.map(|(name, _)| name)
+}
+
+pub(crate) fn collect_float_tokens_by_keyword(
+    resolved: &ResolvedView,
+    keywords: &[&str],
+) -> Vec<(String, f32)> {
+    let mut out = Vec::new();
+    for (name, value) in &resolved.tokens.values {
+        if let VariableValue::Float(v) = value {
+            let lower = name.to_ascii_lowercase();
+            if keywords.iter().any(|kw| lower.contains(kw)) {
+                out.push((name.clone(), *v));
+            }
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+pub(crate) fn find_matching_float_token(
+    value: f32,
+    tokens: &[(String, f32)],
+    tolerance: f32,
+) -> Option<(&str, f32)> {
+    let mut best: Option<(&str, f32, f32)> = None;
+    for (name, tok_val) in tokens {
+        let diff = (value - *tok_val).abs();
+        if diff <= tolerance {
+            match best {
+                Some((_, _, best_diff)) if diff >= best_diff => {}
+                _ => best = Some((name.as_str(), *tok_val, diff)),
+            }
+        }
+    }
+    best.map(|(name, val, _)| (name, val))
+}
+
+pub(crate) fn find_matching_text_style<'a>(
+    style: &TextStyle,
+    text_styles: &'a [(&'a str, &'a SharedStyle, &'a TextStyle)],
+) -> Option<(&'a str, &'a SharedStyle)> {
+    for (key, shared, candidate) in text_styles {
+        if style
+            .font
+            .family
+            .eq_ignore_ascii_case(&candidate.font.family)
+            && style.font.weight == candidate.font.weight
+            && style.font.italic == candidate.font.italic
+            && (style.font_size - candidate.font_size).abs() < 1e-2
+            && style.line_height == candidate.line_height
+            && style.letter_spacing == candidate.letter_spacing
+            && style.text_case == candidate.text_case
+            && style.decoration == candidate.decoration
+        {
+            return Some((*key, *shared));
+        }
+    }
+    None
+}
+
+pub(super) fn is_placeholder_name(name: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)^(?:Frame|Rectangle|Rounded ?Rectangle|Group|Text|Ellipse|Vector|Line|Polygon|Star|Section|Component|Instance|Image|Artboard)\s+\d+$",
+        )
+        .expect("valid placeholder regex")
+    });
+    re.is_match(name.trim())
+}
+
+fn split_identifier_tokens(name: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut prev_is_lower = false;
+    for ch in name.chars() {
+        if !ch.is_ascii_alphanumeric() {
+            if !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
+            prev_is_lower = false;
+            continue;
+        }
+        if ch.is_ascii_uppercase() && prev_is_lower && !current.is_empty() {
+            tokens.push(std::mem::take(&mut current));
+        }
+        current.push(ch.to_ascii_lowercase());
+        prev_is_lower = ch.is_ascii_lowercase() || ch.is_ascii_digit();
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+fn name_looks_interactive(name: &str) -> bool {
+    const KEYWORDS: &[&str] = &[
+        "button", "btn", "checkbox", "radio", "switch", "toggle", "input", "select", "tab", "chip",
+        "link", "control", "slider", "cta", "fab",
+    ];
+    split_identifier_tokens(name)
+        .iter()
+        .any(|tok| KEYWORDS.contains(&tok.as_str()))
+}
+
+pub(super) fn is_interactive_node(node: &NodeRecord, doc: &AkDesignDocument) -> bool {
+    if !matches!(
+        node.kind,
+        NodeKind::Instance
+            | NodeKind::Component
+            | NodeKind::Frame
+            | NodeKind::Group
+            | NodeKind::RoundedRectangle
+            | NodeKind::Rectangle
+    ) {
+        return false;
+    }
+    if name_looks_interactive(&node.name) {
+        return true;
+    }
+    node.component_id
+        .as_ref()
+        .and_then(|cid| doc.nodes.get(cid))
+        .is_some_and(|comp| name_looks_interactive(&comp.name))
+}
+
+pub(super) fn has_visible_fills(node: &NodeRecord) -> bool {
+    node.fills.iter().any(|p| p.visible && p.opacity > 0.0)
+}
+
+pub(super) fn has_visible_strokes(node: &NodeRecord) -> bool {
+    node.strokes
+        .iter()
+        .any(|s| s.paint.visible && s.paint.opacity > 0.0 && s.weight > 0.0)
+}
+
+pub(super) fn has_visible_effects(node: &NodeRecord) -> bool {
+    node.effects.iter().any(|e| e.visible)
+}
+
+pub(super) fn is_fractional(v: f32) -> bool {
+    v.is_finite() && (v - v.round()).abs() > 1e-3
+}
+
+pub(crate) fn is_on_grid(value: f32, step: f32, tol: f32) -> bool {
+    if step <= 0.0 {
+        return true;
+    }
+    let nearest = (value / step).round() * step;
+    (value - nearest).abs() <= tol
+}
+
+pub(crate) fn nearest_grid_value(value: f32, step: f32) -> f32 {
+    if step <= 0.0 {
+        return value;
+    }
+    (value / step).round() * step
+}
+
+pub(crate) fn nearest_scale_value(value: f32, scale: &[f32]) -> Option<f32> {
+    scale
+        .iter()
+        .copied()
+        .min_by(|a, b| (value - *a).abs().total_cmp(&(value - *b).abs()))
+}
+
+pub(crate) fn has_binding(node: &NodeRecord, keys: &[&str]) -> bool {
+    keys.iter()
+        .any(|k| node.variable_bindings.fields.contains_key(*k))
+}
+
+fn collect_covered_ranges(content_len: usize, runs: &[TextRun]) -> Vec<(usize, usize)> {
+    let mut ranges: Vec<(usize, usize)> = runs
+        .iter()
+        .filter_map(|run| {
+            let start = run.start.min(content_len);
+            let end = run.end.min(content_len);
+            (start < end).then_some((start, end))
+        })
+        .collect();
+    ranges.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        if let Some(last) = merged.last_mut()
+            && start <= last.1
+        {
+            last.1 = last.1.max(end);
+        } else {
+            merged.push((start, end));
+        }
+    }
+    merged
+}
+
+pub(super) fn has_uncovered_text(content: &str, runs: &[TextRun], ignore_whitespace: bool) -> bool {
+    if content.is_empty() {
+        return false;
+    }
+    let covered = collect_covered_ranges(content.len(), runs);
+    if covered.is_empty() {
+        return !ignore_whitespace || content.chars().any(|ch| !ch.is_whitespace());
+    }
+    for (idx, ch) in content.char_indices() {
+        if ignore_whitespace && ch.is_whitespace() {
+            continue;
+        }
+        let char_end = idx + ch.len_utf8();
+        if !covered.iter().any(|&(s, e)| s < char_end && e > idx) {
+            return true;
+        }
+    }
+    false
+}
+
+pub(super) fn run_covers_text(content: &str, run: &TextRun, ignore_whitespace: bool) -> bool {
+    let content_len = content.len();
+    let start = run.start.min(content_len);
+    let end = run.end.min(content_len);
+    if start >= end {
+        return false;
+    }
+    content.char_indices().any(|(idx, ch)| {
+        let char_end = idx + ch.len_utf8();
+        start < char_end && end > idx && (!ignore_whitespace || !ch.is_whitespace())
+    })
+}
+
+pub(super) fn compute_depths(resolved: &ResolvedView) -> BTreeMap<OccurrenceId, usize> {
+    let mut depths: BTreeMap<OccurrenceId, usize> = BTreeMap::new();
+    for occ_id in resolved.instances.keys() {
+        let mut chain: Vec<OccurrenceId> = Vec::new();
+        let mut visited: BTreeSet<OccurrenceId> = BTreeSet::new();
+        let mut cur = occ_id.clone();
+        let mut base_depth = 0usize;
+
+        while let Some(inst) = resolved.instances.get(&cur) {
+            if let Some(&known) = depths.get(&cur) {
+                base_depth = known + 1;
+                break;
+            }
+            if !visited.insert(cur.clone()) {
+                break;
+            }
+            if !matches!(
+                inst.effective_node.kind,
+                NodeKind::Document | NodeKind::Canvas
+            ) {
+                chain.push(cur.clone());
+            }
+            match &inst.parent {
+                Some(parent) if resolved.instances.contains_key(parent) => {
+                    cur = parent.clone();
+                }
+                _ => break,
+            }
+        }
+
+        for (depth, id) in (base_depth..).zip(chain.into_iter().rev()) {
+            depths.insert(id, depth);
+        }
+    }
+    depths
+}

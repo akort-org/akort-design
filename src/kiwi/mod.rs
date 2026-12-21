@@ -1,5 +1,6 @@
 pub mod convert;
 pub mod schema_table;
+pub mod stream;
 pub mod wire;
 
 use crate::error::DesignResult;
@@ -11,17 +12,29 @@ pub use convert::{
     utf8_offset_to_utf16, utf16_offset_to_utf8,
 };
 pub use schema_table::{
-    KiwiDef, KiwiDefKind, KiwiField, KiwiFieldType, KiwiSchema, KiwiValue, decode_binary_schema,
-    decode_binary_schema_with_budget, decode_message, decode_message_with_budget,
-    default_fig_schema, encode_binary_schema, encode_message, json_to_kiwi, kiwi_to_json,
+    KiwiDef, KiwiDefKind, KiwiField, KiwiFieldType, KiwiSchema, KiwiValue, SchemaTranscodeError,
+    SchemaTranscodeErrorKind, decode_binary_schema, decode_binary_schema_with_budget,
+    decode_binary_schema_with_limits, decode_message, decode_message_with_budget,
+    decode_message_with_limits, default_fig_schema, encode_binary_schema, encode_message,
+    encode_message_strict, json_to_kiwi, kiwi_to_json, kiwi_to_property, property_to_kiwi,
+    property_to_kiwi_for_field, property_to_kiwi_for_type, transcode_value_between_schemas,
+};
+pub use stream::{
+    ScannedWireMessage, WireComposeResult, WireMessageSplicer, WireStoreReader,
+    build_compact_wire_store, compose_wire_stores, scan_message_wire, scan_parent_index,
 };
 pub use wire::{
-    ByteReader, ByteWriter, FIG_KIWI_DEFAULT_VERSION, FigContainer, FigContainerKind,
-    ZipWriteEntry, compress_raw_deflate, decode_fig_container, decode_fig_container_with_budget,
-    decompress_raw_deflate, decompress_raw_deflate_with_budget, decompress_zstd,
-    decompress_zstd_with_budget, encode_fig_container, encode_fig_container_with_budget,
-    is_zip_archive, is_zstd_compressed, read_zip_archive, read_zip_archive_with_budget,
-    validate_zstd_frame_header, write_zip_archive, write_zip_archive_with_budget,
+    ByteReader, ByteWriter, DEFLATE_ENCODE_SCRATCH_BYTES, DEFLATE_INFLATE_SCRATCH_BYTES,
+    FIG_KIWI_DEFAULT_VERSION, FigContainer, FigContainerKind, ZSTD_BLOCK_SCRATCH_BYTES,
+    ZSTD_MAX_BLOCK_SIZE, ZSTD_READ_CHUNK_BYTES, ZipWriteEntry, ZstdFrameBlockSummary,
+    compress_raw_deflate, compress_raw_deflate_with_budget, decode_fig_container,
+    decode_fig_container_with_budget, decode_fig_container_with_limits, decompress_raw_deflate,
+    decompress_raw_deflate_with_budget, decompress_raw_deflate_with_limits, decompress_zstd,
+    decompress_zstd_with_budget, decompress_zstd_with_limits, encode_fig_container,
+    encode_fig_container_with_budget, is_zip_archive, is_zstd_compressed,
+    preflight_zstd_frame_blocks, read_zip_archive, read_zip_archive_with_budget,
+    read_zip_archive_with_limits, validate_zstd_frame_header, write_zip_archive,
+    write_zip_archive_with_budget, write_zip_archive_with_limits, zstd_decoder_peak_bytes,
 };
 
 #[derive(Debug, Clone, Copy, Default)]

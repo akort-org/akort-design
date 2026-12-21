@@ -1,0 +1,674 @@
+use tiny_skia::{FillRule, FilterQuality, Mask, Path, PathSegment, Pixmap, PixmapPaint, Transform};
+
+use crate::error::{DesignError, DesignResult};
+use crate::ir::{
+    BlendMode, CapabilityDiagnostic, EffectKind, NodeId, NodeKind, NodeRecord, OccurrenceId, Paint,
+    PaintKind, StrokeAlign,
+};
+use crate::layout::resolve_occurrence;
+
+use super::effects::clamp_effect_sigma;
+use super::images::collect_node_paint_diagnostics;
+use super::masks::intersect_mask_in_place;
+use super::surface::lerp_premul_pixel;
+use super::{
+    MemoryReservation, RenderSession, build_node_path, build_vector_path, fill_rule_from_str,
+    paint, resolve_fill_rule, resolve_occurrence_box,
+};
+
+impl<'a> RenderSession<'a> {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn render_occurrence(
+        &mut self,
+        target: &mut Pixmap,
+        occ_id: &OccurrenceId,
+        source_id: &NodeId,
+        parent_ts: Transform,
+        parent_origin: Option<(f32, f32)>,
+        override_world_ts: Option<Transform>,
+        clip_mask: Option<&Mask>,
+    ) -> DesignResult<()> {
+        let Some(resolved_occ) = resolve_occurrence(
+            self.rasterizer.doc,
+            self.rasterizer.resolved,
+            occ_id,
+            source_id,
+        ) else {
+            return Ok(());
+        };
+        let node = resolved_occ.node.as_ref();
+        if !node.visible || node.opacity <= 0.0 {
+            return Ok(());
+        }
+
+        let (abs_x, abs_y, w, h) = resolve_occurrence_box(
+            self.rasterizer.resolved,
+            &resolved_occ.occ_id,
+            node,
+            parent_origin,
+        );
+        let world_ts = self.resolve_occurrence_canvas_transform(
+            &resolved_occ.occ_id,
+            node,
+            parent_ts,
+            parent_origin,
+            override_world_ts,
+            abs_x,
+            abs_y,
+            w,
+            h,
+        );
+
+        let layer_blur_radius =
+            node.effects
+                .iter()
+                .filter(|e| e.visible)
+                .find_map(|e| match e.kind {
+                    EffectKind::LayerBlur { radius } if radius.is_finite() && radius > 0.0 => {
+                        Some(radius)
+                    }
+                    _ => None,
+                });
+        for effect in &node.effects {
+            if effect.visible
+                && let EffectKind::Exotic { kind, .. } = &effect.kind
+            {
+                self.diagnostics.push(CapabilityDiagnostic {
+                    code: "UnsupportedEffectDiagnostic".to_owned(),
+                    node_id: Some(node.id.as_str().to_owned()),
+                    message: format!(
+                        "unsupported exotic effect `{kind}` skipped during rasterization"
+                    ),
+                });
+            }
+        }
+
+        if node.blend_mode == BlendMode::PassThrough
+            && (layer_blur_radius.is_some() || (node.opacity - 1.0).abs() > 1e-4)
+        {
+            let cw = target.width();
+            let ch = target.height();
+            let Some((roi_x, roi_y, roi_w, roi_h)) = self.compute_pass_through_roi(
+                &resolved_occ,
+                world_ts,
+                (abs_x, abs_y),
+                w,
+                h,
+                cw,
+                ch,
+                layer_blur_radius,
+            ) else {
+                return Ok(());
+            };
+            let (mut blended, blended_res) = self.alloc_pixmap_evicting(roi_w, roi_h)?;
+            {
+                let target_data = target.data();
+                let blended_data = blended.data_mut();
+                let cw_usize = cw as usize;
+                let rw_usize = roi_w as usize;
+                let rx_usize = roi_x as usize;
+                let ry_usize = roi_y as usize;
+                for ly in 0..roi_h as usize {
+                    let src_off = ((ry_usize + ly) * cw_usize + rx_usize) * 4;
+                    let dst_off = ly * rw_usize * 4;
+                    blended_data[dst_off..dst_off + rw_usize * 4]
+                        .copy_from_slice(&target_data[src_off..src_off + rw_usize * 4]);
+                }
+            }
+
+            let saved_viewport_ts = self.viewport_ts;
+            self.viewport_ts = saved_viewport_ts.post_translate(-(roi_x as f32), -(roi_y as f32));
+            let roi_world_ts = world_ts.post_translate(-(roi_x as f32), -(roi_y as f32));
+            let render_res = (|| -> DesignResult<()> {
+                self.apply_background_blurs(&mut blended, node, w, h, roi_world_ts, None, 1.0)?;
+                self.render_node_content_without_bg_blur(
+                    &mut blended,
+                    &resolved_occ.occ_id,
+                    &resolved_occ.source_id,
+                    node,
+                    &resolved_occ.children,
+                    roi_world_ts,
+                    (abs_x, abs_y),
+                    w,
+                    h,
+                    None,
+                )
+            })();
+            self.viewport_ts = saved_viewport_ts;
+            render_res?;
+
+            let alpha = node.opacity.clamp(0.0, 1.0);
+            if let Some(radius) = layer_blur_radius {
+                let sigma = clamp_effect_sigma(radius, self.scale);
+                if sigma > 0.05 {
+                    self.blur_and_blend_pass_through_roi(
+                        target, &blended, roi_x, roi_y, sigma, alpha, clip_mask,
+                    )?;
+                    drop(blended);
+                    drop(blended_res);
+                    return Ok(());
+                }
+            }
+
+            let cw_usize = cw as usize;
+            let rw_usize = roi_w as usize;
+            let rx_usize = roi_x as usize;
+            let ry_usize = roi_y as usize;
+            let clip_data = clip_mask.and_then(|m| {
+                if m.width() == cw && m.height() == ch {
+                    Some(m.data())
+                } else {
+                    None
+                }
+            });
+            let blended_pixels = blended.pixels();
+            let target_pixels = target.pixels_mut();
+            for ly in 0..roi_h as usize {
+                let dst_row = (ry_usize + ly) * cw_usize;
+                let src_row = ly * rw_usize;
+                for lx in 0..rw_usize {
+                    let dst_idx = dst_row + rx_usize + lx;
+                    let eff_alpha = match clip_data {
+                        Some(cd) => {
+                            let cov = cd[dst_idx];
+                            if cov == 0 {
+                                continue;
+                            }
+                            alpha * (f32::from(cov) / 255.0)
+                        }
+                        None => alpha,
+                    };
+                    if eff_alpha <= 0.0 {
+                        continue;
+                    }
+                    let dst = &mut target_pixels[dst_idx];
+                    let src = blended_pixels[src_row + lx];
+                    if *dst == src {
+                        continue;
+                    }
+                    *dst = lerp_premul_pixel(*dst, src, eff_alpha);
+                }
+            }
+            drop(blended);
+            drop(blended_res);
+            return Ok(());
+        }
+
+        let has_children = !resolved_occ.children.is_empty();
+        let needs_isolation = layer_blur_radius.is_some()
+            || (node.opacity - 1.0).abs() > 1e-4
+            || match node.blend_mode {
+                BlendMode::PassThrough => false,
+                BlendMode::Normal => has_children,
+                _ => true,
+            };
+
+        if !needs_isolation {
+            return self.render_node_content(
+                target,
+                &resolved_occ.occ_id,
+                &resolved_occ.source_id,
+                node,
+                &resolved_occ.children,
+                world_ts,
+                (abs_x, abs_y),
+                w,
+                h,
+                clip_mask,
+            );
+        }
+
+        let opacity = node.opacity.clamp(0.0, 1.0);
+        let has_bg_blur = node.effects.iter().any(|e| {
+            e.visible
+                && matches!(e.kind, EffectKind::BackgroundBlur { radius } if radius.is_finite() && radius > 0.0)
+        });
+
+        let (mut layer, _layer_res) =
+            self.alloc_pixmap_evicting(target.width(), target.height())?;
+        self.render_node_content_without_bg_blur(
+            &mut layer,
+            &resolved_occ.occ_id,
+            &resolved_occ.source_id,
+            node,
+            &resolved_occ.children,
+            world_ts,
+            (abs_x, abs_y),
+            w,
+            h,
+            None,
+        )?;
+
+        if let Some(radius) = layer_blur_radius {
+            let sigma = clamp_effect_sigma(radius, self.scale);
+            self.run_with_image_eviction_retry(|budget| {
+                paint::gaussian_blur_pixmap(&mut layer, sigma, budget)
+            })?;
+        }
+
+        if has_bg_blur && node.blend_mode == BlendMode::Normal {
+            return self.composite_isolated_normal_with_bg_blur(
+                target, &layer, node, w, h, world_ts, opacity, clip_mask,
+            );
+        }
+
+        if has_bg_blur {
+            self.apply_background_blurs(target, node, w, h, world_ts, clip_mask, opacity)?;
+        }
+
+        if paint::is_custom_blend_mode(node.blend_mode) {
+            paint::composite_custom_blend(
+                target,
+                &layer,
+                0,
+                0,
+                opacity,
+                node.blend_mode,
+                clip_mask,
+            );
+        } else {
+            let pp = PixmapPaint {
+                opacity,
+                blend_mode: paint::map_blend_mode(node.blend_mode),
+                quality: FilterQuality::Nearest,
+            };
+            target.draw_pixmap(0, 0, layer.as_ref(), &pp, Transform::identity(), clip_mask);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn render_node_content(
+        &mut self,
+        target: &mut Pixmap,
+        occ_id: &OccurrenceId,
+        source_id: &NodeId,
+        node: &NodeRecord,
+        children: &[(OccurrenceId, NodeId)],
+        world_ts: Transform,
+        abs_origin: (f32, f32),
+        w: f32,
+        h: f32,
+        clip_mask: Option<&Mask>,
+    ) -> DesignResult<()> {
+        self.apply_background_blurs(target, node, w, h, world_ts, clip_mask, 1.0)?;
+        self.render_node_content_without_bg_blur(
+            target, occ_id, source_id, node, children, world_ts, abs_origin, w, h, clip_mask,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn render_node_content_without_bg_blur(
+        &mut self,
+        target: &mut Pixmap,
+        occ_id: &OccurrenceId,
+        source_id: &NodeId,
+        node: &NodeRecord,
+        children: &[(OccurrenceId, NodeId)],
+        world_ts: Transform,
+        abs_origin: (f32, f32),
+        w: f32,
+        h: f32,
+        clip_mask: Option<&Mask>,
+    ) -> DesignResult<()> {
+        if node.kind == NodeKind::BooleanOperation {
+            return self.render_boolean_operation(
+                target, node, children, world_ts, abs_origin, w, h, clip_mask,
+            );
+        }
+
+        let shape_path = build_node_path(node, w, h)?;
+        let fill_rule = resolve_fill_rule(node);
+
+        if let Some(path) = &shape_path {
+            self.apply_drop_shadows(target, node, path, fill_rule, world_ts, clip_mask)?;
+        }
+
+        match node.kind {
+            NodeKind::Text => {
+                collect_node_paint_diagnostics(node, true, true, &mut self.diagnostics);
+                let rendered_saved = self.is_saved_text_glyphs_valid(occ_id, source_id, node)
+                    && self.render_prepared_text_glyphs(
+                        target, occ_id, source_id, node, w, h, world_ts, clip_mask,
+                    )?;
+                if !rendered_saved && let Some(text) = &node.text {
+                    self.render_text(target, node, text, w, h, world_ts, clip_mask)?;
+                }
+            }
+            NodeKind::TextPath => {
+                collect_node_paint_diagnostics(node, true, true, &mut self.diagnostics);
+                let saved_valid = self.is_saved_text_glyphs_valid(occ_id, source_id, node);
+                let rendered_saved = saved_valid
+                    && (self
+                        .render_preserved_text_path_glyphs(target, node, world_ts, clip_mask)?
+                        || self.render_prepared_text_glyphs(
+                            target, occ_id, source_id, node, w, h, world_ts, clip_mask,
+                        )?);
+                if !rendered_saved {
+                    self.diagnostics.push(CapabilityDiagnostic {
+                        code: "TextPathFallback".to_owned(),
+                        node_id: Some(node.id.as_str().to_owned()),
+                        message: "TextPath rendered using linear text fallback".to_owned(),
+                    });
+                    if let Some(text) = &node.text {
+                        self.render_text(target, node, text, w, h, world_ts, clip_mask)?;
+                    }
+                }
+            }
+            NodeKind::Icon => {
+                collect_node_paint_diagnostics(node, true, true, &mut self.diagnostics);
+                self.render_icon(target, node, w, h, world_ts, clip_mask)?;
+            }
+            _ => {
+                let mut baked_stroke_paths: Option<Vec<(Path, FillRule)>> = if node.kind
+                    == NodeKind::Vector
+                    && let Some(vec_data) = node.vector.as_ref()
+                    && !vec_data.baked_stroke_paths.is_empty()
+                {
+                    let paths: Vec<(Path, FillRule)> = vec_data
+                        .baked_stroke_paths
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, cmd)| {
+                            let rule = vec_data
+                                .baked_stroke_windings
+                                .get(i)
+                                .map_or(fill_rule, |w| fill_rule_from_str(w));
+                            build_vector_path(std::slice::from_ref(cmd)).map(|p| (p, rule))
+                        })
+                        .collect();
+                    (!paths.is_empty()).then_some(paths)
+                } else {
+                    None
+                };
+                let mut _legacy_baked_paths_res: Option<MemoryReservation> = None;
+                if baked_stroke_paths.is_none()
+                    && node.kind == NodeKind::Vector
+                    && let Some(vec_data) = node.vector.as_ref()
+                    && !vec_data.stroke_path_commands.is_empty()
+                    && let Some(preserved) = self.rasterizer.doc.preserved.as_ref()
+                    && let Some(guid) = node
+                        .wire_guid
+                        .or_else(|| preserved.source_to_wire.get(&node.id).copied())
+                    && let Some((matched, _matched_res)) =
+                        crate::kiwi::convert::match_preserved_stroke_geometry_from_preserved(
+                            preserved,
+                            guid,
+                            &vec_data.stroke_path_commands,
+                            &self.budget,
+                        )?
+                {
+                    let est_paths_bytes = vec_data
+                        .stroke_path_commands
+                        .iter()
+                        .try_fold(0_usize, |acc, cmd| {
+                            let path_est = cmd
+                                .len()
+                                .checked_mul(16)?
+                                .max(128)
+                                .checked_add(std::mem::size_of::<(Path, FillRule)>())?;
+                            acc.checked_add(path_est)
+                        })
+                        .ok_or(DesignError::LimitExceeded {
+                            limit: "MAX_PEAK_REQUEST_BYTES",
+                            actual: u64::MAX,
+                            max: self.budget.limit_bytes() as u64,
+                        })?;
+                    let mut paths_res = self.budget.try_reserve(est_paths_bytes)?;
+                    let mut paths: Vec<(Path, FillRule)> = Vec::new();
+                    paths.reserve_exact(vec_data.stroke_path_commands.len());
+                    let mut retained_path_heap = 0_usize;
+                    for (cmd, (rule, _)) in vec_data.stroke_path_commands.iter().zip(matched.iter())
+                    {
+                        if let Some(p) = build_vector_path(std::slice::from_ref(cmd)) {
+                            let verbs_cap = p
+                                .verbs()
+                                .len()
+                                .checked_next_power_of_two()
+                                .unwrap_or(usize::MAX)
+                                .max(4);
+                            let points_cap = p
+                                .points()
+                                .len()
+                                .checked_next_power_of_two()
+                                .unwrap_or(usize::MAX)
+                                .max(4);
+                            let path_heap = points_cap
+                                .checked_mul(std::mem::size_of::<tiny_skia::Point>())
+                                .and_then(|b| b.checked_add(verbs_cap))
+                                .ok_or(DesignError::LimitExceeded {
+                                    limit: "MAX_PEAK_REQUEST_BYTES",
+                                    actual: u64::MAX,
+                                    max: self.budget.limit_bytes() as u64,
+                                })?;
+                            retained_path_heap = retained_path_heap.checked_add(path_heap).ok_or(
+                                DesignError::LimitExceeded {
+                                    limit: "MAX_PEAK_REQUEST_BYTES",
+                                    actual: u64::MAX,
+                                    max: self.budget.limit_bytes() as u64,
+                                },
+                            )?;
+                            paths.push((p, fill_rule_from_str(rule)));
+                        }
+                    }
+                    let vec_backing = paths
+                        .capacity()
+                        .checked_mul(std::mem::size_of::<(Path, FillRule)>())
+                        .ok_or(DesignError::LimitExceeded {
+                            limit: "MAX_PEAK_REQUEST_BYTES",
+                            actual: u64::MAX,
+                            max: self.budget.limit_bytes() as u64,
+                        })?;
+                    let total_retained = retained_path_heap.checked_add(vec_backing).ok_or(
+                        DesignError::LimitExceeded {
+                            limit: "MAX_PEAK_REQUEST_BYTES",
+                            actual: u64::MAX,
+                            max: self.budget.limit_bytes() as u64,
+                        },
+                    )?;
+                    if total_retained > paths_res.bytes() {
+                        paths_res.resize(total_retained)?;
+                    }
+                    if !paths.is_empty() {
+                        _legacy_baked_paths_res = Some(paths_res);
+                        baked_stroke_paths = Some(paths);
+                    }
+                }
+                let vector_stroke_path =
+                    if node.kind == NodeKind::Vector && baked_stroke_paths.is_none() {
+                        node.vector
+                            .as_ref()
+                            .filter(|v| !v.stroke_path_commands.is_empty())
+                            .and_then(|v| build_vector_path(&v.stroke_path_commands))
+                    } else {
+                        None
+                    };
+                if shape_path.is_some()
+                    || baked_stroke_paths.is_some()
+                    || vector_stroke_path.is_some()
+                {
+                    if let Some(path) = &shape_path {
+                        let mixed_fill_paths: Option<Vec<(Path, FillRule)>> = if node.kind
+                            == NodeKind::Vector
+                            && let Some(vec_data) = node.vector.as_ref()
+                            && !vec_data.path_winding_rules.is_empty()
+                            && vec_data.path_winding_rules.len() == vec_data.path_commands.len()
+                        {
+                            Some(
+                                vec_data
+                                    .path_commands
+                                    .iter()
+                                    .zip(vec_data.path_winding_rules.iter())
+                                    .filter_map(|(cmd, rule)| {
+                                        build_vector_path(std::slice::from_ref(cmd))
+                                            .map(|p| (p, fill_rule_from_str(rule)))
+                                    })
+                                    .collect(),
+                            )
+                        } else {
+                            None
+                        };
+                        for fill in &node.fills {
+                            if let Some(sub_paths) = &mixed_fill_paths {
+                                for (sub_path, sub_rule) in sub_paths {
+                                    self.dispatch_paint_fill(
+                                        target,
+                                        sub_path,
+                                        *sub_rule,
+                                        world_ts,
+                                        w,
+                                        h,
+                                        clip_mask,
+                                        fill,
+                                        node.id.as_str(),
+                                    )?;
+                                }
+                            } else {
+                                self.dispatch_paint_fill(
+                                    target,
+                                    path,
+                                    fill_rule,
+                                    world_ts,
+                                    w,
+                                    h,
+                                    clip_mask,
+                                    fill,
+                                    node.id.as_str(),
+                                )?;
+                            }
+                        }
+                        if node.kind == NodeKind::Image
+                            && node.fills.is_empty()
+                            && let Some(asset_hash) = &node.image_asset
+                        {
+                            self.ensure_image_decoded(asset_hash, node.id.as_str())?;
+                            if self.decoded_images.contains_key(asset_hash) {
+                                let synthetic = Paint {
+                                    visible: true,
+                                    opacity: 1.0,
+                                    blend_mode: BlendMode::Normal,
+                                    kind: PaintKind::Image {
+                                        asset_hash: asset_hash.clone(),
+                                        scale_mode: crate::ir::ImageScaleMode::Fill,
+                                        image_transform: None,
+                                        scaling_factor: 1.0,
+                                        filters: None,
+                                    },
+                                };
+                                self.dispatch_paint_fill(
+                                    target,
+                                    path,
+                                    fill_rule,
+                                    world_ts,
+                                    w,
+                                    h,
+                                    clip_mask,
+                                    &synthetic,
+                                    node.id.as_str(),
+                                )?;
+                            }
+                        }
+                        self.apply_inner_shadows(
+                            target, node, path, fill_rule, world_ts, clip_mask,
+                        )?;
+                    } else {
+                        collect_node_paint_diagnostics(node, true, false, &mut self.diagnostics);
+                    }
+                    if let Some(baked) = &baked_stroke_paths {
+                        for stroke in &node.strokes {
+                            if !stroke.paint.visible || stroke.paint.opacity <= 0.0 {
+                                continue;
+                            }
+                            for (sub_path, sub_rule) in baked {
+                                self.dispatch_paint_fill(
+                                    target,
+                                    sub_path,
+                                    *sub_rule,
+                                    world_ts,
+                                    w,
+                                    h,
+                                    clip_mask,
+                                    &stroke.paint,
+                                    node.id.as_str(),
+                                )?;
+                            }
+                        }
+                    } else if let Some(stroke_path) =
+                        vector_stroke_path.as_ref().or(shape_path.as_ref())
+                    {
+                        let force_center = vector_stroke_path.is_some()
+                            && !stroke_path
+                                .segments()
+                                .any(|s| matches!(s, PathSegment::Close));
+                        for stroke in &node.strokes {
+                            if force_center && stroke.align != StrokeAlign::Center {
+                                let mut centered = stroke.clone();
+                                centered.align = StrokeAlign::Center;
+                                self.dispatch_paint_stroke(
+                                    target,
+                                    stroke_path,
+                                    fill_rule,
+                                    world_ts,
+                                    w,
+                                    h,
+                                    clip_mask,
+                                    node,
+                                    &centered,
+                                )?;
+                            } else {
+                                self.dispatch_paint_stroke(
+                                    target,
+                                    stroke_path,
+                                    fill_rule,
+                                    world_ts,
+                                    w,
+                                    h,
+                                    clip_mask,
+                                    node,
+                                    stroke,
+                                )?;
+                            }
+                        }
+                    }
+                } else {
+                    collect_node_paint_diagnostics(node, true, true, &mut self.diagnostics);
+                }
+            }
+        }
+
+        if children.is_empty() {
+            return Ok(());
+        }
+        let mut ordered_children = children.to_vec();
+        if node
+            .auto_layout
+            .as_ref()
+            .is_some_and(|al| al.reverse_z_index)
+        {
+            ordered_children.reverse();
+        }
+
+        let own_clip = if node.clips_content {
+            let Some(path) = &shape_path else {
+                return Ok(());
+            };
+            let (mut mask, res) = self.alloc_mask_evicting(target.width(), target.height())?;
+            mask.fill_path(path, fill_rule, true, world_ts);
+            if let Some(parent_mask) = clip_mask {
+                intersect_mask_in_place(&mut mask, parent_mask);
+            }
+            Some((mask, res))
+        } else {
+            None
+        };
+        let active_clip = own_clip.as_ref().map_or(clip_mask, |(m, _)| Some(m));
+
+        self.render_children_with_masks(
+            target,
+            &ordered_children,
+            world_ts,
+            Some(abs_origin),
+            active_clip,
+        )
+    }
+}

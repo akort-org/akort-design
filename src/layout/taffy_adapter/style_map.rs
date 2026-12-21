@@ -1,0 +1,542 @@
+use taffy::geometry::{Line, Rect, Size};
+use taffy::style::{
+    AlignContent, AlignItems, AlignSelf, BoxSizing, Dimension, Display, FlexDirection, FlexWrap,
+    GridPlacement as TaffyGridPlacement, GridTemplateComponent, JustifyContent,
+    LengthPercentageAuto, Position, Style,
+};
+use taffy::style_helpers::{TaffyAuto, auto, flex, length, line, max_content, span};
+
+use super::transforms::{clamp_if_allowed, combine_min_opt, sanitize_coord, sanitize_non_neg};
+use super::{NodePlacement, ParentFlexContext};
+use crate::error::{DesignError, DesignResult};
+use crate::ir::{
+    Align, AutoLayout, GridTrack, Justify, LayoutMode, NodeKind, NodeRecord, SizingMode,
+    TextAutoResize, TextData,
+};
+use crate::layout::bounds::layout_border_weights;
+use crate::traits::TextShaper;
+
+pub(super) fn is_auto_layout(node: &NodeRecord) -> bool {
+    node.auto_layout
+        .as_ref()
+        .is_some_and(|al| al.mode != LayoutMode::None)
+}
+
+pub(super) fn effective_text_sizing_h(node: &NodeRecord) -> SizingMode {
+    if node.kind == NodeKind::Text
+        && let Some(text) = &node.text
+        && text.auto_resize == TextAutoResize::WidthAndHeight
+    {
+        return if node.layout_sizing_h == SizingMode::Fill {
+            SizingMode::Fill
+        } else {
+            SizingMode::Hug
+        };
+    }
+    node.layout_sizing_h
+}
+
+pub(super) fn effective_text_sizing_v(node: &NodeRecord) -> SizingMode {
+    if node.kind == NodeKind::Text
+        && let Some(text) = &node.text
+        && matches!(
+            text.auto_resize,
+            TextAutoResize::WidthAndHeight | TextAutoResize::Height
+        )
+    {
+        return if node.layout_sizing_v == SizingMode::Fill {
+            SizingMode::Fill
+        } else {
+            SizingMode::Hug
+        };
+    }
+    node.layout_sizing_v
+}
+
+pub(super) fn build_node_style(
+    node: &NodeRecord,
+    parent_ctx: Option<ParentFlexContext>,
+    root_placement: Option<&NodePlacement>,
+) -> DesignResult<Style> {
+    let mut style = Style {
+        // Taffy 0.16 defaults Position::Static which does not establish a containing block.
+        position: Position::Relative,
+        box_sizing: BoxSizing::BorderBox,
+        ..Style::DEFAULT
+    };
+
+    if let Some(al) = node
+        .auto_layout
+        .as_ref()
+        .filter(|al| al.mode != LayoutMode::None)
+    {
+        apply_container_auto_layout(&mut style, node, al);
+    }
+
+    let ignore_min_max = root_placement.is_some_and(|p| p.ignore_min_max);
+    let eff_h = effective_text_sizing_h(node);
+    let eff_v = effective_text_sizing_v(node);
+
+    let mut fill_h = false;
+    let mut fill_v = false;
+
+    match parent_ctx {
+        Some(ParentFlexContext {
+            mode: LayoutMode::Horizontal,
+            main_is_hug,
+        }) => {
+            let is_fill_main = eff_h == SizingMode::Fill || node.layout_grow > 0.0;
+            if is_fill_main {
+                fill_h = true;
+                style.flex_grow = if node.layout_grow > 0.0 {
+                    node.layout_grow
+                } else {
+                    1.0
+                };
+                style.flex_shrink = 1.0;
+                style.flex_basis = if main_is_hug {
+                    Dimension::AUTO
+                } else {
+                    Dimension::length(0.0)
+                };
+                style.size.width = Dimension::AUTO;
+            } else if eff_h == SizingMode::Hug {
+                style.flex_grow = 0.0;
+                style.flex_shrink = 0.0;
+                style.size.width = Dimension::AUTO;
+            } else {
+                style.flex_grow = 0.0;
+                style.flex_shrink = 0.0;
+                style.size.width = Dimension::length(sanitize_non_neg(node.width));
+            }
+
+            if eff_v == SizingMode::Fill {
+                fill_v = true;
+                if let Some(align) = node.align_self {
+                    style.align_self = Some(map_align_items(align));
+                    style.size.height = Dimension::percent(1.0);
+                } else {
+                    style.align_self = Some(AlignSelf::STRETCH);
+                    style.size.height = Dimension::AUTO;
+                }
+            } else if eff_v == SizingMode::Hug {
+                style.size.height = Dimension::AUTO;
+                style.align_self = node.align_self.map(map_align_items);
+            } else {
+                style.size.height = Dimension::length(sanitize_non_neg(node.height));
+                style.align_self = node.align_self.map(map_align_items);
+            }
+        }
+        Some(ParentFlexContext {
+            mode: LayoutMode::Vertical,
+            main_is_hug,
+        }) => {
+            let is_fill_main = eff_v == SizingMode::Fill || node.layout_grow > 0.0;
+            if is_fill_main {
+                fill_v = true;
+                style.flex_grow = if node.layout_grow > 0.0 {
+                    node.layout_grow
+                } else {
+                    1.0
+                };
+                style.flex_shrink = 1.0;
+                style.flex_basis = if main_is_hug {
+                    Dimension::AUTO
+                } else {
+                    Dimension::length(0.0)
+                };
+                style.size.height = Dimension::AUTO;
+            } else if eff_v == SizingMode::Hug {
+                style.flex_grow = 0.0;
+                style.flex_shrink = 0.0;
+                style.size.height = Dimension::AUTO;
+            } else {
+                style.flex_grow = 0.0;
+                style.flex_shrink = 0.0;
+                style.size.height = Dimension::length(sanitize_non_neg(node.height));
+            }
+
+            if eff_h == SizingMode::Fill {
+                fill_h = true;
+                if let Some(align) = node.align_self {
+                    style.align_self = Some(map_align_items(align));
+                    style.size.width = Dimension::percent(1.0);
+                } else {
+                    style.align_self = Some(AlignSelf::STRETCH);
+                    style.size.width = Dimension::AUTO;
+                }
+            } else if eff_h == SizingMode::Hug {
+                style.size.width = Dimension::AUTO;
+                style.align_self = node.align_self.map(map_align_items);
+            } else {
+                style.size.width = Dimension::length(sanitize_non_neg(node.width));
+                style.align_self = node.align_self.map(map_align_items);
+            }
+        }
+        Some(ParentFlexContext {
+            mode: LayoutMode::Grid,
+            ..
+        }) => {
+            match eff_h {
+                SizingMode::Fixed => {
+                    style.size.width = Dimension::length(sanitize_non_neg(node.width));
+                }
+                SizingMode::Hug => {
+                    style.size.width = Dimension::AUTO;
+                    style.justify_self = Some(AlignSelf::START);
+                }
+                SizingMode::Fill => {
+                    fill_h = true;
+                    style.size.width = Dimension::AUTO;
+                    style.justify_self = Some(AlignSelf::STRETCH);
+                }
+            }
+            match eff_v {
+                SizingMode::Fixed => {
+                    style.size.height = Dimension::length(sanitize_non_neg(node.height));
+                    style.align_self = node.align_self.map(map_align_items);
+                }
+                SizingMode::Hug => {
+                    style.size.height = Dimension::AUTO;
+                    style.align_self =
+                        Some(node.align_self.map_or(AlignSelf::START, map_align_items));
+                }
+                SizingMode::Fill => {
+                    fill_v = true;
+                    if let Some(align) = node.align_self {
+                        style.align_self = Some(map_align_items(align));
+                        style.size.height = Dimension::percent(1.0);
+                    } else {
+                        style.size.height = Dimension::AUTO;
+                        style.align_self = Some(AlignSelf::STRETCH);
+                    }
+                }
+            }
+            if let Some(gp) = node.grid_placement {
+                style.grid_row = map_grid_placement("row", gp.row, gp.row_span)?;
+                style.grid_column = map_grid_placement("column", gp.col, gp.col_span)?;
+            }
+        }
+        Some(ParentFlexContext {
+            mode: LayoutMode::None,
+            ..
+        })
+        | None => {
+            let forced_w = root_placement.and_then(|p| p.forced_w);
+            let forced_h = root_placement.and_then(|p| p.forced_h);
+            style.size.width = if let Some(w) = forced_w {
+                Dimension::length(sanitize_non_neg(w))
+            } else if eff_h == SizingMode::Hug {
+                Dimension::AUTO
+            } else {
+                Dimension::length(sanitize_non_neg(node.width))
+            };
+            style.size.height = if let Some(h) = forced_h {
+                Dimension::length(sanitize_non_neg(h))
+            } else if eff_v == SizingMode::Hug {
+                Dimension::AUTO
+            } else {
+                Dimension::length(sanitize_non_neg(node.height))
+            };
+        }
+    }
+
+    if !ignore_min_max {
+        style.min_size = Size {
+            width: match node.min_width.filter(|v| v.is_finite()) {
+                Some(v) => LengthPercentageAuto::length(v.max(0.0)),
+                None if fill_h => LengthPercentageAuto::length(0.0),
+                None => LengthPercentageAuto::AUTO,
+            },
+            height: match node.min_height.filter(|v| v.is_finite()) {
+                Some(v) => LengthPercentageAuto::length(v.max(0.0)),
+                None if fill_v => LengthPercentageAuto::length(0.0),
+                None => LengthPercentageAuto::AUTO,
+            },
+        };
+        style.max_size = Size {
+            width: node
+                .max_width
+                .filter(|v| v.is_finite())
+                .map_or(LengthPercentageAuto::AUTO, |v| {
+                    LengthPercentageAuto::length(v.max(0.0))
+                }),
+            height: node
+                .max_height
+                .filter(|v| v.is_finite())
+                .map_or(LengthPercentageAuto::AUTO, |v| {
+                    LengthPercentageAuto::length(v.max(0.0))
+                }),
+        };
+    }
+
+    Ok(style)
+}
+
+fn apply_container_auto_layout(style: &mut Style, node: &NodeRecord, al: &AutoLayout) {
+    let main_gap = sanitize_coord(al.gap);
+    let cross_gap = match al.counter_axis_spacing {
+        Some(v) if v.is_finite() => v,
+        _ => main_gap,
+    };
+
+    style.padding = Rect {
+        left: length(sanitize_non_neg(al.padding.left)),
+        right: length(sanitize_non_neg(al.padding.right)),
+        top: length(sanitize_non_neg(al.padding.top)),
+        bottom: length(sanitize_non_neg(al.padding.bottom)),
+    };
+
+    if al.strokes_included_in_layout {
+        let (top, right, bottom, left) = layout_border_weights(node);
+        style.border = Rect {
+            left: length(left),
+            right: length(right),
+            top: length(top),
+            bottom: length(bottom),
+        };
+    }
+
+    let flex_align_content = match al.align_content {
+        Some(ac) => map_align_content(ac),
+        None if al.wrap && al.align_items == Align::SpaceBetween => AlignContent::SPACE_BETWEEN,
+        None if al.wrap => AlignContent::START,
+        None => AlignContent::NORMAL,
+    };
+
+    // Figma/Yoga SPACE_BETWEEN ignores stored itemSpacing along the main axis.
+    let flex_main_gap = if al.justify == Justify::SpaceBetween {
+        0.0
+    } else {
+        main_gap
+    };
+
+    match al.mode {
+        LayoutMode::Horizontal => {
+            style.display = Display::Flex;
+            style.flex_direction = FlexDirection::Row;
+            style.flex_wrap = if al.wrap {
+                FlexWrap::Wrap
+            } else {
+                FlexWrap::NoWrap
+            };
+            style.justify_content = map_justify_content(al.justify);
+            style.align_items = map_align_items(al.align_items);
+            style.align_content = flex_align_content;
+            style.gap = Size {
+                width: length(flex_main_gap),
+                height: length(cross_gap),
+            };
+        }
+        LayoutMode::Vertical => {
+            style.display = Display::Flex;
+            style.flex_direction = FlexDirection::Column;
+            style.flex_wrap = if al.wrap {
+                FlexWrap::Wrap
+            } else {
+                FlexWrap::NoWrap
+            };
+            style.justify_content = map_justify_content(al.justify);
+            style.align_items = map_align_items(al.align_items);
+            style.align_content = flex_align_content;
+            style.gap = Size {
+                width: length(cross_gap),
+                height: length(flex_main_gap),
+            };
+        }
+        LayoutMode::Grid => {
+            style.display = Display::Grid;
+            style.justify_content = map_justify_content(al.justify);
+            style.align_items = map_align_items(al.align_items);
+            style.align_content = al
+                .align_content
+                .map_or(AlignContent::START, map_align_content);
+            style.gap = Size {
+                width: length(main_gap.max(0.0)),
+                height: length(cross_gap.max(0.0)),
+            };
+            style.grid_template_columns = al
+                .grid_columns
+                .iter()
+                .copied()
+                .map(map_grid_track)
+                .collect();
+            style.grid_template_rows = al.grid_rows.iter().copied().map(map_grid_track).collect();
+        }
+        LayoutMode::None => {}
+    }
+}
+
+fn map_align_items(align: Align) -> AlignItems {
+    match align {
+        Align::Start | Align::SpaceBetween => AlignItems::START,
+        Align::Center => AlignItems::CENTER,
+        Align::End => AlignItems::END,
+        Align::Stretch => AlignItems::STRETCH,
+        Align::Baseline => AlignItems::BASELINE,
+    }
+}
+
+fn map_align_content(align: Align) -> AlignContent {
+    match align {
+        Align::Start | Align::Baseline => AlignContent::START,
+        Align::Center => AlignContent::CENTER,
+        Align::End => AlignContent::END,
+        Align::Stretch => AlignContent::STRETCH,
+        Align::SpaceBetween => AlignContent::SPACE_BETWEEN,
+    }
+}
+
+fn map_justify_content(justify: Justify) -> JustifyContent {
+    match justify {
+        Justify::Start => JustifyContent::START,
+        Justify::Center => JustifyContent::CENTER,
+        Justify::End => JustifyContent::END,
+        Justify::SpaceBetween => JustifyContent::SPACE_BETWEEN,
+        Justify::SpaceAround => JustifyContent::SPACE_AROUND,
+        Justify::SpaceEvenly => JustifyContent::SPACE_EVENLY,
+    }
+}
+
+fn map_grid_track(track: GridTrack) -> GridTemplateComponent<String> {
+    match track {
+        GridTrack::Fixed(px) => length(sanitize_non_neg(px)),
+        GridTrack::Fr(v) => flex(sanitize_non_neg(v)),
+        GridTrack::Auto => auto(),
+        GridTrack::Hug => max_content(),
+    }
+}
+
+fn map_grid_placement(
+    axis: &str,
+    start_line: Option<u32>,
+    span_count: u32,
+) -> DesignResult<Line<TaffyGridPlacement<String>>> {
+    let max_line = i16::MAX as u32;
+    if span_count == 0 || span_count > max_line {
+        return Err(DesignError::Layout(format!(
+            "grid {axis} span {span_count} out of valid range 1..={max_line}"
+        )));
+    }
+    let span_i16 = i16::try_from(span_count).map_err(|_| {
+        DesignError::Layout(format!(
+            "grid {axis} span {span_count} out of valid range 1..={max_line}"
+        ))
+    })?;
+    let span_u16 = span_count as u16;
+    match start_line {
+        Some(idx) => {
+            if idx == 0 || idx > max_line {
+                return Err(DesignError::Layout(format!(
+                    "grid {axis} start line {idx} out of valid range 1..={max_line}"
+                )));
+            }
+            let line_i16 = i16::try_from(idx).map_err(|_| {
+                DesignError::Layout(format!(
+                    "grid {axis} start line {idx} out of valid range 1..={max_line}"
+                ))
+            })?;
+            if line_i16.checked_add(span_i16).is_none() {
+                return Err(DesignError::Layout(format!(
+                    "grid {axis} placement start {idx} + span {span_count} exceeds {max_line}"
+                )));
+            }
+            Ok(Line {
+                start: line(line_i16),
+                end: if span_u16 > 1 {
+                    span(span_u16)
+                } else {
+                    TaffyGridPlacement::Auto
+                },
+            })
+        }
+        None => Ok(if span_u16 > 1 {
+            Line {
+                start: span(span_u16),
+                end: TaffyGridPlacement::Auto,
+            }
+        } else {
+            Line {
+                start: TaffyGridPlacement::Auto,
+                end: TaffyGridPlacement::Auto,
+            }
+        }),
+    }
+}
+
+pub(super) fn measure_standalone_text(
+    node: &NodeRecord,
+    text: &TextData,
+    base_w: f32,
+    base_h: f32,
+    placement: NodePlacement,
+    shaper: &dyn TextShaper,
+) -> DesignResult<(f32, f32)> {
+    let max_w_clamp = if placement.ignore_min_max {
+        None
+    } else {
+        node.max_width.filter(|v| v.is_finite()).map(|v| v.max(0.0))
+    };
+    let max_h_clamp = if placement.ignore_min_max {
+        None
+    } else {
+        node.max_height
+            .filter(|v| v.is_finite())
+            .map(|v| v.max(0.0))
+    };
+
+    match text.auto_resize {
+        TextAutoResize::WidthAndHeight => {
+            let mw = combine_min_opt(placement.forced_w.map(sanitize_non_neg), max_w_clamp);
+            let mh = combine_min_opt(placement.forced_h.map(sanitize_non_neg), max_h_clamp);
+            let metrics = shaper.measure_text(text, mw, mh)?;
+            Ok((
+                placement
+                    .forced_w
+                    .unwrap_or_else(|| sanitize_non_neg(metrics.width)),
+                placement
+                    .forced_h
+                    .unwrap_or_else(|| sanitize_non_neg(metrics.height)),
+            ))
+        }
+        TextAutoResize::Height => {
+            let w = clamp_if_allowed(
+                base_w,
+                node.min_width,
+                node.max_width,
+                placement.ignore_min_max,
+            );
+            let mh = combine_min_opt(placement.forced_h.map(sanitize_non_neg), max_h_clamp);
+            let metrics = shaper.measure_text(text, Some(w), mh)?;
+            Ok((
+                w,
+                placement
+                    .forced_h
+                    .unwrap_or_else(|| sanitize_non_neg(metrics.height)),
+            ))
+        }
+        TextAutoResize::None | TextAutoResize::Truncate => {
+            let hug_h = placement.forced_w.is_none() && node.layout_sizing_h == SizingMode::Hug;
+            let hug_v = placement.forced_h.is_none() && node.layout_sizing_v == SizingMode::Hug;
+            if hug_h || hug_v {
+                let mw = if hug_h { max_w_clamp } else { Some(base_w) };
+                let mh = if hug_v { max_h_clamp } else { Some(base_h) };
+                let metrics = shaper.measure_text(text, mw, mh)?;
+                Ok((
+                    if hug_h {
+                        sanitize_non_neg(metrics.width)
+                    } else {
+                        base_w
+                    },
+                    if hug_v {
+                        sanitize_non_neg(metrics.height)
+                    } else {
+                        base_h
+                    },
+                ))
+            } else {
+                Ok((base_w, base_h))
+            }
+        }
+    }
+}

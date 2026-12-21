@@ -3,11 +3,11 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{DesignError, DesignResult};
 use crate::fs::WorkspaceFs;
-use crate::ir::{PreservedFigData, ProjectManifest, SharedPreservedFigData};
-use crate::limits::{
-    MAX_ARTBOARDS, MAX_PROJECT_TOTAL_BYTES, MAX_SOURCE_BYTES, RequestMemoryBudget,
-    ReservationHandle,
+use crate::ir::{
+    FilePrecondition, PreservedFigData, ProjectLimitsConfig, ProjectManifest,
+    SharedPreservedFigData,
 };
+use crate::limits::{DesignLimits, RequestMemoryBudget, ReservationHandle};
 
 pub const MANIFEST_FILE: &str = "akdesign.toml";
 pub const PRESERVATION_SIDECAR_PATH: &str = "preservation/fig-envelope.json";
@@ -137,6 +137,15 @@ pub fn estimate_sidecar_json_parse_peak_bytes(raw: &[u8]) -> u64 {
         .max(raw.len() as u64)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeekedManifestSnapshot {
+    /// `FilePrecondition::Absent` if `akdesign.toml` was absent at peek time, or `FilePrecondition::Existing` if present.
+    pub manifest_precondition: FilePrecondition,
+    /// Exact lowercase SHA-256 of `akdesign.toml` at peek time, or `None` when absent.
+    pub manifest_sha256: Option<String>,
+    pub effective_limits: DesignLimits,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LoadedManifest {
     pub manifest: ProjectManifest,
@@ -145,6 +154,16 @@ pub struct LoadedManifest {
     pub manifest_path: Option<String>,
     pub manifest_sha256: Option<String>,
     pub is_single_file: bool,
+}
+
+impl LoadedManifest {
+    pub fn validated_limits(&self) -> DesignResult<Option<DesignLimits>> {
+        self.manifest
+            .limits
+            .as_ref()
+            .map(ProjectLimitsConfig::to_validated_limits)
+            .transpose()
+    }
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -197,6 +216,9 @@ pub fn parse_manifest_toml(raw: &str) -> DesignResult<LoadedManifest> {
             "project manifest `rules.max_matrix` must be >= 1".to_owned(),
         ));
     }
+    if let Some(limits_cfg) = &manifest.limits {
+        limits_cfg.to_validated_limits()?;
+    }
 
     let max_artboards_per_screen = manifest.rules.max_artboards_per_screen;
     let require_tokens = manifest.rules.require_tokens;
@@ -211,15 +233,60 @@ pub fn parse_manifest_toml(raw: &str) -> DesignResult<LoadedManifest> {
     })
 }
 
-pub(crate) fn load_manifest_with_size(
+fn manifest_changed_err() -> DesignError {
+    DesignError::Merge("manifest `akdesign.toml` changed concurrently after limits peek".to_owned())
+}
+
+pub(crate) fn load_manifest_with_size_and_expected(
     fs: &dyn WorkspaceFs,
     entrypoint: &str,
+    limits: &DesignLimits,
+    expected_manifest_sha256: Option<Option<&str>>,
 ) -> DesignResult<(LoadedManifest, usize)> {
-    if fs.exists(MANIFEST_FILE)? {
-        let raw = fs.read_to_string(MANIFEST_FILE, MAX_SOURCE_BYTES)?;
-        let byte_len = raw.len();
-        let loaded = parse_manifest_toml(&raw)?;
-        return Ok((loaded, byte_len));
+    let limits = limits.clamped_to_hard_ceilings();
+    let exists = fs.exists(MANIFEST_FILE)?;
+    if exists {
+        if matches!(expected_manifest_sha256, Some(None)) {
+            return Err(manifest_changed_err());
+        }
+        match fs.read_bytes(MANIFEST_FILE, limits.max_source_bytes) {
+            Ok(raw_bytes) => {
+                // Verify raw manifest digest before UTF-8 conversion or TOML parsing.
+                let actual_sha = sha256_hex(&raw_bytes);
+                if let Some(expected) = expected_manifest_sha256
+                    && expected != Some(actual_sha.as_str())
+                {
+                    return Err(manifest_changed_err());
+                }
+                let byte_len = raw_bytes.len();
+                let raw = String::from_utf8(raw_bytes).map_err(|err| {
+                    DesignError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+                })?;
+                let loaded = parse_manifest_toml(&raw)?;
+                return Ok((loaded, byte_len));
+            }
+            Err(DesignError::NotFound(missing)) => {
+                if matches!(expected_manifest_sha256, Some(Some(_))) {
+                    return Err(manifest_changed_err());
+                }
+                return Err(DesignError::NotFound(missing));
+            }
+            Err(err @ DesignError::LimitExceeded { .. }) => {
+                if let Some(Some(expected)) = expected_manifest_sha256 {
+                    match fs.stat_digest_with_limit(MANIFEST_FILE, limits.max_project_total_bytes) {
+                        Ok(digest) if digest.sha256 == expected => return Err(err),
+                        Ok(_)
+                        | Err(DesignError::LimitExceeded { .. })
+                        | Err(DesignError::NotFound(_)) => return Err(manifest_changed_err()),
+                        Err(stat_err) => return Err(stat_err),
+                    }
+                }
+                return Err(err);
+            }
+            Err(err) => return Err(err),
+        }
+    } else if matches!(expected_manifest_sha256, Some(Some(_))) {
+        return Err(manifest_changed_err());
     }
 
     let name = derive_single_file_name(entrypoint);
@@ -227,11 +294,11 @@ pub(crate) fn load_manifest_with_size(
         name,
         ..Default::default()
     };
-    manifest.rules.max_artboards_per_screen = MAX_ARTBOARDS;
+    manifest.rules.max_artboards_per_screen = limits.max_artboards;
     Ok((
         LoadedManifest {
             manifest,
-            max_artboards_per_screen: MAX_ARTBOARDS,
+            max_artboards_per_screen: limits.max_artboards,
             require_tokens: false,
             manifest_path: None,
             manifest_sha256: None,
@@ -239,6 +306,13 @@ pub(crate) fn load_manifest_with_size(
         },
         0,
     ))
+}
+
+pub(crate) fn load_manifest_with_size(
+    fs: &dyn WorkspaceFs,
+    entrypoint: &str,
+) -> DesignResult<(LoadedManifest, usize)> {
+    load_manifest_with_size_and_expected(fs, entrypoint, &DesignLimits::default(), None)
 }
 
 pub fn load_manifest_or_fallback(
@@ -253,17 +327,18 @@ pub fn single_file_sidecar_path(entrypoint: &str) -> String {
     format!("{entrypoint}.fig-envelope.json")
 }
 
-pub fn load_preservation_sidecar_with_budget(
+pub fn load_preservation_sidecar_with_budget_and_limits(
     fs: &dyn WorkspaceFs,
     rel_path: &str,
     budget: Option<&RequestMemoryBudget>,
+    limits: &DesignLimits,
 ) -> DesignResult<Option<(SharedPreservedFigData, String, usize)>> {
     if !fs.exists(rel_path)? {
         return Ok(None);
     }
+    let max_total = limits.clamped_to_hard_ceilings().max_project_total_bytes;
     if let Some(budget) = budget {
-        let (bytes, raw_res) =
-            crate::assets::read_bytes_budgeted(fs, rel_path, MAX_PROJECT_TOTAL_BYTES, budget)?;
+        let (bytes, raw_res) = crate::assets::read_bytes_budgeted(fs, rel_path, max_total, budget)?;
         let byte_len = bytes.len();
         let digest = sha256_hex(&bytes);
         let preflight_u64 = estimate_sidecar_json_parse_peak_bytes(&bytes);
@@ -290,7 +365,7 @@ pub fn load_preservation_sidecar_with_budget(
             byte_len,
         )));
     }
-    let bytes = fs.read_bytes(rel_path, MAX_PROJECT_TOTAL_BYTES)?;
+    let bytes = fs.read_bytes(rel_path, max_total)?;
     let byte_len = bytes.len();
     let digest = sha256_hex(&bytes);
     let preserved: PreservedFigData = serde_json::from_slice(&bytes).map_err(|err| {
@@ -301,6 +376,14 @@ pub fn load_preservation_sidecar_with_budget(
         digest,
         byte_len,
     )))
+}
+
+pub fn load_preservation_sidecar_with_budget(
+    fs: &dyn WorkspaceFs,
+    rel_path: &str,
+    budget: Option<&RequestMemoryBudget>,
+) -> DesignResult<Option<(SharedPreservedFigData, String, usize)>> {
+    load_preservation_sidecar_with_budget_and_limits(fs, rel_path, budget, &DesignLimits::default())
 }
 
 pub fn load_preservation_sidecar(

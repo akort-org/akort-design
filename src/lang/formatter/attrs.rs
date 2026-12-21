@@ -1,0 +1,533 @@
+use std::fmt::Write as _;
+
+use crate::ir::{
+    BlendMode, ColorRgba, ComponentPropDef, ComponentPropType, ConstraintAxis, Effect, EffectKind,
+    GradientStop, ImageScaleMode, InstanceOverride, MaskKind, NodeRecord, OverrideValue, Paint,
+    PaintKind, Stroke, StrokeAlign, StrokeCap, StrokeJoin, TextRun, Transform2D, normalize_f32,
+};
+
+use super::module::{format_auto_layout_attrs, format_size_attrs, format_transform_attrs};
+use super::tokens_styles::format_text_style_attrs;
+use super::{
+    escape_str, fmt_align, fmt_blend_mode, fmt_constraint_axis, fmt_f32, fmt_image_scale_mode,
+    fmt_mask_kind, fmt_stroke_align, fmt_stroke_cap, fmt_stroke_join, format_color,
+    is_valid_ref_name, push_indent, write_ident_or_string,
+};
+
+pub(super) fn format_node_geometry_attrs(
+    out: &mut String,
+    node: &NodeRecord,
+    enclosing_slot: Option<&str>,
+) {
+    if let Some(slot) = &node.slot_name
+        && enclosing_slot != Some(slot.as_str())
+    {
+        let _ = write!(out, " slot=\"{}\"", escape_str(slot));
+    }
+    if !node.visible {
+        out.push_str(" visible=false");
+    }
+    if node.locked {
+        out.push_str(" locked=true");
+    }
+    if normalize_f32(node.opacity) != 1.0 {
+        let _ = write!(out, " opacity={}", fmt_f32(node.opacity));
+    }
+    if node.blend_mode != BlendMode::PassThrough {
+        let _ = write!(out, " blend={}", fmt_blend_mode(node.blend_mode));
+    }
+    if node.clips_content {
+        out.push_str(" clip=true");
+    }
+    if node.is_mask {
+        let mk = node.mask_kind.unwrap_or(MaskKind::Alpha);
+        let _ = write!(out, " mask={}", fmt_mask_kind(mk));
+    }
+
+    format_transform_attrs(out, node.transform);
+    format_size_attrs(out, node);
+
+    if normalize_f32(node.rotation) != 0.0 {
+        let _ = write!(out, " rotation={}", fmt_f32(node.rotation));
+    }
+    if node.flip_x {
+        out.push_str(" flip-x=true");
+    }
+    if node.flip_y {
+        out.push_str(" flip-y=true");
+    }
+    if let Some(v) = node.min_width {
+        let _ = write!(out, " min-w={}", fmt_f32(v));
+    }
+    if let Some(v) = node.max_width {
+        let _ = write!(out, " max-w={}", fmt_f32(v));
+    }
+    if let Some(v) = node.min_height {
+        let _ = write!(out, " min-h={}", fmt_f32(v));
+    }
+    if let Some(v) = node.max_height {
+        let _ = write!(out, " max-h={}", fmt_f32(v));
+    }
+    if node.constraints.horizontal != ConstraintAxis::Min {
+        let _ = write!(
+            out,
+            " constraints-h={}",
+            fmt_constraint_axis(node.constraints.horizontal)
+        );
+    }
+    if node.constraints.vertical != ConstraintAxis::Min {
+        let _ = write!(
+            out,
+            " constraints-v={}",
+            fmt_constraint_axis(node.constraints.vertical)
+        );
+    }
+    if normalize_f32(node.layout_grow) != 0.0 {
+        let _ = write!(out, " grow={}", fmt_f32(node.layout_grow));
+    }
+    if let Some(align) = node.align_self {
+        let _ = write!(out, " align-self={}", fmt_align(align));
+    }
+    if node.layout_positioning_absolute {
+        out.push_str(" position=absolute");
+    }
+    if let Some(gp) = node.grid_placement {
+        if let Some(r) = gp.row {
+            let _ = write!(out, " grid-row={r}");
+        }
+        if let Some(c) = gp.col {
+            let _ = write!(out, " grid-col={c}");
+        }
+        if gp.row_span != 1 {
+            let _ = write!(out, " row-span={}", gp.row_span);
+        }
+        if gp.col_span != 1 {
+            let _ = write!(out, " col-span={}", gp.col_span);
+        }
+    }
+
+    if let Some(al) = &node.auto_layout {
+        format_auto_layout_attrs(out, al);
+    }
+}
+
+pub(super) fn format_node_body_directives(
+    out: &mut String,
+    node: &NodeRecord,
+    extra_fills: &[Paint],
+    custom_style_refs: &[(&str, &str)],
+    remaining_bindings: &[(&str, &str)],
+    text_runs: &[TextRun],
+    child_indent: usize,
+) {
+    for paint in extra_fills {
+        format_fill_directive(out, paint, child_indent);
+    }
+    for stroke in &node.strokes {
+        format_stroke_directive(out, stroke, child_indent);
+    }
+    for effect in &node.effects {
+        format_effect_directive(out, effect, child_indent);
+    }
+    for (col_name, mode_name) in &node.pinned_modes {
+        push_indent(out, child_indent);
+        out.push_str("mode ");
+        write_ident_or_string(out, col_name);
+        out.push_str(" = ");
+        write_ident_or_string(out, mode_name);
+        out.push('\n');
+    }
+    for (k, v) in custom_style_refs {
+        push_indent(out, child_indent);
+        out.push_str("style ");
+        write_ident_or_string(out, k);
+        out.push_str(" = ");
+        if is_valid_ref_name(v) {
+            let _ = writeln!(out, "@{v}");
+        } else {
+            let _ = writeln!(out, "\"{}\"", escape_str(v));
+        }
+    }
+    for (field, token) in remaining_bindings {
+        push_indent(out, child_indent);
+        out.push_str("bind ");
+        write_ident_or_string(out, field);
+        out.push_str(" = ");
+        if is_valid_ref_name(token) {
+            let _ = writeln!(out, "${token}");
+        } else {
+            let _ = writeln!(out, "\"{}\"", escape_str(token));
+        }
+    }
+    for prop in node.component_props.values() {
+        format_component_prop(out, prop, child_indent);
+    }
+    for ov in &node.instance_overrides {
+        format_instance_override(out, ov, child_indent);
+    }
+    for run in text_runs {
+        push_indent(out, child_indent);
+        let _ = write!(out, "span start={} end={}", run.start, run.end);
+        format_text_style_attrs(out, &run.style, true, true);
+        out.push('\n');
+    }
+}
+
+pub(super) fn inline_solid_paint(paint: &Paint) -> Option<String> {
+    if !paint.visible
+        || normalize_f32(paint.opacity) != 1.0
+        || paint.blend_mode != BlendMode::Normal
+    {
+        return None;
+    }
+    match &paint.kind {
+        PaintKind::Solid {
+            color,
+            token_ref: Some(tok),
+        } if *color == ColorRgba::default() && is_valid_ref_name(tok) => Some(format!("${tok}")),
+        PaintKind::Solid {
+            color,
+            token_ref: None,
+        } => Some(format_color(*color)),
+        _ => None,
+    }
+}
+
+pub(super) fn format_fill_directive(out: &mut String, paint: &Paint, indent: usize) {
+    push_indent(out, indent);
+    out.push_str("fill ");
+    format_paint_body(out, paint);
+    out.push('\n');
+}
+
+fn format_paint_body(out: &mut String, paint: &Paint) {
+    match &paint.kind {
+        PaintKind::Solid { color, token_ref } => match token_ref {
+            Some(tok) if is_valid_ref_name(tok) => {
+                let _ = write!(out, "${tok}");
+                if *color != ColorRgba::default() {
+                    let _ = write!(out, " color={}", format_color(*color));
+                }
+            }
+            Some(tok) => {
+                let _ = write!(
+                    out,
+                    "solid color={} token=\"{}\"",
+                    format_color(*color),
+                    escape_str(tok)
+                );
+            }
+            None => {
+                out.push_str(&format_color(*color));
+            }
+        },
+        PaintKind::GradientLinear { stops, transform } => {
+            format_gradient_paint(out, "linear", stops, *transform);
+        }
+        PaintKind::GradientRadial { stops, transform } => {
+            format_gradient_paint(out, "radial", stops, *transform);
+        }
+        PaintKind::GradientAngular { stops, transform } => {
+            format_gradient_paint(out, "angular", stops, *transform);
+        }
+        PaintKind::GradientDiamond { stops, transform } => {
+            format_gradient_paint(out, "diamond", stops, *transform);
+        }
+        PaintKind::Image {
+            asset_hash,
+            scale_mode,
+            image_transform,
+            scaling_factor,
+            filters,
+        } => {
+            let _ = write!(out, "image \"{}\"", escape_str(asset_hash));
+            if *scale_mode != ImageScaleMode::Fill {
+                let _ = write!(out, " scale={}", fmt_image_scale_mode(*scale_mode));
+            }
+            if normalize_f32(*scaling_factor) != 1.0 {
+                let _ = write!(out, " scaling-factor={}", fmt_f32(*scaling_factor));
+            }
+            if let Some(t) = image_transform {
+                let _ = write!(
+                    out,
+                    " transform=[{}, {}, {}, {}, {}, {}]",
+                    fmt_f32(t.m00),
+                    fmt_f32(t.m01),
+                    fmt_f32(t.m02),
+                    fmt_f32(t.m10),
+                    fmt_f32(t.m11),
+                    fmt_f32(t.m12)
+                );
+            }
+            if let Some(f) = filters {
+                let _ = write!(
+                    out,
+                    " filters=[{}, {}, {}, {}, {}, {}, {}]",
+                    fmt_f32(f.exposure),
+                    fmt_f32(f.contrast),
+                    fmt_f32(f.saturation),
+                    fmt_f32(f.temperature),
+                    fmt_f32(f.tint),
+                    fmt_f32(f.highlights),
+                    fmt_f32(f.shadows)
+                );
+            }
+        }
+        PaintKind::Pattern { raw } => {
+            out.push_str("pattern ");
+            format_json_value(out, raw);
+        }
+        PaintKind::Video {
+            video_hash,
+            poster_hash,
+        } => {
+            let _ = write!(out, "video \"{}\"", escape_str(video_hash));
+            if let Some(poster) = poster_hash {
+                let _ = write!(out, " poster=\"{}\"", escape_str(poster));
+            }
+        }
+        PaintKind::Custom { kind, raw } => {
+            let _ = write!(out, "custom \"{}\" ", escape_str(kind));
+            format_json_value(out, raw);
+        }
+    }
+    if !paint.visible {
+        out.push_str(" visible=false");
+    }
+    if normalize_f32(paint.opacity) != 1.0 {
+        let _ = write!(out, " opacity={}", fmt_f32(paint.opacity));
+    }
+    if paint.blend_mode != BlendMode::Normal {
+        let _ = write!(out, " blend={}", fmt_blend_mode(paint.blend_mode));
+    }
+}
+
+fn format_gradient_paint(
+    out: &mut String,
+    kind: &str,
+    stops: &[GradientStop],
+    transform: Transform2D,
+) {
+    let _ = write!(out, "{kind}(");
+    for (i, stop) in stops.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        if let Some(tok) = &stop.token_ref
+            && is_valid_ref_name(tok)
+        {
+            let _ = write!(out, "${tok}");
+            if stop.color != ColorRgba::default() {
+                let _ = write!(out, " {}", format_color(stop.color));
+            }
+        } else {
+            out.push_str(&format_color(stop.color));
+        }
+        let _ = write!(out, " {}", fmt_f32(stop.position));
+    }
+    out.push(')');
+    if transform != Transform2D::identity() {
+        let _ = write!(
+            out,
+            " transform=[{}, {}, {}, {}, {}, {}]",
+            fmt_f32(transform.m00),
+            fmt_f32(transform.m01),
+            fmt_f32(transform.m02),
+            fmt_f32(transform.m10),
+            fmt_f32(transform.m11),
+            fmt_f32(transform.m12)
+        );
+    }
+}
+
+fn format_stroke_directive(out: &mut String, stroke: &Stroke, indent: usize) {
+    push_indent(out, indent);
+    out.push_str("stroke ");
+    format_paint_body(out, &stroke.paint);
+    if normalize_f32(stroke.weight) != 1.0 {
+        let _ = write!(out, " weight={}", fmt_f32(stroke.weight));
+    }
+    if stroke.align != StrokeAlign::Inside {
+        let _ = write!(out, " align={}", fmt_stroke_align(stroke.align));
+    }
+    if stroke.cap != StrokeCap::None {
+        let _ = write!(out, " cap={}", fmt_stroke_cap(stroke.cap));
+    }
+    if stroke.join != StrokeJoin::Miter {
+        let _ = write!(out, " join={}", fmt_stroke_join(stroke.join));
+    }
+    if normalize_f32(stroke.miter_limit) != 4.0 {
+        let _ = write!(out, " miter={}", fmt_f32(stroke.miter_limit));
+    }
+    if !stroke.dash_pattern.is_empty() {
+        out.push_str(" dash=[");
+        for (i, d) in stroke.dash_pattern.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(&fmt_f32(*d));
+        }
+        out.push(']');
+    }
+    out.push('\n');
+}
+
+pub(super) fn format_effect_directive(out: &mut String, effect: &Effect, indent: usize) {
+    push_indent(out, indent);
+    match &effect.kind {
+        EffectKind::DropShadow {
+            color,
+            offset_x,
+            offset_y,
+            radius,
+            spread,
+            show_shadow_behind_node,
+        } => {
+            let _ = write!(
+                out,
+                "shadow x={} y={} blur={} spread={} color={}",
+                fmt_f32(*offset_x),
+                fmt_f32(*offset_y),
+                fmt_f32(*radius),
+                fmt_f32(*spread),
+                format_color(*color)
+            );
+            if *show_shadow_behind_node {
+                out.push_str(" behind=true");
+            }
+        }
+        EffectKind::InnerShadow {
+            color,
+            offset_x,
+            offset_y,
+            radius,
+            spread,
+        } => {
+            let _ = write!(
+                out,
+                "inner-shadow x={} y={} blur={} spread={} color={}",
+                fmt_f32(*offset_x),
+                fmt_f32(*offset_y),
+                fmt_f32(*radius),
+                fmt_f32(*spread),
+                format_color(*color)
+            );
+        }
+        EffectKind::LayerBlur { radius } => {
+            let _ = write!(out, "blur {}", fmt_f32(*radius));
+        }
+        EffectKind::BackgroundBlur { radius } => {
+            let _ = write!(out, "backdrop-blur {}", fmt_f32(*radius));
+        }
+        EffectKind::Exotic { kind, raw } => {
+            let _ = write!(out, "effect-exotic \"{}\" ", escape_str(kind));
+            format_json_value(out, raw);
+        }
+    }
+    if !effect.visible {
+        out.push_str(" visible=false");
+    }
+    if effect.blend_mode != BlendMode::Normal {
+        let _ = write!(out, " blend={}", fmt_blend_mode(effect.blend_mode));
+    }
+    out.push('\n');
+}
+
+fn format_component_prop(out: &mut String, prop: &ComponentPropDef, indent: usize) {
+    push_indent(out, indent);
+    let ptype = match prop.prop_type {
+        ComponentPropType::Boolean => "boolean",
+        ComponentPropType::Text => "text",
+        ComponentPropType::InstanceSwap => "instance-swap",
+        ComponentPropType::Variant => "variant",
+    };
+    let _ = write!(
+        out,
+        "prop \"{}\" type={ptype} default=",
+        escape_str(&prop.name)
+    );
+    format_json_value(out, &prop.default_value);
+    if !prop.variant_options.is_empty() {
+        out.push_str(" options=[");
+        for (i, opt) in prop.variant_options.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            let _ = write!(out, "\"{}\"", escape_str(opt));
+        }
+        out.push(']');
+    }
+    out.push('\n');
+}
+
+fn format_instance_override(out: &mut String, ov: &InstanceOverride, indent: usize) {
+    push_indent(out, indent);
+    let _ = write!(out, "override \"{}\"", escape_str(&ov.target_path));
+    match &ov.value {
+        OverrideValue::Text(s) => {
+            let _ = writeln!(out, " text=\"{}\"", escape_str(s));
+        }
+        OverrideValue::Icon(s) => {
+            let _ = writeln!(out, " icon=\"{}\"", escape_str(s));
+        }
+        OverrideValue::ImageAsset(s) => {
+            let _ = writeln!(out, " image=\"{}\"", escape_str(s));
+        }
+        OverrideValue::Visible(b) => {
+            let _ = writeln!(out, " visible={b}");
+        }
+        OverrideValue::Fills(paints) => {
+            if paints.len() == 1
+                && let Some(inline) = inline_solid_paint(&paints[0])
+            {
+                let _ = writeln!(out, " fill={inline}");
+            } else {
+                out.push_str(" {\n");
+                for p in paints {
+                    format_fill_directive(out, p, indent + 1);
+                }
+                push_indent(out, indent);
+                out.push_str("}\n");
+            }
+        }
+        OverrideValue::Property(val) => {
+            out.push_str(" prop=");
+            format_json_value(out, val);
+            out.push('\n');
+        }
+    }
+}
+
+fn format_json_value(out: &mut String, val: &serde_json::Value) {
+    match val {
+        serde_json::Value::Null => out.push_str("null"),
+        serde_json::Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        serde_json::Value::Number(n) => {
+            let _ = write!(out, "{n}");
+        }
+        serde_json::Value::String(s) => {
+            let _ = write!(out, "\"{}\"", escape_str(s));
+        }
+        serde_json::Value::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                format_json_value(out, item);
+            }
+            out.push(']');
+        }
+        serde_json::Value::Object(map) => {
+            out.push('{');
+            for (i, (k, v)) in map.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                let _ = write!(out, "\"{}\": ", escape_str(k));
+                format_json_value(out, v);
+            }
+            out.push('}');
+        }
+    }
+}

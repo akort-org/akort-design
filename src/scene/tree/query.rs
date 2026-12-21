@@ -1,0 +1,449 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::error::{DesignError, DesignResult};
+use crate::ir::{
+    AkDesignDocument, InstanceOverride, NodeId, NodeKind, NodeRecord, OverrideValue, TextData,
+};
+use crate::limits::DesignLimits;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VisitState {
+    Visiting,
+    Visited,
+}
+
+fn check_cycles_dfs(
+    doc: &AkDesignDocument,
+    node_id: &NodeId,
+    depth: usize,
+    max_ast_depth: usize,
+    state: &mut BTreeMap<NodeId, VisitState>,
+) -> DesignResult<()> {
+    if depth > max_ast_depth {
+        return Err(DesignError::LimitExceeded {
+            limit: "MAX_AST_DEPTH",
+            actual: depth as u64,
+            max: max_ast_depth as u64,
+        });
+    }
+    state.insert(node_id.clone(), VisitState::Visiting);
+    if let Some(node) = doc.nodes.get(node_id) {
+        for child_id in &node.children {
+            match state.get(child_id).copied() {
+                Some(VisitState::Visiting) => {
+                    return Err(DesignError::Validation(format!(
+                        "cycle detected in scene tree involving node `{child_id}`"
+                    )));
+                }
+                Some(VisitState::Visited) => {}
+                None => check_cycles_dfs(doc, child_id, depth + 1, max_ast_depth, state)?,
+            }
+        }
+    }
+    state.insert(node_id.clone(), VisitState::Visited);
+    Ok(())
+}
+
+pub fn validate_tree(doc: &AkDesignDocument) -> DesignResult<()> {
+    validate_tree_with_limits(doc, &DesignLimits::default())
+}
+
+pub fn validate_tree_with_limits(
+    doc: &AkDesignDocument,
+    limits: &DesignLimits,
+) -> DesignResult<()> {
+    let max_ast_depth = limits.clamped_to_hard_ceilings().max_ast_depth;
+    let mut page_roots: BTreeMap<&NodeId, BTreeSet<&NodeId>> = BTreeMap::new();
+    let mut global_page_roots: BTreeMap<&NodeId, &NodeId> = BTreeMap::new();
+    for page in &doc.pages {
+        if page_roots.contains_key(&page.id) {
+            return Err(DesignError::Validation(format!(
+                "duplicate page id `{}`",
+                page.id
+            )));
+        }
+        let mut seen_root = BTreeSet::new();
+        for root_id in &page.root_children {
+            if !seen_root.insert(root_id) {
+                return Err(DesignError::Validation(format!(
+                    "duplicate root child `{root_id}` in page `{}`",
+                    page.id
+                )));
+            }
+            if let Some(prev_page_id) = global_page_roots.insert(root_id, &page.id) {
+                return Err(DesignError::Validation(format!(
+                    "root child `{root_id}` is shared across pages `{prev_page_id}` and `{}`",
+                    page.id
+                )));
+            }
+            let Some(root_node) = doc.nodes.get(root_id) else {
+                return Err(DesignError::Validation(format!(
+                    "page `{}` references missing root child `{root_id}`",
+                    page.id
+                )));
+            };
+            if let Some(parent) = &root_node.parent
+                && parent != &page.id
+            {
+                return Err(DesignError::Validation(format!(
+                    "page `{}` root child `{root_id}` has mismatched parent `{parent}`",
+                    page.id
+                )));
+            }
+        }
+        page_roots.insert(&page.id, seen_root);
+    }
+
+    for (key, node) in &doc.nodes {
+        if &node.id != key {
+            return Err(DesignError::Validation(format!(
+                "node map key `{key}` does not match node.id `{}`",
+                node.id
+            )));
+        }
+
+        if node.kind == NodeKind::Instance
+            && let Some(comp_id) = &node.component_id
+        {
+            let Some(target) = doc.nodes.get(comp_id) else {
+                return Err(DesignError::Validation(format!(
+                    "instance `{key}` references missing component `{comp_id}`"
+                )));
+            };
+            if !matches!(target.kind, NodeKind::Component | NodeKind::ComponentSet) {
+                return Err(DesignError::Validation(format!(
+                    "instance `{key}` target `{comp_id}` has kind `{:?}`, expected Component or ComponentSet",
+                    target.kind
+                )));
+            }
+        }
+
+        let mut seen_children = BTreeSet::new();
+        for child_id in &node.children {
+            if child_id == key {
+                return Err(DesignError::Validation(format!(
+                    "node `{key}` cannot list itself as a child"
+                )));
+            }
+            if !seen_children.insert(child_id) {
+                return Err(DesignError::Validation(format!(
+                    "node `{key}` lists duplicate child `{child_id}`"
+                )));
+            }
+            let Some(child) = doc.nodes.get(child_id) else {
+                return Err(DesignError::Validation(format!(
+                    "node `{key}` references missing child `{child_id}`"
+                )));
+            };
+            if child.parent.as_ref() != Some(key) {
+                return Err(DesignError::Validation(format!(
+                    "child `{child_id}` of `{key}` has mismatched parent `{:?}`",
+                    child.parent
+                )));
+            }
+        }
+
+        if let Some(parent_id) = &node.parent {
+            if parent_id == key {
+                return Err(DesignError::Validation(format!(
+                    "node `{key}` cannot be its own parent"
+                )));
+            }
+            if let Some(parent_node) = doc.nodes.get(parent_id) {
+                if !parent_node.children.iter().any(|c| c == key) {
+                    return Err(DesignError::Validation(format!(
+                        "orphan node `{key}` points to parent `{parent_id}` that does not list it as a child"
+                    )));
+                }
+            } else if let Some(roots) = page_roots.get(parent_id) {
+                if !roots.contains(key) {
+                    return Err(DesignError::Validation(format!(
+                        "orphan node `{key}` points to page `{parent_id}` that does not list it in root_children"
+                    )));
+                }
+            } else {
+                return Err(DesignError::Validation(format!(
+                    "orphan node `{key}` references missing parent `{parent_id}`"
+                )));
+            }
+        }
+    }
+
+    let mut visit_state = BTreeMap::new();
+    for (node_id, node) in &doc.nodes {
+        let is_root = node
+            .parent
+            .as_ref()
+            .is_none_or(|p| !doc.nodes.contains_key(p));
+        if is_root && !visit_state.contains_key(node_id) {
+            check_cycles_dfs(doc, node_id, 0, max_ast_depth, &mut visit_state)?;
+        }
+    }
+    for node_id in doc.nodes.keys() {
+        if !visit_state.contains_key(node_id) {
+            check_cycles_dfs(doc, node_id, 0, max_ast_depth, &mut visit_state)?;
+        }
+    }
+
+    // Also verify parent-pointer chains are acyclic even if a disconnected parent cycle had no children edges.
+    for start_id in doc.nodes.keys() {
+        let mut seen = BTreeSet::new();
+        let mut cursor = Some(start_id);
+        let mut depth = 0usize;
+        while let Some(cur) = cursor {
+            if depth > max_ast_depth {
+                return Err(DesignError::LimitExceeded {
+                    limit: "MAX_AST_DEPTH",
+                    actual: depth as u64,
+                    max: max_ast_depth as u64,
+                });
+            }
+            if !seen.insert(cur) {
+                return Err(DesignError::Validation(format!(
+                    "parent-pointer cycle detected involving node `{cur}`"
+                )));
+            }
+            cursor = doc.nodes.get(cur).and_then(|n| n.parent.as_ref());
+            if cursor.is_some_and(|p| doc.nodes.contains_key(p)) {
+                depth += 1;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+const EMPTY_SLOT_OVERRIDE_PREFIX: &str = "__akort_empty_slot__:";
+pub const SLOT_ANCHOR_OVERRIDE_PREFIX: &str = "__akort_slot_anchor__:";
+
+pub fn slot_anchor_override(slot_name: &str, order_key: &str) -> InstanceOverride {
+    InstanceOverride {
+        target_path: format!("{SLOT_ANCHOR_OVERRIDE_PREFIX}{slot_name}"),
+        value: OverrideValue::Property(serde_json::Value::String(order_key.to_owned())),
+    }
+}
+
+pub(super) fn slot_anchor_override_info<'a>(
+    target_path: &'a str,
+    value: &'a OverrideValue,
+) -> Option<(&'a str, &'a str)> {
+    let slot_name = target_path.strip_prefix(SLOT_ANCHOR_OVERRIDE_PREFIX)?;
+    if slot_name.is_empty() {
+        return None;
+    }
+    match value {
+        OverrideValue::Property(serde_json::Value::String(order_key)) => {
+            Some((slot_name, order_key.as_str()))
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn empty_slot_override_name<'a>(
+    target_path: &'a str,
+    value: &OverrideValue,
+) -> Option<&'a str> {
+    let slot_name = target_path.strip_prefix(EMPTY_SLOT_OVERRIDE_PREFIX)?;
+    if slot_name.is_empty() {
+        return None;
+    }
+    match value {
+        OverrideValue::Property(serde_json::Value::Array(arr)) if arr.is_empty() => Some(slot_name),
+        _ => None,
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct ScopedOverride {
+    pub(super) target_path: String,
+    pub(super) value: OverrideValue,
+}
+
+pub(super) fn build_nested_overrides(
+    local_overrides: &[InstanceOverride],
+    outer_overrides: &[ScopedOverride],
+    inst_rel_path: &str,
+    inst_source_rel_path: &str,
+) -> Vec<ScopedOverride> {
+    // Inner/local overrides apply first; outer overrides apply second so outer wins.
+    let mut combined = Vec::with_capacity(local_overrides.len() + outer_overrides.len());
+    for ov in local_overrides {
+        combined.push(ScopedOverride {
+            target_path: ov.target_path.clone(),
+            value: ov.value.clone(),
+        });
+    }
+    let id_prefix = format!("{inst_rel_path}/");
+    let src_prefix =
+        (inst_source_rel_path != inst_rel_path).then(|| format!("{inst_source_rel_path}/"));
+    for outer in outer_overrides {
+        if let Some(rest) = outer.target_path.strip_prefix(&id_prefix) {
+            combined.push(ScopedOverride {
+                target_path: rest.to_owned(),
+                value: outer.value.clone(),
+            });
+        } else if let Some(prefix) = &src_prefix
+            && let Some(rest) = outer.target_path.strip_prefix(prefix.as_str())
+        {
+            combined.push(ScopedOverride {
+                target_path: rest.to_owned(),
+                value: outer.value.clone(),
+            });
+        } else if !outer.target_path.contains('/')
+            && (outer.target_path == inst_rel_path || outer.target_path == inst_source_rel_path)
+            && matches!(outer.value, OverrideValue::Property(_))
+        {
+            combined.push(ScopedOverride {
+                target_path: String::new(),
+                value: outer.value.clone(),
+            });
+        }
+    }
+    combined
+}
+
+pub(super) fn apply_matching_overrides(
+    node: &mut NodeRecord,
+    rel_path: &str,
+    source_rel_path: &str,
+    segment: &str,
+    overrides: &[ScopedOverride],
+) -> bool {
+    let id_str = node.id.as_str().to_owned();
+    let source_str = node.source_id.as_ref().map(|s| s.as_str().to_owned());
+    let mut fills_overridden = false;
+    for ov in overrides {
+        let matched = ov.target_path == rel_path
+            || ov.target_path == source_rel_path
+            || (!ov.target_path.contains('/')
+                && (ov.target_path == segment
+                    || ov.target_path == id_str
+                    || source_str.as_deref() == Some(ov.target_path.as_str())));
+        if !matched {
+            continue;
+        }
+        match &ov.value {
+            OverrideValue::Text(content) => {
+                if let Some(text) = &mut node.text {
+                    text.content = content.clone();
+                } else {
+                    node.text = Some(TextData {
+                        content: content.clone(),
+                        ..TextData::default()
+                    });
+                }
+            }
+            OverrideValue::Icon(name) => {
+                node.icon_name = Some(name.clone());
+            }
+            OverrideValue::ImageAsset(asset) => {
+                node.image_asset = Some(asset.clone());
+            }
+            OverrideValue::Visible(visible) => {
+                node.visible = *visible;
+            }
+            OverrideValue::Fills(paints) => {
+                node.fills = paints.clone();
+                fills_overridden = true;
+            }
+            OverrideValue::Property(_) => {}
+        }
+    }
+    fills_overridden
+}
+
+fn parse_variant_pairs(name: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for part in name.split(',') {
+        if let Some((k, v)) = part.split_once('=') {
+            let key = k.trim();
+            let val = v.trim();
+            if !key.is_empty() {
+                map.insert(key.to_owned(), val.to_owned());
+            }
+        }
+    }
+    map
+}
+
+pub(super) fn select_component_variant<'a>(
+    doc: &'a AkDesignDocument,
+    set_node: &'a NodeRecord,
+    overrides: &[ScopedOverride],
+) -> DesignResult<&'a NodeRecord> {
+    let mut requested: BTreeMap<String, String> = BTreeMap::new();
+    for ov in overrides {
+        if empty_slot_override_name(&ov.target_path, &ov.value).is_some()
+            || slot_anchor_override_info(&ov.target_path, &ov.value).is_some()
+        {
+            continue;
+        }
+        if let OverrideValue::Property(val) = &ov.value {
+            match val {
+                serde_json::Value::Object(obj) => {
+                    for (k, v) in obj {
+                        let s = match v {
+                            serde_json::Value::String(st) => st.clone(),
+                            other => other.to_string(),
+                        };
+                        requested.insert(k.clone(), s);
+                    }
+                }
+                serde_json::Value::String(st) if !ov.target_path.is_empty() => {
+                    requested.insert(ov.target_path.clone(), st.clone());
+                }
+                other if !ov.target_path.is_empty() => {
+                    requested.insert(ov.target_path.clone(), other.to_string());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let variants: Vec<&NodeRecord> = set_node
+        .children
+        .iter()
+        .filter_map(|cid| doc.nodes.get(cid))
+        .filter(|n| n.kind == NodeKind::Component)
+        .collect();
+
+    if variants.is_empty() {
+        return Err(DesignError::Validation(format!(
+            "component set `{}` contains no Component variants",
+            set_node.id
+        )));
+    }
+
+    if !requested.is_empty() {
+        let mut best: Option<(usize, &NodeRecord)> = None;
+        for variant in &variants {
+            let pairs = parse_variant_pairs(&variant.name);
+            let mut matched_count = 0usize;
+            let mut mismatch = false;
+            for (k, v) in &requested {
+                match pairs.get(k) {
+                    Some(actual) if actual == v => matched_count += 1,
+                    Some(_) => {
+                        mismatch = true;
+                        break;
+                    }
+                    None => {}
+                }
+            }
+            if !mismatch && matched_count > 0 {
+                let replace = match best {
+                    None => true,
+                    Some((prev_score, _)) => matched_count > prev_score,
+                };
+                if replace {
+                    best = Some((matched_count, *variant));
+                }
+            }
+        }
+        if let Some((_, chosen)) = best {
+            return Ok(chosen);
+        }
+    }
+
+    Ok(variants[0])
+}

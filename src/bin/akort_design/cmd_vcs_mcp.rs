@@ -23,9 +23,30 @@ use akort_design::parity::{
     OpenPencilConfig, ParityEngine, ParityRunOptions, ParityRunner, compare_png_bytes_with_budget,
 };
 use akort_design::traits::{DesignFormatter as _, RenderAndCompare};
-use akort_design::vcs::{format_textconv_summary, gitattributes_snippet, merge_scenes};
-use serde_json::json;
+use akort_design::vcs::{
+    MergeConflict, format_textconv_summary, gitattributes_snippet, merge_scenes,
+};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
+
+#[derive(Serialize)]
+struct VcsMergeJsonOutput<'a> {
+    format: &'static str,
+    out: String,
+    auto_merged_count: usize,
+    conflict_count: usize,
+    conflicts: &'a [MergeConflict],
+}
+
+#[derive(Serialize)]
+struct VcsInstallGitDriversJsonOutput {
+    root: String,
+    bin: String,
+    gitattributes: String,
+    git_config: String,
+    updated_gitattributes: bool,
+    updated_git_config: bool,
+}
 
 use crate::args::{ParsedCmd, invalid_param, print_json};
 use crate::io_util::{self, write_file_atomic};
@@ -442,11 +463,13 @@ fn run_vcs_merge(
 
     let has_conflicts = !merged.conflicts.is_empty();
     if json_mode {
-        print_json(&json!({
-            "format": if is_fig { "fig" } else { "akdesign" }, "out": target_out.to_string_lossy(),
-            "auto_merged_count": merged.auto_merged_count, "conflict_count": merged.conflicts.len(),
-            "conflicts": merged.conflicts,
-        }))?;
+        print_json(&VcsMergeJsonOutput {
+            format: if is_fig { "fig" } else { "akdesign" },
+            out: target_out.to_string_lossy().into_owned(),
+            auto_merged_count: merged.auto_merged_count,
+            conflict_count: merged.conflicts.len(),
+            conflicts: &merged.conflicts,
+        })?;
     } else if has_conflicts {
         eprintln!(
             "CONFLICT ({} conflict(s)) in `{}`:",
@@ -617,11 +640,14 @@ fn run_vcs_install_git_drivers(
     }
 
     if json_mode {
-        print_json(&json!({
-            "root": ws.to_string_lossy(), "bin": bin_path,
-            "gitattributes": attrs_path.to_string_lossy(), "git_config": git_cfg_path.to_string_lossy(),
-            "updated_gitattributes": next_attrs != prev_attrs, "updated_git_config": updated_git_config,
-        }))?;
+        print_json(&VcsInstallGitDriversJsonOutput {
+            root: ws.to_string_lossy().into_owned(),
+            bin: bin_path,
+            gitattributes: attrs_path.to_string_lossy().into_owned(),
+            git_config: git_cfg_path.to_string_lossy().into_owned(),
+            updated_gitattributes: next_attrs != prev_attrs,
+            updated_git_config,
+        })?;
     } else {
         println!(
             "Installed Git drivers in `{}` using `{bin_path}`",

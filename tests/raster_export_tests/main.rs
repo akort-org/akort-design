@@ -1,0 +1,12 @@
+#![forbid(unsafe_code)]
+
+mod budgets_limits;
+mod common;
+mod effects_masks;
+mod gradients_blends;
+mod pixel_diff;
+mod regressions_a;
+mod regressions_b;
+mod shapes_paints;
+mod svg_export;
+mod text_shaping;

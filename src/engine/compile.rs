@@ -1,48 +1,38 @@
 use std::borrow::Cow;
 
 use crate::assets::WorkspaceAssetStore;
-use crate::assets::png_budget::{
-    decode_png_rgba_budgeted_precharged, enforce_budget_ceiling, read_and_decode_png_budgeted,
-};
+use crate::assets::png_budget::{enforce_budget_ceiling, read_and_decode_png_budgeted};
 use crate::error::{DesignError, DesignResult};
 use crate::fs::WorkspaceFs as _;
 use crate::ir::{
-    AkDesignDocument, AssetStore, CapabilityDiagnostic, CompiledFigArtifact, DiffOptions,
-    ParityReport, ParityTarget, ParseMode, PixelDiffReport, RgbaImage, ThemeOverlay, ViewportSpec,
+    AkDesignDocument, AssetStore, CompiledFigArtifact, DiffOptions, ParseMode, PixelDiffReport,
+    RenderBackend, ResolvedRenderBackend, ThemeOverlay, ViewportSpec,
 };
-use crate::kiwi::convert::{compile_fig_with_budget_and_limits, import_fig_with_budget_and_limits};
+use crate::kiwi::convert::compile_fig_with_budget_and_limits;
 use crate::limits::{DesignLimits, RequestMemoryBudget};
 use crate::linker::{LinkedProject, PeekedManifestSnapshot, sha256_hex};
-use crate::raster::{
-    RasterOptions, RasterOutput, Rasterizer, SvgExportOutput, export_svg_with_budget,
-};
+use crate::raster::{SvgExportOutput, export_svg_with_budget};
 use crate::scene::validate_tree_with_limits;
-use crate::traits::RenderAndCompare;
 use crate::vcs::{diff_document_subtrees, diff_documents};
 
 use super::cache::{
     build_prepared_render_data, cache_rel_path, compute_invalidation_closure,
     compute_project_cache_key, read_cached_diagnostics, write_cached_diagnostics,
 };
-use super::filter::{
-    build_parity_overlay, format_capability_diagnostics, render_target_from_rasterizer,
-    resolve_target_node_id, validate_render_request,
-};
+use super::filter::{resolve_target_node_id, validate_render_request};
 use super::load::{apply_effective_theme_to_doc, is_fig_path};
 use super::{
-    CompileFigOptions, CompiledFigBytes, DesignDiffResult, DesignEngine, DiffPixelInputs,
-    RenderRequest, RenderResult, RenderedPngPayload, SSIM_CHECK_DISABLED, diff_rgba_normalized,
-    enforce_render_limits_before_raster, extend_diagnostics_dedup, into_png_payload,
-    scope_cache_key_for_limits,
+    CompileFigOptions, CompiledFigBytes, DesignDiffResult, DesignEngine, RenderRequest,
+    diff_rgba_normalized, extend_diagnostics_dedup, scope_cache_key_for_limits,
 };
 
-struct DirectRenderInputs {
-    doc: AkDesignDocument,
-    assets: AssetStore,
-    overlay: Option<ThemeOverlay>,
-    artifact: CompiledFigArtifact,
-    limits: DesignLimits,
-    budget: RequestMemoryBudget,
+pub(super) struct DirectRenderInputs {
+    pub(super) doc: AkDesignDocument,
+    pub(super) assets: AssetStore,
+    pub(super) overlay: Option<ThemeOverlay>,
+    pub(super) artifact: CompiledFigArtifact,
+    pub(super) limits: DesignLimits,
+    pub(super) budget: RequestMemoryBudget,
 }
 
 impl DesignEngine {
@@ -86,103 +76,6 @@ impl DesignEngine {
                     true,
                 )?
                 .artifact)
-        })
-    }
-
-    pub fn render(
-        &self,
-        file: &str,
-        node_id: Option<&str>,
-        req: &RenderRequest,
-    ) -> DesignResult<RenderResult> {
-        self.render_inner(file, node_id, req, None)
-    }
-
-    pub fn render_with_budget(
-        &self,
-        file: &str,
-        node_id: Option<&str>,
-        req: &RenderRequest,
-        budget: &RequestMemoryBudget,
-    ) -> DesignResult<RenderResult> {
-        enforce_budget_ceiling(budget)?;
-        self.render_inner(file, node_id, req, Some(budget))
-    }
-
-    fn render_inner(
-        &self,
-        file: &str,
-        node_id: Option<&str>,
-        req: &RenderRequest,
-        budget: Option<&RequestMemoryBudget>,
-    ) -> DesignResult<RenderResult> {
-        if is_fig_path(file) {
-            return self.render_direct_inner(file, node_id, req, budget);
-        }
-        let (compiled, effective_limits, effective_budget) = self.tx.with_read_lock(|| {
-            let peeked = self.peek_manifest_under_fence()?;
-            let effective_budget = Self::effective_budget(budget, &peeked.effective_limits);
-            validate_render_request(req)?;
-            let compiled = self.compile_fig_bytes_with_peeked(
-                file,
-                req.overlay.as_ref(),
-                req.viewport.as_ref(),
-                &effective_budget,
-                &peeked,
-                true,
-            )?;
-            Ok((compiled, peeked.effective_limits, effective_budget))
-        })?;
-        self.render_from_compiled_fig_payload_with_limits(
-            compiled,
-            node_id,
-            req,
-            &effective_budget,
-            &effective_limits,
-        )
-    }
-
-    pub fn render_direct(
-        &self,
-        file: &str,
-        node_id: Option<&str>,
-        req: &RenderRequest,
-    ) -> DesignResult<RenderResult> {
-        self.render_direct_inner(file, node_id, req, None)
-    }
-
-    pub fn render_direct_with_budget(
-        &self,
-        file: &str,
-        node_id: Option<&str>,
-        req: &RenderRequest,
-        budget: &RequestMemoryBudget,
-    ) -> DesignResult<RenderResult> {
-        enforce_budget_ceiling(budget)?;
-        self.render_direct_inner(file, node_id, req, Some(budget))
-    }
-
-    fn render_direct_inner(
-        &self,
-        file: &str,
-        node_id: Option<&str>,
-        req: &RenderRequest,
-        budget: Option<&RequestMemoryBudget>,
-    ) -> DesignResult<RenderResult> {
-        let inputs =
-            self.load_doc_assets_for_direct_render(file, req.overlay.as_ref(), budget, Some(req))?;
-        let output = self.render_doc_to_raster_output_with_limits(
-            &inputs.doc,
-            inputs.assets,
-            inputs.overlay.as_ref(),
-            node_id,
-            req,
-            &inputs.budget,
-            &inputs.limits,
-        )?;
-        Ok(RenderResult {
-            artifact: inputs.artifact,
-            output,
         })
     }
 
@@ -230,7 +123,7 @@ impl DesignEngine {
         self.export_svg_inner(file, node_id, overlay, viewport, Some(budget))
     }
 
-    fn load_doc_assets_for_direct_render(
+    pub(super) fn load_doc_assets_for_direct_render(
         &self,
         file: &str,
         overlay: Option<&ThemeOverlay>,
@@ -339,8 +232,29 @@ impl DesignEngine {
         visual: bool,
         opts: DiffOptions,
     ) -> DesignResult<DesignDiffResult> {
-        self.diff_with_effective_limits(base_file, head_file, node_id, visual, opts)
-            .map(|(result, _)| result)
+        self.diff_with_backend(
+            base_file,
+            head_file,
+            node_id,
+            visual,
+            opts,
+            RenderBackend::Cpu,
+        )
+    }
+
+    pub fn diff_with_backend(
+        &self,
+        base_file: &str,
+        head_file: &str,
+        node_id: Option<&str>,
+        visual: bool,
+        opts: DiffOptions,
+        backend: RenderBackend,
+    ) -> DesignResult<DesignDiffResult> {
+        self.diff_with_effective_limits_and_backend(
+            base_file, head_file, node_id, visual, opts, backend,
+        )
+        .map(|(result, _)| result)
     }
 
     pub(super) fn diff_with_effective_limits(
@@ -351,6 +265,25 @@ impl DesignEngine {
         visual: bool,
         opts: DiffOptions,
     ) -> DesignResult<(DesignDiffResult, DesignLimits)> {
+        self.diff_with_effective_limits_and_backend(
+            base_file,
+            head_file,
+            node_id,
+            visual,
+            opts,
+            RenderBackend::Cpu,
+        )
+    }
+
+    pub(super) fn diff_with_effective_limits_and_backend(
+        &self,
+        base_file: &str,
+        head_file: &str,
+        node_id: Option<&str>,
+        visual: bool,
+        opts: DiffOptions,
+        backend: RenderBackend,
+    ) -> DesignResult<(DesignDiffResult, DesignLimits)> {
         let (base, head, effective_limits, effective_budget) = self.tx.with_read_lock(|| {
             let peeked = self.peek_manifest_under_fence()?;
             let effective_budget =
@@ -358,14 +291,26 @@ impl DesignEngine {
             let base = self.load_doc_and_optional_png_with_peeked(
                 base_file,
                 node_id,
-                visual,
+                visual.then_some(backend),
                 &effective_budget,
                 &peeked,
             )?;
+            let head_render_backend = visual.then(|| {
+                if backend == RenderBackend::Auto
+                    && base
+                        .png
+                        .as_ref()
+                        .is_some_and(|p| p.backend_used == ResolvedRenderBackend::Cpu)
+                {
+                    RenderBackend::Cpu
+                } else {
+                    backend
+                }
+            });
             let head = self.load_doc_and_optional_png_with_peeked(
                 head_file,
                 node_id,
-                visual,
+                head_render_backend,
                 &effective_budget,
                 &peeked,
             )?;
@@ -390,7 +335,11 @@ impl DesignEngine {
         drop((base.doc, head.doc));
 
         let mut diagnostics = Vec::new();
+        let mut backend_used = None;
+        let mut backend_used_right = None;
         let visual_report = if let (Some(base_payload), Some(head_payload)) = (base_png, head_png) {
+            backend_used = Some(base_payload.backend_used);
+            backend_used_right = Some(head_payload.backend_used);
             let (rgba_a, base_diags) = self.decode_rendered_png_with_limits(
                 base_payload,
                 &effective_limits,
@@ -418,6 +367,8 @@ impl DesignEngine {
                 semantic,
                 visual: visual_report,
                 diagnostics,
+                backend_used,
+                backend_used_right,
             },
             effective_limits,
         ))
@@ -642,342 +593,6 @@ impl DesignEngine {
             fig_bytes,
             guard,
             diagnostics: compile_diagnostics,
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn render_doc_to_raster_output_with_limits(
-        &self,
-        doc: &AkDesignDocument,
-        assets: AssetStore,
-        overlay: Option<&ThemeOverlay>,
-        node_id: Option<&str>,
-        req: &RenderRequest,
-        budget: &RequestMemoryBudget,
-        limits: &DesignLimits,
-    ) -> DesignResult<RasterOutput> {
-        let effective_limits = limits.clamped_to_hard_ceilings();
-        let effective_budget = Self::effective_budget(Some(budget), &effective_limits);
-        let resolved = self.resolve_linked_view_with_limits(
-            doc,
-            overlay,
-            req.viewport.as_ref(),
-            &effective_limits,
-        )?;
-        enforce_render_limits_before_raster(
-            doc,
-            &resolved,
-            &assets,
-            node_id,
-            req,
-            &effective_limits,
-        )?;
-        let asset_store = WorkspaceAssetStore::from_asset_store(assets);
-        let rasterizer = Rasterizer::new_with_cosmic_shaper(
-            doc,
-            &resolved,
-            &asset_store,
-            &self.shaper,
-            &self.icons,
-        );
-        let opts = RasterOptions {
-            scale: req.scale,
-            max_edge: req.max_edge,
-            background: req.background,
-            budget: effective_budget,
-        };
-        render_target_from_rasterizer(doc, &resolved, &rasterizer, node_id, &opts)
-    }
-
-    pub(super) fn render_compiled_fig_to_png_payload_with_limits(
-        &self,
-        compiled: CompiledFigBytes,
-        node_id: Option<&str>,
-        req: &RenderRequest,
-        budget: &RequestMemoryBudget,
-        limits: &DesignLimits,
-    ) -> DesignResult<(CompiledFigArtifact, RenderedPngPayload)> {
-        let result = self
-            .render_from_compiled_fig_payload_with_limits(compiled, node_id, req, budget, limits)?;
-        Ok((result.artifact, into_png_payload(result.output)))
-    }
-
-    fn decode_rendered_png_with_limits(
-        &self,
-        payload: RenderedPngPayload,
-        limits: &DesignLimits,
-        budget: &RequestMemoryBudget,
-    ) -> DesignResult<(RgbaImage, Vec<CapabilityDiagnostic>)> {
-        let RenderedPngPayload {
-            png_bytes,
-            diagnostics,
-            png_guard: _guard,
-        } = payload;
-        let effective_limits = limits.clamped_to_hard_ceilings();
-        let rgba =
-            decode_png_rgba_budgeted_precharged(&png_bytes, &effective_limits, true, budget)?;
-        Ok((rgba, diagnostics))
-    }
-
-    pub(super) fn render_from_compiled_fig_payload_with_limits(
-        &self,
-        compiled: CompiledFigBytes,
-        node_id: Option<&str>,
-        req: &RenderRequest,
-        budget: &RequestMemoryBudget,
-        limits: &DesignLimits,
-    ) -> DesignResult<RenderResult> {
-        let CompiledFigBytes {
-            artifact,
-            fig_bytes,
-            guard,
-            diagnostics: compile_diagnostics,
-        } = compiled;
-        let (compiled_doc, compiled_assets) =
-            import_fig_with_budget_and_limits(&fig_bytes, budget, limits)?;
-        drop((fig_bytes, guard));
-        let mut output = self.render_doc_to_raster_output_with_limits(
-            &compiled_doc,
-            compiled_assets,
-            None,
-            node_id,
-            req,
-            budget,
-            limits,
-        )?;
-        extend_diagnostics_dedup(&mut output.diagnostics, compile_diagnostics);
-        Ok(RenderResult { artifact, output })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn render_doc_to_png_payload_with_limits(
-        &self,
-        doc: &AkDesignDocument,
-        assets: AssetStore,
-        overlay: Option<&ThemeOverlay>,
-        node_id: Option<&str>,
-        req: &RenderRequest,
-        budget: &RequestMemoryBudget,
-        limits: &DesignLimits,
-    ) -> DesignResult<RenderedPngPayload> {
-        Ok(into_png_payload(
-            self.render_doc_to_raster_output_with_limits(
-                doc, assets, overlay, node_id, req, budget, limits,
-            )?,
-        ))
-    }
-
-    pub(super) fn render_and_load_diff_rgba(
-        &self,
-        file: &str,
-        target: &str,
-        node_id: Option<&str>,
-        scale: f32,
-    ) -> DesignResult<DiffPixelInputs> {
-        let peeked = self.peek_manifest_under_fence()?;
-        let effective_budget =
-            RequestMemoryBudget::new(peeked.effective_limits.max_peak_request_bytes);
-        let fs = self.fs_for_limits(&peeked.effective_limits)?;
-        let req = RenderRequest {
-            scale,
-            ..RenderRequest::default()
-        };
-        // Drop compiled doc, asset blobs, and raster image before decoding PNGs for diffing.
-        let compiled = self.compile_fig_bytes_with_peeked(
-            file,
-            None,
-            None,
-            &effective_budget,
-            &peeked,
-            false,
-        )?;
-        let (artifact, rendered) = self.render_compiled_fig_to_png_payload_with_limits(
-            compiled,
-            node_id,
-            &req,
-            &effective_budget,
-            &peeked.effective_limits,
-        )?;
-        let (rgba_a, diagnostics) = self.decode_rendered_png_with_limits(
-            rendered,
-            &peeked.effective_limits,
-            &effective_budget,
-        )?;
-        let rgba_b =
-            read_and_decode_png_budgeted(&fs, target, &peeked.effective_limits, &effective_budget)?;
-        Ok(DiffPixelInputs {
-            artifact,
-            rgba_a,
-            rgba_b,
-            diagnostics,
-            effective_limits: peeked.effective_limits,
-            effective_budget,
-        })
-    }
-}
-
-impl RenderAndCompare for DesignEngine {
-    fn render_and_compare(&self, target: &ParityTarget) -> DesignResult<ParityReport> {
-        let (compiled_fig_path, compiled_fig_sha256, diagnostics, rgba_a, rgba_b, effective_budget) =
-            self.tx.with_read_lock(|| {
-                let peeked = self.peek_manifest_under_fence()?;
-                let existing_digests =
-                    self.collect_workspace_digests_with_limits(&peeked.effective_limits)?;
-                Self::verify_manifest_digest_against_peeked(&existing_digests, &peeked)?;
-                let effective_budget =
-                    RequestMemoryBudget::new(peeked.effective_limits.max_peak_request_bytes);
-                let fs = self.fs_for_limits(&peeked.effective_limits)?;
-                let target_png_rel = target
-                    .target_png
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .ok_or_else(|| {
-                        DesignError::InvalidParams(format!(
-                            "parity target `{}` requires `target_png`",
-                            target.name
-                        ))
-                    })?;
-                if !target.scale.is_finite() || target.scale <= 0.0 {
-                    return Err(DesignError::InvalidParams(format!(
-                        "parity target `{}`: invalid scale {}",
-                        target.name, target.scale
-                    )));
-                }
-                if !target.color_threshold.is_finite()
-                    || !(0.0..=1.0).contains(&target.color_threshold)
-                {
-                    return Err(DesignError::InvalidParams(format!(
-                        "parity target `{}`: invalid color_threshold {}",
-                        target.name, target.color_threshold
-                    )));
-                }
-
-                let req = RenderRequest {
-                    viewport: target.viewport.clone(),
-                    scale: target.scale,
-                    ..RenderRequest::default()
-                };
-
-                // Drop compiled doc, asset store, and raster surface before decoding PNGs for diffing.
-                let (compiled_fig_path, compiled_fig_sha256, rendered) =
-                    if is_fig_path(&target.source) {
-                        let (fig_bytes, fig_guard) = self.read_bytes_budgeted_with_limits(
-                            &target.source,
-                            peeked.effective_limits.max_fig_input_bytes,
-                            &peeked.effective_limits,
-                            &effective_budget,
-                        )?;
-                        let fig_sha = sha256_hex(&fig_bytes);
-                        let (doc, assets) = import_fig_with_budget_and_limits(
-                            &fig_bytes,
-                            &effective_budget,
-                            &peeked.effective_limits,
-                        )?;
-                        drop((fig_bytes, fig_guard));
-                        let raw_overlay = build_parity_overlay(
-                            &doc,
-                            target.mode.as_deref(),
-                            target.theme.as_deref(),
-                        )?;
-                        let (eff_overlay, _) = self.resolve_effective_overlay_with_limits(
-                            &doc,
-                            raw_overlay.as_ref(),
-                            &peeked.effective_limits,
-                        )?;
-                        let payload = self.render_doc_to_png_payload_with_limits(
-                            &doc,
-                            assets,
-                            eff_overlay.as_ref(),
-                            target.node_id.as_deref(),
-                            &req,
-                            &effective_budget,
-                            &peeked.effective_limits,
-                        )?;
-                        (Some(target.source.clone()), Some(fig_sha), payload)
-                    } else {
-                        let compiled = {
-                            let linked = self.load_and_link_with_peeked(
-                                &target.source,
-                                ParseMode::LosslessImport,
-                                Some(&effective_budget),
-                                &peeked,
-                            )?;
-                            let raw_overlay = build_parity_overlay(
-                                &linked.document,
-                                target.mode.as_deref(),
-                                target.theme.as_deref(),
-                            )?;
-                            let (eff_overlay, theme_sha256) = self
-                                .resolve_effective_overlay_with_limits(
-                                    &linked.document,
-                                    raw_overlay.as_ref(),
-                                    &peeked.effective_limits,
-                                )?;
-                            self.compile_linked_to_fig_bytes_with_limits(
-                                &linked,
-                                CompileFigOptions {
-                                    eff_overlay: eff_overlay.as_ref(),
-                                    theme_sha256: theme_sha256.as_deref(),
-                                    viewport: target.viewport.as_ref(),
-                                    precomputed_resolved: None,
-                                    persist_cache: true,
-                                },
-                                &effective_budget,
-                                &peeked.effective_limits,
-                            )?
-                        };
-                        let (artifact, payload) = self
-                            .render_compiled_fig_to_png_payload_with_limits(
-                                compiled,
-                                target.node_id.as_deref(),
-                                &req,
-                                &effective_budget,
-                                &peeked.effective_limits,
-                            )?;
-                        (Some(artifact.path), Some(artifact.sha256), payload)
-                    };
-
-                let (rgba_a, rendered_diags) = self.decode_rendered_png_with_limits(
-                    rendered,
-                    &peeked.effective_limits,
-                    &effective_budget,
-                )?;
-                let diagnostics = format_capability_diagnostics(&rendered_diags);
-
-                let rgba_b = read_and_decode_png_budgeted(
-                    &fs,
-                    target_png_rel,
-                    &peeked.effective_limits,
-                    &effective_budget,
-                )?;
-
-                Ok((
-                    compiled_fig_path,
-                    compiled_fig_sha256,
-                    diagnostics,
-                    rgba_a,
-                    rgba_b,
-                    effective_budget,
-                ))
-            })?;
-
-        let diff_opts = DiffOptions {
-            threshold: target.color_threshold,
-            ignore_aa: target.ignore_aa,
-            include_diff_image: false,
-        };
-        let report = diff_rgba_normalized(&rgba_a, &rgba_b, diff_opts, &effective_budget)?;
-
-        let ssim_ok = target.min_ssim <= SSIM_CHECK_DISABLED || report.ssim >= target.min_ssim;
-        let passed = report.diff_pct <= target.max_diff_pct && ssim_ok;
-
-        Ok(ParityReport {
-            target_name: target.name.clone(),
-            passed,
-            diff: Some(report),
-            compiled_fig_path,
-            compiled_fig_sha256,
-            diagnostics,
         })
     }
 }

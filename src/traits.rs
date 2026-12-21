@@ -1,11 +1,11 @@
 use std::collections::BTreeMap;
 
-use crate::error::DesignResult;
+use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     AkDesignDocument, AssetStore, CodeConnectEntry, CompiledFigArtifact, DiffOptions, FontFaceData,
     LayoutBox, McpToolResult, NodeId, OccurrenceId, ParityReport, ParityTarget, ParseMode,
-    ParsedModule, PixelDiffReport, PreparedRenderData, ResolvedView, RgbaImage, ShapedText,
-    TextData, TextMetrics, ThemeOverlay, VerifyDesignParams, ViewportSpec,
+    ParsedModule, PixelDiffReport, PreparedRenderData, RenderBackend, ResolvedView, RgbaImage,
+    ShapedText, TextData, TextMetrics, ThemeOverlay, VerifyDesignParams, ViewportSpec,
 };
 
 pub trait DesignParser: Send + Sync {
@@ -87,6 +87,20 @@ pub trait PixelComparator: Send + Sync {
 
 pub trait RenderAndCompare: Send + Sync {
     fn render_and_compare(&self, target: &ParityTarget) -> DesignResult<ParityReport>;
+
+    fn render_and_compare_with_backend(
+        &self,
+        target: &ParityTarget,
+        backend: RenderBackend,
+    ) -> DesignResult<ParityReport> {
+        if backend == RenderBackend::Gpu {
+            return Err(DesignError::UnsupportedFeature(
+                "GPU render backend is not supported by this RenderAndCompare implementation"
+                    .to_owned(),
+            ));
+        }
+        self.render_and_compare(target)
+    }
 }
 
 pub trait DesignService: Send + Sync {

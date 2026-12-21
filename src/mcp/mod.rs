@@ -1,11 +1,13 @@
 pub mod dispatch;
 pub mod schemas;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use dispatch::run_stdio_server;
 pub use dispatch::{
     JSONRPC_INTERNAL_ERROR, JSONRPC_INVALID_PARAMS, JSONRPC_INVALID_REQUEST,
     JSONRPC_METHOD_NOT_FOUND, JSONRPC_PARSE_ERROR, JsonRpcError, MCP_PROTOCOL_VERSION, McpServer,
     McpServerConfig, design_error_to_mcp_code, design_error_to_mcp_result, dispatch_grouped,
-    dispatch_tool_call, run_stdio_server, serve_stdio,
+    dispatch_tool_call, serve_stdio,
 };
 pub use schemas::{
     GROUPED_TOKEN_BUDGET, GROUPED_TOOL_NAME, GetCodeConnectMapArgs, GetDesignContextArgs,

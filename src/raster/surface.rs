@@ -8,10 +8,7 @@ use tiny_skia::{
 };
 
 use crate::error::{DesignError, DesignResult};
-use crate::ir::{
-    BlendMode, CapabilityDiagnostic, CornerRadii, EffectKind, NodeKind, NodeRecord, PaintKind,
-    RgbaImage, StrokeAlign,
-};
+use crate::ir::{CapabilityDiagnostic, EffectKind, NodeRecord, ResolvedRenderBackend, RgbaImage};
 use crate::layout::ResolvedOccurrence;
 use crate::limits::{
     MAX_IMAGE_DECODED_BYTES, MAX_RENDER_EDGE, MAX_RENDER_PIXELS, MemoryReservation,
@@ -19,7 +16,7 @@ use crate::limits::{
 };
 
 use super::effects::clamp_effect_sigma;
-use super::geometry::{build_node_path, build_rounded_rect_path};
+use super::geometry::build_node_path;
 use super::transforms::{
     compute_crop_bounds_from_world_ts, skia_to_transform2d, subtree_has_unbounded_ink,
 };
@@ -294,6 +291,7 @@ pub(super) fn finalize_raster_output(
     canvas_res: MemoryReservation,
     scale_applied: f32,
     diagnostics: Vec<CapabilityDiagnostic>,
+    backend_used: ResolvedRenderBackend,
     budget: &RequestMemoryBudget,
 ) -> DesignResult<RasterOutput> {
     let width = canvas.width();
@@ -313,6 +311,7 @@ pub(super) fn finalize_raster_output(
         png_sha256,
         scale_applied,
         diagnostics,
+        backend_used,
         budget_guard: crate::limits::ReservationHandle::from_reservation(png_res),
     })
 }
@@ -786,70 +785,5 @@ pub(super) fn inset_fill_path_for_opaque_inside_stroke(
     w: f32,
     h: f32,
 ) -> Option<Path> {
-    if !matches!(
-        node.kind,
-        NodeKind::Frame
-            | NodeKind::Rectangle
-            | NodeKind::RoundedRectangle
-            | NodeKind::Component
-            | NodeKind::ComponentSet
-            | NodeKind::Instance
-    ) || !w.is_finite()
-        || !h.is_finite()
-    {
-        return None;
-    }
-    let min_weight = node
-        .strokes
-        .iter()
-        .filter(|stroke| {
-            stroke.align == StrokeAlign::Inside
-                && stroke.paint.visible
-                && stroke.dash_pattern.is_empty()
-                && matches!(
-                    stroke.paint.blend_mode,
-                    BlendMode::Normal | BlendMode::PassThrough
-                )
-                && matches!(
-                    stroke.paint.kind,
-                    PaintKind::Solid { color, .. } if color.a * stroke.paint.opacity >= 0.999
-                )
-        })
-        .filter_map(|stroke| {
-            let mw = match node.stroke_weights {
-                Some(sw)
-                    if sw.top.is_finite()
-                        && sw.right.is_finite()
-                        && sw.bottom.is_finite()
-                        && sw.left.is_finite() =>
-                {
-                    sw.top.min(sw.right).min(sw.bottom).min(sw.left)
-                }
-                Some(_) => return None,
-                None => stroke.weight,
-            };
-            (mw.is_finite() && mw >= 0.5).then_some(mw)
-        })
-        .fold(0.0_f32, f32::max);
-    if min_weight < 0.5 {
-        return None;
-    }
-    let inset = (min_weight * 0.5).min(0.5);
-    if w <= 2.0 * inset || h <= 2.0 * inset {
-        return None;
-    }
-    let r = node.corner_radii;
-    let inset_radii = CornerRadii {
-        top_left: (r.top_left - inset).max(0.0),
-        top_right: (r.top_right - inset).max(0.0),
-        bottom_right: (r.bottom_right - inset).max(0.0),
-        bottom_left: (r.bottom_left - inset).max(0.0),
-    };
-    build_rounded_rect_path(
-        w - 2.0 * inset,
-        h - 2.0 * inset,
-        inset_radii,
-        node.corner_smoothing,
-    )
-    .and_then(|p| p.transform(Transform::from_translate(inset, inset)))
+    super::display_list::path_data::inset_fill_path_for_opaque_inside_stroke(node, w, h)
 }

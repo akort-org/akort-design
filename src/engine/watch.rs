@@ -219,6 +219,7 @@ impl WorkspaceWatcher {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn run_bounded<F, C>(
         &mut self,
         fs: &dyn WorkspaceFs,

@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use cosmic_text::{AttrsList, FontSystem, ShapeLine, ShapeWord, Shaping, fontdb};
 
 use crate::error::{DesignError, DesignResult};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::fixtures::{INTER_FONT_TTF, JETBRAINS_MONO_FONT_TTF};
 use crate::ir::{FontFaceData, ShapedText, TextCase, TextData, TextMetrics, TextStyle};
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
@@ -58,6 +59,7 @@ impl CosmicTextShaper {
         })
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn with_system_fonts() -> Self {
         let mut db = fontdb::Database::new();
         db.load_system_fonts();

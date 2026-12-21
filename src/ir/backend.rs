@@ -1,0 +1,175 @@
+use std::fmt;
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::DesignError;
+use crate::ir::code_connect::CapabilityDiagnostic;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RenderBackend {
+    #[default]
+    Cpu,
+    Auto,
+    Gpu,
+}
+
+impl RenderBackend {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cpu => "cpu",
+            Self::Auto => "auto",
+            Self::Gpu => "gpu",
+        }
+    }
+}
+
+impl fmt::Display for RenderBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for RenderBackend {
+    type Err = DesignError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let other = s.trim();
+        if other.eq_ignore_ascii_case("cpu") {
+            Ok(Self::Cpu)
+        } else if other.eq_ignore_ascii_case("auto") {
+            Ok(Self::Auto)
+        } else if other.eq_ignore_ascii_case("gpu") {
+            Ok(Self::Gpu)
+        } else {
+            Err(DesignError::InvalidParams(format!(
+                "invalid render backend `{other}`: expected `auto`, `cpu`, or `gpu`"
+            )))
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ResolvedRenderBackend {
+    #[default]
+    Cpu,
+    Gpu,
+}
+
+impl ResolvedRenderBackend {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cpu => "cpu",
+            Self::Gpu => "gpu",
+        }
+    }
+}
+
+impl fmt::Display for ResolvedRenderBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ResolvedRenderBackend {
+    type Err = DesignError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let other = s.trim();
+        if other.eq_ignore_ascii_case("cpu") {
+            Ok(Self::Cpu)
+        } else if other.eq_ignore_ascii_case("gpu") {
+            Ok(Self::Gpu)
+        } else {
+            Err(DesignError::InvalidParams(format!(
+                "invalid resolved render backend `{other}`: expected `cpu` or `gpu`"
+            )))
+        }
+    }
+}
+
+pub fn gpu_fallback_diag(reason: &str) -> CapabilityDiagnostic {
+    CapabilityDiagnostic {
+        code: "GpuFallbackToCpu".to_owned(),
+        node_id: None,
+        message: format!("GPU backend unavailable ({reason}); fell back to CPU"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_backend_defaults_displays_and_parses() {
+        assert_eq!(RenderBackend::default(), RenderBackend::Cpu);
+        for (variant, expected) in [
+            (RenderBackend::Cpu, "cpu"),
+            (RenderBackend::Auto, "auto"),
+            (RenderBackend::Gpu, "gpu"),
+        ] {
+            assert_eq!(variant.as_str(), expected);
+            assert_eq!(variant.to_string(), expected);
+            assert_eq!(RenderBackend::from_str(expected).unwrap(), variant);
+            assert_eq!(
+                RenderBackend::from_str(&format!("  {}  ", expected.to_ascii_uppercase())).unwrap(),
+                variant
+            );
+            let json = serde_json::to_string(&variant).unwrap();
+            assert_eq!(json, format!("\"{expected}\""));
+            let round_trip: RenderBackend = serde_json::from_str(&json).unwrap();
+            assert_eq!(round_trip, variant);
+        }
+        let err = RenderBackend::from_str("vulkan").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            DesignError::InvalidParams(
+                "invalid render backend `vulkan`: expected `auto`, `cpu`, or `gpu`".to_owned()
+            )
+            .to_string()
+        );
+    }
+
+    #[test]
+    fn resolved_render_backend_defaults_displays_and_parses() {
+        assert_eq!(ResolvedRenderBackend::default(), ResolvedRenderBackend::Cpu);
+        for (variant, expected) in [
+            (ResolvedRenderBackend::Cpu, "cpu"),
+            (ResolvedRenderBackend::Gpu, "gpu"),
+        ] {
+            assert_eq!(variant.as_str(), expected);
+            assert_eq!(variant.to_string(), expected);
+            assert_eq!(ResolvedRenderBackend::from_str(expected).unwrap(), variant);
+            assert_eq!(
+                ResolvedRenderBackend::from_str(&format!(" {} ", expected.to_ascii_uppercase()))
+                    .unwrap(),
+                variant
+            );
+            let json = serde_json::to_string(&variant).unwrap();
+            assert_eq!(json, format!("\"{expected}\""));
+            let round_trip: ResolvedRenderBackend = serde_json::from_str(&json).unwrap();
+            assert_eq!(round_trip, variant);
+        }
+        let err = ResolvedRenderBackend::from_str("auto").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            DesignError::InvalidParams(
+                "invalid resolved render backend `auto`: expected `cpu` or `gpu`".to_owned()
+            )
+            .to_string()
+        );
+    }
+
+    #[test]
+    fn gpu_fallback_diag_formats_expected_payload() {
+        let diag = gpu_fallback_diag("no adapter");
+        assert_eq!(diag.code, "GpuFallbackToCpu");
+        assert_eq!(diag.node_id, None);
+        assert_eq!(
+            diag.message,
+            "GPU backend unavailable (no adapter); fell back to CPU"
+        );
+    }
+}

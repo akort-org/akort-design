@@ -1,9 +1,11 @@
+pub mod display_list;
 pub mod paint;
 pub mod pixel_diff;
 pub mod svg_export;
 
 mod effects;
 mod geometry;
+pub(crate) mod halo;
 mod images;
 mod masks;
 mod node_render;
@@ -12,6 +14,7 @@ mod surface;
 mod text_render;
 mod transforms;
 
+pub use crate::ir::{RenderBackend, ResolvedRenderBackend, gpu_fallback_diag};
 pub use crate::limits::{MemoryReservation, RequestMemoryBudget};
 pub(crate) use geometry::{
     build_node_path, build_rounded_rect_path, build_vector_path, path_to_svg_d,
@@ -59,6 +62,7 @@ pub struct RasterOptions {
     pub max_edge: Option<u32>,
     pub background: Option<ColorRgba>,
     pub budget: RequestMemoryBudget,
+    pub backend: RenderBackend,
 }
 
 impl Default for RasterOptions {
@@ -68,6 +72,7 @@ impl Default for RasterOptions {
             max_edge: None,
             background: None,
             budget: RequestMemoryBudget::default(),
+            backend: RenderBackend::Cpu,
         }
     }
 }
@@ -79,7 +84,23 @@ pub struct RasterOutput {
     pub png_sha256: String,
     pub scale_applied: f32,
     pub diagnostics: Vec<CapabilityDiagnostic>,
+    pub backend_used: ResolvedRenderBackend,
     pub budget_guard: crate::limits::ReservationHandle,
+}
+
+fn resolve_render_backend(
+    backend: RenderBackend,
+) -> DesignResult<(ResolvedRenderBackend, Option<CapabilityDiagnostic>)> {
+    match backend {
+        RenderBackend::Cpu => Ok((ResolvedRenderBackend::Cpu, None)),
+        RenderBackend::Auto => Ok((
+            ResolvedRenderBackend::Cpu,
+            Some(gpu_fallback_diag("GPU backend not yet enabled")),
+        )),
+        RenderBackend::Gpu => Err(DesignError::UnsupportedFeature(
+            "GPU render backend is not yet enabled".to_owned(),
+        )),
+    }
 }
 
 #[derive(Debug)]
@@ -172,6 +193,7 @@ impl<'a> Rasterizer<'a> {
         node_id: &NodeId,
         opts: &RasterOptions,
     ) -> DesignResult<RasterOutput> {
+        let (backend_used, backend_diag) = resolve_render_backend(opts.backend)?;
         if let Some(page) = self.doc.pages.iter().find(|p| &p.id == node_id) {
             return self.render_page_inner(page, opts);
         }
@@ -185,6 +207,8 @@ impl<'a> Rasterizer<'a> {
             opts.background,
             opts,
             Some(&root_occ),
+            backend_used,
+            backend_diag,
             |session, surface, viewport_ts| {
                 let override_world_ts = viewport_ts.pre_concat(root_world_skia);
                 session.render_occurrence(
@@ -205,6 +229,7 @@ impl<'a> Rasterizer<'a> {
         page_id: &NodeId,
         opts: &RasterOptions,
     ) -> DesignResult<RasterOutput> {
+        let _ = resolve_render_backend(opts.backend)?;
         let page = self
             .doc
             .pages
@@ -223,6 +248,7 @@ impl<'a> Rasterizer<'a> {
     where
         F: FnMut(ArtboardRender) -> DesignResult<()>,
     {
+        let _ = resolve_render_backend(opts.backend)?;
         let page = self
             .doc
             .pages
@@ -257,6 +283,7 @@ impl<'a> Rasterizer<'a> {
         page: &PageMeta,
         opts: &RasterOptions,
     ) -> DesignResult<RasterOutput> {
+        let (backend_used, backend_diag) = resolve_render_backend(opts.backend)?;
         let crop_bounds = compute_page_crop_bounds(self.doc, self.resolved, page);
         let ordered: Vec<(OccurrenceId, NodeId)> = page
             .root_children
@@ -272,6 +299,8 @@ impl<'a> Rasterizer<'a> {
             opts.background.or(page.background),
             opts,
             Some(&ordered),
+            backend_used,
+            backend_diag,
             |session, surface, viewport_ts| {
                 session.render_children_with_masks(surface, &ordered, viewport_ts, None, None)
             },
@@ -796,4 +825,30 @@ fn utf16_offset_to_utf8(s: &str, u16_offset: usize) -> usize {
         u16_pos += ch.len_utf16();
     }
     s.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raster_options_defaults_to_cpu_backend() {
+        assert_eq!(RasterOptions::default().backend, RenderBackend::Cpu);
+    }
+
+    #[test]
+    fn resolve_render_backend_handles_all_variants() {
+        let (cpu_backend, cpu_diag) = resolve_render_backend(RenderBackend::Cpu).unwrap();
+        assert_eq!(cpu_backend, ResolvedRenderBackend::Cpu);
+        assert!(cpu_diag.is_none());
+
+        let (auto_backend, auto_diag) = resolve_render_backend(RenderBackend::Auto).unwrap();
+        assert_eq!(auto_backend, ResolvedRenderBackend::Cpu);
+        let diag = auto_diag.expect("auto backend should emit fallback diagnostic");
+        assert_eq!(diag.code, "GpuFallbackToCpu");
+        assert!(diag.node_id.is_none());
+
+        let gpu_err = resolve_render_backend(RenderBackend::Gpu).unwrap_err();
+        assert!(matches!(gpu_err, DesignError::UnsupportedFeature(_)));
+    }
 }

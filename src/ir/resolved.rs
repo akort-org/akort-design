@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::error::ErrorCode;
+use crate::ir::backend::ResolvedRenderBackend;
 use crate::ir::code_connect::{CapabilityDiagnostic, PixelDiffReport};
 use crate::ir::layout::{LayoutBox, ViewportSpec};
 use crate::ir::mcp::McpStructuredContent;
@@ -432,6 +433,8 @@ pub struct ParityReport {
     pub compiled_fig_path: Option<String>,
     pub compiled_fig_sha256: Option<String>,
     pub diagnostics: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend_used: Option<ResolvedRenderBackend>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

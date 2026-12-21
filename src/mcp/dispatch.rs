@@ -828,6 +828,7 @@ pub fn serve_stdio<R: BufRead, W: Write>(
     McpServer::new(service).serve_stdio(reader, writer)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn run_stdio_server(service: &dyn DesignService) -> io::Result<()> {
     let stdin = io::stdin();
     let stdout = io::stdout();

@@ -6,8 +6,8 @@ use crate::error::{DesignError, DesignResult, ParseDiagnostic};
 use crate::fs::{FileDigest, WorkspaceFs as _};
 use crate::ir::{
     AkDesignDocument, AssetStore, ColorRgba, CompiledFigArtifact, FilePrecondition, NodeId,
-    OccurrenceId, Paint, PaintKind, ParseMode, ResolvedView, SplitProject, ThemeOverlay,
-    VariableValue,
+    OccurrenceId, Paint, PaintKind, ParseMode, RenderBackend, ResolvedView, SplitProject,
+    ThemeOverlay, VariableValue,
 };
 use crate::kiwi::convert::import_fig_with_budget_and_limits;
 use crate::lang::AkDesignParser;
@@ -416,13 +416,12 @@ impl DesignEngine {
         &self,
         file: &str,
         node_id: Option<&str>,
-        render_png: bool,
+        render_backend: Option<RenderBackend>,
         budget: &RequestMemoryBudget,
         peeked: &PeekedManifestSnapshot,
     ) -> DesignResult<LoadedDocAndPng> {
         let limits = &peeked.effective_limits;
         let eff_budget = Self::effective_budget(Some(budget), limits);
-        let req = RenderRequest::default();
         if is_fig_path(file) {
             let existing_digests = self.collect_workspace_digests_with_limits(limits)?;
             Self::verify_manifest_digest_against_peeked(&existing_digests, peeked)?;
@@ -435,7 +434,11 @@ impl DesignEngine {
             let (doc, assets) = import_fig_with_budget_and_limits(&fig_bytes, &eff_budget, limits)?;
             drop((fig_bytes, fig_guard));
 
-            let png = if render_png {
+            let png = if let Some(backend) = render_backend {
+                let req = RenderRequest {
+                    backend,
+                    ..RenderRequest::default()
+                };
                 Some(self.render_doc_to_png_payload_with_limits(
                     &doc,
                     assets,
@@ -457,7 +460,11 @@ impl DesignEngine {
                 Some(&eff_budget),
                 peeked,
             )?;
-            let png = if render_png {
+            let png = if let Some(backend) = render_backend {
+                let req = RenderRequest {
+                    backend,
+                    ..RenderRequest::default()
+                };
                 let compiled = self.compile_linked_to_fig_bytes_with_limits(
                     &linked,
                     CompileFigOptions {

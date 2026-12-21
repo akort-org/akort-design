@@ -1,3 +1,4 @@
+pub mod backend;
 pub mod code_connect;
 pub mod hash;
 pub mod layout;
@@ -12,6 +13,7 @@ pub mod text;
 pub mod variable;
 pub mod wire_types;
 
+pub use backend::{RenderBackend, ResolvedRenderBackend, gpu_fallback_diag};
 pub use code_connect::*;
 pub use hash::{CanonicalJsonSerializer, sha256_canonical_json, try_sha256_canonical_json};
 pub use layout::*;

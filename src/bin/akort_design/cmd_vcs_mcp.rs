@@ -13,7 +13,8 @@ use akort_design::error::{DesignError, DesignResult};
 use akort_design::ir::{
     AkDesignDocument, AssetStore, DiffOptions, Effect, InstanceOverride, NodeId,
     OverrideValue as Ov, PageMeta, Paint, ParityReport, ParityTarget, ParseMode, PixelDiffReport,
-    SourceId, Stroke, TextRun, ThemeOverlay, VariableMode, VariableValue as Vv, normalize_f64,
+    RenderBackend, ResolvedRenderBackend, SourceId, Stroke, TextRun, ThemeOverlay, VariableMode,
+    VariableValue as Vv, normalize_f64,
 };
 use akort_design::kiwi::convert::{
     compile_fig_with_budget_and_limits, import_fig_with_budget_and_limits,
@@ -128,6 +129,13 @@ fn run_parity(cmd: &ParsedCmd) -> DesignResult<u8> {
         .map(str::parse)
         .transpose()?
         .unwrap_or_default();
+    let explicit_backend = cmd.opt_backend()?;
+    if engine_kind == ParityEngine::OpenPencil && explicit_backend.is_some() {
+        return Err(invalid_param(
+            "`--backend` is not supported with `--engine openpencil`",
+        ));
+    }
+    let backend = explicit_backend.unwrap_or(RenderBackend::Cpu);
     let ignore_aa = if cmd.has("--no-ignore-aa") {
         Some(false)
     } else {
@@ -146,6 +154,7 @@ fn run_parity(cmd: &ParsedCmd) -> DesignResult<u8> {
         min_ssim_override: cmd.opt_f64("--min-ssim")?,
         ignore_aa_override: ignore_aa,
         scale_override: cmd.opt_f32("--scale")?,
+        backend,
         fail_fast: cmd.has("--fail-fast"),
     };
 
@@ -162,6 +171,17 @@ fn run_parity(cmd: &ParsedCmd) -> DesignResult<u8> {
         println!("{}", report.to_json_pretty()?);
     } else {
         println!("{}", report.format_table());
+        let backends: BTreeSet<&str> = report
+            .results
+            .iter()
+            .filter_map(|r| r.report.backend_used.map(ResolvedRenderBackend::as_str))
+            .collect();
+        if !backends.is_empty() {
+            println!(
+                "Backend: {}",
+                backends.into_iter().collect::<Vec<_>>().join(", ")
+            );
+        }
         for result in &report.results {
             let mut seen = BTreeSet::new();
             for diag in &result.report.diagnostics {
@@ -478,6 +498,7 @@ fn finalize_compared_report(
         compiled_fig_path: None,
         compiled_fig_sha256: None,
         diagnostics,
+        backend_used: None,
     })
 }
 

@@ -5,7 +5,9 @@ use std::time::Duration;
 
 use akort_design::engine::{DesignEngine, RenderRequest, WatchConfig};
 use akort_design::error::DesignResult;
-use akort_design::ir::{DiffOptions, ParityTarget, ThemeOverlay, ViewportSpec};
+use akort_design::ir::{
+    DiffOptions, ParityTarget, RenderBackend, ResolvedRenderBackend, ThemeOverlay, ViewportSpec,
+};
 use akort_design::limits::RequestMemoryBudget;
 use akort_design::parity::{SSIM_CHECK_DISABLED, compare_png_bytes_with_budget};
 use akort_design::vcs::{format_diff_ansi, format_diff_markdown};
@@ -44,6 +46,13 @@ pub(super) fn run_render(cmd: &ParsedCmd) -> DesignResult<u8> {
         cmd.opt_f32("--scale")?.unwrap_or(1.0),
         cmd.opt_num("--max-edge")?,
     );
+    let explicit_backend = cmd.opt_backend()?;
+    if fmt == "svg" && explicit_backend.is_some() {
+        return Err(invalid_param(
+            "`--backend` is not supported for SVG render output",
+        ));
+    }
+    let backend = explicit_backend.unwrap_or(RenderBackend::Cpu);
     let direct = cmd.has("--direct");
     let is_fig = rel.to_ascii_lowercase().ends_with(".fig");
 
@@ -78,6 +87,7 @@ pub(super) fn run_render(cmd: &ParsedCmd) -> DesignResult<u8> {
                     viewport: c.viewport.clone(),
                     scale,
                     max_edge,
+                    backend,
                     out_p: out_p.as_deref(),
                     direct,
                     is_fig,
@@ -119,6 +129,7 @@ pub(super) fn run_render(cmd: &ParsedCmd) -> DesignResult<u8> {
             viewport: vp,
             scale,
             max_edge,
+            backend,
             out_p,
             direct,
             is_fig,
@@ -146,6 +157,7 @@ struct RenderOneArgs<'a> {
     viewport: Option<ViewportSpec>,
     scale: f32,
     max_edge: Option<u32>,
+    backend: RenderBackend,
     out_p: Option<&'a Path>,
     direct: bool,
     is_fig: bool,
@@ -191,6 +203,7 @@ fn render_one(engine: &DesignEngine, args: RenderOneArgs<'_>) -> DesignResult<Re
         scale: args.scale,
         max_edge: args.max_edge,
         background: None,
+        backend: args.backend,
     };
     let res = if args.direct {
         engine.render_direct(args.rel, args.node, &req)?
@@ -200,6 +213,7 @@ fn render_one(engine: &DesignEngine, args: RenderOneArgs<'_>) -> DesignResult<Re
     if let Some(p) = args.out_p {
         write_file_atomic(p, &res.output.png_bytes)?;
     }
+    let backend_used = res.backend_used();
     Ok(RenderOneOutput::Png(RenderPngOutput {
         file: args.rel.to_owned(),
         format: "png",
@@ -211,6 +225,7 @@ fn render_one(engine: &DesignEngine, args: RenderOneArgs<'_>) -> DesignResult<Re
         compiled_fig_sha256: res.artifact.sha256,
         cache_hit: res.artifact.cache_hit,
         direct: args.direct || args.is_fig,
+        backend_used,
         out: args.out_p.map(|p| p.to_string_lossy().into_owned()),
         diagnostics: res.output.diagnostics,
     }))
@@ -245,6 +260,7 @@ pub(super) fn run_diff(cmd: &ParsedCmd) -> DesignResult<u8> {
         include_diff_image: false,
     };
     let (node, visual) = (cmd.opt("--node"), cmd.has("--visual"));
+    let backend = cmd.opt_backend()?.unwrap_or(RenderBackend::Cpu);
 
     let mut result = if visual && cmd.theme.has_overrides() {
         let mut res = engine.diff(&base_rel, &head_rel, node, false, opts)?;
@@ -254,9 +270,22 @@ pub(super) fn run_diff(cmd: &ParsedCmd) -> DesignResult<u8> {
             scale: 1.0,
             max_edge: None,
             background: None,
+            backend,
         };
         let b_out = engine.render(&base_rel, node, &req)?.output;
-        let h_out = engine.render(&head_rel, node, &req)?.output;
+        let head_backend =
+            if backend == RenderBackend::Auto && b_out.backend_used == ResolvedRenderBackend::Cpu {
+                RenderBackend::Cpu
+            } else {
+                backend
+            };
+        let h_req = RenderRequest {
+            backend: head_backend,
+            ..req.clone()
+        };
+        let h_out = engine.render(&head_rel, node, &h_req)?.output;
+        res.backend_used = Some(b_out.backend_used);
+        res.backend_used_right = Some(h_out.backend_used);
         res.diagnostics.extend(b_out.diagnostics);
         res.diagnostics.extend(h_out.diagnostics);
         let budget = RequestMemoryBudget::new(engine.limits().max_peak_request_bytes);
@@ -285,7 +314,7 @@ pub(super) fn run_diff(cmd: &ParsedCmd) -> DesignResult<u8> {
         .diff;
         res
     } else {
-        engine.diff(&base_rel, &head_rel, node, visual, opts)?
+        engine.diff_with_backend(&base_rel, &head_rel, node, visual, opts, backend)?
     };
     if let Some(v) = &mut result.visual {
         v.diff_png = None;

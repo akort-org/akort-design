@@ -8,8 +8,8 @@ use crate::assets::png_budget;
 use crate::error::{DesignError, DesignResult};
 use crate::fs::WorkspaceFs;
 use crate::ir::{
-    DiffOptions, ParityManifest, ParityReport, ParityTarget, PixelDiffReport, RgbaImage,
-    normalize_f64,
+    DiffOptions, ParityManifest, ParityReport, ParityTarget, PixelDiffReport, RenderBackend,
+    RgbaImage, normalize_f64,
 };
 use crate::limits::{
     DesignLimits, MAX_IMAGE_DECODED_BYTES, MAX_IMAGE_EDGE, MAX_IMAGE_ENCODED_BYTES,
@@ -92,6 +92,8 @@ pub struct ParityRunOptions {
     pub ignore_aa_override: Option<bool>,
     #[serde(default)]
     pub scale_override: Option<f32>,
+    #[serde(default)]
+    pub backend: RenderBackend,
     #[serde(default)]
     pub fail_fast: bool,
 }
@@ -344,7 +346,7 @@ impl<'a> ParityRunner<'a> {
                 None
             };
 
-            let mut report = renderer.render_and_compare(&effective)?;
+            let mut report = renderer.render_and_compare_with_backend(&effective, opts.backend)?;
             if report.target_name.is_empty() {
                 report.target_name = effective.name.clone();
             } else if report.target_name != effective.name {
@@ -564,6 +566,7 @@ fn finalize_png_comparison(
         compiled_fig_path: None,
         compiled_fig_sha256: None,
         diagnostics,
+        backend_used: None,
     })
 }
 

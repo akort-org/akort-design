@@ -4,7 +4,7 @@ use std::str::FromStr;
 
 use akort_design::engine::DesignEngineConfig;
 use akort_design::error::{DesignError, DesignResult, ErrorCode};
-use akort_design::ir::{ThemeOverlay, ViewportSpec};
+use akort_design::ir::{RenderBackend, ThemeOverlay, ViewportSpec};
 use akort_design::limits::DesignLimits;
 use akort_design::parity::parse_size_spec;
 use akort_design::variables::parse_token_override_value;
@@ -179,6 +179,12 @@ impl ParsedCmd {
             })
             .transpose()
     }
+
+    pub fn opt_backend(&self) -> DesignResult<Option<RenderBackend>> {
+        self.opt("--backend")
+            .map(str::parse::<RenderBackend>)
+            .transpose()
+    }
 }
 
 // Tuple fields: (name, aliases, allow_theme, min_pos, max_pos, pos_hint, val_flags, bool_flags).
@@ -245,7 +251,7 @@ const SPECS: &[SpecRow] = &[
         1,
         1,
         "<file>",
-        "--node -f=--format --format -s=--scale --scale --max-edge -o=--out --out",
+        "--node -f=--format --format -s=--scale --scale --max-edge --backend -o=--out --out",
         "--direct",
     ),
     (
@@ -255,7 +261,7 @@ const SPECS: &[SpecRow] = &[
         2,
         2,
         "<base> <head>",
-        "--node --threshold --ignore-aa -f=--format --format",
+        "--node --threshold --ignore-aa -f=--format --format --backend",
         "--visual --no-ignore-aa",
     ),
     (
@@ -276,7 +282,7 @@ const SPECS: &[SpecRow] = &[
         0,
         1,
         "[manifest]",
-        "--manifest --engine --target --scale --max-diff-pct --threshold --color-threshold=--threshold --min-ssim --ignore-aa --openpencil-bin --font-dir --font-policy --timeout-secs",
+        "--manifest --engine --target --scale --max-diff-pct --threshold --color-threshold=--threshold --min-ssim --ignore-aa --openpencil-bin --font-dir --font-policy --timeout-secs --backend",
         "--fail-fast --no-ignore-aa",
     ),
     ("vcs textconv", "", false, 1, 1, "<path>", "", ""),
@@ -513,13 +519,15 @@ pub fn parse_args(raw: impl IntoIterator<Item = String>) -> DesignResult<CliActi
             ));
         }
     }
-    if spec_name == "diff"
-        && !bools.contains("--visual")
-        && (!theme.modes.is_empty() || theme.theme.is_some() || !theme.sets.is_empty())
-    {
-        return Err(invalid_param(
-            "`--mode`, `--theme`, and `--set` on `diff` require `--visual`",
-        ));
+    if spec_name == "diff" && !bools.contains("--visual") {
+        if !theme.modes.is_empty() || theme.theme.is_some() || !theme.sets.is_empty() {
+            return Err(invalid_param(
+                "`--mode`, `--theme`, and `--set` on `diff` require `--visual`",
+            ));
+        }
+        if vals.contains_key("--backend") {
+            return Err(invalid_param("`--backend` on `diff` requires `--visual`"));
+        }
     }
 
     Ok(CliAction::Run(Box::new(ParsedCmd {
@@ -610,13 +618,23 @@ pub fn print_error(err: &DesignError, json_mode: bool, is_mcp: bool) {
 
 pub fn usage_text(topic: Option<&str>) -> &'static str {
     match topic {
+        Some("render") => {
+            "Usage: akort-design render <file> [--node ID] [-f|--format png|svg] [-s|--scale N] [--max-edge PX] [--backend <auto|cpu|gpu>] [--direct] [-o|--out PATH]\n"
+        }
+        Some("diff") => {
+            "Usage: akort-design diff <base> <head> [--node ID] [--visual] [--backend <auto|cpu|gpu>] [--threshold N] [--ignore-aa BOOL|--no-ignore-aa] [-f|--format json|markdown|ansi]\n"
+        }
+        Some("parity") => {
+            "Usage: akort-design parity [manifest] [--engine rust|openpencil] [--backend <auto|cpu|gpu>] [--target NAME] [--scale N] [--max-diff-pct N] [--min-ssim N] [--fail-fast]\n"
+        }
         Some(t) if t.starts_with("vcs") => {
             "Usage: akort-design vcs <textconv|merge|recover|install-git-drivers> [options]\n"
         }
         _ => {
             "Usage: akort-design [--root DIR] [--json] [--large-file] <command> [options]\n\
 Commands: check, build|compile, import, sync-back, extract, tokens, fmt, lint,\n\
-          render|export, diff, watch, mcp, parity, vcs\n"
+          render|export, diff, watch, mcp, parity, vcs\n\
+Raster commands accept --backend <auto|cpu|gpu> (render PNG, diff --visual, parity --engine rust).\n"
         }
     }
 }

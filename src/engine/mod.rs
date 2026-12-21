@@ -7,6 +7,7 @@ mod compile;
 mod filter;
 mod load;
 mod mcp_service;
+mod render;
 
 pub use crate::assets::png_budget::decode_png_rgba_budgeted;
 pub use cache::{
@@ -38,8 +39,8 @@ use crate::error::{DesignError, DesignResult};
 use crate::fs::{FileDigest, JailedFs, WorkspaceFs as _};
 use crate::ir::{
     AkDesignDocument, AssetStore, CapabilityDiagnostic, ColorRgba, CompiledFigArtifact,
-    DiffOptions, DiffReport, ParseMode, PixelDiffReport, ResolvedView, RgbaImage, ThemeOverlay,
-    ViewportSpec,
+    DiffOptions, DiffReport, ParseMode, PixelDiffReport, RenderBackend, ResolvedRenderBackend,
+    ResolvedView, RgbaImage, ThemeOverlay, ViewportSpec,
 };
 use crate::lang::parse_source_with_limits;
 use crate::layout::TaffyLayoutEngine;
@@ -102,6 +103,8 @@ pub struct RenderRequest {
     pub scale: f32,
     pub max_edge: Option<u32>,
     pub background: Option<ColorRgba>,
+    #[serde(default)]
+    pub backend: RenderBackend,
 }
 
 impl Default for RenderRequest {
@@ -112,6 +115,7 @@ impl Default for RenderRequest {
             scale: 1.0,
             max_edge: None,
             background: None,
+            backend: RenderBackend::Cpu,
         }
     }
 }
@@ -122,12 +126,22 @@ pub struct RenderResult {
     pub output: RasterOutput,
 }
 
+impl RenderResult {
+    pub fn backend_used(&self) -> ResolvedRenderBackend {
+        self.output.backend_used
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DesignDiffResult {
     pub semantic: DiffReport,
     pub visual: Option<PixelDiffReport>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub diagnostics: Vec<CapabilityDiagnostic>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend_used: Option<ResolvedRenderBackend>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend_used_right: Option<ResolvedRenderBackend>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -195,6 +209,7 @@ struct CompileFigOptions<'a> {
 struct RenderedPngPayload {
     png_bytes: Vec<u8>,
     diagnostics: Vec<CapabilityDiagnostic>,
+    backend_used: ResolvedRenderBackend,
     png_guard: ReservationHandle,
 }
 
@@ -566,6 +581,7 @@ fn into_png_payload(output: RasterOutput) -> RenderedPngPayload {
     RenderedPngPayload {
         png_bytes: output.png_bytes,
         diagnostics: output.diagnostics,
+        backend_used: output.backend_used,
         png_guard: output.budget_guard,
     }
 }

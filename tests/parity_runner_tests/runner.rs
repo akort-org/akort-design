@@ -2,7 +2,7 @@ use std::str::FromStr;
 
 use akort_design::error::DesignError;
 use akort_design::fs::{JailedFs, WorkspaceFs};
-use akort_design::ir::{ParityManifest, ParityReport, PixelDiffReport};
+use akort_design::ir::{ParityManifest, ParityReport, PixelDiffReport, RenderBackend};
 use akort_design::limits::ReservationHandle;
 use akort_design::parity::{
     OpenPencilConfig, PARITY_MANIFEST_FILE, ParityEngine, ParityRunOptions, ParityRunner,
@@ -131,6 +131,7 @@ fn runner_hard_failures_on_invalid_inputs_and_bad_renderer_outputs() {
             target_name: "valid".to_owned(),
             passed: true,
             diff: None,
+            backend_used: None,
             ..Default::default()
         }),
     )]);
@@ -185,6 +186,7 @@ fn runner_hard_failures_on_invalid_inputs_and_bad_renderer_outputs() {
                 diff_png: None,
                 budget_guard: ReservationHandle::default(),
             }),
+            backend_used: None,
             ..Default::default()
         }),
     )]);
@@ -209,6 +211,7 @@ fn runner_hard_failures_on_invalid_inputs_and_bad_renderer_outputs() {
                 diff_png: None,
                 budget_guard: ReservationHandle::default(),
             }),
+            backend_used: None,
             ..Default::default()
         }),
     )]);
@@ -485,4 +488,37 @@ size = "8x8"
         from_path_suite.manifest_path.as_deref(),
         Some(PARITY_MANIFEST_FILE)
     );
+}
+
+#[test]
+fn runner_threads_backend_and_rejects_gpu_on_default_impl() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fs = JailedFs::new(dir.path()).expect("init JailedFs");
+    let png = make_solid_png(8, 8, [10, 20, 30, 255]);
+    fs.write_atomic("a.akdesign", b"design \"A\" version=1 {}\n")
+        .expect("write source");
+    fs.write_atomic("ref.png", &png).expect("write ref.png");
+    let manifest = single_manifest("backend-check", "a.akdesign", "ref.png", 8, 8);
+
+    assert_eq!(ParityRunOptions::default().backend, RenderBackend::Cpu);
+
+    let gpu_opts = ParityRunOptions {
+        backend: RenderBackend::Gpu,
+        ..Default::default()
+    };
+    let gpu_mock = single_diff_mock("backend-check", true, 8, 8, 0, 1.0, None);
+    assert!(matches!(
+        run_parity(&fs, &gpu_mock, &manifest, &gpu_opts),
+        Err(DesignError::UnsupportedFeature(_))
+    ));
+    assert!(gpu_mock.recorded_calls().is_empty());
+
+    let auto_opts = ParityRunOptions {
+        backend: RenderBackend::Auto,
+        ..Default::default()
+    };
+    let auto_mock = single_diff_mock("backend-check", true, 8, 8, 0, 1.0, None);
+    let suite = run_parity(&fs, &auto_mock, &manifest, &auto_opts).expect("auto delegates");
+    assert!(suite.passed);
+    assert_eq!(auto_mock.recorded_calls(), vec!["backend-check".to_owned()]);
 }

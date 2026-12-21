@@ -3,7 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use akort_design::engine::{CommitReport, WatchTickResult};
 use akort_design::error::{DesignError, DesignResult};
 use akort_design::ir::{
-    CapabilityDiagnostic, CompiledFigArtifact, LintFixPlan, LintIssue, ViewportSpec,
+    CapabilityDiagnostic, CompiledFigArtifact, LintFixPlan, LintIssue, ResolvedRenderBackend,
+    ViewportSpec,
 };
 use akort_design::lint::LintReport;
 use serde::Serialize;
@@ -119,6 +120,7 @@ pub(super) struct RenderPngOutput {
     pub(super) cache_hit: bool,
     #[serde(skip_serializing_if = "is_false")]
     pub(super) direct: bool,
+    pub(super) backend_used: ResolvedRenderBackend,
     pub(super) out: Option<String>,
     pub(super) diagnostics: Vec<CapabilityDiagnostic>,
 }

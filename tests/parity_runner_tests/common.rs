@@ -179,6 +179,7 @@ pub(crate) fn mock_diff_report(
         compiled_fig_path: Some(format!(".akort/cache/{name}.fig")),
         compiled_fig_sha256: Some("a".repeat(64)),
         diagnostics: Vec::new(),
+        backend_used: None,
     }
 }
 

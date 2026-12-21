@@ -7,7 +7,8 @@ use crate::ir::{
     McpMatrixSweepCell, McpMetadataContent, McpOverlapAnalysis, McpScreenshotContent,
     McpStructuredContent, McpToolResult, McpVerifyDiffDesignContent, McpVerifyDiffPixelsContent,
     McpVerifyLintContent, McpVerifyLintMatrixContent, McpVerifyOverlapsContent,
-    McpVerifyOverlapsMatrixContent, ParseMode, ThemeOverlay, VerifyDesignParams, ViewportSpec,
+    McpVerifyOverlapsMatrixContent, ParseMode, RenderBackend, ThemeOverlay, VerifyDesignParams,
+    ViewportSpec,
 };
 use crate::limits::RequestMemoryBudget;
 use crate::lint::rules::detect_overlaps_scoped_with_limits;
@@ -591,6 +592,7 @@ impl DesignService for DesignEngine {
             scale: scale.unwrap_or(1.0),
             max_edge,
             background: None,
+            backend: RenderBackend::Cpu,
         };
         let (compiled, effective_limits, effective_budget) = self.tx.with_read_lock(|| {
             let peek = self.peek_manifest_under_fence()?;

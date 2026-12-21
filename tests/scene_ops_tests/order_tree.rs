@@ -704,3 +704,86 @@ fn validate_tree_and_expand_with_limits_honor_custom_limits() {
         ids.len()
     );
 }
+
+#[test]
+fn expand_handles_large_file_depth_limit_on_2mb_stack() {
+    let build_chain = |node_count: usize| {
+        let page_id = NodeId::new("page-1");
+        let mut doc = AkDesignDocument {
+            name: "DeepChain".to_owned(),
+            pages: vec![PageMeta {
+                id: page_id.clone(),
+                name: "Main".to_owned(),
+                background: None,
+                root_children: vec![NodeId::new("d-0")],
+            }],
+            ..AkDesignDocument::default()
+        };
+        for i in 0..node_count {
+            let id = format!("d-{i}");
+            let mut node = make_node(&id, NodeKind::Frame, &id);
+            node.parent = if i == 0 {
+                Some(page_id.clone())
+            } else {
+                Some(NodeId::new(format!("d-{}", i - 1)))
+            };
+            if i + 1 < node_count {
+                node.children = vec![NodeId::new(format!("d-{}", i + 1))];
+            }
+            doc.nodes.insert(node.id.clone(), node);
+        }
+        doc
+    };
+
+    let large = DesignLimits::large_file();
+    let max_depth = large.max_ast_depth;
+    let at_limit_doc = build_chain(max_depth + 1);
+    let over_limit_doc = build_chain(max_depth + 2);
+    let deepest_occ = OccurrenceId::new(
+        (0..=max_depth)
+            .map(|i| format!("d-{i}"))
+            .collect::<Vec<_>>()
+            .join("/"),
+    );
+
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || {
+            let page_id = NodeId::new("page-1");
+            let root_id = NodeId::new("d-0");
+            let root_occ = OccurrenceId::new("d-0");
+            let first_child_occ = OccurrenceId::new("d-0/d-1");
+
+            let scene = expand_scene_with_limits(&at_limit_doc, &page_id, &large)
+                .expect("expand_scene at large_file depth ceiling");
+            assert_eq!(scene.len(), max_depth + 1);
+            assert!(scene.contains_key(&deepest_occ));
+            assert_eq!(scene[&root_occ].children, vec![first_child_occ.clone()]);
+
+            let subtree = expand_subtree_with_limits(&at_limit_doc, &root_id, &large)
+                .expect("expand_subtree at large_file depth ceiling");
+            assert_eq!(subtree.len(), max_depth + 1);
+            assert!(subtree.contains_key(&deepest_occ));
+            assert_eq!(subtree[&root_occ].children, vec![first_child_occ]);
+
+            assert!(matches!(
+                expand_scene_with_limits(&over_limit_doc, &page_id, &large),
+                Err(DesignError::LimitExceeded {
+                    limit: "MAX_AST_DEPTH",
+                    actual,
+                    max,
+                }) if actual == (max_depth + 1) as u64 && max == max_depth as u64
+            ));
+            assert!(matches!(
+                expand_subtree_with_limits(&over_limit_doc, &root_id, &large),
+                Err(DesignError::LimitExceeded {
+                    limit: "MAX_AST_DEPTH",
+                    actual,
+                    max,
+                }) if actual == (max_depth + 1) as u64 && max == max_depth as u64
+            ));
+        })
+        .expect("spawn 2MB worker thread")
+        .join()
+        .expect("2MB worker thread failed");
+}

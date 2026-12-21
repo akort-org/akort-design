@@ -317,6 +317,7 @@ pub fn resolve_document_bindings_with_limits(
     overlay: Option<&ThemeOverlay>,
     limits: &DesignLimits,
 ) -> DesignResult<(ResolvedTokens, ResolvedBindings)> {
+    let limits = limits.clamped_to_hard_ceilings();
     let ctx = ResolveCtx::new(doc, overlay)?;
     let global_modes = build_global_active_modes(doc, overlay)?;
     let parent_map = build_parent_map(doc);

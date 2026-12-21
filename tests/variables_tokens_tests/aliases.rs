@@ -6,7 +6,7 @@ use akort_design::ir::{
     SharedStyle, SharedStyleKind, Stroke, TextData, TextStyle, ThemeOverlay, VariableBindings,
     VariableType, VariableValue,
 };
-use akort_design::limits::{DEFAULT_MAX_MATRIX, DesignLimits};
+use akort_design::limits::{DEFAULT_MAX_MATRIX, DesignLimits, HARD_MAX_NODES};
 use akort_design::variables::resolve::resolve_document_bindings_with_limits;
 use akort_design::variables::{
     MAX_ALIAS_HOPS, effective_modes_for_node, enumerate_mode_matrices, get_variable_defs,
@@ -688,5 +688,90 @@ fn resolve_document_bindings_with_limits_respects_custom_max_nodes() {
     assert!(
         !capped_bindings.node_values.contains_key(&inner_label_occ),
         "max_nodes=1 must stop before deep inner label"
+    );
+
+    let zero_limits = DesignLimits {
+        max_nodes: 0,
+        ..DesignLimits::default()
+    };
+    let (zero_tokens, zero_bindings) =
+        resolve_document_bindings_with_limits(&doc, None, &zero_limits)
+            .expect("bindings with max_nodes=0 clamp to 1");
+    assert_eq!(zero_tokens, capped_tokens);
+    assert_eq!(zero_bindings, capped_bindings);
+
+    // Upper ceiling check: 17-level binary component DAG has 2^18 - 1 = 262,143 visits
+    // (> HARD_MAX_NODES = 100,000), proving `usize::MAX` clamps to `HARD_MAX_NODES`.
+    let mut dag_doc = AkDesignDocument::default();
+    let (col_k, col) = make_collection(
+        "Theme",
+        "light",
+        vec![("light", "Light")],
+        vec![make_var(
+            "bg",
+            VariableType::Color,
+            vec![("light", VariableValue::Color(hex("#112233")))],
+            None,
+        )],
+    );
+    dag_doc.collections.insert(col_k, col);
+    for level in 0..=17usize {
+        let comp_id = NodeId::new(format!("c{level}"));
+        let mut comp = NodeRecord {
+            id: comp_id.clone(),
+            kind: NodeKind::Component,
+            name: format!("C{level}"),
+            ..NodeRecord::default()
+        };
+        if level < 17 {
+            for branch in ['a', 'b'] {
+                let child_id = NodeId::new(format!("i{level}{branch}"));
+                let child = NodeRecord {
+                    id: child_id.clone(),
+                    kind: NodeKind::Instance,
+                    name: "I".to_owned(),
+                    component_id: Some(NodeId::new(format!("c{}", level + 1))),
+                    ..NodeRecord::default()
+                };
+                comp.children.push(child_id.clone());
+                dag_doc.nodes.insert(child_id, child);
+            }
+        } else {
+            comp.variable_bindings
+                .fields
+                .insert("fills[0].color".to_owned(), "$Theme.bg".to_owned());
+        }
+        dag_doc.nodes.insert(comp_id, comp);
+    }
+    let root_inst = NodeRecord {
+        id: NodeId::new("root.inst"),
+        kind: NodeKind::Instance,
+        name: "Root".to_owned(),
+        component_id: Some(NodeId::new("c0")),
+        ..NodeRecord::default()
+    };
+    dag_doc.nodes.insert(root_inst.id.clone(), root_inst);
+
+    let hard_limits = DesignLimits {
+        max_nodes: HARD_MAX_NODES,
+        ..DesignLimits::default()
+    };
+    let over_limits = DesignLimits {
+        max_nodes: usize::MAX,
+        ..DesignLimits::default()
+    };
+    let (_, hard_bindings) = resolve_document_bindings_with_limits(&dag_doc, None, &hard_limits)
+        .expect("bindings at HARD_MAX_NODES");
+    let (_, over_bindings) = resolve_document_bindings_with_limits(&dag_doc, None, &over_limits)
+        .expect("bindings above HARD_MAX_NODES must clamp");
+    assert_eq!(over_bindings, hard_bindings);
+    let root_leaf_count = over_bindings
+        .node_values
+        .keys()
+        .filter(|occ| occ.as_str().starts_with("root.inst/"))
+        .count();
+    assert!(
+        root_leaf_count > 0 && root_leaf_count < (1usize << 17),
+        "clamped traversal must stop at HARD_MAX_NODES, got {root_leaf_count} leaves"
     );
 }

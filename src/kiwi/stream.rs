@@ -6,10 +6,12 @@ use flate2::bufread::DeflateDecoder;
 use crate::error::{DesignError, DesignResult};
 use crate::ir::hash::sha256_hex;
 use crate::ir::{CompactWireStore, WireBlobSlice, WireByteRange, WireGuid, WireNodeSlice};
+use crate::kiwi::schema_table::message_codec::{
+    encode_message_strict_with_budget, encode_message_with_budget,
+};
 use crate::kiwi::schema_table::{
     KiwiDef, KiwiDefKind, KiwiField, KiwiFieldType, KiwiSchema, KiwiValue, MAX_KIWI_DEPTH,
-    decode_message_with_limits, encode_message, encode_message_strict,
-    transcode_value_between_schemas,
+    decode_message_with_limits, transcode_value_between_schemas,
 };
 use crate::kiwi::wire::{
     ByteReader, ByteWriter, DEFLATE_INFLATE_SCRATCH_BYTES, compress_raw_deflate_into_reservation,
@@ -39,7 +41,8 @@ pub struct WireStoreReader {
 
 #[path = "stream_splicer.rs"]
 mod splicer;
-pub use splicer::WireMessageSplicer;
+pub use splicer::{WireMessageSplicer, rewrite_kiwi_blob_indices};
+use splicer::{collect_ordered_slices, insert_blob_hash_budgeted};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WireComposeResult {
@@ -131,6 +134,32 @@ fn reserve_buf(
         reserve_additional(b, res, buf.capacity() - target)?;
     }
     Ok(())
+}
+
+fn reserve_btree_entry(
+    is_empty: bool,
+    extra: usize,
+    b: &RequestMemoryBudget,
+    res: &mut MemoryReservation,
+) -> DesignResult<()> {
+    let base = if is_empty {
+        BTREE_FIRST_LEAF_BYTES.saturating_add(BTREE_ENTRY_OVERHEAD_BYTES)
+    } else {
+        BTREE_ENTRY_OVERHEAD_BYTES
+    };
+    reserve_additional(b, res, base.saturating_add(extra))
+}
+
+fn check_node_limit(actual: usize, limits: &DesignLimits) -> DesignResult<()> {
+    if actual > limits.max_node_changes {
+        Err(limit_err(
+            "MAX_NODE_CHANGES",
+            actual as u64,
+            limits.max_node_changes as u64,
+        ))
+    } else {
+        Ok(())
+    }
 }
 
 fn walk_def_fields<F>(def: &KiwiDef, r: &mut ByteReader<'_>, mut f: F) -> DesignResult<()>
@@ -374,14 +403,7 @@ pub fn scan_message_wire(
                 }
             });
             let len = r.read_var_uint()? as usize;
-            let proj = total_node_changes.saturating_add(len);
-            if proj > limits.max_node_changes {
-                return Err(limit_err(
-                    "MAX_NODE_CHANGES",
-                    proj as u64,
-                    limits.max_node_changes as u64,
-                ));
-            }
+            check_node_limit(total_node_changes.saturating_add(len), limits)?;
             if len > r.remaining() {
                 return Err(codec(format!(
                     "`nodeChanges` len {len} > remaining {}",
@@ -394,11 +416,8 @@ pub fn scan_message_wire(
                 let range = WireByteRange::new(start as u32, (r.offset() - start) as u32);
                 let order =
                     u32::try_from(total_node_changes).map_err(|_| codec("node index overflow"))?;
-                if node_slices.is_empty() {
-                    reserve_additional(budget, &mut res, BTREE_FIRST_LEAF_BYTES)?;
-                }
                 if !node_slices.contains_key(&guid) {
-                    reserve_additional(budget, &mut res, BTREE_ENTRY_OVERHEAD_BYTES)?;
+                    reserve_btree_entry(node_slices.is_empty(), 0, budget, &mut res)?;
                 }
                 push_vec_budgeted(
                     node_slices.entry(guid).or_default(),
@@ -692,28 +711,6 @@ impl WireStoreReader {
     }
 }
 
-fn rewrite_kiwi_blob_indices(value: &mut KiwiValue, remap: &BTreeMap<u32, u32>) {
-    match value {
-        KiwiValue::Object(map) => {
-            for (k, v) in map.iter_mut() {
-                if k == "commandsBlob" || k == "vectorNetworkBlob" {
-                    if let Some(idx) = v.as_u32()
-                        && let Some(&mapped) = remap.get(&idx)
-                    {
-                        *v = KiwiValue::Uint(mapped);
-                    }
-                } else {
-                    rewrite_kiwi_blob_indices(v, remap);
-                }
-            }
-        }
-        KiwiValue::Array(items) => items
-            .iter_mut()
-            .for_each(|i| rewrite_kiwi_blob_indices(i, remap)),
-        _ => {}
-    }
-}
-
 pub fn compose_wire_stores(
     dst_schema: &KiwiSchema,
     dst: &mut CompactWireStore,
@@ -729,14 +726,16 @@ pub fn compose_wire_stores(
     if dst.is_empty() && same_schema {
         drop(WireStoreReader::open(src, budget, limits)?);
         let appended_nodes: usize = src.node_slices.values().map(Vec::len).sum();
-        if appended_nodes > limits.max_node_changes {
-            return Err(limit_err(
-                "MAX_NODE_CHANGES",
-                appended_nodes as u64,
-                limits.max_node_changes as u64,
-            ));
+        check_node_limit(appended_nodes, limits)?;
+        let mut clone_res = budget.try_reserve(src.estimated_heap_bytes())?;
+        let cloned = src.clone();
+        let actual = cloned.estimated_heap_bytes();
+        let reserved = clone_res.bytes();
+        if actual > reserved {
+            reserve_additional(budget, &mut clone_res, actual - reserved)?;
         }
-        *dst = src.clone();
+        *dst = cloned;
+        drop(clone_res);
         return Ok(WireComposeResult {
             blob_index_remap: BTreeMap::new(),
             appended_nodes,
@@ -748,66 +747,117 @@ pub fn compose_wire_stores(
     for &r in &dst.header_field_ranges {
         splicer.push_header_field_raw(dst_reader.slice(r)?)?;
     }
-    let (mut blob_by_hash, mut blob_index_remap) = (BTreeMap::new(), BTreeMap::new());
+    let (mut blob_by_hash, mut blob_index_remap) =
+        (BTreeMap::<String, u32>::new(), BTreeMap::<u32, u32>::new());
+    let (mut hash_res, mut remap_res) = (budget.try_reserve(0)?, budget.try_reserve(0)?);
     for (idx, b) in dst.blob_slices.iter().enumerate() {
         let idx_u32 = u32::try_from(idx).map_err(|_| codec("dst blob index overflow"))?;
-        splicer.push_blob_entry_raw(dst_reader.slice(b.entry_range)?)?;
-        blob_by_hash
-            .entry(sha256_hex(dst_reader.slice(b.payload_range)?))
-            .or_insert(idx_u32);
+        let entry = dst_reader.slice(b.entry_range)?;
+        splicer.push_blob_entry_raw(entry)?;
+        insert_blob_hash_budgeted(
+            &mut blob_by_hash,
+            sha256_hex(entry),
+            idx_u32,
+            budget,
+            &mut hash_res,
+        )?;
     }
     for (sidx, b) in src.blob_slices.iter().enumerate() {
         let su32 = u32::try_from(sidx).map_err(|_| codec("src blob index overflow"))?;
-        let payload = src_reader.slice(b.payload_range)?;
-        let digest = sha256_hex(payload);
+        let src_entry = src_reader.slice(b.entry_range)?;
+        let (encoded_owned, enc_res) = if same_schema {
+            (None, None)
+        } else {
+            let (bval, bres) =
+                decode_message_with_limits(src_schema, "Blob", src_entry, budget, limits)?;
+            let tres = budget.try_reserve(bres.bytes())?;
+            let transcoded =
+                transcode_value_between_schemas(src_schema, dst_schema, "Blob", &bval)?;
+            drop((bval, bres));
+            let (enc, eres) =
+                encode_message_strict_with_budget(dst_schema, "Blob", &transcoded, budget)?;
+            drop((transcoded, tres));
+            (Some(enc), Some(eres))
+        };
+        let entry_bytes = encoded_owned.as_deref().unwrap_or(src_entry);
+        let digest = sha256_hex(entry_bytes);
         let didx = if let Some(&existing) = blob_by_hash.get(&digest) {
             existing
         } else {
-            let assigned = if same_schema {
-                let i = splicer.blob_count();
-                splicer.push_blob_entry_raw(src_reader.slice(b.entry_range)?)?;
-                i
-            } else {
-                splicer.push_blob_payload(dst_schema, payload)?
-            };
-            blob_by_hash.insert(digest, assigned);
+            let assigned = splicer.blob_count();
+            splicer.push_blob_entry_raw(entry_bytes)?;
+            insert_blob_hash_budgeted(&mut blob_by_hash, digest, assigned, budget, &mut hash_res)?;
             assigned
         };
+        drop((encoded_owned, enc_res));
         if su32 != didx {
+            if !blob_index_remap.contains_key(&su32) {
+                reserve_btree_entry(
+                    blob_index_remap.is_empty(),
+                    std::mem::size_of::<(u32, u32)>(),
+                    budget,
+                    &mut remap_res,
+                )?;
+            }
             blob_index_remap.insert(su32, didx);
         }
     }
-    let mut dst_ordered: Vec<_> = dst.node_slices.values().flatten().copied().collect();
-    dst_ordered.sort_by_key(|s| s.record_order);
-    for s in dst_ordered {
-        splicer.push_node_change_raw(dst_reader.slice(s.range)?)?;
-    }
-    let mut src_ordered: Vec<_> = src
+    drop((blob_by_hash, hash_res));
+    let dst_total: usize = dst.node_slices.values().map(Vec::len).sum();
+    let src_total: usize = src
         .node_slices
         .iter()
         .filter(|(g, _)| !dst.node_slices.contains_key(*g))
-        .flat_map(|(_, v)| v.iter().copied())
-        .collect();
-    src_ordered.sort_by_key(|s| s.record_order);
+        .map(|(_, v)| v.len())
+        .sum();
+    check_node_limit(dst_total.saturating_add(src_total), limits)?;
+    let (dst_ordered, dst_ord_res) =
+        collect_ordered_slices(dst.node_slices.values().flatten(), dst_total, budget)?;
+    for s in dst_ordered {
+        splicer.push_node_change_raw(dst_reader.slice(s.range)?)?;
+    }
+    drop((dst_ord_res, dst_reader));
+    let (src_ordered, src_ord_res) = collect_ordered_slices(
+        src.node_slices
+            .iter()
+            .filter(|(g, _)| !dst.node_slices.contains_key(*g))
+            .flat_map(|(_, v)| v.iter()),
+        src_total,
+        budget,
+    )?;
     let appended_nodes = src_ordered.len();
     for s in src_ordered {
         if same_schema && blob_index_remap.is_empty() {
             splicer.push_node_change_raw(src_reader.slice(s.range)?)?;
         } else {
             let (mut val, dres) = src_reader.decode_node_slice(src_schema, s, budget, limits)?;
-            if !blob_index_remap.is_empty() {
-                rewrite_kiwi_blob_indices(&mut val, &blob_index_remap);
+            let changed = if !blob_index_remap.is_empty() {
+                rewrite_kiwi_blob_indices(src_schema, "NodeChange", &mut val, &blob_index_remap)?
+            } else {
+                false
+            };
+            if same_schema {
+                if changed {
+                    splicer.push_node_change_value(dst_schema, &val)?;
+                    drop((val, dres));
+                } else {
+                    drop((val, dres));
+                    splicer.push_node_change_raw(src_reader.slice(s.range)?)?;
+                }
+            } else {
+                let tres = budget.try_reserve(dres.bytes())?;
+                let transcoded =
+                    transcode_value_between_schemas(src_schema, dst_schema, "NodeChange", &val)?;
+                drop((val, dres));
+                splicer.push_node_change_strict(dst_schema, &transcoded)?;
+                drop((transcoded, tres));
             }
-            if !same_schema {
-                val = transcode_value_between_schemas(src_schema, dst_schema, "NodeChange", &val)
-                    .map_err(|e| codec(format!("NodeChange transcode failed: {e}")))?;
-            }
-            splicer.push_node_change_strict(dst_schema, &val)?;
-            drop((val, dres));
         }
     }
-    drop((dst_reader, src_reader, blob_by_hash));
-    *dst = splicer.finish_compact_store(dst_schema, limits)?.0;
+    drop((src_ord_res, src_reader));
+    let (built, built_res) = splicer.finish_compact_store(dst_schema, limits)?;
+    *dst = built;
+    drop((built_res, remap_res));
     Ok(WireComposeResult {
         blob_index_remap,
         appended_nodes,

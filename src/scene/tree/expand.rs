@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
@@ -12,37 +13,41 @@ use super::query::{
     select_component_variant, slot_anchor_override_info,
 };
 
-#[derive(Clone, Copy)]
-struct ExpandScope<'a> {
-    parent_occ: Option<&'a OccurrenceId>,
-    rel_prefix: &'a str,
-    source_rel_prefix: &'a str,
-    overrides: &'a [ScopedOverride],
+#[derive(Clone)]
+struct ExpandScope {
+    parent_occ: Option<OccurrenceId>,
+    rel_prefix: Rc<str>,
+    source_rel_prefix: Rc<str>,
+    overrides: Rc<[ScopedOverride]>,
     instance_depth: usize,
     tree_depth: usize,
-    origin_component: Option<&'a NodeId>,
-    slot_fills: Option<&'a BTreeMap<String, Vec<NodeId>>>,
-    outer_overrides: &'a [ScopedOverride],
-    outer_origin_component: Option<&'a NodeId>,
-    outer_rel_prefix: &'a str,
-    outer_source_rel_prefix: &'a str,
+    origin_component: Option<NodeId>,
+    slot_fills: Option<Rc<BTreeMap<String, Vec<NodeId>>>>,
+    consumed_idx: usize,
+    outer_overrides: Rc<[ScopedOverride]>,
+    outer_origin_component: Option<NodeId>,
+    outer_rel_prefix: Rc<str>,
+    outer_source_rel_prefix: Rc<str>,
 }
 
-impl ExpandScope<'static> {
+impl ExpandScope {
     fn root() -> Self {
+        let empty_str: Rc<str> = Rc::from("");
+        let empty_overrides: Rc<[ScopedOverride]> = Rc::from(Vec::new());
         Self {
             parent_occ: None,
-            rel_prefix: "",
-            source_rel_prefix: "",
-            overrides: &[],
+            rel_prefix: Rc::clone(&empty_str),
+            source_rel_prefix: Rc::clone(&empty_str),
+            overrides: Rc::clone(&empty_overrides),
             instance_depth: 0,
             tree_depth: 0,
             origin_component: None,
             slot_fills: None,
-            outer_overrides: &[],
+            consumed_idx: 0,
+            outer_overrides: empty_overrides,
             outer_origin_component: None,
-            outer_rel_prefix: "",
-            outer_source_rel_prefix: "",
+            outer_rel_prefix: Rc::clone(&empty_str),
+            outer_source_rel_prefix: empty_str,
         }
     }
 }
@@ -52,9 +57,268 @@ struct InstanceExpandInput<'a> {
     effective_inst: NodeRecord,
     fills_overridden: bool,
     occ_id: OccurrenceId,
-    rel_path: &'a str,
-    source_rel_path: &'a str,
+    rel_path: Rc<str>,
+    source_rel_path: Rc<str>,
     comp_ref: &'a NodeId,
+}
+
+enum ChildrenStep {
+    ChildAnchors,
+    ChildNode,
+    TrailingAnchors,
+}
+
+enum ContainerKind<'a> {
+    Node {
+        node_id: NodeId,
+    },
+    InstanceBody {
+        inst_node: &'a NodeRecord,
+        fill_scope: ExpandScope,
+    },
+}
+
+struct ContainerFrame<'a> {
+    occ_id: OccurrenceId,
+    container: &'a NodeRecord,
+    child_scope: ExpandScope,
+    child_occs: Vec<OccurrenceId>,
+    replaced_slots_here: BTreeSet<String>,
+    slot_anchors: Vec<(&'a str, &'a str, usize)>,
+    child_idx: usize,
+    anchor_idx: usize,
+    step: ChildrenStep,
+    kind: ContainerKind<'a>,
+}
+
+struct SlotFillFrame {
+    fills: Rc<BTreeMap<String, Vec<NodeId>>>,
+    slot_name: String,
+    next_idx: usize,
+    fill_scope: ExpandScope,
+    popped_comp: Option<NodeId>,
+    collected: Vec<OccurrenceId>,
+}
+
+struct InstanceFallbackFrame<'a> {
+    occ_id: OccurrenceId,
+    inst_node: &'a NodeRecord,
+    fill_scope: ExpandScope,
+    consumed_slots: BTreeSet<String>,
+    child_occs: Vec<OccurrenceId>,
+    next_idx: usize,
+}
+
+#[allow(clippy::large_enum_variant)]
+enum ActiveFrame<'a> {
+    Container(ContainerFrame<'a>),
+    SlotFill(SlotFillFrame),
+    InstanceFallback(InstanceFallbackFrame<'a>),
+}
+
+enum StepAction {
+    ExpandNode { node_id: NodeId, scope: ExpandScope },
+    PushSlotFill(SlotFillFrame),
+    FinishContainer,
+    FinishSlotFill,
+    FinishFallback,
+}
+
+fn build_slot_anchors(container_node: &NodeRecord) -> Vec<(&str, &str, usize)> {
+    let mut slot_anchors: Vec<(&str, &str, usize)> = container_node
+        .instance_overrides
+        .iter()
+        .enumerate()
+        .filter_map(|(orig_idx, ov)| {
+            slot_anchor_override_info(&ov.target_path, &ov.value)
+                .map(|(slot_name, order_key)| (slot_name, order_key, orig_idx))
+        })
+        .collect();
+    slot_anchors.sort_by(|a, b| {
+        a.1.is_empty()
+            .cmp(&b.1.is_empty())
+            .then_with(|| a.1.cmp(b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    slot_anchors
+}
+
+fn try_fill_slot(
+    slot_name: &str,
+    child_scope: &ExpandScope,
+    replaced_slots_here: &mut BTreeSet<String>,
+    consumed_slots_stack: &mut [BTreeSet<String>],
+    component_stack: &mut Vec<NodeId>,
+) -> (bool, Option<SlotFillFrame>) {
+    let Some(fills_rc) = &child_scope.slot_fills else {
+        return (false, None);
+    };
+    let Some(filled_ids) = fills_rc.get(slot_name) else {
+        return (false, None);
+    };
+    let should_fill = replaced_slots_here.insert(slot_name.to_owned())
+        && consumed_slots_stack[child_scope.consumed_idx].insert(slot_name.to_owned())
+        && !filled_ids.is_empty();
+    if !should_fill {
+        return (true, None);
+    }
+    let fill_scope = ExpandScope {
+        parent_occ: child_scope.parent_occ.clone(),
+        rel_prefix: Rc::clone(&child_scope.outer_rel_prefix),
+        source_rel_prefix: Rc::clone(&child_scope.outer_source_rel_prefix),
+        overrides: Rc::clone(&child_scope.outer_overrides),
+        instance_depth: child_scope.instance_depth,
+        tree_depth: child_scope.tree_depth,
+        origin_component: child_scope.outer_origin_component.clone(),
+        slot_fills: None,
+        consumed_idx: 0,
+        outer_overrides: Rc::clone(&child_scope.outer_overrides),
+        outer_origin_component: child_scope.outer_origin_component.clone(),
+        outer_rel_prefix: Rc::clone(&child_scope.outer_rel_prefix),
+        outer_source_rel_prefix: Rc::clone(&child_scope.outer_source_rel_prefix),
+    };
+    // Restore call-site component stack while expanding call-site slot fill nodes.
+    let popped_comp = component_stack.pop();
+    (
+        true,
+        Some(SlotFillFrame {
+            fills: Rc::clone(fills_rc),
+            slot_name: slot_name.to_owned(),
+            next_idx: 0,
+            fill_scope,
+            popped_comp,
+            collected: Vec::with_capacity(filled_ids.len()),
+        }),
+    )
+}
+
+fn step_container(
+    doc: &AkDesignDocument,
+    frame: &mut ContainerFrame<'_>,
+    consumed_slots_stack: &mut [BTreeSet<String>],
+    component_stack: &mut Vec<NodeId>,
+) -> StepAction {
+    loop {
+        match frame.step {
+            ChildrenStep::ChildAnchors => {
+                if frame.child_idx >= frame.container.children.len() {
+                    frame.step = ChildrenStep::TrailingAnchors;
+                    continue;
+                }
+                let child_id = &frame.container.children[frame.child_idx];
+                let child_order_key = doc.nodes.get(child_id).map_or("", |n| n.order_key.as_str());
+                if !child_order_key.is_empty() && frame.anchor_idx < frame.slot_anchors.len() {
+                    let (anchor_slot, anchor_key, _) = frame.slot_anchors[frame.anchor_idx];
+                    if !anchor_key.is_empty() && anchor_key <= child_order_key {
+                        frame.anchor_idx += 1;
+                        let (_, maybe_fill) = try_fill_slot(
+                            anchor_slot,
+                            &frame.child_scope,
+                            &mut frame.replaced_slots_here,
+                            consumed_slots_stack,
+                            component_stack,
+                        );
+                        if let Some(fill_frame) = maybe_fill {
+                            return StepAction::PushSlotFill(fill_frame);
+                        }
+                        continue;
+                    }
+                }
+                frame.step = ChildrenStep::ChildNode;
+            }
+            ChildrenStep::ChildNode => {
+                let child_id = &frame.container.children[frame.child_idx];
+                frame.child_idx += 1;
+                frame.step = ChildrenStep::ChildAnchors;
+                let slot_name = doc.nodes.get(child_id).and_then(|n| n.slot_name.as_deref());
+                if let Some(slot_name) = slot_name {
+                    let (filled, maybe_fill) = try_fill_slot(
+                        slot_name,
+                        &frame.child_scope,
+                        &mut frame.replaced_slots_here,
+                        consumed_slots_stack,
+                        component_stack,
+                    );
+                    if let Some(fill_frame) = maybe_fill {
+                        return StepAction::PushSlotFill(fill_frame);
+                    }
+                    if filled {
+                        continue;
+                    }
+                }
+                return StepAction::ExpandNode {
+                    node_id: child_id.clone(),
+                    scope: frame.child_scope.clone(),
+                };
+            }
+            ChildrenStep::TrailingAnchors => {
+                if frame.anchor_idx < frame.slot_anchors.len() {
+                    let (anchor_slot, _, _) = frame.slot_anchors[frame.anchor_idx];
+                    frame.anchor_idx += 1;
+                    let (_, maybe_fill) = try_fill_slot(
+                        anchor_slot,
+                        &frame.child_scope,
+                        &mut frame.replaced_slots_here,
+                        consumed_slots_stack,
+                        component_stack,
+                    );
+                    if let Some(fill_frame) = maybe_fill {
+                        return StepAction::PushSlotFill(fill_frame);
+                    }
+                    continue;
+                }
+                return StepAction::FinishContainer;
+            }
+        }
+    }
+}
+
+fn step_slot_fill(frame: &mut SlotFillFrame) -> StepAction {
+    let Some(fill_child_id) = frame
+        .fills
+        .get(&frame.slot_name)
+        .and_then(|ids| ids.get(frame.next_idx))
+    else {
+        return StepAction::FinishSlotFill;
+    };
+    frame.next_idx += 1;
+    StepAction::ExpandNode {
+        node_id: fill_child_id.clone(),
+        scope: frame.fill_scope.clone(),
+    }
+}
+
+fn step_instance_fallback(
+    doc: &AkDesignDocument,
+    frame: &mut InstanceFallbackFrame<'_>,
+) -> StepAction {
+    while frame.next_idx < frame.inst_node.children.len() {
+        let child_id = &frame.inst_node.children[frame.next_idx];
+        frame.next_idx += 1;
+        if doc
+            .nodes
+            .get(child_id)
+            .and_then(|n| n.slot_name.as_ref())
+            .is_some_and(|s| frame.consumed_slots.contains(s))
+        {
+            continue;
+        }
+        return StepAction::ExpandNode {
+            node_id: child_id.clone(),
+            scope: frame.fill_scope.clone(),
+        };
+    }
+    StepAction::FinishFallback
+}
+
+fn deliver_child_occ(stack: &mut [ActiveFrame<'_>], child_occ: OccurrenceId) {
+    if let Some(parent) = stack.last_mut() {
+        match parent {
+            ActiveFrame::Container(frame) => frame.child_occs.push(child_occ),
+            ActiveFrame::SlotFill(frame) => frame.collected.push(child_occ),
+            ActiveFrame::InstanceFallback(frame) => frame.child_occs.push(child_occ),
+        }
+    }
 }
 
 struct ExpandCtx<'a> {
@@ -64,6 +328,7 @@ struct ExpandCtx<'a> {
     total_visits: usize,
     component_stack: Vec<NodeId>,
     node_stack: BTreeSet<NodeId>,
+    consumed_slots_stack: Vec<BTreeSet<String>>,
 }
 
 impl<'a> ExpandCtx<'a> {
@@ -75,6 +340,7 @@ impl<'a> ExpandCtx<'a> {
             total_visits: 0,
             component_stack: Vec::new(),
             node_stack: BTreeSet::new(),
+            consumed_slots_stack: vec![BTreeSet::new()],
         }
     }
 
@@ -116,12 +382,12 @@ impl<'a> ExpandCtx<'a> {
         }
     }
 
-    fn expand_node(
+    fn start_node(
         &mut self,
         node_id: &NodeId,
-        scope: &ExpandScope<'_>,
-        consumed_slots: &mut BTreeSet<String>,
-    ) -> DesignResult<OccurrenceId> {
+        scope: &ExpandScope,
+        stack: &mut Vec<ActiveFrame<'a>>,
+    ) -> DesignResult<()> {
         if scope.tree_depth > self.limits.max_ast_depth {
             return Err(DesignError::LimitExceeded {
                 limit: "MAX_AST_DEPTH",
@@ -138,41 +404,42 @@ impl<'a> ExpandCtx<'a> {
 
         let segment = node.id.as_str();
         let source_segment = node.source_id.as_ref().map_or(segment, SourceId::as_str);
-        let occ_id = self.allocate_unique_occ(scope.parent_occ, segment);
-        let rel_path = if scope.rel_prefix.is_empty() {
-            segment.to_owned()
+        let occ_id = self.allocate_unique_occ(scope.parent_occ.as_ref(), segment);
+        let rel_path: Rc<str> = if scope.rel_prefix.is_empty() {
+            Rc::from(segment)
         } else {
-            format!("{}/{segment}", scope.rel_prefix)
+            Rc::from(format!("{}/{segment}", scope.rel_prefix))
         };
-        let source_rel_path = if scope.source_rel_prefix.is_empty() {
-            source_segment.to_owned()
+        let source_rel_path: Rc<str> = if scope.source_rel_prefix.is_empty() {
+            Rc::from(source_segment)
         } else {
-            format!("{}/{source_segment}", scope.source_rel_prefix)
+            Rc::from(format!("{}/{source_segment}", scope.source_rel_prefix))
         };
 
         let mut effective = node.clone();
         let fills_overridden = apply_matching_overrides(
             &mut effective,
-            &rel_path,
-            &source_rel_path,
+            rel_path.as_ref(),
+            source_rel_path.as_ref(),
             segment,
-            scope.overrides,
+            scope.overrides.as_ref(),
         );
 
         if node.kind == NodeKind::Instance
             && let Some(comp_ref) = &node.component_id
         {
-            return self.expand_instance_node(
+            return self.start_instance_node(
                 InstanceExpandInput {
                     inst_node: node,
                     effective_inst: effective,
                     fills_overridden,
                     occ_id,
-                    rel_path: &rel_path,
-                    source_rel_path: &source_rel_path,
+                    rel_path,
+                    source_rel_path,
                     comp_ref,
                 },
                 scope,
+                stack,
             );
         }
 
@@ -187,175 +454,44 @@ impl<'a> ExpandCtx<'a> {
             ExpandedInstance {
                 occurrence_id: occ_id.clone(),
                 source_node_id: node.id.clone(),
-                component_id: scope.origin_component.cloned(),
-                parent: scope.parent_occ.cloned(),
+                component_id: scope.origin_component.clone(),
+                parent: scope.parent_occ.clone(),
                 children: Vec::new(),
                 effective_node: effective,
             },
         );
 
         let child_scope = ExpandScope {
-            parent_occ: Some(&occ_id),
-            rel_prefix: &rel_path,
-            source_rel_prefix: &source_rel_path,
+            parent_occ: Some(occ_id.clone()),
+            rel_prefix: rel_path,
+            source_rel_prefix: source_rel_path,
             tree_depth: scope.tree_depth + 1,
-            ..*scope
+            ..scope.clone()
         };
-        let child_res = self.expand_children(&occ_id, node, &child_scope, consumed_slots);
-        self.node_stack.remove(node_id);
-        let child_occs = child_res?;
-
-        if let Some(entry) = self.out.get_mut(&occ_id) {
-            entry.children = child_occs;
-        }
-        Ok(occ_id)
+        let slot_anchors = build_slot_anchors(node);
+        stack.push(ActiveFrame::Container(ContainerFrame {
+            occ_id,
+            container: node,
+            child_scope,
+            child_occs: Vec::with_capacity(node.children.len()),
+            replaced_slots_here: BTreeSet::new(),
+            slot_anchors,
+            child_idx: 0,
+            anchor_idx: 0,
+            step: ChildrenStep::ChildAnchors,
+            kind: ContainerKind::Node {
+                node_id: node_id.clone(),
+            },
+        }));
+        Ok(())
     }
 
-    fn expand_slot_fill_children(
+    fn start_instance_node(
         &mut self,
-        parent_occ: &OccurrenceId,
-        filled_ids: &[NodeId],
-        child_scope: &ExpandScope<'_>,
-        child_occs: &mut Vec<OccurrenceId>,
+        input: InstanceExpandInput<'a>,
+        scope: &ExpandScope,
+        stack: &mut Vec<ActiveFrame<'a>>,
     ) -> DesignResult<()> {
-        if filled_ids.is_empty() {
-            return Ok(());
-        }
-        let fill_scope = ExpandScope {
-            parent_occ: Some(parent_occ),
-            rel_prefix: child_scope.outer_rel_prefix,
-            source_rel_prefix: child_scope.outer_source_rel_prefix,
-            overrides: child_scope.outer_overrides,
-            origin_component: child_scope.outer_origin_component,
-            slot_fills: None,
-            ..*child_scope
-        };
-        let mut empty_consumed = BTreeSet::new();
-        // Restore call-site component stack while expanding call-site slot fill nodes.
-        let popped_comp = self.component_stack.pop();
-        let expand_res = filled_ids.iter().try_for_each(|fill_child_id| {
-            self.expand_node(fill_child_id, &fill_scope, &mut empty_consumed)
-                .map(|fill_occ| child_occs.push(fill_occ))
-        });
-        if let Some(comp) = popped_comp {
-            self.component_stack.push(comp);
-        }
-        expand_res
-    }
-
-    fn try_fill_slot(
-        &mut self,
-        parent_occ: &OccurrenceId,
-        slot_name: &str,
-        child_scope: &ExpandScope<'_>,
-        replaced_slots_here: &mut BTreeSet<String>,
-        consumed_slots: &mut BTreeSet<String>,
-        child_occs: &mut Vec<OccurrenceId>,
-    ) -> DesignResult<bool> {
-        let Some(filled_ids) = child_scope
-            .slot_fills
-            .and_then(|fills| fills.get(slot_name))
-        else {
-            return Ok(false);
-        };
-        if replaced_slots_here.insert(slot_name.to_owned())
-            && consumed_slots.insert(slot_name.to_owned())
-            && !filled_ids.is_empty()
-        {
-            self.expand_slot_fill_children(parent_occ, filled_ids, child_scope, child_occs)?;
-        }
-        Ok(true)
-    }
-
-    fn expand_children(
-        &mut self,
-        parent_occ: &OccurrenceId,
-        container_node: &NodeRecord,
-        child_scope: &ExpandScope<'_>,
-        consumed_slots: &mut BTreeSet<String>,
-    ) -> DesignResult<Vec<OccurrenceId>> {
-        let mut child_occs = Vec::with_capacity(container_node.children.len());
-        let mut replaced_slots_here: BTreeSet<String> = BTreeSet::new();
-        let doc = self.doc;
-
-        let mut slot_anchors: Vec<(&str, &str, usize)> = container_node
-            .instance_overrides
-            .iter()
-            .enumerate()
-            .filter_map(|(orig_idx, ov)| {
-                slot_anchor_override_info(&ov.target_path, &ov.value)
-                    .map(|(slot_name, order_key)| (slot_name, order_key, orig_idx))
-            })
-            .collect();
-        slot_anchors.sort_by(|a, b| {
-            a.1.is_empty()
-                .cmp(&b.1.is_empty())
-                .then_with(|| a.1.cmp(b.1))
-                .then_with(|| a.2.cmp(&b.2))
-        });
-        let mut anchor_idx = 0usize;
-
-        for child_id in &container_node.children {
-            let child_order_key = doc.nodes.get(child_id).map_or("", |n| n.order_key.as_str());
-            if !child_order_key.is_empty() {
-                while anchor_idx < slot_anchors.len() {
-                    let (anchor_slot, anchor_key, _) = slot_anchors[anchor_idx];
-                    if !anchor_key.is_empty() && anchor_key <= child_order_key {
-                        anchor_idx += 1;
-                        self.try_fill_slot(
-                            parent_occ,
-                            anchor_slot,
-                            child_scope,
-                            &mut replaced_slots_here,
-                            consumed_slots,
-                            &mut child_occs,
-                        )?;
-                    } else {
-                        break;
-                    }
-                }
-            }
-
-            let slot_name = doc.nodes.get(child_id).and_then(|n| n.slot_name.as_deref());
-            let filled = if let Some(slot_name) = slot_name {
-                self.try_fill_slot(
-                    parent_occ,
-                    slot_name,
-                    child_scope,
-                    &mut replaced_slots_here,
-                    consumed_slots,
-                    &mut child_occs,
-                )?
-            } else {
-                false
-            };
-            if !filled {
-                let child_occ = self.expand_node(child_id, child_scope, consumed_slots)?;
-                child_occs.push(child_occ);
-            }
-        }
-
-        while anchor_idx < slot_anchors.len() {
-            let (anchor_slot, _, _) = slot_anchors[anchor_idx];
-            anchor_idx += 1;
-            self.try_fill_slot(
-                parent_occ,
-                anchor_slot,
-                child_scope,
-                &mut replaced_slots_here,
-                consumed_slots,
-                &mut child_occs,
-            )?;
-        }
-
-        Ok(child_occs)
-    }
-
-    fn expand_instance_node(
-        &mut self,
-        input: InstanceExpandInput<'_>,
-        scope: &ExpandScope<'_>,
-    ) -> DesignResult<OccurrenceId> {
         let inst_id = input.inst_node.id.clone();
         let next_depth = scope.instance_depth + 1;
         if next_depth > self.limits.max_instance_depth {
@@ -373,17 +509,17 @@ impl<'a> ExpandCtx<'a> {
             ))
         })?;
 
-        let combined_overrides = build_nested_overrides(
+        let combined_overrides: Rc<[ScopedOverride]> = Rc::from(build_nested_overrides(
             &input.inst_node.instance_overrides,
-            scope.overrides,
-            input.rel_path,
-            input.source_rel_path,
-        );
+            scope.overrides.as_ref(),
+            input.rel_path.as_ref(),
+            input.source_rel_path.as_ref(),
+        ));
 
         let resolved_comp = match target_node.kind {
             NodeKind::Component => target_node,
             NodeKind::ComponentSet => {
-                select_component_variant(self.doc, target_node, &combined_overrides)?
+                select_component_variant(self.doc, target_node, combined_overrides.as_ref())?
             }
             other => {
                 return Err(DesignError::Validation(format!(
@@ -410,7 +546,7 @@ impl<'a> ExpandCtx<'a> {
         inherit_component_properties(&mut effective_inst, resolved_comp, input.fills_overridden);
 
         let mut inst_slot_fills: BTreeMap<String, Vec<NodeId>> = BTreeMap::new();
-        for ov in &combined_overrides {
+        for ov in combined_overrides.iter() {
             if let Some(slot_name) = empty_slot_override_name(&ov.target_path, &ov.value) {
                 inst_slot_fills.entry(slot_name.to_owned()).or_default();
             }
@@ -431,76 +567,160 @@ impl<'a> ExpandCtx<'a> {
             occ_id.clone(),
             ExpandedInstance {
                 occurrence_id: occ_id.clone(),
-                source_node_id: inst_id.clone(),
+                source_node_id: inst_id,
                 component_id: Some(resolved_comp.id.clone()),
-                parent: scope.parent_occ.cloned(),
+                parent: scope.parent_occ.clone(),
                 children: Vec::new(),
                 effective_node: effective_inst,
             },
         );
 
-        let children_res = (|| -> DesignResult<Vec<OccurrenceId>> {
-            self.component_stack.push(resolved_comp.id.clone());
-            let mut consumed_slots: BTreeSet<String> = BTreeSet::new();
-            let child_scope = ExpandScope {
-                parent_occ: Some(&occ_id),
-                rel_prefix: "",
-                source_rel_prefix: "",
-                overrides: &combined_overrides,
-                instance_depth: next_depth,
-                tree_depth: scope.tree_depth + 1,
-                origin_component: Some(&resolved_comp.id),
-                slot_fills: (!inst_slot_fills.is_empty()).then_some(&inst_slot_fills),
-                outer_overrides: scope.overrides,
-                outer_origin_component: scope.origin_component,
-                outer_rel_prefix: input.rel_path,
-                outer_source_rel_prefix: input.source_rel_path,
-            };
-            let comp_res =
-                self.expand_children(&occ_id, resolved_comp, &child_scope, &mut consumed_slots);
-            self.component_stack.pop();
-            let mut child_occs = comp_res?;
-            if !input.inst_node.children.is_empty() {
-                let mut empty_consumed = BTreeSet::new();
-                let fill_scope = ExpandScope {
-                    parent_occ: Some(&occ_id),
-                    rel_prefix: input.rel_path,
-                    source_rel_prefix: input.source_rel_path,
-                    instance_depth: next_depth,
-                    tree_depth: scope.tree_depth + 1,
-                    slot_fills: None,
-                    outer_overrides: scope.overrides,
-                    outer_origin_component: scope.origin_component,
-                    outer_rel_prefix: input.rel_path,
-                    outer_source_rel_prefix: input.source_rel_path,
-                    ..*scope
-                };
-                for child_id in &input.inst_node.children {
-                    if self
-                        .doc
-                        .nodes
-                        .get(child_id)
-                        .and_then(|n| n.slot_name.as_ref())
-                        .is_some_and(|s| consumed_slots.contains(s))
-                    {
-                        continue;
-                    }
-                    child_occs.push(self.expand_node(
-                        child_id,
-                        &fill_scope,
-                        &mut empty_consumed,
-                    )?);
-                }
-            }
-            Ok(child_occs)
-        })();
-        self.node_stack.remove(&inst_id);
-        let child_occs = children_res?;
+        let body_consumed_idx = self.consumed_slots_stack.len();
+        self.consumed_slots_stack.push(BTreeSet::new());
+        self.component_stack.push(resolved_comp.id.clone());
 
+        let child_scope = ExpandScope {
+            parent_occ: Some(occ_id.clone()),
+            rel_prefix: Rc::from(""),
+            source_rel_prefix: Rc::from(""),
+            overrides: combined_overrides,
+            instance_depth: next_depth,
+            tree_depth: scope.tree_depth + 1,
+            origin_component: Some(resolved_comp.id.clone()),
+            slot_fills: (!inst_slot_fills.is_empty()).then(|| Rc::new(inst_slot_fills)),
+            consumed_idx: body_consumed_idx,
+            outer_overrides: Rc::clone(&scope.overrides),
+            outer_origin_component: scope.origin_component.clone(),
+            outer_rel_prefix: Rc::clone(&input.rel_path),
+            outer_source_rel_prefix: Rc::clone(&input.source_rel_path),
+        };
+        let fill_scope = ExpandScope {
+            parent_occ: Some(occ_id.clone()),
+            rel_prefix: Rc::clone(&input.rel_path),
+            source_rel_prefix: Rc::clone(&input.source_rel_path),
+            overrides: Rc::clone(&scope.overrides),
+            instance_depth: next_depth,
+            tree_depth: scope.tree_depth + 1,
+            origin_component: scope.origin_component.clone(),
+            slot_fills: None,
+            consumed_idx: 0,
+            outer_overrides: Rc::clone(&scope.overrides),
+            outer_origin_component: scope.origin_component.clone(),
+            outer_rel_prefix: input.rel_path,
+            outer_source_rel_prefix: input.source_rel_path,
+        };
+        let slot_anchors = build_slot_anchors(resolved_comp);
+        stack.push(ActiveFrame::Container(ContainerFrame {
+            occ_id,
+            container: resolved_comp,
+            child_scope,
+            child_occs: Vec::with_capacity(resolved_comp.children.len()),
+            replaced_slots_here: BTreeSet::new(),
+            slot_anchors,
+            child_idx: 0,
+            anchor_idx: 0,
+            step: ChildrenStep::ChildAnchors,
+            kind: ContainerKind::InstanceBody {
+                inst_node: input.inst_node,
+                fill_scope,
+            },
+        }));
+        Ok(())
+    }
+
+    fn finish_node(
+        &mut self,
+        stack: &mut [ActiveFrame<'_>],
+        node_id: &NodeId,
+        occ_id: OccurrenceId,
+        child_occs: Vec<OccurrenceId>,
+    ) {
+        self.node_stack.remove(node_id);
         if let Some(entry) = self.out.get_mut(&occ_id) {
             entry.children = child_occs;
         }
-        Ok(occ_id)
+        deliver_child_occ(stack, occ_id);
+    }
+
+    fn drain_stack(&mut self, stack: &mut Vec<ActiveFrame<'a>>) -> DesignResult<()> {
+        while let Some(top) = stack.last_mut() {
+            let action = match top {
+                ActiveFrame::Container(frame) => step_container(
+                    self.doc,
+                    frame,
+                    &mut self.consumed_slots_stack,
+                    &mut self.component_stack,
+                ),
+                ActiveFrame::SlotFill(frame) => step_slot_fill(frame),
+                ActiveFrame::InstanceFallback(frame) => step_instance_fallback(self.doc, frame),
+            };
+            match action {
+                StepAction::ExpandNode { node_id, scope } => {
+                    self.start_node(&node_id, &scope, stack)?;
+                }
+                StepAction::PushSlotFill(fill_frame) => {
+                    stack.push(ActiveFrame::SlotFill(fill_frame));
+                }
+                StepAction::FinishContainer => {
+                    let Some(ActiveFrame::Container(frame)) = stack.pop() else {
+                        unreachable!("top frame must be Container");
+                    };
+                    match frame.kind {
+                        ContainerKind::Node { node_id } => {
+                            self.finish_node(stack, &node_id, frame.occ_id, frame.child_occs);
+                        }
+                        ContainerKind::InstanceBody {
+                            inst_node,
+                            fill_scope,
+                        } => {
+                            self.component_stack.pop();
+                            let consumed_slots =
+                                self.consumed_slots_stack.pop().unwrap_or_default();
+                            if inst_node.children.is_empty() {
+                                self.finish_node(
+                                    stack,
+                                    &inst_node.id,
+                                    frame.occ_id,
+                                    frame.child_occs,
+                                );
+                            } else {
+                                stack.push(ActiveFrame::InstanceFallback(InstanceFallbackFrame {
+                                    occ_id: frame.occ_id,
+                                    inst_node,
+                                    fill_scope,
+                                    consumed_slots,
+                                    child_occs: frame.child_occs,
+                                    next_idx: 0,
+                                }));
+                            }
+                        }
+                    }
+                }
+                StepAction::FinishSlotFill => {
+                    let Some(ActiveFrame::SlotFill(slot_fill)) = stack.pop() else {
+                        unreachable!("top frame must be SlotFill");
+                    };
+                    if let Some(comp) = slot_fill.popped_comp {
+                        self.component_stack.push(comp);
+                    }
+                    if let Some(ActiveFrame::Container(parent)) = stack.last_mut() {
+                        parent.child_occs.extend(slot_fill.collected);
+                    }
+                }
+                StepAction::FinishFallback => {
+                    let Some(ActiveFrame::InstanceFallback(fallback)) = stack.pop() else {
+                        unreachable!("top frame must be InstanceFallback");
+                    };
+                    self.finish_node(
+                        stack,
+                        &fallback.inst_node.id,
+                        fallback.occ_id,
+                        fallback.child_occs,
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -524,9 +744,10 @@ pub fn expand_scene_with_limits(
 
     let mut ctx = ExpandCtx::new(doc, limits);
     let root_scope = ExpandScope::root();
-    let mut consumed_slots = BTreeSet::new();
+    let mut stack = Vec::new();
     for root_id in &page.root_children {
-        ctx.expand_node(root_id, &root_scope, &mut consumed_slots)?;
+        ctx.start_node(root_id, &root_scope, &mut stack)?;
+        ctx.drain_stack(&mut stack)?;
     }
     Ok(ctx.out)
 }
@@ -545,7 +766,8 @@ pub fn expand_subtree_with_limits(
 ) -> DesignResult<BTreeMap<OccurrenceId, ExpandedInstance>> {
     let mut ctx = ExpandCtx::new(doc, limits);
     let root_scope = ExpandScope::root();
-    let mut consumed_slots = BTreeSet::new();
-    ctx.expand_node(root_id, &root_scope, &mut consumed_slots)?;
+    let mut stack = Vec::new();
+    ctx.start_node(root_id, &root_scope, &mut stack)?;
+    ctx.drain_stack(&mut stack)?;
     Ok(ctx.out)
 }

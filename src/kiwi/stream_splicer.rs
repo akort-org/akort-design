@@ -53,14 +53,21 @@ impl<'a> WireMessageSplicer<'a> {
         schema: &KiwiSchema,
         value: &KiwiValue,
     ) -> DesignResult<()> {
-        self.push_node_change_raw(&encode_message(schema, "NodeChange", value)?)
+        let (encoded, eres) = encode_message_with_budget(schema, "NodeChange", value, self.budget)?;
+        let res = self.push_node_change_raw(&encoded);
+        drop((encoded, eres));
+        res
     }
     pub fn push_node_change_strict(
         &mut self,
         schema: &KiwiSchema,
         value: &KiwiValue,
     ) -> DesignResult<()> {
-        self.push_node_change_raw(&encode_message_strict(schema, "NodeChange", value)?)
+        let (encoded, eres) =
+            encode_message_strict_with_budget(schema, "NodeChange", value, self.budget)?;
+        let res = self.push_node_change_raw(&encoded);
+        drop((encoded, eres));
+        res
     }
     pub fn push_blob_entry_raw(&mut self, raw: &[u8]) -> DesignResult<()> {
         let next = self
@@ -76,6 +83,18 @@ impl<'a> WireMessageSplicer<'a> {
         self.blobs_buf.extend_from_slice(raw);
         self.blob_count = next;
         Ok(())
+    }
+    pub fn push_blob_value_strict(
+        &mut self,
+        schema: &KiwiSchema,
+        value: &KiwiValue,
+    ) -> DesignResult<u32> {
+        let idx = self.blob_count;
+        let (encoded, eres) =
+            encode_message_strict_with_budget(schema, "Blob", value, self.budget)?;
+        let res = self.push_blob_entry_raw(&encoded);
+        drop((encoded, eres));
+        res.map(|()| idx)
     }
     pub fn push_blob_payload(&mut self, schema: &KiwiSchema, payload: &[u8]) -> DesignResult<u32> {
         let idx = self.blob_count;
@@ -227,4 +246,133 @@ impl<'a> WireMessageSplicer<'a> {
         drop((msg, msg_res));
         built
     }
+}
+
+fn is_blob_index_field(field: &KiwiField) -> bool {
+    if !matches!(
+        field.field_type,
+        Some(KiwiFieldType::Uint | KiwiFieldType::Int)
+    ) {
+        return false;
+    }
+    let n = field.name.as_str();
+    matches!(n, "blob" | "blobs" | "blobIndex" | "blobIndices")
+        || n.ends_with("Blob")
+        || n.ends_with("Blobs")
+        || n.ends_with("BlobIndex")
+        || n.ends_with("BlobIndices")
+}
+
+fn remap_blob_scalar(val: &mut KiwiValue, remap: &BTreeMap<u32, u32>) -> DesignResult<bool> {
+    match val {
+        KiwiValue::Uint(idx) => {
+            if let Some(&mapped) = remap.get(idx)
+                && *idx != mapped
+            {
+                *idx = mapped;
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        KiwiValue::Int(idx) => {
+            if let Ok(u) = u32::try_from(*idx)
+                && let Some(&mapped) = remap.get(&u)
+            {
+                let mapped_i = i32::try_from(mapped)
+                    .map_err(|_| codec(format!("remapped blob index {mapped} overflows i32")))?;
+                if *idx != mapped_i {
+                    *idx = mapped_i;
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn rewrite_kiwi_blob_indices_inner(
+    schema: &KiwiSchema,
+    def_name: &str,
+    value: &mut KiwiValue,
+    remap: &BTreeMap<u32, u32>,
+    depth: usize,
+) -> DesignResult<bool> {
+    check_depth(depth)?;
+    let def = schema.definition(def_name)?;
+    if !matches!(def.kind, KiwiDefKind::Struct | KiwiDefKind::Message) {
+        return Ok(false);
+    }
+    let KiwiValue::Object(map) = value else {
+        return Ok(false);
+    };
+    let mut changed = false;
+    for (k, v) in map.iter_mut() {
+        let Some(&idx) = def.fields_by_name.get(k) else {
+            continue;
+        };
+        let field = &def.fields[idx];
+        if is_blob_index_field(field) {
+            if field.is_array {
+                if let KiwiValue::Array(items) = v {
+                    for item in items.iter_mut() {
+                        changed |= remap_blob_scalar(item, remap)?;
+                    }
+                }
+            } else {
+                changed |= remap_blob_scalar(v, remap)?;
+            }
+        } else if let Some(KiwiFieldType::Named(child)) = field.field_type.as_ref() {
+            if field.is_array {
+                if let KiwiValue::Array(items) = v {
+                    for item in items.iter_mut() {
+                        changed |=
+                            rewrite_kiwi_blob_indices_inner(schema, child, item, remap, depth + 1)?;
+                    }
+                }
+            } else {
+                changed |= rewrite_kiwi_blob_indices_inner(schema, child, v, remap, depth + 1)?;
+            }
+        }
+    }
+    Ok(changed)
+}
+
+pub fn rewrite_kiwi_blob_indices(
+    schema: &KiwiSchema,
+    def_name: &str,
+    value: &mut KiwiValue,
+    remap: &BTreeMap<u32, u32>,
+) -> DesignResult<bool> {
+    rewrite_kiwi_blob_indices_inner(schema, def_name, value, remap, 0)
+}
+
+pub(super) fn insert_blob_hash_budgeted(
+    map: &mut BTreeMap<String, u32>,
+    digest: String,
+    idx: u32,
+    b: &RequestMemoryBudget,
+    res: &mut MemoryReservation,
+) -> DesignResult<()> {
+    if map.contains_key(&digest) {
+        return Ok(());
+    }
+    let extra = std::mem::size_of::<(String, u32)>().saturating_add(digest.capacity());
+    reserve_btree_entry(map.is_empty(), extra, b, res)?;
+    map.insert(digest, idx);
+    Ok(())
+}
+
+pub(super) fn collect_ordered_slices<'a>(
+    iter: impl Iterator<Item = &'a WireNodeSlice>,
+    hint: usize,
+    budget: &RequestMemoryBudget,
+) -> DesignResult<(Vec<WireNodeSlice>, MemoryReservation)> {
+    let mut res = budget.try_reserve(0)?;
+    let mut out = Vec::new();
+    for &s in iter {
+        push_vec_budgeted(&mut out, s, hint, budget, &mut res)?;
+    }
+    out.sort_unstable_by_key(|s| (s.record_order, s.range.offset));
+    Ok((out, res))
 }

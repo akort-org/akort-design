@@ -2,11 +2,11 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use crate::error::{DesignError, DesignResult};
-use crate::kiwi::wire::{ByteReader, ByteWriter, reserve_additional};
+use crate::kiwi::wire::{ByteReader, ByteWriter, finalize_budgeted_vec, reserve_additional};
 use crate::limits::{DesignLimits, MemoryReservation, RequestMemoryBudget};
 
 use super::{
-    KiwiDefKind, KiwiField, KiwiFieldType, KiwiSchema, KiwiValue, MAP_ENTRY_BASE_BYTES,
+    KiwiDef, KiwiDefKind, KiwiField, KiwiFieldType, KiwiSchema, KiwiValue, MAP_ENTRY_BASE_BYTES,
     MAX_KIWI_ARRAY_LEN, MAX_KIWI_DEPTH, check_kiwi_depth, checked_array_bytes, clone_str_budgeted,
     ensure_fits_budget, push_budgeted,
 };
@@ -56,6 +56,10 @@ impl From<SchemaTranscodeError> for DesignError {
             _ => DesignError::Codec(err.to_string()),
         }
     }
+}
+
+fn codec(msg: impl Into<String>) -> DesignError {
+    DesignError::Codec(msg.into())
 }
 
 fn is_zero_size_struct(schema: &KiwiSchema, ft: &KiwiFieldType) -> bool {
@@ -136,9 +140,10 @@ fn decode_field(
     state: &mut DecodeState<'_>,
 ) -> DesignResult<KiwiValue> {
     check_kiwi_depth(depth)?;
-    let ft = field.field_type.as_ref().ok_or_else(|| {
-        DesignError::Codec(format!("Kiwi field `{}` has no field type", field.name))
-    })?;
+    let ft = field
+        .field_type
+        .as_ref()
+        .ok_or_else(|| codec(format!("Kiwi field `{}` has no field type", field.name)))?;
     if !field.is_array {
         return decode_type(schema, ft, reader, depth, state);
     }
@@ -156,11 +161,10 @@ fn decode_field(
     let len = reader.read_var_uint()? as usize;
     let is_node_changes = field.name == "nodeChanges";
     if is_node_changes {
-        let projected = state.node_changes_decoded.saturating_add(len);
-        state.check_node_changes(projected.max(len))?;
+        state.check_node_changes(state.node_changes_decoded.saturating_add(len).max(len))?;
     }
     if !is_zero_size_struct(schema, ft) && len > reader.remaining() {
-        return Err(DesignError::Codec(format!(
+        return Err(codec(format!(
             "Kiwi array `{}` length {len} exceeds remaining {} bytes",
             field.name,
             reader.remaining()
@@ -185,6 +189,22 @@ fn decode_field(
         push_budgeted(&mut items, item, len, state.budget, &mut state.reservation)?;
     }
     Ok(KiwiValue::Array(items))
+}
+
+fn insert_decoded_field(
+    obj: &mut BTreeMap<String, KiwiValue>,
+    schema: &KiwiSchema,
+    field: &KiwiField,
+    reader: &mut ByteReader<'_>,
+    depth: usize,
+    state: &mut DecodeState<'_>,
+) -> DesignResult<()> {
+    if !obj.contains_key(&field.name) {
+        state.reserve(MAP_ENTRY_BASE_BYTES.saturating_add(field.name.len()))?;
+    }
+    let val = decode_field(schema, field, reader, depth, state)?;
+    obj.insert(field.name.clone(), val);
+    Ok(())
 }
 
 fn decode_named(
@@ -212,11 +232,7 @@ fn decode_named(
         KiwiDefKind::Struct => {
             let mut obj = BTreeMap::new();
             for field in &def.fields {
-                if !obj.contains_key(&field.name) {
-                    state.reserve(MAP_ENTRY_BASE_BYTES.saturating_add(field.name.len()))?;
-                }
-                let val = decode_field(schema, field, reader, depth, state)?;
-                obj.insert(field.name.clone(), val);
+                insert_decoded_field(&mut obj, schema, field, reader, depth, state)?;
             }
             Ok(KiwiValue::Object(obj))
         }
@@ -227,17 +243,12 @@ fn decode_named(
                 if field_id == 0 {
                     break;
                 }
-                let field_idx = def.fields_by_id.get(&field_id).copied().ok_or_else(|| {
-                    DesignError::Codec(format!(
+                let idx = def.fields_by_id.get(&field_id).copied().ok_or_else(|| {
+                    codec(format!(
                         "unknown Kiwi field id {field_id} on message `{type_name}`"
                     ))
                 })?;
-                let field = &def.fields[field_idx];
-                if !obj.contains_key(&field.name) {
-                    state.reserve(MAP_ENTRY_BASE_BYTES.saturating_add(field.name.len()))?;
-                }
-                let val = decode_field(schema, field, reader, depth, state)?;
-                obj.insert(field.name.clone(), val);
+                insert_decoded_field(&mut obj, schema, &def.fields[idx], reader, depth, state)?;
             }
             Ok(KiwiValue::Object(obj))
         }
@@ -277,60 +288,112 @@ pub fn decode_message(
     Ok(value)
 }
 
+fn var_uint_len(v: u32) -> usize {
+    (32 - v.max(1).leading_zeros() as usize).div_ceil(7)
+}
+
+fn var_uint64_len(v: u64) -> usize {
+    (64 - v.max(1).leading_zeros() as usize).div_ceil(7).min(9)
+}
+
+struct EncodeWriter<'a> {
+    w: ByteWriter,
+    budget: Option<(&'a RequestMemoryBudget, MemoryReservation)>,
+}
+
+impl EncodeWriter<'_> {
+    fn reserve(&mut self, add: usize) -> DesignResult<()> {
+        let Some((b, res)) = self.budget.as_mut() else {
+            return Ok(());
+        };
+        let need = self
+            .w
+            .len()
+            .checked_add(add)
+            .ok_or(DesignError::LimitExceeded {
+                limit: "MAX_PEAK_REQUEST_BYTES",
+                actual: u64::MAX,
+                max: b.limit_bytes() as u64,
+            })?;
+        if add == 0 || need <= self.w.capacity() {
+            return Ok(());
+        }
+        let cur = self.w.capacity();
+        let cap_lim = cur.saturating_add(b.remaining_bytes());
+        let mut tgt = if need > cap_lim {
+            need
+        } else {
+            cur.saturating_mul(2).max(need).min(cap_lim)
+        };
+        if let Err(err) = reserve_additional(b, res, tgt.saturating_sub(cur)) {
+            if tgt > need {
+                reserve_additional(b, res, need.saturating_sub(cur))?;
+                tgt = need;
+            } else {
+                return Err(err);
+            }
+        }
+        self.w.reserve_exact(tgt.saturating_sub(self.w.len()));
+        if self.w.capacity() > tgt {
+            reserve_additional(b, res, self.w.capacity() - tgt)?;
+        }
+        Ok(())
+    }
+    fn w_byte(&mut self, b: u8) -> DesignResult<()> {
+        self.reserve(1)?;
+        self.w.write_byte(b);
+        Ok(())
+    }
+    fn w_var_uint(&mut self, v: u32) -> DesignResult<()> {
+        self.reserve(var_uint_len(v))?;
+        self.w.write_var_uint(v);
+        Ok(())
+    }
+}
+
 fn encode_type(
     schema: &KiwiSchema,
     ft: &KiwiFieldType,
     value: &KiwiValue,
-    writer: &mut ByteWriter,
+    writer: &mut EncodeWriter<'_>,
     depth: usize,
     strict: bool,
 ) -> DesignResult<()> {
     check_kiwi_depth(depth)?;
+    let exp = |t: &str| codec(format!("expected {t}, got {value:?}"));
     match ft {
-        KiwiFieldType::Bool => {
-            let b = value
-                .as_bool()
-                .ok_or_else(|| DesignError::Codec(format!("expected bool, got {value:?}")))?;
-            writer.write_bool(b);
-            Ok(())
-        }
-        KiwiFieldType::Byte => {
-            writer.write_byte(value.to_u8_strict().map_err(DesignError::Codec)?);
-            Ok(())
-        }
+        KiwiFieldType::Bool => writer.w_byte(u8::from(value.as_bool().ok_or_else(|| exp("bool"))?)),
+        KiwiFieldType::Byte => writer.w_byte(value.to_u8_strict().map_err(codec)?),
         KiwiFieldType::Int => {
-            let v = value
-                .as_i32()
-                .ok_or_else(|| DesignError::Codec(format!("expected int, got {value:?}")))?;
-            writer.write_var_int(v);
-            Ok(())
+            let v = value.as_i32().ok_or_else(|| exp("int"))?;
+            writer.w_var_uint(((v << 1) ^ (v >> 31)) as u32)
         }
-        KiwiFieldType::Uint => {
-            let v = value
-                .as_u32()
-                .ok_or_else(|| DesignError::Codec(format!("expected uint, got {value:?}")))?;
-            writer.write_var_uint(v);
-            Ok(())
-        }
+        KiwiFieldType::Uint => writer.w_var_uint(value.as_u32().ok_or_else(|| exp("uint"))?),
         KiwiFieldType::Float => {
-            let v = value
-                .as_f32()
-                .ok_or_else(|| DesignError::Codec(format!("expected float, got {value:?}")))?;
-            writer.write_var_float(v);
+            let v = value.as_f32().ok_or_else(|| exp("float"))?;
+            writer.reserve(if (v.to_bits().rotate_left(9) & 0xff) == 0 {
+                1
+            } else {
+                4
+            })?;
+            writer.w.write_var_float(v);
             Ok(())
         }
         KiwiFieldType::String => {
-            let s = value
-                .as_str()
-                .ok_or_else(|| DesignError::Codec(format!("expected string, got {value:?}")))?;
-            writer.write_string(s)
+            let s = value.as_str().ok_or_else(|| exp("string"))?;
+            writer.reserve(s.len().saturating_add(1))?;
+            writer.w.write_string(s)
         }
         KiwiFieldType::Int64 => {
-            writer.write_var_int64(value.to_i64_strict().map_err(DesignError::Codec)?);
+            let v = value.to_i64_strict().map_err(codec)?;
+            writer.reserve(var_uint64_len(((v << 1) ^ (v >> 63)) as u64))?;
+            writer.w.write_var_int64(v);
             Ok(())
         }
         KiwiFieldType::Uint64 => {
-            writer.write_var_uint64(value.to_u64_strict().map_err(DesignError::Codec)?);
+            let v = value.to_u64_strict().map_err(codec)?;
+            writer.reserve(var_uint64_len(v))?;
+            writer.w.write_var_uint64(v);
             Ok(())
         }
         KiwiFieldType::Named(name) => encode_named(schema, name, value, writer, depth + 1, strict),
@@ -341,41 +404,50 @@ fn encode_field(
     schema: &KiwiSchema,
     field: &KiwiField,
     value: &KiwiValue,
-    writer: &mut ByteWriter,
+    writer: &mut EncodeWriter<'_>,
     depth: usize,
     strict: bool,
 ) -> DesignResult<()> {
-    let ft = field.field_type.as_ref().ok_or_else(|| {
-        DesignError::Codec(format!("Kiwi field `{}` has no field type", field.name))
-    })?;
+    let ft = field
+        .field_type
+        .as_ref()
+        .ok_or_else(|| codec(format!("Kiwi field `{}` has no field type", field.name)))?;
     if !field.is_array {
         return encode_type(schema, ft, value, writer, depth, strict);
     }
     if matches!(ft, KiwiFieldType::Byte) {
         return match value {
-            KiwiValue::Bytes(bytes) => writer.write_byte_array(bytes),
-            KiwiValue::Array(items) => {
-                let mut bytes = Vec::with_capacity(items.len());
-                for item in items {
-                    bytes.push(item.to_u8_strict().map_err(DesignError::Codec)?);
-                }
-                writer.write_byte_array(&bytes)
+            KiwiValue::Bytes(bytes) => {
+                let len = u32::try_from(bytes.len())
+                    .map_err(|_| codec("Kiwi byte array exceeds u32::MAX"))?;
+                writer.reserve(var_uint_len(len).saturating_add(bytes.len()))?;
+                writer.w.write_byte_array(bytes)
             }
-            _ => Err(DesignError::Codec(format!(
+            KiwiValue::Array(items) => {
+                let len = u32::try_from(items.len())
+                    .map_err(|_| codec("Kiwi byte array exceeds u32::MAX"))?;
+                writer.reserve(var_uint_len(len).saturating_add(items.len()))?;
+                writer.w.write_var_uint(len);
+                for item in items {
+                    writer.w.write_byte(item.to_u8_strict().map_err(codec)?);
+                }
+                Ok(())
+            }
+            _ => Err(codec(format!(
                 "expected byte array for `{}`, got {value:?}",
                 field.name
             ))),
         };
     }
     let items = value.as_array().ok_or_else(|| {
-        DesignError::Codec(format!(
+        codec(format!(
             "expected array for `{}`, got {value:?}",
             field.name
         ))
     })?;
-    let len = u32::try_from(items.len())
-        .map_err(|_| DesignError::Codec("Kiwi array length exceeds u32::MAX".to_owned()))?;
-    writer.write_var_uint(len);
+    let len =
+        u32::try_from(items.len()).map_err(|_| codec("Kiwi array length exceeds u32::MAX"))?;
+    writer.w_var_uint(len)?;
     for item in items {
         encode_type(schema, ft, item, writer, depth, strict)?;
     }
@@ -386,7 +458,7 @@ fn encode_named(
     schema: &KiwiSchema,
     type_name: &str,
     value: &KiwiValue,
-    writer: &mut ByteWriter,
+    writer: &mut EncodeWriter<'_>,
     depth: usize,
     strict: bool,
 ) -> DesignResult<()> {
@@ -394,123 +466,124 @@ fn encode_named(
     let def = schema.definition(type_name)?;
     match def.kind {
         KiwiDefKind::Enum => {
-            if strict {
+            let unk = |l: &str| codec(format!("unknown enum variant `{l}` for `{type_name}`"));
+            let num = if strict {
                 let label = match value {
-                    KiwiValue::Enum(label, _) | KiwiValue::String(label) => label.as_str(),
+                    KiwiValue::Enum(l, _) | KiwiValue::String(l) => l.as_str(),
                     _ => {
-                        return Err(DesignError::Codec(format!(
-                            "strict encode requires known enum variant for `{type_name}`, got {value:?}"
+                        return Err(codec(format!(
+                            "strict encode requires known enum variant for `{type_name}`"
                         )));
                     }
                 };
                 if label.starts_with("UNKNOWN_") {
-                    return Err(DesignError::Codec(format!(
+                    return Err(codec(format!(
                         "strict encode rejects unknown enum `{label}` for `{type_name}`"
                     )));
                 }
-                let Some(&num) = def.enum_by_name.get(label) else {
-                    return Err(DesignError::Codec(format!(
-                        "unknown enum variant `{label}` for `{type_name}`"
-                    )));
+                *def.enum_by_name.get(label).ok_or_else(|| unk(label))?
+            } else {
+                let lookup = |l: &str| {
+                    def.enum_by_name.get(l).copied().or_else(|| {
+                        l.strip_prefix("UNKNOWN_")
+                            .and_then(|r| r.parse::<u32>().ok())
+                    })
                 };
-                writer.write_var_uint(num);
-                return Ok(());
-            }
-            let num = match value {
-                KiwiValue::Enum(label, fallback) => {
-                    if let Some(&v) = def.enum_by_name.get(label) {
-                        v
-                    } else if let Some(rest) = label.strip_prefix("UNKNOWN_")
-                        && let Ok(parsed) = rest.parse::<u32>()
-                    {
-                        parsed
-                    } else if *fallback != 0 || def.enum_by_value.contains_key(fallback) {
-                        *fallback
-                    } else {
-                        return Err(DesignError::Codec(format!(
-                            "unknown enum variant `{label}` for `{type_name}`"
+                match value {
+                    KiwiValue::Enum(l, fb) => lookup(l)
+                        .or_else(|| (*fb != 0 || def.enum_by_value.contains_key(fb)).then_some(*fb))
+                        .ok_or_else(|| unk(l))?,
+                    KiwiValue::String(l) => lookup(l).ok_or_else(|| unk(l))?,
+                    KiwiValue::Uint(v) => *v,
+                    KiwiValue::Int(v) => u32::try_from(*v)
+                        .map_err(|_| codec(format!("negative enum value {v} for `{type_name}`")))?,
+                    _ => {
+                        return Err(codec(format!(
+                            "expected enum value for `{type_name}`, got {value:?}"
                         )));
                     }
-                }
-                KiwiValue::String(label) => {
-                    if let Some(&v) = def.enum_by_name.get(label) {
-                        v
-                    } else if let Some(rest) = label.strip_prefix("UNKNOWN_")
-                        && let Ok(parsed) = rest.parse::<u32>()
-                    {
-                        parsed
-                    } else {
-                        return Err(DesignError::Codec(format!(
-                            "unknown enum variant `{label}` for `{type_name}`"
-                        )));
-                    }
-                }
-                KiwiValue::Uint(v) => *v,
-                KiwiValue::Int(v) => u32::try_from(*v).map_err(|_| {
-                    DesignError::Codec(format!("negative enum value {v} for `{type_name}`"))
-                })?,
-                _ => {
-                    return Err(DesignError::Codec(format!(
-                        "expected enum value for `{type_name}`, got {value:?}"
-                    )));
                 }
             };
-            writer.write_var_uint(num);
-            Ok(())
+            writer.w_var_uint(num)
         }
-        KiwiDefKind::Struct => {
+        KiwiDefKind::Struct | KiwiDefKind::Message => {
+            let lbl = if def.kind == KiwiDefKind::Struct {
+                "struct"
+            } else {
+                "message"
+            };
             let map = value.as_object().ok_or_else(|| {
-                DesignError::Codec(format!(
-                    "expected object for struct `{type_name}`, got {value:?}"
+                codec(format!(
+                    "expected object for {lbl} `{type_name}`, got {value:?}"
                 ))
             })?;
             if strict {
                 for (k, v) in map {
                     if !matches!(v, KiwiValue::Null) && !def.fields_by_name.contains_key(k) {
-                        return Err(DesignError::Codec(format!(
-                            "unknown struct field `{type_name}.{k}` in strict encode"
+                        return Err(codec(format!(
+                            "unknown {lbl} field `{type_name}.{k}` in strict encode"
                         )));
                     }
                 }
             }
-            for field in &def.fields {
-                let field_val = map.get(&field.name).ok_or_else(|| {
-                    DesignError::Codec(format!(
-                        "missing required struct field `{type_name}.{}`",
-                        field.name
-                    ))
-                })?;
-                encode_field(schema, field, field_val, writer, depth, strict)?;
-            }
-            Ok(())
-        }
-        KiwiDefKind::Message => {
-            let map = value.as_object().ok_or_else(|| {
-                DesignError::Codec(format!(
-                    "expected object for message `{type_name}`, got {value:?}"
-                ))
-            })?;
-            if strict {
-                for (k, v) in map {
-                    if !matches!(v, KiwiValue::Null) && !def.fields_by_name.contains_key(k) {
-                        return Err(DesignError::Codec(format!(
-                            "unknown message field `{type_name}.{k}` in strict encode"
-                        )));
+            if def.kind == KiwiDefKind::Struct {
+                for field in &def.fields {
+                    let fv = map.get(&field.name).ok_or_else(|| {
+                        codec(format!(
+                            "missing required struct field `{type_name}.{}`",
+                            field.name
+                        ))
+                    })?;
+                    encode_field(schema, field, fv, writer, depth, strict)?;
+                }
+            } else {
+                for field in &def.fields {
+                    if let Some(fv) = map.get(&field.name)
+                        && !matches!(fv, KiwiValue::Null)
+                    {
+                        writer.w_var_uint(field.value)?;
+                        encode_field(schema, field, fv, writer, depth, strict)?;
                     }
                 }
+                writer.w_byte(0)?;
             }
-            for field in &def.fields {
-                if let Some(field_val) = map.get(&field.name)
-                    && !matches!(field_val, KiwiValue::Null)
-                {
-                    writer.write_var_uint(field.value);
-                    encode_field(schema, field, field_val, writer, depth, strict)?;
-                }
-            }
-            writer.write_var_uint(0);
             Ok(())
         }
     }
+}
+
+fn encode_unbudgeted(
+    schema: &KiwiSchema,
+    type_name: &str,
+    value: &KiwiValue,
+    strict: bool,
+) -> DesignResult<Vec<u8>> {
+    let mut writer = EncodeWriter {
+        w: ByteWriter::with_capacity(256),
+        budget: None,
+    };
+    encode_named(schema, type_name, value, &mut writer, 0, strict)?;
+    Ok(writer.w.into_vec())
+}
+
+fn encode_budgeted(
+    schema: &KiwiSchema,
+    type_name: &str,
+    value: &KiwiValue,
+    budget: &RequestMemoryBudget,
+    strict: bool,
+) -> DesignResult<(Vec<u8>, MemoryReservation)> {
+    let mut writer = EncodeWriter {
+        w: ByteWriter::new(),
+        budget: Some((budget, budget.try_reserve(0)?)),
+    };
+    encode_named(schema, type_name, value, &mut writer, 0, strict)?;
+    let (_, mut res) = writer
+        .budget
+        .ok_or_else(|| codec("missing budget reservation in budgeted encode"))?;
+    let mut out = writer.w.into_vec();
+    finalize_budgeted_vec(&mut out, 0, budget, &mut res)?;
+    Ok((out, res))
 }
 
 pub fn encode_message(
@@ -518,9 +591,7 @@ pub fn encode_message(
     type_name: &str,
     value: &KiwiValue,
 ) -> DesignResult<Vec<u8>> {
-    let mut writer = ByteWriter::with_capacity(256);
-    encode_named(schema, type_name, value, &mut writer, 0, false)?;
-    Ok(writer.into_vec())
+    encode_unbudgeted(schema, type_name, value, false)
 }
 
 pub fn encode_message_strict(
@@ -528,20 +599,36 @@ pub fn encode_message_strict(
     type_name: &str,
     value: &KiwiValue,
 ) -> DesignResult<Vec<u8>> {
-    let mut writer = ByteWriter::with_capacity(256);
-    encode_named(schema, type_name, value, &mut writer, 0, true)?;
-    Ok(writer.into_vec())
+    encode_unbudgeted(schema, type_name, value, true)
 }
 
-fn transcode_err(
-    kind: SchemaTranscodeErrorKind,
-    field_path: impl Into<String>,
-    message: impl Into<String>,
+pub fn encode_message_with_budget(
+    schema: &KiwiSchema,
+    type_name: &str,
+    value: &KiwiValue,
+    budget: &RequestMemoryBudget,
+) -> DesignResult<(Vec<u8>, MemoryReservation)> {
+    encode_budgeted(schema, type_name, value, budget, false)
+}
+
+pub fn encode_message_strict_with_budget(
+    schema: &KiwiSchema,
+    type_name: &str,
+    value: &KiwiValue,
+    budget: &RequestMemoryBudget,
+) -> DesignResult<(Vec<u8>, MemoryReservation)> {
+    encode_budgeted(schema, type_name, value, budget, true)
+}
+
+fn tc(
+    k: SchemaTranscodeErrorKind,
+    p: impl Into<String>,
+    m: impl Into<String>,
 ) -> SchemaTranscodeError {
     SchemaTranscodeError {
-        kind,
-        field_path: field_path.into(),
-        message: message.into(),
+        kind: k,
+        field_path: p.into(),
+        message: m.into(),
     }
 }
 
@@ -554,7 +641,7 @@ fn join_path(base: &str, seg: &str) -> String {
 }
 
 fn tc_shape(path: &str, expected: &str, value: &KiwiValue) -> SchemaTranscodeError {
-    transcode_err(
+    tc(
         SchemaTranscodeErrorKind::InvalidValueShape,
         path,
         format!("expected {expected}, got {value:?}"),
@@ -567,46 +654,62 @@ struct TranscodeCtx<'a> {
 }
 
 impl<'a> TranscodeCtx<'a> {
+    fn check_depth_tc(depth: usize, path: &str) -> Result<(), SchemaTranscodeError> {
+        if depth > MAX_KIWI_DEPTH {
+            let msg = format!("Kiwi transcode depth {depth} exceeds MAX_KIWI_DEPTH");
+            Err(tc(SchemaTranscodeErrorKind::DepthExceeded, path, msg))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn resolve_defs(
+        &self,
+        src_type: &str,
+        dst_type: &str,
+        path: &str,
+    ) -> Result<(&'a KiwiDef, &'a KiwiDef), SchemaTranscodeError> {
+        use SchemaTranscodeErrorKind as Tk;
+        let dst_def = self.target.definition(dst_type).map_err(|_| {
+            tc(
+                Tk::MissingTargetType,
+                path,
+                format!("target schema missing type `{dst_type}`"),
+            )
+        })?;
+        let src_def = self.source.definition(src_type).map_err(|_| {
+            tc(
+                Tk::IncompatibleFieldType,
+                path,
+                format!("source schema missing type `{src_type}`"),
+            )
+        })?;
+        if src_def.kind != dst_def.kind {
+            let msg = format!(
+                "type kind mismatch: `{src_type}` ({:?}) vs `{dst_type}` ({:?})",
+                src_def.kind, dst_def.kind
+            );
+            return Err(tc(Tk::IncompatibleFieldType, path, msg));
+        }
+        Ok((src_def, dst_def))
+    }
+
     fn check_types_compatible(
         &self,
         src_ft: &KiwiFieldType,
         dst_ft: &KiwiFieldType,
         path: &str,
     ) -> Result<(), SchemaTranscodeError> {
+        use SchemaTranscodeErrorKind as Tk;
         match (src_ft, dst_ft) {
             (KiwiFieldType::Named(s), KiwiFieldType::Named(d)) => {
-                let sdef = self.source.definition(s).map_err(|_| {
-                    transcode_err(
-                        SchemaTranscodeErrorKind::IncompatibleFieldType,
-                        path,
-                        format!("source schema missing type `{s}`"),
-                    )
-                })?;
-                let ddef = self.target.definition(d).map_err(|_| {
-                    transcode_err(
-                        SchemaTranscodeErrorKind::MissingTargetType,
-                        path,
-                        format!("target schema missing type `{d}`"),
-                    )
-                })?;
-                if sdef.kind != ddef.kind {
-                    return Err(transcode_err(
-                        SchemaTranscodeErrorKind::IncompatibleFieldType,
-                        path,
-                        format!(
-                            "type kind mismatch: `{s}` ({:?}) vs `{d}` ({:?})",
-                            sdef.kind, ddef.kind
-                        ),
-                    ));
-                }
-                Ok(())
+                self.resolve_defs(s, d, path).map(|_| ())
             }
             (a, b) if a == b => Ok(()),
-            _ => Err(transcode_err(
-                SchemaTranscodeErrorKind::IncompatibleFieldType,
-                path,
-                format!("incompatible field types: {src_ft:?} vs {dst_ft:?}"),
-            )),
+            _ => {
+                let msg = format!("incompatible field types: {src_ft:?} vs {dst_ft:?}");
+                Err(tc(Tk::IncompatibleFieldType, path, msg))
+            }
         }
     }
 
@@ -618,15 +721,10 @@ impl<'a> TranscodeCtx<'a> {
         path: &str,
         depth: usize,
     ) -> Result<KiwiValue, SchemaTranscodeError> {
-        if depth > MAX_KIWI_DEPTH {
-            return Err(transcode_err(
-                SchemaTranscodeErrorKind::DepthExceeded,
-                path,
-                format!("Kiwi transcode depth {depth} exceeds MAX_KIWI_DEPTH"),
-            ));
-        }
+        use SchemaTranscodeErrorKind as Tk;
+        Self::check_depth_tc(depth, path)?;
         self.check_types_compatible(src_ft, dst_ft, path)?;
-        let shape = |msg| transcode_err(SchemaTranscodeErrorKind::InvalidValueShape, path, msg);
+        let shape = |msg| tc(Tk::InvalidValueShape, path, msg);
         match (src_ft, dst_ft) {
             (KiwiFieldType::Named(s), KiwiFieldType::Named(d)) => {
                 self.transcode_named(s, d, value, path, depth + 1)
@@ -663,11 +761,10 @@ impl<'a> TranscodeCtx<'a> {
             (KiwiFieldType::Uint64, KiwiFieldType::Uint64) => {
                 value.to_u64_strict().map(KiwiValue::Uint64).map_err(shape)
             }
-            _ => Err(transcode_err(
-                SchemaTranscodeErrorKind::IncompatibleFieldType,
-                path,
-                format!("incompatible field types: {src_ft:?} vs {dst_ft:?}"),
-            )),
+            _ => {
+                let msg = format!("incompatible field types: {src_ft:?} vs {dst_ft:?}");
+                Err(tc(Tk::IncompatibleFieldType, path, msg))
+            }
         }
     }
 
@@ -679,11 +776,12 @@ impl<'a> TranscodeCtx<'a> {
         path: &str,
         depth: usize,
     ) -> Result<KiwiValue, SchemaTranscodeError> {
+        use SchemaTranscodeErrorKind as Tk;
         let (Some(src_ft), Some(dst_ft)) =
             (src_field.field_type.as_ref(), dst_field.field_type.as_ref())
         else {
-            return Err(transcode_err(
-                SchemaTranscodeErrorKind::IncompatibleFieldType,
+            return Err(tc(
+                Tk::IncompatibleFieldType,
                 path,
                 "field is missing a Kiwi field type",
             ));
@@ -698,13 +796,9 @@ impl<'a> TranscodeCtx<'a> {
                 KiwiValue::Array(items) => {
                     let mut out = Vec::with_capacity(items.len());
                     for (idx, item) in items.iter().enumerate() {
-                        let b = item.to_u8_strict().map_err(|msg| {
-                            transcode_err(
-                                SchemaTranscodeErrorKind::InvalidValueShape,
-                                format!("{path}[{idx}]"),
-                                msg,
-                            )
-                        })?;
+                        let b = item
+                            .to_u8_strict()
+                            .map_err(|m| tc(Tk::InvalidValueShape, format!("{path}[{idx}]"), m))?;
                         out.push(b);
                     }
                     Ok(KiwiValue::Bytes(out))
@@ -717,8 +811,13 @@ impl<'a> TranscodeCtx<'a> {
             .ok_or_else(|| tc_shape(path, "array", value))?;
         let mut out = Vec::with_capacity(items.len());
         for (idx, item) in items.iter().enumerate() {
-            let elem_path = format!("{path}[{idx}]");
-            out.push(self.transcode_type(src_ft, dst_ft, item, &elem_path, depth)?);
+            out.push(self.transcode_type(
+                src_ft,
+                dst_ft,
+                item,
+                &format!("{path}[{idx}]"),
+                depth,
+            )?);
         }
         Ok(KiwiValue::Array(out))
     }
@@ -731,153 +830,94 @@ impl<'a> TranscodeCtx<'a> {
         path: &str,
         depth: usize,
     ) -> Result<KiwiValue, SchemaTranscodeError> {
-        if depth > MAX_KIWI_DEPTH {
-            return Err(transcode_err(
-                SchemaTranscodeErrorKind::DepthExceeded,
-                path,
-                format!("Kiwi transcode depth {depth} exceeds MAX_KIWI_DEPTH"),
-            ));
-        }
+        use SchemaTranscodeErrorKind as Tk;
+        Self::check_depth_tc(depth, path)?;
         let err_path = if path.is_empty() { dst_type } else { path };
-        let dst_def = self.target.definition(dst_type).map_err(|_| {
-            transcode_err(
-                SchemaTranscodeErrorKind::MissingTargetType,
-                err_path,
-                format!("target schema missing type `{dst_type}`"),
-            )
-        })?;
-        let src_def = self.source.definition(src_type).map_err(|_| {
-            transcode_err(
-                SchemaTranscodeErrorKind::IncompatibleFieldType,
-                err_path,
-                format!("source schema missing type `{src_type}`"),
-            )
-        })?;
-        if src_def.kind != dst_def.kind {
-            return Err(transcode_err(
-                SchemaTranscodeErrorKind::IncompatibleFieldType,
-                err_path,
-                format!(
-                    "type kind mismatch: `{src_type}` ({:?}) vs `{dst_type}` ({:?})",
-                    src_def.kind, dst_def.kind
-                ),
-            ));
-        }
+        let (src_def, dst_def) = self.resolve_defs(src_type, dst_type, err_path)?;
         match src_def.kind {
             KiwiDefKind::Enum => {
-                let variant_name =
-                    match value {
-                        KiwiValue::Enum(label, _) | KiwiValue::String(label) => {
-                            if label.starts_with("UNKNOWN_")
-                                || !src_def.enum_by_name.contains_key(label)
-                            {
-                                return Err(transcode_err(
-                                    SchemaTranscodeErrorKind::UnknownSourceEnumDiscriminant,
-                                    err_path,
-                                    format!(
-                                        "unknown source enum variant `{label}` on `{src_type}`"
-                                    ),
-                                ));
-                            }
-                            label.as_str()
+                let unk_src = |m: String| tc(Tk::UnknownSourceEnumDiscriminant, err_path, m);
+                let variant_name = match value {
+                    KiwiValue::Enum(label, _) | KiwiValue::String(label) => {
+                        if label.starts_with("UNKNOWN_")
+                            || !src_def.enum_by_name.contains_key(label)
+                        {
+                            return Err(unk_src(format!(
+                                "unknown source enum variant `{label}` on `{src_type}`"
+                            )));
                         }
-                        KiwiValue::Uint(disc) => src_def
+                        label.as_str()
+                    }
+                    KiwiValue::Uint(_) | KiwiValue::Int(_) => {
+                        let disc = match value {
+                            KiwiValue::Uint(d) => *d,
+                            KiwiValue::Int(i) => u32::try_from(*i).map_err(|_| {
+                                unk_src(format!("negative enum discriminant {i} on `{src_type}`"))
+                            })?,
+                            _ => unreachable!(),
+                        };
+                        src_def
                             .enum_by_value
-                            .get(disc)
+                            .get(&disc)
                             .map(String::as_str)
                             .ok_or_else(|| {
-                                transcode_err(
-                                    SchemaTranscodeErrorKind::UnknownSourceEnumDiscriminant,
-                                    err_path,
-                                    format!(
-                                        "unknown source enum discriminant {disc} on `{src_type}`"
-                                    ),
-                                )
-                            })?,
-                        KiwiValue::Int(i) => {
-                            let disc = u32::try_from(*i).map_err(|_| {
-                                transcode_err(
-                                    SchemaTranscodeErrorKind::UnknownSourceEnumDiscriminant,
-                                    err_path,
-                                    format!("negative enum discriminant {i} on `{src_type}`"),
-                                )
-                            })?;
-                            src_def.enum_by_value.get(&disc).map(String::as_str).ok_or_else(|| {
-                            transcode_err(
-                                SchemaTranscodeErrorKind::UnknownSourceEnumDiscriminant,
-                                err_path,
-                                format!("unknown source enum discriminant {disc} on `{src_type}`"),
-                            )
-                        })?
-                        }
-                        _ => {
-                            return Err(transcode_err(
-                                SchemaTranscodeErrorKind::InvalidValueShape,
-                                err_path,
-                                format!("expected enum value for `{src_type}`, got {value:?}"),
-                            ));
-                        }
-                    };
+                                unk_src(format!(
+                                    "unknown source enum discriminant {disc} on `{src_type}`"
+                                ))
+                            })?
+                    }
+                    _ => {
+                        let m = format!("expected enum value for `{src_type}`, got {value:?}");
+                        return Err(tc(Tk::InvalidValueShape, err_path, m));
+                    }
+                };
                 let Some(&target_disc) = dst_def.enum_by_name.get(variant_name) else {
-                    return Err(transcode_err(
-                        SchemaTranscodeErrorKind::MissingTargetEnumVariant,
-                        err_path,
-                        format!("target enum `{dst_type}` missing variant `{variant_name}`"),
-                    ));
+                    let m = format!("target enum `{dst_type}` missing variant `{variant_name}`");
+                    return Err(tc(Tk::MissingTargetEnumVariant, err_path, m));
                 };
                 Ok(KiwiValue::Enum(variant_name.to_owned(), target_disc))
             }
             KiwiDefKind::Message | KiwiDefKind::Struct => {
                 let map = value.as_object().ok_or_else(|| {
-                    transcode_err(
-                        SchemaTranscodeErrorKind::InvalidValueShape,
-                        err_path,
-                        format!("expected object for `{src_type}`, got {value:?}"),
-                    )
+                    let m = format!("expected object for `{src_type}`, got {value:?}");
+                    tc(Tk::InvalidValueShape, err_path, m)
                 })?;
                 let mut out = BTreeMap::new();
                 for (k, v) in map {
                     if src_def.kind == KiwiDefKind::Message && matches!(v, KiwiValue::Null) {
                         continue;
                     }
-                    let field_path = join_path(path, k);
-                    let Some(&dst_idx) = dst_def.fields_by_name.get(k) else {
-                        return Err(transcode_err(
-                            SchemaTranscodeErrorKind::SourceOnlyField,
-                            field_path,
+                    let fp = join_path(path, k);
+                    let Some(&di) = dst_def.fields_by_name.get(k) else {
+                        return Err(tc(
+                            Tk::SourceOnlyField,
+                            fp,
                             format!("target `{dst_type}` missing field `{k}`"),
                         ));
                     };
-                    let Some(&src_idx) = src_def.fields_by_name.get(k) else {
-                        return Err(transcode_err(
-                            SchemaTranscodeErrorKind::SourceOnlyField,
-                            field_path,
+                    let Some(&si) = src_def.fields_by_name.get(k) else {
+                        return Err(tc(
+                            Tk::SourceOnlyField,
+                            fp,
                             format!("source `{src_type}` missing field `{k}`"),
                         ));
                     };
-                    let src_field = &src_def.fields[src_idx];
-                    let dst_field = &dst_def.fields[dst_idx];
-                    if src_field.is_array != dst_field.is_array {
-                        return Err(transcode_err(
-                            SchemaTranscodeErrorKind::ArrayMismatch,
-                            field_path,
+                    let (sf, df) = (&src_def.fields[si], &dst_def.fields[di]);
+                    if sf.is_array != df.is_array {
+                        return Err(tc(
+                            Tk::ArrayMismatch,
+                            fp,
                             format!("array mismatch on `{dst_type}.{k}`"),
                         ));
                     }
-                    let tv = self.transcode_field(src_field, dst_field, v, &field_path, depth)?;
-                    out.insert(k.clone(), tv);
+                    out.insert(k.clone(), self.transcode_field(sf, df, v, &fp, depth)?);
                 }
                 if dst_def.kind == KiwiDefKind::Struct {
-                    for dst_field in &dst_def.fields {
-                        if !out.contains_key(&dst_field.name) {
-                            return Err(transcode_err(
-                                SchemaTranscodeErrorKind::InvalidValueShape,
-                                join_path(path, &dst_field.name),
-                                format!(
-                                    "missing required struct field `{dst_type}.{}`",
-                                    dst_field.name
-                                ),
-                            ));
+                    for df in &dst_def.fields {
+                        if !out.contains_key(&df.name) {
+                            let m =
+                                format!("missing required struct field `{dst_type}.{}`", df.name);
+                            return Err(tc(Tk::InvalidValueShape, join_path(path, &df.name), m));
                         }
                     }
                 }

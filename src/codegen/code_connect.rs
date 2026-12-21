@@ -1,11 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use serde::Serialize;
-
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    AkDesignDocument, CodeConnectEntry, CodeConnectLabel, McpToolResult, NodeId, OccurrenceId,
-    ResolvedView,
+    AkDesignDocument, CodeConnectEntry, CodeConnectLabel, McpCodeConnectEntry,
+    McpStructuredContent, McpToolResult, NodeId, OccurrenceId, ResolvedView,
 };
 
 fn path_outside(path: &str, reason: &str) -> DesignError {
@@ -190,14 +188,6 @@ pub fn collect_subtree_code_connect(
     Ok(out)
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct McpCodeConnectWireEntry<'a> {
-    source: &'a str,
-    component_name: &'a str,
-    label: &'a str,
-}
-
 pub fn get_code_connect_map_mcp(
     doc: &AkDesignDocument,
     node_ids: Option<&[String]>,
@@ -218,20 +208,22 @@ pub fn get_code_connect_map_mcp(
         }
         lines.join("\n")
     };
-    let wire_map: BTreeMap<&str, McpCodeConnectWireEntry<'_>> = map
-        .iter()
+    let wire_map: BTreeMap<String, McpCodeConnectEntry> = map
+        .into_iter()
         .map(|(node_id, entry)| {
+            let label = format_code_connect_label(&entry.label).to_owned();
             (
-                node_id.as_str(),
-                McpCodeConnectWireEntry {
-                    source: entry.source.as_str(),
-                    component_name: entry.component_name.as_str(),
-                    label: format_code_connect_label(&entry.label),
+                node_id,
+                McpCodeConnectEntry {
+                    source: entry.source,
+                    component_name: entry.component_name,
+                    label,
                 },
             )
         })
         .collect();
-    let structured =
-        serde_json::to_value(&wire_map).map_err(|err| DesignError::Internal(err.to_string()))?;
-    Ok(McpToolResult::ok(summary, structured))
+    Ok(McpToolResult::ok(
+        summary,
+        McpStructuredContent::CodeConnectMap(wire_map),
+    ))
 }

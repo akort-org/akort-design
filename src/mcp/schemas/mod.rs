@@ -1,8 +1,6 @@
 mod parse;
 mod types;
 
-use serde_json::Value;
-
 pub use parse::{parse_grouped_call, parse_tool_call};
 pub use types::{
     GetCodeConnectMapArgs, GetDesignContextArgs, GetMetadataArgs, GetScreenshotArgs,
@@ -337,6 +335,6 @@ pub fn find_tool(name: &str) -> Option<&'static ToolSpec> {
     TOOL_REGISTRY.iter().find(|spec| spec.name == name)
 }
 
-pub fn estimate_tokens(value: &Value) -> usize {
+pub fn estimate_tokens<T: serde::Serialize + ?Sized>(value: &T) -> usize {
     serde_json::to_string(value).map_or(0, |s| s.len().div_ceil(4))
 }

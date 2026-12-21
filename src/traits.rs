@@ -5,7 +5,7 @@ use crate::ir::{
     AkDesignDocument, AssetStore, CodeConnectEntry, CompiledFigArtifact, DiffOptions, FontFaceData,
     LayoutBox, McpToolResult, NodeId, OccurrenceId, ParityReport, ParityTarget, ParseMode,
     ParsedModule, PixelDiffReport, PreparedRenderData, ResolvedView, RgbaImage, ShapedText,
-    TextData, TextMetrics, ThemeOverlay, ViewportSpec,
+    TextData, TextMetrics, ThemeOverlay, VerifyDesignParams, ViewportSpec,
 };
 
 pub trait DesignParser: Send + Sync {
@@ -133,10 +133,6 @@ pub trait DesignService: Send + Sync {
         file: &str,
         node_ids: Option<&[String]>,
     ) -> DesignResult<BTreeMap<String, CodeConnectEntry>>;
-    fn verify_design(
-        &self,
-        file: &str,
-        mode: &str,
-        params: &serde_json::Value,
-    ) -> DesignResult<McpToolResult>;
+    fn verify_design(&self, file: &str, params: &VerifyDesignParams)
+    -> DesignResult<McpToolResult>;
 }

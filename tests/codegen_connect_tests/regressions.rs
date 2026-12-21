@@ -4,8 +4,8 @@ use akort_design::codegen::get_design_context;
 use akort_design::ir::{
     AkDesignDocument, AutoLayout, ColorRgba, CornerRadii, ExpandedInstance, LayoutBox, LayoutMode,
     NodeId, NodeKind, NodeRecord, OccurrenceId, Paint, PaintKind, ResolvedStyleSnapshot,
-    ResolvedView, SharedStyle, SharedStyleKind, Stroke, TextData, TextStyle, VariableBindings,
-    VariableCollection, VariableDef, VariableMode, VariableType, VariableValue,
+    ResolvedTokenValue, ResolvedView, SharedStyle, SharedStyleKind, Stroke, TextData, TextStyle,
+    VariableBindings, VariableCollection, VariableDef, VariableMode, VariableType, VariableValue,
 };
 
 use crate::common::build_card_fixture;
@@ -295,19 +295,20 @@ fn f19_occurrence_node_values_and_resolved_styles_override_global_tokens() {
             .contains(".gap(gpui::px(theme::METRICS_SPACE_MD))")
     );
     assert_eq!(
-        gpui.resolved_tokens.get("Theme.bg.card").unwrap(),
-        "#111827"
+        gpui.resolved_tokens.get("Theme.bg.card"),
+        Some(&ResolvedTokenValue::String("#111827".into()))
     );
     assert_eq!(
-        gpui.resolved_tokens.get("Theme.fg.primary").unwrap(),
-        "#f8fafc"
+        gpui.resolved_tokens.get("Theme.fg.primary"),
+        Some(&ResolvedTokenValue::String("#f8fafc".into()))
     );
-    assert_eq!(gpui.resolved_tokens.get("Theme.border").unwrap(), "#334155");
     assert_eq!(
-        gpui.resolved_tokens
-            .get("Metrics.space.md")
-            .and_then(|v| v.as_f64()),
-        Some(16.0)
+        gpui.resolved_tokens.get("Theme.border"),
+        Some(&ResolvedTokenValue::String("#334155".into()))
+    );
+    assert_eq!(
+        gpui.resolved_tokens.get("Metrics.space.md"),
+        Some(&ResolvedTokenValue::Number(16.0))
     );
     assert!(
         gpui.diagnostics.is_empty(),
@@ -322,16 +323,16 @@ fn f19_occurrence_node_values_and_resolved_styles_override_global_tokens() {
     assert!(react.code.contains("border-[var(--color-theme-border)]"));
     assert!(react.code.contains("gap-[var(--spacing-metrics-space-md)]"));
     assert_eq!(
-        react.resolved_tokens.get("Theme.bg.card").unwrap(),
-        "#111827"
+        react.resolved_tokens.get("Theme.bg.card"),
+        Some(&ResolvedTokenValue::String("#111827".into()))
     );
     assert_eq!(
-        react.resolved_tokens.get("Theme.fg.primary").unwrap(),
-        "#f8fafc"
+        react.resolved_tokens.get("Theme.fg.primary"),
+        Some(&ResolvedTokenValue::String("#f8fafc".into()))
     );
     assert_eq!(
-        react.resolved_tokens.get("Theme.border").unwrap(),
-        "#334155"
+        react.resolved_tokens.get("Theme.border"),
+        Some(&ResolvedTokenValue::String("#334155".into()))
     );
     assert!(
         react.diagnostics.is_empty(),

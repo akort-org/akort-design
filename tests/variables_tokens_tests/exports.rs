@@ -1,9 +1,9 @@
 use std::collections::BTreeMap;
 
 use akort_design::ir::{
-    Effect, EffectKind, FontSpec, GradientStop, NodeId, NodeKind, NodeRecord, Paint, PaintKind,
-    SharedStyle, SharedStyleKind, Stroke, TextData, TextStyle, ThemeOverlay, Transform2D,
-    VariableType, VariableValue,
+    Effect, EffectKind, FontSpec, GradientStop, McpStructuredContent, NodeId, NodeKind, NodeRecord,
+    Paint, PaintKind, SharedStyle, SharedStyleKind, Stroke, TextData, TextStyle, ThemeOverlay,
+    Transform2D, VariableType, VariableValue,
 };
 use akort_design::variables::{
     TokenExportFormat, export_tokens, export_tokens_with_overlay, get_variable_defs,
@@ -172,7 +172,12 @@ fn shared_styles_and_get_variable_defs_subtree_and_mcp() {
         .expect("mcp variable defs");
     assert!(!mcp.is_error());
     assert!(mcp.has_text_content());
-    assert_eq!(mcp.structured_content()["node_id"], "card.root");
+    match mcp.structured_content() {
+        McpStructuredContent::VariableDefs(defs) => {
+            assert_eq!(defs.node_id.as_deref(), Some("card.root"));
+        }
+        other => panic!("expected McpStructuredContent::VariableDefs, got {other:?}"),
+    }
 }
 
 #[test]

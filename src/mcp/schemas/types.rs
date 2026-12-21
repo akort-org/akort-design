@@ -1,8 +1,10 @@
 use std::collections::BTreeMap;
 
-use serde_json::{Map, Value, json};
-
-use crate::ir::{ThemeOverlay, ViewportSpec};
+use crate::ir::{
+    ConditionalIf, ConditionalSchema, ConditionalThen, GroupedToolSchema, InputSchema,
+    McpToolsListPayload, PropertySchema, ThemeOverlay, ToolSchema, VerifyDesignParams,
+    ViewportSpec,
+};
 
 use super::{GROUPED_TOOL_NAME, TOOL_REGISTRY};
 
@@ -125,7 +127,7 @@ impl VerifyMode {
 pub struct VerifyDesignArgs {
     pub file: String,
     pub mode: VerifyMode,
-    pub params: Value,
+    pub params: VerifyDesignParams,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -146,124 +148,91 @@ pub enum ToolArgError {
     InvalidParams(String),
 }
 
-fn param_schema(param: &ParamSpec) -> Value {
-    let mut obj = Map::new();
-    match param.param_type {
-        ParamType::String => {
-            obj.insert("type".to_owned(), json!("string"));
-        }
-        ParamType::Integer => {
-            obj.insert("type".to_owned(), json!("integer"));
-        }
-        ParamType::Number => {
-            obj.insert("type".to_owned(), json!("number"));
-        }
-        ParamType::Boolean => {
-            obj.insert("type".to_owned(), json!("boolean"));
-        }
-        ParamType::StringArray => {
-            obj.insert("type".to_owned(), json!("array"));
-            obj.insert("items".to_owned(), json!({ "type": "string" }));
-        }
-        ParamType::StringEnum(variants) => {
-            obj.insert("type".to_owned(), json!("string"));
-            obj.insert("enum".to_owned(), json!(variants));
-        }
-    }
-    if !param.description.is_empty() {
-        obj.insert("description".to_owned(), json!(param.description));
-    }
-    Value::Object(obj)
+fn param_schema(param: &ParamSpec) -> PropertySchema {
+    let schema = match param.param_type {
+        ParamType::String => PropertySchema::string(),
+        ParamType::Integer => PropertySchema::integer(),
+        ParamType::Number => PropertySchema::number(),
+        ParamType::Boolean => PropertySchema::boolean(),
+        ParamType::StringArray => PropertySchema::string_array(),
+        ParamType::StringEnum(variants) => PropertySchema::string_enum(variants.iter().copied()),
+    };
+    schema.with_description(param.description)
 }
 
-pub fn tool_schema(spec: &ToolSpec) -> Value {
-    let mut properties = Map::new();
+pub fn tool_schema(spec: &ToolSpec) -> ToolSchema {
+    let mut properties = BTreeMap::new();
     let mut required = Vec::new();
     for param in spec.params {
         properties.insert(param.name.to_owned(), param_schema(param));
         if param.required {
-            required.push(Value::String(param.name.to_owned()));
+            required.push(param.name.to_owned());
         }
     }
-    let mut input_schema = Map::new();
-    input_schema.insert("type".to_owned(), json!("object"));
-    input_schema.insert("properties".to_owned(), Value::Object(properties));
-    input_schema.insert("required".to_owned(), Value::Array(required));
-    input_schema.insert("additionalProperties".to_owned(), json!(false));
 
-    let all_of: Vec<Value> = spec
+    let all_of: Vec<ConditionalSchema> = spec
         .verify_modes
         .iter()
         .filter_map(|m| {
-            let mut then_obj = Map::new();
-            if !m.required_params.is_empty() {
-                then_obj.insert("required".to_owned(), json!(m.required_params));
-            }
-            let disallowed: Map<String, Value> = spec
+            let required_params: Vec<String> =
+                m.required_params.iter().map(|s| (*s).to_owned()).collect();
+            let disallowed: BTreeMap<String, bool> = spec
                 .params
                 .iter()
                 .filter(|p| !p.required && !m.allowed_params.contains(&p.name))
-                .map(|p| (p.name.to_owned(), Value::Bool(false)))
+                .map(|p| (p.name.to_owned(), false))
                 .collect();
-            if !disallowed.is_empty() {
-                then_obj.insert("properties".to_owned(), Value::Object(disallowed));
-            }
-            if then_obj.is_empty() {
+            let then_clause = ConditionalThen {
+                required: required_params,
+                properties: disallowed,
+            };
+            if then_clause.is_empty() {
                 return None;
             }
-            Some(json!({
-                "if": {
-                    "properties": {
-                        "mode": { "const": m.mode }
-                    },
-                    "required": ["mode"]
-                },
-                "then": Value::Object(then_obj)
-            }))
+            Some(ConditionalSchema {
+                if_clause: ConditionalIf::const_field("mode", m.mode),
+                then_clause,
+            })
         })
         .collect();
-    if !all_of.is_empty() {
-        input_schema.insert("allOf".to_owned(), Value::Array(all_of));
+
+    let mut input_schema = InputSchema::object(properties, required);
+    input_schema.all_of = all_of;
+
+    ToolSchema {
+        name: spec.name.to_owned(),
+        description: spec.description.to_owned(),
+        input_schema,
     }
-
-    json!({
-        "name": spec.name,
-        "description": spec.description,
-        "inputSchema": Value::Object(input_schema)
-    })
 }
 
-pub fn tools_list_payload() -> Value {
-    let tools: Vec<Value> = TOOL_REGISTRY.iter().map(tool_schema).collect();
-    json!({ "tools": tools })
+pub fn tools_list_payload() -> McpToolsListPayload {
+    McpToolsListPayload {
+        tools: TOOL_REGISTRY.iter().map(tool_schema).collect(),
+    }
 }
 
-pub fn grouped_schema() -> Value {
-    let actions: Vec<&str> = TOOL_REGISTRY.iter().map(|spec| spec.name).collect();
-    json!({
-        "name": GROUPED_TOOL_NAME,
-        "description": "Read-only design inspect, render, and verify",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": actions,
-                    "description": "Read-only operation"
-                },
-                "file": {
-                    "type": "string",
-                    "description": "Design file path"
-                },
-                "args": {
-                    "type": "object",
-                    "description": "Action-specific options"
-                }
-            },
-            "required": ["action", "file"],
-            "additionalProperties": false
-        }
-    })
+pub fn grouped_schema() -> GroupedToolSchema {
+    let actions = TOOL_REGISTRY.iter().map(|spec| spec.name);
+    let mut properties = BTreeMap::new();
+    properties.insert(
+        "action".to_owned(),
+        PropertySchema::string_enum(actions).with_description("Read-only operation"),
+    );
+    properties.insert(
+        "file".to_owned(),
+        PropertySchema::string().with_description("Design file path"),
+    );
+    properties.insert(
+        "args".to_owned(),
+        PropertySchema::object().with_description("Action-specific options"),
+    );
+
+    GroupedToolSchema {
+        name: GROUPED_TOOL_NAME.to_owned(),
+        description: "Read-only design inspect, render, and verify".to_owned(),
+        input_schema: InputSchema::object(properties, vec!["action".to_owned(), "file".to_owned()]),
+    }
 }
 
 pub fn parse_theme_overlay(

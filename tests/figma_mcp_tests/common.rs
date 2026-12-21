@@ -7,8 +7,9 @@ use serde_json::{Value, json};
 
 use akort_design::error::{DesignError, DesignResult, ParseDiagnostic};
 use akort_design::ir::{
-    CodeConnectEntry, CodeConnectLabel, CompiledFigArtifact, McpContentBlock, McpToolResult,
-    ThemeOverlay, ViewportSpec,
+    CodeConnectEntry, CodeConnectLabel, CompiledFigArtifact, McpContentBlock, McpMetadataContent,
+    McpScreenshotContent, McpStructuredContent, McpToolResult, PropertyValue, ThemeOverlay,
+    VerifyDesignParams, ViewportSpec,
 };
 use akort_design::limits::MAX_MCP_RESPONSE_BYTES;
 use akort_design::mcp::serve_stdio;
@@ -49,8 +50,7 @@ pub(crate) enum RecordedCall {
     },
     VerifyDesign {
         file: String,
-        mode: String,
-        params: Value,
+        params: VerifyDesignParams,
     },
 }
 
@@ -195,9 +195,10 @@ impl DesignService for MockDesignService {
             r#"<frame id="dashboard" name="Dashboard" x="0" y="0" width="1440" height="900"/>"#;
         Ok(McpToolResult::ok(
             xml,
-            json!({
-                "file": file,
-                "xml": xml,
+            McpStructuredContent::Metadata(McpMetadataContent {
+                xml: xml.to_owned(),
+                file: file.to_owned(),
+                node_id: node_id.map(str::to_owned),
             }),
         ))
     }
@@ -225,11 +226,20 @@ impl DesignService for MockDesignService {
         self.check_forced_error()?;
         Ok(McpToolResult::ok(
             format!("Context for {node_id}"),
-            json!({
-                "nodeId": node_id,
-                "framework": client_frameworks.unwrap_or("gpui"),
-                "code": "div().flex()",
-            }),
+            McpStructuredContent::Custom(BTreeMap::from([
+                (
+                    "nodeId".to_owned(),
+                    PropertyValue::String(node_id.to_owned()),
+                ),
+                (
+                    "framework".to_owned(),
+                    PropertyValue::String(client_frameworks.unwrap_or("gpui").to_owned()),
+                ),
+                (
+                    "code".to_owned(),
+                    PropertyValue::String("div().flex()".to_owned()),
+                ),
+            ])),
         ))
     }
 
@@ -252,10 +262,19 @@ impl DesignService for MockDesignService {
         self.check_forced_error()?;
         Ok(McpToolResult::ok(
             "Resolved 4 tokens",
-            json!({
-                "format": format.unwrap_or("json"),
-                "values": { "Theme.bg.surface": "#0f1115" },
-            }),
+            McpStructuredContent::Custom(BTreeMap::from([
+                (
+                    "format".to_owned(),
+                    PropertyValue::String(format.unwrap_or("json").to_owned()),
+                ),
+                (
+                    "values".to_owned(),
+                    PropertyValue::Object(BTreeMap::from([(
+                        "Theme.bg.surface".to_owned(),
+                        PropertyValue::String("#0f1115".to_owned()),
+                    )])),
+                ),
+            ])),
         ))
     }
 
@@ -288,12 +307,18 @@ impl DesignService for MockDesignService {
                 data: b64,
                 mime_type: "image/png".into(),
             }],
-            json!({
-                "figPath": ".akort/design-cache/abc123.fig",
-                "sha256": "abc123",
-                "width": 1440,
-                "height": 900,
-                "pngBytes": raw.len(),
+            McpStructuredContent::Screenshot(McpScreenshotContent {
+                file: file.to_owned(),
+                node_id: node_id.map(str::to_owned),
+                compiled_fig_path: Some(".akort/design-cache/abc123.fig".into()),
+                compiled_fig_in_memory: false,
+                compiled_fig_sha256: "abc123".into(),
+                png_sha256: "png123".into(),
+                width: 1440,
+                height: 900,
+                scale_applied: scale.unwrap_or(1.0),
+                cache_hit: true,
+                diagnostics: Vec::new(),
             }),
         ))
     }
@@ -328,23 +353,30 @@ impl DesignService for MockDesignService {
         Ok(map)
     }
 
-    fn verify_design(&self, file: &str, mode: &str, params: &Value) -> DesignResult<McpToolResult> {
+    fn verify_design(
+        &self,
+        file: &str,
+        params: &VerifyDesignParams,
+    ) -> DesignResult<McpToolResult> {
+        let mode = params.mode_str();
         self.calls
             .lock()
             .expect("lock calls")
             .push(RecordedCall::VerifyDesign {
                 file: file.to_owned(),
-                mode: mode.to_owned(),
                 params: params.clone(),
             });
         self.check_forced_error()?;
+        let params_prop: PropertyValue =
+            serde_json::from_str(&serde_json::to_string(params).expect("serialize verify params"))
+                .expect("convert verify params to PropertyValue");
         Ok(McpToolResult::ok(
             format!("verify_design({mode}) passed"),
-            json!({
-                "mode": mode,
-                "passed": true,
-                "params": params,
-            }),
+            McpStructuredContent::Custom(BTreeMap::from([
+                ("mode".to_owned(), PropertyValue::String(mode.to_owned())),
+                ("passed".to_owned(), PropertyValue::Bool(true)),
+                ("params".to_owned(), params_prop),
+            ])),
         ))
     }
 }

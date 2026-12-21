@@ -4,10 +4,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    AkDesignDocument, McpToolResult, NodeId, NodeKind, OccurrenceId, ResolvedTokens, SourceId,
-    ThemeOverlay, VariableCollection, VariableMode, VariableValue,
+    AkDesignDocument, McpResolvedSharedStyle, McpStructuredContent, McpToolResult,
+    McpVariableCollectionSummary, McpVariableDefsContent, NodeId, NodeKind, OccurrenceId,
+    ResolvedTokens, SourceId, ThemeOverlay, VariableCollection, VariableMode, VariableValue,
 };
-use crate::limits::{DEFAULT_MAX_MATRIX, MAX_NODES};
+use crate::limits::{DEFAULT_MAX_MATRIX, DesignLimits};
 use crate::variables::export::{TokenExportFormat, export_tokens_scoped};
 
 use super::bindings::{
@@ -93,8 +94,9 @@ fn collect_expanded_node_defs(
     used_style_modes: &mut BTreeMap<String, BTreeMap<String, String>>,
     visiting: &mut BTreeSet<NodeId>,
     visited_count: &mut usize,
+    max_nodes: usize,
 ) -> DesignResult<()> {
-    if *visited_count >= MAX_NODES || !visiting.insert(node_id.clone()) {
+    if *visited_count >= max_nodes || !visiting.insert(node_id.clone()) {
         return Ok(());
     }
     let Some(node) = ctx.doc.nodes.get(node_id) else {
@@ -153,11 +155,12 @@ fn collect_expanded_node_defs(
             used_style_modes,
             visiting,
             visited_count,
+            max_nodes,
         )?;
     }
 
     for child_id in &node.children {
-        if *visited_count >= MAX_NODES {
+        if *visited_count >= max_nodes {
             break;
         }
         let child_occ = occ_id.child(child_id.as_str());
@@ -172,6 +175,7 @@ fn collect_expanded_node_defs(
             used_style_modes,
             visiting,
             visited_count,
+            max_nodes,
         )?;
     }
 
@@ -185,6 +189,17 @@ pub fn get_variable_defs(
     overlay: Option<&ThemeOverlay>,
     format: Option<&str>,
 ) -> DesignResult<VariableDefsReport> {
+    get_variable_defs_with_limits(doc, node_id, overlay, format, &DesignLimits::default())
+}
+
+pub fn get_variable_defs_with_limits(
+    doc: &AkDesignDocument,
+    node_id: Option<&str>,
+    overlay: Option<&ThemeOverlay>,
+    format: Option<&str>,
+    limits: &DesignLimits,
+) -> DesignResult<VariableDefsReport> {
+    let max_nodes = limits.clamped_to_hard_ceilings().max_nodes;
     let ctx = ResolveCtx::new(doc, overlay)?;
     let parent_map = build_parent_map(doc);
 
@@ -304,6 +319,7 @@ pub fn get_variable_defs(
                             &mut used_style_modes,
                             &mut visiting,
                             &mut visited_count,
+                            max_nodes,
                         );
                         visiting.remove(nid);
                         res?;
@@ -420,15 +436,65 @@ pub fn get_variable_defs_mcp(
     overlay: Option<&ThemeOverlay>,
     format: Option<&str>,
 ) -> DesignResult<McpToolResult> {
-    let report = get_variable_defs(doc, node_id, overlay, format)?;
+    get_variable_defs_mcp_with_limits(doc, node_id, overlay, format, &DesignLimits::default())
+}
+
+pub fn get_variable_defs_mcp_with_limits(
+    doc: &AkDesignDocument,
+    node_id: Option<&str>,
+    overlay: Option<&ThemeOverlay>,
+    format: Option<&str>,
+    limits: &DesignLimits,
+) -> DesignResult<McpToolResult> {
+    let report = get_variable_defs_with_limits(doc, node_id, overlay, format, limits)?;
     let text = match &report.formatted {
         Some(rendered) => rendered.clone(),
         None => serde_json::to_string_pretty(&report).map_err(|err| {
             DesignError::Internal(format!("failed to serialize variable defs: {err}"))
         })?,
     };
-    let structured = serde_json::to_value(&report)
-        .map_err(|err| DesignError::Internal(format!("failed to convert variable defs: {err}")))?;
+    let collections = report
+        .collections
+        .into_iter()
+        .map(|(k, v)| {
+            (
+                k,
+                McpVariableCollectionSummary {
+                    name: v.name,
+                    default_mode: v.default_mode,
+                    active_mode: v.active_mode,
+                    modes: v.modes,
+                    variable_count: v.variable_count,
+                },
+            )
+        })
+        .collect();
+    let styles = report
+        .styles
+        .into_iter()
+        .map(|(k, v)| {
+            (
+                k,
+                McpResolvedSharedStyle {
+                    name: v.name,
+                    kind: v.kind,
+                    paints: v.paints,
+                    text_style: v.text_style,
+                    effects: v.effects,
+                },
+            )
+        })
+        .collect();
+    let structured = McpStructuredContent::VariableDefs(Box::new(McpVariableDefsContent {
+        node_id: report.node_id,
+        active_modes: report.active_modes,
+        collections,
+        values: report.values,
+        styles,
+        bindings: report.bindings,
+        format: report.format,
+        formatted: report.formatted,
+    }));
     Ok(McpToolResult::ok(text, structured))
 }
 

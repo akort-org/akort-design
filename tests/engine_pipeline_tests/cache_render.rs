@@ -4,17 +4,18 @@ use akort_design::engine::{
     AKORT_DIR, CommitFailpoint, CommitHooks, DESIGN_CACHE_DIR, DesignEngine, LOCK_FILE_REL,
     RenderRequest,
 };
+use akort_design::error::DesignError;
 use akort_design::fixtures;
 use akort_design::inspector_bridge::ProjectionOptions;
 use akort_design::ir::{
-    ColorRgba, DiffOptions, EditPlan, McpContentBlock, ParityTarget, ParseMode, PlannedFileWrite,
-    ThemeOverlay, VariableValue, ViewportSpec,
+    ColorRgba, DiffOptions, EditPlan, McpContentBlock, McpStructuredContent, ParityTarget,
+    ParseMode, PlannedFileWrite, ThemeOverlay, VariableValue, VerifyDesignParams, ViewportSpec,
 };
 use akort_design::lang::AkDesignParser;
 use akort_design::lint::LintConfig;
 use akort_design::traits::{DesignService, RenderAndCompare};
 use akort_design::variables::TokenExportFormat;
-use serde_json::{Value, json};
+use serde_json::Value;
 use tempfile::TempDir;
 
 use crate::common::{
@@ -107,7 +108,17 @@ fn tx_mcp_read_only_isolation_and_zero_mutation() {
         expected_tx_id
     );
     assert_eq!(
-        expect_pending_tx_id(engine.verify_design("minimal.akdesign", "lint", &json!({}))),
+        expect_pending_tx_id(engine.verify_design(
+            "minimal.akdesign",
+            &VerifyDesignParams::Lint {
+                node_id: None,
+                preset: None,
+                theme_mode: None,
+                all_modes: false,
+                all_viewports: false,
+                max_matrix: None,
+            },
+        )),
         expected_tx_id
     );
     assert_eq!(
@@ -162,9 +173,10 @@ fn engine_design_service_and_inspector_end_to_end() {
         .get_metadata("minimal.akdesign", None, None)
         .expect("get_metadata");
     assert!(!metadata.is_error());
-    let xml = metadata.structured_content()["xml"]
-        .as_str()
-        .expect("xml string");
+    let xml = match metadata.structured_content() {
+        McpStructuredContent::Metadata(content) => &content.xml,
+        other => panic!("expected Metadata structured content, got {other:?}"),
+    };
     assert!(xml.contains("dashboard"));
     assert!(xml.contains("header"));
 
@@ -239,47 +251,84 @@ fn engine_design_service_and_inspector_end_to_end() {
     let verify_lint = engine
         .verify_design(
             "minimal.akdesign",
-            "lint",
-            &json!({ "preset": "recommended" }),
+            &VerifyDesignParams::Lint {
+                node_id: None,
+                preset: Some("recommended".to_owned()),
+                theme_mode: None,
+                all_modes: false,
+                all_viewports: false,
+                max_matrix: None,
+            },
         )
         .expect("verify lint");
     assert!(!verify_lint.is_error());
-    assert_eq!(verify_lint.structured_content()["mode"], "lint");
+    match verify_lint.structured_content() {
+        McpStructuredContent::VerifyLint(content) => assert_eq!(content.mode, "lint"),
+        other => panic!("expected VerifyLint structured content, got {other:?}"),
+    }
 
     let verify_overlaps = engine
-        .verify_design("minimal.akdesign", "overlaps", &json!({}))
+        .verify_design(
+            "minimal.akdesign",
+            &VerifyDesignParams::Overlaps {
+                node_id: None,
+                size: None,
+                all_viewports: false,
+                max_matrix: None,
+            },
+        )
         .expect("verify overlaps");
     assert!(!verify_overlaps.is_error());
-    assert_eq!(verify_overlaps.structured_content()["mode"], "overlaps");
-    assert_eq!(
-        verify_overlaps.structured_content()["passed"].as_bool(),
-        Some(true)
-    );
+    match verify_overlaps.structured_content() {
+        McpStructuredContent::VerifyOverlaps(content) => {
+            assert_eq!(content.mode, "overlaps");
+            assert!(content.passed);
+        }
+        other => panic!("expected VerifyOverlaps structured content, got {other:?}"),
+    }
 
     let verify_pixels = engine
         .verify_design(
             "minimal.akdesign",
-            "diff_pixels",
-            &json!({ "target": "header_ref.png", "nodeId": "header", "scale": 1.0 }),
+            &VerifyDesignParams::DiffPixels {
+                target: "header_ref.png".to_owned(),
+                node_id: Some("header".to_owned()),
+                scale: Some(1.0),
+                threshold: None,
+                ignore_aa: true,
+                include_diff_image: false,
+            },
         )
         .expect("verify diff_pixels");
     assert!(!verify_pixels.is_error());
-    assert_eq!(verify_pixels.structured_content()["mode"], "diff_pixels");
-    assert_eq!(verify_pixels.structured_content()["changed_pixels"], 0);
+    match verify_pixels.structured_content() {
+        McpStructuredContent::VerifyDiffPixels(content) => {
+            assert_eq!(content.mode, "diff_pixels");
+            assert_eq!(content.changed_pixels, 0);
+        }
+        other => panic!("expected VerifyDiffPixels structured content, got {other:?}"),
+    }
 
     let verify_design_diff = engine
         .verify_design(
             "minimal_v2.akdesign",
-            "diff_design",
-            &json!({ "base": "minimal.akdesign", "visual": true }),
+            &VerifyDesignParams::DiffDesign {
+                base: "minimal.akdesign".to_owned(),
+                node_id: None,
+                visual: true,
+                threshold: None,
+                ignore_aa: true,
+            },
         )
         .expect("verify diff_design");
     assert!(!verify_design_diff.is_error());
-    assert_eq!(
-        verify_design_diff.structured_content()["mode"],
-        "diff_design"
-    );
-    assert!(verify_design_diff.structured_content()["visual"].is_object());
+    match verify_design_diff.structured_content() {
+        McpStructuredContent::VerifyDiffDesign(content) => {
+            assert_eq!(content.mode, "diff_design");
+            assert!(content.visual.is_some());
+        }
+        other => panic!("expected VerifyDiffDesign structured content, got {other:?}"),
+    }
 
     let fmt_report = engine
         .fmt("draft.akdesign", true, true)
@@ -419,4 +468,164 @@ fn cache_key_hits_misses_and_override_invalidation() {
     assert!(vp_art_cached.cache_hit);
     assert_eq!(vp_art_cached.path, vp_art.path);
     assert_eq!(vp_art_cached.sha256, vp_art.sha256);
+}
+
+const F75_SCREEN_SOURCE: &str = r#"artboard "Header" id="header" w=64 h=32 fill=#111827 layout=column gap=4 p=4 {
+  rect "Bg" id="header.bg" w=56 h=12 fill=#2563eb
+  text "Title" id="header.title" font="Inter" weight=600 size=12 color=#ffffff
+}
+"#;
+
+#[test]
+fn f75_mcp_enforces_manifest_lowered_max_nodes() {
+    let dir = TempDir::new().expect("tempdir");
+    write_workspace_file(
+        dir.path(),
+        "screens/minimal.akdesign",
+        F75_SCREEN_SOURCE.as_bytes(),
+    );
+    write_workspace_file(dir.path(), "header_ref.png", &make_pattern_png(8, 8));
+    write_workspace_file(
+        dir.path(),
+        "akdesign.toml",
+        b"name = \"F75 Nodes\"\n\n[limits]\nmax_nodes = 2\n",
+    );
+
+    let engine = DesignEngine::new(dir.path()).expect("engine");
+    fn assert_max_nodes<T: std::fmt::Debug>(res: Result<T, DesignError>, label: &str) {
+        let err = res.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                DesignError::LimitExceeded {
+                    limit: "MAX_NODES",
+                    max: 2,
+                    ..
+                }
+            ),
+            "{label} expected MAX_NODES LimitExceeded(max=2), got {err:?}"
+        );
+    }
+
+    assert_max_nodes(
+        engine.get_metadata("screens/minimal.akdesign", None, None),
+        "get_metadata",
+    );
+    assert_max_nodes(
+        engine.get_variable_defs("screens/minimal.akdesign", None, None, Some("json")),
+        "get_variable_defs",
+    );
+    assert_max_nodes(
+        engine.get_design_context(
+            "screens/minimal.akdesign",
+            "header",
+            Some("gpui"),
+            Some("rust"),
+            None,
+            None,
+        ),
+        "get_design_context",
+    );
+    assert_max_nodes(
+        engine.get_code_connect_map("screens/minimal.akdesign", None),
+        "get_code_connect_map",
+    );
+    assert_max_nodes(
+        engine.verify_design(
+            "screens/minimal.akdesign",
+            &VerifyDesignParams::Lint {
+                node_id: None,
+                preset: None,
+                theme_mode: None,
+                all_modes: false,
+                all_viewports: false,
+                max_matrix: None,
+            },
+        ),
+        "verify_design(lint)",
+    );
+    assert_max_nodes(
+        engine.verify_design(
+            "screens/minimal.akdesign",
+            &VerifyDesignParams::Overlaps {
+                node_id: None,
+                size: None,
+                all_viewports: false,
+                max_matrix: None,
+            },
+        ),
+        "verify_design(overlaps)",
+    );
+    assert_max_nodes(
+        engine.verify_design(
+            "screens/minimal.akdesign",
+            &VerifyDesignParams::DiffPixels {
+                target: "header_ref.png".to_owned(),
+                node_id: Some("header".to_owned()),
+                scale: Some(1.0),
+                threshold: None,
+                ignore_aa: true,
+                include_diff_image: false,
+            },
+        ),
+        "verify_design(diff_pixels)",
+    );
+}
+
+#[test]
+fn f75_mcp_enforces_manifest_lowered_max_mcp_response_bytes() {
+    let dir = TempDir::new().expect("tempdir");
+    write_workspace_file(
+        dir.path(),
+        "screens/minimal.akdesign",
+        F75_SCREEN_SOURCE.as_bytes(),
+    );
+    let setup_engine = DesignEngine::new(dir.path()).expect("setup engine");
+    let rendered = setup_engine
+        .render(
+            "screens/minimal.akdesign",
+            Some("header"),
+            &RenderRequest::default(),
+        )
+        .expect("render header");
+    write_workspace_file(dir.path(), "header_ref.png", &rendered.output.png_bytes);
+    write_workspace_file(
+        dir.path(),
+        "akdesign.toml",
+        b"name = \"F75 Response\"\n\n[limits]\nmax_mcp_response_bytes = 16\n",
+    );
+
+    let engine = DesignEngine::new(dir.path()).expect("engine");
+    let shot_err = engine
+        .get_screenshot(
+            "screens/minimal.akdesign",
+            Some("header"),
+            Some(1.0),
+            None,
+            None,
+            None,
+        )
+        .expect_err("lowered max_mcp_response_bytes must reject get_screenshot");
+    assert!(
+        matches!(shot_err, DesignError::ResponseTooLarge { max: 16, .. }),
+        "get_screenshot expected ResponseTooLarge(max=16), got {shot_err:?}"
+    );
+
+    let diff_err = engine
+        .verify_design(
+            "screens/minimal.akdesign",
+            &VerifyDesignParams::DiffPixels {
+                target: "header_ref.png".to_owned(),
+                node_id: Some("header".to_owned()),
+                scale: Some(1.0),
+                threshold: None,
+                ignore_aa: true,
+                include_diff_image: true,
+            },
+        )
+        .expect_err("lowered max_mcp_response_bytes must reject diff_pixels image");
+    assert!(
+        matches!(diff_err, DesignError::ResponseTooLarge { max: 16, .. }),
+        "verify_design(diff_pixels) expected ResponseTooLarge(max=16), got {diff_err:?}"
+    );
 }

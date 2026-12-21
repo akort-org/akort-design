@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::ErrorCode;
 use crate::ir::code_connect::{CapabilityDiagnostic, PixelDiffReport};
 use crate::ir::layout::{LayoutBox, ViewportSpec};
+use crate::ir::mcp::McpStructuredContent;
 use crate::ir::node::{NodeRecord, Transform2D};
 use crate::ir::paint::{Effect, Paint};
 use crate::ir::project::SourceSpan;
@@ -425,27 +426,6 @@ pub struct ParityReport {
     pub diagnostics: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
-pub struct McpRequest {
-    pub jsonrpc: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub id: Option<serde_json::Value>,
-    pub method: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub params: Option<serde_json::Value>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
-pub struct McpResponse {
-    pub jsonrpc: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub id: Option<serde_json::Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub result: Option<serde_json::Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<serde_json::Value>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum McpContentBlock {
@@ -464,7 +444,7 @@ pub enum McpContentBlock {
 pub struct McpToolResult {
     is_error: bool,
     content: Vec<McpContentBlock>,
-    structured_content: serde_json::Value,
+    structured_content: McpStructuredContent,
 }
 
 #[derive(Deserialize)]
@@ -472,7 +452,7 @@ pub struct McpToolResult {
 struct RawMcpToolResult {
     is_error: bool,
     content: Vec<McpContentBlock>,
-    structured_content: serde_json::Value,
+    structured_content: McpStructuredContent,
 }
 
 impl<'de> Deserialize<'de> for McpToolResult {
@@ -481,29 +461,36 @@ impl<'de> Deserialize<'de> for McpToolResult {
         D: serde::Deserializer<'de>,
     {
         let raw = RawMcpToolResult::deserialize(deserializer)?;
-        let result = Self {
-            is_error: raw.is_error,
-            content: raw.content,
-            structured_content: raw.structured_content,
-        };
-        if !result.has_text_content() {
-            return Err(serde::de::Error::custom(
-                "McpToolResult.content must contain at least one non-empty text block",
-            ));
-        }
-        Ok(result)
+        Self::from_parts(raw.is_error, raw.content, raw.structured_content)
+            .map_err(serde::de::Error::custom)
     }
 }
 
 impl McpToolResult {
-    pub fn ok(text: impl Into<String>, structured_content: serde_json::Value) -> Self {
+    pub(crate) fn from_parts(
+        is_error: bool,
+        content: Vec<McpContentBlock>,
+        structured_content: McpStructuredContent,
+    ) -> Result<Self, &'static str> {
+        let result = Self {
+            is_error,
+            content,
+            structured_content,
+        };
+        if !result.has_text_content() {
+            return Err("McpToolResult.content must contain at least one non-empty text block");
+        }
+        Ok(result)
+    }
+
+    pub fn ok(text: impl Into<String>, structured_content: McpStructuredContent) -> Self {
         Self::ok_with_blocks(text, Vec::new(), structured_content)
     }
 
     pub fn ok_with_blocks(
         text: impl Into<String>,
         extra_blocks: Vec<McpContentBlock>,
-        structured_content: serde_json::Value,
+        structured_content: McpStructuredContent,
     ) -> Self {
         let text = text.into();
         let text = if text.is_empty() {
@@ -533,12 +520,7 @@ impl McpToolResult {
             content: vec![McpContentBlock::Text {
                 text: message.clone(),
             }],
-            structured_content: serde_json::json!({
-                "error": {
-                    "code": code,
-                    "message": message,
-                }
-            }),
+            structured_content: McpStructuredContent::error(code, message),
         }
     }
 
@@ -550,7 +532,7 @@ impl McpToolResult {
         &self.content
     }
 
-    pub fn structured_content(&self) -> &serde_json::Value {
+    pub fn structured_content(&self) -> &McpStructuredContent {
         &self.structured_content
     }
 
@@ -563,7 +545,7 @@ impl McpToolResult {
 
 impl Default for McpToolResult {
     fn default() -> Self {
-        Self::ok("ok", serde_json::json!({}))
+        Self::ok("ok", McpStructuredContent::empty())
     }
 }
 

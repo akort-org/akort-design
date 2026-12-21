@@ -40,6 +40,8 @@ pub(super) struct DiffPixelInputs {
     pub(super) artifact: CompiledFigArtifact,
     pub(super) rgba_a: RgbaImage,
     pub(super) rgba_b: RgbaImage,
+    pub(super) effective_limits: DesignLimits,
+    pub(super) effective_budget: RequestMemoryBudget,
 }
 
 fn diff_rgba_normalized(
@@ -350,27 +352,6 @@ impl DesignEngine {
         diff_rgba_normalized(&rgba_a, &rgba_b, opts, &effective_budget)
     }
 
-    pub(super) fn compile_fig_bytes_internal(
-        &self,
-        file: &str,
-        overlay: Option<&ThemeOverlay>,
-        viewport: Option<&ViewportSpec>,
-        budget: &RequestMemoryBudget,
-        persist_cache: bool,
-    ) -> DesignResult<CompiledFigBytes> {
-        enforce_budget_ceiling(budget)?;
-        let peeked = self.peek_manifest_under_fence()?;
-        let effective_budget = Self::effective_budget(Some(budget), &peeked.effective_limits);
-        self.compile_fig_bytes_with_peeked(
-            file,
-            overlay,
-            viewport,
-            &effective_budget,
-            &peeked,
-            persist_cache,
-        )
-    }
-
     pub(super) fn compile_fig_bytes_with_peeked(
         &self,
         file: &str,
@@ -616,22 +597,6 @@ impl DesignEngine {
         decode_png_rgba_budgeted_precharged(&payload.png_bytes, &effective_limits, true, budget)
     }
 
-    pub(super) fn render_from_compiled_fig_payload(
-        &self,
-        compiled: CompiledFigBytes,
-        node_id: Option<&str>,
-        req: &RenderRequest,
-        budget: &RequestMemoryBudget,
-    ) -> DesignResult<RenderResult> {
-        self.render_from_compiled_fig_payload_with_limits(
-            compiled,
-            node_id,
-            req,
-            budget,
-            &self.config.limits,
-        )
-    }
-
     pub(super) fn render_from_compiled_fig_payload_with_limits(
         &self,
         compiled: CompiledFigBytes,
@@ -684,10 +649,10 @@ impl DesignEngine {
         target: &str,
         node_id: Option<&str>,
         scale: f32,
-        budget: &RequestMemoryBudget,
     ) -> DesignResult<DiffPixelInputs> {
         let peeked = self.peek_manifest_under_fence()?;
-        let effective_budget = Self::effective_budget(Some(budget), &peeked.effective_limits);
+        let effective_budget =
+            RequestMemoryBudget::new(peeked.effective_limits.max_peak_request_bytes);
         let fs = self.fs_for_limits(&peeked.effective_limits)?;
         let req = RenderRequest {
             scale,
@@ -720,6 +685,8 @@ impl DesignEngine {
             artifact,
             rgba_a,
             rgba_b,
+            effective_limits: peeked.effective_limits,
+            effective_budget,
         })
     }
 }

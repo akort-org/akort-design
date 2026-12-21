@@ -1,4 +1,6 @@
-use serde_json::{Map, Value};
+use std::collections::BTreeMap;
+
+use crate::ir::{PropertyValue, VerifyDesignParams};
 
 use super::{
     GROUPED_TOOL_NAME, GetCodeConnectMapArgs, GetDesignContextArgs, GetMetadataArgs,
@@ -9,12 +11,12 @@ use super::{
 
 pub fn parse_tool_call(
     spec: &ToolSpec,
-    raw_args: Option<&Value>,
+    raw_args: Option<&PropertyValue>,
 ) -> Result<ParsedToolCall, ToolArgError> {
-    let empty = Map::new();
+    let empty = BTreeMap::new();
     let map = match raw_args {
-        None | Some(Value::Null) => &empty,
-        Some(Value::Object(obj)) => obj,
+        None | Some(PropertyValue::Null) => &empty,
+        Some(PropertyValue::Object(obj)) => obj,
         Some(_) => {
             return Err(ToolArgError::InvalidContainer(format!(
                 "arguments for `{}` must be a JSON object",
@@ -36,11 +38,11 @@ pub fn parse_tool_call(
 }
 
 pub fn parse_grouped_call(
-    raw_args: Option<&Value>,
+    raw_args: Option<&PropertyValue>,
 ) -> Result<(&'static ToolSpec, ParsedToolCall), ToolArgError> {
     let map = match raw_args {
-        Some(Value::Object(obj)) => obj,
-        None | Some(Value::Null) => {
+        Some(PropertyValue::Object(obj)) => obj,
+        None | Some(PropertyValue::Null) => {
             return Err(ToolArgError::InvalidParams(format!(
                 "missing required parameters `action` and `file` for `{GROUPED_TOOL_NAME}`"
             )));
@@ -62,12 +64,12 @@ pub fn parse_grouped_call(
     }
 
     let action = match map.get("action") {
-        None | Some(Value::Null) => {
+        None | Some(PropertyValue::Null) => {
             return Err(ToolArgError::InvalidParams(format!(
                 "missing required parameter `action` for `{GROUPED_TOOL_NAME}`"
             )));
         }
-        Some(Value::String(s)) if !s.trim().is_empty() => s.as_str(),
+        Some(PropertyValue::String(s)) if !s.trim().is_empty() => s.as_str(),
         Some(_) => {
             return Err(ToolArgError::InvalidParams(format!(
                 "parameter `action` for `{GROUPED_TOOL_NAME}` must be a non-empty string"
@@ -78,12 +80,12 @@ pub fn parse_grouped_call(
     let spec = find_tool(action).ok_or_else(|| ToolArgError::UnknownTool(action.to_owned()))?;
 
     let file = match map.get("file") {
-        None | Some(Value::Null) => {
+        None | Some(PropertyValue::Null) => {
             return Err(ToolArgError::InvalidParams(format!(
                 "missing required parameter `file` for `{GROUPED_TOOL_NAME}`"
             )));
         }
-        Some(Value::String(s)) if !s.trim().is_empty() => s.clone(),
+        Some(PropertyValue::String(s)) if !s.trim().is_empty() => s.clone(),
         Some(_) => {
             return Err(ToolArgError::InvalidParams(format!(
                 "parameter `file` for `{GROUPED_TOOL_NAME}` must be a non-empty string"
@@ -92,8 +94,8 @@ pub fn parse_grouped_call(
     };
 
     let mut merged = match map.get("args") {
-        None | Some(Value::Null) => Map::new(),
-        Some(Value::Object(inner)) => inner.clone(),
+        None | Some(PropertyValue::Null) => BTreeMap::new(),
+        Some(PropertyValue::Object(inner)) => inner.clone(),
         Some(_) => {
             return Err(ToolArgError::InvalidContainer(format!(
                 "parameter `args` for `{GROUPED_TOOL_NAME}` must be a JSON object"
@@ -111,15 +113,18 @@ pub fn parse_grouped_call(
             }
         }
     } else {
-        merged.insert("file".to_owned(), Value::String(file));
+        merged.insert("file".to_owned(), PropertyValue::String(file));
     }
 
-    let merged_val = Value::Object(merged);
+    let merged_val = PropertyValue::Object(merged);
     let parsed = parse_tool_call(spec, Some(&merged_val))?;
     Ok((spec, parsed))
 }
 
-fn validate_keys_and_types(spec: &ToolSpec, map: &Map<String, Value>) -> Result<(), ToolArgError> {
+fn validate_keys_and_types(
+    spec: &ToolSpec,
+    map: &BTreeMap<String, PropertyValue>,
+) -> Result<(), ToolArgError> {
     for key in map.keys() {
         if !spec.params.iter().any(|p| p.name == key) {
             return Err(ToolArgError::UnknownArgument {
@@ -131,7 +136,7 @@ fn validate_keys_and_types(spec: &ToolSpec, map: &Map<String, Value>) -> Result<
 
     for param in spec.params {
         match map.get(param.name) {
-            None | Some(Value::Null) => {
+            None | Some(PropertyValue::Null) => {
                 if param.required {
                     return Err(ToolArgError::InvalidParams(format!(
                         "missing required parameter `{}` for `{}`",
@@ -149,7 +154,7 @@ fn validate_keys_and_types(spec: &ToolSpec, map: &Map<String, Value>) -> Result<
 fn validate_param_value(
     tool_name: &str,
     param: &ParamSpec,
-    value: &Value,
+    value: &PropertyValue,
 ) -> Result<(), ToolArgError> {
     match param.param_type {
         ParamType::String => {
@@ -184,7 +189,7 @@ fn validate_param_value(
             }
         }
         ParamType::Boolean => {
-            if !value.is_boolean() {
+            if value.as_bool().is_none() {
                 return Err(ToolArgError::InvalidParams(format!(
                     "parameter `{}` for `{tool_name}` must be a boolean",
                     param.name
@@ -230,24 +235,55 @@ fn validate_param_value(
     Ok(())
 }
 
-fn required_string(map: &Map<String, Value>, key: &str) -> Result<String, ToolArgError> {
+fn required_string(
+    map: &BTreeMap<String, PropertyValue>,
+    key: &str,
+) -> Result<String, ToolArgError> {
     map.get(key)
-        .and_then(Value::as_str)
+        .and_then(PropertyValue::as_str)
         .map(str::to_owned)
         .ok_or_else(|| ToolArgError::InvalidParams(format!("missing required parameter `{key}`")))
 }
 
-fn optional_string(map: &Map<String, Value>, key: &str) -> Option<String> {
-    map.get(key).and_then(Value::as_str).map(str::to_owned)
+fn optional_string(map: &BTreeMap<String, PropertyValue>, key: &str) -> Option<String> {
+    map.get(key)
+        .and_then(PropertyValue::as_str)
+        .map(str::to_owned)
 }
 
-fn optional_u32(map: &Map<String, Value>, key: &str) -> Option<u32> {
+fn optional_bool(map: &BTreeMap<String, PropertyValue>, key: &str) -> Option<bool> {
+    map.get(key).and_then(PropertyValue::as_bool)
+}
+
+fn optional_u32(map: &BTreeMap<String, PropertyValue>, key: &str) -> Option<u32> {
     map.get(key)
-        .and_then(Value::as_u64)
+        .and_then(PropertyValue::as_u64)
         .and_then(|n| u32::try_from(n).ok())
 }
 
-fn parse_get_metadata(map: &Map<String, Value>) -> Result<ParsedToolCall, ToolArgError> {
+fn optional_usize(
+    map: &BTreeMap<String, PropertyValue>,
+    key: &str,
+) -> Result<Option<usize>, ToolArgError> {
+    match map.get(key) {
+        None | Some(PropertyValue::Null) => Ok(None),
+        Some(v) => {
+            let n = v.as_u64().ok_or_else(|| {
+                ToolArgError::InvalidParams(format!(
+                    "parameter `{key}` must be a non-negative integer"
+                ))
+            })?;
+            let parsed = usize::try_from(n).map_err(|_| {
+                ToolArgError::InvalidParams(format!("parameter `{key}` is out of range"))
+            })?;
+            Ok(Some(parsed))
+        }
+    }
+}
+
+fn parse_get_metadata(
+    map: &BTreeMap<String, PropertyValue>,
+) -> Result<ParsedToolCall, ToolArgError> {
     Ok(ParsedToolCall::GetMetadata(GetMetadataArgs {
         file: required_string(map, "file")?,
         node_id: optional_string(map, "nodeId"),
@@ -255,7 +291,9 @@ fn parse_get_metadata(map: &Map<String, Value>) -> Result<ParsedToolCall, ToolAr
     }))
 }
 
-fn parse_get_design_context(map: &Map<String, Value>) -> Result<ParsedToolCall, ToolArgError> {
+fn parse_get_design_context(
+    map: &BTreeMap<String, PropertyValue>,
+) -> Result<ParsedToolCall, ToolArgError> {
     let mode = optional_string(map, "mode");
     let theme = optional_string(map, "theme");
     let overlay = parse_theme_overlay(mode.as_deref(), theme.as_deref())?;
@@ -273,7 +311,9 @@ fn parse_get_design_context(map: &Map<String, Value>) -> Result<ParsedToolCall, 
     }))
 }
 
-fn parse_get_variable_defs(map: &Map<String, Value>) -> Result<ParsedToolCall, ToolArgError> {
+fn parse_get_variable_defs(
+    map: &BTreeMap<String, PropertyValue>,
+) -> Result<ParsedToolCall, ToolArgError> {
     let mode = optional_string(map, "mode");
     let theme = optional_string(map, "theme");
     let overlay = parse_theme_overlay(mode.as_deref(), theme.as_deref())?;
@@ -285,9 +325,11 @@ fn parse_get_variable_defs(map: &Map<String, Value>) -> Result<ParsedToolCall, T
     }))
 }
 
-fn parse_get_screenshot(map: &Map<String, Value>) -> Result<ParsedToolCall, ToolArgError> {
+fn parse_get_screenshot(
+    map: &BTreeMap<String, PropertyValue>,
+) -> Result<ParsedToolCall, ToolArgError> {
     let scale = match map.get("scale") {
-        None | Some(Value::Null) => None,
+        None | Some(PropertyValue::Null) => None,
         Some(v) => match v.as_f64().map(|n| n as f32) {
             Some(val) if val.is_finite() && val > 0.0 => Some(val),
             _ => {
@@ -322,14 +364,19 @@ fn parse_get_screenshot(map: &Map<String, Value>) -> Result<ParsedToolCall, Tool
     }))
 }
 
-fn parse_get_code_connect_map(map: &Map<String, Value>) -> Result<ParsedToolCall, ToolArgError> {
-    let node_ids = map.get("nodeIds").and_then(Value::as_array).map(|items| {
-        items
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::to_owned)
-            .collect()
-    });
+fn parse_get_code_connect_map(
+    map: &BTreeMap<String, PropertyValue>,
+) -> Result<ParsedToolCall, ToolArgError> {
+    let node_ids = map
+        .get("nodeIds")
+        .and_then(PropertyValue::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(PropertyValue::as_str)
+                .map(str::to_owned)
+                .collect()
+        });
     Ok(ParsedToolCall::GetCodeConnectMap(GetCodeConnectMapArgs {
         file: required_string(map, "file")?,
         node_ids,
@@ -338,7 +385,7 @@ fn parse_get_code_connect_map(map: &Map<String, Value>) -> Result<ParsedToolCall
 
 fn parse_verify_design(
     spec: &ToolSpec,
-    map: &Map<String, Value>,
+    map: &BTreeMap<String, PropertyValue>,
 ) -> Result<ParsedToolCall, ToolArgError> {
     let file = required_string(map, "file")?;
     let mode_str = required_string(map, "mode")?;
@@ -359,7 +406,7 @@ fn parse_verify_design(
 
     for req in mode_spec.required_params {
         match map.get(*req) {
-            Some(Value::String(s)) if !s.trim().is_empty() => {}
+            Some(PropertyValue::String(s)) if !s.trim().is_empty() => {}
             _ => {
                 return Err(ToolArgError::InvalidParams(format!(
                     "verify_design mode `{mode_str}` requires parameter `{req}`"
@@ -368,7 +415,6 @@ fn parse_verify_design(
         }
     }
 
-    let mut params_obj = Map::new();
     for (key, value) in map {
         if key == "file" || key == "mode" || value.is_null() {
             continue;
@@ -378,30 +424,72 @@ fn parse_verify_design(
                 "parameter `{key}` is not allowed for verify_design mode `{mode_str}`"
             )));
         }
-        params_obj.insert(key.clone(), value.clone());
     }
 
-    if let Some(size_str) = params_obj.get("size").and_then(Value::as_str) {
+    let size = optional_string(map, "size");
+    if let Some(size_str) = size.as_deref() {
         let _ = parse_viewport_size(size_str)?;
     }
-    if let Some(scale) = params_obj.get("scale").and_then(Value::as_f64)
-        && (!(scale as f32).is_finite() || scale <= 0.0)
-    {
-        return Err(ToolArgError::InvalidParams(
-            "parameter `scale` for `verify_design` must be a finite number > 0".to_owned(),
-        ));
-    }
-    if let Some(threshold) = params_obj.get("threshold").and_then(Value::as_f64)
-        && !(0.0..=1.0).contains(&threshold)
-    {
-        return Err(ToolArgError::InvalidParams(
-            "parameter `threshold` for `verify_design` must be within 0.0..=1.0".to_owned(),
-        ));
-    }
+
+    let scale = match map.get("scale") {
+        None | Some(PropertyValue::Null) => None,
+        Some(v) => match v.as_f64().map(|n| n as f32) {
+            Some(val) if val.is_finite() && val > 0.0 => Some(val),
+            _ => {
+                return Err(ToolArgError::InvalidParams(
+                    "parameter `scale` for `verify_design` must be a finite number > 0".to_owned(),
+                ));
+            }
+        },
+    };
+    let threshold = match map.get("threshold") {
+        None | Some(PropertyValue::Null) => None,
+        Some(v) => match v.as_f64() {
+            Some(n) if n.is_finite() && (0.0..=1.0).contains(&n) => Some(n as f32),
+            _ => {
+                return Err(ToolArgError::InvalidParams(
+                    "parameter `threshold` for `verify_design` must be within 0.0..=1.0".to_owned(),
+                ));
+            }
+        },
+    };
+
+    let node_id = optional_string(map, "nodeId");
+    let params = match mode {
+        VerifyMode::Lint => VerifyDesignParams::Lint {
+            node_id,
+            preset: optional_string(map, "preset"),
+            theme_mode: optional_string(map, "themeMode"),
+            all_modes: optional_bool(map, "allModes").unwrap_or(false),
+            all_viewports: optional_bool(map, "allViewports").unwrap_or(false),
+            max_matrix: optional_usize(map, "maxMatrix")?,
+        },
+        VerifyMode::Overlaps => VerifyDesignParams::Overlaps {
+            node_id,
+            size,
+            all_viewports: optional_bool(map, "allViewports").unwrap_or(false),
+            max_matrix: optional_usize(map, "maxMatrix")?,
+        },
+        VerifyMode::DiffPixels => VerifyDesignParams::DiffPixels {
+            target: required_string(map, "target")?,
+            node_id,
+            scale,
+            threshold,
+            ignore_aa: optional_bool(map, "ignoreAa").unwrap_or(true),
+            include_diff_image: optional_bool(map, "includeDiffImage").unwrap_or(false),
+        },
+        VerifyMode::DiffDesign => VerifyDesignParams::DiffDesign {
+            base: required_string(map, "base")?,
+            node_id,
+            visual: optional_bool(map, "visual").unwrap_or(false),
+            threshold,
+            ignore_aa: optional_bool(map, "ignoreAa").unwrap_or(true),
+        },
+    };
 
     Ok(ParsedToolCall::VerifyDesign(VerifyDesignArgs {
         file,
         mode,
-        params: Value::Object(params_obj),
+        params,
     }))
 }

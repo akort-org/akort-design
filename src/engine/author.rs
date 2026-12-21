@@ -665,26 +665,6 @@ impl DesignEngine {
         })
     }
 
-    pub(super) fn sweep_matrix_for_linked(
-        &self,
-        linked: &LinkedProject,
-        base_overlay: Option<&ThemeOverlay>,
-        base_theme_sha256: Option<&str>,
-        opts: &MatrixSweepOptions,
-        overlap_scope_node_id: Option<&str>,
-        budget: &RequestMemoryBudget,
-    ) -> DesignResult<MatrixSweepReport> {
-        self.sweep_matrix_for_linked_with_limits(
-            linked,
-            base_overlay,
-            base_theme_sha256,
-            opts,
-            overlap_scope_node_id,
-            budget,
-            &self.config.limits,
-        )
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(super) fn sweep_matrix_for_linked_with_limits(
         &self,

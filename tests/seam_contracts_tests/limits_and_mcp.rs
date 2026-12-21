@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use akort_design::error::{DesignError, ErrorCode};
-use akort_design::ir::mcp::McpRequest as TypedMcpRequest;
+use akort_design::ir::mcp::{McpRequest as TypedMcpRequest, McpResponse as TypedMcpResponse};
 use akort_design::ir::{
     AssetSnapshot, AssetStore, CapabilityDiagnostic, ConditionalIf, ConditionalSchema,
     ConditionalThen, EmptyObject, GroupedToolSchema, InputSchema, JsonRpcId, LimitsProfile,
@@ -227,16 +227,14 @@ fn request_memory_budget_with_effective_cap_shares_accounting_and_enforces_min()
 
 #[test]
 fn mcp_tool_result_strict_shape() {
-    let ok = McpToolResult::ok(
-        "Rendered home",
-        serde_json::json!({ "nodeId": "screen.home" }),
-    );
+    let ok_payload = McpStructuredContent::Custom(BTreeMap::from([(
+        "nodeId".into(),
+        PropertyValue::String("screen.home".into()),
+    )]));
+    let ok = McpToolResult::ok("Rendered home", ok_payload.clone());
     assert!(!ok.is_error());
     assert!(ok.has_text_content());
-    assert_eq!(
-        ok.structured_content(),
-        &serde_json::json!({ "nodeId": "screen.home" })
-    );
+    assert_eq!(ok.structured_content(), &ok_payload);
     let ok_val: serde_json::Value =
         serde_json::from_str(&serde_json::to_string(&ok).expect("serialize ok"))
             .expect("parse ok json");
@@ -253,17 +251,22 @@ fn mcp_tool_result_strict_shape() {
         Some(&serde_json::json!({ "nodeId": "screen.home" }))
     );
 
+    let ok_img_payload = McpStructuredContent::Custom(BTreeMap::from([
+        ("width".into(), PropertyValue::Uint(1280)),
+        ("height".into(), PropertyValue::Uint(720)),
+    ]));
     let ok_img = McpToolResult::ok_with_blocks(
         "Screenshot ready",
         vec![McpContentBlock::Image {
             data: "AAAA".into(),
             mime_type: "image/png".into(),
         }],
-        serde_json::json!({ "width": 1280, "height": 720 }),
+        ok_img_payload.clone(),
     );
     assert!(!ok_img.is_error());
     assert!(ok_img.has_text_content());
     assert_eq!(ok_img.content().len(), 2);
+    assert_eq!(ok_img.structured_content(), &ok_img_payload);
 
     let err = McpToolResult::err(ErrorCode::NotFound, "node missing");
     assert!(err.is_error());
@@ -793,7 +796,6 @@ fn estimate_image_decode_scratch_and_total_bytes_contracts() {
 
 #[test]
 fn mcp_followups_utf8_object_only_and_nested_content_strictness() {
-    use akort_design::ir::mcp::McpRequest as TypedMcpRequest;
     // F19: Invalid UTF-8 in ignored JSON values is rejected across both slice and serde entry points
     let bad_extra: &[u8] = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"extra\":\"\xff\"}";
     assert!(matches!(
@@ -853,4 +855,22 @@ fn mcp_followups_utf8_object_only_and_nested_content_strictness() {
         serde_json::from_str(&serde_json::to_string(&res).expect("ser nested ext"))
             .expect("parse nested ext rt");
     assert_eq!(rt["content"][0]["annotations"]["audience"][0], "user");
+
+    // F25: ToolCall structuredContent must decode single-pass without float reparsing drift
+    let f25_json = r#"{"jsonrpc":"2.0","id":7,"result":{"isError":false,"content":[{"type":"text","text":"ok"}],"structuredContent":{"nested":{"metric":6.9908432209997421e-8}}}}"#;
+    let f25_resp: TypedMcpResponse = serde_json::from_str(f25_json).expect("de f25 McpResponse");
+    match f25_resp.result {
+        Some(McpResponseResult::ToolCall(res)) => match res.structured_content() {
+            McpStructuredContent::Custom(map) => {
+                match map.get("nested").and_then(|v| v.get("metric")) {
+                    Some(PropertyValue::Float(v)) => {
+                        assert_eq!(v.to_bits(), expected_f64.to_bits())
+                    }
+                    other => panic!("expected exact nested float, got {other:?}"),
+                }
+            }
+            other => panic!("expected Custom structuredContent, got {other:?}"),
+        },
+        other => panic!("expected ToolCall result, got {other:?}"),
+    }
 }

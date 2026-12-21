@@ -6,9 +6,9 @@ use akort_design::codegen::{
 };
 use akort_design::error::DesignError;
 use akort_design::ir::{
-    AkDesignDocument, CodeConnectEntry, CodeConnectLabel, ColorRgba, ExpandedInstance, NodeId,
-    NodeKind, NodeRecord, OccurrenceId, Paint, PaintKind, ResolvedView, Stroke, VariableBindings,
-    VariableValue,
+    AkDesignDocument, CodeConnectEntry, CodeConnectLabel, ColorRgba, ExpandedInstance,
+    McpStructuredContent, NodeId, NodeKind, NodeRecord, OccurrenceId, Paint, PaintKind,
+    ResolvedView, Stroke, VariableBindings, VariableValue,
 };
 
 use crate::common::build_card_fixture;
@@ -87,13 +87,14 @@ fn layout_boxes_code_connect_and_mcp_output() {
     let mcp = get_design_context_mcp(&doc, &resolved, "card", None, Some("swift")).unwrap();
     assert!(!mcp.is_error());
     assert!(mcp.has_text_content());
-    assert_eq!(mcp.structured_content()["framework"], "SwiftUi");
-    assert_eq!(mcp.structured_content()["language"], "swift");
-    assert!(
-        mcp.structured_content()["code_connect_hints"]
-            .get("card")
-            .is_some()
-    );
+    match mcp.structured_content() {
+        McpStructuredContent::DesignContext(ctx) => {
+            assert_eq!(ctx.framework, "SwiftUi");
+            assert_eq!(ctx.language, "swift");
+            assert!(ctx.code_connect_hints.contains_key("card"));
+        }
+        other => panic!("expected McpStructuredContent::DesignContext, got {other:?}"),
+    }
 
     let fallback =
         get_design_context(&doc, &ResolvedView::default(), "card", Some("gpui"), None).unwrap();
@@ -125,8 +126,13 @@ fn code_connect_map_filters_and_rejects_invalid_paths() {
     let mcp = get_code_connect_map_mcp(&doc, Some(&["card".to_owned()])).unwrap();
     assert!(!mcp.is_error());
     assert!(mcp.has_text_content());
-    assert!(mcp.structured_content().get("card").is_some());
-    assert!(mcp.structured_content().get("card.title").is_none());
+    match mcp.structured_content() {
+        McpStructuredContent::CodeConnectMap(map) => {
+            assert!(map.contains_key("card"));
+            assert!(!map.contains_key("card.title"));
+        }
+        other => panic!("expected McpStructuredContent::CodeConnectMap, got {other:?}"),
+    }
 
     for bad in [
         "",
@@ -369,11 +375,17 @@ fn code_connect_mcp_response_matches_frozen_wire_shape() {
     let mcp = get_code_connect_map_mcp(&doc, None).expect("code connect mcp");
     assert!(!mcp.is_error());
     assert!(mcp.has_text_content());
-    let root = mcp
-        .structured_content()
+    let map = match mcp.structured_content() {
+        McpStructuredContent::CodeConnectMap(map) => map,
+        other => panic!("expected McpStructuredContent::CodeConnectMap, got {other:?}"),
+    };
+    assert_eq!(map.len(), 3);
+    let wire_val: serde_json::Value =
+        serde_json::from_str(&serde_json::to_string(mcp.structured_content()).expect("serialize"))
+            .expect("parse wire json");
+    let wire_root = wire_val
         .as_object()
-        .expect("structured_content must be JSON object");
-    assert_eq!(root.len(), 3);
+        .expect("structured_content must serialize as JSON object");
 
     for (key, expected_source, expected_name, expected_label) in [
         (
@@ -395,20 +407,24 @@ fn code_connect_mcp_response_matches_frozen_wire_shape() {
             "WebComponent",
         ),
     ] {
-        let entry = root
+        let entry = map.get(key).expect("entry must exist");
+        assert_eq!(entry.source, expected_source);
+        assert_eq!(entry.component_name, expected_name);
+        assert_eq!(entry.label, expected_label);
+        let wire_entry = wire_root
             .get(key)
             .and_then(|v| v.as_object())
-            .expect("entry must be JSON object");
-        let mut keys: Vec<&str> = entry.keys().map(String::as_str).collect();
+            .expect("wire entry must be JSON object");
+        let mut keys: Vec<&str> = wire_entry.keys().map(String::as_str).collect();
         keys.sort_unstable();
         assert_eq!(
             keys,
             vec!["componentName", "label", "source"],
             "MCP entry `{key}` must match frozen wire shape with zero extra snake_case keys"
         );
-        assert_eq!(entry["source"], expected_source);
-        assert_eq!(entry["componentName"], expected_name);
-        assert_eq!(entry["label"], expected_label);
+        assert_eq!(wire_entry["source"], expected_source);
+        assert_eq!(wire_entry["componentName"], expected_name);
+        assert_eq!(wire_entry["label"], expected_label);
     }
 }
 

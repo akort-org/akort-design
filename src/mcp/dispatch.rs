@@ -1,11 +1,13 @@
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 
-use serde::Serialize;
-use serde_json::{Value, json};
-
 use crate::error::{DesignError, ErrorCode};
-use crate::ir::{CodeConnectEntry, CodeConnectLabel, McpRequest, McpResponse, McpToolResult};
+use crate::ir::{
+    CodeConnectEntry, CodeConnectLabel, JsonRpcErrorObject, JsonRpcId, McpCodeConnectEntry,
+    McpInitializeResult, McpRequest, McpRequestParams, McpRequestParseError, McpResponse,
+    McpResponseResult, McpServerCapabilities, McpServerInfo, McpStructuredContent, McpToolResult,
+    McpToolsCapability, PropertyValue,
+};
 use crate::limits::{MAX_MCP_REQUEST_BYTES, MAX_MCP_RESPONSE_BYTES};
 use crate::mcp::schemas::{
     ParsedToolCall, ToolArgError, ToolSpec, find_tool, parse_grouped_call, parse_tool_call,
@@ -25,7 +27,7 @@ pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 pub struct JsonRpcError {
     pub code: i64,
     pub message: String,
-    pub data: Option<Value>,
+    pub data: Option<PropertyValue>,
 }
 
 impl JsonRpcError {
@@ -37,7 +39,7 @@ impl JsonRpcError {
         }
     }
 
-    pub fn with_data(code: i64, message: impl Into<String>, data: Value) -> Self {
+    pub fn with_data(code: i64, message: impl Into<String>, data: PropertyValue) -> Self {
         Self {
             code,
             message: message.into(),
@@ -65,19 +67,43 @@ impl JsonRpcError {
         Self::new(JSONRPC_INTERNAL_ERROR, message)
     }
 
-    pub fn to_value(&self) -> Value {
-        match &self.data {
-            Some(data) => json!({
-                "code": self.code,
-                "message": self.message,
-                "data": data,
-            }),
-            None => json!({
-                "code": self.code,
-                "message": self.message,
-            }),
+    pub fn to_error_object(&self) -> JsonRpcErrorObject {
+        JsonRpcErrorObject {
+            code: self.code,
+            message: self.message.clone(),
+            data: self.data.clone(),
         }
     }
+}
+
+impl From<JsonRpcError> for JsonRpcErrorObject {
+    fn from(err: JsonRpcError) -> Self {
+        Self {
+            code: err.code,
+            message: err.message,
+            data: err.data,
+        }
+    }
+}
+
+impl From<&JsonRpcError> for JsonRpcErrorObject {
+    fn from(err: &JsonRpcError) -> Self {
+        err.to_error_object()
+    }
+}
+
+fn limit_exceeded_data(actual_bytes: usize, max_bytes: usize) -> PropertyValue {
+    let mut data = BTreeMap::new();
+    data.insert(
+        "code".to_owned(),
+        PropertyValue::String("LIMIT_EXCEEDED".to_owned()),
+    );
+    data.insert(
+        "actualBytes".to_owned(),
+        PropertyValue::Uint(actual_bytes as u64),
+    );
+    data.insert("maxBytes".to_owned(), PropertyValue::Uint(max_bytes as u64));
+    PropertyValue::Object(data)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,17 +165,7 @@ fn format_code_connect_label(label: &CodeConnectLabel) -> &str {
     }
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct CodeConnectWireEntry<'a> {
-    source: &'a str,
-    component_name: &'a str,
-    label: &'a str,
-}
-
-fn code_connect_map_to_mcp_result(
-    map: &BTreeMap<String, CodeConnectEntry>,
-) -> Result<McpToolResult, DesignError> {
+fn code_connect_map_to_mcp_result(map: &BTreeMap<String, CodeConnectEntry>) -> McpToolResult {
     let summary = if map.is_empty() {
         "No Code Connect mappings found.".to_owned()
     } else {
@@ -166,23 +182,21 @@ fn code_connect_map_to_mcp_result(
         lines.join("\n")
     };
 
-    let wire: BTreeMap<&str, CodeConnectWireEntry<'_>> = map
+    let wire: BTreeMap<String, McpCodeConnectEntry> = map
         .iter()
         .map(|(node_id, entry)| {
             (
-                node_id.as_str(),
-                CodeConnectWireEntry {
-                    source: entry.source.as_str(),
-                    component_name: entry.component_name.as_str(),
-                    label: format_code_connect_label(&entry.label),
+                node_id.clone(),
+                McpCodeConnectEntry {
+                    source: entry.source.clone(),
+                    component_name: entry.component_name.clone(),
+                    label: format_code_connect_label(&entry.label).to_owned(),
                 },
             )
         })
         .collect();
 
-    let structured =
-        serde_json::to_value(&wire).map_err(|err| DesignError::Internal(err.to_string()))?;
-    Ok(McpToolResult::ok(summary, structured))
+    McpToolResult::ok(summary, McpStructuredContent::CodeConnectMap(wire))
 }
 
 fn oversized_tool_result(tool_name: &str, actual_bytes: usize, max_bytes: usize) -> McpToolResult {
@@ -244,10 +258,8 @@ fn dispatch_parsed_call(
         ),
         ParsedToolCall::GetCodeConnectMap(args) => service
             .get_code_connect_map(&args.file, args.node_ids.as_deref())
-            .and_then(|map| code_connect_map_to_mcp_result(&map)),
-        ParsedToolCall::VerifyDesign(args) => {
-            service.verify_design(&args.file, args.mode.as_str(), &args.params)
-        }
+            .map(|map| code_connect_map_to_mcp_result(&map)),
+        ParsedToolCall::VerifyDesign(args) => service.verify_design(&args.file, &args.params),
     };
 
     match outcome {
@@ -259,7 +271,7 @@ fn dispatch_parsed_call(
 pub fn dispatch_tool_call(
     service: &dyn DesignService,
     tool_name: &str,
-    raw_args: Option<&Value>,
+    raw_args: Option<&PropertyValue>,
 ) -> Result<McpToolResult, JsonRpcError> {
     let Some(spec) = find_tool(tool_name) else {
         return Err(JsonRpcError::method_not_found(format!(
@@ -274,7 +286,7 @@ pub fn dispatch_tool_call(
 
 pub fn dispatch_grouped(
     service: &dyn DesignService,
-    raw_args: Option<&Value>,
+    raw_args: Option<&PropertyValue>,
 ) -> Result<McpToolResult, JsonRpcError> {
     match parse_grouped_call(raw_args) {
         Ok((spec, parsed)) => {
@@ -293,7 +305,7 @@ pub fn dispatch_grouped(
     }
 }
 
-fn ok_response(id: Option<Value>, result: Value) -> McpResponse {
+fn ok_response(id: Option<JsonRpcId>, result: McpResponseResult) -> McpResponse {
     McpResponse {
         jsonrpc: "2.0".to_owned(),
         id,
@@ -302,20 +314,25 @@ fn ok_response(id: Option<Value>, result: Value) -> McpResponse {
     }
 }
 
-fn error_response(id: Option<Value>, err: JsonRpcError) -> McpResponse {
+fn error_response(id: Option<JsonRpcId>, err: JsonRpcError) -> McpResponse {
     McpResponse {
         jsonrpc: "2.0".to_owned(),
-        id: Some(id.unwrap_or(Value::Null)),
+        id: Some(id.unwrap_or(JsonRpcId::Null)),
         result: None,
-        error: Some(err.to_value()),
+        error: Some(err.into()),
     }
 }
 
-fn negotiate_protocol_version(params: Option<&Value>) -> String {
+fn negotiate_protocol_version(params: Option<&McpRequestParams>) -> String {
     const SUPPORTED: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
-    if let Some(requested) = params
-        .and_then(|p| p.get("protocolVersion"))
-        .and_then(Value::as_str)
+    let requested = match params {
+        Some(McpRequestParams::Initialize(init)) => init.protocol_version.as_deref(),
+        Some(McpRequestParams::Raw(val)) => {
+            val.get("protocolVersion").and_then(PropertyValue::as_str)
+        }
+        None | Some(McpRequestParams::Empty | McpRequestParams::ToolsCall(_)) => None,
+    };
+    if let Some(requested) = requested
         && SUPPORTED.contains(&requested)
     {
         return requested.to_owned();
@@ -323,18 +340,18 @@ fn negotiate_protocol_version(params: Option<&Value>) -> String {
     MCP_PROTOCOL_VERSION.to_owned()
 }
 
-fn initialize_result(params: Option<&Value>) -> Value {
-    json!({
-        "protocolVersion": negotiate_protocol_version(params),
-        "capabilities": {
-            "tools": {
-                "listChanged": false
-            }
+fn initialize_result(params: Option<&McpRequestParams>) -> McpResponseResult {
+    McpResponseResult::Initialize(McpInitializeResult {
+        protocol_version: negotiate_protocol_version(params),
+        capabilities: McpServerCapabilities {
+            tools: McpToolsCapability {
+                list_changed: false,
+            },
         },
-        "serverInfo": {
-            "name": "akort-design",
-            "version": env!("CARGO_PKG_VERSION")
-        }
+        server_info: McpServerInfo {
+            name: "akort-design".to_owned(),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+        },
     })
 }
 
@@ -365,22 +382,10 @@ fn enforce_response_budget(
     let fallback = match tool_name {
         Some(tool) => {
             let err_result = oversized_tool_result(tool, actual_bytes, max_response_bytes);
-            let result_val = serde_json::to_value(&err_result).unwrap_or_else(|_| {
-                json!({
-                    "isError": true,
-                    "content": [{
-                        "type": "text",
-                        "text": "Response exceeds MAX_MCP_RESPONSE_BYTES; retry with lower scale or maxEdge."
-                    }],
-                    "structuredContent": {
-                        "error": {
-                            "code": ErrorCode::LimitExceeded,
-                            "message": "Response exceeds MAX_MCP_RESPONSE_BYTES; retry with lower scale or maxEdge."
-                        }
-                    }
-                })
-            });
-            ok_response(response.id, result_val)
+            ok_response(
+                response.id,
+                McpResponseResult::ToolCall(Box::new(err_result)),
+            )
         }
         None => error_response(
             response.id,
@@ -389,11 +394,7 @@ fn enforce_response_budget(
                 format!(
                     "LIMIT_EXCEEDED: serialized response ({actual_bytes} bytes) exceeds MAX_MCP_RESPONSE_BYTES ({max_response_bytes} bytes)"
                 ),
-                json!({
-                    "code": ErrorCode::LimitExceeded,
-                    "actualBytes": actual_bytes,
-                    "maxBytes": max_response_bytes,
-                }),
+                limit_exceeded_data(actual_bytes, max_response_bytes),
             ),
         ),
     };
@@ -406,17 +407,13 @@ fn enforce_response_budget(
 
 fn oversized_request_error_json(actual_bytes: usize, max_bytes: usize) -> String {
     let resp = error_response(
-        Some(Value::Null),
+        Some(JsonRpcId::Null),
         JsonRpcError::with_data(
             JSONRPC_INVALID_REQUEST,
             format!(
                 "LIMIT_EXCEEDED: request ({actual_bytes} bytes) exceeds MAX_MCP_REQUEST_BYTES ({max_bytes} bytes)"
             ),
-            json!({
-                "code": ErrorCode::LimitExceeded,
-                "actualBytes": actual_bytes,
-                "maxBytes": max_bytes,
-            }),
+            limit_exceeded_data(actual_bytes, max_bytes),
         ),
     );
     serde_json::to_string(&resp).unwrap_or_else(|_| {
@@ -528,44 +525,27 @@ impl<'a> McpServer<'a> {
             return None;
         }
 
-        let raw_val: Value = match serde_json::from_slice(line) {
-            Ok(val) => val,
-            Err(err) => {
-                let resp = error_response(
-                    Some(Value::Null),
-                    JsonRpcError::parse_error(format!("invalid JSON: {err}")),
-                );
-                let (_, encoded) =
-                    enforce_response_budget(resp, None, self.config.max_response_bytes);
-                return Some(encoded);
-            }
-        };
-
-        let Some(obj) = raw_val.as_object() else {
-            let resp = error_response(
-                Some(Value::Null),
-                JsonRpcError::invalid_request("JSON-RPC request must be an object"),
-            );
-            let (_, encoded) = enforce_response_budget(resp, None, self.config.max_response_bytes);
-            return Some(encoded);
-        };
-
-        let explicit_id = obj.get("id").cloned();
-
-        let mut request: McpRequest = match serde_json::from_value(raw_val) {
+        let request = match McpRequest::parse_json_slice(line) {
             Ok(req) => req,
-            Err(err) => {
+            Err(McpRequestParseError::ParseError(msg)) => {
                 let resp = error_response(
-                    explicit_id,
-                    JsonRpcError::invalid_request(format!("malformed JSON-RPC request: {err}")),
+                    Some(JsonRpcId::Null),
+                    JsonRpcError::parse_error(format!("invalid JSON: {msg}")),
+                );
+                let (_, encoded) =
+                    enforce_response_budget(resp, None, self.config.max_response_bytes);
+                return Some(encoded);
+            }
+            Err(McpRequestParseError::InvalidRequest { id, message }) => {
+                let resp = error_response(
+                    Some(id.unwrap_or(JsonRpcId::Null)),
+                    JsonRpcError::invalid_request(message),
                 );
                 let (_, encoded) =
                     enforce_response_budget(resp, None, self.config.max_response_bytes);
                 return Some(encoded);
             }
         };
-        // Preserve explicit `"id": null` which serde deserializes into `Option::None`.
-        request.id = explicit_id;
 
         let (resp, tool_name) = self.dispatch_request(&request)?;
         let (_, encoded) =
@@ -631,13 +611,22 @@ impl<'a> McpServer<'a> {
                 if is_notification {
                     return None;
                 }
-                Some((ok_response(request.id.clone(), json!({})), None))
+                Some((
+                    ok_response(request.id.clone(), McpResponseResult::empty()),
+                    None,
+                ))
             }
             "tools/list" => {
                 if is_notification {
                     return None;
                 }
-                Some((ok_response(request.id.clone(), tools_list_payload()), None))
+                Some((
+                    ok_response(
+                        request.id.clone(),
+                        McpResponseResult::ToolsList(tools_list_payload()),
+                    ),
+                    None,
+                ))
             }
             "tools/call" => {
                 if is_notification {
@@ -662,57 +651,67 @@ impl<'a> McpServer<'a> {
 
     fn handle_tools_call(
         &self,
-        id: Option<Value>,
-        params: Option<&Value>,
+        id: Option<JsonRpcId>,
+        params: Option<&McpRequestParams>,
     ) -> (McpResponse, Option<String>) {
-        let Some(obj) = params.and_then(Value::as_object) else {
-            return (
-                error_response(
-                    id,
-                    JsonRpcError::invalid_params("`tools/call` params must be a JSON object"),
-                ),
-                None,
-            );
-        };
-
-        for key in obj.keys() {
-            if !matches!(key.as_str(), "name" | "arguments" | "_meta") {
+        let (name, arguments) = match params {
+            Some(McpRequestParams::ToolsCall(call)) => {
+                (call.name.as_str(), call.arguments.as_ref())
+            }
+            Some(McpRequestParams::Raw(PropertyValue::Object(map))) => {
+                for key in map.keys() {
+                    if !matches!(key.as_str(), "name" | "arguments" | "_meta") {
+                        return (
+                            error_response(
+                                id,
+                                JsonRpcError::invalid_params(format!(
+                                    "unknown `tools/call` parameter `{key}`"
+                                )),
+                            ),
+                            None,
+                        );
+                    }
+                }
+                let Some(name) = map.get("name").and_then(PropertyValue::as_str) else {
+                    return (
+                        error_response(
+                            id,
+                            JsonRpcError::invalid_params(
+                                "`tools/call` requires string parameter `name`",
+                            ),
+                        ),
+                        None,
+                    );
+                };
+                (name, map.get("arguments"))
+            }
+            Some(McpRequestParams::Empty) => {
                 return (
                     error_response(
                         id,
-                        JsonRpcError::invalid_params(format!(
-                            "unknown `tools/call` parameter `{key}`"
-                        )),
+                        JsonRpcError::invalid_params(
+                            "`tools/call` requires string parameter `name`",
+                        ),
                     ),
                     None,
                 );
             }
-        }
-
-        let Some(name) = obj.get("name").and_then(Value::as_str) else {
-            return (
-                error_response(
-                    id,
-                    JsonRpcError::invalid_params("`tools/call` requires string parameter `name`"),
-                ),
-                None,
-            );
-        };
-
-        let arguments = obj.get("arguments");
-        match dispatch_tool_call(self.service, name, arguments) {
-            Ok(tool_result) => match serde_json::to_value(&tool_result) {
-                Ok(val) => (ok_response(id, val), Some(name.to_owned())),
-                Err(err) => (
+            None | Some(McpRequestParams::Raw(_)) | Some(McpRequestParams::Initialize(_)) => {
+                return (
                     error_response(
                         id,
-                        JsonRpcError::internal_error(format!(
-                            "failed to serialize tool result: {err}"
-                        )),
+                        JsonRpcError::invalid_params("`tools/call` params must be a JSON object"),
                     ),
                     None,
-                ),
-            },
+                );
+            }
+        };
+
+        match dispatch_tool_call(self.service, name, arguments) {
+            Ok(tool_result) => (
+                ok_response(id, McpResponseResult::ToolCall(Box::new(tool_result))),
+                Some(name.to_owned()),
+            ),
             Err(rpc_err) => (error_response(id, rpc_err), None),
         }
     }

@@ -11,8 +11,9 @@ use serde::{Deserialize, Serialize};
 use crate::codegen::code_connect::collect_subtree_code_connect;
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    AkDesignDocument, CodeConnectEntry, LayoutBox, McpToolResult, NodeId, NodeRecord, OccurrenceId,
-    ResolvedView, VariableValue, normalize_f32,
+    AkDesignDocument, CodeConnectEntry, LayoutBox, McpDesignContextContent, McpStructuredContent,
+    McpToolResult, NodeId, NodeRecord, OccurrenceId, ResolvedTokenValue, ResolvedView,
+    VariableValue, normalize_f32,
 };
 use crate::variables::export::tailwind_css_var_name;
 
@@ -39,6 +40,15 @@ impl TargetFramework {
         }
     }
 
+    pub fn wire_name(self) -> &'static str {
+        match self {
+            Self::Gpui => "Gpui",
+            Self::ReactTailwind => "ReactTailwind",
+            Self::SwiftUi => "SwiftUi",
+            Self::KotlinCompose => "KotlinCompose",
+        }
+    }
+
     pub fn language(self) -> &'static str {
         match self {
             Self::Gpui => "rust",
@@ -56,7 +66,7 @@ pub struct DesignContextOutput {
     pub language: String,
     pub code: String,
     pub layout_boxes: BTreeMap<String, LayoutBox>,
-    pub resolved_tokens: BTreeMap<String, serde_json::Value>,
+    pub resolved_tokens: BTreeMap<String, ResolvedTokenValue>,
     pub code_connect_hints: BTreeMap<String, CodeConnectEntry>,
     pub diagnostics: Vec<String>,
 }
@@ -216,15 +226,15 @@ impl<'a> EmitCtx<'a> {
             })
     }
 
-    fn finalize_tokens(&mut self) -> BTreeMap<String, serde_json::Value> {
+    fn finalize_tokens(&mut self) -> BTreeMap<String, ResolvedTokenValue> {
         let mut out = BTreeMap::new();
         for token in &self.referenced_tokens {
             let found = lookup_token_in_map(&self.occurrence_token_values, token)
                 .or_else(|| lookup_token_in_map(&self.resolved.tokens.values, token));
             if let Some(val) = found {
-                out.insert(token.clone(), variable_value_to_json(val));
+                out.insert(token.clone(), ResolvedTokenValue::from(val));
             } else {
-                out.insert(token.clone(), serde_json::Value::Null);
+                out.insert(token.clone(), ResolvedTokenValue::Null);
                 self.diagnostics
                     .push(format!("unresolved token reference: {token}"));
             }
@@ -260,18 +270,6 @@ pub(super) fn lookup_token_in_map<'a>(
         .or_else(|| map.get(stripped.as_str()))
         .or_else(|| map.get(normalized.as_str()))
         .or_else(|| map.get(with_dollar.as_str()))
-}
-
-fn variable_value_to_json(val: &VariableValue) -> serde_json::Value {
-    match val {
-        VariableValue::Color(color) => serde_json::Value::String(color.to_hex_string()),
-        VariableValue::Float(num) => serde_json::json!(normalize_f32(*num)),
-        VariableValue::String(text) => serde_json::Value::String(text.clone()),
-        VariableValue::Boolean(flag) => serde_json::Value::Bool(*flag),
-        VariableValue::Alias { collection, name } => {
-            serde_json::json!({ "alias": format!("{collection}/{name}") })
-        }
-    }
 }
 
 fn layout_from_node(node: &NodeRecord) -> LayoutBox {
@@ -540,7 +538,15 @@ pub fn get_design_context_mcp(
     if !output.diagnostics.is_empty() {
         let _ = write!(text, "\nDiagnostics: {}", output.diagnostics.join("; "));
     }
-    let structured =
-        serde_json::to_value(&output).map_err(|err| DesignError::Internal(err.to_string()))?;
+    let structured = McpStructuredContent::DesignContext(Box::new(McpDesignContextContent {
+        node_id: output.node_id,
+        framework: output.framework.wire_name().to_owned(),
+        language: output.language,
+        code: output.code,
+        layout_boxes: output.layout_boxes,
+        resolved_tokens: output.resolved_tokens,
+        code_connect_hints: output.code_connect_hints,
+        diagnostics: output.diagnostics,
+    }));
     Ok(McpToolResult::ok(text, structured))
 }

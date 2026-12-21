@@ -1,5 +1,6 @@
 use serde_json::{Value, json};
 
+use akort_design::ir::PropertyValue;
 use akort_design::limits::{MAX_MCP_REQUEST_BYTES, MAX_MCP_RESPONSE_BYTES};
 use akort_design::mcp::{
     JSONRPC_INVALID_PARAMS, JSONRPC_INVALID_REQUEST, JSONRPC_METHOD_NOT_FOUND, McpServer,
@@ -332,17 +333,21 @@ fn oversized_screenshot_3_2_mib_raw_exceeding_4_mib_after_base64_and_jsonrpc_rej
     assert_eq!(ok_resp["result"]["content"][1]["type"], json!("image"));
 }
 
+fn prop(value: Value) -> PropertyValue {
+    serde_json::from_str(&value.to_string()).expect("parse PropertyValue")
+}
+
 #[test]
 fn grouped_akort_design_dispatch_and_validation() {
     let service = MockDesignService::new();
 
     let meta = dispatch_grouped(
         &service,
-        Some(&json!({
+        Some(&prop(json!({
             "action": "get_metadata",
             "file": "screens/home.akdesign",
             "args": { "maxDepth": 2 }
-        })),
+        }))),
     )
     .expect("grouped get_metadata should succeed");
     assert!(!meta.is_error());
@@ -350,25 +355,25 @@ fn grouped_akort_design_dispatch_and_validation() {
 
     let verify_ok = dispatch_grouped(
         &service,
-        Some(&json!({
+        Some(&prop(json!({
             "action": "verify_design",
             "file": "screens/home.akdesign",
             "args": {
                 "mode": "diff_design",
                 "base": "screens/base.akdesign"
             }
-        })),
+        }))),
     )
     .expect("grouped verify_design should succeed");
     assert!(!verify_ok.is_error());
 
     let missing_target = dispatch_grouped(
         &service,
-        Some(&json!({
+        Some(&prop(json!({
             "action": "verify_design",
             "file": "screens/home.akdesign",
             "args": { "mode": "diff_pixels" }
-        })),
+        }))),
     )
     .expect("validation error returns CallToolResult");
     let missing_val = serde_json::to_value(&missing_target).expect("serialize");
@@ -376,32 +381,32 @@ fn grouped_akort_design_dispatch_and_validation() {
 
     let unknown_action = dispatch_grouped(
         &service,
-        Some(&json!({
+        Some(&prop(json!({
             "action": "delete_artboard",
             "file": "screens/home.akdesign"
-        })),
+        }))),
     )
     .expect_err("unknown grouped action must return -32601");
     assert_eq!(unknown_action.code, JSONRPC_METHOD_NOT_FOUND);
 
     let unknown_top = dispatch_grouped(
         &service,
-        Some(&json!({
+        Some(&prop(json!({
             "action": "get_metadata",
             "file": "screens/home.akdesign",
             "extra": 1
-        })),
+        }))),
     )
     .expect_err("unknown top-level key must return -32602");
     assert_eq!(unknown_top.code, JSONRPC_INVALID_PARAMS);
 
     let unknown_nested = dispatch_grouped(
         &service,
-        Some(&json!({
+        Some(&prop(json!({
             "action": "get_metadata",
             "file": "screens/home.akdesign",
             "args": { "bogus": true }
-        })),
+        }))),
     )
     .expect_err("unknown nested arg key must return -32602");
     assert_eq!(unknown_nested.code, JSONRPC_INVALID_PARAMS);
@@ -409,10 +414,10 @@ fn grouped_akort_design_dispatch_and_validation() {
     let oversized_service = MockDesignService::with_screenshot_bytes(3_355_443);
     let oversized = dispatch_grouped(
         &oversized_service,
-        Some(&json!({
+        Some(&prop(json!({
             "action": "get_screenshot",
             "file": "screens/home.akdesign"
-        })),
+        }))),
     )
     .expect("oversized grouped screenshot returns CallToolResult");
     let oversized_val = serde_json::to_value(&oversized).expect("serialize");

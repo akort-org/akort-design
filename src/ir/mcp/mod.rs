@@ -11,7 +11,7 @@ use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::ir::property::PropertyValue;
-use crate::ir::resolved::McpToolResult;
+use crate::ir::resolved::{McpContentBlock, McpToolResult};
 
 /// `serde_json` routes lexical `-0` via `visit_f64(-0.0)` identically to `-0.0`/`-0e0`, so `Deserialize` rejects floats while `McpRequest::parse_json_str`/`parse_json_slice` inspect raw `"id"` bytes to map integer `-0` to `Int(0)`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
@@ -869,7 +869,7 @@ pub struct McpInitializeResult {
     pub server_info: McpServerInfo,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 enum StrictMcpContentBlock {
     Text {
@@ -882,12 +882,12 @@ enum StrictMcpContentBlock {
     },
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct StrictMcpToolResult {
     is_error: bool,
     content: Vec<StrictMcpContentBlock>,
-    structured_content: PropertyValue,
+    structured_content: McpStructuredContent,
 }
 
 fn deserialize_strict_tool_result<'de, D>(deserializer: D) -> Result<Box<McpToolResult>, D::Error>
@@ -895,9 +895,19 @@ where
     D: Deserializer<'de>,
 {
     let strict = StrictMcpToolResult::deserialize(deserializer)?;
-    let encoded = serde_json::to_string(&strict).map_err(de::Error::custom)?;
-    let parsed: McpToolResult = serde_json::from_str(&encoded).map_err(de::Error::custom)?;
-    Ok(Box::new(parsed))
+    let content = strict
+        .content
+        .into_iter()
+        .map(|block| match block {
+            StrictMcpContentBlock::Text { text } => McpContentBlock::Text { text },
+            StrictMcpContentBlock::Image { data, mime_type } => {
+                McpContentBlock::Image { data, mime_type }
+            }
+        })
+        .collect();
+    McpToolResult::from_parts(strict.is_error, content, strict.structured_content)
+        .map_err(de::Error::custom)
+        .map(Box::new)
 }
 
 #[derive(Deserialize)]

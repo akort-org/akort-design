@@ -94,8 +94,12 @@ fn engine_with_peak(root: &Path, peak: usize) -> DesignEngine {
     DesignEngine::with_config(root, cfg).unwrap()
 }
 
-fn verify(eng: &DesignEngine, file: &str, mode: &str, args: &Value) -> DesignResult<McpToolResult> {
-    DS::verify_design(eng, file, mode, args)
+fn verify(
+    eng: &DesignEngine,
+    file: &str,
+    params: &VerifyDesignParams,
+) -> DesignResult<McpToolResult> {
+    DS::verify_design(eng, file, params)
 }
 
 fn read_f(p: &Path) -> Vec<u8> {
@@ -297,21 +301,37 @@ fn f165_scoped_overlap_uses_canonical_occurrence_ids_only() {
     let clean = verify(
         &eng,
         "comp.akdesign",
-        "overlaps",
-        &json!({ "nodeId": "inst_a" }),
+        &VerifyDesignParams::Overlaps {
+            node_id: Some("inst_a".to_owned()),
+            size: None,
+            all_viewports: false,
+            max_matrix: None,
+        },
     )
     .unwrap();
-    let cv = clean.structured_content();
-    assert!(cv["overlap_count"] == json!(0) && cv["passed"] == json!(true));
+    match clean.structured_content() {
+        McpStructuredContent::VerifyOverlaps(cv) => {
+            assert!(cv.overlap_count == 0 && cv.passed);
+        }
+        other => panic!("expected VerifyOverlaps structured content, got {other:?}"),
+    }
     let dirty = verify(
         &eng,
         "comp.akdesign",
-        "overlaps",
-        &json!({ "nodeId": "inst_b" }),
+        &VerifyDesignParams::Overlaps {
+            node_id: Some("inst_b".to_owned()),
+            size: None,
+            all_viewports: false,
+            max_matrix: None,
+        },
     )
     .unwrap();
-    let dv = dirty.structured_content();
-    assert!(dv["overlap_count"].as_u64().unwrap() >= 1 && dv["passed"] == json!(false));
+    match dirty.structured_content() {
+        McpStructuredContent::VerifyOverlaps(dv) => {
+            assert!(dv.overlap_count >= 1 && !dv.passed);
+        }
+        other => panic!("expected VerifyOverlaps structured content, got {other:?}"),
+    }
 }
 
 #[test]
@@ -482,12 +502,23 @@ fn f170_production_engine_render_to_diff_transition_budget() {
     }))
     .unwrap();
     let tight_eng = engine_with_peak(d.path(), tight);
-    let params = json!({ "target": "target.png", "nodeId": "hero" });
-    let sc = verify(&tight_eng, "photo.akdesign", "diff_pixels", &params).unwrap();
-    let sc = sc.structured_content();
-    assert!(sc["changed_pixels"] == json!(0) && sc["diff_pct"] == json!(0.0));
+    let params = VerifyDesignParams::DiffPixels {
+        target: "target.png".to_owned(),
+        node_id: Some("hero".to_owned()),
+        scale: None,
+        threshold: None,
+        ignore_aa: true,
+        include_diff_image: false,
+    };
+    let sc = verify(&tight_eng, "photo.akdesign", &params).unwrap();
+    match sc.structured_content() {
+        McpStructuredContent::VerifyDiffPixels(sc) => {
+            assert!(sc.changed_pixels == 0 && sc.diff_pct == 0.0);
+        }
+        other => panic!("expected VerifyDiffPixels structured content, got {other:?}"),
+    }
     assert!(RC::render_and_compare(&tight_eng, &pt).unwrap().passed);
     let low_eng = engine_with_peak(d.path(), diff_peak / 2);
-    assert_peak(verify(&low_eng, "photo.akdesign", "diff_pixels", &params));
+    assert_peak(verify(&low_eng, "photo.akdesign", &params));
     assert_peak(RC::render_and_compare(&low_eng, &pt));
 }

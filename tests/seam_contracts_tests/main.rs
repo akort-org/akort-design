@@ -11,10 +11,10 @@ use akort_design::fs::FileDigest;
 use akort_design::ir::{
     AkDesignDocument, Align, AssetStore, AutoLayout, CodeConnectEntry, CompiledFigArtifact,
     CompiledGeometry, DiffOptions, EditPlan, FilePrecondition, FontFaceData, LayoutBox, LayoutMode,
-    McpToolResult, NodeId, NodeKind, NodeRecord, OccurrenceId, ParityReport, ParityTarget,
-    ParseMode, ParsedModule, PixelDiffReport, PlannedFileDelete, PlannedFileWrite, PositionedGlyph,
-    PreparedRenderData, ResolvedView, RgbaImage, ShapedGlyphRun, ShapedText, SourceId, TextData,
-    TextMetrics, ThemeOverlay, ViewportSpec,
+    McpStructuredContent, McpToolResult, NodeId, NodeKind, NodeRecord, OccurrenceId, ParityReport,
+    ParityTarget, ParseMode, ParsedModule, PixelDiffReport, PlannedFileDelete, PlannedFileWrite,
+    PositionedGlyph, PreparedRenderData, PropertyValue, ResolvedView, RgbaImage, ShapedGlyphRun,
+    ShapedText, SourceId, TextData, TextMetrics, ThemeOverlay, VerifyDesignParams, ViewportSpec,
 };
 use akort_design::limits::{self, DesignLimits};
 use akort_design::traits::{
@@ -140,7 +140,10 @@ impl RenderAndCompare for MockWave {
 fn mock_ok() -> DesignResult<McpToolResult> {
     Ok(McpToolResult::ok(
         "ok",
-        serde_json::json!({ "status": "ok" }),
+        McpStructuredContent::Custom(BTreeMap::from([(
+            "status".into(),
+            PropertyValue::String("ok".into()),
+        )])),
     ))
 }
 
@@ -210,8 +213,7 @@ impl DesignService for MockWave {
     fn verify_design(
         &self,
         _file: &str,
-        _mode: &str,
-        _params: &serde_json::Value,
+        _params: &VerifyDesignParams,
     ) -> DesignResult<McpToolResult> {
         mock_ok()
     }
@@ -279,7 +281,17 @@ fn mock_wave1_and_wave2a_traits_compile() {
             .get_screenshot("a.akdesign", None, None, None, None, None)
             .expect("screenshot"),
         service
-            .verify_design("a.akdesign", "lint", &serde_json::Value::Null)
+            .verify_design(
+                "a.akdesign",
+                &VerifyDesignParams::Lint {
+                    node_id: None,
+                    preset: None,
+                    theme_mode: None,
+                    all_modes: false,
+                    all_viewports: false,
+                    max_matrix: None,
+                },
+            )
             .expect("verify"),
     ] {
         assert!(!res.is_error());

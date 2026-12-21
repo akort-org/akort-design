@@ -1,19 +1,21 @@
 use std::collections::BTreeMap;
 
-use serde_json::{Value, json};
-
 use crate::codegen::{get_code_connect_map, get_design_context_mcp};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    CodeConnectEntry, CompiledFigArtifact, DiffOptions, McpToolResult, ParseMode, ThemeOverlay,
-    ViewportSpec,
+    CodeConnectEntry, CompiledFigArtifact, DiffOptions, McpDiffBounds, McpLintReport,
+    McpMatrixSweepCell, McpMetadataContent, McpOverlapAnalysis, McpScreenshotContent,
+    McpStructuredContent, McpToolResult, McpVerifyDiffDesignContent, McpVerifyDiffPixelsContent,
+    McpVerifyLintContent, McpVerifyLintMatrixContent, McpVerifyOverlapsContent,
+    McpVerifyOverlapsMatrixContent, ParseMode, ThemeOverlay, VerifyDesignParams, ViewportSpec,
 };
-use crate::limits::{MAX_PEAK_REQUEST_BYTES, RequestMemoryBudget};
-use crate::lint::{LintConfig, LintPreset, detect_overlaps_scoped, lint_view};
-use crate::raster::diff_rgba_with_bounds_precharged;
-use crate::scene::emit_metadata_xml;
+use crate::limits::RequestMemoryBudget;
+use crate::lint::rules::detect_overlaps_scoped_with_limits;
+use crate::lint::{LintConfig, LintPreset, LintReport, OverlapAnalysis, lint_view};
+use crate::raster::{DiffBounds, diff_rgba_with_bounds_precharged};
+use crate::scene::emit_metadata_xml_with_limits;
 use crate::traits::DesignService;
-use crate::variables::get_variable_defs_mcp;
+use crate::variables::resolve::get_variable_defs_mcp_with_limits;
 
 use super::compile::DiffPixelInputs;
 use super::filter::{
@@ -21,40 +23,40 @@ use super::filter::{
     filter_lint_report, parse_lint_preset, parse_mode_string_for_doc, parse_viewport_size_str,
     resolve_metadata_root_id, validate_render_request,
 };
-use super::{DesignEngine, MatrixSweepOptions, RenderRequest};
+use super::{DesignEngine, MatrixSweepCell, MatrixSweepOptions, RenderRequest};
+
+const DEFAULT_PIXEL_DIFF_THRESHOLD: f32 = 0.1;
 
 impl DesignEngine {
-    fn clamped_budget(&self) -> RequestMemoryBudget {
-        RequestMemoryBudget::new(
-            self.config
-                .limits
-                .max_peak_request_bytes
-                .min(MAX_PEAK_REQUEST_BYTES),
-        )
-    }
-
-    fn verify_lint(&self, file: &str, params: &Value) -> DesignResult<McpToolResult> {
+    #[allow(clippy::too_many_arguments)]
+    fn verify_lint(
+        &self,
+        file: &str,
+        node_id: Option<&str>,
+        preset: Option<&str>,
+        theme_mode: Option<&str>,
+        all_modes: bool,
+        all_viewports: bool,
+        max_matrix: Option<usize>,
+    ) -> DesignResult<McpToolResult> {
         self.tx.with_read_lock(|| {
-            let preset = match params.get("preset").and_then(Value::as_str) {
+            let preset = match preset {
                 Some(raw) => parse_lint_preset(raw)?,
                 None => LintPreset::All,
             };
-            let lint_config = LintConfig::for_preset(preset);
-            let node_id = params.get("nodeId").and_then(Value::as_str);
-            let theme_mode = params.get("themeMode").and_then(Value::as_str);
-            let all_modes = params
-                .get("allModes")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let all_viewports = params
-                .get("allViewports")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let max_matrix = optional_usize_param(params, "maxMatrix")?;
+            let peek = self.peek_manifest_under_fence()?;
+            let effective_budget =
+                RequestMemoryBudget::new(peek.effective_limits.max_peak_request_bytes);
+            let mut lint_config = LintConfig::for_preset(preset);
+            lint_config.max_overlap_checks = peek.effective_limits.max_overlap_checks;
+            lint_config.max_overlap_reports = peek.effective_limits.max_overlap_reports;
 
-            let budget = self.clamped_budget();
-            let linked =
-                self.load_and_link_with_budget(file, ParseMode::LosslessImport, Some(&budget))?;
+            let linked = self.load_and_link_with_peeked(
+                file,
+                ParseMode::LosslessImport,
+                Some(&effective_budget),
+                &peek,
+            )?;
             let overlay = match theme_mode {
                 Some(raw) => Some(ThemeOverlay {
                     active_modes: parse_mode_string_for_doc(&linked.document, raw)?,
@@ -63,8 +65,11 @@ impl DesignEngine {
                 }),
                 None => None,
             };
-            let (eff_overlay, theme_sha256) =
-                self.resolve_effective_overlay(&linked.document, overlay.as_ref())?;
+            let (eff_overlay, theme_sha256) = self.resolve_effective_overlay_with_limits(
+                &linked.document,
+                overlay.as_ref(),
+                &peek.effective_limits,
+            )?;
 
             if all_modes || all_viewports {
                 let sweep_opts = MatrixSweepOptions {
@@ -77,16 +82,22 @@ impl DesignEngine {
                     check_overlaps: false,
                     compile_fig: false,
                 };
-                let mut report = self.sweep_matrix_for_linked(
+                let mut report = self.sweep_matrix_for_linked_with_limits(
                     &linked,
                     eff_overlay.as_ref(),
                     theme_sha256.as_deref(),
                     &sweep_opts,
                     None,
-                    &budget,
+                    &effective_budget,
+                    &peek.effective_limits,
                 )?;
                 if let Some(target_raw) = node_id {
-                    let resolved_base = self.resolve_linked_view(&linked.document, None, None)?;
+                    let resolved_base = self.resolve_linked_view_with_limits(
+                        &linked.document,
+                        None,
+                        None,
+                        &peek.effective_limits,
+                    )?;
                     let lint_keys =
                         collect_subtree_filter_keys(&linked.document, &resolved_base, target_raw)?;
                     let overlap_keys = collect_overlap_scope_occurrence_ids(
@@ -115,23 +126,28 @@ impl DesignEngine {
                     "Lint matrix sweep on `{file}` ({} cells): {total_errors} error(s), {total_warnings} warning(s), {total_info} info",
                     report.total_combinations
                 );
-                let structured = json!({
-                    "mode": "lint",
-                    "file": file,
-                    "nodeId": node_id,
-                    "total_combinations": report.total_combinations,
-                    "max_matrix": report.max_matrix,
-                    "error_count": total_errors,
-                    "warning_count": total_warnings,
-                    "info_count": total_info,
-                    "passed": total_errors == 0,
-                    "cells": report.cells,
-                });
+                let structured =
+                    McpStructuredContent::VerifyLintMatrix(McpVerifyLintMatrixContent {
+                        mode: "lint".to_owned(),
+                        file: file.to_owned(),
+                        node_id: node_id.map(str::to_owned),
+                        total_combinations: report.total_combinations,
+                        max_matrix: report.max_matrix,
+                        error_count: total_errors,
+                        warning_count: total_warnings,
+                        info_count: total_info,
+                        passed: total_errors == 0,
+                        cells: report.cells.into_iter().map(matrix_cell_to_mcp).collect(),
+                    });
                 return Ok(McpToolResult::ok(summary, structured));
             }
 
-            let resolved =
-                self.resolve_linked_view(&linked.document, eff_overlay.as_ref(), None)?;
+            let resolved = self.resolve_linked_view_with_limits(
+                &linked.document,
+                eff_overlay.as_ref(),
+                None,
+                &peek.effective_limits,
+            )?;
             let mut lint = lint_view(
                 &linked.document,
                 &resolved,
@@ -149,37 +165,43 @@ impl DesignEngine {
                 "Lint `{file}`: {} error(s), {} warning(s), {} info",
                 lint.error_count, lint.warning_count, lint.info_count
             );
-            let structured = json!({
-                "mode": "lint",
-                "file": file,
-                "nodeId": node_id,
-                "passed": lint.error_count == 0,
-                "error_count": lint.error_count,
-                "warning_count": lint.warning_count,
-                "info_count": lint.info_count,
-                "issues": lint.issues,
-                "overlaps": lint.overlaps,
+            let structured = McpStructuredContent::VerifyLint(McpVerifyLintContent {
+                mode: "lint".to_owned(),
+                file: file.to_owned(),
+                node_id: node_id.map(str::to_owned),
+                passed: lint.error_count == 0,
+                error_count: lint.error_count,
+                warning_count: lint.warning_count,
+                info_count: lint.info_count,
+                issues: lint.issues,
+                overlaps: overlap_analysis_to_mcp(lint.overlaps),
             });
             Ok(McpToolResult::ok(summary, structured))
         })
     }
 
-    fn verify_overlaps(&self, file: &str, params: &Value) -> DesignResult<McpToolResult> {
+    fn verify_overlaps(
+        &self,
+        file: &str,
+        node_id: Option<&str>,
+        size: Option<&str>,
+        all_viewports: bool,
+        max_matrix: Option<usize>,
+    ) -> DesignResult<McpToolResult> {
         self.tx.with_read_lock(|| {
-            let node_id = params.get("nodeId").and_then(Value::as_str);
-            let size_vp = match params.get("size").and_then(Value::as_str) {
+            let size_vp = match size {
                 Some(raw) => Some(parse_viewport_size_str(raw)?),
                 None => None,
             };
-            let all_viewports = params
-                .get("allViewports")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let max_matrix = optional_usize_param(params, "maxMatrix")?;
-
-            let budget = self.clamped_budget();
-            let linked =
-                self.load_and_link_with_budget(file, ParseMode::LosslessImport, Some(&budget))?;
+            let peek = self.peek_manifest_under_fence()?;
+            let effective_budget =
+                RequestMemoryBudget::new(peek.effective_limits.max_peak_request_bytes);
+            let linked = self.load_and_link_with_peeked(
+                file,
+                ParseMode::LosslessImport,
+                Some(&effective_budget),
+                &peek,
+            )?;
             if all_viewports {
                 let sweep_opts = MatrixSweepOptions {
                     all_modes: false,
@@ -191,13 +213,14 @@ impl DesignEngine {
                     check_overlaps: true,
                     compile_fig: false,
                 };
-                let report = self.sweep_matrix_for_linked(
+                let report = self.sweep_matrix_for_linked_with_limits(
                     &linked,
                     None,
                     None,
                     &sweep_opts,
                     node_id,
-                    &budget,
+                    &effective_budget,
+                    &peek.effective_limits,
                 )?;
                 let total_overlaps: usize = report
                     .cells
@@ -214,21 +237,27 @@ impl DesignEngine {
                     "Overlap sweep on `{file}` ({} viewport(s)): {total_overlaps} overlap(s), truncated={any_truncated}",
                     report.total_combinations
                 );
-                let structured = json!({
-                    "mode": "overlaps",
-                    "file": file,
-                    "nodeId": node_id,
-                    "total_combinations": report.total_combinations,
-                    "max_matrix": report.max_matrix,
-                    "overlap_count": total_overlaps,
-                    "truncated": any_truncated,
-                    "passed": total_overlaps == 0 && !any_truncated,
-                    "cells": report.cells,
-                });
+                let structured =
+                    McpStructuredContent::VerifyOverlapsMatrix(McpVerifyOverlapsMatrixContent {
+                        mode: "overlaps".to_owned(),
+                        file: file.to_owned(),
+                        node_id: node_id.map(str::to_owned),
+                        total_combinations: report.total_combinations,
+                        max_matrix: report.max_matrix,
+                        overlap_count: total_overlaps,
+                        truncated: any_truncated,
+                        passed: total_overlaps == 0 && !any_truncated,
+                        cells: report.cells.into_iter().map(matrix_cell_to_mcp).collect(),
+                    });
                 return Ok(McpToolResult::ok(summary, structured));
             }
 
-            let resolved = self.resolve_linked_view(&linked.document, None, size_vp.as_ref())?;
+            let resolved = self.resolve_linked_view_with_limits(
+                &linked.document,
+                None,
+                size_vp.as_ref(),
+                &peek.effective_limits,
+            )?;
             let scope_keys = match node_id {
                 Some(target_raw) => Some(collect_overlap_scope_occurrence_ids(
                     &linked.document,
@@ -237,11 +266,17 @@ impl DesignEngine {
                 )?),
                 None => None,
             };
-            let overlaps = detect_overlaps_scoped(
+            let overlap_cfg = LintConfig {
+                max_overlap_checks: peek.effective_limits.max_overlap_checks,
+                max_overlap_reports: peek.effective_limits.max_overlap_reports,
+                ..LintConfig::default()
+            };
+            let overlaps = detect_overlaps_scoped_with_limits(
                 &linked.document,
                 &resolved,
-                &LintConfig::default(),
+                &overlap_cfg,
                 scope_keys.as_ref(),
+                &peek.effective_limits,
             );
             let summary = format!(
                 "Overlaps in `{file}`: {} overlap(s) ({} checks, truncated={})",
@@ -249,89 +284,71 @@ impl DesignEngine {
                 overlaps.checks_performed,
                 overlaps.truncated
             );
-            let structured = json!({
-                "mode": "overlaps",
-                "file": file,
-                "nodeId": node_id,
-                "passed": overlaps.reports.is_empty() && !overlaps.truncated,
-                "overlap_count": overlaps.reports.len(),
-                "checks_performed": overlaps.checks_performed,
-                "truncated": overlaps.truncated,
-                "reports": overlaps.reports,
+            let structured = McpStructuredContent::VerifyOverlaps(McpVerifyOverlapsContent {
+                mode: "overlaps".to_owned(),
+                file: file.to_owned(),
+                node_id: node_id.map(str::to_owned),
+                passed: overlaps.reports.is_empty() && !overlaps.truncated,
+                overlap_count: overlaps.reports.len(),
+                checks_performed: overlaps.checks_performed,
+                truncated: overlaps.truncated,
+                reports: overlaps.reports,
             });
             Ok(McpToolResult::ok(summary, structured))
         })
     }
 
-    /// Runs pixel diff verification under the strictly read-only MCP contract (`persist_cache: false`).
-    /// Warm cache hit: `compiled_fig_path` is the workspace-relative `.akort/cache/...fig` path, `compiled_fig_in_memory: false`, `cache_hit: true`.
-    /// Cold cache miss: `compiled_fig_path` is `null`, `compiled_fig_in_memory: true`, `cache_hit: false` (compiled strictly in memory with zero workspace writes).
-    fn verify_diff_pixels(&self, file: &str, params: &Value) -> DesignResult<McpToolResult> {
-        let budget = RequestMemoryBudget::new(self.config.limits.max_peak_request_bytes);
-        let (target, node_id, threshold, ignore_aa, include_diff_image, artifact, rgba_a, rgba_b) =
-            self.tx.with_read_lock(|| {
-                let target = params
-                    .get("target")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                    .ok_or_else(|| {
-                        DesignError::InvalidParams(
-                            "verify_design mode `diff_pixels` requires parameter `target`"
-                                .to_owned(),
-                        )
-                    })?;
-                let node_id = params.get("nodeId").and_then(Value::as_str);
-                let scale = match params.get("scale") {
-                    None | Some(Value::Null) => 1.0,
-                    Some(v) => match v.as_f64().map(|n| n as f32) {
-                        Some(s) if s.is_finite() && s > 0.0 => s,
-                        _ => {
-                            return Err(DesignError::InvalidParams(
-                                "parameter `scale` must be a finite number > 0".to_owned(),
-                            ));
-                        }
-                    },
-                };
-                let threshold = optional_threshold_param(params)?;
-                let ignore_aa = params
-                    .get("ignoreAa")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true);
-                let include_diff_image = params
-                    .get("includeDiffImage")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let DiffPixelInputs {
-                    artifact,
-                    rgba_a,
-                    rgba_b,
-                } = self.render_and_load_diff_rgba(file, target, node_id, scale, &budget)?;
-                Ok((
-                    target,
-                    node_id,
-                    threshold,
-                    ignore_aa,
-                    include_diff_image,
-                    artifact,
-                    rgba_a,
-                    rgba_b,
-                ))
-            })?;
+    // Read-only MCP contract (`persist_cache: false`): cold compiles stay strictly in memory.
+    #[allow(clippy::too_many_arguments)]
+    fn verify_diff_pixels(
+        &self,
+        file: &str,
+        target: &str,
+        node_id: Option<&str>,
+        scale: Option<f32>,
+        threshold: Option<f32>,
+        ignore_aa: bool,
+        include_diff_image: bool,
+    ) -> DesignResult<McpToolResult> {
+        let (threshold, inputs) = self.tx.with_read_lock(|| {
+            if target.trim().is_empty() {
+                return Err(DesignError::InvalidParams(
+                    "verify_design mode `diff_pixels` requires parameter `target`".to_owned(),
+                ));
+            }
+            let scale = validate_scale(scale)?;
+            let threshold = validate_threshold(threshold)?;
+            let inputs = self.render_and_load_diff_rgba(file, target, node_id, scale)?;
+            Ok((threshold, inputs))
+        })?;
+        let DiffPixelInputs {
+            artifact,
+            rgba_a,
+            rgba_b,
+            effective_limits,
+            effective_budget,
+        } = inputs;
 
         let diff_opts = DiffOptions {
             threshold,
             ignore_aa,
             include_diff_image,
         };
-        let (mut report, bounds) =
-            diff_rgba_with_bounds_precharged(&rgba_a, &rgba_b, true, true, diff_opts, &budget)?;
+        let (mut report, bounds) = diff_rgba_with_bounds_precharged(
+            &rgba_a,
+            &rgba_b,
+            true,
+            true,
+            diff_opts,
+            &effective_budget,
+        )?;
         report.normalize();
 
         let mut extra_blocks = Vec::new();
         if include_diff_image && let Some(ref diff_png) = report.diff_png {
             extra_blocks.push(encode_mcp_png_block(
                 diff_png,
-                self.config.limits.max_mcp_response_bytes,
+                effective_limits.max_mcp_response_bytes,
                 "retry with `includeDiffImage: false`, lower `scale`, or narrower `nodeId`",
             )?);
         }
@@ -345,30 +362,22 @@ impl DesignEngine {
             report.changed_pixels,
             report.total_pixels
         );
-        let bounds_json = bounds.map(|b| {
-            json!({
-                "min_x": b.min_x,
-                "min_y": b.min_y,
-                "max_x": b.max_x,
-                "max_y": b.max_y,
-            })
-        });
-        let structured = json!({
-            "mode": "diff_pixels",
-            "file": file,
-            "target": target,
-            "nodeId": node_id,
-            "compiled_fig_path": artifact_path_json(&artifact),
-            "compiled_fig_in_memory": artifact.path.is_empty(),
-            "compiled_fig_sha256": artifact.sha256,
-            "cache_hit": artifact.cache_hit,
-            "width": report.width,
-            "height": report.height,
-            "total_pixels": report.total_pixels,
-            "changed_pixels": report.changed_pixels,
-            "diff_pct": report.diff_pct,
-            "ssim": report.ssim,
-            "diff_bounds": bounds_json,
+        let structured = McpStructuredContent::VerifyDiffPixels(McpVerifyDiffPixelsContent {
+            mode: "diff_pixels".to_owned(),
+            file: file.to_owned(),
+            target: target.to_owned(),
+            node_id: node_id.map(str::to_owned),
+            compiled_fig_path: artifact_path_option(&artifact),
+            compiled_fig_in_memory: artifact.path.is_empty(),
+            compiled_fig_sha256: artifact.sha256,
+            cache_hit: artifact.cache_hit,
+            width: report.width,
+            height: report.height,
+            total_pixels: report.total_pixels,
+            changed_pixels: report.changed_pixels,
+            diff_pct: report.diff_pct,
+            ssim: report.ssim,
+            diff_bounds: bounds.map(diff_bounds_to_mcp),
         });
         Ok(McpToolResult::ok_with_blocks(
             summary,
@@ -377,33 +386,28 @@ impl DesignEngine {
         ))
     }
 
-    fn verify_diff_design(&self, file: &str, params: &Value) -> DesignResult<McpToolResult> {
-        let Some(base) = params
-            .get("base")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-        else {
+    fn verify_diff_design(
+        &self,
+        file: &str,
+        base: &str,
+        node_id: Option<&str>,
+        visual: bool,
+        threshold: Option<f32>,
+        ignore_aa: bool,
+    ) -> DesignResult<McpToolResult> {
+        if base.trim().is_empty() {
             self.tx.check_read_only_clean()?;
             return Err(DesignError::InvalidParams(
                 "verify_design mode `diff_design` requires parameter `base`".to_owned(),
             ));
-        };
-        let node_id = params.get("nodeId").and_then(Value::as_str);
-        let visual = params
-            .get("visual")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let threshold = match optional_threshold_param(params) {
+        }
+        let threshold = match validate_threshold(threshold) {
             Ok(t) => t,
             Err(err) => {
                 self.tx.check_read_only_clean()?;
                 return Err(err);
             }
         };
-        let ignore_aa = params
-            .get("ignoreAa")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
 
         let result = self.diff(
             base,
@@ -426,13 +430,13 @@ impl DesignEngine {
                 result.semantic.summary
             ),
         };
-        let structured = json!({
-            "mode": "diff_design",
-            "base": base,
-            "head": file,
-            "nodeId": node_id,
-            "semantic": result.semantic,
-            "visual": result.visual,
+        let structured = McpStructuredContent::VerifyDiffDesign(McpVerifyDiffDesignContent {
+            mode: "diff_design".to_owned(),
+            base: base.to_owned(),
+            head: file.to_owned(),
+            node_id: node_id.map(str::to_owned),
+            semantic: result.semantic,
+            visual: result.visual,
         });
         Ok(McpToolResult::ok(summary, structured))
     }
@@ -454,24 +458,35 @@ impl DesignService for DesignEngine {
         node_id: Option<&str>,
         max_depth: Option<u32>,
     ) -> DesignResult<McpToolResult> {
-        let linked = self
-            .tx
-            .with_read_lock(|| self.load_and_link(file, ParseMode::LosslessImport))?;
-        let resolved = self.resolve_linked_view(&linked.document, None, None)?;
+        let (linked, effective_limits) = self.tx.with_read_lock(|| {
+            let peek = self.peek_manifest_under_fence()?;
+            let effective_budget =
+                RequestMemoryBudget::new(peek.effective_limits.max_peak_request_bytes);
+            let linked = self.load_and_link_with_peeked(
+                file,
+                ParseMode::LosslessImport,
+                Some(&effective_budget),
+                &peek,
+            )?;
+            Ok((linked, peek.effective_limits))
+        })?;
+        let resolved =
+            self.resolve_linked_view_with_limits(&linked.document, None, None, &effective_limits)?;
         let root_node = match node_id {
             Some(raw) => Some(resolve_metadata_root_id(&linked.document, &resolved, raw)?),
             None => None,
         };
-        let xml = emit_metadata_xml(
+        let xml = emit_metadata_xml_with_limits(
             &linked.document,
             &resolved.layout,
             root_node.as_ref(),
             max_depth,
+            &effective_limits,
         )?;
-        let structured = json!({
-            "xml": xml,
-            "file": file,
-            "nodeId": node_id,
+        let structured = McpStructuredContent::Metadata(McpMetadataContent {
+            xml: xml.clone(),
+            file: file.to_owned(),
+            node_id: node_id.map(str::to_owned),
         });
         Ok(McpToolResult::ok(xml, structured))
     }
@@ -486,13 +501,29 @@ impl DesignService for DesignEngine {
         overlay: Option<&ThemeOverlay>,
         viewport: Option<&ViewportSpec>,
     ) -> DesignResult<McpToolResult> {
-        let (linked, eff_overlay) = self.tx.with_read_lock(|| {
-            let linked = self.load_and_link(file, ParseMode::LosslessImport)?;
-            let (eff_overlay, _) = self.resolve_effective_overlay(&linked.document, overlay)?;
-            Ok((linked, eff_overlay))
+        let (linked, eff_overlay, effective_limits) = self.tx.with_read_lock(|| {
+            let peek = self.peek_manifest_under_fence()?;
+            let effective_budget =
+                RequestMemoryBudget::new(peek.effective_limits.max_peak_request_bytes);
+            let linked = self.load_and_link_with_peeked(
+                file,
+                ParseMode::LosslessImport,
+                Some(&effective_budget),
+                &peek,
+            )?;
+            let (eff_overlay, _) = self.resolve_effective_overlay_with_limits(
+                &linked.document,
+                overlay,
+                &peek.effective_limits,
+            )?;
+            Ok((linked, eff_overlay, peek.effective_limits))
         })?;
-        let resolved =
-            self.resolve_linked_view(&linked.document, eff_overlay.as_ref(), viewport)?;
+        let resolved = self.resolve_linked_view_with_limits(
+            &linked.document,
+            eff_overlay.as_ref(),
+            viewport,
+            &effective_limits,
+        )?;
         get_design_context_mcp(
             &linked.document,
             &resolved,
@@ -509,17 +540,33 @@ impl DesignService for DesignEngine {
         overlay: Option<&ThemeOverlay>,
         format: Option<&str>,
     ) -> DesignResult<McpToolResult> {
-        let (linked, eff_overlay) = self.tx.with_read_lock(|| {
-            let linked = self.load_and_link(file, ParseMode::LosslessImport)?;
-            let (eff_overlay, _) = self.resolve_effective_overlay(&linked.document, overlay)?;
-            Ok((linked, eff_overlay))
+        let (linked, eff_overlay, effective_limits) = self.tx.with_read_lock(|| {
+            let peek = self.peek_manifest_under_fence()?;
+            let effective_budget =
+                RequestMemoryBudget::new(peek.effective_limits.max_peak_request_bytes);
+            let linked = self.load_and_link_with_peeked(
+                file,
+                ParseMode::LosslessImport,
+                Some(&effective_budget),
+                &peek,
+            )?;
+            let (eff_overlay, _) = self.resolve_effective_overlay_with_limits(
+                &linked.document,
+                overlay,
+                &peek.effective_limits,
+            )?;
+            Ok((linked, eff_overlay, peek.effective_limits))
         })?;
-        get_variable_defs_mcp(&linked.document, node_id, eff_overlay.as_ref(), format)
+        get_variable_defs_mcp_with_limits(
+            &linked.document,
+            node_id,
+            eff_overlay.as_ref(),
+            format,
+            &effective_limits,
+        )
     }
 
-    /// Renders an MCP screenshot under the strictly read-only contract (`persist_cache: false`).
-    /// Warm cache hit: `compiled_fig_path` is the workspace-relative `.akort/cache/...fig` path, `compiled_fig_in_memory: false`, `cache_hit: true`.
-    /// Cold cache miss: `compiled_fig_path` is `null`, `compiled_fig_in_memory: true`, `cache_hit: false` (compiled strictly in memory with zero workspace writes).
+    // Read-only MCP contract (`persist_cache: false`): cold compiles stay strictly in memory.
     fn get_screenshot(
         &self,
         file: &str,
@@ -536,21 +583,31 @@ impl DesignService for DesignEngine {
             max_edge,
             background: None,
         };
-        let budget = RequestMemoryBudget::new(self.config.limits.max_peak_request_bytes);
-        let compiled = self.tx.with_read_lock(|| {
+        let (compiled, effective_limits, effective_budget) = self.tx.with_read_lock(|| {
+            let peek = self.peek_manifest_under_fence()?;
+            let effective_budget =
+                RequestMemoryBudget::new(peek.effective_limits.max_peak_request_bytes);
             validate_render_request(&req)?;
-            self.compile_fig_bytes_internal(
+            let compiled = self.compile_fig_bytes_with_peeked(
                 file,
                 req.overlay.as_ref(),
                 req.viewport.as_ref(),
-                &budget,
+                &effective_budget,
+                &peek,
                 false,
-            )
+            )?;
+            Ok((compiled, peek.effective_limits, effective_budget))
         })?;
-        let rendered = self.render_from_compiled_fig_payload(compiled, node_id, &req, &budget)?;
+        let rendered = self.render_from_compiled_fig_payload_with_limits(
+            compiled,
+            node_id,
+            &req,
+            &effective_budget,
+            &effective_limits,
+        )?;
         let image_block = encode_mcp_png_block(
             &rendered.output.png_bytes,
-            self.config.limits.max_mcp_response_bytes,
+            effective_limits.max_mcp_response_bytes,
             "lower `scale`, set a smaller `maxEdge`, or target a narrower `nodeId`",
         )?;
         let summary = format!(
@@ -562,18 +619,18 @@ impl DesignService for DesignEngine {
             rendered.artifact.sha256,
             rendered.artifact.cache_hit,
         );
-        let structured = json!({
-            "file": file,
-            "nodeId": node_id,
-            "compiled_fig_path": artifact_path_json(&rendered.artifact),
-            "compiled_fig_in_memory": rendered.artifact.path.is_empty(),
-            "compiled_fig_sha256": rendered.artifact.sha256,
-            "png_sha256": rendered.output.png_sha256,
-            "width": rendered.output.image.width,
-            "height": rendered.output.image.height,
-            "scale_applied": rendered.output.scale_applied,
-            "cache_hit": rendered.artifact.cache_hit,
-            "diagnostics": rendered.output.diagnostics,
+        let structured = McpStructuredContent::Screenshot(McpScreenshotContent {
+            file: file.to_owned(),
+            node_id: node_id.map(str::to_owned),
+            compiled_fig_path: artifact_path_option(&rendered.artifact),
+            compiled_fig_in_memory: rendered.artifact.path.is_empty(),
+            compiled_fig_sha256: rendered.artifact.sha256,
+            png_sha256: rendered.output.png_sha256,
+            width: rendered.output.image.width,
+            height: rendered.output.image.height,
+            scale_applied: rendered.output.scale_applied,
+            cache_hit: rendered.artifact.cache_hit,
+            diagnostics: rendered.output.diagnostics,
         });
         Ok(McpToolResult::ok_with_blocks(
             summary,
@@ -587,61 +644,149 @@ impl DesignService for DesignEngine {
         file: &str,
         node_ids: Option<&[String]>,
     ) -> DesignResult<BTreeMap<String, CodeConnectEntry>> {
-        let linked = self
-            .tx
-            .with_read_lock(|| self.load_and_link(file, ParseMode::LosslessImport))?;
+        let linked = self.tx.with_read_lock(|| {
+            let peek = self.peek_manifest_under_fence()?;
+            let effective_budget =
+                RequestMemoryBudget::new(peek.effective_limits.max_peak_request_bytes);
+            self.load_and_link_with_peeked(
+                file,
+                ParseMode::LosslessImport,
+                Some(&effective_budget),
+                &peek,
+            )
+        })?;
         get_code_connect_map(&linked.document, node_ids)
     }
 
-    fn verify_design(&self, file: &str, mode: &str, params: &Value) -> DesignResult<McpToolResult> {
-        match mode {
-            "lint" => self.verify_lint(file, params),
-            "overlaps" => self.verify_overlaps(file, params),
-            "diff_pixels" => self.verify_diff_pixels(file, params),
-            "diff_design" => self.verify_diff_design(file, params),
-            other => {
-                self.tx.check_read_only_clean()?;
-                Err(DesignError::InvalidParams(format!(
-                    "unsupported verify_design mode `{other}` (expected: lint, overlaps, diff_pixels, diff_design)"
-                )))
-            }
+    fn verify_design(
+        &self,
+        file: &str,
+        params: &VerifyDesignParams,
+    ) -> DesignResult<McpToolResult> {
+        match params {
+            VerifyDesignParams::Lint {
+                node_id,
+                preset,
+                theme_mode,
+                all_modes,
+                all_viewports,
+                max_matrix,
+            } => self.verify_lint(
+                file,
+                node_id.as_deref(),
+                preset.as_deref(),
+                theme_mode.as_deref(),
+                *all_modes,
+                *all_viewports,
+                *max_matrix,
+            ),
+            VerifyDesignParams::Overlaps {
+                node_id,
+                size,
+                all_viewports,
+                max_matrix,
+            } => self.verify_overlaps(
+                file,
+                node_id.as_deref(),
+                size.as_deref(),
+                *all_viewports,
+                *max_matrix,
+            ),
+            VerifyDesignParams::DiffPixels {
+                target,
+                node_id,
+                scale,
+                threshold,
+                ignore_aa,
+                include_diff_image,
+            } => self.verify_diff_pixels(
+                file,
+                target,
+                node_id.as_deref(),
+                *scale,
+                *threshold,
+                *ignore_aa,
+                *include_diff_image,
+            ),
+            VerifyDesignParams::DiffDesign {
+                base,
+                node_id,
+                visual,
+                threshold,
+                ignore_aa,
+            } => self.verify_diff_design(
+                file,
+                base,
+                node_id.as_deref(),
+                *visual,
+                *threshold,
+                *ignore_aa,
+            ),
         }
     }
 }
 
-fn artifact_path_json(artifact: &CompiledFigArtifact) -> Value {
+fn overlap_analysis_to_mcp(overlaps: OverlapAnalysis) -> McpOverlapAnalysis {
+    McpOverlapAnalysis {
+        reports: overlaps.reports,
+        checks_performed: overlaps.checks_performed,
+        truncated: overlaps.truncated,
+    }
+}
+
+fn lint_report_to_mcp(lint: LintReport) -> McpLintReport {
+    McpLintReport {
+        issues: lint.issues,
+        overlaps: overlap_analysis_to_mcp(lint.overlaps),
+        error_count: lint.error_count,
+        warning_count: lint.warning_count,
+        info_count: lint.info_count,
+    }
+}
+
+fn matrix_cell_to_mcp(cell: MatrixSweepCell) -> McpMatrixSweepCell {
+    McpMatrixSweepCell {
+        active_modes: cell.active_modes,
+        viewport: cell.viewport,
+        artifact: cell.artifact,
+        lint: cell.lint.map(lint_report_to_mcp),
+        overlaps: cell.overlaps.map(overlap_analysis_to_mcp),
+    }
+}
+
+fn diff_bounds_to_mcp(bounds: DiffBounds) -> McpDiffBounds {
+    McpDiffBounds {
+        min_x: bounds.min_x,
+        min_y: bounds.min_y,
+        max_x: bounds.max_x,
+        max_y: bounds.max_y,
+    }
+}
+
+fn artifact_path_option(artifact: &CompiledFigArtifact) -> Option<String> {
     if artifact.path.is_empty() {
-        Value::Null
+        None
     } else {
-        json!(artifact.path)
+        Some(artifact.path.clone())
     }
 }
 
-fn optional_threshold_param(params: &Value) -> DesignResult<f32> {
-    match params.get("threshold") {
-        None | Some(Value::Null) => Ok(0.1),
-        Some(v) => match v.as_f64().map(|n| n as f32) {
-            Some(t) if t.is_finite() && (0.0..=1.0).contains(&t) => Ok(t),
-            _ => Err(DesignError::InvalidParams(
-                "parameter `threshold` must be within 0.0..=1.0".to_owned(),
-            )),
-        },
+fn validate_threshold(threshold: Option<f32>) -> DesignResult<f32> {
+    match threshold {
+        None => Ok(DEFAULT_PIXEL_DIFF_THRESHOLD),
+        Some(t) if t.is_finite() && (0.0..=1.0).contains(&t) => Ok(t),
+        Some(_) => Err(DesignError::InvalidParams(
+            "parameter `threshold` must be within 0.0..=1.0".to_owned(),
+        )),
     }
 }
 
-fn optional_usize_param(params: &Value, key: &str) -> DesignResult<Option<usize>> {
-    match params.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(v) => {
-            let n = v.as_u64().ok_or_else(|| {
-                DesignError::InvalidParams(format!(
-                    "parameter `{key}` must be a non-negative integer"
-                ))
-            })?;
-            let parsed = usize::try_from(n).map_err(|_| {
-                DesignError::InvalidParams(format!("parameter `{key}` is out of range"))
-            })?;
-            Ok(Some(parsed))
-        }
+fn validate_scale(scale: Option<f32>) -> DesignResult<f32> {
+    match scale {
+        None => Ok(1.0),
+        Some(s) if s.is_finite() && s > 0.0 => Ok(s),
+        Some(_) => Err(DesignError::InvalidParams(
+            "parameter `scale` must be a finite number > 0".to_owned(),
+        )),
     }
 }

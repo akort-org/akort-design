@@ -236,12 +236,21 @@ fn f153_diff_scopes_semantic_report_by_node_id() {
     assert!(diff.visual.is_none() && !diff.semantic.changes.is_empty());
     let only_a = |id: &str| id.contains("box.a") && !id.contains("box.b");
     assert!(diff.semantic.changes.iter().all(|c| only_a(&c.node_id)));
-    let p = json!({ "base": "b.akdesign", "visual": false, "nodeId": "box.a" });
-    let mcp = DesignService::verify_design(&eng, "h.akdesign", "diff_design", &p).unwrap();
-    let sc = mcp.structured_content();
-    let ch = sc["semantic"]["changes"].as_array().unwrap();
-    assert!(!ch.is_empty());
-    assert!(ch.iter().all(|c| only_a(c["node_id"].as_str().unwrap())));
+    let p = VerifyDesignParams::DiffDesign {
+        base: "b.akdesign".to_owned(),
+        node_id: Some("box.a".to_owned()),
+        visual: false,
+        threshold: None,
+        ignore_aa: true,
+    };
+    let mcp = DesignService::verify_design(&eng, "h.akdesign", &p).unwrap();
+    match mcp.structured_content() {
+        McpStructuredContent::VerifyDiffDesign(sc) => {
+            assert!(!sc.semantic.changes.is_empty());
+            assert!(sc.semantic.changes.iter().all(|c| only_a(&c.node_id)));
+        }
+        other => panic!("expected VerifyDiffDesign structured content, got {other:?}"),
+    }
 }
 
 #[test]
@@ -353,13 +362,36 @@ fn f159_overlaps_scoped_before_budget_and_truncated_not_passed() {
     let ck = BTreeSet::from(["c".into(), "c.1".into(), "c.2".into()]);
     let cl = detect_overlaps_scoped(&doc, &res, &cfg, Some(&ck));
     assert!(cl.reports.is_empty() && !cl.truncated);
-    let full = DesignService::verify_design(&eng, "o.akdesign", "overlaps", &json!({})).unwrap();
-    let fv = full.structured_content();
-    assert!(fv["truncated"] == json!(true) && fv["passed"] == json!(false));
-    let p = json!({ "nodeId": "c" });
-    let mc = DesignService::verify_design(&eng, "o.akdesign", "overlaps", &p).unwrap();
-    let mv = mc.structured_content();
-    assert!(mv["truncated"] == json!(false) && mv["passed"] == json!(true));
+    let full = DesignService::verify_design(
+        &eng,
+        "o.akdesign",
+        &VerifyDesignParams::Overlaps {
+            node_id: None,
+            size: None,
+            all_viewports: false,
+            max_matrix: None,
+        },
+    )
+    .unwrap();
+    match full.structured_content() {
+        McpStructuredContent::VerifyOverlaps(fv) => {
+            assert!(fv.truncated && !fv.passed);
+        }
+        other => panic!("expected VerifyOverlaps structured content, got {other:?}"),
+    }
+    let p = VerifyDesignParams::Overlaps {
+        node_id: Some("c".to_owned()),
+        size: None,
+        all_viewports: false,
+        max_matrix: None,
+    };
+    let mc = DesignService::verify_design(&eng, "o.akdesign", &p).unwrap();
+    match mc.structured_content() {
+        McpStructuredContent::VerifyOverlaps(mv) => {
+            assert!(!mv.truncated && mv.passed);
+        }
+        other => panic!("expected VerifyOverlaps structured content, got {other:?}"),
+    }
 }
 
 #[test]
@@ -370,17 +402,20 @@ fn f160_mcp_screenshot_cold_vs_warm_cache_contract() {
     let eng = DesignEngine::new(d.path()).unwrap();
     let shot = || {
         let r = DesignService::get_screenshot(&eng, "c.akdesign", None, None, None, None, None);
-        r.unwrap().structured_content().clone()
+        match r.unwrap().structured_content() {
+            McpStructuredContent::Screenshot(content) => content.clone(),
+            other => panic!("expected Screenshot structured content, got {other:?}"),
+        }
     };
     let cs = shot();
-    assert!(cs["compiled_fig_path"].is_null() && !d.path().join(DESIGN_CACHE_DIR).exists());
-    assert!(cs["compiled_fig_in_memory"] == json!(true) && cs["cache_hit"] == json!(false));
+    assert!(cs.compiled_fig_path.is_none() && !d.path().join(DESIGN_CACHE_DIR).exists());
+    assert!(cs.compiled_fig_in_memory && !cs.cache_hit);
     let art = eng.compile_to_fig("c.akdesign", None, None).unwrap();
     assert!(art.path.starts_with(DESIGN_CACHE_DIR));
     let ws = shot();
-    let wp = ws["compiled_fig_path"].as_str().unwrap();
+    let wp = ws.compiled_fig_path.as_deref().unwrap();
     assert!(wp.starts_with(DESIGN_CACHE_DIR));
-    assert!(ws["compiled_fig_in_memory"] == json!(false) && ws["cache_hit"] == json!(true));
+    assert!(!ws.compiled_fig_in_memory && ws.cache_hit);
 }
 
 #[test]

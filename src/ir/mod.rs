@@ -19,13 +19,14 @@ pub use mcp::{
     ConditionalIf, ConditionalSchema, ConditionalThen, EmptyObject, GroupedToolSchema, InputSchema,
     JsonRpcErrorObject, JsonRpcId, McpCodeConnectEntry, McpDesignContextContent, McpDiffBounds,
     McpErrorDetail, McpErrorEnvelope, McpInitializeParams, McpInitializeResult, McpLintReport,
-    McpMatrixSweepCell, McpMetadataContent, McpOverlapAnalysis, McpRequestParams,
-    McpRequestParseError, McpResolvedSharedStyle, McpResponseResult, McpScreenshotContent,
-    McpServerCapabilities, McpServerInfo, McpStructuredContent, McpToolsCallParams,
-    McpToolsCapability, McpToolsListPayload, McpVariableCollectionSummary, McpVariableDefsContent,
-    McpVerifyDiffDesignContent, McpVerifyDiffPixelsContent, McpVerifyLintContent,
-    McpVerifyLintMatrixContent, McpVerifyOverlapsContent, McpVerifyOverlapsMatrixContent,
-    PendingMcpParams, PropertySchema, ResolvedTokenValue, ToolSchema, VerifyDesignParams,
+    McpMatrixSweepCell, McpMetadataContent, McpOverlapAnalysis, McpRequest, McpRequestParams,
+    McpRequestParseError, McpResolvedSharedStyle, McpResponse, McpResponseResult,
+    McpScreenshotContent, McpServerCapabilities, McpServerInfo, McpStructuredContent,
+    McpToolsCallParams, McpToolsCapability, McpToolsListPayload, McpVariableCollectionSummary,
+    McpVariableDefsContent, McpVerifyDiffDesignContent, McpVerifyDiffPixelsContent,
+    McpVerifyLintContent, McpVerifyLintMatrixContent, McpVerifyOverlapsContent,
+    McpVerifyOverlapsMatrixContent, PendingMcpParams, PropertySchema, ResolvedTokenValue,
+    ToolSchema, VerifyDesignParams,
 };
 pub use node::*;
 pub use paint::*;

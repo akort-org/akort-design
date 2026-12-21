@@ -194,25 +194,6 @@ impl DesignEngine {
         crate::assets::png_budget::read_bytes_budgeted(&fs, rel_path, max_bytes, budget)
     }
 
-    pub(super) fn load_and_link(
-        &self,
-        file: &str,
-        parse_mode: ParseMode,
-    ) -> DesignResult<LinkedProject> {
-        self.load_and_link_with_budget(file, parse_mode, None)
-    }
-
-    pub(super) fn load_and_link_with_budget(
-        &self,
-        file: &str,
-        parse_mode: ParseMode,
-        budget: Option<&RequestMemoryBudget>,
-    ) -> DesignResult<LinkedProject> {
-        let peeked = self.peek_manifest_under_fence()?;
-        let eff_budget = Self::effective_budget(budget, &peeked.effective_limits);
-        self.load_and_link_with_peeked(file, parse_mode, Some(&eff_budget), &peeked)
-    }
-
     pub(super) fn load_and_link_with_peeked(
         &self,
         file: &str,

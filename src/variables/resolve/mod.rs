@@ -24,7 +24,8 @@ pub(crate) use overlay::{
 pub use overlay::{merge_theme_overlays, merge_theme_overlays_for_doc, parse_token_override_value};
 pub use report::{
     VariableCollectionSummary, VariableDefsReport, default_max_matrix, enumerate_mode_matrices,
-    get_variable_defs, get_variable_defs_mcp,
+    get_variable_defs, get_variable_defs_mcp, get_variable_defs_mcp_with_limits,
+    get_variable_defs_with_limits,
 };
 
 use self::overlay::{

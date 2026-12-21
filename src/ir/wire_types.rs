@@ -493,88 +493,60 @@ impl Serialize for FixReplacement {
 }
 
 impl<'de> Deserialize<'de> for FixReplacement {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct FixReplacementVisitor;
-
-        impl FixReplacementVisitor {
-            fn float_from_f64<E: serde::de::Error>(v: f64) -> Result<FixReplacement, E> {
-                if !v.is_finite() {
-                    return Err(E::custom(
-                        "FixReplacement float must be finite and within f32 range",
-                    ));
-                }
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl V {
+            fn float<E: de::Error>(v: f64) -> Result<FixReplacement, E> {
                 let f = normalize_f32(v as f32);
-                if !f.is_finite() {
-                    return Err(E::custom(
-                        "FixReplacement float must be finite and within f32 range",
-                    ));
-                }
-                Ok(FixReplacement::Float(f))
+                (v.is_finite() && f.is_finite())
+                    .then_some(FixReplacement::Float(f))
+                    .ok_or_else(|| {
+                        E::custom("FixReplacement float must be finite and within f32 range")
+                    })
             }
         }
-
-        impl<'de> Visitor<'de> for FixReplacementVisitor {
+        impl<'de> Visitor<'de> for V {
             type Value = FixReplacement;
-
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str("a string, finite f32 number, or boolean")
             }
-
             fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
                 Ok(FixReplacement::Bool(v))
             }
-
             fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
                 Ok(FixReplacement::String(v.to_owned()))
             }
-
             fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
                 Ok(FixReplacement::String(v))
             }
-
             fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
-                Self::float_from_f64(v)
+                Self::float(v)
             }
-
             fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
-                Self::float_from_f64(v as f64)
+                Self::float(v as f64)
             }
-
             fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
-                Self::float_from_f64(v as f64)
+                Self::float(v as f64)
             }
         }
-
-        deserializer.deserialize_any(FixReplacementVisitor)
+        deserializer.deserialize_any(V)
     }
 }
 
-impl From<String> for FixReplacement {
-    fn from(v: String) -> Self {
-        Self::String(v)
-    }
+macro_rules! impl_fix_from {
+    ($($src:ty => |$v:ident| $body:expr),+ $(,)?) => {
+        $(impl From<$src> for FixReplacement {
+            fn from($v: $src) -> Self { $body }
+        })+
+    };
 }
 
-impl From<&str> for FixReplacement {
-    fn from(v: &str) -> Self {
-        Self::String(v.to_owned())
-    }
-}
-
-impl From<f32> for FixReplacement {
-    fn from(v: f32) -> Self {
-        Self::Float(normalize_f32(v))
-    }
-}
-
-impl From<bool> for FixReplacement {
-    fn from(v: bool) -> Self {
-        Self::Bool(v)
-    }
-}
+impl_fix_from!(
+    String => |v| FixReplacement::String(v),
+    &str => |v| FixReplacement::String(v.to_owned()),
+    f32 => |v| FixReplacement::Float(normalize_f32(v)),
+    bool => |v| FixReplacement::Bool(v),
+);
 
 fn set_once<T, E: de::Error>(slot: &mut Option<T>, field: &'static str, v: T) -> Result<(), E> {
     if slot.replace(v).is_some() {
@@ -585,6 +557,43 @@ fn set_once<T, E: de::Error>(slot: &mut Option<T>, field: &'static str, v: T) ->
 
 fn req<T, E: de::Error>(slot: Option<T>, field: &'static str) -> Result<T, E> {
     slot.ok_or_else(|| E::missing_field(field))
+}
+
+fn json_f64_step(y: f64) -> Option<f64> {
+    let s = serde_json::to_string(&y).ok()?;
+    serde_json::from_str::<f64>(&s).ok()
+}
+
+pub(crate) fn f32_wire_fixed_point(v: f32) -> f64 {
+    if v == 0.0 || !v.is_finite() {
+        return f64::from(v);
+    }
+    let y0 = f64::from(v);
+    let mut y = y0;
+    for _ in 0..4 {
+        let Some(next) = json_f64_step(y) else {
+            return y;
+        };
+        if next.to_bits() == y.to_bits() {
+            return y;
+        }
+        y = next;
+    }
+    // Rare 2-cycle under non-roundtrip serde_json parser (e.g. f32::MAX): pick nearest
+    // f64 fixed point that still casts back to the exact same f32.
+    let base_bits = y0.to_bits();
+    for delta in 1u64..=64 {
+        for cand_bits in [base_bits.wrapping_sub(delta), base_bits.wrapping_add(delta)] {
+            let cand = f64::from_bits(cand_bits);
+            if cand.is_finite()
+                && (cand as f32).to_bits() == v.to_bits()
+                && json_f64_step(cand).is_some_and(|next| next.to_bits() == cand_bits)
+            {
+                return cand;
+            }
+        }
+    }
+    y
 }
 
 struct StrictF32(f32);
@@ -604,21 +613,14 @@ impl<'de> Deserialize<'de> for StrictF32 {
                 let f = v as f32;
                 let candidate = if f.is_finite() {
                     f
-                } else if v > 0.0 && v.to_bits().abs_diff(f64::from(f32::MAX).to_bits()) <= 1 {
+                } else if v > 0.0 && v.to_bits() == f32_wire_fixed_point(f32::MAX).to_bits() {
                     f32::MAX
-                } else if v < 0.0 && v.to_bits().abs_diff(f64::from(f32::MIN).to_bits()) <= 1 {
+                } else if v < 0.0 && v.to_bits() == f32_wire_fixed_point(f32::MIN).to_bits() {
                     f32::MIN
                 } else {
                     return Err(E::custom("f32 out of range"));
                 };
-                let widened = f64::from(candidate);
-                if widened.to_bits() == v.to_bits()
-                    || (widened.to_bits().abs_diff(v.to_bits()) == 1
-                        && serde_json::to_string(&widened)
-                            .ok()
-                            .and_then(|s| serde_json::from_str::<f64>(&s).ok())
-                            .is_some_and(|reparsed| reparsed.to_bits() == v.to_bits()))
-                {
+                if v.to_bits() == f32_wire_fixed_point(candidate).to_bits() {
                     Ok(StrictF32(candidate))
                 } else {
                     Err(E::custom("f64 loses precision as f32"))
@@ -646,10 +648,10 @@ struct WidenedSortedColor(ColorRgba);
 impl Serialize for WidenedSortedColor {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut s = serializer.serialize_struct("ColorRgba", 4)?;
-        s.serialize_field("a", &f64::from(self.0.a))?;
-        s.serialize_field("b", &f64::from(self.0.b))?;
-        s.serialize_field("g", &f64::from(self.0.g))?;
-        s.serialize_field("r", &f64::from(self.0.r))?;
+        s.serialize_field("a", &f32_wire_fixed_point(self.0.a))?;
+        s.serialize_field("b", &f32_wire_fixed_point(self.0.b))?;
+        s.serialize_field("g", &f32_wire_fixed_point(self.0.g))?;
+        s.serialize_field("r", &f32_wire_fixed_point(self.0.r))?;
         s.end()
     }
 }
@@ -722,14 +724,14 @@ impl NodeSummary {
 impl Serialize for NodeSummary {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut s = serializer.serialize_struct("NodeSummary", 8)?;
-        s.serialize_field("height", &f64::from(self.height))?;
+        s.serialize_field("height", &f32_wire_fixed_point(self.height))?;
         s.serialize_field("id", &self.id)?;
         s.serialize_field("is_artboard", &self.is_artboard)?;
         s.serialize_field("kind", &self.kind)?;
         s.serialize_field("name", &self.name)?;
         s.serialize_field("parent", &self.parent)?;
         s.serialize_field("source_id", &self.source_id)?;
-        s.serialize_field("width", &f64::from(self.width))?;
+        s.serialize_field("width", &f32_wire_fixed_point(self.width))?;
         s.end()
     }
 }

@@ -831,3 +831,115 @@ fn merge_pages_existence_conflict_emits_sorted_non_widened_page_meta() {
     let exact_parsed: MergeConflict = serde_json::from_str(&exact_raw).expect("de exact conflict");
     assert_eq!(&exact_parsed, exact_conflict);
 }
+
+#[test]
+fn f144_f145_summary_wire_fixed_point_parity_and_lossless_roundtrip() {
+    use akort_design::ir::{NodeSummary, PageSummary};
+    use akort_design::vcs::{
+        diff_documents, format_diff_ansi, format_diff_json, format_diff_markdown,
+    };
+
+    // F144: all 256 byte-derived RGB channels match legacy 2676472 JSON/ANSI/Markdown output
+    // AND round-trip as typed PageSummary without any rewrite.
+    for byte in 0u8..=255u8 {
+        let ch = f32::from(byte) / 255.0_f32;
+        let legacy_val = serde_json::to_string(&f64::from(ch))
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s))
+            .expect("legacy channel value");
+        let summary = PageSummary {
+            id: format!("p-{byte}"),
+            name: "Channel".to_owned(),
+            background: Some(ColorRgba {
+                r: ch,
+                g: 0.5,
+                b: 1.0,
+                a: 1.0,
+            }),
+            root_children: Vec::new(),
+        };
+        let dv = DiffValue::from(summary.clone());
+        let json = serde_json::to_string(&dv).expect("ser page summary");
+        let parsed_val: serde_json::Value = serde_json::from_str(&json).expect("json value");
+        assert_eq!(
+            parsed_val["background"]["r"], legacy_val,
+            "byte {byte}: page summary r channel must match legacy 2676472 output"
+        );
+        let rt: DiffValue = serde_json::from_str(&json).expect("rt page summary");
+        assert_eq!(rt, dv, "byte {byte}: must round-trip as typed PageSummary");
+        assert_eq!(
+            serde_json::to_string(&rt).expect("re-ser page summary"),
+            json,
+            "byte {byte}: must never rewrite serialized decimal"
+        );
+    }
+
+    // Check explicit 31/255 channel through diff_documents across JSON, ANSI, and Markdown.
+    let base = sample_base_document();
+    let mut head = base.clone();
+    head.pages.push(PageMeta {
+        id: NodeId::new("page-31"),
+        name: "Channel31".to_owned(),
+        background: Some(ColorRgba::new(31.0 / 255.0, 0.5, 1.0, 1.0)),
+        root_children: Vec::new(),
+    });
+    let report = diff_documents(&base, &head);
+    let expected_r = r#""r":0.12156862765550612"#;
+    let json_out = format_diff_json(&report).expect("diff json");
+    let compact_json: String = json_out.chars().filter(|c| !c.is_whitespace()).collect();
+    assert!(compact_json.contains(expected_r), "json: {json_out}");
+    assert!(format_diff_ansi(&report).contains(expected_r));
+    assert!(format_diff_markdown(&report).contains(expected_r));
+
+    // F145: 2-ULP drift values (-9.479744919641937e-35) and boundary f32s round-trip cleanly as NodeSummary.
+    let tricky_f32s: [f32; 9] = [
+        -9.479_745e-35_f32,
+        31.0_f32 / 255.0,
+        5.0_f32 / 255.0,
+        0.1_f32,
+        1.0_f32 / 3.0,
+        f32::MAX,
+        f32::MIN,
+        f32::MIN_POSITIVE,
+        f32::from_bits(1),
+    ];
+    for w in tricky_f32s {
+        let summary = NodeSummary {
+            id: "n-tricky".to_owned(),
+            source_id: None,
+            kind: NodeKind::Frame,
+            is_artboard: false,
+            name: "Tricky".to_owned(),
+            parent: None,
+            width: w,
+            height: 48.0,
+        };
+        let dv = DiffValue::from(summary);
+        let json = serde_json::to_string(&dv).expect("ser tricky node summary");
+        let rt: DiffValue = serde_json::from_str(&json).expect("rt tricky node summary");
+        assert_eq!(rt, dv, "f32 {w:e} must round-trip as typed NodeSummary");
+        assert_eq!(
+            serde_json::to_string(&rt).expect("re-ser tricky node summary"),
+            json,
+            "f32 {w:e} must preserve exact serialized wire text"
+        );
+    }
+
+    // Non-fixed-point f64 values must NOT be accepted or rewritten by StrictF32.
+    for raw_w in ["0.1", "0.12156862765550615", "1.0000000000000002"] {
+        let json = format!(
+            r#"{{"height":48.0,"id":"n1","is_artboard":false,"kind":"Frame","name":"N","parent":null,"source_id":null,"width":{raw_w}}}"#
+        );
+        let expected_prop: akort_design::ir::PropertyValue =
+            serde_json::from_str(&json).expect("de expected prop");
+        let dv: DiffValue = serde_json::from_str(&json).expect("de generic property");
+        assert!(
+            matches!(dv, DiffValue::Property(_)),
+            "non-fixed-point f64 {raw_w} must remain DiffValue::Property, got {dv:?}"
+        );
+        assert_eq!(
+            serde_json::to_string(&dv).expect("re-ser generic property"),
+            serde_json::to_string(&expected_prop).expect("ser expected prop"),
+            "non-fixed-point f64 {raw_w} must not be rewritten"
+        );
+    }
+}

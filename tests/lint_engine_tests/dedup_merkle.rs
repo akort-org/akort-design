@@ -593,3 +593,201 @@ fn lint_duplicates_with_limits_scales_past_default_max_nodes() {
         "large_file limits must detect late-pill as prefer-existing-component Error: {large_issues:?}"
     );
 }
+
+#[test]
+fn dedup_preserves_64bit_integer_precision_in_legacy_paint_effect_slot_fills() {
+    use akort_design::ir::{
+        Effect, EffectKind, Paint, PaintKind, PropertyValue, UnknownEffectRaw, UnknownPaintRaw,
+    };
+    use akort_design::lint::compute_subtree_merkle_hash;
+    use std::collections::BTreeMap;
+
+    let make_raw_paint = |val: PropertyValue| Paint {
+        kind: PaintKind::Pattern {
+            raw: UnknownPaintRaw::from_metadata(PropertyValue::Object(BTreeMap::from([(
+                "seed".to_owned(),
+                val,
+            )]))),
+        },
+        ..Paint::default()
+    };
+    let make_raw_effect = |val: PropertyValue| Effect {
+        visible: true,
+        blend_mode: akort_design::ir::BlendMode::Normal,
+        kind: EffectKind::Exotic {
+            kind: "GLASS".to_owned(),
+            raw: UnknownEffectRaw::from_metadata(PropertyValue::Object(BTreeMap::from([(
+                "seed".to_owned(),
+                val,
+            )]))),
+        },
+    };
+
+    for (label, comp_val, clone_val) in [
+        (
+            "signed_i64",
+            PropertyValue::Int(-9_007_199_254_740_993),
+            PropertyValue::Int(-9_007_199_254_740_992),
+        ),
+        (
+            "unsigned_u64",
+            PropertyValue::Uint(9_007_199_254_740_993),
+            PropertyValue::Uint(9_007_199_254_740_992),
+        ),
+    ] {
+        let (mut doc, mut res) = make_doc_with_page(Some(white()));
+        let green = ColorRgba::new(0.1, 0.7, 0.3, 1.0);
+        let slot_host_id = NodeId::new("slot-host-comp");
+        doc.nodes.insert(
+            slot_host_id.clone(),
+            NodeRecord {
+                kind: NodeKind::Component,
+                name: "SlotHost".to_owned(),
+                width: 40.0,
+                height: 20.0,
+                ..NodeRecord::default()
+            },
+        );
+        doc.pages[0].root_children.push(slot_host_id.clone());
+
+        let comp_id = build_pill_subtree_in_doc(
+            &mut doc,
+            "comp-pill",
+            "StatusPill",
+            NodeKind::Component,
+            green,
+            "OK",
+            "check",
+        );
+        let comp_inst_id = NodeId::new("comp-pill-inst");
+        let comp_slot_id = NodeId::new("comp-pill-slot-fill");
+        doc.nodes.insert(
+            comp_slot_id.clone(),
+            NodeRecord {
+                kind: NodeKind::Frame,
+                name: "SlotBody".to_owned(),
+                slot_name: Some("body".to_owned()),
+                width: 24.0,
+                height: 16.0,
+                fills: vec![make_raw_paint(comp_val.clone())],
+                effects: vec![make_raw_effect(comp_val)],
+                ..NodeRecord::default()
+            },
+        );
+        doc.nodes.insert(
+            comp_inst_id.clone(),
+            NodeRecord {
+                kind: NodeKind::Instance,
+                name: "NestedHost".to_owned(),
+                component_id: Some(slot_host_id.clone()),
+                width: 40.0,
+                height: 20.0,
+                children: vec![comp_slot_id],
+                ..NodeRecord::default()
+            },
+        );
+        doc.nodes
+            .get_mut(&comp_id)
+            .expect("comp")
+            .children
+            .push(comp_inst_id);
+
+        let clone_id = build_pill_subtree_in_doc(
+            &mut doc,
+            "clone-pill",
+            "StatusPillClone",
+            NodeKind::Frame,
+            green,
+            "OK",
+            "check",
+        );
+        let clone_inst_id = NodeId::new("clone-pill-inst");
+        let clone_slot_id = NodeId::new("clone-pill-slot-fill");
+        doc.nodes.insert(
+            clone_slot_id.clone(),
+            NodeRecord {
+                kind: NodeKind::Frame,
+                name: "SlotBody".to_owned(),
+                slot_name: Some("body".to_owned()),
+                width: 24.0,
+                height: 16.0,
+                fills: vec![make_raw_paint(clone_val.clone())],
+                effects: vec![make_raw_effect(clone_val)],
+                ..NodeRecord::default()
+            },
+        );
+        doc.nodes.insert(
+            clone_inst_id.clone(),
+            NodeRecord {
+                kind: NodeKind::Instance,
+                name: "NestedHost".to_owned(),
+                component_id: Some(slot_host_id),
+                width: 40.0,
+                height: 20.0,
+                children: vec![clone_slot_id],
+                ..NodeRecord::default()
+            },
+        );
+        doc.nodes
+            .get_mut(&clone_id)
+            .expect("clone")
+            .children
+            .push(clone_inst_id);
+
+        assert_ne!(
+            compute_subtree_merkle_hash(&doc, &comp_id),
+            compute_subtree_merkle_hash(&doc, &clone_id),
+            "{label}: distinct 64-bit integers in nested slot fills must produce distinct Merkle hashes"
+        );
+
+        let page_occ = OccurrenceId::new("page-1");
+        mirror_subtree_into_resolved(&doc, &mut res, &clone_id, Some(&page_occ));
+
+        let report = lint_view(&doc, &res, None, &config_dedup_only());
+        assert!(
+            !report.issues.iter().any(|i| {
+                i.rule == RULE_PREFER_EXISTING_COMPONENT && i.severity == LintSeverity::Error
+            }),
+            "{label}: distinct 64-bit metadata integers in nested slot fills must never emit Error: {:?}",
+            report.issues
+        );
+        for issue in report
+            .issues
+            .iter()
+            .filter(|i| i.rule == RULE_PREFER_EXISTING_COMPONENT)
+        {
+            assert!(
+                issue.message.contains("slot_fills differ"),
+                "{label}: skeleton-only notice must record slot_fills differ: {issue:?}"
+            );
+        }
+    }
+
+    // Non-negative Int(7) and Uint(7) must hash identically.
+    let (mut doc_eq, _) = make_doc_with_page(Some(white()));
+    let a = NodeId::new("int-7");
+    let b = NodeId::new("uint-7");
+    doc_eq.nodes.insert(
+        a.clone(),
+        NodeRecord {
+            kind: NodeKind::Frame,
+            name: "N".to_owned(),
+            fills: vec![make_raw_paint(PropertyValue::Int(7))],
+            ..NodeRecord::default()
+        },
+    );
+    doc_eq.nodes.insert(
+        b.clone(),
+        NodeRecord {
+            kind: NodeKind::Frame,
+            name: "N".to_owned(),
+            fills: vec![make_raw_paint(PropertyValue::Uint(7))],
+            ..NodeRecord::default()
+        },
+    );
+    assert_eq!(
+        compute_subtree_merkle_hash(&doc_eq, &a),
+        compute_subtree_merkle_hash(&doc_eq, &b),
+        "non-negative Int(7) and Uint(7) must produce identical Merkle hashes"
+    );
+}

@@ -1,16 +1,18 @@
 use std::collections::BTreeMap;
 
+use akort_design::error::DesignError;
 use akort_design::ir::{
     AkDesignDocument, Align, AssetSnapshot, AssetStore, BlendMode, BooleanOp, ColorRgba,
-    ComponentPropDef, ComponentPropType, DocumentColorProfile, EffectKind, FontSpec, ImageFilters,
-    ImageScaleMode, InstanceOverride, LetterSpacing, LineHeight, ListStyle, NodeId, NodeKind,
-    NodeRecord, OverrideValue, Paint, PaintKind, PropertyValue, SizingMode, SourceId, TextAlign,
-    TextAlignVertical, TextAutoResize, TextCase, TextData, TextDecoration, TextRun, TextStyle,
-    Transform2D, VariableValue,
+    ComponentPropDef, ComponentPropType, DocumentColorProfile, Effect, EffectKind, FontSpec,
+    ImageFilters, ImageScaleMode, InstanceOverride, LetterSpacing, LineHeight, ListStyle, NodeId,
+    NodeKind, NodeRecord, OverrideValue, Paint, PaintKind, PropertyValue, SizingMode, SourceId,
+    TextAlign, TextAlignVertical, TextAutoResize, TextCase, TextData, TextDecoration, TextRun,
+    TextStyle, Transform2D, UnknownEffectRaw, UnknownPaintRaw, VariableValue,
 };
 use akort_design::kiwi::{
     KiwiFigCompiler, KiwiValue, decode_binary_schema, decode_fig_container, decode_message,
-    read_zip_archive, utf8_offset_to_utf16, utf16_offset_to_utf8,
+    default_fig_schema, encode_message, read_zip_archive, utf8_offset_to_utf16,
+    utf16_offset_to_utf8,
 };
 use akort_design::traits::FigCompiler;
 
@@ -629,4 +631,198 @@ fn wire_image_keys_and_canonical_sha256_roundtrip() {
         .map(hex::encode)
         .expect("compiled paint.image.hash");
     assert_eq!(wire_hash_hex, "9b1f8ae5dc491fccb258bcde1ac4b15bc894c000");
+}
+
+fn single_rect_doc(fills: Vec<Paint>, effects: Vec<Effect>) -> AkDesignDocument {
+    let mut doc = AkDesignDocument::default();
+    let page_id = NodeId::new("page.1");
+    let rect_id = NodeId::new("rect.1");
+    doc.pages.push(akort_design::ir::PageMeta {
+        id: page_id.clone(),
+        name: "Page 1".to_owned(),
+        background: None,
+        root_children: vec![rect_id.clone()],
+    });
+    doc.nodes.insert(
+        page_id.clone(),
+        NodeRecord {
+            id: page_id.clone(),
+            kind: NodeKind::Canvas,
+            name: "Page 1".to_owned(),
+            children: vec![rect_id.clone()],
+            ..Default::default()
+        },
+    );
+    doc.nodes.insert(
+        rect_id.clone(),
+        NodeRecord {
+            id: rect_id,
+            parent: Some(page_id),
+            kind: NodeKind::Rectangle,
+            name: "ExoticRect".to_owned(),
+            width: 100.0,
+            height: 100.0,
+            fills,
+            effects,
+            ..Default::default()
+        },
+    );
+    doc
+}
+
+#[test]
+fn unknown_paint_and_effect_discriminants_preserve_wire_value() {
+    let compiler = KiwiFigCompiler::new();
+    let schema = default_fig_schema();
+    let paint_bytes = encode_message(
+        schema,
+        "Paint",
+        &KiwiValue::Object(BTreeMap::from([
+            (
+                "type".to_owned(),
+                KiwiValue::Enum("UNKNOWN_987".into(), 987),
+            ),
+            ("opacity".to_owned(), KiwiValue::Float(0.75)),
+            ("visible".to_owned(), KiwiValue::Bool(true)),
+            ("blendMode".to_owned(), KiwiValue::enum_named("NORMAL")),
+        ])),
+    )
+    .expect("encode unknown paint");
+    let effect_bytes = encode_message(
+        schema,
+        "Effect",
+        &KiwiValue::Object(BTreeMap::from([
+            (
+                "type".to_owned(),
+                KiwiValue::Enum("UNKNOWN_987".into(), 987),
+            ),
+            ("visible".to_owned(), KiwiValue::Bool(true)),
+            ("blendMode".to_owned(), KiwiValue::enum_named("NORMAL")),
+            ("radius".to_owned(), KiwiValue::Float(5.0)),
+        ])),
+    )
+    .expect("encode unknown effect");
+
+    let cases = [
+        (
+            UnknownPaintRaw::from_kiwi_bytes(paint_bytes),
+            UnknownEffectRaw::from_kiwi_bytes(effect_bytes),
+        ),
+        (UnknownPaintRaw::default(), UnknownEffectRaw::default()),
+    ];
+    for (paint_raw, effect_raw) in cases {
+        let doc = single_rect_doc(
+            vec![Paint {
+                visible: true,
+                opacity: 0.75,
+                blend_mode: BlendMode::Normal,
+                kind: PaintKind::Custom {
+                    kind: "UNKNOWN_987".to_owned(),
+                    raw: paint_raw,
+                },
+            }],
+            vec![Effect {
+                visible: true,
+                blend_mode: BlendMode::Normal,
+                kind: EffectKind::Exotic {
+                    kind: "UNKNOWN_987".to_owned(),
+                    raw: effect_raw,
+                },
+            }],
+        );
+        let fig = compiler
+            .compile_fig(&doc, &AssetStore::new(), None)
+            .expect("compile unknown discriminant");
+        let zip = read_zip_archive(&fig).expect("read zip");
+        let container = decode_fig_container(&zip["canvas.fig"]).expect("decode container");
+        let wire_schema = decode_binary_schema(&container.schema_raw).expect("decode schema");
+        let msg = decode_message(&wire_schema, "Message", &container.data_raw).expect("decode msg");
+        let nc = msg
+            .field("nodeChanges")
+            .and_then(KiwiValue::as_array)
+            .expect("nodeChanges")
+            .iter()
+            .find(|n| n.field("name").and_then(KiwiValue::as_str) == Some("ExoticRect"))
+            .expect("ExoticRect");
+        let paint_type = nc
+            .field("fillPaints")
+            .and_then(KiwiValue::as_array)
+            .and_then(|a| a.first())
+            .and_then(|p| p.field("type"));
+        assert_eq!(
+            paint_type,
+            Some(&KiwiValue::Enum("UNKNOWN_987".to_owned(), 987))
+        );
+        let effect_type = nc
+            .field("effects")
+            .and_then(KiwiValue::as_array)
+            .and_then(|a| a.first())
+            .and_then(|e| e.field("type"));
+        assert_eq!(
+            effect_type,
+            Some(&KiwiValue::Enum("UNKNOWN_987".to_owned(), 987))
+        );
+
+        let (rt_doc, _) = compiler.import_fig(&fig).expect("reimport unknown");
+        let rt_node = rt_doc
+            .nodes
+            .values()
+            .find(|n| n.name == "ExoticRect")
+            .expect("ExoticRect in reimported doc");
+        assert!(matches!(
+            &rt_node.fills[0].kind,
+            PaintKind::Custom { kind, .. } if kind == "UNKNOWN_987"
+        ));
+        assert!(matches!(
+            &rt_node.effects[0].kind,
+            EffectKind::Exotic { kind, .. } if kind == "UNKNOWN_987"
+        ));
+    }
+}
+
+#[test]
+fn corrupt_unknown_paint_and_effect_kiwi_bytes_fail_compilation() {
+    let compiler = KiwiFigCompiler::new();
+    let corrupt = vec![0xFF, 0xFF];
+    let cases = [
+        single_rect_doc(
+            vec![Paint {
+                kind: PaintKind::Pattern {
+                    raw: UnknownPaintRaw::from_kiwi_bytes(corrupt.clone()),
+                },
+                ..Paint::default()
+            }],
+            Vec::new(),
+        ),
+        single_rect_doc(
+            vec![Paint {
+                kind: PaintKind::Custom {
+                    kind: "UNKNOWN_987".to_owned(),
+                    raw: UnknownPaintRaw::from_kiwi_bytes(corrupt.clone()),
+                },
+                ..Paint::default()
+            }],
+            Vec::new(),
+        ),
+        single_rect_doc(
+            Vec::new(),
+            vec![Effect {
+                visible: true,
+                blend_mode: BlendMode::Normal,
+                kind: EffectKind::Exotic {
+                    kind: "UNKNOWN_987".to_owned(),
+                    raw: UnknownEffectRaw::from_kiwi_bytes(corrupt),
+                },
+            }],
+        ),
+    ];
+    for doc in cases {
+        let err = compiler
+            .compile_fig(&doc, &AssetStore::new(), None)
+            .expect_err("corrupt kiwi_bytes without metadata must fail");
+        assert!(
+            matches!(err, DesignError::Codec(_)),
+            "expected DesignError::Codec, got {err:?}"
+        );
+    }
 }

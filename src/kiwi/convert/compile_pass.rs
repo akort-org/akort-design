@@ -632,7 +632,7 @@ fn compile_fig_inner(
                 sha256_to_wire: &sha256_to_wire,
                 resolve_var_guid: &resolve_var_guid,
             };
-            emit_internal_canvas_resources(&ic_ctx, &mut node_changes, &mut emitted_guids);
+            emit_internal_canvas_resources(&ic_ctx, &mut node_changes, &mut emitted_guids)?;
         }
 
         // 4. Re-emit non-IR wire records (REMOVED tombstones & unrecognized internal-canvas records).

@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
+use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     BlendMode, Effect, EffectKind, GradientStop, ImageFilters, ImageScaleMode, NodeKind,
     NodeRecord, Paint, PaintKind, PreservedFigData, PropertyValue, StrokeCap, Transform2D,
@@ -57,36 +58,70 @@ fn decode_unknown_raw(
     type_name: &str,
     kiwi_bytes: &[u8],
     metadata: Option<&PropertyValue>,
-) -> Option<BTreeMap<String, KiwiValue>> {
-    let decoded = if !kiwi_bytes.is_empty() {
-        decode_message(schema, type_name, kiwi_bytes).ok()
-    } else {
-        None
+) -> DesignResult<Option<BTreeMap<String, KiwiValue>>> {
+    let from_meta = |meta: &PropertyValue| match property_to_kiwi_for_type(
+        schema,
+        &KiwiFieldType::Named(type_name.to_owned()),
+        meta,
+        0,
+    ) {
+        Ok(KiwiValue::Object(m)) => Ok(Some(m)),
+        Ok(other) => Err(DesignError::Codec(format!(
+            "invalid {type_name} metadata: expected object, got {other:?}"
+        ))),
+        Err(err) => Err(DesignError::Codec(format!(
+            "invalid {type_name} metadata: {err}"
+        ))),
+    };
+    if !kiwi_bytes.is_empty() {
+        return match decode_message(schema, type_name, kiwi_bytes) {
+            Ok(KiwiValue::Object(m)) => Ok(Some(m)),
+            Ok(other) => Err(DesignError::Codec(format!(
+                "invalid {type_name} kiwi_bytes: expected object, got {other:?}"
+            ))),
+            Err(decode_err) => {
+                if let Some(meta) = metadata
+                    && let Ok(Some(m)) = from_meta(meta)
+                {
+                    return Ok(Some(m));
+                }
+                Err(DesignError::Codec(format!(
+                    "invalid {type_name} kiwi_bytes: {decode_err}"
+                )))
+            }
+        };
     }
-    .or_else(|| {
-        metadata.and_then(|meta| {
-            property_to_kiwi_for_type(schema, &KiwiFieldType::Named(type_name.to_owned()), meta, 0)
-                .ok()
-        })
-    })?;
-    match decoded {
-        KiwiValue::Object(m) => Some(m),
-        _ => None,
+    match metadata {
+        Some(meta) => from_meta(meta),
+        None => Ok(None),
     }
 }
 
 fn decode_unknown_paint_raw(
     schema: &KiwiSchema,
     raw: &UnknownPaintRaw,
-) -> Option<BTreeMap<String, KiwiValue>> {
+) -> DesignResult<Option<BTreeMap<String, KiwiValue>>> {
     decode_unknown_raw(schema, "Paint", &raw.kiwi_bytes, raw.metadata.as_ref())
 }
 
 fn decode_unknown_effect_raw(
     schema: &KiwiSchema,
     raw: &UnknownEffectRaw,
-) -> Option<BTreeMap<String, KiwiValue>> {
+) -> DesignResult<Option<BTreeMap<String, KiwiValue>>> {
     decode_unknown_raw(schema, "Effect", &raw.kiwi_bytes, raw.metadata.as_ref())
+}
+
+fn unknown_kind_enum(schema: &KiwiSchema, enum_name: &str, kind: &str) -> KiwiValue {
+    if schema.enum_value(enum_name, kind).is_some() {
+        KiwiValue::enum_named(kind)
+    } else if let Some(num) = kind
+        .strip_prefix("UNKNOWN_")
+        .and_then(|s| s.parse::<u32>().ok())
+    {
+        KiwiValue::Enum(kind.to_owned(), num)
+    } else {
+        KiwiValue::enum_named("CUSTOM")
+    }
 }
 
 pub(super) fn paint_from_kiwi(
@@ -297,7 +332,7 @@ pub(super) fn paint_to_kiwi(
     schema: &KiwiSchema,
     resolve_var_guid: &dyn Fn(&str) -> Option<(WireGuid, VariableType)>,
     sha256_to_wire: &BTreeMap<String, String>,
-) -> KiwiValue {
+) -> DesignResult<KiwiValue> {
     let mut map = BTreeMap::new();
     map.insert("opacity".to_owned(), KiwiValue::Float(paint.opacity));
     map.insert("visible".to_owned(), KiwiValue::Bool(paint.visible));
@@ -444,7 +479,7 @@ pub(super) fn paint_to_kiwi(
             }
         }
         PaintKind::Pattern { raw } => {
-            if let Some(raw_map) = decode_unknown_paint_raw(schema, raw) {
+            if let Some(raw_map) = decode_unknown_paint_raw(schema, raw)? {
                 map.extend(raw_map);
             }
             map.insert("type".to_owned(), KiwiValue::enum_named("PATTERN"));
@@ -456,15 +491,15 @@ pub(super) fn paint_to_kiwi(
             );
         }
         PaintKind::Custom { kind, raw } => {
-            if let Some(raw_map) = decode_unknown_paint_raw(schema, raw) {
+            if let Some(raw_map) = decode_unknown_paint_raw(schema, raw)? {
                 map.extend(raw_map);
             }
-            let wire_kind = if schema.enum_value("PaintType", kind).is_some() {
-                kind.as_str()
-            } else {
-                "CUSTOM"
-            };
-            map.insert("type".to_owned(), KiwiValue::enum_named(wire_kind));
+            if !map.contains_key("type") {
+                map.insert(
+                    "type".to_owned(),
+                    unknown_kind_enum(schema, "PaintType", kind),
+                );
+            }
             map.insert("opacity".to_owned(), KiwiValue::Float(paint.opacity));
             map.insert("visible".to_owned(), KiwiValue::Bool(paint.visible));
             map.insert(
@@ -474,7 +509,7 @@ pub(super) fn paint_to_kiwi(
         }
     }
 
-    KiwiValue::Object(map)
+    Ok(KiwiValue::Object(map))
 }
 
 pub(super) fn effect_from_kiwi(e: &KiwiValue, schema: &KiwiSchema) -> Effect {
@@ -544,7 +579,7 @@ pub(super) fn effect_from_kiwi(e: &KiwiValue, schema: &KiwiSchema) -> Effect {
     }
 }
 
-pub(super) fn effect_to_kiwi(effect: &Effect, schema: &KiwiSchema) -> KiwiValue {
+pub(super) fn effect_to_kiwi(effect: &Effect, schema: &KiwiSchema) -> DesignResult<KiwiValue> {
     let mut map = BTreeMap::new();
     map.insert("visible".to_owned(), KiwiValue::Bool(effect.visible));
     map.insert(
@@ -592,15 +627,15 @@ pub(super) fn effect_to_kiwi(effect: &Effect, schema: &KiwiSchema) -> KiwiValue 
             map.insert("radius".to_owned(), KiwiValue::Float(*radius));
         }
         EffectKind::Exotic { kind, raw } => {
-            if let Some(raw_map) = decode_unknown_effect_raw(schema, raw) {
+            if let Some(raw_map) = decode_unknown_effect_raw(schema, raw)? {
                 map.extend(raw_map);
             }
-            let wire_kind = if schema.enum_value("EffectType", kind).is_some() {
-                kind.as_str()
-            } else {
-                "CUSTOM"
-            };
-            map.insert("type".to_owned(), KiwiValue::enum_named(wire_kind));
+            if !map.contains_key("type") {
+                map.insert(
+                    "type".to_owned(),
+                    unknown_kind_enum(schema, "EffectType", kind),
+                );
+            }
             map.insert("visible".to_owned(), KiwiValue::Bool(effect.visible));
             map.insert(
                 "blendMode".to_owned(),
@@ -608,7 +643,7 @@ pub(super) fn effect_to_kiwi(effect: &Effect, schema: &KiwiSchema) -> KiwiValue 
             );
         }
     }
-    KiwiValue::Object(map)
+    Ok(KiwiValue::Object(map))
 }
 
 pub(crate) struct RawStylePaintDecoder<'a> {
@@ -819,7 +854,7 @@ pub(super) fn export_node_fills_strokes_effects(
     schema: &KiwiSchema,
     resolve_var_guid: &dyn Fn(&str) -> Option<(WireGuid, VariableType)>,
     sha256_to_wire: &BTreeMap<String, String>,
-) {
+) -> DesignResult<()> {
     // Synthesize solid paint for text default_style.color or image_asset when fills is empty.
     let mut effective_fills = node.fills.clone();
     if effective_fills.is_empty()
@@ -857,7 +892,7 @@ pub(super) fn export_node_fills_strokes_effects(
         let paints: Vec<KiwiValue> = effective_fills
             .iter()
             .map(|p| paint_to_kiwi(p, schema, resolve_var_guid, sha256_to_wire))
-            .collect();
+            .collect::<DesignResult<_>>()?;
         nc.insert("fillPaints".to_owned(), KiwiValue::Array(paints));
     }
 
@@ -867,7 +902,7 @@ pub(super) fn export_node_fills_strokes_effects(
             .strokes
             .iter()
             .map(|s| paint_to_kiwi(&s.paint, schema, resolve_var_guid, sha256_to_wire))
-            .collect();
+            .collect::<DesignResult<_>>()?;
         nc.insert("strokePaints".to_owned(), KiwiValue::Array(spaints));
         nc.insert("strokeWeight".to_owned(), KiwiValue::Float(first.weight));
         nc.insert(
@@ -924,7 +959,8 @@ pub(super) fn export_node_fills_strokes_effects(
             .effects
             .iter()
             .map(|e| effect_to_kiwi(e, schema))
-            .collect();
+            .collect::<DesignResult<_>>()?;
         nc.insert("effects".to_owned(), KiwiValue::Array(effs));
     }
+    Ok(())
 }

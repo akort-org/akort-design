@@ -50,15 +50,20 @@ fn feed_property_value(h: &mut Sha256, val: &PropertyValue) {
             feed_bool(h, *b);
         }
         PropertyValue::Int(i) => {
-            feed_str(h, "Number");
-            feed_f64(h, *i as f64);
+            if *i >= 0 {
+                feed_str(h, "Uint");
+                feed_u64(h, *i as u64);
+            } else {
+                feed_str(h, "Int");
+                h.update(i.to_le_bytes());
+            }
         }
         PropertyValue::Uint(u) => {
-            feed_str(h, "Number");
-            feed_f64(h, *u as f64);
+            feed_str(h, "Uint");
+            feed_u64(h, *u);
         }
         PropertyValue::Float(f) => {
-            feed_str(h, "Number");
+            feed_str(h, "Float");
             feed_f64(h, *f);
         }
         PropertyValue::String(s) => {

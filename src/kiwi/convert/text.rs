@@ -440,7 +440,7 @@ pub(super) fn build_text_data_kiwi(
     resolve_var_guid: &dyn Fn(&str) -> Option<(WireGuid, VariableType)>,
     sha256_to_wire: &BTreeMap<String, String>,
     raw_text_data: Option<&serde_json::Value>,
-) -> KiwiValue {
+) -> DesignResult<KiwiValue> {
     let mut td = BTreeMap::new();
     td.insert(
         "characters".to_owned(),
@@ -539,18 +539,21 @@ pub(super) fn build_text_data_kiwi(
                     KiwiValue::enum_named(text_decoration_to_wire(style.decoration)),
                 );
             }
-            let solid_kiwi = style.color.map(|color| {
-                let paint = Paint {
-                    visible: true,
-                    opacity: 1.0,
-                    blend_mode: BlendMode::Normal,
-                    kind: PaintKind::Solid {
-                        color,
-                        token_ref: style.color_token.clone(),
-                    },
-                };
-                paint_to_kiwi(&paint, schema, resolve_var_guid, sha256_to_wire)
-            });
+            let solid_kiwi = style
+                .color
+                .map(|color| {
+                    let paint = Paint {
+                        visible: true,
+                        opacity: 1.0,
+                        blend_mode: BlendMode::Normal,
+                        kind: PaintKind::Solid {
+                            color,
+                            token_ref: style.color_token.clone(),
+                        },
+                    };
+                    paint_to_kiwi(&paint, schema, resolve_var_guid, sha256_to_wire)
+                })
+                .transpose()?;
             if let Some(orig_sid) = matched_orig_sid
                 && let Some(preserved_paints) = raw_non_solid_paints.get(&orig_sid)
             {
@@ -638,7 +641,7 @@ pub(super) fn build_text_data_kiwi(
         }
     }
 
-    KiwiValue::Object(td)
+    Ok(KiwiValue::Object(td))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -748,7 +751,7 @@ pub(super) fn export_node_text_and_derived(
             resolve_var_guid,
             sha256_to_wire,
             raw_text_data,
-        ),
+        )?,
     );
 
     // Reuse preserved derivedTextData verbatim when text shaping is unchanged; otherwise consume PreparedRenderData.

@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::error::DesignResult;
 use crate::ir::{
     AkDesignDocument, BlendMode, ComponentPropDef, ComponentPropType, NodeId, NodeKind, NodeRecord,
     OverrideValue, Paint, PaintKind, PreservedFigData, PropertyValue, SharedStyleKind, TextCase,
@@ -332,7 +333,7 @@ pub(super) fn export_node_props_overrides_vars_styles(
     resolve_var_guid: &dyn Fn(&str) -> Option<(WireGuid, VariableType)>,
     sha256_to_wire: &BTreeMap<String, String>,
     alloc: &mut GuidAllocator,
-) {
+) -> DesignResult<()> {
     if !node.component_props.is_empty() {
         let mut defs = Vec::with_capacity(node.component_props.len());
         for (pidx, (pname, pdef)) in node.component_props.iter().enumerate() {
@@ -421,7 +422,7 @@ pub(super) fn export_node_props_overrides_vars_styles(
                         let kp: Vec<KiwiValue> = paints
                             .iter()
                             .map(|p| paint_to_kiwi(p, schema, resolve_var_guid, sha256_to_wire))
-                            .collect();
+                            .collect::<DesignResult<_>>()?;
                         entry.insert("fillPaints".to_owned(), KiwiValue::Array(kp));
                     }
                     OverrideValue::Icon(_)
@@ -507,6 +508,7 @@ pub(super) fn export_node_props_overrides_vars_styles(
             }
         }
     }
+    Ok(())
 }
 
 pub(super) struct InternalCanvasEmitCtx<'a> {
@@ -532,7 +534,7 @@ pub(super) fn emit_internal_canvas_resources(
     ctx: &InternalCanvasEmitCtx<'_>,
     node_changes: &mut Vec<KiwiValue>,
     emitted_guids: &mut BTreeSet<WireGuid>,
-) {
+) -> DesignResult<()> {
     let preserved = ctx.preserved;
     let schema = ctx.schema;
     let internal_canvas_guid = ctx.internal_canvas_guid;
@@ -788,7 +790,7 @@ pub(super) fn emit_internal_canvas_resources(
                 .paints
                 .iter()
                 .map(|p| paint_to_kiwi(p, schema, ctx.resolve_var_guid, ctx.sha256_to_wire))
-                .collect();
+                .collect::<DesignResult<_>>()?;
             s_nc.insert("fillPaints".to_owned(), KiwiValue::Array(kp));
         } else if style.kind == SharedStyleKind::Text
             && let Some(ts) = &style.text_style
@@ -810,7 +812,7 @@ pub(super) fn emit_internal_canvas_resources(
                     schema,
                     ctx.resolve_var_guid,
                     ctx.sha256_to_wire,
-                )]),
+                )?]),
             );
         }
         if let Some(ts) = &style.text_style {
@@ -840,7 +842,7 @@ pub(super) fn emit_internal_canvas_resources(
                 .effects
                 .iter()
                 .map(|e| effect_to_kiwi(e, schema))
-                .collect();
+                .collect::<DesignResult<_>>()?;
             s_nc.insert("effects".to_owned(), KiwiValue::Array(ke));
         }
         let style_plugins = preserved
@@ -857,4 +859,5 @@ pub(super) fn emit_internal_canvas_resources(
         emit_raw_records_for_guid(schema, preserved, sg, KiwiValue::Object(s_nc), node_changes);
         emitted_guids.insert(sg);
     }
+    Ok(())
 }

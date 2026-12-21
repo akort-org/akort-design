@@ -796,7 +796,7 @@ pub(super) fn export_page_subtree_nodes(
             schema,
             ctx.resolve_var_guid,
             ctx.sha256_to_wire,
-        );
+        )?;
         export_node_layout_and_shapes(
             &mut nc,
             node,
@@ -851,7 +851,7 @@ pub(super) fn export_page_subtree_nodes(
             ctx.resolve_var_guid,
             ctx.sha256_to_wire,
             state.alloc,
-        );
+        )?;
         export_node_plugins(&mut nc, node, guid, preserved, ctx.sha256_to_wire, schema);
 
         apply_preserved_unmodeled(&mut nc, preserved, guid, is_invalidated, schema);

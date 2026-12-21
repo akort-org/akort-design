@@ -586,7 +586,7 @@ design "Unknown Raw" version=1 {
             kind: "NOISE".to_owned(),
             raw: UnknownEffectRaw::from_metadata(PropertyValue::Object(BTreeMap::from([(
                 "seed".to_owned(),
-                PropertyValue::Int(7),
+                PropertyValue::Uint(7),
             )]))),
         }
     );

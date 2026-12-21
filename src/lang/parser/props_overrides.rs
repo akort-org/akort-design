@@ -142,11 +142,11 @@ impl<'a> Parser<'a> {
                 self.advance();
                 let raw = &self.source[tok.start_byte..tok.end_byte];
                 if !raw.contains(['.', 'e', 'E']) {
-                    if let Ok(i) = raw.parse::<i64>() {
-                        return Ok(PropertyValue::Int(i));
-                    }
                     if let Ok(u) = raw.parse::<u64>() {
                         return Ok(PropertyValue::Uint(u));
+                    }
+                    if let Ok(i) = raw.parse::<i64>() {
+                        return Ok(PropertyValue::Int(i));
                     }
                 }
                 if n.is_finite() {

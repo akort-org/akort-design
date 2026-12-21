@@ -332,7 +332,7 @@ design "EscapesAndInts" version=1 {
                     "key\x1b".to_owned(),
                     PropertyValue::String("\u{0008}\u{000c}\x1b\x7f".to_owned()),
                 ),
-                ("big_pos".to_owned(), PropertyValue::Int(big_pos)),
+                ("big_pos".to_owned(), PropertyValue::Uint(big_pos as u64)),
                 ("big_neg".to_owned(), PropertyValue::Int(big_neg)),
                 ("big_u64".to_owned(), PropertyValue::Uint(big_u64)),
             ])),
@@ -343,7 +343,7 @@ design "EscapesAndInts" version=1 {
     let inst = doc.nodes.get_mut(&NodeId::new("inst")).unwrap();
     inst.instance_overrides.push(InstanceOverride {
         target_path: "meta".to_owned(),
-        value: OverrideValue::Property(PropertyValue::Int(big_pos)),
+        value: OverrideValue::Property(PropertyValue::Uint(big_pos as u64)),
     });
 
     let formatted = formatter.format(&doc);

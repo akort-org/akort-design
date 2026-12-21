@@ -6,7 +6,7 @@ use akort_design::ir::{
     NodeId, NodeKind, OverrideValue, Paint, PaintKind, ParseMode, PluginDataRecord,
     PreservedFigData, PropertyValue, SharedStyle, SharedStyleKind, SourceId, Stroke,
     UnknownEffectRaw, UnknownPaintRaw, VariableCollection, VariableDef, VariableMode, VariableType,
-    VariableValue, WireGuid, sha256_canonical_json,
+    VariableValue, WireGuid,
 };
 use akort_design::kiwi::{
     KiwiFigCompiler, decode_binary_schema, decode_message, default_fig_schema, kiwi_to_property,
@@ -19,35 +19,37 @@ use akort_design::split_io::{
     populate_baseline_digests, split_import, sync_back,
 };
 use akort_design::traits::{DesignFormatter, DesignParser, FigCompiler};
+use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
 use crate::common::{MockFormatter, build_rich_document, make_node, plan_to_split_project};
+
+fn single_float_collection(name: &str, var: &str, val: f32) -> VariableCollection {
+    VariableCollection {
+        name: name.to_owned(),
+        default_mode: "default".to_owned(),
+        modes: vec![VariableMode {
+            id: "m1".to_owned(),
+            name: "default".to_owned(),
+        }],
+        variables: BTreeMap::from([(
+            var.to_owned(),
+            VariableDef {
+                name: var.to_owned(),
+                var_type: VariableType::Float,
+                values_by_mode: BTreeMap::from([("default".to_owned(), VariableValue::Float(val))]),
+                description: None,
+            },
+        )]),
+    }
+}
 
 #[test]
 fn f13_sync_back_binds_baselines_to_retained_figma_records() {
     let (mut doc, assets) = build_rich_document();
     doc.collections.insert(
         "spacing".to_owned(),
-        VariableCollection {
-            name: "spacing".to_owned(),
-            default_mode: "default".to_owned(),
-            modes: vec![VariableMode {
-                id: "m1".to_owned(),
-                name: "default".to_owned(),
-            }],
-            variables: BTreeMap::from([(
-                "sm".to_owned(),
-                VariableDef {
-                    name: "sm".to_owned(),
-                    var_type: VariableType::Float,
-                    values_by_mode: BTreeMap::from([(
-                        "default".to_owned(),
-                        VariableValue::Float(8.0),
-                    )]),
-                    description: None,
-                },
-            )]),
-        },
+        single_float_collection("spacing", "sm", 8.0),
     );
     doc.styles.insert(
         "surface.muted".to_owned(),
@@ -193,26 +195,7 @@ fn f13_sync_back_binds_baselines_to_retained_figma_records() {
     edited.nodes.insert(profile.id.clone(), profile);
     edited.collections.insert(
         "radii".to_owned(),
-        VariableCollection {
-            name: "radii".to_owned(),
-            default_mode: "default".to_owned(),
-            modes: vec![VariableMode {
-                id: "m1".to_owned(),
-                name: "default".to_owned(),
-            }],
-            variables: BTreeMap::from([(
-                "md".to_owned(),
-                VariableDef {
-                    name: "md".to_owned(),
-                    var_type: VariableType::Float,
-                    values_by_mode: BTreeMap::from([(
-                        "default".to_owned(),
-                        VariableValue::Float(12.0),
-                    )]),
-                    description: None,
-                },
-            )]),
-        },
+        single_float_collection("radii", "md", 12.0),
     );
     edited.styles.insert(
         "surface.accent".to_owned(),
@@ -419,26 +402,7 @@ fn f13_sync_back_unpopulated_baselines_derive_from_pre_edit_project_only() {
         .push(NodeId::new("screen.profile"));
     edited.collections.insert(
         "newcol".to_owned(),
-        VariableCollection {
-            name: "newcol".to_owned(),
-            default_mode: "default".to_owned(),
-            modes: vec![VariableMode {
-                id: "m1".to_owned(),
-                name: "default".to_owned(),
-            }],
-            variables: BTreeMap::from([(
-                "tok".to_owned(),
-                VariableDef {
-                    name: "tok".to_owned(),
-                    var_type: VariableType::Float,
-                    values_by_mode: BTreeMap::from([(
-                        "default".to_owned(),
-                        VariableValue::Float(4.0),
-                    )]),
-                    description: None,
-                },
-            )]),
-        },
+        single_float_collection("newcol", "tok", 4.0),
     );
     edited.styles.insert(
         "new.style".to_owned(),
@@ -575,26 +539,7 @@ fn f13_split_import_preserves_existing_retained_baselines() {
     doc.nodes.insert(new_node.id.clone(), new_node);
     doc.collections.insert(
         "newcol".to_owned(),
-        VariableCollection {
-            name: "newcol".to_owned(),
-            default_mode: "default".to_owned(),
-            modes: vec![VariableMode {
-                id: "m1".to_owned(),
-                name: "default".to_owned(),
-            }],
-            variables: BTreeMap::from([(
-                "tok".to_owned(),
-                VariableDef {
-                    name: "tok".to_owned(),
-                    var_type: VariableType::Float,
-                    values_by_mode: BTreeMap::from([(
-                        "default".to_owned(),
-                        VariableValue::Float(2.0),
-                    )]),
-                    description: None,
-                },
-            )]),
-        },
+        single_float_collection("newcol", "tok", 2.0),
     );
     doc.styles.insert(
         "new.style".to_owned(),
@@ -684,6 +629,11 @@ fn unwrap_fa253fa_raws(val: &mut serde_json::Value) {
     }
 }
 
+fn independent_fa253fa_sha256(val: &serde_json::Value) -> String {
+    let bytes = serde_json::to_vec(val).expect("serialize fa253fa json");
+    hex::encode(Sha256::digest(bytes))
+}
+
 fn independent_fa253fa_node_digest(doc: &AkDesignDocument, node_id: &NodeId) -> String {
     let mut canonical = doc.nodes[node_id].clone();
     canonical.normalize();
@@ -699,7 +649,7 @@ fn independent_fa253fa_node_digest(doc: &AkDesignDocument, node_id: &NodeId) -> 
     }
     let mut val = serde_json::to_value(&canonical).expect("node json");
     unwrap_fa253fa_raws(&mut val);
-    sha256_canonical_json(&val)
+    independent_fa253fa_sha256(&val)
 }
 
 fn reload_doc(engine: &DesignEngine, p: &AkDesignParser) -> AkDesignDocument {
@@ -708,18 +658,42 @@ fn reload_doc(engine: &DesignEngine, p: &AkDesignParser) -> AkDesignDocument {
     link_project(g).expect("link project").document
 }
 
-fn assert_glass_preserved(doc: &AkDesignDocument, wg: WireGuid) {
+fn assert_glass_preserved(
+    doc: &AkDesignDocument,
+    g_id: &NodeId,
+    wg: WireGuid,
+    expected_exp: &serde_json::Value,
+    orig_pat_bytes: &[u8],
+    orig_glass_bytes: &[u8],
+) {
     let p = doc.preserved.as_deref().expect("preserved fig data");
-    assert!(
-        p.plugin_data
-            .get(&wg)
-            .is_some_and(|l| l.iter().any(|x| x.plugin_id == "com.thirdparty.qa"))
+    let foreign: Vec<&PluginDataRecord> = p
+        .plugin_data
+        .get(&wg)
+        .expect("plugin data for glass")
+        .iter()
+        .filter(|r| r.plugin_id != "akort.design")
+        .collect();
+    assert_eq!(
+        foreign,
+        vec![&PluginDataRecord {
+            plugin_id: "com.thirdparty.qa".to_owned(),
+            key: "opaque".to_owned(),
+            value: format!("{{\"guid\":\"{wg}\"}}"),
+        }]
     );
-    assert!(
+    assert_eq!(
         p.node_unmodeled_fields
             .get(&wg)
-            .and_then(|m| m.get("exportSettings"))
-            .is_some()
+            .and_then(|m| m.get("exportSettings")),
+        Some(expected_exp)
+    );
+    let g = &doc.nodes[g_id];
+    assert!(
+        matches!(&g.fills[0].kind, PaintKind::Pattern { raw } if raw.kiwi_bytes == orig_pat_bytes)
+    );
+    assert!(
+        matches!(&g.effects[0].kind, EffectKind::Exotic { kind, raw } if kind == "GLASS" && raw.kiwi_bytes == orig_glass_bytes)
     );
 }
 
@@ -779,6 +753,16 @@ fn fa253fa_legacy_baseline_raw_paint_effect_build_and_sync_back() {
         .expect("compile");
     let (imp_doc, imp_assets) = c.import_fig(&seed_fig).expect("import");
     let glass_wg = imp_doc.nodes[&g_id].wire_guid.expect("glass guid");
+    let orig_pat_bytes = match &imp_doc.nodes[&g_id].fills[0].kind {
+        PaintKind::Pattern { raw } if !raw.kiwi_bytes.is_empty() => raw.kiwi_bytes.clone(),
+        other => panic!("expected Pattern with kiwi_bytes, got {other:?}"),
+    };
+    let orig_glass_bytes = match &imp_doc.nodes[&g_id].effects[0].kind {
+        EffectKind::Exotic { kind, raw } if kind == "GLASS" && !raw.kiwi_bytes.is_empty() => {
+            raw.kiwi_bytes.clone()
+        }
+        other => panic!("expected Exotic GLASS with kiwi_bytes, got {other:?}"),
+    };
 
     let decoded = imp_doc
         .preserved
@@ -873,7 +857,14 @@ fn fa253fa_legacy_baseline_raw_paint_effect_build_and_sync_back() {
     assert!(
         matches!(&built_doc.nodes[&g_id].effects[0].kind, EffectKind::Exotic { kind, raw } if kind == "GLASS" && !raw.kiwi_bytes.is_empty())
     );
-    assert_glass_preserved(&built_doc, glass_wg);
+    assert_glass_preserved(
+        &built_doc,
+        &g_id,
+        glass_wg,
+        &exp,
+        &orig_pat_bytes,
+        &orig_glass_bytes,
+    );
 
     // 2. sync_back path: kiwi("<b64>") raw node must still match carried-over fa253fa baseline.
     let mut inc = imp_doc;
@@ -902,7 +893,14 @@ fn fa253fa_legacy_baseline_raw_paint_effect_build_and_sync_back() {
     let sync_inv = compute_invalidation_closure(&synced_doc, None, None);
     assert!(sync_inv.is_clean_roundtrip, "{sync_inv:?}");
     assert!(!sync_inv.invalidated_nodes.contains(&g_id));
-    assert_glass_preserved(&synced_doc, glass_wg);
+    assert_glass_preserved(
+        &synced_doc,
+        &g_id,
+        glass_wg,
+        &exp,
+        &orig_pat_bytes,
+        &orig_glass_bytes,
+    );
 
     // Even when a synced kiwi("<b64>") node is checked against its carried-over fa253fa digest
     // alongside a further edit, only the edited node invalidates.
@@ -963,7 +961,7 @@ fn fa253fa_legacy_baseline_projects_strokes_overrides_and_shared_styles() {
     let exp_node = independent_fa253fa_node_digest(&doc, &nid);
     let mut sval = serde_json::to_value(&style).expect("style json");
     unwrap_fa253fa_raws(&mut sval);
-    let exp_style = sha256_canonical_json(&sval);
+    let exp_style = independent_fa253fa_sha256(&sval);
     let (cur, v1, cands) = (
         compute_baseline_digests(&doc),
         compute_legacy_baseline_digests(&doc),

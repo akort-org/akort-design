@@ -79,10 +79,10 @@ const MAX_STROKE_DASH_REPEATS: f64 = 1_000_000.0;
 const STROKE_SEGMENT_EST_BYTES: usize = 160;
 pub(super) const STROKE_PLAIN_SEGMENT_EST_BYTES: usize = 128;
 
-fn estimate_path_upper_length_and_count(path: &Path) -> (f64, usize, f64, f64) {
+fn estimate_path_upper_length_and_count(path: &Path) -> (f64, usize, bool, f64) {
     let mut total_len = 0.0_f64;
     let mut seg_count = 0_usize;
-    let mut max_coord_delta = 0.0_f64;
+    let mut dist_f32_overflow = false;
     let mut max_abs_coord = 0.0_f64;
     let mut track_pt = |p: Point| {
         max_abs_coord = max_abs_coord
@@ -90,9 +90,13 @@ fn estimate_path_upper_length_and_count(path: &Path) -> (f64, usize, f64, f64) {
             .max(f64::from(p.y).abs());
     };
     let mut add_edge = |a: Point, b: Point| {
-        let dx = (f64::from(b.x) - f64::from(a.x)).abs();
-        let dy = (f64::from(b.y) - f64::from(a.y)).abs();
-        max_coord_delta = max_coord_delta.max(dx).max(dy);
+        let dx_f32 = b.x - a.x;
+        let dy_f32 = b.y - a.y;
+        if !(dx_f32 * dx_f32 + dy_f32 * dy_f32).is_finite() {
+            dist_f32_overflow = true;
+        }
+        let dx = f64::from(b.x) - f64::from(a.x);
+        let dy = f64::from(b.y) - f64::from(a.y);
         total_len += dx.hypot(dy);
     };
     let mut contour_start: Option<Point> = None;
@@ -140,7 +144,12 @@ fn estimate_path_upper_length_and_count(path: &Path) -> (f64, usize, f64, f64) {
             }
         }
     }
-    (total_len, seg_count, max_coord_delta, max_abs_coord)
+    let bounds = path.bounds();
+    let (bw, bh) = (bounds.width(), bounds.height());
+    if !(bw * bw + bh * bh).is_finite() {
+        dist_f32_overflow = true;
+    }
+    (total_len, seg_count, dist_f32_overflow, max_abs_coord)
 }
 
 pub(crate) fn dash_path_budgeted(
@@ -150,7 +159,7 @@ pub(crate) fn dash_path_budgeted(
     res_scale: f32,
     budget: &RequestMemoryBudget,
 ) -> DesignResult<Option<(Path, MemoryReservation, usize)>> {
-    let (total_len, seg_count, max_coord_delta, max_abs_coord) =
+    let (total_len, seg_count, dist_f32_overflow, max_abs_coord) =
         estimate_path_upper_length_and_count(path);
     if seg_count == 0 {
         return Ok(None);
@@ -158,16 +167,15 @@ pub(crate) fn dash_path_budgeted(
     if !total_len.is_finite()
         || total_len > 1.0e37
         || !(total_len as f32).is_finite()
-        || !max_coord_delta.is_finite()
-        || max_coord_delta > 1.0e18
+        || dist_f32_overflow
         || !max_abs_coord.is_finite()
-        || max_abs_coord > 1.0e37
+        || max_abs_coord > f64::from(f32::MAX) * 0.25
         || !res_scale.is_finite()
         || res_scale <= 0.0
         || !(0.5_f32 / res_scale).is_finite()
     {
         return Err(DesignError::LimitExceeded {
-            limit: "stroke_dash_segments",
+            limit: "stroke_dash_overflow",
             actual: u64::MAX,
             max: MAX_STROKE_DASH_REPEATS as u64,
         });
@@ -204,11 +212,16 @@ pub(crate) fn dash_path_budgeted(
     let est_dash_count_f64 = (total_len / dash_period_f64) * (pairs as f64);
     let f32_scaled_len = total_len_f32 * (pairs as f32);
     let est_dash_count_f32 = f32_scaled_len / dash_period_f32;
+    if !f32_scaled_len.is_finite() || !est_dash_count_f32.is_finite() {
+        return Err(DesignError::LimitExceeded {
+            limit: "stroke_dash_overflow",
+            actual: u64::MAX,
+            max: MAX_STROKE_DASH_REPEATS as u64,
+        });
+    }
     if !repeat_count.is_finite()
         || !est_dash_count_f64.is_finite()
         || est_dash_count_f64 > MAX_STROKE_DASH_REPEATS
-        || !f32_scaled_len.is_finite()
-        || !est_dash_count_f32.is_finite()
         || est_dash_count_f32 > MAX_STROKE_DASH_REPEATS as f32
     {
         return Err(DesignError::LimitExceeded {
@@ -236,11 +249,25 @@ pub(crate) fn dash_path_budgeted(
     let mut dash_scratch_res = budget.try_reserve(dash_est_bytes)?;
 
     let Some(dashed_path) = path.dash(dash, res_scale) else {
-        // Finite coordinates/deltas/length and positive finite tolerance are enforced above, so
-        // tiny-skia cannot overflow ContourMeasureIter or Rect::from_points. The only remaining
-        // non-empty refusal is f32 rounding crossing tiny-skia's 1,000,000-dash cap; below 99% of
-        // that cap, `None` is a genuine empty dash (e.g. path inside a gap or sub-tolerance curve).
-        if est_dash_count_f32 > (MAX_STROKE_DASH_REPEATS as f32) * 0.99 {
+        // Exact two-probe oracle matching tiny-skia's f32 dash_count formula:
+        // 1) `same_cap_all_on` has the bit-for-bit identical pair count and interval_len as `dash`
+        //    with 0 off-gaps, so it returns Some iff tiny-skia measured non-zero geometry AND did
+        //    not hit its 1,000,000-dash cap (proving a genuine empty-gap / zero-on no-op).
+        // 2) If `same_cap_all_on` returns None, `unbounded_all_on` (1 pair, interval = f32::MAX/4)
+        //    distinguishes zero measured geometry (None -> genuine no-op, e.g. subpixel curve) from
+        //    a tiny-skia dash-cap refusal on real geometry (Some -> LimitExceeded).
+        let mut same_cap_arr = vec![0.0_f32; cycle_entries];
+        same_cap_arr[0] = dash_period_f32;
+        let same_cap_ok = StrokeDash::new(same_cap_arr, 0.0)
+            .and_then(|probe| path.dash(&probe, res_scale))
+            .is_some();
+        if same_cap_ok {
+            return Ok(None);
+        }
+        let has_measured_geometry = StrokeDash::new(vec![f32::MAX * 0.25, 0.0], 0.0)
+            .and_then(|probe| path.dash(&probe, res_scale))
+            .is_some();
+        if has_measured_geometry {
             return Err(DesignError::LimitExceeded {
                 limit: "stroke_dash_expansion",
                 actual: est_dash_count_f64.ceil() as u64,

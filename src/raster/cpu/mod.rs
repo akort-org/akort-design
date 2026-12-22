@@ -564,7 +564,13 @@ mod tests {
         let dl = b.finish();
         let mut backend = CpuTinySkiaBackend::new(&NoAssets, budget);
         let result = replay(&mut backend, &dl, 1, false);
-        assert!(matches!(result, Err(DesignError::LimitExceeded { .. })));
+        assert!(matches!(
+            result,
+            Err(DesignError::LimitExceeded {
+                limit: "stroke_dash_segments",
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -606,7 +612,13 @@ mod tests {
         let dl = b.finish();
         let mut backend = CpuTinySkiaBackend::new(&NoAssets, budget);
         let result = replay(&mut backend, &dl, 1, false);
-        assert!(matches!(result, Err(DesignError::LimitExceeded { .. })));
+        assert!(matches!(
+            result,
+            Err(DesignError::LimitExceeded {
+                limit: "stroke_dash_overflow",
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -648,7 +660,76 @@ mod tests {
         let dl = b.finish();
         let mut backend = CpuTinySkiaBackend::new(&NoAssets, budget);
         let result = replay(&mut backend, &dl, 1, false);
-        assert!(matches!(result, Err(DesignError::LimitExceeded { .. })));
+        assert!(matches!(
+            result,
+            Err(DesignError::LimitExceeded {
+                limit: "stroke_dash_overflow",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn dashed_svg_hairline_f32_rounding_crossing_tiny_skia_cap_returns_limit_exceeded() {
+        // F230: M0 8 H16777216 followed by (V9.125 V8) x 200_000 with dasharray [8.75, 8.75].
+        // f64 upper estimate is ~984,412 dashes (< 1M), while tiny-skia's f32 contour accumulator
+        // rounds each 1.125 step at 2^24 up to 2.0, measuring ~1,004,412 dashes (> 1M cap).
+        let budget = RequestMemoryBudget::new(512 * 1024 * 1024);
+        let mut b = DisplayListBuilder::new([0.0, 0.0, 20.0, 20.0], None, budget.clone()).unwrap();
+        let repeats = 200_000_usize;
+        let mut verbs = Vec::with_capacity(2 + repeats * 2);
+        let mut points = Vec::with_capacity(2 + repeats * 2);
+        verbs.push(PathVerb::MoveTo);
+        points.push([0.0, 8.0]);
+        verbs.push(PathVerb::LineTo);
+        points.push([16_777_216.0, 8.0]);
+        for _ in 0..repeats {
+            verbs.push(PathVerb::LineTo);
+            points.push([16_777_216.0, 9.125]);
+            verbs.push(PathVerb::LineTo);
+            points.push([16_777_216.0, 8.0]);
+        }
+        let path = b
+            .push_path(PathData {
+                verbs,
+                points,
+                bounds: [0.0, 8.0, 16_777_216.0, 9.125],
+            })
+            .expect("path");
+        cmd(
+            &mut b,
+            PaintCmd::StrokePath {
+                path,
+                fill_rule: PathFillRule::NonZero,
+                transform: Transform2D::identity(),
+                node_size: [20.0, 20.0],
+                stroke: StrokeSpec {
+                    weight: 0.5,
+                    align: StrokeAlign::Center,
+                    cap: StrokeCap::None,
+                    join: StrokeJoin::Miter,
+                    miter_limit: 4.0,
+                    dash_pattern: vec![8.75, 8.75],
+                    dash_offset: 0.0,
+                    dashed_rrect: None,
+                    open_shape: false,
+                    svg_hairline_compat: true,
+                },
+                paint: RED,
+                blend_mode: BlendMode::Normal,
+                opacity: 1.0,
+            },
+        );
+        let dl = b.finish();
+        let mut backend = CpuTinySkiaBackend::new(&NoAssets, budget);
+        let result = replay(&mut backend, &dl, 1, false);
+        assert!(matches!(
+            result,
+            Err(DesignError::LimitExceeded {
+                limit: "stroke_dash_expansion",
+                ..
+            })
+        ));
     }
 
     #[test]

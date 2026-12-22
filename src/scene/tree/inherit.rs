@@ -66,7 +66,11 @@ pub(super) fn inherit_component_properties(
         owns(inst, BindingField::Stroke(0)),
     );
 
-    inherit_auto_layout(&mut inst.auto_layout, comp.auto_layout.as_ref());
+    inherit_auto_layout(
+        &mut inst.auto_layout,
+        inst.explicit_layout,
+        comp.auto_layout.as_ref(),
+    );
 
     let skip_fill_inheritance = flags.fills_overridden || !inst.fills.is_empty();
     if !skip_fill_inheritance {
@@ -308,8 +312,22 @@ fn literal_overrides(inst: &NodeRecord, comp: &NodeRecord, field: BindingField) 
             && (own - unset).abs() > LITERAL_EPSILON
             && (own - value(comp)).abs() > LITERAL_EPSILON
     };
-    let layout = |value: fn(&AutoLayout) -> f32| {
-        differs(0.0, &|n| n.auto_layout.as_ref().map_or(0.0, value))
+    let layout = |value: fn(&AutoLayout) -> f32, explicit: bool| {
+        if explicit {
+            return true;
+        }
+        let Some(own_al) = inst.auto_layout.as_ref() else {
+            return false;
+        };
+        let own = value(own_al);
+        if !own.is_finite() {
+            return false;
+        }
+        let base = comp.auto_layout.as_ref().map_or(0.0, value);
+        // Full auto-layout (`mode != None`, e.g. from `.fig` import) can state `0.0` explicitly;
+        // partial layout (`mode == None`) without `explicit` only counts non-zero values.
+        let is_stated = own_al.mode != LayoutMode::None || own.abs() > LITERAL_EPSILON;
+        is_stated && (own - base).abs() > LITERAL_EPSILON
     };
     let corner = |value: fn(&CornerRadii) -> f32| differs(0.0, &|n| value(&n.corner_radii));
     let option = |value: fn(&NodeRecord) -> Option<f32>| {
@@ -336,14 +354,22 @@ fn literal_overrides(inst: &NodeRecord, comp: &NodeRecord, field: BindingField) 
         BindingField::MaxWidth => option(|n| n.max_width),
         BindingField::MinHeight => option(|n| n.min_height),
         BindingField::MaxHeight => option(|n| n.max_height),
-        BindingField::Gap | BindingField::GridColumnGap => layout(|al| al.gap),
+        BindingField::Gap | BindingField::GridColumnGap => {
+            layout(|al| al.gap, inst.explicit_layout.gap)
+        }
         BindingField::CounterAxisSpacing | BindingField::GridRowGap => {
             option(|n| n.auto_layout.as_ref()?.counter_axis_spacing)
         }
-        BindingField::PaddingTop => layout(|al| al.padding.top),
-        BindingField::PaddingRight => layout(|al| al.padding.right),
-        BindingField::PaddingBottom => layout(|al| al.padding.bottom),
-        BindingField::PaddingLeft => layout(|al| al.padding.left),
+        BindingField::PaddingTop => layout(|al| al.padding.top, inst.explicit_layout.padding_top),
+        BindingField::PaddingRight => {
+            layout(|al| al.padding.right, inst.explicit_layout.padding_right)
+        }
+        BindingField::PaddingBottom => {
+            layout(|al| al.padding.bottom, inst.explicit_layout.padding_bottom)
+        }
+        BindingField::PaddingLeft => {
+            layout(|al| al.padding.left, inst.explicit_layout.padding_left)
+        }
         BindingField::CornerRadiusTopLeft => corner(|r| r.top_left),
         BindingField::CornerRadiusTopRight => corner(|r| r.top_right),
         BindingField::CornerRadiusBottomRight => corner(|r| r.bottom_right),
@@ -375,8 +401,16 @@ fn literal_overrides(inst: &NodeRecord, comp: &NodeRecord, field: BindingField) 
     }
 }
 
-/// An instance layout without a mode (`instance pl=8`) is a partial statement laid over the component's layout.
-fn inherit_auto_layout(own: &mut Option<AutoLayout>, comp: Option<&AutoLayout>) {
+fn is_explicit_layout_none(al: &AutoLayout, explicit: crate::ir::ExplicitLayoutFields) -> bool {
+    explicit.mode || (explicit.is_empty() && *al == AutoLayout::default())
+}
+
+/// An instance layout without a mode (`instance pl=8` or `instance pl=0`) is a partial statement laid over the component's layout.
+fn inherit_auto_layout(
+    own: &mut Option<AutoLayout>,
+    explicit: crate::ir::ExplicitLayoutFields,
+    comp: Option<&AutoLayout>,
+) {
     let Some(comp) = comp else {
         return;
     };
@@ -384,11 +418,12 @@ fn inherit_auto_layout(own: &mut Option<AutoLayout>, comp: Option<&AutoLayout>) 
         *own = Some(comp.clone());
         return;
     };
-    // All defaults is an explicit `layout=none`.
-    if partial.mode != LayoutMode::None || *partial == AutoLayout::default() {
+    if partial.mode != LayoutMode::None || is_explicit_layout_none(partial, explicit) {
         return;
     }
-    let side = |own: f32, base: f32| if own == 0.0 { base } else { own };
+    let side = |own: f32, is_stated: bool, base: f32| {
+        if is_stated || own != 0.0 { own } else { base }
+    };
     let stated = std::mem::take(partial);
     partial.clone_from(comp);
     partial.wrap |= stated.wrap;
@@ -401,12 +436,28 @@ fn inherit_auto_layout(own: &mut Option<AutoLayout>, comp: Option<&AutoLayout>) 
         partial.align_items = stated.align_items;
     }
     partial.align_content = stated.align_content.or(partial.align_content);
-    partial.gap = side(stated.gap, partial.gap);
+    partial.gap = side(stated.gap, explicit.gap, partial.gap);
     partial.counter_axis_spacing = stated.counter_axis_spacing.or(partial.counter_axis_spacing);
-    partial.padding.top = side(stated.padding.top, partial.padding.top);
-    partial.padding.right = side(stated.padding.right, partial.padding.right);
-    partial.padding.bottom = side(stated.padding.bottom, partial.padding.bottom);
-    partial.padding.left = side(stated.padding.left, partial.padding.left);
+    partial.padding.top = side(
+        stated.padding.top,
+        explicit.padding_top,
+        partial.padding.top,
+    );
+    partial.padding.right = side(
+        stated.padding.right,
+        explicit.padding_right,
+        partial.padding.right,
+    );
+    partial.padding.bottom = side(
+        stated.padding.bottom,
+        explicit.padding_bottom,
+        partial.padding.bottom,
+    );
+    partial.padding.left = side(
+        stated.padding.left,
+        explicit.padding_left,
+        partial.padding.left,
+    );
     if !stated.grid_columns.is_empty() {
         partial.grid_columns = stated.grid_columns;
     }

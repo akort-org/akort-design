@@ -400,3 +400,101 @@ fn malformed_paths_are_rejected_for_every_geometry_role() {
         assert_malformed(compile(&centerline_doc(path)), "centerline", path);
     }
 }
+
+#[test]
+fn text_span_keeps_explicit_paint_when_node_fill_is_hidden_translucent_or_layered() {
+    use akort_design::ir::TextRun;
+
+    let red = ColorRgba::new(1.0, 0.0, 0.0, 1.0);
+    let blue = ColorRgba::new(0.0, 0.0, 1.0, 1.0);
+    let make_paint = |color: ColorRgba, visible: bool, opacity: f32| Paint {
+        visible,
+        opacity,
+        blend_mode: BlendMode::Normal,
+        kind: PaintKind::Solid {
+            color,
+            token_ref: None,
+        },
+    };
+
+    for (label, fills) in [
+        ("hidden", vec![make_paint(red, false, 1.0)]),
+        ("translucent", vec![make_paint(red, true, 0.2)]),
+        (
+            "layered",
+            vec![make_paint(red, true, 1.0), make_paint(blue, true, 0.5)],
+        ),
+    ] {
+        let mut doc = AkDesignDocument {
+            name: format!("Span-{label}"),
+            version: 1,
+            pages: vec![PageMeta {
+                id: NodeId::new("page"),
+                name: "P".to_owned(),
+                background: None,
+                root_children: vec![NodeId::new("art")],
+            }],
+            ..AkDesignDocument::default()
+        };
+        let art = NodeRecord {
+            id: NodeId::new("art"),
+            kind: NodeKind::Frame,
+            is_artboard: true,
+            name: "Art".to_owned(),
+            width: 120.0,
+            height: 40.0,
+            fills: vec![make_paint(ColorRgba::new(1.0, 1.0, 1.0, 1.0), true, 1.0)],
+            children: vec![NodeId::new("txt")],
+            ..NodeRecord::default()
+        };
+        let txt = NodeRecord {
+            id: NodeId::new("txt"),
+            parent: Some(NodeId::new("art")),
+            kind: NodeKind::Text,
+            name: "Txt".to_owned(),
+            width: 100.0,
+            height: 30.0,
+            fills,
+            text: Some(TextData {
+                content: "Hello".to_owned(),
+                default_style: TextStyle {
+                    font: FontSpec::default(),
+                    font_size: 20.0,
+                    ..TextStyle::default()
+                },
+                runs: vec![TextRun {
+                    start: 0,
+                    end: 5,
+                    style: TextStyle {
+                        font: FontSpec::default(),
+                        font_size: 20.0,
+                        color: Some(red),
+                        ..TextStyle::default()
+                    },
+                }],
+                ..TextData::default()
+            }),
+            ..NodeRecord::default()
+        };
+        doc.nodes.insert(art.id.clone(), art);
+        doc.nodes.insert(txt.id.clone(), txt);
+
+        let compiled = compile(&doc).expect("compile");
+        let imported = import(&compiled);
+        let imported_txt = imported
+            .nodes
+            .values()
+            .find(|n| n.kind == NodeKind::Text)
+            .expect("imported text");
+        let run = imported_txt
+            .text
+            .as_ref()
+            .and_then(|t| t.runs.first())
+            .expect("imported span run");
+        assert_eq!(
+            run.style.color,
+            Some(red),
+            "{label}: span lost explicit paint on .fig round-trip"
+        );
+    }
+}

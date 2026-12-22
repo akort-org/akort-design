@@ -105,6 +105,33 @@ impl Default for GridPlacement {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub struct ExplicitLayoutFields {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mode: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gap: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub padding_top: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub padding_right: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub padding_bottom: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub padding_left: bool,
+}
+
+impl ExplicitLayoutFields {
+    pub fn is_empty(&self) -> bool {
+        !self.mode
+            && !self.gap
+            && !self.padding_top
+            && !self.padding_right
+            && !self.padding_bottom
+            && !self.padding_left
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct AutoLayout {
     pub mode: LayoutMode,

@@ -110,6 +110,7 @@ pub(crate) fn compute_single_node_baseline_digest(
     canonical.order_key = String::new();
     canonical.wire_guid = None;
     canonical.source_id = None;
+    canonical.explicit_layout = Default::default();
     if canonical
         .parent
         .as_ref()
@@ -137,6 +138,7 @@ fn compute_node_digests(
         canonical.order_key = String::new();
         canonical.wire_guid = None;
         canonical.source_id = None;
+        canonical.explicit_layout = Default::default();
         if canonical
             .parent
             .as_ref()

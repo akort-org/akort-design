@@ -528,6 +528,7 @@ pub(super) fn canonicalize_node_for_raw_match(
     if let Some(img) = rec.image_asset.as_mut() {
         *img = resolve_imported_image_hash(img, wire_to_sha256);
     }
+    rec.explicit_layout = Default::default();
     rec.normalize();
 }
 

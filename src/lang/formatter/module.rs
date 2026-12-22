@@ -418,11 +418,17 @@ pub(super) fn format_auto_layout_attrs<'a>(
     emitted_bindings: &mut BTreeSet<&'a str>,
 ) {
     let auto_layout = node.auto_layout.as_ref();
+    let partial_override = node.kind == NodeKind::Instance
+        && auto_layout.is_some_and(|al| {
+            al.mode == LayoutMode::None
+                && !node.explicit_layout.mode
+                && (!node.explicit_layout.is_empty() || *al != AutoLayout::default())
+        });
     if let Some(al) = auto_layout {
-        format_layout_flow_attrs(out, al);
+        format_layout_flow_attrs(out, al, !partial_override);
     }
     let gap = auto_layout.map_or(0.0, |al| al.gap);
-    if normalize_f32(gap) != 0.0 {
+    if normalize_f32(gap) != 0.0 || (partial_override && node.explicit_layout.gap) {
         let _ = write!(out, " gap={}", fmt_f32(gap));
     } else {
         format_token_shorthand(out, node, emitted_bindings, "gap", "gap");
@@ -438,20 +444,22 @@ pub(super) fn format_auto_layout_attrs<'a>(
             "counter_axis_spacing",
         );
     }
-    format_padding_attrs(out, node, emitted_bindings);
+    format_padding_attrs(out, node, emitted_bindings, partial_override);
     if let Some(al) = auto_layout {
         format_layout_flag_and_track_attrs(out, al);
     }
 }
 
-fn format_layout_flow_attrs(out: &mut String, al: &AutoLayout) {
-    let mode_str = match al.mode {
-        LayoutMode::None => "none",
-        LayoutMode::Horizontal => "row",
-        LayoutMode::Vertical => "column",
-        LayoutMode::Grid => "grid",
-    };
-    let _ = write!(out, " layout={mode_str}");
+fn format_layout_flow_attrs(out: &mut String, al: &AutoLayout, emit_mode: bool) {
+    if emit_mode {
+        let mode_str = match al.mode {
+            LayoutMode::None => "none",
+            LayoutMode::Horizontal => "row",
+            LayoutMode::Vertical => "column",
+            LayoutMode::Grid => "grid",
+        };
+        let _ = write!(out, " layout={mode_str}");
+    }
     if al.wrap {
         out.push_str(" wrap=true");
     }
@@ -470,6 +478,7 @@ fn format_padding_attrs<'a>(
     out: &mut String,
     node: &'a NodeRecord,
     emitted_bindings: &mut BTreeSet<&'a str>,
+    partial_override: bool,
 ) {
     let p = node
         .auto_layout
@@ -482,7 +491,25 @@ fn format_padding_attrs<'a>(
         normalize_f32(p.bottom),
         normalize_f32(p.left),
     );
-    if t != 0.0 || r != 0.0 || b != 0.0 || l != 0.0 {
+    let exp = node.explicit_layout;
+    if partial_override {
+        let all_explicit =
+            exp.padding_top && exp.padding_right && exp.padding_bottom && exp.padding_left;
+        if all_explicit && t == r && r == b && b == l {
+            let _ = write!(out, " p={}", fmt_f32(t));
+        } else {
+            for (attr, val, stated) in [
+                ("pt", t, exp.padding_top),
+                ("pr", r, exp.padding_right),
+                ("pb", b, exp.padding_bottom),
+                ("pl", l, exp.padding_left),
+            ] {
+                if stated || val != 0.0 {
+                    let _ = write!(out, " {attr}={}", fmt_f32(val));
+                }
+            }
+        }
+    } else if t != 0.0 || r != 0.0 || b != 0.0 || l != 0.0 {
         if t == r && r == b && b == l {
             let _ = write!(out, " p={}", fmt_f32(t));
         } else if t == b && l == r {
@@ -503,14 +530,37 @@ fn format_padding_attrs<'a>(
             );
         }
     }
+    let stated_top = partial_override && exp.padding_top;
+    let stated_right = partial_override && exp.padding_right;
+    let stated_bottom = partial_override && exp.padding_bottom;
+    let stated_left = partial_override && exp.padding_left;
     for (attr, stored_key, is_zero) in [
-        ("p", "padding", t == 0.0 && r == 0.0 && b == 0.0 && l == 0.0),
-        ("px", "padding_x", l == 0.0 && r == 0.0),
-        ("py", "padding_y", t == 0.0 && b == 0.0),
-        ("pt", "padding_top", t == 0.0),
-        ("pr", "padding_right", r == 0.0),
-        ("pb", "padding_bottom", b == 0.0),
-        ("pl", "padding_left", l == 0.0),
+        (
+            "p",
+            "padding",
+            t == 0.0
+                && r == 0.0
+                && b == 0.0
+                && l == 0.0
+                && !stated_top
+                && !stated_right
+                && !stated_bottom
+                && !stated_left,
+        ),
+        (
+            "px",
+            "padding_x",
+            l == 0.0 && r == 0.0 && !stated_left && !stated_right,
+        ),
+        (
+            "py",
+            "padding_y",
+            t == 0.0 && b == 0.0 && !stated_top && !stated_bottom,
+        ),
+        ("pt", "padding_top", t == 0.0 && !stated_top),
+        ("pr", "padding_right", r == 0.0 && !stated_right),
+        ("pb", "padding_bottom", b == 0.0 && !stated_bottom),
+        ("pl", "padding_left", l == 0.0 && !stated_left),
     ] {
         if is_zero {
             format_token_shorthand(out, node, emitted_bindings, attr, stored_key);

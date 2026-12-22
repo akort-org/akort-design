@@ -194,10 +194,12 @@ fn is_exported(doc: &AkDesignDocument, node: &NodeRecord) -> bool {
 }
 
 fn states_no_layout_mode(node: &NodeRecord) -> bool {
-    // All defaults is an explicit `layout=none`, as in `inherit_auto_layout`.
-    node.auto_layout
-        .as_ref()
-        .is_none_or(|al| al.mode == LayoutMode::None && *al != AutoLayout::default())
+    // Explicit `layout=none` (or an authored-in-Rust all-default `AutoLayout` with no explicit partial flags) opts out.
+    node.auto_layout.as_ref().is_none_or(|al| {
+        al.mode == LayoutMode::None
+            && !node.explicit_layout.mode
+            && (!node.explicit_layout.is_empty() || *al != AutoLayout::default())
+    })
 }
 
 fn inherits_layout(doc: &AkDesignDocument, inst: &NodeRecord) -> bool {

@@ -2,10 +2,10 @@ use std::collections::BTreeMap;
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    AkDesignDocument, ColorRgba, CompiledGeometry, FontFaceData, FontSpec, LetterSpacing,
-    LineHeight, ListStyle, NodeRecord, Paint, PaintKind, PreservedFigData, TextAlign,
-    TextAlignVertical, TextAutoResize, TextCase, TextData, TextDecoration, TextRun, TextStyle,
-    VariableType, WireGuid,
+    AkDesignDocument, BlendMode, ColorRgba, CompiledGeometry, FontFaceData, FontSpec,
+    LetterSpacing, LineHeight, ListStyle, NodeRecord, Paint, PaintKind, PreservedFigData,
+    TextAlign, TextAlignVertical, TextAutoResize, TextCase, TextData, TextDecoration, TextRun,
+    TextStyle, VariableType, WireGuid,
 };
 use crate::kiwi::schema_table::{KiwiSchema, KiwiValue, decode_message_exact_with_budget};
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
@@ -535,11 +535,18 @@ pub(super) fn build_text_data_kiwi(
         }
 
         let default_paints = text_default_paints(doc, node)?;
-        let default_solid = solid_parts(default_paints.first());
-        let default_color = text
-            .default_style
-            .color
-            .or(default_solid.map(|(color, _)| color));
+        // A span only inherits safely when the node default is a single visible, opaque Normal solid paint.
+        let default_solid = match default_paints.as_slice() {
+            [paint]
+                if paint.visible
+                    && (paint.opacity - 1.0).abs() <= 1e-6
+                    && paint.blend_mode == BlendMode::Normal =>
+            {
+                solid_parts(Some(paint))
+            }
+            _ => None,
+        };
+        let default_color = default_solid.map(|(color, _)| color);
         let mut override_table = Vec::with_capacity(style_entries.len());
         for (sid, style, matched_orig_sid) in style_entries {
             let mut ov = BTreeMap::new();

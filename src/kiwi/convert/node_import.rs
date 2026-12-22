@@ -746,6 +746,7 @@ pub(super) fn project_node_record_from_nc(
         stroke_weights,
         effects,
         auto_layout: layout.auto_layout,
+        explicit_layout: crate::ir::ExplicitLayoutFields::default(),
         layout_sizing_h: layout.layout_sizing_h,
         layout_sizing_v: layout.layout_sizing_v,
         layout_grow: layout.layout_grow,

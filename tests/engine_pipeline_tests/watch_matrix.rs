@@ -442,3 +442,125 @@ fn watcher_detects_add_modify_remove_and_ignores_akort_cache() {
     assert!(final_idle.changes.is_empty());
     assert!(final_idle.artifact.is_none());
 }
+
+#[test]
+fn explicit_zero_instance_padding_survives_inheritance_fmt_and_fig_roundtrip() {
+    use akort_design::engine::RenderRequest;
+    use akort_design::ir::{ParseMode, RenderBackend};
+    use akort_design::lang::{AkDesignFormatter, AkDesignParser};
+    use akort_design::traits::{DesignFormatter, DesignParser};
+
+    let source = r##"design "ZeroPad" version=1 {
+  tokens "T" {
+    space inset = 20
+  }
+  component "Card" id="card" w=80 h=60 layout=row p=$T.inset fill=#e2e8f0 {
+    rect "Dot" id="card.dot" w=10 h=10 fill=#dc2626
+  }
+  artboard "Screen" id="screen" w=200 h=90 fill=#ffffff layout=row gap=12 p=12 {
+    instance "ZeroLeft" id="inst.zl" component="card" pl=0
+    instance "ZeroLeftRight8" id="inst.zlr" component="card" pl=0 pr=8
+  }
+  artboard "OptOut" id="optout" w=120 h=90 fill=#ffffff layout=row p=12 {
+    instance "LayoutNone" id="inst.none" component="card" layout=none
+  }
+}
+"##;
+    let dir = TempDir::new().expect("tempdir");
+    write_workspace_file(dir.path(), "doc.akdesign", source.as_bytes());
+    let engine = DesignEngine::new(dir.path()).expect("engine");
+
+    // 1. Direct vs compiled .fig render for pl=0 and pl=0 pr=8 must be byte-identical (0 differing pixels).
+    let req = RenderRequest {
+        scale: 1.0,
+        backend: RenderBackend::Cpu,
+        ..RenderRequest::default()
+    };
+    let direct = engine
+        .render_direct("doc.akdesign", Some("screen"), &req)
+        .expect("direct render");
+    let compiled = engine
+        .render("doc.akdesign", Some("screen"), &req)
+        .expect("compiled render");
+    let diff_px = direct
+        .output
+        .image
+        .pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(compiled.output.image.pixels.as_chunks::<4>().0.iter())
+        .filter(|(a, b)| a != b)
+        .count();
+    assert_eq!(
+        diff_px, 0,
+        "direct and compiled renders diverge for pl=0 / pl=0 pr=8"
+    );
+
+    // 2. Check exact child positions inside each instance in direct layout.
+    let parsed = AkDesignParser::new()
+        .parse(source, ParseMode::Strict)
+        .expect("parse")
+        .document;
+    let resolved = engine
+        .resolve_linked_view(&parsed, None, None)
+        .expect("resolve");
+    let child_offset = |inst_id: &str| {
+        let inst_occ = resolved
+            .instances
+            .iter()
+            .find(|(_, i)| i.source_node_id.as_str() == inst_id)
+            .map(|(o, _)| o.clone())
+            .expect("inst occ");
+        let dot_occ = resolved
+            .instances
+            .iter()
+            .find(|(_, i)| i.parent.as_ref() == Some(&inst_occ))
+            .map(|(o, _)| o.clone())
+            .expect("dot occ");
+        let ib = resolved.layout[&inst_occ];
+        let db = resolved.layout[&dot_occ];
+        (db.x - ib.x, db.y - ib.y)
+    };
+    assert_eq!(child_offset("inst.zl"), (0.0, 20.0), "pl=0 inherits pt=20");
+    assert_eq!(
+        child_offset("inst.zlr"),
+        (0.0, 20.0),
+        "pl=0 pr=8 keeps pl=0 and inherits pt=20"
+    );
+    assert_eq!(
+        child_offset("inst.none"),
+        (0.0, 0.0),
+        "layout=none disables auto-layout"
+    );
+
+    // 3. Formatter round-trip must preserve pl=0 without turning it into layout=none.
+    let formatted = AkDesignFormatter::new().format(&parsed);
+    let reparsed = AkDesignParser::new()
+        .parse(&formatted, ParseMode::Strict)
+        .expect("reparse")
+        .document;
+    let re_resolved = engine
+        .resolve_linked_view(&reparsed, None, None)
+        .expect("re-resolve");
+    let re_offset = |inst_id: &str| {
+        let inst_occ = re_resolved
+            .instances
+            .iter()
+            .find(|(_, i)| i.source_node_id.as_str() == inst_id)
+            .map(|(o, _)| o.clone())
+            .expect("inst occ");
+        let dot_occ = re_resolved
+            .instances
+            .iter()
+            .find(|(_, i)| i.parent.as_ref() == Some(&inst_occ))
+            .map(|(o, _)| o.clone())
+            .expect("dot occ");
+        let ib = re_resolved.layout[&inst_occ];
+        let db = re_resolved.layout[&dot_occ];
+        (db.x - ib.x, db.y - ib.y)
+    };
+    assert_eq!(re_offset("inst.zl"), (0.0, 20.0));
+    assert_eq!(re_offset("inst.zlr"), (0.0, 20.0));
+    assert_eq!(re_offset("inst.none"), (0.0, 0.0));
+}

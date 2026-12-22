@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::ir::layout::{Align, AutoLayout, GridPlacement, SizingMode};
+use crate::ir::layout::{Align, AutoLayout, ExplicitLayoutFields, GridPlacement, SizingMode};
 use crate::ir::paint::{BlendMode, CornerRadii, Effect, Paint, Stroke, StrokeWeights};
 use crate::ir::property::PropertyValue;
 use crate::ir::text::TextData;
@@ -243,6 +243,8 @@ pub struct NodeRecord {
     pub stroke_weights: Option<StrokeWeights>,
     pub effects: Vec<Effect>,
     pub auto_layout: Option<AutoLayout>,
+    #[serde(default, skip_serializing_if = "ExplicitLayoutFields::is_empty")]
+    pub explicit_layout: ExplicitLayoutFields,
     pub layout_sizing_h: SizingMode,
     pub layout_sizing_v: SizingMode,
     pub layout_grow: f32,
@@ -305,6 +307,7 @@ impl Default for NodeRecord {
             stroke_weights: None,
             effects: Vec::new(),
             auto_layout: None,
+            explicit_layout: ExplicitLayoutFields::default(),
             layout_sizing_h: SizingMode::Fixed,
             layout_sizing_v: SizingMode::Fixed,
             layout_grow: 0.0,
@@ -358,6 +361,16 @@ impl NodeRecord {
         }
         if let Some(al) = &mut self.auto_layout {
             al.normalize();
+            if self.kind != NodeKind::Instance || al.mode != crate::ir::LayoutMode::None {
+                self.explicit_layout = ExplicitLayoutFields::default();
+            } else if self.explicit_layout.mode {
+                self.explicit_layout = ExplicitLayoutFields {
+                    mode: true,
+                    ..ExplicitLayoutFields::default()
+                };
+            }
+        } else {
+            self.explicit_layout = ExplicitLayoutFields::default();
         }
         self.layout_grow = normalize_f32(self.layout_grow);
         if let Some(v) = &mut self.min_width {

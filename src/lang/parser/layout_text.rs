@@ -168,6 +168,7 @@ impl<'a> Parser<'a> {
                 node.auto_layout
                     .get_or_insert_with(AutoLayout::default)
                     .mode = mode;
+                node.explicit_layout.mode = true;
             }
             "wrap" => {
                 node.auto_layout
@@ -212,6 +213,7 @@ impl<'a> Parser<'a> {
                 if !self.take_token_binding(node, "gap") {
                     let g = self.expect_f32("gap")?;
                     node.auto_layout.get_or_insert_with(AutoLayout::default).gap = g;
+                    node.explicit_layout.gap = true;
                 }
             }
             "row-gap" | "counter-gap" => {
@@ -228,6 +230,10 @@ impl<'a> Parser<'a> {
                     node.auto_layout
                         .get_or_insert_with(AutoLayout::default)
                         .padding = Padding::uniform(v);
+                    node.explicit_layout.padding_top = true;
+                    node.explicit_layout.padding_right = true;
+                    node.explicit_layout.padding_bottom = true;
+                    node.explicit_layout.padding_left = true;
                 }
             }
             "px" => {
@@ -236,6 +242,8 @@ impl<'a> Parser<'a> {
                     let al = node.auto_layout.get_or_insert_with(AutoLayout::default);
                     al.padding.left = v;
                     al.padding.right = v;
+                    node.explicit_layout.padding_left = true;
+                    node.explicit_layout.padding_right = true;
                 }
             }
             "py" => {
@@ -244,6 +252,8 @@ impl<'a> Parser<'a> {
                     let al = node.auto_layout.get_or_insert_with(AutoLayout::default);
                     al.padding.top = v;
                     al.padding.bottom = v;
+                    node.explicit_layout.padding_top = true;
+                    node.explicit_layout.padding_bottom = true;
                 }
             }
             "pt" => {
@@ -253,6 +263,7 @@ impl<'a> Parser<'a> {
                         .get_or_insert_with(AutoLayout::default)
                         .padding
                         .top = v;
+                    node.explicit_layout.padding_top = true;
                 }
             }
             "pr" => {
@@ -262,6 +273,7 @@ impl<'a> Parser<'a> {
                         .get_or_insert_with(AutoLayout::default)
                         .padding
                         .right = v;
+                    node.explicit_layout.padding_right = true;
                 }
             }
             "pb" => {
@@ -271,6 +283,7 @@ impl<'a> Parser<'a> {
                         .get_or_insert_with(AutoLayout::default)
                         .padding
                         .bottom = v;
+                    node.explicit_layout.padding_bottom = true;
                 }
             }
             "pl" => {
@@ -280,6 +293,7 @@ impl<'a> Parser<'a> {
                         .get_or_insert_with(AutoLayout::default)
                         .padding
                         .left = v;
+                    node.explicit_layout.padding_left = true;
                 }
             }
             "padding" => {
@@ -289,6 +303,10 @@ impl<'a> Parser<'a> {
                 al.padding.right = vals[1];
                 al.padding.bottom = vals[2];
                 al.padding.left = vals[3];
+                node.explicit_layout.padding_top = true;
+                node.explicit_layout.padding_right = true;
+                node.explicit_layout.padding_bottom = true;
+                node.explicit_layout.padding_left = true;
             }
             "reverse-z" => {
                 node.auto_layout

@@ -162,13 +162,6 @@ fn explicit_fill<'a>(
     node: &'a NodeRecord,
 ) -> Result<Option<ExplicitFill<'a>>, &'a str> {
     let binding = fill_binding(node);
-    if let Some(paint) = node.fills.first() {
-        return Ok(Some(ExplicitFill {
-            style_ref: None,
-            paint: Some(paint),
-            token: solid_token(paint).or(binding),
-        }));
-    }
     if let Some(unknown) = FILL_STYLE_SLOTS
         .iter()
         .filter_map(|slot| node.style_refs.get(*slot))
@@ -176,6 +169,7 @@ fn explicit_fill<'a>(
     {
         return Err(unknown);
     }
+    // Shared fill styles overwrite `node.fills` when materialized, so check them before inline fills.
     if let Some((style_ref, paints)) = fill_style(doc, node)
         && let Some(paint) = paints.first()
     {
@@ -184,6 +178,13 @@ fn explicit_fill<'a>(
             style_ref: Some(style_ref),
             paint: Some(paint),
             token: binding.or_else(|| solid_token(paint)),
+        }));
+    }
+    if let Some(paint) = node.fills.first() {
+        return Ok(Some(ExplicitFill {
+            style_ref: None,
+            paint: Some(paint),
+            token: solid_token(paint).or(binding),
         }));
     }
     Ok(binding.map(|token| ExplicitFill {
@@ -776,5 +777,33 @@ mod tests {
         node.kind = NodeKind::Text;
         node.text = None;
         assert_eq!(check(&node), Ok(()));
+    }
+
+    #[test]
+    fn conflict_shared_fill_style_wins_over_shadowed_inline_fill() {
+        let brand = ColorRgba::from_hex("#112288").expect("brand");
+        let doc = doc_with(vec![("brand", paint_style(vec![solid(brand)]))]);
+        let matching = with_style(
+            text_node(Some(brand), None, vec![solid(RED)]),
+            "fill",
+            "brand",
+        );
+        assert_eq!(check_text_fill_color_conflict(&doc, &matching), Ok(()));
+
+        let shadowed = with_style(
+            text_node(Some(RED), None, vec![solid(RED)]),
+            "fill",
+            "brand",
+        );
+        let err = check_text_fill_color_conflict(&doc, &shadowed).unwrap_err();
+        assert!(err.contains("`fill=@brand`"), "{err}");
+
+        let unknown = with_style(
+            text_node(Some(RED), None, vec![solid(RED)]),
+            "fill",
+            "missing",
+        );
+        let err = check_text_fill_color_conflict(&doc, &unknown).unwrap_err();
+        assert!(err.contains("unknown fill style `@missing`"), "{err}");
     }
 }

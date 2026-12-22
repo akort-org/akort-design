@@ -540,6 +540,13 @@ pub(super) fn merge_three_nodes(
             &o.auto_layout,
             &t.auto_layout,
         ),
+        explicit_layout: if o.explicit_layout == t.explicit_layout {
+            o.explicit_layout
+        } else if o.explicit_layout == b.explicit_layout {
+            t.explicit_layout
+        } else {
+            o.explicit_layout
+        },
         layout_sizing_h: state.merge_field(
             key,
             "layout_sizing_h",

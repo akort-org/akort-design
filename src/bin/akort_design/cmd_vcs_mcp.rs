@@ -135,7 +135,7 @@ fn run_parity(cmd: &ParsedCmd) -> DesignResult<u8> {
             "`--backend` is not supported with `--engine openpencil`",
         ));
     }
-    let backend = explicit_backend.unwrap_or(RenderBackend::Cpu);
+    let backend = explicit_backend.unwrap_or(RenderBackend::Auto);
     let ignore_aa = if cmd.has("--no-ignore-aa") {
         Some(false)
     } else {

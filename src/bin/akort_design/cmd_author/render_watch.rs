@@ -52,7 +52,7 @@ pub(super) fn run_render(cmd: &ParsedCmd) -> DesignResult<u8> {
             "`--backend` is not supported for SVG render output",
         ));
     }
-    let backend = explicit_backend.unwrap_or(RenderBackend::Cpu);
+    let backend = explicit_backend.unwrap_or(RenderBackend::Auto);
     let direct = cmd.has("--direct");
     let is_fig = rel.to_ascii_lowercase().ends_with(".fig");
 
@@ -260,7 +260,7 @@ pub(super) fn run_diff(cmd: &ParsedCmd) -> DesignResult<u8> {
         include_diff_image: false,
     };
     let (node, visual) = (cmd.opt("--node"), cmd.has("--visual"));
-    let backend = cmd.opt_backend()?.unwrap_or(RenderBackend::Cpu);
+    let backend = cmd.opt_backend()?.unwrap_or(RenderBackend::Auto);
 
     let mut result = if visual && cmd.theme.has_overrides() {
         let mut res = engine.diff(&base_rel, &head_rel, node, false, opts)?;
@@ -272,7 +272,7 @@ pub(super) fn run_diff(cmd: &ParsedCmd) -> DesignResult<u8> {
             background: None,
             backend,
         };
-        let b_out = engine.render(&base_rel, node, &req)?.output;
+        let mut b_out = engine.render(&base_rel, node, &req)?.output;
         let head_backend =
             if backend == RenderBackend::Auto && b_out.backend_used == ResolvedRenderBackend::Cpu {
                 RenderBackend::Cpu
@@ -284,6 +284,14 @@ pub(super) fn run_diff(cmd: &ParsedCmd) -> DesignResult<u8> {
             ..req.clone()
         };
         let h_out = engine.render(&head_rel, node, &h_req)?.output;
+        // Only `Auto` can differ here: the head fell back, so its diagnostic covers both sides.
+        if b_out.backend_used != h_out.backend_used {
+            let b_req = RenderRequest {
+                backend: RenderBackend::Cpu,
+                ..req.clone()
+            };
+            b_out = engine.render(&base_rel, node, &b_req)?.output;
+        }
         res.backend_used = Some(b_out.backend_used);
         res.backend_used_right = Some(h_out.backend_used);
         res.diagnostics.extend(b_out.diagnostics);

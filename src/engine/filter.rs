@@ -28,7 +28,7 @@ pub(super) fn validate_render_request(req: &RenderRequest) -> DesignResult<()> {
     Ok(())
 }
 
-pub(super) fn resolve_target_node_id(
+pub(crate) fn resolve_target_node_id(
     doc: &AkDesignDocument,
     resolved: &ResolvedView,
     raw_id: &str,

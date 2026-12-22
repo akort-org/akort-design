@@ -4,9 +4,21 @@ pub mod images;
 pub mod pack;
 pub mod pipelines;
 pub mod readback;
+pub mod replay;
+pub mod replay_draw;
+pub mod replay_effects;
+pub mod replay_state;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod replay_state_tests;
+mod replay_supersample;
+pub mod replay_upload;
 pub mod shaders;
+#[cfg(all(target_arch = "wasm32", feature = "wasm"))]
+pub mod wasm_canvas;
 
 use crate::error::{DesignError, DesignResult};
+#[cfg(not(target_arch = "wasm32"))]
+pub use native::render_display_list_blocking;
 
 /// Hard cap on draw calls encoded for one frame.
 pub const MAX_GPU_DRAW_CALLS: u64 = 100_000;
@@ -100,6 +112,428 @@ fn checked_total(current: u64, added: u64, max: u64, limit: &'static str) -> Des
             actual: attempted.unwrap_or(u64::MAX),
             max,
         }),
+    }
+}
+
+/// Process-wide GPU state for blocking renders; one frame at a time uses it.
+#[cfg(not(target_arch = "wasm32"))]
+mod native {
+    use std::sync::{Mutex, OnceLock, PoisonError};
+
+    use super::device::{GpuContext, TexturePool};
+    use super::images::GpuImageCache;
+    use super::pipelines::GpuPipelines;
+    use super::readback::{ensure_healthy, wait_for_submission};
+    use super::replay::{
+        GpuReplayResources, GpuReplayTarget, render_display_list_to_rgba_blocking,
+    };
+    use crate::assets::normalize_asset_hash;
+    use crate::error::{DesignError, DesignResult};
+    use crate::ir::CapabilityDiagnostic;
+    use crate::limits::{MemoryReservation, RequestMemoryBudget};
+    use crate::raster::display_list::{DisplayList, PaintCmd, ResolvedPaint};
+    use crate::raster::push_diagnostic_dedup_into;
+    use crate::traits::AssetLookup;
+
+    /// Fields drop in order, so `ctx` outlives everything created from its device.
+    #[derive(Debug)]
+    pub(super) struct CachedGpuRuntime {
+        images: GpuImageCache,
+        pool: TexturePool,
+        pipes: GpuPipelines,
+        pub(super) ctx: GpuContext,
+    }
+
+    impl CachedGpuRuntime {
+        fn new() -> DesignResult<Self> {
+            let ctx = GpuContext::new_headless_blocking()?;
+            Ok(Self {
+                images: GpuImageCache::new(&ctx),
+                pool: TexturePool::new(&ctx),
+                pipes: GpuPipelines::new(&ctx.device),
+                ctx,
+            })
+        }
+    }
+
+    pub(super) type RuntimeSlot = Mutex<Option<CachedGpuRuntime>>;
+
+    static RUNTIME: OnceLock<RuntimeSlot> = OnceLock::new();
+
+    /// Renders into tight straight-alpha RGBA rows; an error leaves nothing charged to `budget` once the GPU is idle.
+    pub fn render_display_list_blocking(
+        dl: &DisplayList,
+        target: GpuReplayTarget,
+        assets: &dyn AssetLookup,
+        budget: &RequestMemoryBudget,
+        diagnostics: &mut Vec<CapabilityDiagnostic>,
+    ) -> DesignResult<(Vec<u8>, MemoryReservation)> {
+        let slot = RUNTIME.get_or_init(RuntimeSlot::default);
+        render_in_slot(slot, dl, target, assets, budget, diagnostics)
+    }
+
+    /// Takes the runtime out while rendering, so that a panic leaves an empty slot behind.
+    pub(super) fn render_in_slot(
+        slot: &RuntimeSlot,
+        dl: &DisplayList,
+        target: GpuReplayTarget,
+        assets: &dyn AssetLookup,
+        budget: &RequestMemoryBudget,
+        diagnostics: &mut Vec<CapabilityDiagnostic>,
+    ) -> DesignResult<(Vec<u8>, MemoryReservation)> {
+        let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
+        let cached = slot.take();
+        let healthy = cached.filter(|runtime| ensure_healthy(&runtime.ctx).is_ok());
+        let mut runtime = healthy.map_or_else(CachedGpuRuntime::new, Ok)?;
+        if let Some(software) = runtime.ctx.software_adapter_diagnostic() {
+            push_diagnostic_dedup_into(diagnostics, software);
+        }
+        if !cached_images_are_valid(dl, assets) {
+            runtime.images = GpuImageCache::new(&runtime.ctx);
+        }
+        let resources = GpuReplayResources {
+            ctx: &runtime.ctx,
+            pipes: &runtime.pipes,
+            pool: &mut runtime.pool,
+            images: &mut runtime.images,
+            assets,
+            budget,
+        };
+        let rendered = render_display_list_to_rgba_blocking(resources, dl, target, diagnostics);
+        let (rendered, reusable) = settle_frame(&runtime.ctx, rendered);
+        if reusable {
+            *slot = Some(runtime);
+        }
+        rendered
+    }
+
+    /// Waits for what a failed frame left in flight, and tells whether the runtime may be reused.
+    pub(super) fn settle_frame<T>(
+        ctx: &GpuContext,
+        rendered: DesignResult<T>,
+    ) -> (DesignResult<T>, bool) {
+        match rendered {
+            Ok(frame) => match ensure_healthy(ctx) {
+                Ok(()) => (Ok(frame), true),
+                Err(unhealthy) => (Err(unhealthy), false),
+            },
+            Err(error) => match wait_for_submission(ctx, None) {
+                Ok(()) => {
+                    let reusable = matches!(error, DesignError::LimitExceeded { .. });
+                    (Err(error), reusable)
+                }
+                Err(wait) => {
+                    let both = format!("{error}; the GPU did not recover: {wait}");
+                    (Err(DesignError::Render(both)), false)
+                }
+            },
+        }
+    }
+
+    /// The cache knows only asset hashes, so another document's entry is safe only for a content hash that `assets` holds too.
+    pub(super) fn cached_images_are_valid(dl: &DisplayList, assets: &dyn AssetLookup) -> bool {
+        dl.commands.iter().all(|cmd| match cmd {
+            PaintCmd::FillPath { paint, .. }
+            | PaintCmd::StrokePath { paint, .. }
+            | PaintCmd::FillBoolean { paint, .. }
+            | PaintCmd::StrokeBoolean { paint, .. } => match paint {
+                ResolvedPaint::Image { asset_hash, .. } => {
+                    normalize_asset_hash(asset_hash).is_some()
+                        && assets.get_asset(asset_hash).is_some()
+                }
+                _ => true,
+            },
+            _ => true,
+        })
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod native_tests {
+    use std::io::Cursor;
+    use std::sync::PoisonError;
+
+    use tiny_skia::PathBuilder;
+
+    use super::device::GpuContext;
+    use super::native::{RuntimeSlot, cached_images_are_valid, render_in_slot, settle_frame};
+    use super::readback::{ensure_healthy, gpu_or_skip};
+    use super::replay::GpuReplayTarget;
+    use super::replay::tests::{MIB, NoAssets, SIZE, every_variant, fill, list, list_of};
+    use super::*;
+    use crate::ir::{ImageScaleMode, StrokeAlign, Transform2D};
+    use crate::limits::RequestMemoryBudget;
+    use crate::raster::display_list::{
+        BooleanId, DisplayList, DisplayListBuilder, PaintCmd, PathId, ResolvedPaint,
+    };
+    use crate::traits::AssetLookup;
+
+    const TARGET: GpuReplayTarget = GpuReplayTarget {
+        viewport_ts: Transform2D {
+            m00: 1.0,
+            m01: 0.0,
+            m02: 0.0,
+            m10: 0.0,
+            m11: 1.0,
+            m12: 0.0,
+        },
+        eff_scale: 1.0,
+        target_size: SIZE,
+        background: None,
+    };
+
+    struct OneAsset(String, Vec<u8>);
+
+    impl AssetLookup for OneAsset {
+        fn get_asset(&self, hash: &str) -> Option<&[u8]> {
+            (hash == self.0).then_some(self.1.as_slice())
+        }
+    }
+
+    fn png(pixel: [u8; 4]) -> Vec<u8> {
+        let mut out = Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(64, 64, image::Rgba(pixel))
+            .write_to(&mut out, image::ImageFormat::Png)
+            .unwrap();
+        out.into_inner()
+    }
+
+    fn image_paint(hash: &str) -> ResolvedPaint {
+        ResolvedPaint::Image {
+            asset_hash: hash.to_owned(),
+            node_id: "n1".to_owned(),
+            scale_mode: ImageScaleMode::Fill,
+            image_transform: None,
+            scaling_factor: 1.0,
+            filters: None,
+            is_video_poster: false,
+        }
+    }
+
+    fn image_fill(hash: &str) -> PaintCmd {
+        let mut cmd = fill(PathId(0));
+        if let PaintCmd::FillPath { paint, .. } = &mut cmd {
+            *paint = image_paint(hash);
+        }
+        cmd
+    }
+
+    fn device(slot: &RuntimeSlot) -> Option<wgpu::Device> {
+        let slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
+        slot.as_ref().map(|runtime| runtime.ctx.device.clone())
+    }
+
+    /// Renders with a budget of its own, which must be free again afterwards.
+    fn render(
+        slot: &RuntimeSlot,
+        dl: &DisplayList,
+        assets: &dyn AssetLookup,
+        budget_bytes: usize,
+    ) -> DesignResult<(Vec<u8>, Vec<String>)> {
+        let (budget, mut found) = (RequestMemoryBudget::new(budget_bytes), Vec::new());
+        let rendered = render_in_slot(slot, dl, TARGET, assets, &budget, &mut found);
+        let rendered = rendered.map(|(pixels, reservation)| {
+            assert_eq!(budget.current_bytes(), reservation.bytes());
+            pixels
+        });
+        assert_eq!(budget.current_bytes(), 0);
+        let codes = found.into_iter().map(|diagnostic| diagnostic.code);
+        // Present on every frame of a machine without a hardware GPU.
+        let codes = codes.filter(|code| code != "GpuSoftwareAdapter");
+        rendered.map(|pixels| (pixels, codes.collect()))
+    }
+
+    /// Reports a validation error outside every error scope, which marks the context unhealthy.
+    fn break_device(device: &wgpu::Device) {
+        let _ = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("invalid-usage"),
+            size: 4,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::MAP_WRITE,
+            mapped_at_creation: false,
+        });
+    }
+
+    #[test]
+    fn frames_reuse_a_healthy_runtime_and_replace_a_broken_one() {
+        if gpu_or_skip("frames_reuse_a_healthy_runtime").is_none() {
+            return;
+        }
+        let (slot, dl) = (RuntimeSlot::default(), every_variant());
+        let first = render(&slot, &dl, &NoAssets, 8 * MIB).unwrap();
+        let original = device(&slot).unwrap();
+        let second = render(&slot, &dl, &NoAssets, 8 * MIB).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(device(&slot).as_ref(), Some(&original));
+
+        break_device(&original);
+        assert_eq!(render(&slot, &dl, &NoAssets, 8 * MIB).unwrap(), first);
+        let replacement = device(&slot).unwrap();
+        assert_ne!(replacement, original);
+
+        // The poisoned lock must neither propagate nor hand out what the panic interrupted.
+        let poisoned = std::thread::scope(|scope| {
+            let panicking = scope.spawn(|| {
+                let mut slot = slot.lock().unwrap();
+                let _runtime = slot.take();
+                panic!("mid-frame");
+            });
+            panicking.join().is_err()
+        });
+        assert!(poisoned && slot.is_poisoned());
+        assert_eq!(render(&slot, &dl, &NoAssets, 8 * MIB).unwrap(), first);
+        assert_ne!(device(&slot).unwrap(), replacement);
+    }
+
+    #[test]
+    fn failed_frames_release_the_budget_and_keep_the_runtime_only_after_a_limit() {
+        if gpu_or_skip("failed_frames_release_the_budget").is_none() {
+            return;
+        }
+        let slot = RuntimeSlot::default();
+        let limited = render(&slot, &every_variant(), &NoAssets, 1024);
+        assert!(
+            matches!(limited, Err(DesignError::LimitExceeded { .. })),
+            "{limited:?}"
+        );
+        assert!(device(&slot).is_some());
+
+        // The image upload is submitted at once, so it is still in flight when the pop fails.
+        let assets = OneAsset("a".repeat(64), png([200, 100, 50, 255]));
+        let malformed = list_of(vec![image_fill(&assets.0), PaintCmd::PopClip]);
+        let failed = render(&slot, &malformed, &assets, 8 * MIB);
+        assert!(
+            matches!(failed, Err(DesignError::Internal(_))),
+            "{failed:?}"
+        );
+        assert!(device(&slot).is_none());
+    }
+
+    #[test]
+    fn a_limit_error_waits_for_the_uploads_of_a_runtime_it_keeps() {
+        if gpu_or_skip("a_limit_error_waits_for_the_uploads").is_none() {
+            return;
+        }
+        let mut builder =
+            DisplayListBuilder::new([0.0; 4], None, RequestMemoryBudget::new(8 * MIB)).unwrap();
+        let rect = tiny_skia::Rect::from_xywh(0.0, 0.0, 4.0, 4.0).unwrap();
+        let mut huge = PathBuilder::new();
+        for i in 0..=MAX_FLATTEN_TRIANGLES_PER_PATH + 1 {
+            huge.line_to((i % 30) as f32, (i % 17) as f32);
+        }
+        for path in [PathBuilder::from_rect(rect), huge.finish().unwrap()] {
+            builder.push_tiny_skia_path(&path).unwrap();
+        }
+        let assets = OneAsset("a".repeat(64), png([200, 100, 50, 255]));
+        builder.push_cmd(image_fill(&assets.0)).unwrap();
+        builder.push_cmd(fill(PathId(1))).unwrap();
+        let dl = builder.finish();
+
+        // Above scale 2 there is no 2x attempt, whose own retry would already wait.
+        let target = GpuReplayTarget {
+            eff_scale: 3.0,
+            ..TARGET
+        };
+        let (slot, budget) = (RuntimeSlot::default(), RequestMemoryBudget::new(8 * MIB));
+        let failed = render_in_slot(&slot, &dl, target, &assets, &budget, &mut Vec::new());
+        let limited = matches!(failed, Err(DesignError::LimitExceeded { limit, .. }) if limit.contains("FLATTEN"));
+        assert!(limited, "{failed:?}");
+        assert!(device(&slot).is_some());
+        assert_eq!(budget.current_bytes(), 0);
+    }
+
+    #[test]
+    fn an_unhealthy_context_fails_a_finished_frame_and_is_not_reused() {
+        let Some(ctx) = gpu_or_skip("an_unhealthy_context_fails_a_finished_frame") else {
+            return;
+        };
+        let limit = || DesignError::LimitExceeded {
+            limit: "TEST",
+            actual: 2,
+            max: 1,
+        };
+        let settle = |ctx: &GpuContext, rendered| settle_frame::<()>(ctx, rendered);
+        assert!(matches!(settle(&ctx, Ok(())), (Ok(()), true)));
+        assert!(matches!(settle(&ctx, Err(limit())), (Err(_), true)));
+        let render_error = DesignError::Render("lost".to_owned());
+        assert!(matches!(settle(&ctx, Err(render_error)), (Err(_), false)));
+
+        break_device(&ctx.device);
+        assert!(ensure_healthy(&ctx).is_err());
+        assert!(matches!(settle(&ctx, Ok(())), (Err(_), false)));
+        let (error, reusable) = settle(&ctx, Err(limit()));
+        let error = error.unwrap_err().to_string();
+        assert!(!reusable && error.contains("TEST") && error.contains("validation"));
+    }
+
+    #[test]
+    fn images_are_shared_only_under_a_content_hash_the_document_has() {
+        let hash = "0f".repeat(32);
+        let assets = OneAsset(hash.clone(), Vec::new());
+        let valid =
+            |cmds, assets: &dyn AssetLookup| cached_images_are_valid(&list_of(cmds), assets);
+        assert!(cached_images_are_valid(&every_variant(), &NoAssets));
+        assert!(valid(vec![image_fill(&hash)], &assets));
+        assert!(!valid(vec![image_fill(&hash)], &NoAssets));
+        let named = OneAsset("logo".to_owned(), Vec::new());
+        assert!(!valid(vec![image_fill("logo")], &named));
+
+        let mut stroke = every_variant().commands;
+        stroke.retain(|cmd| matches!(cmd, PaintCmd::StrokePath { .. }));
+        for cmd in &mut stroke {
+            if let PaintCmd::StrokePath { paint, .. } = cmd {
+                *paint = image_paint("logo");
+            }
+        }
+        assert_eq!(stroke.len(), 1);
+        assert!(!valid(stroke, &named));
+        let (bool_id, transform) = (BooleanId(0), Transform2D::identity());
+        let (node_size, blend_mode) = ([1.0; 2], crate::ir::BlendMode::Normal);
+        let boolean_fill = PaintCmd::FillBoolean {
+            bool_id,
+            transform,
+            node_size,
+            paint: image_paint("logo"),
+            blend_mode,
+            opacity: 1.0,
+        };
+        let boolean_stroke = PaintCmd::StrokeBoolean {
+            bool_id,
+            transform,
+            node_size,
+            weight: 1.0,
+            align: StrokeAlign::Center,
+            paint: image_paint("logo"),
+            blend_mode,
+            opacity: 1.0,
+        };
+        for cmd in [boolean_fill, boolean_stroke] {
+            assert!(!valid(vec![fill(PathId(0)), cmd], &named));
+        }
+    }
+
+    #[test]
+    fn a_document_never_draws_an_image_cached_for_another_one() {
+        if gpu_or_skip("a_document_never_draws_an_image_cached").is_none() {
+            return;
+        }
+        let slot = RuntimeSlot::default();
+        let dl = list_of(vec![image_fill("logo")]);
+        let draw = |assets: &dyn AssetLookup| render(&slot, &dl, assets, 8 * MIB).unwrap();
+        let red = draw(&OneAsset("logo".to_owned(), png([255, 0, 0, 255])));
+        let blue = draw(&OneAsset("logo".to_owned(), png([0, 0, 255, 255])));
+        assert_eq!(
+            (&red.0[..4], &blue.0[..4]),
+            (&[255, 0, 0, 255][..], &[0, 0, 255, 255][..])
+        );
+
+        let hash = "0f".repeat(32);
+        let dl = list_of(vec![image_fill(&hash)]);
+        let assets = OneAsset(hash, png([255, 0, 0, 255]));
+        assert!(render(&slot, &dl, &assets, 8 * MIB).unwrap().1.is_empty());
+        let (pixels, codes) = render(&slot, &dl, &NoAssets, 8 * MIB).unwrap();
+        assert_eq!(codes, ["MissingImageAsset"]);
+        let empty = render(&slot, &list(|_| ()), &NoAssets, 8 * MIB).unwrap();
+        assert_eq!(pixels, empty.0);
     }
 }
 

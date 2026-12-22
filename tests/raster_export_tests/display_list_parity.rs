@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::mem::size_of;
 use std::sync::OnceLock;
 
+#[cfg(not(feature = "gpu"))]
 use akort_design::error::DesignError;
 use akort_design::ir::{
     AkDesignDocument, BlendMode, BooleanOp, CapabilityDiagnostic, ColorRgba, CornerRadii,
@@ -533,53 +534,64 @@ fn svg_icon_gradients_outside_the_ir_still_render() {
 
 #[test]
 fn auto_backend_matches_cpu_and_reports_the_fallback_once() {
-    let cpu = render_strokes(RenderBackend::Cpu, RequestMemoryBudget::default());
-    assert_eq!(cpu.backend_used, ResolvedRenderBackend::Cpu);
-    assert_eq!(diag_count(&cpu, GPU_FALLBACK), 0);
-
-    let auto = render_strokes(RenderBackend::Auto, RequestMemoryBudget::default());
-    assert_eq!(auto.backend_used, ResolvedRenderBackend::Cpu);
-    assert_eq!(diag_count(&auto, GPU_FALLBACK), 1);
-    assert_eq!(diag_count(&auto, BUDGET_FALLBACK), 0);
-    assert!(auto.image.pixels == cpu.image.pixels);
-
-    let cpu_1x = render_strokes(RenderBackend::Cpu, forced_1x_budget(&cpu.image));
-    let auto_1x = render_strokes(RenderBackend::Auto, forced_1x_budget(&cpu.image));
-    assert_eq!(auto_1x.backend_used, ResolvedRenderBackend::Cpu);
-    assert_eq!(diag_count(&auto_1x, BUDGET_FALLBACK), 1);
-    assert_eq!(diag_count(&auto_1x, GPU_FALLBACK), 1);
-    assert!(auto_1x.image.pixels == cpu_1x.image.pixels);
+    let check_auto = |make_budget: &dyn Fn() -> RequestMemoryBudget, want_budget_fb: usize| {
+        let cpu = render_strokes(RenderBackend::Cpu, make_budget());
+        assert_eq!(cpu.backend_used, ResolvedRenderBackend::Cpu);
+        assert_eq!(diag_count(&cpu, GPU_FALLBACK), 0);
+        let auto = render_strokes(RenderBackend::Auto, make_budget());
+        if auto.backend_used == ResolvedRenderBackend::Gpu {
+            #[cfg(not(feature = "gpu"))]
+            panic!("gpu backend resolved without gpu feature");
+            assert_eq!(diag_count(&auto, GPU_FALLBACK), 0);
+            assert_eq!(auto.image.width, cpu.image.width);
+            assert_eq!(auto.image.height, cpu.image.height);
+        } else {
+            assert_eq!(diag_count(&auto, GPU_FALLBACK), 1);
+            assert_eq!(diag_count(&auto, BUDGET_FALLBACK), want_budget_fb);
+            assert!(auto.image.pixels == cpu.image.pixels);
+        }
+        cpu
+    };
+    let cpu = check_auto(&RequestMemoryBudget::default, 0);
+    let _ = check_auto(&|| forced_1x_budget(&cpu.image), 1);
 }
 
 #[test]
 fn gpu_backend_is_rejected_by_every_entry_point() {
     let (doc, resolved) = stroke_doc();
     let (shaper, assets) = (MockTextShaper::new(), MockAssets::new());
-    let rasterizer = Rasterizer::new(&doc, &resolved, &assets, &shaper, &MockIcons);
+    let r = Rasterizer::new(&doc, &resolved, &assets, &shaper, &MockIcons);
     let opts = RasterOptions {
         backend: RenderBackend::Gpu,
         ..RasterOptions::default()
     };
-    let page = NodeId::new(PAGE);
-
-    let node_err = rasterizer
-        .render_node(&NodeId::new(BOARD), &opts)
-        .expect_err("gpu render_node");
-    let page_err = rasterizer
-        .render_page(&page, &opts)
-        .expect_err("gpu render_page");
-    let mut streamed = 0_usize;
-    let stream_err = rasterizer
-        .render_artboards_streaming(&page, &opts, |_| {
-            streamed += 1;
-            Ok(())
-        })
-        .expect_err("gpu render_artboards_streaming");
-    for err in [node_err, page_err, stream_err] {
-        assert!(matches!(err, DesignError::UnsupportedFeature(_)), "{err:?}");
+    let (board, page, mut streamed) = (NodeId::new(BOARD), NodeId::new(PAGE), 0_usize);
+    let n = r.render_node(&board, &opts);
+    let p = r.render_page(&page, &opts);
+    let s = r.render_artboards_streaming(&page, &opts, |_| {
+        streamed += 1;
+        Ok(())
+    });
+    #[cfg(not(feature = "gpu"))]
+    {
+        assert!(matches!(n, Err(DesignError::UnsupportedFeature(_))));
+        assert!(matches!(p, Err(DesignError::UnsupportedFeature(_))));
+        assert!(matches!(s, Err(DesignError::UnsupportedFeature(_))));
+        assert_eq!((streamed, opts.budget.peak_bytes()), (0, 0));
     }
-    assert_eq!(streamed, 0);
-    assert_eq!(opts.budget.peak_bytes(), 0);
+    #[cfg(feature = "gpu")]
+    {
+        assert_eq!(
+            n.expect("gpu node").backend_used,
+            ResolvedRenderBackend::Gpu
+        );
+        assert_eq!(
+            p.expect("gpu page").backend_used,
+            ResolvedRenderBackend::Gpu
+        );
+        s.expect("gpu stream");
+        assert_eq!(streamed, 1);
+    }
 }
 
 fn assert_near(label: &str, got: [u8; 4], want: [u8; 4]) {

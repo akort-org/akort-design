@@ -1,0 +1,592 @@
+//! Draws into the current frame; each `draw_*` charges its work, calls `ensure_clips_synced`, and acquires and uploads everything before opening a pass.
+
+use std::sync::Arc;
+
+use tiny_skia::{LineJoin, PathStroker, Rect, Transform};
+use wgpu::BindingResource as Binding;
+
+use self::coverage::{
+    CachedBoolean, boolean_coverage, canvas_path_bounds, copy_coverage, rasterize_path,
+    stroke_coverage,
+};
+use self::encode::{Cover, CoverInputs, Fan, PixelRect, bind, msaa_texels, view, white_uniform};
+use self::paint::{ReadyPaint, fetch_image, rect_path, resolve_paint};
+use super::device::PooledTexture;
+use super::flatten::FlattenedPath;
+use super::pack::{
+    PAINT_BLEND_SHIFT, PAINT_FLAG_MASK, PAINT_FLAG_NEAREST, PAINT_KIND_IMAGE, PaintUniform,
+    blend_mode_id,
+};
+use super::replay::path_data;
+use super::replay_state::{ActiveClip, GpuCost, GpuReplaySession, stroke_res_scale};
+use crate::error::DesignResult;
+use crate::ir::{BlendMode, CapabilityDiagnostic, StrokeAlign, Transform2D};
+use crate::limits::{MemoryReservation, RequestMemoryBudget};
+use crate::raster::display_list::{
+    BooleanId, DisplayList, EffectSource, PathData, PathFillRule, PathId, ResolvedPaint,
+    StrokeSpec, build_skia_stroke_from_spec,
+};
+use crate::raster::paint::{dash_and_stroke_budgeted, dash_path_budgeted, is_custom_blend_mode};
+use crate::raster::transforms::skia_to_transform2d;
+use crate::raster::{push_diagnostic_dedup_into, transform2d_to_skia};
+
+mod coverage;
+mod encode;
+mod paint;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests;
+
+/// Private state of the draw lane for one replay.
+#[derive(Debug, Default)]
+pub struct DrawState {
+    /// The latest Boolean, because its fills, strokes and shadows follow each other.
+    boolean: Option<CachedBoolean>,
+}
+
+/// How a shape is painted; `transform` maps node-local units into the scene, not the canvas.
+#[derive(Debug, Clone, Copy)]
+pub struct DrawPaint<'c> {
+    pub transform: Transform2D,
+    pub node_size: [f32; 2],
+    pub paint: &'c ResolvedPaint,
+    pub blend_mode: BlendMode,
+    pub opacity: f32,
+}
+
+/// Base path and stroke style; `fill_rule` belongs to the base path and drives the align clip.
+#[derive(Debug, Clone, Copy)]
+pub struct PathStroke<'c> {
+    pub path: PathId,
+    pub fill_rule: PathFillRule,
+    pub stroke: &'c StrokeSpec,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BooleanStroke {
+    pub weight: f32,
+    pub align: StrokeAlign,
+}
+
+/// Pixel rectangle of the current frame; it may reach outside the frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MaskRegion {
+    pub origin: [i32; 2],
+    pub size: [u32; 2],
+}
+
+/// What a paint fills, in frame pixels.
+#[derive(Clone, Copy)]
+enum Shape<'s> {
+    Path(&'s FlattenedPath),
+    /// Frame-aligned coverage whose texels are valid only inside `area`.
+    Mask {
+        texture: &'s PooledTexture,
+        area: PixelRect,
+    },
+}
+
+/// Draws under one more clip, which is gone again afterwards.
+fn with_clip(
+    session: &mut GpuReplaySession<'_>,
+    clip: FlattenedPath,
+    inverted: bool,
+    draw: impl FnOnce(&mut GpuReplaySession<'_>) -> DesignResult<()>,
+) -> DesignResult<()> {
+    session.push_clip(Arc::new(clip), inverted)?;
+    let drawn = draw(session);
+    session.pop_clip()?;
+    drawn
+}
+
+/// Paints `shape` under the active clips; a shape outside the frame costs nothing.
+fn paint_shape(
+    session: &mut GpuReplaySession<'_>,
+    shape: Shape<'_>,
+    paint: &ReadyPaint,
+    blend_mode: BlendMode,
+) -> DesignResult<()> {
+    let area = match shape {
+        Shape::Path(flat) => PixelRect::touching(flat.cover_bbox),
+        Shape::Mask { area, .. } => area,
+    };
+    if area.is_empty() {
+        return Ok(());
+    }
+    let Some(fit_area) = &paint.fit_area else {
+        return cover_shape(session, shape, area, paint, blend_mode);
+    };
+    let clip = session.flatten(fit_area, PathFillRule::NonZero, &paint.canvas_ts)?;
+    with_clip(session, clip, false, |s| {
+        cover_shape(s, shape, area, paint, blend_mode)
+    })
+}
+
+fn cover_shape(
+    session: &mut GpuReplaySession<'_>,
+    shape: Shape<'_>,
+    area: PixelRect,
+    paint: &ReadyPaint,
+    blend_mode: BlendMode,
+) -> DesignResult<()> {
+    session.ensure_clips_synced()?;
+    let size = session.current_frame()?.size;
+    let mut uniform = paint.uniform;
+    uniform.viewport_size = size.map(|side| side as f32);
+    let blends = !matches!(blend_mode, BlendMode::PassThrough | BlendMode::Normal);
+    if blends {
+        uniform.flags |= blend_mode_id(blend_mode) << PAINT_BLEND_SHIFT;
+    }
+    let (flat, mask) = match shape {
+        Shape::Path(flat) => {
+            session.charge_flattened_draw(flat, 1)?;
+            (Some(flat), None)
+        }
+        Shape::Mask { texture, .. } => {
+            session.charge(GpuCost::new(1, msaa_texels(area.size())))?;
+            uniform.flags |= PAINT_FLAG_MASK;
+            (None, Some(texture))
+        }
+    };
+
+    let uniform = session.upload_paint_uniform(&uniform)?;
+    let quad = session.upload_vertices(&area.quad())?;
+    let (mut fan, mut winding) = (None, None);
+    if let Some(flat) = flat {
+        let vertices = session.upload_vertices(flat.vertices())?;
+        let ready = Fan::new(session, flat, Some(vertices), uniform.clone())?;
+        winding = ready.winding(session, size)?;
+        fan = Some(ready);
+    }
+    let backdrop = if blends {
+        Some(session.copy_backdrop_msaa()?)
+    } else {
+        None
+    };
+
+    let pipes = session.pipes;
+    let backdrop_group = backdrop.as_ref().map(|backdrop| {
+        let snapshot = view(backdrop);
+        let resources = [&snapshot, &pipes.dummies.dummy_rgba_1x].map(Binding::TextureView);
+        bind(session, &pipes.layouts.blend_bg2_bgl, &resources)
+    });
+    let inputs = CoverInputs {
+        stops: paint.stops.as_ref(),
+        image: paint.image.as_deref(),
+        mask,
+        winding: winding.as_ref(),
+    };
+    let cover = Cover::new(session, quad, uniform, inputs)?;
+    let stencil_fan = fan.as_ref().filter(|_| winding.is_none());
+    let pipelines = match (blends, mask.is_some(), winding.is_some()) {
+        (false, true, _) => &pipes.cover_src_over_mask_4x,
+        (false, false, true) => &pipes.cover_src_over_hw_4x,
+        (false, false, false) => &pipes.cover_src_over_stencil_4x,
+        (true, true, _) => &pipes.cover_blend_mask_4x,
+        (true, false, true) => &pipes.cover_blend_hw_4x,
+        (true, false, false) => &pipes.cover_blend_stencil_4x,
+    };
+    let pipeline = pipelines.select(session.has_active_clip());
+    let mut pass = session.begin_frame_pass("cover")?;
+    if let Some(fan) = stencil_fan {
+        fan.stencil(
+            &mut pass,
+            &pipes.stencil_nonzero_4x,
+            &pipes.stencil_evenodd_4x,
+        );
+    }
+    cover.draw(&mut pass, pipeline, backdrop_group.as_ref());
+    Ok(())
+}
+
+fn fill_path(
+    session: &mut GpuReplaySession<'_>,
+    path: &PathData,
+    fill_rule: PathFillRule,
+    paint: &ReadyPaint,
+    blend_mode: BlendMode,
+) -> DesignResult<()> {
+    let flat = session.flatten(path, fill_rule, &paint.canvas_ts)?;
+    paint_shape(session, Shape::Path(&flat), paint, blend_mode)
+}
+
+/// Records the clip's fan and fullscreen depth mark into the current frame; must NOT charge `work`, because `ensure_clips_synced` already did.
+pub fn encode_clip_mark(session: &mut GpuReplaySession<'_>, clip: &ActiveClip) -> DesignResult<()> {
+    let size = session.current_frame()?.size;
+    let uniform = session.upload_paint_uniform(&white_uniform(size))?;
+    let fan = Fan::new(session, &clip.flat, clip.vertices.clone(), uniform)?;
+    let winding = fan.winding(session, size)?;
+
+    let pipes = session.pipes;
+    let winding_group = winding.as_ref().map(|winding| {
+        let accumulated = view(winding);
+        let resources = [&accumulated, &pipes.dummies.dummy_msaa_4x_rg16f];
+        let resources = resources.map(Binding::TextureView);
+        bind(session, &pipes.layouts.stencil_bg1_winding_bgl, &resources)
+    });
+    let mark = match (clip.inverted, winding_group.is_some()) {
+        (false, false) => &pipes.depth_clip_normal_8bit_4x,
+        (true, false) => &pipes.depth_clip_inverted_8bit_4x,
+        (false, true) => &pipes.depth_clip_normal_hw_4x,
+        (true, true) => &pipes.depth_clip_inverted_hw_4x,
+    };
+    let mut pass = session.begin_frame_pass("clip-mark")?;
+    if winding_group.is_none() {
+        fan.stencil(
+            &mut pass,
+            &pipes.stencil_nonzero_4x,
+            &pipes.stencil_evenodd_4x,
+        );
+    }
+    fan.fullscreen(&mut pass, mark, winding_group.as_ref());
+    Ok(())
+}
+
+/// Fills `path`, which the dispatcher has checked to exist.
+pub fn draw_fill_path(
+    session: &mut GpuReplaySession<'_>,
+    _draw: &mut DrawState,
+    dl: &DisplayList,
+    path: PathId,
+    fill_rule: PathFillRule,
+    paint: DrawPaint<'_>,
+) -> DesignResult<()> {
+    let path = path_data(dl, path)?;
+    if path.is_empty() {
+        return Ok(());
+    }
+    match resolve_paint(session, dl, &paint)? {
+        Some(ready) => fill_path(session, path, fill_rule, &ready, paint.blend_mode),
+        None => Ok(()),
+    }
+}
+
+/// Strokes a path that the dispatcher has checked to exist; `cmd_idx` keys `expanded_stroke`.
+pub fn draw_stroke_path(
+    session: &mut GpuReplaySession<'_>,
+    _draw: &mut DrawState,
+    dl: &DisplayList,
+    cmd_idx: usize,
+    stroke: PathStroke<'_>,
+    paint: DrawPaint<'_>,
+) -> DesignResult<()> {
+    let base = path_data(dl, stroke.path)?;
+    if paint.opacity <= 0.0 || base.is_empty() {
+        return Ok(());
+    }
+    // As on the CPU, a missing image is reported even when the stroke has no outline.
+    if let ResolvedPaint::Image {
+        asset_hash,
+        node_id,
+        ..
+    } = paint.paint
+    {
+        fetch_image(session, asset_hash, node_id)?;
+    }
+    let (spec, blend_mode) = (stroke.stroke, paint.blend_mode);
+    let canvas_ts = session.canvas_ts(paint.transform)?;
+    let shaded = matches!(
+        paint.paint,
+        ResolvedPaint::Solid(_)
+            | ResolvedPaint::LinearGradient { .. }
+            | ResolvedPaint::RadialGradient { .. }
+    );
+    if spec.svg_hairline_compat
+        && shaded
+        && !is_custom_blend_mode(blend_mode)
+        && let Some(coverage) = hairline_coverage(spec.weight, canvas_ts)
+    {
+        return draw_hairline(session, dl, base, spec, coverage, &paint);
+    }
+
+    let res_scale = stroke_res_scale(canvas_ts);
+    let Some(expanded) =
+        session.expanded_stroke(cmd_idx, base, paint.node_size, spec, res_scale)?
+    else {
+        return Ok(());
+    };
+    let Some(ready) = resolve_paint(session, dl, &paint)? else {
+        return Ok(());
+    };
+    let outline = session.flatten(&expanded.stroke_path, expanded.fill_rule, &canvas_ts)?;
+    let shape = Shape::Path(&outline);
+    match expanded.align_clip_inverted {
+        None => paint_shape(session, shape, &ready, blend_mode)?,
+        // Off-frame outlines skip the clip, because its mark and rebuild are fullscreen passes.
+        Some(_) if PixelRect::touching(outline.cover_bbox).is_empty() => {}
+        Some(inverted) => {
+            let clip = session.flatten(base, stroke.fill_rule, &canvas_ts)?;
+            with_clip(session, clip, inverted, |s| {
+                paint_shape(s, shape, &ready, blend_mode)
+            })?;
+        }
+    }
+    match &expanded.arrow_caps_path {
+        Some(caps) => fill_path(session, caps, PathFillRule::NonZero, &ready, blend_mode),
+        None => Ok(()),
+    }
+}
+
+/// Opacity of the 1px line tiny-skia draws for a stroke of at most one pixel; `None` for wider ones.
+fn hairline_coverage(width: f32, canvas_ts: Transform2D) -> Option<f32> {
+    if !width.is_finite() || width < 0.0 {
+        return None;
+    }
+    if width == 0.0 {
+        return Some(1.0);
+    }
+    let length = |x: f32, y: f32| {
+        let (x, y) = ((x * width).abs(), (y * width).abs());
+        x.max(y) + x.min(y) * 0.5
+    };
+    let (across, down) = (
+        length(canvas_ts.m00, canvas_ts.m10),
+        length(canvas_ts.m01, canvas_ts.m11),
+    );
+    (across <= 1.0 && down <= 1.0).then_some((across + down) * 0.5)
+}
+
+fn draw_hairline(
+    session: &mut GpuReplaySession<'_>,
+    dl: &DisplayList,
+    base: &PathData,
+    spec: &StrokeSpec,
+    coverage: f32,
+    paint: &DrawPaint<'_>,
+) -> DesignResult<()> {
+    let Some(mut ready) = resolve_paint(session, dl, paint)? else {
+        return Ok(());
+    };
+    // tiny-skia fades only source-over hairlines, in steps of 1/256; other blend modes stay opaque.
+    if coverage < 1.0 && matches!(paint.blend_mode, BlendMode::PassThrough | BlendMode::Normal) {
+        let alpha = (255 * (coverage * 256.0) as i32) >> 8;
+        ready.uniform.opacity *= alpha as f32 / 255.0;
+    }
+    let canvas = transform2d_to_skia(ready.canvas_ts);
+    let outline = session.with_reclaim(|s| hairline_outline(base, spec, canvas, s.budget))?;
+    let Some((outline, _res)) = outline else {
+        return Ok(());
+    };
+    let flat = session.flatten(&outline, PathFillRule::NonZero, &Transform2D::identity())?;
+    paint_shape(session, Shape::Path(&flat), &ready, paint.blend_mode)
+}
+
+/// Outline of a line one frame pixel wide, already in frame pixels and dashed like the CPU's.
+fn hairline_outline(
+    base: &PathData,
+    spec: &StrokeSpec,
+    canvas: Transform,
+    budget: &RequestMemoryBudget,
+) -> DesignResult<Option<(PathData, MemoryReservation)>> {
+    let Some(path) = base.to_tiny_skia_path() else {
+        return Ok(None);
+    };
+    let mut stroke = build_skia_stroke_from_spec(spec, 1.0);
+    // Hairlines have no joins, and a miter would add spikes.
+    stroke.line_join = LineJoin::Bevel;
+    let (path, _dash_res) = match stroke.dash.take() {
+        Some(dash) => {
+            let scale = PathStroker::compute_resolution_scale(&canvas);
+            let dashed = dash_path_budgeted(&path, &spec.dash_pattern, &dash, scale, budget)?;
+            let Some((dashed, res, _)) = dashed else {
+                return Ok(None);
+            };
+            (dashed, Some(res))
+        }
+        None => (path, None),
+    };
+    let Some(path) = path.transform(canvas) else {
+        return Ok(None);
+    };
+    let outline = dash_and_stroke_budgeted(&path, &[], &mut stroke, 1.0, budget)?;
+    Ok(outline.map(|(outline, res)| (PathData::from_tiny_skia_path(&outline), res)))
+}
+
+/// Only the root expression is checked to exist; the CPU's paint rect always contains the coverage, so `_cmd_idx` is not needed to size it.
+pub fn draw_fill_boolean(
+    session: &mut GpuReplaySession<'_>,
+    draw: &mut DrawState,
+    dl: &DisplayList,
+    _cmd_idx: usize,
+    id: BooleanId,
+    paint: DrawPaint<'_>,
+) -> DesignResult<()> {
+    draw_boolean(session, draw, dl, id, None, paint)
+}
+
+/// Same contract as [`draw_fill_boolean`].
+pub fn draw_stroke_boolean(
+    session: &mut GpuReplaySession<'_>,
+    draw: &mut DrawState,
+    dl: &DisplayList,
+    _cmd_idx: usize,
+    id: BooleanId,
+    stroke: BooleanStroke,
+    paint: DrawPaint<'_>,
+) -> DesignResult<()> {
+    if !stroke.weight.is_finite() || stroke.weight <= 0.0 {
+        return Ok(());
+    }
+    draw_boolean(session, draw, dl, id, Some(stroke), paint)
+}
+
+fn draw_boolean(
+    session: &mut GpuReplaySession<'_>,
+    draw: &mut DrawState,
+    dl: &DisplayList,
+    id: BooleanId,
+    stroke: Option<BooleanStroke>,
+    paint: DrawPaint<'_>,
+) -> DesignResult<()> {
+    // The CPU fills a node-local rect through the mask, and a singular transform flattens that rect.
+    let canvas = transform2d_to_skia(session.canvas_ts(paint.transform)?);
+    if paint.opacity <= 0.0 || canvas.invert().is_none() {
+        return Ok(());
+    }
+    let Some(filled) = boolean_coverage(session, draw, dl, id)? else {
+        return Ok(());
+    };
+    let stroked = match stroke {
+        Some(stroke) => Some(stroke_coverage(session, filled, stroke)?),
+        None => None,
+    };
+    let coverage = stroked.as_ref().unwrap_or(filled);
+    let Some(ready) = resolve_paint(session, dl, &paint)? else {
+        return Ok(());
+    };
+    let frame = PixelRect::of_frame(session.current_frame()?.size);
+    // The rest of the texture may stay stale, because the cover never leaves the copied pixels.
+    let Some(texture) = copy_coverage(session, coverage, frame, [0; 2], false)? else {
+        return Ok(());
+    };
+    let shape = Shape::Mask {
+        texture: &texture,
+        area: coverage.bounds.intersect(frame),
+    };
+    paint_shape(session, shape, &ready, paint.blend_mode)
+}
+
+/// Draws an icon of `svg_size` user units scaled to `node_size`; `transform` maps into the scene.
+pub fn draw_svg_icon(
+    session: &mut GpuReplaySession<'_>,
+    _draw: &mut DrawState,
+    tinted_svg: &str,
+    transform: Transform2D,
+    svg_size: [f32; 2],
+    node_size: [f32; 2],
+) -> DesignResult<()> {
+    let canvas_ts = session.canvas_ts(transform)?;
+    let canvas = transform2d_to_skia(canvas_ts);
+    let node_size = node_size.map(|side| side.max(1.0));
+    let area = Rect::from_xywh(0.0, 0.0, node_size[0], node_size[1]);
+    let (Some(inverse), Some(area)) = (canvas.invert(), area) else {
+        return Ok(());
+    };
+    // One texel per frame pixel; the slack absorbs rounding above a whole number.
+    let stretch = [canvas.sx.hypot(canvas.ky), canvas.kx.hypot(canvas.sy)];
+    let wanted = [0, 1].map(|axis: usize| (node_size[axis] * stretch[axis] - 0.01).ceil());
+    let max_side = session.ctx.limits.max_texture_dimension_2d as f32;
+    if wanted.iter().any(|side| *side > max_side) {
+        let [width, height] = wanted;
+        let diagnostic = CapabilityDiagnostic {
+            code: "GpuSvgIconDownscaled".to_owned(),
+            node_id: None,
+            message: format!(
+                "an SVG icon of {width}x{height} px was rasterized at the {max_side} px texture limit"
+            ),
+        };
+        push_diagnostic_dedup_into(session.diagnostics, diagnostic);
+    }
+    let image_size = wanted.map(|side| side.clamp(1.0, max_side));
+    let px_size = (image_size[0] as u32, image_size[1] as u32);
+    let image = session.with_reclaim(|s| {
+        s.images.svg_icon(
+            s.ctx,
+            s.budget,
+            tinted_svg,
+            svg_size,
+            px_size,
+            s.diagnostics,
+        )
+    })?;
+    session.retain_image(Arc::clone(&image));
+
+    // Fractional offsets stay bilinear, which is how the CPU's vector edges fall on the pixel grid.
+    let to_canvas = canvas.pre_scale(node_size[0] / image_size[0], node_size[1] / image_size[1]);
+    let aligned = !to_canvas.has_scale()
+        && !to_canvas.has_skew()
+        && to_canvas.tx.fract() == 0.0
+        && to_canvas.ty.fract() == 0.0;
+    let ready = ReadyPaint {
+        uniform: PaintUniform {
+            inv_ts: skia_to_transform2d(inverse),
+            node_size,
+            paint_kind: PAINT_KIND_IMAGE,
+            flags: if aligned { PAINT_FLAG_NEAREST } else { 0 },
+            image_size,
+            ..white_uniform([1; 2])
+        },
+        canvas_ts,
+        stops: None,
+        image: Some(image),
+        fit_area: None,
+    };
+    let (quad, rule) = (rect_path(area), PathFillRule::NonZero);
+    fill_path(session, &quad, rule, &ready, BlendMode::Normal)
+}
+
+/// Unclipped `[x0, y0, x1, y1]` of `source` in current-frame pixels, or `None` without coverage; charges any work it encodes.
+pub fn source_canvas_bounds(
+    session: &mut GpuReplaySession<'_>,
+    draw: &mut DrawState,
+    dl: &DisplayList,
+    source: &EffectSource,
+) -> DesignResult<Option<[f32; 4]>> {
+    match *source {
+        EffectSource::Path {
+            path, transform, ..
+        } => {
+            let canvas_ts = session.canvas_ts(transform)?;
+            Ok(canvas_path_bounds(path_data(dl, path)?, canvas_ts))
+        }
+        EffectSource::Boolean(id) => {
+            let coverage = boolean_coverage(session, draw, dl, id)?;
+            Ok(coverage.map(|coverage| {
+                let PixelRect { min, max } = coverage.bounds;
+                [min[0], min[1], max[0], max[1]].map(|v| v as f32)
+            }))
+        }
+    }
+}
+
+/// Unclipped 1x `R8Unorm` coverage of `region`, with `source` moved by `offset` pixels, which Booleans round to whole ones; charges its work, never syncs clips or touches the current frame, `None` when empty.
+pub fn rasterize_source_alpha_mask(
+    session: &mut GpuReplaySession<'_>,
+    draw: &mut DrawState,
+    dl: &DisplayList,
+    source: &EffectSource,
+    region: MaskRegion,
+    offset: [f32; 2],
+) -> DesignResult<Option<PooledTexture>> {
+    match *source {
+        EffectSource::Path {
+            path,
+            fill_rule,
+            transform,
+        } => {
+            let path = path_data(dl, path)?;
+            let canvas_ts = session.canvas_ts(transform)?;
+            let shift = [0, 1].map(|axis: usize| {
+                (f64::from(offset[axis]) - f64::from(region.origin[axis])) as f32
+            });
+            rasterize_path(session, path, fill_rule, canvas_ts, shift, region.size)
+        }
+        EffectSource::Boolean(id) => {
+            let Some(coverage) = boolean_coverage(session, draw, dl, id)? else {
+                return Ok(None);
+            };
+            let offset = offset.map(|v| v.round() as i32);
+            let target = PixelRect::of_region(region);
+            copy_coverage(session, coverage, target, offset, true)
+        }
+    }
+}

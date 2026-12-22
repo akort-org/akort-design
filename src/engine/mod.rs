@@ -61,7 +61,7 @@ use crate::text_icons::{CosmicTextShaper, LucideIconResolver};
 use crate::variables::merge_theme_overlays_for_doc;
 use crate::variables::resolve::resolve_view_bindings_with_diagnostics;
 
-use filter::resolve_target_node_id;
+pub(crate) use filter::resolve_target_node_id;
 
 const DIGEST_IGNORE_DIRS: &[&str] = &[".akort", ".git", "target", "node_modules"];
 const SSIM_CHECK_DISABLED: f64 = -1.0;
@@ -444,56 +444,7 @@ impl DesignEngine {
         viewport: Option<&ViewportSpec>,
         limits: &DesignLimits,
     ) -> DesignResult<ResolvedView> {
-        let limits = limits.clamped_to_hard_ceilings();
-        validate_tree_with_limits(doc, &limits)?;
-
-        let mut instances = BTreeMap::new();
-        let mut diagnostics = Vec::new();
-        for page in &doc.pages {
-            let (expanded, page_diags) =
-                expand_scene_with_limits_and_diagnostics(doc, &page.id, &limits)?;
-            instances.extend(expanded);
-            extend_diagnostics_dedup(&mut diagnostics, page_diags);
-        }
-
-        let (tokens, bindings, binding_diags) =
-            resolve_view_bindings_with_diagnostics(doc, &instances, overlay)?;
-        extend_diagnostics_dedup(&mut diagnostics, binding_diags);
-        let active_modes = tokens.active_modes.clone();
-
-        let mut resolved = ResolvedView {
-            active_modes,
-            viewport: viewport.cloned(),
-            tokens,
-            bindings,
-            instances,
-            layout: BTreeMap::new(),
-            world_transforms: BTreeMap::new(),
-            diagnostics,
-        };
-
-        let layout_engine = TaffyLayoutEngine;
-        for page in &doc.pages {
-            let page_layout = layout_engine.compute_layout_with_limits(
-                doc,
-                &page.id,
-                &resolved,
-                &self.shaper,
-                &limits,
-            )?;
-            let page_transforms = compute_world_transforms_with_limits(
-                doc,
-                &page.id,
-                &resolved,
-                &page_layout,
-                &limits,
-            )?;
-            resolved.layout.extend(page_layout);
-            resolved.world_transforms.extend(page_transforms);
-        }
-
-        resolved.normalize();
-        Ok(resolved)
+        resolve_document_view(doc, overlay, viewport, &self.shaper, limits)
     }
 
     pub fn recover_transactions(&self) -> DesignResult<RecoveryReport> {
@@ -548,6 +499,56 @@ impl DesignEngine {
         *watcher = next_watcher;
         Ok(tick_result)
     }
+}
+
+/// Resolves instances, bindings, layout and transforms without a workspace, so wasm can share it.
+pub(crate) fn resolve_document_view(
+    doc: &AkDesignDocument,
+    overlay: Option<&ThemeOverlay>,
+    viewport: Option<&ViewportSpec>,
+    shaper: &CosmicTextShaper,
+    limits: &DesignLimits,
+) -> DesignResult<ResolvedView> {
+    let limits = limits.clamped_to_hard_ceilings();
+    validate_tree_with_limits(doc, &limits)?;
+
+    let mut instances = BTreeMap::new();
+    let mut diagnostics = Vec::new();
+    for page in &doc.pages {
+        let (expanded, page_diags) =
+            expand_scene_with_limits_and_diagnostics(doc, &page.id, &limits)?;
+        instances.extend(expanded);
+        extend_diagnostics_dedup(&mut diagnostics, page_diags);
+    }
+
+    let (tokens, bindings, binding_diags) =
+        resolve_view_bindings_with_diagnostics(doc, &instances, overlay)?;
+    extend_diagnostics_dedup(&mut diagnostics, binding_diags);
+    let active_modes = tokens.active_modes.clone();
+
+    let mut resolved = ResolvedView {
+        active_modes,
+        viewport: viewport.cloned(),
+        tokens,
+        bindings,
+        instances,
+        layout: BTreeMap::new(),
+        world_transforms: BTreeMap::new(),
+        diagnostics,
+    };
+
+    let layout_engine = TaffyLayoutEngine;
+    for page in &doc.pages {
+        let page_layout =
+            layout_engine.compute_layout_with_limits(doc, &page.id, &resolved, shaper, &limits)?;
+        let page_transforms =
+            compute_world_transforms_with_limits(doc, &page.id, &resolved, &page_layout, &limits)?;
+        resolved.layout.extend(page_layout);
+        resolved.world_transforms.extend(page_transforms);
+    }
+
+    resolved.normalize();
+    Ok(resolved)
 }
 
 pub(super) fn extend_diagnostics_dedup(

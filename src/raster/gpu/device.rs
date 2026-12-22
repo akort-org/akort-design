@@ -47,16 +47,27 @@ fn software_adapter_diag(info: &wgpu::AdapterInfo) -> Option<CapabilityDiagnosti
     })
 }
 
-/// Creates the wgpu instance, rejecting builds without a backend instead of letting wgpu panic.
+/// Never dropped, because the Vulkan loader can crash while threads create and destroy instances.
+#[cfg(not(target_arch = "wasm32"))]
+static INSTANCE: std::sync::OnceLock<wgpu::Instance> = std::sync::OnceLock::new();
+
+/// Held while a native context is set up, because drivers can crash when threads enumerate adapters at once.
+#[cfg(not(target_arch = "wasm32"))]
+static CONTEXT_SETUP: Mutex<()> = Mutex::new(());
+
+/// Returns the wgpu instance, shared by the whole process on native targets, and rejects builds without a backend instead of letting wgpu panic.
 pub fn create_instance() -> DesignResult<wgpu::Instance> {
     if wgpu::Instance::enabled_backend_features().is_empty() {
         return Err(DesignError::UnsupportedFeature(
             "no wgpu backend is compiled in for this target platform".to_owned(),
         ));
     }
-    Ok(wgpu::Instance::new(
-        wgpu::InstanceDescriptor::new_without_display_handle(),
-    ))
+    let create = || wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    #[cfg(not(target_arch = "wasm32"))]
+    let instance = INSTANCE.get_or_init(create).clone();
+    #[cfg(target_arch = "wasm32")]
+    let instance = create();
+    Ok(instance)
 }
 
 /// Owns the wgpu device, its error state and the VRAM budget shared by all GPU allocations.
@@ -74,12 +85,14 @@ pub struct GpuContext {
 }
 
 impl GpuContext {
+    /// Concurrent native callers must use [`Self::new_headless_blocking`], which serializes the setup.
     pub async fn new_headless_async() -> DesignResult<Self> {
         Self::init(create_instance()?, None).await
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     pub fn new_headless_blocking() -> DesignResult<Self> {
+        let _setup = lock_recovering(&CONTEXT_SETUP);
         futures_executor::block_on(Self::new_headless_async())
     }
 

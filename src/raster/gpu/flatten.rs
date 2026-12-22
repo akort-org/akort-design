@@ -110,6 +110,8 @@ impl FrameFlattenTracker {
 pub struct FlattenedPath {
     /// Tight `[min_x, min_y, max_x, max_y]` of the fans, clamped to the target.
     pub cover_bbox: [f32; 4],
+    /// Rule the fans must be resolved with; `route` alone cannot tell the two apart.
+    pub fill_rule: PathFillRule,
     /// Upper bound on the absolute winding number anywhere in the plane.
     pub max_winding_bound: u32,
     pub route: WindingRoute,
@@ -191,6 +193,7 @@ pub fn flatten_path(
     frame.charge(vertices.len())?;
     Ok(FlattenedPath {
         cover_bbox,
+        fill_rule,
         max_winding_bound,
         route: WindingRoute::select(fill_rule, max_winding_bound, fan_triangles),
         estimated_msaa_sample_ops,

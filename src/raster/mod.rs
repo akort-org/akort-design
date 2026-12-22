@@ -1,5 +1,7 @@
 pub(crate) mod cpu;
 pub mod display_list;
+#[cfg(feature = "gpu")]
+pub mod gpu;
 pub mod paint;
 pub mod pixel_diff;
 pub mod svg_export;

@@ -28,11 +28,11 @@ pub(super) struct PaintGeometry<'p> {
     pub(super) node_size: [f32; 2],
 }
 
-pub(super) type DecodedImage = (Pixmap, MemoryReservation);
+pub(crate) type DecodedImage = (Pixmap, MemoryReservation);
 
 /// Why well-formed input was not decoded; limits and corrupt data are errors instead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ImageRejection {
+pub(crate) enum ImageRejection {
     UnsupportedFormat(ImageFormat),
     UnrecognizedFormat,
     ZeroDimensions,
@@ -165,7 +165,7 @@ impl CpuTinySkiaBackend<'_> {
     }
 
     /// Decodes PNG/JPEG/WebP bytes to premultiplied RGBA; the reservation covers the pixmap.
-    pub(super) fn decode_image(
+    pub(crate) fn decode_image(
         &mut self,
         bytes: &[u8],
         make_cache_room: bool,

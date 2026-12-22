@@ -7,9 +7,17 @@ license = "MIT"
 description = "Standalone pure-Rust headless UI design engine, compiler, linter, VCS toolkit, and read-only Figma MCP server"
 repository = "https://github.com/akort-org/akort-design"
 
+[lib]
+crate-type = ["rlib", "cdylib"]
+
 [[bin]]
 name = "akort-design"
 path = "src/bin/akort_design.rs"
+
+[features]
+default = ["gpu"]
+gpu = ["dep:wgpu", "dep:futures-executor"]
+wasm = ["dep:wasm-bindgen", "dep:wasm-bindgen-futures", "dep:web-sys", "dep:js-sys"]
 
 [lints.rust]
 unsafe_code = "forbid"
@@ -18,11 +26,12 @@ unsafe_code = "forbid"
 taffy = { version = "=0.16.1", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "block_layout"] }
 tiny-skia = { version = "=0.12.0", default-features = false, features = ["std", "simd"] }
 resvg = { version = "=0.50.0", default-features = false }
-usvg = "=0.50.0"
+usvg = { version = "=0.50.0", default-features = false, features = ["text"] }
 roxmltree = "0.21"
 svgtypes = "0.16"
 kurbo = "0.13"
-cosmic-text = "0.19"
+cosmic-text = { version = "0.19", default-features = false, features = ["std", "swash"] }
+wgpu = { version = "31.0.1", optional = true, default-features = false, features = ["std", "vulkan", "metal", "dx12", "wgsl", "webgpu"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 png = "0.18"
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
@@ -37,6 +46,17 @@ regex = "1.13"
 sha2 = "0.11"
 hex = "0.4"
 base64 = "0.22"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+cosmic-text = { version = "0.19", default-features = false, features = ["fontconfig"] }
+futures-executor = { version = "0.3", optional = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+cosmic-text = { version = "0.19", default-features = false, features = ["wasm-web"] }
+wasm-bindgen = { version = "0.2", optional = true }
+wasm-bindgen-futures = { version = "0.4", optional = true }
+js-sys = { version = "0.3", optional = true }
+web-sys = { version = "0.3", optional = true, features = ["HtmlCanvasElement", "OffscreenCanvas"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1", features = ["fs"] }

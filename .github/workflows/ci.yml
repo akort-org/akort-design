@@ -46,12 +46,20 @@ jobs:
       - name: Run tests
         run: cargo test --locked
 
+      - name: Check CPU-only build
+        run: cargo check --locked --no-default-features
+
+      - name: Run CPU-only library tests
+        run: cargo test --locked --no-default-features --lib
+
       - name: Verify oracle fixtures
         run: OPENPENCIL_FONT_DIRS="$PWD/assets/fonts" node scripts/gen-oracle-fixtures.mjs --verify
 
       - name: Verify zero native C/*-sys build scripts in dependency graph
         run: |
-          cargo metadata --locked --format-version 1 | python3 -c '
+          set -euo pipefail
+          for triple in x86_64-unknown-linux-gnu x86_64-apple-darwin aarch64-apple-darwin x86_64-pc-windows-msvc; do
+          cargo metadata --locked --no-default-features --filter-platform "$triple" --format-version 1 | python3 -c '
           import json, sys
           meta = json.load(sys.stdin)
           native_links = sorted(p["name"] for p in meta["packages"] if p.get("links"))
@@ -65,7 +73,8 @@ jobs:
               and any("custom-build" in t.get("kind", []) for t in p.get("targets", []))
           )
           if native_links or native_build_tools or sys_with_build:
-              print("ERROR: forbidden native/C build deps:", native_links, native_build_tools, sys_with_build, file=sys.stderr)
+              print("ERROR: forbidden native/C build deps:", sys.argv[1], native_links, native_build_tools, sys_with_build, file=sys.stderr)
               sys.exit(1)
-          print("OK: zero C/native *-sys build scripts across", len(meta["packages"]), "packages")
-          '
+          print("OK: zero C/native *-sys build scripts across", len(meta["packages"]), "packages for", sys.argv[1])
+          ' "$triple"
+          done

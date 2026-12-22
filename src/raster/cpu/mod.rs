@@ -4,6 +4,9 @@ mod images;
 mod replay;
 mod svg_images;
 
+#[cfg(feature = "gpu")]
+pub(crate) use images::{DecodedImage, ImageRejection};
+
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 

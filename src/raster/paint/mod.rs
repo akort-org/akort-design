@@ -4,7 +4,7 @@ mod strokes;
 
 use tiny_skia::{
     BlendMode as SkiaBlendMode, Color, ColorU8, FillRule, Mask, Path, PathSegment, Pixmap, Point,
-    PremultipliedColorU8, Stroke as SkiaStroke, Transform,
+    PremultipliedColorU8, Stroke as SkiaStroke, StrokeDash, Transform,
 };
 
 pub use filters::{
@@ -125,6 +125,98 @@ fn estimate_path_upper_length_and_count(path: &Path) -> (f64, usize) {
     (total_len, seg_count)
 }
 
+pub(crate) fn dash_path_budgeted(
+    path: &Path,
+    dash_pattern: &[f32],
+    dash: &StrokeDash,
+    res_scale: f32,
+    budget: &RequestMemoryBudget,
+) -> DesignResult<Option<(Path, MemoryReservation, usize)>> {
+    let (total_len, seg_count) = estimate_path_upper_length_and_count(path);
+    if seg_count == 0 {
+        return Ok(None);
+    }
+    if !total_len.is_finite() {
+        return Err(DesignError::LimitExceeded {
+            limit: "stroke_dash_segments",
+            actual: u64::MAX,
+            max: MAX_STROKE_DASH_REPEATS as u64,
+        });
+    }
+    if total_len <= 1e-6 {
+        return Ok(None);
+    }
+    let finite_pattern: Vec<f64> = dash_pattern
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map(f64::from)
+        .collect();
+    let raw_period: f64 = finite_pattern.iter().copied().sum();
+    let is_odd = finite_pattern.len() & 1 == 1;
+    let cycle_entries = if is_odd {
+        finite_pattern.len().saturating_mul(2)
+    } else {
+        finite_pattern.len()
+    };
+    let dash_period = if is_odd { raw_period * 2.0 } else { raw_period };
+    if !dash_period.is_finite() || dash_period <= 0.0 {
+        return Err(DesignError::LimitExceeded {
+            limit: "stroke_dash_segments",
+            actual: u64::MAX,
+            max: MAX_STROKE_DASH_REPEATS as u64,
+        });
+    }
+    let repeat_count = (total_len / dash_period).ceil();
+    if !repeat_count.is_finite() || repeat_count > MAX_STROKE_DASH_REPEATS {
+        return Err(DesignError::LimitExceeded {
+            limit: "stroke_dash_segments",
+            actual: if repeat_count.is_finite() && repeat_count >= 0.0 {
+                repeat_count as u64
+            } else {
+                u64::MAX
+            },
+            max: MAX_STROKE_DASH_REPEATS as u64,
+        });
+    }
+    let overflow_err = || DesignError::LimitExceeded {
+        limit: "MAX_PEAK_REQUEST_BYTES",
+        actual: u64::MAX,
+        max: budget.limit_bytes() as u64,
+    };
+    let est_segments = (repeat_count as usize)
+        .checked_mul(cycle_entries.max(1))
+        .and_then(|n| n.checked_add(seg_count))
+        .ok_or_else(overflow_err)?;
+    let dash_est_bytes = est_segments
+        .checked_mul(STROKE_SEGMENT_EST_BYTES)
+        .ok_or_else(overflow_err)?;
+    let mut dash_scratch_res = budget.try_reserve(dash_est_bytes)?;
+
+    let Some(dashed_path) = path.dash(dash, res_scale) else {
+        return Err(DesignError::LimitExceeded {
+            limit: "stroke_dash_expansion",
+            actual: est_segments as u64,
+            max: budget.limit_bytes() as u64,
+        });
+    };
+    let actual_bytes = dashed_path
+        .verbs()
+        .len()
+        .checked_add(
+            dashed_path
+                .points()
+                .len()
+                .checked_mul(std::mem::size_of::<Point>())
+                .ok_or_else(overflow_err)?,
+        )
+        .ok_or_else(overflow_err)?;
+    if actual_bytes > dash_scratch_res.bytes() {
+        dash_scratch_res.resize(actual_bytes)?;
+    }
+    Ok(Some((dashed_path, dash_scratch_res, est_segments)))
+}
+
 pub fn dash_and_stroke_budgeted(
     path: &Path,
     dash_pattern: &[f32],
@@ -132,75 +224,21 @@ pub fn dash_and_stroke_budgeted(
     res_scale: f32,
     budget: &RequestMemoryBudget,
 ) -> DesignResult<Option<(Path, MemoryReservation)>> {
-    let (total_len, seg_count) = estimate_path_upper_length_and_count(path);
+    let (_, seg_count) = estimate_path_upper_length_and_count(path);
     if seg_count == 0 {
         return Ok(None);
     }
 
     if let Some(dash) = skia_stroke.dash.take() {
-        if !total_len.is_finite() {
-            return Err(DesignError::LimitExceeded {
-                limit: "stroke_dash_segments",
-                actual: u64::MAX,
-                max: MAX_STROKE_DASH_REPEATS as u64,
-            });
-        }
-        if total_len <= 1e-6 {
+        let Some((dashed_path, dash_scratch_res, est_segments)) =
+            dash_path_budgeted(path, dash_pattern, &dash, res_scale, budget)?
+        else {
             return Ok(None);
-        }
-        let finite_pattern: Vec<f64> = dash_pattern
-            .iter()
-            .copied()
-            .filter(|v| v.is_finite() && *v >= 0.0)
-            .map(f64::from)
-            .collect();
-        let raw_period: f64 = finite_pattern.iter().copied().sum();
-        let is_odd = finite_pattern.len() & 1 == 1;
-        let cycle_entries = if is_odd {
-            finite_pattern.len().saturating_mul(2)
-        } else {
-            finite_pattern.len()
         };
-        let dash_period = if is_odd { raw_period * 2.0 } else { raw_period };
-        if !dash_period.is_finite() || dash_period <= 0.0 {
-            return Err(DesignError::LimitExceeded {
-                limit: "stroke_dash_segments",
-                actual: u64::MAX,
-                max: MAX_STROKE_DASH_REPEATS as u64,
-            });
-        }
-        let repeat_count = (total_len / dash_period).ceil();
-        if !repeat_count.is_finite() || repeat_count > MAX_STROKE_DASH_REPEATS {
-            return Err(DesignError::LimitExceeded {
-                limit: "stroke_dash_segments",
-                actual: if repeat_count.is_finite() && repeat_count >= 0.0 {
-                    repeat_count as u64
-                } else {
-                    u64::MAX
-                },
-                max: MAX_STROKE_DASH_REPEATS as u64,
-            });
-        }
         let overflow_err = || DesignError::LimitExceeded {
             limit: "MAX_PEAK_REQUEST_BYTES",
             actual: u64::MAX,
             max: budget.limit_bytes() as u64,
-        };
-        let est_segments = (repeat_count as usize)
-            .checked_mul(cycle_entries.max(1))
-            .and_then(|n| n.checked_add(seg_count))
-            .ok_or_else(overflow_err)?;
-        let dash_est_bytes = est_segments
-            .checked_mul(STROKE_SEGMENT_EST_BYTES)
-            .ok_or_else(overflow_err)?;
-        let dash_scratch_res = budget.try_reserve(dash_est_bytes)?;
-
-        let Some(dashed_path) = path.dash(&dash, res_scale) else {
-            return Err(DesignError::LimitExceeded {
-                limit: "stroke_dash_expansion",
-                actual: est_segments as u64,
-                max: budget.limit_bytes() as u64,
-            });
         };
         let stroke_est_bytes = dashed_path
             .verbs()

@@ -143,8 +143,8 @@ mod tests {
         BlendMode, BooleanOp, ColorRgba, MaskKind, StrokeAlign, StrokeCap, StrokeJoin,
     };
     use crate::raster::display_list::{
-        BooleanExpr, DisplayListBuilder, PaintCmd, PathData, PathFillRule, PathId, ResolvedPaint,
-        StrokeSpec,
+        BooleanExpr, DisplayListBuilder, PaintCmd, PathData, PathFillRule, PathId, PathVerb,
+        ResolvedPaint, StrokeSpec,
     };
     use tiny_skia::{PathBuilder, Rect};
 
@@ -375,5 +375,46 @@ mod tests {
         assert!(budget.current_bytes() > dl.reserved_bytes());
         drop(backend);
         assert_eq!(budget.current_bytes(), dl.reserved_bytes());
+    }
+
+    #[test]
+    fn dashed_svg_hairline_enforces_request_memory_budget() {
+        let budget = RequestMemoryBudget::new(655_360);
+        let mut builder =
+            DisplayListBuilder::new([0.0, 0.0, 16.0, 16.0], None, budget.clone()).expect("builder");
+        let path = builder
+            .push_path(PathData {
+                verbs: vec![PathVerb::MoveTo, PathVerb::LineTo],
+                points: vec![[0.0, 8.0], [50_000.0, 8.0]],
+                bounds: [0.0, 8.0, 50_000.0, 8.0],
+            })
+            .expect("path");
+        builder
+            .push_cmd(PaintCmd::StrokePath {
+                path,
+                fill_rule: PathFillRule::NonZero,
+                transform: Transform2D::identity(),
+                node_size: [16.0, 16.0],
+                stroke: StrokeSpec {
+                    weight: 0.5,
+                    align: StrokeAlign::Center,
+                    cap: StrokeCap::None,
+                    join: StrokeJoin::Miter,
+                    miter_limit: 4.0,
+                    dash_pattern: vec![0.5, 0.5],
+                    dash_offset: 0.0,
+                    dashed_rrect: None,
+                    open_shape: false,
+                    svg_hairline_compat: true,
+                },
+                paint: RED,
+                blend_mode: BlendMode::Normal,
+                opacity: 1.0,
+            })
+            .expect("stroke cmd");
+        let dl = builder.finish();
+        let mut backend = CpuTinySkiaBackend::new(&NoAssets, budget);
+        let result = replay(&mut backend, &dl, 1, false);
+        assert!(matches!(result, Err(DesignError::LimitExceeded { .. })));
     }
 }

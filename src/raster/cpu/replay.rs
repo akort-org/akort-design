@@ -13,7 +13,7 @@ use crate::raster::display_list::{
 use crate::raster::geometry::build_boolean_paint_rect_path;
 use crate::raster::masks::intersect_mask_in_place;
 use crate::raster::paint::{
-    build_linear_gradient_shader, build_radial_gradient_shader, color_to_skia,
+    build_linear_gradient_shader, build_radial_gradient_shader, color_to_skia, dash_path_budgeted,
     dilate_or_erode_alpha, is_custom_blend_mode, map_blend_mode,
 };
 
@@ -464,23 +464,22 @@ impl CpuTinySkiaBackend<'_> {
             return Ok(true);
         };
         let mut skia_stroke = build_skia_stroke_from_spec(stroke, stroke.weight);
-        if skia_stroke.dash.is_some() {
-            let finite_period: f64 = stroke
-                .dash_pattern
-                .iter()
-                .copied()
-                .filter(|v| v.is_finite() && *v >= 0.0)
-                .map(f64::from)
-                .sum();
-            let b = skia_path.bounds();
-            let approx_len = f64::from(b.width() + b.height()) * (base.verbs.len().max(1) as f64);
-            if !finite_period.is_finite()
-                || finite_period <= 1e-6
-                || (approx_len / finite_period) > 1_000_000.0
-            {
-                return Ok(false);
-            }
-        }
+        let dashed_guard = if let Some(dash) = skia_stroke.dash.take() {
+            let (sx, sy) = ts.get_scale();
+            let res_scale = sx.max(sy).max(1.0);
+            let Some((dashed_path, dash_res, _)) = self.run_with_eviction_retry(|budget| {
+                dash_path_budgeted(&skia_path, &stroke.dash_pattern, &dash, res_scale, budget)
+            })?
+            else {
+                return Ok(true);
+            };
+            Some((dashed_path, dash_res))
+        } else {
+            None
+        };
+        let draw_path = dashed_guard
+            .as_ref()
+            .map_or(&skia_path, |(dashed_path, _)| dashed_path);
         skia_stroke.width = stroke.weight.max(0.0);
         let paint = SkiaPaint {
             shader,
@@ -490,7 +489,8 @@ impl CpuTinySkiaBackend<'_> {
             ..SkiaPaint::default()
         };
         let (target, clip) = surfaces.target_and_clip();
-        target.stroke_path(&skia_path, &paint, &skia_stroke, ts, clip);
+        target.stroke_path(draw_path, &paint, &skia_stroke, ts, clip);
+        drop(dashed_guard);
         Ok(true)
     }
 

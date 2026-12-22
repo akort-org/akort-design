@@ -21,8 +21,6 @@ use super::{
 
 const SANS_FAMILY: &str = "Inter";
 const MONO_FAMILY: &str = "JetBrains Mono";
-// tiny-skia switches to its hairline rasteriser at 1 device px; the margin absorbs transform rounding.
-const HAIRLINE_MAX_WIDTH: f32 = 1.05;
 const MAX_REPORTED_MIME_CHARS: usize = 64;
 
 #[derive(Debug, Default)]
@@ -109,7 +107,7 @@ pub(crate) fn record_icon_node(
     let node_size = [w.max(1.0), h.max(1.0)];
     let scale_to_box = Transform::from_scale(node_size[0] / size[0], node_size[1] / size[1]);
     let full_ts = transform2d_to_skia(world_ts).pre_concat(scale_to_box);
-    if !native || has_hairline_stroke(tree.root(), full_ts) {
+    if !native {
         ctx.builder.push_cmd(PaintCmd::DrawSvgIcon {
             tinted_svg,
             transform: world_ts,
@@ -119,7 +117,7 @@ pub(crate) fn record_icon_node(
         return Ok(());
     }
     // Unclipped icons stay unwrapped because draw_svg_icon only uses a scratch layer when a clip is active.
-    if !ctx.builder.has_active_clip() || count_paint_ops(tree.root()) < 2 {
+    if !ctx.builder.has_active_clip() {
         return record_children(ctx, tree.root(), full_ts, size);
     }
     let root = tree.root();
@@ -142,43 +140,6 @@ pub(crate) fn record_icon_node(
 fn mapped_bounds(rect: Rect, ts: Transform) -> Option<[f32; 4]> {
     rect.transform(ts)
         .map(|r| [r.left(), r.top(), r.right(), r.bottom()])
-}
-
-fn max_axis_scale(ts: Transform) -> f32 {
-    ts.sx.hypot(ts.ky).max(ts.kx.hypot(ts.sy))
-}
-
-fn has_hairline_stroke(group: &usvg::Group, ts: Transform) -> bool {
-    group.children().iter().any(|node| match node {
-        usvg::Node::Group(child) => has_hairline_stroke(child, ts.pre_concat(child.transform())),
-        usvg::Node::Text(text) => {
-            let flattened = text.flattened();
-            has_hairline_stroke(flattened, ts.pre_concat(flattened.transform()))
-        }
-        usvg::Node::Path(path) => {
-            path.is_visible()
-                && path.stroke().is_some_and(|stroke| {
-                    stroke.width().get() * max_axis_scale(ts) <= HAIRLINE_MAX_WIDTH
-                })
-        }
-        usvg::Node::Image(_) => false,
-    })
-}
-
-fn count_paint_ops(group: &usvg::Group) -> usize {
-    group
-        .children()
-        .iter()
-        .map(|node| match node {
-            usvg::Node::Group(child) => count_paint_ops(child),
-            usvg::Node::Text(text) => count_paint_ops(text.flattened()),
-            usvg::Node::Path(path) if path.is_visible() => {
-                usize::from(path.fill().is_some() && has_fill_area(path))
-                    + usize::from(path.stroke().is_some())
-            }
-            usvg::Node::Path(_) | usvg::Node::Image(_) => 0,
-        })
-        .sum()
 }
 
 pub(crate) fn icon_usvg_options() -> usvg::Options<'static> {
@@ -544,6 +505,7 @@ fn native_stroke(stroke: &usvg::Stroke) -> Option<StrokeSpec> {
         dash_offset: stroke.dashoffset(),
         dashed_rrect: None,
         open_shape: false,
+        svg_hairline_compat: true,
     })
 }
 
@@ -806,40 +768,6 @@ mod tests {
             r#"<radialGradient id="g" fx="0.3">STOPS</radialGradient>"#,
         ] {
             assert!(!gradient_rect(gradient), "{gradient}");
-        }
-    }
-
-    #[test]
-    fn strokes_at_hairline_width_route_to_resvg() {
-        let line = |width: &str| {
-            format!(r#"<path d="M2 2L20 9" fill="none" stroke="red" stroke-width="{width}"/>"#)
-        };
-        let hairline = |body: &str, ts| has_hairline_stroke(parse(body).0.root(), ts);
-        let identity = Transform::identity();
-        assert!(hairline(&line("0.5"), identity));
-        assert!(!hairline(&line("2"), identity));
-        assert!(hairline(&line("2"), Transform::from_scale(0.25, 0.25)));
-        assert!(!hairline(&line("2"), Transform::from_scale(0.25, 1.0)));
-        let scaled = format!(r#"<g transform="scale(0.25)">{}</g>"#, line("2"));
-        assert!(hairline(&scaled, identity));
-        let hidden = format!(r#"<g visibility="hidden">{}</g>"#, line("0.5"));
-        assert!(!hairline(&hidden, identity));
-        let text = r#"<text y="12" stroke="red" stroke-width="0.5">A</text>"#;
-        assert!(hairline(text, identity));
-    }
-
-    #[test]
-    fn paint_operations_count_fills_and_strokes_separately() {
-        let rect = r#"<rect width="9" height="9""#;
-        for (body, expected) in [
-            (format!("{rect}/>"), 1),
-            (format!(r#"{rect} stroke="red"/>"#), 2),
-            (format!(r#"{rect} fill="none" stroke="red"/>"#), 1),
-            (format!(r#"{rect} stroke="red" visibility="hidden"/>"#), 0),
-            (r#"<path d="M2 2H20" stroke="red"/>"#.to_owned(), 1),
-            (format!(r#"<g opacity="0.5">{rect}/>{rect}/></g>"#), 2),
-        ] {
-            assert_eq!(count_paint_ops(parse(&body).0.root()), expected, "{body}");
         }
     }
 

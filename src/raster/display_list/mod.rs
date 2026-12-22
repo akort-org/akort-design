@@ -12,7 +12,9 @@ pub use path_data::{
     inset_fill_path_data_for_opaque_inside_stroke, inset_fill_path_for_opaque_inside_stroke,
 };
 pub(crate) use record_ctx::{RecordContext, RecordInputs};
-pub(crate) use record_strokes::{ExpandedStroke, StrokeAlignClip, expand_stroke_path_for_scale};
+pub(crate) use record_strokes::{
+    ExpandedStroke, StrokeAlignClip, build_skia_stroke_from_spec, expand_stroke_path_for_scale,
+};
 
 use tiny_skia::Path;
 
@@ -50,6 +52,7 @@ pub struct StrokeSpec {
     pub dash_offset: f32,
     pub dashed_rrect: Option<(CornerRadii, f32)>,
     pub open_shape: bool,
+    pub svg_hairline_compat: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -641,6 +644,7 @@ mod tests {
                     dash_offset: 1.0,
                     dashed_rrect: Some((CornerRadii::uniform(4.0), 0.6)),
                     open_shape: false,
+                    svg_hairline_compat: false,
                 },
                 paint: ResolvedPaint::LinearGradient {
                     stops: range,

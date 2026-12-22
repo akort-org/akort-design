@@ -338,12 +338,15 @@ fn build_generated_icons() -> BTreeMap<String, String> {
             r#"<path d="M4 4L60 60M4.5 58.25L60 6" fill="none" stroke="crimson" stroke-width="{width}"/>"#
         )
     };
+    let single_multiply = r#"<g style="mix-blend-mode:multiply"><rect x="8" y="8" width="48" height="48" fill="red"/></g>"#;
     for (name, width, height, body) in [
         ("shapes", 64, 64, shapes.to_owned()),
         ("thin-0.5", STROKE_W, STROKE_H, thin("0.5")),
         ("thin-1", STROKE_W, STROKE_H, thin("1")),
         ("thin-0.5-small", 64, 64, thin_small("0.5")),
         ("thin-1-small", 64, 64, thin_small("1")),
+        ("thin-2-downscale", 64, 64, thin_small("2")),
+        ("single-multiply", 64, 64, single_multiply.to_owned()),
     ] {
         icons.insert(name.to_owned(), sized_svg(width, height, &body));
         let verbatim = sized_svg(width, height, &format!("{body}{FORCE_RESVG}"));
@@ -924,4 +927,54 @@ fn thin_icon_strokes_match_resvg() {
         let direct = render_svg_to_rgba(svg);
         assert_same_pixels(&format!("{name} 1x direct"), &at_1x.image, &direct);
     }
+
+    // Downscaled 2px stroke (scale=0.25 and max_edge=16) hits hairline at replay time.
+    for (label, scale, max_edge) in [
+        ("scale=0.25", 0.25_f32, None),
+        ("max_edge=16", 1.0, Some(16)),
+    ] {
+        let render = |icon_name: &str| {
+            let mut doc = AkDesignDocument::default();
+            let mut icon = make_node("icon", NodeKind::Icon, 0.0, 0.0, 64.0, 64.0);
+            icon.icon_name = Some(icon_name.to_owned());
+            let id = icon.id.clone();
+            doc.nodes.insert(id.clone(), icon);
+            let opts = RasterOptions {
+                scale,
+                max_edge,
+                ..RasterOptions::default()
+            };
+            Rasterizer::new(
+                &doc,
+                &ResolvedView::default(),
+                &MockAssets::new(),
+                &MockTextShaper::new(),
+                &SvgIcons,
+            )
+            .render_node(&id, &opts)
+            .expect("downscaled stroke")
+        };
+        let native = render("thin-2-downscale");
+        let routed = render("thin-2-downscale-verbatim");
+        assert_same_pixels(label, &native.image, &routed.image);
+    }
+
+    // Clipped single-shape Multiply icon must isolate against transparent before compositing.
+    let mut board = make_node(BOARD, NodeKind::Frame, 0.0, 0.0, 64.0, 64.0);
+    board.clips_content = true;
+    board.fills.push(solid_paint(0.0, 1.0, 0.0, 1.0));
+    let native = render_icon_scene(
+        "single-multiply",
+        [0.0, 0.0, 64.0, 64.0],
+        Some(board.clone()),
+        RequestMemoryBudget::default(),
+    );
+    let routed = render_icon_scene(
+        "single-multiply-verbatim",
+        [0.0, 0.0, 64.0, 64.0],
+        Some(board),
+        RequestMemoryBudget::default(),
+    );
+    assert_same_pixels("clipped single multiply", &native.image, &routed.image);
+    assert_eq!(pixel_at(&native.image, 32, 32), RED);
 }

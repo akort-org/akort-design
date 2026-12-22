@@ -520,6 +520,7 @@ mod tests {
             dash_offset: 0.0,
             dashed_rrect: None,
             open_shape: false,
+            svg_hairline_compat: false,
         };
         let commands = [
             isolated_layer(slack_vec([blur, blur])),

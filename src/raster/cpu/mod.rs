@@ -250,6 +250,7 @@ mod tests {
                     dash_offset: 0.0,
                     dashed_rrect: None,
                     open_shape: false,
+                    svg_hairline_compat: false,
                 },
                 paint: RED,
                 blend_mode: BlendMode::Normal,

@@ -283,6 +283,7 @@ pub(crate) fn emit_single_stroke(
             dash_offset: 0.0,
             dashed_rrect,
             open_shape,
+            svg_hairline_compat: false,
         },
         paint: res.paint,
         blend_mode: res.blend_mode,
@@ -568,7 +569,7 @@ fn is_rect_like_kind(kind: NodeKind) -> bool {
     RECT_LIKE.contains(&kind)
 }
 
-fn build_skia_stroke_from_spec(spec: &StrokeSpec, width: f32) -> SkiaStroke {
+pub(crate) fn build_skia_stroke_from_spec(spec: &StrokeSpec, width: f32) -> SkiaStroke {
     use StrokeCap as C;
     use StrokeJoin as J;
     let line_cap = match spec.cap {
@@ -809,6 +810,7 @@ mod tests {
             dash_offset: 0.0,
             dashed_rrect: None,
             open_shape: false,
+            svg_hairline_compat: false,
         };
         let (e1, e2) = (run(&curved, &sp, 1.0), run(&curved, &sp, 2.0));
         assert!(e1.align_clip == Clip::None && e1.arrow_caps_path.is_none());

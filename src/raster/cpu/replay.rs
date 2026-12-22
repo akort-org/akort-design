@@ -1,17 +1,21 @@
 use std::sync::Arc;
 
-use tiny_skia::{FillRule, Mask, Pixmap, Point};
+use tiny_skia::{FillRule, Mask, Paint as SkiaPaint, Pixmap, Point, Shader, Transform};
 
 use crate::error::{DesignError, DesignResult};
-use crate::ir::{BlendMode, StrokeAlign, Transform2D};
+use crate::ir::{BlendMode, GradientStop, StrokeAlign, Transform2D};
 use crate::limits::{MAX_RENDER_EDGE, MAX_RENDER_PIXELS, MemoryReservation};
 use crate::raster::display_list::{
     BgBlurSpec, BooleanId, DisplayList, EffectSource, ExpandedStroke, PaintCmd, PathData, PathId,
-    ResolvedPaint, StrokeAlignClip, StrokeSpec, expand_stroke_path_for_scale,
+    ResolvedPaint, StrokeAlignClip, StrokeSpec, build_skia_stroke_from_spec,
+    expand_stroke_path_for_scale,
 };
 use crate::raster::geometry::build_boolean_paint_rect_path;
 use crate::raster::masks::intersect_mask_in_place;
-use crate::raster::paint::dilate_or_erode_alpha;
+use crate::raster::paint::{
+    build_linear_gradient_shader, build_radial_gradient_shader, color_to_skia,
+    dilate_or_erode_alpha, is_custom_blend_mode, map_blend_mode,
+};
 
 use super::compositing::SurfaceStack;
 use super::effects::{ResolvedBgBlur, ShadowSource, ShadowSpec};
@@ -323,6 +327,13 @@ impl CpuTinySkiaBackend<'_> {
             self.ensure_image_decoded(asset_hash, node_id)?;
         }
         let ts = surfaces.view().canvas_ts(cmd.transform);
+        if stroke.svg_hairline_compat
+            && is_tiny_skia_hairline(stroke.weight, ts)
+            && !is_custom_blend_mode(cmd.blend_mode)
+            && self.try_replay_svg_hairline_stroke(dl, surfaces, base, stroke, cmd, ts)?
+        {
+            return Ok(());
+        }
         let (sx, sy) = ts.get_scale();
         let res_scale = sx.max(sy).max(1.0);
         let Some(expanded) =
@@ -392,6 +403,95 @@ impl CpuTinySkiaBackend<'_> {
             )?;
         }
         Ok(())
+    }
+
+    fn try_replay_svg_hairline_stroke(
+        &mut self,
+        dl: &DisplayList,
+        surfaces: &mut SurfaceStack<'_>,
+        base: &PathData,
+        stroke: &StrokeSpec,
+        cmd: CmdPaint<'_>,
+        ts: Transform,
+    ) -> DesignResult<bool> {
+        let shader = match cmd.paint {
+            ResolvedPaint::Solid(color) => Shader::SolidColor(color_to_skia(*color, cmd.opacity)),
+            ResolvedPaint::LinearGradient { stops, transform } => {
+                let ir_stops: Vec<GradientStop> = dl
+                    .stops(*stops)
+                    .iter()
+                    .map(|s| GradientStop {
+                        position: s.position,
+                        color: s.color,
+                        token_ref: None,
+                    })
+                    .collect();
+                let Some(s) = build_linear_gradient_shader(
+                    &ir_stops,
+                    *transform,
+                    cmd.node_size[0],
+                    cmd.node_size[1],
+                    cmd.opacity,
+                ) else {
+                    return Ok(true);
+                };
+                s
+            }
+            ResolvedPaint::RadialGradient { stops, transform } => {
+                let ir_stops: Vec<GradientStop> = dl
+                    .stops(*stops)
+                    .iter()
+                    .map(|s| GradientStop {
+                        position: s.position,
+                        color: s.color,
+                        token_ref: None,
+                    })
+                    .collect();
+                let Some(s) = build_radial_gradient_shader(
+                    &ir_stops,
+                    *transform,
+                    cmd.node_size[0],
+                    cmd.node_size[1],
+                    cmd.opacity,
+                ) else {
+                    return Ok(true);
+                };
+                s
+            }
+            _ => return Ok(false),
+        };
+        let Some(skia_path) = base.to_tiny_skia_path() else {
+            return Ok(true);
+        };
+        let mut skia_stroke = build_skia_stroke_from_spec(stroke, stroke.weight);
+        if skia_stroke.dash.is_some() {
+            let finite_period: f64 = stroke
+                .dash_pattern
+                .iter()
+                .copied()
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .map(f64::from)
+                .sum();
+            let b = skia_path.bounds();
+            let approx_len = f64::from(b.width() + b.height()) * (base.verbs.len().max(1) as f64);
+            if !finite_period.is_finite()
+                || finite_period <= 1e-6
+                || (approx_len / finite_period) > 1_000_000.0
+            {
+                return Ok(false);
+            }
+        }
+        skia_stroke.width = stroke.weight.max(0.0);
+        let paint = SkiaPaint {
+            shader,
+            blend_mode: map_blend_mode(cmd.blend_mode),
+            anti_alias: true,
+            force_hq_pipeline: false,
+            ..SkiaPaint::default()
+        };
+        let (target, clip) = surfaces.target_and_clip();
+        target.stroke_path(&skia_path, &paint, &skia_stroke, ts, clip);
+        Ok(true)
     }
 
     fn expanded_stroke(
@@ -774,4 +874,26 @@ fn max_boolean_stroke_weight(commands: &[PaintCmd], idx: usize, id: BooleanId) -
             _ => None,
         })
         .fold(0.0_f32, f32::max)
+}
+
+/// Exact match to `tiny_skia::PixmapMut::stroke_path` hairline switch (`painter.rs:544-579`).
+fn is_tiny_skia_hairline(width: f32, mut ts: Transform) -> bool {
+    if !width.is_finite() || width < 0.0 {
+        return false;
+    }
+    if width == 0.0 {
+        return true;
+    }
+    let fast_len = |p: Point| {
+        let (mut x, mut y) = (p.x.abs(), p.y.abs());
+        if x < y {
+            std::mem::swap(&mut x, &mut y);
+        }
+        x + y * 0.5
+    };
+    ts.tx = 0.0;
+    ts.ty = 0.0;
+    let mut pts = [Point::from_xy(width, 0.0), Point::from_xy(0.0, width)];
+    ts.map_points(&mut pts);
+    fast_len(pts[0]) <= 1.0 && fast_len(pts[1]) <= 1.0
 }

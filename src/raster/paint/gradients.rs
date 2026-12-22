@@ -110,7 +110,7 @@ pub(super) fn transformed_path_clamped_rect(
     Some((min_x, min_y, (max_x - min_x) as u32, (max_y - min_y) as u32))
 }
 
-fn build_linear_gradient_shader(
+pub(crate) fn build_linear_gradient_shader(
     stops: &[GradientStop],
     grad_ts: Transform2D,
     node_w: f32,
@@ -137,7 +137,7 @@ fn build_linear_gradient_shader(
     )
 }
 
-fn build_radial_gradient_shader(
+pub(crate) fn build_radial_gradient_shader(
     stops: &[GradientStop],
     grad_ts: Transform2D,
     node_w: f32,

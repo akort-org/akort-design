@@ -272,13 +272,20 @@ fn gpu_composites_charge_every_load_of_every_sample() {
         overwrite_region(s, REGION, &pixels, &pixels).unwrap();
     });
     assert_eq!(plain, (1, 2 * REGION_SAMPLES));
-    let clip = session.flatten(&stacked_rects(1), RULE, &identity).unwrap();
-    session.push_clip(Arc::new(clip), false).unwrap();
-    session.ensure_clips_synced().unwrap();
-    let clipped = charged(&mut session, |s| {
+    let overwrite = |s: &mut GpuReplaySession<'_>| {
         overwrite_region(s, REGION, &pixels, &pixels).unwrap();
-    });
-    assert_eq!(clipped, (2, 4 * REGION_SAMPLES));
+    };
+    // A whole-pixel rectangle only narrows the region to its own 8x4 pixels.
+    let rect = session.flatten(&stacked_rects(1), RULE, &identity).unwrap();
+    session.push_clip(Arc::new(rect), false).unwrap();
+    assert_eq!(charged(&mut session, overwrite), (1, 2 * 4 * 8 * 4));
+    session.pop_clip().unwrap();
+    // Both contours of an inverted clip lie in the region, whose samples must then be tested.
+    let hole = session.flatten(&stacked_rects(2), RULE, &identity).unwrap();
+    session.push_clip(Arc::new(hole), true).unwrap();
+    let visible = session.visible_area(REGION.min, REGION.max).unwrap();
+    assert!(session.sync_clips(visible.unwrap()).unwrap());
+    assert_eq!(charged(&mut session, overwrite), (2, 4 * REGION_SAMPLES));
 
     session.pop_clip().unwrap();
     drop(session.pop_target_frame().unwrap());

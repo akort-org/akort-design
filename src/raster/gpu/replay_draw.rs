@@ -1,4 +1,4 @@
-//! Draws into the current frame; each `draw_*` charges its work, calls `ensure_clips_synced`, and acquires and uploads everything before opening a pass.
+//! Draws into the current frame; each `draw_*` cuts its area at the clips' scissor, charges its work, calls `sync_clips`, and acquires and uploads everything before opening a pass.
 
 use std::sync::Arc;
 
@@ -18,7 +18,9 @@ use super::pack::{
     blend_mode_id,
 };
 use super::replay::path_data;
-use super::replay_state::{ActiveClip, GpuCost, GpuReplaySession, fan_cost, stroke_res_scale};
+use super::replay_state::{
+    ActiveClip, FrameArea, GpuCost, GpuReplaySession, scissored_fan_cost, stroke_res_scale,
+};
 use crate::error::DesignResult;
 use crate::ir::{BlendMode, CapabilityDiagnostic, StrokeAlign, Transform2D};
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
@@ -100,7 +102,11 @@ fn with_clip(
     drawn
 }
 
-/// Paints `shape` under the active clips; a shape outside the frame costs nothing.
+fn visible(session: &GpuReplaySession<'_>, area: PixelRect) -> DesignResult<Option<FrameArea>> {
+    session.visible_area(area.min.map(i64::from), area.max.map(i64::from))
+}
+
+/// Paints `shape` under the active clips; a shape outside the frame or their boxes costs nothing.
 fn paint_shape(
     session: &mut GpuReplaySession<'_>,
     shape: Shape<'_>,
@@ -111,7 +117,7 @@ fn paint_shape(
         Shape::Path(flat) => PixelRect::touching(flat.cover_bbox),
         Shape::Mask { area, .. } => area,
     };
-    if area.is_empty() {
+    if visible(session, area)?.is_none() {
         return Ok(());
     }
     let Some(fit_area) = &paint.fit_area else {
@@ -177,6 +183,9 @@ fn cover_shape(
     paint: &ReadyPaint,
     blend_mode: BlendMode,
 ) -> DesignResult<()> {
+    let Some(visible) = visible(session, area)? else {
+        return Ok(());
+    };
     let size = session.current_frame()?.size;
     let mut uniform = paint.uniform;
     uniform.viewport_size = size.map(|side| side as f32);
@@ -186,22 +195,26 @@ fn cover_shape(
     }
     let (flat, mask, cost) = match shape {
         Shape::Path(flat) => {
-            let cost = fan_cost(flat, size).plus(GpuCost::new(1, 0));
+            let cost = scissored_fan_cost(flat, visible.size(), size).plus(GpuCost::new(1, 0));
             (Some(flat), None, cost)
         }
         Shape::Mask { texture, .. } => {
             uniform.flags |= PAINT_FLAG_MASK;
-            let cost = GpuCost::new(1, msaa_texels(area.size()));
+            let cost = GpuCost::new(1, msaa_texels(visible.size()));
             (None, Some(texture), cost)
         }
     };
     let high_winding = flat.is_some_and(|flat| flat.route != WindingRoute::Stencil8);
-    let covered = area.intersect(PixelRect::of_frame(size)).size();
-    session.charge(cost.plus(cover_read_cost(&uniform, covered, blends, high_winding)))?;
-    session.ensure_clips_synced()?;
+    let reads = cover_read_cost(&uniform, visible.size(), blends, high_winding);
+    session.charge(cost.plus(reads))?;
+    let clipped = session.sync_clips(visible)?;
 
     let uniform = session.upload_paint_uniform(&uniform)?;
-    let quad = session.upload_vertices(&area.quad())?;
+    let quad = PixelRect {
+        min: visible.min.map(|v| v as i32),
+        max: visible.max.map(|v| v as i32),
+    };
+    let quad = session.upload_vertices(&quad.quad())?;
     let (mut fan, mut winding) = (None, None);
     if let Some(flat) = flat {
         let vertices = session.upload_vertices(flat.vertices())?;
@@ -237,16 +250,13 @@ fn cover_shape(
         (true, false, true) => &pipes.cover_blend_hw_4x,
         (true, false, false) => &pipes.cover_blend_stencil_4x,
     };
-    let pipeline = pipelines.select(session.has_active_clip());
-    let mut pass = session.begin_frame_pass("cover")?;
+    let pipeline = pipelines.select(clipped);
+    // The scissor also keeps the fan off samples whose stencil the quad would not reset.
+    let pass = session.frame_pass(visible)?;
     if let Some(fan) = stencil_fan {
-        fan.stencil(
-            &mut pass,
-            &pipes.stencil_nonzero_4x,
-            &pipes.stencil_evenodd_4x,
-        );
+        fan.stencil(pass, &pipes.stencil_nonzero_4x, &pipes.stencil_evenodd_4x);
     }
-    cover.draw(&mut pass, pipeline, backdrop_group.as_ref());
+    cover.draw(pass, pipeline, backdrop_group.as_ref());
     Ok(())
 }
 
@@ -261,35 +271,51 @@ fn fill_path(
     paint_shape(session, Shape::Path(&flat), paint, blend_mode)
 }
 
-/// Records the clip's fan and fullscreen depth mark into the current frame; must NOT charge `work`, because `ensure_clips_synced` already did.
-pub fn encode_clip_mark(session: &mut GpuReplaySession<'_>, clip: &ActiveClip) -> DesignResult<()> {
+/// Marks uploaded `clips` in the depth of `area`, which `clear` first resets to 0.0; must NOT charge `work`, because `sync_clips` already did.
+pub fn encode_clip_marks(
+    session: &mut GpuReplaySession<'_>,
+    area: FrameArea,
+    clear: bool,
+    clips: &[ActiveClip],
+) -> DesignResult<()> {
     let size = session.current_frame()?.size;
     let uniform = session.upload_paint_uniform(&white_uniform(size))?;
-    let fan = Fan::new(session, &clip.flat, clip.vertices.clone(), uniform)?;
-    let winding = fan.winding(session, size)?;
-
     let pipes = session.pipes;
-    let winding_group = winding.as_ref().map(|winding| {
-        let accumulated = view(winding);
-        let resources = [&accumulated, &pipes.dummies.dummy_msaa_4x_rg16f];
-        let resources = resources.map(Binding::TextureView);
-        bind(session, &pipes.layouts.stencil_bg1_winding_bgl, &resources)
-    });
-    let mark = match (clip.inverted, winding_group.is_some()) {
-        (false, false) => &pipes.depth_clip_normal_8bit_4x,
-        (true, false) => &pipes.depth_clip_inverted_8bit_4x,
-        (false, true) => &pipes.depth_clip_normal_hw_4x,
-        (true, true) => &pipes.depth_clip_inverted_hw_4x,
-    };
-    let mut pass = session.begin_frame_pass("clip-mark")?;
-    if winding_group.is_none() {
-        fan.stencil(
-            &mut pass,
-            &pipes.stencil_nonzero_4x,
-            &pipes.stencil_evenodd_4x,
-        );
+    let mut marks = Vec::with_capacity(clips.len());
+    for clip in clips {
+        let fan = Fan::new(session, &clip.flat, clip.vertices.clone(), uniform.clone())?;
+        let winding = fan.winding(session, size)?.map(|winding| {
+            let accumulated = view(&winding);
+            let resources = [&accumulated, &pipes.dummies.dummy_msaa_4x_rg16f];
+            let resources = resources.map(Binding::TextureView);
+            let group = bind(session, &pipes.layouts.stencil_bg1_winding_bgl, &resources);
+            // Held until the pass is recorded, so that no later clip reuses the texture.
+            (winding, group)
+        });
+        marks.push((fan, clip.inverted, winding));
     }
-    fan.fullscreen(&mut pass, mark, winding_group.as_ref());
+
+    let pass = session.frame_pass(area)?;
+    if let Some((fan, ..)) = marks.first().filter(|_| clear) {
+        let [width, height] = size.map(|side| side as f32);
+        // An empty depth range turns the 1.0 that this pipeline marks unstencilled samples with into 0.0.
+        pass.set_viewport(0.0, 0.0, width, height, 0.0, 0.0);
+        fan.fullscreen(pass, &pipes.depth_clip_normal_8bit_4x, None);
+        pass.set_viewport(0.0, 0.0, width, height, 0.0, 1.0);
+    }
+    for (fan, inverted, winding) in &marks {
+        let group = winding.as_ref().map(|(_, group)| group);
+        let mark = match (inverted, group.is_some()) {
+            (false, false) => &pipes.depth_clip_normal_8bit_4x,
+            (true, false) => &pipes.depth_clip_inverted_8bit_4x,
+            (false, true) => &pipes.depth_clip_normal_hw_4x,
+            (true, true) => &pipes.depth_clip_inverted_hw_4x,
+        };
+        if group.is_none() {
+            fan.stencil(pass, &pipes.stencil_nonzero_4x, &pipes.stencil_evenodd_4x);
+        }
+        fan.fullscreen(pass, mark, group);
+    }
     Ok(())
 }
 
@@ -363,7 +389,7 @@ pub fn draw_stroke_path(
     let shape = Shape::Path(&outline);
     match expanded.align_clip_inverted {
         None => paint_shape(session, shape, &ready, blend_mode)?,
-        // Off-frame outlines skip the clip, because its mark and rebuild are fullscreen passes.
+        // Off-frame outlines need no clip, which would have to be flattened.
         Some(_) if PixelRect::touching(outline.cover_bbox).is_empty() => {}
         Some(inverted) => {
             let clip = session.flatten(base, stroke.fill_rule, &canvas_ts)?;

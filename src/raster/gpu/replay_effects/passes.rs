@@ -84,12 +84,6 @@ impl Region {
         let ([x0, y0], [x1, y1]) = (self.min, self.max);
         [(x1 - x0) as u32, (y1 - y0) as u32]
     }
-
-    /// Limits `pass` to the region, which must lie inside the frame.
-    fn set_scissor(self, pass: &mut wgpu::RenderPass<'_>) {
-        let ([x, y], [width, height]) = (self.min.map(|v| v as u32), self.size());
-        pass.set_scissor_rect(x, y, width, height);
-    }
 }
 
 /// Part of the current frame a layer needs; the whole frame when its bounds are unknown.
@@ -643,10 +637,13 @@ pub(super) fn overwrite_region(
     image: &wgpu::TextureView,
 ) -> DesignResult<()> {
     let (pipes, target) = (session.pipes, session.current_frame()?.size);
-    let clipped = session.has_active_clip();
+    let Some(visible) = session.visible_area(region.min, region.max)? else {
+        return Ok(());
+    };
+    let clipped = session.sync_clips(visible)?;
     // Each sample loads the MSAA slot and the image.
     let draws = 1 + u64::from(clipped);
-    session.charge(covers_cost(draws, 2 * draws, region.size()))?;
+    session.charge(covers_cost(draws, 2 * draws, visible.size()))?;
     // At opacity 1 the MSAA backdrop has weight 0, so its dummy never shows.
     let mode = COMPOSITE_MODE_BG_BLUR_LERP;
     let uniform = region_uniform(mode, region.origin(), region.size(), target);
@@ -660,16 +657,14 @@ pub(super) fn overwrite_region(
         None
     };
     let image = composite_groups(session, uniform, [Some(image), None, None])?;
-    session.ensure_clips_synced()?;
 
     let pipelines = &pipes.bg_blur_lerp_full_4x;
-    let mut pass = session.begin_frame_pass("region-overwrite")?;
-    region.set_scissor(&mut pass);
+    let pass = session.frame_pass(visible)?;
     if let Some(base) = &base {
         // Levelling the samples first makes a partly clipped pixel mix old and new by coverage, like the CPU.
-        base.draw(&mut pass, &pipelines.unclipped);
+        base.draw(pass, &pipelines.unclipped);
     }
-    image.draw(&mut pass, pipelines.select(clipped));
+    image.draw(pass, pipelines.select(clipped));
     Ok(())
 }
 
@@ -772,10 +767,15 @@ pub(super) fn composite_image(
 ) -> DesignResult<()> {
     let (pipes, target) = (session.pipes, session.current_frame()?.size);
     let size = size_of_texture(image);
+    let min = origin.map(i64::from);
+    let max = [0, 1].map(|axis: usize| min[axis] + i64::from(size[axis]));
+    let Some(visible) = session.visible_area(min, max)? else {
+        return Ok(());
+    };
     let source_over = matches!(blend_mode, BlendMode::Normal | BlendMode::PassThrough);
     // The stencil quad writes each sample; a custom blend then loads image and backdrop per sample.
     let ops = if source_over { 2 } else { 3 };
-    session.charge(covers_cost(2, ops, size))?;
+    session.charge(covers_cost(2, ops, visible.size()))?;
     let (covers, backdrop) = if source_over {
         (&pipes.cover_src_over_stencil_4x, None)
     } else {
@@ -787,7 +787,7 @@ pub(super) fn composite_image(
     let [x1, y1] = [x0 + width, y0 + height];
     let quad = [[x0, y0], [x1, y0], [x1, y1], [x0, y0], [x1, y1], [x0, y1]];
     let fan = Fan::upload(session, &quad.map(|pos| PosVertex { pos }), &paint)?;
-    session.ensure_clips_synced()?;
+    let clipped = session.sync_clips(visible)?;
 
     let (layouts, dummies) = (&pipes.layouts, &pipes.dummies);
     let record = paint_uniform_binding(fan.record.buffer.buffer());
@@ -807,9 +807,8 @@ pub(super) fn composite_image(
         bind_group(session, &layouts.blend_bg2_bgl, &views)
     });
 
-    let clipped = session.has_active_clip();
-    let mut pass = session.begin_frame_pass("image-composite")?;
-    fan.draw(&mut pass, &pipes.stencil_nonzero_4x, fan.all());
+    let pass = session.frame_pass(visible)?;
+    fan.draw(pass, &pipes.stencil_nonzero_4x, fan.all());
     pass.set_pipeline(covers.select(clipped));
     pass.set_bind_group(0, &paint, &[fan.offset]);
     pass.set_bind_group(1, &inputs, &[]);
@@ -830,11 +829,14 @@ pub(super) fn lerp_into_path(
     opacity: f32,
 ) -> DesignResult<()> {
     let (pipes, target) = (session.pipes, session.current_frame()?.size);
+    let Some(visible) = session.visible_area(region.min, region.max)? else {
+        return Ok(());
+    };
     let converts = flat.route != WindingRoute::Stencil8;
     session.charge_flattened_draw(flat, 0)?;
     // Each sample of the lerp loads backdrop and blur, and the conversion loads the winding.
     let draws = 1 + u64::from(converts);
-    session.charge(covers_cost(draws, draws + 1, region.size()))?;
+    session.charge(covers_cost(draws, draws + 1, visible.size()))?;
     let backdrop = session.copy_backdrop_msaa()?;
     let paint = image_paint(target, [0; 2], target, 1.0, BlendMode::Normal);
     let fan = Fan::upload(session, flat.vertices(), &paint)?;
@@ -846,7 +848,7 @@ pub(super) fn lerp_into_path(
     let (blurred, backdrop_view) = (view_of(blurred), view_of(&backdrop));
     let textures = [Some(&blurred), None, Some(&backdrop_view)];
     let lerp = composite_groups(session, uniform, textures)?;
-    session.ensure_clips_synced()?;
+    let clipped = session.sync_clips(visible)?;
     let winding = accumulate_winding(session, flat, &fan)?;
     let winding = winding.as_ref().map(|total| {
         let total = view_of(total);
@@ -858,16 +860,14 @@ pub(super) fn lerp_into_path(
         PathFillRule::EvenOdd => &pipes.stencil_evenodd_4x,
     };
 
-    let clipped = session.has_active_clip();
-    let mut pass = session.begin_frame_pass("background-blur")?;
-    region.set_scissor(&mut pass);
+    let pass = session.frame_pass(visible)?;
     match &winding {
         Some(winding) => {
-            fan.draw_fullscreen(&mut pass, &pipes.high_winding_to_stencil_4x, winding);
+            fan.draw_fullscreen(pass, &pipes.high_winding_to_stencil_4x, winding);
         }
-        None => fan.draw(&mut pass, stencil_fan, fan.all()),
+        None => fan.draw(pass, stencil_fan, fan.all()),
     }
-    lerp.draw(&mut pass, pipes.bg_blur_lerp_msaa_4x.select(clipped));
+    lerp.draw(pass, pipes.bg_blur_lerp_msaa_4x.select(clipped));
     Ok(())
 }
 

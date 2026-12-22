@@ -1,4 +1,4 @@
-//! Layers, masks, shadows and blurs; each function charges its work, acquires and uploads before opening a pass, and syncs the target frame's clips before compositing.
+//! Layers, masks, shadows and blurs; each function charges its work, acquires and uploads before opening a pass, and syncs the target frame's clips over the area it composites to.
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod accounting_tests;

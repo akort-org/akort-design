@@ -395,7 +395,7 @@ mod tests {
 
     #[test]
     fn a_failed_double_size_pass_leaves_only_the_fallback_diagnostic() {
-        const CLIPS: usize = 200;
+        const CLIPS: usize = 100;
         let Some(mut rig) = Rig::new("a_failed_double_size_pass") else {
             return;
         };
@@ -415,10 +415,17 @@ mod tests {
             .unwrap();
             b.push_cmd(fill(path)).unwrap();
             b.push_cmd(PaintCmd::PopIsolatedLayer).unwrap();
+            // The page crosses each ellipse, so every clip is marked over the whole target.
+            let page = Rect::from_xywh(0.0, 0.0, 1000.0, 700.0).unwrap();
+            let ellipse = PathBuilder::from_oval(page).unwrap();
+            let ellipse = b.push_tiny_skia_path(&ellipse).unwrap();
+            let page = b
+                .push_tiny_skia_path(&PathBuilder::from_rect(page))
+                .unwrap();
             for _ in 0..CLIPS {
-                b.push_cmd(clip(path)).unwrap();
+                b.push_cmd(clip(ellipse)).unwrap();
             }
-            b.push_cmd(fill(path)).unwrap();
+            b.push_cmd(fill(page)).unwrap();
             for _ in 0..CLIPS {
                 b.push_cmd(PaintCmd::PopClip).unwrap();
             }

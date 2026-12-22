@@ -134,9 +134,25 @@ fn work(session: &GpuReplaySession<'_>) -> (u64, u64) {
     (session.work.draw_calls(), session.work.texel_ops())
 }
 
-fn clip_state(session: &GpuReplaySession<'_>) -> (usize, usize, bool) {
+/// Open clips, marked clips, and where the marks hold.
+fn clip_state(session: &GpuReplaySession<'_>) -> (usize, usize, Option<FrameArea>) {
     let frame = session.current_frame().unwrap();
-    (frame.clip_stack.len(), frame.marked_clips, frame.clip_dirty)
+    (
+        frame.clip_stack.len(),
+        frame.marked_clips,
+        frame.marked_area,
+    )
+}
+
+fn area([x0, y0, x1, y1]: [u32; 4]) -> FrameArea {
+    FrameArea {
+        min: [x0, y0],
+        max: [x1, y1],
+    }
+}
+
+fn whole_frame(session: &GpuReplaySession<'_>) -> Option<FrameArea> {
+    session.visible_area([i64::MIN; 2], [i64::MAX; 2]).unwrap()
 }
 
 fn assert_internal<T>(result: DesignResult<T>) {
@@ -148,7 +164,7 @@ fn rebuilding_256_clips_at_2560x1600_is_rejected_before_any_charge() {
     let size = [2560, 1600];
     let empty = flat(&PathData::empty(), size);
     let clips = std::iter::repeat_n(&*empty, 256);
-    let cost = clip_sync_cost(true, clips, size);
+    let cost = clip_sync_cost(true, clips, size, size);
     assert_eq!(cost, GpuCost::new(257, 4_210_688_000));
     let mut tracker = GpuWorkTracker::default();
     match tracker.charge(cost.draws, cost.texels) {
@@ -165,9 +181,51 @@ fn clip_sync_adds_each_fan_and_the_optional_clear() {
     let shape = flat(&triangle(), SIZE);
     let ops = shape.estimated_msaa_sample_ops;
     assert!(ops > 0);
-    let cost = |rebuild| clip_sync_cost(rebuild, [&*shape, &*shape], SIZE);
-    assert_eq!(cost(false), GpuCost::new(4, 2 * SAMPLES + 2 * ops));
-    assert_eq!(cost(true), GpuCost::new(5, 3 * SAMPLES + 2 * ops));
+    let cost = |rebuild, area| clip_sync_cost(rebuild, [&*shape, &*shape], area, SIZE);
+    assert_eq!(cost(false, SIZE), GpuCost::new(4, 2 * SAMPLES + 2 * ops));
+    assert_eq!(cost(true, SIZE), GpuCost::new(5, 3 * SAMPLES + 2 * ops));
+    // Two pixels are 8 samples, and the scissor lets one triangle and one cover write each once.
+    assert_eq!(cost(true, [2, 1]), GpuCost::new(5, 3 * 8 + 2 * 2 * 8));
+}
+
+#[test]
+fn only_the_inside_of_one_convex_contour_certainly_fills_an_area() {
+    let square = |min: f32, max: f32| [[min, min], [max, min], [max, max], [min, max]];
+    let fills = |path: &PathData, bounds| fills_area(&flat(path, [20, 20]), area(bounds));
+    let mut backwards = square(2.0, 10.0);
+    backwards.reverse();
+    for contour in [square(2.0, 10.0), backwards] {
+        let path = polygon(&contour);
+        assert!(fills(&path, [2, 2, 10, 10]) && fills(&path, [3, 9, 4, 10]));
+        assert!(!fills(&path, [1, 2, 10, 10]) && !fills(&path, [2, 2, 10, 11]));
+    }
+    assert!(!fills(&polygon(&square(2.25, 10.0)), [2, 3, 5, 5]));
+    assert!(fills(&triangle(), [1, 1, 5, 3]) && !fills(&triangle(), [1, 1, 5, 4]));
+
+    // The outline passes through its first point again, so the fan holds only two of its triangles.
+    let bow = [
+        [4.0, 4.0],
+        [8.0, 4.0],
+        [8.0, 8.0],
+        [4.0, 4.0],
+        [4.0, 8.0],
+        [0.0, 8.0],
+    ];
+    assert!(!fills(&polygon(&bow), [4, 5, 5, 6]));
+    let concave = [
+        [0.0, 0.0],
+        [9.0, 0.0],
+        [9.0, 3.0],
+        [3.0, 3.0],
+        [3.0, 9.0],
+        [0.0, 9.0],
+    ];
+    assert!(!fills(&polygon(&concave), [0, 0, 9, 9]) && !fills(&polygon(&concave), [4, 4, 8, 8]));
+    // Two equal contours cancel under the even-odd rule.
+    let mut twice = polygon(&square(2.0, 10.0));
+    twice.verbs = twice.verbs.repeat(2);
+    twice.points = twice.points.repeat(2);
+    assert!(!fills(&twice, [3, 3, 5, 5]) && !fills(&PathData::empty(), [3, 3, 5, 5]));
 }
 
 #[test]
@@ -225,7 +283,8 @@ fn gpu_frame_clear_resolves_to_exact_bytes() {
     assert_eq!(work(&session), (1, SAMPLES));
     let canvas = session.canvas_ts(ts([1.0, 0.0, 10.0, 0.0, 1.0, 20.0]));
     assert_eq!(canvas.unwrap(), ts([2.0, 0.0, 18.0, 0.0, 2.0, 50.0]));
-    drop(session.begin_frame_pass("load-all").unwrap());
+    let all = FrameArea::full(SIZE);
+    session.frame_pass(all).unwrap();
     session.resolve_current_frame().unwrap();
     assert_eq!(work(&session), (2, 2 * SAMPLES));
     let frame = session.pop_target_frame().unwrap();
@@ -246,6 +305,42 @@ fn gpu_frame_clear_resolves_to_exact_bytes() {
 }
 
 #[test]
+fn gpu_clip_boxes_nest_as_a_scissor_and_widen_again() {
+    let Some(mut rig) = Rig::new("gpu_clip_boxes_nest_as_a_scissor", MIB) else {
+        return;
+    };
+    let mut session = rig.session();
+    session.push_target_frame(SIZE, [0, 0], BLACK).unwrap();
+    assert_eq!(whole_frame(&session), Some(FrameArea::full(SIZE)));
+    let rect = |[x0, y0, x1, y1]: [f32; 4]| {
+        flat(&polygon(&[[x0, y0], [x1, y0], [x1, y1], [x0, y1]]), SIZE)
+    };
+    // Fractional edges keep the pixels they share, and a box may reach outside the frame.
+    let before = work(&session);
+    session
+        .push_clip(rect([2.5, -3.0, 30.0, 4.25]), false)
+        .unwrap();
+    assert_eq!(whole_frame(&session), Some(area([2, 0, 30, 5])));
+    session.push_clip(rect([5.0, 1.0, 9.0, 3.0]), true).unwrap();
+    assert_eq!(whole_frame(&session), Some(area([2, 0, 30, 5])), "inverted");
+    session
+        .push_clip(rect([20.0, 2.0, 40.0, 9.0]), false)
+        .unwrap();
+    assert_eq!(whole_frame(&session), Some(area([20, 2, 30, 5])));
+    assert_eq!(session.visible_area([0, 0], [20, 6]).unwrap(), None);
+    session
+        .push_clip(flat(&PathData::empty(), SIZE), false)
+        .unwrap();
+    assert_eq!(whole_frame(&session), None);
+    for expected in [[20, 2, 30, 5], [2, 0, 30, 5], [2, 0, 30, 5], [0, 0, 37, 6]] {
+        session.pop_clip().unwrap();
+        assert_eq!(whole_frame(&session), Some(area(expected)));
+    }
+    assert_eq!(work(&session), before, "boxes must not draw");
+    session.flush_and_wait().unwrap();
+}
+
+#[test]
 fn gpu_clip_marks_are_lazy_charged_once_and_rebuilt_after_a_marked_pop() {
     let Some(mut rig) = Rig::new("gpu_clip_marks_are_lazy", MIB) else {
         return;
@@ -255,52 +350,78 @@ fn gpu_clip_marks_are_lazy_charged_once_and_rebuilt_after_a_marked_pop() {
     session.push_target_frame(SIZE, [0, 0], BLACK).unwrap();
     let shape = flat(&triangle(), SIZE);
     let ops = shape.estimated_msaa_sample_ops;
+    let full = Some(FrameArea::full(SIZE));
     let mut expected = work(&session);
     session.push_clip(Arc::clone(&shape), false).unwrap();
     let empty = flat(&PathData::empty(), SIZE);
     session.push_clip(empty, true).unwrap();
-    assert_eq!(work(&session), expected, "pushing a clip must not draw");
-    assert_eq!(clip_state(&session), (2, 0, false));
+    assert_eq!(clip_state(&session), (2, 0, full));
 
-    session.ensure_clips_synced().unwrap();
-    expected = (expected.0 + 3, expected.1 + 2 * SAMPLES + ops);
+    // The triangle fills its corner and the empty inverted clip rejects nothing.
+    let corner = area([1, 1, 3, 2]);
+    assert!(!session.sync_clips(corner).unwrap());
     assert_eq!(
         (work(&session), clip_state(&session)),
-        (expected, (2, 2, false))
+        (expected, (2, 0, full))
     );
-    session.ensure_clips_synced().unwrap();
-    assert_eq!(work(&session), expected);
 
+    let shown = area([1, 1, 9, 5]);
+    let samples = 4 * 8 * 4;
+    assert_eq!(whole_frame(&session), Some(shown));
+    assert!(session.sync_clips(shown).unwrap());
+    let fan = ops.min(2 * samples);
+    expected = (expected.0 + 2, expected.1 + samples + fan);
+    let marked = (expected, (2, 2, Some(shown)));
+    assert_eq!((work(&session), clip_state(&session)), marked);
+    // Cut areas inside the marked one reuse the marks, and uncut ones need no depth test.
+    assert!(session.sync_clips(area([5, 2, 9, 5])).unwrap());
+    assert!(!session.sync_clips(corner).unwrap());
+    assert_eq!((work(&session), clip_state(&session)), marked);
+
+    // A further clip is added to the marks, which then hold only where it was marked.
+    session.push_clip(Arc::clone(&shape), false).unwrap();
+    let part = area([5, 2, 9, 5]);
+    assert!(session.sync_clips(part).unwrap());
+    expected = (expected.0 + 2, expected.1 + 48 + ops.min(2 * 48));
+    assert_eq!(
+        (work(&session), clip_state(&session)),
+        (expected, (3, 3, Some(part)))
+    );
     session.push_clip(Arc::clone(&shape), false).unwrap();
     session.pop_clip().unwrap();
-    assert_eq!(clip_state(&session), (2, 2, false), "never marked");
+    assert_eq!(clip_state(&session), (3, 3, Some(part)), "never marked");
     session.pop_clip().unwrap();
-    assert_eq!(clip_state(&session), (1, 0, true));
+    session.pop_clip().unwrap();
+    assert_eq!(clip_state(&session), (1, 0, None));
 
     session.work = GpuWorkTracker::with_caps(100, expected.1);
     session.work.charge(expected.0, expected.1).unwrap();
-    assert!(session.ensure_clips_synced().is_err());
+    assert!(session.sync_clips(shown).is_err());
     assert_eq!(
         (work(&session), clip_state(&session)),
-        (expected, (1, 0, true))
+        (expected, (1, 0, None))
     );
     session.work = GpuWorkTracker::default();
-    session.ensure_clips_synced().unwrap();
-    assert_eq!(work(&session), (3, 2 * SAMPLES + ops));
-    assert_eq!(clip_state(&session), (1, 1, false));
+    assert!(session.sync_clips(shown).unwrap());
+    assert_eq!(work(&session), (3, 2 * samples + fan), "cleared first");
+    assert_eq!(clip_state(&session), (1, 1, Some(shown)));
 
     session.push_target_frame(SIZE, [0, 0], BLACK).unwrap();
-    assert!(!session.has_active_clip(), "frames start without clips");
+    assert_eq!(
+        clip_state(&session),
+        (0, 0, full),
+        "frames start without clips"
+    );
     assert_internal(session.pop_clip());
     session.pop_target_frame().unwrap();
-    assert!(session.has_active_clip());
+    assert_eq!(clip_state(&session), (1, 1, Some(shown)));
     assert_internal(session.pop_target_frame());
     session.pop_clip().unwrap();
     let before = work(&session);
-    session.ensure_clips_synced().unwrap();
+    assert!(!session.sync_clips(FrameArea::full(SIZE)).unwrap());
     assert_eq!(
         (work(&session), clip_state(&session)),
-        (before, (0, 0, true))
+        (before, (0, 0, None))
     );
     session.flush_and_wait().unwrap();
     assert_internal(session.finish());

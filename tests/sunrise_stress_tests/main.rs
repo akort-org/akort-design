@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod goldens;
+mod gpu_goldens;
 mod harness;
 
 use std::fs;

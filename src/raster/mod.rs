@@ -30,6 +30,7 @@ pub use surface::{
 };
 pub(crate) use surface::{alloc_budgeted_mask, alloc_budgeted_pixmap};
 pub use svg_export::{SvgExportOutput, export_svg, export_svg_with_assets, export_svg_with_budget};
+use transforms::StandaloneTarget;
 pub(crate) use transforms::{
     build_node_local_transform, compute_page_crop_bounds, resolve_occurrence_box,
     resolve_standalone_target, transform2d_to_skia,
@@ -211,26 +212,45 @@ impl<'a> Rasterizer<'a> {
             return self.render_page_inner(page, opts);
         }
 
-        let target = resolve_standalone_target(self.doc, self.resolved, node_id)
-            .ok_or_else(|| DesignError::NotFound(format!("node `{node_id}` not found")))?;
+        let target = self.standalone_target(node_id)?;
         let root_occ = [(target.occ.occ_id.clone(), target.occ.source_id.clone())];
-        let (crop_x, crop_y, crop_w, crop_h) = target.crop_bounds;
         self.render_surface(
             target.crop_bounds,
             opts.background,
             opts,
             Some(&root_occ),
-            || {
-                display_list::record_node_display_list(
-                    self.record_inputs(opts.budget.clone()),
-                    &target.occ.occ_id,
-                    &target.occ.source_id,
-                    target.root_world_ts,
-                    target.parent_origin,
-                    [crop_x, crop_y, crop_w, crop_h],
-                    opts.background,
-                )
-            },
+            || self.record_target(&target, opts),
+        )
+    }
+
+    /// Records the commands that [`Self::render_node`] replays for a node other than a page.
+    pub fn record_node(
+        &self,
+        node_id: &NodeId,
+        opts: &RasterOptions,
+    ) -> DesignResult<(DisplayList, Vec<CapabilityDiagnostic>)> {
+        self.record_target(&self.standalone_target(node_id)?, opts)
+    }
+
+    fn standalone_target(&self, node_id: &NodeId) -> DesignResult<StandaloneTarget<'_>> {
+        resolve_standalone_target(self.doc, self.resolved, node_id)
+            .ok_or_else(|| DesignError::NotFound(format!("node `{node_id}` not found")))
+    }
+
+    fn record_target(
+        &self,
+        target: &StandaloneTarget<'_>,
+        opts: &RasterOptions,
+    ) -> DesignResult<(DisplayList, Vec<CapabilityDiagnostic>)> {
+        let (crop_x, crop_y, crop_w, crop_h) = target.crop_bounds;
+        display_list::record_node_display_list(
+            self.record_inputs(opts.budget.clone()),
+            &target.occ.occ_id,
+            &target.occ.source_id,
+            target.root_world_ts,
+            target.parent_origin,
+            [crop_x, crop_y, crop_w, crop_h],
+            opts.background,
         )
     }
 

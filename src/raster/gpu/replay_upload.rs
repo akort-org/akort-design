@@ -344,7 +344,7 @@ impl GpuReplaySession<'_> {
 
     fn submit(&mut self) -> DesignResult<Option<wgpu::SubmissionIndex>> {
         ensure_healthy(self.ctx)?;
-        let recorded = std::mem::replace(&mut self.encoder, new_encoder(self.ctx));
+        let recorded = std::mem::replace(&mut *self.encoder, new_encoder(self.ctx));
         let submission = self.ctx.submit([recorded.finish()]);
         self.pool.recording_submitted();
         self.hold_retained();

@@ -17,7 +17,9 @@ use crate::raster::gpu::pack::{
     COMPOSITE_MODE_BOOLEAN_COMBINE, CompositeUniform, MORPH_OP_DILATE, MORPH_OP_ERODE, MorphUniform,
 };
 use crate::raster::gpu::replay::{boolean_expr, path_data};
-use crate::raster::gpu::replay_state::{GpuCost, GpuReplaySession, UploadKind, fan_cost, internal};
+use crate::raster::gpu::replay_state::{
+    FrameArea, GpuCost, GpuReplaySession, UploadKind, fan_cost, internal,
+};
 use crate::raster::transform2d_to_skia;
 use crate::raster::transforms::skia_to_transform2d;
 
@@ -182,7 +184,7 @@ pub(super) fn rasterize_path(
     let samples = acquire_msaa(session, PoolTextureFormat::R8Unorm, size)?;
     let depth_stencil = acquire_msaa(session, PoolTextureFormat::Depth24PlusStencil8, size)?;
     let fan = Fan::new(session, &flat, Some(vertices), uniform.clone())?;
-    let winding = fan.winding(session, size)?;
+    let winding = fan.winding(session, size, FrameArea::full(size))?;
     let inputs = CoverInputs {
         winding: winding.as_ref(),
         ..CoverInputs::default()

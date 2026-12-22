@@ -219,7 +219,7 @@ fn cover_shape(
     if let Some(flat) = flat {
         let vertices = session.upload_vertices(flat.vertices())?;
         let ready = Fan::new(session, flat, Some(vertices), uniform.clone())?;
-        winding = ready.winding(session, size)?;
+        winding = ready.winding(session, size, visible)?;
         fan = Some(ready);
     }
     let backdrop = if blends {
@@ -284,7 +284,7 @@ pub fn encode_clip_marks(
     let mut marks = Vec::with_capacity(clips.len());
     for clip in clips {
         let fan = Fan::new(session, &clip.flat, clip.vertices.clone(), uniform.clone())?;
-        let winding = fan.winding(session, size)?.map(|winding| {
+        let winding = fan.winding(session, size, area)?.map(|winding| {
             let accumulated = view(&winding);
             let resources = [&accumulated, &pipes.dummies.dummy_msaa_4x_rg16f];
             let resources = resources.map(Binding::TextureView);

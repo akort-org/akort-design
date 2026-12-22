@@ -13,7 +13,7 @@ use crate::raster::gpu::flatten::{FlattenedPath, RG16_FLOAT_CHUNK_TRIANGLES, Win
 use crate::raster::gpu::images::GpuImage;
 use crate::raster::gpu::pack::{PAINT_KIND_SOLID, PaintUniform, PosVertex};
 use crate::raster::gpu::pipelines::{MSAA_SAMPLES, paint_uniform_binding};
-use crate::raster::gpu::replay_state::{GpuReplaySession, UploadSlice};
+use crate::raster::gpu::replay_state::{FrameArea, GpuReplaySession, UploadSlice};
 
 /// Boolean masks grow to this grid, so shapes of similar size share pooled textures.
 const MASK_GRID: i32 = 64;
@@ -295,18 +295,27 @@ impl<'f> Fan<'f> {
         &self,
         session: &mut GpuReplaySession<'_>,
         target: &wgpu::TextureView,
+        area: FrameArea,
         range: Range<u32>,
     ) {
         let pipes = session.pipes;
         let mut pass = clearing_pass(&mut session.encoder, "winding-fan", target);
+        if area.is_empty() {
+            return;
+        }
+        let [x, y] = area.min;
+        let [w, h] = area.size();
+        pass.set_scissor_rect(x, y, w, h);
         self.draw(&mut pass, &pipes.high_winding_r16f_4x, range);
     }
 
-    /// Float winding of paths that overflow the stencil, else `None`; `fan_cost` already covers its work.
+    /// Float winding of paths that overflow the stencil, scissored to `area` so rasterized
+    /// samples match `scissored_fan_cost`.
     pub(super) fn winding(
         &self,
         session: &mut GpuReplaySession<'_>,
         size: [u32; 2],
+        area: FrameArea,
     ) -> DesignResult<Option<PooledTexture>> {
         if self.flat.route == WindingRoute::Stencil8 {
             return Ok(None);
@@ -314,7 +323,7 @@ impl<'f> Fan<'f> {
         let single = acquire_msaa(session, PoolTextureFormat::R16Float, size)?;
         let single_view = view(&single);
         if self.flat.route == WindingRoute::HighWindingR16Float {
-            self.accumulate(session, &single_view, 0..self.vertex_count());
+            self.accumulate(session, &single_view, area, 0..self.vertex_count());
             return Ok(Some(single));
         }
 
@@ -332,14 +341,19 @@ impl<'f> Fan<'f> {
             &totals[0],
         ));
         let (count, chunk) = (self.vertex_count(), 3 * RG16_FLOAT_CHUNK_TRIANGLES);
+        let [x, y] = area.min;
+        let [w, h] = area.size();
         let mut current = 0;
         for start in (0..count).step_by(chunk) {
             let end = start.saturating_add(chunk as u32).min(count);
-            self.accumulate(session, &single_view, start..end);
+            self.accumulate(session, &single_view, area, start..end);
             let next = 1 - current;
             let mut pass = clearing_pass(&mut session.encoder, "winding-carry", &totals[next]);
-            let carry = &pipes.high_winding_carry_rg16f_4x;
-            self.fullscreen(&mut pass, carry, Some(&inputs[current]));
+            if !area.is_empty() {
+                pass.set_scissor_rect(x, y, w, h);
+                let carry = &pipes.high_winding_carry_rg16f_4x;
+                self.fullscreen(&mut pass, carry, Some(&inputs[current]));
+            }
             current = next;
         }
         Ok(Some(if current == 0 { even } else { odd }))

@@ -282,6 +282,44 @@ fn windings_that_wrap_the_stencil_stay_filled() {
     }
 }
 
+#[test]
+fn scissored_high_winding_fills_and_clips_match_cpu() {
+    let gpu = &mut Gpu::open("scissored_high_winding_fills_and_clips_match_cpu");
+    let window = [6.0, 6.0, 20.0, 12.0];
+    for copies in HIGH_WINDINGS {
+        assert_parity(gpu, &format!("scissored {copies} winding fill"), |b| {
+            let scissor = push_rects(b, [&window]);
+            let stack = push_rects(b, vec![&RING[0]; copies]);
+            push(
+                b,
+                [
+                    clip(scissor, NonZero, false),
+                    fill(stack, NonZero, BlendMode::Normal),
+                    PaintCmd::PopClip,
+                ],
+            );
+        });
+        for inverted in [false, true] {
+            let name = format!("scissored {copies} winding clip, inverted {inverted}");
+            assert_parity(gpu, &name, |b| {
+                let scissor = push_rects(b, [&window]);
+                let stack = push_rects(b, vec![&RING[1]; copies]);
+                let full = push_rects(b, [&FULL]);
+                push(
+                    b,
+                    [
+                        clip(scissor, NonZero, false),
+                        clip(stack, NonZero, inverted),
+                        fill(full, NonZero, BlendMode::Normal),
+                        PaintCmd::PopClip,
+                        PaintCmd::PopClip,
+                    ],
+                );
+            });
+        }
+    }
+}
+
 pub(super) fn push_boolean(
     b: &mut DisplayListBuilder,
     op: BooleanOp,

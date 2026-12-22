@@ -634,6 +634,24 @@ fn bound_text_run_color_matches_direct_and_fig_roundtrip() {
 }
 "##;
 
+    let layered_fill = r##"design "Layered Fill" version=1 {
+  tokens "Theme" modes=[light] {
+    color accent = #0000ff
+    color indexed = #ff0000
+  }
+  page "Main" id="main" {
+    artboard "Screen" id="screen" w=120 h=50 fill=#ffffff {
+      rect "Layered" id="layered" w=100 h=36 {
+        fill linear(#888888 0, #aaaaaa 1) visible=false
+        fill #00ff00
+        bind "fill" = $accent
+        bind "fills[0].color" = $indexed
+      }
+    }
+  }
+}
+"##;
+
     for (label, source, expect_blue_ink) in [
         ("same_token_binding", same_token, false),
         ("overridden_token_binding", overridden_token, true),
@@ -642,6 +660,7 @@ fn bound_text_run_color_matches_direct_and_fig_roundtrip() {
             dotted_overridden_token,
             true,
         ),
+        ("layered_fill_and_indexed_binding", layered_fill, true),
     ] {
         let dir = TempDir::new().expect("tempdir");
         write_workspace_file(dir.path(), "doc.akdesign", source.as_bytes());

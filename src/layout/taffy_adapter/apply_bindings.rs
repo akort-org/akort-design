@@ -173,8 +173,15 @@ fn with_stroke_weights(node: &mut Cow<'_, NodeRecord>, set: impl FnOnce(&mut Str
 }
 
 fn apply_color(node: &mut Cow<'_, NodeRecord>, key: &str, field: BindingField, color: ColorRgba) {
-    let winning = effective_binding(&node.variable_bindings.fields, field).map(str::to_owned);
-    if let Some(tok) = winning.as_deref()
+    // Only text color bindings share a single destination across aliases (`text.runs.0.color` vs `text.runs[0].color`).
+    // Paint bindings (`fill` vs `fills[0].color`) can address different paint slots when slot 0 is non-solid.
+    let winning_text_token = matches!(
+        field,
+        BindingField::TextColor | BindingField::TextRunColor(_)
+    )
+    .then(|| effective_binding(&node.variable_bindings.fields, field).map(str::to_owned))
+    .flatten();
+    if let Some(tok) = winning_text_token.as_deref()
         && node.variable_bindings.fields.get(key).map(String::as_str) != Some(tok)
     {
         return;
@@ -187,7 +194,7 @@ fn apply_color(node: &mut Cow<'_, NodeRecord>, key: &str, field: BindingField, c
                 && let Some(text) = &mut node.to_mut().text
             {
                 text.default_style.color = Some(color);
-                if let Some(tok) = winning {
+                if let Some(tok) = winning_text_token {
                     text.default_style.color_token = Some(tok);
                 }
             }
@@ -197,7 +204,7 @@ fn apply_color(node: &mut Cow<'_, NodeRecord>, key: &str, field: BindingField, c
                 && let Some(text) = &mut node.to_mut().text
             {
                 text.runs[run].style.color = Some(color);
-                if let Some(tok) = winning {
+                if let Some(tok) = winning_text_token {
                     text.runs[run].style.color_token = Some(tok);
                 }
             }

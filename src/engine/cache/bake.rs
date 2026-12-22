@@ -333,9 +333,14 @@ fn materialize_alone<'a>(
     out
 }
 
-/// Token behind a resolved colour: the winning binding for `field`, else the one on the paint itself.
+/// Token behind a resolved colour: the winning binding for text colour aliases, else the binding
+/// stored under `key`, else the one on the paint itself.
 fn colour_token<'a>(node: &'a NodeRecord, key: &str, field: BindingField) -> Option<&'a str> {
-    if let Some(token) = effective_binding(&node.variable_bindings.fields, field) {
+    if matches!(
+        field,
+        BindingField::TextColor | BindingField::TextRunColor(_)
+    ) && let Some(token) = effective_binding(&node.variable_bindings.fields, field)
+    {
         return Some(token);
     }
     if let Some(token) = node.variable_bindings.fields.get(key) {

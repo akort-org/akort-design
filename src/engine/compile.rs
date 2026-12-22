@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::io::{BufWriter, Write as _};
+use std::ops::Deref;
 
 use crate::assets::WorkspaceAssetStore;
 use crate::assets::png_budget::{enforce_budget_ceiling, read_and_decode_png_budgeted};
@@ -12,7 +13,8 @@ use crate::ir::{
     ThemeOverlay, ViewportSpec, check_text_fill_color_conflict,
 };
 use crate::kiwi::convert::{
-    compile_fig_to_writer_with_budget_and_limits, compile_fig_with_budget_and_limits,
+    RenderOnlyDocument, compile_fig_to_writer_with_budget_and_limits,
+    compile_fig_with_budget_and_limits,
 };
 use crate::limits::{DesignLimits, RequestMemoryBudget};
 use crate::linker::{LinkedProject, PeekedManifestSnapshot, sha256_hex};
@@ -33,13 +35,32 @@ use super::{
     RenderRequest, diff_rgba_normalized, extend_diagnostics_dedup, scope_cache_key_for_limits,
 };
 
+/// Lent out only by reference, so the render-only variant stays private to rendering.
+pub(super) enum DirectRenderDoc {
+    Linked(Box<AkDesignDocument>),
+    Fig(Box<RenderOnlyDocument>),
+}
+
+impl Deref for DirectRenderDoc {
+    type Target = AkDesignDocument;
+
+    fn deref(&self) -> &AkDesignDocument {
+        match self {
+            Self::Linked(doc) => doc,
+            Self::Fig(doc) => doc,
+        }
+    }
+}
+
 pub(super) struct DirectRenderInputs {
-    pub(super) doc: AkDesignDocument,
+    pub(super) doc: DirectRenderDoc,
     pub(super) assets: AssetStore,
     pub(super) overlay: Option<ThemeOverlay>,
     pub(super) artifact: CompiledFigArtifact,
     pub(super) limits: DesignLimits,
     pub(super) budget: RequestMemoryBudget,
+    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+    _gpu_prewarm: Option<crate::raster::gpu::GpuPrewarm>,
 }
 
 /// The cache slot of one compile, with the jail, limits and budget it runs under.
@@ -157,6 +178,8 @@ impl DesignEngine {
             if let Some(req) = validate_req {
                 validate_render_request(req)?;
             }
+            #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+            let gpu_prewarm = validate_req.map(|req| crate::raster::gpu::prewarm(req.backend));
             if is_fig_path(file) {
                 let (doc, assets, eff_overlay, artifact) = self.load_fig_for_render_with_peeked(
                     file,
@@ -165,12 +188,14 @@ impl DesignEngine {
                     &peeked,
                 )?;
                 return Ok(DirectRenderInputs {
-                    doc,
+                    doc: DirectRenderDoc::Fig(Box::new(doc)),
                     assets,
                     overlay: eff_overlay,
                     artifact,
                     limits: peeked.effective_limits,
                     budget: effective_budget,
+                    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+                    _gpu_prewarm: gpu_prewarm,
                 });
             }
             let fs = self.fs_for_limits(&peeked.effective_limits)?;
@@ -192,7 +217,7 @@ impl DesignEngine {
                 &effective_budget,
             )?;
             Ok(DirectRenderInputs {
-                doc: linked.document,
+                doc: DirectRenderDoc::Linked(Box::new(linked.document)),
                 assets: asset_store.into_inner(),
                 overlay: eff_overlay,
                 artifact: CompiledFigArtifact {
@@ -203,6 +228,8 @@ impl DesignEngine {
                 },
                 limits: peeked.effective_limits,
                 budget: effective_budget,
+                #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+                _gpu_prewarm: gpu_prewarm,
             })
         })
     }
@@ -217,11 +244,14 @@ impl DesignEngine {
     ) -> DesignResult<SvgExportOutput> {
         let inputs = self.load_doc_assets_for_direct_render(file, overlay, budget, None)?;
         let asset_store = WorkspaceAssetStore::from_asset_store(inputs.assets);
-        let resolved = self.resolve_linked_view_with_limits(
+        let first_page = || inputs.doc.pages.first().map(|page| page.id.as_str());
+        let target = node_id.or_else(first_page);
+        let resolved = self.resolve_linked_view_scoped(
             &inputs.doc,
             inputs.overlay.as_ref(),
             viewport,
             &inputs.limits,
+            target.as_ref().map(std::slice::from_ref),
         )?;
         let target_id = match node_id {
             Some(raw) => resolve_target_node_id(&inputs.doc, &resolved, raw)?,

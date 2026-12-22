@@ -20,6 +20,14 @@ const INPUT_BUFFER_BYTES: usize = 64 * 1024;
 const DECODER_STATE_BYTES: usize = 64 * 1024;
 /// Largest `eXIf` payload tolerated; text and iCCP chunks are skipped without buffering.
 const PNG_METADATA_BYTES: usize = 512 * 1024;
+/// `png` also lets metadata use the allowance meant for one output row, at most 16-bit RGBA.
+const MAX_BUFFERED_CHUNK_BYTES: usize = PNG_METADATA_BYTES + MAX_IMAGE_EDGE as usize * 8;
+/// The only chunk without a small fixed size that `png` buffers while text and iCCP are ignored.
+const BUFFERED_CHUNK: [u8; 4] = *b"eXIf";
+/// Growing the chunk buffer holds `n + 2n` bytes; a finished chunk holds that buffer and a clone.
+const BUFFERED_CHUNK_COPIES: usize = 3;
+const PNG_SIGNATURE_BYTES: u64 = 8;
+const CHUNK_CRC_BYTES: u64 = 4;
 const SHIFT_BACK_BYTES: usize = 128 * 1024;
 const INFLATE_LOOKBACK_BYTES: usize = 32 * 1024;
 const INFLATE_GROWTH_BYTES: usize = 8 * 1024;
@@ -193,7 +201,7 @@ fn stream_png<S>(
         .unwrap_or(usize::MAX)
         .min(INPUT_BUFFER_BYTES);
     let mut scratch = budget.try_reserve(buffer_len + DECODER_STATE_BYTES)?;
-    let mut input = StreamInput::new(stream, buffer_len);
+    let mut input = StreamInput::new(stream, buffer_len, budget)?;
     let decoded = decode_rows(&mut input, limits, &mut scratch, edge_limit, start, on_row)
         .and_then(|done| input.drain().map(|()| done));
     // The source's own error wins over whatever `png` made of the interrupted input.
@@ -225,7 +233,7 @@ fn decode_rows<S>(
     let header = PngHeader::from_info(decoder.read_header_info().map_err(png_err)?);
     let plan = header.plan(limits, edge_limit)?;
     let png_limit = metadata_bytes + header.max_expanded_row_bytes();
-    scratch.resize(scratch.bytes() + header.row_scratch_bytes(png_limit))?;
+    scratch.resize(scratch.bytes() + header.row_scratch_bytes())?;
     let mut sink = start(plan)?;
 
     decoder.set_limits(png::Limits { bytes: png_limit });
@@ -317,13 +325,13 @@ impl PngHeader {
         self.size.0 as usize * samples * sample_bytes
     }
 
-    fn row_scratch_bytes(&self, png_limit: usize) -> usize {
+    fn row_scratch_bytes(&self) -> usize {
         let raw_row = self.raw_row_bytes();
         let shift_back = (raw_row * 4).next_multiple_of(64).max(SHIFT_BACK_BYTES);
         let window = shift_back + 2 * raw_row + INFLATE_LOOKBACK_BYTES + INFLATE_GROWTH_BYTES;
         let unfilter = window.min(raw_row * self.size.1 as usize + INFLATE_GROWTH_BYTES);
-        // Growing a Vec holds the old and the doubled buffer; `png` clones each metadata chunk.
-        3 * unfilter + 2 * raw_row + self.max_expanded_row_bytes() + 2 * png_limit
+        // Growing a Vec holds the old and the doubled buffer; `MetadataCharge` covers metadata.
+        3 * unfilter + 2 * raw_row + self.max_expanded_row_bytes()
     }
 }
 
@@ -492,6 +500,66 @@ impl Read for HashingReader<'_, '_> {
     }
 }
 
+/// Follows the chunk framing the decoder consumes and charges a chunk before its data is handed out.
+struct MetadataCharge {
+    reservation: MemoryReservation,
+    max_chunk_bytes: usize,
+    header: [u8; 8],
+    header_len: usize,
+    /// Bytes up to the next chunk header, CRC included.
+    skip: u64,
+}
+
+impl MetadataCharge {
+    fn new(byte_len: u64, budget: &RequestMemoryBudget) -> DesignResult<Self> {
+        Ok(Self {
+            reservation: budget.try_reserve(0)?,
+            max_chunk_bytes: usize::try_from(byte_len)
+                .unwrap_or(usize::MAX)
+                .min(MAX_BUFFERED_CHUNK_BYTES),
+            header: [0; 8],
+            header_len: 0,
+            skip: PNG_SIGNATURE_BYTES,
+        })
+    }
+
+    fn follow(&mut self, mut consumed: &[u8]) -> DesignResult<()> {
+        while !consumed.is_empty() {
+            if self.skip > 0 {
+                let count = usize::try_from(self.skip)
+                    .unwrap_or(usize::MAX)
+                    .min(consumed.len());
+                self.skip -= count as u64;
+                consumed = &consumed[count..];
+                continue;
+            }
+            let count = consumed.len().min(self.header.len() - self.header_len);
+            self.header[self.header_len..][..count].copy_from_slice(&consumed[..count]);
+            self.header_len += count;
+            consumed = &consumed[count..];
+            if self.header_len == self.header.len() {
+                self.header_len = 0;
+                self.start_chunk()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn start_chunk(&mut self) -> DesignResult<()> {
+        let [l0, l1, l2, l3, kind @ ..] = self.header;
+        let len = u32::from_be_bytes([l0, l1, l2, l3]);
+        self.skip = u64::from(len) + CHUNK_CRC_BYTES;
+        if kind != BUFFERED_CHUNK {
+            return Ok(());
+        }
+        // `png` never holds more than its limit, whatever length the chunk claims.
+        let held = BUFFERED_CHUNK_COPIES * (len as usize).min(self.max_chunk_bytes);
+        let most = BUFFERED_CHUNK_COPIES * self.max_chunk_bytes;
+        self.reservation
+            .resize((self.reservation.bytes() + held).min(most))
+    }
+}
+
 /// Forward-only buffered view of an `AssetStream` that enforces its length and remembers its error.
 struct StreamInput<'a> {
     reader: Box<dyn Read + Send + 'a>,
@@ -502,11 +570,17 @@ struct StreamInput<'a> {
     filled: usize,
     at_end: bool,
     failure: Option<DesignError>,
+    metadata: MetadataCharge,
 }
 
 impl<'a> StreamInput<'a> {
-    fn new(stream: AssetStream<'a>, buffer_len: usize) -> Self {
-        Self {
+    fn new(
+        stream: AssetStream<'a>,
+        buffer_len: usize,
+        budget: &RequestMemoryBudget,
+    ) -> DesignResult<Self> {
+        Ok(Self {
+            metadata: MetadataCharge::new(stream.byte_len, budget)?,
             reader: stream.reader,
             byte_len: stream.byte_len,
             taken: 0,
@@ -515,7 +589,7 @@ impl<'a> StreamInput<'a> {
             filled: 0,
             at_end: false,
             failure: None,
-        }
+        })
     }
 
     fn refill(&mut self) -> DesignResult<()> {
@@ -556,11 +630,11 @@ impl<'a> StreamInput<'a> {
     /// Reads the rest of the source, which may report its own checksum errors only at the end.
     fn drain(&mut self) -> DesignResult<()> {
         loop {
-            let available = self.fill_buf()?.len();
-            if available == 0 {
+            if self.fill_buf()?.is_empty() {
                 return Ok(());
             }
-            self.consume(available);
+            // Not `consume`: the decoder is done, so these bytes may be anything and are not buffered.
+            self.pos = self.filled;
         }
     }
 }
@@ -587,7 +661,12 @@ impl BufRead for StreamInput<'_> {
     }
 
     fn consume(&mut self, amount: usize) {
-        self.pos = (self.pos + amount).min(self.filled);
+        let end = (self.pos + amount).min(self.filled);
+        let followed = self.metadata.follow(&self.buffer[self.pos..end]);
+        self.pos = end;
+        if let Err(err) = followed {
+            self.failure.get_or_insert(err);
+        }
     }
 }
 

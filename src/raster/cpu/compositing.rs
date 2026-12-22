@@ -15,6 +15,7 @@ use crate::raster::paint;
 use crate::raster::surface::lerp_premul_pixel;
 
 use super::effects::ResolvedBgBlur;
+use super::row_cull::fill_mask_rows;
 use super::{BooleanCacheEntry, BooleanCoverage, CpuTinySkiaBackend, ReplayView};
 
 enum LayerKind {
@@ -164,9 +165,10 @@ impl CpuTinySkiaBackend<'_> {
         inverted: bool,
     ) -> DesignResult<()> {
         let (width, height) = s.size();
+        let rows = self.surface_rows(s.view(), height);
         let (mut mask, res) = self.alloc_mask_evicting(width, height)?;
         if let Some(path) = path {
-            mask.fill_path(path, fill_rule, true, transform);
+            fill_mask_rows(&mut mask, path, fill_rule, transform, rows);
         }
         if inverted {
             mask.invert();
@@ -734,7 +736,7 @@ fn clip_data_for<'m>(target: &Pixmap, clip_mask: Option<&'m Mask>) -> Option<&'m
     })
 }
 
-fn blur_pad_px(radius: f32, eff_scale: f32) -> i64 {
+pub(super) fn blur_pad_px(radius: f32, eff_scale: f32) -> i64 {
     (f64::from(clamp_effect_sigma(radius, eff_scale)) * 3.0)
         .ceil()
         .clamp(0.0, 256.0) as i64

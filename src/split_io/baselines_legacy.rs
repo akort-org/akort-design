@@ -1,12 +1,50 @@
+use std::collections::BTreeMap;
+
 use crate::ir::{
-    Effect, EffectKind, NodeRecord, OverrideValue, Paint, PaintKind, PreservedFigData,
-    PropertyValue, SharedStyle, to_property_value,
+    AkDesignDocument, Effect, EffectKind, NodeId, NodeRecord, OverrideValue, Paint, PaintKind,
+    PreservedFigData, PropertyValue, SharedStyle, to_property_value,
 };
 use crate::kiwi::schema_table::{
     KiwiSchema, KiwiValue, decode_binary_schema, decode_message_exact, kiwi_to_property,
     try_default_fig_schema,
 };
 use crate::split_io::sha256_canonical_json;
+
+use super::{LEGACY_DIGEST_MODES, legacy_style_candidates, node_digest};
+
+/// Matches baselines written by older versions, which costs two more digests per node that is asked for.
+pub(crate) struct LegacyDigestMatcher<'a> {
+    doc: &'a AkDesignDocument,
+    schema: LegacyRawSchema<'a>,
+    styles: Option<BTreeMap<String, Vec<String>>>,
+}
+
+impl<'a> LegacyDigestMatcher<'a> {
+    pub(crate) fn new(doc: &'a AkDesignDocument) -> Self {
+        Self {
+            doc,
+            schema: LegacyRawSchema::new(doc.preserved.as_deref()),
+            styles: None,
+        }
+    }
+
+    pub(crate) fn node_matches(&mut self, id: &NodeId, baseline: &str) -> bool {
+        let Some(node) = self.doc.nodes.get(id) else {
+            return false;
+        };
+        LEGACY_DIGEST_MODES.into_iter().any(|mode| {
+            node_digest(self.doc, node, mode, &mut self.schema).is_some_and(|d| d == baseline)
+        })
+    }
+
+    pub(crate) fn style_matches(&mut self, key: &str, baseline: &str) -> bool {
+        let (doc, schema) = (self.doc, &mut self.schema);
+        self.styles
+            .get_or_insert_with(|| legacy_style_candidates(doc, schema))
+            .get(key)
+            .is_some_and(|candidates| candidates.iter().any(|d| d == baseline))
+    }
+}
 
 pub(super) struct LegacyRawSchema<'a> {
     preserved: Option<&'a PreservedFigData>,

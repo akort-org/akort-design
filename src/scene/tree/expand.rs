@@ -874,6 +874,19 @@ pub fn expand_scene_with_limits_and_diagnostics(
     BTreeMap<OccurrenceId, ExpandedInstance>,
     Vec<CapabilityDiagnostic>,
 )> {
+    expand_page_roots(doc, page_id, None, limits)
+}
+
+/// Expands only `roots` of the page, or all of them; other page roots never affect the result.
+pub(crate) fn expand_page_roots(
+    doc: &AkDesignDocument,
+    page_id: &NodeId,
+    roots: Option<&BTreeSet<NodeId>>,
+    limits: &DesignLimits,
+) -> DesignResult<(
+    BTreeMap<OccurrenceId, ExpandedInstance>,
+    Vec<CapabilityDiagnostic>,
+)> {
     let page = doc
         .pages
         .iter()
@@ -883,7 +896,8 @@ pub fn expand_scene_with_limits_and_diagnostics(
     let mut ctx = ExpandCtx::new(doc, limits);
     let root_scope = ExpandScope::root();
     let mut stack = Vec::new();
-    for root_id in &page.root_children {
+    let wanted = |id: &&NodeId| roots.is_none_or(|roots| roots.contains(*id));
+    for root_id in page.root_children.iter().filter(wanted) {
         ctx.start_node(root_id, &root_scope, &mut stack)?;
         ctx.drain_stack(&mut stack)?;
     }

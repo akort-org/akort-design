@@ -830,6 +830,7 @@ mod tests {
                 ),
                 blob_slices: vec![Default::default()],
                 header_field_ranges: vec![WireByteRange::new(1, 2)],
+                render_only: None,
             },
             node_unmodeled_fields: one(
                 wg,

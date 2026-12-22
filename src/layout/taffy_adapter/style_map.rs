@@ -11,7 +11,7 @@ use super::transforms::{
     PRESERVED_WIDTH_TOLERANCE, clamp_if_allowed, combine_min_opt, hug_text_width, sanitize_coord,
     sanitize_non_neg,
 };
-use super::{NodePlacement, ParentFlexContext, PreservedTextDims};
+use super::{MainSize, NodePlacement, ParentFlexContext, PreservedTextDims};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     Align, AutoLayout, GridTrack, Justify, LayoutMode, NodeKind, NodeRecord, SizingMode,
@@ -58,7 +58,7 @@ pub(super) fn effective_text_sizing_v(node: &NodeRecord) -> SizingMode {
 
 pub(super) fn build_node_style(
     node: &NodeRecord,
-    parent_ctx: Option<ParentFlexContext>,
+    parent_ctx: Option<ParentFlexContext<'_>>,
     root_placement: Option<&NodePlacement>,
 ) -> DesignResult<Style> {
     let mut style = Style {
@@ -83,12 +83,8 @@ pub(super) fn build_node_style(
     let mut fill_h = false;
     let mut fill_v = false;
 
-    match parent_ctx {
-        Some(ParentFlexContext {
-            mode: LayoutMode::Horizontal,
-            main_is_hug,
-            ..
-        }) => {
+    match parent_ctx.map(|parent| (parent.layout.mode, parent.main_size)) {
+        Some((LayoutMode::Horizontal, main_size)) => {
             let is_fill_main = eff_h == SizingMode::Fill || node.layout_grow > 0.0;
             if is_fill_main {
                 fill_h = true;
@@ -98,7 +94,7 @@ pub(super) fn build_node_style(
                     1.0
                 };
                 style.flex_shrink = 1.0;
-                style.flex_basis = if main_is_hug {
+                style.flex_basis = if main_size == MainSize::Content {
                     Dimension::AUTO
                 } else {
                     Dimension::length(0.0)
@@ -135,11 +131,7 @@ pub(super) fn build_node_style(
                 style.align_self = node.align_self.map(map_align_items);
             }
         }
-        Some(ParentFlexContext {
-            mode: LayoutMode::Vertical,
-            main_is_hug,
-            ..
-        }) => {
+        Some((LayoutMode::Vertical, main_size)) => {
             let is_fill_main = eff_v == SizingMode::Fill || node.layout_grow > 0.0;
             if is_fill_main {
                 fill_v = true;
@@ -149,7 +141,7 @@ pub(super) fn build_node_style(
                     1.0
                 };
                 style.flex_shrink = 1.0;
-                style.flex_basis = if main_is_hug {
+                style.flex_basis = if main_size == MainSize::Content {
                     Dimension::AUTO
                 } else {
                     Dimension::length(0.0)
@@ -186,17 +178,18 @@ pub(super) fn build_node_style(
                 style.align_self = node.align_self.map(map_align_items);
             }
         }
-        Some(ParentFlexContext {
-            mode: LayoutMode::Grid,
-            ..
-        }) => {
+        Some((LayoutMode::Grid, _)) => {
             match eff_h {
                 SizingMode::Fixed => {
                     style.size.width = Dimension::length(sanitize_non_neg(node.width));
                 }
                 SizingMode::Hug => {
                     style.size.width = Dimension::AUTO;
-                    style.justify_self = Some(AlignSelf::START);
+                    style.justify_self = Some(if fills_grid_column(node) {
+                        AlignSelf::STRETCH
+                    } else {
+                        AlignSelf::START
+                    });
                 }
                 SizingMode::Fill => {
                     fill_h = true;
@@ -228,7 +221,9 @@ pub(super) fn build_node_style(
             if let Some(gp) = node.grid_placement {
                 style.grid_row = map_grid_placement("row", gp.row, gp.row_span)?;
                 style.grid_column = map_grid_placement("column", gp.col, gp.col_span)?;
-                if !fill_h && let Some(align) = gp.grid_child_horizontal_align {
+                if !fills_grid_column(node)
+                    && let Some(align) = gp.grid_child_horizontal_align
+                {
                     style.justify_self = Some(map_align_items(align));
                 }
                 if !fill_v && let Some(align) = gp.grid_child_vertical_align {
@@ -236,11 +231,7 @@ pub(super) fn build_node_style(
                 }
             }
         }
-        Some(ParentFlexContext {
-            mode: LayoutMode::None,
-            ..
-        })
-        | None => {
+        Some((LayoutMode::None, _)) | None => {
             let forced_w = root_placement.and_then(|p| p.forced_w);
             let forced_h = root_placement.and_then(|p| p.forced_h);
             style.size.width = if let Some(w) = forced_w {
@@ -304,7 +295,26 @@ pub(super) fn build_node_style(
     }
 
     clamp_insets_to_size(&mut style);
+    // Figma never widens a hugging parent for a filling child: the child takes only what is left.
+    if let Some(parent) = parent_ctx
+        && parent.main_size.is_known()
+    {
+        match parent.layout.mode {
+            LayoutMode::Horizontal if fill_h && eff_h != SizingMode::Hug => {
+                style.size.width = Dimension::length(0.0);
+            }
+            LayoutMode::Vertical if fill_v && eff_v != SizingMode::Hug => {
+                style.size.height = Dimension::length(0.0);
+            }
+            _ => {}
+        }
+    }
     Ok(style)
+}
+
+// Figma marks a grid child that fills its column with `stackChildPrimaryGrow`.
+pub(super) fn fills_grid_column(node: &NodeRecord) -> bool {
+    node.layout_sizing_h == SizingMode::Fill || node.layout_grow > 0.0
 }
 
 fn apply_container_auto_layout(style: &mut Style, node: &NodeRecord, al: &AutoLayout) {

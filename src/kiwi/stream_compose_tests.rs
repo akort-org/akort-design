@@ -4,6 +4,7 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use super::tests::{assert_peak_err, kv_nc, kv_obj};
 use super::*;
 use crate::ir::{DerivedTextData, DerivedTextGlyph, PreservedFigData, RawBlobRef, RawWireField};
+use crate::kiwi::schema_table::KiwiField;
 use crate::kiwi::schema_table::{
     encode_binary_schema, encode_field_with_budget, transcode_value_between_schemas_with_budget,
     try_default_fig_schema,

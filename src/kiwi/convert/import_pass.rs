@@ -4,15 +4,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     AkDesignDocument, AssetStore, ColorRgba, DocumentColorProfile, NodeId, PageMeta,
-    PreservedFigData, SharedPreservedFigData, SharedStyle, SharedStyleKind, SourceId, TextStyle,
-    VariableCollection, VariableDef, VariableMode, VariableType, WireGuid, WireNodeSlice,
+    PreservedFigData, RenderOnlyMessage, SharedPreservedFigData, SharedStyle, SharedStyleKind,
+    SourceId, TextStyle, VariableCollection, VariableDef, VariableMode, VariableType, WireGuid,
+    WireNodeSlice,
 };
-use crate::kiwi::schema_table::{
-    KiwiSchema, KiwiValue, decode_binary_schema_with_limits, decode_message_exact_with_limits,
+use crate::kiwi::schema_table::{KiwiValue, decode_binary_schema_with_limits};
+use crate::kiwi::stream::{
+    build_compact_wire_store_requiring_node_changes, build_render_only_slices,
 };
-use crate::kiwi::stream::build_compact_wire_store_requiring_node_changes;
 use crate::kiwi::wire::FigContainer;
-use crate::limits::{DesignLimits, MemoryReservation, RequestMemoryBudget, ReservationHandle};
+use crate::limits::{DesignLimits, RequestMemoryBudget, ReservationHandle};
 use crate::split_io::populate_baseline_digests;
 
 use super::AKORT_SEMANTIC_ID_KEY;
@@ -26,6 +27,7 @@ use super::layout::extract_grid_track_guids;
 use super::node_import::{NodeProjectionCtx, project_node_record_from_nc};
 use super::override_paths::OverridePathIndex;
 use super::paints::{effect_from_kiwi, paint_from_kiwi};
+use super::scene_headers::NodeDecoder;
 use super::text::text_style_from_nc;
 use super::utf::{
     color_from_kiwi, disambiguate_source_id, guid_from_kiwi, plugin_data_from_nc, read_akort_plugin,
@@ -42,7 +44,12 @@ pub fn import_fig_with_budget(
     budget: &RequestMemoryBudget,
 ) -> DesignResult<(AkDesignDocument, AssetStore)> {
     let limits = DesignLimits::default();
-    import_fig_inner(FigImportSource::Bytes(fig_bytes), budget, &limits)
+    import_fig_inner(
+        FigImportSource::Bytes(fig_bytes),
+        budget,
+        &limits,
+        ImportPurpose::Editable,
+    )
 }
 
 pub fn import_fig_with_limits(
@@ -51,7 +58,12 @@ pub fn import_fig_with_limits(
 ) -> DesignResult<(AkDesignDocument, AssetStore)> {
     let limits = limits.clamped_to_hard_ceilings();
     let budget = RequestMemoryBudget::new(limits.max_peak_request_bytes);
-    import_fig_inner(FigImportSource::Bytes(fig_bytes), &budget, &limits)
+    import_fig_inner(
+        FigImportSource::Bytes(fig_bytes),
+        &budget,
+        &limits,
+        ImportPurpose::Editable,
+    )
 }
 
 pub fn import_fig_with_budget_and_limits(
@@ -69,30 +81,31 @@ pub fn import_fig_source_with_budget_and_limits(
 ) -> DesignResult<(AkDesignDocument, AssetStore)> {
     let limits = limits.clamped_to_hard_ceilings();
     let effective_budget = budget.with_effective_cap(limits.max_peak_request_bytes);
-    import_fig_inner(source, &effective_budget, &limits)
+    import_fig_inner(source, &effective_budget, &limits, ImportPurpose::Editable)
 }
 
-pub(super) fn decode_node_slice(
-    schema: &KiwiSchema,
-    data_raw: &[u8],
-    slice: WireNodeSlice,
-    budget: &RequestMemoryBudget,
-    limits: &DesignLimits,
-) -> DesignResult<(KiwiValue, MemoryReservation)> {
+/// Whether the document may be edited and exported later, or is only drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ImportPurpose {
+    Editable,
+    RenderOnly,
+}
+
+pub(super) fn node_slice_bytes(data_raw: &[u8], slice: WireNodeSlice) -> DesignResult<&[u8]> {
     let range = slice
         .range
         .as_range()
         .ok_or_else(|| DesignError::Codec("wire node slice range overflow".to_owned()))?;
-    let bytes = data_raw
+    data_raw
         .get(range)
-        .ok_or_else(|| DesignError::Codec("wire node slice range out of bounds".to_owned()))?;
-    decode_message_exact_with_limits(schema, "NodeChange", bytes, budget, limits)
+        .ok_or_else(|| DesignError::Codec("wire node slice range out of bounds".to_owned()))
 }
 
-fn import_fig_inner(
+pub(super) fn import_fig_inner(
     source: FigImportSource<'_>,
     budget: &RequestMemoryBudget,
     limits: &DesignLimits,
+    purpose: ImportPurpose,
 ) -> DesignResult<(AkDesignDocument, AssetStore)> {
     let (container, mut container_reservation, media) =
         read_container_and_media(source, budget, limits)?;
@@ -118,8 +131,11 @@ fn import_fig_inner(
 
     let (schema, schema_reservation) =
         decode_binary_schema_with_limits(&schema_raw, budget, limits)?;
-    let (wire_store, wire_store_res) =
-        build_compact_wire_store_requiring_node_changes(&schema, &data_raw, budget, limits)?;
+    let build_wire_store = match purpose {
+        ImportPurpose::Editable => build_compact_wire_store_requiring_node_changes,
+        ImportPurpose::RenderOnly => build_render_only_slices,
+    };
+    let (mut wire_store, wire_store_res) = build_wire_store(&schema, &data_raw, budget, limits)?;
     if wire_store.blob_slices.len() > limits.max_node_changes {
         return Err(DesignError::LimitExceeded {
             limit: "MAX_NODE_CHANGES",
@@ -127,6 +143,8 @@ fn import_fig_inner(
             max: limits.max_node_changes as u64,
         });
     }
+
+    let decoder = NodeDecoder::new(&schema, &data_raw, budget, limits)?;
 
     let mut preserved = PreservedFigData {
         schema_blob: schema_raw,
@@ -173,7 +191,7 @@ fn import_fig_inner(
 
     // Pass 1: document metadata, variable collections, internal canvases, and slice partitioning.
     for (_, slice) in active_slices {
-        let (nc, _nc_res) = decode_node_slice(&schema, &data_raw, slice, budget, limits)?;
+        let (nc, _nc_res) = decoder.for_partitioning(slice)?;
         let Some(guid) = nc.field("guid").and_then(guid_from_kiwi) else {
             continue;
         };
@@ -321,7 +339,7 @@ fn import_fig_inner(
 
     // Pass 2: index VARIABLE GUIDs so aliases resolve regardless of declaration order.
     for &(guid, slice) in &variable_slices {
-        let (nc, _nc_res) = decode_node_slice(&schema, &data_raw, slice, budget, limits)?;
+        let (nc, _nc_res) = decoder.whole(slice)?;
         let col_guid = nc
             .field("variableSetID")
             .and_then(|vs| vs.field("guid"))
@@ -352,7 +370,7 @@ fn import_fig_inner(
         let Some((col_name, var_name)) = var_guid_to_pair.get(&guid).cloned() else {
             continue;
         };
-        let (nc, _nc_res) = decode_node_slice(&schema, &data_raw, slice, budget, limits)?;
+        let (nc, _nc_res) = decoder.whole(slice)?;
         let col_guid = nc
             .field("variableSetID")
             .and_then(|vs| vs.field("guid"))
@@ -416,7 +434,7 @@ fn import_fig_inner(
     }
 
     for (guid, slice) in style_slices {
-        let (nc, _nc_res) = decode_node_slice(&schema, &data_raw, slice, budget, limits)?;
+        let (nc, _nc_res) = decoder.whole(slice)?;
         let Some(st) = nc.field("styleType").and_then(KiwiValue::as_str) else {
             continue;
         };
@@ -507,7 +525,7 @@ fn import_fig_inner(
     let scene_plan = scene_candidates.plan(&internal_canvas_guids, budget)?;
     for candidate in scene_plan.ordered {
         let (guid, slice, parent_guid) = (candidate.guid, candidate.slice, candidate.parent);
-        let (nc, _nc_res) = decode_node_slice(&schema, &data_raw, slice, budget, limits)?;
+        let (nc, _nc_res) = decoder.for_scene_index(slice)?;
         collect_prop_def_canonical_map(
             &nc,
             guid,
@@ -664,12 +682,10 @@ fn import_fig_inner(
 
     let mut hidden_prop_defs = PreservedPropDefs::default();
     let scene_wire = SceneWire {
-        schema: &schema,
-        data_raw: &data_raw,
+        decoder: &decoder,
         store: &wire_store,
         children_by_parent: &children_by_parent,
         budget,
-        limits,
     };
     let hidden_aliases = HiddenAliases::build(&scene_plan.duplicates, &scene_wire, |nc, owner| {
         collect_prop_def_canonical_map(
@@ -719,7 +735,7 @@ fn import_fig_inner(
         let Some(node_id) = guid_to_node_id.get(&guid).cloned() else {
             continue;
         };
-        let (nc, _nc_res) = decode_node_slice(&schema, &data_raw, slice, budget, limits)?;
+        let (nc, _nc_res) = decoder.whole(slice)?;
         let parent_guid = nc
             .field("parentIndex")
             .and_then(|pi| pi.field("guid"))
@@ -776,7 +792,7 @@ fn import_fig_inner(
     }
     drop(scene_slices_res);
     drop((preserved_prop_defs, prop_defs_res));
-    drop(data_raw);
+    drop(decoder);
     drop(schema);
     drop(schema_reservation);
 
@@ -787,12 +803,23 @@ fn import_fig_inner(
         &mut preserved_reservation,
     )?;
     preserved.asset_wire_to_sha256 = asset_wire_to_sha256;
+    match purpose {
+        ImportPurpose::Editable => {
+            drop(data_raw);
+            container_reservation.resize(preserved.schema_blob.len())?;
+        }
+        // The message stays charged as long as the document lives.
+        ImportPurpose::RenderOnly => {
+            wire_store.render_only = Some(RenderOnlyMessage::new(data_raw));
+        }
+    }
     preserved.wire_store = wire_store;
-    container_reservation.resize(preserved.schema_blob.len())?;
     preserved_reservation.absorb(container_reservation);
     preserved_reservation.absorb(wire_store_res);
 
-    populate_baseline_digests(&mut preserved, &doc);
+    if purpose == ImportPurpose::Editable {
+        populate_baseline_digests(&mut preserved, &doc);
+    }
     let mut shared_preserved = SharedPreservedFigData::with_budget_guard(
         preserved,
         ReservationHandle::from_reservation(preserved_reservation),

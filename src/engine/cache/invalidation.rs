@@ -10,7 +10,7 @@ use crate::kiwi::schema_table::{
 use crate::kiwi::stream::WireStoreReader;
 use crate::limits::{DesignLimits, MemoryReservation, RequestMemoryBudget};
 use crate::split_io::baselines::{
-    compute_legacy_baseline_digest_candidates, compute_single_node_baseline_digest,
+    BaselineDigests, LegacyDigestMatcher, compute_single_node_baseline_digest,
 };
 use crate::split_io::compute_baseline_digests;
 
@@ -47,29 +47,42 @@ pub fn compute_invalidation_closure(
         };
     };
 
-    let current = compute_baseline_digests(doc);
-    let legacy = compute_legacy_baseline_digest_candidates(doc);
+    // Nothing can edit a render-only import, so its baselines, had they been taken, would all match.
+    let unedited = preserved.wire_store.is_render_only();
+    if unedited && overlay.is_none() && viewport.is_none() {
+        return InvalidationReport {
+            is_clean_roundtrip: true,
+            ..InvalidationReport::default()
+        };
+    }
+    let current = if unedited {
+        BaselineDigests::default()
+    } else {
+        compute_baseline_digests(doc)
+    };
+    let mut legacy = LegacyDigestMatcher::new(doc);
     let mut invalidated_collections = BTreeSet::new();
     let mut diffed_variables = BTreeSet::new();
     let mut invalidated_styles = BTreeSet::new();
     let mut whole_collection_invalidated = BTreeSet::new();
 
-    diff_digest_maps_with_legacy(
+    // Collections and variables have one digest form only.
+    diff_digest_maps(
         &current.collections,
-        &legacy.collections,
         &preserved.baseline_collection_digests,
+        |_, _| false,
         &mut invalidated_collections,
     );
-    diff_digest_maps_with_legacy(
+    diff_digest_maps(
         &current.variables,
-        &legacy.variables,
         &preserved.baseline_variable_digests,
+        |_, _| false,
         &mut diffed_variables,
     );
-    diff_digest_maps_with_legacy(
+    diff_digest_maps(
         &current.styles,
-        &legacy.styles,
         &preserved.baseline_style_digests,
+        |key, baseline| legacy.style_matches(key, baseline),
         &mut invalidated_styles,
     );
 
@@ -143,7 +156,7 @@ pub fn compute_invalidation_closure(
     let mut removed_nodes = BTreeSet::new();
     let mut queue = VecDeque::new();
 
-    if preserved.baseline_node_digests.is_empty() && !doc.nodes.is_empty() {
+    if !unedited && preserved.baseline_node_digests.is_empty() && !doc.nodes.is_empty() {
         drop(wire_cache);
         for nid in doc.nodes.keys() {
             enqueue_node(nid, doc, &mut invalidated_nodes, &mut queue);
@@ -151,13 +164,10 @@ pub fn compute_invalidation_closure(
     } else {
         let mut wire_to_node: Option<BTreeMap<WireGuid, NodeId>> = None;
         for (nid, cur_digest) in &current.nodes {
-            let matches_baseline = preserved.baseline_node_digests.get(nid).is_some_and(|b| {
-                b == cur_digest
-                    || legacy
-                        .nodes
-                        .get(nid)
-                        .is_some_and(|cands| cands.iter().any(|leg| b == leg))
-            });
+            let matches_baseline = preserved
+                .baseline_node_digests
+                .get(nid)
+                .is_some_and(|b| b == cur_digest || legacy.node_matches(nid, b));
             if !matches_baseline {
                 if is_reparent_only_component(
                     doc,
@@ -327,19 +337,28 @@ pub fn compute_invalidation_closure(
     }
 }
 
-fn diff_digest_maps_with_legacy<K: Ord + Clone>(
+/// Nodes whose stored text size and glyphs no longer describe them; empty when the document stores none.
+pub(crate) fn stale_stored_text_nodes(doc: &AkDesignDocument) -> BTreeSet<NodeId> {
+    let stores_text = doc
+        .preserved
+        .as_deref()
+        .is_some_and(|p| !p.derived_text.is_empty() || !p.derived_symbol_text.is_empty());
+    if !stores_text {
+        return BTreeSet::new();
+    }
+    compute_invalidation_closure(doc, None, None).invalidated_nodes
+}
+
+fn diff_digest_maps<K: Ord + Clone>(
     current: &BTreeMap<K, String>,
-    legacy: &BTreeMap<K, Vec<String>>,
     baseline: &BTreeMap<K, String>,
+    mut matches_legacy: impl FnMut(&K, &str) -> bool,
     out: &mut BTreeSet<K>,
 ) {
     for (k, cur_digest) in current {
-        let matches_baseline = baseline.get(k).is_some_and(|b| {
-            b == cur_digest
-                || legacy
-                    .get(k)
-                    .is_some_and(|cands| cands.iter().any(|leg| b == leg))
-        });
+        let matches_baseline = baseline
+            .get(k)
+            .is_some_and(|b| b == cur_digest || matches_legacy(k, b));
         if !matches_baseline {
             out.insert(k.clone());
         }

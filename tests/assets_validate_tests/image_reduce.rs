@@ -17,9 +17,9 @@ use tiny_skia::ColorU8;
 
 use crate::common::crafted_png_header;
 
-const MIB: usize = 1024 * 1024;
+pub(crate) const MIB: usize = 1024 * 1024;
 
-fn noise(len: usize) -> Vec<u8> {
+pub(crate) fn noise(len: usize) -> Vec<u8> {
     let mut state = 0x9E37_79B9_u32;
     (0..len)
         .map(|_| {
@@ -59,11 +59,11 @@ fn encode_png(
     out
 }
 
-fn encode_rgba8(size: (u32, u32), data: &[u8]) -> Vec<u8> {
+pub(crate) fn encode_rgba8(size: (u32, u32), data: &[u8]) -> Vec<u8> {
     encode_png(size, (ColorType::Rgba, BitDepth::Eight), data, &[], &[])
 }
 
-fn chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+pub(crate) fn chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
     let mut body = kind.to_vec();
     body.extend_from_slice(data);
     let mut out = (data.len() as u32).to_be_bytes().to_vec();
@@ -73,7 +73,7 @@ fn chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
 }
 
 /// Inserts `extra` right after IHDR.
-fn with_chunk(png: &[u8], extra: &[u8]) -> Vec<u8> {
+pub(crate) fn with_chunk(png: &[u8], extra: &[u8]) -> Vec<u8> {
     [&png[..33], extra, &png[33..]].concat()
 }
 
@@ -138,9 +138,9 @@ fn box_reference(rgba: &[u8], (width, height): (usize, usize), factor: usize) ->
 }
 
 /// Yields at most 1021 bytes per read and interrupts every seventh call.
-struct ShortReads<'a> {
-    data: &'a [u8],
-    calls: usize,
+pub(crate) struct ShortReads<'a> {
+    pub(crate) data: &'a [u8],
+    pub(crate) calls: usize,
 }
 
 impl Read for ShortReads<'_> {
@@ -551,9 +551,9 @@ fn small_budgets_fail_closed_and_verify_needs_no_output() {
     assert!(is_budget_error(&err), "{err}");
     assert_eq!((tiny.peak_bytes(), tiny.current_bytes()), (0, 0));
 
-    let scratch_only = RequestMemoryBudget::new(2 * MIB);
+    let scratch_only = RequestMemoryBudget::new(3 * MIB / 2);
     let err = decode_png_stream(AssetStream::from_slice(&png), &limits, &scratch_only)
-        .expect_err("2 MiB holds the scratch but not the output");
+        .expect_err("1.5 MiB holds the scratch but not the output");
     assert!(is_budget_error(&err), "{err}");
     assert_eq!(scratch_only.current_bytes(), 0);
     verify_png_stream(AssetStream::from_slice(&png), None, &limits, &scratch_only)

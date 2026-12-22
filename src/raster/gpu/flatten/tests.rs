@@ -1,0 +1,424 @@
+use super::*;
+use crate::ir::CornerRadii;
+use crate::raster::geometry::build_rounded_rect_path;
+use PathVerb::{Close, CubicTo, LineTo, MoveTo, QuadTo};
+use tiny_skia::PathBuilder;
+
+const TARGET: [u32; 2] = [256, 256];
+
+fn path(verbs: &[PathVerb], points: &[[f32; 2]]) -> PathData {
+    PathData {
+        verbs: verbs.to_vec(),
+        points: points.to_vec(),
+        bounds: PathData::compute_bounds(points),
+    }
+}
+
+fn polygons(contours: &[Vec<[f32; 2]>]) -> PathData {
+    let mut verbs = Vec::new();
+    for contour in contours {
+        verbs.push(MoveTo);
+        verbs.extend(contour.iter().skip(1).map(|_| LineTo));
+        verbs.push(Close);
+    }
+    path(&verbs, &contours.concat())
+}
+
+fn square(min: f32, max: f32) -> Vec<[f32; 2]> {
+    vec![[min, min], [max, min], [max, max], [min, max]]
+}
+
+fn circle() -> PathData {
+    PathData::from_tiny_skia_path(&PathBuilder::from_circle(100.0, 100.0, 80.0).unwrap())
+}
+
+fn linear(m00: f32, m01: f32, m10: f32, m11: f32) -> Transform2D {
+    let mut ts = Transform2D::identity();
+    (ts.m00, ts.m01, ts.m10, ts.m11) = (m00, m01, m10, m11);
+    ts
+}
+
+fn try_flatten(
+    path: &PathData,
+    ts: Transform2D,
+    budget: &RequestMemoryBudget,
+    frame: &mut FrameFlattenTracker,
+) -> DesignResult<FlattenedPath> {
+    flatten_path(path, PathFillRule::NonZero, &ts, TARGET, budget, frame)
+}
+
+fn flatten_with(path: &PathData, rule: PathFillRule, size: [u32; 2]) -> FlattenedPath {
+    let budget = RequestMemoryBudget::default();
+    let mut frame = FrameFlattenTracker::default();
+    let ts = Transform2D::identity();
+    flatten_path(path, rule, &ts, size, &budget, &mut frame).unwrap()
+}
+
+fn flatten(path: &PathData) -> FlattenedPath {
+    flatten_with(path, PathFillRule::NonZero, TARGET)
+}
+
+fn limit_name(result: DesignResult<FlattenedPath>) -> &'static str {
+    match result {
+        Err(DesignError::LimitExceeded { limit, .. }) => limit,
+        other => panic!("expected LimitExceeded, got {other:?}"),
+    }
+}
+
+/// Winding the rendered fans accumulate at a point that lies on no triangle edge.
+fn fan_winding(flat: &FlattenedPath, x: f64, y: f64) -> i32 {
+    let p = Point::new(x, y);
+    let mut winding = 0;
+    for triangle in flat.vertices().as_chunks::<VERTICES_PER_TRIANGLE>().0 {
+        let [a, b, c] = [0, 1, 2].map(|i: usize| to_point(triangle[i].pos));
+        let sides = [(a, b), (b, c), (c, a)].map(|(s, e)| (e - s).cross(p - s));
+        winding += i32::from(sides.iter().all(|side| *side > 0.0));
+        winding -= i32::from(sides.iter().all(|side| *side < 0.0));
+    }
+    winding
+}
+
+/// Growing spiral with one implicit closing edge.
+fn spiral(turns: usize, points_per_turn: usize) -> PathData {
+    let points = (0..turns * points_per_turn).map(|i| {
+        let turn = i as f64 / points_per_turn as f64;
+        let (sin, cos) = (std::f64::consts::TAU * turn).sin_cos();
+        let radius = 5.0 + 0.4 * turn;
+        [(128.0 + radius * cos) as f32, (128.0 + radius * sin) as f32]
+    });
+    polygons(&[points.collect()])
+}
+
+#[test]
+fn drawing_after_close_without_move_to_matches_skia() {
+    let verbs = [
+        Close, MoveTo, LineTo, LineTo, Close, Close, CubicTo, Close, QuadTo, Close,
+    ];
+    let points: [[f32; 2]; 8] = [
+        [50.0, 50.0],
+        [60.0, 50.0],
+        [50.0, 60.0],
+        [50.0, 10.0],
+        [90.0, 10.0],
+        [90.0, 50.0],
+        [90.0, 90.0],
+        [20.0, 90.0],
+    ];
+    let implicit = path(&verbs, &points);
+    let start = PathEl::MoveTo(Point::new(50.0, 50.0));
+    let starts = PathElements::new(&implicit).filter(|el| *el == start);
+    assert_eq!(starts.count(), 3);
+
+    let explicit = PathData::from_tiny_skia_path(&implicit.to_tiny_skia_path().unwrap());
+    let flat = flatten(&implicit);
+    assert!(flat.fan_triangles() > 50);
+    assert_eq!(flat.vertices(), flatten(&explicit).vertices());
+    assert_eq!(flat.cover_bbox[2], 90.0);
+}
+
+#[test]
+fn tolerance_uses_the_exact_largest_stretch() {
+    let (sin, cos) = 30.0_f32.to_radians().sin_cos();
+    let golden = (1.0 + 5.0_f64.sqrt()) / 2.0;
+    for (ts, expected) in [
+        (linear(4.0, 0.0, 0.0, 0.5), 4.0),
+        (linear(0.5, 0.0, 0.0, -4.0), 4.0),
+        (linear(1.0, 1.0, 0.0, 1.0), golden),
+        (linear(3.0 * cos, -3.0 * sin, 3.0 * sin, 3.0 * cos), 3.0),
+        (linear(1.0, 2.0, 2.0, 4.0), 5.0),
+    ] {
+        let scale = max_singular_value(&ts);
+        assert!((scale - expected).abs() < 1e-5, "{scale} != {expected}");
+        let target_tolerance = local_tolerance(scale) * expected;
+        assert!((target_tolerance - TARGET_FLATTEN_TOL_PX).abs() < 1e-7);
+    }
+    assert_eq!(local_tolerance(0.01), MAX_LOCAL_FLATTEN_TOL);
+    assert!(local_tolerance(f64::from(f32::MAX) * 2.0).powi(2) > 0.0);
+}
+
+#[test]
+fn preflight_bounds_every_kurbo_segment_count() {
+    let segments = |start: Point, curve: PathEl, tolerance: f64| {
+        let mut count = 0_u64;
+        kurbo::flatten([PathEl::MoveTo(start), curve], tolerance, |el| {
+            count += u64::from(matches!(el, PathEl::LineTo(_)));
+        });
+        count
+    };
+    let mut seed = 7_u64;
+    let mut unit = || {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) as f64 / (1_u64 << 31) as f64 - 0.5
+    };
+    for round in 0..4000_usize {
+        let span = [0.1, 1.0, 10.0, 100.0, 1000.0][round % 5];
+        let tolerance = [0.0025, 0.01, 0.000_625][round % 3];
+        let cubic: [Point; 4] = std::array::from_fn(|_| Point::new(unit() * span, unit() * span));
+        let [p0, p1, p2, p3] = cubic;
+        let quad_segments = segments(p0, PathEl::QuadTo(p1, p2), tolerance);
+        assert!(quad_segments <= quad_segment_bound([p0, p1, p2], tolerance));
+        let cubic_segments = segments(p0, PathEl::CurveTo(p1, p2, p3), tolerance);
+        assert!(cubic_segments <= cubic_segment_bound(cubic, tolerance));
+    }
+    // A flat quad attains Wang's bound, so a smaller constant would under-count.
+    let flat = [[0.0, 0.0], [100.0, 1.0], [200.0, 0.0]].map(to_point);
+    let actual = segments(flat[0], PathEl::QuadTo(flat[1], flat[2]), 0.0025);
+    assert_eq!((actual, quad_segment_bound(flat, 0.0025)), (15, 16));
+}
+
+#[test]
+fn oversized_paths_are_rejected_before_any_allocation() {
+    let extreme = [[0.0, 0.0], [1e9, 0.0], [-1e9, 1e9], [1e9, 1e9]];
+    let zigzag = |n: usize| {
+        let points = (0..n).map(|i| [(i % 97) as f32, (i % 89) as f32]);
+        polygons(&[points.collect()])
+    };
+    for rejected in [
+        path(&[MoveTo, CubicTo], &extreme),
+        path(&[MoveTo, CubicTo], &extreme.map(|p| p.map(|v| v * 3e29))),
+        path(&[MoveTo, QuadTo], &extreme[..3]),
+        zigzag(MAX_FLATTEN_TRIANGLES_PER_PATH + 1),
+    ] {
+        let budget = RequestMemoryBudget::default();
+        let mut frame = FrameFlattenTracker::default();
+        let result = try_flatten(&rejected, Transform2D::identity(), &budget, &mut frame);
+        assert_eq!(limit_name(result), "MAX_FLATTEN_VERTICES_PER_PATH");
+        assert_eq!((budget.peak_bytes(), frame.vertices()), (0, 0));
+    }
+    let at_cap = flatten(&zigzag(MAX_FLATTEN_TRIANGLES_PER_PATH)).fan_triangles();
+    assert!((80_000..MAX_FLATTEN_TRIANGLES_PER_PATH).contains(&at_cap));
+}
+
+#[test]
+fn frame_cap_is_checked_with_the_estimate_and_charged_with_the_result() {
+    let default_cap = FrameFlattenTracker::default().max_vertices;
+    assert_eq!(default_cap, MAX_FLATTEN_VERTICES_PER_FRAME);
+    let shape = polygons(&[square(0.0, 10.0)]);
+    let budget = RequestMemoryBudget::default();
+    let mut frame = FrameFlattenTracker::with_cap(18);
+    for used in [6, 12] {
+        try_flatten(&shape, Transform2D::identity(), &budget, &mut frame).unwrap();
+        assert_eq!(frame.vertices(), used);
+    }
+    let peak = budget.peak_bytes();
+    // 12 used plus an estimate of 12 exceeds 18, although only 6 would be produced.
+    let result = try_flatten(&shape, Transform2D::identity(), &budget, &mut frame);
+    assert_eq!(limit_name(result), "MAX_FLATTEN_VERTICES_PER_FRAME");
+    assert_eq!((frame.vertices(), budget.peak_bytes()), (12, peak));
+}
+
+#[test]
+fn vertex_buffers_stay_charged_until_drop() {
+    let budget = RequestMemoryBudget::default();
+    let mut frame = FrameFlattenTracker::default();
+    let flat = try_flatten(&circle(), Transform2D::identity(), &budget, &mut frame).unwrap();
+    assert_eq!(frame.vertices(), flat.vertices().len());
+    assert!(flat.reserved_bytes() >= flat.vertices().len() * PosVertex::SIZE);
+    assert_eq!(budget.current_bytes(), flat.reserved_bytes());
+    assert!(budget.peak_bytes() > flat.reserved_bytes());
+    drop(flat);
+    assert_eq!(budget.current_bytes(), 0);
+
+    let tight = RequestMemoryBudget::new(64);
+    let mut frame = FrameFlattenTracker::default();
+    let result = try_flatten(&circle(), Transform2D::identity(), &tight, &mut frame);
+    assert_eq!(limit_name(result), "MAX_PEAK_REQUEST_BYTES");
+    assert_eq!((tight.current_bytes(), frame.vertices()), (0, 0));
+}
+
+#[test]
+fn simple_shapes_have_a_winding_bound_of_one() {
+    let open = path(
+        &[MoveTo, LineTo, LineTo],
+        &[[0.0, 0.0], [9.0, 5.0], [0.0, 9.0]],
+    );
+    // Starts mid-edge, so its rising run wraps past the contour start.
+    let mid_edge = vec![[0.0, 5.0], [0.0, 9.0], [9.0, 9.0], [9.0, 0.0], [0.0, 0.0]];
+    let shapes = [square(0.0, 10.0), mid_edge].map(|contour| polygons(&[contour]));
+    for shape in shapes.into_iter().chain([open, circle()]) {
+        let flat = flatten(&shape);
+        assert!(!flat.is_empty());
+        assert_eq!(flat.max_winding_bound, 1);
+        assert_eq!(flat.route, WindingRoute::Stencil8);
+    }
+}
+
+#[test]
+fn fans_reproduce_winding_within_the_bound() {
+    let star = (0..7_i32).map(|i| {
+        let (sin, cos) = (std::f64::consts::TAU * f64::from(i * 3) / 7.0).sin_cos();
+        [(50.0 + 40.0 * sin) as f32, (50.0 - 40.0 * cos) as f32]
+    });
+    let star = flatten(&polygons(&[star.collect()]));
+    assert_eq!(fan_winding(&star, 50.0, 50.0).unsigned_abs(), 3);
+    assert_eq!(star.max_winding_bound, 3);
+
+    let mut hole = square(25.0, 75.0);
+    hole.reverse();
+    let ring = flatten(&polygons(&[square(0.0, 100.0), hole]));
+    assert_eq!(fan_winding(&ring, 52.0, 47.0), 0);
+    assert_eq!(fan_winding(&ring, 12.0, 47.0).unsigned_abs(), 1);
+    assert_eq!(ring.max_winding_bound, 2);
+}
+
+#[test]
+fn winding_routes_switch_at_exact_thresholds() {
+    use WindingRoute::{HighWindingR16Float, HighWindingRg16FloatChunked, Stencil8};
+    for (copies, route) in [
+        (127, Stencil8),
+        (128, HighWindingR16Float),
+        (1024, HighWindingR16Float),
+        (1025, HighWindingRg16FloatChunked),
+    ] {
+        let flat = flatten(&polygons(&vec![square(0.0, 10.0); copies]));
+        assert_eq!(flat.max_winding_bound as usize, copies);
+        assert_eq!(flat.fan_triangles(), 2 * copies);
+        assert_eq!(flat.route, route);
+    }
+    for (points_per_turn, route) in [(4, HighWindingR16Float), (16, HighWindingRg16FloatChunked)] {
+        let shape = spiral(256, points_per_turn);
+        let flat = flatten(&shape);
+        assert!((255..=258).contains(&flat.max_winding_bound));
+        assert_eq!(flat.route, route);
+        let even_odd = flatten_with(&shape, PathFillRule::EvenOdd, TARGET);
+        assert_eq!(even_odd.route, Stencil8);
+    }
+}
+
+#[test]
+fn sample_cost_covers_skinny_triangles_and_is_clamped_to_the_target() {
+    let skinny = polygons(&[vec![[0.0, 0.875], [2048.0, 0.875], [0.0, 1.125]]]);
+    let flat = flatten_with(&skinny, PathFillRule::NonZero, [4096, 16]);
+    assert_eq!(flat.cover_bbox, [0.0, 0.875, 2048.0, 1.125]);
+    // Fan 4 * (256 + 4097 + 4) plus a 2048 x 2 px cover quad.
+    assert_eq!(flat.estimated_msaa_sample_ops, 33_812);
+
+    let oversized = polygons(&[square(-1e6, 1e6)]);
+    let flat = flatten_with(&oversized, PathFillRule::NonZero, [10, 20]);
+    assert_eq!(flat.cover_bbox, [0.0, 0.0, 10.0, 20.0]);
+    assert_eq!(flat.estimated_msaa_sample_ops, 3 * 4 * 200);
+
+    let outside = polygons(&[square(50.0, 60.0)]);
+    let flat = flatten_with(&outside, PathFillRule::NonZero, [10, 20]);
+    assert_eq!(flat.cover_bbox, [10.0, 20.0, 10.0, 20.0]);
+}
+
+#[test]
+fn large_rounded_rects_stay_far_below_the_texel_cap() {
+    let radii = CornerRadii::uniform(32.0);
+    let shape = build_rounded_rect_path(2560.0, 1600.0, radii, 0.0).unwrap();
+    let shape = PathData::from_tiny_skia_path(&shape);
+    let flat = flatten_with(&shape, PathFillRule::NonZero, [2560, 1600]);
+    assert_eq!(flat.cover_bbox, [0.0, 0.0, 2560.0, 1600.0]);
+    assert_eq!(flat.route, WindingRoute::Stencil8);
+    let ops = flat.estimated_msaa_sample_ops;
+    assert!((32_000_000..60_000_000).contains(&ops), "{ops}");
+}
+
+#[test]
+fn invalid_input_fails_loudly_and_degenerate_input_is_empty() {
+    let run = |path: &PathData, ts: Transform2D| {
+        let budget = RequestMemoryBudget::default();
+        let mut frame = FrameFlattenTracker::default();
+        let result = try_flatten(path, ts, &budget, &mut frame);
+        if result.is_err() {
+            assert_eq!((budget.current_bytes(), frame.vertices()), (0, 0));
+        }
+        result
+    };
+    let identity = Transform2D::identity();
+    let shape = polygons(&[square(0.0, 10.0)]);
+    let nan = polygons(&[vec![[0.0, 0.0], [f32::NAN, 1.0], [1.0, 1.0]]]);
+    for result in [
+        run(&nan, identity),
+        run(&shape, linear(f32::INFINITY, 0.0, 0.0, 1.0)),
+        run(&shape, linear(f32::MAX, 0.0, 0.0, 1.0)),
+    ] {
+        assert_eq!(limit_name(result), "MAX_FLATTEN_NON_FINITE_COORDINATES");
+    }
+    let truncated = run(&path(&[MoveTo, CubicTo], &[[0.0, 0.0]; 2]), identity);
+    assert!(matches!(truncated, Err(DesignError::InvalidParams(_))));
+
+    let segment = polygons(&[vec![[0.0, 0.0], [9.0, 9.0]]]);
+    for flat in [
+        run(&shape, linear(0.0, 0.0, 0.0, 0.0)).unwrap(),
+        run(&PathData::empty(), identity).unwrap(),
+        run(&segment, identity).unwrap(),
+    ] {
+        assert!(flat.is_empty());
+        assert_eq!(flat.cover_bbox, [0.0; 4]);
+        assert_eq!(flat.estimated_msaa_sample_ops, 0);
+        assert_eq!(flat.route, WindingRoute::Stencil8);
+    }
+}
+
+#[test]
+fn contours_that_never_meet_do_not_add_up_to_a_high_winding() {
+    let grid = |step: f32| -> Vec<_> {
+        let cells = (0..400).map(|i| [(i % 20) as f32 * step, (i / 20) as f32 * step]);
+        cells
+            .map(|[x, y]| {
+                let corners = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]];
+                corners.map(|[dx, dy]| [x + dx, y + dy]).to_vec()
+            })
+            .collect()
+    };
+    let flat = flatten(&polygons(&grid(12.0)));
+    assert_eq!(flat.max_winding_bound, 1);
+    assert_eq!(flat.route, WindingRoute::Stencil8);
+    // Up to 2 x 2 squares meet, which the bound must keep counting.
+    let flat = flatten(&polygons(&grid(6.0)));
+    assert_eq!(flat.max_winding_bound, 4);
+    assert_eq!(fan_winding(&flat, 38.0, 37.5).unsigned_abs(), 4);
+
+    let mut stacked = grid(12.0);
+    stacked.extend(vec![square(100.0, 110.0); 127]);
+    let flat = flatten(&polygons(&stacked));
+    assert_eq!(flat.max_winding_bound, 128);
+    assert_eq!(flat.route, WindingRoute::HighWindingR16Float);
+}
+
+/// Samples a rasterizer visits: per triangle, the pixels of `area` its box or its inside touches.
+fn visited_samples(flat: &FlattenedPath, [min, max]: [[u32; 2]; 2]) -> u64 {
+    let mut pixels = 0;
+    for triangle in flat.vertices().as_chunks::<VERTICES_PER_TRIANGLE>().0 {
+        let [a, b, c] = [0, 1, 2].map(|i: usize| to_point(triangle[i].pos));
+        let turn = (b - a).cross(c - a).signum();
+        for (y, x) in (min[1]..max[1]).flat_map(|y| (min[0]..max[0]).map(move |x| (y, x))) {
+            let inside = (0..64).any(|i| {
+                let [dx, dy] = [i % 8, i / 8].map(|v| (f64::from(v) + 0.5) / 8.0);
+                let p = Point::new(f64::from(x) + dx, f64::from(y) + dy);
+                let sides = [(a, b), (b, c), (c, a)].map(|(s, e)| turn * (e - s).cross(p - s));
+                sides.iter().all(|side| *side >= 0.0)
+            });
+            pixels += u64::from(inside);
+        }
+    }
+    MSAA_SAMPLES * pixels
+}
+
+#[test]
+fn scissored_cost_covers_what_is_drawn_and_shrinks_with_the_scissor() {
+    let star = (0..7_i32).map(|i| {
+        let (sin, cos) = (std::f64::consts::TAU * f64::from(i * 3) / 7.0).sin_cos();
+        [(50.0 + 40.0 * sin) as f32, (50.0 - 40.0 * cos) as f32]
+    });
+    for shape in [polygons(&[star.collect()]), circle()] {
+        let flat = flatten(&shape);
+        let full = flat.scissored_sample_ops([0, 0], TARGET);
+        assert_eq!(full, flat.estimated_msaa_sample_ops);
+        for area in [
+            [[0, 0], [100, 30]],
+            [[40, 12], [60, 90]],
+            [[70, 70], [71, 71]],
+            [[0, 48], [256, 50]],
+        ] {
+            let cost = flat.scissored_sample_ops(area[0], area[1]);
+            let drawn = visited_samples(&flat, area);
+            assert!((drawn..full).contains(&cost), "{area:?}: {drawn} {cost}");
+        }
+        assert_eq!(flat.scissored_sample_ops([200, 200], [250, 250]), 0);
+    }
+}

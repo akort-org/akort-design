@@ -5,6 +5,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 
 use crate::assets::png_budget;
+use crate::engine::render_pool::{render_workers, run_ordered};
 use crate::error::{DesignError, DesignResult};
 use crate::fs::WorkspaceFs;
 use crate::ir::{
@@ -19,6 +20,7 @@ use crate::parity::manifest::{
     LoadedParityManifest, SSIM_CHECK_DISABLED, load_parity_manifest, validate_parity_manifest,
     validate_parity_target,
 };
+use crate::parity::session::{SessionPool, group_len};
 use crate::traits::RenderAndCompare;
 
 const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
@@ -295,119 +297,56 @@ impl<'a> ParityRunner<'a> {
                 )
             })?,
         };
-        let selected = select_targets(manifest, &opts.target_filter)?;
+        let selected: Vec<ParityTarget> = select_targets(manifest, &opts.target_filter)?
+            .into_iter()
+            .map(|target| {
+                let mut effective = target.clone();
+                apply_overrides(&mut effective, opts);
+                effective.normalize();
+                effective
+            })
+            .collect();
 
+        let is_last = |result: &DesignResult<ParityTargetResult>| match result {
+            Ok(result) => opts.fail_fast && !result.passed,
+            Err(_) => true,
+        };
+        let mut sessions = SessionPool::new(renderer);
         let mut results = Vec::with_capacity(selected.len());
-        let mut passed_count = 0usize;
-        let mut failed_count = 0usize;
-
-        for target in selected {
-            let mut effective = target.clone();
-            apply_overrides(&mut effective, opts);
-            effective.normalize();
-            validate_parity_target(&effective)?;
-
-            if !self.fs.exists(&effective.source)? {
-                return Err(DesignError::NotFound(format!(
-                    "target `{}`: source file `{}` not found",
-                    effective.name, effective.source
-                )));
+        let mut start = 0;
+        while let Some(first) = selected.get(start) {
+            let first_dims = self.check_inputs(first)?;
+            let session = sessions.open_for(&selected[start..])?;
+            let group = group_len(&selected[start..]);
+            let workers = session.map_or(1, |_| render_workers(group));
+            let outcomes = run_ordered(
+                &selected[start..start + group],
+                workers,
+                |index, target| {
+                    let expected_dims = match index {
+                        0 => first_dims,
+                        _ => self.check_inputs(target)?,
+                    };
+                    let report = match session {
+                        Some(session) => session.render_and_compare(target, opts.backend)?,
+                        None => renderer.render_and_compare_with_backend(target, opts.backend)?,
+                    };
+                    finish_target(target, expected_dims, report)
+                },
+                is_last,
+            );
+            let stopped = outcomes.last().is_some_and(is_last);
+            for outcome in outcomes {
+                results.push(outcome?);
             }
-            if let Some(theme) = effective.theme.as_deref()
-                && !self.fs.exists(theme)?
-            {
-                return Err(DesignError::NotFound(format!(
-                    "target `{}`: theme file `{theme}` not found",
-                    effective.name
-                )));
-            }
-
-            let expected_dims = if let Some(png_path) = effective.target_png.as_deref() {
-                let budget = RequestMemoryBudget::default();
-                let decoded = png_budget::read_and_decode_png_budgeted(
-                    self.fs,
-                    png_path,
-                    &DesignLimits::default(),
-                    &budget,
-                )
-                .map_err(|err| match err {
-                    DesignError::Validation(msg) if msg == "PNG data is empty" => {
-                        DesignError::Validation(format!(
-                            "target `{}`: target PNG `{png_path}` is empty (0 bytes)",
-                            effective.name
-                        ))
-                    }
-                    other => other,
-                })?;
-                let dims = (decoded.width, decoded.height);
-                drop(decoded);
-                Some(dims)
-            } else {
-                None
-            };
-
-            let mut report = renderer.render_and_compare_with_backend(&effective, opts.backend)?;
-            if report.target_name.is_empty() {
-                report.target_name = effective.name.clone();
-            } else if report.target_name != effective.name {
-                return Err(DesignError::Internal(format!(
-                    "renderer returned report for `{}` when executing target `{}`",
-                    report.target_name, effective.name
-                )));
-            }
-
-            let (diff_pct, ssim, diff_dims) = {
-                let diff = report.diff.as_mut().ok_or_else(|| {
-                    DesignError::Render(format!(
-                        "target `{}`: renderer returned no pixel diff report",
-                        effective.name
-                    ))
-                })?;
-                diff.normalize();
-                let exact_diff_pct = validate_diff_report(diff, &effective.name, true)?;
-                (exact_diff_pct, diff.ssim, (diff.width, diff.height))
-            };
-
-            if let Some((pw, ph)) = expected_dims
-                && diff_dims != (pw, ph)
-            {
-                return Err(DesignError::Validation(format!(
-                    "target `{}`: rendered dimensions {}x{} do not match target PNG {}x{}",
-                    effective.name, diff_dims.0, diff_dims.1, pw, ph
-                )));
-            }
-
-            let mut failure_reasons = collect_threshold_failures(diff_pct, ssim, &effective);
-            if !report.passed && failure_reasons.is_empty() {
-                failure_reasons.push("renderer reported failure".to_owned());
-            }
-            let passed = report.passed && failure_reasons.is_empty();
-            report.passed = passed;
-
-            if passed {
-                passed_count += 1;
-            } else {
-                failed_count += 1;
-            }
-
-            results.push(ParityTargetResult {
-                target_name: effective.name,
-                source: effective.source,
-                passed,
-                max_diff_pct: effective.max_diff_pct,
-                color_threshold: effective.color_threshold,
-                min_ssim: effective.min_ssim,
-                ignore_aa: effective.ignore_aa,
-                scale: effective.scale,
-                report,
-                failure_reasons,
-            });
-
-            if !passed && opts.fail_fast {
+            if stopped {
                 break;
             }
+            start += group;
         }
 
+        let failed_count = results.iter().filter(|result| !result.passed).count();
+        let passed_count = results.len() - failed_count;
         let total_targets = results.len();
         let passed = total_targets > 0 && failed_count == 0;
         Ok(ParitySuiteReport {
@@ -421,6 +360,45 @@ impl<'a> ParityRunner<'a> {
         })
     }
 
+    /// Returns the size of the target PNG.
+    fn check_inputs(&self, target: &ParityTarget) -> DesignResult<Option<(u32, u32)>> {
+        validate_parity_target(target)?;
+        if !self.fs.exists(&target.source)? {
+            return Err(DesignError::NotFound(format!(
+                "target `{}`: source file `{}` not found",
+                target.name, target.source
+            )));
+        }
+        if let Some(theme) = target.theme.as_deref()
+            && !self.fs.exists(theme)?
+        {
+            return Err(DesignError::NotFound(format!(
+                "target `{}`: theme file `{theme}` not found",
+                target.name
+            )));
+        }
+        let Some(png_path) = target.target_png.as_deref() else {
+            return Ok(None);
+        };
+        let budget = RequestMemoryBudget::default();
+        let decoded = png_budget::read_and_decode_png_budgeted(
+            self.fs,
+            png_path,
+            &DesignLimits::default(),
+            &budget,
+        )
+        .map_err(|err| match err {
+            DesignError::Validation(msg) if msg == "PNG data is empty" => {
+                DesignError::Validation(format!(
+                    "target `{}`: target PNG `{png_path}` is empty (0 bytes)",
+                    target.name
+                ))
+            }
+            other => other,
+        })?;
+        Ok(Some((decoded.width, decoded.height)))
+    }
+
     pub fn run_from_path(
         &self,
         manifest_path: Option<&str>,
@@ -429,6 +407,62 @@ impl<'a> ParityRunner<'a> {
         let loaded = self.load_manifest(manifest_path)?;
         self.run_manifest(&loaded.manifest, Some(&loaded.path), opts)
     }
+}
+
+fn finish_target(
+    target: &ParityTarget,
+    expected_dims: Option<(u32, u32)>,
+    mut report: ParityReport,
+) -> DesignResult<ParityTargetResult> {
+    if report.target_name.is_empty() {
+        report.target_name = target.name.clone();
+    } else if report.target_name != target.name {
+        return Err(DesignError::Internal(format!(
+            "renderer returned report for `{}` when executing target `{}`",
+            report.target_name, target.name
+        )));
+    }
+
+    let (diff_pct, ssim, diff_dims) = {
+        let diff = report.diff.as_mut().ok_or_else(|| {
+            DesignError::Render(format!(
+                "target `{}`: renderer returned no pixel diff report",
+                target.name
+            ))
+        })?;
+        diff.normalize();
+        let exact_diff_pct = validate_diff_report(diff, &target.name, true)?;
+        (exact_diff_pct, diff.ssim, (diff.width, diff.height))
+    };
+
+    if let Some((pw, ph)) = expected_dims
+        && diff_dims != (pw, ph)
+    {
+        return Err(DesignError::Validation(format!(
+            "target `{}`: rendered dimensions {}x{} do not match target PNG {}x{}",
+            target.name, diff_dims.0, diff_dims.1, pw, ph
+        )));
+    }
+
+    let mut failure_reasons = collect_threshold_failures(diff_pct, ssim, target);
+    if !report.passed && failure_reasons.is_empty() {
+        failure_reasons.push("renderer reported failure".to_owned());
+    }
+    let passed = report.passed && failure_reasons.is_empty();
+    report.passed = passed;
+
+    Ok(ParityTargetResult {
+        target_name: target.name.clone(),
+        source: target.source.clone(),
+        passed,
+        max_diff_pct: target.max_diff_pct,
+        color_threshold: target.color_threshold,
+        min_ssim: target.min_ssim,
+        ignore_aa: target.ignore_aa,
+        scale: target.scale,
+        report,
+        failure_reasons,
+    })
 }
 
 pub fn run_parity(

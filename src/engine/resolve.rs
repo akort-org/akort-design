@@ -1,0 +1,214 @@
+//! Turns a document into a [`ResolvedView`]: instances, bindings, layout and transforms.
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::error::DesignResult;
+use crate::ir::{
+    AkDesignDocument, NodeId, ResolvedBindings, ResolvedView, ThemeOverlay, ViewportSpec,
+};
+use crate::layout::taffy_adapter::{compute_layout_of_roots, compute_world_transforms_of_roots};
+use crate::limits::DesignLimits;
+use crate::scene::tree::expand_page_roots;
+use crate::scene::validate_tree_with_limits;
+use crate::split_io::node_uses_tokens_or_styles;
+use crate::text_icons::CosmicTextShaper;
+use crate::variables::resolve::resolve_view_bindings_with_diagnostics;
+
+use super::cache::stale_stored_text_nodes;
+use super::extend_diagnostics_dedup;
+
+/// The page roots to resolve; a page without an entry is left out, `None` stands for all its roots.
+type PageRoots = BTreeMap<NodeId, Option<BTreeSet<NodeId>>>;
+
+/// Resolves the whole document without a workspace, so wasm can share it.
+pub(crate) fn resolve_document_view(
+    doc: &AkDesignDocument,
+    overlay: Option<&ThemeOverlay>,
+    viewport: Option<&ViewportSpec>,
+    shaper: &CosmicTextShaper,
+    limits: &DesignLimits,
+) -> DesignResult<ResolvedView> {
+    resolve_scoped_view(doc, overlay, viewport, shaper, limits, None)
+}
+
+/// Resolves only the page roots that contain `targets`, or everything without targets.
+///
+/// The result is the matching part of the whole view, so a target looks the same whatever else is asked for.
+/// Tree validation still covers the document, while limits, errors and diagnostics of other roots do not apply.
+pub(crate) fn resolve_scoped_view(
+    doc: &AkDesignDocument,
+    overlay: Option<&ThemeOverlay>,
+    viewport: Option<&ViewportSpec>,
+    shaper: &CosmicTextShaper,
+    limits: &DesignLimits,
+    targets: Option<&[&str]>,
+) -> DesignResult<ResolvedView> {
+    let limits = limits.clamped_to_hard_ceilings();
+    validate_tree_with_limits(doc, &limits)?;
+
+    let scope = targets.and_then(|targets| roots_of_targets(doc, targets, viewport.is_some()));
+    let pages: Vec<(&NodeId, Option<&BTreeSet<NodeId>>)> = doc
+        .pages
+        .iter()
+        .filter_map(|page| match &scope {
+            None => Some((&page.id, None)),
+            Some(scope) => scope.get(&page.id).map(|roots| (&page.id, roots.as_ref())),
+        })
+        .collect();
+
+    let mut instances = BTreeMap::new();
+    let mut diagnostics = Vec::new();
+    for &(page_id, roots) in &pages {
+        let (expanded, page_diags) = expand_page_roots(doc, page_id, roots, &limits)?;
+        instances.extend(expanded);
+        extend_diagnostics_dedup(&mut diagnostics, page_diags);
+    }
+
+    let (tokens, mut bindings, binding_diags) =
+        resolve_view_bindings_with_diagnostics(doc, &instances, overlay)?;
+    extend_diagnostics_dedup(&mut diagnostics, binding_diags);
+    if let Some(scope) = &scope
+        && bindings_are_empty(&bindings)
+    {
+        bindings = first_bindings_outside(doc, scope, overlay, &limits)?;
+    }
+
+    let mut resolved = ResolvedView {
+        active_modes: tokens.active_modes.clone(),
+        viewport: viewport.cloned(),
+        tokens,
+        bindings,
+        instances,
+        layout: BTreeMap::new(),
+        world_transforms: BTreeMap::new(),
+        diagnostics,
+    };
+
+    let stale = stale_stored_text_nodes(doc);
+    for &(page_id, roots) in &pages {
+        let layout =
+            compute_layout_of_roots(doc, page_id, roots, &resolved, shaper, &limits, &stale)?;
+        let transforms =
+            compute_world_transforms_of_roots(doc, page_id, roots, &resolved, &layout, &limits)?;
+        resolved.layout.extend(layout);
+        resolved.world_transforms.extend(transforms);
+    }
+
+    resolved.normalize();
+    Ok(resolved)
+}
+
+/// `None` when a target is not known to sit under a page root; only the whole view can answer for it.
+fn roots_of_targets(
+    doc: &AkDesignDocument,
+    targets: &[&str],
+    has_viewport: bool,
+) -> Option<PageRoots> {
+    let mut scope = PageRoots::new();
+    for target in targets {
+        if doc.pages.iter().any(|page| page.id.as_str() == *target) {
+            scope.insert(NodeId::new(*target), None);
+            continue;
+        }
+        for (page, root) in roots_of_target(doc, target)? {
+            // Which roots a viewport resizes depends on every root of the page.
+            if has_viewport {
+                scope.insert(page.clone(), None);
+            } else if let Some(roots) = scope
+                .entry(page.clone())
+                .or_insert_with(|| Some(BTreeSet::new()))
+            {
+                roots.insert(root.clone());
+            }
+        }
+    }
+    Some(scope)
+}
+
+/// Looks a target up in the order of `resolve_target_node_id`: node id, source id, occurrence path.
+fn roots_of_target<'a>(
+    doc: &'a AkDesignDocument,
+    target: &str,
+) -> Option<Vec<(&'a NodeId, &'a NodeId)>> {
+    let node = doc.nodes.get(&NodeId::new(target)).or_else(|| {
+        doc.nodes.values().find(|node| {
+            node.source_id
+                .as_ref()
+                .is_some_and(|sid| sid.as_str() == target)
+        })
+    });
+    if let Some(node) = node {
+        let ancestors =
+            std::iter::successors(Some(node), |node| doc.nodes.get(node.parent.as_ref()?));
+        // The tree is validated, so the walk ends; the outermost page root wins.
+        let root = ancestors
+            .filter_map(|node| page_of_root(doc, &node.id))
+            .last()?;
+        return Some(vec![root]);
+    }
+    let roots: Vec<_> = doc
+        .pages
+        .iter()
+        .flat_map(|page| page.root_children.iter().map(move |root| (&page.id, root)))
+        .filter(|(_, root)| {
+            target
+                .strip_prefix(root.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+        })
+        .collect();
+    (!roots.is_empty()).then_some(roots)
+}
+
+fn page_of_root<'a>(doc: &'a AkDesignDocument, id: &NodeId) -> Option<(&'a NodeId, &'a NodeId)> {
+    doc.pages.iter().find_map(|page| {
+        let root = page.root_children.iter().find(|root| *root == id)?;
+        Some((&page.id, root))
+    })
+}
+
+fn bindings_are_empty(bindings: &ResolvedBindings) -> bool {
+    bindings.node_values.is_empty() && bindings.resolved_styles.is_empty()
+}
+
+/// Layout and recording ask whether the document binds anything at all, so a scope that binds nothing
+/// takes along the entries of the first root elsewhere that does.
+fn first_bindings_outside(
+    doc: &AkDesignDocument,
+    scope: &PageRoots,
+    overlay: Option<&ThemeOverlay>,
+    limits: &DesignLimits,
+) -> DesignResult<ResolvedBindings> {
+    if !doc.nodes.values().any(node_uses_tokens_or_styles) {
+        return Ok(ResolvedBindings::default());
+    }
+    for page in &doc.pages {
+        let in_scope = scope.get(&page.id);
+        for root in &page.root_children {
+            let known = match in_scope {
+                Some(None) => true,
+                Some(Some(roots)) => roots.contains(root),
+                None => false,
+            };
+            if known {
+                continue;
+            }
+            // An invalid root elsewhere has no whole view to agree with and must not fail this one.
+            let roots = BTreeSet::from([root.clone()]);
+            let Ok((instances, _)) = expand_page_roots(doc, &page.id, Some(&roots), limits) else {
+                continue;
+            };
+            let Ok((_, bindings, _)) =
+                resolve_view_bindings_with_diagnostics(doc, &instances, overlay)
+            else {
+                continue;
+            };
+            if !bindings_are_empty(&bindings) {
+                return Ok(bindings);
+            }
+        }
+    }
+    Ok(ResolvedBindings::default())
+}
+
+#[cfg(test)]
+#[path = "resolve_tests.rs"]
+mod tests;

@@ -105,7 +105,10 @@ impl EmojiFonts {
         let mut reasons = Vec::with_capacity(self.faces.len());
         for face in &mut self.faces {
             match face.rasterize(&mut self.swash, &text, target_px, budget)? {
-                Ok(pixels) => return pixels.reduced_for(target_px)?.into_raster(),
+                Ok(mut pixels) => {
+                    pixels.trim_side_padding();
+                    return pixels.reduced_for(target_px)?.into_raster();
+                }
                 Err(reason) => reasons.push(format!("{}: {reason}", face.family)),
             }
         }
@@ -332,6 +335,28 @@ struct EmojiPixels {
 }
 
 impl EmojiPixels {
+    /// Crops a wide bitmap to its square artwork: Noto centers 128x128 drawings on 136x128, while Figma's em cell holds the drawing alone.
+    fn trim_side_padding(&mut self) {
+        let (width, side) = (self.width as usize, self.height as usize);
+        let Some(padding) = width.checked_sub(side).filter(|padding| *padding > 0) else {
+            return;
+        };
+        let artwork = padding / 2..padding / 2 + side;
+        let pixels = self.rgba.as_chunks::<4>().0.iter().enumerate();
+        let has_wide_ink = pixels
+            .filter(|(idx, _)| !artwork.contains(&(idx % width)))
+            .any(|(_, px)| px[3] > 0);
+        if has_wide_ink {
+            return;
+        }
+        for y in 0..side {
+            let row = (y * width + artwork.start) * 4;
+            self.rgba.copy_within(row..row + side * 4, y * side * 4);
+        }
+        self.rgba.truncate(side * side * 4);
+        self.width = self.height;
+    }
+
     /// Keeps twice the target size for the bilinear sampler, which has no mips; an odd side ends the halving.
     fn reduced_for(mut self, target_px: f32) -> DesignResult<Self> {
         while self.width.max(self.height) as f32 / 2.0 >= 2.0 * target_px
@@ -495,6 +520,39 @@ mod tests {
         assert_eq!(size(136, 128, 18.0), (68, 64));
         assert_eq!(size(136, 128, 40.0), (136, 128));
         assert_eq!(size(136, 128, 1.0), (17, 16));
+    }
+
+    #[test]
+    fn side_padding_is_trimmed_to_the_square_artwork_only_when_transparent() {
+        let trimmed = |width: u32, height: u32, rgba: Vec<u8>| {
+            let mut pixels = pixels(width, height, rgba);
+            pixels.trim_side_padding();
+            assert_eq!(
+                rgba_len([pixels.width, pixels.height]),
+                Some(pixels.rgba.len())
+            );
+            (pixels.width, pixels.height, pixels.rgba)
+        };
+        let (clear, ink) = ([0; 4], |v: u8| [v; 4]);
+
+        let padded = [clear, ink(1), ink(2), clear, clear, ink(3), ink(4), clear].concat();
+        let artwork = [ink(1), ink(2), ink(3), ink(4)].concat();
+        assert_eq!(trimmed(4, 2, padded), (2, 2, artwork.clone()));
+        let odd = [ink(1), ink(2), clear, ink(3), ink(4), clear].concat();
+        assert_eq!(trimmed(3, 2, odd), (2, 2, artwork.clone()));
+
+        // A drawing that is narrower than the square keeps the rest of its padding.
+        let narrow = [clear, clear, ink(1), clear, clear, clear, ink(2), clear].concat();
+        let kept = [clear, ink(1), clear, ink(2)].concat();
+        assert_eq!(trimmed(4, 2, narrow), (2, 2, kept));
+
+        for column in [0, 3] {
+            let mut wide = vec![0; 4 * 2 * 4];
+            wide[4 * (4 + column) + 3] = 1;
+            assert_eq!(trimmed(4, 2, wide.clone()), (4, 2, wide));
+        }
+        assert_eq!(trimmed(2, 2, artwork.clone()), (2, 2, artwork));
+        assert_eq!(trimmed(1, 2, vec![0; 8]), (1, 2, vec![0; 8]));
     }
 
     #[test]

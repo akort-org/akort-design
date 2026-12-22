@@ -4,6 +4,8 @@ mod common;
 mod manifest;
 #[cfg(unix)]
 mod runner;
+#[cfg(unix)]
+mod sessions;
 
 use akort_design::error::DesignError;
 use akort_design::parity::{

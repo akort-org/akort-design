@@ -58,8 +58,25 @@ pub(super) fn intersect_mask_in_place(dst: &mut Mask, other: &Mask) {
     if dst.width() != other.width() || dst.height() != other.height() {
         return;
     }
-    for (a, &b) in dst.data_mut().iter_mut().zip(other.data().iter()) {
-        *a = ((u16::from(*a) * u16::from(b) + 127) / 255) as u8;
+    multiply_coverage(dst.data_mut(), other.data());
+}
+
+/// `a * b` in coverage space: `b == 255` keeps `a`, and `a == 0` or `b == 0` gives 0.
+fn multiply_coverage(dst: &mut [u8], other: &[u8]) {
+    const CHUNK: usize = 64;
+    let (zeros, full) = ([0_u8; CHUNK], [255_u8; CHUNK]);
+    for (a, b) in dst.chunks_mut(CHUNK).zip(other.chunks(CHUNK)) {
+        let (zeros, full) = (&zeros[..a.len()], &full[..a.len()]);
+        if a == zeros || b == full {
+            continue;
+        }
+        if b == zeros {
+            a.fill(0);
+            continue;
+        }
+        for (a, &b) in a.iter_mut().zip(b) {
+            *a = ((u16::from(*a) * u16::from(b) + 127) / 255) as u8;
+        }
     }
 }
 
@@ -205,4 +222,52 @@ pub(crate) fn rasterize_boolean_mask_coverage(
     };
     let data = mask.take();
     Ok(Some((px_w, px_h, data, mask_res)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reference(dst: &mut [u8], other: &[u8]) {
+        for (a, &b) in dst.iter_mut().zip(other.iter()) {
+            *a = ((u16::from(*a) * u16::from(b) + 127) / 255) as u8;
+        }
+    }
+
+    fn check(dst: &[u8], other: &[u8], case: &str) {
+        let (mut got, mut want) = (dst.to_vec(), dst.to_vec());
+        multiply_coverage(&mut got, other);
+        reference(&mut want, other);
+        assert_eq!(got, want, "{case}");
+    }
+
+    #[test]
+    fn multiply_coverage_matches_the_formula_for_every_byte_pair() {
+        let ramp: Vec<u8> = (0..=255).collect();
+        for other in 0..=255_u8 {
+            check(&ramp, &[other; 256], "uniform other");
+            check(&[other; 256], &ramp, "uniform dst");
+        }
+    }
+
+    #[test]
+    fn multiply_coverage_matches_at_chunk_edges_and_odd_lengths() {
+        for len in [0, 1, 31, 33, 63, 64, 65, 127, 129, 200] {
+            for base in [0_u8, 7, 255] {
+                for fill in [0_u8, 128, 255] {
+                    check(&vec![base; len], &vec![fill; len], "flat");
+                    for at in [0, 1, 62, 63, 64, 65, len.saturating_sub(1)] {
+                        if at < len {
+                            let mut other = vec![fill; len];
+                            other[at] = 100;
+                            check(&vec![base; len], &other, "odd byte in other");
+                            let mut dst = vec![base; len];
+                            dst[at] = 100;
+                            check(&dst, &vec![fill; len], "odd byte in dst");
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

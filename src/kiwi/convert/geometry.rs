@@ -4,15 +4,40 @@ use tiny_skia::{LineCap, LineJoin, PathSegment, Stroke as SkiaStroke, StrokeDash
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    NodeRecord, OccurrenceId, PreparedRenderData, Stroke, StrokeCap, StrokeJoin, Transform2D,
-    normalize_f32,
+    CornerRadii, NodeRecord, OccurrenceId, PreparedRenderData, Stroke, StrokeCap, StrokeJoin,
+    Transform2D, normalize_f32,
 };
+use crate::kiwi::schema_table::KiwiValue;
 use crate::kiwi::wire::reserve_additional;
 use crate::layout::{build_local_transform2d, compose_transform2d};
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
 
 pub(super) use super::path_encode::encode_commands_blob;
 use super::path_encode::{parse_svg_path_strict, push_path_segments};
+
+// With independent corners Figma omits a zero corner; `cornerRadius` then only holds the last uniform value.
+pub(super) fn corner_radii_from_kiwi(nc: &KiwiValue) -> CornerRadii {
+    let read = |key: &str| {
+        nc.field(key)
+            .and_then(KiwiValue::as_f32)
+            .filter(|v| v.is_finite())
+    };
+    let independent = nc
+        .field("rectangleCornerRadiiIndependent")
+        .and_then(KiwiValue::as_bool)
+        .unwrap_or(false);
+    let unset = if independent {
+        0.0
+    } else {
+        read("cornerRadius").unwrap_or(0.0)
+    };
+    CornerRadii {
+        top_left: read("rectangleTopLeftCornerRadius").unwrap_or(unset),
+        top_right: read("rectangleTopRightCornerRadius").unwrap_or(unset),
+        bottom_right: read("rectangleBottomRightCornerRadius").unwrap_or(unset),
+        bottom_left: read("rectangleBottomLeftCornerRadius").unwrap_or(unset),
+    }
+}
 
 pub fn decode_commands_blob(blob: &[u8]) -> Option<String> {
     let budget = RequestMemoryBudget::default();

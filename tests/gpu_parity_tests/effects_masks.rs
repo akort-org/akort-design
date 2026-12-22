@@ -11,7 +11,7 @@ use akort_design::raster::display_list::{
 use akort_design::raster::gpu::flatten::{
     FlattenedPath, FrameFlattenTracker, WindingRoute, flatten_path,
 };
-use akort_design::raster::gpu::replay_state::{clip_sync_cost, fan_cost};
+use akort_design::raster::gpu::replay_state::{FrameArea, clip_sync_cost, fan_cost};
 use akort_design::raster::gpu::{MAX_GPU_TEXEL_OPS, NATIVE_VRAM_BUDGET_BYTES};
 use akort_design::raster::{RenderBackend, RequestMemoryBudget};
 use tiny_skia::{Path, PathBuilder, PremultipliedColorU8, Rect};
@@ -437,9 +437,11 @@ fn clip_work_follows_the_fan_area_and_many_clips_exceed_the_cap() {
     assert!(fan < 2 * fullscreen, "{fan}");
 
     for flat in [&triangle, &rounded] {
-        let cost = |rebuild, clips| {
-            let clips = std::iter::repeat_n(flat, clips);
-            clip_sync_cost(rebuild, clips, CANVAS, CANVAS).texels
+        let full = [FrameArea::full(CANVAS)];
+        let cost = |rebuild: bool, clips| {
+            let clears = if rebuild { &full[..] } else { &[] };
+            let clips = std::iter::repeat_n((flat, &full[..]), clips);
+            clip_sync_cost(clears, clips, CANVAS).texels
         };
         let per_clip = fullscreen + fan_cost(flat, CANVAS).texels;
         assert_eq!(cost(false, 1), per_clip);
@@ -466,9 +468,10 @@ fn nested_clips_over_the_cap_fail_and_leave_the_runtime_usable() {
         list(&[path, rect_path(&[[0.0, 0.0, width, height]])], commands)
     };
     let rounded = || rounded_rect([width, height], 32.0);
+    let page = Rect::from_xywh(0.0, 0.0, width, height).unwrap();
     for (name, path) in [
         ("skinny triangle", skinny_triangle()),
-        ("rounded rect", rounded()),
+        ("ellipse", PathBuilder::from_oval(page).unwrap()),
     ] {
         // Above scale 2 there is no supersampled attempt, whose failure would only step down to 1x.
         let rendered = render_list(&nested(path, NESTED_CLIPS), CANVAS, 4.0);
@@ -482,7 +485,8 @@ fn nested_clips_over_the_cap_fail_and_leave_the_runtime_usable() {
         );
         assert!(actual > max, "{name}: {actual}");
 
-        let (image, _) = render_list(&nested(rounded(), 4), CANVAS, 4.0).unwrap();
+        // Rounded rects are marked only next to their corners, so any number of them stays cheap.
+        let (image, _) = render_list(&nested(rounded(), NESTED_CLIPS), CANVAS, 4.0).unwrap();
         assert_eq!(pixel_at(&image, 1280, 800), [255; 4], "after {name}");
         for (x, y) in [(0, 0), (2559, 0), (0, 1599), (2559, 1599)] {
             assert_eq!(pixel_at(&image, x, y), [0; 4], "after {name} at ({x},{y})");

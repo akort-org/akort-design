@@ -1,6 +1,9 @@
 pub mod message_codec;
 pub mod schema_codec;
+mod select;
+mod skip;
 mod transcode;
+mod view;
 
 use std::collections::BTreeMap;
 
@@ -11,6 +14,11 @@ use crate::error::{DesignError, DesignResult};
 use crate::ir::PropertyValue;
 use crate::kiwi::wire::reserve_additional;
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
+
+pub(crate) use message_codec::decode_view_exact;
+pub(crate) use select::{FieldSelection, decode_selected_exact};
+pub(crate) use skip::{skip_field, walk_def_fields};
+pub(crate) use view::{SchemaIndex, SchemaView};
 
 pub use message_codec::{
     decode_field_exact_with_limits, decode_message, decode_message_exact,
@@ -128,12 +136,14 @@ pub struct KiwiSchema {
 
 impl KiwiSchema {
     pub fn definition(&self, name: &str) -> DesignResult<&KiwiDef> {
-        let idx = self
-            .defs_by_name
+        Ok(&self.defs[self.definition_index(name)?])
+    }
+
+    fn definition_index(&self, name: &str) -> DesignResult<usize> {
+        self.defs_by_name
             .get(name)
             .copied()
-            .ok_or_else(|| DesignError::Codec(format!("Kiwi schema missing type `{name}`")))?;
-        Ok(&self.defs[idx])
+            .ok_or_else(|| DesignError::Codec(format!("Kiwi schema missing type `{name}`")))
     }
 
     pub fn field_of(&self, type_name: &str, field_name: &str) -> Option<&KiwiField> {

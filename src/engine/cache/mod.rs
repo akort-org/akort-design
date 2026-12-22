@@ -4,6 +4,7 @@ mod prepare;
 
 pub(super) use bake::{BakeContext, bake_document};
 pub use invalidation::compute_invalidation_closure;
+pub(crate) use invalidation::stale_stored_text_nodes;
 pub use prepare::build_prepared_render_data;
 
 use std::borrow::Cow;

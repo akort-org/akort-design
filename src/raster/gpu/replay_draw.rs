@@ -6,8 +6,8 @@ use tiny_skia::{LineJoin, PathStroker, Rect, Transform};
 use wgpu::BindingResource as Binding;
 
 use self::coverage::{
-    CachedBoolean, boolean_coverage, canvas_path_bounds, copy_coverage, rasterize_path,
-    stroke_coverage,
+    CachedBoolean, boolean_coverage, canvas_path_bounds, copy_coverage, opaque_core,
+    rasterize_path, stroke_coverage,
 };
 use self::encode::{Cover, CoverInputs, Fan, PixelRect, bind, msaa_texels, view, white_uniform};
 use self::paint::{
@@ -22,7 +22,7 @@ use super::pack::{
 };
 use super::replay::path_data;
 use super::replay_state::{
-    ActiveClip, FrameArea, GpuCost, GpuReplaySession, scissored_fan_cost, stroke_res_scale,
+    ClipMark, FrameArea, GpuCost, GpuReplaySession, scissored_fan_cost, stroke_res_scale,
 };
 use crate::error::DesignResult;
 use crate::ir::{BlendMode, CapabilityDiagnostic, StrokeAlign, Transform2D};
@@ -198,7 +198,7 @@ fn cover_shape(
     }
     let (flat, mask, cost) = match shape {
         Shape::Path(flat) => {
-            let cost = scissored_fan_cost(flat, visible.size(), size).plus(GpuCost::new(1, 0));
+            let cost = scissored_fan_cost(flat, visible, size).plus(GpuCost::new(1, 0));
             (Some(flat), None, cost)
         }
         Shape::Mask { texture, .. } => {
@@ -274,20 +274,20 @@ fn fill_path(
     paint_shape(session, Shape::Path(&flat), paint, blend_mode)
 }
 
-/// Marks uploaded `clips` in the depth of `area`, which `clear` first resets to 0.0; must NOT charge `work`, because `sync_clips` already did.
+/// Resets the depth of `clears` to 0.0 and marks uploaded `clips` in their boxes; must NOT charge `work`, because `sync_clips` already did.
 pub fn encode_clip_marks(
     session: &mut GpuReplaySession<'_>,
-    area: FrameArea,
-    clear: bool,
-    clips: &[ActiveClip],
+    clears: &[FrameArea],
+    clips: &[ClipMark],
 ) -> DesignResult<()> {
     let size = session.current_frame()?.size;
     let uniform = session.upload_paint_uniform(&white_uniform(size))?;
     let pipes = session.pipes;
     let mut marks = Vec::with_capacity(clips.len());
-    for clip in clips {
+    for ClipMark { clip, boxes } in clips {
         let fan = Fan::new(session, &clip.flat, clip.vertices.clone(), uniform.clone())?;
-        let winding = fan.winding(session, size, area)?.map(|winding| {
+        let [first, ..] = boxes[..] else { continue };
+        let winding = fan.winding(session, size, first)?.map(|winding| {
             let accumulated = view(&winding);
             let resources = [&accumulated, &pipes.dummies.dummy_msaa_4x_rg16f];
             let resources = resources.map(Binding::TextureView);
@@ -295,18 +295,20 @@ pub fn encode_clip_marks(
             // Held until the pass is recorded, so that no later clip reuses the texture.
             (winding, group)
         });
-        marks.push((fan, clip.inverted, winding));
+        marks.push((fan, clip.inverted, boxes, winding));
     }
 
-    let pass = session.frame_pass(area)?;
-    if let Some((fan, ..)) = marks.first().filter(|_| clear) {
+    if let Some((fan, ..)) = marks.first() {
         let [width, height] = size.map(|side| side as f32);
-        // An empty depth range turns the 1.0 that this pipeline marks unstencilled samples with into 0.0.
-        pass.set_viewport(0.0, 0.0, width, height, 0.0, 0.0);
-        fan.fullscreen(pass, &pipes.depth_clip_normal_8bit_4x, None);
-        pass.set_viewport(0.0, 0.0, width, height, 0.0, 1.0);
+        for area in clears {
+            let pass = session.frame_pass(*area)?;
+            // An empty depth range turns the 1.0 that this pipeline marks unstencilled samples with into 0.0.
+            pass.set_viewport(0.0, 0.0, width, height, 0.0, 0.0);
+            fan.fullscreen(pass, &pipes.depth_clip_normal_8bit_4x, None);
+            pass.set_viewport(0.0, 0.0, width, height, 0.0, 1.0);
+        }
     }
-    for (fan, inverted, winding) in &marks {
+    for (fan, inverted, boxes, winding) in &marks {
         let group = winding.as_ref().map(|(_, group)| group);
         let mark = match (inverted, group.is_some()) {
             (false, false) => &pipes.depth_clip_normal_8bit_4x,
@@ -314,10 +316,13 @@ pub fn encode_clip_marks(
             (false, true) => &pipes.depth_clip_normal_hw_4x,
             (true, true) => &pipes.depth_clip_inverted_hw_4x,
         };
-        if group.is_none() {
-            fan.stencil(pass, &pipes.stencil_nonzero_4x, &pipes.stencil_evenodd_4x);
+        for area in *boxes {
+            let pass = session.frame_pass(*area)?;
+            if group.is_none() {
+                fan.stencil(pass, &pipes.stencil_nonzero_4x, &pipes.stencil_evenodd_4x);
+            }
+            fan.fullscreen(pass, mark, group);
         }
-        fan.fullscreen(pass, mark, group);
     }
     Ok(())
 }
@@ -727,9 +732,7 @@ pub fn rasterize_source_alpha_mask(
         } => {
             let path = path_data(dl, path)?;
             let canvas_ts = session.canvas_ts(transform)?;
-            let shift = [0, 1].map(|axis: usize| {
-                (f64::from(offset[axis]) - f64::from(region.origin[axis])) as f32
-            });
+            let shift = mask_shift(region, offset);
             rasterize_path(session, path, fill_rule, canvas_ts, shift, region.size)
         }
         EffectSource::Boolean(id) => {
@@ -741,4 +744,31 @@ pub fn rasterize_source_alpha_mask(
             copy_coverage(session, coverage, target, offset, true)
         }
     }
+}
+
+/// Pixels of `region` that [`rasterize_source_alpha_mask`] fills with 255 for the unmoved `source`, as far as is cheap to know.
+pub fn source_opaque_core(
+    session: &mut GpuReplaySession<'_>,
+    dl: &DisplayList,
+    source: &EffectSource,
+    region: MaskRegion,
+) -> DesignResult<Option<FrameArea>> {
+    let EffectSource::Path {
+        path,
+        fill_rule,
+        transform,
+    } = *source
+    else {
+        return Ok(None);
+    };
+    let path = path_data(dl, path)?;
+    let canvas_ts = session.canvas_ts(transform)?;
+    let shift = mask_shift(region, [0.0; 2]);
+    opaque_core(session, path, fill_rule, canvas_ts, shift, region.size)
+}
+
+/// Translation from frame pixels, moved by `offset`, into the mask of `region`.
+fn mask_shift(region: MaskRegion, offset: [f32; 2]) -> [f32; 2] {
+    let axis = |axis: usize| f64::from(offset[axis]) - f64::from(region.origin[axis]);
+    [axis(0) as f32, axis(1) as f32]
 }

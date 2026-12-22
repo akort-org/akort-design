@@ -16,6 +16,7 @@ use crate::ir::{
     VariableMode, VariableValue, WireGuid,
 };
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
+pub(crate) use baselines_legacy::LegacyDigestMatcher;
 use baselines_legacy::{LegacyRawSchema, hash_node_legacy_raw, hash_style_legacy_raw};
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -132,6 +133,11 @@ enum DigestMode {
     LegacyPreTokenCanonV1,
 }
 
+const LEGACY_DIGEST_MODES: [DigestMode; 2] = [
+    DigestMode::LegacyPreHardeningV2,
+    DigestMode::LegacyPreTokenCanonV1,
+];
+
 pub fn compute_baseline_digests(doc: &AkDesignDocument) -> BaselineDigests {
     let mut schema = LegacyRawSchema::new(doc.preserved.as_deref());
     let nodes = compute_node_digests(doc, DigestMode::Current, &mut schema);
@@ -160,11 +166,9 @@ pub fn compute_legacy_baseline_digests(doc: &AkDesignDocument) -> BaselineDigest
 
 pub fn compute_legacy_baseline_digest_candidates(doc: &AkDesignDocument) -> LegacyBaselineDigests {
     let mut schema = LegacyRawSchema::new(doc.preserved.as_deref());
-    let nodes_v2 = compute_node_digests(doc, DigestMode::LegacyPreHardeningV2, &mut schema);
-    let nodes_v1 = compute_node_digests(doc, DigestMode::LegacyPreTokenCanonV1, &mut schema);
+    let [nodes_v2, nodes_v1] =
+        LEGACY_DIGEST_MODES.map(|mode| compute_node_digests(doc, mode, &mut schema));
     let (collections_v1, variables_v1) = compute_collection_and_variable_digests(doc);
-    let styles_v2 = compute_style_digests(doc, DigestMode::LegacyPreHardeningV2, &mut schema);
-    let styles_v1 = compute_style_digests(doc, DigestMode::LegacyPreTokenCanonV1, &mut schema);
     LegacyBaselineDigests {
         nodes: merge_digest_candidates(nodes_v2, nodes_v1),
         collections: collections_v1
@@ -175,7 +179,7 @@ pub fn compute_legacy_baseline_digest_candidates(doc: &AkDesignDocument) -> Lega
             .into_iter()
             .map(|(k, d)| (k, vec![d]))
             .collect(),
-        styles: merge_digest_candidates(styles_v2, styles_v1),
+        styles: legacy_style_candidates(doc, &mut schema),
     }
 }
 
@@ -198,8 +202,19 @@ pub(crate) fn compute_single_node_baseline_digest(
     doc: &AkDesignDocument,
     node: &NodeRecord,
 ) -> String {
+    sha256_canonical_json(&canonical_node(doc, node, true))
+}
+
+/// `node` without the parts that a baseline digest ignores.
+fn canonical_node(
+    doc: &AkDesignDocument,
+    node: &NodeRecord,
+    canonicalize_refs: bool,
+) -> NodeRecord {
     let mut canonical = node.clone();
-    canonicalize_node_token_refs(&mut canonical, &doc.collections);
+    if canonicalize_refs {
+        canonicalize_node_token_refs(&mut canonical, &doc.collections);
+    }
     canonical.normalize();
     canonical.order_key = String::new();
     canonical.wire_guid = None;
@@ -212,7 +227,21 @@ pub(crate) fn compute_single_node_baseline_digest(
     {
         canonical.parent = None;
     }
-    sha256_canonical_json(&canonical)
+    canonical
+}
+
+fn node_digest(
+    doc: &AkDesignDocument,
+    node: &NodeRecord,
+    mode: DigestMode,
+    schema: &mut LegacyRawSchema<'_>,
+) -> Option<String> {
+    let canonicalize_refs = !matches!(mode, DigestMode::LegacyPreTokenCanonV1);
+    let canonical = canonical_node(doc, node, canonicalize_refs);
+    if matches!(mode, DigestMode::Current) {
+        return Some(sha256_canonical_json(&canonical));
+    }
+    hash_node_legacy_raw(&canonical, schema)
 }
 
 fn compute_node_digests(
@@ -220,36 +249,18 @@ fn compute_node_digests(
     mode: DigestMode,
     schema: &mut LegacyRawSchema<'_>,
 ) -> BTreeMap<NodeId, String> {
-    let canonicalize_refs = !matches!(mode, DigestMode::LegacyPreTokenCanonV1);
-    let project_legacy_raw = !matches!(mode, DigestMode::Current);
-    let mut nodes = BTreeMap::new();
-    for (node_id, node) in &doc.nodes {
-        let mut canonical = node.clone();
-        if canonicalize_refs {
-            canonicalize_node_token_refs(&mut canonical, &doc.collections);
-        }
-        canonical.normalize();
-        canonical.order_key = String::new();
-        canonical.wire_guid = None;
-        canonical.source_id = None;
-        canonical.explicit_layout = Default::default();
-        if canonical
-            .parent
-            .as_ref()
-            .is_some_and(|pid| !doc.nodes.contains_key(pid))
-        {
-            canonical.parent = None;
-        }
-        let digest = if project_legacy_raw {
-            hash_node_legacy_raw(&canonical, schema)
-        } else {
-            Some(sha256_canonical_json(&canonical))
-        };
-        if let Some(digest) = digest {
-            nodes.insert(node_id.clone(), digest);
-        }
-    }
-    nodes
+    doc.nodes
+        .iter()
+        .filter_map(|(id, node)| Some((id.clone(), node_digest(doc, node, mode, schema)?)))
+        .collect()
+}
+
+fn legacy_style_candidates(
+    doc: &AkDesignDocument,
+    schema: &mut LegacyRawSchema<'_>,
+) -> BTreeMap<String, Vec<String>> {
+    let [v2, v1] = LEGACY_DIGEST_MODES.map(|mode| compute_style_digests(doc, mode, schema));
+    merge_digest_candidates(v2, v1)
 }
 
 fn compute_collection_and_variable_digests(

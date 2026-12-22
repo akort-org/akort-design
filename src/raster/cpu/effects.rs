@@ -171,6 +171,7 @@ impl PixelRegion {
 }
 
 impl CpuTinySkiaBackend<'_> {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn apply_drop_shadow(
         &mut self,
         target: &mut Pixmap,
@@ -178,6 +179,7 @@ impl CpuTinySkiaBackend<'_> {
         source: ShadowSource<'_>,
         spec: ShadowSpec,
         show_behind_node: bool,
+        rows: Option<(u32, u32)>,
     ) -> DesignResult<()> {
         source.check_surface(target)?;
         let sigma = clamp_effect_sigma(spec.radius, self.eff_scale);
@@ -206,7 +208,7 @@ impl CpuTinySkiaBackend<'_> {
             }
         }
 
-        self.tint_and_composite(target, clip, &shadow_mask, region.origin(), spec)
+        self.tint_and_composite(target, clip, &shadow_mask, region, spec, rows)
     }
 
     pub(super) fn apply_inner_shadow(
@@ -215,6 +217,7 @@ impl CpuTinySkiaBackend<'_> {
         clip: Option<&Mask>,
         source: ShadowSource<'_>,
         spec: ShadowSpec,
+        rows: Option<(u32, u32)>,
     ) -> DesignResult<()> {
         source.check_surface(target)?;
         let sigma = clamp_effect_sigma(spec.radius, self.eff_scale);
@@ -232,7 +235,7 @@ impl CpuTinySkiaBackend<'_> {
 
         self.spread_and_blur(&mut inv_mask, spread_px, sigma)?;
         intersect_mask_in_place(&mut inv_mask, &shape_mask);
-        self.tint_and_composite(target, clip, &inv_mask, region.origin(), spec)
+        self.tint_and_composite(target, clip, &inv_mask, region, spec, rows)
     }
 
     fn alloc_region_mask(&mut self, r: PixelRegion) -> DesignResult<(Mask, MemoryReservation)> {
@@ -255,6 +258,35 @@ impl CpuTinySkiaBackend<'_> {
     }
 
     fn tint_and_composite(
+        &mut self,
+        target: &mut Pixmap,
+        clip: Option<&Mask>,
+        mask: &Mask,
+        region: PixelRegion,
+        spec: ShadowSpec,
+        rows: Option<(u32, u32)>,
+    ) -> DesignResult<()> {
+        let (x, y) = region.origin();
+        let height = i64::from(mask.height());
+        let (top, bottom) = rows.unwrap_or((0, target.height()));
+        let first = (i64::from(top) - region.min_y).clamp(0, height);
+        let end = (i64::from(bottom) - region.min_y).clamp(0, height);
+        if first >= end {
+            return Ok(());
+        }
+        // The cropped copy pays off only while it and its pixmap stay below the full pixmap.
+        if (end - first) * 5 <= height * 4 {
+            let width = mask.width() as usize;
+            let (mut kept, _kept_res) =
+                self.alloc_mask_evicting(mask.width(), (end - first) as u32)?;
+            kept.data_mut()
+                .copy_from_slice(&mask.data()[first as usize * width..end as usize * width]);
+            return self.tint_and_draw(target, clip, &kept, (x, y + first as i32), spec);
+        }
+        self.tint_and_draw(target, clip, mask, (x, y), spec)
+    }
+
+    fn tint_and_draw(
         &mut self,
         target: &mut Pixmap,
         clip: Option<&Mask>,

@@ -16,6 +16,8 @@ mod override_paths;
 mod paints;
 mod path_encode;
 mod raw_match;
+mod render_only;
+mod scene_headers;
 mod text;
 mod utf;
 mod variables;
@@ -42,6 +44,7 @@ pub(crate) use paints::RawStylePaintDecoder;
 pub(crate) use raw_match::{
     match_preserved_stroke_geometry_with_reader, non_vector_baked_stroke_matches_wire_with_reader,
 };
+pub(crate) use render_only::{RenderOnlyDocument, import_fig_for_render};
 pub use utf::{utf8_offset_to_utf16, utf16_offset_to_utf8};
 pub use zip_pack::CompiledFigStream;
 

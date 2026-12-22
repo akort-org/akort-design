@@ -1,0 +1,241 @@
+use std::ops::Range;
+
+use tiny_skia::{FillRule, Mask, Path, Point, Transform};
+
+use crate::error::DesignResult;
+use crate::ir::Transform2D;
+use crate::raster::display_list::{DisplayList, EffectSource, PaintCmd, ResolvedPaint};
+use crate::raster::paint::crop_to_rows;
+
+use super::compositing::blur_pad_px;
+use super::replay::malformed;
+use super::{CpuTinySkiaBackend, ReplayView};
+
+const AA_MARGIN_PX: f64 = 2.0;
+
+/// Root-surface rows whose pixels can still reach the rows a banded pass keeps.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct VisibleRows {
+    top: f64,
+    bottom: f64,
+}
+
+impl VisibleRows {
+    /// Blurs are the only commands that read other rows, so the kept rows grow by their total reach.
+    pub(super) fn for_band(dl: &DisplayList, kept: Range<u32>, eff_scale: f32) -> Self {
+        let pad = |radius: f32| blur_pad_px(radius, eff_scale) + 1;
+        let reach: i64 = dl
+            .commands
+            .iter()
+            .map(|cmd| match cmd {
+                PaintCmd::BackgroundBlur { spec, .. } => pad(spec.radius),
+                PaintCmd::PushIsolatedLayer {
+                    layer_blur_radius,
+                    bg_blurs,
+                    ..
+                } => {
+                    let behind: i64 = bg_blurs.iter().map(|b| pad(b.radius)).sum();
+                    behind + layer_blur_radius.map_or(0, pad)
+                }
+                PaintCmd::PushPassThroughLayer {
+                    layer_blur_radius, ..
+                } => layer_blur_radius.map_or(0, pad),
+                _ => 0,
+            })
+            .sum();
+        Self {
+            top: f64::from(kept.start) - reach as f64,
+            bottom: f64::from(kept.end) + reach as f64,
+        }
+    }
+
+    fn miss(self, view: ReplayView, [x0, y0, x1, y1]: [f32; 4], ts: Transform, grow: f64) -> bool {
+        let mut min_y = f64::INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for (x, y) in [(x0, y0), (x1, y0), (x1, y1), (x0, y1)] {
+            let mut pt = Point::from_xy(x, y);
+            ts.map_point(&mut pt);
+            if !pt.x.is_finite() || !pt.y.is_finite() {
+                return false;
+            }
+            min_y = min_y.min(f64::from(pt.y));
+            max_y = max_y.max(f64::from(pt.y));
+        }
+        let surface_top = f64::from(view.roi_offset.1);
+        let grow = grow + AA_MARGIN_PX;
+        max_y + surface_top + grow < self.top || min_y + surface_top - grow > self.bottom
+    }
+}
+
+impl CpuTinySkiaBackend<'_> {
+    pub(super) fn draws_no_visible_row(
+        &self,
+        view: ReplayView,
+        bounds: [f32; 4],
+        ts: Transform,
+        grow: f64,
+    ) -> bool {
+        self.visible_rows
+            .is_some_and(|rows| rows.miss(view, bounds, ts, grow))
+    }
+
+    /// Rows of the surface under `view` that must be exact; `None` when that is all of them.
+    pub(super) fn surface_rows(&self, view: ReplayView, height: u32) -> Option<(u32, u32)> {
+        let rows = self.visible_rows?;
+        let offset = f64::from(view.roi_offset.1);
+        let top = (rows.top - offset).floor().clamp(0.0, f64::from(height)) as u32;
+        let bottom = (rows.bottom - offset).ceil().clamp(0.0, f64::from(height)) as u32;
+        (top < bottom && bottom - top < height).then_some((top, bottom))
+    }
+
+    /// Next command to run when `idx`, or the whole group it opens, cannot touch a visible row.
+    pub(super) fn index_after_hidden(
+        &self,
+        dl: &DisplayList,
+        idx: usize,
+        view: ReplayView,
+    ) -> DesignResult<Option<usize>> {
+        let Some(cmd) = dl.commands.get(idx).filter(|_| self.visible_rows.is_some()) else {
+            return Ok(None);
+        };
+        let scene_ts = view.canvas_ts(Transform2D::identity());
+        let path_missed = |id, transform: &Transform2D, grow| {
+            dl.path(id).is_some_and(|path| {
+                self.draws_no_visible_row(view, path.bounds, view.canvas_ts(*transform), grow)
+            })
+        };
+        let opens_group = match cmd {
+            PaintCmd::FillPath {
+                path, transform, ..
+            } => {
+                let hidden = !may_emit_diagnostics(cmd) && path_missed(*path, transform, 0.0);
+                return Ok(hidden.then_some(idx + 1));
+            }
+            PaintCmd::DropShadow {
+                source,
+                offset,
+                radius,
+                spread,
+                ..
+            }
+            | PaintCmd::InnerShadow {
+                source,
+                offset,
+                radius,
+                spread,
+                ..
+            } => {
+                let EffectSource::Path {
+                    path, transform, ..
+                } = source
+                else {
+                    return Ok(None);
+                };
+                let px = |v: f32| (f64::from(v) * f64::from(self.eff_scale)).abs().ceil();
+                let blur = blur_pad_px(*radius, self.eff_scale) as f64;
+                let grow = blur + px(offset[1]) + px(*spread) + AA_MARGIN_PX;
+                return Ok(path_missed(*path, transform, grow).then_some(idx + 1));
+            }
+            PaintCmd::PushClip {
+                path,
+                transform,
+                inverted: false,
+                ..
+            } => path_missed(*path, transform, 0.0),
+            PaintCmd::PushIsolatedLayer {
+                layer_blur_radius,
+                bg_blurs,
+                bounds_hint: Some(bounds),
+                ..
+            } if bg_blurs.is_empty() => {
+                let grow = layer_blur_radius.map_or(0, |r| blur_pad_px(r, self.eff_scale)) + 2;
+                self.draws_no_visible_row(view, *bounds, scene_ts, grow as f64)
+            }
+            PaintCmd::PushPassThroughLayer {
+                layer_blur_radius,
+                max_bg_blur_radius,
+                roi_scene_bounds: Some(bounds),
+                ..
+            } => {
+                let grow = blur_pad_px(layer_blur_radius.unwrap_or(0.0), self.eff_scale)
+                    .max(blur_pad_px(*max_bg_blur_radius, self.eff_scale))
+                    + 4;
+                self.draws_no_visible_row(view, *bounds, scene_ts, grow as f64)
+            }
+            _ => false,
+        };
+        if !opens_group {
+            return Ok(None);
+        }
+        let end = index_after_group(dl, idx)?;
+        Ok(is_self_contained(&dl.commands[idx..end]).then_some(end))
+    }
+}
+
+/// Fills coverage; rows outside `rows` may stay empty.
+pub(super) fn fill_mask_rows(
+    mask: &mut Mask,
+    path: &Path,
+    fill_rule: FillRule,
+    ts: Transform,
+    rows: Option<(u32, u32)>,
+) {
+    match rows.and_then(|(top, bottom)| crop_to_rows(path, ts, top..bottom)) {
+        Some(cropped) => mask.fill_path(&cropped, fill_rule, true, Transform::identity()),
+        None => mask.fill_path(path, fill_rule, true, ts),
+    }
+}
+
+/// Index after the pop that matches the clip or layer pushed at `push_idx`.
+pub(super) fn index_after_group(dl: &DisplayList, push_idx: usize) -> DesignResult<usize> {
+    let step = |cmd: &PaintCmd| match (dl.commands.get(push_idx), cmd) {
+        (Some(PaintCmd::PushClip { .. }), PaintCmd::PushClip { .. })
+        | (Some(PaintCmd::PushIsolatedLayer { .. }), PaintCmd::PushIsolatedLayer { .. })
+        | (Some(PaintCmd::PushPassThroughLayer { .. }), PaintCmd::PushPassThroughLayer { .. }) => 1,
+        (Some(PaintCmd::PushClip { .. }), PaintCmd::PopClip)
+        | (Some(PaintCmd::PushIsolatedLayer { .. }), PaintCmd::PopIsolatedLayer)
+        | (Some(PaintCmd::PushPassThroughLayer { .. }), PaintCmd::PopPassThroughLayer) => -1,
+        _ => 0,
+    };
+    let mut depth = 0_i64;
+    for (idx, cmd) in dl.commands.iter().enumerate().skip(push_idx) {
+        let change = step(cmd);
+        depth += change;
+        if change < 0 && depth == 0 {
+            return Ok(idx + 1);
+        }
+    }
+    Err(malformed(push_idx, "layer or clip push is never popped"))
+}
+
+/// Skipping is safe only when no diagnostic is lost and subtrees stay balanced.
+fn is_self_contained(group: &[PaintCmd]) -> bool {
+    let mut depth = 0_i64;
+    for cmd in group {
+        match cmd {
+            PaintCmd::BeginSubtree { .. } => depth += 1,
+            PaintCmd::EndSubtree => depth -= 1,
+            _ if may_emit_diagnostics(cmd) => return false,
+            _ => {}
+        }
+        if depth < 0 {
+            return false;
+        }
+    }
+    depth == 0
+}
+
+fn may_emit_diagnostics(cmd: &PaintCmd) -> bool {
+    match cmd {
+        PaintCmd::FillPath { paint, .. }
+        | PaintCmd::StrokePath { paint, .. }
+        | PaintCmd::FillBoolean { paint, .. }
+        | PaintCmd::StrokeBoolean { paint, .. } => matches!(paint, ResolvedPaint::Image { .. }),
+        PaintCmd::DrawSvgIcon { .. } | PaintCmd::DrawInlineImage { .. } => true,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+#[path = "row_cull_tests.rs"]
+mod tests;

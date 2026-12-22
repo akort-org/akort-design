@@ -386,7 +386,7 @@ fn full_frames_of_16384_stops_fit_the_cap_until_they_repeat() {
     assert_eq!(rejection(draw(&mut session, &shaded)), expected);
     let charged = (session.work.draw_calls(), session.work.texel_ops());
     assert_eq!(charged, (0, 0));
-    assert_eq!(session.current_frame().unwrap().marked_clips, 0);
+    assert_eq!(session.current_frame().unwrap().marks.clips, 0);
 
     session.work = GpuWorkTracker::default();
     session.pop_clip().unwrap();

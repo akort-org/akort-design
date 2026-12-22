@@ -10,6 +10,8 @@ mod effects_masks;
 mod primitives;
 #[cfg(feature = "gpu")]
 mod supersample_retry;
+#[cfg(feature = "gpu")]
+mod tight_work;
 
 #[cfg(feature = "gpu")]
 use harness::*;

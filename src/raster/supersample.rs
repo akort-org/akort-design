@@ -225,10 +225,12 @@ impl<'a> Rasterizer<'a> {
                             band_cull_active: multi_band,
                             band_cull_pad_px,
                         };
-                        match cpu_backend.replay_into_pixmap(
+                        let kept_rows = pad_top * 2..(pad_top + y1 - y0) * 2;
+                        match cpu_backend.replay_band_into_pixmap(
                             &display_list,
                             &mut band_pixmap,
                             params,
+                            kept_rows,
                             &mut replay_diagnostics,
                         ) {
                             Ok(()) => {}

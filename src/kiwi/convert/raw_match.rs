@@ -14,7 +14,7 @@ use crate::kiwi::stream::{WireStoreReader, scan_parent_index};
 use crate::limits::{DesignLimits, MemoryReservation, RequestMemoryBudget};
 
 use super::blob_table::{BlobBytesLookup, push_budgeted_string_pair};
-use super::geometry::decode_commands_blob_with_budget;
+use super::geometry::{corner_radii_from_kiwi, decode_commands_blob_with_budget};
 use super::paints::{effect_from_kiwi, paint_from_kiwi, resolve_imported_image_hash};
 use super::text::{text_data_from_nc, text_style_from_nc};
 use super::utf::{
@@ -151,21 +151,13 @@ pub(super) fn raw_nc_matches_non_vector_stroke_geometry(
             .filter(|v| v.is_finite())
             .unwrap_or(default)
     };
-    let base_r = f32_or("cornerRadius", 0.0);
+    let raw_radii = corner_radii_from_kiwi(raw_nc);
     let radii = node.corner_radii;
-    if !approx_stroke_f32(
-        f32_or("rectangleTopLeftCornerRadius", base_r),
-        radii.top_left,
-    ) || !approx_stroke_f32(
-        f32_or("rectangleTopRightCornerRadius", base_r),
-        radii.top_right,
-    ) || !approx_stroke_f32(
-        f32_or("rectangleBottomRightCornerRadius", base_r),
-        radii.bottom_right,
-    ) || !approx_stroke_f32(
-        f32_or("rectangleBottomLeftCornerRadius", base_r),
-        radii.bottom_left,
-    ) || !approx_stroke_f32(f32_or("cornerSmoothing", 0.0), node.corner_smoothing)
+    if !approx_stroke_f32(raw_radii.top_left, radii.top_left)
+        || !approx_stroke_f32(raw_radii.top_right, radii.top_right)
+        || !approx_stroke_f32(raw_radii.bottom_right, radii.bottom_right)
+        || !approx_stroke_f32(raw_radii.bottom_left, radii.bottom_left)
+        || !approx_stroke_f32(f32_or("cornerSmoothing", 0.0), node.corner_smoothing)
     {
         return false;
     }

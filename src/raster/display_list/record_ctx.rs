@@ -276,7 +276,7 @@ impl<'a> RecordContext<'a> {
                     _reservation: reservation,
                 }
             };
-            let reader = WireStoreReader::open(
+            let reader = WireStoreReader::open_for_render(
                 schema.as_schema(),
                 &preserved.wire_store,
                 &self.budget,

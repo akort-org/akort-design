@@ -3,6 +3,7 @@
 
 mod cli_mcp;
 mod git_recover;
+mod render_batch;
 
 use std::collections::BTreeMap;
 use std::fs;

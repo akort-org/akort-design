@@ -13,7 +13,7 @@ use akort_design::traits::LayoutEngine;
 
 use crate::common::{MockTextShaper, assert_approx, make_doc, make_frame, make_rect};
 
-type Boxes = BTreeMap<OccurrenceId, LayoutBox>;
+pub(crate) type Boxes = BTreeMap<OccurrenceId, LayoutBox>;
 
 fn layout(doc: &AkDesignDocument, resolved: &ResolvedView) -> Boxes {
     TaffyLayoutEngine
@@ -21,11 +21,11 @@ fn layout(doc: &AkDesignDocument, resolved: &ResolvedView) -> Boxes {
         .expect("layout succeeds")
 }
 
-fn layout_plain(nodes: Vec<NodeRecord>) -> Boxes {
+pub(crate) fn layout_plain(nodes: Vec<NodeRecord>) -> Boxes {
     layout(&make_doc(vec!["root"], nodes), &ResolvedView::default())
 }
 
-fn layout_expanded(doc: &AkDesignDocument) -> Boxes {
+pub(crate) fn layout_expanded(doc: &AkDesignDocument) -> Boxes {
     let instances = expand_scene(doc, &NodeId::new("page-1")).expect("expand scene succeeds");
     let resolved = ResolvedView {
         instances,
@@ -34,11 +34,11 @@ fn layout_expanded(doc: &AkDesignDocument) -> Boxes {
     layout(doc, &resolved)
 }
 
-fn occ(path: &str) -> OccurrenceId {
+pub(crate) fn occ(path: &str) -> OccurrenceId {
     OccurrenceId::new(path)
 }
 
-fn assert_box(map: &Boxes, path: &str, expected: (f32, f32, f32, f32)) {
+pub(crate) fn assert_box(map: &Boxes, path: &str, expected: (f32, f32, f32, f32)) {
     let bx = map[&occ(path)];
     assert_approx(bx.x, expected.0, &format!("{path}.x"));
     assert_approx(bx.y, expected.1, &format!("{path}.y"));
@@ -46,7 +46,7 @@ fn assert_box(map: &Boxes, path: &str, expected: (f32, f32, f32, f32)) {
     assert_approx(bx.height, expected.3, &format!("{path}.height"));
 }
 
-fn padding(top: f32, right: f32, bottom: f32, left: f32) -> Padding {
+pub(crate) fn padding(top: f32, right: f32, bottom: f32, left: f32) -> Padding {
     Padding {
         top,
         right,
@@ -55,13 +55,19 @@ fn padding(top: f32, right: f32, bottom: f32, left: f32) -> Padding {
     }
 }
 
-fn auto_frame(id: &str, w: f32, h: f32, al: AutoLayout, children: Vec<&str>) -> NodeRecord {
+pub(crate) fn auto_frame(
+    id: &str,
+    w: f32,
+    h: f32,
+    al: AutoLayout,
+    children: Vec<&str>,
+) -> NodeRecord {
     let mut frame = make_frame(id, 0.0, 0.0, w, h, children);
     frame.auto_layout = Some(al);
     frame
 }
 
-fn horizontal(justify: Justify, pad: Padding) -> AutoLayout {
+pub(crate) fn horizontal(justify: Justify, pad: Padding) -> AutoLayout {
     AutoLayout {
         mode: LayoutMode::Horizontal,
         justify,
@@ -263,7 +269,7 @@ fn space_evenly_and_space_between_place_children_differently() {
     }
 }
 
-fn instance_of_comp(x: f32, y: f32, w: f32, h: f32) -> NodeRecord {
+pub(crate) fn instance_of_comp(x: f32, y: f32, w: f32, h: f32) -> NodeRecord {
     let mut inst = make_frame("inst", x, y, w, h, vec![]);
     inst.kind = NodeKind::Instance;
     inst.component_id = Some(NodeId::new("comp"));

@@ -1,17 +1,21 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use akort_design::ir::{
-    AkDesignDocument, AssetStore, AutoLayout, CompiledGeometry, GridPlacement, GridTrack,
-    LayoutBox, LayoutMode, NodeId, NodeKind, NodeRecord, OccurrenceId, PageMeta,
+    AkDesignDocument, AssetStore, AutoLayout, CompiledGeometry, CornerRadii, GridPlacement,
+    GridTrack, LayoutBox, LayoutMode, NodeId, NodeKind, NodeRecord, OccurrenceId, PageMeta,
     PreparedRenderData, SourceId, Transform2D,
 };
-use akort_design::kiwi::KiwiFigCompiler;
+use akort_design::kiwi::{
+    KiwiFigCompiler, KiwiValue, decode_binary_schema, decode_fig_container, decode_message,
+    encode_message, read_zip_archive,
+};
 use akort_design::layout::transform_point_2d;
 use akort_design::traits::FigCompiler;
 
 use crate::common::{
     assert_corners_match_wire_and_layout, decode_fig_message_parts, extract_wire_transform,
 };
+use crate::preserved_roundtrip::{encode_test_fig, mk_nc, mk_pi, mk_sz};
 
 #[test]
 fn edited_geometry_parent_relative_transforms_flips_and_grid_roundtrip() {
@@ -456,4 +460,134 @@ fn edited_geometry_parent_relative_transforms_flips_and_grid_roundtrip() {
             .expect("BothFlipsRot wire NC 2"),
     );
     assert_corners_match_wire_and_layout(&both_flips_node, rt2_both, wire_both2);
+}
+
+/// Name, whether corners are independent, stored radius fields and expected radii.
+type RadiusCase<'a> = (&'a str, bool, Vec<(&'a str, f32)>, CornerRadii);
+
+#[test]
+fn omitted_corner_is_square_only_when_corners_are_independent() {
+    let [tl, tr, br, bl] = ["TopLeft", "TopRight", "BottomRight", "BottomLeft"]
+        .map(|corner| format!("rectangle{corner}CornerRadius"));
+    let radii = |top_left, top_right, bottom_right, bottom_left| CornerRadii {
+        top_left,
+        top_right,
+        bottom_right,
+        bottom_left,
+    };
+    let cases: [RadiusCase<'_>; 5] = [
+        (
+            "stale-uniform",
+            true,
+            vec![
+                ("cornerRadius", 12.0),
+                (&tr, 12.0),
+                (&br, 12.0),
+                (&bl, 12.0),
+            ],
+            radii(0.0, 12.0, 12.0, 12.0),
+        ),
+        (
+            "top-only",
+            true,
+            vec![(&tl, 40.0), (&tr, 40.0)],
+            radii(40.0, 40.0, 0.0, 0.0),
+        ),
+        (
+            "all-square",
+            true,
+            vec![("cornerRadius", 12.0)],
+            CornerRadii::default(),
+        ),
+        (
+            "uniform",
+            false,
+            vec![("cornerRadius", 5.0)],
+            CornerRadii::uniform(5.0),
+        ),
+        (
+            "linked",
+            false,
+            vec![("cornerRadius", 8.0), (&tr, 3.0)],
+            radii(8.0, 3.0, 8.0, 8.0),
+        ),
+    ];
+
+    let page = vec![("parentIndex", mk_pi(0, 0, "!"))];
+    let mut ncs = vec![
+        mk_nc(0, 0, "DOCUMENT", "Document", vec![]),
+        mk_nc(1, 1, "CANVAS", "Page 1", page),
+    ];
+    for (local, (name, independent, fields, _)) in (100_u32..).zip(&cases) {
+        let mut extra = vec![
+            ("parentIndex", mk_pi(1, 1, &format!("{local:06}"))),
+            ("size", mk_sz(100.0, 60.0)),
+        ];
+        if *independent {
+            extra.push(("rectangleCornerRadiiIndependent", KiwiValue::Bool(true)));
+        }
+        extra.extend(fields.iter().map(|&(k, v)| (k, KiwiValue::Float(v))));
+        ncs.push(mk_nc(1, local, "FRAME", name, extra));
+    }
+
+    let compiler = KiwiFigCompiler::new();
+    let source = encode_test_fig(ncs, vec![]);
+    let (mut doc, assets) = compiler.import_fig(&source).expect("import");
+    let check = |doc: &AkDesignDocument, stage: &str| {
+        for (name, _, _, want) in &cases {
+            let node = doc.nodes.values().find(|node| node.name == *name);
+            assert_eq!(
+                node.expect("imported node").corner_radii,
+                *want,
+                "{stage}: {name}"
+            );
+        }
+    };
+    check(&doc, "import");
+
+    let unedited = compiler
+        .compile_fig(&doc, &assets, None)
+        .expect("compile unedited");
+    let (before, after) = (frame_wires(&source), frame_wires(&unedited));
+    assert_eq!(before.len(), cases.len());
+    for (name, (_, bytes)) in &before {
+        assert_eq!(bytes, &after[name].1, "unedited wire bytes: {name}");
+    }
+
+    for node in doc.nodes.values_mut() {
+        node.opacity = 0.5;
+    }
+    let edited = compiler
+        .compile_fig(&doc, &assets, None)
+        .expect("compile edited");
+    let wire = &frame_wires(&edited)["stale-uniform"].0;
+    assert_eq!(wire.field(&tl), Some(&KiwiValue::Float(0.0)));
+    assert_eq!(wire.field(&tr), Some(&KiwiValue::Float(12.0)));
+    assert_eq!(
+        wire.field("rectangleCornerRadiiIndependent"),
+        Some(&KiwiValue::Bool(true))
+    );
+    check(&compiler.import_fig(&edited).expect("reimport").0, "edited");
+}
+
+/// Decoded node change and its encoded bytes for every frame, by name.
+fn frame_wires(fig: &[u8]) -> BTreeMap<String, (KiwiValue, Vec<u8>)> {
+    let unpacked = fig.starts_with(b"PK").then(|| {
+        let mut zip = read_zip_archive(fig).expect("read fig zip");
+        zip.remove("canvas.fig").expect("canvas.fig")
+    });
+    let container = decode_fig_container(unpacked.as_deref().unwrap_or(fig)).expect("container");
+    let schema = decode_binary_schema(&container.schema_raw).expect("schema");
+    let message = decode_message(&schema, "Message", &container.data_raw).expect("message");
+    let nodes = message.field("nodeChanges").and_then(KiwiValue::as_array);
+    let text = |nc: &KiwiValue, key| nc.field(key).and_then(KiwiValue::as_str).map(str::to_owned);
+    nodes
+        .expect("nodeChanges")
+        .iter()
+        .filter(|nc| text(nc, "type").as_deref() == Some("FRAME"))
+        .map(|nc| {
+            let bytes = encode_message(&schema, "NodeChange", nc).expect("encode node change");
+            (text(nc, "name").expect("name"), (nc.clone(), bytes))
+        })
+        .collect()
 }

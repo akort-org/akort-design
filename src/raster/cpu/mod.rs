@@ -2,6 +2,7 @@ mod compositing;
 mod effects;
 mod images;
 mod replay;
+mod row_cull;
 mod svg_images;
 
 pub(crate) use images::DecodedAsset;
@@ -11,6 +12,7 @@ pub(crate) use images::test_assets;
 pub(crate) use images::tile_scaling_factor;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::ops::Range;
 use std::sync::Arc;
 
 use tiny_skia::{FillRule, Mask, Path, Pixmap, Transform};
@@ -21,6 +23,8 @@ use crate::limits::{MemoryReservation, RequestMemoryBudget};
 use crate::raster::display_list::{BooleanId, DisplayList, StrokeAlignClip};
 use crate::raster::{push_diagnostic_dedup_into, transform2d_to_skia};
 use crate::traits::AssetLookup;
+
+use row_cull::VisibleRows;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct CpuReplayParams {
@@ -83,6 +87,7 @@ pub(crate) struct CpuTinySkiaBackend<'a> {
     assets: &'a dyn AssetLookup,
     budget: RequestMemoryBudget,
     eff_scale: f32,
+    visible_rows: Option<VisibleRows>,
     decoded_images: BTreeMap<String, DecodedAsset>,
     decoded_image_lru: VecDeque<String>,
     decoded_images_total_bytes: usize,
@@ -99,6 +104,7 @@ impl<'a> CpuTinySkiaBackend<'a> {
             assets,
             budget,
             eff_scale: 1.0,
+            visible_rows: None,
             decoded_images: BTreeMap::new(),
             decoded_image_lru: VecDeque::new(),
             decoded_images_total_bytes: 0,
@@ -116,6 +122,34 @@ impl<'a> CpuTinySkiaBackend<'a> {
     }
 
     pub(crate) fn replay_into_pixmap(
+        &mut self,
+        display_list: &DisplayList,
+        target: &mut Pixmap,
+        params: CpuReplayParams,
+        diagnostics: &mut Vec<CapabilityDiagnostic>,
+    ) -> DesignResult<()> {
+        self.visible_rows = None;
+        self.replay_pass(display_list, target, params, diagnostics)
+    }
+
+    /// Only `kept_rows` of `target` are exact afterwards; other rows may miss whole commands.
+    pub(crate) fn replay_band_into_pixmap(
+        &mut self,
+        display_list: &DisplayList,
+        target: &mut Pixmap,
+        params: CpuReplayParams,
+        kept_rows: Range<u32>,
+        diagnostics: &mut Vec<CapabilityDiagnostic>,
+    ) -> DesignResult<()> {
+        self.visible_rows = Some(VisibleRows::for_band(
+            display_list,
+            kept_rows,
+            params.eff_scale,
+        ));
+        self.replay_pass(display_list, target, params, diagnostics)
+    }
+
+    fn replay_pass(
         &mut self,
         display_list: &DisplayList,
         target: &mut Pixmap,

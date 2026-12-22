@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use akort_design::engine::{DesignEngine, RenderRequest, WatchConfig};
+use akort_design::engine::{DesignEngine, RenderRequest, RenderResult, WatchConfig};
 use akort_design::error::DesignResult;
 use akort_design::ir::{
     DiffOptions, ParityTarget, RenderBackend, ResolvedRenderBackend, ThemeOverlay, ViewportSpec,
@@ -21,6 +21,7 @@ use super::json_out::{
     RenderSvgFileOutput, RenderSvgInlineOutput, WatchOnceJsonOutput, WatchRecompiledJsonOutput,
     emit_diagnostics_stderr,
 };
+use super::render_batch::{BatchArgs, run_render_batch};
 use super::{cell_slug, matrix_opts, open_file};
 
 pub(super) fn run_render(cmd: &ParsedCmd) -> DesignResult<u8> {
@@ -60,6 +61,35 @@ pub(super) fn run_render(cmd: &ParsedCmd) -> DesignResult<u8> {
         return Err(invalid_param(
             "matrix flags (--all-modes, --all-viewports, --matrix, --max-matrix) are not supported when rendering `.fig` files directly",
         ));
+    }
+
+    let nodes = cmd.list("--node");
+    if nodes.len() > 1 {
+        if fmt == "svg" || cmd.theme.is_matrix() {
+            return Err(invalid_param(
+                "repeated `--node` renders PNG only and cannot be combined with matrix flags",
+            ));
+        }
+        let req = RenderRequest {
+            overlay: ov,
+            viewport: vp,
+            scale,
+            max_edge,
+            background: None,
+            backend,
+        };
+        return run_render_batch(
+            &engine,
+            &BatchArgs {
+                rel: &rel,
+                nodes: &nodes,
+                req: &req,
+                out_dir: out.map(Path::new),
+                direct,
+                is_fig,
+                json: cmd.json,
+            },
+        );
     }
 
     if cmd.theme.is_matrix() {
@@ -210,12 +240,22 @@ fn render_one(engine: &DesignEngine, args: RenderOneArgs<'_>) -> DesignResult<Re
     } else {
         engine.render(args.rel, args.node, &req)?
     };
-    if let Some(p) = args.out_p {
+    let png = write_png_output(args.rel, args.direct || args.is_fig, args.out_p, res)?;
+    Ok(RenderOneOutput::Png(png))
+}
+
+pub(super) fn write_png_output(
+    rel: &str,
+    direct: bool,
+    out_p: Option<&Path>,
+    res: RenderResult,
+) -> DesignResult<RenderPngOutput> {
+    if let Some(p) = out_p {
         write_file_atomic(p, &res.output.png_bytes)?;
     }
     let backend_used = res.backend_used();
-    Ok(RenderOneOutput::Png(RenderPngOutput {
-        file: args.rel.to_owned(),
+    Ok(RenderPngOutput {
+        file: rel.to_owned(),
         format: "png",
         width: res.output.image.width,
         height: res.output.image.height,
@@ -224,11 +264,11 @@ fn render_one(engine: &DesignEngine, args: RenderOneArgs<'_>) -> DesignResult<Re
         compiled_fig_path: res.artifact.path,
         compiled_fig_sha256: res.artifact.sha256,
         cache_hit: res.artifact.cache_hit,
-        direct: args.direct || args.is_fig,
+        direct,
         backend_used,
-        out: args.out_p.map(|p| p.to_string_lossy().into_owned()),
+        out: out_p.map(|p| p.to_string_lossy().into_owned()),
         diagnostics: res.output.diagnostics,
-    }))
+    })
 }
 
 pub(super) fn run_diff(cmd: &ParsedCmd) -> DesignResult<u8> {

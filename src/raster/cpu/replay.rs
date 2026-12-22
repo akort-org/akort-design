@@ -22,6 +22,7 @@ use crate::raster::paint::{
 use super::compositing::SurfaceStack;
 use super::effects::{ResolvedBgBlur, ShadowSource, ShadowSpec};
 use super::images::PaintGeometry;
+use super::row_cull::{fill_mask_rows, index_after_group};
 use super::{BooleanCoverage, CachedStroke, CpuReplayParams, CpuTinySkiaBackend, ReplayView};
 
 const STROKE_CACHE_CAP_BYTES: usize = 8 * 1024 * 1024;
@@ -58,6 +59,10 @@ impl CpuTinySkiaBackend<'_> {
         while let Some(cmd) = dl.commands.get(idx) {
             let mut next = idx + 1;
             let view = surfaces.view();
+            if let Some(after) = self.index_after_hidden(dl, idx, view)? {
+                idx = after;
+                continue;
+            }
             match cmd {
                 PaintCmd::BeginSubtree {
                     cull_bounds,
@@ -94,6 +99,7 @@ impl CpuTinySkiaBackend<'_> {
                             fill_rule: fill_rule.to_skia(),
                             transform: view.canvas_ts(*transform),
                             node_size: *node_size,
+                            rows: self.surface_rows(view, surfaces.size().1),
                         };
                         let (target, clip) = surfaces.target_and_clip();
                         self.dispatch_paint_fill(
@@ -165,7 +171,7 @@ impl CpuTinySkiaBackend<'_> {
                         *bounds_hint,
                     )?;
                     if !pushed {
-                        next = index_after_layer(dl, idx)?;
+                        next = index_after_group(dl, idx)?;
                     }
                 }
                 PaintCmd::PopIsolatedLayer => self.pop_isolated_layer(&mut surfaces)?,
@@ -183,7 +189,7 @@ impl CpuTinySkiaBackend<'_> {
                         *roi_scene_bounds,
                     )?;
                     if !pushed {
-                        next = index_after_layer(dl, idx)?;
+                        next = index_after_group(dl, idx)?;
                     }
                 }
                 PaintCmd::PopPassThroughLayer => self.pop_pass_through_layer(&mut surfaces)?,
@@ -362,11 +368,20 @@ impl CpuTinySkiaBackend<'_> {
         else {
             return Ok(());
         };
+        let b = expanded.stroke_path.bounds();
+        let ink = [b.left(), b.top(), b.right(), b.bottom()];
+        if expanded.arrow_caps_path.is_none()
+            && !matches!(cmd.paint, ResolvedPaint::Image { .. })
+            && self.draws_no_visible_row(surfaces.view(), ink, ts, 0.0)
+        {
+            return Ok(());
+        }
         let geom = PaintGeometry {
             path: &expanded.stroke_path,
             fill_rule: expanded.fill_rule,
             transform: ts,
             node_size: cmd.node_size,
+            rows: self.surface_rows(surfaces.view(), surfaces.size().1),
         };
         match expanded.align_clip {
             StrokeAlignClip::None => {
@@ -387,7 +402,7 @@ impl CpuTinySkiaBackend<'_> {
                 };
                 let (cw, ch) = surfaces.size();
                 let (mut align_mask, _res) = self.alloc_mask_evicting(cw, ch)?;
-                align_mask.fill_path(&base_path, base_rule, true, ts);
+                fill_mask_rows(&mut align_mask, &base_path, base_rule, ts, geom.rows);
                 if expanded.align_clip == StrokeAlignClip::Outside {
                     align_mask.invert();
                 }
@@ -593,12 +608,13 @@ impl CpuTinySkiaBackend<'_> {
         spec: ShadowSpec,
         kind: ShadowKind,
     ) -> DesignResult<()> {
+        let rows = self.surface_rows(surfaces.view(), surfaces.size().1);
         let (target, clip) = surfaces.target_and_clip();
         match kind {
             ShadowKind::Drop { show_behind_node } => {
-                self.apply_drop_shadow(target, clip, source, spec, show_behind_node)
+                self.apply_drop_shadow(target, clip, source, spec, show_behind_node, rows)
             }
-            ShadowKind::Inner => self.apply_inner_shadow(target, clip, source, spec),
+            ShadowKind::Inner => self.apply_inner_shadow(target, clip, source, spec, rows),
         }
     }
 
@@ -634,6 +650,7 @@ impl CpuTinySkiaBackend<'_> {
             fill_rule: FillRule::Winding,
             transform: ts,
             node_size: cmd.node_size,
+            rows: self.surface_rows(view, ch),
         };
         let owned_mask = match stroke {
             Some((weight, align)) => {
@@ -780,7 +797,7 @@ impl CpuTinySkiaBackend<'_> {
     }
 }
 
-fn malformed(idx: usize, what: &str) -> DesignError {
+pub(super) fn malformed(idx: usize, what: &str) -> DesignError {
     DesignError::Internal(format!("malformed display list at command {idx}: {what}"))
 }
 
@@ -808,27 +825,6 @@ fn subtree_end(dl: &DisplayList, idx: usize, end_index: u32) -> DesignResult<usi
         .ok()
         .filter(|&end| end > idx && matches!(dl.commands.get(end), Some(PaintCmd::EndSubtree)))
         .ok_or_else(|| malformed(idx, "BeginSubtree has no valid end_index"))
-}
-
-fn index_after_layer(dl: &DisplayList, push_idx: usize) -> DesignResult<usize> {
-    let isolated = matches!(
-        dl.commands.get(push_idx),
-        Some(PaintCmd::PushIsolatedLayer { .. })
-    );
-    let mut depth = 0_usize;
-    for (idx, cmd) in dl.commands.iter().enumerate().skip(push_idx) {
-        match cmd {
-            PaintCmd::PushIsolatedLayer { .. } if isolated => depth += 1,
-            PaintCmd::PushPassThroughLayer { .. } if !isolated => depth += 1,
-            PaintCmd::PopIsolatedLayer if isolated => depth -= 1,
-            PaintCmd::PopPassThroughLayer if !isolated => depth -= 1,
-            _ => continue,
-        }
-        if depth == 0 {
-            return Ok(idx + 1);
-        }
-    }
-    Err(malformed(push_idx, "layer push is never popped"))
 }
 
 fn is_outside_band(

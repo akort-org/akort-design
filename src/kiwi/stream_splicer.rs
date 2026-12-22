@@ -1,4 +1,5 @@
 use super::*;
+use crate::kiwi::schema_table::KiwiField;
 
 #[derive(Debug)]
 pub struct WireMessageSplicer<'a> {

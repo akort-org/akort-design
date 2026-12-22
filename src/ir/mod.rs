@@ -13,6 +13,7 @@ pub mod resolved;
 pub mod text;
 pub mod text_paint;
 pub mod variable;
+mod wire_render_only;
 pub mod wire_types;
 mod wire_types_derived;
 
@@ -43,6 +44,7 @@ pub use resolved::*;
 pub use text::*;
 pub use text_paint::*;
 pub use variable::*;
+pub use wire_render_only::RenderOnlyMessage;
 pub use wire_types::*;
 
 use std::collections::BTreeMap;

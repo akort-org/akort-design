@@ -8,10 +8,10 @@ use crate::ir::{
     NodeKind, NodeRecord, PageMeta, PreservedFigData, PropertyValue, SourceId, WireGuid,
     WireNodeSlice,
 };
-use crate::kiwi::schema_table::{KiwiSchema, KiwiValue};
+use crate::kiwi::schema_table::KiwiValue;
 use crate::kiwi::stream::WireStoreReader;
 use crate::kiwi::wire::reserve_additional;
-use crate::limits::{DesignLimits, MemoryReservation, RequestMemoryBudget};
+use crate::limits::{MemoryReservation, RequestMemoryBudget};
 
 use super::AKORT_SEMANTIC_ID_KEY;
 use super::blob_table::{GuidAllocator, push_budgeted_vec};
@@ -20,11 +20,11 @@ use super::component_props::{
     PreservedPropDefs, collect_prop_def_canonical_map, parse_wire_guid_str,
     resolve_prop_def_canonical_chains,
 };
-use super::import_pass::decode_node_slice;
 use super::node_export::{
     ExportStackItem, NodeExportCtx, NodeExportState, export_page_subtree_nodes,
 };
 use super::raw_match::{children_raw_positions_valid, scan_primary_parent_index};
+use super::scene_headers::NodeDecoder;
 use super::utf::{guid_from_kiwi, plugin_data_from_nc, read_akort_plugin};
 
 const REF_ENTRY_BYTES: usize = 48;
@@ -628,12 +628,10 @@ impl LayerKey {
 type SiblingMap = BTreeMap<WireGuid, Vec<(String, WireGuid)>>;
 
 pub(super) struct SceneWire<'a> {
-    pub(super) schema: &'a KiwiSchema,
-    pub(super) data_raw: &'a [u8],
+    pub(super) decoder: &'a NodeDecoder<'a>,
     pub(super) store: &'a CompactWireStore,
     pub(super) children_by_parent: &'a SiblingMap,
     pub(super) budget: &'a RequestMemoryBudget,
-    pub(super) limits: &'a DesignLimits,
 }
 
 #[derive(Default)]
@@ -644,7 +642,7 @@ struct VisibleMaster {
 
 impl SceneWire<'_> {
     fn decode(&self, slice: WireNodeSlice) -> DesignResult<(KiwiValue, MemoryReservation)> {
-        decode_node_slice(self.schema, self.data_raw, slice, self.budget, self.limits)
+        self.decoder.whole(slice)
     }
 
     fn load_visible_master(

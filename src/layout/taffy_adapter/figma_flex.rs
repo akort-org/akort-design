@@ -7,10 +7,11 @@ use taffy::style::{
 };
 use taffy::{Layout, NodeId as TaffyNodeId, TaffyError, TaffyTree};
 
+use super::style_map::fills_grid_column;
 use super::transforms::{combine_min_opt, sanitize_coord, sanitize_non_neg};
-use super::{LeafContext, TaffyNodeMeta};
+use super::{LeafContext, MainSize, NodePlacement, ParentFlexContext, TaffyNodeMeta};
 use crate::error::{DesignError, DesignResult};
-use crate::ir::{AutoLayout, LayoutMode, NodeKind, NodeRecord};
+use crate::ir::{Align, AutoLayout, GridTrack, LayoutMode, NodeKind, NodeRecord, SizingMode};
 use crate::layout::bounds::layout_border_weights;
 
 #[derive(Clone, Copy)]
@@ -90,12 +91,7 @@ pub(super) fn authored_padding_border(
 }
 
 pub(super) fn style_inset_sums(style: &Style) -> Size<f32> {
-    let padding = style.padding.map(px);
-    let border = style.border.map(px);
-    Size {
-        width: padding.left + padding.right + border.left + border.right,
-        height: padding.top + padding.bottom + border.top + border.bottom,
-    }
+    style.padding.map(px).sum_axes() + style.border.map(px).sum_axes()
 }
 
 fn axis_limit(
@@ -133,34 +129,159 @@ pub(super) fn clamp_insets_to_size(style: &mut Style) {
     }
 }
 
-// Taffy floors each zero basis at its own padding, so growing siblings need one shared basis.
+// Taffy floors each zero basis at its own insets; Figma shares padding but adds each child's own border.
 pub(super) fn equalize_grow_basis(
     taffy: &mut TaffyTree<LeafContext>,
     mode: LayoutMode,
     children: &[TaffyNodeId],
 ) -> DesignResult<()> {
+    let main = |size: Size<f32>| match mode {
+        LayoutMode::Horizontal => Some(size.width),
+        LayoutMode::Vertical => Some(size.height),
+        LayoutMode::Grid | LayoutMode::None => None,
+    };
     let mut growing = Vec::new();
     for &id in children {
         let style = taffy.style(id).map_err(layout_error)?;
-        if style.flex_grow > 0.0 {
-            let sums = style_inset_sums(style);
-            let main = match mode {
-                LayoutMode::Horizontal => sums.width,
-                LayoutMode::Vertical => sums.height,
-                LayoutMode::Grid | LayoutMode::None => return Ok(()),
-            };
-            growing.push((id, main));
+        if style.flex_grow > 0.0
+            && let Some(padding) = main(style.padding.map(px).sum_axes())
+            && let Some(border) = main(style.border.map(px).sum_axes())
+        {
+            growing.push((id, padding, border));
         }
     }
-    let basis = growing.iter().map(|&(_, sum)| sum).fold(0.0, f32::max);
-    if growing.iter().all(|&(_, sum)| sum == basis) {
+    let shared = growing.iter().map(|&(_, pad, _)| pad).fold(0.0, f32::max);
+    if growing.iter().all(|&(_, pad, _)| pad == shared) {
         return Ok(());
     }
-    for (id, _) in growing {
+    for (id, _, border) in growing {
         let mut style = taffy.style(id).map_err(layout_error)?.clone();
-        style.flex_basis = Dimension::length(basis);
+        style.flex_basis = Dimension::length(shared + border);
         taffy.set_style(id, style).map_err(layout_error)?;
     }
+    Ok(())
+}
+
+fn tracks_settled(tracks: &[GridTrack], container: bool) -> bool {
+    !tracks.is_empty()
+        && tracks.iter().all(|track| match track {
+            GridTrack::Fixed(_) => true,
+            GridTrack::Fr(_) => container,
+            GridTrack::Auto | GridTrack::Hug => false,
+        })
+}
+
+// An axis is settled when its length comes from the node itself or from outside, not from its content.
+pub(super) fn settled_axes(
+    node: &NodeRecord,
+    parent: Option<ParentFlexContext<'_>>,
+    root: Option<&NodePlacement>,
+) -> Size<bool> {
+    let own = Size {
+        width: node.layout_sizing_h != SizingMode::Hug,
+        height: node.layout_sizing_v != SizingMode::Hug,
+    };
+    let fills = Size {
+        width: node.layout_sizing_h == SizingMode::Fill,
+        height: node.layout_sizing_v == SizingMode::Fill,
+    };
+    let Some(ParentFlexContext {
+        layout,
+        main_size,
+        settled,
+    }) = parent
+    else {
+        return Size {
+            width: own.width || root.is_some_and(|p| p.forced_w.is_some()),
+            height: own.height || root.is_some_and(|p| p.forced_h.is_some()),
+        };
+    };
+    let grows = node.layout_grow > 0.0;
+    let stretches = node.align_self == Some(Align::Stretch);
+    let hug_stretches =
+        stretches || (node.align_self.is_none() && layout.align_items == Align::Stretch);
+    let main = |own: bool, fill: bool| {
+        if fill || grows {
+            main_size.is_known()
+        } else {
+            own
+        }
+    };
+    let cross = |own: bool, fill: bool, outside: bool| {
+        if fill || stretches || (!own && hug_stretches) {
+            outside && !layout.wrap
+        } else {
+            own
+        }
+    };
+    match layout.mode {
+        LayoutMode::Horizontal => Size {
+            width: main(own.width, fills.width),
+            height: cross(own.height, fills.height, settled.height),
+        },
+        LayoutMode::Vertical => Size {
+            width: cross(own.width, fills.width, settled.width),
+            height: main(own.height, fills.height),
+        },
+        LayoutMode::Grid => Size {
+            width: if fills_grid_column(node) {
+                tracks_settled(&layout.grid_columns, settled.width)
+            } else {
+                own.width
+            },
+            height: if fills.height || stretches {
+                tracks_settled(&layout.grid_rows, settled.height)
+            } else {
+                own.height
+            },
+        },
+        LayoutMode::None => own,
+    }
+}
+
+pub(super) fn resolve_main_size(
+    node: &NodeRecord,
+    mode: LayoutMode,
+    settled: Size<bool>,
+) -> MainSize {
+    let (settled, sizing, stored) = match mode {
+        LayoutMode::Horizontal => (settled.width, node.layout_sizing_h, node.width),
+        LayoutMode::Vertical => (settled.height, node.layout_sizing_v, node.height),
+        LayoutMode::Grid | LayoutMode::None => return MainSize::Settled,
+    };
+    if settled {
+        MainSize::Settled
+    } else if sizing != SizingMode::Hug {
+        MainSize::Stretched
+    } else if stored.is_finite() && stored > 0.0 {
+        MainSize::Implicit(stored)
+    } else {
+        MainSize::Content
+    }
+}
+
+// Figma keeps the stored size of a hugging parent while a visible child grows inside it.
+pub(super) fn keep_implicit_size(
+    taffy: &TaffyTree<LeafContext>,
+    mode: LayoutMode,
+    children: &[TaffyNodeId],
+    stored: f32,
+    style: &mut Style,
+) -> DesignResult<()> {
+    let mut grows = false;
+    for &id in children {
+        grows |= taffy.style(id).map_err(layout_error)?.flex_grow > 0.0;
+    }
+    if !grows {
+        return Ok(());
+    }
+    let (min, max) = if mode == LayoutMode::Horizontal {
+        (&mut style.min_size.width, style.max_size.width)
+    } else {
+        (&mut style.min_size.height, style.max_size.height)
+    };
+    let kept = combine_min_opt(Some(stored), auto_px(max)).unwrap_or(stored);
+    *min = LengthPercentageAuto::length(auto_px(*min).map_or(kept, |min| min.max(kept)));
     Ok(())
 }
 

@@ -554,6 +554,7 @@ fn property_value_wire_types_and_project_limits_contracts() {
             payload_range: WireByteRange::new(66, 29),
         }],
         header_field_ranges: vec![WireByteRange::new(0, 4)],
+        render_only: None,
     };
     let store_rt: CompactWireStore =
         serde_json::from_str(&serde_json::to_string(&store).expect("ser store")).expect("de store");

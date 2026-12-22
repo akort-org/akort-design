@@ -9,6 +9,8 @@ use akort_design::ir::{
 use akort_design::lint::LintReport;
 use serde::Serialize;
 
+use crate::args::CliErrorDetail;
+
 #[derive(Serialize)]
 pub(super) struct CheckJsonOutput<'a> {
     pub(super) passed: bool,
@@ -123,6 +125,23 @@ pub(super) struct RenderPngOutput {
     pub(super) backend_used: ResolvedRenderBackend,
     pub(super) out: Option<String>,
     pub(super) diagnostics: Vec<CapabilityDiagnostic>,
+}
+
+/// Exactly one of `result` and `error` is set.
+#[derive(Serialize)]
+pub(super) struct RenderBatchNodeOutput<'a> {
+    pub(super) node_id: &'a str,
+    pub(super) result: Option<RenderPngOutput>,
+    pub(super) error: Option<CliErrorDetail>,
+}
+
+#[derive(Serialize)]
+pub(super) struct RenderBatchJsonOutput<'a> {
+    pub(super) file: &'a str,
+    pub(super) format: &'static str,
+    pub(super) rendered: usize,
+    pub(super) failed: usize,
+    pub(super) nodes: &'a [RenderBatchNodeOutput<'a>],
 }
 
 #[derive(Serialize)]

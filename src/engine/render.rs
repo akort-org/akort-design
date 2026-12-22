@@ -5,26 +5,21 @@ use crate::assets::png_budget::{
 use crate::error::{DesignError, DesignResult};
 use crate::fs::FileSection;
 use crate::ir::{
-    AkDesignDocument, AssetStore, CapabilityDiagnostic, CompiledFigArtifact, DiffOptions,
-    ParityReport, ParityTarget, ParseMode, RenderBackend, RgbaImage, ThemeOverlay,
+    AkDesignDocument, AssetStore, CapabilityDiagnostic, CompiledFigArtifact, ParityReport,
+    ParityTarget, RenderBackend, ResolvedView, RgbaImage, ThemeOverlay,
 };
-use crate::kiwi::convert::{
-    FigImportSource, import_fig_source_with_budget_and_limits, import_fig_with_budget_and_limits,
-};
+use crate::kiwi::convert::{FigImportSource, RenderOnlyDocument, import_fig_for_render};
 use crate::limits::{DesignLimits, RequestMemoryBudget};
-use crate::linker::sha256_hex;
 use crate::raster::{RasterOptions, RasterOutput, Rasterizer};
-use crate::traits::RenderAndCompare;
+use crate::traits::{ParitySession, RenderAndCompare};
 
-use super::filter::{
-    build_parity_overlay, format_capability_diagnostics, render_target_from_rasterizer,
-    validate_render_request,
-};
+use super::filter::{render_target_from_rasterizer, validate_render_request};
 use super::load::is_fig_path;
+use super::render_session::validate_compared_target;
 use super::{
-    CompileFigOptions, CompiledFig, CompiledFigBytes, DesignEngine, DiffPixelInputs, RenderRequest,
-    RenderResult, RenderedPngPayload, SSIM_CHECK_DISABLED, diff_rgba_normalized,
-    enforce_render_limits_before_raster, extend_diagnostics_dedup, into_png_payload,
+    CompiledFig, CompiledFigBytes, DesignEngine, DiffPixelInputs, RenderRequest, RenderResult,
+    RenderedPngPayload, enforce_render_limits_before_raster, extend_diagnostics_dedup,
+    into_png_payload,
 };
 
 impl DesignEngine {
@@ -139,28 +134,46 @@ impl DesignEngine {
         budget: &RequestMemoryBudget,
         limits: &DesignLimits,
     ) -> DesignResult<RasterOutput> {
-        let effective_limits = limits.clamped_to_hard_ceilings();
-        let effective_budget = Self::effective_budget(Some(budget), &effective_limits);
-        let resolved = self.resolve_linked_view_with_limits(
+        let limits = limits.clamped_to_hard_ceilings();
+        // Without a node the raster draws the first page.
+        let target = node_id.or_else(|| doc.pages.first().map(|page| page.id.as_str()));
+        let resolved = self.resolve_linked_view_scoped(
             doc,
             overlay,
             req.viewport.as_ref(),
-            &effective_limits,
+            &limits,
+            target.as_ref().map(std::slice::from_ref),
         )?;
+        let assets = WorkspaceAssetStore::from_asset_store(assets);
+        self.rasterize_resolved_with_limits(doc, &resolved, &assets, node_id, req, budget, &limits)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn rasterize_resolved_with_limits(
+        &self,
+        doc: &AkDesignDocument,
+        resolved: &ResolvedView,
+        asset_store: &WorkspaceAssetStore,
+        node_id: Option<&str>,
+        req: &RenderRequest,
+        budget: &RequestMemoryBudget,
+        limits: &DesignLimits,
+    ) -> DesignResult<RasterOutput> {
+        let effective_limits = limits.clamped_to_hard_ceilings();
+        let effective_budget = Self::effective_budget(Some(budget), &effective_limits);
+        let assets = asset_store.as_asset_store();
         enforce_render_limits_before_raster(
             doc,
-            &resolved,
-            &assets,
+            resolved,
+            assets,
             node_id,
             req,
             &effective_limits,
         )?;
-        let streamed_sources: Vec<_> = assets.lazy_sources.values().cloned().collect();
-        let asset_store = WorkspaceAssetStore::from_asset_store(assets);
         let rasterizer = Rasterizer::new_with_cosmic_shaper(
             doc,
-            &resolved,
-            &asset_store,
+            resolved,
+            asset_store,
             &self.shaper,
             &self.icons,
         )
@@ -172,9 +185,9 @@ impl DesignEngine {
             budget: effective_budget,
             backend: req.backend,
         };
-        let output = render_target_from_rasterizer(doc, &resolved, &rasterizer, node_id, &opts)?;
+        let output = render_target_from_rasterizer(doc, resolved, &rasterizer, node_id, &opts)?;
         // Reopening re-checks each file identity, in case a decoder hid a mid-render change.
-        for source in streamed_sources {
+        for source in assets.lazy_sources.values() {
             source.open()?;
         }
         Ok(output)
@@ -225,7 +238,7 @@ impl DesignEngine {
             guard,
             diagnostics,
         } = compiled;
-        let imported = import_fig_with_budget_and_limits(&fig_bytes, budget, limits)?;
+        let imported = import_fig_for_render(FigImportSource::Bytes(&fig_bytes), budget, limits)?;
         drop((fig_bytes, guard));
         let compiled = CompiledFig {
             artifact,
@@ -235,7 +248,7 @@ impl DesignEngine {
     }
 
     /// Pins the cached file behind `artifact`; call it under the read lock that covered the compile.
-    fn open_compiled_fig_section(
+    pub(super) fn open_compiled_fig_section(
         &self,
         artifact: &CompiledFigArtifact,
         limits: &DesignLimits,
@@ -260,14 +273,14 @@ impl DesignEngine {
         limits: &DesignLimits,
     ) -> DesignResult<RenderResult> {
         let source = FigImportSource::File(section);
-        let imported = import_fig_source_with_budget_and_limits(source, budget, limits)?;
+        let imported = import_fig_for_render(source, budget, limits)?;
         self.render_imported_fig_with_limits(compiled, imported, node_id, req, budget, limits)
     }
 
     fn render_imported_fig_with_limits(
         &self,
         compiled: CompiledFig,
-        (doc, assets): (AkDesignDocument, AssetStore),
+        (doc, assets): (RenderOnlyDocument, AssetStore),
         node_id: Option<&str>,
         req: &RenderRequest,
         budget: &RequestMemoryBudget,
@@ -360,177 +373,15 @@ impl RenderAndCompare for DesignEngine {
         target: &ParityTarget,
         backend: RenderBackend,
     ) -> DesignResult<ParityReport> {
-        let (
-            compiled_fig_path,
-            compiled_fig_sha256,
-            diagnostics,
-            backend_used,
-            rgba_a,
-            rgba_b,
-            effective_budget,
-        ) = self.tx.with_read_lock(|| {
-            let peeked = self.peek_manifest_under_fence()?;
-            drop(self.collect_and_verify_workspace_digests(&peeked)?);
-            let effective_budget =
-                RequestMemoryBudget::new(peeked.effective_limits.max_peak_request_bytes);
-            let fs = self.fs_for_limits(&peeked.effective_limits)?;
-            let target_png_rel = target
-                .target_png
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| {
-                    DesignError::InvalidParams(format!(
-                        "parity target `{}` requires `target_png`",
-                        target.name
-                    ))
-                })?;
-            if !target.scale.is_finite() || target.scale <= 0.0 {
-                return Err(DesignError::InvalidParams(format!(
-                    "parity target `{}`: invalid scale {}",
-                    target.name, target.scale
-                )));
-            }
-            if !target.color_threshold.is_finite() || !(0.0..=1.0).contains(&target.color_threshold)
-            {
-                return Err(DesignError::InvalidParams(format!(
-                    "parity target `{}`: invalid color_threshold {}",
-                    target.name, target.color_threshold
-                )));
-            }
+        validate_compared_target(target)?;
+        self.open_target_session(&[target])?
+            .render_and_compare(target, backend)
+    }
 
-            let req = RenderRequest {
-                viewport: target.viewport.clone(),
-                scale: target.scale,
-                backend,
-                ..RenderRequest::default()
-            };
-
-            // Drop compiled doc, asset store, and raster surface before decoding PNGs for diffing.
-            let (compiled_fig_path, compiled_fig_sha256, rendered) = if is_fig_path(&target.source)
-            {
-                let (fig_bytes, fig_guard) = self.read_bytes_budgeted_with_limits(
-                    &target.source,
-                    peeked.effective_limits.max_fig_input_bytes,
-                    &peeked.effective_limits,
-                    &effective_budget,
-                )?;
-                let fig_sha = sha256_hex(&fig_bytes);
-                let (doc, assets) = import_fig_with_budget_and_limits(
-                    &fig_bytes,
-                    &effective_budget,
-                    &peeked.effective_limits,
-                )?;
-                drop((fig_bytes, fig_guard));
-                let raw_overlay =
-                    build_parity_overlay(&doc, target.mode.as_deref(), target.theme.as_deref())?;
-                let (eff_overlay, _) = self.resolve_effective_overlay_with_limits(
-                    &doc,
-                    raw_overlay.as_ref(),
-                    &peeked.effective_limits,
-                )?;
-                let payload = self.render_doc_to_png_payload_with_limits(
-                    &doc,
-                    assets,
-                    eff_overlay.as_ref(),
-                    target.node_id.as_deref(),
-                    &req,
-                    &effective_budget,
-                    &peeked.effective_limits,
-                )?;
-                (Some(target.source.clone()), Some(fig_sha), payload)
-            } else {
-                let compiled = {
-                    let linked = self.load_and_link_with_peeked(
-                        &target.source,
-                        ParseMode::LosslessImport,
-                        Some(&effective_budget),
-                        &peeked,
-                    )?;
-                    let raw_overlay = build_parity_overlay(
-                        &linked.document,
-                        target.mode.as_deref(),
-                        target.theme.as_deref(),
-                    )?;
-                    let (eff_overlay, theme_sha256) = self.resolve_effective_overlay_with_limits(
-                        &linked.document,
-                        raw_overlay.as_ref(),
-                        &peeked.effective_limits,
-                    )?;
-                    self.compile_linked_to_fig_artifact_with_limits(
-                        &linked,
-                        CompileFigOptions {
-                            eff_overlay: eff_overlay.as_ref(),
-                            theme_sha256: theme_sha256.as_deref(),
-                            viewport: target.viewport.as_ref(),
-                            precomputed_resolved: None,
-                            persist_cache: true,
-                        },
-                        &effective_budget,
-                        &peeked.effective_limits,
-                    )?
-                };
-                let section =
-                    self.open_compiled_fig_section(&compiled.artifact, &peeked.effective_limits)?;
-                let RenderResult { artifact, output } = self
-                    .render_from_compiled_fig_section_with_limits(
-                        compiled,
-                        &section,
-                        target.node_id.as_deref(),
-                        &req,
-                        &effective_budget,
-                        &peeked.effective_limits,
-                    )?;
-                (
-                    Some(artifact.path),
-                    Some(artifact.sha256),
-                    into_png_payload(output),
-                )
-            };
-
-            let backend_used = rendered.backend_used;
-            let (rgba_a, rendered_diags) = self.decode_rendered_png_with_limits(
-                rendered,
-                &peeked.effective_limits,
-                &effective_budget,
-            )?;
-            let diagnostics = format_capability_diagnostics(&rendered_diags);
-
-            let rgba_b = read_and_decode_png_budgeted(
-                &fs,
-                target_png_rel,
-                &peeked.effective_limits,
-                &effective_budget,
-            )?;
-
-            Ok((
-                compiled_fig_path,
-                compiled_fig_sha256,
-                diagnostics,
-                backend_used,
-                rgba_a,
-                rgba_b,
-                effective_budget,
-            ))
-        })?;
-
-        let diff_opts = DiffOptions {
-            threshold: target.color_threshold,
-            ignore_aa: target.ignore_aa,
-            include_diff_image: false,
-        };
-        let report = diff_rgba_normalized(&rgba_a, &rgba_b, diff_opts, &effective_budget)?;
-
-        let ssim_ok = target.min_ssim <= SSIM_CHECK_DISABLED || report.ssim >= target.min_ssim;
-        let passed = report.diff_pct <= target.max_diff_pct && ssim_ok;
-
-        Ok(ParityReport {
-            target_name: target.name.clone(),
-            passed,
-            diff: Some(report),
-            compiled_fig_path,
-            compiled_fig_sha256,
-            diagnostics,
-            backend_used: Some(backend_used),
-        })
+    fn open_parity_session(
+        &self,
+        targets: &[&ParityTarget],
+    ) -> DesignResult<Option<Box<dyn ParitySession + '_>>> {
+        Ok(Some(Box::new(self.open_target_session(targets)?)))
     }
 }

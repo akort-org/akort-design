@@ -25,6 +25,8 @@ pub mod wasm_canvas;
 use crate::error::{DesignError, DesignResult};
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::render_display_list_blocking;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use native::{GpuPrewarm, prewarm};
 
 /// Hard cap on draw calls encoded for one frame.
 pub const MAX_GPU_DRAW_CALLS: u64 = 100_000;
@@ -131,6 +133,7 @@ fn checked_total(current: u64, added: u64, max: u64, limit: &'static str) -> Des
 mod native {
     use std::collections::HashSet;
     use std::sync::{Mutex, OnceLock, PoisonError};
+    use std::thread::{self, JoinHandle};
 
     use super::device::{GpuContext, TexturePool};
     use super::images::GpuImageCache;
@@ -141,7 +144,7 @@ mod native {
     };
     use crate::assets::normalize_asset_hash;
     use crate::error::{DesignError, DesignResult};
-    use crate::ir::CapabilityDiagnostic;
+    use crate::ir::{CapabilityDiagnostic, RenderBackend};
     use crate::limits::{MemoryReservation, RequestMemoryBudget};
     use crate::raster::display_list::{DisplayList, PaintCmd, ResolvedPaint};
     use crate::raster::push_diagnostic_dedup_into;
@@ -171,6 +174,42 @@ mod native {
     pub(super) type RuntimeSlot = Mutex<Option<CachedGpuRuntime>>;
 
     static RUNTIME: OnceLock<RuntimeSlot> = OnceLock::new();
+
+    /// A runtime being created in the background; dropping it waits, so the process never exits inside the driver.
+    #[derive(Debug)]
+    pub struct GpuPrewarm(Option<JoinHandle<()>>);
+
+    impl Drop for GpuPrewarm {
+        fn drop(&mut self) {
+            if let Some(thread) = self.0.take() {
+                // A panic only leaves the slot empty; the render that follows meets the same failure itself.
+                let _ = thread.join();
+            }
+        }
+    }
+
+    /// Starts creating the shared runtime while the caller still loads its document.
+    ///
+    /// A failure is not reported here: the slot stays empty and the first frame creates the runtime again,
+    /// which reports the error exactly as without prewarming.
+    pub fn prewarm(backend: RenderBackend) -> GpuPrewarm {
+        if backend == RenderBackend::Cpu {
+            return GpuPrewarm(None);
+        }
+        let slot = RUNTIME.get_or_init(RuntimeSlot::default);
+        let create = move || prewarm_slot(slot);
+        GpuPrewarm(thread::Builder::new().spawn(create).ok())
+    }
+
+    /// Whoever holds the slot already creates or uses a runtime, so a taken lock needs no second one.
+    pub(super) fn prewarm_slot(slot: &RuntimeSlot) {
+        let Ok(mut slot) = slot.try_lock() else {
+            return;
+        };
+        if slot.is_none() {
+            *slot = CachedGpuRuntime::new().ok();
+        }
+    }
 
     /// Renders into tight straight-alpha RGBA rows; an error leaves nothing charged to `budget` once the GPU is idle.
     pub fn render_display_list_blocking(
@@ -285,7 +324,9 @@ mod native_tests {
     use tiny_skia::PathBuilder;
 
     use super::device::GpuContext;
-    use super::native::{RuntimeSlot, cached_images_are_valid, render_in_slot, settle_frame};
+    use super::native::{
+        RuntimeSlot, cached_images_are_valid, prewarm_slot, render_in_slot, settle_frame,
+    };
     use super::readback::{ensure_healthy, gpu_or_skip};
     use super::replay::GpuReplayTarget;
     use super::replay::tests::{MIB, NoAssets, SIZE, every_variant, fill, list, list_of};
@@ -398,6 +439,29 @@ mod native_tests {
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::MAP_WRITE,
             mapped_at_creation: false,
         });
+    }
+
+    #[test]
+    fn prewarming_fills_an_empty_slot_and_leaves_a_busy_one_alone() {
+        if gpu_or_skip("prewarm").is_none() {
+            return;
+        }
+        let slot = RuntimeSlot::default();
+        {
+            let _held = slot.lock().unwrap_or_else(PoisonError::into_inner);
+            prewarm_slot(&slot);
+        }
+        assert!(
+            slot.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_none()
+        );
+        prewarm_slot(&slot);
+        assert!(
+            slot.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_some()
+        );
     }
 
     #[test]

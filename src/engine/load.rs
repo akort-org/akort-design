@@ -11,7 +11,10 @@ use crate::ir::{
     FilePrecondition, NodeId, OccurrenceId, Paint, PaintKind, ParseMode, RenderBackend,
     ResolvedView, SplitProject, ThemeOverlay, VariableValue,
 };
-use crate::kiwi::convert::{FigImportSource, import_fig_source_with_budget_and_limits};
+use crate::kiwi::convert::{
+    FigImportSource, RenderOnlyDocument, import_fig_for_render,
+    import_fig_source_with_budget_and_limits,
+};
 use crate::lang::AkDesignParser;
 use crate::layout::materialize_node_bindings;
 use crate::limits::{
@@ -232,7 +235,7 @@ impl DesignEngine {
         budget: &RequestMemoryBudget,
         peeked: &PeekedManifestSnapshot,
     ) -> DesignResult<(
-        AkDesignDocument,
+        RenderOnlyDocument,
         AssetStore,
         Option<ThemeOverlay>,
         CompiledFigArtifact,
@@ -247,11 +250,8 @@ impl DesignEngine {
             bytes_len: artifact_bytes_len(digest.len)?,
             cache_hit: false,
         };
-        let (doc, assets) = import_fig_source_with_budget_and_limits(
-            FigImportSource::File(&section),
-            &eff_budget,
-            limits,
-        )?;
+        let (doc, assets) =
+            import_fig_for_render(FigImportSource::File(&section), &eff_budget, limits)?;
         let (eff_overlay, _) = self.resolve_effective_overlay_with_limits(&doc, overlay, limits)?;
         Ok((doc, assets, eff_overlay, artifact))
     }

@@ -4,6 +4,12 @@ use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
+use self::clips::DepthMarks;
+pub use self::clips::{
+    ActiveClip, ClipMark, FrameArea, clip_sync_cost, fan_cost, fills_area, largest_filled_core,
+    scissored_fan_cost,
+};
+use super::GpuWorkTracker;
 use super::device::{
     BudgetedBuffer, GpuContext, GpuVramBudget, PoolTextureFormat, PooledTexture, TextureKey,
     TexturePool,
@@ -17,7 +23,6 @@ use super::pipelines::{GpuPipelines, MSAA_SAMPLES};
 use super::readback::ensure_healthy;
 pub use super::replay_upload::{UPLOAD_CHUNK_BYTES, UploadKind, UploadSlice};
 use super::replay_upload::{UploadArenas, new_encoder};
-use super::{GpuWorkTracker, replay_draw};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{BlendMode, CapabilityDiagnostic, Transform2D};
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
@@ -28,6 +33,10 @@ use crate::raster::display_list::{
 use crate::raster::transform2d_to_skia;
 use crate::raster::transforms::skia_to_transform2d;
 use crate::traits::AssetLookup;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod clip_tests;
+mod clips;
 
 const STROKE_CACHE_CAP_BYTES: usize = 8 * 1024 * 1024;
 
@@ -72,118 +81,6 @@ pub fn high_winding_overhead(route: WindingRoute, triangles: usize, size: [u32; 
     }
 }
 
-/// Cost of one fan plus its high-winding overhead; nothing for an empty path.
-pub fn fan_cost(flat: &FlattenedPath, size: [u32; 2]) -> GpuCost {
-    scissored_fan_cost(flat, size, size)
-}
-
-/// [`fan_cost`] of a fan and its cover drawn under a scissor of `area` pixels in a `frame`.
-pub fn scissored_fan_cost(flat: &FlattenedPath, area: [u32; 2], frame: [u32; 2]) -> GpuCost {
-    if flat.is_empty() {
-        return GpuCost::default();
-    }
-    // No triangle writes more than the scissor lets through, and the cover is one more layer.
-    let layers = flat.fan_triangles() as u64 + 1;
-    let scissored = msaa_samples(area).saturating_mul(layers);
-    let samples = flat.estimated_msaa_sample_ops.min(scissored);
-    // Winding textures are as large as the frame, whatever the scissor.
-    GpuCost::new(1, samples).plus(high_winding_overhead(
-        flat.route,
-        flat.fan_triangles(),
-        frame,
-    ))
-}
-
-/// Cost of marking `pending` clips in `area` pixels, after clearing its depth when `rebuild` is set.
-pub fn clip_sync_cost<'c>(
-    rebuild: bool,
-    pending: impl IntoIterator<Item = &'c FlattenedPath>,
-    area: [u32; 2],
-    frame: [u32; 2],
-) -> GpuCost {
-    let cover = GpuCost::new(1, msaa_samples(area));
-    let clear = if rebuild { cover } else { GpuCost::default() };
-    pending.into_iter().fold(clear, |cost, flat| {
-        cost.plus(cover).plus(scissored_fan_cost(flat, area, frame))
-    })
-}
-
-/// Half-open rectangle of whole pixels that never leaves its frame, so it is always a valid scissor.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FrameArea {
-    pub min: [u32; 2],
-    pub max: [u32; 2],
-}
-
-impl FrameArea {
-    pub fn full(size: [u32; 2]) -> Self {
-        Self {
-            min: [0; 2],
-            max: size,
-        }
-    }
-
-    /// Every pixel that a non-negative `[x0, y0, x1, y1]` touches.
-    fn touching([x0, y0, x1, y1]: [f32; 4]) -> Self {
-        Self {
-            min: [x0, y0].map(|v| v.floor() as u32),
-            max: [x1, y1].map(|v| v.ceil() as u32),
-        }
-    }
-
-    pub fn is_empty(self) -> bool {
-        self.size().contains(&0)
-    }
-
-    pub fn size(self) -> [u32; 2] {
-        [0, 1].map(|axis: usize| self.max[axis].saturating_sub(self.min[axis]))
-    }
-
-    fn intersect(self, other: Self) -> Self {
-        Self {
-            min: [0, 1].map(|axis: usize| self.min[axis].max(other.min[axis])),
-            max: [0, 1].map(|axis: usize| self.max[axis].min(other.max[axis])),
-        }
-    }
-
-    fn contains(self, other: Self) -> bool {
-        self.intersect(other) == other
-    }
-}
-
-/// Whether `flat` certainly fills all of `area`, which holds for the inside of convex outlines.
-pub fn fills_area(flat: &FlattenedPath, area: FrameArea) -> bool {
-    // One contour that winds at most once fills every point on the same side of all its edges.
-    if flat.is_empty() || flat.max_winding_bound != 1 {
-        return false;
-    }
-    let ([x0, y0], [x1, y1]) = (area.min.map(f64::from), area.max.map(f64::from));
-    let (mut left, mut right) = (true, true);
-    let mut keeps_side = |from: [f32; 2], to: [f32; 2]| {
-        let ([ax, ay], [bx, by]) = (from.map(f64::from), to.map(f64::from));
-        let side = |x: f64, y: f64| (bx - ax) * (y - ay) - (by - ay) * (x - ax);
-        for corner in [side(x0, y0), side(x1, y0), side(x0, y1), side(x1, y1)] {
-            left &= corner >= 0.0;
-            right &= corner <= 0.0;
-        }
-        left || right
-    };
-    let triangles = flat.vertices().as_chunks::<3>().0;
-    let Some(anchor) = triangles.first().map(|[anchor, ..]| anchor.pos) else {
-        return false;
-    };
-    let mut last = anchor;
-    for [start, from, to] in triangles {
-        // The fan skips triangles at the anchor, whose two edges still belong to the outline.
-        let joined = from.pos == last || (keeps_side(last, anchor) && keeps_side(anchor, from.pos));
-        if start.pos != anchor || !joined || !keeps_side(from.pos, to.pos) {
-            return false;
-        }
-        last = to.pos;
-    }
-    keeps_side(last, anchor)
-}
-
 /// Bit-exact twin of the CPU's `ReplayView::canvas_ts`; `origin` is in root target pixels.
 pub fn canvas_transform(
     viewport: Transform2D,
@@ -203,33 +100,7 @@ pub fn stroke_res_scale(canvas_ts: Transform2D) -> f32 {
     sx.max(sy).max(1.0)
 }
 
-/// One clip of the current frame.
-#[derive(Debug, Clone)]
-pub struct ActiveClip {
-    pub flat: Arc<FlattenedPath>,
-    pub inverted: bool,
-    /// Uploaded by the first mark; most clips only ever move the scissor.
-    pub vertices: Option<UploadSlice>,
-    /// Pixels that the boxes of this clip and of those below it leave; nothing is drawn elsewhere.
-    scissor: FrameArea,
-}
-
-impl ActiveClip {
-    /// Whether the clip may reject a sample of `area`, which lies in its scissor.
-    fn cuts(&self, area: FrameArea) -> bool {
-        if self.inverted {
-            !FrameArea::touching(self.flat.cover_bbox)
-                .intersect(area)
-                .is_empty()
-        } else {
-            !fills_area(&self.flat, area)
-        }
-    }
-}
-
 /// One 4x MSAA surface with its own clip stack.
-///
-/// Depth is defined only in `marked_area`: 0.0 inside the first `marked_clips` clips and 1.0 outside.
 #[derive(Debug)]
 pub struct TargetFrame {
     pub color_msaa: PooledTexture,
@@ -242,18 +113,10 @@ pub struct TargetFrame {
     /// Top-left pixel in root target coordinates, not relative to the parent frame.
     pub origin: [i32; 2],
     pub clip_stack: Vec<ActiveClip>,
-    /// Length of the `clip_stack` prefix that `marked_area` of the depth buffer reflects.
-    pub marked_clips: usize,
-    /// `None` when the whole depth buffer is stale.
-    pub marked_area: Option<FrameArea>,
+    pub marks: DepthMarks,
 }
 
 impl TargetFrame {
-    fn scissor(&self) -> FrameArea {
-        let innermost = self.clip_stack.last();
-        innermost.map_or(FrameArea::full(self.size), |clip| clip.scissor)
-    }
-
     /// Loads and stores the color contents.
     pub fn color_attachment(&self) -> wgpu::RenderPassColorAttachment<'_> {
         color_attachment(&self.color_view, wgpu::LoadOp::Load)
@@ -490,8 +353,7 @@ impl<'a> GpuReplaySession<'a> {
             size,
             origin,
             clip_stack: Vec::new(),
-            marked_clips: 0,
-            marked_area: Some(FrameArea::full(size)),
+            marks: DepthMarks::cleared(size),
         };
         let clear = wgpu::LoadOp::Clear(clear_color);
         self.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -530,10 +392,16 @@ impl<'a> GpuReplaySession<'a> {
         Ok(pass)
     }
 
-    /// Averages the MSAA color into `resolve_1x` by shader, because hardware rounding varies.
+    /// [`Self::resolve_frame_area`] of the whole frame.
     pub fn resolve_current_frame(&mut self) -> DesignResult<()> {
         let size = self.current_frame()?.size;
-        self.charge(GpuCost::new(1, msaa_samples(size)))?;
+        self.resolve_frame_area(FrameArea::full(size))
+    }
+
+    /// Averages the MSAA color of `area` alone into `resolve_1x` by shader, because hardware rounding varies.
+    pub fn resolve_frame_area(&mut self, area: FrameArea) -> DesignResult<()> {
+        let size = self.current_frame()?.size;
+        self.charge(GpuCost::new(1, msaa_samples(area.size())))?;
         let extent = size.map(|side| side as f32);
         let uniform = CompositeUniform {
             color: [0.0; 4],
@@ -582,12 +450,18 @@ impl<'a> GpuReplaySession<'a> {
                 wgpu::BindingResource::Sampler(&self.pipes.linear_clamp_sampler),
             ],
         );
-        let clear = wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT);
+        let load = if area == FrameArea::full(size) {
+            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+        } else {
+            wgpu::LoadOp::Load
+        };
         let mut pass = self.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("frame-resolve"),
-            color_attachments: &[Some(color_attachment(&frame.resolve_view, clear))],
+            color_attachments: &[Some(color_attachment(&frame.resolve_view, load))],
             ..Default::default()
         });
+        let ([x, y], [width, height]) = (area.min, area.size());
+        pass.set_scissor_rect(x, y, width, height);
         pass.set_pipeline(&self.pipes.resolve_msaa_rgba_1x);
         pass.set_bind_group(0, &params, &[]);
         pass.set_bind_group(1, &inputs, &[]);
@@ -619,96 +493,6 @@ impl<'a> GpuReplaySession<'a> {
                 &mut s.flatten_tracker,
             )
         })
-    }
-
-    /// Part of the pixels from `min` to `max` that the clips' boxes leave; `None` when nothing is left.
-    pub fn visible_area(&self, min: [i64; 2], max: [i64; 2]) -> DesignResult<Option<FrameArea>> {
-        let frame = self.current_frame()?;
-        let clamped = |corner: [i64; 2]| {
-            [0, 1].map(|axis: usize| corner[axis].clamp(0, i64::from(frame.size[axis])) as u32)
-        };
-        let area = FrameArea {
-            min: clamped(min),
-            max: clamped(max),
-        };
-        let visible = area.intersect(frame.scissor());
-        Ok((!visible.is_empty()).then_some(visible))
-    }
-
-    /// Records the clip only; [`Self::sync_clips`] marks it if a draw ever crosses its outline.
-    pub fn push_clip(&mut self, flat: Arc<FlattenedPath>, inverted: bool) -> DesignResult<()> {
-        let frame = self.current_frame_mut()?;
-        let outer = frame.scissor();
-        let scissor = if inverted {
-            outer
-        } else {
-            outer.intersect(FrameArea::touching(flat.cover_bbox))
-        };
-        frame.clip_stack.push(ActiveClip {
-            flat,
-            inverted,
-            vertices: None,
-            scissor,
-        });
-        Ok(())
-    }
-
-    pub fn pop_clip(&mut self) -> DesignResult<()> {
-        let frame = self.current_frame_mut()?;
-        if frame.clip_stack.pop().is_none() {
-            return Err(internal("unbalanced display list: no open clip to pop"));
-        }
-        if frame.clip_stack.len() < frame.marked_clips {
-            frame.marked_clips = 0;
-            frame.marked_area = None;
-        }
-        Ok(())
-    }
-
-    /// Makes the depth in a [`Self::visible_area`] reject what the clips reject there.
-    ///
-    /// Returns `false` when no clip cuts the area, so that draws scissored to it need no depth test.
-    pub fn sync_clips(&mut self, area: FrameArea) -> DesignResult<bool> {
-        let frame = self.current_frame()?;
-        let clips = frame.clip_stack.iter().enumerate();
-        let cutting = clips.filter(|(_, clip)| clip.cuts(area));
-        let mut pending: Vec<_> = cutting.map(|(index, _)| index).collect();
-        if pending.is_empty() {
-            return Ok(false);
-        }
-        let rebuild = !frame.marked_area.is_some_and(|valid| valid.contains(area));
-        if !rebuild {
-            pending.retain(|&index| index >= frame.marked_clips);
-        }
-        if pending.is_empty() {
-            return Ok(true);
-        }
-        let clips = pending.iter().map(|&index| &*frame.clip_stack[index].flat);
-        let cost = clip_sync_cost(rebuild, clips, area.size(), frame.size);
-        self.charge(cost)?;
-        for &index in &pending {
-            self.upload_clip(index)?;
-        }
-        let frame = self.current_frame()?;
-        let clips: Vec<_> = pending
-            .iter()
-            .map(|&index| frame.clip_stack[index].clone())
-            .collect();
-        replay_draw::encode_clip_marks(self, area, rebuild, &clips)?;
-        let frame = self.current_frame_mut()?;
-        frame.marked_clips = frame.clip_stack.len();
-        frame.marked_area = Some(area);
-        Ok(true)
-    }
-
-    fn upload_clip(&mut self, index: usize) -> DesignResult<()> {
-        let clip = &self.current_frame()?.clip_stack[index];
-        if clip.vertices.is_none() && !clip.flat.is_empty() {
-            let flat = Arc::clone(&clip.flat);
-            let vertices = self.upload_vertices(flat.vertices())?;
-            self.current_frame_mut()?.clip_stack[index].vertices = Some(vertices);
-        }
-        Ok(())
     }
 
     /// Charges both counters or neither; must run before the work is encoded.

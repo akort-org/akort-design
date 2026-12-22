@@ -179,7 +179,8 @@ fn emoji_draws_its_color_bitmap_inside_the_placeholder() {
     assert!(x0 >= qx0 - slack && y0 >= qy0 - slack && x1 <= qx1 + slack && y1 <= qy1 + slack);
     let aspect = image.width() as f32 / image.height() as f32;
     assert!(((x1 - x0) / (y1 - y0) - aspect).abs() < 1e-3, "distorted");
-    assert!((x1 - x0).max(y1 - y0) > 17.9, "does not fill the quad");
+    // Noto pads its square drawings to 136x128, and the padding must not shrink them.
+    assert!((x1 - x0).min(y1 - y0) > 17.9, "does not fill the quad");
     assert!((x0 + x1 - qx0 - qx1).abs() < 1e-2 && (y0 + y1 - qy0 - qy1).abs() < 1e-2);
 
     let chromatic = drawn.pixels().filter(|(x, y, [r, g, b, a])| {

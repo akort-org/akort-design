@@ -105,6 +105,23 @@ pub trait RenderAndCompare: Send + Sync {
         }
         self.render_and_compare(target)
     }
+
+    /// Loads the source shared by `targets` once; `None` means that this renderer has no sessions.
+    fn open_parity_session(
+        &self,
+        _targets: &[&ParityTarget],
+    ) -> DesignResult<Option<Box<dyn ParitySession + '_>>> {
+        Ok(None)
+    }
+}
+
+/// A loaded source that is compared for many targets; each comparison re-checks the source files.
+pub trait ParitySession: Send + Sync {
+    fn render_and_compare(
+        &self,
+        target: &ParityTarget,
+        backend: RenderBackend,
+    ) -> DesignResult<ParityReport>;
 }
 
 pub trait DesignService: Send + Sync {

@@ -11,6 +11,7 @@ mod expand;
 mod inherit;
 mod query;
 
+pub(crate) use expand::expand_page_roots;
 use inherit::inherit_component_properties;
 
 pub use expand::{

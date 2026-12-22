@@ -40,6 +40,17 @@ pub fn compute_world_transforms_with_limits(
     layouts: &BTreeMap<OccurrenceId, LayoutBox>,
     limits: &DesignLimits,
 ) -> DesignResult<BTreeMap<OccurrenceId, Transform2D>> {
+    compute_world_transforms_of_roots(doc, page_id, None, resolved, layouts, limits)
+}
+
+pub(crate) fn compute_world_transforms_of_roots(
+    doc: &AkDesignDocument,
+    page_id: &NodeId,
+    roots: Option<&BTreeSet<NodeId>>,
+    resolved: &ResolvedView,
+    layouts: &BTreeMap<OccurrenceId, LayoutBox>,
+    limits: &DesignLimits,
+) -> DesignResult<BTreeMap<OccurrenceId, Transform2D>> {
     let max_ast_depth = limits.clamped_to_hard_ceilings().max_ast_depth;
     let page = doc
         .pages
@@ -56,7 +67,8 @@ pub fn compute_world_transforms_with_limits(
         transforms: BTreeMap::new(),
     };
 
-    for root_id in &page.root_children {
+    let wanted = |id: &&NodeId| roots.is_none_or(|roots| roots.contains(*id));
+    for root_id in page.root_children.iter().filter(wanted) {
         if let Some(root_occ) = resolve_root_occurrence(doc, resolved, root_id) {
             ctx.walk(
                 &root_occ.occ_id,

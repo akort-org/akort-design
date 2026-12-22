@@ -1,5 +1,7 @@
+mod blur;
 mod filters;
 mod gradients;
+mod row_crop;
 mod strokes;
 
 use tiny_skia::{
@@ -7,14 +9,13 @@ use tiny_skia::{
     PremultipliedColorU8, Stroke as SkiaStroke, StrokeDash, Transform,
 };
 
-pub use filters::{
-    apply_image_filters, composite_custom_blend, dilate_or_erode_alpha, gaussian_blur_alpha,
-    gaussian_blur_pixmap,
-};
+pub use blur::{gaussian_blur_alpha, gaussian_blur_pixmap};
+pub use filters::{apply_image_filters, composite_custom_blend, dilate_or_erode_alpha};
 pub(crate) use gradients::{
     build_linear_gradient_shader, build_radial_gradient_shader, paint_fill,
 };
 pub use gradients::{sample_gradient_stops, sample_sorted_gradient_stops, sort_gradient_stops};
+pub(crate) use row_crop::crop_to_rows;
 pub(crate) use strokes::build_arrow_caps_path_budgeted;
 
 use crate::error::{DesignError, DesignResult};
@@ -72,6 +73,8 @@ pub(crate) struct FillTarget<'a> {
     pub(crate) node_w: f32,
     pub(crate) node_h: f32,
     pub(crate) clip_mask: Option<&'a Mask>,
+    /// The only target rows that must be exact; `None` means every row.
+    pub(crate) rows: Option<(u32, u32)>,
     pub(crate) budget: &'a RequestMemoryBudget,
 }
 

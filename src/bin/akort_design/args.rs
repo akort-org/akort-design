@@ -590,9 +590,18 @@ pub fn print_json<T: Serialize>(value: &T) -> DesignResult<()> {
 }
 
 #[derive(Serialize)]
-struct CliErrorDetail {
-    code: ErrorCode,
-    message: String,
+pub struct CliErrorDetail {
+    pub code: ErrorCode,
+    pub message: String,
+}
+
+impl CliErrorDetail {
+    pub fn new(err: &DesignError) -> Self {
+        Self {
+            code: err.code(),
+            message: err.to_string(),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -603,10 +612,7 @@ struct CliErrorOutput {
 pub fn print_error(err: &DesignError, json_mode: bool, is_mcp: bool) {
     if json_mode && !is_mcp {
         let payload = CliErrorOutput {
-            error: CliErrorDetail {
-                code: err.code(),
-                message: err.to_string(),
-            },
+            error: CliErrorDetail::new(err),
         };
         if let Ok(s) = serde_json::to_string_pretty(&payload) {
             eprintln!("{s}");
@@ -619,7 +625,12 @@ pub fn print_error(err: &DesignError, json_mode: bool, is_mcp: bool) {
 pub fn usage_text(topic: Option<&str>) -> &'static str {
     match topic {
         Some("render") => {
-            "Usage: akort-design render <file> [--node ID] [-f|--format png|svg] [-s|--scale N] [--max-edge PX] [--backend <auto|cpu|gpu>] [--direct] [-o|--out PATH]\n"
+            "Usage: akort-design render <file> [--node ID] [-f|--format png|svg] [-s|--scale N] [--max-edge PX] [--backend <auto|cpu|gpu>] [--direct] [-o|--out PATH]\n\
+       akort-design render <file> --node ID --node ID... [-o|--out DIR] [options]\n\
+Repeat --node to render many nodes as PNG while loading the file and the GPU once. Each PNG is\n\
+written to DIR/<ID>.png, with `_` for characters other than letters, digits, `.`, `-` and `_`.\n\
+A node that fails does not stop the others; the exit code is 1 when any node failed.\n\
+With --json, `nodes` lists one `result` or `error` per node, in the order given.\n"
         }
         Some("diff") => {
             "Usage: akort-design diff <base> <head> [--node ID] [--visual] [--backend <auto|cpu|gpu>] [--threshold N] [--ignore-aa BOOL|--no-ignore-aa] [-f|--format json|markdown|ansi]\n"

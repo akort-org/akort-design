@@ -3,6 +3,7 @@
 mod common;
 mod figma_flex_rules;
 mod flex_grid;
+mod implicit_size;
 mod regressions;
 mod sizing;
 mod text_hug;

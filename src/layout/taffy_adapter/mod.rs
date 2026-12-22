@@ -7,6 +7,7 @@ mod transforms;
 pub use resolve_occ::{
     ResolvedOccurrence, materialize_node_bindings, resolve_occurrence, resolve_root_occurrence,
 };
+pub(crate) use transforms::compute_world_transforms_of_roots;
 pub use transforms::{compute_world_transforms, compute_world_transforms_with_limits};
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,7 +17,8 @@ use taffy::style::{AvailableSpace, Style};
 use taffy::{NodeId as TaffyNodeId, TaffyTree};
 
 use self::figma_flex::{
-    equalize_grow_basis, in_flow_child_positions, keep_stored_main_size, style_inset_sums,
+    equalize_grow_basis, in_flow_child_positions, keep_implicit_size, keep_stored_main_size,
+    resolve_main_size, settled_axes, style_inset_sums,
 };
 use self::resolve_occ::with_layer_font_overrides;
 use self::style_map::{
@@ -25,8 +27,8 @@ use self::style_map::{
 use self::transforms::{measure_taffy_leaf, sanitize_coord, sanitize_non_neg};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    AkDesignDocument, LayoutBox, LayoutMode, LetterSpacing, LineHeight, NodeId, NodeKind,
-    NodeRecord, OccurrenceId, ResolvedView, SharedStyle, SizingMode, TextData, TextStyle,
+    AkDesignDocument, AutoLayout, LayoutBox, LayoutMode, LetterSpacing, LineHeight, NodeId,
+    NodeKind, NodeRecord, OccurrenceId, ResolvedView, SharedStyle, SizingMode, TextData, TextStyle,
     Transform2D,
 };
 use crate::layout::bounds::{
@@ -71,6 +73,20 @@ pub fn compute_layout_with_limits(
     shaper: &dyn TextShaper,
     limits: &DesignLimits,
 ) -> DesignResult<BTreeMap<OccurrenceId, LayoutBox>> {
+    let stale = crate::engine::cache::stale_stored_text_nodes(doc);
+    compute_layout_of_roots(doc, page_id, None, resolved, shaper, limits, &stale)
+}
+
+/// Lays out only `roots` of the page, or all of them; `stale` lists the nodes whose stored text size is outdated.
+pub(crate) fn compute_layout_of_roots(
+    doc: &AkDesignDocument,
+    page_id: &NodeId,
+    roots: Option<&BTreeSet<NodeId>>,
+    resolved: &ResolvedView,
+    shaper: &dyn TextShaper,
+    limits: &DesignLimits,
+    stale: &BTreeSet<NodeId>,
+) -> DesignResult<BTreeMap<OccurrenceId, LayoutBox>> {
     let max_ast_depth = limits.clamped_to_hard_ceilings().max_ast_depth;
     let page = doc
         .pages
@@ -78,9 +94,11 @@ pub fn compute_layout_with_limits(
         .find(|p| &p.id == page_id)
         .ok_or_else(|| DesignError::NotFound(format!("page `{page_id}` not found")))?;
 
-    let has_explicit_artboard = page.root_children.iter().any(|child_id| {
-        resolve_root_occurrence(doc, resolved, child_id).is_some_and(|occ| occ.node.is_artboard)
-    });
+    // Only a viewport asks for this, and it needs every root of the page resolved.
+    let has_explicit_artboard = resolved.viewport.is_some()
+        && page.root_children.iter().any(|child_id| {
+            resolve_root_occurrence(doc, resolved, child_id).is_some_and(|occ| occ.node.is_artboard)
+        });
 
     let mut ctx = LayoutContext {
         doc,
@@ -89,10 +107,11 @@ pub fn compute_layout_with_limits(
         max_ast_depth,
         layouts: BTreeMap::new(),
         ancestors: BTreeSet::new(),
-        invalidated_nodes: None,
+        stale,
     };
 
-    for root_id in &page.root_children {
+    let wanted = |id: &&NodeId| roots.is_none_or(|roots| roots.contains(*id));
+    for root_id in page.root_children.iter().filter(wanted) {
         let Some(root_occ) = resolve_root_occurrence(doc, resolved, root_id) else {
             continue;
         };
@@ -151,9 +170,29 @@ struct ParentFrame {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct ParentFlexContext {
-    pub(super) mode: LayoutMode,
-    pub(super) main_is_hug: bool,
+pub(super) struct ParentFlexContext<'a> {
+    pub(super) layout: &'a AutoLayout,
+    pub(super) main_size: MainSize,
+    pub(super) settled: Size<bool>,
+}
+
+/// Where the main size of a flex container comes from.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum MainSize {
+    /// The container itself or its surroundings fix the size.
+    Settled,
+    /// A filling container in a parent that is still sized by its content.
+    Stretched,
+    /// A hugging container with a size stored by Figma.
+    Implicit(f32),
+    /// A hugging container without a stored size.
+    Content,
+}
+
+impl MainSize {
+    pub(super) fn is_known(self) -> bool {
+        matches!(self, Self::Settled | Self::Implicit(_))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -197,7 +236,7 @@ struct LayoutContext<'a> {
     max_ast_depth: usize,
     layouts: BTreeMap<OccurrenceId, LayoutBox>,
     ancestors: BTreeSet<OccurrenceId>,
-    invalidated_nodes: Option<BTreeSet<NodeId>>,
+    stale: &'a BTreeSet<NodeId>,
 }
 
 impl<'a> LayoutContext<'a> {
@@ -249,9 +288,7 @@ impl<'a> LayoutContext<'a> {
         if preserved.derived_text.is_empty() && preserved.derived_symbol_text.is_empty() {
             return None;
         }
-        let invalidated = self.invalidated_nodes.get_or_insert_with(|| {
-            crate::engine::cache::compute_invalidation_closure(doc, None, None).invalidated_nodes
-        });
+        let invalidated = self.stale;
 
         if !preserved.derived_symbol_text.is_empty()
             && let Some(sym_dt) = preserved.lookup_derived_symbol_text(doc, occ_id, invalidated)
@@ -461,7 +498,7 @@ impl<'a> LayoutContext<'a> {
         taffy: &mut TaffyTree<LeafContext>,
         occ_id: &OccurrenceId,
         source_id: &NodeId,
-        parent_ctx: Option<ParentFlexContext>,
+        parent_ctx: Option<ParentFlexContext<'_>>,
         root_placement: Option<NodePlacement>,
         depth: usize,
     ) -> DesignResult<TaffyNodeMeta> {
@@ -496,27 +533,19 @@ impl<'a> LayoutContext<'a> {
             };
             let node = &resolved_occ.node;
 
-            let style = build_node_style(node, parent_ctx, root_placement.as_ref())?;
+            let mut style = build_node_style(node, parent_ctx, root_placement.as_ref())?;
 
             if let Some(al) = node
                 .auto_layout
                 .as_ref()
                 .filter(|al| al.mode != LayoutMode::None)
             {
-                let main_is_hug = match al.mode {
-                    LayoutMode::Horizontal => {
-                        root_placement.is_none_or(|p| p.forced_w.is_none())
-                            && node.layout_sizing_h == SizingMode::Hug
-                    }
-                    LayoutMode::Vertical => {
-                        root_placement.is_none_or(|p| p.forced_h.is_none())
-                            && node.layout_sizing_v == SizingMode::Hug
-                    }
-                    LayoutMode::Grid | LayoutMode::None => false,
-                };
+                let settled = settled_axes(node, parent_ctx, root_placement.as_ref());
+                let main_size = resolve_main_size(node, al.mode, settled);
                 let child_parent_ctx = ParentFlexContext {
-                    mode: al.mode,
-                    main_is_hug,
+                    layout: al,
+                    main_size,
+                    settled,
                 };
 
                 let mut in_flow_children = Vec::new();
@@ -543,7 +572,7 @@ impl<'a> LayoutContext<'a> {
                             None,
                             depth + 1,
                         )?;
-                        if main_is_hug {
+                        if main_size == MainSize::Content {
                             keep_stored_main_size(
                                 taffy,
                                 al.mode,
@@ -556,8 +585,11 @@ impl<'a> LayoutContext<'a> {
                     }
                 }
 
-                if !al.wrap && !main_is_hug {
+                if !al.wrap && main_size != MainSize::Content {
                     equalize_grow_basis(taffy, al.mode, &child_taffy_ids)?;
+                }
+                if let MainSize::Implicit(stored) = main_size {
+                    keep_implicit_size(taffy, al.mode, &child_taffy_ids, stored, &mut style)?;
                 }
 
                 let taffy_id = if child_taffy_ids.is_empty() {

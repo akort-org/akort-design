@@ -9,6 +9,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use crate::ir::node::{NodeKind, NodeRecord};
 use crate::ir::paint::ColorRgba;
 use crate::ir::property::PropertyValue;
+use crate::ir::wire_render_only::RenderOnlyMessage;
 use crate::ir::{NodeId, SourceId, WireGuid, normalize_f32, normalize_f64};
 
 /// Serde helper serializing `Vec<u8>` as compact standard base64 while deserializing BOTH
@@ -181,6 +182,13 @@ pub struct CompactWireStore {
     /// Verbatim byte ranges of top-level non-`nodeChanges`, non-`blobs` `Message` fields.
     #[serde(default)]
     pub header_field_ranges: Vec<WireByteRange>,
+    /// Set only on a render-only import, in place of `message_deflated`; such a store refuses to serialize.
+    #[serde(
+        skip_deserializing,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "crate::ir::wire_render_only::refuse_to_serialize"
+    )]
+    pub render_only: Option<RenderOnlyMessage>,
 }
 
 impl CompactWireStore {

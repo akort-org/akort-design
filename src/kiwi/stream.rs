@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::io::Read as _;
+use std::sync::Arc;
 
 use flate2::bufread::DeflateDecoder;
 
@@ -7,9 +8,9 @@ use crate::error::{DesignError, DesignResult};
 use crate::ir::hash::sha256_hex;
 use crate::ir::{CompactWireStore, WireBlobSlice, WireByteRange, WireGuid, WireNodeSlice};
 use crate::kiwi::schema_table::{
-    KiwiDef, KiwiDefKind, KiwiField, KiwiFieldType, KiwiSchema, KiwiValue, MAX_KIWI_DEPTH,
-    decode_message_exact_with_limits, encode_message_strict_with_budget,
-    encode_message_with_budget,
+    KiwiDefKind, KiwiFieldType, KiwiSchema, KiwiValue, MAX_KIWI_ARRAY_LEN, SchemaIndex, SchemaView,
+    check_kiwi_depth as check_depth, decode_message_exact_with_limits,
+    encode_message_strict_with_budget, encode_message_with_budget, skip_field, walk_def_fields,
 };
 use crate::kiwi::wire::{
     ByteReader, ByteWriter, DEFLATE_INFLATE_SCRATCH_BYTES, compress_raw_deflate_into_reservation,
@@ -18,7 +19,6 @@ use crate::kiwi::wire::{
 use crate::limits::{DesignLimits, MemoryReservation, RequestMemoryBudget};
 
 const MAX_INITIAL_VEC_CAP: usize = 4_096;
-const MAX_KIWI_ARRAY_LEN: usize = 1_048_576;
 
 #[derive(Debug)]
 pub struct ScannedWireMessage {
@@ -32,7 +32,7 @@ pub struct ScannedWireMessage {
 
 #[derive(Debug)]
 pub struct WireStoreReader {
-    raw_message: Vec<u8>,
+    raw_message: Arc<Vec<u8>>,
     _reservation: MemoryReservation,
 }
 
@@ -54,13 +54,6 @@ fn mul_bytes(count: usize, elem: usize, b: &RequestMemoryBudget) -> DesignResult
     count
         .checked_mul(elem)
         .ok_or_else(|| limit_err("MAX_PEAK_REQUEST_BYTES", u64::MAX, b.limit_bytes() as u64))
-}
-fn check_depth(d: usize) -> DesignResult<()> {
-    if d > MAX_KIWI_DEPTH {
-        Err(limit_err("MAX_KIWI_DEPTH", d as u64, MAX_KIWI_DEPTH as u64))
-    } else {
-        Ok(())
-    }
 }
 
 const fn btree_first_leaf_bytes<K, V>() -> usize {
@@ -178,122 +171,16 @@ fn check_node_limit(actual: usize, limits: &DesignLimits) -> DesignResult<()> {
     }
 }
 
-fn walk_def_fields<F>(def: &KiwiDef, r: &mut ByteReader<'_>, mut f: F) -> DesignResult<()>
-where
-    F: FnMut(usize, &KiwiField, &mut ByteReader<'_>) -> DesignResult<()>,
-{
-    match def.kind {
-        KiwiDefKind::Struct => {
-            for field in &def.fields {
-                f(r.offset(), field, r)?;
-            }
-            Ok(())
-        }
-        KiwiDefKind::Message => loop {
-            let start = r.offset();
-            let fid = r.read_var_uint()?;
-            if fid == 0 {
-                return Ok(());
-            }
-            let &idx = def
-                .fields_by_id
-                .get(&fid)
-                .ok_or_else(|| codec(format!("unknown Kiwi field id {fid} on `{}`", def.name)))?;
-            f(start, &def.fields[idx], r)?;
-        },
-        KiwiDefKind::Enum => Err(codec(format!("expected struct/message for `{}`", def.name))),
-    }
-}
-
-fn skip_type(
-    schema: &KiwiSchema,
-    ft: &KiwiFieldType,
-    r: &mut ByteReader<'_>,
-    d: usize,
-) -> DesignResult<()> {
-    check_depth(d)?;
-    match ft {
-        KiwiFieldType::Bool | KiwiFieldType::Byte => r.skip_bytes(1),
-        KiwiFieldType::Int | KiwiFieldType::Uint => r.read_var_uint().map(|_| ()),
-        KiwiFieldType::Float => {
-            if r.read_byte()? != 0 {
-                r.skip_bytes(3)?;
-            }
-            Ok(())
-        }
-        KiwiFieldType::String => r.read_str().map(|_| ()),
-        KiwiFieldType::Int64 | KiwiFieldType::Uint64 => r.read_var_uint64().map(|_| ()),
-        KiwiFieldType::Named(name) => {
-            check_depth(d + 1)?;
-            let def = schema.definition(name)?;
-            if def.kind == KiwiDefKind::Enum {
-                return r.read_var_uint().map(|_| ());
-            }
-            walk_def_fields(def, r, |_, field, r| skip_field(schema, field, r, d + 1))
-        }
-    }
-}
-
-fn skip_field(
-    schema: &KiwiSchema,
-    field: &KiwiField,
-    r: &mut ByteReader<'_>,
-    d: usize,
-) -> DesignResult<()> {
-    check_depth(d)?;
-    let ft = field
-        .field_type
-        .as_ref()
-        .ok_or_else(|| codec(format!("field `{}` has no type", field.name)))?;
-    if !field.is_array {
-        return skip_type(schema, ft, r, d);
-    }
-    let len = r.read_var_uint()? as usize;
-    if matches!(ft, KiwiFieldType::Byte) {
-        return r.skip_bytes(len);
-    }
-    if len > MAX_KIWI_ARRAY_LEN {
-        return Err(limit_err(
-            "MAX_KIWI_ARRAY_LEN",
-            len as u64,
-            MAX_KIWI_ARRAY_LEN as u64,
-        ));
-    }
-    let zero_struct = matches!(
-        ft,
-        KiwiFieldType::Named(n)
-            if schema
-                .definition(n)
-                .is_ok_and(|x| x.kind == KiwiDefKind::Struct && x.fields.is_empty())
-    );
-    if zero_struct {
-        return if len > 0 { check_depth(d + 1) } else { Ok(()) };
-    }
-    if len > r.remaining() {
-        return Err(codec(format!(
-            "array `{}` len {len} > remaining {}",
-            field.name,
-            r.remaining()
-        )));
-    }
-    if matches!(ft, KiwiFieldType::Bool) {
-        return r.skip_bytes(len);
-    }
-    for _ in 0..len {
-        skip_type(schema, ft, r, d)?;
-    }
-    Ok(())
-}
-
-fn read_guid_zero_alloc(
-    schema: &KiwiSchema,
-    name: &str,
+fn read_guid_zero_alloc<'s, V: SchemaView<'s>>(
+    view: V,
+    def: V::Def,
     r: &mut ByteReader<'_>,
     d: usize,
 ) -> DesignResult<WireGuid> {
     check_depth(d)?;
     let (mut sid, mut lid) = (0_u32, 0_u32);
-    walk_def_fields(schema.definition(name)?, r, |_, f, r| {
+    walk_def_fields(view, def, r, |_, vf, r| {
+        let f = view.kiwi_field(vf);
         if !f.is_array && matches!(f.field_type, Some(KiwiFieldType::Uint)) {
             if f.name == "sessionID" {
                 sid = r.read_var_uint()?;
@@ -304,25 +191,26 @@ fn read_guid_zero_alloc(
                 return Ok(());
             }
         }
-        skip_field(schema, f, r, d)
+        skip_field(view, vf, r, d)
     })?;
     Ok(WireGuid::new(sid, lid))
 }
 
-fn read_parent_index_zero_alloc(
-    schema: &KiwiSchema,
-    name: &str,
+fn read_parent_index_zero_alloc<'s, V: SchemaView<'s>>(
+    view: V,
+    def: V::Def,
     r: &mut ByteReader<'_>,
     d: usize,
 ) -> DesignResult<(WireGuid, String)> {
     check_depth(d)?;
     let (mut guid, mut pos) = (WireGuid::default(), String::new());
-    walk_def_fields(schema.definition(name)?, r, |_, f, r| {
+    walk_def_fields(view, def, r, |_, vf, r| {
+        let f = view.kiwi_field(vf);
         if !f.is_array
             && f.name == "guid"
             && let Some(KiwiFieldType::Named(gt)) = f.field_type.as_ref()
         {
-            guid = read_guid_zero_alloc(schema, gt, r, d + 1)?;
+            guid = read_guid_zero_alloc(view, view.target(vf, gt)?, r, d + 1)?;
             return Ok(());
         }
         if !f.is_array
@@ -332,30 +220,33 @@ fn read_parent_index_zero_alloc(
             pos = r.read_string()?;
             return Ok(());
         }
-        skip_field(schema, f, r, d)
+        skip_field(view, vf, r, d)
     })?;
     Ok((guid, pos))
 }
 
-fn scan_node_change_meta(
-    schema: &KiwiSchema,
-    nc_def: &KiwiDef,
+fn scan_node_change_meta<'s, V: SchemaView<'s>>(
+    view: V,
+    nc_def: V::Def,
     removed: Option<u32>,
     r: &mut ByteReader<'_>,
 ) -> DesignResult<(WireGuid, bool)> {
     let (mut guid, mut phase) = (WireGuid::default(), None);
-    walk_def_fields(nc_def, r, |_, f, r| {
+    walk_def_fields(view, nc_def, r, |_, vf, r| {
+        let f = view.kiwi_field(vf);
         if !f.is_array
             && f.name == "guid"
             && let Some(KiwiFieldType::Named(gt)) = f.field_type.as_ref()
         {
-            guid = read_guid_zero_alloc(schema, gt, r, 2)?;
+            guid = read_guid_zero_alloc(view, view.target(vf, gt)?, r, 2)?;
             return Ok(());
         }
         if !f.is_array && f.name == "phase" {
             let ok = match f.field_type.as_ref() {
                 Some(KiwiFieldType::Uint) => true,
-                Some(KiwiFieldType::Named(e)) => schema.definition(e)?.kind == KiwiDefKind::Enum,
+                Some(KiwiFieldType::Named(e)) => {
+                    view.kiwi_def(view.target(vf, e)?).kind == KiwiDefKind::Enum
+                }
                 _ => false,
             };
             if ok {
@@ -363,19 +254,20 @@ fn scan_node_change_meta(
                 return Ok(());
             }
         }
-        skip_field(schema, f, r, 1)
+        skip_field(view, vf, r, 1)
     })?;
     Ok((guid, removed.is_some_and(|rp| phase == Some(rp))))
 }
 
-fn scan_blob_entry(
-    schema: &KiwiSchema,
-    blob_def: &KiwiDef,
+fn scan_blob_entry<'s, V: SchemaView<'s>>(
+    view: V,
+    blob_def: V::Def,
     r: &mut ByteReader<'_>,
 ) -> DesignResult<WireBlobSlice> {
     let entry_start = r.offset();
     let mut payload_range = WireByteRange::new(entry_start as u32, 0);
-    walk_def_fields(blob_def, r, |_, f, r| {
+    walk_def_fields(view, blob_def, r, |_, vf, r| {
+        let f = view.kiwi_field(vf);
         if f.name == "bytes" && f.is_array && matches!(f.field_type, Some(KiwiFieldType::Byte)) {
             let len = r.read_var_uint()? as usize;
             let pstart = r.offset();
@@ -383,7 +275,7 @@ fn scan_blob_entry(
             payload_range = WireByteRange::new(pstart as u32, len as u32);
             return Ok(());
         }
-        skip_field(schema, f, r, 1)
+        skip_field(view, vf, r, 1)
     })?;
     Ok(WireBlobSlice {
         entry_range: WireByteRange::new(entry_start as u32, (r.offset() - entry_start) as u32),
@@ -415,21 +307,24 @@ where
 {
     let _ =
         u32::try_from(message_bytes.len()).map_err(|_| codec("Kiwi message exceeds u32::MAX"))?;
-    let msg_def = schema.definition("Message")?;
-    if msg_def.kind != KiwiDefKind::Message {
+    let index = &SchemaIndex::new(schema);
+    let msg_def = index.def_named("Message")?;
+    if index.kiwi_def(msg_def).kind != KiwiDefKind::Message {
         return Err(codec("Kiwi `Message` must be a message"));
     }
     let mut reader = ByteReader::new(message_bytes);
     let (mut matched_nodes, mut matched_blobs, mut matched_headers) = (0_usize, 0_usize, 0_usize);
     let mut has_node_changes_field = false;
 
-    walk_def_fields(msg_def, &mut reader, |field_start, field, r| {
+    walk_def_fields(index, msg_def, &mut reader, |field_start, view_field, r| {
+        let field = index.kiwi_field(view_field);
         if field.name == "nodeChanges" && field.is_array {
             has_node_changes_field = true;
             let Some(KiwiFieldType::Named(nc_name)) = field.field_type.as_ref() else {
                 return Err(codec("`nodeChanges` not named"));
             };
-            let nc_def = schema.definition(nc_name)?;
+            let nc_view = index.target(view_field, nc_name)?;
+            let nc_def = index.kiwi_def(nc_view);
             let removed = nc_def.fields_by_name.get("phase").and_then(|&i| {
                 match nc_def.fields[i].field_type.as_ref() {
                     Some(KiwiFieldType::Named(en)) => schema.enum_value(en, "REMOVED"),
@@ -446,7 +341,7 @@ where
             }
             for _ in 0..len {
                 let start = r.offset();
-                let (guid, is_removed) = scan_node_change_meta(schema, nc_def, removed, r)?;
+                let (guid, is_removed) = scan_node_change_meta(index, nc_view, removed, r)?;
                 let range = WireByteRange::new(start as u32, (r.offset() - start) as u32);
                 let order =
                     u32::try_from(matched_nodes).map_err(|_| codec("node index overflow"))?;
@@ -464,7 +359,8 @@ where
             let Some(KiwiFieldType::Named(bname)) = field.field_type.as_ref() else {
                 return Err(codec("`blobs` not named"));
             };
-            let blob_def = schema.definition(bname)?;
+            let blob_view = index.target(view_field, bname)?;
+            let blob_def = index.kiwi_def(blob_view);
             let len = r.read_var_uint()? as usize;
             if len > MAX_KIWI_ARRAY_LEN {
                 return Err(limit_err(
@@ -483,7 +379,7 @@ where
             }
             let target_len = matched_blobs.saturating_add(len);
             for _ in 0..len {
-                let slice = scan_blob_entry(schema, blob_def, r)?;
+                let slice = scan_blob_entry(index, blob_view, r)?;
                 on_event(WireEvent::Blob {
                     index: matched_blobs,
                     slice,
@@ -492,7 +388,7 @@ where
                 matched_blobs += 1;
             }
         } else {
-            skip_field(schema, field, r, 0)?;
+            skip_field(index, view_field, r, 0)?;
             let range = WireByteRange::new(field_start as u32, (r.offset() - field_start) as u32);
             on_event(WireEvent::Header {
                 index: matched_headers,
@@ -564,13 +460,13 @@ pub fn scan_message_wire(
     })
 }
 
-fn build_compact_wire_store_inner(
+fn scan_required_message(
     schema: &KiwiSchema,
     message_bytes: &[u8],
     budget: &RequestMemoryBudget,
     limits: &DesignLimits,
     require_node_changes: bool,
-) -> DesignResult<(CompactWireStore, MemoryReservation)> {
+) -> DesignResult<ScannedWireMessage> {
     if message_bytes.len() > limits.max_kiwi_decompressed_bytes {
         return Err(limit_err(
             "MAX_KIWI_DECOMPRESSED_BYTES",
@@ -578,12 +474,24 @@ fn build_compact_wire_store_inner(
             limits.max_kiwi_decompressed_bytes as u64,
         ));
     }
-    let message_uncompressed_len =
-        u32::try_from(message_bytes.len()).map_err(|_| codec("message > u32::MAX"))?;
     let scanned = scan_message_wire(schema, message_bytes, budget, limits)?;
     if require_node_changes && !scanned.has_node_changes_field {
         return Err(codec("Kiwi Message missing `nodeChanges` field"));
     }
+    Ok(scanned)
+}
+
+fn build_compact_wire_store_inner(
+    schema: &KiwiSchema,
+    message_bytes: &[u8],
+    budget: &RequestMemoryBudget,
+    limits: &DesignLimits,
+    require_node_changes: bool,
+) -> DesignResult<(CompactWireStore, MemoryReservation)> {
+    let scanned =
+        scan_required_message(schema, message_bytes, budget, limits, require_node_changes)?;
+    let message_uncompressed_len =
+        u32::try_from(message_bytes.len()).map_err(|_| codec("message > u32::MAX"))?;
     let mut res = scanned.reservation;
     let message_deflated = compress_raw_deflate_into_reservation(message_bytes, budget, &mut res)?;
     let data_sha256 = sha256_hex(message_bytes);
@@ -595,8 +503,26 @@ fn build_compact_wire_store_inner(
         node_slices: scanned.node_slices,
         blob_slices: scanned.blob_slices,
         header_field_ranges: scanned.header_field_ranges,
+        render_only: None,
     };
     Ok((store, res))
+}
+
+/// Slices of a message that the caller keeps uncompressed, checked like those of an exportable store.
+pub(crate) fn build_render_only_slices(
+    schema: &KiwiSchema,
+    message_bytes: &[u8],
+    budget: &RequestMemoryBudget,
+    limits: &DesignLimits,
+) -> DesignResult<(CompactWireStore, MemoryReservation)> {
+    let scanned = scan_required_message(schema, message_bytes, budget, limits, true)?;
+    let store = CompactWireStore {
+        node_slices: scanned.node_slices,
+        blob_slices: scanned.blob_slices,
+        header_field_ranges: scanned.header_field_ranges,
+        ..CompactWireStore::default()
+    };
+    Ok((store, scanned.reservation))
 }
 
 pub fn build_compact_wire_store(
@@ -623,16 +549,26 @@ pub fn scan_parent_index(
 ) -> DesignResult<Option<(WireGuid, String)>> {
     let mut reader = ByteReader::new(node_change_bytes);
     let mut result = None;
-    walk_def_fields(schema.definition("NodeChange")?, &mut reader, |_, f, r| {
-        if !f.is_array
-            && f.name == "parentIndex"
-            && let Some(KiwiFieldType::Named(pi)) = f.field_type.as_ref()
-        {
-            result = Some(read_parent_index_zero_alloc(schema, pi, r, 2)?);
-            return Ok(());
-        }
-        skip_field(schema, f, r, 1)
-    })?;
+    walk_def_fields(
+        schema,
+        schema.definition("NodeChange")?,
+        &mut reader,
+        |_, f, r| {
+            if !f.is_array
+                && f.name == "parentIndex"
+                && let Some(KiwiFieldType::Named(pi)) = f.field_type.as_ref()
+            {
+                result = Some(read_parent_index_zero_alloc(
+                    schema,
+                    schema.definition(pi)?,
+                    r,
+                    2,
+                )?);
+                return Ok(());
+            }
+            skip_field(schema, f, r, 1)
+        },
+    )?;
     Ok(result)
 }
 
@@ -711,12 +647,29 @@ fn primary_node_slice(store: &CompactWireStore, guid: WireGuid) -> Option<WireNo
 }
 
 impl WireStoreReader {
+    /// Like [`Self::open`], but also reads the message that a render-only import kept and already checked.
+    pub(crate) fn open_for_render(
+        schema: &KiwiSchema,
+        store: &CompactWireStore,
+        budget: &RequestMemoryBudget,
+        limits: &DesignLimits,
+    ) -> DesignResult<Self> {
+        let Some(message) = &store.render_only else {
+            return Self::open(schema, store, budget, limits);
+        };
+        Ok(Self {
+            raw_message: message.share(),
+            _reservation: budget.try_reserve(0)?,
+        })
+    }
+
     pub fn open(
         schema: &KiwiSchema,
         store: &CompactWireStore,
         budget: &RequestMemoryBudget,
         limits: &DesignLimits,
     ) -> DesignResult<Self> {
+        store.require_exportable()?;
         if store.message_deflated.is_empty()
             && store.message_uncompressed_len == 0
             && store.data_sha256.is_empty()
@@ -728,7 +681,7 @@ impl WireStoreReader {
                 return Err(codec("empty wire store has non-empty slice metadata"));
             }
             return Ok(Self {
-                raw_message: Vec::new(),
+                raw_message: Arc::default(),
                 _reservation: budget.try_reserve(0)?,
             });
         }
@@ -786,7 +739,7 @@ impl WireStoreReader {
         finalize_budgeted_vec(&mut inflated, 0, budget, &mut out_res)?;
         verify_wire_store_index(schema, store, &inflated, limits)?;
         Ok(Self {
-            raw_message: inflated,
+            raw_message: Arc::new(inflated),
             _reservation: out_res,
         })
     }

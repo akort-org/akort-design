@@ -9,7 +9,7 @@ use tiny_skia::{
 use super::filters::image_filters_are_identity;
 use super::{
     FillTarget, apply_image_filters, color_to_premul_u8, color_to_skia, composite_custom_blend,
-    is_custom_blend_mode, map_blend_mode,
+    crop_to_rows, is_custom_blend_mode, map_blend_mode,
 };
 use crate::error::DesignResult;
 use crate::ir::{
@@ -241,12 +241,26 @@ fn fill_path_with_shader(
     blend_mode: BlendMode,
 ) -> DesignResult<()> {
     if !is_custom_blend_mode(blend_mode) {
-        let paint = SkiaPaint {
+        let mut paint = SkiaPaint {
             shader,
             blend_mode: map_blend_mode(blend_mode),
             anti_alias: true,
             ..SkiaPaint::default()
         };
+        let cropped = target
+            .rows
+            .and_then(|(top, bottom)| crop_to_rows(target.path, target.transform, top..bottom));
+        if let Some(device_path) = cropped {
+            paint.shader.transform(target.transform);
+            target.pixmap.fill_path(
+                &device_path,
+                &paint,
+                target.fill_rule,
+                Transform::identity(),
+                target.clip_mask,
+            );
+            return Ok(());
+        }
         target.pixmap.fill_path(
             target.path,
             &paint,
@@ -480,6 +494,7 @@ pub(crate) fn paint_fill(
                     node_w: target.node_w,
                     node_h: target.node_h,
                     clip_mask: Some(&fit_mask),
+                    rows: target.rows,
                     budget: target.budget,
                 };
                 return fill_path_with_shader(&mut sub_target, shader, paint.blend_mode);

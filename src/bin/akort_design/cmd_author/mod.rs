@@ -1,5 +1,6 @@
 mod import;
 mod json_out;
+mod render_batch;
 mod render_watch;
 
 use std::collections::BTreeMap;

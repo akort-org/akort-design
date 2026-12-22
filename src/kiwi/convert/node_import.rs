@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    BlendMode, BooleanOp, Constraints, CornerRadii, Effect, EllipseArc, InstanceOverride, MaskKind,
-    NodeId, NodeKind, NodeRecord, OverrideValue, Paint, PaintKind, SourceId, Stroke, StrokeWeights,
+    BlendMode, BooleanOp, Constraints, Effect, EllipseArc, InstanceOverride, MaskKind, NodeId,
+    NodeKind, NodeRecord, OverrideValue, Paint, PaintKind, SourceId, Stroke, StrokeWeights,
     VariableBindings, VectorData, WireGuid,
 };
 use crate::kiwi::schema_table::{KiwiSchema, KiwiValue};
@@ -19,8 +19,8 @@ use super::component_props::{
     component_prop_defs_from_nc, import_component_prop_refs, import_native_instance_overrides,
 };
 use super::geometry::{
-    decode_commands_blob_with_budget, decode_vector_network_blob_into_reservation,
-    decompose_wire_transform,
+    corner_radii_from_kiwi, decode_commands_blob_with_budget,
+    decode_vector_network_blob_into_reservation, decompose_wire_transform,
 };
 use super::layout::{constraint_from_wire, import_node_layout_and_grid};
 use super::override_paths::OverridePathIndex;
@@ -128,33 +128,7 @@ pub(super) fn project_node_record_from_nc(
     let (transform, rotation, flip_x, flip_y) =
         decompose_wire_transform(wire_transform, width, height, force_flip_xy);
 
-    let base_r = nc
-        .field("cornerRadius")
-        .and_then(KiwiValue::as_f32)
-        .filter(|v| v.is_finite())
-        .unwrap_or(0.0);
-    let corner_radii = CornerRadii {
-        top_left: nc
-            .field("rectangleTopLeftCornerRadius")
-            .and_then(KiwiValue::as_f32)
-            .filter(|v| v.is_finite())
-            .unwrap_or(base_r),
-        top_right: nc
-            .field("rectangleTopRightCornerRadius")
-            .and_then(KiwiValue::as_f32)
-            .filter(|v| v.is_finite())
-            .unwrap_or(base_r),
-        bottom_right: nc
-            .field("rectangleBottomRightCornerRadius")
-            .and_then(KiwiValue::as_f32)
-            .filter(|v| v.is_finite())
-            .unwrap_or(base_r),
-        bottom_left: nc
-            .field("rectangleBottomLeftCornerRadius")
-            .and_then(KiwiValue::as_f32)
-            .filter(|v| v.is_finite())
-            .unwrap_or(base_r),
-    };
+    let corner_radii = corner_radii_from_kiwi(nc);
     let corner_smoothing = nc
         .field("cornerSmoothing")
         .and_then(KiwiValue::as_f32)

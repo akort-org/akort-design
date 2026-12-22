@@ -137,11 +137,7 @@ fn work(session: &GpuReplaySession<'_>) -> (u64, u64) {
 /// Open clips, marked clips, and where the marks hold.
 fn clip_state(session: &GpuReplaySession<'_>) -> (usize, usize, Option<FrameArea>) {
     let frame = session.current_frame().unwrap();
-    (
-        frame.clip_stack.len(),
-        frame.marked_clips,
-        frame.marked_area,
-    )
+    (frame.clip_stack.len(), frame.marks.clips, frame.marks.area)
 }
 
 fn area([x0, y0, x1, y1]: [u32; 4]) -> FrameArea {
@@ -163,8 +159,9 @@ fn assert_internal<T>(result: DesignResult<T>) {
 fn rebuilding_256_clips_at_2560x1600_is_rejected_before_any_charge() {
     let size = [2560, 1600];
     let empty = flat(&PathData::empty(), size);
-    let clips = std::iter::repeat_n(&*empty, 256);
-    let cost = clip_sync_cost(true, clips, size, size);
+    let full = [FrameArea::full(size)];
+    let clips = std::iter::repeat_n((&*empty, &full[..]), 256);
+    let cost = clip_sync_cost(&full, clips, size);
     assert_eq!(cost, GpuCost::new(257, 4_210_688_000));
     let mut tracker = GpuWorkTracker::default();
     match tracker.charge(cost.draws, cost.texels) {
@@ -181,11 +178,20 @@ fn clip_sync_adds_each_fan_and_the_optional_clear() {
     let shape = flat(&triangle(), SIZE);
     let ops = shape.estimated_msaa_sample_ops;
     assert!(ops > 0);
-    let cost = |rebuild, area| clip_sync_cost(rebuild, [&*shape, &*shape], area, SIZE);
-    assert_eq!(cost(false, SIZE), GpuCost::new(4, 2 * SAMPLES + 2 * ops));
-    assert_eq!(cost(true, SIZE), GpuCost::new(5, 3 * SAMPLES + 2 * ops));
+    let cost = |rebuild, area: FrameArea| {
+        let boxes = [area];
+        let clears = if rebuild { &boxes[..] } else { &[] };
+        clip_sync_cost(clears, [(&*shape, &boxes[..]); 2], SIZE)
+    };
+    let full = FrameArea::full(SIZE);
+    assert_eq!(cost(false, full), GpuCost::new(4, 2 * SAMPLES + 2 * ops));
+    assert_eq!(cost(true, full), GpuCost::new(5, 3 * SAMPLES + 2 * ops));
     // Two pixels are 8 samples, and the scissor lets one triangle and one cover write each once.
-    assert_eq!(cost(true, [2, 1]), GpuCost::new(5, 3 * 8 + 2 * 2 * 8));
+    let pair = area([1, 1, 3, 2]);
+    assert_eq!(cost(true, pair), GpuCost::new(5, 3 * 8 + 2 * 2 * 8));
+    // Beside the fan only the marks themselves are left.
+    let beside = area([20, 1, 22, 2]);
+    assert_eq!(cost(false, beside), GpuCost::new(4, 2 * 8));
 }
 
 #[test]

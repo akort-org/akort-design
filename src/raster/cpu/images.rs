@@ -36,6 +36,7 @@ pub(super) struct PaintGeometry<'p> {
     pub(super) fill_rule: FillRule,
     pub(super) transform: Transform,
     pub(super) node_size: [f32; 2],
+    pub(super) rows: Option<(u32, u32)>,
 }
 
 pub(crate) type DecodedImage = (Pixmap, MemoryReservation);
@@ -418,6 +419,7 @@ impl CpuTinySkiaBackend<'_> {
             node_w: geom.node_size[0],
             node_h: geom.node_size[1],
             clip_mask: clip,
+            rows: geom.rows,
             budget: &self.budget,
         };
         paint::paint_fill(
@@ -517,6 +519,7 @@ impl CpuTinySkiaBackend<'_> {
             node_w,
             node_h,
             clip_mask: clip,
+            rows: None,
             budget: &self.budget,
         };
         paint::paint_fill(

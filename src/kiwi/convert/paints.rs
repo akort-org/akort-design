@@ -1,15 +1,17 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    BlendMode, GradientStop, ImageFilters, ImageScaleMode, NodeKind, NodeRecord, Paint, PaintKind,
-    PreservedFigData, PropertyValue, StrokeCap, Transform2D, UnknownPaintRaw, VariableType,
-    WireGuid,
+    AkDesignDocument, BindingField, BlendMode, ColorRgba, GradientStop, ImageFilters,
+    ImageScaleMode, NodeKind, NodeRecord, Paint, PaintKind, PreservedFigData, PropertyValue,
+    StrokeCap, TextPaintSource, ThemeOverlay, Transform2D, UnknownPaintRaw, VariableType,
+    VariableValue, WireGuid, effective_binding, text_paint_source,
 };
 use crate::kiwi::schema_table::{
     KiwiFieldType, KiwiSchema, KiwiValue, decode_message_exact, encode_message, kiwi_to_property,
     property_to_kiwi_for_type,
 };
+use crate::variables::resolve::{find_collection, resolve_token_ref};
 
 use super::PAINT_FILTER_CONTRAST_SCALE;
 pub(crate) use super::effects::RawStylePaintDecoder;
@@ -563,9 +565,138 @@ pub(super) fn extract_raw_override_non_solid_paints(
     out
 }
 
+fn pinned_mode_overlay(doc: &AkDesignDocument, node: &NodeRecord) -> DesignResult<ThemeOverlay> {
+    let mut chain = vec![node];
+    let mut seen = BTreeSet::from([&node.id]);
+    let mut cursor = node.parent.as_ref();
+    while let Some(id) = cursor
+        && let Some(parent) = doc.nodes.get(id)
+    {
+        if !seen.insert(id) {
+            return Err(DesignError::Validation(format!(
+                "node parent cycle detected involving `{id}`"
+            )));
+        }
+        chain.push(parent);
+        cursor = parent.parent.as_ref();
+    }
+    let mut overlay = ThemeOverlay::default();
+    for ancestor in chain.into_iter().rev() {
+        for (collection, mode) in &ancestor.pinned_modes {
+            if let Some((key, _)) = find_collection(doc, collection) {
+                overlay.active_modes.insert(key.to_owned(), mode.clone());
+            }
+        }
+    }
+    Ok(overlay)
+}
+
+/// Concrete colour of `token` under the modes pinned on `node` and its ancestors.
+pub(super) fn resolve_token_color(
+    doc: &AkDesignDocument,
+    node: Option<&NodeRecord>,
+    token: &str,
+) -> DesignResult<ColorRgba> {
+    let fail = |reason: String| {
+        let owner = node.map_or_else(|| "document".to_owned(), |n| format!("node `{}`", n.id));
+        DesignError::Validation(format!(
+            "{owner}: cannot resolve colour token `{token}`: {reason}"
+        ))
+    };
+    let overlay = node
+        .map(|n| pinned_mode_overlay(doc, n))
+        .transpose()
+        .map_err(|err| fail(err.to_string()))?
+        .unwrap_or_default();
+    match resolve_token_ref(doc, token, Some(&overlay), None) {
+        Ok(VariableValue::Color(color)) => Ok(color),
+        Ok(other) => Err(fail(format!("expected a colour, got {other:?}"))),
+        Err(err) => Err(fail(err.to_string())),
+    }
+}
+
+/// Opaque solid for a text colour; a token is resolved only when `color` is absent.
+pub(super) fn text_color_paint(
+    doc: &AkDesignDocument,
+    node: Option<&NodeRecord>,
+    color: Option<ColorRgba>,
+    token: Option<&str>,
+) -> DesignResult<Option<Paint>> {
+    let color = match (color, token) {
+        (Some(color), _) => color,
+        (None, Some(token)) => resolve_token_color(doc, node, token)?,
+        (None, None) => return Ok(None),
+    };
+    Ok(Some(Paint {
+        visible: true,
+        opacity: 1.0,
+        blend_mode: BlendMode::Normal,
+        kind: PaintKind::Solid {
+            color,
+            token_ref: token.map(str::to_owned),
+        },
+    }))
+}
+
+/// Paints a text node exports by default, which its spans inherit.
+pub(super) fn text_default_paints(
+    doc: &AkDesignDocument,
+    node: &NodeRecord,
+) -> DesignResult<Vec<Paint>> {
+    if !node.fills.is_empty() {
+        return Ok(node.fills.clone());
+    }
+    if node.text.is_none() {
+        return Ok(Vec::new());
+    }
+    let (color, token) = match text_paint_source(doc, node) {
+        TextPaintSource::Fills(paints) => return Ok(paints.to_vec()),
+        TextPaintSource::FillStyle { paints, .. } => {
+            let mut paints = paints.to_vec();
+            if let Some(bound) =
+                effective_binding(&node.variable_bindings.fields, BindingField::Fill(0))
+                && let Some((color, token_ref)) =
+                    paints.iter_mut().find_map(|paint| match &mut paint.kind {
+                        PaintKind::Solid { color, token_ref } => Some((color, token_ref)),
+                        _ => None,
+                    })
+            {
+                *color = resolve_token_color(doc, Some(node), bound)?;
+                *token_ref = Some(bound.to_owned());
+            }
+            return Ok(paints);
+        }
+        TextPaintSource::Color(color) => (Some(color), None),
+        TextPaintSource::ColorWithToken { color, token } => (Some(color), Some(token)),
+        TextPaintSource::ColorToken(token) | TextPaintSource::FillToken(token) => {
+            (None, Some(token))
+        }
+        TextPaintSource::StyleRef(style_ref) => {
+            let name = style_ref.strip_prefix('@').unwrap_or(style_ref);
+            let text_style = doc
+                .styles
+                .get(name)
+                .or_else(|| doc.styles.values().find(|style| style.name == name))
+                .and_then(|style| style.text_style.as_ref())
+                .ok_or_else(|| {
+                    DesignError::Validation(format!(
+                        "node `{}`: text style `{name}` not found",
+                        node.id
+                    ))
+                })?;
+            (text_style.color, text_style.color_token.as_deref())
+        }
+        TextPaintSource::DefaultBlack => (None, None),
+    };
+    Ok(text_color_paint(doc, Some(node), color, token)?
+        .into_iter()
+        .collect())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn export_node_fills_strokes_effects(
     nc: &mut BTreeMap<String, KiwiValue>,
+    doc: &AkDesignDocument,
     node: &NodeRecord,
     guid: WireGuid,
     is_invalidated: bool,
@@ -574,22 +705,7 @@ pub(super) fn export_node_fills_strokes_effects(
     resolve_var_guid: &dyn Fn(&str) -> Option<(WireGuid, VariableType)>,
     sha256_to_wire: &BTreeMap<String, String>,
 ) -> DesignResult<()> {
-    // Synthesize solid paint for text default_style.color or image_asset when fills is empty.
-    let mut effective_fills = node.fills.clone();
-    if effective_fills.is_empty()
-        && let Some(t) = &node.text
-        && let Some(color) = t.default_style.color
-    {
-        effective_fills.push(Paint {
-            visible: true,
-            opacity: 1.0,
-            blend_mode: BlendMode::Normal,
-            kind: PaintKind::Solid {
-                color,
-                token_ref: t.default_style.color_token.clone(),
-            },
-        });
-    }
+    let mut effective_fills = text_default_paints(doc, node)?;
     if effective_fills.is_empty()
         && node.kind == NodeKind::Image
         && let Some(asset_hash) = &node.image_asset

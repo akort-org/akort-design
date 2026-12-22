@@ -4,8 +4,9 @@ use super::{AssetValidationResult, ValidationMode, validate_strict_naming_issues
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     AkDesignDocument, AutoLayout, ColorRgba, Effect, EffectKind, GridTrack, LetterSpacing,
-    LineHeight, LintIssue, NodeId, NodeKind, NodeRecord, OverrideValue, Paint, PaintKind, Stroke,
-    TextData, TextStyle, Transform2D, VariableValue,
+    LineHeight, LintIssue, LintSeverity, NodeId, NodeKind, NodeRecord, OverrideValue, Paint,
+    PaintKind, Stroke, TextData, TextStyle, Transform2D, VariableValue,
+    check_text_fill_color_conflict,
 };
 use crate::limits::DesignLimits;
 
@@ -17,11 +18,32 @@ pub fn validate_document(
     let clamped = limits.clamped_to_hard_ceilings();
     validate_structural_and_limits(doc, &clamped)?;
 
-    if mode == ValidationMode::LosslessImport {
-        return Ok(Vec::new());
+    // Runs on raw nodes in every mode: once paints are materialized the losing source is gone.
+    let mut issues = text_paint_conflict_issues(doc);
+    if mode != ValidationMode::LosslessImport {
+        issues.extend(validate_strict_naming_issues(doc));
     }
+    Ok(issues)
+}
 
-    Ok(validate_strict_naming_issues(doc))
+fn text_paint_conflict_issues(doc: &AkDesignDocument) -> Vec<LintIssue> {
+    doc.nodes
+        .values()
+        .filter_map(|node| {
+            let message = check_text_fill_color_conflict(doc, node).err()?;
+            Some(LintIssue {
+                rule: "text-paint-conflict".to_owned(),
+                severity: LintSeverity::Error,
+                node_id: Some(node.id.as_str().to_owned()),
+                file: None,
+                line: None,
+                message,
+                fix_hint: Some(
+                    "keep either `fill=` or `color=`, or give both the same value".to_owned(),
+                ),
+            })
+        })
+        .collect()
 }
 
 pub fn check_document(

@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     AkDesignDocument, AssetStore, CompactWireStore, DocumentColorProfile, LayoutMode, NodeId,
-    NodeKind, PageMeta, PreparedRenderData, PreservedFigData, Transform2D, VariableType,
-    WireByteRange, WireGuid,
+    PageMeta, PreparedRenderData, PreservedFigData, Transform2D, VariableType, WireByteRange,
+    WireGuid,
 };
 use crate::kiwi::schema_table::{
     KiwiSchema, KiwiValue, decode_binary_schema_with_limits, encode_field_with_budget,
@@ -19,18 +19,17 @@ use super::blob_table::{
     BlobTable, GuidAllocator, apply_preserved_unmodeled, apply_raw_unmodeled_fields,
     push_budgeted_vec,
 };
-use super::component_props::{
-    ComponentPropIdMap, PreservedPropDefs, ScopedPropIdMapGuard, collect_prop_def_canonical_map,
-    resolve_prop_def_canonical_chains,
+use super::component_props::{ComponentPropIdMap, ScopedPropIdMapGuard};
+use super::internal_components::{
+    collect_preserved_prop_defs, estimate_export_aux_maps_bytes, export_root_subtrees,
+    internal_canvas_guid, page_roots, place_components, splice_remaining, visible_export_pages,
 };
 use super::layout::extract_grid_track_guids;
-use super::node_export::{
-    ExportStackItem, NodeExportCtx, NodeExportState, export_page_subtree_nodes,
-};
+use super::node_export::{NodeExportCtx, NodeExportState};
 use super::node_import::NodeProjectionCtx;
 use super::raw_match::{
-    children_raw_positions_valid, document_matches_raw_nc, page_matches_raw_nc,
-    pages_raw_positions_valid, raw_parent_pos, scan_primary_parent_index, set_parent_index_on_nc,
+    document_matches_raw_nc, page_matches_raw_nc, pages_raw_positions_valid, raw_parent_pos,
+    scan_primary_parent_index, set_parent_index_on_nc,
 };
 use super::utf::{
     color_to_kiwi, emit_plugin_and_shared_data, fractional_position, guid_to_kiwi, matrix_to_kiwi,
@@ -216,17 +215,20 @@ fn base_container_nc(guid: WireGuid, kind: &str, name: String) -> BTreeMap<Strin
     ])
 }
 
-struct WireCtx<'a> {
-    doc: &'a AkDesignDocument,
-    preserved: Option<&'a PreservedFigData>,
-    reader: Option<&'a WireStoreReader>,
-    schema: &'a KiwiSchema,
-    budget: &'a RequestMemoryBudget,
-    limits: &'a DesignLimits,
+pub(super) struct WireCtx<'a> {
+    pub(super) doc: &'a AkDesignDocument,
+    pub(super) preserved: Option<&'a PreservedFigData>,
+    pub(super) reader: Option<&'a WireStoreReader>,
+    pub(super) schema: &'a KiwiSchema,
+    pub(super) budget: &'a RequestMemoryBudget,
+    pub(super) limits: &'a DesignLimits,
 }
 
 impl<'a> WireCtx<'a> {
-    fn decode(&self, g: WireGuid) -> DesignResult<Option<(KiwiValue, MemoryReservation)>> {
+    pub(super) fn decode(
+        &self,
+        g: WireGuid,
+    ) -> DesignResult<Option<(KiwiValue, MemoryReservation)>> {
         let Some((p, r)) = self.preserved.zip(self.reader) else {
             return Ok(None);
         };
@@ -366,49 +368,6 @@ fn collect_grid_parents(
     Ok((cols, rows, cidx, ridx))
 }
 
-fn collect_preserved_prop_defs(
-    c: &WireCtx<'_>,
-    id_to_g: &BTreeMap<NodeId, WireGuid>,
-) -> DesignResult<(PreservedPropDefs, MemoryReservation)> {
-    let mut out = PreservedPropDefs::default();
-    let mut res = c.budget.try_reserve(0)?;
-    let Some((p, _)) = c.preserved.zip(c.reader) else {
-        return Ok((out, res));
-    };
-    let mut cands = BTreeSet::new();
-    for (nid, node) in &c.doc.nodes {
-        if matches!(node.kind, NodeKind::Component | NodeKind::ComponentSet)
-            || !node.component_props.is_empty()
-        {
-            cands.insert(id_to_g[nid]);
-        }
-    }
-    for (&g, m) in &p.node_field_presence {
-        if m.present_fields.contains("componentPropDefs") {
-            cands.insert(g);
-        }
-    }
-    let mut seen = 0_usize;
-    let max_entries = c.limits.max_nodes.saturating_mul(16);
-    for g in cands {
-        let Some((nc, nc_res)) = c.decode(g)? else {
-            continue;
-        };
-        collect_prop_def_canonical_map(
-            &nc,
-            g,
-            &mut out,
-            &mut seen,
-            max_entries,
-            c.budget,
-            &mut res,
-        )?;
-        drop((nc, nc_res));
-    }
-    resolve_prop_def_canonical_chains(&mut out.def_to_canonical);
-    Ok((out, res))
-}
-
 fn emit_doc_node(
     c: &WireCtx<'_>,
     doc_guid: WireGuid,
@@ -505,52 +464,6 @@ fn emit_page_node(
     c.splice_container(nc, pg, raw, pending, emitted)
 }
 
-fn splice_remaining(
-    p: &PreservedFigData,
-    pending: &mut PendingNodeEmissions<'_>,
-    emitted: &mut BTreeSet<WireGuid>,
-) -> DesignResult<()> {
-    let mut projected: BTreeSet<WireGuid> = p.source_to_wire.values().copied().collect();
-    for (k, &g) in &p.resource_guids {
-        if matches!(k.as_str(), "document" | "internal_canvas")
-            || k.starts_with("collection:")
-            || k.starts_with("variable:")
-            || k.starts_with("style:")
-        {
-            projected.insert(g);
-        }
-    }
-    let mut rem: Vec<(u32, WireGuid)> = p
-        .wire_store
-        .node_slices
-        .iter()
-        .filter(|(g, _)| !emitted.contains(g))
-        .map(|(&g, s)| {
-            (
-                s.iter().map(|x| x.record_order).min().unwrap_or(u32::MAX),
-                g,
-            )
-        })
-        .collect();
-    rem.sort_unstable();
-    for (_, g) in rem {
-        if !projected.contains(&g) {
-            splice_all_records_for_guid(&p.wire_store, g, pending)?;
-            emitted.insert(g);
-        } else if let Some(slices) = p.wire_store.node_slices.get(&g) {
-            let mut pushed = false;
-            for sl in slices.iter().filter(|s| s.is_removed) {
-                pending.push_raw(sl.record_order, sl.range)?;
-                pushed = true;
-            }
-            if pushed {
-                emitted.insert(g);
-            }
-        }
-    }
-    Ok(())
-}
-
 pub fn compile_fig(
     doc: &AkDesignDocument,
     assets: &AssetStore,
@@ -591,40 +504,6 @@ pub fn compile_fig_with_budget_and_limits(
     compile_fig_inner(doc, assets, prepared, &eff, &l)
 }
 
-fn estimate_export_aux_maps_bytes(
-    id_to_g: &BTreeMap<NodeId, WireGuid>,
-    g_to_nid: &BTreeMap<WireGuid, NodeId>,
-    grid_cols: &BTreeMap<WireGuid, Vec<WireGuid>>,
-    grid_rows: &BTreeMap<WireGuid, Vec<WireGuid>>,
-    grid_col_idx: &BTreeMap<WireGuid, BTreeMap<WireGuid, u32>>,
-    grid_row_idx: &BTreeMap<WireGuid, BTreeMap<WireGuid, u32>>,
-) -> usize {
-    let nid_g_base = std::mem::size_of::<(NodeId, WireGuid)>().saturating_add(48);
-    let vec_base = std::mem::size_of::<(WireGuid, Vec<WireGuid>)>().saturating_add(48);
-    let idx_outer = std::mem::size_of::<(WireGuid, BTreeMap<WireGuid, u32>)>().saturating_add(48);
-    let idx_inner = std::mem::size_of::<(WireGuid, u32)>().saturating_add(32);
-    let mut total = 0_usize;
-    for k in id_to_g.keys() {
-        total = total.saturating_add(nid_g_base.saturating_add(k.0.len()));
-    }
-    for v in g_to_nid.values() {
-        total = total.saturating_add(nid_g_base.saturating_add(v.0.len()));
-    }
-    for map in [grid_cols, grid_rows] {
-        for v in map.values() {
-            let elem = v.len().saturating_mul(std::mem::size_of::<WireGuid>());
-            total = total.saturating_add(vec_base.saturating_add(elem));
-        }
-    }
-    for map in [grid_col_idx, grid_row_idx] {
-        for inner in map.values() {
-            let elem = inner.len().saturating_mul(idx_inner);
-            total = total.saturating_add(idx_outer.saturating_add(elem));
-        }
-    }
-    total
-}
-
 fn compile_fig_inner(
     doc: &AkDesignDocument,
     assets: &AssetStore,
@@ -637,24 +516,8 @@ fn compile_fig_inner(
         .filter(|p| !p.schema_blob.is_empty())
         .map(|p| decode_binary_schema_with_limits(&p.schema_blob, budget, limits))
         .transpose()?;
-    let effective_pages: Vec<PageMeta> = if doc.pages.is_empty() {
-        let roots = doc
-            .nodes
-            .values()
-            .filter(|n| {
-                n.parent.is_none() && !matches!(n.kind, NodeKind::Document | NodeKind::Canvas)
-            })
-            .map(|n| n.id.clone())
-            .collect();
-        vec![PageMeta {
-            id: NodeId::new("page-1"),
-            name: "Page 1".to_owned(),
-            background: None,
-            root_children: roots,
-        }]
-    } else {
-        doc.pages.clone()
-    };
+    let effective_pages = visible_export_pages(doc);
+    let placement = place_components(doc, &effective_pages, budget)?;
     let mut sha256_to_wire = BTreeMap::new();
     if let Some(p) = preserved {
         for (wk, sha) in &p.asset_wire_to_sha256 {
@@ -725,28 +588,9 @@ fn compile_fig_inner(
 
     let needs_ic = !doc.collections.is_empty()
         || !doc.styles.is_empty()
-        || preserved.is_some_and(|p| p.resource_guids.contains_key("internal_canvas"));
-    let ic_guid = res_g("internal_canvas").unwrap_or_else(|| {
-        let cand = WireGuid::new(0, 1);
-        let in_p = preserved.is_some_and(|p| {
-            p.resource_guids
-                .values()
-                .chain(p.source_to_wire.values())
-                .any(|&g| g == cand)
-        });
-        let used = cand == doc_guid
-            || in_p
-            || id_to_g
-                .values()
-                .chain(page_to_g.values())
-                .any(|&g| g == cand);
-        if !used {
-            alloc.reserve(cand);
-            cand
-        } else {
-            alloc.alloc_deterministic("internal_canvas", 0)
-        }
-    });
+        || preserved.is_some_and(|p| p.resource_guids.contains_key("internal_canvas"))
+        || !placement.unplaced_roots.is_empty();
+    let ic_guid = internal_canvas_guid(preserved, doc_guid, &id_to_g, &page_to_g, &mut alloc);
 
     let (mut col_to_g, mut mode_to_g, mut var_to_g) =
         (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
@@ -882,6 +726,15 @@ fn compile_fig_inner(
         proj_ctx: &proj_ctx,
         resolve_var_guid: &resolve_var_guid,
     };
+    let mut state = NodeExportState {
+        alloc: &mut alloc,
+        blobs: &mut blobs,
+        pending: &mut pending,
+        emitted_guids: &mut emitted_guids,
+        emitted_nodes: &mut emitted_nodes,
+        grid_col_track_guids: &mut grid_col_track_guids,
+        grid_row_track_guids: &mut grid_row_track_guids,
+    };
     for (page_idx, page) in effective_pages.iter().enumerate() {
         let pg = page_to_g[&page.id];
         emit_page_node(
@@ -891,44 +744,10 @@ fn compile_fig_inner(
             pg,
             doc_guid,
             keep_page_pos,
-            &mut pending,
-            &mut emitted_guids,
+            state.pending,
+            state.emitted_guids,
         )?;
-        let roots: Vec<NodeId> = if !page.root_children.is_empty() {
-            page.root_children.clone()
-        } else {
-            doc.nodes
-                .get(&page.id)
-                .map_or_else(Vec::new, |r| r.children.clone())
-        };
-        let keep_roots = preserved.zip(wire_reader.as_ref()).is_some_and(|(p, r)| {
-            children_raw_positions_valid(schema, r, &p.wire_store, &roots, pg, &id_to_g)
-        });
-        let mut stack: Vec<ExportStackItem> = roots
-            .iter()
-            .enumerate()
-            .rev()
-            .map(|(idx, cid)| ExportStackItem {
-                nid: cid.clone(),
-                parent_guid: pg,
-                parent_node_id: None,
-                parent_occ: None,
-                parent_world_origin: (0.0, 0.0),
-                parent_resized: (false, false),
-                sibling_idx: idx,
-                keep_raw_positions: keep_roots,
-            })
-            .collect();
-        let mut state = NodeExportState {
-            alloc: &mut alloc,
-            blobs: &mut blobs,
-            pending: &mut pending,
-            emitted_guids: &mut emitted_guids,
-            emitted_nodes: &mut emitted_nodes,
-            grid_col_track_guids: &mut grid_col_track_guids,
-            grid_row_track_guids: &mut grid_row_track_guids,
-        };
-        export_page_subtree_nodes(&mut stack, &export_ctx, &mut state)?;
+        export_root_subtrees(page_roots(doc, page), pg, 0, &export_ctx, &mut state)?;
     }
 
     if needs_ic {
@@ -950,18 +769,19 @@ fn compile_fig_inner(
             sha256_to_wire: &sha256_to_wire,
             resolve_var_guid: &resolve_var_guid,
         };
-        emit_internal_canvas_resources(
+        let next_idx = emit_internal_canvas_resources(
             &ic_ctx,
             wire_reader.as_ref(),
-            &mut pending,
-            &mut emitted_guids,
+            state.pending,
+            state.emitted_guids,
             budget,
             limits,
         )?;
+        let roots = &placement.unplaced_roots;
+        export_root_subtrees(roots, ic_guid, next_idx, &export_ctx, &mut state)?;
     }
-    if let Some((p, _)) = preserved.zip(wire_reader.as_ref()) {
-        splice_remaining(p, &mut pending, &mut emitted_guids)?;
-    }
+    splice_remaining(&wctx, &placement, &mut pending, &mut emitted_guids)?;
+    drop(placement);
 
     pending.flush_into(wire_reader.as_ref(), &mut splicer)?;
     blobs.splice_into(schema, &mut splicer)?;

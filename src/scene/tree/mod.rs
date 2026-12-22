@@ -3,14 +3,15 @@ use std::collections::BTreeSet;
 use sha2::{Digest, Sha256};
 
 use crate::error::{DesignError, DesignResult};
-use crate::ir::{
-    AkDesignDocument, CornerRadii, NodeId, NodeRecord, SourceId, WireGuid, is_valid_source_id,
-};
+use crate::ir::binding::{BindingField, BindingKeyTarget, binding_covers_field, binding_key};
+use crate::ir::{AkDesignDocument, NodeId, NodeRecord, SourceId, WireGuid, is_valid_source_id};
 use crate::limits::MAX_AST_DEPTH;
 
 mod expand;
 mod inherit;
 mod query;
+
+use inherit::inherit_component_properties;
 
 pub use expand::{
     expand_scene, expand_scene_with_limits, expand_scene_with_limits_and_diagnostics,
@@ -385,195 +386,44 @@ pub(crate) fn is_effect_style_key(key: &str) -> bool {
 }
 
 pub(crate) fn is_fill_binding_field(field: &str) -> bool {
-    matches!(field, "fill" | "fills" | "fill.color")
-        || field.starts_with("fills[")
+    matches!(
+        binding_key(field),
+        Some(BindingKeyTarget::Field(
+            BindingField::Fill(_) | BindingField::FillStop { .. }
+        ))
+    ) || field.starts_with("fills[")
         || field.starts_with("fills.")
         || field.starts_with("fills/")
 }
 
 pub(crate) fn is_stroke_binding_field(field: &str) -> bool {
-    matches!(field, "stroke" | "strokes" | "stroke.color")
-        || field.starts_with("strokes[")
+    matches!(
+        binding_key(field),
+        Some(BindingKeyTarget::Field(
+            BindingField::Stroke(_) | BindingField::StrokeStop { .. }
+        ))
+    ) || field.starts_with("strokes[")
         || field.starts_with("strokes.")
         || field.starts_with("strokes/")
 }
 
 pub(crate) fn is_opacity_binding_field(field: &str) -> bool {
-    matches!(field, "opacity" | "OPACITY")
+    binding_covers_field(field, BindingField::Opacity)
 }
 
+/// Includes the `size` shorthand, which drives both axes.
 pub(crate) fn is_size_binding_field(field: &str) -> bool {
-    matches!(field, "width" | "WIDTH" | "height" | "HEIGHT")
+    binding_covers_field(field, BindingField::Width)
+        || binding_covers_field(field, BindingField::Height)
 }
 
 fn is_radius_binding_field(field: &str) -> bool {
-    matches!(
-        field,
-        "corner_radius"
-            | "cornerRadius"
-            | "CORNER_RADIUS"
-            | "corner_radii"
-            | "radius"
-            | "topLeftRadius"
-            | "topRightRadius"
-            | "bottomRightRadius"
-            | "bottomLeftRadius"
-            | "top_left_radius"
-            | "top_right_radius"
-            | "bottom_right_radius"
-            | "bottom_left_radius"
-            | "RECTANGLE_TOP_LEFT_CORNER_RADIUS"
-            | "RECTANGLE_TOP_RIGHT_CORNER_RADIUS"
-            | "RECTANGLE_BOTTOM_RIGHT_CORNER_RADIUS"
-            | "RECTANGLE_BOTTOM_LEFT_CORNER_RADIUS"
-    ) || field.starts_with("corner_radius.")
-}
-
-fn inherit_component_properties(
-    effective_inst: &mut NodeRecord,
-    resolved_comp: &NodeRecord,
-    comp_swapped: bool,
-    override_flags: query::OverrideFlags,
-) {
-    let query::OverrideFlags {
-        fills_overridden,
-        strokes_overridden,
-        opacity_overridden,
-        size_overridden,
-        component_swapped: _,
-    } = override_flags;
-    if effective_inst.auto_layout.is_none() {
-        effective_inst.auto_layout = resolved_comp.auto_layout.clone();
-    }
-
-    let skip_fill_inheritance = if comp_swapped {
-        if !fills_overridden {
-            effective_inst.fills = resolved_comp.fills.clone();
-            effective_inst
-                .style_refs
-                .retain(|k, _| !is_fill_style_key(k));
-            effective_inst
-                .variable_bindings
-                .fields
-                .retain(|k, _| !is_fill_binding_field(k));
-        }
-        fills_overridden
-    } else {
-        let skip = fills_overridden || !effective_inst.fills.is_empty();
-        if !skip {
-            effective_inst.fills = resolved_comp.fills.clone();
-        }
-        skip
-    };
-
-    let skip_stroke_inheritance = if comp_swapped {
-        if !strokes_overridden {
-            effective_inst.strokes = resolved_comp.strokes.clone();
-            effective_inst.stroke_weights = resolved_comp.stroke_weights;
-            effective_inst
-                .style_refs
-                .retain(|k, _| !is_stroke_style_key(k));
-            effective_inst
-                .variable_bindings
-                .fields
-                .retain(|k, _| !is_stroke_binding_field(k));
-        }
-        strokes_overridden
-    } else {
-        let skip = strokes_overridden || !effective_inst.strokes.is_empty();
-        if !strokes_overridden && effective_inst.strokes.is_empty() {
-            effective_inst.strokes = resolved_comp.strokes.clone();
-        }
-        skip
-    };
-
-    if effective_inst.stroke_weights.is_none() {
-        effective_inst.stroke_weights = resolved_comp.stroke_weights;
-    }
-
-    if comp_swapped {
-        effective_inst.effects = resolved_comp.effects.clone();
-        effective_inst
-            .style_refs
-            .retain(|k, _| !is_effect_style_key(k));
-        effective_inst.corner_radii = resolved_comp.corner_radii;
-        effective_inst.corner_smoothing = resolved_comp.corner_smoothing;
-        effective_inst
-            .variable_bindings
-            .fields
-            .retain(|k, _| !is_radius_binding_field(k));
-    } else {
-        if effective_inst.effects.is_empty() {
-            effective_inst.effects = resolved_comp.effects.clone();
-        }
-        if effective_inst.corner_radii == CornerRadii::default() {
-            effective_inst.corner_radii = resolved_comp.corner_radii;
-        }
-        if effective_inst.corner_smoothing == 0.0 {
-            effective_inst.corner_smoothing = resolved_comp.corner_smoothing;
-        }
-    }
-
-    if !effective_inst.clips_content {
-        effective_inst.clips_content = resolved_comp.clips_content;
-    }
-    if !size_overridden && (!effective_inst.width.is_finite() || effective_inst.width <= 0.0) {
-        effective_inst.width = resolved_comp.width;
-    }
-    if !size_overridden && (!effective_inst.height.is_finite() || effective_inst.height <= 0.0) {
-        effective_inst.height = resolved_comp.height;
-    }
-    if effective_inst.min_width.is_none() {
-        effective_inst.min_width = resolved_comp.min_width;
-    }
-    if effective_inst.max_width.is_none() {
-        effective_inst.max_width = resolved_comp.max_width;
-    }
-    if effective_inst.min_height.is_none() {
-        effective_inst.min_height = resolved_comp.min_height;
-    }
-    if effective_inst.max_height.is_none() {
-        effective_inst.max_height = resolved_comp.max_height;
-    }
-
-    let has_own_fill_style = effective_inst
-        .style_refs
-        .keys()
-        .any(|k| is_fill_style_key(k));
-    let has_own_stroke_style = effective_inst
-        .style_refs
-        .keys()
-        .any(|k| is_stroke_style_key(k));
-
-    for (style_key, style_val) in &resolved_comp.style_refs {
-        if (skip_fill_inheritance || has_own_fill_style) && is_fill_style_key(style_key) {
-            continue;
-        }
-        if (skip_stroke_inheritance || has_own_stroke_style) && is_stroke_style_key(style_key) {
-            continue;
-        }
-        effective_inst
-            .style_refs
-            .entry(style_key.clone())
-            .or_insert_with(|| style_val.clone());
-    }
-    for (field, token) in &resolved_comp.variable_bindings.fields {
-        if (skip_fill_inheritance || has_own_fill_style) && is_fill_binding_field(field) {
-            continue;
-        }
-        if (skip_stroke_inheritance || has_own_stroke_style) && is_stroke_binding_field(field) {
-            continue;
-        }
-        if opacity_overridden && is_opacity_binding_field(field) {
-            continue;
-        }
-        if size_overridden && is_size_binding_field(field) {
-            continue;
-        }
-        effective_inst
-            .variable_bindings
-            .fields
-            .entry(field.clone())
-            .or_insert_with(|| token.clone());
-    }
+    [
+        BindingField::CornerRadiusTopLeft,
+        BindingField::CornerRadiusTopRight,
+        BindingField::CornerRadiusBottomRight,
+        BindingField::CornerRadiusBottomLeft,
+    ]
+    .into_iter()
+    .any(|corner| binding_covers_field(field, corner))
 }

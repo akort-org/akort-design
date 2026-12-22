@@ -361,6 +361,21 @@ fn is_valid_bare_ident(s: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-' || *b == b'.')
 }
 
+fn format_token_shorthand<'a>(
+    out: &mut String,
+    node: &'a NodeRecord,
+    emitted_bindings: &mut BTreeSet<&'a str>,
+    attr: &str,
+    stored_key: &'static str,
+) {
+    if let Some(tok) = node.variable_bindings.fields.get(stored_key)
+        && is_valid_ref_name(tok)
+    {
+        let _ = write!(out, " {attr}=${tok}");
+        emitted_bindings.insert(stored_key);
+    }
+}
+
 fn is_valid_ref_name(s: &str) -> bool {
     !s.is_empty()
         && !s.starts_with('.')

@@ -1,9 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{DesignError, DesignResult};
+use crate::ir::binding::{BindingField, binding_covers_field};
 use crate::ir::{
     AkDesignDocument, CapabilityDiagnostic, InstanceOverride, NodeId, NodeKind, NodeRecord,
-    OverrideValue, PropertyValue, TextData,
+    OverrideValue, Paint, PropertyValue, TextData,
 };
 use crate::limits::DesignLimits;
 
@@ -351,6 +352,25 @@ fn apply_text_override(node: &mut NodeRecord, content: &str) {
     }
 }
 
+/// `override fill=` replaces the whole text paint, so the component's `color=` must not survive beside it.
+fn replace_text_color_with_fills(node: &mut NodeRecord) {
+    let Some(text) = &mut node.text else {
+        return;
+    };
+    text.default_style.color = None;
+    text.default_style.color_token = None;
+    node.variable_bindings
+        .fields
+        .retain(|k, _| !binding_covers_field(k, BindingField::TextColor));
+    if node.fills.is_empty() {
+        // Text without fills paints black by default; a hidden paint keeps "no fill" invisible.
+        node.fills.push(Paint {
+            visible: false,
+            ..Paint::default()
+        });
+    }
+}
+
 pub(super) fn apply_matching_overrides(
     node: &mut NodeRecord,
     rel_path: &str,
@@ -419,6 +439,7 @@ pub(super) fn apply_matching_overrides(
                 node.variable_bindings
                     .fields
                     .retain(|k, _| !is_fill_binding_field(k));
+                replace_text_color_with_fills(node);
                 flags.fills_overridden = true;
             }
             OverrideValue::ComponentSwap(comp_id) => {

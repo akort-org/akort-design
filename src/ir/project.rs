@@ -151,8 +151,16 @@ pub struct ProjectRules {
     pub max_artboards_per_screen: usize,
     #[serde(default)]
     pub require_tokens: bool,
+    /// Grid step for `consistent-spacing`; absent means the lint default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spacing_grid: Option<f32>,
     #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra: BTreeMap<String, toml::Value>,
+}
+
+/// A lint grid step must be finite and positive.
+pub fn is_valid_spacing_grid(grid: f32) -> bool {
+    grid.is_finite() && grid > 0.0
 }
 
 fn default_true() -> bool {
@@ -181,6 +189,7 @@ impl Default for ProjectRules {
             max_matrix: 16,
             max_artboards_per_screen: 1,
             require_tokens: false,
+            spacing_grid: None,
             extra: BTreeMap::new(),
         }
     }

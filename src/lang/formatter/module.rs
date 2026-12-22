@@ -13,7 +13,7 @@ use super::tokens_styles::{
 };
 use super::{
     IMPLICIT_PAGE_ID, IMPLICIT_PAGE_NAME, escape_str, fmt_align, fmt_f32, fmt_justify,
-    format_color, is_valid_ref_name, push_indent, write_ident_or_string,
+    format_color, format_token_shorthand, push_indent, write_ident_or_string,
 };
 
 pub(super) struct FormatCtx<'a> {
@@ -114,24 +114,32 @@ pub(super) fn format_inner(
         slot_fills,
     };
 
-    if doc.pages.len() == 1 && is_implicit_default_page(&doc.pages[0], kind, spans) {
+    if let Some((last_page, leading_pages)) = doc.pages.split_last() {
         if had_section {
             out.push('\n');
         }
-        for root_id in &doc.pages[0].root_children {
-            if let Some(node) = doc.nodes.get(root_id) {
-                format_node(&mut out, &ctx, node, base_indent, None);
-            }
-        }
-    } else if !doc.pages.is_empty() {
-        if had_section {
-            out.push('\n');
-        }
-        for (idx, page) in doc.pages.iter().enumerate() {
+        let unwrap_last = is_implicit_default_page(last_page, spans)
+            && (!leading_pages.is_empty() || kind != ModuleKind::Page);
+        let page_blocks = if unwrap_last {
+            leading_pages
+        } else {
+            doc.pages.as_slice()
+        };
+        for (idx, page) in page_blocks.iter().enumerate() {
             if idx > 0 {
                 out.push('\n');
             }
             format_page(&mut out, &ctx, page, base_indent);
+        }
+        if unwrap_last {
+            if !leading_pages.is_empty() {
+                out.push('\n');
+            }
+            for root_id in &last_page.root_children {
+                if let Some(node) = doc.nodes.get(root_id) {
+                    format_node(&mut out, &ctx, node, base_indent, None);
+                }
+            }
         }
     } else if !doc.nodes.is_empty() {
         let mut roots: Vec<&NodeRecord> =
@@ -169,11 +177,7 @@ pub(crate) fn is_synthetic_default_page_id(id: &str) -> bool {
         && suffix.parse::<usize>().is_ok_and(|n| n >= 2)
 }
 
-fn is_implicit_default_page(
-    page: &PageMeta,
-    kind: ModuleKind,
-    spans: &BTreeMap<NodeId, SourceSpan>,
-) -> bool {
+fn is_implicit_default_page(page: &PageMeta, spans: &BTreeMap<NodeId, SourceSpan>) -> bool {
     let valid_id = if spans.is_empty() {
         page.id.as_str() == IMPLICIT_PAGE_ID
     } else {
@@ -183,7 +187,6 @@ fn is_implicit_default_page(
         && page.name == IMPLICIT_PAGE_NAME
         && page.background.is_none()
         && !page.root_children.is_empty()
-        && kind != ModuleKind::Page
         && !spans.contains_key(&page.id)
 }
 
@@ -342,7 +345,11 @@ pub(super) fn format_transform_attrs(out: &mut String, t: Transform2D) {
     }
 }
 
-pub(super) fn format_size_attrs(out: &mut String, node: &NodeRecord) {
+pub(super) fn format_size_attrs<'a>(
+    out: &mut String,
+    node: &'a NodeRecord,
+    emitted_bindings: &mut BTreeSet<&'a str>,
+) {
     if node.kind == NodeKind::Icon
         && node.layout_sizing_h == SizingMode::Fixed
         && node.layout_sizing_v == SizingMode::Fixed
@@ -357,6 +364,8 @@ pub(super) fn format_size_attrs(out: &mut String, node: &NodeRecord) {
         SizingMode::Fixed => {
             if normalize_f32(node.width) != 0.0 {
                 let _ = write!(out, " w={}", fmt_f32(node.width));
+            } else {
+                format_token_shorthand(out, node, emitted_bindings, "w", "width");
             }
         }
         SizingMode::Hug => {
@@ -377,6 +386,8 @@ pub(super) fn format_size_attrs(out: &mut String, node: &NodeRecord) {
         SizingMode::Fixed => {
             if normalize_f32(node.height) != 0.0 {
                 let _ = write!(out, " h={}", fmt_f32(node.height));
+            } else {
+                format_token_shorthand(out, node, emitted_bindings, "h", "height");
             }
         }
         SizingMode::Hug => {
@@ -392,9 +403,48 @@ pub(super) fn format_size_attrs(out: &mut String, node: &NodeRecord) {
             }
         }
     }
+
+    if normalize_f32(node.width) == 0.0
+        && normalize_f32(node.height) == 0.0
+        && !matches!(node.kind, NodeKind::Text | NodeKind::TextPath)
+    {
+        format_token_shorthand(out, node, emitted_bindings, "size", "size");
+    }
 }
 
-pub(super) fn format_auto_layout_attrs(out: &mut String, al: &AutoLayout) {
+pub(super) fn format_auto_layout_attrs<'a>(
+    out: &mut String,
+    node: &'a NodeRecord,
+    emitted_bindings: &mut BTreeSet<&'a str>,
+) {
+    let auto_layout = node.auto_layout.as_ref();
+    if let Some(al) = auto_layout {
+        format_layout_flow_attrs(out, al);
+    }
+    let gap = auto_layout.map_or(0.0, |al| al.gap);
+    if normalize_f32(gap) != 0.0 {
+        let _ = write!(out, " gap={}", fmt_f32(gap));
+    } else {
+        format_token_shorthand(out, node, emitted_bindings, "gap", "gap");
+    }
+    if let Some(spacing) = auto_layout.and_then(|al| al.counter_axis_spacing) {
+        let _ = write!(out, " row-gap={}", fmt_f32(spacing));
+    } else {
+        format_token_shorthand(
+            out,
+            node,
+            emitted_bindings,
+            "row-gap",
+            "counter_axis_spacing",
+        );
+    }
+    format_padding_attrs(out, node, emitted_bindings);
+    if let Some(al) = auto_layout {
+        format_layout_flag_and_track_attrs(out, al);
+    }
+}
+
+fn format_layout_flow_attrs(out: &mut String, al: &AutoLayout) {
     let mode_str = match al.mode {
         LayoutMode::None => "none",
         LayoutMode::Horizontal => "row",
@@ -414,13 +464,18 @@ pub(super) fn format_auto_layout_attrs(out: &mut String, al: &AutoLayout) {
     if let Some(ac) = al.align_content {
         let _ = write!(out, " align-content={}", fmt_align(ac));
     }
-    if normalize_f32(al.gap) != 0.0 {
-        let _ = write!(out, " gap={}", fmt_f32(al.gap));
-    }
-    if let Some(spacing) = al.counter_axis_spacing {
-        let _ = write!(out, " row-gap={}", fmt_f32(spacing));
-    }
-    let p = al.padding;
+}
+
+fn format_padding_attrs<'a>(
+    out: &mut String,
+    node: &'a NodeRecord,
+    emitted_bindings: &mut BTreeSet<&'a str>,
+) {
+    let p = node
+        .auto_layout
+        .as_ref()
+        .map(|al| al.padding)
+        .unwrap_or_default();
     let (t, r, b, l) = (
         normalize_f32(p.top),
         normalize_f32(p.right),
@@ -448,6 +503,22 @@ pub(super) fn format_auto_layout_attrs(out: &mut String, al: &AutoLayout) {
             );
         }
     }
+    for (attr, stored_key, is_zero) in [
+        ("p", "padding", t == 0.0 && r == 0.0 && b == 0.0 && l == 0.0),
+        ("px", "padding_x", l == 0.0 && r == 0.0),
+        ("py", "padding_y", t == 0.0 && b == 0.0),
+        ("pt", "padding_top", t == 0.0),
+        ("pr", "padding_right", r == 0.0),
+        ("pb", "padding_bottom", b == 0.0),
+        ("pl", "padding_left", l == 0.0),
+    ] {
+        if is_zero {
+            format_token_shorthand(out, node, emitted_bindings, attr, stored_key);
+        }
+    }
+}
+
+fn format_layout_flag_and_track_attrs(out: &mut String, al: &AutoLayout) {
     if al.reverse_z_index {
         out.push_str(" reverse-z=true");
     }
@@ -493,12 +564,7 @@ pub(super) fn format_radius_attrs<'a>(
         && normalize_f32(r.bottom_right) == 0.0
         && normalize_f32(r.bottom_left) == 0.0;
     if is_zero {
-        if let Some(tok) = node.variable_bindings.fields.get("corner_radii")
-            && is_valid_ref_name(tok)
-        {
-            let _ = write!(out, " radius=${tok}");
-            emitted_bindings.insert("corner_radii");
-        }
+        format_token_shorthand(out, node, emitted_bindings, "radius", "corner_radii");
         return;
     }
     let CornerRadii {

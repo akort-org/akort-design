@@ -2,13 +2,21 @@ use std::collections::BTreeMap;
 
 use crate::error::DesignResult;
 use crate::ir::{
-    CodeConnectEntry, CodeConnectLabel, SharedStyle, SharedStyleKind, TextStyle,
+    CodeConnectEntry, CodeConnectLabel, NumberSemantic, SharedStyle, SharedStyleKind, TextStyle,
     VariableCollection, VariableDef, VariableMode, VariableType, VariableValue,
 };
 use crate::lang::lexer::TokenKind;
 
 use super::Parser;
 use super::primitives::token_desc;
+
+struct ThemeOverrideEntry {
+    var_type: Option<VariableType>,
+    semantic: Option<NumberSemantic>,
+    name: String,
+    value: VariableValue,
+    description: Option<String>,
+}
 
 impl<'a> Parser<'a> {
     pub(super) fn parse_tokens_block(&mut self) -> DesignResult<()> {
@@ -77,7 +85,7 @@ impl<'a> Parser<'a> {
         while !self.is_eof() && self.peek().kind != TokenKind::RBrace {
             let type_tok = self.peek().clone();
             let type_kw = self.expect_ident("token type")?;
-            let var_type = parse_token_type(&type_kw).ok_or_else(|| {
+            let (var_type, semantic) = parse_token_type(&type_kw).ok_or_else(|| {
                 self.error_at(
                     &type_tok,
                     format!("unknown token type `{type_kw}`"),
@@ -118,7 +126,7 @@ impl<'a> Parser<'a> {
                     var_type,
                     values_by_mode,
                     description,
-                    semantic: None,
+                    semantic,
                 },
             );
         }
@@ -187,19 +195,24 @@ impl<'a> Parser<'a> {
         self.expect_token(TokenKind::LBrace, "`{`")?;
         self.enter_depth()?;
 
-        let mut entries: Vec<(Option<VariableType>, String, VariableValue, Option<String>)> =
-            Vec::new();
+        let mut entries: Vec<ThemeOverrideEntry> = Vec::new();
         while !self.is_eof() && self.peek().kind != TokenKind::RBrace {
             if self.is_ident_or_string_attr_start() {
                 let name = self.expect_ident_or_string("token name")?;
                 self.expect_token(TokenKind::Eq, "`=`")?;
-                let val = self.parse_untyped_variable_value(&col_name)?;
+                let value = self.parse_untyped_variable_value(&col_name)?;
                 let description = self.parse_optional_theme_description()?;
-                entries.push((None, name, val, description));
+                entries.push(ThemeOverrideEntry {
+                    var_type: None,
+                    semantic: None,
+                    name,
+                    value,
+                    description,
+                });
             } else {
                 let type_tok = self.peek().clone();
                 let type_kw = self.expect_ident("token type")?;
-                let var_type = parse_token_type(&type_kw).ok_or_else(|| {
+                let (var_type, semantic) = parse_token_type(&type_kw).ok_or_else(|| {
                     self.error_at(
                         &type_tok,
                         format!("unknown token type `{type_kw}` in `theme-override`"),
@@ -208,9 +221,15 @@ impl<'a> Parser<'a> {
                 })?;
                 let name = self.expect_ident_or_string("token name")?;
                 self.expect_token(TokenKind::Eq, "`=`")?;
-                let val = self.parse_variable_value(var_type, &col_name)?;
+                let value = self.parse_variable_value(var_type, &col_name)?;
                 let description = self.parse_optional_theme_description()?;
-                entries.push((Some(var_type), name, val, description));
+                entries.push(ThemeOverrideEntry {
+                    var_type: Some(var_type),
+                    semantic,
+                    name,
+                    value,
+                    description,
+                });
             }
         }
 
@@ -236,8 +255,8 @@ impl<'a> Parser<'a> {
                 name: mode_name.clone(),
             });
         }
-        for (maybe_ty, var_name, val, description) in entries {
-            let inferred_ty = maybe_ty.unwrap_or(match &val {
+        for entry in entries {
+            let inferred_ty = entry.var_type.unwrap_or(match &entry.value {
                 VariableValue::Color(_) => VariableType::Color,
                 VariableValue::Float(_) => VariableType::Float,
                 VariableValue::String(_) => VariableType::String,
@@ -246,16 +265,21 @@ impl<'a> Parser<'a> {
             });
             let var_def = col
                 .variables
-                .entry(var_name.clone())
+                .entry(entry.name.clone())
                 .or_insert_with(|| VariableDef {
-                    name: var_name,
+                    name: entry.name,
                     var_type: inferred_ty,
                     values_by_mode: BTreeMap::new(),
                     description: None,
-                    semantic: None,
+                    semantic: entry.semantic,
                 });
-            var_def.values_by_mode.insert(mode_name.clone(), val);
-            if let Some(desc) = description {
+            if var_def.semantic.is_none() && var_def.var_type == VariableType::Float {
+                var_def.semantic = entry.semantic;
+            }
+            var_def
+                .values_by_mode
+                .insert(mode_name.clone(), entry.value);
+            if let Some(desc) = entry.description {
                 var_def.description = Some(desc);
             }
         }
@@ -563,12 +587,15 @@ impl<'a> Parser<'a> {
     }
 }
 
-fn parse_token_type(kw: &str) -> Option<VariableType> {
+fn parse_token_type(kw: &str) -> Option<(VariableType, Option<NumberSemantic>)> {
     match kw {
-        "color" => Some(VariableType::Color),
-        "float" | "space" | "radius" | "size" | "number" => Some(VariableType::Float),
-        "string" | "text" => Some(VariableType::String),
-        "bool" | "boolean" => Some(VariableType::Boolean),
+        "color" => Some((VariableType::Color, None)),
+        "float" | "number" => Some((VariableType::Float, None)),
+        "space" => Some((VariableType::Float, Some(NumberSemantic::Space))),
+        "radius" => Some((VariableType::Float, Some(NumberSemantic::Radius))),
+        "size" => Some((VariableType::Float, Some(NumberSemantic::Size))),
+        "string" | "text" => Some((VariableType::String, None)),
+        "bool" | "boolean" => Some((VariableType::Boolean, None)),
         _ => None,
     }
 }

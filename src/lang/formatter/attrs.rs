@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use base64::Engine as _;
@@ -15,13 +16,14 @@ use super::tokens_styles::format_text_style_attrs;
 use super::{
     escape_str, fmt_align, fmt_blend_mode, fmt_constraint_axis, fmt_f32, fmt_image_scale_mode,
     fmt_mask_kind, fmt_stroke_align, fmt_stroke_cap, fmt_stroke_join, format_color,
-    is_valid_ref_name, push_indent, write_ident_or_string,
+    format_token_shorthand, is_valid_ref_name, push_indent, write_ident_or_string,
 };
 
-pub(super) fn format_node_geometry_attrs(
+pub(super) fn format_node_geometry_attrs<'a>(
     out: &mut String,
-    node: &NodeRecord,
+    node: &'a NodeRecord,
     enclosing_slot: Option<&str>,
+    emitted_bindings: &mut BTreeSet<&'a str>,
 ) {
     if let Some(slot) = &node.slot_name
         && enclosing_slot != Some(slot.as_str())
@@ -36,6 +38,8 @@ pub(super) fn format_node_geometry_attrs(
     }
     if normalize_f32(node.opacity) != 1.0 {
         let _ = write!(out, " opacity={}", fmt_f32(node.opacity));
+    } else {
+        format_token_shorthand(out, node, emitted_bindings, "opacity", "opacity");
     }
     if node.blend_mode != BlendMode::PassThrough {
         let _ = write!(out, " blend={}", fmt_blend_mode(node.blend_mode));
@@ -49,7 +53,7 @@ pub(super) fn format_node_geometry_attrs(
     }
 
     format_transform_attrs(out, node.transform);
-    format_size_attrs(out, node);
+    format_size_attrs(out, node, emitted_bindings);
 
     if normalize_f32(node.rotation) != 0.0 {
         let _ = write!(out, " rotation={}", fmt_f32(node.rotation));
@@ -60,17 +64,17 @@ pub(super) fn format_node_geometry_attrs(
     if node.flip_y {
         out.push_str(" flip-y=true");
     }
-    if let Some(v) = node.min_width {
-        let _ = write!(out, " min-w={}", fmt_f32(v));
-    }
-    if let Some(v) = node.max_width {
-        let _ = write!(out, " max-w={}", fmt_f32(v));
-    }
-    if let Some(v) = node.min_height {
-        let _ = write!(out, " min-h={}", fmt_f32(v));
-    }
-    if let Some(v) = node.max_height {
-        let _ = write!(out, " max-h={}", fmt_f32(v));
+    for (attr, stored_key, limit) in [
+        ("min-w", "min_width", node.min_width),
+        ("max-w", "max_width", node.max_width),
+        ("min-h", "min_height", node.min_height),
+        ("max-h", "max_height", node.max_height),
+    ] {
+        if let Some(v) = limit {
+            let _ = write!(out, " {attr}={}", fmt_f32(v));
+        } else {
+            format_token_shorthand(out, node, emitted_bindings, attr, stored_key);
+        }
     }
     if node.constraints.horizontal != ConstraintAxis::Min {
         let _ = write!(
@@ -110,9 +114,7 @@ pub(super) fn format_node_geometry_attrs(
         }
     }
 
-    if let Some(al) = &node.auto_layout {
-        format_auto_layout_attrs(out, al);
-    }
+    format_auto_layout_attrs(out, node, emitted_bindings);
 }
 
 pub(super) fn format_node_body_directives(

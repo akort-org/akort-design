@@ -346,6 +346,8 @@ fn canonicalize_variable_def(
             canonicalize_variable_alias(doc_collections, col_name, collection, name);
         }
     }
+    // Authoring metadata with no `.fig` wire field: a semantic-only edit must keep digests stable.
+    var_def.semantic = None;
     var_def.normalize();
 }
 

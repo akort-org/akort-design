@@ -1,9 +1,11 @@
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 use crate::ir::{
     AkDesignDocument, ColorRgba, NodeId, NodeRecord, OccurrenceId, Paint, PaintKind, ResolvedView,
-    TextRun, VariableValue,
+    TextPaintSource, TextRun, TextStyle, VariableValue, node_text_paint_source,
 };
+use crate::layout::materialize_node_bindings;
 
 pub const WCAG_NORMAL_THRESHOLD: f64 = 4.5;
 pub const WCAG_LARGE_THRESHOLD: f64 = 3.0;
@@ -156,23 +158,6 @@ fn lookup_binding_color(
     for key in keys {
         if let Some(VariableValue::Color(color)) = node_bindings.get(*key) {
             return Some(*color);
-        }
-    }
-    None
-}
-
-fn lookup_style_text_color(resolved: &ResolvedView, occ_id: &OccurrenceId) -> Option<ColorRgba> {
-    let styles = resolved.bindings.resolved_styles.get(occ_id)?;
-    for preferred in ["text", "text_style"] {
-        if let Some(snap) = styles.get(preferred)
-            && let Some(color) = snap.text_style.as_ref().and_then(|ts| ts.color)
-        {
-            return Some(color);
-        }
-    }
-    for snap in styles.values() {
-        if let Some(color) = snap.text_style.as_ref().and_then(|ts| ts.color) {
-            return Some(color);
         }
     }
     None
@@ -454,40 +439,96 @@ pub fn resolve_effective_background(
     composite_over(bg_layer, page_bg)
 }
 
-fn resolve_text_foreground_base(
-    occ_id: &OccurrenceId,
-    node: &NodeRecord,
-    resolved: &ResolvedView,
-) -> Option<ColorRgba> {
-    lookup_binding_color(
-        resolved,
-        occ_id,
-        &[
-            "text.color",
-            "text.default_style.color",
-            "color",
-            "fills[0].color",
-            "fills.0.color",
-            "fill",
-        ],
-    )
-    .or_else(|| lookup_style_text_color(resolved, occ_id))
-    .or_else(|| {
-        node.text.as_ref().and_then(|text| {
-            text.default_style
-                .color_token
-                .as_deref()
-                .and_then(|tok| lookup_token_color(resolved, tok))
-                .or(text.default_style.color)
-        })
-    })
-    .or_else(|| {
-        node.fills
-            .iter()
-            .enumerate()
-            .rev()
-            .find_map(|(idx, fill)| resolve_fill_layer_color(occ_id, idx, fill, resolved))
-    })
+/// Text node as the renderers paint it, with occurrence bindings and shared styles applied.
+struct PaintedText<'a> {
+    node: Cow<'a, NodeRecord>,
+    resolved: &'a ResolvedView,
+}
+
+impl<'a> PaintedText<'a> {
+    fn new(occ_id: &OccurrenceId, node: &'a NodeRecord, resolved: &'a ResolvedView) -> Self {
+        let source_id = resolved
+            .instances
+            .get(occ_id)
+            .map(|inst| &inst.source_node_id);
+        Self {
+            node: materialize_node_bindings(node, occ_id, source_id, resolved),
+            resolved,
+        }
+    }
+
+    /// Materialized colours already hold their mode-specific token value; only a node without
+    /// bindings still needs the global token table.
+    fn token_view(&self) -> Option<&'a ResolvedView> {
+        matches!(self.node, Cow::Borrowed(_)).then_some(self.resolved)
+    }
+
+    fn style_color(&self, style: &TextStyle) -> Option<ColorRgba> {
+        self.color_with_token(style.color, style.color_token.as_deref())
+    }
+
+    fn color_with_token(&self, color: Option<ColorRgba>, token: Option<&str>) -> Option<ColorRgba> {
+        let lookup = |view: &ResolvedView| token.and_then(|token| lookup_token_color(view, token));
+        self.token_view()
+            .and_then(lookup)
+            .or(color)
+            .or_else(|| lookup(self.resolved))
+    }
+
+    /// `None` when the node paint is hidden or its visible colour is not a solid.
+    fn node_color(&self) -> Option<ColorRgba> {
+        match node_text_paint_source(&self.node) {
+            TextPaintSource::Fills(paints) | TextPaintSource::FillStyle { paints, .. } => {
+                flatten_solid_fills(paints, self.token_view())
+            }
+            TextPaintSource::Color(color) => Some(color),
+            TextPaintSource::ColorWithToken { color, token } => {
+                self.color_with_token(Some(color), Some(token))
+            }
+            // The renderers paint an unresolved token black, like text without any paint.
+            TextPaintSource::FillToken(token) | TextPaintSource::ColorToken(token) => {
+                Some(self.color_with_token(None, Some(token)).unwrap_or_default())
+            }
+            TextPaintSource::StyleRef(_) | TextPaintSource::DefaultBlack => {
+                Some(ColorRgba::default())
+            }
+        }
+    }
+
+    /// A span whose colour equals the default style inherits the node paint.
+    fn run_color(&self, run_idx: usize, run: &TextRun) -> Option<ColorRgba> {
+        let text = self.node.text.as_ref();
+        let run_style = text
+            .and_then(|text| text.runs.get(run_idx))
+            .map_or(&run.style, |run| &run.style);
+        let default_color = text.and_then(|text| self.style_color(&text.default_style));
+        self.style_color(run_style)
+            .filter(|own| default_color != Some(*own))
+            .or_else(|| self.node_color())
+    }
+
+    fn with_node_opacity(&self, color: ColorRgba) -> Option<ColorRgba> {
+        let opacity = self.node.opacity.clamp(0.0, 1.0);
+        (opacity > 0.0).then(|| scale_alpha(color, opacity))
+    }
+}
+
+/// Composites visible fills bottom to top; a non-solid layer makes the result unknown until an
+/// opaque solid covers it.
+fn flatten_solid_fills(paints: &[Paint], token_view: Option<&ResolvedView>) -> Option<ColorRgba> {
+    let mut layer = Some(ColorRgba::new(0.0, 0.0, 0.0, 0.0));
+    let mut has_visible = false;
+    for paint in paints
+        .iter()
+        .filter(|paint| paint.visible && paint.opacity > 0.0)
+    {
+        has_visible = true;
+        layer = solid_paint_color(paint, token_view).and_then(|color| match layer {
+            Some(below) => Some(composite_over(color, below)),
+            None => (color.a >= 1.0).then_some(color),
+        });
+    }
+    layer.filter(|_| has_visible)
 }
 
 pub fn resolve_text_foreground(
@@ -495,18 +536,8 @@ pub fn resolve_text_foreground(
     node: &NodeRecord,
     resolved: &ResolvedView,
 ) -> Option<ColorRgba> {
-    let node_opacity = node.opacity.clamp(0.0, 1.0);
-    if node_opacity <= 0.0 {
-        return None;
-    }
-
-    let base_color = resolve_text_foreground_base(occ_id, node, resolved)?;
-    Some(ColorRgba::new(
-        base_color.r,
-        base_color.g,
-        base_color.b,
-        base_color.a.clamp(0.0, 1.0) * node_opacity,
-    ))
+    let painted = PaintedText::new(occ_id, node, resolved);
+    painted.with_node_opacity(painted.node_color()?)
 }
 
 pub fn resolve_run_foreground(
@@ -516,30 +547,8 @@ pub fn resolve_run_foreground(
     run: &TextRun,
     resolved: &ResolvedView,
 ) -> Option<ColorRgba> {
-    let node_opacity = node.opacity.clamp(0.0, 1.0);
-    if node_opacity <= 0.0 {
-        return None;
-    }
-
-    let bracket_key = format!("text.runs[{run_idx}].color");
-    let dot_key = format!("text.runs.{run_idx}.color");
-    let base_color =
-        lookup_binding_color(resolved, occ_id, &[bracket_key.as_str(), dot_key.as_str()])
-            .or_else(|| {
-                run.style
-                    .color_token
-                    .as_deref()
-                    .and_then(|tok| lookup_token_color(resolved, tok))
-            })
-            .or(run.style.color)
-            .or_else(|| resolve_text_foreground_base(occ_id, node, resolved))?;
-
-    Some(ColorRgba::new(
-        base_color.r,
-        base_color.g,
-        base_color.b,
-        base_color.a.clamp(0.0, 1.0) * node_opacity,
-    ))
+    let painted = PaintedText::new(occ_id, node, resolved);
+    painted.with_node_opacity(painted.run_color(run_idx, run)?)
 }
 
 #[cfg(test)]
@@ -646,6 +655,35 @@ mod tests {
                 token_ref: None,
             },
         }
+    }
+
+    #[test]
+    fn foreground_follows_the_painted_source() {
+        let black = ColorRgba::new(0.0, 0.0, 0.0, 1.0);
+        let grey = ColorRgba::new(0.9, 0.9, 0.9, 1.0);
+        let occ = OccurrenceId::new("t");
+        let resolved = ResolvedView::default();
+        let run = |color| TextRun {
+            start: 0,
+            end: 5,
+            style: TextStyle {
+                color: Some(color),
+                ..TextStyle::default()
+            },
+        };
+
+        let mut node = make_text("t", black);
+        node.fills = vec![solid_paint(grey)];
+        assert_eq!(resolve_text_foreground(&occ, &node, &resolved), Some(grey));
+        let inherited = resolve_run_foreground(&occ, &node, 0, &run(black), &resolved);
+        assert_eq!(inherited, Some(grey));
+        let own = resolve_run_foreground(&occ, &node, 0, &run(OPAQUE_WHITE), &resolved);
+        assert_eq!(own, Some(OPAQUE_WHITE));
+
+        node.fills[0].visible = false;
+        assert_eq!(resolve_text_foreground(&occ, &node, &resolved), None);
+        node.fills.clear();
+        assert_eq!(resolve_text_foreground(&occ, &node, &resolved), Some(black));
     }
 
     #[test]

@@ -11,6 +11,7 @@ use super::{
 };
 
 pub(super) const PRESERVED_WIDTH_TOLERANCE: f32 = 1.0;
+const HUG_WIDTH_CEIL_EPSILON: f32 = 1e-3;
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     AkDesignDocument, ConstraintAxis, LayoutBox, NodeId, NodeKind, NodeRecord, OccurrenceId,
@@ -414,6 +415,14 @@ pub(super) fn combine_min_opt(a: Option<f32>, b: Option<f32>) -> Option<f32> {
     }
 }
 
+// Figma stores hugged text widths as whole pixels; the epsilon keeps float noise from adding one.
+pub(super) fn hug_text_width(measured_w: f32, max_w: Option<f32>) -> f32 {
+    let width = (sanitize_non_neg(measured_w) - HUG_WIDTH_CEIL_EPSILON)
+        .max(0.0)
+        .ceil();
+    max_w.map_or(width, |mx| width.min(sanitize_non_neg(mx)))
+}
+
 pub(super) fn clamp_if_allowed(
     val: f32,
     min_v: Option<f32>,
@@ -535,7 +544,13 @@ pub(super) fn measure_taffy_leaf(
                     let measured_w = sanitize_non_neg(metrics.width);
                     let measured_h = sanitize_non_neg(metrics.height);
                     let width = match ctx.text.auto_resize {
-                        TextAutoResize::WidthAndHeight => kw.unwrap_or(measured_w),
+                        TextAutoResize::WidthAndHeight => kw.unwrap_or_else(|| {
+                            if ctx.sizing_h == SizingMode::Hug {
+                                hug_text_width(measured_w, ctx.max_width_clamp)
+                            } else {
+                                measured_w
+                            }
+                        }),
                         TextAutoResize::Height => kw.unwrap_or_else(|| {
                             if ctx.sizing_h == SizingMode::Fixed && ctx.authored_width > 0.0 {
                                 ctx.authored_width

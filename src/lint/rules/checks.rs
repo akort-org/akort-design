@@ -1,22 +1,88 @@
+use crate::ir::binding::BindingField;
 use crate::ir::{
-    AkDesignDocument, BlendMode, LayoutMode, LintIssue, LintSeverity, NodeKind, ProjectSourceIndex,
-    ResolvedView, SharedStyle, SharedStyleKind, TextStyle,
+    AkDesignDocument, BlendMode, ExpandedInstance, LayoutBox, LayoutMode, LintIssue, LintSeverity,
+    NodeKind, ProjectSourceIndex, ResolvedView, SharedStyle, SharedStyleKind, TextStyle,
+    Transform2D, is_valid_spacing_grid,
 };
+use crate::layout::build_local_transform2d;
 use crate::lint::contrast;
 
 use super::{
-    LintConfig, OverlapAnalysis, RADIUS_SHORTHAND_BINDING_KEYS, RULE_CONSISTENT_RADIUS,
-    RULE_CONSISTENT_SPACING, RULE_CONSISTENT_TYPOGRAPHY, RULE_MAX_NESTING_DEPTH,
-    RULE_MIN_TEXT_SIZE, RULE_NO_DETACHED_OPACITY, RULE_NO_EMPTY_FRAMES, RULE_NO_HARDCODED_COLORS,
+    LintConfig, OverlapAnalysis, PIXEL_TOLERANCE, RULE_CONSISTENT_RADIUS, RULE_CONSISTENT_SPACING,
+    RULE_CONSISTENT_TYPOGRAPHY, RULE_MAX_NESTING_DEPTH, RULE_MIN_TEXT_SIZE,
+    RULE_NO_DETACHED_OPACITY, RULE_NO_EMPTY_FRAMES, RULE_NO_HARDCODED_COLORS,
     RULE_NO_HIDDEN_LAYERS, RULE_NO_OVERLAPPING_SIBLINGS, RULE_NO_PARENT_OVERFLOW,
     RULE_NO_PLACEHOLDER_NAMES, RULE_NO_REDUNDANT_GROUPS, RULE_NO_ZERO_SIZE, RULE_PIXEL_PERFECT,
-    RULE_TOUCH_TARGET_SIZE, RULE_WCAG_CONTRAST, collect_color_tokens,
-    collect_float_tokens_by_keyword, compute_depths, detect_overlaps, find_matching_color_token,
-    find_matching_float_token, find_matching_text_style, has_binding, has_uncovered_text,
+    RULE_TOUCH_TARGET_SIZE, RULE_WCAG_CONTRAST, collect_color_tokens, collect_radius_tokens,
+    collect_spacing_tokens, compute_depths, detect_overlaps, find_matching_color_token,
+    find_matching_text_style, has_binding, has_text_color_binding, has_uncovered_text,
     has_visible_effects, has_visible_fills, has_visible_strokes, is_fractional,
-    is_interactive_node, is_on_grid, is_placeholder_name, make_issue, nearest_grid_value,
-    nearest_scale_value, radius_fields_for, run_covers_text, spacing_fields_for,
+    is_fractional_beyond, is_interactive_node, is_on_grid, is_placeholder_name, make_issue,
+    nearest_grid_value, nearest_scale_value, parent_controls_child_position, radius_fields_for,
+    run_covers_text, spacing_fields_for,
 };
+
+/// Offset of an occurrence inside its parent, with the rounding error to forgive on it.
+struct ParentOffset {
+    x: f32,
+    y: f32,
+    tolerance: f32,
+}
+
+/// World transform of `inst`'s parent; page roots sit directly in world space.
+fn parent_world_transform(
+    inst: &ExpandedInstance,
+    parent: Option<&ExpandedInstance>,
+    resolved: &ResolvedView,
+) -> Transform2D {
+    let (Some(parent_occ), Some(parent)) = (&inst.parent, parent) else {
+        return Transform2D::identity();
+    };
+    if let Some(world) = resolved.world_transforms.get(parent_occ) {
+        return *world;
+    }
+    // Views built without world transforms still carry the parent's world-space box.
+    resolved
+        .layout
+        .get(parent_occ)
+        .map_or_else(Transform2D::identity, |bx| {
+            build_local_transform2d(bx.x, bx.y, bx.width, bx.height, &parent.effective_node)
+        })
+}
+
+/// Maps the world-space `bx` origin back into parent space, so an ancestor's fraction or rotation is not blamed on the child.
+fn parent_relative_offset(
+    inst: &ExpandedInstance,
+    parent: Option<&ExpandedInstance>,
+    bx: &LayoutBox,
+    resolved: &ResolvedView,
+) -> ParentOffset {
+    let world = parent_world_transform(inst, parent, resolved);
+    let [m00, m01, m10, m11] = [world.m00, world.m01, world.m10, world.m11].map(f64::from);
+    let det = m00 * m11 - m01 * m10;
+    if !det.is_finite() || det.abs() <= 1e-6 {
+        // A collapsed parent has no inverse; the authored offset is already in parent space.
+        let local = &inst.effective_node.transform;
+        return ParentOffset {
+            x: local.m02,
+            y: local.m12,
+            tolerance: PIXEL_TOLERANCE,
+        };
+    }
+    let dx = f64::from(bx.x) - f64::from(world.m02);
+    let dy = f64::from(bx.y) - f64::from(world.m12);
+    // World coordinates are f32, so their rounding error grows with magnitude and the inverse scale.
+    let magnitude = [bx.x, bx.y, world.m02, world.m12]
+        .into_iter()
+        .fold(0.0_f32, |acc, v| acc.max(v.abs()));
+    let inverse_scale = (m11.abs() + m01.abs()).max(m10.abs() + m00.abs()) / det.abs();
+    let rounding = 8.0 * f64::from(f32::EPSILON) * f64::from(magnitude) * inverse_scale;
+    ParentOffset {
+        x: ((m11 * dx - m01 * dy) / det) as f32,
+        y: ((m00 * dy - m10 * dx) / det) as f32,
+        tolerance: PIXEL_TOLERANCE.max(rounding as f32),
+    }
+}
 
 pub(crate) fn run_rules(
     doc: &AkDesignDocument,
@@ -26,9 +92,9 @@ pub(crate) fn run_rules(
 ) -> (Vec<LintIssue>, OverlapAnalysis) {
     let mut issues = Vec::new();
     let color_tokens = collect_color_tokens(resolved);
-    let radius_tokens = collect_float_tokens_by_keyword(resolved, &["radius", "radii", "corner"]);
-    let spacing_tokens =
-        collect_float_tokens_by_keyword(resolved, &["space", "spacing", "gap", "pad"]);
+    let radius_tokens = collect_radius_tokens(doc, resolved);
+    let spacing_tokens = collect_spacing_tokens(doc, resolved);
+    let spacing_grid = config.effective_spacing_grid(None);
     let text_styles: Vec<(&str, &SharedStyle, &TextStyle)> = doc
         .styles
         .iter()
@@ -135,11 +201,18 @@ pub(crate) fn run_rules(
             && let Some(bx) = layout_box
         {
             let mut frac_fields = Vec::new();
-            if is_fractional(bx.x) {
-                frac_fields.push(format!("x={:.2}", bx.x));
-            }
-            if is_fractional(bx.y) {
-                frac_fields.push(format!("y={:.2}", bx.y));
+            let parent = inst
+                .parent
+                .as_ref()
+                .and_then(|occ| resolved.instances.get(occ));
+            if !parent_controls_child_position(node, parent.map(|p| &p.effective_node)) {
+                let offset = parent_relative_offset(inst, parent, &bx, resolved);
+                if is_fractional_beyond(offset.x, offset.tolerance) {
+                    frac_fields.push(format!("x={:.2}", offset.x));
+                }
+                if is_fractional_beyond(offset.y, offset.tolerance) {
+                    frac_fields.push(format!("y={:.2}", offset.y));
+                }
             }
             if is_fractional(bx.width) {
                 frac_fields.push(format!("width={:.2}", bx.width));
@@ -273,23 +346,20 @@ pub(crate) fn run_rules(
         if config.is_rule_enabled(RULE_CONSISTENT_SPACING)
             && let Some(al) = &node.auto_layout
             && al.mode != LayoutMode::None
-            && config.spacing_grid > 0.0
+            && is_valid_spacing_grid(spacing_grid)
         {
             for (spec, val) in spacing_fields_for(al) {
-                if val <= 0.0 || has_binding(node, spec.accepted_keys) {
+                if val <= 0.0 || has_binding(node, spec.field) {
                     continue;
                 }
                 let label = spec.bind_key;
-                if !is_on_grid(val, config.spacing_grid, 1e-2) {
-                    let hint = if let Some((tok_name, _)) =
-                        find_matching_float_token(val, &spacing_tokens, 1e-2)
-                    {
+                if !is_on_grid(val, spacing_grid, 1e-2) {
+                    let hint = if let Some((tok_name, _)) = spacing_tokens.find(val, 1e-2) {
                         format!("Bind `{label}` to spacing token `{tok_name}`")
                     } else {
                         format!(
-                            "Snap `{label}` to {:.0}px (grid step {:.0}px)",
-                            nearest_grid_value(val, config.spacing_grid),
-                            config.spacing_grid
+                            "Snap `{label}` to {}px (grid step {spacing_grid}px)",
+                            nearest_grid_value(val, spacing_grid)
                         )
                     };
                     issues.push(make_issue(
@@ -299,8 +369,8 @@ pub(crate) fn run_rules(
                         doc,
                         source_index,
                         format!(
-                            "Node `{}` has off-grid `{label}` value {val:.2}px (expected multiple of {:.0}px)",
-                            node.name, config.spacing_grid
+                            "Node `{}` has off-grid `{label}` value {val:.2}px (expected multiple of {spacing_grid}px)",
+                            node.name
                         ),
                         Some(hint),
                     ));
@@ -308,18 +378,12 @@ pub(crate) fn run_rules(
             }
         }
 
-        if config.is_rule_enabled(RULE_CONSISTENT_RADIUS)
-            && !has_binding(node, RADIUS_SHORTHAND_BINDING_KEYS)
-        {
+        if config.is_rule_enabled(RULE_CONSISTENT_RADIUS) {
             for (spec, radius) in radius_fields_for(&node.corner_radii) {
-                if radius <= 0.0 || has_binding(node, spec.accepted_keys) {
+                if radius <= 0.0 || has_binding(node, spec.field) {
                     continue;
                 }
-                let tok_match = find_matching_float_token(
-                    radius,
-                    &radius_tokens,
-                    config.radius_match_tolerance,
-                );
+                let tok_match = radius_tokens.find(radius, config.radius_match_tolerance);
                 let on_scale = config
                     .radius_scale
                     .iter()
@@ -368,8 +432,7 @@ pub(crate) fn run_rules(
                 if !fill.visible {
                     continue;
                 }
-                let bind_key = format!("fills.{idx}.color");
-                if has_binding(node, &["fill", "fills", bind_key.as_str()]) {
+                if has_binding(node, BindingField::Fill(idx)) {
                     continue;
                 }
                 if let crate::ir::PaintKind::Solid { color, token_ref } = &fill.kind
@@ -399,8 +462,7 @@ pub(crate) fn run_rules(
                 if !stroke.paint.visible {
                     continue;
                 }
-                let bind_key = format!("strokes.{idx}.paint.color");
-                if has_binding(node, &["stroke", "strokes", bind_key.as_str()]) {
+                if has_binding(node, BindingField::Stroke(idx)) {
                     continue;
                 }
                 if let crate::ir::PaintKind::Solid { color, token_ref } = &stroke.paint.kind
@@ -428,7 +490,7 @@ pub(crate) fn run_rules(
             }
             if let Some(text) = &node.text
                 && text.default_style.color_token.is_none()
-                && !has_binding(node, &["text.color", "color"])
+                && !has_text_color_binding(node)
                 && let Some(color) = text.default_style.color
                 && let Some(tok_name) =
                     find_matching_color_token(color, &color_tokens, config.color_match_tolerance)

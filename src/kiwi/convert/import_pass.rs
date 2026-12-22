@@ -27,6 +27,7 @@ use super::blob_table::{BlobBytesLookup, capture_preserved_fields, push_budgeted
 use super::component_props::{
     PreservedPropDefs, collect_prop_def_canonical_map, resolve_prop_def_canonical_chains,
 };
+use super::internal_components::{HiddenAliases, SceneCandidates, SceneWire};
 use super::layout::extract_grid_track_guids;
 use super::node_import::{NodeProjectionCtx, project_node_record_from_nc};
 use super::paints::{effect_from_kiwi, paint_from_kiwi};
@@ -69,7 +70,7 @@ pub fn import_fig_with_budget_and_limits(
     import_fig_inner(fig_bytes, &effective_budget, &limits)
 }
 
-fn decode_node_slice(
+pub(super) fn decode_node_slice(
     schema: &KiwiSchema,
     data_raw: &[u8],
     slice: WireNodeSlice,
@@ -232,7 +233,7 @@ fn import_fig_inner(
 
     let mut variable_slices: Vec<(WireGuid, WireNodeSlice)> = Vec::new();
     let mut style_slices: Vec<(WireGuid, WireNodeSlice)> = Vec::new();
-    let mut scene_candidates: Vec<(WireGuid, WireNodeSlice)> = Vec::new();
+    let mut scene_candidates = SceneCandidates::default();
     let mut pass_slices_res = budget.try_reserve(0)?;
 
     // Pass 1: document metadata, variable collections, internal canvases, and slice partitioning.
@@ -376,12 +377,7 @@ fn import_fig_inner(
                         &mut pass_slices_res,
                     )?;
                 } else {
-                    push_budgeted_vec(
-                        &mut scene_candidates,
-                        (guid, slice),
-                        budget,
-                        &mut pass_slices_res,
-                    )?;
+                    scene_candidates.push(guid, slice, &nc, budget, &mut pass_slices_res)?;
                 }
             }
         }
@@ -572,15 +568,10 @@ fn import_fig_inner(
     let max_prop_entries = limits.max_nodes.saturating_mul(16);
     let mut prop_defs_res = budget.try_reserve(0)?;
 
-    for (guid, slice) in scene_candidates {
+    let scene_plan = scene_candidates.plan(&internal_canvas_guids, budget)?;
+    for candidate in scene_plan.ordered {
+        let (guid, slice, parent_guid) = (candidate.guid, candidate.slice, candidate.parent);
         let (nc, _nc_res) = decode_node_slice(&schema, &data_raw, slice, budget, limits)?;
-        let parent_guid = nc
-            .field("parentIndex")
-            .and_then(|pi| pi.field("guid"))
-            .and_then(guid_from_kiwi);
-        if parent_guid.is_some_and(|pg| internal_canvas_guids.contains(&pg)) {
-            continue;
-        }
         collect_prop_def_canonical_map(
             &nc,
             guid,
@@ -731,6 +722,35 @@ fn import_fig_inner(
         });
     }
 
+    let mut hidden_prop_defs = PreservedPropDefs::default();
+    let scene_wire = SceneWire {
+        schema: &schema,
+        data_raw: &data_raw,
+        store: &wire_store,
+        children_by_parent: &children_by_parent,
+        budget,
+        limits,
+    };
+    let hidden_aliases = HiddenAliases::build(&scene_plan.duplicates, &scene_wire, |nc, owner| {
+        collect_prop_def_canonical_map(
+            nc,
+            owner,
+            &mut hidden_prop_defs,
+            &mut prop_def_entries_seen,
+            max_prop_entries,
+            budget,
+            &mut prop_defs_res,
+        )
+    })?;
+    hidden_aliases.alias_node_ids(&mut guid_to_node_id);
+    hidden_aliases.alias_prop_defs(
+        &hidden_prop_defs,
+        &mut preserved_prop_defs,
+        budget,
+        &mut prop_defs_res,
+    )?;
+    drop(hidden_prop_defs);
+
     resolve_prop_def_canonical_chains(&mut preserved_prop_defs.def_to_canonical);
 
     // Pass 5: build NodeRecords for all non-canvas scene nodes one slice at a time.
@@ -799,6 +819,9 @@ fn import_fig_inner(
         )?;
         if let Some(resolved_sid) = guid_to_source_id.get(&guid) {
             record.source_id = resolved_sid.clone();
+        }
+        if !hidden_aliases.is_empty() {
+            hidden_aliases.alias_swap_defaults(&mut record);
         }
         doc.nodes.insert(node_id, record);
         capture_preserved_fields(

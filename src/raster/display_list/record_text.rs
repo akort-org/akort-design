@@ -8,13 +8,13 @@ use tiny_skia::{PathBuilder, Rect, Transform};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     AkDesignDocument, BlendMode, ColorRgba, DerivedTextGlyph, FontFaceData, NodeId, NodeKind,
-    NodeRecord, OccurrenceId, PaintKind, PreservedFigData, ResolvedView, ShapedGlyphRun,
-    ShapedText, TextAutoResize, TextData, TextDecoration, TextStyle, Transform2D, VariableValue,
+    NodeRecord, OccurrenceId, PreservedFigData, ResolvedView, ShapedGlyphRun, ShapedText,
+    TextAutoResize, TextData, TextDecoration, TextStyle, Transform2D, VariableValue,
 };
 use crate::raster::transforms::{skia_to_transform2d, transform2d_to_skia};
 use crate::raster::{
-    estimate_shaped_text_bytes, first_solid_fill_color, resolve_default_text_color,
-    run_style_for_cluster, utf16_offset_to_utf8,
+    TextPaintPlan, estimate_shaped_text_bytes, plan_text_paint, run_own_color,
+    run_style_for_cluster, text_paint_diagnostics, utf16_offset_to_utf8,
 };
 
 use super::record_ctx::{CachedGlyphBlob, RecordContext, ResolvedPaintCmd};
@@ -235,10 +235,8 @@ fn record_shaped_text(
     shaped: &ShapedText,
 ) -> DesignResult<bool> {
     let node = draw.node;
-    let default_color = text
-        .map(|t| resolve_default_text_color(node, t))
-        .or_else(|| first_solid_fill_color(node))
-        .unwrap_or_default();
+    let (doc, resolved) = (ctx.doc, ctx.resolved);
+    let paint = resolve_node_text_paint(ctx, node)?;
     let mut drew_any_outline = false;
 
     for run in &shaped.runs {
@@ -262,10 +260,10 @@ fn record_shaped_text(
 
         for (glyph, outline) in run.glyphs.iter().zip(outlines) {
             let run_style = text.and_then(|t| run_style_for_cluster(t, glyph.cluster as usize));
-            let glyph_color = run_style.and_then(|s| s.color).unwrap_or(default_color);
+            let run_color = text.and_then(|t| run_own_color(doc, resolved, t, run_style));
             if let Some(path_data) = outline {
                 let path = ctx.dedup_or_push_glyph_path(path_data)?;
-                push_solid_fill(ctx, draw, path, draw.world_ts, glyph_color)?;
+                push_node_space_path(ctx, draw, path, run_color, &paint)?;
                 drew_any_outline = true;
             }
 
@@ -283,7 +281,7 @@ fn record_shaped_text(
             let thickness = (run.font_size * 0.075).max(1.0);
             if let Some(rect) = Rect::from_xywh(glyph.x, deco_y, glyph.x_advance, thickness) {
                 let path = push_rect_path(ctx, rect)?;
-                push_solid_fill(ctx, draw, path, draw.world_ts, glyph_color)?;
+                push_node_space_path(ctx, draw, path, run_color, &paint)?;
             }
         }
     }
@@ -336,26 +334,15 @@ fn resolve_node_text_paint(
     ctx: &mut RecordContext<'_>,
     node: &NodeRecord,
 ) -> DesignResult<NodeTextPaint> {
-    if node.fills.is_empty() {
-        let color = node.text.as_ref().and_then(|t| t.default_style.color);
-        return Ok(NodeTextPaint::Solid(color.unwrap_or_default()));
-    }
-    let visible = || node.fills.iter().filter(|f| f.visible && f.opacity > 0.0);
-    let visible_count = visible().count();
-    if visible_count == 0 {
-        return Ok(NodeTextPaint::Hidden);
-    }
-    let needs_pipeline = visible_count > 1
-        || visible().any(|f| {
-            !matches!(f.kind, PaintKind::Solid { .. })
-                || !matches!(f.blend_mode, BlendMode::Normal | BlendMode::PassThrough)
-        });
-    if !needs_pipeline {
-        let color = first_solid_fill_color(node).unwrap_or(ColorRgba::new(0.0, 0.0, 0.0, 0.0));
-        return Ok(NodeTextPaint::Solid(color));
-    }
-    let mut fills = Vec::with_capacity(visible_count);
-    for fill in &node.fills {
+    let (doc, resolved) = (ctx.doc, ctx.resolved);
+    ctx.extend_diagnostics_dedup(&text_paint_diagnostics(doc, resolved, node), None)?;
+    let layers = match plan_text_paint(doc, resolved, node) {
+        TextPaintPlan::Hidden => return Ok(NodeTextPaint::Hidden),
+        TextPaintPlan::Solid(color) => return Ok(NodeTextPaint::Solid(color)),
+        TextPaintPlan::Layers(layers) => layers,
+    };
+    let mut fills = Vec::with_capacity(layers.len());
+    for fill in layers {
         if let Some(resolved) = ctx.resolve_paint(fill, node.id.as_str())? {
             fills.push(resolved);
         }
@@ -494,9 +481,7 @@ fn record_preserved_glyphs(ctx: &mut RecordContext<'_>, draw: &TextDraw<'_>) -> 
             let byte_idx = utf16_offset_to_utf8(&t.content, glyph.first_character? as usize);
             run_style_for_cluster(t, byte_idx)
         });
-        let run_color = run_style
-            .and_then(|s| s.color)
-            .filter(|&rc| default_style.and_then(|s| s.color) != Some(rc));
+        let run_color = text.and_then(|t| run_own_color(doc, ctx.resolved, t, run_style));
 
         match (run_color, &paint) {
             (Some(color), _) | (None, &NodeTextPaint::Solid(color)) => {

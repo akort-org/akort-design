@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{
-    CodeConnectEntry, DiffValue, NodeId, SharedStyle, VariableCollection, VariableDef, VariableMode,
+    CodeConnectEntry, DiffValue, NodeId, NumberSemantic, SharedStyle, VariableCollection,
+    VariableDef, VariableMode, VariableType,
 };
 use crate::vcs::MergeEntityKey;
 
@@ -122,6 +123,50 @@ fn merge_variable_modes(
         .collect()
 }
 
+/// Conflict-free 3-way merge of token subtype metadata: a missing value never clears a present
+/// one (`.fig` cannot carry it), a one-sided change wins, and ours wins a double change.
+fn merge_semantic(
+    base: Option<NumberSemantic>,
+    ours: Option<NumberSemantic>,
+    theirs: Option<NumberSemantic>,
+) -> Option<NumberSemantic> {
+    if ours == base {
+        theirs.or(ours)
+    } else {
+        ours.or(theirs)
+    }
+}
+
+/// Equality that ignores `semantic`, so metadata-only edits never raise existence conflicts.
+fn same_variable(a: &VariableDef, b: &VariableDef) -> bool {
+    let strip = |var: &VariableDef| VariableDef {
+        semantic: None,
+        ..var.clone()
+    };
+    a == b || strip(a) == strip(b)
+}
+
+/// Collection counterpart of [`same_variable`].
+fn same_collection(a: &VariableCollection, b: &VariableCollection) -> bool {
+    a.name == b.name
+        && a.default_mode == b.default_mode
+        && a.modes == b.modes
+        && a.variables.len() == b.variables.len()
+        && a.variables
+            .iter()
+            .zip(&b.variables)
+            .all(|((ak, av), (bk, bv))| ak == bk && same_variable(av, bv))
+}
+
+/// Ours for a token both sides added, filling a missing `semantic` from theirs.
+fn ours_with_semantic(ours: &VariableDef, theirs: &VariableDef) -> VariableDef {
+    let mut out = ours.clone();
+    if ours.var_type == theirs.var_type {
+        out.semantic = merge_semantic(None, ours.semantic, theirs.semantic);
+    }
+    out
+}
+
 fn merge_variable_def(
     token_target: &str,
     b: &VariableDef,
@@ -129,15 +174,17 @@ fn merge_variable_def(
     t: &VariableDef,
     state: &mut MergeState,
 ) -> VariableDef {
+    let name = state.merge_field(token_target, "name", &b.name, &o.name, &t.name);
+    let var_type = state.merge_field(
+        token_target,
+        "var_type",
+        &b.var_type,
+        &o.var_type,
+        &t.var_type,
+    );
     VariableDef {
-        name: state.merge_field(token_target, "name", &b.name, &o.name, &t.name),
-        var_type: state.merge_field(
-            token_target,
-            "var_type",
-            &b.var_type,
-            &o.var_type,
-            &t.var_type,
-        ),
+        name,
+        var_type,
         values_by_mode: state.merge_btree_map(
             token_target,
             "mode",
@@ -152,12 +199,9 @@ fn merge_variable_def(
             &o.description,
             &t.description,
         ),
-        // Metadata only: a one-sided change wins, ours wins a double change, never a conflict.
-        semantic: if o.semantic == b.semantic {
-            t.semantic
-        } else {
-            o.semantic
-        },
+        // A number subtype is meaningless once the token stops being a number.
+        semantic: merge_semantic(b.semantic, o.semantic, t.semantic)
+            .filter(|_| var_type == VariableType::Float),
     }
 }
 
@@ -186,7 +230,7 @@ pub(super) fn merge_collections(
                 out.insert(col_name.clone(), t.clone());
             }
             (None, Some(o), Some(t)) => {
-                if o == t {
+                if same_collection(o, t) {
                     state.auto_merged_count += 1;
                 } else {
                     state.push_conflict(
@@ -197,10 +241,16 @@ pub(super) fn merge_collections(
                         DiffValue::from_serializable(t),
                     );
                 }
-                out.insert(col_name.clone(), o.clone());
+                let mut merged = o.clone();
+                for (vk, var) in &mut merged.variables {
+                    if let Some(tv) = t.variables.get(vk) {
+                        *var = ours_with_semantic(var, tv);
+                    }
+                }
+                out.insert(col_name.clone(), merged);
             }
             (Some(b), Some(o), None) => {
-                if o == b {
+                if same_collection(o, b) {
                     state.auto_merged_count += 1;
                 } else {
                     state.push_conflict(
@@ -214,7 +264,7 @@ pub(super) fn merge_collections(
                 }
             }
             (Some(b), None, Some(t)) => {
-                if t == b {
+                if same_collection(t, b) {
                     state.auto_merged_count += 1;
                 } else {
                     state.push_conflict(
@@ -259,7 +309,7 @@ pub(super) fn merge_collections(
                             variables.insert(vk.clone(), tv.clone());
                         }
                         (None, Some(ov), Some(tv)) => {
-                            if ov == tv {
+                            if same_variable(ov, tv) {
                                 state.auto_merged_count += 1;
                             } else {
                                 state.push_conflict(
@@ -270,10 +320,10 @@ pub(super) fn merge_collections(
                                     DiffValue::from_serializable(tv),
                                 );
                             }
-                            variables.insert(vk.clone(), ov.clone());
+                            variables.insert(vk.clone(), ours_with_semantic(ov, tv));
                         }
                         (Some(bv), Some(ov), None) => {
-                            if ov == bv {
+                            if same_variable(ov, bv) {
                                 state.auto_merged_count += 1;
                             } else {
                                 state.push_conflict(
@@ -287,7 +337,7 @@ pub(super) fn merge_collections(
                             }
                         }
                         (Some(bv), None, Some(tv)) => {
-                            if tv == bv {
+                            if same_variable(tv, bv) {
                                 state.auto_merged_count += 1;
                             } else {
                                 state.push_conflict(

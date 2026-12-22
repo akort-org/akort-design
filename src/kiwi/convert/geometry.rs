@@ -11,6 +11,9 @@ use crate::kiwi::wire::reserve_additional;
 use crate::layout::{build_local_transform2d, compose_transform2d};
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
 
+pub(super) use super::path_encode::encode_commands_blob;
+use super::path_encode::{parse_svg_path_strict, push_path_segments};
+
 pub fn decode_commands_blob(blob: &[u8]) -> Option<String> {
     let budget = RequestMemoryBudget::default();
     let mut retained_res = budget.try_reserve(0).ok()?;
@@ -531,58 +534,6 @@ fn decode_vector_network_blob_inner(
     }
 }
 
-pub(super) fn encode_commands_blob(path: &str) -> DesignResult<Vec<u8>> {
-    let tokens: Vec<&str> = path.split_whitespace().collect();
-    let mut out = Vec::new();
-    let mut i = 0_usize;
-    let parse_f = |toks: &[&str], idx: usize| -> f32 {
-        toks.get(idx)
-            .and_then(|s| s.parse::<f32>().ok())
-            .unwrap_or(0.0)
-    };
-    while i < tokens.len() {
-        match tokens[i] {
-            "Z" | "z" => {
-                out.push(0);
-                i += 1;
-            }
-            "M" | "m" => {
-                out.push(1);
-                out.extend_from_slice(&parse_f(&tokens, i + 1).to_le_bytes());
-                out.extend_from_slice(&parse_f(&tokens, i + 2).to_le_bytes());
-                i += 3;
-            }
-            "L" | "l" => {
-                out.push(2);
-                out.extend_from_slice(&parse_f(&tokens, i + 1).to_le_bytes());
-                out.extend_from_slice(&parse_f(&tokens, i + 2).to_le_bytes());
-                i += 3;
-            }
-            "Q" | "q" => {
-                out.push(3);
-                for k in 1..=4 {
-                    out.extend_from_slice(&parse_f(&tokens, i + k).to_le_bytes());
-                }
-                i += 5;
-            }
-            "C" | "c" => {
-                out.push(4);
-                for k in 1..=6 {
-                    out.extend_from_slice(&parse_f(&tokens, i + k).to_le_bytes());
-                }
-                i += 7;
-            }
-            _ => {
-                i += 1;
-            }
-        }
-    }
-    if out.is_empty() {
-        out.push(0);
-    }
-    Ok(out)
-}
-
 pub(super) fn build_skia_stroke_for_export(stroke: &Stroke) -> SkiaStroke {
     let line_cap = match stroke.cap {
         StrokeCap::None | StrokeCap::LineArrow | StrokeCap::TriangleArrow => LineCap::Butt,
@@ -623,7 +574,7 @@ pub(super) fn expand_stroke_centerline_to_commands_blob(
     stroke: &Stroke,
     budget: &RequestMemoryBudget,
 ) -> DesignResult<Option<Vec<u8>>> {
-    let Some(path) = crate::raster::build_vector_path(&[cmd.to_owned()]) else {
+    let Some(path) = parse_svg_path_strict(cmd)? else {
         return Ok(None);
     };
     let mut ts_stroke = build_skia_stroke_for_export(stroke);
@@ -676,41 +627,11 @@ pub(super) fn expand_stroke_centerline_to_commands_blob(
     }
     let _blob_scratch_res = budget.try_reserve(byte_len)?;
     let mut out = Vec::with_capacity(byte_len);
-    let encode_path = |buf: &mut Vec<u8>, p: &tiny_skia::Path| {
-        let push_pt = |b: &mut Vec<u8>, pt: tiny_skia::Point| {
-            b.extend_from_slice(&pt.x.to_le_bytes());
-            b.extend_from_slice(&pt.y.to_le_bytes());
-        };
-        for seg in p.segments() {
-            match seg {
-                PathSegment::MoveTo(pt) => {
-                    buf.push(1);
-                    push_pt(buf, pt);
-                }
-                PathSegment::LineTo(pt) => {
-                    buf.push(2);
-                    push_pt(buf, pt);
-                }
-                PathSegment::QuadTo(c, pt) => {
-                    buf.push(3);
-                    push_pt(buf, c);
-                    push_pt(buf, pt);
-                }
-                PathSegment::CubicTo(c1, c2, pt) => {
-                    buf.push(4);
-                    push_pt(buf, c1);
-                    push_pt(buf, c2);
-                    push_pt(buf, pt);
-                }
-                PathSegment::Close => buf.push(0),
-            }
-        }
-    };
     if let Some((ref p, _)) = stroked {
-        encode_path(&mut out, p);
+        push_path_segments(&mut out, p);
     }
     if let Some((ref p, _)) = arrow {
-        encode_path(&mut out, p);
+        push_path_segments(&mut out, p);
     }
     Ok(Some(out))
 }

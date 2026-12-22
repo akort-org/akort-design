@@ -231,7 +231,8 @@ impl DesignEngine {
             max_overlap_checks: effective_limits.max_overlap_checks,
             max_overlap_reports: effective_limits.max_overlap_reports,
             ..LintConfig::default()
-        };
+        }
+        .with_manifest_spacing_grid(linked.graph.manifest.manifest.rules.spacing_grid)?;
         let lint = lint_view(
             &linked.document,
             &resolved,
@@ -289,7 +290,8 @@ impl DesignEngine {
             max_overlap_checks: effective_limits.max_overlap_checks,
             max_overlap_reports: effective_limits.max_overlap_reports,
             ..LintConfig::default()
-        };
+        }
+        .with_manifest_spacing_grid(linked.graph.manifest.manifest.rules.spacing_grid)?;
         let lint = lint_view(
             &linked.document,
             &resolved,
@@ -451,11 +453,13 @@ impl DesignEngine {
             viewport,
             &effective_limits,
         )?;
+        let config =
+            config.with_manifest_spacing_grid(linked.graph.manifest.manifest.rules.spacing_grid)?;
         Ok(lint_view(
             &linked.document,
             &resolved,
             Some(&linked.source_index),
-            config,
+            &config,
         ))
     }
 
@@ -498,14 +502,16 @@ impl DesignEngine {
                 viewport,
                 &peeked.effective_limits,
             )?;
+            let config = config
+                .with_manifest_spacing_grid(linked.graph.manifest.manifest.rules.spacing_grid)?;
             let report = lint_view(
                 &linked.document,
                 &resolved,
                 Some(&linked.source_index),
-                config,
+                &config,
             );
             let plan =
-                generate_fix_plan_with_config(&linked.document, &resolved, &report.issues, config);
+                generate_fix_plan_with_config(&linked.document, &resolved, &report.issues, &config);
 
             let edit_plan = if write && !plan.ops.is_empty() {
                 let formatter = AkDesignFormatter::new();
@@ -731,6 +737,13 @@ impl DesignEngine {
             });
         }
 
+        let manifest_grid = linked.graph.manifest.manifest.rules.spacing_grid;
+        let lint_config = opts
+            .lint_config
+            .as_ref()
+            .map(|cfg| cfg.with_manifest_spacing_grid(manifest_grid))
+            .transpose()?;
+
         let mut cells = Vec::with_capacity(total_combinations);
         for mode_map in &mode_sets {
             for vp in &viewport_sets {
@@ -779,12 +792,12 @@ impl DesignEngine {
                 } else {
                     None
                 };
-                let lint = opts.lint_config.as_ref().map(|cfg| {
+                let lint = lint_config.as_ref().map(|cfg| {
                     lint_view(&linked.document, &resolved, Some(&linked.source_index), cfg)
                 });
                 let overlaps = if opts.check_overlaps {
-                    let mut overlap_cfg = opts.lint_config.clone().unwrap_or_default();
-                    if opts.lint_config.is_none() {
+                    let mut overlap_cfg = lint_config.clone().unwrap_or_default();
+                    if lint_config.is_none() {
                         overlap_cfg.max_overlap_checks = effective_limits.max_overlap_checks;
                         overlap_cfg.max_overlap_reports = effective_limits.max_overlap_reports;
                     }

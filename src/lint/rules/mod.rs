@@ -9,10 +9,12 @@ use std::sync::OnceLock;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
+use crate::error::{DesignError, DesignResult};
+use crate::ir::binding::{BindingField, effective_binding};
 use crate::ir::{
-    AkDesignDocument, AutoLayout, ColorRgba, CornerRadii, LintIssue, LintSeverity, NodeId,
-    NodeKind, NodeRecord, OccurrenceId, ProjectSourceIndex, ResolvedView, SharedStyle, TextRun,
-    TextStyle, VariableValue,
+    AkDesignDocument, AutoLayout, ColorRgba, CornerRadii, LayoutMode, LintIssue, LintSeverity,
+    NodeId, NodeKind, NodeRecord, NumberSemantic, OccurrenceId, ProjectSourceIndex, ResolvedView,
+    SharedStyle, TextRun, TextStyle, VariableValue, is_valid_spacing_grid,
 };
 use crate::limits::{MAX_OVERLAP_CHECKS, MAX_OVERLAP_REPORTS};
 
@@ -93,6 +95,9 @@ pub enum LintPreset {
     Accessibility,
 }
 
+/// Grid step used when neither the caller nor the manifest sets one.
+pub const DEFAULT_SPACING_GRID: f32 = 4.0;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LintConfig {
     pub preset: LintPreset,
@@ -102,7 +107,9 @@ pub struct LintConfig {
     pub min_duplicate_nodes: usize,
     pub max_overlap_checks: usize,
     pub max_overlap_reports: usize,
-    pub spacing_grid: f32,
+    /// Explicit grid step; `None` inherits the manifest `[rules] spacing_grid`, else `DEFAULT_SPACING_GRID`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spacing_grid: Option<f32>,
     pub color_match_tolerance: f32,
     pub radius_match_tolerance: f32,
     pub overlap_epsilon: f32,
@@ -122,7 +129,7 @@ impl Default for LintConfig {
             min_duplicate_nodes: 4,
             max_overlap_checks: MAX_OVERLAP_CHECKS,
             max_overlap_reports: MAX_OVERLAP_REPORTS,
-            spacing_grid: 4.0,
+            spacing_grid: None,
             color_match_tolerance: 0.01,
             radius_match_tolerance: 0.5,
             overlap_epsilon: 0.5,
@@ -142,6 +149,27 @@ impl LintConfig {
             preset,
             ..Self::default()
         }
+    }
+
+    /// Grid step to use: explicit caller value, then the manifest value, then `DEFAULT_SPACING_GRID`.
+    pub fn effective_spacing_grid(&self, manifest_grid: Option<f32>) -> f32 {
+        self.spacing_grid
+            .or(manifest_grid)
+            .unwrap_or(DEFAULT_SPACING_GRID)
+    }
+
+    /// Copy of this config with the effective grid pinned; an invalid grid is an error, not a disabled rule.
+    pub fn with_manifest_spacing_grid(&self, manifest_grid: Option<f32>) -> DesignResult<Self> {
+        let grid = self.effective_spacing_grid(manifest_grid);
+        if !is_valid_spacing_grid(grid) {
+            return Err(DesignError::InvalidParams(format!(
+                "lint `spacing_grid` must be finite and > 0, got {grid}"
+            )));
+        }
+        Ok(Self {
+            spacing_grid: Some(grid),
+            ..self.clone()
+        })
     }
 
     pub fn is_rule_enabled(&self, rule_id: &str) -> bool {
@@ -170,59 +198,40 @@ impl LintConfig {
     }
 }
 
-pub(crate) const RADIUS_SHORTHAND_BINDING_KEYS: &[&str] =
-    &["corner_radii", "corner_radius", "cornerRadius", "radius"];
-
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RadiusFieldSpec {
     pub(crate) bind_key: &'static str,
     pub(crate) field_prop: &'static str,
-    pub(crate) accepted_keys: &'static [&'static str],
+    pub(crate) field: BindingField,
 }
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SpacingFieldSpec {
     pub(crate) bind_key: &'static str,
     pub(crate) field_prop: &'static str,
-    pub(crate) accepted_keys: &'static [&'static str],
+    pub(crate) field: BindingField,
 }
 
 pub(crate) const RADIUS_FIELD_SPECS: [RadiusFieldSpec; 4] = [
     RadiusFieldSpec {
         bind_key: "corner_radius.top_left",
         field_prop: "corner_radii.top_left",
-        accepted_keys: &[
-            "corner_radius.top_left",
-            "topLeftRadius",
-            "corner_radii.top_left",
-        ],
+        field: BindingField::CornerRadiusTopLeft,
     },
     RadiusFieldSpec {
         bind_key: "corner_radius.top_right",
         field_prop: "corner_radii.top_right",
-        accepted_keys: &[
-            "corner_radius.top_right",
-            "topRightRadius",
-            "corner_radii.top_right",
-        ],
+        field: BindingField::CornerRadiusTopRight,
     },
     RadiusFieldSpec {
         bind_key: "corner_radius.bottom_right",
         field_prop: "corner_radii.bottom_right",
-        accepted_keys: &[
-            "corner_radius.bottom_right",
-            "bottomRightRadius",
-            "corner_radii.bottom_right",
-        ],
+        field: BindingField::CornerRadiusBottomRight,
     },
     RadiusFieldSpec {
         bind_key: "corner_radius.bottom_left",
         field_prop: "corner_radii.bottom_left",
-        accepted_keys: &[
-            "corner_radius.bottom_left",
-            "bottomLeftRadius",
-            "corner_radii.bottom_left",
-        ],
+        field: BindingField::CornerRadiusBottomLeft,
     },
 ];
 
@@ -238,56 +247,32 @@ pub(crate) fn radius_fields_for(radii: &CornerRadii) -> [(RadiusFieldSpec, f32);
 const SPACING_GAP_SPEC: SpacingFieldSpec = SpacingFieldSpec {
     bind_key: "gap",
     field_prop: "auto_layout.gap",
-    accepted_keys: &["gap", "item_spacing", "itemSpacing", "auto_layout.gap"],
+    field: BindingField::Gap,
 };
 const SPACING_PADDING_TOP_SPEC: SpacingFieldSpec = SpacingFieldSpec {
     bind_key: "padding.top",
     field_prop: "auto_layout.padding.top",
-    accepted_keys: &[
-        "padding",
-        "padding.top",
-        "paddingTop",
-        "auto_layout.padding.top",
-    ],
+    field: BindingField::PaddingTop,
 };
 const SPACING_PADDING_RIGHT_SPEC: SpacingFieldSpec = SpacingFieldSpec {
     bind_key: "padding.right",
     field_prop: "auto_layout.padding.right",
-    accepted_keys: &[
-        "padding",
-        "padding.right",
-        "paddingRight",
-        "auto_layout.padding.right",
-    ],
+    field: BindingField::PaddingRight,
 };
 const SPACING_PADDING_BOTTOM_SPEC: SpacingFieldSpec = SpacingFieldSpec {
     bind_key: "padding.bottom",
     field_prop: "auto_layout.padding.bottom",
-    accepted_keys: &[
-        "padding",
-        "padding.bottom",
-        "paddingBottom",
-        "auto_layout.padding.bottom",
-    ],
+    field: BindingField::PaddingBottom,
 };
 const SPACING_PADDING_LEFT_SPEC: SpacingFieldSpec = SpacingFieldSpec {
     bind_key: "padding.left",
     field_prop: "auto_layout.padding.left",
-    accepted_keys: &[
-        "padding",
-        "padding.left",
-        "paddingLeft",
-        "auto_layout.padding.left",
-    ],
+    field: BindingField::PaddingLeft,
 };
 const SPACING_COUNTER_AXIS_SPEC: SpacingFieldSpec = SpacingFieldSpec {
     bind_key: "counter_axis_spacing",
     field_prop: "auto_layout.counter_axis_spacing",
-    accepted_keys: &[
-        "counter_axis_spacing",
-        "counterAxisSpacing",
-        "auto_layout.counter_axis_spacing",
-    ],
+    field: BindingField::CounterAxisSpacing,
 };
 
 pub(crate) fn spacing_fields_for(al: &AutoLayout) -> Vec<(SpacingFieldSpec, f32)> {
@@ -377,24 +362,84 @@ pub(crate) fn find_matching_color_token(
     best.map(|(name, _)| name)
 }
 
-pub(crate) fn collect_float_tokens_by_keyword(
+/// Float tokens usable for one kind of number, split by how strongly they match it.
+#[derive(Debug, Default)]
+pub(crate) struct FloatTokenCandidates {
+    /// Tokens declared with the wanted `NumberSemantic`.
+    declared: Vec<(String, f32)>,
+    /// Tokens without any declared semantic whose name contains a keyword.
+    named: Vec<(String, f32)>,
+}
+
+impl FloatTokenCandidates {
+    /// Closest declared token within `tolerance`, else the closest keyword-named one.
+    pub(crate) fn find(&self, value: f32, tolerance: f32) -> Option<(&str, f32)> {
+        find_matching_float_token(value, &self.declared, tolerance)
+            .or_else(|| find_matching_float_token(value, &self.named, tolerance))
+    }
+}
+
+pub(crate) fn collect_radius_tokens(
+    doc: &AkDesignDocument,
     resolved: &ResolvedView,
+) -> FloatTokenCandidates {
+    collect_float_tokens(
+        doc,
+        resolved,
+        NumberSemantic::Radius,
+        &["radius", "radii", "corner"],
+    )
+}
+
+pub(crate) fn collect_spacing_tokens(
+    doc: &AkDesignDocument,
+    resolved: &ResolvedView,
+) -> FloatTokenCandidates {
+    collect_float_tokens(
+        doc,
+        resolved,
+        NumberSemantic::Space,
+        &["space", "spacing", "gap", "pad"],
+    )
+}
+
+/// A declared semantic is authoritative: a `radius` token named `space.x` is never a spacing candidate.
+fn collect_float_tokens(
+    doc: &AkDesignDocument,
+    resolved: &ResolvedView,
+    wanted: NumberSemantic,
     keywords: &[&str],
-) -> Vec<(String, f32)> {
-    let mut out = Vec::new();
+) -> FloatTokenCandidates {
+    let semantics: BTreeMap<String, NumberSemantic> = doc
+        .collections
+        .iter()
+        .flat_map(|(col_key, col)| {
+            col.variables.iter().filter_map(move |(var_key, var)| {
+                var.semantic
+                    .map(|semantic| (format!("{col_key}.{var_key}"), semantic))
+            })
+        })
+        .collect();
+    let mut out = FloatTokenCandidates::default();
     for (name, value) in &resolved.tokens.values {
-        if let VariableValue::Float(v) = value {
-            let lower = name.to_ascii_lowercase();
-            if keywords.iter().any(|kw| lower.contains(kw)) {
-                out.push((name.clone(), *v));
+        let VariableValue::Float(v) = value else {
+            continue;
+        };
+        match semantics.get(name) {
+            Some(semantic) if *semantic == wanted => out.declared.push((name.clone(), *v)),
+            Some(_) => {}
+            None => {
+                let lower = name.to_ascii_lowercase();
+                if keywords.iter().any(|kw| lower.contains(kw)) {
+                    out.named.push((name.clone(), *v));
+                }
             }
         }
     }
-    out.sort_by(|a, b| a.0.cmp(&b.0));
     out
 }
 
-pub(crate) fn find_matching_float_token(
+fn find_matching_float_token(
     value: f32,
     tokens: &[(String, f32)],
     tolerance: f32,
@@ -516,8 +561,25 @@ pub(super) fn has_visible_effects(node: &NodeRecord) -> bool {
     node.effects.iter().any(|e| e.visible)
 }
 
-pub(super) fn is_fractional(v: f32) -> bool {
-    v.is_finite() && (v - v.round()).abs() > 1e-3
+pub(crate) const PIXEL_TOLERANCE: f32 = 1e-3;
+
+pub(crate) fn is_fractional(v: f32) -> bool {
+    is_fractional_beyond(v, PIXEL_TOLERANCE)
+}
+
+pub(super) fn is_fractional_beyond(v: f32, tolerance: f32) -> bool {
+    v.is_finite() && (v - v.round()).abs() > tolerance
+}
+
+/// Whether `parent`'s auto-layout, not the authored transform, places `node`.
+pub(crate) fn parent_controls_child_position(
+    node: &NodeRecord,
+    parent: Option<&NodeRecord>,
+) -> bool {
+    !node.layout_positioning_absolute
+        && parent
+            .and_then(|parent| parent.auto_layout.as_ref())
+            .is_some_and(|al| al.mode != LayoutMode::None)
 }
 
 pub(crate) fn is_on_grid(value: f32, step: f32, tol: f32) -> bool {
@@ -542,9 +604,14 @@ pub(crate) fn nearest_scale_value(value: f32, scale: &[f32]) -> Option<f32> {
         .min_by(|a, b| (value - *a).abs().total_cmp(&(value - *b).abs()))
 }
 
-pub(crate) fn has_binding(node: &NodeRecord, keys: &[&str]) -> bool {
-    keys.iter()
-        .any(|k| node.variable_bindings.fields.contains_key(*k))
+/// Whether a token drives `field`, through its own key, any alias or a shorthand.
+pub(crate) fn has_binding(node: &NodeRecord, field: BindingField) -> bool {
+    effective_binding(&node.variable_bindings.fields, field).is_some()
+}
+
+/// Whether a token drives the text colour; a `Fill(0)` binding paints text over its literal colour.
+pub(crate) fn has_text_color_binding(node: &NodeRecord) -> bool {
+    has_binding(node, BindingField::TextColor) || has_binding(node, BindingField::Fill(0))
 }
 
 fn collect_covered_ranges(content_len: usize, runs: &[TextRun]) -> Vec<(usize, usize)> {

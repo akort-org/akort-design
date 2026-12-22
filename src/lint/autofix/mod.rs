@@ -4,6 +4,7 @@ mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::ir::binding::BindingField;
 use crate::ir::{
     AkDesignDocument, FixReplacement, LintFixOp, LintFixPlan, LintIssue, ModuleKind, NodeId,
     NodeRecord, PaintKind, ParsedModule, ProjectSourceIndex, ResolvedView, SharedStyle,
@@ -13,8 +14,8 @@ use crate::linker::LinkedProject;
 use crate::lint::rules::{
     LintConfig, RULE_CONSISTENT_RADIUS, RULE_CONSISTENT_SPACING, RULE_CONSISTENT_TYPOGRAPHY,
     RULE_NO_DETACHED_OPACITY, RULE_NO_HARDCODED_COLORS, RULE_PIXEL_PERFECT, collect_color_tokens,
-    collect_float_tokens_by_keyword, find_matching_color_token, find_matching_text_style,
-    has_binding,
+    collect_radius_tokens, collect_spacing_tokens, find_matching_color_token,
+    find_matching_text_style, has_binding, has_text_color_binding,
 };
 
 pub use apply::{apply_fix_plan, apply_fix_plan_to_modules};
@@ -295,8 +296,7 @@ fn plan_color_fixes(
         if !fill.visible {
             continue;
         }
-        let bind_key = format!("fills.{idx}.color");
-        if has_binding(node, &["fill", "fills", bind_key.as_str()]) {
+        if has_binding(node, BindingField::Fill(idx)) {
             continue;
         }
         if let PaintKind::Solid { color, token_ref } = &fill.kind
@@ -315,8 +315,7 @@ fn plan_color_fixes(
         if !stroke.paint.visible {
             continue;
         }
-        let bind_key = format!("strokes.{idx}.paint.color");
-        if has_binding(node, &["stroke", "strokes", bind_key.as_str()]) {
+        if has_binding(node, BindingField::Stroke(idx)) {
             continue;
         }
         if let PaintKind::Solid { color, token_ref } = &stroke.paint.kind
@@ -333,7 +332,7 @@ fn plan_color_fixes(
     }
     if let Some(text) = &node.text
         && text.default_style.color_token.is_none()
-        && !has_binding(node, &["text.color", "color"])
+        && !has_text_color_binding(node)
         && let Some(color) = text.default_style.color
         && let Some(tok_name) = find_matching_color_token(color, color_tokens, tolerance)
         && let Some(rewritten) = rewrite_token_for_node(doc, node_id, tok_name, module_scope)
@@ -411,9 +410,8 @@ fn generate_fix_plan_inner(
     module_scope: Option<ModuleScope<'_>>,
 ) -> LintFixPlan {
     let color_tokens = collect_color_tokens(resolved);
-    let radius_tokens = collect_float_tokens_by_keyword(resolved, &["radius", "radii", "corner"]);
-    let spacing_tokens =
-        collect_float_tokens_by_keyword(resolved, &["space", "spacing", "gap", "pad"]);
+    let radius_tokens = collect_radius_tokens(doc, resolved);
+    let spacing_tokens = collect_spacing_tokens(doc, resolved);
     let text_styles: Vec<(&str, &SharedStyle, &TextStyle)> = doc
         .styles
         .iter()

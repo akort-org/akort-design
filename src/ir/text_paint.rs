@@ -59,7 +59,7 @@ pub fn text_paint_source<'a>(
     }
     let own = node_text_paint_source(node);
     match own {
-        TextPaintSource::Color(_) | TextPaintSource::DefaultBlack if node.text.is_some() => {
+        TextPaintSource::DefaultBlack if node.text.is_some() => {
             text_color_style_ref(doc, node).map_or(own, TextPaintSource::StyleRef)
         }
         _ => own,
@@ -582,7 +582,7 @@ mod tests {
     }
 
     #[test]
-    fn text_style_colour_beats_literal_but_loses_to_tokens() {
+    fn explicit_node_color_beats_text_style_colour() {
         let doc = doc_with(vec![
             ("heading", text_style(Some(BLUE), None)),
             ("tokened", text_style(None, Some("brand"))),
@@ -592,19 +592,24 @@ mod tests {
             with_style(text_node(color, token, Vec::new()), slot, style_ref)
         };
         for style_ref in ["heading", "@heading", "tokened"] {
-            for color in [Some(RED), None] {
-                let node = styled(color, None, "text", style_ref);
-                assert_eq!(
-                    text_paint_source(&doc, &node),
-                    TextPaintSource::StyleRef(style_ref)
-                );
-            }
+            let uncolored = styled(None, None, "text", style_ref);
+            assert_eq!(
+                text_paint_source(&doc, &uncolored),
+                TextPaintSource::StyleRef(style_ref)
+            );
+            let colored = styled(Some(RED), None, "text", style_ref);
+            assert_eq!(
+                text_paint_source(&doc, &colored),
+                TextPaintSource::Color(RED)
+            );
         }
-        let node = styled(Some(RED), None, "zz-custom", "heading");
+        let node = styled(None, None, "zz-custom", "heading");
         assert_eq!(
             text_paint_source(&doc, &node),
             TextPaintSource::StyleRef("heading")
         );
+        let node = styled(Some(RED), None, "zz-custom", "heading");
+        assert_eq!(text_paint_source(&doc, &node), TextPaintSource::Color(RED));
 
         let node = styled(None, Some("accent"), "text", "heading");
         assert_eq!(

@@ -6,7 +6,9 @@ use crate::ir::{NodeKind, NodeRecord, PaintKind, SlotFill, normalize_f32};
 use super::attrs::{format_node_body_directives, format_node_geometry_attrs, inline_solid_paint};
 use super::module::{FormatCtx, format_radius_attrs, format_vector_attrs};
 use super::tokens_styles::format_text_attrs;
-use super::{escape_str, fmt_boolean_op, fmt_f32, is_valid_ref_name, push_indent};
+use super::{
+    escape_str, fmt_boolean_op, fmt_f32, format_token_shorthand, is_valid_ref_name, push_indent,
+};
 
 enum FormatOp<'a> {
     Node {
@@ -164,9 +166,9 @@ fn format_node_once<'a>(
     if let Some(vec_data) = &node.vector {
         format_vector_attrs(out, vec_data);
     }
-    format_node_geometry_attrs(out, node, enclosing_slot);
 
-    let mut emitted_bindings: BTreeSet<&str> = BTreeSet::new();
+    let mut emitted_bindings: BTreeSet<&'a str> = BTreeSet::new();
+    format_node_geometry_attrs(out, node, enclosing_slot, &mut emitted_bindings);
 
     let inline_fill = if node.fills.len() == 1 {
         let can_inline = match &node.fills[0].kind {
@@ -214,6 +216,19 @@ fn format_node_once<'a>(
             fmt_f32(sw.right),
             fmt_f32(sw.bottom),
             fmt_f32(sw.left)
+        );
+    }
+    if node
+        .strokes
+        .first()
+        .is_none_or(|stroke| normalize_f32(stroke.weight) == 1.0)
+    {
+        format_token_shorthand(
+            out,
+            node,
+            &mut emitted_bindings,
+            "stroke-width",
+            "stroke_weight",
         );
     }
 

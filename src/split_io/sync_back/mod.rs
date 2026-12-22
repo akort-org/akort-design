@@ -9,6 +9,7 @@ use crate::error::{DesignError, DesignResult};
 use crate::fs::FileDigest;
 use crate::ir::{
     AkDesignDocument, AssetStore, EditPlan, ModuleKind, NodeId, ParseMode, SlotDecl, SplitProject,
+    VariableCollection,
 };
 use crate::lang::parser::parse_source_with_limits;
 use crate::limits::DesignLimits;
@@ -34,6 +35,25 @@ pub(super) fn reparse_formatted_module(
 ) -> DesignResult<()> {
     parse_source_with_limits(formatted, Some(rel_path), reparse_mode, limits)?;
     Ok(())
+}
+
+/// Restores project-side `NumberSemantic` metadata that a `.fig` cannot carry, so an incoming
+/// `None` never clears a local annotation. An incoming `Some` is kept as is.
+fn carry_local_semantics(name: &str, incoming: &mut VariableCollection, project: &SplitProject) {
+    let locals: Vec<&VariableCollection> = project
+        .modules
+        .values()
+        .filter_map(|module| module.document.collections.get(name))
+        .collect();
+    for (var_key, var_def) in &mut incoming.variables {
+        if var_def.semantic.is_none() {
+            var_def.semantic = locals
+                .iter()
+                .filter_map(|local| local.variables.get(var_key))
+                .filter(|local| local.var_type == var_def.var_type)
+                .find_map(|local| local.semantic);
+        }
+    }
 }
 
 pub fn sync_back(
@@ -329,10 +349,9 @@ pub fn sync_back_with_limits(
             rel_path
         };
         if let Some(module) = updated_modules.get_mut(&target_path) {
-            module
-                .document
-                .collections
-                .insert(name.clone(), collection.clone());
+            let mut collection = collection.clone();
+            carry_local_semantics(name, &mut collection, project);
+            module.document.collections.insert(name.clone(), collection);
         }
     }
 

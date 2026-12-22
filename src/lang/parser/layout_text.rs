@@ -9,6 +9,18 @@ use crate::lang::lexer::{Token, TokenKind};
 use super::Parser;
 
 impl<'a> Parser<'a> {
+    pub(super) fn take_token_binding(&mut self, node: &mut NodeRecord, stored_key: &str) -> bool {
+        let TokenKind::TokenRef(tok) = &self.peek().kind else {
+            return false;
+        };
+        let tok = tok.clone();
+        self.advance();
+        node.variable_bindings
+            .fields
+            .insert(stored_key.to_owned(), tok);
+        true
+    }
+
     pub(super) fn apply_layout_node_attr(
         &mut self,
         node: &mut NodeRecord,
@@ -27,16 +39,11 @@ impl<'a> Parser<'a> {
                     self.advance();
                     node.layout_sizing_h = SizingMode::Hug;
                 }
-                TokenKind::TokenRef(tok) => {
-                    let tok = tok.clone();
-                    self.advance();
-                    node.variable_bindings
-                        .fields
-                        .insert("width".to_owned(), tok);
-                }
                 _ => {
                     node.layout_sizing_h = SizingMode::Fixed;
-                    node.width = self.expect_f32("width")?;
+                    if !self.take_token_binding(node, "width") {
+                        node.width = self.expect_f32("width")?;
+                    }
                 }
             },
             "h" => match &self.peek().kind {
@@ -48,40 +55,25 @@ impl<'a> Parser<'a> {
                     self.advance();
                     node.layout_sizing_v = SizingMode::Hug;
                 }
-                TokenKind::TokenRef(tok) => {
-                    let tok = tok.clone();
-                    self.advance();
-                    node.variable_bindings
-                        .fields
-                        .insert("height".to_owned(), tok);
-                }
                 _ => {
                     node.layout_sizing_v = SizingMode::Fixed;
-                    node.height = self.expect_f32("height")?;
+                    if !self.take_token_binding(node, "height") {
+                        node.height = self.expect_f32("height")?;
+                    }
                 }
             },
             "width" => node.width = self.expect_f32("width")?,
             "height" => node.height = self.expect_f32("height")?,
             "size" => {
                 if matches!(node.kind, NodeKind::Text | NodeKind::TextPath) {
-                    if let TokenKind::TokenRef(tok) = &self.peek().kind {
-                        let tok = tok.clone();
-                        self.advance();
-                        node.variable_bindings
-                            .fields
-                            .insert("font_size".to_owned(), tok);
-                    } else {
+                    if !self.take_token_binding(node, "font_size") {
                         let sz = self.expect_f32("font size")?;
                         node.text
                             .get_or_insert_with(TextData::default)
                             .default_style
                             .font_size = sz;
                     }
-                } else if let TokenKind::TokenRef(tok) = &self.peek().kind {
-                    let tok = tok.clone();
-                    self.advance();
-                    node.variable_bindings.fields.insert("size".to_owned(), tok);
-                } else {
+                } else if !self.take_token_binding(node, "size") {
                     let sz = self.expect_f32("size")?;
                     node.width = sz;
                     node.height = sz;
@@ -90,10 +82,26 @@ impl<'a> Parser<'a> {
             "rotation" | "rotate" => node.rotation = self.expect_f32("rotation")?,
             "flip-x" => node.flip_x = self.expect_bool("flip-x")?,
             "flip-y" => node.flip_y = self.expect_bool("flip-y")?,
-            "min-w" => node.min_width = Some(self.expect_f32("min-w")?),
-            "max-w" => node.max_width = Some(self.expect_f32("max-w")?),
-            "min-h" => node.min_height = Some(self.expect_f32("min-h")?),
-            "max-h" => node.max_height = Some(self.expect_f32("max-h")?),
+            "min-w" => {
+                if !self.take_token_binding(node, "min_width") {
+                    node.min_width = Some(self.expect_f32("min-w")?);
+                }
+            }
+            "max-w" => {
+                if !self.take_token_binding(node, "max_width") {
+                    node.max_width = Some(self.expect_f32("max-w")?);
+                }
+            }
+            "min-h" => {
+                if !self.take_token_binding(node, "min_height") {
+                    node.min_height = Some(self.expect_f32("min-h")?);
+                }
+            }
+            "max-h" => {
+                if !self.take_token_binding(node, "max_height") {
+                    node.max_height = Some(self.expect_f32("max-h")?);
+                }
+            }
             "constraints-h" => node.constraints.horizontal = self.parse_constraint_axis()?,
             "constraints-v" => node.constraints.vertical = self.parse_constraint_axis()?,
             "constraints" => {
@@ -201,29 +209,21 @@ impl<'a> Parser<'a> {
                     .align_content = Some(a);
             }
             "gap" => {
-                if let TokenKind::TokenRef(tok) = &self.peek().kind {
-                    let tok = tok.clone();
-                    self.advance();
-                    node.variable_bindings.fields.insert("gap".to_owned(), tok);
-                } else {
+                if !self.take_token_binding(node, "gap") {
                     let g = self.expect_f32("gap")?;
                     node.auto_layout.get_or_insert_with(AutoLayout::default).gap = g;
                 }
             }
             "row-gap" | "counter-gap" => {
-                let g = self.expect_f32("row-gap")?;
-                node.auto_layout
-                    .get_or_insert_with(AutoLayout::default)
-                    .counter_axis_spacing = Some(g);
+                if !self.take_token_binding(node, "counter_axis_spacing") {
+                    let g = self.expect_f32("row-gap")?;
+                    node.auto_layout
+                        .get_or_insert_with(AutoLayout::default)
+                        .counter_axis_spacing = Some(g);
+                }
             }
             "p" => {
-                if let TokenKind::TokenRef(tok) = &self.peek().kind {
-                    let tok = tok.clone();
-                    self.advance();
-                    node.variable_bindings
-                        .fields
-                        .insert("padding".to_owned(), tok);
-                } else {
+                if !self.take_token_binding(node, "padding") {
                     let v = self.expect_f32("padding")?;
                     node.auto_layout
                         .get_or_insert_with(AutoLayout::default)
@@ -231,13 +231,7 @@ impl<'a> Parser<'a> {
                 }
             }
             "px" => {
-                if let TokenKind::TokenRef(tok) = &self.peek().kind {
-                    let tok = tok.clone();
-                    self.advance();
-                    node.variable_bindings
-                        .fields
-                        .insert("padding_x".to_owned(), tok);
-                } else {
+                if !self.take_token_binding(node, "padding_x") {
                     let v = self.expect_f32("horizontal padding")?;
                     let al = node.auto_layout.get_or_insert_with(AutoLayout::default);
                     al.padding.left = v;
@@ -245,13 +239,7 @@ impl<'a> Parser<'a> {
                 }
             }
             "py" => {
-                if let TokenKind::TokenRef(tok) = &self.peek().kind {
-                    let tok = tok.clone();
-                    self.advance();
-                    node.variable_bindings
-                        .fields
-                        .insert("padding_y".to_owned(), tok);
-                } else {
+                if !self.take_token_binding(node, "padding_y") {
                     let v = self.expect_f32("vertical padding")?;
                     let al = node.auto_layout.get_or_insert_with(AutoLayout::default);
                     al.padding.top = v;
@@ -259,32 +247,40 @@ impl<'a> Parser<'a> {
                 }
             }
             "pt" => {
-                let v = self.expect_f32("padding top")?;
-                node.auto_layout
-                    .get_or_insert_with(AutoLayout::default)
-                    .padding
-                    .top = v;
+                if !self.take_token_binding(node, "padding_top") {
+                    let v = self.expect_f32("padding top")?;
+                    node.auto_layout
+                        .get_or_insert_with(AutoLayout::default)
+                        .padding
+                        .top = v;
+                }
             }
             "pr" => {
-                let v = self.expect_f32("padding right")?;
-                node.auto_layout
-                    .get_or_insert_with(AutoLayout::default)
-                    .padding
-                    .right = v;
+                if !self.take_token_binding(node, "padding_right") {
+                    let v = self.expect_f32("padding right")?;
+                    node.auto_layout
+                        .get_or_insert_with(AutoLayout::default)
+                        .padding
+                        .right = v;
+                }
             }
             "pb" => {
-                let v = self.expect_f32("padding bottom")?;
-                node.auto_layout
-                    .get_or_insert_with(AutoLayout::default)
-                    .padding
-                    .bottom = v;
+                if !self.take_token_binding(node, "padding_bottom") {
+                    let v = self.expect_f32("padding bottom")?;
+                    node.auto_layout
+                        .get_or_insert_with(AutoLayout::default)
+                        .padding
+                        .bottom = v;
+                }
             }
             "pl" => {
-                let v = self.expect_f32("padding left")?;
-                node.auto_layout
-                    .get_or_insert_with(AutoLayout::default)
-                    .padding
-                    .left = v;
+                if !self.take_token_binding(node, "padding_left") {
+                    let v = self.expect_f32("padding left")?;
+                    node.auto_layout
+                        .get_or_insert_with(AutoLayout::default)
+                        .padding
+                        .left = v;
+                }
             }
             "padding" => {
                 let vals = self.parse_f32_array(4, "padding")?;

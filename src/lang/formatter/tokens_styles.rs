@@ -2,9 +2,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use crate::ir::{
-    CodeConnectEntry, CodeConnectLabel, FontSpec, LetterSpacing, LineHeight, ListStyle, NodeRecord,
-    SharedStyle, SharedStyleKind, TextAlign, TextAlignVertical, TextAutoResize, TextCase, TextData,
-    TextDecoration, TextStyle, VariableCollection, VariableType, VariableValue, normalize_f32,
+    CodeConnectEntry, CodeConnectLabel, FontSpec, LetterSpacing, LineHeight, ListStyle, NodeKind,
+    NodeRecord, NumberSemantic, SharedStyle, SharedStyleKind, TextAlign, TextAlignVertical,
+    TextAutoResize, TextCase, TextData, TextDecoration, TextStyle, VariableCollection, VariableDef,
+    VariableType, VariableValue, normalize_f32,
 };
 
 use super::attrs::{format_effect_directive, format_fill_directive, inline_solid_paint};
@@ -14,10 +15,15 @@ use super::{
     push_indent, write_ident_or_string,
 };
 
-fn variable_type_kw(var_type: VariableType) -> &'static str {
-    match var_type {
+fn variable_type_kw(var: &VariableDef) -> &'static str {
+    match var.var_type {
         VariableType::Color => "color",
-        VariableType::Float => "float",
+        VariableType::Float => match var.semantic {
+            Some(NumberSemantic::Space) => "space",
+            Some(NumberSemantic::Radius) => "radius",
+            Some(NumberSemantic::Size) => "size",
+            None => "float",
+        },
         VariableType::String => "string",
         VariableType::Boolean => "bool",
     }
@@ -39,7 +45,7 @@ fn format_theme_override_mode<'a>(
             continue;
         };
         push_indent(out, indent + 1);
-        let type_kw = variable_type_kw(var.var_type);
+        let type_kw = variable_type_kw(var);
         let _ = write!(out, "{type_kw} ");
         write_ident_or_string(out, &var.name);
         out.push_str(" = ");
@@ -176,7 +182,7 @@ fn format_collection_with_filter(
             continue;
         }
         push_indent(out, indent + 1);
-        let type_kw = variable_type_kw(var.var_type);
+        let type_kw = variable_type_kw(var);
         let _ = write!(out, "{type_kw} ");
         write_ident_or_string(out, &var.name);
         if Some(default_mode) != excluded_mode
@@ -333,6 +339,14 @@ pub(super) fn format_text_attrs<'a>(
     format_text_style_attrs(out, ts, false, bind_text_color);
     if bind_text_color {
         emitted_bindings.insert("text.color");
+    }
+    if matches!(node.kind, NodeKind::Text | NodeKind::TextPath)
+        && normalize_f32(ts.font_size) == 14.0
+        && let Some(tok) = node.variable_bindings.fields.get("font_size")
+        && is_valid_ref_name(tok)
+    {
+        let _ = write!(out, " size=${tok}");
+        emitted_bindings.insert("font_size");
     }
     if text.align != TextAlign::Left {
         let _ = write!(out, " align={}", fmt_text_align(text.align));

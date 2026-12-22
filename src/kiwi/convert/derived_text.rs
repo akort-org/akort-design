@@ -95,9 +95,10 @@ impl KiwiGlyphOutlinePen {
     fn push_cmd(&mut self, cmd: u8, drawing: bool, pts: &[(f32, f32)]) {
         self.has_drawing_cmd |= drawing;
         self.buf.push(cmd);
+        // Font outlines and Figma glyph blobs are both Y-up, so coordinates pass through.
         for &(x, y) in pts {
             self.buf.extend_from_slice(&normalize_f32(x).to_le_bytes());
-            self.buf.extend_from_slice(&normalize_f32(-y).to_le_bytes());
+            self.buf.extend_from_slice(&normalize_f32(y).to_le_bytes());
         }
     }
 }

@@ -83,13 +83,7 @@ impl<'a> Parser<'a> {
                 }
             }
             "stroke-width" | "stroke-weight" => {
-                if let TokenKind::TokenRef(tok) = &self.peek().kind {
-                    let tok = tok.clone();
-                    self.advance();
-                    node.variable_bindings
-                        .fields
-                        .insert("stroke_weight".to_owned(), tok);
-                } else {
+                if !self.take_token_binding(node, "stroke_weight") {
                     let weight = self.expect_f32("stroke-width")?;
                     with_first_stroke(node, |stroke| stroke.weight = weight);
                 }

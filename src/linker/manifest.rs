@@ -5,7 +5,7 @@ use crate::error::{DesignError, DesignResult};
 use crate::fs::WorkspaceFs;
 use crate::ir::{
     FilePrecondition, PreservedFigData, ProjectLimitsConfig, ProjectManifest,
-    SharedPreservedFigData,
+    SharedPreservedFigData, is_valid_spacing_grid,
 };
 use crate::limits::{DesignLimits, RequestMemoryBudget, ReservationHandle};
 
@@ -514,6 +514,13 @@ pub fn parse_manifest_toml(raw: &str) -> DesignResult<LoadedManifest> {
                 )
             })?;
         }
+        if let Some(val) = rules_table.get("spacing_grid")
+            && !matches!(val, toml::Value::Integer(_) | toml::Value::Float(_))
+        {
+            return Err(DesignError::Validation(
+                "project manifest `rules.spacing_grid` must be a number > 0".to_owned(),
+            ));
+        }
     }
 
     let manifest: ProjectManifest = toml::from_str(raw)
@@ -527,6 +534,13 @@ pub fn parse_manifest_toml(raw: &str) -> DesignResult<LoadedManifest> {
         return Err(DesignError::Validation(
             "project manifest `rules.max_matrix` must be >= 1".to_owned(),
         ));
+    }
+    if let Some(grid) = manifest.rules.spacing_grid
+        && !is_valid_spacing_grid(grid)
+    {
+        return Err(DesignError::Validation(format!(
+            "project manifest `rules.spacing_grid` must be finite and > 0, got {grid}"
+        )));
     }
     if let Some(limits_cfg) = &manifest.limits {
         limits_cfg.to_validated_limits()?;

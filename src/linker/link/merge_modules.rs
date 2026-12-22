@@ -72,13 +72,18 @@ pub(super) fn merge_module_collections(
                         existing.modes.push(mode);
                     }
                 }
-                for (var_key, var_def) in resolved_col.variables {
-                    if let Some(prev) = existing.variables.get(&var_key)
-                        && prev != &var_def
-                    {
-                        return Err(DesignError::Link(format!(
-                            "conflicting duplicate token `{col_key}.{var_key}` redefined in `{module_path}`"
-                        )));
+                for (var_key, mut var_def) in resolved_col.variables {
+                    if let Some(prev) = existing.variables.get(&var_key) {
+                        // `semantic` is metadata: it never conflicts, the later declaration wins,
+                        // and a redefinition without one never clears it.
+                        let semantic = var_def.semantic.or(prev.semantic);
+                        var_def.semantic = prev.semantic;
+                        if prev != &var_def {
+                            return Err(DesignError::Link(format!(
+                                "conflicting duplicate token `{col_key}.{var_key}` redefined in `{module_path}`"
+                            )));
+                        }
+                        var_def.semantic = semantic;
                     }
                     existing.variables.insert(var_key, var_def);
                 }

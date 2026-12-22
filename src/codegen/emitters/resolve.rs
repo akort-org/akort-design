@@ -1,9 +1,18 @@
 use crate::ir::{
-    AkDesignDocument, ColorRgba, CornerRadii, NodeRecord, OccurrenceId, Padding, Paint, PaintKind,
-    ResolvedView, SharedStyle, TextStyle, VariableValue, normalize_f32,
+    AkDesignDocument, BindingField, ColorRgba, CornerRadii, NodeRecord, OccurrenceId, Padding,
+    Paint, PaintKind, ResolvedView, SharedStyle, TextPaintSource, TextStyle, VariableValue,
+    binding_covers_field, normalize_f32, text_paint_source,
 };
 
 use super::{EmitCtx, TargetFramework, lookup_token_in_map};
+
+const FILL_KEYS: &[&str] = &["fill", "fills", "background", "bg"];
+const TRANSPARENT: ColorRgba = ColorRgba {
+    r: 0.0,
+    g: 0.0,
+    b: 0.0,
+    a: 0.0,
+};
 
 fn find_binding_with_key<'a>(node: &'a NodeRecord, keys: &[&str]) -> Option<(&'a str, &'a str)> {
     for key in keys {
@@ -149,80 +158,80 @@ pub(super) fn resolve_fill_color(
     resolved: &ResolvedView,
 ) -> Option<ColorSpec> {
     if let Some((vis_idx, first_visible)) = node.fills.iter().enumerate().find(|(_, f)| f.visible) {
-        let canonical = format!("fills[{vis_idx}].color");
-        let idx_keys = [
-            canonical.clone(),
-            format!("fills.{vis_idx}.color"),
-            format!("fills[{vis_idx}]"),
-            format!("fills.{vis_idx}"),
-        ];
-        for key in &idx_keys {
-            if let Some(tok) = node.variable_bindings.fields.get(key) {
-                let mut prop_keys = vec![key.clone()];
-                if key != &canonical {
-                    prop_keys.push(canonical);
-                }
-                return Some(ColorSpec::Token {
-                    token: tok.clone(),
-                    prop_keys,
-                    style_slot: None,
-                });
-            }
-        }
-        if let PaintKind::Solid {
-            token_ref: Some(tok),
-            ..
-        } = &first_visible.kind
-        {
-            return Some(ColorSpec::Token {
-                token: tok.clone(),
-                prop_keys: vec![canonical, format!("fills.{vis_idx}.color")],
-                style_slot: None,
-            });
-        }
-        if let Some((key, tok)) =
-            find_binding_with_key(node, &["fill", "fills", "background", "bg"])
-        {
-            let mut prop_keys = vec![key.to_owned()];
-            if key != canonical.as_str() {
-                prop_keys.push(canonical);
-            }
-            return Some(ColorSpec::Token {
-                token: tok.to_owned(),
-                prop_keys,
-                style_slot: None,
-            });
-        }
-        if let PaintKind::Solid { color, .. } = &first_visible.kind {
-            if let Some(node_vals) = resolved.bindings.node_values.get(occ_id)
-                && let Some(VariableValue::Color(ov)) = node_vals
-                    .get(&canonical)
-                    .or_else(|| node_vals.get(&format!("fills.{vis_idx}.color")))
-            {
-                return Some(ColorSpec::Hex(*ov));
-            }
-            return Some(ColorSpec::Hex(*color));
-        }
-        return None;
+        return resolve_fill_at(occ_id, node, resolved, vis_idx, first_visible, true);
     }
     if node.fills.is_empty() {
-        if let Some((key, tok)) =
-            find_binding_with_key(node, &["fill", "fills", "background", "bg"])
-        {
+        if let Some((key, tok)) = find_binding_with_key(node, FILL_KEYS) {
             return Some(ColorSpec::Token {
                 token: tok.to_owned(),
                 prop_keys: vec![key.to_owned()],
                 style_slot: None,
             });
         }
-        return resolve_style_paint_color(
-            occ_id,
-            node,
-            doc,
-            resolved,
-            &["fill", "fills", "background", "bg"],
-            true,
-        );
+        return resolve_style_paint_color(occ_id, node, doc, resolved, FILL_KEYS, true);
+    }
+    None
+}
+
+fn resolve_fill_at(
+    occ_id: &OccurrenceId,
+    node: &NodeRecord,
+    resolved: &ResolvedView,
+    vis_idx: usize,
+    paint: &Paint,
+    use_fill_alias: bool,
+) -> Option<ColorSpec> {
+    let canonical = format!("fills[{vis_idx}].color");
+    let idx_keys = [
+        canonical.clone(),
+        format!("fills.{vis_idx}.color"),
+        format!("fills[{vis_idx}]"),
+        format!("fills.{vis_idx}"),
+    ];
+    for key in &idx_keys {
+        if let Some(tok) = node.variable_bindings.fields.get(key) {
+            let mut prop_keys = vec![key.clone()];
+            if key != &canonical {
+                prop_keys.push(canonical);
+            }
+            return Some(ColorSpec::Token {
+                token: tok.clone(),
+                prop_keys,
+                style_slot: None,
+            });
+        }
+    }
+    if let PaintKind::Solid {
+        token_ref: Some(tok),
+        ..
+    } = &paint.kind
+    {
+        return Some(ColorSpec::Token {
+            token: tok.clone(),
+            prop_keys: vec![canonical, format!("fills.{vis_idx}.color")],
+            style_slot: None,
+        });
+    }
+    if use_fill_alias && let Some((key, tok)) = find_binding_with_key(node, FILL_KEYS) {
+        let mut prop_keys = vec![key.to_owned()];
+        if key != canonical.as_str() {
+            prop_keys.push(canonical);
+        }
+        return Some(ColorSpec::Token {
+            token: tok.to_owned(),
+            prop_keys,
+            style_slot: None,
+        });
+    }
+    if let PaintKind::Solid { color, .. } = &paint.kind {
+        if let Some(node_vals) = resolved.bindings.node_values.get(occ_id)
+            && let Some(VariableValue::Color(ov)) = node_vals
+                .get(&canonical)
+                .or_else(|| node_vals.get(&format!("fills.{vis_idx}.color")))
+        {
+            return Some(ColorSpec::Hex(*ov));
+        }
+        return Some(ColorSpec::Hex(*color));
     }
     None
 }
@@ -233,59 +242,115 @@ pub(super) fn resolve_text_color(
     doc: &AkDesignDocument,
     resolved: &ResolvedView,
 ) -> Option<ColorSpec> {
-    if let Some(text) = &node.text
-        && let Some(tok) = &text.default_style.color_token
-    {
-        return Some(ColorSpec::Token {
-            token: tok.clone(),
-            prop_keys: vec![
-                "text.color".to_owned(),
-                "text.default_style.color".to_owned(),
-            ],
-            style_slot: None,
-        });
-    }
-    if let Some((key, tok)) = find_binding_with_key(
-        node,
-        &[
-            "text.color",
-            "text.default_style.color",
-            "text_color",
-            "textColor",
-            "color",
-        ],
-    ) {
-        let mut prop_keys = vec![key.to_owned()];
-        if key != "text.color" {
-            prop_keys.push("text.color".to_owned());
+    match text_paint_source(doc, node) {
+        TextPaintSource::Fills(paints) => match top_visible_solid(paints) {
+            Some((idx, paint)) => {
+                let use_alias = is_first_solid(paints, idx);
+                resolve_fill_at(occ_id, node, resolved, idx, paint, use_alias)
+            }
+            None => unpainted_text_color(node, paints),
+        },
+        TextPaintSource::FillStyle { paints, .. } => match top_visible_solid(paints) {
+            Some((idx, paint)) => {
+                if is_first_solid(paints, idx)
+                    && let Some((key, token)) = find_binding_with_key(node, FILL_KEYS)
+                {
+                    return Some(token_spec(token, &[key]));
+                }
+                match &paint.kind {
+                    PaintKind::Solid {
+                        token_ref: Some(token),
+                        ..
+                    } => Some(token_spec(token, &[])),
+                    PaintKind::Solid { color, .. } => Some(ColorSpec::Hex(*color)),
+                    _ => None,
+                }
+            }
+            None => unpainted_text_color(node, paints),
+        },
+        TextPaintSource::FillToken(token) => {
+            let key = bound_key(node, BindingField::Fill(0), token);
+            Some(token_spec(token, &[key, "fills[0].color"]))
         }
-        return Some(ColorSpec::Token {
-            token: tok.to_owned(),
-            prop_keys,
-            style_slot: None,
-        });
+        TextPaintSource::ColorToken(token) | TextPaintSource::ColorWithToken { token, .. } => {
+            let key = bound_key(node, BindingField::TextColor, token);
+            Some(token_spec(
+                token,
+                &[key, "text.color", "text.default_style.color"],
+            ))
+        }
+        TextPaintSource::StyleRef(_)
+        | TextPaintSource::Color(_)
+        | TextPaintSource::DefaultBlack => {
+            // Occurrence snapshots may carry a style the document no longer lists.
+            if let Some((slot, style)) = resolve_style_text_style(occ_id, node, doc, resolved) {
+                if let Some(token) = &style.color_token {
+                    return Some(ColorSpec::Token {
+                        token: token.clone(),
+                        prop_keys: vec!["text.color".to_owned()],
+                        style_slot: Some(slot),
+                    });
+                }
+                if let Some(color) = style.color {
+                    return Some(ColorSpec::Hex(color));
+                }
+            }
+            node.text
+                .as_ref()
+                .and_then(|text| text.default_style.color)
+                .map(ColorSpec::Hex)
+                .or_else(|| resolve_fill_color(occ_id, node, doc, resolved))
+        }
     }
-    let style_ts = resolve_style_text_style(occ_id, node, doc, resolved);
-    if let Some((slot, ts)) = &style_ts
-        && let Some(tok) = &ts.color_token
-    {
-        return Some(ColorSpec::Token {
-            token: tok.clone(),
-            prop_keys: vec!["text.color".to_owned()],
-            style_slot: Some(slot.clone()),
-        });
+}
+
+/// `bind fill` recolours the first solid only.
+fn is_first_solid(paints: &[Paint], idx: usize) -> bool {
+    paints
+        .iter()
+        .position(|paint| matches!(paint.kind, PaintKind::Solid { .. }))
+        == Some(idx)
+}
+
+fn top_visible_solid(paints: &[Paint]) -> Option<(usize, &Paint)> {
+    paints.iter().enumerate().rev().find(|(_, paint)| {
+        paint.visible && paint.opacity > 0.0 && matches!(paint.kind, PaintKind::Solid { .. })
+    })
+}
+
+/// Hidden fills keep the text invisible; a gradient or image fill has no single-colour form, so
+/// the text's own colour is the closest approximation.
+fn unpainted_text_color(node: &NodeRecord, paints: &[Paint]) -> Option<ColorSpec> {
+    if !paints.iter().any(|p| p.visible && p.opacity > 0.0) {
+        return Some(ColorSpec::Hex(TRANSPARENT));
     }
-    if let Some(text) = &node.text
-        && let Some(color) = text.default_style.color
-    {
-        return Some(ColorSpec::Hex(color));
+    node.text
+        .as_ref()
+        .and_then(|text| text.default_style.color)
+        .map(ColorSpec::Hex)
+}
+
+/// Stored key that binds `field` to `token`, or `""` when the token is not a binding.
+fn bound_key<'a>(node: &'a NodeRecord, field: BindingField, token: &str) -> &'a str {
+    node.variable_bindings
+        .fields
+        .iter()
+        .rfind(|(key, bound)| bound.as_str() == token && binding_covers_field(key, field))
+        .map_or("", |(key, _)| key.as_str())
+}
+
+fn token_spec(token: &str, keys: &[&str]) -> ColorSpec {
+    let mut prop_keys: Vec<String> = Vec::with_capacity(keys.len());
+    for key in keys {
+        if !key.is_empty() && !prop_keys.iter().any(|seen| seen == key) {
+            prop_keys.push((*key).to_owned());
+        }
     }
-    if let Some((_, ts)) = style_ts
-        && let Some(color) = ts.color
-    {
-        return Some(ColorSpec::Hex(color));
+    ColorSpec::Token {
+        token: token.to_owned(),
+        prop_keys,
+        style_slot: None,
     }
-    resolve_fill_color(occ_id, node, doc, resolved)
 }
 
 pub(super) fn resolve_font_size_token(node: &NodeRecord) -> Option<(&str, &str)> {
@@ -520,5 +585,44 @@ fn format_unbound_color(framework: TargetFramework, c: ColorRgba) -> String {
         TargetFramework::ReactTailwind => c.to_hex_string(),
         TargetFramework::SwiftUi => format!("Color(hex: \"{}\")", c.to_hex_string()),
         TargetFramework::KotlinCompose => format!("Color(0x{a:02x}{r:02x}{g:02x}{b:02x})"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{NodeKind, TextData};
+
+    #[test]
+    fn text_color_follows_the_painted_source() {
+        let blue = ColorRgba::new(0.0, 0.0, 1.0, 1.0);
+        let fill = Paint {
+            kind: PaintKind::Solid {
+                color: blue,
+                token_ref: None,
+            },
+            ..Paint::default()
+        };
+        let mut text = TextData::default();
+        text.default_style.color_token = Some("theme.fg".to_owned());
+        let mut node = NodeRecord {
+            kind: NodeKind::Text,
+            text: Some(text),
+            fills: vec![fill],
+            ..NodeRecord::default()
+        };
+        let doc = AkDesignDocument::default();
+        let resolved = ResolvedView::default();
+        let occ = OccurrenceId::new("label");
+        let resolve = |node: &NodeRecord| resolve_text_color(&occ, node, &doc, &resolved);
+
+        assert!(matches!(resolve(&node), Some(ColorSpec::Hex(c)) if c == blue));
+        node.fills[0].visible = false;
+        assert!(matches!(resolve(&node), Some(ColorSpec::Hex(c)) if c == TRANSPARENT));
+        node.fills.clear();
+        assert!(matches!(
+            resolve(&node),
+            Some(ColorSpec::Token { token, .. }) if token == "theme.fg"
+        ));
     }
 }

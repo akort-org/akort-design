@@ -1,8 +1,14 @@
 use std::collections::BTreeMap;
 
 use crate::error::{DesignError, DesignResult};
-use crate::ir::{CapabilityDiagnostic, ColorRgba, NodeRecord, PaintKind, TextData, TextDecoration};
-use crate::raster::tint_svg_current_color;
+use crate::ir::{
+    CapabilityDiagnostic, ColorRgba, ImageScaleMode, NodeRecord, Paint, PaintKind, ShapedGlyphRun,
+    TextData, TextDecoration, TextStyle,
+};
+use crate::raster::{
+    TextPaintPlan, first_solid_fill_color, plan_text_paint, run_own_color, run_style_for_cluster,
+    text_paint_diagnostics, tint_svg_current_color,
+};
 
 use super::SvgExportContext;
 use super::xml_util::{
@@ -44,70 +50,121 @@ impl<'a> SvgExportContext<'a> {
             return Ok(());
         }
 
-        let default_color = resolve_default_text_color(node, text);
-        let default_hex = color_hex_rgb(default_color);
-        let default_alpha = default_color.a.clamp(0.0, 1.0);
-
-        let mut text_attrs = BTreeMap::new();
-        text_attrs.insert("fill", default_hex.clone());
-        if (default_alpha - 1.0).abs() > 1e-4 {
-            text_attrs.insert("fill-opacity", fmt_f32(default_alpha));
+        let (doc, resolved) = (self.doc, self.resolved);
+        for diag in text_paint_diagnostics(doc, resolved, node) {
+            self.push_diagnostic_dedup(diag);
         }
-        text_attrs.insert("font-family", text.default_style.font.family.clone());
-        text_attrs.insert("font-size", fmt_f32(text.default_style.font_size));
-        text_attrs.insert("font-weight", text.default_style.font.weight.to_string());
-        text_attrs.insert("xml:space", "preserve".to_owned());
 
-        write_indent(out, depth)?;
-        write_tag(out, "text", &text_attrs, false)?;
-        if let Some(shaped) = shaped {
-            for run in &shaped.runs {
-                let mut tspan_attrs = BTreeMap::new();
-                tspan_attrs.insert("font-family", run.font_family.clone());
-                tspan_attrs.insert("font-size", fmt_f32(run.font_size));
-                tspan_attrs.insert("font-weight", run.font_weight.to_string());
-                if run.font_italic {
-                    tspan_attrs.insert("font-style", "italic".to_owned());
-                }
-                let run_color = run
-                    .glyphs
-                    .first()
-                    .and_then(|g| run_style_for_cluster(text, g.cluster as usize))
-                    .and_then(|s| s.color)
-                    .unwrap_or(default_color);
-                let run_hex = color_hex_rgb(run_color);
-                let run_alpha = run_color.a.clamp(0.0, 1.0);
-                if run_hex != default_hex {
-                    tspan_attrs.insert("fill", run_hex);
-                }
-                if (run_alpha - default_alpha).abs() > 1e-4 {
-                    tspan_attrs.insert("fill-opacity", fmt_f32(run_alpha));
-                }
-                let deco = run
-                    .glyphs
-                    .first()
-                    .and_then(|g| run_style_for_cluster(text, g.cluster as usize))
-                    .map_or(text.default_style.decoration, |s| s.decoration);
-                match deco {
-                    TextDecoration::Underline => {
-                        tspan_attrs.insert("text-decoration", "underline".to_owned());
-                    }
-                    TextDecoration::Strikethrough => {
-                        tspan_attrs.insert("text-decoration", "line-through".to_owned());
-                    }
-                    TextDecoration::None => {}
-                }
-                tspan_attrs.insert("x", fmt_f32(run.x));
-                tspan_attrs.insert("y", fmt_f32(run.line_y));
-                write_tag(out, "tspan", &tspan_attrs, false)?;
-                out.push_str(&escape_xml_text(&run.text))?;
-                out.push_str("</tspan>")?;
+        let content = match &shaped {
+            Some(shaped) => TextContent::Spans(
+                shaped
+                    .runs
+                    .iter()
+                    .map(|run| {
+                        let run_style = run
+                            .glyphs
+                            .first()
+                            .and_then(|g| run_style_for_cluster(text, g.cluster as usize));
+                        TextSpan {
+                            attrs: span_attrs(run, run_style.unwrap_or(&text.default_style)),
+                            own_color: run_own_color(doc, resolved, text, run_style),
+                            text: &run.text,
+                        }
+                    })
+                    .collect(),
+            ),
+            None => TextContent::Raw(&text.content),
+        };
+        let mut attrs = BTreeMap::new();
+        attrs.insert("font-family", text.default_style.font.family.clone());
+        attrs.insert("font-size", fmt_f32(text.default_style.font_size));
+        attrs.insert("font-weight", text.default_style.font.weight.to_string());
+        attrs.insert("xml:space", "preserve".to_owned());
+        let element = TextElement { attrs, content };
+
+        // Spans with their own colour are painted once, by the first plain layer.
+        let mut own_spans_pending = element.has_own_spans();
+        match plan_text_paint(doc, resolved, node) {
+            TextPaintPlan::Hidden => {}
+            TextPaintPlan::Solid(color) => {
+                let fill = LayerFill::solid(color);
+                element.write(&fill, OwnSpans::Paint, None, out, depth)?;
+                own_spans_pending = false;
             }
-        } else {
-            out.push_str(&escape_xml_text(&text.content))?;
+            TextPaintPlan::Layers(layers) => {
+                let metrics = shaped.as_ref().map(|s| (s.metrics.width, s.metrics.height));
+                let (text_w, text_h) = metrics.unwrap_or((w, h));
+                let pad = text.default_style.font_size.max(0.0);
+                let extent = (
+                    -pad,
+                    -pad,
+                    w.max(text_w) + 2.0 * pad,
+                    h.max(text_h) + 2.0 * pad,
+                );
+                for paint in layers {
+                    if needs_text_clip(&paint.kind) {
+                        self.emit_clipped_text_layer(
+                            node, &element, paint, w, h, extent, out, depth,
+                        )?;
+                        continue;
+                    }
+                    let Some((value, alpha)) =
+                        self.register_paint_server(paint, w, h, node.id.as_str())?
+                    else {
+                        continue;
+                    };
+                    let fill = LayerFill {
+                        value,
+                        alpha: alpha.unwrap_or(1.0),
+                    };
+                    let own = if own_spans_pending {
+                        OwnSpans::Paint
+                    } else {
+                        OwnSpans::Hide
+                    };
+                    let blend = self.blend_mode_to_css_with_diag(paint.blend_mode, &node.id);
+                    element.write(&fill, own, blend, out, depth)?;
+                    own_spans_pending = false;
+                }
+            }
         }
-        out.push_str("</text>\n")?;
+        if own_spans_pending {
+            element.write(&LayerFill::none(), OwnSpans::Paint, None, out, depth)?;
+        }
         Ok(())
+    }
+
+    /// Paints a fill with no SVG paint-server equivalent through a clip made of the glyphs.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_clipped_text_layer(
+        &mut self,
+        node: &NodeRecord,
+        element: &TextElement<'_>,
+        paint: &Paint,
+        w: f32,
+        h: f32,
+        extent: (f32, f32, f32, f32),
+        out: &mut BudgetedStringBuf<'a>,
+        depth: usize,
+    ) -> DesignResult<()> {
+        let clip_id = self.alloc_id("clip");
+        let mut clip_attrs = BTreeMap::new();
+        clip_attrs.insert("id", clip_id.clone());
+        self.defs.push_str("    ")?;
+        write_tag(&mut self.defs, "clipPath", &clip_attrs, false)?;
+        self.defs.push('\n')?;
+        let opaque = LayerFill::solid(ColorRgba::default());
+        element.write(&opaque, OwnSpans::Omit, None, &mut self.defs, 3)?;
+        self.defs.push_str("    </clipPath>\n")?;
+
+        let mut group_attrs = BTreeMap::new();
+        group_attrs.insert("clip-path", format!("url(#{clip_id})"));
+        write_indent(out, depth)?;
+        write_tag(out, "g", &group_attrs, false)?;
+        out.push('\n')?;
+        self.emit_paint_in_rect(node, extent, w, h, paint, out, depth + 1)?;
+        write_indent(out, depth)?;
+        out.push_str("</g>\n")
     }
 
     pub(super) fn emit_icon(
@@ -168,30 +225,142 @@ impl<'a> SvgExportContext<'a> {
     }
 }
 
-fn first_solid_fill_color(node: &NodeRecord) -> Option<ColorRgba> {
-    for fill in &node.fills {
-        if !fill.visible {
-            continue;
-        }
-        if let PaintKind::Solid { color, .. } = fill.kind {
-            let mut c = color;
-            c.a = (c.a * fill.opacity).clamp(0.0, 1.0);
-            return Some(c);
+/// How a layer treats spans that carry their own colour.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OwnSpans {
+    Paint,
+    Hide,
+    /// Leaves them out; a clip path ignores `fill="none"`.
+    Omit,
+}
+
+struct LayerFill {
+    value: String,
+    alpha: f32,
+}
+
+impl LayerFill {
+    fn solid(color: ColorRgba) -> Self {
+        Self {
+            value: color_hex_rgb(color),
+            alpha: color.a.clamp(0.0, 1.0),
         }
     }
-    None
+
+    fn none() -> Self {
+        Self {
+            value: "none".to_owned(),
+            alpha: 1.0,
+        }
+    }
 }
 
-fn resolve_default_text_color(node: &NodeRecord, text: &TextData) -> ColorRgba {
-    text.default_style
-        .color
-        .or_else(|| first_solid_fill_color(node))
-        .unwrap_or_default()
+struct TextSpan<'t> {
+    attrs: BTreeMap<&'static str, String>,
+    own_color: Option<ColorRgba>,
+    text: &'t str,
 }
 
-fn run_style_for_cluster(text: &TextData, cluster: usize) -> Option<&crate::ir::TextStyle> {
-    text.runs
-        .iter()
-        .rfind(|r| cluster >= r.start && cluster < r.end)
-        .map(|r| &r.style)
+enum TextContent<'t> {
+    Spans(Vec<TextSpan<'t>>),
+    /// Unshaped source text; span colours are not applied.
+    Raw(&'t str),
+}
+
+struct TextElement<'t> {
+    attrs: BTreeMap<&'static str, String>,
+    content: TextContent<'t>,
+}
+
+impl TextElement<'_> {
+    fn has_own_spans(&self) -> bool {
+        match &self.content {
+            TextContent::Spans(spans) => spans.iter().any(|span| span.own_color.is_some()),
+            TextContent::Raw(_) => false,
+        }
+    }
+
+    fn write(
+        &self,
+        fill: &LayerFill,
+        own_spans: OwnSpans,
+        blend: Option<&str>,
+        out: &mut BudgetedStringBuf<'_>,
+        depth: usize,
+    ) -> DesignResult<()> {
+        let mut attrs = self.attrs.clone();
+        attrs.insert("fill", fill.value.clone());
+        if (fill.alpha - 1.0).abs() > 1e-4 {
+            attrs.insert("fill-opacity", fmt_f32(fill.alpha));
+        }
+        if let Some(blend) = blend {
+            attrs.insert("style", format!("mix-blend-mode:{blend}"));
+        }
+        write_indent(out, depth)?;
+        write_tag(out, "text", &attrs, false)?;
+        match &self.content {
+            TextContent::Raw(content) => out.push_str(&escape_xml_text(content))?,
+            TextContent::Spans(spans) => {
+                for span in spans {
+                    let mut attrs = span.attrs.clone();
+                    match (span.own_color, own_spans) {
+                        (Some(_), OwnSpans::Omit) => continue,
+                        (Some(_), OwnSpans::Hide) => {
+                            attrs.insert("fill", "none".to_owned());
+                        }
+                        (Some(color), OwnSpans::Paint) => {
+                            let own = LayerFill::solid(color);
+                            if (own.alpha - fill.alpha).abs() > 1e-4 {
+                                attrs.insert("fill-opacity", fmt_f32(own.alpha));
+                            }
+                            if own.value != fill.value {
+                                attrs.insert("fill", own.value);
+                            }
+                        }
+                        (None, _) => {}
+                    }
+                    write_tag(out, "tspan", &attrs, false)?;
+                    out.push_str(&escape_xml_text(span.text))?;
+                    out.push_str("</tspan>")?;
+                }
+            }
+        }
+        out.push_str("</text>\n")
+    }
+}
+
+fn span_attrs(run: &ShapedGlyphRun, style: &TextStyle) -> BTreeMap<&'static str, String> {
+    let mut attrs = BTreeMap::new();
+    attrs.insert("font-family", run.font_family.clone());
+    attrs.insert("font-size", fmt_f32(run.font_size));
+    attrs.insert("font-weight", run.font_weight.to_string());
+    if run.font_italic {
+        attrs.insert("font-style", "italic".to_owned());
+    }
+    match style.decoration {
+        TextDecoration::Underline => {
+            attrs.insert("text-decoration", "underline".to_owned());
+        }
+        TextDecoration::Strikethrough => {
+            attrs.insert("text-decoration", "line-through".to_owned());
+        }
+        TextDecoration::None => {}
+    }
+    attrs.insert("x", fmt_f32(run.x));
+    attrs.insert("y", fmt_f32(run.line_y));
+    attrs
+}
+
+/// Mirrors the kinds `emit_filled_path_with_paint` draws through a clip instead of a paint server.
+fn needs_text_clip(kind: &PaintKind) -> bool {
+    match kind {
+        PaintKind::GradientAngular { .. } | PaintKind::GradientDiamond { .. } => true,
+        PaintKind::Image { scale_mode, .. } => *scale_mode != ImageScaleMode::Tile,
+        PaintKind::Video { poster_hash, .. } => poster_hash.is_some(),
+        PaintKind::Solid { .. }
+        | PaintKind::GradientLinear { .. }
+        | PaintKind::GradientRadial { .. }
+        | PaintKind::Pattern { .. }
+        | PaintKind::Custom { .. } => false,
+    }
 }

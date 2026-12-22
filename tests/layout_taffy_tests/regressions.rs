@@ -506,7 +506,15 @@ fn materialize_node_bindings_applies_styles_and_visual_bindings() {
     assert_approx(td.default_style.font_size, 22.0, "text.font_size");
     assert_eq!(td.default_style.line_height, LineHeight::Pixels(28.0));
     assert_eq!(td.default_style.letter_spacing, LetterSpacing::Pixels(0.5));
-    assert_eq!(td.default_style.color, Some(green));
+    assert_eq!(
+        td.default_style.color,
+        Some(red),
+        "a fill style must not replace the explicit colour"
+    );
+    assert!(matches!(
+        mat_text.fills[0].kind,
+        PaintKind::Solid { color, .. } if color == green
+    ));
     assert_eq!(td.default_style.text_case, TextCase::Upper);
     assert_eq!(td.default_style.decoration, TextDecoration::Underline);
     assert_eq!(td.default_style.opentype_features.get("tnum"), Some(&1));

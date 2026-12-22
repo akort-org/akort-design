@@ -42,13 +42,15 @@ use tiny_skia::FillRule;
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    AkDesignDocument, CapabilityDiagnostic, ColorRgba, NodeId, NodeRecord, OccurrenceId, PageMeta,
-    PaintKind, PositionedGlyph, PreparedRenderData, ResolvedView, RgbaImage, ShapedGlyphRun,
-    ShapedText, TextData, TextStyle, Transform2D,
+    AkDesignDocument, BlendMode, CapabilityDiagnostic, ColorRgba, NodeId, NodeRecord, OccurrenceId,
+    PageMeta, Paint, PaintKind, PositionedGlyph, PreparedRenderData, ResolvedView, RgbaImage,
+    ShapedGlyphRun, ShapedText, TextData, TextPaintSource, TextStyle, Transform2D, VariableValue,
+    node_text_paint_source,
 };
 use crate::layout::resolve_root_occurrence;
 use crate::limits::{DesignLimits, ReservationHandle};
 use crate::traits::{AssetLookup, IconResolver, TextShaper};
+use crate::variables::resolve::{normalize_token_key, resolve_alias_target};
 
 use display_list::DisplayList;
 
@@ -482,13 +484,19 @@ pub(crate) fn first_solid_fill_color(node: &NodeRecord) -> Option<ColorRgba> {
         if !fill.visible {
             continue;
         }
-        if let PaintKind::Solid { color, .. } = fill.kind {
-            let mut c = color;
-            c.a = (c.a * fill.opacity).clamp(0.0, 1.0);
-            return Some(c);
+        if let Some(color) = solid_color_with_opacity(fill) {
+            return Some(color);
         }
     }
     None
+}
+
+fn solid_color_with_opacity(paint: &Paint) -> Option<ColorRgba> {
+    let PaintKind::Solid { mut color, .. } = paint.kind else {
+        return None;
+    };
+    color.a = (color.a * paint.opacity).clamp(0.0, 1.0);
+    Some(color)
 }
 
 pub(crate) fn tint_svg_current_color(svg: &str, color: ColorRgba) -> String {
@@ -515,11 +523,120 @@ pub(crate) fn estimate_shaped_text_bytes(shaped: &ShapedText) -> usize {
     bytes
 }
 
-pub(crate) fn resolve_default_text_color(node: &NodeRecord, text: &TextData) -> ColorRgba {
-    text.default_style
-        .color
-        .or_else(|| first_solid_fill_color(node))
-        .unwrap_or_default()
+/// Paint every raster and SVG text path applies to glyphs without their own span colour.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum TextPaintPlan<'n> {
+    /// Fills exist but none is visible; the node paint draws nothing.
+    Hidden,
+    /// Colour with the paint opacity already multiplied in.
+    Solid(ColorRgba),
+    /// Visible fills, bottom to top, that need the full paint pipeline.
+    Layers(Vec<&'n Paint>),
+}
+
+/// Expects a node whose bindings and shared styles are already materialized.
+pub(crate) fn plan_text_paint<'n>(
+    doc: &AkDesignDocument,
+    resolved: &ResolvedView,
+    node: &'n NodeRecord,
+) -> TextPaintPlan<'n> {
+    let fills = match node_text_paint_source(node) {
+        TextPaintSource::Fills(paints) | TextPaintSource::FillStyle { paints, .. } => paints,
+        TextPaintSource::Color(color) | TextPaintSource::ColorWithToken { color, .. } => {
+            return TextPaintPlan::Solid(color);
+        }
+        // An unresolved token paints black; `text_paint_diagnostics` reports it.
+        TextPaintSource::FillToken(token) | TextPaintSource::ColorToken(token) => {
+            let color = text_token_color(doc, resolved, token).unwrap_or_default();
+            return TextPaintPlan::Solid(color);
+        }
+        TextPaintSource::StyleRef(_) | TextPaintSource::DefaultBlack => {
+            return TextPaintPlan::Solid(ColorRgba::default());
+        }
+    };
+    let visible: Vec<&Paint> = fills
+        .iter()
+        .filter(|paint| paint.visible && paint.opacity > 0.0)
+        .collect();
+    let plain_solid = match visible.as_slice() {
+        [] => return TextPaintPlan::Hidden,
+        [only] if matches!(only.blend_mode, BlendMode::Normal | BlendMode::PassThrough) => {
+            solid_color_with_opacity(only)
+        }
+        _ => None,
+    };
+    plain_solid.map_or(TextPaintPlan::Layers(visible), TextPaintPlan::Solid)
+}
+
+/// Colour a span paints itself with; `None` when it inherits the node paint, which includes a
+/// span whose colour equals the node's default style.
+pub(crate) fn run_own_color(
+    doc: &AkDesignDocument,
+    resolved: &ResolvedView,
+    text: &TextData,
+    run_style: Option<&TextStyle>,
+) -> Option<ColorRgba> {
+    let own = text_style_color(doc, resolved, run_style?)?;
+    (text_style_color(doc, resolved, &text.default_style) != Some(own)).then_some(own)
+}
+
+/// Reports every text colour token that neither the bindings nor the token table resolved.
+pub(crate) fn text_paint_diagnostics(
+    doc: &AkDesignDocument,
+    resolved: &ResolvedView,
+    node: &NodeRecord,
+) -> Vec<CapabilityDiagnostic> {
+    let node_token = match node_text_paint_source(node) {
+        TextPaintSource::FillToken(token) | TextPaintSource::ColorToken(token) => {
+            Some((token, "black"))
+        }
+        _ => None,
+    };
+    let run_tokens = node
+        .text
+        .iter()
+        .flat_map(|text| &text.runs)
+        .filter(|run| run.style.color.is_none())
+        .filter_map(|run| Some((run.style.color_token.as_deref()?, "the node paint")));
+    node_token
+        .into_iter()
+        .chain(run_tokens)
+        .filter(|(token, _)| text_token_color(doc, resolved, token).is_none())
+        .map(|(token, substitute)| CapabilityDiagnostic {
+            code: "UnresolvedTextColorToken".to_owned(),
+            node_id: Some(node.id.as_str().to_owned()),
+            message: format!(
+                "text color token `{token}` did not resolve to a color; painted with {substitute}"
+            ),
+        })
+        .collect()
+}
+
+fn text_style_color(
+    doc: &AkDesignDocument,
+    resolved: &ResolvedView,
+    style: &TextStyle,
+) -> Option<ColorRgba> {
+    style.color.or_else(|| {
+        let token = style.color_token.as_deref()?;
+        text_token_color(doc, resolved, token)
+    })
+}
+
+fn text_token_color(
+    doc: &AkDesignDocument,
+    resolved: &ResolvedView,
+    token: &str,
+) -> Option<ColorRgba> {
+    let values = &resolved.tokens.values;
+    let value = values.get(&normalize_token_key(token)).or_else(|| {
+        let (collection, name) = resolve_alias_target(doc, "", token).ok()?;
+        values.get(&format!("{collection}.{name}"))
+    })?;
+    match value {
+        VariableValue::Color(color) => Some(*color),
+        _ => None,
+    }
 }
 
 pub(crate) fn run_style_for_cluster(text: &TextData, cluster: usize) -> Option<&TextStyle> {

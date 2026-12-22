@@ -2,9 +2,10 @@ use std::collections::BTreeMap;
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    BlendMode, CompiledGeometry, FontFaceData, FontSpec, LetterSpacing, LineHeight, ListStyle,
-    Paint, PaintKind, PreservedFigData, TextAlign, TextAlignVertical, TextAutoResize, TextCase,
-    TextData, TextDecoration, TextRun, TextStyle, VariableType, WireGuid,
+    AkDesignDocument, ColorRgba, CompiledGeometry, FontFaceData, FontSpec, LetterSpacing,
+    LineHeight, ListStyle, NodeRecord, Paint, PaintKind, PreservedFigData, TextAlign,
+    TextAlignVertical, TextAutoResize, TextCase, TextData, TextDecoration, TextRun, TextStyle,
+    VariableType, WireGuid,
 };
 use crate::kiwi::schema_table::{KiwiSchema, KiwiValue, decode_message_exact_with_budget};
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
@@ -14,7 +15,7 @@ use super::derived_text::build_derived_text_from_shaped;
 
 use super::paints::{
     extract_raw_override_non_solid_paints, paint_from_kiwi, paint_to_kiwi,
-    remap_raw_paint_image_hash,
+    remap_raw_paint_image_hash, text_color_paint, text_default_paints,
 };
 use super::utf::{color_to_kiwi, utf8_offset_to_utf16, utf16_offset_to_utf8};
 use super::variables::make_variable_alias_data;
@@ -433,7 +434,32 @@ pub(super) fn emit_ot_features(
     }
 }
 
+fn solid_parts(paint: Option<&Paint>) -> Option<(ColorRgba, Option<&str>)> {
+    match &paint?.kind {
+        PaintKind::Solid { color, token_ref } => Some((*color, token_ref.as_deref())),
+        _ => None,
+    }
+}
+
+/// Whether a span paint repeats the node default, so the span can inherit it.
+fn same_text_paint(
+    span: (ColorRgba, Option<&str>),
+    default: (ColorRgba, Option<&str>),
+    resolve_var_guid: &dyn Fn(&str) -> Option<(WireGuid, VariableType)>,
+) -> bool {
+    match (span.1, default.1) {
+        (Some(a), Some(b)) => match (resolve_var_guid(a), resolve_var_guid(b)) {
+            (Some((a, _)), Some((b, _))) => a == b,
+            _ => a.strip_prefix(['$', '@']).unwrap_or(a) == b.strip_prefix(['$', '@']).unwrap_or(b),
+        },
+        (None, None) => span.0 == default.0,
+        _ => false,
+    }
+}
+
 pub(super) fn build_text_data_kiwi(
+    doc: &AkDesignDocument,
+    node: &NodeRecord,
     text: &TextData,
     schema: &KiwiSchema,
     resolve_var_guid: &dyn Fn(&str) -> Option<(WireGuid, VariableType)>,
@@ -507,6 +533,12 @@ pub(super) fn build_text_data_kiwi(
             }
         }
 
+        let default_paints = text_default_paints(doc, node)?;
+        let default_solid = solid_parts(default_paints.first());
+        let default_color = text
+            .default_style
+            .color
+            .or(default_solid.map(|(color, _)| color));
         let mut override_table = Vec::with_capacity(style_entries.len());
         for (sid, style, matched_orig_sid) in style_entries {
             let mut ov = BTreeMap::new();
@@ -533,20 +565,13 @@ pub(super) fn build_text_data_kiwi(
                     KiwiValue::enum_named(text_decoration_to_wire(style.decoration)),
                 );
             }
-            let solid_kiwi = style
-                .color
-                .map(|color| {
-                    let paint = Paint {
-                        visible: true,
-                        opacity: 1.0,
-                        blend_mode: BlendMode::Normal,
-                        kind: PaintKind::Solid {
-                            color,
-                            token_ref: style.color_token.clone(),
-                        },
-                    };
-                    paint_to_kiwi(&paint, schema, resolve_var_guid, sha256_to_wire)
-                })
+            let span_paint =
+                text_color_paint(doc, Some(node), style.color, style.color_token.as_deref())?;
+            let span_solid = solid_parts(span_paint.as_ref());
+            let span_color = span_solid.map(|(color, _)| color);
+            let solid_kiwi = span_paint
+                .as_ref()
+                .map(|paint| paint_to_kiwi(paint, schema, resolve_var_guid, sha256_to_wire))
                 .transpose()?;
             if let Some(orig_sid) = matched_orig_sid
                 && let Some(preserved_paints) = raw_non_solid_paints.get(&orig_sid)
@@ -559,7 +584,7 @@ pub(super) fn build_text_data_kiwi(
                         if *is_solid && !updated_solid {
                             updated_solid = true;
                             let mut preserved_solid = val.clone();
-                            if let Some(color) = style.color
+                            if let Some(color) = span_color
                                 && let KiwiValue::Object(pm) = &mut preserved_solid
                             {
                                 pm.insert("color".to_owned(), color_to_kiwi(color));
@@ -579,7 +604,7 @@ pub(super) fn build_text_data_kiwi(
                     }
                 } else {
                     if let Some(sk) = solid_kiwi
-                        && style.color != text.default_style.color
+                        && span_color != default_color
                     {
                         merged.push(sk);
                     }
@@ -590,7 +615,11 @@ pub(super) fn build_text_data_kiwi(
                 if !merged.is_empty() {
                     ov.insert("fillPaints".to_owned(), KiwiValue::Array(merged));
                 }
-            } else if let Some(sk) = solid_kiwi {
+            } else if let Some(sk) = solid_kiwi
+                && !span_solid
+                    .zip(default_solid)
+                    .is_some_and(|(span, default)| same_text_paint(span, default, resolve_var_guid))
+            {
                 ov.insert("fillPaints".to_owned(), KiwiValue::Array(vec![sk]));
             }
             emit_ot_features(&mut ov, &style.opentype_features, schema);
@@ -641,6 +670,8 @@ pub(super) fn build_text_data_kiwi(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn export_node_text_and_derived(
     nc: &mut BTreeMap<String, KiwiValue>,
+    doc: &AkDesignDocument,
+    node: &NodeRecord,
     text: &TextData,
     guid: WireGuid,
     text_shaping_unchanged: bool,
@@ -738,6 +769,8 @@ pub(super) fn export_node_text_and_derived(
     nc.insert(
         "textData".to_owned(),
         build_text_data_kiwi(
+            doc,
+            node,
             text,
             schema,
             resolve_var_guid,

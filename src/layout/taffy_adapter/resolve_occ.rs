@@ -1,14 +1,14 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
+use crate::ir::binding::{BindingField, effective_binding};
 use crate::ir::{
-    AkDesignDocument, BlendMode, ColorRgba, CornerRadii, NodeId, NodeRecord, OccurrenceId, Padding,
-    Paint, PaintKind, ResolvedStyleSnapshot, ResolvedView, Stroke, VariableValue,
+    AkDesignDocument, ColorRgba, NodeId, NodeRecord, OccurrenceId, Paint, PaintKind,
+    ResolvedStyleSnapshot, ResolvedView, Stroke,
 };
-use crate::scene::tree::{
-    is_fill_binding_field, is_opacity_binding_field, is_size_binding_field,
-    is_stroke_binding_field, is_stroke_style_key,
-};
+use crate::scene::tree::is_stroke_style_key;
+
+use super::apply_bindings::apply_node_value_bindings;
 
 #[derive(Debug, Clone)]
 pub struct ResolvedOccurrence<'a> {
@@ -173,37 +173,20 @@ fn first_visible_solid_color(paints: &[Paint]) -> Option<ColorRgba> {
     None
 }
 
-fn parse_indexed_suffix<'a>(key: &'a str, prefix: &str) -> Option<(usize, &'a str)> {
-    let rest = key.strip_prefix(prefix)?.strip_prefix('[')?;
-    let (idx_str, tail) = rest.split_once(']')?;
-    let idx = idx_str.parse::<usize>().ok()?;
-    Some((idx, tail))
-}
-
-fn apply_paint_color(paint: &mut Paint, color: ColorRgba) {
-    if let PaintKind::Solid { color: c, .. } = &mut paint.kind {
-        *c = color;
-    }
-}
-
-fn apply_paint_stop_color(paint: &mut Paint, stop_idx: usize, color: ColorRgba) {
-    match &mut paint.kind {
-        PaintKind::GradientLinear { stops, .. }
-        | PaintKind::GradientRadial { stops, .. }
-        | PaintKind::GradientAngular { stops, .. }
-        | PaintKind::GradientDiamond { stops, .. } => {
-            if let Some(stop) = stops.get_mut(stop_idx) {
-                stop.color = color;
-            }
-        }
-        _ => {}
-    }
+/// Shared styles must not replace a `color=` the author wrote on the node.
+fn has_explicit_text_color(node: &NodeRecord) -> bool {
+    node.text.as_ref().is_some_and(|text| {
+        text.default_style.color.is_some()
+            || text.default_style.color_token.is_some()
+            || effective_binding(&node.variable_bindings.fields, BindingField::TextColor).is_some()
+    })
 }
 
 fn apply_resolved_style_to_node(
     node: &mut Cow<'_, NodeRecord>,
     styles: &BTreeMap<String, ResolvedStyleSnapshot>,
     is_fallback: bool,
+    keep_text_color: bool,
 ) {
     if styles.is_empty() {
         return;
@@ -230,7 +213,8 @@ fn apply_resolved_style_to_node(
         });
     if let Some(snapshot) = fill_snapshot {
         node.to_mut().fills = snapshot.paints.clone();
-        if node.text.is_some()
+        if !keep_text_color
+            && node.text.is_some()
             && let Some(solid_color) = first_visible_solid_color(&snapshot.paints)
             && let Some(text) = &mut node.to_mut().text
         {
@@ -302,7 +286,7 @@ fn apply_resolved_style_to_node(
             }
             text.default_style.line_height = ts.line_height;
             text.default_style.letter_spacing = ts.letter_spacing;
-            if let Some(c) = ts.color {
+            if !keep_text_color && let Some(c) = ts.color {
                 text.default_style.color = Some(c);
             }
             text.default_style.text_case = ts.text_case;
@@ -314,216 +298,15 @@ fn apply_resolved_style_to_node(
     }
 }
 
-fn apply_color_value_binding(node: &mut Cow<'_, NodeRecord>, key: &str, color: ColorRgba) {
-    match key {
-        "text.color" | "color" => {
-            if node.text.is_some()
-                && let Some(text) = &mut node.to_mut().text
-            {
-                text.default_style.color = Some(color);
-            }
-        }
-        "fill" | "fills" | "fill.color" => {
-            if let Some(idx) = node
-                .fills
-                .iter()
-                .position(|p| matches!(p.kind, PaintKind::Solid { .. }))
-            {
-                apply_paint_color(&mut node.to_mut().fills[idx], color);
-            } else if node.fills.is_empty() {
-                node.to_mut().fills.push(Paint {
-                    visible: true,
-                    opacity: 1.0,
-                    blend_mode: BlendMode::Normal,
-                    kind: PaintKind::Solid {
-                        color,
-                        token_ref: None,
-                    },
-                });
-            }
-        }
-        "stroke" | "strokes" | "stroke.color" => {
-            if let Some(idx) = node
-                .strokes
-                .iter()
-                .position(|s| matches!(s.paint.kind, PaintKind::Solid { .. }))
-            {
-                apply_paint_color(&mut node.to_mut().strokes[idx].paint, color);
-            }
-        }
-        _ => {
-            if let Some((i, tail)) = parse_indexed_suffix(key, "fills")
-                && i < node.fills.len()
-            {
-                if tail == ".color" {
-                    apply_paint_color(&mut node.to_mut().fills[i], color);
-                } else if let Some((j, stop_tail)) = parse_indexed_suffix(tail, ".stops")
-                    && stop_tail == ".color"
-                {
-                    apply_paint_stop_color(&mut node.to_mut().fills[i], j, color);
-                }
-            } else if let Some((i, tail)) = parse_indexed_suffix(key, "strokes")
-                && i < node.strokes.len()
-            {
-                if tail == ".color" {
-                    apply_paint_color(&mut node.to_mut().strokes[i].paint, color);
-                } else if let Some((j, stop_tail)) = parse_indexed_suffix(tail, ".stops")
-                    && stop_tail == ".color"
-                {
-                    apply_paint_stop_color(&mut node.to_mut().strokes[i].paint, j, color);
-                }
-            } else if let Some((i, tail)) = parse_indexed_suffix(key, "text.runs")
-                && tail == ".color"
-                && node.text.as_ref().is_some_and(|t| i < t.runs.len())
-                && let Some(text) = &mut node.to_mut().text
-            {
-                text.runs[i].style.color = Some(color);
-            }
-        }
-    }
-}
-
-fn apply_node_value_bindings(
-    node: &mut Cow<'_, NodeRecord>,
-    props: &BTreeMap<String, VariableValue>,
-    is_fallback: bool,
-) {
-    // Apply shorthands before per-side/per-corner bindings regardless of BTreeMap key order.
-    if let Some(VariableValue::Float(v)) = props.get("padding")
-        && v.is_finite()
-        && node.auto_layout.is_some()
-        && let Some(al) = &mut node.to_mut().auto_layout
-    {
-        al.padding = Padding::uniform(v.max(0.0));
-    }
-    for key in ["corner_radius", "cornerRadius"] {
-        if let Some(VariableValue::Float(v)) = props.get(key)
-            && v.is_finite()
-        {
-            node.to_mut().corner_radii = CornerRadii::uniform(v.max(0.0));
-        }
-    }
-
-    for (key, value) in props {
-        if is_fallback
-            && (is_fill_binding_field(key)
-                || is_stroke_binding_field(key)
-                || is_opacity_binding_field(key)
-                || is_size_binding_field(key))
-            && !node.variable_bindings.fields.contains_key(key)
-        {
-            continue;
-        }
-        match value {
-            VariableValue::Float(v) => {
-                let v = *v;
-                if !v.is_finite() {
-                    continue;
-                }
-                match key.as_str() {
-                    "width" | "WIDTH" => node.to_mut().width = v.max(0.0),
-                    "height" | "HEIGHT" => node.to_mut().height = v.max(0.0),
-                    "min_width" | "minWidth" => node.to_mut().min_width = Some(v.max(0.0)),
-                    "max_width" | "maxWidth" => node.to_mut().max_width = Some(v.max(0.0)),
-                    "min_height" | "minHeight" => node.to_mut().min_height = Some(v.max(0.0)),
-                    "max_height" | "maxHeight" => node.to_mut().max_height = Some(v.max(0.0)),
-                    "gap" | "item_spacing" | "itemSpacing" => {
-                        if node.auto_layout.is_some()
-                            && let Some(al) = &mut node.to_mut().auto_layout
-                        {
-                            al.gap = v;
-                        }
-                    }
-                    "counter_axis_spacing" | "counterAxisSpacing" => {
-                        if node.auto_layout.is_some()
-                            && let Some(al) = &mut node.to_mut().auto_layout
-                        {
-                            al.counter_axis_spacing = Some(v);
-                        }
-                    }
-                    "padding.top" | "paddingTop" => {
-                        if node.auto_layout.is_some()
-                            && let Some(al) = &mut node.to_mut().auto_layout
-                        {
-                            al.padding.top = v.max(0.0);
-                        }
-                    }
-                    "padding.right" | "paddingRight" => {
-                        if node.auto_layout.is_some()
-                            && let Some(al) = &mut node.to_mut().auto_layout
-                        {
-                            al.padding.right = v.max(0.0);
-                        }
-                    }
-                    "padding.bottom" | "paddingBottom" => {
-                        if node.auto_layout.is_some()
-                            && let Some(al) = &mut node.to_mut().auto_layout
-                        {
-                            al.padding.bottom = v.max(0.0);
-                        }
-                    }
-                    "padding.left" | "paddingLeft" => {
-                        if node.auto_layout.is_some()
-                            && let Some(al) = &mut node.to_mut().auto_layout
-                        {
-                            al.padding.left = v.max(0.0);
-                        }
-                    }
-                    "corner_radius.top_left" | "topLeftRadius" => {
-                        node.to_mut().corner_radii.top_left = v.max(0.0);
-                    }
-                    "corner_radius.top_right" | "topRightRadius" => {
-                        node.to_mut().corner_radii.top_right = v.max(0.0);
-                    }
-                    "corner_radius.bottom_right" | "bottomRightRadius" => {
-                        node.to_mut().corner_radii.bottom_right = v.max(0.0);
-                    }
-                    "corner_radius.bottom_left" | "bottomLeftRadius" => {
-                        node.to_mut().corner_radii.bottom_left = v.max(0.0);
-                    }
-                    "text.font_size" | "font_size" | "fontSize" => {
-                        if v > 0.0
-                            && node.text.is_some()
-                            && let Some(text) = &mut node.to_mut().text
-                        {
-                            text.default_style.font_size = v;
-                        }
-                    }
-                    "opacity" | "OPACITY" => node.to_mut().opacity = v.clamp(0.0, 1.0),
-                    "stroke_weight" | "strokeWeight" if !node.strokes.is_empty() => {
-                        let weight = v.max(0.0);
-                        for stroke in &mut node.to_mut().strokes {
-                            stroke.weight = weight;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            VariableValue::Color(color) => apply_color_value_binding(node, key.as_str(), *color),
-            VariableValue::Boolean(b) if key == "visible" => {
-                node.to_mut().visible = *b;
-            }
-            VariableValue::String(s) => {
-                if matches!(key.as_str(), "text" | "text.content" | "characters")
-                    && node.text.is_some()
-                    && let Some(text) = &mut node.to_mut().text
-                {
-                    text.content = s.clone();
-                }
-            }
-            VariableValue::Boolean(_) | VariableValue::Alias { .. } => {}
-        }
-    }
-}
-
 fn apply_bindings_for_key(
     node: &mut Cow<'_, NodeRecord>,
     key: &OccurrenceId,
     resolved: &ResolvedView,
     is_fallback: bool,
+    keep_text_color: bool,
 ) {
     if let Some(styles) = resolved.bindings.resolved_styles.get(key) {
-        apply_resolved_style_to_node(node, styles, is_fallback);
+        apply_resolved_style_to_node(node, styles, is_fallback, keep_text_color);
     }
     if let Some(props) = resolved.bindings.node_values.get(key) {
         apply_node_value_bindings(node, props, is_fallback);
@@ -566,11 +349,13 @@ pub fn materialize_node_bindings<'a>(
         }
     }
 
+    // Read once from the source node: a colour written by a fallback pass is not an explicit one.
+    let keep_text_color = has_explicit_text_color(node);
     let mut out = Cow::Borrowed(node);
     for key in &fallback_keys {
-        apply_bindings_for_key(&mut out, key, resolved, true);
+        apply_bindings_for_key(&mut out, key, resolved, true, keep_text_color);
     }
-    apply_bindings_for_key(&mut out, occ_id, resolved, false);
+    apply_bindings_for_key(&mut out, occ_id, resolved, false, keep_text_color);
     out
 }
 
@@ -628,8 +413,8 @@ pub fn resolve_occurrence<'a>(
 mod tests {
     use super::*;
     use crate::ir::{
-        InstanceOverride, NodeKind, OverrideValue, PageMeta, SharedStyle, SharedStyleKind,
-        StrokeAlign,
+        BlendMode, InstanceOverride, NodeKind, OverrideValue, PageMeta, SharedStyle,
+        SharedStyleKind, StrokeAlign,
     };
     use crate::scene::expand_scene;
     use crate::variables::{resolve_document_bindings, resolve_view_bindings};

@@ -794,6 +794,7 @@ fn export_one_node(
 
     export_node_fills_strokes_effects(
         &mut nc,
+        doc,
         node,
         guid,
         is_invalidated,
@@ -816,6 +817,8 @@ fn export_one_node(
     if let Some(text) = &node.text {
         export_node_text_and_derived(
             &mut nc,
+            doc,
+            node,
             text,
             guid,
             text_shaping_unchanged,

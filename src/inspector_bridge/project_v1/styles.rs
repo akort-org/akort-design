@@ -1,5 +1,8 @@
+use std::borrow::Cow;
+
 use crate::ir::{
-    ColorRgba, CornerRadii, NodeId, NodeKind, NodeRecord, Padding, Paint, PaintKind, normalize_f64,
+    BindingField, ColorRgba, CornerRadii, NodeId, NodeKind, NodeRecord, Padding, Paint, PaintKind,
+    TextPaintSource, effective_binding, node_text_paint_source, normalize_f64, text_paint_source,
 };
 
 use super::Projector;
@@ -54,6 +57,21 @@ pub(super) fn flatten_fills(fills: &[Paint], tokens: &TokenTable) -> Option<Stri
         }
     }
     None
+}
+
+/// Applies a `bind fill $token` the way layout does: it recolours the first solid paint.
+fn bind_first_solid<'p>(paints: &'p [Paint], token: Option<&str>) -> Cow<'p, [Paint]> {
+    let Some(token) = token else {
+        return Cow::Borrowed(paints);
+    };
+    let mut bound = paints.to_vec();
+    if let Some(token_ref) = bound.iter_mut().find_map(|paint| match &mut paint.kind {
+        PaintKind::Solid { token_ref, .. } => Some(token_ref),
+        _ => None,
+    }) {
+        *token_ref = Some(token.to_owned());
+    }
+    Cow::Owned(bound)
 }
 
 pub(super) fn color_to_valid_hex(color: ColorRgba) -> Option<String> {
@@ -285,6 +303,87 @@ pub(super) fn is_valid_asset_path(asset: &str) -> bool {
 }
 
 impl<'a> Projector<'a> {
+    fn project_text_fill(
+        &mut self,
+        node: &NodeRecord,
+        source_node_id: &NodeId,
+        id: &str,
+    ) -> Option<String> {
+        let doc = self.doc;
+        // An instance fill override replaces the fill style and binding still stored on the node.
+        let overridden = doc
+            .nodes
+            .get(source_node_id)
+            .is_some_and(|raw| raw.fills != node.fills);
+        let source = if overridden {
+            node_text_paint_source(node)
+        } else {
+            text_paint_source(doc, node)
+        };
+        match source {
+            TextPaintSource::Fills(paints) | TextPaintSource::FillStyle { paints, .. } => {
+                let token =
+                    effective_binding(&node.variable_bindings.fields, BindingField::Fill(0))
+                        .filter(|_| !overridden);
+                self.project_text_paints(&bind_first_solid(paints, token), id)
+            }
+            TextPaintSource::FillToken(token) | TextPaintSource::ColorToken(token) => {
+                self.project_text_color(None, Some(token), id)
+            }
+            TextPaintSource::ColorWithToken { color, token } => {
+                self.project_text_color(Some(color), Some(token), id)
+            }
+            TextPaintSource::Color(color) => self.project_text_color(Some(color), None, id),
+            TextPaintSource::StyleRef(style_ref) => {
+                let name = style_ref.strip_prefix('@').unwrap_or(style_ref);
+                let style = doc
+                    .styles
+                    .get(name)
+                    .or_else(|| doc.styles.values().find(|style| style.name == name))
+                    .and_then(|style| style.text_style.as_ref())?;
+                self.project_text_color(style.color, style.color_token.as_deref(), id)
+            }
+            TextPaintSource::DefaultBlack => None,
+        }
+    }
+
+    fn project_text_paints(&mut self, paints: &[Paint], id: &str) -> Option<String> {
+        let fill = flatten_fills(paints, self.tokens);
+        let has_unsupported = paints.iter().any(|paint| {
+            paint.visible && paint.opacity > 0.0 && !matches!(paint.kind, PaintKind::Solid { .. })
+        });
+        if fill.is_none() && has_unsupported {
+            self.warnings.push(format!(
+                "text layer `{id}` has only non-solid fills, unsupported in v1; fill omitted"
+            ));
+        }
+        fill
+    }
+
+    fn project_text_color(
+        &mut self,
+        color: Option<ColorRgba>,
+        token: Option<&str>,
+        id: &str,
+    ) -> Option<String> {
+        if let Some(token) = token {
+            if let Some((key, alpha)) = self.tokens.lookup_color_with_alpha(token) {
+                return (alpha.is_finite() && alpha > 0.0).then(|| format!("${key}"));
+            }
+            let substitute = if color.is_some() {
+                "used its literal color"
+            } else {
+                "fill omitted"
+            };
+            self.warnings.push(format!(
+                "text layer `{id}` color token `{token}` is not in the token table; {substitute}"
+            ));
+        }
+        color
+            .filter(|c| c.a.is_finite() && c.a > 0.0)
+            .and_then(color_to_valid_hex)
+    }
+
     pub(super) fn resolve_valid_fallback_asset(
         &self,
         node: &NodeRecord,
@@ -351,26 +450,7 @@ impl<'a> Projector<'a> {
                         ));
                         DEFAULT_FONT_SIZE
                     };
-                    let fill = text_data
-                        .default_style
-                        .color_token
-                        .as_deref()
-                        .and_then(|tok| self.tokens.lookup_color_with_alpha(tok))
-                        .map(|(key, alpha)| {
-                            if alpha.is_finite() && alpha > 0.0 {
-                                Some(format!("${key}"))
-                            } else {
-                                None
-                            }
-                        })
-                        .unwrap_or_else(|| {
-                            text_data
-                                .default_style
-                                .color
-                                .filter(|c| c.a.is_finite() && c.a > 0.0)
-                                .and_then(color_to_valid_hex)
-                        })
-                        .or_else(|| flatten_fills(&node.fills, self.tokens));
+                    let fill = self.project_text_fill(node, source_node_id, &id);
                     LayerJson::Text {
                         id,
                         x,

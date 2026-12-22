@@ -431,13 +431,7 @@ impl<'a> Parser<'a> {
             "visible" => node.visible = self.expect_bool("visible")?,
             "locked" => node.locked = self.expect_bool("locked")?,
             "opacity" => {
-                if let TokenKind::TokenRef(tok) = &self.peek().kind {
-                    let tok = tok.clone();
-                    self.advance();
-                    node.variable_bindings
-                        .fields
-                        .insert("opacity".to_owned(), tok);
-                } else {
+                if !self.take_token_binding(node, "opacity") {
                     node.opacity = self.expect_f32("opacity")?;
                 }
             }
@@ -475,22 +469,18 @@ impl<'a> Parser<'a> {
                 }
             }
             "radius" => {
-                if let TokenKind::TokenRef(tok) = &self.peek().kind {
-                    let tok = tok.clone();
-                    self.advance();
-                    node.variable_bindings
-                        .fields
-                        .insert("corner_radii".to_owned(), tok);
-                } else if self.peek().kind == TokenKind::LBracket {
-                    let vals = self.parse_f32_array(4, "radius")?;
-                    node.corner_radii = CornerRadii {
-                        top_left: vals[0],
-                        top_right: vals[1],
-                        bottom_right: vals[2],
-                        bottom_left: vals[3],
+                if !self.take_token_binding(node, "corner_radii") {
+                    node.corner_radii = if self.peek().kind == TokenKind::LBracket {
+                        let vals = self.parse_f32_array(4, "radius")?;
+                        CornerRadii {
+                            top_left: vals[0],
+                            top_right: vals[1],
+                            bottom_right: vals[2],
+                            bottom_left: vals[3],
+                        }
+                    } else {
+                        CornerRadii::uniform(self.expect_f32("radius")?)
                     };
-                } else {
-                    node.corner_radii = CornerRadii::uniform(self.expect_f32("radius")?);
                 }
             }
             "corner-smoothing" => node.corner_smoothing = self.expect_f32("corner-smoothing")?,

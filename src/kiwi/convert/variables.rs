@@ -1,10 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::error::DesignResult;
+use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    AkDesignDocument, BlendMode, NodeId, NodeRecord, Paint, PaintKind, PreservedFigData,
+    AkDesignDocument, BindingField, BindingKeyTarget, NodeId, NodeRecord, PreservedFigData,
     SharedStyleKind, TextCase, TextDecoration, Transform2D, VariableMode, VariableType,
-    VariableValue, WireGuid,
+    VariableValue, WireGuid, binding_key, effective_binding, expand_shorthand_fields,
 };
 use crate::kiwi::schema_table::{KiwiSchema, KiwiValue};
 use crate::kiwi::stream::WireStoreReader;
@@ -15,7 +15,7 @@ use super::compile_pass::{
     PendingNodeEmissions, splice_all_records_for_guid, splice_primary_with_companions,
 };
 use super::component_props::export_component_props_and_overrides;
-use super::paints::{effect_to_kiwi, paint_to_kiwi};
+use super::paints::{effect_to_kiwi, paint_to_kiwi, text_color_paint};
 use super::raw_match::{collection_matches_raw_nc, style_matches_raw_nc, variable_matches_raw_nc};
 use super::text::{
     emit_ot_features, font_name_to_kiwi, letter_spacing_to_kiwi, line_height_to_kiwi,
@@ -66,60 +66,89 @@ pub(super) fn variable_field_to_ir(vf: &str) -> String {
     }
 }
 
-pub(super) fn ir_field_to_variable_field(field: &str) -> Option<&'static str> {
-    match field {
-        "corner_radius" | "cornerRadius" | "CORNER_RADIUS" => Some("CORNER_RADIUS"),
-        "top_left_radius" | "topLeftRadius" | "RECTANGLE_TOP_LEFT_CORNER_RADIUS" => {
-            Some("RECTANGLE_TOP_LEFT_CORNER_RADIUS")
+/// Wire `VariableField` of a binding; `None` for colours, which travel as paint `colorVar`.
+fn binding_wire_field(field: BindingField) -> Option<&'static str> {
+    Some(match field {
+        BindingField::Width => "WIDTH",
+        BindingField::Height => "HEIGHT",
+        BindingField::MinWidth => "MIN_WIDTH",
+        BindingField::MaxWidth => "MAX_WIDTH",
+        BindingField::MinHeight => "MIN_HEIGHT",
+        BindingField::MaxHeight => "MAX_HEIGHT",
+        BindingField::Gap => "STACK_SPACING",
+        BindingField::CounterAxisSpacing => "STACK_COUNTER_SPACING",
+        BindingField::GridRowGap => "GRID_ROW_GAP",
+        BindingField::GridColumnGap => "GRID_COLUMN_GAP",
+        BindingField::PaddingTop => "STACK_PADDING_TOP",
+        BindingField::PaddingRight => "STACK_PADDING_RIGHT",
+        BindingField::PaddingBottom => "STACK_PADDING_BOTTOM",
+        BindingField::PaddingLeft => "STACK_PADDING_LEFT",
+        BindingField::CornerRadiusTopLeft => "RECTANGLE_TOP_LEFT_CORNER_RADIUS",
+        BindingField::CornerRadiusTopRight => "RECTANGLE_TOP_RIGHT_CORNER_RADIUS",
+        BindingField::CornerRadiusBottomRight => "RECTANGLE_BOTTOM_RIGHT_CORNER_RADIUS",
+        BindingField::CornerRadiusBottomLeft => "RECTANGLE_BOTTOM_LEFT_CORNER_RADIUS",
+        BindingField::Opacity => "OPACITY",
+        BindingField::Visible => "VISIBLE",
+        BindingField::StrokeWeight => "STROKE_WEIGHT",
+        BindingField::BorderTopWeight => "BORDER_TOP_WEIGHT",
+        BindingField::BorderRightWeight => "BORDER_RIGHT_WEIGHT",
+        BindingField::BorderBottomWeight => "BORDER_BOTTOM_WEIGHT",
+        BindingField::BorderLeftWeight => "BORDER_LEFT_WEIGHT",
+        BindingField::FontSize => "FONT_SIZE",
+        BindingField::LineHeight => "LINE_HEIGHT",
+        BindingField::LetterSpacing => "LETTER_SPACING",
+        BindingField::ParagraphSpacing => "PARAGRAPH_SPACING",
+        BindingField::ParagraphIndent => "PARAGRAPH_INDENT",
+        BindingField::FontFamily => "FONT_FAMILY",
+        BindingField::FontStyle => "FONT_STYLE",
+        BindingField::TextContent => "TEXT_DATA",
+        BindingField::TextColor
+        | BindingField::TextRunColor(_)
+        | BindingField::Fill(_)
+        | BindingField::Stroke(_)
+        | BindingField::FillStop { .. }
+        | BindingField::StrokeStop { .. } => return None,
+    })
+}
+
+fn is_uniform_corner_key(key: &str) -> bool {
+    matches!(key, "corner_radius" | "cornerRadius" | "CORNER_RADIUS")
+}
+
+/// Wire field and token of every bound field, once each, in first-seen key order.
+fn binding_wire_entries(fields: &BTreeMap<String, String>) -> Vec<(&'static str, &str)> {
+    let mut seen = BTreeSet::new();
+    let mut entries = Vec::with_capacity(fields.len());
+    for key in fields.keys() {
+        if is_uniform_corner_key(key) {
+            // Among native aliases the last key wins, as in `effective_binding`.
+            if seen.insert("CORNER_RADIUS")
+                && let Some((_, token)) =
+                    fields.iter().rev().find(|(k, _)| is_uniform_corner_key(k))
+            {
+                entries.push(("CORNER_RADIUS", token.as_str()));
+            }
+            continue;
         }
-        "top_right_radius" | "topRightRadius" | "RECTANGLE_TOP_RIGHT_CORNER_RADIUS" => {
-            Some("RECTANGLE_TOP_RIGHT_CORNER_RADIUS")
+        let single;
+        let targets: &[BindingField] = match binding_key(key) {
+            Some(BindingKeyTarget::Field(field)) => {
+                single = [field];
+                &single
+            }
+            Some(_) => expand_shorthand_fields(key),
+            None => &[],
+        };
+        for &field in targets {
+            if let Some(wire) = binding_wire_field(field)
+                && seen.insert(wire)
+                && let Some(token) = effective_binding(fields, field)
+            {
+                entries.push((wire, token));
+            }
         }
-        "bottom_left_radius" | "bottomLeftRadius" | "RECTANGLE_BOTTOM_LEFT_CORNER_RADIUS" => {
-            Some("RECTANGLE_BOTTOM_LEFT_CORNER_RADIUS")
-        }
-        "bottom_right_radius" | "bottomRightRadius" | "RECTANGLE_BOTTOM_RIGHT_CORNER_RADIUS" => {
-            Some("RECTANGLE_BOTTOM_RIGHT_CORNER_RADIUS")
-        }
-        "stroke_weight" | "strokeWeight" | "STROKE_WEIGHT" => Some("STROKE_WEIGHT"),
-        "border_top_weight" | "borderTopWeight" | "BORDER_TOP_WEIGHT" => Some("BORDER_TOP_WEIGHT"),
-        "border_right_weight" | "borderRightWeight" | "BORDER_RIGHT_WEIGHT" => {
-            Some("BORDER_RIGHT_WEIGHT")
-        }
-        "border_bottom_weight" | "borderBottomWeight" | "BORDER_BOTTOM_WEIGHT" => {
-            Some("BORDER_BOTTOM_WEIGHT")
-        }
-        "border_left_weight" | "borderLeftWeight" | "BORDER_LEFT_WEIGHT" => {
-            Some("BORDER_LEFT_WEIGHT")
-        }
-        "gap" | "itemSpacing" | "STACK_SPACING" => Some("STACK_SPACING"),
-        "padding_left" | "paddingLeft" | "STACK_PADDING_LEFT" => Some("STACK_PADDING_LEFT"),
-        "padding_top" | "paddingTop" | "STACK_PADDING_TOP" => Some("STACK_PADDING_TOP"),
-        "padding_right" | "paddingRight" | "STACK_PADDING_RIGHT" => Some("STACK_PADDING_RIGHT"),
-        "padding_bottom" | "paddingBottom" | "STACK_PADDING_BOTTOM" => Some("STACK_PADDING_BOTTOM"),
-        "counter_axis_spacing" | "counterAxisSpacing" | "STACK_COUNTER_SPACING" => {
-            Some("STACK_COUNTER_SPACING")
-        }
-        "grid_row_gap" | "gridRowGap" | "GRID_ROW_GAP" => Some("GRID_ROW_GAP"),
-        "grid_column_gap" | "gridColumnGap" | "GRID_COLUMN_GAP" => Some("GRID_COLUMN_GAP"),
-        "text" | "TEXT_DATA" => Some("TEXT_DATA"),
-        "visible" | "VISIBLE" => Some("VISIBLE"),
-        "opacity" | "OPACITY" => Some("OPACITY"),
-        "width" | "WIDTH" => Some("WIDTH"),
-        "height" | "HEIGHT" => Some("HEIGHT"),
-        "min_width" | "minWidth" | "MIN_WIDTH" => Some("MIN_WIDTH"),
-        "max_width" | "maxWidth" | "MAX_WIDTH" => Some("MAX_WIDTH"),
-        "min_height" | "minHeight" | "MIN_HEIGHT" => Some("MIN_HEIGHT"),
-        "max_height" | "maxHeight" | "MAX_HEIGHT" => Some("MAX_HEIGHT"),
-        "font_size" | "fontSize" | "FONT_SIZE" => Some("FONT_SIZE"),
-        "letter_spacing" | "letterSpacing" | "LETTER_SPACING" => Some("LETTER_SPACING"),
-        "line_height" | "lineHeight" | "LINE_HEIGHT" => Some("LINE_HEIGHT"),
-        "font_family" | "fontFamily" | "FONT_FAMILY" => Some("FONT_FAMILY"),
-        "font_style" | "fontStyle" | "FONT_STYLE" => Some("FONT_STYLE"),
-        "paragraph_spacing" | "paragraphSpacing" | "PARAGRAPH_SPACING" => Some("PARAGRAPH_SPACING"),
-        "paragraph_indent" | "paragraphIndent" | "PARAGRAPH_INDENT" => Some("PARAGRAPH_INDENT"),
-        _ => None,
     }
+    entries
 }
 
 pub(super) fn extract_alias_guid(var_data: &KiwiValue) -> Option<WireGuid> {
@@ -301,12 +330,9 @@ pub(super) fn export_node_props_overrides_vars_styles(
     )?;
 
     if !node.variable_bindings.fields.is_empty() {
-        let entries: Vec<KiwiValue> = node
-            .variable_bindings
-            .fields
-            .iter()
-            .filter_map(|(field, tok)| {
-                let vf = ir_field_to_variable_field(field)?;
+        let entries: Vec<KiwiValue> = binding_wire_entries(&node.variable_bindings.fields)
+            .into_iter()
+            .filter_map(|(vf, tok)| {
                 let (vg, vtype) = resolve_var_guid(tok)?;
                 Some(kv_obj([
                     ("variableField", KiwiValue::enum_named(vf)),
@@ -465,7 +491,7 @@ pub(super) fn emit_internal_canvas_resources(
     emitted_guids: &mut BTreeSet<WireGuid>,
     budget: &RequestMemoryBudget,
     limits: &DesignLimits,
-) -> DesignResult<()> {
+) -> DesignResult<usize> {
     let (preserved, schema, ic_guid) = (ctx.preserved, ctx.schema, ctx.internal_canvas_guid);
 
     if let Some((p, _)) = preserved.zip(wire_reader)
@@ -675,17 +701,11 @@ pub(super) fn emit_internal_canvas_resources(
             s_nc.insert("fillPaints".to_owned(), KiwiValue::Array(kp));
         } else if style.kind == SharedStyleKind::Text
             && let Some(ts) = &style.text_style
-            && (ts.color.is_some() || ts.color_token.is_some())
+            && let Some(synth) =
+                text_color_paint(ctx.doc, None, ts.color, ts.color_token.as_deref()).map_err(
+                    |err| DesignError::Validation(format!("text style `{style_name}`: {err}")),
+                )?
         {
-            let synth = Paint {
-                visible: true,
-                opacity: 1.0,
-                blend_mode: BlendMode::Normal,
-                kind: PaintKind::Solid {
-                    color: ts.color.unwrap_or_default(),
-                    token_ref: ts.color_token.clone(),
-                },
-            };
             s_nc.insert(
                 "fillPaints".to_owned(),
                 KiwiValue::Array(vec![paint_to_kiwi(
@@ -738,5 +758,5 @@ pub(super) fn emit_internal_canvas_resources(
             limits,
         )?;
     }
-    Ok(())
+    Ok(internal_idx)
 }

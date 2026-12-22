@@ -7,7 +7,8 @@ use taffy::style::{
 use taffy::style_helpers::{TaffyAuto, auto, flex, length, line, max_content, span};
 
 use super::transforms::{
-    PRESERVED_WIDTH_TOLERANCE, clamp_if_allowed, combine_min_opt, sanitize_coord, sanitize_non_neg,
+    PRESERVED_WIDTH_TOLERANCE, clamp_if_allowed, combine_min_opt, hug_text_width, sanitize_coord,
+    sanitize_non_neg,
 };
 use super::{NodePlacement, ParentFlexContext, PreservedTextDims};
 use crate::error::{DesignError, DesignResult};
@@ -529,7 +530,7 @@ pub(super) fn measure_standalone_text(
             Ok((
                 placement
                     .forced_w
-                    .unwrap_or_else(|| sanitize_non_neg(metrics.width)),
+                    .unwrap_or_else(|| hug_text_width(metrics.width, max_w_clamp)),
                 placement
                     .forced_h
                     .unwrap_or_else(|| sanitize_non_neg(metrics.height)),

@@ -7,7 +7,8 @@ use crate::error::DesignResult;
 use crate::ir::{MaskKind, StrokeAlign, StrokeCap, StrokeJoin, Transform2D};
 use crate::limits::{MAX_AST_DEPTH, MemoryReservation, RequestMemoryBudget};
 use crate::raster::display_list::{
-    BgBlurSpec, BooleanExpr, BooleanId, DisplayList, EffectSource, PaintCmd, PathId, StrokeSpec,
+    BgBlurSpec, BooleanExpr, BooleanId, DisplayList, EffectSource, PaintCmd, PathData, PathId,
+    PathVerb, StrokeSpec,
 };
 use crate::raster::effects::{clamp_effect_sigma, scaled_effect_i64};
 
@@ -38,6 +39,16 @@ fn join(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
         a[2].max(b[2]),
         a[3].max(b[3]),
     ]
+}
+
+/// Directly constructed paths that start without `MoveTo` draw from the implicit `(0, 0)` origin,
+/// which is not present in `path.points` / `path.bounds`.
+fn path_local_bounds(path: &PathData) -> [f64; 4] {
+    let mut bounds = path.bounds.map(f64::from);
+    if !matches!(path.verbs.first(), Some(PathVerb::MoveTo)) {
+        bounds = join(bounds, [0.0; 4]);
+    }
+    bounds
 }
 
 impl Extent {
@@ -412,7 +423,7 @@ impl<'d> Scene<'d> {
         match self.dl.path(id) {
             None => Extent::Unknown,
             Some(path) if path.is_empty() => Extent::Empty,
-            Some(path) => Extent::mapped(transform, path.bounds.map(f64::from)),
+            Some(path) => Extent::mapped(transform, path_local_bounds(path)),
         }
     }
 
@@ -430,7 +441,7 @@ impl<'d> Scene<'d> {
         if base.is_empty() {
             return Extent::Empty;
         }
-        let mut local = base.bounds.map(f64::from);
+        let mut local = path_local_bounds(base);
         if spec.dashed_rrect.is_some() {
             // This outline runs half a weight beside the node box instead of along the path.
             let [w, h] = node_size.map(f64::from);

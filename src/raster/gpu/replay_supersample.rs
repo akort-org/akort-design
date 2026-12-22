@@ -445,4 +445,65 @@ mod tests {
         assert!(found[0].message.contains("MAX_GPU_TEXEL_OPS"), "{found:?}");
         assert_eq!(rig.budget.current_bytes(), 0);
     }
+
+    #[test]
+    fn tight_256mib_budget_retires_2x_before_1x_fallback_and_before_readback() {
+        const WASM_CAP: u64 = 256 * 1024 * 1024;
+        let Some(mut rig) = Rig::new("tight_256mib_budget_retires_2x") else {
+            return;
+        };
+        rig.budget = RequestMemoryBudget::new(64 * MIB);
+        let extra = rig.ctx.vram_budget().limit_bytes().saturating_sub(WASM_CAP);
+        let _pin = rig.ctx.vram_budget().try_reserve(extra).unwrap();
+
+        // F245 case 1: 1200x900 with a full-frame isolated layer overflows 256 MiB at 2x,
+        // retires the 2x submission, trims the pool, and succeeds at 1x.
+        let dl_layer = list(|b| {
+            let rect = Rect::from_xywh(0.0, 0.0, 1200.0, 900.0).unwrap();
+            let path = b
+                .push_tiny_skia_path(&PathBuilder::from_rect(rect))
+                .unwrap();
+            b.push_cmd(PaintCmd::PushIsolatedLayer {
+                opacity: 0.5,
+                blend_mode: BlendMode::Normal,
+                layer_blur_radius: None,
+                bg_blurs: Vec::new(),
+                bounds_hint: Some([0.0, 0.0, 1200.0, 900.0]),
+            })
+            .unwrap();
+            b.push_cmd(fill(path)).unwrap();
+            b.push_cmd(PaintCmd::PopIsolatedLayer).unwrap();
+        });
+        let mut found = Vec::new();
+        let fallback = render_display_list_to_rgba_blocking(
+            rig.resources(),
+            &dl_layer,
+            target([1.0, 0.0, 0.0], 1.0, [1200, 900]),
+            &mut found,
+        );
+        assert_eq!(fallback.unwrap().0.len(), 1200 * 900 * 4);
+        assert!(
+            found.iter().any(|d| d.code == "GpuSupersampleFallback"),
+            "{found:?}"
+        );
+        rig.resources().pool.trim();
+
+        // F245 case 2: 1440x870 fits 256 MiB at 2x, retires and trims before readback staging.
+        found.clear();
+        let dl_plain = list(|b| {
+            let rect = Rect::from_xywh(0.0, 0.0, 1440.0, 870.0).unwrap();
+            let path = b
+                .push_tiny_skia_path(&PathBuilder::from_rect(rect))
+                .unwrap();
+            b.push_cmd(fill(path)).unwrap();
+        });
+        let readback = render_display_list_to_rgba_blocking(
+            rig.resources(),
+            &dl_plain,
+            target([1.0, 0.0, 0.0], 1.0, [1440, 870]),
+            &mut found,
+        );
+        assert_eq!(readback.unwrap().0.len(), 1440 * 870 * 4);
+        assert!(found.is_empty(), "{found:?}");
+    }
 }

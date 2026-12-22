@@ -127,6 +127,28 @@ pub(super) fn wait_for_submission(
         .map_err(|error| DesignError::Render(format!("waiting for the GPU failed: {error}")))
 }
 
+/// Awaits retirement of every submission queued so far and its `on_submitted_work_done` callbacks.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) async fn wait_for_submitted_work_async(ctx: &GpuContext) -> DesignResult<()> {
+    wait_for_submission(ctx, None)
+}
+
+/// Awaits retirement of every submission queued so far so pools and upload charges can be reclaimed.
+#[cfg(target_arch = "wasm32")]
+pub(super) async fn wait_for_submitted_work_async(ctx: &GpuContext) -> DesignResult<()> {
+    ensure_healthy(ctx)?;
+    let target_epoch = ctx.submissions().submitted();
+    let signal = MapSignal::default();
+    let done = signal.clone();
+    let submissions = ctx.submissions().clone();
+    ctx.queue.on_submitted_work_done(move || {
+        submissions.retire(target_epoch);
+        done.complete(Ok(()));
+    });
+    let _ = signal.await;
+    ensure_healthy(ctx)
+}
+
 #[derive(Debug, Default)]
 struct MapState {
     result: Option<MapResult>,

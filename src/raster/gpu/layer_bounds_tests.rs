@@ -468,6 +468,37 @@ mod pass {
         // The wedge's miter spike proves that the outlines leave their paths by far more than a weight.
         assert!(checked >= 270 && farthest > 60.0, "{checked}, {farthest}");
     }
+
+    #[test]
+    fn implicit_origin_without_leading_move_to_is_included_in_bounds() {
+        use crate::raster::display_list::PathVerb;
+
+        let points = vec![[100.0, 100.0], [120.0, 100.0], [120.0, 120.0]];
+        let path = PathData {
+            verbs: vec![
+                PathVerb::LineTo,
+                PathVerb::LineTo,
+                PathVerb::LineTo,
+                PathVerb::Close,
+            ],
+            bounds: PathData::compute_bounds(&points),
+            points,
+        };
+        assert_eq!(path.bounds, [100.0, 100.0, 120.0, 120.0]);
+        let dl = list(|b| {
+            let id = b.push_path(path).unwrap();
+            b.push_cmd(plain(None)).unwrap();
+            b.push_cmd(fill(id)).unwrap();
+            b.push_cmd(POP).unwrap();
+        });
+        let bounds = derive_at(&dl, IDENTITY, 1.0)
+            .get(0)
+            .expect("derived bounds for implicit-origin path");
+        assert!(
+            bounds[0] <= 0.0 && bounds[1] <= 0.0 && bounds[2] >= 120.0 && bounds[3] >= 120.0,
+            "implicit origin (0, 0) was clipped: {bounds:?}"
+        );
+    }
 }
 
 /// Pixel-aligned 8x8 nodes, each in an isolated layer of its own.

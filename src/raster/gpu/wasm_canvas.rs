@@ -15,7 +15,7 @@ use super::pack::{ByteWriter, COMPOSITE_MODE_PRESENT, CompositeUniform};
 use super::pipelines::GpuPipelines;
 use super::replay::{
     GpuReplayResources, GpuReplayTarget, render_display_list_to_rgba_async,
-    render_display_list_to_texture,
+    render_display_list_to_texture_async,
 };
 use crate::assets::WorkspaceAssetStore;
 use crate::engine::{
@@ -548,12 +548,13 @@ impl WasmGpuRenderer {
         let mut diagnostics = self.adapter_diagnostics();
         let resources = self.resources(&mut frame.caches, &scene);
         let outcome = run_with_error_scopes(&self.ctx, async {
-            let image = render_display_list_to_texture(
+            let image = render_display_list_to_texture_async(
                 resources,
                 &scene.list,
                 scene.target,
                 &mut diagnostics,
-            )?;
+            )
+            .await?;
             self.present(&image, &scene, &mut diagnostics)
         })
         .await;

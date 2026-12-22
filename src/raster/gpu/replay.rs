@@ -6,9 +6,7 @@ use super::device::{GpuContext, PooledTexture, TexturePool};
 use super::images::GpuImageCache;
 use super::layer_bounds::LayerBounds;
 use super::pipelines::GpuPipelines;
-use super::readback::readback_texture_rgba_async;
-#[cfg(not(target_arch = "wasm32"))]
-use super::readback::wait_for_submission;
+use super::readback::{readback_texture_rgba_async, wait_for_submitted_work_async};
 use super::replay_draw::{self, BooleanStroke, DrawPaint, DrawState, PathStroke};
 use super::replay_effects::{self, IsolatedLayer, LayerStack, MaskGroup, PassThroughLayer, Shadow};
 use super::replay_state::{GpuReplayInputs, GpuReplaySession};
@@ -416,8 +414,9 @@ fn replay_once(
     replayer.replay(supersample.then_some(target.target_size))
 }
 
-/// Renders into a premultiplied `Rgba8Unorm` texture of the target size, supersampled 2x where the CPU would be, and adds the recorded and the replay diagnostics without duplicates.
-pub fn render_display_list_to_texture(
+/// Renders into a premultiplied `Rgba8Unorm` texture of the target size, supersampled 2x where the
+/// CPU would be, and adds the recorded and the replay diagnostics without duplicates.
+pub async fn render_display_list_to_texture_async(
     mut resources: GpuReplayResources<'_>,
     dl: &DisplayList,
     target: GpuReplayTarget,
@@ -446,8 +445,7 @@ pub fn render_display_list_to_texture(
                 Err(DesignError::LimitExceeded { limit, actual, max }) => {
                     diagnostics.truncate(kept);
                     // Submissions in flight still hold host budget and VRAM that the retry needs.
-                    #[cfg(not(target_arch = "wasm32"))]
-                    wait_for_submission(ctx, None)?;
+                    wait_for_submitted_work_async(ctx).await?;
                     resources.pool.trim();
                     (limit, actual, max)
                 }
@@ -466,6 +464,21 @@ pub fn render_display_list_to_texture(
     replay_once(&mut resources, dl, target, false, diagnostics)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub fn render_display_list_to_texture(
+    resources: GpuReplayResources<'_>,
+    dl: &DisplayList,
+    target: GpuReplayTarget,
+    diagnostics: &mut Vec<CapabilityDiagnostic>,
+) -> DesignResult<PooledTexture> {
+    futures_executor::block_on(render_display_list_to_texture_async(
+        resources,
+        dl,
+        target,
+        diagnostics,
+    ))
+}
+
 /// Straight-alpha RGBA rows without padding; the reservation covers the returned bytes.
 pub async fn render_display_list_to_rgba_async(
     resources: GpuReplayResources<'_>,
@@ -478,10 +491,9 @@ pub async fn render_display_list_to_rgba_async(
         pool: &mut *pool,
         ..resources
     };
-    let texture = render_display_list_to_texture(resources, dl, target, diagnostics)?;
-    // Uploads still in flight stay charged to the host budget that the readback needs.
-    #[cfg(not(target_arch = "wasm32"))]
-    wait_for_submission(ctx, None)?;
+    let texture = render_display_list_to_texture_async(resources, dl, target, diagnostics).await?;
+    // Uploads and idle textures still in flight stay charged until their submission retires.
+    wait_for_submitted_work_async(ctx).await?;
     // Idle textures stay charged and could leave no room for the staging buffer.
     pool.trim();
     let [width, height] = target.target_size;

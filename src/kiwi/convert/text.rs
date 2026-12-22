@@ -50,7 +50,8 @@ pub(super) fn infer_font_weight_and_italic(style: &str) -> (u16, bool) {
 }
 
 pub(super) fn synthesize_font_style(font: &FontSpec) -> String {
-    if !font.style.is_empty() {
+    let default_regular = font.style.eq_ignore_ascii_case("regular");
+    if !font.style.is_empty() && !(default_regular && (font.weight != 400 || font.italic)) {
         return font.style.clone();
     }
     let base = match font.weight {

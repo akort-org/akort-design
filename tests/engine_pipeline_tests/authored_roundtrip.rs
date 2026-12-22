@@ -933,3 +933,32 @@ fn variant_chosen_from_outside_combines_with_a_size_override() {
     assert_eq!(sizes(&boxes, "One"), [[126.0, 96.0]]);
     assert_eq!(sizes(&boxes, "Plain"), [[76.0, 24.0]]);
 }
+
+#[test]
+fn overridden_instance_text_keeps_shared_style_font_weight_on_roundtrip() {
+    let source = r##"
+design "TextWeightRoundtrip" version=1 {
+  styles {
+    text "title-sm" font="Inter" weight=600 size=13 line-height=18
+    text "italic-md" font="Inter" weight=500 italic=true size=14 line-height=20
+  }
+  component "RepoCard" id="card" w=260 h=hug layout=column gap=4 p=12 fill=#ffffff {
+    text "akort" id="card.name" color=#111827 auto-resize=width-and-height text-style=@title-sm
+    text "default" id="card.sub" color=#4b5563 auto-resize=width-and-height text-style=@italic-md
+  }
+  artboard "Screen" id="screen" w=320 h=180 fill=#f8fafc layout=column gap=8 p=16 {
+    instance "DefaultCard" id="inst.default" component="card"
+    instance "OverriddenCard" id="inst.override" component="card" {
+      override "card.name" text="akort-design"
+      override "card.sub" text="custom italic weight"
+    }
+  }
+}
+"##;
+    let ws = Workspace::single(source);
+    ws.assert_parity(
+        "doc.akdesign",
+        "screen",
+        &["DefaultCard", "OverriddenCard", "akort", "default"],
+    );
+}

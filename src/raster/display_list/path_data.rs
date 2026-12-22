@@ -72,6 +72,19 @@ impl PathData {
             )
     }
 
+    /// Allocated heap by capacity; `None` on overflow.
+    pub fn heap_bytes(&self) -> Option<usize> {
+        let verbs = self
+            .verbs
+            .capacity()
+            .checked_mul(std::mem::size_of::<PathVerb>())?;
+        let points = self
+            .points
+            .capacity()
+            .checked_mul(std::mem::size_of::<[f32; 2]>())?;
+        verbs.checked_add(points)
+    }
+
     pub fn compute_bounds(points: &[[f32; 2]]) -> [f32; 4] {
         let mut min_x = f32::INFINITY;
         let mut min_y = f32::INFINITY;

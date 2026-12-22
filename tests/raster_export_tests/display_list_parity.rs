@@ -1,18 +1,29 @@
+use std::collections::BTreeMap;
 use std::mem::size_of;
+use std::sync::OnceLock;
 
 use akort_design::error::DesignError;
 use akort_design::ir::{
-    AkDesignDocument, LayoutBox, NodeId, NodeKind, OccurrenceId, PageMeta, ResolvedView, RgbaImage,
-    Stroke, StrokeAlign, VectorData,
+    AkDesignDocument, BlendMode, BooleanOp, CapabilityDiagnostic, ColorRgba, CornerRadii,
+    LayoutBox, NodeId, NodeKind, NodeRecord, OccurrenceId, PageMeta, ResolvedView, RgbaImage,
+    Stroke, StrokeAlign, Transform2D, VectorData,
 };
-use akort_design::raster::display_list::{PaintCmd, PathData, PathVerb};
+use akort_design::raster::display_list::{
+    BgBlurSpec, BooleanExpr, DisplayList, DisplayListBuilder, PackedGradientStop, PaintCmd,
+    PathData, PathFillRule, PathVerb,
+};
 use akort_design::raster::{
     RasterOptions, RasterOutput, Rasterizer, RenderBackend, RequestMemoryBudget,
     ResolvedRenderBackend, encode_rgba_png_deterministic_budgeted,
 };
 use akort_design::traits::IconResolver;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 
-use crate::common::{MockAssets, MockIcons, MockTextShaper, make_node, pixel_at, solid_paint};
+use crate::common::{
+    MockAssets, MockIcons, MockTextShaper, make_node, make_solid_png, pixel_at, render_svg_to_rgba,
+    solid_paint,
+};
 
 const PAGE: &str = "page";
 const BOARD: &str = "board";
@@ -20,6 +31,12 @@ const BUDGET_FALLBACK: &str = "SupersampleBudgetFallback";
 const GPU_FALLBACK: &str = "GpuFallbackToCpu";
 const FONT_FALLBACK: &str = "SvgIconFontFallback";
 const MISSING_GLYPH: &str = "SvgIconMissingGlyph";
+const IMAGE_UNSUPPORTED: &str = "SvgIconImageUnsupported";
+const IMAGE_COLOR: [u8; 4] = [10, 200, 90, 255];
+const NESTED_GROUPS: usize = 18;
+const RED: [u8; 4] = [255, 0, 0, 255];
+const BLUE: [u8; 4] = [0, 0, 255, 255];
+const CLEAR: [u8; 4] = [0; 4];
 
 fn diag_count(out: &RasterOutput, code: &str) -> usize {
     out.diagnostics.iter().filter(|d| d.code == code).count()
@@ -74,9 +91,12 @@ fn display_list_budget_is_released_before_png_encoding() {
     let canvas = EDGE * EDGE * 4;
     let ir_min = NODES * CMDS_PER_NODE * size_of::<PaintCmd>();
     let png_peak = png_peak_bytes(&out.image);
-    // A rect path charges PathData + 5 verbs + 4 points; the single 2x band charges 4x the canvas.
+    // Rect paths own 5 verbs + 4 points, arenas over-allocate by up to 1/8 + 16 slots, and the 2x band is 4x the canvas.
+    let spare_slots = |len: usize| len / 8 + 16;
     let rect_path = size_of::<PathData>() + 5 * size_of::<PathVerb>() + 4 * size_of::<[f32; 2]>();
-    let slack = NODES * rect_path + 4 * canvas;
+    let growth = spare_slots(NODES * CMDS_PER_NODE) * size_of::<PaintCmd>()
+        + spare_slots(NODES) * size_of::<PathData>();
+    let slack = NODES * rect_path + growth + 4 * canvas;
     assert!(ir_min > 8 * canvas, "IR must dwarf the canvas: {ir_min}");
     assert!(slack < png_peak, "no margin: slack {slack}, png {png_peak}");
 
@@ -189,10 +209,7 @@ fn forced_1x_budget(ample: &RgbaImage) -> RequestMemoryBudget {
 
 #[test]
 fn stroke_paths_agree_between_2x_and_forced_1x() {
-    const RED: [u8; 4] = [255, 0, 0, 255];
     const GREEN: [u8; 4] = [0, 255, 0, 255];
-    const BLUE: [u8; 4] = [0, 0, 255, 255];
-    const CLEAR: [u8; 4] = [0; 4];
 
     let at_2x = render_strokes(RenderBackend::Cpu, RequestMemoryBudget::default());
     assert_eq!((at_2x.image.width, at_2x.image.height), (2048, 64));
@@ -258,6 +275,91 @@ macro_rules! gradient_svg {
     };
 }
 
+fn image_svg(mime: &str, data: &[u8]) -> String {
+    let below = r#"<rect x="4" y="6" width="20" height="20" fill="red"/>"#;
+    let above = r#"<rect x="28" y="6" width="20" height="20" fill="blue"/>"#;
+    let href = format!("data:{mime};base64,{}", BASE64_STANDARD.encode(data));
+    let image = format!(r#"<image x="16" y="6" width="20" height="20" href="{href}"/>"#);
+    sized_svg(64, 32, &format!("{below}{image}{above}"))
+}
+
+fn sized_svg(width: usize, height: usize, body: &str) -> String {
+    format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}">{body}</svg>"#
+    )
+}
+
+fn build_generated_icons() -> BTreeMap<String, String> {
+    // Off-canvas, so it paints nothing, but crispEdges makes the recorder hand the whole icon to resvg.
+    const FORCE_RESVG: &str =
+        r#"<rect x="-9000" y="-9000" width="4" height="4" shape-rendering="crispEdges"/>"#;
+    const GIF_1X1: &[u8] = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\xff\x00\x00\x00\x00\x00\
+        \x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00\x3b";
+
+    let png = make_solid_png(4, 4, IMAGE_COLOR);
+    let idat = png
+        .windows(4)
+        .position(|tag| tag == b"IDAT")
+        .expect("png has an IDAT chunk");
+    let len_bytes: [u8; 4] = png[idat - 4..idat].try_into().expect("chunk length");
+    let payload = idat + 4..idat + 4 + u32::from_be_bytes(len_bytes) as usize;
+    let mut corrupt = png.clone();
+    corrupt[payload].fill(0xff);
+
+    let mut icons = BTreeMap::new();
+    for (name, mime, data) in [
+        ("image-png", "image/png", png.as_slice()),
+        ("image-gif", "image/gif", GIF_1X1),
+        ("image-truncated", "image/png", &png[..idat + 6]),
+        ("image-corrupt", "image/png", corrupt.as_slice()),
+        ("image-header", "image/png", &png[..12]),
+    ] {
+        icons.insert(name.to_owned(), image_svg(mime, data));
+    }
+
+    let nested = format!(
+        r#"{}<rect x="20" y="20" width="24" height="24" fill="red"/>{}"#,
+        r#"<g opacity="0.9">"#.repeat(NESTED_GROUPS),
+        "</g>".repeat(NESTED_GROUPS)
+    );
+    icons.insert("nested-opacity".to_owned(), sized_svg(64, 64, &nested));
+
+    let shapes = concat!(
+        r#"<rect x="20" y="18" width="44" height="46" fill="red"/>"#,
+        r#"<circle cx="38" cy="37" r="30" fill="blue"/>"#
+    );
+    let thin = |width: &str| {
+        format!(
+            r#"<path d="M4 4L60 60M80.5 58.25L2040 6" fill="none" stroke="crimson" stroke-width="{width}"/>"#
+        )
+    };
+    let thin_small = |width: &str| {
+        format!(
+            r#"<path d="M4 4L60 60M4.5 58.25L60 6" fill="none" stroke="crimson" stroke-width="{width}"/>"#
+        )
+    };
+    for (name, width, height, body) in [
+        ("shapes", 64, 64, shapes.to_owned()),
+        ("thin-0.5", STROKE_W, STROKE_H, thin("0.5")),
+        ("thin-1", STROKE_W, STROKE_H, thin("1")),
+        ("thin-0.5-small", 64, 64, thin_small("0.5")),
+        ("thin-1-small", 64, 64, thin_small("1")),
+    ] {
+        icons.insert(name.to_owned(), sized_svg(width, height, &body));
+        let verbatim = sized_svg(width, height, &format!("{body}{FORCE_RESVG}"));
+        icons.insert(format!("{name}-verbatim"), verbatim);
+    }
+    icons
+}
+
+fn generated_icon(name: &str) -> Option<&'static str> {
+    static ICONS: OnceLock<BTreeMap<String, String>> = OnceLock::new();
+    ICONS
+        .get_or_init(build_generated_icons)
+        .get(name)
+        .map(String::as_str)
+}
+
 struct SvgIcons;
 
 impl IconResolver for SvgIcons {
@@ -291,7 +393,7 @@ impl IconResolver for SvgIcons {
                 "</linearGradient>"
             ),
             "focal" => gradient_svg!(r#"<radialGradient id="g" fx="0.2">"#, "</radialGradient>"),
-            _ => return None,
+            _ => return generated_icon(name),
         })
     }
 
@@ -300,18 +402,39 @@ impl IconResolver for SvgIcons {
     }
 }
 
-fn render_icon(name: &str) -> RasterOutput {
+fn render_icon_scene(
+    name: &str,
+    [x, y, w, h]: [f32; 4],
+    board: Option<NodeRecord>,
+    budget: RequestMemoryBudget,
+) -> RasterOutput {
     let mut doc = AkDesignDocument::default();
-    let mut icon = make_node("icon", NodeKind::Icon, 0.0, 0.0, 64.0, 32.0);
+    let mut icon = make_node("icon", NodeKind::Icon, x, y, w, h);
     icon.icon_name = Some(name.to_owned());
+    let mut target = icon.id.clone();
+    if let Some(mut board) = board {
+        board.children = vec![icon.id.clone()];
+        target = board.id.clone();
+        doc.nodes.insert(board.id.clone(), board);
+    }
     doc.nodes.insert(icon.id.clone(), icon);
     let (shaper, assets) = (MockTextShaper::new(), MockAssets::new());
+    let opts = RasterOptions {
+        budget,
+        ..RasterOptions::default()
+    };
     let out = Rasterizer::new(&doc, &ResolvedView::default(), &assets, &shaper, &SvgIcons)
-        .render_node(&NodeId::new("icon"), &RasterOptions::default())
+        .render_node(&target, &opts)
         .expect("render svg icon");
-    assert_eq!((out.image.width, out.image.height), (64, 32), "{name}");
     assert_eq!(diag_count(&out, "UnknownIconName"), 0, "{name}");
     assert_eq!(diag_count(&out, "IconRenderFallback"), 0, "{name}");
+    out
+}
+
+fn render_icon(name: &str) -> RasterOutput {
+    let bounds = [0.0, 0.0, 64.0, 32.0];
+    let out = render_icon_scene(name, bounds, None, RequestMemoryBudget::default());
+    assert_eq!((out.image.width, out.image.height), (64, 32), "{name}");
     out
 }
 
@@ -454,4 +577,351 @@ fn gpu_backend_is_rejected_by_every_entry_point() {
     }
     assert_eq!(streamed, 0);
     assert_eq!(opts.budget.peak_bytes(), 0);
+}
+
+fn assert_near(label: &str, got: [u8; 4], want: [u8; 4]) {
+    let near = got.iter().zip(want).all(|(g, w)| g.abs_diff(w) <= 2);
+    assert!(near, "{label}: {got:?} != {want:?}");
+}
+
+fn assert_same_pixels(label: &str, got: &RgbaImage, want: &RgbaImage) {
+    assert_eq!(got.width, want.width, "{label}");
+    assert_eq!(got.pixels.len(), want.pixels.len(), "{label}");
+    let changed: Vec<u32> = (0_u32..)
+        .zip(
+            got.pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(want.pixels.as_chunks::<4>().0.iter()),
+        )
+        .filter(|(_, (g, w))| g != w)
+        .map(|(idx, _)| idx)
+        .collect();
+    if let Some(&first) = changed.first() {
+        let (x, y) = (first % got.width, first / got.width);
+        panic!(
+            "{label}: {} changed pixels, first at ({x},{y}): {:?} != {:?}",
+            changed.len(),
+            pixel_at(got, x, y),
+            pixel_at(want, x, y)
+        );
+    }
+}
+
+/// Independent of the crate under test: resvg at 2x plus a local rounded 2x2 box downsample.
+fn direct_resvg_2x(svg: &str, background: tiny_skia::Color) -> RgbaImage {
+    let tree = usvg::Tree::from_str(svg, &usvg::Options::default()).expect("valid usvg tree");
+    let size = tree.size().to_int_size();
+    let (width, height) = (size.width(), size.height());
+    let mut hi = tiny_skia::Pixmap::new(width * 2, height * 2).expect("2x pixmap");
+    hi.fill(background);
+    let scale = tiny_skia::Transform::from_scale(2.0, 2.0);
+    resvg::render(&tree, scale, &mut hi.as_mut());
+    let mut lo = tiny_skia::Pixmap::new(width, height).expect("1x pixmap");
+    for y in 0..height {
+        for x in 0..width {
+            let quad = [(0, 0), (1, 0), (0, 1), (1, 1)]
+                .map(|(dx, dy)| hi.pixel(x * 2 + dx, y * 2 + dy).expect("2x pixel"));
+            let mean = |channel: fn(tiny_skia::PremultipliedColorU8) -> u8| -> u8 {
+                let sum: u16 = quad.iter().map(|&p| u16::from(channel(p))).sum();
+                ((sum + 2) / 4) as u8
+            };
+            let a = mean(|p| p.alpha());
+            let (r, g, b) = (mean(|p| p.red()), mean(|p| p.green()), mean(|p| p.blue()));
+            let px = tiny_skia::PremultipliedColorU8::from_rgba(r.min(a), g.min(a), b.min(a), a);
+            lo.pixels_mut()[(y * width + x) as usize] = px.expect("premultiplied mean");
+        }
+    }
+    RgbaImage {
+        width,
+        height,
+        pixels: lo.take_demultiplied(),
+        budget_guard: akort_design::limits::ReservationHandle::default(),
+    }
+}
+
+#[test]
+fn svg_icon_embedded_png_is_drawn_in_z_order() {
+    let out = render_icon("image-png");
+    assert_eq!(diag_count(&out, IMAGE_UNSUPPORTED), 0);
+    for (label, x, want) in [
+        ("rect below only", 8, RED),
+        ("image over the rect below", 20, IMAGE_COLOR),
+        ("image only", 26, IMAGE_COLOR),
+        ("rect above over the image", 32, BLUE),
+        ("rect above only", 44, BLUE),
+        ("outside", 56, CLEAR),
+    ] {
+        assert_near(label, pixel_at(&out.image, x, 16), want);
+    }
+}
+
+#[test]
+fn svg_icon_undrawable_images_are_reported() {
+    for kind in ["gif", "truncated", "corrupt", "header"] {
+        let name = format!("image-{kind}");
+        let out = render_icon(&name);
+        let reported = diag_count(&out, IMAGE_UNSUPPORTED);
+        assert_eq!(reported, 1, "{name}: {:?}", out.diagnostics);
+        for (label, x, want) in [
+            ("rect below", 8, RED),
+            ("rect below under the missing image", 20, RED),
+            ("missing image", 26, CLEAR),
+            ("rect above", 32, BLUE),
+        ] {
+            let got = pixel_at(&out.image, x, 16);
+            assert_near(&format!("{name} {label}"), got, want);
+        }
+    }
+}
+
+fn with_slack<T>(items: impl IntoIterator<Item = T>) -> Vec<T> {
+    let mut out = Vec::with_capacity(50);
+    out.extend(items);
+    out
+}
+
+fn slack_string(text: &str) -> String {
+    let mut out = String::with_capacity(200);
+    out.push_str(text);
+    out
+}
+
+fn vec_bytes<T>(items: &Vec<T>) -> usize {
+    items.capacity() * size_of::<T>()
+}
+
+fn expr_heap_bytes(expr: &BooleanExpr) -> usize {
+    match expr {
+        BooleanExpr::Leaf { .. } => 0,
+        BooleanExpr::Combine { children, .. } => {
+            vec_bytes(children) + children.iter().map(expr_heap_bytes).sum::<usize>()
+        }
+    }
+}
+
+fn cmd_heap_bytes(cmd: &PaintCmd) -> usize {
+    match cmd {
+        PaintCmd::PushIsolatedLayer { bg_blurs, .. } => vec_bytes(bg_blurs),
+        PaintCmd::DrawSvgIcon { tinted_svg, .. } => tinted_svg.capacity(),
+        _ => 0,
+    }
+}
+
+fn allocated_bytes(dl: &DisplayList) -> usize {
+    let mut total = vec_bytes(&dl.paths)
+        + vec_bytes(&dl.gradient_stops)
+        + vec_bytes(&dl.booleans)
+        + vec_bytes(&dl.commands)
+        + vec_bytes(&dl.diagnostics);
+    for path in &dl.paths {
+        total += vec_bytes(&path.verbs) + vec_bytes(&path.points);
+    }
+    for diag in &dl.diagnostics {
+        total += diag.code.capacity() + diag.message.capacity();
+        total += diag.node_id.as_ref().map_or(0, String::capacity);
+    }
+    total += dl.booleans.iter().map(expr_heap_bytes).sum::<usize>();
+    total + dl.commands.iter().map(cmd_heap_bytes).sum::<usize>()
+}
+
+#[test]
+fn display_list_reservation_covers_allocated_capacity() {
+    const SUBTREES: usize = 1_364;
+    let identity = Transform2D::identity();
+    let color = ColorRgba::new(1.0, 0.0, 0.0, 1.0);
+
+    let budget = RequestMemoryBudget::default();
+    let mut builder =
+        DisplayListBuilder::new([0.0, 0.0, 8.0, 8.0], None, budget.clone()).expect("builder");
+    let line = PathData {
+        verbs: with_slack([PathVerb::MoveTo, PathVerb::LineTo]),
+        points: with_slack([[0.0, 0.0], [8.0, 8.0]]),
+        bounds: [0.0, 0.0, 8.0, 8.0],
+    };
+    let path = builder.push_path(line).expect("path");
+    let stops = [0.0, 1.0].map(|position| PackedGradientStop { position, color });
+    builder.push_stops(with_slack(stops)).expect("stops");
+    let leaf = || BooleanExpr::Leaf {
+        path,
+        fill_rule: PathFillRule::NonZero,
+        transform: identity,
+    };
+    let union = BooleanExpr::Combine {
+        op: BooleanOp::Union,
+        children: with_slack([leaf(), leaf()]),
+    };
+    builder.push_boolean(union).expect("boolean");
+    let diag = CapabilityDiagnostic {
+        code: slack_string("code"),
+        node_id: Some(slack_string("node")),
+        message: slack_string("message"),
+    };
+    builder.push_diagnostic_dedup(diag).expect("diagnostic");
+
+    for _ in 0..SUBTREES {
+        let begin = builder.begin_subtree(None).expect("begin subtree");
+        let content = PaintCmd::DrawSvgIcon {
+            tinted_svg: slack_string("<svg/>"),
+            transform: identity,
+            svg_size: [8.0, 8.0],
+            node_size: [8.0, 8.0],
+        };
+        builder.push_cmd(content).expect("subtree content");
+        builder.end_subtree(begin).expect("end subtree");
+    }
+    let blur = BgBlurSpec {
+        path,
+        fill_rule: PathFillRule::NonZero,
+        transform: identity,
+        radius: 2.0,
+    };
+    for _ in 0..3 {
+        let layer = PaintCmd::PushIsolatedLayer {
+            opacity: 1.0,
+            blend_mode: BlendMode::Normal,
+            layer_blur_radius: None,
+            bg_blurs: with_slack([blur]),
+            bounds_hint: None,
+        };
+        for cmd in [layer, PaintCmd::PopIsolatedLayer] {
+            builder.push_cmd(cmd).expect("layer command");
+        }
+    }
+
+    let dl = builder.finish();
+    assert_eq!(dl.commands.len(), 4_098);
+    let (reserved, allocated) = (dl.reserved_bytes(), allocated_bytes(&dl));
+    assert!(
+        reserved >= allocated,
+        "display list allocates {allocated} bytes but reserves only {reserved}"
+    );
+    assert_eq!(budget.current_bytes(), reserved);
+    drop(dl);
+    assert_eq!(budget.current_bytes(), 0);
+}
+
+#[test]
+fn deeply_nested_icon_opacity_fits_the_default_budget() {
+    const EDGE: f32 = 2048.0;
+    let mut board = make_node(BOARD, NodeKind::Frame, 0.0, 0.0, EDGE, EDGE);
+    board.is_artboard = true;
+    let out = render_icon_scene(
+        "nested-opacity",
+        [992.0, 992.0, 64.0, 64.0],
+        Some(board),
+        RequestMemoryBudget::default(),
+    );
+    assert_eq!((out.image.width, out.image.height), (2048, 2048));
+    assert_eq!(diag_count(&out, BUDGET_FALLBACK), 0);
+
+    let kept = 0.9_f32.powi(NESTED_GROUPS as i32);
+    let expected = 255.0 * kept;
+    // Half an LSB per level, attenuated by the levels above it; one missing level is off by more.
+    let tolerance = 0.5 * (1.0 - kept) / (1.0 - 0.9);
+    let [r, g, b, a] = pixel_at(&out.image, 1024, 1024);
+    assert!(
+        (f32::from(a) - expected).abs() <= tolerance,
+        "alpha {a}, expected {expected} +/- {tolerance}"
+    );
+    assert!(r > 200 && g < 10 && b < 10, "[{r}, {g}, {b}, {a}]");
+    for (x, y) in [(1040, 1024), (1024, 1005), (100, 100), (1900, 1900)] {
+        assert_eq!(pixel_at(&out.image, x, y), CLEAR, "({x},{y})");
+    }
+}
+
+fn render_shapes(name: &str, clipped: bool, filled: bool) -> RgbaImage {
+    let mut board = make_node(BOARD, NodeKind::Frame, 0.0, 0.0, 64.0, 64.0);
+    board.is_artboard = true;
+    if clipped {
+        board.clips_content = true;
+        board.corner_radii = CornerRadii::uniform(24.0);
+    }
+    if filled {
+        board.fills.push(solid_paint(1.0, 1.0, 1.0, 1.0));
+    }
+    let bounds = [0.0, 0.0, 64.0, 64.0];
+    let out = render_icon_scene(name, bounds, Some(board), RequestMemoryBudget::default());
+    assert_eq!((out.image.width, out.image.height), (64, 64));
+    assert_eq!(diag_count(&out, BUDGET_FALLBACK), 0);
+    out.image
+}
+
+#[test]
+fn clipped_icon_shapes_match_resvg() {
+    for filled in [false, true] {
+        let native = render_shapes("shapes", true, filled);
+        let verbatim = render_shapes("shapes-verbatim", true, filled);
+        assert_same_pixels(&format!("clipped, filled {filled}"), &native, &verbatim);
+    }
+
+    // The circle hides the rect all along this corner, so any red there is conflated clip coverage.
+    let native = render_shapes("shapes", true, false);
+    let mut partial = 0_usize;
+    for (x, y) in (40..64).flat_map(|y| (40..64).map(move |x| (x, y))) {
+        let px = pixel_at(&native, x, y);
+        assert!(px[0] == 0 && px[1] == 0, "({x},{y}) bleeds: {px:?}");
+        partial += usize::from((1..255).contains(&px[3]));
+    }
+    assert!(partial > 10, "only {partial} partial pixels");
+    assert_eq!(pixel_at(&native, 63, 63), CLEAR);
+}
+
+#[test]
+fn unclipped_icon_shapes_over_an_opaque_frame_match_resvg() {
+    let native = render_shapes("shapes", false, true);
+    let verbatim = render_shapes("shapes-verbatim", false, true);
+    assert_same_pixels("unclipped vs resvg route", &native, &verbatim);
+    let svg = SvgIcons.resolve_svg("shapes").expect("shapes icon");
+    let direct = direct_resvg_2x(svg, tiny_skia::Color::WHITE);
+    assert_same_pixels("unclipped vs direct resvg", &native, &direct);
+}
+
+#[test]
+fn thin_icon_strokes_match_resvg() {
+    let small_bounds = [0.0, 0.0, 64.0, 64.0];
+    for name in ["thin-0.5-small", "thin-1-small"] {
+        let verbatim = format!("{name}-verbatim");
+        let svg = SvgIcons.resolve_svg(name).expect("small thin icon");
+        let at_2x = render_icon_scene(name, small_bounds, None, RequestMemoryBudget::default());
+        let routed = render_icon_scene(
+            &verbatim,
+            small_bounds,
+            None,
+            RequestMemoryBudget::default(),
+        );
+        assert_same_pixels(&format!("{name} 2x route"), &at_2x.image, &routed.image);
+        let direct = direct_resvg_2x(svg, tiny_skia::Color::TRANSPARENT);
+        assert_same_pixels(&format!("{name} 2x direct"), &at_2x.image, &direct);
+    }
+
+    let bounds = [0.0, 0.0, STROKE_W as f32, STROKE_H as f32];
+    for name in ["thin-0.5", "thin-1"] {
+        let verbatim = format!("{name}-verbatim");
+        let svg = SvgIcons.resolve_svg(name).expect("thin icon");
+
+        let ample = RequestMemoryBudget::default;
+        let at_2x = render_icon_scene(name, bounds, None, ample());
+        assert_eq!(diag_count(&at_2x, BUDGET_FALLBACK), 0, "{name}");
+        let inked = at_2x
+            .image
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[3] > 0);
+        assert!(inked.count() > 1_000, "{name}: the lines are missing");
+        let routed = render_icon_scene(&verbatim, bounds, None, ample());
+        assert_same_pixels(&format!("{name} 2x route"), &at_2x.image, &routed.image);
+
+        let tight = || forced_1x_budget(&at_2x.image);
+        let at_1x = render_icon_scene(name, bounds, None, tight());
+        assert_eq!(diag_count(&at_1x, BUDGET_FALLBACK), 1, "{name}");
+        let routed = render_icon_scene(&verbatim, bounds, None, tight());
+        assert_eq!(diag_count(&routed, BUDGET_FALLBACK), 1, "{name}");
+        assert_same_pixels(&format!("{name} 1x route"), &at_1x.image, &routed.image);
+        let direct = render_svg_to_rgba(svg);
+        assert_same_pixels(&format!("{name} 1x direct"), &at_1x.image, &direct);
+    }
 }

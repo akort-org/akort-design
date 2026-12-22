@@ -1,7 +1,9 @@
 use std::collections::BTreeSet;
+use std::io::Cursor;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
-use tiny_skia::Transform;
+use image::ImageReader;
+use tiny_skia::{Rect, Transform};
 use usvg::fontdb;
 
 use crate::error::{DesignError, DesignResult};
@@ -19,11 +21,15 @@ use super::{
 
 const SANS_FAMILY: &str = "Inter";
 const MONO_FAMILY: &str = "JetBrains Mono";
+// tiny-skia switches to its hairline rasteriser at 1 device px; the margin absorbs transform rounding.
+const HAIRLINE_MAX_WIDTH: f32 = 1.05;
+const MAX_REPORTED_MIME_CHARS: usize = 64;
 
 #[derive(Debug, Default)]
-struct IconFontEvents {
+struct IconParseEvents {
     fallbacks: BTreeSet<(String, String)>,
     missing_glyphs: BTreeSet<String>,
+    unsupported_images: BTreeSet<String>,
 }
 
 #[derive(Debug)]
@@ -81,6 +87,13 @@ pub(crate) fn record_icon_node(
             ),
         )?;
     }
+    for reason in &events.unsupported_images {
+        ctx.emit_diag(
+            "SvgIconImageUnsupported",
+            node_id,
+            format!("image in icon `{name}` cannot be drawn: {reason}"),
+        )?;
+    }
     let tree = match parsed {
         Ok(tree) => tree,
         Err(err) => {
@@ -94,7 +107,9 @@ pub(crate) fn record_icon_node(
 
     let size = svg_size(&tree);
     let node_size = [w.max(1.0), h.max(1.0)];
-    if !native {
+    let scale_to_box = Transform::from_scale(node_size[0] / size[0], node_size[1] / size[1]);
+    let full_ts = transform2d_to_skia(world_ts).pre_concat(scale_to_box);
+    if !native || has_hairline_stroke(tree.root(), full_ts) {
         ctx.builder.push_cmd(PaintCmd::DrawSvgIcon {
             tinted_svg,
             transform: world_ts,
@@ -103,9 +118,67 @@ pub(crate) fn record_icon_node(
         })?;
         return Ok(());
     }
-    let scale_to_box = Transform::from_scale(node_size[0] / size[0], node_size[1] / size[1]);
-    let full_ts = transform2d_to_skia(world_ts).pre_concat(scale_to_box);
-    record_children(ctx, tree.root(), full_ts, size)
+    // Unclipped icons stay unwrapped because draw_svg_icon only uses a scratch layer when a clip is active.
+    if !ctx.builder.has_active_clip() || count_paint_ops(tree.root()) < 2 {
+        return record_children(ctx, tree.root(), full_ts, size);
+    }
+    let root = tree.root();
+    let bounds = root
+        .abs_stroke_bounding_box()
+        .or_else(|| root.abs_bounding_box());
+    ctx.builder.push_cmd(PaintCmd::PushIsolatedLayer {
+        opacity: 1.0,
+        blend_mode: BlendMode::Normal,
+        layer_blur_radius: None,
+        bg_blurs: Vec::new(),
+        bounds_hint: bounds.and_then(|rect| mapped_bounds(rect, full_ts)),
+    })?;
+    record_children(ctx, root, full_ts, size)?;
+    ctx.builder.push_cmd(PaintCmd::PopIsolatedLayer)?;
+    Ok(())
+}
+
+// Rect::transform yields None for non-finite results, which replay treats as the full surface.
+fn mapped_bounds(rect: Rect, ts: Transform) -> Option<[f32; 4]> {
+    rect.transform(ts)
+        .map(|r| [r.left(), r.top(), r.right(), r.bottom()])
+}
+
+fn max_axis_scale(ts: Transform) -> f32 {
+    ts.sx.hypot(ts.ky).max(ts.kx.hypot(ts.sy))
+}
+
+fn has_hairline_stroke(group: &usvg::Group, ts: Transform) -> bool {
+    group.children().iter().any(|node| match node {
+        usvg::Node::Group(child) => has_hairline_stroke(child, ts.pre_concat(child.transform())),
+        usvg::Node::Text(text) => {
+            let flattened = text.flattened();
+            has_hairline_stroke(flattened, ts.pre_concat(flattened.transform()))
+        }
+        usvg::Node::Path(path) => {
+            path.is_visible()
+                && path.stroke().is_some_and(|stroke| {
+                    stroke.width().get() * max_axis_scale(ts) <= HAIRLINE_MAX_WIDTH
+                })
+        }
+        usvg::Node::Image(_) => false,
+    })
+}
+
+fn count_paint_ops(group: &usvg::Group) -> usize {
+    group
+        .children()
+        .iter()
+        .map(|node| match node {
+            usvg::Node::Group(child) => count_paint_ops(child),
+            usvg::Node::Text(text) => count_paint_ops(text.flattened()),
+            usvg::Node::Path(path) if path.is_visible() => {
+                usize::from(path.fill().is_some() && has_fill_area(path))
+                    + usize::from(path.stroke().is_some())
+            }
+            usvg::Node::Path(_) | usvg::Node::Image(_) => 0,
+        })
+        .sum()
 }
 
 pub(crate) fn icon_usvg_options() -> usvg::Options<'static> {
@@ -133,11 +206,11 @@ fn icon_font_database() -> Arc<fontdb::Database> {
     Arc::clone(shared)
 }
 
-fn lock_events(events: &Mutex<IconFontEvents>) -> MutexGuard<'_, IconFontEvents> {
+fn lock_events(events: &Mutex<IconParseEvents>) -> MutexGuard<'_, IconParseEvents> {
     events.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn capturing_font_resolver(events: &Mutex<IconFontEvents>) -> usvg::FontResolver<'_> {
+fn capturing_font_resolver(events: &Mutex<IconParseEvents>) -> usvg::FontResolver<'_> {
     let select_font = usvg::FontResolver::default_font_selector();
     let select_fallback = usvg::FontResolver::default_fallback_selector();
     usvg::FontResolver {
@@ -180,11 +253,78 @@ fn capturing_font_resolver(events: &Mutex<IconFontEvents>) -> usvg::FontResolver
     }
 }
 
-fn parse_icon_svg(svg: &str) -> (Result<usvg::Tree, usvg::Error>, IconFontEvents) {
-    let events = Mutex::new(IconFontEvents::default());
+fn unreadable_image_reason(kind: &usvg::ImageKind) -> Option<String> {
+    let (format, data) = match kind {
+        usvg::ImageKind::PNG(data) => ("PNG", data),
+        usvg::ImageKind::JPEG(data) => ("JPEG", data),
+        usvg::ImageKind::WEBP(data) => ("WebP", data),
+        // Replay reports readable GIFs; usvg drops the rest before replay can see them.
+        usvg::ImageKind::GIF(data) => {
+            let sized = matches!(data.get(6..10), Some(&[w0, w1, h0, h1]) if (w0 | w1) != 0 && (h0 | h1) != 0);
+            return (!sized || !data.starts_with(b"GIF8"))
+                .then(|| "GIF data has no readable dimensions".to_owned());
+        }
+        // Nested SVGs report their own images through the same resolver.
+        usvg::ImageKind::SVG(_) => return None,
+    };
+    ImageReader::new(Cursor::new(data.as_slice()))
+        .with_guessed_format()
+        .map_err(image::ImageError::IoError)
+        .and_then(ImageReader::into_dimensions)
+        .err()
+        .map(|err| format!("{format} data has no readable dimensions: {err}"))
+}
+
+fn unresolved_data_reason(mime: &str) -> String {
+    match mime {
+        "image/svg+xml" => "nested SVG data failed to parse".to_owned(),
+        "text/plain" => "untyped data is neither a supported image nor a valid SVG".to_owned(),
+        _ => {
+            let shown: String = mime.chars().take(MAX_REPORTED_MIME_CHARS).collect();
+            format!("unsupported data type `{shown}`")
+        }
+    }
+}
+
+fn capturing_image_resolver(events: &Mutex<IconParseEvents>) -> usvg::ImageHrefResolver<'_> {
+    let resolve_data = usvg::ImageHrefResolver::default_data_resolver();
+    let resolve_string = usvg::ImageHrefResolver::default_string_resolver();
+    let report = move |reason: Option<String>| {
+        lock_events(events).unsupported_images.extend(reason);
+    };
+    usvg::ImageHrefResolver {
+        resolve_data: Box::new(
+            move |mime: &str,
+                  data: Arc<Vec<u8>>,
+                  opts: &usvg::Options<'_>|
+                  -> Option<usvg::ImageKind> {
+                let resolved = resolve_data(mime, data, opts);
+                report(match &resolved {
+                    Some(kind) => unreadable_image_reason(kind),
+                    None => Some(unresolved_data_reason(mime)),
+                });
+                resolved
+            },
+        ),
+        resolve_string: Box::new(
+            move |href: &str, opts: &usvg::Options<'_>| -> Option<usvg::ImageKind> {
+                let resolved = resolve_string(href, opts);
+                report(match &resolved {
+                    Some(kind) => unreadable_image_reason(kind),
+                    None => Some("external reference is not a readable image file".to_owned()),
+                });
+                resolved
+            },
+        ),
+    }
+}
+
+fn parse_icon_svg(svg: &str) -> (Result<usvg::Tree, usvg::Error>, IconParseEvents) {
+    let events = Mutex::new(IconParseEvents::default());
     let parsed = {
         let options = usvg::Options {
             font_resolver: capturing_font_resolver(&events),
+            image_href_resolver: capturing_image_resolver(&events),
             ..icon_usvg_options()
         };
         usvg::Tree::from_str(svg, &options)
@@ -438,9 +578,9 @@ fn record_group(
     if !group.should_isolate() {
         return record_children(ctx, group, ts, size);
     }
-    if group.layer_bounding_box().is_none() {
+    let Some(layer_box) = group.layer_bounding_box() else {
         return Ok(());
-    }
+    };
     let blend_mode = map_blend_mode(group.blend_mode()).ok_or_else(|| unscanned("blend mode"))?;
     let chain = match group.clip_path() {
         Some(clip) => resolve_clip_chain(clip, ts).ok_or_else(|| unscanned("clip path"))?,
@@ -464,7 +604,7 @@ fn record_group(
         blend_mode,
         layer_blur_radius: None,
         bg_blurs: Vec::new(),
-        bounds_hint: None,
+        bounds_hint: mapped_bounds(layer_box.to_rect(), ts),
     })?;
     record_children(ctx, group, ts, size)?;
     ctx.builder.push_cmd(PaintCmd::PopIsolatedLayer)?;
@@ -577,14 +717,22 @@ fn record_stroke(
 
 #[cfg(test)]
 mod tests {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+
     use super::*;
 
-    fn scan(body: &str) -> (bool, IconFontEvents) {
-        let svg = format!(
+    const PIXEL_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+    fn parse(body: &str) -> (usvg::Tree, IconParseEvents) {
+        let (parsed, events) = parse_icon_svg(&format!(
             r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24">{body}</svg>"#
-        );
-        let (parsed, mut events) = parse_icon_svg(&svg);
-        let tree = parsed.unwrap();
+        ));
+        (parsed.unwrap(), events)
+    }
+
+    fn scan(body: &str) -> (bool, IconParseEvents) {
+        let (tree, mut events) = parse(body);
         let native = scan_group(tree.root(), svg_size(&tree), &mut events.missing_glyphs);
         (native, events)
     }
@@ -658,6 +806,84 @@ mod tests {
             r#"<radialGradient id="g" fx="0.3">STOPS</radialGradient>"#,
         ] {
             assert!(!gradient_rect(gradient), "{gradient}");
+        }
+    }
+
+    #[test]
+    fn strokes_at_hairline_width_route_to_resvg() {
+        let line = |width: &str| {
+            format!(r#"<path d="M2 2L20 9" fill="none" stroke="red" stroke-width="{width}"/>"#)
+        };
+        let hairline = |body: &str, ts| has_hairline_stroke(parse(body).0.root(), ts);
+        let identity = Transform::identity();
+        assert!(hairline(&line("0.5"), identity));
+        assert!(!hairline(&line("2"), identity));
+        assert!(hairline(&line("2"), Transform::from_scale(0.25, 0.25)));
+        assert!(!hairline(&line("2"), Transform::from_scale(0.25, 1.0)));
+        let scaled = format!(r#"<g transform="scale(0.25)">{}</g>"#, line("2"));
+        assert!(hairline(&scaled, identity));
+        let hidden = format!(r#"<g visibility="hidden">{}</g>"#, line("0.5"));
+        assert!(!hairline(&hidden, identity));
+        let text = r#"<text y="12" stroke="red" stroke-width="0.5">A</text>"#;
+        assert!(hairline(text, identity));
+    }
+
+    #[test]
+    fn paint_operations_count_fills_and_strokes_separately() {
+        let rect = r#"<rect width="9" height="9""#;
+        for (body, expected) in [
+            (format!("{rect}/>"), 1),
+            (format!(r#"{rect} stroke="red"/>"#), 2),
+            (format!(r#"{rect} fill="none" stroke="red"/>"#), 1),
+            (format!(r#"{rect} stroke="red" visibility="hidden"/>"#), 0),
+            (r#"<path d="M2 2H20" stroke="red"/>"#.to_owned(), 1),
+            (format!(r#"<g opacity="0.5">{rect}/>{rect}/></g>"#), 2),
+        ] {
+            assert_eq!(count_paint_ops(parse(&body).0.root()), expected, "{body}");
+        }
+    }
+
+    #[test]
+    fn mapped_bounds_cover_rotated_corners_and_reject_non_finite() {
+        let rect = Rect::from_ltrb(0.0, 0.0, 4.0, 2.0).unwrap();
+        let quarter_turn = Transform::from_row(0.0, 1.0, -1.0, 0.0, 10.0, 0.0);
+        assert_eq!(
+            mapped_bounds(rect, quarter_turn),
+            Some([8.0, 0.0, 10.0, 4.0])
+        );
+        let infinite = Transform::from_scale(f32::INFINITY, 1.0);
+        assert_eq!(mapped_bounds(rect, infinite), None);
+    }
+
+    #[test]
+    fn images_dropped_while_parsing_are_reported_without_their_href() {
+        let image = |href: &str| format!(r#"<image width="9" height="9" href="{href}"/>"#);
+        let reasons = |body: &str| parse(body).1.unsupported_images;
+        let readable = image(&format!("data:image/png;base64,{PIXEL_PNG}"));
+        assert!(reasons(&readable).is_empty());
+
+        let unreadable = image("data:image/png;base64,AAAA");
+        let nested = STANDARD.encode(format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9">{unreadable}</svg>"#
+        ));
+        for body in [
+            unreadable,
+            image(&format!("data:image/svg+xml;base64,{nested}")),
+        ] {
+            let found = reasons(&body);
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert!(found.iter().all(|r| r.starts_with("PNG data")), "{found:?}");
+        }
+
+        for (href, expected) in [
+            ("data:image/bmp;base64,AAAA", "image/bmp"),
+            ("data:image/svg+xml;base64,AAAA", "nested SVG"),
+            ("/nonexistent/secret-name.png", "external reference"),
+        ] {
+            let found = reasons(&image(href));
+            assert_eq!(found.len(), 1, "{href}: {found:?}");
+            assert!(found.iter().all(|r| r.contains(expected)), "{found:?}");
+            assert!(found.iter().all(|r| !r.contains("secret-name")));
         }
     }
 }

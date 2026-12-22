@@ -2,6 +2,7 @@ mod compositing;
 mod effects;
 mod images;
 mod replay;
+mod svg_images;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;

@@ -144,19 +144,23 @@ impl CpuTinySkiaBackend<'_> {
                     blend_mode,
                     layer_blur_radius,
                     bg_blurs,
-                    bounds_hint: _,
+                    bounds_hint,
                 } => {
                     let mut resolved = Vec::with_capacity(bg_blurs.len());
                     for spec in bg_blurs {
                         resolved.extend(resolve_bg_blur(dl, view, spec)?);
                     }
-                    self.push_isolated_layer(
+                    let pushed = self.push_isolated_layer(
                         &mut surfaces,
                         *opacity,
                         *blend_mode,
                         *layer_blur_radius,
                         resolved,
+                        *bounds_hint,
                     )?;
+                    if !pushed {
+                        next = index_after_layer(dl, idx)?;
+                    }
                 }
                 PaintCmd::PopIsolatedLayer => self.pop_isolated_layer(&mut surfaces)?,
                 PaintCmd::PushPassThroughLayer {
@@ -173,7 +177,7 @@ impl CpuTinySkiaBackend<'_> {
                         *roi_scene_bounds,
                     )?;
                     if !pushed {
-                        next = index_after_pass_through(dl, idx)?;
+                        next = index_after_layer(dl, idx)?;
                     }
                 }
                 PaintCmd::PopPassThroughLayer => self.pop_pass_through_layer(&mut surfaces)?,
@@ -686,19 +690,25 @@ fn subtree_end(dl: &DisplayList, idx: usize, end_index: u32) -> DesignResult<usi
         .ok_or_else(|| malformed(idx, "BeginSubtree has no valid end_index"))
 }
 
-fn index_after_pass_through(dl: &DisplayList, push_idx: usize) -> DesignResult<usize> {
+fn index_after_layer(dl: &DisplayList, push_idx: usize) -> DesignResult<usize> {
+    let isolated = matches!(
+        dl.commands.get(push_idx),
+        Some(PaintCmd::PushIsolatedLayer { .. })
+    );
     let mut depth = 0_usize;
     for (idx, cmd) in dl.commands.iter().enumerate().skip(push_idx) {
-        if matches!(cmd, PaintCmd::PushPassThroughLayer { .. }) {
-            depth += 1;
-        } else if matches!(cmd, PaintCmd::PopPassThroughLayer) {
-            depth -= 1;
-            if depth == 0 {
-                return Ok(idx + 1);
-            }
+        match cmd {
+            PaintCmd::PushIsolatedLayer { .. } if isolated => depth += 1,
+            PaintCmd::PushPassThroughLayer { .. } if !isolated => depth += 1,
+            PaintCmd::PopIsolatedLayer if isolated => depth -= 1,
+            PaintCmd::PopPassThroughLayer if !isolated => depth -= 1,
+            _ => continue,
+        }
+        if depth == 0 {
+            return Ok(idx + 1);
         }
     }
-    Err(malformed(push_idx, "PushPassThroughLayer is never popped"))
+    Err(malformed(push_idx, "layer push is never popped"))
 }
 
 fn is_outside_band(

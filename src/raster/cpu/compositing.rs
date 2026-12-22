@@ -23,6 +23,7 @@ enum LayerKind {
         blend_mode: BlendMode,
         layer_blur_radius: Option<f32>,
         bg_blurs: Vec<ResolvedBgBlur>,
+        roi_origin: (i32, i32),
     },
     PassThrough {
         opacity: f32,
@@ -184,17 +185,26 @@ impl CpuTinySkiaBackend<'_> {
         blend_mode: BlendMode,
         layer_blur_radius: Option<f32>,
         bg_blurs: Vec<ResolvedBgBlur>,
-    ) -> DesignResult<()> {
-        let (width, height) = s.size();
-        let layer = self.alloc_pixmap_evicting(width, height)?;
+        bounds_hint: Option<[f32; 4]>,
+    ) -> DesignResult<bool> {
+        let view = s.view();
+        // The background-blur composite indexes layer and target alike, so it needs a full surface.
+        let bounds = bounds_hint.filter(|_| bg_blurs.is_empty());
+        let extra_pad = 2 + layer_blur_radius.map_or(0, |r| blur_pad_px(r, self.eff_scale));
+        let Some((roi_x, roi_y, roi_w, roi_h)) = layer_roi(view, s.size(), bounds, extra_pad)
+        else {
+            return Ok(false);
+        };
+        let layer = self.alloc_pixmap_evicting(roi_w, roi_h)?;
         let kind = LayerKind::Isolated {
             opacity: opacity.clamp(0.0, 1.0),
             blend_mode,
             layer_blur_radius,
             bg_blurs,
+            roi_origin: (roi_x, roi_y),
         };
-        s.push_frame(kind, layer, s.view());
-        Ok(())
+        s.push_frame(kind, layer, view.shifted(roi_x, roi_y));
+        Ok(true)
     }
 
     pub(super) fn pop_isolated_layer(&mut self, s: &mut SurfaceStack<'_>) -> DesignResult<()> {
@@ -209,6 +219,7 @@ impl CpuTinySkiaBackend<'_> {
             blend_mode,
             layer_blur_radius,
             bg_blurs,
+            roi_origin: (roi_x, roi_y),
         } = kind
         else {
             return Err(unbalanced("PopIsolatedLayer"));
@@ -244,14 +255,21 @@ impl CpuTinySkiaBackend<'_> {
         }
 
         if paint::is_custom_blend_mode(blend_mode) {
-            paint::composite_custom_blend(target, &layer, 0, 0, opacity, blend_mode, clip);
+            paint::composite_custom_blend(target, &layer, roi_x, roi_y, opacity, blend_mode, clip);
         } else {
             let pp = PixmapPaint {
                 opacity,
                 blend_mode: paint::map_blend_mode(blend_mode),
                 quality: FilterQuality::Nearest,
             };
-            target.draw_pixmap(0, 0, layer.as_ref(), &pp, Transform::identity(), clip);
+            target.draw_pixmap(
+                roi_x,
+                roi_y,
+                layer.as_ref(),
+                &pp,
+                Transform::identity(),
+                clip,
+            );
         }
         Ok(())
     }
@@ -268,7 +286,7 @@ impl CpuTinySkiaBackend<'_> {
         let layer_pad = layer_blur_radius.map_or(0, |r| blur_pad_px(r, self.eff_scale));
         let extra_pad = layer_pad.max(blur_pad_px(max_bg_blur_radius, self.eff_scale)) + 4;
         let Some((roi_x, roi_y, roi_w, roi_h)) =
-            pass_through_roi(view, s.size(), roi_scene_bounds, extra_pad)
+            layer_roi(view, s.size(), roi_scene_bounds, extra_pad)
         else {
             return Ok(false);
         };
@@ -722,10 +740,10 @@ fn blur_pad_px(radius: f32, eff_scale: f32) -> i64 {
         .clamp(0.0, 256.0) as i64
 }
 
-fn pass_through_roi(
+fn layer_roi(
     view: ReplayView,
     (cw, ch): (u32, u32),
-    roi_scene_bounds: Option<[f32; 4]>,
+    scene_bounds: Option<[f32; 4]>,
     extra_pad: i64,
 ) -> Option<(i32, i32, u32, u32)> {
     if cw == 0 || ch == 0 {
@@ -736,7 +754,7 @@ fn pass_through_roi(
     if viewport_ts.invert().is_none() {
         return full_surface;
     }
-    let Some(bounds) = roi_scene_bounds else {
+    let Some(bounds) = scene_bounds else {
         return full_surface;
     };
     if bounds.iter().any(|v| !v.is_finite()) {

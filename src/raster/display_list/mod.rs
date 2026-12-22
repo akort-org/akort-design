@@ -1,3 +1,4 @@
+mod charge;
 pub mod path_data;
 pub(crate) mod record_boolean;
 pub(crate) mod record_ctx;
@@ -13,10 +14,11 @@ pub use path_data::{
 pub(crate) use record_ctx::{RecordContext, RecordInputs};
 pub(crate) use record_strokes::{ExpandedStroke, StrokeAlignClip, expand_stroke_path_for_scale};
 
-use std::mem::size_of;
-
 use tiny_skia::Path;
 
+use self::charge::{
+    push_charged, release_freed, reserve_charged, roll_back, shrink_arena, slot_bytes,
+};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     BlendMode, BooleanOp, CapabilityDiagnostic, ColorRgba, CornerRadii, ImageFilters,
@@ -265,6 +267,8 @@ pub struct DisplayListBuilder {
     booleans: Vec<BooleanExpr>,
     commands: Vec<PaintCmd>,
     diagnostics: Vec<CapabilityDiagnostic>,
+    open_clips: usize,
+    saved_open_clips: Vec<usize>,
     budget: RequestMemoryBudget,
     reservation: MemoryReservation,
 }
@@ -284,6 +288,8 @@ impl DisplayListBuilder {
             booleans: Vec::new(),
             commands: Vec::new(),
             diagnostics: Vec::new(),
+            open_clips: 0,
+            saved_open_clips: Vec::new(),
             budget,
             reservation,
         })
@@ -313,11 +319,7 @@ impl DisplayListBuilder {
             actual: self.paths.len() as u64,
             max: u64::from(u32::MAX),
         })?;
-        let bytes = size_of::<PathData>()
-            .checked_add(path.estimated_bytes())
-            .ok_or_else(|| self.budget_overflow_err())?;
-        self.try_charge(bytes)?;
-        self.paths.push(path);
+        push_charged(&mut self.paths, path, &self.budget, &mut self.reservation)?;
         Ok(PathId(raw_id))
     }
 
@@ -351,11 +353,13 @@ impl DisplayListBuilder {
             actual: total_len as u64,
             max: u64::from(u32::MAX),
         })?;
-        let bytes = stops
-            .len()
-            .checked_mul(size_of::<PackedGradientStop>())
-            .ok_or_else(|| self.budget_overflow_err())?;
-        self.try_charge(bytes)?;
+        reserve_charged(
+            &mut self.gradient_stops,
+            stops.len(),
+            0,
+            &self.budget,
+            &mut self.reservation,
+        )?;
         for stop in &mut stops {
             stop.position = if stop.position.is_finite() {
                 stop.position.clamp(0.0, 1.0)
@@ -375,18 +379,63 @@ impl DisplayListBuilder {
                 actual: self.booleans.len() as u64,
                 max: u64::from(u32::MAX),
             })?;
-        let bytes = boolean_expr_bytes(&expr).ok_or_else(|| self.budget_overflow_err())?;
-        self.try_charge(bytes)?;
-        self.booleans.push(expr);
+        push_charged(
+            &mut self.booleans,
+            expr,
+            &self.budget,
+            &mut self.reservation,
+        )?;
         Ok(BooleanId(raw_id))
     }
 
     pub fn push_cmd(&mut self, cmd: PaintCmd) -> DesignResult<usize> {
-        let bytes = paint_cmd_bytes(&cmd).ok_or_else(|| self.budget_overflow_err())?;
-        self.try_charge(bytes)?;
         let idx = self.commands.len();
-        self.commands.push(cmd);
+        let saved_cap = self.saved_open_clips.capacity();
+        let saved_bytes = self.reservation.bytes();
+        if opens_surface(&cmd) {
+            reserve_charged(
+                &mut self.saved_open_clips,
+                1,
+                0,
+                &self.budget,
+                &mut self.reservation,
+            )?;
+        }
+        if let Err(err) = push_charged(&mut self.commands, cmd, &self.budget, &mut self.reservation)
+        {
+            roll_back(
+                &mut self.saved_open_clips,
+                saved_cap,
+                saved_bytes,
+                &mut self.reservation,
+            )?;
+            return Err(err);
+        }
+        self.track_open_clips();
         Ok(idx)
+    }
+
+    /// Mirrors `SurfaceStack::has_active_clip`: is a clip open on the current surface?
+    pub(crate) fn has_active_clip(&self) -> bool {
+        self.open_clips > 0
+    }
+
+    fn track_open_clips(&mut self) {
+        match self.commands.last() {
+            Some(PaintCmd::PushClip { .. }) => {
+                self.open_clips = self.open_clips.saturating_add(1);
+            }
+            Some(PaintCmd::PopClip) => self.open_clips = self.open_clips.saturating_sub(1),
+            Some(PaintCmd::BeginMaskContent) => self.open_clips = 0,
+            Some(
+                PaintCmd::PopIsolatedLayer | PaintCmd::PopPassThroughLayer | PaintCmd::PopMaskGroup,
+            ) => self.open_clips = self.saved_open_clips.pop().unwrap_or(0),
+            Some(cmd) if opens_surface(cmd) => {
+                self.saved_open_clips.push(self.open_clips);
+                self.open_clips = 0;
+            }
+            _ => {}
+        }
     }
 
     pub fn begin_subtree(&mut self, cull_bounds: Option<[f32; 4]>) -> DesignResult<usize> {
@@ -427,17 +476,34 @@ impl DisplayListBuilder {
         }) {
             return Ok(());
         }
-        let bytes = size_of::<CapabilityDiagnostic>()
-            .checked_add(diag.code.len())
-            .and_then(|n| n.checked_add(diag.message.len()))
-            .and_then(|n| n.checked_add(diag.node_id.as_deref().map_or(0, str::len)))
-            .ok_or_else(|| self.budget_overflow_err())?;
-        self.try_charge(bytes)?;
-        self.diagnostics.push(diag);
-        Ok(())
+        push_charged(
+            &mut self.diagnostics,
+            diag,
+            &self.budget,
+            &mut self.reservation,
+        )
     }
 
-    pub fn finish(self) -> DisplayList {
+    pub fn finish(mut self) -> DisplayList {
+        let scratch = std::mem::take(&mut self.saved_open_clips);
+        let scratch_bytes = slot_bytes::<usize>(scratch.capacity());
+        drop(scratch);
+        let freed = [
+            scratch_bytes,
+            shrink_arena(&mut self.paths),
+            shrink_arena(&mut self.gradient_stops),
+            shrink_arena(&mut self.booleans),
+            shrink_arena(&mut self.commands),
+            shrink_arena(&mut self.diagnostics),
+        ];
+        // Unreachable for a shrink; on failure the larger reservation stays, which is the safe side.
+        if let Err(err) = release_freed(&freed, &self.budget, &mut self.reservation) {
+            self.diagnostics.push(CapabilityDiagnostic {
+                code: "DisplayListReservationNotReleased".to_owned(),
+                node_id: None,
+                message: format!("display list kept its growth reservation: {err}"),
+            });
+        }
         DisplayList {
             crop_bounds: self.crop_bounds,
             background: self.background,
@@ -449,86 +515,15 @@ impl DisplayListBuilder {
             budget_guard: ReservationHandle::from_reservation(self.reservation),
         }
     }
-
-    fn try_charge(&mut self, bytes: usize) -> DesignResult<()> {
-        if bytes == 0 {
-            return Ok(());
-        }
-        let next = self
-            .reservation
-            .bytes()
-            .checked_add(bytes)
-            .ok_or_else(|| self.budget_overflow_err())?;
-        self.reservation.resize(next)
-    }
-
-    fn budget_overflow_err(&self) -> DesignError {
-        DesignError::LimitExceeded {
-            limit: "MAX_PEAK_REQUEST_BYTES",
-            actual: u64::MAX,
-            max: self.budget.limit_bytes() as u64,
-        }
-    }
 }
 
-fn boolean_expr_bytes(expr: &BooleanExpr) -> Option<usize> {
-    let mut total = 0_usize;
-    let mut stack = vec![expr];
-    while let Some(node) = stack.pop() {
-        total = total.checked_add(size_of::<BooleanExpr>())?;
-        if let BooleanExpr::Combine { children, .. } = node {
-            for child in children {
-                stack.push(child);
-            }
-        }
-    }
-    Some(total)
-}
-
-fn resolved_paint_heap_bytes(paint: &ResolvedPaint) -> Option<usize> {
-    match paint {
-        ResolvedPaint::Image {
-            asset_hash,
-            node_id,
-            ..
-        } => asset_hash.len().checked_add(node_id.len()),
-        ResolvedPaint::Solid(_)
-        | ResolvedPaint::LinearGradient { .. }
-        | ResolvedPaint::RadialGradient { .. }
-        | ResolvedPaint::AngularGradient { .. }
-        | ResolvedPaint::DiamondGradient { .. } => Some(0),
-    }
-}
-
-fn paint_cmd_bytes(cmd: &PaintCmd) -> Option<usize> {
-    let extra = match cmd {
-        PaintCmd::FillPath { paint, .. }
-        | PaintCmd::FillBoolean { paint, .. }
-        | PaintCmd::StrokeBoolean { paint, .. } => resolved_paint_heap_bytes(paint)?,
-        PaintCmd::StrokePath { stroke, paint, .. } => stroke
-            .dash_pattern
-            .len()
-            .checked_mul(size_of::<f32>())?
-            .checked_add(resolved_paint_heap_bytes(paint)?)?,
-        PaintCmd::PushIsolatedLayer { bg_blurs, .. } => {
-            bg_blurs.len().checked_mul(size_of::<BgBlurSpec>())?
-        }
-        PaintCmd::DrawSvgIcon { tinted_svg, .. } => tinted_svg.len(),
-        PaintCmd::BeginSubtree { .. }
-        | PaintCmd::EndSubtree
-        | PaintCmd::PushClip { .. }
-        | PaintCmd::PopClip
-        | PaintCmd::PopIsolatedLayer
-        | PaintCmd::PushPassThroughLayer { .. }
-        | PaintCmd::PopPassThroughLayer
-        | PaintCmd::PushMaskGroup { .. }
-        | PaintCmd::BeginMaskContent
-        | PaintCmd::PopMaskGroup
-        | PaintCmd::BackgroundBlur { .. }
-        | PaintCmd::DropShadow { .. }
-        | PaintCmd::InnerShadow { .. } => 0,
-    };
-    size_of::<PaintCmd>().checked_add(extra)
+fn opens_surface(cmd: &PaintCmd) -> bool {
+    matches!(
+        cmd,
+        PaintCmd::PushIsolatedLayer { .. }
+            | PaintCmd::PushPassThroughLayer { .. }
+            | PaintCmd::PushMaskGroup { .. }
+    )
 }
 
 pub(crate) fn record_node_display_list(
@@ -682,7 +677,8 @@ mod tests {
         assert_eq!(budget.current_bytes(), reserved);
 
         let dl = builder.finish();
-        assert_eq!(dl.reserved_bytes(), reserved);
+        assert!(dl.reserved_bytes() > 0 && dl.reserved_bytes() < reserved);
+        assert_eq!(budget.current_bytes(), dl.reserved_bytes());
         assert_eq!(dl.diagnostics.len(), 1);
         assert!(dl.path(p0).is_some());
         assert!(dl.path(PathId(99)).is_none());
@@ -735,7 +731,7 @@ mod tests {
                 ..
             }
         ));
-        assert_eq!(builder.paths.len(), 0);
+        assert_eq!(builder.paths.capacity(), 0);
         assert_eq!(builder.reserved_bytes(), 0);
         drop(builder);
         assert_eq!(budget.current_bytes(), 0);

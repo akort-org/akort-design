@@ -28,6 +28,16 @@ pub(super) struct PaintGeometry<'p> {
     pub(super) node_size: [f32; 2],
 }
 
+pub(super) type DecodedImage = (Pixmap, MemoryReservation);
+
+/// Why well-formed input was not decoded; limits and corrupt data are errors instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ImageRejection {
+    UnsupportedFormat(ImageFormat),
+    UnrecognizedFormat,
+    ZeroDimensions,
+}
+
 impl CpuTinySkiaBackend<'_> {
     fn touch_decoded_image_lru(&mut self, asset_hash: &str) {
         if let Some(pos) = self.decoded_image_lru.iter().position(|k| k == asset_hash) {
@@ -112,17 +122,12 @@ impl CpuTinySkiaBackend<'_> {
         }
     }
 
-    fn push_diag(&mut self, code: &str, node_id: Option<&str>, message: String) {
+    pub(super) fn push_diag(&mut self, code: &str, node_id: Option<&str>, message: String) {
         self.diagnostics.push(CapabilityDiagnostic {
             code: code.to_owned(),
             node_id: node_id.map(str::to_owned),
             message,
         });
-    }
-
-    fn push_zero_dimensions_diag(&mut self, asset_hash: &str, node_id: &str) {
-        let message = format!("image asset `{asset_hash}` has zero dimensions (0x0)");
-        self.push_diag("MissingImageAsset", Some(node_id), message);
     }
 
     /// Checks every decode limit and returns `(decoded_bytes, peak_decode_bytes)`.
@@ -159,6 +164,84 @@ impl CpuTinySkiaBackend<'_> {
         Ok((decoded_bytes, peak_decode_bytes))
     }
 
+    /// Decodes PNG/JPEG/WebP bytes to premultiplied RGBA; the reservation covers the pixmap.
+    pub(super) fn decode_image(
+        &mut self,
+        bytes: &[u8],
+        make_cache_room: bool,
+    ) -> DesignResult<Result<DecodedImage, ImageRejection>> {
+        let encoded_scratch_res = self.try_reserve_evicting(bytes.len())?;
+        let reader = ImageReader::new(Cursor::new(bytes))
+            .with_guessed_format()
+            .map_err(|err| DesignError::Render(format!("image format probe failed: {err}")))?;
+        let format = match reader.format() {
+            Some(f @ (ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP)) => f,
+            Some(f) => return Ok(Err(ImageRejection::UnsupportedFormat(f))),
+            None => return Ok(Err(ImageRejection::UnrecognizedFormat)),
+        };
+        drop(reader);
+
+        let probed = probe_image_header(bytes);
+        let decode_fmt = probed.map_or(ImageDecodeFormat::Unknown, |(fmt, _, _)| fmt);
+
+        let probed_res = if let Some((_, probed_w, probed_h)) = probed {
+            if probed_w == 0 || probed_h == 0 {
+                return Ok(Err(ImageRejection::ZeroDimensions));
+            }
+            let (probed_decoded_bytes, peak_decode_bytes) =
+                self.checked_decode_bytes(decode_fmt, (probed_w, probed_h), bytes.len(), 0)?;
+            if make_cache_room {
+                self.make_image_cache_room(probed_decoded_bytes);
+            }
+            Some(self.try_reserve_evicting(peak_decode_bytes)?)
+        } else {
+            None
+        };
+
+        let decoder = ImageReader::with_format(Cursor::new(bytes), format)
+            .into_decoder()
+            .map_err(|err| DesignError::Render(format!("image decoder init failed: {err}")))?;
+        let (w, h) = decoder.dimensions();
+        if w == 0 || h == 0 {
+            return Ok(Err(ImageRejection::ZeroDimensions));
+        }
+        let native_bytes = usize::try_from(decoder.total_bytes()).unwrap_or(usize::MAX);
+        let (decoded_bytes, peak_decode_bytes) =
+            self.checked_decode_bytes(decode_fmt, (w, h), bytes.len(), native_bytes)?;
+
+        if make_cache_room {
+            self.make_image_cache_room(decoded_bytes);
+        }
+        let mut decode_res = match probed_res {
+            Some(mut existing) => {
+                if peak_decode_bytes > existing.bytes() {
+                    self.make_room(peak_decode_bytes - existing.bytes(), None);
+                    existing.resize(peak_decode_bytes)?;
+                }
+                existing
+            }
+            None => self.try_reserve_evicting(peak_decode_bytes)?,
+        };
+
+        let decoded = DynamicImage::from_decoder(decoder)
+            .map_err(|err| DesignError::Render(format!("image decode failed: {err}")))?;
+        let mut raw = decoded.into_rgba8().into_raw();
+        for px in raw.as_chunks_mut::<4>().0 {
+            let pm = ColorU8::from_rgba(px[0], px[1], px[2], px[3]).premultiply();
+            px[0] = pm.red();
+            px[1] = pm.green();
+            px[2] = pm.blue();
+            px[3] = pm.alpha();
+        }
+        let size = IntSize::from_wh(w, h)
+            .ok_or_else(|| DesignError::Render("invalid decoded image dimensions".to_owned()))?;
+        let pixmap = Pixmap::from_vec(raw, size)
+            .ok_or_else(|| DesignError::Render("failed to wrap decoded RGBA pixmap".to_owned()))?;
+        decode_res.resize(decoded_bytes)?;
+        drop(encoded_scratch_res);
+        Ok(Ok((pixmap, decode_res)))
+    }
+
     pub(super) fn ensure_image_decoded(
         &mut self,
         asset_hash: &str,
@@ -173,83 +256,27 @@ impl CpuTinySkiaBackend<'_> {
             self.push_diag("MissingImageAsset", Some(node_id), message);
             return Ok(());
         };
-        let encoded_scratch_res = self.try_reserve_evicting(bytes.len())?;
-        let reader = ImageReader::new(Cursor::new(bytes))
-            .with_guessed_format()
-            .map_err(|err| DesignError::Render(format!("image format probe failed: {err}")))?;
-        let format = match reader.format() {
-            Some(f @ (ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP)) => f,
-            other => {
-                let message = match other {
-                    Some(f) => format!("unsupported image format `{f:?}` for asset `{asset_hash}`"),
-                    None => format!("unrecognized image format for asset `{asset_hash}`"),
+        let (pixmap, decode_res) = match self.decode_image(bytes, true)? {
+            Ok(decoded) => decoded,
+            Err(rejection) => {
+                let (code, message) = match rejection {
+                    ImageRejection::UnsupportedFormat(f) => (
+                        "UnsupportedImageFormat",
+                        format!("unsupported image format `{f:?}` for asset `{asset_hash}`"),
+                    ),
+                    ImageRejection::UnrecognizedFormat => (
+                        "UnsupportedImageFormat",
+                        format!("unrecognized image format for asset `{asset_hash}`"),
+                    ),
+                    ImageRejection::ZeroDimensions => (
+                        "MissingImageAsset",
+                        format!("image asset `{asset_hash}` has zero dimensions (0x0)"),
+                    ),
                 };
-                self.push_diag("UnsupportedImageFormat", Some(node_id), message);
+                self.push_diag(code, Some(node_id), message);
                 return Ok(());
             }
         };
-        drop(reader);
-
-        let probed = probe_image_header(bytes);
-        let decode_fmt = probed.map_or(ImageDecodeFormat::Unknown, |(fmt, _, _)| fmt);
-
-        let probed_res = if let Some((_, probed_w, probed_h)) = probed {
-            if probed_w == 0 || probed_h == 0 {
-                self.push_zero_dimensions_diag(asset_hash, node_id);
-                return Ok(());
-            }
-            let (probed_decoded_bytes, peak_decode_bytes) =
-                self.checked_decode_bytes(decode_fmt, (probed_w, probed_h), bytes.len(), 0)?;
-            self.make_image_cache_room(probed_decoded_bytes);
-            Some(self.try_reserve_evicting(peak_decode_bytes)?)
-        } else {
-            None
-        };
-
-        let decoder = ImageReader::with_format(Cursor::new(bytes), format)
-            .into_decoder()
-            .map_err(|err| DesignError::Render(format!("image decoder init failed: {err}")))?;
-        let (w, h) = decoder.dimensions();
-        if w == 0 || h == 0 {
-            self.push_zero_dimensions_diag(asset_hash, node_id);
-            return Ok(());
-        }
-        let native_bytes = usize::try_from(decoder.total_bytes()).unwrap_or(usize::MAX);
-        let (decoded_bytes, peak_decode_bytes) =
-            self.checked_decode_bytes(decode_fmt, (w, h), bytes.len(), native_bytes)?;
-
-        self.make_image_cache_room(decoded_bytes);
-        let mut decode_res = match probed_res {
-            Some(mut existing) => {
-                if peak_decode_bytes > existing.bytes() {
-                    self.make_room(peak_decode_bytes - existing.bytes(), None);
-                    existing.resize(peak_decode_bytes)?;
-                }
-                existing
-            }
-            None => self.try_reserve_evicting(peak_decode_bytes)?,
-        };
-
-        let pixmap = {
-            let decoded = DynamicImage::from_decoder(decoder)
-                .map_err(|err| DesignError::Render(format!("image decode failed: {err}")))?;
-            let mut raw = decoded.into_rgba8().into_raw();
-            for px in raw.as_chunks_mut::<4>().0 {
-                let pm = ColorU8::from_rgba(px[0], px[1], px[2], px[3]).premultiply();
-                px[0] = pm.red();
-                px[1] = pm.green();
-                px[2] = pm.blue();
-                px[3] = pm.alpha();
-            }
-            let size = IntSize::from_wh(w, h).ok_or_else(|| {
-                DesignError::Render("invalid decoded image dimensions".to_owned())
-            })?;
-            Pixmap::from_vec(raw, size).ok_or_else(|| {
-                DesignError::Render("failed to wrap decoded RGBA pixmap".to_owned())
-            })?
-        };
-        decode_res.resize(decoded_bytes)?;
-        drop(encoded_scratch_res);
         self.decoded_images_total_bytes = self
             .decoded_images_total_bytes
             .saturating_add(decode_res.bytes());
@@ -367,12 +394,11 @@ impl CpuTinySkiaBackend<'_> {
         let full_ts = transform.pre_concat(scale_to_box);
 
         if clip.is_none() {
-            resvg::render(&tree, full_ts, &mut target.as_mut());
-            return Ok(());
+            return self.render_icon_tree(&tree, full_ts, target);
         }
 
         let (mut scratch, _res) = self.alloc_pixmap_evicting(target.width(), target.height())?;
-        resvg::render(&tree, full_ts, &mut scratch.as_mut());
+        self.render_icon_tree(&tree, full_ts, &mut scratch)?;
         let pp = PixmapPaint {
             opacity: 1.0,
             blend_mode: SkiaBlendMode::SourceOver,

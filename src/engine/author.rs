@@ -7,10 +7,12 @@ use crate::inspector_bridge::{
     validate_inspector_v1_json,
 };
 use crate::ir::{
-    EditPlan, FilePrecondition, LintFixPlan, LintSeverity, ModuleKind, ParseMode, ParsedModule,
-    PlannedFileWrite, ThemeOverlay, ViewportSpec,
+    AkDesignDocument, AssetStore, EditPlan, FilePrecondition, LintFixPlan, LintSeverity,
+    ModuleKind, ParseMode, ParsedModule, PlannedFileWrite, ThemeOverlay, ViewportSpec,
 };
-use crate::kiwi::convert::import_fig_with_budget_and_limits;
+use crate::kiwi::convert::{
+    FigImportSource, import_fig_source_with_budget_and_limits, import_fig_with_budget_and_limits,
+};
 use crate::lang::{AkDesignFormatter, AkDesignParser};
 use crate::limits::{DEFAULT_MAX_MATRIX, DesignLimits, RequestMemoryBudget};
 use crate::linker::{LinkedProject, link_project_with_limits, load_project_graph_with_limits};
@@ -36,23 +38,31 @@ use super::{
 };
 
 impl DesignEngine {
+    fn load_fig_for_import(
+        &self,
+        fig_rel_path: &str,
+        budget: &RequestMemoryBudget,
+        limits: &DesignLimits,
+    ) -> DesignResult<(AkDesignDocument, AssetStore)> {
+        let section = self.open_fig_section(fig_rel_path, limits)?;
+        let (doc, assets) = import_fig_source_with_budget_and_limits(
+            FigImportSource::File(&section),
+            budget,
+            limits,
+        )?;
+        Ok((doc, Self::materialize_assets(assets, budget)?))
+    }
+
     pub fn import(&self, fig_rel_path: &str, out_stem: &str) -> DesignResult<CommitReport> {
         let (plan, peeked) = self.tx.with_read_lock(|| {
             let peeked = self.peek_manifest_under_fence()?;
             let effective_budget =
                 RequestMemoryBudget::new(peeked.effective_limits.max_peak_request_bytes);
-            let (fig_bytes, fig_guard) = self.read_bytes_budgeted_with_limits(
+            let (doc, assets) = self.load_fig_for_import(
                 fig_rel_path,
-                peeked.effective_limits.max_fig_input_bytes,
-                &peeked.effective_limits,
-                &effective_budget,
-            )?;
-            let (doc, assets) = import_fig_with_budget_and_limits(
-                &fig_bytes,
                 &effective_budget,
                 &peeked.effective_limits,
             )?;
-            drop((fig_bytes, fig_guard));
             let existing_digests =
                 self.collect_workspace_digests_with_limits(&peeked.effective_limits)?;
             Self::verify_manifest_digest_against_peeked(&existing_digests, &peeked)?;
@@ -80,18 +90,11 @@ impl DesignEngine {
             let peeked = self.peek_manifest_under_fence()?;
             let effective_budget =
                 RequestMemoryBudget::new(peeked.effective_limits.max_peak_request_bytes);
-            let (fig_bytes, fig_guard) = self.read_bytes_budgeted_with_limits(
+            let (doc, assets) = self.load_fig_for_import(
                 fig_rel_path,
-                peeked.effective_limits.max_fig_input_bytes,
-                &peeked.effective_limits,
-                &effective_budget,
-            )?;
-            let (doc, assets) = import_fig_with_budget_and_limits(
-                &fig_bytes,
                 &effective_budget,
                 &peeked.effective_limits,
             )?;
-            drop((fig_bytes, fig_guard));
             let existing_digests =
                 self.collect_workspace_digests_with_limits(&peeked.effective_limits)?;
             Self::verify_manifest_digest_against_peeked(&existing_digests, &peeked)?;

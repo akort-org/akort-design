@@ -16,6 +16,11 @@ use super::node_import::NodeProjectionCtx;
 use super::paints::paint_from_kiwi;
 use super::utf::{guid_from_kiwi, is_unset_guid, vector_from_kiwi};
 
+mod layer;
+
+use layer::{LayerTarget, collect_layer_targets, layer_from_row};
+pub(super) use layer::{layer_export_error, layer_to_row_fields};
+
 const STR_ENTRY: usize = std::mem::size_of::<String>() * 2 + 48;
 const OWNER_ENTRY: usize = std::mem::size_of::<((WireGuid, String), WireGuid)>() + 48;
 const DEF_ID_ENTRY: usize =
@@ -338,7 +343,14 @@ pub(super) fn import_native_instance_overrides(
         let (sc, vt, ws) = (ctx.schema, ctx.var_guid_to_token, ctx.wire_to_sha256);
         a.iter().map(|p| paint_from_kiwi(p, sc, vt, ws)).collect()
     };
-    for ov in sd.and_then(|s| arr(s, "symbolOverrides")).unwrap_or(&[]) {
+    let rows = sd.and_then(|s| arr(s, "symbolOverrides")).unwrap_or(&[]);
+    if rows.is_empty() {
+        return Ok(sink.out);
+    }
+    let (paths, gn) = (ctx.override_paths, ctx.guid_to_node_id);
+    let scope = paths.instance_scope(nc, gn);
+    let filled = arr(nc, "fillPaints").is_some_and(|a| !a.is_empty());
+    for ov in rows {
         let rgs = ov.field("guidPath").and_then(|g| arr(g, "guids"));
         if let Some(gs) = rgs
             && gs.len() > ctx.max_nesting_depth
@@ -346,17 +358,22 @@ pub(super) fn import_native_instance_overrides(
             return Err(lim("MAX_INSTANCE_DEPTH", gs.len(), ctx.max_nesting_depth));
         }
         let gs: Vec<_> = rgs.map_or_else(Vec::new, |a| a.iter().filter_map(vguid).collect());
-        if gs.is_empty() || (gs.len() == 1 && sym == Some(gs[0])) {
-            if gs.is_empty()
-                && let Some(a) = arr(ov, "componentPropAssignments")
-            {
+        let node_gs = paths.resolve_guids(&scope, &gs, gn);
+        let Some(&target) = node_gs.last() else {
+            if let Some(a) = arr(ov, "componentPropAssignments") {
                 sink.assigns(a, "")?;
             }
             continue;
+        };
+        if node_gs.len() == 1 && sym == Some(target) {
+            // Everything else on a root row repeats what the instance's own nodeChange carries.
+            if !filled && arr(ov, "fillPaints").is_some_and(<[K]>::is_empty) {
+                sink.push(gnid(target, ctx).as_str(), OV::Fills(vec![]))?;
+            }
+            continue;
         }
-        let ids = ctx
-            .override_paths
-            .resolve_path(sym, &gs, ctx.guid_to_node_id);
+        let ids = paths.resolve_path(&scope, &gs, gn);
+        let (own, parent) = paths.stack_modes(target);
         let pts: Vec<_> = ids.iter().map(NodeId::as_str).collect();
         let tp = pts.join("/");
         if let Some(sg) = ov.field("overriddenSymbolID").and_then(vguid) {
@@ -377,6 +394,7 @@ pub(super) fn import_native_instance_overrides(
             arr(ov, "strokePaints").map(|a| OV::StrokePaints(dec(a))),
             sz.map(|(width, height)| OV::Size { width, height }),
             op.filter(|v| v.is_finite()).map(OV::Opacity),
+            layer_from_row(ov, own, parent).map(|l| OV::Layer(Box::new(l))),
         ];
         for v in vals.into_iter().flatten() {
             sink.push(&tp, v)?;
@@ -392,6 +410,7 @@ pub(super) struct ComponentPropIdMap {
     node_parents: BTreeMap<NodeId, NodeId>,
     instance_components: BTreeMap<NodeId, NodeId>,
     global_ref_ids: BTreeMap<String, WireGuid>,
+    layer_targets: BTreeMap<NodeId, LayerTarget>,
 }
 
 impl ComponentPropIdMap {
@@ -432,6 +451,7 @@ impl ComponentPropIdMap {
     ) -> DesignResult<(Self, MemoryReservation)> {
         let mut m = Self::default();
         let mut res = budget.try_reserve(0)?;
+        m.layer_targets = collect_layer_targets(doc, budget, &mut res)?;
         for (ds, cs) in &pres.def_to_canonical {
             if let Some(dg) = parse_wire_guid_str(ds) {
                 alloc.reserve(dg);

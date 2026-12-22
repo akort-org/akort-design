@@ -4,7 +4,7 @@ use taffy::geometry::Size;
 use taffy::style::{AvailableSpace, Style};
 use taffy::{Baselines, LayoutInput, LayoutOutput, compute_leaf_layout};
 
-use super::resolve_occ::{resolve_occurrence, resolve_root_occurrence};
+use super::resolve_occ::{ResolvedOccurrence, resolve_occurrence, resolve_root_occurrence};
 use super::style_map::{is_auto_layout, measure_standalone_text};
 use super::{
     LayoutContext, LeafContext, NodePlacement, ParentFrame, PreservedTextDims, TextLeafContext,
@@ -14,8 +14,8 @@ pub(super) const PRESERVED_WIDTH_TOLERANCE: f32 = 1.0;
 const HUG_WIDTH_CEIL_EPSILON: f32 = 1e-3;
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    AkDesignDocument, ConstraintAxis, LayoutBox, NodeId, NodeKind, NodeRecord, OccurrenceId,
-    ResolvedView, SizingMode, TextAutoResize, Transform2D,
+    AkDesignDocument, ConstraintAxis, Constraints, LayoutBox, NodeId, NodeKind, NodeRecord,
+    OccurrenceId, ResolvedView, SizingMode, TextAutoResize, Transform2D,
 };
 use crate::layout::bounds::{
     apply_constraints, build_local_transform2d, compose_transform2d,
@@ -278,6 +278,51 @@ impl<'a> LayoutContext<'a> {
         Ok((bx.render_x, bx.render_y, bx.render_width, bx.render_height))
     }
 
+    /// Figma stores a group as `MIN`; on an axis where all its visible children scale, the group scales too.
+    fn effective_constraints(
+        &self,
+        occ: &ResolvedOccurrence<'_>,
+        depth: usize,
+    ) -> DesignResult<Constraints> {
+        let mut constraints = occ.node.constraints;
+        let mut scales_h = constraints.horizontal == ConstraintAxis::Min;
+        let mut scales_v = constraints.vertical == ConstraintAxis::Min;
+        if !matches!(occ.node.kind, NodeKind::BooleanOperation | NodeKind::Group)
+            || !(scales_h || scales_v)
+        {
+            return Ok(constraints);
+        }
+        if depth > self.max_ast_depth {
+            return Err(DesignError::LimitExceeded {
+                limit: "MAX_AST_DEPTH",
+                actual: depth as u64,
+                max: self.max_ast_depth as u64,
+            });
+        }
+        let mut any_visible = false;
+        for (child_occ, child_src) in &occ.children {
+            let Some(child) = resolve_occurrence(self.doc, self.resolved, child_occ, child_src)
+                .filter(|child| child.node.visible)
+            else {
+                continue;
+            };
+            any_visible = true;
+            let child_constraints = self.effective_constraints(&child, depth + 1)?;
+            scales_h &= child_constraints.horizontal == ConstraintAxis::Scale;
+            scales_v &= child_constraints.vertical == ConstraintAxis::Scale;
+            if !(scales_h || scales_v) {
+                break;
+            }
+        }
+        if any_visible && scales_h {
+            constraints.horizontal = ConstraintAxis::Scale;
+        }
+        if any_visible && scales_v {
+            constraints.vertical = ConstraintAxis::Scale;
+        }
+        Ok(constraints)
+    }
+
     pub(super) fn layout_constrained_children(
         &mut self,
         children: &[(OccurrenceId, NodeId)],
@@ -297,40 +342,8 @@ impl<'a> LayoutContext<'a> {
             if !child_node.visible {
                 continue;
             }
-            let mut eff_constraints = child_node.constraints;
-            if matches!(
-                child_node.kind,
-                NodeKind::BooleanOperation | NodeKind::Group
-            ) && (eff_constraints.horizontal == ConstraintAxis::Min
-                || eff_constraints.vertical == ConstraintAxis::Min)
-                && !child_resolved.children.is_empty()
-            {
-                let mut any_visible = false;
-                let mut all_scale_h = true;
-                let mut all_scale_v = true;
-                for (gc_occ, gc_src) in &child_resolved.children {
-                    if let Some(gc) = resolve_occurrence(self.doc, self.resolved, gc_occ, gc_src)
-                        && gc.node.visible
-                    {
-                        any_visible = true;
-                        if gc.node.constraints.horizontal != ConstraintAxis::Scale {
-                            all_scale_h = false;
-                        }
-                        if gc.node.constraints.vertical != ConstraintAxis::Scale {
-                            all_scale_v = false;
-                        }
-                    }
-                }
-                if any_visible {
-                    if eff_constraints.horizontal == ConstraintAxis::Min && all_scale_h {
-                        eff_constraints.horizontal = ConstraintAxis::Scale;
-                    }
-                    if eff_constraints.vertical == ConstraintAxis::Min && all_scale_v {
-                        eff_constraints.vertical = ConstraintAxis::Scale;
-                    }
-                }
-            }
-            let (cx, cy, cw, ch) = apply_constraints(
+            let eff_constraints = self.effective_constraints(&child_resolved, parent.depth)?;
+            let (mut cx, mut cy, cw, ch) = apply_constraints(
                 sanitize_coord(child_node.transform.m02),
                 sanitize_coord(child_node.transform.m12),
                 sanitize_non_neg(child_node.width),
@@ -374,6 +387,28 @@ impl<'a> LayoutContext<'a> {
             } else {
                 (Some(cw), Some(ch))
             };
+
+            // A viewport override can resize ancestors, which makes the saved position stale.
+            if forced_w.is_none()
+                && forced_h.is_none()
+                && self.resolved.viewport.is_none()
+                && child_node.kind == NodeKind::Text
+                && child_node
+                    .text
+                    .as_ref()
+                    .is_some_and(|text| text.auto_resize == TextAutoResize::WidthAndHeight)
+                && let Some([saved_x, saved_y]) = self
+                    .preserved_text_dims(
+                        &child_resolved.occ_id,
+                        &child_resolved.source_id,
+                        child_node,
+                    )
+                    .and_then(|dims| dims.local_pos)
+                && saved_x.is_finite()
+                && saved_y.is_finite()
+            {
+                (cx, cy) = (saved_x, saved_y);
+            }
 
             let (abs_x, abs_y) = transform_point_2d(parent.world_ts, cx, cy);
             let bounds = self.layout_standalone_node(

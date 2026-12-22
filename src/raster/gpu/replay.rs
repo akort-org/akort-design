@@ -10,7 +10,9 @@ use super::readback::{readback_texture_rgba_async, wait_for_submitted_work_async
 use super::replay_draw::{self, BooleanStroke, DrawPaint, DrawState, PathStroke};
 use super::replay_effects::{self, IsolatedLayer, LayerStack, MaskGroup, PassThroughLayer, Shadow};
 use super::replay_state::{GpuReplayInputs, GpuReplaySession};
-use super::replay_supersample::{SupersamplePlan, downsample_2x, plan_supersample};
+use super::replay_supersample::{
+    ReplayAttempt, SupersamplePlan, downsample_2x, plan_supersample, step_down_diagnostic,
+};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{CapabilityDiagnostic, ColorRgba, Transform2D};
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
@@ -402,10 +404,10 @@ fn replay_once(
     resources: &mut GpuReplayResources<'_>,
     dl: &DisplayList,
     target: GpuReplayTarget,
-    supersample: bool,
+    attempt: ReplayAttempt,
     diagnostics: &mut Vec<CapabilityDiagnostic>,
 ) -> DesignResult<PooledTexture> {
-    let (factor, ts) = (if supersample { 2 } else { 1 }, target.viewport_ts);
+    let (factor, ts) = (attempt.factor(), target.viewport_ts);
     let scale = factor as f32;
     let inputs = GpuReplayInputs {
         ctx: resources.ctx,
@@ -427,12 +429,15 @@ fn replay_once(
         eff_scale: target.eff_scale * scale,
         target_size: target.target_size.map(|side| side * factor),
     };
-    let replayer = GpuDisplayListReplayer::new(inputs, dl, target.background)?;
-    replayer.replay(supersample.then_some(target.target_size))
+    let mut replayer = GpuDisplayListReplayer::new(inputs, dl, target.background)?;
+    replayer.session.work.pyramid_large_blurs = attempt == ReplayAttempt::DoublePyramid;
+    replayer.replay((factor == 2).then_some(target.target_size))
 }
 
 /// Renders into a premultiplied `Rgba8Unorm` texture of the target size, supersampled 2x where the
 /// CPU would be, and adds the recorded and the replay diagnostics without duplicates.
+///
+/// A 2x frame over the texel cap is retried at 2x with pyramid blurs, and only then at 1x.
 pub async fn render_display_list_to_texture_async(
     mut resources: GpuReplayResources<'_>,
     dl: &DisplayList,
@@ -443,42 +448,38 @@ pub async fn render_display_list_to_texture_async(
         push_diagnostic_dedup_into(diagnostics, recorded.clone());
     }
     let ctx = resources.ctx;
-    let max_dimension = ctx.limits.max_texture_dimension_2d;
-    let vram_cap = ctx.vram_budget().limit_bytes();
-    let plan = plan_supersample(
+    let mut attempt = match plan_supersample(
         target.eff_scale,
         target.target_size,
-        max_dimension,
-        vram_cap,
-    );
-    let (limit, actual, max) = match plan {
-        SupersamplePlan::Inactive => {
-            return replay_once(&mut resources, dl, target, false, diagnostics);
+        ctx.limits.max_texture_dimension_2d,
+        ctx.vram_budget().limit_bytes(),
+    ) {
+        SupersamplePlan::Inactive => ReplayAttempt::Single,
+        SupersamplePlan::Active => ReplayAttempt::DoubleExact,
+        SupersamplePlan::Refused { limit, actual, max } => {
+            let refused = step_down_diagnostic(ReplayAttempt::Single, limit, actual, max);
+            push_diagnostic_dedup_into(diagnostics, refused);
+            ReplayAttempt::Single
         }
-        SupersamplePlan::Refused { limit, actual, max } => (limit, actual, max),
-        SupersamplePlan::Active => {
-            let kept = diagnostics.len();
-            match replay_once(&mut resources, dl, target, true, diagnostics) {
-                Err(DesignError::LimitExceeded { limit, actual, max }) => {
-                    diagnostics.truncate(kept);
-                    // Submissions in flight still hold host budget and VRAM that the retry needs.
-                    wait_for_submitted_work_async(ctx).await?;
-                    resources.pool.trim();
-                    (limit, actual, max)
-                }
-                result => return result,
+    };
+    let kept = diagnostics.len();
+    loop {
+        match replay_once(&mut resources, dl, target, attempt, diagnostics) {
+            Err(DesignError::LimitExceeded { limit, actual, max })
+                if attempt != ReplayAttempt::Single =>
+            {
+                // Only what describes the frame that is finally returned may stay.
+                diagnostics.truncate(kept);
+                // Submissions in flight still hold host budget and VRAM that the retry needs.
+                wait_for_submitted_work_async(ctx).await?;
+                resources.pool.trim();
+                attempt = attempt.after_limit(limit, dl, target.eff_scale);
+                let stepped = step_down_diagnostic(attempt, limit, actual, max);
+                push_diagnostic_dedup_into(diagnostics, stepped);
             }
+            result => return result,
         }
-    };
-    let fallback = CapabilityDiagnostic {
-        code: "GpuSupersampleFallback".to_owned(),
-        node_id: None,
-        message: format!(
-            "2x supersampling exceeded {limit} ({actual} > {max}); falling back to 1x rendering"
-        ),
-    };
-    push_diagnostic_dedup_into(diagnostics, fallback);
-    replay_once(&mut resources, dl, target, false, diagnostics)
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]

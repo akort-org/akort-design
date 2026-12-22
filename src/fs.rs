@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use crate::error::{DesignError, DesignResult};
 use crate::limits::{DesignLimits, HARD_MAX_PROJECT_FILES, HARD_MAX_PROJECT_TOTAL_BYTES};
 
+pub use crate::fs_section::{FileSection, SectionReader};
+
 #[cfg(unix)]
 use std::io::{Read, Write};
 #[cfg(unix)]
@@ -366,6 +368,23 @@ impl JailedFs {
             return Err(path_outside(rel_path, "target is not a regular file"));
         }
         Ok((fd, st))
+    }
+
+    /// Opens a workspace file of any size for seekable reads pinned to its current identity.
+    #[cfg(unix)]
+    pub fn open_section(&self, rel_path: &str) -> DesignResult<FileSection> {
+        let (fd, _) = self.open_regular_file(rel_path)?;
+        FileSection::from_file(std::fs::File::from(fd), rel_path)
+    }
+
+    #[cfg(not(unix))]
+    pub fn open_section(&self, _rel_path: &str) -> DesignResult<FileSection> {
+        Err(DesignError::UnsupportedPlatformJail)
+    }
+
+    /// Same digest as `stat_digest`, without a size limit; fails if the file changes while it is hashed.
+    pub fn stat_digest_streamed(&self, rel_path: &str) -> DesignResult<FileDigest> {
+        self.open_section(rel_path)?.digest()
     }
 }
 

@@ -4,6 +4,7 @@ use std::ops::Range;
 
 use wgpu::BindingResource::{Sampler, TextureView as View};
 
+use super::super::EXACT_BLUR_SIGMA;
 use super::super::device::{PoolTextureFormat, PooledTexture, TextureKey};
 use super::super::flatten::{FlattenedPath, RG16_FLOAT_CHUNK_TRIANGLES, WindingRoute};
 use super::super::pack::{
@@ -23,8 +24,6 @@ use crate::raster::{push_diagnostic_dedup_into, transform2d_to_skia};
 
 /// Blurs at or below this sigma change nothing, as on the CPU.
 pub(super) const MIN_SIGMA: f32 = 0.05;
-/// Largest sigma that is never approximated, whatever it costs.
-const EXACT_SIGMA: f32 = 24.0;
 /// Reach at which the CPU truncates every Gaussian kernel.
 const MAX_KERNEL_RADIUS: u32 = 256;
 const MAX_PYRAMID_LEVELS: f32 = 4.0;
@@ -444,18 +443,24 @@ pub fn run_exact_or_pyramid_blur(
     let work = &session.work;
     let left = work.max_texel_ops().saturating_sub(work.texel_ops());
     let cost = (2 * texel_count(size)).saturating_mul(u64::from(2 * radius + 1));
-    if sigma <= EXACT_SIGMA || cost <= left {
+    let forced = work.pyramid_large_blurs;
+    if sigma <= EXACT_BLUR_SIGMA || (cost <= left && !forced) {
         return exact_blur(session, exact, source, sigma, radius);
     }
 
-    let levels = (sigma / EXACT_SIGMA).log2().ceil();
+    let levels = (sigma / EXACT_BLUR_SIGMA).log2().ceil();
     let levels = levels.clamp(1.0, MAX_PYRAMID_LEVELS) as u32;
     let [width, height] = size;
+    let reason = if forced {
+        "would use up the GPU work cap of the 2x frame"
+    } else {
+        "exceeds the remaining GPU work cap"
+    };
     let diagnostic = CapabilityDiagnostic {
         code: "GpuBlurApproximation".to_owned(),
         node_id: None,
         message: format!(
-            "a {width}x{height} px Gaussian blur of sigma {sigma} exceeds the remaining GPU work cap and was approximated by a {levels}-level pyramid"
+            "a {width}x{height} px Gaussian blur of sigma {sigma} {reason} and was approximated by a {levels}-level pyramid"
         ),
     };
     push_diagnostic_dedup_into(session.diagnostics, diagnostic);

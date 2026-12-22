@@ -1,14 +1,13 @@
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use akort_design::assets::enforce_budget_ceiling;
 use akort_design::engine::{CommitReport, DesignEngine, DesignEngineConfig};
 use akort_design::error::{DesignError, DesignResult};
-use akort_design::fs::WorkspaceFs;
+use akort_design::fs::{FileSection, WorkspaceFs};
 use akort_design::ir::FilePrecondition;
-use akort_design::kiwi::convert::import_fig_with_budget_and_limits;
+use akort_design::kiwi::convert::{FigImportSource, import_fig_source_with_budget_and_limits};
 use akort_design::lang::AkDesignFormatter;
-use akort_design::limits::{DesignLimits, MemoryReservation, RequestMemoryBudget};
+use akort_design::limits::RequestMemoryBudget;
 use akort_design::linker::MANIFEST_FILE;
 use akort_design::split_io::{plan_single_file_import_with_limits, split_import_with_limits};
 
@@ -158,9 +157,9 @@ fn run_import_with_root(
 
     let root_effective = root_engine.peek_effective_limits()?;
     let budget = RequestMemoryBudget::new(root_effective.max_peak_request_bytes);
-    // Single capped jailed read before creating any output dir avoids stat_digest double-read.
-    let preloaded_fig = if !fig_is_abs {
-        Some(read_jailed_fig_locked(&root_engine, fig_rel, &budget)?)
+    // Open and preflight the jailed file before creating any output dir.
+    let jailed_fig = if !fig_is_abs {
+        Some(open_jailed_fig_locked(&root_engine, fig_rel)?)
     } else {
         None
     };
@@ -204,9 +203,9 @@ fn run_import_with_root(
         }
     };
 
-    if let Some((fig_bytes, fig_res)) = preloaded_fig {
+    if let Some(section) = jailed_fig {
         let target = dest_engine.as_ref().unwrap_or(&root_engine);
-        return commit_imported_fig_bytes(target, fig_bytes, fig_res, &budget, stem.as_deref());
+        return commit_imported_fig(target, &section, &budget, stem.as_deref());
     }
 
     let abs_fig = Path::new(fig);
@@ -225,36 +224,20 @@ fn run_import_with_root(
     }
 }
 
-fn read_jailed_fig_once(
-    engine: &DesignEngine,
-    rel_path: &str,
-    effective: &DesignLimits,
-    max_bytes: usize,
-    budget: &RequestMemoryBudget,
-) -> DesignResult<(Vec<u8>, MemoryReservation)> {
-    enforce_budget_ceiling(budget)?;
-    let cap = max_bytes.min(budget.limit_bytes());
-    let mut reservation = budget.try_reserve(cap)?;
-    let bytes = engine.read_workspace_bytes_with_limits(rel_path, effective, cap)?;
-    let resident = bytes.capacity().max(bytes.len());
-    if resident != reservation.bytes() {
-        reservation.resize(resident)?;
-    }
-    Ok((bytes, reservation))
-}
-
-fn commit_imported_fig_bytes(
+fn commit_imported_fig(
     dest_engine: &DesignEngine,
-    fig_bytes: Vec<u8>,
-    fig_res: MemoryReservation,
+    section: &FileSection,
     budget: &RequestMemoryBudget,
     stem: Option<&str>,
 ) -> DesignResult<CommitReport> {
     let peeked = dest_engine.peek_manifest_snapshot()?;
     let eff_budget = budget.with_effective_cap(peeked.effective_limits.max_peak_request_bytes);
-    let (doc, assets) =
-        import_fig_with_budget_and_limits(&fig_bytes, &eff_budget, &peeked.effective_limits)?;
-    drop((fig_bytes, fig_res));
+    let (doc, streamed_assets) = import_fig_source_with_budget_and_limits(
+        FigImportSource::File(section),
+        &eff_budget,
+        &peeked.effective_limits,
+    )?;
+    let assets = DesignEngine::materialize_assets(streamed_assets, &eff_budget)?;
     let plan = dest_engine.tx().with_read_lock(|| {
         let existing_digests =
             dest_engine.collect_workspace_digests_for_limits(&peeked.effective_limits)?;
@@ -309,22 +292,10 @@ fn commit_imported_fig_bytes(
     )
 }
 
-fn read_jailed_fig_locked(
-    engine: &DesignEngine,
-    fig_rel: &str,
-    budget: &RequestMemoryBudget,
-) -> DesignResult<(Vec<u8>, MemoryReservation)> {
+fn open_jailed_fig_locked(engine: &DesignEngine, fig_rel: &str) -> DesignResult<FileSection> {
     engine.with_peeked_read_fence(|peeked| {
-        let max_fig = peeked.effective_limits.max_fig_input_bytes;
-        let eff_budget = budget.with_effective_cap(peeked.effective_limits.max_peak_request_bytes);
         let _digests = engine.collect_and_verify_workspace_digests(peeked)?;
-        read_jailed_fig_once(
-            engine,
-            fig_rel,
-            &peeked.effective_limits,
-            max_fig,
-            &eff_budget,
-        )
+        engine.open_fig_section(fig_rel, &peeked.effective_limits)
     })
 }
 
@@ -340,8 +311,8 @@ fn import_from_jailed_root(
         .max_peak_request_bytes
         .min(dest_effective.max_peak_request_bytes);
     let budget = RequestMemoryBudget::new(cap);
-    let (bytes, bytes_res) = read_jailed_fig_locked(root_engine, fig_rel, &budget)?;
-    commit_imported_fig_bytes(dest_engine, bytes, bytes_res, &budget, stem)
+    let section = open_jailed_fig_locked(root_engine, fig_rel)?;
+    commit_imported_fig(dest_engine, &section, &budget, stem)
 }
 
 fn import_external(
@@ -351,9 +322,9 @@ fn import_external(
 ) -> DesignResult<CommitReport> {
     let effective = engine.peek_effective_limits()?;
     let budget = RequestMemoryBudget::new(effective.max_peak_request_bytes);
-    let (bytes, bytes_res) =
-        io_util::read_regular_file_budgeted(fig, effective.max_fig_input_bytes, &budget)?;
-    commit_imported_fig_bytes(engine, bytes, bytes_res, &budget, stem)
+    let section = FileSection::open_external(fig)?;
+    section.preflight_fig(&effective)?;
+    commit_imported_fig(engine, &section, &budget, stem)
 }
 
 fn try_rel_under_root(root_path: &Path, canon_root: &Path, abs_path: &Path) -> Option<String> {

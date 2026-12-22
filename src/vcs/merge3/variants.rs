@@ -547,6 +547,21 @@ pub(super) fn is_valid_component_property_target(
     false
 }
 
+/// The instance's own component when `target_path` names it by id or source id; descendants are not searched.
+pub(super) fn component_named_by_target<'a>(
+    comp_node: &'a NodeRecord,
+    selected_comp: &'a NodeRecord,
+    target_path: &str,
+) -> Option<&'a NodeRecord> {
+    [comp_node, selected_comp].into_iter().find(|comp| {
+        comp.id.as_str() == target_path
+            || comp
+                .source_id
+                .as_ref()
+                .is_some_and(|s| s.as_str() == target_path)
+    })
+}
+
 fn override_target_exists_in_component(
     doc: &AkDesignDocument,
     selected_comp: &NodeRecord,
@@ -821,6 +836,10 @@ pub(super) fn validate_instance_overrides_with_limits(
             if is_prop && is_valid_component_property_target(doc, comp_node, &ov.target_path) {
                 continue;
             }
+            let named_comp = component_named_by_target(comp_node, selected_comp, &ov.target_path);
+            if named_comp.is_some() && matches!(ov.value, OverrideValue::Fills(_)) {
+                continue;
+            }
             if !override_target_exists_in_component(
                 doc,
                 selected_comp,
@@ -829,6 +848,12 @@ pub(super) fn validate_instance_overrides_with_limits(
                 is_prop,
                 limits,
             ) {
+                if let Some(comp) = named_comp {
+                    return Err(DesignError::Validation(format!(
+                        "instance `{}` instance_overrides[{ov_idx}] targets component `{}` itself, where only Fills overrides are supported",
+                        node.id, comp.id
+                    )));
+                }
                 return Err(DesignError::Validation(format!(
                     "instance `{}` instance_overrides[{ov_idx}] target_path `{}` does not resolve inside component `{}`",
                     node.id, ov.target_path, selected_comp.id
@@ -838,3 +863,7 @@ pub(super) fn validate_instance_overrides_with_limits(
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "root_override_tests.rs"]
+mod root_override_tests;

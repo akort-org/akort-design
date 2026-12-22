@@ -3,9 +3,10 @@ use std::io::Cursor;
 use image::{ImageError, ImageFormat, ImageReader, Limits};
 use sha2::{Digest, Sha256};
 
-use super::inventory::is_lowercase_sha256_hex;
+use crate::assets::png_budget::PNG_SIGNATURE;
+use crate::assets::reduce::{ensure_sha256_format, ensure_sha256_matches, verify_png_stream};
 use crate::error::{DesignError, DesignResult};
-use crate::ir::AssetSnapshot;
+use crate::ir::{AssetSnapshot, AssetStream};
 use crate::limits::{
     DesignLimits, ImageDecodeFormat, MAX_IMAGE_DECODED_BYTES, MAX_IMAGE_EDGE,
     MAX_IMAGE_ENCODED_BYTES, RequestMemoryBudget, estimate_image_decode_total_bytes,
@@ -31,7 +32,8 @@ pub fn verify_image_bytes_with_budget(
     if bytes.is_empty() {
         return Err(DesignError::Validation("image asset is empty".to_owned()));
     }
-    if bytes.len() > MAX_IMAGE_ENCODED_BYTES {
+    let stream_png = needs_png_stream(bytes, &limits);
+    if bytes.len() > MAX_IMAGE_ENCODED_BYTES && !stream_png {
         return Err(DesignError::LimitExceeded {
             limit: "MAX_IMAGE_ENCODED_BYTES",
             actual: bytes.len() as u64,
@@ -46,19 +48,14 @@ pub fn verify_image_bytes_with_budget(
         });
     }
 
-    let sha256 = sha256_hex(bytes);
-    if let Some(expected) = expected_sha256 {
-        if !is_lowercase_sha256_hex(expected) {
-            return Err(DesignError::Validation(format!(
-                "invalid expected SHA-256 digest `{expected}`: expected 64 lowercase hex characters"
-            )));
-        }
-        if expected != sha256 {
-            return Err(DesignError::Validation(format!(
-                "asset SHA-256 mismatch: expected `{expected}`, computed `{sha256}`"
-            )));
-        }
+    if stream_png {
+        let stream = AssetStream::from_slice(bytes);
+        return verify_png_stream(stream, expected_sha256, &limits, budget);
     }
+
+    let sha256 = sha256_hex(bytes);
+    ensure_sha256_format(expected_sha256)?;
+    ensure_sha256_matches(expected_sha256, &sha256)?;
 
     let reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
@@ -176,6 +173,22 @@ struct ImageHeaderInfo {
     height: u32,
     decode_format: ImageDecodeFormat,
     decoded_bytes_per_pixel: u64,
+    interlaced: bool,
+}
+
+/// True for a non-interlaced PNG over the encoded or decoded cap; bad headers keep the strict path.
+fn needs_png_stream(bytes: &[u8], limits: &DesignLimits) -> bool {
+    if !bytes.starts_with(PNG_SIGNATURE) {
+        return false;
+    }
+    probe_png_header(bytes).is_ok_and(|header| {
+        let decoded_bytes = u64::from(header.width)
+            .saturating_mul(u64::from(header.height))
+            .saturating_mul(header.decoded_bytes_per_pixel);
+        let max_decoded_bytes = limits.max_image_decoded_bytes.min(MAX_IMAGE_DECODED_BYTES);
+        !header.interlaced
+            && (bytes.len() > MAX_IMAGE_ENCODED_BYTES || decoded_bytes > max_decoded_bytes as u64)
+    })
 }
 
 fn probe_image_header(bytes: &[u8], format: ImageFormat) -> DesignResult<ImageHeaderInfo> {
@@ -239,6 +252,7 @@ fn probe_png_header(bytes: &[u8]) -> DesignResult<ImageHeaderInfo> {
         height: info.height,
         decode_format: ImageDecodeFormat::Png,
         decoded_bytes_per_pixel,
+        interlaced: info.interlaced,
     })
 }
 
@@ -309,6 +323,7 @@ fn probe_jpeg_header(bytes: &[u8]) -> DesignResult<ImageHeaderInfo> {
                 height,
                 decode_format: ImageDecodeFormat::Jpeg { progressive },
                 decoded_bytes_per_pixel: 4,
+                interlaced: false,
             });
         }
         i = seg_end;
@@ -443,6 +458,7 @@ fn probe_webp_header(bytes: &[u8]) -> DesignResult<ImageHeaderInfo> {
         height,
         decode_format,
         decoded_bytes_per_pixel: 4,
+        interlaced: false,
     })
 }
 

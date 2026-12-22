@@ -768,7 +768,11 @@ fn validate_document_and_assets_clamp_to_hard_ceilings() {
         ..DesignLimits::large_file()
     };
     let png_8193 = crafted_png_header(8_193, 1);
-    let bomb_png = crafted_png_header(4_096, 4_096);
+    // Interlaced, because an oversized non-interlaced PNG is reduced instead of rejected.
+    let mut bomb_png = crafted_png_header(4_096, 4_096);
+    bomb_png[28] = 1;
+    let crc = crc32fast::hash(&bomb_png[12..29]);
+    bomb_png[29..33].copy_from_slice(&crc.to_be_bytes());
     let cases = [
         (
             "img.edge",

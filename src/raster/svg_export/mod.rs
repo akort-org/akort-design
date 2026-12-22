@@ -9,18 +9,22 @@ mod xml_util;
 
 pub(crate) use xml_util::fmt_f32;
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::io::Cursor;
+use std::io::{Cursor, Read as _};
 
 use base64::Engine as _;
 use image::ImageReader;
 
 use crate::error::{DesignError, DesignResult};
+use crate::fs_section::design_from_io;
 use crate::ir::{
     AkDesignDocument, BlendMode, CapabilityDiagnostic, EffectKind, GradientStop, ImageFilters,
     NodeId, NodeRecord, OccurrenceId, ResolvedView, Transform2D,
 };
 use crate::layout::{ResolvedOccurrence, resolve_root_occurrence};
+use crate::limits::MemoryReservation;
+use crate::raster::surface::ceil_surface_edge;
 use crate::raster::{RequestMemoryBudget, compute_page_crop_bounds, resolve_standalone_target};
 use crate::traits::{AssetLookup, IconResolver, TextShaper};
 
@@ -30,6 +34,7 @@ use xml_util::{
     write_indent, write_tag,
 };
 
+type BudgetedAsset<'a> = (Cow<'a, [u8]>, Option<MemoryReservation>);
 type BooleanMaskResult = (String, (f32, f32, f32, f32));
 type BooleanOperand<'a> = (
     ResolvedOccurrence<'a>,
@@ -86,6 +91,44 @@ impl AssetLookup for EmptyAssets {
     }
 }
 
+/// Borrows in-memory bytes, else reads the whole stream charged to `budget`; only an unknown hash is `None`.
+fn read_asset_budgeted<'a>(
+    assets: &'a dyn AssetLookup,
+    hash: &str,
+    budget: &RequestMemoryBudget,
+) -> DesignResult<Option<BudgetedAsset<'a>>> {
+    if let Some(bytes) = assets.get_asset(hash) {
+        return Ok(Some((Cow::Borrowed(bytes), None)));
+    }
+    let Some(stream) = assets.open_asset(hash)? else {
+        return Ok(None);
+    };
+    let limit_error = || DesignError::LimitExceeded {
+        limit: "MAX_PEAK_REQUEST_BYTES",
+        actual: stream.byte_len,
+        max: budget.limit_bytes() as u64,
+    };
+    let expected = usize::try_from(stream.byte_len).map_err(|_| limit_error())?;
+    let mut reservation = budget.try_reserve(expected)?;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(expected)
+        .map_err(|_| limit_error())?;
+    // The extra byte drives the reader to EOF, where streamed sources verify their checksum.
+    stream
+        .reader
+        .take(stream.byte_len.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(design_from_io)?;
+    if bytes.len() != expected {
+        return Err(DesignError::Codec(format!(
+            "image asset `{hash}` does not match its declared length of {expected} bytes"
+        )));
+    }
+    reservation.resize(bytes.capacity())?;
+    Ok(Some((Cow::Owned(bytes), Some(reservation))))
+}
+
 pub fn export_svg(
     doc: &AkDesignDocument,
     node_id: &NodeId,
@@ -126,8 +169,8 @@ pub fn export_svg_with_budget(
     let target = resolve_standalone_target(doc, resolved, node_id)
         .ok_or_else(|| DesignError::NotFound(format!("node `{node_id}` not found")))?;
     let (crop_x, crop_y, crop_w, crop_h) = target.crop_bounds;
-    let width = crop_w.max(1.0);
-    let height = crop_h.max(1.0);
+    let width = ceil_surface_edge(crop_w) as f32;
+    let height = ceil_surface_edge(crop_h) as f32;
 
     let mut ctx = SvgExportContext {
         doc,
@@ -173,8 +216,8 @@ fn export_page_svg(
     budget: &RequestMemoryBudget,
 ) -> DesignResult<SvgExportOutput> {
     let (crop_x, crop_y, raw_w, raw_h) = compute_page_crop_bounds(doc, resolved, page);
-    let width = raw_w.max(1.0);
-    let height = raw_h.max(1.0);
+    let width = ceil_surface_edge(raw_w) as f32;
+    let height = ceil_surface_edge(raw_h) as f32;
 
     let mut ctx = SvgExportContext {
         doc,
@@ -333,7 +376,8 @@ impl<'a> SvgExportContext<'a> {
         if let Some(existing) = self.embedded_images.get(asset_hash) {
             return Ok(Some(existing.clone()));
         }
-        let Some(bytes) = self.assets.get_asset(asset_hash) else {
+        let Some((bytes, bytes_res)) = read_asset_budgeted(self.assets, asset_hash, self.budget)?
+        else {
             self.push_diagnostic_dedup(CapabilityDiagnostic {
                 code: "MissingImageAsset".to_owned(),
                 node_id: Some(node_id.to_owned()),
@@ -341,7 +385,7 @@ impl<'a> SvgExportContext<'a> {
             });
             return Ok(None);
         };
-        let Some(mime) = detect_image_mime(bytes) else {
+        let Some(mime) = detect_image_mime(&bytes) else {
             self.diagnostics.push(CapabilityDiagnostic {
                 code: "UnsupportedImageFormat".to_owned(),
                 node_id: Some(node_id.to_owned()),
@@ -349,7 +393,7 @@ impl<'a> SvgExportContext<'a> {
             });
             return Ok(None);
         };
-        let dims = match ImageReader::new(Cursor::new(bytes))
+        let dims = match ImageReader::new(Cursor::new(&*bytes))
             .with_guessed_format()
             .ok()
             .and_then(|r| r.into_dimensions().ok())
@@ -380,7 +424,9 @@ impl<'a> SvgExportContext<'a> {
         if b64.capacity() != b64_res.bytes() {
             b64_res.resize(b64.capacity())?;
         }
-        base64::engine::general_purpose::STANDARD.encode_string(bytes, &mut b64);
+        base64::engine::general_purpose::STANDARD.encode_string(&bytes, &mut b64);
+        drop(bytes);
+        drop(bytes_res);
         if b64.capacity() != b64_res.bytes() {
             b64_res.resize(b64.capacity())?;
         }
@@ -550,7 +596,7 @@ impl<'a> SvgExportContext<'a> {
         };
         let (iw, ih) = img_ref
             .dims
-            .unwrap_or((w.round().max(1.0) as u32, h.round().max(1.0) as u32));
+            .unwrap_or((ceil_surface_edge(w), ceil_surface_edge(h)));
         let pat_w = (iw as f32 * sf).max(1.0);
         let pat_h = (ih as f32 * sf).max(1.0);
         let filter_id = match filters {

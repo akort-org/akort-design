@@ -1,4 +1,4 @@
-//! LRU cache of decoded images and rasterized fallback SVG icons as GPU textures.
+//! LRU cache of decoded images, inline images and rasterized fallback SVG icons as GPU textures.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -10,10 +10,11 @@ use super::device::{GpuContext, GpuVramBudget, PoolTextureFormat, TextureKey, Vr
 #[cfg(not(target_arch = "wasm32"))]
 use super::readback::wait_for_submission;
 use super::readback::{RowLayout, StagingCharge, ensure_buffer_size, ensure_healthy};
+use crate::assets::png_budget::ImageReduction;
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{CapabilityDiagnostic, Transform2D};
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
-use crate::raster::cpu::{CpuReplayParams, CpuTinySkiaBackend, DecodedImage, ImageRejection};
+use crate::raster::cpu::{CpuReplayParams, CpuTinySkiaBackend, DecodedAsset, tile_scaling_factor};
 use crate::raster::display_list::{DisplayListBuilder, InlineImage, PaintCmd};
 use crate::raster::{alloc_budgeted_pixmap, push_diagnostic_dedup_into};
 use crate::traits::AssetLookup;
@@ -26,9 +27,22 @@ enum ImageKey {
         width: u32,
         height: u32,
     },
+    Inline {
+        digest: [u8; 32],
+        width: u32,
+        height: u32,
+    },
 }
 
 impl ImageKey {
+    fn inline(image: &InlineImage) -> Self {
+        Self::Inline {
+            digest: Sha256::digest(image.rgba()).into(),
+            width: image.width(),
+            height: image.height(),
+        }
+    }
+
     fn svg(tinted_svg: &str, (width, height): (u32, u32)) -> Self {
         Self::Svg {
             digest: Sha256::digest(tinted_svg.as_bytes()).into(),
@@ -44,6 +58,7 @@ pub struct GpuImage {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
     diagnostics: Vec<CapabilityDiagnostic>,
+    reduction: Option<ImageReduction>,
     vram: Arc<VramReservation>,
 }
 
@@ -56,8 +71,14 @@ impl GpuImage {
         &self.view
     }
 
+    /// Size of the texture, which is smaller than the source of a reduced image.
     pub fn size(&self) -> (u32, u32) {
         (self.texture.width(), self.texture.height())
+    }
+
+    /// Scale from texels to node-local units that tiles the image at the size of its source.
+    pub fn tile_scale(&self, scaling_factor: f32) -> f32 {
+        tile_scaling_factor(scaling_factor, self.reduction)
     }
 }
 
@@ -193,22 +214,34 @@ impl GpuImageCache {
         diagnostics: &mut Vec<CapabilityDiagnostic>,
     ) -> DesignResult<Option<Arc<GpuImage>>> {
         let key = ImageKey::Asset(asset_hash.to_owned());
-        if let Some(cached) = self.lru.get(&key) {
-            return Ok(Some(cached));
-        }
-        let uploaded = self.retry_after_uploads(ctx, |cache| {
-            match decode_asset(budget, assets, asset_hash, node_id)? {
-                Ok((pixmap, _res)) => cache.upload(ctx, budget, &pixmap, Vec::new()).map(Ok),
-                Err(diagnostic) => Ok(Err(diagnostic)),
+        let image = match self.lru.get(&key) {
+            Some(cached) => cached,
+            None => {
+                let uploaded = self.retry_after_uploads(ctx, |cache| {
+                    let asset = match decode_asset(budget, assets, asset_hash, node_id)? {
+                        Ok(asset) => asset,
+                        Err(diagnostic) => return Ok(Err(diagnostic)),
+                    };
+                    let size = (asset.pixmap.width(), asset.pixmap.height());
+                    let mut image = cache.upload(ctx, budget, size, asset.pixmap.data())?;
+                    image.reduction = asset.reduction;
+                    Ok(Ok(image))
+                })?;
+                match uploaded {
+                    Ok(image) => self.lru.insert(key, image),
+                    Err(diagnostic) => {
+                        push_diagnostic_dedup_into(diagnostics, diagnostic);
+                        return Ok(None);
+                    }
+                }
             }
-        })?;
-        match uploaded {
-            Ok(image) => Ok(Some(self.lru.insert(key, image))),
-            Err(diagnostic) => {
-                push_diagnostic_dedup_into(diagnostics, diagnostic);
-                Ok(None)
-            }
+        };
+        // Every node that draws the image reports the reduction, also on a cache hit.
+        if let Some(reduction) = image.reduction {
+            let diagnostic = reduction.diagnostic(asset_hash, Some(node_id));
+            push_diagnostic_dedup_into(diagnostics, diagnostic);
         }
+        Ok(Some(image))
     }
 
     /// Rasterizes an icon to exactly `px_size` pixels with the CPU backend's SVG renderer.
@@ -228,7 +261,9 @@ impl GpuImageCache {
                 let uploaded = self.retry_after_uploads(ctx, |cache| {
                     let (pixmap, _res, found) =
                         rasterize_svg(budget, tinted_svg, svg_size, px_size)?;
-                    cache.upload(ctx, budget, &pixmap, found)
+                    let mut image = cache.upload(ctx, budget, px_size, pixmap.data())?;
+                    image.diagnostics = found;
+                    Ok(image)
                 })?;
                 self.lru.insert(key, uploaded)
             }
@@ -247,10 +282,14 @@ impl GpuImageCache {
         budget: &RequestMemoryBudget,
         image: &InlineImage,
     ) -> DesignResult<Arc<GpuImage>> {
-        let _ = (ctx, budget, image);
-        Err(DesignError::UnsupportedFeature(
-            "inline images are not supported by the GPU renderer yet".to_owned(),
-        ))
+        let key = ImageKey::inline(image);
+        if let Some(cached) = self.lru.get(&key) {
+            return Ok(cached);
+        }
+        let size = (image.width(), image.height());
+        let uploaded =
+            self.retry_after_uploads(ctx, |cache| cache.upload(ctx, budget, size, image.rgba()))?;
+        Ok(self.lru.insert(key, uploaded))
     }
 
     // Uploads in flight hold host and staging memory, so native waits for them before giving up.
@@ -277,16 +316,17 @@ impl GpuImageCache {
         result
     }
 
+    /// Uploads premultiplied RGBA8 `pixels` in tight rows.
     fn upload(
         &mut self,
         ctx: &GpuContext,
         budget: &RequestMemoryBudget,
-        pixmap: &Pixmap,
-        diagnostics: Vec<CapabilityDiagnostic>,
+        (width, height): (u32, u32),
+        pixels: &[u8],
     ) -> DesignResult<GpuImage> {
         let key = TextureKey {
-            width: pixmap.width(),
-            height: pixmap.height(),
+            width,
+            height,
             format: PoolTextureFormat::Rgba8Unorm,
             sample_count: 1,
             usage: wgpu::TextureUsages::TEXTURE_BINDING
@@ -310,7 +350,7 @@ impl GpuImageCache {
         let mut view = staging.slice(..).get_mapped_range_mut().map_err(|error| {
             DesignError::Render(format!("GPU image upload mapping failed: {error}"))
         })?;
-        for (offset, row) in padded_rows(&layout, pixmap.data()) {
+        for (offset, row) in padded_rows(&layout, pixels) {
             view.slice(offset..offset + row.len()).copy_from_slice(row);
         }
         drop(view);
@@ -360,7 +400,8 @@ impl GpuImageCache {
         Ok(GpuImage {
             texture,
             view,
-            diagnostics,
+            diagnostics: Vec::new(),
+            reduction: None,
             vram: texture_res,
         })
     }
@@ -378,40 +419,14 @@ fn padded_rows<'p>(
         .map(move |(row, bytes)| (row * pitch, bytes))
 }
 
+/// Decodes with the CPU backend, so both backends accept, reduce and reject the same assets.
 fn decode_asset(
     budget: &RequestMemoryBudget,
     assets: &dyn AssetLookup,
     asset_hash: &str,
     node_id: &str,
-) -> DesignResult<Result<DecodedImage, CapabilityDiagnostic>> {
-    let rejected = |code: &str, message: String| {
-        Ok(Err(CapabilityDiagnostic {
-            code: code.to_owned(),
-            node_id: Some(node_id.to_owned()),
-            message,
-        }))
-    };
-    let Some(bytes) = assets.get_asset(asset_hash) else {
-        return rejected(
-            "MissingImageAsset",
-            format!("missing image asset `{asset_hash}` in asset store"),
-        );
-    };
-    match CpuTinySkiaBackend::new(assets, budget.clone()).decode_image(bytes, false)? {
-        Ok(decoded) => Ok(Ok(decoded)),
-        Err(ImageRejection::UnsupportedFormat(format)) => rejected(
-            "UnsupportedImageFormat",
-            format!("unsupported image format `{format:?}` for asset `{asset_hash}`"),
-        ),
-        Err(ImageRejection::UnrecognizedFormat) => rejected(
-            "UnsupportedImageFormat",
-            format!("unrecognized image format for asset `{asset_hash}`"),
-        ),
-        Err(ImageRejection::ZeroDimensions) => rejected(
-            "MissingImageAsset",
-            format!("image asset `{asset_hash}` has zero dimensions (0x0)"),
-        ),
-    }
+) -> DesignResult<Result<DecodedAsset, CapabilityDiagnostic>> {
+    CpuTinySkiaBackend::new(assets, budget.clone()).decode_image_asset(asset_hash, node_id, false)
 }
 
 struct NoAssets;
@@ -461,6 +476,7 @@ mod tests {
     use usvg::fontdb::{Family, Query};
 
     use super::*;
+    use crate::raster::cpu::test_assets::{self, Served, failing_assets, oversized_png};
     use crate::raster::display_list::record_icons::icon_usvg_options;
     use crate::raster::gpu::readback::strip_row_pitch_premul;
 
@@ -580,9 +596,14 @@ mod tests {
     fn assets_decode_premultiplied_and_rejections_name_the_node() {
         let budget = RequestMemoryBudget::new(8 * MIB);
         let assets = OneAsset(png(3, 2, [255, 128, 0, 128]));
-        let (pixmap, reservation) = decode_asset(&budget, &assets, "asset", "n1")
+        let DecodedAsset {
+            pixmap,
+            reservation,
+            reduction,
+        } = decode_asset(&budget, &assets, "asset", "n1")
             .unwrap()
             .unwrap();
+        assert_eq!(reduction, None);
         let expected = tiny_skia::ColorU8::from_rgba(255, 128, 0, 128).premultiply();
         assert_eq!((pixmap.width(), pixmap.height()), (3, 2));
         assert!(pixmap.pixels().iter().all(|&p| p == expected));
@@ -599,6 +620,52 @@ mod tests {
             assert_eq!(diagnostic.code, code);
             assert_eq!(diagnostic.node_id.as_deref(), Some("n1"));
         }
+    }
+
+    #[test]
+    fn oversized_assets_decode_with_their_reduction() {
+        let assets = test_assets::OneAsset {
+            bytes: oversized_png(),
+            served: Served::Lazily,
+        };
+        let budget = RequestMemoryBudget::default();
+        let asset = decode_asset(&budget, &assets, "asset", "n1")
+            .unwrap()
+            .unwrap();
+        let expected = ImageReduction {
+            source: (4096, 2296),
+            reduced: (2048, 1148),
+            factor: 2,
+        };
+        assert_eq!(asset.reduction, Some(expected));
+        let size = (asset.pixmap.width(), asset.pixmap.height());
+        assert_eq!(size, expected.reduced);
+        assert_eq!(budget.current_bytes(), asset.reservation.bytes());
+    }
+
+    #[test]
+    fn failing_reads_are_errors_and_release_their_memory() {
+        let budget = RequestMemoryBudget::new(8 * MIB);
+        for assets in failing_assets() {
+            let result = decode_asset(&budget, &assets, "asset", "n1");
+            assert!(
+                matches!(result, Err(DesignError::Io(_))),
+                "{:?}: {result:?}",
+                assets.served
+            );
+            assert_eq!(budget.current_bytes(), 0);
+        }
+    }
+
+    #[test]
+    fn inline_keys_depend_on_pixels_and_dimensions() {
+        let key = |width, height, value| {
+            let image = InlineImage::new(width, height, vec![value; 8]).unwrap();
+            ImageKey::inline(&image)
+        };
+        assert_eq!(key(2, 1, 7), key(2, 1, 7));
+        assert_ne!(key(2, 1, 7), key(1, 2, 7));
+        assert_ne!(key(2, 1, 7), key(2, 1, 8));
     }
 
     #[test]
@@ -712,5 +779,66 @@ mod tests {
             assert_eq!(found.len(), 1, "cache hits must repeat the diagnostic");
         }
         assert_eq!(cache.len(), 2);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn gpu_inline_image_round_trips_and_is_cached() {
+        use crate::raster::gpu::readback::{gpu_or_skip, readback_texture_rgba_blocking};
+
+        let Some(ctx) = gpu_or_skip("gpu_inline_image_round_trips") else {
+            return;
+        };
+        let budget = RequestMemoryBudget::new(8 * MIB);
+        let pixels: Vec<u8> = (0..37 * 5_u8).flat_map(|v| [v / 2, 0, v / 3, v]).collect();
+        let source = InlineImage::new(37, 5, pixels.clone()).unwrap();
+        let mut cache = GpuImageCache::new(&ctx);
+        let image = cache.inline_image(&ctx, &budget, &source).unwrap();
+        let same_pixels = InlineImage::new(37, 5, pixels.clone()).unwrap();
+        let again = cache.inline_image(&ctx, &budget, &same_pixels).unwrap();
+        assert!(Arc::ptr_eq(&image, &again));
+        assert_eq!((cache.len(), image.size()), (1, (37, 5)));
+        wait_for_submission(&ctx, None).unwrap();
+        assert_eq!((cache.pending_uploads(), budget.current_bytes()), (0, 0));
+
+        let (bytes, _res) = readback_texture_rgba_blocking(
+            &ctx,
+            ctx.vram_budget(),
+            &budget,
+            image.texture(),
+            37,
+            5,
+            false,
+        )
+        .unwrap();
+        assert_eq!(bytes, pixels);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn gpu_reduced_images_are_reported_for_every_node() {
+        use crate::raster::gpu::readback::gpu_or_skip;
+
+        let Some(ctx) = gpu_or_skip("gpu_reduced_images_are_reported") else {
+            return;
+        };
+        let assets = test_assets::OneAsset {
+            bytes: oversized_png(),
+            served: Served::InMemory,
+        };
+        let budget = RequestMemoryBudget::default();
+        let mut cache = GpuImageCache::new(&ctx);
+        let mut diagnostics = Vec::new();
+        for node_id in ["n1", "n2", "n1"] {
+            let image = cache
+                .image(&ctx, &budget, &assets, "asset", node_id, &mut diagnostics)
+                .unwrap()
+                .unwrap();
+            assert_eq!(image.size(), (2048, 1148));
+            assert_eq!(image.tile_scale(0.25), 0.5);
+        }
+        let nodes: Vec<_> = diagnostics.iter().map(|d| d.node_id.as_deref()).collect();
+        assert_eq!(nodes, [Some("n1"), Some("n2")]);
+        assert!(diagnostics.iter().all(|d| d.code == "ImageDecodeReduced"));
     }
 }

@@ -33,9 +33,10 @@ pub(super) fn justify_from_wire(s: Option<&str>) -> Justify {
     match s {
         Some("CENTER") => Justify::Center,
         Some("MAX") => Justify::End,
-        Some("SPACE_BETWEEN") => Justify::SpaceBetween,
+        // Figma's `SPACE_EVENLY` is its "Auto" gap, which puts no space at the ends.
+        Some("SPACE_BETWEEN" | "SPACE_EVENLY") => Justify::SpaceBetween,
         Some("SPACE_AROUND") => Justify::SpaceAround,
-        Some("SPACE_EVENLY" | "SPACE_EVENLY_CSS") => Justify::SpaceEvenly,
+        Some("SPACE_EVENLY_CSS") => Justify::SpaceEvenly,
         _ => Justify::Start,
     }
 }
@@ -47,7 +48,7 @@ pub(super) fn justify_to_wire(j: Justify) -> &'static str {
         Justify::End => "MAX",
         Justify::SpaceBetween => "SPACE_BETWEEN",
         Justify::SpaceAround => "SPACE_AROUND",
-        Justify::SpaceEvenly => "SPACE_EVENLY",
+        Justify::SpaceEvenly => "SPACE_EVENLY_CSS",
     }
 }
 
@@ -68,6 +69,15 @@ pub(super) fn align_self_from_wire(s: Option<&str>) -> Option<Align> {
         Some("MAX") => Some(Align::End),
         Some("STRETCH") => Some(Align::Stretch),
         Some("BASELINE") => Some(Align::Baseline),
+        _ => None,
+    }
+}
+
+fn grid_child_align_from_wire(s: Option<&str>) -> Option<Align> {
+    match s {
+        Some("MIN") => Some(Align::Start),
+        Some("CENTER") => Some(Align::Center),
+        Some("MAX") => Some(Align::End),
         _ => None,
     }
 }
@@ -523,10 +533,21 @@ pub(super) fn import_node_layout_and_grid(
             let pg = parent_guid?;
             grid_parent_col_index.get(&pg)?.get(&anchor).copied()
         });
+    // Figma leaves stale alignment on nodes moved out of a grid.
+    let grid_child_align = |field: &str| {
+        if parent_stack_mode != Some("GRID") {
+            return None;
+        }
+        grid_child_align_from_wire(nc.field(field).and_then(KiwiValue::as_str))
+    };
+    let grid_child_horizontal_align = grid_child_align("gridChildHorizontalAlign");
+    let grid_child_vertical_align = grid_child_align("gridChildVerticalAlign");
     let grid_placement = if grid_row_anchor.is_some()
         || grid_col_anchor.is_some()
         || nc.field("gridRowSpan").is_some()
         || nc.field("gridColumnSpan").is_some()
+        || grid_child_horizontal_align.is_some()
+        || grid_child_vertical_align.is_some()
     {
         Some(GridPlacement {
             row: grid_row_anchor,
@@ -539,7 +560,8 @@ pub(super) fn import_node_layout_and_grid(
                 .field("gridColumnSpan")
                 .and_then(KiwiValue::as_u32)
                 .unwrap_or(1),
-            ..GridPlacement::default()
+            grid_child_horizontal_align,
+            grid_child_vertical_align,
         })
     } else {
         None
@@ -557,5 +579,79 @@ pub(super) fn import_node_layout_and_grid(
         min_height,
         max_height,
         grid_placement,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn import_grid_placement(
+        fields: &[(&str, KiwiValue)],
+        parent_stack_mode: Option<&str>,
+    ) -> Option<GridPlacement> {
+        let nc = KiwiValue::Object(
+            fields
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), value.clone()))
+                .collect(),
+        );
+        let no_tracks = BTreeMap::new();
+        import_node_layout_and_grid(&nc, None, None, parent_stack_mode, &no_tracks, &no_tracks)
+            .grid_placement
+    }
+
+    #[test]
+    fn justify_wire_names_map_in_both_directions() {
+        for (wire, justify) in [
+            ("MIN", Justify::Start),
+            ("CENTER", Justify::Center),
+            ("MAX", Justify::End),
+            ("SPACE_BETWEEN", Justify::SpaceBetween),
+            ("SPACE_AROUND", Justify::SpaceAround),
+            ("SPACE_EVENLY_CSS", Justify::SpaceEvenly),
+        ] {
+            assert_eq!(justify_from_wire(Some(wire)), justify, "{wire}");
+            assert_eq!(justify_to_wire(justify), wire);
+        }
+        assert_eq!(
+            justify_from_wire(Some("SPACE_EVENLY")),
+            Justify::SpaceBetween
+        );
+        assert_eq!(justify_from_wire(None), Justify::Start);
+    }
+
+    #[test]
+    fn grid_child_align_is_imported_only_under_a_grid_parent() {
+        let (h, v) = ("gridChildHorizontalAlign", "gridChildVerticalAlign");
+        for (wire, align) in [
+            ("MIN", Align::Start),
+            ("CENTER", Align::Center),
+            ("MAX", Align::End),
+        ] {
+            let value = KiwiValue::enum_named(wire);
+            assert_eq!(
+                import_grid_placement(&[(h, value.clone())], Some("GRID")),
+                Some(GridPlacement {
+                    grid_child_horizontal_align: Some(align),
+                    ..GridPlacement::default()
+                })
+            );
+            assert_eq!(
+                import_grid_placement(&[(v, value.clone())], Some("GRID")),
+                Some(GridPlacement {
+                    grid_child_vertical_align: Some(align),
+                    ..GridPlacement::default()
+                })
+            );
+            for parent in [None, Some("NONE"), Some("HORIZONTAL")] {
+                let stale = [(h, value.clone()), (v, value.clone())];
+                assert_eq!(import_grid_placement(&stale, parent), None);
+            }
+        }
+        let auto = KiwiValue::enum_named("AUTO");
+        let auto_fields = [(h, auto.clone()), (v, auto)];
+        assert_eq!(import_grid_placement(&auto_fields, Some("GRID")), None);
+        assert_eq!(import_grid_placement(&[], Some("GRID")), None);
     }
 }

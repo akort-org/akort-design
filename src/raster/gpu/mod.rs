@@ -36,6 +36,8 @@ pub const MAX_FLATTEN_VERTICES_PER_PATH: usize = 250_000;
 pub const MAX_FLATTEN_TRIANGLES_PER_PATH: usize = 83_333;
 /// Hard cap on flattened vertices across one frame.
 pub const MAX_FLATTEN_VERTICES_PER_FRAME: usize = 4_000_000;
+/// Largest blur sigma in pixels that is never approximated, whatever it costs.
+const EXACT_BLUR_SIGMA: f32 = 24.0;
 /// Default VRAM budget for native targets (1024 MiB).
 pub const NATIVE_VRAM_BUDGET_BYTES: u64 = 1024 * 1024 * 1024;
 /// Default VRAM budget for wasm32 targets (256 MiB).
@@ -48,6 +50,8 @@ pub struct GpuWorkTracker {
     texel_ops: u64,
     max_draw_calls: u64,
     max_texel_ops: u64,
+    /// Saves work by never running a large blur exactly, even while the caps leave room for it.
+    pyramid_large_blurs: bool,
 }
 
 impl Default for GpuWorkTracker {
@@ -63,6 +67,7 @@ impl GpuWorkTracker {
             texel_ops: 0,
             max_draw_calls,
             max_texel_ops,
+            pyramid_large_blurs: false,
         }
     }
 
@@ -124,6 +129,7 @@ fn checked_total(current: u64, added: u64, max: u64, limit: &'static str) -> Des
 /// Process-wide GPU state for blocking renders; one frame at a time uses it.
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
+    use std::collections::HashSet;
     use std::sync::{Mutex, OnceLock, PoisonError};
 
     use super::device::{GpuContext, TexturePool};
@@ -187,6 +193,8 @@ mod native {
         budget: &RequestMemoryBudget,
         diagnostics: &mut Vec<CapabilityDiagnostic>,
     ) -> DesignResult<(Vec<u8>, MemoryReservation)> {
+        // Before the runtime leaves its slot, because an unreadable asset says nothing against it.
+        let keep_images = cached_images_are_valid(dl, assets)?;
         let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
         let cached = slot.take();
         let healthy = cached.filter(|runtime| ensure_healthy(&runtime.ctx).is_ok());
@@ -194,7 +202,7 @@ mod native {
         if let Some(software) = runtime.ctx.software_adapter_diagnostic() {
             push_diagnostic_dedup_into(diagnostics, software);
         }
-        if !cached_images_are_valid(dl, assets) {
+        if !keep_images {
             runtime.images = GpuImageCache::new(&runtime.ctx);
         }
         let resources = GpuReplayResources {
@@ -237,20 +245,35 @@ mod native {
     }
 
     /// The cache knows only asset hashes, so another document's entry is safe only for a content hash that `assets` holds too.
-    pub(super) fn cached_images_are_valid(dl: &DisplayList, assets: &dyn AssetLookup) -> bool {
-        dl.commands.iter().all(|cmd| match cmd {
-            PaintCmd::FillPath { paint, .. }
+    ///
+    /// Lazy assets have no bytes in memory; one that fails to open is an error rather than a missing image.
+    pub(super) fn cached_images_are_valid(
+        dl: &DisplayList,
+        assets: &dyn AssetLookup,
+    ) -> DesignResult<bool> {
+        let mut held = HashSet::new();
+        for cmd in &dl.commands {
+            let (PaintCmd::FillPath { paint, .. }
             | PaintCmd::StrokePath { paint, .. }
             | PaintCmd::FillBoolean { paint, .. }
-            | PaintCmd::StrokeBoolean { paint, .. } => match paint {
-                ResolvedPaint::Image { asset_hash, .. } => {
-                    normalize_asset_hash(asset_hash).is_some()
-                        && assets.get_asset(asset_hash).is_some()
-                }
-                _ => true,
-            },
-            _ => true,
-        })
+            | PaintCmd::StrokeBoolean { paint, .. }) = cmd
+            else {
+                continue;
+            };
+            let ResolvedPaint::Image { asset_hash, .. } = paint else {
+                continue;
+            };
+            if !held.insert(asset_hash.as_str()) {
+                continue;
+            }
+            if normalize_asset_hash(asset_hash).is_none() {
+                return Ok(false);
+            }
+            if assets.get_asset(asset_hash).is_none() && assets.open_asset(asset_hash)?.is_none() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 }
 
@@ -267,7 +290,7 @@ mod native_tests {
     use super::replay::GpuReplayTarget;
     use super::replay::tests::{MIB, NoAssets, SIZE, every_variant, fill, list, list_of};
     use super::*;
-    use crate::ir::{ImageScaleMode, StrokeAlign, Transform2D};
+    use crate::ir::{AssetStream, ImageScaleMode, StrokeAlign, Transform2D};
     use crate::limits::RequestMemoryBudget;
     use crate::raster::display_list::{
         BooleanId, DisplayList, DisplayListBuilder, PaintCmd, PathId, ResolvedPaint,
@@ -293,6 +316,24 @@ mod native_tests {
     impl AssetLookup for OneAsset {
         fn get_asset(&self, hash: &str) -> Option<&[u8]> {
             (hash == self.0).then_some(self.1.as_slice())
+        }
+    }
+
+    /// Knows every hash but only as a stream, which opens unless `broken`.
+    struct LazyAssets {
+        broken: bool,
+    }
+
+    impl AssetLookup for LazyAssets {
+        fn get_asset(&self, _: &str) -> Option<&[u8]> {
+            None
+        }
+
+        fn open_asset(&self, _: &str) -> DesignResult<Option<AssetStream<'_>>> {
+            if self.broken {
+                return Err(DesignError::Render("unreadable source".to_owned()));
+            }
+            Ok(Some(AssetStream::from_slice(&[])))
         }
     }
 
@@ -475,11 +516,20 @@ mod native_tests {
     fn images_are_shared_only_under_a_content_hash_the_document_has() {
         let hash = "0f".repeat(32);
         let assets = OneAsset(hash.clone(), Vec::new());
-        let valid =
+        let check =
             |cmds, assets: &dyn AssetLookup| cached_images_are_valid(&list_of(cmds), assets);
-        assert!(cached_images_are_valid(&every_variant(), &NoAssets));
+        let valid = |cmds, assets: &dyn AssetLookup| check(cmds, assets).unwrap();
+        assert!(cached_images_are_valid(&every_variant(), &NoAssets).unwrap());
         assert!(valid(vec![image_fill(&hash)], &assets));
         assert!(!valid(vec![image_fill(&hash)], &NoAssets));
+        let lazy = LazyAssets { broken: false };
+        assert!(valid(vec![image_fill(&hash)], &lazy));
+        assert!(!valid(vec![image_fill("logo")], &lazy));
+        let unreadable = check(vec![image_fill(&hash)], &LazyAssets { broken: true });
+        assert!(
+            matches!(unreadable, Err(DesignError::Render(_))),
+            "{unreadable:?}"
+        );
         let named = OneAsset("logo".to_owned(), Vec::new());
         assert!(!valid(vec![image_fill("logo")], &named));
 

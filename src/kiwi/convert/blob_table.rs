@@ -8,8 +8,8 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    DerivedSymbolText, PluginDataRecord, PreservedFigData, SavedLayoutGeometry, WireBlobSlice,
-    WireGuid,
+    DerivedSymbolText, PluginDataRecord, PreservedFigData, SavedLayoutGeometry, Transform2D,
+    WireBlobSlice, WireGuid,
 };
 use crate::kiwi::schema_table::{KiwiSchema, KiwiValue, decode_field_exact_with_limits};
 use crate::kiwi::stream::{WireMessageSplicer, WireStoreReader};
@@ -129,6 +129,113 @@ pub(crate) fn resolve_preserved_blob_payload<'a>(
     Ok(Some((Cow::Owned(bytes), res)))
 }
 
+pub(super) fn finite(v: f32) -> Option<f32> {
+    v.is_finite().then_some(v)
+}
+
+pub(super) fn is_finite_vector((x, y): &(f32, f32)) -> bool {
+    x.is_finite() && y.is_finite()
+}
+
+/// Replaces every non-finite component with its identity value.
+pub(super) fn finite_transform(t: Transform2D) -> Transform2D {
+    let id = Transform2D::identity();
+    Transform2D {
+        m00: finite(t.m00).unwrap_or(id.m00),
+        m01: finite(t.m01).unwrap_or(id.m01),
+        m02: finite(t.m02).unwrap_or(id.m02),
+        m10: finite(t.m10).unwrap_or(id.m10),
+        m11: finite(t.m11).unwrap_or(id.m11),
+        m12: finite(t.m12).unwrap_or(id.m12),
+    }
+}
+
+/// The text layout size of a `derivedSymbolData` entry; a fully finite source wins over a broken one.
+fn derived_layout_size(entry: &KiwiValue, dt_val: &KiwiValue) -> Option<(f32, f32)> {
+    let text = dt_val.field("layoutSize").and_then(vector_from_kiwi);
+    let own = entry.field("size").and_then(vector_from_kiwi);
+    text.filter(is_finite_vector)
+        .or(own.filter(is_finite_vector))
+        .or(text)
+        .or(own)
+}
+
+/// Absolute position of the text in its parent, read directly so only m02 and m12 decide presence.
+fn derived_transform_offset(entry: &KiwiValue) -> Option<[f32; 2]> {
+    let transform = entry.field("transform")?;
+    let part = |name| {
+        transform
+            .field(name)
+            .and_then(KiwiValue::as_f32)
+            .and_then(finite)
+    };
+    Some([part("m02")?, part("m12")?])
+}
+
+/// The array field `name` of `value`, or no rows.
+pub(super) fn rows_of<'a>(value: Option<&'a KiwiValue>, name: &str) -> &'a [KiwiValue] {
+    value
+        .and_then(|v| v.field(name))
+        .and_then(KiwiValue::as_array)
+        .unwrap_or_default()
+}
+
+/// How many size and geometry fields of a node are replaced or dropped because they are not finite.
+pub(super) fn count_non_finite(nc: &KiwiValue) -> usize {
+    let bad_scalar = |owner: Option<&KiwiValue>, name: &str| {
+        owner
+            .and_then(|o| o.field(name))
+            .and_then(KiwiValue::as_f32)
+            .is_some_and(|v| finite(v).is_none())
+    };
+    let bad_vector = |owner: Option<&KiwiValue>, name: &str| {
+        owner
+            .and_then(|o| o.field(name))
+            .and_then(vector_from_kiwi)
+            .is_some_and(|v| !is_finite_vector(&v))
+    };
+    let (node, arc) = (Some(nc), nc.field("arcData"));
+    let bad_transform = nc
+        .field("transform")
+        .and_then(matrix_from_kiwi)
+        .is_some_and(|t| finite_transform(t) != t);
+    let mut total = [
+        bad_vector(node, "size"),
+        bad_transform,
+        bad_scalar(node, "borderTopWeight"),
+        bad_scalar(node, "borderRightWeight"),
+        bad_scalar(node, "borderBottomWeight"),
+        bad_scalar(node, "borderLeftWeight"),
+        bad_scalar(arc, "startingAngle"),
+        bad_scalar(arc, "endingAngle"),
+        bad_scalar(arc, "innerRadius"),
+        bad_vector(nc.field("vectorData"), "normalizedSize"),
+    ]
+    .into_iter()
+    .filter(|bad| *bad)
+    .count();
+    for row in rows_of(nc.field("symbolData"), "symbolOverrides") {
+        total += usize::from(bad_vector(Some(row), "size"));
+    }
+    for row in rows_of(node, "derivedSymbolData") {
+        let Some(text) = row.field("derivedTextData") else {
+            continue;
+        };
+        let bad_size = if text.field("layoutSize").is_some() {
+            bad_vector(Some(text), "layoutSize")
+        } else {
+            bad_vector(Some(row), "size")
+        };
+        let offset = row.field("transform");
+        total += usize::from(bad_size);
+        total += usize::from(bad_scalar(offset, "m02") || bad_scalar(offset, "m12"));
+    }
+    total
+}
+
+/// Memory charged per derived symbol text entry besides its key and glyphs.
+pub(super) const DERIVED_SYMBOL_TEXT_ENTRY_BYTES: usize = 96;
+
 fn capture_derived_symbol_text(
     entries: &[KiwiValue],
     guid: WireGuid,
@@ -154,21 +261,21 @@ fn capture_derived_symbol_text(
         if glyphs.is_empty() {
             continue;
         }
-        let dt_sz = dt_val.field("layoutSize").and_then(vector_from_kiwi);
-        let layout = dt_sz.or_else(|| entry.field("size").and_then(vector_from_kiwi));
+        let layout = derived_layout_size(entry, dt_val);
         let trunc_h = dt_val.field("truncatedHeight").and_then(KiwiValue::as_f32);
         let truncated_height = trunc_h.filter(|v| v.is_finite() && *v > 0.0);
         let map = &mut preserved.derived_symbol_text;
-        let base: usize = if map.is_empty() { 640 + 96 } else { 96 };
+        let first_leaf: usize = if map.is_empty() { 640 } else { 0 };
+        let base = first_leaf + DERIVED_SYMBOL_TEXT_ENTRY_BYTES;
         reserve_additional(budget, &mut entry_res, base.saturating_add(key.capacity()))?;
         res.absorb(entry_res);
         let item = DerivedSymbolText {
-            layout_width: layout.map(|(w, _)| w),
-            layout_height: layout.map(|(_, h)| h),
+            layout_width: layout.and_then(|(w, _)| finite(w)),
+            layout_height: layout.and_then(|(_, h)| finite(h)),
             truncated_height,
             glyphs,
             truncation_start_index,
-            transform_offset: None,
+            transform_offset: derived_transform_offset(entry),
         };
         map.insert(key, item);
     }
@@ -206,9 +313,9 @@ pub(super) fn capture_preserved_fields(
             .unwrap_or_default();
         reserve_additional(budget, res, 64)?;
         let geom = SavedLayoutGeometry {
-            size_x,
-            size_y,
-            transform,
+            size_x: finite(size_x).unwrap_or(0.0),
+            size_y: finite(size_y).unwrap_or(0.0),
+            transform: finite_transform(transform),
         };
         preserved.saved_geometry.insert(guid, geom);
     }
@@ -596,4 +703,117 @@ fn insert_hash(
     reserve_additional(b, res, base.saturating_add(hash.capacity()))?;
     by_hash.insert(hash, idx);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kiwi::convert::utf::{guid_to_kiwi, matrix_to_kiwi, vector_to_kiwi};
+    use crate::kiwi::schema_table::try_default_fig_schema;
+
+    fn obj<const N: usize>(entries: [(&str, KiwiValue); N]) -> KiwiValue {
+        let owned = entries.map(|(k, v)| (k.to_owned(), v));
+        KiwiValue::Object(BTreeMap::from(owned))
+    }
+
+    fn derived_entry(layout_size: (f32, f32), extra: Vec<(&str, KiwiValue)>) -> KiwiValue {
+        let leaf = guid_to_kiwi(WireGuid::new(1, 11));
+        let glyph = obj([("commandsBlob", KiwiValue::Uint(0))]);
+        let text = obj([
+            ("layoutSize", vector_to_kiwi(layout_size.0, layout_size.1)),
+            ("glyphs", KiwiValue::Array(vec![glyph])),
+        ]);
+        let mut fields = BTreeMap::from([
+            (
+                "guidPath".to_owned(),
+                obj([("guids", KiwiValue::Array(vec![leaf]))]),
+            ),
+            ("derivedTextData".to_owned(), text),
+        ]);
+        fields.extend(extra.into_iter().map(|(k, v)| (k.to_owned(), v)));
+        KiwiValue::Object(fields)
+    }
+
+    fn capture(fields: BTreeMap<String, KiwiValue>) -> PreservedFigData {
+        let schema = try_default_fig_schema().expect("schema");
+        let budget = RequestMemoryBudget::default();
+        let mut res = budget.try_reserve(0).expect("reservation");
+        let mut preserved = PreservedFigData::default();
+        capture_preserved_fields(
+            schema,
+            &KiwiValue::Object(fields),
+            WireGuid::new(1, 20),
+            &mut preserved,
+            &budget,
+            &mut res,
+        )
+        .expect("capture");
+        preserved
+    }
+
+    fn captured_text(entry: KiwiValue) -> DerivedSymbolText {
+        let entries = KiwiValue::Array(vec![entry]);
+        let preserved = capture(BTreeMap::from([("derivedSymbolData".to_owned(), entries)]));
+        preserved.derived_symbol_text["1:20/1:11"].clone()
+    }
+
+    fn moved_to(m02: f32, m12: f32) -> Transform2D {
+        Transform2D {
+            m02,
+            m12,
+            ..Transform2D::identity()
+        }
+    }
+
+    #[test]
+    fn derived_text_offset_is_the_entry_translation() {
+        let offset = |t: Transform2D| {
+            let entry = derived_entry((10.0, 5.0), vec![("transform", matrix_to_kiwi(t))]);
+            captured_text(entry).transform_offset
+        };
+        assert_eq!(offset(moved_to(12.5, -3.0)), Some([12.5, -3.0]));
+        assert_eq!(offset(moved_to(f32::NAN, 4.0)), None);
+        assert_eq!(offset(moved_to(4.0, f32::INFINITY)), None);
+        let broken_scale = Transform2D {
+            m00: f32::NAN,
+            ..moved_to(7.0, 8.0)
+        };
+        assert_eq!(offset(broken_scale), Some([7.0, 8.0]));
+    }
+
+    #[test]
+    fn derived_text_offset_is_absent_without_a_translation() {
+        let bare = captured_text(derived_entry((10.0, 5.0), vec![]));
+        assert_eq!(bare.transform_offset, None);
+        let partial = obj([("m12", KiwiValue::Float(3.0))]);
+        let entry = derived_entry((10.0, 5.0), vec![("transform", partial)]);
+        assert_eq!(captured_text(entry).transform_offset, None);
+    }
+
+    #[test]
+    fn non_finite_derived_layout_size_is_absent_or_taken_from_the_entry() {
+        let broken = captured_text(derived_entry((f32::NAN, 20.0), vec![]));
+        assert_eq!(broken.layout_width, None);
+        assert_eq!(broken.layout_height, Some(20.0));
+
+        let size = vec![("size", vector_to_kiwi(30.0, 40.0))];
+        let from_entry = captured_text(derived_entry((f32::NAN, 20.0), size));
+        assert_eq!(from_entry.layout_width, Some(30.0));
+        assert_eq!(from_entry.layout_height, Some(40.0));
+    }
+
+    #[test]
+    fn saved_geometry_is_always_finite() {
+        let transform = Transform2D {
+            m00: f32::NAN,
+            ..moved_to(f32::NEG_INFINITY, 9.0)
+        };
+        let preserved = capture(BTreeMap::from([
+            ("size".to_owned(), vector_to_kiwi(f32::NAN, 24.0)),
+            ("transform".to_owned(), matrix_to_kiwi(transform)),
+        ]));
+        let saved = preserved.saved_geometry[&WireGuid::new(1, 20)];
+        assert_eq!((saved.size_x, saved.size_y), (0.0, 24.0));
+        assert_eq!(saved.transform, moved_to(0.0, 9.0));
+    }
 }

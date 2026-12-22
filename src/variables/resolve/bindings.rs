@@ -1,10 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{DesignError, DesignResult};
+use crate::ir::binding::{BindingField, BindingKeyTarget, binding_key, effective_binding};
 use crate::ir::{
-    AkDesignDocument, CapabilityDiagnostic, ExpandedInstance, NodeId, NodeKind, OccurrenceId,
-    OverrideValue, ResolvedBindings, ResolvedStyleSnapshot, ResolvedTokens, ThemeOverlay,
-    VariableValue,
+    AkDesignDocument, CapabilityDiagnostic, ExpandedInstance, InstanceOverride, LayerOverride,
+    NodeId, NodeKind, NodeRecord, OccurrenceId, OverrideValue, ResolvedBindings,
+    ResolvedStyleSnapshot, ResolvedTokens, ThemeOverlay, VariableValue,
 };
 use crate::limits::DesignLimits;
 use crate::scene::tree::{
@@ -13,7 +14,10 @@ use crate::scene::tree::{
 };
 
 use super::overlay::{apply_mode_map, find_style, resolve_mode_id};
-use super::{DiagSink, ResolveCtx, ResolvedSharedStyle};
+use super::{DiagSink, ResolveCtx, ResolvedSharedStyle, paint_opacity_ignored_diagnostic};
+
+#[cfg(test)]
+mod override_tests;
 
 pub fn effective_modes_for_node(
     doc: &AkDesignDocument,
@@ -338,6 +342,11 @@ pub fn resolve_view_bindings_with_diagnostics(
             resolved_styles.insert(occ_id.clone(), style_snaps);
         }
     }
+    diagnostics.extend(paint_opacity_ignored_diagnostic(
+        instances,
+        &node_values,
+        &resolved_styles,
+    ));
 
     let mut resolved_tokens = ResolvedTokens {
         active_modes: global_modes,
@@ -416,37 +425,13 @@ pub fn resolve_document_bindings_with_limits(
                 limits.max_nodes,
             )?;
             for ov in &node.instance_overrides {
-                let (clear_fills, clear_strokes, clear_opacity, clear_size) = match &ov.value {
-                    OverrideValue::Fills(_) => (true, false, false, false),
-                    OverrideValue::StrokePaints(_) => (false, true, false, false),
-                    OverrideValue::Opacity(_) => (false, false, true, false),
-                    OverrideValue::Size { .. } => (false, false, false, true),
-                    _ => continue,
-                };
-                if ov.target_path.is_empty() || ov.target_path.contains("@prop:") {
-                    continue;
-                }
-                let target_occ = occ_id.child(&ov.target_path);
-                if let Some(styles) = resolved_styles.get_mut(&target_occ) {
-                    styles.retain(|k, _| {
-                        (!clear_fills || !is_fill_style_key(k))
-                            && (!clear_strokes || !is_stroke_style_key(k))
-                    });
-                    if styles.is_empty() {
-                        resolved_styles.remove(&target_occ);
-                    }
-                }
-                if let Some(props) = node_values.get_mut(&target_occ) {
-                    props.retain(|k, _| {
-                        (!clear_fills || !is_fill_binding_field(k))
-                            && (!clear_strokes || !is_stroke_binding_field(k))
-                            && (!clear_opacity || !is_opacity_binding_field(k))
-                            && (!clear_size || !is_size_binding_field(k))
-                    });
-                    if props.is_empty() {
-                        node_values.remove(&target_occ);
-                    }
-                }
+                clear_overridden_bindings(
+                    doc,
+                    (&occ_id, comp_id),
+                    ov,
+                    &mut node_values,
+                    &mut resolved_styles,
+                );
             }
         }
     }
@@ -462,6 +447,180 @@ pub fn resolve_document_bindings_with_limits(
     };
     resolved_bindings.normalize();
     Ok((resolved_tokens, resolved_bindings))
+}
+
+/// Removes the bindings and style snapshots that `ov` replaces on a node of the instance `inst`, given with its component.
+fn clear_overridden_bindings(
+    doc: &AkDesignDocument,
+    inst: (&OccurrenceId, &NodeId),
+    ov: &InstanceOverride,
+    node_values: &mut BTreeMap<OccurrenceId, BTreeMap<String, VariableValue>>,
+    resolved_styles: &mut BTreeMap<OccurrenceId, BTreeMap<String, ResolvedStyleSnapshot>>,
+) {
+    if ov.target_path.is_empty() || ov.target_path.contains("@prop:") {
+        return;
+    }
+    let (occ_id, comp_id) = inst;
+    let (clear_fills, clear_strokes, clear_opacity, clear_size) = match &ov.value {
+        OverrideValue::Fills(_) => (true, false, false, false),
+        OverrideValue::StrokePaints(_) => (false, true, false, false),
+        OverrideValue::Opacity(_) => (false, false, true, false),
+        OverrideValue::Size { .. } => (false, false, false, true),
+        OverrideValue::Layer(layer) => {
+            let target_occ = occ_id.child(&ov.target_path);
+            if let Some(props) = node_values.get_mut(&target_occ)
+                && let Some(target) = override_target(doc, &ov.target_path)
+            {
+                drop_layer_values(doc, props, target, layer);
+                if props.is_empty() {
+                    node_values.remove(&target_occ);
+                }
+            }
+            return;
+        }
+        OverrideValue::Text(_)
+        | OverrideValue::Icon(_)
+        | OverrideValue::ImageAsset(_)
+        | OverrideValue::Visible(_)
+        | OverrideValue::Property(_)
+        | OverrideValue::ComponentSwap(_) => return,
+    };
+    // The component root shares the instance's occurrence; as in expansion, only fills can be aimed at it.
+    let target_occ = if clear_fills && names_component(doc, comp_id, &ov.target_path) {
+        occ_id.clone()
+    } else {
+        occ_id.child(&ov.target_path)
+    };
+    if let Some(styles) = resolved_styles.get_mut(&target_occ) {
+        styles.retain(|k, _| {
+            (!clear_fills || !is_fill_style_key(k)) && (!clear_strokes || !is_stroke_style_key(k))
+        });
+        if styles.is_empty() {
+            resolved_styles.remove(&target_occ);
+        }
+    }
+    if let Some(props) = node_values.get_mut(&target_occ) {
+        props.retain(|k, _| {
+            (!clear_fills || !is_fill_binding_field(k))
+                && (!clear_strokes || !is_stroke_binding_field(k))
+                && (!clear_opacity || !is_opacity_binding_field(k))
+                && (!clear_size || !is_size_binding_field(k))
+        });
+        if props.is_empty() {
+            node_values.remove(&target_occ);
+        }
+    }
+}
+
+/// Whether `path` is the component itself or, for a component set, one of its variants.
+fn names_component(doc: &AkDesignDocument, comp_id: &NodeId, path: &str) -> bool {
+    let is_named = |node: &NodeRecord| {
+        node.id.as_str() == path || node.source_id.as_ref().is_some_and(|s| s.as_str() == path)
+    };
+    doc.nodes.get(comp_id).is_some_and(|comp| {
+        is_named(comp)
+            || (comp.kind == NodeKind::ComponentSet
+                && comp
+                    .children
+                    .iter()
+                    .filter_map(|id| doc.nodes.get(id))
+                    .any(is_named))
+    })
+}
+
+fn override_target<'d>(doc: &'d AkDesignDocument, path: &str) -> Option<&'d NodeRecord> {
+    doc.nodes.get(&NodeId::new(path)).or_else(|| {
+        let (_, last) = path.rsplit_once('/')?;
+        doc.nodes.get(&NodeId::new(last))
+    })
+}
+
+/// Whether `node` has auto layout once expanded; an instance without its own takes the component's.
+fn expands_to_auto_layout(doc: &AkDesignDocument, node: &NodeRecord) -> bool {
+    if node.auto_layout.is_some() {
+        return true;
+    }
+    let comp_id = node.component_id.as_ref();
+    let Some(comp) = comp_id
+        .filter(|_| node.kind == NodeKind::Instance)
+        .and_then(|id| doc.nodes.get(id))
+    else {
+        return false;
+    };
+    if comp.kind != NodeKind::ComponentSet {
+        return comp.auto_layout.is_some();
+    }
+    let mut variants = comp.children.iter().filter_map(|id| doc.nodes.get(id));
+    variants.any(|variant| variant.auto_layout.is_some())
+}
+
+/// Unbinds what `layer` states on `target`, with the field mapping of `drop_layer_bindings` in `scene::tree::query`.
+fn drop_layer_values(
+    doc: &AkDesignDocument,
+    props: &mut BTreeMap<String, VariableValue>,
+    target: &NodeRecord,
+    layer: &LayerOverride,
+) {
+    let has_layout = expands_to_auto_layout(doc, target);
+    let padding = layer.padding.as_ref().filter(|_| has_layout);
+    let spacing = layer.spacing.as_ref().filter(|_| has_layout);
+    let font = layer.font.as_ref().filter(|_| target.text.is_some());
+    let is_set = |field: BindingField| match field {
+        BindingField::StrokeWeight
+        | BindingField::BorderTopWeight
+        | BindingField::BorderRightWeight
+        | BindingField::BorderBottomWeight
+        | BindingField::BorderLeftWeight => layer.stroke_weight.is_some(),
+        BindingField::PaddingTop => padding.is_some_and(|p| p.top.is_some()),
+        BindingField::PaddingRight => padding.is_some_and(|p| p.right.is_some()),
+        BindingField::PaddingBottom => padding.is_some_and(|p| p.bottom.is_some()),
+        BindingField::PaddingLeft => padding.is_some_and(|p| p.left.is_some()),
+        BindingField::Gap | BindingField::GridColumnGap => spacing.is_some_and(|s| s.gap.is_some()),
+        BindingField::CounterAxisSpacing | BindingField::GridRowGap => {
+            spacing.is_some_and(|s| s.counter_axis.is_some())
+        }
+        BindingField::FontFamily => font.is_some_and(|f| f.family.is_some()),
+        BindingField::FontStyle => {
+            font.is_some_and(|f| f.style.is_some() || f.weight.is_some() || f.italic.is_some())
+        }
+        BindingField::FontSize => font.is_some_and(|f| f.size.is_some()),
+        BindingField::LineHeight => font.is_some_and(|f| f.line_height.is_some()),
+        BindingField::LetterSpacing => font.is_some_and(|f| f.letter_spacing.is_some()),
+        _ => false,
+    };
+
+    // Maps every key to itself, so `effective_binding` answers with the key that wins a field.
+    let keys: BTreeMap<String, String> = props.keys().map(|k| (k.clone(), k.clone())).collect();
+    let mut kept = BTreeMap::new();
+    for (key, value) in props.iter() {
+        let fields: &[BindingField] = match binding_key(key) {
+            Some(BindingKeyTarget::Field(field)) if is_set(field) => continue,
+            Some(BindingKeyTarget::Field(_)) | None => &[],
+            Some(
+                BindingKeyTarget::AxisShorthand(fields) | BindingKeyTarget::AllShorthand(fields),
+            ) => fields,
+        };
+        if !fields.iter().any(|field| is_set(*field)) {
+            kept.insert(key.clone(), value.clone());
+            continue;
+        }
+        // Padding is the only shorthand a layer can state a part of.
+        for (side, field) in [
+            ("padding_top", BindingField::PaddingTop),
+            ("padding_right", BindingField::PaddingRight),
+            ("padding_bottom", BindingField::PaddingBottom),
+            ("padding_left", BindingField::PaddingLeft),
+        ] {
+            if fields.contains(&field)
+                && !is_set(field)
+                && let Some(winner) = effective_binding(&keys, field)
+                && let Some(value) = props.get(winner)
+            {
+                kept.insert(side.to_owned(), value.clone());
+            }
+        }
+    }
+    *props = kept;
 }
 
 pub(super) fn build_parent_map(doc: &AkDesignDocument) -> BTreeMap<NodeId, NodeId> {

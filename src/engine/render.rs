@@ -149,6 +149,7 @@ impl DesignEngine {
             req,
             &effective_limits,
         )?;
+        let streamed_source = assets.lazy_sources.values().next().cloned();
         let asset_store = WorkspaceAssetStore::from_asset_store(assets);
         let rasterizer = Rasterizer::new_with_cosmic_shaper(
             doc,
@@ -165,7 +166,12 @@ impl DesignEngine {
             budget: effective_budget,
             backend: req.backend,
         };
-        render_target_from_rasterizer(doc, &resolved, &rasterizer, node_id, &opts)
+        let output = render_target_from_rasterizer(doc, &resolved, &rasterizer, node_id, &opts)?;
+        // Reopening re-checks the file identity, in case a decoder hid a mid-render change.
+        if let Some(source) = streamed_source {
+            source.open()?;
+        }
+        Ok(output)
     }
 
     pub(super) fn render_compiled_fig_to_png_payload_with_limits(

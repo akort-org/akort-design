@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, VecDeque};
 
-use crate::error::{DesignError, DesignResult};
+use crate::error::DesignResult;
 use crate::ir::{
     ComponentPropType as PT, NodeId, NodeKind, NodeRecord, OverrideValue as OV, Paint,
     PropertyValue as PV, VariableType, WireGuid,
@@ -11,8 +11,10 @@ use crate::limits::{MemoryReservation, RequestMemoryBudget};
 
 use super::blob_table::{GuidAllocator, estimate_kiwi_value_bytes};
 use super::component_props::{
-    alloc_det, emb_guid, parse_wire_guid_str, ref_g, res_id, split_prop, vguid, with_map,
+    alloc_det, emb_guid, layer_export_error, layer_to_row_fields, parse_wire_guid_str, ref_g,
+    res_id, split_prop, vguid, with_map,
 };
+use super::node_import::NodeProjectionCtx;
 use super::paints::paint_to_kiwi;
 use super::utf::{fractional_position, guid_to_kiwi as g2k, vector_to_kiwi};
 
@@ -162,6 +164,10 @@ pub(super) fn export_component_props_and_overrides(
             let ncid = with_map(|m| m.nested(pfx).cloned());
             let dg = ref_g(ncid.as_ref(), Some(cid), key, alloc);
             let Some(a) = prop_assign_kiwi(dg, &ov.value, ids, schema) else {
+                if matches!(ov.value, OV::Layer(_)) {
+                    let why = "a component property has no layer fields";
+                    return Err(layer_export_error(&ov.target_path, why));
+                }
                 continue;
             };
             if pfx.is_empty() {
@@ -176,6 +182,21 @@ pub(super) fn export_component_props_and_overrides(
             continue;
         }
         let gs = path_gs(&ov.target_path);
+        if let OV::Layer(layer) = &ov.value {
+            let segments = ov.target_path.split('/').filter(|s| !s.is_empty());
+            if gs.len() != segments.count() {
+                let why = "a layer on its path has no wire GUID";
+                return Err(layer_export_error(&ov.target_path, why));
+            }
+            if gs.is_empty() || gs == [comp_g] {
+                let why = "it targets the instance itself, whose own fields carry this";
+                return Err(layer_export_error(&ov.target_path, why));
+            }
+            let fields = layer_to_row_fields(layer, &ov.target_path, schema)?;
+            let i = row_i(&mut rows, gs);
+            rows[i].1.extend(fields);
+            continue;
+        }
         if gs.is_empty() {
             continue;
         }
@@ -191,13 +212,7 @@ pub(super) fn export_component_props_and_overrides(
                 height: h,
             } if w.is_finite() && h.is_finite() => Some(("size", vector_to_kiwi(*w, *h))),
             OV::Opacity(_) | OV::Size { .. } => None,
-            OV::Layer(_) => {
-                return Err(DesignError::UnsupportedFeature(format!(
-                    "layer override `{}` cannot be written to .fig yet",
-                    ov.target_path
-                )));
-            }
-            OV::Icon(_) | OV::ImageAsset(_) | OV::Property(_) => None,
+            OV::Icon(_) | OV::ImageAsset(_) | OV::Property(_) | OV::Layer(_) => None,
         };
         if let Some((k, v)) = kv {
             let i = row_i(&mut rows, gs);
@@ -407,26 +422,24 @@ fn raw_top_prop_assignments(raw: &K) -> impl Iterator<Item = &K> {
     direct.chain(from_empty_overrides)
 }
 
-fn merge_symbol_overrides_assignments(
+fn merge_symbol_overrides(
     nc: &mut BTreeMap<String, K>,
-    raw_ref: &K,
-    def_to_canonical: &BTreeMap<String, String>,
+    raw_ref: Option<&K>,
+    proj_ctx: &NodeProjectionCtx<'_>,
     budget: &RequestMemoryBudget,
     nc_res: &mut MemoryReservation,
 ) -> DesignResult<()> {
-    let Some(raw_ovs) = raw_ref
-        .field("symbolData")
-        .and_then(|sd| sd.field("symbolOverrides"))
-        .and_then(K::as_array)
-    else {
-        return Ok(());
-    };
-    if raw_ovs.is_empty() {
-        return Ok(());
-    }
+    let raw_ovs = raw_ref
+        .and_then(|raw| {
+            raw.field("symbolData")?
+                .field("symbolOverrides")?
+                .as_array()
+        })
+        .unwrap_or(&[]);
     let Some(K::Object(sd_map)) = nc.get_mut("symbolData") else {
         return Ok(());
     };
+    let symbol = sd_map.get("symbolID").and_then(vguid);
     let prev_bytes = sd_map
         .get("symbolOverrides")
         .map_or(0, estimate_kiwi_value_bytes);
@@ -445,33 +458,41 @@ fn merge_symbol_overrides_assignments(
         }
     }
 
+    let (paths, def_to_canonical) = (proj_ctx.override_paths, proj_ctx.prop_def_to_canonical);
+    let scope = raw_ref
+        .filter(|_| !raw_ovs.is_empty())
+        .map(|raw| paths.instance_scope(raw, proj_ctx.guid_to_node_id));
     let mut merged_ovs = Vec::with_capacity(raw_ovs.len().max(mod_slots.len()));
     for raw_ov in raw_ovs {
         // Empty-guidPath assignments are flattened on import and reconciled at top level.
-        if is_empty_symbol_override_guid_path(raw_ov) {
+        let Some(raw_gp) = symbol_override_guid_path(raw_ov) else {
             continue;
-        }
+        };
         let raw_assigns = raw_ov
             .field("componentPropAssignments")
             .and_then(K::as_array);
-        let raw_gp = symbol_override_guid_path(raw_ov);
-        let matched_idx = raw_gp
-            .as_ref()
-            .and_then(|gp| by_path.get_mut(gp)?.pop_front());
+        // Raw segments may be override keys, while modeled rows name nodes by GUID.
+        let node_gp = scope.as_ref().map_or_else(Vec::new, |scope| {
+            paths.resolve_guids(scope, &raw_gp, proj_ctx.guid_to_node_id)
+        });
+        let matched_idx = by_path.get_mut(&node_gp).and_then(VecDeque::pop_front);
 
         if let Some(idx) = matched_idx
             && let Some(mut mod_ov) = mod_slots[idx].take()
         {
-            if let Some(raw_a) = raw_assigns
-                && let K::Object(ref mut mod_map) = mod_ov
-            {
-                let mod_a = match mod_map.remove("componentPropAssignments") {
-                    Some(K::Array(items)) => items,
-                    _ => Vec::new(),
-                };
-                let merged_a = merge_assignment_arrays(mod_a, raw_a, def_to_canonical);
-                if !merged_a.is_empty() {
-                    mod_map.insert("componentPropAssignments".to_owned(), K::Array(merged_a));
+            if let K::Object(ref mut mod_map) = mod_ov {
+                if let Some(raw_a) = raw_assigns {
+                    let mod_a = match mod_map.remove("componentPropAssignments") {
+                        Some(K::Array(items)) => items,
+                        _ => Vec::new(),
+                    };
+                    let merged_a = merge_assignment_arrays(mod_a, raw_a, def_to_canonical);
+                    if !merged_a.is_empty() {
+                        mod_map.insert("componentPropAssignments".to_owned(), K::Array(merged_a));
+                    }
+                }
+                if let Some(raw_path) = raw_ov.field("guidPath") {
+                    mod_map.insert("guidPath".to_owned(), raw_path.clone());
                 }
             }
             merged_ovs.push(mod_ov);
@@ -491,7 +512,15 @@ fn merge_symbol_overrides_assignments(
             }
         }
     }
-    for ov in mod_slots.into_iter().flatten() {
+    for mut ov in mod_slots.into_iter().flatten() {
+        if let Some(gp) = symbol_override_guid_path(&ov)
+            && !(gp.len() == 1 && symbol == Some(gp[0]))
+            && let K::Object(ref mut map) = ov
+        {
+            let guids = paths.wire_path(&gp).into_iter().map(g2k).collect();
+            let path = kobj!("guids" => K::Array(guids));
+            map.insert("guidPath".to_owned(), path);
+        }
         merged_ovs.push(ov);
     }
 
@@ -509,14 +538,14 @@ fn merge_symbol_overrides_assignments(
 pub(super) fn merge_raw_component_prop_assignments(
     nc: &mut BTreeMap<String, K>,
     raw_ref: Option<&K>,
-    def_to_canonical: &BTreeMap<String, String>,
+    proj_ctx: &NodeProjectionCtx<'_>,
     budget: &RequestMemoryBudget,
     nc_res: &mut MemoryReservation,
 ) -> DesignResult<()> {
-    let Some(raw) = raw_ref else {
-        return Ok(());
-    };
-    let mut raw_assigns = raw_top_prop_assignments(raw).peekable();
+    let mut raw_assigns = raw_ref
+        .into_iter()
+        .flat_map(raw_top_prop_assignments)
+        .peekable();
     if raw_assigns.peek().is_some() {
         let prev_bytes = nc
             .get("componentPropAssignments")
@@ -525,7 +554,8 @@ pub(super) fn merge_raw_component_prop_assignments(
             Some(K::Array(items)) => items,
             _ => Vec::new(),
         };
-        let merged = merge_assignment_arrays(mod_assigns, raw_assigns, def_to_canonical);
+        let merged =
+            merge_assignment_arrays(mod_assigns, raw_assigns, proj_ctx.prop_def_to_canonical);
         if !merged.is_empty() {
             let arr_val = K::Array(merged);
             let new_bytes = estimate_kiwi_value_bytes(&arr_val);
@@ -535,5 +565,187 @@ pub(super) fn merge_raw_component_prop_assignments(
             nc.insert("componentPropAssignments".to_owned(), arr_val);
         }
     }
-    merge_symbol_overrides_assignments(nc, raw, def_to_canonical, budget, nc_res)
+    merge_symbol_overrides(nc, raw_ref, proj_ctx, budget, nc_res)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::super::component_props::import_native_instance_overrides;
+    use super::super::override_paths::OverridePathIndex;
+    use super::*;
+    use crate::ir::{InstanceOverride, LayerOverride};
+    use crate::kiwi::schema_table::{
+        decode_message_exact, encode_message_strict, try_default_fig_schema,
+    };
+
+    const CARD: WireGuid = guid(1, 10);
+    const CARD_KEY: WireGuid = guid(9, 1);
+    const LABEL: WireGuid = guid(1, 20);
+    const LABEL_KEY: WireGuid = guid(9, 5);
+
+    const fn guid(session_id: u32, local_id: u32) -> WireGuid {
+        WireGuid {
+            session_id,
+            local_id,
+        }
+    }
+
+    #[derive(Default)]
+    struct NoMaps {
+        names: BTreeMap<WireGuid, String>,
+        modes: BTreeMap<(WireGuid, WireGuid), String>,
+        strings: BTreeMap<String, String>,
+        grids: BTreeMap<WireGuid, BTreeMap<WireGuid, u32>>,
+    }
+
+    /// Runs `test` on a component `card` with one child `label`, both carrying override keys.
+    fn with_card(test: impl FnOnce(&NodeProjectionCtx<'_>, &RequestMemoryBudget)) {
+        let budget = RequestMemoryBudget::default();
+        let mut index = OverridePathIndex::default();
+        for (node, key, kind, parent) in [
+            (CARD, CARD_KEY, "SYMBOL", None),
+            (LABEL, LABEL_KEY, "TEXT", Some(CARD)),
+        ] {
+            let nc = kobj!("type" => K::enum_named(kind), "overrideKey" => g2k(key));
+            index.record_node(&nc, node, parent, &budget).unwrap();
+        }
+        let ids = BTreeMap::from([(CARD, "card".into()), (LABEL, "label".into())]);
+        let no = NoMaps::default();
+        let ctx = NodeProjectionCtx {
+            schema: try_default_fig_schema().unwrap(),
+            guid_to_node_id: &ids,
+            col_guid_to_name: &no.names,
+            mode_guid_to_id: &no.modes,
+            var_guid_to_token: &no.names,
+            style_guid_to_name: &no.names,
+            wire_to_sha256: &no.strings,
+            grid_parent_row_index: &no.grids,
+            grid_parent_col_index: &no.grids,
+            prop_def_to_canonical: &no.strings,
+            max_prop_entries: 100,
+            max_nesting_depth: 8,
+            cumulative_prop_entries: Cell::new(0),
+            override_paths: &index,
+        };
+        test(&ctx, &budget);
+    }
+
+    fn path(guids: &[WireGuid]) -> K {
+        kobj!("guids" => K::Array(guids.iter().copied().map(g2k).collect()))
+    }
+
+    fn instance(rows: Vec<K>) -> BTreeMap<String, K> {
+        let symbol = kobj!("symbolID" => g2k(CARD), "symbolOverrides" => K::Array(rows));
+        kmap!("guid" => g2k(guid(1, 30)), "symbolData" => symbol)
+    }
+
+    fn rows_of(nc: &BTreeMap<String, K>) -> &[K] {
+        let rows = nc["symbolData"].field("symbolOverrides").unwrap();
+        rows.as_array().unwrap()
+    }
+
+    fn import(
+        nc: &K,
+        ctx: &NodeProjectionCtx<'_>,
+        b: &RequestMemoryBudget,
+    ) -> Vec<InstanceOverride> {
+        let mut res = b.try_reserve(0).unwrap();
+        import_native_instance_overrides(nc, NodeKind::Instance, ctx, b, &mut res).unwrap()
+    }
+
+    fn export(value: OV, target_path: &str) -> DesignResult<BTreeMap<String, K>> {
+        let target_path = target_path.into();
+        let node = NodeRecord {
+            kind: NodeKind::Instance,
+            component_id: Some("card".into()),
+            instance_overrides: vec![InstanceOverride { target_path, value }],
+            ..NodeRecord::default()
+        };
+        let ids = BTreeMap::from([("card".into(), CARD), ("label".into(), LABEL)]);
+        let mut nc = BTreeMap::new();
+        export_component_props_and_overrides(
+            &mut nc,
+            &node,
+            &"inst".into(),
+            &ids,
+            try_default_fig_schema()?,
+            &|_| None,
+            &BTreeMap::new(),
+            &mut GuidAllocator::new(),
+        )?;
+        Ok(nc)
+    }
+
+    #[test]
+    fn only_an_empty_root_fill_list_is_imported_as_a_clear() {
+        with_card(|ctx, b| {
+            let clear = |gs: &[WireGuid]| kobj!("guidPath" => path(gs), "fillPaints" => K::Array(vec![]), "opacity" => K::Float(0.1));
+            let want = vec![InstanceOverride {
+                target_path: "card".into(),
+                value: OV::Fills(vec![]),
+            }];
+            for root in [CARD, CARD_KEY] {
+                let nc = K::Object(instance(vec![clear(&[root])]));
+                assert_eq!(import(&nc, ctx, b), want);
+            }
+
+            let mut filled = instance(vec![clear(&[CARD])]);
+            filled.insert("fillPaints".into(), K::Array(vec![kobj!()]));
+            assert_eq!(import(&K::Object(filled), ctx, b), vec![]);
+            let unstated = kobj!("guidPath" => path(&[CARD]), "opacity" => K::Float(0.1));
+            let nc = K::Object(instance(vec![unstated]));
+            assert_eq!(import(&nc, ctx, b), vec![]);
+        });
+    }
+
+    #[test]
+    fn root_fill_clear_survives_export_merge_and_the_wire() {
+        with_card(|ctx, b| {
+            let mut res = b.try_reserve(0).unwrap();
+            let row = kobj!("guidPath" => path(&[CARD]), "fillPaints" => K::Array(vec![]));
+            let raw = K::Object(instance(vec![row.clone()]));
+            for raw_ref in [None, Some(&raw)] {
+                let mut nc = export(OV::Fills(vec![]), "card").unwrap();
+                merge_raw_component_prop_assignments(&mut nc, raw_ref, ctx, b, &mut res).unwrap();
+                assert_eq!(rows_of(&nc), std::slice::from_ref(&row));
+                let bytes =
+                    encode_message_strict(ctx.schema, "NodeChange", &K::Object(nc)).unwrap();
+                let back = decode_message_exact(ctx.schema, "NodeChange", &bytes).unwrap();
+                assert_eq!(import(&back, ctx, b)[0].value, OV::Fills(vec![]));
+            }
+        });
+    }
+
+    #[test]
+    fn layer_row_is_written_and_unwritable_targets_fail() {
+        let layer = || {
+            OV::Layer(Box::new(LayerOverride {
+                stroke_weight: Some(3.0),
+                ..LayerOverride::default()
+            }))
+        };
+        let nc = export(layer(), "label").unwrap();
+        let row = kobj!("guidPath" => path(&[LABEL]), "strokeWeight" => K::Float(3.0));
+        assert_eq!(rows_of(&nc), [row]);
+        for target in ["", "card", "missing", "label/missing", "@prop:Label"] {
+            assert!(export(layer(), target).is_err(), "{target}");
+        }
+    }
+
+    #[test]
+    fn keyed_raw_rows_match_modeled_rows_once() {
+        with_card(|ctx, b| {
+            let mut res = b.try_reserve(0).unwrap();
+            let row = |g, opacity| kobj!("guidPath" => path(&[g]), "opacity" => K::Float(opacity));
+            let raw = K::Object(instance(vec![row(LABEL_KEY, 0.5)]));
+            let bare = kobj!("symbolData" => kobj!("symbolID" => g2k(CARD)));
+            for raw_ref in [Some(&raw), Some(&bare), None] {
+                let mut nc = instance(vec![row(LABEL, 0.25), row(CARD, 0.75)]);
+                merge_raw_component_prop_assignments(&mut nc, raw_ref, ctx, b, &mut res).unwrap();
+                assert_eq!(rows_of(&nc), [row(LABEL_KEY, 0.25), row(CARD, 0.75)]);
+            }
+        });
+    }
 }

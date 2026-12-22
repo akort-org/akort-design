@@ -1,11 +1,12 @@
-use taffy::geometry::{Line, Rect, Size};
+use taffy::geometry::{Line, Size};
 use taffy::style::{
     AlignContent, AlignItems, AlignSelf, BoxSizing, Dimension, Display, FlexDirection, FlexWrap,
-    GridPlacement as TaffyGridPlacement, GridTemplateComponent, JustifyContent,
+    GridPlacement as TaffyGridPlacement, GridTemplateComponent, JustifyContent, LengthPercentage,
     LengthPercentageAuto, Position, Style,
 };
 use taffy::style_helpers::{TaffyAuto, auto, flex, length, line, max_content, span};
 
+use super::figma_flex::{authored_padding_border, clamp_insets_to_size};
 use super::transforms::{
     PRESERVED_WIDTH_TOLERANCE, clamp_if_allowed, combine_min_opt, hug_text_width, sanitize_coord,
     sanitize_non_neg,
@@ -16,7 +17,6 @@ use crate::ir::{
     Align, AutoLayout, GridTrack, Justify, LayoutMode, NodeKind, NodeRecord, SizingMode,
     TextAutoResize, TextData,
 };
-use crate::layout::bounds::layout_border_weights;
 use crate::traits::TextShaper;
 
 pub(super) fn is_auto_layout(node: &NodeRecord) -> bool {
@@ -228,6 +228,12 @@ pub(super) fn build_node_style(
             if let Some(gp) = node.grid_placement {
                 style.grid_row = map_grid_placement("row", gp.row, gp.row_span)?;
                 style.grid_column = map_grid_placement("column", gp.col, gp.col_span)?;
+                if !fill_h && let Some(align) = gp.grid_child_horizontal_align {
+                    style.justify_self = Some(map_align_items(align));
+                }
+                if !fill_v && let Some(align) = gp.grid_child_vertical_align {
+                    style.align_self = Some(map_align_items(align));
+                }
             }
         }
         Some(ParentFlexContext {
@@ -297,6 +303,7 @@ pub(super) fn build_node_style(
         };
     }
 
+    clamp_insets_to_size(&mut style);
     Ok(style)
 }
 
@@ -307,22 +314,9 @@ fn apply_container_auto_layout(style: &mut Style, node: &NodeRecord, al: &AutoLa
         _ => main_gap,
     };
 
-    style.padding = Rect {
-        left: length(sanitize_non_neg(al.padding.left)),
-        right: length(sanitize_non_neg(al.padding.right)),
-        top: length(sanitize_non_neg(al.padding.top)),
-        bottom: length(sanitize_non_neg(al.padding.bottom)),
-    };
-
-    if al.strokes_included_in_layout {
-        let (top, right, bottom, left) = layout_border_weights(node);
-        style.border = Rect {
-            left: length(left),
-            right: length(right),
-            top: length(top),
-            bottom: length(bottom),
-        };
-    }
+    let (padding, border) = authored_padding_border(node, al);
+    style.padding = padding.map(LengthPercentage::length);
+    style.border = border.map(LengthPercentage::length);
 
     let flex_align_content = match al.align_content {
         Some(ac) => map_align_content(ac),

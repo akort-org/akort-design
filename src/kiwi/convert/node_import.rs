@@ -11,7 +11,10 @@ use crate::kiwi::schema_table::{KiwiSchema, KiwiValue};
 use crate::kiwi::wire::reserve_additional;
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
 
-use super::blob_table::{BlobBytesLookup, push_budgeted_rule, push_budgeted_vec};
+use super::blob_table::{
+    BlobBytesLookup, finite, finite_transform, is_finite_vector, push_budgeted_rule,
+    push_budgeted_vec,
+};
 use super::component_props::{
     component_prop_defs_from_nc, import_component_prop_refs, import_native_instance_overrides,
 };
@@ -114,16 +117,12 @@ pub(super) fn project_node_record_from_nc(
     let (width, height) = nc
         .field("size")
         .and_then(vector_from_kiwi)
-        .map(|(w, h)| {
-            (
-                if w.is_finite() { w } else { 0.0 },
-                if h.is_finite() { h } else { 0.0 },
-            )
-        })
+        .map(|(w, h)| (finite(w).unwrap_or(0.0), finite(h).unwrap_or(0.0)))
         .unwrap_or((0.0, 0.0));
     let wire_transform = nc
         .field("transform")
         .and_then(matrix_from_kiwi)
+        .map(finite_transform)
         .unwrap_or_default();
     let force_flip_xy = read_akort_plugin(&plugins, AKORT_FLIP_KEY) == Some("xy");
     let (transform, rotation, flip_x, flip_y) =
@@ -227,23 +226,17 @@ pub(super) fn project_node_record_from_nc(
         || nc.field("borderBottomWeight").is_some()
         || nc.field("borderLeftWeight").is_some()
     {
+        let weight = |name| {
+            nc.field(name)
+                .and_then(KiwiValue::as_f32)
+                .and_then(finite)
+                .unwrap_or(0.0)
+        };
         Some(StrokeWeights {
-            top: nc
-                .field("borderTopWeight")
-                .and_then(KiwiValue::as_f32)
-                .unwrap_or(0.0),
-            right: nc
-                .field("borderRightWeight")
-                .and_then(KiwiValue::as_f32)
-                .unwrap_or(0.0),
-            bottom: nc
-                .field("borderBottomWeight")
-                .and_then(KiwiValue::as_f32)
-                .unwrap_or(0.0),
-            left: nc
-                .field("borderLeftWeight")
-                .and_then(KiwiValue::as_f32)
-                .unwrap_or(0.0),
+            top: weight("borderTopWeight"),
+            right: weight("borderRightWeight"),
+            bottom: weight("borderBottomWeight"),
+            left: weight("borderLeftWeight"),
         })
     } else {
         None
@@ -402,8 +395,11 @@ pub(super) fn project_node_record_from_nc(
                 .field("vectorData")
                 .and_then(|vd| vd.field("normalizedSize"))
                 .and_then(vector_from_kiwi)
+                .filter(is_finite_vector)
                 .filter(|(nx, ny)| *nx > 0.0 && *ny > 0.0 && width > 0.0 && height > 0.0)
-                .map_or((1.0, 1.0), |(nx, ny)| (width / nx, height / ny));
+                .map(|(nx, ny)| (width / nx, height / ny))
+                .filter(is_finite_vector)
+                .unwrap_or((1.0, 1.0));
             let decoded_net = decode_vector_network_blob_into_reservation(
                 &blob,
                 scale_x,
@@ -496,19 +492,18 @@ pub(super) fn project_node_record_from_nc(
         None
     };
 
-    let ellipse_arc = nc.field("arcData").map(|ad| EllipseArc {
-        start_angle: ad
-            .field("startingAngle")
-            .and_then(KiwiValue::as_f32)
-            .unwrap_or(0.0),
-        end_angle: ad
-            .field("endingAngle")
-            .and_then(KiwiValue::as_f32)
-            .unwrap_or(std::f32::consts::TAU),
-        inner_radius: ad
-            .field("innerRadius")
-            .and_then(KiwiValue::as_f32)
-            .unwrap_or(0.0),
+    let ellipse_arc = nc.field("arcData").map(|ad| {
+        let part = |name, default| {
+            ad.field(name)
+                .and_then(KiwiValue::as_f32)
+                .and_then(finite)
+                .unwrap_or(default)
+        };
+        EllipseArc {
+            start_angle: part("startingAngle", 0.0),
+            end_angle: part("endingAngle", std::f32::consts::TAU),
+            inner_radius: part("innerRadius", 0.0),
+        }
     });
 
     let polygon_sides = if matches!(kind, NodeKind::Polygon | NodeKind::Star) {

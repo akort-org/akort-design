@@ -15,8 +15,9 @@ use akort_design::limits::{
 use akort_design::traits::AssetLookup;
 
 use crate::common::{
-    crafted_png_header, encode_jpeg_rgb, encode_png_rgb16_with_trns, encode_png_rgba,
-    encode_png_rgba16, encode_webp_rgb, encode_webp_rgba, node, simple_doc,
+    crafted_png_header, crafted_progressive_jpeg_header, crafted_vp8x_alpha_webp_header,
+    encode_jpeg_rgb, encode_png_rgb16_with_trns, encode_png_rgba, encode_png_rgba16,
+    encode_webp_rgb, encode_webp_rgba, node, simple_doc,
 };
 
 #[test]
@@ -39,15 +40,9 @@ fn image_limits_roundtrip_and_sha_mismatch() {
     ));
 
     let bomb_png = crafted_png_header(4_096, 4_096);
-    let err = verify_image_bytes(&bomb_png, None, &limits).expect_err("64 MiB RGBA must fail");
-    assert!(matches!(
-        err,
-        DesignError::LimitExceeded {
-            limit: "max_image_decoded_bytes",
-            actual: 67_108_864,
-            max: 16_777_216,
-        }
-    ));
+    let err = verify_image_bytes(&bomb_png, None, &limits)
+        .expect_err("4096x4096 fits after a 2x reduction but the header-only file is truncated");
+    assert!(matches!(err, DesignError::Validation(_)), "{err}");
 
     let dir = tempfile::tempdir().expect("tempdir");
     let fs = JailedFs::new(dir.path()).expect("jailed fs");
@@ -94,6 +89,61 @@ fn image_limits_roundtrip_and_sha_mismatch() {
     let mismatch_err =
         WorkspaceAssetStore::load_from_fs(&fs, &limits).expect_err("sha mismatch must fail");
     assert!(matches!(mismatch_err, DesignError::Validation(_)));
+}
+
+#[test]
+fn oversized_images_that_cannot_be_reduced_are_still_rejected() {
+    let limits = strict_asset_limits();
+    let mut adam7 = crafted_png_header(4_096, 4_096);
+    adam7[28] = 1;
+    let crc = crc32fast::hash(&adam7[12..29]);
+    adam7[29..33].copy_from_slice(&crc.to_be_bytes());
+
+    let bombs = [
+        ("adam7 png", adam7),
+        ("jpeg", crafted_progressive_jpeg_header(4_096, 4_096)),
+        ("webp", crafted_vp8x_alpha_webp_header(4_096, 4_096, true)),
+    ];
+    for (name, bytes) in bombs {
+        let err = verify_image_bytes(&bytes, None, &limits).expect_err(name);
+        assert!(
+            matches!(
+                err,
+                DesignError::LimitExceeded {
+                    limit: "max_image_decoded_bytes",
+                    actual: 67_108_864,
+                    max: 16_777_216,
+                }
+            ),
+            "{name}: {err}"
+        );
+    }
+
+    let err = verify_image_bytes(&crafted_png_header(8_193, 8_193), None, &limits)
+        .expect_err("an edge over 8192 must fail even when a reduction would fit");
+    assert!(matches!(
+        err,
+        DesignError::LimitExceeded {
+            limit: "max_image_edge",
+            actual: 8_193,
+            max: 8_192,
+        }
+    ));
+
+    let hopeless = DesignLimits {
+        max_image_decoded_bytes: 3,
+        ..limits
+    };
+    let err = verify_image_bytes(&encode_png_rgba(16, 16), None, &hopeless)
+        .expect_err("not even one RGBA8 pixel fits in 3 bytes");
+    assert!(matches!(
+        err,
+        DesignError::LimitExceeded {
+            limit: "MAX_IMAGE_DECODED_BYTES",
+            actual: 1_024,
+            max: 3,
+        }
+    ));
 }
 
 #[test]
@@ -496,16 +546,9 @@ fn rgba16_png_enforces_eight_bytes_per_pixel_against_limits_and_budget() {
         max_image_decoded_bytes: expected_decoded_bytes - 1,
         ..strict_asset_limits()
     };
-    let limit_err = verify_image_bytes(&png16, None, &tight_limits)
-        .expect_err("RGBA16 PNG must enforce 8 bytes/px against max_image_decoded_bytes");
-    assert!(matches!(
-        limit_err,
-        DesignError::LimitExceeded {
-            limit: "max_image_decoded_bytes",
-            actual,
-            max,
-        } if actual == expected_decoded_bytes as u64 && max == (expected_decoded_bytes - 1) as u64
-    ));
+    let streamed = verify_image_bytes(&png16, None, &tight_limits)
+        .expect("RGBA16 PNG over the native cap is streamed because its RGBA8 output fits");
+    assert_eq!((streamed.width, streamed.height), (Some(16), Some(16)));
 
     let exact_limits = DesignLimits {
         max_image_decoded_bytes: expected_decoded_bytes,
@@ -548,16 +591,9 @@ fn rgb16_png_with_trns_enforces_eight_bytes_per_pixel_against_limits_and_budget(
         max_image_decoded_bytes: rgb16_bytes,
         ..strict_asset_limits()
     };
-    let limit_err = verify_image_bytes(&png_rgb16_trns, None, &rgb16_limits)
-        .expect_err("RGB16 + tRNS PNG expands to RGBA16 and must fail at 6 bytes/px limit");
-    assert!(matches!(
-        limit_err,
-        DesignError::LimitExceeded {
-            limit: "max_image_decoded_bytes",
-            actual,
-            max,
-        } if actual == rgba16_bytes as u64 && max == rgb16_bytes as u64
-    ));
+    let streamed = verify_image_bytes(&png_rgb16_trns, None, &rgb16_limits)
+        .expect("RGB16 + tRNS PNG over the native cap is streamed because its RGBA8 output fits");
+    assert_eq!((streamed.width, streamed.height), (Some(16), Some(16)));
 
     let rgba16_limits = DesignLimits {
         max_image_decoded_bytes: rgba16_bytes,

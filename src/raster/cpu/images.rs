@@ -1,24 +1,34 @@
-use std::io::Cursor;
+use std::io::{self, Cursor, Read};
 
 use image::{DynamicImage, ImageDecoder as _, ImageFormat, ImageReader};
 use tiny_skia::{
-    BlendMode as SkiaBlendMode, ColorU8, FillRule, FilterQuality, IntSize, Mask, Path, Pixmap,
-    PixmapPaint, Transform,
+    BlendMode as SkiaBlendMode, ColorU8, FillRule, FilterQuality, IntSize, Mask, Path, PathBuilder,
+    Pixmap, PixmapPaint, Rect, Transform,
 };
 
+use crate::assets::png_budget::{ImageReduction, StreamedPng, decode_png_stream};
 use crate::error::{DesignError, DesignResult};
-use crate::ir::{BlendMode, CapabilityDiagnostic, GradientStop, ImageScaleMode, Paint, PaintKind};
+use crate::ir::{
+    AssetStream, BlendMode, CapabilityDiagnostic, GradientStop, ImageScaleMode, Paint, PaintKind,
+};
 use crate::limits::{
-    ImageDecodeFormat, MAX_IMAGE_DECODED_BYTES, MAX_IMAGE_EDGE, MemoryReservation,
-    RequestMemoryBudget, estimate_image_decode_scratch_bytes, estimate_image_decode_total_bytes,
+    DesignLimits, ImageDecodeFormat, MAX_IMAGE_DECODED_BYTES, MAX_IMAGE_EDGE,
+    MAX_IMAGE_ENCODED_BYTES, MemoryReservation, RequestMemoryBudget,
+    estimate_image_decode_scratch_bytes, estimate_image_decode_total_bytes,
 };
 use crate::raster::display_list::record_icons::icon_usvg_options;
 use crate::raster::display_list::{DisplayList, InlineImage, ResolvedPaint, StopRange};
-use crate::raster::{alloc_budgeted_mask, alloc_budgeted_pixmap, paint};
+use crate::raster::{
+    alloc_budgeted_mask, alloc_budgeted_pixmap, paint, push_diagnostic_dedup_into,
+};
 
 use super::CpuTinySkiaBackend;
+#[cfg(all(test, feature = "gpu"))]
+pub(crate) use tests::assets as test_assets;
 
 const CPU_IMAGE_CACHE_CAP_BYTES: usize = 64 * 1024 * 1024;
+/// Bytes of a PNG up to and including the interlace method in its IHDR.
+const PNG_HEADER_LEN: usize = 29;
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct PaintGeometry<'p> {
@@ -36,6 +46,20 @@ pub(crate) enum ImageRejection {
     UnsupportedFormat(ImageFormat),
     UnrecognizedFormat,
     ZeroDimensions,
+}
+
+/// The pixels of an image asset; `reduction` tells when they are fewer than those of its source.
+#[derive(Debug)]
+pub(crate) struct DecodedAsset {
+    pub(crate) pixmap: Pixmap,
+    pub(crate) reservation: MemoryReservation,
+    pub(crate) reduction: Option<ImageReduction>,
+}
+
+/// An asset read to its end; only a PNG can be decoded while it is read.
+enum StreamedAsset {
+    Png(StreamedPng),
+    Encoded(Vec<u8>, MemoryReservation),
 }
 
 impl CpuTinySkiaBackend<'_> {
@@ -57,9 +81,10 @@ impl CpuTinySkiaBackend<'_> {
                 scanned += 1;
                 continue;
             }
-            if let Some((_, res)) = self.decoded_images.remove(&oldest) {
-                self.decoded_images_total_bytes =
-                    self.decoded_images_total_bytes.saturating_sub(res.bytes());
+            if let Some(evicted) = self.decoded_images.remove(&oldest) {
+                self.decoded_images_total_bytes = self
+                    .decoded_images_total_bytes
+                    .saturating_sub(evicted.reservation.bytes());
             }
         }
     }
@@ -242,48 +267,85 @@ impl CpuTinySkiaBackend<'_> {
         Ok(Ok((pixmap, decode_res)))
     }
 
+    /// Decodes an asset for either backend; a diagnostic means that it is missing or not a supported image.
+    pub(crate) fn decode_image_asset(
+        &mut self,
+        asset_hash: &str,
+        node_id: &str,
+        make_cache_room: bool,
+    ) -> DesignResult<Result<DecodedAsset, CapabilityDiagnostic>> {
+        let assets = self.assets;
+        let in_memory = assets.get_asset(asset_hash);
+        if let Some(bytes) = in_memory.filter(|bytes| !is_png_over_caps(bytes)) {
+            let decoded = self.decode_image(bytes, make_cache_room)?;
+            return Ok(unreduced_asset(decoded, asset_hash, node_id));
+        }
+        let streamed = self.run_with_eviction_retry(|budget| {
+            let stream = assets.open_asset(asset_hash)?;
+            stream
+                .map(|stream| read_asset_stream(stream, budget))
+                .transpose()
+        })?;
+        match streamed {
+            None => Ok(Err(CapabilityDiagnostic {
+                code: "MissingImageAsset".to_owned(),
+                node_id: Some(node_id.to_owned()),
+                message: format!("missing image asset `{asset_hash}` in asset store"),
+            })),
+            Some(StreamedAsset::Png(png)) => {
+                if make_cache_room {
+                    self.make_image_cache_room(png.reservation.bytes());
+                }
+                let pixmap = IntSize::from_wh(png.width, png.height)
+                    .and_then(|size| Pixmap::from_vec(png.pixels, size))
+                    .ok_or_else(|| {
+                        DesignError::Render("failed to wrap streamed PNG pixmap".to_owned())
+                    })?;
+                Ok(Ok(DecodedAsset {
+                    pixmap,
+                    reservation: png.reservation,
+                    reduction: png.reduction,
+                }))
+            }
+            Some(StreamedAsset::Encoded(bytes, reservation)) => {
+                // `decode_image` charges the encoded bytes itself.
+                drop(reservation);
+                let decoded = self.decode_image(&bytes, make_cache_room)?;
+                Ok(unreduced_asset(decoded, asset_hash, node_id))
+            }
+        }
+    }
+
     pub(super) fn ensure_image_decoded(
         &mut self,
         asset_hash: &str,
         node_id: &str,
     ) -> DesignResult<()> {
-        if self.decoded_images.contains_key(asset_hash) {
-            self.touch_decoded_image_lru(asset_hash);
-            return Ok(());
-        }
-        let Some(bytes) = self.assets.get_asset(asset_hash) else {
-            let message = format!("missing image asset `{asset_hash}` in asset store");
-            self.push_diag("MissingImageAsset", Some(node_id), message);
-            return Ok(());
-        };
-        let (pixmap, decode_res) = match self.decode_image(bytes, true)? {
-            Ok(decoded) => decoded,
-            Err(rejection) => {
-                let (code, message) = match rejection {
-                    ImageRejection::UnsupportedFormat(f) => (
-                        "UnsupportedImageFormat",
-                        format!("unsupported image format `{f:?}` for asset `{asset_hash}`"),
-                    ),
-                    ImageRejection::UnrecognizedFormat => (
-                        "UnsupportedImageFormat",
-                        format!("unrecognized image format for asset `{asset_hash}`"),
-                    ),
-                    ImageRejection::ZeroDimensions => (
-                        "MissingImageAsset",
-                        format!("image asset `{asset_hash}` has zero dimensions (0x0)"),
-                    ),
-                };
-                self.push_diag(code, Some(node_id), message);
-                return Ok(());
+        if !self.decoded_images.contains_key(asset_hash) {
+            match self.decode_image_asset(asset_hash, node_id, true)? {
+                Ok(decoded) => {
+                    self.decoded_images_total_bytes = self
+                        .decoded_images_total_bytes
+                        .saturating_add(decoded.reservation.bytes());
+                    self.decoded_images.insert(asset_hash.to_owned(), decoded);
+                }
+                Err(diagnostic) => {
+                    self.diagnostics.push(diagnostic);
+                    return Ok(());
+                }
             }
-        };
-        self.decoded_images_total_bytes = self
-            .decoded_images_total_bytes
-            .saturating_add(decode_res.bytes());
-        self.decoded_images
-            .insert(asset_hash.to_owned(), (pixmap, decode_res));
+        }
         self.touch_decoded_image_lru(asset_hash);
+        // Every node that draws the image reports the reduction, also on a cache hit.
+        if let Some(reduction) = self.image_reduction(asset_hash) {
+            let diagnostic = reduction.diagnostic(asset_hash, Some(node_id));
+            push_diagnostic_dedup_into(&mut self.diagnostics, diagnostic);
+        }
         Ok(())
+    }
+
+    fn image_reduction(&self, asset_hash: &str) -> Option<ImageReduction> {
+        self.decoded_images.get(asset_hash)?.reduction
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -300,7 +362,7 @@ impl CpuTinySkiaBackend<'_> {
         if opacity <= 0.0 {
             return Ok(());
         }
-        let ir_paint = Paint {
+        let mut ir_paint = Paint {
             visible: true,
             opacity,
             blend_mode,
@@ -316,6 +378,9 @@ impl CpuTinySkiaBackend<'_> {
         };
         if let Some(hash) = asset_hash {
             self.ensure_image_decoded(hash, node_id)?;
+            if let PaintKind::Image { scaling_factor, .. } = &mut ir_paint.kind {
+                *scaling_factor = tile_scaling_factor(*scaling_factor, self.image_reduction(hash));
+            }
         }
         let canvas_pixels = (target.width() as usize).saturating_mul(target.height() as usize);
         let paint_scratch = match &ir_paint.kind {
@@ -326,7 +391,7 @@ impl CpuTinySkiaBackend<'_> {
             } => {
                 let img_bytes = asset_hash
                     .and_then(|h| self.decoded_images.get(h))
-                    .map_or(0, |(_, r)| r.bytes());
+                    .map_or(0, |image| image.reservation.bytes());
                 let filter_bytes = if filters.is_some() { img_bytes } else { 0 };
                 let is_fit = *scale_mode == ImageScaleMode::Fit;
                 filter_bytes.saturating_add(if is_fit { canvas_pixels } else { 0 })
@@ -336,11 +401,10 @@ impl CpuTinySkiaBackend<'_> {
             }
             _ => 0,
         };
-        let is_custom_blend = paint::is_custom_blend_mode(blend_mode);
-        let blend_scratch = usize::from(is_custom_blend) * target.data().len();
+        let blend_scratch = blend_scratch_bytes(blend_mode, target);
         self.make_room(paint_scratch.saturating_add(blend_scratch), asset_hash);
 
-        let img_ref = asset_hash.and_then(|h| self.decoded_images.get(h).map(|(p, _)| p));
+        let img_ref = asset_hash.and_then(|h| self.decoded_images.get(h).map(|i| &i.pixmap));
         if matches!(ir_paint.kind, PaintKind::Video { .. }) && img_ref.is_none() {
             let message = "video paint has no decodable poster; skipped".to_owned();
             self.push_diag("UnsupportedPaintDiagnostic", Some(node_id), message);
@@ -408,6 +472,7 @@ impl CpuTinySkiaBackend<'_> {
         Ok(())
     }
 
+    /// Stretches `image` over `node_size`, with the early-outs of the GPU backend.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn draw_inline_image(
         &mut self,
@@ -419,13 +484,165 @@ impl CpuTinySkiaBackend<'_> {
         blend_mode: BlendMode,
         opacity: f32,
     ) -> DesignResult<()> {
-        let _ = (
-            target, clip, image, transform, node_size, blend_mode, opacity,
-        );
-        Err(DesignError::UnsupportedFeature(
-            "inline images are not supported by the CPU renderer yet".to_owned(),
-        ))
+        let [node_w, node_h] = node_size;
+        let invertible = transform.invert().is_some_and(|ts| ts.is_finite());
+        if opacity <= 0.0 || node_w <= 0.0 || node_h <= 0.0 || !invertible {
+            return Ok(());
+        }
+        let Some(area) = Rect::from_xywh(0.0, 0.0, node_w, node_h) else {
+            return Ok(());
+        };
+        let (mut pixmap, _res) = self.alloc_pixmap_evicting(image.width(), image.height())?;
+        pixmap.data_mut().copy_from_slice(image.rgba());
+        self.make_room(blend_scratch_bytes(blend_mode, target), None);
+
+        // A crop without a transform stretches the whole image over the node box.
+        let ir_paint = Paint {
+            visible: true,
+            opacity,
+            blend_mode,
+            kind: PaintKind::Image {
+                asset_hash: String::new(),
+                scale_mode: ImageScaleMode::Crop,
+                image_transform: None,
+                scaling_factor: 1.0,
+                filters: None,
+            },
+        };
+        let mut fill_target = paint::FillTarget {
+            pixmap: target,
+            path: &PathBuilder::from_rect(area),
+            fill_rule: FillRule::Winding,
+            transform,
+            node_w,
+            node_h,
+            clip_mask: clip,
+            budget: &self.budget,
+        };
+        paint::paint_fill(
+            &mut fill_target,
+            &ir_paint,
+            "",
+            Some(&pixmap),
+            &mut self.diagnostics,
+        )
     }
+}
+
+/// Tiles are sized in source pixels, so each pixel of a reduced image counts `factor` times.
+pub(crate) fn tile_scaling_factor(scaling_factor: f32, reduction: Option<ImageReduction>) -> f32 {
+    let Some(reduction) = reduction else {
+        return scaling_factor;
+    };
+    let is_valid = scaling_factor.is_finite() && scaling_factor > 0.0;
+    (if is_valid { scaling_factor } else { 1.0 }) * reduction.factor as f32
+}
+
+fn blend_scratch_bytes(blend_mode: BlendMode, target: &Pixmap) -> usize {
+    usize::from(paint::is_custom_blend_mode(blend_mode)) * target.data().len()
+}
+
+/// Wraps the result of `decode_image`, which never reduces, and words its rejections.
+fn unreduced_asset(
+    decoded: Result<DecodedImage, ImageRejection>,
+    asset_hash: &str,
+    node_id: &str,
+) -> Result<DecodedAsset, CapabilityDiagnostic> {
+    let rejection = match decoded {
+        Ok((pixmap, reservation)) => {
+            return Ok(DecodedAsset {
+                pixmap,
+                reservation,
+                reduction: None,
+            });
+        }
+        Err(rejection) => rejection,
+    };
+    let (code, message) = match rejection {
+        ImageRejection::UnsupportedFormat(f) => (
+            "UnsupportedImageFormat",
+            format!("unsupported image format `{f:?}` for asset `{asset_hash}`"),
+        ),
+        ImageRejection::UnrecognizedFormat => (
+            "UnsupportedImageFormat",
+            format!("unrecognized image format for asset `{asset_hash}`"),
+        ),
+        ImageRejection::ZeroDimensions => (
+            "MissingImageAsset",
+            format!("image asset `{asset_hash}` has zero dimensions (0x0)"),
+        ),
+    };
+    Err(CapabilityDiagnostic {
+        code: code.to_owned(),
+        node_id: Some(node_id.to_owned()),
+        message,
+    })
+}
+
+/// Size of a PNG that `decode_png_stream` can handle, which excludes interlaced and empty ones.
+fn streamable_png_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    let header = bytes.get(..PNG_HEADER_LEN)?;
+    match probe_image_header(header)? {
+        (ImageDecodeFormat::Png, w, h) if w > 0 && h > 0 && header[PNG_HEADER_LEN - 1] == 0 => {
+            Some((w, h))
+        }
+        _ => None,
+    }
+}
+
+/// Whether `decode_image` could reject a streamable PNG for its size.
+fn is_png_over_caps(bytes: &[u8]) -> bool {
+    streamable_png_size(bytes).is_some_and(|(w, h)| {
+        // Only 16-bit colour exceeds RGBA8 natively; RGB counts as RGBA because tRNS adds alpha.
+        let is_wide_color = matches!((bytes[24], bytes[25]), (16, 2 | 6));
+        let decoded = rgba_bytes(w, h).saturating_mul(if is_wide_color { 2 } else { 1 });
+        bytes.len() > MAX_IMAGE_ENCODED_BYTES || decoded > MAX_IMAGE_DECODED_BYTES
+    })
+}
+
+/// Any read error fails the asset; none may turn into a skipped image.
+fn read_asset_stream(
+    stream: AssetStream<'_>,
+    budget: &RequestMemoryBudget,
+) -> DesignResult<StreamedAsset> {
+    let AssetStream {
+        byte_len,
+        mut reader,
+    } = stream;
+    let header_len = usize::try_from(byte_len).map_or(PNG_HEADER_LEN, |n| n.min(PNG_HEADER_LEN));
+    let mut header = vec![0; header_len];
+    reader.read_exact(&mut header)?;
+    let is_png = streamable_png_size(&header).is_some();
+    let mut reader = Cursor::new(header).chain(reader);
+
+    if is_png {
+        let stream = AssetStream {
+            byte_len,
+            reader: Box::new(reader),
+        };
+        return match decode_png_stream(stream, &DesignLimits::default(), budget) {
+            Err(DesignError::Validation(message)) => Err(DesignError::Render(message)),
+            decoded => decoded.map(StreamedAsset::Png),
+        };
+    }
+
+    if byte_len > MAX_IMAGE_ENCODED_BYTES as u64 {
+        return Err(DesignError::LimitExceeded {
+            limit: "MAX_IMAGE_ENCODED_BYTES",
+            actual: byte_len,
+            max: MAX_IMAGE_ENCODED_BYTES as u64,
+        });
+    }
+    let reservation = budget.try_reserve(byte_len as usize)?;
+    let mut bytes = vec![0; byte_len as usize];
+    reader.read_exact(&mut bytes)?;
+    // Checksum errors may surface only when the source reports its end.
+    if io::copy(&mut reader.take(1), &mut io::sink())? > 0 {
+        return Err(DesignError::Render(format!(
+            "image asset is longer than its declared {byte_len} bytes"
+        )));
+    }
+    Ok(StreamedAsset::Encoded(bytes, reservation))
 }
 
 fn rgba_bytes(w: u32, h: u32) -> usize {
@@ -592,48 +809,5 @@ fn probe_image_header(bytes: &[u8]) -> Option<(ImageDecodeFormat, u32, u32)> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::ir::Transform2D;
-    use crate::raster::cpu::CpuReplayParams;
-    use crate::raster::display_list::{DisplayListBuilder, PaintCmd};
-    use crate::traits::AssetLookup;
-
-    struct NoAssets;
-
-    impl AssetLookup for NoAssets {
-        fn get_asset(&self, _: &str) -> Option<&[u8]> {
-            None
-        }
-    }
-
-    #[test]
-    fn inline_images_fail_loudly_instead_of_being_skipped() {
-        let budget = RequestMemoryBudget::new(64 * 1024);
-        let mut builder =
-            DisplayListBuilder::new([0.0, 0.0, 4.0, 4.0], None, budget.clone()).unwrap();
-        builder
-            .push_cmd(PaintCmd::DrawInlineImage {
-                image: InlineImage::new(1, 1, vec![255; 4]).unwrap(),
-                transform: Transform2D::identity(),
-                node_size: [4.0, 4.0],
-                blend_mode: BlendMode::Normal,
-                opacity: 1.0,
-            })
-            .unwrap();
-        let params = CpuReplayParams {
-            viewport_ts: Transform::identity(),
-            eff_scale: 1.0,
-            band_cull_active: false,
-            band_cull_pad_px: 0.0,
-        };
-        let mut target = Pixmap::new(4, 4).unwrap();
-        let result = CpuTinySkiaBackend::new(&NoAssets, budget).replay_into_pixmap(
-            &builder.finish(),
-            &mut target,
-            params,
-            &mut Vec::new(),
-        );
-        assert!(matches!(result, Err(DesignError::UnsupportedFeature(_))));
-    }
-}
+#[path = "images_tests.rs"]
+mod tests;

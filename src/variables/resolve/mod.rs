@@ -7,11 +7,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{DesignError, DesignResult};
+use crate::ir::binding::{BindingField, BindingKeyTarget, binding_key};
 use crate::ir::{
-    AkDesignDocument, CapabilityDiagnostic, ColorRgba, Effect, NodeRecord, Paint, PaintKind,
-    ResolvedStyleSnapshot, ResolvedTokens, SharedStyle, SharedStyleKind, TextStyle, ThemeOverlay,
-    VariableValue,
+    AkDesignDocument, CapabilityDiagnostic, ColorRgba, Effect, ExpandedInstance, NodeId,
+    NodeRecord, OccurrenceId, Paint, PaintKind, ResolvedStyleSnapshot, ResolvedTokens, SharedStyle,
+    SharedStyleKind, TextStyle, ThemeOverlay, VariableValue,
 };
+use crate::scene::tree::is_stroke_style_key;
 
 pub use bindings::{
     effective_modes_for_node, resolve_document_bindings, resolve_document_bindings_with_limits,
@@ -42,6 +44,42 @@ pub struct ResolvedSharedStyle {
     pub paints: Vec<Paint>,
     pub text_style: Option<TextStyle>,
     pub effects: Vec<Effect>,
+}
+
+const OPACITY_EPSILON: f32 = 1e-4;
+const MAX_SAMPLE_NODES: usize = 5;
+
+/// Paint a colour binding key writes: `fills[i]...` is exactly paint `i`, `fill`/`bg` the first solid paint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BoundPaintSlot {
+    Exact(usize),
+    FirstSolid,
+}
+
+/// Slot of `key` (already parsed to `field`) in its own list; `None` unless `field` is a whole fill or stroke.
+pub(crate) fn bound_paint_slot(key: &str, field: BindingField) -> Option<BoundPaintSlot> {
+    let (index, list) = match field {
+        BindingField::Fill(index) => (index, "fills"),
+        BindingField::Stroke(index) => (index, "strokes"),
+        _ => return None,
+    };
+    let indexed = key.strip_prefix(list).is_some_and(|rest| !rest.is_empty());
+    Some(if indexed {
+        BoundPaintSlot::Exact(index)
+    } else {
+        BoundPaintSlot::FirstSolid
+    })
+}
+
+impl BoundPaintSlot {
+    pub(crate) fn index_in<T>(self, items: &[T], paint_of: impl Fn(&T) -> &Paint) -> Option<usize> {
+        match self {
+            Self::Exact(index) => (index < items.len()).then_some(index),
+            Self::FirstSolid => items
+                .iter()
+                .position(|item| matches!(paint_of(item).kind, PaintKind::Solid { .. })),
+        }
+    }
 }
 
 pub(super) struct DiagSink<'a> {
@@ -527,4 +565,134 @@ pub(crate) fn resolve_collection_modes_with_overlay(
     };
     out.normalize();
     Ok(out)
+}
+
+fn has_ignored_opacity(paint: &Paint) -> bool {
+    paint.visible
+        && matches!(paint.kind, PaintKind::Solid { .. })
+        && (paint.opacity - 1.0).abs() > OPACITY_EPSILON
+}
+
+fn has_token(paint: &Paint) -> bool {
+    matches!(
+        paint.kind,
+        PaintKind::Solid {
+            token_ref: Some(_),
+            ..
+        }
+    )
+}
+
+/// Calls `note` with each paint index whose opacity a variable replaces; an index may repeat.
+fn visit_ignored_opacity<T>(
+    items: &[T],
+    paint_of: impl Fn(&T) -> &Paint,
+    is_stroke: bool,
+    values: Option<&BTreeMap<String, VariableValue>>,
+    mut note: impl FnMut(usize),
+) {
+    let mut has_untokened = false;
+    for (index, item) in items.iter().enumerate() {
+        let paint = paint_of(item);
+        if has_ignored_opacity(paint) {
+            if has_token(paint) {
+                note(index);
+            } else {
+                has_untokened = true;
+            }
+        }
+    }
+    let Some(values) = values.filter(|_| has_untokened) else {
+        return;
+    };
+    for (key, value) in values {
+        if matches!(value, VariableValue::Color(_))
+            && let Some(BindingKeyTarget::Field(field)) = binding_key(key)
+            && matches!(field, BindingField::Stroke(_)) == is_stroke
+            && let Some(slot) = bound_paint_slot(key, field)
+            && let Some(index) = slot.index_in(items, &paint_of)
+            && has_ignored_opacity(paint_of(&items[index]))
+        {
+            note(index);
+        }
+    }
+}
+
+/// Same slot priority as `apply_resolved_style_to_node`.
+fn style_fill_paints(styles: &BTreeMap<String, ResolvedStyleSnapshot>) -> Option<&[Paint]> {
+    ["fill", "fills", "fill_style", "fillStyle", "paint"]
+        .into_iter()
+        .find_map(|slot| styles.get(slot).filter(|s| !s.paints.is_empty()))
+        .or_else(|| {
+            styles
+                .iter()
+                .find(|(slot, s)| {
+                    !is_stroke_style_key(slot) && s.style_kind == "paint" && !s.paints.is_empty()
+                })
+                .map(|(_, s)| s)
+        })
+        .map(|s| s.paints.as_slice())
+}
+
+fn style_stroke_paints(styles: &BTreeMap<String, ResolvedStyleSnapshot>) -> Option<&[Paint]> {
+    ["stroke", "strokes", "stroke_style", "strokeStyle"]
+        .into_iter()
+        .find_map(|slot| styles.get(slot).filter(|s| !s.paints.is_empty()))
+        .map(|s| s.paints.as_slice())
+}
+
+/// One view-level warning for all paints whose opacity is replaced by their variable's alpha.
+pub(super) fn paint_opacity_ignored_diagnostic(
+    instances: &BTreeMap<OccurrenceId, ExpandedInstance>,
+    node_values: &BTreeMap<OccurrenceId, BTreeMap<String, VariableValue>>,
+    resolved_styles: &BTreeMap<OccurrenceId, BTreeMap<String, ResolvedStyleSnapshot>>,
+) -> Option<CapabilityDiagnostic> {
+    let mut ignored: BTreeSet<(&NodeId, bool, usize)> = BTreeSet::new();
+    for (occ_id, inst) in instances {
+        let node = &inst.effective_node;
+        let source = &inst.source_node_id;
+        let values = node_values.get(occ_id);
+        let styles = resolved_styles.get(occ_id);
+        let mut note_fill = |index| {
+            ignored.insert((source, false, index));
+        };
+        let fills = styles
+            .and_then(style_fill_paints)
+            .unwrap_or(node.fills.as_slice());
+        visit_ignored_opacity(fills, |paint| paint, false, values, &mut note_fill);
+        let mut note_stroke = |index| {
+            ignored.insert((source, true, index));
+        };
+        match styles.and_then(style_stroke_paints) {
+            Some(paints) => {
+                visit_ignored_opacity(paints, |paint| paint, true, values, &mut note_stroke);
+            }
+            None => visit_ignored_opacity(
+                &node.strokes,
+                |stroke| &stroke.paint,
+                true,
+                values,
+                &mut note_stroke,
+            ),
+        }
+    }
+    if ignored.is_empty() {
+        return None;
+    }
+    let nodes: BTreeSet<&NodeId> = ignored.iter().map(|(id, _, _)| *id).collect();
+    let samples: Vec<&str> = nodes
+        .iter()
+        .take(MAX_SAMPLE_NODES)
+        .map(|id| id.as_str())
+        .collect();
+    Some(CapabilityDiagnostic {
+        code: "PaintOpacityIgnoredByVariableAlpha".to_owned(),
+        node_id: None,
+        message: format!(
+            "paint opacity is replaced by the bound variable's alpha on {} paint(s) in {} node(s), e.g. {}",
+            ignored.len(),
+            nodes.len(),
+            samples.join(", ")
+        ),
+    })
 }

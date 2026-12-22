@@ -13,15 +13,19 @@ use crate::limits::{
     ReservationHandle, estimate_image_decode_scratch_bytes,
 };
 
-const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+pub use super::reduce::{
+    IMAGE_DECODE_REDUCED_CODE, ImageReduction, StreamedPng, decode_png_stream, verify_png_stream,
+};
+
+pub(super) const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const PNG_IHDR_CHUNK_LEN: u32 = 13;
 const PNG_MIN_HEADER_LEN: usize = 33;
 
-fn limit_err(limit: &'static str, actual: u64, max: u64) -> DesignError {
+pub(super) fn limit_err(limit: &'static str, actual: u64, max: u64) -> DesignError {
     DesignError::LimitExceeded { limit, actual, max }
 }
 
-fn val_err(msg: impl Into<String>) -> DesignError {
+pub(super) fn val_err(msg: impl Into<String>) -> DesignError {
     DesignError::Validation(msg.into())
 }
 

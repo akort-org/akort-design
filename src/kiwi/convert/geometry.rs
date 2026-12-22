@@ -419,7 +419,22 @@ fn decode_vector_network_blob_inner(
             } else {
                 false
             };
-            let start_v = if first_rev { first.end } else { first.start };
+            let connects_from = |start: usize| {
+                loop_segs
+                    .iter()
+                    .try_fold(start, |v, &sidx| {
+                        let seg = segments[sidx];
+                        if seg.start == v {
+                            Some(seg.end)
+                        } else {
+                            (seg.end == v).then_some(seg.start)
+                        }
+                    })
+                    .is_some()
+            };
+            // Parallel leading segments make the two-segment heuristic ambiguous; the full walk decides.
+            let rev = first_rev || (!connects_from(first.start) && connects_from(first.end));
+            let start_v = if rev { first.end } else { first.start };
             let (sx, sy) = vertices[start_v];
             parts.push(format!("M {sx} {sy}"));
             let mut cur_v = start_v;
@@ -430,7 +445,9 @@ fn decode_vector_network_blob_inner(
                 emit_seg(&mut parts, seg, rev);
                 cur_v = if rev { seg.start } else { seg.end };
             }
-            parts.push("Z".to_owned());
+            if cur_v == start_v {
+                parts.push("Z".to_owned());
+            }
             drop(loop_segs_res);
         }
         if !parts.is_empty() {
@@ -782,4 +799,57 @@ pub(super) fn find_compiled_geometry<'a>(
         return Some(geom);
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_vector_network_blob;
+
+    fn region_path(verts: &[(f32, f32)], segs: &[(u32, u32)], lp: &[u32]) -> String {
+        let mut b = Vec::new();
+        let u = |b: &mut Vec<u8>, v: u32| b.extend_from_slice(&v.to_le_bytes());
+        let f = |b: &mut Vec<u8>, v: f32| b.extend_from_slice(&v.to_le_bytes());
+        for n in [verts.len() as u32, segs.len() as u32, 1] {
+            u(&mut b, n);
+        }
+        for &(x, y) in verts {
+            u(&mut b, 0);
+            f(&mut b, x);
+            f(&mut b, y);
+        }
+        for &(start, end) in segs {
+            for v in [0, start, 0, 0, end, 0, 0] {
+                u(&mut b, v);
+            }
+        }
+        for v in [1, 1, lp.len() as u32]
+            .into_iter()
+            .chain(lp.iter().copied())
+        {
+            u(&mut b, v);
+        }
+        let (_, mut paths) = decode_vector_network_blob(&b, 1.0, 1.0).unwrap();
+        assert_eq!(paths.len(), 1);
+        paths.remove(0)
+    }
+
+    #[test]
+    fn network_region_closes_only_when_loop_returns_to_start() {
+        let v = [(0.0, 0.0), (10.0, 10.0), (20.0, 0.0)];
+        let path = |segs: &[(u32, u32)], lp: &[u32]| region_path(&v, segs, lp);
+
+        assert_eq!(path(&[(0, 1), (1, 2)], &[0, 1]), "M 0 0 L 10 10 L 20 0");
+        assert_eq!(path(&[(1, 0), (1, 2)], &[0, 1]), "M 0 0 L 10 10 L 20 0");
+        assert_eq!(path(&[(0, 1)], &[0]), "M 0 0 L 10 10");
+
+        let triangle = "M 0 0 L 10 10 L 20 0 L 0 0 Z";
+        assert_eq!(path(&[(0, 1), (1, 2), (2, 0)], &[0, 1, 2]), triangle);
+        assert_eq!(path(&[(1, 0), (1, 2), (0, 2)], &[0, 1, 2]), triangle);
+        assert_eq!(path(&[(0, 1), (0, 1)], &[0, 1]), "M 0 0 L 10 10 L 0 0 Z");
+        assert_eq!(path(&[(1, 1)], &[0]), "M 10 10 L 10 10 Z");
+        assert_eq!(
+            path(&[(0, 1), (1, 0), (1, 2), (2, 1)], &[0, 1, 2, 3]),
+            "M 10 10 L 0 0 L 10 10 L 20 0 L 10 10 Z"
+        );
+    }
 }

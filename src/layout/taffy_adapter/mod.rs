@@ -15,6 +15,10 @@ use taffy::geometry::Size;
 use taffy::style::{AvailableSpace, Style};
 use taffy::{NodeId as TaffyNodeId, TaffyTree};
 
+use self::figma_flex::{
+    equalize_grow_basis, in_flow_child_positions, keep_stored_main_size, style_inset_sums,
+};
+use self::resolve_occ::with_layer_font_overrides;
 use self::style_map::{
     build_node_style, effective_text_sizing_h, effective_text_sizing_v, is_auto_layout,
 };
@@ -27,7 +31,7 @@ use crate::ir::{
 };
 use crate::layout::bounds::{
     build_local_transform2d, compose_transform2d, compute_transformed_render_bounds,
-    layout_border_weights, transform_point_2d,
+    transform_point_2d,
 };
 use crate::limits::DesignLimits;
 use crate::traits::{LayoutEngine, TextShaper};
@@ -157,6 +161,7 @@ pub(super) struct PreservedTextDims {
     pub(super) width: f32,
     pub(super) height: f32,
     pub(super) baseline: Option<f32>,
+    pub(super) local_pos: Option<[f32; 2]>,
 }
 
 pub(super) enum LeafContext {
@@ -264,6 +269,9 @@ impl<'a> LayoutContext<'a> {
                 width: w,
                 height: h,
                 baseline,
+                local_pos: sym_dt
+                    .transform_offset
+                    .filter(|[x, y]| x.is_finite() && y.is_finite()),
             });
         }
 
@@ -337,6 +345,7 @@ impl<'a> LayoutContext<'a> {
             width: saved_w,
             height: saved_h,
             baseline,
+            local_pos: None,
         })
     }
 
@@ -443,7 +452,7 @@ impl<'a> LayoutContext<'a> {
             &taffy,
             &root_meta,
             placement.parent_world_ts,
-            Some((placement.local_x, placement.local_y)),
+            (placement.local_x, placement.local_y),
         )
     }
 
@@ -534,9 +543,21 @@ impl<'a> LayoutContext<'a> {
                             None,
                             depth + 1,
                         )?;
+                        if main_is_hug {
+                            keep_stored_main_size(
+                                taffy,
+                                al.mode,
+                                &child_resolved.node,
+                                &child_meta,
+                            )?;
+                        }
                         child_taffy_ids.push(child_meta.taffy_id);
                         in_flow_children.push(child_meta);
                     }
+                }
+
+                if !al.wrap && !main_is_hug {
+                    equalize_grow_basis(taffy, al.mode, &child_taffy_ids)?;
                 }
 
                 let taffy_id = if child_taffy_ids.is_empty() {
@@ -553,29 +574,17 @@ impl<'a> LayoutContext<'a> {
                         && node.height.is_finite()
                         && node.height > 0.0;
                     if want_w || want_h {
-                        let (bt, br, bb, bl) = if al.strokes_included_in_layout {
-                            layout_border_weights(node)
-                        } else {
-                            (0.0, 0.0, 0.0, 0.0)
-                        };
-                        let inset_h = sanitize_non_neg(al.padding.left)
-                            + sanitize_non_neg(al.padding.right)
-                            + bl
-                            + br;
-                        let inset_v = sanitize_non_neg(al.padding.top)
-                            + sanitize_non_neg(al.padding.bottom)
-                            + bt
-                            + bb;
+                        let insets = style_inset_sums(&style);
                         taffy.new_leaf_with_context(
                             style,
                             LeafContext::IntrinsicSize {
                                 width: if want_w {
-                                    (node.width - inset_h).max(0.0)
+                                    (node.width - insets.width).max(0.0)
                                 } else {
                                     0.0
                                 },
                                 height: if want_h {
-                                    (node.height - inset_v).max(0.0)
+                                    (node.height - insets.height).max(0.0)
                                 } else {
                                     0.0
                                 },
@@ -647,18 +656,12 @@ impl<'a> LayoutContext<'a> {
         taffy: &TaffyTree<LeafContext>,
         meta: &TaffyNodeMeta,
         parent_world_ts: Transform2D,
-        root_local_pos: Option<(f32, f32)>,
+        (local_x, local_y): (f32, f32),
     ) -> DesignResult<(f32, f32, f32, f32)> {
         let Some(resolved_occ) =
             resolve_occurrence(self.doc, self.resolved, &meta.occ_id, &meta.source_id)
         else {
-            let (fallback_x, fallback_y) = match root_local_pos {
-                Some((lx, ly)) => transform_point_2d(parent_world_ts, lx, ly),
-                None => (
-                    sanitize_coord(parent_world_ts.m02),
-                    sanitize_coord(parent_world_ts.m12),
-                ),
-            };
+            let (fallback_x, fallback_y) = transform_point_2d(parent_world_ts, local_x, local_y);
             return Ok((fallback_x, fallback_y, 0.0, 0.0));
         };
         let node = &resolved_occ.node;
@@ -666,13 +669,6 @@ impl<'a> LayoutContext<'a> {
             .layout(meta.taffy_id)
             .map_err(|e| DesignError::Layout(e.to_string()))?;
 
-        let (local_x, local_y) = match root_local_pos {
-            Some((lx, ly)) => (lx, ly),
-            None => (
-                sanitize_coord(taffy_layout.location.x),
-                sanitize_coord(taffy_layout.location.y),
-            ),
-        };
         let (abs_x, abs_y) = transform_point_2d(parent_world_ts, local_x, local_y);
         let width = sanitize_non_neg(taffy_layout.size.width);
         let height = sanitize_non_neg(taffy_layout.size.height);
@@ -693,8 +689,9 @@ impl<'a> LayoutContext<'a> {
                     + meta.manual_children.len()
                     + meta.absolute_children.len(),
             );
-            for child_meta in &meta.in_flow_children {
-                let bounds = self.extract_taffy_node(taffy, child_meta, world_ts, None)?;
+            let positions = in_flow_child_positions(taffy, node, meta)?;
+            for (child_meta, position) in meta.in_flow_children.iter().zip(positions) {
+                let bounds = self.extract_taffy_node(taffy, child_meta, world_ts, position)?;
                 child_render_bounds.push(bounds);
             }
             let (orig_w, orig_h) = self.parent_frame_orig_size(&meta.occ_id, node);
@@ -822,7 +819,8 @@ fn symbol_text_layout_preserved(
     if let Some(inst) = resolved.instances.get(occ_id)
         && let Some(base_text) = inst.effective_node.text.as_ref()
     {
-        let expected = baseline_default_text_style(&inst.effective_node, doc);
+        let expected = baseline_default_text_style(&inst.effective_node, doc)
+            .map(|style| with_layer_font_overrides(resolved, occ_id, style));
         return expected
             .as_ref()
             .is_some_and(|exp| text_layout_matches_baseline(actual_text, base_text, exp))

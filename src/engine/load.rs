@@ -1,15 +1,17 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, Read as _};
 
 use crate::assets::{ValidationMode, WorkspaceAssetStore};
 use crate::error::{DesignError, DesignResult, ParseDiagnostic};
-use crate::fs::{FileDigest, WorkspaceFs as _};
+use crate::fs::{FileDigest, FileSection, WorkspaceFs as _};
+use crate::fs_section::design_from_io;
 use crate::ir::{
-    AkDesignDocument, AssetStore, ColorRgba, CompiledFigArtifact, FilePrecondition, NodeId,
-    OccurrenceId, Paint, PaintKind, ParseMode, RenderBackend, ResolvedView, SplitProject,
-    ThemeOverlay, VariableValue,
+    AkDesignDocument, AssetSourceHandle, AssetStore, AssetStream, ColorRgba, CompiledFigArtifact,
+    FilePrecondition, NodeId, OccurrenceId, Paint, PaintKind, ParseMode, RenderBackend,
+    ResolvedView, SplitProject, ThemeOverlay, VariableValue,
 };
-use crate::kiwi::convert::import_fig_with_budget_and_limits;
+use crate::kiwi::convert::{FigImportSource, import_fig_source_with_budget_and_limits};
 use crate::lang::AkDesignParser;
 use crate::layout::materialize_node_bindings;
 use crate::limits::{
@@ -23,7 +25,37 @@ use crate::linker::{
 
 use super::{CompileFigOptions, DIGEST_IGNORE_DIRS, DesignEngine, LoadedDocAndPng, RenderRequest};
 
+/// Mirrors `assets::store::ALLOWED_EXTENSIONS`, which is private to that module.
+const STREAMED_ASSET_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp"];
+
 impl DesignEngine {
+    /// Opens a workspace `.fig` for seekable reading after checking the container limits.
+    pub fn open_fig_section(
+        &self,
+        rel_path: &str,
+        limits: &DesignLimits,
+    ) -> DesignResult<FileSection> {
+        let section = self.fs.open_section(rel_path)?;
+        section.preflight_fig(&limits.clamped_to_hard_ceilings())?;
+        Ok(section)
+    }
+
+    /// Loads every lazy asset into `blobs`, charged to `budget`, for callers that only read blobs.
+    pub fn materialize_assets(
+        mut assets: AssetStore,
+        budget: &RequestMemoryBudget,
+    ) -> DesignResult<AssetStore> {
+        while let Some((sha256, source)) = assets.lazy_sources.pop_first() {
+            if assets.blobs.contains_key(&sha256) {
+                continue;
+            }
+            let (bytes, reservation) = read_lazy_asset(&sha256, &source, budget)?;
+            assets.blobs.insert(sha256, bytes);
+            assets.attach_reservation(reservation);
+        }
+        Ok(assets)
+    }
+
     pub(super) fn effective_budget(
         budget: Option<&RequestMemoryBudget>,
         limits: &DesignLimits,
@@ -206,20 +238,24 @@ impl DesignEngine {
     )> {
         let limits = &peeked.effective_limits;
         let eff_budget = Self::effective_budget(Some(budget), limits);
-        let (fig_bytes, guard) = self.read_bytes_budgeted_with_limits(
-            file,
-            limits.max_fig_input_bytes,
-            limits,
-            &eff_budget,
-        )?;
+        let section = self.open_fig_section(file, limits)?;
+        let digest = section.digest()?;
+        let bytes_len = usize::try_from(digest.len).map_err(|_| DesignError::LimitExceeded {
+            limit: "MAX_FIG_CONTAINER_BYTES",
+            actual: digest.len,
+            max: usize::MAX as u64,
+        })?;
         let artifact = CompiledFigArtifact {
             path: file.to_owned(),
-            sha256: sha256_hex(&fig_bytes),
-            bytes_len: fig_bytes.len(),
+            sha256: digest.sha256,
+            bytes_len,
             cache_hit: false,
         };
-        let (doc, assets) = import_fig_with_budget_and_limits(&fig_bytes, &eff_budget, limits)?;
-        drop((fig_bytes, guard));
+        let (doc, assets) = import_fig_source_with_budget_and_limits(
+            FigImportSource::File(&section),
+            &eff_budget,
+            limits,
+        )?;
         let (eff_overlay, _) = self.resolve_effective_overlay_with_limits(&doc, overlay, limits)?;
         Ok((doc, assets, eff_overlay, artifact))
     }
@@ -377,6 +413,17 @@ impl DesignEngine {
                         max: max_files as u64,
                     });
                 }
+                if is_streamed_digest_path(&entry.rel_path) {
+                    match self.fs.stat_digest_streamed(&entry.rel_path) {
+                        Ok(digest) => {
+                            total_files = next_files;
+                            digests.insert(entry.rel_path, digest);
+                        }
+                        Err(DesignError::NotFound(_)) => {}
+                        Err(err) => return Err(err),
+                    }
+                    continue;
+                }
                 let remaining = max_total_bytes.saturating_sub(total_bytes) as usize;
                 match self.fs.stat_digest_with_limit(&entry.rel_path, remaining) {
                     Ok(digest) => {
@@ -425,14 +472,12 @@ impl DesignEngine {
         if is_fig_path(file) {
             let existing_digests = self.collect_workspace_digests_with_limits(limits)?;
             Self::verify_manifest_digest_against_peeked(&existing_digests, peeked)?;
-            let (fig_bytes, fig_guard) = self.read_bytes_budgeted_with_limits(
-                file,
-                limits.max_fig_input_bytes,
-                limits,
+            let section = self.open_fig_section(file, limits)?;
+            let (doc, assets) = import_fig_source_with_budget_and_limits(
+                FigImportSource::File(&section),
                 &eff_budget,
+                limits,
             )?;
-            let (doc, assets) = import_fig_with_budget_and_limits(&fig_bytes, &eff_budget, limits)?;
-            drop((fig_bytes, fig_guard));
 
             let png = if let Some(backend) = render_backend {
                 let req = RenderRequest {
@@ -494,6 +539,56 @@ impl DesignEngine {
             })
         }
     }
+}
+
+fn read_lazy_asset(
+    sha256: &str,
+    source: &AssetSourceHandle,
+    budget: &RequestMemoryBudget,
+) -> DesignResult<(Vec<u8>, MemoryReservation)> {
+    let AssetStream {
+        byte_len,
+        mut reader,
+    } = source.open()?;
+    let over_budget = || DesignError::LimitExceeded {
+        limit: "MAX_PEAK_REQUEST_BYTES",
+        actual: byte_len,
+        max: budget.limit_bytes() as u64,
+    };
+    let expected = usize::try_from(byte_len).map_err(|_| over_budget())?;
+    let reservation = budget.try_reserve(expected)?;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(expected)
+        .map_err(|_| over_budget())?;
+    reader
+        .by_ref()
+        .take(byte_len)
+        .read_to_end(&mut bytes)
+        .map_err(design_from_io)?;
+    let extra = io::copy(&mut reader.take(1), &mut io::sink()).map_err(design_from_io)?;
+    if bytes.len() != expected || extra != 0 {
+        return Err(DesignError::Codec(format!(
+            "asset `{sha256}` does not match its declared length of {byte_len} bytes"
+        )));
+    }
+    Ok((bytes, reservation))
+}
+
+/// `.fig` containers and workspace images are hashed by streaming, outside the project byte total.
+fn is_streamed_digest_path(rel_path: &str) -> bool {
+    if is_fig_path(rel_path) {
+        return true;
+    }
+    rel_path
+        .strip_prefix("assets/")
+        .filter(|name| !name.contains('/'))
+        .and_then(|name| name.rsplit_once('.'))
+        .is_some_and(|(_, ext)| {
+            STREAMED_ASSET_EXTENSIONS
+                .iter()
+                .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+        })
 }
 
 fn is_ignored_digest_path(rel_path: &str) -> bool {

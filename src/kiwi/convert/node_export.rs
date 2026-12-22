@@ -4,11 +4,12 @@ use crate::error::DesignResult;
 use crate::ir::{
     AkDesignDocument, Align, BooleanOp, CompiledGeometry, ConstraintAxis, FontFaceData, LayoutMode,
     NodeId, NodeKind, NodeRecord, OccurrenceId, PreparedRenderData, PreservedFigData, SizingMode,
-    TextAutoResize, Transform2D, VariableType, VectorData, WireGuid,
+    StrokeAlign, TextAutoResize, Transform2D, VariableType, VectorData, WireGuid,
 };
 use crate::kiwi::schema_table::{KiwiSchema, KiwiValue};
 use crate::kiwi::stream::WireStoreReader;
 use crate::limits::{DesignLimits, MemoryReservation, RequestMemoryBudget};
+use crate::raster::display_list::record_strokes::all_subpaths_closed;
 
 mod container_flow;
 
@@ -16,7 +17,7 @@ use container_flow::{ContainerFlow, InstanceChildFlows, flow_of};
 
 use super::blob_table::{
     BlobBytesLookup, BlobTable, GuidAllocator, apply_preserved_unmodeled,
-    apply_raw_unmodeled_fields,
+    apply_raw_unmodeled_fields, finite, finite_transform, is_finite_vector,
 };
 use super::compile_pass::{
     PendingNodeEmissions, splice_all_records_for_guid, splice_primary_with_companions,
@@ -33,6 +34,7 @@ use super::layout::{
 };
 use super::node_import::{NodeProjectionCtx, project_node_record_from_nc};
 use super::paints::export_node_fills_strokes_effects;
+use super::path_encode::parse_svg_path_strict;
 use super::raw_match::{
     canonicalize_node_for_raw_match, children_raw_positions_valid, match_preserved_stroke_geometry,
     raw_nc_matches_non_vector_stroke_geometry, raw_parent_pos, set_parent_index_on_nc,
@@ -509,6 +511,7 @@ fn export_node_vector_geometry(
         let (nx, ny) = raw_nc
             .and_then(|r| r.field("vectorData")?.field("normalizedSize"))
             .and_then(vector_from_kiwi)
+            .filter(is_finite_vector)
             .unwrap_or(out_sz);
         ins(
             nc,
@@ -585,9 +588,18 @@ fn export_node_vector_geometry(
         } else if let Some(active) = node.strokes.iter().find(|s| {
             s.paint.visible && s.paint.opacity > 0.0 && s.weight.is_finite() && s.weight > 0.0
         }) {
+            // Aligned strokes of closed vectors are clipped to the fill edge, so half of the outline is hidden.
+            let mut closed = !vd.path_commands.is_empty();
+            for cmd in &vd.path_commands {
+                closed &= parse_svg_path_strict(cmd)?.is_some_and(|p| all_subpaths_closed(&p));
+            }
+            let mut baked = active.clone();
+            if closed && baked.align != StrokeAlign::Center {
+                baked.weight *= 2.0;
+            }
             let mut sg = Vec::with_capacity(vd.stroke_path_commands.len());
             for cmd in &vd.stroke_path_commands {
-                if let Some(blob) = expand_stroke_centerline_to_commands_blob(cmd, active, budget)?
+                if let Some(blob) = expand_stroke_centerline_to_commands_blob(cmd, &baked, budget)?
                 {
                     sg.push(wire_geom("NONZERO", blobs.intern(blob)?));
                 }
@@ -673,11 +685,13 @@ fn export_one_node(
     let raw_size = raw_pair
         .as_ref()
         .and_then(|(r, _)| r.field("size").and_then(vector_from_kiwi))
-        .or_else(|| saved_geom.map(|sg| (sg.size_x, sg.size_y)));
+        .or_else(|| saved_geom.map(|sg| (sg.size_x, sg.size_y)))
+        .map(|(w, h)| (finite(w).unwrap_or(0.0), finite(h).unwrap_or(0.0)));
     let raw_tf = raw_pair
         .as_ref()
         .and_then(|(r, _)| r.field("transform").and_then(matrix_from_kiwi))
-        .or_else(|| saved_geom.map(|sg| sg.transform));
+        .or_else(|| saved_geom.map(|sg| sg.transform))
+        .map(finite_transform);
     let text_shaping_ok = node.text.is_some()
         && parent_node
             .and_then(flow_of)
@@ -858,13 +872,7 @@ fn export_one_node(
         c.sha256_to_wire,
         s.alloc,
     )?;
-    merge_raw_component_prop_assignments(
-        &mut nc,
-        raw_ref,
-        c.proj_ctx.prop_def_to_canonical,
-        budget,
-        &mut nc_res,
-    )?;
+    merge_raw_component_prop_assignments(&mut nc, raw_ref, c.proj_ctx, budget, &mut nc_res)?;
     export_node_plugins(
         &mut nc,
         node,

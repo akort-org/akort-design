@@ -3,15 +3,16 @@ use tiny_skia::{
     StrokeDash, Transform,
 };
 
-use crate::error::DesignResult;
+use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    CornerRadii, NodeId, NodeKind, NodeRecord, PreservedFigData, Stroke, StrokeAlign, StrokeCap,
-    StrokeJoin, StrokeWeights, Transform2D, WireGuid,
+    AkDesignDocument, CornerRadii, NodeId, NodeKind, NodeRecord, PreservedFigData, Stroke,
+    StrokeAlign, StrokeCap, StrokeJoin, StrokeWeights, Transform2D, WireGuid,
 };
 use crate::kiwi::KiwiValue;
 use crate::kiwi::convert::{
-    decode_vector_network_blob_with_budget, match_preserved_stroke_geometry_with_reader,
-    non_vector_baked_stroke_matches_wire_with_reader, resolve_preserved_blob_payload,
+    DecodedVectorNetwork, decode_vector_network_blob_with_budget,
+    match_preserved_stroke_geometry_with_reader, non_vector_baked_stroke_matches_wire_with_reader,
+    resolve_preserved_blob_payload,
 };
 use crate::limits::RequestMemoryBudget;
 use crate::raster::geometry::{
@@ -21,7 +22,7 @@ use crate::raster::paint::{build_arrow_caps_path_budgeted, dash_and_stroke_budge
 use crate::raster::{fill_rule_from_str, resolve_fill_rule};
 
 use super::record_ctx::RecordContext;
-use super::{PaintCmd, PathData, PathFillRule, PathId, StrokeSpec};
+use super::{PaintCmd, PathData, PathFillRule, PathId, PathVerb, StrokeSpec};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StrokeAlignClip {
@@ -52,6 +53,7 @@ impl ExpandedStroke {
 pub(crate) struct PreparedNodeStrokes {
     baked_paths: Option<Vec<(PathId, PathFillRule)>>,
     vector_stroke_path: Option<(PathId, bool)>,
+    closed_vector: bool,
 }
 
 impl PreparedNodeStrokes {
@@ -171,6 +173,7 @@ pub(crate) fn emit_node_strokes(
     shape_path: Option<(PathId, PathFillRule)>,
     prepared: PreparedNodeStrokes,
 ) -> DesignResult<()> {
+    let closed_vector = prepared.closed_vector;
     if let Some(baked) = prepared.baked_paths {
         for stroke in &node.strokes {
             if !stroke.paint.visible || stroke.paint.opacity <= 0.0 {
@@ -179,15 +182,24 @@ pub(crate) fn emit_node_strokes(
             let Some(res) = ctx.resolve_paint(&stroke.paint, node.id.as_str())? else {
                 continue;
             };
-            let clip = (node.kind != NodeKind::Vector && stroke.align == StrokeAlign::Inside)
-                .then_some(shape_path)
-                .flatten();
-            if let Some((path, fill_rule)) = clip {
+            let inverted = match stroke.align {
+                StrokeAlign::Inside if closed_vector || node.kind != NodeKind::Vector => {
+                    Some(false)
+                }
+                StrokeAlign::Outside if closed_vector => Some(true),
+                _ => None,
+            };
+            let clip = inverted.zip(shape_path);
+            if closed_vector && inverted.is_some() && clip.is_none() {
+                let msg = "closed vector has no fill path; aligned stroke drawn unclipped";
+                ctx.emit_diag("StrokeAlignClipFallback", node.id.as_str(), msg.to_owned())?;
+            }
+            if let Some((inverted, (path, fill_rule))) = clip {
                 ctx.builder.push_cmd(PaintCmd::PushClip {
                     path,
                     fill_rule,
                     transform: world_ts,
-                    inverted: false,
+                    inverted,
                 })?;
             }
             for &(path, fill_rule) in &baked {
@@ -210,6 +222,9 @@ pub(crate) fn emit_node_strokes(
         .map(|(pid, open)| (pid, PathFillRule::from_skia(resolve_fill_rule(node)), open))
         .or_else(|| shape_path.map(|(pid, rule)| (pid, rule, false)))
     {
+        let unclosed = |p: &PathData| !p.verbs.contains(&PathVerb::Close);
+        let is_vec = node.kind == NodeKind::Vector;
+        let open = open || (is_vec && ctx.builder.path(path).is_some_and(unclosed));
         for stroke in &node.strokes {
             emit_single_stroke(ctx, node, stroke, path, rule, world_ts, w, h, open)?;
         }
@@ -445,6 +460,7 @@ fn push_vector_stroke(
     Ok(PreparedNodeStrokes {
         baked_paths: None,
         vector_stroke_path: Some((id, open)),
+        closed_vector: false,
     })
 }
 
@@ -463,10 +479,100 @@ fn collect_baked_paths<'a>(
             paths.push((ctx.push_skia_path(&p)?, PathFillRule::from_skia(rule)));
         }
     }
-    Ok((!paths.is_empty()).then_some(PreparedNodeStrokes {
+    if paths.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(PreparedNodeStrokes {
         baked_paths: Some(paths),
         vector_stroke_path: None,
+        closed_vector: aligned_vector_is_closed(ctx, node)?,
     }))
+}
+
+fn aligned_vector_is_closed(ctx: &mut RecordContext<'_>, node: &NodeRecord) -> DesignResult<bool> {
+    let aligned = |s: &Stroke| s.paint.visible && s.weight > 0.0 && s.align != StrokeAlign::Center;
+    let Some(vd) = node
+        .vector
+        .as_ref()
+        .filter(|_| node.kind == NodeKind::Vector && node.strokes.iter().any(aligned))
+    else {
+        return Ok(false);
+    };
+    let id = node.id.as_str();
+    let mut network_cmds = None;
+    if let Some(idx) = vd.network_blob_index {
+        let reason = match preserved_with_blob(ctx.doc, idx) {
+            Ok(preserved) => match decode_preserved_network(ctx, preserved, idx, (1.0, 1.0)) {
+                Ok(net) => {
+                    network_cmds = net.map(network_centerline);
+                    format!("vector network blob {idx} is undecodable")
+                }
+                Err(e @ DesignError::LimitExceeded { .. }) => return Err(e),
+                Err(e) => format!("vector network blob {idx} failed to resolve: {e}"),
+            },
+            Err(reason) => reason,
+        };
+        if network_cmds.is_none() {
+            let msg = format!("{reason}; stroke alignment uses fill path closure");
+            ctx.emit_diag("StrokeAlignClosureFallback", id, msg)?;
+        }
+    }
+    let cmds = network_cmds.as_deref().unwrap_or(&vd.path_commands);
+    let path = ctx.build_vector_path_for_node(cmds, id)?;
+    Ok(path.is_some_and(|p| all_subpaths_closed(&p)))
+}
+
+// Uncovered segments land in stroke_paths, which never carry Z, so an open network stays open here.
+fn network_centerline(net: DecodedVectorNetwork) -> Vec<String> {
+    if net.stroke_paths.is_empty() {
+        net.fill_regions.into_iter().map(|(_, p)| p).collect()
+    } else {
+        net.stroke_paths
+    }
+}
+
+pub(crate) fn all_subpaths_closed(path: &Path) -> bool {
+    let (mut drawing, mut any_closed) = (false, false);
+    for seg in path.segments() {
+        match seg {
+            PathSegment::MoveTo(_) if drawing => return false,
+            PathSegment::MoveTo(_) => {}
+            PathSegment::Close => {
+                any_closed |= drawing;
+                drawing = false;
+            }
+            _ => drawing = true,
+        }
+    }
+    any_closed && !drawing
+}
+
+fn preserved_with_blob(doc: &AkDesignDocument, idx: u32) -> Result<&PreservedFigData, String> {
+    let preserved = doc
+        .preserved
+        .as_deref()
+        .ok_or_else(|| format!("preserved data missing for vector network blob {idx}"))?;
+    let missing = || format!("vector network blob {idx} missing from preserved blobs");
+    preserved
+        .has_blob(idx)
+        .then_some(preserved)
+        .ok_or_else(missing)
+}
+
+fn decode_preserved_network(
+    ctx: &mut RecordContext<'_>,
+    preserved: &PreservedFigData,
+    idx: u32,
+    (sx, sy): (f32, f32),
+) -> DesignResult<Option<DecodedVectorNetwork>> {
+    let _ = ctx.ensure_wire_reader()?;
+    let reader = ctx.wire_reader().map(|(r, _)| r);
+    let Some((raw, _raw_res)) =
+        resolve_preserved_blob_payload(reader, preserved, idx, &ctx.budget)?
+    else {
+        return Ok(None);
+    };
+    decode_vector_network_blob_with_budget(raw.as_ref(), sx, sy, &ctx.budget)
 }
 
 fn resolve_wire_guid(
@@ -492,55 +598,34 @@ fn decode_resized_vector_stroke_path(
     (w, h): (f32, f32),
     scale_ts: Transform,
 ) -> DesignResult<Option<Path>> {
-    let (doc, id) = (ctx.doc, node.id.as_str());
-    let Some(preserved) = doc.preserved.as_deref().filter(|p| p.has_blob(net_idx)) else {
-        let reason = if doc.preserved.is_none() {
-            format!("preserved data missing for vector network blob {net_idx}")
-        } else {
-            format!("vector network blob {net_idx} missing from preserved blobs")
-        };
-        let msg = format!("{reason}; falling back to baked stroke paths");
-        ctx.emit_diag("ResizedVectorStrokeFallback", id, msg)?;
-        return Ok(None);
+    let id = node.id.as_str();
+    let preserved = match preserved_with_blob(ctx.doc, net_idx) {
+        Ok(p) => p,
+        Err(reason) => {
+            let msg = format!("{reason}; falling back to baked stroke paths");
+            ctx.emit_diag("ResizedVectorStrokeFallback", id, msg)?;
+            return Ok(None);
+        }
     };
     let _ = ctx.ensure_wire_reader()?;
     let guid = resolve_wire_guid(preserved, node, Some(source_id));
-
-    let (path, truncated) = {
-        let (budget, limits, rs) = (&ctx.budget, &ctx.limits, ctx.wire_reader());
-        let (mut sx, mut sy) = (scale_ts.sx, scale_ts.sy);
-        if let (Some(g), Some((r, s))) = (guid, rs)
-            && let Some((nc, _)) =
-                r.decode_primary_node_change(s, &preserved.wire_store, g, budget, limits)?
-            && let Some(norm) = nc
-                .field("vectorData")
-                .and_then(|v| v.field("normalizedSize"))
-        {
-            let axis = |k, dim, cur| match norm.field(k).and_then(KiwiValue::as_f32) {
-                Some(n) if n.is_finite() && n > 0.0 && dim > 0.0 => dim / n,
-                _ => cur,
-            };
-            (sx, sy) = (axis("x", w, sx), axis("y", h, sy));
-        }
-        if let Some((raw, res)) =
-            resolve_preserved_blob_payload(rs.map(|(r, _)| r), preserved, net_idx, budget)?
-        {
-            let decoded = decode_vector_network_blob_with_budget(raw.as_ref(), sx, sy, budget)?;
-            drop((raw, res));
-            match decoded {
-                Some(net) if !net.stroke_paths.is_empty() => {
-                    build_vector_path_checked(&net.stroke_paths)
-                }
-                Some(net) => {
-                    let cmds: Vec<_> = net.fill_regions.into_iter().map(|(_, p)| p).collect();
-                    build_vector_path_checked(&cmds)
-                }
-                None => (None, false),
-            }
-        } else {
-            (None, false)
-        }
-    };
+    let (mut sx, mut sy) = (scale_ts.sx, scale_ts.sy);
+    if let (Some(g), Some((r, s))) = (guid, ctx.wire_reader())
+        && let Some((nc, _)) =
+            r.decode_primary_node_change(s, &preserved.wire_store, g, &ctx.budget, &ctx.limits)?
+        && let Some(norm) = nc
+            .field("vectorData")
+            .and_then(|v| v.field("normalizedSize"))
+    {
+        let axis = |k, dim, cur| match norm.field(k).and_then(KiwiValue::as_f32) {
+            Some(n) if n.is_finite() && n > 0.0 && dim > 0.0 => dim / n,
+            _ => cur,
+        };
+        (sx, sy) = (axis("x", w, sx), axis("y", h, sy));
+    }
+    let net = decode_preserved_network(ctx, preserved, net_idx, (sx, sy))?;
+    let cmds = net.map(network_centerline).unwrap_or_default();
+    let (path, truncated) = build_vector_path_checked(&cmds);
     if truncated {
         let msg = "vector path command failed to parse and was truncated".to_owned();
         ctx.emit_diag("InvalidVectorPathTruncated", id, msg)?;
@@ -700,7 +785,8 @@ fn build_skia_order_rrect([x, y, w, h]: [f32; 4], radii: [f32; 4], smoothing: f3
 mod tests {
     use super::*;
     use crate::ir::{
-        AkDesignDocument, FontFaceData, ResolvedView, ShapedText, TextData, TextMetrics,
+        CapabilityDiagnostic, FontFaceData, RawBlobRef, ResolvedView, ShapedText,
+        SharedPreservedFigData, TextData, TextMetrics, VectorData,
     };
     use crate::limits::DesignLimits;
     use crate::raster::display_list::record_ctx::RecordInputs;
@@ -731,22 +817,30 @@ mod tests {
         }
     }
 
-    #[test]
-    fn per_side_annular_and_stroke_path_emissions() {
-        use PathFillRule::{EvenOdd, NonZero};
-        use StrokeAlign::{Center, Inside};
-        let (doc, resolved, noop) = (AkDesignDocument::default(), ResolvedView::default(), Noop);
+    fn make_ctx<'a>(
+        doc: &'a AkDesignDocument,
+        resolved: &'a ResolvedView,
+        noop: &'a Noop,
+    ) -> RecordContext<'a> {
         let inputs = RecordInputs {
-            doc: &doc,
-            resolved: &resolved,
-            shaper: &noop,
-            icons: &noop,
+            doc,
+            resolved,
+            shaper: noop,
+            icons: noop,
             prepared: None,
             cosmic_shaper: None,
             limits: DesignLimits::default(),
             budget: RequestMemoryBudget::new(4 * 1024 * 1024),
         };
-        let mut ctx = RecordContext::new(inputs, [0.0, 0.0, 100.0, 100.0], None).unwrap();
+        RecordContext::new(inputs, [0.0, 0.0, 100.0, 100.0], None).unwrap()
+    }
+
+    #[test]
+    fn per_side_annular_and_stroke_path_emissions() {
+        use PathFillRule::{EvenOdd, NonZero};
+        use StrokeAlign::{Center, Inside};
+        let (doc, resolved, noop) = (AkDesignDocument::default(), ResolvedView::default(), Noop);
+        let mut ctx = make_ctx(&doc, &resolved, &noop);
         let rect = PathBuilder::from_rect(Rect::from_xywh(0.0, 0.0, 40.0, 20.0).unwrap());
         let (pid, ts) = (ctx.push_skia_path(&rect).unwrap(), Transform2D::identity());
         let mut emit = |n: &NodeRecord, weight, align, dash: Vec<f32>, [w, h]: [f32; 2]| {
@@ -785,6 +879,68 @@ mod tests {
             Inside,
             Some((CornerRadii::uniform(6.0), 0.5))
         ));
+    }
+
+    #[test]
+    fn baked_vector_strokes_clip_only_when_closed() {
+        use StrokeAlign::{Center, Inside, Outside};
+        use base64::Engine as _;
+        // `net` holds the network segments; an empty slice means the blob index does not resolve.
+        let run = |cmd: &str, align, net: Option<&[(u32, u32)]>| {
+            let mut doc = AkDesignDocument::default();
+            if let Some(segs) = net.filter(|s| !s.is_empty()) {
+                let (n, x, y) = (segs.len() as u32, 40_f32.to_bits(), 30_f32.to_bits());
+                let mut words = vec![3, n, 1, 0, 0, 0, 0, x, 0, 0, x, y];
+                words.extend(segs.iter().flat_map(|&(s, e)| [0, s, 0, 0, e, 0, 0]));
+                words.extend([1, 1, n].into_iter().chain(0..n));
+                let bytes: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+                let blob = RawBlobRef {
+                    index: 7,
+                    sha256: String::new(),
+                    bytes_b64: base64::engine::general_purpose::STANDARD.encode(bytes),
+                };
+                let mut preserved = PreservedFigData::default();
+                preserved.extra_blobs.insert(7, blob);
+                doc.preserved = Some(SharedPreservedFigData::new(preserved));
+            }
+            let (resolved, noop, mut n) = (ResolvedView::default(), Noop, NodeRecord::default());
+            let mut ctx = make_ctx(&doc, &resolved, &noop);
+            (n.kind, n.width, n.height) = (NodeKind::Vector, 40.0, 30.0);
+            n.strokes.push(Stroke::default());
+            n.strokes[0].align = align;
+            n.vector = Some(VectorData {
+                path_commands: vec![cmd.to_owned()],
+                baked_stroke_paths: vec![cmd.to_owned()],
+                network_blob_index: net.map(|_| 7),
+                ..VectorData::default()
+            });
+            let prep = prepare_node_strokes(&mut ctx, &n, &n.id, 40.0, 30.0).unwrap();
+            let path = ctx.build_node_path_for_ctx(&n, 40.0, 30.0).unwrap();
+            let pid = ctx.push_skia_path(&path.unwrap()).unwrap();
+            let (ts, shape) = (Transform2D::identity(), Some((pid, PathFillRule::NonZero)));
+            emit_node_strokes(&mut ctx, &n, ts, 40.0, 30.0, shape, prep).unwrap();
+            let (dl, diags) = ctx.finish_with_diagnostics();
+            use PaintCmd::{FillPath, PopClip, PushClip};
+            let clip = match dl.commands.as_slice() {
+                [FillPath { .. }] => None,
+                [PushClip { path, inverted, .. }, FillPath { .. }, PopClip] if *path == pid => {
+                    Some(*inverted)
+                }
+                other => panic!("unexpected commands: {other:?}"),
+            };
+            let fell_back = |d: &CapabilityDiagnostic| d.code == "StrokeAlignClosureFallback";
+            (clip, diags.iter().any(fell_back))
+        };
+        let (closed, open) = ("M 0 0 L 40 0 L 40 30 Z", "M 0 0 L 40 0 L 40 30");
+        assert_eq!(run(closed, Inside, None), (Some(false), false));
+        assert_eq!(run(closed, Outside, None), (Some(true), false));
+        assert_eq!(run(closed, Center, None), (None, false));
+        assert_eq!(run(open, Inside, None), (None, false));
+        assert_eq!(run(open, Outside, None), (None, false));
+        let (chevron, triangle) = ([(0, 1), (1, 2)], [(0, 1), (1, 2), (2, 0)]);
+        assert_eq!(run(closed, Inside, Some(&chevron)), (None, false));
+        assert_eq!(run(closed, Outside, Some(&triangle)), (Some(true), false));
+        assert_eq!(run(closed, Inside, Some(&[])), (Some(false), true));
     }
 
     #[test]

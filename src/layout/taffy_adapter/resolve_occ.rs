@@ -3,12 +3,13 @@ use std::collections::BTreeMap;
 
 use crate::ir::binding::{BindingField, effective_binding};
 use crate::ir::{
-    AkDesignDocument, ColorRgba, NodeId, NodeKind, NodeRecord, OccurrenceId, Paint, PaintKind,
-    ResolvedStyleSnapshot, ResolvedView, SizingMode, Stroke, TextAutoResize,
+    AkDesignDocument, ColorRgba, LayerOverride, NodeId, NodeKind, NodeRecord, OccurrenceId,
+    OverrideValue, Paint, PaintKind, ResolvedStyleSnapshot, ResolvedView, SizingMode, SourceId,
+    Stroke, TextAutoResize, TextData, TextStyle,
 };
 use crate::scene::tree::is_stroke_style_key;
 
-use super::apply_bindings::apply_node_value_bindings;
+use super::apply_bindings::{self, PaintAlphaMode};
 
 #[derive(Debug, Clone)]
 pub struct ResolvedOccurrence<'a> {
@@ -187,6 +188,7 @@ fn apply_resolved_style_to_node(
     styles: &BTreeMap<String, ResolvedStyleSnapshot>,
     is_fallback: bool,
     keep_text_color: bool,
+    mode: PaintAlphaMode,
 ) {
     if styles.is_empty() {
         return;
@@ -212,10 +214,10 @@ fn apply_resolved_style_to_node(
                 .map(|(_, s)| s)
         });
     if let Some(snapshot) = fill_snapshot {
-        node.to_mut().fills = snapshot.paints.clone();
+        node.to_mut().fills = apply_bindings::materialized_style_paints(&snapshot.paints, mode);
         if !keep_text_color
             && node.text.is_some()
-            && let Some(solid_color) = first_visible_solid_color(&snapshot.paints)
+            && let Some(solid_color) = first_visible_solid_color(&node.fills)
             && let Some(text) = &mut node.to_mut().text
         {
             text.default_style.color = Some(solid_color);
@@ -236,13 +238,12 @@ fn apply_resolved_style_to_node(
             weight: 1.0,
             ..Stroke::default()
         });
-        node.to_mut().strokes = snapshot
-            .paints
-            .iter()
+        node.to_mut().strokes = apply_bindings::materialized_style_paints(&snapshot.paints, mode)
+            .into_iter()
             .enumerate()
             .map(|(i, paint)| {
                 let mut stroke = existing.get(i).cloned().unwrap_or_else(|| fallback.clone());
-                stroke.paint = paint.clone();
+                stroke.paint = paint;
                 stroke
             })
             .collect();
@@ -304,12 +305,13 @@ fn apply_bindings_for_key(
     resolved: &ResolvedView,
     is_fallback: bool,
     keep_text_color: bool,
+    mode: PaintAlphaMode,
 ) {
     if let Some(styles) = resolved.bindings.resolved_styles.get(key) {
-        apply_resolved_style_to_node(node, styles, is_fallback, keep_text_color);
+        apply_resolved_style_to_node(node, styles, is_fallback, keep_text_color, mode);
     }
     if let Some(props) = resolved.bindings.node_values.get(key) {
-        apply_node_value_bindings(node, props, is_fallback);
+        apply_bindings::apply_node_value_bindings_with_alpha(node, props, is_fallback, mode);
     }
 }
 
@@ -343,11 +345,175 @@ fn apply_effective_auto_resize(mut node: Cow<'_, NodeRecord>) -> Cow<'_, NodeRec
     node
 }
 
+/// A node's address inside one instance scope, as `expand_scene` matches override targets against it.
+struct ScopedTarget<'a> {
+    path: String,
+    source_path: String,
+    segment: &'a str,
+    source_segment: &'a str,
+}
+
+impl<'a> ScopedTarget<'a> {
+    /// `wrappers` runs from the parent of `leaf` up to the outermost node of the scope.
+    fn new(leaf: &'a NodeRecord, wrappers: &[&'a NodeRecord]) -> Self {
+        let mut path = leaf.id.as_str().to_owned();
+        let mut source_path = source_segment(leaf).to_owned();
+        for node in wrappers {
+            path = format!("{}/{path}", node.id.as_str());
+            source_path = format!("{}/{source_path}", source_segment(node));
+        }
+        Self {
+            path,
+            source_path,
+            segment: leaf.id.as_str(),
+            source_segment: source_segment(leaf),
+        }
+    }
+
+    fn matches(&self, path: &str) -> bool {
+        path == self.path
+            || path == self.source_path
+            || (!path.contains('/') && (path == self.segment || path == self.source_segment))
+    }
+
+    fn strip_from<'p>(&self, path: &'p str) -> Option<&'p str> {
+        [
+            self.path.as_str(),
+            self.source_path.as_str(),
+            self.segment,
+            self.source_segment,
+        ]
+        .into_iter()
+        .find_map(|prefix| path.strip_prefix(prefix)?.strip_prefix('/'))
+    }
+}
+
+fn source_segment(node: &NodeRecord) -> &str {
+    node.source_id
+        .as_ref()
+        .map_or(node.id.as_str(), SourceId::as_str)
+}
+
+fn font_layers(instance: &NodeRecord) -> impl Iterator<Item = (&str, &LayerOverride)> {
+    instance
+        .instance_overrides
+        .iter()
+        .filter_map(|ov| match &ov.value {
+            OverrideValue::Layer(layer) if layer.font.is_some() => {
+                Some((ov.target_path.as_str(), &**layer))
+            }
+            _ => None,
+        })
+}
+
+/// Font overrides that reach `occ_id`, innermost instance first so that applying them in order lets the outer one win.
+fn matching_font_layers<'a>(
+    resolved: &'a ResolvedView,
+    occ_id: &OccurrenceId,
+) -> Vec<&'a LayerOverride> {
+    let chain: Vec<&'a NodeRecord> =
+        std::iter::successors(resolved.instances.get(occ_id), |inst| {
+            resolved.instances.get(inst.parent.as_ref()?)
+        })
+        .take(resolved.instances.len())
+        .map(|inst| &inst.effective_node)
+        .collect();
+    let Some((&leaf, ancestors)) = chain.split_first() else {
+        return Vec::new();
+    };
+    let is_instance = |node: &NodeRecord| node.kind == NodeKind::Instance;
+    if !ancestors
+        .iter()
+        .any(|node| is_instance(node) && font_layers(node).next().is_some())
+    {
+        return Vec::new();
+    }
+
+    let mut matched = Vec::new();
+    let mut scopes: Vec<ScopedTarget<'a>> = Vec::new();
+    let mut target = leaf;
+    let mut wrappers: Vec<&'a NodeRecord> = Vec::new();
+    for &node in ancestors {
+        if !is_instance(node) {
+            wrappers.push(node);
+            continue;
+        }
+        // Slot content belongs to the scope around the instance, addressed as `instance/content`.
+        if node.children.contains(&target.id) {
+            wrappers = vec![node];
+            continue;
+        }
+        if let Some(pos) = wrappers.iter().position(|w| node.children.contains(&w.id)) {
+            wrappers.truncate(pos + 1);
+            wrappers.push(node);
+            continue;
+        }
+        scopes.push(ScopedTarget::new(target, &wrappers));
+        let reaches_leaf = |path: &str| {
+            scopes.split_first().is_some_and(|(leaf_target, nested)| {
+                nested
+                    .iter()
+                    .rev()
+                    .try_fold(path, |rest, scope| scope.strip_from(rest))
+                    .is_some_and(|rest| leaf_target.matches(rest))
+            })
+        };
+        matched.extend(
+            font_layers(node)
+                .filter(|(path, _)| reaches_leaf(path))
+                .map(|(_, layer)| layer),
+        );
+        target = node;
+        wrappers.clear();
+    }
+    matched
+}
+
+fn apply_font_layers(layers: &[&LayerOverride], base: TextStyle) -> TextStyle {
+    let mut text = TextData {
+        default_style: base,
+        ..TextData::default()
+    };
+    for layer in layers {
+        let mut probe = NodeRecord {
+            text: Some(text),
+            ..NodeRecord::default()
+        };
+        let font_only = LayerOverride {
+            font: layer.font.clone(),
+            ..LayerOverride::default()
+        };
+        font_only.apply_to(&mut probe);
+        text = probe.text.unwrap_or_default();
+    }
+    text.default_style
+}
+
+/// Re-applies the instance font overrides that reach `occ_id` on top of a style that replaced them.
+pub(super) fn with_layer_font_overrides(
+    resolved: &ResolvedView,
+    occ_id: &OccurrenceId,
+    base: TextStyle,
+) -> TextStyle {
+    apply_font_layers(&matching_font_layers(resolved, occ_id), base)
+}
+
 pub fn materialize_node_bindings<'a>(
     node: &'a NodeRecord,
     occ_id: &OccurrenceId,
     source_node_id: Option<&NodeId>,
     resolved: &ResolvedView,
+) -> Cow<'a, NodeRecord> {
+    let mode = PaintAlphaMode::PreserveOpacity;
+    materialize_with_alpha(node, occ_id, source_node_id, resolved, mode)
+}
+
+fn materialize_with_alpha<'a>(
+    node: &'a NodeRecord,
+    occ_id: &OccurrenceId,
+    source_node_id: Option<&NodeId>,
+    resolved: &ResolvedView,
+    mode: PaintAlphaMode,
 ) -> Cow<'a, NodeRecord> {
     if resolved.bindings.node_values.is_empty() && resolved.bindings.resolved_styles.is_empty() {
         return apply_effective_auto_resize(Cow::Borrowed(node));
@@ -383,9 +549,18 @@ pub fn materialize_node_bindings<'a>(
     let keep_text_color = has_explicit_text_color(node);
     let mut out = Cow::Borrowed(node);
     for key in &fallback_keys {
-        apply_bindings_for_key(&mut out, key, resolved, true, keep_text_color);
+        apply_bindings_for_key(&mut out, key, resolved, true, keep_text_color, mode);
     }
-    apply_bindings_for_key(&mut out, occ_id, resolved, false, keep_text_color);
+    apply_bindings_for_key(&mut out, occ_id, resolved, false, keep_text_color, mode);
+    if out.text.is_some() {
+        let layers = matching_font_layers(resolved, occ_id);
+        if !layers.is_empty()
+            && let Some(text) = &mut out.to_mut().text
+        {
+            text.default_style =
+                apply_font_layers(&layers, std::mem::take(&mut text.default_style));
+        }
+    }
     apply_effective_auto_resize(out)
 }
 
@@ -395,12 +570,14 @@ pub fn resolve_occurrence<'a>(
     occ_id: &OccurrenceId,
     source_id: &NodeId,
 ) -> Option<ResolvedOccurrence<'a>> {
+    let mode = PaintAlphaMode::VariableAlphaWins;
     if let Some(inst) = resolved.instances.get(occ_id) {
-        let node = materialize_node_bindings(
+        let node = materialize_with_alpha(
             &inst.effective_node,
             occ_id,
             Some(&inst.source_node_id),
             resolved,
+            mode,
         );
         let children = inst
             .children
@@ -422,7 +599,7 @@ pub fn resolve_occurrence<'a>(
         });
     }
     let raw_node = lookup_raw_node(doc, occ_id, source_id)?;
-    let node = materialize_node_bindings(raw_node, occ_id, Some(&raw_node.id), resolved);
+    let node = materialize_with_alpha(raw_node, occ_id, Some(&raw_node.id), resolved, mode);
     let children = raw_node
         .children
         .iter()
@@ -443,8 +620,8 @@ pub fn resolve_occurrence<'a>(
 mod tests {
     use super::*;
     use crate::ir::{
-        BlendMode, InstanceOverride, OverrideValue, PageMeta, SharedStyle, SharedStyleKind,
-        StrokeAlign, TextData,
+        BlendMode, FontSpec, InstanceOverride, LayerFontOverride, LineHeight, PageMeta,
+        SharedStyle, SharedStyleKind, StrokeAlign,
     };
     use crate::scene::expand_scene;
     use crate::variables::{resolve_document_bindings, resolve_view_bindings};
@@ -714,6 +891,104 @@ mod tests {
             assert_eq!(mat_default.strokes.len(), 1);
             assert_eq!(mat_default.strokes[0].paint, style_green);
             assert!((mat_default.strokes[0].weight - 2.0).abs() < f32::EPSILON);
+        }
+    }
+
+    #[test]
+    fn layer_font_overrides_win_over_shared_text_style() {
+        let node = |id: &str, kind: NodeKind, children: &[&str]| NodeRecord {
+            id: NodeId::new(id),
+            kind,
+            children: children.iter().copied().map(NodeId::new).collect(),
+            ..NodeRecord::default()
+        };
+        let font = |target: &str, family: Option<&str>, size: f32| InstanceOverride {
+            target_path: target.to_owned(),
+            value: OverrideValue::Layer(Box::new(LayerOverride {
+                font: Some(LayerFontOverride {
+                    family: family.map(str::to_owned),
+                    size: Some(size),
+                    ..LayerFontOverride::default()
+                }),
+                ..LayerOverride::default()
+            })),
+        };
+        let instance = |id: &str, component: &str, instance_overrides| NodeRecord {
+            component_id: Some(NodeId::new(component)),
+            instance_overrides,
+            ..node(id, NodeKind::Instance, &[])
+        };
+        let label = NodeRecord {
+            text: Some(TextData::default()),
+            style_refs: BTreeMap::from([("text".to_owned(), "body".to_owned())]),
+            ..node("label", NodeKind::Text, &[])
+        };
+        let nodes = [
+            label,
+            node("inner", NodeKind::Component, &["label"]),
+            instance("nested", "inner", vec![font("label", Some("Roboto"), 20.0)]),
+            node("wrap", NodeKind::Frame, &["nested"]),
+            node("outer", NodeKind::Component, &["wrap"]),
+            instance("plain", "inner", Vec::new()),
+            instance("kept", "outer", vec![font("label", None, 99.0)]),
+            instance("won", "outer", vec![font("nested/label", None, 24.0)]),
+        ];
+        let page_id = NodeId::new("page-1");
+        let body = TextStyle {
+            font: FontSpec {
+                family: "Lato".to_owned(),
+                ..FontSpec::default()
+            },
+            font_size: 14.0,
+            line_height: LineHeight::Pixels(18.0),
+            ..TextStyle::default()
+        };
+        let doc = AkDesignDocument {
+            pages: vec![PageMeta {
+                id: page_id.clone(),
+                root_children: ["nested", "plain", "kept", "won"].map(NodeId::new).to_vec(),
+                ..PageMeta::default()
+            }],
+            nodes: nodes.into_iter().map(|n| (n.id.clone(), n)).collect(),
+            styles: BTreeMap::from([(
+                "body".to_owned(),
+                SharedStyle {
+                    name: "Body".to_owned(),
+                    kind: SharedStyleKind::Text,
+                    text_style: Some(body.clone()),
+                    ..SharedStyle::default()
+                },
+            )]),
+            ..AkDesignDocument::default()
+        };
+        let instances = expand_scene(&doc, &page_id).expect("expand_scene succeeds");
+        let (tokens, bindings) =
+            resolve_view_bindings(&doc, &instances, None).expect("resolve_view_bindings succeeds");
+        let view = ResolvedView {
+            tokens,
+            bindings,
+            instances,
+            ..ResolvedView::default()
+        };
+        for (occ, family, size) in [
+            ("nested/label", "Roboto", 20.0),
+            ("plain/label", "Lato", 14.0),
+            ("kept/wrap/nested/label", "Roboto", 20.0),
+            ("won/wrap/nested/label", "Roboto", 24.0),
+        ] {
+            let occ = OccurrenceId::new(occ);
+            let mut expected = body.clone();
+            expected.font.family = family.to_owned();
+            expected.font_size = size;
+            let inst = &view.instances[&occ];
+            let source = Some(&inst.source_node_id);
+            let out = materialize_node_bindings(&inst.effective_node, &occ, source, &view);
+            let style = &out.text.as_ref().expect("text").default_style;
+            assert_eq!(*style, expected, "{occ}");
+            assert_eq!(
+                with_layer_font_overrides(&view, &occ, body.clone()),
+                expected
+            );
         }
     }
 }

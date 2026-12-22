@@ -4,8 +4,11 @@ mod images;
 mod replay;
 mod svg_images;
 
+pub(crate) use images::DecodedAsset;
+#[cfg(all(test, feature = "gpu"))]
+pub(crate) use images::test_assets;
 #[cfg(feature = "gpu")]
-pub(crate) use images::{DecodedImage, ImageRejection};
+pub(crate) use images::tile_scaling_factor;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
@@ -80,7 +83,7 @@ pub(crate) struct CpuTinySkiaBackend<'a> {
     assets: &'a dyn AssetLookup,
     budget: RequestMemoryBudget,
     eff_scale: f32,
-    decoded_images: BTreeMap<String, (Pixmap, MemoryReservation)>,
+    decoded_images: BTreeMap<String, DecodedAsset>,
     decoded_image_lru: VecDeque<String>,
     decoded_images_total_bytes: usize,
     stroke_cache: HashMap<(usize, u32), Option<Arc<CachedStroke>>>,

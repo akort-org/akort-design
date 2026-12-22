@@ -9,12 +9,37 @@ use crate::ir::{
     VariableValue,
 };
 use crate::scene::tree::{is_fill_binding_field, is_stroke_binding_field};
+use crate::variables::resolve::{BoundPaintSlot, bound_paint_slot};
+
+/// Whether a variable colour keeps the paint's own opacity (`.fig` bake) or replaces it (rendering).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum PaintAlphaMode {
+    PreserveOpacity,
+    VariableAlphaWins,
+}
+
+/// Copies resolved style paints; a snapshot only exists once its tokens resolved, so `token_ref` means variable-coloured.
+pub(super) fn materialized_style_paints(paints: &[Paint], mode: PaintAlphaMode) -> Vec<Paint> {
+    let mut out = paints.to_vec();
+    if mode == PaintAlphaMode::VariableAlphaWins {
+        for paint in &mut out {
+            if let PaintKind::Solid {
+                token_ref: Some(_), ..
+            } = paint.kind
+            {
+                paint.opacity = 1.0;
+            }
+        }
+    }
+    out
+}
 
 /// Applies `props` to `node`; fallback values never revive a paint, size or opacity binding the node no longer has.
-pub(super) fn apply_node_value_bindings(
+pub(super) fn apply_node_value_bindings_with_alpha(
     node: &mut Cow<'_, NodeRecord>,
     props: &BTreeMap<String, VariableValue>,
     is_fallback: bool,
+    mode: PaintAlphaMode,
 ) {
     let mut floats: Vec<(BindingKeyTarget, f32)> = Vec::new();
     for (key, value) in props {
@@ -31,7 +56,7 @@ pub(super) fn apply_node_value_bindings(
         match (value, target) {
             (VariableValue::Float(v), _) if v.is_finite() => floats.push((target, *v)),
             (VariableValue::Color(color), BindingKeyTarget::Field(field)) => {
-                apply_color(node, key, field, *color);
+                apply_color(node, key, field, *color, mode);
             }
             (VariableValue::Boolean(b), BindingKeyTarget::Field(BindingField::Visible)) => {
                 node.to_mut().visible = *b;
@@ -172,7 +197,13 @@ fn with_stroke_weights(node: &mut Cow<'_, NodeRecord>, set: impl FnOnce(&mut Str
     }));
 }
 
-fn apply_color(node: &mut Cow<'_, NodeRecord>, key: &str, field: BindingField, color: ColorRgba) {
+fn apply_color(
+    node: &mut Cow<'_, NodeRecord>,
+    key: &str,
+    field: BindingField,
+    color: ColorRgba,
+    mode: PaintAlphaMode,
+) {
     // Only text color bindings share a single destination across aliases (`text.runs.0.color` vs `text.runs[0].color`).
     // Paint bindings (`fill` vs `fills[0].color`) can address different paint slots when slot 0 is non-solid.
     let winning_text_token = matches!(
@@ -186,8 +217,7 @@ fn apply_color(node: &mut Cow<'_, NodeRecord>, key: &str, field: BindingField, c
     {
         return;
     }
-    // `fill` addresses the first solid paint, `fills[0]` exactly paint 0.
-    let indexed = |prefix: &str| key.strip_prefix(prefix).is_some_and(|r| !r.is_empty());
+    let slot = bound_paint_slot(key, field);
     match field {
         BindingField::TextColor => {
             if node.text.is_some()
@@ -209,15 +239,10 @@ fn apply_color(node: &mut Cow<'_, NodeRecord>, key: &str, field: BindingField, c
                 }
             }
         }
-        BindingField::Fill(paint) if indexed("fills") => {
-            if paint < node.fills.len() {
-                set_solid_color(&mut node.to_mut().fills[paint], color);
-            }
-        }
         BindingField::Fill(_) => {
-            if let Some(idx) = node.fills.iter().position(is_solid) {
-                set_solid_color(&mut node.to_mut().fills[idx], color);
-            } else if node.fills.is_empty() {
+            if let Some(idx) = slot.and_then(|s| s.index_in(&node.fills, |paint| paint)) {
+                set_solid_color(&mut node.to_mut().fills[idx], color, mode);
+            } else if node.fills.is_empty() && slot == Some(BoundPaintSlot::FirstSolid) {
                 node.to_mut().fills.push(Paint {
                     visible: true,
                     opacity: 1.0,
@@ -234,14 +259,10 @@ fn apply_color(node: &mut Cow<'_, NodeRecord>, key: &str, field: BindingField, c
                 set_stop_color(&mut node.to_mut().fills[paint], stop, color);
             }
         }
-        BindingField::Stroke(paint) if indexed("strokes") => {
-            if paint < node.strokes.len() {
-                set_solid_color(&mut node.to_mut().strokes[paint].paint, color);
-            }
-        }
         BindingField::Stroke(_) => {
-            if let Some(idx) = node.strokes.iter().position(|s| is_solid(&s.paint)) {
-                set_solid_color(&mut node.to_mut().strokes[idx].paint, color);
+            if let Some(idx) = slot.and_then(|s| s.index_in(&node.strokes, |stroke| &stroke.paint))
+            {
+                set_solid_color(&mut node.to_mut().strokes[idx].paint, color, mode);
             }
         }
         BindingField::StrokeStop { paint, stop } if paint < node.strokes.len() => {
@@ -251,13 +272,12 @@ fn apply_color(node: &mut Cow<'_, NodeRecord>, key: &str, field: BindingField, c
     }
 }
 
-fn is_solid(paint: &Paint) -> bool {
-    matches!(paint.kind, PaintKind::Solid { .. })
-}
-
-fn set_solid_color(paint: &mut Paint, color: ColorRgba) {
+fn set_solid_color(paint: &mut Paint, color: ColorRgba, mode: PaintAlphaMode) {
     if let PaintKind::Solid { color: c, .. } = &mut paint.kind {
         *c = color;
+        if mode == PaintAlphaMode::VariableAlphaWins {
+            paint.opacity = 1.0;
+        }
     }
 }
 

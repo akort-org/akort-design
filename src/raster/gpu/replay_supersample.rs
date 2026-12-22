@@ -1,11 +1,14 @@
 //! 2x supersampling of a whole replay: when it runs, and the pass that averages it back down.
 
+use super::EXACT_BLUR_SIGMA;
 use super::device::{PoolTextureFormat, PooledTexture, TextureKey};
 use super::pack::{COMPOSITE_MODE_PRESENT, CompositeUniform};
 use super::pipelines::MSAA_SAMPLES;
 use super::replay_state::{GpuReplaySession, UploadKind};
 use crate::error::DesignResult;
-use crate::ir::BlendMode;
+use crate::ir::{BlendMode, CapabilityDiagnostic};
+use crate::raster::display_list::{DisplayList, PaintCmd};
+use crate::raster::effects::clamp_effect_sigma;
 
 /// Whether to render at twice the target size and average the result down.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +70,76 @@ pub(super) fn plan_supersample(
         };
     }
     SupersamplePlan::Active
+}
+
+/// How one replay renders the frame, in the order in which attempts step down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReplayAttempt {
+    /// 2x, with blurs approximated only where the work cap leaves no room for them.
+    DoubleExact,
+    /// 2x, with every large blur approximated by a pyramid.
+    DoublePyramid,
+    /// 1x, with blurs as in `DoubleExact`.
+    Single,
+}
+
+impl ReplayAttempt {
+    pub(super) fn factor(self) -> u32 {
+        match self {
+            Self::DoubleExact | Self::DoublePyramid => 2,
+            Self::Single => 1,
+        }
+    }
+
+    /// The attempt that follows one that exceeded `limit`; pyramids save only texel operations.
+    pub(super) fn after_limit(self, limit: &str, dl: &DisplayList, eff_scale: f32) -> Self {
+        let helps = self == Self::DoubleExact
+            && limit == "MAX_GPU_TEXEL_OPS"
+            && has_large_blur(dl, eff_scale * self.factor() as f32);
+        if helps {
+            Self::DoublePyramid
+        } else {
+            Self::Single
+        }
+    }
+}
+
+/// Whether some blur of `dl` can take the pyramid; pass-through layers blur a delta, which cannot.
+fn has_large_blur(dl: &DisplayList, eff_scale: f32) -> bool {
+    let large = |radius| clamp_effect_sigma(radius, eff_scale) > EXACT_BLUR_SIGMA;
+    dl.commands.iter().any(|cmd| match cmd {
+        PaintCmd::PushIsolatedLayer {
+            layer_blur_radius,
+            bg_blurs,
+            ..
+        } => layer_blur_radius.is_some_and(large) || bg_blurs.iter().any(|spec| large(spec.radius)),
+        PaintCmd::BackgroundBlur { spec, .. } => large(spec.radius),
+        PaintCmd::DropShadow { radius, .. } | PaintCmd::InnerShadow { radius, .. } => {
+            large(*radius)
+        }
+        _ => false,
+    })
+}
+
+/// Reports that a 2x frame exceeded `limit` and that `next` replaces it.
+pub(super) fn step_down_diagnostic(
+    next: ReplayAttempt,
+    limit: &str,
+    actual: u64,
+    max: u64,
+) -> CapabilityDiagnostic {
+    let (code, action) = match next {
+        ReplayAttempt::Single => ("GpuSupersampleFallback", "falling back to 1x rendering"),
+        ReplayAttempt::DoubleExact | ReplayAttempt::DoublePyramid => (
+            "GpuSupersamplePyramidRetry",
+            "retrying at 2x with large blurs approximated by pyramids",
+        ),
+    };
+    CapabilityDiagnostic {
+        code: code.to_owned(),
+        node_id: None,
+        message: format!("2x supersampling exceeded {limit} ({actual} > {max}); {action}"),
+    }
 }
 
 /// Averages 2x2 pixels of `source` into a `size` texture with the CPU's byte rounding.
@@ -162,11 +235,11 @@ mod tests {
     };
     use super::*;
     use crate::error::DesignError;
-    use crate::ir::{BooleanOp, CapabilityDiagnostic, ColorRgba, StrokeAlign, Transform2D};
+    use crate::ir::{BooleanOp, ColorRgba, StrokeAlign, Transform2D};
     use crate::limits::RequestMemoryBudget;
     use crate::raster::cpu::{CpuReplayParams, CpuTinySkiaBackend};
     use crate::raster::display_list::{
-        BooleanExpr, DisplayList, PaintCmd, PathFillRule, PathId, ResolvedPaint,
+        BgBlurSpec, BooleanExpr, PathFillRule, PathId, ResolvedPaint,
     };
     use crate::raster::supersample::downsample_2x_band_into_canvas;
 
@@ -253,6 +326,43 @@ mod tests {
             max: bytes - 1,
         };
         assert_eq!(plan([100, 50], bytes - 1), refused);
+    }
+
+    #[test]
+    fn attempts_step_down_from_2x_exact_over_2x_pyramid_to_1x() {
+        use ReplayAttempt::{DoubleExact, DoublePyramid, Single};
+
+        const TEXELS: &str = "MAX_GPU_TEXEL_OPS";
+        let background_blur = |radius| {
+            list_of(vec![PaintCmd::BackgroundBlur {
+                spec: BgBlurSpec {
+                    path: PathId(0),
+                    fill_rule: PathFillRule::NonZero,
+                    transform: Transform2D::identity(),
+                    radius,
+                },
+                opacity: 1.0,
+            }])
+        };
+        // At scale 1 the radius is the sigma of the 2x frame.
+        let (large, small) = (background_blur(24.5), background_blur(24.0));
+        assert_eq!(DoubleExact.after_limit(TEXELS, &large, 1.0), DoublePyramid);
+        assert_eq!(DoublePyramid.after_limit(TEXELS, &large, 1.0), Single);
+        assert_eq!(DoubleExact.after_limit(TEXELS, &small, 1.0), Single);
+        assert_eq!(DoubleExact.after_limit(TEXELS, &small, 1.5), DoublePyramid);
+        for limit in ["MAX_GPU_VRAM_BYTES", "MAX_GPU_DRAW_CALLS"] {
+            assert_eq!(DoubleExact.after_limit(limit, &large, 1.0), Single);
+        }
+        let factors = [DoubleExact, DoublePyramid, Single].map(ReplayAttempt::factor);
+        assert_eq!(factors, [2, 2, 1]);
+        for (next, code) in [
+            (DoublePyramid, "GpuSupersamplePyramidRetry"),
+            (Single, "GpuSupersampleFallback"),
+        ] {
+            let found = step_down_diagnostic(next, TEXELS, 3, 2);
+            assert_eq!(found.code, code);
+            assert!(found.message.contains("MAX_GPU_TEXEL_OPS (3 > 2)"));
+        }
     }
 
     #[test]

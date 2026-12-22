@@ -15,6 +15,12 @@ use super::query::{
     empty_slot_override_name, select_component_variant, slot_anchor_override_info,
 };
 
+mod root_overrides;
+#[cfg(test)]
+mod root_overrides_tests;
+
+use root_overrides::{OverrideTarget, apply_all_but_layers, apply_layers_only, apply_root_fills};
+
 #[derive(Clone)]
 struct ExpandScope {
     parent_occ: Option<OccurrenceId>,
@@ -422,32 +428,39 @@ impl<'a> ExpandCtx<'a> {
         };
 
         let mut effective = node.clone();
-        let override_flags = apply_matching_overrides(
-            &mut effective,
-            rel_path.as_ref(),
-            source_rel_path.as_ref(),
+        let at = OverrideTarget {
+            rel_path: &rel_path,
+            source_rel_path: &source_rel_path,
             segment,
-            scope.overrides.as_ref(),
-        );
-
-        if node.kind == NodeKind::Instance
-            && let Some(comp_ref) = effective.component_id.clone()
-        {
-            let comp_swapped =
-                override_flags.component_swapped || effective.component_id != node.component_id;
-            return self.start_instance_node(
-                InstanceExpandInput {
-                    inst_node: node,
-                    effective_inst: effective,
-                    comp_swapped,
-                    override_flags,
-                    occ_id,
-                    rel_path,
-                    source_rel_path,
-                    comp_ref,
-                },
-                scope,
-                stack,
+        };
+        if node.kind == NodeKind::Instance {
+            let override_flags = apply_all_but_layers(&mut effective, at, &scope.overrides);
+            if let Some(comp_ref) = effective.component_id.clone() {
+                let comp_swapped =
+                    override_flags.component_swapped || effective.component_id != node.component_id;
+                return self.start_instance_node(
+                    InstanceExpandInput {
+                        inst_node: node,
+                        effective_inst: effective,
+                        comp_swapped,
+                        override_flags,
+                        occ_id,
+                        rel_path,
+                        source_rel_path,
+                        comp_ref,
+                    },
+                    scope,
+                    stack,
+                );
+            }
+            apply_layers_only(&mut effective, at, &scope.overrides);
+        } else {
+            apply_matching_overrides(
+                &mut effective,
+                at.rel_path,
+                at.source_rel_path,
+                at.segment,
+                &scope.overrides,
             );
         }
 
@@ -603,7 +616,8 @@ impl<'a> ExpandCtx<'a> {
         }
 
         let mut effective_inst = input.effective_inst;
-        if input.override_flags.strokes_overridden
+        let mut override_flags = input.override_flags;
+        if override_flags.strokes_overridden
             && input.inst_node.strokes.is_empty()
             && !effective_inst.strokes.is_empty()
             && !resolved_comp.strokes.is_empty()
@@ -622,12 +636,25 @@ impl<'a> ExpandCtx<'a> {
         } else {
             ComponentChange::None
         };
-        inherit_component_properties(
-            &mut effective_inst,
-            resolved_comp,
-            change,
-            input.override_flags,
-        );
+        let at = OverrideTarget {
+            rel_path: &input.rel_path,
+            source_rel_path: &input.source_rel_path,
+            segment,
+        };
+        if !override_flags.fills_overridden {
+            let defined_with = match change {
+                ComponentChange::Variant(own) => own,
+                ComponentChange::None | ComponentChange::Swapped(_) => resolved_comp,
+            };
+            override_flags.fills_overridden = apply_root_fills(
+                &mut effective_inst,
+                at,
+                &combined_overrides,
+                &[target_node, resolved_comp, defined_with],
+            );
+        }
+        inherit_component_properties(&mut effective_inst, resolved_comp, change, override_flags);
+        apply_layers_only(&mut effective_inst, at, &scope.overrides);
 
         let mut inst_slot_fills: BTreeMap<String, Vec<NodeId>> = BTreeMap::new();
         for ov in combined_overrides.iter() {

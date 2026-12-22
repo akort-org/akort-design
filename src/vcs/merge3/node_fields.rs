@@ -9,8 +9,8 @@ use crate::vcs::MergeEntityKey;
 use super::conflict_values::{MergeState, opt_diff_value, parent_ref_diff_value};
 use super::index::{EntityOrigin, MergeDocIndex, MergedNodeEntry};
 use super::variants::{
-    PROP_TARGET_PREFIX, is_valid_component_property_target, resolve_instance_target_component,
-    scope_overrides_for_child, split_prop_override_target,
+    PROP_TARGET_PREFIX, component_named_by_target, is_valid_component_property_target,
+    resolve_instance_target_component, scope_overrides_for_child, split_prop_override_target,
 };
 
 fn f32_eq(a: f32, b: f32) -> bool {
@@ -19,11 +19,15 @@ fn f32_eq(a: f32, b: f32) -> bool {
 
 fn override_semantically_equal(
     a_idx: &MergeDocIndex<'_>,
+    a_node: &NodeRecord,
     a: &InstanceOverride,
     b_idx: &MergeDocIndex<'_>,
+    b_node: &NodeRecord,
     b: &InstanceOverride,
 ) -> bool {
-    a.target_path == b.target_path
+    let same_target = a.target_path == b.target_path
+        || (is_root_fill(a_idx.doc, a_node, a) && is_root_fill(b_idx.doc, b_node, b));
+    same_target
         && match (&a.value, &b.value) {
             (OverrideValue::ComponentSwap(aid), OverrideValue::ComponentSwap(bid)) => {
                 a_idx.resolve_node_key(aid) == b_idx.resolve_node_key(bid)
@@ -103,7 +107,7 @@ pub(super) fn node_semantically_equal(
         && a.instance_overrides
             .iter()
             .zip(&b.instance_overrides)
-            .all(|(ao, bo)| override_semantically_equal(a_idx, ao, b_idx, bo))
+            .all(|(ao, bo)| override_semantically_equal(a_idx, a, ao, b_idx, b, bo))
         && a.slot_name == b.slot_name
         && a.variable_bindings == b.variable_bindings
         && a.pinned_modes == b.pinned_modes
@@ -119,13 +123,18 @@ pub(super) fn remap_id_str(raw: &str, remap: &BTreeMap<NodeId, NodeId>) -> Strin
         .map_or_else(|| raw.to_owned(), |id| id.as_str().to_owned())
 }
 
-fn remap_single_segment_in_subtree(
-    doc: &AkDesignDocument,
-    comp: &NodeRecord,
+enum SegmentMatch<'a> {
+    Missing,
+    ByAlias,
+    ById(&'a NodeId),
+}
+
+fn find_segment_in_subtree<'a>(
+    doc: &'a AkDesignDocument,
+    comp: &'a NodeRecord,
     seg: &str,
     outer_overrides: &[InstanceOverride],
-    remap: &BTreeMap<NodeId, NodeId>,
-) -> Option<String> {
+) -> SegmentMatch<'a> {
     let mut stack: Vec<(&NodeId, Vec<InstanceOverride>)> = comp
         .children
         .iter()
@@ -144,7 +153,7 @@ fn remap_single_segment_in_subtree(
         let matches_non_id = node.source_id.as_ref().is_some_and(|s| s.as_str() == seg)
             || (!node.name.is_empty() && node.name == seg);
         if matches_non_id {
-            return None;
+            return SegmentMatch::ByAlias;
         }
         if node.id.as_str() == seg {
             matched_id = Some(&node.id);
@@ -164,7 +173,43 @@ fn remap_single_segment_in_subtree(
         }
     }
 
-    matched_id.and_then(|id| remap.get(id).map(|m| m.as_str().to_owned()))
+    matched_id.map_or(SegmentMatch::Missing, SegmentMatch::ById)
+}
+
+/// The instance's own component when `target_path` names it and no descendant answers to the same path.
+fn root_component_target<'a>(
+    doc: &'a AkDesignDocument,
+    comp_node: &'a NodeRecord,
+    selected_comp: &'a NodeRecord,
+    inst_overrides: &[InstanceOverride],
+    target_path: &str,
+) -> Option<&'a NodeRecord> {
+    let root = component_named_by_target(comp_node, selected_comp, target_path)?;
+    matches!(
+        find_segment_in_subtree(doc, selected_comp, target_path, inst_overrides),
+        SegmentMatch::Missing
+    )
+    .then_some(root)
+}
+
+fn is_root_fill(doc: &AkDesignDocument, inst: &NodeRecord, ov: &InstanceOverride) -> bool {
+    if inst.kind != NodeKind::Instance || !matches!(ov.value, OverrideValue::Fills(_)) {
+        return false;
+    }
+    let Some(comp_node) = inst.component_id.as_ref().and_then(|id| doc.nodes.get(id)) else {
+        return false;
+    };
+    resolve_instance_target_component(doc, inst, &[])
+        .and_then(|selected_comp| {
+            root_component_target(
+                doc,
+                comp_node,
+                selected_comp,
+                &inst.instance_overrides,
+                &ov.target_path,
+            )
+        })
+        .is_some()
 }
 
 fn remap_override_value(value: &OverrideValue, remap: &BTreeMap<NodeId, NodeId>) -> OverrideValue {
@@ -197,14 +242,10 @@ fn remap_target_path_in_component(
         return target_path.to_owned();
     }
     if segments.len() == 1 {
-        return remap_single_segment_in_subtree(
-            doc,
-            selected_comp,
-            segments[0],
-            inst_overrides,
-            remap,
-        )
-        .unwrap_or_else(|| target_path.to_owned());
+        return match find_segment_in_subtree(doc, selected_comp, target_path, inst_overrides) {
+            SegmentMatch::ById(id) => remap_id_str(id.as_str(), remap),
+            SegmentMatch::ByAlias | SegmentMatch::Missing => target_path.to_owned(),
+        };
     }
 
     let mut remapped_segments: Vec<String> = Vec::with_capacity(segments.len());
@@ -339,13 +380,26 @@ fn remap_instance_overrides_for_instance(
                     value,
                 };
             }
-            let target_path = remap_target_path_in_component(
+            let root = root_component_target(
                 doc,
+                target_comp_or_set,
                 selected_comp,
                 &inst.instance_overrides,
                 &ov.target_path,
-                remap,
             );
+            let target_path = match root {
+                Some(comp) if comp.id.as_str() == ov.target_path => {
+                    remap_id_str(&ov.target_path, remap)
+                }
+                Some(_) => ov.target_path.clone(),
+                None => remap_target_path_in_component(
+                    doc,
+                    selected_comp,
+                    &inst.instance_overrides,
+                    &ov.target_path,
+                    remap,
+                ),
+            };
             InstanceOverride { target_path, value }
         })
         .collect()
@@ -370,6 +424,69 @@ pub(super) fn clone_node_for_output(
     });
     rec.instance_overrides = remap_instance_overrides_for_instance(src_idx.doc, node, src_remap);
     rec
+}
+
+struct BranchOverrides<'a> {
+    doc: &'a AkDesignDocument,
+    inst: &'a NodeRecord,
+    component: &'a Option<MergeEntityKey>,
+    /// `inst.instance_overrides` with ids remapped, in the same order.
+    remapped: Vec<InstanceOverride>,
+}
+
+impl BranchOverrides<'_> {
+    fn with_root_fills_at(&self, component_id: &NodeId) -> Vec<InstanceOverride> {
+        self.inst
+            .instance_overrides
+            .iter()
+            .zip(&self.remapped)
+            .map(|(source, remapped)| {
+                let mut out = remapped.clone();
+                if is_root_fill(self.doc, self.inst, source) {
+                    out.target_path = component_id.as_str().to_owned();
+                }
+                out
+            })
+            .collect()
+    }
+}
+
+/// Merges overrides with every root fill aimed at the merged component, so a component swap cannot strand one.
+fn merge_instance_overrides(
+    state: &mut MergeState,
+    key: &str,
+    merged_component: &Option<MergeEntityKey>,
+    component_id: Option<&NodeId>,
+    base: &BranchOverrides<'_>,
+    ours: &BranchOverrides<'_>,
+    theirs: &BranchOverrides<'_>,
+) -> Vec<InstanceOverride> {
+    let unchanged = ours.remapped == base.remapped && theirs.remapped == base.remapped;
+    let Some(component_id) = component_id.filter(|_| !unchanged) else {
+        return state.merge_field(
+            key,
+            "instance_overrides",
+            &base.remapped,
+            &ours.remapped,
+            &theirs.remapped,
+        );
+    };
+    let ours_aimed = ours.with_root_fills_at(component_id);
+    let theirs_aimed = theirs.with_root_fills_at(component_id);
+    let merged = state.merge_field(
+        key,
+        "instance_overrides",
+        &base.with_root_fills_at(component_id),
+        &ours_aimed,
+        &theirs_aimed,
+    );
+    // A branch that already points at the merged component keeps its own spelling of the target.
+    for (branch, aimed) in [(ours, &ours_aimed), (theirs, &theirs_aimed)] {
+        if branch.component == merged_component && *aimed == merged {
+            return branch.remapped.clone();
+        }
+    }
+    merged
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -431,13 +548,13 @@ pub(super) fn merge_three_nodes(
         if o_comp != b_comp {
             state.auto_merged_count += 1;
         }
-        o_comp
+        &o_comp
     } else if o_comp == b_comp {
         state.auto_merged_count += 1;
-        t_comp
+        &t_comp
     } else if t_comp == b_comp {
         state.auto_merged_count += 1;
-        o_comp
+        &o_comp
     } else {
         state.push_conflict(
             key,
@@ -446,18 +563,39 @@ pub(super) fn merge_three_nodes(
             opt_diff_value(o_comp.as_ref().map(ToString::to_string).as_ref()),
             opt_diff_value(t_comp.as_ref().map(ToString::to_string).as_ref()),
         );
-        o_comp
+        &o_comp
     };
-    let component_id = merged_comp_key.map(|ck| {
+    let component_id = merged_comp_key.as_ref().map(|ck| {
         key_to_output_id
-            .get(&ck)
+            .get(ck)
             .cloned()
             .unwrap_or_else(|| NodeId::new(ck.as_str()))
     });
 
-    let b_overrides = remap_instance_overrides_for_instance(base_idx.doc, b, base_remap);
-    let o_overrides = remap_instance_overrides_for_instance(ours_idx.doc, o, ours_remap);
-    let t_overrides = remap_instance_overrides_for_instance(theirs_idx.doc, t, theirs_remap);
+    let instance_overrides = merge_instance_overrides(
+        state,
+        key,
+        merged_comp_key,
+        component_id.as_ref(),
+        &BranchOverrides {
+            doc: base_idx.doc,
+            inst: b,
+            component: &b_comp,
+            remapped: remap_instance_overrides_for_instance(base_idx.doc, b, base_remap),
+        },
+        &BranchOverrides {
+            doc: ours_idx.doc,
+            inst: o,
+            component: &o_comp,
+            remapped: remap_instance_overrides_for_instance(ours_idx.doc, o, ours_remap),
+        },
+        &BranchOverrides {
+            doc: theirs_idx.doc,
+            inst: t,
+            component: &t_comp,
+            remapped: remap_instance_overrides_for_instance(theirs_idx.doc, t, theirs_remap),
+        },
+    );
 
     let record = NodeRecord {
         id: key_to_output_id
@@ -659,13 +797,7 @@ pub(super) fn merge_three_nodes(
             &o.component_prop_refs,
             &t.component_prop_refs,
         ),
-        instance_overrides: state.merge_field(
-            key,
-            "instance_overrides",
-            &b_overrides,
-            &o_overrides,
-            &t_overrides,
-        ),
+        instance_overrides,
         slot_name: state.merge_field(key, "slot_name", &b.slot_name, &o.slot_name, &t.slot_name),
         variable_bindings: VariableBindings {
             fields: state.merge_btree_map(

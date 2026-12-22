@@ -105,7 +105,9 @@ pub(super) fn resolve_paint(
             let mut fill = ImageFill {
                 scale_mode: *scale_mode,
                 image_transform: *image_transform,
-                scaling_factor: *scaling_factor,
+                scaling_factor: image
+                    .as_ref()
+                    .map_or(*scaling_factor, |image| image.tile_scale(*scaling_factor)),
                 filters: *filters,
             };
             if *is_video_poster {

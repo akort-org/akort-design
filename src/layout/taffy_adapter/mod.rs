@@ -1,4 +1,5 @@
 mod apply_bindings;
+mod figma_flex;
 mod resolve_occ;
 mod style_map;
 mod transforms;

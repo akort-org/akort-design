@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod common;
+mod figma_flex_rules;
 mod flex_grid;
 mod regressions;
 mod sizing;

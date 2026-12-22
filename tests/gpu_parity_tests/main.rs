@@ -8,6 +8,8 @@ mod blends_gradients;
 mod effects_masks;
 #[cfg(feature = "gpu")]
 mod primitives;
+#[cfg(feature = "gpu")]
+mod supersample_retry;
 
 #[cfg(feature = "gpu")]
 use harness::*;

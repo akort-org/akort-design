@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod formatter;
+mod internal_components_syntax;
 mod lexer_parser;
 mod limits_regressions;
 mod nodes_paints;

@@ -4,6 +4,7 @@
 mod authored_roundtrip;
 mod cache_render;
 mod common;
+mod streaming_build;
 mod tx_commit;
 mod watch_matrix;
 

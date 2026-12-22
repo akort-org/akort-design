@@ -1,0 +1,1 @@
+//! Color emoji rendering.

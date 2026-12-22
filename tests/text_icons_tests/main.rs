@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod color_emoji;
 mod fallback;
 mod shaping;
 mod truncation;

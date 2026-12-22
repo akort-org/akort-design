@@ -21,6 +21,7 @@
 pub mod error;
 pub mod fixtures;
 pub mod fs;
+pub(crate) mod fs_section;
 pub mod ir;
 pub mod limits;
 pub mod traits;

@@ -7,5 +7,6 @@ mod limits_regressions_c;
 mod limits_regressions_d;
 mod single_file;
 mod split_import;
+mod streaming_import_commit;
 mod sync_back_core;
 mod sync_back_edges;

@@ -1,5 +1,6 @@
 pub mod compress;
 pub mod zip;
+pub(crate) mod zip_dir;
 pub mod zstd_preflight;
 
 use crate::error::{DesignError, DesignResult};

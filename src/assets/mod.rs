@@ -1,6 +1,7 @@
 //! Workspace asset storage, verification, hashing, and document validation.
 
 pub mod png_budget;
+pub(crate) mod reduce;
 pub mod store;
 pub mod validate;
 

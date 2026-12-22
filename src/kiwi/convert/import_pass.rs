@@ -1,24 +1,17 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    AkDesignDocument, AssetSnapshot, AssetStore, ColorRgba, DocumentColorProfile, FigMetaJson,
-    NodeId, PageMeta, PreservedFigData, SharedPreservedFigData, SharedStyle, SharedStyleKind,
-    SourceId, TextStyle, VariableCollection, VariableDef, VariableMode, VariableType, WireGuid,
-    WireNodeSlice,
+    AkDesignDocument, AssetStore, ColorRgba, DocumentColorProfile, NodeId, PageMeta,
+    PreservedFigData, SharedPreservedFigData, SharedStyle, SharedStyleKind, SourceId, TextStyle,
+    VariableCollection, VariableDef, VariableMode, VariableType, WireGuid, WireNodeSlice,
 };
 use crate::kiwi::schema_table::{
     KiwiSchema, KiwiValue, decode_binary_schema_with_limits, decode_message_exact_with_limits,
 };
 use crate::kiwi::stream::build_compact_wire_store_requiring_node_changes;
-use crate::kiwi::wire::{
-    FigContainer, FigContainerKind, decode_fig_container_with_limits, is_zip_archive,
-    read_zip_archive_with_limits, reserve_additional,
-};
+use crate::kiwi::wire::FigContainer;
 use crate::limits::{DesignLimits, MemoryReservation, RequestMemoryBudget, ReservationHandle};
 use crate::split_io::populate_baseline_digests;
 
@@ -27,14 +20,14 @@ use super::blob_table::{BlobBytesLookup, capture_preserved_fields, push_budgeted
 use super::component_props::{
     PreservedPropDefs, collect_prop_def_canonical_map, resolve_prop_def_canonical_chains,
 };
+use super::import_media::{ImportedMedia, read_container_and_media};
 use super::internal_components::{HiddenAliases, SceneCandidates, SceneWire};
 use super::layout::extract_grid_track_guids;
 use super::node_import::{NodeProjectionCtx, project_node_record_from_nc};
 use super::paints::{effect_from_kiwi, paint_from_kiwi};
 use super::text::text_style_from_nc;
 use super::utf::{
-    color_from_kiwi, detect_image_ext, disambiguate_source_id, find_canvas_entry_name,
-    guid_from_kiwi, plugin_data_from_nc, read_akort_plugin, sha256_hex,
+    color_from_kiwi, disambiguate_source_id, guid_from_kiwi, plugin_data_from_nc, read_akort_plugin,
 };
 use super::variables::import_variable_value;
 
@@ -100,74 +93,15 @@ fn import_fig_inner(
         });
     }
 
-    let mut assets = AssetStore::new();
-    let mut asset_wire_to_sha256: BTreeMap<String, String> = BTreeMap::new();
-    let mut preserved_videos: BTreeMap<String, String> = BTreeMap::new();
-    let mut meta_file_name: Option<String> = None;
-
-    let (container, mut container_reservation, media_reservation) = if is_zip_archive(fig_bytes) {
-        let (mut entries, mut zip_reservation) =
-            read_zip_archive_with_limits(fig_bytes, budget, limits)?;
-        let canvas_name = find_canvas_entry_name(&entries).ok_or_else(|| {
-            DesignError::Codec("no canvas entry found in .fig ZIP archive".to_owned())
-        })?;
-        let canvas_owned = entries.remove(&canvas_name).ok_or_else(|| {
-            DesignError::Codec("no canvas entry found in .fig ZIP archive".to_owned())
-        })?;
-        let mut video_b64_reservation = budget.try_reserve(0)?;
-        for (name, data) in entries {
-            if name == "meta.json" {
-                if let Ok(meta_json) = serde_json::from_slice::<FigMetaJson>(&data) {
-                    meta_file_name = meta_json.file_name;
-                }
-            } else if let Some(hash_key) = name.strip_prefix("images/")
-                && !hash_key.is_empty()
-            {
-                let wire_key = hash_key.to_ascii_lowercase();
-                let canonical_sha = sha256_hex(&data);
-                let snapshot = AssetSnapshot {
-                    sha256: canonical_sha.clone(),
-                    ext: detect_image_ext(&data).to_owned(),
-                    width: None,
-                    height: None,
-                    byte_len: data.len(),
-                };
-                asset_wire_to_sha256.insert(wire_key, canonical_sha.clone());
-                assets.insert(canonical_sha, data, snapshot);
-            } else if name.starts_with("videos/") && name.len() > "videos/".len() {
-                let est_b64 = data.len().div_ceil(3).saturating_mul(4);
-                reserve_additional(budget, &mut video_b64_reservation, est_b64)?;
-                preserved_videos.insert(name, BASE64_STANDARD.encode(&data));
-            }
-        }
-        let kept_media_bytes: usize = assets
-            .blobs
-            .values()
-            .map(Vec::len)
-            .fold(0_usize, usize::saturating_add)
-            .saturating_add(
-                preserved_videos
-                    .values()
-                    .map(String::len)
-                    .fold(0_usize, usize::saturating_add),
-            );
-        drop(video_b64_reservation);
-        zip_reservation.resize(canvas_owned.len().saturating_add(kept_media_bytes))?;
-        let (container, container_res) =
-            decode_fig_container_with_limits(&canvas_owned, budget, limits)?;
-        drop(canvas_owned);
-        zip_reservation.resize(kept_media_bytes)?;
-        (container, container_res, zip_reservation)
-    } else if FigContainerKind::from_magic(fig_bytes).is_some() {
-        let (container, container_res) =
-            decode_fig_container_with_limits(fig_bytes, budget, limits)?;
-        let empty_res = budget.try_reserve(0)?;
-        (container, container_res, empty_res)
-    } else {
-        return Err(DesignError::Codec(
-            "input is neither a ZIP .fig archive nor a fig-kiwi container".to_owned(),
-        ));
-    };
+    let (container, mut container_reservation, media) =
+        read_container_and_media(fig_bytes, budget, limits)?;
+    let ImportedMedia {
+        mut assets,
+        wire_to_sha256: asset_wire_to_sha256,
+        videos: preserved_videos,
+        meta_file_name,
+        reservation: media_reservation,
+    } = media;
 
     let FigContainer {
         version: container_version,

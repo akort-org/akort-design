@@ -14,6 +14,7 @@ pub mod text;
 pub mod text_paint;
 pub mod variable;
 pub mod wire_types;
+mod wire_types_derived;
 
 pub use backend::{RenderBackend, ResolvedRenderBackend, gpu_fallback_diag};
 pub use binding::*;

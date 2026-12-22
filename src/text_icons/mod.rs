@@ -1,3 +1,4 @@
+pub(crate) mod emoji;
 pub mod icons;
 pub mod shaper;
 

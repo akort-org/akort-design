@@ -553,7 +553,15 @@ pub(super) fn build_text_data_kiwi(
         }
 
         let default_paints = text_default_paints(doc, node)?;
-        // A span only inherits safely when the node default is a single visible, opaque Normal solid paint.
+        // A span inherits when it matches `default_style` (matching `run_own_color`) or when the
+        // node default is a single visible, opaque Normal solid paint of the same colour/token.
+        let default_style_paint = text_color_paint(
+            doc,
+            Some(node),
+            text.default_style.color,
+            text.default_style.color_token.as_deref(),
+        )?;
+        let default_style_solid = solid_parts(default_style_paint.as_ref());
         let default_solid = match default_paints.as_slice() {
             [paint]
                 if paint.visible
@@ -564,7 +572,6 @@ pub(super) fn build_text_data_kiwi(
             }
             _ => None,
         };
-        let default_color = default_solid.map(|(color, _)| color);
         let mut override_table = Vec::with_capacity(style_entries.len());
         for (sid, style, matched_orig_sid) in style_entries {
             let mut ov = BTreeMap::new();
@@ -595,6 +602,12 @@ pub(super) fn build_text_data_kiwi(
                 text_color_paint(doc, Some(node), style.color, style.color_token.as_deref())?;
             let span_solid = solid_parts(span_paint.as_ref());
             let span_color = span_solid.map(|(color, _)| color);
+            let inherits_node_paint = [default_style_solid, default_solid]
+                .into_iter()
+                .flatten()
+                .any(|default| {
+                    span_solid.is_some_and(|span| same_text_paint(span, default, resolve_var_guid))
+                });
             let solid_kiwi = span_paint
                 .as_ref()
                 .map(|paint| paint_to_kiwi(paint, schema, resolve_var_guid, sha256_to_wire))
@@ -630,7 +643,7 @@ pub(super) fn build_text_data_kiwi(
                     }
                 } else {
                     if let Some(sk) = solid_kiwi
-                        && span_color != default_color
+                        && !inherits_node_paint
                     {
                         merged.push(sk);
                     }
@@ -642,9 +655,7 @@ pub(super) fn build_text_data_kiwi(
                     ov.insert("fillPaints".to_owned(), KiwiValue::Array(merged));
                 }
             } else if let Some(sk) = solid_kiwi
-                && !span_solid
-                    .zip(default_solid)
-                    .is_some_and(|(span, default)| same_text_paint(span, default, resolve_var_guid))
+                && !inherits_node_paint
             {
                 ov.insert("fillPaints".to_owned(), KiwiValue::Array(vec![sk]));
             }

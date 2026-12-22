@@ -425,137 +425,153 @@ fn text_span_keeps_explicit_paint_when_node_fill_is_hidden_translucent_or_layere
             vec![make_paint(red, true, 1.0), make_paint(blue, true, 0.5)],
         ),
     ] {
-        let mut doc = AkDesignDocument {
-            name: format!("Span-{label}"),
-            version: 1,
-            pages: vec![PageMeta {
-                id: NodeId::new("page"),
-                name: "P".to_owned(),
-                background: None,
-                root_children: vec![NodeId::new("art")],
-            }],
-            ..AkDesignDocument::default()
-        };
-        let art = NodeRecord {
-            id: NodeId::new("art"),
-            kind: NodeKind::Frame,
-            is_artboard: true,
-            name: "Art".to_owned(),
-            width: 120.0,
-            height: 40.0,
-            fills: vec![make_paint(ColorRgba::new(1.0, 1.0, 1.0, 1.0), true, 1.0)],
-            children: vec![NodeId::new("txt")],
-            ..NodeRecord::default()
-        };
-        let txt = NodeRecord {
-            id: NodeId::new("txt"),
-            parent: Some(NodeId::new("art")),
-            kind: NodeKind::Text,
-            name: "Txt".to_owned(),
-            width: 100.0,
-            height: 30.0,
-            fills,
-            text: Some(TextData {
-                content: "Hello".to_owned(),
-                default_style: TextStyle {
-                    font: FontSpec::default(),
-                    font_size: 20.0,
-                    ..TextStyle::default()
-                },
-                runs: vec![TextRun {
-                    start: 0,
-                    end: 5,
-                    style: TextStyle {
+        for (color_tag, default_color) in [("none", None), ("same_color", Some(red))] {
+            let case_label = format!("{label}/{color_tag}");
+            let mut doc = AkDesignDocument {
+                name: format!("Span-{label}-{color_tag}"),
+                version: 1,
+                pages: vec![PageMeta {
+                    id: NodeId::new("page"),
+                    name: "P".to_owned(),
+                    background: None,
+                    root_children: vec![NodeId::new("art")],
+                }],
+                ..AkDesignDocument::default()
+            };
+            let art = NodeRecord {
+                id: NodeId::new("art"),
+                kind: NodeKind::Frame,
+                is_artboard: true,
+                name: "Art".to_owned(),
+                width: 120.0,
+                height: 40.0,
+                fills: vec![make_paint(ColorRgba::new(1.0, 1.0, 1.0, 1.0), true, 1.0)],
+                children: vec![NodeId::new("txt")],
+                ..NodeRecord::default()
+            };
+            let txt = NodeRecord {
+                id: NodeId::new("txt"),
+                parent: Some(NodeId::new("art")),
+                kind: NodeKind::Text,
+                name: "Txt".to_owned(),
+                width: 100.0,
+                height: 30.0,
+                fills: fills.clone(),
+                text: Some(TextData {
+                    content: "Hello".to_owned(),
+                    default_style: TextStyle {
                         font: FontSpec::default(),
                         font_size: 20.0,
-                        color: Some(red),
+                        color: default_color,
                         ..TextStyle::default()
                     },
-                }],
-                ..TextData::default()
-            }),
-            ..NodeRecord::default()
-        };
-        doc.nodes.insert(art.id.clone(), art);
-        doc.nodes.insert(txt.id.clone(), txt);
+                    runs: vec![TextRun {
+                        start: 0,
+                        end: 5,
+                        style: TextStyle {
+                            font: FontSpec::default(),
+                            font_size: 20.0,
+                            color: Some(red),
+                            ..TextStyle::default()
+                        },
+                    }],
+                    ..TextData::default()
+                }),
+                ..NodeRecord::default()
+            };
+            doc.nodes.insert(art.id.clone(), art);
+            doc.nodes.insert(txt.id.clone(), txt);
 
-        let compiled = compile(&doc).expect("compile");
-        let imported = import(&compiled);
-        let imported_txt = imported
-            .nodes
-            .values()
-            .find(|n| n.kind == NodeKind::Text)
-            .expect("imported text");
-        let run = imported_txt
-            .text
-            .as_ref()
-            .and_then(|t| t.runs.first())
-            .expect("imported span run");
-        assert_eq!(
-            run.style.color,
-            Some(red),
-            "{label}: span lost explicit paint on .fig round-trip"
-        );
-        assert_eq!(
-            imported_txt
-                .text
-                .as_ref()
-                .and_then(|t| t.default_style.color),
-            None,
-            "{label}: non-plain node fill must not mirror into default_style.color"
-        );
-
-        let render_art = |d: &AkDesignDocument| {
-            let dir = TempDir::new().expect("tempdir");
-            let engine = DesignEngine::new(dir.path()).expect("engine");
-            let resolved = engine.resolve_linked_view(d, None, None).expect("resolve");
-            let assets = WorkspaceAssetStore::new();
-            let art_id = d
+            let compiled = compile(&doc).expect("compile");
+            let imported = import(&compiled);
+            let imported_txt = imported
                 .nodes
                 .values()
-                .find(|n| n.name == "Art")
-                .expect("art")
-                .id
-                .clone();
-            Rasterizer::new_with_cosmic_shaper(
-                d,
-                &resolved,
-                &assets,
-                engine.shaper(),
-                engine.icons(),
-            )
-            .render_node(&art_id, &RasterOptions::default())
-            .expect("render")
-            .image
-        };
-        let direct_img = render_art(&doc);
-        let round_trip_img = render_art(&imported);
-        let red_px = |img: &RgbaImage| {
-            img.pixels
+                .find(|n| n.kind == NodeKind::Text)
+                .expect("imported text");
+            let run = imported_txt
+                .text
+                .as_ref()
+                .and_then(|t| t.runs.first())
+                .expect("imported span run");
+            let expected_run_color = if default_color.is_none() {
+                Some(red)
+            } else {
+                None
+            };
+            assert_eq!(
+                run.style.color, expected_run_color,
+                "{case_label}: unexpected span paint on .fig round-trip"
+            );
+            assert_eq!(
+                imported_txt
+                    .text
+                    .as_ref()
+                    .and_then(|t| t.default_style.color),
+                None,
+                "{case_label}: non-plain node fill must not mirror into default_style.color"
+            );
+
+            let render_art = |d: &AkDesignDocument| {
+                let dir = TempDir::new().expect("tempdir");
+                let engine = DesignEngine::new(dir.path()).expect("engine");
+                let resolved = engine.resolve_linked_view(d, None, None).expect("resolve");
+                let assets = WorkspaceAssetStore::new();
+                let art_id = d
+                    .nodes
+                    .values()
+                    .find(|n| n.name == "Art")
+                    .expect("art")
+                    .id
+                    .clone();
+                Rasterizer::new_with_cosmic_shaper(
+                    d,
+                    &resolved,
+                    &assets,
+                    engine.shaper(),
+                    engine.icons(),
+                )
+                .render_node(&art_id, &RasterOptions::default())
+                .expect("render")
+                .image
+            };
+            let direct_img = render_art(&doc);
+            let round_trip_img = render_art(&imported);
+            let red_px = |img: &RgbaImage| {
+                img.pixels
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .filter(|px| px[0] > 180 && px[1] < 100 && px[2] < 100)
+                    .count()
+            };
+            if default_color.is_none() {
+                assert!(
+                    red_px(&direct_img) > 0,
+                    "{case_label}: direct render must draw visible red span ink"
+                );
+            } else if label == "hidden" {
+                assert_eq!(
+                    red_px(&direct_img),
+                    0,
+                    "{case_label}: span matching default_style.color inherits hidden node fill"
+                );
+            }
+            let diff_px = direct_img
+                .pixels
                 .as_chunks::<4>()
                 .0
                 .iter()
-                .filter(|px| px[0] > 180 && px[1] < 100 && px[2] < 100)
-                .count()
-        };
-        assert!(
-            red_px(&direct_img) > 0,
-            "{label}: direct render must draw visible red span ink"
-        );
-        let diff_px = direct_img
-            .pixels
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(round_trip_img.pixels.as_chunks::<4>().0.iter())
-            .filter(|(a, b)| a != b)
-            .count();
-        assert_eq!(
-            diff_px,
-            0,
-            "{label}: direct vs .fig round-trip span pixels differ (direct red={}, rt red={})",
-            red_px(&direct_img),
-            red_px(&round_trip_img)
-        );
+                .zip(round_trip_img.pixels.as_chunks::<4>().0.iter())
+                .filter(|(a, b)| a != b)
+                .count();
+            assert_eq!(
+                diff_px,
+                0,
+                "{case_label}: direct vs .fig round-trip span pixels differ (direct red={}, rt red={})",
+                red_px(&direct_img),
+                red_px(&round_trip_img)
+            );
+        }
     }
 }

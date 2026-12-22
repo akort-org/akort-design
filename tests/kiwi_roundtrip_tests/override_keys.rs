@@ -63,7 +63,15 @@ fn layer_nc(local: u32, parent: u32, ty: &str, id: &str, extra: Extra) -> KiwiVa
 }
 
 fn fig(nodes: Vec<KiwiValue>, blobs: Vec<Vec<u8>>) -> Vec<u8> {
-    let page = vec![("parentIndex", mk_pi(0, 0, "!"))];
+    let page_id = kv_obj([
+        ("pluginID", text("akort.design")),
+        ("key", text("semantic_id")),
+        ("value", text("page1")),
+    ]);
+    let page = vec![
+        ("parentIndex", mk_pi(0, 0, "!")),
+        ("pluginData", KiwiValue::Array(vec![page_id])),
+    ];
     let mut all = vec![
         mk_nc(0, 0, "DOCUMENT", "Document", vec![]),
         mk_nc(1, 1, "CANVAS", "Page 1", page),
@@ -140,8 +148,15 @@ fn export(doc: &AkDesignDocument, assets: &AssetStore) -> Vec<u8> {
 }
 
 fn wire_nodes(bytes: &[u8]) -> BTreeMap<(u32, u32), KiwiValue> {
-    let zip = read_zip_archive(bytes).expect("read fig zip");
-    let container = decode_fig_container(&zip["canvas.fig"]).expect("decode container");
+    let canvas_owned;
+    let canvas: &[u8] = if bytes.starts_with(b"PK") {
+        let mut zip = read_zip_archive(bytes).expect("read fig zip");
+        canvas_owned = zip.remove("canvas.fig").expect("canvas.fig");
+        &canvas_owned
+    } else {
+        bytes
+    };
+    let container = decode_fig_container(canvas).expect("decode container");
     let schema = decode_binary_schema(&container.schema_raw).expect("decode schema");
     let message = decode_message(&schema, "Message", &container.data_raw).expect("decode message");
     let nodes = message.field("nodeChanges").and_then(KiwiValue::as_array);

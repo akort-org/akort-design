@@ -104,7 +104,9 @@ fn both_errors<'a>(label: &str, open: impl Fn() -> AssetStream<'a>) -> [DesignEr
 }
 
 fn premultiplied(rgba: &[u8]) -> Vec<u8> {
-    rgba.chunks_exact(4)
+    rgba.as_chunks::<4>()
+        .0
+        .iter()
         .flat_map(|px| {
             let pm = ColorU8::from_rgba(px[0], px[1], px[2], px[3]).premultiply();
             [pm.red(), pm.green(), pm.blue(), pm.alpha()]
@@ -189,8 +191,10 @@ fn moontekno_sized_png_is_halved_within_a_small_budget() {
     assert!(
         decoded
             .pixels
-            .chunks_exact(4)
-            .all(|px| px == [15, 30, 46, 255])
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|px| *px == [15, 30, 46, 255])
     );
 
     let reduction = decoded.reduction.expect("reduction must be reported");
@@ -256,7 +260,7 @@ fn box_filter_averages_premultiplied_values_exactly() {
 
     for px in [&halved, &quartered, &single]
         .into_iter()
-        .flat_map(|image| image.pixels.chunks_exact(4))
+        .flat_map(|image| image.pixels.as_chunks::<4>().0)
     {
         assert!(px[..3].iter().all(|channel| *channel <= px[3]), "{px:?}");
     }
@@ -266,8 +270,10 @@ fn box_filter_averages_premultiplied_values_exactly() {
 fn reduced_16_bit_samples_are_narrowed_before_averaging() {
     let wide = noise(9 * 7 * 8);
     let narrow: Vec<u8> = wide
-        .chunks_exact(2)
-        .map(|be| ((u32::from(u16::from_be_bytes([be[0], be[1]])) + 128) / 257) as u8)
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|be| ((u32::from(u16::from_be_bytes(*be)) + 128) / 257) as u8)
         .collect();
     let png = encode_png(
         (9, 7),

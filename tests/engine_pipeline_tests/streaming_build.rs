@@ -174,7 +174,7 @@ fn fig_over_64_mib_builds_under_peak_budget_and_reimports_every_image() {
         })
         .collect();
     let total: usize = images.iter().map(|image| image.len).sum();
-    assert!(total > MAX_PROJECT_TOTAL_BYTES && total > 64 * MIB);
+    assert!(total > MAX_PROJECT_TOTAL_BYTES.max(64 * MIB));
     write_image_design(dir.path(), "big.akdesign", &images);
     let engine = DesignEngine::new(dir.path()).expect("engine");
 

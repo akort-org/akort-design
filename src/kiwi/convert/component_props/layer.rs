@@ -505,7 +505,7 @@ mod tests {
     }
 
     fn assert_round_trip(row: &K, target: &LayerTarget) -> LayerOverride {
-        let wire = |mode| Some(mode_to_wire(mode)).filter(|_| mode != LayoutMode::None);
+        let wire = |mode| (mode != LayoutMode::None).then(|| mode_to_wire(mode));
         let own = wire(target.own);
         let layer = layer_from_row(row, own, wire(target.parent)).unwrap();
         let written = through_wire(row_fields(&layer, target).unwrap());

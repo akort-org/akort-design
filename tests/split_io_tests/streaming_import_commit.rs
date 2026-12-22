@@ -270,7 +270,7 @@ fn write_noise_png(path: &Path, edge: u32) {
     let mut row = vec![0_u8; edge as usize * 4];
     let mut state = 0x9e37_79b9_7f4a_7c15_u64;
     for _ in 0..edge {
-        for word in row.chunks_exact_mut(8) {
+        for word in row.as_chunks_mut::<8>().0 {
             state ^= state << 13;
             state ^= state >> 7;
             state ^= state << 17;

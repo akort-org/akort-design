@@ -79,50 +79,68 @@ const MAX_STROKE_DASH_REPEATS: f64 = 1_000_000.0;
 const STROKE_SEGMENT_EST_BYTES: usize = 160;
 pub(super) const STROKE_PLAIN_SEGMENT_EST_BYTES: usize = 128;
 
-fn estimate_path_upper_length_and_count(path: &Path) -> (f64, usize) {
-    let dist = |a: Point, b: Point| -> f64 {
-        let dx = f64::from(b.x) - f64::from(a.x);
-        let dy = f64::from(b.y) - f64::from(a.y);
-        dx.hypot(dy)
-    };
+fn estimate_path_upper_length_and_count(path: &Path) -> (f64, usize, f64, f64) {
     let mut total_len = 0.0_f64;
     let mut seg_count = 0_usize;
+    let mut max_coord_delta = 0.0_f64;
+    let mut max_abs_coord = 0.0_f64;
+    let mut track_pt = |p: Point| {
+        max_abs_coord = max_abs_coord
+            .max(f64::from(p.x).abs())
+            .max(f64::from(p.y).abs());
+    };
+    let mut add_edge = |a: Point, b: Point| {
+        let dx = (f64::from(b.x) - f64::from(a.x)).abs();
+        let dy = (f64::from(b.y) - f64::from(a.y)).abs();
+        max_coord_delta = max_coord_delta.max(dx).max(dy);
+        total_len += dx.hypot(dy);
+    };
     let mut contour_start: Option<Point> = None;
     let mut cur: Option<Point> = None;
     for seg in path.segments() {
         seg_count = seg_count.saturating_add(1);
         match seg {
             PathSegment::MoveTo(p) => {
+                track_pt(p);
                 contour_start = Some(p);
                 cur = Some(p);
             }
             PathSegment::LineTo(p) => {
+                track_pt(p);
                 if let Some(prev) = cur {
-                    total_len += dist(prev, p);
+                    add_edge(prev, p);
                 }
                 cur = Some(p);
             }
             PathSegment::QuadTo(c, p) => {
+                track_pt(c);
+                track_pt(p);
                 if let Some(prev) = cur {
-                    total_len += dist(prev, c) + dist(c, p);
+                    add_edge(prev, c);
+                    add_edge(c, p);
                 }
                 cur = Some(p);
             }
             PathSegment::CubicTo(c1, c2, p) => {
+                track_pt(c1);
+                track_pt(c2);
+                track_pt(p);
                 if let Some(prev) = cur {
-                    total_len += dist(prev, c1) + dist(c1, c2) + dist(c2, p);
+                    add_edge(prev, c1);
+                    add_edge(c1, c2);
+                    add_edge(c2, p);
                 }
                 cur = Some(p);
             }
             PathSegment::Close => {
                 if let (Some(prev), Some(start)) = (cur, contour_start) {
-                    total_len += dist(prev, start);
+                    add_edge(prev, start);
                 }
                 cur = contour_start;
             }
         }
     }
-    (total_len, seg_count)
+    (total_len, seg_count, max_coord_delta, max_abs_coord)
 }
 
 pub(crate) fn dash_path_budgeted(
@@ -132,11 +150,20 @@ pub(crate) fn dash_path_budgeted(
     res_scale: f32,
     budget: &RequestMemoryBudget,
 ) -> DesignResult<Option<(Path, MemoryReservation, usize)>> {
-    let (total_len, seg_count) = estimate_path_upper_length_and_count(path);
+    let (total_len, seg_count, max_coord_delta, max_abs_coord) =
+        estimate_path_upper_length_and_count(path);
     if seg_count == 0 {
         return Ok(None);
     }
-    if !total_len.is_finite() {
+    if !total_len.is_finite()
+        || !(total_len as f32).is_finite()
+        || !max_coord_delta.is_finite()
+        || max_coord_delta > 1.0e18
+        || !max_abs_coord.is_finite()
+        || max_abs_coord > 1.0e37
+        || !res_scale.is_finite()
+        || res_scale <= 0.0
+    {
         return Err(DesignError::LimitExceeded {
             limit: "stroke_dash_segments",
             actual: u64::MAX,
@@ -146,33 +173,46 @@ pub(crate) fn dash_path_budgeted(
     if total_len <= 1e-6 {
         return Ok(None);
     }
-    let finite_pattern: Vec<f64> = dash_pattern
+    let mut dash_array_f32: Vec<f32> = dash_pattern
         .iter()
         .copied()
         .filter(|v| v.is_finite() && *v >= 0.0)
-        .map(f64::from)
         .collect();
-    let raw_period: f64 = finite_pattern.iter().copied().sum();
-    let is_odd = finite_pattern.len() & 1 == 1;
-    let cycle_entries = if is_odd {
-        finite_pattern.len().saturating_mul(2)
-    } else {
-        finite_pattern.len()
-    };
-    let dash_period = if is_odd { raw_period * 2.0 } else { raw_period };
-    if !dash_period.is_finite() || dash_period <= 0.0 {
+    if dash_array_f32.len() & 1 == 1 {
+        dash_array_f32.extend_from_within(..);
+    }
+    let cycle_entries = dash_array_f32.len();
+    let pairs = cycle_entries >> 1;
+    let dash_period_f64: f64 = dash_array_f32.iter().copied().map(f64::from).sum();
+    let dash_period_f32: f32 = dash_array_f32.iter().copied().sum();
+    if pairs == 0
+        || !dash_period_f64.is_finite()
+        || dash_period_f64 <= 0.0
+        || !dash_period_f32.is_finite()
+        || dash_period_f32 <= 0.0
+    {
         return Err(DesignError::LimitExceeded {
             limit: "stroke_dash_segments",
             actual: u64::MAX,
             max: MAX_STROKE_DASH_REPEATS as u64,
         });
     }
-    let repeat_count = (total_len / dash_period).ceil();
-    if !repeat_count.is_finite() || repeat_count > MAX_STROKE_DASH_REPEATS {
+    let total_len_f32 = total_len as f32;
+    let repeat_count = (total_len / dash_period_f64).ceil();
+    let est_dash_count_f64 = (total_len / dash_period_f64) * (pairs as f64);
+    let f32_scaled_len = total_len_f32 * (pairs as f32);
+    let est_dash_count_f32 = f32_scaled_len / dash_period_f32;
+    if !repeat_count.is_finite()
+        || !est_dash_count_f64.is_finite()
+        || est_dash_count_f64 > MAX_STROKE_DASH_REPEATS
+        || !f32_scaled_len.is_finite()
+        || !est_dash_count_f32.is_finite()
+        || est_dash_count_f32 > MAX_STROKE_DASH_REPEATS as f32
+    {
         return Err(DesignError::LimitExceeded {
             limit: "stroke_dash_segments",
-            actual: if repeat_count.is_finite() && repeat_count >= 0.0 {
-                repeat_count as u64
+            actual: if est_dash_count_f64.is_finite() && est_dash_count_f64 >= 0.0 {
+                est_dash_count_f64.ceil() as u64
             } else {
                 u64::MAX
             },
@@ -194,6 +234,25 @@ pub(crate) fn dash_path_budgeted(
     let mut dash_scratch_res = budget.try_reserve(dash_est_bytes)?;
 
     let Some(dashed_path) = path.dash(dash, res_scale) else {
+        if est_dash_count_f32 > (MAX_STROKE_DASH_REPEATS as f32) * 0.99 {
+            return Err(DesignError::LimitExceeded {
+                limit: "stroke_dash_expansion",
+                actual: est_dash_count_f64.ceil() as u64,
+                max: MAX_STROKE_DASH_REPEATS as u64,
+            });
+        }
+        let probe_len = total_len_f32.max(1.0);
+        let probe_ok = StrokeDash::new(vec![probe_len, 1.0], 0.0)
+            .and_then(|probe| path.dash(&probe, res_scale))
+            .is_some();
+        let meas_tol = 0.5_f64 / f64::from(res_scale);
+        if !probe_ok && total_len > meas_tol.max(1.0e-3) {
+            return Err(DesignError::LimitExceeded {
+                limit: "stroke_dash_expansion",
+                actual: est_segments as u64,
+                max: MAX_STROKE_DASH_REPEATS as u64,
+            });
+        }
         return Ok(None);
     };
     let actual_bytes = dashed_path
@@ -220,7 +279,7 @@ pub fn dash_and_stroke_budgeted(
     res_scale: f32,
     budget: &RequestMemoryBudget,
 ) -> DesignResult<Option<(Path, MemoryReservation)>> {
-    let (_, seg_count) = estimate_path_upper_length_and_count(path);
+    let (_, seg_count, _, _) = estimate_path_upper_length_and_count(path);
     if seg_count == 0 {
         return Ok(None);
     }

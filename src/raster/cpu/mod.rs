@@ -524,4 +524,87 @@ mod tests {
         );
         assert_eq!(replayed.data(), direct.data());
     }
+
+    #[test]
+    fn dashed_svg_hairline_exceeding_tiny_skia_dash_cap_returns_limit_exceeded() {
+        let budget = RequestMemoryBudget::new(512 * 1024 * 1024);
+        let mut b = DisplayListBuilder::new([0.0, 0.0, 20.0, 20.0], None, budget.clone()).unwrap();
+        let long_line = b
+            .push_path(PathData {
+                verbs: vec![PathVerb::MoveTo, PathVerb::LineTo],
+                points: vec![[0.0, 8.0], [2_200_000.0, 8.0]],
+                bounds: [0.0, 8.0, 2_200_000.0, 8.0],
+            })
+            .expect("long_line");
+        cmd(
+            &mut b,
+            PaintCmd::StrokePath {
+                path: long_line,
+                fill_rule: PathFillRule::NonZero,
+                transform: Transform2D::identity(),
+                node_size: [20.0, 20.0],
+                stroke: StrokeSpec {
+                    weight: 0.5,
+                    align: StrokeAlign::Center,
+                    cap: StrokeCap::None,
+                    join: StrokeJoin::Miter,
+                    miter_limit: 4.0,
+                    // 2 on/off pairs per 4px period -> 550k repeats <= 1M, but 1.1M dashes > 1M cap.
+                    dash_pattern: vec![1.0, 1.0, 1.0, 1.0],
+                    dash_offset: 0.0,
+                    dashed_rrect: None,
+                    open_shape: false,
+                    svg_hairline_compat: true,
+                },
+                paint: RED,
+                blend_mode: BlendMode::Normal,
+                opacity: 1.0,
+            },
+        );
+        let dl = b.finish();
+        let mut backend = CpuTinySkiaBackend::new(&NoAssets, budget);
+        let result = replay(&mut backend, &dl, 1, false);
+        assert!(matches!(result, Err(DesignError::LimitExceeded { .. })));
+    }
+
+    #[test]
+    fn dashed_svg_hairline_f32_dash_count_overflow_returns_limit_exceeded_under_default_budget() {
+        let budget = RequestMemoryBudget::new(64 * 1024 * 1024);
+        let mut b = DisplayListBuilder::new([0.0, 0.0, 20.0, 20.0], None, budget.clone()).unwrap();
+        let huge_line = b
+            .push_path(PathData {
+                verbs: vec![PathVerb::MoveTo, PathVerb::LineTo],
+                points: vec![[0.0, 8.0], [1.0e20, 8.0]],
+                bounds: [0.0, 8.0, 1.0e20, 8.0],
+            })
+            .expect("huge_line");
+        cmd(
+            &mut b,
+            PaintCmd::StrokePath {
+                path: huge_line,
+                fill_rule: PathFillRule::NonZero,
+                transform: Transform2D::identity(),
+                node_size: [20.0, 20.0],
+                stroke: StrokeSpec {
+                    weight: 0.5,
+                    align: StrokeAlign::Center,
+                    cap: StrokeCap::None,
+                    join: StrokeJoin::Miter,
+                    miter_limit: 4.0,
+                    dash_pattern: vec![1.0e20, 1.0e20],
+                    dash_offset: 0.0,
+                    dashed_rrect: None,
+                    open_shape: false,
+                    svg_hairline_compat: true,
+                },
+                paint: RED,
+                blend_mode: BlendMode::Normal,
+                opacity: 1.0,
+            },
+        );
+        let dl = b.finish();
+        let mut backend = CpuTinySkiaBackend::new(&NoAssets, budget);
+        let result = replay(&mut backend, &dl, 1, false);
+        assert!(matches!(result, Err(DesignError::LimitExceeded { .. })));
+    }
 }

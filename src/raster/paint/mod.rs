@@ -156,6 +156,7 @@ pub(crate) fn dash_path_budgeted(
         return Ok(None);
     }
     if !total_len.is_finite()
+        || total_len > 1.0e37
         || !(total_len as f32).is_finite()
         || !max_coord_delta.is_finite()
         || max_coord_delta > 1.0e18
@@ -163,6 +164,7 @@ pub(crate) fn dash_path_budgeted(
         || max_abs_coord > 1.0e37
         || !res_scale.is_finite()
         || res_scale <= 0.0
+        || !(0.5_f32 / res_scale).is_finite()
     {
         return Err(DesignError::LimitExceeded {
             limit: "stroke_dash_segments",
@@ -234,22 +236,14 @@ pub(crate) fn dash_path_budgeted(
     let mut dash_scratch_res = budget.try_reserve(dash_est_bytes)?;
 
     let Some(dashed_path) = path.dash(dash, res_scale) else {
+        // Finite coordinates/deltas/length and positive finite tolerance are enforced above, so
+        // tiny-skia cannot overflow ContourMeasureIter or Rect::from_points. The only remaining
+        // non-empty refusal is f32 rounding crossing tiny-skia's 1,000,000-dash cap; below 99% of
+        // that cap, `None` is a genuine empty dash (e.g. path inside a gap or sub-tolerance curve).
         if est_dash_count_f32 > (MAX_STROKE_DASH_REPEATS as f32) * 0.99 {
             return Err(DesignError::LimitExceeded {
                 limit: "stroke_dash_expansion",
                 actual: est_dash_count_f64.ceil() as u64,
-                max: MAX_STROKE_DASH_REPEATS as u64,
-            });
-        }
-        let probe_len = total_len_f32.max(1.0);
-        let probe_ok = StrokeDash::new(vec![probe_len, 1.0], 0.0)
-            .and_then(|probe| path.dash(&probe, res_scale))
-            .is_some();
-        let meas_tol = 0.5_f64 / f64::from(res_scale);
-        if !probe_ok && total_len > meas_tol.max(1.0e-3) {
-            return Err(DesignError::LimitExceeded {
-                limit: "stroke_dash_expansion",
-                actual: est_segments as u64,
                 max: MAX_STROKE_DASH_REPEATS as u64,
             });
         }

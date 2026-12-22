@@ -568,7 +568,8 @@ mod tests {
     }
 
     #[test]
-    fn dashed_svg_hairline_f32_dash_count_overflow_returns_limit_exceeded_under_default_budget() {
+    fn dashed_svg_hairline_coordinate_distance_overflow_returns_limit_exceeded_under_default_budget()
+     {
         let budget = RequestMemoryBudget::new(64 * 1024 * 1024);
         let mut b = DisplayListBuilder::new([0.0, 0.0, 20.0, 20.0], None, budget.clone()).unwrap();
         let huge_line = b
@@ -606,5 +607,90 @@ mod tests {
         let mut backend = CpuTinySkiaBackend::new(&NoAssets, budget);
         let result = replay(&mut backend, &dl, 1, false);
         assert!(matches!(result, Err(DesignError::LimitExceeded { .. })));
+    }
+
+    #[test]
+    fn dashed_svg_hairline_f32_dash_count_overflow_returns_limit_exceeded_under_default_budget() {
+        let budget = RequestMemoryBudget::new(64 * 1024 * 1024);
+        let mut b = DisplayListBuilder::new([0.0, 0.0, 20.0, 20.0], None, budget.clone()).unwrap();
+        let normal_line = b
+            .push_path(PathData {
+                verbs: vec![PathVerb::MoveTo, PathVerb::LineTo],
+                points: vec![[0.0, 8.0], [1000.0, 8.0]],
+                bounds: [0.0, 8.0, 1000.0, 8.0],
+            })
+            .expect("normal_line");
+        cmd(
+            &mut b,
+            PaintCmd::StrokePath {
+                path: normal_line,
+                fill_rule: PathFillRule::NonZero,
+                transform: Transform2D::identity(),
+                node_size: [20.0, 20.0],
+                stroke: StrokeSpec {
+                    weight: 0.5,
+                    align: StrokeAlign::Center,
+                    cap: StrokeCap::None,
+                    join: StrokeJoin::Miter,
+                    miter_limit: 4.0,
+                    // Safe coordinates, tiny f32 period -> f32 dash_count overflows to +inf.
+                    dash_pattern: vec![1.0e-37, 1.0e-37],
+                    dash_offset: 0.0,
+                    dashed_rrect: None,
+                    open_shape: false,
+                    svg_hairline_compat: true,
+                },
+                paint: RED,
+                blend_mode: BlendMode::Normal,
+                opacity: 1.0,
+            },
+        );
+        let dl = b.finish();
+        let mut backend = CpuTinySkiaBackend::new(&NoAssets, budget);
+        let result = replay(&mut backend, &dl, 1, false);
+        assert!(matches!(result, Err(DesignError::LimitExceeded { .. })));
+    }
+
+    #[test]
+    fn dashed_svg_hairline_subpixel_quadratic_in_dash_gap_is_noop_and_keeps_siblings() {
+        let (dl, budget) = list(|b| {
+            // M4 4 Q4.3 4.3 4 4: control polygon > 0.5px tolerance, flattened length == 0.
+            let subpixel_quad = b
+                .push_path(PathData {
+                    verbs: vec![PathVerb::MoveTo, PathVerb::QuadTo],
+                    points: vec![[4.0, 4.0], [4.3, 4.3], [4.0, 4.0]],
+                    bounds: [4.0, 4.0, 4.3, 4.3],
+                })
+                .expect("subpixel_quad");
+            cmd(
+                b,
+                PaintCmd::StrokePath {
+                    path: subpixel_quad,
+                    fill_rule: PathFillRule::NonZero,
+                    transform: Transform2D::identity(),
+                    node_size: [20.0, 20.0],
+                    stroke: StrokeSpec {
+                        weight: 0.5,
+                        align: StrokeAlign::Center,
+                        cap: StrokeCap::None,
+                        join: StrokeJoin::Miter,
+                        miter_limit: 4.0,
+                        dash_pattern: vec![2.0, 20.0],
+                        dash_offset: 5.0,
+                        dashed_rrect: None,
+                        open_shape: false,
+                        svg_hairline_compat: true,
+                    },
+                    paint: RED,
+                    blend_mode: BlendMode::Normal,
+                    opacity: 1.0,
+                },
+            );
+            let neighbor = rect(b, 10.0, 10.0, 4.0, 4.0);
+            fill(b, neighbor);
+        });
+        let out = render(&dl, &budget, false);
+        assert_eq!(rgba(&out, 4, 4), [0; 4]);
+        assert_eq!(rgba(&out, 11, 11), [255, 0, 0, 255]);
     }
 }

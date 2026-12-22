@@ -10,15 +10,15 @@ use self::coverage::{
     stroke_coverage,
 };
 use self::encode::{Cover, CoverInputs, Fan, PixelRect, bind, msaa_texels, view, white_uniform};
-use self::paint::{ReadyPaint, fetch_image, rect_path, resolve_paint};
+use self::paint::{ReadyPaint, fetch_image, gradient_stop_reads, rect_path, resolve_paint};
 use super::device::PooledTexture;
-use super::flatten::FlattenedPath;
+use super::flatten::{FlattenedPath, WindingRoute};
 use super::pack::{
     PAINT_BLEND_SHIFT, PAINT_FLAG_MASK, PAINT_FLAG_NEAREST, PAINT_KIND_IMAGE, PaintUniform,
     blend_mode_id,
 };
 use super::replay::path_data;
-use super::replay_state::{ActiveClip, GpuCost, GpuReplaySession, stroke_res_scale};
+use super::replay_state::{ActiveClip, GpuCost, GpuReplaySession, fan_cost, stroke_res_scale};
 use crate::error::DesignResult;
 use crate::ir::{BlendMode, CapabilityDiagnostic, StrokeAlign, Transform2D};
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
@@ -32,6 +32,8 @@ use crate::raster::{push_diagnostic_dedup_into, transform2d_to_skia};
 
 mod coverage;
 mod encode;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod gradient_tests;
 mod paint;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
@@ -121,6 +123,53 @@ fn paint_shape(
     })
 }
 
+/// Worst-case stop reads of a cover of `size`: per sample when the shader takes `sample_index`,
+/// else per pixel, where both triangles of the quad shade its diagonal.
+fn gradient_cost(stop_count: u32, size: [u32; 2], per_sample: bool) -> GpuCost {
+    let [width, height] = size.map(u64::from);
+    let fragments = if per_sample {
+        msaa_texels(size)
+    } else {
+        (width * height).saturating_add(width + height)
+    };
+    GpuCost::new(0, gradient_stop_reads(stop_count).saturating_mul(fragments))
+}
+
+/// Worst-case texture/storage reads of a cover of `size`: gradient stop probes, image taps,
+/// custom-blend backdrop loads, and high-winding buffer loads.
+fn cover_read_cost(
+    uniform: &PaintUniform,
+    size: [u32; 2],
+    blends: bool,
+    high_winding: bool,
+) -> GpuCost {
+    let per_sample = blends || high_winding;
+    let [width, height] = size.map(u64::from);
+    let fragments = if per_sample {
+        msaa_texels(size)
+    } else {
+        (width * height).saturating_add(width + height)
+    };
+    let gradient_reads = gradient_cost(uniform.stop_count, size, per_sample).texels;
+    let image_reads = if uniform.paint_kind == PAINT_KIND_IMAGE {
+        let taps = if uniform.flags & PAINT_FLAG_NEAREST != 0 {
+            1
+        } else {
+            4
+        };
+        fragments.saturating_mul(taps)
+    } else {
+        0
+    };
+    let backdrop_reads = if blends { msaa_texels(size) } else { 0 };
+    let winding_reads = if high_winding { msaa_texels(size) } else { 0 };
+    let total = gradient_reads
+        .saturating_add(image_reads)
+        .saturating_add(backdrop_reads)
+        .saturating_add(winding_reads);
+    GpuCost::new(0, total)
+}
+
 fn cover_shape(
     session: &mut GpuReplaySession<'_>,
     shape: Shape<'_>,
@@ -128,7 +177,6 @@ fn cover_shape(
     paint: &ReadyPaint,
     blend_mode: BlendMode,
 ) -> DesignResult<()> {
-    session.ensure_clips_synced()?;
     let size = session.current_frame()?.size;
     let mut uniform = paint.uniform;
     uniform.viewport_size = size.map(|side| side as f32);
@@ -136,17 +184,21 @@ fn cover_shape(
     if blends {
         uniform.flags |= blend_mode_id(blend_mode) << PAINT_BLEND_SHIFT;
     }
-    let (flat, mask) = match shape {
+    let (flat, mask, cost) = match shape {
         Shape::Path(flat) => {
-            session.charge_flattened_draw(flat, 1)?;
-            (Some(flat), None)
+            let cost = fan_cost(flat, size).plus(GpuCost::new(1, 0));
+            (Some(flat), None, cost)
         }
         Shape::Mask { texture, .. } => {
-            session.charge(GpuCost::new(1, msaa_texels(area.size())))?;
             uniform.flags |= PAINT_FLAG_MASK;
-            (None, Some(texture))
+            let cost = GpuCost::new(1, msaa_texels(area.size()));
+            (None, Some(texture), cost)
         }
     };
+    let high_winding = flat.is_some_and(|flat| flat.route != WindingRoute::Stencil8);
+    let covered = area.intersect(PixelRect::of_frame(size)).size();
+    session.charge(cost.plus(cover_read_cost(&uniform, covered, blends, high_winding)))?;
+    session.ensure_clips_synced()?;
 
     let uniform = session.upload_paint_uniform(&uniform)?;
     let quad = session.upload_vertices(&area.quad())?;

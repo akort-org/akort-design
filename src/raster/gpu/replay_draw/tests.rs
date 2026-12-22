@@ -24,8 +24,8 @@ use crate::traits::AssetLookup;
 
 use PathFillRule::{EvenOdd, NonZero};
 
-const MIB: usize = 1024 * 1024;
-const FRAME: [u32; 2] = [40, 24];
+pub(super) const MIB: usize = 1024 * 1024;
+pub(super) const FRAME: [u32; 2] = [40, 24];
 /// Rounding of 8-bit blending and of gradients; wrong coverage is off by far more.
 const TOLERANCE: u8 = 3;
 const BACKDROP: ColorRgba = rgba(0.2, 0.7, 0.9, 1.0);
@@ -34,9 +34,9 @@ const FULL: [f32; 4] = [0.0, 0.0, 40.0, 24.0];
 /// Both contours wind the same way, so only the even-odd rule leaves a hole.
 const RING: [[f32; 4]; 2] = [[4.0, 4.0, 32.0, 16.0], [10.0, 8.0, 12.0, 6.0]];
 /// Winds to 0 modulo 256 on the `R16Float` route and on the chunked `Rg16Float` route.
-const HIGH_WINDINGS: [usize; 2] = [256, 1280];
+pub(super) const HIGH_WINDINGS: [usize; 2] = [256, 1280];
 
-const fn rgba(r: f32, g: f32, b: f32, a: f32) -> ColorRgba {
+pub(super) const fn rgba(r: f32, g: f32, b: f32, a: f32) -> ColorRgba {
     ColorRgba { r, g, b, a }
 }
 
@@ -59,15 +59,15 @@ fn png() -> Vec<u8> {
     out.into_inner()
 }
 
-struct Gpu {
-    ctx: GpuContext,
-    pipes: GpuPipelines,
-    pool: TexturePool,
-    images: GpuImageCache,
+pub(super) struct Gpu {
+    pub(super) ctx: GpuContext,
+    pub(super) pipes: GpuPipelines,
+    pub(super) pool: TexturePool,
+    pub(super) images: GpuImageCache,
 }
 
 impl Gpu {
-    fn open(test: &str) -> Option<Self> {
+    pub(super) fn open(test: &str) -> Option<Self> {
         let ctx = gpu_or_skip(test)?;
         Some(Self {
             pipes: GpuPipelines::new(&ctx.device),
@@ -79,7 +79,11 @@ impl Gpu {
 }
 
 /// Asserts that both backends paint and diagnose `build` alike, and that it paints something.
-fn assert_parity(gpu: &mut Option<Gpu>, name: &str, build: impl FnOnce(&mut DisplayListBuilder)) {
+pub(super) fn assert_parity(
+    gpu: &mut Option<Gpu>,
+    name: &str,
+    build: impl FnOnce(&mut DisplayListBuilder),
+) {
     let budget = RequestMemoryBudget::new(64 * MIB);
     let mut builder = DisplayListBuilder::new([0.0; 4], None, budget.clone()).unwrap();
     build(&mut builder);
@@ -164,7 +168,7 @@ fn translation(x: f32, y: f32) -> Transform2D {
     ts
 }
 
-fn push_rects<'r>(
+pub(super) fn push_rects<'r>(
     b: &mut DisplayListBuilder,
     rects: impl IntoIterator<Item = &'r [f32; 4]>,
 ) -> PathId {
@@ -278,7 +282,11 @@ fn windings_that_wrap_the_stencil_stay_filled() {
     }
 }
 
-fn push_boolean(b: &mut DisplayListBuilder, op: BooleanOp, paths: &[PathId]) -> BooleanId {
+pub(super) fn push_boolean(
+    b: &mut DisplayListBuilder,
+    op: BooleanOp,
+    paths: &[PathId],
+) -> BooleanId {
     let leaf = |path: &PathId| BooleanExpr::Leaf {
         path: *path,
         fill_rule: NonZero,

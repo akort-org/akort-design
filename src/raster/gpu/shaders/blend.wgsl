@@ -108,8 +108,11 @@ fn is_before_stop(t: f32, stop: u32, upper_tie: bool) -> bool {
     return t < pos || (t == pos && !upper_tie);
 }
 
-// `upper_tie`: tiny-skia linear/radial take the later hard stop; t stays unclamped for stops at 0.
-fn sample_stops(t: f32, upper_tie: bool, opacity: f32) -> vec4<f32> {
+// `upper_tie`: tiny-skia linear/radial take the later hard stop; their t stays unclamped for stops at 0.
+fn sample_stops(raw_t: f32, upper_tie: bool, opacity: f32) -> vec4<f32> {
+    // Angular/diamond clamp like the CPU, which takes the first of several stops at 1 beyond them.
+    let t = select(clamp(raw_t, 0.0, 1.0), raw_t, upper_tie);
+    // `gradient_stop_reads` in replay_draw/paint.rs charges every read of `stops` below.
     let first = u.kind_params.y;
     let count = u.kind_params.z;
     if (count == 0u) {
@@ -125,11 +128,16 @@ fn sample_stops(t: f32, upper_tie: bool, opacity: f32) -> vec4<f32> {
             lo = last;
             hi = last;
         } else {
-            hi = first + 1u;
-            while (hi < last && !is_before_stop(t, hi, upper_tie)) {
-                hi = hi + 1u;
+            // `t` is never before stop `lo` but before stop `hi`; halving ends within 32 steps.
+            hi = last;
+            while (hi - lo > 1u) {
+                let mid = lo + (hi - lo) / 2u;
+                if (is_before_stop(t, mid, upper_tie)) {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
             }
-            lo = hi - 1u;
             let p0 = stops[lo].pos_and_pad.x;
             let span = stops[hi].pos_and_pad.x - p0;
             if (span > 1e-6) {

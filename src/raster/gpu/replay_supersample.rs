@@ -410,7 +410,7 @@ mod tests {
                 blend_mode: BlendMode::Normal,
                 layer_blur_radius: Some(30.0),
                 bg_blurs: Vec::new(),
-                bounds_hint: None,
+                bounds_hint: Some([0.0, 0.0, 1000.0, 700.0]),
             })
             .unwrap();
             b.push_cmd(fill(path)).unwrap();

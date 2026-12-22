@@ -701,7 +701,6 @@ impl WasmGpuRenderer {
             flags: 0,
         }
         .write(&mut params)?;
-        queue.write_buffer(self.present_params.buffer(), 0, params.as_slice());
 
         // Configuring every frame also repairs a canvas that the page resized in between.
         self.surface.configure(
@@ -772,7 +771,9 @@ impl WasmGpuRenderer {
             pass.set_bind_group(1, &textures, &[]);
             pass.draw(0..3, 0..1);
         }
-        queue.submit([encoder.finish()]);
+        // Nothing can fail between the write and its submission, so writes never pile up.
+        queue.write_buffer(self.present_params.buffer(), 0, params.as_slice());
+        self.ctx.submit([encoder.finish()]);
         queue.present(canvas);
         Ok(())
     }

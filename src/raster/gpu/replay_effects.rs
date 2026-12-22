@@ -1,14 +1,17 @@
 //! Layers, masks, shadows and blurs; each function charges its work, acquires and uploads before opening a pass, and syncs the target frame's clips before compositing.
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod accounting_tests;
 mod passes;
 
 use std::sync::Arc;
 
+pub(super) use passes::blur_reach;
 pub use passes::run_exact_or_pyramid_blur;
 use passes::{
-    MIN_SIGMA, Region, add_blurred_delta, blur_reach, composite_image, composite_pass,
-    copy_resolved, inner_shadow_region, inverted_mask, layer_region, lerp_into_path,
-    overwrite_region, region_uniform, spread_mask, view_of,
+    MIN_SIGMA, Region, add_blurred_delta, composite_image, composite_pass, copy_resolved,
+    inner_shadow_region, inverted_mask, layer_region, lerp_into_path, overwrite_region,
+    region_uniform, spread_mask, view_of,
 };
 
 use super::device::{PoolTextureFormat, PooledTexture};
@@ -100,6 +103,8 @@ pub struct IsolatedLayer<'c> {
     pub layer_blur_radius: Option<f32>,
     pub bg_blurs: &'c [BgBlurSpec],
     pub bounds_hint: Option<[f32; 4]>,
+    /// Otherwise an off-canvas layer is replayed into one pixel, for the sake of its diagnostics.
+    pub skip_off_canvas: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -167,8 +172,10 @@ pub fn push_isolated_layer(
     let sigma = clamp_effect_sigma(radius, session.eff_scale);
     // The lerp over a blurred backdrop reads layer and target texels alike, so it needs the whole frame.
     let bounds = layer.bounds_hint.filter(|_| layer.bg_blurs.is_empty());
-    let Some(region) = layer_region(session, bounds, 2 + blur_reach(sigma))? else {
-        return Ok(false);
+    let region = match layer_region(session, bounds, 2 + blur_reach(sigma))? {
+        Some(region) => region,
+        None if layer.skip_off_canvas => return Ok(false),
+        None => Region::full([1; 2]),
     };
     push_layer_frame(session, region)?;
     layers.open.push(Layer::Isolated {

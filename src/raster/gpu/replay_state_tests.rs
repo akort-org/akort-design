@@ -6,7 +6,9 @@ use super::flatten::{FlattenedPath, FrameFlattenTracker, WindingRoute, flatten_p
 use super::images::GpuImageCache;
 use super::pack::{ByteWriter, PAINT_KIND_SOLID, PaintUniform, PosVertex, Stop};
 use super::pipelines::GpuPipelines;
-use super::readback::{ensure_healthy, gpu_or_skip, readback_texture_rgba_blocking};
+use super::readback::{
+    ensure_healthy, gpu_or_skip, readback_texture_rgba_blocking, wait_for_submission,
+};
 use super::replay_state::*;
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
@@ -17,10 +19,10 @@ use crate::raster::display_list::{PathData, PathFillRule, PathVerb, StrokeSpec};
 use crate::raster::transform2d_to_skia;
 use crate::traits::AssetLookup;
 
-const MIB: usize = 1024 * 1024;
-const SIZE: [u32; 2] = [37, 6];
+pub(super) const MIB: usize = 1024 * 1024;
+pub(super) const SIZE: [u32; 2] = [37, 6];
 const SAMPLES: u64 = 4 * 37 * 6;
-const BLACK: wgpu::Color = wgpu::Color::TRANSPARENT;
+pub(super) const BLACK: wgpu::Color = wgpu::Color::TRANSPARENT;
 
 struct NoAssets;
 
@@ -30,17 +32,17 @@ impl AssetLookup for NoAssets {
     }
 }
 
-struct Rig {
-    ctx: GpuContext,
+pub(super) struct Rig {
+    pub(super) ctx: GpuContext,
     pipes: GpuPipelines,
-    pool: TexturePool,
+    pub(super) pool: TexturePool,
     images: GpuImageCache,
-    budget: RequestMemoryBudget,
+    pub(super) budget: RequestMemoryBudget,
     diagnostics: Vec<CapabilityDiagnostic>,
 }
 
 impl Rig {
-    fn new(test: &str, host_bytes: usize) -> Option<Self> {
+    pub(super) fn new(test: &str, host_bytes: usize) -> Option<Self> {
         let ctx = gpu_or_skip(test)?;
         Some(Self {
             pipes: GpuPipelines::new(&ctx.device),
@@ -52,7 +54,7 @@ impl Rig {
         })
     }
 
-    fn session(&mut self) -> GpuReplaySession<'_> {
+    pub(super) fn session(&mut self) -> GpuReplaySession<'_> {
         GpuReplaySession::new(GpuReplayInputs {
             ctx: &self.ctx,
             pipes: &self.pipes,
@@ -69,7 +71,7 @@ impl Rig {
         .unwrap()
     }
 
-    fn charged(&self) -> (usize, u64) {
+    pub(super) fn charged(&self) -> (usize, u64) {
         (
             self.budget.current_bytes(),
             self.ctx.vram_budget().current_bytes(),
@@ -111,7 +113,7 @@ fn triangle() -> PathData {
     polygon(&[[1.0, 1.0], [9.0, 1.0], [1.0, 5.0]])
 }
 
-fn paint(opacity: f32) -> PaintUniform {
+pub(super) fn paint(opacity: f32) -> PaintUniform {
     PaintUniform {
         color: [1.0; 4],
         inv_ts: Transform2D::identity(),
@@ -177,9 +179,9 @@ fn high_winding_overhead_matches_each_route_and_saturates() {
         overhead(WindingRoute::HighWindingR16Float, 2048),
         GpuCost::new(0, SAMPLES)
     );
-    assert_eq!(overhead(chunked, 2049), GpuCost::new(5, 7 * SAMPLES));
-    assert_eq!(overhead(chunked, 3072), GpuCost::new(5, 7 * SAMPLES));
-    assert_eq!(overhead(chunked, 3073), GpuCost::new(7, 9 * SAMPLES));
+    assert_eq!(overhead(chunked, 2049), GpuCost::new(5, 10 * SAMPLES));
+    assert_eq!(overhead(chunked, 3072), GpuCost::new(5, 10 * SAMPLES));
+    assert_eq!(overhead(chunked, 3073), GpuCost::new(7, 13 * SAMPLES));
 
     let huge = high_winding_overhead(chunked, usize::MAX, [u32::MAX; 2]);
     assert_eq!(huge.texels, u64::MAX);
@@ -438,6 +440,7 @@ fn gpu_charges_last_until_retirement_and_follow_held_slices() {
     session.upload_paint_uniform(&paint(1.0)).unwrap();
     session.push_target_frame(SIZE, [0, 0], BLACK).unwrap();
     drop(session);
+    wait_for_submission(&rig.ctx, None).unwrap();
     rig.pool.trim();
     assert_eq!(rig.charged(), (0, 0), "an aborted session releases all");
     ensure_healthy(&rig.ctx).unwrap();

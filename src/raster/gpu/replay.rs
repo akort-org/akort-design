@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use super::device::{GpuContext, PooledTexture, TexturePool};
 use super::images::GpuImageCache;
+use super::layer_bounds::LayerBounds;
 use super::pipelines::GpuPipelines;
 use super::readback::readback_texture_rgba_async;
 #[cfg(not(target_arch = "wasm32"))]
@@ -108,6 +109,7 @@ pub struct GpuDisplayListReplayer<'a, 'd> {
     draw: DrawState,
     layers: LayerStack,
     dl: &'d DisplayList,
+    derived_bounds: LayerBounds,
     open_subtrees: Vec<usize>,
 }
 
@@ -120,12 +122,15 @@ impl<'a, 'd> GpuDisplayListReplayer<'a, 'd> {
     ) -> DesignResult<Self> {
         let size = inputs.target_size;
         let mut session = GpuReplaySession::new(inputs)?;
+        let (viewport_ts, eff_scale) = (session.viewport_ts, session.eff_scale);
+        let derived_bounds = LayerBounds::derive(dl, viewport_ts, eff_scale, size, session.budget)?;
         session.push_target_frame(size, [0, 0], clear_color(background))?;
         Ok(Self {
             session,
             draw: DrawState::default(),
             layers: LayerStack::default(),
             dl,
+            derived_bounds,
             open_subtrees: Vec::new(),
         })
     }
@@ -236,7 +241,9 @@ impl<'a, 'd> GpuDisplayListReplayer<'a, 'd> {
                     blend_mode: *blend_mode,
                     layer_blur_radius: *layer_blur_radius,
                     bg_blurs,
-                    bounds_hint: *bounds_hint,
+                    bounds_hint: bounds_hint.or_else(|| self.derived_bounds.get(idx)),
+                    // Like the CPU, which has no derived bounds and so reports what such layers lack.
+                    skip_off_canvas: bounds_hint.is_some(),
                 };
                 if !replay_effects::push_isolated_layer(session, layers, layer)? {
                     return index_after_layer(dl, idx);

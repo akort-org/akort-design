@@ -63,7 +63,9 @@ pub fn high_winding_overhead(route: WindingRoute, triangles: usize, size: [u32; 
         WindingRoute::HighWindingRg16FloatChunked => {
             let chunks = triangles.div_ceil(RG16_FLOAT_CHUNK_TRIANGLES).max(1) as u64;
             let doubled = chunks.saturating_mul(2);
-            let passes = doubled.saturating_add(1);
+            // Each chunk clears `single` (1) and its carry pass reads `single` + previous `total` (2),
+            // plus the initial `total` clear (1).
+            let passes = chunks.saturating_mul(3).saturating_add(1);
             GpuCost::new(doubled - 1, passes.saturating_mul(samples))
         }
     }
@@ -228,7 +230,7 @@ pub struct GpuReplayInputs<'a> {
     pub target_size: [u32; 2],
 }
 
-/// State shared by every replay lane; dropping it without [`Self::finish`] submits nothing more.
+/// State shared by every replay lane; dropping it without [`Self::finish`] discards the open commands.
 pub struct GpuReplaySession<'a> {
     pub ctx: &'a GpuContext,
     pub pipes: &'a GpuPipelines,
@@ -257,6 +259,7 @@ impl<'a> GpuReplaySession<'a> {
     /// Starts without a target frame; the dispatcher pushes the root one.
     pub fn new(inputs: GpuReplayInputs<'a>) -> DesignResult<Self> {
         ensure_healthy(inputs.ctx)?;
+        inputs.pool.begin_recording();
         Ok(Self {
             encoder: new_encoder(inputs.ctx),
             ctx: inputs.ctx,
@@ -599,7 +602,7 @@ impl<'a> GpuReplaySession<'a> {
     pub fn acquire_texture(&mut self, key: TextureKey) -> DesignResult<PooledTexture> {
         let needed = key.byte_size().unwrap_or(u64::MAX);
         let total = self.vram.current_bytes().saturating_add(needed);
-        // The pool evicts idle textures by itself, even those the open encoder still uses.
+        // The pool evicts only what the GPU is done with, so what this frame returned must retire first.
         if total > self.vram.limit_bytes() && self.pool.idle_count() > 0 {
             self.settle()?;
         }

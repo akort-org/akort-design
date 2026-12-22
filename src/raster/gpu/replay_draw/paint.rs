@@ -12,7 +12,7 @@ use crate::raster::display_list::{DisplayList, PathData, ResolvedPaint};
 use crate::raster::gpu::images::GpuImage;
 use crate::raster::gpu::pack::{
     PAINT_FLAG_IMAGE_FILTERS, PAINT_FLAG_NEAREST, PAINT_FLAG_REPEAT, PAINT_KIND_ANGULAR,
-    PAINT_KIND_DIAMOND, PAINT_KIND_IMAGE, PAINT_KIND_LINEAR, PAINT_KIND_RADIAL, PaintUniform, Stop,
+    PAINT_KIND_DIAMOND, PAINT_KIND_IMAGE, PAINT_KIND_LINEAR, PAINT_KIND_RADIAL, PaintUniform,
 };
 use crate::raster::gpu::replay_state::{GpuReplaySession, UploadSlice, internal};
 use crate::raster::transforms::skia_to_transform2d;
@@ -131,13 +131,24 @@ pub(super) fn resolve_paint(
     let Some(inverse) = transform2d_to_skia(paint.canvas_ts).invert() else {
         return Ok(None);
     };
-    let stops: Vec<Stop> = packed.iter().copied().map(Stop::from).collect();
-    paint.stops = Some(session.upload_stops(&stops)?);
+    paint.stops = Some(session.upload_stops(packed)?);
     paint.uniform.paint_kind = kind;
     paint.uniform.stop_count = range.len;
     paint.uniform.inv_ts = skia_to_transform2d(inverse);
     paint.uniform.paint_ts = *transform;
     Ok(Some(paint))
+}
+
+/// Most storage reads of one WGSL `sample_stops` call: both end tests, a probe per halving of `stop_count - 1`, two positions and two colors; a lone stop needs only the colors.
+pub(super) fn gradient_stop_reads(stop_count: u32) -> u64 {
+    match stop_count {
+        0 => 0,
+        1 => 2,
+        _ => {
+            let probes = u64::from(stop_count - 1).next_power_of_two().ilog2();
+            6 + u64::from(probes)
+        }
+    }
 }
 
 fn report_video_poster(session: &mut GpuReplaySession<'_>, node_id: &str, has_poster: bool) {

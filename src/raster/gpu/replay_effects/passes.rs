@@ -8,9 +8,10 @@ use super::super::device::{PoolTextureFormat, PooledTexture, TextureKey};
 use super::super::flatten::{FlattenedPath, RG16_FLOAT_CHUNK_TRIANGLES, WindingRoute};
 use super::super::pack::{
     BLUR_MODE_DELTA_EXACT, BLUR_MODE_DOWNSAMPLE, BLUR_MODE_EXACT, BLUR_MODE_UPSAMPLE, BlurUniform,
-    ByteWriter, COMPOSITE_MODE_BG_BLUR_LERP, COMPOSITE_MODE_BOOLEAN_COMBINE, CompositeUniform,
-    MORPH_OP_DILATE, MORPH_OP_ERODE, MorphUniform, PAINT_BLEND_SHIFT, PAINT_FLAG_NEAREST,
-    PAINT_KIND_IMAGE, PaintUniform, PosVertex, blend_mode_id,
+    ByteWriter, COMPOSITE_MODE_BG_BLUR_LERP, COMPOSITE_MODE_BOOLEAN_COMBINE,
+    COMPOSITE_MODE_SHADOW_TINT_KNOCKOUT, CompositeUniform, MORPH_OP_DILATE, MORPH_OP_ERODE,
+    MorphUniform, PAINT_BLEND_SHIFT, PAINT_FLAG_NEAREST, PAINT_KIND_IMAGE, PaintUniform, PosVertex,
+    blend_mode_id,
 };
 use super::super::pipelines::{MSAA_SAMPLES, paint_uniform_binding};
 use super::super::replay_state::{GpuCost, GpuReplaySession, UploadKind, UploadSlice, internal};
@@ -142,10 +143,10 @@ fn texel_count([width, height]: [u32; 2]) -> u64 {
     u64::from(width) * u64::from(height)
 }
 
-/// Cost of `draws` draws that each cover `size` pixels of the current frame.
-fn covers_cost(draws: u64, size: [u32; 2]) -> GpuCost {
+/// Cost of `draws` draws over `size` pixels of the current frame that together take `ops` texel operations per sample.
+fn covers_cost(draws: u64, ops: u64, size: [u32; 2]) -> GpuCost {
     let samples = texel_count(size).saturating_mul(u64::from(MSAA_SAMPLES));
-    GpuCost::new(draws, samples.saturating_mul(draws))
+    GpuCost::new(draws, samples.saturating_mul(ops))
 }
 
 fn to_f32(size: [u32; 2]) -> [f32; 2] {
@@ -351,13 +352,17 @@ pub(super) fn composite_pass(
     textures: [Option<&wgpu::TextureView>; 3],
 ) -> DesignResult<PooledTexture> {
     let samples = |slot: usize, reads: u32| textures[slot].map_or(0, |_| reads);
-    let taps = samples(0, 1) + samples(1, 1) + samples(2, MSAA_SAMPLES);
+    // The shadow shader loads its shape slot even when only a dummy is bound.
+    let second = samples(1, 1).max(u32::from(
+        uniform.mode == COMPOSITE_MODE_SHADOW_TINT_KNOCKOUT,
+    ));
+    let taps = samples(0, 1) + second + samples(2, MSAA_SAMPLES);
     let groups = composite_groups(session, uniform, textures)?;
     post_pass(session, pipeline, format, size, taps, &groups)
 }
 
 /// Kernel reach in pixels, rounded in f64 like the CPU's paddings and its pass-through kernel.
-pub(super) fn blur_reach(sigma: f32) -> u32 {
+pub(in crate::raster::gpu) fn blur_reach(sigma: f32) -> u32 {
     let reach = (f64::from(sigma) * 3.0).ceil();
     reach.clamp(0.0, f64::from(MAX_KERNEL_RADIUS)) as u32
 }
@@ -546,7 +551,8 @@ pub(super) fn add_blurred_delta(
         &pipes.blur_passthrough_delta_h_1x,
         PoolTextureFormat::Rgba16Sint,
     );
-    let delta = post_pass(session, pipeline, format, size, taps, &groups)?;
+    // Every horizontal tap reads both the layer and the snapshot.
+    let delta = post_pass(session, pipeline, format, size, 2 * taps, &groups)?;
 
     // The vertical entry point reads the effective opacity from the scale slot.
     let vertical = BlurUniform {
@@ -560,7 +566,7 @@ pub(super) fn add_blurred_delta(
         &pipes.blur_passthrough_delta_v_1x,
         PoolTextureFormat::Rgba8Unorm,
     );
-    post_pass(session, pipeline, format, size, taps, &groups)
+    post_pass(session, pipeline, format, size, taps + 1, &groups)
 }
 
 /// Dilates `R8Unorm` coverage by a positive and erodes it by a negative `spread`, first along x and then along y.
@@ -638,7 +644,9 @@ pub(super) fn overwrite_region(
 ) -> DesignResult<()> {
     let (pipes, target) = (session.pipes, session.current_frame()?.size);
     let clipped = session.has_active_clip();
-    session.charge(covers_cost(1 + u64::from(clipped), region.size()))?;
+    // Each sample loads the MSAA slot and the image.
+    let draws = 1 + u64::from(clipped);
+    session.charge(covers_cost(draws, 2 * draws, region.size()))?;
     // At opacity 1 the MSAA backdrop has weight 0, so its dummy never shows.
     let mode = COMPOSITE_MODE_BG_BLUR_LERP;
     let uniform = region_uniform(mode, region.origin(), region.size(), target);
@@ -764,8 +772,10 @@ pub(super) fn composite_image(
 ) -> DesignResult<()> {
     let (pipes, target) = (session.pipes, session.current_frame()?.size);
     let size = size_of_texture(image);
-    session.charge(covers_cost(2, size))?;
     let source_over = matches!(blend_mode, BlendMode::Normal | BlendMode::PassThrough);
+    // The stencil quad writes each sample; a custom blend then loads image and backdrop per sample.
+    let ops = if source_over { 2 } else { 3 };
+    session.charge(covers_cost(2, ops, size))?;
     let (covers, backdrop) = if source_over {
         (&pipes.cover_src_over_stencil_4x, None)
     } else {
@@ -822,7 +832,9 @@ pub(super) fn lerp_into_path(
     let (pipes, target) = (session.pipes, session.current_frame()?.size);
     let converts = flat.route != WindingRoute::Stencil8;
     session.charge_flattened_draw(flat, 0)?;
-    session.charge(covers_cost(1 + u64::from(converts), region.size()))?;
+    // Each sample of the lerp loads backdrop and blur, and the conversion loads the winding.
+    let draws = 1 + u64::from(converts);
+    session.charge(covers_cost(draws, draws + 1, region.size()))?;
     let backdrop = session.copy_backdrop_msaa()?;
     let paint = image_paint(target, [0; 2], target, 1.0, BlendMode::Normal);
     let fan = Fan::upload(session, flat.vertices(), &paint)?;

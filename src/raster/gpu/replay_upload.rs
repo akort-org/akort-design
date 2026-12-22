@@ -112,7 +112,7 @@ impl UploadArenas {
     }
 }
 
-/// Everything one finished submission used, kept charged until the GPU retires it.
+/// Everything a submission used or wrote, kept charged until the GPU retires it.
 #[derive(Debug)]
 struct RetiredBatch {
     _buffers: Vec<Arc<BudgetedBuffer>>,
@@ -194,11 +194,15 @@ impl GpuReplaySession<'_> {
     }
 
     /// Bind `binding` with stop start 0, or `chunk_binding` with `first_element(Stop::SIZE)`.
-    pub fn upload_stops(&mut self, stops: &[Stop]) -> DesignResult<UploadSlice> {
+    /// Converts each stop while writing it, so nothing but the charged writer grows with their number.
+    pub fn upload_stops<S>(&mut self, stops: &[S]) -> DesignResult<UploadSlice>
+    where
+        S: Copy + Into<Stop>,
+    {
         let bytes = stops.len().saturating_mul(Stop::SIZE);
         let align = self.default_alignment(UploadKind::Storage);
         self.upload_records(UploadKind::Storage, align, bytes, |writer| {
-            stops.iter().try_for_each(|stop| stop.write(writer))
+            stops.iter().try_for_each(|&stop| stop.into().write(writer))
         })
     }
 
@@ -260,7 +264,7 @@ impl GpuReplaySession<'_> {
             };
             push_diagnostic_dedup_into(self.diagnostics, diagnostic);
         }
-        // wgpu copies the bytes into its own staging memory while the writer is still alive.
+        // wgpu copies the bytes while the writer is alive, so for now there are two of them.
         let staging = self.with_reclaim(|s| s.budget.try_reserve(writer.len()))?;
         let slice = self.allocate(kind, size, align)?;
         let target = slice.buffer.buffer();
@@ -269,6 +273,7 @@ impl GpuReplaySession<'_> {
             .write_buffer(target, slice.offset, writer.as_slice());
         let (bytes, host_res) = writer.into_parts();
         drop((bytes, staging));
+        // Only wgpu's copy is left, and it lives until the submission that runs this write retires.
         self.retained_host_res.push(host_res);
         Ok(slice)
     }
@@ -340,7 +345,15 @@ impl GpuReplaySession<'_> {
     fn submit(&mut self) -> DesignResult<Option<wgpu::SubmissionIndex>> {
         ensure_healthy(self.ctx)?;
         let recorded = std::mem::replace(&mut self.encoder, new_encoder(self.ctx));
-        let submission = self.ctx.queue.submit([recorded.finish()]);
+        let submission = self.ctx.submit([recorded.finish()]);
+        self.pool.recording_submitted();
+        self.hold_retained();
+        ensure_healthy(self.ctx)?;
+        Ok(submission)
+    }
+
+    /// Hands what this session retains to the latest submission, which must include its writes.
+    fn hold_retained(&mut self) {
         self.arenas = UploadArenas::default();
         let batch = RetiredBatch {
             _buffers: split_retained(&mut self.retained_buffers),
@@ -348,8 +361,11 @@ impl GpuReplaySession<'_> {
             _images: split_retained(&mut self.retained_images),
         };
         hold_until_retired(self.ctx, batch);
-        ensure_healthy(self.ctx)?;
-        Ok(submission)
+    }
+
+    /// Every queue write retains its host charge until it is submitted.
+    fn has_unsubmitted_writes(&self) -> bool {
+        !self.retained_host_res.is_empty()
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -407,5 +423,21 @@ impl GpuReplaySession<'_> {
             Err(error) if is_reclaimable(&error) => Err(original),
             result => result,
         }
+    }
+}
+
+impl Drop for GpuReplaySession<'_> {
+    /// Submits the writes an aborted replay left in the queue, but never the commands it recorded.
+    fn drop(&mut self) {
+        self.target_stack.clear();
+        // Comes before the submission below, which none of the returned textures wait for.
+        self.pool.end_recording();
+        // A lost device runs nothing any more, so dropping the charges is all that is left.
+        if !self.has_unsubmitted_writes() || self.ctx.device_lost_reason().is_some() {
+            return;
+        }
+        self.ctx.submit([]);
+        // Any later submission or wait collects this; polling here could panic on a lost device.
+        self.hold_retained();
     }
 }

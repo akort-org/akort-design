@@ -1,18 +1,24 @@
 pub mod device;
 pub mod flatten;
 pub mod images;
+mod layer_bounds;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod layer_bounds_tests;
 pub mod pack;
 pub mod pipelines;
 pub mod readback;
 pub mod replay;
 pub mod replay_draw;
 pub mod replay_effects;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod replay_retire_tests;
 pub mod replay_state;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod replay_state_tests;
 mod replay_supersample;
 pub mod replay_upload;
 pub mod shaders;
+mod texture_pool;
 #[cfg(all(target_arch = "wasm32", feature = "wasm"))]
 pub mod wasm_canvas;
 

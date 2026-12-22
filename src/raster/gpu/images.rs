@@ -44,7 +44,7 @@ pub struct GpuImage {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
     diagnostics: Vec<CapabilityDiagnostic>,
-    _vram: VramReservation,
+    vram: Arc<VramReservation>,
 }
 
 impl GpuImage {
@@ -61,13 +61,24 @@ impl GpuImage {
     }
 }
 
+/// A cached value whose upload shares its charge for as long as it is in flight.
+trait Charged {
+    fn charge(&self) -> &Arc<VramReservation>;
+}
+
+impl Charged for GpuImage {
+    fn charge(&self) -> &Arc<VramReservation> {
+        &self.vram
+    }
+}
+
 #[derive(Debug)]
 struct LruEntry<T> {
     value: Arc<T>,
     last_used: u64,
 }
 
-/// GPU-independent LRU; entries still held by a caller are never evicted.
+/// GPU-independent LRU; entries still held by a caller or being uploaded are never evicted.
 #[derive(Debug)]
 struct ImageLru<T> {
     entries: BTreeMap<ImageKey, LruEntry<T>>,
@@ -75,7 +86,7 @@ struct ImageLru<T> {
     vram: GpuVramBudget,
 }
 
-impl<T> ImageLru<T> {
+impl<T: Charged> ImageLru<T> {
     fn new(vram: GpuVramBudget) -> Self {
         Self {
             entries: BTreeMap::new(),
@@ -111,7 +122,10 @@ impl<T> ImageLru<T> {
         let oldest = self
             .entries
             .iter()
-            .filter(|(_, entry)| Arc::strong_count(&entry.value) == 1)
+            .filter(|(_, entry)| {
+                Arc::strong_count(&entry.value) == 1
+                    && Arc::strong_count(T::charge(&entry.value)) == 1
+            })
             .min_by_key(|(_, entry)| entry.last_used)
             .map(|(key, _)| key.clone());
         oldest.is_some_and(|key| self.entries.remove(&key).is_some())
@@ -270,7 +284,7 @@ impl GpuImageCache {
         let layout = RowLayout::new(key.width, key.height)?;
         ensure_buffer_size(ctx, &layout)?;
         let host = StagingCharge::reserve_host(budget, &layout)?;
-        let texture_res = self.lru.reserve_evicting(layout.tight_bytes as u64)?;
+        let texture_res = Arc::new(self.lru.reserve_evicting(layout.tight_bytes as u64)?);
         let staging_res = self.lru.reserve_evicting(layout.staging_bytes)?;
         let charge = StagingCharge::new(host, staging_res);
 
@@ -318,10 +332,14 @@ impl GpuImageCache {
             texture.as_image_copy(),
             size,
         );
-        ctx.queue.submit([encoder.finish()]);
+        ctx.submit([encoder.finish()]);
         drop(staging);
-        // The callback owns the charge, so it outlives the copy even if this cache is dropped.
-        let in_flight = (charge, Arc::clone(&self.upload_token));
+        // The callback shares the charges, so they outlive the copy even if this cache is dropped.
+        let in_flight = (
+            charge,
+            Arc::clone(&texture_res),
+            Arc::clone(&self.upload_token),
+        );
         ctx.queue.on_submitted_work_done(move || drop(in_flight));
         ensure_healthy(ctx)?;
 
@@ -330,7 +348,7 @@ impl GpuImageCache {
             texture,
             view,
             diagnostics,
-            _vram: texture_res,
+            vram: texture_res,
         })
     }
 }
@@ -455,9 +473,17 @@ mod tests {
         ImageKey::Asset(name.to_owned())
     }
 
-    fn cached(lru: &mut ImageLru<VramReservation>, name: &str, bytes: u64) -> Arc<VramReservation> {
+    struct Uploaded(Arc<VramReservation>);
+
+    impl Charged for Uploaded {
+        fn charge(&self) -> &Arc<VramReservation> {
+            &self.0
+        }
+    }
+
+    fn cached(lru: &mut ImageLru<Uploaded>, name: &str, bytes: u64) -> Arc<Uploaded> {
         let reservation = lru.reserve_evicting(bytes).unwrap();
-        lru.insert(key(name), reservation)
+        lru.insert(key(name), Uploaded(Arc::new(reservation)))
     }
 
     #[test]
@@ -610,6 +636,20 @@ mod tests {
         drop(held);
         assert_eq!(lru.reserve_evicting(50).unwrap().bytes(), 50);
         assert_eq!(vram.current_bytes(), 0);
+    }
+
+    #[test]
+    fn eviction_skips_images_whose_upload_is_in_flight() {
+        let vram = GpuVramBudget::new(100);
+        let mut lru = ImageLru::new(vram.clone());
+        let in_flight = Arc::clone(&cached(&mut lru, "uploading", 60).0);
+        drop(cached(&mut lru, "idle", 30));
+        assert!(lru.reserve_evicting(50).is_err());
+        assert!(lru.get(&key("uploading")).is_some());
+        assert_eq!((lru.entries.len(), vram.current_bytes()), (1, 60));
+        drop(in_flight);
+        assert_eq!(lru.reserve_evicting(50).unwrap().bytes(), 50);
+        assert!(lru.entries.is_empty());
     }
 
     #[cfg(not(target_arch = "wasm32"))]

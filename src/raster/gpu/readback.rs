@@ -274,7 +274,7 @@ pub async fn readback_texture_rgba_async(
             depth_or_array_layers: 1,
         },
     );
-    let submission = ctx.queue.submit([encoder.finish()]);
+    let submission = ctx.submit([encoder.finish()]);
     // Keeps the charge alive when a timeout or a dropped future abandons the copy in flight.
     let in_flight = Arc::clone(&charge);
     ctx.queue.on_submitted_work_done(move || drop(in_flight));

@@ -1,0 +1,545 @@
+use tiny_skia::{
+    BlendMode as SkiaBlendMode, FillRule, FilterQuality, IntRect, Mask, Path, Pixmap, PixmapPaint,
+    PremultipliedColorU8, Transform,
+};
+
+use crate::error::{DesignError, DesignResult};
+use crate::ir::{BlendMode, ColorRgba};
+use crate::limits::{MAX_RENDER_EDGE, MAX_RENDER_PIXELS, MemoryReservation};
+use crate::raster::effects::{
+    clamp_effect_sigma, composite_effect_pixmap, scaled_effect_i64, tint_alpha_mask_into_pixmap,
+};
+use crate::raster::masks::intersect_mask_in_place;
+use crate::raster::paint;
+use crate::raster::surface::{lerp_premul_pixel, source_over_premul};
+
+use super::{BooleanCoverage, CpuTinySkiaBackend};
+
+const MAX_EFFECT_COORD_I64: i64 = 1_000_000;
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ShadowSpec {
+    pub(super) color: ColorRgba,
+    pub(super) offset: [f32; 2],
+    pub(super) radius: f32,
+    pub(super) spread: f32,
+    pub(super) blend_mode: BlendMode,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ShadowSource<'s> {
+    Path {
+        path: &'s Path,
+        fill_rule: FillRule,
+        transform: Transform,
+    },
+    Boolean(&'s BooleanCoverage),
+}
+
+impl ShadowSource<'_> {
+    fn check_surface(self, target: &Pixmap) -> DesignResult<()> {
+        let (cw, ch) = (target.width(), target.height());
+        if let Self::Boolean(BooleanCoverage { mask, .. }) = self
+            && (mask.width(), mask.height()) != (cw, ch)
+        {
+            return Err(DesignError::Internal(format!(
+                "boolean coverage does not match its {cw}x{ch} target surface"
+            )));
+        }
+        Ok(())
+    }
+
+    // Paths keep fractional offsets; boolean coverage moves by whole pixels.
+    fn pixel_offset(self, offset: [f32; 2], scale: f32) -> (f64, f64) {
+        let to_px = |v: f32| match self {
+            Self::Path { .. } => fractional_effect_offset(v, scale),
+            Self::Boolean(_) => scaled_effect_i64(v, scale, MAX_EFFECT_COORD_I64) as f64,
+        };
+        (to_px(offset[0]), to_px(offset[1]))
+    }
+
+    fn drop_region(self, offset: (f64, f64), pad: i64, cw: u32, ch: u32) -> Option<PixelRegion> {
+        let bounds = match self {
+            Self::Path {
+                path, transform, ..
+            } => canvas_path_bounds(path, transform)?,
+            Self::Boolean(coverage) => {
+                let (x0, y0, x1, y1) = coverage.bounds?;
+                [x0, y0, x1, y1].map(f64::from)
+            }
+        };
+        PixelRegion::around(bounds, offset, pad, cw, ch)
+    }
+
+    fn inner_region(self, cw: u32, ch: u32) -> Option<PixelRegion> {
+        match self {
+            Self::Path { .. } => self.drop_region((0.0, 0.0), 1, cw, ch),
+            Self::Boolean(coverage) => inner_coverage_region(coverage.bounds?, cw, ch),
+        }
+    }
+
+    fn rasterize_into(self, dst: &mut Mask, region: PixelRegion, offset: Option<(f64, f64)>) {
+        match self {
+            Self::Path {
+                path,
+                fill_rule,
+                transform,
+            } => {
+                let local_ts = match offset {
+                    Some((ox, oy)) => transform.post_translate(
+                        (ox - region.min_x as f64) as f32,
+                        (oy - region.min_y as f64) as f32,
+                    ),
+                    None => region.localize(transform),
+                };
+                dst.fill_path(path, fill_rule, true, local_ts);
+            }
+            Self::Boolean(coverage) => {
+                let (ox, oy) = offset.unwrap_or((0.0, 0.0));
+                copy_shifted_coverage(&coverage.mask, dst, region, (ox as i64, oy as i64));
+            }
+        }
+    }
+}
+
+pub(super) struct ResolvedBgBlur {
+    pub(super) path: Path,
+    pub(super) fill_rule: FillRule,
+    pub(super) transform: Transform,
+    pub(super) radius: f32,
+}
+
+#[derive(Clone, Copy)]
+struct PixelRegion {
+    min_x: i64,
+    min_y: i64,
+    max_x: i64,
+    max_y: i64,
+}
+
+impl PixelRegion {
+    fn non_empty(self) -> Option<Self> {
+        (self.min_x < self.max_x && self.min_y < self.max_y).then_some(self)
+    }
+
+    fn around(b: [f64; 4], (ox, oy): (f64, f64), pad: i64, cw: u32, ch: u32) -> Option<Self> {
+        Self {
+            min_x: ((b[0] + ox).floor().clamp(-1e9, 1e9) as i64 - pad).max(0),
+            min_y: ((b[1] + oy).floor().clamp(-1e9, 1e9) as i64 - pad).max(0),
+            max_x: ((b[2] + ox).ceil().clamp(-1e9, 1e9) as i64 + pad).min(i64::from(cw)),
+            max_y: ((b[3] + oy).ceil().clamp(-1e9, 1e9) as i64 + pad).min(i64::from(ch)),
+        }
+        .non_empty()
+    }
+
+    fn union(self, other: Self) -> Self {
+        Self {
+            min_x: self.min_x.min(other.min_x),
+            min_y: self.min_y.min(other.min_y),
+            max_x: self.max_x.max(other.max_x),
+            max_y: self.max_y.max(other.max_y),
+        }
+    }
+
+    fn width(self) -> u32 {
+        (self.max_x - self.min_x) as u32
+    }
+
+    fn height(self) -> u32 {
+        (self.max_y - self.min_y) as u32
+    }
+
+    fn origin(self) -> (i32, i32) {
+        (self.min_x as i32, self.min_y as i32)
+    }
+
+    fn localize(self, ts: Transform) -> Transform {
+        ts.post_translate(-(self.min_x as f32), -(self.min_y as f32))
+    }
+
+    fn int_rect(self) -> Option<IntRect> {
+        let (x, y) = self.origin();
+        IntRect::from_xywh(x, y, self.width(), self.height())
+    }
+
+    fn rgba_bytes(self) -> usize {
+        (self.width() as usize)
+            .checked_mul(self.height() as usize)
+            .and_then(|p| p.checked_mul(4))
+            .unwrap_or(usize::MAX)
+    }
+}
+
+impl CpuTinySkiaBackend<'_> {
+    pub(super) fn apply_drop_shadow(
+        &mut self,
+        target: &mut Pixmap,
+        clip: Option<&Mask>,
+        source: ShadowSource<'_>,
+        spec: ShadowSpec,
+        show_behind_node: bool,
+    ) -> DesignResult<()> {
+        source.check_surface(target)?;
+        let sigma = clamp_effect_sigma(spec.radius, self.eff_scale);
+        let spread_i64 = scaled_effect_i64(spec.spread, self.eff_scale, max_spread(target));
+        let pad = blur_pad_px(sigma) + spread_i64.saturating_abs() + 2;
+        let offset = source.pixel_offset(spec.offset, self.eff_scale);
+        let Some(region) = source.drop_region(offset, pad, target.width(), target.height()) else {
+            return Ok(());
+        };
+
+        let (mut shadow_mask, _sm_res) = self.alloc_region_mask(region)?;
+        source.rasterize_into(&mut shadow_mask, region, Some(offset));
+        self.spread_and_blur(&mut shadow_mask, spread_i64 as i32, sigma)?;
+
+        if !show_behind_node {
+            match source {
+                ShadowSource::Path { .. } => {
+                    let (mut node_mask, _nm_res) = self.alloc_region_mask(region)?;
+                    source.rasterize_into(&mut node_mask, region, None);
+                    knock_out_coverage(&mut shadow_mask, &node_mask, (0, 0));
+                }
+                ShadowSource::Boolean(coverage) => {
+                    let origin = (region.min_x as usize, region.min_y as usize);
+                    knock_out_coverage(&mut shadow_mask, &coverage.mask, origin);
+                }
+            }
+        }
+
+        self.tint_and_composite(target, clip, &shadow_mask, region.origin(), spec)
+    }
+
+    pub(super) fn apply_inner_shadow(
+        &mut self,
+        target: &mut Pixmap,
+        clip: Option<&Mask>,
+        source: ShadowSource<'_>,
+        spec: ShadowSpec,
+    ) -> DesignResult<()> {
+        source.check_surface(target)?;
+        let sigma = clamp_effect_sigma(spec.radius, self.eff_scale);
+        let spread_px = scaled_effect_i64(spec.spread, self.eff_scale, max_spread(target)) as i32;
+        let offset = source.pixel_offset(spec.offset, self.eff_scale);
+        let Some(region) = source.inner_region(target.width(), target.height()) else {
+            return Ok(());
+        };
+
+        let (mut shape_mask, _sm_res) = self.alloc_region_mask(region)?;
+        source.rasterize_into(&mut shape_mask, region, None);
+        let (mut inv_mask, _im_res) = self.alloc_region_mask(region)?;
+        source.rasterize_into(&mut inv_mask, region, Some(offset));
+        inv_mask.invert();
+
+        self.spread_and_blur(&mut inv_mask, spread_px, sigma)?;
+        intersect_mask_in_place(&mut inv_mask, &shape_mask);
+        self.tint_and_composite(target, clip, &inv_mask, region.origin(), spec)
+    }
+
+    fn alloc_region_mask(&mut self, r: PixelRegion) -> DesignResult<(Mask, MemoryReservation)> {
+        self.alloc_mask_evicting(r.width(), r.height())
+    }
+
+    fn spread_and_blur(&mut self, mask: &mut Mask, spread_px: i32, sigma: f32) -> DesignResult<()> {
+        let (rw, rh) = (mask.width(), mask.height());
+        if spread_px != 0 {
+            self.run_with_eviction_retry(|budget| {
+                paint::dilate_or_erode_alpha(mask.data_mut(), rw, rh, spread_px, budget)
+            })?;
+        }
+        if sigma > 0.05 {
+            self.run_with_eviction_retry(|budget| {
+                paint::gaussian_blur_alpha(mask.data_mut(), rw, rh, sigma, budget)
+            })?;
+        }
+        Ok(())
+    }
+
+    fn tint_and_composite(
+        &mut self,
+        target: &mut Pixmap,
+        clip: Option<&Mask>,
+        mask: &Mask,
+        (x, y): (i32, i32),
+        spec: ShadowSpec,
+    ) -> DesignResult<()> {
+        let (mut shadow_pix, _sp_res) = self.alloc_pixmap_evicting(mask.width(), mask.height())?;
+        tint_alpha_mask_into_pixmap(mask, spec.color, &mut shadow_pix);
+        composite_effect_pixmap(target, &shadow_pix, x, y, spec.blend_mode, clip);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn apply_background_blur(
+        &mut self,
+        target: &mut Pixmap,
+        clip: Option<&Mask>,
+        path: &Path,
+        fill_rule: FillRule,
+        transform: Transform,
+        radius: f32,
+        opacity: f32,
+    ) -> DesignResult<()> {
+        let opacity = opacity.clamp(0.0, 1.0);
+        if opacity <= 0.0 {
+            return Ok(());
+        }
+        let (cw, ch) = (target.width(), target.height());
+        let sigma = clamp_effect_sigma(radius, self.eff_scale);
+        let Some(region) = background_blur_region(path, transform, sigma, cw, ch) else {
+            return Ok(());
+        };
+        let Some(rect) = region.int_rect() else {
+            return Ok(());
+        };
+        let _backdrop_res = self.try_reserve_evicting(region.rgba_bytes())?;
+        let Some(mut backdrop) = target.clone_rect(rect) else {
+            return Ok(());
+        };
+        self.run_with_eviction_retry(|budget| {
+            paint::gaussian_blur_pixmap(&mut backdrop, sigma, budget)
+        })?;
+
+        let (mut shape_mask, _mask_res) = self.alloc_region_mask(region)?;
+        shape_mask.fill_path(path, fill_rule, true, region.localize(transform));
+
+        let dst_stride = cw as usize;
+        let src_stride = region.width() as usize;
+        let min_x = region.min_x as usize;
+        let min_y = region.min_y as usize;
+        let mask_data = shape_mask.data();
+        let clip_data = matching_clip_data(clip, cw, ch);
+        let src_pixels = backdrop.pixels();
+        let dst_pixels = target.pixels_mut();
+
+        for ly in 0..region.height() as usize {
+            let dst_row = (min_y + ly) * dst_stride;
+            let src_row = ly * src_stride;
+            for lx in 0..src_stride {
+                let mut cov = mask_data[src_row + lx];
+                if cov == 0 {
+                    continue;
+                }
+                let dst_idx = dst_row + min_x + lx;
+                if let Some(cd) = clip_data {
+                    cov = ((u16::from(cov) * u16::from(cd[dst_idx]) + 127) / 255) as u8;
+                    if cov == 0 {
+                        continue;
+                    }
+                }
+                let t = (f32::from(cov) / 255.0) * opacity;
+                let sp = src_pixels[src_row + lx];
+                let dp = dst_pixels[dst_idx];
+                let lerp_u8 = |d: u8, s: u8| -> u8 {
+                    (f32::from(d) * (1.0 - t) + f32::from(s) * t)
+                        .round()
+                        .clamp(0.0, 255.0) as u8
+                };
+                let na = lerp_u8(dp.alpha(), sp.alpha());
+                let nr = lerp_u8(dp.red(), sp.red()).min(na);
+                let ng = lerp_u8(dp.green(), sp.green()).min(na);
+                let nb = lerp_u8(dp.blue(), sp.blue()).min(na);
+                dst_pixels[dst_idx] = PremultipliedColorU8::from_rgba(nr, ng, nb, na)
+                    .unwrap_or(PremultipliedColorU8::TRANSPARENT);
+            }
+        }
+        Ok(())
+    }
+
+    fn blurred_backdrop(
+        &mut self,
+        target: &Pixmap,
+        blurs: &[ResolvedBgBlur],
+    ) -> DesignResult<Option<(PixelRegion, Pixmap, MemoryReservation)>> {
+        let (cw, ch) = (target.width(), target.height());
+        let Some(region) = blurs
+            .iter()
+            .filter_map(|blur| {
+                let sigma = clamp_effect_sigma(blur.radius, self.eff_scale);
+                background_blur_region(&blur.path, blur.transform, sigma, cw, ch)
+            })
+            .reduce(PixelRegion::union)
+        else {
+            return Ok(None);
+        };
+        let Some(rect) = region.int_rect() else {
+            return Ok(None);
+        };
+        let res = self.try_reserve_evicting(region.rgba_bytes())?;
+        let Some(mut pixmap) = target.clone_rect(rect) else {
+            return Ok(None);
+        };
+        for blur in blurs {
+            self.apply_background_blur(
+                &mut pixmap,
+                None,
+                &blur.path,
+                blur.fill_rule,
+                region.localize(blur.transform),
+                blur.radius,
+                1.0,
+            )?;
+        }
+        Ok(Some((region, pixmap, res)))
+    }
+
+    pub(super) fn composite_isolated_normal_with_bg_blur(
+        &mut self,
+        target: &mut Pixmap,
+        layer: &Pixmap,
+        blurs: &[ResolvedBgBlur],
+        opacity: f32,
+        clip: Option<&Mask>,
+    ) -> DesignResult<()> {
+        let Some((region, bg_sub, _bg_res)) = self.blurred_backdrop(target, blurs)? else {
+            let pp = PixmapPaint {
+                opacity,
+                blend_mode: SkiaBlendMode::SourceOver,
+                quality: FilterQuality::Nearest,
+            };
+            target.draw_pixmap(0, 0, layer.as_ref(), &pp, Transform::identity(), clip);
+            return Ok(());
+        };
+
+        let (cw, ch) = (target.width(), target.height());
+        let cw_usize = cw as usize;
+        let (bx, by) = (region.min_x as usize, region.min_y as usize);
+        let brw = region.width() as usize;
+        let (bx_end, by_end) = (bx + brw, by + region.height() as usize);
+        let clip_data = matching_clip_data(clip, cw, ch);
+        let bg_pixels = bg_sub.pixels();
+        let fg_pixels = layer.pixels();
+        let dst_pixels = target.pixels_mut();
+
+        for y in 0..ch as usize {
+            let row = y * cw_usize;
+            let in_bg_y = y >= by && y < by_end;
+            let bg_row = if in_bg_y { (y - by) * brw } else { 0 };
+            for x in 0..cw_usize {
+                let idx = row + x;
+                let fg_px = fg_pixels[idx];
+                let in_bg = in_bg_y && x >= bx && x < bx_end;
+                let dst_px = dst_pixels[idx];
+                let bg_px = if in_bg {
+                    bg_pixels[bg_row + (x - bx)]
+                } else {
+                    dst_px
+                };
+                if fg_px.alpha() == 0 && bg_px == dst_px {
+                    continue;
+                }
+                let eff_alpha = match clip_data {
+                    Some(cd) => {
+                        let cov = cd[idx];
+                        if cov == 0 {
+                            continue;
+                        }
+                        opacity * (f32::from(cov) / 255.0)
+                    }
+                    None => opacity,
+                };
+                if eff_alpha <= 0.0 {
+                    continue;
+                }
+                let full_out = source_over_premul(fg_px, bg_px);
+                dst_pixels[idx] = lerp_premul_pixel(dst_px, full_out, eff_alpha);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn max_spread(target: &Pixmap) -> i64 {
+    i64::from(target.width().max(target.height()).max(1))
+}
+
+fn blur_pad_px(sigma: f32) -> i64 {
+    (f64::from(sigma) * 3.0).ceil().clamp(0.0, 256.0) as i64
+}
+
+fn fractional_effect_offset(value: f32, scale: f32) -> f64 {
+    if value.is_finite() && scale.is_finite() {
+        (f64::from(value) * f64::from(scale))
+            .clamp(-(MAX_EFFECT_COORD_I64 as f64), MAX_EFFECT_COORD_I64 as f64)
+    } else {
+        0.0
+    }
+}
+
+fn matching_clip_data(clip: Option<&Mask>, cw: u32, ch: u32) -> Option<&[u8]> {
+    clip.filter(|m| m.width() == cw && m.height() == ch)
+        .map(Mask::data)
+}
+
+fn canvas_path_bounds(path: &Path, transform: Transform) -> Option<[f64; 4]> {
+    let b = path.clone().transform(transform)?.bounds();
+    Some([b.left(), b.top(), b.right(), b.bottom()].map(f64::from))
+}
+
+fn background_blur_region(
+    path: &Path,
+    transform: Transform,
+    sigma: f32,
+    cw: u32,
+    ch: u32,
+) -> Option<PixelRegion> {
+    if sigma <= 0.05 {
+        return None;
+    }
+    let bounds = canvas_path_bounds(path, transform)?;
+    PixelRegion::around(bounds, (0.0, 0.0), blur_pad_px(sigma) + 1, cw, ch)
+}
+
+// Keep a 1px virtual zero border so standalone shapes touching canvas edges still blur inward.
+fn inner_coverage_region(bounds: (i32, i32, i32, i32), cw: u32, ch: u32) -> Option<PixelRegion> {
+    let [bx0, by0, bx1, by1] = [bounds.0, bounds.1, bounds.2, bounds.3].map(i64::from);
+    let clamped = PixelRegion {
+        min_x: bx0.max(0),
+        min_y: by0.max(0),
+        max_x: bx1.min(i64::from(cw)),
+        max_y: by1.min(i64::from(ch)),
+    };
+    let mut region = clamped;
+    if (bx1 - bx0) + 2 <= i64::from(MAX_RENDER_EDGE) {
+        (region.min_x, region.max_x) = (bx0 - 1, bx1 + 1);
+    }
+    if (by1 - by0) + 2 <= i64::from(MAX_RENDER_EDGE) {
+        (region.min_y, region.max_y) = (by0 - 1, by1 + 1);
+    }
+    let region = region.non_empty()?;
+    if u64::from(region.width()).saturating_mul(u64::from(region.height())) > MAX_RENDER_PIXELS {
+        return clamped.non_empty();
+    }
+    Some(region)
+}
+
+fn knock_out_coverage(shadow: &mut Mask, node: &Mask, (x, y): (usize, usize)) {
+    let rw = shadow.width() as usize;
+    let node_rows = node.data().chunks_exact(node.width() as usize).skip(y);
+    for (dst_row, node_row) in shadow.data_mut().chunks_exact_mut(rw).zip(node_rows) {
+        for (sa, &na) in dst_row.iter_mut().zip(&node_row[x..]) {
+            *sa = ((u16::from(*sa) * u16::from(255 - na) + 127) / 255) as u8;
+        }
+    }
+}
+
+fn copy_shifted_coverage(src: &Mask, dst: &mut Mask, region: PixelRegion, offset: (i64, i64)) {
+    let src_stride = src.width() as usize;
+    let dst_stride = dst.width() as usize;
+    let shift_x = region.min_x - offset.0;
+    let shift_y = region.min_y - offset.1;
+    let y_start = (-shift_y).max(0);
+    let y_end = (i64::from(src.height()) - shift_y).min(i64::from(dst.height()));
+    let x_start = (-shift_x).max(0);
+    let x_end = (i64::from(src.width()) - shift_x).min(i64::from(dst.width()));
+    if x_start >= x_end {
+        return;
+    }
+    let len = (x_end - x_start) as usize;
+    let src_data = src.data();
+    let dst_data = dst.data_mut();
+    for dy in y_start..y_end {
+        let src_at = (shift_y + dy) as usize * src_stride + (shift_x + x_start) as usize;
+        let dst_at = dy as usize * dst_stride + x_start as usize;
+        dst_data[dst_at..dst_at + len].copy_from_slice(&src_data[src_at..src_at + len]);
+    }
+}

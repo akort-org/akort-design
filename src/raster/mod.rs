@@ -1,3 +1,4 @@
+pub(crate) mod cpu;
 pub mod display_list;
 pub mod paint;
 pub mod pixel_diff;
@@ -6,12 +7,9 @@ pub mod svg_export;
 mod effects;
 mod geometry;
 pub(crate) mod halo;
-mod images;
 mod masks;
-mod node_render;
 mod supersample;
 mod surface;
-mod text_render;
 mod transforms;
 
 pub use crate::ir::{RenderBackend, ResolvedRenderBackend, gpu_fallback_diag};
@@ -35,26 +33,17 @@ pub(crate) use transforms::{
     resolve_standalone_target, transform2d_to_skia,
 };
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
-
-use tiny_skia::{
-    BlendMode as SkiaBlendMode, FillRule, FilterQuality, Mask, Path, Pixmap, PixmapPaint, Transform,
-};
+use tiny_skia::FillRule;
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    AkDesignDocument, CapabilityDiagnostic, ColorRgba, FontFaceData, NodeId, NodeRecord,
-    OccurrenceId, PageMeta, Paint, PaintKind, PositionedGlyph, PreparedRenderData, ResolvedView,
-    RgbaImage, ShapedGlyphRun, ShapedText, Stroke, TextData, TextStyle, Transform2D,
-};
-use crate::kiwi::{
-    KiwiSchema, WireStoreReader, decode_binary_schema_with_limits, try_default_fig_schema,
+    AkDesignDocument, CapabilityDiagnostic, ColorRgba, NodeId, NodeRecord, OccurrenceId, PageMeta,
+    PaintKind, PositionedGlyph, PreparedRenderData, ResolvedView, RgbaImage, ShapedGlyphRun,
+    ShapedText, TextData, TextStyle, Transform2D,
 };
 use crate::layout::resolve_root_occurrence;
 use crate::limits::DesignLimits;
 use crate::traits::{AssetLookup, IconResolver, TextShaper};
-
-use images::{emit_unsupported_paint_diagnostic, paint_image_asset_hash};
 
 #[derive(Debug, Clone)]
 pub struct RasterOptions {
@@ -188,6 +177,22 @@ impl<'a> Rasterizer<'a> {
         self
     }
 
+    pub(crate) fn record_inputs(
+        &self,
+        budget: RequestMemoryBudget,
+    ) -> display_list::RecordInputs<'_> {
+        display_list::RecordInputs {
+            doc: self.doc,
+            resolved: self.resolved,
+            shaper: self.shaper,
+            icons: self.icons,
+            prepared: self.prepared,
+            cosmic_shaper: self.cosmic_shaper,
+            limits: self.limits,
+            budget,
+        }
+    }
+
     pub fn render_node(
         &self,
         node_id: &NodeId,
@@ -200,8 +205,8 @@ impl<'a> Rasterizer<'a> {
 
         let target = resolve_standalone_target(self.doc, self.resolved, node_id)
             .ok_or_else(|| DesignError::NotFound(format!("node `{node_id}` not found")))?;
-        let root_world_skia = transform2d_to_skia(target.root_world_ts);
         let root_occ = [(target.occ.occ_id.clone(), target.occ.source_id.clone())];
+        let (crop_x, crop_y, crop_w, crop_h) = target.crop_bounds;
         self.render_surface_with_banded_supersample(
             target.crop_bounds,
             opts.background,
@@ -209,16 +214,15 @@ impl<'a> Rasterizer<'a> {
             Some(&root_occ),
             backend_used,
             backend_diag,
-            |session, surface, viewport_ts| {
-                let override_world_ts = viewport_ts.pre_concat(root_world_skia);
-                session.render_occurrence(
-                    surface,
+            || {
+                display_list::record_node_display_list(
+                    self.record_inputs(opts.budget.clone()),
                     &target.occ.occ_id,
                     &target.occ.source_id,
-                    viewport_ts,
+                    target.root_world_ts,
                     target.parent_origin,
-                    Some(override_world_ts),
-                    None,
+                    [crop_x, crop_y, crop_w, crop_h],
+                    opts.background,
                 )
             },
         )
@@ -294,424 +298,28 @@ impl<'a> Rasterizer<'a> {
             })
             .collect();
 
+        let (crop_x, crop_y, crop_w, crop_h) = crop_bounds;
+        let background = opts.background.or(page.background);
         self.render_surface_with_banded_supersample(
             crop_bounds,
-            opts.background.or(page.background),
+            background,
             opts,
             Some(&ordered),
             backend_used,
             backend_diag,
-            |session, surface, viewport_ts| {
-                session.render_children_with_masks(surface, &ordered, viewport_ts, None, None)
+            || {
+                display_list::record_page_display_list(
+                    self.record_inputs(opts.budget.clone()),
+                    &ordered,
+                    [crop_x, crop_y, crop_w, crop_h],
+                    background,
+                )
             },
         )
     }
 }
 
-enum SessionWireSchema {
-    Static(&'static KiwiSchema),
-    Owned {
-        schema: KiwiSchema,
-        _reservation: MemoryReservation,
-    },
-}
-
-impl SessionWireSchema {
-    fn as_schema(&self) -> &KiwiSchema {
-        match self {
-            Self::Static(schema) => schema,
-            Self::Owned { schema, .. } => schema,
-        }
-    }
-}
-
-struct RenderSession<'a> {
-    rasterizer: &'a Rasterizer<'a>,
-    budget: RequestMemoryBudget,
-    scale: f32,
-    viewport_ts: Transform,
-    band_cull_active: bool,
-    band_cull_pad_px: f32,
-    retained_fonts: BTreeMap<String, (FontFaceData, MemoryReservation)>,
-    prepared_font_reservations: BTreeMap<String, MemoryReservation>,
-    decoded_images: BTreeMap<String, (Pixmap, MemoryReservation)>,
-    decoded_image_lru: VecDeque<String>,
-    decoded_images_total_bytes: usize,
-    wire_reader: Option<(SessionWireSchema, WireStoreReader)>,
-    lazy_invalidated_nodes: Option<BTreeSet<NodeId>>,
-    diagnostics: Vec<CapabilityDiagnostic>,
-}
-
-impl<'a> RenderSession<'a> {
-    fn new(
-        rasterizer: &'a Rasterizer<'a>,
-        budget: RequestMemoryBudget,
-        scale: f32,
-        viewport_ts: Transform,
-    ) -> Self {
-        let mut session = Self {
-            rasterizer,
-            budget,
-            scale,
-            viewport_ts,
-            band_cull_active: false,
-            band_cull_pad_px: 0.0,
-            retained_fonts: BTreeMap::new(),
-            prepared_font_reservations: BTreeMap::new(),
-            decoded_images: BTreeMap::new(),
-            decoded_image_lru: VecDeque::new(),
-            decoded_images_total_bytes: 0,
-            wire_reader: None,
-            lazy_invalidated_nodes: None,
-            diagnostics: Vec::new(),
-        };
-        session.extend_diagnostics_dedup(&rasterizer.resolved.diagnostics, None);
-        session
-    }
-
-    pub(super) fn push_diagnostic_dedup(&mut self, diag: CapabilityDiagnostic) {
-        push_diagnostic_dedup_into(&mut self.diagnostics, diag);
-    }
-
-    pub(super) fn extend_diagnostics_dedup(
-        &mut self,
-        diags: &[CapabilityDiagnostic],
-        fallback_node_id: Option<&str>,
-    ) {
-        for diag in diags {
-            let mut cloned = diag.clone();
-            if cloned.node_id.is_none() {
-                cloned.node_id = fallback_node_id.map(str::to_owned);
-            }
-            self.push_diagnostic_dedup(cloned);
-        }
-    }
-
-    pub(super) fn emit_raster_diag(&mut self, code: &str, node_id: &str, message: String) {
-        emit_raster_diag_into(&mut self.diagnostics, code, node_id, message);
-    }
-
-    pub(super) fn build_vector_path_for_node(
-        &mut self,
-        commands: &[String],
-        node_id: &str,
-    ) -> Option<Path> {
-        let (path, truncated) = geometry::build_vector_path_checked(commands);
-        if truncated {
-            self.emit_raster_diag(
-                "InvalidVectorPathTruncated",
-                node_id,
-                "vector path command failed to parse and was truncated".to_owned(),
-            );
-        }
-        path
-    }
-
-    pub(super) fn build_node_path_for_session(
-        &mut self,
-        node: &NodeRecord,
-        w: f32,
-        h: f32,
-    ) -> DesignResult<Option<Path>> {
-        let (path, truncated) = geometry::build_node_path_checked(node, w, h)?;
-        if truncated {
-            self.emit_raster_diag(
-                "InvalidVectorPathTruncated",
-                node.id.as_str(),
-                "vector path command failed to parse and was truncated".to_owned(),
-            );
-        }
-        Ok(path)
-    }
-
-    pub(super) fn preserved_invalidated_nodes(&mut self) -> &BTreeSet<NodeId> {
-        if let Some(prepared) = self.rasterizer.prepared {
-            return &prepared.invalidated_nodes;
-        }
-        let doc = self.rasterizer.doc;
-        self.lazy_invalidated_nodes.get_or_insert_with(|| {
-            if doc
-                .preserved
-                .as_deref()
-                .is_some_and(|p| !p.baseline_node_digests.is_empty())
-            {
-                crate::engine::cache::compute_invalidation_closure(doc, None, None)
-                    .invalidated_nodes
-            } else {
-                BTreeSet::new()
-            }
-        })
-    }
-
-    pub(super) fn ensure_wire_reader(
-        &mut self,
-    ) -> DesignResult<Option<(&WireStoreReader, &KiwiSchema)>> {
-        if self.wire_reader.is_none() {
-            let Some(preserved) = self.rasterizer.doc.preserved.as_deref() else {
-                return Ok(None);
-            };
-            if preserved.wire_store.is_empty() {
-                return Ok(None);
-            }
-            let limits = self.rasterizer.limits;
-            let (schema, reader) = self.run_with_image_eviction_retry(|budget| {
-                let schema = if preserved.schema_blob.is_empty() {
-                    SessionWireSchema::Static(try_default_fig_schema()?)
-                } else {
-                    let (schema, reservation) =
-                        decode_binary_schema_with_limits(&preserved.schema_blob, budget, &limits)?;
-                    SessionWireSchema::Owned {
-                        schema,
-                        _reservation: reservation,
-                    }
-                };
-                let reader = WireStoreReader::open(
-                    schema.as_schema(),
-                    &preserved.wire_store,
-                    budget,
-                    &limits,
-                )?;
-                Ok((schema, reader))
-            })?;
-            self.wire_reader = Some((schema, reader));
-        }
-        Ok(self
-            .wire_reader
-            .as_ref()
-            .map(|(schema, reader)| (reader, schema.as_schema())))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn dispatch_paint_fill(
-        &mut self,
-        target: &mut Pixmap,
-        path: &Path,
-        fill_rule: FillRule,
-        transform: Transform,
-        node_w: f32,
-        node_h: f32,
-        clip_mask: Option<&Mask>,
-        paint: &Paint,
-        node_id: &str,
-    ) -> DesignResult<()> {
-        if !paint.visible || paint.opacity <= 0.0 {
-            return Ok(());
-        }
-        let asset_hash = paint_image_asset_hash(paint);
-        if let Some(hash) = asset_hash {
-            self.ensure_image_decoded(hash, node_id)?;
-        }
-        let needed_scratch = match &paint.kind {
-            PaintKind::Image {
-                scale_mode,
-                filters,
-                ..
-            } => {
-                let img_bytes = asset_hash
-                    .and_then(|h| self.decoded_images.get(h))
-                    .map_or(0, |(_, r)| r.bytes());
-                let filter_bytes = if filters.is_some() { img_bytes } else { 0 };
-                let fit_bytes = if *scale_mode == crate::ir::ImageScaleMode::Fit {
-                    (target.width() as usize).saturating_mul(target.height() as usize)
-                } else {
-                    0
-                };
-                filter_bytes.saturating_add(fit_bytes)
-            }
-            PaintKind::GradientAngular { .. } | PaintKind::GradientDiamond { .. } => {
-                (target.width() as usize)
-                    .saturating_mul(target.height() as usize)
-                    .saturating_mul(5)
-            }
-            _ if paint::is_custom_blend_mode(paint.blend_mode) => target.data().len(),
-            _ => 0,
-        };
-        if needed_scratch > 0 && self.budget.remaining_bytes() < needed_scratch {
-            self.evict_decoded_images_until(needed_scratch, None, asset_hash);
-        }
-        let img_ref = asset_hash.and_then(|h| self.decoded_images.get(h).map(|(p, _)| p));
-        if matches!(paint.kind, PaintKind::Video { .. }) && img_ref.is_none() {
-            self.diagnostics.push(CapabilityDiagnostic {
-                code: "UnsupportedPaintDiagnostic".to_owned(),
-                node_id: Some(node_id.to_owned()),
-                message: "video paint has no decodable poster; skipped".to_owned(),
-            });
-            return Ok(());
-        }
-        let mut fill_target = paint::FillTarget {
-            pixmap: target,
-            path,
-            fill_rule,
-            transform,
-            node_w,
-            node_h,
-            clip_mask,
-            budget: &self.budget,
-        };
-        paint::paint_fill(
-            &mut fill_target,
-            paint,
-            node_id,
-            img_ref,
-            &mut self.diagnostics,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn dispatch_paint_stroke(
-        &mut self,
-        target: &mut Pixmap,
-        path: &Path,
-        fill_rule: FillRule,
-        transform: Transform,
-        node_w: f32,
-        node_h: f32,
-        clip_mask: Option<&Mask>,
-        node: &NodeRecord,
-        stroke: &Stroke,
-    ) -> DesignResult<()> {
-        if !stroke.paint.visible || stroke.paint.opacity <= 0.0 {
-            return Ok(());
-        }
-        let has_per_side = node.stroke_weights.is_some_and(|sw| {
-            let eps = 1e-4;
-            (sw.top - stroke.weight).abs() > eps
-                || (sw.right - stroke.weight).abs() > eps
-                || (sw.bottom - stroke.weight).abs() > eps
-                || (sw.left - stroke.weight).abs() > eps
-        });
-        if stroke.weight <= 0.0 && !has_per_side {
-            emit_unsupported_paint_diagnostic(
-                &stroke.paint,
-                node.id.as_str(),
-                false,
-                &mut self.diagnostics,
-            );
-            return Ok(());
-        }
-        let asset_hash = paint_image_asset_hash(&stroke.paint);
-        if let Some(hash) = asset_hash {
-            self.ensure_image_decoded(hash, node.id.as_str())?;
-        }
-        let mask_scratch = (target.width() as usize).saturating_mul(target.height() as usize);
-        if self.budget.remaining_bytes() < mask_scratch {
-            self.evict_decoded_images_until(mask_scratch, None, asset_hash);
-        }
-        let img_ref = asset_hash.and_then(|h| self.decoded_images.get(h).map(|(p, _)| p));
-        if matches!(stroke.paint.kind, PaintKind::Video { .. }) && img_ref.is_none() {
-            self.diagnostics.push(CapabilityDiagnostic {
-                code: "UnsupportedPaintDiagnostic".to_owned(),
-                node_id: Some(node.id.as_str().to_owned()),
-                message: "video paint has no decodable poster; skipped".to_owned(),
-            });
-            return Ok(());
-        }
-        let mut stroke_target = paint::FillTarget {
-            pixmap: target,
-            path,
-            fill_rule,
-            transform,
-            node_w,
-            node_h,
-            clip_mask,
-            budget: &self.budget,
-        };
-        paint::paint_single_stroke(
-            &mut stroke_target,
-            node,
-            stroke,
-            img_ref,
-            &mut self.diagnostics,
-        )
-    }
-
-    fn render_icon(
-        &mut self,
-        target: &mut Pixmap,
-        node: &NodeRecord,
-        w: f32,
-        h: f32,
-        world_ts: Transform,
-        clip_mask: Option<&Mask>,
-    ) -> DesignResult<()> {
-        let name = match node.icon_name.as_deref() {
-            Some(n) if !n.is_empty() => n,
-            _ => {
-                self.emit_raster_diag(
-                    "UnknownIconName",
-                    node.id.as_str(),
-                    "icon node has no icon_name".to_owned(),
-                );
-                return Ok(());
-            }
-        };
-        let Some(raw_svg) = self.rasterizer.icons.resolve_svg(name) else {
-            self.emit_raster_diag(
-                "UnknownIconName",
-                node.id.as_str(),
-                format!("unknown icon `{name}`"),
-            );
-            return Ok(());
-        };
-        let tint = first_solid_fill_color(node).unwrap_or_default();
-        let tinted = tint_svg_current_color(raw_svg, tint);
-        let usvg_opts = usvg::Options::default();
-        let tree = match usvg::Tree::from_str(&tinted, &usvg_opts) {
-            Ok(tree) => tree,
-            Err(err) => {
-                self.emit_raster_diag(
-                    "IconRenderFallback",
-                    node.id.as_str(),
-                    format!("failed to parse SVG for icon `{name}`: {err}"),
-                );
-                return Ok(());
-            }
-        };
-        let svg_size = tree.size();
-        if svg_size.width() <= 0.0 || svg_size.height() <= 0.0 {
-            self.emit_raster_diag(
-                "IconRenderFallback",
-                node.id.as_str(),
-                format!(
-                    "icon `{name}` SVG has non-positive dimensions ({}x{})",
-                    svg_size.width(),
-                    svg_size.height()
-                ),
-            );
-            return Ok(());
-        }
-
-        let scale_to_box = Transform::from_scale(
-            w.max(1.0) / svg_size.width(),
-            h.max(1.0) / svg_size.height(),
-        );
-        let full_ts = world_ts.pre_concat(scale_to_box);
-
-        if clip_mask.is_none() {
-            resvg::render(&tree, full_ts, &mut target.as_mut());
-            return Ok(());
-        }
-
-        let (mut scratch, _res) = self.alloc_pixmap_evicting(target.width(), target.height())?;
-        resvg::render(&tree, full_ts, &mut scratch.as_mut());
-        let pp = PixmapPaint {
-            opacity: 1.0,
-            blend_mode: SkiaBlendMode::SourceOver,
-            quality: FilterQuality::Nearest,
-        };
-        target.draw_pixmap(
-            0,
-            0,
-            scratch.as_ref(),
-            &pp,
-            Transform::identity(),
-            clip_mask,
-        );
-        Ok(())
-    }
-}
-
-pub(super) fn push_diagnostic_dedup_into(
+pub(crate) fn push_diagnostic_dedup_into(
     diagnostics: &mut Vec<CapabilityDiagnostic>,
     diag: CapabilityDiagnostic,
 ) {
@@ -722,22 +330,6 @@ pub(super) fn push_diagnostic_dedup_into(
     }) {
         diagnostics.push(diag);
     }
-}
-
-pub(super) fn emit_raster_diag_into(
-    diagnostics: &mut Vec<CapabilityDiagnostic>,
-    code: &str,
-    node_id: &str,
-    message: String,
-) {
-    push_diagnostic_dedup_into(
-        diagnostics,
-        CapabilityDiagnostic {
-            code: code.to_owned(),
-            node_id: Some(node_id.to_owned()),
-            message,
-        },
-    );
 }
 
 pub(crate) fn is_identity_transform2d(t: Transform2D) -> bool {
@@ -764,7 +356,7 @@ pub(crate) fn resolve_fill_rule(node: &NodeRecord) -> FillRule {
     FillRule::Winding
 }
 
-fn first_solid_fill_color(node: &NodeRecord) -> Option<ColorRgba> {
+pub(crate) fn first_solid_fill_color(node: &NodeRecord) -> Option<ColorRgba> {
     for fill in &node.fills {
         if !fill.visible {
             continue;
@@ -783,7 +375,7 @@ pub(crate) fn tint_svg_current_color(svg: &str, color: ColorRgba) -> String {
     svg.replace("currentColor", &hex)
 }
 
-fn estimate_shaped_text_bytes(shaped: &ShapedText) -> usize {
+pub(crate) fn estimate_shaped_text_bytes(shaped: &ShapedText) -> usize {
     let mut bytes = shaped
         .runs
         .len()
@@ -802,21 +394,21 @@ fn estimate_shaped_text_bytes(shaped: &ShapedText) -> usize {
     bytes
 }
 
-fn resolve_default_text_color(node: &NodeRecord, text: &TextData) -> ColorRgba {
+pub(crate) fn resolve_default_text_color(node: &NodeRecord, text: &TextData) -> ColorRgba {
     text.default_style
         .color
         .or_else(|| first_solid_fill_color(node))
         .unwrap_or_default()
 }
 
-fn run_style_for_cluster(text: &TextData, cluster: usize) -> Option<&TextStyle> {
+pub(crate) fn run_style_for_cluster(text: &TextData, cluster: usize) -> Option<&TextStyle> {
     text.runs
         .iter()
         .rfind(|r| cluster >= r.start && cluster < r.end)
         .map(|r| &r.style)
 }
 
-fn utf16_offset_to_utf8(s: &str, u16_offset: usize) -> usize {
+pub(crate) fn utf16_offset_to_utf8(s: &str, u16_offset: usize) -> usize {
     let mut u16_pos = 0_usize;
     for (byte_idx, ch) in s.char_indices() {
         if u16_pos >= u16_offset {

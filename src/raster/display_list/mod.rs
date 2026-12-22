@@ -1,9 +1,17 @@
 pub mod path_data;
+pub(crate) mod record_boolean;
+pub(crate) mod record_ctx;
+pub(crate) mod record_icons;
+pub(crate) mod record_scene;
+pub(crate) mod record_strokes;
+pub(crate) mod record_text;
 
 pub use path_data::{
     BooleanId, PathData, PathFillRule, PathId, PathVerb,
     inset_fill_path_data_for_opaque_inside_stroke, inset_fill_path_for_opaque_inside_stroke,
 };
+pub(crate) use record_ctx::{RecordContext, RecordInputs};
+pub(crate) use record_strokes::{ExpandedStroke, StrokeAlignClip, expand_stroke_path_for_scale};
 
 use std::mem::size_of;
 
@@ -12,7 +20,8 @@ use tiny_skia::Path;
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     BlendMode, BooleanOp, CapabilityDiagnostic, ColorRgba, CornerRadii, ImageFilters,
-    ImageScaleMode, MaskKind, StrokeAlign, StrokeCap, StrokeJoin, Transform2D,
+    ImageScaleMode, MaskKind, NodeId, OccurrenceId, StrokeAlign, StrokeCap, StrokeJoin,
+    Transform2D,
 };
 use crate::limits::{MemoryReservation, RequestMemoryBudget, ReservationHandle};
 
@@ -288,6 +297,16 @@ impl DisplayListBuilder {
         self.reservation.bytes()
     }
 
+    pub fn path(&self, id: PathId) -> Option<&PathData> {
+        usize::try_from(id.0)
+            .ok()
+            .and_then(|idx| self.paths.get(idx))
+    }
+
+    pub fn diagnostics(&self) -> &[CapabilityDiagnostic] {
+        &self.diagnostics
+    }
+
     pub fn push_path(&mut self, path: PathData) -> DesignResult<PathId> {
         let raw_id = u32::try_from(self.paths.len()).map_err(|_| DesignError::LimitExceeded {
             limit: "DISPLAY_LIST_MAX_PATHS",
@@ -510,6 +529,38 @@ fn paint_cmd_bytes(cmd: &PaintCmd) -> Option<usize> {
         | PaintCmd::InnerShadow { .. } => 0,
     };
     size_of::<PaintCmd>().checked_add(extra)
+}
+
+pub(crate) fn record_node_display_list(
+    inputs: RecordInputs<'_>,
+    occ_id: &OccurrenceId,
+    source_id: &NodeId,
+    root_world_ts: Transform2D,
+    parent_origin: Option<(f32, f32)>,
+    crop_bounds: [f32; 4],
+    background: Option<ColorRgba>,
+) -> DesignResult<(DisplayList, Vec<CapabilityDiagnostic>)> {
+    let mut ctx = RecordContext::new(inputs, crop_bounds, background)?;
+    record_scene::record_node_subtree(
+        &mut ctx,
+        occ_id,
+        source_id,
+        Transform2D::identity(),
+        parent_origin,
+        Some(root_world_ts),
+    )?;
+    Ok(ctx.finish_with_diagnostics())
+}
+
+pub(crate) fn record_page_display_list(
+    inputs: RecordInputs<'_>,
+    roots: &[(OccurrenceId, NodeId)],
+    crop_bounds: [f32; 4],
+    background: Option<ColorRgba>,
+) -> DesignResult<(DisplayList, Vec<CapabilityDiagnostic>)> {
+    let mut ctx = RecordContext::new(inputs, crop_bounds, background)?;
+    record_scene::record_children_with_masks(&mut ctx, roots, Transform2D::identity(), None)?;
+    Ok(ctx.finish_with_diagnostics())
 }
 
 #[cfg(test)]

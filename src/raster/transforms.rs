@@ -12,7 +12,6 @@ use crate::layout::{
     transformed_rect_aabb,
 };
 
-use super::RenderSession;
 use super::geometry::build_vector_path;
 
 pub(super) fn skia_to_transform2d(t: Transform) -> Transform2D {
@@ -97,53 +96,6 @@ pub(super) fn subtree_has_unbounded_ink(
 
 pub(crate) fn transform2d_to_skia(t: Transform2D) -> Transform {
     Transform::from_row(t.m00, t.m10, t.m01, t.m11, t.m02, t.m12)
-}
-
-impl<'a> RenderSession<'a> {
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn resolve_occurrence_canvas_transform(
-        &self,
-        occ_id: &OccurrenceId,
-        node: &NodeRecord,
-        parent_ts: Transform,
-        parent_origin: Option<(f32, f32)>,
-        override_world_ts: Option<Transform>,
-        abs_x: f32,
-        abs_y: f32,
-        w: f32,
-        h: f32,
-    ) -> Transform {
-        if let Some(forced) = override_world_ts {
-            return forced;
-        }
-        if let Some(&stored_wt) = self.rasterizer.resolved.world_transforms.get(occ_id) {
-            return self.viewport_ts.pre_concat(transform2d_to_skia(stored_wt));
-        }
-        let has_layout_box = lookup_layout_box(self.rasterizer.resolved, occ_id, node).is_some();
-        let (local_x, local_y) = if let Some((px, py)) = parent_origin {
-            if has_layout_box
-                && let Some(parent_world_ts) = self
-                    .viewport_ts
-                    .invert()
-                    .map(|inv_vp| inv_vp.pre_concat(parent_ts))
-                && let Some(inv_parent_world) = parent_world_ts.invert()
-            {
-                let mut pt = Point::from_xy(abs_x, abs_y);
-                inv_parent_world.map_point(&mut pt);
-                if pt.x.is_finite() && pt.y.is_finite() {
-                    (pt.x, pt.y)
-                } else {
-                    (abs_x - px, abs_y - py)
-                }
-            } else {
-                (abs_x - px, abs_y - py)
-            }
-        } else {
-            (abs_x, abs_y)
-        };
-        let node_local_ts = build_node_local_transform(local_x, local_y, w, h, node);
-        parent_ts.pre_concat(node_local_ts)
-    }
 }
 
 pub(crate) fn build_node_local_transform(

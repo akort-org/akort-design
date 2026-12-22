@@ -1,0 +1,377 @@
+mod compositing;
+mod effects;
+mod images;
+mod replay;
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::Arc;
+
+use tiny_skia::{FillRule, Mask, Path, Pixmap, Transform};
+
+use crate::error::DesignResult;
+use crate::ir::{CapabilityDiagnostic, Transform2D};
+use crate::limits::{MemoryReservation, RequestMemoryBudget};
+use crate::raster::display_list::{BooleanId, DisplayList, StrokeAlignClip};
+use crate::raster::{push_diagnostic_dedup_into, transform2d_to_skia};
+use crate::traits::AssetLookup;
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CpuReplayParams {
+    pub(crate) viewport_ts: Transform,
+    pub(crate) eff_scale: f32,
+    pub(crate) band_cull_active: bool,
+    pub(crate) band_cull_pad_px: f32,
+}
+
+/// Scene-to-pixel mapping of the surface being drawn; ROI offsets are post-translated.
+#[derive(Debug, Clone, Copy)]
+struct ReplayView {
+    viewport_ts: Transform,
+    roi_offset: (f32, f32),
+}
+
+impl ReplayView {
+    fn canvas_ts(&self, scene_ts: Transform2D) -> Transform {
+        let ts = self.viewport_ts.pre_concat(transform2d_to_skia(scene_ts));
+        let (ox, oy) = self.roi_offset;
+        if ox == 0.0 && oy == 0.0 {
+            ts
+        } else {
+            ts.post_translate(-ox, -oy)
+        }
+    }
+
+    fn shifted(&self, dx: i32, dy: i32) -> Self {
+        let (ox, oy) = self.roi_offset;
+        Self {
+            viewport_ts: self.viewport_ts,
+            roi_offset: (ox + dx as f32, oy + dy as f32),
+        }
+    }
+}
+
+struct CachedStroke {
+    stroke_path: Path,
+    fill_rule: FillRule,
+    align_clip: StrokeAlignClip,
+    arrow_caps_path: Option<Path>,
+    _res: MemoryReservation,
+}
+
+/// Unclipped coverage; `bounds` is None when the mask is fully transparent.
+struct BooleanCoverage {
+    mask: Mask,
+    bounds: Option<(i32, i32, i32, i32)>,
+    _res: MemoryReservation,
+}
+
+struct BooleanCacheEntry {
+    id: BooleanId,
+    view: ReplayView,
+    size: (u32, u32),
+    coverage: Option<Arc<BooleanCoverage>>,
+}
+
+pub(crate) struct CpuTinySkiaBackend<'a> {
+    assets: &'a dyn AssetLookup,
+    budget: RequestMemoryBudget,
+    eff_scale: f32,
+    decoded_images: BTreeMap<String, (Pixmap, MemoryReservation)>,
+    decoded_image_lru: VecDeque<String>,
+    decoded_images_total_bytes: usize,
+    stroke_cache: HashMap<(usize, u32), Option<Arc<CachedStroke>>>,
+    stroke_cache_bytes: usize,
+    boolean_cache: Option<BooleanCacheEntry>,
+    diagnostics: Vec<CapabilityDiagnostic>,
+    last_pass: Option<(usize, usize, u32)>,
+}
+
+impl<'a> CpuTinySkiaBackend<'a> {
+    pub(crate) fn new(assets: &'a dyn AssetLookup, budget: RequestMemoryBudget) -> Self {
+        Self {
+            assets,
+            budget,
+            eff_scale: 1.0,
+            decoded_images: BTreeMap::new(),
+            decoded_image_lru: VecDeque::new(),
+            decoded_images_total_bytes: 0,
+            stroke_cache: HashMap::new(),
+            stroke_cache_bytes: 0,
+            boolean_cache: None,
+            diagnostics: Vec::new(),
+            last_pass: None,
+        }
+    }
+
+    pub(crate) fn clear_stroke_cache(&mut self) {
+        self.stroke_cache.clear();
+        self.stroke_cache_bytes = 0;
+    }
+
+    pub(crate) fn replay_into_pixmap(
+        &mut self,
+        display_list: &DisplayList,
+        target: &mut Pixmap,
+        params: CpuReplayParams,
+        diagnostics: &mut Vec<CapabilityDiagnostic>,
+    ) -> DesignResult<()> {
+        self.eff_scale = params.eff_scale;
+        self.boolean_cache = None;
+        let identity = (
+            display_list.commands.as_ptr() as usize,
+            display_list.commands.len(),
+            params.eff_scale.to_bits(),
+        );
+        if self.last_pass.replace(identity) != Some(identity) {
+            self.clear_stroke_cache();
+        }
+        let result = self.replay_commands(display_list, target, params);
+        self.boolean_cache = None;
+        for diag in self.diagnostics.drain(..) {
+            push_diagnostic_dedup_into(diagnostics, diag);
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::DesignError;
+    use crate::ir::{
+        BlendMode, BooleanOp, ColorRgba, MaskKind, StrokeAlign, StrokeCap, StrokeJoin,
+    };
+    use crate::raster::display_list::{
+        BooleanExpr, DisplayListBuilder, PaintCmd, PathData, PathFillRule, PathId, ResolvedPaint,
+        StrokeSpec,
+    };
+    use tiny_skia::{PathBuilder, Rect};
+
+    const RED: ResolvedPaint = ResolvedPaint::Solid(ColorRgba {
+        r: 1.0,
+        g: 0.0,
+        b: 0.0,
+        a: 1.0,
+    });
+
+    struct NoAssets;
+    impl AssetLookup for NoAssets {
+        fn get_asset(&self, _: &str) -> Option<&[u8]> {
+            None
+        }
+    }
+
+    fn list(build: impl FnOnce(&mut DisplayListBuilder)) -> (DisplayList, RequestMemoryBudget) {
+        let budget = RequestMemoryBudget::new(8 * 1024 * 1024);
+        let mut b = DisplayListBuilder::new([0.0, 0.0, 20.0, 20.0], None, budget.clone()).unwrap();
+        build(&mut b);
+        (b.finish(), budget)
+    }
+
+    fn rect(b: &mut DisplayListBuilder, x: f32, y: f32, w: f32, h: f32) -> PathId {
+        let path = PathBuilder::from_rect(Rect::from_xywh(x, y, w, h).unwrap());
+        b.push_tiny_skia_path(&path).unwrap()
+    }
+
+    fn cmd(b: &mut DisplayListBuilder, c: PaintCmd) {
+        b.push_cmd(c).unwrap();
+    }
+
+    fn fill(b: &mut DisplayListBuilder, path: PathId) {
+        let c = PaintCmd::FillPath {
+            path,
+            fill_rule: PathFillRule::NonZero,
+            transform: Transform2D::identity(),
+            node_size: [20.0, 20.0],
+            paint: RED,
+            blend_mode: BlendMode::Normal,
+            opacity: 1.0,
+        };
+        cmd(b, c);
+    }
+
+    fn push_clip(b: &mut DisplayListBuilder, path: PathId) {
+        let c = PaintCmd::PushClip {
+            path,
+            fill_rule: PathFillRule::NonZero,
+            transform: Transform2D::identity(),
+            inverted: false,
+        };
+        cmd(b, c);
+    }
+
+    fn replay(
+        backend: &mut CpuTinySkiaBackend<'_>,
+        dl: &DisplayList,
+        scale: u16,
+        band_cull_active: bool,
+    ) -> DesignResult<Pixmap> {
+        let mut target = Pixmap::new(20 * u32::from(scale), 20 * u32::from(scale)).unwrap();
+        let eff_scale = f32::from(scale);
+        let params = CpuReplayParams {
+            viewport_ts: Transform::from_scale(eff_scale, eff_scale),
+            eff_scale,
+            band_cull_active,
+            band_cull_pad_px: 0.0,
+        };
+        let mut diagnostics = Vec::new();
+        backend.replay_into_pixmap(dl, &mut target, params, &mut diagnostics)?;
+        assert!(diagnostics.is_empty());
+        Ok(target)
+    }
+
+    fn render(dl: &DisplayList, budget: &RequestMemoryBudget, cull: bool) -> Pixmap {
+        let mut backend = CpuTinySkiaBackend::new(&NoAssets, budget.clone());
+        replay(&mut backend, dl, 1, cull).unwrap()
+    }
+
+    fn rgba(pixmap: &Pixmap, x: u32, y: u32) -> [u8; 4] {
+        let px = pixmap.pixel(x, y).unwrap();
+        [px.red(), px.green(), px.blue(), px.alpha()]
+    }
+
+    fn stroked_circle() -> (DisplayList, RequestMemoryBudget) {
+        list(|b| {
+            let circle = PathBuilder::from_circle(10.0, 10.0, 7.3).unwrap();
+            let path = b.push_tiny_skia_path(&circle).unwrap();
+            let c = PaintCmd::StrokePath {
+                path,
+                fill_rule: PathFillRule::NonZero,
+                transform: Transform2D::identity(),
+                node_size: [20.0, 20.0],
+                stroke: StrokeSpec {
+                    weight: 1.5,
+                    align: StrokeAlign::Inside,
+                    cap: StrokeCap::None,
+                    join: StrokeJoin::Miter,
+                    miter_limit: 4.0,
+                    dash_pattern: Vec::new(),
+                    dash_offset: 0.0,
+                    dashed_rrect: None,
+                    open_shape: false,
+                },
+                paint: RED,
+                blend_mode: BlendMode::Normal,
+                opacity: 1.0,
+            };
+            cmd(b, c);
+        })
+    }
+
+    #[test]
+    fn solid_fill_is_limited_to_its_clip() {
+        let (dl, budget) = list(|b| {
+            let left = rect(b, 0.0, 0.0, 10.0, 20.0);
+            let all = rect(b, 0.0, 0.0, 20.0, 20.0);
+            let corner = rect(b, 16.0, 16.0, 4.0, 4.0);
+            push_clip(b, left);
+            fill(b, all);
+            cmd(b, PaintCmd::PopClip);
+            fill(b, corner);
+        });
+        let out = render(&dl, &budget, false);
+        assert_eq!(rgba(&out, 5, 5), [255, 0, 0, 255]);
+        assert_eq!(rgba(&out, 15, 5), [0; 4]);
+        assert_eq!(rgba(&out, 18, 18), [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn band_cull_skips_offscreen_subtrees_only_without_an_active_clip() {
+        // The path is on-canvas while its cull bounds are not, so a skip is visible.
+        for (clipped, cull, alpha) in [(false, true, 0), (false, false, 255), (true, true, 255)] {
+            let (dl, budget) = list(|b| {
+                let all = rect(b, 0.0, 0.0, 20.0, 20.0);
+                if clipped {
+                    push_clip(b, all);
+                }
+                let begin = b.begin_subtree(Some([0.0, 5000.0, 20.0, 5020.0])).unwrap();
+                fill(b, all);
+                b.end_subtree(begin).unwrap();
+                if clipped {
+                    cmd(b, PaintCmd::PopClip);
+                }
+            });
+            assert_eq!(rgba(&render(&dl, &budget, cull), 10, 10)[3], alpha);
+        }
+    }
+
+    #[test]
+    fn empty_vector_mask_hides_its_group() {
+        let (dl, budget) = list(|b| {
+            let empty = b.push_path(PathData::empty()).unwrap();
+            let all = rect(b, 0.0, 0.0, 20.0, 20.0);
+            let c = PaintCmd::PushMaskGroup {
+                kind: MaskKind::Vector,
+                vector_mask: Some((empty, PathFillRule::NonZero, Transform2D::identity())),
+            };
+            cmd(b, c);
+            cmd(b, PaintCmd::BeginMaskContent);
+            fill(b, all);
+            cmd(b, PaintCmd::PopMaskGroup);
+        });
+        assert!(render(&dl, &budget, false).data().iter().all(|&v| v == 0));
+    }
+
+    #[test]
+    fn boolean_subtract_leaves_a_hole() {
+        let (dl, budget) = list(|b| {
+            let outer = rect(b, 2.0, 2.0, 16.0, 16.0);
+            let inner = rect(b, 7.0, 7.0, 6.0, 6.0);
+            let leaf = |path| BooleanExpr::Leaf {
+                path,
+                fill_rule: PathFillRule::NonZero,
+                transform: Transform2D::identity(),
+            };
+            let expr = BooleanExpr::Combine {
+                op: BooleanOp::Subtract,
+                children: vec![leaf(outer), leaf(inner)],
+            };
+            let bool_id = b.push_boolean(expr).unwrap();
+            let c = PaintCmd::FillBoolean {
+                bool_id,
+                transform: Transform2D::identity(),
+                node_size: [20.0, 20.0],
+                paint: RED,
+                blend_mode: BlendMode::Normal,
+                opacity: 1.0,
+            };
+            cmd(b, c);
+        });
+        let out = render(&dl, &budget, false);
+        assert_eq!(rgba(&out, 4, 10), [255, 0, 0, 255]);
+        assert_eq!(rgba(&out, 10, 10), [0; 4]);
+    }
+
+    #[test]
+    fn stroke_cache_never_leaks_between_scales() {
+        let (dl, budget) = stroked_circle();
+        let mut shared = CpuTinySkiaBackend::new(&NoAssets, budget.clone());
+        replay(&mut shared, &dl, 2, true).unwrap();
+        assert_eq!(shared.stroke_cache.len(), 1);
+        let after_2x = replay(&mut shared, &dl, 1, true).unwrap();
+        let cached = replay(&mut shared, &dl, 1, true).unwrap();
+        assert_eq!(shared.stroke_cache.len(), 1);
+        let fresh = render(&dl, &budget, true);
+        assert_ne!(rgba(&fresh, 3, 10), [0; 4]);
+        assert_eq!(after_2x.data(), fresh.data());
+        assert_eq!(cached.data(), fresh.data());
+    }
+
+    #[test]
+    fn unbalanced_pop_clip_is_an_internal_error() {
+        let (dl, budget) = list(|b| cmd(b, PaintCmd::PopClip));
+        let mut backend = CpuTinySkiaBackend::new(&NoAssets, budget);
+        let result = replay(&mut backend, &dl, 1, false);
+        assert!(matches!(result, Err(DesignError::Internal(_))));
+    }
+
+    #[test]
+    fn dropping_the_backend_releases_everything_it_reserved() {
+        let (dl, budget) = stroked_circle();
+        let mut backend = CpuTinySkiaBackend::new(&NoAssets, budget.clone());
+        replay(&mut backend, &dl, 1, true).unwrap();
+        assert!(budget.current_bytes() > dl.reserved_bytes());
+        drop(backend);
+        assert_eq!(budget.current_bytes(), dl.reserved_bytes());
+    }
+}

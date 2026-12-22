@@ -1,0 +1,663 @@
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+
+use tiny_skia::Transform;
+use usvg::fontdb;
+
+use crate::error::{DesignError, DesignResult};
+use crate::fixtures::{INTER_FONT_TTF, JETBRAINS_MONO_FONT_TTF};
+use crate::ir::{
+    BlendMode, ColorRgba, NodeRecord, StrokeAlign, StrokeCap, StrokeJoin, Transform2D,
+};
+use crate::raster::transforms::{skia_to_transform2d, transform2d_to_skia};
+use crate::raster::{first_solid_fill_color, tint_svg_current_color};
+
+use super::record_ctx::RecordContext;
+use super::{
+    PackedGradientStop, PaintCmd, PathData, PathFillRule, PathId, ResolvedPaint, StrokeSpec,
+};
+
+const SANS_FAMILY: &str = "Inter";
+const MONO_FAMILY: &str = "JetBrains Mono";
+
+#[derive(Debug, Default)]
+struct IconFontEvents {
+    fallbacks: BTreeSet<(String, String)>,
+    missing_glyphs: BTreeSet<String>,
+}
+
+#[derive(Debug)]
+enum NativePaint {
+    Solid(ColorRgba),
+    Linear(Vec<PackedGradientStop>, Transform2D),
+    Radial(Vec<PackedGradientStop>, Transform2D),
+}
+
+struct ClipShape<'t> {
+    path: &'t usvg::Path,
+    fill_rule: usvg::FillRule,
+    transform: Transform,
+}
+
+pub(crate) fn record_icon_node(
+    ctx: &mut RecordContext<'_>,
+    node: &NodeRecord,
+    w: f32,
+    h: f32,
+    world_ts: Transform2D,
+) -> DesignResult<()> {
+    let node_id = node.id.as_str();
+    let Some(name) = node.icon_name.as_deref().filter(|n| !n.is_empty()) else {
+        return ctx.emit_diag(
+            "UnknownIconName",
+            node_id,
+            "icon node has no icon_name".to_owned(),
+        );
+    };
+    let Some(raw_svg) = ctx.icons.resolve_svg(name) else {
+        return ctx.emit_diag("UnknownIconName", node_id, format!("unknown icon `{name}`"));
+    };
+    let tint = first_solid_fill_color(node).unwrap_or_default();
+    let tinted_svg = tint_svg_current_color(raw_svg, tint);
+
+    let (parsed, mut events) = parse_icon_svg(&tinted_svg);
+    let native = parsed
+        .as_ref()
+        .is_ok_and(|tree| scan_group(tree.root(), svg_size(tree), &mut events.missing_glyphs));
+    for (family, substitute) in &events.fallbacks {
+        ctx.emit_diag(
+            "SvgIconFontFallback",
+            node_id,
+            format!("font family `{family}` unavailable in icon `{name}`; using `{substitute}`"),
+        )?;
+    }
+    for text in &events.missing_glyphs {
+        ctx.emit_diag(
+            "SvgIconMissingGlyph",
+            node_id,
+            format!(
+                "no loaded font has a glyph for `{}` in icon `{name}`",
+                text.escape_debug()
+            ),
+        )?;
+    }
+    let tree = match parsed {
+        Ok(tree) => tree,
+        Err(err) => {
+            return ctx.emit_diag(
+                "IconRenderFallback",
+                node_id,
+                format!("failed to parse SVG for icon `{name}`: {err}"),
+            );
+        }
+    };
+
+    let size = svg_size(&tree);
+    let node_size = [w.max(1.0), h.max(1.0)];
+    if !native {
+        ctx.builder.push_cmd(PaintCmd::DrawSvgIcon {
+            tinted_svg,
+            transform: world_ts,
+            svg_size: size,
+            node_size,
+        })?;
+        return Ok(());
+    }
+    let scale_to_box = Transform::from_scale(node_size[0] / size[0], node_size[1] / size[1]);
+    let full_ts = transform2d_to_skia(world_ts).pre_concat(scale_to_box);
+    record_children(ctx, tree.root(), full_ts, size)
+}
+
+pub(crate) fn icon_usvg_options() -> usvg::Options<'static> {
+    usvg::Options {
+        font_family: SANS_FAMILY.to_owned(),
+        fontdb: icon_font_database(),
+        ..usvg::Options::default()
+    }
+}
+
+fn icon_font_database() -> Arc<fontdb::Database> {
+    static DATABASE: OnceLock<Arc<fontdb::Database>> = OnceLock::new();
+    let shared = DATABASE.get_or_init(|| {
+        let mut db = fontdb::Database::new();
+        for bytes in [INTER_FONT_TTF, JETBRAINS_MONO_FONT_TTF] {
+            db.load_font_source(fontdb::Source::Binary(Arc::new(bytes)));
+        }
+        db.set_sans_serif_family(SANS_FAMILY);
+        db.set_serif_family(SANS_FAMILY);
+        db.set_cursive_family(SANS_FAMILY);
+        db.set_fantasy_family(SANS_FAMILY);
+        db.set_monospace_family(MONO_FAMILY);
+        Arc::new(db)
+    });
+    Arc::clone(shared)
+}
+
+fn lock_events(events: &Mutex<IconFontEvents>) -> MutexGuard<'_, IconFontEvents> {
+    events.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn capturing_font_resolver(events: &Mutex<IconFontEvents>) -> usvg::FontResolver<'_> {
+    let select_font = usvg::FontResolver::default_font_selector();
+    let select_fallback = usvg::FontResolver::default_fallback_selector();
+    usvg::FontResolver {
+        select_font: Box::new(
+            move |font: &usvg::Font, db: &mut Arc<fontdb::Database>| -> Option<fontdb::ID> {
+                let selected = select_font(font, db);
+                let substitute = selected
+                    .and_then(|id| db.face(id))
+                    .and_then(|face| face.families.first())
+                    .map_or("no font", |(family, _)| family.as_str());
+                for family in font.families() {
+                    let usvg::FontFamily::Named(name) = family else {
+                        break;
+                    };
+                    if db
+                        .faces()
+                        .any(|face| face.families.iter().any(|(known, _)| known == name))
+                    {
+                        break;
+                    }
+                    lock_events(events)
+                        .fallbacks
+                        .insert((name.clone(), substitute.to_owned()));
+                }
+                selected
+            },
+        ),
+        select_fallback: Box::new(
+            move |c: char,
+                  used: &[fontdb::ID],
+                  db: &mut Arc<fontdb::Database>|
+                  -> Option<fontdb::ID> {
+                let selected = select_fallback(c, used, db);
+                if selected.is_none() && !c.is_whitespace() {
+                    lock_events(events).missing_glyphs.insert(c.to_string());
+                }
+                selected
+            },
+        ),
+    }
+}
+
+fn parse_icon_svg(svg: &str) -> (Result<usvg::Tree, usvg::Error>, IconFontEvents) {
+    let events = Mutex::new(IconFontEvents::default());
+    let parsed = {
+        let options = usvg::Options {
+            font_resolver: capturing_font_resolver(&events),
+            ..icon_usvg_options()
+        };
+        usvg::Tree::from_str(svg, &options)
+    };
+    let events = events.into_inner().unwrap_or_else(PoisonError::into_inner);
+    (parsed, events)
+}
+
+fn svg_size(tree: &usvg::Tree) -> [f32; 2] {
+    [tree.size().width(), tree.size().height()]
+}
+
+// Returns whether the subtree maps losslessly onto the IR; usvg stops asking for fallbacks early, so glyphs are re-checked here.
+fn scan_group(group: &usvg::Group, size: [f32; 2], missing: &mut BTreeSet<String>) -> bool {
+    let mut native = true;
+    for node in group.children() {
+        match node {
+            usvg::Node::Group(child) => {
+                native &= group_is_native(child);
+                native &= scan_group(child, size, missing);
+            }
+            usvg::Node::Path(path) => native &= path_is_native(path, size),
+            usvg::Node::Image(_) => native = false,
+            usvg::Node::Text(text) => {
+                for glyph in text.layouted().iter().flat_map(|s| &s.positioned_glyphs) {
+                    let shown = glyph.text.trim();
+                    let reported = shown
+                        .chars()
+                        .any(|c| missing.contains(c.to_string().as_str()));
+                    if glyph.id.0 == 0 && !shown.is_empty() && !reported {
+                        missing.insert(shown.to_owned());
+                    }
+                }
+            }
+        }
+        node.subroots(|root| native &= scan_group(root, size, missing));
+    }
+    native
+}
+
+fn group_is_native(group: &usvg::Group) -> bool {
+    group.mask().is_none()
+        && group.filters().is_empty()
+        && map_blend_mode(group.blend_mode()).is_some()
+        && group
+            .clip_path()
+            .is_none_or(|clip| resolve_clip_chain(clip, Transform::identity()).is_some())
+}
+
+fn path_is_native(path: &usvg::Path, size: [f32; 2]) -> bool {
+    if !path.is_visible() {
+        return true;
+    }
+    path.rendering_mode().use_shape_antialiasing()
+        && path
+            .fill()
+            .is_none_or(|f| native_paint(f.paint(), f.opacity(), size).is_some())
+        && path.stroke().is_none_or(|s| {
+            native_stroke(s).is_some() && native_paint(s.paint(), s.opacity(), size).is_some()
+        })
+}
+
+fn map_blend_mode(mode: usvg::BlendMode) -> Option<BlendMode> {
+    Some(match mode {
+        usvg::BlendMode::Normal => BlendMode::Normal,
+        usvg::BlendMode::Multiply => BlendMode::Multiply,
+        usvg::BlendMode::Screen => BlendMode::Screen,
+        usvg::BlendMode::Overlay => BlendMode::Overlay,
+        usvg::BlendMode::Darken => BlendMode::Darken,
+        usvg::BlendMode::Lighten => BlendMode::Lighten,
+        usvg::BlendMode::ColorDodge => BlendMode::ColorDodge,
+        usvg::BlendMode::ColorBurn => BlendMode::ColorBurn,
+        usvg::BlendMode::HardLight => BlendMode::HardLight,
+        usvg::BlendMode::SoftLight => BlendMode::SoftLight,
+        usvg::BlendMode::Difference => BlendMode::Difference,
+        usvg::BlendMode::Exclusion => BlendMode::Exclusion,
+        usvg::BlendMode::Hue => BlendMode::Hue,
+        usvg::BlendMode::Saturation => BlendMode::Saturation,
+        usvg::BlendMode::Color => BlendMode::Color,
+        usvg::BlendMode::Luminosity => BlendMode::Luminosity,
+        usvg::BlendMode::PlusLighter => return None,
+    })
+}
+
+fn has_fill_area(path: &usvg::Path) -> bool {
+    let bounds = path.data().bounds();
+    bounds.width() != 0.0 && bounds.height() != 0.0
+}
+
+// PushClip holds one path, so a clip whose union needs several paths is not representable and yields None.
+fn resolve_clip_chain(clip: &usvg::ClipPath, ts: Transform) -> Option<Vec<Option<ClipShape<'_>>>> {
+    let mut chain = Vec::new();
+    let mut next = Some(clip);
+    while let Some(current) = next {
+        let mut shapes = Vec::new();
+        let clip_ts = ts.pre_concat(current.transform());
+        if !collect_clip_shapes(current.root(), clip_ts, &mut shapes) || shapes.len() > 1 {
+            return None;
+        }
+        chain.push(shapes.pop());
+        next = current.clip_path();
+    }
+    Some(chain)
+}
+
+fn collect_clip_shapes<'t>(
+    group: &'t usvg::Group,
+    ts: Transform,
+    out: &mut Vec<ClipShape<'t>>,
+) -> bool {
+    group.children().iter().all(|child| match child {
+        usvg::Node::Group(inner) => {
+            inner.clip_path().is_none()
+                && collect_clip_shapes(inner, ts.pre_concat(inner.transform()), out)
+        }
+        usvg::Node::Text(text) => collect_clip_shapes(text.flattened(), ts, out),
+        usvg::Node::Image(_) => true,
+        usvg::Node::Path(path) => {
+            let Some(fill) = path
+                .fill()
+                .filter(|_| path.is_visible() && has_fill_area(path))
+            else {
+                return true;
+            };
+            out.push(ClipShape {
+                path,
+                fill_rule: fill.rule(),
+                transform: ts,
+            });
+            path.rendering_mode().use_shape_antialiasing()
+        }
+    })
+}
+
+fn rgba8(color: usvg::Color, alpha: usvg::Opacity) -> ColorRgba {
+    ColorRgba {
+        r: f32::from(color.red) / 255.0,
+        g: f32::from(color.green) / 255.0,
+        b: f32::from(color.blue) / 255.0,
+        a: f32::from(alpha.to_u8()) / 255.0,
+    }
+}
+
+fn native_paint(
+    paint: &usvg::Paint,
+    opacity: usvg::Opacity,
+    size: [f32; 2],
+) -> Option<NativePaint> {
+    match paint {
+        usvg::Paint::Color(color) => Some(NativePaint::Solid(rgba8(*color, opacity))),
+        usvg::Paint::LinearGradient(lg) => {
+            let (dx, dy) = (lg.x2() - lg.x1(), lg.y2() - lg.y1());
+            let (tx, ty) = (lg.x1() + dy * 0.5, lg.y1() - dx * 0.5);
+            let axis = Transform::from_row(dx, dy, -dy, dx, tx, ty);
+            let (stops, transform) = pad_gradient(lg, axis, opacity, size)?;
+            Some(NativePaint::Linear(stops, transform))
+        }
+        usvg::Paint::RadialGradient(rg) => {
+            let r = rg.r().get();
+            if rg.fx() != rg.cx() || rg.fy() != rg.cy() || rg.fr().get() != 0.0 {
+                return None;
+            }
+            let circle = Transform::from_row(r * 2.0, 0.0, 0.0, r * 2.0, rg.cx() - r, rg.cy() - r);
+            let (stops, transform) = pad_gradient(rg, circle, opacity, size)?;
+            Some(NativePaint::Radial(stops, transform))
+        }
+        usvg::Paint::Pattern(_) => None,
+    }
+}
+
+// The IR stores the inverse mapping, from size-normalized local space to the unit gradient square.
+fn pad_gradient(
+    gradient: &usvg::BaseGradient,
+    unit_to_gradient: Transform,
+    opacity: usvg::Opacity,
+    size: [f32; 2],
+) -> Option<(Vec<PackedGradientStop>, Transform2D)> {
+    if gradient.spread_method() != usvg::SpreadMethod::Pad {
+        return None;
+    }
+    let uv_to_unit = gradient
+        .transform()
+        .pre_concat(unit_to_gradient)
+        .invert()?
+        .pre_concat(Transform::from_scale(size[0], size[1]));
+    if !uv_to_unit.is_finite() {
+        return None;
+    }
+    let stops = gradient
+        .stops()
+        .iter()
+        .map(|stop| PackedGradientStop {
+            position: stop.offset().get(),
+            color: rgba8(stop.color(), stop.opacity() * opacity),
+        })
+        .collect();
+    Some((stops, skia_to_transform2d(uv_to_unit)))
+}
+
+fn native_stroke(stroke: &usvg::Stroke) -> Option<StrokeSpec> {
+    Some(StrokeSpec {
+        weight: stroke.width().get(),
+        align: StrokeAlign::Center,
+        cap: match stroke.linecap() {
+            usvg::LineCap::Butt => StrokeCap::None,
+            usvg::LineCap::Round => StrokeCap::Round,
+            usvg::LineCap::Square => StrokeCap::Square,
+        },
+        join: match stroke.linejoin() {
+            usvg::LineJoin::Miter => StrokeJoin::Miter,
+            usvg::LineJoin::Round => StrokeJoin::Round,
+            usvg::LineJoin::Bevel => StrokeJoin::Bevel,
+            usvg::LineJoin::MiterClip => return None,
+        },
+        miter_limit: stroke.miterlimit().get(),
+        dash_pattern: stroke.dasharray().unwrap_or_default().to_vec(),
+        dash_offset: stroke.dashoffset(),
+        dashed_rrect: None,
+        open_shape: false,
+    })
+}
+
+fn unscanned(what: &str) -> DesignError {
+    DesignError::Internal(format!("icon {what} reached the native recorder unscanned"))
+}
+
+fn record_children(
+    ctx: &mut RecordContext<'_>,
+    group: &usvg::Group,
+    ts: Transform,
+    size: [f32; 2],
+) -> DesignResult<()> {
+    for node in group.children() {
+        match node {
+            usvg::Node::Group(child) => record_group(ctx, child, ts, size)?,
+            usvg::Node::Path(path) => record_path(ctx, path, ts, size)?,
+            usvg::Node::Text(text) => record_group(ctx, text.flattened(), ts, size)?,
+            usvg::Node::Image(_) => return Err(unscanned("image")),
+        }
+    }
+    Ok(())
+}
+
+fn record_group(
+    ctx: &mut RecordContext<'_>,
+    group: &usvg::Group,
+    parent_ts: Transform,
+    size: [f32; 2],
+) -> DesignResult<()> {
+    let ts = parent_ts.pre_concat(group.transform());
+    if !group.should_isolate() {
+        return record_children(ctx, group, ts, size);
+    }
+    if group.layer_bounding_box().is_none() {
+        return Ok(());
+    }
+    let blend_mode = map_blend_mode(group.blend_mode()).ok_or_else(|| unscanned("blend mode"))?;
+    let chain = match group.clip_path() {
+        Some(clip) => resolve_clip_chain(clip, ts).ok_or_else(|| unscanned("clip path"))?,
+        None => Vec::new(),
+    };
+    if chain.iter().any(Option::is_none) {
+        return Ok(());
+    }
+
+    for shape in chain.iter().flatten() {
+        let path = push_svg_path(ctx, shape.path)?;
+        ctx.builder.push_cmd(PaintCmd::PushClip {
+            path,
+            fill_rule: map_fill_rule(shape.fill_rule),
+            transform: skia_to_transform2d(shape.transform),
+            inverted: false,
+        })?;
+    }
+    ctx.builder.push_cmd(PaintCmd::PushIsolatedLayer {
+        opacity: group.opacity().get(),
+        blend_mode,
+        layer_blur_radius: None,
+        bg_blurs: Vec::new(),
+        bounds_hint: None,
+    })?;
+    record_children(ctx, group, ts, size)?;
+    ctx.builder.push_cmd(PaintCmd::PopIsolatedLayer)?;
+    for _ in &chain {
+        ctx.builder.push_cmd(PaintCmd::PopClip)?;
+    }
+    Ok(())
+}
+
+fn map_fill_rule(rule: usvg::FillRule) -> PathFillRule {
+    match rule {
+        usvg::FillRule::NonZero => PathFillRule::NonZero,
+        usvg::FillRule::EvenOdd => PathFillRule::EvenOdd,
+    }
+}
+
+fn push_svg_path(ctx: &mut RecordContext<'_>, path: &usvg::Path) -> DesignResult<PathId> {
+    ctx.dedup_or_push_glyph_path(PathData::from_tiny_skia_path(path.data()))
+}
+
+fn push_paint(
+    ctx: &mut RecordContext<'_>,
+    paint: &usvg::Paint,
+    opacity: usvg::Opacity,
+    size: [f32; 2],
+) -> DesignResult<ResolvedPaint> {
+    Ok(
+        match native_paint(paint, opacity, size).ok_or_else(|| unscanned("paint"))? {
+            NativePaint::Solid(color) => ResolvedPaint::Solid(color),
+            NativePaint::Linear(stops, transform) => ResolvedPaint::LinearGradient {
+                stops: ctx.builder.push_stops(stops)?,
+                transform,
+            },
+            NativePaint::Radial(stops, transform) => ResolvedPaint::RadialGradient {
+                stops: ctx.builder.push_stops(stops)?,
+                transform,
+            },
+        },
+    )
+}
+
+fn record_path(
+    ctx: &mut RecordContext<'_>,
+    path: &usvg::Path,
+    ts: Transform,
+    size: [f32; 2],
+) -> DesignResult<()> {
+    if !path.is_visible() {
+        return Ok(());
+    }
+    match path.paint_order() {
+        usvg::PaintOrder::FillAndStroke => {
+            record_fill(ctx, path, ts, size)?;
+            record_stroke(ctx, path, ts, size)
+        }
+        usvg::PaintOrder::StrokeAndFill => {
+            record_stroke(ctx, path, ts, size)?;
+            record_fill(ctx, path, ts, size)
+        }
+    }
+}
+
+fn record_fill(
+    ctx: &mut RecordContext<'_>,
+    path: &usvg::Path,
+    ts: Transform,
+    size: [f32; 2],
+) -> DesignResult<()> {
+    let Some(fill) = path.fill().filter(|_| has_fill_area(path)) else {
+        return Ok(());
+    };
+    let paint = push_paint(ctx, fill.paint(), fill.opacity(), size)?;
+    let path = push_svg_path(ctx, path)?;
+    ctx.builder.push_cmd(PaintCmd::FillPath {
+        path,
+        fill_rule: map_fill_rule(fill.rule()),
+        transform: skia_to_transform2d(ts),
+        node_size: size,
+        paint,
+        blend_mode: BlendMode::Normal,
+        opacity: 1.0,
+    })?;
+    Ok(())
+}
+
+fn record_stroke(
+    ctx: &mut RecordContext<'_>,
+    path: &usvg::Path,
+    ts: Transform,
+    size: [f32; 2],
+) -> DesignResult<()> {
+    let Some(stroke) = path.stroke() else {
+        return Ok(());
+    };
+    let spec = native_stroke(stroke).ok_or_else(|| unscanned("stroke"))?;
+    let paint = push_paint(ctx, stroke.paint(), stroke.opacity(), size)?;
+    let path = push_svg_path(ctx, path)?;
+    ctx.builder.push_cmd(PaintCmd::StrokePath {
+        path,
+        fill_rule: PathFillRule::NonZero,
+        transform: skia_to_transform2d(ts),
+        node_size: size,
+        stroke: spec,
+        paint,
+        blend_mode: BlendMode::Normal,
+        opacity: 1.0,
+    })?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scan(body: &str) -> (bool, IconFontEvents) {
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24">{body}</svg>"#
+        );
+        let (parsed, mut events) = parse_icon_svg(&svg);
+        let tree = parsed.unwrap();
+        let native = scan_group(tree.root(), svg_size(&tree), &mut events.missing_glyphs);
+        (native, events)
+    }
+
+    fn gradient_rect(gradient: &str) -> bool {
+        let stops = r#"<stop offset="0" stop-color="red"/><stop offset="1" stop-color="blue"/>"#;
+        let body = gradient.replace("STOPS", stops);
+        scan(&format!(
+            r#"{body}<rect width="20" height="10" fill="url(#g)"/>"#
+        ))
+        .0
+    }
+
+    #[test]
+    fn generic_and_embedded_families_resolve_without_diagnostics() {
+        for family in [
+            "sans-serif",
+            "serif",
+            "cursive",
+            "fantasy",
+            "monospace",
+            "Inter",
+            "JetBrains Mono",
+        ] {
+            let (native, events) =
+                scan(&format!(r#"<text y="12" font-family="{family}">Ab</text>"#));
+            assert!(native, "{family}");
+            assert!(events.fallbacks.is_empty(), "{family}: {events:?}");
+            assert!(events.missing_glyphs.is_empty(), "{family}: {events:?}");
+        }
+        assert!(scan(r#"<text y="12">Ab</text>"#).1.fallbacks.is_empty());
+    }
+
+    #[test]
+    fn css_and_inherited_font_misses_are_reported() {
+        let css =
+            r#"<style>.t { font-family: "Nope Sans" }</style><text class="t" y="12">A</text>"#;
+        let inherited = r#"<g font-family="Nope Sans"><text y="12">A</text></g>"#;
+        for body in [css, inherited] {
+            let (_, events) = scan(body);
+            let expected = ("Nope Sans".to_owned(), SANS_FAMILY.to_owned());
+            assert_eq!(events.fallbacks, BTreeSet::from([expected]), "{body}");
+        }
+        let (_, events) = scan("<text y=\"12\">A\u{6f22}\u{5b57}</text>");
+        let expected = ["\u{5b57}".to_owned(), "\u{6f22}".to_owned()];
+        assert_eq!(events.missing_glyphs, BTreeSet::from(expected));
+    }
+
+    #[test]
+    fn features_the_ir_cannot_express_route_to_resvg() {
+        let rect = r#"<rect width="9" height="9""#;
+        assert!(scan(&format!("{rect}/>")).0);
+        for body in [
+            format!(r#"<mask id="m">{rect} fill="white"/></mask>{rect} mask="url(#m)"/>"#),
+            format!(
+                r#"<filter id="f"><feGaussianBlur stdDeviation="1"/></filter>{rect} filter="url(#f)"/>"#
+            ),
+            format!(r#"{rect} shape-rendering="crispEdges"/>"#),
+        ] {
+            assert!(!scan(&body).0, "{body}");
+        }
+        assert!(gradient_rect(
+            r#"<linearGradient id="g">STOPS</linearGradient>"#
+        ));
+        assert!(gradient_rect(
+            r#"<radialGradient id="g">STOPS</radialGradient>"#
+        ));
+        for gradient in [
+            r#"<linearGradient id="g" x2="0.5" spreadMethod="repeat">STOPS</linearGradient>"#,
+            r#"<linearGradient id="g" x2="0.5" spreadMethod="reflect">STOPS</linearGradient>"#,
+            r#"<radialGradient id="g" fx="0.3">STOPS</radialGradient>"#,
+        ] {
+            assert!(!gradient_rect(gradient), "{gradient}");
+        }
+    }
+}

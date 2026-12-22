@@ -1,0 +1,435 @@
+use crate::error::{DesignError, DesignResult};
+use crate::ir::{BooleanOp, NodeId, NodeKind, NodeRecord, OccurrenceId, Transform2D};
+use crate::layout::resolve_occurrence;
+use crate::raster::geometry::scale_vector_path_for_node;
+use crate::raster::{resolve_fill_rule, resolve_occurrence_box};
+
+use super::record_ctx::RecordContext;
+use super::record_scene::{record_drop_shadows, record_inner_shadows, record_path_fill};
+use super::record_strokes::emit_single_stroke;
+use super::{BooleanExpr, BooleanId, EffectSource, PaintCmd, PathFillRule};
+
+pub(crate) fn record_boolean_expr(
+    ctx: &mut RecordContext<'_>,
+    node: &NodeRecord,
+    children: &[(OccurrenceId, NodeId)],
+    world_ts: Transform2D,
+    abs_origin: (f32, f32),
+) -> DesignResult<Option<BooleanId>> {
+    match build_boolean_expr(ctx, node, children, world_ts, abs_origin, 0)? {
+        Some(expr) => ctx.builder.push_boolean(expr).map(Some),
+        None => Ok(None),
+    }
+}
+
+fn build_boolean_expr(
+    ctx: &mut RecordContext<'_>,
+    node: &NodeRecord,
+    children: &[(OccurrenceId, NodeId)],
+    world_ts: Transform2D,
+    abs_origin: (f32, f32),
+    depth: usize,
+) -> DesignResult<Option<BooleanExpr>> {
+    let max_depth = ctx.limits.max_ast_depth;
+    if depth > max_depth {
+        return Err(DesignError::LimitExceeded {
+            limit: "MAX_AST_DEPTH",
+            actual: depth as u64,
+            max: max_depth as u64,
+        });
+    }
+    let (doc, resolved) = (ctx.doc, ctx.resolved);
+    let mut operands = Vec::with_capacity(children.len());
+    for (child_occ, child_src) in children {
+        let Some(child) = resolve_occurrence(doc, resolved, child_occ, child_src) else {
+            continue;
+        };
+        let child_node = child.node.as_ref();
+        if !child_node.visible || child_node.opacity <= 0.0 {
+            continue;
+        }
+        let (x, y, w, h) =
+            resolve_occurrence_box(resolved, &child.occ_id, child_node, Some(abs_origin));
+        let child_ts = ctx.resolve_occurrence_scene_transform(
+            &child.occ_id,
+            child_node,
+            world_ts,
+            Some(abs_origin),
+            None,
+            x,
+            y,
+            w,
+            h,
+        );
+        if child_node.kind == NodeKind::BooleanOperation {
+            let nested = build_boolean_expr(
+                ctx,
+                child_node,
+                &child.children,
+                child_ts,
+                (x, y),
+                depth + 1,
+            )?;
+            operands.extend(nested);
+        } else if let Some(path) = ctx.build_node_path_for_ctx(child_node, w, h)? {
+            operands.push(BooleanExpr::Leaf {
+                path: ctx.push_skia_path(&path)?,
+                fill_rule: PathFillRule::from_skia(resolve_fill_rule(child_node)),
+                transform: child_ts,
+            });
+        }
+    }
+    if operands.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(BooleanExpr::Combine {
+        op: node.boolean_op.unwrap_or(BooleanOp::Union),
+        children: operands,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_boolean_operation(
+    ctx: &mut RecordContext<'_>,
+    node: &NodeRecord,
+    children: &[(OccurrenceId, NodeId)],
+    world_ts: Transform2D,
+    abs_origin: (f32, f32),
+    w: f32,
+    h: f32,
+) -> DesignResult<()> {
+    let Some(bool_id) = record_boolean_expr(ctx, node, children, world_ts, abs_origin)? else {
+        return record_vector_fallback(ctx, node, world_ts, w, h);
+    };
+    let node_size = [w, h];
+    let source = EffectSource::Boolean(bool_id);
+
+    record_drop_shadows(ctx, node, source)?;
+    for fill in &node.fills {
+        if let Some(res) = ctx.resolve_paint(fill, node.id.as_str())? {
+            ctx.builder.push_cmd(PaintCmd::FillBoolean {
+                bool_id,
+                transform: world_ts,
+                node_size,
+                paint: res.paint,
+                blend_mode: res.blend_mode,
+                opacity: res.opacity,
+            })?;
+        }
+    }
+    record_inner_shadows(ctx, node, source)?;
+    for stroke in &node.strokes {
+        if !stroke.weight.is_finite() || stroke.weight <= 0.0 {
+            ctx.emit_unsupported_paint_diagnostic(&stroke.paint, node.id.as_str(), false)?;
+            continue;
+        }
+        if let Some(res) = ctx.resolve_paint(&stroke.paint, node.id.as_str())? {
+            ctx.builder.push_cmd(PaintCmd::StrokeBoolean {
+                bool_id,
+                transform: world_ts,
+                node_size,
+                weight: stroke.weight,
+                align: stroke.align,
+                paint: res.paint,
+                blend_mode: res.blend_mode,
+                opacity: res.opacity,
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn record_vector_fallback(
+    ctx: &mut RecordContext<'_>,
+    node: &NodeRecord,
+    world_ts: Transform2D,
+    w: f32,
+    h: f32,
+) -> DesignResult<()> {
+    let path = match node.vector.as_ref() {
+        Some(vector) => ctx
+            .build_vector_path_for_node(&vector.path_commands, node.id.as_str())?
+            .and_then(|p| scale_vector_path_for_node(node, p, w, h)),
+        None => None,
+    };
+    let Some(path) = path else {
+        return ctx.collect_node_paint_diagnostics(node, true, true);
+    };
+    let fill_rule = PathFillRule::from_skia(resolve_fill_rule(node));
+    let path = ctx.push_skia_path(&path)?;
+    let source = EffectSource::Path {
+        path,
+        fill_rule,
+        transform: world_ts,
+    };
+    record_drop_shadows(ctx, node, source)?;
+    for fill in &node.fills {
+        record_path_fill(ctx, node, fill, &[(path, fill_rule)], world_ts, [w, h])?;
+    }
+    record_inner_shadows(ctx, node, source)?;
+    for stroke in &node.strokes {
+        emit_single_stroke(ctx, node, stroke, path, fill_rule, world_ts, w, h, false)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) mod test_support {
+    use super::super::record_scene::record_children_with_masks;
+    use super::*;
+    use crate::ir::{
+        AkDesignDocument, BlendMode, ColorRgba, FontFaceData, Paint, PaintKind, ResolvedView,
+        ShapedText, TextData, TextMetrics,
+    };
+    use crate::limits::{DesignLimits, RequestMemoryBudget};
+    use crate::raster::display_list::{DisplayList, RecordInputs};
+    use crate::traits::{IconResolver, TextShaper};
+
+    struct NoopServices;
+
+    impl IconResolver for NoopServices {
+        fn resolve_svg(&self, _: &str) -> Option<&'static str> {
+            None
+        }
+        fn list_icons(&self) -> Vec<&'static str> {
+            Vec::new()
+        }
+    }
+
+    impl TextShaper for NoopServices {
+        fn measure_text(
+            &self,
+            _: &TextData,
+            _: Option<f32>,
+            _: Option<f32>,
+        ) -> DesignResult<TextMetrics> {
+            Ok(TextMetrics::default())
+        }
+        fn shape_text(
+            &self,
+            _: &TextData,
+            _: Option<f32>,
+            _: Option<f32>,
+        ) -> DesignResult<ShapedText> {
+            Ok(ShapedText::default())
+        }
+        fn font_face(&self, _: &str) -> Option<FontFaceData> {
+            None
+        }
+        fn available_fonts(&self) -> Vec<String> {
+            Vec::new()
+        }
+    }
+
+    pub(crate) fn solid(r: f32) -> Paint {
+        Paint {
+            visible: true,
+            opacity: 1.0,
+            blend_mode: BlendMode::Normal,
+            kind: PaintKind::Solid {
+                color: ColorRgba::new(r, 0.0, 0.0, 1.0),
+                token_ref: None,
+            },
+        }
+    }
+
+    pub(crate) fn node(id: &str, kind: NodeKind, xywh: [f32; 4], children: &[&str]) -> NodeRecord {
+        let mut transform = Transform2D::identity();
+        (transform.m02, transform.m12) = (xywh[0], xywh[1]);
+        NodeRecord {
+            id: NodeId::new(id),
+            kind,
+            transform,
+            width: xywh[2],
+            height: xywh[3],
+            children: children.iter().map(|c| NodeId::new(*c)).collect(),
+            ..NodeRecord::default()
+        }
+    }
+
+    pub(crate) fn record_root(
+        nodes: Vec<NodeRecord>,
+        resolved: &ResolvedView,
+        root: &str,
+    ) -> DisplayList {
+        let doc = AkDesignDocument {
+            nodes: nodes.into_iter().map(|n| (n.id.clone(), n)).collect(),
+            ..AkDesignDocument::default()
+        };
+        let svc = NoopServices;
+        let inputs = RecordInputs {
+            doc: &doc,
+            resolved,
+            shaper: &svc,
+            icons: &svc,
+            prepared: None,
+            cosmic_shaper: None,
+            limits: DesignLimits::default(),
+            budget: RequestMemoryBudget::new(4 * 1024 * 1024),
+        };
+        let mut ctx = RecordContext::new(inputs, [0.0, 0.0, 200.0, 200.0], None).unwrap();
+        let roots = [(OccurrenceId::new(root), NodeId::new(root))];
+        record_children_with_masks(&mut ctx, &roots, Transform2D::identity(), None).unwrap();
+        ctx.finish()
+    }
+
+    pub(crate) fn command_tags(list: &DisplayList) -> Vec<&'static str> {
+        list.commands
+            .iter()
+            .map(|cmd| match cmd {
+                PaintCmd::BeginSubtree { .. } => "begin",
+                PaintCmd::EndSubtree => "end",
+                PaintCmd::FillPath { .. } => "fill",
+                PaintCmd::StrokePath { .. } => "stroke",
+                PaintCmd::PushClip { .. } => "clip",
+                PaintCmd::PopClip => "unclip",
+                PaintCmd::PushIsolatedLayer { .. } => "iso",
+                PaintCmd::PopIsolatedLayer => "uniso",
+                PaintCmd::PushPassThroughLayer { .. } => "pass",
+                PaintCmd::PopPassThroughLayer => "unpass",
+                PaintCmd::PushMaskGroup { .. } => "mask",
+                PaintCmd::BeginMaskContent => "masked",
+                PaintCmd::PopMaskGroup => "unmask",
+                PaintCmd::BackgroundBlur { .. } => "bgblur",
+                PaintCmd::DropShadow { .. } => "drop",
+                PaintCmd::InnerShadow { .. } => "inner",
+                PaintCmd::FillBoolean { .. } => "fillbool",
+                PaintCmd::StrokeBoolean { .. } => "strokebool",
+                PaintCmd::DrawSvgIcon { .. } => "svg",
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::{command_tags, node, record_root, solid};
+    use super::*;
+    use crate::ir::{
+        BlendMode, ColorRgba, Effect, EffectKind, ResolvedView, Stroke, StrokeAlign, VectorData,
+    };
+
+    const BOX: [f32; 4] = [100.0, 50.0, 40.0, 30.0];
+
+    fn styled_boolean(id: &str, op: BooleanOp, children: &[&str]) -> NodeRecord {
+        let mut n = node(id, NodeKind::BooleanOperation, BOX, children);
+        n.boolean_op = Some(op);
+        n.fills = vec![solid(0.5)];
+        n.strokes = vec![Stroke {
+            paint: solid(1.0),
+            weight: 2.0,
+            align: StrokeAlign::Outside,
+            ..Stroke::default()
+        }];
+        n.effects = [
+            EffectKind::InnerShadow {
+                color: ColorRgba::default(),
+                offset_x: 0.0,
+                offset_y: 1.0,
+                radius: 2.0,
+                spread: 0.0,
+            },
+            EffectKind::DropShadow {
+                color: ColorRgba::default(),
+                offset_x: 0.0,
+                offset_y: 1.0,
+                radius: 2.0,
+                spread: 0.0,
+                show_shadow_behind_node: true,
+            },
+        ]
+        .into_iter()
+        .map(|kind| Effect {
+            visible: true,
+            blend_mode: BlendMode::Normal,
+            kind,
+        })
+        .collect();
+        n
+    }
+
+    fn rect(id: &str, x: f32, y: f32) -> NodeRecord {
+        node(id, NodeKind::Rectangle, [x, y, 10.0, 10.0], &[])
+    }
+
+    fn leaf_origin(expr: &BooleanExpr) -> (f32, f32) {
+        let BooleanExpr::Leaf { transform, .. } = expr else {
+            panic!("expected leaf");
+        };
+        (transform.m02, transform.m12)
+    }
+
+    #[test]
+    fn nested_operands_keep_order_and_scene_space_transforms() {
+        let mut nested = node(
+            "n",
+            NodeKind::BooleanOperation,
+            [5.0, 6.0, 20.0, 20.0],
+            &["c", "d"],
+        );
+        nested.boolean_op = Some(BooleanOp::Exclude);
+        let mut hidden = rect("h", 9.0, 9.0);
+        hidden.visible = false;
+        let list = record_root(
+            vec![
+                styled_boolean("root", BooleanOp::Subtract, &["a", "h", "n", "b"]),
+                rect("a", 1.0, 2.0),
+                hidden,
+                nested,
+                rect("b", 3.0, 4.0),
+                rect("c", 1.0, 1.0),
+                rect("d", 2.0, 2.0),
+            ],
+            &ResolvedView::default(),
+            "root",
+        );
+        assert_eq!(
+            command_tags(&list),
+            ["begin", "drop", "fillbool", "inner", "strokebool", "end"]
+        );
+        let [
+            BooleanExpr::Combine {
+                op: BooleanOp::Subtract,
+                children,
+            },
+        ] = list.booleans.as_slice()
+        else {
+            panic!("expected one subtract expression");
+        };
+        assert_eq!(children.len(), 3);
+        assert_eq!(leaf_origin(&children[0]), (101.0, 52.0));
+        assert_eq!(leaf_origin(&children[2]), (103.0, 54.0));
+        let BooleanExpr::Combine {
+            op: BooleanOp::Exclude,
+            children: inner,
+        } = &children[1]
+        else {
+            panic!("expected nested exclude");
+        };
+        assert_eq!(leaf_origin(&inner[0]), (106.0, 57.0));
+        assert_eq!(leaf_origin(&inner[1]), (107.0, 58.0));
+    }
+
+    #[test]
+    fn childless_boolean_falls_back_to_its_vector_path() {
+        let mut root = styled_boolean("root", BooleanOp::Union, &[]);
+        root.vector = Some(VectorData {
+            path_commands: vec!["M0 0L10 0L10 10Z".to_owned()],
+            ..VectorData::default()
+        });
+        let list = record_root(vec![root], &ResolvedView::default(), "root");
+        assert_eq!(
+            command_tags(&list),
+            ["begin", "drop", "fill", "inner", "stroke", "end"]
+        );
+        assert!(list.booleans.is_empty());
+        assert!(matches!(
+            list.commands[1],
+            PaintCmd::DropShadow {
+                source: EffectSource::Path { .. },
+                show_behind_node: true,
+                ..
+            }
+        ));
+    }
+}

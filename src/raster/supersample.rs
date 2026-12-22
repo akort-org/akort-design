@@ -1,21 +1,17 @@
-use std::collections::BTreeSet;
-
-use tiny_skia::{Mask, Pixmap, Point, PremultipliedColorU8, Transform};
+use tiny_skia::{Pixmap, PremultipliedColorU8, Transform};
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     AkDesignDocument, CapabilityDiagnostic, ColorRgba, NodeId, OccurrenceId, ResolvedRenderBackend,
     ResolvedView,
 };
-use crate::layout::ResolvedOccurrence;
 use crate::limits::{MAX_RENDER_EDGE, MAX_RENDER_PIXELS, RequestMemoryBudget};
 
+use super::cpu::{CpuReplayParams, CpuTinySkiaBackend};
+use super::display_list::DisplayList;
 use super::halo::compute_supersample_halo_pad;
 use super::surface::{alloc_budgeted_pixmap, compute_surface_size, finalize_raster_output};
-use super::transforms::subtree_has_unbounded_ink;
-use super::{
-    RasterOptions, RasterOutput, Rasterizer, RenderSession, paint, push_diagnostic_dedup_into,
-};
+use super::{RasterOptions, RasterOutput, Rasterizer, paint, push_diagnostic_dedup_into};
 
 const SS_BAND_CAP_BYTES: usize = 6 * 1024 * 1024;
 const SS_MIN_BAND_H: u32 = 16;
@@ -157,9 +153,17 @@ pub(super) fn downsample_2x_band_into_canvas(
     }
 }
 
+fn supersample_fallback_diag(code: &str, message: String) -> CapabilityDiagnostic {
+    CapabilityDiagnostic {
+        code: code.to_owned(),
+        node_id: None,
+        message,
+    }
+}
+
 impl<'a> Rasterizer<'a> {
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn render_surface_with_banded_supersample<F>(
+    pub(super) fn render_surface_with_banded_supersample(
         &self,
         crop_bounds: (f32, f32, f32, f32),
         background: Option<ColorRgba>,
@@ -167,11 +171,8 @@ impl<'a> Rasterizer<'a> {
         roots: Option<&[(OccurrenceId, NodeId)]>,
         backend_used: ResolvedRenderBackend,
         backend_diag: Option<CapabilityDiagnostic>,
-        mut render_pass: F,
-    ) -> DesignResult<RasterOutput>
-    where
-        F: FnMut(&mut RenderSession<'_>, &mut Pixmap, Transform) -> DesignResult<()>,
-    {
+        record: impl FnOnce() -> DesignResult<(DisplayList, Vec<CapabilityDiagnostic>)>,
+    ) -> DesignResult<RasterOutput> {
         let (crop_x, crop_y, base_w, base_h) = crop_bounds;
         let (px_w, px_h, scale) = compute_surface_size(base_w.max(1.0), base_h.max(1.0), opts)?;
         let (mut canvas, canvas_res) = alloc_budgeted_pixmap(&opts.budget, px_w, px_h)?;
@@ -179,7 +180,7 @@ impl<'a> Rasterizer<'a> {
         let clear_color = bg_skia.unwrap_or(tiny_skia::Color::TRANSPARENT);
         let base_viewport_ts = Transform::from_scale(scale, scale).pre_translate(-crop_x, -crop_y);
 
-        let mut session = RenderSession::new(self, opts.budget.clone(), scale, base_viewport_ts);
+        let (display_list, recorded_diagnostics) = record()?;
         let plan = plan_banded_supersample(
             self.doc,
             self.resolved,
@@ -190,6 +191,9 @@ impl<'a> Rasterizer<'a> {
             scale,
         );
 
+        let mut cpu_backend = CpuTinySkiaBackend::new(self.assets, opts.budget.clone());
+        let mut replay_diagnostics: Vec<CapabilityDiagnostic> = Vec::new();
+        let mut fallback_diag: Option<CapabilityDiagnostic> = None;
         let mut use_1x = false;
         match plan {
             SupersamplePlan::Active {
@@ -203,9 +207,7 @@ impl<'a> Rasterizer<'a> {
                     let eff_scale = scale * 2.0;
                     let ss_base_ts =
                         Transform::from_scale(eff_scale, eff_scale).pre_translate(-crop_x, -crop_y);
-                    session.scale = eff_scale;
-                    session.band_cull_active = multi_band;
-                    session.band_cull_pad_px = if multi_band { (pad as f32) * 2.0 } else { 0.0 };
+                    let band_cull_pad_px = if multi_band { (pad as f32) * 2.0 } else { 0.0 };
 
                     let mut y0: u32 = 0;
                     let mut pass_limit_err: Option<(&'static str, u64, u64)> = None;
@@ -217,8 +219,18 @@ impl<'a> Rasterizer<'a> {
                         let band_viewport_ts =
                             Transform::from_translate(0.0, -(src_y0 as f32) * 2.0)
                                 .pre_concat(ss_base_ts);
-                        session.viewport_ts = band_viewport_ts;
-                        match render_pass(&mut session, &mut band_pixmap, band_viewport_ts) {
+                        let params = CpuReplayParams {
+                            viewport_ts: band_viewport_ts,
+                            eff_scale,
+                            band_cull_active: multi_band,
+                            band_cull_pad_px,
+                        };
+                        match cpu_backend.replay_into_pixmap(
+                            &display_list,
+                            &mut band_pixmap,
+                            params,
+                            &mut replay_diagnostics,
+                        ) {
                             Ok(()) => {}
                             Err(DesignError::LimitExceeded { limit, actual, max }) => {
                                 pass_limit_err = Some((limit, actual, max));
@@ -240,56 +252,48 @@ impl<'a> Rasterizer<'a> {
                     drop(band_res);
                     if let Some((limit, actual, max)) = pass_limit_err {
                         canvas.fill(clear_color);
-                        session =
-                            RenderSession::new(self, opts.budget.clone(), scale, base_viewport_ts);
-                        session.push_diagnostic_dedup(CapabilityDiagnostic {
-                            code: "SupersampleBudgetFallback".to_owned(),
-                            node_id: None,
-                            message: format!(
+                        replay_diagnostics.clear();
+                        // A fresh backend releases the failed pass's decoded images and stroke cache.
+                        cpu_backend = CpuTinySkiaBackend::new(self.assets, opts.budget.clone());
+                        fallback_diag = Some(supersample_fallback_diag(
+                            "SupersampleBudgetFallback",
+                            format!(
                                 "2x supersample pass exceeded {limit} ({actual} > {max}); falling back to 1x rendering"
                             ),
-                        });
+                        ));
                         use_1x = true;
-                    } else if multi_band {
-                        let raw_diags = std::mem::take(&mut session.diagnostics);
-                        for diag in raw_diags {
-                            session.push_diagnostic_dedup(diag);
-                        }
                     }
                 }
                 Err(DesignError::LimitExceeded { .. }) => {
-                    session.push_diagnostic_dedup(CapabilityDiagnostic {
-                        code: "SupersampleBudgetFallback".to_owned(),
-                        node_id: None,
-                        message: format!(
+                    fallback_diag = Some(supersample_fallback_diag(
+                        "SupersampleBudgetFallback",
+                        format!(
                             "insufficient memory budget for 2x supersample band ({ss_w}x{scratch_h}); falling back to 1x rendering"
                         ),
-                    });
+                    ));
                     use_1x = true;
                 }
                 Err(err) => return Err(err),
             },
             SupersamplePlan::EdgeLimitFallback { ss_w, max_edge } => {
-                session.push_diagnostic_dedup(CapabilityDiagnostic {
-                    code: "SupersampleEdgeLimitFallback".to_owned(),
-                    node_id: None,
-                    message: format!(
+                fallback_diag = Some(supersample_fallback_diag(
+                    "SupersampleEdgeLimitFallback",
+                    format!(
                         "2x supersample width ({ss_w}px) exceeds MAX_RENDER_EDGE ({max_edge}px); falling back to 1x rendering"
                     ),
-                });
+                ));
                 use_1x = true;
             }
             SupersamplePlan::BudgetFallback {
                 available_bytes,
                 required_bytes,
             } => {
-                session.push_diagnostic_dedup(CapabilityDiagnostic {
-                    code: "SupersampleBudgetFallback".to_owned(),
-                    node_id: None,
-                    message: format!(
+                fallback_diag = Some(supersample_fallback_diag(
+                    "SupersampleBudgetFallback",
+                    format!(
                         "available supersample budget ({available_bytes} bytes) below minimum 2x band requirement ({required_bytes} bytes); falling back to 1x rendering"
                     ),
-                });
+                ));
                 use_1x = true;
             }
             SupersamplePlan::Inactive => {
@@ -301,16 +305,31 @@ impl<'a> Rasterizer<'a> {
             if let Some(bg) = bg_skia {
                 canvas.fill(bg);
             }
-            session.scale = scale;
-            session.viewport_ts = base_viewport_ts;
-            session.band_cull_active = false;
-            session.band_cull_pad_px = 0.0;
-            render_pass(&mut session, &mut canvas, base_viewport_ts)?;
+            let params = CpuReplayParams {
+                viewport_ts: base_viewport_ts,
+                eff_scale: scale,
+                band_cull_active: false,
+                band_cull_pad_px: 0.0,
+            };
+            cpu_backend.replay_into_pixmap(
+                &display_list,
+                &mut canvas,
+                params,
+                &mut replay_diagnostics,
+            )?;
         }
 
-        let mut diagnostics = std::mem::take(&mut session.diagnostics);
-        drop(session);
-        if let Some(diag) = backend_diag {
+        // Release IR and decoded-image reservations before PNG encoding charges the same budget.
+        drop(display_list);
+        drop(cpu_backend);
+
+        let mut diagnostics = Vec::with_capacity(recorded_diagnostics.len());
+        for diag in recorded_diagnostics
+            .into_iter()
+            .chain(fallback_diag)
+            .chain(replay_diagnostics)
+            .chain(backend_diag)
+        {
             push_diagnostic_dedup_into(&mut diagnostics, diag);
         }
 
@@ -322,64 +341,6 @@ impl<'a> Rasterizer<'a> {
             backend_used,
             &opts.budget,
         )
-    }
-}
-
-impl<'a> RenderSession<'a> {
-    pub(super) fn should_cull_occurrence_for_band(
-        &self,
-        occ: &ResolvedOccurrence<'_>,
-        override_world_ts: Option<Transform>,
-        clip_mask: Option<&Mask>,
-        target_height: u32,
-    ) -> bool {
-        if !self.band_cull_active || override_world_ts.is_some() || clip_mask.is_some() {
-            return false;
-        }
-        let Some(bx) = self.rasterizer.resolved.layout.get(&occ.occ_id) else {
-            return false;
-        };
-        if !bx.render_x.is_finite()
-            || !bx.render_y.is_finite()
-            || !bx.render_width.is_finite()
-            || !bx.render_height.is_finite()
-            || (bx.render_width <= 0.0 && bx.render_height <= 0.0)
-        {
-            return false;
-        }
-        let mut visited = BTreeSet::new();
-        if subtree_has_unbounded_ink(
-            self.rasterizer.doc,
-            self.rasterizer.resolved,
-            occ,
-            &mut visited,
-        ) {
-            return false;
-        }
-        let corners = [
-            Point::from_xy(bx.render_x, bx.render_y),
-            Point::from_xy(bx.render_x + bx.render_width, bx.render_y),
-            Point::from_xy(
-                bx.render_x + bx.render_width,
-                bx.render_y + bx.render_height,
-            ),
-            Point::from_xy(bx.render_x, bx.render_y + bx.render_height),
-        ];
-        let mut min_y = f32::INFINITY;
-        let mut max_y = f32::NEG_INFINITY;
-        for mut pt in corners {
-            self.viewport_ts.map_point(&mut pt);
-            if !pt.y.is_finite() {
-                return false;
-            }
-            min_y = min_y.min(pt.y);
-            max_y = max_y.max(pt.y);
-        }
-        let pad_px = (64.0 * self.scale).max(self.band_cull_pad_px);
-        if !pad_px.is_finite() {
-            return false;
-        }
-        (max_y + pad_px) < 0.0 || (min_y - pad_px) > target_height as f32
     }
 }
 

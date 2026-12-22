@@ -2,6 +2,7 @@
 
 mod budgets_limits;
 mod common;
+mod display_list_parity;
 mod effects_masks;
 mod gradients_blends;
 mod pixel_diff;

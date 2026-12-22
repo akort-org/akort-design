@@ -6,8 +6,9 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 
 use crate::ir::{
     BlendMode, ColorRgba, ComponentPropDef, ComponentPropType, ConstraintAxis, Effect, EffectKind,
-    GradientStop, ImageScaleMode, InstanceOverride, MaskKind, NodeRecord, OverrideValue, Paint,
-    PaintKind, PropertyValue, Stroke, StrokeAlign, StrokeCap, StrokeJoin, TextRun, Transform2D,
+    GradientStop, ImageScaleMode, InstanceOverride, LayerFontOverride, LayerOverride,
+    LetterSpacing, LineHeight, MaskKind, NodeRecord, OverrideValue, Paint, PaintKind,
+    PropertyValue, SizingMode, Stroke, StrokeAlign, StrokeCap, StrokeJoin, TextRun, Transform2D,
     normalize_f32,
 };
 
@@ -111,6 +112,12 @@ pub(super) fn format_node_geometry_attrs<'a>(
         }
         if gp.col_span != 1 {
             let _ = write!(out, " col-span={}", gp.col_span);
+        }
+        if let Some(align) = gp.grid_child_horizontal_align {
+            let _ = write!(out, " grid-align-x={}", fmt_align(align));
+        }
+        if let Some(align) = gp.grid_child_vertical_align {
+            let _ = write!(out, " grid-align-y={}", fmt_align(align));
         }
     }
 
@@ -489,7 +496,9 @@ fn format_instance_override(out: &mut String, ov: &InstanceOverride, indent: usi
             let _ = writeln!(out, " visible={b}");
         }
         OverrideValue::Fills(paints) => {
-            if paints.len() == 1
+            if paints.is_empty() {
+                out.push_str(" fill=none\n");
+            } else if paints.len() == 1
                 && let Some(inline) = inline_solid_paint(&paints[0])
             {
                 let _ = writeln!(out, " fill={inline}");
@@ -532,8 +541,95 @@ fn format_instance_override(out: &mut String, ov: &InstanceOverride, indent: usi
         OverrideValue::Size { width, height } => {
             let _ = writeln!(out, " size=[{}, {}]", fmt_f32(*width), fmt_f32(*height));
         }
-        // No syntax yet: the parser rejects this key, so the override cannot be lost silently.
-        OverrideValue::Layer(_) => out.push_str(" layer=unsupported\n"),
+        OverrideValue::Layer(layer) => format_layer_override(out, layer),
+    }
+}
+
+fn format_layer_override(out: &mut String, layer: &LayerOverride) {
+    out.push_str(" layer {");
+    let attrs_start = out.len();
+    if let Some(arc) = layer.arc_data {
+        let _ = write!(
+            out,
+            " arc=[{}, {}, {}]",
+            fmt_f32(arc.start_angle),
+            fmt_f32(arc.end_angle),
+            fmt_f32(arc.inner_radius)
+        );
+    }
+    write_opt_f32(out, "stroke-weight", layer.stroke_weight);
+    if let Some(padding) = &layer.padding {
+        write_opt_f32(out, "pt", padding.top);
+        write_opt_f32(out, "pr", padding.right);
+        write_opt_f32(out, "pb", padding.bottom);
+        write_opt_f32(out, "pl", padding.left);
+    }
+    if let Some(spacing) = &layer.spacing {
+        write_opt_f32(out, "gap", spacing.gap);
+        write_opt_f32(out, "row-gap", spacing.counter_axis);
+    }
+    if let Some(sizing) = &layer.sizing {
+        for (key, mode) in [("w", sizing.horizontal), ("h", sizing.vertical)] {
+            if let Some(mode) = mode {
+                let _ = write!(out, " {key}={}", fmt_sizing_mode(mode));
+            }
+        }
+    }
+    if let Some(font) = &layer.font {
+        format_layer_font_attrs(out, font);
+    }
+    if out.len() > attrs_start {
+        out.push(' ');
+    }
+    out.push_str("}\n");
+}
+
+fn format_layer_font_attrs(out: &mut String, font: &LayerFontOverride) {
+    if let Some(family) = &font.family {
+        let _ = write!(out, " font=\"{}\"", escape_str(family));
+    }
+    if let Some(style) = &font.style {
+        let _ = write!(out, " font-style=\"{}\"", escape_str(style));
+    }
+    if let Some(weight) = font.weight {
+        let _ = write!(out, " font-weight={weight}");
+    }
+    if let Some(italic) = font.italic {
+        let _ = write!(out, " italic={italic}");
+    }
+    write_opt_f32(out, "font-size", font.size);
+    match font.line_height {
+        None => {}
+        Some(LineHeight::Auto) => out.push_str(" line-height=auto"),
+        Some(LineHeight::Pixels(px)) => {
+            let _ = write!(out, " line-height={}", fmt_f32(px));
+        }
+        Some(LineHeight::Percent(pct)) => {
+            let _ = write!(out, " line-height={}%", fmt_f32(pct));
+        }
+    }
+    match font.letter_spacing {
+        None => {}
+        Some(LetterSpacing::Pixels(px)) => {
+            let _ = write!(out, " letter-spacing={}", fmt_f32(px));
+        }
+        Some(LetterSpacing::Percent(pct)) => {
+            let _ = write!(out, " letter-spacing={}%", fmt_f32(pct));
+        }
+    }
+}
+
+fn write_opt_f32(out: &mut String, key: &str, value: Option<f32>) {
+    if let Some(value) = value {
+        let _ = write!(out, " {key}={}", fmt_f32(value));
+    }
+}
+
+fn fmt_sizing_mode(mode: SizingMode) -> &'static str {
+    match mode {
+        SizingMode::Fixed => "fixed",
+        SizingMode::Hug => "hug",
+        SizingMode::Fill => "fill",
     }
 }
 

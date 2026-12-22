@@ -17,8 +17,8 @@ use super::unix_ops::{
 use super::{
     AKORT_DIR, AtomicRenameError, CONFLICT_TMP_PREFIX, CONFLICTS_DIR, CONFLICTS_DIR_NAME,
     CommitFailpoint, CommitHooks, DELETED_DIR_NAME, MAX_CONFLICT_LEAF_BYTES, Phase2Abort,
-    Phase2Error, RESTORE_TMP_PREFIX, STAGED_DIR_NAME, TX_ACTIVE_DIR, TxDirs, TxManager, TxManifest,
-    TxManifestOp, TxOpKind, TxStepError,
+    Phase2Error, RESTORE_TMP_PREFIX, STAGED_DIR_NAME, StreamBuffer, TX_ACTIVE_DIR, TxDirs,
+    TxManager, TxManifest, TxManifestOp, TxOpKind, TxStepError,
 };
 
 static TMP_NONCE_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -261,6 +261,7 @@ pub(super) fn write_restore_tmp_from_fd(
     rollback_fd: BorrowedFd<'_>,
     op_idx: usize,
     hooks: &CommitHooks,
+    buf: &mut StreamBuffer,
 ) -> Result<(String, String), TxStepError> {
     let (src_fd, _src_st) = open_regular_file_at(src_dir, src_name, display_path)?;
     let pid = std::process::id();
@@ -286,6 +287,7 @@ pub(super) fn write_restore_tmp_from_fd(
         &mut dst_file,
         Some(CommitFailpoint::MidRollbackRestoreCopy(op_idx)),
         hooks,
+        buf,
     ) {
         Ok(sha) => {
             drop(dst_file);
@@ -337,6 +339,7 @@ impl TxManager {
     pub(super) fn stream_live_file_sha256_if_exists(
         &self,
         rel_path: &str,
+        buf: &mut StreamBuffer,
     ) -> DesignResult<Option<String>> {
         let parts = sanitize_target_path(rel_path)?;
         let (&leaf, parents) = parts
@@ -347,7 +350,7 @@ impl TxManager {
         else {
             return Ok(None);
         };
-        stream_sha256_at_if_exists(parent_handle.as_fd(), leaf, rel_path)
+        stream_sha256_at_if_exists(parent_handle.as_fd(), leaf, rel_path, buf)
     }
 
     pub(super) fn sweep_conflict_tmps(&self) -> DesignResult<usize> {
@@ -368,6 +371,7 @@ impl TxManager {
         tx_dirs: &TxDirs,
         manifest: &TxManifest,
         hooks: &CommitHooks,
+        buf: &mut StreamBuffer,
     ) -> Result<(), Phase2Error> {
         let tx_fd = open_subdir_if_exists(tx_dirs.active.as_fd(), &manifest.tx_id, TX_ACTIVE_DIR)
             .map_err(TxStepError::from)?
@@ -458,7 +462,7 @@ impl TxManager {
                             fsync_fd(target_dir.as_fd()).map_err(TxStepError::from)?;
                             hooks.check_failpoint(CommitFailpoint::AfterPublishExchange(op.idx))?;
                             let displaced_sha256 =
-                                stream_sha256_at(staged_fd.as_fd(), &idx_name, &op.rel_path)
+                                stream_sha256_at(staged_fd.as_fd(), &idx_name, &op.rel_path, buf)
                                     .map_err(TxStepError::from)?;
                             if op.pre_sha256.as_deref() != Some(displaced_sha256.as_str()) {
                                 return Err(Phase2Error::Abort(Phase2Abort::Conflict(format!(
@@ -520,7 +524,7 @@ impl TxManager {
                             fsync_fd(deleted_fd.as_fd()).map_err(TxStepError::from)?;
                             hooks.check_failpoint(CommitFailpoint::AfterDeleteArchive(op.idx))?;
                             let archived_sha256 =
-                                stream_sha256_at(deleted_fd.as_fd(), &idx_name, &op.rel_path)
+                                stream_sha256_at(deleted_fd.as_fd(), &idx_name, &op.rel_path, buf)
                                     .map_err(TxStepError::from)?;
                             if op.pre_sha256.as_deref() != Some(archived_sha256.as_str()) {
                                 return Err(Phase2Error::Abort(Phase2Abort::Conflict(format!(
@@ -561,13 +565,21 @@ impl TxManager {
         src_name: &str,
         rollback_fd: BorrowedFd<'_>,
         hooks: &CommitHooks,
+        buf: &mut StreamBuffer,
     ) -> Result<(), TxStepError> {
         let parts = sanitize_target_path(&op.rel_path)?;
         let (&leaf, parents) = parts
             .split_last()
             .ok_or_else(|| path_outside(&op.rel_path, "empty relative path"))?;
-        let (tmp_name, _sha) =
-            write_restore_tmp_from_fd(src_dir, src_name, &op.rel_path, rollback_fd, op.idx, hooks)?;
+        let (tmp_name, _sha) = write_restore_tmp_from_fd(
+            src_dir,
+            src_name,
+            &op.rel_path,
+            rollback_fd,
+            op.idx,
+            hooks,
+            buf,
+        )?;
         let target_dir =
             match open_or_create_dir_components(self.root_fd.as_fd(), &op.rel_path, parents) {
                 Ok(dir) => dir,

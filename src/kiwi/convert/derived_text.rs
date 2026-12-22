@@ -38,16 +38,29 @@ pub(super) fn extract_derived_glyphs_and_truncation(
         if collect_blobs && seen.insert(commands_blob) {
             push_budgeted_vec(&mut glyph_blobs, commands_blob, budget, res)?;
         }
-        let pos = g.field("position");
-        let f32_f = |k| g.field(k).and_then(KiwiValue::as_f32).unwrap_or(0.0);
+        // JSON stores a non-finite float as null, so drop it here as a reload would.
+        let finite = |v: Option<&KiwiValue>| {
+            v.and_then(KiwiValue::as_f32)
+                .filter(|value| value.is_finite())
+        };
+        let axis = |k| finite(g.field("position").and_then(|p| p.field(k)));
+        let code_points = g.field("emojiCodePoints").and_then(KiwiValue::as_array);
+        let mut emoji_code_points = Vec::new();
+        for code_point in code_points
+            .unwrap_or_default()
+            .iter()
+            .filter_map(KiwiValue::as_u32)
+        {
+            push_budgeted_vec(&mut emoji_code_points, code_point, budget, res)?;
+        }
         let glyph = DerivedTextGlyph {
             commands_blob,
-            position_x: pos.and_then(|p| p.field("x")).and_then(KiwiValue::as_f32),
-            position_y: pos.and_then(|p| p.field("y")).and_then(KiwiValue::as_f32),
-            rotation: f32_f("rotation"),
-            font_size: f32_f("fontSize"),
+            position_x: axis("x"),
+            position_y: axis("y"),
+            rotation: finite(g.field("rotation")).unwrap_or(0.0),
+            font_size: finite(g.field("fontSize")).unwrap_or(0.0),
             first_character: g.field("firstCharacter").and_then(KiwiValue::as_u32),
-            emoji_code_points: Vec::new(),
+            emoji_code_points,
         };
         push_budgeted_vec(&mut glyphs, glyph, budget, res)?;
     }
@@ -381,6 +394,61 @@ mod tests {
             .expect("extract uint truncation index derived text data");
         assert_eq!(dt_uint.truncation_start_index, Some(3));
     }
+
+    #[test]
+    fn extract_reads_emoji_code_points_and_charges_them() {
+        let emoji = KiwiValue::Array(vec![KiwiValue::Uint(9654), KiwiValue::Uint(65039)]);
+        let with_glyph = |extra: Option<KiwiValue>| {
+            let mut glyph = kv_map([("commandsBlob", KiwiValue::Uint(1658))]);
+            glyph.extend(extra.map(|v| ("emojiCodePoints".to_owned(), v)));
+            let glyphs = KiwiValue::Array(vec![KiwiValue::Object(glyph)]);
+            let value = KiwiValue::Object(kv_map([("glyphs", glyphs)]));
+            let budget = RequestMemoryBudget::default();
+            let mut res = budget.try_reserve(0).expect("empty reservation");
+            let (glyphs, ..) =
+                extract_derived_glyphs_and_truncation(&value, true, &budget, &mut res)
+                    .expect("extract glyphs");
+            (glyphs[0].emoji_code_points.clone(), res.bytes())
+        };
+        let (plain, plain_bytes) = with_glyph(None);
+        assert_eq!((plain.len(), plain.capacity()), (0, 0));
+        let (code_points, bytes) = with_glyph(Some(emoji));
+        assert_eq!(code_points, [9654, 65039]);
+        assert!(bytes >= plain_bytes + 2 * size_of::<u32>());
+    }
+
+    #[test]
+    fn non_finite_glyph_floats_import_as_their_json_reload() {
+        let position = KiwiValue::Object(kv_map([
+            ("x", KiwiValue::Float(f32::NAN)),
+            ("y", KiwiValue::Float(20.264)),
+        ]));
+        let glyph = KiwiValue::Object(kv_map([
+            ("commandsBlob", KiwiValue::Uint(1)),
+            ("position", position),
+            ("fontSize", KiwiValue::Float(f32::INFINITY)),
+            ("rotation", KiwiValue::Float(f32::NAN)),
+        ]));
+        let value = KiwiValue::Object(kv_map([("glyphs", KiwiValue::Array(vec![glyph]))]));
+        let schema = try_default_fig_schema().expect("embedded fig.kiwi.bin schema");
+        let budget = RequestMemoryBudget::default();
+        let (dt, _res) =
+            extract_derived_text_data(schema, &value, &budget).expect("extract non-finite glyph");
+        let expected = DerivedTextGlyph {
+            commands_blob: 1,
+            position_y: Some(20.264),
+            ..DerivedTextGlyph::default()
+        };
+        assert_eq!(dt.glyphs, [expected]);
+        let (raw, _raw_res) =
+            encode_message_with_budget(schema, "DerivedTextData", &value, &budget)
+                .expect("encode raw value");
+        assert_eq!(
+            dt.raw_kiwi_bytes, raw,
+            "wire bytes keep the original floats"
+        );
+    }
+
     #[test]
     fn exported_glyph_outlines_keep_font_unit_precision() {
         let bytes = include_bytes!("../../../assets/fonts/Inter-Regular.ttf");

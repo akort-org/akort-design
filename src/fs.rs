@@ -94,6 +94,10 @@ pub trait WorkspaceFs: Send + Sync {
         }
         Ok(entries)
     }
+    /// Opens a file for bounded streaming; `Ok(None)` means the backend cannot stream, so the caller must read into memory under its budget.
+    fn open_stream(&self, _rel_path: &str) -> DesignResult<Option<FileSection>> {
+        Ok(None)
+    }
     fn write_atomic(&self, rel_path: &str, contents: &[u8]) -> DesignResult<()>;
     fn stat_digest(&self, rel_path: &str) -> DesignResult<FileDigest>;
     /// Post-operation fallback that clamps `max_bytes` to `HARD_MAX_PROJECT_TOTAL_BYTES` and checks `digest.len` after delegating to `self.stat_digest`; custom external backends over untrusted or large files SHOULD override this with streaming/preflight enforcement (as `JailedFs` does) so memory and I/O remain bounded prior to full hashing.
@@ -382,6 +386,122 @@ impl JailedFs {
         Err(DesignError::UnsupportedPlatformJail)
     }
 
+    /// Atomically replaces `rel_path` with what `write` produces. `write` runs once; if it or any later step before the rename fails, the target keeps its old content.
+    #[cfg(unix)]
+    pub fn write_atomic_stream(
+        &self,
+        rel_path: &str,
+        write: &mut dyn FnMut(&mut std::fs::File) -> DesignResult<()>,
+    ) -> DesignResult<()> {
+        let components = sanitize_rel_path(rel_path, false)?;
+        let (leaf, parents) = components
+            .split_last()
+            .ok_or_else(|| path_outside(rel_path, "empty relative path"))?;
+        let dir_mode = Mode::RWXU | Mode::RGRP | Mode::XGRP | Mode::ROTH | Mode::XOTH;
+        let mut current: Option<OwnedFd> = None;
+        for &seg in parents {
+            let parent = current
+                .as_ref()
+                .map_or_else(|| self.root_fd.as_fd(), AsFd::as_fd);
+            match retry_on_intr(|| {
+                rustix::fs::openat(
+                    parent,
+                    seg,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+            }) {
+                Ok(next) => current = Some(next),
+                Err(Errno::NOENT) => {
+                    match retry_on_intr(|| rustix::fs::mkdirat(parent, seg, dir_mode)) {
+                        Ok(()) | Err(Errno::EXIST) => {}
+                        Err(err) => return Err(map_dir_open_err(err, rel_path)),
+                    }
+                    let next = retry_on_intr(|| {
+                        rustix::fs::openat(
+                            parent,
+                            seg,
+                            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                            Mode::empty(),
+                        )
+                    })
+                    .map_err(|err| map_dir_open_err(err, rel_path))?;
+                    current = Some(next);
+                }
+                Err(err) => return Err(map_dir_open_err(err, rel_path)),
+            }
+        }
+        let target_dir = current
+            .as_ref()
+            .map_or_else(|| self.root_fd.as_fd(), AsFd::as_fd);
+        match rustix::fs::statat(target_dir, *leaf, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile => {
+                return Err(path_outside(
+                    rel_path,
+                    "cannot overwrite non-regular file or symlink",
+                ));
+            }
+            Ok(_) | Err(Errno::NOENT) => {}
+            Err(err) => return Err(map_leaf_open_err(err, rel_path)),
+        }
+        let pid = std::process::id();
+        let mut tmp_pair: Option<(String, OwnedFd)> = None;
+        for _ in 0..64 {
+            let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let candidate = format!(".akort-tmp-{pid}-{seq}");
+            match retry_on_intr(|| {
+                rustix::fs::openat(
+                    target_dir,
+                    candidate.as_str(),
+                    OFlags::WRONLY
+                        | OFlags::CREATE
+                        | OFlags::EXCL
+                        | OFlags::NOFOLLOW
+                        | OFlags::CLOEXEC,
+                    Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::ROTH,
+                )
+            }) {
+                Ok(fd) => {
+                    tmp_pair = Some((candidate, fd));
+                    break;
+                }
+                Err(Errno::EXIST) => continue,
+                Err(err) => return Err(DesignError::Io(err.into())),
+            }
+        }
+        let (tmp_name, tmp_fd) = tmp_pair.ok_or_else(|| {
+            DesignError::Io(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "failed to create unique temporary file",
+            ))
+        })?;
+        let mut file = std::fs::File::from(tmp_fd);
+        let write_result = write(&mut file).and_then(|()| Ok(file.sync_all()?));
+        drop(file);
+        if let Err(err) = write_result {
+            let _ = rustix::fs::unlinkat(target_dir, tmp_name.as_str(), AtFlags::empty());
+            return Err(err);
+        }
+        if let Err(err) =
+            retry_on_intr(|| rustix::fs::renameat(target_dir, tmp_name.as_str(), target_dir, *leaf))
+        {
+            let _ = rustix::fs::unlinkat(target_dir, tmp_name.as_str(), AtFlags::empty());
+            return Err(DesignError::Io(err.into()));
+        }
+        retry_on_intr(|| rustix::fs::fsync(target_dir))
+            .map_err(|err| DesignError::Io(err.into()))?;
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    pub fn write_atomic_stream(
+        &self,
+        _rel_path: &str,
+        _write: &mut dyn FnMut(&mut std::fs::File) -> DesignResult<()>,
+    ) -> DesignResult<()> {
+        Err(DesignError::UnsupportedPlatformJail)
+    }
+
     /// Same digest as `stat_digest`, without a size limit; fails if the file changes while it is hashed.
     pub fn stat_digest_streamed(&self, rel_path: &str) -> DesignResult<FileDigest> {
         self.open_section(rel_path)?.digest()
@@ -611,108 +731,12 @@ impl WorkspaceFs for JailedFs {
         Ok(entries)
     }
 
+    fn open_stream(&self, rel_path: &str) -> DesignResult<Option<FileSection>> {
+        self.open_section(rel_path).map(Some)
+    }
+
     fn write_atomic(&self, rel_path: &str, contents: &[u8]) -> DesignResult<()> {
-        let components = sanitize_rel_path(rel_path, false)?;
-        let (leaf, parents) = components
-            .split_last()
-            .ok_or_else(|| path_outside(rel_path, "empty relative path"))?;
-        let dir_mode = Mode::RWXU | Mode::RGRP | Mode::XGRP | Mode::ROTH | Mode::XOTH;
-        let mut current: Option<OwnedFd> = None;
-        for &seg in parents {
-            let parent = current
-                .as_ref()
-                .map_or_else(|| self.root_fd.as_fd(), AsFd::as_fd);
-            match retry_on_intr(|| {
-                rustix::fs::openat(
-                    parent,
-                    seg,
-                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                    Mode::empty(),
-                )
-            }) {
-                Ok(next) => current = Some(next),
-                Err(Errno::NOENT) => {
-                    match retry_on_intr(|| rustix::fs::mkdirat(parent, seg, dir_mode)) {
-                        Ok(()) | Err(Errno::EXIST) => {}
-                        Err(err) => return Err(map_dir_open_err(err, rel_path)),
-                    }
-                    let next = retry_on_intr(|| {
-                        rustix::fs::openat(
-                            parent,
-                            seg,
-                            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                            Mode::empty(),
-                        )
-                    })
-                    .map_err(|err| map_dir_open_err(err, rel_path))?;
-                    current = Some(next);
-                }
-                Err(err) => return Err(map_dir_open_err(err, rel_path)),
-            }
-        }
-        let target_dir = current
-            .as_ref()
-            .map_or_else(|| self.root_fd.as_fd(), AsFd::as_fd);
-        match rustix::fs::statat(target_dir, *leaf, AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(st) if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile => {
-                return Err(path_outside(
-                    rel_path,
-                    "cannot overwrite non-regular file or symlink",
-                ));
-            }
-            Ok(_) | Err(Errno::NOENT) => {}
-            Err(err) => return Err(map_leaf_open_err(err, rel_path)),
-        }
-        let pid = std::process::id();
-        let mut tmp_pair: Option<(String, OwnedFd)> = None;
-        for _ in 0..64 {
-            let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let candidate = format!(".akort-tmp-{pid}-{seq}");
-            match retry_on_intr(|| {
-                rustix::fs::openat(
-                    target_dir,
-                    candidate.as_str(),
-                    OFlags::WRONLY
-                        | OFlags::CREATE
-                        | OFlags::EXCL
-                        | OFlags::NOFOLLOW
-                        | OFlags::CLOEXEC,
-                    Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::ROTH,
-                )
-            }) {
-                Ok(fd) => {
-                    tmp_pair = Some((candidate, fd));
-                    break;
-                }
-                Err(Errno::EXIST) => continue,
-                Err(err) => return Err(DesignError::Io(err.into())),
-            }
-        }
-        let (tmp_name, tmp_fd) = tmp_pair.ok_or_else(|| {
-            DesignError::Io(std::io::Error::new(
-                std::io::ErrorKind::AlreadyExists,
-                "failed to create unique temporary file",
-            ))
-        })?;
-        let write_result: std::io::Result<()> = (|| {
-            let mut file = std::fs::File::from(tmp_fd);
-            file.write_all(contents)?;
-            file.sync_all()?;
-            Ok(())
-        })();
-        if let Err(err) = write_result {
-            let _ = rustix::fs::unlinkat(target_dir, tmp_name.as_str(), AtFlags::empty());
-            return Err(DesignError::Io(err));
-        }
-        if let Err(err) =
-            retry_on_intr(|| rustix::fs::renameat(target_dir, tmp_name.as_str(), target_dir, *leaf))
-        {
-            let _ = rustix::fs::unlinkat(target_dir, tmp_name.as_str(), AtFlags::empty());
-            return Err(DesignError::Io(err.into()));
-        }
-        retry_on_intr(|| rustix::fs::fsync(target_dir))
-            .map_err(|err| DesignError::Io(err.into()))?;
-        Ok(())
+        self.write_atomic_stream(rel_path, &mut |file| Ok(file.write_all(contents)?))
     }
 
     fn stat_digest(&self, rel_path: &str) -> DesignResult<FileDigest> {
@@ -797,6 +821,10 @@ impl WorkspaceFs for JailedFs {
         Err(DesignError::UnsupportedPlatformJail)
     }
 
+    fn open_stream(&self, rel_path: &str) -> DesignResult<Option<FileSection>> {
+        self.open_section(rel_path).map(Some)
+    }
+
     fn write_atomic(&self, _rel_path: &str, _contents: &[u8]) -> DesignResult<()> {
         Err(DesignError::UnsupportedPlatformJail)
     }
@@ -811,5 +839,76 @@ impl WorkspaceFs for JailedFs {
         _max_bytes: usize,
     ) -> DesignResult<FileDigest> {
         Err(DesignError::UnsupportedPlatformJail)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    fn jail_with_target() -> (tempfile::TempDir, JailedFs) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("out")).unwrap();
+        std::fs::write(dir.path().join("out/a.fig"), b"old content").unwrap();
+        let jail = JailedFs::new(dir.path()).unwrap();
+        (dir, jail)
+    }
+
+    fn assert_only_target(jail: &JailedFs) {
+        let entries = jail.list_dir("out").unwrap();
+        let names: Vec<_> = entries.iter().map(|e| e.rel_path.as_str()).collect();
+        assert_eq!(names, ["out/a.fig"]);
+    }
+
+    #[test]
+    fn write_atomic_stream_replaces_the_target() {
+        let (_dir, jail) = jail_with_target();
+        let mut calls = 0;
+        jail.write_atomic_stream("out/a.fig", &mut |file| {
+            calls += 1;
+            file.write_all(b"new ")?;
+            file.write_all(b"bytes")?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(jail.read_bytes("out/a.fig", 64).unwrap(), b"new bytes");
+        assert_only_target(&jail);
+
+        jail.write_atomic("out/a.fig", b"plain").unwrap();
+        assert_eq!(jail.read_bytes("out/a.fig", 64).unwrap(), b"plain");
+        assert_only_target(&jail);
+    }
+
+    #[test]
+    fn write_atomic_stream_error_keeps_the_target_and_removes_the_temp_file() {
+        let (_dir, jail) = jail_with_target();
+        let err = jail
+            .write_atomic_stream("out/a.fig", &mut |file| {
+                file.write_all(b"partial")?;
+                Err(DesignError::Codec("encoder failed".to_owned()))
+            })
+            .unwrap_err();
+        assert!(
+            matches!(&err, DesignError::Codec(msg) if msg == "encoder failed"),
+            "{err:?}"
+        );
+        assert_eq!(jail.read_bytes("out/a.fig", 64).unwrap(), b"old content");
+        assert_only_target(&jail);
+    }
+
+    #[test]
+    fn open_stream_yields_the_jailed_file() {
+        let (_dir, jail) = jail_with_target();
+        let section = jail.open_stream("out/a.fig").unwrap().unwrap();
+        assert_eq!(
+            section.digest().unwrap(),
+            jail.stat_digest("out/a.fig").unwrap()
+        );
+        let err = jail.open_stream("../a.fig").unwrap_err();
+        assert!(
+            matches!(err, DesignError::PathOutsideRoot { .. }),
+            "{err:?}"
+        );
     }
 }

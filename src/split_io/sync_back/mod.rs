@@ -12,11 +12,12 @@ use crate::ir::{
     VariableCollection,
 };
 use crate::lang::parser::parse_source_with_limits;
-use crate::limits::DesignLimits;
+use crate::limits::{DesignLimits, RequestMemoryBudget};
 use crate::scene::tree::SLOT_ANCHOR_OVERRIDE_PREFIX;
 use crate::split_io::disambiguate_filename;
 use crate::split_io::split_import::{
-    apply_promoted_components, is_top_level_on_page, validate_document_budgets_with_limits,
+    BudgetedEditPlan, apply_promoted_components, is_top_level_on_page,
+    validate_document_budgets_with_limits,
 };
 use crate::traits::DesignFormatter;
 
@@ -90,6 +91,28 @@ pub fn sync_back_with_limits(
     formatter: &dyn DesignFormatter,
     limits: &DesignLimits,
 ) -> DesignResult<EditPlan> {
+    let budget = RequestMemoryBudget::new(limits.clamped_to_hard_ceilings().max_peak_request_bytes);
+    sync_back_with_budget(
+        edited_doc,
+        project,
+        incoming_assets,
+        existing_digests,
+        formatter,
+        limits,
+        &budget,
+    )
+    .map(|budgeted| budgeted.plan)
+}
+
+pub fn sync_back_with_budget(
+    edited_doc: &AkDesignDocument,
+    project: &SplitProject,
+    incoming_assets: Option<&AssetStore>,
+    existing_digests: &BTreeMap<String, FileDigest>,
+    formatter: &dyn DesignFormatter,
+    limits: &DesignLimits,
+    budget: &RequestMemoryBudget,
+) -> DesignResult<BudgetedEditPlan> {
     let clamped = limits.clamped_to_hard_ceilings();
     let limits = &clamped;
     validate_document_budgets_with_limits(edited_doc, limits)?;
@@ -471,5 +494,6 @@ pub fn sync_back_with_limits(
             new_page_paths,
         },
         limits,
+        budget,
     )
 }

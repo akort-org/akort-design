@@ -9,8 +9,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::DesignResult;
 use crate::ir::{
-    AkDesignDocument, DocumentColorProfile, ModuleKind, NodeId, NodeKind, PageMeta, ParseMode,
-    ParsedModule, SlotDecl, SlotFill, SourceId, SourceSpan, UseDecl, is_valid_source_id,
+    AkDesignDocument, DocumentColorProfile, INTERNAL_COMPONENTS_PAGE_ID, ModuleKind, NodeId,
+    NodeKind, PageMeta, ParseMode, ParsedModule, SlotDecl, SlotFill, SourceId, SourceSpan, UseDecl,
+    is_valid_source_id,
 };
 use crate::lang::formatter::{
     IMPLICIT_PAGE_ID, IMPLICIT_PAGE_NAME, MISSING_ID_PREFIX, assign_missing_ids_for_targets,
@@ -19,7 +20,7 @@ use crate::lang::formatter::{
 use crate::lang::lexer::{Token, TokenKind, lex_with_limits};
 use crate::limits::DesignLimits;
 
-use self::primitives::{is_node_keyword, token_desc};
+use self::primitives::{is_node_keyword, parse_node_keyword, token_desc};
 
 pub fn parse_source(
     source: &str,
@@ -75,6 +76,8 @@ pub fn parse_source_with_limits(
         has_explicit_page: false,
         loose_root_children: Vec::new(),
         top_level_kinds: Vec::new(),
+        internal_roots: Vec::new(),
+        has_internal_components: false,
     };
     parser.parse_file()
 }
@@ -105,6 +108,8 @@ pub(super) struct Parser<'a> {
     pub(super) has_explicit_page: bool,
     pub(super) loose_root_children: Vec<NodeId>,
     pub(super) top_level_kinds: Vec<(NodeKind, bool)>,
+    pub(super) internal_roots: Vec<NodeId>,
+    pub(super) has_internal_components: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -137,7 +142,7 @@ impl<'a> Parser<'a> {
                     return Err(self.error_at(
                         &tok,
                         format!("unexpected token `{}` at top level", token_desc(&tok.kind)),
-                        Some("expected `design`, `use`, `tokens`, `styles`, `page`, `artboard`, or a node declaration"),
+                        Some("expected `design`, `use`, `tokens`, `styles`, `page`, `internal-components`, `artboard`, or a node declaration"),
                     ));
                 }
             }
@@ -167,6 +172,16 @@ impl<'a> Parser<'a> {
                 name: IMPLICIT_PAGE_NAME.to_owned(),
                 background: None,
                 root_children,
+            });
+        }
+
+        // Without a page, linking would place hidden-only masters on a visible default page.
+        if self.doc.pages.is_empty() && !self.internal_roots.is_empty() {
+            self.doc.pages.push(PageMeta {
+                id: NodeId::new(INTERNAL_COMPONENTS_PAGE_ID),
+                name: "Internal Components".to_owned(),
+                background: None,
+                root_children: std::mem::take(&mut self.internal_roots),
             });
         }
 
@@ -349,6 +364,9 @@ impl<'a> Parser<'a> {
                 self.has_explicit_page = true;
                 self.parse_page_block()?;
             }
+            "internal-components" => {
+                self.parse_internal_components_block()?;
+            }
             _ if is_node_keyword(kw) => {
                 let idx = self.loose_root_children.len();
                 let node_id = self.parse_node(None, idx, None)?;
@@ -361,10 +379,51 @@ impl<'a> Parser<'a> {
                 return Err(self.error_at(
                     &tok,
                     format!("unexpected top-level keyword `{kw}`"),
-                    Some("expected `tokens`, `styles`, `theme-override`, `code-connect`, `page`, `artboard`, or a node keyword"),
+                    Some("expected `tokens`, `styles`, `theme-override`, `code-connect`, `page`, `internal-components`, `artboard`, or a node keyword"),
                 ));
             }
         }
+        Ok(())
+    }
+
+    fn parse_internal_components_block(&mut self) -> DesignResult<()> {
+        let start_tok = self.advance().clone();
+        if self.has_internal_components {
+            return Err(self.error_at(
+                &start_tok,
+                "duplicate `internal-components` block in single file",
+                Some("merge all hidden components into one `internal-components` block"),
+            ));
+        }
+        self.has_internal_components = true;
+
+        self.expect_token(TokenKind::LBrace, "`{`")?;
+        self.enter_depth()?;
+        while !self.is_eof() && self.peek().kind != TokenKind::RBrace {
+            let tok = self.peek().clone();
+            let is_master = matches!(
+                &tok.kind,
+                TokenKind::Ident(kw) if matches!(
+                    parse_node_keyword(kw),
+                    Some((NodeKind::Component | NodeKind::ComponentSet, _))
+                )
+            );
+            if !is_master {
+                return Err(self.error_at(
+                    &tok,
+                    format!(
+                        "unexpected `{}` inside `internal-components`",
+                        token_desc(&tok.kind)
+                    ),
+                    Some("expected `component` or `component-set`"),
+                ));
+            }
+            let idx = self.internal_roots.len();
+            let node_id = self.parse_node(None, idx, None)?;
+            self.internal_roots.push(node_id);
+        }
+        self.leave_depth();
+        self.expect_token(TokenKind::RBrace, "`}`")?;
         Ok(())
     }
 

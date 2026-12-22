@@ -14,11 +14,12 @@ use rustix::io::{Errno, retry_on_intr};
 use sha2::{Digest, Sha256};
 
 use crate::error::{DesignError, DesignResult};
+use crate::fs_section::design_from_io;
 use crate::limits::HARD_MAX_PROJECT_TOTAL_BYTES;
 
 use super::{
-    AKORT_DIR, AtomicRenameError, CommitFailpoint, CommitHooks, DirHandle, STREAM_BUF_LEN,
-    TxStepError,
+    AKORT_DIR, AtomicRenameError, CommitFailpoint, CommitHooks, DirHandle, StreamBuffer,
+    StreamDigest, TxStepError,
 };
 
 pub(super) fn failpoint_error(fp: CommitFailpoint) -> DesignError {
@@ -326,31 +327,46 @@ pub(super) fn open_regular_file_at(
     Ok((fd, st))
 }
 
+pub(super) fn open_regular_file_at_if_exists(
+    dir_fd: BorrowedFd<'_>,
+    leaf: &str,
+    display_path: &str,
+) -> DesignResult<Option<(OwnedFd, Stat)>> {
+    match open_regular_file_at(dir_fd, leaf, display_path) {
+        Ok(opened) => Ok(Some(opened)),
+        Err(DesignError::NotFound(_)) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+pub(super) fn total_bytes_exceeded(actual: u64, max: u64) -> DesignError {
+    DesignError::LimitExceeded {
+        limit: "MAX_PROJECT_TOTAL_BYTES",
+        actual,
+        max,
+    }
+}
+
+fn check_stat_size(st: &Stat, max_bytes: u64) -> DesignResult<()> {
+    match u64::try_from(st.st_size) {
+        Ok(size) if size > max_bytes => Err(total_bytes_exceeded(size, max_bytes)),
+        _ => Ok(()),
+    }
+}
+
 pub(super) fn read_regular_fd_with_limit(
     fd: OwnedFd,
     st: &Stat,
     max_bytes: u64,
 ) -> DesignResult<Vec<u8>> {
     let max_bytes = max_bytes.min(HARD_MAX_PROJECT_TOTAL_BYTES as u64);
-    if let Ok(size) = u64::try_from(st.st_size)
-        && size > max_bytes
-    {
-        return Err(DesignError::LimitExceeded {
-            limit: "MAX_PROJECT_TOTAL_BYTES",
-            actual: size,
-            max: max_bytes,
-        });
-    }
+    check_stat_size(st, max_bytes)?;
     let file = std::fs::File::from(fd);
     let cap = max_bytes.saturating_add(1);
     let mut buf = Vec::new();
     file.take(cap).read_to_end(&mut buf)?;
     if buf.len() as u64 > max_bytes {
-        return Err(DesignError::LimitExceeded {
-            limit: "MAX_PROJECT_TOTAL_BYTES",
-            actual: buf.len() as u64,
-            max: max_bytes,
-        });
+        return Err(total_bytes_exceeded(buf.len() as u64, max_bytes));
     }
     Ok(buf)
 }
@@ -365,45 +381,54 @@ pub(super) fn read_regular_file_at_with_limit(
     read_regular_fd_with_limit(fd, &st, max_bytes)
 }
 
-fn stream_sha256_fd_with_limit(fd: OwnedFd, st: &Stat, max_bytes: u64) -> DesignResult<String> {
-    let max_bytes = max_bytes.min(HARD_MAX_PROJECT_TOTAL_BYTES as u64);
-    if let Ok(size) = u64::try_from(st.st_size)
-        && size > max_bytes
-    {
-        return Err(DesignError::LimitExceeded {
-            limit: "MAX_PROJECT_TOTAL_BYTES",
-            actual: size,
-            max: max_bytes,
-        });
-    }
-    let mut file = std::fs::File::from(fd);
+/// Hashes `src` through `buf`, writing each chunk to `dst` when given; fails past `max_bytes`.
+fn pump_with_sha256(
+    src: &mut impl Read,
+    mut dst: Option<&mut std::fs::File>,
+    max_bytes: u64,
+    buf: &mut StreamBuffer,
+) -> DesignResult<StreamDigest> {
+    let chunk = buf.as_mut_slice();
     let mut hasher = Sha256::new();
-    let mut buf = vec![0_u8; STREAM_BUF_LEN];
-    let mut total_read = 0u64;
+    let mut len = 0u64;
     loop {
         let to_read = max_bytes
-            .saturating_sub(total_read)
+            .saturating_sub(len)
             .saturating_add(1)
-            .min(buf.len() as u64) as usize;
-        let read_n = match file.read(&mut buf[..to_read]) {
+            .min(chunk.len() as u64) as usize;
+        let read_n = match src.read(&mut chunk[..to_read]) {
             Ok(n) => n,
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(DesignError::Io(err)),
+            Err(err) => return Err(design_from_io(err)),
         };
         if read_n == 0 {
             break;
         }
-        total_read = total_read.saturating_add(read_n as u64);
-        if total_read > max_bytes {
-            return Err(DesignError::LimitExceeded {
-                limit: "MAX_PROJECT_TOTAL_BYTES",
-                actual: total_read,
-                max: max_bytes,
-            });
+        len = len.saturating_add(read_n as u64);
+        if len > max_bytes {
+            return Err(total_bytes_exceeded(len, max_bytes));
         }
-        hasher.update(&buf[..read_n]);
+        let filled = &chunk[..read_n];
+        if let Some(dst) = &mut dst {
+            dst.write_all(filled)?;
+        }
+        hasher.update(filled);
     }
-    Ok(hex::encode(hasher.finalize()))
+    Ok(StreamDigest {
+        sha256: hex::encode(hasher.finalize()),
+        len,
+    })
+}
+
+pub(super) fn stream_sha256_fd_with_limit(
+    fd: OwnedFd,
+    st: &Stat,
+    max_bytes: u64,
+    buf: &mut StreamBuffer,
+) -> DesignResult<StreamDigest> {
+    let max_bytes = max_bytes.min(HARD_MAX_PROJECT_TOTAL_BYTES as u64);
+    check_stat_size(st, max_bytes)?;
+    pump_with_sha256(&mut std::fs::File::from(fd), None, max_bytes, buf)
 }
 
 pub(super) fn stream_sha256_at_with_limit(
@@ -411,21 +436,24 @@ pub(super) fn stream_sha256_at_with_limit(
     leaf: &str,
     display_path: &str,
     max_bytes: u64,
+    buf: &mut StreamBuffer,
 ) -> DesignResult<String> {
     let (fd, st) = open_regular_file_at(dir_fd, leaf, display_path)?;
-    stream_sha256_fd_with_limit(fd, &st, max_bytes)
+    Ok(stream_sha256_fd_with_limit(fd, &st, max_bytes, buf)?.sha256)
 }
 
 pub(super) fn stream_sha256_at(
     dir_fd: BorrowedFd<'_>,
     leaf: &str,
     display_path: &str,
+    buf: &mut StreamBuffer,
 ) -> DesignResult<String> {
     stream_sha256_at_with_limit(
         dir_fd,
         leaf,
         display_path,
         HARD_MAX_PROJECT_TOTAL_BYTES as u64,
+        buf,
     )
 }
 
@@ -434,37 +462,28 @@ pub(super) fn stream_sha256_at_if_exists_with_limit(
     leaf: &str,
     display_path: &str,
     max_bytes: u64,
+    buf: &mut StreamBuffer,
 ) -> DesignResult<Option<String>> {
-    match retry_on_intr(|| {
-        openat(
-            dir_fd,
-            leaf,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOCTTY,
-            Mode::empty(),
-        )
-    }) {
-        Ok(fd) => {
-            let st = fstat(&fd).map_err(io_err)?;
-            if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
-                return Err(path_outside(display_path, "target is not a regular file"));
-            }
-            Ok(Some(stream_sha256_fd_with_limit(fd, &st, max_bytes)?))
-        }
-        Err(Errno::NOENT) => Ok(None),
-        Err(err) => Err(map_leaf_open_err(err, display_path)),
-    }
+    let Some((fd, st)) = open_regular_file_at_if_exists(dir_fd, leaf, display_path)? else {
+        return Ok(None);
+    };
+    Ok(Some(
+        stream_sha256_fd_with_limit(fd, &st, max_bytes, buf)?.sha256,
+    ))
 }
 
 pub(super) fn stream_sha256_at_if_exists(
     dir_fd: BorrowedFd<'_>,
     leaf: &str,
     display_path: &str,
+    buf: &mut StreamBuffer,
 ) -> DesignResult<Option<String>> {
     stream_sha256_at_if_exists_with_limit(
         dir_fd,
         leaf,
         display_path,
         HARD_MAX_PROJECT_TOTAL_BYTES as u64,
+        buf,
     )
 }
 
@@ -474,6 +493,7 @@ pub(super) fn stream_copy_fd_with_sha256_with_limit(
     fail_mid_fp: Option<CommitFailpoint>,
     hooks: &CommitHooks,
     max_bytes: u64,
+    buf: &mut StreamBuffer,
 ) -> Result<String, TxStepError> {
     let max_bytes = max_bytes.min(HARD_MAX_PROJECT_TOTAL_BYTES as u64);
     let st = fstat(&src_fd).map_err(io_err)?;
@@ -483,33 +503,23 @@ pub(super) fn stream_copy_fd_with_sha256_with_limit(
             "stream copy source is not a regular file",
         )));
     }
-    if let Ok(size) = u64::try_from(st.st_size)
-        && size > max_bytes
-    {
-        return Err(TxStepError::Other(DesignError::LimitExceeded {
-            limit: "MAX_PROJECT_TOTAL_BYTES",
-            actual: size,
-            max: max_bytes,
-        }));
-    }
+    check_stat_size(&st, max_bytes)?;
     let mut src_file = std::fs::File::from(src_fd);
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0_u8; STREAM_BUF_LEN];
     if let Some(fp) = fail_mid_fp.filter(|&fp| hooks.should_fail(fp)) {
-        let to_read = max_bytes.saturating_add(1).min(buf.len() as u64) as usize;
+        let chunk = buf.as_mut_slice();
+        let to_read = max_bytes.saturating_add(1).min(chunk.len() as u64) as usize;
         loop {
-            match src_file.read(&mut buf[..to_read]) {
+            match src_file.read(&mut chunk[..to_read]) {
                 Ok(read_n) => {
                     if read_n as u64 > max_bytes {
-                        return Err(TxStepError::Other(DesignError::LimitExceeded {
-                            limit: "MAX_PROJECT_TOTAL_BYTES",
-                            actual: read_n as u64,
-                            max: max_bytes,
-                        }));
+                        return Err(TxStepError::Other(total_bytes_exceeded(
+                            read_n as u64,
+                            max_bytes,
+                        )));
                     }
                     let prefix_len = if read_n > 1 { read_n / 2 } else { read_n };
                     if prefix_len > 0 {
-                        dst_file.write_all(&buf[..prefix_len])?;
+                        dst_file.write_all(&chunk[..prefix_len])?;
                         dst_file.flush()?;
                     }
                     return Err(TxStepError::Failpoint(fp));
@@ -519,34 +529,9 @@ pub(super) fn stream_copy_fd_with_sha256_with_limit(
             }
         }
     }
-    let mut total_read = 0u64;
-    loop {
-        let to_read = max_bytes
-            .saturating_sub(total_read)
-            .saturating_add(1)
-            .min(buf.len() as u64) as usize;
-        let read_n = match src_file.read(&mut buf[..to_read]) {
-            Ok(n) => n,
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(TxStepError::Other(DesignError::Io(err))),
-        };
-        if read_n == 0 {
-            break;
-        }
-        total_read = total_read.saturating_add(read_n as u64);
-        if total_read > max_bytes {
-            return Err(TxStepError::Other(DesignError::LimitExceeded {
-                limit: "MAX_PROJECT_TOTAL_BYTES",
-                actual: total_read,
-                max: max_bytes,
-            }));
-        }
-        let chunk = &buf[..read_n];
-        dst_file.write_all(chunk)?;
-        hasher.update(chunk);
-    }
+    let copied = pump_with_sha256(&mut src_file, Some(&mut *dst_file), max_bytes, buf)?;
     dst_file.sync_all()?;
-    Ok(hex::encode(hasher.finalize()))
+    Ok(copied.sha256)
 }
 
 pub(super) fn stream_copy_fd_with_sha256(
@@ -554,6 +539,7 @@ pub(super) fn stream_copy_fd_with_sha256(
     dst_file: &mut std::fs::File,
     fail_mid_fp: Option<CommitFailpoint>,
     hooks: &CommitHooks,
+    buf: &mut StreamBuffer,
 ) -> Result<String, TxStepError> {
     stream_copy_fd_with_sha256_with_limit(
         src_fd,
@@ -561,14 +547,11 @@ pub(super) fn stream_copy_fd_with_sha256(
         fail_mid_fp,
         hooks,
         HARD_MAX_PROJECT_TOTAL_BYTES as u64,
+        buf,
     )
 }
 
-pub(super) fn write_new_file_at(
-    dir_fd: BorrowedFd<'_>,
-    name: &str,
-    bytes: &[u8],
-) -> DesignResult<()> {
+fn create_new_file_at(dir_fd: BorrowedFd<'_>, name: &str) -> DesignResult<std::fs::File> {
     let fd = retry_on_intr(|| {
         openat(
             dir_fd,
@@ -578,10 +561,33 @@ pub(super) fn write_new_file_at(
         )
     })
     .map_err(io_err)?;
-    let mut file = std::fs::File::from(fd);
+    Ok(std::fs::File::from(fd))
+}
+
+pub(super) fn write_new_file_at(
+    dir_fd: BorrowedFd<'_>,
+    name: &str,
+    bytes: &[u8],
+) -> DesignResult<()> {
+    let mut file = create_new_file_at(dir_fd, name)?;
     file.write_all(bytes)?;
     file.sync_all()?;
     Ok(())
+}
+
+/// Copies at most `expected_len + 1` bytes, so an over-long `src` shows up as a longer digest `len`.
+pub(super) fn write_new_stream_at(
+    dir_fd: BorrowedFd<'_>,
+    name: &str,
+    src: impl Read,
+    expected_len: u64,
+    buf: &mut StreamBuffer,
+) -> DesignResult<StreamDigest> {
+    let cap = expected_len.saturating_add(1);
+    let mut file = create_new_file_at(dir_fd, name)?;
+    let written = pump_with_sha256(&mut src.take(cap), Some(&mut file), cap, buf)?;
+    file.sync_all()?;
+    Ok(written)
 }
 
 pub(super) fn list_dir_names_sorted(dir_fd: BorrowedFd<'_>) -> DesignResult<Vec<String>> {
@@ -728,7 +734,9 @@ pub(super) fn rename_exchange(
 
 #[cfg(test)]
 mod tests {
+    use super::super::STREAM_BUF_LEN;
     use super::*;
+    use crate::limits::RequestMemoryBudget;
     use tempfile::TempDir;
 
     #[test]
@@ -738,6 +746,8 @@ mod tests {
         std::fs::write(dir.path().join("one.bin"), b"x").expect("write one");
         std::fs::write(dir.path().join("ten.bin"), b"0123456789").expect("write ten");
         let (_, root_fd) = open_canonical_root(dir.path()).expect("open root");
+        let budget = RequestMemoryBudget::new(STREAM_BUF_LEN);
+        let mut buf = StreamBuffer::reserve(&budget).expect("reserve stream buffer");
 
         // max_bytes == 0: empty succeeds, 1-byte fails for read, hash, and copy.
         assert!(
@@ -754,12 +764,18 @@ mod tests {
             })
         ));
         assert_eq!(
-            stream_sha256_at_with_limit(root_fd.as_fd(), "empty.bin", "empty.bin", 0)
+            stream_sha256_at_with_limit(root_fd.as_fd(), "empty.bin", "empty.bin", 0, &mut buf)
                 .expect("empty hash at 0"),
             sha256_hex(b"")
         );
         assert!(matches!(
-            stream_sha256_at_if_exists_with_limit(root_fd.as_fd(), "one.bin", "one.bin", 0),
+            stream_sha256_at_if_exists_with_limit(
+                root_fd.as_fd(),
+                "one.bin",
+                "one.bin",
+                0,
+                &mut buf
+            ),
             Err(DesignError::LimitExceeded {
                 limit: "MAX_PROJECT_TOTAL_BYTES",
                 actual: 1,
@@ -769,12 +785,12 @@ mod tests {
 
         // Exact limit succeeds, limit - 1 fails on preflight.
         assert_eq!(
-            stream_sha256_at_with_limit(root_fd.as_fd(), "ten.bin", "ten.bin", 10)
+            stream_sha256_at_with_limit(root_fd.as_fd(), "ten.bin", "ten.bin", 10, &mut buf)
                 .expect("exact hash"),
             sha256_hex(b"0123456789")
         );
         assert!(matches!(
-            stream_sha256_at_with_limit(root_fd.as_fd(), "ten.bin", "ten.bin", 9),
+            stream_sha256_at_with_limit(root_fd.as_fd(), "ten.bin", "ten.bin", 9, &mut buf),
             Err(DesignError::LimitExceeded {
                 limit: "MAX_PROJECT_TOTAL_BYTES",
                 actual: 10,
@@ -788,7 +804,7 @@ mod tests {
         let (ten_fd, _ten_st) =
             open_regular_file_at(root_fd.as_fd(), "ten.bin", "ten.bin").expect("ten fd");
         assert!(matches!(
-            stream_sha256_fd_with_limit(ten_fd, &empty_st, 4),
+            stream_sha256_fd_with_limit(ten_fd, &empty_st, 4, &mut buf),
             Err(DesignError::LimitExceeded {
                 limit: "MAX_PROJECT_TOTAL_BYTES",
                 actual: 5,
@@ -806,6 +822,7 @@ mod tests {
             None,
             &CommitHooks::none(),
             10,
+            &mut buf,
         )
         .map_err(TxStepError::into_design_error)
         .expect("exact copy");
@@ -821,6 +838,7 @@ mod tests {
             None,
             &CommitHooks::none(),
             9,
+            &mut buf,
         )
         .expect_err("oversized copy must fail");
         assert!(matches!(

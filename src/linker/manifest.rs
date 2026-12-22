@@ -1,453 +1,26 @@
+use std::io::Read as _;
+
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::assets::{enforce_budget_ceiling, read_bytes_budgeted};
 use crate::error::{DesignError, DesignResult};
 use crate::fs::WorkspaceFs;
+use crate::fs_section::{FileSection, STREAM_CHUNK_BYTES, design_from_io};
 use crate::ir::{
     FilePrecondition, PreservedFigData, ProjectLimitsConfig, ProjectManifest,
     SharedPreservedFigData, is_valid_spacing_grid,
 };
-use crate::limits::{DesignLimits, RequestMemoryBudget, ReservationHandle};
+use crate::limits::{DesignLimits, MemoryReservation, RequestMemoryBudget, ReservationHandle};
+
+mod sidecar_scan;
+
+use sidecar_scan::SidecarScanner;
+pub use sidecar_scan::estimate_sidecar_json_parse_peak_bytes;
+pub(crate) use sidecar_scan::{SidecarScan, map_heap_bytes, scan_sidecar_slice};
 
 pub const MANIFEST_FILE: &str = "akdesign.toml";
 pub const PRESERVATION_SIDECAR_PATH: &str = "preservation/fig-envelope.json";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SidecarSection {
-    Conservative,
-    Flat,
-    DerivedText,
-}
-
-#[derive(Debug, Default, Clone, Copy)]
-struct SidecarTokenCounts {
-    non_empty_objects: u64,
-    empty_objects: u64,
-    arrays: u64,
-    elements: u64,
-    strings: u64,
-    plain_string_bytes: u64,
-    escaped_string_bytes: u64,
-}
-
-impl SidecarTokenCounts {
-    fn absorb(&mut self, other: Self) {
-        self.non_empty_objects = self
-            .non_empty_objects
-            .saturating_add(other.non_empty_objects);
-        self.empty_objects = self.empty_objects.saturating_add(other.empty_objects);
-        self.arrays = self.arrays.saturating_add(other.arrays);
-        self.elements = self.elements.saturating_add(other.elements);
-        self.strings = self.strings.saturating_add(other.strings);
-        self.plain_string_bytes = self
-            .plain_string_bytes
-            .saturating_add(other.plain_string_bytes);
-        self.escaped_string_bytes = self
-            .escaped_string_bytes
-            .saturating_add(other.escaped_string_bytes);
-    }
-
-    fn conservative_bytes(self) -> u64 {
-        const BYTES_PER_ELEMENT: u64 = 160;
-        const BYTES_PER_NON_EMPTY_OBJECT: u64 = 1024;
-        const BYTES_PER_EMPTY_OBJECT: u64 = 64;
-        const BYTES_PER_ARRAY: u64 = 384;
-        const BYTES_PER_STRING_HEADER: u64 = 64;
-        const BYTES_PER_PLAIN_STRING_BYTE: u64 = 2;
-        const BYTES_PER_ESCAPED_STRING_BYTE: u64 = 4;
-
-        self.elements
-            .saturating_mul(BYTES_PER_ELEMENT)
-            .saturating_add(
-                self.non_empty_objects
-                    .saturating_mul(BYTES_PER_NON_EMPTY_OBJECT),
-            )
-            .saturating_add(self.empty_objects.saturating_mul(BYTES_PER_EMPTY_OBJECT))
-            .saturating_add(self.arrays.saturating_mul(BYTES_PER_ARRAY))
-            .saturating_add(self.strings.saturating_mul(BYTES_PER_STRING_HEADER))
-            .saturating_add(
-                self.plain_string_bytes
-                    .saturating_mul(BYTES_PER_PLAIN_STRING_BYTE),
-            )
-            .saturating_add(
-                self.escaped_string_bytes
-                    .saturating_mul(BYTES_PER_ESCAPED_STRING_BYTE),
-            )
-    }
-
-    fn flat_struct_bytes(self) -> u64 {
-        const BYTES_PER_FLAT_OBJECT: u64 = 128;
-        const BYTES_PER_FLAT_ARRAY: u64 = 192;
-        const BYTES_PER_FLAT_ELEMENT: u64 = 16;
-        const BYTES_PER_FLAT_PLAIN_STRING_BYTE: u64 = 1;
-        const BYTES_PER_FLAT_ESCAPED_STRING_BYTE: u64 = 4;
-
-        self.non_empty_objects
-            .saturating_add(self.empty_objects)
-            .saturating_mul(BYTES_PER_FLAT_OBJECT)
-            .saturating_add(self.arrays.saturating_mul(BYTES_PER_FLAT_ARRAY))
-            .saturating_add(self.elements.saturating_mul(BYTES_PER_FLAT_ELEMENT))
-            .saturating_add(
-                self.plain_string_bytes
-                    .saturating_mul(BYTES_PER_FLAT_PLAIN_STRING_BYTE),
-            )
-            .saturating_add(
-                self.escaped_string_bytes
-                    .saturating_mul(BYTES_PER_FLAT_ESCAPED_STRING_BYTE),
-            )
-    }
-}
-
-fn classify_top_level_section(key: &[u8]) -> SidecarSection {
-    match key {
-        b"wire_store" | b"saved_geometry" | b"source_to_wire" | b"resource_guids" => {
-            SidecarSection::Flat
-        }
-        b"derived_text" | b"derived_symbol_text" => SidecarSection::DerivedText,
-        _ => SidecarSection::Conservative,
-    }
-}
-
-fn select_bucket<'a>(
-    section: SidecarSection,
-    conservative: &'a mut SidecarTokenCounts,
-    flat: &'a mut SidecarTokenCounts,
-    derived_text: &'a mut SidecarTokenCounts,
-) -> &'a mut SidecarTokenCounts {
-    match section {
-        SidecarSection::Conservative => conservative,
-        SidecarSection::Flat => flat,
-        SidecarSection::DerivedText => derived_text,
-    }
-}
-
-/// Estimates the conservative parse-time heap peak in bytes for a JSON preservation sidecar in one zero-allocation pass.
-pub fn estimate_sidecar_json_parse_peak_bytes(raw: &[u8]) -> u64 {
-    const MAX_TRACKED_DEPTH: usize = 128;
-    const FLAT_SECTION_BTREE_BASE: u64 = 1024;
-    const DERIVED_TEXT_SECTION_BTREE_BASE: u64 = 1536;
-
-    let mut conservative = SidecarTokenCounts::default();
-    let mut flat = SidecarTokenCounts::default();
-    let mut derived_text = SidecarTokenCounts::default();
-
-    let mut stack_is_array = [false; MAX_TRACKED_DEPTH];
-    let mut depth: usize = 0;
-    let mut has_content = false;
-    let mut root_is_object = false;
-    let mut root_closed = false;
-    let mut malformed = false;
-
-    let mut active_section = SidecarSection::Conservative;
-    let mut pending_section = SidecarSection::Conservative;
-    let mut expect_top_key = false;
-    let mut await_top_colon = false;
-    let mut capturing_top_key = false;
-
-    let mut in_string = false;
-    let mut escaped = false;
-    let mut cur_string_start: usize = 0;
-    let mut cur_string_bytes: u64 = 0;
-    let mut cur_string_has_escape = false;
-    let mut cur_string_section = SidecarSection::Conservative;
-
-    let mut expect_container_first = false;
-    let mut prev_was_lbrace = false;
-    let mut prev_lbrace_section = SidecarSection::Conservative;
-    let mut prev_lbrace_depth: usize = 0;
-
-    let mut flat_non_empty_sections: u64 = 0;
-    let mut derived_text_non_empty_sections: u64 = 0;
-    let mut derived_text_has_legacy_or_escape = false;
-
-    for (idx, &b) in raw.iter().enumerate() {
-        if in_string {
-            if escaped {
-                escaped = false;
-                cur_string_bytes = cur_string_bytes.saturating_add(1);
-            } else if b == b'\\' {
-                escaped = true;
-                cur_string_has_escape = true;
-                cur_string_bytes = cur_string_bytes.saturating_add(1);
-            } else if b == b'"' {
-                in_string = false;
-                let bucket = select_bucket(
-                    cur_string_section,
-                    &mut conservative,
-                    &mut flat,
-                    &mut derived_text,
-                );
-                if cur_string_has_escape {
-                    bucket.escaped_string_bytes =
-                        bucket.escaped_string_bytes.saturating_add(cur_string_bytes);
-                } else {
-                    bucket.plain_string_bytes =
-                        bucket.plain_string_bytes.saturating_add(cur_string_bytes);
-                }
-                let slice = raw.get(cur_string_start..idx).unwrap_or(&[]);
-                if capturing_top_key {
-                    capturing_top_key = false;
-                    expect_top_key = false;
-                    await_top_colon = true;
-                    // Escaped top-level keys fall back to conservative accounting.
-                    pending_section = if cur_string_has_escape {
-                        SidecarSection::Conservative
-                    } else {
-                        classify_top_level_section(slice)
-                    };
-                } else if cur_string_section == SidecarSection::DerivedText
-                    && (cur_string_has_escape || slice == b"raw_json")
-                {
-                    derived_text_has_legacy_or_escape = true;
-                }
-                cur_string_bytes = 0;
-                cur_string_has_escape = false;
-            } else {
-                cur_string_bytes = cur_string_bytes.saturating_add(1);
-            }
-            continue;
-        }
-
-        if b.is_ascii_whitespace() {
-            continue;
-        }
-        let is_first_token = !has_content;
-        has_content = true;
-        if is_first_token {
-            root_is_object = b == b'{';
-            if !root_is_object && b != b'[' {
-                malformed = true;
-            }
-        } else if root_closed {
-            malformed = true;
-        }
-
-        let was_empty_object = prev_was_lbrace && b == b'}';
-        if prev_was_lbrace {
-            let bucket = select_bucket(
-                prev_lbrace_section,
-                &mut conservative,
-                &mut flat,
-                &mut derived_text,
-            );
-            if b == b'}' {
-                bucket.empty_objects = bucket.empty_objects.saturating_add(1);
-            } else {
-                bucket.non_empty_objects = bucket.non_empty_objects.saturating_add(1);
-                if prev_lbrace_depth == 2 {
-                    match prev_lbrace_section {
-                        SidecarSection::Flat => {
-                            flat_non_empty_sections = flat_non_empty_sections.saturating_add(1);
-                        }
-                        SidecarSection::DerivedText => {
-                            derived_text_non_empty_sections =
-                                derived_text_non_empty_sections.saturating_add(1);
-                        }
-                        SidecarSection::Conservative => {}
-                    }
-                }
-            }
-            prev_was_lbrace = false;
-        }
-
-        if depth == 1
-            && root_is_object
-            && !root_closed
-            && !malformed
-            && ((expect_top_key && b != b'"' && !was_empty_object)
-                || (await_top_colon != (b == b':')))
-        {
-            malformed = true;
-        }
-
-        let cur_section = if malformed {
-            SidecarSection::Conservative
-        } else {
-            active_section
-        };
-
-        if expect_container_first && !matches!(b, b']' | b'}') {
-            let bucket =
-                select_bucket(cur_section, &mut conservative, &mut flat, &mut derived_text);
-            bucket.elements = bucket.elements.saturating_add(1);
-            expect_container_first = false;
-        }
-
-        match b {
-            b'"' => {
-                in_string = true;
-                cur_string_start = idx.saturating_add(1);
-                cur_string_bytes = 0;
-                cur_string_has_escape = false;
-                capturing_top_key =
-                    depth == 1 && root_is_object && !root_closed && !malformed && expect_top_key;
-                cur_string_section = if capturing_top_key {
-                    SidecarSection::Conservative
-                } else {
-                    cur_section
-                };
-                let bucket = select_bucket(
-                    cur_string_section,
-                    &mut conservative,
-                    &mut flat,
-                    &mut derived_text,
-                );
-                bucket.strings = bucket.strings.saturating_add(1);
-            }
-            b'{' => {
-                if let Some(slot) = stack_is_array.get_mut(depth) {
-                    *slot = false;
-                    depth += 1;
-                    if depth == 1 && root_is_object {
-                        expect_top_key = true;
-                        await_top_colon = false;
-                        active_section = SidecarSection::Conservative;
-                    }
-                } else {
-                    malformed = true;
-                }
-                prev_was_lbrace = true;
-                prev_lbrace_section = if depth == 1 || malformed {
-                    SidecarSection::Conservative
-                } else {
-                    cur_section
-                };
-                prev_lbrace_depth = depth;
-                expect_container_first = true;
-            }
-            b'[' => {
-                let bucket =
-                    select_bucket(cur_section, &mut conservative, &mut flat, &mut derived_text);
-                bucket.arrays = bucket.arrays.saturating_add(1);
-                if let Some(slot) = stack_is_array.get_mut(depth) {
-                    *slot = true;
-                    depth += 1;
-                } else {
-                    malformed = true;
-                }
-                expect_container_first = true;
-            }
-            b'}' => {
-                expect_container_first = false;
-                if let Some(prev_depth) = depth.checked_sub(1)
-                    && !stack_is_array[prev_depth]
-                {
-                    depth = prev_depth;
-                    if depth <= 1 {
-                        active_section = SidecarSection::Conservative;
-                    }
-                    if depth == 0 {
-                        pending_section = SidecarSection::Conservative;
-                        expect_top_key = false;
-                        await_top_colon = false;
-                        root_closed = true;
-                    }
-                } else {
-                    malformed = true;
-                }
-            }
-            b']' => {
-                expect_container_first = false;
-                if let Some(prev_depth) = depth.checked_sub(1)
-                    && stack_is_array[prev_depth]
-                {
-                    depth = prev_depth;
-                    if depth <= 1 {
-                        active_section = SidecarSection::Conservative;
-                    }
-                    if depth == 0 {
-                        root_closed = true;
-                    }
-                } else {
-                    malformed = true;
-                }
-            }
-            b':' => {
-                if depth == 1 && root_is_object && !root_closed && !malformed && await_top_colon {
-                    await_top_colon = false;
-                    active_section = pending_section;
-                }
-            }
-            b',' => {
-                if depth == 1 && root_is_object && !root_closed && !malformed {
-                    active_section = SidecarSection::Conservative;
-                    pending_section = SidecarSection::Conservative;
-                    expect_top_key = true;
-                    await_top_colon = false;
-                }
-                let elem_section = if depth == 1 || malformed {
-                    SidecarSection::Conservative
-                } else {
-                    active_section
-                };
-                let bucket = select_bucket(
-                    elem_section,
-                    &mut conservative,
-                    &mut flat,
-                    &mut derived_text,
-                );
-                bucket.elements = bucket.elements.saturating_add(1);
-            }
-            _ => {}
-        }
-    }
-
-    if in_string || depth != 0 {
-        malformed = true;
-    }
-
-    if prev_was_lbrace {
-        let bucket = select_bucket(
-            prev_lbrace_section,
-            &mut conservative,
-            &mut flat,
-            &mut derived_text,
-        );
-        bucket.non_empty_objects = bucket.non_empty_objects.saturating_add(1);
-    }
-
-    if in_string {
-        let bucket = select_bucket(
-            cur_string_section,
-            &mut conservative,
-            &mut flat,
-            &mut derived_text,
-        );
-        if cur_string_has_escape {
-            bucket.escaped_string_bytes =
-                bucket.escaped_string_bytes.saturating_add(cur_string_bytes);
-        } else {
-            bucket.plain_string_bytes = bucket.plain_string_bytes.saturating_add(cur_string_bytes);
-        }
-    }
-
-    if has_content {
-        conservative.elements = conservative.elements.saturating_add(1);
-    }
-
-    if malformed {
-        conservative.absorb(flat);
-        conservative.absorb(derived_text);
-        return conservative.conservative_bytes().max(raw.len() as u64);
-    }
-
-    let mut total = conservative
-        .conservative_bytes()
-        .saturating_add(flat.flat_struct_bytes())
-        .saturating_add(flat_non_empty_sections.saturating_mul(FLAT_SECTION_BTREE_BASE));
-
-    if derived_text_has_legacy_or_escape {
-        total = total.saturating_add(derived_text.conservative_bytes());
-    } else {
-        total = total
-            .saturating_add(derived_text.flat_struct_bytes())
-            .saturating_add(
-                derived_text_non_empty_sections.saturating_mul(DERIVED_TEXT_SECTION_BTREE_BASE),
-            );
-    }
-
-    total.max(raw.len() as u64)
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeekedManifestSnapshot {
@@ -665,6 +238,102 @@ fn annotate_sidecar_error(rel_path: &str, err: DesignError) -> DesignError {
     }
 }
 
+/// Sidecar JSON that can be parsed more than once; its parser lives in `kiwi::convert::legacy_upgrade`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum SidecarJson<'a> {
+    Slice(&'a [u8]),
+    /// `sha256` is the digest seen by the scan; `buffer_bytes` must already be charged by the caller.
+    Section {
+        section: &'a FileSection,
+        sha256: &'a str,
+        buffer_bytes: usize,
+    },
+}
+
+struct LoadedSidecar {
+    preserved: PreservedFigData,
+    reservation: MemoryReservation,
+    digest: String,
+    byte_len: usize,
+}
+
+fn scan_sidecar_section(
+    section: &FileSection,
+    buffer_bytes: usize,
+) -> DesignResult<(SidecarScan, String)> {
+    let mut reader = section.reader(0, section.len())?;
+    let mut buffer = vec![0u8; buffer_bytes];
+    let mut hasher = Sha256::new();
+    let mut scanner = SidecarScanner::new();
+    loop {
+        let read_n = reader.read(&mut buffer).map_err(design_from_io)?;
+        if read_n == 0 {
+            break;
+        }
+        let chunk = &buffer[..read_n];
+        hasher.update(chunk);
+        scanner.push(chunk);
+    }
+    Ok((scanner.finish(), hex::encode(hasher.finalize())))
+}
+
+/// Two passes over the file, so the raw JSON is never held in memory.
+fn load_sidecar_section(
+    section: &FileSection,
+    budget: &RequestMemoryBudget,
+    limits: &DesignLimits,
+) -> DesignResult<LoadedSidecar> {
+    enforce_budget_ceiling(budget)?;
+    let max_total = limits.max_project_total_bytes;
+    let byte_len = usize::try_from(section.len())
+        .ok()
+        .filter(|len| *len <= max_total)
+        .ok_or(DesignError::LimitExceeded {
+            limit: "read_bytes",
+            actual: section.len(),
+            max: max_total as u64,
+        })?;
+    // The passes run one after the other, so one buffer charge covers both.
+    let buffer_bytes = byte_len.clamp(1, STREAM_CHUNK_BYTES);
+    let buffer_res = budget.try_reserve(buffer_bytes)?;
+    let (scan, digest) = scan_sidecar_section(section, buffer_bytes)?;
+    let source = SidecarJson::Section {
+        section,
+        sha256: &digest,
+        buffer_bytes,
+    };
+    let (preserved, reservation) = source.load_preserved(&scan, budget, limits)?;
+    drop(buffer_res);
+    Ok(LoadedSidecar {
+        preserved,
+        reservation,
+        digest,
+        byte_len,
+    })
+}
+
+/// For custom backends without [`WorkspaceFs::open_stream`]: the raw JSON is held and charged.
+fn load_sidecar_in_memory(
+    fs: &dyn WorkspaceFs,
+    rel_path: &str,
+    budget: &RequestMemoryBudget,
+    limits: &DesignLimits,
+) -> DesignResult<LoadedSidecar> {
+    let (bytes, raw_res) =
+        read_bytes_budgeted(fs, rel_path, limits.max_project_total_bytes, budget)?;
+    let scan = scan_sidecar_slice(&bytes);
+    let (preserved, reservation) =
+        SidecarJson::Slice(&bytes).load_preserved(&scan, budget, limits)?;
+    let (digest, byte_len) = (sha256_hex(&bytes), bytes.len());
+    drop((bytes, raw_res));
+    Ok(LoadedSidecar {
+        preserved,
+        reservation,
+        digest,
+        byte_len,
+    })
+}
+
 pub fn load_preservation_sidecar_with_budget_and_limits(
     fs: &dyn WorkspaceFs,
     rel_path: &str,
@@ -674,46 +343,23 @@ pub fn load_preservation_sidecar_with_budget_and_limits(
     if !fs.exists(rel_path)? {
         return Ok(None);
     }
-    let clamped_limits = limits.clamped_to_hard_ceilings();
-    let max_total = clamped_limits.max_project_total_bytes;
-    if let Some(budget) = budget {
-        let (bytes, raw_res) = crate::assets::read_bytes_budgeted(fs, rel_path, max_total, budget)?;
-        let byte_len = bytes.len();
-        let digest = sha256_hex(&bytes);
-        let (preserved, preserved_res) =
-            crate::kiwi::convert::upgrade_legacy_preserved_envelope_with_budget(
-                &bytes,
-                budget,
-                &clamped_limits,
-            )
-            .map_err(|err| annotate_sidecar_error(rel_path, err))?;
-        drop((bytes, raw_res));
-        return Ok(Some((
-            SharedPreservedFigData::with_budget_guard(
-                preserved,
-                ReservationHandle::from(preserved_res),
-            ),
-            digest,
-            byte_len,
-        )));
+    let limits = limits.clamped_to_hard_ceilings();
+    let local_budget = RequestMemoryBudget::new(limits.max_peak_request_bytes);
+    let active_budget = budget.unwrap_or(&local_budget);
+    let loaded = match fs.open_stream(rel_path)? {
+        Some(section) => load_sidecar_section(&section, active_budget, &limits),
+        None => load_sidecar_in_memory(fs, rel_path, active_budget, &limits),
     }
-    let bytes = fs.read_bytes(rel_path, max_total)?;
-    let byte_len = bytes.len();
-    let digest = sha256_hex(&bytes);
-    let local_budget = RequestMemoryBudget::new(clamped_limits.max_peak_request_bytes);
-    let (preserved, local_res) =
-        crate::kiwi::convert::upgrade_legacy_preserved_envelope_with_budget(
-            &bytes,
-            &local_budget,
-            &clamped_limits,
+    .map_err(|err| annotate_sidecar_error(rel_path, err))?;
+    let shared = if budget.is_some() {
+        SharedPreservedFigData::with_budget_guard(
+            loaded.preserved,
+            ReservationHandle::from(loaded.reservation),
         )
-        .map_err(|err| annotate_sidecar_error(rel_path, err))?;
-    drop((bytes, local_res));
-    Ok(Some((
-        SharedPreservedFigData::new(preserved),
-        digest,
-        byte_len,
-    )))
+    } else {
+        SharedPreservedFigData::new(loaded.preserved)
+    };
+    Ok(Some((shared, loaded.digest, loaded.byte_len)))
 }
 
 pub fn load_preservation_sidecar_with_budget(
@@ -748,6 +394,7 @@ fn derive_single_file_name(entrypoint: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fs::{DirEntryMeta, FileDigest, JailedFs};
     use crate::ir::node::Transform2D;
     use crate::ir::{
         DerivedTextData, DerivedTextGlyph, NodeId, PropertyValue, SavedLayoutGeometry,
@@ -868,5 +515,151 @@ mod tests {
             typed_preflight * 5 < plain_preflight,
             "typed derived_text ({typed_preflight}) should be much tighter than legacy raw_json ({plain_preflight})"
         );
+    }
+
+    /// A custom backend: same files as the jail, but no `open_stream`.
+    struct NoStreamFs(JailedFs);
+
+    impl WorkspaceFs for NoStreamFs {
+        fn root_display(&self) -> String {
+            self.0.root_display()
+        }
+
+        fn read_bytes(&self, rel_path: &str, max_bytes: usize) -> DesignResult<Vec<u8>> {
+            self.0.read_bytes(rel_path, max_bytes)
+        }
+
+        fn read_to_string(&self, rel_path: &str, max_bytes: usize) -> DesignResult<String> {
+            self.0.read_to_string(rel_path, max_bytes)
+        }
+
+        fn exists(&self, rel_path: &str) -> DesignResult<bool> {
+            self.0.exists(rel_path)
+        }
+
+        fn list_dir(&self, rel_path: &str) -> DesignResult<Vec<DirEntryMeta>> {
+            self.0.list_dir(rel_path)
+        }
+
+        fn write_atomic(&self, rel_path: &str, contents: &[u8]) -> DesignResult<()> {
+            self.0.write_atomic(rel_path, contents)
+        }
+
+        fn stat_digest(&self, rel_path: &str) -> DesignResult<FileDigest> {
+            self.0.stat_digest(rel_path)
+        }
+    }
+
+    #[test]
+    fn streamed_and_in_memory_loads_agree() {
+        let mut preserved = PreservedFigData::default();
+        preserved.wire_store.message_deflated = vec![0x5a; 300_000];
+        for i in 0..2_000u32 {
+            preserved
+                .baseline_node_digests
+                .insert(NodeId::new(format!("1:{i}")), "d".repeat(64));
+        }
+        let json = serde_json::to_vec_pretty(&preserved).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("s.json"), &json).unwrap();
+        let jail = JailedFs::new(dir.path()).unwrap();
+        let custom = NoStreamFs(JailedFs::new(dir.path()).unwrap());
+        let backends: [&dyn WorkspaceFs; 2] = [&jail, &custom];
+
+        let mut peaks = Vec::new();
+        for fs in backends {
+            let budget = RequestMemoryBudget::default();
+            let (loaded, digest, byte_len) =
+                load_preservation_sidecar_with_budget(fs, "s.json", Some(&budget))
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(loaded, preserved);
+            assert_eq!((digest, byte_len), (sha256_hex(&json), json.len()));
+            assert_eq!(budget.current_bytes(), loaded.estimated_heap_bytes());
+            drop(loaded);
+            assert_eq!(budget.current_bytes(), 0);
+            peaks.push(budget.peak_bytes());
+
+            let (unbudgeted, _, _) = load_preservation_sidecar(fs, "s.json").unwrap().unwrap();
+            assert_eq!(unbudgeted, preserved);
+        }
+        let scan = scan_sidecar_slice(&json);
+        assert_eq!(
+            peaks,
+            [
+                STREAM_CHUNK_BYTES + scan.reader_peak_bytes() as usize,
+                json.len() + scan.slice_peak_bytes() as usize
+            ]
+        );
+    }
+
+    #[test]
+    fn sidecar_load_errors_release_the_budget_on_both_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("bad.json"), br#"{"mode_order":{"m":["a"]}"#).unwrap();
+        let jail = JailedFs::new(dir.path()).unwrap();
+        let custom = NoStreamFs(JailedFs::new(dir.path()).unwrap());
+        let backends: [&dyn WorkspaceFs; 2] = [&jail, &custom];
+        let tiny_file = DesignLimits {
+            max_project_total_bytes: 4,
+            ..DesignLimits::default()
+        };
+        for fs in backends {
+            let budget = RequestMemoryBudget::default();
+            let load = |limits: &DesignLimits| {
+                load_preservation_sidecar_with_budget_and_limits(
+                    fs,
+                    "bad.json",
+                    Some(&budget),
+                    limits,
+                )
+                .unwrap_err()
+            };
+            let err = load(&DesignLimits::default());
+            assert!(
+                matches!(&err, DesignError::Validation(msg) if msg.starts_with("invalid preservation sidecar `bad.json`: ")),
+                "{err:?}"
+            );
+            let err = load(&tiny_file);
+            assert!(
+                matches!(
+                    err,
+                    DesignError::LimitExceeded {
+                        limit: "read_bytes",
+                        actual: 25,
+                        max: 4,
+                    }
+                ),
+                "{err:?}"
+            );
+            assert_eq!(budget.current_bytes(), 0);
+        }
+    }
+
+    #[test]
+    #[ignore = "needs AKORT_SIDECAR_PATHS=<colon-separated sidecar files>"]
+    fn real_sidecars_load_within_the_request_budget() {
+        let paths = std::env::var("AKORT_SIDECAR_PATHS").expect("AKORT_SIDECAR_PATHS must be set");
+        let paths: Vec<_> = std::env::split_paths(&paths)
+            .filter(|path| !path.as_os_str().is_empty())
+            .collect();
+        assert!(!paths.is_empty(), "AKORT_SIDECAR_PATHS names no file");
+        for path in paths {
+            let fs = JailedFs::new(path.parent().unwrap()).unwrap();
+            let name = path.file_name().unwrap().to_str().unwrap();
+            let budget = RequestMemoryBudget::default();
+            let (loaded, _, byte_len) =
+                load_preservation_sidecar_with_budget(&fs, name, Some(&budget))
+                    .unwrap()
+                    .expect("sidecar must exist");
+            println!(
+                "{}: json={byte_len} peak_bytes={} retained={}",
+                path.display(),
+                budget.peak_bytes(),
+                budget.current_bytes()
+            );
+            assert!(budget.peak_bytes() <= MAX_PEAK_REQUEST_BYTES);
+            assert_eq!(budget.current_bytes(), loaded.estimated_heap_bytes());
+        }
     }
 }

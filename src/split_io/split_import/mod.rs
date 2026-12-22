@@ -6,7 +6,7 @@ use crate::ir::{
     AkDesignDocument, EditPlan, ModuleKind, NodeId, PageMeta, ParsedModule, ProjectLimitsConfig,
     ProjectManifest,
 };
-use crate::limits::DesignLimits;
+use crate::limits::{DesignLimits, RequestMemoryBudget, ReservationHandle};
 use crate::split_io::{
     check_source_size_with_limit, disambiguate_filename, serialize_fig_envelope_sidecar,
 };
@@ -16,9 +16,7 @@ mod assets_promote;
 mod partition;
 mod uses;
 
-use assets_promote::{
-    append_asset_writes, build_auto_manifest_limits, module_emitted_ast_depth, push_planned_write,
-};
+use assets_promote::{PlannedWrites, build_auto_manifest_limits, module_emitted_ast_depth};
 use partition::{
     collect_subtree_ids, discover_traversal_order, map_nodes_to_pages, validate_file_stem,
 };
@@ -26,7 +24,7 @@ use partition::{
 use uses::wire_module_uses;
 
 pub(crate) use assets_promote::{
-    apply_promoted_components, resolve_canonical_asset_sha256, sanitized_asset_ext,
+    SeenAssets, apply_promoted_components, is_streamed_asset_path, resolve_store_assets,
 };
 pub(crate) use partition::{
     has_extracted_ancestor_checked, has_extracted_component_ancestor_checked, is_top_level_on_page,
@@ -39,6 +37,13 @@ pub(crate) use uses::{
 
 const SINGLE_FILE_SIZE_LIMIT_LABEL: &str =
     "MAX_SOURCE_BYTES (use split-directory mode: akort-design import <in.fig> -o <dir/>)";
+
+/// An edit plan with the budget charges for the bytes its `writes` own.
+#[derive(Debug, Clone)]
+pub struct BudgetedEditPlan {
+    pub plan: EditPlan,
+    pub guard: ReservationHandle,
+}
 
 pub fn plan_single_file_import(
     stem: &str,
@@ -65,6 +70,28 @@ pub fn plan_single_file_import_with_limits(
     formatter: &dyn DesignFormatter,
     limits: &DesignLimits,
 ) -> DesignResult<EditPlan> {
+    let budget = RequestMemoryBudget::new(limits.clamped_to_hard_ceilings().max_peak_request_bytes);
+    plan_single_file_import_with_budget(
+        stem,
+        doc,
+        assets,
+        existing_digests,
+        formatter,
+        limits,
+        &budget,
+    )
+    .map(|budgeted| budgeted.plan)
+}
+
+pub fn plan_single_file_import_with_budget(
+    stem: &str,
+    doc: &AkDesignDocument,
+    assets: &crate::ir::AssetStore,
+    existing_digests: &BTreeMap<String, FileDigest>,
+    formatter: &dyn DesignFormatter,
+    limits: &DesignLimits,
+    budget: &RequestMemoryBudget,
+) -> DesignResult<BudgetedEditPlan> {
     let clamped = limits.clamped_to_hard_ceilings();
     let limits = &clamped;
     validate_file_stem(stem)?;
@@ -77,49 +104,32 @@ pub fn plan_single_file_import_with_limits(
         SINGLE_FILE_SIZE_LIMIT_LABEL,
     )?;
 
-    let mut writes = Vec::new();
-    let mut total_files = 0usize;
-    let mut total_bytes = 0usize;
-    let main_rel = format!("{stem}.akdesign");
-    push_planned_write(
-        &mut writes,
-        &mut total_files,
-        &mut total_bytes,
-        existing_digests,
-        main_rel,
-        formatted.into_bytes(),
-        limits,
-    )?;
+    let mut planned = PlannedWrites::new(existing_digests, limits, budget);
+    planned.push_planned_write(format!("{stem}.akdesign"), formatted.into_bytes())?;
 
     if let Some(preserved) = doc.preserved.as_deref() {
-        let sidecar_rel = format!("{stem}.akdesign.fig-envelope.json");
-        let sidecar_bytes = serialize_fig_envelope_sidecar(preserved, doc)?;
-        push_planned_write(
-            &mut writes,
-            &mut total_files,
-            &mut total_bytes,
-            existing_digests,
-            sidecar_rel,
+        let (sidecar_bytes, sidecar_reservation) =
+            serialize_fig_envelope_sidecar(preserved, doc, budget)?;
+        planned.push_reserved_write(
+            format!("{stem}.akdesign.fig-envelope.json"),
             sidecar_bytes,
-            limits,
+            sidecar_reservation,
         )?;
     }
 
-    append_asset_writes(
-        assets,
-        doc.preserved.as_deref(),
-        existing_digests,
-        &mut writes,
-        &mut total_files,
-        &mut total_bytes,
-        limits,
-    )?;
+    planned.append_asset_writes(assets, doc.preserved.as_deref())?;
+    let PlannedWrites {
+        mut writes, guard, ..
+    } = planned;
     writes.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
 
-    Ok(EditPlan {
-        description: format!("single-file import `{stem}.akdesign`"),
-        writes,
-        deletes: Vec::new(),
+    Ok(BudgetedEditPlan {
+        plan: EditPlan {
+            description: format!("single-file import `{stem}.akdesign`"),
+            writes,
+            deletes: Vec::new(),
+        },
+        guard,
     })
 }
 
@@ -153,6 +163,19 @@ pub fn split_import_with_limits(
     formatter: &dyn DesignFormatter,
     limits: &DesignLimits,
 ) -> DesignResult<EditPlan> {
+    let budget = RequestMemoryBudget::new(limits.clamped_to_hard_ceilings().max_peak_request_bytes);
+    split_import_with_budget(doc, assets, existing_digests, formatter, limits, &budget)
+        .map(|budgeted| budgeted.plan)
+}
+
+pub fn split_import_with_budget(
+    doc: &AkDesignDocument,
+    assets: &crate::ir::AssetStore,
+    existing_digests: &BTreeMap<String, FileDigest>,
+    formatter: &dyn DesignFormatter,
+    limits: &DesignLimits,
+    budget: &RequestMemoryBudget,
+) -> DesignResult<BudgetedEditPlan> {
     let clamped = limits.clamped_to_hard_ceilings();
     let limits = &clamped;
     let budget_summary = validate_document_budgets_with_limits(doc, limits)?;
@@ -378,9 +401,7 @@ pub fn split_import_with_limits(
         });
     }
 
-    let mut writes = Vec::new();
-    let mut total_files = 0usize;
-    let mut total_bytes = 0usize;
+    let mut planned = PlannedWrites::new(existing_digests, limits, budget);
     let mut manifest = ProjectManifest {
         name: if doc.name.trim().is_empty() {
             "untitled".to_owned()
@@ -400,56 +421,36 @@ pub fn split_import_with_limits(
         "MAX_SOURCE_BYTES",
     )?;
     let base_manifest_len = manifest_toml.len();
-    let manifest_idx = writes.len();
-    push_planned_write(
-        &mut writes,
-        &mut total_files,
-        &mut total_bytes,
-        existing_digests,
-        "akdesign.toml".to_owned(),
-        manifest_toml.into_bytes(),
-        limits,
-    )?;
+    let manifest_idx = planned.writes.len();
+    let mut manifest_reservation = budget.try_reserve(manifest_toml.capacity())?;
+    planned.push_uncharged_write("akdesign.toml".to_owned(), manifest_toml.into_bytes())?;
 
     let mut max_source_bytes = 0usize;
     for (rel_path, module) in &modules {
         let formatted = formatter.format_module(module)?;
         check_source_size_with_limit(formatted.len(), limits.max_source_bytes, "MAX_SOURCE_BYTES")?;
         max_source_bytes = max_source_bytes.max(formatted.len());
-        push_planned_write(
-            &mut writes,
-            &mut total_files,
-            &mut total_bytes,
-            existing_digests,
-            rel_path.clone(),
-            formatted.into_bytes(),
-            limits,
-        )?;
+        planned.push_planned_write(rel_path.clone(), formatted.into_bytes())?;
     }
 
     if let Some(preserved) = doc.preserved.as_deref() {
-        let sidecar_rel = "preservation/fig-envelope.json".to_owned();
-        let sidecar_bytes = serialize_fig_envelope_sidecar(preserved, doc)?;
-        push_planned_write(
-            &mut writes,
-            &mut total_files,
-            &mut total_bytes,
-            existing_digests,
-            sidecar_rel,
+        let (sidecar_bytes, sidecar_reservation) =
+            serialize_fig_envelope_sidecar(preserved, doc, budget)?;
+        planned.push_reserved_write(
+            "preservation/fig-envelope.json".to_owned(),
             sidecar_bytes,
-            limits,
+            sidecar_reservation,
         )?;
     }
 
-    append_asset_writes(
-        assets,
-        doc.preserved.as_deref(),
-        existing_digests,
-        &mut writes,
-        &mut total_files,
-        &mut total_bytes,
-        limits,
-    )?;
+    planned.append_asset_writes(assets, doc.preserved.as_deref())?;
+    let PlannedWrites {
+        mut writes,
+        mut guard,
+        total_files,
+        total_bytes,
+        ..
+    } = planned;
 
     let max_emitted_ast_depth = modules
         .values()
@@ -510,8 +511,11 @@ pub fn split_import_with_limits(
                 max: limits.max_project_total_bytes as u64,
             });
         }
+        let final_reservation = budget.try_reserve(final_manifest_toml.capacity())?;
         writes[manifest_idx].contents = final_manifest_toml.into_bytes();
+        manifest_reservation = final_reservation;
     }
+    guard.push(manifest_reservation);
 
     let manifest_limits = manifest
         .limits
@@ -530,10 +534,13 @@ pub fn split_import_with_limits(
 
     writes.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
 
-    Ok(EditPlan {
-        description: format!("split-directory import `{}`", manifest.name),
-        writes,
-        deletes: Vec::new(),
+    Ok(BudgetedEditPlan {
+        plan: EditPlan {
+            description: format!("split-directory import `{}`", manifest.name),
+            writes,
+            deletes: Vec::new(),
+        },
+        guard,
     })
 }
 

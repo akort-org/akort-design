@@ -2,9 +2,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use crate::ir::{
-    AkDesignDocument, Align, AutoLayout, CornerRadii, DocumentColorProfile, GridTrack, Justify,
-    LayoutMode, ModuleKind, NodeId, NodeKind, NodeRecord, PageMeta, SizingMode, SlotDecl, SlotFill,
-    SourceSpan, Transform2D, UseDecl, VectorData, normalize_f32,
+    AkDesignDocument, Align, AutoLayout, CornerRadii, DocumentColorProfile, GridTrack,
+    INTERNAL_COMPONENTS_PAGE_ID, Justify, LayoutMode, ModuleKind, NodeId, NodeKind, NodeRecord,
+    PageMeta, SizingMode, SlotDecl, SlotFill, SourceSpan, Transform2D, UseDecl, VectorData,
+    normalize_f32,
 };
 
 use super::nodes::format_node;
@@ -114,32 +115,52 @@ pub(super) fn format_inner(
         slot_fills,
     };
 
-    if let Some((last_page, leading_pages)) = doc.pages.split_last() {
-        if had_section {
-            out.push('\n');
-        }
-        let unwrap_last = is_implicit_default_page(last_page, spans)
-            && (!leading_pages.is_empty() || kind != ModuleKind::Page);
-        let page_blocks = if unwrap_last {
-            leading_pages
-        } else {
-            doc.pages.as_slice()
-        };
-        for (idx, page) in page_blocks.iter().enumerate() {
-            if idx > 0 {
+    if !doc.pages.is_empty() {
+        let (internal_pages, visible_pages): (Vec<&PageMeta>, Vec<&PageMeta>) = doc
+            .pages
+            .iter()
+            .partition(|page| page.id.as_str() == INTERNAL_COMPONENTS_PAGE_ID);
+        if let Some((last_page, leading_pages)) = visible_pages.split_last() {
+            if had_section {
                 out.push('\n');
             }
-            format_page(&mut out, &ctx, page, base_indent);
-        }
-        if unwrap_last {
-            if !leading_pages.is_empty() {
-                out.push('\n');
+            let unwrap_last = is_implicit_default_page(last_page, spans)
+                && (!leading_pages.is_empty() || kind != ModuleKind::Page);
+            let page_blocks = if unwrap_last {
+                leading_pages
+            } else {
+                visible_pages.as_slice()
+            };
+            for (idx, page) in page_blocks.iter().enumerate() {
+                if idx > 0 {
+                    out.push('\n');
+                }
+                format_page(&mut out, &ctx, page, base_indent);
             }
-            for root_id in &last_page.root_children {
-                if let Some(node) = doc.nodes.get(root_id) {
-                    format_node(&mut out, &ctx, node, base_indent, None);
+            if unwrap_last {
+                if !leading_pages.is_empty() {
+                    out.push('\n');
+                }
+                for root_id in &last_page.root_children {
+                    if let Some(node) = doc.nodes.get(root_id) {
+                        format_node(&mut out, &ctx, node, base_indent, None);
+                    }
                 }
             }
+            had_section = true;
+        }
+        let internal_roots = internal_component_roots(doc, &internal_pages, &visible_pages);
+        if !internal_roots.is_empty() {
+            if had_section {
+                out.push('\n');
+            }
+            push_indent(&mut out, base_indent);
+            out.push_str("internal-components {\n");
+            for node in internal_roots {
+                format_node(&mut out, &ctx, node, base_indent + 1, None);
+            }
+            push_indent(&mut out, base_indent);
+            out.push_str("}\n");
         }
     } else if !doc.nodes.is_empty() {
         let mut roots: Vec<&NodeRecord> =
@@ -162,6 +183,65 @@ pub(super) fn format_inner(
     }
 
     out
+}
+
+fn internal_component_roots<'a>(
+    doc: &'a AkDesignDocument,
+    internal_pages: &[&'a PageMeta],
+    visible_pages: &[&'a PageMeta],
+) -> Vec<&'a NodeRecord> {
+    let mut listed: BTreeSet<&'a NodeId> = BTreeSet::new();
+    let mut roots: Vec<&'a NodeRecord> = Vec::new();
+    for &page in internal_pages {
+        for id in &page.root_children {
+            if let Some(node) = doc.nodes.get(id)
+                && listed.insert(id)
+            {
+                roots.push(node);
+            }
+        }
+    }
+
+    let mut unplaced: Vec<(&'a NodeId, &'a NodeRecord)> = doc
+        .nodes
+        .iter()
+        .filter(|(id, node)| {
+            matches!(node.kind, NodeKind::Component | NodeKind::ComponentSet)
+                && node
+                    .parent
+                    .as_ref()
+                    .is_none_or(|parent| parent.as_str() == INTERNAL_COMPONENTS_PAGE_ID)
+                && !listed.contains(id)
+        })
+        .collect();
+    if unplaced.is_empty() {
+        return roots;
+    }
+
+    let mut visible: BTreeSet<&'a NodeId> = BTreeSet::new();
+    for &page in visible_pages {
+        visible.extend(&page.root_children);
+    }
+    unplaced.retain(|(id, _)| !visible.contains(id));
+    if unplaced.is_empty() {
+        return roots;
+    }
+
+    let mut stack: Vec<&'a NodeId> = visible.iter().copied().collect();
+    while let Some(id) = stack.pop() {
+        if let Some(node) = doc.nodes.get(id) {
+            for child in &node.children {
+                if visible.insert(child) {
+                    stack.push(child);
+                }
+            }
+        }
+    }
+    unplaced.retain(|(id, _)| !visible.contains(id));
+    unplaced
+        .sort_by(|(a_id, a), (b_id, b)| a.order_key.cmp(&b.order_key).then_with(|| a_id.cmp(b_id)));
+    roots.extend(unplaced.into_iter().map(|(_, node)| node));
+    roots
 }
 
 pub(crate) fn is_synthetic_default_page_id(id: &str) -> bool {

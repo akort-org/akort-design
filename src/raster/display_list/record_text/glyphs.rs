@@ -1,3 +1,6 @@
+use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
+
 use cosmic_text::skrifa::{
     FontRef, GlyphId, MetadataProvider, Tag,
     instance::{Location, LocationRef, Size as SkrifaSize},
@@ -7,21 +10,28 @@ use tiny_skia::{PathBuilder, Transform};
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    ColorRgba, DerivedTextGlyph, FontFaceData, NodeKind, NodeRecord, OccurrenceId,
+    BlendMode, ColorRgba, DerivedTextGlyph, FontFaceData, NodeKind, NodeRecord, OccurrenceId,
     PreservedFigData, ShapedGlyphRun, TextAutoResize, TextDecoration,
 };
 use crate::raster::transforms::{skia_to_transform2d, transform2d_to_skia};
 use crate::raster::{
     estimate_shaped_text_bytes, run_own_color, run_style_for_cluster, utf16_offset_to_utf8,
 };
+use crate::text_icons::emoji::{EmojiRaster, rasterize_emoji};
 
 use super::super::record_ctx::{CachedGlyphBlob, RecordContext};
-use super::super::{PathData, PathId};
+use super::super::{PaintCmd, PathData, PathId, ResolvedPaint};
 use super::decorations::{decoration_rect, decoration_span, snap_baseline};
 use super::{
     NodeTextPaint, TextDraw, preserved_text_matches_baseline, push_node_space_path, push_rect_path,
     push_solid_fill, record_shaped_text, resolve_node_text_paint,
 };
+
+/// Em-space bounds of the square Figma stores as the outline of every emoji.
+const FIGMA_EMOJI_BOUNDS: [f32; 4] = [0.0, -0.07, 1.0, 0.93];
+
+/// Emoji of one text node by code points and target size in pixels, as float bits.
+type EmojiCache<'g> = BTreeMap<(&'g [u32], u32), EmojiRaster>;
 
 /// Fills one Y-up glyph path placed in node space by `glyph_ts`.
 pub(super) fn push_placed_glyph(
@@ -203,6 +213,72 @@ pub(super) fn glyph_path_data<'c>(
     })
 }
 
+/// An emoji keeps its own colors and takes only the opacity of the text paint.
+fn emoji_opacity(run_color: Option<ColorRgba>, paint: &NodeTextPaint) -> f32 {
+    let opacity = match (run_color, paint) {
+        (Some(color), _) | (None, &NodeTextPaint::Solid(color)) => color.a,
+        (None, NodeTextPaint::Fills(fills)) => {
+            let see_through = fills.iter().map(|fill| match fill.paint {
+                ResolvedPaint::Solid(color) => 1.0 - fill.opacity * color.a,
+                _ => 1.0 - fill.opacity,
+            });
+            1.0 - see_through.product::<f32>()
+        }
+        (None, NodeTextPaint::Hidden) => 0.0,
+    };
+    opacity.clamp(0.0, 1.0)
+}
+
+/// Fits the emoji into `[x, y, w, h]`, which `placed` maps into node space.
+fn push_emoji<'g>(
+    ctx: &mut RecordContext<'_>,
+    draw: &TextDraw<'_>,
+    cache: &mut EmojiCache<'g>,
+    code_points: &'g [u32],
+    [x, y, w, h]: [f32; 4],
+    placed: Transform,
+    opacity: f32,
+) -> DesignResult<()> {
+    let world = draw.world_ts;
+    let scale = (world.m00 * world.m11 - world.m01 * world.m10).abs().sqrt();
+    let target_px = w.max(h) * scale;
+    let visible = opacity > 0.0 && scale > 0.0;
+    if !visible {
+        return Ok(());
+    }
+    let unavailable = |ctx: &mut RecordContext<'_>, reason: &str| {
+        let sequence: Vec<String> = code_points.iter().map(|c| format!("U+{c:04X}")).collect();
+        let message = format!("emoji `{}` was not drawn: {reason}", sequence.join(" "));
+        ctx.emit_diag("EmojiGlyphUnavailable", draw.node.id.as_str(), message)
+    };
+    if w <= 0.0 || h <= 0.0 || !target_px.is_finite() {
+        return unavailable(ctx, "its placeholder outline has no usable area");
+    }
+    let raster = match cache.entry((code_points, target_px.to_bits())) {
+        Entry::Occupied(entry) => entry.into_mut(),
+        Entry::Vacant(entry) => entry.insert(rasterize_emoji(code_points, target_px, &ctx.budget)?),
+    };
+    match raster {
+        EmojiRaster::Image { image, .. } => {
+            let [image_w, image_h] = [image.width(), image.height()].map(|side| side as f32);
+            let fit = (w / image_w).min(h / image_h);
+            let node_size = [image_w * fit, image_h * fit];
+            let fitted =
+                placed.pre_translate(x + (w - node_size[0]) / 2.0, y + (h - node_size[1]) / 2.0);
+            let transform = transform2d_to_skia(world).pre_concat(fitted);
+            ctx.builder.push_cmd(PaintCmd::DrawInlineImage {
+                image: image.clone(),
+                transform: skia_to_transform2d(transform),
+                node_size,
+                blend_mode: BlendMode::Normal,
+                opacity,
+            })?;
+            Ok(())
+        }
+        EmojiRaster::Unavailable(reason) => unavailable(ctx, reason),
+    }
+}
+
 pub(super) fn record_preserved_glyphs(
     ctx: &mut RecordContext<'_>,
     draw: &TextDraw<'_>,
@@ -270,6 +346,7 @@ pub(super) fn record_preserved_glyphs(
     let stop_on_ellipsis = truncation_start_index.is_some()
         || text.is_some_and(|t| t.auto_resize == TextAutoResize::Truncate);
     let mut drawn = 0_usize;
+    let mut emoji_cache = EmojiCache::new();
 
     for (idx, glyph) in glyphs.iter().enumerate() {
         if let Some(trunc_idx) = truncation_start_index
@@ -277,10 +354,13 @@ pub(super) fn record_preserved_glyphs(
         {
             continue;
         }
-        let Some(path) = decode_glyph_blob(ctx, preserved, node, glyph.commands_blob)? else {
-            continue;
+        let is_emoji = !glyph.emoji_code_points.is_empty();
+        let path = decode_glyph_blob(ctx, preserved, node, glyph.commands_blob)?;
+        let bounds = match path {
+            Some(path) => glyph_path_data(ctx, path)?.bounds,
+            None if is_emoji => FIGMA_EMOJI_BOUNDS,
+            None => continue,
         };
-        let bounds = glyph_path_data(ctx, path)?.bounds;
 
         let has_pos = glyph.position_x.is_some() || glyph.position_y.is_some();
         let px = glyph.position_x.filter(|v| v.is_finite()).unwrap_or(0.0);
@@ -298,12 +378,9 @@ pub(super) fn record_preserved_glyphs(
             py
         };
         // Figma derived glyph blobs use em-normalized Y-UP font coordinates; negate rotation and flip Y for canvas Y-DOWN.
-        let mut glyph_ts = Transform::from_translate(px, glyph_y);
+        let mut placed = Transform::from_translate(px, glyph_y);
         if rot_rad.abs() > 1e-5 {
-            glyph_ts = glyph_ts.pre_rotate(-rot_rad.to_degrees());
-        }
-        if is_em_normalized {
-            glyph_ts = glyph_ts.pre_scale(font_size, -font_size);
+            placed = placed.pre_rotate(-rot_rad.to_degrees());
         }
 
         let run_style = text.and_then(|t| {
@@ -312,7 +389,33 @@ pub(super) fn record_preserved_glyphs(
         });
         let run_color = text.and_then(|t| run_own_color(doc, ctx.resolved, t, run_style));
 
-        push_placed_glyph(ctx, draw, path, glyph_ts, run_color, &paint)?;
+        if is_emoji {
+            // The blob is only a placeholder square, so its bounds matter and its fill does not.
+            let [x0, y0, x1, y1] = bounds;
+            let quad = if is_em_normalized {
+                [x0, -y1, x1 - x0, y1 - y0].map(|v| v * font_size)
+            } else {
+                [x0, y0, x1 - x0, y1 - y0]
+            };
+            let opacity = emoji_opacity(run_color, &paint);
+            let code_points = glyph.emoji_code_points.as_slice();
+            push_emoji(
+                ctx,
+                draw,
+                &mut emoji_cache,
+                code_points,
+                quad,
+                placed,
+                opacity,
+            )?;
+        } else if let Some(path) = path {
+            let glyph_ts = if is_em_normalized {
+                placed.pre_scale(font_size, -font_size)
+            } else {
+                placed
+            };
+            push_placed_glyph(ctx, draw, path, glyph_ts, run_color, &paint)?;
+        }
 
         if node.kind == NodeKind::Text
             && is_em_normalized
@@ -340,7 +443,11 @@ pub(super) fn record_preserved_glyphs(
     }
 
     if drawn == 0 {
-        for &blob_idx in glyph_blobs {
+        let is_placeholder = |blob_idx: u32| {
+            let mut emoji = glyphs.iter().filter(|g| !g.emoji_code_points.is_empty());
+            emoji.any(|g| g.commands_blob == blob_idx)
+        };
+        for &blob_idx in glyph_blobs.iter().filter(|idx| !is_placeholder(**idx)) {
             if let Some(path) = decode_glyph_blob(ctx, preserved, node, blob_idx)? {
                 push_node_space_path(ctx, draw, path, None, &paint)?;
                 drawn += 1;

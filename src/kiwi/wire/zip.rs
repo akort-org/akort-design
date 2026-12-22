@@ -8,6 +8,11 @@ use crate::kiwi::wire::compress::{
 };
 use crate::limits::{DesignLimits, MAX_ZIP_ENTRIES, MemoryReservation, RequestMemoryBudget};
 
+mod stream_write;
+
+pub(crate) use stream_write::{DeflatedEntry, ZipStreamWriter, read_stream_budgeted};
+use stream_write::{EndRecord, EntryRecord};
+
 const ZIP_LOCAL_HEADER_SIG: u32 = 0x0403_4b50;
 const ZIP_CENTRAL_DIR_SIG: u32 = 0x0201_4b50;
 const ZIP_EOCD_SIG: u32 = 0x0605_4b50;
@@ -324,8 +329,9 @@ fn write_zip_archive_inner(
             max: max_entries as u64,
         });
     }
-    let entry_count =
-        u16::try_from(entries.len()).map_err(|_| codec_err("ZIP entry count exceeds u16::MAX"))?;
+    if u16::try_from(entries.len()).is_err() {
+        return Err(codec_err("ZIP entry count exceeds u16::MAX"));
+    }
     let archive_overflow_err = || {
         if let Some(max_bytes) = max_archive_bytes {
             DesignError::LimitExceeded {
@@ -339,13 +345,7 @@ fn write_zip_archive_inner(
     };
 
     struct PreparedEntry<'a> {
-        name: &'a [u8],
-        flags: u16,
-        method: u16,
-        crc: u32,
-        comp_size: u32,
-        uncomp_size: u32,
-        local_offset: u32,
+        record: EntryRecord<'a>,
         payload: Cow<'a, [u8]>,
     }
 
@@ -369,9 +369,9 @@ fn write_zip_archive_inner(
     let (mut local_total, mut cd_total, mut total_uncompressed) = (0_usize, 0_usize, 0_usize);
     for (name, entry) in entries {
         validate_zip_entry_name(name)?;
-        let name_bytes = name.as_bytes();
-        let _ = u16::try_from(name_bytes.len())
-            .map_err(|_| codec_err("ZIP entry name exceeds u16::MAX"))?;
+        if u16::try_from(name.len()).is_err() {
+            return Err(codec_err("ZIP entry name exceeds u16::MAX"));
+        }
         total_uncompressed = total_uncompressed
             .checked_add(entry.data.len())
             .ok_or_else(|| {
@@ -394,8 +394,7 @@ fn write_zip_archive_inner(
                 max: max_uncomp as u64,
             });
         }
-        let flags = if name.is_ascii() { 0 } else { ZIP_FLAG_UTF8 };
-        let crc = crc32fast::hash(&entry.data);
+        let crc32 = crc32fast::hash(&entry.data);
         let (method, payload) = if entry.deflate {
             (
                 ZIP_METHOD_DEFLATE,
@@ -414,15 +413,21 @@ fn write_zip_archive_inner(
             .map_err(|_| codec_err("ZIP uncompressed entry exceeds u32::MAX"))?;
         let local_offset = u32::try_from(local_total)
             .map_err(|_| codec_err("ZIP archive offset exceeds u32::MAX"))?;
+        let record = EntryRecord {
+            name,
+            method,
+            crc32,
+            compressed_size: u64::from(comp_size),
+            uncompressed_size: u64::from(uncomp_size),
+            local_offset: u64::from(local_offset),
+        };
 
         local_total = local_total
-            .checked_add(30)
-            .and_then(|v| v.checked_add(name_bytes.len()))
+            .checked_add(record.local_header_len())
             .and_then(|v| v.checked_add(payload.len()))
             .ok_or_else(archive_overflow_err)?;
         cd_total = cd_total
-            .checked_add(46)
-            .and_then(|v| v.checked_add(name_bytes.len()))
+            .checked_add(record.central_header_len())
             .ok_or_else(archive_overflow_err)?;
         if let Some(max_bytes) = max_archive_bytes {
             let running = local_total
@@ -437,25 +442,21 @@ fn write_zip_archive_inner(
                 });
             }
         }
-        prepared.push(PreparedEntry {
-            name: name_bytes,
-            flags,
-            method,
-            crc,
-            comp_size,
-            uncomp_size,
-            local_offset,
-            payload,
-        });
+        prepared.push(PreparedEntry { record, payload });
     }
 
     let cd_offset = u32::try_from(local_total)
         .map_err(|_| codec_err("ZIP central directory offset exceeds u32::MAX"))?;
     let cd_size = u32::try_from(cd_total)
         .map_err(|_| codec_err("ZIP central directory size exceeds u32::MAX"))?;
+    let end = EndRecord {
+        entry_count: entries.len() as u64,
+        directory_size: u64::from(cd_size),
+        directory_offset: u64::from(cd_offset),
+    };
     let total_archive_bytes = local_total
         .checked_add(cd_total)
-        .and_then(|v| v.checked_add(ZIP_EOCD_BYTES))
+        .and_then(|v| v.checked_add(end.encoded_len()))
         .ok_or_else(archive_overflow_err)?;
     if let Some(max_bytes) = max_archive_bytes
         && total_archive_bytes > max_bytes
@@ -478,46 +479,14 @@ fn write_zip_archive_inner(
         )?;
     }
 
-    for e in &prepared {
-        let name_len = e.name.len() as u16;
-        out.extend_from_slice(&ZIP_LOCAL_HEADER_SIG.to_le_bytes());
-        out.extend_from_slice(&ZIP_VERSION_20.to_le_bytes());
-        out.extend_from_slice(&e.flags.to_le_bytes());
-        out.extend_from_slice(&e.method.to_le_bytes());
-        out.extend_from_slice(&FIXED_DOS_TIME.to_le_bytes());
-        out.extend_from_slice(&FIXED_DOS_DATE.to_le_bytes());
-        out.extend_from_slice(&e.crc.to_le_bytes());
-        out.extend_from_slice(&e.comp_size.to_le_bytes());
-        out.extend_from_slice(&e.uncomp_size.to_le_bytes());
-        out.extend_from_slice(&name_len.to_le_bytes());
-        out.extend_from_slice(&0_u16.to_le_bytes());
-        out.extend_from_slice(e.name);
-        out.extend_from_slice(&e.payload);
+    for entry in &prepared {
+        entry.record.push_local_header(&mut out);
+        out.extend_from_slice(&entry.payload);
     }
-    for e in &prepared {
-        let name_len = e.name.len() as u16;
-        out.extend_from_slice(&ZIP_CENTRAL_DIR_SIG.to_le_bytes());
-        out.extend_from_slice(&ZIP_VERSION_20.to_le_bytes());
-        out.extend_from_slice(&ZIP_VERSION_20.to_le_bytes());
-        out.extend_from_slice(&e.flags.to_le_bytes());
-        out.extend_from_slice(&e.method.to_le_bytes());
-        out.extend_from_slice(&FIXED_DOS_TIME.to_le_bytes());
-        out.extend_from_slice(&FIXED_DOS_DATE.to_le_bytes());
-        out.extend_from_slice(&e.crc.to_le_bytes());
-        out.extend_from_slice(&e.comp_size.to_le_bytes());
-        out.extend_from_slice(&e.uncomp_size.to_le_bytes());
-        out.extend_from_slice(&name_len.to_le_bytes());
-        out.extend_from_slice(&[0_u8; 12]);
-        out.extend_from_slice(&e.local_offset.to_le_bytes());
-        out.extend_from_slice(e.name);
+    for entry in &prepared {
+        entry.record.push_central_header(&mut out);
     }
-    out.extend_from_slice(&ZIP_EOCD_SIG.to_le_bytes());
-    out.extend_from_slice(&[0_u8; 4]);
-    out.extend_from_slice(&entry_count.to_le_bytes());
-    out.extend_from_slice(&entry_count.to_le_bytes());
-    out.extend_from_slice(&cd_size.to_le_bytes());
-    out.extend_from_slice(&cd_offset.to_le_bytes());
-    out.extend_from_slice(&0_u16.to_le_bytes());
+    end.push(&mut out);
     debug_assert_eq!(out.len(), total_archive_bytes);
     Ok(out)
 }

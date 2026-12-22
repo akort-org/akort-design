@@ -1,8 +1,8 @@
 use crate::error::DesignResult;
 use crate::ir::{
-    AutoLayout, GridPlacement, Justify, LayoutMode, LetterSpacing, LineHeight, ListStyle, NodeKind,
-    NodeRecord, Padding, SizingMode, TextAlign, TextAlignVertical, TextAutoResize, TextCase,
-    TextData, TextDecoration, TextRun, TextStyle,
+    Align, AutoLayout, GridPlacement, Justify, LayoutMode, LetterSpacing, LineHeight, ListStyle,
+    NodeKind, NodeRecord, Padding, SizingMode, TextAlign, TextAlignVertical, TextAutoResize,
+    TextCase, TextData, TextDecoration, TextRun, TextStyle,
 };
 use crate::lang::lexer::{Token, TokenKind};
 
@@ -148,6 +148,18 @@ impl<'a> Parser<'a> {
                 node.grid_placement
                     .get_or_insert_with(GridPlacement::default)
                     .col_span = self.expect_u32("col-span")?;
+            }
+            "grid-align-x" => {
+                let align = self.parse_grid_child_align()?;
+                node.grid_placement
+                    .get_or_insert_with(GridPlacement::default)
+                    .grid_child_horizontal_align = Some(align);
+            }
+            "grid-align-y" => {
+                let align = self.parse_grid_child_align()?;
+                node.grid_placement
+                    .get_or_insert_with(GridPlacement::default)
+                    .grid_child_vertical_align = Some(align);
             }
             "layout" => {
                 let tok = self.peek().clone();
@@ -435,6 +447,46 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    fn parse_grid_child_align(&mut self) -> DesignResult<Align> {
+        let tok = self.peek().clone();
+        let s = self.expect_ident("grid child alignment")?;
+        match s.as_str() {
+            "start" => Ok(Align::Start),
+            "center" => Ok(Align::Center),
+            "end" => Ok(Align::End),
+            "stretch" => Ok(Align::Stretch),
+            _ => Err(self.error_at(
+                &tok,
+                format!("unknown grid child alignment `{s}`"),
+                Some("expected start, center, end, or stretch"),
+            )),
+        }
+    }
+
+    pub(super) fn parse_line_height(&mut self) -> DesignResult<LineHeight> {
+        if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "auto") {
+            self.advance();
+            return Ok(LineHeight::Auto);
+        }
+        let v = self.expect_f32("line-height")?;
+        if self.peek().kind == TokenKind::Percent {
+            self.advance();
+            Ok(LineHeight::Percent(v))
+        } else {
+            Ok(LineHeight::Pixels(v))
+        }
+    }
+
+    pub(super) fn parse_letter_spacing(&mut self) -> DesignResult<LetterSpacing> {
+        let v = self.expect_f32("letter-spacing")?;
+        if self.peek().kind == TokenKind::Percent {
+            self.advance();
+            Ok(LetterSpacing::Percent(v))
+        } else {
+            Ok(LetterSpacing::Pixels(v))
+        }
+    }
+
     pub(super) fn apply_text_style_attr(
         &mut self,
         ts: &mut TextStyle,
@@ -449,29 +501,8 @@ impl<'a> Parser<'a> {
             }
             "italic" => ts.font.italic = self.expect_bool("italic")?,
             "size" => ts.font_size = self.expect_f32("font size")?,
-            "line-height" => {
-                if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "auto") {
-                    self.advance();
-                    ts.line_height = LineHeight::Auto;
-                } else {
-                    let v = self.expect_f32("line-height")?;
-                    if self.peek().kind == TokenKind::Percent {
-                        self.advance();
-                        ts.line_height = LineHeight::Percent(v);
-                    } else {
-                        ts.line_height = LineHeight::Pixels(v);
-                    }
-                }
-            }
-            "letter-spacing" => {
-                let v = self.expect_f32("letter-spacing")?;
-                if self.peek().kind == TokenKind::Percent {
-                    self.advance();
-                    ts.letter_spacing = LetterSpacing::Percent(v);
-                } else {
-                    ts.letter_spacing = LetterSpacing::Pixels(v);
-                }
-            }
+            "line-height" => ts.line_height = self.parse_line_height()?,
+            "letter-spacing" => ts.letter_spacing = self.parse_letter_spacing()?,
             "color" => {
                 if let TokenKind::TokenRef(tok) = &self.peek().kind {
                     let tok = tok.clone();

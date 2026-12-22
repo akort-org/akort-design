@@ -16,7 +16,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{EditPlan, FilePrecondition};
-use crate::limits::DesignLimits;
+#[cfg(unix)]
+use crate::ir::{PlannedFileWrite, PlannedStreamSource};
+#[cfg(unix)]
+use crate::limits::MemoryReservation;
+use crate::limits::{DesignLimits, RequestMemoryBudget};
 
 #[cfg(unix)]
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -29,11 +33,11 @@ use rustix::io::Errno;
 #[cfg(unix)]
 use self::publish::{remove_retired_tx_dir, retire_and_cleanup_tx};
 #[cfg(unix)]
-use self::stage::{generate_tx_id, stage_and_activate_tx};
+use self::stage::generate_tx_id;
 #[cfg(unix)]
 use self::unix_ops::{
     failpoint_error, fsync_fd, io_err, list_dir_names_sorted, open_canonical_root,
-    open_subdir_if_exists, path_outside, remove_entry_recursive,
+    open_subdir_if_exists, path_outside, remove_entry_recursive, sha256_hex,
 };
 
 pub const AKORT_DIR: &str = ".akort";
@@ -329,7 +333,7 @@ impl TxManager {
         )
     }
 
-    #[cfg(unix)]
+    /// Callers without a request budget start one here from `limits`.
     pub fn commit_edit_plan_with_hooks_and_limits(
         &self,
         plan: &EditPlan,
@@ -337,15 +341,54 @@ impl TxManager {
         limits: &DesignLimits,
         manifest_precondition: Option<&FilePrecondition>,
     ) -> DesignResult<CommitReport> {
+        let budget =
+            RequestMemoryBudget::new(limits.clamped_to_hard_ceilings().max_peak_request_bytes);
+        self.commit_edit_plan_with_hooks_and_budget(
+            plan,
+            hooks,
+            limits,
+            manifest_precondition,
+            &budget,
+        )
+    }
+
+    pub fn commit_edit_plan_with_budget(
+        &self,
+        plan: &EditPlan,
+        limits: &DesignLimits,
+        manifest_precondition: Option<&FilePrecondition>,
+        budget: &RequestMemoryBudget,
+    ) -> DesignResult<CommitReport> {
+        self.commit_edit_plan_with_hooks_and_budget(
+            plan,
+            &CommitHooks::none(),
+            limits,
+            manifest_precondition,
+            budget,
+        )
+    }
+
+    /// Charges `budget` once, before staging, so it cannot fail after activation.
+    #[cfg(unix)]
+    pub fn commit_edit_plan_with_hooks_and_budget(
+        &self,
+        plan: &EditPlan,
+        hooks: &CommitHooks,
+        limits: &DesignLimits,
+        manifest_precondition: Option<&FilePrecondition>,
+        budget: &RequestMemoryBudget,
+    ) -> DesignResult<CommitReport> {
         let _lock = self.acquire_exclusive_lock()?;
         if let Some(tx_id) = self.first_active_tx_id()? {
             return Err(DesignError::InterruptedTransactionPending { tx_id });
         }
+        let mut buf = StreamBuffer::reserve(budget)?;
         let effective_limits = limits.clamped_to_hard_ceilings();
         if let Some(precond) = manifest_precondition {
-            self.revalidate_manifest_precondition(precond, &effective_limits)?;
+            self.revalidate_manifest_precondition(precond, &effective_limits, &mut buf)?;
         }
-        let prepared = self.validate_and_prepare_ops_with_limit(plan, &effective_limits)?;
+        let prepared =
+            self.validate_and_prepare_ops_with_limit(plan, &effective_limits, &mut buf)?;
         if prepared.ops.is_empty() {
             return Ok(CommitReport {
                 tx_id: None,
@@ -362,9 +405,9 @@ impl TxManager {
             ops: prepared.ops.iter().map(|item| item.op.clone()).collect(),
         };
         let tx_dirs = self.ensure_tx_dirs()?;
-        stage_and_activate_tx(&tx_dirs, &manifest, &prepared.ops, hooks)
+        self.stage_and_activate_tx(&tx_dirs, &manifest, &prepared.ops, hooks, &mut buf)
             .map_err(TxStepError::into_design_error)?;
-        match self.run_phase2(&tx_dirs, &manifest, hooks) {
+        match self.run_phase2(&tx_dirs, &manifest, hooks, &mut buf) {
             Ok(()) => {
                 retire_and_cleanup_tx(&tx_dirs, &tx_id, hooks)
                     .map_err(TxStepError::into_design_error)?;
@@ -380,8 +423,14 @@ impl TxManager {
             Err(Phase2Error::Failpoint(fp)) => Err(failpoint_error(fp)),
             Err(Phase2Error::Abort(abort)) => {
                 let mut conflicts = Vec::new();
-                self.reconcile_and_rollback_active_tx(&tx_dirs, &tx_id, hooks, &mut conflicts)
-                    .map_err(TxStepError::into_design_error)?;
+                self.reconcile_and_rollback_active_tx(
+                    &tx_dirs,
+                    &tx_id,
+                    hooks,
+                    &mut conflicts,
+                    &mut buf,
+                )
+                .map_err(TxStepError::into_design_error)?;
                 let _ = self.sweep_conflict_tmps()?;
                 match abort {
                     Phase2Abort::UnsupportedAtomics(msg) => {
@@ -406,12 +455,13 @@ impl TxManager {
     }
 
     #[cfg(not(unix))]
-    pub fn commit_edit_plan_with_hooks_and_limits(
+    pub fn commit_edit_plan_with_hooks_and_budget(
         &self,
         _plan: &EditPlan,
         _hooks: &CommitHooks,
         _limits: &DesignLimits,
         _manifest_precondition: Option<&FilePrecondition>,
+        _budget: &RequestMemoryBudget,
     ) -> DesignResult<CommitReport> {
         Err(DesignError::UnsupportedPlatformJail)
     }
@@ -426,6 +476,8 @@ impl TxManager {
         hooks: &CommitHooks,
     ) -> DesignResult<RecoveryReport> {
         let _lock = self.acquire_exclusive_lock()?;
+        let budget = RequestMemoryBudget::new(DesignLimits::hard_max().max_peak_request_bytes);
+        let mut buf = StreamBuffer::reserve(&budget)?;
         let mut report = RecoveryReport::default();
         let Some(akort_fd) = open_subdir_if_exists(self.root_fd.as_fd(), AKORT_DIR, AKORT_DIR)?
         else {
@@ -456,6 +508,7 @@ impl TxManager {
                             &tx_id,
                             hooks,
                             &mut report.conflicts_archived,
+                            &mut buf,
                         )
                         .map_err(TxStepError::into_design_error)?;
                         report.rolled_back_active.push(tx_id);
@@ -532,23 +585,68 @@ pub(super) struct ActiveTxHandle {
     pub(super) rollback: OwnedFd,
 }
 
+/// The one budget-charged I/O buffer of a commit or recovery, reused by every hash and copy.
 #[cfg(unix)]
-pub(super) struct LiveFileSnapshot {
-    pub(super) bytes: Vec<u8>,
-    pub(super) precondition: FilePrecondition,
+pub(super) struct StreamBuffer {
+    bytes: Vec<u8>,
+    _reservation: MemoryReservation,
+}
+
+#[cfg(unix)]
+impl StreamBuffer {
+    pub(super) fn reserve(budget: &RequestMemoryBudget) -> DesignResult<Self> {
+        let reservation = budget.try_reserve(STREAM_BUF_LEN)?;
+        Ok(Self {
+            bytes: vec![0_u8; STREAM_BUF_LEN],
+            _reservation: reservation,
+        })
+    }
+
+    pub(super) fn as_mut_slice(&mut self) -> &mut [u8] {
+        &mut self.bytes
+    }
+}
+
+#[cfg(unix)]
+pub(super) struct StreamDigest {
     pub(super) sha256: String,
+    pub(super) len: u64,
 }
 
 #[cfg(unix)]
-pub(super) struct PreparedOp {
+#[derive(Clone, Copy)]
+pub(super) enum StagedContent<'a> {
+    Bytes(&'a [u8]),
+    Stream(&'a PlannedStreamSource),
+}
+
+#[cfg(unix)]
+impl<'a> StagedContent<'a> {
+    pub(super) fn of(write: &'a PlannedFileWrite) -> Self {
+        match &write.stream_source {
+            Some(stream) => Self::Stream(stream),
+            None => Self::Bytes(&write.contents),
+        }
+    }
+
+    pub(super) fn sha256(self) -> String {
+        match self {
+            Self::Bytes(bytes) => sha256_hex(bytes),
+            Self::Stream(stream) => stream.sha256.clone(),
+        }
+    }
+}
+
+#[cfg(unix)]
+pub(super) struct PreparedOp<'a> {
     pub(super) op: TxManifestOp,
-    pub(super) backup_bytes: Option<Vec<u8>>,
-    pub(super) staged_bytes: Option<Vec<u8>>,
+    pub(super) backup_len: Option<u64>,
+    pub(super) staged: Option<StagedContent<'a>>,
 }
 
 #[cfg(unix)]
-pub(super) struct PreparedPlan {
-    pub(super) ops: Vec<PreparedOp>,
+pub(super) struct PreparedPlan<'a> {
+    pub(super) ops: Vec<PreparedOp<'a>>,
     pub(super) applied_writes: usize,
     pub(super) applied_deletes: usize,
     pub(super) elided_noops: usize,
@@ -627,5 +725,166 @@ impl From<TxStepError> for Phase2Error {
             }
             TxStepError::Other(err) => Self::Abort(Phase2Abort::Conflict(err.to_string())),
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::fs::{JailedFs, WorkspaceFs};
+    use crate::ir::{AssetSourceHandle, AssetStream, AssetStreamSource, PlannedFileDelete};
+    use std::path::PathBuf;
+    use tempfile::TempDir;
+
+    struct BytesSource {
+        bytes: Vec<u8>,
+        overwrite_on_open: Option<PathBuf>,
+    }
+
+    impl AssetStreamSource for BytesSource {
+        fn byte_len(&self) -> u64 {
+            self.bytes.len() as u64
+        }
+
+        fn open(&self) -> DesignResult<AssetStream<'_>> {
+            if let Some(path) = &self.overwrite_on_open {
+                std::fs::write(path, b"raced")?;
+            }
+            Ok(AssetStream::from_slice(&self.bytes))
+        }
+    }
+
+    fn streamed_plan(rel_path: &str, stream: PlannedStreamSource) -> EditPlan {
+        EditPlan {
+            description: "streamed write".to_owned(),
+            writes: vec![PlannedFileWrite {
+                rel_path: rel_path.to_owned(),
+                contents: Vec::new(),
+                precondition: FilePrecondition::Absent,
+                stream_source: Some(stream),
+            }],
+            deletes: Vec::new(),
+        }
+    }
+
+    fn bytes_stream(bytes: &[u8], overwrite_on_open: Option<PathBuf>) -> PlannedStreamSource {
+        let source = AssetSourceHandle::new(BytesSource {
+            bytes: bytes.to_vec(),
+            overwrite_on_open,
+        });
+        PlannedStreamSource::new(sha256_hex(bytes), source)
+    }
+
+    fn assert_aborted_before_activation(dir: &TempDir, tx: &TxManager, target: &str) {
+        assert!(!dir.path().join(target).exists());
+        assert_eq!(tx.first_active_tx_id().expect("active tx id"), None);
+        let staging = std::fs::read_dir(dir.path().join(TX_STAGING_DIR)).expect("staging dir");
+        assert_eq!(staging.count(), 0, "failed tx must remove its staging dir");
+    }
+
+    #[test]
+    fn streamed_asset_commits_outside_the_project_total_within_one_buffer() {
+        let dir = TempDir::new().expect("tempdir");
+        let tx = TxManager::new(dir.path()).expect("tx manager");
+        let bytes: Vec<u8> = (0..3 * STREAM_BUF_LEN + 7).map(|i| i as u8).collect();
+        let plan = streamed_plan("assets/big.PNG", bytes_stream(&bytes, None));
+        let limits = DesignLimits {
+            max_project_total_bytes: 100,
+            ..DesignLimits::default()
+        };
+
+        let small = RequestMemoryBudget::new(STREAM_BUF_LEN - 1);
+        let err = tx
+            .commit_edit_plan_with_budget(&plan, &limits, None, &small)
+            .expect_err("buffer must be charged to the caller budget");
+        assert!(matches!(
+            err,
+            DesignError::LimitExceeded {
+                limit: "MAX_PEAK_REQUEST_BYTES",
+                ..
+            }
+        ));
+        assert!(!dir.path().join(TX_STAGING_DIR).exists());
+
+        let budget = RequestMemoryBudget::new(STREAM_BUF_LEN);
+        let report = tx
+            .commit_edit_plan_with_budget(&plan, &limits, None, &budget)
+            .expect("streamed commit");
+        assert_eq!(report.applied_writes, 1);
+        assert_eq!(budget.peak_bytes(), STREAM_BUF_LEN);
+        assert_eq!(budget.current_bytes(), 0);
+        assert!(std::fs::read(dir.path().join("assets/big.PNG")).expect("target") == bytes);
+
+        let outside = streamed_plan("big.png", bytes_stream(&bytes, None));
+        assert!(matches!(
+            tx.commit_edit_plan_with_budget(&outside, &limits, None, &budget),
+            Err(DesignError::LimitExceeded { max: 100, .. })
+        ));
+    }
+
+    #[test]
+    fn bad_stream_aborts_before_activation_and_cleans_staging() {
+        let dir = TempDir::new().expect("tempdir");
+        let tx = TxManager::new(dir.path()).expect("tx manager");
+        let commit_err = |edit: fn(&mut PlannedStreamSource)| {
+            let mut stream = bytes_stream(b"streamed", None);
+            edit(&mut stream);
+            let err = tx
+                .commit_edit_plan(&streamed_plan("streamed.bin", stream))
+                .expect_err("bad stream must fail");
+            assert_aborted_before_activation(&dir, &tx, "streamed.bin");
+            err
+        };
+
+        let err = commit_err(|s| s.source = None);
+        assert!(matches!(err, DesignError::Validation(_)), "{err:?}");
+
+        let streamed_sha = sha256_hex(b"streamed");
+        for (err, expected, actual) in [
+            (commit_err(|s| s.byte_len = 9), "expected 9", "got 8"),
+            (
+                commit_err(|s| s.byte_len = 7),
+                "expected 7",
+                "got at least 8",
+            ),
+            (
+                commit_err(|s| s.sha256 = "0".repeat(64)),
+                "expected 0000",
+                streamed_sha.as_str(),
+            ),
+        ] {
+            assert!(
+                matches!(&err, DesignError::Codec(msg) if msg.contains("streamed.bin")
+                    && msg.contains(expected) && msg.contains(actual)),
+                "unexpected error: {err:?}"
+            );
+        }
+
+        let err = commit_err(|s| s.sha256.make_ascii_uppercase());
+        assert!(matches!(err, DesignError::InvalidParams(_)), "{err:?}");
+    }
+
+    #[test]
+    fn live_change_between_validation_and_backup_is_a_conflict() {
+        let dir = TempDir::new().expect("tempdir");
+        let doc = dir.path().join("doc.txt");
+        std::fs::write(&doc, b"pre-doc").expect("write doc");
+        let fs = JailedFs::new(dir.path()).expect("jailed fs");
+        let tx = TxManager::new(dir.path()).expect("tx manager");
+        let mut plan = streamed_plan("new.bin", bytes_stream(b"streamed", Some(doc.clone())));
+        plan.deletes.push(PlannedFileDelete {
+            rel_path: "doc.txt".to_owned(),
+            precondition: FilePrecondition::from_digest(
+                &fs.stat_digest("doc.txt").expect("stat digest"),
+            ),
+        });
+
+        let err = tx.commit_edit_plan(&plan).expect_err("raced live file");
+        assert!(
+            matches!(&err, DesignError::Merge(msg) if msg.contains("doc.txt")),
+            "unexpected error: {err:?}"
+        );
+        assert_aborted_before_activation(&dir, &tx, "new.bin");
+        assert_eq!(std::fs::read(&doc).expect("doc"), b"raced");
     }
 }

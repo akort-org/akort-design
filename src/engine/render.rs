@@ -3,11 +3,14 @@ use crate::assets::png_budget::{
     decode_png_rgba_budgeted_precharged, enforce_budget_ceiling, read_and_decode_png_budgeted,
 };
 use crate::error::{DesignError, DesignResult};
+use crate::fs::FileSection;
 use crate::ir::{
     AkDesignDocument, AssetStore, CapabilityDiagnostic, CompiledFigArtifact, DiffOptions,
     ParityReport, ParityTarget, ParseMode, RenderBackend, RgbaImage, ThemeOverlay,
 };
-use crate::kiwi::convert::import_fig_with_budget_and_limits;
+use crate::kiwi::convert::{
+    FigImportSource, import_fig_source_with_budget_and_limits, import_fig_with_budget_and_limits,
+};
 use crate::limits::{DesignLimits, RequestMemoryBudget};
 use crate::linker::sha256_hex;
 use crate::raster::{RasterOptions, RasterOutput, Rasterizer};
@@ -19,7 +22,7 @@ use super::filter::{
 };
 use super::load::is_fig_path;
 use super::{
-    CompileFigOptions, CompiledFigBytes, DesignEngine, DiffPixelInputs, RenderRequest,
+    CompileFigOptions, CompiledFig, CompiledFigBytes, DesignEngine, DiffPixelInputs, RenderRequest,
     RenderResult, RenderedPngPayload, SSIM_CHECK_DISABLED, diff_rgba_normalized,
     enforce_render_limits_before_raster, extend_diagnostics_dedup, into_png_payload,
 };
@@ -55,22 +58,25 @@ impl DesignEngine {
         if is_fig_path(file) {
             return self.render_direct_inner(file, node_id, req, budget);
         }
-        let (compiled, effective_limits, effective_budget) = self.tx.with_read_lock(|| {
-            let peeked = self.peek_manifest_under_fence()?;
-            let effective_budget = Self::effective_budget(budget, &peeked.effective_limits);
-            validate_render_request(req)?;
-            let compiled = self.compile_fig_bytes_with_peeked(
-                file,
-                req.overlay.as_ref(),
-                req.viewport.as_ref(),
-                &effective_budget,
-                &peeked,
-                true,
-            )?;
-            Ok((compiled, peeked.effective_limits, effective_budget))
-        })?;
-        self.render_from_compiled_fig_payload_with_limits(
+        let (compiled, section, effective_limits, effective_budget) =
+            self.tx.with_read_lock(|| {
+                let peeked = self.peek_manifest_under_fence()?;
+                let effective_budget = Self::effective_budget(budget, &peeked.effective_limits);
+                validate_render_request(req)?;
+                let compiled = self.compile_fig_artifact_with_peeked(
+                    file,
+                    req.overlay.as_ref(),
+                    req.viewport.as_ref(),
+                    &effective_budget,
+                    &peeked,
+                )?;
+                let section =
+                    self.open_compiled_fig_section(&compiled.artifact, &peeked.effective_limits)?;
+                Ok((compiled, section, peeked.effective_limits, effective_budget))
+            })?;
+        self.render_from_compiled_fig_section_with_limits(
             compiled,
+            &section,
             node_id,
             req,
             &effective_budget,
@@ -149,7 +155,7 @@ impl DesignEngine {
             req,
             &effective_limits,
         )?;
-        let streamed_source = assets.lazy_sources.values().next().cloned();
+        let streamed_sources: Vec<_> = assets.lazy_sources.values().cloned().collect();
         let asset_store = WorkspaceAssetStore::from_asset_store(assets);
         let rasterizer = Rasterizer::new_with_cosmic_shaper(
             doc,
@@ -167,8 +173,8 @@ impl DesignEngine {
             backend: req.backend,
         };
         let output = render_target_from_rasterizer(doc, &resolved, &rasterizer, node_id, &opts)?;
-        // Reopening re-checks the file identity, in case a decoder hid a mid-render change.
-        if let Some(source) = streamed_source {
+        // Reopening re-checks each file identity, in case a decoder hid a mid-render change.
+        for source in streamed_sources {
             source.open()?;
         }
         Ok(output)
@@ -217,22 +223,64 @@ impl DesignEngine {
             artifact,
             fig_bytes,
             guard,
-            diagnostics: compile_diagnostics,
+            diagnostics,
         } = compiled;
-        let (compiled_doc, compiled_assets) =
-            import_fig_with_budget_and_limits(&fig_bytes, budget, limits)?;
+        let imported = import_fig_with_budget_and_limits(&fig_bytes, budget, limits)?;
         drop((fig_bytes, guard));
+        let compiled = CompiledFig {
+            artifact,
+            diagnostics,
+        };
+        self.render_imported_fig_with_limits(compiled, imported, node_id, req, budget, limits)
+    }
+
+    /// Pins the cached file behind `artifact`; call it under the read lock that covered the compile.
+    fn open_compiled_fig_section(
+        &self,
+        artifact: &CompiledFigArtifact,
+        limits: &DesignLimits,
+    ) -> DesignResult<FileSection> {
+        let section = self.open_fig_section(&artifact.path, limits)?;
+        if section.digest()?.sha256 != artifact.sha256 {
+            return Err(DesignError::Merge(format!(
+                "compiled file `{}` changed concurrently before it was rendered",
+                artifact.path
+            )));
+        }
+        Ok(section)
+    }
+
+    fn render_from_compiled_fig_section_with_limits(
+        &self,
+        compiled: CompiledFig,
+        section: &FileSection,
+        node_id: Option<&str>,
+        req: &RenderRequest,
+        budget: &RequestMemoryBudget,
+        limits: &DesignLimits,
+    ) -> DesignResult<RenderResult> {
+        let source = FigImportSource::File(section);
+        let imported = import_fig_source_with_budget_and_limits(source, budget, limits)?;
+        self.render_imported_fig_with_limits(compiled, imported, node_id, req, budget, limits)
+    }
+
+    fn render_imported_fig_with_limits(
+        &self,
+        compiled: CompiledFig,
+        (doc, assets): (AkDesignDocument, AssetStore),
+        node_id: Option<&str>,
+        req: &RenderRequest,
+        budget: &RequestMemoryBudget,
+        limits: &DesignLimits,
+    ) -> DesignResult<RenderResult> {
         let mut output = self.render_doc_to_raster_output_with_limits(
-            &compiled_doc,
-            compiled_assets,
-            None,
-            node_id,
-            req,
-            budget,
-            limits,
+            &doc, assets, None, node_id, req, budget, limits,
         )?;
-        extend_diagnostics_dedup(&mut output.diagnostics, compile_diagnostics);
-        Ok(RenderResult { artifact, output })
+        extend_diagnostics_dedup(&mut output.diagnostics, compiled.diagnostics);
+        Ok(RenderResult {
+            artifact: compiled.artifact,
+            output,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -322,9 +370,7 @@ impl RenderAndCompare for DesignEngine {
             effective_budget,
         ) = self.tx.with_read_lock(|| {
             let peeked = self.peek_manifest_under_fence()?;
-            let existing_digests =
-                self.collect_workspace_digests_with_limits(&peeked.effective_limits)?;
-            Self::verify_manifest_digest_against_peeked(&existing_digests, &peeked)?;
+            drop(self.collect_and_verify_workspace_digests(&peeked)?);
             let effective_budget =
                 RequestMemoryBudget::new(peeked.effective_limits.max_peak_request_bytes);
             let fs = self.fs_for_limits(&peeked.effective_limits)?;
@@ -410,7 +456,7 @@ impl RenderAndCompare for DesignEngine {
                         raw_overlay.as_ref(),
                         &peeked.effective_limits,
                     )?;
-                    self.compile_linked_to_fig_bytes_with_limits(
+                    self.compile_linked_to_fig_artifact_with_limits(
                         &linked,
                         CompileFigOptions {
                             eff_overlay: eff_overlay.as_ref(),
@@ -423,14 +469,22 @@ impl RenderAndCompare for DesignEngine {
                         &peeked.effective_limits,
                     )?
                 };
-                let (artifact, payload) = self.render_compiled_fig_to_png_payload_with_limits(
-                    compiled,
-                    target.node_id.as_deref(),
-                    &req,
-                    &effective_budget,
-                    &peeked.effective_limits,
-                )?;
-                (Some(artifact.path), Some(artifact.sha256), payload)
+                let section =
+                    self.open_compiled_fig_section(&compiled.artifact, &peeked.effective_limits)?;
+                let RenderResult { artifact, output } = self
+                    .render_from_compiled_fig_section_with_limits(
+                        compiled,
+                        &section,
+                        target.node_id.as_deref(),
+                        &req,
+                        &effective_budget,
+                        &peeked.effective_limits,
+                    )?;
+                (
+                    Some(artifact.path),
+                    Some(artifact.sha256),
+                    into_png_payload(output),
+                )
             };
 
             let backend_used = rendered.backend_used;

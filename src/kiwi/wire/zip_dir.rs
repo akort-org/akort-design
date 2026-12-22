@@ -41,8 +41,9 @@ const MAX_CENTRAL_DIR_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_CENTRAL_DIR_BYTES_PER_ENTRY: u64 = 1024;
 const MAX_EXPANSION_RATIO: u64 = 100;
 
-/// Limit name for [`ZipEntry::expansion_limit`].
+/// Limit name for [`expansion_limit`].
 pub(crate) const ENTRY_EXPANSION_LIMIT: &str = "MAX_ZIP_ENTRY_UNCOMPRESSED_BYTES";
+pub(crate) const CENTRAL_DIR_LIMIT: &str = "MAX_ZIP_CENTRAL_DIR_BYTES";
 
 fn codec_err(msg: &str) -> DesignError {
     DesignError::Codec(msg.to_owned())
@@ -52,11 +53,25 @@ fn multi_disk_err() -> DesignError {
     codec_err("multi-disk ZIP archives are unsupported")
 }
 
-fn require_within(actual: u64, max: u64, limit: &'static str) -> DesignResult<()> {
+pub(crate) fn require_within(actual: u64, max: u64, limit: &'static str) -> DesignResult<()> {
     if actual > max {
         return Err(DesignError::LimitExceeded { limit, actual, max });
     }
     Ok(())
+}
+
+/// Largest declared size accepted for an entry; guards against deflate bombs.
+pub(crate) fn expansion_limit(compressed_size: u64) -> u64 {
+    compressed_size
+        .saturating_mul(MAX_EXPANSION_RATIO)
+        .max(MAX_IMAGE_ENCODED_BYTES as u64)
+}
+
+/// Largest central directory accepted; the limit name is [`CENTRAL_DIR_LIMIT`].
+pub(crate) fn max_directory_bytes(limits: &DesignLimits) -> u64 {
+    (limits.max_zip_entries as u64)
+        .saturating_mul(MAX_CENTRAL_DIR_BYTES_PER_ENTRY)
+        .min(MAX_CENTRAL_DIR_BYTES)
 }
 
 fn in_memory_len(len: u64, budget: &RequestMemoryBudget) -> DesignResult<usize> {
@@ -377,11 +392,8 @@ impl ZipEntry {
         self.uncompressed_size
     }
 
-    /// Largest declared size accepted for this entry; guards against deflate bombs.
     pub(crate) fn expansion_limit(&self) -> u64 {
-        self.compressed_size
-            .saturating_mul(MAX_EXPANSION_RATIO)
-            .max(MAX_IMAGE_ENCODED_BYTES as u64)
+        expansion_limit(self.compressed_size)
     }
 
     pub(crate) fn require_size_within(&self, max: u64, limit: &'static str) -> DesignResult<()> {
@@ -509,10 +521,8 @@ impl ZipDirectory {
         require_within(end.entry_count, max_entries, "MAX_ZIP_ENTRIES")?;
         require_within(
             end.directory_size,
-            max_entries
-                .saturating_mul(MAX_CENTRAL_DIR_BYTES_PER_ENTRY)
-                .min(MAX_CENTRAL_DIR_BYTES),
-            "MAX_ZIP_CENTRAL_DIR_BYTES",
+            max_directory_bytes(limits),
+            CENTRAL_DIR_LIMIT,
         )?;
         if end.entry_count.saturating_mul(CENTRAL_HEADER_BYTES) > end.directory_size {
             return Err(codec_err("truncated ZIP central directory"));

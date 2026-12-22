@@ -1,5 +1,6 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
@@ -36,7 +37,7 @@ use super::utf::{
     color_to_kiwi, emit_plugin_and_shared_data, fractional_position, guid_to_kiwi, matrix_to_kiwi,
 };
 use super::variables::{InternalCanvasEmitCtx, emit_internal_canvas_resources};
-use super::zip_pack::pack_fig_container_and_zip;
+use super::zip_pack::{CompiledFigStream, CompiledMessage, pack_fig_to_vec, pack_fig_to_writer};
 
 type GridMaps = (
     BTreeMap<WireGuid, Vec<WireGuid>>,
@@ -505,6 +506,21 @@ pub fn compile_fig_with_budget_and_limits(
     compile_fig_inner(doc, assets, prepared, &eff, &l)
 }
 
+/// Writes the same archive as `compile_fig_with_budget_and_limits`, without holding media in memory.
+pub fn compile_fig_to_writer_with_budget_and_limits(
+    doc: &AkDesignDocument,
+    assets: &AssetStore,
+    prepared: Option<&PreparedRenderData>,
+    out: &mut dyn Write,
+    budget: &RequestMemoryBudget,
+    limits: &DesignLimits,
+) -> DesignResult<CompiledFigStream> {
+    let l = limits.clamped_to_hard_ceilings();
+    let eff = budget.with_effective_cap(l.max_peak_request_bytes);
+    let message = compile_message(doc, prepared, &eff, &l)?;
+    pack_fig_to_writer(doc, assets, message, out, &eff, &l)
+}
+
 fn compile_fig_inner(
     doc: &AkDesignDocument,
     assets: &AssetStore,
@@ -512,6 +528,17 @@ fn compile_fig_inner(
     budget: &RequestMemoryBudget,
     limits: &DesignLimits,
 ) -> DesignResult<Vec<u8>> {
+    let message = compile_message(doc, prepared, budget, limits)?;
+    pack_fig_to_vec(doc, assets, message, budget, limits)
+}
+
+/// Separate from packing so the wire reader, schema and export maps are freed before it starts.
+fn compile_message(
+    doc: &AkDesignDocument,
+    prepared: Option<&PreparedRenderData>,
+    budget: &RequestMemoryBudget,
+    limits: &DesignLimits,
+) -> DesignResult<CompiledMessage> {
     let preserved = doc.preserved.as_deref();
     let owned_schema = preserved
         .filter(|p| !p.schema_blob.is_empty())
@@ -790,16 +817,10 @@ fn compile_fig_inner(
     blobs.splice_into(schema, &mut splicer)?;
     drop(blobs);
     drop(wire_reader);
-    let (data_raw, mut export_res) = splicer.finish_message_bytes(schema, limits)?;
-    drop(owned_schema);
-    pack_fig_container_and_zip(
-        doc,
-        &effective_pages,
-        assets,
-        preserved,
+    let (data_raw, reservation) = splicer.finish_message_bytes(schema, limits)?;
+    Ok(CompiledMessage {
         data_raw,
-        &mut export_res,
-        budget,
-        limits,
-    )
+        reservation,
+        background: effective_pages.first().and_then(|page| page.background),
+    })
 }

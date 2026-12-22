@@ -2,12 +2,16 @@ use std::collections::BTreeMap;
 
 use crate::error::DesignResult;
 use crate::ir::{
-    ComponentPropDef, ComponentPropType, InstanceOverride, NodeId, OverrideValue, PropertyValue,
+    ComponentPropDef, ComponentPropType, EllipseArc, InstanceOverride, LayerFontOverride,
+    LayerOverride, LayerPaddingOverride, LayerSizingOverride, LayerSpacingOverride, NodeId,
+    OverrideValue, PropertyValue, SizingMode,
 };
 use crate::lang::lexer::TokenKind;
 
 use super::Parser;
 use super::primitives::token_desc;
+
+const LAYER_KEYS_HINT: &str = "supported attributes: arc, stroke-weight, pt, pr, pb, pl, gap, row-gap, w, h, font, font-style, font-weight, italic, font-size, line-height, letter-spacing";
 
 impl<'a> Parser<'a> {
     pub(super) fn parse_component_prop(&mut self) -> DesignResult<ComponentPropDef> {
@@ -128,10 +132,21 @@ impl<'a> Parser<'a> {
             });
         }
 
+        if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "layer")
+            && self.peek_at(1).kind == TokenKind::LBrace
+        {
+            self.advance();
+            let layer = self.parse_layer_override()?;
+            return Ok(InstanceOverride {
+                target_path,
+                value: OverrideValue::Layer(Box::new(layer)),
+            });
+        }
+
         if !self.is_attr_start() {
             return Err(self.error_at(
                 &start_tok,
-                "expected override value (`text=`, `icon=`, `image=`, `visible=`, `fill=`, `stroke=`, `stroke-paints=`, `component=`, `opacity=`, `size=`, `prop=`, `{ ... }`, or `stroke-paints { ... }`)",
+                "expected override value (`text=`, `icon=`, `image=`, `visible=`, `fill=`, `stroke=`, `stroke-paints=`, `component=`, `opacity=`, `size=`, `prop=`, `{ ... }`, `stroke-paints { ... }`, or `layer { ... }`)",
                 None,
             ));
         }
@@ -144,7 +159,14 @@ impl<'a> Parser<'a> {
             "icon" => OverrideValue::Icon(self.expect_string("override icon")?),
             "image" => OverrideValue::ImageAsset(self.expect_string("override image")?),
             "visible" => OverrideValue::Visible(self.expect_bool("override visible")?),
-            "fill" => OverrideValue::Fills(vec![self.parse_inline_fill_value()?]),
+            "fill" => {
+                if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "none") {
+                    self.advance();
+                    OverrideValue::Fills(Vec::new())
+                } else {
+                    OverrideValue::Fills(vec![self.parse_inline_fill_value()?])
+                }
+            }
             "component" => OverrideValue::ComponentSwap(NodeId::new(
                 self.expect_ident_or_string("override component")?,
             )),
@@ -175,6 +197,166 @@ impl<'a> Parser<'a> {
         };
 
         Ok(InstanceOverride { target_path, value })
+    }
+
+    fn parse_layer_override(&mut self) -> DesignResult<LayerOverride> {
+        self.expect_token(TokenKind::LBrace, "`{`")?;
+        self.enter_depth()?;
+        let mut layer = LayerOverride::default();
+        while self.peek().kind != TokenKind::RBrace {
+            let key_tok = self.peek().clone();
+            if !self.is_attr_start() {
+                return Err(self.error_at(
+                    &key_tok,
+                    format!(
+                        "expected `key=value` or `}}` in `layer` override block, found `{}`",
+                        token_desc(&key_tok.kind)
+                    ),
+                    Some(LAYER_KEYS_HINT),
+                ));
+            }
+            self.advance();
+            let key = self.expect_ident_str(&key_tok)?;
+            self.expect_token(TokenKind::Eq, "`=`")?;
+            match key.as_str() {
+                "arc" => {
+                    let vals = self.parse_f32_array(3, "arc")?;
+                    layer.arc_data = Some(EllipseArc {
+                        start_angle: vals[0],
+                        end_angle: vals[1],
+                        inner_radius: vals[2],
+                    });
+                }
+                "stroke-weight" => layer.stroke_weight = Some(self.expect_f32("stroke-weight")?),
+                "pt" => {
+                    layer
+                        .padding
+                        .get_or_insert_with(LayerPaddingOverride::default)
+                        .top = Some(self.expect_f32("padding top")?);
+                }
+                "pr" => {
+                    layer
+                        .padding
+                        .get_or_insert_with(LayerPaddingOverride::default)
+                        .right = Some(self.expect_f32("padding right")?);
+                }
+                "pb" => {
+                    layer
+                        .padding
+                        .get_or_insert_with(LayerPaddingOverride::default)
+                        .bottom = Some(self.expect_f32("padding bottom")?);
+                }
+                "pl" => {
+                    layer
+                        .padding
+                        .get_or_insert_with(LayerPaddingOverride::default)
+                        .left = Some(self.expect_f32("padding left")?);
+                }
+                "gap" => {
+                    layer
+                        .spacing
+                        .get_or_insert_with(LayerSpacingOverride::default)
+                        .gap = Some(self.expect_f32("gap")?);
+                }
+                "row-gap" => {
+                    layer
+                        .spacing
+                        .get_or_insert_with(LayerSpacingOverride::default)
+                        .counter_axis = Some(self.expect_f32("row-gap")?);
+                }
+                "w" => {
+                    layer
+                        .sizing
+                        .get_or_insert_with(LayerSizingOverride::default)
+                        .horizontal = Some(self.parse_layer_sizing_mode()?);
+                }
+                "h" => {
+                    layer
+                        .sizing
+                        .get_or_insert_with(LayerSizingOverride::default)
+                        .vertical = Some(self.parse_layer_sizing_mode()?);
+                }
+                "font" => {
+                    layer
+                        .font
+                        .get_or_insert_with(LayerFontOverride::default)
+                        .family = Some(self.expect_string("font family")?);
+                }
+                "font-style" => {
+                    layer
+                        .font
+                        .get_or_insert_with(LayerFontOverride::default)
+                        .style = Some(self.expect_string("font style")?);
+                }
+                "font-weight" => {
+                    layer
+                        .font
+                        .get_or_insert_with(LayerFontOverride::default)
+                        .weight = Some(self.parse_layer_font_weight()?);
+                }
+                "italic" => {
+                    layer
+                        .font
+                        .get_or_insert_with(LayerFontOverride::default)
+                        .italic = Some(self.expect_bool("italic")?);
+                }
+                "font-size" => {
+                    layer
+                        .font
+                        .get_or_insert_with(LayerFontOverride::default)
+                        .size = Some(self.expect_f32("font size")?);
+                }
+                "line-height" => {
+                    layer
+                        .font
+                        .get_or_insert_with(LayerFontOverride::default)
+                        .line_height = Some(self.parse_line_height()?);
+                }
+                "letter-spacing" => {
+                    layer
+                        .font
+                        .get_or_insert_with(LayerFontOverride::default)
+                        .letter_spacing = Some(self.parse_letter_spacing()?);
+                }
+                _ => {
+                    return Err(self.error_at(
+                        &key_tok,
+                        format!("unknown `layer` override attribute `{key}`"),
+                        Some(LAYER_KEYS_HINT),
+                    ));
+                }
+            }
+        }
+        self.leave_depth();
+        self.expect_token(TokenKind::RBrace, "`}`")?;
+        Ok(layer)
+    }
+
+    fn parse_layer_sizing_mode(&mut self) -> DesignResult<SizingMode> {
+        let tok = self.peek().clone();
+        let s = self.expect_ident("sizing mode (fixed, hug, or fill)")?;
+        match s.as_str() {
+            "fixed" => Ok(SizingMode::Fixed),
+            "hug" => Ok(SizingMode::Hug),
+            "fill" => Ok(SizingMode::Fill),
+            _ => Err(self.error_at(
+                &tok,
+                format!("unknown sizing mode `{s}`"),
+                Some("expected fixed, hug, or fill"),
+            )),
+        }
+    }
+
+    fn parse_layer_font_weight(&mut self) -> DesignResult<u16> {
+        let tok = self.peek().clone();
+        let weight = self.expect_u32("font weight")?;
+        u16::try_from(weight).map_err(|_| {
+            self.error_at(
+                &tok,
+                format!("font weight `{weight}` is out of range"),
+                Some("expected an integer from 0 to 65535"),
+            )
+        })
     }
 
     pub(super) fn parse_property_value(&mut self) -> DesignResult<PropertyValue> {

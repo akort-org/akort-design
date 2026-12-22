@@ -19,7 +19,9 @@ use compress::{
 pub(crate) use compress::{
     compress_raw_deflate_into_reservation, finalize_budgeted_vec, reserve_additional,
 };
-pub(crate) use zip::{ZIP_EOCD_BYTES, zip_entry_framing_bytes};
+pub(crate) use zip::{
+    DeflatedEntry, ZIP_EOCD_BYTES, ZipStreamWriter, read_stream_budgeted, zip_entry_framing_bytes,
+};
 pub use zip::{
     ZipWriteEntry, read_zip_archive, read_zip_archive_with_budget, read_zip_archive_with_limits,
     write_zip_archive, write_zip_archive_with_budget, write_zip_archive_with_budget_and_limit,

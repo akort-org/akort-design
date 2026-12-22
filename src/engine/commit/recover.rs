@@ -25,8 +25,8 @@ use super::unix_ops::{
 use super::{
     AKORT_DIR, ActiveTxHandle, AtomicRenameError, BACKUPS_DIR_NAME, CONFLICTS_DIR,
     CONFLICTS_DIR_NAME, CommitFailpoint, CommitHooks, DELETED_DIR_NAME, MANIFEST_FILE_NAME,
-    ROLLBACK_DIR_NAME, STAGED_DIR_NAME, TX_ACTIVE_DIR, TxDirs, TxManager, TxManifest, TxManifestOp,
-    TxOpKind, TxStepError,
+    ROLLBACK_DIR_NAME, STAGED_DIR_NAME, StreamBuffer, TX_ACTIVE_DIR, TxDirs, TxManager, TxManifest,
+    TxManifestOp, TxOpKind, TxStepError,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -226,6 +226,7 @@ impl TxManager {
         expected_sha256: &str,
         hooks: &CommitHooks,
         recovery_cap: u64,
+        buf: &mut StreamBuffer,
     ) -> Result<String, TxStepError> {
         let parts = sanitize_target_path(rel_path)?;
         let (&leaf, parents) = parts
@@ -252,6 +253,7 @@ impl TxManager {
             &final_name,
             &conflict_rel_path,
             recovery_cap,
+            buf,
         )?;
         if let Some(existing_sha) = existing_sha {
             if existing_sha != expected_sha256 {
@@ -270,6 +272,7 @@ impl TxManager {
                 Some(CommitFailpoint::MidConflictTmpWrite),
                 hooks,
                 recovery_cap,
+                buf,
             ) {
                 Ok(sha) => {
                     drop(dst_file);
@@ -305,6 +308,7 @@ impl TxManager {
                         &final_name,
                         &conflict_rel_path,
                         recovery_cap,
+                        buf,
                     )?;
                     let _ = unlinkat(conflict_parent_fd, tmp_name.as_str(), AtFlags::empty());
                     if existing_sha != expected_sha256 {
@@ -347,8 +351,9 @@ impl TxManager {
         conflicts_archived: &mut Vec<String>,
         recovery_cap: u64,
         oversized_policy: OversizedSlotPolicy,
+        buf: &mut StreamBuffer,
     ) -> Result<(), TxStepError> {
-        match stream_sha256_at_with_limit(dir_fd, name, &op.rel_path, recovery_cap) {
+        match stream_sha256_at_with_limit(dir_fd, name, &op.rel_path, recovery_cap, buf) {
             Ok(sha) => {
                 if !is_classified_hash(op, &sha) {
                     let path = self.archive_conflict_atomically(
@@ -359,6 +364,7 @@ impl TxManager {
                         &sha,
                         hooks,
                         recovery_cap,
+                        buf,
                     )?;
                     push_unique_conflict(conflicts_archived, path);
                 }
@@ -392,6 +398,7 @@ impl TxManager {
         conflicts_archived: &mut Vec<String>,
         recovery_cap: u64,
         finalize_oversized: bool,
+        buf: &mut StreamBuffer,
     ) -> Result<(), TxStepError> {
         for name in list_dir_names_sorted(active.staged.as_fd())? {
             let Some(op) = parse_decimal_usize(&name).and_then(|idx| op_map.get(&idx)) else {
@@ -411,6 +418,7 @@ impl TxManager {
                 conflicts_archived,
                 recovery_cap,
                 policy,
+                buf,
             )?;
         }
 
@@ -432,6 +440,7 @@ impl TxManager {
                 conflicts_archived,
                 recovery_cap,
                 policy,
+                buf,
             )?;
         }
 
@@ -453,12 +462,14 @@ impl TxManager {
                 conflicts_archived,
                 recovery_cap,
                 policy,
+                buf,
             )?;
         }
 
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn rollback_write_existing(
         &self,
         tx_id: &str,
@@ -467,6 +478,7 @@ impl TxManager {
         hooks: &CommitHooks,
         conflicts_archived: &mut Vec<String>,
         recovery_cap: u64,
+        buf: &mut StreamBuffer,
     ) -> Result<(), TxStepError> {
         let idx_name = op.idx.to_string();
         let pre_sha256 = op.pre_sha256.as_deref().ok_or_else(|| {
@@ -481,13 +493,14 @@ impl TxManager {
             &idx_name,
             &op.rel_path,
             recovery_cap,
+            buf,
         ) {
             Ok(Some(staged_sha)) if staged_sha == post_sha256 => return Ok(()),
             Ok(Some(_)) | Ok(None) | Err(DesignError::LimitExceeded { .. }) => {}
             Err(err) => return Err(TxStepError::Other(err)),
         }
 
-        match self.stream_live_file_sha256_if_exists(&op.rel_path) {
+        match self.stream_live_file_sha256_if_exists(&op.rel_path, buf) {
             Ok(Some(live_sha)) if live_sha == pre_sha256 => return Ok(()),
             Ok(Some(_)) | Ok(None) | Err(DesignError::LimitExceeded { .. }) => {}
             Err(err) => return Err(TxStepError::Other(err)),
@@ -503,6 +516,7 @@ impl TxManager {
             rollback_fd,
             op.idx,
             hooks,
+            buf,
         )?;
         if backup_sha != pre_sha256 {
             let _ = unlinkat(rollback_fd, tmp_name.as_str(), AtFlags::empty());
@@ -572,6 +586,7 @@ impl TxManager {
             &slot_name,
             &op.rel_path,
             recovery_cap,
+            buf,
         ) {
             Ok(Some(displaced_sha)) if !is_classified_hash(op, &displaced_sha) => {
                 let path = self.archive_conflict_atomically(
@@ -582,6 +597,7 @@ impl TxManager {
                     &displaced_sha,
                     hooks,
                     recovery_cap,
+                    buf,
                 )?;
                 push_unique_conflict(conflicts_archived, path);
             }
@@ -600,6 +616,7 @@ impl TxManager {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn rollback_write_new(
         &self,
         tx_id: &str,
@@ -608,6 +625,7 @@ impl TxManager {
         hooks: &CommitHooks,
         conflicts_archived: &mut Vec<String>,
         recovery_cap: u64,
+        buf: &mut StreamBuffer,
     ) -> Result<(), TxStepError> {
         let idx_name = op.idx.to_string();
         let post_sha256 = op.post_sha256.as_deref().ok_or_else(|| {
@@ -675,7 +693,13 @@ impl TxManager {
 
         if let Some(slot_name) = captured_slot {
             hooks.check_failpoint(CommitFailpoint::AfterRollbackWriteNewCapture(op.idx))?;
-            match stream_sha256_at_with_limit(rollback_fd, &slot_name, &op.rel_path, recovery_cap) {
+            match stream_sha256_at_with_limit(
+                rollback_fd,
+                &slot_name,
+                &op.rel_path,
+                recovery_cap,
+                buf,
+            ) {
                 Ok(captured_sha) => {
                     if captured_sha != post_sha256 {
                         let path = self.archive_conflict_atomically(
@@ -686,6 +710,7 @@ impl TxManager {
                             &captured_sha,
                             hooks,
                             recovery_cap,
+                            buf,
                         )?;
                         push_unique_conflict(conflicts_archived, path);
                         self.restore_from_fd_noreplace(
@@ -694,6 +719,7 @@ impl TxManager {
                             &slot_name,
                             rollback_fd,
                             hooks,
+                            buf,
                         )?;
                     }
                 }
@@ -716,7 +742,13 @@ impl TxManager {
         prior_slots.sort_by_key(|(attempt, _)| std::cmp::Reverse(*attempt));
 
         for (_attempt, slot_name) in prior_slots {
-            match stream_sha256_at_with_limit(rollback_fd, &slot_name, &op.rel_path, recovery_cap) {
+            match stream_sha256_at_with_limit(
+                rollback_fd,
+                &slot_name,
+                &op.rel_path,
+                recovery_cap,
+                buf,
+            ) {
                 Ok(slot_sha) => {
                     if slot_sha != post_sha256 {
                         let path = self.archive_conflict_atomically(
@@ -727,6 +759,7 @@ impl TxManager {
                             &slot_sha,
                             hooks,
                             recovery_cap,
+                            buf,
                         )?;
                         push_unique_conflict(conflicts_archived, path);
                         self.restore_from_fd_noreplace(
@@ -735,6 +768,7 @@ impl TxManager {
                             &slot_name,
                             rollback_fd,
                             hooks,
+                            buf,
                         )?;
                         break;
                     }
@@ -756,6 +790,7 @@ impl TxManager {
         active: &ActiveTxHandle,
         hooks: &CommitHooks,
         recovery_cap: u64,
+        buf: &mut StreamBuffer,
     ) -> Result<(), TxStepError> {
         let idx_name = op.idx.to_string();
         let st = match statat(
@@ -789,6 +824,7 @@ impl TxManager {
             &idx_name,
             active.rollback.as_fd(),
             hooks,
+            buf,
         ) {
             Ok(()) => Ok(()),
             Err(TxStepError::Other(DesignError::LimitExceeded { .. })) => {
@@ -804,6 +840,7 @@ impl TxManager {
         tx_id: &str,
         hooks: &CommitHooks,
         conflicts_archived: &mut Vec<String>,
+        buf: &mut StreamBuffer,
     ) -> Result<(), TxStepError> {
         let recovery_cap = DesignLimits::hard_max().max_project_total_bytes as u64;
         let tx_fd = open_subdir_if_exists(tx_dirs.active.as_fd(), tx_id, TX_ACTIVE_DIR)?
@@ -849,6 +886,7 @@ impl TxManager {
             conflicts_archived,
             recovery_cap,
             false,
+            buf,
         )?;
 
         for op in manifest.ops.iter().rev() {
@@ -861,6 +899,7 @@ impl TxManager {
                         hooks,
                         conflicts_archived,
                         recovery_cap,
+                        buf,
                     )?;
                 }
                 TxOpKind::WriteNew => {
@@ -871,10 +910,11 @@ impl TxManager {
                         hooks,
                         conflicts_archived,
                         recovery_cap,
+                        buf,
                     )?;
                 }
                 TxOpKind::Delete => {
-                    self.rollback_delete(op, &active, hooks, recovery_cap)?;
+                    self.rollback_delete(op, &active, hooks, recovery_cap, buf)?;
                 }
             }
         }
@@ -888,6 +928,7 @@ impl TxManager {
             conflicts_archived,
             recovery_cap,
             true,
+            buf,
         )?;
 
         drop(active);

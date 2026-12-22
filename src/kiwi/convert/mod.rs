@@ -23,8 +23,8 @@ mod zip_pack;
 
 pub(crate) use blob_table::resolve_preserved_blob_payload;
 pub use compile_pass::{
-    compile_fig, compile_fig_with_budget, compile_fig_with_budget_and_limits,
-    compile_fig_with_limits,
+    compile_fig, compile_fig_to_writer_with_budget_and_limits, compile_fig_with_budget,
+    compile_fig_with_budget_and_limits, compile_fig_with_limits,
 };
 pub use geometry::{
     DecodedVectorNetwork, decode_commands_blob, decode_commands_blob_with_budget,
@@ -43,6 +43,7 @@ pub(crate) use raw_match::{
     match_preserved_stroke_geometry_with_reader, non_vector_baked_stroke_matches_wire_with_reader,
 };
 pub use utf::{utf8_offset_to_utf16, utf16_offset_to_utf8};
+pub use zip_pack::CompiledFigStream;
 
 const AKORT_PLUGIN_ID: &str = "akort.design";
 const SHARED_PLUGIN_DATA_PREFIX: &str = "shared_plugin_data_";

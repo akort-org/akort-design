@@ -21,10 +21,11 @@ use crate::lint::rules::detect_overlaps_scoped_with_limits;
 use crate::lint::{
     LintConfig, LintReport, apply_fix_plan, generate_fix_plan_with_config, lint_view,
 };
-use crate::split_io::{
-    extract_component_with_limits, plan_single_file_import_with_limits, split_import_with_limits,
-    sync_back_with_limits,
+use crate::split_io::extract_component_with_limits;
+use crate::split_io::split_import::{
+    plan_single_file_import_with_budget, split_import_with_budget,
 };
+use crate::split_io::sync_back::sync_back_with_budget;
 use crate::traits::DesignFormatter as _;
 use crate::variables::{
     TokenExportFormat, enumerate_mode_matrices, export_tokens_with_overlay, resolve_tokens,
@@ -45,16 +46,11 @@ impl DesignEngine {
         limits: &DesignLimits,
     ) -> DesignResult<(AkDesignDocument, AssetStore)> {
         let section = self.open_fig_section(fig_rel_path, limits)?;
-        let (doc, assets) = import_fig_source_with_budget_and_limits(
-            FigImportSource::File(&section),
-            budget,
-            limits,
-        )?;
-        Ok((doc, Self::materialize_assets(assets, budget)?))
+        import_fig_source_with_budget_and_limits(FigImportSource::File(&section), budget, limits)
     }
 
     pub fn import(&self, fig_rel_path: &str, out_stem: &str) -> DesignResult<CommitReport> {
-        let (plan, peeked) = self.tx.with_read_lock(|| {
+        let (budgeted, effective_budget, peeked) = self.tx.with_read_lock(|| {
             let peeked = self.peek_manifest_under_fence()?;
             let effective_budget =
                 RequestMemoryBudget::new(peeked.effective_limits.max_peak_request_bytes);
@@ -67,26 +63,28 @@ impl DesignEngine {
                 self.collect_workspace_digests_with_limits(&peeked.effective_limits)?;
             Self::verify_manifest_digest_against_peeked(&existing_digests, &peeked)?;
             let formatter = AkDesignFormatter::new();
-            let plan = plan_single_file_import_with_limits(
+            let budgeted = plan_single_file_import_with_budget(
                 out_stem,
                 &doc,
                 &assets,
                 &existing_digests,
                 &formatter,
                 &peeked.effective_limits,
+                &effective_budget,
             )?;
-            Ok((plan, peeked))
+            Ok((budgeted, effective_budget, peeked))
         })?;
 
-        self.tx.commit_edit_plan_with_limits(
-            &plan,
+        self.tx.commit_edit_plan_with_budget(
+            &budgeted.plan,
             &peeked.effective_limits,
             Some(&peeked.manifest_precondition),
+            &effective_budget,
         )
     }
 
     pub fn split_import(&self, fig_rel_path: &str) -> DesignResult<CommitReport> {
-        let (plan, peeked) = self.tx.with_read_lock(|| {
+        let (budgeted, effective_budget, peeked) = self.tx.with_read_lock(|| {
             let peeked = self.peek_manifest_under_fence()?;
             let effective_budget =
                 RequestMemoryBudget::new(peeked.effective_limits.max_peak_request_bytes);
@@ -99,25 +97,27 @@ impl DesignEngine {
                 self.collect_workspace_digests_with_limits(&peeked.effective_limits)?;
             Self::verify_manifest_digest_against_peeked(&existing_digests, &peeked)?;
             let formatter = AkDesignFormatter::new();
-            let plan = split_import_with_limits(
+            let budgeted = split_import_with_budget(
                 &doc,
                 &assets,
                 &existing_digests,
                 &formatter,
                 &peeked.effective_limits,
+                &effective_budget,
             )?;
-            Ok((plan, peeked))
+            Ok((budgeted, effective_budget, peeked))
         })?;
 
-        self.tx.commit_edit_plan_with_limits(
-            &plan,
+        self.tx.commit_edit_plan_with_budget(
+            &budgeted.plan,
             &peeked.effective_limits,
             Some(&peeked.manifest_precondition),
+            &effective_budget,
         )
     }
 
     pub fn sync_back(&self, fig_rel_path: &str) -> DesignResult<CommitReport> {
-        let (plan, peeked) = self.tx.with_read_lock(|| {
+        let (budgeted, effective_budget, peeked) = self.tx.with_read_lock(|| {
             let peeked = self.peek_manifest_under_fence()?;
             let effective_budget =
                 RequestMemoryBudget::new(peeked.effective_limits.max_peak_request_bytes);
@@ -143,21 +143,23 @@ impl DesignEngine {
             )?;
             drop((fig_bytes, fig_guard));
             let formatter = AkDesignFormatter::new();
-            let plan = sync_back_with_limits(
+            let budgeted = sync_back_with_budget(
                 &edited_doc,
                 &split_project,
                 Some(&incoming_assets),
                 &existing_digests,
                 &formatter,
                 &peeked.effective_limits,
+                &effective_budget,
             )?;
-            Ok((plan, peeked))
+            Ok((budgeted, effective_budget, peeked))
         })?;
 
-        self.tx.commit_edit_plan_with_limits(
-            &plan,
+        self.tx.commit_edit_plan_with_budget(
+            &budgeted.plan,
             &peeked.effective_limits,
             Some(&peeked.manifest_precondition),
+            &effective_budget,
         )
     }
 
@@ -167,7 +169,7 @@ impl DesignEngine {
         target_kebab_path: &str,
         pascal_name: &str,
     ) -> DesignResult<CommitReport> {
-        let (plan, peeked) = self.tx.with_read_lock(|| {
+        let (plan, effective_budget, peeked) = self.tx.with_read_lock(|| {
             let peeked = self.peek_manifest_under_fence()?;
             let effective_budget =
                 RequestMemoryBudget::new(peeked.effective_limits.max_peak_request_bytes);
@@ -191,13 +193,14 @@ impl DesignEngine {
                 &formatter,
                 &peeked.effective_limits,
             )?;
-            Ok((plan, peeked))
+            Ok((plan, effective_budget, peeked))
         })?;
 
-        self.tx.commit_edit_plan_with_limits(
+        self.tx.commit_edit_plan_with_budget(
             &plan,
             &peeked.effective_limits,
             Some(&peeked.manifest_precondition),
+            &effective_budget,
         )
     }
 
@@ -355,7 +358,7 @@ impl DesignEngine {
         } else {
             ParseMode::LosslessImport
         };
-        let (formatted_files, plan, peeked) = self.tx.with_read_lock(|| {
+        let (formatted_files, plan, effective_budget, peeked) = self.tx.with_read_lock(|| {
             let peeked = self.peek_manifest_under_fence()?;
             let effective_budget =
                 RequestMemoryBudget::new(peeked.effective_limits.max_peak_request_bytes);
@@ -409,14 +412,15 @@ impl DesignEngine {
                 None
             };
 
-            Ok((formatted_files, plan, peeked))
+            Ok((formatted_files, plan, effective_budget, peeked))
         })?;
 
         let commit = match plan {
-            Some(edit_plan) => Some(self.tx.commit_edit_plan_with_limits(
+            Some(edit_plan) => Some(self.tx.commit_edit_plan_with_budget(
                 &edit_plan,
                 &peeked.effective_limits,
                 Some(&peeked.manifest_precondition),
+                &effective_budget,
             )?),
             None => None,
         };
@@ -475,7 +479,7 @@ impl DesignEngine {
         viewport: Option<&ViewportSpec>,
         write: bool,
     ) -> DesignResult<(LintFixPlan, Option<CommitReport>)> {
-        let (plan, edit_plan, peeked) = self.tx.with_read_lock(|| {
+        let (plan, edit_plan, effective_budget, peeked) = self.tx.with_read_lock(|| {
             let peeked = self.peek_manifest_under_fence()?;
             let effective_budget =
                 RequestMemoryBudget::new(peeked.effective_limits.max_peak_request_bytes);
@@ -561,14 +565,15 @@ impl DesignEngine {
                 None
             };
 
-            Ok((plan, edit_plan, peeked))
+            Ok((plan, edit_plan, effective_budget, peeked))
         })?;
 
         let commit = match edit_plan {
-            Some(ep) => Some(self.tx.commit_edit_plan_with_limits(
+            Some(ep) => Some(self.tx.commit_edit_plan_with_budget(
                 &ep,
                 &peeked.effective_limits,
                 Some(&peeked.manifest_precondition),
+                &effective_budget,
             )?),
             None => None,
         };

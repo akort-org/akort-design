@@ -1,52 +1,54 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+
+use serde::Serialize;
 
 use super::baselines::{
-    BaselineDigests, compute_baseline_digests, has_any_baselines, populate_baseline_digests,
-    reconcile_preserved_baselines,
+    BaselineDigests, Charged, HeapMeter, OldNodeIndices, ReconciledBaselines, SourceBaselines,
+    build_old_node_indices, claimed_wire_guids, compute_charged_baseline_digests,
+    has_any_baselines, initial_baselines, reconcile_preserved_baselines,
 };
 use crate::error::{DesignError, DesignResult};
 use crate::fixtures::KIWI_SCHEMA_BIN;
 use crate::ir::{
-    AkDesignDocument, DocumentColorProfile, ModuleKind, NodeId, ParsedModule, PreservedFigData,
-    SourceId, SplitProject, WireGuid,
+    AkDesignDocument, CompactWireStore, DerivedSymbolText, DerivedTextData, DocumentColorProfile,
+    FieldPresenceMask, ModuleKind, NodeId, ParsedModule, PluginDataRecord, PreservedFigData,
+    RawBlobRef, RawWireField, SavedLayoutGeometry, SplitProject, WireGuid,
 };
 use crate::kiwi::{WireStoreReader, decode_binary_schema_with_limits, try_default_fig_schema};
-use crate::limits::{DesignLimits, RequestMemoryBudget};
+use crate::limits::{DesignLimits, MemoryReservation, RequestMemoryBudget};
 use crate::linker::{LoadedManifest, LoadedModule, MANIFEST_FILE, ProjectGraph, link_project};
 
+/// Serializes the fig envelope sidecar; the reservation covers exactly the returned bytes.
 pub fn serialize_fig_envelope_sidecar(
     preserved: &PreservedFigData,
     doc: &AkDesignDocument,
-) -> DesignResult<Vec<u8>> {
-    let mut out = preserved.clone();
-    if !has_any_baselines(&out) {
-        populate_baseline_digests(&mut out, doc);
-    } else {
-        let source_baselines = BaselineDigests {
-            nodes: out.baseline_node_digests.clone(),
-            collections: out.baseline_collection_digests.clone(),
-            variables: out.baseline_variable_digests.clone(),
-            styles: out.baseline_style_digests.clone(),
-        };
-        let tracked_source_to_wire_guids: BTreeSet<WireGuid> =
-            out.source_to_wire.values().copied().collect();
-        let indices = build_old_node_indices(&out, None);
+    budget: &RequestMemoryBudget,
+) -> DesignResult<(Vec<u8>, MemoryReservation)> {
+    let reconciled = if has_any_baselines(preserved) {
+        let tracked = collect_tracked_wire_guids(preserved, budget)?;
+        let indices = build_old_node_indices(preserved, None, budget)?;
         reconcile_preserved_baselines(
-            &mut out,
+            preserved,
             doc,
             None,
-            &source_baselines,
-            &indices,
-            &tracked_source_to_wire_guids,
-        );
-    }
-    encode_fig_envelope_sidecar(&out)
+            &SourceBaselines::from_preserved(preserved),
+            &indices.value,
+            &tracked.value,
+            budget,
+        )?
+    } else {
+        initial_baselines(preserved, doc, budget)?
+    };
+    encode_fig_envelope_sidecar(preserved, &reconciled.value, budget)
 }
 
+/// Sync-back variant of [`serialize_fig_envelope_sidecar`]; `None` when nothing is preserved.
 pub fn serialize_sync_back_fig_envelope_sidecar(
     edited_doc: &AkDesignDocument,
     project: &SplitProject,
-) -> DesignResult<Option<Vec<u8>>> {
+    budget: &RequestMemoryBudget,
+) -> DesignResult<Option<(Vec<u8>, MemoryReservation)>> {
     let Some(base_preserved) = edited_doc
         .preserved
         .as_deref()
@@ -54,58 +56,230 @@ pub fn serialize_sync_back_fig_envelope_sidecar(
     else {
         return Ok(None);
     };
+    let reconciled = reconcile_sync_back_baselines(base_preserved, edited_doc, project, budget)?;
+    encode_fig_envelope_sidecar(base_preserved, &reconciled.value, budget).map(Some)
+}
 
-    let mut out = base_preserved.clone();
-    let indices = build_old_node_indices(&out, Some(project));
-    let mut tracked_source_to_wire_guids: BTreeSet<WireGuid> =
-        out.source_to_wire.values().copied().collect();
+fn reconcile_sync_back_baselines(
+    base_preserved: &PreservedFigData,
+    edited_doc: &AkDesignDocument,
+    project: &SplitProject,
+    budget: &RequestMemoryBudget,
+) -> DesignResult<Charged<ReconciledBaselines<'static>>> {
+    let indices = build_old_node_indices(base_preserved, Some(project), budget)?;
+    let mut tracked = collect_tracked_wire_guids(base_preserved, budget)?;
 
-    let source_baselines = if has_any_baselines(&out) {
-        BaselineDigests {
-            nodes: out.baseline_node_digests.clone(),
-            collections: out.baseline_collection_digests.clone(),
-            variables: out.baseline_variable_digests.clone(),
-            styles: out.baseline_style_digests.clone(),
-        }
-    } else if edited_doc.preserved.is_some()
-        && let Some(project_preserved) = project.preservation.as_deref()
-        && has_any_baselines(project_preserved)
-    {
-        if tracked_source_to_wire_guids.is_empty() {
-            tracked_source_to_wire_guids.extend(project_preserved.source_to_wire.values().copied());
-        }
-        carry_over_project_baselines(&out, project_preserved, &indices)
+    let computed;
+    let source_baselines = if has_any_baselines(base_preserved) {
+        SourceBaselines::from_preserved(base_preserved)
     } else {
-        if tracked_source_to_wire_guids.is_empty()
-            && let Some(project_preserved) = project.preservation.as_deref()
+        let project_preserved = project.preservation.as_deref();
+        if tracked.value.is_empty()
+            && let Some(project_preserved) = project_preserved
         {
-            tracked_source_to_wire_guids.extend(project_preserved.source_to_wire.values().copied());
+            tracked = collect_tracked_wire_guids(project_preserved, budget)?;
         }
-        compute_retained_pre_edit_baselines(
-            &out,
-            edited_doc,
-            project,
-            &indices,
-            &tracked_source_to_wire_guids,
-        )
+        computed = match project_preserved {
+            Some(project_preserved)
+                if edited_doc.preserved.is_some() && has_any_baselines(project_preserved) =>
+            {
+                carry_over_project_baselines(
+                    base_preserved,
+                    project_preserved,
+                    &indices.value,
+                    budget,
+                )?
+            }
+            _ => compute_retained_pre_edit_baselines(
+                base_preserved,
+                edited_doc,
+                project,
+                &indices.value,
+                &tracked.value,
+                budget,
+            )?,
+        };
+        SourceBaselines::from_digests(&computed.value)
     };
 
     reconcile_preserved_baselines(
-        &mut out,
+        base_preserved,
         edited_doc,
         Some(project),
         &source_baselines,
-        &indices,
-        &tracked_source_to_wire_guids,
-    );
-
-    encode_fig_envelope_sidecar(&out).map(Some)
+        &indices.value,
+        &tracked.value,
+        budget,
+    )
 }
 
-fn encode_fig_envelope_sidecar(preserved: &PreservedFigData) -> DesignResult<Vec<u8>> {
-    serde_json::to_vec_pretty(preserved).map_err(|err| {
+fn collect_tracked_wire_guids(
+    preserved: &PreservedFigData,
+    budget: &RequestMemoryBudget,
+) -> DesignResult<Charged<BTreeSet<WireGuid>>> {
+    let mut meter = HeapMeter::new(budget)?;
+    meter.charge_map::<WireGuid, ()>(preserved.source_to_wire.len())?;
+    Ok(meter.finish(preserved.source_to_wire.values().copied().collect()))
+}
+
+/// Field-for-field mirror of [`PreservedFigData`] that borrows everything it writes.
+#[derive(Serialize)]
+struct FigEnvelopeView<'a> {
+    #[serde(with = "crate::ir::wire_types::bytes_b64")]
+    schema_blob: &'a [u8],
+    container_version: u32,
+    color_profile: DocumentColorProfile,
+    wire_store: &'a CompactWireStore,
+    #[serde(with = "crate::ir::wire_types::wire_guid_map")]
+    node_unmodeled_fields: &'a BTreeMap<WireGuid, BTreeMap<String, RawWireField>>,
+    #[serde(with = "crate::ir::wire_types::wire_guid_map")]
+    node_field_presence: &'a BTreeMap<WireGuid, FieldPresenceMask>,
+    #[serde(with = "crate::ir::wire_types::wire_guid_map")]
+    derived_text: &'a BTreeMap<WireGuid, DerivedTextData>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    derived_symbol_text: &'a BTreeMap<String, DerivedSymbolText>,
+    #[serde(with = "crate::ir::wire_types::wire_guid_map")]
+    saved_geometry: &'a BTreeMap<WireGuid, SavedLayoutGeometry>,
+    extra_blobs: &'a BTreeMap<u32, RawBlobRef>,
+    resource_guids: &'a BTreeMap<String, WireGuid>,
+    mode_order: &'a BTreeMap<String, Vec<String>>,
+    #[serde(with = "crate::ir::wire_types::wire_guid_map")]
+    plugin_data: &'a BTreeMap<WireGuid, Vec<PluginDataRecord>>,
+    #[serde(with = "crate::ir::wire_types::wire_guid_map")]
+    shared_plugin_data: &'a BTreeMap<WireGuid, BTreeMap<String, BTreeMap<String, String>>>,
+    preserved_videos: &'a BTreeMap<String, String>,
+    asset_wire_to_sha256: &'a BTreeMap<String, String>,
+    source_to_wire: &'a BTreeMap<NodeId, WireGuid>,
+    baseline_node_digests: &'a BTreeMap<NodeId, String>,
+    baseline_collection_digests: &'a BTreeMap<String, String>,
+    baseline_variable_digests: &'a BTreeMap<String, String>,
+    baseline_style_digests: &'a BTreeMap<String, String>,
+}
+
+impl<'a> FigEnvelopeView<'a> {
+    fn new(preserved: &'a PreservedFigData, reconciled: &'a ReconciledBaselines<'_>) -> Self {
+        // No `..`: a new PreservedFigData field must fail the build here, not vanish from the file.
+        let PreservedFigData {
+            schema_blob,
+            container_version,
+            color_profile: _,
+            wire_store,
+            node_unmodeled_fields,
+            node_field_presence,
+            derived_text,
+            derived_symbol_text,
+            saved_geometry,
+            extra_blobs,
+            resource_guids,
+            mode_order,
+            plugin_data,
+            shared_plugin_data,
+            preserved_videos,
+            asset_wire_to_sha256,
+            source_to_wire: _,
+            baseline_node_digests: _,
+            baseline_collection_digests: _,
+            baseline_variable_digests: _,
+            baseline_style_digests: _,
+        } = preserved;
+        Self {
+            schema_blob,
+            container_version: *container_version,
+            color_profile: reconciled.color_profile,
+            wire_store,
+            node_unmodeled_fields,
+            node_field_presence,
+            derived_text,
+            derived_symbol_text,
+            saved_geometry,
+            extra_blobs,
+            resource_guids,
+            mode_order,
+            plugin_data,
+            shared_plugin_data,
+            preserved_videos,
+            asset_wire_to_sha256,
+            source_to_wire: &reconciled.source_to_wire,
+            baseline_node_digests: &reconciled.digests.nodes,
+            baseline_collection_digests: &reconciled.digests.collections,
+            baseline_variable_digests: &reconciled.digests.variables,
+            baseline_style_digests: &reconciled.digests.styles,
+        }
+    }
+}
+
+#[derive(Default)]
+struct ByteCounter {
+    len: usize,
+}
+
+impl io::Write for ByteCounter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.len = self.len.saturating_add(data.len());
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Appends into preallocated space and refuses to grow past `limit`.
+struct ExactWriter {
+    bytes: Vec<u8>,
+    limit: usize,
+}
+
+impl io::Write for ExactWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if data.len() > self.limit.saturating_sub(self.bytes.len()) {
+            return Err(io::Error::other(format!(
+                "second pass exceeds the {} bytes counted by the first",
+                self.limit
+            )));
+        }
+        self.bytes.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn encode_fig_envelope_sidecar(
+    preserved: &PreservedFigData,
+    reconciled: &ReconciledBaselines<'_>,
+    budget: &RequestMemoryBudget,
+) -> DesignResult<(Vec<u8>, MemoryReservation)> {
+    let codec_error = |err: serde_json::Error| {
         DesignError::Codec(format!("failed to serialize fig envelope sidecar: {err}"))
-    })
+    };
+    let view = FigEnvelopeView::new(preserved, reconciled);
+    let mut counter = ByteCounter::default();
+    serde_json::to_writer_pretty(&mut counter, &view).map_err(codec_error)?;
+    let expected = counter.len;
+
+    let reservation = budget.try_reserve(expected)?;
+    let mut out = ExactWriter {
+        bytes: Vec::new(),
+        limit: expected,
+    };
+    out.bytes
+        .try_reserve_exact(expected)
+        .map_err(|_| DesignError::LimitExceeded {
+            limit: "MAX_PEAK_REQUEST_BYTES",
+            actual: expected as u64,
+            max: budget.limit_bytes() as u64,
+        })?;
+    serde_json::to_writer_pretty(&mut out, &view).map_err(codec_error)?;
+    if out.bytes.len() != expected {
+        return Err(DesignError::Codec(format!(
+            "fig envelope sidecar passes disagree in length: counted {expected}, wrote {}",
+            out.bytes.len()
+        )));
+    }
+    Ok((out.bytes, reservation))
 }
 
 pub(super) fn has_retained_wire_record(preserved: &PreservedFigData, wg: WireGuid) -> bool {
@@ -129,36 +303,65 @@ fn effective_schema_bytes(preserved: &PreservedFigData) -> &[u8] {
 struct WireRecordComparer<'a> {
     a: &'a PreservedFigData,
     b: &'a PreservedFigData,
+    budget: &'a RequestMemoryBudget,
     a_reader: Option<Option<WireStoreReader>>,
     b_reader: Option<Option<WireStoreReader>>,
 }
 
 impl<'a> WireRecordComparer<'a> {
-    fn new(a: &'a PreservedFigData, b: &'a PreservedFigData) -> Self {
+    fn new(
+        a: &'a PreservedFigData,
+        b: &'a PreservedFigData,
+        budget: &'a RequestMemoryBudget,
+    ) -> Self {
         Self {
             a,
             b,
+            budget,
             a_reader: None,
             b_reader: None,
         }
     }
 
-    fn open_reader(preserved: &PreservedFigData) -> Option<WireStoreReader> {
-        let budget = RequestMemoryBudget::default();
-        let limits = DesignLimits::default();
+    fn open_reader(
+        preserved: &PreservedFigData,
+        budget: &RequestMemoryBudget,
+    ) -> DesignResult<WireStoreReader> {
+        // The caller already admitted this store; only its request budget may still reject it.
+        let limits = DesignLimits::hard_max();
         let decoded = if preserved.schema_blob.is_empty() {
             None
         } else {
-            Some(decode_binary_schema_with_limits(&preserved.schema_blob, &budget, &limits).ok()?)
+            Some(decode_binary_schema_with_limits(
+                &preserved.schema_blob,
+                budget,
+                &limits,
+            )?)
         };
         let schema = match decoded.as_ref() {
-            Some((s, _)) => s,
-            None => try_default_fig_schema().ok()?,
+            Some((schema, _)) => schema,
+            None => try_default_fig_schema()?,
         };
-        WireStoreReader::open(schema, &preserved.wire_store, &budget, &limits).ok()
+        WireStoreReader::open(schema, &preserved.wire_store, budget, &limits)
     }
 
-    fn same_wire_node_slices(&mut self, wg: WireGuid) -> bool {
+    /// `None` means the store is undecodable, so its records count as different.
+    fn cached_reader<'r>(
+        slot: &'r mut Option<Option<WireStoreReader>>,
+        preserved: &PreservedFigData,
+        budget: &RequestMemoryBudget,
+    ) -> DesignResult<Option<&'r WireStoreReader>> {
+        if slot.is_none() {
+            *slot = Some(match Self::open_reader(preserved, budget) {
+                Ok(reader) => Some(reader),
+                Err(err @ DesignError::LimitExceeded { .. }) => return Err(err),
+                Err(_) => None,
+            });
+        }
+        Ok(slot.as_ref().and_then(Option::as_ref))
+    }
+
+    fn same_wire_node_slices(&mut self, wg: WireGuid) -> DesignResult<bool> {
         let a_slices = self
             .a
             .wire_store
@@ -172,7 +375,7 @@ impl<'a> WireRecordComparer<'a> {
             .get(&wg)
             .map_or(&[][..], Vec::as_slice);
         if a_slices.is_empty() && b_slices.is_empty() {
-            return true;
+            return Ok(true);
         }
         if a_slices.len() != b_slices.len()
             || !a_slices
@@ -180,40 +383,30 @@ impl<'a> WireRecordComparer<'a> {
                 .zip(b_slices)
                 .all(|(x, y)| x.is_removed == y.is_removed && x.range.len == y.range.len)
         {
-            return false;
+            return Ok(false);
         }
         if !self.a.wire_store.data_sha256.is_empty()
             && self.a.wire_store.data_sha256 == self.b.wire_store.data_sha256
             && a_slices == b_slices
         {
-            return true;
+            return Ok(true);
         }
-        let a_preserved = self.a;
-        let b_preserved = self.b;
-        let Some(a_reader) = self
-            .a_reader
-            .get_or_insert_with(|| Self::open_reader(a_preserved))
-            .as_ref()
-        else {
-            return false;
+        let Some(a_reader) = Self::cached_reader(&mut self.a_reader, self.a, self.budget)? else {
+            return Ok(false);
         };
-        let Some(b_reader) = self
-            .b_reader
-            .get_or_insert_with(|| Self::open_reader(b_preserved))
-            .as_ref()
-        else {
-            return false;
+        let Some(b_reader) = Self::cached_reader(&mut self.b_reader, self.b, self.budget)? else {
+            return Ok(false);
         };
-        let a_iter = a_reader.node_slice_bytes(&a_preserved.wire_store, wg);
-        let b_iter = b_reader.node_slice_bytes(&b_preserved.wire_store, wg);
-        a_iter.len() == b_iter.len()
+        let a_iter = a_reader.node_slice_bytes(&self.a.wire_store, wg);
+        let b_iter = b_reader.node_slice_bytes(&self.b.wire_store, wg);
+        Ok(a_iter.len() == b_iter.len()
             && a_iter.zip(b_iter).all(|(x, y)| match (x, y) {
                 (Ok(xb), Ok(yb)) => xb == yb,
                 _ => false,
-            })
+            }))
     }
 
-    fn same_retained_wire_record(&mut self, wg: WireGuid) -> bool {
+    fn same_retained_wire_record(&mut self, wg: WireGuid) -> DesignResult<bool> {
         if self.a.node_unmodeled_fields.get(&wg) != self.b.node_unmodeled_fields.get(&wg)
             || self.a.node_field_presence.get(&wg) != self.b.node_field_presence.get(&wg)
             || self.a.derived_text.get(&wg) != self.b.derived_text.get(&wg)
@@ -221,7 +414,7 @@ impl<'a> WireRecordComparer<'a> {
             || self.a.plugin_data.get(&wg) != self.b.plugin_data.get(&wg)
             || self.a.shared_plugin_data.get(&wg) != self.b.shared_plugin_data.get(&wg)
         {
-            return false;
+            return Ok(false);
         }
         let has_kiwi_payload = self.a.has_wire_node(wg)
             || self
@@ -235,7 +428,7 @@ impl<'a> WireRecordComparer<'a> {
                 .get(&wg)
                 .is_some_and(|dt| !dt.raw_kiwi_bytes.is_empty());
         if has_kiwi_payload && effective_schema_bytes(self.a) != effective_schema_bytes(self.b) {
-            return false;
+            return Ok(false);
         }
         self.same_wire_node_slices(wg)
     }
@@ -331,81 +524,16 @@ fn find_variable_resource_guid(
     None
 }
 
-fn push_unique_node_id(map: &mut BTreeMap<WireGuid, Vec<NodeId>>, wg: WireGuid, id: &NodeId) {
-    let entries = map.entry(wg).or_default();
-    if !entries.contains(id) {
-        entries.push(id.clone());
-    }
-}
-
-pub(super) struct OldNodeIndices {
-    pub(super) old_id_to_wg: BTreeMap<NodeId, WireGuid>,
-    pub(super) wg_to_old_ids: BTreeMap<WireGuid, Vec<NodeId>>,
-    pub(super) old_source_id_to_old_id: BTreeMap<SourceId, NodeId>,
-    pub(super) old_page_name_to_id: BTreeMap<String, NodeId>,
-}
-
-fn build_old_node_indices(
-    out: &PreservedFigData,
-    project: Option<&SplitProject>,
-) -> OldNodeIndices {
-    let mut old_id_to_wg: BTreeMap<NodeId, WireGuid> = BTreeMap::new();
-    let mut wg_to_old_ids: BTreeMap<WireGuid, Vec<NodeId>> = BTreeMap::new();
-    let mut old_source_id_to_old_id: BTreeMap<SourceId, NodeId> = BTreeMap::new();
-    let mut old_page_name_to_id: BTreeMap<String, NodeId> = BTreeMap::new();
-
-    for (id, &wg) in &out.source_to_wire {
-        old_id_to_wg.entry(id.clone()).or_insert(wg);
-        push_unique_node_id(&mut wg_to_old_ids, wg, id);
-    }
-    if let Some(proj) = project {
-        if let Some(pp) = &proj.preservation {
-            for (id, &wg) in &pp.source_to_wire {
-                old_id_to_wg.entry(id.clone()).or_insert(wg);
-                push_unique_node_id(&mut wg_to_old_ids, wg, id);
-            }
-        }
-        for module in proj.modules.values() {
-            if module.kind == ModuleKind::Theme {
-                continue;
-            }
-            for page in &module.document.pages {
-                if !page.name.is_empty() {
-                    old_page_name_to_id
-                        .entry(page.name.clone())
-                        .or_insert_with(|| page.id.clone());
-                }
-            }
-            for (id, node) in &module.document.nodes {
-                if let Some(wg) = node.wire_guid {
-                    old_id_to_wg.entry(id.clone()).or_insert(wg);
-                    push_unique_node_id(&mut wg_to_old_ids, wg, id);
-                }
-                if let Some(sid) = &node.source_id {
-                    old_source_id_to_old_id
-                        .entry(sid.clone())
-                        .or_insert_with(|| id.clone());
-                }
-            }
-        }
-    }
-
-    OldNodeIndices {
-        old_id_to_wg,
-        wg_to_old_ids,
-        old_source_id_to_old_id,
-        old_page_name_to_id,
-    }
-}
-
 fn carry_over_project_baselines(
     out: &PreservedFigData,
     project_preserved: &PreservedFigData,
-    indices: &OldNodeIndices,
-) -> BaselineDigests {
+    indices: &OldNodeIndices<'_>,
+    budget: &RequestMemoryBudget,
+) -> DesignResult<Charged<BaselineDigests>> {
     let envelope_matches = out.schema_blob == project_preserved.schema_blob
         && out.container_version == project_preserved.container_version;
-    let mut comparer = WireRecordComparer::new(out, project_preserved);
+    let mut comparer = WireRecordComparer::new(out, project_preserved, budget);
+    let mut meter = HeapMeter::new(budget)?;
     let mut carried = BaselineDigests::default();
 
     for (old_id, digest) in &project_preserved.baseline_node_digests {
@@ -416,10 +544,11 @@ fn carry_over_project_baselines(
             .or_else(|| indices.old_id_to_wg.get(old_id))
             .copied();
         let matches = match wg {
-            Some(g) => comparer.same_retained_wire_record(g),
+            Some(g) => comparer.same_retained_wire_record(g)?,
             None => envelope_matches,
         };
         if matches {
+            meter.charge_insert(&carried.nodes, old_id.as_str().len() + digest.len())?;
             carried.nodes.insert(old_id.clone(), digest.clone());
         }
     }
@@ -431,10 +560,11 @@ fn carry_over_project_baselines(
         let matches = out_wg == proj_wg
             && out.mode_order.get(col_key) == project_preserved.mode_order.get(col_key)
             && match out_wg {
-                Some(g) => comparer.same_retained_wire_record(g),
+                Some(g) => comparer.same_retained_wire_record(g)?,
                 None => envelope_matches,
             };
         if matches {
+            meter.charge_insert(&carried.collections, col_key.len() + digest.len())?;
             carried.collections.insert(col_key.clone(), digest.clone());
         }
     }
@@ -444,10 +574,11 @@ fn carry_over_project_baselines(
         let proj_wg = find_variable_resource_guid(project_preserved, composite_key);
         let matches = out_wg == proj_wg
             && match out_wg {
-                Some(g) => comparer.same_retained_wire_record(g),
+                Some(g) => comparer.same_retained_wire_record(g)?,
                 None => envelope_matches,
             };
         if matches {
+            meter.charge_insert(&carried.variables, composite_key.len() + digest.len())?;
             carried
                 .variables
                 .insert(composite_key.clone(), digest.clone());
@@ -460,15 +591,16 @@ fn carry_over_project_baselines(
         let proj_wg = project_preserved.resource_guids.get(&guid_key).copied();
         let matches = out_wg == proj_wg
             && match out_wg {
-                Some(g) => comparer.same_retained_wire_record(g),
+                Some(g) => comparer.same_retained_wire_record(g)?,
                 None => envelope_matches,
             };
         if matches {
+            meter.charge_insert(&carried.styles, style_key.len() + digest.len())?;
             carried.styles.insert(style_key.clone(), digest.clone());
         }
     }
 
-    carried
+    Ok(meter.finish(carried))
 }
 
 fn topo_sort_project_modules(modules: &BTreeMap<String, ParsedModule>) -> Vec<String> {
@@ -595,75 +727,242 @@ fn compute_retained_pre_edit_baselines(
     out: &PreservedFigData,
     edited_doc: &AkDesignDocument,
     project: &SplitProject,
-    indices: &OldNodeIndices,
+    indices: &OldNodeIndices<'_>,
     tracked_source_to_wire_guids: &BTreeSet<WireGuid>,
-) -> BaselineDigests {
+    budget: &RequestMemoryBudget,
+) -> DesignResult<Charged<BaselineDigests>> {
     let pre_edit_doc = reconstruct_pre_edit_document(project);
-    let pre_digests = compute_baseline_digests(&pre_edit_doc);
-    let mut initial = BaselineDigests::default();
+    let mut retained = compute_charged_baseline_digests(&pre_edit_doc, budget)?;
+    let explicitly_claimed_wgs = claimed_wire_guids(edited_doc, budget)?;
+    let digests = &mut retained.value;
 
-    let mut explicitly_claimed_wgs: BTreeMap<WireGuid, NodeId> = BTreeMap::new();
-    for (id, node) in &edited_doc.nodes {
-        if let Some(wg) = node.wire_guid {
-            explicitly_claimed_wgs
-                .entry(wg)
-                .or_insert_with(|| id.clone());
-        }
-    }
-
-    for (old_id, digest) in pre_digests.nodes {
+    digests.nodes.retain(|old_id, _| {
         let old_wg = out
             .source_to_wire
-            .get(&old_id)
+            .get(old_id)
             .copied()
             .or_else(|| {
                 project
                     .preservation
                     .as_deref()
-                    .and_then(|pp| pp.source_to_wire.get(&old_id).copied())
+                    .and_then(|pp| pp.source_to_wire.get(old_id).copied())
             })
-            .or_else(|| indices.old_id_to_wg.get(&old_id).copied())
-            .or_else(|| pre_edit_doc.nodes.get(&old_id).and_then(|n| n.wire_guid))
+            .or_else(|| indices.old_id_to_wg.get(old_id).copied())
+            .or_else(|| pre_edit_doc.nodes.get(old_id).and_then(|n| n.wire_guid))
             .or_else(|| {
                 edited_doc
                     .nodes
-                    .get(&old_id)
+                    .get(old_id)
                     .and_then(|n| n.wire_guid)
                     .filter(|wg| {
                         explicitly_claimed_wgs
+                            .value
                             .get(wg)
-                            .is_none_or(|owner| owner == &old_id)
+                            .is_none_or(|&owner| owner == old_id)
                     })
             });
-        if old_wg.is_some_and(|wg| has_retained_node_record(out, wg, tracked_source_to_wire_guids))
-        {
-            initial.nodes.insert(old_id, digest);
-        }
-    }
+        old_wg.is_some_and(|wg| has_retained_node_record(out, wg, tracked_source_to_wire_guids))
+    });
 
+    digests.collections.retain(|col_key, _| {
+        pre_edit_doc
+            .collections
+            .get(col_key)
+            .is_some_and(|col| has_retained_collection_record(out, col_key, &col.name))
+    });
+
+    let mut variables = std::mem::take(&mut digests.variables);
     for (col_key, col) in &pre_edit_doc.collections {
-        if has_retained_collection_record(out, col_key, &col.name)
-            && let Some(digest) = pre_digests.collections.get(col_key)
-        {
-            initial.collections.insert(col_key.clone(), digest.clone());
-        }
         for (var_key, var_def) in &col.variables {
-            if has_retained_variable_record(out, col_key, &col.name, var_key, &var_def.name) {
-                let composite = format!("{col_key}.{var_key}");
-                if let Some(digest) = pre_digests.variables.get(&composite) {
-                    initial.variables.insert(composite, digest.clone());
-                }
+            if has_retained_variable_record(out, col_key, &col.name, var_key, &var_def.name)
+                && let Some((composite, digest)) =
+                    variables.remove_entry(&format!("{col_key}.{var_key}"))
+            {
+                digests.variables.insert(composite, digest);
             }
         }
     }
 
-    for (style_key, style) in &pre_edit_doc.styles {
-        if has_retained_style_record(out, style_key, &style.name)
-            && let Some(digest) = pre_digests.styles.get(style_key)
-        {
-            initial.styles.insert(style_key.clone(), digest.clone());
+    digests.styles.retain(|style_key, _| {
+        pre_edit_doc
+            .styles
+            .get(style_key)
+            .is_some_and(|style| has_retained_style_record(out, style_key, &style.name))
+    });
+
+    Ok(retained)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+
+    use super::*;
+    use crate::ir::{DerivedTextGlyph, NodeRecord, WireByteRange, WireNodeSlice};
+    use crate::split_io::populate_baseline_digests;
+
+    const PEAK_LIMIT: &str = "MAX_PEAK_REQUEST_BYTES";
+
+    fn one<K: Ord, V>(key: K, value: V) -> BTreeMap<K, V> {
+        BTreeMap::from([(key, value)])
+    }
+
+    fn text(value: &str) -> String {
+        value.to_owned()
+    }
+
+    fn full_preserved() -> PreservedFigData {
+        let wg = WireGuid::new(1, 1);
+        PreservedFigData {
+            schema_blob: (0..=255).cycle().take(4_000).collect(),
+            container_version: 7,
+            color_profile: DocumentColorProfile::Srgb,
+            wire_store: CompactWireStore {
+                message_deflated: vec![0xff; 100],
+                message_uncompressed_len: 4,
+                data_sha256: text("aa"),
+                node_slices: one(
+                    wg,
+                    vec![WireNodeSlice {
+                        range: WireByteRange::new(0, 4),
+                        ..WireNodeSlice::default()
+                    }],
+                ),
+                blob_slices: vec![Default::default()],
+                header_field_ranges: vec![WireByteRange::new(1, 2)],
+            },
+            node_unmodeled_fields: one(
+                wg,
+                one(
+                    text("f"),
+                    RawWireField {
+                        kiwi_bytes: vec![1, 2],
+                    },
+                ),
+            ),
+            node_field_presence: one(
+                wg,
+                FieldPresenceMask {
+                    present_fields: BTreeSet::from([text("a")]),
+                    omitted_fields: BTreeSet::from([text("b")]),
+                },
+            ),
+            derived_text: one(
+                wg,
+                DerivedTextData {
+                    glyphs: vec![DerivedTextGlyph::default()],
+                    glyph_blobs: vec![1],
+                    raw_kiwi_bytes: vec![9; 2_000],
+                    truncation_start_index: Some(3),
+                },
+            ),
+            derived_symbol_text: one(text("1:1/2:2"), DerivedSymbolText::default()),
+            saved_geometry: one(wg, SavedLayoutGeometry::default()),
+            extra_blobs: one(3, RawBlobRef::default()),
+            resource_guids: one(text("style:s"), wg),
+            mode_order: one(text("c"), vec![text("m\"1\"")]),
+            plugin_data: one(wg, vec![PluginDataRecord::default()]),
+            shared_plugin_data: one(wg, one(text("ns"), one(text("k"), text("v")))),
+            preserved_videos: one(text("v"), text("AAAA")),
+            asset_wire_to_sha256: one(text("w"), text("bb")),
+            source_to_wire: one(NodeId::new("n1"), wg),
+            baseline_node_digests: one(NodeId::new("n1"), text("d1")),
+            baseline_collection_digests: one(text("c"), text("d2")),
+            baseline_variable_digests: one(text("c.v"), text("d3")),
+            baseline_style_digests: one(text("s"), text("d4")),
         }
     }
 
-    initial
+    fn doc_with_node() -> AkDesignDocument {
+        let id = NodeId::new("n1");
+        let node = NodeRecord {
+            id: id.clone(),
+            wire_guid: Some(WireGuid::new(1, 1)),
+            ..NodeRecord::default()
+        };
+        AkDesignDocument {
+            color_profile: DocumentColorProfile::DisplayP3,
+            nodes: one(id, node),
+            ..AkDesignDocument::default()
+        }
+    }
+
+    #[test]
+    fn view_matches_preserved_struct_bytes_with_every_field_populated() {
+        let preserved = full_preserved();
+        let mut expected = preserved.clone();
+        expected.color_profile = DocumentColorProfile::DisplayP3;
+        expected.source_to_wire = one(NodeId::new("n2"), WireGuid::new(2, 2));
+        expected.baseline_node_digests = one(NodeId::new("n2"), text("e1"));
+        expected.baseline_collection_digests = one(text("c2"), text("e2"));
+        expected.baseline_variable_digests = one(text("c2.v"), text("e3"));
+        expected.baseline_style_digests = one(text("s2"), text("e4"));
+        let reconciled = ReconciledBaselines {
+            color_profile: expected.color_profile,
+            source_to_wire: Cow::Borrowed(&expected.source_to_wire),
+            digests: BaselineDigests {
+                nodes: expected.baseline_node_digests.clone(),
+                collections: expected.baseline_collection_digests.clone(),
+                variables: expected.baseline_variable_digests.clone(),
+                styles: expected.baseline_style_digests.clone(),
+            },
+        };
+        let budget = RequestMemoryBudget::default();
+        let (bytes, reservation) =
+            encode_fig_envelope_sidecar(&preserved, &reconciled, &budget).unwrap();
+        assert_eq!(bytes, serde_json::to_vec_pretty(&expected).unwrap());
+        assert_eq!(reservation.bytes(), bytes.len());
+    }
+
+    #[test]
+    fn sidecar_reconciles_or_populates_and_charges_only_its_output() {
+        let doc = doc_with_node();
+        let with_baselines = full_preserved();
+        let mut reconciled = with_baselines.clone();
+        reconciled.color_profile = DocumentColorProfile::DisplayP3;
+        reconciled.baseline_collection_digests.clear();
+        reconciled.baseline_variable_digests.clear();
+        reconciled.baseline_style_digests.clear();
+
+        let mut without_baselines = reconciled.clone();
+        without_baselines.color_profile = DocumentColorProfile::Srgb;
+        without_baselines.baseline_node_digests.clear();
+        let mut populated = without_baselines.clone();
+        populate_baseline_digests(&mut populated, &doc);
+
+        for (input, expected) in [
+            (&with_baselines, &reconciled),
+            (&without_baselines, &populated),
+        ] {
+            let budget = RequestMemoryBudget::default();
+            let (bytes, reservation) =
+                serialize_fig_envelope_sidecar(input, &doc, &budget).unwrap();
+            assert_eq!(bytes, serde_json::to_vec_pretty(expected).unwrap());
+            assert_eq!(budget.current_bytes(), bytes.len());
+            drop(reservation);
+
+            let short = RequestMemoryBudget::new(budget.peak_bytes() - 1);
+            let err = serialize_fig_envelope_sidecar(input, &doc, &short).unwrap_err();
+            assert!(matches!(err, DesignError::LimitExceeded { limit, .. } if limit == PEAK_LIMIT));
+            assert_eq!(short.current_bytes(), 0);
+        }
+    }
+
+    #[test]
+    fn comparer_reports_budget_errors_but_treats_undecodable_stores_as_different() {
+        let mut a = full_preserved();
+        a.schema_blob.clear();
+        let mut b = a.clone();
+        b.wire_store.data_sha256 = text("cc");
+        let wg = WireGuid::new(1, 1);
+
+        let ample = RequestMemoryBudget::default();
+        let mut comparer = WireRecordComparer::new(&a, &b, &ample);
+        assert!(!comparer.same_retained_wire_record(wg).unwrap());
+
+        let tiny = RequestMemoryBudget::new(1);
+        let mut comparer = WireRecordComparer::new(&a, &b, &tiny);
+        let err = comparer.same_retained_wire_record(wg).unwrap_err();
+        assert!(matches!(err, DesignError::LimitExceeded { limit, .. } if limit == PEAK_LIMIT));
+    }
 }

@@ -21,7 +21,7 @@ use crate::ir::{
 use crate::limits::{MAX_FIG_INPUT_BYTES, RequestMemoryBudget};
 use crate::linker::{LinkedProject, build_cache_key_for_project, sha256_hex};
 
-pub const COMPILER_VERSION: &str = concat!("akort-design-", env!("CARGO_PKG_VERSION"), "-r7");
+pub const COMPILER_VERSION: &str = concat!("akort-design-", env!("CARGO_PKG_VERSION"), "-r8");
 pub const SCHEMA_VERSION: &str = "fig-kiwi-101";
 pub const DESIGN_CACHE_DIR: &str = ".akort/design-cache";
 const MAX_CACHE_DIAG_BYTES: usize = 1024 * 1024;
@@ -118,18 +118,35 @@ pub fn lookup_cached_fig(
     if !fs.exists(&rel_path)? {
         return Ok(None);
     }
-    let bytes = match fs.read_bytes(&rel_path, MAX_FIG_INPUT_BYTES) {
-        Ok(bytes) => bytes,
+    let (bytes_len, sha256) = match hash_cached_fig(fs, &rel_path) {
+        Ok(hashed) => hashed,
         Err(DesignError::NotFound(_)) => return Ok(None),
         Err(err) => return Err(err),
     };
-    let sha256 = sha256_hex(&bytes);
     Ok(Some(CompiledFigArtifact {
         path: rel_path,
         sha256,
-        bytes_len: bytes.len(),
+        bytes_len,
         cache_hit: true,
     }))
+}
+
+/// Only a backend that cannot stream reads the file into memory, capped at `MAX_FIG_INPUT_BYTES`.
+fn hash_cached_fig(fs: &dyn WorkspaceFs, rel_path: &str) -> DesignResult<(usize, String)> {
+    if let Some(section) = fs.open_stream(rel_path)? {
+        let digest = section.digest()?;
+        return Ok((artifact_bytes_len(digest.len)?, digest.sha256));
+    }
+    let bytes = fs.read_bytes(rel_path, MAX_FIG_INPUT_BYTES)?;
+    Ok((bytes.len(), sha256_hex(&bytes)))
+}
+
+pub(super) fn artifact_bytes_len(len: u64) -> DesignResult<usize> {
+    usize::try_from(len).map_err(|_| DesignError::LimitExceeded {
+        limit: "MAX_FIG_CONTAINER_BYTES",
+        actual: len,
+        max: usize::MAX as u64,
+    })
 }
 
 pub fn store_cached_fig(

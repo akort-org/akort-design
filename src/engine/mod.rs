@@ -200,6 +200,11 @@ struct CompiledFigBytes {
     pub(super) diagnostics: Vec<CapabilityDiagnostic>,
 }
 
+struct CompiledFig {
+    artifact: CompiledFigArtifact,
+    diagnostics: Vec<CapabilityDiagnostic>,
+}
+
 struct CompileFigOptions<'a> {
     eff_overlay: Option<&'a ThemeOverlay>,
     theme_sha256: Option<&'a str>,
@@ -478,21 +483,14 @@ impl DesignEngine {
                 &fs,
                 &peeked.effective_limits,
                 |_changes| {
-                    let CompiledFigBytes {
-                        artifact,
-                        fig_bytes,
-                        guard,
-                        diagnostics: _diagnostics,
-                    } = self.compile_fig_bytes_with_peeked(
+                    let compiled = self.compile_fig_artifact_with_peeked(
                         &entrypoint,
                         overlay,
                         viewport,
                         &effective_budget,
                         &peeked,
-                        true,
                     )?;
-                    drop((fig_bytes, guard));
-                    Ok(artifact)
+                    Ok(compiled.artifact)
                 },
                 None::<fn(&WatchChanges, &CompiledFigArtifact) -> DesignResult<()>>,
             )?;
@@ -594,7 +592,7 @@ pub(super) fn scope_cache_key_for_limits(base_key: &str, limits: &DesignLimits) 
         return base_key.to_owned();
     }
     let payload = format!(
-        "limits-v1:{base_key}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
+        "limits-v1:{base_key}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{:?}",
         limits.max_fig_input_bytes,
         limits.max_zip_uncompressed_bytes,
         limits.max_zip_entries,
@@ -612,6 +610,7 @@ pub(super) fn scope_cache_key_for_limits(base_key: &str, limits: &DesignLimits) 
         limits.max_render_edge,
         limits.max_render_pixels,
         limits.max_peak_request_bytes,
+        limits.max_fig_container_bytes,
     );
     sha256_hex(payload.as_bytes())
 }

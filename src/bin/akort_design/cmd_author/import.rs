@@ -7,9 +7,11 @@ use akort_design::fs::{FileSection, WorkspaceFs};
 use akort_design::ir::FilePrecondition;
 use akort_design::kiwi::convert::{FigImportSource, import_fig_source_with_budget_and_limits};
 use akort_design::lang::AkDesignFormatter;
-use akort_design::limits::RequestMemoryBudget;
+use akort_design::limits::{HARD_MAX_PROJECT_TOTAL_BYTES, RequestMemoryBudget};
 use akort_design::linker::MANIFEST_FILE;
-use akort_design::split_io::{plan_single_file_import_with_limits, split_import_with_limits};
+use akort_design::split_io::split_import::{
+    plan_single_file_import_with_budget, split_import_with_budget,
+};
 
 use crate::args::{ParsedCmd, invalid_param};
 use crate::{io_util, path_to_slash};
@@ -22,6 +24,24 @@ fn is_ignored_digest_path(rel_path: &str) -> bool {
     rel_path
         .split('/')
         .any(|seg| !seg.is_empty() && DIGEST_IGNORE_DIRS.contains(&seg))
+}
+
+/// Images stored directly in `assets/` do not count toward the project byte total.
+fn is_workspace_image(rel_path: &str) -> bool {
+    rel_path
+        .strip_prefix("assets/")
+        .filter(|name| !name.contains('/'))
+        .and_then(|name| name.rsplit_once('.'))
+        .is_some_and(|(_, ext)| {
+            ["png", "jpg", "jpeg", "webp"]
+                .iter()
+                .any(|image_ext| ext.eq_ignore_ascii_case(image_ext))
+        })
+}
+
+fn request_budget(engine: &DesignEngine) -> DesignResult<RequestMemoryBudget> {
+    let effective = engine.peek_effective_limits()?;
+    Ok(RequestMemoryBudget::new(effective.max_peak_request_bytes))
 }
 
 pub(super) fn run_import(cmd: &ParsedCmd) -> DesignResult<u8> {
@@ -45,7 +65,7 @@ pub(super) fn run_import(cmd: &ParsedCmd) -> DesignResult<u8> {
         let engine = DesignEngine::with_config(&dir, cmd.engine_config())?;
         match try_rel_inside(&dir, Path::new(fig)) {
             Some(rel) => engine.split_import(&rel)?,
-            None => import_external(&engine, Path::new(fig), None)?,
+            None => import_external(&engine, Path::new(fig), &request_budget(&engine)?, None)?,
         }
     } else if let Some(out_s) = out {
         let out_p = Path::new(out_s);
@@ -58,7 +78,12 @@ pub(super) fn run_import(cmd: &ParsedCmd) -> DesignResult<u8> {
         let engine = DesignEngine::with_config(dir, cmd.engine_config())?;
         match try_rel_inside(dir, Path::new(fig)) {
             Some(rel) => engine.import(&rel, &stem)?,
-            None => import_external(&engine, Path::new(fig), Some(&stem))?,
+            None => import_external(
+                &engine,
+                Path::new(fig),
+                &request_budget(&engine)?,
+                Some(&stem),
+            )?,
         }
     } else {
         let (engine, rel) = open_file(cmd)?;
@@ -155,8 +180,7 @@ fn run_import_with_root(
     let fig_is_abs = Path::new(fig).is_absolute();
     let fig_rel = fig.strip_prefix("./").unwrap_or(fig);
 
-    let root_effective = root_engine.peek_effective_limits()?;
-    let budget = RequestMemoryBudget::new(root_effective.max_peak_request_bytes);
+    let budget = request_budget(&root_engine)?;
     // Open and preflight the jailed file before creating any output dir.
     let jailed_fig = if !fig_is_abs {
         Some(open_jailed_fig_locked(&root_engine, fig_rel)?)
@@ -209,18 +233,14 @@ fn run_import_with_root(
     }
 
     let abs_fig = Path::new(fig);
-    let Some(dest_engine) = dest_engine else {
-        return match try_rel_inside(root_path, abs_fig) {
-            Some(rel) => import_from_jailed_root(&root_engine, &rel, &root_engine, stem.as_deref()),
-            None => import_external(&root_engine, abs_fig, stem.as_deref()),
-        };
-    };
+    let target = dest_engine.as_ref().unwrap_or(&root_engine);
+    let stem = stem.as_deref();
     if let Some(rel) = try_rel_inside(&dest_dir, abs_fig) {
-        import_from_jailed_root(&dest_engine, &rel, &dest_engine, stem.as_deref())
+        import_from_jailed_root(target, &rel, target, &budget, stem)
     } else if let Some(rel) = try_rel_inside(root_path, abs_fig) {
-        import_from_jailed_root(&root_engine, &rel, &dest_engine, stem.as_deref())
+        import_from_jailed_root(&root_engine, &rel, target, &budget, stem)
     } else {
-        import_external(&dest_engine, abs_fig, stem.as_deref())
+        import_external(target, abs_fig, &budget, stem)
     }
 }
 
@@ -232,13 +252,12 @@ fn commit_imported_fig(
 ) -> DesignResult<CommitReport> {
     let peeked = dest_engine.peek_manifest_snapshot()?;
     let eff_budget = budget.with_effective_cap(peeked.effective_limits.max_peak_request_bytes);
-    let (doc, streamed_assets) = import_fig_source_with_budget_and_limits(
+    let (doc, assets) = import_fig_source_with_budget_and_limits(
         FigImportSource::File(section),
         &eff_budget,
         &peeked.effective_limits,
     )?;
-    let assets = DesignEngine::materialize_assets(streamed_assets, &eff_budget)?;
-    let plan = dest_engine.tx().with_read_lock(|| {
+    let budgeted = dest_engine.tx().with_read_lock(|| {
         let existing_digests =
             dest_engine.collect_workspace_digests_for_limits(&peeked.effective_limits)?;
         if existing_digests
@@ -251,44 +270,52 @@ fn commit_imported_fig(
             ));
         }
         let fmt = AkDesignFormatter::new();
-        let mut plan = match stem {
-            Some(s) => plan_single_file_import_with_limits(
+        let mut budgeted = match stem {
+            Some(s) => plan_single_file_import_with_budget(
                 s,
                 &doc,
                 &assets,
                 &existing_digests,
                 &fmt,
                 &peeked.effective_limits,
+                &eff_budget,
             )?,
-            None => split_import_with_limits(
+            None => split_import_with_budget(
                 &doc,
                 &assets,
                 &existing_digests,
                 &fmt,
                 &peeked.effective_limits,
+                &eff_budget,
             )?,
         };
-        for write in &mut plan.writes {
+        for write in &mut budgeted.plan.writes {
             if !existing_digests.contains_key(&write.rel_path)
                 && is_ignored_digest_path(&write.rel_path)
             {
-                write.precondition = match dest_engine.fs().stat_digest_with_limit(
-                    &write.rel_path,
-                    peeked.effective_limits.max_project_total_bytes,
-                ) {
+                let max_bytes = if is_workspace_image(&write.rel_path) {
+                    HARD_MAX_PROJECT_TOTAL_BYTES
+                } else {
+                    peeked.effective_limits.max_project_total_bytes
+                };
+                write.precondition = match dest_engine
+                    .fs()
+                    .stat_digest_with_limit(&write.rel_path, max_bytes)
+                {
                     Ok(digest) => FilePrecondition::from_digest(&digest),
                     Err(DesignError::NotFound(_)) => FilePrecondition::Absent,
                     Err(err) => return Err(err),
                 };
             }
         }
-        Ok(plan)
+        Ok(budgeted)
     })?;
     drop((doc, assets));
-    dest_engine.tx().commit_edit_plan_with_limits(
-        &plan,
+    dest_engine.tx().commit_edit_plan_with_budget(
+        &budgeted.plan,
         &peeked.effective_limits,
         Some(&peeked.manifest_precondition),
+        &eff_budget,
     )
 }
 
@@ -303,28 +330,23 @@ fn import_from_jailed_root(
     root_engine: &DesignEngine,
     fig_rel: &str,
     dest_engine: &DesignEngine,
+    budget: &RequestMemoryBudget,
     stem: Option<&str>,
 ) -> DesignResult<CommitReport> {
-    let root_effective = root_engine.peek_effective_limits()?;
-    let dest_effective = dest_engine.peek_effective_limits()?;
-    let cap = root_effective
-        .max_peak_request_bytes
-        .min(dest_effective.max_peak_request_bytes);
-    let budget = RequestMemoryBudget::new(cap);
     let section = open_jailed_fig_locked(root_engine, fig_rel)?;
-    commit_imported_fig(dest_engine, &section, &budget, stem)
+    commit_imported_fig(dest_engine, &section, budget, stem)
 }
 
 fn import_external(
     engine: &DesignEngine,
     fig: &Path,
+    budget: &RequestMemoryBudget,
     stem: Option<&str>,
 ) -> DesignResult<CommitReport> {
     let effective = engine.peek_effective_limits()?;
-    let budget = RequestMemoryBudget::new(effective.max_peak_request_bytes);
     let section = FileSection::open_external(fig)?;
     section.preflight_fig(&effective)?;
-    commit_imported_fig(engine, &section, &budget, stem)
+    commit_imported_fig(engine, &section, budget, stem)
 }
 
 fn try_rel_under_root(root_path: &Path, canon_root: &Path, abs_path: &Path) -> Option<String> {

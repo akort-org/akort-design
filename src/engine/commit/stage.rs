@@ -1,33 +1,35 @@
 use std::collections::BTreeSet;
-use std::io::Read;
-use std::os::fd::AsFd;
+use std::fs::File;
+use std::io::ErrorKind;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rustix::fs::{
-    AtFlags, FileType, FlockOperation, Mode, OFlags, flock, fstat, openat, renameat, statat,
+    AtFlags, FileType, FlockOperation, Mode, OFlags, Stat, flock, fstat, openat, renameat, statat,
 };
 use rustix::io::{Errno, retry_on_intr};
-use sha2::{Digest, Sha256};
 
 use crate::error::{DesignError, DesignResult};
 use crate::fs::FileDigest;
-use crate::ir::{EditPlan, FilePrecondition};
+use crate::ir::{AssetStream, EditPlan, FilePrecondition, PlannedFileWrite, PlannedStreamSource};
 use crate::limits::{
     DesignLimits, HARD_MAX_PROJECT_FILES, HARD_MAX_PROJECT_TOTAL_BYTES, HARD_MAX_SOURCE_BYTES,
 };
 use crate::linker::MANIFEST_FILE;
+use crate::split_io::split_import::is_streamed_asset_path;
 
 use super::unix_ops::{
     create_exclusive_subdir, file_mode, fsync_fd, io_err, list_dir_names_sorted, map_leaf_open_err,
-    open_dir_components_if_exists, open_or_create_subdir, open_subdir_if_exists, path_outside,
-    sanitize_target_path, sha256_hex, write_new_file_at,
+    open_dir_components_if_exists, open_or_create_subdir, open_regular_file_at_if_exists,
+    open_subdir_if_exists, path_outside, remove_entry_recursive, sanitize_target_path,
+    stream_sha256_fd_with_limit, total_bytes_exceeded, write_new_file_at, write_new_stream_at,
 };
 use super::{
     ACTIVE_DIR_NAME, AKORT_DIR, BACKUPS_DIR_NAME, CommitFailpoint, CommitHooks, DELETED_DIR_NAME,
-    LOCK_FILE_NAME, LOCK_FILE_REL, LiveFileSnapshot, LockGuard, MANIFEST_FILE_NAME, PreparedOp,
-    PreparedPlan, RETIRED_DIR_NAME, ROLLBACK_DIR_NAME, STAGED_DIR_NAME, STAGING_DIR_NAME,
-    STREAM_BUF_LEN, TX_ACTIVE_DIR, TX_DIR_NAME, TX_RETIRED_DIR, TX_STAGING_DIR, TxDirs, TxManager,
+    LOCK_FILE_NAME, LOCK_FILE_REL, LockGuard, MANIFEST_FILE_NAME, PreparedOp, PreparedPlan,
+    RETIRED_DIR_NAME, ROLLBACK_DIR_NAME, STAGED_DIR_NAME, STAGING_DIR_NAME, StagedContent,
+    StreamBuffer, TX_ACTIVE_DIR, TX_DIR_NAME, TX_RETIRED_DIR, TX_STAGING_DIR, TxDirs, TxManager,
     TxManifest, TxManifestOp, TxOpKind, TxStepError,
 };
 
@@ -45,7 +47,7 @@ pub(super) fn generate_tx_id() -> String {
 
 fn verify_existing_precondition(
     rel_path: &str,
-    live: &FilePrecondition,
+    live: &FileDigest,
     mtime_secs: i64,
     mtime_nanos: u32,
     sha256: &str,
@@ -55,7 +57,8 @@ fn verify_existing_precondition(
         mtime_nanos,
         sha256: sha256.to_ascii_lowercase(),
     };
-    if *live != expected {
+    let live = FilePrecondition::from_digest(live);
+    if live != expected {
         return Err(DesignError::Merge(format!(
             "precondition mismatch for {rel_path}: expected {expected:?}, found {live:?}"
         )));
@@ -63,58 +66,178 @@ fn verify_existing_precondition(
     Ok(())
 }
 
-pub(super) fn stage_and_activate_tx(
-    tx_dirs: &TxDirs,
-    manifest: &TxManifest,
-    prepared_ops: &[PreparedOp],
-    hooks: &CommitHooks,
-) -> Result<(), TxStepError> {
-    let tx_id = manifest.tx_id.as_str();
-    let tx_fd = create_exclusive_subdir(tx_dirs.staging.as_fd(), tx_id, TX_STAGING_DIR)?;
-    let backups_fd = create_exclusive_subdir(tx_fd.as_fd(), BACKUPS_DIR_NAME, TX_STAGING_DIR)?;
-    let staged_fd = create_exclusive_subdir(tx_fd.as_fd(), STAGED_DIR_NAME, TX_STAGING_DIR)?;
-    let deleted_fd = create_exclusive_subdir(tx_fd.as_fd(), DELETED_DIR_NAME, TX_STAGING_DIR)?;
-    let rollback_fd = create_exclusive_subdir(tx_fd.as_fd(), ROLLBACK_DIR_NAME, TX_STAGING_DIR)?;
-
-    for (pos, item) in prepared_ops.iter().enumerate() {
-        let idx_name = item.op.idx.to_string();
-        if let Some(backup_bytes) = &item.backup_bytes {
-            write_new_file_at(backups_fd.as_fd(), &idx_name, backup_bytes)?;
-        }
-        if let Some(staged_bytes) = &item.staged_bytes {
-            write_new_file_at(staged_fd.as_fd(), &idx_name, staged_bytes)?;
-        }
-        if pos == 0 {
-            hooks.check_failpoint(CommitFailpoint::DuringStaging)?;
-        }
+/// Rejects a plan write whose stream and contents disagree, or whose digest cannot be journaled.
+fn check_stream_source(write: &PlannedFileWrite) -> DesignResult<()> {
+    let Some(stream) = &write.stream_source else {
+        return Ok(());
+    };
+    if !write.contents.is_empty() {
+        return Err(DesignError::InvalidParams(format!(
+            "planned write `{}` has both contents and a stream source",
+            write.rel_path
+        )));
     }
-    fsync_fd(backups_fd.as_fd())?;
-    fsync_fd(staged_fd.as_fd())?;
-    fsync_fd(deleted_fd.as_fd())?;
-    fsync_fd(rollback_fd.as_fd())?;
-
-    let manifest_bytes = serde_json::to_vec_pretty(manifest)
-        .map_err(|err| DesignError::Internal(format!("failed to serialize tx manifest: {err}")))?;
-    write_new_file_at(tx_fd.as_fd(), MANIFEST_FILE_NAME, &manifest_bytes)?;
-    fsync_fd(tx_fd.as_fd())?;
-
-    retry_on_intr(|| {
-        renameat(
-            tx_dirs.staging.as_fd(),
-            tx_id,
-            tx_dirs.active.as_fd(),
-            tx_id,
-        )
-    })
-    .map_err(io_err)?;
-    fsync_fd(tx_dirs.staging.as_fd())?;
-    fsync_fd(tx_dirs.active.as_fd())?;
-
-    hooks.check_failpoint(CommitFailpoint::AfterActivate)?;
+    let is_lower_hex = |b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+    if stream.sha256.len() != 64 || !stream.sha256.bytes().all(is_lower_hex) {
+        return Err(DesignError::InvalidParams(format!(
+            "planned stream for `{}` needs a sha256 of 64 lowercase hex digits, got `{}`",
+            write.rel_path, stream.sha256
+        )));
+    }
     Ok(())
 }
 
+fn stage_stream(
+    staged_fd: BorrowedFd<'_>,
+    idx_name: &str,
+    op: &TxManifestOp,
+    stream: &PlannedStreamSource,
+    buf: &mut StreamBuffer,
+) -> DesignResult<()> {
+    let AssetStream { reader, .. } = stream.open()?;
+    let copied = write_new_stream_at(staged_fd, idx_name, reader, stream.byte_len, buf)?;
+    if copied.len != stream.byte_len {
+        let at_least = if copied.len > stream.byte_len {
+            "at least "
+        } else {
+            ""
+        };
+        return Err(DesignError::Codec(format!(
+            "streamed contents for `{}` have the wrong length: expected {} bytes, got {at_least}{}",
+            op.rel_path, stream.byte_len, copied.len
+        )));
+    }
+    if op.post_sha256.as_deref() != Some(copied.sha256.as_str()) {
+        return Err(DesignError::Codec(format!(
+            "streamed contents for `{}` have the wrong sha256: expected {}, got {}",
+            op.rel_path, stream.sha256, copied.sha256
+        )));
+    }
+    Ok(())
+}
+
+/// Removes this transaction's never-activated staging directory; a crash failpoint keeps it.
+fn discard_staging_tx(tx_dirs: &TxDirs, tx_id: &str, cause: TxStepError) -> TxStepError {
+    let cause = match cause {
+        TxStepError::Other(err) => err,
+        TxStepError::Failpoint(fp) => return TxStepError::Failpoint(fp),
+    };
+    let removed = remove_entry_recursive(tx_dirs.staging.as_fd(), tx_id)
+        .and_then(|()| fsync_fd(tx_dirs.staging.as_fd()));
+    TxStepError::Other(match removed {
+        Ok(()) => cause,
+        Err(cleanup) => DesignError::Internal(format!(
+            "{cause}; removing {TX_STAGING_DIR}/{tx_id} also failed: {cleanup}"
+        )),
+    })
+}
+
 impl TxManager {
+    pub(super) fn stage_and_activate_tx(
+        &self,
+        tx_dirs: &TxDirs,
+        manifest: &TxManifest,
+        prepared_ops: &[PreparedOp<'_>],
+        hooks: &CommitHooks,
+        buf: &mut StreamBuffer,
+    ) -> Result<(), TxStepError> {
+        let tx_id = manifest.tx_id.as_str();
+        let tx_fd = match create_exclusive_subdir(tx_dirs.staging.as_fd(), tx_id, TX_STAGING_DIR) {
+            Ok(fd) => fd,
+            // An existing directory is not this transaction's to remove.
+            Err(DesignError::Io(err)) if err.kind() == ErrorKind::AlreadyExists => {
+                return Err(err.into());
+            }
+            Err(err) => return Err(discard_staging_tx(tx_dirs, tx_id, err.into())),
+        };
+        self.stage_tx(tx_fd.as_fd(), manifest, prepared_ops, hooks, buf)
+            .and_then(|()| {
+                retry_on_intr(|| {
+                    renameat(
+                        tx_dirs.staging.as_fd(),
+                        tx_id,
+                        tx_dirs.active.as_fd(),
+                        tx_id,
+                    )
+                })
+                .map_err(|err| TxStepError::Other(io_err(err)))
+            })
+            .map_err(|err| discard_staging_tx(tx_dirs, tx_id, err))?;
+        fsync_fd(tx_dirs.staging.as_fd())?;
+        fsync_fd(tx_dirs.active.as_fd())?;
+
+        hooks.check_failpoint(CommitFailpoint::AfterActivate)?;
+        Ok(())
+    }
+
+    fn stage_tx(
+        &self,
+        tx_fd: BorrowedFd<'_>,
+        manifest: &TxManifest,
+        prepared_ops: &[PreparedOp<'_>],
+        hooks: &CommitHooks,
+        buf: &mut StreamBuffer,
+    ) -> Result<(), TxStepError> {
+        let backups_fd = create_exclusive_subdir(tx_fd, BACKUPS_DIR_NAME, TX_STAGING_DIR)?;
+        let staged_fd = create_exclusive_subdir(tx_fd, STAGED_DIR_NAME, TX_STAGING_DIR)?;
+        let deleted_fd = create_exclusive_subdir(tx_fd, DELETED_DIR_NAME, TX_STAGING_DIR)?;
+        let rollback_fd = create_exclusive_subdir(tx_fd, ROLLBACK_DIR_NAME, TX_STAGING_DIR)?;
+
+        for (pos, item) in prepared_ops.iter().enumerate() {
+            let idx_name = item.op.idx.to_string();
+            if let Some(live_len) = item.backup_len {
+                self.stage_live_backup(backups_fd.as_fd(), &idx_name, &item.op, live_len, buf)?;
+            }
+            match item.staged {
+                Some(StagedContent::Bytes(bytes)) => {
+                    write_new_file_at(staged_fd.as_fd(), &idx_name, bytes)?;
+                }
+                Some(StagedContent::Stream(stream)) => {
+                    stage_stream(staged_fd.as_fd(), &idx_name, &item.op, stream, buf)?;
+                }
+                None => {}
+            }
+            if pos == 0 {
+                hooks.check_failpoint(CommitFailpoint::DuringStaging)?;
+            }
+        }
+        fsync_fd(backups_fd.as_fd())?;
+        fsync_fd(staged_fd.as_fd())?;
+        fsync_fd(deleted_fd.as_fd())?;
+        fsync_fd(rollback_fd.as_fd())?;
+
+        let manifest_bytes = serde_json::to_vec_pretty(manifest).map_err(|err| {
+            DesignError::Internal(format!("failed to serialize tx manifest: {err}"))
+        })?;
+        write_new_file_at(tx_fd, MANIFEST_FILE_NAME, &manifest_bytes)?;
+        fsync_fd(tx_fd)?;
+        Ok(())
+    }
+
+    fn stage_live_backup(
+        &self,
+        backups_fd: BorrowedFd<'_>,
+        idx_name: &str,
+        op: &TxManifestOp,
+        live_len: u64,
+        buf: &mut StreamBuffer,
+    ) -> DesignResult<()> {
+        let Some((fd, _st)) = self.open_live_file_if_exists(&op.rel_path)? else {
+            return Err(DesignError::Merge(format!(
+                "{} was removed concurrently before its backup was staged",
+                op.rel_path
+            )));
+        };
+        let copied = write_new_stream_at(backups_fd, idx_name, File::from(fd), live_len, buf)?;
+        if op.pre_sha256.as_deref() != Some(copied.sha256.as_str()) {
+            return Err(DesignError::Merge(format!(
+                "{} changed concurrently before its backup was staged",
+                op.rel_path
+            )));
+        }
+        Ok(())
+    }
+
     pub(super) fn try_acquire_shared_lock(&self) -> DesignResult<Option<LockGuard>> {
         let Some(akort_fd) = open_subdir_if_exists(self.root_fd.as_fd(), AKORT_DIR, AKORT_DIR)?
         else {
@@ -226,12 +349,7 @@ impl TxManager {
         }
     }
 
-    fn read_live_file_snapshot_if_exists_with_limit(
-        &self,
-        rel_path: &str,
-        max_bytes: u64,
-    ) -> DesignResult<Option<LiveFileSnapshot>> {
-        let max_bytes = max_bytes.min(HARD_MAX_PROJECT_TOTAL_BYTES as u64);
+    fn open_live_file_if_exists(&self, rel_path: &str) -> DesignResult<Option<(OwnedFd, Stat)>> {
         let parts = sanitize_target_path(rel_path)?;
         let (&leaf, parents) = parts
             .split_last()
@@ -241,113 +359,60 @@ impl TxManager {
         else {
             return Ok(None);
         };
-        let fd = match retry_on_intr(|| {
-            openat(
-                parent_handle.as_fd(),
-                leaf,
-                OFlags::RDONLY
-                    | OFlags::NOFOLLOW
-                    | OFlags::NONBLOCK
-                    | OFlags::CLOEXEC
-                    | OFlags::NOCTTY,
-                Mode::empty(),
-            )
-        }) {
-            Ok(fd) => fd,
-            Err(Errno::NOENT) => return Ok(None),
-            Err(err) => return Err(map_leaf_open_err(err, rel_path)),
+        open_regular_file_at_if_exists(parent_handle.as_fd(), leaf, rel_path)
+    }
+
+    fn digest_live_file_if_exists(
+        &self,
+        rel_path: &str,
+        max_bytes: u64,
+        buf: &mut StreamBuffer,
+    ) -> DesignResult<Option<FileDigest>> {
+        let Some((fd, st)) = self.open_live_file_if_exists(rel_path)? else {
+            return Ok(None);
         };
-        let st = fstat(&fd).map_err(io_err)?;
-        if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
-            return Err(path_outside(rel_path, "target is not a regular file"));
-        }
-        if let Ok(size) = u64::try_from(st.st_size)
-            && size > max_bytes
-        {
-            return Err(DesignError::LimitExceeded {
-                limit: "MAX_PROJECT_TOTAL_BYTES",
-                actual: size,
-                max: max_bytes,
-            });
-        }
         let mtime_nanos = i128::from(st.st_mtime) * 1_000_000_000 + i128::from(st.st_mtime_nsec);
-        let mut file = std::fs::File::from(fd);
-        let mut hasher = Sha256::new();
-        let mut chunk = vec![0_u8; STREAM_BUF_LEN];
-        let mut bytes = Vec::new();
-        loop {
-            let to_read = max_bytes
-                .saturating_sub(bytes.len() as u64)
-                .saturating_add(1)
-                .min(chunk.len() as u64) as usize;
-            let read_n = match file.read(&mut chunk[..to_read]) {
-                Ok(n) => n,
-                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(err) => return Err(DesignError::Io(err)),
-            };
-            if read_n == 0 {
-                break;
-            }
-            let next_len = (bytes.len() as u64).saturating_add(read_n as u64);
-            if next_len > max_bytes {
-                return Err(DesignError::LimitExceeded {
-                    limit: "MAX_PROJECT_TOTAL_BYTES",
-                    actual: next_len,
-                    max: max_bytes,
-                });
-            }
-            let slice = &chunk[..read_n];
-            hasher.update(slice);
-            bytes.extend_from_slice(slice);
-        }
-        let sha256 = hex::encode(hasher.finalize());
-        let live_digest = FileDigest {
-            len: bytes.len() as u64,
+        let digest = stream_sha256_fd_with_limit(fd, &st, max_bytes, buf)?;
+        Ok(Some(FileDigest {
+            len: digest.len,
             mtime_nanos,
-            sha256: sha256.clone(),
-        };
-        let precondition = FilePrecondition::from_digest(&live_digest);
-        Ok(Some(LiveFileSnapshot {
-            bytes,
-            precondition,
-            sha256,
+            sha256: digest.sha256,
         }))
     }
 
-    fn read_live_file_snapshot_under_budget(
+    fn digest_live_file_under_budget(
         &self,
         rel_path: &str,
         total_live_bytes: &mut u64,
         max_bytes: u64,
-    ) -> DesignResult<Option<LiveFileSnapshot>> {
-        let remaining = max_bytes.saturating_sub(*total_live_bytes);
-        let live = match self.read_live_file_snapshot_if_exists_with_limit(rel_path, remaining) {
-            Ok(Some(live)) => live,
-            Ok(None) => return Ok(None),
-            Err(DesignError::LimitExceeded { actual, .. }) => {
-                return Err(DesignError::LimitExceeded {
-                    limit: "MAX_PROJECT_TOTAL_BYTES",
-                    actual: total_live_bytes.saturating_add(actual),
-                    max: max_bytes,
-                });
-            }
-            Err(err) => return Err(err),
-        };
-        *total_live_bytes = total_live_bytes.saturating_add(live.bytes.len() as u64);
-        if *total_live_bytes > max_bytes {
-            return Err(DesignError::LimitExceeded {
-                limit: "MAX_PROJECT_TOTAL_BYTES",
-                actual: *total_live_bytes,
-                max: max_bytes,
-            });
+        buf: &mut StreamBuffer,
+    ) -> DesignResult<Option<FileDigest>> {
+        if is_streamed_asset_path(rel_path) {
+            return self.digest_live_file_if_exists(
+                rel_path,
+                HARD_MAX_PROJECT_TOTAL_BYTES as u64,
+                buf,
+            );
         }
-        Ok(Some(live))
+        let remaining = max_bytes.saturating_sub(*total_live_bytes);
+        match self.digest_live_file_if_exists(rel_path, remaining, buf) {
+            Ok(Some(live)) => {
+                *total_live_bytes = total_live_bytes.saturating_add(live.len);
+                Ok(Some(live))
+            }
+            Err(DesignError::LimitExceeded { actual, .. }) => Err(total_bytes_exceeded(
+                total_live_bytes.saturating_add(actual),
+                max_bytes,
+            )),
+            other => other,
+        }
     }
 
     pub(super) fn revalidate_manifest_precondition(
         &self,
         precond: &FilePrecondition,
         limits: &DesignLimits,
+        buf: &mut StreamBuffer,
     ) -> DesignResult<()> {
         match precond {
             FilePrecondition::Absent => {
@@ -363,9 +428,7 @@ impl TxManager {
                 sha256,
             } => {
                 let max_bytes = limits.max_source_bytes.min(HARD_MAX_SOURCE_BYTES) as u64;
-                let live = match self
-                    .read_live_file_snapshot_if_exists_with_limit(MANIFEST_FILE, max_bytes)
-                {
+                let live = match self.digest_live_file_if_exists(MANIFEST_FILE, max_bytes, buf) {
                     Ok(Some(live)) => live,
                     Ok(None) => {
                         return Err(DesignError::Merge(format!(
@@ -381,7 +444,7 @@ impl TxManager {
                 };
                 verify_existing_precondition(
                     MANIFEST_FILE,
-                    &live.precondition,
+                    &live,
                     *mtime_secs,
                     *mtime_nanos,
                     sha256,
@@ -390,11 +453,12 @@ impl TxManager {
         }
     }
 
-    pub(super) fn validate_and_prepare_ops_with_limit(
+    pub(super) fn validate_and_prepare_ops_with_limit<'a>(
         &self,
-        plan: &EditPlan,
+        plan: &'a EditPlan,
         limits: &DesignLimits,
-    ) -> DesignResult<PreparedPlan> {
+        buf: &mut StreamBuffer,
+    ) -> DesignResult<PreparedPlan<'a>> {
         let max_files = limits.max_project_files.clamp(1, HARD_MAX_PROJECT_FILES);
         if plan.writes.len() > max_files {
             return Err(DesignError::LimitExceeded {
@@ -407,27 +471,21 @@ impl TxManager {
             (limits.max_project_total_bytes as u64).min(HARD_MAX_PROJECT_TOTAL_BYTES as u64);
         let mut total_plan_bytes = 0u64;
         for write in &plan.writes {
-            if write.stream_source.is_some() {
-                return Err(DesignError::UnsupportedFeature(format!(
-                    "streamed contents for planned write `{}` cannot be committed",
-                    write.rel_path
-                )));
+            check_stream_source(write)?;
+            let write_len = write.planned_len();
+            if is_streamed_asset_path(&write.rel_path) {
+                let max_asset_bytes = HARD_MAX_PROJECT_TOTAL_BYTES as u64;
+                if write_len > max_asset_bytes {
+                    return Err(total_bytes_exceeded(write_len, max_asset_bytes));
+                }
+                continue;
             }
-            let write_len = write.contents.len() as u64;
             if write_len > max_bytes {
-                return Err(DesignError::LimitExceeded {
-                    limit: "MAX_PROJECT_TOTAL_BYTES",
-                    actual: write_len,
-                    max: max_bytes,
-                });
+                return Err(total_bytes_exceeded(write_len, max_bytes));
             }
             total_plan_bytes = total_plan_bytes.saturating_add(write_len);
             if total_plan_bytes > max_bytes {
-                return Err(DesignError::LimitExceeded {
-                    limit: "MAX_PROJECT_TOTAL_BYTES",
-                    actual: total_plan_bytes,
-                    max: max_bytes,
-                });
+                return Err(total_bytes_exceeded(total_plan_bytes, max_bytes));
             }
         }
 
@@ -446,13 +504,14 @@ impl TxManager {
                     write.rel_path
                 )));
             }
+            let staged = StagedContent::of(write);
+            let post_sha256 = staged.sha256();
             match &write.precondition {
                 FilePrecondition::Absent => {
                     self.ensure_live_file_absent(
                         &write.rel_path,
                         "expected absent, found existing file",
                     )?;
-                    let post_sha256 = sha256_hex(&write.contents);
                     let idx = ops.len();
                     ops.push(PreparedOp {
                         op: TxManifestOp {
@@ -462,8 +521,8 @@ impl TxManager {
                             pre_sha256: None,
                             post_sha256: Some(post_sha256),
                         },
-                        backup_bytes: None,
-                        staged_bytes: Some(write.contents.clone()),
+                        backup_len: None,
+                        staged: Some(staged),
                     });
                     applied_writes += 1;
                 }
@@ -472,10 +531,11 @@ impl TxManager {
                     mtime_nanos,
                     sha256,
                 } => {
-                    let Some(live) = self.read_live_file_snapshot_under_budget(
+                    let Some(live) = self.digest_live_file_under_budget(
                         &write.rel_path,
                         &mut total_live_bytes,
                         max_bytes,
+                        buf,
                     )?
                     else {
                         return Err(DesignError::Merge(format!(
@@ -485,13 +545,12 @@ impl TxManager {
                     };
                     verify_existing_precondition(
                         &write.rel_path,
-                        &live.precondition,
+                        &live,
                         *mtime_secs,
                         *mtime_nanos,
                         sha256,
                     )?;
-                    let post_sha256 = sha256_hex(&write.contents);
-                    if live.sha256 == post_sha256 {
+                    if live.sha256 == post_sha256 && live.len == write.planned_len() {
                         elided_noops += 1;
                         continue;
                     }
@@ -504,8 +563,8 @@ impl TxManager {
                             pre_sha256: Some(live.sha256),
                             post_sha256: Some(post_sha256),
                         },
-                        backup_bytes: Some(live.bytes),
-                        staged_bytes: Some(write.contents.clone()),
+                        backup_len: Some(live.len),
+                        staged: Some(staged),
                     });
                     applied_writes += 1;
                 }
@@ -533,10 +592,11 @@ impl TxManager {
                     mtime_nanos,
                     sha256,
                 } => {
-                    let Some(live) = self.read_live_file_snapshot_under_budget(
+                    let Some(live) = self.digest_live_file_under_budget(
                         &delete.rel_path,
                         &mut total_live_bytes,
                         max_bytes,
+                        buf,
                     )?
                     else {
                         return Err(DesignError::Merge(format!(
@@ -546,7 +606,7 @@ impl TxManager {
                     };
                     verify_existing_precondition(
                         &delete.rel_path,
-                        &live.precondition,
+                        &live,
                         *mtime_secs,
                         *mtime_nanos,
                         sha256,
@@ -560,8 +620,8 @@ impl TxManager {
                             pre_sha256: Some(live.sha256),
                             post_sha256: None,
                         },
-                        backup_bytes: Some(live.bytes),
-                        staged_bytes: None,
+                        backup_len: Some(live.len),
+                        staged: None,
                     });
                     applied_deletes += 1;
                 }
@@ -581,7 +641,8 @@ impl TxManager {
 mod tests {
     use super::*;
     use crate::fs::{JailedFs, WorkspaceFs};
-    use crate::ir::{PlannedFileDelete, PlannedFileWrite, PlannedStreamSource};
+    use crate::ir::PlannedFileDelete;
+    use crate::limits::RequestMemoryBudget;
     use tempfile::TempDir;
 
     fn precond(fs: &JailedFs, rel: &str) -> FilePrecondition {
@@ -602,6 +663,7 @@ mod tests {
             max_project_total_bytes: 100,
             ..DesignLimits::default()
         };
+        let mut buf = StreamBuffer::reserve(&RequestMemoryBudget::default()).expect("buffer");
 
         // 60 + 40 + 0 == 100 succeeds even when the final file sees remaining == 0.
         let exact_plan = EditPlan {
@@ -626,7 +688,7 @@ mod tests {
             }],
         };
         let prepared = tx
-            .validate_and_prepare_ops_with_limit(&exact_plan, &limits)
+            .validate_and_prepare_ops_with_limit(&exact_plan, &limits, &mut buf)
             .expect("exact 100-byte cumulative live backup with 0-byte delete must succeed");
         assert_eq!(prepared.ops.len(), 3);
 
@@ -640,7 +702,7 @@ mod tests {
             }],
         };
         let err = tx
-            .validate_and_prepare_ops_with_limit(&over_delete_plan, &limits)
+            .validate_and_prepare_ops_with_limit(&over_delete_plan, &limits, &mut buf)
             .err()
             .expect("cumulative live bytes across writes+deletes must fail");
         assert!(
@@ -676,7 +738,7 @@ mod tests {
             deletes: Vec::new(),
         };
         let err = tx
-            .validate_and_prepare_ops_with_limit(&over_writes_plan, &limits)
+            .validate_and_prepare_ops_with_limit(&over_writes_plan, &limits, &mut buf)
             .err()
             .expect("cumulative live bytes across two writes must fail");
         assert!(
@@ -690,34 +752,6 @@ mod tests {
             ),
             "unexpected error: {err:?}"
         );
-    }
-
-    #[test]
-    fn streamed_write_is_rejected_without_creating_the_target() {
-        let dir = TempDir::new().expect("tempdir");
-        let tx = TxManager::new(dir.path()).expect("tx manager");
-        let plan = EditPlan {
-            description: "streamed write".to_owned(),
-            writes: vec![PlannedFileWrite {
-                rel_path: "streamed.bin".to_owned(),
-                contents: Vec::new(),
-                precondition: FilePrecondition::Absent,
-                stream_source: Some(PlannedStreamSource {
-                    sha256: sha256_hex(b"streamed"),
-                    byte_len: 8,
-                    source: None,
-                }),
-            }],
-            deletes: Vec::new(),
-        };
-        let err = tx
-            .commit_edit_plan(&plan)
-            .expect_err("streamed write must be rejected");
-        assert!(
-            matches!(&err, DesignError::UnsupportedFeature(msg) if msg.contains("streamed.bin")),
-            "unexpected error: {err:?}"
-        );
-        assert!(!dir.path().join("streamed.bin").exists());
     }
 
     fn write_sparse_oversized(path: &std::path::Path) -> u64 {

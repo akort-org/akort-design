@@ -23,6 +23,7 @@ use crate::linker::{
     load_project_graph_with_limits, parse_manifest_toml, sha256_hex,
 };
 
+use super::cache::artifact_bytes_len;
 use super::{CompileFigOptions, DIGEST_IGNORE_DIRS, DesignEngine, LoadedDocAndPng, RenderRequest};
 
 /// Mirrors `assets::store::ALLOWED_EXTENSIONS`, which is private to that module.
@@ -240,15 +241,10 @@ impl DesignEngine {
         let eff_budget = Self::effective_budget(Some(budget), limits);
         let section = self.open_fig_section(file, limits)?;
         let digest = section.digest()?;
-        let bytes_len = usize::try_from(digest.len).map_err(|_| DesignError::LimitExceeded {
-            limit: "MAX_FIG_CONTAINER_BYTES",
-            actual: digest.len,
-            max: usize::MAX as u64,
-        })?;
         let artifact = CompiledFigArtifact {
             path: file.to_owned(),
             sha256: digest.sha256,
-            bytes_len,
+            bytes_len: artifact_bytes_len(digest.len)?,
             cache_hit: false,
         };
         let (doc, assets) = import_fig_source_with_budget_and_limits(
@@ -283,6 +279,7 @@ impl DesignEngine {
             Some(peeked.manifest_sha256.as_deref()),
         )?;
         Self::verify_graph_digests_with_peeked(&graph, &existing_digests, peeked)?;
+        drop(existing_digests);
         link_project_with_limits(graph, &peeked.effective_limits)
     }
 
@@ -470,8 +467,7 @@ impl DesignEngine {
         let limits = &peeked.effective_limits;
         let eff_budget = Self::effective_budget(Some(budget), limits);
         if is_fig_path(file) {
-            let existing_digests = self.collect_workspace_digests_with_limits(limits)?;
-            Self::verify_manifest_digest_against_peeked(&existing_digests, peeked)?;
+            drop(self.collect_and_verify_workspace_digests(peeked)?);
             let section = self.open_fig_section(file, limits)?;
             let (doc, assets) = import_fig_source_with_budget_and_limits(
                 FigImportSource::File(&section),

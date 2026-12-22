@@ -4,12 +4,21 @@ mod render_watch;
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write as _;
 use std::path::Path;
+
+#[cfg(unix)]
+use rustix::fs::{Mode, OFlags};
+#[cfg(unix)]
+use rustix::io::retry_on_intr;
+use sha2::{Digest as _, Sha256};
 
 use akort_design::assets::ValidationMode;
 use akort_design::engine::{CommitReport, DesignEngine, MatrixSweepOptions};
 use akort_design::error::{DesignError, DesignResult};
-use akort_design::ir::{ThemeOverlay, ViewportSpec};
+use akort_design::fs::{FileSection, JailedFs};
+use akort_design::ir::{CompiledFigArtifact, ThemeOverlay, ViewportSpec};
+use akort_design::limits::DesignLimits;
 use akort_design::lint::{LintConfig, LintPreset};
 use akort_design::variables::TokenExportFormat;
 
@@ -21,6 +30,8 @@ use json_out::{
     BuildJsonOutput, CheckJsonOutput, ExtractJsonOutput, FmtCheckJsonOutput, FmtWriteJsonOutput,
     LintFixJsonOutput, TokensFileJsonOutput, TokensInlineJsonOutput,
 };
+
+const COPY_CHUNK_BYTES: usize = 64 * 1024;
 
 pub fn dispatch(cmd: &ParsedCmd) -> DesignResult<u8> {
     match cmd.name {
@@ -82,13 +93,9 @@ fn run_build(cmd: &ParsedCmd) -> DesignResult<u8> {
             fs::create_dir_all(dir)?;
             for (i, c) in sweep.cells.iter().enumerate() {
                 if let Some(art) = &c.artifact {
-                    let b = engine.read_workspace_bytes_with_limits(
-                        &art.path,
-                        &effective,
-                        effective.max_fig_input_bytes,
-                    )?;
                     let slug = cell_slug(i, &c.active_modes, c.viewport.as_ref());
-                    write_file_atomic(&Path::new(dir).join(format!("{slug}.fig")), &b)?;
+                    let dest = Path::new(dir).join(format!("{slug}.fig"));
+                    export_artifact(&engine, art, &effective, &dest)?;
                 }
             }
         }
@@ -102,12 +109,7 @@ fn run_build(cmd: &ParsedCmd) -> DesignResult<u8> {
     let art = engine.compile_to_fig(&rel, ov.as_ref(), vp.as_ref())?;
     if let Some(p) = out {
         let effective = engine.peek_effective_limits()?;
-        let b = engine.read_workspace_bytes_with_limits(
-            &art.path,
-            &effective,
-            effective.max_fig_input_bytes,
-        )?;
-        write_file_atomic(Path::new(p), &b)?;
+        export_artifact(&engine, &art, &effective, Path::new(p))?;
     }
     if cmd.json {
         print_json(&BuildJsonOutput {
@@ -128,6 +130,66 @@ fn run_build(cmd: &ParsedCmd) -> DesignResult<u8> {
         );
     }
     Ok(0)
+}
+
+/// Streaming counterpart of `write_file_atomic` for a cached `.fig`.
+fn export_artifact(
+    engine: &DesignEngine,
+    art: &CompiledFigArtifact,
+    limits: &DesignLimits,
+    dest: &Path,
+) -> DesignResult<()> {
+    let section = engine.open_fig_section(&art.path, limits)?;
+    let name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| invalid_param(format!("invalid target file path `{}`", dest.display())))?;
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    open_output_dir(parent)?
+        .write_atomic_stream(name, &mut |file| copy_verified(&section, &art.sha256, file))
+        .map_err(|err| match err {
+            DesignError::PathOutsideRoot { reason, .. } => {
+                invalid_param(format!("cannot write `{}`: {reason}", dest.display()))
+            }
+            other => other,
+        })
+}
+
+#[cfg(unix)]
+fn open_output_dir(dir: &Path) -> DesignResult<JailedFs> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let fd = retry_on_intr(|| rustix::fs::open(dir, flags, Mode::empty()))
+        .map_err(|err| DesignError::Io(err.into()))?;
+    JailedFs::from_dir_fd(fd, dir.display().to_string())
+}
+
+#[cfg(not(unix))]
+fn open_output_dir(_dir: &Path) -> DesignResult<JailedFs> {
+    Err(DesignError::UnsupportedPlatformJail)
+}
+
+fn copy_verified(section: &FileSection, sha256: &str, out: &mut fs::File) -> DesignResult<()> {
+    let mut hasher = Sha256::new();
+    let mut chunk = vec![0u8; COPY_CHUNK_BYTES];
+    let mut offset = 0u64;
+    while offset < section.len() {
+        let want = (section.len() - offset).min(COPY_CHUNK_BYTES as u64) as usize;
+        section.read_exact_at(offset, &mut chunk[..want])?;
+        hasher.update(&chunk[..want]);
+        out.write_all(&chunk[..want])?;
+        offset += want as u64;
+    }
+    if hex::encode(hasher.finalize()) != sha256 {
+        return Err(DesignError::Merge(format!(
+            "compiled file `{}` changed after it was built",
+            section.label()
+        )));
+    }
+    Ok(())
 }
 
 fn run_sync_back(cmd: &ParsedCmd) -> DesignResult<u8> {

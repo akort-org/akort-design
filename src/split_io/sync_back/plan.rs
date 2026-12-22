@@ -7,9 +7,9 @@ use crate::ir::{
     ParseMode, ParsedModule, PlannedFileDelete, PlannedFileWrite, SplitProject, UseDecl,
     VariableCollection,
 };
-use crate::limits::{DesignLimits, MAX_IMAGE_ENCODED_BYTES};
-use crate::linker::{sha256_hex, strip_collection_prefix};
-use crate::split_io::split_import::{resolve_canonical_asset_sha256, sanitized_asset_ext};
+use crate::limits::{DesignLimits, RequestMemoryBudget, ReservationHandle};
+use crate::linker::strip_collection_prefix;
+use crate::split_io::split_import::{BudgetedEditPlan, SeenAssets, resolve_store_assets};
 use crate::split_io::{
     check_source_size_with_limit, precondition_for, require_existing_precondition,
     serialize_sync_back_fig_envelope_sidecar,
@@ -26,6 +26,7 @@ pub(super) struct SyncBackPlanState<'a> {
     pub new_page_paths: Vec<String>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build_sync_back_edit_plan(
     edited_doc: &AkDesignDocument,
     project: &SplitProject,
@@ -34,7 +35,8 @@ pub(super) fn build_sync_back_edit_plan(
     formatter: &dyn DesignFormatter,
     state: SyncBackPlanState<'_>,
     limits: &DesignLimits,
-) -> DesignResult<EditPlan> {
+    budget: &RequestMemoryBudget,
+) -> DesignResult<BudgetedEditPlan> {
     let SyncBackPlanState {
         updated_modules,
         existing_module_paths,
@@ -52,6 +54,7 @@ pub(super) fn build_sync_back_edit_plan(
     }
 
     let mut writes = Vec::new();
+    let mut guard = ReservationHandle::empty();
     for (rel_path, module) in updated_modules {
         if project.modules.get(rel_path) == Some(module) {
             continue;
@@ -96,6 +99,7 @@ pub(super) fn build_sync_back_edit_plan(
         } else {
             FilePrecondition::Absent
         };
+        guard.push(budget.try_reserve(formatted.capacity())?);
         writes.push(PlannedFileWrite {
             rel_path: rel_path.clone(),
             contents: formatted.into_bytes(),
@@ -142,6 +146,7 @@ pub(super) fn build_sync_back_edit_plan(
             limits.max_source_bytes,
             "MAX_SOURCE_BYTES",
         )?;
+        guard.push(budget.try_reserve(manifest_toml.capacity())?);
         writes.push(PlannedFileWrite {
             rel_path: "akdesign.toml".to_owned(),
             contents: manifest_toml.into_bytes(),
@@ -150,13 +155,16 @@ pub(super) fn build_sync_back_edit_plan(
         });
     }
 
-    if let Some(sidecar_bytes) = serialize_sync_back_fig_envelope_sidecar(edited_doc, project)? {
+    if let Some((sidecar_bytes, sidecar_reservation)) =
+        serialize_sync_back_fig_envelope_sidecar(edited_doc, project, budget)?
+    {
         let sidecar_rel = "preservation/fig-envelope.json";
         let precondition = if project.preservation.is_some() {
             require_existing_precondition(sidecar_rel, existing_digests)?
         } else {
             precondition_for(sidecar_rel, existing_digests)
         };
+        guard.push(sidecar_reservation);
         writes.push(PlannedFileWrite {
             rel_path: sidecar_rel.to_owned(),
             contents: sidecar_bytes,
@@ -166,68 +174,50 @@ pub(super) fn build_sync_back_edit_plan(
     }
 
     if let Some(store) = incoming_assets {
-        store.require_materialized("sync-back asset planning")?;
         let preserved_ref = edited_doc
             .preserved
             .as_deref()
             .or(project.preservation.as_deref());
-        let mut planned_assets: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-        for (key, bytes) in &store.blobs {
-            if bytes.len() > MAX_IMAGE_ENCODED_BYTES {
-                return Err(DesignError::LimitExceeded {
-                    limit: "MAX_IMAGE_ENCODED_BYTES",
-                    actual: bytes.len() as u64,
-                    max: MAX_IMAGE_ENCODED_BYTES as u64,
-                });
-            }
-            let meta = store.meta.get(key);
-            let canonical_sha = resolve_canonical_asset_sha256(key, bytes, meta, preserved_ref)?;
-            let ext = sanitized_asset_ext(meta);
-            let rel_path = format!("assets/{canonical_sha}.{ext}");
-            let content_sha = sha256_hex(bytes);
-
-            if project.assets.get(&canonical_sha) == Some(bytes.as_slice())
-                || project.assets.get(key) == Some(bytes.as_slice())
-            {
+        let mut planned_assets = SeenAssets::default();
+        for asset in resolve_store_assets(store, preserved_ref, budget) {
+            let asset = asset?;
+            if asset.is_stored_in(&project.assets) {
                 continue;
             }
-            if let Some(existing) = existing_digests.get(&rel_path) {
-                if existing.sha256 == canonical_sha || existing.sha256 == content_sha {
+            if let Some(existing) = existing_digests.get(&asset.rel_path) {
+                if asset.matches_digest(&existing.sha256) {
                     continue;
                 }
                 return Err(DesignError::Validation(format!(
-                    "incoming asset `{rel_path}` conflicts with existing file digest `{}`",
-                    existing.sha256
+                    "incoming asset `{}` conflicts with existing file digest `{}`",
+                    asset.rel_path, existing.sha256
                 )));
             }
-            if let Some(prev) = planned_assets.get(&rel_path) {
-                if prev != bytes {
-                    return Err(DesignError::Validation(format!(
-                        "conflicting incoming assets map to `{rel_path}`"
-                    )));
-                }
+            if planned_assets.is_duplicate(&asset, "conflicting incoming assets map to")? {
                 continue;
             }
-            planned_assets.insert(rel_path.clone(), bytes.clone());
-            writes.push(PlannedFileWrite {
-                rel_path,
-                contents: bytes.clone(),
-                precondition: FilePrecondition::Absent,
-                stream_source: None,
-            });
+            writes.push(asset.into_planned_write(
+                FilePrecondition::Absent,
+                limits,
+                budget,
+                &mut guard,
+            )?);
         }
     }
 
     writes.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
     deletes.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
 
-    Ok(EditPlan {
-        description: format!(
-            "sync back edits into split project `{}`",
-            project.manifest.name
-        ),
-        writes,
-        deletes,
+    Ok(BudgetedEditPlan {
+        plan: EditPlan {
+            description: format!(
+                "sync back edits into split project `{}`",
+                project.manifest.name
+            ),
+            writes,
+            deletes,
+        },
+        guard,
     })
 }
 

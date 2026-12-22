@@ -8,6 +8,7 @@ use crate::ir::{
 };
 use crate::limits::DesignLimits;
 
+use super::inherit::{ComponentChange, adopt_stroke_geometry};
 use super::inherit_component_properties;
 use super::query::{
     OverrideFlags, ScopedOverride, apply_matching_overrides, build_nested_overrides,
@@ -493,6 +494,29 @@ impl<'a> ExpandCtx<'a> {
         Ok(())
     }
 
+    /// The component `inst` shows where it is defined, before any outer swap.
+    fn definition_component(&mut self, inst: &NodeRecord) -> DesignResult<Option<&'a NodeRecord>> {
+        let Some(comp_ref) = &inst.component_id else {
+            return Ok(None);
+        };
+        let Some(target) = self.doc.nodes.get(comp_ref) else {
+            self.diagnostics.push(CapabilityDiagnostic {
+                code: "SwappedComponentMissing".to_owned(),
+                node_id: Some(inst.id.as_str().to_owned()),
+                message: format!(
+                    "instance `{}` replaces missing component `{comp_ref}`, so its fixed size is kept as an explicit resize",
+                    inst.id
+                ),
+            });
+            return Ok(None);
+        };
+        if target.kind != NodeKind::ComponentSet {
+            return Ok(Some(target));
+        }
+        let own = build_nested_overrides(&inst.instance_overrides, &[], "", "", "", "");
+        select_component_variant(self.doc, target, &own, Some(&inst.id), None).map(Some)
+    }
+
     fn start_instance_node(
         &mut self,
         input: InstanceExpandInput<'a>,
@@ -584,21 +608,24 @@ impl<'a> ExpandCtx<'a> {
             && !effective_inst.strokes.is_empty()
             && !resolved_comp.strokes.is_empty()
         {
-            let fallback = resolved_comp.strokes.last().cloned().unwrap_or_default();
-            for (i, stroke) in effective_inst.strokes.iter_mut().enumerate() {
-                let geom = resolved_comp.strokes.get(i).unwrap_or(&fallback);
-                stroke.weight = geom.weight;
-                stroke.align = geom.align;
-                stroke.cap = geom.cap;
-                stroke.join = geom.join;
-                stroke.miter_limit = geom.miter_limit;
-                stroke.dash_pattern = geom.dash_pattern.clone();
-            }
+            adopt_stroke_geometry(&mut effective_inst.strokes, &resolved_comp.strokes);
         }
+        let change = if input.comp_swapped {
+            ComponentChange::Swapped(self.definition_component(input.inst_node)?)
+        } else if target_node.kind == NodeKind::ComponentSet
+            && combined_overrides.len() > local_overrides_slice.len()
+        {
+            // Only an override from outside the instance can select another variant.
+            self.definition_component(input.inst_node)?
+                .filter(|own| own.id != resolved_comp.id)
+                .map_or(ComponentChange::None, ComponentChange::Variant)
+        } else {
+            ComponentChange::None
+        };
         inherit_component_properties(
             &mut effective_inst,
             resolved_comp,
-            input.comp_swapped,
+            change,
             input.override_flags,
         );
 

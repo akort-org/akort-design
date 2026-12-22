@@ -10,6 +10,10 @@ use crate::kiwi::schema_table::{KiwiSchema, KiwiValue};
 use crate::kiwi::stream::WireStoreReader;
 use crate::limits::{DesignLimits, MemoryReservation, RequestMemoryBudget};
 
+mod container_flow;
+
+use container_flow::{ContainerFlow, InstanceChildFlows, flow_of};
+
 use super::blob_table::{
     BlobBytesLookup, BlobTable, GuidAllocator, apply_preserved_unmodeled,
     apply_raw_unmodeled_fields,
@@ -300,7 +304,7 @@ fn emit_matched_raw(
 fn export_node_layout_and_shapes(
     nc: &mut BTreeMap<String, KiwiValue>,
     step: &NodeStep<'_>,
-    parent_node: Option<&NodeRecord>,
+    container: ContainerFlow,
     raw_nc: Option<&KiwiValue>,
     ctx: &NodeExportCtx<'_>,
     state: &mut NodeExportState<'_, '_, '_>,
@@ -399,16 +403,15 @@ fn export_node_layout_and_shapes(
     if node.layout_positioning_absolute {
         ins(nc, "stackPositioning", en("ABSOLUTE"));
     }
-    let pal = parent_node.and_then(|pn| pn.auto_layout.as_ref());
     let (h_fill, v_fill) = (
         node.layout_sizing_h == SizingMode::Fill,
         node.layout_sizing_v == SizingMode::Fill,
     );
-    let (fill_p, fill_c) = pal.map_or((false, false), |a| match a.mode {
-        LayoutMode::Horizontal => (h_fill, v_fill),
-        LayoutMode::Vertical => (v_fill, h_fill),
+    let (fill_p, fill_c) = match container {
+        Some((LayoutMode::Horizontal, _)) => (h_fill, v_fill),
+        Some((LayoutMode::Vertical, _)) => (v_fill, h_fill),
         _ => (false, false),
-    });
+    };
     let grow = if node.layout_grow > 0.0 {
         node.layout_grow
     } else {
@@ -418,10 +421,13 @@ fn export_node_layout_and_shapes(
         ins(nc, "stackChildPrimaryGrow", fl(grow));
     }
     let stretches = !node.layout_positioning_absolute
-        && pal.is_some_and(|a| {
-            a.align_items == Align::Stretch
-                && matches!(a.mode, LayoutMode::Horizontal | LayoutMode::Vertical)
-        });
+        && matches!(
+            container,
+            Some((
+                LayoutMode::Horizontal | LayoutMode::Vertical,
+                Align::Stretch
+            ))
+        );
     if let Some(a) = node.align_self {
         ins(
             nc,
@@ -599,6 +605,7 @@ fn export_one_node(
     stack: &mut Vec<ExportStackItem>,
     c: &NodeExportCtx<'_>,
     s: &mut NodeExportState<'_, '_, '_>,
+    flows: &mut InstanceChildFlows,
 ) -> DesignResult<()> {
     let (doc, preserved, schema, budget) = (c.doc, c.preserved, c.schema, c.budget);
     if !s.emitted_nodes.insert(item.nid.clone()) {
@@ -625,15 +632,16 @@ fn export_one_node(
         .parent_node_id
         .as_ref()
         .and_then(|pid| doc.nodes.get(pid));
-    let parent_stack_mode =
-        parent_node
-            .and_then(|p| p.auto_layout.as_ref())
-            .and_then(|al| match al.mode {
-                LayoutMode::Horizontal => Some("HORIZONTAL"),
-                LayoutMode::Vertical => Some("VERTICAL"),
-                LayoutMode::Grid => Some("GRID"),
-                LayoutMode::None => None,
-            });
+    // Mirrors import, which knows no stack axis for an instance's children.
+    let parent_stack_mode = parent_node
+        .filter(|p| p.kind != NodeKind::Instance)
+        .and_then(|p| p.auto_layout.as_ref())
+        .and_then(|al| match al.mode {
+            LayoutMode::Horizontal => Some("HORIZONTAL"),
+            LayoutMode::Vertical => Some("VERTICAL"),
+            LayoutMode::Grid => Some("GRID"),
+            LayoutMode::None => None,
+        });
     let grid_stable = item.parent_node_id.as_ref().is_none_or(|pid| {
         s.grid_col_track_guids.get(pid).map(Vec::as_slice)
             == c.raw_grid_parent_col_guids
@@ -671,7 +679,9 @@ fn export_one_node(
         .and_then(|(r, _)| r.field("transform").and_then(matrix_from_kiwi))
         .or_else(|| saved_geom.map(|sg| sg.transform));
     let text_shaping_ok = node.text.is_some()
-        && parent_stack_mode.is_none()
+        && parent_node
+            .and_then(flow_of)
+            .is_none_or(|(mode, _)| mode == LayoutMode::None)
         && raw_pair.as_ref().is_some_and(|(r, _)| {
             text_shaping_matches_raw_nc(node, r, schema, c.var_guid_to_token, c.wire_to_sha256)
         });
@@ -810,7 +820,8 @@ fn export_one_node(
             }
         }
     }
-    export_node_layout_and_shapes(&mut nc, &step, parent_node, raw_ref, c, s);
+    let container = flows.resolve(doc, &item.nid, parent_node, c.limits)?;
+    export_node_layout_and_shapes(&mut nc, &step, container, raw_ref, c, s);
     if let Some(vd) = &node.vector {
         export_node_vector_geometry(&mut nc, node, vd, raw_ref, (out_w, out_h), budget, s.blobs)?;
     }
@@ -899,8 +910,9 @@ pub(super) fn export_page_subtree_nodes(
     ctx: &NodeExportCtx<'_>,
     state: &mut NodeExportState<'_, '_, '_>,
 ) -> DesignResult<()> {
+    let mut flows = InstanceChildFlows::default();
     while let Some(item) = stack.pop() {
-        export_one_node(item, stack, ctx, state)?;
+        export_one_node(item, stack, ctx, state, &mut flows)?;
     }
     Ok(())
 }

@@ -1,10 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use cosmic_text::skrifa::{
-    FontRef, GlyphId, MetadataProvider, Tag,
-    instance::Size as SkrifaSize,
-    outline::{DrawSettings, OutlinePen},
-};
+use cosmic_text::skrifa::{FontRef, outline::OutlinePen};
 use sha2::{Digest, Sha256};
 
 use crate::error::DesignResult;
@@ -14,6 +10,7 @@ use crate::ir::{
 };
 use crate::kiwi::schema_table::{KiwiFieldType, KiwiSchema, KiwiValue, encode_message_with_budget};
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
+use crate::raster::display_list::record_text::EmOutlines;
 
 use super::blob_table::{BlobTable, push_budgeted_vec};
 use super::text::font_name_to_kiwi;
@@ -156,26 +153,18 @@ fn font_meta_entry(spec: &FontSpec, face_opt: Option<&FontFaceData>) -> KiwiValu
 }
 
 fn intern_glyph_outline(
-    font_ref: Option<&FontRef<'_>>,
-    weight: u16,
-    font_size: f32,
+    outlines: Option<&EmOutlines<'_>>,
     glyph_id: u16,
     blobs: &mut BlobTable<'_>,
 ) -> DesignResult<Option<u32>> {
-    let Some(fr) = font_ref else { return Ok(None) };
-    let Some(outline) = fr.outline_glyphs().get(GlyphId::from(glyph_id)) else {
+    let Some(outlines) = outlines else {
         return Ok(None);
     };
-    let loc = fr.axes().location([
-        (Tag::new(b"wght"), f32::from(weight)),
-        (Tag::new(b"opsz"), font_size),
-    ]);
     let mut pen = KiwiGlyphOutlinePen {
         buf: Vec::new(),
         has_drawing_cmd: false,
     };
-    let settings = DrawSettings::unhinted(SkrifaSize::new(1.0), &loc);
-    if outline.draw(settings, &mut pen).is_ok() && pen.has_drawing_cmd && !pen.buf.is_empty() {
+    if outlines.draw(glyph_id, &mut pen) && pen.has_drawing_cmd && !pen.buf.is_empty() {
         Ok(Some(blobs.intern(pen.buf)?))
     } else {
         Ok(None)
@@ -190,7 +179,7 @@ pub(super) fn build_derived_text_from_shaped(
 ) -> DesignResult<KiwiValue> {
     let u16_len = text.content.encode_utf16().count();
     let mut logical_offsets = vec![0.0_f32; u16_len];
-    let mut glyph_cache: BTreeMap<(String, u32, u16, u16), Option<u32>> = BTreeMap::new();
+    let mut glyph_cache: BTreeMap<(String, u32, u16, u32, u16), Option<u32>> = BTreeMap::new();
     let (mut baselines, mut glyphs, mut derived_lines, mut font_meta) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut seen_fonts = BTreeSet::new();
@@ -221,7 +210,9 @@ pub(super) fn build_derived_text_from_shaped(
             let fidx = face
                 .filter(|f| f.face_index != 0)
                 .map_or(run.face_index, |f| f.face_index);
-            let fref = face.and_then(|f| FontRef::from_index(&f.bytes, fidx).ok());
+            let outlines = face
+                .and_then(|f| FontRef::from_index(&f.bytes, fidx).ok())
+                .map(|font| EmOutlines::new(&font, run.font_weight, run.font_size));
 
             let fkey = (
                 run.font_family.clone(),
@@ -251,17 +242,18 @@ pub(super) fn build_derived_text_from_shaped(
                 } else {
                     0.0
                 };
-                let ckey = (run.face_id.clone(), fidx, run.font_weight, g.glyph_id);
+                // The optical size axis makes the outline depend on the font size too.
+                let ckey = (
+                    run.face_id.clone(),
+                    fidx,
+                    run.font_weight,
+                    run.font_size.to_bits(),
+                    g.glyph_id,
+                );
                 let bidx = match glyph_cache.get(&ckey) {
                     Some(&c) => c,
                     None => {
-                        let i = intern_glyph_outline(
-                            fref.as_ref(),
-                            run.font_weight,
-                            run.font_size,
-                            g.glyph_id,
-                            blobs,
-                        )?;
+                        let i = intern_glyph_outline(outlines.as_ref(), g.glyph_id, blobs)?;
                         glyph_cache.insert(ckey, i);
                         i
                     }
@@ -387,5 +379,31 @@ mod tests {
         let (dt_uint, _res) = extract_derived_text_data(schema, &uint_val, &budget)
             .expect("extract uint truncation index derived text data");
         assert_eq!(dt_uint.truncation_start_index, Some(3));
+    }
+    #[test]
+    fn exported_glyph_outlines_keep_font_unit_precision() {
+        let bytes = include_bytes!("../../../assets/fonts/Inter-Regular.ttf");
+        let font = FontRef::new(bytes).expect("Inter");
+        let budget = RequestMemoryBudget::default();
+        let mut blobs = BlobTable::new(None, None, &budget, 16).expect("blob table");
+        let mut intern = |size: f32| {
+            let outlines = EmOutlines::new(&font, 400, size);
+            intern_glyph_outline(Some(&outlines), 36, &mut blobs).expect("intern")
+        };
+        assert_eq!(intern(14.0), intern(14.0));
+        assert_ne!(intern(14.0), intern(32.0), "Inter has an optical size axis");
+
+        let mut pen = KiwiGlyphOutlinePen {
+            buf: Vec::new(),
+            has_drawing_cmd: false,
+        };
+        assert!(EmOutlines::new(&font, 400, 14.0).draw(36, &mut pen));
+        // One command byte precedes the first point.
+        let coord = |at: usize| f32::from_le_bytes(pen.buf[at..at + 4].try_into().expect("f32"));
+        let on_64th = |v: f32| (v * 64.0).fract() == 0.0;
+        assert!(
+            !on_64th(coord(1)) || !on_64th(coord(5)),
+            "rounded to 1/64 em"
+        );
     }
 }

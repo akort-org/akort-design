@@ -7,6 +7,7 @@ use crate::fs::WorkspaceFs as _;
 use crate::ir::{
     AkDesignDocument, AssetStore, CompiledFigArtifact, DiffOptions, ParseMode, PixelDiffReport,
     RenderBackend, ResolvedRenderBackend, ThemeOverlay, ViewportSpec,
+    check_text_fill_color_conflict,
 };
 use crate::kiwi::convert::compile_fig_with_budget_and_limits;
 use crate::limits::{DesignLimits, RequestMemoryBudget};
@@ -16,8 +17,9 @@ use crate::scene::validate_tree_with_limits;
 use crate::vcs::{diff_document_subtrees, diff_documents};
 
 use super::cache::{
-    build_prepared_render_data, cache_rel_path, compute_invalidation_closure,
-    compute_project_cache_key, read_cached_diagnostics, write_cached_diagnostics,
+    BakeContext, bake_document, build_prepared_render_data, cache_rel_path,
+    compute_invalidation_closure, compute_project_cache_key, read_cached_diagnostics,
+    view_covers_roots, with_transient_components, write_cached_diagnostics,
 };
 use super::filter::{resolve_target_node_id, validate_render_request};
 use super::load::{apply_effective_theme_to_doc, is_fig_path};
@@ -453,6 +455,10 @@ impl DesignEngine {
         enforce_budget_ceiling(budget)?;
         let effective_limits = limits.clamped_to_hard_ceilings();
         let effective_budget = Self::effective_budget(Some(budget), &effective_limits);
+        for node in linked.document.nodes.values() {
+            check_text_fill_color_conflict(&linked.document, node)
+                .map_err(DesignError::Validation)?;
+        }
         let fs = self.fs_for_limits(&effective_limits)?;
         let base_cache_key =
             compute_project_cache_key(linked, opts.eff_overlay, opts.theme_sha256, opts.viewport)?;
@@ -497,11 +503,19 @@ impl DesignEngine {
         )?;
         let is_clean_preserved =
             invalidation.is_clean_roundtrip && linked.document.preserved.is_some();
-        let owned_resolved = if is_clean_preserved || opts.precomputed_resolved.is_some() {
+        let (source_doc, transient_roots) = if is_clean_preserved {
+            (Cow::Borrowed(&linked.document), Vec::new())
+        } else {
+            with_transient_components(&linked.document, &invalidation)
+        };
+        let precomputed = opts
+            .precomputed_resolved
+            .filter(|view| view_covers_roots(view, &transient_roots));
+        let owned_resolved = if is_clean_preserved || precomputed.is_some() {
             None
         } else {
             Some(self.resolve_linked_view_with_limits(
-                &linked.document,
+                &source_doc,
                 opts.eff_overlay,
                 opts.viewport,
                 &effective_limits,
@@ -510,23 +524,34 @@ impl DesignEngine {
         let resolved_ref = if is_clean_preserved {
             None
         } else {
-            opts.precomputed_resolved.or(owned_resolved.as_ref())
+            precomputed.or(owned_resolved.as_ref())
         };
 
         let has_active_overrides = opts
             .eff_overlay
             .is_some_and(|ov| !ov.active_modes.is_empty() || !ov.token_overrides.is_empty());
-        let doc_to_compile: Cow<'_, AkDesignDocument> = if !invalidation.is_clean_roundtrip
+        let mut doc_to_compile: Cow<'_, AkDesignDocument> = if !invalidation.is_clean_roundtrip
             && has_active_overrides
             && let Some(resolved) = resolved_ref
             && let Some(active_overlay) = opts.eff_overlay
         {
-            let mut cloned = linked.document.clone();
+            let mut cloned = source_doc.as_ref().clone();
             apply_effective_theme_to_doc(&mut cloned, active_overlay, resolved);
             Cow::Owned(cloned)
         } else {
-            Cow::Borrowed(&linked.document)
+            Cow::Borrowed(source_doc.as_ref())
         };
+
+        let mut bake_diagnostics = Vec::new();
+        if let Some(resolved) = resolved_ref {
+            let ctx = BakeContext {
+                source: source_doc.as_ref(),
+                resolved,
+                invalidation: &invalidation,
+                overlay: opts.eff_overlay,
+            };
+            bake_document(&mut doc_to_compile, &ctx, &mut bake_diagnostics)?;
+        }
 
         let prepared = if is_clean_preserved {
             None
@@ -549,6 +574,7 @@ impl DesignEngine {
         if let Some(prep) = prepared.as_ref() {
             extend_diagnostics_dedup(&mut compile_diagnostics, prep.diagnostics.clone());
         }
+        extend_diagnostics_dedup(&mut compile_diagnostics, bake_diagnostics);
 
         let fig_bytes = compile_fig_with_budget_and_limits(
             doc_to_compile.as_ref(),
@@ -560,6 +586,7 @@ impl DesignEngine {
         drop(prepared);
         drop(asset_store);
         drop(doc_to_compile);
+        drop(source_doc);
         drop(owned_resolved);
 
         if fig_bytes.len() > effective_limits.max_fig_input_bytes {

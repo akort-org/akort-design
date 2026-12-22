@@ -614,12 +614,15 @@ fn import_fig_inner(
         preserved.source_to_wire.insert(node_id.clone(), guid);
 
         let stack_mode = nc.field("stackMode").and_then(KiwiValue::as_str);
-        if let Some(sm) = match stack_mode {
-            Some("HORIZONTAL") => Some("HORIZONTAL"),
-            Some("VERTICAL") => Some("VERTICAL"),
-            Some("GRID") => Some("GRID"),
-            _ => None,
-        } {
+        // An instance's children sit in the component's slots, whose axis the instance does not tell.
+        if ntype != "INSTANCE"
+            && let Some(sm) = match stack_mode {
+                Some("HORIZONTAL") => Some("HORIZONTAL"),
+                Some("VERTICAL") => Some("VERTICAL"),
+                Some("GRID") => Some("GRID"),
+                _ => None,
+            }
+        {
             parent_stack_modes.insert(guid, sm);
         }
         if ntype == "SECTION" {

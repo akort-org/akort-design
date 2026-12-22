@@ -1,15 +1,15 @@
 use cosmic_text::skrifa::{
     FontRef, GlyphId, MetadataProvider, Tag,
-    instance::Size as SkrifaSize,
-    outline::{DrawSettings, OutlinePen},
+    instance::{Location, LocationRef, Size as SkrifaSize},
+    outline::{DrawSettings, OutlineGlyphCollection, OutlinePen},
 };
 use tiny_skia::{PathBuilder, Rect, Transform};
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     AkDesignDocument, BlendMode, ColorRgba, DerivedTextGlyph, FontFaceData, NodeId, NodeKind,
-    NodeRecord, OccurrenceId, PreservedFigData, ResolvedView, ShapedGlyphRun, ShapedText,
-    TextAutoResize, TextData, TextDecoration, TextStyle, Transform2D, VariableValue,
+    NodeRecord, OccurrenceId, PositionedGlyph, PreservedFigData, ResolvedView, ShapedGlyphRun,
+    ShapedText, TextAutoResize, TextData, TextDecoration, TextStyle, Transform2D, VariableValue,
 };
 use crate::raster::transforms::{skia_to_transform2d, transform2d_to_skia};
 use crate::raster::{
@@ -151,6 +151,69 @@ fn push_rect_path(ctx: &mut RecordContext<'_>, rect: Rect) -> DesignResult<PathI
     ctx.dedup_or_push_glyph_path(PathData::from_tiny_skia_path(&PathBuilder::from_rect(rect)))
 }
 
+/// Rounds an unrotated glyph baseline to a whole node-space pixel, as Figma does.
+pub(crate) fn snap_baseline(y: f32) -> f32 {
+    (y + 0.5).floor()
+}
+
+/// Fills one Y-up glyph path placed in node space by `glyph_ts`.
+fn push_placed_glyph(
+    ctx: &mut RecordContext<'_>,
+    draw: &TextDraw<'_>,
+    path: PathId,
+    glyph_ts: Transform,
+    run_color: Option<ColorRgba>,
+    paint: &NodeTextPaint,
+) -> DesignResult<()> {
+    match (run_color, paint) {
+        (Some(color), _) | (None, &NodeTextPaint::Solid(color)) => {
+            let world = transform2d_to_skia(draw.world_ts).pre_concat(glyph_ts);
+            push_solid_fill(ctx, draw, path, skia_to_transform2d(world), color)
+        }
+        // Multi-fill and gradient paints sample node space, so the glyph is baked into it.
+        (None, NodeTextPaint::Fills(_)) => {
+            let baked = glyph_path_data(ctx, path)?
+                .to_tiny_skia_path()
+                .and_then(|p| p.transform(glyph_ts));
+            if let Some(baked) = baked {
+                let baked = ctx.dedup_or_push_glyph_path(PathData::from_tiny_skia_path(&baked))?;
+                push_node_space_path(ctx, draw, baked, None, paint)?;
+            }
+            Ok(())
+        }
+        (None, NodeTextPaint::Hidden) => Ok(()),
+    }
+}
+
+/// Reaches the first neighbour to the right on the same line, else the glyph's own right ink edge.
+fn decoration_span(
+    [x, y]: [f32; 2],
+    neighbours: impl IntoIterator<Item = [f32; 2]>,
+    ink_right: f32,
+) -> f32 {
+    neighbours
+        .into_iter()
+        .find(|[nx, ny]| (ny - y).abs() <= 1e-2 && *nx > x)
+        .map_or(ink_right.max(0.0), |[nx, _]| nx - x)
+}
+
+fn decoration_rect(
+    decoration: TextDecoration,
+    font_size: f32,
+    [x, baseline]: [f32; 2],
+    span: f32,
+) -> Option<Rect> {
+    let y = match decoration {
+        TextDecoration::Underline => baseline + font_size * 0.198_87,
+        TextDecoration::Strikethrough => baseline - font_size * 0.327_42,
+        TextDecoration::None => return None,
+    };
+    if span <= 0.0 {
+        return None;
+    }
+    Rect::from_xywh(x, y, span, (font_size * 0.068_18).max(1.0))
+}
+
 fn record_live_text(
     ctx: &mut RecordContext<'_>,
     draw: &TextDraw<'_>,
@@ -237,7 +300,7 @@ fn record_shaped_text(
     let node = draw.node;
     let (doc, resolved) = (ctx.doc, ctx.resolved);
     let paint = resolve_node_text_paint(ctx, node)?;
-    let mut drew_any_outline = false;
+    let mut glyphs: Vec<(&PositionedGlyph, f32, PathId)> = Vec::new();
 
     for run in &shaped.runs {
         if run.glyphs.is_empty() || run.font_size <= 0.0 {
@@ -257,38 +320,76 @@ fn record_shaped_text(
                 continue;
             }
         };
-
         for (glyph, outline) in run.glyphs.iter().zip(outlines) {
-            let run_style = text.and_then(|t| run_style_for_cluster(t, glyph.cluster as usize));
-            let run_color = text.and_then(|t| run_own_color(doc, resolved, t, run_style));
-            if let Some(path_data) = outline {
-                let path = ctx.dedup_or_push_glyph_path(path_data)?;
-                push_node_space_path(ctx, draw, path, run_color, &paint)?;
-                drew_any_outline = true;
-            }
-
-            let deco = run_style
-                .or_else(|| text.map(|t| &t.default_style))
-                .map_or(TextDecoration::None, |s| s.decoration);
-            if glyph.x_advance <= 0.0 {
-                continue;
-            }
-            let deco_y = match deco {
-                TextDecoration::Underline => glyph.y + (run.font_size * 0.12).max(1.0),
-                TextDecoration::Strikethrough => glyph.y - run.font_size * 0.30,
-                TextDecoration::None => continue,
-            };
-            let thickness = (run.font_size * 0.075).max(1.0);
-            if let Some(rect) = Rect::from_xywh(glyph.x, deco_y, glyph.x_advance, thickness) {
-                let path = push_rect_path(ctx, rect)?;
-                push_node_space_path(ctx, draw, path, run_color, &paint)?;
+            if let Some(outline) = outline {
+                let path = ctx.dedup_or_push_glyph_path(outline)?;
+                glyphs.push((glyph, run.font_size, path));
             }
         }
     }
-    Ok(drew_any_outline)
+
+    for (idx, &(glyph, font_size, path)) in glyphs.iter().enumerate() {
+        let run_style = text.and_then(|t| run_style_for_cluster(t, glyph.cluster as usize));
+        let run_color = text.and_then(|t| run_own_color(doc, resolved, t, run_style));
+        let baseline = snap_baseline(glyph.y);
+        let glyph_ts =
+            Transform::from_translate(glyph.x, baseline).pre_scale(font_size, -font_size);
+        push_placed_glyph(ctx, draw, path, glyph_ts, run_color, &paint)?;
+
+        let decoration = run_style
+            .or_else(|| text.map(|t| &t.default_style))
+            .map_or(TextDecoration::None, |s| s.decoration);
+        // On a right-to-left line the glyph to the right is the previous one.
+        let neighbours = [Some(idx + 1), idx.checked_sub(1)]
+            .into_iter()
+            .filter_map(|i| glyphs.get(i?).map(|(g, ..)| [g.x, g.y]));
+        let ink_right = glyph_path_data(ctx, path)?.bounds[2] * font_size;
+        let span = decoration_span([glyph.x, glyph.y], neighbours, ink_right);
+        if let Some(rect) = decoration_rect(decoration, font_size, [glyph.x, baseline], span) {
+            let path = push_rect_path(ctx, rect)?;
+            push_node_space_path(ctx, draw, path, run_color, &paint)?;
+        }
+    }
+    Ok(!glyphs.is_empty())
 }
 
-// Bakes the glyph origin into the points so geometry stays bit-identical to direct rasterization.
+/// Glyph outlines of one font instance in Y-up em units, the form Figma stores in glyph blobs.
+pub(crate) struct EmOutlines<'f> {
+    outlines: OutlineGlyphCollection<'f>,
+    location: Location,
+    units_per_em: f32,
+}
+
+impl<'f> EmOutlines<'f> {
+    pub(crate) fn new(font: &FontRef<'f>, weight: u16, font_size: f32) -> Self {
+        let metrics = font.metrics(SkrifaSize::unscaled(), LocationRef::default());
+        Self {
+            outlines: font.outline_glyphs(),
+            location: font.axes().location([
+                (Tag::new(b"wght"), f32::from(weight)),
+                (Tag::new(b"opsz"), font_size),
+            ]),
+            units_per_em: f32::from(metrics.units_per_em.max(1)),
+        }
+    }
+
+    pub(crate) fn draw(&self, glyph_id: u16, pen: &mut impl OutlinePen) -> bool {
+        // skrifa rounds points to 1/64 px, so draw at one px per font unit and divide.
+        let size = SkrifaSize::new(self.units_per_em);
+        let mut pen = EmPen {
+            inner: pen,
+            units_per_em: self.units_per_em,
+        };
+        self.outlines
+            .get(GlyphId::from(glyph_id))
+            .is_some_and(|outline| {
+                outline
+                    .draw(DrawSettings::unhinted(size, &self.location), &mut pen)
+                    .is_ok()
+            })
+    }
+}
+
 fn outline_run_glyphs(
     face: &FontFaceData,
     run: &ShapedGlyphRun,
@@ -304,28 +405,16 @@ fn outline_run_glyphs(
             run.face_id
         )
     })?;
-    let location = font_ref.axes().location([
-        (Tag::new(b"wght"), f32::from(run.font_weight)),
-        (Tag::new(b"opsz"), run.font_size),
-    ]);
-    let outlines = font_ref.outline_glyphs();
-    let size = SkrifaSize::new(run.font_size);
+    let outlines = EmOutlines::new(&font_ref, run.font_weight, run.font_size);
     Ok(run
         .glyphs
         .iter()
         .map(|glyph| {
-            let mut pen = SkiaOutlinePen {
-                builder: PathBuilder::new(),
-                origin_x: glyph.x,
-                origin_y: glyph.y,
-            };
-            outlines
-                .get(GlyphId::from(glyph.glyph_id))?
-                .draw(DrawSettings::unhinted(size, &location), &mut pen)
-                .ok()?;
-            pen.builder
-                .finish()
-                .map(|p| PathData::from_tiny_skia_path(&p))
+            let mut pen = SkiaOutlinePen(PathBuilder::new());
+            if !outlines.draw(glyph.glyph_id, &mut pen) {
+                return None;
+            }
+            pen.0.finish().map(|p| PathData::from_tiny_skia_path(&p))
         })
         .collect())
 }
@@ -434,7 +523,6 @@ fn record_preserved_glyphs(ctx: &mut RecordContext<'_>, draw: &TextDraw<'_>) -> 
     let paint = resolve_node_text_paint(ctx, node)?;
     let text = node.text.as_ref();
     let default_style = text.map(|t| &t.default_style);
-    let world_skia = transform2d_to_skia(draw.world_ts);
     let snap_baselines = !glyphs
         .iter()
         .any(|g| g.rotation.is_finite() && g.rotation.abs() > 1e-5);
@@ -464,7 +552,7 @@ fn record_preserved_glyphs(ctx: &mut RecordContext<'_>, draw: &TextDraw<'_>) -> 
         let is_em_normalized =
             has_pos && font_size.is_finite() && font_size > 0.0 && max_abs <= 4.0;
         let glyph_y = if is_em_normalized && snap_baselines {
-            (py + 0.5).floor()
+            snap_baseline(py)
         } else {
             py
         };
@@ -483,24 +571,7 @@ fn record_preserved_glyphs(ctx: &mut RecordContext<'_>, draw: &TextDraw<'_>) -> 
         });
         let run_color = text.and_then(|t| run_own_color(doc, ctx.resolved, t, run_style));
 
-        match (run_color, &paint) {
-            (Some(color), _) | (None, &NodeTextPaint::Solid(color)) => {
-                let glyph_world = skia_to_transform2d(world_skia.pre_concat(glyph_ts));
-                push_solid_fill(ctx, draw, path, glyph_world, color)?;
-            }
-            // Multi-fill and gradient paints sample node space, so the glyph is baked into it.
-            (None, NodeTextPaint::Fills(_)) => {
-                let baked = glyph_path_data(ctx, path)?
-                    .to_tiny_skia_path()
-                    .and_then(|p| p.transform(glyph_ts));
-                if let Some(baked) = baked {
-                    let baked_id =
-                        ctx.dedup_or_push_glyph_path(PathData::from_tiny_skia_path(&baked))?;
-                    push_node_space_path(ctx, draw, baked_id, None, &paint)?;
-                }
-            }
-            (None, NodeTextPaint::Hidden) => {}
-        }
+        push_placed_glyph(ctx, draw, path, glyph_ts, run_color, &paint)?;
 
         if node.kind == NodeKind::Text
             && is_em_normalized
@@ -510,22 +581,13 @@ fn record_preserved_glyphs(ctx: &mut RecordContext<'_>, draw: &TextDraw<'_>) -> 
             let deco = run_style
                 .or(default_style)
                 .map_or(TextDecoration::None, |s| s.decoration);
-            let deco_y = match deco {
-                TextDecoration::Underline => Some(glyph_y + font_size * 0.198_87),
-                TextDecoration::Strikethrough => Some(glyph_y - font_size * 0.327_42),
-                TextDecoration::None => None,
-            };
-            let next_same_line = glyphs.get(idx + 1).and_then(|ng| {
-                let npx = ng.position_x.filter(|v| v.is_finite())?;
-                let npy = ng.position_y.filter(|v| v.is_finite())?;
-                ((npy - py).abs() <= 1e-2 && npx > px).then_some(npx - px)
+            let next = glyphs.get(idx + 1).and_then(|ng| {
+                let nx = ng.position_x.filter(|v| v.is_finite())?;
+                let ny = ng.position_y.filter(|v| v.is_finite())?;
+                Some([nx, ny])
             });
-            let span_w = next_same_line.unwrap_or_else(|| (bounds[2] * font_size).max(0.0));
-            if let Some(deco_y) = deco_y
-                && span_w > 0.0
-                && let Some(rect) =
-                    Rect::from_xywh(px, deco_y, span_w, (font_size * 0.068_18).max(1.0))
-            {
+            let span = decoration_span([px, py], next, bounds[2] * font_size);
+            if let Some(rect) = decoration_rect(deco, font_size, [px, glyph_y], span) {
                 let deco_path = push_rect_path(ctx, rect)?;
                 push_node_space_path(ctx, draw, deco_path, run_color, &paint)?;
             }
@@ -547,42 +609,59 @@ fn record_preserved_glyphs(ctx: &mut RecordContext<'_>, draw: &TextDraw<'_>) -> 
     Ok(drawn > 0)
 }
 
-struct SkiaOutlinePen {
-    builder: PathBuilder,
-    origin_x: f32,
-    origin_y: f32,
+struct EmPen<'p, P> {
+    inner: &'p mut P,
+    units_per_em: f32,
 }
 
-impl SkiaOutlinePen {
-    fn at(&self, x: f32, y: f32) -> (f32, f32) {
-        (self.origin_x + x, self.origin_y - y)
-    }
-}
-
-impl OutlinePen for SkiaOutlinePen {
+impl<P: OutlinePen> OutlinePen for EmPen<'_, P> {
     fn move_to(&mut self, x: f32, y: f32) {
-        let (x, y) = self.at(x, y);
-        self.builder.move_to(x, y);
+        let em = self.units_per_em;
+        self.inner.move_to(x / em, y / em);
     }
 
     fn line_to(&mut self, x: f32, y: f32) {
-        let (x, y) = self.at(x, y);
-        self.builder.line_to(x, y);
+        let em = self.units_per_em;
+        self.inner.line_to(x / em, y / em);
     }
 
     fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) {
-        let ((cx0, cy0), (x, y)) = (self.at(cx0, cy0), self.at(x, y));
-        self.builder.quad_to(cx0, cy0, x, y);
+        let em = self.units_per_em;
+        self.inner.quad_to(cx0 / em, cy0 / em, x / em, y / em);
     }
 
     fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
-        let ((cx0, cy0), (cx1, cy1)) = (self.at(cx0, cy0), self.at(cx1, cy1));
-        let (x, y) = self.at(x, y);
-        self.builder.cubic_to(cx0, cy0, cx1, cy1, x, y);
+        let em = self.units_per_em;
+        self.inner
+            .curve_to(cx0 / em, cy0 / em, cx1 / em, cy1 / em, x / em, y / em);
     }
 
     fn close(&mut self) {
-        self.builder.close();
+        self.inner.close();
+    }
+}
+
+struct SkiaOutlinePen(PathBuilder);
+
+impl OutlinePen for SkiaOutlinePen {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.0.move_to(x, y);
+    }
+
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.0.line_to(x, y);
+    }
+
+    fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) {
+        self.0.quad_to(cx0, cy0, x, y);
+    }
+
+    fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
+        self.0.cubic_to(cx0, cy0, cx1, cy1, x, y);
+    }
+
+    fn close(&mut self) {
+        self.0.close();
     }
 }
 
@@ -782,9 +861,14 @@ mod tests {
     use crate::ir::{DerivedTextData, RawBlobRef, WireGuid};
     use crate::limits::{DesignLimits, RequestMemoryBudget};
     use crate::text_icons::{CosmicTextShaper, LucideIconResolver};
+    use crate::traits::TextShaper;
 
-    #[test]
-    fn preserved_glyphs_flip_y_snap_baseline_and_share_path_ids() {
+    const GUID: WireGuid = WireGuid {
+        session_id: 1,
+        local_id: 2,
+    };
+
+    fn triangle_blob() -> RawBlobRef {
         let mut blob = Vec::new();
         for (cmd, x, y) in [(1_u8, 0.0_f32, 0.0_f32), (2, 0.5, 0.0), (2, 0.5, 0.7)] {
             blob.push(cmd);
@@ -792,26 +876,32 @@ mod tests {
             blob.extend_from_slice(&y.to_le_bytes());
         }
         blob.push(0);
-        let raw_blob = RawBlobRef {
+        RawBlobRef {
             bytes_b64: base64::engine::general_purpose::STANDARD.encode(&blob),
             ..RawBlobRef::default()
-        };
-        let glyph = |x: f32, first: u32| DerivedTextGlyph {
+        }
+    }
+
+    fn glyph(x: f32, y: f32, font_size: f32, first: u32) -> DerivedTextGlyph {
+        DerivedTextGlyph {
             commands_blob: 7,
             position_x: Some(x),
-            position_y: Some(15.4),
+            position_y: Some(y),
             rotation: 0.0,
-            font_size: 14.0,
+            font_size,
             first_character: Some(first),
-        };
+        }
+    }
+
+    /// Records `text` at (10, 20) from saved `glyphs`, or by shaping it when there are none.
+    fn record(text: &TextData, glyphs: Vec<DerivedTextGlyph>) -> Vec<(PathId, Transform2D)> {
+        let mut preserved = PreservedFigData::default();
+        preserved.extra_blobs.insert(7, triangle_blob());
         let derived = DerivedTextData {
-            glyphs: vec![glyph(1.0, 0), glyph(9.0, 1)],
+            glyphs,
             ..DerivedTextData::default()
         };
-        let guid = WireGuid::new(1, 2);
-        let mut preserved = PreservedFigData::default();
-        preserved.extra_blobs.insert(7, raw_blob);
-        preserved.derived_text.insert(guid, derived);
+        preserved.derived_text.insert(GUID, derived);
         let doc = AkDesignDocument {
             preserved: Some(preserved.into()),
             ..AkDesignDocument::default()
@@ -819,16 +909,11 @@ mod tests {
         let node = NodeRecord {
             id: NodeId::new("t1"),
             kind: NodeKind::Text,
-            wire_guid: Some(guid),
-            text: Some(TextData {
-                content: "ll".to_owned(),
-                ..TextData::default()
-            }),
+            wire_guid: Some(GUID),
+            text: Some(text.clone()),
             ..NodeRecord::default()
         };
-
-        let shaper = CosmicTextShaper::new();
-        let resolved = ResolvedView::default();
+        let (shaper, resolved) = (CosmicTextShaper::new(), ResolvedView::default());
         let inputs = RecordInputs {
             doc: &doc,
             resolved: &resolved,
@@ -840,25 +925,32 @@ mod tests {
             budget: RequestMemoryBudget::new(64 * 1024 * 1024),
         };
         let mut ctx = RecordContext::new(inputs, [0.0, 0.0, 100.0, 100.0], None).unwrap();
-        let occ = OccurrenceId::new("t1");
         let world_ts = Transform2D {
             m02: 10.0,
             m12: 20.0,
             ..Transform2D::identity()
         };
-        record_text_node(&mut ctx, &occ, &node.id, &node, 80.0, 20.0, world_ts).unwrap();
+        let occ = OccurrenceId::new("t1");
+        record_text_node(&mut ctx, &occ, &node.id, &node, 80.0, 60.0, world_ts).unwrap();
+        let fill = |cmd: &PaintCmd| match cmd {
+            PaintCmd::FillPath {
+                path, transform, ..
+            } => Some((*path, *transform)),
+            _ => None,
+        };
+        ctx.finish().commands.iter().filter_map(fill).collect()
+    }
 
-        let recorded: Vec<(PathId, Transform2D)> = ctx
-            .finish()
-            .commands
-            .iter()
-            .filter_map(|cmd| match cmd {
-                PaintCmd::FillPath {
-                    path, transform, ..
-                } => Some((*path, *transform)),
-                _ => None,
-            })
-            .collect();
+    #[test]
+    fn preserved_glyphs_flip_y_snap_baseline_and_share_path_ids() {
+        let text = TextData {
+            content: "ll".to_owned(),
+            ..TextData::default()
+        };
+        let recorded = record(
+            &text,
+            vec![glyph(1.0, 15.4, 14.0, 0), glyph(9.0, 15.4, 14.0, 1)],
+        );
         let expected = |m02: f32| Transform2D {
             m00: 14.0,
             m02,
@@ -870,5 +962,34 @@ mod tests {
             recorded,
             vec![(PathId(0), expected(11.0)), (PathId(0), expected(19.0))]
         );
+    }
+
+    #[test]
+    fn shaped_glyphs_snap_baselines_and_match_their_saved_recording() {
+        let mut text = TextData {
+            content: "Ab\ncd".to_owned(),
+            ..TextData::default()
+        };
+        text.default_style.font.family = "Inter".to_owned();
+        text.default_style.font_size = 15.0;
+        text.default_style.decoration = TextDecoration::Underline;
+
+        let shaped = CosmicTextShaper::new()
+            .shape_text(&text, Some(80.0), Some(60.0))
+            .unwrap();
+        let glyphs: Vec<&PositionedGlyph> = shaped.runs.iter().flat_map(|r| &r.glyphs).collect();
+        assert!(glyphs.iter().any(|g| g.y.fract() != 0.0), "nothing to snap");
+        let saved = glyphs.iter().map(|g| glyph(g.x, g.y, 15.0, g.cluster));
+
+        // Decoration rects carry the plain node transform, glyphs the em scale.
+        let glyph_ts = |fills: Vec<(PathId, Transform2D)>| -> Vec<Transform2D> {
+            let ts = fills.into_iter().map(|(_, ts)| ts);
+            ts.filter(|ts| ts.m11 < 0.0).collect()
+        };
+        let direct = record(&text, Vec::new());
+        assert_eq!(direct.len(), 8, "four glyphs, each with its underline");
+        let direct = glyph_ts(direct);
+        assert!(direct.iter().all(|ts| ts.m12.fract() == 0.0), "{direct:?}");
+        assert_eq!(direct, glyph_ts(record(&text, saved.collect())));
     }
 }

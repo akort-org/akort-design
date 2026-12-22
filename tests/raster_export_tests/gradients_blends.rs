@@ -295,7 +295,7 @@ fn f75_mode_bindings_and_shared_styles_change_png_and_svg_colors() {
                 italic: false,
             },
             font_size: 14.0,
-            color: Some(neutral),
+            color: None,
             color_token: None,
             ..TextStyle::default()
         },

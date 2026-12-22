@@ -702,7 +702,7 @@ fn wcag_contrast_honors_occurrence_bindings_for_dark_mode_pinned_instance() {
             default_style: TextStyle {
                 font: FontSpec::default(),
                 font_size: 14.0,
-                color: Some(ColorRgba::from_hex("#0f172a").unwrap()),
+                color: None,
                 ..TextStyle::default()
             },
             ..TextData::default()

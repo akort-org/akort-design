@@ -239,7 +239,7 @@ design "Pixels" version=1 {
     };
     assert_eq!(origin("pill.dot", "pill"), (10.5, 5.5));
     assert_eq!(origin("rail.pill", "rail"), (19.5, 119.5));
-    assert_eq!(origin("pill.dot", "rail.pill"), (30.0, 125.0));
+    assert_eq!(origin("pill.dot", "rail/rail.pill"), (30.0, 125.0));
 
     let issues = lint_view(&doc, &resolved, None, &config_only(RULE_PIXEL_PERFECT)).issues;
     let mut flagged: Vec<(&str, &str)> = issues

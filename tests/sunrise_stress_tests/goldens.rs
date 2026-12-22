@@ -18,6 +18,8 @@ use crate::harness::{
 const NOTES_GEOM_MAX_ERR_PX: f32 = 0.01;
 const FIGMA_GOLDEN_MAX_DIFF: f64 = 2.0;
 const FIGMA_GOLDEN_MIN_SSIM: f64 = 0.96;
+const FIGMA_GOLDEN_MAX_TOTAL_CHANGED_PX: u64 = 19;
+pub(crate) const FIGMA_GOLDEN_TOTAL_PIXELS: u64 = 9_981_806;
 
 type FigmaGolden = (&'static str, &'static str, &'static str, (u32, u32));
 
@@ -232,6 +234,7 @@ fn sunrise_official_figma_1x_goldens_parity() {
             .with_limits(limits);
 
     let mut failures = Vec::new();
+    let (mut changed_px, mut total_px) = (0_u64, 0_u64);
     for ((name, node_id, _, dims), expected_png) in &expected_goldens {
         let (name, node_id, dims) = (*name, *node_id, *dims);
         let out = rasterizer
@@ -257,6 +260,8 @@ fn sunrise_official_figma_1x_goldens_parity() {
             "FIGMA_GOLDEN {name} ({node_id}): changed_px={}/{} ssim={:.4}",
             d.changed_pixels, d.total_pixels, d.ssim
         );
+        changed_px += d.changed_pixels;
+        total_px += d.total_pixels;
         if !(d.diff_pct <= FIGMA_GOLDEN_MAX_DIFF && d.ssim >= FIGMA_GOLDEN_MIN_SSIM && rep.passed) {
             failures.push(format!(
                 "{name} ({node_id}): changed_px={}/{} ssim={:.4} passed={} diag={:?}",
@@ -264,11 +269,20 @@ fn sunrise_official_figma_1x_goldens_parity() {
             ));
         }
     }
+    eprintln!(
+        "FIGMA_GOLDEN_TOTAL goldens_checked={} changed_px={changed_px}/{total_px}",
+        expected_goldens.len()
+    );
     assert!(
         failures.is_empty(),
         "official Figma 1x goldens failed ({}/{}):\n{}",
         failures.len(),
         expected_goldens.len(),
         failures.join("\n")
+    );
+    assert_eq!(total_px, FIGMA_GOLDEN_TOTAL_PIXELS, "total golden pixels");
+    assert!(
+        changed_px <= FIGMA_GOLDEN_MAX_TOTAL_CHANGED_PX,
+        "total changed_px={changed_px}/{total_px} exceeds {FIGMA_GOLDEN_MAX_TOTAL_CHANGED_PX}"
     );
 }

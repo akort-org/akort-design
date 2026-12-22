@@ -1,9 +1,13 @@
 //! Component-to-instance property and binding inheritance.
 
-use crate::ir::binding::{BindingField, BindingKeyTarget, binding_key, effective_binding};
+use std::collections::BTreeMap;
+
+use crate::ir::binding::{
+    BindingField, BindingKeyTarget, binding_covers_field, binding_key, effective_binding,
+};
 use crate::ir::{
     Align, AutoLayout, CornerRadii, Justify, LayoutMode, NodeRecord, Paint, PaintKind, SizingMode,
-    StrokeWeights,
+    Stroke, StrokeWeights,
 };
 
 use super::query::OverrideFlags;
@@ -12,23 +16,44 @@ use super::{
     is_radius_binding_field, is_size_binding_field, is_stroke_binding_field, is_stroke_style_key,
 };
 
+mod variant;
+
 const LITERAL_EPSILON: f32 = 1e-4;
+
+/// What an outer override changed about the component an instance is defined with.
+#[derive(Clone, Copy)]
+pub(super) enum ComponentChange<'a> {
+    None,
+    /// Another component replaces the instance's own, which is `None` when missing.
+    Swapped(Option<&'a NodeRecord>),
+    /// Another variant is selected than this one.
+    Variant(&'a NodeRecord),
+}
 
 pub(super) fn inherit_component_properties(
     inst: &mut NodeRecord,
     comp: &NodeRecord,
-    comp_swapped: bool,
+    change: ComponentChange<'_>,
     flags: OverrideFlags,
 ) {
-    if comp_swapped {
-        inst.variable_bindings.fields.retain(|k, _| {
-            !(is_radius_binding_field(k)
-                || (!flags.fills_overridden && is_fill_binding_field(k))
-                || (!flags.strokes_overridden && is_stroke_binding_field(k)))
-        });
+    if flags.size_overridden {
+        for sizing in [&mut inst.layout_sizing_h, &mut inst.layout_sizing_v] {
+            if *sizing == SizingMode::Hug {
+                *sizing = SizingMode::Fixed;
+            }
+        }
+    }
+    match change {
+        ComponentChange::None => {}
+        ComponentChange::Swapped(old) => forget_swapped_out_component(inst, old, flags),
+        ComponentChange::Variant(old) => {
+            // A compiled instance already carries copies of `old`; completing it makes an authored one equal.
+            inherit_component_properties(inst, old, ComponentChange::None, flags);
+            variant::rebase_on_variant(inst, old, comp, flags);
+        }
     }
     // Everything that asks "what did the instance itself state?" runs before component values are copied in.
-    let inherited_bindings = inheritable_bindings(inst, comp, comp_swapped);
+    let inherited_bindings = inheritable_bindings(inst, comp);
     let owns = |inst: &NodeRecord, field| {
         effective_binding(&inst.variable_bindings.fields, field).is_some()
     };
@@ -43,60 +68,34 @@ pub(super) fn inherit_component_properties(
 
     inherit_auto_layout(&mut inst.auto_layout, comp.auto_layout.as_ref());
 
-    let skip_fill_inheritance = if comp_swapped {
-        if !flags.fills_overridden {
-            inst.fills = comp.fills.clone();
-            inst.style_refs.retain(|k, _| !is_fill_style_key(k));
+    let skip_fill_inheritance = flags.fills_overridden || !inst.fills.is_empty();
+    if !skip_fill_inheritance {
+        inst.fills = comp.fills.clone();
+        if owns_fill {
+            detach_first_solid_token(inst.fills.iter_mut());
         }
-        flags.fills_overridden
-    } else {
-        let skip = flags.fills_overridden || !inst.fills.is_empty();
-        if !skip {
-            inst.fills = comp.fills.clone();
-            if owns_fill {
-                detach_first_solid_token(inst.fills.iter_mut());
-            }
-        }
-        skip
-    };
+    }
 
-    let skip_stroke_inheritance = if comp_swapped {
-        if !flags.strokes_overridden {
-            inst.strokes = comp.strokes.clone();
-            inst.stroke_weights = comp.stroke_weights;
-            inst.style_refs.retain(|k, _| !is_stroke_style_key(k));
+    let skip_stroke_inheritance = flags.strokes_overridden || !inst.strokes.is_empty();
+    if !skip_stroke_inheritance {
+        inst.strokes = comp.strokes.clone();
+        if owns_stroke {
+            detach_first_solid_token(inst.strokes.iter_mut().map(|s| &mut s.paint));
         }
-        flags.strokes_overridden
-    } else {
-        let skip = flags.strokes_overridden || !inst.strokes.is_empty();
-        if !skip {
-            inst.strokes = comp.strokes.clone();
-            if owns_stroke {
-                detach_first_solid_token(inst.strokes.iter_mut().map(|s| &mut s.paint));
-            }
-        }
-        skip
-    };
+    }
 
     if inst.stroke_weights.is_none() {
         inst.stroke_weights = comp.stroke_weights;
     }
 
-    if comp_swapped {
+    if inst.effects.is_empty() {
         inst.effects = comp.effects.clone();
-        inst.style_refs.retain(|k, _| !is_effect_style_key(k));
+    }
+    if inst.corner_radii == CornerRadii::default() {
         inst.corner_radii = comp.corner_radii;
+    }
+    if inst.corner_smoothing == 0.0 {
         inst.corner_smoothing = comp.corner_smoothing;
-    } else {
-        if inst.effects.is_empty() {
-            inst.effects = comp.effects.clone();
-        }
-        if inst.corner_radii == CornerRadii::default() {
-            inst.corner_radii = comp.corner_radii;
-        }
-        if inst.corner_smoothing == 0.0 {
-            inst.corner_smoothing = comp.corner_smoothing;
-        }
     }
 
     if !inst.clips_content {
@@ -148,6 +147,76 @@ pub(super) fn inherit_component_properties(
     }
 }
 
+/// After a component swap, values taken from the old component become unset so the new one supplies them.
+fn forget_swapped_out_component(
+    inst: &mut NodeRecord,
+    old: Option<&NodeRecord>,
+    flags: OverrideFlags,
+) {
+    inst.variable_bindings.fields.retain(|k, _| {
+        !(is_radius_binding_field(k)
+            || drives_auto_layout(k)
+            || (!flags.fills_overridden && is_fill_binding_field(k))
+            || (!flags.strokes_overridden && is_stroke_binding_field(k)))
+    });
+    if !flags.fills_overridden {
+        inst.fills.clear();
+        inst.style_refs.retain(|k, _| !is_fill_style_key(k));
+    }
+    if !flags.strokes_overridden {
+        inst.strokes.clear();
+        inst.stroke_weights = None;
+        inst.style_refs.retain(|k, _| !is_stroke_style_key(k));
+    }
+    inst.effects.clear();
+    inst.style_refs.retain(|k, _| !is_effect_style_key(k));
+    inst.corner_radii = CornerRadii::default();
+    inst.corner_smoothing = 0.0;
+    inst.auto_layout = None;
+    if flags.size_overridden {
+        return;
+    }
+    let bound = |field| effective_binding(&inst.variable_bindings.fields, field).is_some();
+    let (bound_w, bound_h) = (bound(BindingField::Width), bound(BindingField::Height));
+    let old_w = old.map(|c| (c.width, c.layout_sizing_h));
+    let old_h = old.map(|c| (c.height, c.layout_sizing_v));
+    for (size, sizing, bound, old) in [
+        (&mut inst.width, &mut inst.layout_sizing_h, bound_w, old_w),
+        (&mut inst.height, &mut inst.layout_sizing_v, bound_h, old_h),
+    ] {
+        if bound {
+            continue;
+        }
+        match *sizing {
+            SizingMode::Fill => *size = 0.0,
+            SizingMode::Hug => (*size, *sizing) = (0.0, SizingMode::Fixed),
+            // As in Figma, a size that differs from the old component is a resize and survives.
+            SizingMode::Fixed => {
+                if old.is_some_and(|(base, mode)| {
+                    mode == SizingMode::Fixed && (*size - base).abs() <= LITERAL_EPSILON
+                }) {
+                    *size = 0.0;
+                }
+            }
+        }
+    }
+}
+
+fn drives_auto_layout(key: &str) -> bool {
+    [
+        BindingField::Gap,
+        BindingField::CounterAxisSpacing,
+        BindingField::GridRowGap,
+        BindingField::GridColumnGap,
+        BindingField::PaddingTop,
+        BindingField::PaddingRight,
+        BindingField::PaddingBottom,
+        BindingField::PaddingLeft,
+    ]
+    .into_iter()
+    .any(|field| binding_covers_field(key, field))
+}
+
 /// An axis without a token whose size is unset takes the component's size; if it also states no mode, the component's mode too.
 fn inherit_axis(own: (&mut f32, &mut SizingMode), comp: (f32, SizingMode)) {
     let (size, sizing) = own;
@@ -161,17 +230,20 @@ fn inherit_axis(own: (&mut f32, &mut SizingMode), comp: (f32, SizingMode)) {
 }
 
 /// The component bindings the instance neither rebinds nor replaces by a literal, field by field.
-fn inheritable_bindings(
-    inst: &NodeRecord,
-    comp: &NodeRecord,
-    comp_swapped: bool,
-) -> Vec<(String, String)> {
+fn inheritable_bindings(inst: &NodeRecord, comp: &NodeRecord) -> Vec<(String, String)> {
     let own = &inst.variable_bindings.fields;
     let from = &comp.variable_bindings.fields;
     let keeps = |field: BindingField| {
-        effective_binding(own, field).is_none()
-            && !literal_overrides(inst, comp, field, comp_swapped)
+        effective_binding(own, field).is_none() && !literal_overrides(inst, comp, field)
     };
+    select_bindings(from, keeps)
+}
+
+/// The bindings of `from` limited to the fields that `keeps` accepts.
+fn select_bindings(
+    from: &BTreeMap<String, String>,
+    keeps: impl Fn(BindingField) -> bool,
+) -> Vec<(String, String)> {
     let mut out = Vec::with_capacity(from.len());
     for (key, token) in from {
         let fields: &[BindingField] = match binding_key(key) {
@@ -197,6 +269,20 @@ fn inheritable_bindings(
     out
 }
 
+/// Gives each stroke the weight, alignment and dashes of its counterpart in `from`, keeping its paint.
+pub(super) fn adopt_stroke_geometry(strokes: &mut [Stroke], from: &[Stroke]) {
+    for (i, stroke) in strokes.iter_mut().enumerate() {
+        let Some(geometry) = from.get(i).or(from.last()) else {
+            return;
+        };
+        let paint = std::mem::take(&mut stroke.paint);
+        *stroke = Stroke {
+            paint,
+            ..geometry.clone()
+        };
+    }
+}
+
 /// Key for one member of a shorthand.
 fn side_key(field: BindingField) -> Option<&'static str> {
     Some(match field {
@@ -215,12 +301,7 @@ fn side_key(field: BindingField) -> Option<&'static str> {
 }
 
 /// Whether the instance states a literal for `field` that differs from both the unset default and the component.
-fn literal_overrides(
-    inst: &NodeRecord,
-    comp: &NodeRecord,
-    field: BindingField,
-    comp_swapped: bool,
-) -> bool {
+fn literal_overrides(inst: &NodeRecord, comp: &NodeRecord, field: BindingField) -> bool {
     let differs = |unset: f32, value: &dyn Fn(&NodeRecord) -> f32| {
         let own = value(inst);
         own.is_finite()
@@ -230,9 +311,7 @@ fn literal_overrides(
     let layout = |value: fn(&AutoLayout) -> f32| {
         differs(0.0, &|n| n.auto_layout.as_ref().map_or(0.0, value))
     };
-    // A component swap resets the corners to the new component.
-    let corner =
-        |value: fn(&CornerRadii) -> f32| !comp_swapped && differs(0.0, &|n| value(&n.corner_radii));
+    let corner = |value: fn(&CornerRadii) -> f32| differs(0.0, &|n| value(&n.corner_radii));
     let option = |value: fn(&NodeRecord) -> Option<f32>| {
         value(inst)
             .is_some_and(|own| value(comp).is_none_or(|base| (own - base).abs() > LITERAL_EPSILON))
@@ -343,5 +422,191 @@ fn detach_first_solid_token<'a>(mut paints: impl Iterator<Item = &'a mut Paint>)
         _ => None,
     }) {
         *token_ref = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{AkDesignDocument, InstanceOverride, NodeId, NodeKind, OverrideValue, Padding};
+    use crate::scene::expand_subtree;
+
+    const SIZE: OverrideFlags = OverrideFlags {
+        fills_overridden: false,
+        strokes_overridden: false,
+        opacity_overridden: false,
+        size_overridden: true,
+        component_swapped: false,
+    };
+
+    type Axis = (SizingMode, f32);
+
+    fn record(mode: LayoutMode, pad: f32, h: Axis, v: Axis) -> NodeRecord {
+        NodeRecord {
+            auto_layout: (mode != LayoutMode::None).then(|| AutoLayout {
+                mode,
+                gap: pad,
+                padding: Padding {
+                    top: pad,
+                    right: pad,
+                    bottom: pad,
+                    left: pad,
+                },
+                ..AutoLayout::default()
+            }),
+            layout_sizing_h: h.0,
+            width: h.1,
+            layout_sizing_v: v.0,
+            height: v.1,
+            ..NodeRecord::default()
+        }
+    }
+
+    fn axes(node: &NodeRecord) -> (Axis, Axis) {
+        (
+            (node.layout_sizing_h, node.width),
+            (node.layout_sizing_v, node.height),
+        )
+    }
+
+    const HUG: Axis = (SizingMode::Hug, 0.0);
+    const fn fixed(size: f32) -> Axis {
+        (SizingMode::Fixed, size)
+    }
+
+    #[test]
+    fn swap_takes_layout_and_bindings_from_the_new_component() {
+        let old = record(LayoutMode::Horizontal, 8.0, HUG, HUG);
+        let mut new = record(LayoutMode::Vertical, 20.0, HUG, HUG);
+        for (key, token) in [("gap", "new-gap"), ("padding", "new-pad")] {
+            let fields = &mut new.variable_bindings.fields;
+            fields.insert(key.to_owned(), token.to_owned());
+        }
+        // As imported from a compiled file: old layout, measured size, old token.
+        let hug = |size| (SizingMode::Hug, size);
+        let mut inst = record(LayoutMode::Horizontal, 8.0, hug(46.0), hug(26.0));
+        let fields = &mut inst.variable_bindings.fields;
+        fields.insert("padding".to_owned(), "old-pad".to_owned());
+        inherit_component_properties(
+            &mut inst,
+            &new,
+            ComponentChange::Swapped(Some(&old)),
+            OverrideFlags::default(),
+        );
+        assert_eq!(inst.auto_layout, new.auto_layout);
+        assert_eq!(axes(&inst), (HUG, HUG));
+        assert_eq!(inst.variable_bindings, new.variable_bindings);
+
+        let plain = record(LayoutMode::None, 0.0, fixed(50.0), fixed(60.0));
+        let mut inst = record(LayoutMode::Horizontal, 8.0, hug(46.0), hug(26.0));
+        inherit_component_properties(
+            &mut inst,
+            &plain,
+            ComponentChange::Swapped(Some(&old)),
+            OverrideFlags::default(),
+        );
+        assert_eq!(inst.auto_layout, None);
+        assert_eq!(axes(&inst), (fixed(50.0), fixed(60.0)));
+    }
+
+    #[test]
+    fn swap_keeps_fill_bound_and_resized_axes() {
+        let old = record(LayoutMode::Horizontal, 8.0, fixed(24.0), fixed(24.0));
+        let new = record(LayoutMode::Vertical, 20.0, HUG, fixed(48.0));
+        let swap = |h, v, bound: Option<&str>| {
+            let mut inst = record(LayoutMode::Horizontal, 8.0, h, v);
+            if let Some(key) = bound {
+                let fields = &mut inst.variable_bindings.fields;
+                fields.insert(key.to_owned(), "w".to_owned());
+            }
+            let flags = OverrideFlags::default();
+            inherit_component_properties(
+                &mut inst,
+                &new,
+                ComponentChange::Swapped(Some(&old)),
+                flags,
+            );
+            axes(&inst)
+        };
+        let fill = (SizingMode::Fill, 300.0);
+        assert_eq!(swap(fill, fill, None).0.0, SizingMode::Fill);
+        assert_eq!(swap(fill, fill, None).1, (SizingMode::Fill, 48.0));
+        assert_eq!(
+            swap(fixed(24.0), fixed(24.0), None),
+            (HUG, fixed(48.0)),
+            "the old component's own size is not a resize"
+        );
+        assert_eq!(
+            swap(fixed(16.0), fixed(16.0), None),
+            (fixed(16.0), fixed(16.0))
+        );
+        assert_eq!(
+            swap(fixed(24.0), fixed(24.0), Some("width")),
+            (fixed(24.0), fixed(48.0))
+        );
+    }
+
+    #[test]
+    fn size_override_fixes_a_hug_axis_with_and_without_swap() {
+        let comp = record(LayoutMode::Vertical, 20.0, HUG, HUG);
+        for change in [
+            ComponentChange::None,
+            ComponentChange::Swapped(Some(&comp)),
+            ComponentChange::Variant(&comp),
+        ] {
+            let mut inst = record(
+                LayoutMode::Horizontal,
+                8.0,
+                (SizingMode::Hug, 120.0),
+                (SizingMode::Fill, 60.0),
+            );
+            inherit_component_properties(&mut inst, &comp, change, SIZE);
+            assert_eq!(axes(&inst), (fixed(120.0), (SizingMode::Fill, 60.0)));
+        }
+    }
+
+    #[test]
+    fn swapped_out_variant_decides_what_counts_as_a_resize() {
+        let mut doc = AkDesignDocument::default();
+        let mut add = |id: &str, kind, name: &str, parent: Option<&str>, w: f32| {
+            let mut node = record(LayoutMode::None, 0.0, fixed(w), fixed(w));
+            (node.id, node.kind) = (NodeId::new(id), kind);
+            (node.name, node.parent) = (name.to_owned(), parent.map(NodeId::new));
+            if let Some(owner) = parent.and_then(|p| doc.nodes.get_mut(&NodeId::new(p))) {
+                owner.children.push(node.id.clone());
+            }
+            doc.nodes.insert(node.id.clone(), node);
+        };
+        add("set", NodeKind::ComponentSet, "", None, 0.0);
+        add("sm", NodeKind::Component, "size=sm", Some("set"), 10.0);
+        add("lg", NodeKind::Component, "size=lg", Some("set"), 30.0);
+        add("new", NodeKind::Component, "", None, 50.0);
+        add("wrap", NodeKind::Component, "", None, 90.0);
+        add("inner", NodeKind::Instance, "", Some("wrap"), 30.0);
+        add("outer", NodeKind::Instance, "", None, 90.0);
+        let stated = |path: &str, value| InstanceOverride {
+            target_path: path.to_owned(),
+            value,
+        };
+        let lg = OverrideValue::Property(crate::ir::PropertyValue::String("lg".to_owned()));
+        let inner = doc.nodes.get_mut(&NodeId::new("inner")).expect("inner");
+        inner.component_id = Some(NodeId::new("set"));
+        inner.instance_overrides = vec![stated("size", lg)];
+        let outer = doc.nodes.get_mut(&NodeId::new("outer")).expect("outer");
+        outer.component_id = Some(NodeId::new("wrap"));
+        let swap = OverrideValue::ComponentSwap(NodeId::new("new"));
+        outer.instance_overrides = vec![stated("inner", swap)];
+
+        let width = |doc: &AkDesignDocument| {
+            let view = expand_subtree(doc, &NodeId::new("outer")).expect("expand");
+            let inner = view
+                .values()
+                .find(|occ| occ.source_node_id.as_str() == "inner");
+            inner.expect("inner occurrence").effective_node.width
+        };
+        assert_eq!(width(&doc), 50.0);
+        let inner = doc.nodes.get_mut(&NodeId::new("inner")).expect("inner");
+        inner.instance_overrides.clear();
+        assert_eq!(width(&doc), 30.0, "30 differs from the default variant");
     }
 }

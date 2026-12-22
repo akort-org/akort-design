@@ -5,6 +5,7 @@ use crate::ir::{
     CapabilityDiagnostic, ColorRgba, ImageScaleMode, NodeRecord, Paint, PaintKind, ShapedGlyphRun,
     TextData, TextDecoration, TextStyle,
 };
+use crate::raster::display_list::record_text::snap_baseline;
 use crate::raster::{
     TextPaintPlan, first_solid_fill_color, plan_text_paint, run_own_color, run_style_for_cluster,
     text_paint_diagnostics, tint_svg_current_color,
@@ -347,7 +348,7 @@ fn span_attrs(run: &ShapedGlyphRun, style: &TextStyle) -> BTreeMap<&'static str,
         TextDecoration::None => {}
     }
     attrs.insert("x", fmt_f32(run.x));
-    attrs.insert("y", fmt_f32(run.line_y));
+    attrs.insert("y", fmt_f32(snap_baseline(run.line_y)));
     attrs
 }
 

@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 
 use crate::ir::binding::{BindingField, effective_binding};
 use crate::ir::{
-    AkDesignDocument, ColorRgba, NodeId, NodeRecord, OccurrenceId, Paint, PaintKind,
-    ResolvedStyleSnapshot, ResolvedView, Stroke,
+    AkDesignDocument, ColorRgba, NodeId, NodeKind, NodeRecord, OccurrenceId, Paint, PaintKind,
+    ResolvedStyleSnapshot, ResolvedView, SizingMode, Stroke, TextAutoResize,
 };
 use crate::scene::tree::is_stroke_style_key;
 
@@ -313,6 +313,36 @@ fn apply_bindings_for_key(
     }
 }
 
+/// Hug or unsized text grows with its content, which `.fig` can only state as `textAutoResize`; wire text already states it.
+fn effective_auto_resize(node: &NodeRecord) -> Option<TextAutoResize> {
+    let stated = node.text.as_ref()?.auto_resize;
+    if node.kind != NodeKind::Text || node.wire_guid.is_some() || stated != TextAutoResize::None {
+        return Some(stated);
+    }
+    let grows = |sizing: SizingMode, size: f32| match sizing {
+        SizingMode::Hug => true,
+        SizingMode::Fixed => size <= 0.0,
+        SizingMode::Fill => false,
+    };
+    let grows_h = grows(node.layout_sizing_h, node.width);
+    // Hug width with an explicit height has no `textAutoResize` equivalent and stays `None`.
+    Some(match (grows_h, grows(node.layout_sizing_v, node.height)) {
+        (true, true) => TextAutoResize::WidthAndHeight,
+        (false, true) => TextAutoResize::Height,
+        (_, false) => TextAutoResize::None,
+    })
+}
+
+fn apply_effective_auto_resize(mut node: Cow<'_, NodeRecord>) -> Cow<'_, NodeRecord> {
+    if let Some(mode) = effective_auto_resize(&node)
+        && node.text.as_ref().is_some_and(|t| t.auto_resize != mode)
+        && let Some(text) = &mut node.to_mut().text
+    {
+        text.auto_resize = mode;
+    }
+    node
+}
+
 pub fn materialize_node_bindings<'a>(
     node: &'a NodeRecord,
     occ_id: &OccurrenceId,
@@ -320,7 +350,7 @@ pub fn materialize_node_bindings<'a>(
     resolved: &ResolvedView,
 ) -> Cow<'a, NodeRecord> {
     if resolved.bindings.node_values.is_empty() && resolved.bindings.resolved_styles.is_empty() {
-        return Cow::Borrowed(node);
+        return apply_effective_auto_resize(Cow::Borrowed(node));
     }
 
     let mut fallback_keys: Vec<OccurrenceId> = Vec::with_capacity(6);
@@ -356,7 +386,7 @@ pub fn materialize_node_bindings<'a>(
         apply_bindings_for_key(&mut out, key, resolved, true, keep_text_color);
     }
     apply_bindings_for_key(&mut out, occ_id, resolved, false, keep_text_color);
-    out
+    apply_effective_auto_resize(out)
 }
 
 pub fn resolve_occurrence<'a>(
@@ -413,8 +443,8 @@ pub fn resolve_occurrence<'a>(
 mod tests {
     use super::*;
     use crate::ir::{
-        BlendMode, InstanceOverride, NodeKind, OverrideValue, PageMeta, SharedStyle,
-        SharedStyleKind, StrokeAlign,
+        BlendMode, InstanceOverride, OverrideValue, PageMeta, SharedStyle, SharedStyleKind,
+        StrokeAlign, TextData,
     };
     use crate::scene::expand_scene;
     use crate::variables::{resolve_document_bindings, resolve_view_bindings};
@@ -429,6 +459,75 @@ mod tests {
                 token_ref: None,
             },
         }
+    }
+
+    #[test]
+    fn effective_auto_resize_follows_sizing_unless_stated() {
+        use SizingMode::{Fill, Fixed, Hug};
+        use TextAutoResize as R;
+        let case = |h: (SizingMode, f32), v: (SizingMode, f32), stated: R| {
+            let text = TextData {
+                auto_resize: stated,
+                ..TextData::default()
+            };
+            NodeRecord {
+                id: NodeId::new("t"),
+                kind: NodeKind::Text,
+                layout_sizing_h: h.0,
+                width: h.1,
+                layout_sizing_v: v.0,
+                height: v.1,
+                text: Some(text),
+                ..NodeRecord::default()
+            }
+        };
+        let materialize = |node: &NodeRecord, view: &ResolvedView| {
+            materialize_node_bindings(node, &OccurrenceId::new("t"), None, view)
+                .text
+                .as_ref()
+                .expect("text")
+                .auto_resize
+        };
+        let unbound = ResolvedView::default();
+        let (unset, sized) = ((Fixed, 0.0), (Fixed, 40.0));
+        for (h, v, expected) in [
+            ((Hug, 0.0), (Hug, 0.0), R::WidthAndHeight),
+            ((Hug, 90.0), unset, R::WidthAndHeight),
+            (unset, (Hug, 0.0), R::WidthAndHeight),
+            (unset, unset, R::WidthAndHeight),
+            (sized, (Hug, 0.0), R::Height),
+            (sized, unset, R::Height),
+            ((Fill, 0.0), unset, R::Height),
+            ((Hug, 0.0), sized, R::None),
+            (unset, sized, R::None),
+            (unset, (Fill, 0.0), R::None),
+            (sized, sized, R::None),
+        ] {
+            let node = case(h, v, R::None);
+            assert_eq!(materialize(&node, &unbound), expected, "{h:?} {v:?}");
+            for stated in [R::WidthAndHeight, R::Height, R::Truncate] {
+                assert_eq!(materialize(&case(h, v, stated), &unbound), stated);
+            }
+            let imported = NodeRecord {
+                wire_guid: Some(crate::ir::WireGuid::new(1, 2)),
+                ..node.clone()
+            };
+            assert_eq!(materialize(&imported, &unbound), R::None);
+            let path = NodeRecord {
+                kind: NodeKind::TextPath,
+                ..node
+            };
+            assert_eq!(materialize(&path, &unbound), R::None);
+        }
+
+        // A bound width counts as a size, so the helper must run after the bindings.
+        let mut bound = ResolvedView::default();
+        let width = crate::ir::VariableValue::Float(120.0);
+        bound.bindings.node_values.insert(
+            OccurrenceId::new("t"),
+            BTreeMap::from([("width".to_owned(), width)]),
+        );
+        assert_eq!(materialize(&case(unset, unset, R::None), &bound), R::Height);
     }
 
     #[test]

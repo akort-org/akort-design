@@ -19,14 +19,13 @@ use akort_design::raster::{
 };
 use akort_design::text_icons::{CosmicTextShaper, LucideIconResolver};
 
+use crate::goldens::FIGMA_GOLDEN_TOTAL_PIXELS;
 use crate::harness::{
     changed_rgba_pngs, parity_target, require_sunrise_fig, resolve_doc_pages, sunrise_required,
 };
 
 const EXPECTED_GOLDENS: usize = 9;
 const EXPECTED_SCREENS: usize = 36;
-/// Total over all goldens; the CPU backend changes exactly this many.
-const MAX_TOTAL_CHANGED_PX: u64 = 19;
 /// Total over all goldens for GPU replay, execution and readback.
 const MAX_TOTAL_GPU_MS: f64 = 500.0;
 const TIMING_RUNS: usize = 3;
@@ -450,10 +449,16 @@ fn sunrise_gpu_official_figma_1x_goldens_parity() {
         total.summary()
     );
     assert_eq!(goldens_checked, EXPECTED_GOLDENS, "goldens checked");
-    if total.changed_px > MAX_TOTAL_CHANGED_PX {
+    if total.changed_px != 0 {
         failures.push(format!(
-            "total changed_px={}/{} exceeds {MAX_TOTAL_CHANGED_PX}",
+            "total changed_px={}/{} is not 0",
             total.changed_px, total.total_pixels
+        ));
+    }
+    if total.total_pixels != FIGMA_GOLDEN_TOTAL_PIXELS {
+        failures.push(format!(
+            "total_pixels={} is not {FIGMA_GOLDEN_TOTAL_PIXELS}",
+            total.total_pixels
         ));
     }
     if gpu_ms >= MAX_TOTAL_GPU_MS {

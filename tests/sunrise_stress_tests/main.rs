@@ -26,6 +26,11 @@ use crate::harness::{
     run_akort_render, sha256_file, single_rt,
 };
 
+const BASELINE_AKDESIGN_SHA256: &str =
+    "dd229b3c280b435cac3ad82d3ecfcbfcbf8cd2cbe1bafda798b64a0e9bccc5ce";
+const BASELINE_REBUILT_FIG_SHA256: &str =
+    "414c5d157f618c6bf428cff8cb2cbbcebc2172ed143cfc5fab2d1169da00b1ea";
+
 #[test]
 fn sunrise_default_64mib_budget_import_and_compile() {
     let Some(orig) = require_sunrise_fig() else {
@@ -83,11 +88,16 @@ fn sunrise_single_file_roundtrip_oracle_a_and_oracle_b() {
         return;
     };
     let tools = SunriseTools::resolve();
-    let refs = orig_refs(&tools, &orig);
     let tmp = TempDir::new().expect("tempdir");
 
-    let rt1 = tmp.path().join("rt1.fig");
-    let sha1 = single_rt(&orig, &tmp.path().join("s1"), &rt1, "rt1");
+    let (rt1, s1) = (tmp.path().join("rt1.fig"), tmp.path().join("s1"));
+    let sha1 = single_rt(&orig, &s1, &rt1, "rt1");
+    let dsl_sha = sha256_file(&s1.join("sunrise.akdesign"));
+    eprintln!("SUNRISE_BASELINE akdesign_sha256={dsl_sha} rt1_sha256={sha1}");
+    assert_eq!(dsl_sha, BASELINE_AKDESIGN_SHA256, "imported DSL drifted");
+    assert_eq!(sha1, BASELINE_REBUILT_FIG_SHA256, "rebuilt .fig drifted");
+
+    let refs = orig_refs(&tools, &orig);
     assert_oracle_a_all(&tools, &rt1, refs, tmp.path(), "single_rt1");
 
     let rt2 = tmp.path().join("rt2.fig");

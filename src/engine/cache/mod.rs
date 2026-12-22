@@ -2,23 +2,26 @@ mod bake;
 mod invalidation;
 mod prepare;
 
+pub(super) use bake::{BakeContext, bake_document};
 pub use invalidation::compute_invalidation_closure;
 pub use prepare::build_prepared_render_data;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::assets::png_budget::read_bytes_budgeted;
 use crate::error::{DesignError, DesignResult};
 use crate::fs::WorkspaceFs;
 use crate::ir::{
-    AkDesignDocument, CapabilityDiagnostic, CompiledFigArtifact, LayoutMode, NodeId, NodeRecord,
-    OverrideValue, Paint, PaintKind, SharedStyle, ThemeOverlay, VariableCollection, VariableValue,
+    AkDesignDocument, CapabilityDiagnostic, CompiledFigArtifact, INTERNAL_COMPONENTS_PAGE_ID,
+    LayoutMode, NodeId, NodeKind, NodeRecord, OccurrenceId, OverrideValue, PageMeta, Paint,
+    PaintKind, ResolvedView, SharedStyle, ThemeOverlay, VariableCollection, VariableValue,
     ViewportSpec,
 };
 use crate::limits::{MAX_FIG_INPUT_BYTES, RequestMemoryBudget};
 use crate::linker::{LinkedProject, build_cache_key_for_project, sha256_hex};
 
-pub const COMPILER_VERSION: &str = concat!("akort-design-", env!("CARGO_PKG_VERSION"), "-r6");
+pub const COMPILER_VERSION: &str = concat!("akort-design-", env!("CARGO_PKG_VERSION"), "-r7");
 pub const SCHEMA_VERSION: &str = "fig-kiwi-101";
 pub const DESIGN_CACHE_DIR: &str = ".akort/design-cache";
 const MAX_CACHE_DIAG_BYTES: usize = 1024 * 1024;
@@ -518,4 +521,119 @@ pub(super) fn enqueue_subtree(
             }
         }
     }
+}
+
+fn is_master(kind: NodeKind) -> bool {
+    matches!(kind, NodeKind::Component | NodeKind::ComponentSet)
+}
+
+fn is_container(kind: NodeKind) -> bool {
+    matches!(kind, NodeKind::Document | NodeKind::Canvas)
+}
+
+fn is_internal_page(page: &PageMeta) -> bool {
+    page.id.as_str() == INTERNAL_COMPONENTS_PAGE_ID
+}
+
+fn page_roots<'a>(doc: &'a AkDesignDocument, page: &'a PageMeta) -> &'a [NodeId] {
+    if !page.root_children.is_empty() {
+        return &page.root_children;
+    }
+    doc.nodes
+        .get(&page.id)
+        .map_or(&[][..], |node| node.children.as_slice())
+}
+
+/// Components the exporter puts on the internal canvas; mirrors `place_components` in `kiwi::convert`.
+fn unplaced_component_roots(doc: &AkDesignDocument) -> Vec<NodeId> {
+    if doc.pages.iter().all(is_internal_page) || !doc.nodes.values().any(|n| is_master(n.kind)) {
+        return Vec::new();
+    }
+    let mut visible: BTreeSet<&NodeId> = BTreeSet::new();
+    let mut stack: Vec<&NodeId> = doc
+        .pages
+        .iter()
+        .filter(|page| !is_internal_page(page))
+        .flat_map(|page| page_roots(doc, page))
+        .collect();
+    while let Some(id) = stack.pop() {
+        if let Some(node) = doc.nodes.get(id)
+            && !is_container(node.kind)
+            && visible.insert(id)
+        {
+            stack.extend(&node.children);
+        }
+    }
+    let mut roots: Vec<(&str, &NodeId)> = doc
+        .nodes
+        .iter()
+        .filter(|(id, node)| {
+            is_master(node.kind)
+                && !visible.contains(id)
+                && node
+                    .parent
+                    .as_ref()
+                    .is_none_or(|parent| parent.as_str() == INTERNAL_COMPONENTS_PAGE_ID)
+        })
+        .map(|(id, node)| (node.order_key.as_str(), id))
+        .collect();
+    roots.sort_unstable();
+    roots.into_iter().map(|(_, id)| id.clone()).collect()
+}
+
+fn subtree_is_invalidated(
+    doc: &AkDesignDocument,
+    root: &NodeId,
+    invalidated: &BTreeSet<NodeId>,
+) -> bool {
+    let mut seen = BTreeSet::new();
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if invalidated.contains(id) {
+            return true;
+        }
+        if seen.insert(id)
+            && let Some(node) = doc.nodes.get(id)
+        {
+            stack.extend(&node.children);
+        }
+    }
+    false
+}
+
+/// Lays out unplaced components on the transient internal page; also returns the roots it had to add.
+pub(super) fn with_transient_components<'a>(
+    doc: &'a AkDesignDocument,
+    invalidation: &InvalidationReport,
+) -> (Cow<'a, AkDesignDocument>, Vec<NodeId>) {
+    let existing = doc.pages.iter().position(is_internal_page);
+    let mut roots = unplaced_component_roots(doc);
+    roots.retain(|root| {
+        existing.is_none_or(|idx| !doc.pages[idx].root_children.contains(root))
+            && (doc.preserved.is_none()
+                || subtree_is_invalidated(doc, root, &invalidation.invalidated_nodes))
+    });
+    if roots.is_empty() {
+        return (Cow::Borrowed(doc), roots);
+    }
+    let mut augmented = doc.clone();
+    match existing {
+        Some(idx) => augmented.pages[idx]
+            .root_children
+            .extend(roots.iter().cloned()),
+        None => augmented.pages.push(PageMeta {
+            id: NodeId::new(INTERNAL_COMPONENTS_PAGE_ID),
+            name: "Internal Components".to_owned(),
+            background: None,
+            root_children: roots.clone(),
+        }),
+    }
+    (Cow::Owned(augmented), roots)
+}
+
+pub(super) fn view_covers_roots(view: &ResolvedView, roots: &[NodeId]) -> bool {
+    roots.iter().all(|root| {
+        let occ = OccurrenceId::new(root.as_str());
+        view.instances.contains_key(&occ) && view.layout.contains_key(&occ)
+    })
 }

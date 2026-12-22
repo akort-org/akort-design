@@ -7,11 +7,16 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::ir::node::Transform2D;
 use crate::ir::wire_types::{CompactWireStore, DerivedTextData, DerivedTextGlyph, RawWireField};
+use crate::ir::wire_types_derived::glyphs_heap_bytes;
 use crate::ir::{
     AkDesignDocument, DocumentColorProfile, NodeId, NodeKind, NodeRecord, OccurrenceId,
     PropertyValue, WireGuid,
 };
 use crate::limits::ReservationHandle;
+
+pub use crate::ir::wire_types_derived::{
+    IMPORT_DIAGNOSTIC_MAX_SAMPLES, ImportDiagnosticSummary, ImportDiagnostics,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct FieldPresenceMask {
@@ -52,13 +57,13 @@ pub struct DerivedSymbolText {
     pub glyphs: Vec<DerivedTextGlyph>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub truncation_start_index: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transform_offset: Option<[f32; 2]>,
 }
 
 impl DerivedSymbolText {
     pub fn estimated_heap_bytes(&self) -> usize {
-        self.glyphs
-            .capacity()
-            .saturating_mul(std::mem::size_of::<DerivedTextGlyph>())
+        glyphs_heap_bytes(&self.glyphs)
     }
 
     pub fn effective_layout_size(&self) -> Option<(f32, f32)> {
@@ -489,6 +494,7 @@ impl LegacyPreservedEnvelope {
 pub struct SharedPreservedFigData {
     inner: Arc<PreservedFigData>,
     budget_guard: ReservationHandle,
+    import_diagnostics: ImportDiagnostics,
 }
 
 impl SharedPreservedFigData {
@@ -496,6 +502,7 @@ impl SharedPreservedFigData {
         Self {
             inner: Arc::new(data),
             budget_guard: ReservationHandle::empty(),
+            import_diagnostics: ImportDiagnostics::default(),
         }
     }
 
@@ -503,6 +510,7 @@ impl SharedPreservedFigData {
         Self {
             inner: Arc::new(data),
             budget_guard,
+            import_diagnostics: ImportDiagnostics::default(),
         }
     }
 
@@ -520,6 +528,14 @@ impl SharedPreservedFigData {
 
     pub fn extend_budget_guard(&mut self, other: ReservationHandle) {
         self.budget_guard.extend(other);
+    }
+
+    pub fn import_diagnostics(&self) -> &ImportDiagnostics {
+        &self.import_diagnostics
+    }
+
+    pub fn set_import_diagnostics(&mut self, diagnostics: ImportDiagnostics) {
+        self.import_diagnostics = diagnostics;
     }
 
     pub fn into_inner(self) -> PreservedFigData {
@@ -627,6 +643,7 @@ mod tests {
             truncated_height: None,
             glyphs: Vec::new(),
             truncation_start_index: None,
+            transform_offset: None,
         };
         let mut preserved = PreservedFigData::default();
         preserved
@@ -652,6 +669,42 @@ mod tests {
         assert_eq!(
             preserved.lookup_derived_symbol_text(&doc, &occ_id, &invalidated_artboard),
             Some(&expected)
+        );
+    }
+
+    #[test]
+    fn import_diagnostics_survive_clone_and_never_serialize() {
+        let data = PreservedFigData {
+            container_version: 7,
+            ..PreservedFigData::default()
+        };
+        let plain = SharedPreservedFigData::new(data);
+        let mut diagnostics = ImportDiagnostics::default();
+        diagnostics.record("SampleCode", "sample message", Some("1:2"));
+        let mut annotated = plain.clone();
+        annotated.set_import_diagnostics(diagnostics.clone());
+
+        assert_eq!(annotated.clone().import_diagnostics(), &diagnostics);
+        assert!(plain.import_diagnostics().is_empty());
+        assert_eq!(annotated, plain);
+        assert_eq!(
+            serde_json::to_vec(&annotated).unwrap(),
+            serde_json::to_vec(&plain).unwrap()
+        );
+    }
+
+    #[test]
+    fn derived_symbol_text_heap_counts_emoji_code_points() {
+        let base = DerivedSymbolText {
+            glyphs: vec![DerivedTextGlyph::default()],
+            ..DerivedSymbolText::default()
+        };
+        let mut with_emoji = base.clone();
+        with_emoji.glyphs[0].emoji_code_points = Vec::with_capacity(16);
+        let extra = with_emoji.glyphs[0].emoji_code_points.capacity() * std::mem::size_of::<u32>();
+        assert_eq!(
+            with_emoji.estimated_heap_bytes(),
+            base.estimated_heap_bytes() + extra
         );
     }
 }

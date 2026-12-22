@@ -30,8 +30,10 @@ pub use geometry::{
     DecodedVectorNetwork, decode_commands_blob, decode_commands_blob_with_budget,
     decode_vector_network_blob, decode_vector_network_blob_with_budget,
 };
+pub use import_media::FigImportSource;
 pub use import_pass::{
-    import_fig, import_fig_with_budget, import_fig_with_budget_and_limits, import_fig_with_limits,
+    import_fig, import_fig_source_with_budget_and_limits, import_fig_with_budget,
+    import_fig_with_budget_and_limits, import_fig_with_limits,
 };
 pub use legacy_upgrade::{
     estimate_sidecar_json_parse_peak_bytes, upgrade_legacy_preserved_envelope_with_budget,

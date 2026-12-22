@@ -20,6 +20,7 @@ use super::geometry::{
     decompose_wire_transform,
 };
 use super::layout::{constraint_from_wire, import_node_layout_and_grid};
+use super::override_paths::OverridePathIndex;
 use super::paints::{effect_from_kiwi, paint_from_kiwi, resolve_imported_image_hash};
 use super::text::text_data_from_nc;
 use super::utf::{
@@ -47,6 +48,7 @@ pub(super) struct NodeProjectionCtx<'a> {
     pub(super) max_prop_entries: usize,
     pub(super) max_nesting_depth: usize,
     pub(super) cumulative_prop_entries: Cell<usize>,
+    pub(super) override_paths: &'a OverridePathIndex,
 }
 
 #[allow(clippy::too_many_arguments)]

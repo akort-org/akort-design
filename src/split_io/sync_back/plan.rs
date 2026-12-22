@@ -100,6 +100,7 @@ pub(super) fn build_sync_back_edit_plan(
             rel_path: rel_path.clone(),
             contents: formatted.into_bytes(),
             precondition,
+            stream_source: None,
         });
     }
 
@@ -145,6 +146,7 @@ pub(super) fn build_sync_back_edit_plan(
             rel_path: "akdesign.toml".to_owned(),
             contents: manifest_toml.into_bytes(),
             precondition: precondition_for("akdesign.toml", existing_digests),
+            stream_source: None,
         });
     }
 
@@ -159,10 +161,12 @@ pub(super) fn build_sync_back_edit_plan(
             rel_path: sidecar_rel.to_owned(),
             contents: sidecar_bytes,
             precondition,
+            stream_source: None,
         });
     }
 
     if let Some(store) = incoming_assets {
+        store.require_materialized("sync-back asset planning")?;
         let preserved_ref = edited_doc
             .preserved
             .as_deref()
@@ -209,6 +213,7 @@ pub(super) fn build_sync_back_edit_plan(
                 rel_path,
                 contents: bytes.clone(),
                 precondition: FilePrecondition::Absent,
+                stream_source: None,
             });
         }
     }

@@ -248,6 +248,7 @@ fn edited_geometry_parent_relative_transforms_flips_and_grid_roundtrip() {
                 col: Some(3),
                 row_span: 1,
                 col_span: 2,
+                ..GridPlacement::default()
             }),
             ..Default::default()
         },
@@ -410,6 +411,7 @@ fn edited_geometry_parent_relative_transforms_flips_and_grid_roundtrip() {
             col: Some(3),
             row_span: 1,
             col_span: 2,
+            ..GridPlacement::default()
         })
     );
 

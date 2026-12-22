@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use crate::error::{DesignError, DesignResult};
 use crate::fs::WorkspaceFs;
-use crate::ir::{AkDesignDocument, AssetSnapshot, AssetStore, NodeId};
+use crate::ir::{AkDesignDocument, AssetSnapshot, AssetStore, AssetStream, NodeId};
 use crate::limits::{
     DesignLimits, MAX_IMAGE_DECODED_BYTES, MAX_IMAGE_ENCODED_BYTES, MemoryReservation,
     RequestMemoryBudget,
@@ -237,6 +237,13 @@ impl AssetLookup for WorkspaceAssetStore {
         self.inner
             .get(hash)
             .or_else(|| normalize_asset_hash(hash).and_then(|key| self.inner.get(&key)))
+    }
+
+    fn open_asset(&self, hash: &str) -> DesignResult<Option<AssetStream<'_>>> {
+        match (self.inner.open(hash)?, normalize_asset_hash(hash)) {
+            (None, Some(key)) => self.inner.open(&key),
+            (found, _) => Ok(found),
+        }
     }
 }
 

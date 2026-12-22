@@ -36,6 +36,7 @@ fn single_file_import_emits_source_sidecar_and_assets() {
                     rotation: 0.0,
                     font_size: 14.0,
                     first_character: Some(0),
+                    emoji_code_points: Vec::new(),
                 }],
                 glyph_blobs: vec![0],
                 raw_kiwi_bytes: vec![0],

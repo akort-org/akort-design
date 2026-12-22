@@ -105,7 +105,8 @@ impl ArenaItem for PaintCmd {
             | PaintCmd::PopMaskGroup
             | PaintCmd::BackgroundBlur { .. }
             | PaintCmd::DropShadow { .. }
-            | PaintCmd::InnerShadow { .. } => {}
+            | PaintCmd::InnerShadow { .. }
+            | PaintCmd::DrawInlineImage { .. } => {}
         }
     }
 
@@ -122,6 +123,8 @@ impl ArenaItem for PaintCmd {
                 slot_bytes::<BgBlurSpec>(bg_blurs.capacity())
             }
             PaintCmd::DrawSvgIcon { tinted_svg, .. } => Some(tinted_svg.capacity()),
+            // Clones share the pixels, but every command is charged for all of them.
+            PaintCmd::DrawInlineImage { image, .. } => Some(image.rgba().len()),
             PaintCmd::BeginSubtree { .. }
             | PaintCmd::EndSubtree
             | PaintCmd::PushClip { .. }
@@ -265,8 +268,8 @@ pub(super) fn release_freed(
 #[cfg(test)]
 mod tests {
     use super::super::{
-        DisplayList, DisplayListBuilder, PackedGradientStop, PathFillRule, PathId, PathVerb,
-        StrokeSpec,
+        DisplayList, DisplayListBuilder, InlineImage, PackedGradientStop, PathFillRule, PathId,
+        PathVerb, StrokeSpec,
     };
     use super::*;
     use crate::ir::{
@@ -329,6 +332,7 @@ mod tests {
             | PaintCmd::StrokeBoolean { paint, .. } => paint_bytes(paint),
             PaintCmd::PushIsolatedLayer { bg_blurs, .. } => vec_bytes(bg_blurs),
             PaintCmd::DrawSvgIcon { tinted_svg, .. } => tinted_svg.capacity(),
+            PaintCmd::DrawInlineImage { image, .. } => image.rgba().len(),
             _ => 0,
         }
     }
@@ -416,6 +420,16 @@ mod tests {
             scaling_factor: 1.0,
             filters: None,
             is_video_poster: false,
+        }
+    }
+
+    fn inline(image: InlineImage) -> PaintCmd {
+        PaintCmd::DrawInlineImage {
+            image,
+            transform: ID,
+            node_size: [1.0, 1.0],
+            blend_mode: BlendMode::Normal,
+            opacity: 1.0,
         }
     }
 
@@ -522,6 +536,7 @@ mod tests {
             open_shape: false,
             svg_hairline_compat: false,
         };
+        let pixels = InlineImage::new(5, 3, vec![255; 60]).unwrap();
         let commands = [
             isolated_layer(slack_vec([blur, blur])),
             fill(image()),
@@ -541,11 +556,19 @@ mod tests {
                 svg_size: [1.0, 1.0],
                 node_size: [1.0, 1.0],
             },
+            inline(pixels.clone()),
+            inline(pixels),
             PaintCmd::PopIsolatedLayer,
         ];
         for cmd in commands {
+            let is_inline = matches!(cmd, PaintCmd::DrawInlineImage { .. });
+            let (reserved, slots) = (b.reserved_bytes(), b.commands.capacity());
             b.push_cmd(cmd).unwrap();
             assert_builder_covers_live(&b);
+            if is_inline {
+                assert_eq!(b.commands.capacity(), slots);
+                assert_eq!(b.reserved_bytes(), reserved + 60);
+            }
         }
         b.push_diagnostic_dedup(CapabilityDiagnostic {
             code: slack_str("code"),
@@ -593,8 +616,11 @@ mod tests {
             assert_eq!(b.has_active_clip(), expected, "after {label}");
             assert_builder_covers_live(&b);
         };
+        let pixel = InlineImage::new(1, 1, vec![0; 4]).unwrap();
         step(PaintCmd::EndSubtree, false);
+        step(inline(pixel.clone()), false);
         step(clip(), true);
+        step(inline(pixel), true);
         step(isolated_layer(Vec::new()), false);
         step(clip(), true);
         step(PaintCmd::PopClip, false);

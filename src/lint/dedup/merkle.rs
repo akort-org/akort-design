@@ -150,6 +150,10 @@ fn feed_instance_override(h: &mut Sha256, ov: &InstanceOverride) {
             feed_f32(h, *width);
             feed_f32(h, *height);
         }
+        OverrideValue::Layer(layer) => {
+            feed_str(h, "Layer");
+            feed_str(h, &format!("{layer:?}"));
+        }
     }
 }
 

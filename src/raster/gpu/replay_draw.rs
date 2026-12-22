@@ -10,9 +10,12 @@ use self::coverage::{
     stroke_coverage,
 };
 use self::encode::{Cover, CoverInputs, Fan, PixelRect, bind, msaa_texels, view, white_uniform};
-use self::paint::{ReadyPaint, fetch_image, gradient_stop_reads, rect_path, resolve_paint};
+use self::paint::{
+    ReadyPaint, fetch_image, gradient_stop_reads, rect_path, resolve_paint, samples_nearest,
+};
 use super::device::PooledTexture;
 use super::flatten::{FlattenedPath, WindingRoute};
+use super::images::GpuImage;
 use super::pack::{
     PAINT_BLEND_SHIFT, PAINT_FLAG_MASK, PAINT_FLAG_NEAREST, PAINT_KIND_IMAGE, PaintUniform,
     blend_mode_id,
@@ -25,8 +28,8 @@ use crate::error::DesignResult;
 use crate::ir::{BlendMode, CapabilityDiagnostic, StrokeAlign, Transform2D};
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
 use crate::raster::display_list::{
-    BooleanId, DisplayList, EffectSource, PathData, PathFillRule, PathId, ResolvedPaint,
-    StrokeSpec, build_skia_stroke_from_spec,
+    BooleanId, DisplayList, EffectSource, InlineImage, PathData, PathFillRule, PathId,
+    ResolvedPaint, StrokeSpec, build_skia_stroke_from_spec,
 };
 use crate::raster::paint::{dash_and_stroke_budgeted, dash_path_budgeted, is_custom_blend_mode};
 use crate::raster::transforms::skia_to_transform2d;
@@ -543,6 +546,75 @@ fn draw_boolean(
     paint_shape(session, shape, &ready, paint.blend_mode)
 }
 
+/// The node-local rectangle `[0, 0, node_size]` that an image is stretched over.
+struct ImageQuad {
+    canvas_ts: Transform2D,
+    canvas: Transform,
+    inverse: Transform,
+    node_size: [f32; 2],
+    path: PathData,
+}
+
+impl ImageQuad {
+    /// `None` when the rectangle is empty or collapses on the canvas.
+    fn new(
+        session: &GpuReplaySession<'_>,
+        transform: Transform2D,
+        node_size: [f32; 2],
+    ) -> DesignResult<Option<Self>> {
+        let canvas_ts = session.canvas_ts(transform)?;
+        let canvas = transform2d_to_skia(canvas_ts);
+        let [width, height] = node_size;
+        let area = Rect::from_xywh(0.0, 0.0, width, height).filter(|_| width > 0.0 && height > 0.0);
+        let (Some(inverse), Some(area)) = (canvas.invert(), area) else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            canvas_ts,
+            canvas,
+            inverse,
+            node_size,
+            path: rect_path(area),
+        }))
+    }
+
+    fn image_to_canvas(&self, image: &GpuImage) -> Transform {
+        let (width, height) = image.size();
+        let [node_w, node_h] = self.node_size;
+        self.canvas
+            .pre_scale(node_w / width as f32, node_h / height as f32)
+    }
+
+    fn fill(
+        self,
+        session: &mut GpuReplaySession<'_>,
+        image: Arc<GpuImage>,
+        nearest: bool,
+        blend_mode: BlendMode,
+        opacity: f32,
+    ) -> DesignResult<()> {
+        session.retain_image(Arc::clone(&image));
+        let (width, height) = image.size();
+        let ready = ReadyPaint {
+            uniform: PaintUniform {
+                inv_ts: skia_to_transform2d(self.inverse),
+                node_size: self.node_size,
+                opacity: opacity.clamp(0.0, 1.0),
+                paint_kind: PAINT_KIND_IMAGE,
+                flags: if nearest { PAINT_FLAG_NEAREST } else { 0 },
+                image_size: [width as f32, height as f32],
+                ..white_uniform([1; 2])
+            },
+            canvas_ts: self.canvas_ts,
+            stops: None,
+            image: Some(image),
+            fit_area: None,
+        };
+        let rule = PathFillRule::NonZero;
+        fill_path(session, &self.path, rule, &ready, blend_mode)
+    }
+}
+
 /// Draws an icon of `svg_size` user units scaled to `node_size`; `transform` maps into the scene.
 pub fn draw_svg_icon(
     session: &mut GpuReplaySession<'_>,
@@ -552,14 +624,12 @@ pub fn draw_svg_icon(
     svg_size: [f32; 2],
     node_size: [f32; 2],
 ) -> DesignResult<()> {
-    let canvas_ts = session.canvas_ts(transform)?;
-    let canvas = transform2d_to_skia(canvas_ts);
     let node_size = node_size.map(|side| side.max(1.0));
-    let area = Rect::from_xywh(0.0, 0.0, node_size[0], node_size[1]);
-    let (Some(inverse), Some(area)) = (canvas.invert(), area) else {
+    let Some(quad) = ImageQuad::new(session, transform, node_size)? else {
         return Ok(());
     };
     // One texel per frame pixel; the slack absorbs rounding above a whole number.
+    let canvas = quad.canvas;
     let stretch = [canvas.sx.hypot(canvas.ky), canvas.kx.hypot(canvas.sy)];
     let wanted = [0, 1].map(|axis: usize| (node_size[axis] * stretch[axis] - 0.01).ceil());
     let max_side = session.ctx.limits.max_texture_dimension_2d as f32;
@@ -574,42 +644,46 @@ pub fn draw_svg_icon(
         };
         push_diagnostic_dedup_into(session.diagnostics, diagnostic);
     }
-    let image_size = wanted.map(|side| side.clamp(1.0, max_side));
-    let px_size = (image_size[0] as u32, image_size[1] as u32);
+    let [width, height] = wanted.map(|side| side.clamp(1.0, max_side) as u32);
     let image = session.with_reclaim(|s| {
         s.images.svg_icon(
             s.ctx,
             s.budget,
             tinted_svg,
             svg_size,
-            px_size,
+            (width, height),
             s.diagnostics,
         )
     })?;
-    session.retain_image(Arc::clone(&image));
 
     // Fractional offsets stay bilinear, which is how the CPU's vector edges fall on the pixel grid.
-    let to_canvas = canvas.pre_scale(node_size[0] / image_size[0], node_size[1] / image_size[1]);
+    let to_canvas = quad.image_to_canvas(&image);
     let aligned = !to_canvas.has_scale()
         && !to_canvas.has_skew()
         && to_canvas.tx.fract() == 0.0
         && to_canvas.ty.fract() == 0.0;
-    let ready = ReadyPaint {
-        uniform: PaintUniform {
-            inv_ts: skia_to_transform2d(inverse),
-            node_size,
-            paint_kind: PAINT_KIND_IMAGE,
-            flags: if aligned { PAINT_FLAG_NEAREST } else { 0 },
-            image_size,
-            ..white_uniform([1; 2])
-        },
-        canvas_ts,
-        stops: None,
-        image: Some(image),
-        fit_area: None,
+    quad.fill(session, image, aligned, BlendMode::Normal, 1.0)
+}
+
+/// Stretches `image` over `node_size`; `transform` maps into the scene.
+pub fn draw_inline_image(
+    session: &mut GpuReplaySession<'_>,
+    _draw: &mut DrawState,
+    image: &InlineImage,
+    transform: Transform2D,
+    node_size: [f32; 2],
+    blend_mode: BlendMode,
+    opacity: f32,
+) -> DesignResult<()> {
+    if opacity <= 0.0 {
+        return Ok(());
+    }
+    let Some(quad) = ImageQuad::new(session, transform, node_size)? else {
+        return Ok(());
     };
-    let (quad, rule) = (rect_path(area), PathFillRule::NonZero);
-    fill_path(session, &quad, rule, &ready, BlendMode::Normal)
+    let image = session.with_reclaim(|s| s.images.inline_image(s.ctx, s.budget, image))?;
+    let nearest = samples_nearest(quad.image_to_canvas(&image));
+    quad.fill(session, image, nearest, blend_mode, opacity)
 }
 
 /// Unclipped `[x0, y0, x1, y1]` of `source` in current-frame pixels, or `None` without coverage; charges any work it encodes.

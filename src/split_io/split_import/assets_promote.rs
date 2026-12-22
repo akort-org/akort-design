@@ -53,6 +53,7 @@ pub(super) fn push_planned_write(
         precondition: precondition_for(&rel_path, existing_digests),
         rel_path,
         contents,
+        stream_source: None,
     });
     Ok(())
 }
@@ -115,6 +116,7 @@ pub(super) fn append_asset_writes(
     total_bytes: &mut usize,
     limits: &DesignLimits,
 ) -> DesignResult<()> {
+    assets.require_materialized("split-import asset planning")?;
     let mut seen_paths: BTreeMap<String, &[u8]> = BTreeMap::new();
     for (key, bytes) in &assets.blobs {
         if bytes.len() > MAX_IMAGE_ENCODED_BYTES {
@@ -142,6 +144,7 @@ pub(super) fn append_asset_writes(
             precondition: precondition_for(&rel_path, existing_digests),
             rel_path,
             contents: bytes.clone(),
+            stream_source: None,
         });
     }
     Ok(())
@@ -454,7 +457,8 @@ fn traverse_emitted_subtree<'a>(
                 | OverrideValue::Visible(_)
                 | OverrideValue::ComponentSwap(_)
                 | OverrideValue::Opacity(_)
-                | OverrideValue::Size { .. } => 0,
+                | OverrideValue::Size { .. }
+                | OverrideValue::Layer(_) => 0,
             });
         }
         *max_depth = (*max_depth).max(depth.saturating_add(extra));

@@ -426,7 +426,8 @@ pub(super) fn rewrite_node_refs(
             | OverrideValue::Visible(_)
             | OverrideValue::Property(_)
             | OverrideValue::Opacity(_)
-            | OverrideValue::Size { .. } => {}
+            | OverrideValue::Size { .. }
+            | OverrideValue::Layer(_) => {}
         }
     }
     for style_val in node.style_refs.values_mut() {

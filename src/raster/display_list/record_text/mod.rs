@@ -488,6 +488,7 @@ mod tests {
             rotation: 0.0,
             font_size,
             first_character: Some(first),
+            emoji_code_points: Vec::new(),
         }
     }
 

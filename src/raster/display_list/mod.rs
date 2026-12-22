@@ -16,6 +16,8 @@ pub(crate) use record_strokes::{
     ExpandedStroke, StrokeAlignClip, build_skia_stroke_from_spec, expand_stroke_path_for_scale,
 };
 
+use std::sync::Arc;
+
 use tiny_skia::Path;
 
 use self::charge::{
@@ -117,6 +119,45 @@ pub struct BgBlurSpec {
     pub radius: f32,
 }
 
+/// Premultiplied sRGB RGBA8 pixels, row-major without padding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineImage {
+    width: u32,
+    height: u32,
+    rgba: Arc<[u8]>,
+}
+
+impl InlineImage {
+    pub fn new(width: u32, height: u32, rgba: Vec<u8>) -> DesignResult<Self> {
+        let expected = (u64::from(width) * u64::from(height))
+            .checked_mul(4)
+            .and_then(|bytes| usize::try_from(bytes).ok());
+        if width == 0 || height == 0 || expected != Some(rgba.len()) {
+            return Err(DesignError::Validation(format!(
+                "inline image of {width}x{height} px cannot hold {} RGBA bytes",
+                rgba.len()
+            )));
+        }
+        Ok(Self {
+            width,
+            height,
+            rgba: rgba.into(),
+        })
+    }
+
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    pub fn rgba(&self) -> &[u8] {
+        &self.rgba
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum PaintCmd {
     BeginSubtree {
@@ -215,6 +256,14 @@ pub enum PaintCmd {
         transform: Transform2D,
         svg_size: [f32; 2],
         node_size: [f32; 2],
+    },
+    /// Stretches `image` over the local rect from the origin to `node_size`.
+    DrawInlineImage {
+        image: InlineImage,
+        transform: Transform2D,
+        node_size: [f32; 2],
+        blend_mode: BlendMode,
+        opacity: f32,
     },
 }
 
@@ -706,6 +755,29 @@ mod tests {
 
         drop(dl);
         assert_eq!(budget.current_bytes(), 0);
+    }
+
+    #[test]
+    fn inline_images_accept_only_exact_pixel_buffers() {
+        let pixels: Vec<u8> = (0..24).collect();
+        let image = InlineImage::new(3, 2, pixels.clone()).unwrap();
+        assert_eq!((image.width(), image.height()), (3, 2));
+        assert_eq!(image.rgba(), pixels);
+
+        for (width, height, len) in [
+            (0, 2, 0),
+            (3, 0, 0),
+            (3, 2, 0),
+            (3, 2, 23),
+            (3, 2, 25),
+            (u32::MAX, u32::MAX, 0),
+        ] {
+            let result = InlineImage::new(width, height, vec![0; len]);
+            assert!(
+                matches!(result, Err(DesignError::Validation(_))),
+                "{width}x{height} accepted {len} bytes"
+            );
+        }
     }
 
     #[test]

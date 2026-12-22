@@ -376,6 +376,23 @@ impl<'a, 'd> GpuDisplayListReplayer<'a, 'd> {
                     session, draw, tinted_svg, *transform, *svg_size, *node_size,
                 )?;
             }
+            PaintCmd::DrawInlineImage {
+                image,
+                transform,
+                node_size,
+                blend_mode,
+                opacity,
+            } => {
+                replay_draw::draw_inline_image(
+                    session,
+                    draw,
+                    image,
+                    *transform,
+                    *node_size,
+                    *blend_mode,
+                    *opacity,
+                )?;
+            }
         }
         Ok(idx + 1)
     }
@@ -813,7 +830,7 @@ pub(super) mod tests {
     fn replay_accepts_every_command_variant() {
         let dl = every_variant();
         let kinds: HashSet<_> = dl.commands.iter().map(std::mem::discriminant).collect();
-        assert_eq!(kinds.len(), 19, "the fixture must hold every PaintCmd");
+        assert_eq!(kinds.len(), 19, "every PaintCmd but DrawInlineImage");
         cpu_render(&dl, None).unwrap();
         let Some(mut rig) = Rig::new("replay_accepts_every_command_variant") else {
             return;

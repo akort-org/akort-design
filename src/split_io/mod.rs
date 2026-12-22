@@ -219,7 +219,8 @@ pub(crate) fn node_uses_tokens_or_styles(node: &NodeRecord) -> bool {
         | OverrideValue::Property(_)
         | OverrideValue::ComponentSwap(_)
         | OverrideValue::Opacity(_)
-        | OverrideValue::Size { .. } => false,
+        | OverrideValue::Size { .. }
+        | OverrideValue::Layer(_) => false,
     })
 }
 

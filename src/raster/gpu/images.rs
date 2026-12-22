@@ -14,7 +14,7 @@ use crate::error::{DesignError, DesignResult};
 use crate::ir::{CapabilityDiagnostic, Transform2D};
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
 use crate::raster::cpu::{CpuReplayParams, CpuTinySkiaBackend, DecodedImage, ImageRejection};
-use crate::raster::display_list::{DisplayListBuilder, PaintCmd};
+use crate::raster::display_list::{DisplayListBuilder, InlineImage, PaintCmd};
 use crate::raster::{alloc_budgeted_pixmap, push_diagnostic_dedup_into};
 use crate::traits::AssetLookup;
 
@@ -238,6 +238,19 @@ impl GpuImageCache {
             push_diagnostic_dedup_into(diagnostics, diagnostic.clone());
         }
         Ok(image)
+    }
+
+    /// Uploads the pixels of `image` unchanged and at their own size.
+    pub fn inline_image(
+        &mut self,
+        ctx: &GpuContext,
+        budget: &RequestMemoryBudget,
+        image: &InlineImage,
+    ) -> DesignResult<Arc<GpuImage>> {
+        let _ = (ctx, budget, image);
+        Err(DesignError::UnsupportedFeature(
+            "inline images are not supported by the GPU renderer yet".to_owned(),
+        ))
     }
 
     // Uploads in flight hold host and staging memory, so native waits for them before giving up.

@@ -387,11 +387,13 @@ pub fn extract_component_with_limits(
             rel_path: target_kebab_path.to_owned(),
             contents: new_component_src.into_bytes(),
             precondition: FilePrecondition::Absent,
+            stream_source: None,
         },
         PlannedFileWrite {
             rel_path: owner_rel_path,
             contents: updated_owner_src.into_bytes(),
             precondition: owner_precondition,
+            stream_source: None,
         },
     ];
     writes.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));

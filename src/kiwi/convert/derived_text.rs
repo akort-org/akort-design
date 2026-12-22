@@ -47,6 +47,7 @@ pub(super) fn extract_derived_glyphs_and_truncation(
             rotation: f32_f("rotation"),
             font_size: f32_f("fontSize"),
             first_character: g.field("firstCharacter").and_then(KiwiValue::as_u32),
+            emoji_code_points: Vec::new(),
         };
         push_budgeted_vec(&mut glyphs, glyph, budget, res)?;
     }

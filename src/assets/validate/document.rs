@@ -546,6 +546,11 @@ fn check_node_floats(node_id: &NodeId, node: &NodeRecord) -> DesignResult<()> {
                 check_finite(*width, &ctx)?;
                 check_finite(*height, &ctx)?;
             }
+            OverrideValue::Layer(layer) => {
+                for value in layer.float_values() {
+                    check_finite(value, &ctx)?;
+                }
+            }
             OverrideValue::Text(_)
             | OverrideValue::Icon(_)
             | OverrideValue::ImageAsset(_)

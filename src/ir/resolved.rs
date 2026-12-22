@@ -1,8 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::io::{Cursor, Read};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::ErrorCode;
+use crate::error::{DesignError, DesignResult, ErrorCode};
 use crate::ir::backend::ResolvedRenderBackend;
 use crate::ir::code_connect::{CapabilityDiagnostic, PixelDiffReport};
 use crate::ir::layout::{LayoutBox, ViewportSpec};
@@ -24,10 +27,74 @@ pub struct AssetSnapshot {
     pub byte_len: usize,
 }
 
+/// Uncompressed asset bytes behind a reader, with their exact length.
+pub struct AssetStream<'a> {
+    pub byte_len: u64,
+    pub reader: Box<dyn Read + Send + 'a>,
+}
+
+impl<'a> AssetStream<'a> {
+    pub fn from_slice(bytes: &'a [u8]) -> Self {
+        Self {
+            byte_len: bytes.len() as u64,
+            reader: Box::new(Cursor::new(bytes)),
+        }
+    }
+}
+
+impl fmt::Debug for AssetStream<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AssetStream")
+            .field("byte_len", &self.byte_len)
+            .finish_non_exhaustive()
+    }
+}
+
+pub trait AssetStreamSource: Send + Sync {
+    fn byte_len(&self) -> u64;
+    /// Opens a fresh reader at offset 0; may be called more than once.
+    fn open(&self) -> DesignResult<AssetStream<'_>>;
+}
+
+#[derive(Clone)]
+pub struct AssetSourceHandle(Arc<dyn AssetStreamSource>);
+
+impl AssetSourceHandle {
+    pub fn new(source: impl AssetStreamSource + 'static) -> Self {
+        Self(Arc::new(source))
+    }
+
+    pub fn byte_len(&self) -> u64 {
+        self.0.byte_len()
+    }
+
+    pub fn open(&self) -> DesignResult<AssetStream<'_>> {
+        self.0.open()
+    }
+}
+
+impl fmt::Debug for AssetSourceHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AssetSourceHandle")
+            .field("byte_len", &self.byte_len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for AssetSourceHandle {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for AssetSourceHandle {}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct AssetStore {
     pub blobs: BTreeMap<String, Vec<u8>>,
     pub meta: BTreeMap<String, AssetSnapshot>,
+    #[serde(skip)]
+    pub lazy_sources: BTreeMap<String, AssetSourceHandle>,
     #[serde(skip)]
     pub budget_guard: ReservationHandle,
 }
@@ -58,8 +125,49 @@ impl AssetStore {
         self.budget_guard.push(res);
     }
 
+    /// Registers a streamed asset; an in-memory blob with the same key keeps precedence.
+    pub fn insert_lazy(
+        &mut self,
+        sha256: impl Into<String>,
+        source: AssetSourceHandle,
+        meta: AssetSnapshot,
+    ) {
+        let key = sha256.into();
+        if !self.blobs.contains_key(&key) {
+            self.meta.insert(key.clone(), meta);
+        }
+        self.lazy_sources.insert(key, source);
+    }
+
+    /// Returns in-memory bytes only: `None` for lazy assets, which must be read through `open`.
     pub fn get(&self, sha256: &str) -> Option<&[u8]> {
         self.blobs.get(sha256).map(Vec::as_slice)
+    }
+
+    pub fn contains(&self, sha256: &str) -> bool {
+        self.blobs.contains_key(sha256) || self.lazy_sources.contains_key(sha256)
+    }
+
+    /// Streams an asset from its blob, else its lazy source; `Ok(None)` when it is unknown.
+    pub fn open(&self, sha256: &str) -> DesignResult<Option<AssetStream<'_>>> {
+        if let Some(bytes) = self.get(sha256) {
+            return Ok(Some(AssetStream::from_slice(bytes)));
+        }
+        self.lazy_sources
+            .get(sha256)
+            .map(AssetSourceHandle::open)
+            .transpose()
+    }
+
+    /// Fails when lazy assets exist, for callers that only read `blobs`.
+    pub fn require_materialized(&self, operation: &str) -> DesignResult<()> {
+        if self.lazy_sources.is_empty() {
+            return Ok(());
+        }
+        Err(DesignError::UnsupportedFeature(format!(
+            "{operation} does not support streamed assets ({} not loaded in memory)",
+            self.lazy_sources.len()
+        )))
     }
 
     pub fn extend_budget_guard(&mut self, other: ReservationHandle) {
@@ -69,6 +177,7 @@ impl AssetStore {
     pub fn merge_from(&mut self, other: AssetStore) {
         self.blobs.extend(other.blobs);
         self.meta.extend(other.meta);
+        self.lazy_sources.extend(other.lazy_sources);
         self.budget_guard.extend(other.budget_guard);
     }
 }
@@ -588,4 +697,93 @@ pub struct CompiledFigArtifact {
     pub sha256: String,
     pub bytes_len: usize,
     pub cache_hit: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct BytesSource(Vec<u8>);
+
+    impl AssetStreamSource for BytesSource {
+        fn byte_len(&self) -> u64 {
+            self.0.len() as u64
+        }
+
+        fn open(&self) -> DesignResult<AssetStream<'_>> {
+            Ok(AssetStream::from_slice(&self.0))
+        }
+    }
+
+    fn lazy(bytes: &[u8]) -> AssetSourceHandle {
+        AssetSourceHandle::new(BytesSource(bytes.to_vec()))
+    }
+
+    fn read_asset(store: &AssetStore, key: &str) -> Vec<u8> {
+        let mut stream = store.open(key).unwrap().expect("asset is known");
+        let mut out = Vec::new();
+        stream.reader.read_to_end(&mut out).unwrap();
+        assert_eq!(stream.byte_len, out.len() as u64);
+        out
+    }
+
+    #[test]
+    fn lazy_source_streams_twice_from_the_start() {
+        let mut store = AssetStore::new();
+        store.insert_lazy("a", lazy(b"lazy bytes"), AssetSnapshot::default());
+        assert!(store.contains("a"));
+        assert!(store.get("a").is_none());
+        assert_eq!(read_asset(&store, "a"), b"lazy bytes");
+        assert_eq!(read_asset(&store, "a"), b"lazy bytes");
+    }
+
+    #[test]
+    fn blob_wins_over_lazy_source_in_either_insert_order() {
+        let blob_meta = AssetSnapshot {
+            ext: "png".to_owned(),
+            ..AssetSnapshot::default()
+        };
+        let mut blob_first = AssetStore::new();
+        blob_first.insert("a", b"blob".to_vec(), blob_meta.clone());
+        blob_first.insert_lazy("a", lazy(b"lazy bytes"), AssetSnapshot::default());
+        let mut lazy_first = AssetStore::new();
+        lazy_first.insert_lazy("a", lazy(b"lazy bytes"), AssetSnapshot::default());
+        lazy_first.insert("a", b"blob".to_vec(), blob_meta.clone());
+        for store in [blob_first, lazy_first] {
+            assert_eq!(read_asset(&store, "a"), b"blob");
+            assert_eq!(store.meta.get("a"), Some(&blob_meta));
+        }
+    }
+
+    #[test]
+    fn merge_from_keeps_lazy_sources() {
+        let mut target = AssetStore::new();
+        target.insert_lazy("a", lazy(b"first"), AssetSnapshot::default());
+        let mut other = AssetStore::new();
+        other.insert_lazy("b", lazy(b"second"), AssetSnapshot::default());
+        target.merge_from(other);
+        assert_eq!(read_asset(&target, "a"), b"first");
+        assert_eq!(read_asset(&target, "b"), b"second");
+        assert!(target.meta.contains_key("b"));
+    }
+
+    #[test]
+    fn require_materialized_rejects_only_lazy_stores() {
+        let mut store = AssetStore::new();
+        store.insert("a", b"blob".to_vec(), AssetSnapshot::default());
+        assert!(store.require_materialized("export").is_ok());
+        store.insert_lazy("b", lazy(b"lazy bytes"), AssetSnapshot::default());
+        let err = store.require_materialized("export").unwrap_err();
+        let DesignError::UnsupportedFeature(message) = err else {
+            panic!("unexpected error: {err:?}");
+        };
+        assert!(message.contains("export") && message.contains("(1 "));
+    }
+
+    #[test]
+    fn unknown_hash_opens_as_none() {
+        let store = AssetStore::new();
+        assert!(!store.contains("missing"));
+        assert!(store.open("missing").unwrap().is_none());
+    }
 }

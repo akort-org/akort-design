@@ -109,6 +109,7 @@ fn e2e_interrupted_commit_blocks_mcp_without_writes_and_vcs_recover_restores() {
             rel_path: "screens/home.akdesign".to_owned(),
             contents: partial.as_bytes().to_vec(),
             precondition: FilePrecondition::from_digest(&digest),
+            stream_source: None,
         }],
         deletes: Vec::new(),
     };

@@ -134,6 +134,7 @@ fn estimate_document_clone_bytes(doc: &AkDesignDocument) -> usize {
                     add(ps.len() * sz::<Paint>())
                 }
                 OverrideValue::Property(pv) => add(pv.estimated_heap_bytes()),
+                OverrideValue::Layer(layer) => add(layer.heap_bytes()),
                 OverrideValue::Visible(_)
                 | OverrideValue::Opacity(_)
                 | OverrideValue::Size { .. } => {}

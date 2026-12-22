@@ -20,10 +20,11 @@ use super::blob_table::{BlobBytesLookup, capture_preserved_fields, push_budgeted
 use super::component_props::{
     PreservedPropDefs, collect_prop_def_canonical_map, resolve_prop_def_canonical_chains,
 };
-use super::import_media::{ImportedMedia, read_container_and_media};
+use super::import_media::{FigImportSource, ImportedMedia, read_container_and_media};
 use super::internal_components::{HiddenAliases, SceneCandidates, SceneWire};
 use super::layout::extract_grid_track_guids;
 use super::node_import::{NodeProjectionCtx, project_node_record_from_nc};
+use super::override_paths::OverridePathIndex;
 use super::paints::{effect_from_kiwi, paint_from_kiwi};
 use super::text::text_style_from_nc;
 use super::utf::{
@@ -41,7 +42,7 @@ pub fn import_fig_with_budget(
     budget: &RequestMemoryBudget,
 ) -> DesignResult<(AkDesignDocument, AssetStore)> {
     let limits = DesignLimits::default();
-    import_fig_inner(fig_bytes, budget, &limits)
+    import_fig_inner(FigImportSource::Bytes(fig_bytes), budget, &limits)
 }
 
 pub fn import_fig_with_limits(
@@ -50,7 +51,7 @@ pub fn import_fig_with_limits(
 ) -> DesignResult<(AkDesignDocument, AssetStore)> {
     let limits = limits.clamped_to_hard_ceilings();
     let budget = RequestMemoryBudget::new(limits.max_peak_request_bytes);
-    import_fig_inner(fig_bytes, &budget, &limits)
+    import_fig_inner(FigImportSource::Bytes(fig_bytes), &budget, &limits)
 }
 
 pub fn import_fig_with_budget_and_limits(
@@ -58,9 +59,17 @@ pub fn import_fig_with_budget_and_limits(
     budget: &RequestMemoryBudget,
     limits: &DesignLimits,
 ) -> DesignResult<(AkDesignDocument, AssetStore)> {
+    import_fig_source_with_budget_and_limits(FigImportSource::Bytes(fig_bytes), budget, limits)
+}
+
+pub fn import_fig_source_with_budget_and_limits(
+    source: FigImportSource<'_>,
+    budget: &RequestMemoryBudget,
+    limits: &DesignLimits,
+) -> DesignResult<(AkDesignDocument, AssetStore)> {
     let limits = limits.clamped_to_hard_ceilings();
     let effective_budget = budget.with_effective_cap(limits.max_peak_request_bytes);
-    import_fig_inner(fig_bytes, &effective_budget, &limits)
+    import_fig_inner(source, &effective_budget, &limits)
 }
 
 pub(super) fn decode_node_slice(
@@ -81,20 +90,12 @@ pub(super) fn decode_node_slice(
 }
 
 fn import_fig_inner(
-    fig_bytes: &[u8],
+    source: FigImportSource<'_>,
     budget: &RequestMemoryBudget,
     limits: &DesignLimits,
 ) -> DesignResult<(AkDesignDocument, AssetStore)> {
-    if fig_bytes.len() > limits.max_fig_input_bytes {
-        return Err(DesignError::LimitExceeded {
-            limit: "MAX_FIG_INPUT_BYTES",
-            actual: fig_bytes.len() as u64,
-            max: limits.max_fig_input_bytes as u64,
-        });
-    }
-
     let (container, mut container_reservation, media) =
-        read_container_and_media(fig_bytes, budget, limits)?;
+        read_container_and_media(source, budget, limits)?;
     let ImportedMedia {
         mut assets,
         wire_to_sha256: asset_wire_to_sha256,
@@ -501,6 +502,7 @@ fn import_fig_inner(
     let mut prop_def_entries_seen: usize = 0;
     let max_prop_entries = limits.max_nodes.saturating_mul(16);
     let mut prop_defs_res = budget.try_reserve(0)?;
+    let mut override_paths = OverridePathIndex::default();
 
     let scene_plan = scene_candidates.plan(&internal_canvas_guids, budget)?;
     for candidate in scene_plan.ordered {
@@ -515,6 +517,7 @@ fn import_fig_inner(
             budget,
             &mut prop_defs_res,
         )?;
+        override_paths.record_node(&nc, guid, parent_guid, budget)?;
         let ntype = nc.field("type").and_then(KiwiValue::as_str).unwrap_or("");
 
         let plugins = plugin_data_from_nc(&nc);
@@ -705,6 +708,7 @@ fn import_fig_inner(
         max_prop_entries,
         max_nesting_depth: limits.max_instance_depth,
         cumulative_prop_entries: Cell::new(prop_def_entries_seen),
+        override_paths: &override_paths,
     };
     let blob_lookup = BlobBytesLookup::WireSlices {
         raw: &data_raw,
@@ -776,6 +780,12 @@ fn import_fig_inner(
     drop(schema);
     drop(schema_reservation);
 
+    let import_diagnostics = override_paths.finish(
+        &mut preserved,
+        &guid_to_node_id,
+        budget,
+        &mut preserved_reservation,
+    )?;
     preserved.asset_wire_to_sha256 = asset_wire_to_sha256;
     preserved.wire_store = wire_store;
     container_reservation.resize(preserved.schema_blob.len())?;
@@ -783,10 +793,12 @@ fn import_fig_inner(
     preserved_reservation.absorb(wire_store_res);
 
     populate_baseline_digests(&mut preserved, &doc);
-    doc.preserved = Some(SharedPreservedFigData::with_budget_guard(
+    let mut shared_preserved = SharedPreservedFigData::with_budget_guard(
         preserved,
         ReservationHandle::from_reservation(preserved_reservation),
-    ));
+    );
+    shared_preserved.set_import_diagnostics(import_diagnostics);
+    doc.preserved = Some(shared_preserved);
     assets.attach_reservation(media_reservation);
     Ok((doc, assets))
 }

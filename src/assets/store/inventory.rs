@@ -5,9 +5,12 @@ use sha2::{Digest, Sha256};
 use super::{ALLOWED_EXTENSIONS, AssetReference, normalize_asset_hash};
 use crate::error::{DesignError, DesignResult};
 use crate::fs::WorkspaceFs;
-use crate::ir::{AkDesignDocument, AssetStore, NodeId, OverrideValue, Paint, PaintKind};
+use crate::ir::{
+    AkDesignDocument, AssetSourceHandle, AssetStore, NodeId, OverrideValue, Paint, PaintKind,
+};
 
 const DIGEST_DOMAIN: &[u8] = b"akort-design:assets:v1\0";
+const LAZY_DIGEST_DOMAIN: &[u8] = b"akort-design:assets:lazy:v1\0";
 
 pub fn collect_asset_references(doc: &AkDesignDocument) -> Vec<AssetReference> {
     let mut refs = Vec::new();
@@ -67,7 +70,8 @@ pub fn collect_asset_references(doc: &AkDesignDocument) -> Vec<AssetReference> {
                 | OverrideValue::Property(_)
                 | OverrideValue::ComponentSwap(_)
                 | OverrideValue::Opacity(_)
-                | OverrideValue::Size { .. } => {}
+                | OverrideValue::Size { .. }
+                | OverrideValue::Layer(_) => {}
             }
         }
     }
@@ -207,10 +211,18 @@ pub fn find_orphan_assets(
     Ok(orphans)
 }
 
+fn lazy_only_sources(store: &AssetStore) -> impl Iterator<Item = (&String, &AssetSourceHandle)> {
+    store
+        .lazy_sources
+        .iter()
+        .filter(|(hash, _)| !store.blobs.contains_key(*hash))
+}
+
 pub fn find_orphan_assets_in_store(store: &AssetStore, doc: &AkDesignDocument) -> Vec<String> {
     let referenced = collect_referenced_asset_hashes(doc);
     let mut orphans = Vec::new();
-    for hash in store.blobs.keys() {
+    let lazy_keys = lazy_only_sources(store).map(|(hash, _)| hash);
+    for hash in store.blobs.keys().chain(lazy_keys) {
         let lower = hash.to_ascii_lowercase();
         if !referenced.contains(lower.as_str()) {
             let ext = store.meta.get(hash).map_or("bin", |meta| meta.ext.as_str());
@@ -233,6 +245,20 @@ pub fn canonical_assets_digest(store: &AssetStore) -> String {
         hasher.update(ext.as_bytes());
         hasher.update((bytes.len() as u64).to_le_bytes());
         hasher.update(bytes);
+    }
+    let lazy_count = lazy_only_sources(store).count() as u64;
+    if lazy_count > 0 {
+        hasher.update(LAZY_DIGEST_DOMAIN);
+        hasher.update(lazy_count.to_le_bytes());
+        // Keys are content SHA-256 digests, so the bytes need not be read.
+        for (sha256, source) in lazy_only_sources(store) {
+            let ext = store.meta.get(sha256).map_or("", |meta| meta.ext.as_str());
+            hasher.update((sha256.len() as u64).to_le_bytes());
+            hasher.update(sha256.as_bytes());
+            hasher.update((ext.len() as u64).to_le_bytes());
+            hasher.update(ext.as_bytes());
+            hasher.update(source.byte_len().to_le_bytes());
+        }
     }
     hex::encode(hasher.finalize())
 }

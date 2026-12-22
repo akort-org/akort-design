@@ -21,7 +21,32 @@ pub(super) struct ImportedMedia {
     pub(super) reservation: MemoryReservation,
 }
 
+/// Where the `.fig` input is read from.
+#[derive(Clone, Copy)]
+pub enum FigImportSource<'a> {
+    Bytes(&'a [u8]),
+}
+
 pub(super) fn read_container_and_media(
+    source: FigImportSource<'_>,
+    budget: &RequestMemoryBudget,
+    limits: &DesignLimits,
+) -> DesignResult<(FigContainer, MemoryReservation, ImportedMedia)> {
+    match source {
+        FigImportSource::Bytes(fig_bytes) => {
+            if fig_bytes.len() > limits.max_fig_input_bytes {
+                return Err(DesignError::LimitExceeded {
+                    limit: "MAX_FIG_INPUT_BYTES",
+                    actual: fig_bytes.len() as u64,
+                    max: limits.max_fig_input_bytes as u64,
+                });
+            }
+            read_from_bytes(fig_bytes, budget, limits)
+        }
+    }
+}
+
+fn read_from_bytes(
     fig_bytes: &[u8],
     budget: &RequestMemoryBudget,
     limits: &DesignLimits,

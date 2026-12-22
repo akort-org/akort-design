@@ -532,6 +532,8 @@ fn format_instance_override(out: &mut String, ov: &InstanceOverride, indent: usi
         OverrideValue::Size { width, height } => {
             let _ = writeln!(out, " size=[{}, {}]", fmt_f32(*width), fmt_f32(*height));
         }
+        // No syntax yet: the parser rejects this key, so the override cannot be lost silently.
+        OverrideValue::Layer(_) => out.push_str(" layer=unsupported\n"),
     }
 }
 

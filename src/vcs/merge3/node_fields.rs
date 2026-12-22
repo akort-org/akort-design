@@ -180,7 +180,8 @@ fn remap_override_value(value: &OverrideValue, remap: &BTreeMap<NodeId, NodeId>)
         | OverrideValue::Property(_)
         | OverrideValue::StrokePaints(_)
         | OverrideValue::Opacity(_)
-        | OverrideValue::Size { .. } => value.clone(),
+        | OverrideValue::Size { .. }
+        | OverrideValue::Layer(_) => value.clone(),
     }
 }
 

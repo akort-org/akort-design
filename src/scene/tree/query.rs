@@ -3,11 +3,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::binding::{BindingField, binding_covers_field};
 use crate::ir::{
-    AkDesignDocument, CapabilityDiagnostic, InstanceOverride, NodeId, NodeKind, NodeRecord,
-    OverrideValue, Paint, PropertyValue, TextData,
+    AkDesignDocument, CapabilityDiagnostic, InstanceOverride, LayerOverride, NodeId, NodeKind,
+    NodeRecord, OverrideValue, Paint, PropertyValue, TextData,
 };
 use crate::limits::DesignLimits;
 
+use super::inherit::select_bindings;
 use super::{
     is_fill_binding_field, is_fill_style_key, is_opacity_binding_field, is_size_binding_field,
     is_stroke_binding_field, is_stroke_style_key,
@@ -371,6 +372,40 @@ fn replace_text_color_with_fills(node: &mut NodeRecord) {
     }
 }
 
+/// Unbinds the properties `layer` set on `node`; a shorthand keeps driving the sides that were not set.
+fn drop_layer_bindings(node: &mut NodeRecord, layer: &LayerOverride) {
+    let has_layout = node.auto_layout.is_some();
+    let padding = layer.padding.as_ref().filter(|_| has_layout);
+    let spacing = layer.spacing.as_ref().filter(|_| has_layout);
+    let font = layer.font.as_ref().filter(|_| node.text.is_some());
+    let is_set = |field: BindingField| match field {
+        BindingField::StrokeWeight
+        | BindingField::BorderTopWeight
+        | BindingField::BorderRightWeight
+        | BindingField::BorderBottomWeight
+        | BindingField::BorderLeftWeight => layer.stroke_weight.is_some(),
+        BindingField::PaddingTop => padding.is_some_and(|p| p.top.is_some()),
+        BindingField::PaddingRight => padding.is_some_and(|p| p.right.is_some()),
+        BindingField::PaddingBottom => padding.is_some_and(|p| p.bottom.is_some()),
+        BindingField::PaddingLeft => padding.is_some_and(|p| p.left.is_some()),
+        // Grid gaps are stored in the same auto layout fields as the flex gaps.
+        BindingField::Gap | BindingField::GridColumnGap => spacing.is_some_and(|s| s.gap.is_some()),
+        BindingField::CounterAxisSpacing | BindingField::GridRowGap => {
+            spacing.is_some_and(|s| s.counter_axis.is_some())
+        }
+        BindingField::FontFamily => font.is_some_and(|f| f.family.is_some()),
+        BindingField::FontStyle => {
+            font.is_some_and(|f| f.style.is_some() || f.weight.is_some() || f.italic.is_some())
+        }
+        BindingField::FontSize => font.is_some_and(|f| f.size.is_some()),
+        BindingField::LineHeight => font.is_some_and(|f| f.line_height.is_some()),
+        BindingField::LetterSpacing => font.is_some_and(|f| f.letter_spacing.is_some()),
+        _ => false,
+    };
+    let kept = select_bindings(&node.variable_bindings.fields, |field| !is_set(field));
+    node.variable_bindings.fields = kept.into_iter().collect();
+}
+
 pub(super) fn apply_matching_overrides(
     node: &mut NodeRecord,
     rel_path: &str,
@@ -483,6 +518,10 @@ pub(super) fn apply_matching_overrides(
                     .fields
                     .retain(|k, _| !is_size_binding_field(k));
                 flags.size_overridden = true;
+            }
+            OverrideValue::Layer(layer) => {
+                layer.apply_to(node);
+                drop_layer_bindings(node, layer);
             }
             OverrideValue::Property(_) => {}
         }
@@ -617,4 +656,102 @@ pub(super) fn select_component_variant<'a>(
     }
 
     Ok(first_variant)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{
+        AutoLayout, LayerFontOverride, LayerPaddingOverride, LayerSpacingOverride, Stroke,
+    };
+
+    fn bound_node(keys: &[&str]) -> NodeRecord {
+        let mut node = NodeRecord {
+            id: NodeId::new("n"),
+            strokes: vec![Stroke::default()],
+            ..NodeRecord::default()
+        };
+        node.variable_bindings.fields = keys
+            .iter()
+            .map(|key| ((*key).to_owned(), format!("t.{key}")))
+            .collect();
+        node
+    }
+
+    fn apply(node: &mut NodeRecord, layer: LayerOverride) -> Vec<(String, String)> {
+        let overrides = [ScopedOverride {
+            target_path: "n".to_owned(),
+            value: OverrideValue::Layer(Box::new(layer)),
+        }];
+        apply_matching_overrides(node, "n", "n", "n", &overrides);
+        let fields = &node.variable_bindings.fields;
+        fields.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+    }
+
+    fn pairs(expected: &[(&str, &str)]) -> Vec<(String, String)> {
+        expected
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn layer_override_unbinds_only_what_it_sets() {
+        let mut node = bound_node(&[
+            "BORDER_TOP_WEIGHT",
+            "STACK_SPACING",
+            "counter_axis_spacing",
+            "font_size",
+            "line_height",
+            "opacity",
+            "stroke_weight",
+        ]);
+        node.auto_layout = Some(AutoLayout::default());
+        node.text = Some(TextData::default());
+        let layer = LayerOverride {
+            stroke_weight: Some(3.0),
+            spacing: Some(LayerSpacingOverride {
+                gap: Some(8.0),
+                ..LayerSpacingOverride::default()
+            }),
+            font: Some(LayerFontOverride {
+                size: Some(20.0),
+                ..LayerFontOverride::default()
+            }),
+            ..LayerOverride::default()
+        };
+        let left = apply(&mut node, layer);
+        let expected = [
+            ("counter_axis_spacing", "t.counter_axis_spacing"),
+            ("line_height", "t.line_height"),
+            ("opacity", "t.opacity"),
+        ];
+        assert_eq!(left, pairs(&expected));
+        assert_eq!(node.strokes[0].weight, 3.0);
+        assert_eq!(node.auto_layout.expect("auto layout").gap, 8.0);
+        assert_eq!(node.text.expect("text").default_style.font_size, 20.0);
+    }
+
+    #[test]
+    fn layer_padding_side_keeps_the_shorthand_for_other_sides() {
+        let layer = LayerOverride {
+            padding: Some(LayerPaddingOverride {
+                left: Some(2.0),
+                ..LayerPaddingOverride::default()
+            }),
+            ..LayerOverride::default()
+        };
+        let mut node = bound_node(&["padding"]);
+        node.auto_layout = Some(AutoLayout::default());
+        let expected = [
+            ("padding_bottom", "t.padding"),
+            ("padding_right", "t.padding"),
+            ("padding_top", "t.padding"),
+        ];
+        assert_eq!(apply(&mut node, layer.clone()), pairs(&expected));
+
+        let mut without_layout = bound_node(&["padding"]);
+        let left = apply(&mut without_layout, layer);
+        assert_eq!(left, pairs(&[("padding", "t.padding")]));
+    }
 }

@@ -31,6 +31,7 @@ fn write_op(rel: &str, contents: Vec<u8>, precondition: FilePrecondition) -> Pla
         rel_path: rel.to_owned(),
         contents,
         precondition,
+        stream_source: None,
     }
 }
 

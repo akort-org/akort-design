@@ -240,6 +240,7 @@ fn extract_component_prevents_id_collision_preserves_layout_and_validates_overri
             col: Some(2),
             row_span: 2,
             col_span: 3,
+            ..GridPlacement::default()
         });
         hero.constraints = Constraints {
             horizontal: ConstraintAxis::Stretch,
@@ -421,6 +422,7 @@ fn extract_component_prevents_id_collision_preserves_layout_and_validates_overri
             col: Some(2),
             row_span: 2,
             col_span: 3,
+            ..GridPlacement::default()
         })
     );
     assert_eq!(inst.constraints.horizontal, ConstraintAxis::Stretch);

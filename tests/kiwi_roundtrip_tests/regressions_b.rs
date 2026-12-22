@@ -210,6 +210,7 @@ fn editing_grid_parent_preserves_untouched_child_placement() {
             col: Some(3),
             row_span: 1,
             col_span: 1,
+            ..GridPlacement::default()
         })
     );
 
@@ -283,6 +284,7 @@ fn editing_grid_parent_preserves_untouched_child_placement() {
             col: Some(3),
             row_span: 1,
             col_span: 1,
+            ..GridPlacement::default()
         }),
         "editing Grid parent with foreign track GUIDs must preserve untouched child placement"
     );
@@ -334,6 +336,7 @@ fn editing_grid_parent_preserves_untouched_child_placement() {
             col: Some(3),
             row_span: 1,
             col_span: 1,
+            ..GridPlacement::default()
         }),
         "untouched child anchor must reconcile to parent's newly emitted track GUIDs"
     );

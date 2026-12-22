@@ -168,6 +168,7 @@ fn capture_derived_symbol_text(
             truncated_height,
             glyphs,
             truncation_start_index,
+            transform_offset: None,
         };
         map.insert(key, item);
     }

@@ -391,6 +391,14 @@ impl<'d> Scene<'d> {
                     let [width, height] = node_size.map(|side| f64::from(side.max(1.0)));
                     Extent::mapped(transform, [0.0, 0.0, width, height])
                 }
+                PaintCmd::DrawInlineImage {
+                    transform,
+                    node_size,
+                    ..
+                } => {
+                    let [width, height] = node_size.map(f64::from);
+                    Extent::mapped(transform, [0.0, 0.0, width, height])
+                }
             };
             if let Some(layer) = stack.last_mut() {
                 layer.inside = layer.inside.union(touched);

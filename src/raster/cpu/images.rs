@@ -13,7 +13,7 @@ use crate::limits::{
     RequestMemoryBudget, estimate_image_decode_scratch_bytes, estimate_image_decode_total_bytes,
 };
 use crate::raster::display_list::record_icons::icon_usvg_options;
-use crate::raster::display_list::{DisplayList, ResolvedPaint, StopRange};
+use crate::raster::display_list::{DisplayList, InlineImage, ResolvedPaint, StopRange};
 use crate::raster::{alloc_budgeted_mask, alloc_budgeted_pixmap, paint};
 
 use super::CpuTinySkiaBackend;
@@ -407,6 +407,25 @@ impl CpuTinySkiaBackend<'_> {
         target.draw_pixmap(0, 0, scratch.as_ref(), &pp, Transform::identity(), clip);
         Ok(())
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw_inline_image(
+        &mut self,
+        target: &mut Pixmap,
+        clip: Option<&Mask>,
+        image: &InlineImage,
+        transform: Transform,
+        node_size: [f32; 2],
+        blend_mode: BlendMode,
+        opacity: f32,
+    ) -> DesignResult<()> {
+        let _ = (
+            target, clip, image, transform, node_size, blend_mode, opacity,
+        );
+        Err(DesignError::UnsupportedFeature(
+            "inline images are not supported by the CPU renderer yet".to_owned(),
+        ))
+    }
 }
 
 fn rgba_bytes(w: u32, h: u32) -> usize {
@@ -570,4 +589,51 @@ fn probe_image_header(bytes: &[u8]) -> Option<(ImageDecodeFormat, u32, u32)> {
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::Transform2D;
+    use crate::raster::cpu::CpuReplayParams;
+    use crate::raster::display_list::{DisplayListBuilder, PaintCmd};
+    use crate::traits::AssetLookup;
+
+    struct NoAssets;
+
+    impl AssetLookup for NoAssets {
+        fn get_asset(&self, _: &str) -> Option<&[u8]> {
+            None
+        }
+    }
+
+    #[test]
+    fn inline_images_fail_loudly_instead_of_being_skipped() {
+        let budget = RequestMemoryBudget::new(64 * 1024);
+        let mut builder =
+            DisplayListBuilder::new([0.0, 0.0, 4.0, 4.0], None, budget.clone()).unwrap();
+        builder
+            .push_cmd(PaintCmd::DrawInlineImage {
+                image: InlineImage::new(1, 1, vec![255; 4]).unwrap(),
+                transform: Transform2D::identity(),
+                node_size: [4.0, 4.0],
+                blend_mode: BlendMode::Normal,
+                opacity: 1.0,
+            })
+            .unwrap();
+        let params = CpuReplayParams {
+            viewport_ts: Transform::identity(),
+            eff_scale: 1.0,
+            band_cull_active: false,
+            band_cull_pad_px: 0.0,
+        };
+        let mut target = Pixmap::new(4, 4).unwrap();
+        let result = CpuTinySkiaBackend::new(&NoAssets, budget).replay_into_pixmap(
+            &builder.finish(),
+            &mut target,
+            params,
+            &mut Vec::new(),
+        );
+        assert!(matches!(result, Err(DesignError::UnsupportedFeature(_))));
+    }
 }

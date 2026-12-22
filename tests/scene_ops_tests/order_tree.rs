@@ -523,6 +523,7 @@ fn instance_inherits_component_layout_and_style_while_preserving_overrides() {
         col: Some(1),
         row_span: 1,
         col_span: 2,
+        ..GridPlacement::default()
     });
     inst_inherit.constraints = Constraints {
         horizontal: ConstraintAxis::Stretch,
@@ -605,6 +606,7 @@ fn instance_inherits_component_layout_and_style_while_preserving_overrides() {
             col: Some(1),
             row_span: 1,
             col_span: 2,
+            ..GridPlacement::default()
         })
     );
     assert_eq!(

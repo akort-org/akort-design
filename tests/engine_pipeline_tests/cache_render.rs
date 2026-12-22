@@ -54,6 +54,7 @@ fn tx_mcp_read_only_isolation_and_zero_mutation() {
             rel_path: "scratch.txt".to_owned(),
             contents: b"after".to_vec(),
             precondition: precondition_for(engine.fs(), "scratch.txt"),
+            stream_source: None,
         }],
         deletes: Vec::new(),
     };

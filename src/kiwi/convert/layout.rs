@@ -539,6 +539,7 @@ pub(super) fn import_node_layout_and_grid(
                 .field("gridColumnSpan")
                 .and_then(KiwiValue::as_u32)
                 .unwrap_or(1),
+            ..GridPlacement::default()
         })
     } else {
         None

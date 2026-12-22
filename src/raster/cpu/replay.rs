@@ -298,6 +298,25 @@ impl CpuTinySkiaBackend<'_> {
                     let (target, clip) = surfaces.target_and_clip();
                     self.draw_svg_icon(target, clip, tinted_svg, ts, *svg_size, *node_size)?;
                 }
+                PaintCmd::DrawInlineImage {
+                    image,
+                    transform,
+                    node_size,
+                    blend_mode,
+                    opacity,
+                } => {
+                    let ts = view.canvas_ts(*transform);
+                    let (target, clip) = surfaces.target_and_clip();
+                    self.draw_inline_image(
+                        target,
+                        clip,
+                        image,
+                        ts,
+                        *node_size,
+                        *blend_mode,
+                        *opacity,
+                    )?;
+                }
             }
             idx = next;
         }

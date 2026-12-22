@@ -802,7 +802,8 @@ fn overrides_match_preserved(
                 | OverrideValue::Property(_)
                 | OverrideValue::ComponentSwap(_)
                 | OverrideValue::Opacity(_)
-                | OverrideValue::Size { .. } => {}
+                | OverrideValue::Size { .. }
+                | OverrideValue::Layer(_) => {}
             }
         }
     }

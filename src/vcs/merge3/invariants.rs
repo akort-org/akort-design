@@ -76,7 +76,8 @@ pub(super) fn collect_node_token_refs(node: &NodeRecord, out: &mut Vec<(String, 
             | OverrideValue::Property(_)
             | OverrideValue::ComponentSwap(_)
             | OverrideValue::Opacity(_)
-            | OverrideValue::Size { .. } => continue,
+            | OverrideValue::Size { .. }
+            | OverrideValue::Layer(_) => continue,
         };
         for (pidx, paint) in paints.iter().enumerate() {
             collect_paint_token_refs(

@@ -606,6 +606,7 @@ fn document_retained_bytes(doc: &AkDesignDocument) -> usize {
                 Ov::ComponentSwap(id) => add(id.capacity()),
                 Ov::Fills(ps) | Ov::StrokePaints(ps) => add(ps.capacity() * sz::<Paint>()),
                 Ov::Property(pv) => add(pv.estimated_heap_bytes()),
+                Ov::Layer(layer) => add(layer.heap_bytes()),
                 Ov::Visible(_) | Ov::Opacity(_) | Ov::Size { .. } => {}
             }
         }
@@ -722,6 +723,7 @@ pub(crate) fn run_vcs_merge_with_budget(
         for store in [ba, ta, oa].into_iter().flatten() {
             combined.blobs.extend(store.blobs);
             combined.meta.extend(store.meta);
+            combined.lazy_sources.extend(store.lazy_sources);
             drop(store.budget_guard);
         }
         combined

@@ -381,7 +381,8 @@ fn is_override_value_eligible(node: &NodeRecord, value: &OverrideValue) -> bool 
         | OverrideValue::Fills(_)
         | OverrideValue::StrokePaints(_)
         | OverrideValue::Opacity(_)
-        | OverrideValue::Size { .. } => true,
+        | OverrideValue::Size { .. }
+        | OverrideValue::Layer(_) => true,
         OverrideValue::Property(_) | OverrideValue::ComponentSwap(_) => matches!(
             node.kind,
             NodeKind::Instance | NodeKind::Component | NodeKind::ComponentSet

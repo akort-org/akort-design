@@ -92,6 +92,9 @@ pub struct DesignLimits {
     pub max_mcp_response_bytes: usize,
     pub max_inspector_json_bytes: usize,
     pub max_inspector_depth: usize,
+    /// Cap on the whole `.fig` container size; `None` means unlimited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_fig_container_bytes: Option<u64>,
 }
 
 impl Default for DesignLimits {
@@ -124,6 +127,7 @@ impl Default for DesignLimits {
             max_mcp_response_bytes: MAX_MCP_RESPONSE_BYTES,
             max_inspector_json_bytes: MAX_INSPECTOR_JSON_BYTES,
             max_inspector_depth: MAX_INSPECTOR_DEPTH,
+            max_fig_container_bytes: None,
         }
     }
 }
@@ -158,6 +162,7 @@ impl DesignLimits {
             max_mcp_response_bytes: 4 * 1024 * 1024,
             max_inspector_json_bytes: 1024 * 1024,
             max_inspector_depth: 16,
+            max_fig_container_bytes: None,
         }
     }
 
@@ -190,6 +195,7 @@ impl DesignLimits {
             max_mcp_response_bytes: HARD_MAX_MCP_RESPONSE_BYTES,
             max_inspector_json_bytes: HARD_MAX_INSPECTOR_JSON_BYTES,
             max_inspector_depth: HARD_MAX_INSPECTOR_DEPTH,
+            max_fig_container_bytes: None,
         }
     }
 
@@ -244,6 +250,7 @@ impl DesignLimits {
                 .max_inspector_json_bytes
                 .clamp(1, HARD_MAX_INSPECTOR_JSON_BYTES),
             max_inspector_depth: self.max_inspector_depth.clamp(1, HARD_MAX_INSPECTOR_DEPTH),
+            max_fig_container_bytes: clamp_optional_cap(self.max_fig_container_bytes),
         }
     }
 
@@ -294,6 +301,10 @@ impl DesignLimits {
             max_mcp_response_bytes: resolve!(max_mcp_response_bytes),
             max_inspector_json_bytes: resolve!(max_inspector_json_bytes),
             max_inspector_depth: resolve!(max_inspector_depth),
+            max_fig_container_bytes: resolve_optional_cap(
+                caller.max_fig_container_bytes,
+                manifest.and_then(|m| m.max_fig_container_bytes),
+            ),
         }
     }
 }
@@ -317,6 +328,19 @@ fn resolve_limit_field<T: Ord + Copy>(
         m
     } else {
         c.max(m)
+    }
+}
+
+fn clamp_optional_cap(cap: Option<u64>) -> Option<u64> {
+    cap.map(|v| v.max(1))
+}
+
+/// `None` is infinity here, so `Ord` on the `Option` itself (`None < Some`) must not be used.
+fn resolve_optional_cap(caller: Option<u64>, manifest: Option<u64>) -> Option<u64> {
+    match (clamp_optional_cap(caller), clamp_optional_cap(manifest)) {
+        (None, m) => m,
+        (c, None) => c,
+        (Some(c), Some(m)) => Some(c.min(m)),
     }
 }
 
@@ -635,4 +659,95 @@ pub fn estimate_image_decode_total_bytes(
     let rgba_output = w.checked_mul(h)?.checked_mul(4)?;
     let scratch = estimate_image_decode_scratch_bytes(format, width, height, encoded_len)?;
     encoded_len.checked_add(scratch)?.checked_add(rgba_output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::ProjectLimitsConfig;
+
+    fn with_cap(cap: Option<u64>) -> DesignLimits {
+        DesignLimits {
+            max_fig_container_bytes: cap,
+            ..DesignLimits::default()
+        }
+    }
+
+    fn assert_resolved(caller: Option<u64>, manifest: Option<Option<u64>>, expected: Option<u64>) {
+        let caller_limits = with_cap(caller);
+        let manifest_limits = manifest.map(with_cap);
+        for allow in [false, true] {
+            let resolved = DesignLimits::resolve_with_manifest(
+                &caller_limits,
+                allow,
+                manifest_limits.as_ref(),
+            );
+            assert_eq!(
+                resolved.max_fig_container_bytes, expected,
+                "caller={caller:?} manifest={manifest:?} allow={allow}"
+            );
+        }
+    }
+
+    #[test]
+    fn container_cap_is_unlimited_in_every_constructor() {
+        assert_eq!(DesignLimits::default().max_fig_container_bytes, None);
+        assert_eq!(DesignLimits::large_file().max_fig_container_bytes, None);
+        assert_eq!(DesignLimits::hard_max().max_fig_container_bytes, None);
+        assert_eq!(MAX_FIG_INPUT_BYTES, 16 * 1024 * 1024);
+    }
+
+    #[test]
+    fn container_cap_clamp_keeps_none_and_raises_zero() {
+        for (cap, expected) in [
+            (None, None),
+            (Some(0), Some(1)),
+            (Some(u64::MAX), Some(u64::MAX)),
+        ] {
+            let clamped = with_cap(cap).clamped_to_hard_ceilings();
+            assert_eq!(clamped.max_fig_container_bytes, expected);
+        }
+    }
+
+    #[test]
+    fn manifest_container_cap_applies_when_caller_is_default() {
+        assert_resolved(None, Some(Some(500)), Some(500));
+        assert_resolved(None, Some(Some(0)), Some(1));
+    }
+
+    #[test]
+    fn manifest_never_loosens_explicit_caller_container_cap() {
+        assert_resolved(Some(100), Some(Some(500)), Some(100));
+        assert_resolved(Some(100), Some(None), Some(100));
+    }
+
+    #[test]
+    fn tighter_manifest_container_cap_wins() {
+        assert_resolved(Some(500), Some(Some(100)), Some(100));
+    }
+
+    #[test]
+    fn container_cap_without_manifest_value_keeps_caller() {
+        assert_resolved(Some(100), None, Some(100));
+        assert_resolved(None, None, None);
+        assert_resolved(None, Some(None), None);
+    }
+
+    #[test]
+    fn project_config_validates_container_cap() {
+        let config = |cap| ProjectLimitsConfig {
+            max_fig_container_bytes: cap,
+            ..Default::default()
+        };
+        for cap in [None, Some(1), Some(u64::MAX)] {
+            let limits = config(cap).to_validated_limits().expect("valid cap");
+            assert_eq!(limits.max_fig_container_bytes, cap);
+        }
+        match config(Some(0)).to_validated_limits() {
+            Err(DesignError::Validation(message)) => {
+                assert_eq!(message, "limits.max_fig_container_bytes must be >= 1");
+            }
+            other => panic!("expected a validation error, got {other:?}"),
+        }
+    }
 }

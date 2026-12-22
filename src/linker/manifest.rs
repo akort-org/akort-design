@@ -799,6 +799,7 @@ mod tests {
                     rotation: 0.0,
                     font_size: 16.0,
                     first_character: Some(g),
+                    emoji_code_points: Vec::new(),
                 })
                 .collect();
             preserved.derived_text.insert(

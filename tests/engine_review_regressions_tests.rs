@@ -294,6 +294,7 @@ fn f156_conflict_archive_long_250_byte_filename_reversible() {
         rel_path: long.clone(),
         contents: b"post".to_vec(),
         precondition,
+        stream_source: None,
     };
     let plan = EditPlan {
         description: "long".into(),

@@ -27,6 +27,7 @@ use super::internal_components::{
 use super::layout::extract_grid_track_guids;
 use super::node_export::{NodeExportCtx, NodeExportState};
 use super::node_import::NodeProjectionCtx;
+use super::override_paths::OverridePathIndex;
 use super::raw_match::{
     document_matches_raw_nc, page_matches_raw_nc, pages_raw_positions_valid, raw_parent_pos,
     scan_primary_parent_index, set_parent_index_on_nc,
@@ -656,6 +657,7 @@ fn compile_fig_inner(
     let _prop_id_guard = ScopedPropIdMapGuard::install(prop_id_map, prop_id_res);
     let empty_w2s = BTreeMap::new();
     let wire_to_sha256 = preserved.map_or(&empty_w2s, |p| &p.asset_wire_to_sha256);
+    let override_paths = OverridePathIndex::for_export(&wctx, &id_to_g)?;
     let proj_ctx = NodeProjectionCtx {
         schema,
         guid_to_node_id: &g_to_nid,
@@ -670,6 +672,7 @@ fn compile_fig_inner(
         max_prop_entries: limits.max_nodes.saturating_mul(16),
         max_nesting_depth: limits.max_instance_depth,
         cumulative_prop_entries: Cell::new(0),
+        override_paths: &override_paths,
     };
     let resolve_var_guid = |tok: &str| -> Option<(WireGuid, VariableType)> {
         let t = tok.strip_prefix(['$', '@']).unwrap_or(tok);

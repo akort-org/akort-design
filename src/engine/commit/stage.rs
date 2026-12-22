@@ -407,6 +407,12 @@ impl TxManager {
             (limits.max_project_total_bytes as u64).min(HARD_MAX_PROJECT_TOTAL_BYTES as u64);
         let mut total_plan_bytes = 0u64;
         for write in &plan.writes {
+            if write.stream_source.is_some() {
+                return Err(DesignError::UnsupportedFeature(format!(
+                    "streamed contents for planned write `{}` cannot be committed",
+                    write.rel_path
+                )));
+            }
             let write_len = write.contents.len() as u64;
             if write_len > max_bytes {
                 return Err(DesignError::LimitExceeded {
@@ -575,7 +581,7 @@ impl TxManager {
 mod tests {
     use super::*;
     use crate::fs::{JailedFs, WorkspaceFs};
-    use crate::ir::{PlannedFileDelete, PlannedFileWrite};
+    use crate::ir::{PlannedFileDelete, PlannedFileWrite, PlannedStreamSource};
     use tempfile::TempDir;
 
     fn precond(fs: &JailedFs, rel: &str) -> FilePrecondition {
@@ -605,11 +611,13 @@ mod tests {
                     rel_path: "a.txt".to_owned(),
                     contents: b"1".to_vec(),
                     precondition: precond(&fs, "a.txt"),
+                    stream_source: None,
                 },
                 PlannedFileWrite {
                     rel_path: "b.txt".to_owned(),
                     contents: b"2".to_vec(),
                     precondition: precond(&fs, "b.txt"),
+                    stream_source: None,
                 },
             ],
             deletes: vec![PlannedFileDelete {
@@ -656,11 +664,13 @@ mod tests {
                     rel_path: "a.txt".to_owned(),
                     contents: b"1".to_vec(),
                     precondition: precond(&fs, "a.txt"),
+                    stream_source: None,
                 },
                 PlannedFileWrite {
                     rel_path: "c.txt".to_owned(),
                     contents: b"2".to_vec(),
                     precondition: precond(&fs, "c.txt"),
+                    stream_source: None,
                 },
             ],
             deletes: Vec::new(),
@@ -682,6 +692,34 @@ mod tests {
         );
     }
 
+    #[test]
+    fn streamed_write_is_rejected_without_creating_the_target() {
+        let dir = TempDir::new().expect("tempdir");
+        let tx = TxManager::new(dir.path()).expect("tx manager");
+        let plan = EditPlan {
+            description: "streamed write".to_owned(),
+            writes: vec![PlannedFileWrite {
+                rel_path: "streamed.bin".to_owned(),
+                contents: Vec::new(),
+                precondition: FilePrecondition::Absent,
+                stream_source: Some(PlannedStreamSource {
+                    sha256: sha256_hex(b"streamed"),
+                    byte_len: 8,
+                    source: None,
+                }),
+            }],
+            deletes: Vec::new(),
+        };
+        let err = tx
+            .commit_edit_plan(&plan)
+            .expect_err("streamed write must be rejected");
+        assert!(
+            matches!(&err, DesignError::UnsupportedFeature(msg) if msg.contains("streamed.bin")),
+            "unexpected error: {err:?}"
+        );
+        assert!(!dir.path().join("streamed.bin").exists());
+    }
+
     fn write_sparse_oversized(path: &std::path::Path) -> u64 {
         let len = HARD_MAX_PROJECT_TOTAL_BYTES as u64 + 4096;
         let file = std::fs::File::create(path).expect("create sparse file");
@@ -701,6 +739,7 @@ mod tests {
                 rel_path: "doc.txt".to_owned(),
                 contents: b"post-doc".to_vec(),
                 precondition: precond(&fs, "doc.txt"),
+                stream_source: None,
             }],
             deletes: Vec::new(),
         };
@@ -739,6 +778,7 @@ mod tests {
                 rel_path: "doc.txt".to_owned(),
                 contents: b"post-doc".to_vec(),
                 precondition: precond(&fs2, "doc.txt"),
+                stream_source: None,
             }],
             deletes: Vec::new(),
         };
@@ -779,6 +819,7 @@ mod tests {
                 rel_path: "fresh.txt".to_owned(),
                 contents: b"post-new".to_vec(),
                 precondition: FilePrecondition::Absent,
+                stream_source: None,
             }],
             deletes: Vec::new(),
         };

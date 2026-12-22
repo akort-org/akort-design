@@ -206,6 +206,7 @@ fn css_grid_tracks_and_placement_spans() {
         col: Some(4),
         row_span: 1,
         col_span: 1,
+        ..GridPlacement::default()
     });
 
     let mut g_span = make_rect("g-span", 0.0, 0.0, 0.0, 0.0);
@@ -216,6 +217,7 @@ fn css_grid_tracks_and_placement_spans() {
         col: Some(1),
         row_span: 1,
         col_span: 2,
+        ..GridPlacement::default()
     });
 
     let mut g_col3 = make_rect("g-col3", 0.0, 0.0, 0.0, 0.0);
@@ -226,6 +228,7 @@ fn css_grid_tracks_and_placement_spans() {
         col: Some(3),
         row_span: 2,
         col_span: 1,
+        ..GridPlacement::default()
     });
 
     let mut g_row2 = make_rect("g-row2", 0.0, 0.0, 60.0, 50.0);
@@ -234,6 +237,7 @@ fn css_grid_tracks_and_placement_spans() {
         col: Some(1),
         row_span: 1,
         col_span: 1,
+        ..GridPlacement::default()
     });
 
     let doc = make_doc(vec!["grid"], vec![grid, g_hug, g_span, g_col3, g_row2]);

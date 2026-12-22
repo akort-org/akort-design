@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::layout::ViewportSpec;
 use crate::ir::preserved::SharedPreservedFigData;
-use crate::ir::resolved::{AssetStore, ParityManifest};
+use crate::ir::resolved::{AssetSourceHandle, AssetStore, AssetStream, ParityManifest};
 use crate::ir::variable::VariableValue;
 use crate::ir::{AkDesignDocument, DocumentColorProfile, NodeId};
 use crate::limits::DesignLimits;
@@ -86,19 +86,20 @@ pub struct ProjectLimitsConfig {
     pub max_inspector_json_bytes: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_inspector_depth: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_fig_container_bytes: Option<u64>,
 }
 
 impl ProjectLimitsConfig {
     pub fn to_validated_limits(&self) -> DesignResult<DesignLimits> {
         let mut limits = self.profile.unwrap_or_default().to_limits();
+        let zero_error =
+            |field: &str| DesignError::Validation(format!("limits.{field} must be >= 1"));
         macro_rules! apply_override {
             ($field:ident) => {
                 if let Some(value) = self.$field {
                     if value == 0 {
-                        return Err(DesignError::Validation(format!(
-                            "limits.{} must be >= 1",
-                            stringify!($field)
-                        )));
+                        return Err(zero_error(stringify!($field)));
                     }
                     limits.$field = value;
                 }
@@ -131,6 +132,12 @@ impl ProjectLimitsConfig {
         apply_override!(max_mcp_response_bytes);
         apply_override!(max_inspector_json_bytes);
         apply_override!(max_inspector_depth);
+        if let Some(value) = self.max_fig_container_bytes {
+            if value == 0 {
+                return Err(zero_error("max_fig_container_bytes"));
+            }
+            limits.max_fig_container_bytes = Some(value);
+        }
         Ok(limits.clamped_to_hard_ceilings())
     }
 }
@@ -324,11 +331,53 @@ impl FilePrecondition {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlannedStreamSource {
+    /// Lowercase hex digest of the streamed bytes.
+    pub sha256: String,
+    pub byte_len: u64,
+    #[serde(skip)]
+    pub source: Option<AssetSourceHandle>,
+}
+
+impl PlannedStreamSource {
+    pub fn new(sha256: impl Into<String>, source: AssetSourceHandle) -> Self {
+        Self {
+            sha256: sha256.into(),
+            byte_len: source.byte_len(),
+            source: Some(source),
+        }
+    }
+
+    /// Opens a fresh reader; fails for a deserialized plan, which carries no source.
+    pub fn open(&self) -> DesignResult<AssetStream<'_>> {
+        match &self.source {
+            Some(source) => source.open(),
+            None => Err(DesignError::Validation(format!(
+                "planned stream {} ({} bytes) has no attached source",
+                self.sha256, self.byte_len
+            ))),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct PlannedFileWrite {
     pub rel_path: String,
     pub contents: Vec<u8>,
     pub precondition: FilePrecondition,
+    /// When set, the bytes come from this source and `contents` is empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_source: Option<PlannedStreamSource>,
+}
+
+impl PlannedFileWrite {
+    pub fn planned_len(&self) -> u64 {
+        match &self.stream_source {
+            Some(stream) => stream.byte_len,
+            None => self.contents.len() as u64,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]

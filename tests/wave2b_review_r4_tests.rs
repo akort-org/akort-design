@@ -348,6 +348,7 @@ fn f224_fd_pinned_engine_survives_rename_and_rejects_non_dir() {
             rel_path: "tx_pinned.akdesign".to_owned(),
             contents: b"artboard \"T\" id=\"t\" w=10 h=10\n".to_vec(),
             precondition: akort_design::ir::FilePrecondition::Absent,
+            stream_source: None,
         }],
         deletes: Vec::new(),
     };

@@ -92,6 +92,10 @@ pub struct GridPlacement {
     pub col: Option<u32>,
     pub row_span: u32,
     pub col_span: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grid_child_horizontal_align: Option<Align>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grid_child_vertical_align: Option<Align>,
 }
 
 impl Default for GridPlacement {
@@ -101,6 +105,8 @@ impl Default for GridPlacement {
             col: None,
             row_span: 1,
             col_span: 1,
+            grid_child_horizontal_align: None,
+            grid_child_vertical_align: None,
         }
     }
 }

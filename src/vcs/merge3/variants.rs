@@ -344,7 +344,8 @@ fn canonical_override_entry(ov: &InstanceOverride) -> Option<(String, String)> {
         | OverrideValue::Fills(_)
         | OverrideValue::StrokePaints(_)
         | OverrideValue::Opacity(_)
-        | OverrideValue::Size { .. } => None,
+        | OverrideValue::Size { .. }
+        | OverrideValue::Layer(_) => None,
     }
 }
 
@@ -778,7 +779,8 @@ pub(super) fn validate_instance_overrides_with_limits(
                 | OverrideValue::ComponentSwap(_)
                 | OverrideValue::StrokePaints(_)
                 | OverrideValue::Opacity(_)
-                | OverrideValue::Size { .. } => false,
+                | OverrideValue::Size { .. }
+                | OverrideValue::Layer(_) => false,
             };
             if ov.target_path.is_empty() {
                 if matches!(ov.value, OverrideValue::Property(PropertyValue::Object(_))) {

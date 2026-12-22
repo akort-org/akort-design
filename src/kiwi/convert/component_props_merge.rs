@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, VecDeque};
 
-use crate::error::DesignResult;
+use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     ComponentPropType as PT, NodeId, NodeKind, NodeRecord, OverrideValue as OV, Paint,
     PropertyValue as PV, VariableType, WireGuid,
@@ -49,7 +49,7 @@ fn prop_assign_kiwi(dg: WireGuid, val: &OV, ids: &GMap, sc: &KiwiSchema) -> Opti
             (kobj!("guidValue" => tg), "SYMBOL_ID", sv)
         }
         OV::Icon(_) | OV::ImageAsset(_) | OV::Fills(_) | OV::StrokePaints(_) => return None,
-        OV::Opacity(_) | OV::Size { .. } | OV::Property(_) => return None,
+        OV::Opacity(_) | OV::Size { .. } | OV::Property(_) | OV::Layer(_) => return None,
     };
     let mut m = kmap!("defID" => g2k(dg), "value" => pv);
     let ok = sc.enum_value("VariableDataType", dt).is_some()
@@ -191,6 +191,12 @@ pub(super) fn export_component_props_and_overrides(
                 height: h,
             } if w.is_finite() && h.is_finite() => Some(("size", vector_to_kiwi(*w, *h))),
             OV::Opacity(_) | OV::Size { .. } => None,
+            OV::Layer(_) => {
+                return Err(DesignError::UnsupportedFeature(format!(
+                    "layer override `{}` cannot be written to .fig yet",
+                    ov.target_path
+                )));
+            }
             OV::Icon(_) | OV::ImageAsset(_) | OV::Property(_) => None,
         };
         if let Some((k, v)) = kv {

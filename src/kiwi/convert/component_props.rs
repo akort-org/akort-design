@@ -290,6 +290,7 @@ impl OvSink<'_, '_, '_> {
             OV::ComponentSwap(id) => id.as_str().len(),
             OV::Fills(ps) | OV::StrokePaints(ps) => ps.iter().map(paint_bytes).sum(),
             OV::Property(pv) => pv.estimated_heap_bytes(),
+            OV::Layer(layer) => layer.heap_bytes(),
             OV::Visible(_) | OV::Opacity(_) | OV::Size { .. } => 0,
         };
         reserve_additional(self.b, self.res, tp.len() + vbytes)?;
@@ -353,7 +354,10 @@ pub(super) fn import_native_instance_overrides(
             }
             continue;
         }
-        let pts: Vec<_> = gs.iter().map(|g| gnid(*g, ctx).0).collect();
+        let ids = ctx
+            .override_paths
+            .resolve_path(sym, &gs, ctx.guid_to_node_id);
+        let pts: Vec<_> = ids.iter().map(NodeId::as_str).collect();
         let tp = pts.join("/");
         if let Some(sg) = ov.field("overriddenSymbolID").and_then(vguid) {
             sink.push(&tp, OV::ComponentSwap(gnid(sg, ctx)))?;
@@ -600,6 +604,7 @@ mod tests {
     };
     use crate::limits::{DesignLimits, RequestMemoryBudget};
 
+    use super::super::override_paths::OverridePathIndex;
     use super::*;
 
     macro_rules! kmap {
@@ -616,6 +621,7 @@ mod tests {
                 var_guid_to_token: $vars, style_guid_to_name: &es, wire_to_sha256: &ew,
                 grid_parent_row_index: &eg, grid_parent_col_index: &eg, prop_def_to_canonical: $can,
                 max_prop_entries: 1_000, max_nesting_depth: 32, cumulative_prop_entries: Cell::new(0),
+                override_paths: &OverridePathIndex::default(),
             };
             $($body)*
         }};

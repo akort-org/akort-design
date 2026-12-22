@@ -394,6 +394,7 @@ impl DesignEngine {
                         rel_path: rel_path.clone(),
                         contents: content.as_bytes().to_vec(),
                         precondition: FilePrecondition::from_digest(digest),
+                        stream_source: None,
                     });
                 }
                 Some(EditPlan {
@@ -542,6 +543,7 @@ impl DesignEngine {
                             rel_path: rel_path.clone(),
                             contents: formatted.into_bytes(),
                             precondition: FilePrecondition::from_digest(digest),
+                            stream_source: None,
                         });
                     }
                     Some(EditPlan {

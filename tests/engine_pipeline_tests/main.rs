@@ -43,6 +43,7 @@ fn tx_crash_mid_conflict_tmp_write_never_leaves_partial_final() {
             rel_path: "a.txt".to_owned(),
             contents: b"post-a".to_vec(),
             precondition: precondition_for(&fs, "a.txt"),
+            stream_source: None,
         }],
         deletes: Vec::new(),
     };
@@ -112,6 +113,7 @@ fn tx_crash_after_rollback_exchange_e2_archived_on_repeat_recover() {
             rel_path: "a.txt".to_owned(),
             contents: b"post-a".to_vec(),
             precondition: precondition_for(&fs, "a.txt"),
+            stream_source: None,
         }],
         deletes: Vec::new(),
     };
@@ -171,6 +173,7 @@ fn tx_finding_f1_write_new_rollback_crash_restores_concurrent_edit_on_repeat_rec
             rel_path: "created.txt".to_owned(),
             contents: b"post-new".to_vec(),
             precondition: FilePrecondition::Absent,
+            stream_source: None,
         }],
         deletes: Vec::new(),
     };

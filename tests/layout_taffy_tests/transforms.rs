@@ -281,36 +281,42 @@ fn f53_oversized_grid_span_returns_error_instead_of_overflow() {
             col: Some(1),
             row_span: 1,
             col_span: u32::MAX,
+            ..GridPlacement::default()
         },
         GridPlacement {
             row: Some(1),
             col: Some(1),
             row_span: 1,
             col_span: 40_000,
+            ..GridPlacement::default()
         },
         GridPlacement {
             row: Some(1),
             col: Some(30_000),
             row_span: 1,
             col_span: 5_000,
+            ..GridPlacement::default()
         },
         GridPlacement {
             row: Some(1),
             col: Some(1),
             row_span: 1,
             col_span: 0,
+            ..GridPlacement::default()
         },
         GridPlacement {
             row: Some(30_000),
             col: Some(1),
             row_span: 5_000,
             col_span: 1,
+            ..GridPlacement::default()
         },
         GridPlacement {
             row: Some(0),
             col: Some(1),
             row_span: 1,
             col_span: 1,
+            ..GridPlacement::default()
         },
     ];
 

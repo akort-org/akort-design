@@ -244,7 +244,7 @@ fn inheritable_bindings(inst: &NodeRecord, comp: &NodeRecord) -> Vec<(String, St
 }
 
 /// The bindings of `from` limited to the fields that `keeps` accepts.
-fn select_bindings(
+pub(super) fn select_bindings(
     from: &BTreeMap<String, String>,
     keeps: impl Fn(BindingField) -> bool,
 ) -> Vec<(String, String)> {

@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::ir::layout::{Align, AutoLayout, ExplicitLayoutFields, GridPlacement, SizingMode};
 use crate::ir::paint::{BlendMode, CornerRadii, Effect, Paint, Stroke, StrokeWeights};
 use crate::ir::property::PropertyValue;
-use crate::ir::text::TextData;
+use crate::ir::text::{LetterSpacing, LineHeight, TextData, TextStyle};
 use crate::ir::variable::VariableBindings;
 use crate::ir::{NodeId, SourceId, WireGuid, normalize_f32};
 
@@ -160,6 +160,207 @@ impl ComponentPropDef {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct LayerPaddingOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub right: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bottom: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left: Option<f32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct LayerSpacingOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gap: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counter_axis: Option<f32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct LayerSizingOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub horizontal: Option<SizingMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vertical: Option<SizingMode>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct LayerFontOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub family: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weight: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub italic: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_height: Option<LineHeight>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub letter_spacing: Option<LetterSpacing>,
+}
+
+impl LayerFontOverride {
+    fn apply_to(&self, style: &mut TextStyle) {
+        if let Some(family) = &self.family {
+            style.font.family.clone_from(family);
+        }
+        if let Some(name) = &self.style {
+            style.font.style.clone_from(name);
+        }
+        set_if_some(&mut style.font.weight, self.weight);
+        set_if_some(&mut style.font.italic, self.italic);
+        set_if_some(&mut style.font_size, self.size);
+        set_if_some(&mut style.line_height, self.line_height);
+        set_if_some(&mut style.letter_spacing, self.letter_spacing);
+    }
+}
+
+fn set_if_some<T: Copy>(target: &mut T, value: Option<T>) {
+    if let Some(value) = value {
+        *target = value;
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct LayerOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arc_data: Option<EllipseArc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stroke_weight: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub padding: Option<LayerPaddingOverride>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spacing: Option<LayerSpacingOverride>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sizing: Option<LayerSizingOverride>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font: Option<LayerFontOverride>,
+}
+
+impl LayerOverride {
+    pub fn normalize(&mut self) {
+        if let Some(arc) = &mut self.arc_data {
+            arc.normalize();
+        }
+        let mut floats = vec![&mut self.stroke_weight];
+        if let Some(p) = &mut self.padding {
+            floats.extend([&mut p.top, &mut p.right, &mut p.bottom, &mut p.left]);
+        }
+        if let Some(s) = &mut self.spacing {
+            floats.extend([&mut s.gap, &mut s.counter_axis]);
+        }
+        if let Some(font) = &mut self.font {
+            floats.push(&mut font.size);
+            if let Some(line_height) = &mut font.line_height {
+                line_height.normalize();
+            }
+            if let Some(letter_spacing) = &mut font.letter_spacing {
+                letter_spacing.normalize();
+            }
+        }
+        for value in floats.into_iter().flatten() {
+            *value = normalize_f32(*value);
+        }
+    }
+
+    /// Whether no property is set, including inside the nested groups.
+    pub fn is_empty(&self) -> bool {
+        fn unset<T: Default + PartialEq>(group: &Option<T>) -> bool {
+            group.as_ref().is_none_or(|g| *g == T::default())
+        }
+        self.arc_data.is_none()
+            && self.stroke_weight.is_none()
+            && unset(&self.padding)
+            && unset(&self.spacing)
+            && unset(&self.sizing)
+            && unset(&self.font)
+    }
+
+    /// Heap bytes owned by a boxed override: the struct itself and its font strings.
+    pub fn heap_bytes(&self) -> usize {
+        let strings = self.font.as_ref().map_or(0, |font| {
+            [&font.family, &font.style]
+                .into_iter()
+                .flatten()
+                .map(String::capacity)
+                .sum()
+        });
+        std::mem::size_of::<Self>() + strings
+    }
+
+    /// Every `f32` that is set, for finiteness checks.
+    pub fn float_values(&self) -> impl Iterator<Item = f32> + '_ {
+        let arc = self
+            .arc_data
+            .map(|arc| [arc.start_angle, arc.end_angle, arc.inner_radius]);
+        let padding = self
+            .padding
+            .as_ref()
+            .map(|p| [p.top, p.right, p.bottom, p.left]);
+        let spacing = self.spacing.as_ref().map(|s| [s.gap, s.counter_axis]);
+        let font = self.font.as_ref().map(|font| {
+            let line_height = font.line_height.and_then(|value| match value {
+                LineHeight::Auto => None,
+                LineHeight::Pixels(v) | LineHeight::Percent(v) => Some(v),
+            });
+            let letter_spacing = font.letter_spacing.map(|value| match value {
+                LetterSpacing::Pixels(v) | LetterSpacing::Percent(v) => v,
+            });
+            [font.size, line_height, letter_spacing]
+        });
+        arc.into_iter()
+            .flatten()
+            .chain(self.stroke_weight)
+            .chain(padding.into_iter().flatten().flatten())
+            .chain(spacing.into_iter().flatten().flatten())
+            .chain(font.into_iter().flatten().flatten())
+    }
+
+    /// Sets the stated properties on `node`; padding and spacing need auto layout, font needs text.
+    pub fn apply_to(&self, node: &mut NodeRecord) {
+        if let Some(arc) = self.arc_data {
+            node.ellipse_arc = Some(arc);
+        }
+        if let Some(weight) = self.stroke_weight {
+            for stroke in &mut node.strokes {
+                stroke.weight = weight;
+            }
+            node.stroke_weights = None;
+        }
+        if let Some(layout) = &mut node.auto_layout {
+            if let Some(padding) = &self.padding {
+                set_if_some(&mut layout.padding.top, padding.top);
+                set_if_some(&mut layout.padding.right, padding.right);
+                set_if_some(&mut layout.padding.bottom, padding.bottom);
+                set_if_some(&mut layout.padding.left, padding.left);
+            }
+            if let Some(spacing) = &self.spacing {
+                set_if_some(&mut layout.gap, spacing.gap);
+                if spacing.counter_axis.is_some() {
+                    layout.counter_axis_spacing = spacing.counter_axis;
+                }
+            }
+        }
+        if let Some(sizing) = &self.sizing {
+            set_if_some(&mut node.layout_sizing_h, sizing.horizontal);
+            set_if_some(&mut node.layout_sizing_v, sizing.vertical);
+        }
+        if let (Some(font), Some(text)) = (&self.font, &mut node.text) {
+            font.apply_to(&mut text.default_style);
+            for run in &mut text.runs {
+                font.apply_to(&mut run.style);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum OverrideValue {
     Text(String),
@@ -172,6 +373,7 @@ pub enum OverrideValue {
     StrokePaints(Vec<Paint>),
     Opacity(f32),
     Size { width: f32, height: f32 },
+    Layer(Box<LayerOverride>),
 }
 
 impl OverrideValue {
@@ -188,6 +390,7 @@ impl OverrideValue {
                 *width = normalize_f32(*width);
                 *height = normalize_f32(*height);
             }
+            Self::Layer(layer) => layer.normalize(),
             Self::Text(_)
             | Self::Icon(_)
             | Self::ImageAsset(_)
@@ -406,5 +609,232 @@ impl NodeRecord {
         for ov in &mut self.instance_overrides {
             ov.normalize();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::layout::Padding;
+    use crate::ir::text::TextRun;
+
+    const ARC: EllipseArc = EllipseArc {
+        start_angle: 0.5,
+        end_angle: 2.0,
+        inner_radius: 0.25,
+    };
+
+    fn node() -> NodeRecord {
+        NodeRecord {
+            strokes: vec![Stroke::default(), Stroke::default()],
+            stroke_weights: Some(StrokeWeights {
+                top: 1.0,
+                right: 2.0,
+                bottom: 3.0,
+                left: 4.0,
+            }),
+            auto_layout: Some(AutoLayout {
+                gap: 5.0,
+                counter_axis_spacing: Some(6.0),
+                padding: Padding::uniform(7.0),
+                ..AutoLayout::default()
+            }),
+            text: Some(TextData {
+                content: "ab".to_owned(),
+                runs: vec![TextRun {
+                    start: 0,
+                    end: 1,
+                    style: TextStyle::default(),
+                }],
+                ..TextData::default()
+            }),
+            ..NodeRecord::default()
+        }
+    }
+
+    fn full_layer(v: f32) -> LayerOverride {
+        LayerOverride {
+            arc_data: Some(EllipseArc {
+                start_angle: v,
+                end_angle: v,
+                inner_radius: v,
+            }),
+            stroke_weight: Some(v),
+            padding: Some(LayerPaddingOverride {
+                top: Some(v),
+                right: Some(v),
+                bottom: Some(v),
+                left: Some(v),
+            }),
+            spacing: Some(LayerSpacingOverride {
+                gap: Some(v),
+                counter_axis: Some(v),
+            }),
+            sizing: Some(LayerSizingOverride {
+                horizontal: Some(SizingMode::Hug),
+                vertical: Some(SizingMode::Fill),
+            }),
+            font: Some(LayerFontOverride {
+                family: Some("Roboto".to_owned()),
+                style: Some("Bold Italic".to_owned()),
+                weight: Some(700),
+                italic: Some(true),
+                size: Some(v),
+                line_height: Some(LineHeight::Pixels(v)),
+                letter_spacing: Some(LetterSpacing::Percent(v)),
+            }),
+        }
+    }
+
+    #[test]
+    fn layer_arc_applies() {
+        let mut actual = node();
+        LayerOverride {
+            arc_data: Some(ARC),
+            ..LayerOverride::default()
+        }
+        .apply_to(&mut actual);
+        let expected = NodeRecord {
+            ellipse_arc: Some(ARC),
+            ..node()
+        };
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn layer_stroke_weight_replaces_every_weight() {
+        let mut actual = node();
+        LayerOverride {
+            stroke_weight: Some(9.0),
+            ..LayerOverride::default()
+        }
+        .apply_to(&mut actual);
+        assert!(actual.strokes.iter().all(|s| s.weight == 9.0));
+        assert_eq!(actual.strokes.len(), 2);
+        assert_eq!(actual.stroke_weights, None);
+    }
+
+    #[test]
+    fn layer_padding_and_spacing_change_only_stated_fields() {
+        let mut actual = node();
+        LayerOverride {
+            padding: Some(LayerPaddingOverride {
+                left: Some(0.0),
+                ..LayerPaddingOverride::default()
+            }),
+            spacing: Some(LayerSpacingOverride {
+                counter_axis: Some(11.0),
+                ..LayerSpacingOverride::default()
+            }),
+            ..LayerOverride::default()
+        }
+        .apply_to(&mut actual);
+        let mut expected = node();
+        let layout = expected.auto_layout.as_mut().expect("auto layout");
+        layout.padding.left = 0.0;
+        layout.counter_axis_spacing = Some(11.0);
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn layer_padding_and_spacing_without_auto_layout_do_nothing() {
+        let mut actual = NodeRecord::default();
+        let full = full_layer(3.0);
+        LayerOverride {
+            padding: full.padding,
+            spacing: full.spacing,
+            ..LayerOverride::default()
+        }
+        .apply_to(&mut actual);
+        assert_eq!(actual, NodeRecord::default());
+    }
+
+    #[test]
+    fn layer_sizing_applies_per_axis() {
+        let mut actual = node();
+        LayerOverride {
+            sizing: Some(LayerSizingOverride {
+                horizontal: None,
+                vertical: Some(SizingMode::Hug),
+            }),
+            ..LayerOverride::default()
+        }
+        .apply_to(&mut actual);
+        let expected = NodeRecord {
+            layout_sizing_v: SizingMode::Hug,
+            ..node()
+        };
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn layer_font_applies_to_default_style_and_runs() {
+        let mut actual = node();
+        full_layer(20.0).apply_to(&mut actual);
+        let text = actual.text.expect("text");
+        for style in [&text.default_style, &text.runs[0].style] {
+            assert_eq!(style.font.family, "Roboto");
+            assert_eq!(style.font.style, "Bold Italic");
+            assert_eq!(style.font.weight, 700);
+            assert!(style.font.italic);
+            assert_eq!(style.font_size, 20.0);
+            assert_eq!(style.line_height, LineHeight::Pixels(20.0));
+            assert_eq!(style.letter_spacing, LetterSpacing::Percent(20.0));
+        }
+    }
+
+    #[test]
+    fn unset_layer_is_empty_and_leaves_the_node_untouched() {
+        let nested = LayerOverride {
+            padding: Some(LayerPaddingOverride::default()),
+            spacing: Some(LayerSpacingOverride::default()),
+            sizing: Some(LayerSizingOverride::default()),
+            font: Some(LayerFontOverride::default()),
+            ..LayerOverride::default()
+        };
+        for layer in [LayerOverride::default(), nested] {
+            assert!(layer.is_empty());
+            assert_eq!(layer.float_values().count(), 0);
+            let mut actual = node();
+            layer.apply_to(&mut actual);
+            assert_eq!(actual, node());
+        }
+        let stated = LayerOverride {
+            padding: Some(LayerPaddingOverride {
+                top: Some(0.0),
+                ..LayerPaddingOverride::default()
+            }),
+            ..LayerOverride::default()
+        };
+        assert!(!stated.is_empty());
+    }
+
+    #[test]
+    fn layer_normalize_and_float_values_reach_nested_floats() {
+        let floats = full_layer(1.5).float_values().collect::<Vec<_>>();
+        assert_eq!(floats, [1.5; 13]);
+        let mut value = OverrideValue::Layer(Box::new(full_layer(-0.0)));
+        value.normalize();
+        let OverrideValue::Layer(layer) = value else {
+            panic!("normalize changed the variant");
+        };
+        assert!(layer.float_values().all(f32::is_sign_positive));
+    }
+
+    #[test]
+    fn layer_serde_skips_unset_fields() {
+        let empty = serde_json::to_string(&LayerOverride::default()).expect("serialize");
+        assert_eq!(empty, "{}");
+        let full = full_layer(2.0);
+        let text = serde_json::to_string(&full).expect("serialize");
+        let back: LayerOverride = serde_json::from_str(&text).expect("deserialize");
+        assert_eq!(back, full);
+    }
+
+    #[test]
+    fn layer_heap_bytes_count_font_strings() {
+        let base = LayerOverride::default().heap_bytes();
+        assert_eq!(base, std::mem::size_of::<LayerOverride>());
+        assert!(full_layer(1.0).heap_bytes() >= base + "RobotoBold Italic".len());
     }
 }

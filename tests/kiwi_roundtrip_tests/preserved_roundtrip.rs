@@ -559,6 +559,7 @@ fn compact_wire_store_raw_field_derived_text_and_extra_blobs_roundtrip() {
                 rotation: 0.0,
                 font_size: 16.0,
                 first_character: Some(0),
+                emoji_code_points: Vec::new(),
             }],
             glyph_blobs: vec![0],
             raw_kiwi_bytes: dt_bytes,

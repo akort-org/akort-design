@@ -120,6 +120,7 @@ pub(super) fn apply_matching_overrides(
                 node.width = *width;
                 node.height = *height;
             }
+            OverrideValue::Layer(layer) => layer.apply_to(node),
             OverrideValue::Property(_) => {}
         }
     }

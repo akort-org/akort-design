@@ -2,10 +2,10 @@ use std::collections::BTreeMap;
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    AkDesignDocument, AssetStore, CodeConnectEntry, CompiledFigArtifact, DiffOptions, FontFaceData,
-    LayoutBox, McpToolResult, NodeId, OccurrenceId, ParityReport, ParityTarget, ParseMode,
-    ParsedModule, PixelDiffReport, PreparedRenderData, RenderBackend, ResolvedView, RgbaImage,
-    ShapedText, TextData, TextMetrics, ThemeOverlay, VerifyDesignParams, ViewportSpec,
+    AkDesignDocument, AssetStore, AssetStream, CodeConnectEntry, CompiledFigArtifact, DiffOptions,
+    FontFaceData, LayoutBox, McpToolResult, NodeId, OccurrenceId, ParityReport, ParityTarget,
+    ParseMode, ParsedModule, PixelDiffReport, PreparedRenderData, RenderBackend, ResolvedView,
+    RgbaImage, ShapedText, TextData, TextMetrics, ThemeOverlay, VerifyDesignParams, ViewportSpec,
 };
 
 pub trait DesignParser: Send + Sync {
@@ -29,6 +29,10 @@ pub trait DesignFormatter: Send + Sync {
 
 pub trait AssetLookup: Send + Sync {
     fn get_asset(&self, hash: &str) -> Option<&[u8]>;
+    /// Streams an asset's bytes; `Ok(None)` when the asset is unknown.
+    fn open_asset(&self, hash: &str) -> DesignResult<Option<AssetStream<'_>>> {
+        Ok(self.get_asset(hash).map(AssetStream::from_slice))
+    }
 }
 
 pub trait TextShaper: Send + Sync {

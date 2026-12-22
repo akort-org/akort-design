@@ -296,6 +296,7 @@ pub(super) mod test_support {
                 PaintCmd::FillBoolean { .. } => "fillbool",
                 PaintCmd::StrokeBoolean { .. } => "strokebool",
                 PaintCmd::DrawSvgIcon { .. } => "svg",
+                PaintCmd::DrawInlineImage { .. } => "inline",
             })
             .collect()
     }

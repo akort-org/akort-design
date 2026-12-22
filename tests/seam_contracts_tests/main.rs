@@ -399,11 +399,13 @@ fn edit_plan_preconditions_round_trip() {
                 rel_path: "screens/new.akdesign".into(),
                 contents: b"artboard screen.new {}\n".to_vec(),
                 precondition: FilePrecondition::Absent,
+                stream_source: None,
             },
             PlannedFileWrite {
                 rel_path: "screens/home.akdesign".into(),
                 contents: b"artboard screen.home {}\n".to_vec(),
                 precondition: existing.clone(),
+                stream_source: None,
             },
         ],
         deletes: vec![

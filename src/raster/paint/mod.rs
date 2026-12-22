@@ -194,11 +194,7 @@ pub(crate) fn dash_path_budgeted(
     let mut dash_scratch_res = budget.try_reserve(dash_est_bytes)?;
 
     let Some(dashed_path) = path.dash(dash, res_scale) else {
-        return Err(DesignError::LimitExceeded {
-            limit: "stroke_dash_expansion",
-            actual: est_segments as u64,
-            max: budget.limit_bytes() as u64,
-        });
+        return Ok(None);
     };
     let actual_bytes = dashed_path
         .verbs()

@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
-use tiny_skia::{FillRule, Mask, Paint as SkiaPaint, Pixmap, Point, Shader, Transform};
+use tiny_skia::{
+    FillRule, Mask, Paint as SkiaPaint, PathStroker, Pixmap, Point, Shader, Transform,
+};
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{BlendMode, GradientStop, StrokeAlign, Transform2D};
@@ -465,8 +467,7 @@ impl CpuTinySkiaBackend<'_> {
         };
         let mut skia_stroke = build_skia_stroke_from_spec(stroke, stroke.weight);
         let dashed_guard = if let Some(dash) = skia_stroke.dash.take() {
-            let (sx, sy) = ts.get_scale();
-            let res_scale = sx.max(sy).max(1.0);
+            let res_scale = PathStroker::compute_resolution_scale(&ts);
             let Some((dashed_path, dash_res, _)) = self.run_with_eviction_retry(|budget| {
                 dash_path_budgeted(&skia_path, &stroke.dash_pattern, &dash, res_scale, budget)
             })?

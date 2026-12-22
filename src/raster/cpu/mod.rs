@@ -417,4 +417,111 @@ mod tests {
         let result = replay(&mut backend, &dl, 1, false);
         assert!(matches!(result, Err(DesignError::LimitExceeded { .. })));
     }
+
+    #[test]
+    fn dashed_svg_hairline_in_dash_gap_is_noop_and_keeps_siblings() {
+        let (dl, budget) = list(|b| {
+            let gap_line = b
+                .push_path(PathData {
+                    verbs: vec![PathVerb::MoveTo, PathVerb::LineTo],
+                    points: vec![[1.0, 4.0], [5.0, 4.0]],
+                    bounds: [1.0, 4.0, 5.0, 4.0],
+                })
+                .expect("gap_line");
+            cmd(
+                b,
+                PaintCmd::StrokePath {
+                    path: gap_line,
+                    fill_rule: PathFillRule::NonZero,
+                    transform: Transform2D::identity(),
+                    node_size: [20.0, 20.0],
+                    stroke: StrokeSpec {
+                        weight: 0.5,
+                        align: StrokeAlign::Center,
+                        cap: StrokeCap::None,
+                        join: StrokeJoin::Miter,
+                        miter_limit: 4.0,
+                        dash_pattern: vec![2.0, 20.0],
+                        dash_offset: 5.0,
+                        dashed_rrect: None,
+                        open_shape: false,
+                        svg_hairline_compat: true,
+                    },
+                    paint: RED,
+                    blend_mode: BlendMode::Normal,
+                    opacity: 1.0,
+                },
+            );
+            let neighbor = rect(b, 10.0, 10.0, 6.0, 6.0);
+            fill(b, neighbor);
+        });
+        let out = render(&dl, &budget, false);
+        assert_eq!(rgba(&out, 3, 4), [0; 4]);
+        assert_eq!(rgba(&out, 13, 13), [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn dashed_svg_hairline_downscaled_cubic_matches_direct_tiny_skia_stroke() {
+        let mut pb = PathBuilder::new();
+        pb.move_to(4.0, 8.0);
+        pb.cubic_to(24.0, 68.0, 56.0, 4.0, 76.0, 72.0);
+        let curve = pb.finish().expect("cubic path");
+
+        let downscale = Transform2D {
+            m00: 0.25,
+            m01: 0.0,
+            m02: 0.0,
+            m10: 0.0,
+            m11: 0.25,
+            m12: 0.0,
+        };
+        let (dl, budget) = list(|b| {
+            let path = b.push_tiny_skia_path(&curve).expect("curve");
+            cmd(
+                b,
+                PaintCmd::StrokePath {
+                    path,
+                    fill_rule: PathFillRule::NonZero,
+                    transform: downscale,
+                    node_size: [80.0, 80.0],
+                    stroke: StrokeSpec {
+                        weight: 2.0,
+                        align: StrokeAlign::Center,
+                        cap: StrokeCap::None,
+                        join: StrokeJoin::Miter,
+                        miter_limit: 4.0,
+                        dash_pattern: vec![6.0, 4.0],
+                        dash_offset: 0.0,
+                        dashed_rrect: None,
+                        open_shape: false,
+                        svg_hairline_compat: true,
+                    },
+                    paint: RED,
+                    blend_mode: BlendMode::Normal,
+                    opacity: 1.0,
+                },
+            );
+        });
+        let replayed = render(&dl, &budget, false);
+
+        let mut direct = Pixmap::new(20, 20).expect("direct pixmap");
+        let mut paint = tiny_skia::Paint::default();
+        paint.set_color_rgba8(255, 0, 0, 255);
+        paint.anti_alias = true;
+        let stroke = tiny_skia::Stroke {
+            width: 2.0,
+            miter_limit: 4.0,
+            line_cap: tiny_skia::LineCap::Butt,
+            line_join: tiny_skia::LineJoin::Miter,
+            dash: tiny_skia::StrokeDash::new(vec![6.0, 4.0], 0.0),
+        };
+        direct.stroke_path(
+            &curve,
+            &paint,
+            &stroke,
+            Transform::from_scale(0.25, 0.25),
+            None,
+        );
+        assert_eq!(replayed.data(), direct.data());
+    }
 }

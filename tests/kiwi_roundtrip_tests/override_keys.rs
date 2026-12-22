@@ -1,6 +1,7 @@
 //! Override key roundtrip tests.
 use std::collections::BTreeMap;
 
+use akort_design::engine::{DesignEngine, RenderRequest};
 use akort_design::fs::{JailedFs, WorkspaceFs};
 use akort_design::ir::{
     AkDesignDocument, AssetStore, EllipseArc, ExpandedInstance, InstanceOverride,
@@ -15,6 +16,7 @@ use akort_design::kiwi::{
 };
 use akort_design::lang::{AkDesignFormatter, AkDesignParser};
 use akort_design::linker::{link_project, load_project_graph};
+use akort_design::raster::RenderBackend;
 use akort_design::scene::expand_subtree;
 use akort_design::split_io::split_import;
 use akort_design::traits::FigCompiler;
@@ -798,4 +800,66 @@ fn nan_size_is_sanitized_serializable_and_kept_on_the_wire() {
         let value = size.field(axis).and_then(KiwiValue::as_f32);
         assert!(value.is_some_and(f32::is_nan), "{axis}: {value:?}");
     }
+}
+
+#[test]
+fn f276_engine_import_split_import_and_render_surface_import_diagnostics() {
+    let bytes = fig(
+        vec![
+            layer_nc(10, 1, "SYMBOL", "comp", vec![]),
+            text_nc(11, 10, "comp.label", vec![]),
+            instance_nc(12, "inst", 10, vec![text_row(&[(1, 999)], "Missing")]),
+            layer_nc(
+                13,
+                1,
+                "RECTANGLE",
+                "bad",
+                vec![("size", mk_sz(f32::NAN, 10.0))],
+            ),
+        ],
+        vec![],
+    );
+    let has_codes = |diags: &[akort_design::ir::CapabilityDiagnostic]| {
+        let codes: Vec<&str> = diags.iter().map(|d| d.code.as_str()).collect();
+        assert!(
+            codes.contains(&UNRESOLVED),
+            "missing {UNRESOLVED}: {diags:?}"
+        );
+        assert!(
+            codes.contains(&NON_FINITE),
+            "missing {NON_FINITE}: {diags:?}"
+        );
+    };
+
+    let tmp_import = TempDir::new().expect("temp import dir");
+    std::fs::write(tmp_import.path().join("in.fig"), &bytes).expect("write fig");
+    let engine = DesignEngine::new(tmp_import.path()).expect("open engine");
+    let report = engine.import("in.fig", "imported").expect("import fig");
+    has_codes(&report.diagnostics);
+    let json = serde_json::to_string(&report).expect("serialize commit report");
+    assert!(json.contains(UNRESOLVED), "{json}");
+    assert!(json.contains(NON_FINITE), "{json}");
+
+    let rendered = engine
+        .render_direct(
+            "in.fig",
+            Some("inst"),
+            &RenderRequest {
+                backend: RenderBackend::Cpu,
+                ..RenderRequest::default()
+            },
+        )
+        .expect("render fig");
+    has_codes(&rendered.output.diagnostics);
+
+    let svg = engine
+        .export_svg("in.fig", Some("inst"), None, None)
+        .expect("export svg");
+    has_codes(&svg.diagnostics);
+
+    let tmp_split = TempDir::new().expect("temp split dir");
+    std::fs::write(tmp_split.path().join("in.fig"), &bytes).expect("write fig");
+    let split_engine = DesignEngine::new(tmp_split.path()).expect("open split engine");
+    let split_report = split_engine.split_import("in.fig").expect("split import");
+    has_codes(&split_report.diagnostics);
 }

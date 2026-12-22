@@ -8,6 +8,7 @@ use tiny_skia::ColorU8;
 use super::png_budget::{enforce_budget_ceiling, limit_err, val_err};
 use super::store::normalize_asset_hash;
 use crate::error::{DesignError, DesignResult};
+use crate::fs_section::design_from_io;
 use crate::ir::{AssetSnapshot, AssetStream, CapabilityDiagnostic};
 use crate::limits::{
     DesignLimits, MAX_IMAGE_DECODED_BYTES, MAX_IMAGE_EDGE, MemoryReservation, RequestMemoryBudget,
@@ -601,7 +602,7 @@ impl<'a> StreamInput<'a> {
         let count = loop {
             match self.reader.read(target) {
                 Err(err) if err.kind() == ErrorKind::Interrupted => {}
-                result => break result?,
+                result => break result.map_err(design_from_io)?,
             }
         };
         match (wanted, count) {

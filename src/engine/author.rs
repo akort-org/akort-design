@@ -50,7 +50,7 @@ impl DesignEngine {
     }
 
     pub fn import(&self, fig_rel_path: &str, out_stem: &str) -> DesignResult<CommitReport> {
-        let (budgeted, effective_budget, peeked) = self.tx.with_read_lock(|| {
+        let (budgeted, diagnostics, effective_budget, peeked) = self.tx.with_read_lock(|| {
             let peeked = self.peek_manifest_under_fence()?;
             let effective_budget =
                 RequestMemoryBudget::new(peeked.effective_limits.max_peak_request_bytes);
@@ -59,6 +59,11 @@ impl DesignEngine {
                 &effective_budget,
                 &peeked.effective_limits,
             )?;
+            let diagnostics = doc
+                .preserved
+                .as_ref()
+                .map(|p| p.import_diagnostics().to_capability_diagnostics())
+                .unwrap_or_default();
             let existing_digests =
                 self.collect_workspace_digests_with_limits(&peeked.effective_limits)?;
             Self::verify_manifest_digest_against_peeked(&existing_digests, &peeked)?;
@@ -72,19 +77,21 @@ impl DesignEngine {
                 &peeked.effective_limits,
                 &effective_budget,
             )?;
-            Ok((budgeted, effective_budget, peeked))
+            Ok((budgeted, diagnostics, effective_budget, peeked))
         })?;
 
-        self.tx.commit_edit_plan_with_budget(
+        let mut report = self.tx.commit_edit_plan_with_budget(
             &budgeted.plan,
             &peeked.effective_limits,
             Some(&peeked.manifest_precondition),
             &effective_budget,
-        )
+        )?;
+        report.diagnostics = diagnostics;
+        Ok(report)
     }
 
     pub fn split_import(&self, fig_rel_path: &str) -> DesignResult<CommitReport> {
-        let (budgeted, effective_budget, peeked) = self.tx.with_read_lock(|| {
+        let (budgeted, diagnostics, effective_budget, peeked) = self.tx.with_read_lock(|| {
             let peeked = self.peek_manifest_under_fence()?;
             let effective_budget =
                 RequestMemoryBudget::new(peeked.effective_limits.max_peak_request_bytes);
@@ -93,6 +100,11 @@ impl DesignEngine {
                 &effective_budget,
                 &peeked.effective_limits,
             )?;
+            let diagnostics = doc
+                .preserved
+                .as_ref()
+                .map(|p| p.import_diagnostics().to_capability_diagnostics())
+                .unwrap_or_default();
             let existing_digests =
                 self.collect_workspace_digests_with_limits(&peeked.effective_limits)?;
             Self::verify_manifest_digest_against_peeked(&existing_digests, &peeked)?;
@@ -105,19 +117,21 @@ impl DesignEngine {
                 &peeked.effective_limits,
                 &effective_budget,
             )?;
-            Ok((budgeted, effective_budget, peeked))
+            Ok((budgeted, diagnostics, effective_budget, peeked))
         })?;
 
-        self.tx.commit_edit_plan_with_budget(
+        let mut report = self.tx.commit_edit_plan_with_budget(
             &budgeted.plan,
             &peeked.effective_limits,
             Some(&peeked.manifest_precondition),
             &effective_budget,
-        )
+        )?;
+        report.diagnostics = diagnostics;
+        Ok(report)
     }
 
     pub fn sync_back(&self, fig_rel_path: &str) -> DesignResult<CommitReport> {
-        let (budgeted, effective_budget, peeked) = self.tx.with_read_lock(|| {
+        let (budgeted, diagnostics, effective_budget, peeked) = self.tx.with_read_lock(|| {
             let peeked = self.peek_manifest_under_fence()?;
             let effective_budget =
                 RequestMemoryBudget::new(peeked.effective_limits.max_peak_request_bytes);
@@ -141,6 +155,11 @@ impl DesignEngine {
                 &effective_budget,
                 &peeked.effective_limits,
             )?;
+            let diagnostics = edited_doc
+                .preserved
+                .as_ref()
+                .map(|p| p.import_diagnostics().to_capability_diagnostics())
+                .unwrap_or_default();
             drop((fig_bytes, fig_guard));
             let formatter = AkDesignFormatter::new();
             let budgeted = sync_back_with_budget(
@@ -152,15 +171,17 @@ impl DesignEngine {
                 &peeked.effective_limits,
                 &effective_budget,
             )?;
-            Ok((budgeted, effective_budget, peeked))
+            Ok((budgeted, diagnostics, effective_budget, peeked))
         })?;
 
-        self.tx.commit_edit_plan_with_budget(
+        let mut report = self.tx.commit_edit_plan_with_budget(
             &budgeted.plan,
             &peeked.effective_limits,
             Some(&peeked.manifest_precondition),
             &effective_budget,
-        )
+        )?;
+        report.diagnostics = diagnostics;
+        Ok(report)
     }
 
     pub fn extract(

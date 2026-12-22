@@ -57,6 +57,12 @@ pub(crate) fn resolve_scoped_view(
 
     let mut instances = BTreeMap::new();
     let mut diagnostics = Vec::new();
+    if let Some(preserved) = doc.preserved.as_ref() {
+        extend_diagnostics_dedup(
+            &mut diagnostics,
+            preserved.import_diagnostics().to_capability_diagnostics(),
+        );
+    }
     for &(page_id, roots) in &pages {
         let (expanded, page_diags) = expand_page_roots(doc, page_id, roots, &limits)?;
         instances.extend(expanded);

@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{DesignError, DesignResult};
-use crate::ir::{EditPlan, FilePrecondition};
+use crate::ir::{CapabilityDiagnostic, EditPlan, FilePrecondition};
 #[cfg(unix)]
 use crate::ir::{PlannedFileWrite, PlannedStreamSource};
 #[cfg(unix)]
@@ -196,6 +196,8 @@ pub struct CommitReport {
     pub applied_deletes: usize,
     pub elided_noops: usize,
     pub conflicts_archived: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diagnostics: Vec<CapabilityDiagnostic>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -396,6 +398,7 @@ impl TxManager {
                 applied_deletes: 0,
                 elided_noops: prepared.elided_noops,
                 conflicts_archived: Vec::new(),
+                diagnostics: Vec::new(),
             });
         }
         let tx_id = generate_tx_id();
@@ -418,6 +421,7 @@ impl TxManager {
                     applied_deletes: prepared.applied_deletes,
                     elided_noops: prepared.elided_noops,
                     conflicts_archived: Vec::new(),
+                    diagnostics: Vec::new(),
                 })
             }
             Err(Phase2Error::Failpoint(fp)) => Err(failpoint_error(fp)),

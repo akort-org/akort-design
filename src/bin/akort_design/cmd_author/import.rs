@@ -310,13 +310,20 @@ fn commit_imported_fig(
         }
         Ok(budgeted)
     })?;
+    let diagnostics = doc
+        .preserved
+        .as_ref()
+        .map(|p| p.import_diagnostics().to_capability_diagnostics())
+        .unwrap_or_default();
     drop((doc, assets));
-    dest_engine.tx().commit_edit_plan_with_budget(
+    let mut report = dest_engine.tx().commit_edit_plan_with_budget(
         &budgeted.plan,
         &peeked.effective_limits,
         Some(&peeked.manifest_precondition),
         &eff_budget,
-    )
+    )?;
+    report.diagnostics = diagnostics;
+    Ok(report)
 }
 
 fn open_jailed_fig_locked(engine: &DesignEngine, fig_rel: &str) -> DesignResult<FileSection> {

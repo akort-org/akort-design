@@ -8,6 +8,7 @@ use tiny_skia::{
 
 use crate::assets::png_budget::{ImageReduction, StreamedPng, decode_png_stream};
 use crate::error::{DesignError, DesignResult};
+use crate::fs_section::design_from_io;
 use crate::ir::{
     AssetStream, BlendMode, CapabilityDiagnostic, GradientStop, ImageScaleMode, Paint, PaintKind,
 };
@@ -614,7 +615,7 @@ fn read_asset_stream(
     } = stream;
     let header_len = usize::try_from(byte_len).map_or(PNG_HEADER_LEN, |n| n.min(PNG_HEADER_LEN));
     let mut header = vec![0; header_len];
-    reader.read_exact(&mut header)?;
+    reader.read_exact(&mut header).map_err(design_from_io)?;
     let is_png = streamable_png_size(&header).is_some();
     let mut reader = Cursor::new(header).chain(reader);
 
@@ -638,9 +639,9 @@ fn read_asset_stream(
     }
     let reservation = budget.try_reserve(byte_len as usize)?;
     let mut bytes = vec![0; byte_len as usize];
-    reader.read_exact(&mut bytes)?;
+    reader.read_exact(&mut bytes).map_err(design_from_io)?;
     // Checksum errors may surface only when the source reports its end.
-    if io::copy(&mut reader.take(1), &mut io::sink())? > 0 {
+    if io::copy(&mut reader.take(1), &mut io::sink()).map_err(design_from_io)? > 0 {
         return Err(DesignError::Render(format!(
             "image asset is longer than its declared {byte_len} bytes"
         )));

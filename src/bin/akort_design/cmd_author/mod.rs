@@ -29,7 +29,7 @@ use crate::resolve_workspace_and_file;
 
 use json_out::{
     BuildJsonOutput, CheckJsonOutput, ExtractJsonOutput, FmtCheckJsonOutput, FmtWriteJsonOutput,
-    LintFixJsonOutput, TokensFileJsonOutput, TokensInlineJsonOutput,
+    LintFixJsonOutput, TokensFileJsonOutput, TokensInlineJsonOutput, emit_diagnostics_stderr,
 };
 
 const COPY_CHUNK_BYTES: usize = 64 * 1024;
@@ -397,6 +397,7 @@ pub(super) fn matrix_opts(
 }
 
 pub(super) fn emit_commit(json_mode: bool, label: &str, c: &CommitReport) -> DesignResult<()> {
+    emit_diagnostics_stderr(&c.diagnostics);
     if json_mode {
         print_json(c)
     } else {

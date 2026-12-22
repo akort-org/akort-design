@@ -578,3 +578,102 @@ fn explicit_zero_instance_padding_survives_inheritance_fmt_and_fig_roundtrip() {
     assert_eq!(re_offset("inst.legacy-arr"), (20.0, 20.0));
     assert_eq!(re_offset("inst.none"), (0.0, 0.0));
 }
+
+#[test]
+fn bound_text_run_color_matches_direct_and_fig_roundtrip() {
+    use akort_design::engine::RenderRequest;
+    use akort_design::ir::RenderBackend;
+
+    let same_token = r##"design "Span" version=1 {
+  tokens "Theme" modes=[light] {
+    color ink = #ff0000
+    color accent = #ff0000
+  }
+  page "Main" id="main" {
+    artboard "Screen" id="screen" w=120 h=50 fill=#ffffff {
+      text "Hello" id="label" w=100 h=36 font="Inter" size=24 color=$ink {
+        fill $ink visible=false
+        span start=0 end=5 font="Inter" size=24
+        bind "text.runs[0].color" = $ink
+      }
+    }
+  }
+}
+"##;
+    let overridden_token = r##"design "Span" version=1 {
+  tokens "Theme" modes=[light] {
+    color ink = #ff0000
+    color accent = #0000ff
+  }
+  page "Main" id="main" {
+    artboard "Screen" id="screen" w=120 h=50 fill=#ffffff {
+      text "Hello" id="label" w=100 h=36 font="Inter" size=24 color=$ink {
+        fill $ink visible=false
+        span start=0 end=5 font="Inter" size=24 color=$ink
+        bind "text.runs[0].color" = $accent
+      }
+    }
+  }
+}
+"##;
+
+    for (label, source, expect_blue_ink) in [
+        ("same_token_binding", same_token, false),
+        ("overridden_token_binding", overridden_token, true),
+    ] {
+        let dir = TempDir::new().expect("tempdir");
+        write_workspace_file(dir.path(), "doc.akdesign", source.as_bytes());
+        let engine = DesignEngine::new(dir.path()).expect("engine");
+        let req = RenderRequest {
+            scale: 1.0,
+            backend: RenderBackend::Cpu,
+            ..RenderRequest::default()
+        };
+        let direct = engine
+            .render_direct("doc.akdesign", Some("screen"), &req)
+            .expect("direct render");
+        let compiled = engine
+            .render("doc.akdesign", Some("screen"), &req)
+            .expect("compiled render");
+        let blue_px = direct
+            .output
+            .image
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[2] > 180 && px[0] < 100 && px[1] < 100)
+            .count();
+        let non_white_px = direct
+            .output
+            .image
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| **px != [255, 255, 255, 255])
+            .count();
+        if expect_blue_ink {
+            assert!(
+                blue_px > 0,
+                "{label}: overridden $accent span must draw blue ink"
+            );
+        } else {
+            assert_eq!(
+                non_white_px, 0,
+                "{label}: same-token bound span must inherit hidden node fill"
+            );
+        }
+        let diff_px = direct
+            .output
+            .image
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(compiled.output.image.pixels.as_chunks::<4>().0.iter())
+            .filter(|(a, b)| a != b)
+            .count();
+        assert_eq!(diff_px, 0, "{label}: direct vs compiled pixels differ");
+    }
+}

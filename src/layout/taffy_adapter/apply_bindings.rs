@@ -177,17 +177,43 @@ fn apply_color(node: &mut Cow<'_, NodeRecord>, key: &str, field: BindingField, c
     let indexed = |prefix: &str| key.strip_prefix(prefix).is_some_and(|r| !r.is_empty());
     match field {
         BindingField::TextColor => {
-            if node.text.is_some()
-                && let Some(text) = &mut node.to_mut().text
-            {
-                text.default_style.color = Some(color);
+            if node.text.is_some() {
+                let winning =
+                    effective_binding(&node.variable_bindings.fields, BindingField::TextColor)
+                        .map(str::to_owned);
+                let applies = match winning.as_deref() {
+                    Some(tok) => {
+                        node.variable_bindings.fields.get(key).map(String::as_str) == Some(tok)
+                    }
+                    None => true,
+                };
+                if applies && let Some(text) = &mut node.to_mut().text {
+                    text.default_style.color = Some(color);
+                    if let Some(tok) = winning {
+                        text.default_style.color_token = Some(tok);
+                    }
+                }
             }
         }
         BindingField::TextRunColor(run) => {
-            if node.text.as_ref().is_some_and(|t| run < t.runs.len())
-                && let Some(text) = &mut node.to_mut().text
-            {
-                text.runs[run].style.color = Some(color);
+            if node.text.as_ref().is_some_and(|t| run < t.runs.len()) {
+                let winning = effective_binding(
+                    &node.variable_bindings.fields,
+                    BindingField::TextRunColor(run),
+                )
+                .map(str::to_owned);
+                let applies = match winning.as_deref() {
+                    Some(tok) => {
+                        node.variable_bindings.fields.get(key).map(String::as_str) == Some(tok)
+                    }
+                    None => true,
+                };
+                if applies && let Some(text) = &mut node.to_mut().text {
+                    text.runs[run].style.color = Some(color);
+                    if let Some(tok) = winning {
+                        text.runs[run].style.color_token = Some(tok);
+                    }
+                }
             }
         }
         BindingField::Fill(paint) if indexed("fills") => {

@@ -8,7 +8,8 @@ use crate::ir::{
     AkDesignDocument, AutoLayout, BindingField, BindingKeyTarget, CapabilityDiagnostic,
     ExpandedInstance, GradientStop, LayoutMode, NodeId, NodeKind, NodeRecord, OccurrenceId,
     OverrideValue, Paint, PaintKind, ResolvedBindings, ResolvedView, SharedStyle, TextPaintSource,
-    ThemeOverlay, VariableValue, binding_covers_field, binding_key, text_paint_source,
+    ThemeOverlay, VariableValue, binding_covers_field, binding_key, effective_binding,
+    text_paint_source,
 };
 use crate::layout::materialize_node_bindings;
 use crate::scene::tree::{is_fill_binding_field, is_stroke_binding_field};
@@ -332,8 +333,11 @@ fn materialize_alone<'a>(
     out
 }
 
-/// Token behind a resolved colour: the binding stored under `key`, else the one on the paint itself.
+/// Token behind a resolved colour: the winning binding for `field`, else the one on the paint itself.
 fn colour_token<'a>(node: &'a NodeRecord, key: &str, field: BindingField) -> Option<&'a str> {
+    if let Some(token) = effective_binding(&node.variable_bindings.fields, field) {
+        return Some(token);
+    }
     if let Some(token) = node.variable_bindings.fields.get(key) {
         return Some(token);
     }

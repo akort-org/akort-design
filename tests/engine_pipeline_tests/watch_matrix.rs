@@ -617,9 +617,31 @@ fn bound_text_run_color_matches_direct_and_fig_roundtrip() {
 }
 "##;
 
+    let dotted_overridden_token = r##"design "Span" version=1 {
+  tokens "Theme" modes=[light] {
+    color ink = #ff0000
+    color accent = #0000ff
+  }
+  page "Main" id="main" {
+    artboard "Screen" id="screen" w=120 h=50 fill=#ffffff {
+      text "Hello" id="label" w=100 h=36 font="Inter" size=24 color=$ink {
+        fill $ink visible=false
+        span start=0 end=5 font="Inter" size=24 color=$ink
+        bind "text.runs.0.color" = $accent
+      }
+    }
+  }
+}
+"##;
+
     for (label, source, expect_blue_ink) in [
         ("same_token_binding", same_token, false),
         ("overridden_token_binding", overridden_token, true),
+        (
+            "dotted_overridden_token_binding",
+            dotted_overridden_token,
+            true,
+        ),
     ] {
         let dir = TempDir::new().expect("tempdir");
         write_workspace_file(dir.path(), "doc.akdesign", source.as_bytes());

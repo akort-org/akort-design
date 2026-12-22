@@ -269,6 +269,71 @@ fn literals_agree(fill: ColorRgba, opacity: f32, color: ColorRgba) -> bool {
         && (close(fill.a, color.a) || close(fill.a * opacity, color.a))
 }
 
+fn lookup_variable_key<'a>(doc: &'a AkDesignDocument, raw: &str) -> Option<(&'a str, &'a str)> {
+    let stripped = raw.trim().strip_prefix(['$', '@']).unwrap_or(raw.trim());
+    if stripped.is_empty() {
+        return None;
+    }
+    let norm = normalize_token_key(stripped);
+    let mut best: Option<(usize, &str, &str)> = None;
+    for (col_key, col) in &doc.collections {
+        for prefix in [col_key.as_str(), col.name.as_str()] {
+            if prefix.is_empty() {
+                continue;
+            }
+            let Some(rest) = stripped
+                .strip_prefix(prefix)
+                .and_then(|s| s.strip_prefix('.').or_else(|| s.strip_prefix('/')))
+            else {
+                continue;
+            };
+            let rest_norm = normalize_token_key(rest);
+            if let Some((vk, _)) = col.variables.iter().find(|(k, v)| {
+                normalize_token_key(k) == rest_norm || normalize_token_key(&v.name) == rest_norm
+            }) && best.is_none_or(|(len, _, _)| prefix.len() > len)
+            {
+                best = Some((prefix.len(), col_key.as_str(), vk.as_str()));
+            }
+        }
+    }
+    if let Some((_, ck, vk)) = best {
+        return Some((ck, vk));
+    }
+    let mut bare: Option<(&str, &str)> = None;
+    for (col_key, col) in &doc.collections {
+        if let Some((vk, _)) = col
+            .variables
+            .iter()
+            .find(|(k, v)| normalize_token_key(k) == norm || normalize_token_key(&v.name) == norm)
+        {
+            if bare.is_some() {
+                return None;
+            }
+            bare = Some((col_key.as_str(), vk.as_str()));
+        }
+    }
+    bare
+}
+
+/// Whether two resolved text colours represent the same paint source: identical variable identity
+/// when either side is token-bound, or identical RGBA when both are literals.
+pub(crate) fn same_text_color_source(
+    doc: &AkDesignDocument,
+    a: (ColorRgba, Option<&str>),
+    b: (ColorRgba, Option<&str>),
+) -> bool {
+    match (a.1, b.1) {
+        (Some(ta), Some(tb)) => {
+            match (lookup_variable_key(doc, ta), lookup_variable_key(doc, tb)) {
+                (Some(ka), Some(kb)) => ka == kb,
+                _ => normalize_token_key(ta) == normalize_token_key(tb),
+            }
+        }
+        (None, None) => a.0 == b.0,
+        _ => false,
+    }
+}
+
 fn tokens_equivalent(doc: &AkDesignDocument, a: &str, b: &str) -> bool {
     if normalize_token_key(a) == normalize_token_key(b) {
         return true;

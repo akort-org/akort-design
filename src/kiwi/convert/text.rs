@@ -462,6 +462,7 @@ fn solid_parts(paint: Option<&Paint>) -> Option<(ColorRgba, Option<&str>)> {
 
 /// Whether a span paint repeats the node default, so the span can inherit it.
 fn same_text_paint(
+    doc: &AkDesignDocument,
     span: (ColorRgba, Option<&str>),
     default: (ColorRgba, Option<&str>),
     resolve_var_guid: &dyn Fn(&str) -> Option<(WireGuid, VariableType)>,
@@ -469,10 +470,9 @@ fn same_text_paint(
     match (span.1, default.1) {
         (Some(a), Some(b)) => match (resolve_var_guid(a), resolve_var_guid(b)) {
             (Some((a, _)), Some((b, _))) => a == b,
-            _ => a.strip_prefix(['$', '@']).unwrap_or(a) == b.strip_prefix(['$', '@']).unwrap_or(b),
+            _ => crate::ir::same_text_color_source(doc, span, default),
         },
-        (None, None) => span.0 == default.0,
-        _ => false,
+        _ => crate::ir::same_text_color_source(doc, span, default),
     }
 }
 
@@ -606,7 +606,8 @@ pub(super) fn build_text_data_kiwi(
                 .into_iter()
                 .flatten()
                 .any(|default| {
-                    span_solid.is_some_and(|span| same_text_paint(span, default, resolve_var_guid))
+                    span_solid
+                        .is_some_and(|span| same_text_paint(doc, span, default, resolve_var_guid))
                 });
             let solid_kiwi = span_paint
                 .as_ref()

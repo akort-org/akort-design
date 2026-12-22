@@ -574,4 +574,180 @@ fn text_span_keeps_explicit_paint_when_node_fill_is_hidden_translucent_or_layere
             );
         }
     }
+
+    // Token vs literal mismatch (and matching token pair) with hidden node fill must agree
+    // between direct render and `.fig` round-trip.
+    use akort_design::ir::{
+        VariableCollection, VariableDef, VariableMode, VariableType, VariableValue,
+    };
+    use std::collections::BTreeMap;
+    for (case_label, default_color, default_tok, span_color, span_tok, expect_visible) in [
+        (
+            "literal_default_vs_token_span",
+            Some(red),
+            None,
+            None,
+            Some("$T.ink"),
+            true,
+        ),
+        (
+            "token_default_vs_literal_span",
+            None,
+            Some("$T.ink"),
+            Some(red),
+            None,
+            true,
+        ),
+        (
+            "matching_token_default_and_span",
+            None,
+            Some("$T.ink"),
+            None,
+            Some("$ink"),
+            false,
+        ),
+    ] {
+        let mut doc = AkDesignDocument {
+            name: format!("SpanTok-{case_label}"),
+            version: 1,
+            pages: vec![PageMeta {
+                id: NodeId::new("page"),
+                name: "P".to_owned(),
+                background: None,
+                root_children: vec![NodeId::new("art")],
+            }],
+            collections: BTreeMap::from([(
+                "T".to_owned(),
+                VariableCollection {
+                    name: "T".to_owned(),
+                    default_mode: "default".to_owned(),
+                    modes: vec![VariableMode {
+                        id: "default".to_owned(),
+                        name: "Default".to_owned(),
+                    }],
+                    variables: BTreeMap::from([(
+                        "ink".to_owned(),
+                        VariableDef {
+                            name: "ink".to_owned(),
+                            var_type: VariableType::Color,
+                            values_by_mode: BTreeMap::from([(
+                                "default".to_owned(),
+                                VariableValue::Color(red),
+                            )]),
+                            description: None,
+                            semantic: None,
+                        },
+                    )]),
+                },
+            )]),
+            ..AkDesignDocument::default()
+        };
+        let art = NodeRecord {
+            id: NodeId::new("art"),
+            kind: NodeKind::Frame,
+            is_artboard: true,
+            name: "Art".to_owned(),
+            width: 120.0,
+            height: 40.0,
+            fills: vec![make_paint(ColorRgba::new(1.0, 1.0, 1.0, 1.0), true, 1.0)],
+            children: vec![NodeId::new("txt")],
+            ..NodeRecord::default()
+        };
+        let txt = NodeRecord {
+            id: NodeId::new("txt"),
+            parent: Some(NodeId::new("art")),
+            kind: NodeKind::Text,
+            name: "Txt".to_owned(),
+            width: 100.0,
+            height: 30.0,
+            fills: vec![make_paint(red, false, 1.0)],
+            text: Some(TextData {
+                content: "Hello".to_owned(),
+                default_style: TextStyle {
+                    font: FontSpec::default(),
+                    font_size: 20.0,
+                    color: default_color,
+                    color_token: default_tok.map(str::to_owned),
+                    ..TextStyle::default()
+                },
+                runs: vec![TextRun {
+                    start: 0,
+                    end: 5,
+                    style: TextStyle {
+                        font: FontSpec::default(),
+                        font_size: 20.0,
+                        color: span_color,
+                        color_token: span_tok.map(str::to_owned),
+                        ..TextStyle::default()
+                    },
+                }],
+                ..TextData::default()
+            }),
+            ..NodeRecord::default()
+        };
+        doc.nodes.insert(art.id.clone(), art);
+        doc.nodes.insert(txt.id.clone(), txt);
+
+        let imported = import(&compile(&doc).expect("compile"));
+        let render_art = |d: &AkDesignDocument| {
+            let dir = TempDir::new().expect("tempdir");
+            let engine = DesignEngine::new(dir.path()).expect("engine");
+            let resolved = engine.resolve_linked_view(d, None, None).expect("resolve");
+            let assets = WorkspaceAssetStore::new();
+            let art_id = d
+                .nodes
+                .values()
+                .find(|n| n.name == "Art")
+                .expect("art")
+                .id
+                .clone();
+            Rasterizer::new_with_cosmic_shaper(
+                d,
+                &resolved,
+                &assets,
+                engine.shaper(),
+                engine.icons(),
+            )
+            .render_node(&art_id, &RasterOptions::default())
+            .expect("render")
+            .image
+        };
+        let direct_img = render_art(&doc);
+        let round_trip_img = render_art(&imported);
+        let red_px = |img: &RgbaImage| {
+            img.pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|px| px[0] > 180 && px[1] < 100 && px[2] < 100)
+                .count()
+        };
+        if expect_visible {
+            assert!(
+                red_px(&direct_img) > 0,
+                "{case_label}: direct render must draw visible red span ink"
+            );
+        } else {
+            assert_eq!(
+                red_px(&direct_img),
+                0,
+                "{case_label}: matching token span must inherit hidden node fill"
+            );
+        }
+        let diff_px = direct_img
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(round_trip_img.pixels.as_chunks::<4>().0.iter())
+            .filter(|(a, b)| a != b)
+            .count();
+        assert_eq!(
+            diff_px,
+            0,
+            "{case_label}: direct vs .fig round-trip span pixels differ (direct red={}, rt red={})",
+            red_px(&direct_img),
+            red_px(&round_trip_img)
+        );
+    }
 }

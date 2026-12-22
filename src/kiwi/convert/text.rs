@@ -9,7 +9,8 @@ use crate::ir::{
 use crate::kiwi::schema_table::{KiwiSchema, KiwiValue, decode_message_exact_with_budget};
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
 
-use super::blob_table::{BlobTable, build_derived_text_from_shaped, reserve_kiwi_entry};
+use super::blob_table::{BlobTable, reserve_kiwi_entry};
+use super::derived_text::build_derived_text_from_shaped;
 
 use super::paints::{
     extract_raw_override_non_solid_paints, paint_from_kiwi, paint_to_kiwi,

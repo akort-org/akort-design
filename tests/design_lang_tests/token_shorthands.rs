@@ -1,0 +1,1 @@
+//! Token shorthand syntax tests.

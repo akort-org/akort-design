@@ -222,6 +222,7 @@ fn split_import_display_p3_pages_section_artboard_assets_and_roundtrip_digests()
                             VariableValue::Color(brand_blue),
                         )]),
                         description: Some("Primary brand blue".to_owned()),
+                        semantic: None,
                     },
                 ),
                 (
@@ -237,6 +238,7 @@ fn split_import_display_p3_pages_section_artboard_assets_and_roundtrip_digests()
                             },
                         )]),
                         description: None,
+                        semantic: None,
                     },
                 ),
             ]),

@@ -6,6 +6,9 @@ use crate::ir::normalize_f32;
 use crate::ir::paint::{ColorRgba, Effect, Paint};
 use crate::ir::text::TextStyle;
 
+/// Page id reserved for transient layout/export of components not placed on any page.
+pub const INTERNAL_COMPONENTS_PAGE_ID: &str = "__akort_internal_components__";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum VariableType {
     #[default]
@@ -40,12 +43,22 @@ pub struct VariableMode {
     pub name: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NumberSemantic {
+    Space,
+    Radius,
+    Size,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct VariableDef {
     pub name: String,
     pub var_type: VariableType,
     pub values_by_mode: BTreeMap<String, VariableValue>,
     pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic: Option<NumberSemantic>,
 }
 
 impl VariableDef {

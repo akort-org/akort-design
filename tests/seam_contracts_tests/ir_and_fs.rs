@@ -444,6 +444,7 @@ fn sha256_canonical_json_golden_matches_serde_json_to_value() {
             ("light".into(), VariableValue::Float(12.345)),
         ]),
         description: Some("Primary surface".into()),
+        semantic: None,
     };
     var_def.normalize();
     let collection = VariableCollection {

@@ -250,6 +250,7 @@ fn foreign_plugin_data_and_shared_plugin_data_survive_roundtrip_and_edits() {
                         VariableValue::Color(ColorRgba::new(0.1, 0.4, 0.9, 1.0)),
                     )]),
                     description: None,
+                    semantic: None,
                 },
             )]),
         },

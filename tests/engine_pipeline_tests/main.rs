@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 #![cfg(unix)]
 
+mod authored_roundtrip;
 mod cache_render;
 mod common;
 mod tx_commit;

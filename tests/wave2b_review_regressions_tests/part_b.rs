@@ -213,6 +213,7 @@ fn f190_legacy_sidecar_baseline_digests_no_spurious_invalidation() {
                 VariableValue::Color(ColorRgba::new(0.1, 0.1, 0.2, 1.0)),
             )]),
             description: None,
+            semantic: None,
         },
     );
     doc.collections.insert(

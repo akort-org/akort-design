@@ -118,6 +118,7 @@ impl<'a> Parser<'a> {
                     var_type,
                     values_by_mode,
                     description,
+                    semantic: None,
                 },
             );
         }
@@ -251,6 +252,7 @@ impl<'a> Parser<'a> {
                     var_type: inferred_ty,
                     values_by_mode: BTreeMap::new(),
                     description: None,
+                    semantic: None,
                 });
             var_def.values_by_mode.insert(mode_name.clone(), val);
             if let Some(desc) = description {

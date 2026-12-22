@@ -744,9 +744,12 @@ pub(super) fn variable_matches_raw_nc(
         var_type,
         values_by_mode,
         description,
+        semantic: None,
     };
     projected.normalize();
     let mut current = var_def.clone();
+    // `semantic` has no Kiwi wire field, so it must never invalidate raw-match splicing.
+    current.semantic = None;
     current.normalize();
     projected == current
 }

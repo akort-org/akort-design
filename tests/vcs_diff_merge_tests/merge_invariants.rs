@@ -239,6 +239,7 @@ fn validate_invariants_rejects_variable_alias_cycles_and_dangling_aliases() {
                     },
                 )]),
                 description: None,
+                semantic: None,
             },
         );
     validate_document_invariants(&doc).expect("acyclic variable alias must pass");
@@ -289,6 +290,7 @@ fn validate_invariants_rejects_variable_alias_cycles_and_dangling_aliases() {
                         },
                     )]),
                     description: None,
+                    semantic: None,
                 },
             )]),
         },
@@ -393,6 +395,7 @@ fn validate_invariants_resolver_aligned_styles_modes_and_alias_cycles() {
                             ),
                         ]),
                         description: None,
+                        semantic: None,
                     },
                 ),
                 (
@@ -414,6 +417,7 @@ fn validate_invariants_resolver_aligned_styles_modes_and_alias_cycles() {
                             ),
                         ]),
                         description: None,
+                        semantic: None,
                     },
                 ),
             ]),
@@ -442,6 +446,7 @@ fn validate_invariants_resolver_aligned_styles_modes_and_alias_cycles() {
                             },
                         )]),
                         description: None,
+                        semantic: None,
                     },
                 ),
                 (
@@ -457,6 +462,7 @@ fn validate_invariants_resolver_aligned_styles_modes_and_alias_cycles() {
                             },
                         )]),
                         description: None,
+                        semantic: None,
                     },
                 ),
             ]),
@@ -492,6 +498,7 @@ fn validate_invariants_resolver_aligned_styles_modes_and_alias_cycles() {
                     },
                 )]),
                 description: None,
+                semantic: None,
             },
         );
     mixed_case_cycle
@@ -512,6 +519,7 @@ fn validate_invariants_resolver_aligned_styles_modes_and_alias_cycles() {
                     },
                 )]),
                 description: None,
+                semantic: None,
             },
         );
     assert!(matches!(
@@ -544,6 +552,7 @@ fn validate_invariants_empty_modes_exact_lookup_and_late_variable_cycle() {
                             },
                         )]),
                         description: None,
+                        semantic: None,
                     },
                 ),
                 (
@@ -559,6 +568,7 @@ fn validate_invariants_empty_modes_exact_lookup_and_late_variable_cycle() {
                             },
                         )]),
                         description: None,
+                        semantic: None,
                     },
                 ),
             ]),
@@ -587,6 +597,7 @@ fn validate_invariants_empty_modes_exact_lookup_and_late_variable_cycle() {
                 var_type: VariableType::Float,
                 values_by_mode: BTreeMap::from([("default".to_owned(), val)]),
                 description: None,
+                semantic: None,
             },
         );
     }
@@ -603,6 +614,7 @@ fn validate_invariants_empty_modes_exact_lookup_and_late_variable_cycle() {
                 },
             )]),
             description: None,
+            semantic: None,
         },
     );
     vars.insert(
@@ -618,6 +630,7 @@ fn validate_invariants_empty_modes_exact_lookup_and_late_variable_cycle() {
                 },
             )]),
             description: None,
+            semantic: None,
         },
     );
     late_cycle.collections.insert(

@@ -4,6 +4,8 @@ mod common;
 mod flex_grid;
 mod regressions;
 mod sizing;
+mod text_hug;
+mod token_bindings;
 mod transforms;
 
 use std::collections::BTreeMap;
@@ -330,6 +332,7 @@ fn layout_honors_resolved_variable_bindings() {
                         VariableValue::Float(24.0),
                     )]),
                     description: None,
+                    semantic: None,
                 },
             )]),
         },

@@ -1,3 +1,4 @@
+mod apply_bindings;
 mod resolve_occ;
 mod style_map;
 mod transforms;

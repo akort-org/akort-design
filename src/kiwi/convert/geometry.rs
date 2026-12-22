@@ -531,7 +531,7 @@ fn decode_vector_network_blob_inner(
     }
 }
 
-pub(super) fn encode_commands_blob(path: &str) -> Vec<u8> {
+pub(super) fn encode_commands_blob(path: &str) -> DesignResult<Vec<u8>> {
     let tokens: Vec<&str> = path.split_whitespace().collect();
     let mut out = Vec::new();
     let mut i = 0_usize;
@@ -580,7 +580,7 @@ pub(super) fn encode_commands_blob(path: &str) -> Vec<u8> {
     if out.is_empty() {
         out.push(0);
     }
-    out
+    Ok(out)
 }
 
 pub(super) fn build_skia_stroke_for_export(stroke: &Stroke) -> SkiaStroke {

@@ -10,4 +10,5 @@ mod regressions_a;
 mod regressions_b;
 mod shapes_paints;
 mod svg_export;
+mod text_paint;
 mod text_shaping;

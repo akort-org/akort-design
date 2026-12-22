@@ -133,6 +133,7 @@ fn projects_full_document_with_tokens_fig_and_validates() {
             var_type: VariableType::Color,
             values_by_mode: surface_modes,
             description: None,
+            semantic: None,
         },
     );
     let mut primary_modes = BTreeMap::new();
@@ -150,6 +151,7 @@ fn projects_full_document_with_tokens_fig_and_validates() {
             var_type: VariableType::Color,
             values_by_mode: primary_modes,
             description: None,
+            semantic: None,
         },
     );
     let mut accent_modes = BTreeMap::new();
@@ -164,6 +166,7 @@ fn projects_full_document_with_tokens_fig_and_validates() {
             var_type: VariableType::Color,
             values_by_mode: accent_modes,
             description: None,
+            semantic: None,
         },
     );
     let mut gap_modes = BTreeMap::new();
@@ -175,6 +178,7 @@ fn projects_full_document_with_tokens_fig_and_validates() {
             var_type: VariableType::Float,
             values_by_mode: gap_modes,
             description: None,
+            semantic: None,
         },
     );
     let mut fs_modes = BTreeMap::new();
@@ -186,6 +190,7 @@ fn projects_full_document_with_tokens_fig_and_validates() {
             var_type: VariableType::Float,
             values_by_mode: fs_modes,
             description: None,
+            semantic: None,
         },
     );
     doc.collections.insert(
@@ -701,6 +706,7 @@ fn zero_alpha_literal_and_token_fills_do_not_mask_lower_fills() {
                 VariableValue::Color(ColorRgba::new(1.0, 0.0, 0.0, 0.0)),
             )]),
             description: None,
+            semantic: None,
         },
     );
     variables.insert(
@@ -713,6 +719,7 @@ fn zero_alpha_literal_and_token_fills_do_not_mask_lower_fills() {
                 VariableValue::Color(ColorRgba::new(0.0, 0.0, 1.0, 1.0)),
             )]),
             description: None,
+            semantic: None,
         },
     );
     doc.collections.insert(

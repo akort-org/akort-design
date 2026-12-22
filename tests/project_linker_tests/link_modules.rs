@@ -362,6 +362,7 @@ fn sigil_free_and_sigil_prefixed_token_and_style_alias_resolution() {
                 },
             )]),
             description: None,
+            semantic: None,
         },
     );
     semantic_vars.insert(
@@ -377,6 +378,7 @@ fn sigil_free_and_sigil_prefixed_token_and_style_alias_resolution() {
                 },
             )]),
             description: None,
+            semantic: None,
         },
     );
     let semantic_tokens = ParsedModule {
@@ -622,6 +624,7 @@ fn sigil_free_and_sigil_prefixed_token_and_style_alias_resolution() {
                                 },
                             )]),
                             description: None,
+                            semantic: None,
                         },
                     )]),
                 },
@@ -665,6 +668,7 @@ fn dotted_collection_name_token_resolution() {
                         VariableValue::Color(ColorRgba::new(0.2, 0.2, 0.2, 1.0)),
                     )]),
                     description: None,
+                    semantic: None,
                 },
             )]),
         },
@@ -688,6 +692,7 @@ fn dotted_collection_name_token_resolution() {
                         VariableValue::Color(ColorRgba::new(0.1, 0.5, 0.9, 1.0)),
                     )]),
                     description: None,
+                    semantic: None,
                 },
             )]),
         },

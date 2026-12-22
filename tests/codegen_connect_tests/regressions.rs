@@ -46,6 +46,7 @@ fn f19_occurrence_node_values_and_resolved_styles_override_global_tokens() {
                             ("dark".to_owned(), VariableValue::Color(dark_bg)),
                         ]),
                         description: None,
+                        semantic: None,
                     },
                 ),
                 (
@@ -58,6 +59,7 @@ fn f19_occurrence_node_values_and_resolved_styles_override_global_tokens() {
                             ("dark".to_owned(), VariableValue::Color(dark_fg)),
                         ]),
                         description: None,
+                        semantic: None,
                     },
                 ),
                 (
@@ -70,6 +72,7 @@ fn f19_occurrence_node_values_and_resolved_styles_override_global_tokens() {
                             ("dark".to_owned(), VariableValue::Color(dark_border)),
                         ]),
                         description: None,
+                        semantic: None,
                     },
                 ),
             ]),
@@ -100,6 +103,7 @@ fn f19_occurrence_node_values_and_resolved_styles_override_global_tokens() {
                         ("dark".to_owned(), VariableValue::Float(16.0)),
                     ]),
                     description: None,
+                    semantic: None,
                 },
             )]),
         },

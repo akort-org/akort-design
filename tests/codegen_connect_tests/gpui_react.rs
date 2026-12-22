@@ -196,6 +196,7 @@ fn react_tailwind_var_names_round_trip_with_export_tokens_tailwind() {
                             VariableValue::Color(ColorRgba::from_hex("#ffffff").unwrap()),
                         )]),
                         description: None,
+                        semantic: None,
                     },
                 ),
                 (
@@ -208,6 +209,7 @@ fn react_tailwind_var_names_round_trip_with_export_tokens_tailwind() {
                             VariableValue::Color(ColorRgba::from_hex("#0f172a").unwrap()),
                         )]),
                         description: None,
+                        semantic: None,
                     },
                 ),
             ]),
@@ -233,6 +235,7 @@ fn react_tailwind_var_names_round_trip_with_export_tokens_tailwind() {
                             VariableValue::Float(16.0),
                         )]),
                         description: None,
+                        semantic: None,
                     },
                 ),
                 (
@@ -245,6 +248,7 @@ fn react_tailwind_var_names_round_trip_with_export_tokens_tailwind() {
                             VariableValue::Float(12.0),
                         )]),
                         description: None,
+                        semantic: None,
                     },
                 ),
                 (
@@ -257,6 +261,7 @@ fn react_tailwind_var_names_round_trip_with_export_tokens_tailwind() {
                             VariableValue::Float(20.0),
                         )]),
                         description: None,
+                        semantic: None,
                     },
                 ),
             ]),
@@ -372,6 +377,7 @@ fn f20_gpui_wraps_color_and_dimension_tokens_matching_theme_rs() {
                             VariableValue::Color(ColorRgba::from_hex("#112233").unwrap()),
                         )]),
                         description: None,
+                        semantic: None,
                     },
                 ),
                 (
@@ -384,6 +390,7 @@ fn f20_gpui_wraps_color_and_dimension_tokens_matching_theme_rs() {
                             VariableValue::Color(ColorRgba::from_hex("#11223380").unwrap()),
                         )]),
                         description: None,
+                        semantic: None,
                     },
                 ),
                 (
@@ -396,6 +403,7 @@ fn f20_gpui_wraps_color_and_dimension_tokens_matching_theme_rs() {
                             VariableValue::Color(ColorRgba::from_hex("#f8fafc").unwrap()),
                         )]),
                         description: None,
+                        semantic: None,
                     },
                 ),
                 (
@@ -408,6 +416,7 @@ fn f20_gpui_wraps_color_and_dimension_tokens_matching_theme_rs() {
                             VariableValue::Color(ColorRgba::from_hex("#33445580").unwrap()),
                         )]),
                         description: None,
+                        semantic: None,
                     },
                 ),
             ]),
@@ -433,6 +442,7 @@ fn f20_gpui_wraps_color_and_dimension_tokens_matching_theme_rs() {
                             VariableValue::Float(12.0),
                         )]),
                         description: None,
+                        semantic: None,
                     },
                 ),
                 (
@@ -445,6 +455,7 @@ fn f20_gpui_wraps_color_and_dimension_tokens_matching_theme_rs() {
                             VariableValue::Float(16.0),
                         )]),
                         description: None,
+                        semantic: None,
                     },
                 ),
                 (
@@ -457,6 +468,7 @@ fn f20_gpui_wraps_color_and_dimension_tokens_matching_theme_rs() {
                             VariableValue::Float(320.0),
                         )]),
                         description: None,
+                        semantic: None,
                     },
                 ),
                 (
@@ -469,6 +481,7 @@ fn f20_gpui_wraps_color_and_dimension_tokens_matching_theme_rs() {
                             VariableValue::Float(120.0),
                         )]),
                         description: None,
+                        semantic: None,
                     },
                 ),
                 (
@@ -481,6 +494,7 @@ fn f20_gpui_wraps_color_and_dimension_tokens_matching_theme_rs() {
                             VariableValue::Float(8.0),
                         )]),
                         description: None,
+                        semantic: None,
                     },
                 ),
                 (
@@ -493,6 +507,7 @@ fn f20_gpui_wraps_color_and_dimension_tokens_matching_theme_rs() {
                             VariableValue::Float(14.0),
                         )]),
                         description: None,
+                        semantic: None,
                     },
                 ),
             ]),

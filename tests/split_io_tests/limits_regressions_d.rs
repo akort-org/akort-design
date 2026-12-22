@@ -307,6 +307,7 @@ fn f37_extract_preserves_legal_custom_token_alias_and_round_trips_strict() {
                         VariableValue::Color(ColorRgba::new(0.2, 0.5, 0.9, 1.0)),
                     )]),
                     description: None,
+                    semantic: None,
                 },
             )]),
         },

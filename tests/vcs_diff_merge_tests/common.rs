@@ -73,6 +73,7 @@ pub(crate) fn sample_base_document() -> AkDesignDocument {
                 ),
             ]),
             description: Some("Surface background".to_owned()),
+            semantic: None,
         },
     );
     theme_vars.insert(
@@ -85,6 +86,7 @@ pub(crate) fn sample_base_document() -> AkDesignDocument {
                 VariableValue::Color(ColorRgba::from_hex("#f3f4f6").expect("hex")),
             )]),
             description: None,
+            semantic: None,
         },
     );
     theme_vars.insert(
@@ -94,6 +96,7 @@ pub(crate) fn sample_base_document() -> AkDesignDocument {
             var_type: VariableType::Float,
             values_by_mode: BTreeMap::from([("dark".to_owned(), VariableValue::Float(16.0))]),
             description: None,
+            semantic: None,
         },
     );
 

@@ -9,6 +9,7 @@ use crate::ir::{
 use crate::limits::MAX_AST_DEPTH;
 
 mod expand;
+mod inherit;
 mod query;
 
 pub use expand::{

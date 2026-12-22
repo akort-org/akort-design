@@ -1,0 +1,390 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use cosmic_text::skrifa::{
+    FontRef, GlyphId, MetadataProvider, Tag,
+    instance::Size as SkrifaSize,
+    outline::{DrawSettings, OutlinePen},
+};
+use sha2::{Digest, Sha256};
+
+use crate::error::DesignResult;
+use crate::ir::{
+    DerivedTextData, DerivedTextGlyph, FontFaceData, FontSpec, LineHeight, ShapedGlyphRun,
+    ShapedText, TextData, normalize_f32,
+};
+use crate::kiwi::schema_table::{KiwiFieldType, KiwiSchema, KiwiValue, encode_message_with_budget};
+use crate::limits::{MemoryReservation, RequestMemoryBudget};
+
+use super::blob_table::{BlobTable, push_budgeted_vec};
+use super::text::font_name_to_kiwi;
+use super::utf::{utf8_offset_to_utf16, vector_to_kiwi};
+
+fn kv_map<const N: usize>(entries: [(&str, KiwiValue); N]) -> BTreeMap<String, KiwiValue> {
+    entries
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v))
+        .collect()
+}
+
+pub(super) fn extract_derived_glyphs_and_truncation(
+    dt_val: &KiwiValue,
+    collect_blobs: bool,
+    budget: &RequestMemoryBudget,
+    res: &mut MemoryReservation,
+) -> DesignResult<(Vec<DerivedTextGlyph>, Vec<u32>, Option<u32>)> {
+    let (mut glyphs, mut glyph_blobs, mut seen) = (Vec::new(), Vec::new(), BTreeSet::new());
+    let glyph_arr = dt_val.field("glyphs").and_then(KiwiValue::as_array);
+    for g in glyph_arr.unwrap_or_default() {
+        let Some(commands_blob) = g.field("commandsBlob").and_then(KiwiValue::as_u32) else {
+            continue;
+        };
+        if collect_blobs && seen.insert(commands_blob) {
+            push_budgeted_vec(&mut glyph_blobs, commands_blob, budget, res)?;
+        }
+        let pos = g.field("position");
+        let f32_f = |k| g.field(k).and_then(KiwiValue::as_f32).unwrap_or(0.0);
+        let glyph = DerivedTextGlyph {
+            commands_blob,
+            position_x: pos.and_then(|p| p.field("x")).and_then(KiwiValue::as_f32),
+            position_y: pos.and_then(|p| p.field("y")).and_then(KiwiValue::as_f32),
+            rotation: f32_f("rotation"),
+            font_size: f32_f("fontSize"),
+            first_character: g.field("firstCharacter").and_then(KiwiValue::as_u32),
+        };
+        push_budgeted_vec(&mut glyphs, glyph, budget, res)?;
+    }
+    let truncation_start_index = match dt_val.field("truncationStartIndex") {
+        Some(KiwiValue::Int(v)) => u32::try_from(*v).ok(),
+        Some(KiwiValue::Uint(v)) => Some(*v),
+        Some(KiwiValue::Int64(v)) => u32::try_from(*v).ok(),
+        Some(KiwiValue::Uint64(v)) => u32::try_from(*v).ok(),
+        Some(KiwiValue::Byte(v)) => Some(u32::from(*v)),
+        _ => None,
+    };
+    Ok((glyphs, glyph_blobs, truncation_start_index))
+}
+
+pub(super) fn extract_derived_text_data(
+    schema: &KiwiSchema,
+    dt_val: &KiwiValue,
+    budget: &RequestMemoryBudget,
+) -> DesignResult<(DerivedTextData, MemoryReservation)> {
+    let field = schema.field_of("NodeChange", "derivedTextData");
+    let type_name = match field.and_then(|f| f.field_type.as_ref()) {
+        Some(KiwiFieldType::Named(name)) => name.as_str(),
+        _ => "DerivedTextData",
+    };
+    let (raw_kiwi_bytes, mut res) = encode_message_with_budget(schema, type_name, dt_val, budget)?;
+    let (glyphs, glyph_blobs, truncation_start_index) =
+        extract_derived_glyphs_and_truncation(dt_val, true, budget, &mut res)?;
+    let dt = DerivedTextData {
+        glyphs,
+        glyph_blobs,
+        raw_kiwi_bytes,
+        truncation_start_index,
+    };
+    Ok((dt, res))
+}
+
+struct KiwiGlyphOutlinePen {
+    buf: Vec<u8>,
+    has_drawing_cmd: bool,
+}
+
+impl KiwiGlyphOutlinePen {
+    fn push_cmd(&mut self, cmd: u8, drawing: bool, pts: &[(f32, f32)]) {
+        self.has_drawing_cmd |= drawing;
+        self.buf.push(cmd);
+        for &(x, y) in pts {
+            self.buf.extend_from_slice(&normalize_f32(x).to_le_bytes());
+            self.buf.extend_from_slice(&normalize_f32(-y).to_le_bytes());
+        }
+    }
+}
+
+impl OutlinePen for KiwiGlyphOutlinePen {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.push_cmd(1, false, &[(x, y)]);
+    }
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.push_cmd(2, true, &[(x, y)]);
+    }
+    fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) {
+        self.push_cmd(3, true, &[(cx0, cy0), (x, y)]);
+    }
+    fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
+        self.push_cmd(4, true, &[(cx0, cy0), (cx1, cy1), (x, y)]);
+    }
+    fn close(&mut self) {
+        self.buf.push(0);
+    }
+}
+
+fn match_run_font_style(text: &TextData, run: &ShapedGlyphRun) -> String {
+    let matches = |f: &FontSpec| {
+        f.family == run.font_family
+            && f.weight == run.font_weight
+            && f.italic == run.font_italic
+            && !f.style.is_empty()
+    };
+    if matches(&text.default_style.font) {
+        return text.default_style.font.style.clone();
+    }
+    text.runs
+        .iter()
+        .find(|r| matches(&r.style.font))
+        .map(|r| r.style.font.style.clone())
+        .unwrap_or_default()
+}
+
+fn font_meta_entry(spec: &FontSpec, face_opt: Option<&FontFaceData>) -> KiwiValue {
+    let style_name = if spec.italic { "ITALIC" } else { "NORMAL" };
+    let mut fm = kv_map([
+        ("key", font_name_to_kiwi(spec)),
+        ("fontLineHeight", KiwiValue::Float(1.2)),
+        ("fontStyle", KiwiValue::enum_named(style_name)),
+        ("fontWeight", KiwiValue::Int(i32::from(spec.weight))),
+    ]);
+    if let Some(face) = face_opt {
+        fm.insert(
+            "fontDigest".to_owned(),
+            KiwiValue::Bytes(Sha256::digest(&face.bytes)[..20].to_vec()),
+        );
+    }
+    KiwiValue::Object(fm)
+}
+
+fn intern_glyph_outline(
+    font_ref: Option<&FontRef<'_>>,
+    weight: u16,
+    font_size: f32,
+    glyph_id: u16,
+    blobs: &mut BlobTable<'_>,
+) -> DesignResult<Option<u32>> {
+    let Some(fr) = font_ref else { return Ok(None) };
+    let Some(outline) = fr.outline_glyphs().get(GlyphId::from(glyph_id)) else {
+        return Ok(None);
+    };
+    let loc = fr.axes().location([
+        (Tag::new(b"wght"), f32::from(weight)),
+        (Tag::new(b"opsz"), font_size),
+    ]);
+    let mut pen = KiwiGlyphOutlinePen {
+        buf: Vec::new(),
+        has_drawing_cmd: false,
+    };
+    let settings = DrawSettings::unhinted(SkrifaSize::new(1.0), &loc);
+    if outline.draw(settings, &mut pen).is_ok() && pen.has_drawing_cmd && !pen.buf.is_empty() {
+        Ok(Some(blobs.intern(pen.buf)?))
+    } else {
+        Ok(None)
+    }
+}
+
+pub(super) fn build_derived_text_from_shaped(
+    text: &TextData,
+    shaped: &ShapedText,
+    font_faces: &BTreeMap<String, FontFaceData>,
+    blobs: &mut BlobTable<'_>,
+) -> DesignResult<KiwiValue> {
+    let u16_len = text.content.encode_utf16().count();
+    let mut logical_offsets = vec![0.0_f32; u16_len];
+    let mut glyph_cache: BTreeMap<(String, u32, u16, u16), Option<u32>> = BTreeMap::new();
+    let (mut baselines, mut glyphs, mut derived_lines, mut font_meta) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut seen_fonts = BTreeSet::new();
+
+    // Group shaped runs by quantized line_y so multi-run lines share one Baseline.
+    let mut line_groups: BTreeMap<i64, Vec<&ShapedGlyphRun>> = BTreeMap::new();
+    for run in &shaped.runs {
+        line_groups
+            .entry((run.line_y * 100.0).round() as i64)
+            .or_default()
+            .push(run);
+    }
+    let default_lh = match text.default_style.line_height {
+        LineHeight::Pixels(px) => px,
+        LineHeight::Percent(pct) => text.default_style.font_size * (pct / 100.0),
+        LineHeight::Auto => (text.default_style.font_size * 1.2).max(1.0),
+    };
+
+    for runs in line_groups.values() {
+        let first_run = runs[0];
+        let (mut first_c, mut end_c) = (u32::MAX, 0_u32);
+        let (mut line_x, mut line_w) = (f32::INFINITY, 0.0_f32);
+
+        for run in runs {
+            line_x = line_x.min(run.x);
+            line_w += run.width;
+            let face = font_faces.get(&run.face_id);
+            let fidx = face
+                .filter(|f| f.face_index != 0)
+                .map_or(run.face_index, |f| f.face_index);
+            let fref = face.and_then(|f| FontRef::from_index(&f.bytes, fidx).ok());
+
+            let fkey = (
+                run.font_family.clone(),
+                run.font_weight,
+                run.font_italic,
+                run.face_id.clone(),
+            );
+            if seen_fonts.insert(fkey) {
+                let spec = FontSpec {
+                    family: run.font_family.clone(),
+                    style: match_run_font_style(text, run),
+                    weight: run.font_weight,
+                    italic: run.font_italic,
+                };
+                font_meta.push(font_meta_entry(&spec, face));
+            }
+
+            for g in &run.glyphs {
+                let u16_i = utf8_offset_to_utf16(&text.content, g.cluster as usize);
+                first_c = first_c.min(u16_i as u32);
+                end_c = end_c.max((u16_i + 1) as u32);
+                if u16_i < logical_offsets.len() {
+                    logical_offsets[u16_i] = (g.x - run.x).max(0.0);
+                }
+                let adv = if run.font_size > 0.0 {
+                    g.x_advance / run.font_size
+                } else {
+                    0.0
+                };
+                let ckey = (run.face_id.clone(), fidx, run.font_weight, g.glyph_id);
+                let bidx = match glyph_cache.get(&ckey) {
+                    Some(&c) => c,
+                    None => {
+                        let i = intern_glyph_outline(
+                            fref.as_ref(),
+                            run.font_weight,
+                            run.font_size,
+                            g.glyph_id,
+                            blobs,
+                        )?;
+                        glyph_cache.insert(ckey, i);
+                        i
+                    }
+                };
+                let mut gm = kv_map([
+                    ("position", vector_to_kiwi(g.x, g.y)),
+                    ("fontSize", KiwiValue::Float(run.font_size)),
+                    ("firstCharacter", KiwiValue::Uint(u16_i as u32)),
+                    ("advance", KiwiValue::Float(adv)),
+                    ("rotation", KiwiValue::Float(0.0)),
+                ]);
+                if let Some(b) = bidx {
+                    gm.insert("commandsBlob".to_owned(), KiwiValue::Uint(b));
+                }
+                glyphs.push(KiwiValue::Object(gm));
+            }
+        }
+
+        let fc = if first_c == u32::MAX { 0 } else { first_c };
+        let lx = if line_x.is_finite() { line_x } else { 0.0 };
+        let ascent = shaped
+            .metrics
+            .baseline
+            .max(default_lh - first_run.font_size * 0.2)
+            .max(0.0);
+        let ec = end_c.min(u16_len as u32);
+        baselines.push(KiwiValue::Object(kv_map([
+            ("position", vector_to_kiwi(lx, first_run.line_y + ascent)),
+            ("width", KiwiValue::Float(line_w)),
+            ("lineY", KiwiValue::Float(first_run.line_y)),
+            ("lineHeight", KiwiValue::Float(default_lh)),
+            ("lineAscent", KiwiValue::Float(ascent)),
+            ("firstCharacter", KiwiValue::Uint(fc)),
+            ("endCharacter", KiwiValue::Uint(ec)),
+        ])));
+        let dl = kv_map([("directionality", KiwiValue::enum_named("LTR"))]);
+        derived_lines.push(KiwiValue::Object(dl));
+    }
+
+    if font_meta.is_empty() {
+        font_meta.push(font_meta_entry(&text.default_style.font, None));
+    }
+
+    let layout_sz = vector_to_kiwi(shaped.metrics.width, shaped.metrics.height);
+    let trunc_i = if shaped.truncated { u16_len as i32 } else { -1 };
+    let trunc_h = if shaped.truncated {
+        shaped.metrics.height
+    } else {
+        -1.0
+    };
+    let offsets = KiwiValue::Array(logical_offsets.into_iter().map(KiwiValue::Float).collect());
+    Ok(KiwiValue::Object(kv_map([
+        ("layoutSize", layout_sz),
+        ("baselines", KiwiValue::Array(baselines)),
+        ("glyphs", KiwiValue::Array(glyphs)),
+        ("fontMetaData", KiwiValue::Array(font_meta)),
+        ("truncationStartIndex", KiwiValue::Int(trunc_i)),
+        ("truncatedHeight", KiwiValue::Float(trunc_h)),
+        ("logicalIndexToCharacterOffsetMap", offsets),
+        ("derivedLines", KiwiValue::Array(derived_lines)),
+    ])))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kiwi::schema_table::try_default_fig_schema;
+
+    fn glyph_kv(commands_blob: Option<u32>, first_char: Option<u32>) -> KiwiValue {
+        let mut map = BTreeMap::new();
+        if let Some(blob) = commands_blob {
+            map.insert("commandsBlob".to_owned(), KiwiValue::Uint(blob));
+        }
+        if let Some(fc) = first_char {
+            map.insert("firstCharacter".to_owned(), KiwiValue::Uint(fc));
+        }
+        KiwiValue::Object(map)
+    }
+
+    #[test]
+    fn extract_derived_text_data_handles_truncation_start_index() {
+        let schema = try_default_fig_schema().expect("embedded fig.kiwi.bin schema");
+        let budget = RequestMemoryBudget::default();
+
+        let truncated_val = KiwiValue::Object(kv_map([
+            ("truncationStartIndex", KiwiValue::Int(5)),
+            (
+                "glyphs",
+                KiwiValue::Array(vec![
+                    glyph_kv(Some(1), Some(0)),
+                    glyph_kv(Some(2), Some(1)),
+                    glyph_kv(None, Some(2)),
+                    glyph_kv(Some(3), Some(3)),
+                    glyph_kv(Some(4), Some(4)),
+                    glyph_kv(Some(9), None),
+                    glyph_kv(Some(5), Some(5)),
+                    glyph_kv(Some(6), Some(6)),
+                    glyph_kv(Some(5), Some(7)),
+                    glyph_kv(Some(7), Some(8)),
+                ]),
+            ),
+        ]));
+        let (dt, _res) = extract_derived_text_data(schema, &truncated_val, &budget)
+            .expect("extract truncated derived text data");
+        assert_eq!(dt.truncation_start_index, Some(5));
+        assert_eq!(dt.glyphs.len(), 9);
+        let trunc_idx = dt.truncation_start_index.expect("truncation index");
+        let kept_blobs: Vec<u32> = dt
+            .glyphs
+            .iter()
+            .filter(|g| !matches!(g.first_character, Some(fc) if fc >= trunc_idx))
+            .map(|g| g.commands_blob)
+            .collect();
+        assert_eq!(kept_blobs, vec![1, 2, 3, 4, 9]);
+
+        let non_truncated_val =
+            KiwiValue::Object(kv_map([("truncationStartIndex", KiwiValue::Int(-1))]));
+        let (dt_none, _res) = extract_derived_text_data(schema, &non_truncated_val, &budget)
+            .expect("extract non-truncated derived text data");
+        assert_eq!(dt_none.truncation_start_index, None);
+
+        let uint_val = KiwiValue::Object(kv_map([("truncationStartIndex", KiwiValue::Uint(3))]));
+        let (dt_uint, _res) = extract_derived_text_data(schema, &uint_val, &budget)
+            .expect("extract uint truncation index derived text data");
+        assert_eq!(dt_uint.truncation_start_index, Some(3));
+    }
+}

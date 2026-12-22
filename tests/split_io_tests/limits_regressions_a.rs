@@ -460,6 +460,7 @@ fn f32_nested_component_in_screen_promotes_without_screen_to_screen_edge() {
                         VariableValue::Float(4.0),
                     )]),
                     description: None,
+                    semantic: None,
                 },
             )]),
         },

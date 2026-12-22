@@ -8,3 +8,4 @@ mod merge_preserved;
 mod merge_preserved_wire;
 mod merge_variants;
 mod semantic_diff;
+mod token_semantics;

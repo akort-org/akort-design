@@ -531,6 +531,7 @@ fn f66_wrap_negative_gap_and_negative_bound_counter_axis_spacing() {
                         VariableValue::Float(-6.0),
                     )]),
                     description: None,
+                    semantic: None,
                 },
             )]),
         },

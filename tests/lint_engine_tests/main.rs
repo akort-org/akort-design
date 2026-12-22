@@ -6,3 +6,4 @@ mod dedup_merkle;
 mod overlaps;
 mod regressions;
 mod rules_contrast;
+mod token_lint;

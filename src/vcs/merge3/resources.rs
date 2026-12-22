@@ -152,6 +152,12 @@ fn merge_variable_def(
             &o.description,
             &t.description,
         ),
+        // Metadata only: a one-sided change wins, ours wins a double change, never a conflict.
+        semantic: if o.semantic == b.semantic {
+            t.semantic
+        } else {
+            o.semantic
+        },
     }
 }
 

@@ -651,6 +651,7 @@ fn extract_component_rejects_unresolved_local_component_and_local_token_deps() {
                         VariableValue::Color(ColorRgba::new(1.0, 0.0, 0.0, 1.0)),
                     )]),
                     description: None,
+                    semantic: None,
                 },
             )]),
         },

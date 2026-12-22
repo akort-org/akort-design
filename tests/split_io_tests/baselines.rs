@@ -45,6 +45,7 @@ fn single_float_collection(name: &str, var: &str, val: f32) -> VariableCollectio
                 var_type: VariableType::Float,
                 values_by_mode: BTreeMap::from([("default".to_owned(), VariableValue::Float(val))]),
                 description: None,
+                semantic: None,
             },
         )]),
     }

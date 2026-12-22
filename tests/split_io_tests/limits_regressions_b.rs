@@ -203,6 +203,7 @@ fn page_symbol_only_component_use_preserves_library_ownership_roundtrip() {
                         VariableValue::Color(ColorRgba::new(0.2, 0.3, 0.9, 1.0)),
                     )]),
                     description: None,
+                    semantic: None,
                 },
             )]),
         },

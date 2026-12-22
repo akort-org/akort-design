@@ -167,6 +167,7 @@ fn merge_tokens_styles_and_code_connect_disjoint_and_conflicting() {
                 var_type: VariableType::Float,
                 values_by_mode: BTreeMap::from([("dark".to_owned(), VariableValue::Float(16.0))]),
                 description: None,
+                semantic: None,
             },
         );
     theirs
@@ -181,6 +182,7 @@ fn merge_tokens_styles_and_code_connect_disjoint_and_conflicting() {
                 var_type: VariableType::Float,
                 values_by_mode: BTreeMap::from([("dark".to_owned(), VariableValue::Float(4.0))]),
                 description: None,
+                semantic: None,
             },
         );
     theirs.styles.insert(

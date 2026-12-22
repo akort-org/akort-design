@@ -126,6 +126,7 @@ fn f75_mode_bindings_and_shared_styles_change_png_and_svg_colors() {
             ("dark".to_owned(), VariableValue::Color(hex(dark))),
         ]),
         description: None,
+        semantic: None,
     };
 
     let mut doc = AkDesignDocument {

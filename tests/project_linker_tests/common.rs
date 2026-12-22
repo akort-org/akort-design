@@ -162,6 +162,7 @@ pub(crate) fn make_tokens_module() -> ParsedModule {
                 VariableValue::Color(ColorRgba::new(0.1, 0.3, 0.9, 1.0)),
             )]),
             description: None,
+            semantic: None,
         },
     );
     vars.insert(
@@ -174,6 +175,7 @@ pub(crate) fn make_tokens_module() -> ParsedModule {
                 VariableValue::Color(ColorRgba::new(0.9, 0.2, 0.4, 1.0)),
             )]),
             description: None,
+            semantic: None,
         },
     );
     vars.insert(
@@ -186,6 +188,7 @@ pub(crate) fn make_tokens_module() -> ParsedModule {
                 VariableValue::Color(ColorRgba::new(0.05, 0.05, 0.08, 1.0)),
             )]),
             description: None,
+            semantic: None,
         },
     );
     vars.insert(
@@ -195,6 +198,7 @@ pub(crate) fn make_tokens_module() -> ParsedModule {
             var_type: VariableType::Float,
             values_by_mode: BTreeMap::from([("light".to_owned(), VariableValue::Float(16.0))]),
             description: None,
+            semantic: None,
         },
     );
 

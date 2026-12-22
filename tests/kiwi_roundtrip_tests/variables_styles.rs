@@ -58,6 +58,7 @@ pub(crate) fn add_comprehensive_doc_variables_and_styles(doc: &mut AkDesignDocum
                 ),
             ]),
             description: Some("Brand primary color".to_owned()),
+            semantic: None,
         },
     );
     vars.insert(
@@ -82,6 +83,7 @@ pub(crate) fn add_comprehensive_doc_variables_and_styles(doc: &mut AkDesignDocum
                 ),
             ]),
             description: None,
+            semantic: None,
         },
     );
     vars.insert(
@@ -94,6 +96,7 @@ pub(crate) fn add_comprehensive_doc_variables_and_styles(doc: &mut AkDesignDocum
                 ("light".to_owned(), VariableValue::Float(8.0)),
             ]),
             description: None,
+            semantic: None,
         },
     );
     vars.insert(
@@ -112,6 +115,7 @@ pub(crate) fn add_comprehensive_doc_variables_and_styles(doc: &mut AkDesignDocum
                 ),
             ]),
             description: None,
+            semantic: None,
         },
     );
     vars.insert(
@@ -124,6 +128,7 @@ pub(crate) fn add_comprehensive_doc_variables_and_styles(doc: &mut AkDesignDocum
                 ("light".to_owned(), VariableValue::Boolean(false)),
             ]),
             description: None,
+            semantic: None,
         },
     );
     doc.collections.insert(
@@ -223,6 +228,7 @@ fn linked_collection_dot_token_bindings_and_edited_default_mode_roundtrip() {
                 ),
             ]),
             description: None,
+            semantic: None,
         },
     );
     vars.insert(
@@ -235,6 +241,7 @@ fn linked_collection_dot_token_bindings_and_edited_default_mode_roundtrip() {
                 ("dark".to_owned(), VariableValue::Float(12.0)),
             ]),
             description: None,
+            semantic: None,
         },
     );
     vars.insert(
@@ -247,6 +254,7 @@ fn linked_collection_dot_token_bindings_and_edited_default_mode_roundtrip() {
                 ("dark".to_owned(), VariableValue::Float(6.0)),
             ]),
             description: None,
+            semantic: None,
         },
     );
     doc.collections.insert(
@@ -497,6 +505,7 @@ fn moving_node_across_pages_reordering_siblings_and_dot_token_normalization() {
                         VariableValue::Color(ColorRgba::new(0.2, 0.5, 0.8, 1.0)),
                     )]),
                     description: None,
+                    semantic: None,
                 },
             )]),
         },

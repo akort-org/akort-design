@@ -1,0 +1,1 @@
+//! Token lint rule tests.

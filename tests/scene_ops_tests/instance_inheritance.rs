@@ -1,0 +1,1 @@
+//! Instance property inheritance tests.

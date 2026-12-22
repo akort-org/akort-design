@@ -48,6 +48,7 @@ fn f34_sync_back_rejects_dangling_token_and_style_references() {
                             VariableValue::Color(brand_blue),
                         )]),
                         description: None,
+                        semantic: None,
                     },
                 ),
                 (
@@ -60,6 +61,7 @@ fn f34_sync_back_rejects_dangling_token_and_style_references() {
                             VariableValue::Color(brand_green),
                         )]),
                         description: None,
+                        semantic: None,
                     },
                 ),
                 (
@@ -72,6 +74,7 @@ fn f34_sync_back_rejects_dangling_token_and_style_references() {
                             VariableValue::Color(brand_blue),
                         )]),
                         description: None,
+                        semantic: None,
                     },
                 ),
             ]),
@@ -96,6 +99,7 @@ fn f34_sync_back_rejects_dangling_token_and_style_references() {
                         VariableValue::Color(brand_green),
                     )]),
                     description: None,
+                    semantic: None,
                 },
             )]),
         },

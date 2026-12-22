@@ -538,7 +538,7 @@ fn export_node_vector_geometry(
             if !cmds.is_empty() {
                 let mut v = Vec::with_capacity(cmds.len());
                 for (i, c) in cmds.iter().enumerate() {
-                    v.push(wire_geom(rule(i), blobs.intern(encode_commands_blob(c))?));
+                    v.push(wire_geom(rule(i), blobs.intern(encode_commands_blob(c)?)?));
                 }
                 ins(nc, key, KiwiValue::Array(v));
                 return Ok(true);

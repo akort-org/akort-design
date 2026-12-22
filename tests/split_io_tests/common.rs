@@ -93,6 +93,7 @@ pub fn build_rich_document() -> (AkDesignDocument, AssetStore) {
                 VariableValue::Color(ColorRgba::new(0.1, 0.4, 0.9, 1.0)),
             )]),
             description: Some("Primary brand blue".to_owned()),
+            semantic: None,
         },
     );
     doc.collections.insert(

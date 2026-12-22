@@ -470,6 +470,7 @@ fn import_fig_inner(
                     var_type,
                     values_by_mode,
                     description,
+                    semantic: None,
                 },
             );
         }

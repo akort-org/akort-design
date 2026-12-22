@@ -4,6 +4,8 @@ mod formatter;
 mod lexer_parser;
 mod limits_regressions;
 mod nodes_paints;
+mod token_semantics;
+mod token_shorthands;
 
 use std::collections::BTreeMap;
 

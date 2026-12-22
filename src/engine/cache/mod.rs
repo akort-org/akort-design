@@ -1,3 +1,4 @@
+mod bake;
 mod invalidation;
 mod prepare;
 

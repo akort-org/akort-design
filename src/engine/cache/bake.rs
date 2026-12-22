@@ -194,11 +194,10 @@ fn is_exported(doc: &AkDesignDocument, node: &NodeRecord) -> bool {
 }
 
 fn states_no_layout_mode(node: &NodeRecord) -> bool {
-    // Explicit `layout=none` (or an authored-in-Rust all-default `AutoLayout` with no explicit partial flags) opts out.
+    // Only an all-default `AutoLayout` with no explicit partial override fields is an opt-out (`layout=none`).
     node.auto_layout.as_ref().is_none_or(|al| {
         al.mode == LayoutMode::None
-            && !node.explicit_layout.mode
-            && (!node.explicit_layout.is_empty() || *al != AutoLayout::default())
+            && (node.explicit_layout.has_partial_fields() || *al != AutoLayout::default())
     })
 }
 

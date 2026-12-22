@@ -123,12 +123,15 @@ pub struct ExplicitLayoutFields {
 
 impl ExplicitLayoutFields {
     pub fn is_empty(&self) -> bool {
-        !self.mode
-            && !self.gap
-            && !self.padding_top
-            && !self.padding_right
-            && !self.padding_bottom
-            && !self.padding_left
+        !self.mode && !self.has_partial_fields()
+    }
+
+    pub fn has_partial_fields(&self) -> bool {
+        self.gap
+            || self.padding_top
+            || self.padding_right
+            || self.padding_bottom
+            || self.padding_left
     }
 }
 

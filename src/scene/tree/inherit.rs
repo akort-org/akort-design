@@ -402,7 +402,7 @@ fn literal_overrides(inst: &NodeRecord, comp: &NodeRecord, field: BindingField) 
 }
 
 fn is_explicit_layout_none(al: &AutoLayout, explicit: crate::ir::ExplicitLayoutFields) -> bool {
-    explicit.mode || (explicit.is_empty() && *al == AutoLayout::default())
+    *al == AutoLayout::default() && !explicit.has_partial_fields()
 }
 
 /// An instance layout without a mode (`instance pl=8` or `instance pl=0`) is a partial statement laid over the component's layout.

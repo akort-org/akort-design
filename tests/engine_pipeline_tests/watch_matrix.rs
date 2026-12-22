@@ -457,9 +457,11 @@ fn explicit_zero_instance_padding_survives_inheritance_fmt_and_fig_roundtrip() {
   component "Card" id="card" w=80 h=60 layout=row p=$T.inset fill=#e2e8f0 {
     rect "Dot" id="card.dot" w=10 h=10 fill=#dc2626
   }
-  artboard "Screen" id="screen" w=200 h=90 fill=#ffffff layout=row gap=12 p=12 {
+  artboard "Screen" id="screen" w=400 h=90 fill=#ffffff layout=row gap=12 p=12 {
     instance "ZeroLeft" id="inst.zl" component="card" pl=0
     instance "ZeroLeftRight8" id="inst.zlr" component="card" pl=0 pr=8
+    instance "LegacyRight" id="inst.legacy-r" component="card" layout=none pr=8
+    instance "LegacyArray" id="inst.legacy-arr" component="card" layout=none padding=[0, 8, 0, 0]
   }
   artboard "OptOut" id="optout" w=120 h=90 fill=#ffffff layout=row p=12 {
     instance "LayoutNone" id="inst.none" component="card" layout=none
@@ -529,6 +531,16 @@ fn explicit_zero_instance_padding_survives_inheritance_fmt_and_fig_roundtrip() {
         "pl=0 pr=8 keeps pl=0 and inherits pt=20"
     );
     assert_eq!(
+        child_offset("inst.legacy-r"),
+        (20.0, 20.0),
+        "legacy layout=none pr=8 stays a partial override"
+    );
+    assert_eq!(
+        child_offset("inst.legacy-arr"),
+        (20.0, 20.0),
+        "legacy layout=none padding=[0, 8, 0, 0] stays a partial override"
+    );
+    assert_eq!(
         child_offset("inst.none"),
         (0.0, 0.0),
         "layout=none disables auto-layout"
@@ -562,5 +574,7 @@ fn explicit_zero_instance_padding_survives_inheritance_fmt_and_fig_roundtrip() {
     };
     assert_eq!(re_offset("inst.zl"), (0.0, 20.0));
     assert_eq!(re_offset("inst.zlr"), (0.0, 20.0));
+    assert_eq!(re_offset("inst.legacy-r"), (20.0, 20.0));
+    assert_eq!(re_offset("inst.legacy-arr"), (20.0, 20.0));
     assert_eq!(re_offset("inst.none"), (0.0, 0.0));
 }

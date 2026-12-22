@@ -364,9 +364,15 @@ impl NodeRecord {
             if self.kind != NodeKind::Instance || al.mode != crate::ir::LayoutMode::None {
                 self.explicit_layout = ExplicitLayoutFields::default();
             } else if self.explicit_layout.mode {
-                self.explicit_layout = ExplicitLayoutFields {
-                    mode: true,
-                    ..ExplicitLayoutFields::default()
+                // Legacy formatted partial overrides (e.g. `layout=none pr=8` or `layout=none padding=[0, 8, 0, 0]`)
+                // carry non-default layout fields and must stay partial overrides rather than layout opt-outs.
+                self.explicit_layout = if *al == AutoLayout::default() {
+                    ExplicitLayoutFields {
+                        mode: true,
+                        ..ExplicitLayoutFields::default()
+                    }
+                } else {
+                    ExplicitLayoutFields::default()
                 };
             }
         } else {

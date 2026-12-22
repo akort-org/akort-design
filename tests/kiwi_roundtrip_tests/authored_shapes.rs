@@ -496,5 +496,66 @@ fn text_span_keeps_explicit_paint_when_node_fill_is_hidden_translucent_or_layere
             Some(red),
             "{label}: span lost explicit paint on .fig round-trip"
         );
+        assert_eq!(
+            imported_txt
+                .text
+                .as_ref()
+                .and_then(|t| t.default_style.color),
+            None,
+            "{label}: non-plain node fill must not mirror into default_style.color"
+        );
+
+        let render_art = |d: &AkDesignDocument| {
+            let dir = TempDir::new().expect("tempdir");
+            let engine = DesignEngine::new(dir.path()).expect("engine");
+            let resolved = engine.resolve_linked_view(d, None, None).expect("resolve");
+            let assets = WorkspaceAssetStore::new();
+            let art_id = d
+                .nodes
+                .values()
+                .find(|n| n.name == "Art")
+                .expect("art")
+                .id
+                .clone();
+            Rasterizer::new_with_cosmic_shaper(
+                d,
+                &resolved,
+                &assets,
+                engine.shaper(),
+                engine.icons(),
+            )
+            .render_node(&art_id, &RasterOptions::default())
+            .expect("render")
+            .image
+        };
+        let direct_img = render_art(&doc);
+        let round_trip_img = render_art(&imported);
+        let red_px = |img: &RgbaImage| {
+            img.pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|px| px[0] > 180 && px[1] < 100 && px[2] < 100)
+                .count()
+        };
+        assert!(
+            red_px(&direct_img) > 0,
+            "{label}: direct render must draw visible red span ink"
+        );
+        let diff_px = direct_img
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(round_trip_img.pixels.as_chunks::<4>().0.iter())
+            .filter(|(a, b)| a != b)
+            .count();
+        assert_eq!(
+            diff_px,
+            0,
+            "{label}: direct vs .fig round-trip span pixels differ (direct red={}, rt red={})",
+            red_px(&direct_img),
+            red_px(&round_trip_img)
+        );
     }
 }

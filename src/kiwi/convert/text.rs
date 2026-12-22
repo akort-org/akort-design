@@ -192,6 +192,17 @@ pub(super) fn text_style_from_nc(
     var_guid_to_token: &BTreeMap<WireGuid, String>,
     wire_to_sha256: &BTreeMap<String, String>,
 ) -> TextStyle {
+    text_style_from_nc_with_mode(nc, base, schema, var_guid_to_token, wire_to_sha256, false)
+}
+
+fn text_style_from_nc_with_mode(
+    nc: &KiwiValue,
+    base: &TextStyle,
+    schema: &KiwiSchema,
+    var_guid_to_token: &BTreeMap<WireGuid, String>,
+    wire_to_sha256: &BTreeMap<String, String>,
+    plain_solid_fill_only: bool,
+) -> TextStyle {
     let mut style = base.clone();
     if let Some(fn_obj) = nc.field("fontName") {
         let family = fn_obj
@@ -233,7 +244,13 @@ pub(super) fn text_style_from_nc(
         && let Some(first) = paints.first()
     {
         let converted = paint_from_kiwi(first, schema, var_guid_to_token, wire_to_sha256);
-        if let PaintKind::Solid { color, token_ref } = converted.kind {
+        let plain_solid = paints.len() == 1
+            && converted.visible
+            && (converted.opacity - 1.0).abs() <= 1e-6
+            && converted.blend_mode == BlendMode::Normal;
+        if (!plain_solid_fill_only || plain_solid)
+            && let PaintKind::Solid { color, token_ref } = converted.kind
+        {
             style.color = Some(color);
             style.color_token = token_ref;
         }
@@ -267,12 +284,13 @@ pub(super) fn text_data_from_nc(
     var_guid_to_token: &BTreeMap<WireGuid, String>,
     wire_to_sha256: &BTreeMap<String, String>,
 ) -> TextData {
-    let default_style = text_style_from_nc(
+    let default_style = text_style_from_nc_with_mode(
         nc,
         &TextStyle::default(),
         schema,
         var_guid_to_token,
         wire_to_sha256,
+        true,
     );
     let td = nc.field("textData");
     let content = td

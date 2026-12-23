@@ -351,9 +351,13 @@ pub(super) fn build_nested_overrides(
     combined
 }
 
-fn apply_text_override(node: &mut NodeRecord, content: &str) {
+/// In a `complete_record` the new text brings its own character styles, stated right after it if there are any.
+fn apply_text_override(node: &mut NodeRecord, content: &str, complete_record: bool) {
     if let Some(text) = &mut node.text {
         text.content = content.to_owned();
+        if complete_record {
+            text.runs.clear();
+        }
     } else {
         node.text = Some(TextData {
             content: content.to_owned(),
@@ -461,7 +465,16 @@ pub(super) fn apply_matching_overrides(
                         .map(String::as_str)
                         == Some(def_id) =>
                 {
-                    apply_text_override(node, content);
+                    apply_text_override(node, content, complete_record);
+                }
+                OverrideValue::Layer(layer)
+                    if node
+                        .component_prop_refs
+                        .get("TEXT_DATA")
+                        .map(String::as_str)
+                        == Some(def_id) =>
+                {
+                    layer.apply_to(node);
                 }
                 OverrideValue::Visible(visible)
                     if node.component_prop_refs.get("VISIBLE").map(String::as_str)
@@ -487,7 +500,7 @@ pub(super) fn apply_matching_overrides(
             continue;
         }
         match &ov.value {
-            OverrideValue::Text(content) => apply_text_override(node, content),
+            OverrideValue::Text(content) => apply_text_override(node, content, complete_record),
             OverrideValue::Icon(name) => {
                 node.icon_name = Some(name.clone());
             }
@@ -688,7 +701,7 @@ mod tests {
     use super::*;
     use crate::ir::{
         AutoLayout, LayerFontOverride, LayerPaddingOverride, LayerSpacingOverride,
-        LayerVisualOverride, Stroke, VisualField,
+        LayerVisualOverride, Stroke, TextRun, TextRunOverride, TextStyle, VisualField,
     };
 
     pub(super) fn bound_node(keys: &[&str]) -> NodeRecord {
@@ -816,6 +829,57 @@ mod tests {
         let left = apply(&mut node, visual(vec![literal]));
         assert_eq!(left, pairs(&[("gap", "t.gap")]));
         assert_eq!(node.corner_radii.bottom_left, 4.0);
+    }
+
+    #[test]
+    fn a_property_text_replaces_the_styles_of_a_complete_record() {
+        let text = |content: &str| ScopedOverride {
+            target_path: "@prop:1:9".to_owned(),
+            value: OverrideValue::Text(content.to_owned()),
+        };
+        let runs = |def: &str| {
+            let run = TextRunOverride {
+                start: 0,
+                end: 1,
+                font_size: Some(9.0),
+                ..TextRunOverride::default()
+            };
+            ScopedOverride {
+                target_path: format!("@prop:{def}"),
+                value: OverrideValue::Layer(Box::new(visual(vec![VisualField::TextRuns(
+                    [run].into(),
+                )]))),
+            }
+        };
+        let master_run = TextRun {
+            start: 0,
+            end: 2,
+            style: TextStyle::default(),
+        };
+        let shown = |complete: bool, overrides: &[ScopedOverride]| {
+            let mut node = bound_node(&[]);
+            let link = ("TEXT_DATA".to_owned(), "1:9".to_owned());
+            node.component_prop_refs = BTreeMap::from([link]);
+            node.text = Some(TextData {
+                content: "ab".to_owned(),
+                runs: vec![master_run.clone()],
+                ..TextData::default()
+            });
+            apply_matching_overrides(&mut node, "n", "n", "n", complete, overrides);
+            let text = node.text.expect("text");
+            let sizes: Vec<f32> = text.runs.iter().map(|run| run.style.font_size).collect();
+            (text.content, sizes)
+        };
+        let new = |sizes: &[f32]| ("new".to_owned(), sizes.to_vec());
+        assert_eq!(shown(true, &[text("new"), runs("1:9")]), new(&[9.0]));
+        assert_eq!(shown(true, &[text("new")]), new(&[]));
+        assert_eq!(
+            shown(true, &[text("old"), runs("1:9"), text("new")]),
+            new(&[])
+        );
+        assert_eq!(shown(true, &[text("new"), runs("1:8")]), new(&[]));
+        // An authored text override says nothing about styles, so those of the component stay.
+        assert_eq!(shown(false, &[text("new")]), new(&[14.0]));
     }
 
     #[test]

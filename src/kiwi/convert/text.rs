@@ -4,8 +4,8 @@ use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     AkDesignDocument, BlendMode, ColorRgba, CompiledGeometry, FontFaceData, FontSpec,
     LetterSpacing, LineHeight, ListStyle, NodeRecord, Paint, PaintKind, PreservedFigData,
-    TextAlign, TextAlignVertical, TextAutoResize, TextCase, TextData, TextDecoration, TextRun,
-    TextStyle, VariableType, WireGuid,
+    TextAlign, TextAlignVertical, TextAutoResize, TextCase, TextData, TextDecoration, TextStyle,
+    VariableType, WireGuid,
 };
 use crate::kiwi::schema_table::{KiwiSchema, KiwiValue, decode_message_exact_with_budget};
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
@@ -17,10 +17,13 @@ use super::paints::{
     extract_raw_override_non_solid_paints, paint_from_kiwi, paint_to_kiwi,
     remap_raw_paint_image_hash, solid_wire_alpha, text_color_paint, text_default_paints,
 };
-use super::utf::{
-    color_to_kiwi, guid_from_kiwi, is_unset_guid, utf8_offset_to_utf16, utf16_offset_to_utf8,
-};
+use super::utf::{color_to_kiwi, utf8_offset_to_utf16};
 use super::variables::make_variable_alias_data;
+
+mod run_styles;
+
+pub(super) use run_styles::stated_text_runs;
+use run_styles::{set_solid_text_paint, text_runs};
 
 pub(super) fn infer_font_weight_and_italic(style: &str) -> (u16, bool) {
     let compact: String = style
@@ -277,37 +280,6 @@ fn text_style_from_nc_with_mode(
     style
 }
 
-/// Colours `style` with a solid paint; `TextStyle` cannot hold any other kind.
-fn set_solid_text_paint(style: &mut TextStyle, paint: &Paint) {
-    if let PaintKind::Solid { color, token_ref } = &paint.kind {
-        let mut color = *color;
-        // `TextStyle` has no opacity, so its colour alpha carries the paint's.
-        if paint.opacity != 1.0 {
-            color.a = (color.a * paint.opacity).clamp(0.0, 1.0);
-        }
-        style.color = Some(color);
-        style.color_token.clone_from(token_ref);
-    }
-}
-
-/// The shared fill style paint of a `styleOverrideTable` row that states no paint itself.
-fn run_style_paint<'a>(
-    entry: &KiwiValue,
-    style_paints: &'a BTreeMap<WireGuid, Vec<Paint>>,
-) -> Option<&'a Paint> {
-    let inline = entry.field("fillPaints").and_then(KiwiValue::as_array);
-    if inline.is_some_and(|paints| !paints.is_empty()) {
-        return None;
-    }
-    let guid = entry
-        .field("styleIdForFill")
-        .and_then(|style| style.field("guid"))
-        .and_then(guid_from_kiwi)
-        .or_else(|| entry.field("inheritFillStyleID").and_then(guid_from_kiwi))
-        .filter(|guid| !is_unset_guid(*guid))?;
-    style_paints.get(&guid)?.first()
-}
-
 pub(super) fn text_data_from_nc(
     nc: &KiwiValue,
     schema: &KiwiSchema,
@@ -340,65 +312,16 @@ pub(super) fn text_data_from_nc_with_styles(
         .unwrap_or("")
         .to_owned();
 
-    let mut override_map: BTreeMap<u32, TextStyle> = BTreeMap::new();
-    if let Some(table) = td
-        .and_then(|t| t.field("styleOverrideTable"))
-        .and_then(KiwiValue::as_array)
-    {
-        for entry in table {
-            let sid = entry
-                .field("styleID")
-                .and_then(KiwiValue::as_u32)
-                .unwrap_or(0);
-            if sid == 0 {
-                continue;
-            }
-            let mut style = text_style_from_nc(
-                entry,
-                &default_style,
-                schema,
-                var_guid_to_token,
-                wire_to_sha256,
-            );
-            if let Some(paint) = style_paints.and_then(|paints| run_style_paint(entry, paints)) {
-                set_solid_text_paint(&mut style, paint);
-            }
-            override_map.insert(sid, style);
-        }
-    }
-
-    let mut runs = Vec::new();
-    if let Some(char_ids) = td
-        .and_then(|t| t.field("characterStyleIDs"))
-        .and_then(KiwiValue::as_array)
-        && !char_ids.is_empty()
-        && !override_map.is_empty()
-    {
-        let ids: Vec<u32> = char_ids.iter().map(|v| v.as_u32().unwrap_or(0)).collect();
-        let mut run_start = 0_usize;
-        let mut cur_id = ids[0];
-        for i in 1..=ids.len() {
-            if i == ids.len() || ids[i] != cur_id {
-                if cur_id != 0
-                    && let Some(style) = override_map.get(&cur_id)
-                {
-                    let start = utf16_offset_to_utf8(&content, run_start);
-                    let end = utf16_offset_to_utf8(&content, i);
-                    if start < end {
-                        runs.push(TextRun {
-                            start,
-                            end,
-                            style: style.clone(),
-                        });
-                    }
-                }
-                if i < ids.len() {
-                    cur_id = ids[i];
-                    run_start = i;
-                }
-            }
-        }
-    }
+    let runs = td.map_or_else(Vec::new, |td| {
+        text_runs(
+            td,
+            &default_style,
+            schema,
+            var_guid_to_token,
+            wire_to_sha256,
+            style_paints,
+        )
+    });
 
     let align = match nc.field("textAlignHorizontal").and_then(KiwiValue::as_str) {
         Some("CENTER") => TextAlign::Center,

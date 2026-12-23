@@ -3,8 +3,9 @@ use std::collections::BTreeMap;
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    AkDesignDocument, ComponentPropDef, ComponentPropType as PT, InstanceOverride, NodeId,
-    NodeKind, OverrideValue as OV, Paint, PaintKind as PK, PropertyValue as PV, WireGuid,
+    AkDesignDocument, ComponentPropDef, ComponentPropType as PT, InstanceOverride, LayerOverride,
+    LayerVisualOverride, NodeId, NodeKind, OverrideValue as OV, Paint, PaintKind as PK,
+    PropertyValue as PV, VisualField, WireGuid,
 };
 use crate::kiwi::schema_table::KiwiValue as K;
 use crate::kiwi::wire::reserve_additional;
@@ -12,8 +13,10 @@ use crate::limits::{MemoryReservation, RequestMemoryBudget};
 
 use super::blob_table::{GuidAllocator, push_budgeted_vec};
 pub(super) use super::component_props_merge::export_component_props_and_overrides;
+use super::import_pass::ImportPurpose;
 use super::node_import::NodeProjectionCtx;
 use super::paints::paint_from_kiwi;
+use super::text::stated_text_runs;
 use super::utf::{guid_from_kiwi, is_unset_guid, vector_from_kiwi};
 
 mod layer;
@@ -34,6 +37,12 @@ const NODE_PAIR_ENTRY: usize = std::mem::size_of::<(NodeId, NodeId)>() + 48;
 const GLOBAL_REF_ENTRY: usize = std::mem::size_of::<(String, WireGuid)>() + 48;
 pub(super) const SIBLING_VARIANT_PROP: &str = "SiblingVariantPropertyIgnored";
 const SIBLING_VARIANT_PROP_MESSAGE: &str = "an instance assigns a property of another variant than the one it uses; the value has no effect";
+const RUNS_IGNORED: &str = "InstanceTextRunStylesIgnored";
+const RUNS_IGNORED_MESSAGE: &str = "an instance gives a text character styles that an editable import does not model; the original data is kept for export, but previews show the component's styles";
+const SLOT_IGNORED: &str = "SlotContentIgnored";
+const SLOT_IGNORED_MESSAGE: &str = "an instance fills a slot with content that an editable import does not model; the original data is kept for export, but previews show the component's own content";
+const SLOT_MISSING: &str = "SlotContentMissing";
+const SLOT_MISSING_MESSAGE: &str = "an instance fills a slot with content that was not found in the file; the slot shows the component's own content";
 type GMap = BTreeMap<NodeId, WireGuid>;
 type OMap = BTreeMap<(WireGuid, String), WireGuid>;
 
@@ -215,22 +224,21 @@ fn canon(g: WireGuid, ctx: &NodeProjectionCtx<'_>) -> String {
     ctx.prop_def_to_canonical.get(&s).cloned().unwrap_or(s)
 }
 
-enum AssignValue {
+enum AssignValue<'a> {
     Plain(OV),
+    /// A `TextData` value, which states character styles too.
+    Styled(&'a str, &'a K),
     Swap(WireGuid),
+    Slot(WireGuid),
 }
 
 /// The raw definition GUID and the value of an assignment.
-fn parse_assign(
-    e: &K,
-    instance: Option<WireGuid>,
-    ctx: &NodeProjectionCtx<'_>,
-) -> DesignResult<Option<(WireGuid, OV)>> {
-    let Some(def) = e.field("defID").and_then(vguid) else {
-        return Ok(None);
-    };
-    let plain_text = |s: &str| AssignValue::Plain(OV::Text(s.into()));
-    let txt = |v: &K, k| Some(plain_text(v.field(k)?.field("characters")?.as_str()?));
+fn parse_assign(e: &K) -> Option<(WireGuid, AssignValue<'_>)> {
+    fn txt<'a>(v: &'a K, k: &str) -> Option<AssignValue<'a>> {
+        let td = v.field(k)?;
+        Some(AssignValue::Styled(td.field("characters")?.as_str()?, td))
+    }
+    let def = e.field("defID").and_then(vguid)?;
     let bl = |v: &K| {
         let b = v.field("boolValue").and_then(K::as_bool)?;
         Some(AssignValue::Plain(OV::Visible(b)))
@@ -241,22 +249,27 @@ fn parse_assign(
     });
     let val = v1.or_else(|| {
         let vv = e.field("varValue")?.field("value")?;
-        let ts = || Some(plain_text(vv.field("textValue")?.as_str()?));
-        let sg = || vguid(vv.field("symbolIdValue")?.field("guid")?).map(AssignValue::Swap);
+        let ts = || {
+            let text = vv.field("textValue")?.as_str()?;
+            Some(AssignValue::Plain(OV::Text(text.into())))
+        };
+        let guid = |k: &str| vguid(vv.field(k)?.field("guid")?);
+        let sg = || guid("symbolIdValue").map(AssignValue::Swap);
+        let slot = || guid("slotContentIdValue").map(AssignValue::Slot);
         txt(vv, "textDataValue")
             .or_else(ts)
             .or_else(|| bl(vv))
             .or_else(sg)
+            .or_else(slot)
     });
-    let value = match val {
-        Some(AssignValue::Plain(value)) => Some(value),
-        Some(AssignValue::Swap(target)) => ctx
-            .absent_refs
-            .swap_target(target, instance, ctx.guid_to_node_id)?
-            .map(OV::ComponentSwap),
-        None => None,
-    };
-    Ok(value.map(|value| (def, value)))
+    Some((def, val?))
+}
+
+fn visual_layer(field: VisualField) -> OV {
+    OV::Layer(Box::new(LayerOverride {
+        visual: Some(Box::new(LayerVisualOverride::new(vec![field]))),
+        ..LayerOverride::default()
+    }))
 }
 
 /// Bytes charged for a clone of `p` in a list, its slot included; token names of gradient stops are not counted.
@@ -308,33 +321,80 @@ impl OvSink<'_, '_, '_> {
     /// `symbols` are those selected for the instance at `pfx`.
     fn assigns(&mut self, a: &[K], pfx: &str, symbols: &[WireGuid]) -> DesignResult<()> {
         for e in a {
-            let Some((def, value)) = parse_assign(e, self.instance, self.ctx)? else {
+            let mut values = [None, None];
+            let parsed = parse_assign(e);
+            if let Some((_, value)) = &parsed {
+                values = self.assigned(value)?;
+            }
+            let Some((def, _)) = parsed.filter(|_| values.iter().any(Option::is_some)) else {
                 charge(self.ctx)?;
                 continue;
             };
             let key = if self.ctx.override_paths.is_sibling_variant_def(def, symbols) {
-                self.note_sibling_variant_prop();
+                self.note(SIBLING_VARIANT_PROP, SIBLING_VARIANT_PROP_MESSAGE);
                 // No layer names the definition of a variant, so the value is kept for export but inert.
                 def.to_string()
             } else {
                 canon(def, self.ctx)
             };
-            if pfx.is_empty() {
-                self.push(&format!("@prop:{key}"), value)?;
+            let target = if pfx.is_empty() {
+                format!("@prop:{key}")
             } else {
-                self.push(&format!("{pfx}/@prop:{key}"), value)?;
+                format!("{pfx}/@prop:{key}")
+            };
+            for value in values.into_iter().flatten() {
+                self.push(&target, value)?;
             }
         }
         Ok(())
     }
 
-    fn note_sibling_variant_prop(&self) {
+    /// The overrides that give `value` to a property, in the order they apply.
+    fn assigned(&self, value: &AssignValue<'_>) -> DesignResult<[Option<OV>; 2]> {
+        let (refs, ids) = (self.ctx.absent_refs, self.ctx.guid_to_node_id);
+        Ok(match value {
+            AssignValue::Plain(value) => [Some(value.clone()), None],
+            AssignValue::Styled(text, td) => [Some(OV::Text((*text).into())), self.text_runs(td)],
+            AssignValue::Swap(target) => {
+                let id = refs.swap_target(*target, self.instance, ids)?;
+                [id.map(OV::ComponentSwap), None]
+            }
+            AssignValue::Slot(content) => [self.slot_content(*content), None],
+        })
+    }
+
+    /// The character styles of the `TextData` value `td`, which follow its text; `None` if all is in one style.
+    fn text_runs(&self, td: &K) -> Option<OV> {
+        let ids = arr(td, "characterStyleIDs")?;
+        if ids.iter().all(|id| id.as_u32().unwrap_or(0) == 0) {
+            return None;
+        }
+        if self.ctx.purpose == ImportPurpose::Editable {
+            self.note(RUNS_IGNORED, RUNS_IGNORED_MESSAGE);
+            return None;
+        }
         let node = self.instance.map(|guid| gnid(guid, self.ctx));
-        self.ctx.diagnostics.borrow_mut().record(
-            SIBLING_VARIANT_PROP,
-            SIBLING_VARIANT_PROP_MESSAGE,
-            node.as_ref().map(NodeId::as_str),
-        );
+        let runs = stated_text_runs(td, node.as_ref().map(NodeId::as_str), self.ctx);
+        (!runs.is_empty()).then(|| visual_layer(VisualField::TextRuns(runs.into())))
+    }
+
+    fn slot_content(&self, content: WireGuid) -> Option<OV> {
+        if self.ctx.purpose == ImportPurpose::Editable {
+            self.note(SLOT_IGNORED, SLOT_IGNORED_MESSAGE);
+            return None;
+        }
+        let Some(id) = self.ctx.guid_to_node_id.get(&content) else {
+            self.note(SLOT_MISSING, SLOT_MISSING_MESSAGE);
+            return None;
+        };
+        Some(visual_layer(VisualField::SlotContent(id.as_str().into())))
+    }
+
+    /// Reports something about the instance whose overrides are read.
+    fn note(&self, code: &str, message: &str) {
+        let node = self.instance.map(|guid| gnid(guid, self.ctx));
+        let mut diagnostics = self.ctx.diagnostics.borrow_mut();
+        diagnostics.record(code, message, node.as_ref().map(NodeId::as_str));
     }
 }
 
@@ -404,8 +464,10 @@ pub(super) fn import_native_instance_overrides(
         if let Some(a) = arr(ov, "componentPropAssignments") {
             sink.assigns(a, &tp, &paths.instance_symbols(&scope, &gs, gn))?;
         }
-        let td = ov.field("textData").and_then(|x| x.field("characters"));
-        let t = td.and_then(K::as_str).map(|s| OV::Text(s.into()));
+        let td = ov.field("textData");
+        let t = td.and_then(|td| td.field("characters")?.as_str());
+        let t = t.map(|s| OV::Text(s.into()));
+        let runs = td.filter(|_| t.is_some()).and_then(|td| sink.text_runs(td));
         let sz = ov.field("size").and_then(vector_from_kiwi);
         let sz = sz.filter(|(w, h)| w.is_finite() && h.is_finite());
         let op = ov.field("opacity").and_then(K::as_f32);
@@ -415,6 +477,7 @@ pub(super) fn import_native_instance_overrides(
         );
         let vals = [
             t,
+            runs,
             ov.field("visible").and_then(K::as_bool).map(OV::Visible),
             arr(ov, "fillPaints").map(|a| OV::Fills(dec(a))),
             arr(ov, "strokePaints").map(|a| OV::StrokePaints(dec(a))),
@@ -635,3 +698,123 @@ pub(super) fn ref_g(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod assigned_value_tests {
+    use std::cell::Cell;
+
+    use super::*;
+    use crate::ir::ImportDiagnostics;
+    use crate::kiwi::convert::absent_refs::AbsentRefs;
+    use crate::kiwi::convert::override_paths::OverridePathIndex;
+    use crate::kiwi::convert::utf::guid_to_kiwi;
+    use crate::kiwi::schema_table::try_default_fig_schema;
+
+    fn obj(fields: Vec<(&str, K)>) -> K {
+        K::Object(fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect())
+    }
+
+    fn guid(local_id: u32) -> K {
+        guid_to_kiwi(WireGuid::new(1, local_id))
+    }
+
+    fn import(nc: &K, purpose: ImportPurpose) -> (Vec<InstanceOverride>, ImportDiagnostics) {
+        let ids = BTreeMap::from([(WireGuid::new(1, 50), NodeId::new("fill"))]);
+        let diagnostics = RefCell::default();
+        let ctx = NodeProjectionCtx {
+            schema: try_default_fig_schema().unwrap(),
+            guid_to_node_id: &ids,
+            col_guid_to_name: &BTreeMap::new(),
+            mode_guid_to_id: &BTreeMap::new(),
+            var_guid_to_token: &BTreeMap::new(),
+            style_guid_to_name: &BTreeMap::new(),
+            wire_to_sha256: &BTreeMap::new(),
+            grid_parent_row_index: &BTreeMap::new(),
+            grid_parent_col_index: &BTreeMap::new(),
+            prop_def_to_canonical: &BTreeMap::new(),
+            max_prop_entries: 100,
+            max_nesting_depth: 32,
+            cumulative_prop_entries: Cell::new(0),
+            override_paths: &OverridePathIndex::default(),
+            absent_refs: &AbsentRefs::inactive(),
+            purpose,
+            style_paints: &BTreeMap::new(),
+            diagnostics: &diagnostics,
+        };
+        let budget = RequestMemoryBudget::default();
+        let mut res = budget.try_reserve(0).unwrap();
+        let out = import_native_instance_overrides(nc, NodeKind::Instance, &ctx, &budget, &mut res);
+        let found = diagnostics.borrow().clone();
+        (out.unwrap(), found)
+    }
+
+    /// An instance that assigns a text with one large letter to 1:9 and fills the slot 1:8 with `content`.
+    fn instance(content: u32) -> K {
+        let row = obj(vec![("styleID", K::Uint(3)), ("fontSize", K::Float(9.0))]);
+        let text = obj(vec![
+            ("characters", K::String("ab".to_owned())),
+            ("characterStyleIDs", K::Array(vec![K::Uint(0), K::Uint(3)])),
+            ("styleOverrideTable", K::Array(vec![row])),
+        ]);
+        let slot = obj(vec![(
+            "slotContentIdValue",
+            obj(vec![("guid", guid(content))]),
+        )]);
+        let assignments = vec![
+            obj(vec![
+                ("defID", guid(9)),
+                ("value", obj(vec![("textValue", text)])),
+            ]),
+            obj(vec![
+                ("defID", guid(8)),
+                ("value", obj(vec![])),
+                ("varValue", obj(vec![("value", slot)])),
+            ]),
+        ];
+        obj(vec![
+            ("guid", guid(1)),
+            ("componentPropAssignments", K::Array(assignments)),
+        ])
+    }
+
+    fn ov(target_path: &str, value: OV) -> InstanceOverride {
+        let target_path = target_path.to_owned();
+        InstanceOverride { target_path, value }
+    }
+
+    #[test]
+    fn a_render_only_import_keeps_run_styles_and_slot_content() {
+        let (out, diagnostics) = import(&instance(50), ImportPurpose::RenderOnly);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        let run = crate::ir::TextRunOverride {
+            start: 1,
+            end: 2,
+            font_size: Some(9.0),
+            ..Default::default()
+        };
+        let expected = [
+            ov("@prop:1:9", OV::Text("ab".to_owned())),
+            ov(
+                "@prop:1:9",
+                visual_layer(VisualField::TextRuns([run].into())),
+            ),
+            ov(
+                "@prop:1:8",
+                visual_layer(VisualField::SlotContent("fill".into())),
+            ),
+        ];
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn what_is_not_imported_is_reported() {
+        let text = [ov("@prop:1:9", OV::Text("ab".to_owned()))];
+        let codes = |found: &ImportDiagnostics| found.entries().keys().cloned().collect::<Vec<_>>();
+        let (out, found) = import(&instance(50), ImportPurpose::Editable);
+        assert_eq!(out, text);
+        assert_eq!(codes(&found), [RUNS_IGNORED, SLOT_IGNORED]);
+        let (out, found) = import(&instance(51), ImportPurpose::RenderOnly);
+        assert_eq!(out.len(), 2);
+        assert_eq!(codes(&found), [SLOT_MISSING]);
+    }
+}

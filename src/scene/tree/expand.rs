@@ -12,16 +12,18 @@ use super::inherit::{ComponentChange, adopt_stroke_geometry};
 use super::inherit_component_properties;
 use super::query::{
     OverrideFlags, ScopedOverride, apply_matching_overrides, build_nested_overrides,
-    empty_slot_override_name, select_component_variant, slot_anchor_override_info,
+    empty_slot_override_name, select_component_variant,
 };
 
 mod root_overrides;
 #[cfg(test)]
 mod root_overrides_tests;
+mod slots;
 
 use root_overrides::{
     OverrideTarget, apply_all_but_layers, apply_from_first_layer, apply_root_fills,
 };
+use slots::{OpenSlotContent, SlotFillFrame, build_slot_anchors, step_slot_fill, try_fill_slot};
 
 #[derive(Clone)]
 struct ExpandScope {
@@ -82,6 +84,8 @@ enum ChildrenStep {
 enum ContainerKind<'a> {
     Node {
         node_id: NodeId,
+        /// Set while the children are those of slot content.
+        slot_content: Option<OpenSlotContent>,
     },
     InstanceBody {
         inst_node: &'a NodeRecord,
@@ -100,15 +104,6 @@ struct ContainerFrame<'a> {
     anchor_idx: usize,
     step: ChildrenStep,
     kind: ContainerKind<'a>,
-}
-
-struct SlotFillFrame {
-    fills: Rc<BTreeMap<String, Vec<NodeId>>>,
-    slot_name: String,
-    next_idx: usize,
-    fill_scope: ExpandScope,
-    popped_comp: Option<NodeId>,
-    collected: Vec<OccurrenceId>,
 }
 
 struct InstanceFallbackFrame<'a> {
@@ -133,74 +128,6 @@ enum StepAction {
     FinishContainer,
     FinishSlotFill,
     FinishFallback,
-}
-
-fn build_slot_anchors(container_node: &NodeRecord) -> Vec<(&str, &str, usize)> {
-    let mut slot_anchors: Vec<(&str, &str, usize)> = container_node
-        .instance_overrides
-        .iter()
-        .enumerate()
-        .filter_map(|(orig_idx, ov)| {
-            slot_anchor_override_info(&ov.target_path, &ov.value)
-                .map(|(slot_name, order_key)| (slot_name, order_key, orig_idx))
-        })
-        .collect();
-    slot_anchors.sort_by(|a, b| {
-        a.1.is_empty()
-            .cmp(&b.1.is_empty())
-            .then_with(|| a.1.cmp(b.1))
-            .then_with(|| a.2.cmp(&b.2))
-    });
-    slot_anchors
-}
-
-fn try_fill_slot(
-    slot_name: &str,
-    child_scope: &ExpandScope,
-    replaced_slots_here: &mut BTreeSet<String>,
-    consumed_slots_stack: &mut [BTreeSet<String>],
-    component_stack: &mut Vec<NodeId>,
-) -> (bool, Option<SlotFillFrame>) {
-    let Some(fills_rc) = &child_scope.slot_fills else {
-        return (false, None);
-    };
-    let Some(filled_ids) = fills_rc.get(slot_name) else {
-        return (false, None);
-    };
-    let should_fill = replaced_slots_here.insert(slot_name.to_owned())
-        && consumed_slots_stack[child_scope.consumed_idx].insert(slot_name.to_owned())
-        && !filled_ids.is_empty();
-    if !should_fill {
-        return (true, None);
-    }
-    let fill_scope = ExpandScope {
-        parent_occ: child_scope.parent_occ.clone(),
-        rel_prefix: Rc::clone(&child_scope.outer_rel_prefix),
-        source_rel_prefix: Rc::clone(&child_scope.outer_source_rel_prefix),
-        overrides: Rc::clone(&child_scope.outer_overrides),
-        instance_depth: child_scope.instance_depth,
-        tree_depth: child_scope.tree_depth,
-        origin_component: child_scope.outer_origin_component.clone(),
-        slot_fills: None,
-        consumed_idx: 0,
-        outer_overrides: Rc::clone(&child_scope.outer_overrides),
-        outer_origin_component: child_scope.outer_origin_component.clone(),
-        outer_rel_prefix: Rc::clone(&child_scope.outer_rel_prefix),
-        outer_source_rel_prefix: Rc::clone(&child_scope.outer_source_rel_prefix),
-    };
-    // Restore call-site component stack while expanding call-site slot fill nodes.
-    let popped_comp = component_stack.pop();
-    (
-        true,
-        Some(SlotFillFrame {
-            fills: Rc::clone(fills_rc),
-            slot_name: slot_name.to_owned(),
-            next_idx: 0,
-            fill_scope,
-            popped_comp,
-            collected: Vec::with_capacity(filled_ids.len()),
-        }),
-    )
 }
 
 fn step_container(
@@ -284,21 +211,6 @@ fn step_container(
     }
 }
 
-fn step_slot_fill(frame: &mut SlotFillFrame) -> StepAction {
-    let Some(fill_child_id) = frame
-        .fills
-        .get(&frame.slot_name)
-        .and_then(|ids| ids.get(frame.next_idx))
-    else {
-        return StepAction::FinishSlotFill;
-    };
-    frame.next_idx += 1;
-    StepAction::ExpandNode {
-        node_id: fill_child_id.clone(),
-        scope: frame.fill_scope.clone(),
-    }
-}
-
 fn step_instance_fallback(
     doc: &AkDesignDocument,
     frame: &mut InstanceFallbackFrame<'_>,
@@ -340,6 +252,8 @@ struct ExpandCtx<'a> {
     total_visits: usize,
     component_stack: Vec<NodeId>,
     node_stack: BTreeSet<NodeId>,
+    /// Slot content whose children are being expanded.
+    open_contents: BTreeSet<NodeId>,
     consumed_slots_stack: Vec<BTreeSet<String>>,
 }
 
@@ -353,6 +267,7 @@ impl<'a> ExpandCtx<'a> {
             total_visits: 0,
             component_stack: Vec::new(),
             node_stack: BTreeSet::new(),
+            open_contents: BTreeSet::new(),
             consumed_slots_stack: vec![BTreeSet::new()],
         }
     }
@@ -494,12 +409,20 @@ impl<'a> ExpandCtx<'a> {
             tree_depth: scope.tree_depth + 1,
             ..scope.clone()
         };
-        let slot_anchors = build_slot_anchors(node);
+        let (container, child_scope, slot_content) = match self.slot_content(node, &scope.overrides)
+        {
+            Some(content) => {
+                let (scope, open) = self.open_slot_content(&content.id, &child_scope)?;
+                (content, scope, Some(open))
+            }
+            None => (node, child_scope, None),
+        };
+        let slot_anchors = build_slot_anchors(container);
         stack.push(ActiveFrame::Container(ContainerFrame {
             occ_id,
-            container: node,
+            container,
             child_scope,
-            child_occs: Vec::with_capacity(node.children.len()),
+            child_occs: Vec::with_capacity(container.children.len()),
             replaced_slots_here: BTreeSet::new(),
             slot_anchors,
             child_idx: 0,
@@ -507,6 +430,7 @@ impl<'a> ExpandCtx<'a> {
             step: ChildrenStep::ChildAnchors,
             kind: ContainerKind::Node {
                 node_id: node_id.clone(),
+                slot_content,
             },
         }));
         Ok(())
@@ -784,7 +708,13 @@ impl<'a> ExpandCtx<'a> {
                         unreachable!("top frame must be Container");
                     };
                     match frame.kind {
-                        ContainerKind::Node { node_id } => {
+                        ContainerKind::Node {
+                            node_id,
+                            slot_content,
+                        } => {
+                            if let Some(open) = slot_content {
+                                self.close_slot_content(open);
+                            }
                             self.finish_node(stack, &node_id, frame.occ_id, frame.child_occs);
                         }
                         ContainerKind::InstanceBody {

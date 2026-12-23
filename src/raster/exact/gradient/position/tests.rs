@@ -1,0 +1,171 @@
+use super::*;
+use crate::raster::exact::SAMPLE_OFFSETS_SIXTEENTHS;
+
+const fn affine([m00, m01, m02, m10, m11, m12]: [f32; 6]) -> Transform2D {
+    Transform2D {
+        m00,
+        m01,
+        m02,
+        m10,
+        m11,
+        m12,
+    }
+}
+
+const NODE: Transform2D = affine([2.0, 0.0, 37.3, 0.0, 2.0, 81.123]);
+const SIZE: [f32; 2] = [211.4, 97.7];
+const PAINTS: [Transform2D; 4] = [
+    affine([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
+    affine([0.0, 1.0, 0.0, -1.0, 0.0, 1.0]),
+    affine([0.62, 0.41, -0.1, -0.35, 0.8, 0.23]),
+    affine([2.5, -1.25, 0.2, 0.5, 3.0, -1.1]),
+];
+
+/// The rule in f64: `u` and `v` in the node's box, then the paint transform.
+fn exact_t(shape: GradientShape, [u, v]: [f64; 2], paint: Transform2D) -> f64 {
+    let row = |a: f32, b: f32, c: f32| f64::from(a) * u + f64::from(b) * v + f64::from(c);
+    let x = row(paint.m00, paint.m01, paint.m02);
+    let y = row(paint.m10, paint.m11, paint.m12);
+    match shape {
+        GradientShape::Linear => x,
+        GradientShape::Radial => 2.0 * (x - 0.5).hypot(y - 0.5),
+    }
+}
+
+fn assert_follows(node: Transform2D, size: [f32; 2], unit_point: impl Fn([f64; 2]) -> [f64; 2]) {
+    for shape in [GradientShape::Linear, GradientShape::Radial] {
+        for paint in PAINTS {
+            let space = GradientSpace::new(shape, node, size, paint).unwrap();
+            for row in (0..320).step_by(7) {
+                for column in (0..520).step_by(11) {
+                    let [dx, dy] = SAMPLE_OFFSETS_SIXTEENTHS[(row + column) % 4];
+                    let point = [
+                        column as f32 + f32::from(dx) / 16.0,
+                        row as f32 + f32::from(dy) / 16.0,
+                    ];
+                    let t = exact_t(shape, unit_point(point.map(f64::from)), paint);
+                    let expected = (t.clamp(0.0, 1.0) * f64::from(POSITION_ONE) + 0.5) as u32;
+                    let found = space.position(point);
+                    assert!(
+                        found.abs_diff(expected) <= 1,
+                        "{point:?}: {found} {expected}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn positions_follow_the_corners_snapped_to_a_256th_of_a_texel() {
+    let snap = |value: f64| (value * 256.0 + 0.5).floor() / 256.0;
+    let end = |start: f32, side: f32| snap(f64::from(start) + 2.0 * f64::from(side));
+    let (left, top) = (snap(NODE.m02.into()), snap(NODE.m12.into()));
+    let (right, bottom) = (end(NODE.m02, SIZE[0]), end(NODE.m12, SIZE[1]));
+    assert_follows(NODE, SIZE, |[x, y]| {
+        [(x - left) / (right - left), (y - top) / (bottom - top)]
+    });
+}
+
+#[test]
+fn rotated_nodes_use_the_exact_inverse_without_snapping() {
+    // A 3-4-5 rotation at scale 2.
+    let node = affine([1.6, -1.2, 201.37, 1.2, 1.6, 20.61]);
+    assert_follows(node, SIZE, |[x, y]| {
+        let (x, y) = (x - f64::from(node.m02), y - f64::from(node.m12));
+        let [cos, sin] = [f64::from(node.m00), f64::from(node.m10)];
+        let scale = cos * cos + sin * sin;
+        [
+            (cos * x + sin * y) / scale / f64::from(SIZE[0]),
+            (cos * y - sin * x) / scale / f64::from(SIZE[1]),
+        ]
+    });
+}
+
+#[test]
+fn corners_that_snap_together_give_the_same_space() {
+    let space = |x: f32| {
+        let node = affine([2.0, 0.0, x, 0.0, 2.0, 8.0]);
+        GradientSpace::new(GradientShape::Linear, node, [64.0; 2], PAINTS[2]).unwrap()
+    };
+    let step = 1.0 / 256.0;
+    assert_eq!(space(10.0), space(10.0 + 0.49 * step));
+    assert_eq!(space(10.0 + step), space(10.0 + 0.5 * step));
+    assert_ne!(space(10.0), space(10.0 + step));
+}
+
+#[test]
+fn a_line_keeps_its_height_and_a_node_without_area_has_no_space() {
+    let shape = GradientShape::Linear;
+    let node = affine([2.0, 0.0, 37.0, 0.0, 2.0, 81.0]);
+    let line = GradientSpace::new(shape, node, [100.0, 0.0], PAINTS[0]).unwrap();
+    assert_eq!(line.position([137.0, 80.0]), POSITION_ONE / 2);
+    let flat = affine([0.0, 0.0, 5.0, 0.0, 2.0, 5.0]);
+    assert!(GradientSpace::new(shape, flat, SIZE, PAINTS[0]).is_none());
+}
+
+#[test]
+fn positions_stop_at_both_ends() {
+    let node = affine([1.0, 0.0, 100.0, 0.0, 1.0, 100.0]);
+    let space = |shape| GradientSpace::new(shape, node, [50.0; 2], PAINTS[0]).unwrap();
+    let linear = space(GradientShape::Linear);
+    for (x, expected) in [
+        (-900.0, 0),
+        (100.0, 0),
+        (125.0, POSITION_ONE / 2),
+        (150.0, POSITION_ONE),
+        (9000.0, POSITION_ONE),
+    ] {
+        assert_eq!(linear.position([x, 3.0]), expected, "{x}");
+    }
+    let radial = space(GradientShape::Radial);
+    for (point, expected) in [
+        ([125.0, 125.0], 0),
+        ([125.0, 112.5], POSITION_ONE / 2),
+        ([132.5, 135.0], POSITION_ONE / 2),
+        ([100.0, 125.0], POSITION_ONE),
+        ([-900.0, 9000.0], POSITION_ONE),
+    ] {
+        assert_eq!(radial.position(point), expected, "{point:?}");
+    }
+}
+
+/// `floor(2^19 * sqrt(square))` by the integer square root of the exact square.
+fn integer_root(square: f32) -> u32 {
+    let scaled = f64::from(square) * (1_u64 << 38) as f64;
+    (scaled as u64).isqrt() as u32
+}
+
+#[test]
+fn roots_are_exact_next_to_every_step() {
+    for root in 0..=2 * POSITION_ONE {
+        let edge = (f64::from(root) / f64::from(2 * POSITION_ONE)).powi(2) as f32;
+        for square in [edge.next_down().max(0.0), edge, edge.next_up()] {
+            assert_eq!(
+                root_in_half_steps(square),
+                integer_root(square).min(2 * POSITION_ONE),
+                "{square}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_correction_removes_an_estimate_error_of_one() {
+    for root in (1..2 * POSITION_ONE).step_by(37) {
+        let edge = (f64::from(root) / f64::from(2 * POSITION_ONE)).powi(2) as f32;
+        for square in [edge.next_down(), edge, edge.next_up()] {
+            if square < MIN_SQUARE {
+                continue;
+            }
+            let exact = integer_root(square);
+            for estimate in [exact - 1, exact, exact + 1] {
+                assert_eq!(
+                    corrected_root(square, estimate),
+                    exact,
+                    "{square} {estimate}"
+                );
+            }
+        }
+    }
+}

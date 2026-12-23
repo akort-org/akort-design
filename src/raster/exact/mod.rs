@@ -1,3 +1,4 @@
+pub mod gradient;
 pub mod noise;
 mod resolve;
 mod store;

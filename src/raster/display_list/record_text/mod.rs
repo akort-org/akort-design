@@ -657,6 +657,7 @@ mod tests {
         };
         text.default_style.font.family = "Inter".to_owned();
         text.default_style.font_size = font_size;
+        text.default_style.color = Some(crate::ir::ColorRgba::default());
         text.default_style.decoration = TextDecoration::Underline;
         text
     }

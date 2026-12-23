@@ -8,6 +8,7 @@ use crate::ir::{
     ParityReport, ParityTarget, ParseMode, RenderBackend, ResolvedView, ThemeOverlay,
 };
 use crate::kiwi::convert::{FigImportSource, import_fig_for_render};
+use crate::kiwi::render_scan::RenderScope;
 use crate::limits::{DesignLimits, RequestMemoryBudget};
 use crate::linker::{LinkedProject, MANIFEST_FILE, PeekedManifestSnapshot, ProjectGraph};
 use crate::parity::targets_share_session;
@@ -156,6 +157,7 @@ impl DesignEngine {
         direct: bool,
         overlay_for: OverlayFor<'_>,
     ) -> DesignResult<RenderSession<'_>> {
+        let scope = RenderScope::for_targets(nodes, req.viewport.is_some());
         let (source, budget, limits) = self.tx.with_read_lock(|| {
             let peeked = self.peek_manifest_under_fence()?;
             let budget = Self::effective_budget(None, &peeked.effective_limits);
@@ -163,9 +165,9 @@ impl DesignEngine {
             #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
             let _gpu_prewarm = crate::raster::gpu::prewarm(req.backend);
             let source = if is_fig_path(file) {
-                self.load_fig_source(file, overlay_for, &budget, &peeked)?
+                self.load_fig_source(file, scope, overlay_for, &budget, &peeked)?
             } else {
-                self.load_authored_source(file, req, direct, overlay_for, &budget, &peeked)?
+                self.load_authored_source(file, scope, req, direct, overlay_for, &budget, &peeked)?
             };
             Ok((source, budget, peeked.effective_limits))
         })?;
@@ -194,12 +196,13 @@ impl DesignEngine {
     fn load_fig_source(
         &self,
         file: &str,
+        scope: RenderScope<'_>,
         overlay_for: OverlayFor<'_>,
         budget: &RequestMemoryBudget,
         peeked: &PeekedManifestSnapshot,
     ) -> DesignResult<LoadedSource> {
         let (doc, assets, _, artifact) =
-            self.load_fig_for_render_with_peeked(file, None, budget, peeked)?;
+            self.load_fig_for_render_with_peeked(file, None, scope, budget, peeked)?;
         let (overlay, theme_sha256) = self.resolve_effective_overlay_with_limits(
             &doc,
             overlay_for(&doc)?.as_ref(),
@@ -217,9 +220,11 @@ impl DesignEngine {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn load_authored_source(
         &self,
         file: &str,
+        scope: RenderScope<'_>,
         req: &RenderRequest,
         direct: bool,
         overlay_for: OverlayFor<'_>,
@@ -265,7 +270,8 @@ impl DesignEngine {
             self.compile_linked_to_fig_artifact_with_limits(&linked, opts, budget, limits)?;
         drop(linked);
         let section = self.open_compiled_fig_section(&compiled.artifact, limits)?;
-        let (doc, assets) = import_fig_for_render(FigImportSource::File(&section), budget, limits)?;
+        let source = FigImportSource::File(&section);
+        let (doc, assets) = import_fig_for_render(source, scope, budget, limits)?;
         Ok(LoadedSource {
             doc: DirectRenderDoc::Fig(Box::new(doc)),
             assets,

@@ -15,6 +15,7 @@ use crate::kiwi::convert::{
     FigImportSource, RenderOnlyDocument, import_fig_for_render,
     import_fig_source_with_budget_and_limits,
 };
+use crate::kiwi::render_scan::RenderScope;
 use crate::lang::AkDesignParser;
 use crate::layout::materialize_node_bindings;
 use crate::limits::{
@@ -232,6 +233,7 @@ impl DesignEngine {
         &self,
         file: &str,
         overlay: Option<&ThemeOverlay>,
+        scope: RenderScope<'_>,
         budget: &RequestMemoryBudget,
         peeked: &PeekedManifestSnapshot,
     ) -> DesignResult<(
@@ -251,7 +253,7 @@ impl DesignEngine {
             cache_hit: false,
         };
         let (doc, assets) =
-            import_fig_for_render(FigImportSource::File(&section), &eff_budget, limits)?;
+            import_fig_for_render(FigImportSource::File(&section), scope, &eff_budget, limits)?;
         let (eff_overlay, _) = self.resolve_effective_overlay_with_limits(&doc, overlay, limits)?;
         Ok((doc, assets, eff_overlay, artifact))
     }

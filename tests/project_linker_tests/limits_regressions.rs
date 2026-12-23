@@ -22,6 +22,16 @@ use crate::common::{
     setup_valid_split_project, write_module,
 };
 
+/// `large_file` as a default caller adopts it from a manifest, which cannot raise the scan caps.
+fn large_file_from_manifest() -> DesignLimits {
+    let default = DesignLimits::default();
+    DesignLimits {
+        max_kiwi_scan_bytes: default.max_kiwi_scan_bytes,
+        max_kiwi_scan_records: default.max_kiwi_scan_records,
+        ..DesignLimits::large_file()
+    }
+}
+
 #[test]
 fn enforces_max_project_files_and_total_bytes() {
     let parser = JsonMockParser;
@@ -803,7 +813,7 @@ fn resolve_with_manifest_never_raises_explicit_lower_caller_limit() {
     let resolved_denied = DesignLimits::resolve_with_manifest(&def, false, Some(&large));
     assert_eq!(resolved_denied, def);
     let resolved_default_adopts = DesignLimits::resolve_with_manifest(&def, true, Some(&large));
-    assert_eq!(resolved_default_adopts, large);
+    assert_eq!(resolved_default_adopts, large_file_from_manifest());
     let higher_caller = DesignLimits {
         max_nodes: large.max_nodes + 100,
         ..def
@@ -871,7 +881,7 @@ fn peek_to_load_manifest_toctou_fails_with_merge() {
         .expect("present engine")
         .peek_manifest_snapshot()
         .expect("peek present snapshot");
-    assert_eq!(peeked.effective_limits, DesignLimits::large_file());
+    assert_eq!(peeked.effective_limits, large_file_from_manifest());
 
     present_fs
         .write_atomic(MANIFEST_FILE, b"name = [broken")

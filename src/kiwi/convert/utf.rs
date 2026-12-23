@@ -93,7 +93,7 @@ pub(super) fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-pub(super) fn guid_from_kiwi(val: &KiwiValue) -> Option<WireGuid> {
+pub(crate) fn guid_from_kiwi(val: &KiwiValue) -> Option<WireGuid> {
     let session_id = val.field("sessionID")?.as_u32()?;
     let local_id = val.field("localID")?.as_u32()?;
     Some(WireGuid {
@@ -335,7 +335,7 @@ pub(super) fn field_was_present_with_raw(
         .is_some_and(|obj| obj.contains_key(field))
 }
 
-pub(super) fn disambiguate_source_id(
+pub(crate) fn disambiguate_source_id(
     base: &SourceId,
     guid: WireGuid,
     used_source_ids: &BTreeSet<SourceId>,
@@ -353,7 +353,7 @@ pub(super) fn disambiguate_source_id(
     candidate
 }
 
-pub(super) fn plugin_data_from_nc(nc: &KiwiValue) -> Vec<PluginDataRecord> {
+pub(crate) fn plugin_data_from_nc(nc: &KiwiValue) -> Vec<PluginDataRecord> {
     let mut plugins = Vec::new();
     if let Some(items) = nc.field("pluginData").and_then(KiwiValue::as_array) {
         for item in items {
@@ -635,7 +635,7 @@ pub(super) fn emit_plugin_and_shared_data(
     emit_shared_and_plugin_items(nc, items, shared, raw_nc, schema, budget, nc_res)
 }
 
-pub(super) fn read_akort_plugin<'a>(records: &'a [PluginDataRecord], key: &str) -> Option<&'a str> {
+pub(crate) fn read_akort_plugin<'a>(records: &'a [PluginDataRecord], key: &str) -> Option<&'a str> {
     records
         .iter()
         .find(|r| r.plugin_id == AKORT_PLUGIN_ID && r.key == key)

@@ -13,7 +13,7 @@ pub mod resolved;
 pub mod text;
 pub mod text_paint;
 pub mod variable;
-mod wire_render_only;
+pub(crate) mod wire_render_only;
 pub mod wire_types;
 mod wire_types_derived;
 

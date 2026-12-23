@@ -572,6 +572,7 @@ pub(super) fn merge_raw_component_prop_assignments(
 mod tests {
     use std::cell::Cell;
 
+    use super::super::absent_refs::AbsentRefs;
     use super::super::component_props::import_native_instance_overrides;
     use super::super::override_paths::OverridePathIndex;
     use super::*;
@@ -613,6 +614,7 @@ mod tests {
         }
         let ids = BTreeMap::from([(CARD, "card".into()), (LABEL, "label".into())]);
         let no = NoMaps::default();
+        let absent_refs = AbsentRefs::inactive();
         let ctx = NodeProjectionCtx {
             schema: try_default_fig_schema().unwrap(),
             guid_to_node_id: &ids,
@@ -628,6 +630,7 @@ mod tests {
             max_nesting_depth: 8,
             cumulative_prop_entries: Cell::new(0),
             override_paths: &index,
+            absent_refs: &absent_refs,
         };
         test(&ctx, &budget);
     }

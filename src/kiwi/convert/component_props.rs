@@ -242,25 +242,43 @@ pub(super) fn import_component_prop_refs(
     Ok(out)
 }
 
-fn parse_assign(e: &K, ctx: &NodeProjectionCtx<'_>) -> Option<(String, OV)> {
-    let c = canon(e.field("defID").and_then(vguid)?, ctx);
-    let sw = |g| OV::ComponentSwap(gnid(g, ctx));
-    let txt = |v: &K, k| Some(OV::Text(v.field(k)?.field("characters")?.as_str()?.into()));
-    let bl = |v: &K| v.field("boolValue").and_then(K::as_bool).map(OV::Visible);
+enum AssignValue {
+    Plain(OV),
+    Swap(WireGuid),
+}
+
+fn parse_assign(e: &K, ctx: &NodeProjectionCtx<'_>) -> DesignResult<Option<(String, OV)>> {
+    let Some(def) = e.field("defID").and_then(vguid) else {
+        return Ok(None);
+    };
+    let plain_text = |s: &str| AssignValue::Plain(OV::Text(s.into()));
+    let txt = |v: &K, k| Some(plain_text(v.field(k)?.field("characters")?.as_str()?));
+    let bl = |v: &K| {
+        let b = v.field("boolValue").and_then(K::as_bool)?;
+        Some(AssignValue::Plain(OV::Visible(b)))
+    };
     let v1 = e.field("value").and_then(|v| {
-        let g = || v.field("guidValue").and_then(vguid).map(sw);
+        let g = || v.field("guidValue").and_then(vguid).map(AssignValue::Swap);
         txt(v, "textValue").or_else(|| bl(v)).or_else(g)
     });
     let val = v1.or_else(|| {
         let vv = e.field("varValue")?.field("value")?;
-        let ts = || Some(OV::Text(vv.field("textValue")?.as_str()?.into()));
-        let sg = || Some(sw(vguid(vv.field("symbolIdValue")?.field("guid")?)?));
+        let ts = || Some(plain_text(vv.field("textValue")?.as_str()?));
+        let sg = || vguid(vv.field("symbolIdValue")?.field("guid")?).map(AssignValue::Swap);
         txt(vv, "textDataValue")
             .or_else(ts)
             .or_else(|| bl(vv))
             .or_else(sg)
-    })?;
-    Some((c, val))
+    });
+    let value = match val {
+        Some(AssignValue::Plain(value)) => Some(value),
+        Some(AssignValue::Swap(target)) => ctx
+            .absent_refs
+            .swap_target(target, ctx.guid_to_node_id)?
+            .map(OV::ComponentSwap),
+        None => None,
+    };
+    Ok(value.map(|value| (canon(def, ctx), value)))
 }
 
 fn paint_bytes(p: &Paint) -> usize {
@@ -309,7 +327,7 @@ impl OvSink<'_, '_, '_> {
     }
     fn assigns(&mut self, a: &[K], pfx: &str) -> DesignResult<()> {
         for e in a {
-            match parse_assign(e, self.ctx) {
+            match parse_assign(e, self.ctx)? {
                 Some((c, v)) if pfx.is_empty() => self.push(&format!("@prop:{c}"), v)?,
                 Some((c, v)) => self.push(&format!("{pfx}/@prop:{c}"), v)?,
                 None => charge(self.ctx)?,
@@ -376,8 +394,10 @@ pub(super) fn import_native_instance_overrides(
         let (own, parent) = paths.stack_modes(target);
         let pts: Vec<_> = ids.iter().map(NodeId::as_str).collect();
         let tp = pts.join("/");
-        if let Some(sg) = ov.field("overriddenSymbolID").and_then(vguid) {
-            sink.push(&tp, OV::ComponentSwap(gnid(sg, ctx)))?;
+        if let Some(sg) = ov.field("overriddenSymbolID").and_then(vguid)
+            && let Some(id) = ctx.absent_refs.swap_target(sg, gn)?
+        {
+            sink.push(&tp, OV::ComponentSwap(id))?;
         }
         if let Some(a) = arr(ov, "componentPropAssignments") {
             sink.assigns(a, &tp)?;
@@ -624,6 +644,7 @@ mod tests {
     };
     use crate::limits::{DesignLimits, RequestMemoryBudget};
 
+    use super::super::absent_refs::AbsentRefs;
     use super::super::override_paths::OverridePathIndex;
     use super::*;
 
@@ -642,6 +663,7 @@ mod tests {
                 grid_parent_row_index: &eg, grid_parent_col_index: &eg, prop_def_to_canonical: $can,
                 max_prop_entries: 1_000, max_nesting_depth: 32, cumulative_prop_entries: Cell::new(0),
                 override_paths: &OverridePathIndex::default(),
+                absent_refs: &AbsentRefs::inactive(),
             };
             $($body)*
         }};

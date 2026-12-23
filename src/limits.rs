@@ -12,6 +12,8 @@ pub const MAX_KIWI_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_ZSTD_WINDOW_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_SCHEMA_DEFS: usize = 2_048;
 pub const MAX_NODE_CHANGES: usize = 50_000;
+pub const MAX_KIWI_SCAN_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_KIWI_SCAN_RECORDS: usize = 50_000;
 pub const MAX_SOURCE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_AST_DEPTH: usize = 128;
 pub const MAX_NODES: usize = 5_000;
@@ -42,6 +44,8 @@ pub const HARD_MAX_KIWI_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 pub const HARD_MAX_ZSTD_WINDOW_BYTES: usize = 16 * 1024 * 1024;
 pub const HARD_MAX_SCHEMA_DEFS: usize = 8_192;
 pub const HARD_MAX_NODE_CHANGES: usize = 100_000;
+pub const HARD_MAX_KIWI_SCAN_BYTES: usize = 256 * 1024 * 1024;
+pub const HARD_MAX_KIWI_SCAN_RECORDS: usize = 500_000;
 pub const HARD_MAX_SOURCE_BYTES: usize = 32 * 1024 * 1024;
 pub const HARD_MAX_AST_DEPTH: usize = 256;
 pub const HARD_MAX_NODES: usize = 100_000;
@@ -95,6 +99,20 @@ pub struct DesignLimits {
     /// Cap on the whole `.fig` container size; `None` means unlimited.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_fig_container_bytes: Option<u64>,
+    /// Cap on bytes streamed past, never resident, in a render-only import; only the caller can raise it, never a workspace manifest.
+    #[serde(default = "default_max_kiwi_scan_bytes")]
+    pub max_kiwi_scan_bytes: usize,
+    /// Cap on records streamed past, never resident, in a render-only import; only the caller can raise it, never a workspace manifest.
+    #[serde(default = "default_max_kiwi_scan_records")]
+    pub max_kiwi_scan_records: usize,
+}
+
+fn default_max_kiwi_scan_bytes() -> usize {
+    MAX_KIWI_SCAN_BYTES
+}
+
+fn default_max_kiwi_scan_records() -> usize {
+    MAX_KIWI_SCAN_RECORDS
 }
 
 impl Default for DesignLimits {
@@ -128,6 +146,8 @@ impl Default for DesignLimits {
             max_inspector_json_bytes: MAX_INSPECTOR_JSON_BYTES,
             max_inspector_depth: MAX_INSPECTOR_DEPTH,
             max_fig_container_bytes: None,
+            max_kiwi_scan_bytes: MAX_KIWI_SCAN_BYTES,
+            max_kiwi_scan_records: MAX_KIWI_SCAN_RECORDS,
         }
     }
 }
@@ -163,6 +183,8 @@ impl DesignLimits {
             max_inspector_json_bytes: 1024 * 1024,
             max_inspector_depth: 16,
             max_fig_container_bytes: None,
+            max_kiwi_scan_bytes: 256 * 1024 * 1024,
+            max_kiwi_scan_records: 500_000,
         }
     }
 
@@ -196,6 +218,8 @@ impl DesignLimits {
             max_inspector_json_bytes: HARD_MAX_INSPECTOR_JSON_BYTES,
             max_inspector_depth: HARD_MAX_INSPECTOR_DEPTH,
             max_fig_container_bytes: None,
+            max_kiwi_scan_bytes: HARD_MAX_KIWI_SCAN_BYTES,
+            max_kiwi_scan_records: HARD_MAX_KIWI_SCAN_RECORDS,
         }
     }
 
@@ -251,7 +275,10 @@ impl DesignLimits {
                 .clamp(1, HARD_MAX_INSPECTOR_JSON_BYTES),
             max_inspector_depth: self.max_inspector_depth.clamp(1, HARD_MAX_INSPECTOR_DEPTH),
             max_fig_container_bytes: clamp_optional_cap(self.max_fig_container_bytes),
+            max_kiwi_scan_bytes: self.max_kiwi_scan_bytes,
+            max_kiwi_scan_records: self.max_kiwi_scan_records,
         }
+        .with_bounded_scan_limits()
     }
 
     pub fn resolve_with_manifest(
@@ -305,7 +332,27 @@ impl DesignLimits {
                 caller.max_fig_container_bytes,
                 manifest.and_then(|m| m.max_fig_container_bytes),
             ),
+            max_kiwi_scan_bytes: caller.max_kiwi_scan_bytes,
+            max_kiwi_scan_records: caller.max_kiwi_scan_records,
         }
+        .with_bounded_scan_limits()
+    }
+
+    /// Clamps the scan caps, then holds each to its decode cap once that one is below its default.
+    fn with_bounded_scan_limits(mut self) -> Self {
+        self.max_kiwi_scan_bytes = self.max_kiwi_scan_bytes.clamp(1, HARD_MAX_KIWI_SCAN_BYTES);
+        self.max_kiwi_scan_records = self
+            .max_kiwi_scan_records
+            .clamp(1, HARD_MAX_KIWI_SCAN_RECORDS);
+        if self.max_kiwi_decompressed_bytes < MAX_KIWI_DECOMPRESSED_BYTES {
+            self.max_kiwi_scan_bytes = self
+                .max_kiwi_scan_bytes
+                .min(self.max_kiwi_decompressed_bytes);
+        }
+        if self.max_node_changes < MAX_NODE_CHANGES {
+            self.max_kiwi_scan_records = self.max_kiwi_scan_records.min(self.max_node_changes);
+        }
+        self
     }
 }
 
@@ -749,5 +796,97 @@ mod tests {
             }
             other => panic!("expected a validation error, got {other:?}"),
         }
+    }
+
+    const LARGE_SCAN: (usize, usize) = (256 * 1024 * 1024, 500_000);
+    const DEFAULT_SCAN: (usize, usize) = (64 * 1024 * 1024, 50_000);
+
+    fn scan(limits: DesignLimits) -> (usize, usize) {
+        (limits.max_kiwi_scan_bytes, limits.max_kiwi_scan_records)
+    }
+
+    #[test]
+    fn scan_caps_per_constructor_are_clamp_fixed_points() {
+        for (limits, expected) in [
+            (DesignLimits::default(), DEFAULT_SCAN),
+            (DesignLimits::large_file(), LARGE_SCAN),
+            (DesignLimits::hard_max(), LARGE_SCAN),
+        ] {
+            assert_eq!(scan(limits), expected);
+            assert_eq!(scan(limits.clamped_to_hard_ceilings()), expected);
+        }
+    }
+
+    #[test]
+    fn manifest_never_raises_or_directly_lowers_scan_caps() {
+        let default = DesignLimits::default();
+        let large = DesignLimits::large_file();
+        let tiny_scan = DesignLimits {
+            max_kiwi_scan_bytes: 1,
+            max_kiwi_scan_records: 1,
+            ..default
+        };
+        for allow in [false, true] {
+            let resolve = |caller: &DesignLimits, manifest: Option<&DesignLimits>| {
+                scan(DesignLimits::resolve_with_manifest(caller, allow, manifest))
+            };
+            assert_eq!(resolve(&default, Some(&large)), DEFAULT_SCAN);
+            assert_eq!(resolve(&default, Some(&tiny_scan)), DEFAULT_SCAN);
+            assert_eq!(resolve(&large, None), LARGE_SCAN);
+            assert_eq!(resolve(&large, Some(&default)), LARGE_SCAN);
+        }
+    }
+
+    #[test]
+    fn lowered_decode_cap_lowers_only_the_matching_scan_cap() {
+        let large = DesignLimits::large_file();
+        let low_bytes = DesignLimits {
+            max_kiwi_decompressed_bytes: 1_000,
+            ..large
+        };
+        let low_nodes = DesignLimits {
+            max_node_changes: 10,
+            ..large
+        };
+        for (lowered, expected) in [
+            (low_bytes, (1_000, LARGE_SCAN.1)),
+            (low_nodes, (LARGE_SCAN.0, 10)),
+        ] {
+            let clamped = lowered.clamped_to_hard_ceilings();
+            assert_eq!(scan(clamped), expected);
+            assert_eq!(clamped.clamped_to_hard_ceilings(), clamped);
+            for allow in [false, true] {
+                for (caller, manifest) in [
+                    (&lowered, None),
+                    (&lowered, Some(&large)),
+                    (&large, Some(&lowered)),
+                ] {
+                    let resolved = DesignLimits::resolve_with_manifest(caller, allow, manifest);
+                    assert_eq!(scan(resolved), expected, "allow={allow}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scan_clamp_raises_zero_and_lowers_max() {
+        for (value, expected) in [(0, (1, 1)), (usize::MAX, LARGE_SCAN)] {
+            let limits = DesignLimits {
+                max_kiwi_scan_bytes: value,
+                max_kiwi_scan_records: value,
+                ..DesignLimits::default()
+            };
+            assert_eq!(scan(limits.clamped_to_hard_ceilings()), expected);
+        }
+    }
+
+    #[test]
+    fn default_decode_caps_do_not_cap_a_large_scan() {
+        let limits = DesignLimits {
+            max_kiwi_scan_bytes: LARGE_SCAN.0,
+            max_kiwi_scan_records: LARGE_SCAN.1,
+            ..DesignLimits::default()
+        };
+        assert_eq!(scan(limits.clamped_to_hard_ceilings()), LARGE_SCAN);
     }
 }

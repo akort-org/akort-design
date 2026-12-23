@@ -18,6 +18,7 @@ use crate::limits::{DesignLimits, MemoryReservation, RequestMemoryBudget};
 
 use super::derived_text::extract_derived_glyphs_and_truncation;
 pub(super) use super::derived_text::extract_derived_text_data;
+use super::import_pass::ImportPurpose;
 use super::utf::{
     extract_plugin_and_shared_data, guid_from_kiwi, matrix_from_kiwi, sha256_hex, vector_from_kiwi,
 };
@@ -282,10 +283,34 @@ fn capture_derived_symbol_text(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CaptureMode {
+    Full,
+    RenderOnly,
+}
+
+impl From<ImportPurpose> for CaptureMode {
+    fn from(purpose: ImportPurpose) -> Self {
+        match purpose {
+            ImportPurpose::Editable => Self::Full,
+            ImportPurpose::RenderOnly => Self::RenderOnly,
+        }
+    }
+}
+
+impl CaptureMode {
+    fn keeps_export_data(self) -> bool {
+        match self {
+            Self::Full | Self::RenderOnly => true,
+        }
+    }
+}
+
 pub(super) fn capture_preserved_fields(
     schema: &KiwiSchema,
     nc: &KiwiValue,
     guid: WireGuid,
+    mode: CaptureMode,
     preserved: &mut PreservedFigData,
     budget: &RequestMemoryBudget,
     res: &mut MemoryReservation,
@@ -318,6 +343,9 @@ pub(super) fn capture_preserved_fields(
             transform: finite_transform(transform),
         };
         preserved.saved_geometry.insert(guid, geom);
+    }
+    if !mode.keeps_export_data() {
+        return Ok(());
     }
     let (plugins, shared) = extract_plugin_and_shared_data(nc);
     if !plugins.is_empty() {
@@ -743,6 +771,7 @@ mod tests {
             schema,
             &KiwiValue::Object(fields),
             WireGuid::new(1, 20),
+            CaptureMode::Full,
             &mut preserved,
             &budget,
             &mut res,

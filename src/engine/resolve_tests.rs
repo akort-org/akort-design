@@ -6,6 +6,7 @@ use crate::engine::{DesignEngine, resolve_target_node_id};
 use crate::error::DesignError;
 use crate::ir::{AssetStore, OccurrenceId, ParseMode};
 use crate::kiwi::convert::{FigImportSource, compile_fig, import_fig, import_fig_for_render};
+use crate::kiwi::render_scan::RenderScope;
 use crate::lang::{AkDesignFormatter, AkDesignParser};
 use crate::limits::RequestMemoryBudget;
 use crate::linker::{link_project, load_project_graph};
@@ -225,7 +226,8 @@ fn render_only_import_draws_the_same_and_never_leaves_the_process() {
     let bytes = fig_bytes(&document());
     let (budget, limits) = (RequestMemoryBudget::default(), DesignLimits::default());
     let source = FigImportSource::Bytes(&bytes);
-    let (render_only, assets) = import_fig_for_render(source, &budget, &limits).expect("import");
+    let (render_only, assets) =
+        import_fig_for_render(source, RenderScope::Document, &budget, &limits).expect("import");
     let (editable, _) = import_fig(&bytes).expect("import");
     assert_eq!(render_only.nodes, editable.nodes);
     assert_eq!(render_only.pages, editable.pages);

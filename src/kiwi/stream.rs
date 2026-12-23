@@ -225,7 +225,7 @@ fn read_parent_index_zero_alloc<'s, V: SchemaView<'s>>(
     Ok((guid, pos))
 }
 
-fn scan_node_change_meta<'s, V: SchemaView<'s>>(
+pub(crate) fn scan_node_change_meta<'s, V: SchemaView<'s>>(
     view: V,
     nc_def: V::Def,
     removed: Option<u32>,
@@ -259,7 +259,7 @@ fn scan_node_change_meta<'s, V: SchemaView<'s>>(
     Ok((guid, removed.is_some_and(|rp| phase == Some(rp))))
 }
 
-fn scan_blob_entry<'s, V: SchemaView<'s>>(
+pub(crate) fn scan_blob_entry<'s, V: SchemaView<'s>>(
     view: V,
     blob_def: V::Def,
     r: &mut ByteReader<'_>,

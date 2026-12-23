@@ -9,6 +9,7 @@ use crate::ir::{
     ParityTarget, RenderBackend, ResolvedView, RgbaImage, ThemeOverlay,
 };
 use crate::kiwi::convert::{FigImportSource, RenderOnlyDocument, import_fig_for_render};
+use crate::kiwi::render_scan::RenderScope;
 use crate::limits::{DesignLimits, RequestMemoryBudget};
 use crate::raster::{RasterOptions, RasterOutput, Rasterizer};
 use crate::traits::{ParitySession, RenderAndCompare};
@@ -106,8 +107,15 @@ impl DesignEngine {
         req: &RenderRequest,
         budget: Option<&RequestMemoryBudget>,
     ) -> DesignResult<RenderResult> {
-        let inputs =
-            self.load_doc_assets_for_direct_render(file, req.overlay.as_ref(), budget, Some(req))?;
+        let targets = node_id.as_ref().map(std::slice::from_ref);
+        let scope = RenderScope::for_targets(targets, req.viewport.is_some());
+        let inputs = self.load_doc_assets_for_direct_render(
+            file,
+            req.overlay.as_ref(),
+            scope,
+            budget,
+            Some(req),
+        )?;
         let output = self.render_doc_to_raster_output_with_limits(
             &inputs.doc,
             inputs.assets,
@@ -238,7 +246,10 @@ impl DesignEngine {
             guard,
             diagnostics,
         } = compiled;
-        let imported = import_fig_for_render(FigImportSource::Bytes(&fig_bytes), budget, limits)?;
+        let targets = node_id.as_ref().map(std::slice::from_ref);
+        let scope = RenderScope::for_targets(targets, req.viewport.is_some());
+        let source = FigImportSource::Bytes(&fig_bytes);
+        let imported = import_fig_for_render(source, scope, budget, limits)?;
         drop((fig_bytes, guard));
         let compiled = CompiledFig {
             artifact,
@@ -272,8 +283,10 @@ impl DesignEngine {
         budget: &RequestMemoryBudget,
         limits: &DesignLimits,
     ) -> DesignResult<RenderResult> {
+        let targets = node_id.as_ref().map(std::slice::from_ref);
+        let scope = RenderScope::for_targets(targets, req.viewport.is_some());
         let source = FigImportSource::File(section);
-        let imported = import_fig_for_render(source, budget, limits)?;
+        let imported = import_fig_for_render(source, scope, budget, limits)?;
         self.render_imported_fig_with_limits(compiled, imported, node_id, req, budget, limits)
     }
 

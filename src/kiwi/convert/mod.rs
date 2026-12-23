@@ -1,3 +1,5 @@
+mod absent_refs;
+mod asset_refs;
 mod blob_table;
 mod compile_pass;
 mod component_props;
@@ -7,7 +9,8 @@ mod effects;
 mod geometry;
 mod import_media;
 mod import_pass;
-mod internal_components;
+mod import_resources;
+pub(crate) mod internal_components;
 mod layout;
 mod legacy_upgrade;
 mod node_export;
@@ -19,8 +22,9 @@ mod raw_match;
 mod render_only;
 mod scene_headers;
 mod text;
-mod utf;
+pub(crate) mod utf;
 mod variables;
+mod wire_names;
 mod zip_pack;
 
 pub(crate) use blob_table::resolve_preserved_blob_payload;
@@ -50,7 +54,7 @@ pub use zip_pack::CompiledFigStream;
 
 const AKORT_PLUGIN_ID: &str = "akort.design";
 const SHARED_PLUGIN_DATA_PREFIX: &str = "shared_plugin_data_";
-const AKORT_SEMANTIC_ID_KEY: &str = "semantic_id";
+pub(crate) const AKORT_SEMANTIC_ID_KEY: &str = "semantic_id";
 const AKORT_NODE_KIND_KEY: &str = "node_kind";
 const AKORT_ICON_NAME_KEY: &str = "icon_name";
 const AKORT_IMAGE_ASSET_KEY: &str = "image_asset";

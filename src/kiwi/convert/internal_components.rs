@@ -34,7 +34,7 @@ const LAYER_ENTRY_BYTES: usize = std::mem::size_of::<(WireGuid, LayerKey)>() + 4
 const PROP_ALIAS_ENTRY_BYTES: usize = std::mem::size_of::<(String, String)>() + 48;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum MasterKind {
+pub(crate) enum MasterKind {
     Component,
     ComponentSet,
 }
@@ -58,7 +58,7 @@ impl MasterKind {
     }
 }
 
-fn semantic_id_from_nc(nc: &KiwiValue) -> Option<SourceId> {
+pub(crate) fn semantic_id_from_nc(nc: &KiwiValue) -> Option<SourceId> {
     let plugins = plugin_data_from_nc(nc);
     let raw = read_akort_plugin(&plugins, AKORT_SEMANTIC_ID_KEY)?;
     SourceId::new(raw).ok()
@@ -425,29 +425,29 @@ pub(super) fn splice_remaining(
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(super) struct SceneCandidate {
-    pub(super) guid: WireGuid,
-    pub(super) slice: WireNodeSlice,
-    pub(super) parent: Option<WireGuid>,
+pub(crate) struct SceneCandidate {
+    pub(crate) guid: WireGuid,
+    pub(crate) slice: WireNodeSlice,
+    pub(crate) parent: Option<WireGuid>,
     is_page: bool,
 }
 
 #[derive(Debug, Default)]
-pub(super) struct SceneCandidates {
+pub(crate) struct SceneCandidates {
     items: Vec<SceneCandidate>,
     masters: BTreeMap<WireGuid, (MasterKind, Option<SourceId>)>,
 }
 
-pub(super) struct HiddenDuplicate {
-    visible: WireGuid,
+pub(crate) struct HiddenDuplicate {
+    pub(crate) visible: WireGuid,
     /// Depth-first, so every parent precedes its children and the hidden root is first.
-    nodes: Vec<SceneCandidate>,
+    pub(crate) nodes: Vec<SceneCandidate>,
 }
 
-pub(super) struct ScenePlan {
+pub(crate) struct ScenePlan {
     /// Visible candidates in record order, then unplaced ones in record order.
-    pub(super) ordered: Vec<SceneCandidate>,
-    pub(super) duplicates: Vec<HiddenDuplicate>,
+    pub(crate) ordered: Vec<SceneCandidate>,
+    pub(crate) duplicates: Vec<HiddenDuplicate>,
     _reservation: MemoryReservation,
 }
 
@@ -483,7 +483,7 @@ impl SceneTree<'_> {
 }
 
 impl SceneCandidates {
-    pub(super) fn push(
+    pub(crate) fn push(
         &mut self,
         guid: WireGuid,
         slice: WireNodeSlice,
@@ -509,7 +509,7 @@ impl SceneCandidates {
         push_budgeted_vec(&mut self.items, candidate, budget, res)
     }
 
-    pub(super) fn plan(
+    pub(crate) fn plan(
         self,
         internal_canvases: &BTreeSet<WireGuid>,
         budget: &RequestMemoryBudget,

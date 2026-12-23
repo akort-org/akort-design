@@ -265,7 +265,7 @@ fn is_numeric_blob_type(field: &KiwiField) -> bool {
     )
 }
 
-pub(super) fn is_known_blob_index_field(def_name: &str, field: &KiwiField) -> bool {
+pub(crate) fn is_known_blob_index_field(def_name: &str, field: &KiwiField) -> bool {
     is_numeric_blob_type(field)
         && KNOWN_BLOB_INDEX_FIELDS.contains(&(def_name, field.name.as_str()))
 }

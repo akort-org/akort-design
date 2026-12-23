@@ -3,6 +3,7 @@ use std::ops::Deref;
 
 use crate::error::DesignResult;
 use crate::ir::{AkDesignDocument, AssetStore};
+use crate::kiwi::render_scan::RenderScope;
 use crate::limits::{DesignLimits, RequestMemoryBudget};
 
 use super::import_media::FigImportSource;
@@ -22,8 +23,10 @@ impl Deref for RenderOnlyDocument {
     }
 }
 
+/// The scope names what will be drawn; everything still loads until lane p0-b4 forwards it to `import_fig_inner`.
 pub(crate) fn import_fig_for_render(
     source: FigImportSource<'_>,
+    _scope: RenderScope<'_>,
     budget: &RequestMemoryBudget,
     limits: &DesignLimits,
 ) -> DesignResult<(RenderOnlyDocument, AssetStore)> {

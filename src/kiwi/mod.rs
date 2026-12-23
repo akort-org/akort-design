@@ -1,4 +1,5 @@
 pub mod convert;
+pub(crate) mod render_scan;
 pub mod schema_table;
 pub mod stream;
 pub mod wire;

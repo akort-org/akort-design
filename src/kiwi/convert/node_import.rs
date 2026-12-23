@@ -11,6 +11,7 @@ use crate::kiwi::schema_table::{KiwiSchema, KiwiValue};
 use crate::kiwi::wire::reserve_additional;
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
 
+use super::absent_refs::AbsentRefs;
 use super::blob_table::{
     BlobBytesLookup, finite, finite_transform, is_finite_vector, push_budgeted_rule,
     push_budgeted_vec,
@@ -52,6 +53,7 @@ pub(super) struct NodeProjectionCtx<'a> {
     pub(super) max_nesting_depth: usize,
     pub(super) cumulative_prop_entries: Cell<usize>,
     pub(super) override_paths: &'a OverridePathIndex,
+    pub(super) absent_refs: &'a AbsentRefs<'a>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -510,17 +512,15 @@ pub(super) fn project_node_record_from_nc(
     let clips_content =
         nc.field("frameMaskDisabled").and_then(KiwiValue::as_bool) == Some(false) && !resize_to_fit;
 
-    let component_id = nc
+    let symbol_guid = nc
         .field("symbolData")
         .and_then(|sd| sd.field("symbolID"))
         .and_then(guid_from_kiwi)
-        .filter(|g| !is_unset_guid(*g))
-        .map(|g| {
-            ctx.guid_to_node_id
-                .get(&g)
-                .cloned()
-                .unwrap_or_else(|| NodeId::new(g.to_string()))
-        });
+        .filter(|g| !is_unset_guid(*g));
+    let component_id = match symbol_guid {
+        Some(g) => ctx.absent_refs.master(g, guid, ctx.guid_to_node_id)?,
+        None => None,
+    };
 
     let component_props = component_prop_defs_from_nc(nc);
     let component_prop_refs = import_component_prop_refs(nc, ctx, budget, retained_vector_res)?;

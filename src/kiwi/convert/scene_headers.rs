@@ -1,11 +1,12 @@
 //! Field lists of the import passes that read only a few fields of every node.
 use crate::error::DesignResult;
-use crate::ir::WireNodeSlice;
+use crate::ir::{ImportDiagnostics, WireNodeSlice};
 use crate::kiwi::schema_table::{
     FieldSelection, KiwiSchema, KiwiValue, SchemaIndex, decode_selected_exact, decode_view_exact,
 };
 use crate::limits::{DesignLimits, MemoryReservation, RequestMemoryBudget};
 
+use super::asset_refs::AssetIndex;
 use super::import_pass::node_slice_bytes;
 
 /// What pass 1 and `SceneCandidates::push` read.
@@ -54,6 +55,7 @@ pub(super) struct NodeDecoder<'a> {
     data_raw: &'a [u8],
     budget: &'a RequestMemoryBudget,
     limits: &'a DesignLimits,
+    asset_index: AssetIndex,
     _reservation: MemoryReservation,
 }
 
@@ -74,13 +76,26 @@ impl<'a> NodeDecoder<'a> {
             data_raw,
             budget,
             limits,
+            asset_index: AssetIndex::default(),
             _reservation,
         })
     }
 
+    /// Every record decoded whole from now on has its asset references rewritten.
+    pub(super) fn set_asset_index(&mut self, index: AssetIndex) {
+        self.asset_index = index;
+    }
+
+    pub(super) fn into_asset_diagnostics(self) -> ImportDiagnostics {
+        self.asset_index.into_diagnostics()
+    }
+
     pub(super) fn whole(&self, slice: WireNodeSlice) -> DesignResult<Decoded> {
         let bytes = node_slice_bytes(self.data_raw, slice)?;
-        decode_view_exact(&self.index, "NodeChange", bytes, self.budget, self.limits)
+        let (mut nc, reservation) =
+            decode_view_exact(&self.index, "NodeChange", bytes, self.budget, self.limits)?;
+        self.asset_index.rewrite(&mut nc);
+        Ok((nc, reservation))
     }
 
     /// Pass 1: only the kind of record, except for the few resources whose every field is captured.

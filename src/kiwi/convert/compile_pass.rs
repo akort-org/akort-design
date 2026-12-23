@@ -16,6 +16,7 @@ use crate::kiwi::stream::{WireMessageSplicer, WireStoreReader};
 use crate::kiwi::wire::ByteWriter;
 use crate::limits::{DesignLimits, MemoryReservation, RequestMemoryBudget};
 
+use super::absent_refs::AbsentRefs;
 use super::blob_table::{
     BlobTable, GuidAllocator, apply_preserved_unmodeled, apply_raw_unmodeled_fields,
     push_budgeted_vec,
@@ -685,6 +686,7 @@ fn compile_message(
     let empty_w2s = BTreeMap::new();
     let wire_to_sha256 = preserved.map_or(&empty_w2s, |p| &p.asset_wire_to_sha256);
     let override_paths = OverridePathIndex::for_export(&wctx, &id_to_g)?;
+    let absent_refs = AbsentRefs::inactive();
     let proj_ctx = NodeProjectionCtx {
         schema,
         guid_to_node_id: &g_to_nid,
@@ -700,6 +702,7 @@ fn compile_message(
         max_nesting_depth: limits.max_instance_depth,
         cumulative_prop_entries: Cell::new(0),
         override_paths: &override_paths,
+        absent_refs: &absent_refs,
     };
     let resolve_var_guid = |tok: &str| -> Option<(WireGuid, VariableType)> {
         let t = tok.strip_prefix(['$', '@']).unwrap_or(tok);

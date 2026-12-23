@@ -16,6 +16,7 @@ use crate::kiwi::convert::{
     RenderOnlyDocument, compile_fig_to_writer_with_budget_and_limits,
     compile_fig_with_budget_and_limits,
 };
+use crate::kiwi::render_scan::RenderScope;
 use crate::limits::{DesignLimits, RequestMemoryBudget};
 use crate::linker::{LinkedProject, PeekedManifestSnapshot, sha256_hex};
 use crate::raster::{SvgExportOutput, export_svg_with_budget};
@@ -169,6 +170,7 @@ impl DesignEngine {
         &self,
         file: &str,
         overlay: Option<&ThemeOverlay>,
+        scope: RenderScope<'_>,
         budget: Option<&RequestMemoryBudget>,
         validate_req: Option<&RenderRequest>,
     ) -> DesignResult<DirectRenderInputs> {
@@ -184,6 +186,7 @@ impl DesignEngine {
                 let (doc, assets, eff_overlay, artifact) = self.load_fig_for_render_with_peeked(
                     file,
                     overlay,
+                    scope,
                     &effective_budget,
                     &peeked,
                 )?;
@@ -242,7 +245,9 @@ impl DesignEngine {
         viewport: Option<&ViewportSpec>,
         budget: Option<&RequestMemoryBudget>,
     ) -> DesignResult<SvgExportOutput> {
-        let inputs = self.load_doc_assets_for_direct_render(file, overlay, budget, None)?;
+        let targets = node_id.as_ref().map(std::slice::from_ref);
+        let scope = RenderScope::for_targets(targets, viewport.is_some());
+        let inputs = self.load_doc_assets_for_direct_render(file, overlay, scope, budget, None)?;
         let asset_store = WorkspaceAssetStore::from_asset_store(inputs.assets);
         let first_page = || inputs.doc.pages.first().map(|page| page.id.as_str());
         let target = node_id.or_else(first_page);

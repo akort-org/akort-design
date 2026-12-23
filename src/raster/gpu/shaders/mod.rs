@@ -6,6 +6,7 @@ pub const BLEND_WGSL: &str = include_str!("blend.wgsl");
 pub const BLUR_WGSL: &str = include_str!("blur.wgsl");
 pub const MORPH_WGSL: &str = include_str!("morph.wgsl");
 pub const COMPOSITE_WGSL: &str = include_str!("composite.wgsl");
+pub const RESOLVE_WGSL: &str = include_str!("resolve.wgsl");
 
 #[cfg(test)]
 mod source_tests {

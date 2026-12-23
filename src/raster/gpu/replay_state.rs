@@ -104,10 +104,10 @@ pub fn stroke_res_scale(canvas_ts: Transform2D) -> f32 {
 #[derive(Debug)]
 pub struct TargetFrame {
     pub color_msaa: PooledTexture,
-    pub resolve_1x: PooledTexture,
+    /// Allocated by the first resolve, because most roots never need one.
+    resolve_1x: Option<(PooledTexture, wgpu::TextureView)>,
     pub depth_stencil: PooledTexture,
     pub color_view: wgpu::TextureView,
-    pub resolve_view: wgpu::TextureView,
     pub depth_stencil_view: wgpu::TextureView,
     pub size: [u32; 2],
     /// Top-left pixel in root target coordinates, not relative to the parent frame.
@@ -117,6 +117,23 @@ pub struct TargetFrame {
 }
 
 impl TargetFrame {
+    /// Pixels of the last resolve and their view.
+    pub fn resolved(&self) -> DesignResult<(&PooledTexture, &wgpu::TextureView)> {
+        let (texture, view) = self.resolve_1x.as_ref().ok_or_else(never_resolved)?;
+        Ok((texture, view))
+    }
+
+    /// Drops everything but the pixels of the last resolve.
+    pub fn into_resolved(self) -> DesignResult<PooledTexture> {
+        let (texture, _) = self.resolve_1x.ok_or_else(never_resolved)?;
+        Ok(texture)
+    }
+
+    /// Drops everything but the MSAA color.
+    pub(super) fn into_color(self) -> (PooledTexture, wgpu::TextureView) {
+        (self.color_msaa, self.color_view)
+    }
+
     /// Loads and stores the color contents.
     pub fn color_attachment(&self) -> wgpu::RenderPassColorAttachment<'_> {
         color_attachment(&self.color_view, wgpu::LoadOp::Load)
@@ -260,6 +277,10 @@ fn no_open_frame() -> DesignError {
     internal("no target frame is open")
 }
 
+fn never_resolved() -> DesignError {
+    internal("the target frame was never resolved")
+}
+
 pub struct GpuReplayInputs<'a> {
     pub ctx: &'a GpuContext,
     pub pipes: &'a GpuPipelines,
@@ -362,7 +383,6 @@ impl<'a> GpuReplaySession<'a> {
         };
         let rgba = PoolTextureFormat::Rgba8Unorm;
         let color_msaa = acquire(rgba, MSAA_SAMPLES, sampled)?;
-        let resolve_1x = acquire(rgba, 1, sampled | Usage::COPY_DST)?;
         let depth_stencil = acquire(
             PoolTextureFormat::Depth24PlusStencil8,
             MSAA_SAMPLES,
@@ -371,10 +391,9 @@ impl<'a> GpuReplaySession<'a> {
         let view = |target: &PooledTexture| target.texture().create_view(&Default::default());
         let frame = TargetFrame {
             color_view: view(&color_msaa),
-            resolve_view: view(&resolve_1x),
             depth_stencil_view: view(&depth_stencil),
             color_msaa,
-            resolve_1x,
+            resolve_1x: None,
             depth_stencil,
             size,
             origin,
@@ -439,16 +458,24 @@ impl<'a> GpuReplaySession<'a> {
             blend_mode: BlendMode::Normal,
             flags: 0,
         };
+        // A recycled texture holds stale pixels outside of `area`.
+        let first = self.current_frame()?.resolve_1x.is_none();
+        if first {
+            let texture = self.acquire_1x(PoolTextureFormat::Rgba8Unorm, size)?;
+            let view = texture.texture().create_view(&Default::default());
+            self.current_frame_mut()?.resolve_1x = Some((texture, view));
+        }
         let groups = self.msaa_read_groups("frame-resolve", uniform)?;
         let frame = self.target_stack.last().ok_or_else(no_open_frame)?;
-        let load = if area == FrameArea::full(size) {
+        let (_, resolve_view) = frame.resolved()?;
+        let load = if first || area == FrameArea::full(size) {
             wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
         } else {
             wgpu::LoadOp::Load
         };
         let mut pass = self.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("frame-resolve"),
-            color_attachments: &[Some(color_attachment(&frame.resolve_view, load))],
+            color_attachments: &[Some(color_attachment(resolve_view, load))],
             ..Default::default()
         });
         groups.draw(&mut pass, &self.pipes.resolve_msaa_rgba_1x, area);
@@ -622,6 +649,24 @@ impl<'a> GpuReplaySession<'a> {
             self.settle()?;
         }
         self.with_reclaim(|s| s.pool.acquire(key))
+    }
+
+    /// Every 1x target shares one usage, so that the pool can exchange them.
+    pub fn acquire_1x(
+        &mut self,
+        format: PoolTextureFormat,
+        [width, height]: [u32; 2],
+    ) -> DesignResult<PooledTexture> {
+        use wgpu::TextureUsages as Usage;
+
+        let sampled = Usage::RENDER_ATTACHMENT | Usage::TEXTURE_BINDING;
+        self.acquire_texture(TextureKey {
+            width,
+            height,
+            format,
+            sample_count: 1,
+            usage: sampled | Usage::COPY_SRC | Usage::COPY_DST,
+        })
     }
 
     /// Expands the stroke of command `cmd_idx`; `None` when it has no outline.

@@ -25,7 +25,6 @@ fn single_sample_passes_run_on_fallback_bindings() {
             (COMPOSITE, &p.boolean_combine_r8_1x, COVERAGE_FORMAT),
             (COMPOSITE, &p.shadow_tint_knockout_1x, COLOR_FORMAT),
             (COMPOSITE, &p.shadow_tint_knockout_replace_1x, COLOR_FORMAT),
-            (COMPOSITE, &p.downsample_2x_1x, COLOR_FORMAT),
             (COMPOSITE, &p.resolve_msaa_rgba_1x, COLOR_FORMAT),
             (COMPOSITE, &p.resolve_msaa_r8_1x, COVERAGE_FORMAT),
             (COMPOSITE, &p.present_rgba8_1x, COLOR_FORMAT),

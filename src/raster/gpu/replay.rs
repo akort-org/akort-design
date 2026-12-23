@@ -1,6 +1,7 @@
 //! Replays a [`DisplayList`] on the GPU by dispatching every command to its lane.
 
 use super::device::{GpuContext, PooledTexture, TexturePool};
+use super::final_resolve::resolve_root;
 use super::images::GpuImageCache;
 use super::layer_bounds::LayerBounds;
 use super::pipelines::GpuPipelines;
@@ -9,7 +10,7 @@ use super::replay_draw::{self, BooleanStroke, DrawPaint, DrawState, PathStroke};
 use super::replay_effects::{self, IsolatedLayer, LayerStack, MaskGroup, PassThroughLayer, Shadow};
 use super::replay_state::{GpuReplayInputs, GpuReplaySession};
 use super::replay_supersample::{
-    ReplayAttempt, SupersamplePlan, downsample_2x, out_of_memory_diagnostic, plan_supersample,
+    ReplayAttempt, SupersamplePlan, out_of_memory_diagnostic, plan_supersample,
     step_down_diagnostic,
 };
 use crate::error::{DesignError, DesignResult};
@@ -78,8 +79,12 @@ impl<'a, 'd> GpuDisplayListReplayer<'a, 'd> {
         })
     }
 
-    /// Replays and submits the whole list; `downsample_to` is half the root size, if set.
-    pub fn replay(mut self, downsample_to: Option<[u32; 2]>) -> DesignResult<PooledTexture> {
+    /// Replays and submits the whole list; `output_size` is the root's size or half of it.
+    pub fn replay(
+        mut self,
+        output_size: [u32; 2],
+        rounding: FigmaRounding,
+    ) -> DesignResult<PooledTexture> {
         let dl = self.dl;
         let mut idx = 0_usize;
         while let Some(cmd) = dl.commands.get(idx) {
@@ -89,14 +94,10 @@ impl<'a, 'd> GpuDisplayListReplayer<'a, 'd> {
             return Err(malformed(idx, "subtree left open at the end of the list"));
         }
         let mut session = self.session;
-        // Before resolving, because an open layer would leave its own frame on top.
+        // Before the root is closed, because an open layer would leave its own frame on top.
         self.layers.finish()?;
-        session.resolve_current_frame()?;
-        // Drops the root's MSAA textures here, so that the downsample can reclaim them.
-        let mut output = session.pop_target_frame()?.resolve_1x;
-        if let Some(size) = downsample_to {
-            output = downsample_2x(&mut session, &output, size)?;
-        }
+        let root = session.pop_target_frame()?;
+        let output = resolve_root(&mut session, root, output_size, rounding)?;
         session.finish()?;
         Ok(output)
     }
@@ -377,7 +378,7 @@ fn replay_once(
     let mut replayer = GpuDisplayListReplayer::new(inputs, dl, target.background)?;
     replayer.session.samples_per_px = scale;
     replayer.session.work.pyramid_large_blurs = attempt == ReplayAttempt::DoublePyramid;
-    replayer.replay((factor == 2).then_some(target.target_size))
+    replayer.replay(target.target_size, target.rounding)
 }
 
 /// Renders into a premultiplied `Rgba8Unorm` texture of the target size, supersampled 2x where the

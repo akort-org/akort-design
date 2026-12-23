@@ -1,4 +1,4 @@
-//! Render pipelines, bind group layouts and fallback bindings for the six WGSL modules.
+//! Render pipelines, bind group layouts and fallback bindings for the seven WGSL modules.
 //!
 //! Depth 0.0 means inside every active clip and 1.0 means outside; stencil is 0 between draws.
 //! `vs_stencil`/`vs_cover` pipelines read [`PosVertex`]; fullscreen ones draw vertices `0..3` bufferless.
@@ -8,6 +8,7 @@ use std::num::NonZeroU64;
 
 use wgpu::{CompareFunction as Compare, StencilOperation as StencilOp};
 
+use super::final_resolve::FinalResolvePipelines;
 use super::pack::{BlurUniform, CompositeUniform, MorphUniform, PaintUniform, PosVertex, Stop};
 use super::shaders;
 use crate::error::{DesignError, DesignResult};
@@ -226,10 +227,10 @@ pub struct GpuPipelines {
     pub shadow_tint_knockout_1x: wgpu::RenderPipeline,
     /// Writes the tinted shadow without blending, for a later advanced blend.
     pub shadow_tint_knockout_replace_1x: wgpu::RenderPipeline,
-    pub downsample_2x_1x: wgpu::RenderPipeline,
     pub resolve_msaa_rgba_1x: wgpu::RenderPipeline,
     pub resolve_msaa_r8_1x: wgpu::RenderPipeline,
     pub present_rgba8_1x: wgpu::RenderPipeline,
+    pub final_resolve: FinalResolvePipelines,
 
     composite_module: wgpu::ShaderModule,
     composite_layout: wgpu::PipelineLayout,
@@ -532,7 +533,6 @@ impl GpuPipelines {
                 "fs_shadow_tint_knockout",
                 COLOR_FORMAT,
             ),
-            downsample_2x_1x: composite_1x("downsample_2x_1x", "fs_downsample_2x", COLOR_FORMAT),
             resolve_msaa_rgba_1x: composite_1x(
                 "resolve_msaa_rgba_1x",
                 "fs_resolve_msaa_rgba",
@@ -544,6 +544,7 @@ impl GpuPipelines {
                 COVERAGE_FORMAT,
             ),
             present_rgba8_1x: composite_1x("present_rgba8_1x", "fs_present", COLOR_FORMAT),
+            final_resolve: FinalResolvePipelines::new(device),
 
             layouts,
             composite_module,
@@ -587,7 +588,7 @@ const ADDITIVE: wgpu::BlendState = {
 };
 
 /// One module, layout and vertex entry point shared by a family of pipelines.
-struct Program<'a> {
+pub(super) struct Program<'a> {
     module: &'a wgpu::ShaderModule,
     layout: &'a wgpu::PipelineLayout,
     vertex: &'static str,
@@ -608,7 +609,7 @@ impl<'a> Program<'a> {
         }
     }
 
-    fn fullscreen(
+    pub(super) fn fullscreen(
         module: &'a wgpu::ShaderModule,
         layout: &'a wgpu::PipelineLayout,
         vertex: &'static str,
@@ -619,7 +620,7 @@ impl<'a> Program<'a> {
         }
     }
 
-    fn pipeline(
+    pub(super) fn pipeline(
         &self,
         device: &wgpu::Device,
         label: &str,
@@ -664,14 +665,14 @@ impl<'a> Program<'a> {
 }
 
 /// Attachment state of one pipeline; the default is an unblended full write.
-struct Target {
+pub(super) struct Target {
     color: wgpu::ColorTargetState,
     samples: u32,
     depth_stencil: Option<wgpu::DepthStencilState>,
 }
 
 impl Target {
-    fn single(format: wgpu::TextureFormat) -> Self {
+    pub(super) fn single(format: wgpu::TextureFormat) -> Self {
         Self {
             color: format.into(),
             samples: 1,
@@ -679,7 +680,7 @@ impl Target {
         }
     }
 
-    fn msaa(format: wgpu::TextureFormat) -> Self {
+    pub(super) fn msaa(format: wgpu::TextureFormat) -> Self {
         Self {
             samples: MSAA_SAMPLES,
             ..Self::single(format)
@@ -759,7 +760,7 @@ fn binding_size(bytes: usize) -> Option<NonZeroU64> {
     NonZeroU64::new(bytes as u64)
 }
 
-fn uniform_type(size: usize, has_dynamic_offset: bool) -> wgpu::BindingType {
+pub(super) fn uniform_type(size: usize, has_dynamic_offset: bool) -> wgpu::BindingType {
     wgpu::BindingType::Buffer {
         ty: wgpu::BufferBindingType::Uniform,
         has_dynamic_offset,
@@ -775,7 +776,10 @@ fn storage_type(element_size: usize) -> wgpu::BindingType {
     }
 }
 
-fn texture_type(sample_type: wgpu::TextureSampleType, multisampled: bool) -> wgpu::BindingType {
+pub(super) fn texture_type(
+    sample_type: wgpu::TextureSampleType,
+    multisampled: bool,
+) -> wgpu::BindingType {
     wgpu::BindingType::Texture {
         sample_type,
         view_dimension: wgpu::TextureViewDimension::D2,
@@ -784,7 +788,7 @@ fn texture_type(sample_type: wgpu::TextureSampleType, multisampled: bool) -> wgp
 }
 
 /// Binds `types` at 0, 1, 2, ...; only uniforms are visible to the vertex stage.
-fn bind_group_layout(
+pub(super) fn bind_group_layout(
     device: &wgpu::Device,
     label: &str,
     types: &[wgpu::BindingType],

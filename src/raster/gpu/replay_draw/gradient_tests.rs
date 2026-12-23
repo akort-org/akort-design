@@ -393,7 +393,7 @@ fn full_frames_of_16384_stops_fit_the_cap_until_they_repeat() {
     session.resolve_current_frame().unwrap();
     let frame = session.pop_target_frame().unwrap();
     session.finish().unwrap();
-    let texture = frame.resolve_1x.texture();
+    let texture = frame.resolved().unwrap().0.texture();
     let (ctx, [width, height]) = (&gpu.ctx, SIZE);
     let vram = ctx.vram_budget();
     let read = readback_texture_rgba_blocking(ctx, vram, &budget, texture, width, height, false);

@@ -2,7 +2,7 @@
 
 use wgpu::BindingResource::{Sampler, TextureView as View};
 
-use super::super::device::{PoolTextureFormat, PooledTexture, TextureKey};
+use super::super::device::{PoolTextureFormat, PooledTexture};
 use super::super::pack::{
     ByteWriter, COMPOSITE_MODE_BOOLEAN_COMBINE, COMPOSITE_MODE_LAYER_LERP,
     COMPOSITE_MODE_SHADOW_TINT_KNOCKOUT, CompositeUniform, MORPH_OP_DILATE, MORPH_OP_ERODE,
@@ -261,24 +261,6 @@ pub(super) fn size_of_texture(texture: &PooledTexture) -> [u32; 2] {
     [key.width, key.height]
 }
 
-/// Shares its usage with a frame's `resolve_1x`, so that the pool can exchange them.
-pub(super) fn acquire_1x(
-    session: &mut GpuReplaySession<'_>,
-    format: PoolTextureFormat,
-    [width, height]: [u32; 2],
-) -> DesignResult<PooledTexture> {
-    use wgpu::TextureUsages as Usage;
-
-    let sampled = Usage::RENDER_ATTACHMENT | Usage::TEXTURE_BINDING;
-    session.acquire_texture(TextureKey {
-        width,
-        height,
-        format,
-        sample_count: 1,
-        usage: sampled | Usage::COPY_SRC | Usage::COPY_DST,
-    })
-}
-
 /// Resolves `region`, which lies in the current frame, and copies it out.
 pub(super) fn copy_region(
     session: &mut GpuReplaySession<'_>,
@@ -295,8 +277,9 @@ pub(super) fn copy_resolved(
 ) -> DesignResult<PooledTexture> {
     let size = region.size();
     session.charge(GpuCost::new(0, texel_count(size)))?;
-    let copy = acquire_1x(session, PoolTextureFormat::Rgba8Unorm, size)?;
-    let resolved = session.current_frame()?.resolve_1x.texture().clone();
+    let copy = session.acquire_1x(PoolTextureFormat::Rgba8Unorm, size)?;
+    let (resolved, _) = session.current_frame()?.resolved()?;
+    let resolved = resolved.texture().clone();
     let [x, y] = region.min.map(|v| v as u32);
     let source = wgpu::TexelCopyTextureInfo {
         origin: wgpu::Origin3d { x, y, z: 0 },
@@ -316,7 +299,7 @@ pub(super) fn duplicate(
 ) -> DesignResult<PooledTexture> {
     let (format, size) = (source.key().format, size_of_texture(source));
     session.charge(GpuCost::new(0, texel_count(size)))?;
-    let copy = acquire_1x(session, format, size)?;
+    let copy = session.acquire_1x(format, size)?;
     let (from, to) = (source.texture(), copy.texture());
     session
         .encoder
@@ -457,7 +440,7 @@ pub(super) fn post_pass_in(
 ) -> DesignResult<PooledTexture> {
     let texels = pass_texels(areas, taps);
     session.charge(GpuCost::new(areas.len() as u64, texels))?;
-    let target = acquire_1x(session, format, size)?;
+    let target = session.acquire_1x(format, size)?;
     let view = view_of(&target);
     let clear = wgpu::Color::TRANSPARENT;
     let mut pass = begin_cleared_pass(&mut session.encoder, &view, clear);
@@ -601,7 +584,7 @@ pub(super) fn inverted_mask(
 ) -> DesignResult<PooledTexture> {
     let (pipes, format) = (session.pipes, PoolTextureFormat::R8Unorm);
     session.charge_post_pass(size[0], size[1], 1)?;
-    let opaque = acquire_1x(session, format, size)?;
+    let opaque = session.acquire_1x(format, size)?;
     let view = view_of(&opaque);
     drop(begin_cleared_pass(
         &mut session.encoder,

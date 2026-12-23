@@ -1,0 +1,16 @@
+#![forbid(unsafe_code)]
+//! The GPU against a literal four-pass reference, byte for byte; choose the adapter with `VK_ICD_FILENAMES`.
+
+#[cfg(feature = "gpu")]
+mod adapter;
+#[cfg(feature = "gpu")]
+mod harness;
+#[cfg(feature = "gpu")]
+mod opaque_edges;
+
+#[cfg(not(feature = "gpu"))]
+#[test]
+fn gpu_exact_needs_the_gpu_feature() {
+    let required = std::env::var("AKORT_REQUIRE_GPU").is_ok_and(|value| value == "1");
+    assert!(!required, "AKORT_REQUIRE_GPU=1 but built without `gpu`");
+}

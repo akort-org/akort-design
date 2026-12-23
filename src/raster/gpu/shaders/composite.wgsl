@@ -1,4 +1,4 @@
-// Layer, mask, Boolean, shadow, downsample and present passes; all colour is premultiplied bytes.
+// Layer, mask, Boolean, shadow, resolve and present passes; all colour is premultiplied bytes.
 // u.params.yz is the integer target-pixel origin of the region texture, and u.size.xy is that texture's extent.
 
 struct CompositeUniform {
@@ -79,7 +79,7 @@ fn opacity() -> f32 {
     return clamp(u.params.x, 0.0, 1.0);
 }
 
-// Rounded mean of four texels, given their sum, with rgb kept <= a (supersample.rs avg4).
+// Rounded mean of four texels, given their sum, with rgb kept <= a.
 fn box_average(sum: vec4<u32>) -> vec4<u32> {
     let avg = (sum + vec4<u32>(2u)) >> vec4<u32>(2u);
     let a = min(avg.a, 255u);
@@ -263,17 +263,7 @@ fn fs_shadow_tint_knockout(@builtin(position) pos: vec4<f32>) -> @location(0) ve
     return vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(a)), a) / 255.0;
 }
 
-// tex_a: 2x supersampled surface, exactly twice the target size.
-@fragment
-fn fs_downsample_2x(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-    let base = target_texel(pos) * 2;
-    return from_bytes(box_average(to_bytes(textureLoad(tex_a, base, 0))
-        + to_bytes(textureLoad(tex_a, base + vec2<i32>(1, 0), 0))
-        + to_bytes(textureLoad(tex_a, base + vec2<i32>(0, 1), 0))
-        + to_bytes(textureLoad(tex_a, base + vec2<i32>(1, 1), 0))));
-}
-
-// tex_c_msaa: 4x target; explicit per-pixel average with the same rounding as fs_downsample_2x.
+// tex_c_msaa: 4x layer or coverage target; explicit rounded average per pixel.
 @fragment
 fn fs_resolve_msaa_rgba(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     return from_bytes(msaa_average(target_texel(pos)));

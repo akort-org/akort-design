@@ -13,7 +13,7 @@ use super::super::readback::{ensure_healthy, gpu_or_skip, readback_texture_rgba_
 use super::super::replay_state::{GpuReplayInputs, GpuReplaySession, fan_cost};
 use super::blur::add_blurred_delta;
 use super::composite::{composite_image, lerp_into_path, overwrite_region};
-use super::passes::{Region, acquire_1x, composite_pass, region_uniform, view_of};
+use super::passes::{Region, composite_pass, region_uniform, view_of};
 use crate::error::DesignError;
 use crate::ir::{BlendMode, CapabilityDiagnostic, ColorRgba, Transform2D};
 use crate::limits::RequestMemoryBudget;
@@ -102,7 +102,7 @@ fn charged(
 
 fn uploaded(session: &mut GpuReplaySession<'_>, pixels: &Pixmap) -> PooledTexture {
     let (width, height) = (pixels.width(), pixels.height());
-    let texture = acquire_1x(session, RGBA8, [width, height]).unwrap();
+    let texture = session.acquire_1x(RGBA8, [width, height]).unwrap();
     let layout = wgpu::TexelCopyBufferLayout {
         offset: 0,
         bytes_per_row: Some(4 * width),
@@ -167,8 +167,8 @@ fn gpu_second_large_pass_through_blur_exceeds_the_texel_cap() {
         return;
     };
     let mut session = rig.session();
-    let layer = acquire_1x(&mut session, RGBA8, [3280, 3280]).unwrap();
-    let snapshot = acquire_1x(&mut session, RGBA8, [3280, 3280]).unwrap();
+    let layer = session.acquire_1x(RGBA8, [3280, 3280]).unwrap();
+    let snapshot = session.acquire_1x(RGBA8, [3280, 3280]).unwrap();
     drop(add_blurred_delta(&mut session, &layer, &snapshot, 24.0, 1.0).unwrap());
     assert_eq!(work(&session), (2, 4_690_662_400));
     match add_blurred_delta(&mut session, &layer, &snapshot, 24.0, 1.0) {
@@ -235,7 +235,7 @@ fn gpu_composites_charge_every_load_of_every_sample() {
     let mut session = rig.session();
     let clear = wgpu::Color::TRANSPARENT;
     session.push_target_frame(FRAME, [0, 0], clear).unwrap();
-    let image = acquire_1x(&mut session, RGBA8, REGION.size()).unwrap();
+    let image = session.acquire_1x(RGBA8, REGION.size()).unwrap();
     let pixels = view_of(&image);
 
     let mut composite = |mode| {
@@ -299,7 +299,9 @@ fn gpu_shadow_tint_charges_the_shape_load_with_and_without_a_shape() {
     };
     let mut session = rig.session();
     let size = REGION.size();
-    let mask = acquire_1x(&mut session, PoolTextureFormat::R8Unorm, size).unwrap();
+    let mask = session
+        .acquire_1x(PoolTextureFormat::R8Unorm, size)
+        .unwrap();
     let mask = view_of(&mask);
     let pipeline = &session.pipes.shadow_tint_knockout_replace_1x;
     for shape in [None, Some(&mask)] {

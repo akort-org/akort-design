@@ -3,15 +3,15 @@ use tiny_skia::{PathBuilder, Pixmap, Rect, Transform};
 use super::super::WASM_VRAM_BUDGET_BYTES;
 use super::super::device::VramReservation;
 use super::super::readback::{ensure_healthy, readback_texture_rgba_blocking};
-use super::super::replay::tests::{
-    MIB, NoAssets, Rig, SIZE, clip, every_variant, fill, list, list_of,
-};
+use super::super::replay::tests::{MIB, NoAssets, Rig, SIZE, clip, fill, list, list_of};
 use super::super::replay::{
     GpuReplayTarget, render_display_list_to_rgba_blocking, render_display_list_to_texture,
 };
 use super::*;
 use crate::error::DesignError;
-use crate::ir::{BooleanOp, ColorRgba, FigmaRounding, MaskKind, StrokeAlign, Transform2D};
+use crate::ir::{
+    BlendMode, BooleanOp, ColorRgba, FigmaRounding, MaskKind, StrokeAlign, Transform2D,
+};
 use crate::limits::RequestMemoryBudget;
 use crate::raster::cpu::{CpuReplayParams, CpuTinySkiaBackend};
 use crate::raster::display_list::{
@@ -146,36 +146,6 @@ fn attempts_step_down_from_2x_exact_over_2x_pyramid_to_1x() {
         assert_eq!(found.code, code);
         assert!(found.message.contains("MAX_GPU_TEXEL_OPS (3 > 2)"));
     }
-}
-
-#[test]
-fn supersampling_is_the_byte_average_of_a_double_size_render() {
-    let Some(mut rig) = Rig::new("supersampling_is_the_byte_average") else {
-        return;
-    };
-    let (dl, [width, height]) = (every_variant(), SIZE);
-    let [scale, x, y] = [1.37, 0.3, 0.7];
-    let mut found = Vec::new();
-    let actual = render(&mut rig, &dl, target([scale, x, y], 2.0, SIZE), &mut found);
-
-    // At an effective scale of 4 nothing is supersampled, so this is the raw 2x pass.
-    let double = target([scale * 2.0, x * 2.0, y * 2.0], 4.0, SIZE.map(|v| v * 2));
-    let double = render(&mut rig, &dl, double, &mut found);
-    let row = 2 * width as usize;
-    let mut expected = Vec::new();
-    for (py, px) in (0..height as usize).flat_map(|y| (0..width as usize).map(move |x| (y, x))) {
-        let channel = |c: usize| {
-            let at = |dx, dy| u16::from(double[4 * ((2 * py + dy) * row + 2 * px + dx) + c]);
-            ((at(0, 0) + at(1, 0) + at(0, 1) + at(1, 1) + 2) >> 2) as u8
-        };
-        let alpha = channel(3);
-        expected.extend([0, 1, 2].map(|c| channel(c).min(alpha)));
-        expected.push(alpha);
-    }
-    assert_eq!(actual, expected);
-    let plain = target([scale, x, y], PLAIN_SCALE, SIZE);
-    assert_ne!(actual, render(&mut rig, &dl, plain, &mut found));
-    assert!(found.is_empty(), "{found:?}");
 }
 
 /// Premultiplied pixels of a plain CPU replay at `scale` times [`SIZE`].

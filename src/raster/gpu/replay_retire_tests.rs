@@ -128,7 +128,7 @@ fn gpu_an_image_upload_does_not_retire_textures_of_the_open_commands() {
     let submissions = session.ctx.submissions();
     assert_eq!((submissions.submitted(), submissions.retired()), (1, 1));
     session.pool.trim();
-    assert_eq!(session.pool.idle_count(), 3);
+    assert_eq!(session.pool.idle_count(), 2);
     session.flush_and_wait().unwrap();
     session.pool.trim();
     assert_eq!(session.pool.idle_count(), 0);
@@ -146,7 +146,7 @@ fn gpu_textures_returned_after_the_last_submission_need_only_a_wait() {
     let frame = session.pop_target_frame().unwrap();
     session.finish().unwrap();
     drop(frame);
-    assert_eq!(rig.pool.idle_count(), 3);
+    assert_eq!(rig.pool.idle_count(), 2);
     wait_for_submission(&rig.ctx, None).unwrap();
     rig.pool.trim();
     assert_eq!((rig.pool.idle_count(), rig.charged()), (0, (0, 0)));

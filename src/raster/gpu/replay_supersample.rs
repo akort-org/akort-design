@@ -1,12 +1,9 @@
-//! 2x supersampling of a whole replay: when it runs, and the pass that averages it back down.
+//! 2x supersampling of a whole replay: when it runs and how it steps down.
 
 use super::EXACT_BLUR_SIGMA;
-use super::device::{PoolTextureFormat, PooledTexture, TextureKey};
-use super::pack::{COMPOSITE_MODE_PRESENT, CompositeUniform};
+use super::device::{PoolTextureFormat, TextureKey};
 use super::pipelines::MSAA_SAMPLES;
-use super::replay_state::{GpuReplaySession, UploadKind};
-use crate::error::DesignResult;
-use crate::ir::{BlendMode, CapabilityDiagnostic};
+use crate::ir::CapabilityDiagnostic;
 use crate::raster::display_list::{DisplayList, PaintCmd};
 use crate::raster::effects::clamp_effect_sigma;
 
@@ -149,86 +146,6 @@ pub(super) fn out_of_memory_diagnostic(reason: &str) -> CapabilityDiagnostic {
         node_id: None,
         message: format!("2x supersampling failed ({reason}); falling back to 1x rendering"),
     }
-}
-
-/// Averages 2x2 pixels of `source` into a `size` texture with the CPU's byte rounding.
-pub(super) fn downsample_2x(
-    session: &mut GpuReplaySession<'_>,
-    source: &PooledTexture,
-    size: [u32; 2],
-) -> DesignResult<PooledTexture> {
-    let [width, height] = size;
-    session.charge_post_pass(width, height, 4)?;
-    let output = session.acquire_texture(TextureKey {
-        width,
-        height,
-        ..source.key()
-    })?;
-    let dst_size = size.map(|side| side as f32);
-    let uniform = CompositeUniform {
-        color: [0.0; 4],
-        opacity: 1.0,
-        offset: [0.0; 2],
-        src_size: dst_size.map(|side| side * 2.0),
-        dst_size,
-        mode: COMPOSITE_MODE_PRESENT,
-        blend_mode: BlendMode::Normal,
-        flags: 0,
-    };
-    let kind = UploadKind::Uniform;
-    let align = session.default_alignment(kind);
-    let params = session.upload_records(kind, align, CompositeUniform::SIZE, |writer| {
-        uniform.write(writer)
-    })?;
-
-    let pipes = session.pipes;
-    let view = |target: &PooledTexture| target.texture().create_view(&Default::default());
-    let (source_view, output_view) = (view(source), view(&output));
-    let bind = |layout, resources: &[wgpu::BindingResource<'_>]| {
-        let entries: Vec<_> = (0..)
-            .zip(resources)
-            .map(|(binding, resource)| wgpu::BindGroupEntry {
-                binding,
-                resource: resource.clone(),
-            })
-            .collect();
-        let device = &session.ctx.device;
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("downsample-2x"),
-            layout,
-            entries: &entries,
-        })
-    };
-    let params = bind(&pipes.layouts.composite_bg0_bgl, &[params.binding()]);
-    let inputs = bind(
-        &pipes.layouts.composite_bg1_bgl,
-        &[
-            wgpu::BindingResource::TextureView(&source_view),
-            wgpu::BindingResource::TextureView(&pipes.dummies.dummy_rgba_1x),
-            wgpu::BindingResource::TextureView(&pipes.dummies.dummy_msaa_4x_rgba),
-            wgpu::BindingResource::Sampler(&pipes.linear_clamp_sampler),
-        ],
-    );
-    let encoder = &mut session.encoder;
-    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-        label: Some("downsample-2x"),
-        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-            view: &output_view,
-            depth_slice: None,
-            resolve_target: None,
-            ops: wgpu::Operations {
-                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                store: wgpu::StoreOp::Store,
-            },
-        })],
-        ..Default::default()
-    });
-    pass.set_pipeline(&pipes.downsample_2x_1x);
-    pass.set_bind_group(0, &params, &[]);
-    pass.set_bind_group(1, &inputs, &[]);
-    pass.draw(0..3, 0..1);
-    drop(pass);
-    Ok(output)
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

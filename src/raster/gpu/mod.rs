@@ -1,4 +1,5 @@
 pub mod device;
+mod final_resolve;
 pub mod flatten;
 pub mod images;
 mod layer_bounds;

@@ -18,13 +18,14 @@ use crate::error::DesignResult;
 use crate::ir::{BlendMode, ImageFilters, Transform2D};
 use crate::limits::RequestMemoryBudget;
 
-const MODULES: [(&str, &str); 6] = [
+const MODULES: [(&str, &str); 7] = [
     ("stencil.wgsl", STENCIL_WGSL),
     ("paint.wgsl", PAINT_WGSL),
     ("blend.wgsl", BLEND_WGSL),
     ("blur.wgsl", BLUR_WGSL),
     ("morph.wgsl", MORPH_WGSL),
     ("composite.wgsl", COMPOSITE_WGSL),
+    ("resolve.wgsl", RESOLVE_WGSL),
 ];
 
 const SIZE: u32 = 16;

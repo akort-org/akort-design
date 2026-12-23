@@ -10,7 +10,7 @@ use super::super::replay::{
 };
 use super::super::replay_state::GpuReplayInputs;
 use super::cells::{MAX_SAMPLE_CELLS, MAX_SAMPLE_LEAVES};
-use super::passes::{HoleSpread, acquire_1x, inner_shadow_region};
+use super::passes::{HoleSpread, inner_shadow_region};
 use super::*;
 use crate::ir::{BooleanOp, CapabilityDiagnostic, FigmaRounding};
 use crate::limits::RequestMemoryBudget;
@@ -94,7 +94,7 @@ impl Rig {
         })?;
         session.work = GpuWorkTracker::with_caps(100, cap);
         let (width, height) = (source.width(), source.height());
-        let texture = acquire_1x(&mut session, RGBA8, [width, height])?;
+        let texture = session.acquire_1x(RGBA8, [width, height])?;
         let layout = wgpu::TexelCopyBufferLayout {
             offset: 0,
             bytes_per_row: Some(4 * width),

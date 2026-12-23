@@ -164,7 +164,7 @@ fn pop_layer_frame(session: &mut GpuReplaySession<'_>) -> DesignResult<(PooledTe
     let ([x, y], [width, height]) = (child.origin.map(i64::from), child.size.map(i64::from));
     let min = [x - px, y - py];
     let max = [min[0] + width, min[1] + height];
-    Ok((child.resolve_1x, Region { min, max }))
+    Ok((child.into_resolved()?, Region { min, max }))
 }
 
 /// Returns `false`, with nothing opened, when the layer is off-canvas; the dispatcher then jumps past its pop.
@@ -265,7 +265,8 @@ fn lerp_layer_over_backdrop(
 ) -> DesignResult<()> {
     let (pipes, frame) = (session.pipes, session.current_frame()?);
     let target = frame.size;
-    let (resolved, msaa) = (frame.resolve_view.clone(), frame.color_view.clone());
+    let (_, resolved) = frame.resolved()?;
+    let (resolved, msaa) = (resolved.clone(), frame.color_view.clone());
     let mode = COMPOSITE_MODE_LAYER_LERP;
     let uniform = CompositeUniform {
         opacity,

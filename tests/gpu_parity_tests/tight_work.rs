@@ -325,8 +325,8 @@ fn layers_over_a_tight_region_show_the_bytes_of_layers_over_the_canvas() {
     }
 }
 
-/// A design-system board: two cards full of small sections, chips, labels, shadows and faded rows.
-fn board(size: [f32; 2], sections: usize) -> DisplayList {
+/// A design-system board: `cards` stacked cards, and on them small sections, chips, labels, shadows and faded rows.
+fn board(size: [f32; 2], cards: usize, sections: usize) -> DisplayList {
     let budget = RequestMemoryBudget::default();
     let mut builder = DisplayListBuilder::new([0.0; 4], None, budget).unwrap();
     let [width, height] = size;
@@ -364,7 +364,8 @@ fn board(size: [f32; 2], sections: usize) -> DisplayList {
     };
     let (paper, ink) = ([0.95, 0.95, 0.97, 1.0], [0.2, 0.2, 0.4, 1.0]);
     let identity = Transform2D::identity();
-    let mut commands = vec![shadow(card, 0.0, 0.0, 60.0), fill(card, paper)];
+    let layered = [shadow(card, 0.0, 0.0, 60.0), fill(card, paper)];
+    let mut commands: Vec<_> = std::iter::repeat_n(layered, cards).flatten().collect();
     for row in 0..sections {
         let y = 50.0 + 88.0 * (row % 12) as f32;
         commands.push(clip(card, false, identity));
@@ -403,15 +404,23 @@ fn a_board_of_many_small_effects_stays_at_2x() {
         return;
     }
     let size = [1720, 1240];
+    // The exact shadows of all four cards leave too little for the rest, so only they are approximated.
+    let approximated = &["GpuSupersamplePyramidRetry", "GpuBlurApproximation"][..];
     // Half as many sections again must fit too, so the cap is not merely grazed.
-    for sections in [8, 12] {
-        let dl = board(size.map(|side| side as f32), sections);
+    for (cards, sections, expected) in [
+        (1, 8, &[][..]),
+        (1, 12, &[]),
+        (4, 32, approximated),
+        (4, 48, approximated),
+    ] {
+        let dl = board(size.map(|side| side as f32), cards, sections);
         let (image, found) = render_list(&dl, size, 1.0).unwrap();
         assert!(image.pixels.iter().any(|byte| *byte > 0));
         let codes = found.iter().map(|d| d.code.as_str());
         let codes: Vec<_> = codes.filter(|code| *code != "GpuSoftwareAdapter").collect();
-        // The exact shadow of the whole card leaves too little for the rest, so only it is approximated.
-        let expected = ["GpuSupersamplePyramidRetry", "GpuBlurApproximation"];
-        assert_eq!(codes, expected, "{sections} sections: {found:?}");
+        assert_eq!(
+            codes, expected,
+            "{cards} cards, {sections} sections: {found:?}"
+        );
     }
 }

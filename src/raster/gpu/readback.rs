@@ -117,6 +117,10 @@ pub(super) fn wait_for_submission(
     ctx: &GpuContext,
     submission: Option<wgpu::SubmissionIndex>,
 ) -> DesignResult<()> {
+    // wgpu can panic when it polls a lost device; dropping the context releases what is in flight.
+    if ctx.device_lost_reason().is_some() {
+        return ensure_healthy(ctx);
+    }
     let waited = ctx.device.poll(wgpu::PollType::Wait {
         submission_index: submission,
         timeout: Some(GPU_WAIT_TIMEOUT),
@@ -273,7 +277,7 @@ pub async fn readback_texture_rgba_async(
         StagingCharge::reserve_host(budget, &layout)?,
         vram.try_reserve(layout.staging_bytes)?,
     ));
-    let staging = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+    let staging = ctx.memory().create_buffer(&wgpu::BufferDescriptor {
         label: Some("akort-readback-staging"),
         size: layout.staging_bytes,
         usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,

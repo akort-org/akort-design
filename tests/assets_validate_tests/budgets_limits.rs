@@ -702,20 +702,20 @@ fn load_single_asset_reserves_read_to_end_capacity_and_compacts_buffer() {
 }
 
 #[test]
-fn caller_image_edge_above_hard_cap_still_enforces_8192_ceiling() {
-    let png_8193 = crafted_png_header(8_193, 1);
+fn caller_image_edge_above_hard_cap_still_enforces_16384_ceiling() {
+    let png_16385 = crafted_png_header(16_385, 1);
     let high_edge_limits = DesignLimits {
-        max_image_edge: 16_384,
+        max_image_edge: 32_768,
         ..strict_asset_limits()
     };
-    let ceiling_err = verify_image_bytes(&png_8193, None, &high_edge_limits)
-        .expect_err("caller max_image_edge above 8192 must still enforce hard cap");
+    let ceiling_err = verify_image_bytes(&png_16385, None, &high_edge_limits)
+        .expect_err("caller max_image_edge above 16384 must still enforce hard cap");
     assert!(matches!(
         ceiling_err,
         DesignError::LimitExceeded {
             limit: "max_image_edge",
-            actual: 8_193,
-            max: 8_192,
+            actual: 16_385,
+            max: 16_384,
         }
     ));
 
@@ -725,7 +725,7 @@ fn caller_image_edge_above_hard_cap_still_enforces_8192_ceiling() {
         ..strict_asset_limits()
     };
     let low_err = verify_image_bytes(&png_65, None, &low_edge_limits)
-        .expect_err("caller max_image_edge below 8192 must still be enforced");
+        .expect_err("caller max_image_edge below 16384 must still be enforced");
     assert!(matches!(
         low_err,
         DesignError::LimitExceeded {
@@ -763,29 +763,29 @@ fn validate_document_and_assets_clamp_to_hard_ceilings() {
     ));
 
     let over_hard_image_limits = DesignLimits {
-        max_image_edge: 16_384,
-        max_image_decoded_bytes: 64 * 1024 * 1024,
+        max_image_edge: 32_768,
+        max_image_decoded_bytes: 512 * 1024 * 1024,
         ..DesignLimits::large_file()
     };
-    let png_8193 = crafted_png_header(8_193, 1);
+    let png_16385 = crafted_png_header(16_385, 1);
     // Interlaced, because an oversized non-interlaced PNG is reduced instead of rejected.
-    let mut bomb_png = crafted_png_header(4_096, 4_096);
+    let mut bomb_png = crafted_png_header(8_192, 8_192);
     bomb_png[28] = 1;
     let crc = crc32fast::hash(&bomb_png[12..29]);
     bomb_png[29..33].copy_from_slice(&crc.to_be_bytes());
     let cases = [
         (
             "img.edge",
-            &png_8193,
+            &png_16385,
             "max_image_edge",
-            8_193_u64,
+            16_385_u64,
             u64::from(HARD_MAX_IMAGE_EDGE),
         ),
         (
             "img.bomb",
             &bomb_png,
             "max_image_decoded_bytes",
-            67_108_864_u64,
+            268_435_456_u64,
             HARD_MAX_IMAGE_DECODED_BYTES as u64,
         ),
     ];

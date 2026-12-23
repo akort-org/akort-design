@@ -156,17 +156,17 @@ fn assert_internal<T>(result: DesignResult<T>) {
 }
 
 #[test]
-fn rebuilding_256_clips_at_2560x1600_is_rejected_before_any_charge() {
+fn rebuilding_512_clips_at_2560x1600_is_rejected_before_any_charge() {
     let size = [2560, 1600];
     let empty = flat(&PathData::empty(), size);
     let full = [FrameArea::full(size)];
-    let clips = std::iter::repeat_n((&*empty, &full[..]), 256);
+    let clips = std::iter::repeat_n((&*empty, &full[..]), 512);
     let cost = clip_sync_cost(&full, clips, size);
-    assert_eq!(cost, GpuCost::new(257, 4_210_688_000));
+    assert_eq!(cost, GpuCost::new(513, 8_404_992_000));
     let mut tracker = GpuWorkTracker::default();
     match tracker.charge(cost.draws, cost.texels) {
         Err(DesignError::LimitExceeded { limit, actual, .. }) => {
-            assert_eq!((limit, actual), ("MAX_GPU_TEXEL_OPS", 4_210_688_000));
+            assert_eq!((limit, actual), ("MAX_GPU_TEXEL_OPS", 8_404_992_000));
         }
         other => panic!("expected LimitExceeded, got {other:?}"),
     }

@@ -40,7 +40,7 @@ const ALIGNS: [StrokeAlign; 3] = [
 
 /// Large target of the work cap tests, which never render it on the CPU.
 const CANVAS: [u32; 2] = [2560, 1600];
-const NESTED_CLIPS: usize = 256;
+const NESTED_CLIPS: usize = 512;
 
 fn unit(bytes: [u8; 4]) -> [f32; 4] {
     bytes.map(|byte| f32::from(byte) / 255.0)
@@ -763,7 +763,7 @@ fn blurs_up_to_sigma_24_are_exact() {
 
 #[test]
 fn a_blur_over_the_cap_is_approximated_and_reported() {
-    const SIZE: [u32; 2] = [2048, 1024];
+    const SIZE: [u32; 2] = [4096, 2048];
     const EFF_SCALE: f32 = 4.0;
     if !require_gpu_or_skip("a_blur_over_the_cap_is_approximated_and_reported") {
         return;
@@ -800,14 +800,14 @@ fn a_blur_over_the_cap_is_approximated_and_reported() {
             fill(0, WHITE),
             PaintCmd::PopIsolatedLayer,
         ];
-        let dl = list(&[rect_path(&[[512.0, 256.0, 1024.0, 512.0]])], commands);
+        let dl = list(&[rect_path(&[[1024.0, 512.0, 2048.0, 1024.0]])], commands);
         let (image, found) = render_list(&dl, SIZE, EFF_SCALE).unwrap();
         let reported = found.iter().any(|d| d.code == "GpuBlurApproximation");
         assert_eq!(reported, approximated, "sigma {sigma}: {found:?}");
 
-        // The shape is over 2.6 sigma wide on each side of its centre, and an edge blurs to one half.
+        // The shape is over 5.3 sigma wide on each side of its centre, and an edge blurs to one half.
         let alpha = |x, y| pixel_at(&image, x, y)[3];
-        let (centre, edge, corner) = (alpha(1024, 512), alpha(512, 512), alpha(0, 0));
+        let (centre, edge, corner) = (alpha(2048, 1024), alpha(1024, 1024), alpha(0, 0));
         assert!(centre >= 245, "sigma {sigma}: centre {centre}");
         assert!(edge.abs_diff(127) <= 8, "sigma {sigma}: edge {edge}");
         assert!(corner <= 2, "sigma {sigma}: corner {corner}");

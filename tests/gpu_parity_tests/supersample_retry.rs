@@ -15,6 +15,8 @@ const SIZE: [u32; 2] = [1024, 512];
 /// Blur radii at scale 1, which are also the sigmas in pixels of the 2x frame.
 const LARGE: f32 = 60.0;
 const SMALL: f32 = 24.0;
+/// Layers that each listed radius stands for, because one layer is little work beside the cap.
+const STACK: usize = 4;
 /// Upper bound of what a layer costs per pixel besides its blur.
 const LAYER_OVERHEAD: u64 = 64;
 
@@ -22,7 +24,7 @@ const APPROXIMATED: &str = "GpuBlurApproximation";
 const RETRY: &str = "GpuSupersamplePyramidRetry";
 const FALLBACK: &str = "GpuSupersampleFallback";
 
-/// One full-frame layer per radius, each blurring the same white rectangle.
+/// [`STACK`] full-frame layers per radius, each blurring the same white rectangle.
 fn blurred_layers(radii: &[f32]) -> DisplayList {
     let budget = RequestMemoryBudget::default();
     let mut builder = DisplayListBuilder::new([0.0; 4], None, budget).unwrap();
@@ -30,7 +32,7 @@ fn blurred_layers(radii: &[f32]) -> DisplayList {
     builder
         .push_tiny_skia_path(&PathBuilder::from_rect(rect))
         .unwrap();
-    for &radius in radii {
+    for &radius in radii.iter().flat_map(|radius| [radius; STACK]) {
         for command in [
             PaintCmd::PushIsolatedLayer {
                 opacity: 1.0,
@@ -56,16 +58,16 @@ fn blurred_layers(radii: &[f32]) -> DisplayList {
     builder.finish()
 }
 
-/// Texel reads of the two exact passes of a blur in a frame `factor` times [`SIZE`].
+/// Texel reads of the two exact passes of all [`STACK`] blurs in a frame `factor` times [`SIZE`].
 fn exact_cost(radius: f32, factor: u32) -> u64 {
     let pixels = u64::from(SIZE[0] * factor) * u64::from(SIZE[1] * factor);
     let sigma = radius * factor as f32 * 0.5;
-    2 * pixels * (2 * (sigma * 3.0).ceil() as u64 + 1)
+    STACK as u64 * 2 * pixels * (2 * (sigma * 3.0).ceil() as u64 + 1)
 }
 
-fn overhead(layers: usize, factor: u32) -> u64 {
+fn overhead(stacks: usize, factor: u32) -> u64 {
     let pixels = u64::from(SIZE[0] * factor) * u64::from(SIZE[1] * factor);
-    LAYER_OVERHEAD * pixels * layers as u64
+    LAYER_OVERHEAD * pixels * (stacks * STACK) as u64
 }
 
 fn render(radii: &[f32]) -> (RgbaImage, Vec<CapabilityDiagnostic>) {
@@ -146,12 +148,12 @@ fn a_frame_without_a_smaller_attempt_fails_at_the_cap() {
     }
     // Above scale 2 nothing is supersampled, and these radii give sigma 24, which is never approximated.
     let scale = 4.0;
-    let layers = 40;
-    let radii = vec![SMALL * 2.0 / scale; layers];
-    assert!(exact_cost(SMALL * 2.0, 1) * layers as u64 > MAX_GPU_TEXEL_OPS);
+    let stacks = 40;
+    let radii = vec![SMALL * 2.0 / scale; stacks];
+    assert!(exact_cost(SMALL * 2.0, 1) * stacks as u64 > MAX_GPU_TEXEL_OPS);
     let failed = render_list(&blurred_layers(&radii), SIZE, scale);
     let Err(DesignError::LimitExceeded { limit, actual, max }) = failed else {
-        panic!("{layers} blurred layers did not hit a limit");
+        panic!("{stacks} stacks of blurred layers did not hit a limit");
     };
     assert_eq!((limit, max), ("MAX_GPU_TEXEL_OPS", MAX_GPU_TEXEL_OPS));
     assert!(actual > max, "{actual}");

@@ -33,7 +33,7 @@ use inventory::{
     canonical_extension, is_ascii_sha256_hex, parse_asset_filename, strip_supported_extension,
 };
 
-/// Target cap for decoded RGBA image bytes, matching `crate::limits::MAX_IMAGE_DECODED_BYTES` (16 MiB).
+/// Target cap for decoded RGBA image bytes, matching `crate::limits::MAX_IMAGE_DECODED_BYTES` (128 MiB).
 pub const RECOMMENDED_MAX_IMAGE_DECODED_BYTES: usize = MAX_IMAGE_DECODED_BYTES;
 
 pub(super) const ALLOWED_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp"];

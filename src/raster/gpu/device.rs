@@ -8,20 +8,116 @@ use super::WASM_VRAM_BUDGET_BYTES;
 pub use super::texture_pool::{PoolTextureFormat, PooledTexture, TextureKey, TexturePool};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::CapabilityDiagnostic;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::limits::{MAX_IMAGE_EDGE, MAX_RENDER_EDGE};
 
 pub(super) const VRAM_LIMIT: &str = "MAX_GPU_VRAM_BYTES";
 const BUFFER_LIMIT: &str = "MAX_GPU_BUFFER_BYTES";
 
 type MessageSlot = Arc<Mutex<Option<String>>>;
+type ErrorSlot = Arc<Mutex<Option<UncapturedError>>>;
+
+#[derive(Debug)]
+struct UncapturedError {
+    message: String,
+    out_of_memory: bool,
+}
+
+impl From<wgpu::Error> for UncapturedError {
+    fn from(error: wgpu::Error) -> Self {
+        Self {
+            message: describe_gpu_error(&error),
+            out_of_memory: matches!(error, wgpu::Error::OutOfMemory { .. }),
+        }
+    }
+}
+
+/// Creates every texture and buffer of a context; one the adapter refuses comes back invalid, and the refusal becomes the context's uncaptured error.
+#[derive(Debug, Clone)]
+pub(super) struct DeviceMemory {
+    device: wgpu::Device,
+    #[cfg(test)]
+    pub(super) simulated: SimulatedMemory,
+}
+
+impl DeviceMemory {
+    pub(super) fn create_buffer(&self, desc: &wgpu::BufferDescriptor<'_>) -> wgpu::Buffer {
+        #[cfg(test)]
+        if self.simulated.refuses(desc.size) {
+            let usage = wgpu::BufferUsages::empty();
+            let invalid = wgpu::BufferDescriptor {
+                usage,
+                ..desc.clone()
+            };
+            return self.device.create_buffer(&invalid);
+        }
+        self.device.create_buffer(desc)
+    }
+
+    pub(super) fn create_texture(&self, label: &str, key: TextureKey) -> wgpu::Texture {
+        let usage = key.usage;
+        #[cfg(test)]
+        let usage = if self.simulated.refuses(key.byte_size().unwrap()) {
+            wgpu::TextureUsages::empty()
+        } else {
+            usage
+        };
+        self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width: key.width,
+                height: key.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: key.sample_count,
+            dimension: wgpu::TextureDimension::D2,
+            format: key.format.to_wgpu(),
+            usage,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        })
+    }
+}
+
+/// Reports what wgpu reports for a full adapter, without filling the real one; clones share one setting.
+#[cfg(test)]
+#[derive(Debug, Clone)]
+pub(super) struct SimulatedMemory {
+    largest: Arc<AtomicU64>,
+    errors: ErrorSlot,
+}
+
+#[cfg(test)]
+impl SimulatedMemory {
+    fn new(errors: ErrorSlot) -> Self {
+        let largest = Arc::new(AtomicU64::new(u64::MAX));
+        Self { largest, errors }
+    }
+
+    /// Every later allocation of more than `bytes` fails.
+    pub(super) fn refuse_above(&self, bytes: u64) {
+        self.largest.store(bytes, Ordering::Release);
+    }
+
+    fn refuses(&self, bytes: u64) -> bool {
+        let refused = bytes > self.largest.load(Ordering::Acquire);
+        if refused {
+            let source = "simulated".into();
+            record_first(&self.errors, wgpu::Error::OutOfMemory { source }.into());
+        }
+        refused
+    }
+}
 
 pub(super) fn lock_recovering<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn record_first(slot: &Mutex<Option<String>>, message: String) {
+fn record_first<T>(slot: &Mutex<Option<T>>, value: T) {
     let mut guard = lock_recovering(slot);
     if guard.is_none() {
-        *guard = Some(message);
+        *guard = Some(value);
     }
 }
 
@@ -44,6 +140,21 @@ fn software_adapter_diag(info: &wgpu::AdapterInfo) -> Option<CapabilityDiagnosti
             info.name, info.backend
         ),
     })
+}
+
+/// WebGPU's defaults, with textures as long as the largest frame or image; a smaller adapter gets its own limit, over which textures are `MAX_GPU_TEXTURE_DIMENSION` errors.
+#[cfg(not(target_arch = "wasm32"))]
+fn required_limits(adapter: &wgpu::Limits) -> wgpu::Limits {
+    let wanted = MAX_RENDER_EDGE.max(MAX_IMAGE_EDGE);
+    wgpu::Limits {
+        max_texture_dimension_2d: adapter.max_texture_dimension_2d.min(wanted),
+        ..wgpu::Limits::default()
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn required_limits(_adapter: &wgpu::Limits) -> wgpu::Limits {
+    wgpu::Limits::default()
 }
 
 /// Never dropped, because the Vulkan loader can crash while threads create and destroy instances.
@@ -79,7 +190,8 @@ pub struct GpuContext {
     pub adapter_info: wgpu::AdapterInfo,
     pub limits: wgpu::Limits,
     device_lost: MessageSlot,
-    uncaptured_error: MessageSlot,
+    uncaptured_error: ErrorSlot,
+    memory: DeviceMemory,
     vram_budget: GpuVramBudget,
     submissions: SubmissionTracker,
 }
@@ -123,7 +235,7 @@ impl GpuContext {
         let adapter_info = adapter.get_info();
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
-                required_limits: wgpu::Limits::default(),
+                required_limits: required_limits(&adapter.limits()),
                 ..Default::default()
             })
             .await
@@ -134,10 +246,10 @@ impl GpuContext {
                 ))
             })?;
 
-        let uncaptured_error = MessageSlot::default();
+        let uncaptured_error = ErrorSlot::default();
         let error_slot = Arc::clone(&uncaptured_error);
         device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
-            record_first(&error_slot, describe_gpu_error(&error));
+            record_first(&error_slot, error.into());
         }));
 
         let device_lost = MessageSlot::default();
@@ -147,6 +259,11 @@ impl GpuContext {
         });
 
         let limits = device.limits();
+        let memory = DeviceMemory {
+            device: device.clone(),
+            #[cfg(test)]
+            simulated: SimulatedMemory::new(Arc::clone(&uncaptured_error)),
+        };
         Ok(Self {
             instance,
             adapter,
@@ -156,6 +273,7 @@ impl GpuContext {
             limits,
             device_lost,
             uncaptured_error,
+            memory,
             vram_budget: GpuVramBudget::for_platform(),
             submissions: SubmissionTracker::default(),
         })
@@ -177,7 +295,23 @@ impl GpuContext {
 
     /// First error no error scope captured; this is a bug or OOM report, not a device loss.
     pub fn first_uncaptured_error(&self) -> Option<String> {
-        lock_recovering(&self.uncaptured_error).clone()
+        let first = lock_recovering(&self.uncaptured_error);
+        first.as_ref().map(|error| error.message.clone())
+    }
+
+    /// Forgets a refused allocation, which leaves the device usable, and returns its message; the caller must drop every texture and buffer created since.
+    pub(super) fn take_out_of_memory(&self) -> Option<String> {
+        if self.device_lost_reason().is_some() {
+            return None;
+        }
+        let mut first = lock_recovering(&self.uncaptured_error);
+        first
+            .take_if(|error| error.out_of_memory)
+            .map(|error| error.message)
+    }
+
+    pub(super) fn memory(&self) -> &DeviceMemory {
+        &self.memory
     }
 
     pub fn vram_budget(&self) -> &GpuVramBudget {
@@ -206,7 +340,7 @@ impl GpuContext {
         let reservation =
             reserve_buffer(&self.vram_budget, desc.size, self.limits.max_buffer_size)?;
         Ok(BudgetedBuffer {
-            buffer: self.device.create_buffer(desc),
+            buffer: self.memory.create_buffer(desc),
             reservation,
         })
     }
@@ -510,6 +644,68 @@ pub(super) mod tests {
         record_first(&slot, "first".to_owned());
         record_first(&slot, "second".to_owned());
         assert_eq!(lock_recovering(&slot).as_deref(), Some("first"));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn devices_get_the_adapters_texture_edge_up_to_the_largest_frame() {
+        let of = |max_texture_dimension_2d| wgpu::Limits {
+            max_texture_dimension_2d,
+            ..wgpu::Limits::default()
+        };
+        for (adapter, expected) in [
+            (4096, 4096),
+            (8192, 8192),
+            (16_384, 16_384),
+            (32_768, 16_384),
+        ] {
+            assert_eq!(required_limits(&of(adapter)), of(expected));
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_lost_device_is_reported_without_polling_it() {
+        use super::super::readback::{gpu_or_skip, wait_for_submission};
+
+        let Some(ctx) = gpu_or_skip("a_lost_device_is_reported_without_polling_it") else {
+            return;
+        };
+        ctx.submit([]);
+        record_first(&ctx.device_lost, "gone".to_owned());
+        record_first(&ctx.uncaptured_error, out_of_memory());
+        let error = wait_for_submission(&ctx, None).unwrap_err().to_string();
+        assert!(error.contains("GPU device lost: gone"), "{error}");
+        // Callbacks run only inside wgpu calls, so a poll would have retired the submission.
+        assert_eq!(ctx.submissions().retired(), 0);
+        assert_eq!(ctx.take_out_of_memory(), None, "a lost device cannot retry");
+    }
+
+    fn out_of_memory() -> UncapturedError {
+        let source = "full".into();
+        wgpu::Error::OutOfMemory { source }.into()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn only_a_first_error_about_memory_is_forgotten() {
+        let Some(ctx) = super::super::readback::gpu_or_skip("only_a_first_error_about_memory")
+        else {
+            return;
+        };
+        let invalid = || UncapturedError {
+            message: "invalid".to_owned(),
+            out_of_memory: false,
+        };
+        record_first(&ctx.uncaptured_error, out_of_memory());
+        record_first(&ctx.uncaptured_error, invalid());
+        let reason = Some("GPU out of memory: full".to_owned());
+        assert_eq!(ctx.take_out_of_memory(), reason);
+        assert_eq!(ctx.first_uncaptured_error(), None);
+        record_first(&ctx.uncaptured_error, invalid());
+        record_first(&ctx.uncaptured_error, out_of_memory());
+        assert_eq!(ctx.take_out_of_memory(), None);
+        assert_eq!(ctx.first_uncaptured_error().as_deref(), Some("invalid"));
     }
 
     #[test]

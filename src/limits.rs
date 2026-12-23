@@ -20,15 +20,15 @@ pub const MAX_NODES: usize = 5_000;
 pub const MAX_ARTBOARDS: usize = 64;
 pub const MAX_PROJECT_FILES: usize = 256;
 pub const MAX_PROJECT_TOTAL_BYTES: usize = 32 * 1024 * 1024;
-pub const MAX_IMAGE_EDGE: u32 = 8_192;
+pub const MAX_IMAGE_EDGE: u32 = 16_384;
 pub const MAX_IMAGE_ENCODED_BYTES: usize = 16 * 1024 * 1024;
-pub const MAX_IMAGE_DECODED_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_IMAGE_DECODED_BYTES: usize = 128 * 1024 * 1024;
 pub const MAX_POLYGON_SIDES: u32 = 1_024;
 pub const MAX_EXPANDED_INSTANCES: usize = 10_000;
 pub const MAX_INSTANCE_DEPTH: usize = 32;
-pub const MAX_RENDER_EDGE: u32 = 4_096;
-pub const MAX_RENDER_PIXELS: u64 = 4_194_304;
-pub const MAX_PEAK_REQUEST_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_RENDER_EDGE: u32 = 16_384;
+pub const MAX_RENDER_PIXELS: u64 = 33_554_432;
+pub const MAX_PEAK_REQUEST_BYTES: usize = 512 * 1024 * 1024;
 pub const MAX_OVERLAP_CHECKS: usize = 100_000;
 pub const MAX_OVERLAP_REPORTS: usize = 500;
 pub const DEFAULT_MAX_MATRIX: usize = 16;
@@ -52,13 +52,13 @@ pub const HARD_MAX_NODES: usize = 100_000;
 pub const HARD_MAX_ARTBOARDS: usize = 2_048;
 pub const HARD_MAX_PROJECT_FILES: usize = 4_096;
 pub const HARD_MAX_PROJECT_TOTAL_BYTES: usize = 256 * 1024 * 1024;
-pub const HARD_MAX_IMAGE_EDGE: u32 = 8_192;
-pub const HARD_MAX_IMAGE_DECODED_BYTES: usize = 16 * 1024 * 1024;
+pub const HARD_MAX_IMAGE_EDGE: u32 = 16_384;
+pub const HARD_MAX_IMAGE_DECODED_BYTES: usize = 128 * 1024 * 1024;
 pub const HARD_MAX_EXPANDED_INSTANCES: usize = 200_000;
 pub const HARD_MAX_INSTANCE_DEPTH: usize = 64;
-pub const HARD_MAX_RENDER_EDGE: u32 = 4_096;
-pub const HARD_MAX_RENDER_PIXELS: u64 = 4_194_304;
-pub const HARD_MAX_PEAK_REQUEST_BYTES: usize = 64 * 1024 * 1024;
+pub const HARD_MAX_RENDER_EDGE: u32 = 16_384;
+pub const HARD_MAX_RENDER_PIXELS: u64 = 33_554_432;
+pub const HARD_MAX_PEAK_REQUEST_BYTES: usize = 512 * 1024 * 1024;
 pub const HARD_MAX_OVERLAP_CHECKS: usize = 500_000;
 pub const HARD_MAX_OVERLAP_REPORTS: usize = 2_000;
 pub const HARD_MAX_DEFAULT_MAX_MATRIX: usize = 256;
@@ -168,13 +168,13 @@ impl DesignLimits {
             max_artboards: 512,
             max_project_files: 2_048,
             max_project_total_bytes: 128 * 1024 * 1024,
-            max_image_edge: 8_192,
-            max_image_decoded_bytes: 16 * 1024 * 1024,
+            max_image_edge: HARD_MAX_IMAGE_EDGE,
+            max_image_decoded_bytes: HARD_MAX_IMAGE_DECODED_BYTES,
             max_expanded_instances: 100_000,
             max_instance_depth: 64,
-            max_render_edge: 4_096,
-            max_render_pixels: 4_194_304,
-            max_peak_request_bytes: 64 * 1024 * 1024,
+            max_render_edge: HARD_MAX_RENDER_EDGE,
+            max_render_pixels: HARD_MAX_RENDER_PIXELS,
+            max_peak_request_bytes: HARD_MAX_PEAK_REQUEST_BYTES,
             max_overlap_checks: 250_000,
             max_overlap_reports: 1_000,
             default_max_matrix: 16,
@@ -397,7 +397,7 @@ struct RequestMemoryBudgetInner {
     peak_bytes: AtomicUsize,
 }
 
-/// Shared, thread-safe RAII memory budget enforcing `MAX_PEAK_REQUEST_BYTES` (64 MiB) across
+/// Shared, thread-safe RAII memory budget enforcing `MAX_PEAK_REQUEST_BYTES` (512 MiB) across
 /// assets, Kiwi decode/encode, text shaping, rasterization, and pixel diff within one request.
 #[derive(Debug, Clone)]
 pub struct RequestMemoryBudget {

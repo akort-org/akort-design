@@ -26,6 +26,8 @@ use tempfile::TempDir;
 use crate::common::write_workspace_file;
 
 const MIB: usize = 1024 * 1024;
+/// Streaming must hold a 64 MiB peak even though `MAX_PEAK_REQUEST_BYTES` allows more.
+const PEAK_CEILING_BYTES: usize = 64 * MIB;
 const CHUNK: usize = 64 * 1024;
 const PROJECTS_ENV: &str = "AKORT_STREAM_BUILD_PROJECTS";
 
@@ -121,15 +123,15 @@ fn assert_no_temp_files(root: &Path) {
 
 fn assert_within_peak(stage: &str, budget: &RequestMemoryBudget) {
     assert!(
-        budget.peak_bytes() <= MAX_PEAK_REQUEST_BYTES,
-        "{stage}: peak {} exceeds {MAX_PEAK_REQUEST_BYTES}",
+        budget.peak_bytes() <= PEAK_CEILING_BYTES,
+        "{stage}: peak {} exceeds {PEAK_CEILING_BYTES}",
         budget.peak_bytes()
     );
 }
 
-/// Compiles under a fresh default budget and checks the artifact against the file on disk.
+/// Compiles under a fresh 64 MiB budget and checks the artifact against the file on disk.
 fn compile_checked(engine: &DesignEngine, root: &Path, file: &str) -> CompiledFigArtifact {
-    let budget = RequestMemoryBudget::default();
+    let budget = RequestMemoryBudget::new(PEAK_CEILING_BYTES);
     let artifact = engine
         .compile_to_fig_with_budget(file, None, None, &budget)
         .expect("compile");
@@ -190,7 +192,7 @@ fn fig_over_64_mib_builds_under_peak_budget_and_reimports_every_image() {
         .fs()
         .open_section(&artifact.path)
         .expect("open fig section");
-    let budget = RequestMemoryBudget::default();
+    let budget = RequestMemoryBudget::new(PEAK_CEILING_BYTES);
     let (doc, assets) = import_fig_source_with_budget_and_limits(
         FigImportSource::File(&section),
         &budget,
@@ -251,7 +253,7 @@ fn corrupt_asset_fails_compile_and_leaves_no_fig_or_temp_file() {
     write_image_design(dir.path(), "bad.akdesign", &images);
     let engine = DesignEngine::new(dir.path()).expect("engine");
 
-    let budget = RequestMemoryBudget::default();
+    let budget = RequestMemoryBudget::new(PEAK_CEILING_BYTES);
     let result: DesignResult<CompiledFigArtifact> =
         engine.compile_to_fig_with_budget("bad.akdesign", None, None, &budget);
     let err = result.expect_err("content does not match the asset hash");
@@ -380,7 +382,7 @@ fn umcode_scale_sidecar_loads_and_compiles_under_peak_budget() {
     write_workspace_file(work.path(), &rel, &raw);
     drop(raw);
 
-    let budget = RequestMemoryBudget::default();
+    let budget = RequestMemoryBudget::new(PEAK_CEILING_BYTES);
     let (loaded, _, byte_len) =
         load_preservation_sidecar_with_budget(engine.fs(), &rel, Some(&budget))
             .expect("load enlarged sidecar")
@@ -500,7 +502,7 @@ fn measure_project(source: &Path) {
 
     let sidecar = single_file_sidecar_path(&file);
     if dir.path().join(&sidecar).exists() {
-        let budget = RequestMemoryBudget::default();
+        let budget = RequestMemoryBudget::new(PEAK_CEILING_BYTES);
         let (loaded, _, byte_len) = load_preservation_sidecar_with_budget_and_limits(
             engine.fs(),
             &sidecar,
@@ -520,7 +522,7 @@ fn measure_project(source: &Path) {
 
     let mut cold = None;
     for (stage, expect_hit) in [("compile cold", false), ("compile warm", true)] {
-        let budget = RequestMemoryBudget::default();
+        let budget = RequestMemoryBudget::new(PEAK_CEILING_BYTES);
         let artifact = engine
             .compile_to_fig_with_budget(&file, None, None, &budget)
             .expect(stage);
@@ -540,7 +542,7 @@ fn measure_project(source: &Path) {
                 .fs()
                 .open_section(&artifact.path)
                 .expect("open fig section");
-            let budget = RequestMemoryBudget::default();
+            let budget = RequestMemoryBudget::new(PEAK_CEILING_BYTES);
             let imported = import_fig_source_with_budget_and_limits(
                 FigImportSource::File(&section),
                 &budget,

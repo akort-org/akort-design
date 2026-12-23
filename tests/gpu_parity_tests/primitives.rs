@@ -15,13 +15,10 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 
 use crate::{
-    ALIGNED, ANTIALIASED, Bounds, Scene, THIN, assert_parity, filled, has_diag, node, pixel_at,
-    require_gpu_or_skip, solid,
+    ALIGNED, ANTIALIASED, Bounds, PLAIN_1X, Scene, THIN, assert_parity, filled, has_diag, node,
+    pixel_at, require_gpu_or_skip, solid,
 };
 
-/// Plain 1x has 4 samples, so one edge is off by up to a quarter pixel, and tiny-skia's chords of a
-/// curve lie up to another quarter pixel off the outline that the GPU follows exactly.
-const PLAIN_1X: Bounds = Bounds { flat: 3, edge: 128 };
 const WHITE: [u8; 4] = [255; 4];
 const INK: [f32; 4] = [0.0, 0.2, 0.8, 1.0];
 const INK_PX: [u8; 4] = [0, 51, 204, 255];

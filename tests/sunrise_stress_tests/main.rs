@@ -13,17 +13,18 @@ use akort_design::ir::{
 };
 use akort_design::kiwi::{compile_fig_with_budget_and_limits, import_fig_with_budget_and_limits};
 use akort_design::lang::{AkDesignFormatter, parse_source_with_limits};
-use akort_design::limits::{DesignLimits, MAX_PEAK_REQUEST_BYTES, RequestMemoryBudget};
+use akort_design::limits::DesignLimits;
 use akort_design::parity::compare_png_bytes_with_budget;
 use akort_design::traits::DesignFormatter as _;
 use tempfile::TempDir;
 
 use crate::goldens::assert_notes_figma_ground_truth;
 use crate::harness::{
-    CliErrOut, ORACLE_C_MAX_DIFF, ORACLE_C_MIN_SSIM, PINNED, RenderMeta, SunriseTools,
-    assert_oracle_a_all, assert_zero_rgba, changed_rgba_pngs, count_fig_files, orig_refs,
-    parity_target, pstr, read_valid_png, require_sunrise_fig, run_akort_ok, run_akort_raw,
-    run_akort_render, sha256_file, single_rt,
+    CliErrOut, ORACLE_C_MAX_DIFF, ORACLE_C_MIN_SSIM, PINNED, RenderMeta,
+    SUNRISE_PEAK_CEILING_BYTES, SunriseTools, assert_oracle_a_all, assert_zero_rgba,
+    changed_rgba_pngs, count_fig_files, orig_refs, parity_target, pstr, read_valid_png,
+    require_sunrise_fig, run_akort_ok, run_akort_raw, run_akort_render, sha256_file, single_rt,
+    sunrise_budget,
 };
 
 const BASELINE_AKDESIGN_SHA256: &str =
@@ -32,17 +33,17 @@ const BASELINE_REBUILT_FIG_SHA256: &str =
     "414c5d157f618c6bf428cff8cb2cbbcebc2172ed143cfc5fab2d1169da00b1ea";
 
 #[test]
-fn sunrise_default_64mib_budget_import_and_compile() {
+fn sunrise_64mib_budget_import_and_compile() {
     let Some(orig) = require_sunrise_fig() else {
         return;
     };
     let bytes = fs::read(&orig).expect("read orig.fig");
     let limits = DesignLimits::large_file();
 
-    let ib = RequestMemoryBudget::default();
-    assert_eq!(ib.limit_bytes(), MAX_PEAK_REQUEST_BYTES);
+    let ib = sunrise_budget();
+    assert_eq!(ib.limit_bytes(), SUNRISE_PEAK_CEILING_BYTES);
     let (doc, assets) = import_fig_with_budget_and_limits(&bytes, &ib, &limits).expect("import");
-    assert!(ib.peak_bytes() > 0 && ib.peak_bytes() <= MAX_PEAK_REQUEST_BYTES);
+    assert!(ib.peak_bytes() > 0 && ib.peak_bytes() <= SUNRISE_PEAK_CEILING_BYTES);
     assert!(doc.nodes.len() > 5_000, "nodes={}", doc.nodes.len());
 
     let pres = doc.preserved.as_deref().expect("preserved");
@@ -58,12 +59,12 @@ fn sunrise_default_64mib_budget_import_and_compile() {
             .all(|b| b.is_ascii_hexdigit())
     );
 
-    let cb = RequestMemoryBudget::default();
-    assert_eq!(cb.limit_bytes(), MAX_PEAK_REQUEST_BYTES);
+    let cb = sunrise_budget();
+    assert_eq!(cb.limit_bytes(), SUNRISE_PEAK_CEILING_BYTES);
     let fig =
         compile_fig_with_budget_and_limits(&doc, &assets, None, &cb, &limits).expect("compile");
     assert!(!fig.is_empty());
-    assert!(cb.peak_bytes() > 0 && cb.peak_bytes() <= MAX_PEAK_REQUEST_BYTES);
+    assert!(cb.peak_bytes() > 0 && cb.peak_bytes() <= SUNRISE_PEAK_CEILING_BYTES);
     assert_eq!(cb.current_bytes(), 0, "compile leaked live bytes");
     eprintln!(
         "SUNRISE_MEM import_peak={} ({:.2} MiB) compile_peak={} ({:.2} MiB) limit={} nodes={} slices={} blobs={}",
@@ -71,7 +72,7 @@ fn sunrise_default_64mib_budget_import_and_compile() {
         ib.peak_bytes() as f64 / (1024.0 * 1024.0),
         cb.peak_bytes(),
         cb.peak_bytes() as f64 / (1024.0 * 1024.0),
-        MAX_PEAK_REQUEST_BYTES,
+        SUNRISE_PEAK_CEILING_BYTES,
         doc.nodes.len(),
         slices,
         pres.blob_count()
@@ -235,7 +236,7 @@ fn sunrise_cover_edit_selective_invalidation_and_oracle_c() {
             "sunrise.akdesign".to_owned(),
             t.1,
         );
-        let mem = RequestMemoryBudget::default();
+        let mem = sunrise_budget();
         let rep = compare_png_bytes_with_budget(&rust_png, &skia_png, &pt, false, &mem)
             .unwrap_or_else(|e| panic!("Oracle C `{}`: {e}", pt.name));
         let d = rep.diff.as_ref().expect("PixelDiffReport");

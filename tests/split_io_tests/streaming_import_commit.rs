@@ -34,6 +34,7 @@ use tempfile::TempDir;
 use crate::common::{MockFormatter, build_rich_document, plan_to_split_project};
 
 const MIB: u64 = 1024 * 1024;
+const MEMORY_CEILING: usize = 64 * MIB as usize;
 const BLOCK: usize = 64 * 1024;
 const COMMIT_BUFFER: usize = 64 * 1024;
 const PNG_MAGIC: [u8; 8] = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
@@ -428,7 +429,7 @@ fn sidecar_bytes_are_charged_until_the_guard_drops() {
     let formatter = MockFormatter::new();
     let limits = DesignLimits::default();
     let no_digests = BTreeMap::new();
-    let roomy = RequestMemoryBudget::default();
+    let roomy = RequestMemoryBudget::new(MEMORY_CEILING);
     let split = split_import_with_budget(&doc, &assets, &no_digests, &formatter, &limits, &roomy)
         .expect("split import");
     let (project, digests) = plan_to_split_project(&split.plan, assets.clone());
@@ -463,7 +464,7 @@ fn sidecar_bytes_are_charged_until_the_guard_drops() {
     ];
 
     for (index, (sidecar_path, plan)) in planners.iter().enumerate() {
-        let budget = RequestMemoryBudget::default();
+        let budget = RequestMemoryBudget::new(MEMORY_CEILING);
         let held = budget.try_reserve(1_000).expect("earlier reservation");
         let budgeted = plan(&budget).expect("plan");
         let sidecar = budgeted
@@ -487,7 +488,7 @@ fn sidecar_bytes_are_charged_until_the_guard_drops() {
         drop(budgeted);
         assert_eq!(budget.current_bytes(), held.bytes(), "planner {index}");
 
-        let measured = RequestMemoryBudget::default();
+        let measured = RequestMemoryBudget::new(MEMORY_CEILING);
         plan(&measured).expect("measure peak");
         let peak = measured.peak_bytes();
         plan(&RequestMemoryBudget::new(peak)).expect("a budget equal to the peak is enough");
@@ -497,7 +498,7 @@ fn sidecar_bytes_are_charged_until_the_guard_drops() {
     }
 
     let preserved = doc.preserved.as_deref().expect("preserved data");
-    let budget = RequestMemoryBudget::default();
+    let budget = RequestMemoryBudget::new(MEMORY_CEILING);
     let (bytes, reservation) =
         serialize_fig_envelope_sidecar(preserved, &doc, &budget).expect("sidecar");
     assert!(reservation.bytes() >= bytes.len());
@@ -581,7 +582,7 @@ fn bad_streams_fail_before_activation_and_a_good_commit_follows() {
 
     let dir = TempDir::new().expect("tempdir");
     let tx = TxManager::new(dir.path()).expect("tx manager");
-    let budget = RequestMemoryBudget::default();
+    let budget = RequestMemoryBudget::new(MEMORY_CEILING);
     for (index, (expected, planned_sha, source)) in cases.into_iter().enumerate() {
         let plan = plan_of(vec![
             PlannedFileWrite {
@@ -629,7 +630,7 @@ fn crashed_streamed_commit_recovers_and_can_be_repeated() {
     ] {
         let dir = TempDir::new().expect("tempdir");
         let tx = TxManager::new(dir.path()).expect("tx manager");
-        let budget = RequestMemoryBudget::default();
+        let budget = RequestMemoryBudget::new(MEMORY_CEILING);
         let target = dir.path().join(&rel_path);
         tx.commit_edit_plan_with_hooks_and_budget(
             &plan,
@@ -679,7 +680,7 @@ fn fig_with_over_128_mib_of_images_imports_under_a_64_mib_budget() {
 
     // Images stream from the archive, so the default limits admit it.
     let limits = DesignLimits::default();
-    let budget = RequestMemoryBudget::new(64 * MIB as usize);
+    let budget = RequestMemoryBudget::new(MEMORY_CEILING);
     let section = FileSection::open_external(&fig_path).expect("open fig");
     let (doc, assets) =
         import_fig_source_with_budget_and_limits(FigImportSource::File(&section), &budget, &limits)
@@ -782,7 +783,7 @@ fn oversized_images_are_checked_while_planning() {
             &BTreeMap::new(),
             &MockFormatter::new(),
             &DesignLimits::default(),
-            &RequestMemoryBudget::default(),
+            &RequestMemoryBudget::new(MEMORY_CEILING),
         )
     };
     let png_store = || {
@@ -830,13 +831,13 @@ fn workspace_images_count_toward_files_but_not_total_bytes() {
             &BTreeMap::new(),
             &MockFormatter::new(),
             limits,
-            &RequestMemoryBudget::default(),
+            &RequestMemoryBudget::new(MEMORY_CEILING),
         )
     };
     let commit = |plan: &EditPlan, limits: &DesignLimits| {
         let dir = TempDir::new().expect("tempdir");
         let tx = TxManager::new(dir.path()).expect("tx manager");
-        let budget = RequestMemoryBudget::default();
+        let budget = RequestMemoryBudget::new(MEMORY_CEILING);
         let result = tx.commit_edit_plan_with_budget(plan, limits, None, &budget);
         if result.is_ok() {
             assert_plan_on_disk(dir.path(), plan);

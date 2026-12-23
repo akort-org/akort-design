@@ -28,20 +28,20 @@ fn image_limits_roundtrip_and_sha_mismatch() {
         RECOMMENDED_MAX_IMAGE_DECODED_BYTES
     );
 
-    let wide_png = crafted_png_header(9_000, 1);
-    let err = verify_image_bytes(&wide_png, None, &limits).expect_err("9000px width must fail");
+    let wide_png = crafted_png_header(17_000, 1);
+    let err = verify_image_bytes(&wide_png, None, &limits).expect_err("17000px width must fail");
     assert!(matches!(
         err,
         DesignError::LimitExceeded {
             limit: "max_image_edge",
-            actual: 9_000,
+            actual: 17_000,
             ..
         }
     ));
 
-    let bomb_png = crafted_png_header(4_096, 4_096);
+    let bomb_png = crafted_png_header(8_192, 8_192);
     let err = verify_image_bytes(&bomb_png, None, &limits)
-        .expect_err("4096x4096 fits after a 2x reduction but the header-only file is truncated");
+        .expect_err("8192x8192 fits after a 2x reduction but the header-only file is truncated");
     assert!(matches!(err, DesignError::Validation(_)), "{err}");
 
     let dir = tempfile::tempdir().expect("tempdir");
@@ -94,15 +94,15 @@ fn image_limits_roundtrip_and_sha_mismatch() {
 #[test]
 fn oversized_images_that_cannot_be_reduced_are_still_rejected() {
     let limits = strict_asset_limits();
-    let mut adam7 = crafted_png_header(4_096, 4_096);
+    let mut adam7 = crafted_png_header(8_192, 8_192);
     adam7[28] = 1;
     let crc = crc32fast::hash(&adam7[12..29]);
     adam7[29..33].copy_from_slice(&crc.to_be_bytes());
 
     let bombs = [
         ("adam7 png", adam7),
-        ("jpeg", crafted_progressive_jpeg_header(4_096, 4_096)),
-        ("webp", crafted_vp8x_alpha_webp_header(4_096, 4_096, true)),
+        ("jpeg", crafted_progressive_jpeg_header(8_192, 8_192)),
+        ("webp", crafted_vp8x_alpha_webp_header(8_192, 8_192, true)),
     ];
     for (name, bytes) in bombs {
         let err = verify_image_bytes(&bytes, None, &limits).expect_err(name);
@@ -111,22 +111,22 @@ fn oversized_images_that_cannot_be_reduced_are_still_rejected() {
                 err,
                 DesignError::LimitExceeded {
                     limit: "max_image_decoded_bytes",
-                    actual: 67_108_864,
-                    max: 16_777_216,
+                    actual: 268_435_456,
+                    max: 134_217_728,
                 }
             ),
             "{name}: {err}"
         );
     }
 
-    let err = verify_image_bytes(&crafted_png_header(8_193, 8_193), None, &limits)
-        .expect_err("an edge over 8192 must fail even when a reduction would fit");
+    let err = verify_image_bytes(&crafted_png_header(16_385, 16_385), None, &limits)
+        .expect_err("an edge over 16384 must fail even when a reduction would fit");
     assert!(matches!(
         err,
         DesignError::LimitExceeded {
             limit: "max_image_edge",
-            actual: 8_193,
-            max: 8_192,
+            actual: 16_385,
+            max: 16_384,
         }
     ));
 

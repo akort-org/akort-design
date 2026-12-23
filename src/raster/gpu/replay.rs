@@ -9,7 +9,8 @@ use super::replay_draw::{self, BooleanStroke, DrawPaint, DrawState, PathStroke};
 use super::replay_effects::{self, IsolatedLayer, LayerStack, MaskGroup, PassThroughLayer, Shadow};
 use super::replay_state::{GpuReplayInputs, GpuReplaySession};
 use super::replay_supersample::{
-    ReplayAttempt, SupersamplePlan, downsample_2x, plan_supersample, step_down_diagnostic,
+    ReplayAttempt, SupersamplePlan, downsample_2x, out_of_memory_diagnostic, plan_supersample,
+    step_down_diagnostic,
 };
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{CapabilityDiagnostic, ColorRgba, Transform2D};
@@ -381,7 +382,8 @@ fn replay_once(
 /// Renders into a premultiplied `Rgba8Unorm` texture of the target size, supersampled 2x where the
 /// CPU would be, and adds the recorded and the replay diagnostics without duplicates.
 ///
-/// A 2x frame over the texel cap is retried at 2x with pyramid blurs, and only then at 1x.
+/// A 2x frame over the texel cap is retried at 2x with pyramid blurs, and only then at 1x; one the
+/// adapter has no memory for is retried at 1x.
 pub async fn render_display_list_to_texture_async(
     mut resources: GpuReplayResources<'_>,
     dl: &DisplayList,
@@ -408,21 +410,27 @@ pub async fn render_display_list_to_texture_async(
     };
     let kept = diagnostics.len();
     loop {
-        match replay_once(&mut resources, dl, target, attempt, diagnostics) {
-            Err(DesignError::LimitExceeded { limit, actual, max })
-                if attempt != ReplayAttempt::Single =>
-            {
-                // Only what describes the frame that is finally returned may stay.
-                diagnostics.truncate(kept);
-                // Submissions in flight still hold host budget and VRAM that the retry needs.
-                wait_for_submitted_work_async(ctx).await?;
-                resources.pool.trim();
-                attempt = attempt.after_limit(limit, dl, target.eff_scale);
-                let stepped = step_down_diagnostic(attempt, limit, actual, max);
-                push_diagnostic_dedup_into(diagnostics, stepped);
-            }
+        let failed = match replay_once(&mut resources, dl, target, attempt, diagnostics) {
+            Err(error) if attempt != ReplayAttempt::Single => error,
             result => return result,
-        }
+        };
+        // Comes first, because a refused allocation can also surface as whatever failed after it.
+        let stepped = if let Some(reason) = ctx.take_out_of_memory() {
+            attempt = ReplayAttempt::Single;
+            *resources.images = GpuImageCache::new(ctx);
+            out_of_memory_diagnostic(&reason)
+        } else if let DesignError::LimitExceeded { limit, actual, max } = failed {
+            attempt = attempt.after_limit(limit, dl, target.eff_scale);
+            step_down_diagnostic(attempt, limit, actual, max)
+        } else {
+            return Err(failed);
+        };
+        // Only what describes the frame that is finally returned may stay.
+        diagnostics.truncate(kept);
+        // Submissions in flight still hold host budget and VRAM that the retry needs.
+        wait_for_submitted_work_async(ctx).await?;
+        resources.pool.trim();
+        push_diagnostic_dedup_into(diagnostics, stepped);
     }
 }
 
@@ -534,6 +542,16 @@ pub(super) mod tests {
                 budget: RequestMemoryBudget::new(8 * MIB),
                 ctx,
             })
+        }
+
+        /// Stands in for an adapter whose textures end at `max` pixels.
+        pub(in crate::raster::gpu) fn limit_texture_edge(&mut self, max: u32) {
+            self.ctx.limits.max_texture_dimension_2d = max;
+            self.pool = TexturePool::new(&self.ctx);
+        }
+
+        pub(in crate::raster::gpu) fn forget_images(&mut self) {
+            self.images = GpuImageCache::new(&self.ctx);
         }
 
         pub(in crate::raster::gpu) fn resources(&mut self) -> GpuReplayResources<'_> {

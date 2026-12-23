@@ -179,13 +179,9 @@ fn moontekno_sized_png_is_halved_within_a_small_budget() {
     let png = encode_rgba8((4_096, 2_296), &pixels);
     drop(pixels);
 
-    let budget = RequestMemoryBudget::default();
-    let decoded = decode_png_stream(
-        AssetStream::from_slice(&png),
-        &strict_asset_limits(),
-        &budget,
-    )
-    .expect("4096x2296 must decode at half size");
+    let budget = RequestMemoryBudget::new(64 * MIB);
+    let decoded = decode_png_stream(AssetStream::from_slice(&png), &capped(16 * MIB), &budget)
+        .expect("4096x2296 must decode at half size");
     assert_eq!((decoded.width, decoded.height), (2_048, 1_148));
     assert_eq!(decoded.pixels.len(), 9_404_416);
     assert!(
@@ -366,7 +362,7 @@ fn encoded_size_over_the_cap_streams_within_a_budget_below_it() {
     let png = encode_rgba8((2_200, 2_000), &noise(2_200 * 2_000 * 4));
     assert!(png.len() > MAX_IMAGE_ENCODED_BYTES, "{}", png.len());
     let sha256 = hex::encode(Sha256::digest(&png));
-    let limits = strict_asset_limits();
+    let limits = capped(16 * MIB);
     let budget = RequestMemoryBudget::new(8 * MIB);
     let short_reads = || AssetStream {
         byte_len: png.len() as u64,
@@ -508,14 +504,14 @@ fn interlaced_png_is_rejected_explicitly() {
         bytes[29..33].copy_from_slice(&crc.to_be_bytes());
         bytes
     };
-    let oversized = adam7(4_096);
+    let oversized = adam7(8_192);
     for err in both_errors("oversized adam7", || AssetStream::from_slice(&oversized)) {
         assert!(matches!(
             err,
             DesignError::LimitExceeded {
                 limit: "MAX_IMAGE_DECODED_BYTES",
-                actual: 67_108_864,
-                max: 16_777_216,
+                actual: 268_435_456,
+                max: 134_217_728,
             }
         ));
     }

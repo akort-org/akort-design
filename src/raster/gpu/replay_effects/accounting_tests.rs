@@ -169,19 +169,19 @@ fn gpu_second_large_pass_through_blur_exceeds_the_texel_cap() {
         return;
     };
     let mut session = rig.session();
-    let layer = acquire_1x(&mut session, RGBA8, [1640, 1640]).unwrap();
-    let snapshot = acquire_1x(&mut session, RGBA8, [1640, 1640]).unwrap();
+    let layer = acquire_1x(&mut session, RGBA8, [3280, 3280]).unwrap();
+    let snapshot = acquire_1x(&mut session, RGBA8, [3280, 3280]).unwrap();
     drop(add_blurred_delta(&mut session, &layer, &snapshot, 24.0, 1.0).unwrap());
-    assert_eq!(work(&session), (2, 1_172_665_600));
+    assert_eq!(work(&session), (2, 4_690_662_400));
     match add_blurred_delta(&mut session, &layer, &snapshot, 24.0, 1.0) {
         Err(DesignError::LimitExceeded { limit, actual, max }) => {
             assert_eq!(limit, "MAX_GPU_TEXEL_OPS");
-            assert_eq!((actual, max), (2_345_331_200, 2_000_000_000));
+            assert_eq!((actual, max), (9_381_324_800, 8_000_000_000));
         }
         other => panic!("expected a rejected blur, got {other:?}"),
     }
     // Only the horizontal pass of the second blur was charged, so the vertical one was never encoded.
-    assert_eq!(work(&session), (3, 1_952_649_600));
+    assert_eq!(work(&session), (3, 7_810_598_400));
     // Dropped unsubmitted, so the GPU never runs this work.
     drop(session);
     ensure_healthy(&rig.ctx).unwrap();

@@ -24,6 +24,7 @@ use akort_design::limits::{
 };
 
 const MIB: u64 = 1024 * 1024;
+const MEMORY_CEILING: usize = 64 * MIB as usize;
 const CHUNK: usize = 64 * 1024;
 const PNG_SIGNATURE: [u8; 8] = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
 const IMAGE_A: &str = "images/00112233445566778899aabbccddeeff00112233";
@@ -359,7 +360,7 @@ fn import_file(
 fn import_default(path: &Path) -> DesignResult<(AkDesignDocument, AssetStore)> {
     import_file(
         path,
-        &RequestMemoryBudget::default(),
+        &RequestMemoryBudget::new(MEMORY_CEILING),
         &DesignLimits::default(),
     )
 }
@@ -410,7 +411,7 @@ fn assert_lazy_image(assets: &AssetStore, body: &Body) {
 }
 
 #[test]
-fn fig_over_64_mib_imports_with_lazy_image_under_default_budget() {
+fn fig_over_64_mib_imports_with_lazy_image_under_64_mib_budget() {
     let dir = TempDir::new().expect("tempdir");
     let image = Body::Pattern(70 * MIB + 123);
     let path = write_fig(
@@ -424,7 +425,7 @@ fn fig_over_64_mib_imports_with_lazy_image_under_default_budget() {
     );
     assert!(fs::metadata(&path).expect("metadata").len() > 64 * MIB);
 
-    let budget = RequestMemoryBudget::default();
+    let budget = RequestMemoryBudget::new(MEMORY_CEILING);
     let (doc, assets) =
         import_file(&path, &budget, &DesignLimits::default()).expect("import big fig");
     assert!(doc.nodes.values().any(|n| n.name == "StreamedRect"));
@@ -611,7 +612,7 @@ fn container_cap_and_in_memory_input_cap_are_enforced() {
             max_fig_container_bytes: Some(cap),
             ..DesignLimits::default()
         };
-        import_file(&path, &RequestMemoryBudget::default(), &limits)
+        import_file(&path, &RequestMemoryBudget::new(MEMORY_CEILING), &limits)
     };
     import_with_cap(len).expect("a cap equal to the file size passes");
     let Err(err) = import_with_cap(len - 1) else {
@@ -631,7 +632,7 @@ fn container_cap_and_in_memory_input_cap_are_enforced() {
 
     let oversized = vec![0_u8; MAX_FIG_INPUT_BYTES + 1];
     assert!(matches!(
-        import_fig_with_budget(&oversized, &RequestMemoryBudget::default()),
+        import_fig_with_budget(&oversized, &RequestMemoryBudget::new(MEMORY_CEILING)),
         Err(DesignError::LimitExceeded {
             limit: "MAX_FIG_INPUT_BYTES",
             ..

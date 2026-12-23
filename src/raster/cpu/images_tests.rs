@@ -10,6 +10,7 @@ use self::assets::{OneAsset, Served, failing_assets, oversized_png, small_jpeg, 
 /// Image assets and the ways a store can serve them, shared with the GPU backend's tests.
 pub(crate) mod assets {
     use std::io::{self, Cursor, Read};
+    use std::sync::OnceLock;
 
     use image::{DynamicImage, GrayImage, ImageFormat, Luma, Rgb, RgbImage, Rgba, RgbaImage};
 
@@ -78,10 +79,15 @@ pub(crate) mod assets {
         encode(image, ImageFormat::Jpeg)
     }
 
-    /// 4096x2296 pixels with a black left half and a white right half; decodes at half size.
+    /// 8192x4592 pixels with a black left half and a white right half; decodes at half size.
     pub(crate) fn oversized_png() -> Vec<u8> {
-        let image = GrayImage::from_fn(4096, 2296, |x, _| Luma([if x < 2048 { 0 } else { 255 }]));
-        encode(image, ImageFormat::Png)
+        static PNG: OnceLock<Vec<u8>> = OnceLock::new();
+        let encoded = PNG.get_or_init(|| {
+            let half = |x| Luma([if x < 4096 { 0 } else { 255 }]);
+            let image = GrayImage::from_fn(8192, 4592, |x, _| half(x));
+            encode(image, ImageFormat::Png)
+        });
+        encoded.clone()
     }
 
     /// Streams that fail on the first read, midway, and only at the end.
@@ -186,7 +192,7 @@ fn oversized_png_is_reduced_reported_per_node_and_tiled_at_its_source_size() {
         assets.served = served;
         let (result, diagnostics) = render(&assets, (32, 8), |b| {
             for node_id in ["n1", "n2", "n1"] {
-                let tile = (ImageScaleMode::Tile, 1.0 / 256.0);
+                let tile = (ImageScaleMode::Tile, 1.0 / 512.0);
                 image_fill(b, ["asset", node_id], [32.0, 8.0], tile);
             }
         });
@@ -210,7 +216,7 @@ fn reduced_images_are_charged_exactly_and_evicted_under_budget_pressure() {
         served: Served::Lazily,
     };
     // Room for one reduced bitmap and the scratch of its decoder, but not for two bitmaps.
-    let budget = RequestMemoryBudget::new(16 * 1024 * 1024);
+    let budget = RequestMemoryBudget::new(64 * 1024 * 1024);
     let mut backend = CpuTinySkiaBackend::new(&assets, budget.clone());
     for (hash, node_id) in [("asset-a", "n1"), ("asset-b", "n2")] {
         backend.ensure_image_decoded(hash, node_id).unwrap();
@@ -218,11 +224,11 @@ fn reduced_images_are_charged_exactly_and_evicted_under_budget_pressure() {
         let cached = &backend.decoded_images[hash];
         assert_eq!(
             (cached.pixmap.width(), cached.pixmap.height()),
-            (2048, 1148)
+            (4096, 2296)
         );
-        assert_eq!(cached.reservation.bytes(), 2048 * 1148 * 4);
-        assert_eq!(backend.decoded_images_total_bytes, 2048 * 1148 * 4);
-        assert_eq!(budget.current_bytes(), 2048 * 1148 * 4);
+        assert_eq!(cached.reservation.bytes(), 4096 * 2296 * 4);
+        assert_eq!(backend.decoded_images_total_bytes, 4096 * 2296 * 4);
+        assert_eq!(budget.current_bytes(), 4096 * 2296 * 4);
     }
     assert_eq!(backend.diagnostics.len(), 2);
     drop(backend);
@@ -231,8 +237,11 @@ fn reduced_images_are_charged_exactly_and_evicted_under_budget_pressure() {
 
 #[test]
 fn png_with_an_oversized_native_format_renders_at_full_size() {
+    const SIDE: u32 = 4200;
+    const PIXELS: usize = (SIDE * SIDE) as usize;
+    const { assert!(PIXELS * 4 <= MAX_IMAGE_DECODED_BYTES && PIXELS * 8 > MAX_IMAGE_DECODED_BYTES) };
     let pixel = image::Rgba([u16::MAX, 0, 0, u16::MAX]);
-    let image = image::ImageBuffer::from_pixel(2000, 2000, pixel);
+    let image = image::ImageBuffer::from_pixel(SIDE, SIDE, pixel);
     let assets = OneAsset {
         bytes: assets::encode(image, ImageFormat::Png),
         served: Served::InMemory,
@@ -241,7 +250,7 @@ fn png_with_an_oversized_native_format_renders_at_full_size() {
     backend.ensure_image_decoded("asset", "n1").unwrap();
     let cached = &backend.decoded_images["asset"];
     let size = (cached.pixmap.width(), cached.pixmap.height());
-    assert_eq!((size, cached.reduction), ((2000, 2000), None));
+    assert_eq!((size, cached.reduction), ((SIDE, SIDE), None));
     drop(backend);
 
     let (result, diagnostics) = render(&assets, (4, 4), |b| {
@@ -270,10 +279,10 @@ fn png_caps_count_the_native_size_and_skip_interlaced_files() {
         (16, 6, true),
     ] {
         let name = format!("depth {depth}, colour type {color_type}");
-        assert_eq!(over_caps(2000, depth, color_type, 0), expected, "{name}");
-        assert!(!over_caps(1000, depth, color_type, 0), "{name}");
-        assert!(over_caps(2049, depth, color_type, 0), "{name}");
-        assert!(!over_caps(2049, depth, color_type, 1), "{name}");
+        assert_eq!(over_caps(5792, depth, color_type, 0), expected, "{name}");
+        assert!(!over_caps(4096, depth, color_type, 0), "{name}");
+        assert!(over_caps(5793, depth, color_type, 0), "{name}");
+        assert!(!over_caps(5793, depth, color_type, 1), "{name}");
     }
 }
 

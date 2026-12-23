@@ -142,6 +142,15 @@ pub(super) fn step_down_diagnostic(
     }
 }
 
+/// Reports that the adapter had less memory than the VRAM budget allows, so that 1x replaces the 2x frame.
+pub(super) fn out_of_memory_diagnostic(reason: &str) -> CapabilityDiagnostic {
+    CapabilityDiagnostic {
+        code: "GpuSupersampleFallback".to_owned(),
+        node_id: None,
+        message: format!("2x supersampling failed ({reason}); falling back to 1x rendering"),
+    }
+}
+
 /// Averages 2x2 pixels of `source` into a `size` texture with the CPU's byte rounding.
 pub(super) fn downsample_2x(
     session: &mut GpuReplaySession<'_>,
@@ -226,6 +235,8 @@ pub(super) fn downsample_2x(
 mod tests {
     use tiny_skia::{PathBuilder, Pixmap, Rect, Transform};
 
+    use super::super::WASM_VRAM_BUDGET_BYTES;
+    use super::super::device::VramReservation;
     use super::super::readback::{ensure_healthy, readback_texture_rgba_blocking};
     use super::super::replay::tests::{
         MIB, NoAssets, Rig, SIZE, clip, every_variant, fill, list, list_of,
@@ -239,7 +250,7 @@ mod tests {
     use crate::limits::RequestMemoryBudget;
     use crate::raster::cpu::{CpuReplayParams, CpuTinySkiaBackend};
     use crate::raster::display_list::{
-        BgBlurSpec, BooleanExpr, EffectSource, PathFillRule, PathId, ResolvedPaint,
+        BgBlurSpec, BooleanExpr, EffectSource, InlineImage, PathFillRule, PathId, ResolvedPaint,
     };
     use crate::raster::supersample::downsample_2x_band_into_canvas;
 
@@ -257,6 +268,12 @@ mod tests {
             target_size,
             background: None,
         }
+    }
+
+    /// Reserves the VRAM budget down to `left` bytes, so that a small frame can come near its end.
+    fn leave_vram(rig: &Rig, left: u64) -> VramReservation {
+        let vram = rig.ctx.vram_budget();
+        vram.try_reserve(vram.limit_bytes() - left).unwrap()
     }
 
     /// Premultiplied pixels of one render.
@@ -490,11 +507,37 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_or_image_over_the_limit_of_a_small_device_is_an_error() {
+        let Some(mut rig) = Rig::new("a_frame_or_image_over_the_limit_of_a_small_device") else {
+            return;
+        };
+        rig.limit_texture_edge(64);
+        let texels = InlineImage::new(65, 1, vec![255; 65 * 4]).unwrap();
+        let image = PaintCmd::DrawInlineImage {
+            image: texels,
+            transform: Transform2D::identity(),
+            node_size: [8.0, 8.0],
+            blend_mode: BlendMode::Normal,
+            opacity: 1.0,
+        };
+        for (cmd, size) in [(fill(PathId(0)), [65, 5]), (image, [16, 16])] {
+            let view = target([1.0, 0.0, 0.0], PLAIN_SCALE, size);
+            let (dl, mut found) = (list_of(vec![cmd]), Vec::new());
+            let rendered = render_display_list_to_texture(rig.resources(), &dl, view, &mut found);
+            let Err(DesignError::LimitExceeded { limit, actual, max }) = rendered else {
+                panic!("{size:?} did not hit a limit");
+            };
+            assert_eq!((limit, actual, max), ("MAX_GPU_TEXTURE_DIMENSION", 65, 64));
+        }
+    }
+
+    #[test]
     fn idle_textures_of_a_frame_near_the_vram_cap_do_not_block_its_readback() {
         let Some(mut rig) = Rig::new("idle_textures_of_a_frame_near_the_vram_cap") else {
             return;
         };
         rig.budget = RequestMemoryBudget::new(64 * MIB);
+        let _pin = leave_vram(&rig, 1024 * MIB as u64);
         // The 2x frame takes 1060 of 1073 MB, and the staging buffer needs 20 MB more.
         let view = target([1.0, 0.0, 0.0], 1.0, [2000, 2500]);
         let (dl, mut found) = (list_of(vec![fill(PathId(0))]), Vec::new());
@@ -527,7 +570,8 @@ mod tests {
         rig.budget = RequestMemoryBudget::new(64 * MIB);
         // At 2x the whole screen has 48 M samples, so 42 copies of it would exceed the texel cap.
         let blends = multiplied(70, [100.0, 80.0, 64.0, 40.0]);
-        // One more whole frame of layers would exceed the VRAM cap.
+        let _pin = leave_vram(&rig, 1024 * MIB as u64);
+        // One more whole frame of layers would exceed what is left of the VRAM budget.
         let clipped_layers = list(|b| {
             let window = PathBuilder::from_rect(Rect::from_xywh(100.0, 80.0, 64.0, 40.0).unwrap());
             let window = b.push_tiny_skia_path(&window).unwrap();
@@ -600,7 +644,7 @@ mod tests {
             return;
         };
         rig.budget = RequestMemoryBudget::new(64 * MIB);
-        let dl = multiplied(20, [0.0, 0.0, 1974.0, 1525.0]);
+        let dl = multiplied(80, [0.0, 0.0, 1974.0, 1525.0]);
         let mut found = Vec::new();
         let view = target([1.0, 0.0, 0.0], 1.0, SCREEN);
         let pixels = render(&mut rig, &dl, view, &mut found);
@@ -613,26 +657,29 @@ mod tests {
 
     #[test]
     fn a_failed_double_size_pass_leaves_only_the_fallback_diagnostic() {
-        const CLIPS: usize = 100;
+        const BLURS: usize = 4;
+        const CLIPS: usize = 400;
         let Some(mut rig) = Rig::new("a_failed_double_size_pass") else {
             return;
         };
-        rig.budget = RequestMemoryBudget::new(8 * MIB);
-        // The blur is approximated, and the clips exceed the texel cap, only at the double size.
+        rig.budget = RequestMemoryBudget::new(32 * MIB);
+        // The last blur is approximated, and the clips exceed the texel cap, only at the double size.
         let dl = list(|b| {
             let square = Rect::from_xywh(10.0, 10.0, 80.0, 60.0).unwrap();
             let square = PathBuilder::from_rect(square);
             let path = b.push_tiny_skia_path(&square).unwrap();
-            b.push_cmd(PaintCmd::PushIsolatedLayer {
-                opacity: 1.0,
-                blend_mode: BlendMode::Normal,
-                layer_blur_radius: Some(30.0),
-                bg_blurs: Vec::new(),
-                bounds_hint: Some([0.0, 0.0, 1000.0, 700.0]),
-            })
-            .unwrap();
-            b.push_cmd(fill(path)).unwrap();
-            b.push_cmd(PaintCmd::PopIsolatedLayer).unwrap();
+            for _ in 0..BLURS {
+                b.push_cmd(PaintCmd::PushIsolatedLayer {
+                    opacity: 1.0,
+                    blend_mode: BlendMode::Normal,
+                    layer_blur_radius: Some(30.0),
+                    bg_blurs: Vec::new(),
+                    bounds_hint: Some([0.0, 0.0, 1000.0, 700.0]),
+                })
+                .unwrap();
+                b.push_cmd(fill(path)).unwrap();
+                b.push_cmd(PaintCmd::PopIsolatedLayer).unwrap();
+            }
             // The page crosses each ellipse, so every clip is marked over the whole target.
             let page = Rect::from_xywh(0.0, 0.0, 1000.0, 700.0).unwrap();
             let ellipse = PathBuilder::from_oval(page).unwrap();
@@ -651,13 +698,10 @@ mod tests {
         let mut found = Vec::new();
         let double = target([2.0, 0.0, 0.0], 4.0, [2000, 1400]);
         let failed = render_display_list_to_texture(rig.resources(), &dl, double, &mut found);
-        assert!(matches!(
-            failed,
-            Err(DesignError::LimitExceeded {
-                limit: "MAX_GPU_TEXEL_OPS",
-                ..
-            })
-        ));
+        let Err(DesignError::LimitExceeded { limit, .. }) = failed else {
+            panic!("the double size did not hit a limit: {found:?}");
+        };
+        assert_eq!(limit, "MAX_GPU_TEXEL_OPS");
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].code, "GpuBlurApproximation");
 
@@ -673,13 +717,11 @@ mod tests {
 
     #[test]
     fn tight_256mib_budget_retires_2x_before_1x_fallback_and_before_readback() {
-        const WASM_CAP: u64 = 256 * 1024 * 1024;
         let Some(mut rig) = Rig::new("tight_256mib_budget_retires_2x") else {
             return;
         };
         rig.budget = RequestMemoryBudget::new(64 * MIB);
-        let extra = rig.ctx.vram_budget().limit_bytes().saturating_sub(WASM_CAP);
-        let _pin = rig.ctx.vram_budget().try_reserve(extra).unwrap();
+        let _pin = leave_vram(&rig, WASM_VRAM_BUDGET_BYTES);
 
         // F245 case 1: 1200x900 with a full-frame isolated layer overflows 256 MiB at 2x,
         // retires the 2x submission, trims the pool, and succeeds at 1x.

@@ -47,10 +47,10 @@ fn limits_frozen_values() {
     assert_eq!(d.max_project_files, limits::MAX_PROJECT_FILES);
     assert_eq!(limits::MAX_PROJECT_TOTAL_BYTES, 32 * 1024 * 1024);
     assert_eq!(d.max_project_total_bytes, limits::MAX_PROJECT_TOTAL_BYTES);
-    assert_eq!(limits::MAX_IMAGE_EDGE, 8192);
+    assert_eq!(limits::MAX_IMAGE_EDGE, 16_384);
     assert_eq!(d.max_image_edge, limits::MAX_IMAGE_EDGE);
     assert_eq!(limits::MAX_IMAGE_ENCODED_BYTES, 16 * 1024 * 1024);
-    assert_eq!(limits::MAX_IMAGE_DECODED_BYTES, 16 * 1024 * 1024);
+    assert_eq!(limits::MAX_IMAGE_DECODED_BYTES, 128 * 1024 * 1024);
     assert_eq!(d.max_image_decoded_bytes, limits::MAX_IMAGE_DECODED_BYTES);
     assert_eq!(limits::MAX_POLYGON_SIDES, 1024);
 
@@ -70,11 +70,11 @@ fn limits_frozen_values() {
     assert_eq!(d.max_expanded_instances, limits::MAX_EXPANDED_INSTANCES);
     assert_eq!(limits::MAX_INSTANCE_DEPTH, 32);
     assert_eq!(d.max_instance_depth, limits::MAX_INSTANCE_DEPTH);
-    assert_eq!(limits::MAX_RENDER_EDGE, 4096);
+    assert_eq!(limits::MAX_RENDER_EDGE, 16_384);
     assert_eq!(d.max_render_edge, limits::MAX_RENDER_EDGE);
-    assert_eq!(limits::MAX_RENDER_PIXELS, 4_194_304);
+    assert_eq!(limits::MAX_RENDER_PIXELS, 33_554_432);
     assert_eq!(d.max_render_pixels, limits::MAX_RENDER_PIXELS);
-    assert_eq!(limits::MAX_PEAK_REQUEST_BYTES, 64 * 1024 * 1024);
+    assert_eq!(limits::MAX_PEAK_REQUEST_BYTES, 512 * 1024 * 1024);
     assert_eq!(d.max_peak_request_bytes, limits::MAX_PEAK_REQUEST_BYTES);
     assert_eq!(limits::MAX_OVERLAP_CHECKS, 100_000);
     assert_eq!(d.max_overlap_checks, limits::MAX_OVERLAP_CHECKS);
@@ -90,6 +90,21 @@ fn limits_frozen_values() {
     assert_eq!(d.max_inspector_json_bytes, limits::MAX_INSPECTOR_JSON_BYTES);
     assert_eq!(limits::MAX_INSPECTOR_DEPTH, 16);
     assert_eq!(d.max_inspector_depth, limits::MAX_INSPECTOR_DEPTH);
+}
+
+#[test]
+fn raised_image_render_and_peak_caps_agree_across_profiles() {
+    for l in [
+        DesignLimits::default(),
+        DesignLimits::large_file(),
+        DesignLimits::hard_max(),
+    ] {
+        assert_eq!(l.max_image_edge, 16_384);
+        assert_eq!(l.max_image_decoded_bytes, 128 * 1024 * 1024);
+        assert_eq!(l.max_render_edge, 16_384);
+        assert_eq!(l.max_render_pixels, 33_554_432);
+        assert_eq!(l.max_peak_request_bytes, 512 * 1024 * 1024);
+    }
 }
 
 #[test]

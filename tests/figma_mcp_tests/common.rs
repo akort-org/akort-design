@@ -87,8 +87,8 @@ impl ForcedErrorKind {
             Self::NotFound => DesignError::NotFound("node `missing.id`".into()),
             Self::LimitExceeded => DesignError::LimitExceeded {
                 limit: "MAX_RENDER_PIXELS",
-                actual: 8_000_000,
-                max: 4_194_304,
+                actual: 40_000_000,
+                max: 33_554_432,
             },
             Self::ResponseTooLarge => DesignError::ResponseTooLarge {
                 actual: 5_000_000,

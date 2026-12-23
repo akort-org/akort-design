@@ -6,7 +6,7 @@ use akort_design::assets::png_budget::{decode_png_stream, verify_png_stream};
 use akort_design::assets::strict_asset_limits;
 use akort_design::error::{DesignError, DesignResult};
 use akort_design::ir::AssetStream;
-use akort_design::limits::RequestMemoryBudget;
+use akort_design::limits::{MAX_IMAGE_EDGE, RequestMemoryBudget};
 use flate2::{Compression, write::ZlibEncoder};
 
 use crate::image_reduce::{MIB, ShortReads, chunk, encode_rgba8, noise, with_chunk};
@@ -18,6 +18,8 @@ const OUTPUT_BYTES: usize = EDGE * EDGE * 4;
 const ROW_SCRATCH_BYTES: usize = 128 * 1024 + 3 * 176_130 + 2 * 2_049 + 2_048;
 /// Buffer growth holds the old and the doubled buffer; afterwards the clone replaces the old one.
 const EXIF_CHARGE: usize = 3 * EXIF_BYTES;
+/// The 512 KiB metadata limit plus one row of the widest image, three times.
+const MAX_METADATA_CHARGE: usize = 3 * (512 * 1024 + MAX_IMAGE_EDGE as usize * 8);
 
 fn image() -> Vec<u8> {
     encode_rgba8((EDGE as u32, EDGE as u32), &noise(OUTPUT_BYTES))
@@ -164,8 +166,7 @@ fn metadata_chunk_with_a_false_length_is_bounded() {
         &budget,
     )
     .expect_err("the chunk swallows the image");
-    // The 512 KiB metadata limit plus one row of the widest image, three times.
-    assert_eq!(budget.peak_bytes(), base + 3 * (512 * 1024 + 8_192 * 8));
+    assert_eq!(budget.peak_bytes(), base + MAX_METADATA_CHARGE);
     assert_eq!(budget.current_bytes(), 0);
     assert_over_budget(
         decode_within(AssetStream::from_slice(&png), 2 * MIB),
@@ -175,12 +176,10 @@ fn metadata_chunk_with_a_false_length_is_bounded() {
 
 #[test]
 fn repeated_metadata_chunks_are_charged_together() {
-    let twice = [exif(), exif()].concat();
-    let png = with_chunk(&image(), &twice);
+    const { assert!(3 * EXIF_CHARGE > MAX_METADATA_CHARGE) };
+    let repeated = [exif(), exif(), exif()].concat();
+    let png = with_chunk(&image(), &repeated);
     let (_, peak) =
         decode_within(AssetStream::from_slice(&png), 64 * MIB).expect("duplicate eXIf is ignored");
-    assert_eq!(
-        peak,
-        ROW_SCRATCH_BYTES + OUTPUT_BYTES + 3 * (512 * 1024 + 8_192 * 8)
-    );
+    assert_eq!(peak, ROW_SCRATCH_BYTES + OUTPUT_BYTES + MAX_METADATA_CHARGE);
 }

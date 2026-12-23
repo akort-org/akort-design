@@ -1,0 +1,157 @@
+//! The VRAM budget allows a frame, but the adapter refuses one of its allocations.
+
+use std::sync::PoisonError;
+
+use super::device::{PoolTextureFormat, TextureKey};
+use super::native::{RuntimeSlot, prewarm_slot, render_in_slot};
+use super::readback::{ensure_healthy, gpu_or_skip, readback_texture_rgba_blocking};
+use super::replay::tests::{MIB, NoAssets, Rendered, Rig, SIZE, every_variant, list_of};
+use super::replay::{GpuReplayTarget, render_display_list_to_rgba_blocking};
+use super::replay_state::UPLOAD_CHUNK_BYTES;
+use crate::error::DesignError;
+use crate::ir::{BlendMode, Transform2D};
+use crate::limits::RequestMemoryBudget;
+use crate::raster::display_list::{DisplayList, InlineImage, PaintCmd};
+
+/// Large enough that at 2x its depth-stencil, and not an upload chunk, is the largest allocation.
+const FRAME: [u32; 2] = [120, 90];
+/// 4 samples of 8 bytes for each of the four pixels that 2x makes of one.
+const DEPTH_2X: u64 = FRAME[0] as u64 * FRAME[1] as u64 * 4 * 4 * 8;
+const _: () = assert!(DEPTH_2X / 4 > UPLOAD_CHUNK_BYTES);
+
+fn view(target_size: [u32; 2]) -> GpuReplayTarget {
+    GpuReplayTarget {
+        viewport_ts: Transform2D::identity(),
+        eff_scale: 1.0,
+        target_size,
+        background: None,
+    }
+}
+
+fn render(rig: &mut Rig, dl: &DisplayList) -> Rendered {
+    let mut found = Vec::new();
+    let rendered =
+        render_display_list_to_rgba_blocking(rig.resources(), dl, view(FRAME), &mut found);
+    rendered.map(|(pixels, _reservation)| (pixels, found))
+}
+
+fn assert_out_of_memory<T>(result: Result<T, DesignError>) {
+    let Err(DesignError::Render(message)) = result else {
+        panic!("expected an error that names the exhausted memory");
+    };
+    assert!(message.contains("GPU out of memory"), "{message}");
+}
+
+fn wide_image() -> PaintCmd {
+    PaintCmd::DrawInlineImage {
+        image: InlineImage::new(300, 300, vec![255; 300 * 300 * 4]).unwrap(),
+        transform: Transform2D::identity(),
+        node_size: [8.0, 8.0],
+        blend_mode: BlendMode::Normal,
+        opacity: 1.0,
+    }
+}
+
+#[test]
+fn a_double_size_frame_the_adapter_refuses_becomes_a_reported_1x_frame() {
+    let name = "a_double_size_frame_the_adapter_refuses";
+    let (Some(mut rig), Some(mut single)) = (Rig::new(name), Rig::new(name)) else {
+        return;
+    };
+    let dl = every_variant();
+    let (double, plain_found) = render(&mut rig, &dl).unwrap();
+    // No 2x frame fits these textures, so this is what a frame at 1x looks like.
+    single.limit_texture_edge(2 * FRAME[0] - 1);
+    let (expected, _) = render(&mut single, &dl).unwrap();
+    assert_ne!(double, expected);
+
+    let memory = rig.ctx.memory().simulated.clone();
+    memory.refuse_above(DEPTH_2X - 1);
+    let (pixels, mut found) = render(&mut rig, &dl).unwrap();
+    assert!(pixels == expected);
+    let at = found
+        .iter()
+        .position(|d| d.code == "GpuSupersampleFallback");
+    let stepped = found.remove(at.unwrap());
+    let reason = "2x supersampling failed (GPU out of memory: simulated); falling back to 1x";
+    assert!(stepped.message.starts_with(reason), "{stepped:?}");
+    assert_eq!(found, plain_found);
+    ensure_healthy(&rig.ctx).unwrap();
+    assert_eq!(rig.budget.current_bytes(), 0);
+
+    // The refused textures must not come back from the pool once there is memory again.
+    memory.refuse_above(u64::MAX);
+    assert!(render(&mut rig, &dl).unwrap() == (double, plain_found));
+}
+
+#[test]
+fn refused_textures_buffers_and_images_fail_a_frame_that_cannot_shrink() {
+    let list_with_image = list_of(vec![wide_image()]);
+    for (what, dl, largest) in [
+        ("everything", every_variant(), 0),
+        (
+            "the upload buffers",
+            every_variant(),
+            UPLOAD_CHUNK_BYTES - 1,
+        ),
+        ("an image", list_with_image, UPLOAD_CHUNK_BYTES),
+    ] {
+        let Some(mut rig) = Rig::new("refused_textures_buffers_and_images") else {
+            return;
+        };
+        // Small enough that at 2x too only what `what` names is refused.
+        let render = |rig: &mut Rig| {
+            let (view, mut found) = (view(SIZE), Vec::new());
+            render_display_list_to_rgba_blocking(rig.resources(), &dl, view, &mut found)
+        };
+        assert!(render(&mut rig).is_ok(), "{what} fits at first");
+        rig.ctx.memory().simulated.refuse_above(largest);
+        // The first frame left its image in the cache.
+        rig.forget_images();
+        assert_out_of_memory(render(&mut rig));
+    }
+}
+
+#[test]
+fn a_refused_readback_buffer_is_an_error() {
+    let Some(ctx) = gpu_or_skip("a_refused_readback_buffer") else {
+        return;
+    };
+    let key = TextureKey {
+        width: SIZE[0],
+        height: SIZE[1],
+        format: PoolTextureFormat::Rgba8Unorm,
+        sample_count: 1,
+        usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::RENDER_ATTACHMENT,
+    };
+    let texture = ctx.memory().create_texture("finished-frame", key);
+    ctx.memory().simulated.refuse_above(0);
+    let (budget, [width, height]) = (RequestMemoryBudget::new(MIB), SIZE);
+    let vram = ctx.vram_budget();
+    let read = readback_texture_rgba_blocking(&ctx, vram, &budget, &texture, width, height, true);
+    assert_out_of_memory(read);
+}
+
+#[test]
+fn a_failed_frame_frees_its_budget_and_the_next_one_gets_a_new_device() {
+    if gpu_or_skip("a_failed_frame_frees_its_budget").is_none() {
+        return;
+    }
+    let slot = RuntimeSlot::default();
+    prewarm_slot(&slot);
+    let budget = RequestMemoryBudget::new(8 * MIB);
+    let render = |dl: &DisplayList| {
+        let rendered = render_in_slot(&slot, dl, view(SIZE), &NoAssets, &budget, &mut Vec::new());
+        let rendered = rendered.map(|(pixels, _reservation)| pixels);
+        // The CPU fallback of `auto` goes on with this budget.
+        assert_eq!(budget.current_bytes(), 0);
+        rendered
+    };
+    let runtime = || slot.lock().unwrap_or_else(PoisonError::into_inner);
+    let expected = render(&every_variant()).unwrap();
+    let refuse = runtime().as_ref().unwrap().ctx.memory().simulated.clone();
+    refuse.refuse_above(0);
+    assert_out_of_memory(render(&every_variant()));
+    assert!(runtime().is_none());
+    assert!(render(&every_variant()).unwrap() == expected);
+}

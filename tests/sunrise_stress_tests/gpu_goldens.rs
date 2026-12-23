@@ -11,7 +11,7 @@ use akort_design::ir::{
     ResolvedView,
 };
 use akort_design::kiwi::import_fig_with_budget_and_limits;
-use akort_design::limits::{DesignLimits, MAX_PEAK_REQUEST_BYTES, RequestMemoryBudget};
+use akort_design::limits::DesignLimits;
 use akort_design::parity::{compare_png_bytes_with_budget, decode_png_to_rgba};
 use akort_design::raster::display_list::DisplayList;
 use akort_design::raster::{
@@ -21,7 +21,8 @@ use akort_design::text_icons::{CosmicTextShaper, LucideIconResolver};
 
 use crate::goldens::FIGMA_GOLDEN_TOTAL_PIXELS;
 use crate::harness::{
-    changed_rgba_pngs, parity_target, require_sunrise_fig, resolve_doc_pages, sunrise_required,
+    SUNRISE_PEAK_CEILING_BYTES, changed_rgba_pngs, parity_target, require_sunrise_fig,
+    resolve_doc_pages, sunrise_budget, sunrise_required,
 };
 
 const EXPECTED_GOLDENS: usize = 9;
@@ -133,9 +134,8 @@ impl Scene {
     fn load(fig: &Path) -> Self {
         let bytes = fs::read(fig).expect("read orig.fig");
         let limits = DesignLimits::large_file();
-        let (doc, assets) =
-            import_fig_with_budget_and_limits(&bytes, &RequestMemoryBudget::default(), &limits)
-                .expect("import orig.fig");
+        let (doc, assets) = import_fig_with_budget_and_limits(&bytes, &sunrise_budget(), &limits)
+            .expect("import orig.fig");
         let shaper = CosmicTextShaper::new();
         let page_ids: Vec<NodeId> = doc.pages.iter().map(|p| p.id.clone()).collect();
         let resolved = resolve_doc_pages(&doc, &page_ids, &shaper, &limits);
@@ -226,9 +226,9 @@ impl Timed {
         if !software.is_empty() {
             found.push(format!("{SOFTWARE_ADAPTER}: {software:?}"));
         }
-        if self.peak_bytes == 0 || self.peak_bytes > MAX_PEAK_REQUEST_BYTES {
+        if self.peak_bytes == 0 || self.peak_bytes > SUNRISE_PEAK_CEILING_BYTES {
             found.push(format!(
-                "host peak {} bytes outside 1..={MAX_PEAK_REQUEST_BYTES}",
+                "host peak {} bytes outside 1..={SUNRISE_PEAK_CEILING_BYTES}",
                 self.peak_bytes
             ));
         }
@@ -241,8 +241,8 @@ fn render(
     node: &NodeId,
     backend: RenderBackend,
 ) -> DesignResult<Timed> {
-    let budget = RequestMemoryBudget::default();
-    assert_eq!(budget.limit_bytes(), MAX_PEAK_REQUEST_BYTES);
+    let budget = sunrise_budget();
+    assert_eq!(budget.limit_bytes(), SUNRISE_PEAK_CEILING_BYTES);
     let opts = RasterOptions {
         backend,
         budget: budget.clone(),
@@ -258,9 +258,13 @@ fn render(
 
 /// Repeats the recording and the PNG encoding that `render_node` does around the rasterization.
 fn time_shared_stages(rasterizer: &Rasterizer<'_>, node: &NodeId, output: &RasterOutput) -> Shared {
-    let (recorded, record_ms) = fastest(|| rasterizer.record_node(node, &RasterOptions::default()));
+    let opts = RasterOptions {
+        budget: sunrise_budget(),
+        ..RasterOptions::default()
+    };
+    let (recorded, record_ms) = fastest(|| rasterizer.record_node(node, &opts));
     let (list, _) = recorded.unwrap_or_else(|e| panic!("record `{}`: {e}", node.as_str()));
-    let budget = RequestMemoryBudget::default();
+    let budget = sunrise_budget();
     let (encoded, png_ms) =
         fastest(|| encode_rgba_png_deterministic_budgeted(&output.image, &budget));
     let (png, _res) = encoded.expect("encode the rendered image");
@@ -291,7 +295,7 @@ fn time_gpu(scene: &Scene, list: &DisplayList, output: &RasterOutput) -> f64 {
         background: None,
     };
     let (replayed, gpu_ms) = fastest(|| {
-        let (budget, mut found) = (RequestMemoryBudget::default(), Vec::new());
+        let (budget, mut found) = (sunrise_budget(), Vec::new());
         render_display_list_blocking(list, target, &scene.assets, &budget, &mut found)
     });
     let (pixels, _res) = replayed.expect("replay the recorded list");
@@ -343,11 +347,11 @@ impl PixelStats {
             expected_png,
             &target,
             false,
-            &RequestMemoryBudget::default(),
+            &sunrise_budget(),
         )
         .unwrap_or_else(|e| panic!("compare `{node_id}`: {e}"));
         let diff = report.diff.expect("PixelDiffReport");
-        let expected = decode_png_to_rgba(expected_png, &RequestMemoryBudget::default())
+        let expected = decode_png_to_rgba(expected_png, &sunrise_budget())
             .unwrap_or_else(|e| panic!("decode expected `{node_id}`: {e}"));
         let deltas = actual.image.pixels.iter().zip(&expected.pixels);
         Self {

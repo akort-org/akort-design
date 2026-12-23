@@ -8,7 +8,6 @@ use akort_design::ir::{
     PageMeta, Paint, PaintKind, PreparedRenderData, PropertyValue, ResolvedView, Stroke,
     StrokeAlign, TextData, TextStyle, UnknownPaintRaw,
 };
-use akort_design::limits::MAX_PEAK_REQUEST_BYTES;
 use akort_design::raster::{
     RasterOptions, Rasterizer, RequestMemoryBudget, diff_rgba_with_bounds,
     diff_rgba_with_bounds_precharged, export_svg_with_budget,
@@ -16,7 +15,8 @@ use akort_design::raster::{
 use akort_design::traits::TextShaper;
 
 use crate::common::{
-    MockAssets, MockIcons, MockTextShaper, make_node, make_solid_png, pixel_at, solid_paint,
+    MEMORY_CEILING_BYTES, MockAssets, MockIcons, MockTextShaper, make_node, make_solid_png,
+    pixel_at, solid_paint,
 };
 
 #[test]
@@ -608,11 +608,14 @@ fn f72_small_passthrough_blur_on_2048_artboard_fits_64mib_budget() {
     doc.nodes.insert(board.id.clone(), board);
     doc.nodes.insert(child.id.clone(), child);
 
-    let opts = RasterOptions::default();
+    let opts = RasterOptions {
+        budget: RequestMemoryBudget::new(MEMORY_CEILING_BYTES),
+        ..RasterOptions::default()
+    };
     let out = Rasterizer::new(&doc, &resolved, &assets, &shaper, &icons)
         .render_node(&NodeId::new("board-2k"), &opts)
         .expect("small passthrough blur on 2048x2048 artboard must fit 64 MiB budget");
-    assert!(opts.budget.peak_bytes() <= MAX_PEAK_REQUEST_BYTES);
+    assert!(opts.budget.peak_bytes() <= MEMORY_CEILING_BYTES);
 
     let halo = pixel_at(&out.image, 198, 240);
     assert!(halo[0] > halo[1] && halo[1] < 250 && halo[2] < 250);

@@ -265,7 +265,7 @@ fn f49_pixel_diff_white_alpha_blending_and_complete_window_ssim() {
 }
 
 #[test]
-fn f50_pixel_diff_rejects_images_exceeding_16mib_or_max_edge() {
+fn f50_pixel_diff_rejects_images_exceeding_128mib_or_max_edge() {
     let budget = RequestMemoryBudget::default();
 
     let wide = RgbaImage {
@@ -285,14 +285,16 @@ fn f50_pixel_diff_rejects_images_exceeding_16mib_or_max_edge() {
     ));
 
     let oversized = RgbaImage {
-        width: 4096,
-        height: 2048,
+        width: 8192,
+        height: 4097,
         pixels: Vec::new(),
         budget_guard: ReservationHandle::default(),
     };
-    const { assert!(4096 * 2048 * 4 > MAX_IMAGE_DECODED_BYTES) };
+    const { assert!(8192 * 4097 * 4 > MAX_IMAGE_DECODED_BYTES) };
     let bytes_err = diff_rgba_with_bounds(&oversized, &oversized, DiffOptions::default(), &budget)
-        .expect_err("32 MiB RGBA dimensions must be rejected before checking pixels or allocating");
+        .expect_err(
+            "RGBA dimensions over 128 MiB must be rejected before checking pixels or allocating",
+        );
     assert!(matches!(
         bytes_err,
         DesignError::LimitExceeded {

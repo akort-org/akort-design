@@ -367,7 +367,7 @@ fn full_frames_of_16384_stops_fit_the_cap_until_they_repeat() {
 
     session.work = GpuWorkTracker::default();
     let fitting = MAX_GPU_TEXEL_OPS / cost;
-    assert!((10..100).contains(&fitting), "{fitting} frames fit");
+    assert!((40..400).contains(&fitting), "{fitting} frames fit");
     for _ in 0..fitting {
         draw(&mut session, &shaded).unwrap();
     }

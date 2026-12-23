@@ -9,9 +9,16 @@ use akort_design::ir::{
     StrokeAlign, StrokeCap, StrokeJoin, StrokeWeights, TextData, TextDecoration, TextMetrics,
     TextRun, TextStyle, Transform2D, UnknownEffectRaw, UnknownPaintRaw, VectorData,
 };
-use akort_design::raster::encode_rgba_png_deterministic;
+use akort_design::raster::{RequestMemoryBudget, encode_rgba_png_deterministic};
 use akort_design::traits::{AssetLookup, IconResolver, TextShaper};
 use cosmic_text::skrifa::{FontRef, MetadataProvider, instance::LocationRef, instance::Size};
+
+/// Rendering regressions are held to 64 MiB, well below `MAX_PEAK_REQUEST_BYTES`.
+pub(crate) const MEMORY_CEILING_BYTES: usize = 64 * 1024 * 1024;
+
+pub(crate) fn memory_ceiling_budget() -> RequestMemoryBudget {
+    RequestMemoryBudget::new(MEMORY_CEILING_BYTES)
+}
 
 pub(crate) struct MockAssets {
     pub(crate) blobs: BTreeMap<String, Vec<u8>>,

@@ -341,12 +341,14 @@ impl GpuImageCache {
         let staging_res = self.lru.reserve_evicting(layout.staging_bytes)?;
         let charge = StagingCharge::new(host, staging_res);
 
-        let staging = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+        let staging = ctx.memory().create_buffer(&wgpu::BufferDescriptor {
             label: Some("akort-image-upload"),
             size: layout.staging_bytes,
             usage: wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: true,
         });
+        // Mapping a refused buffer fails too, but its error would hide the reason.
+        ensure_healthy(ctx)?;
         let mut view = staging.slice(..).get_mapped_range_mut().map_err(|error| {
             DesignError::Render(format!("GPU image upload mapping failed: {error}"))
         })?;
@@ -361,17 +363,7 @@ impl GpuImageCache {
             height: key.height,
             depth_or_array_layers: 1,
         };
-        let texture = ctx.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("akort-cached-image"),
-            size,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: key.format.to_wgpu(),
-            usage: key.usage,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
+        let texture = ctx.memory().create_texture("akort-cached-image", key);
         let mut encoder = ctx
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -633,8 +625,8 @@ mod tests {
             .unwrap()
             .unwrap();
         let expected = ImageReduction {
-            source: (4096, 2296),
-            reduced: (2048, 1148),
+            source: (8192, 4592),
+            reduced: (4096, 2296),
             factor: 2,
         };
         assert_eq!(asset.reduction, Some(expected));
@@ -834,7 +826,7 @@ mod tests {
                 .image(&ctx, &budget, &assets, "asset", node_id, &mut diagnostics)
                 .unwrap()
                 .unwrap();
-            assert_eq!(image.size(), (2048, 1148));
+            assert_eq!(image.size(), (4096, 2296));
             assert_eq!(image.tile_scale(0.25), 0.5);
         }
         let nodes: Vec<_> = diagnostics.iter().map(|d| d.node_id.as_deref()).collect();

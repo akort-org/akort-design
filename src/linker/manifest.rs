@@ -469,10 +469,12 @@ mod tests {
             preflight >= retained,
             "preflight ({preflight}) must strictly bound retained heap ({retained})"
         );
+        const SIDECAR_BUDGET: u64 = 64 * 1024 * 1024;
+        const { assert!(SIDECAR_BUDGET <= MAX_PEAK_REQUEST_BYTES as u64) };
         let peak_with_raw = preflight.saturating_add(json.len() as u64);
         assert!(
-            peak_with_raw < MAX_PEAK_REQUEST_BYTES as u64,
-            "Sunrise-scale sidecar raw ({}) + preflight ({preflight}) = {peak_with_raw} must stay well below 64 MiB ({MAX_PEAK_REQUEST_BYTES})",
+            peak_with_raw < SIDECAR_BUDGET,
+            "Sunrise-scale sidecar raw ({}) + preflight ({preflight}) = {peak_with_raw} must stay below {SIDECAR_BUDGET} bytes",
             json.len()
         );
     }

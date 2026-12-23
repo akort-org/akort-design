@@ -22,7 +22,7 @@ use akort_design::fs::JailedFs;
 use akort_design::ir::{EditPlan, FilePrecondition, NodeKind, ParseMode, PlannedFileWrite};
 use akort_design::kiwi::import_fig_with_budget;
 use akort_design::lang::{AkDesignFormatter, AkDesignParser};
-use akort_design::limits::{MAX_PEAK_REQUEST_BYTES, RequestMemoryBudget};
+use akort_design::limits::RequestMemoryBudget;
 use akort_design::linker::{MANIFEST_FILE, link_project, load_project_graph, sha256_hex};
 use akort_design::traits::DesignFormatter as _;
 use tempfile::TempDir;
@@ -328,7 +328,7 @@ fn cold_compile_selective_invalidation_single_file_sidecar() {
         .compile_to_fig("imported.akdesign", None, None)
         .expect("compile edited single file");
     let out_bytes = std::fs::read(work_dir.path().join(&recompiled.path)).expect("read output fig");
-    let budget = RequestMemoryBudget::new(MAX_PEAK_REQUEST_BYTES);
+    let budget = RequestMemoryBudget::new(64 * 1024 * 1024);
     let (roundtripped_doc, _) =
         import_fig_with_budget(&out_bytes, &budget).expect("output fig must decode cleanly");
     assert!(!roundtripped_doc.nodes.is_empty());

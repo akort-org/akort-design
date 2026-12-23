@@ -381,7 +381,7 @@ fn compile_fig_with_budget_rejects_archive_exceeding_max_fig_input_bytes() {
             },
         );
     }
-    let budget = RequestMemoryBudget::default();
+    let budget = RequestMemoryBudget::new(64 * 1024 * 1024);
     assert!(matches!(
         compile_fig_with_budget(&doc, &assets, None, &budget),
         Err(DesignError::LimitExceeded {
@@ -409,7 +409,7 @@ fn compile_fig_with_budget_rejects_archive_exceeding_max_fig_input_bytes() {
             },
         );
     }
-    let boundary_budget = RequestMemoryBudget::default();
+    let boundary_budget = RequestMemoryBudget::new(64 * 1024 * 1024);
     assert!(matches!(
         compile_fig_with_budget(&doc, &boundary_assets, None, &boundary_budget),
         Err(DesignError::LimitExceeded {

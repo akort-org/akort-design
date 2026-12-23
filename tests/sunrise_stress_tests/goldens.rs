@@ -5,14 +5,14 @@ use std::path::{Path, PathBuf};
 use akort_design::assets::WorkspaceAssetStore;
 use akort_design::ir::{NodeId, NodeKind, OccurrenceId};
 use akort_design::kiwi::import_fig_with_budget_and_limits;
-use akort_design::limits::{DesignLimits, RequestMemoryBudget};
+use akort_design::limits::DesignLimits;
 use akort_design::parity::compare_png_bytes_with_budget;
 use akort_design::raster::{RasterOptions, Rasterizer};
 use akort_design::text_icons::{CosmicTextShaper, LucideIconResolver};
 
 use crate::harness::{
     assert_zero_rgba, parity_target, pstr, read_valid_png, require_sunrise_fig, resolve_doc_pages,
-    run_akort_render, sunrise_required,
+    run_akort_render, sunrise_budget, sunrise_required,
 };
 
 const NOTES_GEOM_MAX_ERR_PX: f32 = 0.01;
@@ -70,7 +70,7 @@ pub(crate) fn assert_notes_figma_ground_truth(
     // OpenPencil 0.18.0 reads nc.strokesIncludedInLayout instead of nc.bordersTakeSpace (@open-pencil/fig/dist/node-change2.js:4533) and skips derived_text with online Geist, so verify Notes (31:2) against Figma saved_geometry, derived_text, and Akort self-RT.
     let fig_bytes = fs::read(orig).expect("read orig.fig");
     let limits = DesignLimits::large_file();
-    let mem = RequestMemoryBudget::default();
+    let mem = sunrise_budget();
     let (doc, _assets) =
         import_fig_with_budget_and_limits(&fig_bytes, &mem, &limits).expect("import orig.fig");
     let pres = doc.preserved.as_deref().expect("preserved");
@@ -222,7 +222,7 @@ fn sunrise_official_figma_1x_goldens_parity() {
 
     let fig_bytes = fs::read(&orig).expect("read orig.fig");
     let limits = DesignLimits::large_file();
-    let import_mem = RequestMemoryBudget::default();
+    let import_mem = sunrise_budget();
     let (doc, assets) =
         import_fig_with_budget_and_limits(&fig_bytes, &import_mem, &limits).expect("import");
     let (shaper, icons) = (CosmicTextShaper::new(), LucideIconResolver::new());
@@ -237,8 +237,12 @@ fn sunrise_official_figma_1x_goldens_parity() {
     let (mut changed_px, mut total_px) = (0_u64, 0_u64);
     for ((name, node_id, _, dims), expected_png) in &expected_goldens {
         let (name, node_id, dims) = (*name, *node_id, *dims);
+        let opts = RasterOptions {
+            budget: sunrise_budget(),
+            ..RasterOptions::default()
+        };
         let out = rasterizer
-            .render_node(&NodeId::new(node_id), &RasterOptions::default())
+            .render_node(&NodeId::new(node_id), &opts)
             .unwrap_or_else(|e| panic!("render `{name}` ({node_id}): {e}"));
         assert_eq!((out.image.width, out.image.height), dims, "dims `{name}`");
         let pt = parity_target(
@@ -251,7 +255,7 @@ fn sunrise_official_figma_1x_goldens_parity() {
             expected_png,
             &pt,
             false,
-            &RequestMemoryBudget::default(),
+            &sunrise_budget(),
         )
         .unwrap_or_else(|e| panic!("compare `{name}` ({node_id}): {e}"));
         let d = rep.diff.as_ref().expect("PixelDiffReport");

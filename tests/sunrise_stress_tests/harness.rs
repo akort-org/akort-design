@@ -28,6 +28,12 @@ const OP_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) const ORACLE_C_MAX_DIFF: f64 = 2.0;
 pub(crate) const ORACLE_C_MIN_SSIM: f64 = 0.96;
 const ORACLE_C_THRESHOLD: f32 = 0.1;
+/// Memory-regression ceiling for Sunrise, kept far below `MAX_PEAK_REQUEST_BYTES` on purpose.
+pub(crate) const SUNRISE_PEAK_CEILING_BYTES: usize = 64 * 1024 * 1024;
+
+pub(crate) fn sunrise_budget() -> RequestMemoryBudget {
+    RequestMemoryBudget::new(SUNRISE_PEAK_CEILING_BYTES)
+}
 
 pub(crate) type PinnedTarget = (&'static str, &'static str, (u32, u32));
 
@@ -303,7 +309,7 @@ pub(crate) fn orig_refs(
 }
 
 pub(crate) fn changed_rgba_pngs(actual: &[u8], expected: &[u8], lbl: &str) -> u64 {
-    let mem = RequestMemoryBudget::default();
+    let mem = sunrise_budget();
     let a: RgbaImage = decode_png_to_rgba(actual, &mem).expect("decode actual");
     let b: RgbaImage = decode_png_to_rgba(expected, &mem).expect("decode expected");
     assert_eq!((a.width, a.height), (b.width, b.height), "dims `{lbl}`");
@@ -436,7 +442,7 @@ pub(crate) fn parity_target(name: String, source: String, node_id: &str) -> Pari
 pub(crate) fn read_valid_png(path: &Path, dims: (u32, u32), lbl: &str) -> Vec<u8> {
     let bytes = fs::read(path).unwrap_or_else(|e| panic!("read PNG `{lbl}`: {e}"));
     assert!(!bytes.is_empty(), "empty PNG `{lbl}`");
-    let img = decode_png_to_rgba(&bytes, &RequestMemoryBudget::default()).expect("decode PNG");
+    let img = decode_png_to_rgba(&bytes, &sunrise_budget()).expect("decode PNG");
     assert_eq!((img.width, img.height), dims, "dims `{lbl}`");
     bytes
 }

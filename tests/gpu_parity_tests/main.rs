@@ -7,6 +7,8 @@ mod blends_gradients;
 #[cfg(feature = "gpu")]
 mod effects_masks;
 #[cfg(feature = "gpu")]
+mod large_edges;
+#[cfg(feature = "gpu")]
 mod primitives;
 #[cfg(feature = "gpu")]
 mod supersample_retry;
@@ -263,6 +265,10 @@ mod harness {
     /// includes edges through samples: the GPU fills them by the top-left rule, as Figma does, and
     /// tiny-skia by the opposite one.
     pub(crate) const THIN: Bounds = Bounds { flat: 3, edge: 69 };
+
+    /// Plain 1x has 4 samples, so one edge is off by up to a quarter pixel, and tiny-skia's chords of a
+    /// curve lie up to another quarter pixel off the outline that the GPU follows exactly.
+    pub(crate) const PLAIN_1X: Bounds = Bounds { flat: 3, edge: 128 };
 
     fn sorted_codes(out: &RasterOutput) -> Vec<&str> {
         let mut codes: Vec<&str> = out.diagnostics.iter().map(|d| d.code.as_str()).collect();

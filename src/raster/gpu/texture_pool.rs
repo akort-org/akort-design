@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, Weak};
 
 use super::device::{
-    GpuContext, GpuVramBudget, SubmissionTracker, VramReservation, lock_recovering,
+    DeviceMemory, GpuContext, GpuVramBudget, SubmissionTracker, VramReservation, lock_recovering,
 };
 use crate::error::{DesignError, DesignResult};
 
@@ -311,7 +311,7 @@ impl<T: Clone> Drop for PoolLease<T> {
 #[derive(Debug)]
 pub struct TexturePool {
     core: PoolCore<wgpu::Texture>,
-    device: wgpu::Device,
+    memory: DeviceMemory,
     max_dimension: u32,
 }
 
@@ -319,7 +319,7 @@ impl TexturePool {
     pub fn new(context: &GpuContext) -> Self {
         Self {
             core: PoolCore::new(context.vram_budget().clone(), context.submissions().clone()),
-            device: context.device.clone(),
+            memory: context.memory().clone(),
             max_dimension: context.limits.max_texture_dimension_2d,
         }
     }
@@ -328,21 +328,7 @@ impl TexturePool {
     pub fn acquire(&self, key: TextureKey) -> DesignResult<PooledTexture> {
         key.validate(self.max_dimension)?;
         let lease = self.core.acquire(key, || {
-            self.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("akort-pooled-texture"),
-                size: wgpu::Extent3d {
-                    width: key.width,
-                    height: key.height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: key.sample_count,
-                dimension: wgpu::TextureDimension::D2,
-                format: key.format.to_wgpu(),
-                usage: key.usage,
-                view_formats: &[],
-                texture_binding_view_dimension: None,
-            })
+            self.memory.create_texture("akort-pooled-texture", key)
         })?;
         Ok(PooledTexture { lease })
     }

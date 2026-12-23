@@ -8,6 +8,7 @@ use super::coverage::{stroke_area, stroke_radii};
 use super::paint::{ImageFill, image_placement, samples_nearest};
 use super::*;
 use crate::ir::{BooleanOp, ColorRgba, ImageFilters, ImageScaleMode, StrokeCap, StrokeJoin};
+use crate::limits::MAX_RENDER_PIXELS;
 use crate::raster::cpu::{CpuReplayParams, CpuTinySkiaBackend};
 use crate::raster::display_list::{
     BooleanExpr, DisplayListBuilder, PackedGradientStop, PaintCmd, PathVerb,
@@ -599,8 +600,13 @@ fn boolean_strokes_round_and_pad_like_the_cpu() {
     let bleeding = rect([0, 2], [40, 24]);
     assert_eq!(stroke_area(bleeding, 5, [40, 24]), rect([-1, -1], [41, 25]));
     // At the pixel limit the CPU's buffer has no room for the border.
-    let full = PixelRect::of_frame([2048, 2048]);
-    assert_eq!(stroke_area(full, 2, [2048, 2048]), full);
+    let size = [8192, 4096];
+    assert_eq!(
+        size.map(u64::from).iter().product::<u64>(),
+        MAX_RENDER_PIXELS
+    );
+    let full = PixelRect::of_frame(size);
+    assert_eq!(stroke_area(full, 2, size), full);
 
     let frame = PixelRect::of_frame([100, 70]);
     let snapped = rect([65, 3], [90, 66]).snapped_within(frame);

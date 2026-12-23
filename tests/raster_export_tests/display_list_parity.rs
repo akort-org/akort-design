@@ -22,8 +22,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 
 use crate::common::{
-    MockAssets, MockIcons, MockTextShaper, make_node, make_solid_png, pixel_at, render_svg_to_rgba,
-    solid_paint,
+    MockAssets, MockIcons, MockTextShaper, make_node, make_solid_png, memory_ceiling_budget,
+    pixel_at, render_svg_to_rgba, solid_paint,
 };
 
 const PAGE: &str = "page";
@@ -44,7 +44,7 @@ fn diag_count(out: &RasterOutput, code: &str) -> usize {
 }
 
 fn png_peak_bytes(image: &RgbaImage) -> usize {
-    let budget = RequestMemoryBudget::default();
+    let budget = memory_ceiling_budget();
     encode_rgba_png_deterministic_budgeted(image, &budget).expect("encode reference png");
     budget.peak_bytes()
 }
@@ -78,7 +78,7 @@ fn display_list_budget_is_released_before_png_encoding() {
 
     let (shaper, assets) = (MockTextShaper::new(), MockAssets::new());
     let resolved = ResolvedView::default();
-    let budget = RequestMemoryBudget::default();
+    let budget = memory_ceiling_budget();
     let opts = RasterOptions {
         budget: budget.clone(),
         ..RasterOptions::default()
@@ -212,7 +212,7 @@ fn forced_1x_budget(ample: &RgbaImage) -> RequestMemoryBudget {
 fn stroke_paths_agree_between_2x_and_forced_1x() {
     const GREEN: [u8; 4] = [0, 255, 0, 255];
 
-    let at_2x = render_strokes(RenderBackend::Cpu, RequestMemoryBudget::default());
+    let at_2x = render_strokes(RenderBackend::Cpu, memory_ceiling_budget());
     assert_eq!((at_2x.image.width, at_2x.image.height), (2048, 64));
     assert_eq!(diag_count(&at_2x, BUDGET_FALLBACK), 0);
     let at_1x = render_strokes(RenderBackend::Cpu, forced_1x_budget(&at_2x.image));
@@ -437,7 +437,7 @@ fn render_icon_scene(
 
 fn render_icon(name: &str) -> RasterOutput {
     let bounds = [0.0, 0.0, 64.0, 32.0];
-    let out = render_icon_scene(name, bounds, None, RequestMemoryBudget::default());
+    let out = render_icon_scene(name, bounds, None, memory_ceiling_budget());
     assert_eq!((out.image.width, out.image.height), (64, 32), "{name}");
     out
 }
@@ -552,7 +552,7 @@ fn auto_backend_matches_cpu_and_reports_the_fallback_once() {
         }
         cpu
     };
-    let cpu = check_auto(&RequestMemoryBudget::default, 0);
+    let cpu = check_auto(&memory_ceiling_budget, 0);
     let _ = check_auto(&|| forced_1x_budget(&cpu.image), 1);
 }
 
@@ -747,7 +747,7 @@ fn display_list_reservation_covers_allocated_capacity() {
     let identity = Transform2D::identity();
     let color = ColorRgba::new(1.0, 0.0, 0.0, 1.0);
 
-    let budget = RequestMemoryBudget::default();
+    let budget = memory_ceiling_budget();
     let mut builder =
         DisplayListBuilder::new([0.0, 0.0, 8.0, 8.0], None, budget.clone()).expect("builder");
     let line = PathData {
@@ -818,7 +818,7 @@ fn display_list_reservation_covers_allocated_capacity() {
 }
 
 #[test]
-fn deeply_nested_icon_opacity_fits_the_default_budget() {
+fn deeply_nested_icon_opacity_fits_a_64_mib_budget() {
     const EDGE: f32 = 2048.0;
     let mut board = make_node(BOARD, NodeKind::Frame, 0.0, 0.0, EDGE, EDGE);
     board.is_artboard = true;
@@ -826,7 +826,7 @@ fn deeply_nested_icon_opacity_fits_the_default_budget() {
         "nested-opacity",
         [992.0, 992.0, 64.0, 64.0],
         Some(board),
-        RequestMemoryBudget::default(),
+        memory_ceiling_budget(),
     );
     assert_eq!((out.image.width, out.image.height), (2048, 2048));
     assert_eq!(diag_count(&out, BUDGET_FALLBACK), 0);
@@ -857,7 +857,7 @@ fn render_shapes(name: &str, clipped: bool, filled: bool) -> RgbaImage {
         board.fills.push(solid_paint(1.0, 1.0, 1.0, 1.0));
     }
     let bounds = [0.0, 0.0, 64.0, 64.0];
-    let out = render_icon_scene(name, bounds, Some(board), RequestMemoryBudget::default());
+    let out = render_icon_scene(name, bounds, Some(board), memory_ceiling_budget());
     assert_eq!((out.image.width, out.image.height), (64, 64));
     assert_eq!(diag_count(&out, BUDGET_FALLBACK), 0);
     out.image
@@ -899,13 +899,8 @@ fn thin_icon_strokes_match_resvg() {
     for name in ["thin-0.5-small", "thin-1-small"] {
         let verbatim = format!("{name}-verbatim");
         let svg = SvgIcons.resolve_svg(name).expect("small thin icon");
-        let at_2x = render_icon_scene(name, small_bounds, None, RequestMemoryBudget::default());
-        let routed = render_icon_scene(
-            &verbatim,
-            small_bounds,
-            None,
-            RequestMemoryBudget::default(),
-        );
+        let at_2x = render_icon_scene(name, small_bounds, None, memory_ceiling_budget());
+        let routed = render_icon_scene(&verbatim, small_bounds, None, memory_ceiling_budget());
         assert_same_pixels(&format!("{name} 2x route"), &at_2x.image, &routed.image);
         let direct = direct_resvg_2x(svg, tiny_skia::Color::TRANSPARENT);
         assert_same_pixels(&format!("{name} 2x direct"), &at_2x.image, &direct);
@@ -916,7 +911,7 @@ fn thin_icon_strokes_match_resvg() {
         let verbatim = format!("{name}-verbatim");
         let svg = SvgIcons.resolve_svg(name).expect("thin icon");
 
-        let ample = RequestMemoryBudget::default;
+        let ample = memory_ceiling_budget;
         let at_2x = render_icon_scene(name, bounds, None, ample());
         assert_eq!(diag_count(&at_2x, BUDGET_FALLBACK), 0, "{name}");
         let inked = at_2x
@@ -979,13 +974,13 @@ fn thin_icon_strokes_match_resvg() {
         "single-multiply",
         [0.0, 0.0, 64.0, 64.0],
         Some(board.clone()),
-        RequestMemoryBudget::default(),
+        memory_ceiling_budget(),
     );
     let routed = render_icon_scene(
         "single-multiply-verbatim",
         [0.0, 0.0, 64.0, 64.0],
         Some(board),
-        RequestMemoryBudget::default(),
+        memory_ceiling_budget(),
     );
     assert_same_pixels("clipped single multiply", &native.image, &routed.image);
     assert_eq!(pixel_at(&native.image, 32, 32), RED);

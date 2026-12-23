@@ -5,13 +5,15 @@ use akort_design::ir::{
     PreparedRenderData, PreservedFigData, RawBlobRef, ResolvedView, RgbaImage, Stroke, StrokeAlign,
     StrokeCap, StrokeJoin, TextData, TextRun, TextStyle, VectorData, WireGuid,
 };
-use akort_design::limits::MAX_PEAK_REQUEST_BYTES;
 use akort_design::raster::{RasterOptions, Rasterizer, RequestMemoryBudget, export_svg};
 use akort_design::text_icons::CosmicTextShaper;
 use akort_design::traits::TextShaper;
 use base64::Engine as _;
 
-use crate::common::{MockAssets, MockIcons, MockTextShaper, make_node, pixel_at, solid_paint};
+use crate::common::{
+    MEMORY_CEILING_BYTES, MockAssets, MockIcons, MockTextShaper, make_node, memory_ceiling_budget,
+    pixel_at, solid_paint,
+};
 
 #[test]
 fn face_index_one_in_ttc_renders_distinct_glyphs() {
@@ -484,8 +486,12 @@ fn f183_large_layer_blur_renders_at_2x_without_band_seam_at_row_288() {
         doc.nodes.insert(root.id.clone(), root);
         doc.nodes.insert(rect.id.clone(), rect);
 
+        let opts = RasterOptions {
+            budget: memory_ceiling_budget(),
+            ..RasterOptions::default()
+        };
         let out = Rasterizer::new(&doc, &resolved, &assets, &shaper, &icons)
-            .render_node(&NodeId::new("blur-frame"), &RasterOptions::default())
+            .render_node(&NodeId::new("blur-frame"), &opts)
             .expect("render wide frame with 128px layer blur");
         assert_eq!((out.image.width, out.image.height), (w, h));
         assert!(
@@ -561,10 +567,10 @@ fn f183_chained_bg_blur_siblings_render_at_2x_and_fall_back_to_1x_on_a_tight_bud
         (out, fell_back)
     };
 
-    let (at_2x, fell_back) = render_with(MAX_PEAK_REQUEST_BYTES);
+    let (at_2x, fell_back) = render_with(MEMORY_CEILING_BYTES);
     assert!(
         !fell_back,
-        "expected a 2x render within the default budget, got {:?}",
+        "expected a 2x render within 64 MiB, got {:?}",
         at_2x.diagnostics
     );
     assert!(pixel_at(&at_2x.image, 640, 204)[3] > 0);

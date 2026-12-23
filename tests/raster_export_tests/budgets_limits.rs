@@ -25,14 +25,21 @@ fn budget_rejects_oversized_render_surface_before_alloc() {
     let resolved = ResolvedView::default();
 
     let mut doc = AkDesignDocument::default();
-    let big = make_node("big", NodeKind::Frame, 0.0, 0.0, 3000.0, 2000.0);
+    let big = make_node("big", NodeKind::Frame, 0.0, 0.0, 8192.0, 4097.0);
     doc.nodes.insert(big.id.clone(), big);
 
     let r = Rasterizer::new(&doc, &resolved, &assets, &shaper, &icons);
     let err = r
         .render_node(&NodeId::new("big"), &RasterOptions::default())
         .expect_err("surface > MAX_RENDER_PIXELS must fail");
-    assert!(matches!(err, DesignError::LimitExceeded { .. }));
+    assert!(matches!(
+        err,
+        DesignError::LimitExceeded {
+            limit: "MAX_RENDER_PIXELS",
+            actual: 33_562_624,
+            max: 33_554_432,
+        }
+    ));
 
     let mut small_doc = AkDesignDocument::default();
     let small = make_node("small", NodeKind::Frame, 0.0, 0.0, 64.0, 64.0);
@@ -209,7 +216,7 @@ fn budget_rejects_pixel_diff_buffer_overflow() {
 
 #[test]
 fn budget_24mib_resident_plus_48mib_diff_fails_closed() {
-    let budget = RequestMemoryBudget::default();
+    let budget = RequestMemoryBudget::new(64 * 1024 * 1024);
     let resident = budget
         .try_reserve(24 * 1024 * 1024)
         .expect("reserve 24 MiB resident");

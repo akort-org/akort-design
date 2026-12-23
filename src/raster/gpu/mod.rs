@@ -35,11 +35,11 @@ pub const MAX_GPU_DRAW_CALLS: u64 = 100_000;
 /// Hard cap on shaded or copied texels across every pass of one frame.
 pub const MAX_GPU_TEXEL_OPS: u64 = 8_000_000_000;
 /// Hard cap on vertices produced by flattening one path.
-pub const MAX_FLATTEN_VERTICES_PER_PATH: usize = 250_000;
+pub const MAX_FLATTEN_VERTICES_PER_PATH: usize = 500_000;
 /// Hard cap on triangles produced by flattening one path.
-pub const MAX_FLATTEN_TRIANGLES_PER_PATH: usize = 83_333;
+pub const MAX_FLATTEN_TRIANGLES_PER_PATH: usize = 166_666;
 /// Hard cap on flattened vertices across one frame.
-pub const MAX_FLATTEN_VERTICES_PER_FRAME: usize = 4_000_000;
+pub const MAX_FLATTEN_VERTICES_PER_FRAME: usize = 8_000_000;
 /// Largest blur sigma in pixels that is never approximated, whatever it costs.
 const EXACT_BLUR_SIGMA: f32 = 24.0;
 /// Default VRAM budget for native targets (4 GiB); an adapter with less free memory steps down when it refuses an allocation.

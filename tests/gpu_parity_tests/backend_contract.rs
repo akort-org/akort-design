@@ -81,7 +81,7 @@ fn unaligned_rows_are_read_back_without_shear() {
     }
 }
 
-/// Finite, but at a tolerance of 0.0025 px kurbo would need about 1e11 quads for it.
+/// Finite, but at the GPU flattening tolerance kurbo would need on the order of 1e11 quads for it.
 fn pathological_cubic() -> PathData {
     let points = vec![[0.0, 0.0], [1e30, -1e30], [-1e30, 1e30], [1.0, 1.0]];
     PathData {

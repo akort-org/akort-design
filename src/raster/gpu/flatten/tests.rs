@@ -188,7 +188,9 @@ fn oversized_paths_are_rejected_before_any_allocation() {
         assert_eq!((budget.peak_bytes(), frame.vertices()), (0, 0));
     }
     let at_cap = flatten(&zigzag(MAX_FLATTEN_TRIANGLES_PER_PATH)).fan_triangles();
-    assert!((80_000..MAX_FLATTEN_TRIANGLES_PER_PATH).contains(&at_cap));
+    assert!(
+        (MAX_FLATTEN_TRIANGLES_PER_PATH - 4_000..MAX_FLATTEN_TRIANGLES_PER_PATH).contains(&at_cap)
+    );
 }
 
 #[test]
@@ -420,5 +422,61 @@ fn scissored_cost_covers_what_is_drawn_and_shrinks_with_the_scissor() {
             assert!((drawn..full).contains(&cost), "{area:?}: {drawn} {cost}");
         }
         assert_eq!(flat.scissored_sample_ops([200, 200], [250, 250]), 0);
+    }
+}
+
+#[test]
+fn small_glyph_quadratic_dot_keeps_msaa_samples_within_curve() {
+    // 12px JetBrains Mono `i` dot (Vesuvite t05-1-285) at 2x supersampling: both lower MSAA
+    // samples sit ~0.001-0.002 target px inside the bottom quadratic arcs.
+    let verbs = [
+        MoveTo, QuadTo, QuadTo, QuadTo, QuadTo, QuadTo, QuadTo, QuadTo, QuadTo, Close,
+    ];
+    let points: [[f32; 2]; 17] = [
+        [0.31500003, 0.64900005],
+        [0.282, 0.64900005],
+        [0.263, 0.666],
+        [0.24400002, 0.683],
+        [0.24400002, 0.712],
+        [0.24400002, 0.74200004],
+        [0.263, 0.75900006],
+        [0.282, 0.777],
+        [0.31500003, 0.777],
+        [0.34800002, 0.777],
+        [0.367, 0.75900006],
+        [0.386, 0.74200004],
+        [0.386, 0.712],
+        [0.386, 0.683],
+        [0.367, 0.666],
+        [0.34800002, 0.64900005],
+        [0.31500003, 0.64900005],
+    ];
+    let dot = path(&verbs, &points);
+    // 2x supersampling around baseline y=705, origin x=347.90625, font_size=12 (y-flipped).
+    let ts = Transform2D {
+        m00: 24.0,
+        m01: 0.0,
+        m02: 347.90625 * 2.0,
+        m10: 0.0,
+        m11: -24.0,
+        m12: 705.0 * 2.0,
+    };
+    let budget = RequestMemoryBudget::default();
+    let mut frame = FrameFlattenTracker::default();
+    let flat = flatten_path(
+        &dot,
+        PathFillRule::NonZero,
+        &ts,
+        [2880, 1800],
+        &budget,
+        &mut frame,
+    )
+    .unwrap();
+    for [x1x, y1x] in [[351.4375_f64, 697.1875_f64], [351.9375, 697.1875]] {
+        assert_ne!(
+            fan_winding(&flat, x1x * 2.0, y1x * 2.0),
+            0,
+            "sample ({x1x}, {y1x}) should stay inside flattened quadratic dot"
+        );
     }
 }

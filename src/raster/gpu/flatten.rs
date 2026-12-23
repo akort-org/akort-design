@@ -20,7 +20,7 @@ mod overlap;
 mod tests;
 
 /// Flattening tolerance in target pixels.
-pub const TARGET_FLATTEN_TOL_PX: f64 = 0.0025;
+pub const TARGET_FLATTEN_TOL_PX: f64 = 0.001;
 /// Ceiling on the path-local tolerance, so zoomed-out paths stay accurate.
 pub const MAX_LOCAL_FLATTEN_TOL: f64 = 0.01;
 /// Transforms whose largest stretch is at or below this collapse every path to nothing.

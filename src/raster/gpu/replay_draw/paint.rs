@@ -150,13 +150,14 @@ fn resolve_image(
     paint: ReadyPaint,
 ) -> DesignResult<Option<ReadyPaint>> {
     let canvas = transform2d_to_skia(paint.canvas_ts);
+    let coverage_ts = CpuTinySkiaBackend::thumbnail_coverage_ts(canvas, session.samples_per_px);
     let node_size = placed_node_size(&paint);
     let choice = if fill.scale_mode == ImageScaleMode::Tile {
         Ok(None)
     } else {
         session.with_reclaim(|s| {
             CpuTinySkiaBackend::thumbnail_choice(s.assets, s.budget, asset_hash, node_id, |size| {
-                covers_drawn_size(&fill, canvas, node_size, size)
+                covers_drawn_size(&fill, coverage_ts, node_size, size)
             })
         })?
     };
@@ -398,6 +399,18 @@ mod tests {
         let (node, image) = ([120.0, 60.0], [240.0, 100.0]);
         assert!(!covers(ImageScaleMode::Fill, node, image));
         assert!(covers(ImageScaleMode::Fit, node, image));
+    }
+
+    #[test]
+    fn a_1x_replay_needs_the_same_thumbnail_as_a_2x_replay() {
+        for (side, expected) in [(120.0, false), (228.0, false), (240.0, true), (270.0, true)] {
+            for samples_per_px in [1.0, 2.0] {
+                let canvas = Transform::from_scale(samples_per_px, samples_per_px);
+                let ts = CpuTinySkiaBackend::thumbnail_coverage_ts(canvas, samples_per_px);
+                let covers = covers_drawn_size(&ImageFill::default(), ts, [120.0; 2], [side; 2]);
+                assert_eq!(covers, expected, "{side} px at {samples_per_px}x");
+            }
+        }
     }
 
     #[test]

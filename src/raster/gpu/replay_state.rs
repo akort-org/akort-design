@@ -289,6 +289,8 @@ pub struct GpuReplaySession<'a> {
     pub diagnostics: &'a mut Vec<CapabilityDiagnostic>,
     pub viewport_ts: Transform2D,
     pub eff_scale: f32,
+    /// Canvas pixels per output pixel along each axis: 2 in a supersampled replay, else 1.
+    pub(super) samples_per_px: f32,
     pub target_size: [u32; 2],
     /// Any allocating method may submit and replace it, so never cache it across calls.
     pub encoder: FrameEncoder,
@@ -319,6 +321,7 @@ impl<'a> GpuReplaySession<'a> {
             diagnostics: inputs.diagnostics,
             viewport_ts: inputs.viewport_ts,
             eff_scale: inputs.eff_scale,
+            samples_per_px: 1.0,
             target_size: inputs.target_size,
             target_stack: Vec::new(),
             retained_buffers: Vec::new(),

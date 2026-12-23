@@ -599,13 +599,19 @@ impl ImportResources {
                     .unwrap_or_default()
             };
             let text_style = if kind == SharedStyleKind::Text {
-                Some(text_style_from_nc(
+                let mut style = text_style_from_nc(
                     &nc,
                     &TextStyle::default(),
                     ctx.schema,
                     &self.names.tokens,
                     ctx.wire_to_sha256,
-                ))
+                );
+                // The paint of a Figma text style is only its sample; it never colours the texts that use it.
+                if self.purpose == ImportPurpose::RenderOnly {
+                    style.color = None;
+                    style.color_token = None;
+                }
+                Some(style)
             } else {
                 None
             };
@@ -658,5 +664,134 @@ impl ImportResources {
                 .insert(name.clone(), SharedStyle { name, ..style });
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::fixtures::KIWI_SCHEMA_BIN;
+    use crate::ir::{ColorRgba, NodeKind, is_unfilled_stored_text};
+    use crate::kiwi::convert::utf::{color_to_kiwi, guid_to_kiwi};
+    use crate::kiwi::convert::variables::make_variable_alias_data;
+    use crate::kiwi::convert::{FigImportSource, import_fig, import_fig_for_render};
+    use crate::kiwi::render_scan::RenderScope;
+    use crate::kiwi::{
+        FIG_KIWI_DEFAULT_VERSION, FigContainerKind, encode_fig_container, encode_message,
+        try_default_fig_schema,
+    };
+    use crate::limits::DesignLimits;
+
+    use super::*;
+
+    const DOCUMENT: WireGuid = wire_guid(0, 0);
+    const PAGE: WireGuid = wire_guid(0, 1);
+    const INTERNAL: WireGuid = wire_guid(0, 2);
+    const STYLE: WireGuid = wire_guid(1, 2);
+    const LABEL: WireGuid = wire_guid(1, 3);
+    const SAMPLE_TOKEN: WireGuid = wire_guid(1, 50);
+
+    const fn wire_guid(session_id: u32, local_id: u32) -> WireGuid {
+        WireGuid {
+            session_id,
+            local_id,
+        }
+    }
+
+    fn obj<const N: usize>(fields: [(&str, KiwiValue); N]) -> KiwiValue {
+        KiwiValue::Object(fields.map(|(name, value)| (name.to_owned(), value)).into())
+    }
+
+    fn text(value: &str) -> KiwiValue {
+        KiwiValue::String(value.to_owned())
+    }
+
+    fn record<const N: usize>(
+        (guid, kind, name): (WireGuid, &str, &str),
+        parent: Option<WireGuid>,
+        extra: [(&str, KiwiValue); N],
+    ) -> KiwiValue {
+        let mut fields = BTreeMap::from([
+            ("guid".to_owned(), guid_to_kiwi(guid)),
+            ("phase".to_owned(), KiwiValue::enum_named("CREATED")),
+            ("type".to_owned(), KiwiValue::enum_named(kind)),
+            ("name".to_owned(), text(name)),
+        ]);
+        if let Some(parent) = parent {
+            let index = obj([("guid", guid_to_kiwi(parent)), ("position", text("!"))]);
+            fields.insert("parentIndex".to_owned(), index);
+        }
+        fields.extend(extra.map(|(name, value)| (name.to_owned(), value)));
+        KiwiValue::Object(fields)
+    }
+
+    /// A text without a paint whose text style has a black sample paint bound to a variable.
+    fn fig_with_sampled_text_style() -> Vec<u8> {
+        let sample = obj([
+            ("type", KiwiValue::enum_named("SOLID")),
+            ("color", color_to_kiwi(ColorRgba::default())),
+            ("colorVar", make_variable_alias_data(SAMPLE_TOKEN, "COLOR")),
+        ]);
+        let style = [
+            ("styleType", KiwiValue::enum_named("TEXT")),
+            ("fontSize", KiwiValue::Float(20.0)),
+            ("fillPaints", KiwiValue::Array(vec![sample])),
+        ];
+        let label = [
+            ("styleIdForText", obj([("guid", guid_to_kiwi(STYLE))])),
+            ("textData", obj([("characters", text("Label"))])),
+        ];
+        let internal = [("internalOnly", KiwiValue::Bool(true))];
+        let records = vec![
+            record((DOCUMENT, "DOCUMENT", "Document"), None, []),
+            record((PAGE, "CANVAS", "Page"), Some(DOCUMENT), []),
+            record((INTERNAL, "CANVAS", "Internal"), Some(DOCUMENT), internal),
+            record((STYLE, "TEXT", "Body"), Some(INTERNAL), style),
+            record((LABEL, "TEXT", "Label"), Some(PAGE), label),
+        ];
+        let message = obj([
+            ("type", KiwiValue::enum_named("NODE_CHANGES")),
+            ("nodeChanges", KiwiValue::Array(records)),
+        ]);
+        let schema = try_default_fig_schema().expect("schema");
+        let data = encode_message(schema, "Message", &message).expect("message");
+        let kind = FigContainerKind::Design;
+        encode_fig_container(kind, FIG_KIWI_DEFAULT_VERSION, KIWI_SCHEMA_BIN, &data).expect("fig")
+    }
+
+    fn body_style(doc: &AkDesignDocument) -> &TextStyle {
+        let style = &doc.styles["Body"];
+        assert_eq!(style.kind, SharedStyleKind::Text);
+        style.text_style.as_ref().expect("text style")
+    }
+
+    #[test]
+    fn render_only_text_style_drops_its_sample_paint_so_an_unfilled_text_stays_hidden() {
+        let bytes = fig_with_sampled_text_style();
+        let (budget, limits) = (RequestMemoryBudget::default(), DesignLimits::default());
+        let source = FigImportSource::Bytes(&bytes);
+        let (doc, _) = import_fig_for_render(source, RenderScope::Document, &budget, &limits)
+            .expect("render-only import");
+        let style = body_style(&doc);
+        assert_eq!(style.font_size, 20.0);
+        assert_eq!(style.color, None);
+        assert_eq!(style.color_token, None);
+
+        let mut nodes = doc.nodes.values();
+        let label = nodes
+            .find(|node| node.wire_guid == Some(LABEL))
+            .expect("label");
+        assert_eq!(label.kind, NodeKind::Text);
+        let style_ref = label.style_refs.get("text").map(String::as_str);
+        assert_eq!(style_ref, Some("Body"));
+        assert!(is_unfilled_stored_text(&doc, label));
+    }
+
+    #[test]
+    fn editable_text_style_keeps_its_sample_paint() {
+        let (doc, _) = import_fig(&fig_with_sampled_text_style()).expect("editable import");
+        let style = body_style(&doc);
+        assert_eq!(style.font_size, 20.0);
+        assert_eq!(style.color, Some(ColorRgba::default()));
+        assert_eq!(style.color_token, Some(SAMPLE_TOKEN.to_string()));
     }
 }

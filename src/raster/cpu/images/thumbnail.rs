@@ -2,6 +2,8 @@
 
 use std::io::Read;
 
+use tiny_skia::Transform;
+
 use super::probe_image_header;
 use crate::error::DesignResult;
 use crate::fs_section::design_from_io;
@@ -13,7 +15,16 @@ use crate::traits::AssetLookup;
 /// Bytes read to find an image's size: the first suffices for PNG and WebP, the rest are for JPEG.
 const HEADER_PREFIX_LENS: [usize; 3] = [32, 4 * 1024, 128 * 1024];
 
+/// Pixels per output pixel that a thumbnail must supply, whether or not the canvas has that many.
+const THUMBNAIL_SAMPLES_PER_PX: f32 = 2.0;
+
 impl CpuTinySkiaBackend<'_> {
+    /// `canvas_ts` as it would be on the 2x canvas, so that a 1x fallback picks the same images.
+    pub(crate) fn thumbnail_coverage_ts(canvas_ts: Transform, samples_per_px: f32) -> Transform {
+        let scale = THUMBNAIL_SAMPLES_PER_PX / samples_per_px;
+        canvas_ts.post_scale(scale, scale)
+    }
+
     /// `Ok(Some(hash))`: draw this stored thumbnail instead; `Ok(None)`: draw the image itself;
     /// `Err(diagnostic)`: a thumbnail is named but unusable, to be reported if the image is drawn reduced.
     pub(crate) fn thumbnail_choice(
@@ -89,7 +100,7 @@ fn probe_stream_header(
 #[cfg(test)]
 mod tests {
     use image::{ImageFormat, Rgba, RgbaImage};
-    use tiny_skia::{FillRule, PathBuilder, Pixmap, Rect, Transform};
+    use tiny_skia::{FillRule, PathBuilder, Pixmap, Rect};
 
     use super::super::PaintGeometry;
     use super::super::tests::assets::{OneAsset, Served, encode, small_jpeg, small_png};
@@ -163,16 +174,27 @@ mod tests {
 
     type Drawn = (Pixmap, Vec<String>, Vec<CapabilityDiagnostic>);
 
-    /// Fills a square node at `scale`; also returns the decoded hashes and the diagnostics.
+    /// [`draw_sampled`] on a supersampled canvas.
     fn draw(
         assets: &dyn AssetLookup,
         paint: &ResolvedPaint,
+        at: (u32, u32),
+    ) -> DesignResult<Drawn> {
+        draw_sampled(assets, paint, at, 2.0)
+    }
+
+    /// Fills a square node at `scale`; also returns the decoded hashes and the diagnostics.
+    fn draw_sampled(
+        assets: &dyn AssetLookup,
+        paint: &ResolvedPaint,
         (node, scale): (u32, u32),
+        samples_per_px: f32,
     ) -> DesignResult<Drawn> {
         let budget = RequestMemoryBudget::default();
         let dl = DisplayListBuilder::new([0.0; 4], None, budget.clone())?.finish();
         let before = budget.current_bytes();
         let mut backend = CpuTinySkiaBackend::new(assets, budget.clone());
+        backend.samples_per_px = samples_per_px;
         let mut target = Pixmap::new(node * scale, node * scale).unwrap();
         let side = node as f32;
         let area = Rect::from_xywh(0.0, 0.0, side, side).unwrap();
@@ -234,6 +256,35 @@ mod tests {
         let poster = image_paint(ImageScaleMode::Fill, true);
         let (_, decoded, _) = draw(&pair(Some(png())), &poster, (4, 1)).unwrap();
         assert_eq!(decoded, ["asset-thumb"]);
+    }
+
+    #[test]
+    fn thumbnails_must_cover_twice_the_output_size_on_every_canvas() {
+        let fill = image_paint(ImageScaleMode::Fill, false);
+        // A 10 px node in the output, drawn on a 1x and on a 2x canvas.
+        for (side, covers) in [
+            (10, false),
+            (15, false),
+            (19, false),
+            (20, true),
+            (24, true),
+        ] {
+            let assets = pair(Some((solid(side, BLUE), Served::InMemory)));
+            let expected = if covers { "asset-thumb" } else { "asset-image" };
+            for (scale, samples_per_px) in [(1, 1.0), (2, 2.0)] {
+                let drawn = draw_sampled(&assets, &fill, (10, scale), samples_per_px);
+                let (_, decoded, _) = drawn.unwrap();
+                assert_eq!(decoded, [expected], "{side} px at {samples_per_px}x");
+            }
+        }
+    }
+
+    #[test]
+    fn the_supersampled_canvas_keeps_its_coverage_transform() {
+        let ts = Transform::from_row(1.3, 0.2, -0.7, 2.1, 5.5, -3.25);
+        assert_eq!(CpuTinySkiaBackend::thumbnail_coverage_ts(ts, 2.0), ts);
+        let doubled = CpuTinySkiaBackend::thumbnail_coverage_ts(ts, 1.0);
+        assert_eq!(doubled, ts.post_scale(2.0, 2.0));
     }
 
     #[test]

@@ -9,7 +9,9 @@ use crate::kiwi::schema_table::KiwiValue;
 
 use super::{InstanceFacts, OverridePathIndex, Step};
 
-const PROP_DEF_ENTRY_BYTES: usize = std::mem::size_of::<(WireGuid, PropDef)>() + 48;
+/// Covers a list of its own for every definition; a shared one costs less per owner.
+const PROP_DEF_ENTRY_BYTES: usize =
+    std::mem::size_of::<(WireGuid, Vec<PropDef>)>() + std::mem::size_of::<PropDef>() + 48;
 /// Parent links followed from one property definition, as in `resolve_prop_def_canonical_chains`.
 const MAX_PROP_DEF_CHAIN: usize = 16;
 
@@ -61,9 +63,11 @@ struct PropDef {
     parent: Option<WireGuid>,
 }
 
-/// Property definitions by GUID; a variant's definition names the one of its component set as parent.
+/// Property definitions by GUID, one per owner in recording order, as components may share a GUID.
+///
+/// A variant's definition names the one of its component set as parent.
 #[derive(Debug, Default)]
-pub(super) struct PropDefs(BTreeMap<WireGuid, PropDef>);
+pub(super) struct PropDefs(BTreeMap<WireGuid, Vec<PropDef>>);
 
 impl<T> PathRows<T> {
     /// `merge` joins the value of a repeated path with that of the later wire row.
@@ -222,15 +226,30 @@ impl PropDefs {
 
     pub(super) fn record(&mut self, nc: &KiwiValue, owner: WireGuid) {
         for (id, parent) in live_defs(nc) {
-            self.0.insert(id, PropDef { owner, parent });
+            let def = PropDef { owner, parent };
+            match self.0.get_mut(&id) {
+                Some(shared) => match shared.last_mut() {
+                    // A node is recorded once, so its repeated definitions are adjacent.
+                    Some(last) if last.owner == owner => *last = def,
+                    _ => shared.push(def),
+                },
+                None => {
+                    self.0.insert(id, vec![def]);
+                }
+            }
         }
+    }
+
+    /// Every definition recorded under `def`, the latest last.
+    fn entries(&self, def: WireGuid) -> &[PropDef] {
+        self.0.get(&def).map_or(&[], Vec::as_slice)
     }
 
     /// The definition on the component set that `def` stands for, or `def` itself.
     fn canonical(&self, def: WireGuid) -> WireGuid {
         let mut current = def;
         for _ in 0..MAX_PROP_DEF_CHAIN {
-            let parent = self.0.get(&current).and_then(|def| def.parent);
+            let parent = self.entries(current).last().and_then(|def| def.parent);
             let Some(parent) = parent.filter(|parent| *parent != current) else {
                 break;
             };
@@ -241,7 +260,7 @@ impl PropDefs {
 }
 
 impl OverridePathIndex {
-    /// Whether `def` belongs to a variant that sits beside `symbols`, the ones an instance uses.
+    /// Whether `def` belongs only to variants beside `symbols`, the ones an instance uses.
     ///
     /// Such an assignment is left over from another variant and has no effect.
     pub(in crate::kiwi::convert) fn is_sibling_variant_def(
@@ -249,15 +268,19 @@ impl OverridePathIndex {
         def: WireGuid,
         symbols: &[WireGuid],
     ) -> bool {
-        let defs = &self.prop_defs.0;
-        let Some(PropDef { owner, parent }) = defs.get(&def) else {
+        let entries = self.prop_defs.entries(def);
+        if entries.iter().any(|d| symbols.contains(&d.owner)) {
             return false;
-        };
-        let Some(set) = parent.and_then(|parent| defs.get(&parent)).map(|d| d.owner) else {
-            return false;
-        };
-        let in_set = |symbol: &WireGuid| self.nodes.get(symbol).and_then(|f| f.parent) == Some(set);
-        !symbols.contains(owner) && in_set(owner) && symbols.iter().any(in_set)
+        }
+        let parent_of = |node: &WireGuid| self.nodes.get(node).and_then(|facts| facts.parent);
+        entries.iter().any(|d| {
+            let (Some(set), Some(set_def)) = (parent_of(&d.owner), d.parent) else {
+                return false;
+            };
+            let set_defs = self.prop_defs.entries(set_def);
+            symbols.iter().any(|symbol| parent_of(symbol) == Some(set))
+                && set_defs.iter().any(|p| p.owner == set)
+        })
     }
 
     /// The symbols selected for the instance at the end of `trail`, that of the outermost instance first.

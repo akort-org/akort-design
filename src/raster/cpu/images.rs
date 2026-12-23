@@ -383,11 +383,12 @@ impl CpuTinySkiaBackend<'_> {
         let (mut thumbnail, mut unusable_thumbnail) = (None, None);
         if let Some(hash) = image_hash.filter(|_| !ir_paint.kind.repeats_image()) {
             let assets = self.assets;
+            let coverage_ts = Self::thumbnail_coverage_ts(geom.transform, self.samples_per_px);
             let choice = self.run_with_eviction_retry(|budget| {
                 Self::thumbnail_choice(assets, budget, hash, node_id, |size| {
                     ir_paint
                         .kind
-                        .thumbnail_covers(geom.node_size, geom.transform, size)
+                        .thumbnail_covers(geom.node_size, coverage_ts, size)
                 })
             })?;
             match choice {

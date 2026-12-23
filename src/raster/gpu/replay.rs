@@ -373,6 +373,7 @@ fn replay_once(
         target_size: target.target_size.map(|side| side * factor),
     };
     let mut replayer = GpuDisplayListReplayer::new(inputs, dl, target.background)?;
+    replayer.session.samples_per_px = scale;
     replayer.session.work.pyramid_large_blurs = attempt == ReplayAttempt::DoublePyramid;
     replayer.replay((factor == 2).then_some(target.target_size))
 }

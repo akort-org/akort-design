@@ -373,6 +373,34 @@ fn definitions_of_every_variant_selected_for_an_instance_count() {
 }
 
 #[test]
+fn definition_shared_by_variants_counts_for_each_owner() {
+    let mut f = swap_props();
+    f.add(6, 1, "FRAME", vec![prop_def(600, None)]);
+    // Variants 20 and 25 declare one GUID, the sibling last; variant 27 does not declare it.
+    f.add(20, 6, "SYMBOL", vec![prop_def(601, Some(600))]);
+    let link = obj(vec![
+        ("nodeField", KiwiValue::Uint(2)),
+        ("defID", guid_to_kiwi(g(601))),
+    ]);
+    let mut icon = key(901);
+    icon.push(symbol_data(30, &[]));
+    icon.push(("componentPropRefs", KiwiValue::Array(vec![link])));
+    f.add(21, 20, "INSTANCE", icon);
+    f.add(25, 6, "SYMBOL", vec![prop_def(601, Some(600))]);
+    f.add(27, 6, "SYMBOL", vec![]);
+
+    let extra = vec![symbol_data(20, &[]), assigned(&[(601, 40)])];
+    let scope = scoped(&mut f, 50, extra);
+    assert_eq!(f.resolve(&scope, &[901, 900]), gs(&[21, 41]));
+
+    let stale = |f: &Fixture, symbol| f.index.is_sibling_variant_def(g(601), &gs(&[symbol]));
+    assert!(!stale(&f, 20) && !stale(&f, 25) && stale(&f, 27));
+    // Another set that declares the parent GUID later does not hide the sibling.
+    f.add(7, 1, "FRAME", vec![prop_def(600, None)]);
+    assert!(!stale(&f, 20) && !stale(&f, 25) && stale(&f, 27));
+}
+
+#[test]
 fn only_resolve_path_counts_unresolved_segments() {
     let mut f = Fixture::default();
     f.add(10, 1, "SYMBOL", vec![]);

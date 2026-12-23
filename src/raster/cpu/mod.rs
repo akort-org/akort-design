@@ -87,6 +87,8 @@ pub(crate) struct CpuTinySkiaBackend<'a> {
     assets: &'a dyn AssetLookup,
     budget: RequestMemoryBudget,
     eff_scale: f32,
+    /// Canvas pixels per output pixel along each axis: 2 in the supersampled pass, else 1.
+    pub(super) samples_per_px: f32,
     visible_rows: Option<VisibleRows>,
     decoded_images: BTreeMap<String, DecodedAsset>,
     decoded_image_lru: VecDeque<String>,
@@ -104,6 +106,7 @@ impl<'a> CpuTinySkiaBackend<'a> {
             assets,
             budget,
             eff_scale: 1.0,
+            samples_per_px: 1.0,
             visible_rows: None,
             decoded_images: BTreeMap::new(),
             decoded_image_lru: VecDeque::new(),

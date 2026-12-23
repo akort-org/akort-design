@@ -1,16 +1,36 @@
 //! Embedded WGSL shader sources for the wgpu 31.0.1 renderer.
 
 pub const STENCIL_WGSL: &str = include_str!("stencil.wgsl");
-pub const PAINT_WGSL: &str = include_str!("paint.wgsl");
-pub const BLEND_WGSL: &str = include_str!("blend.wgsl");
-pub const BLUR_WGSL: &str = include_str!("blur.wgsl");
+pub const PAINT_WGSL: &str = concat!(
+    include_str!("exact.wgsl"),
+    include_str!("paint_eval.wgsl"),
+    include_str!("paint.wgsl"),
+);
+pub const BLEND_WGSL: &str = concat!(
+    include_str!("exact.wgsl"),
+    include_str!("paint_eval.wgsl"),
+    include_str!("blend.wgsl"),
+);
+pub const BLUR_WGSL: &str = concat!(include_str!("exact.wgsl"), include_str!("blur.wgsl"));
 pub const MORPH_WGSL: &str = include_str!("morph.wgsl");
-pub const COMPOSITE_WGSL: &str = include_str!("composite.wgsl");
+pub const COMPOSITE_WGSL: &str =
+    concat!(include_str!("exact.wgsl"), include_str!("composite.wgsl"));
 pub const RESOLVE_WGSL: &str = include_str!("resolve.wgsl");
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+const MODULES: [(&str, &str); 7] = [
+    ("stencil.wgsl", STENCIL_WGSL),
+    ("paint.wgsl", PAINT_WGSL),
+    ("blend.wgsl", BLEND_WGSL),
+    ("blur.wgsl", BLUR_WGSL),
+    ("morph.wgsl", MORPH_WGSL),
+    ("composite.wgsl", COMPOSITE_WGSL),
+    ("resolve.wgsl", RESOLVE_WGSL),
+];
 
 #[cfg(test)]
 mod source_tests {
-    use super::{BLEND_WGSL, PAINT_WGSL, STENCIL_WGSL};
+    use super::{PAINT_WGSL, STENCIL_WGSL};
 
     fn section<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
         let (_, tail) = source.split_once(start).expect(start);
@@ -18,25 +38,16 @@ mod source_tests {
     }
 
     #[test]
-    fn shared_wgsl_sections_are_byte_identical() {
-        let paint = |source| {
-            section(
-                source,
-                "// ---- Shared paint",
-                "// ---- End of shared paint",
-            )
-        };
-        assert!(paint(PAINT_WGSL).contains("fn eval_paint"));
-        assert_eq!(paint(PAINT_WGSL), paint(BLEND_WGSL));
-
-        let to_clip = |source| section(source, "fn target_to_clip", "\n}\n");
-        let uniform = |source| section(source, "struct PaintUniform {", "\n}\n");
-        for source in [STENCIL_WGSL, BLEND_WGSL] {
-            assert_eq!(to_clip(source), to_clip(PAINT_WGSL));
-            assert_eq!(uniform(source), uniform(PAINT_WGSL));
+    fn stencil_and_paint_place_vertices_with_the_same_code() {
+        for start in ["fn target_to_clip", "struct PaintUniform {"] {
+            let [stencil, paint] =
+                [STENCIL_WGSL, PAINT_WGSL].map(|source| section(source, start, "\n}\n"));
+            assert_eq!(stencil, paint);
         }
     }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod gpu_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod portability_tests;

@@ -36,11 +36,6 @@ fn round_half_away(v: vec4<f32>) -> vec4<f32> {
     return select(-r, r, v >= vec4<f32>(0.0));
 }
 
-// The bound is never reached; it keeps drivers from fusing a product into a following add (CPU rounds both).
-fn unfused(product: vec4<f32>) -> vec4<f32> {
-    return min(product, vec4<f32>(65536.0));
-}
-
 fn clamp_texel(at: vec2<i32>) -> vec2<i32> {
     return clamp(at, vec2<i32>(0), vec2<i32>(u.size.xy) - vec2<i32>(1));
 }

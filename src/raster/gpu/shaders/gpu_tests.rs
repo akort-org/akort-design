@@ -18,16 +18,6 @@ use crate::error::DesignResult;
 use crate::ir::{BlendMode, ImageFilters, Transform2D};
 use crate::limits::RequestMemoryBudget;
 
-const MODULES: [(&str, &str); 7] = [
-    ("stencil.wgsl", STENCIL_WGSL),
-    ("paint.wgsl", PAINT_WGSL),
-    ("blend.wgsl", BLEND_WGSL),
-    ("blur.wgsl", BLUR_WGSL),
-    ("morph.wgsl", MORPH_WGSL),
-    ("composite.wgsl", COMPOSITE_WGSL),
-    ("resolve.wgsl", RESOLVE_WGSL),
-];
-
 const SIZE: u32 = 16;
 const MIB: usize = 1024 * 1024;
 const CLEAR: [u8; 4] = [0; 4];
@@ -644,4 +634,5 @@ fn wgsl_struct_offsets_and_strides_match_the_packed_bytes() {
     assert_eq!(bytes, composite);
 }
 
+mod exact;
 mod passes;

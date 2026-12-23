@@ -41,11 +41,6 @@ fn round_half_away(v: vec4<f32>) -> vec4<f32> {
     return select(-r, r, v >= vec4<f32>(0.0));
 }
 
-// The bound is never reached; it keeps drivers from fusing a product into a following add (CPU rounds both).
-fn unfused(product: vec4<f32>) -> vec4<f32> {
-    return min(product, vec4<f32>(65536.0));
-}
-
 fn to_bytes(texel: vec4<f32>) -> vec4<u32> {
     return vec4<u32>(round_half_away(texel * 255.0));
 }
@@ -117,33 +112,6 @@ fn byte_to_unit(byte: u32) -> f32 {
     let fraction = byte * 0x01010101u;
     let mantissa = (fraction >> shift) + ((fraction >> (shift - 1u)) & 1u);
     return bitcast<f32>(((shift + 118u) << 23u) + (mantissa - 0x800000u));
-}
-
-// Correctly rounded n / d for normal positive values with n <= d; zero n gives zero.
-fn div_exact(n: f32, d: f32) -> f32 {
-    if n <= 0.0 {
-        return 0.0;
-    }
-    let n_bits = bitcast<u32>(n);
-    let d_bits = bitcast<u32>(d);
-    let divisor = (d_bits & 0x7fffffu) | 0x800000u;
-    var remainder = (n_bits & 0x7fffffu) | 0x800000u;
-    var exponent = 127u + (n_bits >> 23u) - (d_bits >> 23u);
-    if remainder < divisor {
-        remainder = remainder << 1u;
-        exponent -= 1u;
-    }
-    var quotient = 0u;
-    for (var i = 0u; i < 25u; i++) {
-        quotient = quotient << 1u;
-        if remainder >= divisor {
-            remainder -= divisor;
-            quotient |= 1u;
-        }
-        remainder = remainder << 1u;
-    }
-    let mantissa = (quotient >> 1u) + (quotient & 1u);
-    return bitcast<f32>((exponent << 23u) + (mantissa - 0x800000u));
 }
 
 // tex_a: blurred backdrop region; tex_c_msaa: original backdrop in target pixels, returned as is outside the region.

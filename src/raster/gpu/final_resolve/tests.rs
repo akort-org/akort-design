@@ -6,7 +6,7 @@ use super::*;
 use crate::raster::exact::{PASS_COUNT, blend_passes, pass_store};
 
 #[path = "../../../../tests/gpu_exact_tests/adapter.rs"]
-mod adapter;
+pub(in crate::raster::gpu) mod adapter;
 
 /// One byte pair per channel of each texel makes all 65,536 of them.
 const CANVAS: [u32; 2] = [256, 64];

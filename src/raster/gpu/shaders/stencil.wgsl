@@ -29,7 +29,7 @@ const INV_WINDING_RADIX: f32 = 0.0009765625;
 // Running Rg16Float (lo, hi) total from the previous chunk; must not be the current render target.
 @group(1) @binding(1) var accum_rg16f: texture_multisampled_2d<f32>;
 
-// Must stay identical in stencil.wgsl, paint.wgsl and blend.wgsl so @invariant positions agree.
+// Must stay identical in stencil.wgsl and paint_eval.wgsl so @invariant positions agree.
 fn target_to_clip(p: vec2<f32>, z: f32) -> vec4<f32> {
     let viewport = u.size_params.zw;
     return vec4<f32>(p.x / viewport.x * 2.0 - 1.0, 1.0 - p.y / viewport.y * 2.0, z, 1.0);

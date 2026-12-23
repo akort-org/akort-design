@@ -6,6 +6,7 @@ use crate::error::{DesignError, DesignResult};
 use crate::ir::{BooleanOp, MaskKind, NodeRecord, StrokeAlign, Transform2D};
 
 use super::record_ctx::RecordContext;
+use super::record_scene::blurred_rect_outline;
 use super::record_strokes::{StrokeAlignClip, expand_stroke_path_for_scale};
 use super::{
     BooleanExpr, DisplayListBuilder, EffectSource, PaintCmd, PathData, PathFillRule, PathId,
@@ -616,10 +617,17 @@ pub(super) fn record_silhouette(
             | PaintCmd::PopIsolatedLayer
             | PaintCmd::PopPassThroughLayer
             | PaintCmd::PopMaskGroup => found.close(builder)?,
+            PaintCmd::DropShadow { .. } => {
+                let outline = blurred_rect_outline(&builder.commands, idx);
+                if let Some((path, fill_rule, transform)) = outline
+                    && let Some(part) = Part::leaf(builder, path, fill_rule, transform)
+                {
+                    found.add_noted(part, "a blurred layer counts as a sharp one")?;
+                }
+            }
             PaintCmd::BeginSubtree { .. }
             | PaintCmd::EndSubtree
             | PaintCmd::BackgroundBlur { .. }
-            | PaintCmd::DropShadow { .. }
             | PaintCmd::InnerShadow { .. } => {}
         }
         if found.shapes > MAX_SILHOUETTE_SHAPES {
@@ -777,9 +785,12 @@ mod tests {
 
     /// Scene box of a shadow that a single path casts.
     fn path_box(list: &DisplayList, source: EffectSource) -> SceneBox {
-        let EffectSource::Path {
+        let (EffectSource::Path {
             path, transform, ..
-        } = source
+        }
+        | EffectSource::RoundRect {
+            path, transform, ..
+        }) = source
         else {
             panic!("expected a path, got {source:?}");
         };
@@ -884,7 +895,8 @@ mod tests {
         }];
         let list = record(vec![root]);
         assert!(matches!(shadows(&list)[0].0, EffectSource::Boolean(_)));
-        assert!(list.diagnostics.is_empty());
+        let mut diagnostics = list.diagnostics.iter();
+        assert!(diagnostics.all(|d| d.code == "BlurKernelApproximation"));
     }
 
     #[test]
@@ -907,7 +919,7 @@ mod tests {
         root.clips_content = true;
         let list = record(vec![root.clone()]);
         assert!(shadows(&list).iter().all(|(source, spread)| {
-            matches!(source, EffectSource::Path { .. }) && *spread == 4.0
+            matches!(source, EffectSource::RoundRect { radius: 0.0, .. }) && *spread == 4.0
         }));
 
         root.corner_radii = CornerRadii {

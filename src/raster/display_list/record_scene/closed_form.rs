@@ -1,0 +1,268 @@
+//! Which shadows and blurs have a closed form, because Figma casts them from a rounded rect.
+
+use crate::error::DesignResult;
+use crate::ir::{
+    BlendMode, ColorRgba, Effect, EffectKind, NodeKind, NodeRecord, Paint, PaintKind, Transform2D,
+};
+use crate::raster::corner_radii::clamp_corner_radii;
+
+use super::super::record_ctx::RecordContext;
+use super::super::{EffectSource, PaintCmd, PathFillRule, PathId};
+use super::shadows::{is_frame, is_unclipped_frame, is_visible_paint, painted_spread};
+use super::{NodeFrame, ShapePath};
+
+/// Radii below this draw a square corner, as in `build_rounded_rect_path`.
+const SQUARE_RADIUS: f32 = 1e-4;
+/// Units by which four equal radii may differ.
+const RADIUS_SLACK: f32 = 1e-3;
+/// Skew that rounding leaves in the transform of an upright node.
+const SKEW_SLACK: f32 = 1e-6;
+
+/// What the children of a node show, as far as the node does not clip them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Content {
+    NoneShown,
+    WithinOutline,
+    BeyondOutline,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ShadowSide {
+    Drop,
+    Inner,
+}
+
+impl ShadowSide {
+    /// By how much a spread grows the outline that casts the shadow.
+    pub(super) fn outset(self, spread: f32) -> f32 {
+        match self {
+            Self::Drop => spread,
+            Self::Inner => -spread,
+        }
+    }
+}
+
+/// The part of a shadow effect that decides how it is cast.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct ShadowShape {
+    pub(super) side: ShadowSide,
+    pub(super) radius: f32,
+    pub(super) spread: f32,
+    pub(super) blend_mode: BlendMode,
+}
+
+impl ShadowShape {
+    pub(super) fn of(effect: &Effect) -> Option<Self> {
+        let (side, radius, spread) = match effect.kind {
+            EffectKind::DropShadow { radius, spread, .. } => (ShadowSide::Drop, radius, spread),
+            EffectKind::InnerShadow { radius, spread, .. } => (ShadowSide::Inner, radius, spread),
+            EffectKind::LayerBlur { .. }
+            | EffectKind::BackgroundBlur { .. }
+            | EffectKind::Exotic { .. } => return None,
+        };
+        Some(Self {
+            side,
+            radius,
+            spread,
+            blend_mode: effect.blend_mode,
+        })
+    }
+
+    pub(super) fn is_blurred(&self) -> bool {
+        self.radius.is_finite() && self.radius > 0.0
+    }
+}
+
+/// The rounded rect that casts a shadow, in the space of the node's outline.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct ClosedForm {
+    /// `[x0, y0, x1, y1]` with `spread` applied, without area if that leaves nothing.
+    pub(super) rect: [f32; 4],
+    pub(super) radius: f32,
+    /// What Figma takes of the effect's spread for this node.
+    pub(super) spread: f32,
+}
+
+/// The only place that decides whether a shadow of `node` takes the closed form.
+pub(super) fn closed_form_rect(
+    node: &NodeRecord,
+    [w, h]: [f32; 2],
+    transform: Transform2D,
+    content: Content,
+    shadow: ShadowShape,
+) -> Option<ClosedForm> {
+    let is_rect = matches!(
+        node.kind,
+        NodeKind::Rectangle | NodeKind::RoundedRectangle | NodeKind::Image
+    );
+    let has_area = w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0;
+    if !(is_rect || is_frame(node))
+        || !has_area
+        || !shadow.is_blurred()
+        || shadow.blend_mode != BlendMode::Normal
+        || !is_upright(transform)
+        || !paints_its_outline(node)
+    {
+        return None;
+    }
+    let radius = equal_radius(node, w, h)?;
+    if is_unclipped_frame(node) {
+        let is_plain = radius == 0.0 && !has_visible_stroke(node);
+        match content {
+            Content::NoneShown => {}
+            Content::WithinOutline if is_plain => {}
+            Content::WithinOutline | Content::BeyondOutline => return None,
+        }
+    }
+    let spread = painted_spread(node, shadow.spread);
+    let spread = if spread.is_finite() { spread } else { 0.0 };
+    let outset = shadow.side.outset(spread);
+    let ([x0, x1], [y0, y1]) = (grown(w, outset), grown(h, outset));
+    // Open: no golden shows a spread of square corners, which stay square here as in today's outlines.
+    let radius = if radius > 0.0 {
+        (radius + outset).max(0.0)
+    } else {
+        0.0
+    };
+    Some(ClosedForm {
+        rect: [x0, y0, x1, y1],
+        radius,
+        spread,
+    })
+}
+
+/// A side of length `len`, moved out at both ends; its middle if nothing is left.
+fn grown(len: f32, outset: f32) -> [f32; 2] {
+    let (low, high) = (-outset, len + outset);
+    if low < high {
+        [low, high]
+    } else {
+        [len / 2.0; 2]
+    }
+}
+
+/// Does the transform only move, mirror and scale, by the same factor along both axes?
+fn is_upright(ts: Transform2D) -> bool {
+    let (x, y) = (ts.m00.abs(), ts.m11.abs());
+    let has_scale = x.is_finite() && x > 0.0 && (x - y).abs() <= SKEW_SLACK * x;
+    has_scale && ts.m01.abs() <= SKEW_SLACK * x && ts.m10.abs() <= SKEW_SLACK * x
+}
+
+/// The radius of four equal corners as they are drawn; `None` if they differ.
+fn equal_radius(node: &NodeRecord, w: f32, h: f32) -> Option<f32> {
+    let radii = clamp_corner_radii(w, h, node.corner_radii);
+    let first = radii.top_left;
+    let others = [radii.top_right, radii.bottom_right, radii.bottom_left];
+    let are_equal = others.iter().all(|r| (r - first).abs() <= RADIUS_SLACK);
+    let radius = if first > SQUARE_RADIUS { first } else { 0.0 };
+    are_equal.then_some(radius)
+}
+
+/// Is there a fill that the recorder draws over the whole outline?
+fn paints_its_outline(node: &NodeRecord) -> bool {
+    if node.kind == NodeKind::Image && node.fills.is_empty() {
+        return node.image_asset.is_some();
+    }
+    let is_drawn = |fill: &Paint| match &fill.kind {
+        PaintKind::Solid { .. } | PaintKind::Image { .. } => true,
+        PaintKind::GradientLinear { stops, .. }
+        | PaintKind::GradientRadial { stops, .. }
+        | PaintKind::GradientAngular { stops, .. }
+        | PaintKind::GradientDiamond { stops, .. } => !stops.is_empty(),
+        PaintKind::Video { poster_hash, .. } => poster_hash.is_some(),
+        PaintKind::Pattern { .. } | PaintKind::Custom { .. } => false,
+    };
+    let mut fills = node.fills.iter();
+    fills.any(|fill| is_visible_paint(fill) && is_drawn(fill))
+}
+
+fn has_visible_stroke(node: &NodeRecord) -> bool {
+    let sides = node.stroke_weights.as_ref();
+    let sides = sides.map(|s| [s.top, s.right, s.bottom, s.left]);
+    node.strokes.iter().any(|stroke| {
+        let weights = sides.unwrap_or([stroke.weight; 4]);
+        is_visible_paint(&stroke.paint) && weights.iter().any(|w| *w > 0.0)
+    })
+}
+
+/// A layer blur of `radius` on nothing but one solid rect, as the shadow that shows the same.
+pub(super) fn blurred_rect(
+    ctx: &mut RecordContext<'_>,
+    node: &NodeRecord,
+    frame: NodeFrame,
+    shape: &mut ShapePath,
+    content: Content,
+    radius: f32,
+) -> DesignResult<Option<PaintCmd>> {
+    let mut fills = node.fills.iter().filter(|fill| is_visible_paint(fill));
+    let (Some(fill), None) = (fills.next(), fills.next()) else {
+        return Ok(None);
+    };
+    let PaintKind::Solid { color, .. } = &fill.kind else {
+        return Ok(None);
+    };
+    let has_one_effect = node.effects.iter().filter(|e| e.visible).count() == 1;
+    if !has_one_effect || has_visible_stroke(node) || content != Content::NoneShown {
+        return Ok(None);
+    }
+    let blur = ShadowShape {
+        side: ShadowSide::Drop,
+        radius,
+        spread: 0.0,
+        blend_mode: BlendMode::Normal,
+    };
+    let (size, transform) = ([frame.w, frame.h], frame.world_ts);
+    let Some(form) = closed_form_rect(node, size, transform, content, blur) else {
+        return Ok(None);
+    };
+    let Some((path, fill_rule)) = shape.recorded(ctx)? else {
+        return Ok(None);
+    };
+    Ok(Some(PaintCmd::DropShadow {
+        source: EffectSource::RoundRect {
+            path,
+            rect: form.rect,
+            radius: form.radius,
+            fill_rule,
+            transform,
+        },
+        color: ColorRgba {
+            a: color.a * fill.opacity.min(1.0),
+            ..*color
+        },
+        offset: [0.0; 2],
+        radius,
+        spread: form.spread,
+        show_behind_node: true,
+        blend_mode: BlendMode::Normal,
+    }))
+}
+
+/// The outline that [`blurred_rect`] recorded at `at`; a real shadow is never alone in its layer, as its node records a fill.
+pub(in crate::raster::display_list) fn blurred_rect_outline(
+    commands: &[PaintCmd],
+    at: usize,
+) -> Option<(PathId, PathFillRule, Transform2D)> {
+    let PaintCmd::DropShadow {
+        source:
+            EffectSource::RoundRect {
+                path,
+                fill_rule,
+                transform,
+                ..
+            },
+        color,
+        offset: [0.0, 0.0],
+        spread: 0.0,
+        show_behind_node: true,
+        blend_mode: BlendMode::Normal,
+        ..
+    } = commands.get(at)?
+    else {
+        return None;
+    };
+    let opens = commands.get(at.checked_sub(1)?)?;
+    let is_alone = matches!(opens, PaintCmd::PushIsolatedLayer { .. })
+        && matches!(commands.get(at + 1)?, PaintCmd::PopIsolatedLayer);
+    (is_alone && color.a > 0.0).then_some((*path, *fill_rule, *transform))
+}

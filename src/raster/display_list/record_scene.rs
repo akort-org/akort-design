@@ -26,11 +26,15 @@ use super::{
     inset_fill_path_for_opaque_inside_stroke,
 };
 
+mod closed_form;
 mod shadows;
 
+pub(super) use closed_form::blurred_rect_outline;
+use closed_form::{Content, blurred_rect};
 use shadows::{
-    ShadowBody, has_visible_effect, is_unclipped_frame, record_drop_shadows_with_knockout,
-    record_node_strokes, shadow_body, shadow_source,
+    ShadowBody, empty_source, has_visible_effect, is_unclipped_frame, push_drop_shadows,
+    push_inner_shadows, record_node_strokes, report_gaussian, settle_shadows, shadow_body,
+    shadow_source,
 };
 pub(crate) use shadows::{has_round_outline, painted_spread};
 pub(super) use shadows::{record_drop_shadows, record_inner_shadows};
@@ -378,13 +382,14 @@ fn pass_through_roi_bounds(
         .then_some([x, y, x + w, y + h])
 }
 
-fn visible_background_blur_radii(node: &NodeRecord) -> impl Iterator<Item = f32> + '_ {
-    node.effects
-        .iter()
-        .filter(|e| e.visible)
-        .filter_map(|e| match e.kind {
+/// The radius of each background blur that shows, with the index of its effect.
+fn visible_background_blurs(node: &NodeRecord) -> impl Iterator<Item = (usize, f32)> + '_ {
+    let effects = node.effects.iter().enumerate();
+    effects
+        .filter(|(_, e)| e.visible)
+        .filter_map(|(at, e)| match e.kind {
             EffectKind::BackgroundBlur { radius } if radius.is_finite() && radius > 0.0 => {
-                Some(radius)
+                Some((at, radius))
             }
             _ => None,
         })
@@ -396,14 +401,17 @@ fn collect_background_blurs(
     shape: &mut ShapePath,
     transform: Transform2D,
 ) -> DesignResult<Vec<BgBlurSpec>> {
-    if visible_background_blur_radii(node).next().is_none() {
+    if visible_background_blurs(node).next().is_none() {
         return Ok(Vec::new());
     }
     let Some((path, fill_rule)) = shape.recorded(ctx)? else {
         return Ok(Vec::new());
     };
-    Ok(visible_background_blur_radii(node)
-        .map(|radius| BgBlurSpec {
+    for (effect, _) in visible_background_blurs(node) {
+        report_gaussian(ctx, node, effect)?;
+    }
+    Ok(visible_background_blurs(node)
+        .map(|(_, radius)| BgBlurSpec {
             path,
             fill_rule,
             transform,
@@ -418,14 +426,14 @@ fn record_composited_node(
     frame: NodeFrame,
 ) -> DesignResult<()> {
     let node = occ.node.as_ref();
-    let layer_blur_radius = node
-        .effects
-        .iter()
-        .filter(|e| e.visible)
-        .find_map(|e| match e.kind {
-            EffectKind::LayerBlur { radius } if radius.is_finite() && radius > 0.0 => Some(radius),
-            _ => None,
-        });
+    let mut effects = node.effects.iter().enumerate().filter(|(_, e)| e.visible);
+    let layer_blur = effects.find_map(|(at, e)| match e.kind {
+        EffectKind::LayerBlur { radius } if radius.is_finite() && radius > 0.0 => {
+            Some((at, radius))
+        }
+        _ => None,
+    });
+    let layer_blur_radius = layer_blur.map(|(_, radius)| radius);
     for effect in &node.effects {
         if effect.visible
             && let EffectKind::Exotic { kind, .. } = &effect.kind
@@ -443,6 +451,26 @@ fn record_composited_node(
     let has_layer_compositing = layer_blur_radius.is_some() || (node.opacity - 1.0).abs() > 1e-4;
     let opacity = node.opacity.clamp(0.0, 1.0);
 
+    if let Some((effect, radius)) = layer_blur {
+        let content = shown_content(ctx, occ, true);
+        if let Some(blurred) = blurred_rect(ctx, node, frame, &mut shape, content, radius)? {
+            ctx.builder.push_cmd(PaintCmd::PushIsolatedLayer {
+                opacity,
+                blend_mode: match node.blend_mode {
+                    BlendMode::PassThrough => BlendMode::Normal,
+                    other => other,
+                },
+                layer_blur_radius: None,
+                bg_blurs,
+                bounds_hint: None,
+            })?;
+            ctx.builder.push_cmd(blurred)?;
+            ctx.builder.push_cmd(PaintCmd::PopIsolatedLayer)?;
+            return Ok(());
+        }
+        report_gaussian(ctx, node, effect)?;
+    }
+
     if node.blend_mode == BlendMode::PassThrough && has_layer_compositing {
         // Children are stored in page space; `move_page_bounds` moves the result to the scene.
         let mut on_page = frame;
@@ -451,7 +479,9 @@ fn record_composited_node(
         ctx.builder.push_cmd(PaintCmd::PushPassThroughLayer {
             opacity,
             layer_blur_radius,
-            max_bg_blur_radius: visible_background_blur_radii(node).fold(0.0, f32::max),
+            max_bg_blur_radius: visible_background_blurs(node)
+                .map(|(_, radius)| radius)
+                .fold(0.0, f32::max),
             roi_scene_bounds,
         })?;
         record_background_blurs(ctx, bg_blurs)?;
@@ -481,6 +511,25 @@ fn record_composited_node(
     record_node_content(ctx, occ, frame, shape)?;
     ctx.builder.push_cmd(PaintCmd::PopIsolatedLayer)?;
     Ok(())
+}
+
+/// `is_within`: does everything that the children show lie within the outline of their parent?
+fn shown_content(
+    ctx: &RecordContext<'_>,
+    occ: &ResolvedOccurrence<'_>,
+    is_within: bool,
+) -> Content {
+    let shows = |(id, source): &(OccurrenceId, NodeId)| {
+        resolve_occurrence(ctx.doc, ctx.resolved, id, source)
+            .is_some_and(|child| child.node.visible && child.node.opacity > 0.0)
+    };
+    if !occ.children.iter().any(shows) {
+        Content::NoneShown
+    } else if is_within {
+        Content::WithinOutline
+    } else {
+        Content::BeyondOutline
+    }
 }
 
 fn record_background_blurs(
@@ -516,8 +565,8 @@ fn record_node_content(
 
     let size = [w, h];
     let body = shadow_body(node, &shape);
-    // Shadows of the content are recorded before it, so they name their source only afterwards.
-    let mut unsourced: Vec<usize> = Vec::new();
+    // Shadows are recorded before what may cast them, so they name their source only at the end.
+    let mut shadows = Vec::new();
     let mut content_start = ctx.builder.commands.len();
     if has_visible_effect(node, |k| matches!(k, EffectKind::DropShadow { .. }))
         && let Some(source) = shadow_source(ctx, body, &mut shape, world_ts)?
@@ -527,11 +576,7 @@ fn record_node_content(
         } else {
             None
         };
-        let shadow_cmds =
-            record_drop_shadows_with_knockout(ctx, node, source, size, clip_knockout, world_ts)?;
-        if body != ShadowBody::Shape {
-            unsourced.extend(shadow_cmds);
-        }
+        shadows = push_drop_shadows(ctx, node, source, clip_knockout, world_ts)?;
     }
 
     let mut pending_strokes = None;
@@ -571,27 +616,28 @@ fn record_node_content(
         && has_visible_effect(node, |k| matches!(k, EffectKind::InnerShadow { .. }))
         && let Some(source) = shadow_source(ctx, body, &mut shape, world_ts)?
     {
-        let first = ctx.builder.commands.len();
-        record_inner_shadows(ctx, node, source, size)?;
-        if body != ShadowBody::Shape {
-            unsourced.extend(first..ctx.builder.commands.len());
-        }
+        shadows.extend(push_inner_shadows(ctx, node, source)?);
     }
     record_node_strokes(ctx, node, frame, &mut shape, pending_strokes)?;
-    if unsourced.is_empty() {
+    if shadows.is_empty() {
         return Ok(());
     }
     let own_shape = match body {
-        ShadowBody::ShapeAndContent => shape.effect_source(ctx, world_ts)?,
-        ShadowBody::Shape | ShadowBody::Content => None,
+        ShadowBody::Shape | ShadowBody::ShapeAndContent => shape.effect_source(ctx, world_ts)?,
+        ShadowBody::Content => None,
     };
-    let content = content_start..ctx.builder.commands.len();
-    if let Some(source) = record_silhouette(ctx, node, own_shape, content)? {
-        for idx in unsourced {
-            ctx.builder.set_shadow_source(idx, source)?;
-        }
-    }
-    Ok(())
+    let (source, content) = if body == ShadowBody::Shape {
+        (own_shape, Content::NoneShown)
+    } else {
+        let content = content_start..ctx.builder.commands.len();
+        let source = record_silhouette(ctx, node, own_shape, content)?;
+        (source, shown_content(ctx, occ, source == own_shape))
+    };
+    let source = match source {
+        Some(source) => source,
+        None => empty_source(ctx, world_ts)?,
+    };
+    settle_shadows(ctx, node, source, size, content, &shadows)
 }
 
 fn record_node_children(
@@ -735,5 +781,7 @@ pub(super) fn record_path_fill(
     Ok(())
 }
 
+#[cfg(test)]
+mod closed_form_tests;
 #[cfg(test)]
 mod tests;

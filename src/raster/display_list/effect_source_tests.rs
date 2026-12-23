@@ -70,36 +70,35 @@ fn sources(ctx: &mut RecordContext<'_>, card: &NodeRecord) -> DesignResult<[Effe
     ])
 }
 
-fn recorded(card: &NodeRecord, which: usize) -> DisplayList {
-    record_with(vec![card.clone()], &ResolvedView::default(), |ctx| {
-        let source = sources(ctx, card)?[which];
-        record_drop_shadows(ctx, card, source, SIZE)?;
-        record_inner_shadows(ctx, card, source, SIZE)
-    })
-}
-
 #[test]
-fn a_round_rect_gets_the_spread_outline_of_its_path() {
+fn a_round_rect_holds_the_spread_and_its_path_does_not() {
     let card = card(8.0);
-    let [path, rect] = [0, 1].map(|which| recorded(&card, which));
-    let spread = |list: &DisplayList| {
-        let mut commands = list.commands.iter();
-        commands.all(|cmd| {
-            matches!(
-                cmd,
-                PaintCmd::DropShadow {
-                    source: EffectSource::SpreadPath { .. },
-                    ..
-                } | PaintCmd::InnerShadow {
-                    source: EffectSource::SpreadPath { .. },
-                    ..
-                }
-            )
-        })
+    let list = record_with(vec![card.clone()], &ResolvedView::default(), |ctx| {
+        let [path, _] = sources(ctx, &card)?;
+        record_drop_shadows(ctx, &card, path, SIZE)?;
+        record_inner_shadows(ctx, &card, path, SIZE)
+    });
+    let [
+        PaintCmd::DropShadow { source: drop, .. },
+        PaintCmd::InnerShadow { source: inner, .. },
+    ] = list.commands[..]
+    else {
+        panic!("expected two shadows, got {:?}", list.commands);
     };
-    assert_eq!(path.commands.len(), 2);
-    assert!(spread(&path) && spread(&rect), "{:?}", rect.commands);
-    assert_eq!(format!("{path:?}"), format!("{rect:?}"));
+    let grown = [
+        (drop, [-3.0, -3.0, 43.0, 33.0], 11.0),
+        (inner, [3.0, 3.0, 37.0, 27.0], 5.0),
+    ];
+    for (source, want_rect, want_radius) in grown {
+        let EffectSource::RoundRect {
+            path, rect, radius, ..
+        } = source
+        else {
+            panic!("expected a rounded rect, got {source:?}");
+        };
+        assert_eq!((rect, radius), (want_rect, want_radius));
+        assert_eq!(list.path(path).unwrap().bounds, [0.0, 0.0, 40.0, 30.0]);
+    }
 }
 
 #[test]

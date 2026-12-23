@@ -3,11 +3,12 @@ use std::f32::consts::TAU;
 use tiny_skia::Transform;
 
 use crate::error::DesignResult;
-use crate::ir::{CornerRadii, EffectKind, NodeKind, NodeRecord, PaintKind, Transform2D};
+use crate::ir::{CornerRadii, EffectKind, NodeKind, NodeRecord, Paint, PaintKind, Transform2D};
 
 use super::super::record_ctx::RecordContext;
 use super::super::record_strokes::{PreparedNodeStrokes, emit_node_strokes};
 use super::super::{EffectSource, PaintCmd, PathData, PathFillRule, PathId};
+use super::closed_form::{Content, ShadowShape, closed_form_rect};
 use super::{NodeFrame, ShapePath};
 
 /// A longer spread grows coverage by a square; its corners lie far outside of any canvas.
@@ -46,12 +47,19 @@ pub(super) fn shadow_source(
     if body != ShadowBody::Content {
         return shape.effect_source(ctx, transform);
     }
-    let path = ctx.builder.push_path(PathData::empty())?;
-    Ok(Some(EffectSource::Path {
-        path,
+    empty_source(ctx, transform).map(Some)
+}
+
+/// Casts nothing.
+pub(super) fn empty_source(
+    ctx: &mut RecordContext<'_>,
+    transform: Transform2D,
+) -> DesignResult<EffectSource> {
+    Ok(EffectSource::Path {
+        path: ctx.builder.push_path(PathData::empty())?,
         fill_rule: PathFillRule::NonZero,
         transform,
-    }))
+    })
 }
 
 pub(super) fn record_node_strokes(
@@ -69,7 +77,7 @@ pub(super) fn record_node_strokes(
     emit_node_strokes(ctx, node, world_ts, w, h, shape_ref, prepared)
 }
 
-fn is_frame(node: &NodeRecord) -> bool {
+pub(super) fn is_frame(node: &NodeRecord) -> bool {
     matches!(
         node.kind,
         NodeKind::Frame
@@ -88,11 +96,13 @@ pub(super) fn is_unclipped_frame(node: &NodeRecord) -> bool {
     !node.clips_content && is_frame(node)
 }
 
+pub(super) fn is_visible_paint(paint: &Paint) -> bool {
+    let clear = matches!(&paint.kind, PaintKind::Solid { color, .. } if color.a <= 0.0);
+    paint.visible && paint.opacity > 0.0 && !clear
+}
+
 fn has_visible_fill(node: &NodeRecord) -> bool {
-    node.fills.iter().any(|fill| {
-        let clear = matches!(&fill.kind, PaintKind::Solid { color, .. } if color.a <= 0.0);
-        fill.visible && fill.opacity > 0.0 && !clear
-    })
+    node.fills.iter().any(is_visible_paint)
 }
 
 /// Only a filled frame that clips spreads its shadow; layout bounds keep the full spread all the same.
@@ -134,17 +144,11 @@ fn spread_source(
     [w, h]: [f32; 2],
     outset: f32,
 ) -> DesignResult<EffectSource> {
-    let (EffectSource::Path {
+    let EffectSource::Path {
         path,
         fill_rule,
         transform,
-    }
-    | EffectSource::RoundRect {
-        path,
-        fill_rule,
-        transform,
-        ..
-    }) = source
+    } = source
     else {
         return Ok(source);
     };
@@ -190,26 +194,94 @@ pub(super) fn has_visible_effect(
         .any(|e| e.visible && matches_kind(&e.kind))
 }
 
+/// A recorded shadow command and the effect of its node that it draws.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct RecordedShadow {
+    command: usize,
+    effect: usize,
+}
+
+/// Reports a blurred effect that the replays draw with their Gaussian instead of Figma's kernel.
+pub(super) fn report_gaussian(
+    ctx: &mut RecordContext<'_>,
+    node: &NodeRecord,
+    effect: usize,
+) -> DesignResult<()> {
+    let name = match node.effects.get(effect).map(|e| &e.kind) {
+        Some(EffectKind::DropShadow { .. }) => "drop shadow",
+        Some(EffectKind::InnerShadow { .. }) => "inner shadow",
+        Some(EffectKind::LayerBlur { .. }) => "layer blur",
+        Some(EffectKind::BackgroundBlur { .. }) => "background blur",
+        Some(EffectKind::Exotic { .. }) | None => return Ok(()),
+    };
+    let message = format!(
+        "effect {} ({name}) is blurred with a Gaussian, which only comes close to Figma's kernel",
+        effect + 1
+    );
+    ctx.emit_diag("BlurKernelApproximation", node.id.as_str(), message)
+}
+
+/// Names what casts each of `shadows`, once `source` and `content` are known.
+pub(super) fn settle_shadows(
+    ctx: &mut RecordContext<'_>,
+    node: &NodeRecord,
+    source: EffectSource,
+    size: [f32; 2],
+    content: Content,
+    shadows: &[RecordedShadow],
+) -> DesignResult<()> {
+    for &RecordedShadow { command, effect } in shadows {
+        let recorded = node.effects.get(effect).and_then(ShadowShape::of);
+        let Some(shadow) = recorded else {
+            continue;
+        };
+        if let EffectSource::Path {
+            path,
+            fill_rule,
+            transform,
+        } = source
+            && let Some(form) = closed_form_rect(node, size, transform, content, shadow)
+        {
+            let new = EffectSource::RoundRect {
+                path,
+                rect: form.rect,
+                radius: form.radius,
+                fill_rule,
+                transform,
+            };
+            ctx.builder.set_shadow_source(command, new)?;
+            continue;
+        }
+        let spread = painted_spread(node, shadow.spread);
+        let new = spread_source(ctx, node, source, size, shadow.side.outset(spread))?;
+        ctx.builder.set_shadow_source(command, new)?;
+        if shadow.is_blurred() {
+            report_gaussian(ctx, node, effect)?;
+        }
+    }
+    Ok(())
+}
+
 pub(in crate::raster::display_list) fn record_drop_shadows(
     ctx: &mut RecordContext<'_>,
     node: &NodeRecord,
     source: EffectSource,
     size: [f32; 2],
 ) -> DesignResult<()> {
-    record_drop_shadows_with_knockout(ctx, node, source, size, None, Transform2D::identity())?;
-    Ok(())
+    let shadows = push_drop_shadows(ctx, node, source, None, Transform2D::identity())?;
+    settle_shadows(ctx, node, source, size, Content::NoneShown, &shadows)
 }
 
-pub(super) fn record_drop_shadows_with_knockout(
+/// Records the drop shadows for [`settle_shadows`].
+pub(super) fn push_drop_shadows(
     ctx: &mut RecordContext<'_>,
     node: &NodeRecord,
     source: EffectSource,
-    size: [f32; 2],
     clip_knockout: Option<(PathId, PathFillRule)>,
     world_ts: Transform2D,
-) -> DesignResult<Vec<usize>> {
-    let mut emitted = Vec::new();
-    for effect in node.effects.iter().filter(|e| e.visible) {
+) -> DesignResult<Vec<RecordedShadow>> {
+    let mut recorded = Vec::new();
+    for (effect, drawn) in node.effects.iter().enumerate().filter(|(_, e)| e.visible) {
         if let EffectKind::DropShadow {
             color,
             offset_x,
@@ -217,10 +289,8 @@ pub(super) fn record_drop_shadows_with_knockout(
             radius,
             spread,
             show_shadow_behind_node,
-        } = effect.kind
+        } = drawn.kind
         {
-            let spread = painted_spread(node, spread);
-            let source = spread_source(ctx, node, source, size, spread)?;
             // A clipping unfilled frame with `show_shadow_behind_node == false` knocks out its own clip box
             // so the shadow of its children does not bleed into transparent gaps inside the frame.
             let knockout = clip_knockout.filter(|_| !show_shadow_behind_node);
@@ -232,22 +302,22 @@ pub(super) fn record_drop_shadows_with_knockout(
                     inverted: true,
                 })?;
             }
-            emitted.push(ctx.builder.commands.len());
-            ctx.builder.push_cmd(PaintCmd::DropShadow {
+            let command = ctx.builder.push_cmd(PaintCmd::DropShadow {
                 source,
                 color,
                 offset: [offset_x, offset_y],
                 radius,
-                spread,
+                spread: painted_spread(node, spread),
                 show_behind_node: show_shadow_behind_node,
-                blend_mode: effect.blend_mode,
+                blend_mode: drawn.blend_mode,
             })?;
+            recorded.push(RecordedShadow { command, effect });
             if knockout.is_some() {
                 ctx.builder.push_cmd(PaintCmd::PopClip)?;
             }
         }
     }
-    Ok(emitted)
+    Ok(recorded)
 }
 
 pub(in crate::raster::display_list) fn record_inner_shadows(
@@ -256,26 +326,36 @@ pub(in crate::raster::display_list) fn record_inner_shadows(
     source: EffectSource,
     size: [f32; 2],
 ) -> DesignResult<()> {
-    for effect in node.effects.iter().filter(|e| e.visible) {
+    let shadows = push_inner_shadows(ctx, node, source)?;
+    settle_shadows(ctx, node, source, size, Content::NoneShown, &shadows)
+}
+
+/// Records the inner shadows for [`settle_shadows`].
+pub(super) fn push_inner_shadows(
+    ctx: &mut RecordContext<'_>,
+    node: &NodeRecord,
+    source: EffectSource,
+) -> DesignResult<Vec<RecordedShadow>> {
+    let mut recorded = Vec::new();
+    for (effect, drawn) in node.effects.iter().enumerate().filter(|(_, e)| e.visible) {
         if let EffectKind::InnerShadow {
             color,
             offset_x,
             offset_y,
             radius,
             spread,
-        } = effect.kind
+        } = drawn.kind
         {
-            let spread = painted_spread(node, spread);
-            let source = spread_source(ctx, node, source, size, -spread)?;
-            ctx.builder.push_cmd(PaintCmd::InnerShadow {
+            let command = ctx.builder.push_cmd(PaintCmd::InnerShadow {
                 source,
                 color,
                 offset: [offset_x, offset_y],
                 radius,
-                spread,
-                blend_mode: effect.blend_mode,
+                spread: painted_spread(node, spread),
+                blend_mode: drawn.blend_mode,
             })?;
+            recorded.push(RecordedShadow { command, effect });
         }
     }
-    Ok(())
+    Ok(recorded)
 }

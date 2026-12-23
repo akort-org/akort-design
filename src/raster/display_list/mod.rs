@@ -114,12 +114,15 @@ pub enum EffectSource {
         fill_rule: PathFillRule,
         transform: Transform2D,
     },
-    /// The outline `path` of a rectangle with four equal corners, whose shadow has a closed form.
+    /// A rectangle with four equal corners, whose shadow has a closed form.
+    ///
+    /// `rect` and `radius` cast it and already hold the command's `spread`, which then only sizes regions.
     RoundRect {
+        /// The node's own outline without spread, which hides a drop shadow and clips an inner one.
         path: PathId,
-        /// `[x0, y0, x1, y1]` in the space of `path`, without the transform and the spread.
+        /// `[x0, y0, x1, y1]` in the space of `path`, not rounded; without area where the spread leaves nothing.
         rect: [f32; 4],
-        /// Already limited by `clamp_corner_radii`; 0 for square corners.
+        /// Limited by `clamp_corner_radii` before the spread; 0 for square corners.
         radius: f32,
         fill_rule: PathFillRule,
         transform: Transform2D,

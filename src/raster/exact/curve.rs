@@ -7,7 +7,8 @@
 //! The loop runs along the curve and back along the chord. Its winding is positive where it runs
 //! counter-clockwise on the screen, as in a fan. A sample on the chord follows the top-left rule: a
 //! left or top edge covers it. A sample on the curve lies outside: no row that ends at this branch of
-//! the curve covers it.
+//! the curve covers it. The corners of a [`RoundedRect`] can be true circles instead; a sample on such
+//! a circle is inside.
 //!
 //! Chords are decided in integers. The places where a curve crosses a line of samples are f64, from
 //! add, multiply, divide and square root only, so every platform finds the same rows. A sample within
@@ -18,11 +19,15 @@ use std::ops::Range;
 
 use crate::error::{DesignError, DesignResult};
 
+mod arc;
 mod crossings;
 mod prepare;
 pub mod reference;
+mod rounded_rect;
 
+pub use arc::Arc;
 pub use prepare::CurveArea;
+pub use rounded_rect::{RectUse, RoundedRect};
 
 pub const UNITS_PER_TEXEL: i32 = 256;
 
@@ -45,14 +50,17 @@ pub enum Segment {
     Line([GridPoint; 2]),
     Quad([GridPoint; 3]),
     Cubic([GridPoint; 4]),
+    Arc(Arc),
 }
 
 impl Segment {
+    /// The points whose convex hull holds the segment.
     pub fn points(&self) -> &[GridPoint] {
         match self {
             Self::Line(points) => points,
             Self::Quad(points) => points,
             Self::Cubic(points) => points,
+            Self::Arc(arc) => &arc.points,
         }
     }
 

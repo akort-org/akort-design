@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use super::{GridPoint, Segment, TexelWindow, UNITS_PER_TEXEL, check_points};
+use super::{Arc, GridPoint, Segment, TexelWindow, UNITS_PER_TEXEL, check_points};
 use crate::error::DesignResult;
 
 /// Share of the summed coefficients that covers the f64 rounding of one evaluation, about ten times over.
@@ -55,6 +55,14 @@ pub(super) struct Piece {
     pub(super) lines: Range<i32>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Shape {
+    /// `c1 / 2` and `c2` of y.
+    Quadratic([i64; 2]),
+    Cubic,
+    Arc(Arc),
+}
+
 /// The loop of one curve and its chord.
 #[derive(Debug, Clone)]
 pub struct CurveArea {
@@ -62,8 +70,7 @@ pub struct CurveArea {
     pub(super) end: GridPoint,
     pub(super) x: Axis,
     pub(super) y: Axis,
-    /// `c1 / 2` and `c2` of y where the curve is a quadratic.
-    pub(super) quadratic: Option<[i64; 2]>,
+    pub(super) shape: Shape,
     /// Everything that f64 rounding can move the curve by.
     pub(super) slack: f64,
     pub(super) pieces: [Piece; 3],
@@ -79,13 +86,19 @@ impl CurveArea {
         check_points(points)?;
         let (start, end) = (segment.start(), segment.end());
         let [x, y] = [0, 1].map(|axis| coefficients(segment, axis));
-        let quadratic = matches!(segment, Segment::Quad(_)).then(|| [y[0] / 2, y[1]]);
+        let shape = match segment {
+            Segment::Quad(_) => Shape::Quadratic([y[0] / 2, y[1]]),
+            Segment::Line(_) | Segment::Cubic(_) => Shape::Cubic,
+            Segment::Arc(arc) => Shape::Arc(*arc),
+        };
+        let is_shortened = matches!(segment, Segment::Arc(arc) if arc.is_shortened());
         let turns = turning_points(y);
         let [x, y] = [x, y].map(Axis::new);
         let slack = ROUNDING * x.size().max(y.size());
         let mut pieces: [Piece; 3] = Default::default();
         let count = match segment {
             Segment::Line(_) => 0,
+            Segment::Arc(_) => usize::from(cover_arc(&mut pieces[0], start[1], end[1])),
             Segment::Quad(_) | Segment::Cubic(_) => split(&mut pieces, start, end, y, turns, slack),
         };
         let lines = pieces[..count]
@@ -101,11 +114,11 @@ impl CurveArea {
             end,
             x,
             y,
-            quadratic,
+            shape,
             slack,
             columns: left.div_euclid(UNITS_PER_TEXEL)..right.div_euclid(UNITS_PER_TEXEL) + 1,
             lines,
-            rows_per_texel_row: if is_convex(points) {
+            rows_per_texel_row: if is_convex(points) && !is_shortened {
                 1
             } else if count < 3 {
                 // At most one crossing beside another curve crossing or the chord, of either sign.
@@ -145,7 +158,7 @@ impl CurveArea {
 fn coefficients(segment: &Segment, axis: usize) -> [i64; 3] {
     let at = |point: &GridPoint| i64::from(point[axis]);
     match segment {
-        Segment::Line([p0, p1]) => [at(p1) - at(p0), 0, 0],
+        Segment::Line(_) | Segment::Arc(_) => [0; 3],
         Segment::Quad([p0, p1, p2]) => [2 * (at(p1) - at(p0)), at(p0) - 2 * at(p1) + at(p2), 0],
         Segment::Cubic([p0, p1, p2, p3]) => [
             3 * (at(p1) - at(p0)),
@@ -221,6 +234,13 @@ fn split(
             first_line_from(start[1] + low.ceil() as i32)..first_line_from(start[1] + above as i32);
     }
     count
+}
+
+/// The sample lines of an arc, whose y never turns; false if there is no height.
+fn cover_arc(piece: &mut Piece, start: i32, end: i32) -> bool {
+    piece.winding = if start < end { 1 } else { -1 };
+    piece.lines = first_line_from(start.min(end))..first_line_from(start.max(end));
+    start != end
 }
 
 fn near_integer(value: f64, slack: f64) -> f64 {

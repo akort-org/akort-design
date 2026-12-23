@@ -1,4 +1,4 @@
-use super::prepare::{CurveArea, FIRST_LINE, LINE_SPACING, LINES_PER_TEXEL, Piece};
+use super::prepare::{CurveArea, FIRST_LINE, LINE_SPACING, LINES_PER_TEXEL, Piece, Shape};
 use super::{CurveRow, GridPoint, MAX_ROWS_PER_TEXEL_ROW, TexelWindow, UNITS_PER_TEXEL};
 use crate::raster::exact::{PASS_COUNT, SAMPLE_OFFSETS_SIXTEENTHS};
 
@@ -144,23 +144,29 @@ impl CurveArea {
         let from_start = f64::from(y - self.start[1]);
         let mut count = 0;
         for (piece, walk) in self.pieces.iter().zip(walks) {
-            if piece.lines.contains(&line) {
+            if !piece.lines.contains(&line) {
+                continue;
+            }
+            crossings[count] = if let Shape::Arc(arc) = self.shape {
+                Crossing::before(arc.first_texel(y, pass), piece.winding)
+            } else {
                 let t = self.parameter(piece, walk, from_start);
                 *walk = Walk { t, y: from_start };
-                crossings[count] = Crossing {
+                Crossing {
                     place: self.place(t, pass, from_start),
                     winding: piece.winding,
-                };
-                count += 1;
-            }
+                }
+            };
+            count += 1;
         }
         let chord = [self.end, self.start];
         if let Some((texel, is_on, winding)) = cross_line(chord, i64::from(y), pass) {
             let mut crossing = Crossing::before(texel, winding);
-            // Where chord and curve share a sample, it is on the curve.
+            // Where chord and curve share a sample, it is on the curve; at an arc the chord decides.
             let shared = |other: &Crossing| other.place == crossing.place + 1;
             let is_end = y == self.start[1].min(self.end[1]);
-            if is_on && (is_end || crossings[..count].iter().any(shared)) {
+            let is_arc = matches!(self.shape, Shape::Arc(_));
+            if is_on && !is_arc && (is_end || crossings[..count].iter().any(shared)) {
                 crossing.place += 1;
             }
             crossings[count] = crossing;
@@ -177,9 +183,9 @@ impl CurveArea {
         if y >= piece.y[1] {
             return piece.t[1];
         }
-        match self.quadratic {
-            Some(quadratic) => solve_quadratic(quadratic, piece.winding, y),
-            None => self.solve_cubic(piece, walk, y),
+        match self.shape {
+            Shape::Quadratic(slope) => solve_quadratic(slope, piece.winding, y),
+            Shape::Cubic | Shape::Arc(_) => self.solve_cubic(piece, walk, y),
         }
     }
 

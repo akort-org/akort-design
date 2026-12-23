@@ -1,8 +1,9 @@
 //! The winding of single samples by subdivision in integers: slow, and independent of the rows.
 
+use super::arc::RADIUS_ONE;
 use super::crossings::sample_x;
 use super::prepare::{FIRST_LINE, LINE_SPACING};
-use super::{GridPoint, Segment, UNITS_PER_TEXEL, check_points};
+use super::{Arc, GridPoint, Segment, UNITS_PER_TEXEL, check_points};
 use crate::error::DesignResult;
 
 /// A point this close to the curve, in units, counts as on it.
@@ -56,13 +57,14 @@ fn crossing([from, to]: [GridPoint; 2], [x, y]: [i64; 2], includes_line: bool) -
     }
 }
 
-/// The winding of the loop of curve and chord. On the curve it is the smaller of the windings left and right of `point`, or 0 if their signs differ.
+/// The winding of the loop of curve and chord. On a quadratic or cubic it is the smaller of the windings left and right of `point`, or 0 if their signs differ.
 pub fn loop_winding(segment: &Segment, point: [i64; 2]) -> DesignResult<i32> {
     check_points(segment.points())?;
     let offset =
         |p: &GridPoint| [0, 1].map(|axis: usize| i128::from(p[axis]) - i128::from(point[axis]));
     let (cubic, unit) = match segment {
         Segment::Line(_) => return Ok(0),
+        Segment::Arc(arc) => return Ok(sector_winding(arc, point)),
         Segment::Quad(points) => {
             let [a, b, c] = points.each_ref().map(offset);
             let mix = |f: fn(i128, i128, i128) -> i128| [0, 1].map(|i: usize| f(a[i], b[i], c[i]));
@@ -91,6 +93,28 @@ pub fn loop_winding(segment: &Segment, point: [i64; 2]) -> DesignResult<i32> {
     } else {
         left.signum() * left.abs().min(right.abs())
     })
+}
+
+/// The triangle around the arc by the top-left rule, without what the circle cuts off its corner; arcs run clockwise.
+fn sector_winding(arc: &Arc, point: [i64; 2]) -> i32 {
+    let [start, corner, end] = arc.points;
+    let triangle: i32 = [[start, corner], [corner, end], [end, start]]
+        .into_iter()
+        .map(|side| line_winding(side, point))
+        .sum();
+    let radius = i128::from(arc.radius);
+    let mut is_cut = true;
+    let mut distance = 0;
+    for axis in 0..2 {
+        // One of the ends has the corner's coordinate, the other is as far as the arc reaches.
+        let [corner, far] = [corner[axis], start[axis] + end[axis] - corner[axis]].map(i64::from);
+        is_cut &= (corner.min(far)..corner.max(far)).contains(&point[axis]);
+        let from_side = i128::from((point[axis] - corner).abs());
+        let to_center = radius - from_side * i128::from(RADIUS_ONE);
+        is_cut &= to_center > 0;
+        distance += to_center * to_center;
+    }
+    triangle + i32::from(is_cut && distance > radius * radius)
 }
 
 /// The winding just left and just right of the origin.

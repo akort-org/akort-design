@@ -5,8 +5,11 @@ use super::reference::{line_winding, loop_winding, outline_winding, sample_point
 use super::*;
 use crate::raster::exact::PASS_COUNT;
 
+mod arcs;
 mod chords;
 mod outline;
+
+use outline::{assert_fan_and_rows, print_time};
 
 const MAX_COORDINATE_UNITS: i32 = MAX_COORDINATE_TEXELS * UNITS_PER_TEXEL;
 
@@ -52,6 +55,17 @@ fn rows_of(segment: &Segment, window: &TexelWindow) -> Vec<CurveRow> {
     area.append_rows(window, &mut rows);
     let bound = area.max_rows(window);
     assert!(rows.len() <= bound, "{segment:?}: {} > {bound}", rows.len());
+    for same_row in rows.chunk_by(|a, b| a.row == b.row) {
+        let row = window.rows.start + i32::from(same_row[0].row);
+        let bound = area.max_rows(&TexelWindow {
+            rows: row..row + 1,
+            ..window.clone()
+        });
+        assert!(
+            same_row.len() <= bound,
+            "{segment:?} at {row}: {same_row:?}"
+        );
+    }
     rows
 }
 

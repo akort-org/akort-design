@@ -124,15 +124,12 @@ fn triangle_winding(corners: [GridPoint; 3], point: [i64; 2]) -> i32 {
 }
 
 /// Compares fan plus rows with the reference and returns the number of covered samples.
-fn assert_fan_and_rows(contours: &[Vec<Segment>]) -> usize {
-    let points: Vec<GridPoint> = contours
-        .iter()
-        .flatten()
-        .flat_map(|segment| segment.points().to_vec())
-        .collect();
+pub(super) fn assert_fan_and_rows(contours: &[impl AsRef<[Segment]>]) -> usize {
+    let segments: Vec<Segment> = contours.iter().flat_map(|c| c.as_ref().to_vec()).collect();
+    let points: Vec<GridPoint> = segments.iter().flat_map(|s| s.points().to_vec()).collect();
     let window = window_around(&points);
     let mut grid = Grid::new(&window);
-    for segment in contours.iter().flatten() {
+    for segment in &segments {
         grid.add(&rows_of(segment, &window));
     }
     // Every contour gets the same anchor, as a path has in the stencil's worst case.
@@ -140,9 +137,8 @@ fn assert_fan_and_rows(contours: &[Vec<Segment>]) -> usize {
     let mut covered = 0;
     for ([column, row], pass, rows) in grid.samples() {
         let point = sample_point(column, row, pass);
-        let fan: i32 = contours
+        let fan: i32 = segments
             .iter()
-            .flatten()
             .map(|segment| triangle_winding([anchor, segment.start(), segment.end()], point))
             .sum();
         let expected = outline_winding(contours, point).unwrap();
@@ -215,7 +211,6 @@ fn fan_and_rows_fill_rings() {
 #[test]
 #[ignore = "prints times, run by hand in a release build"]
 fn time_per_row() {
-    let canvas = window(0..4_096, 0..4_096);
     for cubic in [false, true] {
         for size in [28.0, 64.0, 400.0] {
             let origins = (0..64).map(|i| [f64::from(i) * 0.37, size + f64::from(i) * 0.61]);
@@ -223,26 +218,33 @@ fn time_per_row() {
                 .flat_map(|origin| letter(size, origin, cubic).into_iter().flatten())
                 .filter(|segment| !matches!(segment, Segment::Line(_)))
                 .collect();
-            let (mut rows, mut count, mut bound) = (Vec::with_capacity(1 << 20), 0, 0);
-            let start = Instant::now();
-            let repeats = 200;
-            for _ in 0..repeats {
-                rows.clear();
-                for curve in black_box(&curves) {
-                    let area = CurveArea::new(curve).unwrap();
-                    bound += area.max_rows(&canvas);
-                    area.append_rows(&canvas, &mut rows);
-                }
-                count += black_box(&rows).len();
-            }
-            let time = start.elapsed().as_secs_f64() * 1e9;
-            println!(
-                "cubic {cubic}, em {size}: {:.1} rows per curve, bound {:.3}, {:.0} ns per curve, {:.1} ns per row",
-                count as f64 / (repeats * curves.len()) as f64,
-                bound as f64 / count as f64,
-                time / (repeats * curves.len()) as f64,
-                time / count as f64,
-            );
+            let kind = if cubic { "cubics" } else { "quadratics" };
+            print_time(&format!("{kind}, em {size}"), &curves);
         }
     }
+}
+
+pub(super) fn print_time(name: &str, curves: &[Segment]) {
+    const REPEATS: usize = 200;
+    let canvas = window(0..4_096, 0..4_096);
+    let (mut rows, mut count, mut bound) = (Vec::with_capacity(1 << 20), 0, 0);
+    let start = Instant::now();
+    for _ in 0..REPEATS {
+        rows.clear();
+        for curve in black_box(curves) {
+            let area = CurveArea::new(curve).unwrap();
+            bound += area.max_rows(&canvas);
+            area.append_rows(&canvas, &mut rows);
+        }
+        count += black_box(&rows).len();
+    }
+    let time = start.elapsed().as_secs_f64() * 1e9;
+    let drawn = (REPEATS * curves.len()) as f64;
+    println!(
+        "{name}: {:.1} rows per curve, bound {:.1}, {:.0} ns per curve, {:.0} ns per row",
+        count as f64 / drawn,
+        bound as f64 / drawn,
+        time / drawn,
+        time / count as f64,
+    );
 }

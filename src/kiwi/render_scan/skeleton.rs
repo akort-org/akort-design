@@ -114,12 +114,7 @@ impl Skeleton {
             .unwrap_or_default()
     }
 
-    /// Whether the file has this GUID, kept or not; false once its last record is REMOVED, as in a full import.
-    pub(crate) fn contains_guid(&self, guid: WireGuid) -> bool {
-        self.live_record(guid).is_some()
-    }
-
-    /// The record a full import reads for `guid`.
+    /// The record a full import reads for `guid`; none once its last record is REMOVED.
     pub(super) fn live_record(&self, guid: WireGuid) -> Option<u32> {
         find_live(&self.nodes, &self.live, guid)
     }
@@ -172,6 +167,9 @@ impl Skeleton {
         (previous.copied().unwrap_or_default(), end)
     }
 }
+
+/// Nodes that the lists of a [`SkeletonBuilder`] grow by at least.
+const MIN_GROWTH: usize = 1024;
 
 fn between<T>(items: &[T], start: u32, end: u32) -> &[T] {
     items.get(start as usize..end as usize).unwrap_or_default()
@@ -335,8 +333,10 @@ impl<'a> SkeletonBuilder<'a> {
         };
         self.identify_record(bytes, &head, &node)?;
         let (budget, reservation) = (self.budget, &mut self.reservation);
-        push_budgeted(&mut self.nodes, node, usize::MAX, budget, reservation)?;
-        push_budgeted(&mut self.ref_spans, span, usize::MAX, budget, reservation)
+        // Doubling would hold up to twice the largest lists during the pass that has the least room.
+        let target_len = self.nodes.len() + self.nodes.len() / 8 + MIN_GROWTH;
+        push_budgeted(&mut self.nodes, node, target_len, budget, reservation)?;
+        push_budgeted(&mut self.ref_spans, span, target_len, budget, reservation)
     }
 
     /// Payload ranges must come in blob order, starting at 0.

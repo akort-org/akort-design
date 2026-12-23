@@ -8,8 +8,13 @@ use sha2::{Digest, Sha256};
 use crate::error::{DesignError, DesignResult};
 use crate::fs_section::{FileSection, STREAM_CHUNK_BYTES, design_from_io};
 use crate::ir::{
-    AssetSnapshot, AssetSourceHandle, AssetStore, AssetStream, AssetStreamSource, FigMetaJson,
+    AssetSnapshot, AssetSourceHandle, AssetStore, AssetStream, AssetStreamSource, CompactWireStore,
+    FigMetaJson,
 };
+use crate::kiwi::render_scan::{FileIndex, RenderScope, ScopedMessage, read_scoped_message};
+use crate::kiwi::schema_table::{KiwiSchema, decode_binary_schema_with_limits};
+use crate::kiwi::stream::build_compact_wire_store_requiring_node_changes;
+use crate::kiwi::wire::stream_read::split_fig_container;
 use crate::kiwi::wire::zip_dir::{
     ENTRY_EXPANSION_LIMIT, ZipDirectory, ZipEntry, budgeted_vec, read_range_budgeted,
 };
@@ -19,6 +24,7 @@ use crate::kiwi::wire::{
 };
 use crate::limits::{DesignLimits, MemoryReservation, RequestMemoryBudget};
 
+use super::blob_table::CaptureMode;
 use super::utf::{detect_image_ext, find_canvas_entry_name, sha256_hex};
 
 const SHA256_HEX_BYTES: usize = 64;
@@ -35,6 +41,92 @@ pub(super) struct ImportedMedia {
     pub(super) videos: BTreeMap<String, String>,
     pub(super) meta_file_name: Option<String>,
     pub(super) reservation: MemoryReservation,
+}
+
+/// The message of a `.fig` file with its schema and the index of its records and blobs.
+pub(super) struct ImportedMessage {
+    pub(super) container_version: u32,
+    pub(super) schema_raw: Vec<u8>,
+    pub(super) schema: KiwiSchema,
+    pub(super) schema_reservation: MemoryReservation,
+    /// The whole message; empty for a render-only import, whose `store.render_only` holds what it kept.
+    pub(super) data_raw: Vec<u8>,
+    /// Covers `schema_raw` and `data_raw`.
+    pub(super) container_reservation: MemoryReservation,
+    pub(super) store: CompactWireStore,
+    pub(super) store_reservation: MemoryReservation,
+    /// Set for a render-only import.
+    pub(super) file: Option<FileIndex>,
+}
+
+impl ImportedMessage {
+    fn whole(
+        container: FigContainer,
+        mut container_reservation: MemoryReservation,
+        budget: &RequestMemoryBudget,
+        limits: &DesignLimits,
+    ) -> DesignResult<Self> {
+        let FigContainer {
+            version: container_version,
+            schema_deflated,
+            schema_raw,
+            data_raw,
+            extra_chunks,
+            ..
+        } = container;
+        drop((schema_deflated, extra_chunks));
+        container_reservation.resize(schema_raw.len().saturating_add(data_raw.len()))?;
+        let (schema, schema_reservation) =
+            decode_binary_schema_with_limits(&schema_raw, budget, limits)?;
+        let (store, store_reservation) =
+            build_compact_wire_store_requiring_node_changes(&schema, &data_raw, budget, limits)?;
+        if store.blob_slices.len() > limits.max_node_changes {
+            return Err(DesignError::LimitExceeded {
+                limit: "MAX_NODE_CHANGES",
+                actual: store.blob_slices.len() as u64,
+                max: limits.max_node_changes as u64,
+            });
+        }
+        Ok(Self {
+            container_version,
+            schema_raw,
+            schema,
+            schema_reservation,
+            data_raw,
+            container_reservation,
+            store,
+            store_reservation,
+            file: None,
+        })
+    }
+
+    /// Never holds the decompressed message whole; `canvas` is read twice.
+    fn scoped(
+        canvas: &[u8],
+        scope: RenderScope<'_>,
+        budget: &RequestMemoryBudget,
+        limits: &DesignLimits,
+    ) -> DesignResult<Self> {
+        let split = split_fig_container(canvas, budget, limits)?;
+        let (schema, schema_reservation) =
+            decode_binary_schema_with_limits(&split.schema_raw, budget, limits)?;
+        let ScopedMessage {
+            store,
+            store_reservation,
+            file,
+        } = read_scoped_message(split.data, &schema, scope, budget, limits)?;
+        Ok(Self {
+            container_version: split.version,
+            schema_raw: split.schema_raw,
+            schema,
+            schema_reservation,
+            data_raw: Vec::new(),
+            container_reservation: split.reservation,
+            store,
+            store_reservation,
+            file: Some(file),
+        })
+    }
 }
 
 /// Where the `.fig` input is read from.
@@ -71,11 +163,39 @@ fn unknown_container_err() -> DesignError {
     DesignError::Codec("input is neither a ZIP .fig archive nor a fig-kiwi container".to_owned())
 }
 
-pub(super) fn read_container_and_media(
+/// Reads what `scope` needs for rendering, or the whole file for an editable import when it is `None`.
+pub(super) fn read_message_and_media(
     source: FigImportSource<'_>,
+    scope: Option<RenderScope<'_>>,
     budget: &RequestMemoryBudget,
     limits: &DesignLimits,
-) -> DesignResult<(FigContainer, MemoryReservation, ImportedMedia)> {
+) -> DesignResult<(ImportedMessage, ImportedMedia)> {
+    let Some(scope) = scope else {
+        let (container, media) = read_source(
+            source,
+            CaptureMode::Full,
+            budget,
+            limits,
+            |canvas, limits| decode_fig_container_with_limits(canvas, budget, limits),
+        )?;
+        let (container, reservation) = container;
+        let message = ImportedMessage::whole(container, reservation, budget, limits)?;
+        return Ok((message, media));
+    };
+    let capture = CaptureMode::RenderOnly;
+    read_source(source, capture, budget, limits, |canvas, limits| {
+        ImportedMessage::scoped(canvas, scope, budget, limits)
+    })
+}
+
+/// Lends the fig-kiwi container to `decode` and frees it before anything else is done with the result.
+fn read_source<T>(
+    source: FigImportSource<'_>,
+    capture: CaptureMode,
+    budget: &RequestMemoryBudget,
+    limits: &DesignLimits,
+    decode: impl FnOnce(&[u8], &DesignLimits) -> DesignResult<T>,
+) -> DesignResult<(T, ImportedMedia)> {
     match source {
         FigImportSource::Bytes(fig_bytes) => {
             if fig_bytes.len() > limits.max_fig_input_bytes {
@@ -85,20 +205,22 @@ pub(super) fn read_container_and_media(
                     max: limits.max_fig_input_bytes as u64,
                 });
             }
-            read_from_bytes(fig_bytes, budget, limits)
+            read_from_bytes(fig_bytes, capture, budget, limits, decode)
         }
         FigImportSource::File(file) => {
             file.preflight_fig(limits)?;
-            read_from_file(file, budget, limits)
+            read_from_file(file, capture, budget, limits, decode)
         }
     }
 }
 
-fn read_from_file(
+fn read_from_file<T>(
     file: &FileSection,
+    capture: CaptureMode,
     budget: &RequestMemoryBudget,
     limits: &DesignLimits,
-) -> DesignResult<(FigContainer, MemoryReservation, ImportedMedia)> {
+    decode: impl FnOnce(&[u8], &DesignLimits) -> DesignResult<T>,
+) -> DesignResult<(T, ImportedMedia)> {
     let mut media = ImportedMedia {
         assets: AssetStore::new(),
         wire_to_sha256: BTreeMap::new(),
@@ -114,18 +236,17 @@ fn read_from_file(
     if is_zip_archive(magic) {
         let directory = ZipDirectory::open(file, budget, limits)?;
         let canvas = find_canvas_entry(directory.entries()).ok_or_else(missing_canvas_err)?;
-        let (container, container_reservation) = decode_canvas(canvas, budget, limits)?;
-        read_media_entries(directory.entries(), canvas.name(), budget, &mut media)?;
-        return Ok((container, container_reservation, media));
+        let message = decode_canvas(canvas, budget, limits, decode)?;
+        let entries = directory.entries();
+        read_media_entries(entries, canvas.name(), capture, budget, &mut media)?;
+        return Ok((message, media));
     }
     if FigContainerKind::from_magic(magic).is_none() {
         return Err(unknown_container_err());
     }
     let mut file_reservation = budget.try_reserve(0)?;
     let bytes = read_range_budgeted(file, 0, file.len(), budget, &mut file_reservation)?;
-    let (container, container_reservation) =
-        decode_fig_container_with_limits(&bytes, budget, limits)?;
-    Ok((container, container_reservation, media))
+    Ok((decode(&bytes, limits)?, media))
 }
 
 /// Same choice as `find_canvas_entry_name`, for entries sorted by name.
@@ -148,11 +269,12 @@ fn find_canvas_entry(entries: &[ZipEntry]) -> Option<&ZipEntry> {
     })
 }
 
-fn decode_canvas(
+fn decode_canvas<T>(
     canvas: &ZipEntry,
     budget: &RequestMemoryBudget,
     limits: &DesignLimits,
-) -> DesignResult<(FigContainer, MemoryReservation)> {
+    decode: impl FnOnce(&[u8], &DesignLimits) -> DesignResult<T>,
+) -> DesignResult<T> {
     let mut canvas_reservation = budget.try_reserve(0)?;
     let bytes = canvas.read(
         limits.max_kiwi_decompressed_bytes as u64,
@@ -164,12 +286,13 @@ fn decode_canvas(
         max_fig_input_bytes: limits.max_fig_input_bytes.max(bytes.len()),
         ..*limits
     };
-    decode_fig_container_with_limits(&bytes, budget, &canvas_limits)
+    decode(&bytes, &canvas_limits)
 }
 
 fn read_media_entries(
     entries: &[ZipEntry],
     canvas_name: &str,
+    capture: CaptureMode,
     budget: &RequestMemoryBudget,
     media: &mut ImportedMedia,
 ) -> DesignResult<()> {
@@ -191,7 +314,10 @@ fn read_media_entries(
             && !hash_key.is_empty()
         {
             register_lazy_image(entry, hash_key, &mut chunk, budget, media)?;
-        } else if name.starts_with("videos/") && name.len() > "videos/".len() {
+        } else if capture.keeps_export_data()
+            && name.starts_with("videos/")
+            && name.len() > "videos/".len()
+        {
             let mut video_reservation = budget.try_reserve(0)?;
             let data = read_small_entry(entry, budget, &mut video_reservation)?;
             let est_b64 = data.len().div_ceil(3).saturating_mul(4);
@@ -286,17 +412,19 @@ fn fill_chunk(reader: &mut impl Read, chunk: &mut [u8]) -> DesignResult<usize> {
     Ok(filled)
 }
 
-fn read_from_bytes(
+fn read_from_bytes<T>(
     fig_bytes: &[u8],
+    capture: CaptureMode,
     budget: &RequestMemoryBudget,
     limits: &DesignLimits,
-) -> DesignResult<(FigContainer, MemoryReservation, ImportedMedia)> {
+    decode: impl FnOnce(&[u8], &DesignLimits) -> DesignResult<T>,
+) -> DesignResult<(T, ImportedMedia)> {
     let mut assets = AssetStore::new();
     let mut asset_wire_to_sha256: BTreeMap<String, String> = BTreeMap::new();
     let mut preserved_videos: BTreeMap<String, String> = BTreeMap::new();
     let mut meta_file_name: Option<String> = None;
 
-    let (container, container_reservation, media_reservation) = if is_zip_archive(fig_bytes) {
+    let (message, media_reservation) = if is_zip_archive(fig_bytes) {
         let (mut entries, mut zip_reservation) =
             read_zip_archive_with_limits(fig_bytes, budget, limits)?;
         let canvas_name = find_canvas_entry_name(&entries).ok_or_else(missing_canvas_err)?;
@@ -323,7 +451,10 @@ fn read_from_bytes(
                 };
                 asset_wire_to_sha256.insert(wire_key, canonical_sha.clone());
                 assets.insert(canonical_sha, data, snapshot);
-            } else if name.starts_with("videos/") && name.len() > "videos/".len() {
+            } else if capture.keeps_export_data()
+                && name.starts_with("videos/")
+                && name.len() > "videos/".len()
+            {
                 let est_b64 = data.len().div_ceil(3).saturating_mul(4);
                 reserve_additional(budget, &mut video_b64_reservation, est_b64)?;
                 preserved_videos.insert(name, BASE64_STANDARD.encode(&data));
@@ -342,23 +473,18 @@ fn read_from_bytes(
             );
         drop(video_b64_reservation);
         zip_reservation.resize(canvas_owned.len().saturating_add(kept_media_bytes))?;
-        let (container, container_res) =
-            decode_fig_container_with_limits(&canvas_owned, budget, limits)?;
+        let message = decode(&canvas_owned, limits)?;
         drop(canvas_owned);
         zip_reservation.resize(kept_media_bytes)?;
-        (container, container_res, zip_reservation)
+        (message, zip_reservation)
     } else if FigContainerKind::from_magic(fig_bytes).is_some() {
-        let (container, container_res) =
-            decode_fig_container_with_limits(fig_bytes, budget, limits)?;
-        let empty_res = budget.try_reserve(0)?;
-        (container, container_res, empty_res)
+        (decode(fig_bytes, limits)?, budget.try_reserve(0)?)
     } else {
         return Err(unknown_container_err());
     };
 
     Ok((
-        container,
-        container_reservation,
+        message,
         ImportedMedia {
             assets,
             wire_to_sha256: asset_wire_to_sha256,

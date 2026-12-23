@@ -4,9 +4,11 @@ use super::*;
 use crate::engine::cache::compute_invalidation_closure;
 use crate::engine::{DesignEngine, resolve_target_node_id};
 use crate::error::DesignError;
-use crate::ir::{AssetStore, OccurrenceId, ParseMode};
+use crate::fs_section::FileSection;
+use crate::ir::{AssetStore, NodeRecord, OccurrenceId, ParseMode};
 use crate::kiwi::convert::{FigImportSource, compile_fig, import_fig, import_fig_for_render};
 use crate::kiwi::render_scan::RenderScope;
+use crate::kiwi::{ZipWriteEntry, read_zip_archive, write_zip_archive};
 use crate::lang::{AkDesignFormatter, AkDesignParser};
 use crate::limits::RequestMemoryBudget;
 use crate::linker::{link_project, load_project_graph};
@@ -303,5 +305,119 @@ fn legacy_digests_on_demand_equal_the_eager_candidates() {
                 .all(|digest| matcher.style_matches(key, digest))
         );
         assert!(!matcher.style_matches(key, "other"));
+    }
+}
+
+#[test]
+fn a_scoped_import_holds_the_nodes_of_a_full_one() {
+    let bytes = fig_bytes(&document());
+    let (budget, limits) = (RequestMemoryBudget::default(), DesignLimits::default());
+    let import = |scope: RenderScope<'_>| {
+        let source = FigImportSource::Bytes(&bytes);
+        let (doc, _) = import_fig_for_render(source, scope, &budget, &limits).expect("import");
+        doc
+    };
+    let full = import(RenderScope::Document);
+    let whole = view(&full, None);
+    for target in full.nodes.keys().map(NodeId::as_str) {
+        let targets = [target];
+        let scoped = import(RenderScope::for_targets(Some(&targets), false));
+        for (id, node) in &scoped.nodes {
+            let same = NodeRecord {
+                children: full.nodes[id].children.clone(),
+                ..node.clone()
+            };
+            assert_eq!(full.nodes[id], same, "{target}: {id}");
+        }
+        assert_eq!(scoped.collections, full.collections, "{target}");
+        let root = root_of(&full, target);
+        let part = view(&scoped, Some(&targets));
+        assert_part_of(&whole, &part, &[&root], target);
+        assert_eq!(crop(&scoped, &part, target), crop(&full, &whole, target));
+    }
+    let plain = import(RenderScope::for_targets(Some(&["chip"]), false));
+    assert!(plain.nodes.contains_key(&NodeId::new("chip.dot")));
+    assert!(!plain.nodes.contains_key(&NodeId::new("two")));
+}
+
+#[test]
+fn a_render_only_import_leaves_out_videos() {
+    let clip = "videos/clip.mp4";
+    let mut entries = read_zip_archive(&fig_bytes(&document())).expect("archive");
+    entries.insert(clip.to_owned(), vec![7; 3_000]);
+    let entries = entries.into_iter().map(|(name, data)| {
+        let deflate = false;
+        (name, ZipWriteEntry { data, deflate })
+    });
+    let bytes = write_zip_archive(&entries.collect()).expect("write archive");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("in.fig");
+    std::fs::write(&path, &bytes).expect("write");
+    let section = FileSection::open_external(&path).expect("open");
+    let videos = |doc: &AkDesignDocument| {
+        let preserved = doc.preserved.as_ref().expect("preserved");
+        preserved.preserved_videos.len()
+    };
+    assert_eq!(videos(&import_fig(&bytes).expect("import").0), 1);
+    for source in [
+        FigImportSource::Bytes(&bytes),
+        FigImportSource::File(&section),
+    ] {
+        let (budget, limits) = (RequestMemoryBudget::default(), DesignLimits::default());
+        let (doc, _) =
+            import_fig_for_render(source, RenderScope::Document, &budget, &limits).expect("import");
+        assert_eq!(videos(&doc), 0);
+    }
+}
+
+/// Import peaks of three large design systems, for all targets of their parity suites at once.
+///
+/// `AKORT_FIGMA_ORACLE` names the folder that holds `<suite>/source.fig` and `<suite>/parity.toml`.
+#[test]
+#[ignore = "needs the design system files, see AKORT_FIGMA_ORACLE"]
+fn scoped_import_of_large_files_stays_within_its_budget() {
+    const MB: usize = 1_000_000;
+    let oracle = std::env::var("AKORT_FIGMA_ORACLE").expect("AKORT_FIGMA_ORACLE is set");
+    for (suite, max_peak, max_retained) in [
+        ("sds", 32 * MB, 32 * MB),
+        ("material3", 62 * MB, 40 * MB),
+        ("carbon", 40 * MB, 22 * MB),
+    ] {
+        let dir = std::path::Path::new(&oracle).join(suite);
+        let manifest = std::fs::read_to_string(dir.join("parity.toml")).expect("manifest");
+        let targets: Vec<&str> = manifest
+            .lines()
+            .filter_map(|line| {
+                line.strip_prefix("node_id = ")?
+                    .trim()
+                    .strip_prefix('"')?
+                    .strip_suffix('"')
+            })
+            .collect();
+        assert!(!targets.is_empty(), "{suite}");
+        let section = FileSection::open_external(&dir.join("source.fig")).expect("open");
+        let (budget, limits) = (RequestMemoryBudget::default(), DesignLimits::large_file());
+        let scope = RenderScope::for_targets(Some(&targets), false);
+        let started = std::time::Instant::now();
+        let (doc, _assets) =
+            import_fig_for_render(FigImportSource::File(&section), scope, &budget, &limits)
+                .unwrap_or_else(|err| panic!("{suite}: {err}, peak {}", budget.peak_bytes()));
+        let (peak, retained) = (budget.peak_bytes(), budget.current_bytes());
+        eprintln!(
+            "{suite}: targets={} nodes={} peak={peak} retained={retained} in {:?}",
+            targets.len(),
+            doc.nodes.len(),
+            started.elapsed()
+        );
+        assert!(
+            targets
+                .iter()
+                .all(|target| doc.nodes.contains_key(&NodeId::new(*target)))
+        );
+        assert!(peak <= max_peak, "{suite}: peak {peak} over {max_peak}");
+        assert!(
+            retained <= max_retained,
+            "{suite}: retained {retained} over {max_retained}"
+        );
     }
 }

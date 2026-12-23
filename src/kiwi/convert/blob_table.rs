@@ -8,8 +8,8 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    DerivedSymbolText, PluginDataRecord, PreservedFigData, SavedLayoutGeometry, Transform2D,
-    WireBlobSlice, WireGuid,
+    DerivedSymbolText, DerivedTextData, PluginDataRecord, PreservedFigData, RenderOnlyMessage,
+    SavedLayoutGeometry, Transform2D, WireBlobSlice, WireGuid,
 };
 use crate::kiwi::schema_table::{KiwiSchema, KiwiValue, decode_field_exact_with_limits};
 use crate::kiwi::stream::{WireMessageSplicer, WireStoreReader};
@@ -61,6 +61,14 @@ pub(super) fn push_budgeted_vec<T>(
     }
     vec.push(value);
     Ok(())
+}
+
+/// Gives back the room that [`push_budgeted_vec`] left over in a list that is complete.
+fn shrink_budgeted<T>(vec: &mut Vec<T>, res: &mut MemoryReservation) -> DesignResult<()> {
+    let before = vec.capacity();
+    vec.shrink_to_fit();
+    let freed = (before - vec.capacity()).saturating_mul(std::mem::size_of::<T>());
+    res.resize(res.bytes().saturating_sub(freed))
 }
 
 fn alloc_str(s: &str, b: &RequestMemoryBudget, r: &mut MemoryReservation) -> DesignResult<String> {
@@ -257,11 +265,12 @@ fn capture_derived_symbol_text(
             continue;
         };
         let mut entry_res = budget.try_reserve(0)?;
-        let (glyphs, _, truncation_start_index) =
+        let (mut glyphs, _, truncation_start_index) =
             extract_derived_glyphs_and_truncation(dt_val, false, budget, &mut entry_res)?;
         if glyphs.is_empty() {
             continue;
         }
+        shrink_budgeted(&mut glyphs, &mut entry_res)?;
         let layout = derived_layout_size(entry, dt_val);
         let trunc_h = dt_val.field("truncatedHeight").and_then(KiwiValue::as_f32);
         let truncated_height = trunc_h.filter(|v| v.is_finite() && *v > 0.0);
@@ -299,9 +308,11 @@ impl From<ImportPurpose> for CaptureMode {
 }
 
 impl CaptureMode {
-    fn keeps_export_data(self) -> bool {
+    /// Raw wire bytes, plugin data and the like, which only an export reads.
+    pub(super) fn keeps_export_data(self) -> bool {
         match self {
-            Self::Full | Self::RenderOnly => true,
+            Self::Full => true,
+            Self::RenderOnly => false,
         }
     }
 }
@@ -319,7 +330,22 @@ pub(super) fn capture_preserved_fields(
         return Ok(());
     };
     if let Some(dt) = obj.get("derivedTextData") {
-        let (dt_data, dt_res) = extract_derived_text_data(schema, dt, budget)?;
+        let (dt_data, dt_res) = if mode.keeps_export_data() {
+            extract_derived_text_data(schema, dt, budget)?
+        } else {
+            let mut dt_res = budget.try_reserve(0)?;
+            let (mut glyphs, mut glyph_blobs, truncation_start_index) =
+                extract_derived_glyphs_and_truncation(dt, true, budget, &mut dt_res)?;
+            shrink_budgeted(&mut glyphs, &mut dt_res)?;
+            shrink_budgeted(&mut glyph_blobs, &mut dt_res)?;
+            let dt_data = DerivedTextData {
+                glyphs,
+                glyph_blobs,
+                raw_kiwi_bytes: Vec::new(),
+                truncation_start_index,
+            };
+            (dt_data, dt_res)
+        };
         res.absorb(dt_res);
         reserve_additional(budget, res, 128)?;
         preserved.derived_text.insert(guid, dt_data);
@@ -481,6 +507,11 @@ pub(super) enum BlobBytesLookup<'a> {
         raw: &'a [u8],
         blob_slices: &'a [WireBlobSlice],
     },
+    /// The blobs a render-only import kept; a pruned one is an error.
+    Retained {
+        message: &'a RenderOnlyMessage,
+        blob_slices: &'a [WireBlobSlice],
+    },
     Reader {
         reader: Option<&'a WireStoreReader>,
         preserved: &'a PreservedFigData,
@@ -506,6 +537,17 @@ impl<'a> BlobBytesLookup<'a> {
                 let bytes = raw
                     .get(r)
                     .ok_or_else(|| codec("wire blob payload range out of bounds"))?;
+                Ok(Some((Cow::Borrowed(bytes), budget.try_reserve(0)?)))
+            }
+            Self::Retained {
+                message,
+                blob_slices,
+            } => {
+                let Some(&slice) = usize::try_from(idx).ok().and_then(|i| blob_slices.get(i))
+                else {
+                    return Ok(None);
+                };
+                let bytes = message.blob_payload(slice)?;
                 Ok(Some((Cow::Borrowed(bytes), budget.try_reserve(0)?)))
             }
             Self::Reader { reader, preserved } => {
@@ -763,6 +805,10 @@ mod tests {
     }
 
     fn capture(fields: BTreeMap<String, KiwiValue>) -> PreservedFigData {
+        capture_as(CaptureMode::Full, fields)
+    }
+
+    fn capture_as(mode: CaptureMode, fields: BTreeMap<String, KiwiValue>) -> PreservedFigData {
         let schema = try_default_fig_schema().expect("schema");
         let budget = RequestMemoryBudget::default();
         let mut res = budget.try_reserve(0).expect("reservation");
@@ -771,12 +817,13 @@ mod tests {
             schema,
             &KiwiValue::Object(fields),
             WireGuid::new(1, 20),
-            CaptureMode::Full,
+            mode,
             &mut preserved,
             &budget,
             &mut res,
         )
         .expect("capture");
+        assert_eq!(res.bytes(), budget.current_bytes());
         preserved
     }
 
@@ -829,6 +876,36 @@ mod tests {
         let from_entry = captured_text(derived_entry((f32::NAN, 20.0), size));
         assert_eq!(from_entry.layout_width, Some(30.0));
         assert_eq!(from_entry.layout_height, Some(40.0));
+    }
+
+    #[test]
+    fn a_render_only_capture_leaves_out_only_what_an_export_reads() {
+        let text = |value: &str| KiwiValue::String(value.to_owned());
+        let glyph = |blob| obj([("commandsBlob", KiwiValue::Uint(blob))]);
+        let glyphs = KiwiValue::Array([4, 2, 4].map(glyph).into());
+        let plugin = obj([
+            ("pluginID", text("other")),
+            ("key", text("k")),
+            ("value", text("v")),
+        ]);
+        let fields = BTreeMap::from([
+            ("size".to_owned(), vector_to_kiwi(8.0, 9.0)),
+            (
+                "derivedTextData".to_owned(),
+                obj([
+                    ("glyphs", glyphs),
+                    ("truncationStartIndex", KiwiValue::Int(2)),
+                ]),
+            ),
+            ("pluginData".to_owned(), KiwiValue::Array(vec![plugin])),
+        ]);
+        let mut full = capture_as(CaptureMode::Full, fields.clone());
+        let render_only = capture_as(CaptureMode::RenderOnly, fields);
+        let derived = full.derived_text.values_mut().next().expect("derived text");
+        assert_eq!((derived.glyphs.len(), derived.glyph_blobs.len()), (3, 2));
+        assert!(!std::mem::take(&mut derived.raw_kiwi_bytes).is_empty());
+        assert_eq!(std::mem::take(&mut full.plugin_data).len(), 1);
+        assert_eq!(render_only, full);
     }
 
     #[test]

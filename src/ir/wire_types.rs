@@ -197,6 +197,7 @@ impl CompactWireStore {
             && self.node_slices.is_empty()
             && self.blob_slices.is_empty()
             && self.header_field_ranges.is_empty()
+            && self.render_only.is_none()
     }
 
     pub fn has_node(&self, guid: WireGuid) -> bool {

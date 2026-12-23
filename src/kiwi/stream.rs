@@ -512,23 +512,6 @@ fn build_compact_wire_store_inner(
     Ok((store, res))
 }
 
-/// Slices of a message that the caller keeps uncompressed, checked like those of an exportable store.
-pub(crate) fn build_render_only_slices(
-    schema: &KiwiSchema,
-    message_bytes: &[u8],
-    budget: &RequestMemoryBudget,
-    limits: &DesignLimits,
-) -> DesignResult<(CompactWireStore, MemoryReservation)> {
-    let scanned = scan_required_message(schema, message_bytes, budget, limits, true)?;
-    let store = CompactWireStore {
-        node_slices: scanned.node_slices,
-        blob_slices: scanned.blob_slices,
-        header_field_ranges: scanned.header_field_ranges,
-        ..CompactWireStore::default()
-    };
-    Ok((store, scanned.reservation))
-}
-
 pub fn build_compact_wire_store(
     schema: &KiwiSchema,
     message_bytes: &[u8],
@@ -751,19 +734,21 @@ impl WireStoreReader {
         })
     }
 
-    /// The whole message, where the store has one; render-only blocks are an error.
+    /// The whole message; a render-only store has none, which is an error.
     fn whole_message(&self) -> DesignResult<&[u8]> {
-        match &self.render_only {
-            Some(records) => records.message().whole().map(|message| message.as_slice()),
-            None => Ok(&self.raw_message),
+        if self.render_only.is_some() {
+            return Err(codec(
+                "render-only message is held as compressed blocks and cannot be lent as one slice",
+            ));
         }
+        Ok(&self.raw_message)
     }
 
     /// The whole uncompressed message.
     ///
     /// # Panics
     ///
-    /// On a reader of a render-only import that holds compressed blocks; [`Self::open`] never returns one.
+    /// On a reader of a render-only import; [`Self::open`] never returns one.
     pub fn raw_bytes(&self) -> &[u8] {
         match self.whole_message() {
             Ok(bytes) => bytes,

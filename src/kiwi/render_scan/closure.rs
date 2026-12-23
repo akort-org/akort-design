@@ -14,7 +14,9 @@ pub(crate) struct KeptRecords {
     pub(crate) records: Vec<u32>,
     /// Index of every blob that a kept record uses.
     pub(crate) blobs: Vec<u32>,
-    pub(crate) reservation: MemoryReservation,
+    /// Index of the target that has no place under a page root, which is why every record was kept.
+    pub(crate) unplaced_target: Option<usize>,
+    _reservation: MemoryReservation,
 }
 
 impl KeptRecords {
@@ -30,7 +32,7 @@ impl KeptRecords {
 /// Selects what `scope` draws and everything that content depends on.
 ///
 /// `Document` keeps every record. So does a target the skeleton cannot place under a page root, exactly as in
-/// `roots_of_targets`. The caller checks `records.len()` against `max_node_changes`, so an oversized fallback fails.
+/// `roots_of_targets`; [`KeptRecords::unplaced_target`] then names it. The caller checks `records.len()` against `max_node_changes`, so an oversized fallback fails.
 pub(crate) fn select_records(
     skeleton: &Skeleton,
     scope: RenderScope<'_>,
@@ -41,11 +43,11 @@ pub(crate) fn select_records(
         whole_pages,
     } = scope
     else {
-        return keep_everything(skeleton, budget);
+        return keep_everything(skeleton, None, budget);
     };
-    let Some((seeds, _seeds_res)) = seeds_of_targets(skeleton, targets, whole_pages, budget)?
-    else {
-        return keep_everything(skeleton, budget);
+    let (seeds, _seeds_res) = match seeds_of_targets(skeleton, targets, whole_pages, budget)? {
+        Ok(seeds) => seeds,
+        Err(unplaced) => return keep_everything(skeleton, Some(unplaced), budget),
     };
 
     let mut closure = Closure::new(skeleton, budget)?;
@@ -71,7 +73,11 @@ pub(crate) fn select_records(
     closure.finish()
 }
 
-fn keep_everything(skeleton: &Skeleton, budget: &RequestMemoryBudget) -> DesignResult<KeptRecords> {
+fn keep_everything(
+    skeleton: &Skeleton,
+    unplaced_target: Option<usize>,
+    budget: &RequestMemoryBudget,
+) -> DesignResult<KeptRecords> {
     let mut reservation = budget.try_reserve(0)?;
     let count = skeleton.nodes.len();
     let mut records: Vec<u32> = alloc_exact_vec_budgeted(count, budget, &mut reservation)?;
@@ -82,7 +88,8 @@ fn keep_everything(skeleton: &Skeleton, budget: &RequestMemoryBudget) -> DesignR
     Ok(KeptRecords {
         records,
         blobs,
-        reservation,
+        unplaced_target,
+        _reservation: reservation,
     })
 }
 
@@ -198,7 +205,8 @@ impl<'a> Closure<'a> {
         Ok(KeptRecords {
             records,
             blobs,
-            reservation,
+            unplaced_target: None,
+            _reservation: reservation,
         })
     }
 }
@@ -243,17 +251,17 @@ fn first_binding_root(closure: &Closure<'_>) -> DesignResult<Option<u32>> {
 
 type Seeds = (Vec<u32>, MemoryReservation);
 
-/// The page roots, or whole pages, that hold `targets`; `None` when one of them has no place under a page root.
+/// The page roots, or whole pages, that hold `targets`; `Err` is the index of one without a place under a page root.
 fn seeds_of_targets(
     skeleton: &Skeleton,
     targets: &[&str],
     whole_pages: bool,
     budget: &RequestMemoryBudget,
-) -> DesignResult<Option<Seeds>> {
+) -> DesignResult<Result<Seeds, usize>> {
     let names = NodeNames::new(skeleton, budget)?;
     let mut reservation = budget.try_reserve(0)?;
     let mut seeds = Vec::new();
-    for target in targets {
+    for (index, target) in targets.iter().enumerate() {
         let node = names.find(target);
         if let Some(page) = node.filter(|&at| skeleton.is_page(at)) {
             push_budgeted(&mut seeds, page, usize::MAX, budget, &mut reservation)?;
@@ -280,10 +288,10 @@ fn seeds_of_targets(
             }
         }
         if !placed {
-            return Ok(None);
+            return Ok(Err(index));
         }
     }
-    Ok(Some((seeds, reservation)))
+    Ok(Ok((seeds, reservation)))
 }
 
 /// The page and the page root above `node`, or `node` itself.
@@ -356,7 +364,8 @@ mod tests {
             whole_pages,
         };
         let kept = select_records(skeleton, scope, &budget).unwrap();
-        assert_eq!(budget.current_bytes(), kept.reservation.bytes());
+        assert_eq!(kept.unplaced_target, None);
+        assert_eq!(budget.current_bytes(), kept._reservation.bytes());
         assert!(kept.records.is_sorted_by(|a, b| a < b));
         assert!(kept.blobs.is_sorted_by(|a, b| a < b));
         let mut ids: Vec<_> = kept
@@ -396,7 +405,8 @@ mod tests {
         let kept = KeptRecords {
             records: vec![0, 4, 9],
             blobs: vec![2],
-            reservation: RequestMemoryBudget::new(0).try_reserve(0).unwrap(),
+            unplaced_target: None,
+            _reservation: RequestMemoryBudget::new(0).try_reserve(0).unwrap(),
         };
         assert!(kept.contains_record(4) && !kept.contains_record(2));
         assert!(kept.contains_blob(2) && !kept.contains_blob(4));
@@ -443,10 +453,12 @@ mod tests {
                 whole_pages: false,
             };
             let kept = select_records(&skeleton, scope, &budget).unwrap();
+            assert_eq!(kept.unplaced_target, Some(1), "{target}");
             assert_eq!(kept.records.len(), skeleton.nodes.len(), "{target}");
             assert_eq!(kept.blobs.len(), BLOBS as usize, "{target}");
         }
         let whole = select_records(&skeleton, RenderScope::Document, &budget).unwrap();
+        assert_eq!(whole.unplaced_target, None);
         assert_eq!(whole.records, (0..11).collect::<Vec<_>>());
         assert_eq!(whole.blobs, (0..BLOBS).collect::<Vec<_>>());
     }

@@ -1,5 +1,6 @@
 //! Field lists of the import passes that read only a few fields of every node.
-use crate::error::DesignResult;
+use crate::error::{DesignError, DesignResult};
+use crate::ir::wire_render_only::RetainedRecordReader;
 use crate::ir::{ImportDiagnostics, WireNodeSlice};
 use crate::kiwi::schema_table::{
     FieldSelection, KiwiSchema, KiwiValue, SchemaIndex, decode_selected_exact, decode_view_exact,
@@ -7,7 +8,6 @@ use crate::kiwi::schema_table::{
 use crate::limits::{DesignLimits, MemoryReservation, RequestMemoryBudget};
 
 use super::asset_refs::AssetIndex;
-use super::import_pass::node_slice_bytes;
 
 /// What pass 1 and `SceneCandidates::push` read.
 const RECORD_KIND_FIELDS: &[&str] = &[
@@ -47,12 +47,38 @@ const SCENE_INDEX_FIELDS: &[&str] = &[
     "derivedSymbolData.derivedTextData.layoutSize",
 ];
 
+/// Where the records of a message are read from.
+pub(super) enum RecordSource<'a> {
+    /// The whole uncompressed message.
+    Whole(&'a [u8]),
+    /// What a render-only import kept.
+    Retained(RetainedRecordReader),
+}
+
+impl RecordSource<'_> {
+    fn with_record<T>(
+        &self,
+        slice: WireNodeSlice,
+        read: impl FnOnce(&[u8]) -> DesignResult<T>,
+    ) -> DesignResult<T> {
+        match self {
+            Self::Whole(message) => {
+                let bytes = slice.range.as_range().and_then(|range| message.get(range));
+                read(bytes.ok_or_else(|| {
+                    DesignError::Codec("wire node slice range out of bounds".to_owned())
+                })?)
+            }
+            Self::Retained(records) => records.with_record(slice.range, read),
+        }
+    }
+}
+
 /// Decodes whole records or the parts one import pass needs, with the schema resolved once.
 pub(super) struct NodeDecoder<'a> {
     index: SchemaIndex<'a>,
     record_kind: FieldSelection,
     scene_index: FieldSelection,
-    data_raw: &'a [u8],
+    records: RecordSource<'a>,
     budget: &'a RequestMemoryBudget,
     limits: &'a DesignLimits,
     asset_index: AssetIndex,
@@ -64,7 +90,7 @@ type Decoded = (KiwiValue, MemoryReservation);
 impl<'a> NodeDecoder<'a> {
     pub(super) fn new(
         schema: &'a KiwiSchema,
-        data_raw: &'a [u8],
+        records: RecordSource<'a>,
         budget: &'a RequestMemoryBudget,
         limits: &'a DesignLimits,
     ) -> DesignResult<Self> {
@@ -73,7 +99,7 @@ impl<'a> NodeDecoder<'a> {
             index: SchemaIndex::new(schema),
             record_kind: FieldSelection::new(schema, "NodeChange", RECORD_KIND_FIELDS)?,
             scene_index: FieldSelection::new(schema, "NodeChange", SCENE_INDEX_FIELDS)?,
-            data_raw,
+            records,
             budget,
             limits,
             asset_index: AssetIndex::default(),
@@ -91,9 +117,9 @@ impl<'a> NodeDecoder<'a> {
     }
 
     pub(super) fn whole(&self, slice: WireNodeSlice) -> DesignResult<Decoded> {
-        let bytes = node_slice_bytes(self.data_raw, slice)?;
-        let (mut nc, reservation) =
-            decode_view_exact(&self.index, "NodeChange", bytes, self.budget, self.limits)?;
+        let (mut nc, reservation) = self.records.with_record(slice, |bytes| {
+            decode_view_exact(&self.index, "NodeChange", bytes, self.budget, self.limits)
+        })?;
         self.asset_index.rewrite(&mut nc);
         Ok((nc, reservation))
     }
@@ -119,14 +145,15 @@ impl<'a> NodeDecoder<'a> {
     }
 
     fn part(&self, selection: &FieldSelection, slice: WireNodeSlice) -> DesignResult<Decoded> {
-        let bytes = node_slice_bytes(self.data_raw, slice)?;
-        decode_selected_exact(
-            &self.index,
-            "NodeChange",
-            selection,
-            bytes,
-            self.budget,
-            self.limits,
-        )
+        self.records.with_record(slice, |bytes| {
+            decode_selected_exact(
+                &self.index,
+                "NodeChange",
+                selection,
+                bytes,
+                self.budget,
+                self.limits,
+            )
+        })
     }
 }

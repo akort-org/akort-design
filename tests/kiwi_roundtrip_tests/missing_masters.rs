@@ -96,8 +96,9 @@ fn nested(rows: Vec<KiwiValue>, extra: Extra, slot: Extra) -> Vec<u8> {
 #[test]
 fn instance_of_an_absent_master_renders_as_a_plain_container() {
     let bytes = fig(vec![
-        instance(12, 1, ABSENT, vec![], vec![fill(RED)]),
-        instance(13, 1, ABSENT, vec![], vec![]),
+        layer(11, 1, "FRAME", vec![]),
+        instance(12, 11, ABSENT, vec![], vec![fill(RED)]),
+        instance(13, 11, ABSENT, vec![], vec![]),
     ]);
     let result = render(&bytes, "1:12").expect("render without the master");
     assert_eq!(center(&result), [255, 0, 0, 255]);

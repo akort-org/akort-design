@@ -143,7 +143,15 @@ fn a_failing_node_leaves_the_others_and_the_session_alone() {
         ));
         for node in ["b.text", "b.panel"] {
             let expected = single(&engine, "src.fig", node, &req, false);
-            assert_eq!(essence(session.render(Some(node))), expected);
+            let mut got = essence(session.render(Some(node)));
+            let diagnostics = &mut got.output.diagnostics;
+            let at = diagnostics
+                .iter()
+                .position(|d| d.code == "RenderTargetUnplaced")
+                .expect("the import of the whole file is reported");
+            let unplaced = diagnostics.remove(at);
+            assert_eq!(unplaced.node_id.as_deref(), Some("missing"));
+            assert_eq!(got, expected);
         }
     }
 }

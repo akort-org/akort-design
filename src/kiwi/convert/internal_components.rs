@@ -448,7 +448,8 @@ pub(crate) struct ScenePlan {
     /// Visible candidates in record order, then unplaced ones in record order.
     pub(crate) ordered: Vec<SceneCandidate>,
     pub(crate) duplicates: Vec<HiddenDuplicate>,
-    _reservation: MemoryReservation,
+    /// Covers both lists.
+    pub(crate) reservation: MemoryReservation,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -520,7 +521,7 @@ impl SceneCandidates {
             return Ok(ScenePlan {
                 ordered: items,
                 duplicates: Vec::new(),
-                _reservation: budget.try_reserve(0)?,
+                reservation: budget.try_reserve(0)?,
             });
         }
 
@@ -586,7 +587,7 @@ impl SceneCandidates {
         Ok(ScenePlan {
             ordered,
             duplicates,
-            _reservation: reservation,
+            reservation,
         })
     }
 }

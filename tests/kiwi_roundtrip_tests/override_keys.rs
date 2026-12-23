@@ -811,7 +811,7 @@ fn f276_engine_import_split_import_and_render_surface_import_diagnostics() {
             instance_nc(12, "inst", 10, vec![text_row(&[(1, 999)], "Missing")]),
             layer_nc(
                 13,
-                1,
+                10,
                 "RECTANGLE",
                 "bad",
                 vec![("size", mk_sz(f32::NAN, 10.0))],

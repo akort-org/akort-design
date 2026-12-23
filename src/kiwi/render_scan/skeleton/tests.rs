@@ -91,6 +91,22 @@ pub(crate) mod fixture {
         Record::new(id, "CANVAS").with("internalOnly", KiwiValue::Bool(true))
     }
 
+    /// A whole message with `records` and [`BLOBS`] blobs, where blob `i` holds `i + 1` bytes of value `i`.
+    pub(crate) fn message(records: impl IntoIterator<Item = Record>) -> Vec<u8> {
+        let blob = |i: u32| {
+            let bytes = vec![i as u8; i as usize + 1];
+            object([("bytes", KiwiValue::Bytes(bytes))])
+        };
+        let records = records
+            .into_iter()
+            .map(|record| KiwiValue::Object(record.0));
+        let message = object([
+            ("nodeChanges", KiwiValue::Array(records.collect())),
+            ("blobs", KiwiValue::Array((0..BLOBS).map(blob).collect())),
+        ]);
+        encode_message(try_default_fig_schema().unwrap(), "Message", &message).unwrap()
+    }
+
     /// Scans `records` and [`BLOBS`] blobs; `record_order` is the place in `records`.
     pub(crate) fn scan(
         records: impl IntoIterator<Item = Record>,
@@ -136,7 +152,7 @@ fn a_guid_counts_only_while_its_last_record_is_live() {
     let frame = |id| Record::new(id, "FRAME");
     let records = [frame(8), frame(9).removed(), frame(8).removed(), frame(9)];
     let skeleton = scan(records, &budget);
-    assert!(!skeleton.contains_guid(WireGuid::new(1, 8)));
+    assert_eq!(skeleton.live_record(WireGuid::new(1, 8)), None);
     assert_eq!(skeleton.live_record(WireGuid::new(1, 9)), Some(3));
     let removed: Vec<_> = skeleton.nodes.iter().map(|node| node.is_removed).collect();
     assert_eq!(removed, [false, true, true, false]);
@@ -222,7 +238,7 @@ fn a_record_without_a_guid_is_kept_out_of_every_index() {
 
     let skeleton = builder.finish().unwrap();
     assert_eq!(skeleton.nodes[0].class, RecordClass::Other);
-    assert!(!skeleton.contains_guid(WireGuid::default()));
+    assert_eq!(skeleton.live_record(WireGuid::default()), None);
 }
 
 #[test]

@@ -1,16 +1,13 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::error::{DesignError, DesignResult};
+use crate::error::DesignResult;
 use crate::ir::{
-    AkDesignDocument, AssetStore, ColorRgba, DocumentColorProfile, NodeId, PageMeta,
-    PreservedFigData, RenderOnlyMessage, SharedPreservedFigData, SourceId, WireGuid, WireNodeSlice,
+    AkDesignDocument, AssetStore, ColorRgba, DocumentColorProfile, NodeId, NodeRecord, PageMeta,
+    PreservedFigData, SharedPreservedFigData, SourceId, WireByteRange, WireGuid, WireNodeSlice,
 };
-use crate::kiwi::schema_table::{KiwiValue, decode_binary_schema_with_limits};
-use crate::kiwi::stream::{
-    build_compact_wire_store_requiring_node_changes, build_render_only_slices,
-};
-use crate::kiwi::wire::FigContainer;
+use crate::kiwi::render_scan::{RenderScope, ScopedMessage};
+use crate::kiwi::schema_table::KiwiValue;
 use crate::limits::{DesignLimits, RequestMemoryBudget, ReservationHandle};
 use crate::split_io::populate_baseline_digests;
 
@@ -22,13 +19,15 @@ use super::blob_table::{
 use super::component_props::{
     PreservedPropDefs, collect_prop_def_canonical_map, resolve_prop_def_canonical_chains,
 };
-use super::import_media::{FigImportSource, ImportedMedia, read_container_and_media};
+use super::import_media::{
+    FigImportSource, ImportedMedia, ImportedMessage, read_message_and_media,
+};
 use super::import_resources::{ImportResources, ResourceCtx, ResourceSink};
-use super::internal_components::{HiddenAliases, SceneCandidates, SceneWire};
+use super::internal_components::{HiddenAliases, SceneCandidates, ScenePlan, SceneWire};
 use super::layout::extract_grid_track_guids;
 use super::node_import::{NodeProjectionCtx, project_node_record_from_nc};
 use super::override_paths::OverridePathIndex;
-use super::scene_headers::NodeDecoder;
+use super::scene_headers::{NodeDecoder, RecordSource};
 use super::utf::{
     color_from_kiwi, disambiguate_source_id, guid_from_kiwi, plugin_data_from_nc, read_akort_plugin,
 };
@@ -43,12 +42,7 @@ pub fn import_fig_with_budget(
     budget: &RequestMemoryBudget,
 ) -> DesignResult<(AkDesignDocument, AssetStore)> {
     let limits = DesignLimits::default();
-    import_fig_inner(
-        FigImportSource::Bytes(fig_bytes),
-        budget,
-        &limits,
-        ImportPurpose::Editable,
-    )
+    import_fig_inner(FigImportSource::Bytes(fig_bytes), None, budget, &limits)
 }
 
 pub fn import_fig_with_limits(
@@ -57,12 +51,7 @@ pub fn import_fig_with_limits(
 ) -> DesignResult<(AkDesignDocument, AssetStore)> {
     let limits = limits.clamped_to_hard_ceilings();
     let budget = RequestMemoryBudget::new(limits.max_peak_request_bytes);
-    import_fig_inner(
-        FigImportSource::Bytes(fig_bytes),
-        &budget,
-        &limits,
-        ImportPurpose::Editable,
-    )
+    import_fig_inner(FigImportSource::Bytes(fig_bytes), None, &budget, &limits)
 }
 
 pub fn import_fig_with_budget_and_limits(
@@ -80,7 +69,7 @@ pub fn import_fig_source_with_budget_and_limits(
 ) -> DesignResult<(AkDesignDocument, AssetStore)> {
     let limits = limits.clamped_to_hard_ceilings();
     let effective_budget = budget.with_effective_cap(limits.max_peak_request_bytes);
-    import_fig_inner(source, &effective_budget, &limits, ImportPurpose::Editable)
+    import_fig_inner(source, None, &effective_budget, &limits)
 }
 
 /// Whether the document may be edited and exported later, or is only drawn.
@@ -90,24 +79,27 @@ pub(super) enum ImportPurpose {
     RenderOnly,
 }
 
-pub(super) fn node_slice_bytes(data_raw: &[u8], slice: WireNodeSlice) -> DesignResult<&[u8]> {
-    let range = slice
-        .range
-        .as_range()
-        .ok_or_else(|| DesignError::Codec("wire node slice range overflow".to_owned()))?;
-    data_raw
-        .get(range)
-        .ok_or_else(|| DesignError::Codec("wire node slice range out of bounds".to_owned()))
+/// Whether drawing `record` may read its wire record again; see `prepare_node_strokes`.
+fn is_reread_by_recorder(record: &NodeRecord) -> bool {
+    record.vector.as_ref().is_some_and(|vector| {
+        vector.network_blob_index.is_some()
+            || !vector.baked_stroke_paths.is_empty()
+            || !vector.stroke_path_commands.is_empty()
+    })
 }
 
+/// An editable import when `scope` is `None`, or else what rendering `scope` needs.
 pub(super) fn import_fig_inner(
     source: FigImportSource<'_>,
+    scope: Option<RenderScope<'_>>,
     budget: &RequestMemoryBudget,
     limits: &DesignLimits,
-    purpose: ImportPurpose,
 ) -> DesignResult<(AkDesignDocument, AssetStore)> {
-    let (container, mut container_reservation, media) =
-        read_container_and_media(source, budget, limits)?;
+    let purpose = match scope {
+        Some(_) => ImportPurpose::RenderOnly,
+        None => ImportPurpose::Editable,
+    };
+    let (message, media) = read_message_and_media(source, scope, budget, limits)?;
     let ImportedMedia {
         mut assets,
         wire_to_sha256: asset_wire_to_sha256,
@@ -116,34 +108,23 @@ pub(super) fn import_fig_inner(
         reservation: media_reservation,
     } = media;
 
-    let FigContainer {
-        version: container_version,
-        schema_deflated,
+    let ImportedMessage {
+        container_version,
         schema_raw,
+        schema,
+        schema_reservation,
         data_raw,
-        extra_chunks,
-        ..
-    } = container;
-    drop(schema_deflated);
-    drop(extra_chunks);
-    container_reservation.resize(schema_raw.len().saturating_add(data_raw.len()))?;
+        mut container_reservation,
+        store: mut wire_store,
+        store_reservation: mut wire_store_res,
+        file,
+    } = message;
 
-    let (schema, schema_reservation) =
-        decode_binary_schema_with_limits(&schema_raw, budget, limits)?;
-    let build_wire_store = match purpose {
-        ImportPurpose::Editable => build_compact_wire_store_requiring_node_changes,
-        ImportPurpose::RenderOnly => build_render_only_slices,
+    let records = match &wire_store.render_only {
+        Some(message) => RecordSource::Retained(message.record_reader(budget)?),
+        None => RecordSource::Whole(&data_raw),
     };
-    let (mut wire_store, wire_store_res) = build_wire_store(&schema, &data_raw, budget, limits)?;
-    if wire_store.blob_slices.len() > limits.max_node_changes {
-        return Err(DesignError::LimitExceeded {
-            limit: "MAX_NODE_CHANGES",
-            actual: wire_store.blob_slices.len() as u64,
-            max: limits.max_node_changes as u64,
-        });
-    }
-
-    let mut decoder = NodeDecoder::new(&schema, &data_raw, budget, limits)?;
+    let mut decoder = NodeDecoder::new(&schema, records, budget, limits)?;
 
     let mut preserved = PreservedFigData {
         schema_blob: schema_raw,
@@ -290,8 +271,12 @@ pub(super) fn import_fig_inner(
     let mut prop_defs_res = budget.try_reserve(0)?;
     let mut override_paths = OverridePathIndex::default();
 
-    let scene_plan = scene_candidates.plan(&internal_canvas_guids, budget)?;
-    for candidate in scene_plan.ordered {
+    let ScenePlan {
+        ordered,
+        duplicates,
+        reservation: scene_plan_res,
+    } = scene_candidates.plan(&internal_canvas_guids, budget)?;
+    for candidate in ordered {
         let (guid, slice, parent_guid) = (candidate.guid, candidate.slice, candidate.parent);
         let (nc, _nc_res) = decoder.for_scene_index(slice)?;
         collect_prop_def_canonical_map(
@@ -306,9 +291,12 @@ pub(super) fn import_fig_inner(
         override_paths.record_node(&nc, guid, parent_guid, budget)?;
         let ntype = nc.field("type").and_then(KiwiValue::as_str).unwrap_or("");
 
-        let plugins = plugin_data_from_nc(&nc);
-        let semantic_id =
-            read_akort_plugin(&plugins, AKORT_SEMANTIC_ID_KEY).and_then(|s| SourceId::new(s).ok());
+        let semantic_id = match &file {
+            // Already unique over the whole file, so the ids below equal those of a full import.
+            Some(file) => file.semantic_ids.get(&guid).cloned(),
+            None => read_akort_plugin(&plugin_data_from_nc(&nc), AKORT_SEMANTIC_ID_KEY)
+                .and_then(|s| SourceId::new(s).ok()),
+        };
         let (node_id, resolved_source_id) = match semantic_id {
             Some(sid) => {
                 let candidate_id = NodeId::from(sid.clone());
@@ -456,7 +444,7 @@ pub(super) fn import_fig_inner(
         children_by_parent: &children_by_parent,
         budget,
     };
-    let hidden_aliases = HiddenAliases::build(&scene_plan.duplicates, &scene_wire, |nc, owner| {
+    let hidden_aliases = HiddenAliases::build(&duplicates, &scene_wire, |nc, owner| {
         collect_prop_def_canonical_map(
             nc,
             owner,
@@ -467,6 +455,7 @@ pub(super) fn import_fig_inner(
             &mut prop_defs_res,
         )
     })?;
+    drop((duplicates, scene_plan_res));
     hidden_aliases.alias_node_ids(&mut guid_to_node_id);
     hidden_aliases.alias_prop_defs(
         &hidden_prop_defs,
@@ -479,7 +468,7 @@ pub(super) fn import_fig_inner(
     resolve_prop_def_canonical_chains(&mut preserved_prop_defs.def_to_canonical);
 
     // Pass 5: build NodeRecords for all non-canvas scene nodes one slice at a time.
-    let absent_refs = AbsentRefs::new(purpose, None);
+    let absent_refs = AbsentRefs::new(purpose, file.as_ref().map(|file| &file.pruned_guids));
     let proj_ctx = NodeProjectionCtx {
         schema: &schema,
         guid_to_node_id: &guid_to_node_id,
@@ -497,10 +486,19 @@ pub(super) fn import_fig_inner(
         override_paths: &override_paths,
         absent_refs: &absent_refs,
     };
-    let blob_lookup = BlobBytesLookup::WireSlices {
-        raw: &data_raw,
-        blob_slices: &wire_store.blob_slices,
+    let blob_slices = wire_store.blob_slices.as_slice();
+    let blob_lookup = match &wire_store.render_only {
+        Some(message) => BlobBytesLookup::Retained {
+            message,
+            blob_slices,
+        },
+        None => BlobBytesLookup::WireSlices {
+            raw: &data_raw,
+            blob_slices,
+        },
     };
+    let mut reread_records: Vec<WireByteRange> = Vec::new();
+    let mut reread_res = budget.try_reserve(0)?;
 
     for (guid, slice) in scene_node_slices {
         let Some(node_id) = guid_to_node_id.get(&guid).cloned() else {
@@ -551,6 +549,9 @@ pub(super) fn import_fig_inner(
         if !hidden_aliases.is_empty() {
             hidden_aliases.alias_swap_defaults(&mut record);
         }
+        if purpose == ImportPurpose::RenderOnly && is_reread_by_recorder(&record) {
+            push_budgeted_vec(&mut reread_records, slice.range, budget, &mut reread_res)?;
+        }
         doc.nodes.insert(node_id, record);
         capture_preserved_fields(
             &schema,
@@ -578,16 +579,23 @@ pub(super) fn import_fig_inner(
     import_diagnostics.merge(asset_diagnostics);
     import_diagnostics.merge(absent_refs.into_diagnostics());
     preserved.asset_wire_to_sha256 = asset_wire_to_sha256;
-    match purpose {
-        ImportPurpose::Editable => {
-            drop(data_raw);
-            container_reservation.resize(preserved.schema_blob.len())?;
-        }
-        // The message stays charged as long as the document lives.
-        ImportPurpose::RenderOnly => {
-            wire_store.render_only = Some(RenderOnlyMessage::new(data_raw));
-        }
+    if let Some(target) = file
+        .as_ref()
+        .and_then(|file| file.unplaced_target.as_deref())
+    {
+        import_diagnostics.record(
+            "RenderTargetUnplaced",
+            "a render target is not under a page root of the file, so the whole file was imported instead of the target alone",
+            Some(target),
+        );
     }
+    drop(file);
+    drop(data_raw);
+    container_reservation.resize(preserved.schema_blob.len())?;
+    if purpose == ImportPurpose::RenderOnly {
+        ScopedMessage::retain_records(&mut wire_store, reread_records, &mut wire_store_res)?;
+    }
+    drop(reread_res);
     preserved.wire_store = wire_store;
     preserved_reservation.absorb(container_reservation);
     preserved_reservation.absorb(wire_store_res);

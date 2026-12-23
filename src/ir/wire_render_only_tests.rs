@@ -38,10 +38,7 @@ fn build(
 }
 
 fn records_of(message: &RenderOnlyMessage) -> &RecordBlocks {
-    match &message.0 {
-        Storage::Blocks(message) => &message.records,
-        Storage::Flat(_) => panic!("expected compressed blocks"),
-    }
+    &message.0.records
 }
 
 fn block_lens(message: &RenderOnlyMessage) -> Vec<usize> {
@@ -78,20 +75,15 @@ fn assert_over_budget<T: fmt::Debug>(result: DesignResult<T>) {
 }
 
 #[test]
-fn new_and_share_hand_out_the_message_itself() {
-    let message = RenderOnlyMessage::new(vec![1, 2, 3]);
-    let shared = message.share().unwrap();
-    assert_eq!(*shared, [1, 2, 3]);
-    assert!(Arc::ptr_eq(&shared, &message.clone().share().unwrap()));
-    assert_eq!(message, RenderOnlyMessage::new(vec![1, 2, 3]));
-    assert_ne!(message, RenderOnlyMessage::new(vec![1, 2]));
-    assert_eq!(format!("{message:?}"), "RenderOnlyMessage(3 bytes)");
-
+fn messages_compare_by_content() {
     let budget = RequestMemoryBudget::new(MIB);
-    let (blocks, _) = build(&budget, &[vec![1, 2, 3]]);
-    assert_codec_error(blocks.message.share(), "compressed blocks");
-    assert_eq!(blocks.message, blocks.message.clone());
-    assert_ne!(blocks.message, message);
+    let message = |records: &[Vec<u8>]| build(&budget, records).0.message;
+    let one = message(&[vec![1, 2, 3]]);
+    assert_eq!(one, one.clone());
+    assert_eq!(one, message(&[vec![1, 2, 3]]));
+    assert_ne!(one, message(&[vec![1, 2]]));
+    let text = "RenderOnlyMessage(1 record blocks, 0 blob bytes)";
+    assert_eq!(format!("{one:?}"), text);
 }
 
 #[test]
@@ -131,28 +123,26 @@ fn ranges_outside_the_message_are_errors() {
     let mut builder = RetainedMessageBuilder::new(&budget).unwrap();
     builder.push_record(&[0; 8]).unwrap();
     builder.push_blob(&[0; 8]).unwrap();
-    let blocks = builder.finish().unwrap();
-    for mut message in [RenderOnlyMessage::new(vec![0; 8]), blocks.message] {
-        for range in [
-            WireByteRange::new(4, 5),
-            WireByteRange::new(9, 0),
-            WireByteRange::new(u32::MAX, u32::MAX),
-            PRUNED_RANGE,
-        ] {
-            let slice = WireBlobSlice {
-                entry_range: PRUNED_RANGE,
-                payload_range: range,
-            };
-            let mut reservation = budget.try_reserve(message.retained_bytes()).unwrap();
-            let reader = message.record_reader(&budget).unwrap();
-            assert_codec_error(read(&reader, range), "record range");
-            drop(reader);
-            assert_codec_error(message.blob_payload(slice), "blob");
-            assert_codec_error(
-                message.retain_records(&[range], &mut reservation),
-                "record range",
-            );
-        }
+    let RetainedMessage { mut message, .. } = builder.finish().unwrap();
+    for range in [
+        WireByteRange::new(4, 5),
+        WireByteRange::new(9, 0),
+        WireByteRange::new(u32::MAX, u32::MAX),
+        PRUNED_RANGE,
+    ] {
+        let slice = WireBlobSlice {
+            entry_range: PRUNED_RANGE,
+            payload_range: range,
+        };
+        let mut reservation = budget.try_reserve(message.retained_bytes()).unwrap();
+        let reader = message.record_reader(&budget).unwrap();
+        assert_codec_error(read(&reader, range), "record range");
+        drop(reader);
+        assert_codec_error(message.blob_payload(slice), "blob");
+        assert_codec_error(
+            message.retain_records(&[range], &mut reservation),
+            "record range",
+        );
     }
 }
 
@@ -226,9 +216,7 @@ fn a_block_that_does_not_match_its_length_is_an_error() {
     let budget = RequestMemoryBudget::new(MIB);
     for (raw_len, part) in [(99, "past its recorded length"), (101, "inflate failed")] {
         let (mut retained, _) = build(&budget, &[noise(1, 100)]);
-        let Storage::Blocks(message) = &mut retained.message.0 else {
-            panic!("expected compressed blocks");
-        };
+        let message = &mut retained.message.0;
         Arc::get_mut(message).unwrap().records.blocks[0].raw_len = raw_len;
         let reader = retained.message.record_reader(&budget).unwrap();
         let held = budget.current_bytes();
@@ -238,21 +226,17 @@ fn a_block_that_does_not_match_its_length_is_an_error() {
 }
 
 #[test]
-fn retaining_records_checks_the_list_and_keeps_a_flat_message() {
+fn retaining_records_needs_a_sorted_list() {
     let budget = RequestMemoryBudget::new(MIB);
-    let mut message = RenderOnlyMessage::new(b"onetwo".to_vec());
-    let mut reservation = budget.try_reserve(100).unwrap();
-    let (one, two) = (WireByteRange::new(0, 3), WireByteRange::new(3, 3));
-    message
-        .retain_records(&[one, two], &mut reservation)
-        .unwrap();
-    message.retain_records(&[two], &mut reservation).unwrap();
-    assert_eq!(reservation.bytes(), 100);
-    assert_eq!(*message.share().unwrap(), *b"onetwo");
-    assert!(matches!(
-        message.retain_records(&[two, one], &mut reservation),
-        Err(DesignError::Internal(_))
-    ));
+    let (retained, ranges) = build(&budget, &[b"one".to_vec(), b"two".to_vec()]);
+    let (mut message, mut reservation) = (retained.message, retained.reservation);
+    let held = reservation.bytes();
+    let unsorted = message.retain_records(&[ranges[1], ranges[0]], &mut reservation);
+    assert!(matches!(unsorted, Err(DesignError::Internal(_))));
+    assert_eq!(reservation.bytes(), held);
+    message.retain_records(&ranges, &mut reservation).unwrap();
+    let reader = message.record_reader(&budget).unwrap();
+    assert_eq!(read(&reader, ranges[1]).unwrap(), b"two");
 }
 
 #[test]
@@ -452,15 +436,10 @@ fn offsets_stop_before_the_pruned_marker() {
 fn the_reader_can_be_shared_between_threads() {
     fn assert_shareable<T: Send + Sync + 'static>(_: &T) {}
     let budget = RequestMemoryBudget::new(2 * MIB);
-    let flat = RenderOnlyMessage::new(vec![5; 4])
-        .record_reader(&budget)
-        .unwrap();
-    assert_shareable(&flat);
-    assert_eq!(read(&flat, WireByteRange::new(1, 2)).unwrap(), [5, 5]);
-
     let records: Vec<_> = (0..4).map(|i| noise(i, 40_000)).collect();
     let (retained, ranges) = build(&budget, &records);
     let reader = retained.message.record_reader(&budget).unwrap();
+    assert_shareable(&reader);
     let poisoned = catch_unwind(AssertUnwindSafe(|| {
         let _guard = reader.cached.lock().unwrap();
         panic!("poisons the cache lock");

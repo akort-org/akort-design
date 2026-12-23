@@ -428,6 +428,139 @@ fn gpu_inner_shadows_hide_the_content_at_soft_edges() {
     ensure_healthy(&rig.ctx).unwrap();
 }
 
+fn combine(op: BooleanOp, children: Vec<BooleanExpr>) -> BooleanExpr {
+    BooleanExpr::Combine { op, children }
+}
+
+fn leaf(path: u32) -> BooleanExpr {
+    BooleanExpr::Leaf {
+        path: PathId(path),
+        fill_rule: RULE,
+        transform: Transform2D::identity(),
+    }
+}
+
+/// List with one path for each `[x, y, w, h]`, `expr` as its only Boolean and then `commands`.
+fn boolean_list(rects: &[[f32; 4]], expr: BooleanExpr, commands: Vec<PaintCmd>) -> DisplayList {
+    let budget = RequestMemoryBudget::new(MIB);
+    let mut builder = DisplayListBuilder::new([0.0; 4], None, budget).unwrap();
+    for &[x, y, w, h] in rects {
+        let rect = PathBuilder::from_rect(Rect::from_xywh(x, y, w, h).unwrap());
+        builder.push_tiny_skia_path(&rect).unwrap();
+    }
+    builder.push_boolean(expr).unwrap();
+    for cmd in commands {
+        builder.push_cmd(cmd).unwrap();
+    }
+    builder.finish()
+}
+
+/// Per sample every operation shades exactly what the same shapes leave of content that they clip.
+#[test]
+fn gpu_inner_shadows_of_booleans_hide_the_content_at_soft_edges() {
+    use BooleanOp::{Exclude, Intersect, Subtract, Union};
+
+    let Some(mut rig) = Rig::new("gpu_inner_shadows_of_booleans_hide_the_content") else {
+        return;
+    };
+    let shade = ColorRgba { a: 1.0, ..BLUE };
+    // A clip and two overlapping shapes, all with soft edges.
+    let rects = [
+        [14.4, 12.3, 20.0, 16.0],
+        [10.4, 10.0, 20.0, 20.0],
+        [20.3, 14.6, 20.0, 20.0],
+    ];
+    let glyphs = || combine(Union, vec![leaf(1), leaf(2)]);
+    // Each fill is a path with its clips, of which `true` ones are inverted.
+    let cases = [
+        (
+            combine(Intersect, vec![leaf(0), glyphs()]),
+            vec![(1, vec![(0, false)]), (2, vec![(0, false)])],
+        ),
+        (
+            combine(
+                Union,
+                vec![combine(Intersect, vec![leaf(0), leaf(1)]), leaf(2)],
+            ),
+            vec![(1, vec![(0, false)]), (2, vec![])],
+        ),
+        (
+            combine(Subtract, vec![glyphs(), leaf(0)]),
+            vec![(1, vec![(0, true)]), (2, vec![(0, true)])],
+        ),
+        (
+            combine(Exclude, vec![leaf(1), leaf(2)]),
+            vec![(1, vec![(2, true)]), (2, vec![(1, true)])],
+        ),
+    ];
+    for (expr, fills) in cases {
+        let mut render = |color: ColorRgba, shadowed: bool| {
+            let mut commands = Vec::new();
+            for (path, clips) in &fills {
+                commands.extend(clips.iter().map(|&(clip, inverted)| PaintCmd::PushClip {
+                    path: PathId(clip),
+                    fill_rule: RULE,
+                    transform: Transform2D::identity(),
+                    inverted,
+                }));
+                commands.push(fill(PathId(*path), color));
+                commands.extend(clips.iter().map(|_| PaintCmd::PopClip));
+            }
+            if shadowed {
+                commands.push(PaintCmd::InnerShadow {
+                    source: EffectSource::Boolean(BooleanId(0)),
+                    color: shade,
+                    // The hole ends up far above the shapes.
+                    offset: [0.0, -40.0],
+                    radius: 0.0,
+                    spread: 0.0,
+                    blend_mode: BlendMode::Normal,
+                });
+            }
+            rig.render(&boolean_list(&rects, expr.clone(), commands))
+        };
+        let ((shaded, found), (plain, _)) = (render(RED, true), render(shade, false));
+        assert!(found.is_empty(), "{expr:?}: {found:?}");
+        let mut reds = plain.iter().step_by(4);
+        assert!(reds.any(|red| (60..220).contains(red)), "no soft edge");
+        let diff = max_diff(&shaded, &plain);
+        assert!(diff <= 2, "{expr:?}: content shows through by {diff}");
+    }
+    ensure_healthy(&rig.ctx).unwrap();
+}
+
+#[test]
+fn gpu_inner_shadows_report_booleans_over_the_sample_clip_caps() {
+    let Some(mut rig) = Rig::new("gpu_inner_shadows_report_booleans_over_the_caps") else {
+        return;
+    };
+    let strips: Vec<_> = (0..=MAX_SAMPLE_LEAVES)
+        .map(|index| [2.0 + 5.0 * index as f32, 10.0, 4.0, 20.0])
+        .collect();
+    for (op, count, reported) in [
+        (BooleanOp::Union, MAX_SAMPLE_CELLS, false),
+        (BooleanOp::Union, MAX_SAMPLE_CELLS + 1, true),
+        (BooleanOp::Subtract, MAX_SAMPLE_LEAVES, false),
+        (BooleanOp::Subtract, MAX_SAMPLE_LEAVES + 1, true),
+    ] {
+        let expr = combine(op, (0..count as u32).map(leaf).collect());
+        let source = EffectSource::Boolean(BooleanId(0));
+        let commands = vec![fill(PathId(0), RED), inner_shadow(source, [1.0, 2.0], 0.0)];
+        let dl = boolean_list(&strips, expr, commands);
+        let (pixels, found) = rig.render(&dl);
+        let codes: Vec<_> = found.iter().map(|d| d.code.as_str()).collect();
+        let expected: &[&str] = if reported {
+            &["InnerShadowSampleClipFallback"]
+        } else {
+            &[]
+        };
+        assert_eq!(codes, expected, "{op:?} of {count}");
+        let diff = max_diff(&pixels, &cpu_render(&dl));
+        assert!(diff <= 3, "{op:?} of {count}: off by {diff}");
+    }
+    ensure_healthy(&rig.ctx).unwrap();
+}
+
 #[test]
 fn hard_inner_shadows_drawn_in_parts_equal_whole_ones() {
     let Some(mut rig) = Rig::new("hard_inner_shadows_drawn_in_parts") else {

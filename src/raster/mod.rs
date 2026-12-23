@@ -373,12 +373,14 @@ impl<'a> Rasterizer<'a> {
         roots: Option<&[(OccurrenceId, NodeId)]>,
         record: impl FnOnce() -> DesignResult<(DisplayList, Vec<CapabilityDiagnostic>)>,
     ) -> DesignResult<RasterOutput> {
-        let (crop_x, crop_y, base_w, base_h) = crop_bounds;
+        let (_, _, base_w, base_h) = crop_bounds;
         let (width, height, scale) =
             surface::compute_surface_size(base_w.max(1.0), base_h.max(1.0), opts)?;
         // Enforces the CPU surface limits before recording; the lazily zeroed pixels are never touched.
         drop(alloc_budgeted_pixmap(&opts.budget, width, height)?);
         let (display_list, recorded) = record()?;
+        // The list may be recorded relative to another origin than `crop_bounds`.
+        let [crop_x, crop_y, ..] = display_list.crop_bounds;
 
         let target = gpu::replay::GpuReplayTarget {
             viewport_ts: Transform2D {

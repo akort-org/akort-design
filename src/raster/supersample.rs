@@ -175,14 +175,16 @@ impl<'a> Rasterizer<'a> {
         backend_diag: Option<CapabilityDiagnostic>,
         record: impl FnOnce() -> DesignResult<(DisplayList, Vec<CapabilityDiagnostic>)>,
     ) -> DesignResult<RasterOutput> {
-        let (crop_x, crop_y, base_w, base_h) = crop_bounds;
+        let (_, _, base_w, base_h) = crop_bounds;
         let (px_w, px_h, scale) = compute_surface_size(base_w.max(1.0), base_h.max(1.0), opts)?;
         let (mut canvas, canvas_res) = alloc_budgeted_pixmap(&opts.budget, px_w, px_h)?;
         let bg_skia = background.map(|bg| paint::color_to_skia(bg, 1.0));
         let clear_color = bg_skia.unwrap_or(tiny_skia::Color::TRANSPARENT);
-        let base_viewport_ts = Transform::from_scale(scale, scale).pre_translate(-crop_x, -crop_y);
 
         let (display_list, recorded_diagnostics) = record()?;
+        // The list may be recorded relative to another origin than `crop_bounds`.
+        let [crop_x, crop_y, ..] = display_list.crop_bounds;
+        let base_viewport_ts = Transform::from_scale(scale, scale).pre_translate(-crop_x, -crop_y);
         let plan = plan_banded_supersample(
             self.doc,
             self.resolved,

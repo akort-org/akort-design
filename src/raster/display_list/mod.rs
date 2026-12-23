@@ -1,4 +1,6 @@
 mod charge;
+#[cfg(test)]
+mod origin_tests;
 pub mod path_data;
 pub(crate) mod record_boolean;
 pub(crate) mod record_ctx;
@@ -633,16 +635,48 @@ fn opens_surface(cmd: &PaintCmd) -> bool {
     )
 }
 
+/// The whole pixels of the crop origin. What is left keeps its fraction and sign, so the pixel grid stays put.
+fn whole_pixel_origin([x, y, ..]: [f32; 4]) -> [f32; 2] {
+    // `+ 0.0` turns a negative zero into a positive one.
+    [x, y].map(|v| if v.is_finite() { v.trunc() + 0.0 } else { 0.0 })
+}
+
+/// Moves the bounds that were computed in page space to a scene with its origin at `[x, y]`.
+fn move_page_bounds(commands: &mut [PaintCmd], [x, y]: [f32; 2]) {
+    for cmd in commands {
+        if let PaintCmd::BeginSubtree {
+            cull_bounds: Some(bounds),
+            ..
+        }
+        | PaintCmd::PushPassThroughLayer {
+            roi_scene_bounds: Some(bounds),
+            ..
+        } = cmd
+        {
+            let [x0, y0, x1, y1] = *bounds;
+            *bounds = [x0 - x, y0 - y, x1 - x, y1 - y];
+        }
+    }
+}
+
+/// Records relative to the whole-pixel crop origin, because far out on a page `f32` cannot hold the exact
+/// position of a glyph. Replay with the `crop_bounds` of the list, not with those passed in.
 pub(crate) fn record_node_display_list(
     inputs: RecordInputs<'_>,
     occ_id: &OccurrenceId,
     source_id: &NodeId,
-    root_world_ts: Transform2D,
+    mut root_world_ts: Transform2D,
     parent_origin: Option<(f32, f32)>,
-    crop_bounds: [f32; 4],
+    mut crop_bounds: [f32; 4],
     background: Option<ColorRgba>,
 ) -> DesignResult<(DisplayList, Vec<CapabilityDiagnostic>)> {
+    let origin = whole_pixel_origin(crop_bounds);
+    crop_bounds[0] -= origin[0];
+    crop_bounds[1] -= origin[1];
+    root_world_ts.m02 -= origin[0];
+    root_world_ts.m12 -= origin[1];
     let mut ctx = RecordContext::new(inputs, crop_bounds, background)?;
+    ctx.set_scene_origin(origin);
     record_scene::record_node_subtree(
         &mut ctx,
         occ_id,
@@ -651,9 +685,11 @@ pub(crate) fn record_node_display_list(
         parent_origin,
         Some(root_world_ts),
     )?;
+    move_page_bounds(&mut ctx.builder.commands, origin);
     Ok(ctx.finish_with_diagnostics())
 }
 
+/// Records in page space: the crop of a page starts at its outermost node, so no single origin is near all.
 pub(crate) fn record_page_display_list(
     inputs: RecordInputs<'_>,
     roots: &[(OccurrenceId, NodeId)],

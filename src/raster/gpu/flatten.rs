@@ -40,6 +40,10 @@ const KURBO_TO_QUAD_TOL: f64 = 0.1;
 const KURBO_QUAD_SCRATCH_BYTES: usize = 88;
 const VERTICES_PER_TRIANGLE: usize = 3;
 const MSAA_SAMPLES: u64 = 4;
+/// Subpixel steps per target pixel to which GPU rasterizers snap vertices.
+const RASTER_STEPS_PER_PX: f64 = 256.0;
+/// Quanta per raster step; coordinates that round to the same quantum as a tie are ties.
+const TIE_QUANTA_PER_STEP: f64 = 1024.0;
 
 // Equal caps let one vertex check enforce both.
 const _: () = assert!(
@@ -566,7 +570,7 @@ impl FanBuilder {
 
     fn project(&self, p: Point) -> DesignResult<[f32; 2]> {
         let p = self.to_target * p;
-        let target = [p.x as f32, p.y as f32];
+        let target = [snap_to_raster_grid(p.x), snap_to_raster_grid(p.y)];
         reject_non_finite(target)?;
         Ok(target)
     }
@@ -640,6 +644,12 @@ impl FanBuilder {
         let [y0, y1] = [y0, y1].map(|y| y.clamp(0.0, h));
         [x0, y0, x1, y1]
     }
+}
+
+/// Rounds to the raster grid with ties to even; quantizing first keeps f32 noise from breaking ties.
+fn snap_to_raster_grid(v: f64) -> f32 {
+    let steps = (v * RASTER_STEPS_PER_PX * TIE_QUANTA_PER_STEP).round() / TIE_QUANTA_PER_STEP;
+    (steps.round_ties_even() / RASTER_STEPS_PER_PX) as f32
 }
 
 fn to_point([x, y]: [f32; 2]) -> Point {
@@ -716,4 +726,61 @@ fn cover_sample_ops([min_x, min_y, max_x, max_y]: [f32; 4]) -> u64 {
     let width = (max_x.ceil() - min_x.floor()) as u64;
     let height = (max_y.ceil() - min_y.floor()) as u64;
     MSAA_SAMPLES.saturating_mul(width).saturating_mul(height)
+}
+
+#[cfg(test)]
+mod snap_tests {
+    use super::*;
+
+    fn snapped_steps(steps: f64) -> f64 {
+        f64::from(snap_to_raster_grid(steps / RASTER_STEPS_PER_PX)) * RASTER_STEPS_PER_PX
+    }
+
+    #[test]
+    fn ties_go_to_the_even_raster_step() {
+        for (steps, expected) in [
+            (0.0, 0.0),
+            (0.5, 0.0),
+            (1.0, 1.0),
+            (1.5, 2.0),
+            (2.5, 2.0),
+            (3.5, 4.0),
+            (-0.5, 0.0),
+            (-1.5, -2.0),
+            (-2.5, -2.0),
+            (25_600.5, 25_600.0),
+            (25_601.5, 25_602.0),
+        ] {
+            assert_eq!(snapped_steps(steps), expected, "{steps}");
+        }
+    }
+
+    #[test]
+    fn noise_around_a_tie_is_ignored_and_larger_offsets_round_to_nearest() {
+        let noise = 0.4 / TIE_QUANTA_PER_STEP;
+        let offset = 1.1 / TIE_QUANTA_PER_STEP;
+        for (tie, even, below, above) in [
+            (1.5, 2.0, 1.0, 2.0),
+            (2.5, 2.0, 2.0, 3.0),
+            (-1.5, -2.0, -2.0, -1.0),
+            (-2.5, -2.0, -3.0, -2.0),
+        ] {
+            assert_eq!(snapped_steps(tie - noise), even, "{tie} - noise");
+            assert_eq!(snapped_steps(tie + noise), even, "{tie} + noise");
+            assert_eq!(snapped_steps(tie - offset), below, "{tie} - offset");
+            assert_eq!(snapped_steps(tie + offset), above, "{tie} + offset");
+        }
+    }
+
+    #[test]
+    fn project_snaps_after_the_transform_and_still_rejects_overflow() {
+        let mut ts = Transform2D::identity();
+        (ts.m00, ts.m11, ts.m02) = (2.0, 2.0, 10.0);
+        let fan = FanBuilder::new(&ts, [256, 256], Vec::new(), 0);
+        let point = Point::new(2.5 / 512.0, 1.5 / 512.0);
+        let expected = [10.0 + 2.0 / 256.0, 2.0 / 256.0];
+        assert_eq!(fan.project(point).unwrap(), expected);
+        assert!(fan.project(Point::new(f64::from(f32::MAX), 0.0)).is_err());
+        assert!(fan.project(Point::new(0.0, f64::NAN)).is_err());
+    }
 }

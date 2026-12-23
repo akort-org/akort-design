@@ -66,7 +66,7 @@ impl WireSchemaHolder {
     }
 }
 
-/// Moves what the view stored for a pattern's source to the tile that is being recorded.
+/// Moves what the view stored in page space to the scene that is being recorded.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct SceneRemap {
     to_tile: Transform2D,
@@ -80,6 +80,19 @@ impl SceneRemap {
             to_tile: compose_transform2d(tile, inverse(stored)?),
             to_stored: compose_transform2d(stored, inverse(tile)?),
         })
+    }
+
+    /// The scene whose origin lies at `[x, y]` on the page.
+    fn with_origin([x, y]: [f32; 2]) -> Self {
+        let translation = |m02, m12| Transform2D {
+            m02,
+            m12,
+            ..Transform2D::identity()
+        };
+        Self {
+            to_tile: translation(-x, -y),
+            to_stored: translation(x, y),
+        }
     }
 }
 
@@ -107,8 +120,10 @@ pub(crate) struct RecordContext<'a> {
     pub(crate) builder: DisplayListBuilder,
     /// The sources of the patterns being recorded, outermost first.
     pub(super) pattern_sources: Vec<NodeId>,
-    /// Set while a tile is recorded whose source lies on a resolved page.
+    /// That of the page, or of the tile being recorded if its source lies on a resolved page.
     pub(super) scene_remap: Option<SceneRemap>,
+    /// Set when the origin of the scene is not that of the page.
+    pub(super) page_remap: Option<SceneRemap>,
     nodes_by_guid: BTreeMap<WireGuid, Option<NodeId>>,
     wire_schema: Option<WireSchemaHolder>,
     wire_reader: Option<WireStoreReader>,
@@ -138,6 +153,7 @@ impl<'a> RecordContext<'a> {
             builder,
             pattern_sources: Vec::new(),
             scene_remap: None,
+            page_remap: None,
             nodes_by_guid: BTreeMap::new(),
             wire_schema: None,
             wire_reader: None,
@@ -149,6 +165,19 @@ impl<'a> RecordContext<'a> {
         };
         ctx.extend_diagnostics_dedup(&inputs.resolved.diagnostics, None)?;
         Ok(ctx)
+    }
+
+    /// Records relative to `origin` on the page; the caller moves the root and the crop along.
+    pub(super) fn set_scene_origin(&mut self, origin: [f32; 2]) {
+        self.page_remap = (origin != [0.0; 2]).then(|| SceneRemap::with_origin(origin));
+        self.scene_remap = self.page_remap;
+    }
+
+    /// Where `scene_ts` lies on the page, whose stored transforms and boxes are absolute.
+    pub(super) fn to_page_space(&self, scene_ts: Transform2D) -> Transform2D {
+        self.page_remap.map_or(scene_ts, |remap| {
+            compose_transform2d(remap.to_stored, scene_ts)
+        })
     }
 
     #[cfg(test)]

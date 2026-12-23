@@ -651,7 +651,9 @@ impl WasmGpuRenderer {
             (node.crop_bounds, None, recorded)
         };
 
-        let (crop_x, crop_y, crop_w, crop_h) = crop;
+        let (_, _, crop_w, crop_h) = crop;
+        // A node list is recorded relative to another origin than `crop`.
+        let [crop_x, crop_y, ..] = list.crop_bounds;
         let options = RasterOptions {
             scale,
             budget: budget.clone(),

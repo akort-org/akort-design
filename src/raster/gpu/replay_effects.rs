@@ -40,8 +40,10 @@ use crate::raster::halo::{BACKDROP_FILL_DOUBLINGS, BACKDROP_FILL_RADIUS};
 use crate::raster::push_diagnostic_dedup_into;
 
 const MAX_EFFECT_OFFSET_PX: i64 = 1_000_000;
-/// Each further shape of a union takes a clip more and is cut by all clips before it.
-const MAX_CLIPPED_LEAVES: usize = 4;
+/// Most shapes of a Boolean, and so most clips at a time, that an inner shadow is clipped by per sample.
+const MAX_SAMPLE_LEAVES: usize = 8;
+/// Most disjoint cells of a Boolean, each of which composites the shadow once.
+const MAX_SAMPLE_CELLS: usize = 4;
 /// Flag of `fs_mask_extract`.
 const EXTRACT_LUMINANCE: u32 = 1;
 /// Flags of `fs_shadow_tint_knockout`.
@@ -624,7 +626,7 @@ pub fn draw_drop_shadow(
 
 /// Same contract as [`draw_drop_shadow`].
 ///
-/// A sample inside an outline holds the content alone, so outlines clip their shadow per sample; scaling it by pixel coverage would let the content show through at the edges. Other Booleans are themselves filled by pixel coverage, where scaling the shadow gives the same.
+/// A sample inside an outline holds the content alone, so outlines clip their shadow per sample; scaling it by pixel coverage lets the content show through at the edges, which is reported for the Booleans that need too many clips.
 pub fn draw_inner_shadow(
     session: &mut GpuReplaySession<'_>,
     draw: &mut DrawState,
@@ -644,7 +646,7 @@ pub fn draw_inner_shadow(
         return Ok(());
     };
     let region = Region::full(size).part(visible);
-    let outlines = sample_outlines(session, dl, &own)?;
+    let cells = sample_cells(session, dl, &own)?;
     let (sigma, spread, offset) = kernel;
     let parts = if sigma <= MIN_SIGMA && spread == 0 {
         hard_inner_shadow_parts(session, dl, &cast, region, offset)?
@@ -654,9 +656,9 @@ pub fn draw_inner_shadow(
     for region in parts {
         let (coverage, work) = inner_shadow_coverage(session, draw, dl, &cast, region, kernel)?;
         let coverage = (&coverage, work);
-        if let Some(outlines) = &outlines {
+        if let Some(cells) = &cells {
             let tinted = tint_shadow(session, shadow.color, region, coverage, None)?;
-            composite_inside(session, &tinted, region, shadow.blend_mode, outlines)?;
+            composite_inside(session, &tinted, region, shadow.blend_mode, cells)?;
             continue;
         }
         let Some(shape) = source_mask(session, draw, dl, &own, work, [0.0; 2])? else {
@@ -746,13 +748,90 @@ fn cut_to_texture_limit(session: &mut GpuReplaySession<'_>, work: Region, own: R
     cut
 }
 
-/// Outlines that together cover `own` in the current frame; `None` for a Boolean that only a mask can describe.
-fn sample_outlines(
+/// One outline that a sample has to lie in, or outside of when `inverted`.
+#[derive(Debug, Clone)]
+struct SampleClip {
+    outline: Arc<FlattenedPath>,
+    inverted: bool,
+}
+
+/// Samples that pass every clip; without a clip these are all samples.
+type SampleCell = Vec<SampleClip>;
+
+/// Disjoint cells that make up the inside and the outside of a shape; `None` for more than [`MAX_SAMPLE_CELLS`].
+#[derive(Debug)]
+struct ShapeCells {
+    inside: Option<Vec<SampleCell>>,
+    outside: Option<Vec<SampleCell>>,
+}
+
+impl ShapeCells {
+    fn of(outline: FlattenedPath) -> Self {
+        if outline.is_empty() {
+            return Self {
+                inside: Some(Vec::new()),
+                outside: Some(vec![Vec::new()]),
+            };
+        }
+        let outline = Arc::new(outline);
+        let cell = |inverted| {
+            let outline = Arc::clone(&outline);
+            Some(vec![vec![SampleClip { outline, inverted }]])
+        };
+        Self {
+            inside: cell(false),
+            outside: cell(true),
+        }
+    }
+
+    fn combine(self, op: BooleanOp, next: &Self) -> Self {
+        let (inside, outside) = (&self.inside, &self.outside);
+        let (inside, outside) = match op {
+            BooleanOp::Union => (
+                either(self.inside.clone(), both(outside, &next.inside)),
+                both(outside, &next.outside),
+            ),
+            BooleanOp::Intersect => (
+                both(inside, &next.inside),
+                either(self.outside.clone(), both(inside, &next.outside)),
+            ),
+            BooleanOp::Subtract => (
+                both(inside, &next.outside),
+                either(self.outside.clone(), both(inside, &next.inside)),
+            ),
+            BooleanOp::Exclude => (
+                either(both(inside, &next.outside), both(outside, &next.inside)),
+                either(both(inside, &next.inside), both(outside, &next.outside)),
+            ),
+        };
+        Self { inside, outside }
+    }
+}
+
+/// Cells of two disjoint sets of samples together.
+fn either(a: Option<Vec<SampleCell>>, b: Option<Vec<SampleCell>>) -> Option<Vec<SampleCell>> {
+    let mut cells = a?;
+    cells.extend(b?);
+    (cells.len() <= MAX_SAMPLE_CELLS).then_some(cells)
+}
+
+/// Cells of the samples that two sets share.
+fn both(a: &Option<Vec<SampleCell>>, b: &Option<Vec<SampleCell>>) -> Option<Vec<SampleCell>> {
+    let (a, b) = (a.as_ref()?, b.as_ref()?);
+    if a.len() * b.len() > MAX_SAMPLE_CELLS {
+        return None;
+    }
+    let pairs = a.iter().flat_map(|a| b.iter().map(move |b| (a, b)));
+    Some(pairs.map(|(a, b)| [&a[..], &b[..]].concat()).collect())
+}
+
+/// Disjoint cells that together cover `own` in the current frame; `None`, which is reported, for a Boolean over the caps.
+fn sample_cells(
     session: &mut GpuReplaySession<'_>,
     dl: &DisplayList,
     own: &EffectSource,
-) -> DesignResult<Option<Vec<Arc<FlattenedPath>>>> {
-    let outlines = match *own {
+) -> DesignResult<Option<Vec<SampleCell>>> {
+    let id = match *own {
         EffectSource::Path {
             path,
             fill_rule,
@@ -763,61 +842,91 @@ fn sample_outlines(
             fill_rule,
             transform,
             ..
-        } => Some(vec![(path, fill_rule, transform)]),
-        EffectSource::Boolean(id) => union_leaves(boolean_expr(dl, id)?),
+        } => {
+            let canvas_ts = session.canvas_ts(transform)?;
+            let flat = session.flatten(path_data(dl, path)?, fill_rule, &canvas_ts)?;
+            return Ok(ShapeCells::of(flat).inside);
+        }
+        EffectSource::Boolean(id) => id,
     };
-    let Some(outlines) = outlines else {
-        return Ok(None);
-    };
-    let mut flats = Vec::with_capacity(outlines.len());
-    for (path, rule, transform) in outlines {
-        let canvas_ts = session.canvas_ts(transform)?;
-        let flat = session.flatten(path_data(dl, path)?, rule, &canvas_ts)?;
-        if !flat.is_empty() {
-            flats.push(Arc::new(flat));
+    let expr = boolean_expr(dl, id)?;
+    let leaves = leaf_count(expr);
+    if leaves <= MAX_SAMPLE_LEAVES {
+        // Without any path there is no sample to shade.
+        let Some(shape) = boolean_cells(session, dl, expr)? else {
+            return Ok(Some(Vec::new()));
+        };
+        if shape.inside.is_some() {
+            return Ok(shape.inside);
         }
     }
-    Ok(Some(flats))
+    let diagnostic = CapabilityDiagnostic {
+        code: "InnerShadowSampleClipFallback".to_owned(),
+        node_id: None,
+        message: format!(
+            "inner shadow of a Boolean of {leaves} shapes needs more than {MAX_SAMPLE_LEAVES} clips or {MAX_SAMPLE_CELLS} disjoint parts; it is scaled by pixel coverage instead, so the content may show through at its edges"
+        ),
+    };
+    push_diagnostic_dedup_into(session.diagnostics, diagnostic);
+    Ok(None)
 }
 
-/// Shapes of a small union without nested operations, as the silhouettes of content are.
-fn union_leaves(expr: &BooleanExpr) -> Option<Vec<(PathId, PathFillRule, Transform2D)>> {
-    let BooleanExpr::Combine {
-        op: BooleanOp::Union,
-        children,
-    } = expr
-    else {
-        return None;
-    };
-    if children.len() > MAX_CLIPPED_LEAVES {
-        return None;
+fn leaf_count(expr: &BooleanExpr) -> usize {
+    match expr {
+        BooleanExpr::Leaf { .. } => 1,
+        BooleanExpr::Combine { children, .. } => children.iter().map(leaf_count).sum(),
     }
-    let leaves = children.iter().map(|child| match child {
+}
+
+/// Folds like the Boolean's coverage mask, which also skips operands without a path; `None` when all are.
+fn boolean_cells(
+    session: &mut GpuReplaySession<'_>,
+    dl: &DisplayList,
+    expr: &BooleanExpr,
+) -> DesignResult<Option<ShapeCells>> {
+    let (op, children) = match expr {
         BooleanExpr::Leaf {
             path,
             fill_rule,
             transform,
-        } => Some((*path, *fill_rule, *transform)),
-        BooleanExpr::Combine { .. } => None,
-    });
-    leaves.collect()
+        } => {
+            let path = path_data(dl, *path)?;
+            if path.to_tiny_skia_path().is_none() {
+                return Ok(None);
+            }
+            let canvas_ts = session.canvas_ts(*transform)?;
+            let flat = session.flatten(path, *fill_rule, &canvas_ts)?;
+            return Ok(Some(ShapeCells::of(flat)));
+        }
+        BooleanExpr::Combine { op, children } => (*op, children),
+    };
+    let mut total: Option<ShapeCells> = None;
+    for child in children {
+        let Some(next) = boolean_cells(session, dl, child)? else {
+            continue;
+        };
+        total = Some(match total {
+            None => next,
+            Some(total) => total.combine(op, &next),
+        });
+    }
+    Ok(total)
 }
 
-/// Composites the `image` of `region` once into every sample that some of `outlines` cover, under the active clips.
+/// Composites the `image` of `region` once into every sample of the disjoint `cells`, under the active clips.
 fn composite_inside(
     session: &mut GpuReplaySession<'_>,
     image: &PooledTexture,
     region: Region,
     blend_mode: BlendMode,
-    outlines: &[Arc<FlattenedPath>],
+    cells: &[SampleCell],
 ) -> DesignResult<()> {
-    for (index, outline) in outlines.iter().enumerate() {
-        session.push_clip(Arc::clone(outline), false)?;
-        for earlier in &outlines[..index] {
-            session.push_clip(Arc::clone(earlier), true)?;
+    for cell in cells {
+        for clip in cell {
+            session.push_clip(Arc::clone(&clip.outline), clip.inverted)?;
         }
         composite_image(session, image, region.origin(), 1.0, blend_mode)?;
-        for _ in 0..=index {
+        for _ in cell {
             session.pop_clip()?;
         }
     }

@@ -439,7 +439,10 @@ fn record_composited_node(
     let opacity = node.opacity.clamp(0.0, 1.0);
 
     if node.blend_mode == BlendMode::PassThrough && has_layer_compositing {
-        let roi_scene_bounds = pass_through_roi_bounds(ctx.doc, ctx.resolved, occ, frame);
+        // Children are stored in page space; `move_page_bounds` moves the result to the scene.
+        let mut on_page = frame;
+        on_page.world_ts = ctx.to_page_space(frame.world_ts);
+        let roi_scene_bounds = pass_through_roi_bounds(ctx.doc, ctx.resolved, occ, on_page);
         ctx.builder.push_cmd(PaintCmd::PushPassThroughLayer {
             opacity,
             layer_blur_radius,

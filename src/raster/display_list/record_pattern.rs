@@ -368,7 +368,9 @@ impl TilePainter<'_> {
             .stored_world
             .and_then(|stored| SceneRemap::between(stored, tile_world));
         let first = ctx.builder.commands.len();
-        let outer = std::mem::replace(&mut ctx.scene_remap, remap);
+        // `remap` leads from the page straight to this tile; without one the page's own still holds.
+        let tile_remap = remap.or(ctx.page_remap);
+        let outer = std::mem::replace(&mut ctx.scene_remap, tile_remap);
         let recorded = record_node_subtree(
             ctx,
             &self.source.occ_id,
@@ -415,6 +417,7 @@ fn emit_draw_limit(ctx: &mut RecordContext<'_>, node_id: &str, tiles: u64) -> De
 
 #[cfg(test)]
 mod tests {
+    use super::super::origin_tests::record_export;
     use super::super::record_boolean::test_support::{command_tags, node, record_root, solid};
     use super::*;
     use crate::ir::{OccurrenceId, PropertyValue, UnknownPaintRaw, WireGuid};
@@ -597,6 +600,41 @@ mod tests {
         let list = record(filled(pattern(2, [scale])), &resolved);
         assert_eq!(dots(&list), [(2.0, 102.0, 54.0)]);
         assert!(list.diagnostics.is_empty(), "{:?}", list.diagnostics);
+    }
+
+    #[test]
+    fn tiles_of_a_node_far_out_on_the_page_match_those_at_the_origin() {
+        let moved = |x: f32, y: f32| Transform2D {
+            m02: x,
+            m12: y,
+            ..Transform2D::identity()
+        };
+        let on_page = ResolvedView {
+            world_transforms: [
+                (OccurrenceId::new("1:2"), moved(500.0, 600.0)),
+                (OccurrenceId::new("dot"), moved(501.0, 602.0)),
+            ]
+            .into(),
+            ..ResolvedView::default()
+        };
+        for resolved in [ResolvedView::default(), on_page] {
+            let record_at = |x: f32, y: f32| {
+                let mut root = filled(pattern(2, []));
+                (root.transform.m02, root.transform.m12) = (x, y);
+                let mut nodes = vec![root];
+                nodes.extend(tile());
+                record_export(nodes, &resolved)
+            };
+            let far = record_at(18220.25, -9000.5);
+            assert_eq!(far.commands, record_at(0.25, -0.5).commands);
+            let expected = [
+                (1.0, 1.25, 1.5),
+                (1.0, 21.25, 1.5),
+                (1.0, 1.25, 11.5),
+                (1.0, 21.25, 11.5),
+            ];
+            assert_eq!(dots(&far), expected);
+        }
     }
 
     #[test]

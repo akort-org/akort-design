@@ -27,8 +27,14 @@ const BELOW_24_BITS: u64 = (1 << 29) - 1;
 /// Every texel has at least 4 turns, so 24 bits leave at most 21 fraction bits.
 const PHASE_ONE: f64 = (1_u32 << 21) as f64;
 
+/// The largest dither offset in 1/65536, which makes it the half float of 1/255.
+pub const DITHER_FACTOR: u32 = 257;
+
 /// The largest dither offset; f64 so that `e` is rounded only once.
-const DITHER_AMPLITUDE: f64 = 1.0 / 255.0;
+const DITHER_AMPLITUDE: f64 = DITHER_FACTOR as f64 / 65_536.0;
+
+/// `n = 1` in the units of [`NoiseTile::units`]; every measured `n` is a whole number of them.
+pub const NOISE_ONE: u32 = 1 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum NoiseError {
@@ -40,6 +46,7 @@ pub enum NoiseError {
 
 pub struct NoiseTile {
     offsets: Vec<f32>,
+    units: Vec<u32>,
 }
 
 impl NoiseTile {
@@ -49,21 +56,42 @@ impl NoiseTile {
         TILE.as_ref().map_err(|error| *error)
     }
 
-    /// `e = (2n - 1) / 255` in row order, for a texture upload.
+    /// `e = (2n - 1) * 257 / 65536` in row order, for a texture upload.
     pub fn offsets(&self) -> &[f32] {
         &self.offsets
     }
 
     /// `e` for the texel at absolute canvas coordinates.
     pub fn at(&self, x: u32, y: u32) -> f32 {
-        let (x, y) = (x as usize % NOISE_TILE_SIZE, y as usize % NOISE_TILE_SIZE);
-        self.offsets[y * NOISE_TILE_SIZE + x]
+        self.offsets[texel_index(x, y)]
+    }
+
+    /// `n` in 1/[`NOISE_ONE`] in row order, for an `r32uint` upload.
+    pub fn units(&self) -> &[u32] {
+        &self.units
+    }
+
+    /// `n` in 1/[`NOISE_ONE`] for the texel at absolute canvas coordinates.
+    pub fn units_at(&self, x: u32, y: u32) -> u32 {
+        self.units[texel_index(x, y)]
     }
 
     fn build() -> Result<Self, NoiseError> {
-        let offsets = noise_values()?.into_iter().map(dither_offset).collect();
-        Ok(Self { offsets })
+        let noise = noise_values()?;
+        Ok(Self {
+            offsets: noise.iter().copied().map(dither_offset).collect(),
+            units: noise.into_iter().map(noise_units).collect(),
+        })
     }
+}
+
+fn texel_index(x: u32, y: u32) -> usize {
+    let (x, y) = (x as usize % NOISE_TILE_SIZE, y as usize % NOISE_TILE_SIZE);
+    y * NOISE_TILE_SIZE + x
+}
+
+fn noise_units(n: f32) -> u32 {
+    (n * NOISE_ONE as f32) as u32
 }
 
 fn dither_offset(n: f32) -> f32 {

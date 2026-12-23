@@ -18,12 +18,24 @@ fn rebuilt_noise_equals_the_measured_tile() {
 }
 
 #[test]
-fn offsets_are_the_noise_scaled_to_one_level() {
+fn offsets_are_the_noise_scaled_to_the_half_float_of_one_level() {
     let tile = NoiseTile::get().unwrap();
     let noise = noise_values().unwrap();
     assert_eq!(tile.offsets().len(), noise.len());
     for (offset, n) in tile.offsets().iter().zip(noise) {
-        assert_eq!(offset.to_bits(), ((2.0 * n - 1.0) / 255.0).to_bits());
+        let expected = (2.0 * n - 1.0) * (257.0 / 65_536.0);
+        assert_eq!(offset.to_bits(), expected.to_bits());
+    }
+}
+
+#[test]
+fn units_hold_the_noise_without_rounding() {
+    let tile = NoiseTile::get().unwrap();
+    let noise = noise_values().unwrap();
+    assert_eq!(tile.units().len(), noise.len());
+    for (&units, n) in tile.units().iter().zip(noise) {
+        assert!(units < NOISE_ONE);
+        assert_eq!((units as f32 / NOISE_ONE as f32).to_bits(), n.to_bits());
     }
 }
 
@@ -36,6 +48,8 @@ fn coordinates_wrap_at_the_tile_size() {
         for (columns, rows) in [(0, 0), (1, 0), (0, 1), (7, 5)] {
             let offset = tile.at(x + columns * size, y + rows * size);
             assert_eq!(offset.to_bits(), expected);
+            let units = tile.units_at(x + columns * size, y + rows * size);
+            assert_eq!(units, tile.units()[(y * size + x) as usize]);
         }
     }
     let last = tile.offsets()[tile.offsets().len() - 1].to_bits();

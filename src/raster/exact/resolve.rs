@@ -134,6 +134,7 @@ fn unpremultiply_channel(colour: u8, alpha: u8, mode: FigmaRounding) -> u8 {
         lin(value, mode).to_f32()
     };
     match alpha {
+        0 if colour > 0 => 255,
         0 => 0,
         255 => colour,
         _ => store(unit(colour) * (1.0 / unit(alpha))),

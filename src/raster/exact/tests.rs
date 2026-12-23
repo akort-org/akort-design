@@ -72,7 +72,8 @@ fn is_nearest(rounded: u32, numerator: u32, denominator: u32) -> bool {
 fn reference_unpremultiply(colour: u8, alpha: u8, mode: FigmaRounding) -> u8 {
     match (colour, alpha) {
         (_, 255) => return colour,
-        (0, _) | (_, 0) => return 0,
+        (0, _) => return 0,
+        _ if colour > alpha => return 255,
         _ => {}
     }
     let unit = |byte: u8| rational_f32(rational_lin((u128::from(byte), 255), mode));
@@ -238,7 +239,8 @@ fn unpremultiply_matches_the_rational_rule_for_every_pair() {
 #[test]
 fn unpremultiply_handles_the_alpha_ends() {
     for mode in MODES {
-        assert_eq!(unpremultiply([9, 200, 255, 0], mode), [0; 4]);
+        assert_eq!(unpremultiply([0; 4], mode), [0; 4]);
+        assert_eq!(unpremultiply([1, 0, 255, 0], mode), [255, 0, 255, 0]);
         assert_eq!(unpremultiply([9, 200, 0, 255], mode), [9, 200, 0, 255]);
     }
 }

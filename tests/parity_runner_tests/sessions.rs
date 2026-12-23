@@ -1,11 +1,14 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use akort_design::engine::{DesignEngine, RenderRequest};
+use akort_design::engine::{DesignEngine, DesignEngineConfig, RenderRequest};
 use akort_design::error::{DesignError, DesignResult};
 use akort_design::ir::{ParityManifest, ParityReport, ParityTarget, RenderBackend};
+use akort_design::limits::DesignLimits;
 use akort_design::parity::{ParityRunOptions, ParitySuiteReport, run_parity};
 use akort_design::traits::{ParitySession, RenderAndCompare};
+
+use crate::common::run_command_with_timeout;
 
 const BOARDS: usize = 5;
 
@@ -198,4 +201,153 @@ fn a_run_fails_when_its_source_changes_between_targets() {
         Err(DesignError::Merge(message)) => assert!(message.contains("a.akdesign"), "{message}"),
         other => panic!("expected a changed source, got {other:?}"),
     }
+}
+
+/// Targets whose PNG is missing, has another size, whose node is missing, that differ, and that pass.
+fn mostly_bad_targets() -> Vec<ParityTarget> {
+    let mut targets: Vec<_> = (0..BOARDS).map(|n| target("a", n)).collect();
+    targets[0].target_png = Some("absent.png".to_owned());
+    targets[1].target_png = Some("a2.png".to_owned());
+    targets[2].node_id = Some("nowhere".to_owned());
+    targets.push(target("b", 0));
+    targets
+}
+
+#[test]
+fn keep_going_reports_every_target_that_cannot_be_compared() {
+    let (_dir, engine) = workspace();
+    let manifest = ParityManifest {
+        targets: mostly_bad_targets(),
+    };
+    let keep_going = ParityRunOptions {
+        keep_going: true,
+        ..Default::default()
+    };
+    for renderer in [&engine as &dyn RenderAndCompare, &Sessionless(&engine)] {
+        let report = run_parity(engine.fs(), renderer, &manifest, &keep_going).expect("a report");
+        assert_eq!(names(&report), ["a0", "a1", "a2", "a3", "a4", "b0"]);
+        assert_eq!((report.passed_count, report.failed_count), (2, 4));
+        assert_eq!(report.exit_code(), 1);
+        for (result, reason) in
+            report
+                .results
+                .iter()
+                .zip(["absent.png", "dimensions mismatch", "nowhere"])
+        {
+            assert!(!result.passed && !result.report.passed);
+            assert!(result.report.diff.is_none());
+            assert_eq!(result.failure_reasons.len(), 1);
+            assert!(
+                result.failure_reasons[0].contains(reason),
+                "{:?}",
+                result.failure_reasons
+            );
+        }
+        assert!(!report.results[3].passed && report.results[3].report.diff.is_some());
+        assert!(report.results[4].passed && report.results[5].passed);
+
+        match run_parity(
+            engine.fs(),
+            renderer,
+            &manifest,
+            &ParityRunOptions::default(),
+        ) {
+            Err(DesignError::NotFound(message)) => assert!(message.contains("absent.png")),
+            other => panic!("expected the missing PNG, got {other:?}"),
+        }
+    }
+
+    let mut unopenable = manifest;
+    unopenable.targets[5].source = "absent.akdesign".to_owned();
+    assert!(
+        run_parity(engine.fs(), &engine, &unopenable, &keep_going).is_err(),
+        "a session that cannot open ends the run"
+    );
+}
+
+#[test]
+fn keep_going_flag_prints_the_report_and_exits_with_1() {
+    let (dir, _engine) = workspace();
+    let targets: String = mostly_bad_targets()
+        .iter()
+        .map(|t| {
+            format!(
+                "[[targets]]\nname = \"{}\"\nsource = \"{}\"\nnode_id = \"{}\"\ntarget_png = \"{}\"\nmax_diff_pct = 1.0\n\n",
+                t.name,
+                t.source,
+                t.node_id.as_deref().expect("node"),
+                t.target_png.as_deref().expect("png"),
+            )
+        })
+        .collect();
+    std::fs::write(dir.path().join("parity.toml"), targets).expect("write manifest");
+    let out = tempfile::tempdir().expect("output dir");
+    let run = |flags: &[&str]| {
+        let stdout = out.path().join("stdout.json");
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_akort-design"));
+        cmd.current_dir(dir.path())
+            .args(["--json", "parity", "parity.toml", "--backend", "cpu"])
+            .args(flags)
+            .stdout(std::fs::File::create(&stdout).expect("create stdout"));
+        let status = run_command_with_timeout(&mut cmd, std::time::Duration::from_secs(60));
+        let text = std::fs::read_to_string(&stdout).expect("read stdout");
+        (status, text)
+    };
+
+    let (status, text) = run(&["--keep-going"]);
+    assert_eq!(status.code(), Some(1), "{text}");
+    let report: ParitySuiteReport = serde_json::from_str(&text).expect("a report");
+    assert_eq!((report.total_targets, report.failed_count), (6, 4));
+
+    let (status, text) = run(&[]);
+    assert!(!status.success());
+    assert!(serde_json::from_str::<ParitySuiteReport>(&text).is_err());
+}
+
+#[test]
+fn a_fig_source_may_sit_beside_more_pngs_than_a_project_may_have_files() {
+    const PNGS: usize = 2_100;
+    let (dir, _engine) = workspace();
+    let config = DesignEngineConfig {
+        limits: DesignLimits::large_file(),
+        ..Default::default()
+    };
+    let engine = DesignEngine::with_config(dir.path(), config).expect("engine");
+    let compiled = engine
+        .compile_to_fig("b.akdesign", None, None)
+        .expect("compile");
+    std::fs::copy(dir.path().join(&compiled.path), dir.path().join("b.fig")).expect("copy .fig");
+    let golden = std::fs::read(dir.path().join("b0.png")).expect("read golden");
+    std::fs::create_dir(dir.path().join("png")).expect("create png/");
+    for n in 0..PNGS {
+        std::fs::write(dir.path().join(format!("png/{n}.png")), &golden).expect("write PNG");
+    }
+    assert!(
+        matches!(
+            engine.collect_workspace_digests_for_limits(engine.limits()),
+            Err(DesignError::LimitExceeded {
+                limit: "MAX_PROJECT_FILES",
+                ..
+            })
+        ),
+        "the workspace must be too large for a sweep"
+    );
+
+    let targets = [0, PNGS / 2, PNGS - 1]
+        .map(|n| ParityTarget {
+            name: format!("png{n}"),
+            source: "b.fig".to_owned(),
+            target_png: Some(format!("png/{n}.png")),
+            ..target("b", 0)
+        })
+        .to_vec();
+    let report = run_parity(
+        engine.fs(),
+        &engine,
+        &ParityManifest { targets },
+        &ParityRunOptions::default(),
+    )
+    .expect("parity beside many PNGs");
+    assert!(report.passed, "{}", report.format_table());
+    assert_eq!(report.total_targets, 3);
 }

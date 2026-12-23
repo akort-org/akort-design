@@ -4,29 +4,27 @@ use crate::error::DesignResult;
 use crate::ir::{
     AkDesignDocument, Align, BooleanOp, CompiledGeometry, ConstraintAxis, FontFaceData, LayoutMode,
     NodeId, NodeKind, NodeRecord, OccurrenceId, PreparedRenderData, PreservedFigData, SizingMode,
-    StrokeAlign, TextAutoResize, Transform2D, VariableType, VectorData, WireGuid,
+    TextAutoResize, Transform2D, VariableType, WireGuid,
 };
 use crate::kiwi::schema_table::{KiwiSchema, KiwiValue};
 use crate::kiwi::stream::WireStoreReader;
 use crate::limits::{DesignLimits, MemoryReservation, RequestMemoryBudget};
-use crate::raster::display_list::record_strokes::all_subpaths_closed;
 
 mod container_flow;
+mod vector_geometry;
 
 use container_flow::{ContainerFlow, InstanceChildFlows, flow_of};
+use vector_geometry::export_node_vector_geometry;
 
 use super::blob_table::{
     BlobBytesLookup, BlobTable, GuidAllocator, apply_preserved_unmodeled,
-    apply_raw_unmodeled_fields, finite, finite_transform, is_finite_vector,
+    apply_raw_unmodeled_fields, finite, finite_transform,
 };
 use super::compile_pass::{
     PendingNodeEmissions, splice_all_records_for_guid, splice_primary_with_companions,
 };
 use super::component_props_merge::merge_raw_component_prop_assignments;
-use super::geometry::{
-    compose_export_transform, encode_commands_blob, expand_stroke_centerline_to_commands_blob,
-    find_compiled_geometry, transforms_approx_eq,
-};
+use super::geometry::{compose_export_transform, find_compiled_geometry, transforms_approx_eq};
 use super::layout::{
     align_to_child_align_self_wire, align_to_stack_align_wire, build_grid_tracks_kiwi,
     constraint_to_wire, extract_grid_track_guids, justify_to_wire, reconcile_grid_anchors_on_nc,
@@ -34,11 +32,9 @@ use super::layout::{
 };
 use super::node_import::{NodeProjectionCtx, project_node_record_from_nc};
 use super::paints::export_node_fills_strokes_effects;
-use super::path_encode::parse_svg_path_strict;
 use super::raw_match::{
-    canonicalize_node_for_raw_match, children_raw_positions_valid, match_preserved_stroke_geometry,
-    raw_nc_matches_non_vector_stroke_geometry, raw_parent_pos, set_parent_index_on_nc,
-    text_shaping_matches_raw_nc,
+    canonicalize_node_for_raw_match, children_raw_positions_valid, raw_parent_pos,
+    set_parent_index_on_nc, text_shaping_matches_raw_nc,
 };
 use super::text::export_node_text_and_derived;
 use super::utf::{
@@ -114,23 +110,6 @@ fn kv<const N: usize>(entries: [(&str, KiwiValue); N]) -> KiwiValue {
             .map(|(k, v)| (k.to_owned(), v))
             .collect(),
     )
-}
-
-fn wire_geom(rule: &str, blob: u32) -> KiwiValue {
-    kv([
-        ("windingRule", KiwiValue::enum_named(rule)),
-        ("commandsBlob", KiwiValue::Uint(blob)),
-    ])
-}
-
-fn norm_winding(raw: &str) -> Option<&'static str> {
-    if raw.eq_ignore_ascii_case("odd") || raw.eq_ignore_ascii_case("evenodd") {
-        Some("ODD")
-    } else if raw.eq_ignore_ascii_case("nonzero") {
-        Some("NONZERO")
-    } else {
-        None
-    }
 }
 
 fn tf_close(a: Transform2D, b: Transform2D) -> bool {
@@ -491,125 +470,6 @@ fn export_node_layout_and_shapes(
     if let Some(inner) = node.star_inner_radius {
         ins(nc, "starInnerScale", fl(inner));
     }
-}
-
-fn export_node_vector_geometry(
-    nc: &mut BTreeMap<String, KiwiValue>,
-    node: &NodeRecord,
-    vd: &VectorData,
-    raw_nc: Option<&KiwiValue>,
-    out_sz: (f32, f32),
-    budget: &RequestMemoryBudget,
-    blobs: &mut BlobTable<'_>,
-) -> DesignResult<()> {
-    let emit_net = !vd.fill_geometry_blobs.is_empty()
-        || !vd.stroke_geometry_blobs.is_empty()
-        || (vd.path_commands.is_empty()
-            && vd.stroke_path_commands.is_empty()
-            && vd.baked_stroke_paths.is_empty());
-    if emit_net && let Some(net_idx) = vd.network_blob_index {
-        let (nx, ny) = raw_nc
-            .and_then(|r| r.field("vectorData")?.field("normalizedSize"))
-            .and_then(vector_from_kiwi)
-            .filter(is_finite_vector)
-            .unwrap_or(out_sz);
-        ins(
-            nc,
-            "vectorData",
-            kv([
-                ("vectorNetworkBlob", KiwiValue::Uint(net_idx)),
-                ("normalizedSize", vector_to_kiwi(nx, ny)),
-            ]),
-        );
-    }
-    let winding = vd
-        .winding_rule
-        .as_deref()
-        .and_then(norm_winding)
-        .unwrap_or("NONZERO");
-    let mut emit_list =
-        |key: &str, ids: &[u32], cmds: &[String], rules: &[String]| -> DesignResult<bool> {
-            let rule = |i: usize| {
-                rules
-                    .get(i)
-                    .and_then(|w| norm_winding(w))
-                    .unwrap_or(winding)
-            };
-            if !ids.is_empty() {
-                let v = ids
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &idx)| wire_geom(rule(i), idx))
-                    .collect();
-                ins(nc, key, KiwiValue::Array(v));
-                return Ok(true);
-            }
-            if !cmds.is_empty() {
-                let mut v = Vec::with_capacity(cmds.len());
-                for (i, c) in cmds.iter().enumerate() {
-                    v.push(wire_geom(rule(i), blobs.intern(encode_commands_blob(c)?)?));
-                }
-                ins(nc, key, KiwiValue::Array(v));
-                return Ok(true);
-            }
-            Ok(false)
-        };
-    emit_list(
-        "fillGeometry",
-        &vd.fill_geometry_blobs,
-        &vd.path_commands,
-        &vd.path_winding_rules,
-    )?;
-    let allow_stroke_geom = node.kind == NodeKind::Vector
-        || (!node.strokes.is_empty()
-            && raw_nc.is_some_and(|raw| {
-                raw_nc_matches_non_vector_stroke_geometry(raw, node, out_sz.0, out_sz.1)
-            }));
-    let got_stroke = if allow_stroke_geom {
-        emit_list(
-            "strokeGeometry",
-            &vd.stroke_geometry_blobs,
-            &vd.baked_stroke_paths,
-            &vd.baked_stroke_windings,
-        )?
-    } else {
-        false
-    };
-    if allow_stroke_geom && !got_stroke && !vd.stroke_path_commands.is_empty() {
-        let tbl = BlobBytesLookup::Table(blobs);
-        if let Some((psg, _)) =
-            match_preserved_stroke_geometry(raw_nc, tbl, &vd.stroke_path_commands, budget)?
-        {
-            let sg = psg
-                .into_iter()
-                .map(|(r, i)| wire_geom(norm_winding(&r).unwrap_or(winding), i))
-                .collect();
-            ins(nc, "strokeGeometry", KiwiValue::Array(sg));
-        } else if let Some(active) = node.strokes.iter().find(|s| {
-            s.paint.visible && s.paint.opacity > 0.0 && s.weight.is_finite() && s.weight > 0.0
-        }) {
-            // Aligned strokes of closed vectors are clipped to the fill edge, so half of the outline is hidden.
-            let mut closed = !vd.path_commands.is_empty();
-            for cmd in &vd.path_commands {
-                closed &= parse_svg_path_strict(cmd)?.is_some_and(|p| all_subpaths_closed(&p));
-            }
-            let mut baked = active.clone();
-            if closed && baked.align != StrokeAlign::Center {
-                baked.weight *= 2.0;
-            }
-            let mut sg = Vec::with_capacity(vd.stroke_path_commands.len());
-            for cmd in &vd.stroke_path_commands {
-                if let Some(blob) = expand_stroke_centerline_to_commands_blob(cmd, &baked, budget)?
-                {
-                    sg.push(wire_geom("NONZERO", blobs.intern(blob)?));
-                }
-            }
-            if !sg.is_empty() {
-                ins(nc, "strokeGeometry", KiwiValue::Array(sg));
-            }
-        }
-    }
-    Ok(())
 }
 
 fn export_one_node(

@@ -7,6 +7,7 @@ use akort_design::ir::{
     VariableCollection, VariableMode, VariableType, VariableValue,
 };
 use akort_design::scene::expand_scene;
+use akort_design::variables::resolve::resolve_view_bindings_with_diagnostics;
 use akort_design::variables::{
     merge_theme_overlays, merge_theme_overlays_for_doc, parse_token_override_value,
     resolve_document_bindings, resolve_tokens, resolve_view_bindings,
@@ -675,4 +676,160 @@ fn merge_theme_overlays_for_doc_canonicalizes_precedence() {
         resolved_display.values.get("Palette.blue.500"),
         Some(&VariableValue::Color(hex("#333333")))
     );
+}
+
+fn solid(color: &str, opacity: f32, token: &str) -> Paint {
+    Paint {
+        kind: PaintKind::Solid {
+            color: hex(color),
+            token_ref: Some(token.to_owned()),
+        },
+        opacity,
+        ..Default::default()
+    }
+}
+
+/// A view of root nodes only, one occurrence per node.
+fn root_view(nodes: Vec<NodeRecord>) -> BTreeMap<OccurrenceId, ExpandedInstance> {
+    nodes
+        .into_iter()
+        .map(|node| {
+            let occurrence_id = OccurrenceId::new(node.id.as_str());
+            let instance = ExpandedInstance {
+                occurrence_id: occurrence_id.clone(),
+                source_node_id: node.id.clone(),
+                component_id: None,
+                parent: None,
+                children: Vec::new(),
+                effective_node: node,
+            };
+            (occurrence_id, instance)
+        })
+        .collect()
+}
+
+#[test]
+fn unknown_guid_refs_keep_stored_values_with_one_diagnostic_per_code() {
+    let mut doc = layered_theme_doc();
+    doc.styles.insert(
+        "tinted".to_owned(),
+        SharedStyle {
+            name: "Tinted".to_owned(),
+            kind: SharedStyleKind::Paint,
+            paints: vec![solid("#445566", 0.5, "90:3")],
+            text_style: None,
+            effects: Vec::new(),
+        },
+    );
+    let mut card = NodeRecord {
+        id: NodeId::new("card"),
+        kind: NodeKind::Rectangle,
+        fills: vec![
+            solid("#112233", 0.5, "90:1"),
+            solid("#000000", 1.0, "Semantic.surface"),
+        ],
+        style_refs: BTreeMap::from([("effect".to_owned(), "91:1".to_owned())]),
+        ..Default::default()
+    };
+    card.variable_bindings
+        .fields
+        .insert("opacity".to_owned(), "90:2".to_owned());
+    let chip = NodeRecord {
+        id: NodeId::new("chip"),
+        kind: NodeKind::Rectangle,
+        fills: vec![solid("#112233", 1.0, "$90:1")],
+        style_refs: BTreeMap::from([
+            ("effect".to_owned(), "91:2".to_owned()),
+            ("fill".to_owned(), "tinted".to_owned()),
+        ]),
+        ..Default::default()
+    };
+    let instances = root_view(vec![card, chip]);
+
+    let (_, bindings, diagnostics) = resolve_view_bindings_with_diagnostics(&doc, &instances, None)
+        .expect("unknown GUIDs keep their stored values");
+
+    // No value is bound for an unknown id, so the literal on the node stands; its siblings still resolve.
+    let card_occ = OccurrenceId::new("card");
+    let chip_occ = OccurrenceId::new("chip");
+    assert_eq!(
+        bindings.node_values.get(&card_occ),
+        Some(&BTreeMap::from([(
+            "fills[1].color".to_owned(),
+            VariableValue::Color(hex("#f8fafc"))
+        )]))
+    );
+    assert_eq!(bindings.node_values.get(&chip_occ), None);
+    assert_eq!(bindings.resolved_styles.get(&card_occ), None);
+
+    // The resolved style drops the dead token, so the stored opacity is not taken for a variable's alpha.
+    let chip_styles = &bindings.resolved_styles[&chip_occ];
+    assert_eq!(chip_styles.len(), 1);
+    let paint = &chip_styles["fill"].paints[0];
+    assert_eq!(
+        paint.kind,
+        PaintKind::Solid {
+            color: hex("#445566"),
+            token_ref: None
+        }
+    );
+    assert_eq!(paint.opacity, 0.5);
+
+    let found: Vec<(&str, Option<&str>, &str)> = diagnostics
+        .iter()
+        .map(|d| (d.code.as_str(), d.node_id.as_deref(), d.message.as_str()))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            (
+                "UnresolvedVariableBinding",
+                None,
+                "4 reference(s) to 3 variable id(s) missing from the document keep their stored value, e.g. 90:1, 90:2, 90:3"
+            ),
+            (
+                "UnresolvedStyleReference",
+                None,
+                "2 reference(s) to 2 style id(s) missing from the document keep their stored value, e.g. 91:1, 91:2"
+            ),
+        ]
+    );
+}
+
+#[test]
+fn unknown_named_refs_and_strict_callers_still_fail() {
+    let doc = layered_theme_doc();
+    let with_token = |token: &str| {
+        root_view(vec![NodeRecord {
+            id: NodeId::new("card"),
+            kind: NodeKind::Rectangle,
+            fills: vec![solid("#112233", 1.0, token)],
+            ..Default::default()
+        }])
+    };
+    let with_style = |style: &str| {
+        root_view(vec![NodeRecord {
+            id: NodeId::new("card"),
+            kind: NodeKind::Rectangle,
+            style_refs: BTreeMap::from([("fill".to_owned(), style.to_owned())]),
+            ..Default::default()
+        }])
+    };
+
+    for (reference, instances) in [
+        ("$color.brand", with_token("$color.brand")),
+        ("Semantic.missing", with_token("Semantic.missing")),
+        ("VariableID:90:1", with_token("VariableID:90:1")),
+        ("missing.style", with_style("missing.style")),
+    ] {
+        let err = resolve_view_bindings_with_diagnostics(&doc, &instances, None)
+            .expect_err("an unknown name must fail");
+        assert_eq!(err.code(), ErrorCode::ValidationError, "`{reference}`");
+    }
+
+    for instances in [with_token("90:1"), with_style("91:1")] {
+        let err = resolve_view_bindings(&doc, &instances, None)
+            .expect_err("the strict resolver must reject an unknown GUID");
+        assert_eq!(err.code(), ErrorCode::ValidationError);
+    }
 }

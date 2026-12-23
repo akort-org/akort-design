@@ -1,36 +1,75 @@
 //! Marks a wire store that was imported only to render and must never be exported, saved or merged.
 use std::fmt;
-use std::sync::Arc;
+use std::io::{self, Read as _, Write as _};
+use std::ops::Range;
+use std::sync::{Arc, Mutex, PoisonError};
 
+use flate2::Compression;
+use flate2::bufread::DeflateDecoder;
+use flate2::write::DeflateEncoder;
 use serde::Serializer;
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{CompactWireStore, WireBlobSlice, WireByteRange};
+use crate::kiwi::wire::{DEFLATE_ENCODE_SCRATCH_BYTES, DEFLATE_INFLATE_SCRATCH_BYTES};
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
 
 const REFUSAL: &str =
     "this document was imported for rendering only and cannot be exported, saved or merged";
 
 /// Stands for bytes a render-only import did not keep; no message can hold it, so reading it is an error.
-#[allow(dead_code, reason = "lane B4 connects the scoped import")]
 pub(crate) const PRUNED_RANGE: WireByteRange = WireByteRange::new(u32::MAX, 0);
 
-/// The uncompressed Kiwi message of a render-only import; only this crate can create one.
+/// Records are compressed together up to this many bytes; a larger record gets a block of its own.
+const BLOCK_BYTES: usize = 64 * 1024;
+
+/// The Kiwi message of a render-only import; only this crate can create one.
 #[derive(Clone, PartialEq, Eq)]
-pub struct RenderOnlyMessage(Arc<Vec<u8>>);
+pub struct RenderOnlyMessage(Storage);
 
-impl RenderOnlyMessage {
-    pub(crate) fn new(message: Vec<u8>) -> Self {
-        Self(Arc::new(message))
-    }
+#[derive(Clone, PartialEq, Eq)]
+enum Storage {
+    /// The whole uncompressed message; records and blobs are both ranges of it.
+    Flat(Arc<Vec<u8>>),
+    Blocks(Arc<BlockMessage>),
+}
 
-    pub(crate) fn share(&self) -> Arc<Vec<u8>> {
-        Arc::clone(&self.0)
+/// Compressed records, and blobs in an offset space of their own.
+struct BlockMessage {
+    records: RecordBlocks,
+    blob_data: Vec<u8>,
+    /// Pays for a compaction.
+    budget: RequestMemoryBudget,
+}
+
+impl PartialEq for BlockMessage {
+    fn eq(&self, other: &Self) -> bool {
+        self.records == other.records && self.blob_data == other.blob_data
     }
 }
 
-#[allow(dead_code, reason = "lanes B3 and B4 connect the scoped import")]
+impl Eq for BlockMessage {}
+
 impl RenderOnlyMessage {
+    pub(crate) fn new(message: Vec<u8>) -> Self {
+        Self(Storage::Flat(Arc::new(message)))
+    }
+
+    #[allow(dead_code, reason = "no caller needs to own the message today")]
+    pub(crate) fn share(&self) -> DesignResult<Arc<Vec<u8>>> {
+        self.whole().cloned()
+    }
+
+    /// The uncompressed message; compressed blocks have none, which is an error.
+    pub(crate) fn whole(&self) -> DesignResult<&Arc<Vec<u8>>> {
+        match &self.0 {
+            Storage::Flat(message) => Ok(message),
+            Storage::Blocks(_) => Err(codec(
+                "render-only message is held as compressed blocks and cannot be lent as one slice",
+            )),
+        }
+    }
+
     /// A reader of records that shares this message; `budget` pays for what the reader caches.
     pub(crate) fn record_reader(
         &self,
@@ -38,7 +77,8 @@ impl RenderOnlyMessage {
     ) -> DesignResult<RetainedRecordReader> {
         Ok(RetainedRecordReader {
             message: self.clone(),
-            _cache_reservation: budget.try_reserve(0)?,
+            budget: budget.clone(),
+            cached: Mutex::new(None),
         })
     }
 
@@ -47,65 +87,339 @@ impl RenderOnlyMessage {
         if slice.payload_range == PRUNED_RANGE {
             return Err(codec("blob was pruned from this render-only import"));
         }
-        self.bytes_at(slice.payload_range, "blob")
+        let blobs = match &self.0 {
+            Storage::Flat(message) => message.as_slice(),
+            Storage::Blocks(message) => message.blob_data.as_slice(),
+        };
+        bytes_at(blobs, slice.payload_range, "blob")
     }
 
     /// Drops every record not in `keep`, which is sorted by offset, and shrinks `reservation` by the bytes freed.
     ///
     /// Kept ranges and all blobs stay valid; reading a dropped record becomes an error. `reservation` may cover
-    /// more than this message. The pass-through store only checks `keep`: it frees nothing and changes nothing.
+    /// more than this message. An error changes nothing; a clone or a live reader of the message is one, because
+    /// it would keep the old records alive. A flat message only checks `keep`: it frees nothing.
+    #[allow(dead_code, reason = "lane B4 connects the scoped import")]
     pub(crate) fn retain_records(
         &mut self,
         keep: &[WireByteRange],
         reservation: &mut MemoryReservation,
     ) -> DesignResult<()> {
-        let _ = reservation;
         if !keep.is_sorted_by_key(|range| range.offset) {
-            return Err(DesignError::Internal(
-                "records to retain are not sorted by offset".to_owned(),
+            return Err(internal("records to retain are not sorted by offset"));
+        }
+        let held = self.retained_bytes();
+        let shared = match &mut self.0 {
+            Storage::Flat(message) => {
+                for &range in keep {
+                    bytes_at(message, range, "record")?;
+                }
+                return Ok(());
+            }
+            Storage::Blocks(shared) => shared,
+        };
+        shared.records.check_kept(keep)?;
+        if reservation.bytes() < held {
+            return Err(internal(
+                "reservation does not cover the render-only message",
             ));
         }
-        for &range in keep {
-            self.bytes_at(range, "record")?;
-        }
+        let message = Arc::get_mut(shared)
+            .ok_or_else(|| internal("render-only message is shared and cannot drop records"))?;
+
+        let mut charge = message.budget.try_reserve(0)?;
+        let records = message
+            .records
+            .compacted(keep, &message.budget, &mut charge)?;
+        charge.resize(records.heap_bytes())?;
+        let uncharged = reservation.bytes() - message.records.heap_bytes();
+        message.records = records;
+        reservation.resize(uncharged)?;
+        reservation.absorb(charge);
         Ok(())
     }
 
     /// Heap bytes charged for the message.
+    #[allow(dead_code, reason = "lane B4 connects the scoped import")]
     pub(crate) fn retained_bytes(&self) -> usize {
-        self.0.capacity()
+        match &self.0 {
+            Storage::Flat(message) => message.capacity(),
+            Storage::Blocks(message) => message.records.heap_bytes() + message.blob_data.capacity(),
+        }
+    }
+}
+
+/// Records of a message, compressed in blocks that each hold whole records.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct RecordBlocks {
+    blocks: Vec<Block>,
+    /// Sorted by `offset` and without overlaps.
+    extents: Vec<Extent>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Block {
+    deflated: Box<[u8]>,
+    raw_len: u32,
+}
+
+/// Neighbouring records: `len` bytes at `offset` in the record stream, found at `at` in the inflated `block`.
+#[derive(Debug, PartialEq, Eq)]
+struct Extent {
+    offset: u32,
+    len: u32,
+    block: u32,
+    at: u32,
+}
+
+impl RecordBlocks {
+    /// The block that holds all of `range`, and its place there; no record is empty, so an empty range has none.
+    fn locate(&self, range: WireByteRange) -> DesignResult<(usize, Range<usize>)> {
+        let after = self
+            .extents
+            .partition_point(|extent| extent.offset <= range.offset);
+        after
+            .checked_sub(1)
+            .and_then(|index| {
+                let extent = &self.extents[index];
+                let skipped = range.offset - extent.offset;
+                let left = extent.len.checked_sub(skipped)?;
+                let at = (extent.at + skipped) as usize;
+                (range.len > 0 && range.len <= left)
+                    .then(|| (extent.block as usize, at..at + range.len as usize))
+            })
+            .ok_or_else(|| out_of_bounds(range, "record"))
     }
 
-    fn bytes_at(&self, range: WireByteRange, what: &str) -> DesignResult<&[u8]> {
-        range
-            .as_range()
-            .and_then(|bytes| self.0.get(bytes))
-            .ok_or_else(|| {
-                let WireByteRange { offset, len } = range;
-                codec(format!(
-                    "{what} range {offset}..+{len} is out of bounds of the render-only message"
-                ))
-            })
+    fn inflate(&self, index: usize, budget: &RequestMemoryBudget) -> DesignResult<InflatedBlock> {
+        let Block { deflated, raw_len } = &self.blocks[index];
+        let raw_len = *raw_len as usize;
+        let corrupt = |err: io::Error| codec(format!("render-only block inflate failed: {err}"));
+        let _scratch = budget.try_reserve(DEFLATE_INFLATE_SCRATCH_BYTES)?;
+        let reservation = budget.try_reserve(raw_len)?;
+        let mut bytes = vec![0_u8; raw_len];
+        let mut decoder = DeflateDecoder::new(&deflated[..]);
+        decoder.read_exact(&mut bytes).map_err(corrupt)?;
+        if decoder.read(&mut [0_u8]).map_err(corrupt)? != 0 {
+            return Err(codec("render-only block inflates past its recorded length"));
+        }
+        Ok(InflatedBlock {
+            index,
+            bytes,
+            _reservation: reservation,
+        })
     }
+
+    /// Compresses `raw` as the next block; an error leaves the blocks as they were.
+    fn push_block(
+        &mut self,
+        raw: &[u8],
+        budget: &RequestMemoryBudget,
+        reservation: &mut MemoryReservation,
+    ) -> DesignResult<()> {
+        reserve_charged(&mut self.blocks, 1, budget, reservation)?;
+        let block = deflate(raw, budget, reservation)?;
+        self.blocks.push(block);
+        Ok(())
+    }
+
+    /// Checks that every range of the sorted `keep` can be read and that none overlap, duplicates aside.
+    fn check_kept(&self, keep: &[WireByteRange]) -> DesignResult<()> {
+        for &range in keep {
+            self.locate(range)?;
+        }
+        let overlap = |pair: &[WireByteRange]| {
+            pair[0] != pair[1] && pair[1].offset - pair[0].offset < pair[0].len
+        };
+        if keep.windows(2).any(overlap) {
+            return Err(internal("records to retain overlap"));
+        }
+        Ok(())
+    }
+
+    /// A copy of only the records in `keep`, which [`Self::check_kept`] accepted; `charge` covers at least the copy.
+    fn compacted(
+        &self,
+        keep: &[WireByteRange],
+        budget: &RequestMemoryBudget,
+        charge: &mut MemoryReservation,
+    ) -> DesignResult<Self> {
+        let mut writer = BlockWriter::default();
+        let mut source: Option<InflatedBlock> = None;
+        let mut previous = None;
+        for &range in keep {
+            if previous.replace(range) == Some(range) {
+                continue;
+            }
+            let (index, at) = self.locate(range)?;
+            let block = match source.take().filter(|block| block.index == index) {
+                Some(block) => block,
+                None => self.inflate(index, budget)?,
+            };
+            writer.push(range, &block.bytes[at], budget, charge)?;
+            source = Some(block);
+        }
+        drop(source);
+        writer.finish(budget, charge)
+    }
+
+    fn heap_bytes(&self) -> usize {
+        let deflated: usize = self.blocks.iter().map(|block| block.deflated.len()).sum();
+        deflated
+            + self.blocks.capacity() * size_of::<Block>()
+            + self.extents.capacity() * size_of::<Extent>()
+    }
+}
+
+/// Fills [`RecordBlocks`]; its reservation covers the blocks, the extents and the pending buffer.
+#[derive(Debug, Default)]
+struct BlockWriter {
+    records: RecordBlocks,
+    /// Whole records of the block that comes after `records.blocks`; their extents are already recorded.
+    pending: Vec<u8>,
+}
+
+impl BlockWriter {
+    /// Adds the record at `range`, which starts at or after the end of the one before; an error does not add it.
+    fn push(
+        &mut self,
+        range: WireByteRange,
+        bytes: &[u8],
+        budget: &RequestMemoryBudget,
+        reservation: &mut MemoryReservation,
+    ) -> DesignResult<()> {
+        if self.pending.len().saturating_add(bytes.len()) > BLOCK_BYTES {
+            self.seal(budget, reservation)?;
+        }
+        reserve_charged(&mut self.records.extents, 1, budget, reservation)?;
+        // Every block holds at least one byte of a stream with u32 offsets, so its index fits too.
+        let block = self.records.blocks.len() as u32;
+        let at = self.pending.len();
+        if bytes.len() > BLOCK_BYTES {
+            self.records.push_block(bytes, budget, reservation)?;
+        } else {
+            reserve_charged(&mut self.pending, BLOCK_BYTES - at, budget, reservation)?;
+            self.pending.extend_from_slice(bytes);
+        }
+        let WireByteRange { offset, len } = range;
+        match self.records.extents.last_mut() {
+            Some(last) if last.block == block && last.offset + last.len == offset => {
+                last.len += len;
+            }
+            _ => self.records.extents.push(Extent {
+                offset,
+                len,
+                block,
+                at: at as u32,
+            }),
+        }
+        Ok(())
+    }
+
+    fn seal(
+        &mut self,
+        budget: &RequestMemoryBudget,
+        reservation: &mut MemoryReservation,
+    ) -> DesignResult<()> {
+        if !self.pending.is_empty() {
+            self.records
+                .push_block(&self.pending, budget, reservation)?;
+            self.pending.clear();
+        }
+        Ok(())
+    }
+
+    /// Leaves `reservation` too large by what this frees; the caller resizes it to what it holds.
+    fn finish(
+        mut self,
+        budget: &RequestMemoryBudget,
+        reservation: &mut MemoryReservation,
+    ) -> DesignResult<RecordBlocks> {
+        self.seal(budget, reservation)?;
+        let mut records = self.records;
+        records.blocks.shrink_to_fit();
+        records.extents.shrink_to_fit();
+        Ok(records)
+    }
+}
+
+/// Compresses `raw` and charges the result to `reservation`; an error leaves `reservation` as it was.
+fn deflate(
+    raw: &[u8],
+    budget: &RequestMemoryBudget,
+    reservation: &mut MemoryReservation,
+) -> DesignResult<Block> {
+    let raw_len =
+        u32::try_from(raw.len()).map_err(|_| codec("render-only block exceeds u32 lengths"))?;
+    // The bound of miniz: a tenth more and 128 bytes, plus one stored-block header.
+    let bound = raw.len().saturating_add(raw.len() / 10).saturating_add(133);
+    let _scratch = budget.try_reserve(DEFLATE_ENCODE_SCRATCH_BYTES)?;
+    let mut charge = budget.try_reserve(bound)?;
+    let mut output = vec![0_u8; bound];
+    let mut encoder = DeflateEncoder::new(&mut output[..], Compression::fast());
+    let unused = encoder
+        .write_all(raw)
+        .and_then(|()| encoder.finish())
+        .map_err(|err| codec(format!("render-only block deflate failed: {err}")))?
+        .len();
+    output.truncate(bound - unused);
+    let deflated = output.into_boxed_slice();
+    charge.resize(deflated.len())?;
+    reservation.absorb(charge);
+    Ok(Block { deflated, raw_len })
+}
+
+/// One uncompressed block, charged for as long as anyone uses it.
+#[derive(Debug)]
+struct InflatedBlock {
+    index: usize,
+    bytes: Vec<u8>,
+    _reservation: MemoryReservation,
 }
 
 /// Reads the records of a [`RenderOnlyMessage`], from any number of threads.
-#[allow(dead_code, reason = "lanes B3 and B4 connect the scoped import")]
 #[derive(Debug)]
 pub(crate) struct RetainedRecordReader {
     message: RenderOnlyMessage,
-    _cache_reservation: MemoryReservation,
+    budget: RequestMemoryBudget,
+    /// The block inflated last.
+    cached: Mutex<Option<Arc<InflatedBlock>>>,
 }
 
-#[allow(dead_code, reason = "lanes B3 and B4 connect the scoped import")]
 impl RetainedRecordReader {
+    pub(crate) fn message(&self) -> &RenderOnlyMessage {
+        &self.message
+    }
+
     /// Lends the record at `range` to `read`; a range outside the message is an error and never calls `read`.
     pub(crate) fn with_record<T>(
         &self,
         range: WireByteRange,
         read: impl FnOnce(&[u8]) -> DesignResult<T>,
     ) -> DesignResult<T> {
-        read(self.message.bytes_at(range, "record")?)
+        match &self.message.0 {
+            Storage::Flat(message) => read(bytes_at(message, range, "record")?),
+            Storage::Blocks(message) => {
+                let (index, at) = message.records.locate(range)?;
+                // The cache lock is free again here, so `read` may read other records.
+                let block = self.block(&message.records, index)?;
+                read(&block.bytes[at])
+            }
+        }
+    }
+
+    fn block(&self, records: &RecordBlocks, index: usize) -> DesignResult<Arc<InflatedBlock>> {
+        // A panic cannot leave the slot half written, so a poisoned lock is still good.
+        let mut cached = self.cached.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(block) = &*cached
+            && block.index == index
+        {
+            return Ok(Arc::clone(block));
+        }
+        *cached = None;
+        let block = Arc::new(records.inflate(index, &self.budget)?);
+        *cached = Some(Arc::clone(&block));
+        Ok(block)
     }
 }
 
@@ -125,7 +439,10 @@ pub(crate) struct RetainedMessage {
 #[derive(Debug)]
 pub(crate) struct RetainedMessageBuilder<'a> {
     budget: &'a RequestMemoryBudget,
-    message: Vec<u8>,
+    writer: BlockWriter,
+    /// Uncompressed length of all records so far, which is the offset of the next one.
+    record_bytes: usize,
+    blob_data: Vec<u8>,
     blob_slices: Vec<WireBlobSlice>,
     reservation: MemoryReservation,
 }
@@ -135,20 +452,38 @@ impl<'a> RetainedMessageBuilder<'a> {
     pub(crate) fn new(budget: &'a RequestMemoryBudget) -> DesignResult<Self> {
         Ok(Self {
             budget,
-            message: Vec::new(),
+            writer: BlockWriter::default(),
+            record_bytes: 0,
+            blob_data: Vec::new(),
             blob_slices: Vec::new(),
             reservation: budget.try_reserve(0)?,
         })
     }
 
-    /// Returns the place of the record in the retained message, for its `WireNodeSlice`.
+    /// Returns the place of the record in the retained message, for its `WireNodeSlice`; an empty one is an error.
     pub(crate) fn push_record(&mut self, bytes: &[u8]) -> DesignResult<WireByteRange> {
-        self.append(bytes)
+        if bytes.is_empty() {
+            return Err(codec("a render-only record cannot be empty"));
+        }
+        let range = next_range(self.record_bytes, bytes.len())?;
+        self.writer
+            .push(range, bytes, self.budget, &mut self.reservation)?;
+        self.record_bytes += bytes.len();
+        Ok(range)
     }
 
     /// Keeps the payload of the next blob index.
     pub(crate) fn push_blob(&mut self, payload: &[u8]) -> DesignResult<()> {
-        let payload_range = self.append(payload)?;
+        let payload_range = next_range(self.blob_data.len(), payload.len())?;
+        // The slot comes first, so an error cannot leave a payload without one.
+        reserve_charged(&mut self.blob_slices, 1, self.budget, &mut self.reservation)?;
+        reserve_charged(
+            &mut self.blob_data,
+            payload.len(),
+            self.budget,
+            &mut self.reservation,
+        )?;
+        self.blob_data.extend_from_slice(payload);
         self.push_blob_slice(payload_range)
     }
 
@@ -159,32 +494,28 @@ impl<'a> RetainedMessageBuilder<'a> {
 
     pub(crate) fn finish(self) -> DesignResult<RetainedMessage> {
         let Self {
-            mut message,
+            budget,
+            writer,
+            mut blob_data,
             mut blob_slices,
             mut reservation,
             ..
         } = self;
-        message.shrink_to_fit();
+        let records = writer.finish(budget, &mut reservation)?;
+        blob_data.shrink_to_fit();
         blob_slices.shrink_to_fit();
+        let message = RenderOnlyMessage(Storage::Blocks(Arc::new(BlockMessage {
+            records,
+            blob_data,
+            budget: budget.clone(),
+        })));
         let slice_bytes = blob_slices.capacity() * size_of::<WireBlobSlice>();
-        reservation.resize(message.capacity() + slice_bytes)?;
+        reservation.resize(message.retained_bytes() + slice_bytes)?;
         Ok(RetainedMessage {
-            message: RenderOnlyMessage::new(message),
+            message,
             blob_slices,
             reservation,
         })
-    }
-
-    fn append(&mut self, bytes: &[u8]) -> DesignResult<WireByteRange> {
-        let range = next_range(self.message.len(), bytes.len())?;
-        reserve_charged(
-            &mut self.message,
-            bytes.len(),
-            self.budget,
-            &mut self.reservation,
-        )?;
-        self.message.extend_from_slice(bytes);
-        Ok(range)
     }
 
     fn push_blob_slice(&mut self, payload_range: WireByteRange) -> DesignResult<()> {
@@ -246,14 +577,39 @@ fn reserve_charged<T>(
     charge(items.capacity()).map(|_| ())
 }
 
-#[allow(dead_code, reason = "lane B4 connects the scoped import")]
+fn bytes_at<'a>(bytes: &'a [u8], range: WireByteRange, what: &str) -> DesignResult<&'a [u8]> {
+    range
+        .as_range()
+        .and_then(|at| bytes.get(at))
+        .ok_or_else(|| out_of_bounds(range, what))
+}
+
+fn out_of_bounds(range: WireByteRange, what: &str) -> DesignError {
+    let WireByteRange { offset, len } = range;
+    codec(format!(
+        "{what} range {offset}..+{len} is out of bounds of the render-only message"
+    ))
+}
+
 fn codec(message: impl Into<String>) -> DesignError {
     DesignError::Codec(message.into())
 }
 
+fn internal(message: &str) -> DesignError {
+    DesignError::Internal(message.to_owned())
+}
+
 impl fmt::Debug for RenderOnlyMessage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "RenderOnlyMessage({} bytes)", self.0.len())
+        match &self.0 {
+            Storage::Flat(message) => write!(f, "RenderOnlyMessage({} bytes)", message.len()),
+            Storage::Blocks(message) => write!(
+                f,
+                "RenderOnlyMessage({} record blocks, {} blob bytes)",
+                message.records.blocks.len(),
+                message.blob_data.len()
+            ),
+        }
     }
 }
 
@@ -279,173 +635,5 @@ impl CompactWireStore {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    const MIB: usize = 1024 * 1024;
-
-    fn read(reader: &RetainedRecordReader, range: WireByteRange) -> DesignResult<Vec<u8>> {
-        reader.with_record(range, |bytes| Ok(bytes.to_vec()))
-    }
-
-    fn assert_codec_error<T: fmt::Debug>(result: DesignResult<T>, part: &str) {
-        match result {
-            Err(DesignError::Codec(message)) => assert!(message.contains(part), "{message}"),
-            other => panic!("expected a codec error, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn new_and_share_hand_out_the_message_itself() {
-        let message = RenderOnlyMessage::new(vec![1, 2, 3]);
-        assert_eq!(*message.share(), [1, 2, 3]);
-        assert!(Arc::ptr_eq(&message.share(), &message.clone().share()));
-        assert_eq!(message, RenderOnlyMessage::new(vec![1, 2, 3]));
-        assert_ne!(message, RenderOnlyMessage::new(vec![1, 2]));
-        assert_eq!(format!("{message:?}"), "RenderOnlyMessage(3 bytes)");
-    }
-
-    #[test]
-    fn records_and_blobs_round_trip_in_any_order() {
-        let budget = RequestMemoryBudget::new(MIB);
-        let mut builder = RetainedMessageBuilder::new(&budget).unwrap();
-        let first = builder.push_record(b"first").unwrap();
-        builder.push_blob(b"blob 0").unwrap();
-        builder.skip_blob().unwrap();
-        let second = builder.push_record(b"second record").unwrap();
-        builder.push_blob(b"").unwrap();
-        let retained = builder.finish().unwrap();
-
-        let reader = retained.message.record_reader(&budget).unwrap();
-        assert_eq!(read(&reader, first).unwrap(), b"first");
-        assert_eq!(read(&reader, second).unwrap(), b"second record");
-
-        let [kept, pruned, empty] = retained.blob_slices[..] else {
-            panic!("expected three blobs, got {:?}", retained.blob_slices);
-        };
-        assert_eq!(retained.message.blob_payload(kept).unwrap(), b"blob 0");
-        assert_eq!(retained.message.blob_payload(empty).unwrap(), b"");
-        assert_codec_error(retained.message.blob_payload(pruned), "pruned");
-        assert_eq!(pruned.payload_range, PRUNED_RANGE);
-        assert!(
-            retained
-                .blob_slices
-                .iter()
-                .all(|s| s.entry_range == PRUNED_RANGE)
-        );
-    }
-
-    #[test]
-    fn ranges_outside_the_message_are_errors() {
-        let budget = RequestMemoryBudget::new(MIB);
-        let mut message = RenderOnlyMessage::new(vec![0; 8]);
-        let reader = message.record_reader(&budget).unwrap();
-        for range in [
-            WireByteRange::new(4, 5),
-            WireByteRange::new(9, 0),
-            WireByteRange::new(u32::MAX, u32::MAX),
-            PRUNED_RANGE,
-        ] {
-            let slice = WireBlobSlice {
-                entry_range: PRUNED_RANGE,
-                payload_range: range,
-            };
-            let mut reservation = budget.try_reserve(8).unwrap();
-            assert_codec_error(read(&reader, range), "record range");
-            assert_codec_error(message.blob_payload(slice), "blob");
-            assert_codec_error(
-                message.retain_records(&[range], &mut reservation),
-                "record range",
-            );
-        }
-    }
-
-    #[test]
-    fn retaining_records_checks_the_list_and_keeps_everything() {
-        let budget = RequestMemoryBudget::new(MIB);
-        let mut message = RenderOnlyMessage::new(b"onetwo".to_vec());
-        let mut reservation = budget.try_reserve(100).unwrap();
-        let (one, two) = (WireByteRange::new(0, 3), WireByteRange::new(3, 3));
-        message
-            .retain_records(&[one, two], &mut reservation)
-            .unwrap();
-        message.retain_records(&[two], &mut reservation).unwrap();
-        assert_eq!(reservation.bytes(), 100);
-        assert_eq!(*message.share(), *b"onetwo");
-        assert!(matches!(
-            message.retain_records(&[two, one], &mut reservation),
-            Err(DesignError::Internal(_))
-        ));
-    }
-
-    #[test]
-    fn reservation_covers_what_is_held_and_ends_with_it() {
-        let budget = RequestMemoryBudget::new(MIB);
-        let mut builder = RetainedMessageBuilder::new(&budget).unwrap();
-        for i in 0..200_usize {
-            builder.push_record(&vec![7; i]).unwrap();
-            builder.push_blob(&[9; 10]).unwrap();
-            let slots = builder.blob_slices.capacity() * size_of::<WireBlobSlice>();
-            assert_eq!(budget.current_bytes(), builder.message.capacity() + slots);
-        }
-        let retained = builder.finish().unwrap();
-        let slots = retained.blob_slices.capacity() * size_of::<WireBlobSlice>();
-        assert!(retained.message.retained_bytes() >= 200 * 199 / 2 + 2_000);
-        assert_eq!(
-            retained.reservation.bytes(),
-            retained.message.retained_bytes() + slots
-        );
-        assert_eq!(budget.current_bytes(), retained.reservation.bytes());
-        drop(retained);
-        assert_eq!(budget.current_bytes(), 0);
-    }
-
-    #[test]
-    fn a_budget_that_is_too_small_fails_and_keeps_what_was_pushed() {
-        let budget = RequestMemoryBudget::new(100);
-        let mut builder = RetainedMessageBuilder::new(&budget).unwrap();
-        let kept = builder.push_record(&[1; 60]).unwrap();
-        // Doubling would not fit here, an exact fit does.
-        builder.push_record(&[2; 30]).unwrap();
-        assert!(matches!(
-            builder.push_record(&[3; 11]),
-            Err(DesignError::LimitExceeded {
-                limit: "MAX_PEAK_REQUEST_BYTES",
-                ..
-            })
-        ));
-        assert!(matches!(
-            builder.skip_blob(),
-            Err(DesignError::LimitExceeded { .. })
-        ));
-        assert!(budget.peak_bytes() <= 100);
-        let retained = builder.finish().unwrap();
-        let reader = retained.message.record_reader(&budget).unwrap();
-        assert_eq!(read(&reader, kept).unwrap(), [1; 60]);
-        drop((reader, retained));
-        assert_eq!(budget.current_bytes(), 0);
-    }
-
-    #[test]
-    fn offsets_stop_before_the_pruned_marker() {
-        let max = u32::MAX as usize;
-        assert_eq!(
-            next_range(max - 2, 1).unwrap(),
-            WireByteRange::new(u32::MAX - 2, 1)
-        );
-        for (offset, len) in [(max - 1, 1), (max, 0), (1, max), (usize::MAX, 1)] {
-            assert_codec_error(next_range(offset, len), "u32 offsets");
-        }
-    }
-
-    #[test]
-    fn the_reader_can_be_shared_between_threads() {
-        fn assert_shareable<T: Send + Sync + 'static>(_: &T) {}
-        let budget = RequestMemoryBudget::new(MIB);
-        let reader = RenderOnlyMessage::new(vec![5; 4])
-            .record_reader(&budget)
-            .unwrap();
-        assert_shareable(&reader);
-        assert_eq!(read(&reader, WireByteRange::new(1, 2)).unwrap(), [5, 5]);
-    }
-}
+#[path = "wire_render_only_tests.rs"]
+mod tests;

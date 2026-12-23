@@ -6,6 +6,7 @@ use flate2::bufread::DeflateDecoder;
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::hash::sha256_hex;
+use crate::ir::wire_render_only::RetainedRecordReader;
 use crate::ir::{CompactWireStore, WireBlobSlice, WireByteRange, WireGuid, WireNodeSlice};
 use crate::kiwi::schema_table::{
     KiwiDefKind, KiwiFieldType, KiwiSchema, KiwiValue, MAX_KIWI_ARRAY_LEN, SchemaIndex, SchemaView,
@@ -33,11 +34,14 @@ pub struct ScannedWireMessage {
 #[derive(Debug)]
 pub struct WireStoreReader {
     raw_message: Arc<Vec<u8>>,
+    /// Set for a render-only store, and then read in place of `raw_message`, which is empty.
+    render_only: Option<RetainedRecordReader>,
     _reservation: MemoryReservation,
 }
 
 #[path = "stream_splicer.rs"]
 mod splicer;
+pub(crate) use splicer::is_known_blob_index_field;
 pub use splicer::{WireMessageSplicer, rewrite_kiwi_blob_indices};
 
 #[path = "stream_compose.rs"]
@@ -658,7 +662,8 @@ impl WireStoreReader {
             return Self::open(schema, store, budget, limits);
         };
         Ok(Self {
-            raw_message: message.share(),
+            raw_message: Arc::default(),
+            render_only: Some(message.record_reader(budget)?),
             _reservation: budget.try_reserve(0)?,
         })
     }
@@ -682,6 +687,7 @@ impl WireStoreReader {
             }
             return Ok(Self {
                 raw_message: Arc::default(),
+                render_only: None,
                 _reservation: budget.try_reserve(0)?,
             });
         }
@@ -740,18 +746,35 @@ impl WireStoreReader {
         verify_wire_store_index(schema, store, &inflated, limits)?;
         Ok(Self {
             raw_message: Arc::new(inflated),
+            render_only: None,
             _reservation: out_res,
         })
     }
 
+    /// The whole message, where the store has one; render-only blocks are an error.
+    fn whole_message(&self) -> DesignResult<&[u8]> {
+        match &self.render_only {
+            Some(records) => records.message().whole().map(|message| message.as_slice()),
+            None => Ok(&self.raw_message),
+        }
+    }
+
+    /// The whole uncompressed message.
+    ///
+    /// # Panics
+    ///
+    /// On a reader of a render-only import that holds compressed blocks; [`Self::open`] never returns one.
     pub fn raw_bytes(&self) -> &[u8] {
-        &self.raw_message
+        match self.whole_message() {
+            Ok(bytes) => bytes,
+            Err(err) => unreachable!("raw_bytes of a render-only import: {err}"),
+        }
     }
     pub fn slice(&self, range: WireByteRange) -> DesignResult<&[u8]> {
         let r = range
             .as_range()
             .ok_or_else(|| codec("wire byte range overflow"))?;
-        self.raw_message.get(r).ok_or_else(|| {
+        self.whole_message()?.get(r).ok_or_else(|| {
             codec(format!(
                 "wire range {}..+{} out of bounds",
                 range.offset, range.len
@@ -790,7 +813,10 @@ impl WireStoreReader {
         usize::try_from(idx)
             .ok()
             .and_then(|i| store.blob_slices.get(i))
-            .map(|b| self.slice(b.payload_range))
+            .map(|b| match &self.render_only {
+                Some(records) => records.message().blob_payload(*b),
+                None => self.slice(b.payload_range),
+            })
             .transpose()
     }
     pub fn decode_node_slice(
@@ -800,13 +826,13 @@ impl WireStoreReader {
         budget: &RequestMemoryBudget,
         limits: &DesignLimits,
     ) -> DesignResult<(KiwiValue, MemoryReservation)> {
-        decode_message_exact_with_limits(
-            schema,
-            "NodeChange",
-            self.slice(slice.range)?,
-            budget,
-            limits,
-        )
+        let decode = |bytes: &[u8]| {
+            decode_message_exact_with_limits(schema, "NodeChange", bytes, budget, limits)
+        };
+        match &self.render_only {
+            Some(records) => records.with_record(slice.range, decode),
+            None => decode(self.slice(slice.range)?),
+        }
     }
     pub fn decode_primary_node_change(
         &self,

@@ -315,6 +315,24 @@ pub(super) fn paint_from_kiwi(
     }
 }
 
+/// Moves solid alpha into paint opacity; a token's alpha replaces `opacity` because the bake keeps both.
+pub(super) fn solid_wire_alpha(
+    color: ColorRgba,
+    opacity: f32,
+    has_token: bool,
+) -> (ColorRgba, f32) {
+    if color.a < 1.0 {
+        let alpha = if has_token {
+            color.a
+        } else {
+            opacity * color.a
+        };
+        (ColorRgba { a: 1.0, ..color }, alpha.clamp(0.0, 1.0))
+    } else {
+        (color, opacity)
+    }
+}
+
 pub(super) fn paint_to_kiwi(
     paint: &Paint,
     schema: &KiwiSchema,
@@ -367,7 +385,9 @@ pub(super) fn paint_to_kiwi(
     match &paint.kind {
         PaintKind::Solid { color, token_ref } => {
             map.insert("type".to_owned(), KiwiValue::enum_named("SOLID"));
-            map.insert("color".to_owned(), color_to_kiwi(*color));
+            let (color, opacity) = solid_wire_alpha(*color, paint.opacity, token_ref.is_some());
+            map.insert("color".to_owned(), color_to_kiwi(color));
+            map.insert("opacity".to_owned(), KiwiValue::Float(opacity));
             if let Some(tok) = token_ref
                 && let Some((vg, _)) = resolve_var_guid(tok)
             {
@@ -798,4 +818,31 @@ pub(super) fn export_node_fills_strokes_effects(
         nc.insert("effects".to_owned(), KiwiValue::Array(effs));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn solid_wire_alpha_rows() {
+        let rgba = |a| ColorRgba::new(0.1, 0.2, 0.3, a);
+        for (alpha, opacity, has_token, want_alpha, want_opacity) in [
+            (1.0, 0.5, false, 1.0, 0.5),
+            (1.0, 0.5, true, 1.0, 0.5),
+            (0.5, 0.5, false, 1.0, 0.25),
+            (0.5, 0.25, true, 1.0, 0.5),
+            (-0.5, 1.0, false, 1.0, 0.0),
+            (-0.5, 1.0, true, 1.0, 0.0),
+        ] {
+            assert_eq!(
+                solid_wire_alpha(rgba(alpha), opacity, has_token),
+                (rgba(want_alpha), want_opacity),
+                "alpha={alpha} opacity={opacity} has_token={has_token}"
+            );
+        }
+        let (color, opacity) = solid_wire_alpha(rgba(f32::NAN), 0.5, false);
+        assert!(color.a.is_nan());
+        assert_eq!(opacity, 0.5);
+    }
 }

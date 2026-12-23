@@ -1,7 +1,7 @@
 mod decorations;
 mod glyphs;
 
-pub(crate) use decorations::snap_baseline;
+pub(crate) use decorations::{decoration_metrics, snap_baseline};
 pub(crate) use glyphs::EmOutlines;
 
 use tiny_skia::{PathBuilder, Rect, Transform};

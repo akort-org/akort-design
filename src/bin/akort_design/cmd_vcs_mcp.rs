@@ -156,6 +156,7 @@ fn run_parity(cmd: &ParsedCmd) -> DesignResult<u8> {
         scale_override: cmd.opt_f32("--scale")?,
         backend,
         fail_fast: cmd.has("--fail-fast"),
+        keep_going: cmd.has("--keep-going"),
     };
 
     let report = if let Some(cfg) = op_cfg {

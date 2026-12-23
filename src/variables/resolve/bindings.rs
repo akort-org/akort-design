@@ -14,6 +14,7 @@ use crate::scene::tree::{
 };
 
 use super::overlay::{apply_mode_map, find_style, resolve_mode_id};
+use super::unresolved::UnresolvedRefs;
 use super::{DiagSink, ResolveCtx, ResolvedSharedStyle, paint_opacity_ignored_diagnostic};
 
 #[cfg(test)]
@@ -284,25 +285,38 @@ pub fn resolve_view_bindings(
     overlay: Option<&ThemeOverlay>,
 ) -> DesignResult<(ResolvedTokens, ResolvedBindings)> {
     let (tokens, bindings, _diagnostics) =
-        resolve_view_bindings_with_diagnostics(doc, instances, overlay)?;
+        resolve_view_bindings_inner(doc, instances, overlay, false)?;
     Ok((tokens, bindings))
 }
 
+/// Unlike [`resolve_view_bindings`], a `session:local` id that names nothing in `doc` keeps the value stored in the
+/// file and is reported once per code, as `UnresolvedVariableBinding` or `UnresolvedStyleReference`.
 pub fn resolve_view_bindings_with_diagnostics(
     doc: &AkDesignDocument,
     instances: &BTreeMap<OccurrenceId, ExpandedInstance>,
     overlay: Option<&ThemeOverlay>,
 ) -> DesignResult<(ResolvedTokens, ResolvedBindings, Vec<CapabilityDiagnostic>)> {
+    resolve_view_bindings_inner(doc, instances, overlay, true)
+}
+
+fn resolve_view_bindings_inner(
+    doc: &AkDesignDocument,
+    instances: &BTreeMap<OccurrenceId, ExpandedInstance>,
+    overlay: Option<&ThemeOverlay>,
+    allow_unresolved_guid: bool,
+) -> DesignResult<(ResolvedTokens, ResolvedBindings, Vec<CapabilityDiagnostic>)> {
     let ctx = ResolveCtx::new(doc, overlay)?;
     let global_modes = build_global_active_modes(doc, overlay)?;
     let parent_map = build_parent_map(doc);
     let mut diagnostics = Vec::new();
+    let mut unresolved = allow_unresolved_guid.then(UnresolvedRefs::default);
 
     let mut values = BTreeMap::new();
     {
         let mut sink = DiagSink {
             node_id: None,
             out: &mut diagnostics,
+            unresolved: None,
         };
         for (col_key, col) in &doc.collections {
             for var_name in col.variables.keys() {
@@ -327,6 +341,7 @@ pub fn resolve_view_bindings_with_diagnostics(
         let mut sink = DiagSink {
             node_id: Some(occ_id.as_str()),
             out: &mut diagnostics,
+            unresolved: unresolved.as_mut(),
         };
         let (props, style_snaps) = ctx.resolve_node_bindings_with_diag(
             &inst.effective_node,
@@ -346,7 +361,11 @@ pub fn resolve_view_bindings_with_diagnostics(
         instances,
         &node_values,
         &resolved_styles,
+        unresolved.as_ref(),
     ));
+    if let Some(refs) = &unresolved {
+        diagnostics.extend(refs.diagnostics());
+    }
 
     let mut resolved_tokens = ResolvedTokens {
         active_modes: global_modes,

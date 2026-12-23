@@ -98,6 +98,9 @@ pub struct ParityRunOptions {
     pub backend: RenderBackend,
     #[serde(default)]
     pub fail_fast: bool,
+    /// Reports a target that cannot be compared as failed instead of ending the run with its error.
+    #[serde(default)]
+    pub keep_going: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -315,7 +318,12 @@ impl<'a> ParityRunner<'a> {
         let mut results = Vec::with_capacity(selected.len());
         let mut start = 0;
         while let Some(first) = selected.get(start) {
-            let first_dims = self.check_inputs(first)?;
+            // With `keep_going` the first target is checked like the others, so it cannot end its group.
+            let first_dims = if opts.keep_going {
+                None
+            } else {
+                Some(self.check_inputs(first)?)
+            };
             let session = sessions.open_for(&selected[start..])?;
             let group = group_len(&selected[start..]);
             let workers = session.map_or(1, |_| render_workers(group));
@@ -323,15 +331,25 @@ impl<'a> ParityRunner<'a> {
                 &selected[start..start + group],
                 workers,
                 |index, target| {
-                    let expected_dims = match index {
-                        0 => first_dims,
-                        _ => self.check_inputs(target)?,
+                    let compare = || {
+                        let expected_dims = match first_dims {
+                            Some(dims) if index == 0 => dims,
+                            _ => self.check_inputs(target)?,
+                        };
+                        let report = match session {
+                            Some(session) => session.render_and_compare(target, opts.backend)?,
+                            None => {
+                                renderer.render_and_compare_with_backend(target, opts.backend)?
+                            }
+                        };
+                        finish_target(target, expected_dims, report)
                     };
-                    let report = match session {
-                        Some(session) => session.render_and_compare(target, opts.backend)?,
-                        None => renderer.render_and_compare_with_backend(target, opts.backend)?,
-                    };
-                    finish_target(target, expected_dims, report)
+                    match compare() {
+                        Err(err) if opts.keep_going && !ends_every_run(&err) => {
+                            Ok(failed_target(target, &err))
+                        }
+                        outcome => outcome,
+                    }
                 },
                 is_last,
             );
@@ -409,6 +427,27 @@ impl<'a> ParityRunner<'a> {
     }
 }
 
+/// Errors that say the run itself is unsound, not that one target is bad.
+fn ends_every_run(err: &DesignError) -> bool {
+    matches!(
+        err,
+        DesignError::Merge(_) | DesignError::Io(_) | DesignError::Internal(_)
+    )
+}
+
+fn failed_target(target: &ParityTarget, err: &DesignError) -> ParityTargetResult {
+    let report = ParityReport {
+        target_name: target.name.clone(),
+        passed: false,
+        diff: None,
+        compiled_fig_path: None,
+        compiled_fig_sha256: None,
+        diagnostics: Vec::new(),
+        backend_used: None,
+    };
+    target_result(target, report, vec![err.to_string()])
+}
+
 fn finish_target(
     target: &ParityTarget,
     expected_dims: Option<(u32, u32)>,
@@ -451,10 +490,18 @@ fn finish_target(
     let passed = report.passed && failure_reasons.is_empty();
     report.passed = passed;
 
-    Ok(ParityTargetResult {
+    Ok(target_result(target, report, failure_reasons))
+}
+
+fn target_result(
+    target: &ParityTarget,
+    report: ParityReport,
+    failure_reasons: Vec<String>,
+) -> ParityTargetResult {
+    ParityTargetResult {
         target_name: target.name.clone(),
         source: target.source.clone(),
-        passed,
+        passed: report.passed,
         max_diff_pct: target.max_diff_pct,
         color_threshold: target.color_threshold,
         min_ssim: target.min_ssim,
@@ -462,7 +509,7 @@ fn finish_target(
         scale: target.scale,
         report,
         failure_reasons,
-    })
+    }
 }
 
 pub fn run_parity(

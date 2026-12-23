@@ -140,10 +140,6 @@ impl DesignEngine {
             viewport: first.viewport.clone(),
             ..RenderRequest::default()
         };
-        self.tx.with_read_lock(|| {
-            let peeked = self.peek_manifest_under_fence()?;
-            self.collect_and_verify_workspace_digests(&peeked).map(drop)
-        })?;
         self.open_session(&first.source, nodes.as_deref(), &req, false, &|doc| {
             build_parity_overlay(doc, first.mode.as_deref(), first.theme.as_deref())
         })

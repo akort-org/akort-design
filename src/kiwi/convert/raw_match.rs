@@ -22,6 +22,7 @@ use super::utf::{
     stroke_join_from_wire, vector_from_kiwi,
 };
 use super::variables::import_variable_value;
+use super::wire_names::matches_wire_name;
 
 pub(crate) type MatchedStrokeGeometry = (Vec<(String, u32)>, MemoryReservation);
 
@@ -617,7 +618,7 @@ pub(super) fn collection_matches_raw_nc(col: &VariableCollection, raw_nc: &KiwiV
         .field("name")
         .and_then(KiwiValue::as_str)
         .unwrap_or("Variables");
-    if raw_name != col.name {
+    if !matches_wire_name(&col.name, raw_nc, raw_name) {
         return false;
     }
     let mut raw_modes: Vec<(usize, String, String)> = Vec::new();
@@ -695,8 +696,12 @@ pub(super) fn variable_matches_raw_nc(
     let raw_name = raw_nc
         .field("name")
         .and_then(KiwiValue::as_str)
-        .unwrap_or("variable")
-        .to_owned();
+        .unwrap_or("variable");
+    let name = if matches_wire_name(&var_def.name, raw_nc, raw_name) {
+        var_def.name.clone()
+    } else {
+        raw_name.to_owned()
+    };
     let var_type = match raw_nc
         .field("variableResolvedType")
         .and_then(KiwiValue::as_str)
@@ -733,7 +738,7 @@ pub(super) fn variable_matches_raw_nc(
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
     let mut projected = VariableDef {
-        name: raw_name,
+        name,
         var_type,
         values_by_mode,
         description,
@@ -765,11 +770,15 @@ pub(super) fn style_matches_raw_nc(
         "FILL" => SharedStyleKind::Paint,
         _ => return false,
     };
-    let name = raw_nc
+    let raw_name = raw_nc
         .field("name")
         .and_then(KiwiValue::as_str)
-        .unwrap_or("Style")
-        .to_owned();
+        .unwrap_or("Style");
+    let name = if matches_wire_name(&style.name, raw_nc, raw_name) {
+        style.name.clone()
+    } else {
+        raw_name.to_owned()
+    };
     let paints = if kind == SharedStyleKind::Text {
         Vec::new()
     } else {

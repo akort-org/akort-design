@@ -15,7 +15,7 @@ use super::derived_text::build_derived_text_from_shaped;
 
 use super::paints::{
     extract_raw_override_non_solid_paints, paint_from_kiwi, paint_to_kiwi,
-    remap_raw_paint_image_hash, text_color_paint, text_default_paints,
+    remap_raw_paint_image_hash, solid_wire_alpha, text_color_paint, text_default_paints,
 };
 use super::utf::{color_to_kiwi, utf8_offset_to_utf16, utf16_offset_to_utf8};
 use super::variables::make_variable_alias_data;
@@ -249,8 +249,15 @@ fn text_style_from_nc_with_mode(
             && (converted.opacity - 1.0).abs() <= 1e-6
             && converted.blend_mode == BlendMode::Normal;
         if (!plain_solid_fill_only || plain_solid)
-            && let PaintKind::Solid { color, token_ref } = converted.kind
+            && let PaintKind::Solid {
+                mut color,
+                token_ref,
+            } = converted.kind
         {
+            // `TextStyle` has no opacity, so its colour alpha carries the paint's.
+            if converted.opacity != 1.0 {
+                color.a = (color.a * converted.opacity).clamp(0.0, 1.0);
+            }
             style.color = Some(color);
             style.color_token = token_ref;
         }
@@ -620,14 +627,20 @@ pub(super) fn build_text_data_kiwi(
                 let orig_had_solid = preserved_paints.iter().any(|(is_solid, _)| *is_solid);
                 if orig_had_solid {
                     let mut updated_solid = false;
-                    for (is_solid, val) in preserved_paints {
+                    for (index, (is_solid, val)) in preserved_paints.iter().enumerate() {
                         if *is_solid && !updated_solid {
                             updated_solid = true;
                             let mut preserved_solid = val.clone();
                             if let Some(color) = span_color
                                 && let KiwiValue::Object(pm) = &mut preserved_solid
                             {
+                                let has_token = style.color_token.is_some();
+                                let (color, opacity) = solid_wire_alpha(color, 1.0, has_token);
                                 pm.insert("color".to_owned(), color_to_kiwi(color));
+                                // Token spans keep raw opacity: the bake replaces the folded alpha with the variable's own colour.
+                                if opacity < 1.0 || (index == 0 && !has_token) {
+                                    pm.insert("opacity".to_owned(), KiwiValue::Float(opacity));
+                                }
                                 if let Some(tok) = style.color_token.as_deref()
                                     && let Some((vg, _)) = resolve_var_guid(tok)
                                 {
@@ -850,7 +863,14 @@ pub(super) fn export_node_text_and_derived(
     if let Some(dt_val) = preserved_derived {
         nc.insert("derivedTextData".to_owned(), dt_val);
     } else if let Some(shaped) = compiled_geom.and_then(|g| g.derived_text.as_ref()) {
-        let dt_val = build_derived_text_from_shaped(text, shaped, font_faces, blobs)?;
+        let char_style_ids: Vec<u32> = nc
+            .get("textData")
+            .and_then(|td| td.field("characterStyleIDs"))
+            .and_then(KiwiValue::as_array)
+            .map(|ids| ids.iter().map(|id| id.as_u32().unwrap_or(0)).collect())
+            .unwrap_or_default();
+        let dt_val =
+            build_derived_text_from_shaped(text, &char_style_ids, shaped, font_faces, blobs)?;
         reserve_kiwi_entry("derivedTextData", &dt_val, budget, nc_res)?;
         nc.insert("derivedTextData".to_owned(), dt_val);
     }

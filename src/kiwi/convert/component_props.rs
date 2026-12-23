@@ -247,7 +247,11 @@ enum AssignValue {
     Swap(WireGuid),
 }
 
-fn parse_assign(e: &K, ctx: &NodeProjectionCtx<'_>) -> DesignResult<Option<(String, OV)>> {
+fn parse_assign(
+    e: &K,
+    instance: Option<WireGuid>,
+    ctx: &NodeProjectionCtx<'_>,
+) -> DesignResult<Option<(String, OV)>> {
     let Some(def) = e.field("defID").and_then(vguid) else {
         return Ok(None);
     };
@@ -274,7 +278,7 @@ fn parse_assign(e: &K, ctx: &NodeProjectionCtx<'_>) -> DesignResult<Option<(Stri
         Some(AssignValue::Plain(value)) => Some(value),
         Some(AssignValue::Swap(target)) => ctx
             .absent_refs
-            .swap_target(target, ctx.guid_to_node_id)?
+            .swap_target(target, instance, ctx.guid_to_node_id)?
             .map(OV::ComponentSwap),
         None => None,
     };
@@ -301,6 +305,7 @@ fn paint_bytes(p: &Paint) -> usize {
 
 struct OvSink<'a, 'c, 'b> {
     out: Vec<InstanceOverride>,
+    instance: Option<WireGuid>,
     ctx: &'a NodeProjectionCtx<'c>,
     b: &'b RequestMemoryBudget,
     res: &'b mut MemoryReservation,
@@ -327,7 +332,7 @@ impl OvSink<'_, '_, '_> {
     }
     fn assigns(&mut self, a: &[K], pfx: &str) -> DesignResult<()> {
         for e in a {
-            match parse_assign(e, self.ctx)? {
+            match parse_assign(e, self.instance, self.ctx)? {
                 Some((c, v)) if pfx.is_empty() => self.push(&format!("@prop:{c}"), v)?,
                 Some((c, v)) => self.push(&format!("{pfx}/@prop:{c}"), v)?,
                 None => charge(self.ctx)?,
@@ -346,6 +351,7 @@ pub(super) fn import_native_instance_overrides(
 ) -> DesignResult<Vec<InstanceOverride>> {
     let mut sink = OvSink {
         out: vec![],
+        instance: nc.field("guid").and_then(vguid),
         ctx,
         b,
         res,
@@ -395,7 +401,7 @@ pub(super) fn import_native_instance_overrides(
         let pts: Vec<_> = ids.iter().map(NodeId::as_str).collect();
         let tp = pts.join("/");
         if let Some(sg) = ov.field("overriddenSymbolID").and_then(vguid)
-            && let Some(id) = ctx.absent_refs.swap_target(sg, gn)?
+            && let Some(id) = ctx.absent_refs.swap_target(sg, sink.instance, gn)?
         {
             sink.push(&tp, OV::ComponentSwap(id))?;
         }

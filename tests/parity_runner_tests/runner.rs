@@ -522,3 +522,65 @@ fn runner_threads_backend_and_rejects_gpu_on_default_impl() {
     assert!(suite.passed);
     assert_eq!(auto_mock.recorded_calls(), vec!["backend-check".to_owned()]);
 }
+
+#[test]
+fn keep_going_still_ends_on_errors_of_the_run_itself() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fs = JailedFs::new(dir.path()).expect("init JailedFs");
+    fs.write_atomic("a.akdesign", b"design \"A\" version=1 {}\n")
+        .expect("write source");
+    fs.write_atomic("ref.png", &make_solid_png(8, 8, [10, 20, 30, 255]))
+        .expect("write ref.png");
+    let manifest = ParityManifest {
+        targets: ["first", "second", "third"]
+            .map(|name| make_target(name, "a.akdesign", "ref.png", 8, 8))
+            .to_vec(),
+    };
+    let run = |second, fail_fast| {
+        let mock = MockRenderer::new(vec![
+            (
+                "first",
+                Ok(mock_diff_report("first", true, 8, 8, 0, 1.0, None)),
+            ),
+            ("second", second),
+            (
+                "third",
+                Ok(mock_diff_report("third", true, 8, 8, 0, 1.0, None)),
+            ),
+        ]);
+        let opts = ParityRunOptions {
+            keep_going: true,
+            fail_fast,
+            ..Default::default()
+        };
+        (
+            run_parity(&fs, &mock, &manifest, &opts),
+            mock.recorded_calls(),
+        )
+    };
+
+    for err in [
+        DesignError::Merge("changed".to_owned()),
+        DesignError::Io(std::io::Error::other("disk")),
+        DesignError::Internal("bug".to_owned()),
+    ] {
+        let code = err.code();
+        let (outcome, calls) = run(Err(err), false);
+        assert_eq!(outcome.expect_err("the run must end").code(), code);
+        assert_eq!(calls, ["first", "second"]);
+    }
+
+    let wrong_size = || Ok(mock_diff_report("second", true, 4, 8, 0, 1.0, None));
+    for second in [Err(DesignError::Render("broken".to_owned())), wrong_size()] {
+        let (outcome, calls) = run(second, false);
+        let suite = outcome.expect("a report");
+        assert_eq!(calls, ["first", "second", "third"]);
+        assert_eq!((suite.passed_count, suite.failed_count), (2, 1));
+        assert!(suite.results[1].report.diff.is_none());
+        assert_eq!(suite.results[1].failure_reasons.len(), 1);
+    }
+
+    let (outcome, calls) = run(wrong_size(), true);
+    assert_eq!(outcome.expect("a report").total_targets, 2);
+    assert_eq!(calls, ["first", "second"]);
+}

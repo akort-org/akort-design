@@ -5,12 +5,13 @@ use sha2::{Digest, Sha256};
 
 use crate::error::DesignResult;
 use crate::ir::{
-    DerivedTextData, DerivedTextGlyph, FontFaceData, FontSpec, LineHeight, ShapedGlyphRun,
-    ShapedText, TextData, normalize_f32,
+    DerivedTextData, DerivedTextGlyph, FontFaceData, FontSpec, LineHeight, PositionedGlyph,
+    ShapedGlyphRun, ShapedText, TextData, TextDecoration, normalize_f32,
 };
 use crate::kiwi::schema_table::{KiwiFieldType, KiwiSchema, KiwiValue, encode_message_with_budget};
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
-use crate::raster::display_list::record_text::EmOutlines;
+use crate::raster::display_list::record_text::{EmOutlines, decoration_metrics, snap_baseline};
+use crate::raster::run_style_for_cluster;
 
 use super::blob_table::{BlobTable, push_budgeted_vec};
 use super::text::font_name_to_kiwi;
@@ -185,8 +186,100 @@ fn intern_glyph_outline(
     }
 }
 
+struct DecorationSegment {
+    style_id: u32,
+    decoration: TextDecoration,
+    x: f32,
+    right: f32,
+    y: f32,
+    h: f32,
+}
+
+#[derive(Default)]
+struct DecorationRects {
+    open: Option<DecorationSegment>,
+    by_style: BTreeMap<u32, Vec<KiwiValue>>,
+}
+
+impl DecorationRects {
+    fn push(
+        &mut self,
+        style_id: u32,
+        decoration: TextDecoration,
+        font_size: f32,
+        g: &PositionedGlyph,
+        is_space: bool,
+    ) {
+        let metrics = decoration_metrics(decoration, font_size).filter(|_| font_size > 0.0);
+        let Some((top, h)) = metrics else {
+            self.end_segment();
+            return;
+        };
+        let continues = self
+            .open
+            .as_ref()
+            .is_some_and(|s| s.style_id == style_id && s.decoration == decoration);
+        if !continues {
+            self.end_segment();
+        }
+        let segment = self.open.get_or_insert_with(|| DecorationSegment {
+            style_id,
+            decoration,
+            x: g.x,
+            right: f32::NEG_INFINITY,
+            y: snap_baseline(g.y) + top,
+            h,
+        });
+        segment.x = segment.x.min(g.x);
+        if !is_space {
+            segment.right = segment.right.max(g.x + g.x_advance);
+        }
+    }
+
+    fn end_segment(&mut self) {
+        let Some(s) = self.open.take() else {
+            return;
+        };
+        let w = s.right - s.x;
+        if w <= 0.0 {
+            return;
+        }
+        let rect = kv_map([
+            ("x", KiwiValue::Float(s.x)),
+            ("y", KiwiValue::Float(s.y)),
+            ("w", KiwiValue::Float(w)),
+            ("h", KiwiValue::Float(s.h)),
+        ]);
+        let rects = self.by_style.entry(s.style_id).or_default();
+        rects.push(KiwiValue::Object(rect));
+    }
+
+    fn into_kiwi(mut self) -> Option<KiwiValue> {
+        self.end_segment();
+        let decorations: Vec<KiwiValue> = self
+            .by_style
+            .into_iter()
+            .map(|(style_id, rects)| {
+                KiwiValue::Object(kv_map([
+                    ("rects", KiwiValue::Array(rects)),
+                    ("styleID", KiwiValue::Uint(style_id)),
+                ]))
+            })
+            .collect();
+        (!decorations.is_empty()).then_some(KiwiValue::Array(decorations))
+    }
+}
+
+fn is_whitespace_at(content: &str, cluster: usize) -> bool {
+    content
+        .get(cluster..)
+        .and_then(|rest| rest.chars().next())
+        .is_some_and(char::is_whitespace)
+}
+
 pub(super) fn build_derived_text_from_shaped(
     text: &TextData,
+    char_style_ids: &[u32],
     shaped: &ShapedText,
     font_faces: &BTreeMap<String, FontFaceData>,
     blobs: &mut BlobTable<'_>,
@@ -197,6 +290,7 @@ pub(super) fn build_derived_text_from_shaped(
     let (mut baselines, mut glyphs, mut derived_lines, mut font_meta) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut seen_fonts = BTreeSet::new();
+    let mut decorations = DecorationRects::default();
 
     // Group shaped runs by quantized line_y so multi-run lines share one Baseline.
     let mut line_groups: BTreeMap<i64, Vec<&ShapedGlyphRun>> = BTreeMap::new();
@@ -272,6 +366,16 @@ pub(super) fn build_derived_text_from_shaped(
                         i
                     }
                 };
+                let cluster = g.cluster as usize;
+                decorations.push(
+                    char_style_ids.get(u16_i).copied().unwrap_or(0),
+                    run_style_for_cluster(text, cluster)
+                        .unwrap_or(&text.default_style)
+                        .decoration,
+                    run.font_size,
+                    g,
+                    bidx.is_none() && is_whitespace_at(&text.content, cluster),
+                );
                 let mut gm = kv_map([
                     ("position", vector_to_kiwi(g.x, g.y)),
                     ("fontSize", KiwiValue::Float(run.font_size)),
@@ -285,6 +389,8 @@ pub(super) fn build_derived_text_from_shaped(
                 glyphs.push(KiwiValue::Object(gm));
             }
         }
+
+        decorations.end_segment();
 
         let fc = if first_c == u32::MAX { 0 } else { first_c };
         let lx = if line_x.is_finite() { line_x } else { 0.0 };
@@ -319,7 +425,7 @@ pub(super) fn build_derived_text_from_shaped(
         -1.0
     };
     let offsets = KiwiValue::Array(logical_offsets.into_iter().map(KiwiValue::Float).collect());
-    Ok(KiwiValue::Object(kv_map([
+    let mut derived = kv_map([
         ("layoutSize", layout_sz),
         ("baselines", KiwiValue::Array(baselines)),
         ("glyphs", KiwiValue::Array(glyphs)),
@@ -328,7 +434,11 @@ pub(super) fn build_derived_text_from_shaped(
         ("truncatedHeight", KiwiValue::Float(trunc_h)),
         ("logicalIndexToCharacterOffsetMap", offsets),
         ("derivedLines", KiwiValue::Array(derived_lines)),
-    ])))
+    ]);
+    if let Some(value) = decorations.into_kiwi() {
+        derived.insert("decorations".to_owned(), value);
+    }
+    Ok(KiwiValue::Object(derived))
 }
 
 #[cfg(test)]

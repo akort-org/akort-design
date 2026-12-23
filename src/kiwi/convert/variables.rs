@@ -25,6 +25,7 @@ use super::utf::{
     color_from_kiwi, color_to_kiwi, emit_plugin_and_shared_data, fractional_position,
     guid_from_kiwi, guid_to_kiwi, matrix_to_kiwi,
 };
+use super::wire_names::wire_name;
 
 pub(super) fn variable_field_to_ir(vf: &str) -> String {
     match vf {
@@ -541,8 +542,13 @@ pub(super) fn emit_internal_canvas_resources(
             splice_all_records_for_guid(&p.wire_store, cg, pending)?;
             emitted_guids.insert(cg);
         } else {
-            let mut c_nc =
-                new_resource_nc(cg, ic_guid, internal_idx, "VARIABLE_SET", col.name.clone());
+            let mut c_nc = new_resource_nc(
+                cg,
+                ic_guid,
+                internal_idx,
+                "VARIABLE_SET",
+                wire_name(&col.name, cg).to_owned(),
+            );
             internal_idx += 1;
 
             // Always place col.default_mode first; order remaining modes by preserved.mode_order when present.
@@ -615,7 +621,13 @@ pub(super) fn emit_internal_canvas_resources(
                 emitted_guids.insert(vg);
                 continue;
             }
-            let mut v_nc = new_resource_nc(vg, cg, vidx, "VARIABLE", var_def.name.clone());
+            let mut v_nc = new_resource_nc(
+                vg,
+                cg,
+                vidx,
+                "VARIABLE",
+                wire_name(&var_def.name, vg).to_owned(),
+            );
             if let Some(desc) = &var_def.description {
                 v_nc.insert("description".to_owned(), KiwiValue::String(desc.clone()));
             }
@@ -688,7 +700,13 @@ pub(super) fn emit_internal_canvas_resources(
             SharedStyleKind::Effect => ("RECTANGLE", "EFFECT"),
             SharedStyleKind::Grid => ("FRAME", "GRID"),
         };
-        let mut s_nc = new_resource_nc(sg, ic_guid, internal_idx, node_type, style.name.clone());
+        let mut s_nc = new_resource_nc(
+            sg,
+            ic_guid,
+            internal_idx,
+            node_type,
+            wire_name(&style.name, sg).to_owned(),
+        );
         internal_idx += 1;
         s_nc.insert("styleType".to_owned(), KiwiValue::enum_named(style_type));
         s_nc.insert("internalOnly".to_owned(), KiwiValue::Bool(true));

@@ -283,7 +283,7 @@ const SPECS: &[SpecRow] = &[
         1,
         "[manifest]",
         "--manifest --engine --target --scale --max-diff-pct --threshold --color-threshold=--threshold --min-ssim --ignore-aa --openpencil-bin --font-dir --font-policy --timeout-secs --backend",
-        "--fail-fast --no-ignore-aa",
+        "--fail-fast --keep-going --no-ignore-aa",
     ),
     ("vcs textconv", "", false, 1, 1, "<path>", "", ""),
     (
@@ -636,7 +636,7 @@ With --json, `nodes` lists one `result` or `error` per node, in the order given.
             "Usage: akort-design diff <base> <head> [--node ID] [--visual] [--backend <auto|cpu|gpu>] [--threshold N] [--ignore-aa BOOL|--no-ignore-aa] [-f|--format json|markdown|ansi]\n"
         }
         Some("parity") => {
-            "Usage: akort-design parity [manifest] [--engine rust|openpencil] [--backend <auto|cpu|gpu>] [--target NAME] [--scale N] [--max-diff-pct N] [--min-ssim N] [--fail-fast]\n"
+            "Usage: akort-design parity [manifest] [--engine rust|openpencil] [--backend <auto|cpu|gpu>] [--target NAME] [--scale N] [--max-diff-pct N] [--min-ssim N] [--fail-fast] [--keep-going]\n"
         }
         Some(t) if t.starts_with("vcs") => {
             "Usage: akort-design vcs <textconv|merge|recover|install-git-drivers> [options]\n"

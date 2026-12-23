@@ -1,4 +1,9 @@
 pub mod compress;
+#[allow(
+    dead_code,
+    reason = "wave 2 lane B4 connects the scoped import and removes this"
+)]
+pub(crate) mod stream_read;
 pub mod zip;
 pub(crate) mod zip_dir;
 pub mod zstd_preflight;
@@ -349,11 +354,20 @@ pub fn is_zip_archive(bytes: &[u8]) -> bool {
     bytes.len() >= 4 && bytes[..4] == ZIP_LOCAL_HEADER_MAGIC
 }
 
-pub fn decode_fig_container_with_limits(
-    bytes: &[u8],
-    budget: &RequestMemoryBudget,
+/// The chunks of a container, still compressed; `extra` holds the later ones with their length prefixes.
+struct ContainerChunks<'a> {
+    kind: FigContainerKind,
+    version: u32,
+    schema: &'a [u8],
+    data: &'a [u8],
+    extra: &'a [u8],
+    chunk_count: usize,
+}
+
+fn split_container_chunks<'a>(
+    bytes: &'a [u8],
     limits: &DesignLimits,
-) -> DesignResult<(FigContainer, MemoryReservation)> {
+) -> DesignResult<ContainerChunks<'a>> {
     if bytes.len() > limits.max_fig_input_bytes {
         return Err(DesignError::LimitExceeded {
             limit: "MAX_FIG_INPUT_BYTES",
@@ -405,10 +419,29 @@ pub fn decode_fig_container_with_limits(
             "fig-kiwi container requires at least 2 chunks, found {chunk_count}"
         )));
     };
-    let (schema_chunk, data_chunk) = (
-        &bytes[schema_start..schema_end],
-        &bytes[data_start..data_end],
-    );
+    Ok(ContainerChunks {
+        kind,
+        version,
+        schema: &bytes[schema_start..schema_end],
+        data: &bytes[data_start..data_end],
+        extra: &bytes[extra_offset..],
+        chunk_count,
+    })
+}
+
+pub fn decode_fig_container_with_limits(
+    bytes: &[u8],
+    budget: &RequestMemoryBudget,
+    limits: &DesignLimits,
+) -> DesignResult<(FigContainer, MemoryReservation)> {
+    let ContainerChunks {
+        kind,
+        version,
+        schema: schema_chunk,
+        data: data_chunk,
+        extra,
+        chunk_count,
+    } = split_container_chunks(bytes, limits)?;
     let mut reservation = budget.try_reserve(0)?;
     let schema_deflated = clone_slice_budgeted(schema_chunk, budget, &mut reservation)?;
     let schema_raw = decompress_raw_deflate_into_reservation(
@@ -450,18 +483,18 @@ pub fn decode_fig_container_with_limits(
             reserve_additional(budget, &mut reservation, extra_hdr)?;
         }
     }
-    let mut cursor = extra_offset;
-    while cursor < bytes.len() {
+    let mut cursor = 0_usize;
+    while cursor < extra.len() {
         let len = u32::from_le_bytes([
-            bytes[cursor],
-            bytes[cursor + 1],
-            bytes[cursor + 2],
-            bytes[cursor + 3],
+            extra[cursor],
+            extra[cursor + 1],
+            extra[cursor + 2],
+            extra[cursor + 3],
         ]) as usize;
         cursor += 4;
         let end = cursor + len;
         extra_chunks.push(clone_slice_budgeted(
-            &bytes[cursor..end],
+            &extra[cursor..end],
             budget,
             &mut reservation,
         )?);

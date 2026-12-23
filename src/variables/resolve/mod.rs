@@ -1,6 +1,7 @@
 mod bindings;
 mod overlay;
 mod report;
+mod unresolved;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -34,6 +35,7 @@ pub use report::{
 use self::overlay::{
     find_style, lookup_mode_value, parse_token_ref_target, value_matches_type, value_type_name,
 };
+use self::unresolved::UnresolvedRefs;
 
 pub const MAX_ALIAS_HOPS: usize = 64;
 
@@ -85,6 +87,22 @@ impl BoundPaintSlot {
 pub(super) struct DiagSink<'a> {
     pub(super) node_id: Option<&'a str>,
     pub(super) out: &'a mut Vec<CapabilityDiagnostic>,
+    /// Collects dangling GUID references, which then keep their stored value; `None` rejects them.
+    pub(super) unresolved: Option<&'a mut UnresolvedRefs>,
+}
+
+impl DiagSink<'_> {
+    fn keeps_stored_token(&mut self, doc: &AkDesignDocument, raw_ref: &str) -> bool {
+        self.unresolved
+            .as_deref_mut()
+            .is_some_and(|refs| refs.record_token(doc, raw_ref))
+    }
+
+    fn skips_missing_style(&mut self, style_ref: &str) -> bool {
+        self.unresolved
+            .as_deref_mut()
+            .is_some_and(|refs| refs.record_missing_style(style_ref))
+    }
 }
 
 pub(super) struct ResolveCtx<'a> {
@@ -253,15 +271,35 @@ impl<'a> ResolveCtx<'a> {
         Ok((format!("{col_key}.{var_name}"), value))
     }
 
+    /// `None` when `diag` lets the dangling `raw_ref` keep the value stored beside it.
+    fn resolve_token_or_stored(
+        &self,
+        raw_ref: &str,
+        active_modes: &BTreeMap<String, String>,
+        mut diag: Option<&mut DiagSink<'_>>,
+    ) -> DesignResult<Option<(String, VariableValue)>> {
+        if let Some(sink) = diag.as_deref_mut()
+            && sink.keeps_stored_token(self.doc, raw_ref)
+        {
+            return Ok(None);
+        }
+        self.resolve_token_ref_str_with_diag(raw_ref, active_modes, diag)
+            .map(Some)
+    }
+
+    /// `None` under the same condition as [`Self::resolve_token_or_stored`].
     fn resolve_color_ref(
         &self,
         raw_ref: &str,
         active_modes: &BTreeMap<String, String>,
         diag: Option<&mut DiagSink<'_>>,
-    ) -> DesignResult<(String, ColorRgba)> {
-        let (canonical, val) = self.resolve_token_ref_str_with_diag(raw_ref, active_modes, diag)?;
+    ) -> DesignResult<Option<(String, ColorRgba)>> {
+        let Some((canonical, val)) = self.resolve_token_or_stored(raw_ref, active_modes, diag)?
+        else {
+            return Ok(None);
+        };
         match val {
-            VariableValue::Color(c) => Ok((canonical, c)),
+            VariableValue::Color(c) => Ok(Some((canonical, c))),
             other => Err(DesignError::Validation(format!(
                 "token `{canonical}` must resolve to Color, got {}",
                 value_type_name(&other)
@@ -331,6 +369,7 @@ impl<'a> ResolveCtx<'a> {
         Ok(resolved)
     }
 
+    /// The returned paint keeps a `token_ref` only where that token supplied the colour.
     fn resolve_paint(
         &self,
         paint: &Paint,
@@ -341,27 +380,34 @@ impl<'a> ResolveCtx<'a> {
     ) -> DesignResult<Paint> {
         let mut out = paint.clone();
         match &mut out.kind {
-            PaintKind::Solid {
-                color,
-                token_ref: Some(ref_str),
-            } => {
-                let (canonical, resolved_color) =
-                    self.resolve_color_ref(ref_str, active_modes, diag)?;
-                *color = resolved_color;
-                used_tokens.insert(canonical.clone());
-                style_tokens.insert(canonical, VariableValue::Color(resolved_color));
+            PaintKind::Solid { color, token_ref } => {
+                if let Some(ref_str) = token_ref.as_deref() {
+                    if let Some((canonical, resolved_color)) =
+                        self.resolve_color_ref(ref_str, active_modes, diag)?
+                    {
+                        *color = resolved_color;
+                        used_tokens.insert(canonical.clone());
+                        style_tokens.insert(canonical, VariableValue::Color(resolved_color));
+                    } else {
+                        *token_ref = None;
+                    }
+                }
             }
             PaintKind::GradientLinear { stops, .. }
             | PaintKind::GradientRadial { stops, .. }
             | PaintKind::GradientAngular { stops, .. }
             | PaintKind::GradientDiamond { stops, .. } => {
                 for stop in stops {
-                    if let Some(ref_str) = &stop.token_ref {
-                        let (canonical, resolved_color) =
-                            self.resolve_color_ref(ref_str, active_modes, diag.as_deref_mut())?;
-                        stop.color = resolved_color;
-                        used_tokens.insert(canonical.clone());
-                        style_tokens.insert(canonical, VariableValue::Color(resolved_color));
+                    if let Some(ref_str) = stop.token_ref.as_deref() {
+                        if let Some((canonical, resolved_color)) =
+                            self.resolve_color_ref(ref_str, active_modes, diag.as_deref_mut())?
+                        {
+                            stop.color = resolved_color;
+                            used_tokens.insert(canonical.clone());
+                            style_tokens.insert(canonical, VariableValue::Color(resolved_color));
+                        } else {
+                            stop.token_ref = None;
+                        }
                     }
                 }
             }
@@ -380,9 +426,10 @@ impl<'a> ResolveCtx<'a> {
         diag: Option<&mut DiagSink<'_>>,
     ) -> DesignResult<TextStyle> {
         let mut out = ts.clone();
-        if let Some(ref_str) = &out.color_token {
-            let (canonical, resolved_color) =
-                self.resolve_color_ref(ref_str, active_modes, diag)?;
+        if let Some(ref_str) = &out.color_token
+            && let Some((canonical, resolved_color)) =
+                self.resolve_color_ref(ref_str, active_modes, diag)?
+        {
             out.color = Some(resolved_color);
             used_tokens.insert(canonical.clone());
             style_tokens.insert(canonical, VariableValue::Color(resolved_color));
@@ -419,10 +466,12 @@ impl<'a> ResolveCtx<'a> {
         let mut style_snapshots = BTreeMap::new();
 
         for (field, token_ref) in &node.variable_bindings.fields {
-            let (canonical, val) =
-                self.resolve_token_ref_str_with_diag(token_ref, node_modes, diag.as_deref_mut())?;
-            used_tokens.insert(canonical);
-            props.insert(field.clone(), val);
+            if let Some((canonical, val)) =
+                self.resolve_token_or_stored(token_ref, node_modes, diag.as_deref_mut())?
+            {
+                used_tokens.insert(canonical);
+                props.insert(field.clone(), val);
+            }
         }
 
         for (i, paint) in node.fills.iter().enumerate() {
@@ -448,18 +497,20 @@ impl<'a> ResolveCtx<'a> {
         }
 
         if let Some(text) = &node.text {
-            if let Some(ref_str) = &text.default_style.color_token {
-                let (canonical, color) =
-                    self.resolve_color_ref(ref_str, node_modes, diag.as_deref_mut())?;
+            if let Some(ref_str) = &text.default_style.color_token
+                && let Some((canonical, color)) =
+                    self.resolve_color_ref(ref_str, node_modes, diag.as_deref_mut())?
+            {
                 used_tokens.insert(canonical);
                 props
                     .entry("text.color".to_owned())
                     .or_insert(VariableValue::Color(color));
             }
             for (i, run) in text.runs.iter().enumerate() {
-                if let Some(ref_str) = &run.style.color_token {
-                    let (canonical, color) =
-                        self.resolve_color_ref(ref_str, node_modes, diag.as_deref_mut())?;
+                if let Some(ref_str) = &run.style.color_token
+                    && let Some((canonical, color)) =
+                        self.resolve_color_ref(ref_str, node_modes, diag.as_deref_mut())?
+                {
                     used_tokens.insert(canonical);
                     props
                         .entry(format!("text.runs[{i}].color"))
@@ -469,12 +520,17 @@ impl<'a> ResolveCtx<'a> {
         }
 
         for (slot_key, style_ref) in &node.style_refs {
-            let (style_key, style) = find_style(self.doc, style_ref).ok_or_else(|| {
-                DesignError::Validation(format!(
+            let Some((style_key, style)) = find_style(self.doc, style_ref) else {
+                if let Some(sink) = diag.as_deref_mut()
+                    && sink.skips_missing_style(style_ref)
+                {
+                    continue;
+                }
+                return Err(DesignError::Validation(format!(
                     "node `{}` references unknown style `{style_ref}`",
                     node.id
-                ))
-            })?;
+                )));
+            };
             used_styles.insert(style_key.to_owned());
             let (resolved_style, style_tokens) = self.resolve_style_with_tokens(
                 style_key,
@@ -519,20 +575,24 @@ impl<'a> ResolveCtx<'a> {
                 token_ref: Some(ref_str),
                 ..
             } => {
-                let (canonical, color) = self.resolve_color_ref(ref_str, node_modes, diag)?;
-                used_tokens.insert(canonical);
-                props
-                    .entry(format!("{prefix}.color"))
-                    .or_insert(VariableValue::Color(color));
+                if let Some((canonical, color)) =
+                    self.resolve_color_ref(ref_str, node_modes, diag)?
+                {
+                    used_tokens.insert(canonical);
+                    props
+                        .entry(format!("{prefix}.color"))
+                        .or_insert(VariableValue::Color(color));
+                }
             }
             PaintKind::GradientLinear { stops, .. }
             | PaintKind::GradientRadial { stops, .. }
             | PaintKind::GradientAngular { stops, .. }
             | PaintKind::GradientDiamond { stops, .. } => {
                 for (j, stop) in stops.iter().enumerate() {
-                    if let Some(ref_str) = &stop.token_ref {
-                        let (canonical, color) =
-                            self.resolve_color_ref(ref_str, node_modes, diag.as_deref_mut())?;
+                    if let Some(ref_str) = &stop.token_ref
+                        && let Some((canonical, color)) =
+                            self.resolve_color_ref(ref_str, node_modes, diag.as_deref_mut())?
+                    {
                         used_tokens.insert(canonical);
                         props
                             .entry(format!("{prefix}.stops[{j}].color"))
@@ -589,13 +649,14 @@ fn visit_ignored_opacity<T>(
     paint_of: impl Fn(&T) -> &Paint,
     is_stroke: bool,
     values: Option<&BTreeMap<String, VariableValue>>,
+    unresolved: Option<&UnresolvedRefs>,
     mut note: impl FnMut(usize),
 ) {
     let mut has_untokened = false;
     for (index, item) in items.iter().enumerate() {
         let paint = paint_of(item);
         if has_ignored_opacity(paint) {
-            if has_token(paint) {
+            if has_token(paint) && unresolved.is_none_or(|refs| !refs.keeps_stored_paint(paint)) {
                 note(index);
             } else {
                 has_untokened = true;
@@ -646,6 +707,7 @@ pub(super) fn paint_opacity_ignored_diagnostic(
     instances: &BTreeMap<OccurrenceId, ExpandedInstance>,
     node_values: &BTreeMap<OccurrenceId, BTreeMap<String, VariableValue>>,
     resolved_styles: &BTreeMap<OccurrenceId, BTreeMap<String, ResolvedStyleSnapshot>>,
+    unresolved: Option<&UnresolvedRefs>,
 ) -> Option<CapabilityDiagnostic> {
     let mut ignored: BTreeSet<(&NodeId, bool, usize)> = BTreeSet::new();
     for (occ_id, inst) in instances {
@@ -659,19 +721,34 @@ pub(super) fn paint_opacity_ignored_diagnostic(
         let fills = styles
             .and_then(style_fill_paints)
             .unwrap_or(node.fills.as_slice());
-        visit_ignored_opacity(fills, |paint| paint, false, values, &mut note_fill);
+        visit_ignored_opacity(
+            fills,
+            |paint| paint,
+            false,
+            values,
+            unresolved,
+            &mut note_fill,
+        );
         let mut note_stroke = |index| {
             ignored.insert((source, true, index));
         };
         match styles.and_then(style_stroke_paints) {
             Some(paints) => {
-                visit_ignored_opacity(paints, |paint| paint, true, values, &mut note_stroke);
+                visit_ignored_opacity(
+                    paints,
+                    |paint| paint,
+                    true,
+                    values,
+                    unresolved,
+                    &mut note_stroke,
+                );
             }
             None => visit_ignored_opacity(
                 &node.strokes,
                 |stroke| &stroke.paint,
                 true,
                 values,
+                unresolved,
                 &mut note_stroke,
             ),
         }

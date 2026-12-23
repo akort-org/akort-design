@@ -1,12 +1,12 @@
 use tiny_skia::{FilterQuality, Mask, Pixmap, PixmapPaint, PremultipliedColorU8, Transform};
 
 use crate::error::DesignResult;
-use crate::ir::{BlendMode, ColorRgba, Transform2D};
+use crate::ir::{BlendMode, CapabilityDiagnostic, ColorRgba, Transform2D};
 
 use super::exact::tent::{TentCaster, TentKind, TentShadow};
 use super::paint;
 
-/// Skew, and difference between two scales, relative to the scale; the GPU backend allows the same.
+/// Skew, and difference between two scales, relative to the scale; twice what the recorder leaves in the transform of an upright node.
 const UPRIGHT_SLACK: f64 = 2e-6;
 
 pub(super) fn tint_alpha_mask_into_pixmap(mask: &Mask, color: ColorRgba, out: &mut Pixmap) {
@@ -102,6 +102,17 @@ pub(super) struct CanvasScale {
 
 /// The closed form (`None` if it draws nothing) and the box it can reach, in canvas texels.
 type Tent = (Option<TentShadow>, [f64; 4]);
+
+/// Reports a shadow that [`tent_shadow`] refused.
+pub(super) fn tent_fallback_diagnostic(reason: &str) -> CapabilityDiagnostic {
+    CapabilityDiagnostic {
+        code: "TentShadowFallback".to_owned(),
+        node_id: None,
+        message: format!(
+            "a shadow recorded as a rounded rect is blurred from its path instead: {reason}"
+        ),
+    }
+}
 
 /// The inner `Err` says why this shadow has no closed form.
 pub(super) fn tent_shadow(

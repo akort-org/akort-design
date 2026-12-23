@@ -3,12 +3,12 @@ use std::sync::Arc;
 use tiny_skia::{FillRule, Paint as SkiaPaint, PathStroker, Pixmap, Shader, Transform};
 
 use crate::error::DesignResult;
-use crate::ir::{BlendMode, CapabilityDiagnostic, GradientStop, StrokeAlign, Transform2D};
+use crate::ir::{BlendMode, GradientStop, StrokeAlign, Transform2D};
 use crate::raster::display_list::{
     BooleanId, DisplayList, EffectSource, ExpandedStroke, PaintCmd, PathData, ResolvedPaint,
     StrokeAlignClip, StrokeSpec, build_skia_stroke_from_spec, expand_stroke_path_for_scale,
 };
-use crate::raster::effects::RoundRectCaster;
+use crate::raster::effects::{RoundRectCaster, tent_fallback_diagnostic};
 use crate::raster::exact::tent::TentKind;
 use crate::raster::geometry::build_boolean_paint_rect_path;
 use crate::raster::masks::intersect_mask_in_place;
@@ -658,14 +658,7 @@ impl CpuTinySkiaBackend<'_> {
                 Ok(true)
             }
             Err(reason) => {
-                let diagnostic = CapabilityDiagnostic {
-                    code: "TentShadowFallback".to_owned(),
-                    node_id: None,
-                    message: format!(
-                        "a shadow recorded as a rounded rect is blurred from its path instead: {reason}"
-                    ),
-                };
-                push_diagnostic_dedup_into(&mut self.diagnostics, diagnostic);
+                push_diagnostic_dedup_into(&mut self.diagnostics, tent_fallback_diagnostic(reason));
                 Ok(false)
             }
         }

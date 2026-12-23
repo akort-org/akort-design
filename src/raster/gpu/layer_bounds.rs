@@ -11,7 +11,7 @@ use crate::raster::display_list::{
     BgBlurSpec, BooleanExpr, BooleanId, DisplayList, EffectSource, PaintCmd, PathData, PathId,
     PathVerb, StrokeSpec,
 };
-use crate::raster::effects::{clamp_effect_sigma, scaled_effect_i64};
+use crate::raster::effects::{clamp_effect_sigma, scaled_effect_i64, tent_reach_px};
 use crate::raster::halo::BACKDROP_FILL_RADIUS;
 
 /// Eight f32 rounding errors, relative to the largest term of a mapped coordinate.
@@ -679,8 +679,8 @@ impl<'d> Scene<'d> {
         };
         // The closed form starts from its own rect, spread included, and no kernel limit cuts its radius.
         let caster = Extent::mapped(transform, rect.map(f64::from));
-        let radius = f64::from(radius.max(0.0)) * f64::from(self.eff_scale);
-        masked.union(moved(caster).grown(self.px(radius + REGION_PAD_PX)))
+        let reach = tent_reach_px(radius, self.eff_scale) + REGION_PAD_PX;
+        masked.union(moved(caster).grown(self.px(reach)))
     }
 
     /// Scene vector that the viewport turns into this pixel offset.

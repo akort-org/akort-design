@@ -8,6 +8,7 @@ use super::super::accounting_tests::{FRAME, Rig, charged};
 use super::super::blur::run_exact_or_pyramid_blur;
 use super::super::draw_drop_shadow;
 use super::*;
+use crate::ir::{BlendMode, Transform2D};
 use crate::limits::RequestMemoryBudget;
 use crate::raster::display_list::{DisplayListBuilder, PathFillRule, PathId};
 
@@ -102,32 +103,29 @@ fn a_large_blur_is_exact_only_while_a_quarter_of_the_cap_stays_free() {
 }
 
 #[test]
-fn a_transform_is_split_into_axes_without_rounding() {
-    let viewport = Transform2D {
-        m00: 2.0,
-        m02: -8191.75,
-        m11: 2.0,
-        m12: 0.1,
-        ..Transform2D::identity()
+fn a_half_turn_that_f32_leaves_slightly_skewed_keeps_the_closed_form() {
+    let caster = |m01: f32| RoundRectCaster {
+        rect: RECT,
+        radius: 2.0,
+        transform: Transform2D {
+            m00: -1.0,
+            m01,
+            m02: 40.0,
+            m10: -m01,
+            m11: -1.0,
+            m12: 36.0,
+        },
     };
-    let scene = Transform2D {
-        m00: -1.0,
-        m02: 4095.123,
-        m11: 1.5,
-        m12: 0.3,
-        ..Transform2D::identity()
+    let scale = CanvasScale {
+        viewport: transform2d_to_skia(Transform2D::identity()),
+        shift: [0.0; 2],
+        eff_scale: 1.0,
     };
-    let [x, y] = axes(viewport, scene).unwrap();
-    assert_eq!((x.scale, y.scale), (-2.0, 3.0));
-    assert_eq!(x.shift, 2.0 * f64::from(4095.123_f32) - 8191.75);
-    assert_eq!(y.shift, 2.0 * f64::from(0.3_f32) + f64::from(0.1_f32));
-    // A mirrored span still runs upwards.
-    let at = |v: f64| v * -2.0 + x.shift;
-    assert_eq!(x.span(1.0, 4.0), Some([at(4.0), at(1.0)]));
-    assert_eq!(x.span(4.0, 4.0), None);
-    assert_eq!(x.span(5.0, 4.0), None);
-    let skewed = |m01| axes(viewport, Transform2D { m01, ..scene });
-    // What a half turn leaves in f32.
-    assert!(skewed(8.7e-8).is_some());
-    assert!(skewed(1e-3).is_none());
+    let tent = |m01| {
+        let kind = TentKind::Drop;
+        tent_shadow(kind, caster(m01), scale, [2.0, 3.0], 5.0, BlendMode::Normal).unwrap()
+    };
+    let (_, reached) = tent(8.7e-8).unwrap();
+    assert_eq!(reached, [7.0, 8.0, 35.0, 34.0]);
+    assert!(tent(1e-3).is_err());
 }

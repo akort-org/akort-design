@@ -21,6 +21,8 @@ pub(super) const MIN_SIGMA: f32 = 0.05;
 /// Reach at which the CPU truncates every Gaussian kernel.
 const MAX_KERNEL_RADIUS: u32 = 256;
 const MAX_PYRAMID_LEVELS: f32 = 4.0;
+/// Part of the texel cap, 2 G of the default one, that an exact large blur leaves to the rest of the frame.
+const RESERVED_WORK_SHARE: u64 = 4;
 
 /// Kernel reach in pixels, rounded in f64 like the CPU's paddings and its pass-through kernel.
 pub(in crate::raster::gpu) fn blur_reach(sigma: f32) -> u32 {
@@ -119,7 +121,8 @@ pub(super) fn blur_around(
     let size = size_of_texture(&source);
     let radius = (sigma * 3.0).ceil().min(MAX_KERNEL_RADIUS as f32) as u32;
     let work = &session.work;
-    let left = work.max_texel_ops().saturating_sub(work.texel_ops());
+    let usable = work.max_texel_ops() - work.max_texel_ops() / RESERVED_WORK_SHARE;
+    let left = usable.saturating_sub(work.texel_ops());
     let areas = exact_blur_areas(size, radius, unseen);
     let [horizontal, vertical] = areas
         .each_ref()
@@ -136,7 +139,7 @@ pub(super) fn blur_around(
     let reason = if forced {
         "would use up the GPU work cap of the 2x frame"
     } else {
-        "exceeds the remaining GPU work cap"
+        "exceeds what the GPU work cap leaves for large blurs"
     };
     let diagnostic = CapabilityDiagnostic {
         code: "GpuBlurApproximation".to_owned(),

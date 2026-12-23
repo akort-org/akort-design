@@ -28,7 +28,7 @@ use crate::traits::AssetLookup;
 const MIB: usize = 1024 * 1024;
 const RGBA8: PoolTextureFormat = PoolTextureFormat::Rgba8Unorm;
 const RULE: PathFillRule = PathFillRule::NonZero;
-const FRAME: [u32; 2] = [48, 40];
+pub(super) const FRAME: [u32; 2] = [48, 40];
 const REGION: Region = Region {
     min: [5, 4],
     max: [15, 10],
@@ -44,17 +44,17 @@ impl AssetLookup for NoAssets {
     }
 }
 
-struct Rig {
-    ctx: GpuContext,
+pub(super) struct Rig {
+    pub(super) ctx: GpuContext,
     pipes: GpuPipelines,
     pool: TexturePool,
     images: GpuImageCache,
     budget: RequestMemoryBudget,
-    diagnostics: Vec<CapabilityDiagnostic>,
+    pub(super) diagnostics: Vec<CapabilityDiagnostic>,
 }
 
 impl Rig {
-    fn new(test: &str) -> Option<Self> {
+    pub(super) fn new(test: &str) -> Option<Self> {
         let ctx = gpu_or_skip(test)?;
         Some(Self {
             pipes: GpuPipelines::new(&ctx.device),
@@ -67,7 +67,7 @@ impl Rig {
     }
 
     /// A session with the default work caps and no open frame.
-    fn session(&mut self) -> GpuReplaySession<'_> {
+    pub(super) fn session(&mut self) -> GpuReplaySession<'_> {
         GpuReplaySession::new(GpuReplayInputs {
             ctx: &self.ctx,
             pipes: &self.pipes,
@@ -90,7 +90,7 @@ fn work(session: &GpuReplaySession<'_>) -> (u64, u64) {
 }
 
 /// Draws and texels that `run` charges.
-fn charged(
+pub(super) fn charged(
     session: &mut GpuReplaySession<'_>,
     run: impl FnOnce(&mut GpuReplaySession<'_>),
 ) -> (u64, u64) {

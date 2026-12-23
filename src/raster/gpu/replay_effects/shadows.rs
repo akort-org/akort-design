@@ -11,11 +11,13 @@ use super::passes::{
     HoleSpread, Region, composite_pass, inner_shadow_region, inverted_mask, region_uniform,
     spread_mask, spread_mask_in, texel_count, view_of,
 };
+use super::tent::draw_tent_shadow;
 use super::{RGBA8, Shadow};
 use crate::error::DesignResult;
 use crate::ir::{CapabilityDiagnostic, ColorRgba};
 use crate::raster::display_list::{DisplayList, EffectSource};
 use crate::raster::effects::{clamp_effect_sigma, scaled_effect_i64};
+use crate::raster::exact::tent::TentKind;
 use crate::raster::push_diagnostic_dedup_into;
 
 const MAX_EFFECT_OFFSET_PX: i64 = 1_000_000;
@@ -66,8 +68,18 @@ pub fn draw_drop_shadow(
     shadow: Shadow,
     show_behind_node: bool,
 ) -> DesignResult<()> {
-    let (cast, own) = shadow.source.cast_and_own();
     let (sigma, spread, offset) = shadow_pixels(session, &shadow);
+    if draw_tent_shadow(
+        session,
+        dl,
+        &shadow,
+        TentKind::Drop,
+        offset,
+        show_behind_node,
+    )? {
+        return Ok(());
+    }
+    let (cast, own) = shadow.source.cast_and_own();
     let Some(bounds) = source_canvas_bounds(session, draw, dl, &cast)? else {
         return Ok(());
     };
@@ -110,8 +122,11 @@ pub fn draw_inner_shadow(
     dl: &DisplayList,
     shadow: Shadow,
 ) -> DesignResult<()> {
-    let (cast, own) = shadow.source.cast_and_own();
     let kernel = shadow_pixels(session, &shadow);
+    if draw_tent_shadow(session, dl, &shadow, TentKind::Inner, kernel.2, false)? {
+        return Ok(());
+    }
+    let (cast, own) = shadow.source.cast_and_own();
     let Some(bounds) = source_canvas_bounds(session, draw, dl, &own)? else {
         return Ok(());
     };

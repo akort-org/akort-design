@@ -13,12 +13,12 @@ use crate::{pixel_at, render_list, require_gpu_or_skip};
 
 const SIZE: [u32; 2] = [1024, 512];
 /// Blur radii at scale 1, which are also the sigmas in pixels of the 2x frame.
-const LARGE: f32 = 60.0;
+const LARGE: f32 = 56.0;
 const SMALL: f32 = 24.0;
 /// Layers that each listed radius stands for, because one layer is little work beside the cap.
 const STACK: usize = 4;
 /// Upper bound of what a layer costs per pixel besides its blur.
-const LAYER_OVERHEAD: u64 = 64;
+const LAYER_OVERHEAD: u64 = 40;
 
 const APPROXIMATED: &str = "GpuBlurApproximation";
 const RETRY: &str = "GpuSupersamplePyramidRetry";
@@ -90,7 +90,8 @@ fn assert_shows_the_rectangle(image: &RgbaImage) {
 #[test]
 fn the_scenes_of_this_file_lie_on_their_side_of_the_cap() {
     let (large, small) = (exact_cost(LARGE, 2), exact_cost(SMALL, 2));
-    assert!(large + overhead(1, 2) < MAX_GPU_TEXEL_OPS);
+    // Exact large blurs leave a quarter of the cap to the rest of the frame.
+    assert!(large + overhead(1, 2) < MAX_GPU_TEXEL_OPS / 4 * 3);
     assert!(large + small > MAX_GPU_TEXEL_OPS);
     // The pyramid halves the large blur twice, which leaves far less than a small blur's work.
     assert!(large / 16 < small);

@@ -662,13 +662,25 @@ impl<'d> Scene<'d> {
         let [x, y] = offset.map(|v| f64::from(v) * f64::from(self.eff_scale));
         // The replay clamps each axis of the offset, which stays between these corners.
         let corners = [[x, 0.0], [0.0, y], [x, y]];
-        let moved = corners.into_iter().fold(shape, |all, corner| {
-            all.union(shape.shifted(self.scene_vector(corner)))
-        });
+        let moved = |shape: Extent| {
+            corners.into_iter().fold(shape, |all, corner| {
+                all.union(shape.shifted(self.scene_vector(corner)))
+            })
+        };
         let spread = scaled_effect_i64(spread, self.eff_scale, self.max_side).unsigned_abs();
         // Boolean masks move by whole pixels, which rounds the offset by up to half a pixel.
         let pad = self.blur_px(radius) + spread as f64 + REGION_PAD_PX + 1.0;
-        moved.grown(self.px(pad))
+        let masked = moved(shape).grown(self.px(pad));
+        let EffectSource::RoundRect {
+            rect, transform, ..
+        } = source
+        else {
+            return masked;
+        };
+        // The closed form starts from its own rect, spread included, and no kernel limit cuts its radius.
+        let caster = Extent::mapped(transform, rect.map(f64::from));
+        let radius = f64::from(radius.max(0.0)) * f64::from(self.eff_scale);
+        masked.union(moved(caster).grown(self.px(radius + REGION_PAD_PX)))
     }
 
     /// Scene vector that the viewport turns into this pixel offset.

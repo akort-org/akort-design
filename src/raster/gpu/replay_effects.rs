@@ -7,6 +7,7 @@ mod cells;
 mod composite;
 mod passes;
 mod shadows;
+mod tent;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
 
@@ -21,6 +22,7 @@ use passes::{
     layer_region, region_uniform, view_of,
 };
 pub use shadows::{draw_drop_shadow, draw_inner_shadow};
+pub(super) use tent::TentPipelines;
 
 use super::device::{PoolTextureFormat, PooledTexture};
 use super::pack::{

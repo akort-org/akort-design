@@ -91,6 +91,11 @@ impl Gpu {
         })
     }
 
+    /// Whether fixed-function blending follows S2; RADV blends the unrounded source and may be off by 1.
+    pub fn blends_like_s2(&self) -> bool {
+        !self.ctx.adapter_info.driver.to_lowercase().contains("radv")
+    }
+
     fn resources(&mut self) -> GpuReplayResources<'_> {
         GpuReplayResources {
             ctx: &self.ctx,
@@ -104,17 +109,26 @@ impl Gpu {
 
     /// Premultiplied output pixels; any diagnostic is a failure.
     pub fn premultiplied(&mut self, dl: &DisplayList, view: View) -> Vec<[u8; 4]> {
+        let (pixels, found) = self.premultiplied_with_diagnostics(dl, view);
+        assert!(found.is_empty(), "{found:?}");
+        pixels
+    }
+
+    pub fn premultiplied_with_diagnostics(
+        &mut self,
+        dl: &DisplayList,
+        view: View,
+    ) -> (Vec<[u8; 4]>, Vec<CapabilityDiagnostic>) {
         let mut found: Vec<CapabilityDiagnostic> = Vec::new();
         let output =
             render_display_list_to_texture(self.resources(), dl, view.target(), &mut found)
                 .unwrap();
-        assert!(found.is_empty(), "{found:?}");
         let ([width, height], vram) = (view.size, self.ctx.vram_budget());
         let (ctx, texture) = (&self.ctx, output.texture());
         let (pixels, _reservation) =
             readback_texture_rgba_blocking(ctx, vram, &self.budget, texture, width, height, None)
                 .unwrap();
-        pixels.as_chunks::<4>().0.to_vec()
+        (pixels.as_chunks::<4>().0.to_vec(), found)
     }
 
     /// Pixels as written to the PNG; any diagnostic is a failure.

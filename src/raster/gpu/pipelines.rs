@@ -1,4 +1,4 @@
-//! Render pipelines, bind group layouts and fallback bindings for the seven WGSL modules.
+//! Render pipelines, bind group layouts and fallback bindings for the eight WGSL modules.
 //!
 //! Depth 0.0 means inside every active clip and 1.0 means outside; stencil is 0 between draws.
 //! `vs_stencil`/`vs_cover` pipelines read [`PosVertex`]; fullscreen ones draw vertices `0..3` bufferless.
@@ -10,6 +10,7 @@ use wgpu::{CompareFunction as Compare, StencilOperation as StencilOp};
 
 use super::final_resolve::FinalResolvePipelines;
 use super::pack::{BlurUniform, CompositeUniform, MorphUniform, PaintUniform, PosVertex, Stop};
+use super::replay_effects::TentPipelines;
 use super::shaders;
 use crate::error::{DesignError, DesignResult};
 
@@ -54,7 +55,7 @@ pub struct ClipPair<T> {
 }
 
 impl<T> ClipPair<T> {
-    fn new(build: impl Fn(Compare) -> T) -> Self {
+    pub(super) fn new(build: impl Fn(Compare) -> T) -> Self {
         Self {
             clipped: build(Compare::Equal),
             unclipped: build(Compare::Always),
@@ -233,6 +234,7 @@ pub struct GpuPipelines {
     pub resolve_msaa_r8_1x: wgpu::RenderPipeline,
     pub present_rgba8_1x: wgpu::RenderPipeline,
     pub final_resolve: FinalResolvePipelines,
+    pub tent: TentPipelines,
 
     composite_module: wgpu::ShaderModule,
     composite_layout: wgpu::PipelineLayout,
@@ -554,6 +556,7 @@ impl GpuPipelines {
             ),
             present_rgba8_1x: composite_1x("present_rgba8_1x", "fs_present", COLOR_FORMAT),
             final_resolve: FinalResolvePipelines::new(device),
+            tent: TentPipelines::new(device),
 
             layouts,
             composite_module,
@@ -696,7 +699,7 @@ impl Target {
         }
     }
 
-    fn blend(mut self, blend: Option<wgpu::BlendState>) -> Self {
+    pub(super) fn blend(mut self, blend: Option<wgpu::BlendState>) -> Self {
         self.color.blend = blend;
         self
     }
@@ -706,13 +709,13 @@ impl Target {
         self
     }
 
-    fn depth_stencil(mut self, state: wgpu::DepthStencilState) -> Self {
+    pub(super) fn depth_stencil(mut self, state: wgpu::DepthStencilState) -> Self {
         self.depth_stencil = Some(state);
         self
     }
 }
 
-fn depth_stencil(
+pub(super) fn depth_stencil(
     depth_compare: Compare,
     depth_write: bool,
     stencil: wgpu::StencilState,
@@ -777,7 +780,7 @@ pub(super) fn uniform_type(size: usize, has_dynamic_offset: bool) -> wgpu::Bindi
     }
 }
 
-fn storage_type(element_size: usize) -> wgpu::BindingType {
+pub(super) fn storage_type(element_size: usize) -> wgpu::BindingType {
     wgpu::BindingType::Buffer {
         ty: wgpu::BufferBindingType::Storage { read_only: true },
         has_dynamic_offset: false,

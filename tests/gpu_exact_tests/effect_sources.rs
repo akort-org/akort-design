@@ -50,7 +50,8 @@ impl Shadow {
     }
 }
 
-fn outline([x0, y0, x1, y1]: [f32; 4], radius: f32) -> Path {
+/// A rectangle with four equal corners.
+pub fn outline([x0, y0, x1, y1]: [f32; 4], radius: f32) -> Path {
     if radius == 0.0 {
         return PathBuilder::from_rect(Rect::from_ltrb(x0, y0, x1, y1).unwrap());
     }
@@ -105,9 +106,10 @@ fn scene(radius: f32, shadows: &[Shadow], source: impl Fn(PathId) -> EffectSourc
     })
 }
 
+/// The recorder never asks for these, but they must still be drawn, and reported.
 #[test]
-fn a_round_rect_casts_the_shadows_of_its_path() {
-    let Some(mut gpu) = Gpu::open("a_round_rect_casts_the_shadows_of_its_path") else {
+fn a_round_rect_without_a_closed_form_casts_the_shadows_of_its_path() {
+    let Some(mut gpu) = Gpu::open("a_round_rect_without_a_closed_form") else {
         return;
     };
     let views = [Canvas::Double, Canvas::Single].map(|canvas| View {
@@ -152,10 +154,17 @@ fn a_round_rect_casts_the_shadows_of_its_path() {
             };
             let empty = gpu.premultiplied(&scene(radius, &[], as_path), view);
             for shadow in &shadows {
+                let is_turned = transform != Transform2D::identity();
+                if shadow.radius > 0.0 && shadow.blend_mode == BlendMode::Normal && !is_turned {
+                    continue;
+                }
                 let what = format!("radius {radius}, {shadow:?}");
                 let shadow = std::slice::from_ref(shadow);
                 let path = gpu.premultiplied(&scene(radius, shadow, as_path), view);
-                let rect = gpu.premultiplied(&scene(radius, shadow, as_rect), view);
+                let (rect, found) =
+                    gpu.premultiplied_with_diagnostics(&scene(radius, shadow, as_rect), view);
+                let codes: Vec<_> = found.iter().map(|d| d.code.as_str()).collect();
+                assert_eq!(codes, ["TentShadowFallback"], "{what}");
                 assert_ne!(path, empty, "{what} is invisible");
                 assert_exact(&what, view, &rect, &path);
             }

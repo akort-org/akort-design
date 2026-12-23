@@ -130,6 +130,9 @@ impl CpuTinySkiaBackend<'_> {
                 let (EffectSource::Path {
                     path, transform, ..
                 }
+                | EffectSource::RoundRect {
+                    path, transform, ..
+                }
                 | EffectSource::SpreadPath {
                     path, transform, ..
                 }) = source

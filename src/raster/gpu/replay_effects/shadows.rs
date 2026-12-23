@@ -36,7 +36,9 @@ fn shadow_pixels(session: &GpuReplaySession<'_>, shadow: &Shadow) -> (f32, i64, 
         _ if v.is_finite() && scale.is_finite() => {
             (f64::from(v) * f64::from(scale)).clamp(-limit, limit)
         }
-        EffectSource::Path { .. } | EffectSource::SpreadPath { .. } => 0.0,
+        EffectSource::Path { .. }
+        | EffectSource::RoundRect { .. }
+        | EffectSource::SpreadPath { .. } => 0.0,
     });
     (sigma, spread, offset)
 }

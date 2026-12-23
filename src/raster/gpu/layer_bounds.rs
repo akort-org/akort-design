@@ -599,6 +599,9 @@ impl<'d> Scene<'d> {
         match source {
             EffectSource::Path {
                 path, transform, ..
+            }
+            | EffectSource::RoundRect {
+                path, transform, ..
             } => self.path(*path, transform),
             EffectSource::Boolean(id) => self.boolean(*id),
             // The spread outline lies within the command's `spread` of the shape.

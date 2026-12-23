@@ -247,10 +247,11 @@ pub(super) mod test_support {
         }
     }
 
-    pub(crate) fn record_root(
+    /// The commands that `record` adds for a document of `nodes`.
+    pub(crate) fn record_with(
         nodes: Vec<NodeRecord>,
         resolved: &ResolvedView,
-        root: &str,
+        record: impl FnOnce(&mut RecordContext<'_>) -> DesignResult<()>,
     ) -> DisplayList {
         let doc = AkDesignDocument {
             nodes: nodes.into_iter().map(|n| (n.id.clone(), n)).collect(),
@@ -268,9 +269,19 @@ pub(super) mod test_support {
             budget: RequestMemoryBudget::new(4 * 1024 * 1024),
         };
         let mut ctx = RecordContext::new(inputs, [0.0, 0.0, 200.0, 200.0], None).unwrap();
-        let roots = [(OccurrenceId::new(root), NodeId::new(root))];
-        record_children_with_masks(&mut ctx, &roots, Transform2D::identity(), None).unwrap();
+        record(&mut ctx).unwrap();
         ctx.finish()
+    }
+
+    pub(crate) fn record_root(
+        nodes: Vec<NodeRecord>,
+        resolved: &ResolvedView,
+        root: &str,
+    ) -> DisplayList {
+        let roots = [(OccurrenceId::new(root), NodeId::new(root))];
+        record_with(nodes, resolved, |ctx| {
+            record_children_with_masks(ctx, &roots, Transform2D::identity(), None)
+        })
     }
 
     pub(crate) fn command_tags(list: &DisplayList) -> Vec<&'static str> {

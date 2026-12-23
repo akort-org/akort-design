@@ -4,6 +4,8 @@
 #[cfg(feature = "gpu")]
 mod adapter;
 #[cfg(feature = "gpu")]
+mod effect_sources;
+#[cfg(feature = "gpu")]
 mod harness;
 #[cfg(feature = "gpu")]
 mod opaque_edges;

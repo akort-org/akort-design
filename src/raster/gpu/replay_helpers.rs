@@ -23,7 +23,9 @@ pub(in crate::raster::gpu) fn boolean_expr(
 
 pub(super) fn check_source(dl: &DisplayList, source: &EffectSource) -> DesignResult<()> {
     match source {
-        EffectSource::Path { path, .. } => path_data(dl, *path).map(|_| ()),
+        EffectSource::Path { path, .. } | EffectSource::RoundRect { path, .. } => {
+            path_data(dl, *path).map(|_| ())
+        }
         EffectSource::Boolean(id) => boolean_expr(dl, *id).map(|_| ()),
         EffectSource::SpreadPath {
             path, spread_path, ..

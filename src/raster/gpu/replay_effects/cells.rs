@@ -105,6 +105,12 @@ pub(super) fn sample_cells(
             fill_rule,
             transform,
         }
+        | EffectSource::RoundRect {
+            path,
+            fill_rule,
+            transform,
+            ..
+        }
         | EffectSource::SpreadPath {
             path,
             fill_rule,

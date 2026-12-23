@@ -244,6 +244,66 @@ fn kept_rows_match_a_full_replay_byte_for_byte() {
     }
 }
 
+/// Swaps every shadow cast by a path for one cast by the box of that path.
+fn with_round_rect_sources(mut dl: DisplayList) -> DisplayList {
+    let mut commands = std::mem::take(&mut dl.commands);
+    for cmd in &mut commands {
+        if let PaintCmd::DropShadow { source, .. } | PaintCmd::InnerShadow { source, .. } = cmd
+            && let EffectSource::Path {
+                path,
+                fill_rule,
+                transform,
+            } = *source
+        {
+            *source = EffectSource::RoundRect {
+                path,
+                rect: dl.path(path).unwrap().bounds,
+                radius: 0.0,
+                fill_rule,
+                transform,
+            };
+        }
+    }
+    dl.commands = commands;
+    dl
+}
+
+#[test]
+fn round_rect_sources_replay_and_cull_like_their_path() {
+    let (paths, rects) = (plain_scene(), with_round_rect_sources(plain_scene()));
+    assert_ne!(paths.commands, rects.commands);
+    for (scale, ty) in [(1.0, 0.0), (2.0, -110.0)] {
+        for rows in [None, Some(0..24), Some(100..124)] {
+            let [path, rect] = [&paths, &rects].map(|dl| replay(dl, scale, ty, rows.clone()));
+            assert!(path.data() == rect.data(), "scale={scale} rows={rows:?}");
+        }
+    }
+
+    let budget = RequestMemoryBudget::new(1024 * 1024);
+    let mut backend = CpuTinySkiaBackend::new(&NoAssets, budget);
+    backend.visible_rows = Some(VisibleRows {
+        top: 0.0,
+        bottom: 24.0,
+    });
+    let view = ReplayView {
+        viewport_ts: Transform::identity(),
+        roi_offset: (0.0, 0.0),
+    };
+    let next = |dl, idx| backend.index_after_hidden(dl, idx, view).unwrap();
+    let shadows = (0..paths.commands.len()).filter(|&idx| {
+        matches!(
+            paths.commands[idx],
+            PaintCmd::DropShadow { .. } | PaintCmd::InnerShadow { .. }
+        )
+    });
+    let mut skipped = 0;
+    for idx in shadows {
+        assert_eq!(next(&rects, idx), next(&paths, idx), "command {idx}");
+        skipped += usize::from(next(&rects, idx).is_some());
+    }
+    assert!(skipped > 0);
+}
+
 #[test]
 fn commands_that_miss_the_kept_rows_are_skipped() {
     let mut s = Scene::new();

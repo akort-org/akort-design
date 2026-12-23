@@ -456,11 +456,19 @@ pub(super) fn record_silhouette(
         shapes: 0,
         notes: Vec::new(),
     };
-    if let Some(EffectSource::Path {
-        path,
-        fill_rule,
-        transform,
-    }) = own_shape
+    if let Some(
+        EffectSource::Path {
+            path,
+            fill_rule,
+            transform,
+        }
+        | EffectSource::RoundRect {
+            path,
+            fill_rule,
+            transform,
+            ..
+        },
+    ) = own_shape
         && let Some(shape) = Part::leaf(&ctx.builder, path, fill_rule, transform)
     {
         found.add(shape)?;

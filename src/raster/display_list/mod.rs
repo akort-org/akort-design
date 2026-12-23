@@ -1,5 +1,7 @@
 mod charge;
 #[cfg(test)]
+mod effect_source_tests;
+#[cfg(test)]
 mod origin_tests;
 pub mod path_data;
 pub(crate) mod record_boolean;
@@ -112,6 +114,16 @@ pub enum EffectSource {
         fill_rule: PathFillRule,
         transform: Transform2D,
     },
+    /// The outline `path` of a rectangle with four equal corners, whose shadow has a closed form.
+    RoundRect {
+        path: PathId,
+        /// `[x0, y0, x1, y1]` in the space of `path`, without the transform and the spread.
+        rect: [f32; 4],
+        /// Already limited by `clamp_corner_radii`; 0 for square corners.
+        radius: f32,
+        fill_rule: PathFillRule,
+        transform: Transform2D,
+    },
     Boolean(BooleanId),
     /// A round shape whose spread is a shape of its own, because growing coverage would square its corners.
     ///
@@ -148,7 +160,7 @@ impl EffectSource {
     /// The part of `spread` that still has to grow the coverage of the casting shape.
     pub(crate) fn kernel_spread(self, spread: f32) -> f32 {
         match self {
-            Self::Path { .. } | Self::Boolean(_) => spread,
+            Self::Path { .. } | Self::RoundRect { .. } | Self::Boolean(_) => spread,
             Self::SpreadPath { .. } => 0.0,
         }
     }

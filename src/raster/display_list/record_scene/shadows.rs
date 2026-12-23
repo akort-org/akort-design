@@ -134,11 +134,17 @@ fn spread_source(
     [w, h]: [f32; 2],
     outset: f32,
 ) -> DesignResult<EffectSource> {
-    let EffectSource::Path {
+    let (EffectSource::Path {
         path,
         fill_rule,
         transform,
-    } = source
+    }
+    | EffectSource::RoundRect {
+        path,
+        fill_rule,
+        transform,
+        ..
+    }) = source
     else {
         return Ok(source);
     };

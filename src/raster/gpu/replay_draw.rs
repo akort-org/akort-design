@@ -764,6 +764,9 @@ pub fn source_canvas_bounds(
         EffectSource::Path {
             path, transform, ..
         }
+        | EffectSource::RoundRect {
+            path, transform, ..
+        }
         | EffectSource::SpreadPath {
             path, transform, ..
         } => {
@@ -794,6 +797,12 @@ pub fn rasterize_source_alpha_mask(
             path,
             fill_rule,
             transform,
+        }
+        | EffectSource::RoundRect {
+            path,
+            fill_rule,
+            transform,
+            ..
         }
         | EffectSource::SpreadPath {
             path,
@@ -829,6 +838,12 @@ pub fn source_opaque_core(
         path,
         fill_rule,
         transform,
+    }
+    | EffectSource::RoundRect {
+        path,
+        fill_rule,
+        transform,
+        ..
     }
     | EffectSource::SpreadPath {
         path,

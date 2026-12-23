@@ -577,6 +577,12 @@ impl CpuTinySkiaBackend<'_> {
                 path,
                 fill_rule,
                 transform,
+            }
+            | EffectSource::RoundRect {
+                path,
+                fill_rule,
+                transform,
+                ..
             } => (path, None, fill_rule, transform),
             EffectSource::SpreadPath {
                 path,

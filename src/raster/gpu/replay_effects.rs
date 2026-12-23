@@ -15,7 +15,7 @@ use std::sync::Arc;
 pub(super) use blur::blur_reach;
 pub use blur::run_exact_or_pyramid_blur;
 use blur::{MIN_SIGMA, add_blurred_delta};
-use composite::{composite_image, lerp_into_path, overwrite_region};
+use composite::{composite_image, lerp_into_path, overwrite_region, seed_frame};
 use passes::{
     Region, composite_pass, copy_region, copy_resolved, crop_to_visible, duplicate, layer_over,
     layer_region, region_uniform, view_of,
@@ -152,8 +152,7 @@ fn push_snapshot_frame(
     snapshot: &PooledTexture,
 ) -> DesignResult<()> {
     push_layer_frame(session, region)?;
-    let pixels = view_of(snapshot);
-    overwrite_region(session, Region::full(region.size()), &pixels, &pixels)
+    seed_frame(session, &view_of(snapshot))
 }
 
 /// Resolves and closes the current frame; returns its pixels and where they lie in the parent frame.

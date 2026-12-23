@@ -1,6 +1,8 @@
-use akort_design::ir::{CapabilityDiagnostic, ColorRgba, FigmaRounding, Transform2D};
+use akort_design::ir::{BlendMode, CapabilityDiagnostic, ColorRgba, FigmaRounding, Transform2D};
 use akort_design::raster::RequestMemoryBudget;
-use akort_design::raster::display_list::{DisplayList, DisplayListBuilder};
+use akort_design::raster::display_list::{
+    DisplayList, DisplayListBuilder, PaintCmd, PathFillRule, PathId, ResolvedPaint,
+};
 use akort_design::raster::exact::{
     PASS_COUNT, SAMPLE_OFFSETS_SIXTEENTHS, blend_passes, pass_store,
 };
@@ -12,6 +14,7 @@ use akort_design::raster::gpu::replay::{
     GpuReplayResources, GpuReplayTarget, render_display_list_to_texture,
 };
 use akort_design::traits::AssetLookup;
+use tiny_skia::{PathBuilder, Rect};
 
 use super::adapter;
 
@@ -40,6 +43,21 @@ pub struct View {
     pub canvas: Canvas,
     pub background: Option<ColorRgba>,
     pub rounding: FigmaRounding,
+}
+
+impl View {
+    fn target(self) -> GpuReplayTarget {
+        GpuReplayTarget {
+            viewport_ts: Transform2D::identity(),
+            eff_scale: match self.canvas {
+                Canvas::Double => 1.0,
+                Canvas::Single => 3.0,
+            },
+            target_size: self.size,
+            background: self.background,
+            rounding: self.rounding,
+        }
+    }
 }
 
 /// The renderer on the chosen adapter.
@@ -72,28 +90,23 @@ impl Gpu {
         })
     }
 
-    /// Premultiplied output pixels; any diagnostic is a failure.
-    pub fn premultiplied(&mut self, dl: &DisplayList, view: View) -> Vec<[u8; 4]> {
-        let mut found: Vec<CapabilityDiagnostic> = Vec::new();
-        let resources = GpuReplayResources {
+    fn resources(&mut self) -> GpuReplayResources<'_> {
+        GpuReplayResources {
             ctx: &self.ctx,
             pipes: &self.pipes,
             pool: &mut self.pool,
             images: &mut self.images,
             assets: &NoAssets,
             budget: &self.budget,
-        };
-        let target = GpuReplayTarget {
-            viewport_ts: Transform2D::identity(),
-            eff_scale: match view.canvas {
-                Canvas::Double => 1.0,
-                Canvas::Single => 3.0,
-            },
-            target_size: view.size,
-            background: view.background,
-            rounding: view.rounding,
-        };
-        let output = render_display_list_to_texture(resources, dl, target, &mut found).unwrap();
+        }
+    }
+
+    /// Premultiplied output pixels; any diagnostic is a failure.
+    pub fn premultiplied(&mut self, dl: &DisplayList, view: View) -> Vec<[u8; 4]> {
+        let mut found: Vec<CapabilityDiagnostic> = Vec::new();
+        let output =
+            render_display_list_to_texture(self.resources(), dl, view.target(), &mut found)
+                .unwrap();
         assert!(found.is_empty(), "{found:?}");
         let ([width, height], vram) = (view.size, self.ctx.vram_budget());
         let (ctx, texture) = (&self.ctx, output.texture());
@@ -139,6 +152,31 @@ pub fn four_passes(view: View, paint: impl Fn([u32; 2]) -> [u8; 4]) -> Vec<[u8; 
         .flat_map(|y| (0..width).map(move |x| [x, y]))
         .map(pixel)
         .collect()
+}
+
+pub fn unit(bytes: [u8; 4]) -> ColorRgba {
+    let [r, g, b, a] = bytes.map(|byte| f32::from(byte) / 255.0);
+    ColorRgba::new(r, g, b, a)
+}
+
+/// Adds the rectangle from `[left, top]` to `[right, bottom]`.
+pub fn rect_path(b: &mut DisplayListBuilder, [left, top, right, bottom]: [f32; 4]) -> PathId {
+    let rect = Rect::from_ltrb(left, top, right, bottom).unwrap();
+    b.push_tiny_skia_path(&PathBuilder::from_rect(rect))
+        .unwrap()
+}
+
+/// Fills `path` with a straight 8-bit colour.
+pub fn fill(path: PathId, ink: [u8; 4]) -> PaintCmd {
+    PaintCmd::FillPath {
+        path,
+        fill_rule: PathFillRule::NonZero,
+        transform: Transform2D::identity(),
+        node_size: [1.0; 2],
+        paint: ResolvedPaint::Solid(unit(ink)),
+        blend_mode: BlendMode::Normal,
+        opacity: 1.0,
+    }
 }
 
 pub fn assert_exact(what: &str, view: View, actual: &[[u8; 4]], expected: &[[u8; 4]]) {

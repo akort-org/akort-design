@@ -219,6 +219,8 @@ pub struct GpuPipelines {
     pub bg_blur_lerp_msaa_4x: ClipPair<wgpu::RenderPipeline>,
     /// Lerps over the whole target without a stencil test.
     pub bg_blur_lerp_full_4x: ClipPair<wgpu::RenderPipeline>,
+    /// Writes 1x pixels to the samples of the texels that changed.
+    pub overwrite_changed_4x: ClipPair<wgpu::RenderPipeline>,
     pub normal_bg_blur_lerp_1x: wgpu::RenderPipeline,
     pub passthrough_lerp_1x: wgpu::RenderPipeline,
     pub mask_extract_r8_1x: wgpu::RenderPipeline,
@@ -498,6 +500,13 @@ impl GpuPipelines {
                 "bg_blur_lerp_full_4x",
                 &composite,
                 "fs_bg_blur_lerp_msaa",
+                None,
+                &ignore_stencil,
+            ),
+            overwrite_changed_4x: cover(
+                "overwrite_changed_4x",
+                &composite,
+                "fs_overwrite_changed",
                 None,
                 &ignore_stencil,
             ),

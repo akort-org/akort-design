@@ -7,6 +7,8 @@ mod adapter;
 mod harness;
 #[cfg(feature = "gpu")]
 mod opaque_edges;
+#[cfg(feature = "gpu")]
+mod untouched_edges;
 
 #[cfg(not(feature = "gpu"))]
 #[test]

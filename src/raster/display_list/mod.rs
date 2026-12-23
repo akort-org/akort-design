@@ -124,6 +124,7 @@ pub enum EffectSource {
 
 impl EffectSource {
     /// What casts the shadow, and what the node itself covers.
+    #[cfg(feature = "gpu")]
     pub(crate) fn cast_and_own(self) -> (Self, Self) {
         let Self::SpreadPath {
             path,

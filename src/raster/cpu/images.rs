@@ -1,3 +1,5 @@
+mod thumbnail;
+
 use std::io::{self, Cursor, Read};
 
 use image::{DynamicImage, ImageDecoder as _, ImageFormat, ImageReader};
@@ -370,7 +372,7 @@ impl CpuTinySkiaBackend<'_> {
             blend_mode,
             kind: resolved_paint_kind(dl, paint)?,
         };
-        let (asset_hash, node_id) = match paint {
+        let (image_hash, node_id) = match paint {
             ResolvedPaint::Image {
                 asset_hash,
                 node_id,
@@ -378,11 +380,38 @@ impl CpuTinySkiaBackend<'_> {
             } => (Some(asset_hash.as_str()), node_id.as_str()),
             _ => (None, ""),
         };
+        let (mut thumbnail, mut unusable_thumbnail) = (None, None);
+        if let Some(hash) = image_hash.filter(|_| !ir_paint.kind.repeats_image()) {
+            let assets = self.assets;
+            let choice = self.run_with_eviction_retry(|budget| {
+                Self::thumbnail_choice(assets, budget, hash, node_id, |size| {
+                    ir_paint
+                        .kind
+                        .thumbnail_covers(geom.node_size, geom.transform, size)
+                })
+            })?;
+            match choice {
+                Ok(chosen) => thumbnail = chosen,
+                Err(diagnostic) => unusable_thumbnail = Some(diagnostic),
+            }
+        }
+        let asset_hash = thumbnail.as_deref().or(image_hash);
         if let Some(hash) = asset_hash {
             self.ensure_image_decoded(hash, node_id)?;
             if let PaintKind::Image { scaling_factor, .. } = &mut ir_paint.kind {
                 *scaling_factor = tile_scaling_factor(*scaling_factor, self.image_reduction(hash));
             }
+        }
+        let is_minified = asset_hash
+            .and_then(|hash| self.decoded_images.get(hash))
+            .is_some_and(|image| {
+                let size = [image.pixmap.width() as f32, image.pixmap.height() as f32];
+                ir_paint
+                    .kind
+                    .is_minified(geom.node_size, geom.transform, size)
+            });
+        if is_minified && let Some(diagnostic) = unusable_thumbnail {
+            push_diagnostic_dedup_into(&mut self.diagnostics, diagnostic);
         }
         let canvas_pixels = (target.width() as usize).saturating_mul(target.height() as usize);
         let paint_scratch = match &ir_paint.kind {
@@ -403,6 +432,12 @@ impl CpuTinySkiaBackend<'_> {
             }
             _ => 0,
         };
+        let minified_scratch = if is_minified {
+            canvas_pixels.saturating_mul(4)
+        } else {
+            0
+        };
+        let paint_scratch = paint_scratch.saturating_add(minified_scratch);
         let blend_scratch = blend_scratch_bytes(blend_mode, target);
         self.make_room(paint_scratch.saturating_add(blend_scratch), asset_hash);
 
@@ -428,6 +463,7 @@ impl CpuTinySkiaBackend<'_> {
             &ir_paint,
             node_id,
             img_ref,
+            is_minified,
             &mut self.diagnostics,
         )
     }
@@ -523,11 +559,14 @@ impl CpuTinySkiaBackend<'_> {
             rows: None,
             budget: &self.budget,
         };
+        // Both backends filter inline images bilinearly at every scale.
+        let is_minified = false;
         paint::paint_fill(
             &mut fill_target,
             &ir_paint,
             "",
             Some(&pixmap),
+            is_minified,
             &mut self.diagnostics,
         )
     }

@@ -288,7 +288,14 @@ impl ImportResources {
         budget: &RequestMemoryBudget,
     ) -> DesignResult<AssetIndex> {
         let sets = self.collections.iter().filter_map(|c| c.asset.as_ref());
-        AssetIndex::build(self.purpose, sets, &self.variable_slices, decoder, budget)
+        AssetIndex::build(
+            self.purpose,
+            sets,
+            &self.variable_slices,
+            &self.style_slices,
+            decoder,
+            budget,
+        )
     }
 
     pub(super) fn import_variables_and_styles(

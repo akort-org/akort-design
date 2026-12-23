@@ -47,7 +47,7 @@ pub(super) fn inherit_component_properties(
         // The record is complete, so what looks unset here was cleared on purpose.
         ComponentChange::None if flags.render_only => return,
         ComponentChange::None => {}
-        ComponentChange::Swapped(old) => forget_swapped_out_component(inst, old, flags),
+        ComponentChange::Swapped(old) => replace_swapped_out_component(inst, old, comp, flags),
         ComponentChange::Variant(old) => {
             // A compiled instance already carries copies of `old`; completing it makes an authored one equal.
             let completing = OverrideFlags {
@@ -157,15 +157,18 @@ pub(super) fn inherit_component_properties(
     }
 }
 
-/// After a component swap, values taken from the old component become unset so the new one supplies them.
-fn forget_swapped_out_component(
+/// After a component swap, values taken from the old component become unset or the new one's, so none of them survive.
+fn replace_swapped_out_component(
     inst: &mut NodeRecord,
     old: Option<&NodeRecord>,
+    new: &NodeRecord,
     flags: OverrideFlags,
 ) {
     inst.variable_bindings.fields.retain(|k, _| {
         !(is_radius_binding_field(k)
             || drives_auto_layout(k)
+            || drives_stroke_weight(k)
+            || (!flags.opacity_overridden && is_opacity_binding_field(k))
             || (!flags.fills_overridden && is_fill_binding_field(k))
             || (!flags.strokes_overridden && is_stroke_binding_field(k)))
     });
@@ -175,9 +178,20 @@ fn forget_swapped_out_component(
     }
     if !flags.strokes_overridden {
         inst.strokes.clear();
-        inst.stroke_weights = None;
         inst.style_refs.retain(|k, _| !is_stroke_style_key(k));
     }
+    // A stroke override states paints only, so the geometry below them is the new component's.
+    if new.strokes.is_empty() {
+        adopt_stroke_geometry(&mut inst.strokes, &[unpainted_stroke(new)]);
+    } else {
+        adopt_stroke_geometry(&mut inst.strokes, &new.strokes);
+    }
+    inst.stroke_weights = None;
+    inst.unpainted_stroke_style = new.unpainted_stroke_style.clone();
+    if !flags.opacity_overridden {
+        inst.opacity = new.opacity;
+    }
+    inst.clips_content = new.clips_content;
     inst.effects.clear();
     inst.style_refs.retain(|k, _| !is_effect_style_key(k));
     inst.corner_radii = CornerRadii::default();
@@ -209,6 +223,34 @@ fn forget_swapped_out_component(
                 }
             }
         }
+    }
+}
+
+fn drives_stroke_weight(key: &str) -> bool {
+    [
+        BindingField::StrokeWeight,
+        BindingField::BorderTopWeight,
+        BindingField::BorderRightWeight,
+        BindingField::BorderBottomWeight,
+        BindingField::BorderLeftWeight,
+    ]
+    .into_iter()
+    .any(|field| binding_covers_field(key, field))
+}
+
+/// The geometry a paint added to `node` gets while `node` has no stroke; unstated geometry is the format's default.
+fn unpainted_stroke(node: &NodeRecord) -> Stroke {
+    let Some(style) = node.unpainted_stroke_style.as_deref() else {
+        return Stroke::default();
+    };
+    Stroke {
+        paint: Paint::default(),
+        weight: style.weight,
+        align: style.align,
+        cap: style.cap,
+        join: style.join,
+        miter_limit: style.miter_limit,
+        dash_pattern: style.dash_pattern.clone(),
     }
 }
 
@@ -383,7 +425,15 @@ fn literal_overrides(inst: &NodeRecord, comp: &NodeRecord, field: BindingField) 
         BindingField::Opacity => differs(1.0, &|n| n.opacity),
         BindingField::Visible => !inst.visible && comp.visible,
         BindingField::StrokeWeight => {
-            differs(1.0, &|n| n.strokes.first().map_or(1.0, |s| s.weight))
+            let base = comp
+                .strokes
+                .first()
+                .map_or_else(|| unpainted_stroke(comp).weight, |s| s.weight);
+            inst.strokes.first().is_some_and(|own| {
+                own.weight.is_finite()
+                    && (own.weight - 1.0).abs() > LITERAL_EPSILON
+                    && (own.weight - base).abs() > LITERAL_EPSILON
+            })
         }
         BindingField::BorderTopWeight => border(|w| w.top),
         BindingField::BorderRightWeight => border(|w| w.right),
@@ -489,7 +539,7 @@ mod tests {
     use crate::ir::{
         AkDesignDocument, CompactWireStore, Effect, EffectKind, InstanceOverride, LayerOverride,
         LayerVisualOverride, NodeId, NodeKind, OverrideValue, Padding, PreservedFigData,
-        SharedPreservedFigData, SourceId, VisualField, WireGuid,
+        SharedPreservedFigData, SourceId, StrokeAlign, UnpaintedStrokeStyle, VisualField, WireGuid,
     };
     use crate::limits::RequestMemoryBudget;
     use crate::scene::expand_subtree;
@@ -538,39 +588,165 @@ mod tests {
         (SizingMode::Fixed, size)
     }
 
+    fn bind(node: &mut NodeRecord, key: &str, token: &str) {
+        let fields = &mut node.variable_bindings.fields;
+        fields.insert(key.to_owned(), token.to_owned());
+    }
+
+    fn swapped(
+        mut inst: NodeRecord,
+        old: &NodeRecord,
+        new: &NodeRecord,
+        flags: OverrideFlags,
+    ) -> NodeRecord {
+        inherit_component_properties(&mut inst, new, ComponentChange::Swapped(Some(old)), flags);
+        inst
+    }
+
     #[test]
     fn swap_takes_layout_and_bindings_from_the_new_component() {
         let old = record(LayoutMode::Horizontal, 8.0, HUG, HUG);
         let mut new = record(LayoutMode::Vertical, 20.0, HUG, HUG);
-        for (key, token) in [("gap", "new-gap"), ("padding", "new-pad")] {
-            let fields = &mut new.variable_bindings.fields;
-            fields.insert(key.to_owned(), token.to_owned());
-        }
+        bind(&mut new, "gap", "new-gap");
+        bind(&mut new, "padding", "new-pad");
         // As imported from a compiled file: old layout, measured size, old token.
         let hug = |size| (SizingMode::Hug, size);
         let mut inst = record(LayoutMode::Horizontal, 8.0, hug(46.0), hug(26.0));
-        let fields = &mut inst.variable_bindings.fields;
-        fields.insert("padding".to_owned(), "old-pad".to_owned());
-        inherit_component_properties(
-            &mut inst,
-            &new,
-            ComponentChange::Swapped(Some(&old)),
-            OverrideFlags::default(),
-        );
+        bind(&mut inst, "padding", "old-pad");
+        let inst = swapped(inst, &old, &new, OverrideFlags::default());
         assert_eq!(inst.auto_layout, new.auto_layout);
         assert_eq!(axes(&inst), (HUG, HUG));
         assert_eq!(inst.variable_bindings, new.variable_bindings);
 
         let plain = record(LayoutMode::None, 0.0, fixed(50.0), fixed(60.0));
-        let mut inst = record(LayoutMode::Horizontal, 8.0, hug(46.0), hug(26.0));
-        inherit_component_properties(
-            &mut inst,
-            &plain,
-            ComponentChange::Swapped(Some(&old)),
-            OverrideFlags::default(),
-        );
+        let inst = record(LayoutMode::Horizontal, 8.0, hug(46.0), hug(26.0));
+        let inst = swapped(inst, &old, &plain, OverrideFlags::default());
         assert_eq!(inst.auto_layout, None);
         assert_eq!(axes(&inst), (fixed(50.0), fixed(60.0)));
+    }
+
+    fn bordered(weight: f32, bindings: &[(&str, &str)]) -> NodeRecord {
+        let mut node = NodeRecord {
+            strokes: vec![Stroke {
+                weight,
+                ..Stroke::default()
+            }],
+            stroke_weights: Some(StrokeWeights {
+                top: weight,
+                ..StrokeWeights::default()
+            }),
+            ..NodeRecord::default()
+        };
+        for (key, token) in bindings {
+            bind(&mut node, key, token);
+        }
+        node
+    }
+
+    const PAINTS: OverrideFlags = OverrideFlags {
+        strokes_overridden: true,
+        size_overridden: false,
+        ..SIZE
+    };
+
+    #[test]
+    fn swap_takes_stroke_weights_and_their_bindings_from_the_new_component() {
+        let old = bordered(
+            3.0,
+            &[
+                ("stroke_weight", "old"),
+                ("border_top_weight", "old"),
+                ("borderRightWeight", "old"),
+                ("border_bottom_weight", "old"),
+                ("BORDER_LEFT_WEIGHT", "old"),
+            ],
+        );
+        let new = bordered(2.0, &[("border_top_weight", "new")]);
+        for flags in [OverrideFlags::default(), PAINTS] {
+            let inst = swapped(old.clone(), &old, &new, flags);
+            assert_eq!(inst.variable_bindings, new.variable_bindings);
+            assert_eq!(inst.stroke_weights, new.stroke_weights);
+            assert_eq!(inst.strokes, new.strokes);
+        }
+        let plain = swapped(old.clone(), &old, &NodeRecord::default(), PAINTS);
+        assert!(plain.variable_bindings.fields.is_empty());
+        assert_eq!(plain.stroke_weights, None);
+        assert_eq!(plain.strokes, [Stroke::default()]);
+    }
+
+    #[test]
+    fn swap_takes_unpainted_stroke_geometry_from_the_new_component() {
+        let style = |weight| {
+            Some(Box::new(UnpaintedStrokeStyle {
+                weight,
+                align: StrokeAlign::Outside,
+                cap: Default::default(),
+                join: Default::default(),
+                miter_limit: 4.0,
+                dash_pattern: vec![5.0],
+            }))
+        };
+        let unpainted = |weight| NodeRecord {
+            unpainted_stroke_style: style(weight),
+            ..NodeRecord::default()
+        };
+        let (old, mut new) = (unpainted(3.0), unpainted(7.0));
+        bind(&mut new, "stroke_weight", "new");
+        let inst = swapped(old.clone(), &old, &new, OverrideFlags::default());
+        assert_eq!(inst.unpainted_stroke_style, style(7.0));
+        assert!(inst.strokes.is_empty());
+        let plain = NodeRecord::default();
+        let reset = swapped(old.clone(), &old, &plain, OverrideFlags::default());
+        assert_eq!(reset.unpainted_stroke_style, None);
+
+        let paint = Paint {
+            opacity: 0.25,
+            ..Paint::default()
+        };
+        let mut painted = bordered(3.0, &[]);
+        painted.strokes[0].paint = paint.clone();
+        let inst = swapped(painted, &old, &new, PAINTS);
+        let stroke = &inst.strokes[0];
+        assert_eq!(stroke.paint, paint);
+        assert_eq!((stroke.weight, stroke.align), (7.0, StrokeAlign::Outside));
+        assert_eq!(stroke.dash_pattern, [5.0]);
+        assert_eq!(inst.variable_bindings, new.variable_bindings);
+    }
+
+    #[test]
+    fn swap_takes_opacity_and_clip_from_the_new_component() {
+        let look = |opacity, clips_content, token: Option<&str>| {
+            let mut node = NodeRecord {
+                opacity,
+                clips_content,
+                ..NodeRecord::default()
+            };
+            if let Some(token) = token {
+                bind(&mut node, "opacity", token);
+            }
+            node
+        };
+        let old = look(0.4, true, Some("old"));
+        for new in [
+            look(1.0, false, None),
+            look(0.7, true, None),
+            look(0.7, false, Some("new")),
+        ] {
+            let inst = swapped(old.clone(), &old, &new, OverrideFlags::default());
+            assert_eq!(inst.opacity, new.opacity);
+            assert_eq!(inst.clips_content, new.clips_content);
+            assert_eq!(inst.variable_bindings, new.variable_bindings);
+        }
+
+        let stated = OverrideFlags {
+            opacity_overridden: true,
+            ..OverrideFlags::default()
+        };
+        let new = look(0.7, false, Some("new"));
+        let inst = swapped(look(0.5, true, None), &old, &new, stated);
+        assert_eq!(inst.opacity, 0.5);
+        assert!(!inst.clips_content);
+        assert!(inst.variable_bindings.fields.is_empty());
     }
 
     #[test]
@@ -580,17 +756,9 @@ mod tests {
         let swap = |h, v, bound: Option<&str>| {
             let mut inst = record(LayoutMode::Horizontal, 8.0, h, v);
             if let Some(key) = bound {
-                let fields = &mut inst.variable_bindings.fields;
-                fields.insert(key.to_owned(), "w".to_owned());
+                bind(&mut inst, key, "w");
             }
-            let flags = OverrideFlags::default();
-            inherit_component_properties(
-                &mut inst,
-                &new,
-                ComponentChange::Swapped(Some(&old)),
-                flags,
-            );
-            axes(&inst)
+            axes(&swapped(inst, &old, &new, OverrideFlags::default()))
         };
         let fill = (SizingMode::Fill, 300.0);
         assert_eq!(swap(fill, fill, None).0.0, SizingMode::Fill);

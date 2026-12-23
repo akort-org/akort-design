@@ -21,8 +21,12 @@ use super::blob_table::{
     push_budgeted_vec, rows_of,
 };
 use super::compile_pass::WireCtx;
-use super::component_props::{parse_wire_guid_str, vguid};
+use super::component_props::{parse_wire_guid_str, swap_prop_ref, vguid};
 use super::utf::{guid_from_kiwi, matrix_from_kiwi, vector_from_kiwi};
+
+mod prop_swaps;
+
+use prop_swaps::{Host, InstanceSwaps, PropDefs};
 
 const NODE_ENTRY_BYTES: usize = std::mem::size_of::<(WireGuid, NodeFacts)>() + 48;
 const KEYED_ENTRY_BYTES: usize = std::mem::size_of::<KeyedNode>();
@@ -46,16 +50,14 @@ struct NodeFacts {
     override_key: Option<WireGuid>,
     stack_mode: Option<&'static str>,
     role: Role,
+    /// Raw definition of the property that swaps this instance.
+    swap_prop: Option<WireGuid>,
 }
-
-/// Raw `guidPath` and new symbol of each nested swap, sorted by path with unique paths.
-#[derive(Debug, Default)]
-struct SwapRows(Vec<(Vec<WireGuid>, WireGuid)>);
 
 #[derive(Debug, Default)]
 struct InstanceFacts {
     symbol: Option<WireGuid>,
-    swaps: SwapRows,
+    swaps: InstanceSwaps,
 }
 
 /// The current master plus the nested symbol swaps of one instance.
@@ -76,6 +78,8 @@ struct Step {
 enum Outcome {
     Found,
     Ambiguous,
+    /// In the file, but not in the component that the enclosing instance uses.
+    Outside,
     Unresolved,
 }
 
@@ -83,6 +87,13 @@ enum Outcome {
 struct Hit {
     guid: WireGuid,
     outcome: Outcome,
+}
+
+/// A resolved path.
+struct Walked {
+    hits: Vec<Hit>,
+    /// If the path ends at an instance, the symbols selected for it; the one in effect is first.
+    symbols: Vec<WireGuid>,
 }
 
 /// Occurrence count of one finding with the first nodes it was seen on.
@@ -171,90 +182,6 @@ fn node_id_of(guid: WireGuid, guid_to_node_id: &BTreeMap<WireGuid, NodeId>) -> N
         .unwrap_or_else(|| NodeId::new(guid.to_string()))
 }
 
-impl SwapRows {
-    fn from_symbol_data(symbol_data: Option<&KiwiValue>) -> Self {
-        let mut rows: Vec<(Vec<WireGuid>, WireGuid)> = Vec::new();
-        for row in rows_of(symbol_data, "symbolOverrides") {
-            let Some(symbol) = row.field("overriddenSymbolID").and_then(vguid) else {
-                continue;
-            };
-            let path: Vec<WireGuid> = rows_of(row.field("guidPath"), "guids")
-                .iter()
-                .filter_map(vguid)
-                .collect();
-            if !path.is_empty() {
-                rows.push((path, symbol));
-            }
-        }
-        // The sort is stable, so the last wire row of a repeated path wins.
-        rows.sort_by(|a, b| a.0.cmp(&b.0));
-        let mut unique: Vec<(Vec<WireGuid>, WireGuid)> = Vec::with_capacity(rows.len());
-        for row in rows {
-            if unique.last().is_some_and(|prev| prev.0 == row.0) {
-                unique.pop();
-            }
-            unique.push(row);
-        }
-        Self(unique)
-    }
-
-    fn heap_bytes(&self) -> usize {
-        let rows = self.0.capacity() * std::mem::size_of::<(Vec<WireGuid>, WireGuid)>();
-        self.0.iter().fold(rows, |total, (path, _)| {
-            total.saturating_add(path.capacity() * std::mem::size_of::<WireGuid>())
-        })
-    }
-
-    /// The symbol swapped in at `trail`; every raw segment must denote the step it is matched with.
-    fn target(&self, index: &OverridePathIndex, trail: &[Step]) -> Option<WireGuid> {
-        if self.0.is_empty() {
-            return None;
-        }
-        let mut stack = vec![(self.0.as_slice(), 0_usize, 0_usize)];
-        while let Some((rows, depth, matched)) = stack.pop() {
-            let Some(step) = trail.get(matched) else {
-                if let Some((path, symbol)) = rows.first()
-                    && path.len() == depth
-                {
-                    return Some(*symbol);
-                }
-                continue;
-            };
-            // Pushed in reverse preference: skipping the master root, then the key, then the GUID.
-            let root = step.master;
-            let root_key = root.and_then(|r| index.key_within(root, r));
-            let node_key = index.key_within(root, step.node);
-            for (segment, next) in [
-                (root_key, matched),
-                (root, matched),
-                (node_key, matched + 1),
-                (Some(step.node), matched + 1),
-            ] {
-                let Some(segment) = segment else {
-                    continue;
-                };
-                let narrowed = narrow(rows, depth, segment);
-                if !narrowed.is_empty() {
-                    stack.push((narrowed, depth + 1, next));
-                }
-            }
-        }
-        None
-    }
-}
-
-/// The rows whose segment at `depth` is `segment`; all `rows` share their first `depth` segments.
-fn narrow(
-    rows: &[(Vec<WireGuid>, WireGuid)],
-    depth: usize,
-    segment: WireGuid,
-) -> &[(Vec<WireGuid>, WireGuid)] {
-    let start = rows.partition_point(|(path, _)| path.get(depth) < Some(&segment));
-    let rest = &rows[start..];
-    let len = rest.partition_point(|(path, _)| path.get(depth) == Some(&segment));
-    &rest[..len]
-}
-
 impl InstanceFacts {
     fn from_nc(nc: &KiwiValue) -> Self {
         let symbol_data = nc.field("symbolData");
@@ -262,7 +189,7 @@ impl InstanceFacts {
             symbol: symbol_data
                 .and_then(|sd| sd.field("symbolID"))
                 .and_then(vguid),
-            swaps: SwapRows::from_symbol_data(symbol_data),
+            swaps: InstanceSwaps::from_nc(nc),
         }
     }
 }
@@ -272,10 +199,12 @@ impl InstanceFacts {
 pub(super) struct OverridePathIndex {
     nodes: BTreeMap<WireGuid, NodeFacts>,
     instances: BTreeMap<WireGuid, InstanceFacts>,
+    prop_defs: PropDefs,
     keyed_count: usize,
     /// Built on first use, once every master is recorded; sorted for range lookups.
     keyed: OnceCell<Vec<KeyedNode>>,
     unresolved: Tally,
+    outside: Tally,
     ambiguous: Tally,
     collisions: Tally,
     non_finite: Tally,
@@ -308,9 +237,10 @@ impl OverridePathIndex {
                 _ => None,
             },
             role,
+            swap_prop: swap_prop_ref(nc).filter(|_| role == Role::Instance),
         };
         let instance = (role == Role::Instance).then(|| InstanceFacts::from_nc(nc));
-        let mut bytes = NODE_ENTRY_BYTES;
+        let mut bytes = NODE_ENTRY_BYTES.saturating_add(PropDefs::bytes_of(nc));
         if facts.override_key.is_some() {
             bytes += KEYED_ENTRY_BYTES;
         }
@@ -322,6 +252,7 @@ impl OverridePathIndex {
         self.keyed.take();
         self.keyed_count += usize::from(facts.override_key.is_some());
         self.nodes.insert(guid, facts);
+        self.prop_defs.record(nc, guid);
         if let Some(instance) = instance {
             self.instances.insert(guid, instance);
         }
@@ -392,18 +323,28 @@ impl OverridePathIndex {
         guids: &[WireGuid],
         guid_to_node_id: &BTreeMap<WireGuid, NodeId>,
     ) -> Vec<WireGuid> {
-        let hits = self.walk(&scope.facts, guids, guid_to_node_id);
-        hits.into_iter().map(|hit| hit.guid).collect()
+        let walked = self.walk(&scope.facts, guids, guid_to_node_id);
+        walked.hits.into_iter().map(|hit| hit.guid).collect()
     }
 
-    /// Like `resolve_guids` but as node ids, counting unresolved segments for the import report.
+    /// The symbols selected for the instance at the end of a path, by itself or by an outer instance.
+    pub(super) fn instance_symbols(
+        &self,
+        scope: &InstanceOverrideScope,
+        guids: &[WireGuid],
+        guid_to_node_id: &BTreeMap<WireGuid, NodeId>,
+    ) -> Vec<WireGuid> {
+        self.walk(&scope.facts, guids, guid_to_node_id).symbols
+    }
+
+    /// Like `resolve_guids` but as node ids, counting unresolved and outside segments for the import report.
     pub(super) fn resolve_path(
         &self,
         scope: &InstanceOverrideScope,
         guids: &[WireGuid],
         guid_to_node_id: &BTreeMap<WireGuid, NodeId>,
     ) -> Vec<NodeId> {
-        let hits = self.walk(&scope.facts, guids, guid_to_node_id);
+        let hits = self.walk(&scope.facts, guids, guid_to_node_id).hits;
         self.tally(scope.owner, &hits);
         hits.into_iter()
             .map(|hit| node_id_of(hit.guid, guid_to_node_id))
@@ -453,6 +394,11 @@ impl OverridePathIndex {
                 "an instance override path names a layer that is not in the file",
             ),
             (
+                &self.outside,
+                "OverridePathOutsideComponent",
+                "an instance override path names a layer that is not in the component the instance uses, so the override has no effect there",
+            ),
+            (
                 &self.ambiguous,
                 "AmbiguousOverrideKey",
                 "several layers of one component share an override key; the lowest GUID was used",
@@ -470,7 +416,7 @@ impl OverridePathIndex {
             (
                 &self.duplicate_facts,
                 "DuplicateStoredGeometryPath",
-                "two stored boxes or text decorations name the same layer; only the first was kept",
+                "two stored boxes, text decorations or stroke outlines name the same layer; only the first was kept",
             ),
         ] {
             tally.report(code, message, guid_to_node_id, &mut out);
@@ -618,6 +564,7 @@ impl OverridePathIndex {
             match hit.outcome {
                 Outcome::Found => {}
                 Outcome::Ambiguous => self.ambiguous.note(owner),
+                Outcome::Outside => self.outside.note(owner),
                 Outcome::Unresolved => self.unresolved.note(owner),
             }
         }
@@ -632,7 +579,7 @@ impl OverridePathIndex {
     ) -> Vec<Hit> {
         let no_facts = InstanceFacts::default();
         let facts = self.instances.get(&owner).unwrap_or(&no_facts);
-        self.walk(facts, guids, guid_to_node_id)
+        self.walk(facts, guids, guid_to_node_id).hits
     }
 
     /// Resolves `guids` left to right, entering the master of every instance on the way.
@@ -641,10 +588,14 @@ impl OverridePathIndex {
         outer: &InstanceFacts,
         guids: &[WireGuid],
         guid_to_node_id: &BTreeMap<WireGuid, NodeId>,
-    ) -> Vec<Hit> {
+    ) -> Walked {
         let mut master = outer.symbol;
         let mut trail: Vec<Step> = Vec::with_capacity(guids.len());
-        let mut enclosing: Vec<(usize, &SwapRows)> = vec![(0, &outer.swaps)];
+        let mut levels: Vec<(usize, &InstanceFacts)> = vec![(0, outer)];
+        let mut host = Host {
+            end: 0,
+            symbols: outer.symbol.into_iter().collect(),
+        };
         let mut hits = Vec::with_capacity(guids.len());
         for &segment in guids {
             let hit = self.resolve_segment(master, segment, guid_to_node_id);
@@ -664,20 +615,29 @@ impl OverridePathIndex {
                 continue;
             }
             // Past the nesting limit only the document-wide lookup is left, so cyclic masters end.
-            if enclosing.len() > HARD_MAX_INSTANCE_DEPTH {
+            if levels.len() > HARD_MAX_INSTANCE_DEPTH {
                 master = None;
                 continue;
             }
-            let swapped = enclosing
-                .iter()
-                .find_map(|(start, rows)| rows.target(self, &trail[*start..]));
             let own = self.instances.get(&hit.guid);
-            master = swapped.or_else(|| own.and_then(|facts| facts.symbol));
+            let mut symbols = self.swapped_symbols(&levels, &trail, &host);
+            symbols.extend(own.and_then(|facts| facts.symbol));
+            master = symbols.first().copied();
+            host = Host {
+                end: trail.len(),
+                symbols,
+            };
             if let Some(facts) = own {
-                enclosing.push((trail.len(), &facts.swaps));
+                levels.push((trail.len(), facts));
             }
         }
-        hits
+        let ends_at_host = host.end == trail.len();
+        let symbols = if ends_at_host {
+            host.symbols
+        } else {
+            Vec::new()
+        };
+        Walked { hits, symbols }
     }
 
     fn resolve_segment(
@@ -689,10 +649,12 @@ impl OverridePathIndex {
         if let Some(hit) = master.and_then(|m| self.resolve_in_master(m, segment)) {
             return hit;
         }
-        let outcome = if guid_to_node_id.contains_key(&segment) {
-            Outcome::Found
-        } else {
+        let outcome = if !guid_to_node_id.contains_key(&segment) {
             Outcome::Unresolved
+        } else if master.is_some_and(|m| self.is_outside(segment, m)) {
+            Outcome::Outside
+        } else {
+            Outcome::Found
         };
         Hit {
             guid: segment,
@@ -722,6 +684,16 @@ impl OverridePathIndex {
             Outcome::Found
         };
         Some(Hit { guid, outcome })
+    }
+
+    /// Whether `node`, which `master` does not contain, belongs to another part of the file.
+    ///
+    /// Unknown for nodes that are not indexed, and false for layers placed in a slot of an instance.
+    fn is_outside(&self, node: WireGuid, master: WireGuid) -> bool {
+        let top = self.lineage(node).last();
+        let above = top.and_then(|(_, facts)| self.nodes.get(&facts.parent?));
+        let in_slot = above.is_some_and(|facts| facts.role == Role::Instance);
+        top.is_some() && !in_slot && self.nodes.contains_key(&master)
     }
 
     fn keyed_nodes(&self) -> &[KeyedNode] {

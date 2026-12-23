@@ -3,9 +3,15 @@ use std::collections::BTreeMap;
 use tiny_skia::FillRule;
 
 use crate::error::{DesignError, DesignResult};
-use crate::ir::{BooleanOp, MaskKind, NodeId, NodeKind, NodeRecord, OccurrenceId, Transform2D};
+use crate::ir::{
+    BooleanOp, CapabilityDiagnostic, MaskKind, NodeId, NodeKind, NodeRecord, OccurrenceId,
+    Transform2D,
+};
 use crate::layout::{ResolvedOccurrence, resolve_occurrence};
 use crate::limits::MAX_AST_DEPTH;
+use crate::raster::display_list::record_scene::{
+    EMPTY_OUTLINE_MASK, MISSING_MASK_OUTLINE, NESTED_OUTLINE_MASK,
+};
 use crate::raster::{
     build_node_path, rasterize_boolean_mask_coverage, resolve_fill_rule, resolve_occurrence_box,
 };
@@ -29,6 +35,24 @@ impl<'a> SvgExportContext<'a> {
         let id = self.alloc_id("mask");
         let mut inner = BudgetedStringBuf::new(self.budget)?;
         let mask_type = match mask_kind {
+            MaskKind::Vector if mask_node.kind == NodeKind::Group => {
+                let has_outline =
+                    match resolve_occurrence(self.doc, self.resolved, mask_occ, mask_src) {
+                        Some(group) => self.emit_mask_outline(
+                            &group,
+                            parent_origin,
+                            parent_world_ts,
+                            crop_shift,
+                            &mut inner,
+                            3,
+                        )?,
+                        None => false,
+                    };
+                if !has_outline {
+                    self.note_mask_outline(EMPTY_OUTLINE_MASK, mask_node);
+                }
+                "alpha"
+            }
             MaskKind::Vector => {
                 let (ax, ay, w, h) =
                     resolve_occurrence_box(self.resolved, mask_occ, mask_node, parent_origin);
@@ -102,6 +126,93 @@ impl<'a> SvgExportContext<'a> {
         self.defs.push_str(final_inner.as_str())?;
         self.defs.push_str("    </mask>\n")?;
         Ok(id)
+    }
+
+    fn note_mask_outline(&mut self, (code, message): (&str, &str), node: &NodeRecord) {
+        self.push_diagnostic_dedup(CapabilityDiagnostic {
+            code: code.to_owned(),
+            node_id: Some(node.id.as_str().to_owned()),
+            message: message.to_owned(),
+        });
+    }
+
+    /// Fills the outline of the node, or those of all children of a group; false if there is none.
+    fn emit_mask_outline(
+        &mut self,
+        occ: &ResolvedOccurrence<'_>,
+        parent_origin: Option<(f32, f32)>,
+        parent_world_ts: Option<Transform2D>,
+        crop_shift: (f32, f32),
+        out: &mut BudgetedStringBuf<'a>,
+        depth: usize,
+    ) -> DesignResult<bool> {
+        let node = occ.node.as_ref();
+        let (x, y, w, h) = resolve_occurrence_box(self.resolved, &occ.occ_id, node, parent_origin);
+        let transforms = self.resolve_occurrence_transforms(
+            &occ.occ_id,
+            node,
+            x,
+            y,
+            w,
+            h,
+            parent_origin,
+            parent_world_ts,
+            crop_shift,
+            None,
+        );
+        if node.kind != NodeKind::Group {
+            let has_outline = self.emit_boolean_operand_in_color(
+                occ,
+                (x, y),
+                transforms.world_ts,
+                transforms.svg_transform.as_deref(),
+                crop_shift,
+                w,
+                h,
+                "#ffffff",
+                out,
+                depth,
+                0,
+            )?;
+            if !has_outline {
+                self.note_mask_outline(MISSING_MASK_OUTLINE, node);
+            }
+            return Ok(has_outline);
+        }
+
+        let mut inner = BudgetedStringBuf::new(self.budget)?;
+        let mut has_outline = false;
+        for (child_occ, child_src) in &occ.children {
+            let child = resolve_occurrence(self.doc, self.resolved, child_occ, child_src);
+            let Some(child) = child.filter(|c| c.node.visible) else {
+                continue;
+            };
+            if child.node.is_mask {
+                self.note_mask_outline(NESTED_OUTLINE_MASK, &child.node);
+            }
+            has_outline |= self.emit_mask_outline(
+                &child,
+                Some((x, y)),
+                Some(transforms.world_ts),
+                crop_shift,
+                &mut inner,
+                depth + 1,
+            )?;
+        }
+        if !has_outline {
+            return Ok(false);
+        }
+        let mut attrs = BTreeMap::new();
+        if let Some(ts) = transforms.svg_transform {
+            attrs.insert("transform", ts);
+        }
+        write_indent(out, depth)?;
+        write_tag(out, "g", &attrs, false)?;
+        out.push('\n')?;
+        out.push_str(inner.as_str())?;
+        write_indent(out, depth)?;
+        out.push_str("</g>\n")?;
+        Ok(true)
     }
 
     pub(super) fn register_clip_path(
@@ -620,6 +731,115 @@ impl<'a> SvgExportContext<'a> {
                 }
                 Ok(Some((acc_mask, bounds)))
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{EmptyAssets, export_svg_with_budget};
+    use super::*;
+    use crate::ir::{
+        AkDesignDocument, BlendMode, ColorRgba, CornerRadii, Paint, PaintKind, ResolvedView,
+    };
+    use crate::limits::RequestMemoryBudget;
+    use crate::raster::{RasterOptions, Rasterizer, RenderBackend};
+    use crate::text_icons::{CosmicTextShaper, LucideIconResolver};
+
+    fn node(id: &str, kind: NodeKind, [x, y, w, h]: [f32; 4], children: &[&str]) -> NodeRecord {
+        let mut transform = Transform2D::identity();
+        (transform.m02, transform.m12) = (x, y);
+        NodeRecord {
+            id: NodeId::new(id),
+            kind,
+            transform,
+            width: w,
+            height: h,
+            children: children.iter().map(|c| NodeId::new(*c)).collect(),
+            ..NodeRecord::default()
+        }
+    }
+
+    /// Alpha at `points` of a red square behind an outline mask on a group, the SVG, and the codes of both.
+    fn masked_by_group(
+        children: &[&str],
+        outlines: Vec<NodeRecord>,
+        points: &[(usize, usize)],
+    ) -> (Vec<u8>, String, [Vec<String>; 2]) {
+        let mut mask = node("mask", NodeKind::Group, [0.0, 0.0, 40.0, 40.0], children);
+        (mask.is_mask, mask.mask_kind) = (true, Some(MaskKind::Vector));
+        let mut content = node("red", NodeKind::Rectangle, [0.0, 0.0, 40.0, 40.0], &[]);
+        content.fills = vec![Paint {
+            visible: true,
+            opacity: 1.0,
+            blend_mode: BlendMode::Normal,
+            kind: PaintKind::Solid {
+                color: ColorRgba::new(1.0, 0.0, 0.0, 1.0),
+                token_ref: None,
+            },
+        }];
+        let size = [0.0, 0.0, 40.0, 40.0];
+        let root = node("root", NodeKind::Frame, size, &["mask", "red"]);
+        let nodes = [root, mask, content].into_iter().chain(outlines);
+        let doc = AkDesignDocument {
+            nodes: nodes.map(|n| (n.id.clone(), n)).collect(),
+            ..AkDesignDocument::default()
+        };
+        let (resolved, id) = (ResolvedView::default(), NodeId::new("root"));
+        let (shaper, icons) = (CosmicTextShaper::new(), LucideIconResolver::new());
+        let opts = RasterOptions {
+            backend: RenderBackend::Cpu,
+            ..RasterOptions::default()
+        };
+        let png = Rasterizer::new(&doc, &resolved, &EmptyAssets, &shaper, &icons)
+            .render_node(&id, &opts)
+            .unwrap();
+        let budget = RequestMemoryBudget::default();
+        let svg =
+            export_svg_with_budget(&doc, &id, &resolved, &EmptyAssets, &shaper, &icons, &budget)
+                .unwrap();
+        let width = png.image.width as usize;
+        let alphas = points
+            .iter()
+            .map(|(x, y)| png.image.pixels[(y * width + x) * 4 + 3])
+            .collect();
+        let codes = [png.diagnostics, svg.diagnostics]
+            .map(|diags| diags.into_iter().map(|d| d.code).collect());
+        (alphas, svg.svg, codes)
+    }
+
+    #[test]
+    fn a_group_outline_mask_is_the_union_of_its_child_outlines() {
+        let mut round = node("round", NodeKind::Rectangle, [0.0, 0.0, 16.0, 40.0], &[]);
+        round.corner_radii = CornerRadii {
+            top_left: 8.0,
+            top_right: 8.0,
+            bottom_right: 8.0,
+            bottom_left: 8.0,
+        };
+        let inner = node("inner", NodeKind::Group, [24.0, 0.0, 16.0, 40.0], &["dot"]);
+        let dot = node("dot", NodeKind::Ellipse, [0.0, 0.0, 16.0, 16.0], &[]);
+        let mut hidden = node("hidden", NodeKind::Rectangle, [0.0, 0.0, 40.0, 40.0], &[]);
+        hidden.visible = false;
+        let points = [(8, 20), (0, 0), (20, 20), (32, 8), (24, 0), (32, 30)];
+        let children = ["round", "inner", "hidden"];
+        let (alphas, svg, codes) =
+            masked_by_group(&children, vec![round, inner, dot, hidden], &points);
+        assert_eq!(alphas, [255, 0, 0, 255, 0, 0]);
+        assert!(
+            svg.contains(r#"rx="8""#) && svg.contains("<ellipse"),
+            "{svg}"
+        );
+        assert_eq!(codes, [Vec::<String>::new(), Vec::new()]);
+    }
+
+    #[test]
+    fn a_group_outline_mask_without_outlines_hides_its_content_and_says_so() {
+        let text = node("text", NodeKind::Text, [0.0, 0.0, 40.0, 40.0], &[]);
+        let (alphas, _, codes) = masked_by_group(&["text"], vec![text], &[(20, 20)]);
+        assert_eq!(alphas, [0]);
+        for codes in codes {
+            assert_eq!(codes, [MISSING_MASK_OUTLINE.0, EMPTY_OUTLINE_MASK.0]);
         }
     }
 }

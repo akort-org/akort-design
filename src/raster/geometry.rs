@@ -8,6 +8,7 @@ use crate::error::{DesignError, DesignResult};
 use crate::ir::{CornerRadii, EllipseArc, NodeKind, NodeRecord, Stroke, StrokeAlign, StrokeCap};
 use crate::limits::MAX_POLYGON_SIDES;
 
+use super::corner_radii::{clamp_corner_radii, clamp_edge_shoulders};
 use super::svg_export;
 
 /// Inner radius ratio from which an ellipse arc counts as a bare outline.
@@ -134,32 +135,15 @@ pub(crate) fn build_rounded_rect_path(
     if w <= 0.0 || h <= 0.0 {
         return None;
     }
-    let mut tl = radii.top_left.max(0.0);
-    let mut tr = radii.top_right.max(0.0);
-    let mut br = radii.bottom_right.max(0.0);
-    let mut bl = radii.bottom_left.max(0.0);
-
+    let CornerRadii {
+        top_left: tl,
+        top_right: tr,
+        bottom_right: br,
+        bottom_left: bl,
+    } = clamp_corner_radii(w, h, radii);
     if tl <= 1e-4 && tr <= 1e-4 && br <= 1e-4 && bl <= 1e-4 {
         return Rect::from_xywh(0.0, 0.0, w, h).map(PathBuilder::from_rect);
     }
-
-    let mut scale = 1.0_f32;
-    if tl + tr > w {
-        scale = scale.min(w / (tl + tr));
-    }
-    if bl + br > w {
-        scale = scale.min(w / (bl + br));
-    }
-    if tl + bl > h {
-        scale = scale.min(h / (tl + bl));
-    }
-    if tr + br > h {
-        scale = scale.min(h / (tr + br));
-    }
-    tl *= scale;
-    tr *= scale;
-    br *= scale;
-    bl *= scale;
 
     let s = smoothing.clamp(0.0, 1.0);
     let kappa = 0.552_284_8_f32;
@@ -167,32 +151,10 @@ pub(crate) fn build_rounded_rect_path(
     let ext_factor = 1.0 + s * 0.52;
     let handle_ratio = kappa + s * 0.12;
 
-    let clamp_edge_shoulders = |r1: f32, r2: f32, edge: f32| -> (f32, f32) {
-        let mut e1 = r1 * ext_factor;
-        let mut e2 = r2 * ext_factor;
-        if e1 + e2 > edge {
-            let avail = (edge - r1 - r2).max(0.0);
-            let extra1 = (e1 - r1).max(0.0);
-            let extra2 = (e2 - r2).max(0.0);
-            let extra_sum = extra1 + extra2;
-            if extra_sum > avail && extra_sum > 0.0 {
-                let k = avail / extra_sum;
-                e1 = r1 + extra1 * k;
-                e2 = r2 + extra2 * k;
-            }
-            if e1 + e2 > edge && e1 + e2 > 0.0 {
-                let s = edge / (e1 + e2);
-                e1 *= s;
-                e2 *= s;
-            }
-        }
-        (e1, e2)
-    };
-
-    let (tl_x, tr_x) = clamp_edge_shoulders(tl, tr, w);
-    let (tr_y, br_y) = clamp_edge_shoulders(tr, br, h);
-    let (br_x, bl_x) = clamp_edge_shoulders(br, bl, w);
-    let (bl_y, tl_y) = clamp_edge_shoulders(bl, tl, h);
+    let (tl_x, tr_x) = clamp_edge_shoulders(tl, tr, ext_factor, w);
+    let (tr_y, br_y) = clamp_edge_shoulders(tr, br, ext_factor, h);
+    let (br_x, bl_x) = clamp_edge_shoulders(br, bl, ext_factor, w);
+    let (bl_y, tl_y) = clamp_edge_shoulders(bl, tl, ext_factor, h);
 
     let mut pb = PathBuilder::new();
     pb.move_to(tl_x, 0.0);

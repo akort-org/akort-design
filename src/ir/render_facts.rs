@@ -61,33 +61,59 @@ impl PartialEq for StoredBox {
 
 impl Eq for StoredBox {}
 
-/// Stored boxes by path.
+/// How much larger an instance shows the layers of its component; the factor compares by its bits.
+#[derive(Debug, Clone, Copy)]
+pub struct InstanceScale {
+    /// The instance itself.
+    pub instance: WireGuid,
+    /// The factor as stored, usable or not.
+    pub factor: f32,
+}
+
+impl InstanceScale {
+    /// Whether the factor can scale a layer; [`StoredBoxTable::scale_of`] ignores any other.
+    pub fn is_usable(&self) -> bool {
+        self.factor.is_finite() && self.factor > 0.0
+    }
+}
+
+impl PartialEq for InstanceScale {
+    fn eq(&self, other: &Self) -> bool {
+        self.instance == other.instance && self.factor.to_bits() == other.factor.to_bits()
+    }
+}
+
+impl Eq for InstanceScale {}
+
+/// Stored boxes by path, and the scales of the instances they are in.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StoredBoxTable {
     paths: Vec<WireGuid>,
     entries: Vec<StoredBox>,
+    scales: Vec<InstanceScale>,
 }
 
 impl StoredBoxTable {
-    /// Number of entries.
+    /// Number of entries, without scales.
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
-    /// Whether there is no entry.
+    /// Whether there is neither an entry nor a scale.
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.entries.is_empty() && self.scales.is_empty()
     }
 
     /// Heap bytes allocated, used or not.
     pub fn heap_bytes(&self) -> usize {
-        vec_bytes(&self.paths) + vec_bytes(&self.entries)
+        vec_bytes(&self.paths) + vec_bytes(&self.entries) + vec_bytes(&self.scales)
     }
 
     /// Frees unused capacity; the caller shrinks the reservation to [`Self::heap_bytes`].
     pub fn shrink_to_fit(&mut self) {
         self.paths.shrink_to_fit();
         self.entries.shrink_to_fit();
+        self.scales.shrink_to_fit();
     }
 
     /// Adds an entry, charging every growth to `reservation`; an error adds nothing.
@@ -111,16 +137,60 @@ impl StoredBoxTable {
         Ok(())
     }
 
+    /// Adds the scale of `instance`, charged like [`Self::push`]; an error adds nothing.
+    pub fn push_scale(
+        &mut self,
+        instance: WireGuid,
+        factor: f32,
+        budget: &RequestMemoryBudget,
+        reservation: &mut MemoryReservation,
+    ) -> DesignResult<()> {
+        reserve_charged(&mut self.scales, 1, budget, reservation)?;
+        self.scales.push(InstanceScale { instance, factor });
+        Ok(())
+    }
+
+    /// Every scale, also those that are not usable.
+    pub fn scales(&self) -> &[InstanceScale] {
+        &self.scales
+    }
+
+    /// The product of the usable factors of `instances`; needs [`Self::sort_and_dedup`] first.
+    pub fn scale_of(&self, instances: &[WireGuid]) -> f32 {
+        if self.scales.is_empty() {
+            return 1.0;
+        }
+        let scales = instances.iter().filter_map(|guid| {
+            let found = self.scales.binary_search_by_key(guid, |s| s.instance);
+            found.ok().map(|index| &self.scales[index])
+        });
+        scales
+            .filter(|scale| scale.is_usable())
+            .map(|scale| scale.factor)
+            .product()
+    }
+
     /// Lets `f` rewrite the path of each entry in place; call [`Self::sort_and_dedup`] afterwards.
+    ///
+    /// A scale belongs to the instance's own GUID, which needs no rewriting.
     pub fn remap_paths(&mut self, f: impl FnMut(&mut [WireGuid])) {
         remap(&mut self.paths, &self.entries, f);
     }
 
-    /// Sorts by path and keeps the entry pushed first of equal paths.
+    /// Sorts by path or instance and keeps the entry and the scale pushed first of equal ones.
     ///
-    /// Returns the first GUID of every dropped entry's path.
+    /// Returns the first GUID of every dropped entry's path and the instance of every dropped scale.
     pub fn sort_and_dedup(&mut self) -> Vec<WireGuid> {
-        sort_and_dedup(&self.paths, &mut self.entries)
+        let mut dropped = sort_and_dedup(&self.paths, &mut self.entries);
+        self.scales.sort_by_key(|scale| scale.instance);
+        self.scales.dedup_by(|later, first| {
+            let same = later.instance == first.instance;
+            if same {
+                dropped.push(later.instance);
+            }
+            same
+        });
+        dropped
     }
 
     /// The entry of exactly `path`; needs [`Self::sort_and_dedup`] first.
@@ -130,13 +200,21 @@ impl StoredBoxTable {
 
     /// Size and transform of the last node of `trail`, which starts at the outermost instance.
     ///
-    /// The outermost path that states a value wins, for size and transform separately. Needs
+    /// The outermost path that states a value wins, for size and transform separately. A stated value is final
+    /// for the instance its path starts at, so only the instances around that one scale it. Needs
     /// [`Self::sort_and_dedup`] first.
     pub fn lookup(&self, trail: &[WireGuid]) -> (Option<[f32; 2]>, Option<[f32; 6]>) {
         let (mut size, mut transform) = (None, None);
-        for entry in find_suffixes(&self.paths, &self.entries, trail) {
-            size = size.or(entry.size);
-            transform = transform.or(entry.transform);
+        for start in 0..trail.len() {
+            let Some(entry) = find(&self.paths, &self.entries, &trail[start..]) else {
+                continue;
+            };
+            let scale = self.scale_of(&trail[..start]);
+            let scaled = |value: f32| if scale == 1.0 { value } else { value * scale };
+            size = size.or(entry.size.map(|size| size.map(scaled)));
+            transform = transform.or(entry.transform.map(|[m00, m01, m02, m10, m11, m12]| {
+                [m00, m01, scaled(m02), m10, m11, scaled(m12)]
+            }));
             if size.is_some() && transform.is_some() {
                 break;
             }
@@ -536,6 +614,12 @@ mod tests {
             boxes.push(&path(ids), size, transform, budget, reservation)
         }
 
+        fn push_scale(&mut self, id: u32, factor: f32) -> DesignResult<()> {
+            let (budget, reservation) = (&self.budget, &mut self.reservation);
+            let boxes = &mut self.facts.boxes;
+            boxes.push_scale(WireGuid::new(1, id), factor, budget, reservation)
+        }
+
         fn push_rects(&mut self, ids: &[u32], rects: &[DecorationRect]) -> DesignResult<()> {
             let (budget, reservation) = (&self.budget, &mut self.reservation);
             let decorations = &mut self.facts.decorations;
@@ -628,6 +712,47 @@ mod tests {
     }
 
     #[test]
+    fn only_the_instances_around_the_one_that_states_a_value_scale_it() {
+        let mut fixture = Fixture::new(MIB);
+        fixture.push_scale(2, 2.0).unwrap();
+        fixture.push_scale(1, 1.25).unwrap();
+        let (size, turned) = ([4.0, 8.0], [0.0, -1.0, 4.0, 1.0, 0.0, 8.0]);
+        for ids in [&[1, 2, 3][..], &[2, 4], &[5], &[6]] {
+            fixture.push_box(ids, Some(size), Some(turned)).unwrap();
+        }
+        fixture.push_box(&[1, 2, 6], Some(size), None).unwrap();
+        let boxes = &mut fixture.facts.boxes;
+        assert!(boxes.sort_and_dedup().is_empty());
+        for (layer, size_scale, offset_scale) in
+            [(3, 1.0, 1.0), (4, 1.25, 1.25), (5, 2.5, 2.5), (6, 1.0, 2.5)]
+        {
+            let size = size.map(|side| side * size_scale);
+            let (x, y) = (4.0 * offset_scale, 8.0 * offset_scale);
+            let expected = (Some(size), Some([0.0, -1.0, x, 1.0, 0.0, y]));
+            assert_eq!(boxes.lookup(&path(&[1, 2, layer])), expected, "{layer}");
+        }
+        assert_eq!(boxes.lookup(&path(&[1, 2, 7])), (None, None));
+    }
+
+    #[test]
+    fn unusable_scales_are_ignored_and_repeated_ones_reported() {
+        let mut fixture = Fixture::new(MIB);
+        assert_eq!(fixture.facts.boxes.scale_of(&path(&[1])), 1.0);
+        let unusable = [(5, 0.0), (3, f32::NAN), (4, -2.0), (2, f32::INFINITY)];
+        for (id, factor) in [(1, 0.5)].into_iter().chain(unusable).chain([(1, 3.0)]) {
+            fixture.push_scale(id, factor).unwrap();
+        }
+        assert!(!fixture.facts.is_empty());
+        let boxes = &mut fixture.facts.boxes;
+        assert_eq!(boxes.sort_and_dedup(), path(&[1]));
+        assert_eq!((boxes.len(), boxes.scales().len()), (0, 5));
+        assert_eq!(*boxes, boxes.clone(), "NaN equals itself");
+        let usable = boxes.scales().iter().map(InstanceScale::is_usable);
+        assert!(usable.eq([true, false, false, false, false]));
+        assert_eq!(boxes.scale_of(&path(&[1, 2, 3, 4, 5, 6])), 0.5);
+    }
+
+    #[test]
     fn an_empty_entry_hides_the_inner_one() {
         let mut fixture = Fixture::new(MIB);
         fixture.push_rects(&[2], &[rect(7, 0.0)]).unwrap();
@@ -685,6 +810,22 @@ mod tests {
     }
 
     #[test]
+    fn a_stroke_run_keeps_its_outlines_when_remapping_reorders_the_entries() {
+        let mut fixture = Fixture::new(MIB);
+        let (first, second) = ([7, 4, 9].map(outline), [2, 3].map(outline));
+        fixture.push_outlines(&[5, 10], &first).unwrap();
+        fixture.push_outlines(&[5, 20], &second).unwrap();
+        let strokes = &mut fixture.facts.derived_strokes;
+        strokes.remap_paths(|path| path[1].local_id = 50 - path[1].local_id);
+        assert!(strokes.sort_and_dedup().is_empty());
+        let entries = strokes.entries();
+        let runs: Vec<_> = entries.map(|(p, run)| (p, strokes.outlines(run))).collect();
+        let (low, high) = (path(&[5, 30]), path(&[5, 40]));
+        assert_eq!(runs, [(&low[..], &second[..]), (&high[..], &first[..])]);
+        assert!(runs[1].1[0].even_odd && !runs[1].1[1].even_odd);
+    }
+
+    #[test]
     fn an_empty_path_and_an_index_past_u32_are_errors() {
         let mut fixture = Fixture::new(MIB);
         for result in [
@@ -706,7 +847,8 @@ mod tests {
     #[test]
     fn a_full_budget_leaves_the_tables_unchanged() {
         type Push = fn(&mut Fixture, u32) -> DesignResult<()>;
-        let pushes: [Push; 3] = [
+        let pushes: [Push; 4] = [
+            |fixture, id| fixture.push_scale(id, 2.0),
             |fixture, id| fixture.push_box(&[1, id], Some([1.0, 2.0]), None),
             |fixture, id| fixture.push_rects(&[1, id], &[rect(id, 0.0); 3]),
             |fixture, id| fixture.push_outlines(&[1, id], &[outline(id); 3]),

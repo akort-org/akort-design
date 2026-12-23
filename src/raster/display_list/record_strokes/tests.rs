@@ -1,13 +1,28 @@
+use tiny_skia::{PathBuilder, Rect};
+
 use super::*;
-use crate::ir::wire_render_only::RetainedMessageBuilder;
+use crate::ir::wire_render_only::{RetainedMessage, RetainedMessageBuilder};
 use crate::ir::{
-    CompactWireStore, EllipseArc, FontFaceData, Paint, PaintKind, RawBlobRef, ResolvedView,
-    ShapedText, SharedPreservedFigData, TextData, TextMetrics,
+    CompactWireStore, CornerRadii, DerivedStrokeOutline, EllipseArc, ExpandedInstance,
+    FontFaceData, Paint, PaintKind, RawBlobRef, RenderFacts, ResolvedView, ShapedText,
+    SharedPreservedFigData, StrokeWeights, TextData, TextMetrics,
 };
-use crate::limits::DesignLimits;
+use crate::limits::{DesignLimits, MemoryReservation};
+use crate::raster::build_rounded_rect_path;
 use crate::raster::display_list::DisplayList;
 use crate::raster::display_list::record_ctx::RecordInputs;
 use crate::traits::{IconResolver, TextShaper};
+
+const LEAF: WireGuid = guid(2);
+const INNER: WireGuid = guid(8);
+const OUTER: WireGuid = guid(9);
+
+const fn guid(local_id: u32) -> WireGuid {
+    WireGuid {
+        session_id: 1,
+        local_id,
+    }
+}
 
 type Opt = Option<f32>;
 struct Noop;
@@ -52,12 +67,29 @@ fn make_ctx<'a>(
     RecordContext::new(inputs, [0.0, 0.0, 100.0, 100.0], None).unwrap()
 }
 
-/// Records the strokes of `n` as `record_scene` does; also returns its shape path.
+/// Records the strokes of `n` at its own size, outside any instance; also returns its shape path.
 fn record(doc: &AkDesignDocument, n: &NodeRecord) -> (DisplayList, Option<PathId>) {
-    let (resolved, noop, w, h) = (ResolvedView::default(), Noop, n.width, n.height);
-    let mut ctx = make_ctx(doc, &resolved, &noop);
     let occ_id = OccurrenceId::new(n.id.as_str());
-    let prep = prepare_node_strokes(&mut ctx, n, &occ_id, &n.id, w, h).unwrap();
+    record_at(
+        doc,
+        &ResolvedView::default(),
+        n,
+        &occ_id,
+        [n.width, n.height],
+    )
+}
+
+/// Records the strokes of `n` as `record_scene` does for the occurrence `occ_id`; also returns its shape path.
+fn record_at(
+    doc: &AkDesignDocument,
+    resolved: &ResolvedView,
+    n: &NodeRecord,
+    occ_id: &OccurrenceId,
+    [w, h]: [f32; 2],
+) -> (DisplayList, Option<PathId>) {
+    let noop = Noop;
+    let mut ctx = make_ctx(doc, resolved, &noop);
+    let prep = prepare_node_strokes(&mut ctx, n, occ_id, &n.id, w, h).unwrap();
     let path = ctx.build_node_path_for_ctx(n, w, h).unwrap();
     assert!(path.is_some() || prep.has_geometry(), "strokes are dropped");
     let shape = path.map(|p| ctx.push_skia_path(&p).unwrap());
@@ -119,22 +151,103 @@ fn extra_blob_doc(index: u32, bytes: &[u8]) -> AkDesignDocument {
 
 /// A render-only import that holds `node` and `blobs`.
 fn render_only_doc(node: &NodeRecord, blobs: &[&[u8]]) -> AkDesignDocument {
+    derived_doc(node, blobs, &[], &[])
+}
+
+type StoredOutlines<'a> = (&'a [WireGuid], &'a [DerivedStrokeOutline]);
+type StoredSize<'a> = (&'a [WireGuid], [f32; 2]);
+
+/// A render-only import that also holds stroke outlines and sizes stated by instances.
+fn derived_doc(
+    node: &NodeRecord,
+    blobs: &[&[u8]],
+    strokes: &[StoredOutlines<'_>],
+    sizes: &[StoredSize<'_>],
+) -> AkDesignDocument {
     let budget = RequestMemoryBudget::new(1024 * 1024);
-    let mut builder = RetainedMessageBuilder::new(&budget).unwrap();
+    let mut charge = budget.try_reserve(0).unwrap();
+    let mut facts = RenderFacts::default();
+    for (path, outlines) in strokes {
+        let table = &mut facts.derived_strokes;
+        table.push(path, outlines, &budget, &mut charge).unwrap();
+    }
+    for (path, size) in sizes {
+        let table = &mut facts.boxes;
+        table
+            .push(path, Some(*size), None, &budget, &mut charge)
+            .unwrap();
+    }
+    facts.derived_strokes.sort_and_dedup();
+    facts.boxes.sort_and_dedup();
+    doc_with_facts(node, blobs, facts, charge, &budget)
+}
+
+/// A render-only import that holds `node`, `blobs` and `facts`, which `charge` pays for.
+fn doc_with_facts(
+    node: &NodeRecord,
+    blobs: &[&[u8]],
+    facts: RenderFacts,
+    charge: MemoryReservation,
+    budget: &RequestMemoryBudget,
+) -> AkDesignDocument {
+    let mut builder = RetainedMessageBuilder::new(budget).unwrap();
     for blob in blobs {
         builder.push_blob(blob).unwrap();
     }
-    let kept = builder.finish().unwrap();
+    let RetainedMessage {
+        mut message,
+        blob_slices,
+        mut reservation,
+    } = builder.finish().unwrap();
+    message
+        .attach_render_facts(facts, charge, &mut reservation)
+        .unwrap();
     let mut doc = doc_of(PreservedFigData {
         wire_store: CompactWireStore {
-            render_only: Some(kept.message),
-            blob_slices: kept.blob_slices,
+            render_only: Some(message),
+            blob_slices,
             ..CompactWireStore::default()
         },
         ..PreservedFigData::default()
     });
     doc.nodes.insert(node.id.clone(), node.clone());
     doc
+}
+
+/// A view that holds `n` within `instances`, outermost first, and the occurrence of `n`, which has a stored box.
+fn view_within(n: &NodeRecord, instances: &[WireGuid]) -> (ResolvedView, OccurrenceId) {
+    let mut view = ResolvedView::default();
+    let instance = |&guid: &WireGuid| NodeRecord {
+        kind: NodeKind::Instance,
+        wire_guid: Some(guid),
+        ..NodeRecord::default()
+    };
+    let mut parent = None;
+    for (depth, record) in instances.iter().map(instance).enumerate() {
+        let id = OccurrenceId::new(format!("instance{depth}"));
+        insert_occurrence(&mut view, &id, parent.replace(id.clone()), record);
+    }
+    let leaf = OccurrenceId::new("leaf");
+    insert_occurrence(&mut view, &leaf, parent, n.clone());
+    view.stored_geometry.insert(leaf.clone());
+    (view, leaf)
+}
+
+fn insert_occurrence(
+    view: &mut ResolvedView,
+    id: &OccurrenceId,
+    parent: Option<OccurrenceId>,
+    record: NodeRecord,
+) {
+    let expanded = ExpandedInstance {
+        occurrence_id: id.clone(),
+        source_node_id: record.id.clone(),
+        component_id: None,
+        parent,
+        children: Vec::new(),
+        effective_node: record,
+    };
+    view.instances.insert(id.clone(), expanded);
 }
 
 fn triangle_blob() -> Vec<u8> {
@@ -401,12 +514,234 @@ fn stored_dashes_are_not_drawn_for_an_edited_or_editable_node() {
 }
 
 #[test]
+fn a_layer_without_stroke_paint_keeps_its_outline_for_a_stroke_of_its_geometry() {
+    let triangle = triangle_blob();
+    let n = dashed_rect(vec![0], &["NONZERO"]);
+    let stroke = &n.strokes[0];
+    let own = UnpaintedStrokeStyle {
+        weight: stroke.weight,
+        align: stroke.align,
+        cap: stroke.cap,
+        join: stroke.join,
+        miter_limit: stroke.miter_limit,
+        dash_pattern: stroke.dash_pattern.clone(),
+    };
+    let draw = |strokes: Vec<Stroke>, style: Option<UnpaintedStrokeStyle>| {
+        let stored = NodeRecord {
+            strokes,
+            unpainted_stroke_style: style.map(Box::new),
+            ..n.clone()
+        };
+        let (dl, shape) = record(&render_only_doc(&stored, &[&triangle]), &n);
+        assert_eq!(codes(&dl), "");
+        (dl, shape)
+    };
+    let (dl, shape) = draw(vec![], Some(own.clone()));
+    let want = (Some(true), vec![PathFillRule::NonZero]);
+    assert_eq!(outlines(&dl, shape), want);
+
+    let heavier = UnpaintedStrokeStyle {
+        weight: own.weight + 1.0,
+        ..own.clone()
+    };
+    let sparser = UnpaintedStrokeStyle {
+        dash_pattern: vec![4.0, 5.0],
+        ..own.clone()
+    };
+    for style in [Some(heavier), Some(sparser), None] {
+        let (dl, _) = draw(vec![], style);
+        assert_eq!(only_stroke(&dl).1.dash_pattern, [4.0, 4.0]);
+    }
+
+    // A stored stroke counts alone, whatever the unpainted geometry says.
+    let mut other = n.strokes[0].clone();
+    other.weight += 1.0;
+    let (dl, _) = draw(vec![other], Some(own));
+    assert_eq!(only_stroke(&dl).1.dash_pattern, [4.0, 4.0]);
+}
+
+const RESIZED: [f32; 2] = [40.0, 60.0];
+const MISSING: &str = "DerivedStrokeGeometryMissing";
+
+fn outline(commands_blob: u32, even_odd: bool) -> DerivedStrokeOutline {
+    DerivedStrokeOutline {
+        commands_blob,
+        even_odd,
+    }
+}
+
+/// The rectangle of [`dashed_rect`] as a layer with a GUID and no outline of its own.
+fn dashed_leaf() -> NodeRecord {
+    NodeRecord {
+        wire_guid: Some(LEAF),
+        ..dashed_rect(vec![], &[])
+    }
+}
+
+#[test]
+fn a_resized_dashed_layer_draws_the_outline_its_instance_stores() {
+    use PathFillRule::{EvenOdd, NonZero};
+    let (n, triangle) = (dashed_leaf(), triangle_blob());
+    let blobs: [&[u8]; 3] = [&triangle, &[], &[0xff]];
+    let (view, occ) = view_within(&n, &[INNER]);
+    let draw = |stored: &[DerivedStrokeOutline]| {
+        let doc = derived_doc(&n, &blobs, &[(&[INNER, LEAF], stored)], &[]);
+        record_at(&doc, &view, &n, &occ, RESIZED)
+    };
+    let (dl, shape) = draw(&[outline(0, true), outline(1, true), outline(0, false)]);
+    assert_eq!(codes(&dl), "");
+    assert_eq!(
+        outlines(&dl, shape),
+        (Some(true), vec![EvenOdd, NonZero]),
+        "the empty blob draws nothing"
+    );
+    let PaintCmd::FillPath { path, .. } = &dl.commands[1] else {
+        panic!("not an outline: {:?}", dl.commands[1]);
+    };
+    let points = &dl.path(*path).unwrap().points;
+    assert_eq!(*points, [[0.0, 0.0], [40.0, 0.0], [40.0, 30.0]]);
+
+    let covering_nothing: [&[DerivedStrokeOutline]; 2] = [&[], &[outline(1, false)]];
+    for stored in covering_nothing {
+        let (dl, _) = draw(stored);
+        assert!(dl.commands.is_empty(), "{:?}", dl.commands);
+        assert_eq!(codes(&dl), "");
+    }
+
+    for bad in [2, 9] {
+        let (dl, _) = draw(&[outline(0, false), outline(bad, false)]);
+        assert_eq!(only_stroke(&dl).1.dash_pattern, [4.0, 4.0]);
+        assert_eq!(codes(&dl), "StrokeGeometryBlobFallback");
+        let message = &dl.diagnostics[0].message;
+        assert!(message.contains(&format!("blob {bad} ")), "{message}");
+    }
+}
+
+#[test]
+fn dashes_of_a_resized_layer_without_a_usable_outline_are_computed_and_reported() {
+    let (n, triangle) = (dashed_leaf(), triangle_blob());
+    let blobs: [&[u8]; 1] = [&triangle];
+    let stored = [outline(0, false)];
+    let computed = |doc: &AkDesignDocument, n: &NodeRecord, view: &ResolvedView, occ, size| {
+        let (dl, _) = record_at(doc, view, n, occ, size);
+        assert_eq!(only_stroke(&dl).1.dash_pattern, [4.0, 4.0]);
+        codes(&dl)
+    };
+    let (view, occ) = view_within(&n, &[INNER]);
+    let none = derived_doc(&n, &blobs, &[], &[]);
+    let of_master = derived_doc(&n, &blobs, &[(&[LEAF], &stored)], &[]);
+    let own_size = [n.width, n.height];
+    assert_eq!(computed(&none, &n, &view, &occ, RESIZED), MISSING);
+    assert_eq!(computed(&of_master, &n, &view, &occ, RESIZED), MISSING);
+    assert_eq!(computed(&none, &n, &view, &occ, own_size), "");
+    let (outside, alone) = view_within(&n, &[]);
+    assert_eq!(computed(&none, &n, &outside, &alone, RESIZED), "");
+
+    let mut vector = n.clone();
+    vector.kind = NodeKind::Vector;
+    let shape = vector.vector.as_mut().unwrap();
+    shape.path_commands = vec!["M 0 0 L 40 0 L 40 30 Z".to_owned()];
+    assert_eq!(computed(&none, &vector, &view, &occ, RESIZED), "");
+
+    // Without a stored box the layer may have any size by now, so no stored outline counts.
+    let doc = derived_doc(&n, &blobs, &[(&[INNER, LEAF], &stored)], &[]);
+    let mut edited = view.clone();
+    edited.stored_geometry.clear();
+    assert_eq!(computed(&doc, &n, &edited, &occ, RESIZED), "");
+}
+
+#[test]
+fn an_outline_stored_for_another_size_than_the_outer_instance_states_is_stale() {
+    let (n, triangle) = (dashed_leaf(), triangle_blob());
+    let (view, occ) = view_within(&n, &[OUTER, INNER]);
+    let stored = [outline(0, false)];
+    let (inner, outer) = ([INNER, LEAF], [OUTER, INNER, LEAF]);
+    let draw = |sizes: &[StoredSize<'_>]| {
+        let doc = derived_doc(&n, &[&triangle], &[(&inner, &stored)], sizes);
+        record_at(&doc, &view, &n, &occ, RESIZED)
+    };
+    let current: [&[StoredSize<'_>]; 3] = [
+        &[],
+        &[(&inner, RESIZED)],
+        &[(&inner, RESIZED), (&outer, RESIZED)],
+    ];
+    for sizes in current {
+        let (dl, shape) = draw(sizes);
+        assert_eq!(codes(&dl), "", "{sizes:?}");
+        assert_eq!(outlines(&dl, shape).1.len(), 1, "{sizes:?}");
+    }
+    let (dl, _) = draw(&[(&inner, [40.0, 45.0]), (&outer, RESIZED)]);
+    assert_eq!(only_stroke(&dl).1.dash_pattern, [4.0, 4.0]);
+    assert_eq!(codes(&dl), MISSING);
+
+    // No path states a size here, but the outer instance shows the layer twice as large.
+    let budget = RequestMemoryBudget::new(1024 * 1024);
+    let mut charge = budget.try_reserve(0).unwrap();
+    let mut facts = RenderFacts::default();
+    let (strokes, boxes) = (&mut facts.derived_strokes, &mut facts.boxes);
+    strokes.push(&inner, &stored, &budget, &mut charge).unwrap();
+    boxes.push_scale(OUTER, 2.0, &budget, &mut charge).unwrap();
+    let doc = doc_with_facts(&n, &[&triangle], facts, charge, &budget);
+    let (dl, _) = record_at(&doc, &view, &n, &occ, [80.0, 60.0]);
+    assert_eq!(only_stroke(&dl).1.dash_pattern, [4.0, 4.0]);
+    assert_eq!(codes(&dl), MISSING);
+}
+
+#[test]
+fn an_undashed_inside_stroke_of_a_round_box_expands_to_an_exact_ring() {
+    use PathFillRule::{EvenOdd, NonZero};
+    use StrokeAlign::{Center, Inside, Outside};
+    use StrokeAlignClip as Clip;
+    let (doc, budget) = (
+        AkDesignDocument::default(),
+        RequestMemoryBudget::new(8 * 1024 * 1024),
+    );
+    let round = CornerRadii {
+        top_left: 100.0,
+        top_right: 0.0,
+        bottom_right: 0.0,
+        bottom_left: 100.0,
+    };
+    let sharp = CornerRadii::uniform(0.0);
+    for (align, corner_radii, corner_smoothing, marked, want) in [
+        (Inside, round, 0.0, true, (EvenOdd, Clip::None)),
+        (Inside, round, 0.6, true, (NonZero, Clip::Inside)),
+        (Inside, sharp, 0.0, false, (NonZero, Clip::Inside)),
+        (Center, round, 0.0, false, (NonZero, Clip::None)),
+        (Outside, round, 0.0, false, (NonZero, Clip::Outside)),
+    ] {
+        let n = NodeRecord {
+            kind: NodeKind::Rectangle,
+            width: 108.0,
+            height: 40.0,
+            corner_radii,
+            corner_smoothing,
+            strokes: vec![Stroke {
+                weight: 1.0,
+                align,
+                ..Stroke::default()
+            }],
+            ..NodeRecord::default()
+        };
+        let case = format!("{align:?} {corner_radii:?} {corner_smoothing}");
+        let (dl, _) = record(&doc, &n);
+        let (path, spec) = only_stroke(&dl);
+        assert_eq!(spec.dashed_rrect.is_some(), marked, "{case}");
+        let expanded = expand_stroke_path_for_scale(path, [108.0, 40.0], spec, 1.0, &budget)
+            .unwrap()
+            .unwrap();
+        assert_eq!((expanded.fill_rule, expanded.align_clip), want, "{case}");
+        assert!(expanded.arrow_caps_path.is_none(), "{case}");
+    }
+}
+
+#[test]
 fn expand_stroke_scales_align_clips_dashed_rrect_and_arrows() {
     use StrokeAlign::{Center, Inside, Outside};
     use StrokeAlignClip as Clip;
     let budget = RequestMemoryBudget::new(8 * 1024 * 1024);
     let (r8, sz) = (CornerRadii::uniform(8.0), [40.0, 20.0]);
-    let rrect = build_skia_order_rrect([0.0, 0.0, 40.0, 20.0], [8.0; 4], 0.0).unwrap();
+    let rrect = build_rounded_rect_path(40.0, 20.0, r8, 0.0).unwrap();
     let curved = PathData::from_tiny_skia_path(&rrect);
     let run = |p: &PathData, sp: &StrokeSpec, sc| {
         expand_stroke_path_for_scale(p, sz, sp, sc, &budget)

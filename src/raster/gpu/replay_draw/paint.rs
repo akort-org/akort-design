@@ -8,11 +8,13 @@ use super::DrawPaint;
 use super::encode::white_uniform;
 use crate::error::DesignResult;
 use crate::ir::{CapabilityDiagnostic, ImageFilters, ImageScaleMode, Transform2D};
+use crate::raster::cpu::CpuTinySkiaBackend;
 use crate::raster::display_list::{DisplayList, PathData, ResolvedPaint};
 use crate::raster::gpu::images::GpuImage;
 use crate::raster::gpu::pack::{
-    PAINT_FLAG_IMAGE_FILTERS, PAINT_FLAG_NEAREST, PAINT_FLAG_REPEAT, PAINT_KIND_ANGULAR,
-    PAINT_KIND_DIAMOND, PAINT_KIND_IMAGE, PAINT_KIND_LINEAR, PAINT_KIND_RADIAL, PaintUniform,
+    PAINT_FLAG_IMAGE_FILTERS, PAINT_FLAG_MINIFIED, PAINT_FLAG_NEAREST, PAINT_FLAG_REPEAT,
+    PAINT_KIND_ANGULAR, PAINT_KIND_DIAMOND, PAINT_KIND_IMAGE, PAINT_KIND_LINEAR, PAINT_KIND_RADIAL,
+    PaintUniform,
 };
 use crate::raster::gpu::replay_state::{GpuReplaySession, UploadSlice, internal};
 use crate::raster::transforms::skia_to_transform2d;
@@ -101,20 +103,17 @@ pub(super) fn resolve_paint(
             filters,
             is_video_poster,
         } => {
-            let image = fetch_image(session, asset_hash, node_id)?;
-            let mut fill = ImageFill {
-                scale_mode: *scale_mode,
-                image_transform: *image_transform,
-                scaling_factor: image
-                    .as_ref()
-                    .map_or(*scaling_factor, |image| image.tile_scale(*scaling_factor)),
-                filters: *filters,
+            let fill = if *is_video_poster {
+                ImageFill::default()
+            } else {
+                ImageFill {
+                    scale_mode: *scale_mode,
+                    image_transform: *image_transform,
+                    scaling_factor: *scaling_factor,
+                    filters: *filters,
+                }
             };
-            if *is_video_poster {
-                report_video_poster(session, node_id, image.is_some());
-                fill = ImageFill::default();
-            }
-            return Ok(image.and_then(|image| place_image(image, fill, paint)));
+            return resolve_image(session, asset_hash, node_id, fill, *is_video_poster, paint);
         }
     };
 
@@ -139,6 +138,48 @@ pub(super) fn resolve_paint(
     paint.uniform.inv_ts = skia_to_transform2d(inverse);
     paint.uniform.paint_ts = *transform;
     Ok(Some(paint))
+}
+
+/// Draws the stored thumbnail in place of its image when that covers the drawn size, and fetches only the one it draws.
+fn resolve_image(
+    session: &mut GpuReplaySession<'_>,
+    asset_hash: &str,
+    node_id: &str,
+    mut fill: ImageFill,
+    is_video_poster: bool,
+    paint: ReadyPaint,
+) -> DesignResult<Option<ReadyPaint>> {
+    let canvas = transform2d_to_skia(paint.canvas_ts);
+    let node_size = placed_node_size(&paint);
+    let choice = if fill.scale_mode == ImageScaleMode::Tile {
+        Ok(None)
+    } else {
+        session.with_reclaim(|s| {
+            CpuTinySkiaBackend::thumbnail_choice(s.assets, s.budget, asset_hash, node_id, |size| {
+                covers_drawn_size(&fill, canvas, node_size, size)
+            })
+        })?
+    };
+    let (thumbnail, unusable) = match choice {
+        Ok(thumbnail) => (thumbnail, None),
+        Err(diagnostic) => (None, Some(diagnostic)),
+    };
+    let image = fetch_image(session, thumbnail.as_deref().unwrap_or(asset_hash), node_id)?;
+    if is_video_poster {
+        report_video_poster(session, node_id, image.is_some());
+    }
+    let Some(image) = image else {
+        return Ok(None);
+    };
+    fill.scaling_factor = image.tile_scale(fill.scaling_factor);
+    let ready = place_image(image, fill, paint);
+    let minified = ready
+        .as_ref()
+        .is_some_and(|ready| ready.uniform.flags & PAINT_FLAG_MINIFIED != 0);
+    if minified && let Some(diagnostic) = unusable {
+        push_diagnostic_dedup_into(session.diagnostics, diagnostic);
+    }
+    Ok(ready)
 }
 
 /// Most storage reads of one WGSL `sample_stops` call: both end tests, a probe per halving of `stop_count - 1`, two positions and two colors; a lone stop needs only the colors.
@@ -210,21 +251,58 @@ pub(super) fn image_placement(
     (uv, Transform::from_row(scale, 0.0, 0.0, scale, tx, ty))
 }
 
-/// The CPU samples nearest when it magnifies along every axis or only translates.
-pub(super) fn samples_nearest(image_to_canvas: Transform) -> bool {
-    let ts = image_to_canvas;
+/// Canvas pixels per texel along the most and the least reduced direction.
+fn singular_values(ts: Transform) -> [f32; 2] {
     let squares = ts.sx * ts.sx + ts.kx * ts.kx + ts.ky * ts.ky + ts.sy * ts.sy;
     let det = (ts.sx * ts.sy - ts.kx * ts.ky).abs();
     let spread = (squares * squares - 4.0 * det * det).max(0.0).sqrt();
     let longest = ((squares + spread) * 0.5).sqrt();
     let shortest = if longest > 0.0 { det / longest } else { 0.0 };
+    [shortest, longest]
+}
+
+/// The CPU samples nearest when it magnifies along every axis or only translates.
+pub(super) fn samples_nearest(image_to_canvas: Transform) -> bool {
+    let ts = image_to_canvas;
+    let [shortest, _] = singular_values(ts);
     shortest > 1.000_001 || ts.is_identity() || ts.is_translate()
+}
+
+/// `PAINT_FLAG_NEAREST`, `PAINT_FLAG_MINIFIED` or 0 for bilinear.
+fn sampling_flag(image_to_canvas: Transform) -> u32 {
+    let [shortest, _] = singular_values(image_to_canvas);
+    if samples_nearest(image_to_canvas) {
+        PAINT_FLAG_NEAREST
+    } else if shortest < ImageScaleMode::MINIFIED_BELOW {
+        PAINT_FLAG_MINIFIED
+    } else {
+        0
+    }
+}
+
+/// Whether an image of `image_size` has at least one texel per canvas pixel in every direction; never for tiles, which are sized in source pixels.
+fn covers_drawn_size(
+    fill: &ImageFill,
+    canvas: Transform,
+    node_size: [f32; 2],
+    image_size: [f32; 2],
+) -> bool {
+    if fill.scale_mode == ImageScaleMode::Tile {
+        return false;
+    }
+    let (_, to_local) = image_placement(fill, node_size, image_size);
+    let [_, longest] = singular_values(canvas.pre_concat(to_local));
+    longest <= ImageScaleMode::THUMBNAIL_COVERS_UP_TO
+}
+
+fn placed_node_size(paint: &ReadyPaint) -> [f32; 2] {
+    paint.uniform.node_size.map(|side| side.max(1e-4))
 }
 
 fn place_image(image: Arc<GpuImage>, fill: ImageFill, mut paint: ReadyPaint) -> Option<ReadyPaint> {
     let (width, height) = image.size();
     let image_size = [width as f32, height as f32];
-    let node_size = paint.uniform.node_size.map(|side| side.max(1e-4));
+    let node_size = placed_node_size(&paint);
     let (uv, to_local) = image_placement(&fill, node_size, image_size);
     let canvas = transform2d_to_skia(paint.canvas_ts);
     let to_canvas = canvas.pre_concat(to_local);
@@ -244,9 +322,7 @@ fn place_image(image: Arc<GpuImage>, fill: ImageFill, mut paint: ReadyPaint) -> 
     if fill.scale_mode == ImageScaleMode::Tile {
         uniform.flags |= PAINT_FLAG_REPEAT;
     }
-    if samples_nearest(to_canvas) {
-        uniform.flags |= PAINT_FLAG_NEAREST;
-    }
+    uniform.flags |= sampling_flag(to_canvas);
     if let Some(filters) = fill.filters.filter(|f| *f != ImageFilters::default()) {
         uniform.flags |= PAINT_FLAG_IMAGE_FILTERS;
         uniform.filters = filters;
@@ -257,4 +333,89 @@ fn place_image(image: Arc<GpuImage>, fill: ImageFill, mut paint: ReadyPaint) -> 
 
 pub(super) fn rect_path(rect: Rect) -> PathData {
     PathData::from_tiny_skia_path(&PathBuilder::from_rect(rect))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::raster::gpu::shaders::{BLEND_WGSL, PAINT_WGSL};
+
+    #[test]
+    fn only_reduced_images_are_minified() {
+        for (scale, flag) in [
+            ((0.4, 0.4), PAINT_FLAG_MINIFIED),
+            ((0.9, 0.9), PAINT_FLAG_MINIFIED),
+            ((0.9995, 0.9995), 0),
+            ((1.0, 1.0), PAINT_FLAG_NEAREST),
+            ((1.5, 1.5), PAINT_FLAG_NEAREST),
+            ((1.5, 0.5), PAINT_FLAG_MINIFIED),
+            ((1.5, 1.0), 0),
+        ] {
+            let ts = Transform::from_row(scale.0, 0.0, 0.0, scale.1, 0.5, 7.0);
+            assert_eq!(sampling_flag(ts), flag, "{scale:?}");
+        }
+        assert_eq!(sampling_flag(Transform::identity()), PAINT_FLAG_NEAREST);
+    }
+
+    #[test]
+    fn rotation_does_not_change_the_sampling() {
+        for angle in [30.0, 45.0, 90.0, 200.0] {
+            let flag = |scale| {
+                sampling_flag(
+                    Transform::from_rotate(angle).pre_concat(Transform::from_scale(scale, scale)),
+                )
+            };
+            assert_eq!(flag(0.4), PAINT_FLAG_MINIFIED, "{angle}");
+            assert_eq!(flag(0.9), PAINT_FLAG_MINIFIED, "{angle}");
+            assert_ne!(flag(1.0), PAINT_FLAG_MINIFIED, "{angle}");
+            assert_eq!(flag(1.5), PAINT_FLAG_NEAREST, "{angle}");
+        }
+    }
+
+    #[test]
+    fn a_thumbnail_covers_from_one_texel_per_canvas_pixel() {
+        let covers = |scale_mode, node: [f32; 2], image: [f32; 2]| {
+            let fill = ImageFill {
+                scale_mode,
+                scaling_factor: 0.1,
+                ..ImageFill::default()
+            };
+            covers_drawn_size(&fill, Transform::from_scale(2.0, 2.0), node, image)
+        };
+        for mode in [
+            ImageScaleMode::Fill,
+            ImageScaleMode::Fit,
+            ImageScaleMode::Crop,
+        ] {
+            assert!(covers(mode, [120.0; 2], [270.0; 2]), "{mode:?}");
+            assert!(covers(mode, [120.0; 2], [240.0; 2]), "{mode:?}");
+            assert!(!covers(mode, [120.0; 2], [230.0; 2]), "{mode:?}");
+            assert!(!covers(mode, [485.0; 2], [485.0; 2]), "{mode:?}");
+        }
+        assert!(!covers(ImageScaleMode::Tile, [120.0; 2], [270.0; 2]));
+
+        // `Fill` follows the side that must grow most, `Fit` the other one.
+        let (node, image) = ([120.0, 60.0], [240.0, 100.0]);
+        assert!(!covers(ImageScaleMode::Fill, node, image));
+        assert!(covers(ImageScaleMode::Fit, node, image));
+    }
+
+    #[test]
+    fn shaders_know_the_minified_flag_and_its_taps() {
+        let flag = format!("const PAINT_FLAG_MINIFIED: u32 = {PAINT_FLAG_MINIFIED}u;");
+        for source in [PAINT_WGSL, BLEND_WGSL] {
+            assert!(source.contains(&flag));
+            for tap in [
+                "-0.125, -0.375",
+                "0.375, -0.125",
+                "-0.375, 0.125",
+                "0.125, 0.375",
+            ] {
+                assert!(
+                    source.contains(&format!("center + vec2<f32>({tap})")),
+                    "{tap}"
+                );
+            }
+        }
+    }
 }

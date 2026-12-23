@@ -399,15 +399,67 @@ fn a_style_only_row_swaps_the_style_and_nothing_else() {
     assert_eq!(drawn.variable_bindings, master.variable_bindings);
 }
 
+/// A style reference that names no style, as Figma writes it to detach one.
+fn unset_style() -> K {
+    kobj!("guid" => g2k(WireGuid::new(u32::MAX, u32::MAX)))
+}
+
 #[test]
-fn an_inline_paint_detaches_the_style_of_the_component() {
+fn a_paint_without_a_style_id_keeps_the_style_of_the_component() {
     let (master, drawn) = master_and_drawn(vec![("fillPaints", solid(0.75))]);
-    assert!(!drawn.style_refs.contains_key("fill"));
+    assert_eq!(drawn.style_refs, master.style_refs);
     let color = ColorRgba::new(0.75, 0.0, 0.0, 1.0);
     let token_ref = None;
     assert_eq!(drawn.fills.len(), 1);
     assert_eq!(drawn.fills[0].kind, PK::Solid { color, token_ref });
+}
+
+#[test]
+fn an_unset_style_id_detaches_the_style_of_the_component() {
+    let row = vec![
+        ("fillPaints", solid(0.75)),
+        ("styleIdForFill", unset_style()),
+    ];
+    let (master, drawn) = master_and_drawn(row);
+    assert!(!drawn.style_refs.contains_key("fill"));
+    assert_eq!(drawn.fills.len(), 1);
     assert_ne!(drawn.fills, master.fills);
+}
+
+#[test]
+fn an_authored_fill_detaches_the_style_of_the_component() {
+    let instance = overriding(10, vec![(vec![11], vec![("fillPaints", solid(0.75))])]);
+    let mut doc = render_only(vec![(20, 1, "INSTANCE", instance)]);
+    let layer = doc.nodes.get_mut(&NodeId::new("1:11")).unwrap();
+    layer.source_id = Some(SourceId::new("card.shape").unwrap());
+    let drawn = drawn(&doc);
+    assert!(!drawn.style_refs.contains_key("fill"));
+    assert_eq!(drawn.fills.len(), 1);
+}
+
+#[test]
+fn a_stroke_paint_takes_the_geometry_of_an_unpainted_layer() {
+    let border = vec![
+        ("strokeWeight", K::Float(2.0)),
+        ("strokeAlign", K::enum_named("OUTSIDE")),
+        ("visible", K::Bool(false)),
+    ];
+    let row = vec![("visible", K::Bool(true)), ("strokePaints", solid(0.75))];
+    let instance = overriding(12, vec![(vec![13], row)]);
+    let doc = render_only(vec![
+        (12, 1, "SYMBOL", vec![]),
+        (13, 12, "ROUNDED_RECTANGLE", border),
+        (20, 1, "INSTANCE", instance),
+    ]);
+    let layer = NodeId::new("1:13");
+    assert!(doc.nodes[&layer].strokes.is_empty());
+    let view = expand_subtree(&doc, &NodeId::new("1:20")).unwrap();
+    let drawn = view.values().find(|occ| occ.source_node_id == layer);
+    let drawn = &drawn.unwrap().effective_node;
+    assert!(drawn.visible);
+    assert_eq!(drawn.strokes.len(), 1);
+    assert_eq!(drawn.strokes[0].weight, 2.0);
+    assert_eq!(drawn.strokes[0].align, StrokeAlign::Outside);
 }
 
 #[test]

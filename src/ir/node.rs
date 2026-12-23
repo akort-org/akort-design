@@ -439,6 +439,37 @@ pub struct UnpaintedStrokeStyle {
 }
 
 impl UnpaintedStrokeStyle {
+    /// The geometry of `stroke`, or `None` when a layer that states none would be drawn the same.
+    pub(crate) fn unless_default(stroke: &Stroke) -> Option<Box<Self>> {
+        let unstated = Stroke {
+            paint: stroke.paint.clone(),
+            ..Stroke::default()
+        };
+        (*stroke != unstated).then(|| {
+            Box::new(Self {
+                weight: stroke.weight,
+                align: stroke.align,
+                cap: stroke.cap,
+                join: stroke.join,
+                miter_limit: stroke.miter_limit,
+                dash_pattern: stroke.dash_pattern.clone(),
+            })
+        })
+    }
+
+    /// A stroke of `paint` with this geometry.
+    pub(crate) fn to_stroke(&self, paint: Paint) -> Stroke {
+        Stroke {
+            paint,
+            weight: self.weight,
+            align: self.align,
+            cap: self.cap,
+            join: self.join,
+            miter_limit: self.miter_limit,
+            dash_pattern: self.dash_pattern.clone(),
+        }
+    }
+
     pub fn normalize(&mut self) {
         self.weight = normalize_f32(self.weight);
         self.miter_limit = normalize_f32(self.miter_limit);

@@ -10,9 +10,9 @@ use tiny_skia::{PathBuilder, Transform};
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    BlendMode, ColorRgba, DecorationRect, DerivedSymbolText, DerivedTextData, DerivedTextGlyph,
-    FontFaceData, NodeKind, NodeRecord, OccurrenceId, PreservedFigData, ResolvedView,
-    ShapedGlyphRun, TextAutoResize, TextDecoration, WireGuid,
+    AkDesignDocument, BlendMode, ColorRgba, DecorationRect, DerivedSymbolText, DerivedTextData,
+    DerivedTextGlyph, FontFaceData, NodeKind, NodeRecord, OccurrenceId, PreservedFigData,
+    ResolvedView, ShapedGlyphRun, TextAutoResize, TextDecoration, WireGuid,
 };
 use crate::raster::transforms::{skia_to_transform2d, transform2d_to_skia};
 use crate::raster::{
@@ -32,7 +32,14 @@ use super::{
 };
 
 /// Em-space bounds of the square Figma stores as the outline of every emoji.
-const FIGMA_EMOJI_BOUNDS: [f32; 4] = [0.0, -0.07, 1.0, 0.93];
+pub(super) const FIGMA_EMOJI_BOUNDS: [f32; 4] = [0.0, -0.07, 1.0, 0.93];
+
+/// What a readable glyph blob draws.
+#[derive(Clone, Copy)]
+enum StoredOutline {
+    Ink(PathId),
+    Blank,
+}
 
 /// Emoji of one text node by code points and target size in pixels, as float bits.
 type EmojiCache<'g> = BTreeMap<(&'g [u32], u32), EmojiRaster>;
@@ -188,15 +195,25 @@ pub(super) fn outline_run_glyphs(
         .collect())
 }
 
+/// The stored glyphs that show: a truncated text ends at its ellipsis, the first glyph that stands for no character.
+pub(super) fn shown_glyphs(glyphs: &[DerivedTextGlyph], truncated: bool) -> &[DerivedTextGlyph] {
+    let ellipsis = || glyphs.iter().position(|g| g.first_character.is_none());
+    match truncated.then(ellipsis).flatten() {
+        Some(last) => &glyphs[..=last],
+        None => glyphs,
+    }
+}
+
+/// `None` for a blob that cannot be read, which is reported.
 fn decode_glyph_blob(
     ctx: &mut RecordContext<'_>,
     preserved: &PreservedFigData,
     node: &NodeRecord,
     blob_idx: u32,
-) -> DesignResult<Option<PathId>> {
+) -> DesignResult<Option<StoredOutline>> {
     match ctx.decode_and_cache_glyph_blob(preserved, blob_idx)? {
-        CachedGlyphBlob::Path(path) => Ok(Some(path)),
-        CachedGlyphBlob::Empty => Ok(None),
+        CachedGlyphBlob::Path(path) => Ok(Some(StoredOutline::Ink(path))),
+        CachedGlyphBlob::Empty => Ok(Some(StoredOutline::Blank)),
         CachedGlyphBlob::Invalid => {
             ctx.emit_diag(
                 "PreservedGlyphDecodeFallback",
@@ -285,11 +302,11 @@ fn push_emoji<'g>(
 
 /// Glyphs saved in the file for one text; `decorations` is `None` when they have to be computed.
 #[derive(Default)]
-struct SavedGlyphs<'a> {
-    glyphs: &'a [DerivedTextGlyph],
-    glyph_blobs: &'a [u32],
-    truncation_start_index: Option<u32>,
-    decorations: Option<&'a [DecorationRect]>,
+pub(super) struct SavedGlyphs<'a> {
+    pub(super) glyphs: &'a [DerivedTextGlyph],
+    pub(super) glyph_blobs: &'a [u32],
+    pub(super) truncation_start_index: Option<u32>,
+    pub(super) decorations: Option<&'a [DecorationRect]>,
 }
 
 impl<'a> SavedGlyphs<'a> {
@@ -352,19 +369,20 @@ pub(in crate::raster::display_list) fn instance_trail(
 }
 
 /// The glyphs that belong to a box from stored geometry, whatever the text looks like by now.
-fn stored_glyphs<'a>(
-    ctx: &RecordContext<'a>,
+pub(super) fn stored_glyphs<'a>(
+    doc: &'a AkDesignDocument,
+    resolved: &ResolvedView,
     draw: &TextDraw<'_>,
     preserved: &'a PreservedFigData,
 ) -> Option<SavedGlyphs<'a>> {
     let leaf = text_guid(preserved, draw)?;
-    let trail = instance_trail(ctx.resolved, preserved, draw.occ_id, leaf);
+    let trail = instance_trail(resolved, preserved, draw.occ_id, leaf);
     let message = preserved.wire_store.render_only.as_ref();
     let table = message.map(|message| &message.render_facts().decorations);
     let rects_of = |path: &[WireGuid]| table.and_then(|t| Some(t.rects(t.get(path)?)));
 
     let nothing_invalidated = BTreeSet::new();
-    let symbol = preserved.lookup_derived_symbol_text(ctx.doc, draw.occ_id, &nothing_invalidated);
+    let symbol = preserved.lookup_derived_symbol_text(doc, draw.occ_id, &nothing_invalidated);
     let in_instance = (0..trail.len() - 1).find_map(|start| rects_of(&trail[start..]));
     if symbol.is_some() || in_instance.is_some() {
         // An entry without glyphs means none are stored for this instance, so the master's do not apply.
@@ -374,7 +392,7 @@ fn stored_glyphs<'a>(
         });
     }
     // The master's glyphs spell the master's text, which an override may have replaced.
-    if trail.len() > 1 && content_differs_from_source(ctx.doc, draw.source_id, draw.node) {
+    if trail.len() > 1 && content_differs_from_source(doc, draw.source_id, draw.node) {
         return None;
     }
     Some(SavedGlyphs {
@@ -429,7 +447,7 @@ pub(super) fn record_preserved_glyphs(
         return Ok(false);
     };
     let saved = if draw.uses_stored {
-        stored_glyphs(ctx, draw, preserved)
+        stored_glyphs(doc, ctx.resolved, draw, preserved)
     } else {
         matching_glyphs(ctx, draw, preserved)
     };
@@ -454,19 +472,16 @@ pub(super) fn record_preserved_glyphs(
     let snap_baselines = !glyphs
         .iter()
         .any(|g| g.rotation.is_finite() && g.rotation.abs() > 1e-5);
-    let stop_on_ellipsis = truncation_start_index.is_some()
+    let truncated = truncation_start_index.is_some()
         || text.is_some_and(|t| t.auto_resize == TextAutoResize::Truncate);
+    let glyphs = shown_glyphs(glyphs, truncated);
     let mut drawn = 0_usize;
+    let mut unreadable = false;
     let mut emoji_cache = EmojiCache::new();
     let mut styled_glyphs = Vec::new();
     let mut computed_decoration = false;
 
     for (idx, glyph) in glyphs.iter().enumerate() {
-        if let Some(trunc_idx) = truncation_start_index
-            && matches!(glyph.first_character, Some(fc) if fc >= trunc_idx)
-        {
-            continue;
-        }
         let has_pos = glyph.position_x.is_some() || glyph.position_y.is_some();
         let px = glyph.position_x.filter(|v| v.is_finite()).unwrap_or(0.0);
         let py = glyph.position_y.filter(|v| v.is_finite()).unwrap_or(0.0);
@@ -484,7 +499,12 @@ pub(super) fn record_preserved_glyphs(
         }
 
         let is_emoji = !glyph.emoji_code_points.is_empty();
-        let path = decode_glyph_blob(ctx, preserved, node, glyph.commands_blob)?;
+        let outline = decode_glyph_blob(ctx, preserved, node, glyph.commands_blob)?;
+        unreadable |= outline.is_none();
+        let path = match outline {
+            Some(StoredOutline::Ink(path)) => Some(path),
+            Some(StoredOutline::Blank) | None => None,
+        };
         let bounds = match path {
             Some(path) => glyph_path_data(ctx, path)?.bounds,
             None if is_emoji => FIGMA_EMOJI_BOUNDS,
@@ -559,24 +579,23 @@ pub(super) fn record_preserved_glyphs(
             }
         }
         drawn += 1;
-        if stop_on_ellipsis && glyph.first_character.is_none() {
-            break;
-        }
     }
 
-    if drawn == 0 {
-        let is_placeholder = |blob_idx: u32| {
-            let mut emoji = glyphs.iter().filter(|g| !g.emoji_code_points.is_empty());
-            emoji.any(|g| g.commands_blob == blob_idx)
-        };
-        for &blob_idx in glyph_blobs.iter().filter(|idx| !is_placeholder(**idx)) {
-            if let Some(path) = decode_glyph_blob(ctx, preserved, node, blob_idx)? {
-                push_node_space_path(ctx, draw, path, None, &paint)?;
-                drawn += 1;
+    // `glyph_blobs` repeats the blobs of `glyphs`, hidden ones included, so it only counts on its own.
+    if glyphs.is_empty() {
+        for &blob_idx in glyph_blobs {
+            match decode_glyph_blob(ctx, preserved, node, blob_idx)? {
+                Some(StoredOutline::Ink(path)) => {
+                    push_node_space_path(ctx, draw, path, None, &paint)?;
+                    drawn += 1;
+                }
+                Some(StoredOutline::Blank) => {}
+                None => unreadable = true,
             }
         }
     }
-    if drawn == 0 {
+    // Glyphs that are all blank are complete; only unreadable ones have to be shaped again.
+    if drawn == 0 && unreadable {
         return Ok(false);
     }
     if let Some(rects) = stored_decorations {
@@ -644,5 +663,156 @@ impl OutlinePen for SkiaOutlinePen {
 
     fn close(&mut self) {
         self.0.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use base64::Engine as _;
+
+    use super::super::record_text_node;
+    use super::*;
+    use crate::ir::{NodeId, RawBlobRef, TextData, Transform2D};
+    use crate::limits::{DesignLimits, RequestMemoryBudget};
+    use crate::raster::display_list::DisplayList;
+    use crate::raster::display_list::record_ctx::RecordInputs;
+    use crate::text_icons::{CosmicTextShaper, LucideIconResolver};
+
+    const GUID: WireGuid = WireGuid {
+        session_id: 1,
+        local_id: 2,
+    };
+    const INK: u32 = 7;
+    const BLANK: u32 = 8;
+    const MISSING: u32 = 9;
+
+    fn glyph(commands_blob: u32, x: f32, first_character: Option<u32>) -> DerivedTextGlyph {
+        DerivedTextGlyph {
+            commands_blob,
+            position_x: Some(x),
+            position_y: Some(15.0),
+            font_size: 14.0,
+            first_character,
+            ..DerivedTextGlyph::default()
+        }
+    }
+
+    fn triangle() -> String {
+        let mut blob = Vec::new();
+        for (cmd, x, y) in [(1_u8, 0.0_f32, 0.0_f32), (2, 0.5, 0.0), (2, 0.5, 0.7)] {
+            blob.push(cmd);
+            blob.extend_from_slice(&x.to_le_bytes());
+            blob.extend_from_slice(&y.to_le_bytes());
+        }
+        blob.push(0);
+        base64::engine::general_purpose::STANDARD.encode(&blob)
+    }
+
+    /// Records the authored text "..." with these saved glyphs, with or without a box from the file.
+    fn record(derived: DerivedTextData, uses_stored: bool) -> DisplayList {
+        let mut preserved = PreservedFigData::default();
+        for (index, bytes_b64) in [(INK, triangle()), (BLANK, String::new())] {
+            let blob = RawBlobRef {
+                index,
+                bytes_b64,
+                ..RawBlobRef::default()
+            };
+            preserved.extra_blobs.insert(index, blob);
+        }
+        preserved.derived_text.insert(GUID, derived);
+        let doc = AkDesignDocument {
+            preserved: Some(preserved.into()),
+            ..AkDesignDocument::default()
+        };
+        let mut text = TextData {
+            content: "...".to_owned(),
+            ..TextData::default()
+        };
+        text.default_style.font.family = "Inter".to_owned();
+        text.default_style.font_size = 14.0;
+        let node = NodeRecord {
+            id: NodeId::new("t1"),
+            kind: NodeKind::Text,
+            wire_guid: Some(GUID),
+            text: Some(text),
+            ..NodeRecord::default()
+        };
+        let occ = OccurrenceId::new("t1");
+        let mut resolved = ResolvedView::default();
+        if uses_stored {
+            resolved.stored_geometry.insert(occ.clone());
+        }
+        let shaper = CosmicTextShaper::new();
+        let inputs = RecordInputs {
+            doc: &doc,
+            resolved: &resolved,
+            shaper: &shaper,
+            icons: &LucideIconResolver,
+            prepared: None,
+            cosmic_shaper: Some(&shaper),
+            limits: DesignLimits::default(),
+            budget: RequestMemoryBudget::new(64 * 1024 * 1024),
+        };
+        let mut ctx = RecordContext::new(inputs, [0.0, 0.0, 100.0, 100.0], None).unwrap();
+        let world = Transform2D::identity();
+        record_text_node(&mut ctx, &occ, &node.id, &node, 80.0, 60.0, world).unwrap();
+        ctx.finish()
+    }
+
+    fn glyph_xs(list: &DisplayList) -> Vec<f32> {
+        let x = |cmd: &PaintCmd| match cmd {
+            PaintCmd::FillPath { transform, .. } => Some(transform.m02),
+            _ => None,
+        };
+        list.commands.iter().filter_map(x).collect()
+    }
+
+    fn has_code(list: &DisplayList, code: &str) -> bool {
+        list.diagnostics.iter().any(|d| d.code == code)
+    }
+
+    #[test]
+    fn blank_stored_glyphs_are_complete_and_unreadable_ones_are_shaped_again() {
+        for uses_stored in [true, false] {
+            let saved = |blobs: [u32; 2]| DerivedTextData {
+                glyphs: vec![glyph(blobs[0], 1.0, Some(0)), glyph(blobs[1], 9.0, Some(1))],
+                glyph_blobs: blobs.to_vec(),
+                ..DerivedTextData::default()
+            };
+            let blank = record(saved([BLANK, BLANK]), uses_stored);
+            assert!(blank.commands.is_empty(), "{:?}", blank.commands);
+            assert!(blank.diagnostics.is_empty(), "{:?}", blank.diagnostics);
+
+            let mixed = record(saved([BLANK, INK]), uses_stored);
+            assert_eq!(glyph_xs(&mixed), [9.0]);
+
+            let broken = record(saved([BLANK, MISSING]), uses_stored);
+            assert!(!glyph_xs(&broken).is_empty(), "the dots are shaped again");
+            assert!(has_code(&broken, "PreservedGlyphDecodeFallback"));
+            assert_eq!(has_code(&broken, "StoredGlyphsNotUsed"), uses_stored);
+        }
+    }
+
+    #[test]
+    fn a_truncated_text_draws_every_stored_glyph_up_to_its_ellipsis() {
+        let glyphs = |ellipsis_blob| {
+            vec![
+                glyph(INK, 1.0, Some(0)),
+                glyph(INK, 9.0, Some(1)),
+                glyph(ellipsis_blob, 17.0, None),
+                glyph(INK, 25.0, Some(2)),
+            ]
+        };
+        let shown = |glyphs, truncation_start_index| {
+            let derived = DerivedTextData {
+                glyphs,
+                truncation_start_index,
+                ..DerivedTextData::default()
+            };
+            glyph_xs(&record(derived, true))
+        };
+        assert_eq!(shown(glyphs(INK), Some(1)), [1.0, 9.0, 17.0]);
+        assert_eq!(shown(glyphs(BLANK), Some(1)), [1.0, 9.0]);
+        assert_eq!(shown(glyphs(INK), None), [1.0, 9.0, 17.0, 25.0]);
     }
 }

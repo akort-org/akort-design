@@ -1,12 +1,11 @@
 use tiny_skia::{
-    FillRule, LineCap, LineJoin, Path, PathBuilder, PathSegment, Rect, Stroke as SkiaStroke,
-    StrokeDash, Transform,
+    FillRule, LineCap, LineJoin, Path, PathSegment, Stroke as SkiaStroke, StrokeDash, Transform,
 };
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    AkDesignDocument, CornerRadii, NodeId, NodeKind, NodeRecord, OccurrenceId, PreservedFigData,
-    Stroke, StrokeAlign, StrokeCap, StrokeJoin, StrokeWeights, Transform2D, VectorData, WireGuid,
+    AkDesignDocument, NodeId, NodeKind, NodeRecord, OccurrenceId, PreservedFigData, Stroke,
+    StrokeAlign, StrokeCap, StrokeJoin, Transform2D, UnpaintedStrokeStyle, VectorData, WireGuid,
 };
 use crate::kiwi::KiwiValue;
 use crate::kiwi::convert::{
@@ -23,7 +22,14 @@ use crate::raster::paint::{build_arrow_caps_path_budgeted, dash_and_stroke_budge
 use crate::raster::{fill_rule_from_str, resolve_fill_rule};
 
 use super::record_ctx::RecordContext;
+use super::record_text::glyphs::instance_trail;
 use super::{PaintCmd, PathData, PathFillRule, PathId, PathVerb, StrokeSpec};
+use rounded_ring::{
+    build_per_side_stroke_path, dashed_centerline, exact_inside_ring,
+    has_distinct_per_side_weights, radii_arr,
+};
+
+mod rounded_ring;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StrokeAlignClip {
@@ -68,17 +74,97 @@ impl PreparedNodeStrokes {
 pub(crate) fn prepare_node_strokes(
     ctx: &mut RecordContext<'_>,
     node: &NodeRecord,
-    _occ_id: &OccurrenceId,
+    occ_id: &OccurrenceId,
     source_id: &NodeId,
     w: f32,
     h: f32,
 ) -> DesignResult<PreparedNodeStrokes> {
-    let mut prepared = match node.vector.as_ref() {
-        Some(vd) => prepare_stored_strokes(ctx, node, vd, source_id, w, h)?,
-        None => PreparedNodeStrokes::default(),
+    let derived = prepare_derived_dashes(ctx, node, occ_id, source_id, (w, h))?;
+    let mut prepared = match (derived, node.vector.as_ref()) {
+        (Some(derived), _) => derived,
+        (None, Some(vd)) => prepare_stored_strokes(ctx, node, vd, source_id, w, h)?,
+        (None, None) => PreparedNodeStrokes::default(),
     };
     prepared.thin_shape = is_thin_shape(node);
     Ok(prepared)
+}
+
+fn has_visible_stroke(node: &NodeRecord, f: impl Fn(&Stroke) -> bool) -> bool {
+    node.strokes
+        .iter()
+        .any(|s| s.paint.visible && s.paint.opacity > 0.0 && f(s))
+}
+
+/// The outlines an instance stores for a dashed layer inside it, at the size it has there; `None` computes the dashes.
+fn prepare_derived_dashes(
+    ctx: &mut RecordContext<'_>,
+    node: &NodeRecord,
+    occ_id: &OccurrenceId,
+    source_id: &NodeId,
+    (w, h): (f32, f32),
+) -> DesignResult<Option<PreparedNodeStrokes>> {
+    let (doc, resolved) = (ctx.doc, ctx.resolved);
+    if !has_visible_stroke(node, |s| !s.dash_pattern.is_empty())
+        || !resolved.stored_geometry.contains(occ_id)
+    {
+        return Ok(None);
+    }
+    let Some(preserved) = doc.preserved.as_deref() else {
+        return Ok(None);
+    };
+    let Some(message) = &preserved.wire_store.render_only else {
+        return Ok(None);
+    };
+    let Some(leaf) = wire_guid_of(preserved, node, Some(source_id)) else {
+        return Ok(None);
+    };
+    let trail = instance_trail(resolved, preserved, occ_id, leaf);
+    if trail.len() < 2 {
+        return Ok(None);
+    }
+    let facts = message.render_facts();
+    let strokes = &facts.derived_strokes;
+    let size_at = |path: &[WireGuid]| facts.boxes.lookup(path).0;
+    let row = (0..trail.len() - 1).find_map(|start| {
+        let path = &trail[start..];
+        strokes.get(path).map(|run| (start, strokes.outlines(run)))
+    });
+    // An instance further out may resize or scale the layer without storing its outline again.
+    let current = row.filter(|&(start, _)| {
+        facts.boxes.scale_of(&trail[..start]) == 1.0 && size_at(&trail[start..]) == size_at(&trail)
+    });
+    let Some((_, outlines)) = current else {
+        let resized = !near(w, node.width) || !near(h, node.height);
+        if resized && node.kind != NodeKind::Vector {
+            let msg = "the file stores no stroke outline for this resized dashed layer; its dashes are computed";
+            let id = node.id.as_str();
+            ctx.emit_diag("DerivedStrokeGeometryMissing", id, msg.to_owned())?;
+        }
+        return Ok(None);
+    };
+    let _ = ctx.ensure_wire_reader()?;
+    let mut paths = Vec::with_capacity(outlines.len());
+    for outline in outlines {
+        match decode_outline_blob(ctx, preserved, node, outline.commands_blob)? {
+            DecodedGlyphBlob::Path(path) => {
+                let rule = if outline.even_odd {
+                    PathFillRule::EvenOdd
+                } else {
+                    PathFillRule::NonZero
+                };
+                paths.push((ctx.push_skia_path(&path)?, rule));
+            }
+            DecodedGlyphBlob::Empty => {}
+            DecodedGlyphBlob::Invalid => return Ok(None),
+        }
+    }
+    // Without an outline the stroke is known to cover nothing.
+    let closed_without_fill = !paths.is_empty() && aligned_vector_is_closed(ctx, node)?;
+    Ok(Some(PreparedNodeStrokes {
+        baked_paths: Some(paths),
+        closed_without_fill,
+        ..PreparedNodeStrokes::default()
+    }))
 }
 
 fn prepare_stored_strokes(
@@ -91,16 +177,11 @@ fn prepare_stored_strokes(
 ) -> DesignResult<PreparedNodeStrokes> {
     let fill_rule = resolve_fill_rule(node);
     let is_vec = node.kind == NodeKind::Vector;
-    let has_vis = |f: fn(&Stroke) -> bool| {
-        node.strokes
-            .iter()
-            .any(|s| s.paint.visible && s.paint.opacity > 0.0 && f(s))
-    };
 
     // Tier 1: Re-stroke resized vectors from vectorNetworkBlob centerline so stroke.weight stays unscaled.
     if is_vec
         && let Some(ts) = vector_scale_transform(node, w, h)
-        && has_vis(|s| s.weight > 0.0)
+        && has_visible_stroke(node, |s| s.weight > 0.0)
         && let Some(idx) = vd.network_blob_index
         && let Some(p) = decode_resized_vector_stroke_path(ctx, node, source_id, idx, (w, h), ts)?
     {
@@ -109,7 +190,7 @@ fn prepare_stored_strokes(
 
     let doc = ctx.doc;
     let dashed_at_own_size = !is_vec
-        && has_vis(|s| !s.dash_pattern.is_empty())
+        && has_visible_stroke(node, |s| !s.dash_pattern.is_empty())
         && near(w, node.width)
         && near(h, node.height);
 
@@ -117,7 +198,7 @@ fn prepare_stored_strokes(
     let blobs_fit = if vd.stroke_geometry_blobs.is_empty() {
         false
     } else if is_vec {
-        vd.baked_stroke_paths.is_empty() && has_vis(|_| true)
+        vd.baked_stroke_paths.is_empty() && has_visible_stroke(node, |_| true)
     } else {
         let stored = doc.nodes.get(source_id);
         dashed_at_own_size && stored.is_some_and(|s| stored_outline_is_current(node, s))
@@ -211,6 +292,9 @@ pub(crate) fn emit_node_strokes(
 ) -> DesignResult<()> {
     let thin_shape = prepared.thin_shape;
     if let Some(baked) = prepared.baked_paths {
+        if baked.is_empty() {
+            return Ok(());
+        }
         for stroke in &node.strokes {
             if !stroke.paint.visible || stroke.paint.opacity <= 0.0 {
                 continue;
@@ -344,9 +428,16 @@ pub(crate) fn emit_single_stroke(
     use StrokeAlign as A;
     let open_shape = force_open_shape || node.kind == NodeKind::Line;
     let align = if open_shape { A::Center } else { stroke.align };
+    let dashed = !stroke.dash_pattern.is_empty();
+    let is_round = || radii_arr(node.corner_radii).iter().any(|&r| r > 1e-4);
+    // Despite its name this also marks undashed inside strokes, which `exact_inside_ring` draws.
+    let takes_rrect = match align {
+        A::Inside => dashed || is_round(),
+        A::Outside => dashed,
+        A::Center => false,
+    };
     let dashed_rrect =
-        (rect_like && !stroke.dash_pattern.is_empty() && matches!(align, A::Inside | A::Outside))
-            .then_some((node.corner_radii, node.corner_smoothing));
+        (rect_like && takes_rrect).then_some((node.corner_radii, node.corner_smoothing));
     ctx.builder.push_cmd(PaintCmd::StrokePath {
         path,
         fill_rule,
@@ -396,30 +487,30 @@ pub(crate) fn expand_stroke_path_for_scale(
 
     if let Some((r, sm)) = spec.dashed_rrect
         && !spec.dash_pattern.is_empty()
+        && let Some(centerline) = dashed_centerline(w, h, r, sm, spec.weight, align)
     {
-        let (half, raw) = (spec.weight * 0.5, radii_arr(r));
-        let offset = match align {
-            A::Inside => {
-                let ir = raw.map(|v| (v - half).max(0.0));
-                build_skia_order_rrect([half, half, w - spec.weight, h - spec.weight], ir, sm)
-            }
-            A::Outside => {
-                let or = raw.map(|v| if v > 1e-4 { v + half } else { 0.0 });
-                build_skia_order_rrect([-half, -half, w + spec.weight, h + spec.weight], or, sm)
-            }
-            A::Center => None,
-        };
-        if let Some(centerline) = offset {
-            let mut st = build_skia_stroke_from_spec(spec, spec.weight);
-            let out =
-                dash_and_stroke_budgeted(&centerline, &spec.dash_pattern, &mut st, scale, budget)?;
-            return Ok(out.map(|(p, _)| ExpandedStroke {
-                stroke_path: PathData::from_tiny_skia_path(&p),
-                fill_rule: PathFillRule::NonZero,
-                align_clip: StrokeAlignClip::None,
-                arrow_caps_path: None,
-            }));
-        }
+        let mut st = build_skia_stroke_from_spec(spec, spec.weight);
+        let out =
+            dash_and_stroke_budgeted(&centerline, &spec.dash_pattern, &mut st, scale, budget)?;
+        return Ok(out.map(|(p, _)| ExpandedStroke {
+            stroke_path: PathData::from_tiny_skia_path(&p),
+            fill_rule: PathFillRule::NonZero,
+            align_clip: StrokeAlignClip::None,
+            arrow_caps_path: None,
+        }));
+    }
+
+    let ring = spec
+        .dashed_rrect
+        .filter(|_| spec.dash_pattern.is_empty() && align == A::Inside)
+        .and_then(|(r, sm)| exact_inside_ring(w, h, r, sm, spec.weight));
+    if let Some((ring, fill_rule)) = ring {
+        return Ok(Some(ExpandedStroke {
+            stroke_path: PathData::from_tiny_skia_path(&ring),
+            fill_rule,
+            align_clip: StrokeAlignClip::None,
+            arrow_caps_path: None,
+        }));
     }
 
     let Some(skia_path) = path.to_tiny_skia_path() else {
@@ -460,59 +551,6 @@ pub(crate) fn expand_stroke_path_for_scale(
         align_clip,
         arrow_caps_path,
     }))
-}
-
-pub(crate) fn has_distinct_per_side_weights(sw: StrokeWeights, base: f32) -> bool {
-    [sw.top, sw.right, sw.bottom, sw.left]
-        .into_iter()
-        .any(|v| (v - base).abs() > 1e-4)
-}
-
-pub(crate) fn build_per_side_stroke_path(
-    w: f32,
-    h: f32,
-    radii: CornerRadii,
-    smoothing: f32,
-    sw: StrokeWeights,
-    align: StrokeAlign,
-) -> Option<(Path, PathFillRule)> {
-    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
-        return None;
-    }
-    let sides = [sw.top, sw.right, sw.bottom, sw.left].map(clean_non_neg);
-    if sides.iter().all(|&v| v <= 0.0) {
-        return None;
-    }
-    let raw = radii_arr(radii).map(clean_non_neg);
-    let cr = raw.map(|v| v * corner_radii_scale(raw, raw, w, h));
-    let half = sides.map(|v| v * 0.5);
-    let ([ot, or_, ob, ol], [it, ir, ib, il]) = match align {
-        StrokeAlign::Inside => ([0.0; 4], sides),
-        StrokeAlign::Center => (half, half),
-        StrokeAlign::Outside => (sides, [0.0; 4]),
-    };
-    let (ow, oh) = (w + ol + or_, h + ot + ob);
-    if ow <= 0.0 || oh <= 0.0 {
-        return None;
-    }
-    let add = |off: [f32; 4]| [0, 1, 2, 3].map(|i| if cr[i] > 1e-4 { cr[i] + off[i] } else { 0.0 });
-    let mut pb = PathBuilder::new();
-    let (ox, oy) = (add([ol, or_, or_, ol]), add([ot, ot, ob, ob]));
-    push_elliptical_rounded_rect(&mut pb, [-ol, -ot, ow, oh], ox, oy, smoothing);
-
-    let (iw, ih) = ((w - il - ir).max(0.0), (h - it - ib).max(0.0));
-    if iw > 0.0 && ih > 0.0 {
-        let sub = |off: [f32; 4]| [0, 1, 2, 3].map(|i| (cr[i] - off[i]).max(0.0));
-        let (ix, iy) = (sub([il, ir, ir, il]), sub([it, it, ib, ib]));
-        push_elliptical_rounded_rect(&mut pb, [il, it, iw, ih], ix, iy, smoothing);
-        pb.finish().map(|p| (p, PathFillRule::EvenOdd))
-    } else {
-        pb.finish().map(|p| (p, PathFillRule::NonZero))
-    }
-}
-
-fn clean_non_neg(v: f32) -> f32 {
-    if v.is_finite() { v.max(0.0) } else { 0.0 }
 }
 
 fn push_vector_stroke(
@@ -572,19 +610,10 @@ fn decode_stroke_blobs(
     let rule_per_blob = rules.len() == vd.stroke_geometry_blobs.len();
     let (mut paths, mut decoded_count) = (Vec::new(), 0);
     for (i, &blob_idx) in vd.stroke_geometry_blobs.iter().enumerate() {
-        let reader = ctx.wire_reader().map(|(r, _)| r);
-        let decoded = resolve_preserved_blob_payload(reader, preserved, blob_idx, &ctx.budget)?
-            .map(|(raw, _raw_res)| decode_glyph_blob_path(raw.as_ref()));
-        let path = match decoded {
-            Some(DecodedGlyphBlob::Path(path)) => path,
-            Some(DecodedGlyphBlob::Empty) => continue,
-            None | Some(DecodedGlyphBlob::Invalid) => {
-                let msg = format!(
-                    "stroke geometry blob {blob_idx} is missing or invalid; stored stroke outline ignored"
-                );
-                ctx.emit_diag("StrokeGeometryBlobFallback", node.id.as_str(), msg)?;
-                return Ok(None);
-            }
+        let path = match decode_outline_blob(ctx, preserved, node, blob_idx)? {
+            DecodedGlyphBlob::Path(path) => path,
+            DecodedGlyphBlob::Empty => continue,
+            DecodedGlyphBlob::Invalid => return Ok(None),
         };
         // Without one rule per blob, the import stored rules only for the blobs that decoded.
         let rule = rules.get(if rule_per_blob { i } else { decoded_count });
@@ -597,12 +626,46 @@ fn decode_stroke_blobs(
     baked_strokes(ctx, node, paths)
 }
 
+/// Reads a stored stroke outline; a missing or unreadable one is reported and comes back as `Invalid`.
+fn decode_outline_blob(
+    ctx: &mut RecordContext<'_>,
+    preserved: &PreservedFigData,
+    node: &NodeRecord,
+    blob_idx: u32,
+) -> DesignResult<DecodedGlyphBlob> {
+    let reader = ctx.wire_reader().map(|(r, _)| r);
+    let decoded = resolve_preserved_blob_payload(reader, preserved, blob_idx, &ctx.budget)?
+        .map_or(DecodedGlyphBlob::Invalid, |(raw, _raw_res)| {
+            decode_glyph_blob_path(raw.as_ref())
+        });
+    if matches!(decoded, DecodedGlyphBlob::Invalid) {
+        let msg = format!(
+            "stroke geometry blob {blob_idx} is missing or invalid; stored stroke outline ignored"
+        );
+        ctx.emit_diag("StrokeGeometryBlobFallback", node.id.as_str(), msg)?;
+    }
+    Ok(decoded)
+}
+
 fn near(a: f32, b: f32) -> bool {
     (a - b).abs() <= 1e-3
 }
 
 fn all_near(a: &[f32], b: &[f32]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(&a, &b)| near(a, b))
+}
+
+/// What shapes a stroke outline, whatever paints it.
+type StrokeGeometry<'a> = ((StrokeAlign, StrokeCap, StrokeJoin), [f32; 2], &'a [f32]);
+
+fn stroke_geometry(s: &Stroke) -> StrokeGeometry<'_> {
+    let sizes = [s.weight, s.miter_limit];
+    ((s.align, s.cap, s.join), sizes, s.dash_pattern.as_slice())
+}
+
+fn unpainted_geometry(s: &UnpaintedStrokeStyle) -> StrokeGeometry<'_> {
+    let sizes = [s.weight, s.miter_limit];
+    ((s.align, s.cap, s.join), sizes, s.dash_pattern.as_slice())
 }
 
 /// Whether the outline in the file, made for `stored`, fits `node`; see `raw_nc_matches_non_vector_stroke_geometry`.
@@ -627,17 +690,19 @@ fn stored_outline_is_current(node: &NodeRecord, stored: &NodeRecord) -> bool {
         (Some(a), Some(b)) => a.stroke_geometry_blobs == b.stroke_geometry_blobs,
         _ => false,
     };
-    let same_stroke = |a: &Stroke, b: &Stroke| {
-        (a.align, a.cap, a.join) == (b.align, b.cap, b.join)
-            && near(a.weight, b.weight)
-            && near(a.miter_limit, b.miter_limit)
-            && all_near(&a.dash_pattern, &b.dash_pattern)
-    };
-    // The file has one stroke geometry per node, so an override may change the number of paints.
-    let strokes_match = stored
+    let unpainted = stored.unpainted_stroke_style.as_deref();
+    let stored_stroke = stored
         .strokes
         .first()
-        .is_some_and(|b| node.strokes.iter().all(|a| same_stroke(a, b)));
+        .map(stroke_geometry)
+        .or_else(|| unpainted.map(unpainted_geometry));
+    // The file has one stroke geometry per node, so an override may change the number of paints.
+    let strokes_match = stored_stroke.is_some_and(|(kinds, sizes, dashes)| {
+        node.strokes
+            .iter()
+            .map(stroke_geometry)
+            .all(|(k, s, d)| k == kinds && all_near(&s, &sizes) && all_near(d, dashes))
+    });
     node.kind == stored.kind
         && strokes_match
         && sides_match
@@ -735,7 +800,8 @@ fn decode_preserved_network(
     decode_vector_network_blob_with_budget(raw.as_ref(), sx, sy, &ctx.budget)
 }
 
-fn resolve_wire_guid(
+/// The GUID of the record `node` was made from, which a render-only import may have dropped.
+fn wire_guid_of(
     preserved: &PreservedFigData,
     node: &NodeRecord,
     source_id: Option<&NodeId>,
@@ -743,11 +809,14 @@ fn resolve_wire_guid(
     node.wire_guid
         .or_else(|| preserved.source_to_wire.get(&node.id).copied())
         .or_else(|| source_id.and_then(|sid| preserved.source_to_wire.get(sid).copied()))
-        .filter(|g| preserved.has_wire_node(*g))
 }
 
-fn radii_arr(r: CornerRadii) -> [f32; 4] {
-    [r.top_left, r.top_right, r.bottom_right, r.bottom_left]
+fn resolve_wire_guid(
+    preserved: &PreservedFigData,
+    node: &NodeRecord,
+    source_id: Option<&NodeId>,
+) -> Option<WireGuid> {
+    wire_guid_of(preserved, node, source_id).filter(|g| preserved.has_wire_node(*g))
 }
 
 fn decode_resized_vector_stroke_path(
@@ -847,98 +916,6 @@ pub(crate) fn build_skia_stroke_from_spec(spec: &StrokeSpec, width: f32) -> Skia
         line_join,
         dash: dash.flatten(),
     }
-}
-
-fn corner_radii_scale(rx: [f32; 4], ry: [f32; 4], w: f32, h: f32) -> f32 {
-    let c = |s: f32, sum: f32, lim: f32| if sum > lim { s.min(lim / sum) } else { s };
-    let s = c(c(1.0, rx[0] + rx[1], w), rx[3] + rx[2], w);
-    c(c(s, ry[0] + ry[3], h), ry[1] + ry[2], h)
-}
-
-fn push_elliptical_rounded_rect(
-    pb: &mut PathBuilder,
-    [x, y, w, h]: [f32; 4],
-    rx: [f32; 4],
-    ry: [f32; 4],
-    smoothing: f32,
-) {
-    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
-        return;
-    }
-    let (mut rx, mut ry) = (rx.map(clean_non_neg), ry.map(clean_non_neg));
-    for (a, b) in rx.iter_mut().zip(ry.iter_mut()) {
-        if *a <= 1e-4 || *b <= 1e-4 {
-            (*a, *b) = (0.0, 0.0);
-        }
-    }
-    if rx.iter().all(|&r| r <= 1e-4) {
-        if let Some(r) = Rect::from_xywh(x, y, w, h) {
-            pb.push_rect(r);
-        }
-        return;
-    }
-    let sc = corner_radii_scale(rx, ry, w, h);
-    let [rx, ry] = [rx, ry].map(|a| a.map(|v| v * sc));
-    let s = clean_non_neg(smoothing).min(1.0);
-    let (ext, hr) = (1.0 + s * 0.52, 0.552_284_8_f32 + s * 0.12);
-    let ce = |r: f32, o: f32, e: f32| (r * ext).min((e - o).max(r)).min(e * 0.5);
-    let (lx, rx1) = (ce(rx[0], rx[1], w), ce(rx[1], rx[0], w));
-    let (ty, by) = (ce(ry[1], ry[2], h), ce(ry[2], ry[1], h));
-    let (bx, blx) = (ce(rx[2], rx[3], w), ce(rx[3], rx[2], w));
-    let (bly, tly) = (ce(ry[3], ry[0], h), ce(ry[0], ry[3], h));
-    let (x1, y1) = (x + w, y + h);
-    pb.move_to(x + lx, y);
-    pb.line_to(x1 - rx1, y);
-    if rx[1] > 1e-4 && ry[1] > 1e-4 {
-        pb.cubic_to(x1 - rx1 + rx1 * hr, y, x1, y + ty - ty * hr, x1, y + ty);
-    }
-    pb.line_to(x1, y1 - by);
-    if rx[2] > 1e-4 && ry[2] > 1e-4 {
-        pb.cubic_to(x1, y1 - by + by * hr, x1 - bx + bx * hr, y1, x1 - bx, y1);
-    }
-    pb.line_to(x + blx, y1);
-    if rx[3] > 1e-4 && ry[3] > 1e-4 {
-        pb.cubic_to(x + blx - blx * hr, y1, x, y1 - bly + bly * hr, x, y1 - bly);
-    }
-    pb.line_to(x, y + tly);
-    if rx[0] > 1e-4 && ry[0] > 1e-4 {
-        pb.cubic_to(x, y + tly - tly * hr, x + lx - lx * hr, y, x + lx, y);
-    }
-    pb.close();
-}
-
-fn build_skia_order_rrect([x, y, w, h]: [f32; 4], radii: [f32; 4], smoothing: f32) -> Option<Path> {
-    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
-        return None;
-    }
-    let raw = radii.map(|r| r.max(0.0));
-    if raw.iter().all(|&r| r <= 1e-4) {
-        return Rect::from_xywh(x, y, w, h).map(PathBuilder::from_rect);
-    }
-    let [tl, tr, br, bl] = raw.map(|r| r * corner_radii_scale(raw, raw, w, h));
-    let k = 0.552_284_8_f32 + smoothing.clamp(0.0, 1.0) * 0.12;
-    let (x1, y1) = (x + w, y + h);
-    let mut pb = PathBuilder::new();
-    // Start at the top-left arc entry (x, y + tl) clockwise to match Skia RRect dash phase.
-    pb.move_to(x, y + tl);
-    if tl > 1e-4 {
-        pb.cubic_to(x, y + tl - tl * k, x + tl - tl * k, y, x + tl, y);
-    }
-    pb.line_to(x1 - tr, y);
-    if tr > 1e-4 {
-        pb.cubic_to(x1 - tr + tr * k, y, x1, y + tr - tr * k, x1, y + tr);
-    }
-    pb.line_to(x1, y1 - br);
-    if br > 1e-4 {
-        pb.cubic_to(x1, y1 - br + br * k, x1 - br + br * k, y1, x1 - br, y1);
-    }
-    pb.line_to(x + bl, y1);
-    if bl > 1e-4 {
-        pb.cubic_to(x + bl - bl * k, y1, x, y1 - bl + bl * k, x, y1 - bl);
-    }
-    pb.line_to(x, y + tl);
-    pb.close();
-    pb.finish()
 }
 
 #[cfg(test)]

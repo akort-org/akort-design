@@ -2,6 +2,8 @@
 //!
 //! Figma stores the box of every layer. Inside an instance the outermost `derivedSymbolData` that names a layer
 //! wins, then those of inner instances, then the layer's own record; size and transform fall back separately.
+//! A value counts at the scale of the instance that states it, so the `uniformScaleFactor` of each instance around
+//! that one multiplies its size and offset.
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{DesignError, DesignResult};
@@ -25,6 +27,8 @@ use super::taffy_adapter::{
 
 /// Sizes this close are equal; stored sizes only differ by `f32` noise.
 const SIZE_EPSILON: f32 = 1e-3;
+/// Rounding of a size multiplied by a few scale factors; on a large size it exceeds [`SIZE_EPSILON`].
+const SCALE_ROUNDING: f32 = 8.0 * f32::EPSILON;
 
 type Bounds = (f32, f32, f32, f32);
 
@@ -99,6 +103,7 @@ pub fn resolve_stored(
     }
     let mut out = placer.out;
     out.diagnostics.extend(missing_diagnostic(&missing));
+    out.diagnostics.extend(scale_diagnostic(&input.facts.boxes));
     Ok(out)
 }
 
@@ -139,6 +144,25 @@ fn missing_diagnostic(
         message: format!(
             "{} instance(s) differ from their component, but the file stores no geometry for their layers; the layout engine placed those layers: {}",
             missing.len(),
+            samples.join(", ")
+        ),
+    })
+}
+
+/// Names the instances by GUID, which is the id of every node imported without a source id.
+fn scale_diagnostic(boxes: &StoredBoxTable) -> Option<CapabilityDiagnostic> {
+    let unusable = || boxes.scales().iter().filter(|scale| !scale.is_usable());
+    let first = unusable().next()?;
+    let samples: Vec<String> = unusable()
+        .take(IMPORT_DIAGNOSTIC_MAX_SAMPLES)
+        .map(|scale| format!("{} ({})", scale.instance, scale.factor))
+        .collect();
+    Some(CapabilityDiagnostic {
+        code: "UniformScaleInvalid".to_owned(),
+        node_id: Some(first.instance.to_string()),
+        message: format!(
+            "{} instance(s) have a uniform scale factor that is not a positive number; the factor was ignored: {}",
+            unusable().count(),
             samples.join(", ")
         ),
     })
@@ -188,15 +212,18 @@ impl<'a> StoredGeometry<'a> {
         guid.is_some()
     }
 
-    /// Size and local transform of the layer that `trail` ends at; without a trail, those of its own record.
+    /// Size and local transform of a layer: `trail` ends at it if it `entered`, else at the instance around it.
     fn box_of(
         &self,
-        trail: Option<&[WireGuid]>,
+        trail: &[WireGuid],
+        entered: bool,
         source_id: &NodeId,
         effective: &NodeRecord,
     ) -> ((f32, f32), Transform2D) {
-        let (size, transform) = trail.map_or((None, None), |trail| self.boxes.lookup(trail));
-        let (own_size, own_transform) = self.own_box(source_id, effective);
+        let stated = entered.then(|| self.boxes.lookup(trail));
+        let (size, transform) = stated.unwrap_or_default();
+        let scale = self.scale_around(trail, entered);
+        let (own_size, own_transform) = self.own_box(source_id, effective, scale);
         let (width, height) = size.map_or(own_size, |[width, height]| (width, height));
         let local = transform.map_or(own_transform, |[m00, m01, m02, m10, m11, m12]| {
             Transform2D {
@@ -211,17 +238,38 @@ impl<'a> StoredGeometry<'a> {
         ((non_negative(width), non_negative(height)), local)
     }
 
-    fn own_box(&self, source_id: &NodeId, effective: &NodeRecord) -> ((f32, f32), Transform2D) {
+    /// How much the instances around a layer scale it; its own factor is already in its own record.
+    fn scale_around(&self, trail: &[WireGuid], entered: bool) -> f32 {
+        match trail {
+            [around @ .., _] if entered => self.boxes.scale_of(around),
+            _ => self.boxes.scale_of(trail),
+        }
+    }
+
+    /// The box of the layer's own record, `scale` times as large.
+    fn own_box(
+        &self,
+        source_id: &NodeId,
+        effective: &NodeRecord,
+        scale: f32,
+    ) -> ((f32, f32), Transform2D) {
         let saved = self
             .guid_of(source_id)
             .and_then(|guid| self.preserved?.saved_geometry.get(&guid));
-        if let Some(saved) = saved {
-            return ((saved.size_x, saved.size_y), saved.transform);
+        let (mut size, mut local) = if let Some(saved) = saved {
+            ((saved.size_x, saved.size_y), saved.transform)
+        } else {
+            let node = self.doc.nodes.get(source_id).unwrap_or(effective);
+            let (x, y) = (node.transform.m02, node.transform.m12);
+            let local = build_local_transform2d(x, y, node.width, node.height, node);
+            ((node.width, node.height), local)
+        };
+        if scale != 1.0 {
+            size = (size.0 * scale, size.1 * scale);
+            local.m02 *= scale;
+            local.m12 *= scale;
         }
-        let node = self.doc.nodes.get(source_id).unwrap_or(effective);
-        let (x, y) = (node.transform.m02, node.transform.m12);
-        let local = build_local_transform2d(x, y, node.width, node.height, node);
-        ((node.width, node.height), local)
+        (size, local)
     }
 
     /// Whether the file has a row for any layer below the instance that `trail` ends at.
@@ -240,6 +288,14 @@ impl<'a> StoredGeometry<'a> {
                 })
         })
     }
+}
+
+/// How far a stored size may be from `size`, which was multiplied by `scale`.
+fn size_tolerance(size: f32, scale: f32) -> f32 {
+    if scale == 1.0 {
+        return SIZE_EPSILON;
+    }
+    SIZE_EPSILON + size.abs() * SCALE_ROUNDING
 }
 
 fn non_negative(value: f32) -> f32 {
@@ -299,14 +355,17 @@ impl MissingFinder<'_> {
         let component_id = layer.component_id.as_ref()?;
         let component = self.geometry.doc.nodes.get(component_id)?;
         let guid = self.geometry.guid_of(component_id);
-        let trail = entered.then_some(self.trail.as_slice());
-        let (size, _) = self
-            .geometry
-            .box_of(trail, &layer.source_node_id, &layer.effective_node);
+        let (source_id, node) = (&layer.source_node_id, &layer.effective_node);
+        let (size, _) = self.geometry.box_of(&self.trail, entered, source_id, node);
         if entered && self.geometry.stores_layers(&self.trail, guid) {
             return self.has_unplaced_flow_change(layer, 0).then_some(size);
         }
-        let differs = |a: f32, b: f32| (a - b).abs() > SIZE_EPSILON;
+        // An instance scaled by its own factor has its layers scaled too, so that is no resize.
+        let scale = self.geometry.boxes.scale_of(&self.trail);
+        let differs = |shown: f32, own: f32| {
+            let expected = own * scale;
+            (shown - expected).abs() > size_tolerance(expected, scale)
+        };
         let resized = differs(size.0, component.width) || differs(size.1, component.height);
         (resized || self.shows_other_text(layer, 0)).then_some(size)
     }
@@ -371,7 +430,9 @@ impl MissingFinder<'_> {
         if (!hug_h && !hug_v) || !has_flow {
             return false;
         }
-        let (own_size, _) = self.geometry.own_box(&child.source_node_id, node);
+        let scale = self.geometry.scale_around(&self.trail, child_entered);
+        let (own_size, _) = self.geometry.own_box(&child.source_node_id, node, scale);
+        let exceeds = |stored: f32, own: f32| stored > own + size_tolerance(own, scale);
         let popped = child_entered && !child_is_instance;
         let saved = popped.then(|| self.trail.pop()).flatten();
         let exceeded = child.children.iter().any(|grand_id| {
@@ -391,7 +452,7 @@ impl MissingFinder<'_> {
             let Some([w, h]) = stored else {
                 return false;
             };
-            (hug_h && w > own_size.0 + SIZE_EPSILON) || (hug_v && h > own_size.1 + SIZE_EPSILON)
+            (hug_h && exceeds(w, own_size.0)) || (hug_v && exceeds(h, own_size.1))
         });
         if let Some(guid) = saved {
             self.trail.push(guid);
@@ -591,8 +652,9 @@ impl Placer<'_> {
                 if !is_missing {
                     self.out.stored_geometry.insert(occ_id.clone());
                 }
-                let trail = entered.then_some(self.trail.as_slice());
-                let (size, local) = self.geometry.box_of(trail, &occ.source_id, node);
+                let (size, local) =
+                    self.geometry
+                        .box_of(&self.trail, entered, &occ.source_id, node);
                 stored_place(at.parent_world, size, local)
             }
         };
@@ -688,6 +750,220 @@ fn unrotated_origin(t: Transform2D, width: f32, height: f32) -> (f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ir::AutoLayout;
+    use crate::limits::RequestMemoryBudget;
+    use crate::text_icons::CosmicTextShaper;
+
+    const MISSING: (&str, Option<&str>) = ("StoredGeometryMissing", Some("1:50"));
+
+    fn guid(local: u32) -> WireGuid {
+        WireGuid::new(1, local)
+    }
+
+    fn occ(path: &[u32]) -> OccurrenceId {
+        let ids: Vec<String> = path.iter().map(|&id| guid(id).to_string()).collect();
+        OccurrenceId::new(ids.join("/"))
+    }
+
+    /// Records with the GUID `1:id`, and what is shown of them on page `1:1`.
+    #[derive(Default)]
+    struct Scene {
+        doc: AkDesignDocument,
+        view: ResolvedView,
+        facts: RenderFacts,
+    }
+
+    impl Scene {
+        /// Adds a record at x, y with a width and a height; an instance if it has a `component`.
+        fn record(&mut self, id: u32, component: Option<u32>, at: [f32; 4]) -> NodeRecord {
+            let [x, y, width, height] = at;
+            let node = NodeRecord {
+                id: NodeId::new(guid(id).to_string()),
+                wire_guid: Some(guid(id)),
+                kind: component.map_or(NodeKind::Frame, |_| NodeKind::Instance),
+                transform: matrix([1.0, 0.0, x, 0.0, 1.0, y]),
+                width,
+                height,
+                component_id: component.map(|id| NodeId::new(guid(id).to_string())),
+                ..NodeRecord::default()
+            };
+            self.doc.nodes.insert(node.id.clone(), node.clone());
+            node
+        }
+
+        /// Adds a record and shows it at `path`, below a parent that is shown already.
+        fn show(&mut self, path: &[u32], component: Option<u32>, at: [f32; 4]) {
+            let (&id, above) = path.split_last().unwrap();
+            let node = self.record(id, component, at);
+            let parent = (!above.is_empty()).then(|| occ(above));
+            if let Some(parent) = &parent {
+                let parent = self.view.instances.get_mut(parent).unwrap();
+                parent.children.push(occ(path));
+            }
+            let layer = ExpandedInstance {
+                occurrence_id: occ(path),
+                source_node_id: node.id.clone(),
+                component_id: node.component_id.clone(),
+                parent,
+                children: Vec::new(),
+                effective_node: node,
+            };
+            self.view.instances.insert(occ(path), layer);
+        }
+
+        fn scale(&mut self, id: u32, factor: f32) {
+            let (budget, boxes) = (RequestMemoryBudget::default(), &mut self.facts.boxes);
+            let mut charge = budget.try_reserve(0).unwrap();
+            let pushed = boxes.push_scale(guid(id), factor, &budget, &mut charge);
+            pushed.unwrap();
+        }
+
+        /// Adds a row at `path` that states x, y, width and height, or nothing.
+        fn row(&mut self, path: &[u32], stated: Option<[f32; 4]>) {
+            let path: Vec<WireGuid> = path.iter().map(|&id| guid(id)).collect();
+            let size = stated.map(|[_, _, width, height]| [width, height]);
+            let offset = stated.map(|[x, y, _, _]| [1.0, 0.0, x, 0.0, 1.0, y]);
+            let (budget, boxes) = (RequestMemoryBudget::default(), &mut self.facts.boxes);
+            let mut charge = budget.try_reserve(0).unwrap();
+            let pushed = boxes.push(&path, size, offset, &budget, &mut charge);
+            pushed.unwrap();
+        }
+
+        /// The layout of a page that shows only instance `1:50`.
+        fn resolve(&mut self) -> StoredLayout {
+            self.facts.boxes.sort_and_dedup();
+            let page = PageMeta {
+                id: NodeId::new("1:1"),
+                root_children: vec![NodeId::new("1:50")],
+                ..PageMeta::default()
+            };
+            self.doc.pages = vec![page.clone()];
+            let input = StoredLayoutInput {
+                doc: &self.doc,
+                facts: &self.facts,
+                shaper: &CosmicTextShaper::new(),
+                stale: &BTreeSet::new(),
+                limits: &DesignLimits::default(),
+            };
+            resolve_stored(&input, &[(&page.id, None)], &mut self.view).unwrap()
+        }
+    }
+
+    /// The code and node of every diagnostic.
+    fn reported(layout: &StoredLayout) -> Vec<(&str, Option<&str>)> {
+        let diagnostics = layout.diagnostics.iter();
+        let named = diagnostics.map(|d| (d.code.as_str(), d.node_id.as_deref()));
+        named.collect()
+    }
+
+    fn box_at(layout: &StoredLayout, path: &[u32]) -> [f32; 4] {
+        let shown = &layout.layout[&occ(path)];
+        [shown.x, shown.y, shown.width, shown.height]
+    }
+
+    /// Instance 50 of the 40 x 40 component 10, `size` large, with the 32 x 32 layer 11 at 4, 4.
+    fn avatar(factor: f32, size: f32) -> Scene {
+        let mut scene = Scene::default();
+        scene.record(10, None, [0.0, 0.0, 40.0, 40.0]);
+        scene.show(&[50], Some(10), [100.0, 200.0, size, size]);
+        scene.show(&[50, 11], None, [4.0, 4.0, 32.0, 32.0]);
+        scene.scale(50, factor);
+        scene
+    }
+
+    #[test]
+    fn a_scale_applies_to_layers_without_a_stated_box_only() {
+        let scaled = [103.0, 203.0, 24.0, 24.0];
+        let stated = Some([5.0, 6.0, 20.0, 21.0]);
+        for (row, shown) in [
+            (None, scaled),
+            (Some(None), scaled),
+            (Some(stated), [105.0, 206.0, 20.0, 21.0]),
+        ] {
+            let mut scene = avatar(0.75, 30.0);
+            if let Some(row) = row {
+                scene.row(&[50, 11], row);
+            }
+            let layout = scene.resolve();
+            assert_eq!(box_at(&layout, &[50]), [100.0, 200.0, 30.0, 30.0]);
+            assert_eq!(box_at(&layout, &[50, 11]), shown, "{row:?}");
+            assert!(reported(&layout).is_empty());
+        }
+    }
+
+    #[test]
+    fn nested_scales_multiply_up_to_the_instance_that_states_a_box() {
+        let mut scene = Scene::default();
+        scene.record(10, None, [0.0, 0.0, 100.0, 100.0]);
+        scene.record(20, None, [0.0, 0.0, 8.0, 8.0]);
+        scene.show(&[50], Some(10), [0.0, 0.0, 125.0, 125.0]);
+        scene.show(&[50, 12], Some(20), [10.0, 10.0, 16.0, 16.0]);
+        for layer in [21, 22, 23] {
+            scene.show(&[50, 12, layer], None, [2.0, 2.0, 4.0, 4.0]);
+        }
+        scene.scale(50, 1.25);
+        scene.scale(12, 2.0);
+        // Neither instance counts as resized, although both differ from their components.
+        assert!(reported(&scene.resolve()).is_empty());
+        scene.row(&[12, 22], Some([0.0, 8.0, 8.0, 8.0]));
+        scene.row(&[50, 12, 23], Some([1.0, 1.0, 3.0, 3.0]));
+        let layout = scene.resolve();
+        assert!(reported(&layout).is_empty());
+        for (path, shown) in [
+            (&[50, 12][..], [12.5, 12.5, 20.0, 20.0]),
+            (&[50, 12, 21], [17.5, 17.5, 10.0, 10.0]),
+            (&[50, 12, 22], [12.5, 22.5, 10.0, 10.0]),
+            (&[50, 12, 23], [13.5, 13.5, 3.0, 3.0]),
+        ] {
+            assert_eq!(box_at(&layout, path), shown, "{path:?}");
+        }
+    }
+
+    #[test]
+    fn a_scaled_instance_is_missing_if_its_size_differs_beyond_the_scale() {
+        for size in [31.0, 40.0] {
+            let layout = avatar(0.75, size).resolve();
+            assert_eq!(reported(&layout), [MISSING], "{size}");
+        }
+        assert_eq!(size_tolerance(20_000.0, 1.0), SIZE_EPSILON);
+        assert!(size_tolerance(20_000.0, 0.7) > 10.0 * SIZE_EPSILON);
+    }
+
+    #[test]
+    fn a_hug_child_is_compared_at_the_scale_it_is_shown_at() {
+        // The child is 20 wide in the component, so 10 in the instance.
+        for (stored, is_missing) in [(10.0, false), (15.0, true)] {
+            let mut scene = Scene::default();
+            scene.record(10, None, [0.0, 0.0, 40.0, 40.0]);
+            for (path, component) in [(&[50][..], Some(10)), (&[50, 11], None)] {
+                scene.show(path, component, [0.0, 0.0, 20.0, 20.0]);
+                let layer = scene.view.instances.get_mut(&occ(path)).unwrap();
+                layer.effective_node.layout_sizing_h = SizingMode::Hug;
+                layer.effective_node.auto_layout = Some(AutoLayout {
+                    mode: LayoutMode::Horizontal,
+                    ..AutoLayout::default()
+                });
+            }
+            scene.show(&[50, 11, 13], None, [0.0, 0.0, 20.0, 20.0]);
+            scene.scale(50, 0.5);
+            scene.row(&[50, 13], Some([0.0, 0.0, stored, 10.0]));
+            let expected = is_missing.then_some(MISSING);
+            assert_eq!(reported(&scene.resolve()), expected.as_slice(), "{stored}");
+        }
+    }
+
+    #[test]
+    fn an_unusable_factor_is_ignored_and_reported() {
+        let mut scene = avatar(f32::NAN, 40.0);
+        scene.scale(51, -1.0);
+        scene.scale(52, 2.0);
+        let layout = scene.resolve();
+        assert_eq!(box_at(&layout, &[50, 11]), [104.0, 204.0, 32.0, 32.0]);
+        assert_eq!(reported(&layout), [("UniformScaleInvalid", Some("1:50"))]);
+        let message = &layout.diagnostics[0].message;
+        assert!(message.starts_with("2 instance(s)"), "{message}");
+        assert!(message.ends_with(": 1:50 (NaN), 1:51 (-1)"), "{message}");
+    }
 
     fn matrix(values: [f32; 6]) -> Transform2D {
         let [m00, m01, m02, m10, m11, m12] = values;

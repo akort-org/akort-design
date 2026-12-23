@@ -20,6 +20,8 @@ pub const PAINT_FLAG_NEAREST: u32 = 4;
 pub const PAINT_FLAG_REPEAT: u32 = 8;
 pub const PAINT_FLAG_IMAGE_FILTERS: u32 = 16;
 pub const PAINT_FLAG_EVEN_ODD: u32 = 32;
+/// Averages four nearest taps per pixel; exclusive with [`PAINT_FLAG_NEAREST`].
+pub const PAINT_FLAG_MINIFIED: u32 = 64;
 /// Blend mode id occupies bits 16..24 of [`PaintUniform::flags`].
 pub const PAINT_BLEND_SHIFT: u32 = 16;
 

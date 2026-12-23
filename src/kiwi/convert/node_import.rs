@@ -5,7 +5,7 @@ use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     BlendMode, BooleanOp, Constraints, Effect, EllipseArc, ImportDiagnostics, InstanceOverride,
     MaskKind, NodeId, NodeKind, NodeRecord, OverrideValue, Paint, PaintKind, SourceId, Stroke,
-    StrokeWeights, VariableBindings, VectorData, WireGuid,
+    StrokeWeights, UnpaintedStrokeStyle, VariableBindings, VectorData, WireGuid,
 };
 use crate::kiwi::schema_table::{KiwiSchema, KiwiValue};
 use crate::kiwi::wire::reserve_additional;
@@ -61,6 +61,16 @@ pub(super) struct NodeProjectionCtx<'a> {
     pub(super) style_paints: &'a BTreeMap<WireGuid, Vec<Paint>>,
     pub(super) diagnostics: &'a RefCell<ImportDiagnostics>,
 }
+
+/// The fields that shape a stroke whatever paints it.
+const STROKE_GEOMETRY_FIELDS: [&str; 6] = [
+    "strokeWeight",
+    "strokeAlign",
+    "strokeCap",
+    "strokeJoin",
+    "miterLimit",
+    "dashPattern",
+];
 
 /// What a render-only import keeps of the stored outlines of a node that is not drawn from path strings.
 ///
@@ -231,6 +241,33 @@ pub(super) fn project_node_record_from_nc(
                 .collect()
         })
         .unwrap_or_default();
+
+    // An editable import has no syntax for this geometry, and Akort's own records get authored defaults.
+    let unpainted_stroke_style = if strokes.is_empty()
+        && ctx.purpose == ImportPurpose::RenderOnly
+        && source_id.is_none()
+        && STROKE_GEOMETRY_FIELDS
+            .iter()
+            .any(|key| nc.field(key).is_some())
+    {
+        let style = UnpaintedStrokeStyle::unless_default(&Stroke {
+            paint: Paint::default(),
+            weight: stroke_weight,
+            align: stroke_align,
+            cap: stroke_cap,
+            join: stroke_join,
+            miter_limit,
+            dash_pattern: dash_pattern.clone(),
+        });
+        if let Some(style) = &style {
+            let bytes = size_of::<UnpaintedStrokeStyle>()
+                + style.dash_pattern.capacity() * size_of::<f32>();
+            reserve_additional(budget, retained_vector_res, bytes)?;
+        }
+        style
+    } else {
+        None
+    };
 
     let stroke_weights = if nc
         .field("borderStrokeWeightsIndependent")
@@ -756,7 +793,7 @@ pub(super) fn project_node_record_from_nc(
         fills,
         strokes,
         stroke_weights,
-        unpainted_stroke_style: None,
+        unpainted_stroke_style,
         effects,
         auto_layout: layout.auto_layout,
         explicit_layout: crate::ir::ExplicitLayoutFields::default(),

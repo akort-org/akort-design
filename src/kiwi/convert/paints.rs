@@ -1,3 +1,5 @@
+mod thumbnail;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{DesignError, DesignResult};
@@ -23,23 +25,9 @@ use super::utf::{
     stroke_align_to_wire, stroke_cap_to_wire, stroke_join_to_wire, vector_from_kiwi,
 };
 use super::variables::{extract_alias_guid, make_variable_alias_data};
-
-pub(super) fn resolve_imported_image_hash(
-    wire_hex: &str,
-    wire_to_sha256: &BTreeMap<String, String>,
-) -> String {
-    let lower = wire_hex.to_ascii_lowercase();
-    wire_to_sha256.get(&lower).cloned().unwrap_or(lower)
-}
-
-pub(super) fn resolve_export_image_wire_key(
-    asset_hash: &str,
-    sha256_to_wire: &BTreeMap<String, String>,
-) -> String {
-    let key = crate::assets::normalize_asset_hash(asset_hash)
-        .unwrap_or_else(|| asset_hash.to_ascii_lowercase());
-    sha256_to_wire.get(&key).cloned().unwrap_or(key)
-}
+pub(super) use thumbnail::{
+    remap_raw_paint_image_hash, resolve_export_image_wire_key, resolve_imported_image_hash,
+};
 
 fn encode_unknown_paint_raw(schema: &KiwiSchema, p: &KiwiValue) -> UnknownPaintRaw {
     match encode_message(schema, "Paint", p) {
@@ -572,25 +560,6 @@ pub(super) fn paint_to_kiwi(
     }
 
     Ok(KiwiValue::Object(map))
-}
-
-pub(super) fn remap_raw_paint_image_hash(
-    paint: &mut KiwiValue,
-    sha256_to_wire: &BTreeMap<String, String>,
-) {
-    let KiwiValue::Object(pm) = paint else {
-        return;
-    };
-    let Some(KiwiValue::Object(img)) = pm.get_mut("image") else {
-        return;
-    };
-    let Some(KiwiValue::Bytes(bytes)) = img.get_mut("hash") else {
-        return;
-    };
-    let hex_key = hex::encode(&*bytes);
-    if let Some(wire_key) = sha256_to_wire.get(&hex_key) {
-        *bytes = hex_or_utf8_bytes(wire_key);
-    }
 }
 
 pub(super) fn extract_raw_override_non_solid_paints(

@@ -1,4 +1,4 @@
-//! Stored geometry and text decoration that only a render-only import keeps.
+//! Stored geometry, stroke outlines and text decoration that only a render-only import keeps.
 
 mod boxes;
 mod decorations;
@@ -24,6 +24,7 @@ pub(super) fn capture(
     reservation: &mut MemoryReservation,
 ) -> DesignResult<()> {
     boxes::capture_boxes(nc, guid, &mut facts.boxes, budget, reservation)?;
+    boxes::capture_strokes(nc, guid, &mut facts.derived_strokes, budget, reservation)?;
     decorations::capture_decorations(nc, guid, &mut facts.decorations, budget, reservation)
 }
 

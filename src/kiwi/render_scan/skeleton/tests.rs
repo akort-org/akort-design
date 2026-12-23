@@ -317,7 +317,28 @@ fn stored_outlines_are_kept_only_where_they_are_drawn() {
         ("derivedTextData", object([("glyphs", list([glyph]))])),
     ]);
     let instance = Record::new(1, "INSTANCE").with("derivedSymbolData", list([derived]));
-    assert_eq!(blobs(instance), [6]);
+    assert_eq!(blobs(instance), [4, 6]);
+}
+
+#[test]
+fn derived_stroke_outlines_stay_whatever_happens_to_the_own_ones() {
+    let budget = RequestMemoryBudget::default();
+    let outline = |blob| object([("commandsBlob", KiwiValue::Uint(blob))]);
+    let row = |strokes| object([("strokeGeometry", strokes)]);
+    let rows = list([
+        row(list([outline(5), outline(4)])),
+        row(list([outline(4)])),
+        row(list([])),
+        row(list([outline(2), outline(7)])),
+    ]);
+    let instance = Record::new(1, "INSTANCE")
+        .with("fillGeometry", list([outline(1)]))
+        .with("strokeGeometry", list([outline(2), outline(3)]))
+        .with("derivedSymbolData", rows);
+    let blobs = |record: Record| scan([record], &budget).blob_refs_of(0).to_vec();
+    assert_eq!(blobs(instance.clone()), [2, 4, 5, 7]);
+    let dashed = instance.with("dashPattern", list([KiwiValue::Float(4.0)]));
+    assert_eq!(blobs(dashed), [2, 3, 4, 5, 7]);
 }
 
 #[test]

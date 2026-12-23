@@ -156,3 +156,56 @@ fn dashes_keep_their_blobs_and_rules_but_no_path_strings() {
     };
     assert_eq!(vector_of(&doc, "n13"), Some(&odd));
 }
+
+#[test]
+fn an_unpainted_layer_keeps_its_stroke_geometry_in_a_render_only_import() {
+    let dashes = || KiwiValue::Array([10.0, 5.0].map(KiwiValue::Float).to_vec());
+    let stated = || {
+        vec![
+            ("strokeWeight", KiwiValue::Float(2.0)),
+            ("strokeAlign", KiwiValue::enum_named("OUTSIDE")),
+            ("strokeCap", KiwiValue::enum_named("ROUND")),
+            ("strokeJoin", KiwiValue::enum_named("BEVEL")),
+            ("miterLimit", KiwiValue::Float(8.0)),
+            ("dashPattern", dashes()),
+        ]
+    };
+    let mut painted = stated();
+    let paint = obj(vec![("type", KiwiValue::enum_named("SOLID"))]);
+    painted.push(("strokePaints", KiwiValue::Array(vec![paint])));
+    let usual = vec![
+        ("strokeWeight", KiwiValue::Float(1.0)),
+        ("strokeAlign", KiwiValue::enum_named("INSIDE")),
+    ];
+    let bytes = fig(vec![
+        ("FRAME", stated()),
+        ("FRAME", painted),
+        ("FRAME", usual),
+        ("FRAME", vec![]),
+    ]);
+    let (doc, _) = render_only(&bytes);
+    let node = |doc: &AkDesignDocument, name: &str| -> NodeRecord {
+        let mut nodes = doc.nodes.values();
+        nodes.find(|node| node.name == name).expect("node").clone()
+    };
+
+    let unpainted = node(&doc, "n10");
+    assert!(
+        unpainted.strokes.is_empty(),
+        "no stroke stands in for the paint"
+    );
+    let style = unpainted.unpainted_stroke_style.expect("geometry");
+    let with_paint = node(&doc, "n11");
+    assert_eq!(with_paint.unpainted_stroke_style, None);
+    let [stroke] = with_paint.strokes.as_slice() else {
+        panic!("one stroke: {:?}", with_paint.strokes);
+    };
+    assert_eq!(style.dash_pattern, [10.0, 5.0]);
+    assert_eq!(style.to_stroke(stroke.paint.clone()), *stroke);
+    for name in ["n12", "n13"] {
+        assert_eq!(node(&doc, name).unpainted_stroke_style, None, "{name}");
+    }
+
+    let (editable, _) = import_fig(&bytes).expect("import");
+    assert_eq!(node(&editable, "n10").unpainted_stroke_style, None);
+}

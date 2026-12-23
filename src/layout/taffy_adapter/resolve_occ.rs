@@ -246,9 +246,10 @@ fn apply_resolved_style_to_node(
     if let Some(snapshot) = stroke_snapshot {
         authority.owns_strokes = authority.style_wins;
         let existing = std::mem::take(&mut node.to_mut().strokes);
-        let fallback = existing.last().cloned().unwrap_or_else(|| Stroke {
-            weight: 1.0,
-            ..Stroke::default()
+        // A layer without a stroke paint of its own still states the geometry its style is drawn with.
+        let unpainted = node.to_mut().unpainted_stroke_style.take();
+        let fallback = existing.last().cloned().unwrap_or_else(|| {
+            unpainted.map_or_else(Stroke::default, |style| style.to_stroke(Paint::default()))
         });
         node.to_mut().strokes = apply_bindings::materialized_style_paints(&snapshot.paints, mode)
             .into_iter()

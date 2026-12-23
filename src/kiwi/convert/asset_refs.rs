@@ -1,4 +1,4 @@
-//! Variable references that name their target by asset key instead of by GUID.
+//! Variable and style references that name their target by asset key instead of by GUID.
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -15,6 +15,20 @@ use super::utf::guid_to_kiwi;
 
 /// Map and `Vec` overhead charged for every indexed target.
 const TARGET_OVERHEAD_BYTES: usize = 64;
+
+/// The fields of nodes, override rows and text runs that name a shared style.
+const STYLE_REFERENCE_FIELDS: [&str; 5] = [
+    "styleIdForFill",
+    "styleIdForStrokeFill",
+    "styleIdForText",
+    "styleIdForEffect",
+    "styleIdForGrid",
+];
+
+const STYLE_ABSENT: &str = "LibraryStyleAbsent";
+const STYLE_ABSENT_MESSAGE: &str = "a layer uses a version of a library style that is not in the file; the values stored on the layer are used instead";
+const STYLE_NOT_LINKED: &str = "LibraryStyleNotLinked";
+const STYLE_NOT_LINKED_MESSAGE: &str = "an editable import does not link library styles, whether or not the file contains them; the values stored on the layer are used instead";
 
 /// A record that library references can name.
 #[derive(Debug, Clone)]
@@ -45,10 +59,22 @@ impl AssetTarget {
     }
 }
 
+type TargetsByKey = BTreeMap<String, Vec<AssetTarget>>;
+
+fn insert_target(targets: &mut TargetsByKey, target: AssetTarget) {
+    targets.entry(target.key.clone()).or_default().push(target);
+}
+
+fn newest<'a>(targets: impl Iterator<Item = &'a AssetTarget>) -> Option<&'a AssetTarget> {
+    targets.max_by_key(|target| target.record_order)
+}
+
 /// Resolves asset references to GUIDs in every record that is decoded whole.
 #[derive(Debug, Default)]
 pub(super) struct AssetIndex {
-    targets: BTreeMap<String, Vec<AssetTarget>>,
+    /// Variables and their collections.
+    variables: TargetsByKey,
+    styles: TargetsByKey,
     /// Key and wanted version of every reference that only another version could satisfy.
     mismatches: RefCell<BTreeSet<(String, String)>>,
     diagnostics: RefCell<ImportDiagnostics>,
@@ -61,6 +87,7 @@ impl AssetIndex {
         purpose: ImportPurpose,
         sets: impl Iterator<Item = &'a AssetTarget>,
         variables: &[(WireGuid, WireNodeSlice)],
+        styles: &[(WireGuid, WireNodeSlice)],
         decoder: &NodeDecoder<'_>,
         budget: &RequestMemoryBudget,
     ) -> DesignResult<Self> {
@@ -71,36 +98,44 @@ impl AssetIndex {
         let mut reservation = budget.try_reserve(0)?;
         for set in sets {
             reserve_additional(budget, &mut reservation, set.charged_bytes())?;
-            index.insert(set.clone());
+            insert_target(&mut index.variables, set.clone());
         }
-        for &(guid, slice) in variables {
-            let (nc, _nc_res) = decoder.whole(slice)?;
-            if let Some(target) = AssetTarget::from_nc(&nc, guid, slice.record_order) {
-                reserve_additional(budget, &mut reservation, target.charged_bytes())?;
-                index.insert(target);
+        for (records, targets) in [
+            (variables, &mut index.variables),
+            (styles, &mut index.styles),
+        ] {
+            for &(guid, slice) in records {
+                let (nc, _nc_res) = decoder.whole(slice)?;
+                if let Some(target) = AssetTarget::from_nc(&nc, guid, slice.record_order) {
+                    reserve_additional(budget, &mut reservation, target.charged_bytes())?;
+                    insert_target(targets, target);
+                }
             }
         }
         index._reservation = Some(reservation);
         Ok(index)
     }
 
-    fn insert(&mut self, target: AssetTarget) {
-        self.targets
-            .entry(target.key.clone())
-            .or_default()
-            .push(target);
-    }
-
-    /// Replaces asset references to variables and collections that the file contains by GUIDs.
+    /// Replaces asset references to variables, collections and styles that the file contains by GUIDs.
     pub(super) fn rewrite(&self, value: &mut KiwiValue) {
-        if self.targets.is_empty() {
+        if self.variables.is_empty() && self.styles.is_empty() {
             return;
         }
         match value {
             KiwiValue::Object(fields) => {
                 for (name, child) in fields {
-                    if matches!(name.as_str(), "alias" | "variableSetID") {
-                        self.rewrite_reference(child);
+                    match name.as_str() {
+                        "alias" | "variableSetID" => {
+                            Self::rewrite_reference(child, |key, version| {
+                                self.resolve_variable(key, version)
+                            });
+                        }
+                        name if STYLE_REFERENCE_FIELDS.contains(&name) => {
+                            Self::rewrite_reference(child, |key, version| {
+                                self.resolve_style(key, version)
+                            });
+                        }
+                        _ => {}
                     }
                     self.rewrite(child);
                 }
@@ -114,7 +149,10 @@ impl AssetIndex {
         }
     }
 
-    fn rewrite_reference(&self, reference: &mut KiwiValue) {
+    fn rewrite_reference(
+        reference: &mut KiwiValue,
+        resolve: impl FnOnce(&str, &str) -> Option<WireGuid>,
+    ) {
         let KiwiValue::Object(fields) = reference else {
             return;
         };
@@ -123,7 +161,7 @@ impl AssetIndex {
         }
         let Some(guid) = fields.get("assetRef").and_then(|asset| {
             let (key, version) = (text_field(asset, "key"), text_field(asset, "version"));
-            self.resolve(key, version)
+            resolve(key, version)
         }) else {
             return;
         };
@@ -131,14 +169,19 @@ impl AssetIndex {
         fields.insert("guid".to_owned(), guid_to_kiwi(guid));
     }
 
+    /// The newest record of exactly `version`: the layer stores the values of an absent version itself.
+    fn resolve_style(&self, key: &str, version: &str) -> Option<WireGuid> {
+        let targets = self.styles.get(key)?.iter();
+        newest(targets.filter(|t| t.version == version)).map(|t| t.guid)
+    }
+
     /// The newest record of `version`, or else the newest one of any version.
-    fn resolve(&self, key: &str, version: &str) -> Option<WireGuid> {
-        let targets = self.targets.get(key)?;
-        let exact = targets.iter().filter(|t| t.version == version);
-        if let Some(target) = exact.max_by_key(|t| t.record_order) {
+    fn resolve_variable(&self, key: &str, version: &str) -> Option<WireGuid> {
+        let targets = self.variables.get(key)?;
+        if let Some(target) = newest(targets.iter().filter(|t| t.version == version)) {
             return Some(target.guid);
         }
-        let newest = targets.iter().max_by_key(|t| t.record_order)?;
+        let newest = newest(targets.iter())?;
         let wanted = (key.to_owned(), version.to_owned());
         if self.mismatches.borrow_mut().insert(wanted) {
             self.diagnostics.borrow_mut().record(
@@ -157,14 +200,33 @@ impl AssetIndex {
 
 /// Called for each style slot of a node without a usable style GUID.
 ///
-/// Library references are resolved earlier, in `AssetIndex::rewrite`, so a reference that still has
-/// only an `assetRef` names a style absent from the file; the library-style lane reports it here.
+/// A render-only import resolves library references earlier, in `AssetIndex::rewrite`, so a reference
+/// that still has only an `assetRef` names a style absent from the file.
 pub(super) fn note_absent_library_style_ref(
     _slot: &str,
-    _reference: Option<&KiwiValue>,
-    _node: &NodeId,
-    _ctx: &NodeProjectionCtx<'_>,
+    reference: Option<&KiwiValue>,
+    node: &NodeId,
+    ctx: &NodeProjectionCtx<'_>,
 ) {
+    let is_library =
+        |style: &KiwiValue| style.field("guid").is_none() && style.field("assetRef").is_some();
+    if !reference.is_some_and(is_library) {
+        return;
+    }
+    match ctx.purpose {
+        ImportPurpose::RenderOnly => record_absent_library_style(node.as_str(), ctx),
+        ImportPurpose::Editable => ctx.diagnostics.borrow_mut().record(
+            STYLE_NOT_LINKED,
+            STYLE_NOT_LINKED_MESSAGE,
+            Some(node.as_str()),
+        ),
+    }
+}
+
+/// Reports that `node` is drawn with the values stored beside a reference to an absent style.
+pub(super) fn record_absent_library_style(node: &str, ctx: &NodeProjectionCtx<'_>) {
+    let mut diagnostics = ctx.diagnostics.borrow_mut();
+    diagnostics.record(STYLE_ABSENT, STYLE_ABSENT_MESSAGE, Some(node));
 }
 
 fn text_field<'a>(value: &'a KiwiValue, field: &str) -> &'a str {
@@ -425,21 +487,103 @@ mod tests {
         assert_eq!(codes(&doc), [("LibraryAssetVersionMismatch", 1)]);
     }
 
+    fn target(key: &str, version: &str, record_order: u32, local: u32) -> AssetTarget {
+        AssetTarget {
+            key: key.to_owned(),
+            version: version.to_owned(),
+            record_order,
+            guid: WireGuid::new(1, local),
+        }
+    }
+
+    fn style(local: u32, name: &str, key: &str, version: &str) -> KiwiValue {
+        let record = record(guid(1, local), "ROUNDED_RECTANGLE", name, guid(0, 2));
+        let record = with(record, "styleType", KiwiValue::enum_named("FILL"));
+        published(record, key, version)
+    }
+
+    fn layer(local: u32, field: &str, reference: KiwiValue) -> KiwiValue {
+        let record = record(guid(1, local), "ROUNDED_RECTANGLE", "Layer", guid(0, 1));
+        with(record, field, reference)
+    }
+
+    fn style_of<'a>(doc: &'a AkDesignDocument, node: &str, slot: &str) -> Option<&'a str> {
+        let node = &doc.nodes[&NodeId::new(node.to_owned())];
+        node.style_refs.get(slot).map(String::as_str)
+    }
+
+    fn samples<'a>(doc: &'a AkDesignDocument, code: &str) -> &'a [String] {
+        let preserved = doc.preserved.as_ref().expect("preserved");
+        &preserved.import_diagnostics().entries()[code].sample_node_ids
+    }
+
+    fn styled_fig() -> Vec<u8> {
+        fig(vec![
+            style(60, "old ink", "ink-key", "1:1"),
+            style(61, "new ink", "ink-key", "1:2"),
+            layer(50, "styleIdForFill", by_asset("ink-key", "1:1")),
+            layer(51, "styleIdForStrokeFill", by_asset("ink-key", "1:2")),
+            layer(52, "styleIdForFill", by_asset("ink-key", "7:7")),
+            layer(53, "styleIdForFill", by_asset("gone-key", "1:1")),
+            layer(54, "styleIdForFill", by_guid(60)),
+        ])
+    }
+
     #[test]
-    fn rewrite_leaves_styles_known_guids_and_unknown_keys_alone() {
+    fn library_styles_resolve_by_exact_version_and_absent_ones_are_reported() {
+        let doc = render(&styled_fig());
+        assert_eq!(style_of(&doc, "1:50", "fill"), Some("old ink"));
+        assert_eq!(style_of(&doc, "1:51", "stroke"), Some("new ink"));
+        assert_eq!(style_of(&doc, "1:52", "fill"), None);
+        assert_eq!(style_of(&doc, "1:53", "fill"), None);
+        assert_eq!(style_of(&doc, "1:54", "fill"), Some("old ink"));
+        assert_eq!(codes(&doc), [(STYLE_ABSENT, 2)]);
+        assert_eq!(samples(&doc, STYLE_ABSENT), ["1:52", "1:53"]);
+    }
+
+    #[test]
+    fn editable_import_reports_library_styles_as_not_linked() {
+        let doc = edit(&styled_fig());
+        assert_eq!(style_of(&doc, "1:50", "fill"), None);
+        assert_eq!(style_of(&doc, "1:54", "fill"), Some("old ink"));
+        assert_eq!(codes(&doc), [(STYLE_NOT_LINKED, 4)]);
+    }
+
+    #[test]
+    fn rewrite_resolves_every_style_field_also_in_override_rows() {
         let mut index = AssetIndex::default();
-        index.insert(AssetTarget {
-            key: "k".to_owned(),
-            version: "1:1".to_owned(),
-            record_order: 0,
-            guid: WireGuid::new(1, 2),
-        });
+        insert_target(&mut index.styles, target("k", "1:1", 0, 2));
+        insert_target(&mut index.styles, target("k", "1:1", 1, 3));
+        insert_target(&mut index.styles, target("k", "1:2", 2, 4));
+        for field in STYLE_REFERENCE_FIELDS {
+            let node = |style: KiwiValue| {
+                let rows = KiwiValue::Array(vec![obj([(field, style.clone())])]);
+                let symbol = obj([("symbolOverrides", rows)]);
+                obj([(field, style), ("symbolData", symbol)])
+            };
+            let mut value = node(by_asset("k", "1:1"));
+            index.rewrite(&mut value);
+            assert_eq!(value, node(by_guid(3)));
+
+            let mut other_version = node(by_asset("k", "7:7"));
+            index.rewrite(&mut other_version);
+            assert_eq!(other_version, node(by_asset("k", "7:7")));
+        }
+        assert!(index.into_diagnostics().is_empty());
+    }
+
+    #[test]
+    fn rewrite_leaves_other_kinds_known_guids_and_unknown_keys_alone() {
+        let mut index = AssetIndex::default();
+        insert_target(&mut index.variables, target("k", "1:1", 0, 2));
+        insert_target(&mut index.styles, target("style", "1:1", 1, 3));
         let node = |set: KiwiValue| {
             let modes = vec![obj([("variableSetID", set)])];
             obj([
                 ("styleIdForFill", by_asset("k", "1:1")),
                 ("fillPaints", KiwiValue::Array(modes)),
-                ("alias", by_asset("unknown", "1:1")),
+                ("styleIdForText", by_asset("unknown", "1:1")),
+                ("alias", by_asset("style", "1:1")),
                 (
                     "variableSetID",
                     with(by_asset("k", "1:1"), "guid", guid(7, 7)),

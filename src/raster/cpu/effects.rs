@@ -4,7 +4,7 @@ use tiny_skia::{
 };
 
 use crate::error::{DesignError, DesignResult};
-use crate::ir::{BlendMode, ColorRgba};
+use crate::ir::{BlendMode, CapabilityDiagnostic, ColorRgba};
 use crate::limits::{MAX_RENDER_EDGE, MAX_RENDER_PIXELS, MemoryReservation};
 use crate::raster::effects::{
     clamp_effect_sigma, composite_effect_pixmap, scaled_effect_i64, tint_alpha_mask_into_pixmap,
@@ -12,6 +12,7 @@ use crate::raster::effects::{
 use crate::raster::halo::{BACKDROP_FILL_DOUBLINGS, BACKDROP_FILL_RADIUS};
 use crate::raster::masks::intersect_mask_in_place;
 use crate::raster::paint;
+use crate::raster::push_diagnostic_dedup_into;
 use crate::raster::surface::{lerp_premul_pixel, source_over_premul};
 
 use super::{BooleanCoverage, CpuTinySkiaBackend};
@@ -59,24 +60,20 @@ impl ShadowSource<'_> {
         (to_px(offset[0]), to_px(offset[1]))
     }
 
-    fn drop_region(self, offset: (f64, f64), pad: i64, cw: u32, ch: u32) -> Option<PixelRegion> {
-        let bounds = match self {
+    fn bounds(self) -> Option<[f64; 4]> {
+        match self {
             Self::Path {
                 path, transform, ..
-            } => canvas_path_bounds(path, transform)?,
+            } => canvas_path_bounds(path, transform),
             Self::Boolean(coverage) => {
                 let (x0, y0, x1, y1) = coverage.bounds?;
-                [x0, y0, x1, y1].map(f64::from)
+                Some([x0, y0, x1, y1].map(f64::from))
             }
-        };
-        PixelRegion::around(bounds, offset, pad, cw, ch)
+        }
     }
 
-    fn inner_region(self, cw: u32, ch: u32) -> Option<PixelRegion> {
-        match self {
-            Self::Path { .. } => self.drop_region((0.0, 0.0), 1, cw, ch),
-            Self::Boolean(coverage) => inner_coverage_region(coverage.bounds?, cw, ch),
-        }
+    fn region(self, offset: (f64, f64), pad: i64, cw: u32, ch: u32) -> Option<PixelRegion> {
+        PixelRegion::around(self.bounds()?, offset, pad, cw, ch)
     }
 
     fn rasterize_into(self, dst: &mut Mask, region: PixelRegion, offset: Option<(f64, f64)>) {
@@ -110,7 +107,7 @@ pub(super) struct ResolvedBgBlur {
     pub(super) radius: f32,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PixelRegion {
     min_x: i64,
     min_y: i64,
@@ -123,14 +120,22 @@ impl PixelRegion {
         (self.min_x < self.max_x && self.min_y < self.max_y).then_some(self)
     }
 
-    fn around(b: [f64; 4], (ox, oy): (f64, f64), pad: i64, cw: u32, ch: u32) -> Option<Self> {
+    fn uncut(b: [f64; 4], (ox, oy): (f64, f64)) -> Self {
         Self {
-            min_x: ((b[0] + ox).floor().clamp(-1e9, 1e9) as i64 - pad).max(0),
-            min_y: ((b[1] + oy).floor().clamp(-1e9, 1e9) as i64 - pad).max(0),
-            max_x: ((b[2] + ox).ceil().clamp(-1e9, 1e9) as i64 + pad).min(i64::from(cw)),
-            max_y: ((b[3] + oy).ceil().clamp(-1e9, 1e9) as i64 + pad).min(i64::from(ch)),
+            min_x: (b[0] + ox).floor().clamp(-1e9, 1e9) as i64,
+            min_y: (b[1] + oy).floor().clamp(-1e9, 1e9) as i64,
+            max_x: (b[2] + ox).ceil().clamp(-1e9, 1e9) as i64,
+            max_y: (b[3] + oy).ceil().clamp(-1e9, 1e9) as i64,
         }
-        .non_empty()
+    }
+
+    fn around(b: [f64; 4], offset: (f64, f64), pad: i64, cw: u32, ch: u32) -> Option<Self> {
+        let mut region = Self::uncut(b, offset);
+        region.min_x = (region.min_x - pad).max(0);
+        region.min_y = (region.min_y - pad).max(0);
+        region.max_x = (region.max_x + pad).min(i64::from(cw));
+        region.max_y = (region.max_y + pad).min(i64::from(ch));
+        region.non_empty()
     }
 
     fn union(self, other: Self) -> Self {
@@ -188,7 +193,7 @@ impl CpuTinySkiaBackend<'_> {
         let spread_i64 = scaled_effect_i64(spec.spread, self.eff_scale, max_spread(target));
         let pad = blur_pad_px(sigma) + spread_i64.saturating_abs() + 2;
         let offset = cast.pixel_offset(spec.offset, self.eff_scale);
-        let Some(region) = cast.drop_region(offset, pad, target.width(), target.height()) else {
+        let Some(region) = cast.region(offset, pad, target.width(), target.height()) else {
             return Ok(());
         };
 
@@ -226,19 +231,49 @@ impl CpuTinySkiaBackend<'_> {
         let sigma = clamp_effect_sigma(spec.radius, self.eff_scale);
         let spread_px = scaled_effect_i64(spec.spread, self.eff_scale, max_spread(target)) as i32;
         let offset = cast.pixel_offset(spec.offset, self.eff_scale);
-        let Some(region) = own.inner_region(target.width(), target.height()) else {
+        let Some(region) = own.region((0.0, 0.0), 0, target.width(), target.height()) else {
             return Ok(());
         };
-
+        let reach = i64::from(sigma > 0.05) * (blur_pad_px(sigma) + 1);
+        let mut work = cast.bounds().map_or(region, |b| {
+            let hole = PixelRegion::uncut(b, offset);
+            inner_shadow_region(region, hole, reach, i64::from(spread_px))
+        });
+        let (ww, wh) = (work.width(), work.height());
+        if ww > MAX_RENDER_EDGE {
+            (work.min_x, work.max_x) = (region.min_x, region.max_x);
+        }
+        if wh > MAX_RENDER_EDGE {
+            (work.min_y, work.max_y) = (region.min_y, region.max_y);
+        }
+        if u64::from(work.width()) * u64::from(work.height()) > MAX_RENDER_PIXELS {
+            work = region;
+        }
+        let (w, h) = (work.width(), work.height());
+        if (w, h) != (ww, wh) {
+            let diagnostic = CapabilityDiagnostic {
+                code: "InnerShadowRegionClipped".to_owned(),
+                node_id: None,
+                message: format!(
+                    "inner shadow needs a {ww}x{wh}px work area (limits {MAX_RENDER_EDGE}px per side, {MAX_RENDER_PIXELS}px in all); drawn from {w}x{h}px of it, so it may look wrong"
+                ),
+            };
+            push_diagnostic_dedup_into(&mut self.diagnostics, diagnostic);
+        }
+        let (mut inv_mask, inv_res) = self.alloc_region_mask(work)?;
+        cast.rasterize_into(&mut inv_mask, work, Some(offset));
+        inv_mask.invert();
+        self.spread_and_blur(&mut inv_mask, spread_px, sigma)?;
+        let (mut strength, _st_res) = self.alloc_region_mask(region)?;
+        copy_shifted_coverage(&inv_mask, &mut strength, region, (work.min_x, work.min_y));
+        drop((inv_mask, inv_res));
         let (mut shape_mask, _sm_res) = self.alloc_region_mask(region)?;
         own.rasterize_into(&mut shape_mask, region, None);
-        let (mut inv_mask, _im_res) = self.alloc_region_mask(region)?;
-        cast.rasterize_into(&mut inv_mask, region, Some(offset));
-        inv_mask.invert();
-
-        self.spread_and_blur(&mut inv_mask, spread_px, sigma)?;
-        intersect_mask_in_place(&mut inv_mask, &shape_mask);
-        self.tint_and_composite(target, clip, &inv_mask, region, spec, rows)
+        if spec.blend_mode == BlendMode::Normal {
+            shade_lone_edges(target, clip, &shape_mask, &mut strength, region, spec, rows);
+        }
+        intersect_mask_in_place(&mut strength, &shape_mask);
+        self.tint_and_composite(target, clip, &strength, region, spec, rows)
     }
 
     fn alloc_region_mask(&mut self, r: PixelRegion) -> DesignResult<(Mask, MemoryReservation)> {
@@ -591,27 +626,57 @@ fn scale_premul(px: PremultipliedColorU8, cov: u8) -> PremultipliedColorU8 {
     PremultipliedColorU8::from_rgba(r, g, b, a).unwrap_or(PremultipliedColorU8::TRANSPARENT)
 }
 
-// Keep a 1px virtual zero border so standalone shapes touching canvas edges still blur inward.
-fn inner_coverage_region(bounds: (i32, i32, i32, i32), cw: u32, ch: u32) -> Option<PixelRegion> {
-    let [bx0, by0, bx1, by1] = [bounds.0, bounds.1, bounds.2, bounds.3].map(i64::from);
-    let clamped = PixelRegion {
-        min_x: bx0.max(0),
-        min_y: by0.max(0),
-        max_x: bx1.min(i64::from(cw)),
-        max_y: by1.min(i64::from(ch)),
+/// Where hole, spread and blur are computed so that the node's box `o` comes out exact.
+/// Beyond the grown hole `h` the inverted mask is constant, which the blur's clamped edge repeats.
+fn inner_shadow_region(o: PixelRegion, h: PixelRegion, reach: i64, spread: i64) -> PixelRegion {
+    let (kernel, grow) = (spread.abs(), (-spread).max(0));
+    let axis = |o0: i64, o1: i64, h0: i64, h1: i64| {
+        let seen0 = (o0 - reach).max(o0.min(h0 - grow - 1));
+        let seen1 = (o1 + reach).min(o1.max(h1 + grow + 1));
+        let work0 = seen0.min((seen0 - kernel).max(h0 - 1));
+        (work0, seen1.max((seen1 + kernel).min(h1 + 1)))
     };
-    let mut region = clamped;
-    if (bx1 - bx0) + 2 <= i64::from(MAX_RENDER_EDGE) {
-        (region.min_x, region.max_x) = (bx0 - 1, bx1 + 1);
+    let mut work = o;
+    (work.min_x, work.max_x) = axis(o.min_x, o.max_x, h.min_x, h.max_x);
+    (work.min_y, work.max_y) = axis(o.min_y, o.max_y, h.min_y, h.max_y);
+    work
+}
+
+/// Recolours the soft edge pixels that hold the node's content alone, and clears their `strength`.
+/// Blending over them would let the content show through. Over a backdrop the surface cannot tell
+/// content from backdrop, so there the plain blend stays; the GPU solves this per sample.
+fn shade_lone_edges(
+    target: &mut Pixmap,
+    clip: Option<&Mask>,
+    own: &Mask,
+    strength: &mut Mask,
+    region: PixelRegion,
+    spec: ShadowSpec,
+    rows: Option<(u32, u32)>,
+) {
+    let clip = matching_clip(clip, target).map(Mask::data);
+    let (stride, width) = (target.width() as usize, region.width() as usize);
+    let (left, min_y) = (region.min_x as usize, region.min_y as usize);
+    let (top, bottom) = rows.unwrap_or((0, target.height()));
+    let rows = min_y.max(top as usize)..(region.max_y as usize).min(bottom as usize);
+    let ColorRgba { r, g, b, a } = spec.color;
+    let [r, g, b] = [r, g, b].map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+    let color =
+        PremultipliedColorU8::from_rgba(r, g, b, 255).unwrap_or(PremultipliedColorU8::TRANSPARENT);
+    let (own, strength, pixels) = (own.data(), strength.data_mut(), target.pixels_mut());
+    for y in rows {
+        for x in 0..width {
+            let (at, to) = ((y - min_y) * width + x, y * stride + left + x);
+            let (cov, px) = (own[at], pixels[to]);
+            if cov == 0 || cov == 255 || px.alpha().abs_diff(cov) > 1 {
+                continue;
+            }
+            let seen = clip.map_or(1.0, |data| f32::from(data[to]) / 255.0);
+            let t = f32::from(strength[at]) / 255.0 * a.clamp(0.0, 1.0) * seen;
+            pixels[to] = lerp_premul_pixel(px, scale_premul(color, px.alpha()), t);
+            strength[at] = 0;
+        }
     }
-    if (by1 - by0) + 2 <= i64::from(MAX_RENDER_EDGE) {
-        (region.min_y, region.max_y) = (by0 - 1, by1 + 1);
-    }
-    let region = region.non_empty()?;
-    if u64::from(region.width()).saturating_mul(u64::from(region.height())) > MAX_RENDER_PIXELS {
-        return clamped.non_empty();
-    }
-    Some(region)
 }
 
 fn knock_out_coverage(shadow: &mut Mask, node: &Mask, (x, y): (usize, usize)) {
@@ -715,6 +780,26 @@ mod tests {
         };
         b.push_cmd(PaintCmd::BackgroundBlur { spec, opacity: 1.0 })
             .unwrap();
+    }
+
+    fn inner_shaded(xywh: [f32; 4], [x, y, radius, spread]: [f32; 4]) -> Pixmap {
+        render(&list(|b| {
+            fill(b, xywh, RED);
+            let source = EffectSource::Path {
+                path: rect(b, xywh),
+                fill_rule: RULE,
+                transform: Transform2D::identity(),
+            };
+            b.push_cmd(PaintCmd::InnerShadow {
+                source,
+                color: BLUE,
+                offset: [x, y],
+                radius,
+                spread,
+                blend_mode: BlendMode::Normal,
+            })
+            .unwrap();
+        }))
     }
 
     fn render(dl: &DisplayList) -> Pixmap {
@@ -865,5 +950,44 @@ mod tests {
         assert_eq!(rgba(&image, 28, 15), [0, 0, 255, 255]);
         assert_eq!(rgba(&image, 18, 25), [0, 0, 255, 255]);
         assert_eq!(rgba(&image, 12, 15)[3], 0);
+    }
+
+    #[test]
+    fn an_inner_shadow_is_computed_as_far_as_its_hole_and_blur_reach() {
+        let region = |sides: [f64; 4]| PixelRegion::uncut(sides, (0.0, 0.0));
+        let (card, cast) = ([0., 0., 640., 84.], [0., -160., 640., -76.]);
+        let (square, below) = ([0., 0., 80., 80.], [0., 16., 80., 96.]);
+        for (own, hole, reach, spread, work) in [
+            (card, cast, 211, -130, [-131., -211., 771., 84.]),
+            (square, below, 49, -8, [-9., 0., 89., 105.]),
+            (square, [90., -40., 110., -20.], 0, 0, square),
+            (square, square, 49, 0, [-1., -1., 81., 81.]),
+        ] {
+            let found = inner_shadow_region(region(own), region(hole), reach, spread);
+            assert_eq!(found, region(work));
+        }
+    }
+
+    #[test]
+    fn an_inner_shadow_sees_its_hole_beyond_the_box() {
+        let card = inner_shaded([5.0, 10.0, 50.0, 12.0], [0.0, -20.0, 16.0, -16.0]);
+        let (near, far) = (rgba(&card, 30, 10)[2], rgba(&card, 30, 21)[2]);
+        assert!(near < 90 && far > 130, "near {near}, far {far}");
+        let sides = inner_shaded([10.0, 5.0, 30.0, 30.0], [0.0, 8.0, 16.0, -4.0]);
+        let (side, middle) = (rgba(&sides, 10, 20)[2], rgba(&sides, 25, 20)[2]);
+        assert!(side > 60 && side > middle + 30, "{side}, {middle}");
+    }
+
+    #[test]
+    fn a_hard_inner_shadow_hides_the_content_at_soft_edges() {
+        let soft = [10.4, 10.0, 20.0, 20.0];
+        let shaded = inner_shaded(soft, [30.0, 0.0, 0.0, 0.0]);
+        let plain = render(&list(|b| fill(b, soft, BLUE)));
+        for x in [10, 30] {
+            let (got, want) = (rgba(&shaded, x, 20), rgba(&plain, x, 20));
+            assert!((1..255).contains(&want[3]), "{want:?}");
+            let close = got.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 2);
+            assert!(close, "x {x}: {got:?} is not {want:?}");
+        }
     }
 }

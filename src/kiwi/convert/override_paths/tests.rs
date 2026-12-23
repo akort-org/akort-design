@@ -4,6 +4,8 @@ use crate::kiwi::convert::utf::{guid_to_kiwi, matrix_to_kiwi, vector_to_kiwi};
 
 type Fields = Vec<(&'static str, KiwiValue)>;
 
+const OUTSIDE: &str = "OverridePathOutsideComponent";
+
 fn g(local: u32) -> WireGuid {
     WireGuid::new(1, local)
 }
@@ -194,14 +196,180 @@ fn swap_row_may_depend_on_a_shorter_swap_row() {
 }
 
 #[test]
-fn segment_outside_the_master_falls_back_to_the_document() {
+fn segment_outside_the_master_falls_back_to_the_document_and_is_reported() {
     let mut f = Fixture::default();
     f.add(10, 1, "SYMBOL", vec![]);
     f.add(70, 1, "FRAME", vec![]);
     let scope = f.instance(50, 1, symbol_data(10, &[]));
     let ids = f.index.resolve_path(&scope.0, &gs(&[70]), &f.ids);
     assert_eq!(ids, [NodeId::new("n70")]);
+    let out = f.finish(&mut PreservedFigData::default());
+    assert_eq!(count(&out, OUTSIDE), 1);
+    assert_eq!(count(&out, "UnresolvedOverridePath"), 0);
+    assert_eq!(out.entries()[OUTSIDE].sample_node_ids, ["n50"]);
+}
+
+#[test]
+fn only_layers_known_to_be_elsewhere_are_reported_as_outside() {
+    let mut f = Fixture::default();
+    f.add(10, 1, "SYMBOL", vec![]);
+    f.instance(11, 10, symbol_data(20, &[]));
+    f.add(12, 11, "FRAME", vec![]);
+    f.add(20, 1, "SYMBOL", vec![]);
+    f.add(70, 1, "FRAME", vec![]);
+    // A GUID that has a node id but no record of its own, like a layer of a hidden duplicate.
+    f.ids.insert(g(80), NodeId::new("n80"));
+    let slotted = f.instance(50, 1, symbol_data(10, &[]));
+    let absent = f.instance(51, 1, symbol_data(99, &[]));
+    for (scope, path) in [
+        (&slotted, &[11, 12][..]),
+        (&slotted, &[80]),
+        (&absent, &[70]),
+    ] {
+        f.index.resolve_path(&scope.0, &gs(path), &f.ids);
+    }
     assert!(f.finish(&mut PreservedFigData::default()).is_empty());
+}
+
+fn assign(def: u32, to: u32) -> KiwiValue {
+    let value = obj(vec![("guidValue", guid_to_kiwi(g(to)))]);
+    obj(vec![("defID", guid_to_kiwi(g(def))), ("value", value)])
+}
+
+fn assigned(swaps: &[(u32, u32)]) -> (&'static str, KiwiValue) {
+    let list = swaps.iter().map(|&(def, to)| assign(def, to)).collect();
+    ("componentPropAssignments", KiwiValue::Array(list))
+}
+
+fn path_row(path: &[u32], field: (&'static str, KiwiValue)) -> KiwiValue {
+    let guids = gs(path).into_iter().map(guid_to_kiwi).collect();
+    let path = obj(vec![("guids", KiwiValue::Array(guids))]);
+    obj(vec![("guidPath", path), field])
+}
+
+fn data_with_rows(symbol: u32, rows: Vec<KiwiValue>) -> (&'static str, KiwiValue) {
+    let data = vec![
+        ("symbolID", guid_to_kiwi(g(symbol))),
+        ("symbolOverrides", KiwiValue::Array(rows)),
+    ];
+    ("symbolData", obj(data))
+}
+
+fn prop_def(def: u32, parent: Option<u32>) -> (&'static str, KiwiValue) {
+    let mut fields = vec![("id", guid_to_kiwi(g(def)))];
+    fields.extend(parent.map(|parent| ("parentPropDefId", guid_to_kiwi(g(parent)))));
+    ("componentPropDefs", KiwiValue::Array(vec![obj(fields)]))
+}
+
+/// Set 5 holds variants 10 and 15, with icons 11 and 16 (key 901) of 30, swapped by properties 501 and
+/// 502 of set property 500. Component 60 holds instance 61 (key 902) of variant 10.
+fn swap_props() -> Fixture {
+    let mut f = Fixture::default();
+    f.add(5, 1, "FRAME", vec![prop_def(500, None)]);
+    for (variant, icon, def) in [(10, 11, 501), (15, 16, 502)] {
+        f.add(variant, 5, "SYMBOL", vec![prop_def(def, Some(500))]);
+        let link = obj(vec![
+            ("nodeField", KiwiValue::Uint(2)),
+            ("defID", guid_to_kiwi(g(def))),
+        ]);
+        let mut extra = key(901);
+        extra.push(symbol_data(30, &[]));
+        extra.push(("componentPropRefs", KiwiValue::Array(vec![link])));
+        f.add(icon, variant, "INSTANCE", extra);
+    }
+    for (root, leaf) in [(30, 31), (40, 41), (45, 46)] {
+        f.add(root, 1, "SYMBOL", vec![]);
+        f.add(leaf, root, "TEXT", key(900));
+    }
+    f.add(60, 1, "SYMBOL", vec![]);
+    let mut extra = key(902);
+    extra.push(symbol_data(10, &[]));
+    f.add(61, 60, "INSTANCE", extra);
+    f
+}
+
+fn scoped(f: &mut Fixture, local: u32, extra: Fields) -> Scoped {
+    let nc = f.add(local, 1, "INSTANCE", extra);
+    Scoped(f.index.instance_scope(&nc, &f.ids))
+}
+
+#[test]
+fn path_resolves_in_the_component_chosen_by_a_swap_property() {
+    let mut f = swap_props();
+    let default = scoped(&mut f, 50, vec![symbol_data(10, &[])]);
+    assert_eq!(f.resolve(&default, &[901, 900]), gs(&[11, 31]));
+    // The definition of the set and that of the variant name the same property.
+    for (local, def) in [(51, 500), (52, 501)] {
+        let extra = vec![symbol_data(10, &[]), assigned(&[(def, 40)])];
+        let own = scoped(&mut f, local, extra);
+        assert_eq!(f.resolve(&own, &[901, 900]), gs(&[11, 41]));
+    }
+    let empty_path = data_with_rows(10, vec![path_row(&[], assigned(&[(500, 45)]))]);
+    let extra = vec![empty_path, assigned(&[(500, 40)])];
+    let on_empty_row = scoped(&mut f, 53, extra);
+    assert_eq!(f.resolve(&on_empty_row, &[901, 900]), gs(&[11, 46]));
+}
+
+#[test]
+fn stored_facts_follow_a_swap_property() {
+    let mut f = swap_props();
+    let extra = vec![symbol_data(10, &[]), assigned(&[(500, 40)])];
+    scoped(&mut f, 50, extra);
+    let mut facts = stored_facts(&f, &[&[50, 901, 900]]);
+    let out = f.finish_with(&mut PreservedFigData::default(), &mut facts);
+    assert!(out.is_empty());
+    assert!(facts.boxes.get(&gs(&[50, 11, 41])).is_some());
+}
+
+#[test]
+fn swap_property_assigned_on_a_nested_instance_is_followed() {
+    let mut f = swap_props();
+    let row = path_row(&[902], assigned(&[(501, 40)]));
+    let outer = scoped(&mut f, 50, vec![data_with_rows(60, vec![row])]);
+    assert_eq!(f.resolve(&outer, &[902, 901, 900]), gs(&[61, 11, 41]));
+    // An assignment on the outer instance does not reach the layers of the nested one.
+    let extra = vec![symbol_data(60, &[]), assigned(&[(500, 40)])];
+    let too_far = scoped(&mut f, 51, extra);
+    assert_eq!(f.resolve(&too_far, &[902, 901, 900]), gs(&[61, 11, 31]));
+}
+
+#[test]
+fn the_later_of_a_swap_row_and_a_swap_property_wins() {
+    let mut f = swap_props();
+    let by_prop = || path_row(&[902], assigned(&[(500, 40)]));
+    let by_row = || path_row(&[902, 901], ("overriddenSymbolID", guid_to_kiwi(g(45))));
+    for (local, rows, leaf) in [
+        (50, vec![by_prop(), by_row()], 46),
+        (51, vec![by_row(), by_prop()], 41),
+    ] {
+        let scope = scoped(&mut f, local, vec![data_with_rows(60, rows)]);
+        assert_eq!(f.resolve(&scope, &[902, 901, 900]), gs(&[61, 11, leaf]));
+    }
+}
+
+#[test]
+fn swap_property_of_a_sibling_variant_or_to_an_absent_component_is_ignored() {
+    let mut f = swap_props();
+    for (local, swap) in [(50, (502, 40)), (51, (500, 99))] {
+        let extra = vec![symbol_data(10, &[]), assigned(&[swap])];
+        let scope = scoped(&mut f, local, extra);
+        assert_eq!(f.resolve(&scope, &[901, 900]), gs(&[11, 31]));
+    }
+}
+
+#[test]
+fn definitions_of_every_variant_selected_for_an_instance_count() {
+    let mut f = swap_props();
+    // The outer instance turns 61 from variant 10 into 15.
+    let to_15 = path_row(&[902], ("overriddenSymbolID", guid_to_kiwi(g(15))));
+    let outer = scoped(&mut f, 50, vec![data_with_rows(60, vec![to_15])]);
+    let symbols = f.index.instance_symbols(&outer.0, &gs(&[902]), &f.ids);
+    assert_eq!(symbols, gs(&[15, 10]));
+    let stale = |def, symbols: &[u32]| f.index.is_sibling_variant_def(g(def), &gs(symbols));
+    assert!(!stale(501, &[15, 10]) && !stale(502, &[15, 10]));
+    assert!(stale(501, &[15]) && stale(502, &[10]));
+    // The set's own property, an unknown one, and an instance of another component.
+    assert!(!stale(500, &[10]) && !stale(999, &[10]) && !stale(501, &[30]));
 }
 
 #[test]

@@ -33,6 +33,7 @@ const PAINT_KIND_IMAGE: u32 = 5u;
 const PAINT_FLAG_NEAREST: u32 = 4u;
 const PAINT_FLAG_REPEAT: u32 = 8u;
 const PAINT_FLAG_IMAGE_FILTERS: u32 = 16u;
+const PAINT_FLAG_MINIFIED: u32 = 64u;
 
 const TAU: f32 = 6.2831855;
 const WINDING_RADIX: f32 = 1024.0;
@@ -181,17 +182,39 @@ fn load_image_texel(coord: vec2<i32>, size: vec2<i32>, wrap: bool) -> vec4<f32> 
     return texel;
 }
 
+fn image_size() -> vec2<f32> {
+    return max(u.size_params.xy, vec2<f32>(1.0));
+}
+
+// Unit image UV -> texels with Pad or Repeat.
+fn image_position(uv: vec2<f32>) -> vec2<f32> {
+    let size = image_size();
+    let tiled = select(uv, uv - floor(uv), has_flag(PAINT_FLAG_REPEAT));
+    // One texel of slack keeps the i32 conversion in range without changing any padded result.
+    return clamp(tiled * size, vec2<f32>(-1.0), size + vec2<f32>(1.0));
+}
+
+fn sample_image_nearest(uv: vec2<f32>) -> vec4<f32> {
+    return load_image_texel(vec2<i32>(floor(image_position(uv))), vec2<i32>(image_size()), false);
+}
+
+// Figma's reduced images: 16 nearest taps per output pixel, which is 4 per pixel of the 2x canvas.
+fn sample_image_minified(center: vec2<f32>) -> vec4<f32> {
+    let t0 = sample_image_nearest(paint_point(center + vec2<f32>(-0.125, -0.375)));
+    let t1 = sample_image_nearest(paint_point(center + vec2<f32>(0.375, -0.125)));
+    let t2 = sample_image_nearest(paint_point(center + vec2<f32>(-0.375, 0.125)));
+    let t3 = sample_image_nearest(paint_point(center + vec2<f32>(0.125, 0.375)));
+    return (t0 + t1 + t2 + t3) * 0.25;
+}
+
 // tiny-skia nearest/bilinear sampling with Pad or Repeat; filters run before interpolation.
 fn sample_image(uv: vec2<f32>) -> vec4<f32> {
-    let size = max(u.size_params.xy, vec2<f32>(1.0));
-    let dims = vec2<i32>(size);
-    let wrap = has_flag(PAINT_FLAG_REPEAT);
-    let tiled = select(uv, uv - floor(uv), wrap);
-    // One texel of slack keeps the i32 conversion in range without changing any padded result.
-    let xy = clamp(tiled * size, vec2<f32>(-1.0), size + vec2<f32>(1.0));
     if (has_flag(PAINT_FLAG_NEAREST)) {
-        return load_image_texel(vec2<i32>(floor(xy)), dims, false);
+        return sample_image_nearest(uv);
     }
+    let dims = vec2<i32>(image_size());
+    let wrap = has_flag(PAINT_FLAG_REPEAT);
+    let xy = image_position(uv);
     let base = floor(xy - vec2<f32>(0.5));
     let w = xy - vec2<f32>(0.5) - base;
     let ij = vec2<i32>(base);
@@ -225,7 +248,11 @@ fn eval_paint(center: vec2<f32>) -> vec4<f32> {
             result = sample_stops((abs(d.x) + abs(d.y)) * 2.0, false, opacity);
         }
         case PAINT_KIND_IMAGE: {
-            result = sample_image(p) * opacity;
+            if (has_flag(PAINT_FLAG_MINIFIED)) {
+                result = sample_image_minified(center) * opacity;
+            } else {
+                result = sample_image(p) * opacity;
+            }
         }
         default: {
         }

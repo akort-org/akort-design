@@ -66,6 +66,18 @@ pub fn text_paint_source<'a>(
     }
 }
 
+/// Whether Figma states no paint at all for this text, which it draws as nothing; authored text is black instead.
+///
+/// An unresolved fill style still counts as a stated paint.
+pub(crate) fn is_unfilled_stored_text(doc: &AkDesignDocument, node: &NodeRecord) -> bool {
+    matches!(node.kind, NodeKind::Text | NodeKind::TextPath)
+        && node.is_complete_wire_record(doc)
+        && !FILL_STYLE_SLOTS
+            .iter()
+            .any(|slot| node.style_refs.contains_key(*slot))
+        && text_paint_source(doc, node) == TextPaintSource::DefaultBlack
+}
+
 /// Rejects a text node whose explicit `fill=` and `color=` disagree; only the first paint counts, as in `.fig` import.
 pub fn check_text_fill_color_conflict(
     doc: &AkDesignDocument,
@@ -374,7 +386,12 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
-    use crate::ir::{NodeId, TextData, Transform2D, VariableCollection, VariableDef};
+    use crate::ir::wire_render_only::RetainedMessageBuilder;
+    use crate::ir::{
+        NodeId, PreservedFigData, SourceId, TextData, Transform2D, VariableCollection, VariableDef,
+        WireGuid,
+    };
+    use crate::limits::RequestMemoryBudget;
 
     const RED: ColorRgba = rgba(1.0, 0.0, 0.0, 1.0);
     const BLUE: ColorRgba = rgba(0.0, 0.0, 1.0, 1.0);
@@ -528,6 +545,50 @@ mod tests {
             node_text_paint_source(&NodeRecord::default()),
             TextPaintSource::DefaultBlack
         );
+    }
+
+    #[test]
+    fn only_a_stored_text_that_states_no_paint_is_unfilled() {
+        let message = RetainedMessageBuilder::new(&RequestMemoryBudget::default())
+            .and_then(RetainedMessageBuilder::finish)
+            .expect("message")
+            .message;
+        let mut preserved = PreservedFigData::default();
+        preserved.wire_store.render_only = Some(message);
+        let authored = doc_with(vec![("brand-paint", paint_style(vec![solid(BLUE)]))]);
+        let stored = AkDesignDocument {
+            preserved: Some(preserved.into()),
+            ..authored.clone()
+        };
+        let text = |color, token, fills| NodeRecord {
+            wire_guid: Some(WireGuid::new(1, 2)),
+            ..text_node(color, token, fills)
+        };
+        let bare = text(None, None, Vec::new());
+        assert!(is_unfilled_stored_text(&stored, &bare));
+        assert!(!is_unfilled_stored_text(&authored, &bare));
+
+        let exported = NodeRecord {
+            source_id: Some(SourceId::new("label").expect("source id")),
+            ..bare.clone()
+        };
+        let rectangle = NodeRecord {
+            kind: NodeKind::Rectangle,
+            ..bare.clone()
+        };
+        for painted in [
+            exported,
+            rectangle,
+            text_node(None, None, Vec::new()),
+            text(Some(RED), None, Vec::new()),
+            text(None, Some("brand"), Vec::new()),
+            text(None, None, vec![solid(RED)]),
+            with_binding(bare.clone(), "fill", "brand"),
+            with_style(bare.clone(), "text", "brand-paint"),
+            with_style(bare, "fill", "missing"),
+        ] {
+            assert!(!is_unfilled_stored_text(&stored, &painted), "{painted:?}");
+        }
     }
 
     #[test]

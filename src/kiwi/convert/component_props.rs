@@ -17,10 +17,12 @@ use super::paints::paint_from_kiwi;
 use super::utf::{guid_from_kiwi, is_unset_guid, vector_from_kiwi};
 
 mod layer;
+mod prop_refs;
 mod visual;
 
 use layer::{LayerTarget, collect_layer_targets, layer_from_row};
 pub(super) use layer::{layer_export_error, layer_to_row_fields};
+pub(super) use prop_refs::{import_component_prop_refs, swap_prop_ref};
 use visual::{merge_visual, visual_from_row};
 
 const STR_ENTRY: usize = std::mem::size_of::<String>() * 2 + 48;
@@ -30,13 +32,8 @@ const DEF_ID_ENTRY: usize =
 const OWNER_LOOKUP_ENTRY: usize = std::mem::size_of::<((NodeId, String), WireGuid)>() + 48;
 const NODE_PAIR_ENTRY: usize = std::mem::size_of::<(NodeId, NodeId)>() + 48;
 const GLOBAL_REF_ENTRY: usize = std::mem::size_of::<(String, WireGuid)>() + 48;
-const PROP_FIELDS: [&str; 5] = [
-    "VISIBLE",
-    "TEXT_DATA",
-    "OVERRIDDEN_SYMBOL_ID",
-    "INHERIT_FILL_STYLE_ID",
-    "SLOT_CONTENT_ID",
-];
+pub(super) const SIBLING_VARIANT_PROP: &str = "SiblingVariantPropertyIgnored";
+const SIBLING_VARIANT_PROP_MESSAGE: &str = "an instance assigns a property of another variant than the one it uses; the value has no effect";
 type GMap = BTreeMap<NodeId, WireGuid>;
 type OMap = BTreeMap<(WireGuid, String), WireGuid>;
 
@@ -218,58 +215,17 @@ fn canon(g: WireGuid, ctx: &NodeProjectionCtx<'_>) -> String {
     ctx.prop_def_to_canonical.get(&s).cloned().unwrap_or(s)
 }
 
-/// The node field that a `componentPropRefs` entry drives.
-fn prop_ref_field(e: &K) -> Option<&str> {
-    let idx = e.field("nodeField").and_then(K::as_u32);
-    let nf = idx.and_then(|n| PROP_FIELDS.get(n as usize).copied());
-    let cf = e.field("componentPropNodeField").and_then(K::as_str);
-    cf.filter(|s| !s.is_empty()).or(nf)
-}
-
-/// The raw definition GUID of the property that swaps the instance `nc`; the last entry wins, as in the import.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the instance swap lane is its first caller")
-)]
-pub(super) fn swap_prop_ref(nc: &K) -> Option<WireGuid> {
-    let entries = arr(nc, "componentPropRefs")?.iter().rev();
-    entries
-        .filter(|e| live(e) && prop_ref_field(e) == Some("OVERRIDDEN_SYMBOL_ID"))
-        .find_map(|e| e.field("defID").and_then(vguid))
-}
-
-pub(super) fn import_component_prop_refs(
-    nc: &K,
-    ctx: &NodeProjectionCtx<'_>,
-    b: &RequestMemoryBudget,
-    res: &mut MemoryReservation,
-) -> DesignResult<BTreeMap<String, String>> {
-    let mut out = BTreeMap::new();
-    for e in arr(nc, "componentPropRefs")
-        .unwrap_or(&[])
-        .iter()
-        .filter(|e| live(e))
-    {
-        charge(ctx)?;
-        if let (Some(f), Some(g)) = (prop_ref_field(e), e.field("defID").and_then(vguid)) {
-            let c = canon(g, ctx);
-            reserve_additional(b, res, STR_ENTRY + f.len() + c.len())?;
-            out.insert(f.into(), c);
-        }
-    }
-    Ok(out)
-}
-
 enum AssignValue {
     Plain(OV),
     Swap(WireGuid),
 }
 
+/// The raw definition GUID and the value of an assignment.
 fn parse_assign(
     e: &K,
     instance: Option<WireGuid>,
     ctx: &NodeProjectionCtx<'_>,
-) -> DesignResult<Option<(String, OV)>> {
+) -> DesignResult<Option<(WireGuid, OV)>> {
     let Some(def) = e.field("defID").and_then(vguid) else {
         return Ok(None);
     };
@@ -300,7 +256,7 @@ fn parse_assign(
             .map(OV::ComponentSwap),
         None => None,
     };
-    Ok(value.map(|value| (canon(def, ctx), value)))
+    Ok(value.map(|value| (def, value)))
 }
 
 /// Bytes charged for a clone of `p` in a list, its slot included; token names of gradient stops are not counted.
@@ -349,15 +305,36 @@ impl OvSink<'_, '_, '_> {
             self.res,
         )
     }
-    fn assigns(&mut self, a: &[K], pfx: &str) -> DesignResult<()> {
+    /// `symbols` are those selected for the instance at `pfx`.
+    fn assigns(&mut self, a: &[K], pfx: &str, symbols: &[WireGuid]) -> DesignResult<()> {
         for e in a {
-            match parse_assign(e, self.instance, self.ctx)? {
-                Some((c, v)) if pfx.is_empty() => self.push(&format!("@prop:{c}"), v)?,
-                Some((c, v)) => self.push(&format!("{pfx}/@prop:{c}"), v)?,
-                None => charge(self.ctx)?,
+            let Some((def, value)) = parse_assign(e, self.instance, self.ctx)? else {
+                charge(self.ctx)?;
+                continue;
+            };
+            let key = if self.ctx.override_paths.is_sibling_variant_def(def, symbols) {
+                self.note_sibling_variant_prop();
+                // No layer names the definition of a variant, so the value is kept for export but inert.
+                def.to_string()
+            } else {
+                canon(def, self.ctx)
+            };
+            if pfx.is_empty() {
+                self.push(&format!("@prop:{key}"), value)?;
+            } else {
+                self.push(&format!("{pfx}/@prop:{key}"), value)?;
             }
         }
         Ok(())
+    }
+
+    fn note_sibling_variant_prop(&self) {
+        let node = self.instance.map(|guid| gnid(guid, self.ctx));
+        self.ctx.diagnostics.borrow_mut().record(
+            SIBLING_VARIANT_PROP,
+            SIBLING_VARIANT_PROP_MESSAGE,
+            node.as_ref().map(NodeId::as_str),
+        );
     }
 }
 
@@ -375,13 +352,13 @@ pub(super) fn import_native_instance_overrides(
         b,
         res,
     };
+    let sd = nc.field("symbolData");
+    let sym = sd.and_then(|s| s.field("symbolID").and_then(vguid));
     if kind == NodeKind::Instance
         && let Some(a) = arr(nc, "componentPropAssignments")
     {
-        sink.assigns(a, "")?;
+        sink.assigns(a, "", sym.as_slice())?;
     }
-    let sd = nc.field("symbolData");
-    let sym = sd.and_then(|s| s.field("symbolID").and_then(vguid));
     let dec = |a: &[K]| -> Vec<Paint> {
         let (sc, vt, ws) = (ctx.schema, ctx.var_guid_to_token, ctx.wire_to_sha256);
         a.iter().map(|p| paint_from_kiwi(p, sc, vt, ws)).collect()
@@ -404,7 +381,7 @@ pub(super) fn import_native_instance_overrides(
         let node_gs = paths.resolve_guids(&scope, &gs, gn);
         let Some(&target) = node_gs.last() else {
             if let Some(a) = arr(ov, "componentPropAssignments") {
-                sink.assigns(a, "")?;
+                sink.assigns(a, "", sym.as_slice())?;
             }
             continue;
         };
@@ -425,7 +402,7 @@ pub(super) fn import_native_instance_overrides(
             sink.push(&tp, OV::ComponentSwap(id))?;
         }
         if let Some(a) = arr(ov, "componentPropAssignments") {
-            sink.assigns(a, &tp)?;
+            sink.assigns(a, &tp, &paths.instance_symbols(&scope, &gs, gn))?;
         }
         let td = ov.field("textData").and_then(|x| x.field("characters"));
         let t = td.and_then(K::as_str).map(|s| OV::Text(s.into()));
@@ -654,48 +631,6 @@ pub(super) fn ref_g(
 ) -> WireGuid {
     let g = with_map(|m| m.resolve(a, b, k)).or_else(|| emb_guid(k));
     g.unwrap_or_else(|| alloc_det(al, &format!("prop-ref:{k}")))
-}
-
-#[cfg(test)]
-mod swap_prop_ref_tests {
-    use super::*;
-    use crate::kiwi::convert::utf::guid_to_kiwi;
-
-    fn entry(def: u32, extra: &[(&str, K)]) -> K {
-        let id = ("defID", guid_to_kiwi(WireGuid::new(1, def)));
-        let fields = extra.iter().cloned().chain([id]);
-        K::Object(fields.map(|(k, v)| (k.to_owned(), v)).collect())
-    }
-
-    fn node(entries: Vec<K>) -> K {
-        let refs = ("componentPropRefs".to_owned(), K::Array(entries));
-        K::Object([refs].into_iter().collect())
-    }
-
-    #[test]
-    fn swap_prop_ref_reads_both_field_spellings_of_live_entries() {
-        let named = |name| ("componentPropNodeField", K::enum_named(name));
-        let swap = || named("OVERRIDDEN_SYMBOL_ID");
-        let deleted = ("isDeleted", K::Bool(true));
-        let swap_index = ("nodeField", K::Uint(2));
-        let guid = |def| Some(WireGuid::new(1, def));
-
-        let visible = entry(1, &[named("VISIBLE"), swap_index.clone()]);
-        let gone = entry(2, &[swap(), deleted]);
-        assert_eq!(
-            swap_prop_ref(&node(vec![visible.clone(), gone.clone()])),
-            None
-        );
-        let by_name = entry(3, &[swap()]);
-        let entries = vec![visible.clone(), by_name.clone(), gone];
-        assert_eq!(swap_prop_ref(&node(entries)), guid(3));
-        let by_index = entry(4, &[swap_index]);
-        assert_eq!(
-            swap_prop_ref(&node(vec![by_name, by_index, visible])),
-            guid(4)
-        );
-        assert_eq!(swap_prop_ref(&K::Object(Default::default())), None);
-    }
 }
 
 #[cfg(test)]

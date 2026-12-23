@@ -222,6 +222,7 @@ fn cover_read_cost(
     };
     let gradient_reads = gradient_cost(uniform.stop_count, size, per_sample).texels;
     let image_reads = if uniform.paint_kind == PAINT_KIND_IMAGE {
+        // Four taps are either the bilinear footprint or the nearest loads of `PAINT_FLAG_MINIFIED`.
         let taps = if uniform.flags & PAINT_FLAG_NEAREST != 0 {
             1
         } else {

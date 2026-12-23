@@ -16,8 +16,7 @@ use super::super::pipelines::{MSAA_SAMPLES, paint_uniform_binding};
 use super::super::replay_state::{FrameArea, GpuCost, GpuReplaySession, UploadKind, UploadSlice};
 use crate::error::DesignResult;
 use crate::ir::{BlendMode, ImageFilters, Transform2D};
-use crate::limits::{MAX_RENDER_EDGE, MAX_RENDER_PIXELS};
-use crate::raster::display_list::{EffectSource, PathFillRule};
+use crate::raster::display_list::PathFillRule;
 use crate::raster::transform2d_to_skia;
 
 /// Larger spreads are split so that no single pass runs for too long.
@@ -25,7 +24,7 @@ const MAX_MORPH_PASS_RADIUS: u32 = 256;
 /// Subtract operator of `fs_boolean_combine`.
 const COMBINE_SUBTRACT: u32 = 2;
 
-/// Non-empty half-open pixel rectangle of the current frame; only Boolean inner shadows leave the frame.
+/// Half-open pixel rectangle in coordinates of the current frame; only inner shadows leave the frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Region {
     pub(super) min: [i64; 2],
@@ -40,6 +39,16 @@ impl Region {
         }
     }
 
+    /// Moved and rounded outwards, but not cut at the frame; empty when the bounds are.
+    pub(super) fn moved(bounds: [f32; 4], offset: [f64; 2]) -> Self {
+        let edge = |index: usize| f64::from(bounds[index]) + offset[index % 2];
+        let to_px = |v: f64| v.clamp(-1e9, 1e9) as i64;
+        Self {
+            min: [0, 1].map(|axis: usize| to_px(edge(axis).floor())),
+            max: [2, 3].map(|index: usize| to_px(edge(index).ceil())),
+        }
+    }
+
     /// The CPU's `PixelRegion::around`: moved, rounded outwards, padded and cut at the frame.
     pub(super) fn around(
         bounds: [f32; 4],
@@ -47,16 +56,16 @@ impl Region {
         pad: i64,
         size: [u32; 2],
     ) -> Option<Self> {
-        let edge = |index: usize| f64::from(bounds[index]) + offset[index % 2];
-        let to_px = |v: f64| v.clamp(-1e9, 1e9) as i64;
-        let low = |axis: usize| (to_px(edge(axis).floor()) - pad).max(0);
-        let high = |axis: usize| (to_px(edge(axis + 2).ceil()) + pad).min(i64::from(size[axis]));
-        let region = Self {
-            min: [low(0), low(1)],
-            max: [high(0), high(1)],
-        };
-        let non_empty = region.min[0] < region.max[0] && region.min[1] < region.max[1];
-        non_empty.then_some(region)
+        let moved = Self::moved(bounds, offset);
+        moved.widened([pad; 2]).intersect(Self::full(size))
+    }
+
+    /// Grown by so many pixels at both ends of each axis.
+    fn widened(self, by: [i64; 2]) -> Self {
+        Self {
+            min: [0, 1].map(|axis: usize| self.min[axis] - by[axis]),
+            max: [0, 1].map(|axis: usize| self.max[axis] + by[axis]),
+        }
     }
 
     pub(super) fn union(self, other: Self) -> Self {
@@ -68,7 +77,7 @@ impl Region {
         }
     }
 
-    fn intersect(self, other: Self) -> Option<Self> {
+    pub(super) fn intersect(self, other: Self) -> Option<Self> {
         let region = Self {
             min: [0, 1].map(|axis: usize| self.min[axis].max(other.min[axis])),
             max: [0, 1].map(|axis: usize| self.max[axis].min(other.max[axis])),
@@ -84,6 +93,20 @@ impl Region {
         Self {
             min: at(area.min),
             max: at(area.max),
+        }
+    }
+
+    /// What of this region lies in `outer`, in pixels of `outer`: the inverse of [`Self::part`].
+    pub(super) fn within(self, outer: Self) -> FrameArea {
+        let at = |corner: [i64; 2]| {
+            [0, 1].map(|axis: usize| {
+                let (low, high) = (outer.min[axis], outer.max[axis]);
+                (corner[axis].clamp(low, high) - low) as u32
+            })
+        };
+        FrameArea {
+            min: at(self.min),
+            max: at(self.max),
         }
     }
 
@@ -155,25 +178,69 @@ pub(super) fn crop_to_visible(
     }))
 }
 
-/// Shape bounds plus one uncovered pixel; like the CPU, only Booleans keep it beyond the frame's edges.
+/// Where hole, `spread` and a blur that reads `reach - 1` pixels far are computed, so that `own` comes out as on an endless canvas.
+///
+/// Beyond the grown hole the shadow is constant, which the clamped edges of the blur repeat.
 pub(super) fn inner_shadow_region(
-    source: &EffectSource,
-    bounds: [f32; 4],
-    size: [u32; 2],
-) -> Option<Region> {
-    if !matches!(source, EffectSource::Boolean(_)) {
-        return Region::around(bounds, [0.0; 2], 1, size);
-    }
-    let covered = Region::around(bounds, [0.0; 2], 0, size)?;
-    let mut region = covered;
+    own: Region,
+    hole: Option<Region>,
+    reach: i64,
+    spread: i64,
+) -> Region {
+    let Some(hole) = hole else {
+        return own;
+    };
+    let (kernel, grow) = (spread.saturating_abs(), (-spread).max(0));
+    let mut work = own;
     for axis in 0..2 {
-        if covered.max[axis] - covered.min[axis] + 2 <= i64::from(MAX_RENDER_EDGE) {
-            region.min[axis] -= 1;
-            region.max[axis] += 1;
+        let ([o0, o1], [h0, h1]) = (
+            [own.min[axis], own.max[axis]],
+            [hole.min[axis], hole.max[axis]],
+        );
+        let seen0 = (o0 - reach).max(o0.min(h0 - grow - 1));
+        let seen1 = (o1 + reach).min(o1.max(h1 + grow + 1));
+        work.min[axis] = seen0.min((seen0 - kernel).max(h0 - 1));
+        work.max[axis] = seen1.max((seen1 + kernel).min(h1 + 1));
+    }
+    work
+}
+
+/// A hole over `work`, which it must touch, on its way to being spread; bounds what each pass has to compute.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct HoleSpread {
+    pub(super) work: Region,
+    pub(super) hole: Region,
+    /// Pixels by which the hole grows; zero when it shrinks.
+    pub(super) grow: i64,
+    /// Opaque part of a hole that grows, in pixels of `work`.
+    pub(super) core: Option<FrameArea>,
+}
+
+impl HoleSpread {
+    /// Pixels of `work` for a pass along `axis` after which the radii along it add up to `reached`; the others are zero, opaque for sure, or both read by no later pass and left out of the inversion.
+    pub(super) fn areas(&self, axis: usize, reached: u32) -> Vec<FrameArea> {
+        let reached = i64::from(reached).min(self.grow);
+        if axis == 0 {
+            return vec![self.hole.widened([reached, 0]).within(self.work)];
+        }
+        let grown = self.hole.widened([self.grow, reached]).within(self.work);
+        match self.opaque_after(reached) {
+            Some(opaque) => grown.around(opaque),
+            None => vec![grown],
         }
     }
-    let fits = texel_count(region.size()) <= MAX_RENDER_PIXELS;
-    Some(if fits { region } else { covered })
+
+    /// Pixels of `work` that are certainly 255 in the spread hole, whether or not a pass computed them.
+    pub(super) fn opaque(&self) -> Option<FrameArea> {
+        self.opaque_after(self.grow)
+    }
+
+    fn opaque_after(&self, down: i64) -> Option<FrameArea> {
+        let by = [self.grow, down];
+        let core = self.work.part(self.core?).widened(by);
+        let opaque = core.intersect(self.hole.widened(by))?;
+        Some(opaque.within(self.work))
+    }
 }
 
 pub(super) fn texel_count([width, height]: [u32; 2]) -> u64 {
@@ -455,6 +522,20 @@ pub(super) fn composite_pass(
     uniform: CompositeUniform,
     textures: [Option<&wgpu::TextureView>; 3],
 ) -> DesignResult<PooledTexture> {
+    let areas = [FrameArea::full(size)];
+    composite_pass_in(session, pipeline, format, size, &areas, uniform, textures)
+}
+
+/// [`composite_pass`] that runs only in `areas` and leaves the other pixels zero.
+fn composite_pass_in(
+    session: &mut GpuReplaySession<'_>,
+    pipeline: &wgpu::RenderPipeline,
+    format: PoolTextureFormat,
+    size: [u32; 2],
+    areas: &[FrameArea],
+    uniform: CompositeUniform,
+    textures: [Option<&wgpu::TextureView>; 3],
+) -> DesignResult<PooledTexture> {
     let samples = |slot: usize, reads: u32| textures[slot].map_or(0, |_| reads);
     // The shadow shader loads its shape slot even when only a dummy is bound.
     let second = samples(1, 1).max(u32::from(
@@ -462,14 +543,25 @@ pub(super) fn composite_pass(
     ));
     let taps = samples(0, 1) + second + samples(2, MSAA_SAMPLES);
     let groups = composite_groups(session, uniform, textures)?;
-    post_pass(session, pipeline, format, size, taps, &groups)
+    post_pass_in(session, pipeline, format, size, areas, taps, &groups)
 }
 
 /// Dilates `R8Unorm` coverage by a positive and erodes it by a negative `spread`, first along x and then along y.
 pub(super) fn spread_mask(
     session: &mut GpuReplaySession<'_>,
+    mask: PooledTexture,
+    spread: i32,
+) -> DesignResult<PooledTexture> {
+    let full = FrameArea::full(size_of_texture(&mask));
+    spread_mask_in(session, mask, spread, |_, _| vec![full])
+}
+
+/// [`spread_mask`] whose passes run only in `areas(axis, reached)`, see [`HoleSpread::areas`], and leave the other pixels zero.
+pub(super) fn spread_mask_in(
+    session: &mut GpuReplaySession<'_>,
     mut mask: PooledTexture,
     spread: i32,
+    areas: impl Fn(usize, u32) -> Vec<FrameArea>,
 ) -> DesignResult<PooledTexture> {
     let (pipes, size) = (session.pipes, size_of_texture(&mask));
     let (op, pipelines) = if spread > 0 {
@@ -482,10 +574,12 @@ pub(super) fn spread_mask(
     let layouts = [&pipes.layouts.morph_bg0_bgl, &pipes.layouts.morph_bg1_bgl];
     for (axis, pipeline) in pipelines.into_iter().enumerate() {
         // Flat windows compose, so passes whose radii add up equal one wide pass.
-        let mut left = spread.unsigned_abs().min(size[axis] - 1);
+        let total = spread.unsigned_abs().min(size[axis] - 1);
+        let mut left = total;
         while left > 0 {
             let radius = left.min(MAX_MORPH_PASS_RADIUS);
             left -= radius;
+            let areas = areas(axis, total - left);
             let uniform = MorphUniform {
                 dir: [u32::from(axis == 0), u32::from(axis == 1)],
                 radius,
@@ -497,17 +591,18 @@ pub(super) fn spread_mask(
             let groups = PassGroups::new(session, layouts, params, None, &[View(&source)]);
             let taps = (2 * radius + 1).min(size[axis]);
             let format = PoolTextureFormat::R8Unorm;
-            mask = post_pass(session, pipeline, format, size, taps, &groups)?;
+            mask = post_pass_in(session, pipeline, format, size, &areas, taps, &groups)?;
         }
     }
     Ok(mask)
 }
 
-/// `255 - mask` as `R8Unorm`; opaque everywhere without a mask.
+/// `255 - mask` as `R8Unorm`, opaque everywhere without a mask; in `core` the mask counts as 255, whatever it holds.
 pub(super) fn inverted_mask(
     session: &mut GpuReplaySession<'_>,
     size: [u32; 2],
     mask: Option<PooledTexture>,
+    core: Option<FrameArea>,
 ) -> DesignResult<PooledTexture> {
     let (pipes, format) = (session.pipes, PoolTextureFormat::R8Unorm);
     session.charge_post_pass(size[0], size[1], 1)?;
@@ -528,7 +623,9 @@ pub(super) fn inverted_mask(
     let mask = view_of(&mask);
     let textures = [Some(&view), Some(&mask), None];
     let pipeline = &pipes.boolean_combine_r8_1x;
-    composite_pass(session, pipeline, format, size, uniform, textures)
+    let full = FrameArea::full(size);
+    let areas = core.map_or_else(|| vec![full], |core| full.around(core));
+    composite_pass_in(session, pipeline, format, size, &areas, uniform, textures)
 }
 
 /// Replaces `region` of the current frame by the 1x `image`, under the active clips; `base` is the region as last resolved.

@@ -365,3 +365,67 @@ fn needs_text_clip(kind: &PaintKind) -> bool {
         | PaintKind::Custom { .. } => false,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::ir::wire_render_only::RetainedMessageBuilder;
+    use crate::ir::{
+        AkDesignDocument, ColorRgba, NodeId, NodeKind, NodeRecord, PreservedFigData, ResolvedView,
+        TextData, TextRun, WireGuid,
+    };
+    use crate::limits::RequestMemoryBudget;
+    use crate::raster::export_svg;
+    use crate::text_icons::{CosmicTextShaper, LucideIconResolver};
+
+    fn exported(stored: bool, run_color: Option<ColorRgba>) -> String {
+        let mut text = TextData {
+            content: "Hi".to_owned(),
+            ..TextData::default()
+        };
+        text.default_style.font.family = "Inter".to_owned();
+        if run_color.is_some() {
+            let mut style = text.default_style.clone();
+            style.color = run_color;
+            text.runs = vec![TextRun {
+                start: 0,
+                end: 2,
+                style,
+            }];
+        }
+        let id = NodeId::new("label");
+        let node = NodeRecord {
+            id: id.clone(),
+            kind: NodeKind::Text,
+            width: 80.0,
+            height: 24.0,
+            wire_guid: Some(WireGuid::new(1, 2)),
+            text: Some(text),
+            ..NodeRecord::default()
+        };
+        let mut doc = AkDesignDocument::default();
+        doc.nodes.insert(id.clone(), node);
+        if stored {
+            let budget = RequestMemoryBudget::default();
+            let builder = RetainedMessageBuilder::new(&budget).unwrap();
+            let mut preserved = PreservedFigData::default();
+            preserved.wire_store.render_only = Some(builder.finish().unwrap().message);
+            doc.preserved = Some(preserved.into());
+        }
+        let shaper = CosmicTextShaper::new();
+        let resolved = ResolvedView::default();
+        export_svg(&doc, &id, &resolved, &shaper, &LucideIconResolver).unwrap()
+    }
+
+    #[test]
+    fn a_stored_text_without_a_fill_exports_only_spans_with_their_own_colour() {
+        let authored = exported(false, None);
+        assert!(authored.contains("fill=\"#000000\""), "{authored}");
+
+        let stored = exported(true, None);
+        assert!(!stored.contains("<text"), "{stored}");
+
+        let red = exported(true, Some(ColorRgba::new(1.0, 0.0, 0.0, 1.0)));
+        assert!(red.contains("fill=\"#ff0000\""), "{red}");
+        assert!(!red.contains("#000000"), "{red}");
+    }
+}

@@ -2,6 +2,7 @@ use super::*;
 use crate::ir::{
     AutoLayout, BlendMode, Effect, EffectKind, ExpandedInstance, NodeKind, NodeRecord,
 };
+use crate::limits::MAX_PEAK_REQUEST_BYTES;
 
 fn make_rect(id: &str, effects: Vec<Effect>) -> NodeRecord {
     NodeRecord {
@@ -31,8 +32,65 @@ fn bg_blur(radius: f32) -> Effect {
     }
 }
 
+/// A 256 px halo at 1280x800: one full 2x surface by default, 1x once the budget is too tight.
+fn assert_chained_halo_plans(doc: &AkDesignDocument, resolved: &ResolvedView) {
+    let plan = |budget: RequestMemoryBudget| {
+        plan_banded_supersample(doc, resolved, None, &budget, 1280, 800, 1.0)
+    };
+    assert_eq!(
+        plan(RequestMemoryBudget::default()),
+        SupersamplePlan::Active {
+            ss_w: 2560,
+            scratch_h: 1600,
+            band_h: 800,
+            pad: 0,
+            multi_band: false,
+        }
+    );
+    assert_eq!(
+        plan(RequestMemoryBudget::new(20 * 1024 * 1024)),
+        SupersamplePlan::BudgetFallback {
+            available_bytes: 10 * 1024 * 1024,
+            required_bytes: 2560 * 4 * (2 * 256 + 16) * 2,
+        }
+    );
+}
+
 #[test]
-fn f183_uncapped_halo_for_large_blur_and_nested_chain_fallback() {
+fn wide_screen_with_large_halo_gets_twice_the_minimum_band_within_the_budget() {
+    let mut doc = AkDesignDocument::default();
+    let rect = make_rect("blur-128", vec![layer_blur(128.0)]);
+    doc.nodes.insert(rect.id.clone(), rect);
+    let resolved = ResolvedView::default();
+    let plan = |budget_bytes: usize| {
+        let budget = RequestMemoryBudget::new(budget_bytes);
+        plan_banded_supersample(&doc, &resolved, None, &budget, 1920, 1080, 1.0)
+    };
+    let banded = |scratch_h: u32, band_h: u32| SupersamplePlan::Active {
+        ss_w: 3840,
+        scratch_h,
+        band_h,
+        pad: 128,
+        multi_band: true,
+    };
+
+    let min_band_bytes = 3840 * 4 * (2 * 128 + 16) * 2;
+    assert!(min_band_bytes > SS_BASE_BAND_CAP_BYTES);
+    assert_eq!(plan(MAX_PEAK_REQUEST_BYTES), banded(1088, 288));
+    assert_eq!(plan(min_band_bytes * 2), banded(544, 16));
+
+    let short_budget = min_band_bytes * 2 - 2;
+    assert_eq!(
+        plan(short_budget),
+        SupersamplePlan::BudgetFallback {
+            available_bytes: 3840 * 4 * 543,
+            required_bytes: min_band_bytes,
+        }
+    );
+}
+
+#[test]
+fn f183_uncapped_halo_for_large_blur_and_nested_chain() {
     let mut doc = AkDesignDocument::default();
     let rect = make_rect("blur-128", vec![layer_blur(128.0)]);
     doc.nodes.insert(rect.id.clone(), rect);
@@ -62,10 +120,7 @@ fn f183_uncapped_halo_for_large_blur_and_nested_chain_fallback() {
         compute_supersample_halo_pad(&doc, &resolved, None, 1.0),
         256
     );
-    assert!(matches!(
-        plan_banded_supersample(&doc, &resolved, None, &budget, 1280, 800, 1.0),
-        SupersamplePlan::BudgetFallback { .. }
-    ));
+    assert_chained_halo_plans(&doc, &resolved);
     assert!(matches!(
         plan_banded_supersample(&doc, &resolved, None, &budget, 128, 128, 1.0),
         SupersamplePlan::Active {
@@ -161,15 +216,11 @@ fn f183_chained_bg_blur_siblings_accumulate_and_respect_reverse_z_index() {
     doc.nodes.insert(b2.id.clone(), b2);
 
     let resolved = ResolvedView::default();
-    let budget = RequestMemoryBudget::default();
     assert_eq!(
         compute_supersample_halo_pad(&doc, &resolved, None, 1.0),
         256
     );
-    assert!(matches!(
-        plan_banded_supersample(&doc, &resolved, None, &budget, 1280, 800, 1.0),
-        SupersamplePlan::BudgetFallback { .. }
-    ));
+    assert_chained_halo_plans(&doc, &resolved);
 
     let mut rev_doc = AkDesignDocument::default();
     let mut rev_root = make_rect("rev-root", Vec::new());

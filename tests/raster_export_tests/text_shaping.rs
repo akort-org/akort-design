@@ -5,6 +5,7 @@ use akort_design::ir::{
     PreparedRenderData, PreservedFigData, RawBlobRef, ResolvedView, RgbaImage, Stroke, StrokeAlign,
     StrokeCap, StrokeJoin, TextData, TextRun, TextStyle, VectorData, WireGuid,
 };
+use akort_design::limits::MAX_PEAK_REQUEST_BYTES;
 use akort_design::raster::{RasterOptions, Rasterizer, RequestMemoryBudget, export_svg};
 use akort_design::text_icons::CosmicTextShaper;
 use akort_design::traits::TextShaper;
@@ -459,57 +460,62 @@ fn f56_invalidated_text_path_skips_stale_glyphs_and_emits_fallback_diagnostic() 
 }
 
 #[test]
-fn f183_large_layer_blur_renders_without_band_seam_at_row_160() {
+fn f183_large_layer_blur_renders_at_2x_without_band_seam_at_row_288() {
     let shaper = MockTextShaper::new();
     let assets = MockAssets::new();
     let icons = MockIcons;
     let resolved = ResolvedView::default();
 
-    let mut doc = AkDesignDocument::default();
-    let mut root = make_node("blur-frame", NodeKind::Frame, 0.0, 0.0, 1280.0, 800.0);
-    root.is_artboard = true;
-    root.clips_content = true;
-    let mut rect = make_node("blur-rect", NodeKind::Rectangle, 0.0, 0.0, 1280.0, 95.0);
-    rect.fills.push(solid_paint(1.0, 0.0, 0.0, 1.0));
-    rect.effects.push(Effect {
-        visible: true,
-        blend_mode: BlendMode::Normal,
-        kind: EffectKind::LayerBlur { radius: 128.0 },
-    });
-    root.children = vec![rect.id.clone()];
-    doc.nodes.insert(root.id.clone(), root);
-    doc.nodes.insert(rect.id.clone(), rect);
+    // At 1920 px even the smallest band for this halo is larger than 6 MiB.
+    for (w, h) in [(1280_u32, 800_u32), (1920, 1080)] {
+        let mut doc = AkDesignDocument::default();
+        let mut root = make_node("blur-frame", NodeKind::Frame, 0.0, 0.0, w as f32, h as f32);
+        root.is_artboard = true;
+        root.clips_content = true;
+        let rect_x = (w / 2 - 128) as f32;
+        let mut rect = make_node("blur-rect", NodeKind::Rectangle, rect_x, 0.0, 256.0, 249.0);
+        rect.fills.push(solid_paint(1.0, 0.0, 0.0, 1.0));
+        rect.effects.push(Effect {
+            visible: true,
+            blend_mode: BlendMode::Normal,
+            kind: EffectKind::LayerBlur { radius: 128.0 },
+        });
+        root.children = vec![rect.id.clone()];
+        doc.nodes.insert(root.id.clone(), root);
+        doc.nodes.insert(rect.id.clone(), rect);
 
-    let out = Rasterizer::new(&doc, &resolved, &assets, &shaper, &icons)
-        .render_node(&NodeId::new("blur-frame"), &RasterOptions::default())
-        .expect("render 1280x800 frame with 128px layer blur");
-    assert_eq!((out.image.width, out.image.height), (1280, 800));
-    assert!(
-        !out.diagnostics
-            .iter()
-            .any(|d| d.code == "SupersampleBudgetFallback"),
-        "expected banded 2x render with uncapped 128px halo, got {:?}",
-        out.diagnostics
-    );
-
-    let alpha_at_160 = pixel_at(&out.image, 640, 160)[3];
-    assert!(
-        alpha_at_160 >= 20,
-        "expected smooth non-zero blur alpha at row 160, got {alpha_at_160}"
-    );
-    for y in 140..180 {
-        let a0 = pixel_at(&out.image, 640, y)[3];
-        let a1 = pixel_at(&out.image, 640, y + 1)[3];
+        let out = Rasterizer::new(&doc, &resolved, &assets, &shaper, &icons)
+            .render_node(&NodeId::new("blur-frame"), &RasterOptions::default())
+            .expect("render wide frame with 128px layer blur");
+        assert_eq!((out.image.width, out.image.height), (w, h));
         assert!(
-            a0 >= a1 && a0.abs_diff(a1) <= 2,
-            "detected blur seam between rows {y} ({a0}) and {} ({a1})",
-            y + 1
+            !out.diagnostics
+                .iter()
+                .any(|d| d.code == "SupersampleBudgetFallback"),
+            "expected banded 2x render at {w}x{h} with uncapped 128px halo, got {:?}",
+            out.diagnostics
         );
+
+        // The 128 px halo gives bands of 288 rows at both sizes.
+        let alpha_at_288 = pixel_at(&out.image, w / 2, 288)[3];
+        assert!(
+            alpha_at_288 >= 20,
+            "expected smooth non-zero blur alpha at row 288 of {w}x{h}, got {alpha_at_288}"
+        );
+        for y in 268..308 {
+            let a0 = pixel_at(&out.image, w / 2, y)[3];
+            let a1 = pixel_at(&out.image, w / 2, y + 1)[3];
+            assert!(
+                a0 >= a1 && a0.abs_diff(a1) <= 2,
+                "detected blur seam at {w}x{h} between rows {y} ({a0}) and {} ({a1})",
+                y + 1
+            );
+        }
     }
 }
 
 #[test]
-fn f183_chained_bg_blur_siblings_fallback_to_1x_without_band_seam_at_row_204() {
+fn f183_chained_bg_blur_siblings_render_at_2x_and_fall_back_to_1x_on_a_tight_budget() {
     let shaper = MockTextShaper::new();
     let assets = MockAssets::new();
     let icons = MockIcons;
@@ -539,43 +545,53 @@ fn f183_chained_bg_blur_siblings_fallback_to_1x_without_band_seam_at_row_204() {
     }
 
     let rasterizer = Rasterizer::new(&doc, &resolved, &assets, &shaper, &icons);
-    let out = rasterizer
-        .render_node(&NodeId::new("bg-blur-frame"), &RasterOptions::default())
-        .expect("render 1280x800 frame with chained 128px background blurs");
-    assert_eq!((out.image.width, out.image.height), (1280, 800));
-    assert!(
-        out.diagnostics
-            .iter()
-            .any(|d| d.code == "SupersampleBudgetFallback"),
-        "expected SupersampleBudgetFallback for chained 128px background blurs, got {:?}",
-        out.diagnostics
-    );
-
-    let ref_opts = RasterOptions {
-        budget: RequestMemoryBudget::new(14 * 1024 * 1024),
-        ..RasterOptions::default()
-    };
-    let ref_1x = rasterizer
-        .render_node(&NodeId::new("bg-blur-frame"), &ref_opts)
-        .expect("render 1x reference with tight budget");
-    assert!(
-        ref_1x
+    let render_with = |budget_bytes: usize| {
+        let opts = RasterOptions {
+            budget: RequestMemoryBudget::new(budget_bytes),
+            ..RasterOptions::default()
+        };
+        let out = rasterizer
+            .render_node(&NodeId::new("bg-blur-frame"), &opts)
+            .expect("render 1280x800 frame with chained 128px background blurs");
+        assert_eq!((out.image.width, out.image.height), (1280, 800));
+        let fell_back = out
             .diagnostics
             .iter()
-            .any(|d| d.code == "SupersampleBudgetFallback"),
-        "expected 1x reference render to use SupersampleBudgetFallback, got {:?}",
-        ref_1x.diagnostics
-    );
+            .any(|d| d.code == "SupersampleBudgetFallback");
+        (out, fell_back)
+    };
 
-    let alpha_at_204 = pixel_at(&out.image, 640, 204)[3];
-    let ref_alpha_at_204 = pixel_at(&ref_1x.image, 640, 204)[3];
+    let (at_2x, fell_back) = render_with(MAX_PEAK_REQUEST_BYTES);
     assert!(
-        alpha_at_204 > 0,
-        "expected non-zero chained background blur alpha at row 204, got {alpha_at_204}"
+        !fell_back,
+        "expected a 2x render within the default budget, got {:?}",
+        at_2x.diagnostics
     );
-    assert_eq!(
-        alpha_at_204, ref_alpha_at_204,
-        "row 204 alpha ({alpha_at_204}) must match 1x reference ({ref_alpha_at_204})"
+    assert!(pixel_at(&at_2x.image, 640, 204)[3] > 0);
+    for y in 180..240 {
+        let a0 = pixel_at(&at_2x.image, 640, y)[3];
+        let a1 = pixel_at(&at_2x.image, 640, y + 1)[3];
+        assert!(
+            a0.abs_diff(a1) <= 4,
+            "detected blur seam between rows {y} ({a0}) and {} ({a1})",
+            y + 1
+        );
+    }
+
+    // Half of what 24 MiB leaves beside the canvas is just below the smallest band.
+    let (tight, tight_fell_back) = render_with(24 * 1024 * 1024);
+    let (ref_1x, ref_fell_back) = render_with(14 * 1024 * 1024);
+    for (out, fell_back) in [(&tight, tight_fell_back), (&ref_1x, ref_fell_back)] {
+        assert!(
+            fell_back,
+            "expected SupersampleBudgetFallback on a tight budget, got {:?}",
+            out.diagnostics
+        );
+    }
+    assert!(pixel_at(&tight.image, 640, 204)[3] > 0);
+    assert!(
+        tight.image.pixels == ref_1x.image.pixels,
+        "both tight budgets must give the same 1x render"
     );
 }
 

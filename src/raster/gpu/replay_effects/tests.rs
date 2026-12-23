@@ -12,7 +12,7 @@ use super::super::replay_state::GpuReplayInputs;
 use super::passes::acquire_1x;
 use super::*;
 use crate::ir::{BooleanOp, CapabilityDiagnostic};
-use crate::limits::{MAX_RENDER_EDGE, RequestMemoryBudget};
+use crate::limits::RequestMemoryBudget;
 use crate::raster::cpu::{CpuReplayParams, CpuTinySkiaBackend};
 use crate::raster::display_list::{
     BooleanExpr, BooleanId, DisplayListBuilder, PaintCmd, ResolvedPaint,
@@ -35,6 +35,8 @@ const RECTS: [[f32; 4]; 3] = [
 const ALL: PathId = PathId(0);
 const LEFT: PathId = PathId(1);
 const RIGHT: PathId = PathId(2);
+/// `LEFT` and `RIGHT`, which overlap.
+const UNION: EffectSource = EffectSource::Boolean(BooleanId(1));
 
 const fn rgba(r: f32, g: f32, b: f32, a: f32) -> ColorRgba {
     ColorRgba { r, g, b, a }
@@ -151,6 +153,11 @@ fn max_diff(actual: &[u8], expected: &[u8]) -> u8 {
     diffs.max().unwrap()
 }
 
+/// Red channel of the pixel at `[x, y]`.
+fn red_at(pixels: &[u8], [x, y]: [usize; 2]) -> u8 {
+    pixels[4 * (y * SIZE[0] as usize + x)]
+}
+
 /// Premultiplied noise with hard edges everywhere.
 fn noise(width: u32, height: u32) -> Pixmap {
     let mut pixmap = Pixmap::new(width, height).unwrap();
@@ -175,11 +182,11 @@ fn scene(commands: Vec<PaintCmd>) -> DisplayList {
         fill_rule: RULE,
         transform: Transform2D::identity(),
     };
-    let expr = BooleanExpr::Combine {
-        op: BooleanOp::Subtract,
-        children: vec![leaf(RIGHT), leaf(LEFT)],
-    };
-    builder.push_boolean(expr).unwrap();
+    for op in [BooleanOp::Subtract, BooleanOp::Union] {
+        let children = vec![leaf(RIGHT), leaf(LEFT)];
+        let expr = BooleanExpr::Combine { op, children };
+        builder.push_boolean(expr).unwrap();
+    }
     for cmd in [fill(LEFT, RED)].into_iter().chain(commands) {
         builder.push_cmd(cmd).unwrap();
     }
@@ -228,11 +235,11 @@ fn drop_shadow(source: EffectSource, spread: f32, behind: bool, mode: BlendMode)
     }
 }
 
-fn inner_shadow(source: EffectSource, spread: f32) -> PaintCmd {
+fn inner_shadow(source: EffectSource, offset: [f32; 2], spread: f32) -> PaintCmd {
     PaintCmd::InnerShadow {
         source,
         color: BLUE,
-        offset: [3.0, 2.0],
+        offset,
         radius: 6.0,
         spread,
         blend_mode: BlendMode::Normal,
@@ -275,7 +282,7 @@ fn masked(kind: MaskKind, vector: Option<PathId>) -> Vec<PaintCmd> {
 #[test]
 fn gpu_effects_match_the_cpu_on_pixel_aligned_shapes() {
     let [path, boolean] = sources();
-    let (normal, multiply) = (BlendMode::Normal, BlendMode::Multiply);
+    let (normal, multiply, near) = (BlendMode::Normal, BlendMode::Multiply, [3.0, 2.0]);
     let clip = PaintCmd::PushClip {
         path: LEFT,
         fill_rule: RULE,
@@ -296,8 +303,11 @@ fn gpu_effects_match_the_cpu_on_pixel_aligned_shapes() {
             "Boolean drop shadow",
             vec![drop_shadow(boolean, -1.0, true, multiply)],
         ),
-        ("inner shadow", vec![inner_shadow(path, 1.0)]),
-        ("Boolean inner shadow", vec![inner_shadow(boolean, -1.0)]),
+        ("inner shadow", vec![inner_shadow(path, near, 1.0)]),
+        (
+            "Boolean inner shadow",
+            vec![inner_shadow(boolean, near, -1.0)],
+        ),
         (
             "background blur",
             vec![PaintCmd::BackgroundBlur {
@@ -329,6 +339,93 @@ fn gpu_effects_match_the_cpu_on_pixel_aligned_shapes() {
         assert_eq!(pixels == plain, name == "empty vector mask", "{name}");
         ensure_healthy(&rig.ctx).unwrap();
     }
+}
+
+/// Also holds the hole that is spread and then inverted against the CPU, which inverts and then spreads.
+#[test]
+fn gpu_inner_shadows_see_holes_beyond_their_shape() {
+    let Some(mut rig) = Rig::new("gpu_inner_shadows_see_holes") else {
+        return;
+    };
+    let [path, boolean] = sources();
+    let cases = [
+        // Leaves upwards and grows back into the shape.
+        ([0.0, -30.0], -12.0, [[40, 16], [40, 37]]),
+        // Leaves to the left and shrinks.
+        ([-20.0, 0.0], 4.0, [[21, 30], [45, 30]]),
+    ];
+    for (offset, spread, probes) in cases {
+        for source in [path, boolean, UNION] {
+            let dl = scene(vec![inner_shadow(source, offset, spread)]);
+            let (pixels, found) = rig.render(&dl);
+            let diff = max_diff(&pixels, &cpu_render(&dl));
+            assert!(diff <= 3, "{source:?}, {offset:?}: off by {diff}");
+            assert!(found.is_empty(), "{source:?}, {offset:?}: {found:?}");
+            let [near, far] = probes.map(|at| red_at(&pixels, at));
+            assert!(near > far + 60, "{source:?}, {offset:?}: {near} {far}");
+        }
+    }
+    ensure_healthy(&rig.ctx).unwrap();
+}
+
+#[test]
+fn gpu_inner_shadows_hide_the_content_at_soft_edges() {
+    let Some(mut rig) = Rig::new("gpu_inner_shadows_hide_the_content") else {
+        return;
+    };
+    let shade = ColorRgba { a: 1.0, ..BLUE };
+    let rects = [[10.4, 10.0, 20.0, 20.0], [20.3, 14.6, 20.0, 20.0]];
+    for count in [1, 2] {
+        // The shapes themselves in `color`, and optionally a shadow whose hole is far above them.
+        let mut render = |color: ColorRgba, shadowed: bool| {
+            let budget = RequestMemoryBudget::new(MIB);
+            let mut builder = DisplayListBuilder::new([0.0; 4], None, budget).unwrap();
+            let mut paths = Vec::new();
+            for [x, y, w, h] in &rects[..count] {
+                let rect = PathBuilder::from_rect(Rect::from_xywh(*x, *y, *w, *h).unwrap());
+                let path = builder.push_tiny_skia_path(&rect).unwrap();
+                builder.push_cmd(fill(path, color)).unwrap();
+                paths.push(path);
+            }
+            let transform = Transform2D::identity();
+            let source = if let [path] = paths[..] {
+                EffectSource::Path {
+                    path,
+                    fill_rule: RULE,
+                    transform,
+                }
+            } else {
+                let leaves = paths.iter().map(|&path| BooleanExpr::Leaf {
+                    path,
+                    fill_rule: RULE,
+                    transform,
+                });
+                let expr = BooleanExpr::Combine {
+                    op: BooleanOp::Union,
+                    children: leaves.collect(),
+                };
+                EffectSource::Boolean(builder.push_boolean(expr).unwrap())
+            };
+            if shadowed {
+                let shadow = PaintCmd::InnerShadow {
+                    source,
+                    color: shade,
+                    offset: [0.0, -40.0],
+                    radius: 0.0,
+                    spread: 0.0,
+                    blend_mode: BlendMode::Normal,
+                };
+                builder.push_cmd(shadow).unwrap();
+            }
+            rig.render(&builder.finish()).0
+        };
+        let (shaded, plain) = (render(RED, true), render(shade, false));
+        let edge = red_at(&plain, [10, 20]);
+        assert!((60..220).contains(&edge), "{edge} is not a soft edge");
+        let diff = max_diff(&shaded, &plain);
+        assert!(diff <= 2, "{count} shapes: content shows through by {diff}");
+    }
+    ensure_healthy(&rig.ctx).unwrap();
 }
 
 #[test]
@@ -437,21 +534,63 @@ fn gpu_blur_is_exact_until_the_cap_and_then_reports_the_approximation() {
 }
 
 #[test]
-fn inner_shadow_regions_keep_the_border_the_cpu_keeps() {
-    let ([path, boolean], size) = (sources(), [48, 40]);
-    let region = |source, bounds, size| {
-        inner_shadow_region(source, bounds, size).map(|r| (r.origin(), r.size()))
+fn inner_shadows_are_computed_as_far_as_hole_and_blur_reach() {
+    // Each box is `[x0, y0, x1, y1]`.
+    let region = |[x0, y0, x1, y1]: [i64; 4]| Region {
+        min: [x0, y0],
+        max: [x1, y1],
     };
-    let inside = [5.5, 6.0, 10.0, 12.5];
-    assert_eq!(region(&path, inside, size), Some(([4, 5], [7, 9])));
-    assert_eq!(region(&boolean, inside, size), Some(([4, 5], [7, 9])));
-    let edge = [0.0, 0.0, 48.0, 40.0];
-    assert_eq!(region(&path, edge, size), Some(([0, 0], [48, 40])));
-    assert_eq!(region(&boolean, edge, size), Some(([-1, -1], [50, 42])));
-    let outside = [60.0, 0.0, 70.0, 5.0];
-    assert_eq!(region(&boolean, outside, size), None);
-    let wide = MAX_RENDER_EDGE;
-    let bounds = [0.0, 0.0, wide as f32, 4.0];
-    let kept = Some(([0, -1], [wide, 6]));
-    assert_eq!(region(&boolean, bounds, [wide, 40]), kept);
+    let (card, square) = ([0, 0, 640, 84], [0, 0, 80, 80]);
+    for (own, hole, reach, spread, work) in [
+        // A Carbon card and an SDS square, whose holes both leave the box.
+        (card, [0, -160, 640, -76], 211, -130, [-131, -211, 771, 84]),
+        (square, [0, 16, 80, 96], 49, -8, [-9, 0, 89, 105]),
+        (square, square, 49, 0, [-1, -1, 81, 81]),
+        (square, [5, -7, 85, 73], 0, 0, square),
+        // Of a hole out of reach only the empty pixels towards it are kept.
+        (square, [900, 0, 980, 80], 49, 0, [0, -1, 129, 81]),
+    ] {
+        let found = inner_shadow_region(region(own), Some(region(hole)), reach, spread);
+        assert_eq!(found, region(work), "{hole:?}");
+    }
+    let own = region(square);
+    assert_eq!(inner_shadow_region(own, None, 49, -8), own);
+}
+
+#[test]
+fn a_hole_is_spread_only_where_it_ends_up() {
+    let region = |[x0, y0, x1, y1]: [i64; 4]| Region {
+        min: [x0, y0],
+        max: [x1, y1],
+    };
+    let area = |[x0, y0, x1, y1]: [u32; 4]| FrameArea {
+        min: [x0, y0],
+        max: [x1, y1],
+    };
+    let growing = HoleSpread {
+        work: region([-9, 0, 89, 105]),
+        hole: region([0, 16, 80, 96]),
+        grow: 8,
+        // Rounded corners leave four rows at both ends out of it.
+        core: Some(area([9, 20, 89, 92])),
+    };
+    assert_eq!(growing.areas(0, 8), [area([1, 16, 97, 96])]);
+    let bands = [area([1, 8, 97, 12]), area([1, 100, 97, 104])];
+    assert_eq!(growing.areas(1, 8), bands);
+    assert_eq!(growing.opaque(), Some(area([1, 12, 97, 100])));
+    // The first of two passes: the second reads three rows more, which are the first ones outside.
+    assert_eq!(growing.areas(0, 5), [area([4, 16, 94, 96])]);
+    let bands = [area([1, 11, 97, 15]), area([1, 97, 97, 101])];
+    assert_eq!(growing.areas(1, 5), bands);
+
+    let unknown = HoleSpread {
+        core: None,
+        ..growing
+    };
+    assert_eq!(unknown.areas(1, 8), [area([1, 8, 97, 104])]);
+    assert_eq!(unknown.opaque(), None);
+    let shrinking = HoleSpread { grow: 0, ..unknown };
+    for axis in [0, 1] {
+        assert_eq!(shrinking.areas(axis, 8), [area([9, 16, 89, 96])]);
+    }
 }

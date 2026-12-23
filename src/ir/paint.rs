@@ -127,6 +127,13 @@ pub enum ImageScaleMode {
     Tile,
 }
 
+impl ImageScaleMode {
+    /// Canvas px per texel, on the shorter axis, below which an image is read with four taps per px.
+    pub(crate) const MINIFIED_BELOW: f32 = 0.999;
+    /// Canvas px per thumbnail texel, on the longer axis, up to which a stored thumbnail is drawn.
+    pub(crate) const THUMBNAIL_COVERS_UP_TO: f32 = 1.001;
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
 pub struct ImageFilters {
     pub exposure: f32,

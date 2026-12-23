@@ -6,12 +6,14 @@ use crate::ir::{
     AkDesignDocument, LayoutBox, NodeId, NodeKind, NodeRecord, OccurrenceId, PageMeta,
     ResolvedView, Transform2D,
 };
+use crate::layout::bounds::{compute_group_render_bounds, compute_ink_render_bounds};
 use crate::layout::{
     ResolvedOccurrence, build_local_transform2d, compose_transform2d,
     compute_transformed_render_bounds, resolve_occurrence, resolve_root_occurrence,
     transformed_rect_aabb,
 };
 
+use super::display_list::record_text::ink_bounds::text_ink_bounds;
 use super::geometry::build_vector_path;
 
 pub(super) fn skia_to_transform2d(t: Transform) -> Transform2D {
@@ -300,7 +302,7 @@ fn resolve_standalone_from_node_path<'a>(
         cur = step.occ;
     }
 
-    let crop_bounds = compute_crop_bounds_from_world_ts(
+    let crop_bounds = compute_export_crop_bounds(
         doc,
         resolved,
         &cur,
@@ -455,7 +457,7 @@ fn resolve_standalone_occurrence_target<'a>(
             cur = step.occ;
         }
 
-        let crop_bounds = compute_crop_bounds_from_world_ts(
+        let crop_bounds = compute_export_crop_bounds(
             doc,
             resolved,
             &cur,
@@ -583,7 +585,7 @@ fn resolve_standalone_occurrence_target<'a>(
             cur = step.occ;
         }
 
-        let crop_bounds = compute_crop_bounds_from_world_ts(
+        let crop_bounds = compute_export_crop_bounds(
             doc,
             resolved,
             &cur,
@@ -625,6 +627,15 @@ pub(crate) fn resolve_standalone_target<'a>(
     resolve_standalone_occurrence_target(doc, resolved, &target_occ)
 }
 
+/// What a layer below the root adds to the bounds of a subtree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BoundsBasis {
+    /// Its layout box, which leaves room around the ink of a text.
+    LayoutBox,
+    /// What Figma exports: the ink of a stored text, and for a stored group only its children.
+    ExportedInk,
+}
+
 pub(super) fn compute_crop_bounds_from_world_ts(
     doc: &AkDesignDocument,
     resolved: &ResolvedView,
@@ -633,6 +644,31 @@ pub(super) fn compute_crop_bounds_from_world_ts(
     abs_origin: (f32, f32),
     w: f32,
     h: f32,
+) -> (f32, f32, f32, f32) {
+    let root = (root_world_ts, abs_origin, w, h);
+    compute_root_bounds(doc, resolved, occ, root, BoundsBasis::LayoutBox)
+}
+
+/// The rectangle an export of `occ` shows: always its own box, grown by whatever is drawn outside of it.
+fn compute_export_crop_bounds(
+    doc: &AkDesignDocument,
+    resolved: &ResolvedView,
+    occ: &ResolvedOccurrence<'_>,
+    root_world_ts: Transform2D,
+    abs_origin: (f32, f32),
+    w: f32,
+    h: f32,
+) -> (f32, f32, f32, f32) {
+    let root = (root_world_ts, abs_origin, w, h);
+    compute_root_bounds(doc, resolved, occ, root, BoundsBasis::ExportedInk)
+}
+
+fn compute_root_bounds(
+    doc: &AkDesignDocument,
+    resolved: &ResolvedView,
+    occ: &ResolvedOccurrence<'_>,
+    (root_world_ts, abs_origin, w, h): (Transform2D, (f32, f32), f32, f32),
+    basis: BoundsBasis,
 ) -> (f32, f32, f32, f32) {
     let node = occ.node.as_ref();
     if !node.visible || node.opacity <= 0.0 {
@@ -657,6 +693,7 @@ pub(super) fn compute_crop_bounds_from_world_ts(
                 Some(root_world_ts),
                 Some(abs_origin),
                 &mut visited,
+                basis,
             ) {
                 child_bounds.push(cb);
             }
@@ -711,7 +748,8 @@ pub(crate) fn compute_page_crop_bounds(
     }
 }
 
-pub(super) fn compute_subtree_render_bounds(
+#[allow(clippy::too_many_arguments)]
+fn compute_subtree_render_bounds(
     doc: &AkDesignDocument,
     resolved: &ResolvedView,
     occ_id: &OccurrenceId,
@@ -719,6 +757,7 @@ pub(super) fn compute_subtree_render_bounds(
     parent_world_ts: Option<Transform2D>,
     parent_origin: Option<(f32, f32)>,
     visited: &mut BTreeSet<OccurrenceId>,
+    basis: BoundsBasis,
 ) -> Option<(f32, f32, f32, f32)> {
     if !visited.insert(occ_id.clone()) {
         return None;
@@ -757,12 +796,24 @@ pub(super) fn compute_subtree_render_bounds(
                 Some(world_ts),
                 Some((abs_x, abs_y)),
                 visited,
+                basis,
             ) {
                 child_bounds.push(cb);
             }
         }
     }
     visited.remove(occ_id);
+    if basis == BoundsBasis::ExportedInk {
+        let is_stored = resolved.stored_geometry.contains(&occ.occ_id);
+        if node.kind == NodeKind::Group && is_stored && !node.clips_content {
+            return compute_group_render_bounds(node, &child_bounds);
+        }
+        if let Some(ink) = text_ink_bounds(doc, resolved, &occ, w, h) {
+            let ink = [ink.left(), ink.top(), ink.right(), ink.bottom()];
+            let bounds = compute_ink_render_bounds(node, world_ts, ink, &child_bounds);
+            return Some(bounds);
+        }
+    }
     Some(compute_transformed_render_bounds(
         node,
         world_ts,
@@ -770,4 +821,94 @@ pub(super) fn compute_subtree_render_bounds(
         h,
         &child_bounds,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::raster::display_list::record_text::ink_bounds::fixtures::{
+        BLANK, TRIANGLE, glyph, stored_text_doc,
+    };
+
+    const IDS: [&str; 3] = ["root", "g", "t1"];
+
+    /// A 122 x 40 frame whose child `g` at x = -1 holds a 106 x 16 text with this one glyph at x = 0.
+    fn labels(kind: NodeKind, blob: u32) -> AkDesignDocument {
+        let mut doc = stored_text_doc(vec![glyph(blob, 0.0, Some(0))], None);
+        let layer = |id: &str, kind, child: &str, x: f32, width: f32| NodeRecord {
+            id: NodeId::new(id),
+            kind,
+            children: vec![NodeId::new(child)],
+            transform: Transform2D {
+                m02: x,
+                ..Transform2D::identity()
+            },
+            width,
+            height: 40.0,
+            ..NodeRecord::default()
+        };
+        let root = layer("root", NodeKind::Frame, "g", 0.0, 122.0);
+        let group = layer("g", kind, "t1", -1.0, 123.0);
+        doc.nodes.insert(root.id.clone(), root);
+        doc.nodes.insert(group.id.clone(), group);
+        let text = doc.nodes.get_mut(&NodeId::new("t1")).unwrap();
+        (text.width, text.height) = (106.0, 16.0);
+        doc
+    }
+
+    fn view(stored: &[&str]) -> ResolvedView {
+        ResolvedView {
+            stored_geometry: stored.iter().map(|id| OccurrenceId::new(*id)).collect(),
+            ..ResolvedView::default()
+        }
+    }
+
+    fn crop(doc: &AkDesignDocument, view: &ResolvedView, target: &str) -> (f32, f32, f32, f32) {
+        let target = resolve_standalone_target(doc, view, &NodeId::new(target)).unwrap();
+        target.crop_bounds
+    }
+
+    #[test]
+    fn an_export_starts_at_text_ink_left_of_the_root_and_keeps_the_fraction() {
+        let mut doc = labels(NodeKind::Group, TRIANGLE);
+        let text = doc.nodes.get_mut(&NodeId::new("t1")).unwrap();
+        text.transform.m02 = -0.25;
+        assert_eq!(crop(&doc, &view(&IDS), "root"), (-0.25, 0.0, 122.25, 40.0));
+    }
+
+    #[test]
+    fn ink_inside_the_root_adds_nothing() {
+        let doc = labels(NodeKind::Group, TRIANGLE);
+        assert_eq!(crop(&doc, &view(&IDS), "root"), (0.0, 0.0, 122.0, 40.0));
+    }
+
+    #[test]
+    fn layout_boxes_count_where_the_ink_is_unknown_or_the_layer_is_no_stored_group() {
+        let whole_box = (-1.0, 0.0, 123.0, 40.0);
+        let blank = labels(NodeKind::Group, BLANK);
+        assert_eq!(crop(&blank, &view(&IDS), "root"), whole_box);
+        let doc = labels(NodeKind::Group, TRIANGLE);
+        assert_eq!(crop(&doc, &view(&[]), "root"), whole_box);
+        let doc = labels(NodeKind::Frame, TRIANGLE);
+        assert_eq!(crop(&doc, &view(&IDS), "root"), whole_box);
+    }
+
+    #[test]
+    fn an_exported_text_or_group_keeps_its_own_box() {
+        let doc = labels(NodeKind::Group, TRIANGLE);
+        let view = view(&IDS);
+        assert_eq!(crop(&doc, &view, "g"), (-1.0, 0.0, 123.0, 40.0));
+        assert_eq!(crop(&doc, &view, "t1"), (-1.0, 0.0, 106.0, 16.0));
+    }
+
+    #[test]
+    fn layer_bounds_keep_using_layout_boxes() {
+        let doc = labels(NodeKind::Group, TRIANGLE);
+        let view = view(&IDS);
+        let root = resolve_root_occurrence(&doc, &view, &NodeId::new("root")).unwrap();
+        let world = Transform2D::identity();
+        let bounds =
+            compute_crop_bounds_from_world_ts(&doc, &view, &root, world, (0.0, 0.0), 122.0, 40.0);
+        assert_eq!(bounds, (-1.0, 0.0, 123.0, 40.0));
+    }
 }

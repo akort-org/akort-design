@@ -6,6 +6,7 @@ use crate::ir::{
     Effect, LayerOverride, LayerVisualOverride, MaskKind, StatedEntries, VisualField, WireGuid,
     binding_key,
 };
+use crate::kiwi::convert::asset_refs::record_absent_library_style;
 use crate::kiwi::convert::import_pass::ImportPurpose;
 use crate::kiwi::convert::node_import::NodeProjectionCtx;
 use crate::kiwi::convert::paints::effect_from_kiwi;
@@ -60,7 +61,7 @@ const EFFECT: StyleSlot = StyleSlot {
 enum StyleRef {
     Named(Box<str>),
     Detached,
-    /// A style of another file, stated by its library key alone.
+    /// A style stated by its library key alone; a render-only import has linked those in the file.
     Library,
 }
 
@@ -166,18 +167,32 @@ fn style_field(
     match style_ref(row, slot, ctx.style_guid_to_name)? {
         StyleRef::Named(name) => Some((slot.field)(Some(name))),
         StyleRef::Detached => Some((slot.field)(None)),
+        StyleRef::Library if ctx.purpose == ImportPurpose::Editable => {
+            let node = target.to_string();
+            let mut diagnostics = ctx.diagnostics.borrow_mut();
+            diagnostics.record(IGNORED, IGNORED_MESSAGE, Some(&node));
+            None
+        }
         StyleRef::Library if slot.values.iter().any(|value| row.field(value).is_some()) => {
-            // Paints and effects detach the old style by themselves, font properties do not.
-            Some((slot.field)(None)).filter(|field| matches!(field, VisualField::TextStyle(_)))
+            record_absent_library_style(&target.to_string(), ctx);
+            let detached = (slot.field)(None);
+            // Stated effects and empty paint lists detach the old style by themselves.
+            let detaches_itself = match detached {
+                VisualField::EffectStyle(_) => true,
+                VisualField::TextStyle(_) => false,
+                _ => slot
+                    .values
+                    .iter()
+                    .all(|value| arr(row, value).is_none_or(<[K]>::is_empty)),
+            };
+            (!detaches_itself).then_some(detached)
         }
         StyleRef::Library => {
-            if ctx.purpose == ImportPurpose::RenderOnly {
-                ctx.diagnostics.borrow_mut().record(
-                    UNRESOLVED,
-                    UNRESOLVED_MESSAGE,
-                    Some(&target.to_string()),
-                );
-            }
+            ctx.diagnostics.borrow_mut().record(
+                UNRESOLVED,
+                UNRESOLVED_MESSAGE,
+                Some(&target.to_string()),
+            );
             None
         }
     }
@@ -452,20 +467,38 @@ mod tests {
             assert_eq!(entry, &expected);
             let (visual, diagnostics) = read(ImportPurpose::Editable, row);
             assert_eq!(visual, None);
-            assert!(diagnostics.is_empty());
+            assert_eq!(diagnostics.entries().len(), 1);
+            let entry = &diagnostics.entries()[IGNORED];
+            assert_eq!(entry.count, 1);
+            assert_eq!(entry.sample_node_ids, ["1:11"]);
         }
+        let cached = |fields| {
+            let (visual, diagnostics) = read(ImportPurpose::RenderOnly, fields);
+            assert_eq!(diagnostics.entries().len(), 1);
+            let entry = &diagnostics.entries()["LibraryStyleAbsent"];
+            assert_eq!(entry.count, 1);
+            assert_eq!(entry.sample_node_ids, ["1:11"]);
+            visual.map_or_else(Vec::new, |visual| visual.fields().to_vec())
+        };
         for (slot, value) in [(&FILL, "fillPaints"), (&STROKE, "strokePaints")] {
             let row = vec![(slot.modern, library_style()), (value, K::Array(vec![]))];
-            assert_eq!(stated(row), NOTHING);
+            assert_eq!(cached(row), NOTHING);
+            let paint = obj(vec![("type", K::enum_named("SOLID"))]);
+            let row = vec![
+                (slot.modern, library_style()),
+                (slot.legacy, guid_to_kiwi(UNSET)),
+                (value, K::Array(vec![paint])),
+            ];
+            assert_eq!(cached(row), [(slot.field)(None)]);
         }
         let effects = vec![
             (EFFECT.modern, library_style()),
             ("effects", K::Array(vec![])),
         ];
         let cleared = VisualField::Effects(Box::default());
-        assert_eq!(stated(effects), [cleared]);
+        assert_eq!(cached(effects), [cleared]);
         let font = vec![(TEXT.modern, library_style()), ("fontSize", K::Float(9.0))];
-        assert_eq!(stated(font), [VisualField::TextStyle(None)]);
+        assert_eq!(cached(font), [VisualField::TextStyle(None)]);
     }
 
     #[test]

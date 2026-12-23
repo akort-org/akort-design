@@ -259,8 +259,20 @@ pub fn compute_transformed_render_bounds(
     height: f32,
     child_render_bounds: &[(f32, f32, f32, f32)],
 ) -> (f32, f32, f32, f32) {
-    let w = sanitize_non_neg(width);
-    let h = sanitize_non_neg(height);
+    let layout_box = [0.0, 0.0, sanitize_non_neg(width), sanitize_non_neg(height)];
+    compute_ink_render_bounds(node, world_transform, layout_box, child_render_bounds)
+}
+
+/// Like [`compute_transformed_render_bounds`] for a layer that fills `ink` (left, top, right, bottom in node space) instead of its box.
+pub(crate) fn compute_ink_render_bounds(
+    node: &NodeRecord,
+    world_transform: Transform2D,
+    ink: [f32; 4],
+    child_render_bounds: &[(f32, f32, f32, f32)],
+) -> (f32, f32, f32, f32) {
+    let [left, top, right, bottom] = ink;
+    let w = sanitize_non_neg(right - left);
+    let h = sanitize_non_neg(bottom - top);
     let is_open_path = is_open_stroked_path(node, w, h);
     let acute_miter = may_have_acute_miter_joins(node.kind);
 
@@ -342,10 +354,10 @@ pub fn compute_transformed_render_bounds(
 
     let (base_min_x, base_min_y, base_max_x, base_max_y) = transformed_rect_aabb(
         world_transform,
-        -expand_left,
-        -expand_top,
-        w + expand_right,
-        h + expand_bottom,
+        left - expand_left,
+        top - expand_top,
+        right + expand_right,
+        bottom + expand_bottom,
     );
 
     let mut r_min_x = base_min_x;
@@ -405,6 +417,31 @@ pub fn compute_transformed_render_bounds(
         normalize_f32((r_max_x - r_min_x).max(0.0)),
         normalize_f32((r_max_y - r_min_y).max(0.0)),
     )
+}
+
+/// Bounds of a group, which draws nothing itself: those of its children, and `None` without any.
+pub(crate) fn compute_group_render_bounds(
+    group: &NodeRecord,
+    child_render_bounds: &[(f32, f32, f32, f32)],
+) -> Option<(f32, f32, f32, f32)> {
+    let ink = child_render_bounds
+        .iter()
+        .filter(|(x, y, w, h)| [x, y, w, h].iter().all(|v| v.is_finite()))
+        .map(|&(x, y, w, h)| [x, y, x + w.max(0.0), y + h.max(0.0)])
+        .reduce(|a, b| {
+            [
+                a[0].min(b[0]),
+                a[1].min(b[1]),
+                a[2].max(b[2]),
+                a[3].max(b[3]),
+            ]
+        })?;
+    Some(compute_ink_render_bounds(
+        group,
+        Transform2D::identity(),
+        ink,
+        &[],
+    ))
 }
 
 pub fn compute_render_bounds(
@@ -472,4 +509,68 @@ pub fn apply_constraints(
         constraints.vertical,
     );
     (nx, ny, nw, nh)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{BlendMode, ColorRgba, Effect};
+
+    fn node(kind: NodeKind) -> NodeRecord {
+        NodeRecord {
+            kind,
+            ..NodeRecord::default()
+        }
+    }
+
+    fn with_shadow(mut node: NodeRecord) -> NodeRecord {
+        node.effects.push(Effect {
+            visible: true,
+            kind: EffectKind::DropShadow {
+                color: ColorRgba::default(),
+                offset_x: 0.0,
+                offset_y: 4.0,
+                radius: 2.0,
+                spread: 0.0,
+                show_shadow_behind_node: false,
+            },
+            blend_mode: BlendMode::Normal,
+        });
+        node
+    }
+
+    fn at(x: f32, y: f32) -> Transform2D {
+        Transform2D {
+            m02: x,
+            m12: y,
+            ..Transform2D::identity()
+        }
+    }
+
+    #[test]
+    fn ink_replaces_the_layout_box_and_keeps_its_fraction() {
+        let text = node(NodeKind::Text);
+        let boxed = compute_transformed_render_bounds(&text, at(-1.0, 0.0), 106.0, 16.0, &[]);
+        assert_eq!(boxed, (-1.0, 0.0, 106.0, 16.0));
+        let ink = [0.75, 3.0, 105.5, 14.0];
+        let inked = compute_ink_render_bounds(&text, at(-1.0, 0.0), ink, &[]);
+        assert_eq!(inked, (-0.25, 3.0, 104.75, 11.0));
+        let shadowed = compute_ink_render_bounds(&with_shadow(text), at(-1.0, 0.0), ink, &[]);
+        assert_eq!(shadowed, (-2.25, 3.0, 108.75, 17.0));
+    }
+
+    #[test]
+    fn a_group_is_as_large_as_its_children() {
+        let group = node(NodeKind::Group);
+        assert_eq!(compute_group_render_bounds(&group, &[]), None);
+        let children = [
+            (-0.25, 3.0, 100.0, 11.0),
+            (f32::NAN, 0.0, 1.0, 1.0),
+            (1.0, 20.0, 50.0, 8.0),
+        ];
+        let hugged = compute_group_render_bounds(&group, &children);
+        assert_eq!(hugged, Some((-0.25, 3.0, 100.0, 25.0)));
+        let shadowed = compute_group_render_bounds(&with_shadow(group), &children);
+        assert_eq!(shadowed, Some((-2.25, 3.0, 104.0, 31.0)));
+    }
 }

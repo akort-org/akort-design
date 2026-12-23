@@ -9,6 +9,7 @@ use crate::ir::{
 };
 use crate::layout::{ResolvedOccurrence, resolve_occurrence, transformed_rect_aabb};
 use crate::limits::MAX_AST_DEPTH;
+use crate::raster::corner_radii::clamp_corner_radii;
 use crate::raster::geometry::{ThinStroke, line_stroke_ends};
 use crate::raster::{
     build_node_path, build_rounded_rect_path, path_to_svg_d, resolve_occurrence_box,
@@ -151,32 +152,6 @@ impl<'a> SvgExportContext<'a> {
             }
         };
         Ok(cost)
-    }
-}
-
-fn clamp_corner_radii(w: f32, h: f32, radii: CornerRadii) -> CornerRadii {
-    let tl = radii.top_left.max(0.0);
-    let tr = radii.top_right.max(0.0);
-    let br = radii.bottom_right.max(0.0);
-    let bl = radii.bottom_left.max(0.0);
-    let mut scale = 1.0_f32;
-    if tl + tr > w && tl + tr > 0.0 {
-        scale = scale.min(w / (tl + tr));
-    }
-    if bl + br > w && bl + br > 0.0 {
-        scale = scale.min(w / (bl + br));
-    }
-    if tl + bl > h && tl + bl > 0.0 {
-        scale = scale.min(h / (tl + bl));
-    }
-    if tr + br > h && tr + br > 0.0 {
-        scale = scale.min(h / (tr + br));
-    }
-    CornerRadii {
-        top_left: tl * scale,
-        top_right: tr * scale,
-        bottom_right: br * scale,
-        bottom_left: bl * scale,
     }
 }
 

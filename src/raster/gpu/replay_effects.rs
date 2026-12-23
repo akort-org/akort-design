@@ -13,28 +13,35 @@ pub(super) use blur::blur_reach;
 pub use blur::run_exact_or_pyramid_blur;
 use blur::{MIN_SIGMA, add_blurred_delta, blur_around};
 use passes::{
-    Region, composite_image, composite_pass, copy_region, copy_resolved, crop_to_visible,
-    duplicate, inner_shadow_region, inverted_mask, layer_over, layer_region, lerp_into_path,
-    overwrite_region, region_uniform, spread_mask, texel_count, view_of,
+    HoleSpread, Region, composite_image, composite_pass, copy_region, copy_resolved,
+    crop_to_visible, duplicate, inner_shadow_region, inverted_mask, layer_over, layer_region,
+    lerp_into_path, overwrite_region, region_uniform, spread_mask, spread_mask_in, texel_count,
+    view_of,
 };
 
 use super::device::{PoolTextureFormat, PooledTexture};
+use super::flatten::FlattenedPath;
 use super::pack::{
     COMPOSITE_MODE_LAYER_LERP, COMPOSITE_MODE_MASK_APPLY, COMPOSITE_MODE_MASK_EXTRACT,
     COMPOSITE_MODE_PASSTHROUGH_LERP, COMPOSITE_MODE_SHADOW_TINT_KNOCKOUT, CompositeUniform,
 };
-use super::replay::path_data;
+use super::replay::{boolean_expr, path_data};
 use super::replay_draw::{
     DrawState, MaskRegion, rasterize_source_alpha_mask, source_canvas_bounds, source_opaque_core,
 };
 use super::replay_state::{FrameArea, GpuReplaySession, fills_area, internal};
 use crate::error::{DesignError, DesignResult};
-use crate::ir::{BlendMode, ColorRgba, MaskKind, Transform2D};
-use crate::raster::display_list::{BgBlurSpec, DisplayList, EffectSource, PathFillRule, PathId};
+use crate::ir::{BlendMode, BooleanOp, CapabilityDiagnostic, ColorRgba, MaskKind, Transform2D};
+use crate::raster::display_list::{
+    BgBlurSpec, BooleanExpr, DisplayList, EffectSource, PathFillRule, PathId,
+};
 use crate::raster::effects::{clamp_effect_sigma, scaled_effect_i64};
 use crate::raster::halo::{BACKDROP_FILL_DOUBLINGS, BACKDROP_FILL_RADIUS};
+use crate::raster::push_diagnostic_dedup_into;
 
 const MAX_EFFECT_OFFSET_PX: i64 = 1_000_000;
+/// Each further shape of a union takes a clip more and is cut by all clips before it.
+const MAX_CLIPPED_LEAVES: usize = 4;
 /// Flag of `fs_mask_extract`.
 const EXTRACT_LUMINANCE: u32 = 1;
 /// Flags of `fs_shadow_tint_knockout`.
@@ -540,11 +547,9 @@ fn fill_backdrop(
 }
 
 /// Blur sigma, spread and offset of a shadow in pixels; Booleans move by whole pixels, as on the CPU.
-fn shadow_pixels(
-    session: &GpuReplaySession<'_>,
-    shadow: &Shadow,
-) -> DesignResult<(f32, i64, [f64; 2])> {
-    let (scale, [width, height]) = (session.eff_scale, session.current_frame()?.size);
+fn shadow_pixels(session: &GpuReplaySession<'_>, shadow: &Shadow) -> (f32, i64, [f64; 2]) {
+    // Not the frame's size, because a cropped layer may be smaller than the spread.
+    let (scale, [width, height]) = (session.eff_scale, session.target_size);
     let sigma = clamp_effect_sigma(shadow.radius, scale);
     let spread = shadow.source.kernel_spread(shadow.spread);
     let spread = scaled_effect_i64(spread, scale, i64::from(width.max(height)));
@@ -556,7 +561,7 @@ fn shadow_pixels(
         }
         EffectSource::Path { .. } | EffectSource::SpreadPath { .. } => 0.0,
     });
-    Ok((sigma, spread, offset))
+    (sigma, spread, offset)
 }
 
 fn source_mask(
@@ -583,7 +588,7 @@ pub fn draw_drop_shadow(
     show_behind_node: bool,
 ) -> DesignResult<()> {
     let (cast, own) = shadow.source.cast_and_own();
-    let (sigma, spread, offset) = shadow_pixels(session, &shadow)?;
+    let (sigma, spread, offset) = shadow_pixels(session, &shadow);
     let Some(bounds) = source_canvas_bounds(session, draw, dl, &cast)? else {
         return Ok(());
     };
@@ -613,10 +618,13 @@ pub fn draw_drop_shadow(
         source_mask(session, draw, dl, &own, region, [0.0; 2])?
     };
     let shape = shape.map(|shape| (shape, SHADOW_KNOCK_OUT_SHAPE));
-    composite_shadow(session, &shadow, region, &coverage, shape)
+    let tinted = tint_shadow(session, shadow.color, region, (&coverage, region), shape)?;
+    composite_image(session, &tinted, region.origin(), 1.0, shadow.blend_mode)
 }
 
 /// Same contract as [`draw_drop_shadow`].
+///
+/// A sample inside an outline holds the content alone, so outlines clip their shadow per sample; scaling it by pixel coverage would let the content show through at the edges. Other Booleans are themselves filled by pixel coverage, where scaling the shadow gives the same.
 pub fn draw_inner_shadow(
     session: &mut GpuReplaySession<'_>,
     draw: &mut DrawState,
@@ -624,29 +632,194 @@ pub fn draw_inner_shadow(
     shadow: Shadow,
 ) -> DesignResult<()> {
     let (cast, own) = shadow.source.cast_and_own();
-    let (sigma, spread, offset) = shadow_pixels(session, &shadow)?;
+    let kernel = shadow_pixels(session, &shadow);
     let Some(bounds) = source_canvas_bounds(session, draw, dl, &own)? else {
         return Ok(());
     };
     let size = session.current_frame()?.size;
-    let Some(region) = inner_shadow_region(&own, bounds, size) else {
+    let Some(region) = Region::around(bounds, [0.0; 2], 0, size) else {
         return Ok(());
     };
+    let Some(visible) = session.visible_area(region.min, region.max)? else {
+        return Ok(());
+    };
+    let region = Region::full(size).part(visible);
+    let outlines = sample_outlines(session, dl, &own)?;
+    let (sigma, spread, offset) = kernel;
     let parts = if sigma <= MIN_SIGMA && spread == 0 {
         hard_inner_shadow_parts(session, dl, &cast, region, offset)?
     } else {
         vec![region]
     };
     for region in parts {
-        let Some(shape) = source_mask(session, draw, dl, &own, region, [0.0; 2])? else {
+        let (coverage, work) = inner_shadow_coverage(session, draw, dl, &cast, region, kernel)?;
+        let coverage = (&coverage, work);
+        if let Some(outlines) = &outlines {
+            let tinted = tint_shadow(session, shadow.color, region, coverage, None)?;
+            composite_inside(session, &tinted, region, shadow.blend_mode, outlines)?;
+            continue;
+        }
+        let Some(shape) = source_mask(session, draw, dl, &own, work, [0.0; 2])? else {
             continue;
         };
-        let moved = source_mask(session, draw, dl, &cast, region, offset)?;
-        let outside = inverted_mask(session, region.size(), moved)?;
-        let hard = spread_mask(session, outside, spread as i32)?;
-        let coverage = run_exact_or_pyramid_blur(session, hard, sigma)?;
         let shape = Some((shape, SHADOW_KEEP_INSIDE_SHAPE));
-        composite_shadow(session, &shadow, region, &coverage, shape)?;
+        let tinted = tint_shadow(session, shadow.color, region, coverage, shape)?;
+        composite_image(session, &tinted, region.origin(), 1.0, shadow.blend_mode)?;
+    }
+    Ok(())
+}
+
+/// Blurred coverage around the spread hole `cast`, right in `own`, and the region it lies over; `own` may still stick out of the shape.
+fn inner_shadow_coverage(
+    session: &mut GpuReplaySession<'_>,
+    draw: &mut DrawState,
+    dl: &DisplayList,
+    cast: &EffectSource,
+    own: Region,
+    (sigma, spread, offset): (f32, i64, [f64; 2]),
+) -> DesignResult<(PooledTexture, Region)> {
+    let bounds = source_canvas_bounds(session, draw, dl, cast)?;
+    let hole = bounds.map(|bounds| Region::moved(bounds, offset));
+    let reach = if sigma <= MIN_SIGMA {
+        0
+    } else {
+        i64::from(blur_reach(sigma)) + 1
+    };
+    let work = inner_shadow_region(own, hole, reach, spread);
+    let work = cut_to_texture_limit(session, work, own);
+    let hole = hole.filter(|hole| hole.intersect(work).is_some());
+    let mask = match hole {
+        Some(_) => source_mask(session, draw, dl, cast, work, offset)?,
+        None => None,
+    };
+    let (Some(hole), Some(mask)) = (hole, mask) else {
+        // Shadow everywhere, which neither spread nor blur changes.
+        return Ok((inverted_mask(session, own.size(), None, None)?, own));
+    };
+    // A core is known to stay opaque only when the hole grows.
+    let core = if spread < 0 {
+        let area = MaskRegion {
+            origin: work.origin(),
+            size: work.size(),
+        };
+        source_opaque_core(session, dl, cast, area, offset.map(|v| v as f32))?
+    } else {
+        None
+    };
+    let hole = HoleSpread {
+        work,
+        hole,
+        grow: (-spread).max(0),
+        core,
+    };
+    // Spreading the hole the other way equals spreading its inverse, but needs only the pixels near it.
+    let areas = |axis, reached| hole.areas(axis, reached);
+    let mask = spread_mask_in(session, mask, -(spread as i32), areas)?;
+    let hard = inverted_mask(session, work.size(), Some(mask), hole.opaque())?;
+    let around = FrameArea::full(work.size()).around(own.within(work));
+    let unseen = around
+        .into_iter()
+        .max_by_key(|band| texel_count(band.size()));
+    Ok((blur_around(session, hard, sigma, unseen)?, work))
+}
+
+/// `work`, cut back to `own` along each axis on which no texture is long enough, and then reported.
+fn cut_to_texture_limit(session: &mut GpuReplaySession<'_>, work: Region, own: Region) -> Region {
+    let (max, size) = (session.ctx.limits.max_texture_dimension_2d, work.size());
+    let mut cut = work;
+    for (axis, side) in size.into_iter().enumerate() {
+        if side > max {
+            (cut.min[axis], cut.max[axis]) = (own.min[axis], own.max[axis]);
+        }
+    }
+    if cut != work {
+        let ([width, height], [cut_width, cut_height]) = (size, cut.size());
+        let diagnostic = CapabilityDiagnostic {
+            code: "InnerShadowRegionClipped".to_owned(),
+            node_id: None,
+            message: format!(
+                "inner shadow needs a {width}x{height}px work area, over the GPU limit of {max}px per side; computed within {cut_width}x{cut_height}px, so its edges may be wrong"
+            ),
+        };
+        push_diagnostic_dedup_into(session.diagnostics, diagnostic);
+    }
+    cut
+}
+
+/// Outlines that together cover `own` in the current frame; `None` for a Boolean that only a mask can describe.
+fn sample_outlines(
+    session: &mut GpuReplaySession<'_>,
+    dl: &DisplayList,
+    own: &EffectSource,
+) -> DesignResult<Option<Vec<Arc<FlattenedPath>>>> {
+    let outlines = match *own {
+        EffectSource::Path {
+            path,
+            fill_rule,
+            transform,
+        }
+        | EffectSource::SpreadPath {
+            path,
+            fill_rule,
+            transform,
+            ..
+        } => Some(vec![(path, fill_rule, transform)]),
+        EffectSource::Boolean(id) => union_leaves(boolean_expr(dl, id)?),
+    };
+    let Some(outlines) = outlines else {
+        return Ok(None);
+    };
+    let mut flats = Vec::with_capacity(outlines.len());
+    for (path, rule, transform) in outlines {
+        let canvas_ts = session.canvas_ts(transform)?;
+        let flat = session.flatten(path_data(dl, path)?, rule, &canvas_ts)?;
+        if !flat.is_empty() {
+            flats.push(Arc::new(flat));
+        }
+    }
+    Ok(Some(flats))
+}
+
+/// Shapes of a small union without nested operations, as the silhouettes of content are.
+fn union_leaves(expr: &BooleanExpr) -> Option<Vec<(PathId, PathFillRule, Transform2D)>> {
+    let BooleanExpr::Combine {
+        op: BooleanOp::Union,
+        children,
+    } = expr
+    else {
+        return None;
+    };
+    if children.len() > MAX_CLIPPED_LEAVES {
+        return None;
+    }
+    let leaves = children.iter().map(|child| match child {
+        BooleanExpr::Leaf {
+            path,
+            fill_rule,
+            transform,
+        } => Some((*path, *fill_rule, *transform)),
+        BooleanExpr::Combine { .. } => None,
+    });
+    leaves.collect()
+}
+
+/// Composites the `image` of `region` once into every sample that some of `outlines` cover, under the active clips.
+fn composite_inside(
+    session: &mut GpuReplaySession<'_>,
+    image: &PooledTexture,
+    region: Region,
+    blend_mode: BlendMode,
+    outlines: &[Arc<FlattenedPath>],
+) -> DesignResult<()> {
+    for (index, outline) in outlines.iter().enumerate() {
+        session.push_clip(Arc::clone(outline), false)?;
+        for earlier in &outlines[..index] {
+            session.push_clip(Arc::clone(earlier), true)?;
+        }
+        composite_image(session, image, region.origin(), 1.0, blend_mode)?;
+        for _ in 0..=index {
+            session.pop_clip()?;
+        }
     }
     Ok(())
 }
@@ -676,27 +849,28 @@ fn hard_inner_shadow_parts(
     Ok(parts.into_iter().map(|part| region.part(part)).collect())
 }
 
-/// Tints `coverage` of `region`, combined with the unmoved shape as its flag says, and composites it.
-fn composite_shadow(
+/// Pixels of `region` tinted by the coverage over its `grid`, combined with the unmoved shape on the same grid as its flag says.
+fn tint_shadow(
     session: &mut GpuReplaySession<'_>,
-    shadow: &Shadow,
+    color: ColorRgba,
     region: Region,
-    coverage: &PooledTexture,
+    (coverage, grid): (&PooledTexture, Region),
     shape: Option<(PooledTexture, u32)>,
-) -> DesignResult<()> {
+) -> DesignResult<PooledTexture> {
     let (pipeline, size) = (
         &session.pipes.shadow_tint_knockout_replace_1x,
         region.size(),
     );
-    let ColorRgba { r, g, b, a } = shadow.color;
+    let ColorRgba { r, g, b, a } = color;
+    let offset = [0, 1].map(|axis: usize| (grid.min[axis] - region.min[axis]) as i32);
+    let mode = COMPOSITE_MODE_SHADOW_TINT_KNOCKOUT;
     let uniform = CompositeUniform {
         color: [r, g, b, a],
         flags: shape.as_ref().map_or(0, |(_, flags)| *flags),
-        ..region_uniform(COMPOSITE_MODE_SHADOW_TINT_KNOCKOUT, [0; 2], size, size)
+        ..region_uniform(mode, offset, grid.size(), size)
     };
     let shape_view = shape.as_ref().map(|(shape, _)| view_of(shape));
     let coverage = view_of(coverage);
     let textures = [Some(&coverage), shape_view.as_ref(), None];
-    let tinted = composite_pass(session, pipeline, RGBA8, size, uniform, textures)?;
-    composite_image(session, &tinted, region.origin(), 1.0, shadow.blend_mode)
+    composite_pass(session, pipeline, RGBA8, size, uniform, textures)
 }

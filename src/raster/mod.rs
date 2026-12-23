@@ -46,7 +46,7 @@ use crate::ir::{
     AkDesignDocument, BlendMode, CapabilityDiagnostic, ColorRgba, NodeId, NodeRecord, OccurrenceId,
     PageMeta, Paint, PaintKind, PositionedGlyph, PreparedRenderData, ResolvedView, RgbaImage,
     ShapedGlyphRun, ShapedText, TextData, TextPaintSource, TextStyle, Transform2D, VariableValue,
-    node_text_paint_source,
+    is_unfilled_stored_text, node_text_paint_source,
 };
 use crate::layout::resolve_root_occurrence;
 use crate::limits::{DesignLimits, ReservationHandle};
@@ -527,7 +527,7 @@ pub(crate) fn estimate_shaped_text_bytes(shaped: &ShapedText) -> usize {
 /// Paint every raster and SVG text path applies to glyphs without their own span colour.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum TextPaintPlan<'n> {
-    /// Fills exist but none is visible; the node paint draws nothing.
+    /// No fill is visible, or a stored text states none; the node paint draws nothing.
     Hidden,
     /// Colour with the paint opacity already multiplied in.
     Solid(ColorRgba),
@@ -550,6 +550,9 @@ pub(crate) fn plan_text_paint<'n>(
         TextPaintSource::FillToken(token) | TextPaintSource::ColorToken(token) => {
             let color = text_token_color(doc, resolved, token).unwrap_or_default();
             return TextPaintPlan::Solid(color);
+        }
+        TextPaintSource::DefaultBlack if is_unfilled_stored_text(doc, node) => {
+            return TextPaintPlan::Hidden;
         }
         TextPaintSource::StyleRef(_) | TextPaintSource::DefaultBlack => {
             return TextPaintPlan::Solid(ColorRgba::default());

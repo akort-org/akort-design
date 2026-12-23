@@ -42,7 +42,7 @@ const STYLE_FIELDS: &[&str] = &[
     "inheritGridStyleID",
 ];
 
-/// The types that are drawn from size, radii and arc; their stored outlines serve only for dashes.
+/// The types that are drawn from size, radii and arc; the outlines in their own record serve only for dashes.
 ///
 /// Every other type keeps its outlines, also one this list merely misses.
 const PLAIN_SHAPES: [&str; 9] = [
@@ -73,7 +73,9 @@ enum Role {
     Style,
     /// Followed, but its paints are not those of the node.
     Unbound,
-    /// `derivedSymbolData`: like [`Self::Unbound`], and no outline in it is ever drawn.
+    /// `derivedSymbolData`: like [`Self::Unbound`], and no fill outline in it is ever drawn.
+    ///
+    /// Its stroke outlines are drawn where the layer is dashed, which only another record states, so all are kept.
     Derived,
     FillGeometry,
     StrokeGeometry,
@@ -470,8 +472,7 @@ impl<'i, 's> RefWalker<'_, 'i, 's> {
     ) -> DesignResult<()> {
         let index = self.index;
         let (is_own, first_blob) = (context.top, self.blob_refs.len());
-        let is_outline = matches!(plan.role, Role::FillGeometry | Role::StrokeGeometry);
-        if is_outline && context.derived {
+        if context.derived && plan.role == Role::FillGeometry {
             return skip_field(index, field, r, depth);
         }
         let context = context.enter(plan.role);
@@ -627,7 +628,7 @@ impl SkeletonBuilder<'_> {
         }
         let binds = walker.binds;
         let (fills, strokes) = (walker.fill_outlines, walker.stroke_outlines);
-        // The type may follow the outlines in the record, so they are taken out again only here.
+        // The type may follow the record's own outlines, so they are taken out again only here.
         if head.node_type.is_some() && plan.plain_shapes.contains(&head.node_type) {
             let strokes = if head.has_dashes { 0..0 } else { strokes };
             let (first, last) = if fills.start <= strokes.start {

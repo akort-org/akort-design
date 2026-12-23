@@ -15,7 +15,7 @@ use crate::raster::{
     fill_rule_from_str, is_active_sibling_mask, resolve_fill_rule, resolve_occurrence_box,
 };
 
-use super::record_boolean::record_boolean_operation;
+use super::record_boolean::{record_boolean_expr, record_boolean_operation};
 use super::record_ctx::RecordContext;
 use super::record_icons::record_icon_node;
 use super::record_pattern::try_record_pattern_fill;
@@ -23,12 +23,26 @@ use super::record_silhouette::record_silhouette;
 use super::record_strokes::{PreparedNodeStrokes, emit_node_strokes, prepare_node_strokes};
 use super::record_text::record_text_node;
 use super::{
-    BgBlurSpec, EffectSource, PaintCmd, PathData, PathFillRule, PathId,
+    BgBlurSpec, EffectSource, PaintCmd, PathData, PathFillRule, PathId, ResolvedPaint,
     inset_fill_path_for_opaque_inside_stroke,
 };
 
 /// A longer spread grows coverage by a square; its corners lie far outside of any canvas.
 const MAX_SPREAD_OUTLINE: f32 = 10_000.0;
+
+/// Diagnostics of the outline masks on groups, as code and message; the SVG export emits them too.
+pub(crate) const EMPTY_OUTLINE_MASK: (&str, &str) = (
+    "EmptyOutlineMask",
+    "no layer in this mask group has an outline, so everything it masks is hidden",
+);
+pub(crate) const MISSING_MASK_OUTLINE: (&str, &str) = (
+    "MissingMaskOutline",
+    "this layer has no supported outline and is left out of its outline mask group",
+);
+pub(crate) const NESTED_OUTLINE_MASK: (&str, &str) = (
+    "NestedOutlineMaskApproximated",
+    "this mask inside an outline mask group adds its outline instead of masking its siblings",
+);
 
 #[derive(Debug, Clone, Copy)]
 struct NodeFrame {
@@ -160,7 +174,17 @@ pub(crate) fn record_children_with_masks(
         }
 
         let kind = child.node.mask_kind.unwrap_or(MaskKind::Alpha);
-        if kind == MaskKind::Vector {
+        if kind == MaskKind::Vector && child.node.kind == NodeKind::Group {
+            // The union of several outlines is no single path, so it is drawn as an opaque alpha mask.
+            ctx.builder.push_cmd(PaintCmd::PushMaskGroup {
+                kind: MaskKind::Alpha,
+                vector_mask: None,
+            })?;
+            if !record_mask_outline(ctx, &child, parent_world_ts, parent_origin)? {
+                let (code, message) = EMPTY_OUTLINE_MASK;
+                ctx.emit_diag(code, child.node.id.as_str(), message.to_owned())?;
+            }
+        } else if kind == MaskKind::Vector {
             let mask = record_vector_mask(ctx, &child, parent_world_ts, parent_origin)?;
             ctx.builder.push_cmd(PaintCmd::PushMaskGroup {
                 kind,
@@ -202,16 +226,16 @@ pub(crate) fn record_children_with_masks(
     Ok(())
 }
 
-fn record_vector_mask(
-    ctx: &mut RecordContext<'_>,
-    mask: &ResolvedOccurrence<'_>,
+fn mask_frame(
+    ctx: &RecordContext<'_>,
+    occ: &ResolvedOccurrence<'_>,
     parent_world_ts: Transform2D,
     parent_origin: Option<(f32, f32)>,
-) -> DesignResult<(PathId, PathFillRule, Transform2D)> {
-    let node = mask.node.as_ref();
-    let (x, y, w, h) = resolve_occurrence_box(ctx.resolved, &mask.occ_id, node, parent_origin);
+) -> NodeFrame {
+    let node = occ.node.as_ref();
+    let (x, y, w, h) = resolve_occurrence_box(ctx.resolved, &occ.occ_id, node, parent_origin);
     let world_ts = ctx.resolve_occurrence_scene_transform(
-        &mask.occ_id,
+        &occ.occ_id,
         node,
         parent_world_ts,
         parent_origin,
@@ -221,7 +245,83 @@ fn record_vector_mask(
         w,
         h,
     );
-    let mut shape = ShapePath::build(ctx, node, w, h)?;
+    NodeFrame {
+        world_ts,
+        abs_origin: (x, y),
+        w,
+        h,
+    }
+}
+
+/// Fills the outline of the node, or those of all children of a group; false if there is none.
+fn record_mask_outline(
+    ctx: &mut RecordContext<'_>,
+    occ: &ResolvedOccurrence<'_>,
+    parent_world_ts: Transform2D,
+    parent_origin: Option<(f32, f32)>,
+) -> DesignResult<bool> {
+    let node = occ.node.as_ref();
+    let frame = mask_frame(ctx, occ, parent_world_ts, parent_origin);
+    let NodeFrame { world_ts, w, h, .. } = frame;
+    if node.kind == NodeKind::Group {
+        let (doc, resolved) = (ctx.doc, ctx.resolved);
+        let mut has_outline = false;
+        for (child_occ, child_src) in &occ.children {
+            let child = resolve_occurrence(doc, resolved, child_occ, child_src);
+            let Some(child) = child.filter(|c| c.node.visible) else {
+                continue;
+            };
+            if child.node.is_mask {
+                let (code, message) = NESTED_OUTLINE_MASK;
+                ctx.emit_diag(code, child.node.id.as_str(), message.to_owned())?;
+            }
+            has_outline |= record_mask_outline(ctx, &child, world_ts, Some(frame.abs_origin))?;
+        }
+        return Ok(has_outline);
+    }
+    let paint = ResolvedPaint::Solid(crate::ir::ColorRgba::new(1.0, 1.0, 1.0, 1.0));
+    let (transform, node_size) = (world_ts, [w, h]);
+    let (blend_mode, opacity) = (BlendMode::Normal, 1.0);
+    let cmd = if node.kind == NodeKind::BooleanOperation {
+        record_boolean_expr(ctx, node, &occ.children, world_ts, frame.abs_origin)?.map(|bool_id| {
+            PaintCmd::FillBoolean {
+                bool_id,
+                transform,
+                node_size,
+                paint,
+                blend_mode,
+                opacity,
+            }
+        })
+    } else {
+        let outline = ShapePath::build(ctx, node, w, h)?.recorded(ctx)?;
+        outline.map(|(path, fill_rule)| PaintCmd::FillPath {
+            path,
+            fill_rule,
+            transform,
+            node_size,
+            paint,
+            blend_mode,
+            opacity,
+        })
+    };
+    let Some(cmd) = cmd else {
+        let (code, message) = MISSING_MASK_OUTLINE;
+        ctx.emit_diag(code, node.id.as_str(), message.to_owned())?;
+        return Ok(false);
+    };
+    ctx.builder.push_cmd(cmd)?;
+    Ok(true)
+}
+
+fn record_vector_mask(
+    ctx: &mut RecordContext<'_>,
+    mask: &ResolvedOccurrence<'_>,
+    parent_world_ts: Transform2D,
+    parent_origin: Option<(f32, f32)>,
+) -> DesignResult<(PathId, PathFillRule, Transform2D)> {
+    let NodeFrame { world_ts, w, h, .. } = mask_frame(ctx, mask, parent_world_ts, parent_origin);
+    let mut shape = ShapePath::build(ctx, mask.node.as_ref(), w, h)?;
     let (path, fill_rule) = match shape.recorded(ctx)? {
         Some(recorded) => recorded,
         // A mask without geometry has zero coverage, so the masked siblings stay hidden.

@@ -13,7 +13,8 @@ use super::halo::compute_supersample_halo_pad;
 use super::surface::{alloc_budgeted_pixmap, compute_surface_size, finalize_raster_output};
 use super::{RasterOptions, RasterOutput, Rasterizer, paint, push_diagnostic_dedup_into};
 
-const SS_BAND_CAP_BYTES: usize = 6 * 1024 * 1024;
+const SS_BASE_BAND_CAP_BYTES: usize = 6 * 1024 * 1024;
+const SS_MIN_BAND_CAP_BYTES: usize = 256 * 1024;
 const SS_MIN_BAND_H: u32 = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,11 +66,12 @@ pub(super) fn plan_banded_supersample(
         .saturating_mul(px_h as usize)
         .saturating_mul(4);
     let min_band_bytes = row_bytes.saturating_mul(min_ss_h as usize);
-    let proportional_cap = (canvas_bytes / 2)
-        .max(min_band_bytes.saturating_mul(2))
-        .max(256 * 1024);
     let available = budget.remaining_bytes() / 2;
-    let cap = SS_BAND_CAP_BYTES.min(proportional_cap).min(available);
+    // Twice the minimum band keeps a large halo from redrawing most rows many times over.
+    let cap = (canvas_bytes / 2)
+        .clamp(SS_MIN_BAND_CAP_BYTES, SS_BASE_BAND_CAP_BYTES)
+        .max(min_band_bytes.saturating_mul(2))
+        .min(available);
     let max_ss_h = (cap / row_bytes)
         .min((MAX_RENDER_PIXELS / u64::from(ss_w)) as usize)
         .min(MAX_RENDER_EDGE as usize) as u32;

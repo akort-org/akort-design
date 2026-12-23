@@ -1,6 +1,7 @@
 pub(crate) mod corner_radii;
 pub(crate) mod cpu;
 pub mod display_list;
+pub mod exact;
 #[cfg(feature = "gpu")]
 pub mod gpu;
 pub mod paint;

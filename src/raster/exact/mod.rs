@@ -1,0 +1,12 @@
+mod resolve;
+mod store;
+
+pub use crate::ir::backend::FigmaRounding;
+pub use resolve::{
+    PASS_BLEND_STEPS, PASS_COUNT, PASS_SUM_COUNT, PassBlendStep, SAMPLE_OFFSETS_SIXTEENTHS,
+    blend_pass, blend_passes, pass_store, pass_store_table, unpremultiply, unpremultiply_table,
+};
+pub use store::{fade, over, store};
+
+#[cfg(test)]
+mod tests;

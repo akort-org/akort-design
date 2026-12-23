@@ -90,6 +90,14 @@ impl FromStr for ResolvedRenderBackend {
     }
 }
 
+/// Whose rounding to reproduce: Figma's Export button or a plugin's `exportAsync`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum FigmaRounding {
+    #[default]
+    Export,
+    Plugin,
+}
+
 pub fn gpu_fallback_diag(reason: &str) -> CapabilityDiagnostic {
     CapabilityDiagnostic {
         code: "GpuFallbackToCpu".to_owned(),

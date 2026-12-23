@@ -1,0 +1,40 @@
+pub(super) const STORE_LEVELS: u32 = 4096;
+
+pub(super) const fn store_level(level: u32) -> u8 {
+    let level = if level > STORE_LEVELS {
+        STORE_LEVELS
+    } else {
+        level
+    };
+    ((level * 255 + 2047) >> 12) as u8
+}
+
+/// S1: the byte an RGBA8 target keeps for a shader value.
+pub fn store(value: f32) -> u8 {
+    let level = value * STORE_LEVELS as f32;
+    store_level(level.clamp(0.0, STORE_LEVELS as f32) as u32)
+}
+
+/// S2: a stored premultiplied source over a premultiplied destination.
+pub fn over(source: [u8; 4], destination: [u8; 4]) -> [u8; 4] {
+    let transparency = 255 - u32::from(source[3]);
+    std::array::from_fn(|channel| {
+        let backdrop = (2 * u32::from(destination[channel]) * transparency + 255) / 510;
+        saturate(u32::from(source[channel]) + backdrop)
+    })
+}
+
+/// S6: a premultiplied layer faded over its backdrop by a stored opacity.
+pub fn fade(layer: [u8; 4], destination: [u8; 4], opacity: u8) -> [u8; 4] {
+    let opacity = u32::from(opacity);
+    let transparency = 65_025 - opacity * u32::from(layer[3]);
+    std::array::from_fn(|channel| {
+        let sum = 255 * u32::from(layer[channel]) * opacity
+            + u32::from(destination[channel]) * transparency;
+        saturate((2 * sum + 65_025) / 130_050)
+    })
+}
+
+fn saturate(value: u32) -> u8 {
+    value.min(255) as u8
+}

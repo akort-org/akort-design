@@ -1,0 +1,287 @@
+use super::*;
+
+const MODES: [FigmaRounding; 2] = [FigmaRounding::Export, FigmaRounding::Plugin];
+const HALF_ONE_BITS: u32 = 0x3C00;
+const HALF_SCALE: u128 = 1 << 24;
+
+type Rational = (u128, u128);
+
+fn half_in_subnormal_units(bits: u32) -> u128 {
+    let (exponent, mantissa) = (bits >> 10, u128::from(bits & 0x3FF));
+    match exponent {
+        0 => mantissa,
+        _ => (1024 + mantissa) << (exponent - 1),
+    }
+}
+
+/// Searches every half float up to 1 for the nearest one, ties to the even pattern.
+fn searched_half((numerator, denominator): Rational) -> Rational {
+    let target = numerator * HALF_SCALE;
+    let (mut low, mut high) = (0, HALF_ONE_BITS);
+    while high - low > 1 {
+        let middle = u32::midpoint(low, high);
+        if half_in_subnormal_units(middle) * denominator <= target {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    let below = target.abs_diff(half_in_subnormal_units(low) * denominator);
+    let above = target.abs_diff(half_in_subnormal_units(high) * denominator);
+    let take_high = above < below || (above == below && high.is_multiple_of(2));
+    let nearest = if take_high { high } else { low };
+    (half_in_subnormal_units(nearest), HALF_SCALE)
+}
+
+/// Rounds a positive rational below 2^24 to 24 significant bits, ties to even.
+fn rational_f32((numerator, denominator): Rational) -> Rational {
+    let mut shift = 0;
+    while (numerator << shift) < (denominator << 23) {
+        shift += 1;
+    }
+    let (floor, rest) = (
+        (numerator << shift) / denominator,
+        (numerator << shift) % denominator,
+    );
+    let up = match (2 * rest).cmp(&denominator) {
+        std::cmp::Ordering::Less => 0,
+        std::cmp::Ordering::Equal => floor % 2,
+        std::cmp::Ordering::Greater => 1,
+    };
+    (floor + up, 1 << shift)
+}
+
+fn rational_lin(value: Rational, mode: FigmaRounding) -> Rational {
+    match mode {
+        FigmaRounding::Export => searched_half(value),
+        FigmaRounding::Plugin => value,
+    }
+}
+
+/// Nearest byte of floor(value * 4096) / 4096, exact halves down.
+fn rational_store((numerator, denominator): Rational) -> u8 {
+    let level = (numerator * 4096 / denominator).min(4096);
+    let twice_error = |byte: u8| (level * 255).abs_diff(u128::from(byte) * 4096);
+    (0..=255).min_by_key(|&byte| twice_error(byte)).unwrap()
+}
+
+fn is_nearest(rounded: u32, numerator: u32, denominator: u32) -> bool {
+    2 * (rounded * denominator).abs_diff(numerator) < denominator
+}
+
+fn reference_unpremultiply(colour: u8, alpha: u8, mode: FigmaRounding) -> u8 {
+    match (colour, alpha) {
+        (_, 255) => return colour,
+        (0, _) | (_, 0) => return 0,
+        _ => {}
+    }
+    let unit = |byte: u8| rational_f32(rational_lin((u128::from(byte), 255), mode));
+    let (colour, alpha) = (unit(colour), unit(alpha));
+    let inverse = rational_f32((alpha.1, alpha.0));
+    rational_store(rational_f32((colour.0 * inverse.0, colour.1 * inverse.1)))
+}
+
+#[test]
+fn store_matches_the_rational_rule_at_every_level_boundary() {
+    for level in 0..=4096_u16 {
+        let value = f32::from(level) / 4096.0;
+        assert_eq!(store(value), rational_store((level.into(), 4096)));
+        if level > 0 {
+            assert_eq!(
+                store(value.next_down()),
+                rational_store((u128::from(level) - 1, 4096)),
+                "below level {level}"
+            );
+        }
+    }
+}
+
+#[test]
+fn store_clamps_and_keeps_every_byte() {
+    for (value, expected) in [
+        (-1.0, 0),
+        (f32::NEG_INFINITY, 0),
+        (1.0 + 1.0 / 65_536.0, 255),
+        (7.0, 255),
+        (f32::INFINITY, 255),
+    ] {
+        assert_eq!(store(value), expected, "{value}");
+    }
+    for byte in 0..=255 {
+        assert_eq!(store(f32::from(byte) / 255.0), byte);
+    }
+}
+
+#[test]
+fn over_matches_the_rational_rule_for_every_destination_and_alpha() {
+    for destination in 0..=255 {
+        for alpha in 0..=255 {
+            let colours = [0, alpha / 2, 255];
+            let source = [colours[0], colours[1], colours[2], alpha];
+            let out = over(source, [destination; 4]);
+            let numerator = u32::from(destination) * (255 - u32::from(alpha));
+            let backdrop = (0..=255)
+                .find(|&byte| is_nearest(byte, numerator, 255))
+                .unwrap();
+            for channel in 0..4 {
+                let expected = (u32::from(source[channel]) + backdrop).min(255);
+                assert_eq!(
+                    u32::from(out[channel]),
+                    expected,
+                    "d {destination} a {alpha} channel {channel}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn fade_matches_the_rational_rule() {
+    const BYTES: [u8; 17] = [
+        0, 1, 2, 3, 31, 64, 77, 85, 126, 127, 128, 129, 191, 200, 253, 254, 255,
+    ];
+    for opacity in 0..=255 {
+        for alpha in BYTES {
+            for layer in BYTES {
+                for destination in BYTES {
+                    let numerator = 255 * u32::from(layer) * u32::from(opacity)
+                        + u32::from(destination) * (65_025 - u32::from(opacity) * u32::from(alpha));
+                    let [out, _, _, _] =
+                        fade([layer, 0, 0, alpha], [destination, 0, 0, 0], opacity);
+                    let clamped = out == 255 && numerator > 255 * 65_025;
+                    assert!(
+                        clamped || is_nearest(out.into(), numerator, 65_025),
+                        "l {layer} a {alpha} d {destination} opacity {opacity} gave {out}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn pass_store_matches_the_rational_rule_for_every_sum() {
+    for mode in MODES {
+        for (sum, &byte) in pass_store_table(mode).iter().enumerate() {
+            let mean = (sum as u128 * 131_072 + 1020, 1020 * 131_072);
+            let expected = rational_store(rational_lin(mean, mode));
+            assert_eq!(byte, expected, "{mode:?} sum {sum}");
+        }
+    }
+}
+
+#[test]
+fn modes_differ_on_107_pass_sums() {
+    let export = pass_store_table(FigmaRounding::Export);
+    let plugin = pass_store_table(FigmaRounding::Plugin);
+    let differing = export.iter().zip(plugin).filter(|(a, b)| a != b).count();
+    assert_eq!(differing, 107);
+}
+
+#[test]
+fn pass_store_keeps_four_equal_bytes() {
+    for mode in MODES {
+        for byte in 0..=255 {
+            assert_eq!(pass_store([byte; 4], mode), byte, "{mode:?}");
+        }
+    }
+}
+
+#[test]
+fn pass_blend_matches_the_rational_rule_for_every_pair() {
+    for PassBlendStep { weight, .. } in PASS_BLEND_STEPS {
+        for pass in 0..=255 {
+            for accumulated in 0..=255 {
+                let out = blend_pass(pass, accumulated, weight);
+                let numerator = u32::from(pass) * u32::from(weight)
+                    + u32::from(accumulated) * (255 - u32::from(weight));
+                assert!(
+                    is_nearest(out.into(), numerator, 255),
+                    "p {pass} acc {accumulated} q {weight} gave {out}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn passes_blend_in_the_order_3_0_2_1() {
+    for (passes, expected) in [
+        ([255, 0, 0, 0], 64),
+        ([0, 255, 0, 0], 64),
+        ([0, 0, 255, 0], 64),
+        ([0, 0, 0, 255], 64),
+        ([255; 4], 255),
+    ] {
+        assert_eq!(blend_passes(passes), expected, "{passes:?}");
+    }
+    let by_hand = blend_pass(20, blend_pass(200, blend_pass(10, 90, 127), 85), 64);
+    assert_eq!(blend_passes([10, 20, 200, 90]), by_hand);
+}
+
+#[test]
+fn unpremultiply_matches_the_rational_rule_for_every_pair() {
+    for mode in MODES {
+        for alpha in 0..=255 {
+            for colour in 0..=255 {
+                let expected = reference_unpremultiply(colour, alpha, mode);
+                assert_eq!(
+                    unpremultiply([colour, 0, colour, alpha], mode),
+                    [expected, 0, expected, alpha],
+                    "{mode:?} colour {colour} alpha {alpha}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn unpremultiply_handles_the_alpha_ends() {
+    for mode in MODES {
+        assert_eq!(unpremultiply([9, 200, 255, 0], mode), [0; 4]);
+        assert_eq!(unpremultiply([9, 200, 0, 255], mode), [9, 200, 0, 255]);
+    }
+}
+
+#[test]
+fn export_unpremultiply_multiplies_by_the_inverse() {
+    let straight = |mode| unpremultiply([113, 0, 0, 241], mode)[0];
+    // A direct quotient gives 120.
+    assert_eq!(straight(FigmaRounding::Export), 119);
+}
+
+/// Byte of the pixel column cut by a left edge `cut` 1/8 px from the column's left.
+fn edge_column(fill: u8, cut: u8, mode: FigmaRounding) -> u8 {
+    blend_passes(SAMPLE_OFFSETS_SIXTEENTHS.map(|[x, _]| {
+        let texel = |index: u8| {
+            let inside = index * 16 + x >= cut * 4;
+            if inside { fill } else { 0 }
+        };
+        pass_store([texel(0), texel(1), texel(0), texel(1)], mode)
+    }))
+}
+
+#[test]
+fn export_steps_together_give_the_predicted_calibration_row() {
+    for (grey, cut, expected) in [
+        (121, 6, [124, 64]),
+        (123, 1, [123, 223]),
+        (123, 4, [124, 127]),
+        (125, 4, [126, 127]),
+        (54, 3, [54, 159]),
+        (115, 6, [115, 64]),
+        (117, 7, [120, 32]),
+        (119, 7, [120, 32]),
+        (122, 6, [124, 64]),
+        (124, 1, [123, 223]),
+        (126, 4, [126, 127]),
+        (179, 1, [179, 223]),
+        (216, 3, [216, 159]),
+    ] {
+        let mode = FigmaRounding::Export;
+        let colour = edge_column(grey, cut, mode);
+        let alpha = edge_column(255, cut, mode);
+        let [straight, _, _, alpha] = unpremultiply([colour, 0, 0, alpha], mode);
+        assert_eq!([straight, alpha], expected, "grey {grey} cut {cut}/8");
+    }
+}

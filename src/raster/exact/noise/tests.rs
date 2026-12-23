@@ -1,0 +1,68 @@
+use sha2::{Digest, Sha256};
+
+use super::*;
+
+/// SHA-256 of the card's 262,144 values of `n`, little-endian f32 in row order.
+const MEASURED_TILE_SHA256: &str =
+    "d9006c152e2f2bf6cb30e45b4db8e6a1c7c3d13c84882da0efbd2ee14e8d7105";
+
+#[test]
+fn rebuilt_noise_equals_the_measured_tile() {
+    let bytes: Vec<u8> = noise_values()
+        .unwrap()
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    assert_eq!(bytes.len(), 1 << 20);
+    assert_eq!(hex::encode(Sha256::digest(&bytes)), MEASURED_TILE_SHA256);
+}
+
+#[test]
+fn offsets_are_the_noise_scaled_to_one_level() {
+    let tile = NoiseTile::get().unwrap();
+    let noise = noise_values().unwrap();
+    assert_eq!(tile.offsets().len(), noise.len());
+    for (offset, n) in tile.offsets().iter().zip(noise) {
+        assert_eq!(offset.to_bits(), ((2.0 * n - 1.0) / 255.0).to_bits());
+    }
+}
+
+#[test]
+fn coordinates_wrap_at_the_tile_size() {
+    let tile = NoiseTile::get().unwrap();
+    let size = NOISE_TILE_SIZE as u32;
+    for (x, y) in [(0, 0), (1, 0), (0, 1), (511, 3), (200, 511)] {
+        let expected = tile.offsets()[(y * size + x) as usize].to_bits();
+        for (columns, rows) in [(0, 0), (1, 0), (0, 1), (7, 5)] {
+            let offset = tile.at(x + columns * size, y + rows * size);
+            assert_eq!(offset.to_bits(), expected);
+        }
+    }
+    let last = tile.offsets()[tile.offsets().len() - 1].to_bits();
+    assert_eq!(tile.at(u32::MAX, u32::MAX).to_bits(), last);
+    assert_ne!(tile.at(1, 0).to_bits(), tile.at(0, 1).to_bits());
+}
+
+#[test]
+fn phases_are_strictly_ascending() {
+    let phases = distinct_phases(&tile_phases()).unwrap();
+    assert_eq!(phases.len(), PHASE_COUNT);
+    assert!(phases.is_sorted_by(|before, after| before < after));
+}
+
+#[test]
+fn an_unknown_phase_is_an_error() {
+    let mut texels = tile_phases();
+    let phases = distinct_phases(&texels).unwrap();
+    let phase = (0..).find(|phase| !phases.contains(phase)).unwrap();
+    assert_eq!(
+        phase_value(&phases, phase),
+        Err(NoiseError::MissingPhase { phase })
+    );
+    texels.push(phase);
+    let found = PHASE_COUNT + 1;
+    assert_eq!(
+        distinct_phases(&texels),
+        Err(NoiseError::PhaseCount { found })
+    );
+}

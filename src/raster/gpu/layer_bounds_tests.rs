@@ -26,6 +26,8 @@ const INK: ColorRgba = ColorRgba {
     a: 0.8,
 };
 type Hint = Option<[f32; 4]>;
+/// Puts commands into a layer with this blur radius, if it can have one.
+type Wrapper = fn(Option<f32>, Vec<PaintCmd>) -> Vec<PaintCmd>;
 
 const IDENTITY: Transform2D = ts([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
 
@@ -288,6 +290,57 @@ mod pass {
         let quarter_turn = ts([0.0, -1.0, 0.0, 1.0, 0.0, 0.0]);
         let bounds = around(shadow(), quarter_turn, 1.0);
         assert_near(bounds, [78.0, 18.0, 122.0, 72.0]);
+    }
+
+    #[test]
+    fn reach_adds_up_along_what_effects_read() {
+        let glass = || PaintCmd::BackgroundBlur {
+            spec: blur_spec(1, IDENTITY, 4.0),
+            opacity: 1.0,
+        };
+        let reach = |commands: Vec<PaintCmd>| {
+            let dl = scene(commands);
+            let bounds = derive_at(&dl, IDENTITY, 1.0);
+            (0..dl.commands.len())
+                .filter_map(|command| bounds.reach(command))
+                .collect::<Vec<_>>()
+        };
+        let pop_pass = || PaintCmd::PopPassThroughLayer;
+        // Sigma 2 reaches 6 px, and the fill behind glass has sigma 4 and reaches 12 px more.
+        assert_eq!(reach(vec![plain(None), fill(PathId(0)), POP]), [0]);
+        assert_eq!(reach(vec![plain(Some(4.0)), glass(), glass(), POP]), [42]);
+        // Shadows read only their shape: 21 px of offset and 4 of spread, each rounded up, and 6 of blur.
+        let shadow = || drop_shadow(path_source(1), [20.0, -10.0], 4.0, 3.0);
+        assert_eq!(reach(vec![plain(None), shadow(), shadow(), POP]), [31]);
+        // A pass-through layer starts as its parent's pixels, and an isolated one starts empty.
+        let nested = vec![
+            pass_through(None),
+            glass(),
+            pass_through(Some(4.0)),
+            glass(),
+            pop_pass(),
+            pop_pass(),
+        ];
+        assert_eq!(reach(nested), [42, 24]);
+        let nested = vec![
+            pass_through(None),
+            glass(),
+            plain(Some(4.0)),
+            POP,
+            pop_pass(),
+        ];
+        assert_eq!(reach(nested), [18, 6]);
+        let masked = vec![
+            mask(MaskKind::Alpha),
+            shadow(),
+            PaintCmd::BeginMaskContent,
+            glass(),
+            PaintCmd::PopMaskGroup,
+        ];
+        assert_eq!(reach(masked), [49]);
+        let endless = drop_shadow(path_source(1), [f32::INFINITY, 0.0], 0.0, 0.0);
+        assert!(reach(vec![plain(None), endless, POP])[0] >= 200);
+        assert!(reach(vec![plain(None), fill(PathId(0))]).is_empty());
     }
 
     #[test]
@@ -770,6 +823,76 @@ fn derived_bounds_change_no_pixel_of_a_full_canvas_layer() {
                 .enumerate()
                 .any(|(index, pixel)| pixel[3] > 0 && !in_node(index % row, index / row));
             assert!(ink, "{name} draws nothing outside its node");
+        }
+    }
+    ensure_healthy(&rig.ctx).unwrap();
+}
+
+#[test]
+fn layers_cropped_to_a_clip_show_the_pixels_of_whole_ones() {
+    const SIZE: [u32; 2] = [240, 180];
+    /// Half-open pixels that the clip leaves.
+    const SHOWN: [usize; 4] = [96, 66, 141, 105];
+    let Some(mut rig) = Rig::new("layers_cropped_to_a_clip") else {
+        return;
+    };
+    let target = GpuReplayTarget {
+        viewport_ts: ts([PLAIN_SCALE, 0.0, 0.0, 0.0, PLAIN_SCALE, 0.0]),
+        eff_scale: PLAIN_SCALE,
+        target_size: SIZE,
+        background: None,
+    };
+    let wrappers: [Wrapper; 4] = [
+        |blur, content| [vec![plain(blur)], content, vec![POP]].concat(),
+        |blur, content| {
+            let pop = vec![PaintCmd::PopPassThroughLayer];
+            [vec![pass_through(blur)], content, pop].concat()
+        },
+        |_, content| {
+            let source = fill_with(2, TURN, INK, 1.0);
+            let push = vec![mask(MaskKind::Alpha), source, PaintCmd::BeginMaskContent];
+            [push, content, vec![PaintCmd::PopMaskGroup]].concat()
+        },
+        |_, content| {
+            let push = vec![mask(MaskKind::Luminance)];
+            let shown = fill_with(2, TURN, INK, 1.0);
+            let rest = vec![PaintCmd::BeginMaskContent, shown, PaintCmd::PopMaskGroup];
+            [push, content, rest].concat()
+        },
+    ];
+    for (kind, wrap) in wrappers.into_iter().enumerate() {
+        for (name, blur, content) in effect_scenes(None) {
+            let below = fill_with(2, TURN, ColorRgba::new(0.2, 0.5, 0.9, 1.0), 1.0);
+            let layer = wrap(blur, content);
+            let whole = effect_scene([vec![below.clone()], layer.clone()].concat());
+            let [x0, y0, x1, y1] = SHOWN.map(|v| v as f32 / PLAIN_SCALE);
+            let clipped = list(|b| {
+                for path in &whole.paths {
+                    b.push_path(path.clone()).unwrap();
+                }
+                for boolean in &whole.booleans {
+                    b.push_boolean(boolean.clone()).unwrap();
+                }
+                let window = PathId(whole.paths.len() as u32);
+                push_rect(b, [x0, y0, x1 - x0, y1 - y0]);
+                b.push_cmd(below).unwrap();
+                b.push_cmd(clip(window)).unwrap();
+                for cmd in layer {
+                    b.push_cmd(cmd).unwrap();
+                }
+                b.push_cmd(PaintCmd::PopClip).unwrap();
+            });
+            let expected = render(&mut rig, &whole, target);
+            let actual = render(&mut rig, &clipped, target);
+            let pixels = |bytes: &[u8]| -> Vec<[u8; 4]> {
+                let row = SIZE[0] as usize;
+                let rows = SHOWN[1]..SHOWN[3];
+                let shown = rows.flat_map(|y| (SHOWN[0]..SHOWN[2]).map(move |x| y * row + x));
+                shown.map(|at| bytes.as_chunks::<4>().0[at]).collect()
+            };
+            let (expected, actual) = (pixels(&expected), pixels(&actual));
+            assert!(actual == expected, "{name} in wrapper {kind} differs");
+            assert!(expected.iter().any(|pixel| *pixel != expected[0]), "{name}");
         }
     }
     ensure_healthy(&rig.ctx).unwrap();

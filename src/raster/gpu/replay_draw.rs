@@ -287,7 +287,7 @@ fn cover_shape(
         fan = Some(ready);
     }
     let backdrop = if blends {
-        Some(session.copy_backdrop_msaa()?)
+        Some(session.copy_backdrop_msaa(visible)?)
     } else {
         None
     };
@@ -816,12 +816,13 @@ pub fn rasterize_source_alpha_mask(
     }
 }
 
-/// Pixels of `region` that [`rasterize_source_alpha_mask`] fills with 255 for the unmoved `source`, as far as is cheap to know.
+/// Pixels of `region` that [`rasterize_source_alpha_mask`] fills with 255 for `source` moved by `offset`, as far as is cheap to know.
 pub fn source_opaque_core(
     session: &mut GpuReplaySession<'_>,
     dl: &DisplayList,
     source: &EffectSource,
     region: MaskRegion,
+    offset: [f32; 2],
 ) -> DesignResult<Option<FrameArea>> {
     let (EffectSource::Path {
         path,
@@ -839,7 +840,7 @@ pub fn source_opaque_core(
     };
     let path = path_data(dl, path)?;
     let canvas_ts = session.canvas_ts(transform)?;
-    let shift = mask_shift(region, [0.0; 2]);
+    let shift = mask_shift(region, offset);
     opaque_core(session, path, fill_rule, canvas_ts, shift, region.size)
 }
 

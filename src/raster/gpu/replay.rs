@@ -184,6 +184,7 @@ impl<'a, 'd> GpuDisplayListReplayer<'a, 'd> {
                     bounds_hint: bounds_hint.or_else(|| self.derived_bounds.get(idx)),
                     // Like the CPU, which has no derived bounds and so reports what such layers lack.
                     skip_off_canvas: bounds_hint.is_some(),
+                    reach: self.derived_bounds.reach(idx),
                 };
                 if !replay_effects::push_isolated_layer(session, layers, layer)? {
                     return index_after_layer(dl, idx);
@@ -203,6 +204,7 @@ impl<'a, 'd> GpuDisplayListReplayer<'a, 'd> {
                     layer_blur_radius: *layer_blur_radius,
                     max_bg_blur_radius: *max_bg_blur_radius,
                     roi_scene_bounds: *roi_scene_bounds,
+                    reach: self.derived_bounds.reach(idx),
                 };
                 if !replay_effects::push_passthrough_layer(session, layers, layer)? {
                     return index_after_layer(dl, idx);
@@ -218,6 +220,7 @@ impl<'a, 'd> GpuDisplayListReplayer<'a, 'd> {
                 let group = MaskGroup {
                     kind: *kind,
                     vector_mask: *vector_mask,
+                    reach: self.derived_bounds.reach(idx),
                 };
                 replay_effects::push_mask_group(session, draw, layers, dl, group)?;
             }

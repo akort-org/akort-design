@@ -440,10 +440,13 @@ fn gpu_backdrop_winding_and_draw_charges() {
         return;
     };
     let mut session = rig.session();
-    assert_internal(session.copy_backdrop_msaa());
+    let part = area([2, 1, 7, 4]);
+    assert_internal(session.copy_backdrop_msaa(part));
     session.push_target_frame(SIZE, [0, 0], BLACK).unwrap();
-    let backdrop = session.copy_backdrop_msaa().unwrap();
-    assert_eq!(work(&session), (1, 2 * SAMPLES));
+    let backdrop = session.copy_backdrop_msaa(part).unwrap();
+    // One draw that loads each sample of the 5x3 pixels, whatever the size of the frame.
+    let copied = SAMPLES + 4 * 5 * 3;
+    assert_eq!(work(&session), (2, copied));
     assert_eq!(backdrop.key().sample_count, 4);
     let single = session.acquire_high_winding_r16f().unwrap();
     assert_eq!(single.key().format, PoolTextureFormat::R16Float);
@@ -457,12 +460,12 @@ fn gpu_backdrop_winding_and_draw_charges() {
         flatten(&PathData::empty()).unwrap(),
     );
     session.charge_flattened_draw(&empty, 9).unwrap();
-    assert_eq!(work(&session), (1, 2 * SAMPLES));
+    assert_eq!(work(&session), (2, copied));
     session.charge_flattened_draw(&shape, 2).unwrap();
-    let texels = 2 * SAMPLES + shape.estimated_msaa_sample_ops;
-    assert_eq!(work(&session), (4, texels));
+    let texels = copied + shape.estimated_msaa_sample_ops;
+    assert_eq!(work(&session), (5, texels));
     session.charge_post_pass(10, 3, 7).unwrap();
-    assert_eq!(work(&session), (5, texels + 210));
+    assert_eq!(work(&session), (6, texels + 210));
     let oversized = session.charge_post_pass(u32::MAX, u32::MAX, u32::MAX);
     assert!(matches!(oversized, Err(DesignError::LimitExceeded { .. })));
     session.flush_and_wait().unwrap();

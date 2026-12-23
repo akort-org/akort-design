@@ -1,7 +1,8 @@
-//! Scene bounds of isolated layers without a `bounds_hint`: the union of every pixel their commands read or write, so that cropping changes nothing.
+//! How far layer frames may be cropped without changing a visible pixel: to the scene bounds of everything an isolated layer without a `bounds_hint` touches, and to the visible pixels plus the reach of the effects inside any layer.
 
 use std::f64::consts::SQRT_2;
 
+use super::EXACT_BLUR_SIGMA;
 use super::replay_effects::blur_reach;
 use crate::error::DesignResult;
 use crate::ir::{MaskKind, StrokeAlign, StrokeCap, StrokeJoin, Transform2D};
@@ -11,6 +12,7 @@ use crate::raster::display_list::{
     PathVerb, StrokeSpec,
 };
 use crate::raster::effects::{clamp_effect_sigma, scaled_effect_i64};
+use crate::raster::halo::BACKDROP_FILL_RADIUS;
 
 /// Eight f32 rounding errors, relative to the largest term of a mapped coordinate.
 const F32_SLACK: f64 = 1.0 / 2_097_152.0;
@@ -20,6 +22,8 @@ const ARROW_REACH: f64 = 4.0;
 const STROKE_PAD_PX: f64 = 2.0;
 /// Pixels that every isolated layer and blur region keeps around its content besides the blur reach.
 const REGION_PAD_PX: f64 = 2.0;
+/// Pixels by which the box and linear filters of the deepest blur pyramid read beyond its kernel.
+const PYRAMID_SLACK_PX: u32 = 64;
 
 /// Scene-space box of everything some commands touch.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -123,27 +127,58 @@ enum LayerKind {
 #[derive(Debug)]
 struct OpenLayer {
     kind: LayerKind,
-    /// Table entry that receives the layer's bounds.
-    entry: Option<usize>,
+    /// Table entry that receives what is known when the layer closes.
+    entry: usize,
     /// What the layer's own frame shows or reads.
     inside: Extent,
     /// What closing the layer touches in its parent besides the layer itself.
     outside: Extent,
     /// Scene units by which a layer blur spreads and reads around the layer.
     blur: f64,
+    /// Pixels from its frame's edges within which cropping that frame may have changed the content so far.
+    reach: u32,
+    /// Pixels by which closing the layer adds to `reach`.
+    blur_reach: u32,
+    /// Pixels by which the background blurs under the layer add to the parent's `reach`.
+    backdrop_reach: u32,
     clips: usize,
 }
 
 impl OpenLayer {
-    fn new(kind: LayerKind, blur: f64) -> Self {
+    fn new(kind: LayerKind, entry: usize) -> Self {
         Self {
             kind,
-            entry: None,
+            entry,
             inside: Extent::Empty,
             outside: Extent::Empty,
-            blur,
+            blur: 0.0,
+            reach: 0,
+            blur_reach: 0,
+            backdrop_reach: 0,
             clips: 0,
         }
+    }
+}
+
+/// Adds the table entry of the layer that `command` opens; an entry without bounds needs the whole frame.
+fn open_layer(entries: &mut Vec<Entry>, command: usize, kind: LayerKind) -> OpenLayer {
+    entries.push(Entry {
+        command,
+        bounds: None,
+        reach: 0,
+    });
+    OpenLayer::new(kind, entries.len() - 1)
+}
+
+/// Pixels of a scene length in either direction, rounded up twice for effects that round it themselves.
+fn scaled_effect_px(value: f32, eff_scale: f32, max_side: i64) -> u32 {
+    let pixels = (f64::from(value) * f64::from(eff_scale)).abs().ceil() + 1.0;
+    // Nothing reaches farther than the target is large; a value that is not finite counts as that far.
+    let max = max_side as f64;
+    if pixels <= max {
+        pixels as u32
+    } else {
+        max as u32
     }
 }
 
@@ -155,9 +190,10 @@ fn close(stack: &mut Vec<OpenLayer>, kind: LayerKind) -> Option<OpenLayer> {
 struct Entry {
     command: usize,
     bounds: Option<[f32; 4]>,
+    reach: u32,
 }
 
-/// Derived bounds by the index of the `PushIsolatedLayer` they belong to; stays charged until drop.
+/// Derived bounds and reach by the index of the push command they belong to; stays charged until drop.
 #[derive(Debug)]
 pub(super) struct LayerBounds {
     /// Sorted by command.
@@ -174,20 +210,20 @@ impl LayerBounds {
         target_size: [u32; 2],
         budget: &RequestMemoryBudget,
     ) -> DesignResult<Self> {
-        let (pending, depth) = measure(&dl.commands);
-        let scene = Scene::new(dl, viewport_ts, eff_scale, target_size).filter(|_| pending > 0);
+        let (layers, depth) = measure(&dl.commands);
+        let scene = Scene::new(dl, viewport_ts, eff_scale, target_size).filter(|_| layers > 0);
         let Some(mut scene) = scene else {
             return Ok(Self {
                 entries: Vec::new(),
                 _reservation: budget.try_reserve(0)?,
             });
         };
-        let table_bytes = pending.saturating_mul(size_of::<Entry>());
+        let table_bytes = layers.saturating_mul(size_of::<Entry>());
         let stack_bytes = depth.saturating_mul(size_of::<OpenLayer>());
         let mut reservation = budget.try_reserve(table_bytes.saturating_add(stack_bytes))?;
-        let (mut entries, mut stack) = (Vec::with_capacity(pending), Vec::with_capacity(depth));
+        let (mut entries, mut stack) = (Vec::with_capacity(layers), Vec::with_capacity(depth));
         if scene.walk(&mut entries, &mut stack).is_none() {
-            // Only a full replay reports what is malformed, so none of its layers may be skipped.
+            // Only a full replay reports what is malformed, so none of its layers may be skipped or cropped.
             entries.clear();
         }
         drop(stack);
@@ -198,12 +234,21 @@ impl LayerBounds {
         })
     }
 
-    /// `None` when the layer needs the whole frame or already has a hint.
-    pub(super) fn get(&self, command: usize) -> Option<[f32; 4]> {
+    fn entry(&self, command: usize) -> Option<&Entry> {
         let found = self
             .entries
             .binary_search_by_key(&command, |entry| entry.command);
-        self.entries.get(found.ok()?)?.bounds
+        self.entries.get(found.ok()?)
+    }
+
+    /// `None` when the layer needs the whole frame or already has a hint.
+    pub(super) fn get(&self, command: usize) -> Option<[f32; 4]> {
+        self.entry(command)?.bounds
+    }
+
+    /// Pixels around the visible ones that a layer of any kind must keep, its own blur included; `None` when unknown.
+    pub(super) fn reach(&self, command: usize) -> Option<u32> {
+        Some(self.entry(command)?.reach)
     }
 }
 
@@ -215,15 +260,15 @@ fn needs_bounds(cmd: &PaintCmd) -> bool {
     )
 }
 
-/// Number of layers that need bounds and the deepest nesting of layers of any kind.
+/// Number of layers of any kind and their deepest nesting.
 fn measure(commands: &[PaintCmd]) -> (usize, usize) {
-    let (mut pending, mut open, mut deepest) = (0_usize, 0_usize, 0_usize);
+    let (mut layers, mut open, mut deepest) = (0_usize, 0_usize, 0_usize);
     for cmd in commands {
-        pending += usize::from(needs_bounds(cmd));
         match cmd {
             PaintCmd::PushIsolatedLayer { .. }
             | PaintCmd::PushPassThroughLayer { .. }
             | PaintCmd::PushMaskGroup { .. } => {
+                layers += 1;
                 open += 1;
                 deepest = deepest.max(open);
             }
@@ -233,7 +278,7 @@ fn measure(commands: &[PaintCmd]) -> (usize, usize) {
             _ => {}
         }
     }
-    (pending, deepest)
+    (layers, deepest)
 }
 
 /// Turns single commands into extents for one viewport.
@@ -299,25 +344,28 @@ impl<'d> Scene<'d> {
                     bg_blurs,
                     ..
                 } => {
-                    let blur = self.blur_pad(layer_blur_radius.unwrap_or(0.0));
-                    let mut layer = OpenLayer::new(LayerKind::Isolated, blur);
+                    let mut layer = open_layer(entries, command, LayerKind::Isolated);
+                    let radius = layer_blur_radius.unwrap_or(0.0);
+                    layer.blur = self.blur_pad(radius);
+                    layer.blur_reach = self.blur_support(radius);
                     for spec in bg_blurs {
                         layer.outside = layer.outside.union(self.background_blur(spec));
-                    }
-                    if needs_bounds(cmd) {
-                        layer.entry = Some(entries.len());
-                        entries.push(Entry {
-                            command,
-                            bounds: None,
-                        });
+                        let behind = self.backdrop_support(spec.radius);
+                        layer.backdrop_reach = layer.backdrop_reach.saturating_add(behind);
                     }
                     stack.push(layer);
                     continue;
                 }
                 PaintCmd::PopIsolatedLayer => {
                     let layer = close(stack, LayerKind::Isolated)?;
-                    if let Some(entry) = layer.entry.and_then(|entry| entries.get_mut(entry)) {
+                    let entry = entries.get_mut(layer.entry)?;
+                    if needs_bounds(dl.commands.get(entry.command)?) {
                         entry.bounds = layer.inside.hint();
+                    }
+                    entry.reach = layer.reach.saturating_add(layer.blur_reach);
+                    if let Some(parent) = stack.last_mut() {
+                        let behind = parent.reach.saturating_add(layer.backdrop_reach);
+                        parent.reach = behind.max(entry.reach);
                     }
                     layer.inside.grown(layer.blur).union(layer.outside)
                 }
@@ -325,17 +373,26 @@ impl<'d> Scene<'d> {
                 PaintCmd::PushPassThroughLayer {
                     layer_blur_radius, ..
                 } => {
-                    let blur = self.blur_pad(layer_blur_radius.unwrap_or(0.0));
-                    stack.push(OpenLayer::new(LayerKind::PassThrough, blur));
+                    let mut layer = open_layer(entries, command, LayerKind::PassThrough);
+                    let radius = layer_blur_radius.unwrap_or(0.0);
+                    layer.blur = self.blur_pad(radius);
+                    layer.blur_reach = self.blur_support(radius);
+                    stack.push(layer);
                     continue;
                 }
                 PaintCmd::PopPassThroughLayer => {
                     let layer = close(stack, LayerKind::PassThrough)?;
+                    let entry = entries.get_mut(layer.entry)?;
+                    entry.reach = layer.reach.saturating_add(layer.blur_reach);
+                    if let Some(parent) = stack.last_mut() {
+                        // The layer starts as the parent's pixels, so its effects read those once more.
+                        parent.reach = parent.reach.saturating_add(entry.reach);
+                    }
                     layer.inside.grown(layer.blur)
                 }
                 // Sources count like content, because cropping their effects would change the mask.
                 PaintCmd::PushMaskGroup { kind, vector_mask } => {
-                    let mut layer = OpenLayer::new(LayerKind::MaskSource, 0.0);
+                    let mut layer = open_layer(entries, command, LayerKind::MaskSource);
                     if let Some((path, ..)) = vector_mask {
                         layer.inside = match kind {
                             MaskKind::Vector => self.known_path(*path),
@@ -351,7 +408,14 @@ impl<'d> Scene<'d> {
                     stack.push(layer);
                     continue;
                 }
-                PaintCmd::PopMaskGroup => close(stack, LayerKind::MaskContent)?.inside,
+                PaintCmd::PopMaskGroup => {
+                    let layer = close(stack, LayerKind::MaskContent)?;
+                    entries.get_mut(layer.entry)?.reach = layer.reach;
+                    if let Some(parent) = stack.last_mut() {
+                        parent.reach = parent.reach.max(layer.reach);
+                    }
+                    layer.inside
+                }
                 PaintCmd::FillPath {
                     path, transform, ..
                 } => self.path(*path, transform),
@@ -402,9 +466,57 @@ impl<'d> Scene<'d> {
             };
             if let Some(layer) = stack.last_mut() {
                 layer.inside = layer.inside.union(touched);
+                layer.reach = self.reach_after(cmd, layer.reach);
             }
         }
         stack.is_empty().then_some(())
+    }
+
+    /// Reach of a frame's content once `cmd`, which opens and closes no layer, is drawn on content of reach `so_far`.
+    fn reach_after(&self, cmd: &PaintCmd, so_far: u32) -> u32 {
+        match cmd {
+            // The only commands that read what is already drawn.
+            PaintCmd::BackgroundBlur { spec, .. } => {
+                so_far.saturating_add(self.backdrop_support(spec.radius))
+            }
+            PaintCmd::DropShadow {
+                offset,
+                radius,
+                spread,
+                ..
+            }
+            | PaintCmd::InnerShadow {
+                offset,
+                radius,
+                spread,
+                ..
+            } => {
+                let px = |v: f32| scaled_effect_px(v, self.eff_scale, self.max_side);
+                let moved = px(offset[0]).max(px(offset[1]));
+                let own = moved.saturating_add(px(*spread));
+                so_far.max(own.saturating_add(self.blur_support(*radius)))
+            }
+            PaintCmd::StrokeBoolean { weight, .. } => {
+                so_far.max(scaled_effect_px(*weight, self.eff_scale, self.max_side))
+            }
+            _ => so_far,
+        }
+    }
+
+    /// Pixels that a blur of `radius` may read beside the one it writes, exactly or by a pyramid.
+    fn blur_support(&self, radius: f32) -> u32 {
+        let sigma = clamp_effect_sigma(radius, self.eff_scale);
+        let slack = if sigma > EXACT_BLUR_SIGMA {
+            PYRAMID_SLACK_PX
+        } else {
+            0
+        };
+        blur_reach(sigma) + slack
+    }
+
+    /// [`Self::blur_support`] of a background blur, which first fills the holes in its backdrop.
+    fn backdrop_support(&self, radius: f32) -> u32 {
+        self.blur_support(radius) + self.blur_support(BACKDROP_FILL_RADIUS)
     }
 
     fn px(&self, pixels: f64) -> f64 {

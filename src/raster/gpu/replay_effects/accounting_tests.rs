@@ -31,7 +31,6 @@ const MIB: usize = 1024 * 1024;
 const RGBA8: PoolTextureFormat = PoolTextureFormat::Rgba8Unorm;
 const RULE: PathFillRule = PathFillRule::NonZero;
 const FRAME: [u32; 2] = [48, 40];
-const FRAME_SAMPLES: u64 = 4 * 48 * 40;
 const REGION: Region = Region {
     min: [5, 4],
     max: [15, 10],
@@ -248,8 +247,8 @@ fn gpu_composites_charge_every_load_of_every_sample() {
     };
     // The stencil quad and a cover shaded once per pixel.
     assert_eq!(composite(BlendMode::Normal), (2, 2 * REGION_SAMPLES));
-    // The blend loads image and backdrop per sample, after a copy of the whole frame.
-    let blended = (2, 3 * REGION_SAMPLES + FRAME_SAMPLES);
+    // The blend loads image and backdrop per sample, after a copy of the samples it covers.
+    let blended = (3, 4 * REGION_SAMPLES);
     assert_eq!(composite(BlendMode::Multiply), blended);
 
     let identity = Transform2D::identity();
@@ -265,8 +264,8 @@ fn gpu_composites_charge_every_load_of_every_sample() {
         let lerp = charged(&mut session, |s| {
             lerp_into_path(s, &flat, RULE, REGION, &image, 0.5).unwrap();
         });
-        let texels = fan.texels + loads * REGION_SAMPLES + FRAME_SAMPLES;
-        assert_eq!(lerp, (fan.draws + draws, texels), "{route:?}");
+        let texels = fan.texels + (loads + 1) * REGION_SAMPLES;
+        assert_eq!(lerp, (fan.draws + draws + 1, texels), "{route:?}");
     }
 
     let plain = charged(&mut session, |s| {

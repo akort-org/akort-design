@@ -235,11 +235,11 @@ mod tests {
     };
     use super::*;
     use crate::error::DesignError;
-    use crate::ir::{BooleanOp, ColorRgba, StrokeAlign, Transform2D};
+    use crate::ir::{BooleanOp, ColorRgba, MaskKind, StrokeAlign, Transform2D};
     use crate::limits::RequestMemoryBudget;
     use crate::raster::cpu::{CpuReplayParams, CpuTinySkiaBackend};
     use crate::raster::display_list::{
-        BgBlurSpec, BooleanExpr, PathFillRule, PathId, ResolvedPaint,
+        BgBlurSpec, BooleanExpr, EffectSource, PathFillRule, PathId, ResolvedPaint,
     };
     use crate::raster::supersample::downsample_2x_band_into_canvas;
 
@@ -501,6 +501,114 @@ mod tests {
         let rendered = render_display_list_to_rgba_blocking(rig.resources(), &dl, view, &mut found);
         assert_eq!(rendered.unwrap().0.len(), 2000 * 2500 * 4);
         assert!(found.is_empty(), "{found:?}");
+    }
+
+    /// `count` rectangles of `[x, y, w, h]`, each multiplied with what lies below.
+    fn multiplied(count: usize, [x, y, w, h]: [f32; 4]) -> DisplayList {
+        list(|b| {
+            let rect = PathBuilder::from_rect(Rect::from_xywh(x, y, w, h).unwrap());
+            let path = b.push_tiny_skia_path(&rect).unwrap();
+            for _ in 0..count {
+                let mut cmd = fill(path);
+                if let PaintCmd::FillPath { blend_mode, .. } = &mut cmd {
+                    *blend_mode = BlendMode::Multiply;
+                }
+                b.push_cmd(cmd).unwrap();
+            }
+        })
+    }
+
+    #[test]
+    fn work_and_memory_of_a_double_size_frame_follow_what_is_visible() {
+        const SCREEN: [u32; 2] = [1974, 1525];
+        let Some(mut rig) = Rig::new("work_and_memory_of_a_double_size_frame") else {
+            return;
+        };
+        rig.budget = RequestMemoryBudget::new(64 * MIB);
+        // At 2x the whole screen has 48 M samples, so 42 copies of it would exceed the texel cap.
+        let blends = multiplied(70, [100.0, 80.0, 64.0, 40.0]);
+        // One more whole frame of layers would exceed the VRAM cap.
+        let clipped_layers = list(|b| {
+            let window = PathBuilder::from_rect(Rect::from_xywh(100.0, 80.0, 64.0, 40.0).unwrap());
+            let window = b.push_tiny_skia_path(&window).unwrap();
+            let page = PathBuilder::from_rect(Rect::from_xywh(0.0, 0.0, 1974.0, 1525.0).unwrap());
+            let page = b.push_tiny_skia_path(&page).unwrap();
+            let mask = PaintCmd::PushMaskGroup {
+                kind: MaskKind::Alpha,
+                vector_mask: None,
+            };
+            let faded = PaintCmd::PushPassThroughLayer {
+                opacity: 0.5,
+                layer_blur_radius: None,
+                max_bg_blur_radius: 0.0,
+                roi_scene_bounds: None,
+            };
+            for cmd in [
+                clip(window),
+                mask,
+                fill(page),
+                PaintCmd::BeginMaskContent,
+                faded,
+                fill(page),
+                PaintCmd::PopPassThroughLayer,
+                PaintCmd::PopMaskGroup,
+                PaintCmd::PopClip,
+            ] {
+                b.push_cmd(cmd).unwrap();
+            }
+        });
+        // Each shadow is a line of one pixel, but its shape covers most of the screen.
+        let borders = list(|b| {
+            let card = PathBuilder::from_rect(Rect::from_xywh(20.0, 20.0, 1900.0, 1400.0).unwrap());
+            let path = b.push_tiny_skia_path(&card).unwrap();
+            for _ in 0..20 {
+                b.push_cmd(PaintCmd::InnerShadow {
+                    source: EffectSource::Path {
+                        path,
+                        fill_rule: PathFillRule::NonZero,
+                        transform: Transform2D::identity(),
+                    },
+                    color: ColorRgba::new(0.1, 0.1, 0.1, 1.0),
+                    offset: [0.0, -1.0],
+                    radius: 0.0,
+                    spread: 0.0,
+                    blend_mode: BlendMode::Normal,
+                })
+                .unwrap();
+            }
+        });
+        let row = SCREEN[0] as usize;
+        for (name, dl, inked) in [
+            ("blends", blends, 80 * row + 100),
+            ("clipped layers", clipped_layers, 119 * row + 163),
+            ("borders", borders, 1419 * row + 1000),
+        ] {
+            let mut found = Vec::new();
+            let view = target([1.0, 0.0, 0.0], 1.0, SCREEN);
+            let pixels = render(&mut rig, &dl, view, &mut found);
+            assert!(found.is_empty(), "{name}: {found:?}");
+            let pixels = pixels.as_chunks::<4>().0;
+            assert!(pixels[inked][3] > 0, "{name}");
+            assert_eq!(pixels[0], [0; 4], "{name}");
+        }
+    }
+
+    #[test]
+    fn blends_that_cover_the_whole_frame_still_report_the_fallback() {
+        const SCREEN: [u32; 2] = [1974, 1525];
+        let Some(mut rig) = Rig::new("blends_that_cover_the_whole_frame") else {
+            return;
+        };
+        rig.budget = RequestMemoryBudget::new(64 * MIB);
+        let dl = multiplied(20, [0.0, 0.0, 1974.0, 1525.0]);
+        let mut found = Vec::new();
+        let view = target([1.0, 0.0, 0.0], 1.0, SCREEN);
+        let pixels = render(&mut rig, &dl, view, &mut found);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].code, "GpuSupersampleFallback");
+        assert!(found[0].message.contains("MAX_GPU_TEXEL_OPS"), "{found:?}");
+        let plain = target([1.0, 0.0, 0.0], PLAIN_SCALE, SCREEN);
+        assert!(pixels == render(&mut rig, &dl, plain, &mut Vec::new()));
     }
 
     #[test]

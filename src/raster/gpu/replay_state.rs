@@ -18,7 +18,7 @@ use super::flatten::{
     FlattenedPath, FrameFlattenTracker, RG16_FLOAT_CHUNK_TRIANGLES, WindingRoute, flatten_path,
 };
 use super::images::{GpuImage, GpuImageCache};
-use super::pack::{COMPOSITE_MODE_PRESENT, CompositeUniform};
+use super::pack::{COMPOSITE_MODE_BG_BLUR_LERP, COMPOSITE_MODE_PRESENT, CompositeUniform};
 use super::pipelines::{GpuPipelines, MSAA_SAMPLES};
 use super::readback::ensure_healthy;
 pub use super::replay_upload::{UPLOAD_CHUNK_BYTES, UploadKind, UploadSlice};
@@ -156,6 +156,29 @@ fn color_attachment(
         depth_slice: None,
         resolve_target: None,
         ops: stored(load),
+    }
+}
+
+/// Bind groups of a fullscreen pass that reads the MSAA color of a frame.
+struct MsaaReadGroups {
+    params: wgpu::BindGroup,
+    inputs: wgpu::BindGroup,
+    _uniform: UploadSlice,
+}
+
+impl MsaaReadGroups {
+    fn draw(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        pipeline: &wgpu::RenderPipeline,
+        area: FrameArea,
+    ) {
+        let ([x, y], [width, height]) = (area.min, area.size());
+        pass.set_scissor_rect(x, y, width, height);
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &self.params, &[]);
+        pass.set_bind_group(1, &self.inputs, &[]);
+        pass.draw(0..3, 0..1);
     }
 }
 
@@ -413,43 +436,8 @@ impl<'a> GpuReplaySession<'a> {
             blend_mode: BlendMode::Normal,
             flags: 0,
         };
-        let align = self.default_alignment(UploadKind::Uniform);
-        let uniform = self.upload_records(
-            UploadKind::Uniform,
-            align,
-            CompositeUniform::SIZE,
-            |writer| uniform.write(writer),
-        )?;
-
+        let groups = self.msaa_read_groups("frame-resolve", uniform)?;
         let frame = self.target_stack.last().ok_or_else(no_open_frame)?;
-        let (layouts, dummies) = (&self.pipes.layouts, &self.pipes.dummies);
-        let unused = wgpu::BindingResource::TextureView(&dummies.dummy_rgba_1x);
-        let bind = |layout, resources: &[wgpu::BindingResource<'_>]| {
-            let entries: Vec<_> = (0..)
-                .zip(resources)
-                .map(|(binding, resource)| wgpu::BindGroupEntry {
-                    binding,
-                    resource: resource.clone(),
-                })
-                .collect();
-            self.ctx
-                .device
-                .create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("frame-resolve"),
-                    layout,
-                    entries: &entries,
-                })
-        };
-        let params = bind(&layouts.composite_bg0_bgl, &[uniform.binding()]);
-        let inputs = bind(
-            &layouts.composite_bg1_bgl,
-            &[
-                unused.clone(),
-                unused,
-                wgpu::BindingResource::TextureView(&frame.color_view),
-                wgpu::BindingResource::Sampler(&self.pipes.linear_clamp_sampler),
-            ],
-        );
         let load = if area == FrameArea::full(size) {
             wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
         } else {
@@ -460,12 +448,7 @@ impl<'a> GpuReplaySession<'a> {
             color_attachments: &[Some(color_attachment(&frame.resolve_view, load))],
             ..Default::default()
         });
-        let ([x, y], [width, height]) = (area.min, area.size());
-        pass.set_scissor_rect(x, y, width, height);
-        pass.set_pipeline(&self.pipes.resolve_msaa_rgba_1x);
-        pass.set_bind_group(0, &params, &[]);
-        pass.set_bind_group(1, &inputs, &[]);
-        pass.draw(0..3, 0..1);
+        groups.draw(&mut pass, &self.pipes.resolve_msaa_rgba_1x, area);
         Ok(())
     }
 
@@ -518,19 +501,84 @@ impl<'a> GpuReplaySession<'a> {
         self.charge(GpuCost::new(1, texels))
     }
 
-    /// Copies the current MSAA color so that a blend can read it while drawing over it.
-    pub fn copy_backdrop_msaa(&mut self) -> DesignResult<PooledTexture> {
+    /// Copies the MSAA color of `area` so that a blend can read it while drawing there; the rest stays stale.
+    ///
+    /// WebGPU copies multisampled textures only as a whole, so a pass loads each sample of `area` instead.
+    pub fn copy_backdrop_msaa(&mut self, area: FrameArea) -> DesignResult<PooledTexture> {
         let size = self.current_frame()?.size;
-        self.charge(GpuCost::new(0, msaa_samples(size)))?;
+        self.charge(GpuCost::new(1, msaa_samples(area.size())))?;
         let backdrop =
-            self.acquire_msaa(PoolTextureFormat::Rgba8Unorm, wgpu::TextureUsages::COPY_DST)?;
+            self.acquire_msaa(PoolTextureFormat::Rgba8Unorm, wgpu::TextureUsages::empty())?;
+        // No pixel lies in an empty region, and the shader returns the backdrop outside of its region.
+        let uniform = CompositeUniform {
+            color: [0.0; 4],
+            opacity: 1.0,
+            offset: [0.0; 2],
+            src_size: [0.0; 2],
+            dst_size: size.map(|side| side as f32),
+            mode: COMPOSITE_MODE_BG_BLUR_LERP,
+            blend_mode: BlendMode::Normal,
+            flags: 0,
+        };
+        let groups = self.msaa_read_groups("backdrop-copy", uniform)?;
+        let backdrop_view = backdrop.texture().create_view(&Default::default());
         let frame = self.target_stack.last().ok_or_else(no_open_frame)?;
-        self.encoder.copy_texture_to_texture(
-            frame.color_msaa.texture().as_image_copy(),
-            backdrop.texture().as_image_copy(),
-            backdrop.texture().size(),
-        );
+        let mut pass = self.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("backdrop-copy"),
+            color_attachments: &[Some(color_attachment(&backdrop_view, wgpu::LoadOp::Load))],
+            depth_stencil_attachment: Some(frame.depth_stencil_attachment()),
+            ..Default::default()
+        });
+        let pipeline = &self.pipes.bg_blur_lerp_full_4x.unclipped;
+        groups.draw(&mut pass, pipeline, area);
+        drop(pass);
         Ok(backdrop)
+    }
+
+    /// Binds the current frame's MSAA color as the only real input of a `composite.wgsl` pass.
+    fn msaa_read_groups(
+        &mut self,
+        label: &str,
+        uniform: CompositeUniform,
+    ) -> DesignResult<MsaaReadGroups> {
+        let kind = UploadKind::Uniform;
+        let align = self.default_alignment(kind);
+        let uniform = self.upload_records(kind, align, CompositeUniform::SIZE, |writer| {
+            uniform.write(writer)
+        })?;
+        let frame = self.target_stack.last().ok_or_else(no_open_frame)?;
+        let (layouts, dummies) = (&self.pipes.layouts, &self.pipes.dummies);
+        let unused = wgpu::BindingResource::TextureView(&dummies.dummy_rgba_1x);
+        let bind = |layout, resources: &[wgpu::BindingResource<'_>]| {
+            let entries: Vec<_> = (0..)
+                .zip(resources)
+                .map(|(binding, resource)| wgpu::BindGroupEntry {
+                    binding,
+                    resource: resource.clone(),
+                })
+                .collect();
+            let device = &self.ctx.device;
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout,
+                entries: &entries,
+            })
+        };
+        let params = bind(&layouts.composite_bg0_bgl, &[uniform.binding()]);
+        let inputs = bind(
+            &layouts.composite_bg1_bgl,
+            &[
+                unused.clone(),
+                unused,
+                wgpu::BindingResource::TextureView(&frame.color_view),
+                wgpu::BindingResource::Sampler(&self.pipes.linear_clamp_sampler),
+            ],
+        );
+        Ok(MsaaReadGroups {
+            params,
+            inputs,
+            _uniform: uniform,
+        })
     }
 
     pub fn acquire_high_winding_r16f(&mut self) -> DesignResult<PooledTexture> {

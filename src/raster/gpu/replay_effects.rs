@@ -13,9 +13,9 @@ pub(super) use blur::blur_reach;
 pub use blur::run_exact_or_pyramid_blur;
 use blur::{MIN_SIGMA, add_blurred_delta, blur_around};
 use passes::{
-    Region, composite_image, composite_pass, copy_region, copy_resolved, duplicate,
-    inner_shadow_region, inverted_mask, layer_over, layer_region, lerp_into_path, overwrite_region,
-    region_uniform, spread_mask, view_of,
+    Region, composite_image, composite_pass, copy_region, copy_resolved, crop_to_visible,
+    duplicate, inner_shadow_region, inverted_mask, layer_over, layer_region, lerp_into_path,
+    overwrite_region, region_uniform, spread_mask, texel_count, view_of,
 };
 
 use super::device::{PoolTextureFormat, PooledTexture};
@@ -108,6 +108,8 @@ pub struct IsolatedLayer<'c> {
     pub bounds_hint: Option<[f32; 4]>,
     /// Otherwise an off-canvas layer is replayed into one pixel, for the sake of its diagnostics.
     pub skip_off_canvas: bool,
+    /// Pixels to keep around the visible ones; `None` keeps the whole region.
+    pub reach: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -116,12 +118,16 @@ pub struct PassThroughLayer {
     pub layer_blur_radius: Option<f32>,
     pub max_bg_blur_radius: f32,
     pub roi_scene_bounds: Option<[f32; 4]>,
+    /// As in [`IsolatedLayer`].
+    pub reach: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MaskGroup {
     pub kind: MaskKind,
     pub vector_mask: Option<(PathId, PathFillRule, Transform2D)>,
+    /// As in [`IsolatedLayer`].
+    pub reach: Option<u32>,
 }
 
 /// `offset`, `radius` and `spread` are in scene units, still to be scaled by `eff_scale`.
@@ -178,6 +184,8 @@ pub fn push_isolated_layer(
         None if layer.skip_off_canvas => return Ok(false),
         None => Region::full([1; 2]),
     };
+    let reach = layer.reach.filter(|_| layer.bg_blurs.is_empty());
+    let region = crop_to_visible(session, region, reach)?;
     push_layer_frame(session, region)?;
     layers.open.push(Layer::Isolated {
         opacity: layer.opacity.clamp(0.0, 1.0),
@@ -285,6 +293,7 @@ pub fn push_passthrough_layer(
     let Some(region) = layer_region(session, layer.roi_scene_bounds, pad)? else {
         return Ok(false);
     };
+    let region = crop_to_visible(session, region, layer.reach)?;
     let snapshot = copy_region(session, region)?;
     push_snapshot_frame(session, region, &snapshot)?;
     layers.open.push(Layer::PassThrough {
@@ -350,8 +359,9 @@ pub fn push_mask_group(
             )));
         }
     };
-    let size = session.current_frame()?.size;
-    push_layer_frame(session, Region::full(size))?;
+    let frame = Region::full(session.current_frame()?.size);
+    let region = crop_to_visible(session, frame, group.reach)?;
+    push_layer_frame(session, region)?;
     layers.open.push(layer);
     Ok(())
 }
@@ -365,9 +375,8 @@ pub fn begin_mask_content(
     let coverage = match layers.close(session, command)? {
         Layer::VectorMask => None,
         Layer::MaskSource(kind) => {
-            let coverage = extract_mask(session, kind)?;
-            let size = session.current_frame()?.size;
-            push_layer_frame(session, Region::full(size))?;
+            let (coverage, region) = extract_mask(session, kind)?;
+            push_layer_frame(session, region)?;
             Some(coverage)
         }
         _ => return Err(unbalanced(command)),
@@ -376,8 +385,11 @@ pub fn begin_mask_content(
     Ok(())
 }
 
-/// Closes the mask source frame and reduces it to `R8Unorm` coverage.
-fn extract_mask(session: &mut GpuReplaySession<'_>, kind: MaskKind) -> DesignResult<PooledTexture> {
+/// Closes the mask source frame and reduces it to `R8Unorm` coverage of the returned region.
+fn extract_mask(
+    session: &mut GpuReplaySession<'_>,
+    kind: MaskKind,
+) -> DesignResult<(PooledTexture, Region)> {
     let (source, region) = pop_layer_frame(session)?;
     let (pipeline, size) = (&session.pipes.mask_extract_r8_1x, region.size());
     let luminance = kind == MaskKind::Luminance;
@@ -388,7 +400,8 @@ fn extract_mask(session: &mut GpuReplaySession<'_>, kind: MaskKind) -> DesignRes
     let view = view_of(&source);
     let format = PoolTextureFormat::R8Unorm;
     let textures = [Some(&view), None, None];
-    composite_pass(session, pipeline, format, size, uniform, textures)
+    let coverage = composite_pass(session, pipeline, format, size, uniform, textures)?;
+    Ok((coverage, region))
 }
 
 /// Composites the masked content into the parent, under the parent's clips.
@@ -591,7 +604,7 @@ pub fn draw_drop_shadow(
             origin: region.origin(),
             size: region.size(),
         };
-        source_opaque_core(session, dl, &own, area)?
+        source_opaque_core(session, dl, &own, area, [0.0; 2])?
     };
     let coverage = blur_around(session, hard, sigma, hidden)?;
     let shape = if show_behind_node {
@@ -619,15 +632,48 @@ pub fn draw_inner_shadow(
     let Some(region) = inner_shadow_region(&own, bounds, size) else {
         return Ok(());
     };
-    let Some(shape) = source_mask(session, draw, dl, &own, region, [0.0; 2])? else {
-        return Ok(());
+    let parts = if sigma <= MIN_SIGMA && spread == 0 {
+        hard_inner_shadow_parts(session, dl, &cast, region, offset)?
+    } else {
+        vec![region]
     };
-    let moved = source_mask(session, draw, dl, &cast, region, offset)?;
-    let outside = inverted_mask(session, region.size(), moved)?;
-    let hard = spread_mask(session, outside, spread as i32)?;
-    let coverage = run_exact_or_pyramid_blur(session, hard, sigma)?;
-    let shape = Some((shape, SHADOW_KEEP_INSIDE_SHAPE));
-    composite_shadow(session, &shadow, region, &coverage, shape)
+    for region in parts {
+        let Some(shape) = source_mask(session, draw, dl, &own, region, [0.0; 2])? else {
+            continue;
+        };
+        let moved = source_mask(session, draw, dl, &cast, region, offset)?;
+        let outside = inverted_mask(session, region.size(), moved)?;
+        let hard = spread_mask(session, outside, spread as i32)?;
+        let coverage = run_exact_or_pyramid_blur(session, hard, sigma)?;
+        let shape = Some((shape, SHADOW_KEEP_INSIDE_SHAPE));
+        composite_shadow(session, &shadow, region, &coverage, shape)?;
+    }
+    Ok(())
+}
+
+/// Disjoint parts of `region` outside of which an unblurred inner shadow has no ink, because the moved shape is opaque there.
+fn hard_inner_shadow_parts(
+    session: &mut GpuReplaySession<'_>,
+    dl: &DisplayList,
+    cast: &EffectSource,
+    region: Region,
+    offset: [f64; 2],
+) -> DesignResult<Vec<Region>> {
+    let area = MaskRegion {
+        origin: region.origin(),
+        size: region.size(),
+    };
+    let moved = offset.map(|v| v as f32);
+    let Some(core) = source_opaque_core(session, dl, cast, area, moved)? else {
+        return Ok(vec![region]);
+    };
+    let parts = FrameArea::full(region.size()).around(core);
+    let left: u64 = parts.iter().map(|part| texel_count(part.size())).sum();
+    // Each part takes draws of its own, which only a large saving pays for.
+    if left > texel_count(region.size()) / 2 {
+        return Ok(vec![region]);
+    }
+    Ok(parts.into_iter().map(|part| region.part(part)).collect())
 }
 
 /// Tints `coverage` of `region`, combined with the unmoved shape as its flag says, and composites it.

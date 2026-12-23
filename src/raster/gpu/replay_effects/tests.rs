@@ -332,6 +332,65 @@ fn gpu_effects_match_the_cpu_on_pixel_aligned_shapes() {
 }
 
 #[test]
+fn hard_inner_shadows_drawn_in_parts_equal_whole_ones() {
+    let Some(mut rig) = Rig::new("hard_inner_shadows_drawn_in_parts") else {
+        return;
+    };
+    let rect = PathBuilder::from_rect(Rect::from_xywh(3.0, 4.0, 40.0, 30.0).unwrap());
+    let shifted = PathBuilder::from_rect(Rect::from_xywh(2.3, 3.6, 39.5, 31.2).unwrap());
+    let mut rounded = PathBuilder::new();
+    rounded.move_to(11.0, 3.0);
+    rounded.line_to(35.0, 3.0);
+    rounded.quad_to(44.0, 3.0, 44.0, 12.0);
+    rounded.line_to(44.0, 28.0);
+    rounded.quad_to(44.0, 36.0, 35.0, 36.0);
+    rounded.line_to(11.0, 36.0);
+    rounded.quad_to(2.0, 36.0, 2.0, 28.0);
+    rounded.line_to(2.0, 12.0);
+    rounded.quad_to(2.0, 3.0, 11.0, 3.0);
+    rounded.close();
+    for outline in [rect, shifted, rounded.finish().unwrap()] {
+        for offset in [[1.0, 0.0], [-1.5, 0.7], [0.0, -2.0], [0.0, 0.0]] {
+            for blend_mode in [BlendMode::Normal, BlendMode::Multiply] {
+                let mut render = |far_contour: bool| {
+                    let mut path = PathBuilder::new();
+                    path.push_path(&outline);
+                    if far_contour {
+                        // Off the canvas; without a single contour no opaque core is known.
+                        path.push_rect(Rect::from_xywh(500.0, 500.0, 1.0, 1.0).unwrap());
+                    }
+                    let budget = RequestMemoryBudget::new(MIB);
+                    let mut builder = DisplayListBuilder::new([0.0; 4], None, budget).unwrap();
+                    let path = builder
+                        .push_tiny_skia_path(&path.finish().unwrap())
+                        .unwrap();
+                    let source = EffectSource::Path {
+                        path,
+                        fill_rule: RULE,
+                        transform: Transform2D::identity(),
+                    };
+                    let shadow = PaintCmd::InnerShadow {
+                        source,
+                        color: BLUE,
+                        offset,
+                        radius: 0.0,
+                        spread: 0.0,
+                        blend_mode,
+                    };
+                    for cmd in [fill(path, RED), shadow] {
+                        builder.push_cmd(cmd).unwrap();
+                    }
+                    rig.render(&builder.finish()).0
+                };
+                let (parts, whole) = (render(false), render(true));
+                assert!(parts == whole, "{offset:?} {blend_mode:?}");
+            }
+        }
+    }
+    ensure_healthy(&rig.ctx).unwrap();
+}
+
+#[test]
 fn gpu_blur_is_exact_until_the_cap_and_then_reports_the_approximation() {
     let Some(mut rig) = Rig::new("gpu_blur_is_exact_until_the_cap") else {
         return;

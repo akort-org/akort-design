@@ -68,6 +68,25 @@ impl Region {
         }
     }
 
+    fn intersect(self, other: Self) -> Option<Self> {
+        let region = Self {
+            min: [0, 1].map(|axis: usize| self.min[axis].max(other.min[axis])),
+            max: [0, 1].map(|axis: usize| self.max[axis].min(other.max[axis])),
+        };
+        let non_empty = region.min[0] < region.max[0] && region.min[1] < region.max[1];
+        non_empty.then_some(region)
+    }
+
+    /// The part of this region that `area`, in pixels of the region, names.
+    pub(super) fn part(self, area: FrameArea) -> Self {
+        let at =
+            |corner: [u32; 2]| [0, 1].map(|axis: usize| self.min[axis] + i64::from(corner[axis]));
+        Self {
+            min: at(area.min),
+            max: at(area.max),
+        }
+    }
+
     /// The same pixels as a scissor; the region must lie in the frame.
     fn frame_area(self) -> FrameArea {
         FrameArea {
@@ -110,6 +129,30 @@ pub(super) fn layer_region(
     }
     let bounds = [min[0], min[1], max[0], max[1]];
     Ok(Region::around(bounds, [0.0; 2], i64::from(pad), size))
+}
+
+/// Part of `region` within `reach` pixels of what the clips leave visible there; one pixel of it when nothing is.
+///
+/// A hidden layer is still replayed, for the sake of its diagnostics.
+pub(super) fn crop_to_visible(
+    session: &GpuReplaySession<'_>,
+    region: Region,
+    reach: Option<u32>,
+) -> DesignResult<Region> {
+    let Some(reach) = reach.map(i64::from) else {
+        return Ok(region);
+    };
+    let visible = session.visible_area(region.min, region.max)?;
+    let kept = visible.and_then(|FrameArea { min, max }| {
+        region.intersect(Region {
+            min: min.map(|v| i64::from(v) - reach),
+            max: max.map(|v| i64::from(v) + reach),
+        })
+    });
+    Ok(kept.unwrap_or(Region {
+        min: region.min,
+        max: region.min.map(|v| v + 1),
+    }))
 }
 
 /// Shape bounds plus one uncovered pixel; like the CPU, only Booleans keep it beyond the frame's edges.
@@ -638,7 +681,7 @@ pub(super) fn composite_image(
     let (covers, backdrop) = if source_over {
         (&pipes.cover_src_over_stencil_4x, None)
     } else {
-        let backdrop = session.copy_backdrop_msaa()?;
+        let backdrop = session.copy_backdrop_msaa(visible)?;
         (&pipes.cover_blend_stencil_4x, Some(backdrop))
     };
     let paint = image_paint(target, origin, size, opacity, blend_mode);
@@ -696,7 +739,7 @@ pub(super) fn lerp_into_path(
     // Each sample of the lerp loads backdrop and blur, and the conversion loads the winding.
     let draws = 1 + u64::from(converts);
     session.charge(covers_cost(draws, draws + 1, visible.size()))?;
-    let backdrop = session.copy_backdrop_msaa()?;
+    let backdrop = session.copy_backdrop_msaa(visible)?;
     let paint = image_paint(target, [0; 2], target, 1.0, BlendMode::Normal);
     let fan = Fan::upload(session, flat.vertices(), &paint)?;
     let mode = COMPOSITE_MODE_BG_BLUR_LERP;

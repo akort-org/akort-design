@@ -14,6 +14,7 @@ use crate::kiwi::convert::{
     resolve_preserved_blob_payload,
 };
 use crate::limits::RequestMemoryBudget;
+use crate::raster::corner_radii::radii_arr;
 use crate::raster::geometry::{
     DecodedGlyphBlob, build_vector_path_checked, decode_glyph_blob_path, is_thin_shape,
     scale_vector_path_for_node, thin_shape_stroke, vector_scale_transform,
@@ -25,8 +26,7 @@ use super::record_ctx::RecordContext;
 use super::record_text::glyphs::instance_trail;
 use super::{PaintCmd, PathData, PathFillRule, PathId, PathVerb, StrokeSpec};
 use rounded_ring::{
-    build_per_side_stroke_path, dashed_centerline, exact_inside_ring,
-    has_distinct_per_side_weights, radii_arr,
+    build_per_side_stroke_path, dashed_centerline, exact_inside_ring, has_distinct_per_side_weights,
 };
 
 mod rounded_ring;

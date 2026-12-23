@@ -1,14 +1,24 @@
+use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, SQRT_2};
+
+use tiny_skia::PathBuilder;
+
 use crate::ir::CornerRadii;
+
+/// Radii up to this draw a square corner.
+pub(crate) const MIN_RADIUS: f32 = 1e-4;
+/// Smoothing up to this draws a plain arc.
+const MIN_SMOOTHING: f32 = 1e-4;
+/// Handle length of the cubic for a quarter circle of radius 1.
+const ARC_KAPPA: f32 = 0.552_284_8;
+
+/// The radii in the order TL, TR, BR, BL.
+pub(crate) fn radii_arr(r: CornerRadii) -> [f32; 4] {
+    [r.top_left, r.top_right, r.bottom_right, r.bottom_left]
+}
 
 /// Shrinks two radii that do not fit on a side of a `w` by `h` box; the other corners keep their size.
 pub(crate) fn clamp_corner_radii(w: f32, h: f32, radii: CornerRadii) -> CornerRadii {
-    let given = [
-        radii.top_left,
-        radii.top_right,
-        radii.bottom_right,
-        radii.bottom_left,
-    ]
-    .map(|r| r.max(0.0));
+    let given = radii_arr(radii).map(|r| r.max(0.0));
     let factors = corner_fit_factors(w, h, given, given);
     CornerRadii {
         top_left: given[0] * factors[0],
@@ -34,28 +44,185 @@ pub(crate) fn corner_fit_factors(w: f32, h: f32, rx: [f32; 4], ry: [f32; 4]) -> 
     ]
 }
 
-/// Where the corners of radius `r1` and `r2` begin on their `edge`: at `ext_factor` radii, or closer if that does not fit.
-pub(crate) fn clamp_edge_shoulders(r1: f32, r2: f32, ext_factor: f32, edge: f32) -> (f32, f32) {
-    let mut e1 = r1 * ext_factor;
-    let mut e2 = r2 * ext_factor;
-    if e1 + e2 > edge {
-        let avail = (edge - r1 - r2).max(0.0);
-        let extra1 = (e1 - r1).max(0.0);
-        let extra2 = (e2 - r2).max(0.0);
-        let extra_sum = extra1 + extra2;
-        if extra_sum > avail && extra_sum > 0.0 {
-            let k = avail / extra_sum;
-            e1 = r1 + extra1 * k;
-            e2 = r2 + extra2 * k;
+/// Limits `smoothing` at each corner, which starts within half the short side and short of its neighbour's arc.
+pub(crate) fn fit_smoothing(
+    [w, h]: [f32; 2],
+    rx: [f32; 4],
+    ry: [f32; 4],
+    smoothing: [f32; 4],
+) -> [f32; 4] {
+    let half = w.min(h) * 0.5;
+    let room = |radius: f32, side: f32, neighbour: f32| half.min(side - neighbour) / radius - 1.0;
+    [0, 1, 2, 3].map(|i| {
+        if rx[i] <= MIN_RADIUS || ry[i] <= MIN_RADIUS || !smoothing[i].is_finite() {
+            return 0.0;
         }
-        if e1 + e2 > edge && e1 + e2 > 0.0 {
-            let s = edge / (e1 + e2);
-            e1 *= s;
-            e2 *= s;
+        let room = room(rx[i], w, rx[i ^ 1]).min(room(ry[i], h, ry[3 - i]));
+        let fitted = smoothing[i].min(1.0).min(room);
+        if fitted > MIN_SMOOTHING { fitted } else { 0.0 }
+    })
+}
+
+/// Which point a closed outline starts at; both run clockwise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OutlineStart {
+    /// The start of the top side.
+    Top,
+    /// The end of the left side, where Skia starts, which sets the phase of dashes.
+    Left,
+}
+
+/// A box with elliptical corners that fit on its sides, in the order TL, TR, BR, BL.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RoundedBox {
+    /// `[x, y, w, h]`
+    pub(crate) rect: [f32; 4],
+    pub(crate) rx: [f32; 4],
+    pub(crate) ry: [f32; 4],
+    /// As given; [`fit_smoothing`] limits it.
+    pub(crate) smoothing: [f32; 4],
+}
+
+impl RoundedBox {
+    /// Adds the closed outline as Figma stores it: one cubic per plain corner, up to three per smooth one.
+    pub(crate) fn push_to(self, pb: &mut PathBuilder, start: OutlineStart) {
+        let [x, y, w, h] = self.rect;
+        let (mut rx, mut ry) = (self.rx, self.ry);
+        for (a, b) in rx.iter_mut().zip(ry.iter_mut()) {
+            if *a <= MIN_RADIUS || *b <= MIN_RADIUS {
+                (*a, *b) = (0.0, 0.0);
+            }
+        }
+        let smoothing = fit_smoothing([w, h], rx, ry, self.smoothing);
+        share_side(&mut rx, [0, 1], w);
+        share_side(&mut rx, [2, 3], w);
+        share_side(&mut ry, [1, 2], h);
+        share_side(&mut ry, [3, 0], h);
+        let (x1, y1) = (x + w, y + h);
+        let corner = |i: usize, vertex, back, ahead| Corner {
+            vertex,
+            back,
+            ahead,
+            smoothing: smoothing[i],
+        };
+        let top_left = corner(0, [x, y], [0.0, ry[0]], [rx[0], 0.0]);
+        let others = [
+            corner(1, [x1, y], [-rx[1], 0.0], [0.0, ry[1]]),
+            corner(2, [x1, y1], [0.0, -ry[2]], [-rx[2], 0.0]),
+            corner(3, [x, y1], [rx[3], 0.0], [0.0, -ry[3]]),
+        ];
+        match start {
+            OutlineStart::Top => pb.move_to(top_left.end()[0], top_left.end()[1]),
+            OutlineStart::Left => {
+                pb.move_to(top_left.start()[0], top_left.start()[1]);
+                top_left.push_to(pb);
+            }
+        }
+        for corner in others {
+            pb.line_to(corner.start()[0], corner.start()[1]);
+            corner.push_to(pb);
+        }
+        pb.line_to(top_left.start()[0], top_left.start()[1]);
+        if start == OutlineStart::Top {
+            top_left.push_to(pb);
+        }
+        pb.close();
+    }
+}
+
+/// Rounding can leave two fitted radii longer than their side together.
+fn share_side(radii: &mut [f32; 4], [a, b]: [usize; 2], side: f32) {
+    let sum = radii[a] + radii[b];
+    if sum > side && sum > 0.0 {
+        let factor = side / sum;
+        radii[a] *= factor;
+        radii[b] *= factor;
+    }
+}
+
+/// A corner on the way along an outline: its vertex, and one radius back and ahead along its two sides.
+#[derive(Debug, Clone, Copy)]
+struct Corner {
+    vertex: [f32; 2],
+    back: [f32; 2],
+    ahead: [f32; 2],
+    smoothing: f32,
+}
+
+impl Corner {
+    fn start(&self) -> [f32; 2] {
+        self.on_side(self.back)
+    }
+
+    fn end(&self) -> [f32; 2] {
+        self.on_side(self.ahead)
+    }
+
+    fn on_side(&self, side: [f32; 2]) -> [f32; 2] {
+        let reach = 1.0 + self.smoothing;
+        [0, 1].map(|axis| self.vertex[axis] + side[axis] * reach)
+    }
+
+    fn push_to(&self, pb: &mut PathBuilder) {
+        let mut cubic = |[a, b, to]: [[f32; 2]; 3]| {
+            pb.cubic_to(a[0], a[1], b[0], b[1], to[0], to[1]);
+        };
+        if self.back == self.ahead {
+            return;
+        }
+        if self.smoothing <= 0.0 {
+            let handle = |side: [f32; 2]| {
+                [0, 1].map(|axis| self.vertex[axis] + side[axis] - side[axis] * ARC_KAPPA)
+            };
+            cubic([handle(self.back), handle(self.ahead), self.end()]);
+            return;
+        }
+        let shape = SmoothCorner::new(f64::from(self.smoothing));
+        let at = |[back, ahead]: [f64; 2]| {
+            [0, 1].map(|axis| {
+                let offset =
+                    f64::from(self.back[axis]) * back + f64::from(self.ahead[axis]) * ahead;
+                (f64::from(self.vertex[axis]) + offset) as f32
+            })
+        };
+        let mirrored = |[back, ahead]: [f64; 2]| at([ahead, back]);
+        let [entry_a, entry_b, arc_start] = shape.entry;
+        cubic([at(entry_a), at(entry_b), at(arc_start)]);
+        if let Some(handle) = shape.arc_handle {
+            cubic([at(handle), mirrored(handle), mirrored(arc_start)]);
+        }
+        cubic([mirrored(entry_b), mirrored(entry_a), self.end()]);
+    }
+}
+
+/// Figma's published smooth corner of radius 1; points are distances from the vertex along the two sides.
+struct SmoothCorner {
+    /// The cubic that leaves the side at `1 + smoothing`, without that point.
+    entry: [[f64; 2]; 3],
+    /// First handle of the arc in the middle, which a smoothing of 1 leaves no room for.
+    arc_handle: Option<[f64; 2]>,
+}
+
+impl SmoothCorner {
+    fn new(smoothing: f64) -> Self {
+        let reach = 1.0 + smoothing;
+        let arc = FRAC_PI_2 * (1.0 - smoothing);
+        let (sin, cos) = (FRAC_PI_4 * smoothing).sin_cos();
+        let c = ((FRAC_PI_2 - arc) / 4.0).tan() * cos;
+        let d = c * (sin / cos);
+        let b = (reach - SQRT_2 * (arc / 2.0).sin() - c - d) / 3.0;
+        let arc_start = [reach - 3.0 * b - c, d];
+        let length = 4.0 / 3.0 * (arc / 4.0).tan();
+        let handle = [arc_start[0] - length * cos, arc_start[1] + length * sin];
+        Self {
+            entry: [[reach - 2.0 * b, 0.0], [reach - 3.0 * b, 0.0], arc_start],
+            arc_handle: (1.0 - smoothing > f64::from(MIN_SMOOTHING)).then_some(handle),
         }
     }
-    (e1, e2)
 }
+
+#[cfg(test)]
+mod outline_tests;
 
 #[cfg(test)]
 mod tests {
@@ -114,20 +281,5 @@ mod tests {
         assert_close(&factors, &[0.5, 0.5, 1.0, 1.0], "wide");
         let factors = corner_fit_factors(40.0, 30.0, [10.0; 4], [10.0, 30.0, 30.0, 10.0]);
         assert_close(&factors, &[1.0, 0.5, 0.5, 1.0], "tall");
-    }
-
-    #[test]
-    fn shoulders_share_the_room_of_an_edge() {
-        for (r1, r2, ext, want) in [
-            (64.0, 32.0, 1.0, (64.0, 32.0)),
-            (64.0, 32.0, 1.5, (64.0, 32.0)),
-            (48.0, 48.0, 1.5, (48.0, 48.0)),
-            (10.0, 20.0, 1.5, (15.0, 30.0)),
-            (50.0, 30.0, 1.5, (60.0, 36.0)),
-            (96.0, 96.0, 1.0, (48.0, 48.0)),
-        ] {
-            let got = clamp_edge_shoulders(r1, r2, ext, 96.0);
-            assert_close(&[got.0, got.1], &[want.0, want.1], &format!("{r1}/{r2}"));
-        }
     }
 }

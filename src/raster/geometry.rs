@@ -8,7 +8,7 @@ use crate::error::{DesignError, DesignResult};
 use crate::ir::{CornerRadii, EllipseArc, NodeKind, NodeRecord, Stroke, StrokeAlign, StrokeCap};
 use crate::limits::MAX_POLYGON_SIDES;
 
-use super::corner_radii::{clamp_corner_radii, clamp_edge_shoulders};
+use super::corner_radii::{MIN_RADIUS, OutlineStart, RoundedBox, clamp_corner_radii, radii_arr};
 use super::svg_export;
 
 /// Inner radius ratio from which an ellipse arc counts as a bare outline.
@@ -135,74 +135,18 @@ pub(crate) fn build_rounded_rect_path(
     if w <= 0.0 || h <= 0.0 {
         return None;
     }
-    let CornerRadii {
-        top_left: tl,
-        top_right: tr,
-        bottom_right: br,
-        bottom_left: bl,
-    } = clamp_corner_radii(w, h, radii);
-    if tl <= 1e-4 && tr <= 1e-4 && br <= 1e-4 && bl <= 1e-4 {
+    let radii = radii_arr(clamp_corner_radii(w, h, radii));
+    if radii.iter().all(|&r| r <= MIN_RADIUS) {
         return Rect::from_xywh(0.0, 0.0, w, h).map(PathBuilder::from_rect);
     }
-
-    let s = smoothing.clamp(0.0, 1.0);
-    let kappa = 0.552_284_8_f32;
-    // Squircle smoothing pulls the tangent handle slightly deeper into the corner while extending the shoulder along each edge.
-    let ext_factor = 1.0 + s * 0.52;
-    let handle_ratio = kappa + s * 0.12;
-
-    let (tl_x, tr_x) = clamp_edge_shoulders(tl, tr, ext_factor, w);
-    let (tr_y, br_y) = clamp_edge_shoulders(tr, br, ext_factor, h);
-    let (br_x, bl_x) = clamp_edge_shoulders(br, bl, ext_factor, w);
-    let (bl_y, tl_y) = clamp_edge_shoulders(bl, tl, ext_factor, h);
-
+    let outline = RoundedBox {
+        rect: [0.0, 0.0, w, h],
+        rx: radii,
+        ry: radii,
+        smoothing: [smoothing; 4],
+    };
     let mut pb = PathBuilder::new();
-    pb.move_to(tl_x, 0.0);
-    pb.line_to(w - tr_x, 0.0);
-    if tr > 1e-4 {
-        pb.cubic_to(
-            w - tr_x + tr_x * handle_ratio,
-            0.0,
-            w,
-            tr_y - tr_y * handle_ratio,
-            w,
-            tr_y,
-        );
-    }
-    pb.line_to(w, h - br_y);
-    if br > 1e-4 {
-        pb.cubic_to(
-            w,
-            h - br_y + br_y * handle_ratio,
-            w - br_x + br_x * handle_ratio,
-            h,
-            w - br_x,
-            h,
-        );
-    }
-    pb.line_to(bl_x, h);
-    if bl > 1e-4 {
-        pb.cubic_to(
-            bl_x - bl_x * handle_ratio,
-            h,
-            0.0,
-            h - bl_y + bl_y * handle_ratio,
-            0.0,
-            h - bl_y,
-        );
-    }
-    pb.line_to(0.0, tl_y);
-    if tl > 1e-4 {
-        pb.cubic_to(
-            0.0,
-            tl_y - tl_y * handle_ratio,
-            tl_x - tl_x * handle_ratio,
-            0.0,
-            tl_x,
-            0.0,
-        );
-    }
-    pb.close();
+    outline.push_to(&mut pb, OutlineStart::Top);
     pb.finish()
 }
 

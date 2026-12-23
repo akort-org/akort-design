@@ -1,7 +1,10 @@
 use tiny_skia::{Path, PathBuilder, Rect};
 
 use crate::ir::{CornerRadii, StrokeAlign, StrokeWeights};
-use crate::raster::corner_radii::{clamp_corner_radii, clamp_edge_shoulders, corner_fit_factors};
+use crate::raster::corner_radii::{
+    MIN_RADIUS, OutlineStart, RoundedBox, clamp_corner_radii, corner_fit_factors, fit_smoothing,
+    radii_arr,
+};
 use crate::raster::display_list::PathFillRule;
 
 pub(super) fn has_distinct_per_side_weights(sw: StrokeWeights, base: f32) -> bool {
@@ -71,6 +74,8 @@ pub(super) fn build_per_side_stroke_path(
         return None;
     }
     let add = |off: [f32; 4]| [0, 1, 2, 3].map(|i| if cr[i] > 1e-4 { cr[i] + off[i] } else { 0.0 });
+    // Taken from the shape, so that a corner without room for smoothing stays plain on both edges.
+    let smoothing = fit_smoothing([w, h], cr, cr, [smoothing; 4]);
     let mut pb = PathBuilder::new();
     let (ox, oy) = (add([ol, or_, or_, ol]), add([ot, ot, ob, ob]));
     push_elliptical_rounded_rect(&mut pb, [-ol, -ot, ow, oh], ox, oy, smoothing);
@@ -90,10 +95,6 @@ fn clean_non_neg(v: f32) -> f32 {
     if v.is_finite() { v.max(0.0) } else { 0.0 }
 }
 
-pub(super) fn radii_arr(r: CornerRadii) -> [f32; 4] {
-    [r.top_left, r.top_right, r.bottom_right, r.bottom_left]
-}
-
 fn map_radii(r: CornerRadii, f: impl Fn(f32) -> f32) -> CornerRadii {
     CornerRadii {
         top_left: f(r.top_left),
@@ -108,7 +109,7 @@ fn push_elliptical_rounded_rect(
     [x, y, w, h]: [f32; 4],
     rx: [f32; 4],
     ry: [f32; 4],
-    smoothing: f32,
+    smoothing: [f32; 4],
 ) {
     if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
         return;
@@ -127,31 +128,13 @@ fn push_elliptical_rounded_rect(
     }
     let fit = corner_fit_factors(w, h, rx, ry);
     let [rx, ry] = [rx, ry].map(|r| [0, 1, 2, 3].map(|i| r[i] * fit[i]));
-    let s = clean_non_neg(smoothing).min(1.0);
-    let (ext, hr) = (1.0 + s * 0.52, 0.552_284_8_f32 + s * 0.12);
-    let (lx, rx1) = clamp_edge_shoulders(rx[0], rx[1], ext, w);
-    let (ty, by) = clamp_edge_shoulders(ry[1], ry[2], ext, h);
-    let (bx, blx) = clamp_edge_shoulders(rx[2], rx[3], ext, w);
-    let (bly, tly) = clamp_edge_shoulders(ry[3], ry[0], ext, h);
-    let (x1, y1) = (x + w, y + h);
-    pb.move_to(x + lx, y);
-    pb.line_to(x1 - rx1, y);
-    if rx[1] > 1e-4 && ry[1] > 1e-4 {
-        pb.cubic_to(x1 - rx1 + rx1 * hr, y, x1, y + ty - ty * hr, x1, y + ty);
-    }
-    pb.line_to(x1, y1 - by);
-    if rx[2] > 1e-4 && ry[2] > 1e-4 {
-        pb.cubic_to(x1, y1 - by + by * hr, x1 - bx + bx * hr, y1, x1 - bx, y1);
-    }
-    pb.line_to(x + blx, y1);
-    if rx[3] > 1e-4 && ry[3] > 1e-4 {
-        pb.cubic_to(x + blx - blx * hr, y1, x, y1 - bly + bly * hr, x, y1 - bly);
-    }
-    pb.line_to(x, y + tly);
-    if rx[0] > 1e-4 && ry[0] > 1e-4 {
-        pb.cubic_to(x, y + tly - tly * hr, x + lx - lx * hr, y, x + lx, y);
-    }
-    pb.close();
+    let outline = RoundedBox {
+        rect: [x, y, w, h],
+        rx,
+        ry,
+        smoothing,
+    };
+    outline.push_to(pb, OutlineStart::Top);
 }
 
 /// The line the dashes of an aligned stroke run along: half a weight inside or outside the box.
@@ -185,32 +168,18 @@ fn build_skia_order_rrect(
     if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
         return None;
     }
-    let [tl, tr, br, bl] = radii_arr(clamp_corner_radii(w, h, radii));
-    if [tl, tr, br, bl].iter().all(|&r| r <= 1e-4) {
+    let radii = radii_arr(clamp_corner_radii(w, h, radii));
+    if radii.iter().all(|&r| r <= MIN_RADIUS) {
         return Rect::from_xywh(x, y, w, h).map(PathBuilder::from_rect);
     }
-    let k = 0.552_284_8_f32 + smoothing.clamp(0.0, 1.0) * 0.12;
-    let (x1, y1) = (x + w, y + h);
+    let outline = RoundedBox {
+        rect: [x, y, w, h],
+        rx: radii,
+        ry: radii,
+        smoothing: [smoothing; 4],
+    };
     let mut pb = PathBuilder::new();
-    // Start at the top-left arc entry (x, y + tl) clockwise to match Skia RRect dash phase.
-    pb.move_to(x, y + tl);
-    if tl > 1e-4 {
-        pb.cubic_to(x, y + tl - tl * k, x + tl - tl * k, y, x + tl, y);
-    }
-    pb.line_to(x1 - tr, y);
-    if tr > 1e-4 {
-        pb.cubic_to(x1 - tr + tr * k, y, x1, y + tr - tr * k, x1, y + tr);
-    }
-    pb.line_to(x1, y1 - br);
-    if br > 1e-4 {
-        pb.cubic_to(x1, y1 - br + br * k, x1 - br + br * k, y1, x1 - br, y1);
-    }
-    pb.line_to(x + bl, y1);
-    if bl > 1e-4 {
-        pb.cubic_to(x + bl - bl * k, y1, x, y1 - bl + bl * k, x, y1 - bl);
-    }
-    pb.line_to(x, y + tl);
-    pb.close();
+    outline.push_to(&mut pb, OutlineStart::Left);
     pb.finish()
 }
 

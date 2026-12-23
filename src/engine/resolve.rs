@@ -139,9 +139,12 @@ pub(crate) fn resolve_scoped_view(
 /// layers of an instance, so for such a file the engine is the only authority.
 fn figma_render_facts(doc: &AkDesignDocument) -> Option<&RenderFacts> {
     let message = doc.preserved.as_deref()?.wire_store.render_only.as_ref()?;
+    if message.is_compiled_from_akdesign() {
+        return None;
+    }
     let facts = message.render_facts();
-    let is_authored = || doc.nodes.values().any(|node| node.source_id.is_some());
-    (!facts.is_empty() && !(facts.boxes.is_empty() && is_authored())).then_some(facts)
+    let is_authored = doc.nodes.values().any(|node| node.source_id.is_some());
+    (!facts.is_empty() && !is_authored).then_some(facts)
 }
 
 /// What makes the sizes stored in a file unusable for this view.

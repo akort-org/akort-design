@@ -249,7 +249,8 @@ impl DesignEngine {
         let targets = node_id.as_ref().map(std::slice::from_ref);
         let scope = RenderScope::for_targets(targets, req.viewport.is_some());
         let source = FigImportSource::Bytes(&fig_bytes);
-        let imported = import_fig_for_render(source, scope, budget, limits)?;
+        let mut imported = import_fig_for_render(source, scope, budget, limits)?;
+        imported.0.mark_compiled_from_akdesign();
         drop((fig_bytes, guard));
         let compiled = CompiledFig {
             artifact,
@@ -286,7 +287,8 @@ impl DesignEngine {
         let targets = node_id.as_ref().map(std::slice::from_ref);
         let scope = RenderScope::for_targets(targets, req.viewport.is_some());
         let source = FigImportSource::File(section);
-        let imported = import_fig_for_render(source, scope, budget, limits)?;
+        let mut imported = import_fig_for_render(source, scope, budget, limits)?;
+        imported.0.mark_compiled_from_akdesign();
         self.render_imported_fig_with_limits(compiled, imported, node_id, req, budget, limits)
     }
 

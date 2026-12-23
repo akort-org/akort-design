@@ -8,8 +8,8 @@ use crate::error::{DesignError, DesignResult};
 use crate::ir::binding::{BindingField, effective_binding};
 use crate::ir::{
     AkDesignDocument, CapabilityDiagnostic, ExpandedInstance, IMPORT_DIAGNOSTIC_MAX_SAMPLES,
-    LayoutBox, NodeId, NodeKind, NodeRecord, OccurrenceId, PageMeta, PreservedFigData, RenderFacts,
-    ResolvedView, SizingMode, StoredBoxTable, Transform2D, WireGuid,
+    LayoutBox, LayoutMode, NodeId, NodeKind, NodeRecord, OccurrenceId, PageMeta, PreservedFigData,
+    RenderFacts, ResolvedView, SizingMode, StoredBoxTable, Transform2D, WireGuid,
 };
 use crate::limits::DesignLimits;
 use crate::traits::TextShaper;
@@ -295,20 +295,108 @@ impl MissingFinder<'_> {
             .is_some_and(|occ| occ.node.visible)
     }
 
-    fn size_if_missing(&self, layer: &ExpandedInstance, entered: bool) -> Option<(f32, f32)> {
+    fn size_if_missing(&mut self, layer: &ExpandedInstance, entered: bool) -> Option<(f32, f32)> {
         let component_id = layer.component_id.as_ref()?;
         let component = self.geometry.doc.nodes.get(component_id)?;
         let guid = self.geometry.guid_of(component_id);
-        if entered && self.geometry.stores_layers(&self.trail, guid) {
-            return None;
-        }
         let trail = entered.then_some(self.trail.as_slice());
         let (size, _) = self
             .geometry
             .box_of(trail, &layer.source_node_id, &layer.effective_node);
+        if entered && self.geometry.stores_layers(&self.trail, guid) {
+            return self.has_unplaced_flow_change(layer, 0).then_some(size);
+        }
         let differs = |a: f32, b: f32| (a - b).abs() > SIZE_EPSILON;
         let resized = differs(size.0, component.width) || differs(size.1, component.height);
         (resized || self.shows_other_text(layer, 0)).then_some(size)
+    }
+
+    /// Whether an auto-layout container below `layer` has a `Hug` child whose stored descendant exceeds the
+    /// child's own box while the child itself has no stored size (for example, a slot instance whose
+    /// `derivedSymbolData` only names deep text leaves).
+    fn has_unplaced_flow_change(&mut self, layer: &ExpandedInstance, depth: usize) -> bool {
+        if depth > self.geometry.max_ast_depth {
+            return false;
+        }
+        let has_flow = layer
+            .effective_node
+            .auto_layout
+            .as_ref()
+            .is_some_and(|layout| layout.mode != LayoutMode::None);
+        for child_id in &layer.children {
+            let Some(child) = self.view.instances.get(child_id) else {
+                continue;
+            };
+            if !self.is_visible(child) {
+                continue;
+            }
+            let is_flow_child = has_flow && !child.effective_node.layout_positioning_absolute;
+            let entered = self.geometry.enter(&mut self.trail, &child.source_node_id);
+            let stored_size = entered
+                .then(|| self.geometry.boxes.lookup(&self.trail).0)
+                .flatten();
+            let is_instance = child.effective_node.kind == NodeKind::Instance;
+            let hug_overflow = is_flow_child
+                && stored_size.is_none()
+                && self.hug_child_exceeded_by_stored_descendant(child, entered, is_instance);
+            if entered && !is_instance {
+                self.trail.pop();
+            }
+            if hug_overflow || self.has_unplaced_flow_change(child, depth + 1) {
+                if entered && is_instance {
+                    self.trail.pop();
+                }
+                return true;
+            }
+            if entered && is_instance {
+                self.trail.pop();
+            }
+        }
+        false
+    }
+
+    fn hug_child_exceeded_by_stored_descendant(
+        &mut self,
+        child: &ExpandedInstance,
+        child_entered: bool,
+        child_is_instance: bool,
+    ) -> bool {
+        let node = &child.effective_node;
+        let hug_h = node.layout_sizing_h == SizingMode::Hug;
+        let hug_v = node.layout_sizing_v == SizingMode::Hug;
+        let has_flow = node
+            .auto_layout
+            .as_ref()
+            .is_some_and(|layout| layout.mode != LayoutMode::None);
+        if (!hug_h && !hug_v) || !has_flow {
+            return false;
+        }
+        let (own_size, _) = self.geometry.own_box(&child.source_node_id, node);
+        let popped = child_entered && !child_is_instance;
+        let saved = popped.then(|| self.trail.pop()).flatten();
+        let exceeded = child.children.iter().any(|grand_id| {
+            let Some(grand) = self.view.instances.get(grand_id) else {
+                return false;
+            };
+            if !self.is_visible(grand) || grand.effective_node.layout_positioning_absolute {
+                return false;
+            }
+            let entered = self.geometry.enter(&mut self.trail, &grand.source_node_id);
+            let stored = entered
+                .then(|| self.geometry.boxes.get(&self.trail).and_then(|b| b.size))
+                .flatten();
+            if entered {
+                self.trail.pop();
+            }
+            let Some([w, h]) = stored else {
+                return false;
+            };
+            (hug_h && w > own_size.0 + SIZE_EPSILON) || (hug_v && h > own_size.1 + SIZE_EPSILON)
+        });
+        if let Some(guid) = saved {
+            self.trail.push(guid);
+        }
+        exceeded
     }
 
     /// Whether a text below `layer` was replaced; Figma stores a row for it, an edited file has none.

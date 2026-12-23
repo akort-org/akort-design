@@ -380,7 +380,7 @@ fn scoped_import_of_large_files_stays_within_its_budget() {
     let oracle = std::env::var("AKORT_FIGMA_ORACLE").expect("AKORT_FIGMA_ORACLE is set");
     for (suite, max_peak, max_retained) in [
         ("sds", 32 * MB, 32 * MB),
-        ("material3", 62 * MB, 40 * MB),
+        ("material3", 62 * MB, 32 * MB),
         ("carbon", 40 * MB, 22 * MB),
     ] {
         let dir = std::path::Path::new(&oracle).join(suite);

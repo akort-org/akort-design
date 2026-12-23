@@ -32,6 +32,7 @@ struct BlockMessage {
     records: RecordBlocks,
     blob_data: Vec<u8>,
     facts: RenderFacts,
+    compiled_from_akdesign: bool,
     /// Pays for a compaction.
     budget: RequestMemoryBudget,
 }
@@ -41,6 +42,7 @@ impl PartialEq for BlockMessage {
         self.records == other.records
             && self.blob_data == other.blob_data
             && self.facts == other.facts
+            && self.compiled_from_akdesign == other.compiled_from_akdesign
     }
 }
 
@@ -104,6 +106,18 @@ impl RenderOnlyMessage {
     /// The stored geometry; empty until the import attaches it.
     pub fn render_facts(&self) -> &RenderFacts {
         &self.0.facts
+    }
+
+    /// Whether this render-only import came from compiling an `.akdesign` document.
+    pub fn is_compiled_from_akdesign(&self) -> bool {
+        self.0.compiled_from_akdesign
+    }
+
+    /// Marks this uniquely owned message as compiled from `.akdesign` so layout runs through the engine.
+    pub(crate) fn mark_compiled_from_akdesign(&mut self) {
+        if let Some(message) = Arc::get_mut(&mut self.0) {
+            message.compiled_from_akdesign = true;
+        }
     }
 
     /// Shrinks `facts`, shrinks `charge` to their heap bytes and moves it into `reservation`, which covers this message.
@@ -500,6 +514,7 @@ impl<'a> RetainedMessageBuilder<'a> {
             records,
             blob_data,
             facts: RenderFacts::default(),
+            compiled_from_akdesign: false,
             budget: budget.clone(),
         }));
         let slice_bytes = blob_slices.capacity() * size_of::<WireBlobSlice>();

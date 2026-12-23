@@ -267,7 +267,8 @@ impl DesignEngine {
         drop(linked);
         let section = self.open_compiled_fig_section(&compiled.artifact, limits)?;
         let source = FigImportSource::File(&section);
-        let (doc, assets) = import_fig_for_render(source, scope, budget, limits)?;
+        let (mut doc, assets) = import_fig_for_render(source, scope, budget, limits)?;
+        doc.mark_compiled_from_akdesign();
         Ok(LoadedSource {
             doc: DirectRenderDoc::Fig(Box::new(doc)),
             assets,

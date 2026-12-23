@@ -27,7 +27,7 @@ use crate::harness::{
 };
 
 const BASELINE_AKDESIGN_SHA256: &str =
-    "d14e0b9d44be22944337cc9a37b28a14149015c538d7c86f0eddf9fa5fdb244f";
+    "0187e047459d80e4e259b1f11a1753ca73b60150d665323eaeb2eaad614cb098";
 const BASELINE_REBUILT_FIG_SHA256: &str =
     "414c5d157f618c6bf428cff8cb2cbbcebc2172ed143cfc5fab2d1169da00b1ea";
 

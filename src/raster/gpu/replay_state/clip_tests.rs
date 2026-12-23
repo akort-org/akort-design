@@ -2,7 +2,7 @@
 
 use super::super::flatten::{FrameFlattenTracker, flatten_path};
 use super::super::replay_state_tests::{BLACK, MIB, Rig};
-use super::clips::filled_core;
+use super::clips::{clip_sync_cost, filled_core};
 use super::*;
 use crate::ir::CornerRadii;
 use crate::raster::geometry::build_rounded_rect_path;
@@ -75,13 +75,13 @@ fn gpu_rounded_clips_mark_corners_and_outlive_the_clips_above_them() {
     let card = rounded([10.0, 20.0, 700.0, 500.0], 16.0, 0.0);
     let bounds = area([10, 20, 710, 520]);
     let texels = |session: &GpuReplaySession<'_>| session.work.texel_ops();
-    let whole = 4 * 700 * 500;
+    let whole = clip_sync_cost(&[], [(&*card, &[bounds][..])], FRAME).texels;
 
     session.push_clip(card, false).unwrap();
     let before = texels(&session);
     assert!(session.sync_clips(bounds).unwrap());
     let marked = texels(&session) - before;
-    // The two bands of corners take a sixteenth of the card, each drawn by fan, cover and mark.
+    // Marking only the corner boxes must cost far less than marking the whole card with the same fan.
     assert!((1..whole / 4).contains(&marked), "{marked}");
 
     // A clip that cuts nothing where the marks hold leaves them alone when it goes.

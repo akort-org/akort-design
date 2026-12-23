@@ -1,6 +1,7 @@
 pub mod noise;
 mod resolve;
 mod store;
+pub mod tent;
 
 pub use crate::ir::backend::FigmaRounding;
 pub use resolve::{

@@ -1,0 +1,343 @@
+use std::ops::Range;
+
+use super::{PASS_COUNT, SAMPLE_OFFSETS_SIXTEENTHS};
+use crate::error::{DesignError, DesignResult};
+
+/// Points at which the kernel is sampled along one axis.
+pub const TENT_POINTS: usize = 4;
+
+/// The offset shape before spread, in canvas texels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TentCaster {
+    pub x: [f64; 2],
+    pub y: [f64; 2],
+    /// Already limited by `clamp_corner_radii`.
+    pub corner_radius: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TentKind {
+    Drop,
+    Inner,
+}
+
+/// S10: a shadow of a rounded rect under a tent kernel, for blur radii above 0.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TentShadow {
+    kind: TentKind,
+    x: Span,
+    y: Span,
+    corner_radius: f64,
+    blur_radius: f64,
+}
+
+/// One sample row or column; every length but `centre_distance` is in blur radii.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TentLine<T = f32> {
+    /// Distance to the centre in texels; the line that is farther from it supplies `gain`, `weights` and `reach`.
+    pub centre_distance: T,
+    /// Signed distance to the nearer edge: positive inside for `Drop`, positive outside for `Inner`.
+    pub near_edge: T,
+    /// Distance to the farther edge.
+    pub far_edge: T,
+    /// Tent integral across this axis for `Drop`, one minus it for `Inner`.
+    pub gain: T,
+    /// Sums to 1, or all 0 where the kernel misses the rect.
+    pub weights: [T; TENT_POINTS],
+    /// Per kernel point 1 - inset for `Drop` and 1 + inset for `Inner`; half-width = half side - inset.
+    pub reach: [T; TENT_POINTS],
+}
+
+/// Lines indexed by position in the requested range, then by pass.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TentTables {
+    pub kind: TentKind,
+    pub first_column: i32,
+    pub first_row: i32,
+    pub columns: Vec<[TentLine; PASS_COUNT]>,
+    pub rows: Vec<[TentLine; PASS_COUNT]>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Span {
+    low: f64,
+    high: f64,
+}
+
+impl Span {
+    fn centre(self) -> f64 {
+        f64::midpoint(self.low, self.high)
+    }
+
+    fn half(self) -> f64 {
+        (self.high - self.low) / 2.0
+    }
+
+    /// Moves both edges out by `outset`; a span that would turn inside out becomes its centre.
+    fn grown(self, outset: f64) -> Self {
+        let (low, high) = (self.low - outset, self.high + outset);
+        if low > high {
+            let centre = self.centre();
+            return Self {
+                low: centre,
+                high: centre,
+            };
+        }
+        Self { low, high }
+    }
+}
+
+/// The kernel points along one axis that fall on the rect.
+struct Quadrature {
+    integral: f64,
+    weights: [f64; TENT_POINTS],
+    /// Width of the corner arc at each point; the full corner radius between the corners.
+    arcs: [f64; TENT_POINTS],
+}
+
+impl Quadrature {
+    fn total(&self) -> f64 {
+        self.weights.iter().sum()
+    }
+}
+
+/// Integral of the unit tent from minus infinity to `t` blur radii.
+fn tent_integral(t: f64) -> f64 {
+    let t = t.clamp(-1.0, 1.0);
+    if t < 0.0 {
+        0.5 * ((1.0 + t) * (1.0 + t))
+    } else {
+        1.0 - 0.5 * ((1.0 - t) * (1.0 - t))
+    }
+}
+
+fn sample_position(index: i32, pass: usize, axis: usize) -> f64 {
+    f64::from(index) + f64::from(SAMPLE_OFFSETS_SIXTEENTHS[pass][axis]) / 16.0
+}
+
+impl TentShadow {
+    /// `spread` grows a drop shadow and shrinks the opening of an inner one; all lengths are in canvas texels.
+    pub fn new(
+        kind: TentKind,
+        caster: TentCaster,
+        spread: f64,
+        blur_radius: f64,
+    ) -> DesignResult<Self> {
+        let invalid = |reason: &str| {
+            DesignError::Internal(format!(
+                "tent shadow: {reason} ({kind:?}, {caster:?}, spread {spread}, blur radius {blur_radius})"
+            ))
+        };
+        let [x, y] = [caster.x, caster.y].map(|[low, high]| Span { low, high });
+        let edges = [x.low, x.high, y.low, y.high];
+        if !edges.iter().all(|edge| edge.is_finite()) || !spread.is_finite() {
+            return Err(invalid("edges and spread must be finite"));
+        }
+        if x.low > x.high || y.low > y.high {
+            return Err(invalid("edges are out of order"));
+        }
+        if !blur_radius.is_finite() || blur_radius <= 0.0 {
+            return Err(invalid("blur radius must be above 0"));
+        }
+        // Callers derive edges and radius in f32, so a full radius may exceed the half side by a few ulps.
+        let slack =
+            4.0 * f64::from(f32::EPSILON) * edges.iter().fold(0.0, |m: f64, e| m.max(e.abs()));
+        let limit = x.half().min(y.half());
+        if !(0.0..=limit + slack).contains(&caster.corner_radius) {
+            return Err(invalid(
+                "corner radius must be between 0 and half the short side",
+            ));
+        }
+        let outset = match kind {
+            TentKind::Drop => spread,
+            TentKind::Inner => -spread,
+        };
+        Ok(Self {
+            kind,
+            x: x.grown(outset),
+            y: y.grown(outset),
+            corner_radius: (caster.corner_radius.min(limit) + outset).max(0.0),
+            blur_radius,
+        })
+    }
+
+    /// The strength of the shadow at one sample, straight from the formula in f64.
+    pub fn reference(&self, column: i32, row: i32, pass: usize) -> f64 {
+        self.strength_at(
+            sample_position(column, pass, 0),
+            sample_position(row, pass, 1),
+        )
+    }
+
+    fn strength_at(&self, x: f64, y: f64) -> f64 {
+        let is_beside = (x - self.x.centre()).abs() > (y - self.y.centre()).abs();
+        // Without corners both axes give the same product.
+        let coverage = if self.corner_radius == 0.0 || is_beside {
+            self.coverage_along(self.y, y, self.x, x)
+        } else {
+            self.coverage_along(self.x, x, self.y, y)
+        };
+        match self.kind {
+            TentKind::Drop => coverage,
+            TentKind::Inner => 1.0 - coverage,
+        }
+    }
+
+    /// Samples the kernel along `along` and integrates it exactly across `across`.
+    fn coverage_along(
+        &self,
+        along: Span,
+        position: f64,
+        across: Span,
+        across_position: f64,
+    ) -> f64 {
+        let points = self.quadrature(along, position);
+        let total = points.total();
+        if total == 0.0 {
+            return 0.0;
+        }
+        let offset = across_position - across.centre();
+        let mut sum = 0.0;
+        for (weight, arc) in points.weights.iter().zip(points.arcs) {
+            let half = across.half() - self.corner_radius + arc;
+            let covered = tent_integral((offset + half) / self.blur_radius)
+                - tent_integral((offset - half) / self.blur_radius);
+            sum += weight * covered;
+        }
+        sum * (points.integral / total)
+    }
+
+    fn quadrature(&self, span: Span, position: f64) -> Quadrature {
+        let (radius, corner) = (self.blur_radius, self.corner_radius);
+        let (first, last) = (span.low - position, span.high - position);
+        let low = (-radius).clamp(first, last);
+        let high = radius.clamp(first, last);
+        let step = (high - low) / TENT_POINTS as f64;
+        let mut points = Quadrature {
+            integral: tent_integral(-low / radius) - tent_integral(-high / radius),
+            weights: [0.0; TENT_POINTS],
+            arcs: [0.0; TENT_POINTS],
+        };
+        for point in 0..TENT_POINTS {
+            let start = low + point as f64 * step;
+            let middle = f64::midpoint(start, start + step);
+            let height = (1.0 - middle.abs() / radius).max(0.0) / radius;
+            let from_centre = (position + middle - span.centre()).abs();
+            let into_corner = (span.half() - corner - from_centre).min(0.0);
+            points.weights[point] = height * step;
+            points.arcs[point] = (corner * corner - into_corner * into_corner)
+                .max(0.0)
+                .sqrt();
+        }
+        points
+    }
+
+    fn line(&self, span: Span, position: f64) -> TentLine<f64> {
+        let points = self.quadrature(span, position);
+        let total = points.total();
+        let outside = (span.low - position).max(position - span.high) / self.blur_radius;
+        let far_edge = (position - span.low).max(span.high - position) / self.blur_radius;
+        let inset = |arc: f64| (self.corner_radius - arc) / self.blur_radius;
+        let (near_edge, gain, reach) = match self.kind {
+            TentKind::Drop => (
+                -outside,
+                points.integral,
+                points.arcs.map(|arc| 1.0 - inset(arc)),
+            ),
+            TentKind::Inner => (
+                outside,
+                1.0 - points.integral,
+                points.arcs.map(|arc| 1.0 + inset(arc)),
+            ),
+        };
+        TentLine {
+            centre_distance: (position - span.centre()).abs(),
+            near_edge,
+            far_edge,
+            gain,
+            weights: points
+                .weights
+                .map(|weight| if total == 0.0 { 0.0 } else { weight / total }),
+            reach,
+        }
+    }
+
+    /// The lines for the visible texels; both ranges are absolute canvas positions.
+    pub fn tables(&self, columns: Range<i32>, rows: Range<i32>) -> TentTables {
+        let lines = |span: Span, axis: usize, range: Range<i32>| {
+            range
+                .map(|index| {
+                    std::array::from_fn(|pass| {
+                        rounded(self.line(span, sample_position(index, pass, axis)))
+                    })
+                })
+                .collect()
+        };
+        TentTables {
+            kind: self.kind,
+            first_column: columns.start,
+            first_row: rows.start,
+            columns: lines(self.x, 0, columns),
+            rows: lines(self.y, 1, rows),
+        }
+    }
+}
+
+/// The only step from f64 to f32.
+fn rounded(line: TentLine<f64>) -> TentLine {
+    let round = |value: f64| value as f32;
+    TentLine {
+        centre_distance: round(line.centre_distance),
+        near_edge: round(line.near_edge),
+        far_edge: round(line.far_edge),
+        gain: round(line.gain),
+        weights: line.weights.map(round),
+        reach: line.reach.map(round),
+    }
+}
+
+impl TentTables {
+    /// The strength at one sample inside the table's ranges, in the shader's f32 steps.
+    pub fn evaluate(&self, column: i32, row: i32, pass: usize) -> f32 {
+        let column = &self.columns[(column - self.first_column) as usize][pass];
+        let row = &self.rows[(row - self.first_row) as usize][pass];
+        evaluate_lines(self.kind, column, row)
+    }
+}
+
+/// Only add, multiply, clamp and select, no product fused; `Inner` averages 1 - coverage because 1 - `Drop` loses strengths below 2^-25.
+fn evaluate_lines(kind: TentKind, column: &TentLine, row: &TentLine) -> f32 {
+    let (along, across) = if column.centre_distance > row.centre_distance {
+        (row, column)
+    } else {
+        (column, row)
+    };
+    let mut sum = 0.0;
+    for (weight, reach) in along.weights.iter().zip(along.reach) {
+        let near = (reach + across.near_edge).clamp(0.0, 2.0);
+        let rest = 2.0 - near;
+        let area = if near < 1.0 {
+            0.5 * (near * near)
+        } else {
+            1.0 - 0.5 * (rest * rest)
+        };
+        let far_reach = match kind {
+            TentKind::Drop => 2.0 - reach,
+            TentKind::Inner => reach,
+        };
+        let far = (far_reach - across.far_edge).max(0.0);
+        let beyond = 0.5 * (far * far);
+        let value = match kind {
+            TentKind::Drop => (area - beyond).max(0.0),
+            TentKind::Inner => area + beyond,
+        };
+        sum += weight * value;
+    }
+    match kind {
+        TentKind::Drop => along.gain * sum,
+        TentKind::Inner => along.gain + (1.0 - along.gain) * sum,
+    }
+}
+
+#[cfg(test)]
+mod tests;

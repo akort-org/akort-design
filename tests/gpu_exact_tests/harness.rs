@@ -4,14 +4,15 @@ use akort_design::raster::display_list::{
     DisplayList, DisplayListBuilder, PaintCmd, PathFillRule, PathId, ResolvedPaint,
 };
 use akort_design::raster::exact::{
-    PASS_COUNT, SAMPLE_OFFSETS_SIXTEENTHS, blend_passes, pass_store,
+    PASS_COUNT, SAMPLE_OFFSETS_SIXTEENTHS, blend_passes, pass_store, unpremultiply,
 };
 use akort_design::raster::gpu::device::{GpuContext, TexturePool};
 use akort_design::raster::gpu::images::GpuImageCache;
 use akort_design::raster::gpu::pipelines::GpuPipelines;
 use akort_design::raster::gpu::readback::readback_texture_rgba_blocking;
 use akort_design::raster::gpu::replay::{
-    GpuReplayResources, GpuReplayTarget, render_display_list_to_texture,
+    GpuReplayResources, GpuReplayTarget, render_display_list_to_rgba_blocking,
+    render_display_list_to_texture,
 };
 use akort_design::traits::AssetLookup;
 use tiny_skia::{PathBuilder, Rect};
@@ -111,8 +112,18 @@ impl Gpu {
         let ([width, height], vram) = (view.size, self.ctx.vram_budget());
         let (ctx, texture) = (&self.ctx, output.texture());
         let (pixels, _reservation) =
-            readback_texture_rgba_blocking(ctx, vram, &self.budget, texture, width, height, false)
+            readback_texture_rgba_blocking(ctx, vram, &self.budget, texture, width, height, None)
                 .unwrap();
+        pixels.as_chunks::<4>().0.to_vec()
+    }
+
+    /// Pixels as written to the PNG; any diagnostic is a failure.
+    pub fn straight(&mut self, dl: &DisplayList, view: View) -> Vec<[u8; 4]> {
+        let mut found: Vec<CapabilityDiagnostic> = Vec::new();
+        let (pixels, _reservation) =
+            render_display_list_to_rgba_blocking(self.resources(), dl, view.target(), &mut found)
+                .unwrap();
+        assert!(found.is_empty(), "{found:?}");
         pixels.as_chunks::<4>().0.to_vec()
     }
 }
@@ -177,6 +188,15 @@ pub fn fill(path: PathId, ink: [u8; 4]) -> PaintCmd {
         blend_mode: BlendMode::Normal,
         opacity: 1.0,
     }
+}
+
+/// [`assert_exact`] for PNG pixels; `expected` is premultiplied.
+pub fn assert_exact_straight(what: &str, view: View, actual: &[[u8; 4]], expected: &[[u8; 4]]) {
+    let expected: Vec<_> = expected
+        .iter()
+        .map(|&pixel| unpremultiply(pixel, view.rounding))
+        .collect();
+    assert_exact(&format!("{what}, straight"), view, actual, &expected);
 }
 
 pub fn assert_exact(what: &str, view: View, actual: &[[u8; 4]], expected: &[[u8; 4]]) {

@@ -597,7 +597,7 @@ pub(crate) fn render_svg_to_rgba(svg: &str) -> RgbaImage {
     RgbaImage {
         width: pixmap.width(),
         height: pixmap.height(),
-        pixels: pixmap.take_demultiplied(),
+        pixels: crate::figma_bytes::png_pixels(pixmap),
         budget_guard: akort_design::limits::ReservationHandle::default(),
     }
 }

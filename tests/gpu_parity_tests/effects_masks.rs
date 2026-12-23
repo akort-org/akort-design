@@ -14,7 +14,7 @@ use akort_design::raster::gpu::flatten::{
 use akort_design::raster::gpu::replay_state::{FrameArea, clip_sync_cost, fan_cost};
 use akort_design::raster::gpu::{MAX_GPU_TEXEL_OPS, NATIVE_VRAM_BUDGET_BYTES};
 use akort_design::raster::{RenderBackend, RequestMemoryBudget};
-use tiny_skia::{Path, PathBuilder, PremultipliedColorU8, Rect};
+use tiny_skia::{Path, PathBuilder, Rect};
 
 use crate::{
     ALIGNED, ANTIALIASED, Scene, assert_parity, effect, filled, has_diag, node, pixel_at,
@@ -551,17 +551,19 @@ fn luminance_masks_round_up_to_the_exact_byte() {
         return;
     }
     // Premultiplied mask pixels; the greys exceed a whole number only by f32 rounding.
-    for (mask, coverage) in [
-        ([255, 0, 0, 255], 55),
-        ([0, 255, 0, 255], 183),
-        ([0, 0, 255, 255], 19),
-        ([128, 0, 0, 128], 28),
-        ([0, 0, 128, 128], 10),
-        ([12, 200, 34, 255], 149),
-        ([255, 128, 64, 255], 151),
-        ([35, 35, 35, 255], 36),
-        ([140, 140, 140, 255], 141),
+    // The straight colours come from the Python reference of the export rounding.
+    for (mask, coverage, [r, g, b]) in [
+        ([255, 0, 0, 255], 55, [255, 130, 42]),
+        ([0, 255, 0, 255], 183, [255, 128, 40]),
+        ([0, 0, 255, 255], 19, [255, 134, 40]),
+        ([128, 0, 0, 128], 28, [255, 127, 46]),
+        ([0, 0, 128, 128], 10, [255, 127, 51]),
+        ([12, 200, 34, 255], 149, [255, 128, 41]),
+        ([255, 128, 64, 255], 151, [255, 128, 40]),
+        ([35, 35, 35, 255], 36, [255, 127, 42]),
+        ([140, 140, 140, 255], 141, [255, 128, 42]),
     ] {
+        let expected = [r, g, b, coverage];
         let exact = luminance(mask);
         assert_eq!(exact.ceil() as u8, coverage, "{mask:?}");
         assert_ne!(exact.round() as u8, coverage, "{mask:?}");
@@ -574,11 +576,6 @@ fn luminance_masks_round_up_to_the_exact_byte() {
         let mut scene = Scene::board(16.0, 16.0, vec![source, content]);
         scene.background = None;
 
-        let masked = CONTENT.map(|c| ((u32::from(c) * u32::from(coverage) + 255) >> 8) as u8);
-        assert_eq!(masked[3], coverage);
-        let masked = PremultipliedColorU8::from_rgba(masked[0], masked[1], masked[2], masked[3]);
-        let masked = masked.unwrap().demultiply();
-        let expected = [masked.red(), masked.green(), masked.blue(), masked.alpha()];
         for backend in BACKENDS {
             let out = scene.render(backend);
             assert_eq!(

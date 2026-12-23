@@ -107,7 +107,7 @@ impl Rig {
         session.finish()?;
         let (texture, budget) = (blurred.texture(), &self.budget);
         let read =
-            readback_texture_rgba_blocking(&self.ctx, vram, budget, texture, width, height, false);
+            readback_texture_rgba_blocking(&self.ctx, vram, budget, texture, width, height, None);
         read.map(|(bytes, _)| (bytes, found))
     }
 

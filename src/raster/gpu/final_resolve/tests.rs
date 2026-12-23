@@ -175,7 +175,7 @@ fn resolved(rig: &mut Rig, samples: &Samples, size: [u32; 2], rounding: FigmaRou
     let (vram, [width, height]) = (rig.ctx.vram_budget(), size);
     let texture = output.texture();
     let read =
-        readback_texture_rgba_blocking(&rig.ctx, vram, &rig.budget, texture, width, height, false);
+        readback_texture_rgba_blocking(&rig.ctx, vram, &rig.budget, texture, width, height, None);
     ensure_healthy(&rig.ctx).unwrap();
     read.unwrap().0
 }

@@ -470,7 +470,8 @@ pub async fn render_display_list_to_rgba_async(
     pool.trim();
     let [width, height] = target.target_size;
     let vram = ctx.vram_budget();
-    readback_texture_rgba_async(ctx, vram, budget, texture.texture(), width, height, true).await
+    let (texture, straight) = (texture.texture(), Some(target.rounding));
+    readback_texture_rgba_async(ctx, vram, budget, texture, width, height, straight).await
 }
 
 #[cfg(not(target_arch = "wasm32"))]

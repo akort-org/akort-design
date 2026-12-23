@@ -756,7 +756,7 @@ mod tests {
             image.texture(),
             37,
             5,
-            false,
+            None,
         )
         .unwrap();
         let px = tiny_skia::ColorU8::from_rgba(200, 100, 50, 128).premultiply();
@@ -800,7 +800,7 @@ mod tests {
             image.texture(),
             37,
             5,
-            false,
+            None,
         )
         .unwrap();
         assert_eq!(bytes, pixels);

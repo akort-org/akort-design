@@ -1,5 +1,6 @@
 use super::harness::{
-    Canvas, Gpu, MODES, View, assert_exact, fill, four_passes, list, rect_path, unit,
+    Canvas, Gpu, MODES, View, assert_exact, assert_exact_straight, fill, four_passes, list,
+    rect_path, unit,
 };
 
 const SIZE: [u32; 2] = [24, 20];
@@ -39,6 +40,7 @@ fn an_opaque_rect_is_exact_at_every_subpixel_offset() {
             });
             let what = format!("offset {step}/16, {canvas:?}, on {below:?}, {rounding}");
             assert_exact(&what, view, &gpu.premultiplied(&dl, view), &expected);
+            assert_exact_straight(&what, view, &gpu.straight(&dl, view), &expected);
         }
     }
 }

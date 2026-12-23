@@ -396,7 +396,7 @@ fn full_frames_of_16384_stops_fit_the_cap_until_they_repeat() {
     let texture = frame.resolved().unwrap().0.texture();
     let (ctx, [width, height]) = (&gpu.ctx, SIZE);
     let vram = ctx.vram_budget();
-    let read = readback_texture_rgba_blocking(ctx, vram, &budget, texture, width, height, false);
+    let read = readback_texture_rgba_blocking(ctx, vram, &budget, texture, width, height, None);
     let (pixels, _res) = read.unwrap();
     assert!(pixels.iter().all(|byte| *byte == 0), "nothing was drawn");
     ensure_healthy(ctx).unwrap();

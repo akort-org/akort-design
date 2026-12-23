@@ -5,7 +5,7 @@ use crate::ir::ColorRgba;
 use crate::raster::display_list::{
     BooleanExpr, BooleanId, DisplayList, EffectSource, PaintCmd, PathData, PathId,
 };
-use crate::raster::paint::color_to_skia;
+use crate::raster::paint::background_bytes;
 
 pub(in crate::raster::gpu) fn path_data(dl: &DisplayList, id: PathId) -> DesignResult<&PathData> {
     dl.path(id)
@@ -74,12 +74,9 @@ pub(super) fn index_after_layer(dl: &DisplayList, push_idx: usize) -> DesignResu
     Err(malformed(push_idx, "layer push is never popped"))
 }
 
-/// The premultiplied bytes that `Pixmap::fill` writes on the CPU, as a clear value.
+/// The bytes that the CPU fills its canvas with, as a clear value.
 pub(super) fn clear_color(background: Option<ColorRgba>) -> wgpu::Color {
-    let color = background.map_or(tiny_skia::Color::TRANSPARENT, |bg| color_to_skia(bg, 1.0));
-    let c = color.premultiply().to_color_u8();
-    let [r, g, b, a] =
-        [c.red(), c.green(), c.blue(), c.alpha()].map(|byte| f64::from(byte) / 255.0);
+    let [r, g, b, a] = background_bytes(background).map(|byte| f64::from(byte) / 255.0);
     wgpu::Color { r, g, b, a }
 }
 

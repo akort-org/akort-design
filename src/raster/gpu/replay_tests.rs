@@ -12,7 +12,8 @@ use crate::raster::display_list::{
     BgBlurSpec, BooleanExpr, BooleanId, DisplayListBuilder, EffectSource, PathFillRule, PathId,
     ResolvedPaint, StrokeSpec,
 };
-use crate::raster::paint::color_to_skia;
+use crate::raster::exact::unpremultiply_pixels;
+use crate::raster::paint::fill_background;
 
 pub(in crate::raster::gpu) const MIB: usize = 1024 * 1024;
 pub(in crate::raster::gpu) const SIZE: [u32; 2] = [37, 21];
@@ -102,9 +103,7 @@ pub(in crate::raster::gpu) fn cpu_render(
     background: Option<ColorRgba>,
 ) -> DesignResult<Vec<u8>> {
     let mut target = Pixmap::new(SIZE[0], SIZE[1]).unwrap();
-    if let Some(bg) = background {
-        target.fill(color_to_skia(bg, 1.0));
-    }
+    fill_background(&mut target, background);
     let params = CpuReplayParams {
         viewport_ts: Transform::identity(),
         eff_scale: 1.0,
@@ -118,10 +117,9 @@ pub(in crate::raster::gpu) fn cpu_render(
         params,
         &mut Vec::new(),
     )?;
-    let straight = target.pixels().iter().map(|p| p.demultiply());
-    Ok(straight
-        .flat_map(|c| [c.red(), c.green(), c.blue(), c.alpha()])
-        .collect())
+    let mut pixels = target.take();
+    unpremultiply_pixels(&mut pixels, FigmaRounding::DEFAULT);
+    Ok(pixels)
 }
 
 pub(in crate::raster::gpu) fn list(build: impl FnOnce(&mut DisplayListBuilder)) -> DisplayList {
@@ -338,14 +336,25 @@ fn replay_background_matches_cpu_bytes_and_keeps_recorded_diagnostics_once() {
     let Some(mut rig) = Rig::new("replay_background_matches_cpu_bytes") else {
         return;
     };
-    for background in [
-        None,
-        Some(ColorRgba::new(0.2, 0.7, 1.0, 1.0)),
-        Some(COLOR),
-        Some(ColorRgba::new(1.0, 0.613, 0.07, 0.013)),
-        Some(ColorRgba::new(3.0, -1.0, 0.501, 0.998)),
+    // The straight bytes come from the Python reference.
+    for (background, expected) in [
+        (None, [0; 4]),
+        (
+            Some(ColorRgba::new(0.2, 0.7, 1.0, 1.0)),
+            [51, 178, 255, 255],
+        ),
+        (Some(COLOR), [231, 90, 26, 127]),
+        (
+            Some(ColorRgba::new(1.0, 0.613, 0.07, 0.013)),
+            [255, 170, 0, 3],
+        ),
+        (
+            Some(ColorRgba::new(3.0, -1.0, 0.501, 0.998)),
+            [255, 0, 127, 254],
+        ),
     ] {
         let (pixels, found) = rig.render(&dl, background).unwrap();
+        assert_eq!(pixels, expected.repeat(37 * 21));
         assert_eq!(pixels, cpu_render(&dl, background).unwrap());
         assert_eq!(found, std::slice::from_ref(&recorded));
         assert_eq!(rig.budget.current_bytes(), 0);

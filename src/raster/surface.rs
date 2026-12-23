@@ -10,7 +10,8 @@ use crate::limits::{
     RequestMemoryBudget,
 };
 
-use super::{RasterOptions, RasterOutput};
+use super::exact::unpremultiply_pixels;
+use super::{FigmaRounding, RasterOptions, RasterOutput};
 
 pub const MAX_SURFACE_BYTES: usize = (MAX_RENDER_PIXELS as usize) * 4;
 pub const MAX_DECODED_IMAGE_BUFFER_BYTES: usize = MAX_IMAGE_DECODED_BYTES;
@@ -290,6 +291,7 @@ pub(super) fn compute_surface_size(
 pub(super) fn finalize_raster_output(
     canvas: Pixmap,
     canvas_res: MemoryReservation,
+    rounding: FigmaRounding,
     scale_applied: f32,
     diagnostics: Vec<CapabilityDiagnostic>,
     backend_used: ResolvedRenderBackend,
@@ -297,7 +299,8 @@ pub(super) fn finalize_raster_output(
 ) -> DesignResult<RasterOutput> {
     let width = canvas.width();
     let height = canvas.height();
-    let pixels = canvas.take_demultiplied();
+    let mut pixels = canvas.take();
+    unpremultiply_pixels(&mut pixels, rounding);
     let image = RgbaImage {
         width,
         height,

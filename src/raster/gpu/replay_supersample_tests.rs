@@ -54,7 +54,7 @@ fn render(
     assert_eq!(texture.texture().width(), width);
     assert_eq!(texture.texture().height(), height);
     let (ctx, budget, texture) = (&rig.ctx, &rig.budget, texture.texture());
-    let read = readback_texture_rgba_blocking(ctx, vram, budget, texture, width, height, false);
+    let read = readback_texture_rgba_blocking(ctx, vram, budget, texture, width, height, None);
     ensure_healthy(ctx).unwrap();
     read.unwrap().0
 }
@@ -208,7 +208,8 @@ fn boolean_strokes_match_the_supersampled_cpu_replay() {
             .unwrap();
         });
         let mut expected = Pixmap::new(SIZE[0], SIZE[1]).unwrap();
-        downsample_2x_band_into_canvas(&cpu_replay(&dl, 2), &mut expected, 0, 0, SIZE[1]);
+        let (double, rounding) = (cpu_replay(&dl, 2), FigmaRounding::DEFAULT);
+        downsample_2x_band_into_canvas(&double, &mut expected, 0, 0, SIZE[1], rounding);
         let view = target([1.0, 0.0, 0.0], 1.0, SIZE);
         let actual = render(&mut rig, &dl, view, &mut Vec::new());
         let diff = max_diff(&actual, expected.data());

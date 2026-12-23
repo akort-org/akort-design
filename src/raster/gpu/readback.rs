@@ -5,12 +5,12 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
 
-use tiny_skia::PremultipliedColorU8;
-
 use super::device::{GpuContext, GpuVramBudget, VramReservation};
 use super::pack::aligned_bytes_per_row;
 use crate::error::{DesignError, DesignResult};
+use crate::ir::FigmaRounding;
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
+use crate::raster::exact::unpremultiply_pixels;
 
 const RGBA_BYTES: u32 = 4;
 #[cfg(not(target_arch = "wasm32"))]
@@ -219,22 +219,16 @@ pub fn strip_row_pitch_premul(
     Ok(tight)
 }
 
-/// Removes the row padding and converts to straight alpha exactly like `tiny_skia`.
-pub fn strip_row_pitch_and_demultiply(
+/// Removes the row padding and converts to straight alpha by S5, colour above alpha included.
+pub fn strip_row_pitch_and_unpremultiply(
     padded: &[u8],
     width: u32,
     height: u32,
     padded_bpr: u32,
+    rounding: FigmaRounding,
 ) -> DesignResult<Vec<u8>> {
     let mut pixels = strip_row_pitch_premul(padded, width, height, padded_bpr)?;
-    for px in pixels.as_chunks_mut::<4>().0 {
-        let [r, g, b, a] = *px;
-        // Blending can round a channel just above alpha, which `from_rgba` rejects.
-        let color = PremultipliedColorU8::from_rgba(r.min(a), g.min(a), b.min(a), a)
-            .ok_or_else(|| DesignError::Internal("clamped channel exceeds alpha".to_owned()))?
-            .demultiply();
-        *px = [color.red(), color.green(), color.blue(), color.alpha()];
-    }
+    unpremultiply_pixels(&mut pixels, rounding);
     Ok(pixels)
 }
 
@@ -258,7 +252,9 @@ fn validate_source(texture: &wgpu::Texture, width: u32, height: u32) -> DesignRe
     )))
 }
 
-/// Reads the top-left `width`x`height` pixels; the reservation covers the returned bytes.
+/// Reads the top-left `width`x`height` pixels, premultiplied unless `straight` says how to convert them.
+///
+/// The reservation covers the returned bytes.
 pub async fn readback_texture_rgba_async(
     ctx: &GpuContext,
     vram: &GpuVramBudget,
@@ -266,7 +262,7 @@ pub async fn readback_texture_rgba_async(
     texture: &wgpu::Texture,
     width: u32,
     height: u32,
-    demultiply: bool,
+    straight: Option<FigmaRounding>,
 ) -> DesignResult<(Vec<u8>, MemoryReservation)> {
     ensure_healthy(ctx)?;
     let layout = RowLayout::new(width, height)?;
@@ -322,10 +318,10 @@ pub async fn readback_texture_rgba_async(
         .slice(..)
         .get_mapped_range()
         .map_err(|error| DesignError::Render(format!("GPU readback range failed: {error}")))?;
-    let pixels = if demultiply {
-        strip_row_pitch_and_demultiply(&view, width, height, layout.padded_bpr)
-    } else {
-        strip_row_pitch_premul(&view, width, height, layout.padded_bpr)
+    let bpr = layout.padded_bpr;
+    let pixels = match straight {
+        Some(rounding) => strip_row_pitch_and_unpremultiply(&view, width, height, bpr, rounding),
+        None => strip_row_pitch_premul(&view, width, height, bpr),
     };
     drop(view);
     staging.unmap();
@@ -342,10 +338,10 @@ pub fn readback_texture_rgba_blocking(
     texture: &wgpu::Texture,
     width: u32,
     height: u32,
-    demultiply: bool,
+    straight: Option<FigmaRounding>,
 ) -> DesignResult<(Vec<u8>, MemoryReservation)> {
     futures_executor::block_on(readback_texture_rgba_async(
-        ctx, vram, budget, texture, width, height, demultiply,
+        ctx, vram, budget, texture, width, height, straight,
     ))
 }
 
@@ -372,17 +368,41 @@ mod tests {
     const WIDTH: u32 = 37;
     const HEIGHT: u32 = 6;
     const PITCH: usize = 256;
-    const ALPHAS: [u8; 6] = [0, 1, 64, 128, 254, 255];
 
-    // One alpha per row, with channels spanning 0..=alpha.
+    /// Premultiplied pixels and their straight colour per mode, printed by the Python reference.
+    const PAIRS: [([u8; 4], [u8; 3], [u8; 3]); 14] = [
+        ([0, 0, 0, 0], [0, 0, 0], [0, 0, 0]),
+        ([1, 0, 1, 1], [255, 0, 255], [255, 0, 255]),
+        ([1, 2, 3, 3], [85, 170, 255], [85, 170, 255]),
+        ([2, 3, 5, 40], [13, 19, 32], [13, 19, 32]),
+        ([31, 8, 50, 51], [155, 40, 250], [155, 40, 250]),
+        ([32, 32, 64, 64], [127, 127, 255], [127, 127, 255]),
+        ([5, 59, 40, 64], [20, 235, 159], [20, 235, 159]),
+        ([127, 1, 64, 128], [253, 2, 127], [253, 2, 127]),
+        ([60, 117, 19, 177], [86, 168, 27], [86, 169, 27]),
+        ([105, 224, 3, 224], [120, 255, 3], [119, 255, 3]),
+        ([113, 0, 241, 241], [119, 0, 255], [120, 0, 255]),
+        ([7, 247, 127, 254], [7, 248, 127], [7, 248, 127]),
+        ([253, 11, 200, 254], [254, 11, 201], [254, 11, 201]),
+        ([9, 200, 0, 255], [9, 200, 0], [9, 200, 0]),
+    ];
+
+    fn pairs() -> impl Iterator<Item = ([u8; 4], [u8; 3], [u8; 3])> {
+        PAIRS.into_iter().cycle().take((WIDTH * HEIGHT) as usize)
+    }
+
     fn premul_pixels() -> Vec<[u8; 4]> {
-        ALPHAS
-            .iter()
-            .flat_map(|&a| {
-                (0..WIDTH).map(move |x| {
-                    let r = u8::try_from(u32::from(a) * x / (WIDTH - 1)).unwrap();
-                    [r, a - r, a / 2, a]
-                })
+        pairs().map(|(pixel, ..)| pixel).collect()
+    }
+
+    fn straight(rounding: FigmaRounding) -> Vec<u8> {
+        pairs()
+            .flat_map(|(pixel, export, plugin)| {
+                let [r, g, b] = match rounding {
+                    FigmaRounding::Export => export,
+                    FigmaRounding::Plugin => plugin,
+                };
+                [r, g, b, pixel[3]]
             })
             .collect()
     }
@@ -397,20 +417,8 @@ mod tests {
         out
     }
 
-    fn demultiplied(pixels: &[[u8; 4]]) -> Vec<u8> {
-        pixels
-            .iter()
-            .flat_map(|&[r, g, b, a]| {
-                let c = PremultipliedColorU8::from_rgba(r, g, b, a)
-                    .unwrap()
-                    .demultiply();
-                [c.red(), c.green(), c.blue(), c.alpha()]
-            })
-            .collect()
-    }
-
     #[test]
-    fn padded_width_37_strips_and_demultiplies_like_tiny_skia() {
+    fn padded_width_37_strips_and_unpremultiplies_like_figma() {
         let layout = RowLayout::new(WIDTH, HEIGHT).unwrap();
         assert_eq!((layout.row_bytes, layout.padded_bpr), (148, 256));
         assert_eq!((layout.staging_bytes, layout.tight_bytes), (1536, 888));
@@ -422,16 +430,21 @@ mod tests {
             strip_row_pitch_premul(&staging, WIDTH, HEIGHT, 256).unwrap(),
             pixels.as_flattened()
         );
-        assert_eq!(
-            strip_row_pitch_and_demultiply(&staging, WIDTH, HEIGHT, 256).unwrap(),
-            demultiplied(&pixels)
-        );
+        for rounding in [FigmaRounding::Export, FigmaRounding::Plugin] {
+            assert_eq!(
+                strip_row_pitch_and_unpremultiply(&staging, WIDTH, HEIGHT, 256, rounding).unwrap(),
+                straight(rounding)
+            );
+        }
     }
 
     #[test]
-    fn channels_above_alpha_are_clamped_before_demultiplying() {
-        let out = strip_row_pitch_and_demultiply(&[65, 64, 0, 64, 9, 9, 9, 0], 2, 1, 8).unwrap();
-        assert_eq!(out, [255, 255, 0, 64, 0, 0, 0, 0]);
+    fn colour_above_alpha_becomes_255_even_without_alpha() {
+        for rounding in [FigmaRounding::Export, FigmaRounding::Plugin] {
+            let padded = [65, 64, 0, 64, 1, 0, 9, 0];
+            let out = strip_row_pitch_and_unpremultiply(&padded, 2, 1, 8, rounding).unwrap();
+            assert_eq!(out, [255, 255, 0, 64, 255, 0, 255, 0], "{rounding}");
+        }
     }
 
     #[test]
@@ -523,21 +536,21 @@ mod tests {
         );
         let vram = ctx.vram_budget();
         let tiny = RequestMemoryBudget::new(888 + 1535);
-        let read = |budget: &RequestMemoryBudget, demultiply| {
-            readback_texture_rgba_blocking(&ctx, vram, budget, &texture, WIDTH, HEIGHT, demultiply)
+        let read = |budget: &RequestMemoryBudget, mode| {
+            readback_texture_rgba_blocking(&ctx, vram, budget, &texture, WIDTH, HEIGHT, mode)
         };
         assert!(matches!(
-            read(&tiny, true),
+            read(&tiny, Some(FigmaRounding::DEFAULT)),
             Err(DesignError::LimitExceeded { .. })
         ));
         assert_eq!((tiny.current_bytes(), vram.current_bytes()), (0, 0));
 
         let budget = RequestMemoryBudget::new(888 + 1536);
-        for (demultiply, expected) in [
-            (false, pixels.as_flattened().to_vec()),
-            (true, demultiplied(&pixels)),
-        ] {
-            let (bytes, reservation) = read(&budget, demultiply).unwrap();
+        let modes = [FigmaRounding::Export, FigmaRounding::Plugin];
+        let converted = modes.map(|rounding| (Some(rounding), straight(rounding)));
+        let copied = (None, pixels.as_flattened().to_vec());
+        for (mode, expected) in converted.into_iter().chain([copied]) {
+            let (bytes, reservation) = read(&budget, mode).unwrap();
             assert_eq!(bytes, expected);
             assert_eq!(reservation.bytes(), 888);
             assert_eq!((budget.current_bytes(), vram.current_bytes()), (888, 0));

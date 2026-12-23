@@ -303,7 +303,7 @@ fn gpu_frame_clear_resolves_to_exact_bytes() {
         frame.resolved().unwrap().0.texture(),
         SIZE[0],
         SIZE[1],
-        false,
+        None,
     )
     .unwrap();
     assert_eq!(pixels, bytes.repeat(37 * 6));
@@ -341,7 +341,7 @@ fn a_frame_gets_its_resolved_texture_with_the_first_resolve() {
     session.finish().unwrap();
     let (ctx, budget, [width, height]) = (&rig.ctx, &rig.budget, SIZE);
     let (vram, texture) = (ctx.vram_budget(), second.texture());
-    let read = readback_texture_rgba_blocking(ctx, vram, budget, texture, width, height, false);
+    let read = readback_texture_rgba_blocking(ctx, vram, budget, texture, width, height, None);
     let pixels = read.unwrap().0;
     for (index, pixel) in (0..).zip(pixels.as_chunks::<4>().0) {
         let at: [u32; 2] = [index % width, index / width];

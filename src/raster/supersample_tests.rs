@@ -320,3 +320,58 @@ fn f183_isolation_boundaries_and_non_bg_siblings_preserve_banded_2x() {
         256
     );
 }
+
+#[test]
+fn blocks_and_png_pixels_follow_the_rounding_setting() {
+    // Sums of 2x2 bytes with their stored byte per mode, printed by the Python reference.
+    const SUMS: [(u16, [u8; 2]); 8] = [
+        (990, [248, 247]),
+        (58, [15, 14]),
+        (602, [151, 150]),
+        (246, [62, 61]),
+        (482, [121, 120]),
+        (510, [127, 127]),
+        (2, [0, 0]),
+        (1020, [255, 255]),
+    ];
+    // Premultiplied pixels with their straight pixel per mode, from the same reference.
+    const PIXELS: [([u8; 4], [[u8; 4]; 2]); 4] = [
+        ([113, 0, 241, 241], [[119, 0, 255, 241], [120, 0, 255, 241]]),
+        ([105, 224, 3, 224], [[120, 255, 3, 224], [119, 255, 3, 224]]),
+        ([60, 117, 19, 177], [[86, 168, 27, 177], [86, 169, 27, 177]]),
+        ([1, 0, 9, 0], [[255, 0, 255, 0], [255, 0, 255, 0]]),
+    ];
+    let mut band = Pixmap::new(4, 2).unwrap();
+    for (index, (sum, _)) in SUMS.into_iter().enumerate() {
+        let (block, channel, mut rest) = (index / 4, index % 4, sum);
+        for texel in [0, 5, 1, 4] {
+            let part = rest.min(255);
+            band.data_mut()[4 * (2 * block + texel) + channel] = part as u8;
+            rest -= part;
+        }
+    }
+    let modes = [FigmaRounding::Export, FigmaRounding::Plugin];
+    for (mode, rounding) in modes.into_iter().enumerate() {
+        let mut halved = Pixmap::new(2, 1).unwrap();
+        downsample_2x_band_into_canvas(&band, &mut halved, 0, 0, 1, rounding);
+        assert_eq!(halved.data(), SUMS.map(|(_, stored)| stored[mode]));
+
+        let budget = RequestMemoryBudget::default();
+        let (mut canvas, reservation) = alloc_budgeted_pixmap(&budget, 4, 1).unwrap();
+        let premultiplied = PIXELS.map(|(pixel, _)| pixel);
+        let backend = ResolvedRenderBackend::Cpu;
+        let bytes = premultiplied.as_flattened();
+        canvas.data_mut().copy_from_slice(bytes);
+        let png = finalize_raster_output(
+            canvas,
+            reservation,
+            rounding,
+            1.0,
+            Vec::new(),
+            backend,
+            &budget,
+        );
+        let straight = PIXELS.map(|(_, straight)| straight[mode]);
+        assert_eq!(png.unwrap().image.pixels, straight.as_flattened());
+    }
+}

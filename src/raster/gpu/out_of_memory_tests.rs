@@ -129,7 +129,9 @@ fn a_refused_readback_buffer_is_an_error() {
     ctx.memory().simulated.refuse_above(0);
     let (budget, [width, height]) = (RequestMemoryBudget::new(MIB), SIZE);
     let vram = ctx.vram_budget();
-    let read = readback_texture_rgba_blocking(&ctx, vram, &budget, &texture, width, height, true);
+    let straight = Some(FigmaRounding::DEFAULT);
+    let read =
+        readback_texture_rgba_blocking(&ctx, vram, &budget, &texture, width, height, straight);
     assert_out_of_memory(read);
 }
 

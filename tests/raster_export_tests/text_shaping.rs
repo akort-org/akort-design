@@ -5,7 +5,9 @@ use akort_design::ir::{
     PreparedRenderData, PreservedFigData, RawBlobRef, ResolvedView, RgbaImage, Stroke, StrokeAlign,
     StrokeCap, StrokeJoin, TextData, TextRun, TextStyle, VectorData, WireGuid,
 };
-use akort_design::raster::{RasterOptions, Rasterizer, RequestMemoryBudget, export_svg};
+use akort_design::raster::{
+    FigmaRounding, RasterOptions, Rasterizer, RequestMemoryBudget, export_svg,
+};
 use akort_design::text_icons::CosmicTextShaper;
 use akort_design::traits::TextShaper;
 use base64::Engine as _;
@@ -488,7 +490,9 @@ fn f183_large_layer_blur_renders_at_2x_without_band_seam_at_row_288() {
         doc.nodes.insert(root.id.clone(), root);
         doc.nodes.insert(rect.id.clone(), rect);
 
+        // Export rounding stores halves up or down by their place in the half float grid, which adds steps of 1.
         let opts = RasterOptions {
+            rounding: FigmaRounding::Plugin,
             budget: memory_ceiling_budget(),
             ..RasterOptions::default()
         };

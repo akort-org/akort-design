@@ -288,7 +288,7 @@ impl Rig {
     fn read(&self, texture: &Texture) -> Pixels {
         let budget = RequestMemoryBudget::new(MIB);
         let vram = self.ctx.vram_budget();
-        readback_texture_rgba_blocking(&self.ctx, vram, &budget, texture, SIZE, SIZE, false)
+        readback_texture_rgba_blocking(&self.ctx, vram, &budget, texture, SIZE, SIZE, None)
             .map(|(bytes, _)| Pixels(bytes))
             .unwrap()
     }

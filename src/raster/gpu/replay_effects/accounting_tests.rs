@@ -218,7 +218,7 @@ fn gpu_pass_through_blur_charges_every_read_and_matches_the_cpu() {
     session.finish().unwrap();
     let (vram, texture) = (rig.ctx.vram_budget(), result.texture());
     let (pixels, _res) =
-        readback_texture_rgba_blocking(&rig.ctx, vram, &rig.budget, texture, SIDE, SIDE, false)
+        readback_texture_rgba_blocking(&rig.ctx, vram, &rig.budget, texture, SIDE, SIDE, None)
             .unwrap();
     assert_eq!(pixels.len(), expected.data().len());
     let diffs = pixels.iter().zip(expected.data());

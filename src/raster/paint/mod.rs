@@ -20,6 +20,7 @@ pub(crate) use strokes::build_arrow_caps_path_budgeted;
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{BlendMode, ColorRgba};
+use crate::raster::exact::store;
 use crate::raster::{MemoryReservation, RequestMemoryBudget};
 
 pub fn is_custom_blend_mode(mode: BlendMode) -> bool {
@@ -55,6 +56,18 @@ pub fn color_to_skia(color: ColorRgba, opacity: f32) -> Color {
     let b = color.b.clamp(0.0, 1.0);
     let a = (color.a * opacity).clamp(0.0, 1.0);
     Color::from_rgba(r, g, b, a).unwrap_or(Color::TRANSPARENT)
+}
+
+/// The premultiplied bytes that both backends start from: S1 of each channel.
+pub(crate) fn background_bytes(background: Option<ColorRgba>) -> [u8; 4] {
+    let color = background.map_or(Color::TRANSPARENT, |bg| color_to_skia(bg, 1.0));
+    let c = color.premultiply();
+    [c.red(), c.green(), c.blue(), c.alpha()].map(store)
+}
+
+pub(crate) fn fill_background(target: &mut Pixmap, background: Option<ColorRgba>) {
+    let bytes = background_bytes(background);
+    target.data_mut().as_chunks_mut::<4>().0.fill(bytes);
 }
 
 pub fn color_to_premul_u8(color: ColorRgba, opacity: f32) -> PremultipliedColorU8 {

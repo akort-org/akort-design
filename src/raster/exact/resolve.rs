@@ -157,8 +157,19 @@ pub fn unpremultiply_table(mode: FigmaRounding) -> &'static [u8] {
 
 /// S5: a premultiplied pixel as the straight pixel written to the PNG.
 pub fn unpremultiply(pixel: [u8; 4], mode: FigmaRounding) -> [u8; 4] {
-    let [red, green, blue, alpha] = pixel;
-    let row = &unpremultiply_table(mode)[usize::from(alpha) * 256..][..256];
+    straight_pixel(pixel, unpremultiply_table(mode))
+}
+
+/// S5 on tight RGBA rows.
+pub fn unpremultiply_pixels(rgba: &mut [u8], mode: FigmaRounding) {
+    let table = unpremultiply_table(mode);
+    for pixel in rgba.as_chunks_mut::<4>().0 {
+        *pixel = straight_pixel(*pixel, table);
+    }
+}
+
+fn straight_pixel([red, green, blue, alpha]: [u8; 4], table: &[u8]) -> [u8; 4] {
+    let row = &table[usize::from(alpha) * 256..][..256];
     let straight = |colour: u8| row[usize::from(colour)];
     [straight(red), straight(green), straight(blue), alpha]
 }

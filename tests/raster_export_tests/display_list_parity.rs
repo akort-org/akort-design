@@ -25,6 +25,7 @@ use crate::common::{
     MockAssets, MockIcons, MockTextShaper, make_node, make_solid_png, memory_ceiling_budget,
     pixel_at, render_svg_to_rgba, solid_paint,
 };
+use crate::figma_bytes::{png_pixels, stored_mean};
 
 const PAGE: &str = "page";
 const BOARD: &str = "board";
@@ -624,7 +625,7 @@ fn assert_same_pixels(label: &str, got: &RgbaImage, want: &RgbaImage) {
     }
 }
 
-/// Independent of the crate under test: resvg at 2x plus a local rounded 2x2 box downsample.
+/// Independent of the crate under test: resvg at 2x plus the export rounding of `figma_bytes`.
 fn direct_resvg_2x(svg: &str, background: tiny_skia::Color) -> RgbaImage {
     let tree = usvg::Tree::from_str(svg, &usvg::Options::default()).expect("valid usvg tree");
     let size = tree.size().to_int_size();
@@ -639,19 +640,18 @@ fn direct_resvg_2x(svg: &str, background: tiny_skia::Color) -> RgbaImage {
             let quad = [(0, 0), (1, 0), (0, 1), (1, 1)]
                 .map(|(dx, dy)| hi.pixel(x * 2 + dx, y * 2 + dy).expect("2x pixel"));
             let mean = |channel: fn(tiny_skia::PremultipliedColorU8) -> u8| -> u8 {
-                let sum: u16 = quad.iter().map(|&p| u16::from(channel(p))).sum();
-                ((sum + 2) / 4) as u8
+                stored_mean(quad.iter().map(|&p| u16::from(channel(p))).sum())
             };
             let a = mean(|p| p.alpha());
             let (r, g, b) = (mean(|p| p.red()), mean(|p| p.green()), mean(|p| p.blue()));
-            let px = tiny_skia::PremultipliedColorU8::from_rgba(r.min(a), g.min(a), b.min(a), a);
+            let px = tiny_skia::PremultipliedColorU8::from_rgba(r, g, b, a);
             lo.pixels_mut()[(y * width + x) as usize] = px.expect("premultiplied mean");
         }
     }
     RgbaImage {
         width,
         height,
-        pixels: lo.take_demultiplied(),
+        pixels: png_pixels(lo),
         budget_guard: akort_design::limits::ReservationHandle::default(),
     }
 }

@@ -5,6 +5,7 @@ mod budgets_limits;
 mod common;
 mod display_list_parity;
 mod effects_masks;
+mod figma_bytes;
 mod gradients_blends;
 mod line_and_crop;
 mod paint_order;

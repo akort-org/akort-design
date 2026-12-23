@@ -1,4 +1,4 @@
-use tiny_skia::{Pixmap, PremultipliedColorU8, Transform};
+use tiny_skia::{Pixmap, Transform};
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
@@ -9,9 +9,11 @@ use crate::limits::{MAX_RENDER_EDGE, MAX_RENDER_PIXELS, RequestMemoryBudget};
 
 use super::cpu::{CpuReplayParams, CpuTinySkiaBackend};
 use super::display_list::DisplayList;
+use super::exact::pass_store_table;
 use super::halo::compute_supersample_halo_pad;
+use super::paint::fill_background;
 use super::surface::{alloc_budgeted_pixmap, compute_surface_size, finalize_raster_output};
-use super::{RasterOptions, RasterOutput, Rasterizer, paint, push_diagnostic_dedup_into};
+use super::{FigmaRounding, RasterOptions, RasterOutput, Rasterizer, push_diagnostic_dedup_into};
 
 const SS_BASE_BAND_CAP_BYTES: usize = 6 * 1024 * 1024;
 const SS_MIN_BAND_CAP_BYTES: usize = 256 * 1024;
@@ -114,12 +116,14 @@ pub(super) fn plan_banded_supersample(
     }
 }
 
+/// Stores each 2x2 block as one pass (S3); the CPU has one antialiased pass, so nothing is blended.
 pub(super) fn downsample_2x_band_into_canvas(
     band: &Pixmap,
     canvas: &mut Pixmap,
     src_y_offset_px: u32,
     dst_y0: u32,
     out_rows: u32,
+    rounding: FigmaRounding,
 ) {
     let dst_w = canvas.width() as usize;
     let src_w = band.width() as usize;
@@ -132,11 +136,9 @@ pub(super) fn downsample_2x_band_into_canvas(
     {
         return;
     }
-    let avg4 = |a: u8, b: u8, c: u8, d: u8| -> u8 {
-        ((u16::from(a) + u16::from(b) + u16::from(c) + u16::from(d) + 2) >> 2) as u8
-    };
-    let src_pixels = band.pixels();
-    let dst_pixels = canvas.pixels_mut();
+    let table = pass_store_table(rounding);
+    let src_pixels = band.data().as_chunks::<4>().0;
+    let dst_pixels = canvas.data_mut().as_chunks_mut::<4>().0;
     for dy in 0..rows {
         let s_row0 = (src_start_row + dy * 2) * src_w;
         let s_row1 = s_row0 + src_w;
@@ -145,12 +147,10 @@ pub(super) fn downsample_2x_band_into_canvas(
             let sx = dx * 2;
             let (p00, p10) = (src_pixels[s_row0 + sx], src_pixels[s_row0 + sx + 1]);
             let (p01, p11) = (src_pixels[s_row1 + sx], src_pixels[s_row1 + sx + 1]);
-            let a = avg4(p00.alpha(), p10.alpha(), p01.alpha(), p11.alpha());
-            let r = avg4(p00.red(), p10.red(), p01.red(), p11.red()).min(a);
-            let g = avg4(p00.green(), p10.green(), p01.green(), p11.green()).min(a);
-            let b = avg4(p00.blue(), p10.blue(), p01.blue(), p11.blue()).min(a);
-            dst_pixels[d_row + dx] = PremultipliedColorU8::from_rgba(r, g, b, a)
-                .unwrap_or(PremultipliedColorU8::TRANSPARENT);
+            dst_pixels[d_row + dx] = std::array::from_fn(|c| {
+                let sum = [p00, p10, p01, p11].map(|texel| usize::from(texel[c]));
+                table[sum.into_iter().sum::<usize>()]
+            });
         }
     }
 }
@@ -178,8 +178,6 @@ impl<'a> Rasterizer<'a> {
         let (_, _, base_w, base_h) = crop_bounds;
         let (px_w, px_h, scale) = compute_surface_size(base_w.max(1.0), base_h.max(1.0), opts)?;
         let (mut canvas, canvas_res) = alloc_budgeted_pixmap(&opts.budget, px_w, px_h)?;
-        let bg_skia = background.map(|bg| paint::color_to_skia(bg, 1.0));
-        let clear_color = bg_skia.unwrap_or(tiny_skia::Color::TRANSPARENT);
 
         let (display_list, recorded_diagnostics) = record()?;
         // The list may be recorded relative to another origin than `crop_bounds`.
@@ -220,7 +218,7 @@ impl<'a> Rasterizer<'a> {
                         let y1 = y0.saturating_add(band_h).min(px_h);
                         let pad_top = if y0 == 0 { 0 } else { pad.min(y0) };
                         let src_y0 = y0 - pad_top;
-                        band_pixmap.fill(clear_color);
+                        fill_background(&mut band_pixmap, background);
                         let band_viewport_ts =
                             Transform::from_translate(0.0, -(src_y0 as f32) * 2.0)
                                 .pre_concat(ss_base_ts);
@@ -251,6 +249,7 @@ impl<'a> Rasterizer<'a> {
                             pad_top,
                             y0,
                             y1 - y0,
+                            opts.rounding,
                         );
                         y0 = y1;
                     }
@@ -258,7 +257,7 @@ impl<'a> Rasterizer<'a> {
                     drop(band_pixmap);
                     drop(band_res);
                     if let Some((limit, actual, max)) = pass_limit_err {
-                        canvas.fill(clear_color);
+                        fill_background(&mut canvas, background);
                         replay_diagnostics.clear();
                         // A fresh backend releases the failed pass's decoded images and stroke cache.
                         cpu_backend = CpuTinySkiaBackend::new(self.assets, opts.budget.clone());
@@ -310,8 +309,8 @@ impl<'a> Rasterizer<'a> {
 
         if use_1x {
             cpu_backend.samples_per_px = 1.0;
-            if let Some(bg) = bg_skia {
-                canvas.fill(bg);
+            if background.is_some() {
+                fill_background(&mut canvas, background);
             }
             let params = CpuReplayParams {
                 viewport_ts: base_viewport_ts,
@@ -344,6 +343,7 @@ impl<'a> Rasterizer<'a> {
         finalize_raster_output(
             canvas,
             canvas_res,
+            opts.rounding,
             scale,
             diagnostics,
             backend_used,

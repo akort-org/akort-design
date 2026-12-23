@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 
 use crate::error::DesignResult;
-use crate::ir::{ColorRgba, EffectKind, NodeRecord};
+use crate::ir::{CapabilityDiagnostic, ColorRgba, EffectKind, NodeRecord};
+use crate::raster::display_list::record_scene::{has_round_outline, painted_spread};
 
 use super::SvgExportContext;
 use super::strokes::stroke_outer_pad;
@@ -135,12 +136,35 @@ impl<'a> SvgExportContext<'a> {
         Ok(Some(id))
     }
 
+    /// SVG can only grow a shadow by a rectangle, unlike the PNG renderers.
+    fn report_square_spread(&mut self, node: &NodeRecord) {
+        let grows = |spread: f32| painted_spread(node, spread).abs() > 1e-4;
+        let is_spread =
+            node.effects
+                .iter()
+                .filter(|e| e.visible)
+                .any(|e| match e.kind {
+                    EffectKind::DropShadow { spread, .. }
+                    | EffectKind::InnerShadow { spread, .. } => grows(spread),
+                    _ => false,
+                });
+        if is_spread && has_round_outline(node) {
+            self.push_diagnostic_dedup(CapabilityDiagnostic {
+                code: "SvgShadowSpreadSquareCorners".to_owned(),
+                node_id: Some(node.id.as_str().to_owned()),
+                message: "the spread of a round shape's shadow has square corners in SVG"
+                    .to_owned(),
+            });
+        }
+    }
+
     pub(super) fn register_effects_filter(
         &mut self,
         node: &NodeRecord,
         w: f32,
         h: f32,
     ) -> DesignResult<Option<String>> {
+        self.report_square_spread(node);
         let mut primitives = BudgetedStringBuf::new(self.budget)?;
         let mut cur_in = "SourceGraphic".to_owned();
         let mut step_idx = 0_usize;
@@ -160,6 +184,7 @@ impl<'a> SvgExportContext<'a> {
                 spread,
             } = &effect.kind
             {
+                let spread = painted_spread(node, *spread);
                 let i = step_idx;
                 step_idx += 1;
 
@@ -198,7 +223,7 @@ impl<'a> SvgExportContext<'a> {
                     sp_attrs.insert("in", inv_id);
                     sp_attrs.insert(
                         "operator",
-                        if *spread > 0.0 {
+                        if spread > 0.0 {
                             "dilate".to_owned()
                         } else {
                             "erode".to_owned()
@@ -281,7 +306,7 @@ impl<'a> SvgExportContext<'a> {
                     offset_x: *offset_x,
                     offset_y: *offset_y,
                     radius: *radius,
-                    spread: *spread,
+                    spread: painted_spread(node, *spread),
                     show_shadow_behind_node: *show_shadow_behind_node,
                 }),
                 _ => None,

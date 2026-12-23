@@ -3,9 +3,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     AkDesignDocument, BindingField, BlendMode, ColorRgba, GradientStop, ImageFilters,
-    ImageScaleMode, NodeKind, NodeRecord, Paint, PaintKind, PreservedFigData, PropertyValue,
-    StrokeCap, TextPaintSource, ThemeOverlay, Transform2D, UnknownPaintRaw, VariableType,
-    VariableValue, WireGuid, effective_binding, text_paint_source,
+    ImageScaleMode, NodeKind, NodeRecord, Paint, PaintKind, PatternAlignment, PatternPaint,
+    PatternTileType, PreservedFigData, PropertyValue, StrokeCap, TextPaintSource, ThemeOverlay,
+    Transform2D, UnknownPaintRaw, VariableType, VariableValue, WireGuid, effective_binding,
+    text_paint_source,
 };
 use crate::kiwi::schema_table::{
     KiwiFieldType, KiwiSchema, KiwiValue, decode_message_exact, encode_message, kiwi_to_property,
@@ -17,9 +18,9 @@ use super::PAINT_FILTER_CONTRAST_SCALE;
 pub(crate) use super::effects::RawStylePaintDecoder;
 pub(super) use super::effects::{effect_from_kiwi, effect_to_kiwi};
 use super::utf::{
-    blend_mode_from_wire, blend_mode_to_wire, color_from_kiwi, color_to_kiwi, hex_or_utf8_bytes,
-    matrix_from_kiwi, matrix_to_kiwi, should_omit_default, stroke_align_to_wire,
-    stroke_cap_to_wire, stroke_join_to_wire,
+    blend_mode_from_wire, blend_mode_to_wire, color_from_kiwi, color_to_kiwi, guid_from_kiwi,
+    hex_or_utf8_bytes, is_unset_guid, matrix_from_kiwi, matrix_to_kiwi, should_omit_default,
+    stroke_align_to_wire, stroke_cap_to_wire, stroke_join_to_wire, vector_from_kiwi,
 };
 use super::variables::{extract_alias_guid, make_variable_alias_data};
 
@@ -97,6 +98,61 @@ fn decode_unknown_paint_raw(
     raw: &UnknownPaintRaw,
 ) -> DesignResult<Option<BTreeMap<String, KiwiValue>>> {
     decode_unknown_raw(schema, "Paint", &raw.kiwi_bytes, raw.metadata.as_ref())
+}
+
+impl PatternPaint {
+    /// Decodes the raw bytes of a pattern paint; `None` when it holds nothing at all.
+    ///
+    /// `schema` is the one of the document, which encoded the bytes.
+    pub(crate) fn from_raw(
+        schema: &KiwiSchema,
+        raw: &UnknownPaintRaw,
+    ) -> DesignResult<Option<Self>> {
+        decode_unknown_paint_raw(schema, raw)?
+            .map(|fields| Self::from_kiwi(&KiwiValue::Object(fields)))
+            .transpose()
+    }
+
+    fn from_kiwi(paint: &KiwiValue) -> DesignResult<Self> {
+        let text = |field: &str| paint.field(field).and_then(KiwiValue::as_str);
+        let number = |field: &str| paint.field(field).and_then(KiwiValue::as_f32);
+        let unknown = |field: &str, value: &str| {
+            DesignError::Codec(format!("unknown pattern {field} `{value}`"))
+        };
+        let alignment = |field: &str| match text(field) {
+            None | Some("START") => Ok(PatternAlignment::Start),
+            Some("CENTER") => Ok(PatternAlignment::Center),
+            Some("END") => Ok(PatternAlignment::End),
+            Some(other) => Err(unknown(field, other)),
+        };
+        let tile_type = match text("patternTileType") {
+            None | Some("RECTANGULAR") => PatternTileType::Rectangular,
+            Some("HORIZONTAL_HEXAGONAL") => PatternTileType::HorizontalHexagonal,
+            Some("VERTICAL_HEXAGONAL") => PatternTileType::VerticalHexagonal,
+            Some(other) => return Err(unknown("patternTileType", other)),
+        };
+        // `spacing` is the older field with one value for both axes.
+        let spacing = match paint.field("patternSpacing").and_then(vector_from_kiwi) {
+            Some((x, y)) => [x, y],
+            None => [number("spacing").unwrap_or(0.0); 2],
+        };
+        let is_moved = paint
+            .field("transform")
+            .and_then(matrix_from_kiwi)
+            .is_some_and(|matrix| matrix != Transform2D::identity());
+        Ok(Self {
+            source: paint
+                .field("sourceNodeId")
+                .and_then(guid_from_kiwi)
+                .filter(|guid| !is_unset_guid(*guid)),
+            tile_type,
+            scaling_factor: number("scale").unwrap_or(1.0),
+            spacing,
+            horizontal_alignment: alignment("horizontalAlignment")?,
+            vertical_alignment: alignment("verticalAlignment")?,
+            has_transform: is_moved || number("rotation").is_some_and(|angle| angle != 0.0),
+        })
+    }
 }
 
 pub(super) fn unknown_kind_enum(schema: &KiwiSchema, enum_name: &str, kind: &str) -> KiwiValue {
@@ -823,6 +879,66 @@ pub(super) fn export_node_fills_strokes_effects(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kiwi::schema_table::try_default_fig_schema;
+
+    fn object<const N: usize>(entries: [(&str, KiwiValue); N]) -> KiwiValue {
+        KiwiValue::Object(entries.map(|(key, value)| (key.to_owned(), value)).into())
+    }
+
+    fn import(paint: &KiwiValue) -> Paint {
+        let schema = try_default_fig_schema().unwrap();
+        paint_from_kiwi(paint, schema, &BTreeMap::new(), &BTreeMap::new())
+    }
+
+    fn typed(paint: &Paint) -> DesignResult<Option<PatternPaint>> {
+        let PaintKind::Pattern { raw } = &paint.kind else {
+            panic!("expected a pattern, got {:?}", paint.kind);
+        };
+        PatternPaint::from_raw(try_default_fig_schema().unwrap(), raw)
+    }
+
+    /// The paint of `15:12` in the Umcode file.
+    fn pattern() -> KiwiValue {
+        let source = object([
+            ("sessionID", KiwiValue::Uint(15)),
+            ("localID", KiwiValue::Uint(13)),
+        ]);
+        let gap = KiwiValue::Float(6.333_333_5);
+        object([
+            ("type", KiwiValue::enum_named("PATTERN")),
+            ("opacity", KiwiValue::Float(0.5)),
+            ("scale", KiwiValue::Float(1.0)),
+            ("sourceNodeId", source),
+            ("spacing", KiwiValue::Float(0.0)),
+            ("patternSpacing", object([("x", gap.clone()), ("y", gap)])),
+            ("patternTileType", KiwiValue::enum_named("RECTANGULAR")),
+            ("verticalAlignment", KiwiValue::enum_named("START")),
+            ("horizontalAlignment", KiwiValue::enum_named("START")),
+        ])
+    }
+
+    #[test]
+    fn a_pattern_is_typed_on_demand_and_keeps_its_wire_fields() {
+        let paint = import(&pattern());
+        assert_eq!(paint.opacity, 0.5);
+        let expected = PatternPaint {
+            source: Some(WireGuid::new(15, 13)),
+            tile_type: PatternTileType::Rectangular,
+            scaling_factor: 1.0,
+            spacing: [6.333_333_5; 2],
+            horizontal_alignment: PatternAlignment::Start,
+            vertical_alignment: PatternAlignment::Start,
+            has_transform: false,
+        };
+        assert_eq!(typed(&paint).unwrap(), Some(expected));
+
+        let schema = try_default_fig_schema().unwrap();
+        let exported = paint_to_kiwi(&paint, schema, &|_| None, &BTreeMap::new()).unwrap();
+        assert_eq!(typed(&import(&exported)).unwrap(), Some(expected));
+        for field in ["sourceNodeId", "patternSpacing", "spacing", "scale"] {
+            assert_eq!(exported.field(field), pattern().field(field), "{field}");
+        }
+    }
 
     #[test]
     fn solid_wire_alpha_rows() {

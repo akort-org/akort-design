@@ -5,6 +5,7 @@ use tiny_skia::{FillRule, Mask, Path, Point, Transform};
 use crate::error::DesignResult;
 use crate::ir::Transform2D;
 use crate::raster::display_list::{DisplayList, EffectSource, PaintCmd, ResolvedPaint};
+use crate::raster::halo::BACKDROP_FILL_RADIUS;
 use crate::raster::paint::crop_to_rows;
 
 use super::compositing::blur_pad_px;
@@ -24,18 +25,19 @@ impl VisibleRows {
     /// Blurs are the only commands that read other rows, so the kept rows grow by their total reach.
     pub(super) fn for_band(dl: &DisplayList, kept: Range<u32>, eff_scale: f32) -> Self {
         let pad = |radius: f32| blur_pad_px(radius, eff_scale) + 1;
+        let behind = |radius: f32| pad(radius) + pad(BACKDROP_FILL_RADIUS);
         let reach: i64 = dl
             .commands
             .iter()
             .map(|cmd| match cmd {
-                PaintCmd::BackgroundBlur { spec, .. } => pad(spec.radius),
+                PaintCmd::BackgroundBlur { spec, .. } => behind(spec.radius),
                 PaintCmd::PushIsolatedLayer {
                     layer_blur_radius,
                     bg_blurs,
                     ..
                 } => {
-                    let behind: i64 = bg_blurs.iter().map(|b| pad(b.radius)).sum();
-                    behind + layer_blur_radius.map_or(0, pad)
+                    let blurs: i64 = bg_blurs.iter().map(|b| behind(b.radius)).sum();
+                    blurs + layer_blur_radius.map_or(0, pad)
                 }
                 PaintCmd::PushPassThroughLayer {
                     layer_blur_radius, ..
@@ -125,9 +127,12 @@ impl CpuTinySkiaBackend<'_> {
                 spread,
                 ..
             } => {
-                let EffectSource::Path {
+                let (EffectSource::Path {
                     path, transform, ..
-                } = source
+                }
+                | EffectSource::SpreadPath {
+                    path, transform, ..
+                }) = source
                 else {
                     return Ok(None);
                 };

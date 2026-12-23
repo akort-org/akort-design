@@ -5,8 +5,8 @@ use tiny_skia::Path;
 use crate::error::DesignResult;
 use crate::ir::{
     AkDesignDocument, BlendMode, CapabilityDiagnostic, ColorRgba, FontFaceData, GradientStop,
-    ImageScaleMode, NodeId, NodeRecord, OccurrenceId, Paint, PaintKind, PreparedRenderData,
-    PreservedFigData, ResolvedView, Transform2D,
+    ImageScaleMode, NodeId, NodeRecord, OccurrenceId, Paint, PaintKind, PatternPaint,
+    PreparedRenderData, PreservedFigData, ResolvedView, Transform2D, UnknownPaintRaw, WireGuid,
 };
 use crate::kiwi::{
     KiwiSchema, WireStoreReader, decode_binary_schema_with_limits, try_default_fig_schema,
@@ -16,7 +16,7 @@ use crate::limits::{DesignLimits, MemoryReservation, RequestMemoryBudget};
 use crate::raster::geometry::{
     DecodedGlyphBlob, build_node_path_checked, build_vector_path_checked, decode_glyph_blob_path,
 };
-use crate::raster::transforms::derive_local_origin_2d;
+use crate::raster::transforms::{derive_local_origin_2d, transform2d_to_skia};
 use crate::traits::{IconResolver, TextShaper};
 
 use super::{
@@ -66,6 +66,35 @@ impl WireSchemaHolder {
     }
 }
 
+/// Moves what the view stored for a pattern's source to the tile that is being recorded.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct SceneRemap {
+    to_tile: Transform2D,
+    to_stored: Transform2D,
+}
+
+impl SceneRemap {
+    /// `None` when either transform has no inverse.
+    pub(crate) fn between(stored: Transform2D, tile: Transform2D) -> Option<Self> {
+        Some(Self {
+            to_tile: compose_transform2d(tile, inverse(stored)?),
+            to_stored: compose_transform2d(stored, inverse(tile)?),
+        })
+    }
+}
+
+fn inverse(transform: Transform2D) -> Option<Transform2D> {
+    let inv = transform2d_to_skia(transform).invert()?;
+    Some(Transform2D {
+        m00: inv.sx,
+        m01: inv.kx,
+        m02: inv.tx,
+        m10: inv.ky,
+        m11: inv.sy,
+        m12: inv.ty,
+    })
+}
+
 pub(crate) struct RecordContext<'a> {
     pub(crate) doc: &'a AkDesignDocument,
     pub(crate) resolved: &'a ResolvedView,
@@ -76,7 +105,13 @@ pub(crate) struct RecordContext<'a> {
     pub(crate) limits: DesignLimits,
     pub(crate) budget: RequestMemoryBudget,
     pub(crate) builder: DisplayListBuilder,
-    wire_reader: Option<(WireSchemaHolder, WireStoreReader)>,
+    /// The sources of the patterns being recorded, outermost first.
+    pub(super) pattern_sources: Vec<NodeId>,
+    /// Set while a tile is recorded whose source lies on a resolved page.
+    pub(super) scene_remap: Option<SceneRemap>,
+    nodes_by_guid: BTreeMap<WireGuid, Option<NodeId>>,
+    wire_schema: Option<WireSchemaHolder>,
+    wire_reader: Option<WireStoreReader>,
     lazy_invalidated_nodes: Option<BTreeSet<NodeId>>,
     retained_fonts: BTreeMap<String, (FontFaceData, MemoryReservation)>,
     prepared_font_reservations: BTreeMap<String, MemoryReservation>,
@@ -101,6 +136,10 @@ impl<'a> RecordContext<'a> {
             limits: inputs.limits,
             budget: inputs.budget,
             builder,
+            pattern_sources: Vec::new(),
+            scene_remap: None,
+            nodes_by_guid: BTreeMap::new(),
+            wire_schema: None,
             wire_reader: None,
             lazy_invalidated_nodes: None,
             retained_fonts: BTreeMap::new(),
@@ -208,9 +247,18 @@ impl<'a> RecordContext<'a> {
         if let Some(forced) = override_world_ts {
             return forced;
         }
+        let to_scene = |transform| match self.scene_remap {
+            Some(remap) => compose_transform2d(remap.to_tile, transform),
+            None => transform,
+        };
         if let Some(&stored) = self.resolved.world_transforms.get(occ_id) {
-            return stored;
+            return to_scene(stored);
         }
+        // Layout boxes are absolute where the source lies, so the parent has to be there too.
+        let parent_world_ts = match self.scene_remap {
+            Some(remap) => compose_transform2d(remap.to_stored, parent_world_ts),
+            None => parent_world_ts,
+        };
         let has_layout_box = self.resolved.layout.contains_key(occ_id)
             || self
                 .resolved
@@ -228,10 +276,44 @@ impl<'a> RecordContext<'a> {
             Some(parent_world_ts),
             parent_origin,
         );
-        compose_transform2d(
+        to_scene(compose_transform2d(
             parent_world_ts,
             build_local_transform2d(local_x, local_y, w, h, node),
-        )
+        ))
+    }
+
+    /// The node that a full record of `guid` became; `None` when the import left it out.
+    pub(super) fn node_of_wire_guid(&mut self, guid: WireGuid) -> Option<NodeId> {
+        let doc = self.doc;
+        let find = || {
+            let wire_ids = doc.preserved.as_deref().map(|p| &p.source_to_wire);
+            let named = NodeId::new(guid.to_string());
+            // A node without a semantic id is named after its GUID.
+            if doc.nodes.contains_key(&named)
+                && wire_ids
+                    .and_then(|ids| ids.get(&named))
+                    .is_none_or(|&wire| wire == guid)
+            {
+                return Some(named);
+            }
+            wire_ids?
+                .iter()
+                .find(|&(id, &wire)| wire == guid && doc.nodes.contains_key(id))
+                .map(|(id, _)| id.clone())
+        };
+        self.nodes_by_guid.entry(guid).or_insert_with(find).clone()
+    }
+
+    /// `None` when the raw paint is empty.
+    pub(super) fn decode_pattern(
+        &mut self,
+        raw: &UnknownPaintRaw,
+    ) -> DesignResult<Option<PatternPaint>> {
+        self.ensure_wire_schema()?;
+        match &self.wire_schema {
+            Some(schema) => PatternPaint::from_raw(schema.as_schema(), raw),
+            None => Ok(None),
+        }
     }
 
     pub(crate) fn preserved_invalidated_nodes(&mut self) -> &BTreeSet<NodeId> {
@@ -253,6 +335,27 @@ impl<'a> RecordContext<'a> {
         })
     }
 
+    /// Loads the schema that encoded the raw records and paints of the document.
+    fn ensure_wire_schema(&mut self) -> DesignResult<()> {
+        if self.wire_schema.is_some() {
+            return Ok(());
+        }
+        let blob = self.doc.preserved.as_deref().map(|p| &p.schema_blob);
+        let schema = match blob.filter(|blob| !blob.is_empty()) {
+            None => WireSchemaHolder::Static(try_default_fig_schema()?),
+            Some(blob) => {
+                let (schema, reservation) =
+                    decode_binary_schema_with_limits(blob, &self.budget, &self.limits)?;
+                WireSchemaHolder::Owned {
+                    schema,
+                    _reservation: reservation,
+                }
+            }
+        };
+        self.wire_schema = Some(schema);
+        Ok(())
+    }
+
     pub(crate) fn ensure_wire_reader(
         &mut self,
     ) -> DesignResult<Option<(&WireStoreReader, &KiwiSchema)>> {
@@ -263,34 +366,22 @@ impl<'a> RecordContext<'a> {
             if preserved.wire_store.is_empty() {
                 return Ok(None);
             }
-            let schema = if preserved.schema_blob.is_empty() {
-                WireSchemaHolder::Static(try_default_fig_schema()?)
-            } else {
-                let (schema, reservation) = decode_binary_schema_with_limits(
-                    &preserved.schema_blob,
+            self.ensure_wire_schema()?;
+            if let Some(schema) = &self.wire_schema {
+                self.wire_reader = Some(WireStoreReader::open_for_render(
+                    schema.as_schema(),
+                    &preserved.wire_store,
                     &self.budget,
                     &self.limits,
-                )?;
-                WireSchemaHolder::Owned {
-                    schema,
-                    _reservation: reservation,
-                }
-            };
-            let reader = WireStoreReader::open_for_render(
-                schema.as_schema(),
-                &preserved.wire_store,
-                &self.budget,
-                &self.limits,
-            )?;
-            self.wire_reader = Some((schema, reader));
+                )?);
+            }
         }
         Ok(self.wire_reader())
     }
 
     pub(crate) fn wire_reader(&self) -> Option<(&WireStoreReader, &KiwiSchema)> {
-        self.wire_reader
-            .as_ref()
-            .map(|(schema, reader)| (reader, schema.as_schema()))
+        let schema = self.wire_schema.as_ref()?.as_schema();
+        self.wire_reader.as_ref().map(|reader| (reader, schema))
     }
 
     pub(crate) fn ensure_font_retained(&mut self, face_id: &str) -> DesignResult<bool> {
@@ -359,7 +450,7 @@ impl<'a> RecordContext<'a> {
         }
         let _ = self.ensure_wire_reader()?;
         let decoded = {
-            let reader_opt = self.wire_reader.as_ref().map(|(_, r)| r);
+            let reader_opt = self.wire_reader.as_ref();
             match crate::kiwi::convert::resolve_preserved_blob_payload(
                 reader_opt,
                 preserved,
@@ -574,7 +665,7 @@ fn hash_path_data_fnv1a(path: &PathData) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::{ImageFilters, ShapedText, TextData, TextMetrics, UnknownPaintRaw};
+    use crate::ir::{ImageFilters, ShapedText, TextData, TextMetrics};
 
     struct NoopServices;
     impl TextShaper for NoopServices {

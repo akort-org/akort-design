@@ -48,6 +48,67 @@ mod tests;
 pub struct DrawState {
     /// The latest Boolean, because its fills, strokes and shadows follow each other.
     boolean: Option<CachedBoolean>,
+    /// Open clips of all frames, innermost last.
+    clips: Vec<ClipSource>,
+}
+
+/// Recorded outline of an open clip, from which other frames can clip to it as well.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ClipSource {
+    /// Number of open frames, the clipped one included.
+    frame: usize,
+    /// Without a path nothing is left visible.
+    path: Option<(PathId, PathFillRule, Transform2D)>,
+    pub(super) inverted: bool,
+}
+
+impl ClipSource {
+    /// Outline in pixels of the current frame, whichever frame the clip belongs to.
+    pub(super) fn flatten(
+        &self,
+        session: &mut GpuReplaySession<'_>,
+        dl: &DisplayList,
+    ) -> DesignResult<FlattenedPath> {
+        let Some((path, rule, transform)) = self.path else {
+            let (path, rule) = (PathData::empty(), PathFillRule::NonZero);
+            return session.flatten(&path, rule, &Transform2D::identity());
+        };
+        let canvas_ts = session.canvas_ts(transform)?;
+        session.flatten(path_data(dl, path)?, rule, &canvas_ts)
+    }
+}
+
+impl DrawState {
+    /// Clips the current frame by a path that the dispatcher has checked.
+    pub(super) fn push_clip(
+        &mut self,
+        session: &mut GpuReplaySession<'_>,
+        dl: &DisplayList,
+        path: Option<(PathId, PathFillRule, Transform2D)>,
+        inverted: bool,
+    ) -> DesignResult<()> {
+        let clip = ClipSource {
+            frame: session.target_stack.len(),
+            path,
+            inverted,
+        };
+        let flat = clip.flatten(session, dl)?;
+        session.push_clip(Arc::new(flat), inverted)?;
+        self.clips.push(clip);
+        Ok(())
+    }
+
+    pub(super) fn pop_clip(&mut self, session: &mut GpuReplaySession<'_>) -> DesignResult<()> {
+        session.pop_clip()?;
+        self.clips.pop();
+        Ok(())
+    }
+
+    /// Open clips of the frame that is the last of `frames` open ones.
+    pub(super) fn clips_of(&self, frames: usize) -> Vec<ClipSource> {
+        let own = self.clips.iter().filter(|clip| clip.frame == frames);
+        own.copied().collect()
+    }
 }
 
 /// How a shape is painted; `transform` maps node-local units into the scene, not the canvas.
@@ -691,7 +752,7 @@ pub fn draw_inline_image(
     quad.fill(session, image, nearest, blend_mode, opacity)
 }
 
-/// Unclipped `[x0, y0, x1, y1]` of `source` in current-frame pixels, or `None` without coverage; charges any work it encodes.
+/// Unclipped `[x0, y0, x1, y1]` of what `source` itself covers in current-frame pixels, or `None` without coverage; charges any work it encodes.
 pub fn source_canvas_bounds(
     session: &mut GpuReplaySession<'_>,
     draw: &mut DrawState,
@@ -700,6 +761,9 @@ pub fn source_canvas_bounds(
 ) -> DesignResult<Option<[f32; 4]>> {
     match *source {
         EffectSource::Path {
+            path, transform, ..
+        }
+        | EffectSource::SpreadPath {
             path, transform, ..
         } => {
             let canvas_ts = session.canvas_ts(transform)?;
@@ -729,6 +793,12 @@ pub fn rasterize_source_alpha_mask(
             path,
             fill_rule,
             transform,
+        }
+        | EffectSource::SpreadPath {
+            path,
+            fill_rule,
+            transform,
+            ..
         } => {
             let path = path_data(dl, path)?;
             let canvas_ts = session.canvas_ts(transform)?;
@@ -753,11 +823,17 @@ pub fn source_opaque_core(
     source: &EffectSource,
     region: MaskRegion,
 ) -> DesignResult<Option<FrameArea>> {
-    let EffectSource::Path {
+    let (EffectSource::Path {
         path,
         fill_rule,
         transform,
-    } = *source
+    }
+    | EffectSource::SpreadPath {
+        path,
+        fill_rule,
+        transform,
+        ..
+    }) = *source
     else {
         return Ok(None);
     };

@@ -20,6 +20,7 @@ use super::component_props::{
     PreservedPropDefs, collect_prop_def_canonical_map, parse_wire_guid_str,
     resolve_prop_def_canonical_chains,
 };
+use super::import_pass::ImportPurpose;
 use super::node_export::{
     ExportStackItem, NodeExportCtx, NodeExportState, export_page_subtree_nodes,
 };
@@ -424,12 +425,32 @@ pub(super) fn splice_remaining(
     Ok(())
 }
 
+/// The types besides components that draw something; an internal canvas also holds brushes and keyframes.
+const LAYER_TYPES: &[&str] = &[
+    "SECTION",
+    "GROUP",
+    "FRAME",
+    "RECTANGLE",
+    "ROUNDED_RECTANGLE",
+    "ELLIPSE",
+    "LINE",
+    "REGULAR_POLYGON",
+    "STAR",
+    "VECTOR",
+    "BOOLEAN_OPERATION",
+    "TEXT",
+    "TEXT_PATH",
+    "INSTANCE",
+];
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SceneCandidate {
     pub(crate) guid: WireGuid,
     pub(crate) slice: WireNodeSlice,
     pub(crate) parent: Option<WireGuid>,
     is_page: bool,
+    /// One of [`LAYER_TYPES`].
+    is_layer: bool,
 }
 
 #[derive(Debug, Default)]
@@ -498,6 +519,7 @@ impl SceneCandidates {
             reserve_additional(budget, res, EDGE_ENTRY_BYTES + sid_len)?;
             self.masters.insert(guid, (kind, sid));
         }
+        let node_type = nc.field("type").and_then(KiwiValue::as_str);
         let candidate = SceneCandidate {
             guid,
             slice,
@@ -505,14 +527,19 @@ impl SceneCandidates {
                 .field("parentIndex")
                 .and_then(|pi| pi.field("guid"))
                 .and_then(guid_from_kiwi),
-            is_page: nc.field("type").and_then(KiwiValue::as_str) == Some("CANVAS"),
+            is_page: node_type == Some("CANVAS"),
+            is_layer: node_type.is_some_and(|name| LAYER_TYPES.contains(&name)),
         };
         push_budgeted_vec(&mut self.items, candidate, budget, res)
     }
 
-    pub(crate) fn plan(
+    /// Drops the roots of an internal canvas that no page can show.
+    ///
+    /// A pattern paint takes its tile from a plain layer there, so a render keeps those, detached like components.
+    pub(super) fn plan(
         self,
         internal_canvases: &BTreeSet<WireGuid>,
+        purpose: ImportPurpose,
         budget: &RequestMemoryBudget,
     ) -> DesignResult<ScenePlan> {
         let Self { items, masters } = self;
@@ -558,7 +585,13 @@ impl SceneCandidates {
                 continue;
             }
             let Some((kind, sid)) = masters.get(&c.guid) else {
-                tree.mark(i, SceneClass::Skipped);
+                let is_drawn = purpose == ImportPurpose::RenderOnly && c.is_layer;
+                let class = if is_drawn {
+                    SceneClass::Unplaced
+                } else {
+                    SceneClass::Skipped
+                };
+                tree.mark(i, class);
                 continue;
             };
             let twin = sid
@@ -817,5 +850,62 @@ impl HiddenAliases {
                 *raw = visible.to_string();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn object<const N: usize>(entries: [(&str, KiwiValue); N]) -> KiwiValue {
+        KiwiValue::Object(entries.map(|(key, value)| (key.to_owned(), value)).into())
+    }
+
+    fn guid(id: u32) -> KiwiValue {
+        object([
+            ("sessionID", KiwiValue::Uint(1)),
+            ("localID", KiwiValue::Uint(id)),
+        ])
+    }
+
+    /// The ids of the planned records; `1:9` is the internal canvas.
+    fn planned(records: &[(u32, &str, u32)], purpose: ImportPurpose) -> Vec<u32> {
+        let budget = RequestMemoryBudget::default();
+        let mut reservation = budget.try_reserve(0).unwrap();
+        let mut candidates = SceneCandidates::default();
+        for &(id, node_type, parent) in records {
+            let nc = object([
+                ("type", KiwiValue::enum_named(node_type)),
+                ("parentIndex", object([("guid", guid(parent))])),
+            ]);
+            let slice = WireNodeSlice {
+                record_order: id,
+                ..WireNodeSlice::default()
+            };
+            candidates
+                .push(WireGuid::new(1, id), slice, &nc, &budget, &mut reservation)
+                .unwrap();
+        }
+        let internal = BTreeSet::from([WireGuid::new(1, 9)]);
+        let plan = candidates.plan(&internal, purpose, &budget).unwrap();
+        plan.ordered.iter().map(|c| c.guid.local_id).collect()
+    }
+
+    #[test]
+    fn only_a_render_keeps_plain_layers_of_an_internal_canvas() {
+        let records = [
+            (20, "FRAME", 9),
+            (21, "VECTOR", 20),
+            (22, "BRUSH", 9),
+            (23, "SYMBOL", 9),
+            (1, "CANVAS", 0),
+            (10, "VECTOR", 1),
+        ];
+        assert_eq!(planned(&records, ImportPurpose::Editable), [1, 10, 23]);
+        // Detached records follow the visible ones, so ids are given out in the same order.
+        assert_eq!(
+            planned(&records, ImportPurpose::RenderOnly),
+            [1, 10, 20, 21, 23]
+        );
     }
 }

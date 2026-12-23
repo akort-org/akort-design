@@ -277,7 +277,7 @@ pub(super) fn import_fig_inner(
         ordered,
         duplicates,
         reservation: scene_plan_res,
-    } = scene_candidates.plan(&internal_canvas_guids, budget)?;
+    } = scene_candidates.plan(&internal_canvas_guids, purpose, budget)?;
     for candidate in ordered {
         let (guid, slice, parent_guid) = (candidate.guid, candidate.slice, candidate.parent);
         let (nc, _nc_res) = decoder.for_scene_index(slice)?;

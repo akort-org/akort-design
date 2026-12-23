@@ -348,7 +348,9 @@ impl<'a> NodeNames<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::skeleton::tests::fixture::{BLOBS, Record, internal_canvas, scan};
+    use super::super::skeleton::tests::fixture::{
+        BLOBS, Record, guid, internal_canvas, list, object, scan,
+    };
     use super::*;
     use crate::kiwi::schema_table::KiwiValue;
 
@@ -481,6 +483,58 @@ mod tests {
             kept(&skeleton, &["1:10"], false),
             [0, 1, 2, 3, 10, 20, 21, 22, 30, 31, 40]
         );
+    }
+
+    #[test]
+    fn rule_3_a_pattern_paint_brings_the_subtree_of_its_source() {
+        let pattern = |source| {
+            list([object([
+                ("type", KiwiValue::enum_named("PATTERN")),
+                ("sourceNodeId", guid(source)),
+            ])])
+        };
+        let run = object([("fillPaints", pattern(40))]);
+        let table = object([("symbolOverrides", list([run]))]);
+        let records = [
+            Record::new(10, "VECTOR")
+                .under(1, "!")
+                .with("fillPaints", pattern(20)),
+            Record::new(11, "VECTOR")
+                .under(1, "\"")
+                .with("strokePaints", pattern(50)),
+            Record::new(12, "INSTANCE")
+                .under(1, "#")
+                .with("symbolData", table),
+            Record::new(13, "VECTOR").under(1, "$").styled(60),
+            // A plain frame on the internal canvas, as in the Umcode file.
+            frame(20).under(3, "!"),
+            Record::new(21, "INSTANCE").under(20, "!").instance_of(30),
+            frame(22).under(3, "\""),
+            Record::new(30, "SYMBOL").under(3, "#"),
+            frame(31).under(30, "!"),
+            frame(40).under(3, "$"),
+            frame(41).under(40, "!"),
+            frame(50).under(2, "!"),
+            frame(51).under(50, "!"),
+            frame(60)
+                .under(3, "%")
+                .with("styleType", KiwiValue::enum_named("FILL"))
+                .with("fillPaints", pattern(70)),
+            frame(70).under(3, "&"),
+            frame(71).under(70, "!"),
+        ];
+        let skeleton = file(records);
+        // Styles are always kept, and so is what a style paints with; `1:13` is the first root with a binding.
+        let always = [0, 1, 3, 13, 60, 70, 71];
+        for (target, own) in [
+            ("1:10", &[10, 20, 21, 30, 31][..]),
+            ("1:11", &[2, 11, 50, 51][..]),
+            ("1:12", &[12, 40, 41][..]),
+        ] {
+            let mut expected = [&always[..], own].concat();
+            expected.sort_unstable();
+            assert_eq!(kept(&skeleton, &[target], false), expected, "{target}");
+        }
     }
 
     #[test]

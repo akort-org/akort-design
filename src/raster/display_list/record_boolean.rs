@@ -104,7 +104,7 @@ pub(crate) fn record_boolean_operation(
     let node_size = [w, h];
     let source = EffectSource::Boolean(bool_id);
 
-    record_drop_shadows(ctx, node, source)?;
+    record_drop_shadows(ctx, node, source, node_size)?;
     for fill in &node.fills {
         if let Some(res) = ctx.resolve_paint(fill, node.id.as_str())? {
             ctx.builder.push_cmd(PaintCmd::FillBoolean {
@@ -117,7 +117,7 @@ pub(crate) fn record_boolean_operation(
             })?;
         }
     }
-    record_inner_shadows(ctx, node, source)?;
+    record_inner_shadows(ctx, node, source, node_size)?;
     for stroke in &node.strokes {
         if !stroke.weight.is_finite() || stroke.weight <= 0.0 {
             ctx.emit_unsupported_paint_diagnostic(&stroke.paint, node.id.as_str(), false)?;
@@ -162,11 +162,11 @@ fn record_vector_fallback(
         fill_rule,
         transform: world_ts,
     };
-    record_drop_shadows(ctx, node, source)?;
+    record_drop_shadows(ctx, node, source, [w, h])?;
     for fill in &node.fills {
         record_path_fill(ctx, node, fill, &[(path, fill_rule)], world_ts, [w, h])?;
     }
-    record_inner_shadows(ctx, node, source)?;
+    record_inner_shadows(ctx, node, source, [w, h])?;
     for stroke in &node.strokes {
         emit_single_stroke(ctx, node, stroke, path, fill_rule, world_ts, w, h, false)?;
     }

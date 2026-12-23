@@ -1,7 +1,5 @@
 //! Replays a [`DisplayList`] on the GPU by dispatching every command to its lane.
 
-use std::sync::Arc;
-
 use super::device::{GpuContext, PooledTexture, TexturePool};
 use super::images::GpuImageCache;
 use super::layer_bounds::LayerBounds;
@@ -16,12 +14,15 @@ use super::replay_supersample::{
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{CapabilityDiagnostic, ColorRgba, Transform2D};
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
-use crate::raster::display_list::{
-    BooleanExpr, BooleanId, DisplayList, EffectSource, PaintCmd, PathData, PathId,
-};
-use crate::raster::paint::color_to_skia;
+use crate::raster::display_list::{DisplayList, PaintCmd};
 use crate::raster::push_diagnostic_dedup_into;
 use crate::traits::AssetLookup;
+
+#[path = "replay_helpers.rs"]
+mod replay_helpers;
+
+pub(super) use replay_helpers::{boolean_expr, path_data};
+use replay_helpers::{check_source, clear_color, index_after_layer, malformed, subtree_end};
 
 /// What to render: `viewport_ts` maps scene units to target pixels and `eff_scale` scales effects.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -41,66 +42,6 @@ pub struct GpuReplayResources<'a> {
     pub images: &'a mut GpuImageCache,
     pub assets: &'a dyn AssetLookup,
     pub budget: &'a RequestMemoryBudget,
-}
-
-pub(super) fn path_data(dl: &DisplayList, id: PathId) -> DesignResult<&PathData> {
-    dl.path(id)
-        .ok_or_else(|| DesignError::Internal(format!("display list has no path {}", id.0)))
-}
-
-pub(super) fn boolean_expr(dl: &DisplayList, id: BooleanId) -> DesignResult<&BooleanExpr> {
-    dl.boolean(id).ok_or_else(|| {
-        DesignError::Internal(format!("display list has no boolean expression {}", id.0))
-    })
-}
-
-fn check_source(dl: &DisplayList, source: &EffectSource) -> DesignResult<()> {
-    match source {
-        EffectSource::Path { path, .. } => path_data(dl, *path).map(|_| ()),
-        EffectSource::Boolean(id) => boolean_expr(dl, *id).map(|_| ()),
-    }
-}
-
-fn malformed(idx: usize, what: &str) -> DesignError {
-    DesignError::Internal(format!("malformed display list at command {idx}: {what}"))
-}
-
-fn subtree_end(dl: &DisplayList, idx: usize, end_index: u32) -> DesignResult<usize> {
-    usize::try_from(end_index)
-        .ok()
-        .filter(|&end| end > idx && matches!(dl.commands.get(end), Some(PaintCmd::EndSubtree)))
-        .ok_or_else(|| malformed(idx, "BeginSubtree has no valid end_index"))
-}
-
-/// Index just past the pop that matches the layer push at `push_idx`.
-fn index_after_layer(dl: &DisplayList, push_idx: usize) -> DesignResult<usize> {
-    let isolated = matches!(
-        dl.commands.get(push_idx),
-        Some(PaintCmd::PushIsolatedLayer { .. })
-    );
-    let mut depth = 0_usize;
-    for (idx, cmd) in dl.commands.iter().enumerate().skip(push_idx) {
-        match cmd {
-            PaintCmd::PushIsolatedLayer { .. } if isolated => depth += 1,
-            PaintCmd::PushPassThroughLayer { .. } if !isolated => depth += 1,
-            PaintCmd::PopIsolatedLayer if isolated => depth -= 1,
-            PaintCmd::PopPassThroughLayer if !isolated => depth -= 1,
-            _ => continue,
-        }
-        if depth == 0 {
-            return Ok(idx + 1);
-        }
-    }
-    Err(malformed(push_idx, "layer push is never popped"))
-}
-
-/// The premultiplied bytes that `Pixmap::fill` writes on the CPU, as a clear value.
-fn clear_color(background: Option<ColorRgba>) -> wgpu::Color {
-    let color = background.map_or(tiny_skia::Color::TRANSPARENT, |bg| color_to_skia(bg, 1.0));
-    let c = color.premultiply().to_color_u8();
-    let [r, g, b, a] =
-        [c.red(), c.green(), c.blue(), c.alpha()].map(|byte| f64::from(byte) / 255.0);
-    wgpu::Color { r, g, b, a }
 }
 
 /// One replay of one display list into its own root frame.
@@ -221,11 +162,10 @@ impl<'a, 'd> GpuDisplayListReplayer<'a, 'd> {
                 transform,
                 inverted,
             } => {
-                let canvas_ts = session.canvas_ts(*transform)?;
-                let flat = session.flatten(path_data(dl, *path)?, *fill_rule, &canvas_ts)?;
-                session.push_clip(Arc::new(flat), *inverted)?;
+                let outline = Some((*path, *fill_rule, *transform));
+                draw.push_clip(session, dl, outline, *inverted)?;
             }
-            PaintCmd::PopClip => session.pop_clip()?,
+            PaintCmd::PopClip => draw.pop_clip(session)?,
             PaintCmd::PushIsolatedLayer {
                 opacity,
                 blend_mode,
@@ -282,7 +222,7 @@ impl<'a, 'd> GpuDisplayListReplayer<'a, 'd> {
                 replay_effects::push_mask_group(session, draw, layers, dl, group)?;
             }
             PaintCmd::BeginMaskContent => replay_effects::begin_mask_content(session, layers)?,
-            PaintCmd::PopMaskGroup => replay_effects::pop_mask_group(session, layers)?,
+            PaintCmd::PopMaskGroup => replay_effects::pop_mask_group(session, draw, layers)?,
             PaintCmd::BackgroundBlur { spec, opacity } => {
                 path_data(dl, spec.path)?;
                 replay_effects::apply_background_blur(session, draw, dl, spec, *opacity)?;
@@ -545,8 +485,10 @@ pub(super) mod tests {
     use crate::ir::{BlendMode, BooleanOp, MaskKind, StrokeAlign, StrokeCap, StrokeJoin};
     use crate::raster::cpu::{CpuReplayParams, CpuTinySkiaBackend};
     use crate::raster::display_list::{
-        BgBlurSpec, DisplayListBuilder, PathFillRule, ResolvedPaint, StrokeSpec,
+        BgBlurSpec, BooleanExpr, BooleanId, DisplayListBuilder, EffectSource, PathFillRule, PathId,
+        ResolvedPaint, StrokeSpec,
     };
+    use crate::raster::paint::color_to_skia;
 
     pub(in crate::raster::gpu) const MIB: usize = 1024 * 1024;
     pub(in crate::raster::gpu) const SIZE: [u32; 2] = [37, 21];
@@ -568,7 +510,7 @@ pub(super) mod tests {
         }
     }
 
-    type Rendered = DesignResult<(Vec<u8>, Vec<CapabilityDiagnostic>)>;
+    pub(in crate::raster::gpu) type Rendered = DesignResult<(Vec<u8>, Vec<CapabilityDiagnostic>)>;
 
     pub(in crate::raster::gpu) struct Rig {
         pub ctx: GpuContext,
@@ -601,7 +543,11 @@ pub(super) mod tests {
             }
         }
 
-        fn render(&mut self, dl: &DisplayList, background: Option<ColorRgba>) -> Rendered {
+        pub(in crate::raster::gpu) fn render(
+            &mut self,
+            dl: &DisplayList,
+            background: Option<ColorRgba>,
+        ) -> Rendered {
             let resources = self.resources();
             let target = GpuReplayTarget {
                 viewport_ts: Transform2D::identity(),
@@ -616,7 +562,10 @@ pub(super) mod tests {
         }
     }
 
-    fn cpu_render(dl: &DisplayList, background: Option<ColorRgba>) -> DesignResult<Vec<u8>> {
+    pub(in crate::raster::gpu) fn cpu_render(
+        dl: &DisplayList,
+        background: Option<ColorRgba>,
+    ) -> DesignResult<Vec<u8>> {
         let mut target = Pixmap::new(SIZE[0], SIZE[1]).unwrap();
         if let Some(bg) = background {
             target.fill(color_to_skia(bg, 1.0));

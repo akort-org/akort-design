@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::ir::node::Transform2D;
-use crate::ir::normalize_f32;
 use crate::ir::wire_types::{UnknownEffectRaw, UnknownPaintRaw};
+use crate::ir::{WireGuid, normalize_f32};
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ColorRgba {
@@ -148,6 +148,41 @@ impl ImageFilters {
         self.highlights = normalize_f32(self.highlights);
         self.shadows = normalize_f32(self.shadows);
     }
+}
+
+/// How the tiles of a pattern are staggered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PatternTileType {
+    #[default]
+    Rectangular,
+    /// Every other row is shifted by half a column.
+    HorizontalHexagonal,
+    /// Every other column is shifted by half a row.
+    VerticalHexagonal,
+}
+
+/// Which edge of the filled box one tile is flush with, along one axis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PatternAlignment {
+    #[default]
+    Start,
+    Center,
+    End,
+}
+
+/// The typed view of [`PaintKind::Pattern`], decoded on demand; the raw paint stays the only stored form.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PatternPaint {
+    /// The node whose subtree is one tile.
+    pub source: Option<WireGuid>,
+    pub tile_type: PatternTileType,
+    pub scaling_factor: f32,
+    /// Gap between tiles as a fraction of the tile size, for x and y.
+    pub spacing: [f32; 2],
+    pub horizontal_alignment: PatternAlignment,
+    pub vertical_alignment: PatternAlignment,
+    /// The paint also carries a rotation or a transform, which no known file uses.
+    pub has_transform: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

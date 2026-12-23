@@ -489,6 +489,15 @@ impl<'d> Scene<'d> {
                 path, transform, ..
             } => self.path(*path, transform),
             EffectSource::Boolean(id) => self.boolean(*id),
+            // The spread outline lies within the command's `spread` of the shape.
+            EffectSource::SpreadPath {
+                path,
+                spread_path,
+                transform,
+                ..
+            } => self
+                .known_path(*spread_path)
+                .union(self.path(*path, transform)),
         }
     }
 

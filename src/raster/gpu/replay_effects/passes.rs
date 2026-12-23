@@ -8,9 +8,9 @@ use super::super::device::{PoolTextureFormat, PooledTexture, TextureKey};
 use super::super::flatten::{FlattenedPath, RG16_FLOAT_CHUNK_TRIANGLES, WindingRoute};
 use super::super::pack::{
     ByteWriter, COMPOSITE_MODE_BG_BLUR_LERP, COMPOSITE_MODE_BOOLEAN_COMBINE,
-    COMPOSITE_MODE_SHADOW_TINT_KNOCKOUT, CompositeUniform, MORPH_OP_DILATE, MORPH_OP_ERODE,
-    MorphUniform, PAINT_BLEND_SHIFT, PAINT_FLAG_NEAREST, PAINT_KIND_IMAGE, PaintUniform, PosVertex,
-    blend_mode_id,
+    COMPOSITE_MODE_LAYER_LERP, COMPOSITE_MODE_SHADOW_TINT_KNOCKOUT, CompositeUniform,
+    MORPH_OP_DILATE, MORPH_OP_ERODE, MorphUniform, PAINT_BLEND_SHIFT, PAINT_FLAG_NEAREST,
+    PAINT_KIND_IMAGE, PaintUniform, PosVertex, blend_mode_id,
 };
 use super::super::pipelines::{MSAA_SAMPLES, paint_uniform_binding};
 use super::super::replay_state::{FrameArea, GpuCost, GpuReplaySession, UploadKind, UploadSlice};
@@ -118,7 +118,7 @@ pub(super) fn inner_shadow_region(
     bounds: [f32; 4],
     size: [u32; 2],
 ) -> Option<Region> {
-    if matches!(source, EffectSource::Path { .. }) {
+    if !matches!(source, EffectSource::Boolean(_)) {
         return Region::around(bounds, [0.0; 2], 1, size);
     }
     let covered = Region::around(bounds, [0.0; 2], 0, size)?;
@@ -202,6 +202,39 @@ pub(super) fn copy_resolved(
         .encoder
         .copy_texture_to_texture(source, target.as_image_copy(), target.size());
     Ok(copy)
+}
+
+/// Copies a whole 1x texture.
+pub(super) fn duplicate(
+    session: &mut GpuReplaySession<'_>,
+    source: &PooledTexture,
+) -> DesignResult<PooledTexture> {
+    let (format, size) = (source.key().format, size_of_texture(source));
+    session.charge(GpuCost::new(0, texel_count(size)))?;
+    let copy = acquire_1x(session, format, size)?;
+    let (from, to) = (source.texture(), copy.texture());
+    session
+        .encoder
+        .copy_texture_to_texture(from.as_image_copy(), to.as_image_copy(), to.size());
+    Ok(copy)
+}
+
+/// Source-over of two premultiplied 1x textures of one size, with the CPU's byte rounding.
+pub(super) fn layer_over(
+    session: &mut GpuReplaySession<'_>,
+    layer: &PooledTexture,
+    backdrop: &PooledTexture,
+) -> DesignResult<PooledTexture> {
+    let (pipeline, size) = (
+        &session.pipes.normal_bg_blur_lerp_1x,
+        size_of_texture(layer),
+    );
+    // At opacity 1 the lerp ignores the original pixels, so their slot keeps its dummy.
+    let uniform = region_uniform(COMPOSITE_MODE_LAYER_LERP, [0; 2], size, size);
+    let (layer, backdrop) = (view_of(layer), view_of(backdrop));
+    let textures = [Some(&layer), Some(&backdrop), None];
+    let format = PoolTextureFormat::Rgba8Unorm;
+    composite_pass(session, pipeline, format, size, uniform, textures)
 }
 
 fn begin_cleared_pass<'e>(

@@ -5,6 +5,7 @@ pub(crate) mod record_ctx;
 pub(crate) mod record_icons;
 pub(crate) mod record_pattern;
 pub(crate) mod record_scene;
+mod record_silhouette;
 pub(crate) mod record_strokes;
 pub(crate) mod record_text;
 
@@ -110,8 +111,47 @@ pub enum EffectSource {
         transform: Transform2D,
     },
     Boolean(BooleanId),
+    /// A round shape whose spread is a shape of its own, because growing coverage would square its corners.
+    ///
+    /// `spread_path` already holds the command's `spread`, which then only sizes regions.
+    SpreadPath {
+        path: PathId,
+        spread_path: PathId,
+        fill_rule: PathFillRule,
+        transform: Transform2D,
+    },
 }
 
+impl EffectSource {
+    /// What casts the shadow, and what the node itself covers.
+    pub(crate) fn cast_and_own(self) -> (Self, Self) {
+        let Self::SpreadPath {
+            path,
+            spread_path,
+            fill_rule,
+            transform,
+        } = self
+        else {
+            return (self, self);
+        };
+        let of = |path| Self::Path {
+            path,
+            fill_rule,
+            transform,
+        };
+        (of(spread_path), of(path))
+    }
+
+    /// The part of `spread` that still has to grow the coverage of the casting shape.
+    pub(crate) fn kernel_spread(self, spread: f32) -> f32 {
+        match self {
+            Self::Path { .. } | Self::Boolean(_) => spread,
+            Self::SpreadPath { .. } => 0.0,
+        }
+    }
+}
+
+/// Blurs what lies behind the path, and reads no pixel outside its box or the clips of its frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BgBlurSpec {
     pub path: PathId,
@@ -466,6 +506,19 @@ impl DisplayListBuilder {
         }
         self.track_open_clips();
         Ok(idx)
+    }
+
+    /// Names what casts the shadow at `idx`, which was recorded before it was known.
+    fn set_shadow_source(&mut self, idx: usize, new: EffectSource) -> DesignResult<()> {
+        match self.commands.get_mut(idx) {
+            Some(PaintCmd::DropShadow { source, .. } | PaintCmd::InnerShadow { source, .. }) => {
+                *source = new;
+                Ok(())
+            }
+            _ => Err(DesignError::Internal(format!(
+                "command index {idx} is not a shadow"
+            ))),
+        }
     }
 
     /// Mirrors `SurfaceStack::has_active_clip`: is a clip open on the current surface?

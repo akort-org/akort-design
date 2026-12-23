@@ -9,14 +9,33 @@ use super::effects::clamp_effect_sigma;
 use super::is_active_sibling_mask;
 
 const MAX_HALO_WALK_DEPTH: usize = 512;
+/// Reach in pixels at which every Gaussian kernel is cut off.
+const MAX_BLUR_REACH: f64 = 256.0;
+/// Blur radius in scene units with which the holes behind a background blur are filled.
+///
+/// Its reach has to close the 16 unit gaps that Figma's exports show opaque under glass.
+pub(crate) const BACKDROP_FILL_RADIUS: f32 = 8.0;
+/// The fill is laid over itself this many times, which turns an alpha of 2 % opaque.
+pub(crate) const BACKDROP_FILL_DOUBLINGS: u32 = 8;
 
 fn blur_reach_2x(radius: f32, eff_scale: f32) -> f64 {
     let sigma = clamp_effect_sigma(radius, eff_scale);
     if sigma > 0.05 {
-        (f64::from(sigma) * 3.0).ceil().clamp(0.0, 256.0)
+        (f64::from(sigma) * 3.0).ceil().clamp(0.0, MAX_BLUR_REACH)
     } else {
         0.0
     }
+}
+
+/// A background blur also reads what fills the holes in its backdrop.
+fn background_blur_reach_2x(radius: f32, eff_scale: f32) -> f64 {
+    let blur = blur_reach_2x(radius, eff_scale);
+    if blur <= 0.0 {
+        return 0.0;
+    }
+    let fill = blur_reach_2x(BACKDROP_FILL_RADIUS, eff_scale);
+    // Like the kernel itself, the halo gives up on what lies beyond the longest reach.
+    (blur + fill).min(MAX_BLUR_REACH)
 }
 
 fn shadow_reach_2x(offset_y: f32, radius: f32, spread: f32, eff_scale: f32) -> f64 {
@@ -153,7 +172,7 @@ impl<'a> HaloWalker<'a> {
                         own_layer_blur_2x.max(blur_reach_2x(radius, self.eff_scale));
                 }
                 EffectKind::BackgroundBlur { radius } => {
-                    own_bg_blur_2x += blur_reach_2x(radius, self.eff_scale);
+                    own_bg_blur_2x += background_blur_reach_2x(radius, self.eff_scale);
                 }
                 EffectKind::DropShadow {
                     offset_y,
@@ -319,4 +338,18 @@ pub(crate) fn compute_supersample_halo_pad(
     (walker.max_reach_2x / 2.0)
         .ceil()
         .clamp(0.0, f64::from(u32::MAX)) as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn background_blurs_reach_as_far_as_their_blur_and_the_fill_together() {
+        assert_eq!(background_blur_reach_2x(0.0, 2.0), 0.0);
+        assert_eq!(background_blur_reach_2x(f32::NAN, 2.0), 0.0);
+        // Sigma 4 reaches 12 px and the fill's sigma 8 another 24.
+        assert_eq!(background_blur_reach_2x(4.0, 2.0), 36.0);
+        assert_eq!(background_blur_reach_2x(128.0, 2.0), 256.0);
+    }
 }

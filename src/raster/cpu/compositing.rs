@@ -244,15 +244,7 @@ impl CpuTinySkiaBackend<'_> {
         }
         if has_bg_blur {
             for blur in &bg_blurs {
-                self.apply_background_blur(
-                    target,
-                    clip,
-                    &blur.path,
-                    blur.fill_rule,
-                    blur.transform,
-                    blur.radius,
-                    opacity,
-                )?;
+                self.apply_background_blur(target, clip, blur, opacity)?;
             }
         }
 

@@ -13,9 +13,9 @@ pub(super) use blur::blur_reach;
 pub use blur::run_exact_or_pyramid_blur;
 use blur::{MIN_SIGMA, add_blurred_delta, blur_around};
 use passes::{
-    Region, composite_image, composite_pass, copy_region, copy_resolved, inner_shadow_region,
-    inverted_mask, layer_region, lerp_into_path, overwrite_region, region_uniform, spread_mask,
-    view_of,
+    Region, composite_image, composite_pass, copy_region, copy_resolved, duplicate,
+    inner_shadow_region, inverted_mask, layer_over, layer_region, lerp_into_path, overwrite_region,
+    region_uniform, spread_mask, view_of,
 };
 
 use super::device::{PoolTextureFormat, PooledTexture};
@@ -27,13 +27,12 @@ use super::replay::path_data;
 use super::replay_draw::{
     DrawState, MaskRegion, rasterize_source_alpha_mask, source_canvas_bounds, source_opaque_core,
 };
-use super::replay_state::{GpuReplaySession, internal};
+use super::replay_state::{FrameArea, GpuReplaySession, fills_area, internal};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{BlendMode, ColorRgba, MaskKind, Transform2D};
-use crate::raster::display_list::{
-    BgBlurSpec, DisplayList, EffectSource, PathData, PathFillRule, PathId,
-};
+use crate::raster::display_list::{BgBlurSpec, DisplayList, EffectSource, PathFillRule, PathId};
 use crate::raster::effects::{clamp_effect_sigma, scaled_effect_i64};
+use crate::raster::halo::{BACKDROP_FILL_DOUBLINGS, BACKDROP_FILL_RADIUS};
 
 const MAX_EFFECT_OFFSET_PX: i64 = 1_000_000;
 /// Flag of `fs_mask_extract`.
@@ -239,13 +238,14 @@ fn blurred_backdrop(
     let Some(region) = covered else {
         return Ok(None);
     };
+    let frames = session.target_stack.len();
     // The caller lerps the whole frame from what is resolved here.
     session.resolve_current_frame()?;
     let snapshot = copy_resolved(session, region)?;
     push_snapshot_frame(session, region, &snapshot)?;
     drop(snapshot);
     for spec in blurs {
-        apply_background_blur(session, draw, dl, spec, 1.0)?;
+        blur_behind(session, draw, dl, spec, 1.0, frames)?;
     }
     pop_layer_frame(session).map(Some)
 }
@@ -332,25 +332,15 @@ pub fn pop_passthrough_layer(
 /// Opens the mask source, or clips the parent by a vector mask whose path the dispatcher has checked.
 pub fn push_mask_group(
     session: &mut GpuReplaySession<'_>,
-    _draw: &mut DrawState,
+    draw: &mut DrawState,
     layers: &mut LayerStack,
     dl: &DisplayList,
     group: MaskGroup,
 ) -> DesignResult<()> {
     let layer = match (group.kind, group.vector_mask) {
         (MaskKind::Vector, mask) => {
-            let flat = match mask {
-                Some((path, rule, transform)) => {
-                    let canvas_ts = session.canvas_ts(transform)?;
-                    session.flatten(path_data(dl, path)?, rule, &canvas_ts)?
-                }
-                // An empty clip rejects every sample, like the CPU's blank mask.
-                None => {
-                    let (path, rule) = (PathData::empty(), PathFillRule::NonZero);
-                    session.flatten(&path, rule, &Transform2D::identity())?
-                }
-            };
-            session.push_clip(Arc::new(flat), false)?;
+            // Without a path every sample is rejected, like by the CPU's blank mask.
+            draw.push_clip(session, dl, mask, false)?;
             Layer::VectorMask
         }
         (kind, None) => Layer::MaskSource(kind),
@@ -404,6 +394,7 @@ fn extract_mask(session: &mut GpuReplaySession<'_>, kind: MaskKind) -> DesignRes
 /// Composites the masked content into the parent, under the parent's clips.
 pub fn pop_mask_group(
     session: &mut GpuReplaySession<'_>,
+    draw: &mut DrawState,
     layers: &mut LayerStack,
 ) -> DesignResult<()> {
     let command = "PopMaskGroup";
@@ -414,7 +405,7 @@ pub fn pop_mask_group(
     let (origin, size) = (region.origin(), region.size());
     let Some(coverage) = coverage else {
         composite_image(session, &content, origin, 1.0, BlendMode::Normal)?;
-        return session.pop_clip();
+        return draw.pop_clip(session);
     };
     let pipeline = &session.pipes.mask_apply_1x;
     let uniform = region_uniform(COMPOSITE_MODE_MASK_APPLY, [0; 2], size, size);
@@ -424,7 +415,7 @@ pub fn pop_mask_group(
     composite_image(session, &masked, origin, 1.0, BlendMode::Normal)
 }
 
-/// Pixels a background blur reads, and its sigma; `None` when it changes nothing.
+/// Pixels a background blur reads, which is the box of its path, and its sigma; `None` when it changes nothing.
 fn bg_blur_region(
     session: &mut GpuReplaySession<'_>,
     draw: &mut DrawState,
@@ -441,8 +432,8 @@ fn bg_blur_region(
         transform: spec.transform,
     };
     let bounds = source_canvas_bounds(session, draw, dl, &source)?;
-    let (pad, size) = (blur_reach(sigma) + 1, session.current_frame()?.size);
-    let region = bounds.and_then(|b| Region::around(b, [0.0; 2], i64::from(pad), size));
+    let size = session.current_frame()?.size;
+    let region = bounds.and_then(|b| Region::around(b, [0.0; 2], 0, size));
     Ok(region.map(|region| (region, sigma)))
 }
 
@@ -453,6 +444,19 @@ pub fn apply_background_blur(
     dl: &DisplayList,
     spec: &BgBlurSpec,
     opacity: f32,
+) -> DesignResult<()> {
+    let frames = session.target_stack.len();
+    blur_behind(session, draw, dl, spec, opacity, frames)
+}
+
+/// [`apply_background_blur`] that sees only what the clips of the last of `frames` open frames leave.
+fn blur_behind(
+    session: &mut GpuReplaySession<'_>,
+    draw: &mut DrawState,
+    dl: &DisplayList,
+    spec: &BgBlurSpec,
+    opacity: f32,
+    frames: usize,
 ) -> DesignResult<()> {
     let opacity = opacity.clamp(0.0, 1.0);
     if opacity <= 0.0 {
@@ -467,8 +471,59 @@ pub fn apply_background_blur(
         return Ok(());
     }
     let backdrop = copy_region(session, region)?;
+    let backdrop = clip_backdrop(session, draw, dl, backdrop, region, frames)?;
+    let backdrop = fill_backdrop(session, backdrop)?;
     let blurred = run_exact_or_pyramid_blur(session, backdrop, sigma)?;
     lerp_into_path(session, &flat, spec.fill_rule, region, &blurred, opacity)
+}
+
+/// Hides the pixels of `region` that the clips of the last of `frames` open frames cut off.
+fn clip_backdrop(
+    session: &mut GpuReplaySession<'_>,
+    draw: &DrawState,
+    dl: &DisplayList,
+    backdrop: PooledTexture,
+    region: Region,
+    frames: usize,
+) -> DesignResult<PooledTexture> {
+    let area = FrameArea {
+        min: region.min.map(|v| v as u32),
+        max: region.max.map(|v| v as u32),
+    };
+    let mut cutting = Vec::new();
+    for clip in draw.clips_of(frames) {
+        if clip.inverted || !fills_area(&clip.flatten(session, dl)?, area) {
+            cutting.push(clip);
+        }
+    }
+    if cutting.is_empty() {
+        return Ok(backdrop);
+    }
+    push_layer_frame(session, region)?;
+    for clip in &cutting {
+        let flat = clip.flatten(session, dl)?;
+        session.push_clip(Arc::new(flat), clip.inverted)?;
+    }
+    composite_image(session, &backdrop, [0; 2], 1.0, BlendMode::Normal)?;
+    for _ in &cutting {
+        session.pop_clip()?;
+    }
+    let (clipped, _) = pop_layer_frame(session)?;
+    Ok(clipped)
+}
+
+/// Closes the holes in the backdrop from its surroundings, in the same steps as the CPU.
+fn fill_backdrop(
+    session: &mut GpuReplaySession<'_>,
+    backdrop: PooledTexture,
+) -> DesignResult<PooledTexture> {
+    let sigma = clamp_effect_sigma(BACKDROP_FILL_RADIUS, session.eff_scale);
+    let wide = duplicate(session, &backdrop)?;
+    let mut fill = run_exact_or_pyramid_blur(session, wide, sigma)?;
+    for _ in 0..BACKDROP_FILL_DOUBLINGS {
+        fill = layer_over(session, &fill, &fill)?;
+    }
+    layer_over(session, &backdrop, &fill)
 }
 
 /// Blur sigma, spread and offset of a shadow in pixels; Booleans move by whole pixels, as on the CPU.
@@ -478,14 +533,15 @@ fn shadow_pixels(
 ) -> DesignResult<(f32, i64, [f64; 2])> {
     let (scale, [width, height]) = (session.eff_scale, session.current_frame()?.size);
     let sigma = clamp_effect_sigma(shadow.radius, scale);
-    let spread = scaled_effect_i64(shadow.spread, scale, i64::from(width.max(height)));
+    let spread = shadow.source.kernel_spread(shadow.spread);
+    let spread = scaled_effect_i64(spread, scale, i64::from(width.max(height)));
     let limit = MAX_EFFECT_OFFSET_PX as f64;
     let offset = shadow.offset.map(|v| match shadow.source {
         EffectSource::Boolean(_) => scaled_effect_i64(v, scale, MAX_EFFECT_OFFSET_PX) as f64,
-        EffectSource::Path { .. } if v.is_finite() && scale.is_finite() => {
+        _ if v.is_finite() && scale.is_finite() => {
             (f64::from(v) * f64::from(scale)).clamp(-limit, limit)
         }
-        EffectSource::Path { .. } => 0.0,
+        EffectSource::Path { .. } | EffectSource::SpreadPath { .. } => 0.0,
     });
     Ok((sigma, spread, offset))
 }
@@ -513,9 +569,9 @@ pub fn draw_drop_shadow(
     shadow: Shadow,
     show_behind_node: bool,
 ) -> DesignResult<()> {
-    let source = &shadow.source;
+    let (cast, own) = shadow.source.cast_and_own();
     let (sigma, spread, offset) = shadow_pixels(session, &shadow)?;
-    let Some(bounds) = source_canvas_bounds(session, draw, dl, source)? else {
+    let Some(bounds) = source_canvas_bounds(session, draw, dl, &cast)? else {
         return Ok(());
     };
     let pad = i64::from(blur_reach(sigma)) + spread.saturating_abs() + 2;
@@ -523,7 +579,7 @@ pub fn draw_drop_shadow(
     let Some(region) = Region::around(bounds, offset, pad, size) else {
         return Ok(());
     };
-    let Some(moved) = source_mask(session, draw, dl, source, region, offset)? else {
+    let Some(moved) = source_mask(session, draw, dl, &cast, region, offset)? else {
         return Ok(());
     };
     let hard = spread_mask(session, moved, spread as i32)?;
@@ -535,13 +591,13 @@ pub fn draw_drop_shadow(
             origin: region.origin(),
             size: region.size(),
         };
-        source_opaque_core(session, dl, source, area)?
+        source_opaque_core(session, dl, &own, area)?
     };
     let coverage = blur_around(session, hard, sigma, hidden)?;
     let shape = if show_behind_node {
         None
     } else {
-        source_mask(session, draw, dl, source, region, [0.0; 2])?
+        source_mask(session, draw, dl, &own, region, [0.0; 2])?
     };
     let shape = shape.map(|shape| (shape, SHADOW_KNOCK_OUT_SHAPE));
     composite_shadow(session, &shadow, region, &coverage, shape)
@@ -554,19 +610,19 @@ pub fn draw_inner_shadow(
     dl: &DisplayList,
     shadow: Shadow,
 ) -> DesignResult<()> {
-    let source = &shadow.source;
+    let (cast, own) = shadow.source.cast_and_own();
     let (sigma, spread, offset) = shadow_pixels(session, &shadow)?;
-    let Some(bounds) = source_canvas_bounds(session, draw, dl, source)? else {
+    let Some(bounds) = source_canvas_bounds(session, draw, dl, &own)? else {
         return Ok(());
     };
     let size = session.current_frame()?.size;
-    let Some(region) = inner_shadow_region(source, bounds, size) else {
+    let Some(region) = inner_shadow_region(&own, bounds, size) else {
         return Ok(());
     };
-    let Some(shape) = source_mask(session, draw, dl, source, region, [0.0; 2])? else {
+    let Some(shape) = source_mask(session, draw, dl, &own, region, [0.0; 2])? else {
         return Ok(());
     };
-    let moved = source_mask(session, draw, dl, source, region, offset)?;
+    let moved = source_mask(session, draw, dl, &cast, region, offset)?;
     let outside = inverted_mask(session, region.size(), moved)?;
     let hard = spread_mask(session, outside, spread as i32)?;
     let coverage = run_exact_or_pyramid_blur(session, hard, sigma)?;

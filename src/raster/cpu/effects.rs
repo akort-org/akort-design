@@ -9,6 +9,7 @@ use crate::limits::{MAX_RENDER_EDGE, MAX_RENDER_PIXELS, MemoryReservation};
 use crate::raster::effects::{
     clamp_effect_sigma, composite_effect_pixmap, scaled_effect_i64, tint_alpha_mask_into_pixmap,
 };
+use crate::raster::halo::{BACKDROP_FILL_DOUBLINGS, BACKDROP_FILL_RADIUS};
 use crate::raster::masks::intersect_mask_in_place;
 use crate::raster::paint;
 use crate::raster::surface::{lerp_premul_pixel, source_over_premul};
@@ -171,34 +172,35 @@ impl PixelRegion {
 }
 
 impl CpuTinySkiaBackend<'_> {
+    /// `cast` throws the shadow and `own` is the node, which differ when the spread has its own outline.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn apply_drop_shadow(
         &mut self,
         target: &mut Pixmap,
         clip: Option<&Mask>,
-        source: ShadowSource<'_>,
+        [cast, own]: [ShadowSource<'_>; 2],
         spec: ShadowSpec,
         show_behind_node: bool,
         rows: Option<(u32, u32)>,
     ) -> DesignResult<()> {
-        source.check_surface(target)?;
+        cast.check_surface(target)?;
         let sigma = clamp_effect_sigma(spec.radius, self.eff_scale);
         let spread_i64 = scaled_effect_i64(spec.spread, self.eff_scale, max_spread(target));
         let pad = blur_pad_px(sigma) + spread_i64.saturating_abs() + 2;
-        let offset = source.pixel_offset(spec.offset, self.eff_scale);
-        let Some(region) = source.drop_region(offset, pad, target.width(), target.height()) else {
+        let offset = cast.pixel_offset(spec.offset, self.eff_scale);
+        let Some(region) = cast.drop_region(offset, pad, target.width(), target.height()) else {
             return Ok(());
         };
 
         let (mut shadow_mask, _sm_res) = self.alloc_region_mask(region)?;
-        source.rasterize_into(&mut shadow_mask, region, Some(offset));
+        cast.rasterize_into(&mut shadow_mask, region, Some(offset));
         self.spread_and_blur(&mut shadow_mask, spread_i64 as i32, sigma)?;
 
         if !show_behind_node {
-            match source {
+            match own {
                 ShadowSource::Path { .. } => {
                     let (mut node_mask, _nm_res) = self.alloc_region_mask(region)?;
-                    source.rasterize_into(&mut node_mask, region, None);
+                    own.rasterize_into(&mut node_mask, region, None);
                     knock_out_coverage(&mut shadow_mask, &node_mask, (0, 0));
                 }
                 ShadowSource::Boolean(coverage) => {
@@ -211,26 +213,27 @@ impl CpuTinySkiaBackend<'_> {
         self.tint_and_composite(target, clip, &shadow_mask, region, spec, rows)
     }
 
+    /// As in [`Self::apply_drop_shadow`], `cast` is the hole of the shadow and `own` the node it lies in.
     pub(super) fn apply_inner_shadow(
         &mut self,
         target: &mut Pixmap,
         clip: Option<&Mask>,
-        source: ShadowSource<'_>,
+        [cast, own]: [ShadowSource<'_>; 2],
         spec: ShadowSpec,
         rows: Option<(u32, u32)>,
     ) -> DesignResult<()> {
-        source.check_surface(target)?;
+        cast.check_surface(target)?;
         let sigma = clamp_effect_sigma(spec.radius, self.eff_scale);
         let spread_px = scaled_effect_i64(spec.spread, self.eff_scale, max_spread(target)) as i32;
-        let offset = source.pixel_offset(spec.offset, self.eff_scale);
-        let Some(region) = source.inner_region(target.width(), target.height()) else {
+        let offset = cast.pixel_offset(spec.offset, self.eff_scale);
+        let Some(region) = own.inner_region(target.width(), target.height()) else {
             return Ok(());
         };
 
         let (mut shape_mask, _sm_res) = self.alloc_region_mask(region)?;
-        source.rasterize_into(&mut shape_mask, region, None);
+        own.rasterize_into(&mut shape_mask, region, None);
         let (mut inv_mask, _im_res) = self.alloc_region_mask(region)?;
-        source.rasterize_into(&mut inv_mask, region, Some(offset));
+        cast.rasterize_into(&mut inv_mask, region, Some(offset));
         inv_mask.invert();
 
         self.spread_and_blur(&mut inv_mask, spread_px, sigma)?;
@@ -300,23 +303,33 @@ impl CpuTinySkiaBackend<'_> {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn apply_background_blur(
         &mut self,
         target: &mut Pixmap,
         clip: Option<&Mask>,
-        path: &Path,
-        fill_rule: FillRule,
-        transform: Transform,
-        radius: f32,
+        blur: &ResolvedBgBlur,
         opacity: f32,
     ) -> DesignResult<()> {
+        let own_clip = matching_clip(clip, target);
+        self.blur_behind(target, clip, (own_clip, (0, 0)), blur, opacity)
+    }
+
+    /// `reads` is the clip that bounds what the blur sees, and where `target` lies in it.
+    fn blur_behind(
+        &mut self,
+        target: &mut Pixmap,
+        clip: Option<&Mask>,
+        reads: (Option<&Mask>, (usize, usize)),
+        blur: &ResolvedBgBlur,
+        opacity: f32,
+    ) -> DesignResult<()> {
+        let (path, transform) = (&blur.path, blur.transform);
         let opacity = opacity.clamp(0.0, 1.0);
         if opacity <= 0.0 {
             return Ok(());
         }
         let (cw, ch) = (target.width(), target.height());
-        let sigma = clamp_effect_sigma(radius, self.eff_scale);
+        let sigma = clamp_effect_sigma(blur.radius, self.eff_scale);
         let Some(region) = background_blur_region(path, transform, sigma, cw, ch) else {
             return Ok(());
         };
@@ -327,19 +340,20 @@ impl CpuTinySkiaBackend<'_> {
         let Some(mut backdrop) = target.clone_rect(rect) else {
             return Ok(());
         };
+        self.fill_backdrop(target, reads, region, &mut backdrop)?;
         self.run_with_eviction_retry(|budget| {
             paint::gaussian_blur_pixmap(&mut backdrop, sigma, budget)
         })?;
 
         let (mut shape_mask, _mask_res) = self.alloc_region_mask(region)?;
-        shape_mask.fill_path(path, fill_rule, true, region.localize(transform));
+        shape_mask.fill_path(path, blur.fill_rule, true, region.localize(transform));
 
         let dst_stride = cw as usize;
         let src_stride = region.width() as usize;
         let min_x = region.min_x as usize;
         let min_y = region.min_y as usize;
         let mask_data = shape_mask.data();
-        let clip_data = matching_clip_data(clip, cw, ch);
+        let clip_data = matching_clip(clip, target).map(Mask::data);
         let src_pixels = backdrop.pixels();
         let dst_pixels = target.pixels_mut();
 
@@ -377,9 +391,56 @@ impl CpuTinySkiaBackend<'_> {
         Ok(())
     }
 
+    /// Hides what the clip cuts off and closes the holes in the backdrop from its surroundings.
+    ///
+    /// A blur of transparent pixels would thin out the glass at every edge of what lies behind it.
+    /// The fill is a wider blur, laid over itself until it is opaque; the GPU runs the same steps.
+    fn fill_backdrop(
+        &mut self,
+        target: &Pixmap,
+        (clip, (left, top)): (Option<&Mask>, (usize, usize)),
+        region: PixelRegion,
+        backdrop: &mut Pixmap,
+    ) -> DesignResult<()> {
+        let width = region.width() as usize;
+        let (min_x, min_y) = (region.min_x as usize, region.min_y as usize);
+        let clip = clip.map(|mask| (mask.data(), mask.width() as usize));
+        let seen = |at: usize, px: PremultipliedColorU8| match clip {
+            Some((data, stride)) => {
+                let (x, y) = (left + min_x + at % width, top + min_y + at / width);
+                scale_premul(px, data[y * stride + x])
+            }
+            None => px,
+        };
+        let mut opaque = true;
+        for (at, px) in backdrop.pixels_mut().iter_mut().enumerate() {
+            *px = seen(at, *px);
+            opaque &= px.alpha() == 255;
+        }
+        if opaque {
+            return Ok(());
+        }
+        let sigma = clamp_effect_sigma(BACKDROP_FILL_RADIUS, self.eff_scale);
+        self.run_with_eviction_retry(|budget| {
+            paint::gaussian_blur_pixmap(&mut *backdrop, sigma, budget)
+        })?;
+        let stride = target.width() as usize;
+        let behind = target.pixels();
+        for (at, px) in backdrop.pixels_mut().iter_mut().enumerate() {
+            let mut fill = *px;
+            for _ in 0..BACKDROP_FILL_DOUBLINGS {
+                fill = source_over_premul(fill, fill);
+            }
+            let from = (min_y + at / width) * stride + min_x + at % width;
+            *px = source_over_premul(seen(at, behind[from]), fill);
+        }
+        Ok(())
+    }
+
     fn blurred_backdrop(
         &mut self,
         target: &Pixmap,
+        clip: Option<&Mask>,
         blurs: &[ResolvedBgBlur],
     ) -> DesignResult<Option<(PixelRegion, Pixmap, MemoryReservation)>> {
         let (cw, ch) = (target.width(), target.height());
@@ -400,16 +461,14 @@ impl CpuTinySkiaBackend<'_> {
         let Some(mut pixmap) = target.clone_rect(rect) else {
             return Ok(None);
         };
+        let reads = (clip, (region.min_x as usize, region.min_y as usize));
         for blur in blurs {
-            self.apply_background_blur(
-                &mut pixmap,
-                None,
-                &blur.path,
-                blur.fill_rule,
-                region.localize(blur.transform),
-                blur.radius,
-                1.0,
-            )?;
+            let local = ResolvedBgBlur {
+                path: blur.path.clone(),
+                transform: region.localize(blur.transform),
+                ..*blur
+            };
+            self.blur_behind(&mut pixmap, None, reads, &local, 1.0)?;
         }
         Ok(Some((region, pixmap, res)))
     }
@@ -422,7 +481,9 @@ impl CpuTinySkiaBackend<'_> {
         opacity: f32,
         clip: Option<&Mask>,
     ) -> DesignResult<()> {
-        let Some((region, bg_sub, _bg_res)) = self.blurred_backdrop(target, blurs)? else {
+        let own_clip = matching_clip(clip, target);
+        let Some((region, bg_sub, _bg_res)) = self.blurred_backdrop(target, own_clip, blurs)?
+        else {
             let pp = PixmapPaint {
                 opacity,
                 blend_mode: SkiaBlendMode::SourceOver,
@@ -437,7 +498,7 @@ impl CpuTinySkiaBackend<'_> {
         let (bx, by) = (region.min_x as usize, region.min_y as usize);
         let brw = region.width() as usize;
         let (bx_end, by_end) = (bx + brw, by + region.height() as usize);
-        let clip_data = matching_clip_data(clip, cw, ch);
+        let clip_data = matching_clip(clip, target).map(Mask::data);
         let bg_pixels = bg_sub.pixels();
         let fg_pixels = layer.pixels();
         let dst_pixels = target.pixels_mut();
@@ -497,9 +558,8 @@ fn fractional_effect_offset(value: f32, scale: f32) -> f64 {
     }
 }
 
-fn matching_clip_data(clip: Option<&Mask>, cw: u32, ch: u32) -> Option<&[u8]> {
-    clip.filter(|m| m.width() == cw && m.height() == ch)
-        .map(Mask::data)
+fn matching_clip<'m>(clip: Option<&'m Mask>, target: &Pixmap) -> Option<&'m Mask> {
+    clip.filter(|m| (m.width(), m.height()) == (target.width(), target.height()))
 }
 
 fn canvas_path_bounds(path: &Path, transform: Transform) -> Option<[f64; 4]> {
@@ -507,6 +567,7 @@ fn canvas_path_bounds(path: &Path, transform: Transform) -> Option<[f64; 4]> {
     Some([b.left(), b.top(), b.right(), b.bottom()].map(f64::from))
 }
 
+/// The box of the shape: Figma's glass shows nothing that lies beside it.
 fn background_blur_region(
     path: &Path,
     transform: Transform,
@@ -518,7 +579,16 @@ fn background_blur_region(
         return None;
     }
     let bounds = canvas_path_bounds(path, transform)?;
-    PixelRegion::around(bounds, (0.0, 0.0), blur_pad_px(sigma) + 1, cw, ch)
+    PixelRegion::around(bounds, (0.0, 0.0), 0, cw, ch)
+}
+
+fn scale_premul(px: PremultipliedColorU8, cov: u8) -> PremultipliedColorU8 {
+    if cov == 255 {
+        return px;
+    }
+    let scaled = |v: u8| ((u16::from(v) * u16::from(cov) + 127) / 255) as u8;
+    let [r, g, b, a] = [px.red(), px.green(), px.blue(), px.alpha()].map(scaled);
+    PremultipliedColorU8::from_rgba(r, g, b, a).unwrap_or(PremultipliedColorU8::TRANSPARENT)
 }
 
 // Keep a 1px virtual zero border so standalone shapes touching canvas edges still blur inward.
@@ -573,5 +643,227 @@ fn copy_shifted_coverage(src: &Mask, dst: &mut Mask, region: PixelRegion, offset
         let src_at = (shift_y + dy) as usize * src_stride + (shift_x + x_start) as usize;
         let dst_at = dy as usize * dst_stride + x_start as usize;
         dst_data[dst_at..dst_at + len].copy_from_slice(&src_data[src_at..src_at + len]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::Transform2D;
+    use crate::limits::RequestMemoryBudget;
+    use crate::raster::cpu::CpuReplayParams;
+    use crate::raster::display_list::{
+        BgBlurSpec, BooleanExpr, DisplayList, DisplayListBuilder, EffectSource, PaintCmd,
+        PathFillRule, PathId, ResolvedPaint,
+    };
+    use crate::traits::AssetLookup;
+    use tiny_skia::{PathBuilder, Rect};
+
+    const RULE: PathFillRule = PathFillRule::NonZero;
+    const RED: ColorRgba = ColorRgba {
+        r: 1.0,
+        g: 0.0,
+        b: 0.0,
+        a: 1.0,
+    };
+    const BLUE: ColorRgba = ColorRgba {
+        r: 0.0,
+        g: 0.0,
+        b: 1.0,
+        a: 1.0,
+    };
+
+    struct NoAssets;
+    impl AssetLookup for NoAssets {
+        fn get_asset(&self, _: &str) -> Option<&[u8]> {
+            None
+        }
+    }
+
+    fn list(build: impl FnOnce(&mut DisplayListBuilder)) -> DisplayList {
+        let budget = RequestMemoryBudget::new(1024 * 1024);
+        let mut b = DisplayListBuilder::new([0.0, 0.0, 60.0, 40.0], None, budget).unwrap();
+        build(&mut b);
+        b.finish()
+    }
+
+    fn rect(b: &mut DisplayListBuilder, [x, y, w, h]: [f32; 4]) -> PathId {
+        let path = PathBuilder::from_rect(Rect::from_xywh(x, y, w, h).unwrap());
+        b.push_tiny_skia_path(&path).unwrap()
+    }
+
+    fn fill(b: &mut DisplayListBuilder, xywh: [f32; 4], color: ColorRgba) {
+        let path = rect(b, xywh);
+        b.push_cmd(PaintCmd::FillPath {
+            path,
+            fill_rule: RULE,
+            transform: Transform2D::identity(),
+            node_size: [xywh[2], xywh[3]],
+            paint: ResolvedPaint::Solid(color),
+            blend_mode: BlendMode::Normal,
+            opacity: 1.0,
+        })
+        .unwrap();
+    }
+
+    fn glass(b: &mut DisplayListBuilder, xywh: [f32; 4]) {
+        let spec = BgBlurSpec {
+            path: rect(b, xywh),
+            fill_rule: RULE,
+            transform: Transform2D::identity(),
+            radius: 8.0,
+        };
+        b.push_cmd(PaintCmd::BackgroundBlur { spec, opacity: 1.0 })
+            .unwrap();
+    }
+
+    fn render(dl: &DisplayList) -> Pixmap {
+        let mut target = Pixmap::new(60, 40).unwrap();
+        let params = CpuReplayParams {
+            viewport_ts: Transform::identity(),
+            eff_scale: 1.0,
+            band_cull_active: false,
+            band_cull_pad_px: 0.0,
+        };
+        let budget = RequestMemoryBudget::new(8 * 1024 * 1024);
+        CpuTinySkiaBackend::new(&NoAssets, budget)
+            .replay_into_pixmap(dl, &mut target, params, &mut Vec::new())
+            .unwrap();
+        target
+    }
+
+    fn rgba(image: &Pixmap, x: u32, y: u32) -> [u8; 4] {
+        let px = image.pixel(x, y).unwrap();
+        [px.red(), px.green(), px.blue(), px.alpha()]
+    }
+
+    #[test]
+    fn a_background_blur_sees_nothing_beside_its_shape_or_outside_the_clip() {
+        let beside = render(&list(|b| {
+            fill(b, [0.0, 0.0, 30.0, 40.0], RED);
+            fill(b, [30.0, 0.0, 30.0, 40.0], BLUE);
+            glass(b, [0.0, 0.0, 30.0, 40.0]);
+        }));
+        assert_eq!(rgba(&beside, 29, 20), [255, 0, 0, 255]);
+
+        let clipped = render(&list(|b| {
+            fill(b, [0.0, 0.0, 30.0, 40.0], RED);
+            fill(b, [30.0, 0.0, 30.0, 40.0], BLUE);
+            let clip = rect(b, [0.0, 0.0, 30.0, 40.0]);
+            b.push_cmd(PaintCmd::PushClip {
+                path: clip,
+                fill_rule: RULE,
+                transform: Transform2D::identity(),
+                inverted: false,
+            })
+            .unwrap();
+            glass(b, [0.0, 0.0, 60.0, 40.0]);
+            b.push_cmd(PaintCmd::PopClip).unwrap();
+        }));
+        let [r, _, b, a] = rgba(&clipped, 29, 20);
+        assert!(
+            r >= 250 && b == 0 && a >= 250,
+            "{:?}",
+            rgba(&clipped, 29, 20)
+        );
+        assert_eq!(rgba(&clipped, 31, 20), [0, 0, 255, 255]);
+
+        let inside = render(&list(|b| {
+            fill(b, [0.0, 0.0, 30.0, 40.0], RED);
+            fill(b, [30.0, 0.0, 30.0, 40.0], BLUE);
+            glass(b, [10.0, 0.0, 40.0, 40.0]);
+        }));
+        assert!(rgba(&inside, 29, 20)[2] > 40);
+    }
+
+    #[test]
+    fn a_background_blur_closes_the_gaps_behind_it() {
+        let image = render(&list(|b| {
+            fill(b, [0.0, 0.0, 60.0, 12.0], RED);
+            fill(b, [0.0, 28.0, 60.0, 12.0], RED);
+            glass(b, [0.0, 0.0, 60.0, 40.0]);
+        }));
+        for y in [0, 12, 19, 20, 27, 39] {
+            let alpha = rgba(&image, 30, y)[3];
+            assert!(alpha > 150, "row {y} has alpha {alpha}");
+        }
+        let nothing = render(&list(|b| glass(b, [0.0, 0.0, 60.0, 40.0])));
+        assert!(nothing.data().iter().all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn a_spread_outline_casts_the_shadow_and_the_shape_knocks_it_out() {
+        let image = render(&list(|b| {
+            let path = rect(b, [20.0, 10.0, 20.0, 20.0]);
+            let round = PathBuilder::from_circle(30.0, 20.0, 14.0).unwrap();
+            let spread_path = b.push_tiny_skia_path(&round).unwrap();
+            b.push_cmd(PaintCmd::DropShadow {
+                source: EffectSource::SpreadPath {
+                    path,
+                    spread_path,
+                    fill_rule: RULE,
+                    transform: Transform2D::identity(),
+                },
+                color: BLUE,
+                offset: [0.0; 2],
+                radius: 0.0,
+                spread: 4.0,
+                show_behind_node: false,
+                blend_mode: BlendMode::Normal,
+            })
+            .unwrap();
+        }));
+        assert_eq!(rgba(&image, 17, 20), [0, 0, 255, 255]);
+        // A square kernel would reach this corner of the grown box.
+        assert_eq!(rgba(&image, 17, 7)[3], 0);
+        assert_eq!(rgba(&image, 30, 20)[3], 0);
+    }
+
+    #[test]
+    fn content_shadows_follow_the_union_of_its_shapes() {
+        let image = render(&list(|b| {
+            let children = [[10.0, 10.0, 20.0, 10.0], [10.0, 20.0, 10.0, 10.0]]
+                .map(|xywh| BooleanExpr::Leaf {
+                    path: rect(b, xywh),
+                    fill_rule: RULE,
+                    transform: Transform2D::identity(),
+                })
+                .into();
+            let op = crate::ir::BooleanOp::Union;
+            let source = b
+                .push_boolean(BooleanExpr::Combine { op, children })
+                .unwrap();
+            for (color, offset) in [(RED, [4.0, 4.0]), (BLUE, [-3.0, 0.0])] {
+                let source = EffectSource::Boolean(source);
+                let cmd = if color == RED {
+                    PaintCmd::DropShadow {
+                        source,
+                        color,
+                        offset,
+                        radius: 0.0,
+                        spread: 0.0,
+                        show_behind_node: false,
+                        blend_mode: BlendMode::Normal,
+                    }
+                } else {
+                    PaintCmd::InnerShadow {
+                        source,
+                        color,
+                        offset,
+                        radius: 0.0,
+                        spread: 0.0,
+                        blend_mode: BlendMode::Normal,
+                    }
+                };
+                b.push_cmd(cmd).unwrap();
+            }
+        }));
+        // Below the notch of the L, beside its foot, and in the box corner that it leaves free.
+        assert_eq!(rgba(&image, 25, 22), [255, 0, 0, 255]);
+        assert_eq!(rgba(&image, 22, 28), [255, 0, 0, 255]);
+        assert_eq!(rgba(&image, 28, 28)[3], 0);
+        assert_eq!(rgba(&image, 28, 15), [0, 0, 255, 255]);
+        assert_eq!(rgba(&image, 18, 25), [0, 0, 255, 255]);
+        assert_eq!(rgba(&image, 12, 15)[3], 0);
     }
 }

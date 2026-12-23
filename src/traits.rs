@@ -33,6 +33,10 @@ pub trait AssetLookup: Send + Sync {
     fn open_asset(&self, hash: &str) -> DesignResult<Option<AssetStream<'_>>> {
         Ok(self.get_asset(hash).map(AssetStream::from_slice))
     }
+    /// The hash of the reduced image that the file stores for the image `sha256`.
+    fn thumbnail_of(&self, _sha256: &str) -> Option<&str> {
+        None
+    }
 }
 
 pub trait TextShaper: Send + Sync {

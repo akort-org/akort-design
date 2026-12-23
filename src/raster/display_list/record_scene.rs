@@ -438,7 +438,7 @@ fn record_node_content(
             record_icon_node(ctx, node, w, h, world_ts)?;
         }
         _ => {
-            let prepared = prepare_node_strokes(ctx, node, &occ.source_id, w, h)?;
+            let prepared = prepare_node_strokes(ctx, node, &occ.occ_id, &occ.source_id, w, h)?;
             if shape.exists() {
                 record_shape_fills(ctx, node, frame, &mut shape)?;
                 has_shape_body = true;

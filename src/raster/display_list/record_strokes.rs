@@ -5,8 +5,8 @@ use tiny_skia::{
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    AkDesignDocument, CornerRadii, NodeId, NodeKind, NodeRecord, PreservedFigData, Stroke,
-    StrokeAlign, StrokeCap, StrokeJoin, StrokeWeights, Transform2D, VectorData, WireGuid,
+    AkDesignDocument, CornerRadii, NodeId, NodeKind, NodeRecord, OccurrenceId, PreservedFigData,
+    Stroke, StrokeAlign, StrokeCap, StrokeJoin, StrokeWeights, Transform2D, VectorData, WireGuid,
 };
 use crate::kiwi::KiwiValue;
 use crate::kiwi::convert::{
@@ -68,6 +68,7 @@ impl PreparedNodeStrokes {
 pub(crate) fn prepare_node_strokes(
     ctx: &mut RecordContext<'_>,
     node: &NodeRecord,
+    _occ_id: &OccurrenceId,
     source_id: &NodeId,
     w: f32,
     h: f32,

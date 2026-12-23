@@ -528,7 +528,7 @@ impl OverridePathIndex {
         Ok(())
     }
 
-    /// Moves stored boxes and decorations to the real node paths that lookups use, and sorts them.
+    /// Moves stored boxes, decorations and stroke outlines to the real node paths that lookups use, and sorts them.
     fn rekey_facts(
         &self,
         facts: &mut RenderFacts,
@@ -543,10 +543,16 @@ impl OverridePathIndex {
         };
         facts.boxes.remap_paths(&mut rekey);
         facts.decorations.remap_paths(&mut rekey);
+        facts.derived_strokes.remap_paths(&mut rekey);
         result?;
-        let boxes = facts.boxes.sort_and_dedup();
-        for owner in boxes.into_iter().chain(facts.decorations.sort_and_dedup()) {
-            self.duplicate_facts.note(Some(owner));
+        for dropped in [
+            facts.boxes.sort_and_dedup(),
+            facts.decorations.sort_and_dedup(),
+            facts.derived_strokes.sort_and_dedup(),
+        ] {
+            for owner in dropped {
+                self.duplicate_facts.note(Some(owner));
+            }
         }
         Ok(())
     }

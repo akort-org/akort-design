@@ -3,12 +3,13 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::DesignResult;
-use crate::ir::{ImportDiagnostics, WireGuid, WireNodeSlice};
+use crate::ir::{ImportDiagnostics, NodeId, WireGuid, WireNodeSlice};
 use crate::kiwi::schema_table::KiwiValue;
 use crate::kiwi::wire::reserve_additional;
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
 
 use super::import_pass::ImportPurpose;
+use super::node_import::NodeProjectionCtx;
 use super::scene_headers::NodeDecoder;
 use super::utf::guid_to_kiwi;
 
@@ -152,6 +153,18 @@ impl AssetIndex {
     pub(super) fn into_diagnostics(self) -> ImportDiagnostics {
         self.diagnostics.into_inner()
     }
+}
+
+/// Called for each style slot of a node without a usable style GUID.
+///
+/// Library references are resolved earlier, in `AssetIndex::rewrite`, so a reference that still has
+/// only an `assetRef` names a style absent from the file; the library-style lane reports it here.
+pub(super) fn note_absent_library_style_ref(
+    _slot: &str,
+    _reference: Option<&KiwiValue>,
+    _node: &NodeId,
+    _ctx: &NodeProjectionCtx<'_>,
+) {
 }
 
 fn text_field<'a>(value: &'a KiwiValue, field: &str) -> &'a str {

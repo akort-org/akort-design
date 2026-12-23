@@ -6,12 +6,14 @@ use super::super::query::{
     OverrideFlags, ScopedOverride, apply_matching_overrides, override_matches,
 };
 
-/// The names by which an override can address one node.
+/// One node that overrides can land on, with the names by which they address it.
 #[derive(Clone, Copy)]
 pub(super) struct OverrideTarget<'a> {
     pub(super) rel_path: &'a str,
     pub(super) source_rel_path: &'a str,
     pub(super) segment: &'a str,
+    /// `NodeRecord::is_complete_wire_record` of the authored node, not of its effective clone.
+    pub(super) complete_record: bool,
 }
 
 /// First pass over an instance: `Layer` values set this early would pass for the instance's own statements.
@@ -22,13 +24,20 @@ pub(super) fn apply_all_but_layers(
 ) -> OverrideFlags {
     let mut all = OverrideFlags::default();
     for run in overrides.split(is_layer) {
-        let flags =
-            apply_matching_overrides(inst, at.rel_path, at.source_rel_path, at.segment, run);
+        let flags = apply_matching_overrides(
+            inst,
+            at.rel_path,
+            at.source_rel_path,
+            at.segment,
+            at.complete_record,
+            run,
+        );
         all.fills_overridden |= flags.fills_overridden;
         all.strokes_overridden |= flags.strokes_overridden;
         all.opacity_overridden |= flags.opacity_overridden;
         all.size_overridden |= flags.size_overridden;
         all.component_swapped |= flags.component_swapped;
+        all.render_only |= flags.render_only;
     }
     all
 }
@@ -44,7 +53,14 @@ pub(super) fn apply_from_first_layer(
         is_layer(ov) && override_matches(inst, &ov.target_path, path, source_path, at.segment)
     });
     if let Some(first) = first {
-        apply_matching_overrides(inst, path, source_path, at.segment, &overrides[first..]);
+        apply_matching_overrides(
+            inst,
+            path,
+            source_path,
+            at.segment,
+            at.complete_record,
+            &overrides[first..],
+        );
     }
 }
 

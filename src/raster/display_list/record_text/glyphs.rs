@@ -323,7 +323,7 @@ fn text_guid(preserved: &PreservedFigData, draw: &TextDraw<'_>) -> Option<WireGu
 }
 
 /// The enclosing instances from the outermost inwards, then `leaf`: the paths stored geometry is keyed by.
-fn instance_trail(
+pub(in crate::raster::display_list) fn instance_trail(
     resolved: &ResolvedView,
     preserved: &PreservedFigData,
     occ_id: &OccurrenceId,

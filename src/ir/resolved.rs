@@ -1,3 +1,4 @@
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::{Cursor, Read};
@@ -95,6 +96,9 @@ pub struct AssetStore {
     pub meta: BTreeMap<String, AssetSnapshot>,
     #[serde(skip)]
     pub lazy_sources: BTreeMap<String, AssetSourceHandle>,
+    /// SHA-256 of an image to that of the reduced image the file stores for it.
+    #[serde(skip)]
+    pub thumbnails: BTreeMap<String, String>,
     #[serde(skip)]
     pub budget_guard: ReservationHandle,
 }
@@ -139,6 +143,25 @@ impl AssetStore {
         self.lazy_sources.insert(key, source);
     }
 
+    /// Returns whether the entry is new; the first thumbnail registered for an image stays.
+    pub fn register_thumbnail(
+        &mut self,
+        image: impl Into<String>,
+        thumbnail: impl Into<String>,
+    ) -> bool {
+        match self.thumbnails.entry(image.into()) {
+            Entry::Vacant(slot) => {
+                slot.insert(thumbnail.into());
+                true
+            }
+            Entry::Occupied(_) => false,
+        }
+    }
+
+    pub fn thumbnail_of(&self, sha256: &str) -> Option<&str> {
+        self.thumbnails.get(sha256).map(String::as_str)
+    }
+
     /// Returns in-memory bytes only: `None` for lazy assets, which must be read through `open`.
     pub fn get(&self, sha256: &str) -> Option<&[u8]> {
         self.blobs.get(sha256).map(Vec::as_slice)
@@ -178,6 +201,7 @@ impl AssetStore {
         self.blobs.extend(other.blobs);
         self.meta.extend(other.meta);
         self.lazy_sources.extend(other.lazy_sources);
+        self.thumbnails.extend(other.thumbnails);
         self.budget_guard.extend(other.budget_guard);
     }
 }
@@ -788,5 +812,21 @@ mod tests {
         let store = AssetStore::new();
         assert!(!store.contains("missing"));
         assert!(store.open("missing").unwrap().is_none());
+    }
+
+    #[test]
+    fn first_thumbnail_stays_and_a_merge_prefers_the_other_store() {
+        let mut store = AssetStore::new();
+        assert!(store.register_thumbnail("a", "a1"));
+        assert!(!store.register_thumbnail("a", "a2"));
+        assert!(store.register_thumbnail("b", "b1"));
+        assert_eq!(store.thumbnail_of("a"), Some("a1"));
+
+        let mut other = AssetStore::new();
+        other.register_thumbnail("b", "b2");
+        other.register_thumbnail("c", "c2");
+        store.merge_from(other);
+        let found = ["a", "b", "c", "d"].map(|image| store.thumbnail_of(image));
+        assert_eq!(found, [Some("a1"), Some("b2"), Some("c2"), None]);
     }
 }

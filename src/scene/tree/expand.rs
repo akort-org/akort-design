@@ -335,7 +335,6 @@ fn deliver_child_occ(stack: &mut [ActiveFrame<'_>], child_occ: OccurrenceId) {
 struct ExpandCtx<'a> {
     doc: &'a AkDesignDocument,
     limits: DesignLimits,
-    render_only: bool,
     out: BTreeMap<OccurrenceId, ExpandedInstance>,
     diagnostics: Vec<CapabilityDiagnostic>,
     total_visits: usize,
@@ -349,10 +348,6 @@ impl<'a> ExpandCtx<'a> {
         Self {
             doc,
             limits: limits.clamped_to_hard_ceilings(),
-            render_only: doc
-                .preserved
-                .as_ref()
-                .is_some_and(|p| p.wire_store.is_render_only()),
             out: BTreeMap::new(),
             diagnostics: Vec::new(),
             total_visits: 0,
@@ -360,11 +355,6 @@ impl<'a> ExpandCtx<'a> {
             node_stack: BTreeSet::new(),
             consumed_slots_stack: vec![BTreeSet::new()],
         }
-    }
-
-    /// Figma's records are complete; Akort's exporter writes only what the source states, always with a `source_id`.
-    fn is_complete_record(&self, inst: &NodeRecord) -> bool {
-        self.render_only && inst.wire_guid.is_some() && inst.source_id.is_none()
     }
 
     fn reserve_occurrence(&mut self) -> DesignResult<()> {
@@ -444,13 +434,14 @@ impl<'a> ExpandCtx<'a> {
             rel_path: &rel_path,
             source_rel_path: &source_rel_path,
             segment,
+            complete_record: node.is_complete_wire_record(self.doc),
         };
         if node.kind == NodeKind::Instance {
             let override_flags = apply_all_but_layers(&mut effective, at, &scope.overrides);
             if let Some(comp_ref) = effective.component_id.clone() {
                 // Figma also writes swaps to the component the record already describes.
                 let comp_swapped = effective.component_id != node.component_id
-                    || (override_flags.component_swapped && !self.is_complete_record(node));
+                    || (override_flags.component_swapped && !at.complete_record);
                 return self.start_instance_node(
                     InstanceExpandInput {
                         inst_node: node,
@@ -473,6 +464,7 @@ impl<'a> ExpandCtx<'a> {
                 at.rel_path,
                 at.source_rel_path,
                 at.segment,
+                at.complete_record,
                 &scope.overrides,
             );
         }
@@ -630,7 +622,7 @@ impl<'a> ExpandCtx<'a> {
 
         let mut effective_inst = input.effective_inst;
         let mut override_flags = input.override_flags;
-        override_flags.render_only = self.is_complete_record(input.inst_node);
+        override_flags.render_only = input.inst_node.is_complete_wire_record(self.doc);
         if override_flags.strokes_overridden
             && input.inst_node.strokes.is_empty()
             && !effective_inst.strokes.is_empty()
@@ -654,6 +646,7 @@ impl<'a> ExpandCtx<'a> {
             rel_path: &input.rel_path,
             source_rel_path: &input.source_rel_path,
             segment,
+            complete_record: override_flags.render_only,
         };
         if !override_flags.fills_overridden {
             let defined_with = match change {

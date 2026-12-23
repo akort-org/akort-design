@@ -494,9 +494,13 @@ pub(super) fn apply_matching_overrides(
     rel_path: &str,
     source_rel_path: &str,
     segment: &str,
+    complete_record: bool,
     overrides: &[ScopedOverride],
 ) -> OverrideFlags {
-    let mut flags = OverrideFlags::default();
+    let mut flags = OverrideFlags {
+        render_only: complete_record,
+        ..OverrideFlags::default()
+    };
     for ov in overrides {
         if let Some(def_id) = ov.target_path.strip_prefix("@prop:") {
             match &ov.value {
@@ -763,7 +767,7 @@ mod tests {
             target_path: "n".to_owned(),
             value: OverrideValue::Layer(Box::new(layer)),
         }];
-        apply_matching_overrides(node, "n", "n", "n", &overrides);
+        apply_matching_overrides(node, "n", "n", "n", false, &overrides);
         let fields = &node.variable_bindings.fields;
         fields.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
     }

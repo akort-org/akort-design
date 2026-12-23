@@ -286,6 +286,12 @@ impl AssetLookup for WorkspaceAssetStore {
             (found, _) => Ok(found),
         }
     }
+
+    fn thumbnail_of(&self, sha256: &str) -> Option<&str> {
+        self.inner
+            .thumbnail_of(sha256)
+            .or_else(|| normalize_asset_hash(sha256).and_then(|key| self.inner.thumbnail_of(&key)))
+    }
 }
 
 pub fn normalize_asset_hash(raw: &str) -> Option<String> {
@@ -783,6 +789,18 @@ mod tests {
             ),
             "{err:?}"
         );
+    }
+
+    #[test]
+    fn thumbnails_are_found_by_any_spelling_of_the_hash() {
+        let hash = "ab".repeat(32);
+        let mut inner = AssetStore::new();
+        assert!(inner.register_thumbnail(hash.clone(), "thumb"));
+        let store = WorkspaceAssetStore::from_asset_store(inner);
+        for spelling in [hash.clone(), format!("assets/{}.png", hash.to_uppercase())] {
+            assert_eq!(store.thumbnail_of(&spelling), Some("thumb"), "{spelling}");
+        }
+        assert_eq!(store.thumbnail_of(&"cd".repeat(32)), None);
     }
 
     #[test]

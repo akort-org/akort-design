@@ -56,7 +56,8 @@ fn make_ctx<'a>(
 fn record(doc: &AkDesignDocument, n: &NodeRecord) -> (DisplayList, Option<PathId>) {
     let (resolved, noop, w, h) = (ResolvedView::default(), Noop, n.width, n.height);
     let mut ctx = make_ctx(doc, &resolved, &noop);
-    let prep = prepare_node_strokes(&mut ctx, n, &n.id, w, h).unwrap();
+    let occ_id = OccurrenceId::new(n.id.as_str());
+    let prep = prepare_node_strokes(&mut ctx, n, &occ_id, &n.id, w, h).unwrap();
     let path = ctx.build_node_path_for_ctx(n, w, h).unwrap();
     assert!(path.is_some() || prep.has_geometry(), "strokes are dropped");
     let shape = path.map(|p| ctx.push_skia_path(&p).unwrap());

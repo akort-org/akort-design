@@ -17,23 +17,26 @@ pub struct RenderFacts {
     pub boxes: StoredBoxTable,
     /// Stored text decoration rectangles.
     pub decorations: DecorationTable,
+    /// Stored stroke outlines.
+    pub derived_strokes: DerivedStrokeTable,
 }
 
 impl RenderFacts {
-    /// Whether both tables have no entry.
+    /// Whether no table has an entry.
     pub fn is_empty(&self) -> bool {
-        self.boxes.is_empty() && self.decorations.is_empty()
+        self.boxes.is_empty() && self.decorations.is_empty() && self.derived_strokes.is_empty()
     }
 
-    /// Heap bytes allocated by both tables.
+    /// Heap bytes allocated by all tables.
     pub fn heap_bytes(&self) -> usize {
-        self.boxes.heap_bytes() + self.decorations.heap_bytes()
+        self.boxes.heap_bytes() + self.decorations.heap_bytes() + self.derived_strokes.heap_bytes()
     }
 
-    /// Frees the unused capacity of both tables.
+    /// Frees the unused capacity of all tables.
     pub fn shrink_to_fit(&mut self) {
         self.boxes.shrink_to_fit();
         self.decorations.shrink_to_fit();
+        self.derived_strokes.shrink_to_fit();
     }
 }
 
@@ -263,6 +266,114 @@ impl DecorationTable {
     }
 }
 
+/// The stored stroke outlines of one path; no outline means the stroke is known to cover nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DerivedStrokeRun {
+    /// Where the path is in its table.
+    pub path: Range<u32>,
+    /// Where the outlines are in the table; [`DerivedStrokeTable::outlines`] reads them.
+    pub outlines: Range<u32>,
+}
+
+/// One filled outline of a stroke.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DerivedStrokeOutline {
+    /// Index of the path commands in the message's blobs.
+    pub commands_blob: u32,
+    /// Whether the wire winding rule is `ODD`.
+    pub even_odd: bool,
+}
+
+/// Stored stroke outlines by path.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DerivedStrokeTable {
+    paths: Vec<WireGuid>,
+    entries: Vec<DerivedStrokeRun>,
+    outlines: Vec<DerivedStrokeOutline>,
+}
+
+impl DerivedStrokeTable {
+    /// Number of entries, including those without outlines.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether there is no entry.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Heap bytes allocated, used or not.
+    pub fn heap_bytes(&self) -> usize {
+        vec_bytes(&self.paths) + vec_bytes(&self.entries) + vec_bytes(&self.outlines)
+    }
+
+    /// Frees unused capacity; the caller shrinks the reservation to [`Self::heap_bytes`].
+    pub fn shrink_to_fit(&mut self) {
+        self.paths.shrink_to_fit();
+        self.entries.shrink_to_fit();
+        self.outlines.shrink_to_fit();
+    }
+
+    /// Adds an entry, charging every growth to `reservation`; an error adds nothing.
+    pub fn push(
+        &mut self,
+        path: &[WireGuid],
+        outlines: &[DerivedStrokeOutline],
+        budget: &RequestMemoryBudget,
+        reservation: &mut MemoryReservation,
+    ) -> DesignResult<()> {
+        let path_range = path_range(&self.paths, path)?;
+        let outline_range = next_range(self.outlines.len(), outlines.len())?;
+        reserve_charged(&mut self.paths, path.len(), budget, reservation)?;
+        reserve_charged(&mut self.entries, 1, budget, reservation)?;
+        reserve_charged(&mut self.outlines, outlines.len(), budget, reservation)?;
+        self.paths.extend_from_slice(path);
+        self.outlines.extend_from_slice(outlines);
+        self.entries.push(DerivedStrokeRun {
+            path: path_range,
+            outlines: outline_range,
+        });
+        Ok(())
+    }
+
+    /// Lets `f` rewrite the path of each entry in place; call [`Self::sort_and_dedup`] afterwards.
+    pub fn remap_paths(&mut self, f: impl FnMut(&mut [WireGuid])) {
+        remap(&mut self.paths, &self.entries, f);
+    }
+
+    /// Sorts by path and keeps the entry pushed first of equal paths.
+    ///
+    /// Returns the first GUID of every dropped entry's path.
+    pub fn sort_and_dedup(&mut self) -> Vec<WireGuid> {
+        sort_and_dedup(&self.paths, &mut self.entries)
+    }
+
+    /// The entry of exactly `path`; needs [`Self::sort_and_dedup`] first.
+    pub fn get(&self, path: &[WireGuid]) -> Option<&DerivedStrokeRun> {
+        find(&self.paths, &self.entries, path)
+    }
+
+    /// The outlines of `run`, which is an entry of this table.
+    pub fn outlines(&self, run: &DerivedStrokeRun) -> &[DerivedStrokeOutline] {
+        slice_of(&self.outlines, &run.outlines)
+    }
+
+    /// The outlines of the last node of `trail`, which starts at the outermost instance.
+    ///
+    /// The outermost path with an entry wins, even one without outlines. Needs [`Self::sort_and_dedup`] first.
+    pub fn lookup(&self, trail: &[WireGuid]) -> Option<&[DerivedStrokeOutline]> {
+        find_suffixes(&self.paths, &self.entries, trail)
+            .next()
+            .map(|run| self.outlines(run))
+    }
+
+    /// Every entry with its path.
+    pub fn entries(&self) -> impl Iterator<Item = (&[WireGuid], &DerivedStrokeRun)> {
+        with_paths(&self.paths, &self.entries)
+    }
+}
+
 /// An entry whose path is a range of its table's `paths`.
 trait PathEntry {
     fn path(&self) -> &Range<u32>;
@@ -275,6 +386,12 @@ impl PathEntry for StoredBox {
 }
 
 impl PathEntry for DecorationRun {
+    fn path(&self) -> &Range<u32> {
+        &self.path
+    }
+}
+
+impl PathEntry for DerivedStrokeRun {
     fn path(&self) -> &Range<u32> {
         &self.path
     }
@@ -385,6 +502,13 @@ mod tests {
         }
     }
 
+    fn outline(commands_blob: u32) -> DerivedStrokeOutline {
+        DerivedStrokeOutline {
+            commands_blob,
+            even_odd: commands_blob % 2 == 1,
+        }
+    }
+
     struct Fixture {
         budget: RequestMemoryBudget,
         reservation: MemoryReservation,
@@ -417,6 +541,16 @@ mod tests {
             let decorations = &mut self.facts.decorations;
             decorations.push(&path(ids), rects, budget, reservation)
         }
+
+        fn push_outlines(
+            &mut self,
+            ids: &[u32],
+            outlines: &[DerivedStrokeOutline],
+        ) -> DesignResult<()> {
+            let (budget, reservation) = (&self.budget, &mut self.reservation);
+            let strokes = &mut self.facts.derived_strokes;
+            strokes.push(&path(ids), outlines, budget, reservation)
+        }
     }
 
     fn message(budget: &RequestMemoryBudget) -> RetainedMessage {
@@ -435,8 +569,18 @@ mod tests {
             fixture
                 .push_rects(ids, &[rect(ids.len() as u32, 0.0)])
                 .unwrap();
+            fixture
+                .push_outlines(ids, &[outline(ids.len() as u32)])
+                .unwrap();
         }
-        let RenderFacts { boxes, decorations } = &mut fixture.facts;
+        let RenderFacts {
+            boxes,
+            decorations,
+            derived_strokes,
+        } = &mut fixture.facts;
+        assert_eq!(DerivedStrokeTable::default().lookup(&path(&[3])), None);
+        assert!(derived_strokes.sort_and_dedup().is_empty());
+        assert_eq!(derived_strokes.len(), 3);
         assert!(boxes.sort_and_dedup().is_empty());
         assert!(decorations.sort_and_dedup().is_empty());
         assert_eq!((boxes.len(), decorations.len()), (3, 3));
@@ -452,11 +596,14 @@ mod tests {
             assert_eq!(boxes.lookup(&trail), (size, Some(MOVE)));
             let rects = decorations.lookup(&trail);
             assert_eq!(rects, Some(&[rect(found, 0.0)][..]));
+            let outlines = derived_strokes.lookup(&trail);
+            assert_eq!(outlines, Some(&[outline(found)][..]));
         }
         for missing in [&[][..], &[1], &[1, 2], &[3, 4]] {
             let trail = path(missing);
             assert_eq!(boxes.lookup(&trail), (None, None));
             assert_eq!(decorations.lookup(&trail), None);
+            assert_eq!(derived_strokes.lookup(&trail), None);
         }
         assert!(boxes.get(&path(&[2, 3])).is_some());
         assert!(boxes.get(&path(&[1, 3])).is_none());
@@ -464,6 +611,7 @@ mod tests {
         let sorted: Vec<_> = boxes.entries().map(|(path, _)| path.to_vec()).collect();
         assert_eq!(sorted, [path(&[1, 2, 3]), path(&[2, 3]), path(&[3])]);
         assert_eq!(decorations.entries().count(), 3);
+        assert_eq!(derived_strokes.entries().count(), 3);
     }
 
     #[test]
@@ -480,7 +628,7 @@ mod tests {
     }
 
     #[test]
-    fn an_entry_without_rects_hides_the_inner_one() {
+    fn an_empty_entry_hides_the_inner_one() {
         let mut fixture = Fixture::new(MIB);
         fixture.push_rects(&[2], &[rect(7, 0.0)]).unwrap();
         fixture.push_rects(&[1, 2], &[]).unwrap();
@@ -490,6 +638,13 @@ mod tests {
         let own = decorations.lookup(&path(&[2]));
         assert_eq!(own, Some(&[rect(7, 0.0)][..]));
         assert_eq!(decorations.lookup(&path(&[3])), None);
+
+        fixture.push_outlines(&[2], &[outline(7)]).unwrap();
+        fixture.push_outlines(&[1, 2], &[]).unwrap();
+        let strokes = &mut fixture.facts.derived_strokes;
+        strokes.sort_and_dedup();
+        assert_eq!(strokes.lookup(&path(&[1, 2])), Some(&[][..]));
+        assert_eq!(strokes.lookup(&path(&[2])), Some(&[outline(7)][..]));
     }
 
     #[test]
@@ -498,15 +653,27 @@ mod tests {
         for (ids, value) in [(&[5, 30][..], 1.0), (&[4], 2.0), (&[5, 20], 3.0)] {
             fixture.push_box(ids, Some([value, value]), None).unwrap();
             fixture.push_rects(ids, &[rect(1, value)]).unwrap();
+            fixture
+                .push_outlines(ids, &[outline(value as u32)])
+                .unwrap();
         }
         let to_real = |path: &mut [WireGuid]| {
             if let [_, layer] = path {
                 *layer = WireGuid::new(1, 9);
             }
         };
-        let RenderFacts { boxes, decorations } = &mut fixture.facts;
+        let RenderFacts {
+            boxes,
+            decorations,
+            derived_strokes,
+        } = &mut fixture.facts;
         boxes.remap_paths(to_real);
         decorations.remap_paths(to_real);
+        derived_strokes.remap_paths(to_real);
+        assert_eq!(derived_strokes.sort_and_dedup(), path(&[5]));
+        assert_eq!(derived_strokes.len(), 2);
+        let kept = derived_strokes.get(&path(&[5, 9])).unwrap();
+        assert_eq!(derived_strokes.outlines(kept), [outline(1)]);
         assert_eq!(boxes.sort_and_dedup(), path(&[5]));
         assert_eq!(decorations.sort_and_dedup(), path(&[5]));
         assert_eq!((boxes.len(), decorations.len()), (2, 2));
@@ -523,6 +690,7 @@ mod tests {
         for result in [
             fixture.push_box(&[], None, None),
             fixture.push_rects(&[], &[]),
+            fixture.push_outlines(&[], &[]),
         ] {
             assert!(matches!(result, Err(DesignError::Internal(_))));
         }
@@ -538,9 +706,10 @@ mod tests {
     #[test]
     fn a_full_budget_leaves_the_tables_unchanged() {
         type Push = fn(&mut Fixture, u32) -> DesignResult<()>;
-        let pushes: [Push; 2] = [
+        let pushes: [Push; 3] = [
             |fixture, id| fixture.push_box(&[1, id], Some([1.0, 2.0]), None),
             |fixture, id| fixture.push_rects(&[1, id], &[rect(id, 0.0); 3]),
+            |fixture, id| fixture.push_outlines(&[1, id], &[outline(id); 3]),
         ];
         for push in pushes {
             let mut fixture = Fixture::new(1_000);

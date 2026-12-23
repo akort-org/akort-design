@@ -218,6 +218,26 @@ fn canon(g: WireGuid, ctx: &NodeProjectionCtx<'_>) -> String {
     ctx.prop_def_to_canonical.get(&s).cloned().unwrap_or(s)
 }
 
+/// The node field that a `componentPropRefs` entry drives.
+fn prop_ref_field(e: &K) -> Option<&str> {
+    let idx = e.field("nodeField").and_then(K::as_u32);
+    let nf = idx.and_then(|n| PROP_FIELDS.get(n as usize).copied());
+    let cf = e.field("componentPropNodeField").and_then(K::as_str);
+    cf.filter(|s| !s.is_empty()).or(nf)
+}
+
+/// The raw definition GUID of the property that swaps the instance `nc`; the last entry wins, as in the import.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the instance swap lane is its first caller")
+)]
+pub(super) fn swap_prop_ref(nc: &K) -> Option<WireGuid> {
+    let entries = arr(nc, "componentPropRefs")?.iter().rev();
+    entries
+        .filter(|e| live(e) && prop_ref_field(e) == Some("OVERRIDDEN_SYMBOL_ID"))
+        .find_map(|e| e.field("defID").and_then(vguid))
+}
+
 pub(super) fn import_component_prop_refs(
     nc: &K,
     ctx: &NodeProjectionCtx<'_>,
@@ -231,11 +251,7 @@ pub(super) fn import_component_prop_refs(
         .filter(|e| live(e))
     {
         charge(ctx)?;
-        let idx = e.field("nodeField").and_then(K::as_u32);
-        let nf = idx.and_then(|n| PROP_FIELDS.get(n as usize).copied());
-        let cf = e.field("componentPropNodeField").and_then(K::as_str);
-        let f = cf.filter(|s| !s.is_empty()).or(nf);
-        if let (Some(f), Some(g)) = (f, e.field("defID").and_then(vguid)) {
+        if let (Some(f), Some(g)) = (prop_ref_field(e), e.field("defID").and_then(vguid)) {
             let c = canon(g, ctx);
             reserve_additional(b, res, STR_ENTRY + f.len() + c.len())?;
             out.insert(f.into(), c);
@@ -638,6 +654,48 @@ pub(super) fn ref_g(
 ) -> WireGuid {
     let g = with_map(|m| m.resolve(a, b, k)).or_else(|| emb_guid(k));
     g.unwrap_or_else(|| alloc_det(al, &format!("prop-ref:{k}")))
+}
+
+#[cfg(test)]
+mod swap_prop_ref_tests {
+    use super::*;
+    use crate::kiwi::convert::utf::guid_to_kiwi;
+
+    fn entry(def: u32, extra: &[(&str, K)]) -> K {
+        let id = ("defID", guid_to_kiwi(WireGuid::new(1, def)));
+        let fields = extra.iter().cloned().chain([id]);
+        K::Object(fields.map(|(k, v)| (k.to_owned(), v)).collect())
+    }
+
+    fn node(entries: Vec<K>) -> K {
+        let refs = ("componentPropRefs".to_owned(), K::Array(entries));
+        K::Object([refs].into_iter().collect())
+    }
+
+    #[test]
+    fn swap_prop_ref_reads_both_field_spellings_of_live_entries() {
+        let named = |name| ("componentPropNodeField", K::enum_named(name));
+        let swap = || named("OVERRIDDEN_SYMBOL_ID");
+        let deleted = ("isDeleted", K::Bool(true));
+        let swap_index = ("nodeField", K::Uint(2));
+        let guid = |def| Some(WireGuid::new(1, def));
+
+        let visible = entry(1, &[named("VISIBLE"), swap_index.clone()]);
+        let gone = entry(2, &[swap(), deleted]);
+        assert_eq!(
+            swap_prop_ref(&node(vec![visible.clone(), gone.clone()])),
+            None
+        );
+        let by_name = entry(3, &[swap()]);
+        let entries = vec![visible.clone(), by_name.clone(), gone];
+        assert_eq!(swap_prop_ref(&node(entries)), guid(3));
+        let by_index = entry(4, &[swap_index]);
+        assert_eq!(
+            swap_prop_ref(&node(vec![by_name, by_index, visible])),
+            guid(4)
+        );
+        assert_eq!(swap_prop_ref(&K::Object(Default::default())), None);
+    }
 }
 
 #[cfg(test)]

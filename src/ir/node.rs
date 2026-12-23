@@ -4,11 +4,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::ir::layer_visual::LayerVisualOverride;
 use crate::ir::layout::{Align, AutoLayout, ExplicitLayoutFields, GridPlacement, SizingMode};
-use crate::ir::paint::{BlendMode, CornerRadii, Effect, Paint, Stroke, StrokeWeights};
+use crate::ir::paint::{
+    BlendMode, CornerRadii, Effect, Paint, Stroke, StrokeAlign, StrokeCap, StrokeJoin,
+    StrokeWeights,
+};
 use crate::ir::property::PropertyValue;
 use crate::ir::text::{LetterSpacing, LineHeight, TextData, TextStyle};
 use crate::ir::variable::VariableBindings;
-use crate::ir::{NodeId, SourceId, WireGuid, normalize_f32};
+use crate::ir::{AkDesignDocument, NodeId, SourceId, WireGuid, normalize_f32};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum NodeKind {
@@ -424,6 +427,27 @@ impl InstanceOverride {
     }
 }
 
+/// The stroke geometry a record states while it has no stroke paint; a later stroke-paint override uses it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UnpaintedStrokeStyle {
+    pub weight: f32,
+    pub align: StrokeAlign,
+    pub cap: StrokeCap,
+    pub join: StrokeJoin,
+    pub miter_limit: f32,
+    pub dash_pattern: Vec<f32>,
+}
+
+impl UnpaintedStrokeStyle {
+    pub fn normalize(&mut self) {
+        self.weight = normalize_f32(self.weight);
+        self.miter_limit = normalize_f32(self.miter_limit);
+        for d in &mut self.dash_pattern {
+            *d = normalize_f32(*d);
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NodeRecord {
     pub id: NodeId,
@@ -456,6 +480,9 @@ pub struct NodeRecord {
     pub fills: Vec<Paint>,
     pub strokes: Vec<Stroke>,
     pub stroke_weights: Option<StrokeWeights>,
+    /// Boxed to keep the record small, as few nodes have one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unpainted_stroke_style: Option<Box<UnpaintedStrokeStyle>>,
     pub effects: Vec<Effect>,
     pub auto_layout: Option<AutoLayout>,
     #[serde(default, skip_serializing_if = "ExplicitLayoutFields::is_empty")]
@@ -520,6 +547,7 @@ impl Default for NodeRecord {
             fills: Vec::new(),
             strokes: Vec::new(),
             stroke_weights: None,
+            unpainted_stroke_style: None,
             effects: Vec::new(),
             auto_layout: None,
             explicit_layout: ExplicitLayoutFields::default(),
@@ -554,6 +582,16 @@ impl Default for NodeRecord {
 }
 
 impl NodeRecord {
+    /// Whether this record of `doc` states everything, so that a value it leaves out is Figma's default.
+    ///
+    /// Figma's records are complete; Akort's exporter writes only what the source states, always with a `source_id`.
+    pub(crate) fn is_complete_wire_record(&self, doc: &AkDesignDocument) -> bool {
+        let preserved = doc.preserved.as_ref();
+        preserved.is_some_and(|p| p.wire_store.is_render_only())
+            && self.wire_guid.is_some()
+            && self.source_id.is_none()
+    }
+
     pub fn normalize(&mut self) {
         self.opacity = normalize_f32(self.opacity);
         self.transform.normalize();
@@ -570,6 +608,9 @@ impl NodeRecord {
         }
         if let Some(w) = &mut self.stroke_weights {
             w.normalize();
+        }
+        if let Some(style) = &mut self.unpainted_stroke_style {
+            style.normalize();
         }
         for effect in &mut self.effects {
             effect.normalize();
@@ -873,6 +914,32 @@ mod tests {
         let text = serde_json::to_string(&full).expect("serialize");
         let back: LayerOverride = serde_json::from_str(&text).expect("deserialize");
         assert_eq!(back, full);
+    }
+
+    #[test]
+    fn unpainted_stroke_style_normalizes_and_serializes_only_when_set() {
+        let mut record = NodeRecord::default();
+        let plain = serde_json::to_string(&record).expect("serialize");
+        assert!(!plain.contains("unpainted_stroke_style"));
+        record.unpainted_stroke_style = Some(Box::new(UnpaintedStrokeStyle {
+            weight: -0.0,
+            align: StrokeAlign::Center,
+            cap: StrokeCap::Round,
+            join: StrokeJoin::Bevel,
+            miter_limit: -0.0,
+            dash_pattern: vec![-0.0, 2.0],
+        }));
+        record.normalize();
+        let style = record.unpainted_stroke_style.as_ref().expect("style");
+        let floats = [style.weight, style.miter_limit, style.dash_pattern[0]];
+        assert!(floats.iter().all(|v| v.is_sign_positive()));
+        let text = serde_json::to_string(&record).expect("serialize");
+        let back: NodeRecord = serde_json::from_str(&text).expect("deserialize");
+        assert_eq!(back, record);
+        assert_eq!(
+            size_of_val(&record.unpainted_stroke_style),
+            size_of::<usize>()
+        );
     }
 
     #[test]

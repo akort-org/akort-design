@@ -9,13 +9,14 @@ use crate::ir::{
 };
 use crate::kiwi::render_scan::{RenderScope, ScopedMessage};
 use crate::kiwi::schema_table::KiwiValue;
-use crate::limits::{DesignLimits, RequestMemoryBudget, ReservationHandle};
+use crate::kiwi::wire::reserve_additional;
+use crate::limits::{DesignLimits, MemoryReservation, RequestMemoryBudget, ReservationHandle};
 use crate::split_io::populate_baseline_digests;
 
 use super::AKORT_SEMANTIC_ID_KEY;
 use super::absent_refs::AbsentRefs;
 use super::blob_table::{
-    BlobBytesLookup, CaptureMode, capture_preserved_fields, push_budgeted_vec,
+    BlobBytesLookup, CaptureMode, capture_preserved_fields, push_budgeted_vec, rows_of,
 };
 use super::component_props::{
     PreservedPropDefs, collect_prop_def_canonical_map, resolve_prop_def_canonical_chains,
@@ -28,11 +29,15 @@ use super::internal_components::{HiddenAliases, SceneCandidates, ScenePlan, Scen
 use super::layout::extract_grid_track_guids;
 use super::node_import::{NodeProjectionCtx, project_node_record_from_nc};
 use super::override_paths::OverridePathIndex;
+use super::paints::resolve_imported_image_hash;
 use super::render_facts;
 use super::scene_headers::{NodeDecoder, RecordSource};
 use super::utf::{
     color_from_kiwi, disambiguate_source_id, guid_from_kiwi, plugin_data_from_nc, read_akort_plugin,
 };
+
+/// Map slot and node overhead charged for every registered thumbnail.
+const THUMBNAIL_ENTRY_BYTES: usize = std::mem::size_of::<(String, String)>() + 48;
 
 pub fn import_fig(fig_bytes: &[u8]) -> DesignResult<(AkDesignDocument, AssetStore)> {
     let budget = RequestMemoryBudget::default();
@@ -90,6 +95,41 @@ fn is_reread_by_recorder(record: &NodeRecord) -> bool {
     })
 }
 
+/// Registers the reduced image of every image paint of the nodeChange `nc` and of its override rows.
+fn capture_thumbnails(
+    nc: &KiwiValue,
+    wire_to_sha256: &BTreeMap<String, String>,
+    assets: &mut AssetStore,
+    budget: &RequestMemoryBudget,
+    reservation: &mut MemoryReservation,
+) -> DesignResult<()> {
+    let hash_of = |paint: &KiwiValue, field: &str| {
+        let hash = paint.field(field)?.field("hash")?.as_bytes()?;
+        (!hash.is_empty()).then(|| resolve_imported_image_hash(&hex::encode(hash), wire_to_sha256))
+    };
+    let rows = rows_of(nc.field("symbolData"), "symbolOverrides");
+    for owner in std::iter::once(nc).chain(rows) {
+        for paint in ["fillPaints", "strokePaints"]
+            .into_iter()
+            .flat_map(|list| rows_of(Some(owner), list))
+        {
+            let Some(thumbnail) = hash_of(paint, "imageThumbnail") else {
+                continue;
+            };
+            let Some(image) = hash_of(paint, "image") else {
+                continue;
+            };
+            if assets.thumbnail_of(&image).is_some() {
+                continue;
+            }
+            let bytes = THUMBNAIL_ENTRY_BYTES + image.len() + thumbnail.len();
+            reserve_additional(budget, reservation, bytes)?;
+            assets.register_thumbnail(image, thumbnail);
+        }
+    }
+    Ok(())
+}
+
 /// An editable import when `scope` is `None`, or else what rendering `scope` needs.
 pub(super) fn import_fig_inner(
     source: FigImportSource<'_>,
@@ -107,7 +147,7 @@ pub(super) fn import_fig_inner(
         wire_to_sha256: asset_wire_to_sha256,
         videos: preserved_videos,
         meta_file_name,
-        reservation: media_reservation,
+        reservation: mut media_reservation,
     } = media;
 
     let ImportedMessage {
@@ -564,6 +604,13 @@ pub(super) fn import_fig_inner(
         if purpose == ImportPurpose::RenderOnly {
             render_facts::capture(&nc, guid, &mut facts, budget, &mut facts_res)?;
         }
+        capture_thumbnails(
+            &nc,
+            &asset_wire_to_sha256,
+            &mut assets,
+            budget,
+            &mut media_reservation,
+        )?;
         if let Some(resolved_sid) = guid_to_source_id.get(&guid) {
             record.source_id = resolved_sid.clone();
         }
@@ -639,4 +686,81 @@ pub(super) fn import_fig_inner(
     doc.preserved = Some(shared_preserved);
     assets.attach_reservation(media_reservation);
     Ok((doc, assets))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn obj<const N: usize>(fields: [(&str, KiwiValue); N]) -> KiwiValue {
+        KiwiValue::Object(fields.map(|(name, value)| (name.to_owned(), value)).into())
+    }
+
+    fn image(hash: &[u8]) -> KiwiValue {
+        obj([("hash", KiwiValue::Bytes(hash.to_vec()))])
+    }
+
+    fn paints(image_hash: u8, thumbnail: &[u8]) -> KiwiValue {
+        KiwiValue::Array(vec![obj([
+            ("image", image(&[image_hash])),
+            ("imageThumbnail", image(thumbnail)),
+        ])])
+    }
+
+    #[test]
+    fn thumbnails_of_nodes_and_override_rows_are_registered_and_charged_once() {
+        let bare = KiwiValue::Array(vec![obj([("image", image(&[0x05]))])]);
+        let rows = vec![
+            obj([("fillPaints", paints(0x03, &[0xa3]))]),
+            obj([("strokePaints", paints(0x01, &[0xff]))]),
+            obj([("fillPaints", bare)]),
+        ];
+        let node = obj([
+            ("fillPaints", paints(0x01, &[0xa1])),
+            ("strokePaints", paints(0x04, &[])),
+            (
+                "symbolData",
+                obj([("symbolOverrides", KiwiValue::Array(rows))]),
+            ),
+        ]);
+        let wire_to_sha256 = BTreeMap::from([
+            ("01".to_owned(), "sha-image".to_owned()),
+            ("a1".to_owned(), "sha-thumbnail".to_owned()),
+        ]);
+        let budget = RequestMemoryBudget::default();
+        let mut reservation = budget.try_reserve(0).expect("reservation");
+        let mut assets = AssetStore::new();
+        for _ in 0..2 {
+            capture_thumbnails(
+                &node,
+                &wire_to_sha256,
+                &mut assets,
+                &budget,
+                &mut reservation,
+            )
+            .expect("capture");
+        }
+        let expected = [("sha-image", "sha-thumbnail"), ("03", "a3")];
+        let expected = expected.map(|(image, thumb)| (image.to_owned(), thumb.to_owned()));
+        assert_eq!(assets.thumbnails, BTreeMap::from(expected));
+        let text = "sha-imagesha-thumbnail03a3".len();
+        assert_eq!(reservation.bytes(), 2 * THUMBNAIL_ENTRY_BYTES + text);
+    }
+
+    #[test]
+    fn a_thumbnail_over_the_budget_is_not_registered() {
+        let node = obj([("fillPaints", paints(0x01, &[0xa1]))]);
+        let budget = RequestMemoryBudget::new(8);
+        let mut reservation = budget.try_reserve(0).expect("reservation");
+        let mut assets = AssetStore::new();
+        let result = capture_thumbnails(
+            &node,
+            &BTreeMap::new(),
+            &mut assets,
+            &budget,
+            &mut reservation,
+        );
+        assert!(matches!(result, Err(DesignError::LimitExceeded { .. })));
+        assert!(assets.thumbnails.is_empty());
+    }
 }

@@ -1,5 +1,6 @@
 mod decorations;
-mod glyphs;
+pub(super) mod glyphs;
+pub(crate) mod ink_bounds;
 
 pub(crate) use decorations::{decoration_metrics, snap_baseline};
 pub(crate) use glyphs::EmOutlines;

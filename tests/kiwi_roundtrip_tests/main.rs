@@ -17,6 +17,7 @@ mod regressions_a;
 mod regressions_b;
 mod render_memory;
 mod streaming_zip;
+mod stroke_outlines;
 mod text_layout;
 mod token_wire;
 mod variables_styles;

@@ -1,11 +1,13 @@
+use std::f32::consts::SQRT_2;
+
 use tiny_skia::{Path, PathBuilder, Rect};
 
-use crate::ir::{CornerRadii, StrokeAlign, StrokeWeights};
+use crate::ir::{CornerRadii, StrokeAlign, StrokeJoin, StrokeWeights};
 use crate::raster::corner_radii::{
     MIN_RADIUS, OutlineStart, RoundedBox, clamp_corner_radii, corner_fit_factors, fit_smoothing,
     radii_arr,
 };
-use crate::raster::display_list::PathFillRule;
+use crate::raster::display_list::{PathFillRule, StrokeSpec};
 
 pub(super) fn has_distinct_per_side_weights(sw: StrokeWeights, base: f32) -> bool {
     [sw.top, sw.right, sw.bottom, sw.left]
@@ -13,38 +15,85 @@ pub(super) fn has_distinct_per_side_weights(sw: StrokeWeights, base: f32) -> boo
         .any(|v| (v - base).abs() > 1e-4)
 }
 
-/// The exact outline of an undashed inside stroke, or `None` where the stroker has to draw it.
-pub(super) fn exact_inside_ring(
-    w: f32,
-    h: f32,
-    radii: CornerRadii,
-    smoothing: f32,
-    weight: f32,
-) -> Option<(Path, PathFillRule)> {
-    // The offset of a squircle is not a squircle.
-    if smoothing > 0.0 {
-        return None;
+/// An undashed stroke of one weight around a box with round corners.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct SolidRing {
+    pub(super) size: [f32; 2],
+    pub(super) radii: CornerRadii,
+    pub(super) smoothing: f32,
+    pub(super) weight: f32,
+    pub(super) align: StrokeAlign,
+    /// Whether the stroke has a miter join that reaches the tip of a right angle.
+    pub(super) mitred: bool,
+}
+
+impl SolidRing {
+    /// `None` if `spec` has dashes or is not the stroke of a round box.
+    pub(super) fn of(spec: &StrokeSpec, size: [f32; 2]) -> Option<Self> {
+        let is_solid = spec.dash_pattern.is_empty() && !spec.open_shape;
+        let (radii, smoothing) = spec.dashed_rrect.filter(|_| is_solid)?;
+        Some(Self {
+            size,
+            radii,
+            smoothing,
+            weight: spec.weight,
+            align: spec.align,
+            mitred: spec.join == StrokeJoin::Miter && spec.miter_limit >= SQRT_2,
+        })
     }
-    let outer = radii_arr(clamp_corner_radii(w, h, radii));
-    // Without an arc the stroker is exact already.
-    if outer.iter().all(|&r| r <= 1e-4) {
-        return None;
+
+    /// The outline that Figma draws, or `None` where the stroker has to draw it.
+    pub(super) fn exact_outline(&self) -> Option<(Path, PathFillRule)> {
+        // Without an arc the stroker is exact already.
+        if !is_round(self.size, self.radii) || self.obstacle().is_some() {
+            return None;
+        }
+        // Figma's stored outlines equal this ring: 1,398 centred and outside, 6,771 inside, at most 5e-4 px apart.
+        let ([w, h], weight) = (self.size, self.weight);
+        let sides = StrokeWeights {
+            top: weight,
+            right: weight,
+            bottom: weight,
+            left: weight,
+        };
+        build_per_side_stroke_path(w, h, self.radii, 0.0, sides, self.align)
     }
-    let (iw, ih) = (w - 2.0 * weight, h - 2.0 * weight);
-    let [tl, tr, br, bl] = outer.map(|r| (r - weight).max(0.0));
-    let fits = |a: f32, b: f32, side: f32| a + b <= side + 1e-3;
-    let all_fit = fits(tl, tr, iw) && fits(bl, br, iw) && fits(tl, bl, ih) && fits(tr, br, ih);
-    // Beside a corner that lost its radius, an inner arc can outgrow its side; scaled down it is no offset.
-    if iw > 0.0 && ih > 0.0 && !all_fit {
-        return None;
+
+    /// Why the offset of this round box is not a ring of plain arcs.
+    pub(super) fn obstacle(&self) -> Option<&'static str> {
+        let [w, h] = self.size;
+        if stays_smooth(self.size, self.radii, self.smoothing) {
+            return Some("its corners are smoothed");
+        }
+        let radii = radii_arr(clamp_corner_radii(w, h, self.radii));
+        let is_sharp = |r: &f32| *r <= MIN_RADIUS;
+        if self.align != StrokeAlign::Inside && !self.mitred && radii.iter().any(is_sharp) {
+            return Some("a square corner of it has no miter join");
+        }
+        let inset = match self.align {
+            StrokeAlign::Inside => self.weight,
+            StrokeAlign::Center => self.weight * 0.5,
+            StrokeAlign::Outside => 0.0,
+        };
+        let (iw, ih) = (w - 2.0 * inset, h - 2.0 * inset);
+        let [tl, tr, br, bl] = radii.map(|r| (r - inset).max(0.0));
+        let fits = |a: f32, b: f32, side: f32| a + b <= side + 1e-3;
+        let all_fit = fits(tl, tr, iw) && fits(bl, br, iw) && fits(tl, bl, ih) && fits(tr, br, ih);
+        // Beside a corner that lost its radius, an inner arc can outgrow its side; scaled down it is no offset.
+        (iw > 0.0 && ih > 0.0 && !all_fit).then_some("an inner arc of it is longer than its side")
     }
-    let sides = StrokeWeights {
-        top: weight,
-        right: weight,
-        bottom: weight,
-        left: weight,
-    };
-    build_per_side_stroke_path(w, h, radii, smoothing, sides, StrokeAlign::Inside)
+}
+
+pub(super) fn is_round([w, h]: [f32; 2], radii: CornerRadii) -> bool {
+    let radii = radii_arr(clamp_corner_radii(w, h, radii));
+    radii.iter().any(|&r| r > MIN_RADIUS)
+}
+
+/// Whether a corner has room for its smoothing; the offset of such a corner is not one of the same form.
+pub(super) fn stays_smooth([w, h]: [f32; 2], radii: CornerRadii, smoothing: f32) -> bool {
+    let radii = radii_arr(clamp_corner_radii(w, h, radii));
+    let fitted = fit_smoothing([w, h], radii, radii, [smoothing; 4]);
+    fitted.iter().any(|&s| s > 0.0)
 }
 
 pub(super) fn build_per_side_stroke_path(
@@ -228,23 +277,41 @@ mod tests {
         subpaths
     }
 
-    #[test]
-    fn a_ring_has_exact_inner_arcs() {
-        // Node 53923:36939.
-        let given = radii([100.0, 0.0, 0.0, 100.0]);
-        let (path, rule) = exact_inside_ring(108.0, 40.0, given, 0.0, 1.0).unwrap();
-        assert_eq!(rule, PathFillRule::EvenOdd);
-        let subpaths = arc_points(&path);
-        assert_eq!(subpaths.len(), 2);
-        for (points, radius) in subpaths.iter().zip([20.0_f32, 19.0]) {
-            assert_eq!(points.len(), 34, "two corners of 17 points each");
-            for point in points {
-                let distance = (point.x - 20.0).hypot(point.y - 20.0);
-                assert!((distance - radius).abs() < 0.01, "{radius}: {point:?}");
-            }
+    fn ring_of(size: [f32; 2], given: [f32; 4], weight: f32, align: StrokeAlign) -> SolidRing {
+        SolidRing {
+            size,
+            radii: radii(given),
+            smoothing: 0.0,
+            weight,
+            align,
+            mitred: true,
         }
-        let bounds = path.bounds();
-        assert_eq!((bounds.width(), bounds.height()), (108.0, 40.0));
+    }
+
+    #[test]
+    fn a_ring_has_exact_arcs_on_both_edges() {
+        // Node 53923:36939.
+        let given = [100.0, 0.0, 0.0, 100.0];
+        for (align, edges, size) in [
+            (StrokeAlign::Inside, [20.0_f32, 16.0], [108.0, 40.0]),
+            (StrokeAlign::Center, [22.0, 18.0], [112.0, 44.0]),
+            (StrokeAlign::Outside, [24.0, 20.0], [116.0, 48.0]),
+        ] {
+            let ring = ring_of([108.0, 40.0], given, 4.0, align);
+            let (path, rule) = ring.exact_outline().unwrap();
+            assert_eq!(rule, PathFillRule::EvenOdd);
+            let subpaths = arc_points(&path);
+            assert_eq!(subpaths.len(), 2);
+            for (points, radius) in subpaths.iter().zip(edges) {
+                assert_eq!(points.len(), 34, "two corners of 17 points each");
+                for point in points {
+                    let distance = (point.x - 20.0).hypot(point.y - 20.0);
+                    assert!((distance - radius).abs() < 0.01, "{radius}: {point:?}");
+                }
+            }
+            let bounds = path.bounds();
+            assert_eq!([bounds.width(), bounds.height()], size, "{align:?}");
+        }
     }
 
     #[test]
@@ -263,27 +330,54 @@ mod tests {
     }
 
     #[test]
-    fn the_stroker_keeps_what_a_ring_cannot_offset() {
-        let ring = |given, smoothing, weight| {
-            exact_inside_ring(40.0, 40.0, radii(given), smoothing, weight)
+    fn a_ring_says_why_it_is_not_exact() {
+        use StrokeAlign::{Center, Inside, Outside};
+        let of = |given, weight, align| ring_of([40.0, 40.0], given, weight, align);
+        let is_exact = |ring: SolidRing| {
+            assert_eq!(ring.exact_outline().is_some(), ring.obstacle().is_none());
+            ring.obstacle().is_none()
         };
-        assert!(ring([8.0; 4], 0.6, 1.0).is_none(), "squircle");
-        assert!(ring([0.0; 4], 0.0, 1.0).is_none(), "no arc");
+        for align in [Inside, Center, Outside] {
+            let smooth = |radius| SolidRing {
+                smoothing: 0.6,
+                ..of([radius; 4], 1.0, align)
+            };
+            assert!(!is_exact(smooth(8.0)), "{align:?}");
+            assert!(is_exact(smooth(20.0)), "{align:?}: no room for smoothing");
+            assert!(of([0.0; 4], 1.0, align).exact_outline().is_none(), "no arc");
+        }
         // The inner radius of 28 is longer than the inner side of 24.
-        assert!(ring([36.0, 4.0, 0.0, 4.0], 0.0, 8.0).is_none());
-        assert!(ring([36.0, 4.0, 0.0, 4.0], 0.0, 2.0).is_some());
-        assert!(ring([20.0; 4], 0.0, 2.0).is_some(), "circle");
+        let uneven = [36.0, 4.0, 0.0, 4.0];
+        assert!(!is_exact(of(uneven, 8.0, Inside)));
+        assert!(!is_exact(of(uneven, 16.0, Center)));
+        assert!(is_exact(of(uneven, 8.0, Center)));
+        assert!(is_exact(of(uneven, 16.0, Outside)));
+        assert!(is_exact(of(uneven, 2.0, Inside)));
+        // Only the outer edge beside a square corner shows the join.
+        for (align, want) in [(Inside, true), (Center, false), (Outside, false)] {
+            let mitred = of(uneven, 2.0, align);
+            let ring = SolidRing {
+                mitred: false,
+                ..mitred
+            };
+            assert_eq!(is_exact(ring), want, "{align:?}");
+        }
     }
 
     #[test]
     fn a_weight_that_fills_the_box_gives_the_whole_outline() {
-        for weight in [20.0, 50.0] {
-            let given = radii([36.0, 4.0, 0.0, 4.0]);
-            let (path, rule) = exact_inside_ring(40.0, 40.0, given, 0.0, weight).unwrap();
+        let given = [36.0, 4.0, 0.0, 4.0];
+        for (align, weight, size) in [
+            (StrokeAlign::Inside, 20.0, 40.0),
+            (StrokeAlign::Inside, 50.0, 40.0),
+            (StrokeAlign::Center, 40.0, 80.0),
+        ] {
+            let ring = ring_of([40.0, 40.0], given, weight, align);
+            let (path, rule) = ring.exact_outline().unwrap();
             assert_eq!(rule, PathFillRule::NonZero);
             assert_eq!(arc_points(&path).len(), 1);
             let bounds = path.bounds();
-            assert_eq!((bounds.width(), bounds.height()), (40.0, 40.0));
+            assert_eq!((bounds.width(), bounds.height()), (size, size));
         }
     }
 }

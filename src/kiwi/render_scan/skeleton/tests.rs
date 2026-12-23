@@ -297,6 +297,16 @@ fn stored_outlines_are_kept_only_where_they_are_drawn() {
         assert_eq!(blobs(dashes(shape(plain))), [2], "dashed {plain}");
         let solid = shape(plain).with("dashPattern", list([]));
         assert_eq!(blobs(solid), [0_u32; 0], "{plain} without dashes");
+        let float = KiwiValue::Float;
+        let smooth = shape(plain).with("cornerSmoothing", float(0.6));
+        assert_eq!(blobs(smooth.clone()), [0_u32; 0], "{plain} is square");
+        let round = shape(plain).with("cornerRadius", float(4.0));
+        assert_eq!(blobs(round.clone()), [0_u32; 0], "{plain} is not smooth");
+        assert_eq!(blobs(round.with("cornerSmoothing", float(0.0))), [0_u32; 0]);
+        for radius in ["cornerRadius", "rectangleBottomLeftCornerRadius"] {
+            let corner = smooth.clone().with(radius, float(4.0));
+            assert_eq!(blobs(corner), [2], "smooth {plain} with {radius}");
+        }
     }
     for kept in [
         "VECTOR",

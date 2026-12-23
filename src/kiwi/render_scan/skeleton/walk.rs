@@ -42,7 +42,7 @@ const STYLE_FIELDS: &[&str] = &[
     "inheritGridStyleID",
 ];
 
-/// The types that are drawn from size, radii and arc; the outlines in their own record serve only for dashes.
+/// The types that are drawn from size, radii and arc; their own outlines serve only for dashes and smoothed corners.
 ///
 /// Every other type keeps its outlines, also one this list merely misses.
 const PLAIN_SHAPES: [&str; 9] = [
@@ -75,7 +75,7 @@ enum Role {
     Unbound,
     /// `derivedSymbolData`: like [`Self::Unbound`], and no fill outline in it is ever drawn.
     ///
-    /// Its stroke outlines are drawn where the layer is dashed, which only another record states, so all are kept.
+    /// Its stroke outlines are drawn where the layer is dashed or smoothed, as another record states, so all are kept.
     Derived,
     FillGeometry,
     StrokeGeometry,
@@ -198,6 +198,8 @@ enum HeadPart {
     StateGroup,
     PluginData,
     DashPattern,
+    CornerRadius,
+    CornerSmoothing,
 }
 
 /// What to do with every field of the schema, so that no name is compared while records are walked.
@@ -347,6 +349,7 @@ impl HeadPart {
             .and_then(|name| schema.definition(name).ok())
             .is_some_and(|def| def.kind == KiwiDefKind::Enum);
         let is_bool = matches!(field.field_type, Some(KiwiFieldType::Bool));
+        let is_float = matches!(field.field_type, Some(KiwiFieldType::Float));
         match field.name.as_str() {
             "pluginData" => Self::PluginData,
             "dashPattern" if field.is_array => Self::DashPattern,
@@ -358,6 +361,16 @@ impl HeadPart {
             "styleType" if is_enum => Self::StyleType,
             "internalOnly" if is_bool => Self::InternalOnly,
             "isStateGroup" if is_bool => Self::StateGroup,
+            "cornerSmoothing" if is_float => Self::CornerSmoothing,
+            "cornerRadius"
+            | "rectangleTopLeftCornerRadius"
+            | "rectangleTopRightCornerRadius"
+            | "rectangleBottomRightCornerRadius"
+            | "rectangleBottomLeftCornerRadius"
+                if is_float =>
+            {
+                Self::CornerRadius
+            }
             _ => Self::Content,
         }
     }
@@ -374,6 +387,8 @@ pub(super) struct Head {
     state_group: bool,
     pub(super) has_plugin_data: bool,
     has_dashes: bool,
+    has_radius: bool,
+    has_smoothing: bool,
 }
 
 type DefOf<'i, 's> = <&'i SchemaIndex<'s> as SchemaView<'s>>::Def;
@@ -613,6 +628,8 @@ impl SkeletonBuilder<'_> {
                     // An empty array is a single length byte.
                     head.has_dashes = before - r.remaining() > 1;
                 }
+                HeadPart::CornerRadius => head.has_radius |= r.read_var_float()? > 0.0,
+                HeadPart::CornerSmoothing => head.has_smoothing = r.read_var_float()? > 0.0,
                 HeadPart::Content => {
                     let field_plan = plan.defs[plan.record][field.position];
                     walker.field(field, field_plan, Context::RECORD, 0, r)?;
@@ -630,7 +647,9 @@ impl SkeletonBuilder<'_> {
         let (fills, strokes) = (walker.fill_outlines, walker.stroke_outlines);
         // The type may follow the record's own outlines, so they are taken out again only here.
         if head.node_type.is_some() && plan.plain_shapes.contains(&head.node_type) {
-            let strokes = if head.has_dashes { 0..0 } else { strokes };
+            // The condition of `plain_shape_vector`, except that a radius counts even if its flag is off.
+            let draws_stored_stroke = head.has_dashes || (head.has_smoothing && head.has_radius);
+            let strokes = if draws_stored_stroke { 0..0 } else { strokes };
             let (first, last) = if fills.start <= strokes.start {
                 (fills, strokes)
             } else {

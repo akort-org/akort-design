@@ -13,6 +13,8 @@ use crate::raster::display_list::DisplayList;
 use crate::raster::display_list::record_ctx::RecordInputs;
 use crate::traits::{IconResolver, TextShaper};
 
+mod rounded;
+
 const LEAF: WireGuid = guid(2);
 const INNER: WireGuid = guid(8);
 const OUTER: WireGuid = guid(9);
@@ -307,7 +309,7 @@ fn per_side_annular_and_stroke_path_emissions() {
     emit(&n, 1.0, Inside, vec![], [40.0, 20.0]);
     n.stroke_weights = None;
     (n.corner_radii, n.corner_smoothing) = (CornerRadii::uniform(6.0), 0.5);
-    emit(&n, 2.0, Center, vec![], [50.0, 30.0]);
+    emit(&n, 2.0, Center, vec![2.0, 4.0], [50.0, 30.0]);
     emit(&n, 2.0, Inside, vec![4.0, 2.0], [50.0, 30.0]);
 
     let dl = ctx.finish();
@@ -685,54 +687,6 @@ fn an_outline_stored_for_another_size_than_the_outer_instance_states_is_stale() 
     let (dl, _) = record_at(&doc, &view, &n, &occ, [80.0, 60.0]);
     assert_eq!(only_stroke(&dl).1.dash_pattern, [4.0, 4.0]);
     assert_eq!(codes(&dl), MISSING);
-}
-
-#[test]
-fn an_undashed_inside_stroke_of_a_round_box_expands_to_an_exact_ring() {
-    use PathFillRule::{EvenOdd, NonZero};
-    use StrokeAlign::{Center, Inside, Outside};
-    use StrokeAlignClip as Clip;
-    let (doc, budget) = (
-        AkDesignDocument::default(),
-        RequestMemoryBudget::new(8 * 1024 * 1024),
-    );
-    let round = CornerRadii {
-        top_left: 100.0,
-        top_right: 0.0,
-        bottom_right: 0.0,
-        bottom_left: 100.0,
-    };
-    let sharp = CornerRadii::uniform(0.0);
-    for (align, corner_radii, corner_smoothing, marked, want) in [
-        (Inside, round, 0.0, true, (EvenOdd, Clip::None)),
-        (Inside, round, 0.6, true, (NonZero, Clip::Inside)),
-        (Inside, sharp, 0.0, false, (NonZero, Clip::Inside)),
-        (Center, round, 0.0, false, (NonZero, Clip::None)),
-        (Outside, round, 0.0, false, (NonZero, Clip::Outside)),
-    ] {
-        let n = NodeRecord {
-            kind: NodeKind::Rectangle,
-            width: 108.0,
-            height: 40.0,
-            corner_radii,
-            corner_smoothing,
-            strokes: vec![Stroke {
-                weight: 1.0,
-                align,
-                ..Stroke::default()
-            }],
-            ..NodeRecord::default()
-        };
-        let case = format!("{align:?} {corner_radii:?} {corner_smoothing}");
-        let (dl, _) = record(&doc, &n);
-        let (path, spec) = only_stroke(&dl);
-        assert_eq!(spec.dashed_rrect.is_some(), marked, "{case}");
-        let expanded = expand_stroke_path_for_scale(path, [108.0, 40.0], spec, 1.0, &budget)
-            .unwrap()
-            .unwrap();
-        assert_eq!((expanded.fill_rule, expanded.align_clip), want, "{case}");
-        assert!(expanded.arrow_caps_path.is_none(), "{case}");
-    }
 }
 
 #[test]

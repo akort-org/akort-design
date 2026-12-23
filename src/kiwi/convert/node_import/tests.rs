@@ -116,7 +116,7 @@ fn plain_shapes_keep_no_outline_in_a_render_only_import() {
 }
 
 #[test]
-fn dashes_keep_their_blobs_and_rules_but_no_path_strings() {
+fn dashes_and_smooth_corners_keep_their_blobs_and_rules_but_no_path_strings() {
     let dashed = |fill_rule: &str, stroke_rule: &str| {
         vec![
             ("fillGeometry", outline(fill_rule, 0)),
@@ -127,14 +127,24 @@ fn dashes_keep_their_blobs_and_rules_but_no_path_strings() {
             ),
         ]
     };
+    let smooth = |radius| {
+        vec![
+            ("fillGeometry", outline("NONZERO", 0)),
+            ("strokeGeometry", outline("NONZERO", 2)),
+            ("cornerSmoothing", KiwiValue::Float(0.6)),
+            ("cornerRadius", KiwiValue::Float(radius)),
+        ]
+    };
     let bytes = fig(vec![
         ("FRAME", dashed("NONZERO", "NONZERO")),
         ("ELLIPSE", dashed("NONZERO", "ODD")),
         ("VECTOR", dashed("NONZERO", "ODD")),
         ("ELLIPSE", vec![("fillGeometry", outline("ODD", 0))]),
+        ("FRAME", smooth(2.0)),
+        ("FRAME", smooth(0.0)),
     ]);
     let (doc, _) = render_only(&bytes);
-    for (name, rule) in [("n10", "NONZERO"), ("n11", "ODD")] {
+    for (name, rule) in [("n10", "NONZERO"), ("n11", "ODD"), ("n14", "NONZERO")] {
         let want = VectorData {
             baked_stroke_windings: vec![rule.to_owned()],
             stroke_geometry_blobs: vec![2],
@@ -155,6 +165,7 @@ fn dashes_keep_their_blobs_and_rules_but_no_path_strings() {
         ..VectorData::default()
     };
     assert_eq!(vector_of(&doc, "n13"), Some(&odd));
+    assert_eq!(vector_of(&doc, "n15"), None, "square corners");
 }
 
 #[test]

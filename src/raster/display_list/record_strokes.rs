@@ -5,7 +5,8 @@ use tiny_skia::{
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     AkDesignDocument, NodeId, NodeKind, NodeRecord, OccurrenceId, PreservedFigData, Stroke,
-    StrokeAlign, StrokeCap, StrokeJoin, Transform2D, UnpaintedStrokeStyle, VectorData, WireGuid,
+    StrokeAlign, StrokeCap, StrokeJoin, StrokeWeights, Transform2D, UnpaintedStrokeStyle,
+    VectorData, WireGuid,
 };
 use crate::kiwi::KiwiValue;
 use crate::kiwi::convert::{
@@ -26,7 +27,8 @@ use super::record_ctx::RecordContext;
 use super::record_text::glyphs::instance_trail;
 use super::{PaintCmd, PathData, PathFillRule, PathId, PathVerb, StrokeSpec};
 use rounded_ring::{
-    build_per_side_stroke_path, dashed_centerline, exact_inside_ring, has_distinct_per_side_weights,
+    SolidRing, build_per_side_stroke_path, dashed_centerline, has_distinct_per_side_weights,
+    is_round, stays_smooth,
 };
 
 mod rounded_ring;
@@ -79,7 +81,7 @@ pub(crate) fn prepare_node_strokes(
     w: f32,
     h: f32,
 ) -> DesignResult<PreparedNodeStrokes> {
-    let derived = prepare_derived_dashes(ctx, node, occ_id, source_id, (w, h))?;
+    let derived = prepare_derived_outlines(ctx, node, occ_id, source_id, (w, h))?;
     let mut prepared = match (derived, node.vector.as_ref()) {
         (Some(derived), _) => derived,
         (None, Some(vd)) => prepare_stored_strokes(ctx, node, vd, source_id, w, h)?,
@@ -95,8 +97,25 @@ fn has_visible_stroke(node: &NodeRecord, f: impl Fn(&Stroke) -> bool) -> bool {
         .any(|s| s.paint.visible && s.paint.opacity > 0.0 && f(s))
 }
 
-/// The outlines an instance stores for a dashed layer inside it, at the size it has there; `None` computes the dashes.
-fn prepare_derived_dashes(
+/// Whether the file's own outline draws the strokes of `node`: dashes, and solid strokes around smooth corners.
+fn takes_stored_outline(node: &NodeRecord, w: f32, h: f32) -> bool {
+    let is_smooth = is_rect_like_kind(node.kind)
+        && stays_smooth([w, h], node.corner_radii, node.corner_smoothing);
+    has_visible_stroke(node, |s| {
+        let is_solid = s.weight > 0.0 && per_side_weights(node, s).is_none();
+        !s.dash_pattern.is_empty() || (is_smooth && is_solid)
+    })
+}
+
+/// The side weights of a stroke that has no single one.
+fn per_side_weights(node: &NodeRecord, stroke: &Stroke) -> Option<StrokeWeights> {
+    let differ = |sw: &StrokeWeights| has_distinct_per_side_weights(*sw, stroke.weight);
+    let weights = node.stroke_weights.filter(|_| is_rect_like_kind(node.kind));
+    weights.filter(differ)
+}
+
+/// The outlines an instance stores for the stroke of a layer inside it, at the size it has there; `None` computes one.
+fn prepare_derived_outlines(
     ctx: &mut RecordContext<'_>,
     node: &NodeRecord,
     occ_id: &OccurrenceId,
@@ -104,9 +123,7 @@ fn prepare_derived_dashes(
     (w, h): (f32, f32),
 ) -> DesignResult<Option<PreparedNodeStrokes>> {
     let (doc, resolved) = (ctx.doc, ctx.resolved);
-    if !has_visible_stroke(node, |s| !s.dash_pattern.is_empty())
-        || !resolved.stored_geometry.contains(occ_id)
-    {
+    if !takes_stored_outline(node, w, h) || !resolved.stored_geometry.contains(occ_id) {
         return Ok(None);
     }
     let Some(preserved) = doc.preserved.as_deref() else {
@@ -135,7 +152,8 @@ fn prepare_derived_dashes(
     });
     let Some((_, outlines)) = current else {
         let resized = !near(w, node.width) || !near(h, node.height);
-        if resized && node.kind != NodeKind::Vector {
+        let is_dashed = has_visible_stroke(node, |s| !s.dash_pattern.is_empty());
+        if resized && is_dashed && node.kind != NodeKind::Vector {
             let msg = "the file stores no stroke outline for this resized dashed layer; its dashes are computed";
             let id = node.id.as_str();
             ctx.emit_diag("DerivedStrokeGeometryMissing", id, msg.to_owned())?;
@@ -189,19 +207,17 @@ fn prepare_stored_strokes(
     }
 
     let doc = ctx.doc;
-    let dashed_at_own_size = !is_vec
-        && has_visible_stroke(node, |s| !s.dash_pattern.is_empty())
-        && near(w, node.width)
-        && near(h, node.height);
+    let stored_at_own_size =
+        !is_vec && takes_stored_outline(node, w, h) && near(w, node.width) && near(h, node.height);
 
-    // Tier 2, render-only: a dashed shape keeps its outline as blobs, without path strings.
+    // Tier 2, render-only: a shape drawn from its stored outline keeps that as blobs, without path strings.
     let blobs_fit = if vd.stroke_geometry_blobs.is_empty() {
         false
     } else if is_vec {
         vd.baked_stroke_paths.is_empty() && has_visible_stroke(node, |_| true)
     } else {
         let stored = doc.nodes.get(source_id);
-        dashed_at_own_size && stored.is_some_and(|s| stored_outline_is_current(node, s))
+        stored_at_own_size && stored.is_some_and(|s| stored_outline_is_current(node, s))
     };
     if blobs_fit
         && let Some(p) = doc.preserved.as_deref()
@@ -211,7 +227,7 @@ fn prepare_stored_strokes(
         return Ok(prep);
     }
 
-    let non_vec_baked_ok = if dashed_at_own_size
+    let non_vec_baked_ok = if stored_at_own_size
         && !vd.baked_stroke_paths.is_empty()
         && let Some(p) = doc.preserved.as_deref()
         && let Some(g) = resolve_wire_guid(p, node, None)
@@ -223,7 +239,7 @@ fn prepare_stored_strokes(
         false
     };
 
-    // Tier 2: Pre-baked stroke outlines from vector or verified dashed non-vector wire geometry.
+    // Tier 2: Pre-baked stroke outlines from vector or verified non-vector wire geometry.
     if (is_vec || non_vec_baked_ok) && !vd.baked_stroke_paths.is_empty() {
         let items = vd.baked_stroke_paths.iter().enumerate().map(|(i, cmd)| {
             (
@@ -396,9 +412,7 @@ pub(crate) fn emit_single_stroke(
         return Ok(());
     }
     let rect_like = is_rect_like_kind(node.kind);
-    let per_side = node
-        .stroke_weights
-        .filter(|&sw| rect_like && has_distinct_per_side_weights(sw, stroke.weight));
+    let per_side = per_side_weights(node, stroke);
     if stroke.weight <= 0.0 && per_side.is_none() {
         ctx.emit_unsupported_paint_diagnostic(&stroke.paint, node.id.as_str(), false)?;
         return Ok(());
@@ -407,10 +421,11 @@ pub(crate) fn emit_single_stroke(
         return Ok(());
     };
     if let Some(sw) = per_side {
-        let r = node.corner_radii;
-        if let Some((c, rule)) =
-            build_per_side_stroke_path(w, h, r, node.corner_smoothing, sw, stroke.align)
-        {
+        let (r, smoothing) = (node.corner_radii, node.corner_smoothing);
+        if stays_smooth([w, h], r, smoothing) {
+            report_approximate_stroke(ctx, node, "its corners are smoothed")?;
+        }
+        if let Some((c, rule)) = build_per_side_stroke_path(w, h, r, smoothing, sw, stroke.align) {
             let cid = ctx.push_skia_path(&c)?;
             ctx.builder.push_cmd(PaintCmd::FillPath {
                 path: cid,
@@ -429,37 +444,51 @@ pub(crate) fn emit_single_stroke(
     let open_shape = force_open_shape || node.kind == NodeKind::Line;
     let align = if open_shape { A::Center } else { stroke.align };
     let dashed = !stroke.dash_pattern.is_empty();
-    let is_round = || radii_arr(node.corner_radii).iter().any(|&r| r > 1e-4);
-    // Despite its name this also marks undashed inside strokes, which `exact_inside_ring` draws.
-    let takes_rrect = match align {
-        A::Inside => dashed || is_round(),
-        A::Outside => dashed,
-        A::Center => false,
+    // Despite its name this also marks undashed strokes, which `SolidRing` draws.
+    let takes_rrect = if dashed {
+        align != A::Center
+    } else {
+        is_round([w, h], node.corner_radii)
     };
     let dashed_rrect =
         (rect_like && takes_rrect).then_some((node.corner_radii, node.corner_smoothing));
+    let spec = StrokeSpec {
+        weight: stroke.weight,
+        align,
+        cap: stroke.cap,
+        join: stroke.join,
+        miter_limit: stroke.miter_limit,
+        dash_pattern: stroke.dash_pattern.clone(),
+        dash_offset: 0.0,
+        dashed_rrect,
+        open_shape,
+        svg_hairline_compat: false,
+    };
+    if let Some(reason) = SolidRing::of(&spec, [w, h]).and_then(|ring| ring.obstacle()) {
+        report_approximate_stroke(ctx, node, reason)?;
+    }
     ctx.builder.push_cmd(PaintCmd::StrokePath {
         path,
         fill_rule,
         transform: world_ts,
         node_size: [w, h],
-        stroke: StrokeSpec {
-            weight: stroke.weight,
-            align,
-            cap: stroke.cap,
-            join: stroke.join,
-            miter_limit: stroke.miter_limit,
-            dash_pattern: stroke.dash_pattern.clone(),
-            dash_offset: 0.0,
-            dashed_rrect,
-            open_shape,
-            svg_hairline_compat: false,
-        },
+        stroke: spec,
         paint: res.paint,
         blend_mode: res.blend_mode,
         opacity: res.opacity,
     })?;
     Ok(())
+}
+
+fn report_approximate_stroke(
+    ctx: &mut RecordContext<'_>,
+    node: &NodeRecord,
+    reason: &str,
+) -> DesignResult<()> {
+    let msg = format!(
+        "the stroke of this rounded shape is approximated: {reason}, and no stored outline was used"
+    );
+    ctx.emit_diag("RoundedStrokeApproximation", node.id.as_str(), msg)
 }
 
 pub(crate) fn expand_stroke_path_for_scale(
@@ -500,10 +529,7 @@ pub(crate) fn expand_stroke_path_for_scale(
         }));
     }
 
-    let ring = spec
-        .dashed_rrect
-        .filter(|_| spec.dash_pattern.is_empty() && align == A::Inside)
-        .and_then(|(r, sm)| exact_inside_ring(w, h, r, sm, spec.weight));
+    let ring = SolidRing::of(spec, node_size).and_then(|ring| ring.exact_outline());
     if let Some((ring, fill_rule)) = ring {
         return Ok(Some(ExpandedStroke {
             stroke_path: PathData::from_tiny_skia_path(&ring),

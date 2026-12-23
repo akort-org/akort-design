@@ -3,9 +3,9 @@ use std::collections::BTreeMap;
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    BlendMode, BooleanOp, Constraints, Effect, EllipseArc, ImportDiagnostics, InstanceOverride,
-    MaskKind, NodeId, NodeKind, NodeRecord, OverrideValue, Paint, PaintKind, SourceId, Stroke,
-    StrokeWeights, UnpaintedStrokeStyle, VariableBindings, VectorData, WireGuid,
+    BlendMode, BooleanOp, Constraints, CornerRadii, Effect, EllipseArc, ImportDiagnostics,
+    InstanceOverride, MaskKind, NodeId, NodeKind, NodeRecord, OverrideValue, Paint, PaintKind,
+    SourceId, Stroke, StrokeWeights, UnpaintedStrokeStyle, VariableBindings, VectorData, WireGuid,
 };
 use crate::kiwi::schema_table::{KiwiSchema, KiwiValue};
 use crate::kiwi::wire::reserve_additional;
@@ -74,11 +74,11 @@ const STROKE_GEOMETRY_FIELDS: [&str; 6] = [
 
 /// What a render-only import keeps of the stored outlines of a node that is not drawn from path strings.
 ///
-/// The renderer builds such a shape from its size, radii and arc. Only stored dashes are drawn as they
-/// are, straight from their blobs, so entry `i` of `baked_stroke_windings` belongs to stroke blob `i`.
+/// The renderer builds such a shape from its size, radii and arc. Only dashes and strokes around smoothed corners
+/// are drawn straight from their blobs, so entry `i` of `baked_stroke_windings` belongs to stroke blob `i`.
 fn plain_shape_vector(
     nc: &KiwiValue,
-    is_dashed: bool,
+    draws_stored_stroke: bool,
     budget: &RequestMemoryBudget,
     retained: &mut MemoryReservation,
 ) -> DesignResult<Option<VectorData>> {
@@ -90,7 +90,7 @@ fn plain_shape_vector(
     if let Some(rule) = fill_rule.filter(|rule| *rule != "NONZERO") {
         kept.winding_rule = Some(alloc_str(rule, budget, retained)?);
     }
-    if is_dashed {
+    if draws_stored_stroke {
         for p in rows_of(Some(nc), "strokeGeometry") {
             let Some(blob) = p.field("commandsBlob").and_then(KiwiValue::as_u32) else {
                 continue;
@@ -324,7 +324,16 @@ pub(super) fn project_node_record_from_nc(
 
     let drawn_from_paths = matches!(kind, NodeKind::Vector | NodeKind::BooleanOperation);
     let vector = if ctx.purpose == ImportPurpose::RenderOnly && !drawn_from_paths {
-        plain_shape_vector(nc, !dash_pattern.is_empty(), budget, retained_vector_res)?
+        let CornerRadii {
+            top_left,
+            top_right,
+            bottom_right,
+            bottom_left,
+        } = corner_radii;
+        let radii = [top_left, top_right, bottom_right, bottom_left];
+        let is_round = radii.iter().any(|&r| r > 0.0);
+        let draws_stored_stroke = !dash_pattern.is_empty() || (corner_smoothing > 0.0 && is_round);
+        plain_shape_vector(nc, draws_stored_stroke, budget, retained_vector_res)?
     } else if kind == NodeKind::Vector
         || nc.field("vectorData").is_some()
         || nc.field("fillGeometry").is_some()

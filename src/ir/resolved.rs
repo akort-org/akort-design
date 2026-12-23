@@ -406,6 +406,9 @@ pub struct ResolvedView {
     pub layout: BTreeMap<OccurrenceId, LayoutBox>,
     #[serde(default)]
     pub world_transforms: BTreeMap<OccurrenceId, Transform2D>,
+    /// Occurrences whose box came from stored geometry.
+    #[serde(default, skip_serializing)]
+    pub stored_geometry: BTreeSet<OccurrenceId>,
     pub diagnostics: Vec<CapabilityDiagnostic>,
 }
 

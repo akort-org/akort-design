@@ -1,12 +1,12 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    AkDesignDocument, AssetStore, CompactWireStore, DocumentColorProfile, LayoutMode, NodeId,
-    PageMeta, PreparedRenderData, PreservedFigData, Transform2D, VariableType, WireByteRange,
-    WireGuid,
+    AkDesignDocument, AssetStore, CompactWireStore, DocumentColorProfile, ImportDiagnostics,
+    LayoutMode, NodeId, PageMeta, PreparedRenderData, PreservedFigData, Transform2D, VariableType,
+    WireByteRange, WireGuid,
 };
 use crate::kiwi::schema_table::{
     KiwiSchema, KiwiValue, decode_binary_schema_with_limits, encode_field_with_budget,
@@ -22,6 +22,7 @@ use super::blob_table::{
     push_budgeted_vec,
 };
 use super::component_props::{ComponentPropIdMap, ScopedPropIdMapGuard};
+use super::import_pass::ImportPurpose;
 use super::internal_components::{
     collect_preserved_prop_defs, estimate_export_aux_maps_bytes, export_root_subtrees,
     internal_canvas_guid, page_roots, place_components, splice_remaining, visible_export_pages,
@@ -687,6 +688,9 @@ fn compile_message(
     let wire_to_sha256 = preserved.map_or(&empty_w2s, |p| &p.asset_wire_to_sha256);
     let override_paths = OverridePathIndex::for_export(&wctx, &id_to_g)?;
     let absent_refs = AbsentRefs::inactive();
+    let no_style_paints = BTreeMap::new();
+    // Not reported: projecting raw nodes again for comparison only repeats what the import reported.
+    let repeated_diagnostics = RefCell::new(ImportDiagnostics::default());
     let proj_ctx = NodeProjectionCtx {
         schema,
         guid_to_node_id: &g_to_nid,
@@ -703,6 +707,9 @@ fn compile_message(
         cumulative_prop_entries: Cell::new(0),
         override_paths: &override_paths,
         absent_refs: &absent_refs,
+        purpose: ImportPurpose::Editable,
+        style_paints: &no_style_paints,
+        diagnostics: &repeated_diagnostics,
     };
     let resolve_var_guid = |tok: &str| -> Option<(WireGuid, VariableType)> {
         let t = tok.strip_prefix(['$', '@']).unwrap_or(tok);

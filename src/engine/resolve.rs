@@ -86,6 +86,7 @@ pub(crate) fn resolve_scoped_view(
         instances,
         layout: BTreeMap::new(),
         world_transforms: BTreeMap::new(),
+        stored_geometry: BTreeSet::new(),
         diagnostics,
     };
 

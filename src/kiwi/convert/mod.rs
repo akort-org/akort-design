@@ -19,6 +19,7 @@ mod override_paths;
 mod paints;
 mod path_encode;
 mod raw_match;
+mod render_facts;
 mod render_only;
 mod scene_headers;
 mod text;

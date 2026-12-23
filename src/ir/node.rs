@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::ir::layer_visual::LayerVisualOverride;
 use crate::ir::layout::{Align, AutoLayout, ExplicitLayoutFields, GridPlacement, SizingMode};
 use crate::ir::paint::{BlendMode, CornerRadii, Effect, Paint, Stroke, StrokeWeights};
 use crate::ir::property::PropertyValue;
@@ -242,6 +243,8 @@ pub struct LayerOverride {
     pub sizing: Option<LayerSizingOverride>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub font: Option<LayerFontOverride>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visual: Option<Box<LayerVisualOverride>>,
 }
 
 impl LayerOverride {
@@ -268,6 +271,9 @@ impl LayerOverride {
         for value in floats.into_iter().flatten() {
             *value = normalize_f32(*value);
         }
+        if let Some(visual) = &mut self.visual {
+            visual.normalize();
+        }
     }
 
     /// Whether no property is set, including inside the nested groups.
@@ -281,9 +287,10 @@ impl LayerOverride {
             && unset(&self.spacing)
             && unset(&self.sizing)
             && unset(&self.font)
+            && self.visual.as_ref().is_none_or(|v| v.is_empty())
     }
 
-    /// Heap bytes owned by a boxed override: the struct itself and its font strings.
+    /// Heap bytes owned by a boxed override: the struct itself, its font strings and its visual part.
     pub fn heap_bytes(&self) -> usize {
         let strings = self.font.as_ref().map_or(0, |font| {
             [&font.family, &font.style]
@@ -292,7 +299,8 @@ impl LayerOverride {
                 .map(String::capacity)
                 .sum()
         });
-        std::mem::size_of::<Self>() + strings
+        let visual = self.visual.as_ref().map_or(0, |v| v.heap_bytes());
+        std::mem::size_of::<Self>() + strings + visual
     }
 
     /// Every `f32` that is set, for finiteness checks.
@@ -321,6 +329,7 @@ impl LayerOverride {
             .chain(padding.into_iter().flatten().flatten())
             .chain(spacing.into_iter().flatten().flatten())
             .chain(font.into_iter().flatten().flatten())
+            .chain(self.visual.iter().flat_map(|v| v.float_values()))
     }
 
     /// Sets the stated properties on `node`; padding and spacing need auto layout, font needs text.
@@ -357,6 +366,9 @@ impl LayerOverride {
             for run in &mut text.runs {
                 font.apply_to(&mut run.style);
             }
+        }
+        if let Some(visual) = &self.visual {
+            visual.apply_to(node);
         }
     }
 }
@@ -615,6 +627,7 @@ impl NodeRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ir::layer_visual::VisualField;
     use crate::ir::layout::Padding;
     use crate::ir::text::TextRun;
 
@@ -652,6 +665,10 @@ mod tests {
         }
     }
 
+    fn visual(fields: Vec<VisualField>) -> Box<LayerVisualOverride> {
+        Box::new(LayerVisualOverride::new(fields))
+    }
+
     fn full_layer(v: f32) -> LayerOverride {
         LayerOverride {
             arc_data: Some(EllipseArc {
@@ -683,6 +700,7 @@ mod tests {
                 line_height: Some(LineHeight::Pixels(v)),
                 letter_spacing: Some(LetterSpacing::Percent(v)),
             }),
+            visual: Some(visual(vec![VisualField::CornerRadii([v; 4])])),
         }
     }
 
@@ -784,12 +802,34 @@ mod tests {
     }
 
     #[test]
+    fn layer_visual_applies_and_counts() {
+        let layer = LayerOverride {
+            visual: Some(visual(vec![VisualField::BlendMode(BlendMode::Multiply)])),
+            ..LayerOverride::default()
+        };
+        assert!(!layer.is_empty());
+        let own = layer.visual.as_ref().map_or(0, |v| v.heap_bytes());
+        assert_eq!(
+            layer.heap_bytes(),
+            LayerOverride::default().heap_bytes() + own
+        );
+        let mut actual = node();
+        layer.apply_to(&mut actual);
+        let expected = NodeRecord {
+            blend_mode: BlendMode::Multiply,
+            ..node()
+        };
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
     fn unset_layer_is_empty_and_leaves_the_node_untouched() {
         let nested = LayerOverride {
             padding: Some(LayerPaddingOverride::default()),
             spacing: Some(LayerSpacingOverride::default()),
             sizing: Some(LayerSizingOverride::default()),
             font: Some(LayerFontOverride::default()),
+            visual: Some(Box::default()),
             ..LayerOverride::default()
         };
         for layer in [LayerOverride::default(), nested] {
@@ -812,7 +852,7 @@ mod tests {
     #[test]
     fn layer_normalize_and_float_values_reach_nested_floats() {
         let floats = full_layer(1.5).float_values().collect::<Vec<_>>();
-        assert_eq!(floats, [1.5; 13]);
+        assert_eq!(floats, [1.5; 17]);
         let mut value = OverrideValue::Layer(Box::new(full_layer(-0.0)));
         value.normalize();
         let OverrideValue::Layer(layer) = value else {

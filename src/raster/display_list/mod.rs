@@ -3,6 +3,7 @@ pub mod path_data;
 pub(crate) mod record_boolean;
 pub(crate) mod record_ctx;
 pub(crate) mod record_icons;
+pub(crate) mod record_pattern;
 pub(crate) mod record_scene;
 pub(crate) mod record_strokes;
 pub(crate) mod record_text;

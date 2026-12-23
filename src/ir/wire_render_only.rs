@@ -10,7 +10,7 @@ use flate2::write::DeflateEncoder;
 use serde::Serializer;
 
 use crate::error::{DesignError, DesignResult};
-use crate::ir::{CompactWireStore, WireBlobSlice, WireByteRange};
+use crate::ir::{CompactWireStore, RenderFacts, WireBlobSlice, WireByteRange};
 use crate::kiwi::wire::{DEFLATE_ENCODE_SCRATCH_BYTES, DEFLATE_INFLATE_SCRATCH_BYTES};
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
 
@@ -27,17 +27,20 @@ const BLOCK_BYTES: usize = 64 * 1024;
 #[derive(Clone, PartialEq, Eq)]
 pub struct RenderOnlyMessage(Arc<BlockMessage>);
 
-/// Compressed records, and blobs in an offset space of their own.
+/// Compressed records, blobs in an offset space of their own, and stored geometry.
 struct BlockMessage {
     records: RecordBlocks,
     blob_data: Vec<u8>,
+    facts: RenderFacts,
     /// Pays for a compaction.
     budget: RequestMemoryBudget,
 }
 
 impl PartialEq for BlockMessage {
     fn eq(&self, other: &Self) -> bool {
-        self.records == other.records && self.blob_data == other.blob_data
+        self.records == other.records
+            && self.blob_data == other.blob_data
+            && self.facts == other.facts
     }
 }
 
@@ -81,13 +84,8 @@ impl RenderOnlyMessage {
         if !keep.is_sorted_by_key(|range| range.offset) {
             return Err(internal("records to retain are not sorted by offset"));
         }
-        let held = self.retained_bytes();
         self.0.records.check_kept(keep)?;
-        if reservation.bytes() < held {
-            return Err(internal(
-                "reservation does not cover the render-only message",
-            ));
-        }
+        self.check_covered(reservation)?;
         let message = Arc::get_mut(&mut self.0)
             .ok_or_else(|| internal("render-only message is shared and cannot drop records"))?;
 
@@ -103,9 +101,50 @@ impl RenderOnlyMessage {
         Ok(())
     }
 
+    /// The stored geometry; empty until the import attaches it.
+    pub fn render_facts(&self) -> &RenderFacts {
+        &self.0.facts
+    }
+
+    /// Shrinks `facts`, shrinks `charge` to their heap bytes and moves it into `reservation`, which covers this message.
+    ///
+    /// An error changes nothing; a shared message, a second attachment and a charge or reservation that covers
+    /// too little are errors.
+    pub(crate) fn attach_render_facts(
+        &mut self,
+        mut facts: RenderFacts,
+        mut charge: MemoryReservation,
+        reservation: &mut MemoryReservation,
+    ) -> DesignResult<()> {
+        self.check_covered(reservation)?;
+        let message = Arc::get_mut(&mut self.0)
+            .ok_or_else(|| internal("render-only message is shared and cannot take facts"))?;
+        if !message.facts.is_empty() {
+            return Err(internal("render-only message already has facts"));
+        }
+        facts.shrink_to_fit();
+        let held = facts.heap_bytes();
+        if charge.bytes() < held {
+            return Err(internal("charge does not cover the render facts"));
+        }
+        charge.resize(held)?;
+        message.facts = facts;
+        reservation.absorb(charge);
+        Ok(())
+    }
+
+    fn check_covered(&self, reservation: &MemoryReservation) -> DesignResult<()> {
+        if reservation.bytes() < self.retained_bytes() {
+            return Err(internal(
+                "reservation does not cover the render-only message",
+            ));
+        }
+        Ok(())
+    }
+
     /// Heap bytes charged for the message.
     pub(crate) fn retained_bytes(&self) -> usize {
-        self.0.records.heap_bytes() + self.0.blob_data.capacity()
+        self.0.records.heap_bytes() + self.0.blob_data.capacity() + self.0.facts.heap_bytes()
     }
 }
 
@@ -460,6 +499,7 @@ impl<'a> RetainedMessageBuilder<'a> {
         let message = RenderOnlyMessage(Arc::new(BlockMessage {
             records,
             blob_data,
+            facts: RenderFacts::default(),
             budget: budget.clone(),
         }));
         let slice_bytes = blob_slices.capacity() * size_of::<WireBlobSlice>();
@@ -497,7 +537,7 @@ fn next_range(offset: usize, len: usize) -> DesignResult<WireByteRange> {
 /// Makes room for `additional` items, charging the new capacity to `reservation` before allocating it.
 ///
 /// Growth is geometric while the budget allows it and exact once it does not.
-fn reserve_charged<T>(
+pub(super) fn reserve_charged<T>(
     items: &mut Vec<T>,
     additional: usize,
     budget: &RequestMemoryBudget,

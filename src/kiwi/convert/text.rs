@@ -291,6 +291,17 @@ pub(super) fn text_data_from_nc(
     var_guid_to_token: &BTreeMap<WireGuid, String>,
     wire_to_sha256: &BTreeMap<String, String>,
 ) -> TextData {
+    text_data_from_nc_with_styles(nc, schema, var_guid_to_token, wire_to_sha256, None)
+}
+
+/// Like `text_data_from_nc`, given the paints of shared styles, which do not affect the result yet.
+pub(super) fn text_data_from_nc_with_styles(
+    nc: &KiwiValue,
+    schema: &KiwiSchema,
+    var_guid_to_token: &BTreeMap<WireGuid, String>,
+    wire_to_sha256: &BTreeMap<String, String>,
+    _style_paints: Option<&BTreeMap<WireGuid, Vec<Paint>>>,
+) -> TextData {
     let default_style = text_style_from_nc_with_mode(
         nc,
         &TextStyle::default(),

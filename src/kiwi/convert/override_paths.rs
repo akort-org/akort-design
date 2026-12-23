@@ -8,7 +8,7 @@ use std::fmt::Write as _;
 use crate::error::DesignResult;
 use crate::ir::{
     DerivedSymbolText, IMPORT_DIAGNOSTIC_MAX_SAMPLES, ImportDiagnostics, NodeId, NodeKind,
-    PreservedFigData, WireGuid,
+    PreservedFigData, RenderFacts, WireGuid,
 };
 use crate::kiwi::schema_table::KiwiValue;
 use crate::kiwi::wire::reserve_additional;
@@ -232,6 +232,7 @@ pub(super) struct OverridePathIndex {
     ambiguous: Tally,
     collisions: Tally,
     non_finite: Tally,
+    duplicate_facts: Tally,
     reservation: Option<MemoryReservation>,
 }
 
@@ -384,15 +385,17 @@ impl OverridePathIndex {
         )
     }
 
-    /// Writes resolved paths into the preserved data and reports the paths that did not resolve.
+    /// Writes resolved paths into the preserved data and `facts`, and reports the paths that did not resolve.
     pub(super) fn finish(
         &self,
         preserved: &mut PreservedFigData,
+        facts: &mut RenderFacts,
         guid_to_node_id: &BTreeMap<WireGuid, NodeId>,
         budget: &RequestMemoryBudget,
         reservation: &mut MemoryReservation,
     ) -> DesignResult<ImportDiagnostics> {
         self.rekey_derived_text(preserved, guid_to_node_id, budget, reservation)?;
+        self.rekey_facts(facts, guid_to_node_id);
         let mut out = ImportDiagnostics::default();
         for (tally, code, message) in [
             (
@@ -414,6 +417,11 @@ impl OverridePathIndex {
                 &self.non_finite,
                 "NonFiniteSizeSanitized",
                 "a size or geometry value is NaN or infinite and was replaced or ignored",
+            ),
+            (
+                &self.duplicate_facts,
+                "DuplicateStoredGeometryPath",
+                "two stored boxes or text decorations name the same layer; only the first was kept",
             ),
         ] {
             tally.report(code, message, guid_to_node_id, &mut out);
@@ -469,6 +477,38 @@ impl OverridePathIndex {
         Ok(())
     }
 
+    /// Moves stored boxes and decorations to the real node paths that lookups use, and sorts them.
+    fn rekey_facts(&self, facts: &mut RenderFacts, guid_to_node_id: &BTreeMap<WireGuid, NodeId>) {
+        facts.boxes.remap_paths(|path| {
+            let hits = self.rekey_path(path, guid_to_node_id);
+            self.tally(path.first().copied(), &hits);
+        });
+        // Decorations belong to derived texts, whose paths `rekey_derived_text` already tallied.
+        facts.decorations.remap_paths(|path| {
+            self.rekey_path(path, guid_to_node_id);
+        });
+        let boxes = facts.boxes.sort_and_dedup();
+        for owner in boxes.into_iter().chain(facts.decorations.sort_and_dedup()) {
+            self.duplicate_facts.note(Some(owner));
+        }
+    }
+
+    /// Resolves `[instance, ..guidPath]` in place; the path of a node's own record has nothing to resolve.
+    fn rekey_path(
+        &self,
+        path: &mut [WireGuid],
+        guid_to_node_id: &BTreeMap<WireGuid, NodeId>,
+    ) -> Vec<Hit> {
+        let Some((&mut owner, segments)) = path.split_first_mut() else {
+            return Vec::new();
+        };
+        let hits = self.walk_from(owner, segments, guid_to_node_id);
+        for (segment, hit) in segments.iter_mut().zip(&hits) {
+            *segment = hit.guid;
+        }
+        hits
+    }
+
     /// The owning instance and the resolved key of a derived text, if the key has to change.
     fn resolved_text_key(
         &self,
@@ -480,9 +520,7 @@ impl OverridePathIndex {
             self.unresolved.note(None);
             return None;
         };
-        let no_facts = InstanceFacts::default();
-        let facts = self.instances.get(&owner).unwrap_or(&no_facts);
-        let hits = self.walk(facts, path, guid_to_node_id);
+        let hits = self.walk_from(owner, path, guid_to_node_id);
         self.tally(Some(owner), &hits);
         if hits.iter().map(|hit| hit.guid).eq(path.iter().copied()) {
             return None;
@@ -502,6 +540,18 @@ impl OverridePathIndex {
                 Outcome::Unresolved => self.unresolved.note(owner),
             }
         }
+    }
+
+    /// `walk` through the recorded facts of instance `owner`.
+    fn walk_from(
+        &self,
+        owner: WireGuid,
+        guids: &[WireGuid],
+        guid_to_node_id: &BTreeMap<WireGuid, NodeId>,
+    ) -> Vec<Hit> {
+        let no_facts = InstanceFacts::default();
+        let facts = self.instances.get(&owner).unwrap_or(&no_facts);
+        self.walk(facts, guids, guid_to_node_id)
     }
 
     /// Resolves `guids` left to right, entering the master of every instance on the way.
@@ -639,338 +689,4 @@ impl OverridePathIndex {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::ir::{DerivedTextGlyph, Transform2D};
-    use crate::kiwi::convert::utf::{guid_to_kiwi, matrix_to_kiwi, vector_to_kiwi};
-
-    type Fields = Vec<(&'static str, KiwiValue)>;
-
-    fn g(local: u32) -> WireGuid {
-        WireGuid::new(1, local)
-    }
-
-    fn gs(locals: &[u32]) -> Vec<WireGuid> {
-        locals.iter().copied().map(g).collect()
-    }
-
-    fn obj(fields: Fields) -> KiwiValue {
-        let owned = fields.into_iter().map(|(k, v)| (k.to_owned(), v));
-        KiwiValue::Object(owned.collect())
-    }
-
-    fn key(local: u32) -> Fields {
-        vec![("overrideKey", guid_to_kiwi(g(local)))]
-    }
-
-    fn symbol_data(symbol: u32, swaps: &[(&[u32], u32)]) -> (&'static str, KiwiValue) {
-        let rows = swaps.iter().map(|(path, to)| {
-            let guids = gs(path).into_iter().map(guid_to_kiwi).collect();
-            obj(vec![
-                ("guidPath", obj(vec![("guids", KiwiValue::Array(guids))])),
-                ("overriddenSymbolID", guid_to_kiwi(g(*to))),
-            ])
-        });
-        let rows = KiwiValue::Array(rows.collect());
-        let data = vec![
-            ("symbolID", guid_to_kiwi(g(symbol))),
-            ("symbolOverrides", rows),
-        ];
-        ("symbolData", obj(data))
-    }
-
-    #[derive(Default)]
-    struct Fixture {
-        index: OverridePathIndex,
-        ids: BTreeMap<WireGuid, NodeId>,
-        budget: RequestMemoryBudget,
-    }
-
-    impl Fixture {
-        fn add(&mut self, local: u32, parent: u32, kind: &str, extra: Fields) -> KiwiValue {
-            let mut fields = vec![
-                ("guid", guid_to_kiwi(g(local))),
-                ("type", KiwiValue::enum_named(kind)),
-            ];
-            fields.extend(extra);
-            let nc = obj(fields);
-            self.index
-                .record_node(&nc, g(local), Some(g(parent)), &self.budget)
-                .expect("record");
-            self.ids.insert(g(local), NodeId::new(format!("n{local}")));
-            nc
-        }
-
-        fn instance(&mut self, local: u32, parent: u32, data: (&'static str, KiwiValue)) -> Scoped {
-            let nc = self.add(local, parent, "INSTANCE", vec![data]);
-            Scoped(self.index.instance_scope(&nc, &self.ids))
-        }
-
-        fn resolve(&self, scope: &Scoped, path: &[u32]) -> Vec<WireGuid> {
-            self.index.resolve_guids(&scope.0, &gs(path), &self.ids)
-        }
-
-        fn finish(&self, preserved: &mut PreservedFigData) -> ImportDiagnostics {
-            let mut res = self.budget.try_reserve(100_000).expect("reservation");
-            self.index
-                .finish(preserved, &self.ids, &self.budget, &mut res)
-                .expect("finish")
-        }
-    }
-
-    struct Scoped(InstanceOverrideScope);
-
-    fn count(diagnostics: &ImportDiagnostics, code: &str) -> u64 {
-        diagnostics.entries().get(code).map_or(0, |e| e.count)
-    }
-
-    fn glyph_text(blob: u32) -> DerivedSymbolText {
-        DerivedSymbolText {
-            glyphs: vec![DerivedTextGlyph {
-                commands_blob: blob,
-                ..DerivedTextGlyph::default()
-            }],
-            transform_offset: Some([3.0, 4.0]),
-            ..DerivedSymbolText::default()
-        }
-    }
-
-    #[test]
-    fn shared_key_resolves_in_the_master_of_each_instance() {
-        let mut f = Fixture::default();
-        // Instances are recorded before their masters, as scan order allows.
-        let first = f.instance(50, 1, symbol_data(10, &[]));
-        let second = f.instance(51, 1, symbol_data(20, &[]));
-        f.add(10, 1, "SYMBOL", vec![]);
-        f.add(11, 10, "FRAME", vec![]);
-        f.add(12, 11, "TEXT", key(900));
-        f.add(20, 1, "SYMBOL", vec![]);
-        f.add(21, 20, "TEXT", key(900));
-
-        assert_eq!(f.resolve(&first, &[900]), gs(&[12]));
-        assert_eq!(f.resolve(&second, &[900]), gs(&[21]));
-        let ids = f.index.resolve_path(&second.0, &gs(&[900]), &f.ids);
-        assert_eq!(ids, [NodeId::new("n21")]);
-    }
-
-    #[test]
-    fn node_guid_beats_an_equal_override_key() {
-        let mut f = Fixture::default();
-        f.add(10, 1, "SYMBOL", vec![]);
-        f.add(11, 10, "TEXT", key(12));
-        f.add(12, 10, "TEXT", vec![]);
-        let scope = f.instance(50, 1, symbol_data(10, &[]));
-        assert_eq!(f.resolve(&scope, &[12]), gs(&[12]));
-    }
-
-    #[test]
-    fn master_root_keeps_the_current_master() {
-        let mut f = Fixture::default();
-        f.add(10, 1, "SYMBOL", key(910));
-        f.add(11, 10, "TEXT", key(900));
-        let scope = f.instance(50, 1, symbol_data(10, &[]));
-        assert_eq!(f.resolve(&scope, &[10, 900]), gs(&[10, 11]));
-        assert_eq!(f.resolve(&scope, &[910, 900]), gs(&[10, 11]));
-    }
-
-    /// Outer master 10 holds nested instance 11 of 20, which holds instance 21 of 30; 40 is a swap target.
-    fn nested(swaps_on_11: &[(&[u32], u32)]) -> Fixture {
-        let mut f = Fixture::default();
-        f.add(10, 1, "SYMBOL", vec![]);
-        let mut extra = key(901);
-        extra.push(symbol_data(20, swaps_on_11));
-        f.add(11, 10, "INSTANCE", extra);
-        f.add(20, 1, "SYMBOL", vec![]);
-        let mut extra = key(902);
-        extra.push(symbol_data(30, &[]));
-        f.add(21, 20, "INSTANCE", extra);
-        for (root, leaf) in [(30, 31), (40, 41), (45, 46)] {
-            f.add(root, 1, "SYMBOL", vec![]);
-            f.add(leaf, root, "TEXT", key(900));
-        }
-        f
-    }
-
-    #[test]
-    fn nested_instances_enter_their_own_master() {
-        let mut f = nested(&[]);
-        let scope = f.instance(50, 1, symbol_data(10, &[]));
-        assert_eq!(f.resolve(&scope, &[901, 902, 900]), gs(&[11, 21, 31]));
-        assert_eq!(f.resolve(&scope, &[11, 902, 900]), gs(&[11, 21, 31]));
-        // The inner key is not visible from the outer master.
-        assert_eq!(f.resolve(&scope, &[900]), gs(&[900]));
-    }
-
-    #[test]
-    fn swapped_nested_instance_resolves_in_the_swapped_master() {
-        let mut f = nested(&[]);
-        let by_key = f.instance(50, 1, symbol_data(10, &[(&[901, 902], 40)]));
-        assert_eq!(f.resolve(&by_key, &[901, 902, 900]), gs(&[11, 21, 41]));
-        assert_eq!(f.resolve(&by_key, &[11, 21, 900]), gs(&[11, 21, 41]));
-
-        let mut f = nested(&[(&[902], 40)]);
-        let plain = f.instance(50, 1, symbol_data(10, &[]));
-        assert_eq!(f.resolve(&plain, &[901, 902, 900]), gs(&[11, 21, 41]));
-        let outer = f.instance(51, 1, symbol_data(10, &[(&[11, 21], 45)]));
-        assert_eq!(f.resolve(&outer, &[901, 902, 900]), gs(&[11, 21, 46]));
-    }
-
-    #[test]
-    fn swap_row_may_depend_on_a_shorter_swap_row() {
-        let mut f = nested(&[]);
-        f.add(60, 1, "SYMBOL", vec![]);
-        let mut extra = key(903);
-        extra.push(symbol_data(30, &[]));
-        f.add(61, 60, "INSTANCE", extra);
-        let swaps: [(&[u32], u32); 2] = [(&[901, 903], 40), (&[901], 60)];
-        let scope = f.instance(50, 1, symbol_data(10, &swaps));
-        assert_eq!(f.resolve(&scope, &[901, 903, 900]), gs(&[11, 61, 41]));
-    }
-
-    #[test]
-    fn segment_outside_the_master_falls_back_to_the_document() {
-        let mut f = Fixture::default();
-        f.add(10, 1, "SYMBOL", vec![]);
-        f.add(70, 1, "FRAME", vec![]);
-        let scope = f.instance(50, 1, symbol_data(10, &[]));
-        let ids = f.index.resolve_path(&scope.0, &gs(&[70]), &f.ids);
-        assert_eq!(ids, [NodeId::new("n70")]);
-        assert!(f.finish(&mut PreservedFigData::default()).is_empty());
-    }
-
-    #[test]
-    fn only_resolve_path_counts_unresolved_segments() {
-        let mut f = Fixture::default();
-        f.add(10, 1, "SYMBOL", vec![]);
-        let scope = f.instance(50, 1, symbol_data(10, &[]));
-        assert_eq!(f.resolve(&scope, &[800]), gs(&[800]));
-        for path in [&[800_u32][..], &[801, 802]] {
-            let ids = f.index.resolve_path(&scope.0, &gs(path), &f.ids);
-            assert_eq!(ids[0], NodeId::new(g(path[0]).to_string()));
-        }
-        let mut preserved = PreservedFigData::default();
-        let texts = &mut preserved.derived_symbol_text;
-        texts.insert("1:50/1:803".to_owned(), glyph_text(1));
-
-        let out = f.finish(&mut preserved);
-        assert_eq!(count(&out, "UnresolvedOverridePath"), 4);
-        let samples = &out.entries()["UnresolvedOverridePath"].sample_node_ids;
-        assert_eq!(samples, &["n50"]);
-        assert!(preserved.derived_symbol_text.contains_key("1:50/1:803"));
-    }
-
-    #[test]
-    fn repeated_key_in_one_master_uses_the_lowest_guid_and_is_reported() {
-        let mut f = Fixture::default();
-        f.add(10, 1, "SYMBOL", vec![]);
-        f.add(12, 10, "TEXT", key(900));
-        f.add(11, 10, "TEXT", key(900));
-        let scope = f.instance(50, 1, symbol_data(10, &[]));
-        let ids = f.index.resolve_path(&scope.0, &gs(&[900]), &f.ids);
-        assert_eq!(ids, [NodeId::new("n11")]);
-        let out = f.finish(&mut PreservedFigData::default());
-        assert_eq!(count(&out, "AmbiguousOverrideKey"), 1);
-    }
-
-    #[test]
-    fn derived_text_moves_to_the_real_node_path() {
-        let mut f = nested(&[]);
-        f.instance(50, 1, symbol_data(10, &[(&[901, 902], 40)]));
-        let mut preserved = PreservedFigData::default();
-        let texts = &mut preserved.derived_symbol_text;
-        texts.insert("1:50/1:901/1:902/1:900".to_owned(), glyph_text(7));
-
-        let mut res = f.budget.try_reserve(10_000).expect("reservation");
-        let out = f
-            .index
-            .finish(&mut preserved, &f.ids, &f.budget, &mut res)
-            .expect("finish");
-        assert!(out.is_empty());
-        let texts = &preserved.derived_symbol_text;
-        assert_eq!(texts.len(), 1);
-        assert_eq!(texts["1:50/1:11/1:21/1:41"], glyph_text(7));
-    }
-
-    #[test]
-    fn derived_text_never_overwrites_an_existing_path() {
-        let mut f = Fixture::default();
-        f.add(10, 1, "SYMBOL", vec![]);
-        f.add(11, 10, "TEXT", key(900));
-        f.instance(50, 1, symbol_data(10, &[]));
-        let mut preserved = PreservedFigData::default();
-        let texts = &mut preserved.derived_symbol_text;
-        texts.insert("1:50/1:11".to_owned(), glyph_text(1));
-        texts.insert("1:50/1:900".to_owned(), glyph_text(2));
-
-        let out = f.finish(&mut preserved);
-        assert_eq!(count(&out, "DuplicateDerivedTextPath"), 1);
-        let texts = &preserved.derived_symbol_text;
-        assert_eq!(texts.len(), 1);
-        assert_eq!(texts["1:50/1:11"], glyph_text(1));
-    }
-
-    #[test]
-    fn cyclic_parents_and_masters_terminate() {
-        let mut f = Fixture::default();
-        f.add(10, 11, "FRAME", vec![]);
-        f.add(11, 10, "FRAME", key(900));
-        f.add(20, 1, "SYMBOL", vec![]);
-        let mut extra = key(901);
-        extra.push(symbol_data(20, &[(&[901, 901], 20)]));
-        f.add(21, 20, "INSTANCE", extra);
-        let in_cycle = f.instance(50, 1, symbol_data(12, &[]));
-        assert_eq!(f.resolve(&in_cycle, &[900]), gs(&[900]));
-        let recursive = f.instance(51, 1, symbol_data(20, &[]));
-        let resolved = f.resolve(&recursive, &[901; 200]);
-        assert_eq!(resolved[..60], gs(&[21; 60]));
-        assert_eq!(resolved.len(), 200);
-    }
-
-    #[test]
-    fn wire_path_and_stack_modes_read_recorded_facts() {
-        let mut f = Fixture::default();
-        let mode = |m: &str| ("stackMode", KiwiValue::enum_named(m));
-        f.add(10, 1, "SYMBOL", vec![mode("HORIZONTAL")]);
-        let mut extra = key(900);
-        extra.push(mode("NONE"));
-        f.add(11, 10, "FRAME", extra);
-        let unset = WireGuid::new(u32::MAX, u32::MAX);
-        f.add(12, 10, "FRAME", vec![("overrideKey", guid_to_kiwi(unset))]);
-
-        assert_eq!(f.index.wire_path(&gs(&[11, 12, 99])), gs(&[900, 12, 99]));
-        let modes = f.index.stack_modes(g(11));
-        assert_eq!(modes, (Some("NONE"), Some("HORIZONTAL")));
-        assert_eq!(f.index.stack_modes(g(10)), (Some("HORIZONTAL"), None));
-        assert_eq!(f.index.stack_modes(g(99)), (None, None));
-    }
-
-    #[test]
-    fn instance_parent_reports_no_stack_mode_but_keeps_its_own() {
-        let mut f = Fixture::default();
-        let mode = |m: &str| ("stackMode", KiwiValue::enum_named(m));
-        f.add(50, 1, "INSTANCE", vec![mode("VERTICAL")]);
-        f.add(51, 50, "FRAME", vec![mode("GRID")]);
-        assert_eq!(f.index.stack_modes(g(51)), (Some("GRID"), None));
-        assert_eq!(f.index.stack_modes(g(50)), (Some("VERTICAL"), None));
-    }
-
-    #[test]
-    fn non_finite_sizes_are_reported_once_per_field() {
-        let mut f = Fixture::default();
-        f.add(10, 1, "FRAME", vec![("size", vector_to_kiwi(5.0, 6.0))]);
-        let broken = Transform2D {
-            m02: f32::NAN,
-            ..Transform2D::identity()
-        };
-        let extra = vec![
-            ("size", vector_to_kiwi(f32::NAN, f32::INFINITY)),
-            ("borderTopWeight", KiwiValue::Float(f32::NAN)),
-            ("transform", matrix_to_kiwi(broken)),
-        ];
-        f.add(11, 1, "FRAME", extra);
-        let out = f.finish(&mut PreservedFigData::default());
-        assert_eq!(count(&out, "NonFiniteSizeSanitized"), 3);
-        let samples = &out.entries()["NonFiniteSizeSanitized"].sample_node_ids;
-        assert_eq!(samples, &["n11"]);
-    }
-}
+mod tests;

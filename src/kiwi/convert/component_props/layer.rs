@@ -77,6 +77,7 @@ pub(super) fn layer_from_row(
         spacing: stated(spacing_from_row(row, mode)),
         sizing: stated(sizing_from_row(row, sizing_mode, mode_from_wire(parent))),
         font: stated(font_from_row(row)),
+        visual: None,
     };
     (!layer.is_empty()).then_some(layer)
 }
@@ -300,6 +301,9 @@ fn row_fields(
     layer: &LayerOverride,
     target: &LayerTarget,
 ) -> Result<BTreeMap<String, K>, &'static str> {
+    if layer.visual.is_some() {
+        return Err("its visual fields come from a render-only import, which cannot be exported");
+    }
     if layer.float_values().any(|v| !v.is_finite()) {
         return Err("a value is not finite");
     }
@@ -708,6 +712,18 @@ mod tests {
             ..LayerOverride::default()
         };
         assert!(row_fields(&nan, &free).is_err());
+    }
+
+    #[test]
+    fn visual_fields_refuse_export() {
+        let layer = LayerOverride {
+            stroke_weight: Some(2.0),
+            visual: Some(Box::default()),
+            ..LayerOverride::default()
+        };
+        let schema = try_default_fig_schema().unwrap();
+        let error = layer_to_row_fields(&layer, "card/label", schema).unwrap_err();
+        assert!(error.to_string().contains("render-only"), "{error}");
     }
 
     #[test]

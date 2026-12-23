@@ -570,13 +570,14 @@ pub(super) fn merge_raw_component_prop_assignments(
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
 
     use super::super::absent_refs::AbsentRefs;
     use super::super::component_props::import_native_instance_overrides;
+    use super::super::import_pass::ImportPurpose;
     use super::super::override_paths::OverridePathIndex;
     use super::*;
-    use crate::ir::{InstanceOverride, LayerOverride};
+    use crate::ir::{ImportDiagnostics, InstanceOverride, LayerOverride};
     use crate::kiwi::schema_table::{
         decode_message_exact, encode_message_strict, try_default_fig_schema,
     };
@@ -615,6 +616,8 @@ mod tests {
         let ids = BTreeMap::from([(CARD, "card".into()), (LABEL, "label".into())]);
         let no = NoMaps::default();
         let absent_refs = AbsentRefs::inactive();
+        let style_paints = BTreeMap::new();
+        let diagnostics = RefCell::new(ImportDiagnostics::default());
         let ctx = NodeProjectionCtx {
             schema: try_default_fig_schema().unwrap(),
             guid_to_node_id: &ids,
@@ -631,6 +634,9 @@ mod tests {
             cumulative_prop_entries: Cell::new(0),
             override_paths: &index,
             absent_refs: &absent_refs,
+            purpose: ImportPurpose::Editable,
+            style_paints: &style_paints,
+            diagnostics: &diagnostics,
         };
         test(&ctx, &budget);
     }

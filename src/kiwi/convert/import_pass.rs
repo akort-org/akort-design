@@ -1,10 +1,11 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::error::DesignResult;
+use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    AkDesignDocument, AssetStore, ColorRgba, DocumentColorProfile, NodeId, NodeRecord, PageMeta,
-    PreservedFigData, SharedPreservedFigData, SourceId, WireByteRange, WireGuid, WireNodeSlice,
+    AkDesignDocument, AssetStore, ColorRgba, DocumentColorProfile, ImportDiagnostics, NodeId,
+    NodeRecord, PageMeta, PreservedFigData, RenderFacts, SharedPreservedFigData, SourceId,
+    WireByteRange, WireGuid, WireNodeSlice,
 };
 use crate::kiwi::render_scan::{RenderScope, ScopedMessage};
 use crate::kiwi::schema_table::KiwiValue;
@@ -27,6 +28,7 @@ use super::internal_components::{HiddenAliases, SceneCandidates, ScenePlan, Scen
 use super::layout::extract_grid_track_guids;
 use super::node_import::{NodeProjectionCtx, project_node_record_from_nc};
 use super::override_paths::OverridePathIndex;
+use super::render_facts;
 use super::scene_headers::{NodeDecoder, RecordSource};
 use super::utf::{
     color_from_kiwi, disambiguate_source_id, guid_from_kiwi, plugin_data_from_nc, read_akort_plugin,
@@ -469,6 +471,17 @@ pub(super) fn import_fig_inner(
 
     // Pass 5: build NodeRecords for all non-canvas scene nodes one slice at a time.
     let absent_refs = AbsentRefs::new(purpose, file.as_ref().map(|file| &file.pruned_guids));
+    let mut style_paints_res = budget.try_reserve(0)?;
+    let style_paints = match purpose {
+        ImportPurpose::Editable => BTreeMap::new(),
+        ImportPurpose::RenderOnly => render_facts::style_paints(
+            &doc.styles,
+            &resources.names.styles,
+            budget,
+            &mut style_paints_res,
+        )?,
+    };
+    let projection_diagnostics = RefCell::new(ImportDiagnostics::default());
     let proj_ctx = NodeProjectionCtx {
         schema: &schema,
         guid_to_node_id: &guid_to_node_id,
@@ -485,6 +498,9 @@ pub(super) fn import_fig_inner(
         cumulative_prop_entries: Cell::new(prop_def_entries_seen),
         override_paths: &override_paths,
         absent_refs: &absent_refs,
+        purpose,
+        style_paints: &style_paints,
+        diagnostics: &projection_diagnostics,
     };
     let blob_slices = wire_store.blob_slices.as_slice();
     let blob_lookup = match &wire_store.render_only {
@@ -499,6 +515,8 @@ pub(super) fn import_fig_inner(
     };
     let mut reread_records: Vec<WireByteRange> = Vec::new();
     let mut reread_res = budget.try_reserve(0)?;
+    let mut facts = RenderFacts::default();
+    let mut facts_res = budget.try_reserve(0)?;
 
     for (guid, slice) in scene_node_slices {
         let Some(node_id) = guid_to_node_id.get(&guid).cloned() else {
@@ -543,6 +561,9 @@ pub(super) fn import_fig_inner(
             budget,
             &mut preserved_reservation,
         )?;
+        if purpose == ImportPurpose::RenderOnly {
+            render_facts::capture(&nc, guid, &mut facts, budget, &mut facts_res)?;
+        }
         if let Some(resolved_sid) = guid_to_source_id.get(&guid) {
             record.source_id = resolved_sid.clone();
         }
@@ -564,6 +585,7 @@ pub(super) fn import_fig_inner(
         )?;
     }
     drop(scene_slices_res);
+    drop((style_paints, style_paints_res));
     drop((preserved_prop_defs, prop_defs_res));
     let asset_diagnostics = decoder.into_asset_diagnostics();
     drop(schema);
@@ -571,6 +593,7 @@ pub(super) fn import_fig_inner(
 
     let mut import_diagnostics = override_paths.finish(
         &mut preserved,
+        &mut facts,
         &guid_to_node_id,
         budget,
         &mut preserved_reservation,
@@ -578,6 +601,7 @@ pub(super) fn import_fig_inner(
     import_diagnostics.merge(resources.into_diagnostics());
     import_diagnostics.merge(asset_diagnostics);
     import_diagnostics.merge(absent_refs.into_diagnostics());
+    import_diagnostics.merge(projection_diagnostics.into_inner());
     preserved.asset_wire_to_sha256 = asset_wire_to_sha256;
     if let Some(target) = file
         .as_ref()
@@ -594,6 +618,10 @@ pub(super) fn import_fig_inner(
     container_reservation.resize(preserved.schema_blob.len())?;
     if purpose == ImportPurpose::RenderOnly {
         ScopedMessage::retain_records(&mut wire_store, reread_records, &mut wire_store_res)?;
+        let message = wire_store.render_only.as_mut().ok_or_else(|| {
+            DesignError::Internal("a render-only import has no message for its facts".to_owned())
+        })?;
+        message.attach_render_facts(facts, facts_res, &mut wire_store_res)?;
     }
     drop(reread_res);
     preserved.wire_store = wire_store;

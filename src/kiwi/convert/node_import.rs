@@ -1,11 +1,11 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    BlendMode, BooleanOp, Constraints, Effect, EllipseArc, InstanceOverride, MaskKind, NodeId,
-    NodeKind, NodeRecord, OverrideValue, Paint, PaintKind, SourceId, Stroke, StrokeWeights,
-    VariableBindings, VectorData, WireGuid,
+    BlendMode, BooleanOp, Constraints, Effect, EllipseArc, ImportDiagnostics, InstanceOverride,
+    MaskKind, NodeId, NodeKind, NodeRecord, OverrideValue, Paint, PaintKind, SourceId, Stroke,
+    StrokeWeights, VariableBindings, VectorData, WireGuid,
 };
 use crate::kiwi::schema_table::{KiwiSchema, KiwiValue};
 use crate::kiwi::wire::reserve_additional;
@@ -23,10 +23,11 @@ use super::geometry::{
     corner_radii_from_kiwi, decode_commands_blob_with_budget,
     decode_vector_network_blob_into_reservation, decompose_wire_transform,
 };
+use super::import_pass::ImportPurpose;
 use super::layout::{constraint_from_wire, import_node_layout_and_grid};
 use super::override_paths::OverridePathIndex;
 use super::paints::{effect_from_kiwi, paint_from_kiwi, resolve_imported_image_hash};
-use super::text::text_data_from_nc;
+use super::text::text_data_from_nc_with_styles;
 use super::utf::{
     blend_mode_from_wire, guid_from_kiwi, is_unset_guid, matrix_from_kiwi, plugin_data_from_nc,
     read_akort_plugin, stroke_align_from_wire, stroke_cap_from_wire, stroke_join_from_wire,
@@ -54,6 +55,10 @@ pub(super) struct NodeProjectionCtx<'a> {
     pub(super) cumulative_prop_entries: Cell<usize>,
     pub(super) override_paths: &'a OverridePathIndex,
     pub(super) absent_refs: &'a AbsentRefs<'a>,
+    pub(super) purpose: ImportPurpose,
+    /// Paints of the shared paint styles by style GUID; empty unless `purpose` is render-only.
+    pub(super) style_paints: &'a BTreeMap<WireGuid, Vec<Paint>>,
+    pub(super) diagnostics: &'a RefCell<ImportDiagnostics>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -239,11 +244,12 @@ pub(super) fn project_node_record_from_nc(
 
     let text =
         if matches!(kind, NodeKind::Text | NodeKind::TextPath) || nc.field("textData").is_some() {
-            Some(text_data_from_nc(
+            Some(text_data_from_nc_with_styles(
                 nc,
                 ctx.schema,
                 ctx.var_guid_to_token,
                 ctx.wire_to_sha256,
+                Some(ctx.style_paints),
             ))
         } else {
             None

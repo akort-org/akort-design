@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -377,6 +377,7 @@ pub(crate) fn resolve_doc_pages(
         instances,
         layout: BTreeMap::new(),
         world_transforms: BTreeMap::new(),
+        stored_geometry: BTreeSet::new(),
         diagnostics: Vec::new(),
     };
     let engine = TaffyLayoutEngine;

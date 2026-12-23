@@ -270,6 +270,7 @@ fn full_layer_override_has_fixed_attribute_order() {
             line_height: Some(LineHeight::Pixels(20.0)),
             letter_spacing: Some(LetterSpacing::Percent(2.0)),
         }),
+        visual: None,
     };
     assert_layer_line(
         layer,

@@ -855,6 +855,7 @@ mod tests {
                     glyph_blobs: vec![1],
                     raw_kiwi_bytes: vec![9; 2_000],
                     truncation_start_index: Some(3),
+                    is_blank_layout: false,
                 },
             ),
             derived_symbol_text: one(text("1:1/2:2"), DerivedSymbolText::default()),

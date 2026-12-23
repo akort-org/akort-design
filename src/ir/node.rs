@@ -38,6 +38,16 @@ pub enum NodeKind {
     TextPath,
 }
 
+impl NodeKind {
+    /// Whether one path outlines the node; the other kinds need several shapes or have no outline.
+    pub(crate) const fn has_single_outline(self) -> bool {
+        !matches!(
+            self,
+            Self::Group | Self::BooleanOperation | Self::Text | Self::TextPath | Self::Icon
+        )
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Transform2D {
     pub m00: f32,

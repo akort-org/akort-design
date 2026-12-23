@@ -35,11 +35,11 @@ impl<'a> SvgExportContext<'a> {
         let id = self.alloc_id("mask");
         let mut inner = BudgetedStringBuf::new(self.budget)?;
         let mask_type = match mask_kind {
-            MaskKind::Vector if mask_node.kind == NodeKind::Group => {
+            MaskKind::Vector if !mask_node.kind.has_single_outline() => {
                 let has_outline =
                     match resolve_occurrence(self.doc, self.resolved, mask_occ, mask_src) {
-                        Some(group) => self.emit_mask_outline(
-                            &group,
+                        Some(mask) => self.emit_mask_outline(
+                            &mask,
                             parent_origin,
                             parent_world_ts,
                             crop_shift,
@@ -760,13 +760,12 @@ mod tests {
         }
     }
 
-    /// Alpha at `points` of a red square behind an outline mask on a group, the SVG, and the codes of both.
-    fn masked_by_group(
-        children: &[&str],
+    /// Alpha at `points` of a red square behind the outline mask `mask`, the SVG, and the codes of both.
+    fn masked_by(
+        mut mask: NodeRecord,
         outlines: Vec<NodeRecord>,
         points: &[(usize, usize)],
     ) -> (Vec<u8>, String, [Vec<String>; 2]) {
-        let mut mask = node("mask", NodeKind::Group, [0.0, 0.0, 40.0, 40.0], children);
         (mask.is_mask, mask.mask_kind) = (true, Some(MaskKind::Vector));
         let mut content = node("red", NodeKind::Rectangle, [0.0, 0.0, 40.0, 40.0], &[]);
         content.fills = vec![Paint {
@@ -823,8 +822,8 @@ mod tests {
         hidden.visible = false;
         let points = [(8, 20), (0, 0), (20, 20), (32, 8), (24, 0), (32, 30)];
         let children = ["round", "inner", "hidden"];
-        let (alphas, svg, codes) =
-            masked_by_group(&children, vec![round, inner, dot, hidden], &points);
+        let mask = node("mask", NodeKind::Group, [0.0, 0.0, 40.0, 40.0], &children);
+        let (alphas, svg, codes) = masked_by(mask, vec![round, inner, dot, hidden], &points);
         assert_eq!(alphas, [255, 0, 0, 255, 0, 0]);
         assert!(
             svg.contains(r#"rx="8""#) && svg.contains("<ellipse"),
@@ -836,10 +835,47 @@ mod tests {
     #[test]
     fn a_group_outline_mask_without_outlines_hides_its_content_and_says_so() {
         let text = node("text", NodeKind::Text, [0.0, 0.0, 40.0, 40.0], &[]);
-        let (alphas, _, codes) = masked_by_group(&["text"], vec![text], &[(20, 20)]);
+        let mask = node("mask", NodeKind::Group, [0.0, 0.0, 40.0, 40.0], &["text"]);
+        let (alphas, _, codes) = masked_by(mask, vec![text], &[(20, 20)]);
         assert_eq!(alphas, [0]);
         for codes in codes {
             assert_eq!(codes, [MISSING_MASK_OUTLINE.0, EMPTY_OUTLINE_MASK.0]);
+        }
+    }
+
+    #[test]
+    fn a_subtract_outline_mask_keeps_the_ring_and_drops_the_hole() {
+        let mut mask = node(
+            "mask",
+            NodeKind::BooleanOperation,
+            [4.0, 4.0, 32.0, 32.0],
+            &["outer", "hole"],
+        );
+        mask.boolean_op = Some(BooleanOp::Subtract);
+        let outer = node("outer", NodeKind::Ellipse, [0.0, 0.0, 32.0, 32.0], &[]);
+        let hole = node("hole", NodeKind::Ellipse, [8.0, 8.0, 16.0, 16.0], &[]);
+        let points = [(8, 20), (32, 20), (20, 8), (20, 20), (5, 5), (1, 20)];
+        let (alphas, svg, codes) = masked_by(mask, vec![outer, hole], &points);
+        assert_eq!(alphas, [255, 255, 255, 0, 0, 0]);
+
+        let tree = usvg::Tree::from_str(&svg, &usvg::Options::default()).unwrap();
+        let mut pixmap = tiny_skia::Pixmap::new(40, 40).unwrap();
+        let identity = tiny_skia::Transform::identity();
+        resvg::render(&tree, identity, &mut pixmap.as_mut());
+        let shown = points.map(|(x, y)| pixmap.pixels()[y * 40 + x].alpha() > 127);
+        assert_eq!(shown, [true, true, true, false, false, false], "{svg}");
+        assert_eq!(codes, [Vec::<String>::new(), Vec::new()]);
+    }
+
+    #[test]
+    fn outline_masks_on_kinds_without_an_outline_say_so() {
+        for kind in [NodeKind::Text, NodeKind::TextPath, NodeKind::Icon] {
+            let mask = node("mask", kind, [0.0, 0.0, 40.0, 40.0], &[]);
+            let (alphas, _, codes) = masked_by(mask, Vec::new(), &[(20, 20)]);
+            assert_eq!(alphas, [0], "{kind:?}");
+            for codes in codes {
+                assert_eq!(codes, [MISSING_MASK_OUTLINE.0, EMPTY_OUTLINE_MASK.0]);
+            }
         }
     }
 }

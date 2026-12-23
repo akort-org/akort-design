@@ -52,6 +52,9 @@ pub struct DerivedTextData {
     pub raw_kiwi_bytes: Vec<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub truncation_start_index: Option<u32>,
+    /// Figma laid this text out and it has no ink, so nothing is drawn or shaped.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_blank_layout: bool,
 }
 
 impl DerivedTextData {

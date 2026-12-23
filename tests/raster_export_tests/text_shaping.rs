@@ -107,6 +107,7 @@ fn text_path_renders_preserved_glyph_outlines_without_fallback() {
             glyph_blobs: vec![0],
             raw_kiwi_bytes: Vec::new(),
             truncation_start_index: None,
+            is_blank_layout: false,
         },
     );
 
@@ -372,6 +373,7 @@ fn f56_invalidated_text_path_skips_stale_glyphs_and_emits_fallback_diagnostic() 
             glyph_blobs: vec![0],
             raw_kiwi_bytes: Vec::new(),
             truncation_start_index: None,
+            is_blank_layout: false,
         },
     );
 

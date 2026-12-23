@@ -307,6 +307,8 @@ pub(super) struct SavedGlyphs<'a> {
     pub(super) glyph_blobs: &'a [u32],
     pub(super) truncation_start_index: Option<u32>,
     pub(super) decorations: Option<&'a [DecorationRect]>,
+    /// Figma laid the text out and drew nothing, so having no glyphs is complete.
+    pub(super) is_blank_layout: bool,
 }
 
 impl<'a> SavedGlyphs<'a> {
@@ -314,6 +316,7 @@ impl<'a> SavedGlyphs<'a> {
         Self {
             glyphs: &text.glyphs,
             truncation_start_index: text.truncation_start_index,
+            is_blank_layout: text.is_blank_layout,
             ..Self::default()
         }
     }
@@ -324,11 +327,13 @@ impl<'a> SavedGlyphs<'a> {
             glyph_blobs: &text.glyph_blobs,
             truncation_start_index: text.truncation_start_index,
             decorations: None,
+            is_blank_layout: text.is_blank_layout,
         }
     }
 
-    fn is_empty(&self) -> bool {
-        self.glyphs.is_empty() && self.glyph_blobs.is_empty()
+    /// Whether nothing is known about what the text draws.
+    fn is_unknown(&self) -> bool {
+        self.glyphs.is_empty() && self.glyph_blobs.is_empty() && !self.is_blank_layout
     }
 }
 
@@ -413,7 +418,7 @@ fn matching_glyphs<'a>(
         let symbol = preserved
             .lookup_derived_symbol_text(doc, draw.occ_id, invalidated)
             .filter(|dt| {
-                !dt.glyphs.is_empty()
+                (!dt.glyphs.is_empty() || dt.is_blank_layout)
                     && dt.effective_layout_size().is_none_or(|(ew, eh)| {
                         (ew - draw.w).abs() <= 1.5 && (eh - draw.h).abs() <= 1.5
                     })
@@ -431,7 +436,7 @@ fn matching_glyphs<'a>(
             && size.size_y > 0.0
             && ((size.size_x - draw.w).abs() > 1.0 || (size.size_y - draw.h).abs() > 1.0)
     });
-    let usable = !saved.is_empty()
+    let usable = !saved.is_unknown()
         && !resized
         && preserved_text_matches_baseline(doc, draw.source_id, draw.node, saved.glyphs);
     usable.then_some(saved)
@@ -454,7 +459,7 @@ pub(super) fn record_preserved_glyphs(
     let Some(saved) = saved else {
         return Ok(false);
     };
-    if saved.is_empty() {
+    if saved.is_unknown() {
         return Ok(false);
     }
     let SavedGlyphs {
@@ -462,6 +467,7 @@ pub(super) fn record_preserved_glyphs(
         glyph_blobs,
         truncation_start_index,
         decorations: stored_decorations,
+        is_blank_layout: _,
     } = saved;
     let needs_styled_glyphs =
         stored_decorations.is_some_and(|rects| rects.iter().any(|rect| rect.style_id != 0));
@@ -791,6 +797,22 @@ mod tests {
             assert!(has_code(&broken, "PreservedGlyphDecodeFallback"));
             assert_eq!(has_code(&broken, "StoredGlyphsNotUsed"), uses_stored);
         }
+    }
+
+    #[test]
+    fn a_blank_layout_draws_nothing_and_is_never_shaped_again() {
+        let empty = |is_blank_layout| DerivedTextData {
+            is_blank_layout,
+            ..DerivedTextData::default()
+        };
+        for uses_stored in [true, false] {
+            let blank = record(empty(true), uses_stored);
+            assert!(blank.commands.is_empty(), "{:?}", blank.commands);
+            assert!(blank.diagnostics.is_empty(), "{:?}", blank.diagnostics);
+        }
+        let unknown = record(empty(false), true);
+        assert!(!glyph_xs(&unknown).is_empty(), "the dots are shaped again");
+        assert!(has_code(&unknown, "StoredGlyphsNotUsed"));
     }
 
     #[test]

@@ -292,7 +292,7 @@ impl<'a> LayoutContext<'a> {
 
         if !preserved.derived_symbol_text.is_empty()
             && let Some(sym_dt) = preserved.lookup_derived_symbol_text(doc, occ_id, invalidated)
-            && !sym_dt.glyphs.is_empty()
+            && (!sym_dt.glyphs.is_empty() || sym_dt.is_blank_layout)
             && let Some((w, h)) = sym_dt.effective_layout_size()
             && symbol_text_layout_preserved(doc, resolved, occ_id, actual_text)
         {
@@ -326,7 +326,7 @@ impl<'a> LayoutContext<'a> {
             .or_else(|| preserved.source_to_wire.get(source_id).copied())
             .or_else(|| preserved.source_to_wire.get(&node.id).copied())?;
         let dt = preserved.derived_text.get(&guid)?;
-        if dt.glyphs.is_empty() {
+        if dt.glyphs.is_empty() && !dt.is_blank_layout {
             return None;
         }
 

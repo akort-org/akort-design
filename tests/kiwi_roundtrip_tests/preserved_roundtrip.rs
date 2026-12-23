@@ -564,6 +564,7 @@ fn compact_wire_store_raw_field_derived_text_and_extra_blobs_roundtrip() {
             glyph_blobs: vec![0],
             raw_kiwi_bytes: dt_bytes,
             truncation_start_index: None,
+            is_blank_layout: false,
         },
     );
     preserved.extra_blobs.insert(

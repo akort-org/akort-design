@@ -433,12 +433,13 @@ impl CpuTinySkiaBackend<'_> {
             }
             _ => 0,
         };
-        let minified_scratch = if is_minified {
+        let has_image = asset_hash.is_some_and(|hash| self.decoded_images.contains_key(hash));
+        let taps_scratch = if has_image {
             canvas_pixels.saturating_mul(4)
         } else {
             0
         };
-        let paint_scratch = paint_scratch.saturating_add(minified_scratch);
+        let paint_scratch = paint_scratch.saturating_add(taps_scratch);
         let blend_scratch = blend_scratch_bytes(blend_mode, target);
         self.make_room(paint_scratch.saturating_add(blend_scratch), asset_hash);
 
@@ -459,12 +460,14 @@ impl CpuTinySkiaBackend<'_> {
             rows: geom.rows,
             budget: &self.budget,
         };
+        // Figma reads paint images with nearest taps at every scale.
+        let uses_four_taps = true;
         paint::paint_fill(
             &mut fill_target,
             &ir_paint,
             node_id,
             img_ref,
-            is_minified,
+            uses_four_taps,
             &mut self.diagnostics,
         )
     }
@@ -560,14 +563,14 @@ impl CpuTinySkiaBackend<'_> {
             rows: None,
             budget: &self.budget,
         };
-        // Both backends filter inline images bilinearly at every scale.
-        let is_minified = false;
+        // Only paint images use the taps; inline images keep one filtered sample per pixel.
+        let uses_four_taps = false;
         paint::paint_fill(
             &mut fill_target,
             &ir_paint,
             "",
             Some(&pixmap),
-            is_minified,
+            uses_four_taps,
             &mut self.diagnostics,
         )
     }

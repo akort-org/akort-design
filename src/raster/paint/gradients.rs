@@ -260,7 +260,7 @@ impl PaintKind {
         Some(canvas.pre_concat(self.image_to_node(node_size, image_size)?))
     }
 
-    /// Whether an image of `image_size` is drawn so small that `paint_fill` has to average it.
+    /// Whether an image of `image_size` is drawn below its own size, where a missing thumbnail is reported; does not affect sampling.
     pub(crate) fn is_minified(
         &self,
         node_size: [f32; 2],
@@ -327,7 +327,7 @@ fn build_image_shader<'a>(
     ))
 }
 
-/// Where a minified image is read within each canvas pixel.
+/// Where a paint image is read within each canvas pixel.
 const MINIFIED_TAPS: [(f64, f64); 4] = [
     (0.375, 0.125),
     (0.875, 0.375),
@@ -374,7 +374,7 @@ fn sample_minified(
     }
 }
 
-/// Fills with an image drawn below its own size, sampled as Figma does.
+/// Fills with an image sampled as Figma does at every scale: nearest taps, averaged per canvas pixel.
 fn fill_with_minified_image(
     target: &mut FillTarget<'_>,
     img: &Pixmap,
@@ -434,10 +434,10 @@ fn fill_with_image(
     img: &Pixmap,
     paint: &Paint,
     opacity: f32,
-    is_minified: bool,
+    uses_four_taps: bool,
 ) -> DesignResult<()> {
     let node_size = [target.node_w, target.node_h];
-    if is_minified {
+    if uses_four_taps {
         let size = pixmap_size(img);
         let Some(ts) = paint
             .kind
@@ -605,13 +605,13 @@ fn paint_procedural_gradient(
     Ok(())
 }
 
-/// `is_minified` reads the image with four taps per canvas pixel instead of one filtered sample.
+/// `uses_four_taps` reads the image with four taps per canvas pixel instead of one filtered sample.
 pub(crate) fn paint_fill(
     target: &mut FillTarget<'_>,
     paint: &Paint,
     node_id: &str,
     decoded_image: Option<&Pixmap>,
-    is_minified: bool,
+    uses_four_taps: bool,
     diagnostics: &mut Vec<CapabilityDiagnostic>,
 ) -> DesignResult<()> {
     if !paint.visible || paint.opacity <= 0.0 {
@@ -707,9 +707,15 @@ pub(crate) fn paint_fill(
                     rows: target.rows,
                     budget: target.budget,
                 };
-                return fill_with_image(&mut sub_target, active_img, paint, opacity, is_minified);
+                return fill_with_image(
+                    &mut sub_target,
+                    active_img,
+                    paint,
+                    opacity,
+                    uses_four_taps,
+                );
             }
-            fill_with_image(target, active_img, paint, opacity, is_minified)
+            fill_with_image(target, active_img, paint, opacity, uses_four_taps)
         }
         PaintKind::Pattern { .. } => {
             diagnostics.push(CapabilityDiagnostic {
@@ -728,7 +734,7 @@ pub(crate) fn paint_fill(
             if poster_hash.is_some()
                 && let Some(poster) = decoded_image
             {
-                fill_with_image(target, poster, paint, opacity, is_minified)?;
+                fill_with_image(target, poster, paint, opacity, uses_four_taps)?;
             }
             Ok(())
         }
@@ -777,7 +783,7 @@ mod tests {
         image_kind(ImageScaleMode::Fill, 1.0, None)
     }
 
-    /// Fills a node that is as large as the canvas, minified, and checks that all memory is given back.
+    /// Fills a node that is as large as the canvas, with four taps, and checks that all memory is given back.
     fn draw(
         img: &Pixmap,
         (width, height): (u32, u32),
@@ -833,6 +839,15 @@ mod tests {
             poster_hash: Some(String::new()),
         };
         assert_eq!(draw_kind(&img, (2, 1), poster), expected);
+    }
+
+    #[test]
+    fn taps_average_across_texel_edges_of_enlarged_images_and_copy_at_own_size() {
+        // At 1.5x the texel edge halves pixel 1: two taps read each side.
+        let img = image(2, 2, |x, _| [x as u8 * 200, 0, 0]);
+        let row = [[0, 0, 0, 255], [100, 0, 0, 255], [200, 0, 0, 255]];
+        assert_eq!(draw_kind(&img, (3, 3), fill()), row.repeat(3));
+        assert_eq!(draw_kind(&img, (2, 2), fill()), [row[0], row[2]].repeat(2));
     }
 
     #[test]

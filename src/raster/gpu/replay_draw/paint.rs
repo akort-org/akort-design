@@ -12,9 +12,8 @@ use crate::raster::cpu::CpuTinySkiaBackend;
 use crate::raster::display_list::{DisplayList, PathData, ResolvedPaint};
 use crate::raster::gpu::images::GpuImage;
 use crate::raster::gpu::pack::{
-    PAINT_FLAG_IMAGE_FILTERS, PAINT_FLAG_MINIFIED, PAINT_FLAG_NEAREST, PAINT_FLAG_REPEAT,
-    PAINT_KIND_ANGULAR, PAINT_KIND_DIAMOND, PAINT_KIND_IMAGE, PAINT_KIND_LINEAR, PAINT_KIND_RADIAL,
-    PaintUniform,
+    PAINT_FLAG_IMAGE_FILTERS, PAINT_FLAG_MINIFIED, PAINT_FLAG_REPEAT, PAINT_KIND_ANGULAR,
+    PAINT_KIND_DIAMOND, PAINT_KIND_IMAGE, PAINT_KIND_LINEAR, PAINT_KIND_RADIAL, PaintUniform,
 };
 use crate::raster::gpu::replay_state::{GpuReplaySession, UploadSlice, internal};
 use crate::raster::transforms::skia_to_transform2d;
@@ -173,11 +172,13 @@ fn resolve_image(
         return Ok(None);
     };
     fill.scaling_factor = image.tile_scale(fill.scaling_factor);
+    let (width, height) = image.size();
+    let reduced = is_reduced(&fill, canvas, node_size, [width as f32, height as f32]);
     let ready = place_image(image, fill, paint);
-    let minified = ready
-        .as_ref()
-        .is_some_and(|ready| ready.uniform.flags & PAINT_FLAG_MINIFIED != 0);
-    if minified && let Some(diagnostic) = unusable {
+    if ready.is_some()
+        && reduced
+        && let Some(diagnostic) = unusable
+    {
         push_diagnostic_dedup_into(session.diagnostics, diagnostic);
     }
     Ok(ready)
@@ -262,23 +263,37 @@ fn singular_values(ts: Transform) -> [f32; 2] {
     [shortest, longest]
 }
 
-/// The CPU samples nearest when it magnifies along every axis or only translates.
+/// The CPU samples inline images nearest when it magnifies along every axis or only translates.
 pub(super) fn samples_nearest(image_to_canvas: Transform) -> bool {
     let ts = image_to_canvas;
     let [shortest, _] = singular_values(ts);
     shortest > 1.000_001 || ts.is_identity() || ts.is_translate()
 }
 
-/// `PAINT_FLAG_NEAREST`, `PAINT_FLAG_MINIFIED` or 0 for bilinear.
-fn sampling_flag(image_to_canvas: Transform) -> u32 {
-    let [shortest, _] = singular_values(image_to_canvas);
-    if samples_nearest(image_to_canvas) {
-        PAINT_FLAG_NEAREST
-    } else if shortest < ImageScaleMode::MINIFIED_BELOW {
-        PAINT_FLAG_MINIFIED
-    } else {
-        0
-    }
+/// Despite its name, the flag applies at every scale: Figma reads 16 nearest texels per output pixel, 4 per pixel of the 2x canvas.
+const fn sampling_flag() -> u32 {
+    PAINT_FLAG_MINIFIED
+}
+
+/// Canvas pixels per texel of a placed image, along its most and its least reduced direction.
+fn drawn_scale(
+    fill: &ImageFill,
+    canvas: Transform,
+    node_size: [f32; 2],
+    image_size: [f32; 2],
+) -> [f32; 2] {
+    let (_, to_local) = image_placement(fill, node_size, image_size);
+    singular_values(canvas.pre_concat(to_local))
+}
+
+/// Whether an image is drawn below its own size, where a missing thumbnail is worth a diagnostic; does not affect sampling.
+fn is_reduced(
+    fill: &ImageFill,
+    canvas: Transform,
+    node_size: [f32; 2],
+    image_size: [f32; 2],
+) -> bool {
+    drawn_scale(fill, canvas, node_size, image_size)[0] < ImageScaleMode::MINIFIED_BELOW
 }
 
 /// Whether an image of `image_size` has at least one texel per canvas pixel in every direction; never for tiles, which are sized in source pixels.
@@ -291,8 +306,7 @@ fn covers_drawn_size(
     if fill.scale_mode == ImageScaleMode::Tile {
         return false;
     }
-    let (_, to_local) = image_placement(fill, node_size, image_size);
-    let [_, longest] = singular_values(canvas.pre_concat(to_local));
+    let [_, longest] = drawn_scale(fill, canvas, node_size, image_size);
     longest <= ImageScaleMode::THUMBNAIL_COVERS_UP_TO
 }
 
@@ -323,7 +337,7 @@ fn place_image(image: Arc<GpuImage>, fill: ImageFill, mut paint: ReadyPaint) -> 
     if fill.scale_mode == ImageScaleMode::Tile {
         uniform.flags |= PAINT_FLAG_REPEAT;
     }
-    uniform.flags |= sampling_flag(to_canvas);
+    uniform.flags |= sampling_flag();
     if let Some(filters) = fill.filters.filter(|f| *f != ImageFilters::default()) {
         uniform.flags |= PAINT_FLAG_IMAGE_FILTERS;
         uniform.filters = filters;
@@ -341,35 +355,38 @@ mod tests {
     use super::*;
     use crate::raster::gpu::shaders::{BLEND_WGSL, PAINT_WGSL};
 
-    #[test]
-    fn only_reduced_images_are_minified() {
-        for (scale, flag) in [
-            ((0.4, 0.4), PAINT_FLAG_MINIFIED),
-            ((0.9, 0.9), PAINT_FLAG_MINIFIED),
-            ((0.9995, 0.9995), 0),
-            ((1.0, 1.0), PAINT_FLAG_NEAREST),
-            ((1.5, 1.5), PAINT_FLAG_NEAREST),
-            ((1.5, 0.5), PAINT_FLAG_MINIFIED),
-            ((1.5, 1.0), 0),
-        ] {
-            let ts = Transform::from_row(scale.0, 0.0, 0.0, scale.1, 0.5, 7.0);
-            assert_eq!(sampling_flag(ts), flag, "{scale:?}");
-        }
-        assert_eq!(sampling_flag(Transform::identity()), PAINT_FLAG_NEAREST);
+    /// [`is_reduced`] for a 100 px image stretched by `scale` on a canvas turned by `angle` degrees.
+    fn reduced(scale: (f32, f32), angle: f32) -> bool {
+        let fill = ImageFill {
+            scale_mode: ImageScaleMode::Crop,
+            ..ImageFill::default()
+        };
+        let node_size = [100.0 * scale.0, 100.0 * scale.1];
+        is_reduced(&fill, Transform::from_rotate(angle), node_size, [100.0; 2])
     }
 
     #[test]
-    fn rotation_does_not_change_the_sampling() {
+    fn every_scale_takes_four_taps_but_only_reduced_images_need_a_thumbnail() {
+        assert_eq!(sampling_flag(), PAINT_FLAG_MINIFIED);
+        for (scale, expected) in [
+            ((0.4, 0.4), true),
+            ((0.9, 0.9), true),
+            ((0.9995, 0.9995), false),
+            ((1.0, 1.0), false),
+            ((1.5, 1.5), false),
+            ((1.5, 0.5), true),
+            ((1.5, 1.0), false),
+        ] {
+            assert_eq!(reduced(scale, 0.0), expected, "{scale:?}");
+        }
+    }
+
+    #[test]
+    fn rotation_does_not_change_whether_an_image_is_reduced() {
         for angle in [30.0, 45.0, 90.0, 200.0] {
-            let flag = |scale| {
-                sampling_flag(
-                    Transform::from_rotate(angle).pre_concat(Transform::from_scale(scale, scale)),
-                )
-            };
-            assert_eq!(flag(0.4), PAINT_FLAG_MINIFIED, "{angle}");
-            assert_eq!(flag(0.9), PAINT_FLAG_MINIFIED, "{angle}");
-            assert_ne!(flag(1.0), PAINT_FLAG_MINIFIED, "{angle}");
-            assert_eq!(flag(1.5), PAINT_FLAG_NEAREST, "{angle}");
+            for (scale, expected) in [(0.4, true), (0.9, true), (1.0, false), (1.5, false)] {
+                assert_eq!(reduced((scale, scale), angle), expected, "{scale} {angle}");
+            }
         }
     }
 

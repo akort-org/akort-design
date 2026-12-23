@@ -27,6 +27,9 @@ use glyphs::{
     record_preserved_glyphs,
 };
 
+/// Reported by the shaper for a run with characters its font lacks.
+const MISSING_GLYPH: &str = "MissingGlyphTofu";
+
 struct TextDraw<'n> {
     occ_id: &'n OccurrenceId,
     source_id: &'n NodeId,
@@ -184,7 +187,12 @@ fn record_live_text(
         Some(cs) => cs.shape_text_with_budget(text, max_w, max_h, &ctx.budget)?,
         None => ctx.shaper.shape_text(text, max_w, max_h)?,
     };
-    ctx.extend_diagnostics_dedup(&shaped.diagnostics, Some(draw.node.id.as_str()))?;
+    let mut diagnostics = shaped.diagnostics.clone();
+    if draw.uses_stored {
+        // `record_shaped_text` reports the glyphs it leaves blank itself.
+        diagnostics.retain(|diag| diag.code != MISSING_GLYPH);
+    }
+    ctx.extend_diagnostics_dedup(&diagnostics, Some(draw.node.id.as_str()))?;
     let _shaped_res = if shaped.budget_guard.is_empty() {
         Some(
             ctx.budget
@@ -206,9 +214,18 @@ fn record_shaped_text(
     let node = draw.node;
     let (doc, resolved) = (ctx.doc, ctx.resolved);
     let paint = resolve_node_text_paint(ctx, node)?;
-    let mut glyphs: Vec<(&PositionedGlyph, f32, PathId)> = Vec::new();
+    // Figma leaves a missing glyph blank; it stays here without a path to end the line of its neighbour.
+    let left_blank = |glyph: &PositionedGlyph| draw.uses_stored && glyph.glyph_id == 0;
+    let mut glyphs: Vec<(&PositionedGlyph, f32, Option<PathId>)> = Vec::new();
 
     for run in &shaped.runs {
+        if run.glyphs.iter().any(left_blank) {
+            let message = format!(
+                "font family '{}' (face '{}') is missing one or more glyphs; they were left blank because the box of this text came from the file",
+                run.font_family, run.face_id
+            );
+            ctx.emit_diag(MISSING_GLYPH, node.id.as_str(), message)?;
+        }
         if run.glyphs.is_empty() || run.font_size <= 0.0 {
             continue;
         }
@@ -227,14 +244,19 @@ fn record_shaped_text(
             }
         };
         for (glyph, outline) in run.glyphs.iter().zip(outlines) {
-            if let Some(outline) = outline {
+            if left_blank(glyph) {
+                glyphs.push((glyph, run.font_size, None));
+            } else if let Some(outline) = outline {
                 let path = ctx.dedup_or_push_glyph_path(outline)?;
-                glyphs.push((glyph, run.font_size, path));
+                glyphs.push((glyph, run.font_size, Some(path)));
             }
         }
     }
 
     for (idx, &(glyph, font_size, path)) in glyphs.iter().enumerate() {
+        let Some(path) = path else {
+            continue;
+        };
         let run_style = text.and_then(|t| run_style_for_cluster(t, glyph.cluster as usize));
         let run_color = text.and_then(|t| run_own_color(doc, resolved, t, run_style));
         let baseline = snap_baseline(glyph.y);
@@ -256,7 +278,7 @@ fn record_shaped_text(
             push_node_space_path(ctx, draw, path, run_color, &paint)?;
         }
     }
-    Ok(!glyphs.is_empty())
+    Ok(glyphs.iter().any(|(_, _, path)| path.is_some()))
 }
 
 fn resolve_node_text_paint(
@@ -817,6 +839,50 @@ mod tests {
             assert_eq!(*paint, ResolvedPaint::Solid(red));
         }
         assert!(codes(&list).is_empty(), "{:?}", codes(&list));
+    }
+
+    #[test]
+    fn a_blank_sublayer_never_shows_the_glyphs_of_its_master() {
+        let text = underlined("ll", 14.0);
+        let node = text_node(&text);
+        let mut doc = stored_doc(&text, two_glyphs(), &[(&[GUID], &[])]);
+        let blank = DerivedSymbolText {
+            is_blank_layout: true,
+            ..DerivedSymbolText::default()
+        };
+        let texts = &mut doc.preserved.as_mut().unwrap().derived_symbol_text;
+        texts.insert(format!("{INSTANCE}/{GUID}"), blank);
+        let view = view_of_instance(&node, &doc);
+        let list = record_node(&doc, &view, &node, "i1/t1");
+        assert!(list.commands.is_empty(), "{:?}", list.commands);
+        assert!(codes(&list).is_empty(), "{:?}", codes(&list));
+    }
+
+    #[test]
+    fn a_missing_glyph_is_left_blank_only_in_a_stored_box() {
+        // No embedded font has U+F33A.
+        let node = text_node(&underlined("A\u{F33A}B", 14.0));
+        let doc = AkDesignDocument::default();
+        let missing = |list: &DisplayList| -> Vec<String> {
+            let found = list.diagnostics.iter().filter(|d| d.code == MISSING_GLYPH);
+            found.map(|d| d.message.clone()).collect()
+        };
+        let first_line = |list: &DisplayList| list.path(fills(list)[1].0).unwrap().bounds;
+
+        let stored = record_node(&doc, &stored_view("t1"), &node, "t1");
+        assert_eq!(glyph_sizes(&stored), [14.0; 2]);
+        assert_eq!(fills(&stored).len(), 4, "two letters with their lines");
+        let messages = missing(&stored);
+        assert!(!messages.is_empty());
+        assert!(messages.iter().all(|m| m.contains("left blank")));
+
+        let computed = record_node(&doc, &ResolvedView::default(), &node, "t1");
+        assert_eq!(glyph_sizes(&computed), [14.0; 3]);
+        assert_eq!(fills(&computed).len(), 6);
+        let messages = missing(&computed);
+        assert!(!messages.is_empty());
+        assert!(messages.iter().all(|m| m.contains("rendered .notdef")));
+        assert_eq!(first_line(&stored), first_line(&computed));
     }
 
     #[test]

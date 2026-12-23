@@ -186,12 +186,11 @@ impl SidecarJson<'_> {
         for (guid, entry) in legacy_derived_text {
             let mut converted =
                 upgrade_derived_text_entry(schema, entry, budget, &mut upgrade_res)?;
-            if let Some(index) = modern
-                .derived_text
-                .get(&guid)
-                .and_then(|fields| fields.truncation_start_index)
-            {
-                converted.truncation_start_index = Some(index);
+            if let Some(fields) = modern.derived_text.get(&guid) {
+                if let Some(index) = fields.truncation_start_index {
+                    converted.truncation_start_index = Some(index);
+                }
+                converted.is_blank_layout |= fields.is_blank_layout;
             }
             derived_text.insert(guid, converted);
         }
@@ -244,6 +243,8 @@ struct ModernOnlyFields {
 struct ModernDerivedTextFields {
     #[serde(default)]
     truncation_start_index: Option<u32>,
+    #[serde(default)]
+    is_blank_layout: bool,
 }
 
 fn push_default_header_field(
@@ -525,6 +526,7 @@ fn upgrade_derived_text_entry(
             glyph_blobs: entry.glyph_blobs,
             raw_kiwi_bytes: entry.raw_kiwi_bytes,
             truncation_start_index,
+            is_blank_layout: false,
         });
     }
     let Some(raw_prop) = entry.raw_json else {
@@ -729,6 +731,15 @@ mod tests {
             assert_eq!(upgraded.derived_symbol_text, modern.derived_symbol_text);
             assert_eq!(upgraded.derived_text, modern.derived_text);
         }
+    }
+
+    #[test]
+    fn legacy_upgrade_keeps_a_blank_layout_without_other_modern_fields() {
+        let json = br#"{"blobs":{"0":{"index":0,"sha256":"","bytes_b64":"AQID"}},"derived_text":{"1:3":{"raw_kiwi_bytes":"AQID","is_blank_layout":true},"1:4":{"raw_kiwi_bytes":"AQID"}}}"#;
+        let upgraded = upgrade(json);
+        assert!(upgraded.wire_store.has_blob(0));
+        assert!(upgraded.derived_text[&WireGuid::new(1, 3)].is_blank_layout);
+        assert!(!upgraded.derived_text[&WireGuid::new(1, 4)].is_blank_layout);
     }
 
     #[test]

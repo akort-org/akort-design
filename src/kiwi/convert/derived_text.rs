@@ -13,7 +13,7 @@ use crate::limits::{MemoryReservation, RequestMemoryBudget};
 use crate::raster::display_list::record_text::{EmOutlines, decoration_metrics, snap_baseline};
 use crate::raster::run_style_for_cluster;
 
-use super::blob_table::{BlobTable, push_budgeted_vec};
+use super::blob_table::{BlobTable, push_budgeted_vec, rows_of};
 use super::text::font_name_to_kiwi;
 use super::utf::{utf8_offset_to_utf16, vector_to_kiwi};
 
@@ -24,15 +24,24 @@ fn kv_map<const N: usize>(entries: [(&str, KiwiValue); N]) -> BTreeMap<String, K
         .collect()
 }
 
+pub(super) struct ExtractedDerivedText {
+    pub(super) glyphs: Vec<DerivedTextGlyph>,
+    pub(super) glyph_blobs: Vec<u32>,
+    pub(super) truncation_start_index: Option<u32>,
+    pub(super) is_blank_layout: bool,
+}
+
 pub(super) fn extract_derived_glyphs_and_truncation(
     dt_val: &KiwiValue,
     collect_blobs: bool,
     budget: &RequestMemoryBudget,
     res: &mut MemoryReservation,
-) -> DesignResult<(Vec<DerivedTextGlyph>, Vec<u32>, Option<u32>)> {
+) -> DesignResult<ExtractedDerivedText> {
     let (mut glyphs, mut glyph_blobs, mut seen) = (Vec::new(), Vec::new(), BTreeSet::new());
-    let glyph_arr = dt_val.field("glyphs").and_then(KiwiValue::as_array);
-    for g in glyph_arr.unwrap_or_default() {
+    let glyph_arr = rows_of(Some(dt_val), "glyphs");
+    // Uses the raw rows: a glyph without `commandsBlob` is dropped below but is no blank layout.
+    let is_blank_layout = glyph_arr.is_empty() && !rows_of(Some(dt_val), "baselines").is_empty();
+    for g in glyph_arr {
         let Some(commands_blob) = g.field("commandsBlob").and_then(KiwiValue::as_u32) else {
             continue;
         };
@@ -73,7 +82,12 @@ pub(super) fn extract_derived_glyphs_and_truncation(
         Some(KiwiValue::Byte(v)) => Some(u32::from(*v)),
         _ => None,
     };
-    Ok((glyphs, glyph_blobs, truncation_start_index))
+    Ok(ExtractedDerivedText {
+        glyphs,
+        glyph_blobs,
+        truncation_start_index,
+        is_blank_layout,
+    })
 }
 
 pub(super) fn extract_derived_text_data(
@@ -87,13 +101,13 @@ pub(super) fn extract_derived_text_data(
         _ => "DerivedTextData",
     };
     let (raw_kiwi_bytes, mut res) = encode_message_with_budget(schema, type_name, dt_val, budget)?;
-    let (glyphs, glyph_blobs, truncation_start_index) =
-        extract_derived_glyphs_and_truncation(dt_val, true, budget, &mut res)?;
+    let extracted = extract_derived_glyphs_and_truncation(dt_val, true, budget, &mut res)?;
     let dt = DerivedTextData {
-        glyphs,
-        glyph_blobs,
+        glyphs: extracted.glyphs,
+        glyph_blobs: extracted.glyph_blobs,
         raw_kiwi_bytes,
-        truncation_start_index,
+        truncation_start_index: extracted.truncation_start_index,
+        is_blank_layout: extracted.is_blank_layout,
     };
     Ok((dt, res))
 }
@@ -515,16 +529,40 @@ mod tests {
             let value = KiwiValue::Object(kv_map([("glyphs", glyphs)]));
             let budget = RequestMemoryBudget::default();
             let mut res = budget.try_reserve(0).expect("empty reservation");
-            let (glyphs, ..) =
-                extract_derived_glyphs_and_truncation(&value, true, &budget, &mut res)
-                    .expect("extract glyphs");
-            (glyphs[0].emoji_code_points.clone(), res.bytes())
+            let extracted = extract_derived_glyphs_and_truncation(&value, true, &budget, &mut res)
+                .expect("extract glyphs");
+            (extracted.glyphs[0].emoji_code_points.clone(), res.bytes())
         };
         let (plain, plain_bytes) = with_glyph(None);
         assert_eq!((plain.len(), plain.capacity()), (0, 0));
         let (code_points, bytes) = with_glyph(Some(emoji));
         assert_eq!(code_points, [9654, 65039]);
         assert!(bytes >= plain_bytes + 2 * size_of::<u32>());
+    }
+
+    #[test]
+    fn blank_layout_needs_baselines_and_no_raw_glyphs() {
+        let extract = |baselines: Option<Vec<KiwiValue>>, glyphs: Option<Vec<KiwiValue>>| {
+            let rows = [("baselines", baselines), ("glyphs", glyphs)];
+            let fields = rows
+                .into_iter()
+                .filter_map(|(k, v)| Some((k.to_owned(), KiwiValue::Array(v?))));
+            let value = KiwiValue::Object(fields.collect());
+            let budget = RequestMemoryBudget::default();
+            let mut res = budget.try_reserve(0).expect("empty reservation");
+            let extracted = extract_derived_glyphs_and_truncation(&value, true, &budget, &mut res)
+                .expect("extract glyphs");
+            (extracted.is_blank_layout, extracted.glyphs.len())
+        };
+        let line = || Some(vec![KiwiValue::Object(BTreeMap::new())]);
+        assert_eq!(extract(line(), None), (true, 0));
+        assert_eq!(extract(line(), Some(vec![])), (true, 0));
+        let inkless = vec![glyph_kv(None, Some(0))];
+        assert_eq!(extract(line(), Some(inkless)), (false, 0));
+        let inked = vec![glyph_kv(Some(1), Some(0))];
+        assert_eq!(extract(line(), Some(inked)), (false, 1));
+        assert_eq!(extract(None, None), (false, 0));
+        assert_eq!(extract(Some(vec![]), Some(vec![])), (false, 0));
     }
 
     #[test]

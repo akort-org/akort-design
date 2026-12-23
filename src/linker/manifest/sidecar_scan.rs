@@ -219,7 +219,8 @@ pub(crate) struct SidecarFacts {
     pub(crate) blobs: bool,
     pub(crate) derived_symbol_text: bool,
     pub(crate) derived_text_raw_json: bool,
-    pub(crate) derived_text_truncation: bool,
+    /// Some `derived_text` entry has a key that `LegacyDerivedTextEntry` does not have.
+    pub(crate) derived_text_modern_key: bool,
     /// Some `node_unmodeled_fields` value is not exactly `{"kiwi_bytes":"<b64>"}`.
     pub(crate) unmodeled_not_plain: bool,
     /// An escaped key at a level where legacy keys live; it may spell any of them.
@@ -240,7 +241,7 @@ impl SidecarFacts {
     /// True when the sidecar may hold fields that `LegacyPreservedEnvelope` does not have.
     pub(crate) fn has_fields_missing_in_legacy(&self) -> bool {
         self.derived_symbol_text
-            || self.derived_text_truncation
+            || self.derived_text_modern_key
             || self.escaped_legacy_level_key
             || self.malformed
     }
@@ -525,7 +526,9 @@ impl SidecarScanner {
             }
             (Section::DerivedText, 3) => match key {
                 b"raw_json" => self.facts.derived_text_raw_json = true,
-                b"truncation_start_index" => self.facts.derived_text_truncation = true,
+                b"truncation_start_index" | b"is_blank_layout" => {
+                    self.facts.derived_text_modern_key = true;
+                }
                 _ => {}
             },
             (Section::NodeUnmodeledFields, 4) if has_escape || key != b"kiwi_bytes" => {

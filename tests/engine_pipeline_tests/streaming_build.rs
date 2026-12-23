@@ -292,6 +292,7 @@ fn enlarge_to_umcode_scale(preserved: &mut PreservedFigData) {
                 glyph_blobs: vec![0, 1, 2, 3],
                 raw_kiwi_bytes: vec![0xab; 1_090],
                 truncation_start_index: None,
+                is_blank_layout: false,
             },
         );
     }

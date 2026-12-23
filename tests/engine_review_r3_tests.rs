@@ -519,6 +519,7 @@ fn f177_retained_estimate_charges_vec_and_string_backing_capacity() {
             glyph_blobs: Vec::with_capacity(256),
             raw_kiwi_bytes: Vec::with_capacity(8 << 10),
             truncation_start_index: None,
+            is_blank_layout: false,
         },
     );
     cap_doc.extra_blobs.insert(

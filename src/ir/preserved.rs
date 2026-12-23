@@ -59,6 +59,9 @@ pub struct DerivedSymbolText {
     pub truncation_start_index: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transform_offset: Option<[f32; 2]>,
+    /// Figma laid this text out and it has no ink, so nothing is drawn or shaped.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_blank_layout: bool,
 }
 
 impl DerivedSymbolText {
@@ -644,6 +647,7 @@ mod tests {
             glyphs: Vec::new(),
             truncation_start_index: None,
             transform_offset: None,
+            is_blank_layout: false,
         };
         let mut preserved = PreservedFigData::default();
         preserved

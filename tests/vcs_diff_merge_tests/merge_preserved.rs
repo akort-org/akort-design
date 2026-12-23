@@ -112,6 +112,7 @@ fn make_derived_text_data(schema: &KiwiSchema, commands_blob: u32) -> DerivedTex
         glyph_blobs: vec![commands_blob],
         raw_kiwi_bytes,
         truncation_start_index: None,
+        is_blank_layout: false,
     }
 }
 

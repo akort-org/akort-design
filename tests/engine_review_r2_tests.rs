@@ -455,6 +455,7 @@ fn f169_sidecar_invalidation_updates_dependent_geometry_and_preserves_untouched_
         glyph_blobs: Vec::new(),
         raw_kiwi_bytes: encode_message(schema, "DerivedTextData", &sentinel_dt).unwrap(),
         truncation_start_index: None,
+        is_blank_layout: false,
     };
     if !pres.wire_store.is_empty() {
         let budget = Rmb::default();

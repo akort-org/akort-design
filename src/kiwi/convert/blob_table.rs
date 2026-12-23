@@ -16,8 +16,8 @@ use crate::kiwi::stream::{WireMessageSplicer, WireStoreReader};
 use crate::kiwi::wire::reserve_additional;
 use crate::limits::{DesignLimits, MemoryReservation, RequestMemoryBudget};
 
-use super::derived_text::extract_derived_glyphs_and_truncation;
 pub(super) use super::derived_text::extract_derived_text_data;
+use super::derived_text::{ExtractedDerivedText, extract_derived_glyphs_and_truncation};
 use super::import_pass::ImportPurpose;
 use super::utf::{
     extract_plugin_and_shared_data, guid_from_kiwi, matrix_from_kiwi, sha256_hex, vector_from_kiwi,
@@ -272,9 +272,13 @@ fn capture_derived_symbol_text(
             continue;
         };
         let mut entry_res = budget.try_reserve(0)?;
-        let (mut glyphs, _, truncation_start_index) =
-            extract_derived_glyphs_and_truncation(dt_val, false, budget, &mut entry_res)?;
-        if glyphs.is_empty() {
+        let ExtractedDerivedText {
+            mut glyphs,
+            truncation_start_index,
+            is_blank_layout,
+            ..
+        } = extract_derived_glyphs_and_truncation(dt_val, false, budget, &mut entry_res)?;
+        if glyphs.is_empty() && !is_blank_layout {
             continue;
         }
         shrink_budgeted(&mut glyphs, &mut entry_res)?;
@@ -293,6 +297,7 @@ fn capture_derived_symbol_text(
             glyphs,
             truncation_start_index,
             transform_offset: derived_transform_offset(entry),
+            is_blank_layout,
         };
         map.insert(key, item);
     }
@@ -342,14 +347,15 @@ pub(super) fn capture_preserved_fields(
         } else {
             let mut dt_res = budget.try_reserve(0)?;
             // `glyph_blobs` only repeats the blob indices of `glyphs`.
-            let (mut glyphs, glyph_blobs, truncation_start_index) =
+            let mut extracted =
                 extract_derived_glyphs_and_truncation(dt, false, budget, &mut dt_res)?;
-            shrink_budgeted(&mut glyphs, &mut dt_res)?;
+            shrink_budgeted(&mut extracted.glyphs, &mut dt_res)?;
             let dt_data = DerivedTextData {
-                glyphs,
-                glyph_blobs,
+                glyphs: extracted.glyphs,
+                glyph_blobs: extracted.glyph_blobs,
                 raw_kiwi_bytes: Vec::new(),
-                truncation_start_index,
+                truncation_start_index: extracted.truncation_start_index,
+                is_blank_layout: extracted.is_blank_layout,
             };
             (dt_data, dt_res)
         };
@@ -914,6 +920,47 @@ mod tests {
         derived.glyph_blobs.clear();
         assert_eq!(std::mem::take(&mut full.plugin_data).len(), 1);
         assert_eq!(render_only, full);
+    }
+
+    #[test]
+    fn a_blank_layout_is_captured_in_both_modes() {
+        let line = obj([
+            ("position", vector_to_kiwi(0.0, 12.0)),
+            ("width", KiwiValue::Float(0.0)),
+            ("lineY", KiwiValue::Float(0.0)),
+            ("lineHeight", KiwiValue::Float(16.0)),
+            ("lineAscent", KiwiValue::Float(12.0)),
+            ("firstCharacter", KiwiValue::Uint(0)),
+            ("endCharacter", KiwiValue::Uint(1)),
+        ]);
+        let size = ("layoutSize", vector_to_kiwi(30.0, 16.0));
+        let lines = ("baselines", KiwiValue::Array(vec![line]));
+        let inkless = obj([("firstCharacter", KiwiValue::Uint(0))]);
+        let glyphs = ("glyphs", KiwiValue::Array(vec![inkless]));
+        let blank = obj([size.clone(), lines.clone()]);
+        let no_lines = obj([size.clone()]);
+        let blobless = obj([size, lines, glyphs]);
+        for mode in [CaptureMode::Full, CaptureMode::RenderOnly] {
+            for (text, is_blank) in [(&blank, true), (&no_lines, false), (&blobless, false)] {
+                let entry = derived_entry((1.0, 1.0), vec![("derivedTextData", text.clone())]);
+                let entries = KiwiValue::Array(vec![entry]);
+                let fields = BTreeMap::from([
+                    ("derivedTextData".to_owned(), text.clone()),
+                    ("derivedSymbolData".to_owned(), entries),
+                ]);
+                let preserved = capture_as(mode, fields);
+                let own = &preserved.derived_text[&WireGuid::new(1, 20)];
+                assert_eq!((own.is_blank_layout, own.glyphs.len()), (is_blank, 0));
+                let expected = is_blank.then(|| DerivedSymbolText {
+                    layout_width: Some(30.0),
+                    layout_height: Some(16.0),
+                    is_blank_layout: true,
+                    ..DerivedSymbolText::default()
+                });
+                let symbol = preserved.derived_symbol_text.get("1:20/1:11");
+                assert_eq!(symbol, expected.as_ref());
+            }
+        }
     }
 
     #[test]

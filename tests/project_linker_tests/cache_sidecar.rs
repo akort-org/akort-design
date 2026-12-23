@@ -381,6 +381,7 @@ fn cold_load_preserves_unified_preserved_fig_data_fields() {
                 glyph_blobs: vec![0],
                 raw_kiwi_bytes: dt_bytes,
                 truncation_start_index: None,
+                is_blank_layout: false,
             },
         )]),
         extra_blobs: BTreeMap::from([(

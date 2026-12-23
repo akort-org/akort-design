@@ -174,8 +174,8 @@ pub(crate) fn record_children_with_masks(
         }
 
         let kind = child.node.mask_kind.unwrap_or(MaskKind::Alpha);
-        if kind == MaskKind::Vector && child.node.kind == NodeKind::Group {
-            // The union of several outlines is no single path, so it is drawn as an opaque alpha mask.
+        if kind == MaskKind::Vector && !child.node.kind.has_single_outline() {
+            // These outlines are no single path, so they are drawn as an opaque alpha mask.
             ctx.builder.push_cmd(PaintCmd::PushMaskGroup {
                 kind: MaskKind::Alpha,
                 vector_mask: None,

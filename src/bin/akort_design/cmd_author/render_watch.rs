@@ -6,7 +6,8 @@ use std::time::Duration;
 use akort_design::engine::{DesignEngine, RenderRequest, RenderResult, WatchConfig};
 use akort_design::error::DesignResult;
 use akort_design::ir::{
-    DiffOptions, ParityTarget, RenderBackend, ResolvedRenderBackend, ThemeOverlay, ViewportSpec,
+    DiffOptions, FigmaRounding, ParityTarget, RenderBackend, ResolvedRenderBackend, ThemeOverlay,
+    ViewportSpec,
 };
 use akort_design::limits::RequestMemoryBudget;
 use akort_design::parity::{SSIM_CHECK_DISABLED, compare_png_bytes_with_budget};
@@ -54,6 +55,13 @@ pub(super) fn run_render(cmd: &ParsedCmd) -> DesignResult<u8> {
         ));
     }
     let backend = explicit_backend.unwrap_or(RenderBackend::Auto);
+    let explicit_rounding = cmd.opt_rounding()?;
+    if fmt == "svg" && explicit_rounding.is_some() {
+        return Err(invalid_param(
+            "`--rounding` is not supported for SVG render output",
+        ));
+    }
+    let rounding = explicit_rounding.unwrap_or_default();
     let direct = cmd.has("--direct");
     let is_fig = rel.to_ascii_lowercase().ends_with(".fig");
 
@@ -77,6 +85,7 @@ pub(super) fn run_render(cmd: &ParsedCmd) -> DesignResult<u8> {
             max_edge,
             background: None,
             backend,
+            rounding,
         };
         return run_render_batch(
             &engine,
@@ -118,6 +127,7 @@ pub(super) fn run_render(cmd: &ParsedCmd) -> DesignResult<u8> {
                     scale,
                     max_edge,
                     backend,
+                    rounding,
                     out_p: out_p.as_deref(),
                     direct,
                     is_fig,
@@ -160,6 +170,7 @@ pub(super) fn run_render(cmd: &ParsedCmd) -> DesignResult<u8> {
             scale,
             max_edge,
             backend,
+            rounding,
             out_p,
             direct,
             is_fig,
@@ -188,6 +199,7 @@ struct RenderOneArgs<'a> {
     scale: f32,
     max_edge: Option<u32>,
     backend: RenderBackend,
+    rounding: FigmaRounding,
     out_p: Option<&'a Path>,
     direct: bool,
     is_fig: bool,
@@ -234,6 +246,7 @@ fn render_one(engine: &DesignEngine, args: RenderOneArgs<'_>) -> DesignResult<Re
         max_edge: args.max_edge,
         background: None,
         backend: args.backend,
+        rounding: args.rounding,
     };
     let res = if args.direct {
         engine.render_direct(args.rel, args.node, &req)?
@@ -311,6 +324,7 @@ pub(super) fn run_diff(cmd: &ParsedCmd) -> DesignResult<u8> {
             max_edge: None,
             background: None,
             backend,
+            rounding: FigmaRounding::DEFAULT,
         };
         let mut b_out = engine.render(&base_rel, node, &req)?.output;
         let head_backend =

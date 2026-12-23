@@ -2,7 +2,9 @@ use std::str::FromStr;
 
 use akort_design::error::DesignError;
 use akort_design::fs::{JailedFs, WorkspaceFs};
-use akort_design::ir::{ParityManifest, ParityReport, PixelDiffReport, RenderBackend};
+use akort_design::ir::{
+    FigmaRounding, ParityManifest, ParityReport, PixelDiffReport, RenderBackend,
+};
 use akort_design::limits::ReservationHandle;
 use akort_design::parity::{
     OpenPencilConfig, PARITY_MANIFEST_FILE, ParityEngine, ParityRunOptions, ParityRunner,
@@ -512,6 +514,17 @@ fn runner_threads_backend_and_rejects_gpu_on_default_impl() {
         Err(DesignError::UnsupportedFeature(_))
     ));
     assert!(gpu_mock.recorded_calls().is_empty());
+
+    let plugin_opts = ParityRunOptions {
+        rounding: FigmaRounding::Plugin,
+        ..Default::default()
+    };
+    let plugin_mock = single_diff_mock("backend-check", true, 8, 8, 0, 1.0, None);
+    assert!(matches!(
+        run_parity(&fs, &plugin_mock, &manifest, &plugin_opts),
+        Err(DesignError::UnsupportedFeature(message)) if message.contains("plugin rounding")
+    ));
+    assert!(plugin_mock.recorded_calls().is_empty());
 
     let auto_opts = ParityRunOptions {
         backend: RenderBackend::Auto,

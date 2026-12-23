@@ -13,7 +13,7 @@ use super::replay_supersample::{
     step_down_diagnostic,
 };
 use crate::error::{DesignError, DesignResult};
-use crate::ir::{CapabilityDiagnostic, ColorRgba, Transform2D};
+use crate::ir::{CapabilityDiagnostic, ColorRgba, FigmaRounding, Transform2D};
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
 use crate::raster::display_list::{DisplayList, PaintCmd};
 use crate::raster::push_diagnostic_dedup_into;
@@ -33,6 +33,7 @@ pub struct GpuReplayTarget {
     pub target_size: [u32; 2],
     /// Used instead of `DisplayList::background`, as on the CPU.
     pub background: Option<ColorRgba>,
+    pub rounding: FigmaRounding,
 }
 
 /// Long-lived GPU state plus the request's assets and host budget; VRAM is charged to `ctx`.

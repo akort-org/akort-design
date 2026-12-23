@@ -5,7 +5,7 @@ use crate::assets::png_budget::read_and_decode_png_budgeted;
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     AkDesignDocument, AssetStore, CapabilityDiagnostic, CompiledFigArtifact, DiffOptions,
-    ParityReport, ParityTarget, ParseMode, RenderBackend, ResolvedView, ThemeOverlay,
+    ParityReport, ParityTarget, ParseMode, RenderSettings, ResolvedView, ThemeOverlay,
 };
 use crate::kiwi::convert::{FigImportSource, import_fig_for_render};
 use crate::kiwi::render_scan::RenderScope;
@@ -325,12 +325,13 @@ impl ParitySession for RenderSession<'_> {
     fn render_and_compare(
         &self,
         target: &ParityTarget,
-        backend: RenderBackend,
+        settings: RenderSettings,
     ) -> DesignResult<ParityReport> {
         let target_png = validate_compared_target(target)?;
         let req = RenderRequest {
             scale: target.scale,
-            backend,
+            backend: settings.backend,
+            rounding: settings.rounding,
             ..self.req.clone()
         };
         let budget = self.new_budget();

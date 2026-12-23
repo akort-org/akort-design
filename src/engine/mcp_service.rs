@@ -3,12 +3,12 @@ use std::collections::BTreeMap;
 use crate::codegen::{get_code_connect_map, get_design_context_mcp};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    CodeConnectEntry, CompiledFigArtifact, DiffOptions, McpDiffBounds, McpLintReport,
-    McpMatrixSweepCell, McpMetadataContent, McpOverlapAnalysis, McpScreenshotContent,
-    McpStructuredContent, McpToolResult, McpVerifyDiffDesignContent, McpVerifyDiffPixelsContent,
-    McpVerifyLintContent, McpVerifyLintMatrixContent, McpVerifyOverlapsContent,
-    McpVerifyOverlapsMatrixContent, ParseMode, RenderBackend, ThemeOverlay, VerifyDesignParams,
-    ViewportSpec,
+    CodeConnectEntry, CompiledFigArtifact, DiffOptions, FigmaRounding, McpDiffBounds,
+    McpLintReport, McpMatrixSweepCell, McpMetadataContent, McpOverlapAnalysis,
+    McpScreenshotContent, McpStructuredContent, McpToolResult, McpVerifyDiffDesignContent,
+    McpVerifyDiffPixelsContent, McpVerifyLintContent, McpVerifyLintMatrixContent,
+    McpVerifyOverlapsContent, McpVerifyOverlapsMatrixContent, ParseMode, RenderBackend,
+    ThemeOverlay, VerifyDesignParams, ViewportSpec,
 };
 use crate::limits::RequestMemoryBudget;
 use crate::lint::rules::detect_overlaps_scoped_with_limits;
@@ -595,6 +595,7 @@ impl DesignService for DesignEngine {
             max_edge,
             background: None,
             backend: RenderBackend::Cpu,
+            rounding: FigmaRounding::DEFAULT,
         };
         let (compiled, effective_limits, effective_budget) = self.tx.with_read_lock(|| {
             let peek = self.peek_manifest_under_fence()?;

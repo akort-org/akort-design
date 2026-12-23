@@ -11,7 +11,7 @@ use super::super::replay::{
 };
 use super::*;
 use crate::error::DesignError;
-use crate::ir::{BooleanOp, ColorRgba, MaskKind, StrokeAlign, Transform2D};
+use crate::ir::{BooleanOp, ColorRgba, FigmaRounding, MaskKind, StrokeAlign, Transform2D};
 use crate::limits::RequestMemoryBudget;
 use crate::raster::cpu::{CpuReplayParams, CpuTinySkiaBackend};
 use crate::raster::display_list::{
@@ -32,6 +32,7 @@ fn target(ts: [f32; 3], eff_scale: f32, target_size: [u32; 2]) -> GpuReplayTarge
         eff_scale,
         target_size,
         background: None,
+        rounding: FigmaRounding::DEFAULT,
     }
 }
 

@@ -7,7 +7,9 @@ use tiny_skia::{PathBuilder, Pixmap};
 use super::coverage::{stroke_area, stroke_radii};
 use super::paint::{ImageFill, image_placement, samples_nearest};
 use super::*;
-use crate::ir::{BooleanOp, ColorRgba, ImageFilters, ImageScaleMode, StrokeCap, StrokeJoin};
+use crate::ir::{
+    BooleanOp, ColorRgba, FigmaRounding, ImageFilters, ImageScaleMode, StrokeCap, StrokeJoin,
+};
 use crate::limits::MAX_RENDER_PIXELS;
 use crate::raster::cpu::{CpuReplayParams, CpuTinySkiaBackend};
 use crate::raster::display_list::{
@@ -151,6 +153,7 @@ pub(super) fn assert_parity(
         eff_scale: 1.0,
         target_size: FRAME,
         background: Some(BACKDROP),
+        rounding: FigmaRounding::DEFAULT,
     };
     let mut found = Vec::new();
     let (pixels, _res) =

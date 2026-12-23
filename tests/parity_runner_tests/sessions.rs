@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use akort_design::engine::{DesignEngine, DesignEngineConfig, RenderRequest};
 use akort_design::error::{DesignError, DesignResult};
-use akort_design::ir::{ParityManifest, ParityReport, ParityTarget, RenderBackend};
+use akort_design::ir::{ParityManifest, ParityReport, ParityTarget, RenderSettings};
 use akort_design::limits::DesignLimits;
 use akort_design::parity::{ParityRunOptions, ParitySuiteReport, run_parity};
 use akort_design::traits::{ParitySession, RenderAndCompare};
@@ -56,9 +56,9 @@ impl ParitySession for WatchedSession<'_> {
     fn render_and_compare(
         &self,
         target: &ParityTarget,
-        backend: RenderBackend,
+        settings: RenderSettings,
     ) -> DesignResult<ParityReport> {
-        let report = self.inner.render_and_compare(target, backend);
+        let report = self.inner.render_and_compare(target, settings);
         if let Some(path) = self.edited {
             let text = std::fs::read_to_string(path).expect("read source");
             std::fs::write(path, text + "\n").expect("edit source");
@@ -68,7 +68,7 @@ impl ParitySession for WatchedSession<'_> {
 }
 
 /// `a.akdesign` and `b.akdesign` with boards `n0`..; the target PNG of board 3 is a board too dark.
-fn workspace() -> (tempfile::TempDir, DesignEngine) {
+pub(crate) fn workspace() -> (tempfile::TempDir, DesignEngine) {
     let dir = tempfile::tempdir().expect("tempdir");
     let source = |fill: &str| {
         let boards: String = (0..BOARDS)

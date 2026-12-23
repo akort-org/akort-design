@@ -91,11 +91,58 @@ impl FromStr for ResolvedRenderBackend {
 }
 
 /// Whose rounding to reproduce: Figma's Export button or a plugin's `exportAsync`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum FigmaRounding {
-    #[default]
     Export,
     Plugin,
+}
+
+impl FigmaRounding {
+    pub const DEFAULT: Self = Self::Export;
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Export => "export",
+            Self::Plugin => "plugin",
+        }
+    }
+}
+
+impl Default for FigmaRounding {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+impl fmt::Display for FigmaRounding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for FigmaRounding {
+    type Err = DesignError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let other = s.trim();
+        if other.eq_ignore_ascii_case("export") {
+            Ok(Self::Export)
+        } else if other.eq_ignore_ascii_case("plugin") {
+            Ok(Self::Plugin)
+        } else {
+            Err(DesignError::InvalidParams(format!(
+                "invalid rounding `{other}`: expected `export` or `plugin`"
+            )))
+        }
+    }
+}
+
+/// How a comparison renders its target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct RenderSettings {
+    pub backend: RenderBackend,
+    pub rounding: FigmaRounding,
 }
 
 pub fn gpu_fallback_diag(reason: &str) -> CapabilityDiagnostic {
@@ -168,6 +215,39 @@ mod tests {
             )
             .to_string()
         );
+    }
+
+    #[test]
+    fn figma_rounding_defaults_displays_and_parses() {
+        assert_eq!(FigmaRounding::default(), FigmaRounding::Export);
+        assert_eq!(
+            RenderSettings::default(),
+            RenderSettings {
+                backend: RenderBackend::Cpu,
+                rounding: FigmaRounding::DEFAULT,
+            }
+        );
+        for (variant, expected) in [
+            (FigmaRounding::Export, "export"),
+            (FigmaRounding::Plugin, "plugin"),
+        ] {
+            assert_eq!(variant.as_str(), expected);
+            assert_eq!(variant.to_string(), expected);
+            assert_eq!(FigmaRounding::from_str(expected).unwrap(), variant);
+            assert_eq!(
+                FigmaRounding::from_str(&format!(" {} ", expected.to_ascii_uppercase())).unwrap(),
+                variant
+            );
+            let json = serde_json::to_string(&variant).unwrap();
+            assert_eq!(json, format!("\"{expected}\""));
+            let round_trip: FigmaRounding = serde_json::from_str(&json).unwrap();
+            assert_eq!(round_trip, variant);
+        }
+        assert!(matches!(
+            FigmaRounding::from_str("x"),
+            Err(DesignError::InvalidParams(message))
+                if message == "invalid rounding `x`: expected `export` or `plugin`"
+        ));
     }
 
     #[test]

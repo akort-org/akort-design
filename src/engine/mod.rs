@@ -44,8 +44,8 @@ use crate::fs::{FileDigest, JailedFs, WorkspaceFs as _};
 use crate::fs_section::design_from_io;
 use crate::ir::{
     AkDesignDocument, AssetSourceHandle, AssetStore, CapabilityDiagnostic, ColorRgba,
-    CompiledFigArtifact, DiffOptions, DiffReport, ParseMode, PixelDiffReport, RenderBackend,
-    ResolvedRenderBackend, ResolvedView, RgbaImage, ThemeOverlay, ViewportSpec,
+    CompiledFigArtifact, DiffOptions, DiffReport, FigmaRounding, ParseMode, PixelDiffReport,
+    RenderBackend, ResolvedRenderBackend, ResolvedView, RgbaImage, ThemeOverlay, ViewportSpec,
 };
 use crate::lang::parse_source_with_limits;
 use crate::limits::{
@@ -108,6 +108,8 @@ pub struct RenderRequest {
     pub background: Option<ColorRgba>,
     #[serde(default)]
     pub backend: RenderBackend,
+    #[serde(default)]
+    pub rounding: FigmaRounding,
 }
 
 impl Default for RenderRequest {
@@ -119,6 +121,7 @@ impl Default for RenderRequest {
             max_edge: None,
             background: None,
             backend: RenderBackend::Cpu,
+            rounding: FigmaRounding::DEFAULT,
         }
     }
 }

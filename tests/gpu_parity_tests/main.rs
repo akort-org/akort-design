@@ -44,8 +44,9 @@ mod harness {
 
     use akort_design::error::{DesignError, DesignResult};
     use akort_design::ir::{
-        AkDesignDocument, BlendMode, CapabilityDiagnostic, ColorRgba, Effect, EffectKind, NodeId,
-        NodeKind, NodeRecord, Paint, PaintKind, ResolvedView, RgbaImage, Transform2D,
+        AkDesignDocument, BlendMode, CapabilityDiagnostic, ColorRgba, Effect, EffectKind,
+        FigmaRounding, NodeId, NodeKind, NodeRecord, Paint, PaintKind, ResolvedView, RgbaImage,
+        Transform2D,
     };
     use akort_design::limits::ReservationHandle;
     use akort_design::raster::display_list::DisplayList;
@@ -377,6 +378,7 @@ mod harness {
             eff_scale,
             target_size: size,
             background: None,
+            rounding: FigmaRounding::DEFAULT,
         };
         let (assets, budget) = (TestAssets::default(), RequestMemoryBudget::default());
         let mut diagnostics = Vec::new();

@@ -279,7 +279,7 @@ fn time_shared_stages(rasterizer: &Rasterizer<'_>, node: &NodeId, output: &Raste
 /// Replay, execution and readback alone, with the same pixels as `render_node`.
 #[cfg(feature = "gpu")]
 fn time_gpu(scene: &Scene, list: &DisplayList, output: &RasterOutput) -> f64 {
-    use akort_design::ir::Transform2D;
+    use akort_design::ir::{FigmaRounding, Transform2D};
     use akort_design::raster::gpu::render_display_list_blocking;
     use akort_design::raster::gpu::replay::GpuReplayTarget;
 
@@ -293,6 +293,7 @@ fn time_gpu(scene: &Scene, list: &DisplayList, output: &RasterOutput) -> f64 {
         eff_scale: 1.0,
         target_size: [output.image.width, output.image.height],
         background: None,
+        rounding: FigmaRounding::DEFAULT,
     };
     let (replayed, gpu_ms) = fastest(|| {
         let (budget, mut found) = (sunrise_budget(), Vec::new());

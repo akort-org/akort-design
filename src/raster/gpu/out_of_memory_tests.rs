@@ -9,7 +9,7 @@ use super::replay::tests::{MIB, NoAssets, Rendered, Rig, SIZE, every_variant, li
 use super::replay::{GpuReplayTarget, render_display_list_to_rgba_blocking};
 use super::replay_state::UPLOAD_CHUNK_BYTES;
 use crate::error::DesignError;
-use crate::ir::{BlendMode, Transform2D};
+use crate::ir::{BlendMode, FigmaRounding, Transform2D};
 use crate::limits::RequestMemoryBudget;
 use crate::raster::display_list::{DisplayList, InlineImage, PaintCmd};
 
@@ -25,6 +25,7 @@ fn view(target_size: [u32; 2]) -> GpuReplayTarget {
         eff_scale: 1.0,
         target_size,
         background: None,
+        rounding: FigmaRounding::DEFAULT,
     }
 }
 

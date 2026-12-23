@@ -4,7 +4,7 @@ use std::str::FromStr;
 
 use akort_design::engine::DesignEngineConfig;
 use akort_design::error::{DesignError, DesignResult, ErrorCode};
-use akort_design::ir::{RenderBackend, ThemeOverlay, ViewportSpec};
+use akort_design::ir::{FigmaRounding, RenderBackend, ThemeOverlay, ViewportSpec};
 use akort_design::limits::DesignLimits;
 use akort_design::parity::parse_size_spec;
 use akort_design::variables::parse_token_override_value;
@@ -185,6 +185,12 @@ impl ParsedCmd {
             .map(str::parse::<RenderBackend>)
             .transpose()
     }
+
+    pub fn opt_rounding(&self) -> DesignResult<Option<FigmaRounding>> {
+        self.opt("--rounding")
+            .map(str::parse::<FigmaRounding>)
+            .transpose()
+    }
 }
 
 // Tuple fields: (name, aliases, allow_theme, min_pos, max_pos, pos_hint, val_flags, bool_flags).
@@ -251,7 +257,7 @@ const SPECS: &[SpecRow] = &[
         1,
         1,
         "<file>",
-        "--node -f=--format --format -s=--scale --scale --max-edge --backend -o=--out --out",
+        "--node -f=--format --format -s=--scale --scale --max-edge --backend --rounding -o=--out --out",
         "--direct",
     ),
     (
@@ -282,7 +288,7 @@ const SPECS: &[SpecRow] = &[
         0,
         1,
         "[manifest]",
-        "--manifest --engine --target --scale --max-diff-pct --threshold --color-threshold=--threshold --min-ssim --ignore-aa --openpencil-bin --font-dir --font-policy --timeout-secs --backend",
+        "--manifest --engine --target --scale --max-diff-pct --threshold --color-threshold=--threshold --min-ssim --ignore-aa --openpencil-bin --font-dir --font-policy --timeout-secs --backend --rounding",
         "--fail-fast --keep-going --no-ignore-aa",
     ),
     ("vcs textconv", "", false, 1, 1, "<path>", "", ""),
@@ -625,7 +631,7 @@ pub fn print_error(err: &DesignError, json_mode: bool, is_mcp: bool) {
 pub fn usage_text(topic: Option<&str>) -> &'static str {
     match topic {
         Some("render") => {
-            "Usage: akort-design render <file> [--node ID] [-f|--format png|svg] [-s|--scale N] [--max-edge PX] [--backend <auto|cpu|gpu>] [--direct] [-o|--out PATH]\n\
+            "Usage: akort-design render <file> [--node ID] [-f|--format png|svg] [-s|--scale N] [--max-edge PX] [--backend <auto|cpu|gpu>] [--rounding <export|plugin>] [--direct] [-o|--out PATH]\n\
        akort-design render <file> --node ID --node ID... [-o|--out DIR] [options]\n\
 Repeat --node to render many nodes as PNG while loading the file and the GPU once. Each PNG is\n\
 written to DIR/<ID>.png, with `_` for characters other than letters, digits, `.`, `-` and `_`.\n\
@@ -636,7 +642,7 @@ With --json, `nodes` lists one `result` or `error` per node, in the order given.
             "Usage: akort-design diff <base> <head> [--node ID] [--visual] [--backend <auto|cpu|gpu>] [--threshold N] [--ignore-aa BOOL|--no-ignore-aa] [-f|--format json|markdown|ansi]\n"
         }
         Some("parity") => {
-            "Usage: akort-design parity [manifest] [--engine rust|openpencil] [--backend <auto|cpu|gpu>] [--target NAME] [--scale N] [--max-diff-pct N] [--min-ssim N] [--fail-fast] [--keep-going]\n"
+            "Usage: akort-design parity [manifest] [--engine rust|openpencil] [--backend <auto|cpu|gpu>] [--rounding <export|plugin>] [--target NAME] [--scale N] [--max-diff-pct N] [--min-ssim N] [--fail-fast] [--keep-going]\n"
         }
         Some(t) if t.starts_with("vcs") => {
             "Usage: akort-design vcs <textconv|merge|recover|install-git-drivers> [options]\n"
@@ -645,7 +651,9 @@ With --json, `nodes` lists one `result` or `error` per node, in the order given.
             "Usage: akort-design [--root DIR] [--json] [--large-file] <command> [options]\n\
 Commands: check, build|compile, import, sync-back, extract, tokens, fmt, lint,\n\
           render|export, diff, watch, mcp, parity, vcs\n\
-Raster commands accept --backend <auto|cpu|gpu> (render PNG, diff --visual, parity --engine rust).\n"
+Raster commands accept --backend <auto|cpu|gpu> (render PNG, diff --visual, parity --engine rust).\n\
+render PNG and parity --engine rust accept --rounding <export|plugin>: whose rounding to reproduce,\n\
+Figma's Export button (default) or a plugin's exportAsync.\n"
         }
     }
 }

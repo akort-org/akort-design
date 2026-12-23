@@ -9,8 +9,8 @@ use crate::engine::render_pool::{render_workers, run_ordered};
 use crate::error::{DesignError, DesignResult};
 use crate::fs::WorkspaceFs;
 use crate::ir::{
-    DiffOptions, ParityManifest, ParityReport, ParityTarget, PixelDiffReport, RenderBackend,
-    RgbaImage, normalize_f64,
+    DiffOptions, FigmaRounding, ParityManifest, ParityReport, ParityTarget, PixelDiffReport,
+    RenderBackend, RenderSettings, RgbaImage, normalize_f64,
 };
 use crate::limits::{
     DesignLimits, MAX_IMAGE_DECODED_BYTES, MAX_IMAGE_EDGE, MAX_IMAGE_ENCODED_BYTES,
@@ -97,6 +97,8 @@ pub struct ParityRunOptions {
     #[serde(default)]
     pub backend: RenderBackend,
     #[serde(default)]
+    pub rounding: FigmaRounding,
+    #[serde(default)]
     pub fail_fast: bool,
     /// Reports a target that cannot be compared as failed instead of ending the run with its error.
     #[serde(default)]
@@ -160,6 +162,10 @@ impl<'a> ParityRunner<'a> {
             Ok(result) => opts.fail_fast && !result.passed,
             Err(_) => true,
         };
+        let settings = RenderSettings {
+            backend: opts.backend,
+            rounding: opts.rounding,
+        };
         let mut sessions = SessionPool::new(renderer);
         let mut results = Vec::with_capacity(selected.len());
         let mut start = 0;
@@ -183,10 +189,8 @@ impl<'a> ParityRunner<'a> {
                             _ => self.check_inputs(target)?,
                         };
                         let report = match session {
-                            Some(session) => session.render_and_compare(target, opts.backend)?,
-                            None => {
-                                renderer.render_and_compare_with_backend(target, opts.backend)?
-                            }
+                            Some(session) => session.render_and_compare(target, settings)?,
+                            None => renderer.render_and_compare_with(target, settings)?,
                         };
                         finish_target(target, expected_dims, report)
                     };
@@ -215,6 +219,7 @@ impl<'a> ParityRunner<'a> {
         let passed = total_targets > 0 && failed_count == 0;
         Ok(ParitySuiteReport {
             engine: opts.engine,
+            rounding: opts.rounding,
             manifest_path: manifest_path.map(str::to_owned),
             total_targets,
             passed_count,

@@ -3,7 +3,7 @@ use std::fmt::Write as _;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{DesignError, DesignResult};
-use crate::ir::ParityReport;
+use crate::ir::{FigmaRounding, ParityReport};
 use crate::parity::manifest::SSIM_CHECK_DISABLED;
 use crate::parity::runner::ParityEngine;
 
@@ -25,6 +25,8 @@ pub struct ParityTargetResult {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ParitySuiteReport {
     pub engine: ParityEngine,
+    #[serde(default)]
+    pub rounding: FigmaRounding,
     pub manifest_path: Option<String>,
     pub total_targets: usize,
     pub passed_count: usize,
@@ -156,8 +158,8 @@ impl ParitySuiteReport {
         let overall = if self.passed { "PASS" } else { "FAIL" };
         let _ = write!(
             out,
-            "Summary: engine={} passed={}/{} failed={} status={overall}",
-            self.engine, self.passed_count, self.total_targets, self.failed_count
+            "Summary: engine={} passed={}/{} failed={} status={overall} rounding={}",
+            self.engine, self.passed_count, self.total_targets, self.failed_count, self.rounding
         );
         out
     }

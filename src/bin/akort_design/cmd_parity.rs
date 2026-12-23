@@ -52,6 +52,12 @@ pub(crate) fn run_parity(cmd: &ParsedCmd) -> DesignResult<u8> {
         ));
     }
     let backend = explicit_backend.unwrap_or(RenderBackend::Auto);
+    let rounding = cmd.opt_rounding()?;
+    if engine_kind == ParityEngine::OpenPencil && rounding.is_some() {
+        return Err(invalid_param(
+            "`--rounding` is not supported with `--engine openpencil`",
+        ));
+    }
     let ignore_aa = if cmd.has("--no-ignore-aa") {
         Some(false)
     } else {
@@ -71,6 +77,7 @@ pub(crate) fn run_parity(cmd: &ParsedCmd) -> DesignResult<u8> {
         ignore_aa_override: ignore_aa,
         scale_override: cmd.opt_f32("--scale")?,
         backend,
+        rounding: rounding.unwrap_or_default(),
         fail_fast: cmd.has("--fail-fast"),
         keep_going: cmd.has("--keep-going"),
     };

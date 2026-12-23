@@ -19,7 +19,9 @@ pub(crate) mod wire_render_only;
 pub mod wire_types;
 mod wire_types_derived;
 
-pub use backend::{RenderBackend, ResolvedRenderBackend, gpu_fallback_diag};
+pub use backend::{
+    FigmaRounding, RenderBackend, RenderSettings, ResolvedRenderBackend, gpu_fallback_diag,
+};
 pub use binding::*;
 pub use code_connect::*;
 pub use hash::{CanonicalJsonSerializer, sha256_canonical_json, try_sha256_canonical_json};

@@ -3,9 +3,10 @@ use std::collections::BTreeMap;
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     AkDesignDocument, AssetStore, AssetStream, CodeConnectEntry, CompiledFigArtifact, DiffOptions,
-    FontFaceData, LayoutBox, McpToolResult, NodeId, OccurrenceId, ParityReport, ParityTarget,
-    ParseMode, ParsedModule, PixelDiffReport, PreparedRenderData, RenderBackend, ResolvedView,
-    RgbaImage, ShapedText, TextData, TextMetrics, ThemeOverlay, VerifyDesignParams, ViewportSpec,
+    FigmaRounding, FontFaceData, LayoutBox, McpToolResult, NodeId, OccurrenceId, ParityReport,
+    ParityTarget, ParseMode, ParsedModule, PixelDiffReport, PreparedRenderData, RenderBackend,
+    RenderSettings, ResolvedView, RgbaImage, ShapedText, TextData, TextMetrics, ThemeOverlay,
+    VerifyDesignParams, ViewportSpec,
 };
 
 pub trait DesignParser: Send + Sync {
@@ -96,14 +97,20 @@ pub trait PixelComparator: Send + Sync {
 pub trait RenderAndCompare: Send + Sync {
     fn render_and_compare(&self, target: &ParityTarget) -> DesignResult<ParityReport>;
 
-    fn render_and_compare_with_backend(
+    fn render_and_compare_with(
         &self,
         target: &ParityTarget,
-        backend: RenderBackend,
+        settings: RenderSettings,
     ) -> DesignResult<ParityReport> {
-        if backend == RenderBackend::Gpu {
+        if settings.backend == RenderBackend::Gpu {
             return Err(DesignError::UnsupportedFeature(
                 "GPU render backend is not supported by this RenderAndCompare implementation"
+                    .to_owned(),
+            ));
+        }
+        if settings.rounding == FigmaRounding::Plugin {
+            return Err(DesignError::UnsupportedFeature(
+                "plugin rounding is not supported by this RenderAndCompare implementation"
                     .to_owned(),
             ));
         }
@@ -124,7 +131,7 @@ pub trait ParitySession: Send + Sync {
     fn render_and_compare(
         &self,
         target: &ParityTarget,
-        backend: RenderBackend,
+        settings: RenderSettings,
     ) -> DesignResult<ParityReport>;
 }
 

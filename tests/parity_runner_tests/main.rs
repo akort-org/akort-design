@@ -3,6 +3,8 @@
 mod common;
 mod manifest;
 #[cfg(unix)]
+mod rounding;
+#[cfg(unix)]
 mod runner;
 #[cfg(unix)]
 mod sessions;

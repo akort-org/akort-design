@@ -6,7 +6,7 @@ use crate::error::{DesignError, DesignResult};
 use crate::fs::FileSection;
 use crate::ir::{
     AkDesignDocument, AssetStore, CapabilityDiagnostic, CompiledFigArtifact, ParityReport,
-    ParityTarget, RenderBackend, ResolvedView, RgbaImage, ThemeOverlay,
+    ParityTarget, RenderSettings, ResolvedView, RgbaImage, ThemeOverlay,
 };
 use crate::kiwi::convert::{FigImportSource, RenderOnlyDocument, import_fig_for_render};
 use crate::kiwi::render_scan::RenderScope;
@@ -192,6 +192,7 @@ impl DesignEngine {
             background: req.background,
             budget: effective_budget,
             backend: req.backend,
+            rounding: req.rounding,
         };
         let output = render_target_from_rasterizer(doc, resolved, &rasterizer, node_id, &opts)?;
         // Reopening re-checks each file identity, in case a decoder hid a mid-render change.
@@ -380,17 +381,17 @@ impl DesignEngine {
 
 impl RenderAndCompare for DesignEngine {
     fn render_and_compare(&self, target: &ParityTarget) -> DesignResult<ParityReport> {
-        self.render_and_compare_with_backend(target, RenderBackend::Cpu)
+        self.render_and_compare_with(target, RenderSettings::default())
     }
 
-    fn render_and_compare_with_backend(
+    fn render_and_compare_with(
         &self,
         target: &ParityTarget,
-        backend: RenderBackend,
+        settings: RenderSettings,
     ) -> DesignResult<ParityReport> {
         validate_compared_target(target)?;
         self.open_target_session(&[target])?
-            .render_and_compare(target, backend)
+            .render_and_compare(target, settings)
     }
 
     fn open_parity_session(

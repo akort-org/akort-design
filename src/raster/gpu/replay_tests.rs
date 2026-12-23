@@ -4,7 +4,9 @@ use tiny_skia::{PathBuilder, Pixmap, Rect, Transform};
 
 use super::super::readback::{ensure_healthy, gpu_or_skip};
 use super::*;
-use crate::ir::{BlendMode, BooleanOp, MaskKind, StrokeAlign, StrokeCap, StrokeJoin};
+use crate::ir::{
+    BlendMode, BooleanOp, FigmaRounding, MaskKind, StrokeAlign, StrokeCap, StrokeJoin,
+};
 use crate::raster::cpu::{CpuReplayParams, CpuTinySkiaBackend};
 use crate::raster::display_list::{
     BgBlurSpec, BooleanExpr, BooleanId, DisplayListBuilder, EffectSource, PathFillRule, PathId,
@@ -86,6 +88,7 @@ impl Rig {
             eff_scale: 1.0,
             target_size: SIZE,
             background,
+            rounding: FigmaRounding::DEFAULT,
         };
         let mut found = Vec::new();
         let (pixels, _res) =

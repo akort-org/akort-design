@@ -25,7 +25,8 @@ use crate::engine::{
 use crate::error::{DesignError, DesignResult};
 use crate::fs::{DirEntryMeta, FileDigest, WorkspaceFs};
 use crate::ir::{
-    AkDesignDocument, AssetStore, BlendMode, CapabilityDiagnostic, ParseMode, Transform2D,
+    AkDesignDocument, AssetStore, BlendMode, CapabilityDiagnostic, FigmaRounding, ParseMode,
+    Transform2D,
 };
 use crate::kiwi::import_fig_with_budget_and_limits;
 use crate::lang::AkDesignParser;
@@ -673,6 +674,7 @@ impl WasmGpuRenderer {
             eff_scale: scale,
             target_size: [width, height],
             background,
+            rounding: FigmaRounding::DEFAULT,
         };
         Ok(Scene {
             list,

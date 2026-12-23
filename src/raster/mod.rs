@@ -16,7 +16,7 @@ mod supersample;
 mod surface;
 mod transforms;
 
-pub use crate::ir::{RenderBackend, ResolvedRenderBackend, gpu_fallback_diag};
+pub use crate::ir::{FigmaRounding, RenderBackend, ResolvedRenderBackend, gpu_fallback_diag};
 pub use crate::limits::{MemoryReservation, RequestMemoryBudget};
 pub(crate) use geometry::{
     build_node_path, build_rounded_rect_path, build_vector_path, path_to_svg_d,
@@ -63,6 +63,7 @@ pub struct RasterOptions {
     pub background: Option<ColorRgba>,
     pub budget: RequestMemoryBudget,
     pub backend: RenderBackend,
+    pub rounding: FigmaRounding,
 }
 
 impl Default for RasterOptions {
@@ -73,6 +74,7 @@ impl Default for RasterOptions {
             background: None,
             budget: RequestMemoryBudget::default(),
             backend: RenderBackend::Cpu,
+            rounding: FigmaRounding::DEFAULT,
         }
     }
 }
@@ -395,6 +397,7 @@ impl<'a> Rasterizer<'a> {
             eff_scale: scale,
             target_size: [width, height],
             background,
+            rounding: opts.rounding,
         };
         let mut gpu_diagnostics = Vec::new();
         let rendered = gpu::render_display_list_blocking(

@@ -299,10 +299,9 @@ impl ImportResources {
     ) -> DesignResult<()> {
         let default_modes = self.name_collections(sink);
         let mut index_res = ctx.budget.try_reserve(0)?;
-        let variables =
-            self.index_variables(&default_modes, decoder, ctx.budget, &mut index_res)?;
+        let variables = self.index_variables(&default_modes, decoder, ctx, sink, &mut index_res)?;
         self.name_variables(&variables, sink);
-        self.import_variables(variables, decoder, ctx, sink)?;
+        self.import_variables(variables, decoder, sink)?;
         drop(index_res);
         self.import_styles(decoder, ctx, sink)
     }
@@ -369,12 +368,22 @@ impl ImportResources {
         &mut self,
         default_modes: &BTreeMap<WireGuid, Option<WireGuid>>,
         decoder: &NodeDecoder<'_>,
-        budget: &RequestMemoryBudget,
+        ctx: ResourceCtx<'_>,
+        sink: &mut ResourceSink<'_>,
         res: &mut MemoryReservation,
     ) -> DesignResult<Vec<VariableEntry>> {
         let mut entries = Vec::new();
         for (guid, slice) in std::mem::take(&mut self.variable_slices) {
             let (nc, _nc_res) = decoder.whole(slice)?;
+            capture_preserved_fields(
+                ctx.schema,
+                &nc,
+                guid,
+                ctx.capture,
+                sink.preserved,
+                ctx.budget,
+                sink.reservation,
+            )?;
             let set = variable_set_guid(&nc);
             let known_set = set.and_then(|set| Some((set, *default_modes.get(&set)?)));
             let values = match known_set {
@@ -396,8 +405,8 @@ impl ImportResources {
             };
             let alias_bytes = std::mem::size_of_val(entry.values.aliases.as_slice());
             let heap_bytes = entry.name.len().saturating_add(alias_bytes);
-            reserve_additional(budget, res, heap_bytes)?;
-            push_budgeted_vec(&mut entries, entry, budget, res)?;
+            reserve_additional(ctx.budget, res, heap_bytes)?;
+            push_budgeted_vec(&mut entries, entry, ctx.budget, res)?;
         }
         mark_missing_aliases(&mut entries);
         entries.retain(|entry| {
@@ -450,19 +459,14 @@ impl ImportResources {
             }
             valued_modes.push(mode);
         }
-        let required_mode = if self.purpose == ImportPurpose::RenderOnly {
-            default_mode
-        } else {
-            None
-        };
-        let lacks_value = lacks_required_value(required_mode, &valued_modes);
+        let lacks_value = lacks_required_value(default_mode, &valued_modes);
         if unsupported && (default_mode.is_some() || lacks_value) {
             return Err(VALUE_UNSUPPORTED);
         }
         if lacks_value {
             return Err(VALUE_MISSING);
         }
-        let alias_losses_allowed = match required_mode {
+        let alias_losses_allowed = match default_mode {
             Some(_) => 0,
             None => valued_modes.len() - 1,
         };
@@ -503,7 +507,6 @@ impl ImportResources {
         &mut self,
         variables: Vec<VariableEntry>,
         decoder: &NodeDecoder<'_>,
-        ctx: ResourceCtx<'_>,
         sink: &mut ResourceSink<'_>,
     ) -> DesignResult<()> {
         for VariableEntry {
@@ -546,15 +549,6 @@ impl ImportResources {
                     },
                 );
             }
-            capture_preserved_fields(
-                ctx.schema,
-                &nc,
-                guid,
-                ctx.capture,
-                sink.preserved,
-                ctx.budget,
-                sink.reservation,
-            )?;
         }
         Ok(())
     }

@@ -12,7 +12,7 @@ type NodeIds = BTreeMap<WireGuid, NodeId>;
 #[derive(Debug)]
 pub(super) struct AbsentRefs<'a> {
     purpose: ImportPurpose,
-    /// Every GUID in the file when a scoped import kept only some records; `None` when nothing was pruned.
+    /// Live GUIDs that exist in the file but were pruned by a scoped import; `None` when nothing was pruned.
     file_guids: Option<&'a BTreeSet<WireGuid>>,
     diagnostics: RefCell<ImportDiagnostics>,
 }

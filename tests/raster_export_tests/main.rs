@@ -16,5 +16,6 @@ mod shapes_paints;
 mod stored_text;
 mod surface_ceil;
 mod svg_export;
+mod tent_shadows;
 mod text_paint;
 mod text_shaping;

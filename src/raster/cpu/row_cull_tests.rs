@@ -269,15 +269,9 @@ fn with_round_rect_sources(mut dl: DisplayList) -> DisplayList {
 }
 
 #[test]
-fn round_rect_sources_replay_and_cull_like_their_path() {
+fn round_rect_sources_are_culled_like_their_path() {
     let (paths, rects) = (plain_scene(), with_round_rect_sources(plain_scene()));
     assert_ne!(paths.commands, rects.commands);
-    for (scale, ty) in [(1.0, 0.0), (2.0, -110.0)] {
-        for rows in [None, Some(0..24), Some(100..124)] {
-            let [path, rect] = [&paths, &rects].map(|dl| replay(dl, scale, ty, rows.clone()));
-            assert!(path.data() == rect.data(), "scale={scale} rows={rows:?}");
-        }
-    }
 
     let budget = RequestMemoryBudget::new(1024 * 1024);
     let mut backend = CpuTinySkiaBackend::new(&NoAssets, budget);

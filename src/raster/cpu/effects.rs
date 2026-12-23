@@ -17,6 +17,10 @@ use crate::raster::surface::{lerp_premul_pixel, source_over_premul};
 
 use super::{BooleanCoverage, CpuTinySkiaBackend};
 
+mod tent;
+
+pub(super) use tent::{CanvasFrame, TentEffect};
+
 const MAX_EFFECT_COORD_I64: i64 = 1_000_000;
 
 #[derive(Debug, Clone, Copy)]
@@ -136,6 +140,14 @@ impl PixelRegion {
         region.max_x = (region.max_x + pad).min(i64::from(cw));
         region.max_y = (region.max_y + pad).min(i64::from(ch));
         region.non_empty()
+    }
+
+    fn within_rows(mut self, rows: Option<(u32, u32)>) -> Option<Self> {
+        if let Some((top, bottom)) = rows {
+            self.min_y = self.min_y.max(i64::from(top));
+            self.max_y = self.max_y.min(i64::from(bottom));
+        }
+        self.non_empty()
     }
 
     fn union(self, other: Self) -> Self {
@@ -642,6 +654,23 @@ fn inner_shadow_region(o: PixelRegion, h: PixelRegion, reach: i64, spread: i64) 
     work
 }
 
+/// The shadow's colour without its own transparency.
+fn opaque_shade(color: ColorRgba) -> PremultipliedColorU8 {
+    let [r, g, b] = [color.r, color.g, color.b].map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+    PremultipliedColorU8::from_rgba(r, g, b, 255).unwrap_or(PremultipliedColorU8::TRANSPARENT)
+}
+
+/// The new colour of a soft edge pixel that holds the node's content alone, `None` for all others.
+fn shade_lone_edge(
+    px: PremultipliedColorU8,
+    own: u8,
+    shade: PremultipliedColorU8,
+    strength: f32,
+) -> Option<PremultipliedColorU8> {
+    let is_lone_edge = own != 0 && own != 255 && px.alpha().abs_diff(own) <= 1;
+    is_lone_edge.then(|| lerp_premul_pixel(px, scale_premul(shade, px.alpha()), strength))
+}
+
 /// Recolours the soft edge pixels that hold the node's content alone, and clears their `strength`.
 /// Blending over them would let the content show through. Over a backdrop the surface cannot tell
 /// content from backdrop, so there the plain blend stays; the GPU solves this per sample.
@@ -659,22 +688,17 @@ fn shade_lone_edges(
     let (left, min_y) = (region.min_x as usize, region.min_y as usize);
     let (top, bottom) = rows.unwrap_or((0, target.height()));
     let rows = min_y.max(top as usize)..(region.max_y as usize).min(bottom as usize);
-    let ColorRgba { r, g, b, a } = spec.color;
-    let [r, g, b] = [r, g, b].map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
-    let color =
-        PremultipliedColorU8::from_rgba(r, g, b, 255).unwrap_or(PremultipliedColorU8::TRANSPARENT);
+    let (shade, alpha) = (opaque_shade(spec.color), spec.color.a.clamp(0.0, 1.0));
     let (own, strength, pixels) = (own.data(), strength.data_mut(), target.pixels_mut());
     for y in rows {
         for x in 0..width {
             let (at, to) = ((y - min_y) * width + x, y * stride + left + x);
-            let (cov, px) = (own[at], pixels[to]);
-            if cov == 0 || cov == 255 || px.alpha().abs_diff(cov) > 1 {
-                continue;
-            }
             let seen = clip.map_or(1.0, |data| f32::from(data[to]) / 255.0);
-            let t = f32::from(strength[at]) / 255.0 * a.clamp(0.0, 1.0) * seen;
-            pixels[to] = lerp_premul_pixel(px, scale_premul(color, px.alpha()), t);
-            strength[at] = 0;
+            let t = f32::from(strength[at]) / 255.0 * alpha * seen;
+            if let Some(shaded) = shade_lone_edge(pixels[to], own[at], shade, t) {
+                pixels[to] = shaded;
+                strength[at] = 0;
+            }
         }
     }
 }

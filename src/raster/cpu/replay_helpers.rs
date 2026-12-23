@@ -10,6 +10,7 @@ use crate::raster::cpu::{BooleanCoverage, CpuReplayParams, CpuTinySkiaBackend, R
 use crate::raster::display_list::{
     BgBlurSpec, BooleanId, DisplayList, EffectSource, PaintCmd, PathData, PathId,
 };
+use crate::raster::effects::tent_reach_px;
 use crate::raster::paint::dilate_or_erode_alpha;
 
 impl CpuTinySkiaBackend<'_> {
@@ -159,6 +160,37 @@ pub(super) fn subtree_end(dl: &DisplayList, idx: usize, end_index: u32) -> Desig
         .ok()
         .filter(|&end| end > idx && matches!(dl.commands.get(end), Some(PaintCmd::EndSubtree)))
         .ok_or_else(|| malformed(idx, "BeginSubtree has no valid end_index"))
+}
+
+/// Band culling knows the boxes of the nodes only, so its margin must span the longest closed-form shadow.
+pub(super) fn with_tent_reach(dl: &DisplayList, params: CpuReplayParams) -> CpuReplayParams {
+    let px = |v: f32| (v * params.eff_scale).abs();
+    let reach = dl.commands.iter().filter_map(|cmd| match cmd {
+        PaintCmd::DropShadow {
+            source:
+                EffectSource::RoundRect {
+                    path,
+                    rect: [_, top, _, bottom],
+                    transform,
+                    ..
+                },
+            offset,
+            radius,
+            spread,
+            ..
+        } => {
+            let [_, own_top, _, own_bottom] = dl.path(*path)?.bounds;
+            // The spread is scaled with the shape, which in a pattern has a scale of its own.
+            let overhang = (own_top - top).max(bottom - own_bottom).max(0.0) * transform.m11;
+            let blur = tent_reach_px(*radius, params.eff_scale) as f32;
+            Some(blur + px(offset[1]) + px(*spread).max(px(overhang)) + 1.0)
+        }
+        _ => None,
+    });
+    CpuReplayParams {
+        band_cull_pad_px: reach.fold(params.band_cull_pad_px, f32::max),
+        ..params
+    }
 }
 
 pub(super) fn is_outside_band(

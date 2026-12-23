@@ -3,20 +3,23 @@ use std::sync::Arc;
 use tiny_skia::{FillRule, Paint as SkiaPaint, PathStroker, Pixmap, Shader, Transform};
 
 use crate::error::DesignResult;
-use crate::ir::{BlendMode, GradientStop, StrokeAlign, Transform2D};
+use crate::ir::{BlendMode, CapabilityDiagnostic, GradientStop, StrokeAlign, Transform2D};
 use crate::raster::display_list::{
     BooleanId, DisplayList, EffectSource, ExpandedStroke, PaintCmd, PathData, ResolvedPaint,
     StrokeAlignClip, StrokeSpec, build_skia_stroke_from_spec, expand_stroke_path_for_scale,
 };
+use crate::raster::effects::RoundRectCaster;
+use crate::raster::exact::tent::TentKind;
 use crate::raster::geometry::build_boolean_paint_rect_path;
 use crate::raster::masks::intersect_mask_in_place;
 use crate::raster::paint::{
     build_linear_gradient_shader, build_radial_gradient_shader, color_to_skia, dash_path_budgeted,
     is_custom_blend_mode, map_blend_mode,
 };
+use crate::raster::push_diagnostic_dedup_into;
 
 use super::compositing::SurfaceStack;
-use super::effects::{ShadowSource, ShadowSpec};
+use super::effects::{CanvasFrame, ShadowSource, ShadowSpec, TentEffect};
 use super::images::PaintGeometry;
 use super::row_cull::{fill_mask_rows, index_after_group};
 use super::{CachedStroke, CpuReplayParams, CpuTinySkiaBackend, ReplayView};
@@ -27,7 +30,7 @@ mod replay_helpers;
 pub(super) use replay_helpers::malformed;
 use replay_helpers::{
     is_outside_band, is_tiny_skia_hairline, max_boolean_stroke_weight, path_data, resolve_bg_blur,
-    spread_path_data, subtree_end,
+    spread_path_data, subtree_end, with_tent_reach,
 };
 
 const STROKE_CACHE_CAP_BYTES: usize = 8 * 1024 * 1024;
@@ -58,6 +61,7 @@ impl CpuTinySkiaBackend<'_> {
             viewport_ts: params.viewport_ts,
             roi_offset: (0.0, 0.0),
         };
+        let params = with_tent_reach(dl, params);
         let mut surfaces = SurfaceStack::new(target, root_view);
         let mut open_subtrees: Vec<usize> = Vec::new();
         let mut idx = 0_usize;
@@ -615,7 +619,56 @@ impl CpuTinySkiaBackend<'_> {
             fill_rule: fill_rule.to_skia(),
             transform: view.canvas_ts(transform),
         });
+        if let EffectSource::RoundRect { rect, radius, .. } = source {
+            let caster = RoundRectCaster {
+                rect,
+                radius,
+                transform,
+            };
+            if self.replay_tent_shadow(dl, surfaces, caster, sources[1], spec, kind)? {
+                return Ok(());
+            }
+        }
         self.apply_shadow(surfaces, sources, spec, kind)
+    }
+
+    /// False if the shadow has no closed form after all and must be drawn from its path.
+    fn replay_tent_shadow(
+        &mut self,
+        dl: &DisplayList,
+        surfaces: &mut SurfaceStack<'_>,
+        caster: RoundRectCaster,
+        own: ShadowSource<'_>,
+        spec: ShadowSpec,
+        kind: ShadowKind,
+    ) -> DesignResult<bool> {
+        let view = surfaces.view();
+        let frame = CanvasFrame::new(view, dl.crop_bounds);
+        let (tent_kind, own) = match kind {
+            ShadowKind::Drop { show_behind_node } => {
+                (TentKind::Drop, (!show_behind_node).then_some(own))
+            }
+            ShadowKind::Inner => (TentKind::Inner, Some(own)),
+        };
+        match TentEffect::new(tent_kind, caster, spec, (view, frame, self.eff_scale))? {
+            Ok(effect) => {
+                let rows = self.surface_rows(view, surfaces.size().1);
+                let (target, clip) = surfaces.target_and_clip();
+                self.apply_tent_shadow(target, clip, own, effect, spec, rows)?;
+                Ok(true)
+            }
+            Err(reason) => {
+                let diagnostic = CapabilityDiagnostic {
+                    code: "TentShadowFallback".to_owned(),
+                    node_id: None,
+                    message: format!(
+                        "a shadow recorded as a rounded rect is blurred from its path instead: {reason}"
+                    ),
+                };
+                push_diagnostic_dedup_into(&mut self.diagnostics, diagnostic);
+                Ok(false)
+            }
+        }
     }
 
     fn apply_shadow(

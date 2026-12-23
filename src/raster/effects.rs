@@ -1,8 +1,13 @@
 use tiny_skia::{FilterQuality, Mask, Pixmap, PixmapPaint, PremultipliedColorU8, Transform};
 
-use crate::ir::{BlendMode, ColorRgba};
+use crate::error::DesignResult;
+use crate::ir::{BlendMode, ColorRgba, Transform2D};
 
+use super::exact::tent::{TentCaster, TentKind, TentShadow};
 use super::paint;
+
+/// Skew, and difference between two scales, relative to the scale; the GPU backend allows the same.
+const UPRIGHT_SLACK: f64 = 2e-6;
 
 pub(super) fn tint_alpha_mask_into_pixmap(mask: &Mask, color: ColorRgba, out: &mut Pixmap) {
     let r = color.r.clamp(0.0, 1.0);
@@ -66,4 +71,108 @@ pub(super) fn clamp_effect_sigma(radius: f32, scale: f32) -> f32 {
         return 0.0;
     }
     (f64::from(radius) * f64::from(scale) * 0.5).clamp(0.0, 4096.0) as f32
+}
+
+/// How far a closed-form shadow reaches beyond its caster, in canvas texels.
+pub(super) fn tent_reach_px(radius: f32, eff_scale: f32) -> f64 {
+    let reach = f64::from(radius) * f64::from(eff_scale);
+    if reach.is_finite() {
+        reach.max(0.0).ceil()
+    } else {
+        0.0
+    }
+}
+
+/// `rect` and `radius` of an `EffectSource::RoundRect`, which hold the spread already.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct RoundRectCaster {
+    pub(super) rect: [f32; 4],
+    pub(super) radius: f32,
+    pub(super) transform: Transform2D,
+}
+
+/// The way from the scene to the texels of the whole canvas.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct CanvasScale {
+    pub(super) viewport: Transform,
+    /// Replaces the translation of `viewport`.
+    pub(super) shift: [f64; 2],
+    pub(super) eff_scale: f32,
+}
+
+/// The closed form (`None` if it draws nothing) and the box it can reach, in canvas texels.
+type Tent = (Option<TentShadow>, [f64; 4]);
+
+/// The inner `Err` says why this shadow has no closed form.
+pub(super) fn tent_shadow(
+    kind: TentKind,
+    caster: RoundRectCaster,
+    scale: CanvasScale,
+    offset_px: [f64; 2],
+    blur_radius: f32,
+    blend_mode: BlendMode,
+) -> DesignResult<Result<Tent, &'static str>> {
+    let blur = f64::from(blur_radius) * f64::from(scale.eff_scale);
+    if !blur.is_finite() || blur <= 0.0 {
+        return Ok(Err("its blur radius is not above 0"));
+    }
+    if blend_mode != BlendMode::Normal {
+        return Ok(Err("its blend mode is not Normal"));
+    }
+    let RoundRectCaster {
+        rect,
+        radius,
+        transform,
+    } = caster;
+    let [x0, y0, x1, y1] = rect.map(f64::from);
+    let radius = f64::from(radius);
+    let (ts, vp) = (transform, scale.viewport);
+    let through =
+        |a: f32, b: f32, c: f32, d: f32| f64::from(a) * f64::from(b) + f64::from(c) * f64::from(d);
+    let scale_x = through(vp.sx, ts.m00, vp.kx, ts.m10);
+    let skew_x = through(vp.sx, ts.m01, vp.kx, ts.m11);
+    let skew_y = through(vp.ky, ts.m00, vp.sy, ts.m10);
+    let scale_y = through(vp.ky, ts.m01, vp.sy, ts.m11);
+    let scales = [scale_x.abs(), scale_y.abs()];
+    let least_scale = scales[0].min(scales[1]);
+    let slack = least_scale * UPRIGHT_SLACK;
+    if !rect.iter().chain([&caster.radius]).all(|v| v.is_finite()) || !slack.is_finite() {
+        return Ok(Err("its rectangle is not finite"));
+    }
+    if skew_x.abs().max(skew_y.abs()) > slack {
+        return Ok(Err("its transform turns or skews the shape"));
+    }
+    if radius > 0.0 && scales[0].max(scales[1]) - least_scale > slack {
+        return Ok(Err("its transform stretches round corners"));
+    }
+    let shift_x = through(vp.sx, ts.m02, vp.kx, ts.m12) + scale.shift[0] + offset_px[0];
+    let shift_y = through(vp.ky, ts.m02, vp.sy, ts.m12) + scale.shift[1] + offset_px[1];
+    let side = |low: f64, high: f64, scale: f64, shift: f64| {
+        let [a, b] = [low, high].map(|edge| edge * scale + shift);
+        if scale < 0.0 { [b, a] } else { [a, b] }
+    };
+    let (mut x, mut y) = (
+        side(x0, x1, scale_x, shift_x),
+        side(y0, y1, scale_y, shift_y),
+    );
+    let mut corner_radius = radius * least_scale;
+    let is_empty = x0 >= x1 || y0 >= y1;
+    if is_empty {
+        // The spread left nothing: no drop shadow, and an inner shadow without a hole.
+        [x, y] = [x, y].map(|[low, high]| [f64::midpoint(low, high); 2]);
+        corner_radius = 0.0;
+    }
+    let tent = TentShadow::new(
+        kind,
+        TentCaster {
+            x,
+            y,
+            corner_radius,
+        },
+        0.0,
+        blur,
+    )?;
+    let is_visible = kind == TentKind::Inner || !is_empty;
+    let reach = [x[0] - blur, y[0] - blur, x[1] + blur, y[1] + blur];
+    Ok(Ok((is_visible.then_some(tent), reach)))
 }

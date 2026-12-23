@@ -5,6 +5,7 @@ use tiny_skia::{FillRule, Mask, Path, Point, Transform};
 use crate::error::DesignResult;
 use crate::ir::Transform2D;
 use crate::raster::display_list::{DisplayList, EffectSource, PaintCmd, ResolvedPaint};
+use crate::raster::effects::tent_reach_px;
 use crate::raster::halo::BACKDROP_FILL_RADIUS;
 use crate::raster::paint::crop_to_rows;
 
@@ -142,7 +143,15 @@ impl CpuTinySkiaBackend<'_> {
                 let px = |v: f32| (f64::from(v) * f64::from(self.eff_scale)).abs().ceil();
                 let blur = blur_pad_px(*radius, self.eff_scale) as f64;
                 let grow = blur + px(offset[1]) + px(*spread) + AA_MARGIN_PX;
-                return Ok(path_missed(*path, transform, grow).then_some(idx + 1));
+                let mut missed = path_missed(*path, transform, grow);
+                if let (PaintCmd::DropShadow { .. }, EffectSource::RoundRect { rect, .. }) =
+                    (cmd, source)
+                {
+                    let grow = tent_reach_px(*radius, self.eff_scale) + px(offset[1]);
+                    let ts = view.canvas_ts(*transform);
+                    missed &= self.draws_no_visible_row(view, *rect, ts, grow);
+                }
+                return Ok(missed.then_some(idx + 1));
             }
             PaintCmd::PushClip {
                 path,

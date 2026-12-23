@@ -1,5 +1,5 @@
-use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 
 use cosmic_text::skrifa::{
     FontRef, GlyphId, MetadataProvider, Tag,
@@ -10,8 +10,9 @@ use tiny_skia::{PathBuilder, Transform};
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    BlendMode, ColorRgba, DerivedTextGlyph, FontFaceData, NodeKind, NodeRecord, OccurrenceId,
-    PreservedFigData, ShapedGlyphRun, TextAutoResize, TextDecoration,
+    BlendMode, ColorRgba, DecorationRect, DerivedSymbolText, DerivedTextData, DerivedTextGlyph,
+    FontFaceData, NodeKind, NodeRecord, OccurrenceId, PreservedFigData, ResolvedView,
+    ShapedGlyphRun, TextAutoResize, TextDecoration, WireGuid,
 };
 use crate::raster::transforms::{skia_to_transform2d, transform2d_to_skia};
 use crate::raster::{
@@ -21,10 +22,13 @@ use crate::text_icons::emoji::{EmojiRaster, rasterize_emoji};
 
 use super::super::record_ctx::{CachedGlyphBlob, RecordContext};
 use super::super::{PaintCmd, PathData, PathId, ResolvedPaint};
-use super::decorations::{decoration_rect, decoration_span, snap_baseline};
+use super::decorations::{
+    StyledGlyph, decoration_rect, decoration_span, record_stored_decorations, snap_baseline,
+};
 use super::{
-    NodeTextPaint, TextDraw, preserved_text_matches_baseline, push_node_space_path, push_rect_path,
-    push_solid_fill, record_shaped_text, resolve_node_text_paint,
+    NodeTextPaint, TextDraw, content_differs_from_source, preserved_text_matches_baseline,
+    push_node_space_path, push_rect_path, push_solid_fill, record_shaped_text,
+    resolve_node_text_paint,
 };
 
 /// Em-space bounds of the square Figma stores as the outline of every emoji.
@@ -279,6 +283,142 @@ fn push_emoji<'g>(
     }
 }
 
+/// Glyphs saved in the file for one text; `decorations` is `None` when they have to be computed.
+#[derive(Default)]
+struct SavedGlyphs<'a> {
+    glyphs: &'a [DerivedTextGlyph],
+    glyph_blobs: &'a [u32],
+    truncation_start_index: Option<u32>,
+    decorations: Option<&'a [DecorationRect]>,
+}
+
+impl<'a> SavedGlyphs<'a> {
+    fn of_symbol(text: &'a DerivedSymbolText) -> Self {
+        Self {
+            glyphs: &text.glyphs,
+            truncation_start_index: text.truncation_start_index,
+            ..Self::default()
+        }
+    }
+
+    fn of_record(text: &'a DerivedTextData) -> Self {
+        Self {
+            glyphs: &text.glyphs,
+            glyph_blobs: &text.glyph_blobs,
+            truncation_start_index: text.truncation_start_index,
+            decorations: None,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.glyphs.is_empty() && self.glyph_blobs.is_empty()
+    }
+}
+
+fn text_guid(preserved: &PreservedFigData, draw: &TextDraw<'_>) -> Option<WireGuid> {
+    draw.node
+        .wire_guid
+        .or_else(|| preserved.source_to_wire.get(&draw.node.id).copied())
+        .or_else(|| preserved.source_to_wire.get(draw.source_id).copied())
+}
+
+/// The enclosing instances from the outermost inwards, then `leaf`: the paths stored geometry is keyed by.
+fn instance_trail(
+    resolved: &ResolvedView,
+    preserved: &PreservedFigData,
+    occ_id: &OccurrenceId,
+    leaf: WireGuid,
+) -> Vec<WireGuid> {
+    let mut trail = vec![leaf];
+    let parent_of =
+        |occ: &OccurrenceId| resolved.instances.get(occ).and_then(|o| o.parent.as_ref());
+    let mut parent = parent_of(occ_id);
+    while let Some(occ) = parent {
+        if let Some(outer) = resolved.instances.get(occ)
+            && outer.effective_node.kind == NodeKind::Instance
+        {
+            let guid = outer.effective_node.wire_guid;
+            let by_id = || preserved.source_to_wire.get(&outer.source_node_id).copied();
+            // No stored path can name an instance without a GUID, so nothing further out counts.
+            let Some(guid) = guid.or_else(by_id) else {
+                break;
+            };
+            trail.push(guid);
+        }
+        parent = parent_of(occ);
+    }
+    trail.reverse();
+    trail
+}
+
+/// The glyphs that belong to a box from stored geometry, whatever the text looks like by now.
+fn stored_glyphs<'a>(
+    ctx: &RecordContext<'a>,
+    draw: &TextDraw<'_>,
+    preserved: &'a PreservedFigData,
+) -> Option<SavedGlyphs<'a>> {
+    let leaf = text_guid(preserved, draw)?;
+    let trail = instance_trail(ctx.resolved, preserved, draw.occ_id, leaf);
+    let message = preserved.wire_store.render_only.as_ref();
+    let table = message.map(|message| &message.render_facts().decorations);
+    let rects_of = |path: &[WireGuid]| table.and_then(|t| Some(t.rects(t.get(path)?)));
+
+    let nothing_invalidated = BTreeSet::new();
+    let symbol = preserved.lookup_derived_symbol_text(ctx.doc, draw.occ_id, &nothing_invalidated);
+    let in_instance = (0..trail.len() - 1).find_map(|start| rects_of(&trail[start..]));
+    if symbol.is_some() || in_instance.is_some() {
+        // An entry without glyphs means none are stored for this instance, so the master's do not apply.
+        return Some(SavedGlyphs {
+            decorations: in_instance,
+            ..symbol.map(SavedGlyphs::of_symbol).unwrap_or_default()
+        });
+    }
+    // The master's glyphs spell the master's text, which an override may have replaced.
+    if trail.len() > 1 && content_differs_from_source(ctx.doc, draw.source_id, draw.node) {
+        return None;
+    }
+    Some(SavedGlyphs {
+        decorations: rects_of(&[leaf]),
+        ..SavedGlyphs::of_record(preserved.derived_text.get(&leaf)?)
+    })
+}
+
+/// Saved glyphs that still fit the size and content of a text whose box was computed.
+fn matching_glyphs<'a>(
+    ctx: &mut RecordContext<'a>,
+    draw: &TextDraw<'_>,
+    preserved: &'a PreservedFigData,
+) -> Option<SavedGlyphs<'a>> {
+    let doc = ctx.doc;
+    if !preserved.derived_symbol_text.is_empty() {
+        let invalidated = ctx.preserved_invalidated_nodes();
+        let symbol = preserved
+            .lookup_derived_symbol_text(doc, draw.occ_id, invalidated)
+            .filter(|dt| {
+                !dt.glyphs.is_empty()
+                    && dt.effective_layout_size().is_none_or(|(ew, eh)| {
+                        (ew - draw.w).abs() <= 1.5 && (eh - draw.h).abs() <= 1.5
+                    })
+            });
+        if let Some(symbol) = symbol {
+            return Some(SavedGlyphs::of_symbol(symbol));
+        }
+    }
+    let guid = text_guid(preserved, draw)?;
+    let saved = SavedGlyphs::of_record(preserved.derived_text.get(&guid)?);
+    let resized = preserved.saved_geometry.get(&guid).is_some_and(|size| {
+        size.size_x.is_finite()
+            && size.size_y.is_finite()
+            && size.size_x > 0.0
+            && size.size_y > 0.0
+            && ((size.size_x - draw.w).abs() > 1.0 || (size.size_y - draw.h).abs() > 1.0)
+    });
+    let usable = !saved.is_empty()
+        && !resized
+        && preserved_text_matches_baseline(doc, draw.source_id, draw.node, saved.glyphs);
+    usable.then_some(saved)
+}
+
 pub(super) fn record_preserved_glyphs(
     ctx: &mut RecordContext<'_>,
     draw: &TextDraw<'_>,
@@ -288,54 +428,25 @@ pub(super) fn record_preserved_glyphs(
     let Some(preserved) = doc.preserved.as_deref() else {
         return Ok(false);
     };
-    let sym_dt = if preserved.derived_symbol_text.is_empty() {
-        None
+    let saved = if draw.uses_stored {
+        stored_glyphs(ctx, draw, preserved)
     } else {
-        let invalidated = ctx.preserved_invalidated_nodes();
-        preserved
-            .lookup_derived_symbol_text(doc, draw.occ_id, invalidated)
-            .filter(|dt| {
-                !dt.glyphs.is_empty()
-                    && dt.effective_layout_size().is_none_or(|(ew, eh)| {
-                        (ew - draw.w).abs() <= 1.5 && (eh - draw.h).abs() <= 1.5
-                    })
-            })
+        matching_glyphs(ctx, draw, preserved)
     };
-    let (glyphs, glyph_blobs, truncation_start_index): (&[DerivedTextGlyph], &[u32], Option<u32>) =
-        if let Some(sym_dt) = sym_dt {
-            (sym_dt.glyphs.as_slice(), &[], sym_dt.truncation_start_index)
-        } else {
-            let Some(guid) = node
-                .wire_guid
-                .or_else(|| preserved.source_to_wire.get(&node.id).copied())
-                .or_else(|| preserved.source_to_wire.get(draw.source_id).copied())
-            else {
-                return Ok(false);
-            };
-            let Some(snap) = preserved.derived_text.get(&guid) else {
-                return Ok(false);
-            };
-            if snap.glyphs.is_empty() && snap.glyph_blobs.is_empty() {
-                return Ok(false);
-            }
-            if let Some(saved) = preserved.saved_geometry.get(&guid)
-                && saved.size_x.is_finite()
-                && saved.size_y.is_finite()
-                && saved.size_x > 0.0
-                && saved.size_y > 0.0
-                && ((saved.size_x - draw.w).abs() > 1.0 || (saved.size_y - draw.h).abs() > 1.0)
-            {
-                return Ok(false);
-            }
-            if !preserved_text_matches_baseline(doc, draw.source_id, node, &snap.glyphs) {
-                return Ok(false);
-            }
-            (
-                snap.glyphs.as_slice(),
-                snap.glyph_blobs.as_slice(),
-                snap.truncation_start_index,
-            )
-        };
+    let Some(saved) = saved else {
+        return Ok(false);
+    };
+    if saved.is_empty() {
+        return Ok(false);
+    }
+    let SavedGlyphs {
+        glyphs,
+        glyph_blobs,
+        truncation_start_index,
+        decorations: stored_decorations,
+    } = saved;
+    let needs_styled_glyphs =
+        stored_decorations.is_some_and(|rects| rects.iter().any(|rect| rect.style_id != 0));
 
     let paint = resolve_node_text_paint(ctx, node)?;
     let text = node.text.as_ref();
@@ -347,6 +458,8 @@ pub(super) fn record_preserved_glyphs(
         || text.is_some_and(|t| t.auto_resize == TextAutoResize::Truncate);
     let mut drawn = 0_usize;
     let mut emoji_cache = EmojiCache::new();
+    let mut styled_glyphs = Vec::new();
+    let mut computed_decoration = false;
 
     for (idx, glyph) in glyphs.iter().enumerate() {
         if let Some(trunc_idx) = truncation_start_index
@@ -354,6 +467,22 @@ pub(super) fn record_preserved_glyphs(
         {
             continue;
         }
+        let has_pos = glyph.position_x.is_some() || glyph.position_y.is_some();
+        let px = glyph.position_x.filter(|v| v.is_finite()).unwrap_or(0.0);
+        let py = glyph.position_y.filter(|v| v.is_finite()).unwrap_or(0.0);
+        let run_style = text.and_then(|t| {
+            let byte_idx = utf16_offset_to_utf8(&t.content, glyph.first_character? as usize);
+            run_style_for_cluster(t, byte_idx)
+        });
+        let run_color = text.and_then(|t| run_own_color(doc, ctx.resolved, t, run_style));
+
+        if needs_styled_glyphs && run_style.is_some() {
+            styled_glyphs.push(StyledGlyph {
+                position: [px, py],
+                color: run_color,
+            });
+        }
+
         let is_emoji = !glyph.emoji_code_points.is_empty();
         let path = decode_glyph_blob(ctx, preserved, node, glyph.commands_blob)?;
         let bounds = match path {
@@ -362,9 +491,6 @@ pub(super) fn record_preserved_glyphs(
             None => continue,
         };
 
-        let has_pos = glyph.position_x.is_some() || glyph.position_y.is_some();
-        let px = glyph.position_x.filter(|v| v.is_finite()).unwrap_or(0.0);
-        let py = glyph.position_y.filter(|v| v.is_finite()).unwrap_or(0.0);
         let rot_rad = Some(glyph.rotation)
             .filter(|v| v.is_finite())
             .unwrap_or(0.0);
@@ -382,12 +508,6 @@ pub(super) fn record_preserved_glyphs(
         if rot_rad.abs() > 1e-5 {
             placed = placed.pre_rotate(-rot_rad.to_degrees());
         }
-
-        let run_style = text.and_then(|t| {
-            let byte_idx = utf16_offset_to_utf8(&t.content, glyph.first_character? as usize);
-            run_style_for_cluster(t, byte_idx)
-        });
-        let run_color = text.and_then(|t| run_own_color(doc, ctx.resolved, t, run_style));
 
         if is_emoji {
             // The blob is only a placeholder square, so its bounds matter and its fill does not.
@@ -417,7 +537,8 @@ pub(super) fn record_preserved_glyphs(
             push_placed_glyph(ctx, draw, path, glyph_ts, run_color, &paint)?;
         }
 
-        if node.kind == NodeKind::Text
+        if stored_decorations.is_none()
+            && node.kind == NodeKind::Text
             && is_em_normalized
             && snap_baselines
             && !matches!(paint, NodeTextPaint::Hidden)
@@ -434,6 +555,7 @@ pub(super) fn record_preserved_glyphs(
             if let Some(rect) = decoration_rect(deco, font_size, [px, glyph_y], span) {
                 let deco_path = push_rect_path(ctx, rect)?;
                 push_node_space_path(ctx, draw, deco_path, run_color, &paint)?;
+                computed_decoration = true;
             }
         }
         drawn += 1;
@@ -454,7 +576,19 @@ pub(super) fn record_preserved_glyphs(
             }
         }
     }
-    Ok(drawn > 0)
+    if drawn == 0 {
+        return Ok(false);
+    }
+    if let Some(rects) = stored_decorations {
+        record_stored_decorations(ctx, draw, rects, &styled_glyphs, &paint)?;
+    } else if draw.uses_stored && computed_decoration {
+        ctx.emit_diag(
+            "StoredDecorationsMissing",
+            node.id.as_str(),
+            "the file stores no decoration boxes for this text; they were computed".to_owned(),
+        )?;
+    }
+    Ok(true)
 }
 
 struct EmPen<'p, P> {

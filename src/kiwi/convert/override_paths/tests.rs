@@ -339,6 +339,49 @@ fn stored_facts_of_one_layer_keep_the_first_and_are_reported() {
 }
 
 #[test]
+fn a_layer_with_text_box_and_decorations_is_counted_once() {
+    let mut f = Fixture::default();
+    f.add(10, 1, "SYMBOL", vec![]);
+    f.add(11, 10, "TEXT", key(900));
+    f.add(12, 10, "TEXT", key(900));
+    f.instance(50, 1, symbol_data(10, &[]));
+    // 802 has only a text, 803 no text; 900 is ambiguous.
+    let mut facts = stored_facts(&f, &[&[50, 800], &[50, 803], &[50, 900]]);
+    let mut preserved = PreservedFigData::default();
+    let texts = &mut preserved.derived_symbol_text;
+    for path in ["1:50/1:800", "1:50/1:802", "1:50/1:900"] {
+        texts.insert(path.to_owned(), glyph_text(1));
+    }
+
+    let out = f.finish_with(&mut preserved, &mut facts);
+    assert_eq!(count(&out, "UnresolvedOverridePath"), 3);
+    assert_eq!(count(&out, "AmbiguousOverrideKey"), 1);
+    assert!(preserved.derived_symbol_text.contains_key("1:50/1:11"));
+    assert!(facts.boxes.get(&gs(&[50, 11])).is_some());
+    assert!(facts.decorations.get(&gs(&[50, 11])).is_some());
+}
+
+#[test]
+fn an_unset_guid_in_a_stored_path_is_unresolved() {
+    let mut f = Fixture::default();
+    f.add(10, 1, "SYMBOL", vec![]);
+    let unset = WireGuid::new(u32::MAX, u32::MAX);
+    f.add(11, 10, "FRAME", vec![("overrideKey", guid_to_kiwi(unset))]);
+    f.instance(50, 1, symbol_data(10, &[]));
+    let mut facts = RenderFacts::default();
+    let mut res = f.budget.try_reserve(0).expect("reservation");
+    let size = Some([1.0; 2]);
+    let boxes = &mut facts.boxes;
+    boxes
+        .push(&[g(50), unset], size, None, &f.budget, &mut res)
+        .expect("box");
+
+    let out = f.finish_with(&mut PreservedFigData::default(), &mut facts);
+    assert_eq!(count(&out, "UnresolvedOverridePath"), 1);
+    assert!(facts.boxes.get(&gs(&[50, 11])).is_none());
+}
+
+#[test]
 fn only_stored_boxes_count_unresolved_segments() {
     let mut f = Fixture::default();
     f.add(10, 1, "SYMBOL", vec![]);
@@ -413,4 +456,35 @@ fn non_finite_sizes_are_reported_once_per_field() {
     assert_eq!(count(&out, "NonFiniteSizeSanitized"), 3);
     let samples = &out.entries()["NonFiniteSizeSanitized"].sample_node_ids;
     assert_eq!(samples, &["n11"]);
+}
+
+#[test]
+fn non_finite_boxes_of_sublayers_are_reported() {
+    let mut f = Fixture::default();
+    let broken = Transform2D {
+        m00: f32::NAN,
+        ..Transform2D::identity()
+    };
+    let layout = obj(vec![("layoutSize", vector_to_kiwi(1.0, 1.0))]);
+    let rows = vec![
+        obj(vec![("size", vector_to_kiwi(f32::NAN, 1.0))]),
+        obj(vec![
+            ("size", vector_to_kiwi(2.0, 1.0)),
+            ("transform", matrix_to_kiwi(broken)),
+        ]),
+        // The layout size is what the text uses, so only the box of the layer is broken.
+        obj(vec![
+            ("size", vector_to_kiwi(f32::INFINITY, 1.0)),
+            ("derivedTextData", layout),
+        ]),
+        // Here the size stands for the text and must not be counted twice.
+        obj(vec![
+            ("size", vector_to_kiwi(f32::INFINITY, 1.0)),
+            ("derivedTextData", obj(vec![])),
+        ]),
+    ];
+    let extra = vec![("derivedSymbolData", KiwiValue::Array(rows))];
+    f.add(50, 1, "INSTANCE", extra);
+    let out = f.finish(&mut PreservedFigData::default());
+    assert_eq!(count(&out, "NonFiniteSizeSanitized"), 4);
 }

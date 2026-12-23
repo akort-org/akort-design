@@ -1,17 +1,21 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
 
+use crate::fixtures::KIWI_SCHEMA_BIN;
 use crate::ir::{NodeKind as NK, *};
-use crate::kiwi::convert::compile_fig;
 use crate::kiwi::convert::utf::{guid_to_kiwi as g2k, vector_to_kiwi};
+use crate::kiwi::convert::{FigImportSource, compile_fig, import_fig_for_render};
+use crate::kiwi::render_scan::RenderScope;
 use crate::kiwi::schema_table::{
     KiwiValue as K, decode_binary_schema_with_limits as dec_sc,
-    decode_message_exact_with_limits as dec_msg, try_default_fig_schema,
+    decode_message_exact_with_limits as dec_msg, encode_message, try_default_fig_schema,
 };
 use crate::kiwi::wire::{
     decode_fig_container_with_limits as dec_fig, read_zip_archive_with_limits as read_zip,
 };
+use crate::kiwi::{FIG_KIWI_DEFAULT_VERSION, FigContainerKind, encode_fig_container};
 use crate::limits::{DesignLimits, RequestMemoryBudget};
+use crate::scene::expand_subtree;
 
 use super::super::absent_refs::AbsentRefs;
 use super::super::import_pass::ImportPurpose;
@@ -264,4 +268,187 @@ fn component_prop_assignment_var_value_fallback_and_parent_prop_def_canonicaliza
         ];
         assert_eq!(got, exp);
     });
+}
+
+type Fields = Vec<(&'static str, K)>;
+
+fn local(id: u32) -> K {
+    g2k(WireGuid::new(1, id))
+}
+
+fn solid(red: f32) -> K {
+    let color = kobj!("r" => K::Float(red), "g" => K::Float(0.0), "b" => K::Float(0.0), "a" => K::Float(1.0));
+    let paint = kobj!("type" => K::enum_named("SOLID"), "color" => color, "opacity" => K::Float(1.0), "visible" => K::Bool(true));
+    K::Array(vec![paint])
+}
+
+fn style(id: u32) -> K {
+    kobj!("guid" => local(id))
+}
+
+fn bound(field: &str, variable: u32) -> K {
+    let alias = kobj!("alias" => style(variable));
+    let entry =
+        kobj!("variableField" => K::enum_named(field), "variableData" => kobj!("value" => alias));
+    kobj!("entries" => K::Array(vec![entry]))
+}
+
+/// The `symbolData` of an instance of `symbol`, with a row for each path.
+fn overriding(symbol: u32, rows: Vec<(Vec<u32>, Fields)>) -> Fields {
+    let rows = rows.into_iter().map(|(path, fields)| {
+        let guids = path.into_iter().map(local).collect();
+        let mut row: BTreeMap<String, K> =
+            fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
+        row.insert("guidPath".to_owned(), kobj!("guids" => K::Array(guids)));
+        K::Object(row)
+    });
+    let rows = K::Array(rows.collect());
+    vec![(
+        "symbolData",
+        kobj!("symbolID" => local(symbol), "symbolOverrides" => rows),
+    )]
+}
+
+/// A render-only import of component 10 with the rectangle 11, and of `extra` nodes on the page.
+fn render_only(extra: Vec<(u32, u32, &str, Fields)>) -> AkDesignDocument {
+    let blur = kobj!("type" => K::enum_named("FOREGROUND_BLUR"), "radius" => K::Float(4.0), "visible" => K::Bool(true));
+    let rectangle = vec![
+        ("fillPaints", solid(0.25)),
+        ("styleIdForFill", style(90)),
+        ("effects", K::Array(vec![blur])),
+        ("cornerRadius", K::Float(3.0)),
+        (
+            "variableConsumptionMap",
+            bound("RECTANGLE_TOP_LEFT_CORNER_RADIUS", 80),
+        ),
+    ];
+    let mut nodes = vec![
+        (10, 1, "SYMBOL", vec![]),
+        (11, 10, "ROUNDED_RECTANGLE", rectangle),
+    ];
+    nodes.extend(extra);
+    let record = |id: u32, parent: Option<u32>, node_type: &str, fields: Fields| {
+        let mut out = kmap!(
+            "guid" => local(id),
+            "phase" => K::enum_named("CREATED"),
+            "type" => K::enum_named(node_type),
+            "name" => K::String(format!("n{id}")),
+            "size" => vector_to_kiwi(9.0, 9.0),
+        );
+        if let Some(parent) = parent {
+            let position = K::String(format!("{id:06}"));
+            out.insert(
+                "parentIndex".to_owned(),
+                kobj!("guid" => local(parent), "position" => position),
+            );
+        }
+        out.extend(fields.into_iter().map(|(k, v)| (k.to_owned(), v)));
+        K::Object(out)
+    };
+    let mut records = vec![
+        record(0, None, "DOCUMENT", vec![]),
+        record(1, Some(0), "CANVAS", vec![]),
+    ];
+    for (id, parent, node_type, fields) in nodes {
+        records.push(record(id, Some(parent), node_type, fields));
+    }
+    let message =
+        kobj!("type" => K::enum_named("NODE_CHANGES"), "nodeChanges" => K::Array(records));
+    let schema = try_default_fig_schema().unwrap();
+    let data = encode_message(schema, "Message", &message).unwrap();
+    let kind = FigContainerKind::Design;
+    let bytes = encode_fig_container(kind, FIG_KIWI_DEFAULT_VERSION, KIWI_SCHEMA_BIN, &data);
+    let (bytes, budget) = (bytes.unwrap(), RequestMemoryBudget::default());
+    let (source, scope) = (FigImportSource::Bytes(&bytes), RenderScope::Document);
+    let (doc, _assets) =
+        import_fig_for_render(source, scope, &budget, &DesignLimits::default()).unwrap();
+    doc.clone()
+}
+
+/// The rectangle of component 10 as the instance 20 draws it.
+fn drawn(doc: &AkDesignDocument) -> NodeRecord {
+    let layer = NodeId::new("1:11");
+    let mut found = expand_subtree(doc, &NodeId::new("1:20"))
+        .unwrap()
+        .into_values()
+        .filter(|occurrence| occurrence.source_node_id == layer);
+    let node = found.next().unwrap().effective_node;
+    assert_eq!(found.count(), 0);
+    node
+}
+
+/// The rectangle as component 10 has it, and as an instance with one row for it draws it.
+fn master_and_drawn(row: Fields) -> (NodeRecord, NodeRecord) {
+    let instance = overriding(10, vec![(vec![11], row)]);
+    let doc = render_only(vec![(20, 1, "INSTANCE", instance)]);
+    let master = doc.nodes[&NodeId::new("1:11")].clone();
+    assert_eq!(master.style_refs["fill"], "1:90");
+    assert_eq!(master.effects.len(), 1);
+    assert_eq!(master.corner_radii, CornerRadii::uniform(3.0));
+    assert_eq!(master.variable_bindings.fields["top_left_radius"], "1:80");
+    (master, drawn(&doc))
+}
+
+#[test]
+fn a_style_only_row_swaps_the_style_and_nothing_else() {
+    let (master, drawn) = master_and_drawn(vec![("styleIdForFill", style(91))]);
+    assert_eq!(drawn.style_refs["fill"], "1:91");
+    assert_eq!(drawn.fills, master.fills);
+    assert_eq!(drawn.effects, master.effects);
+    assert_eq!(drawn.corner_radii, master.corner_radii);
+    assert_eq!(drawn.variable_bindings, master.variable_bindings);
+}
+
+#[test]
+fn an_inline_paint_detaches_the_style_of_the_component() {
+    let (master, drawn) = master_and_drawn(vec![("fillPaints", solid(0.75))]);
+    assert!(!drawn.style_refs.contains_key("fill"));
+    let color = ColorRgba::new(0.75, 0.0, 0.0, 1.0);
+    let token_ref = None;
+    assert_eq!(drawn.fills.len(), 1);
+    assert_eq!(drawn.fills[0].kind, PK::Solid { color, token_ref });
+    assert_ne!(drawn.fills, master.fills);
+}
+
+#[test]
+fn an_empty_effect_list_clears_the_effects_of_the_component() {
+    let (master, drawn) = master_and_drawn(vec![("effects", K::Array(vec![]))]);
+    assert!(drawn.effects.is_empty());
+    assert_eq!(drawn.style_refs, master.style_refs);
+}
+
+#[test]
+fn an_outer_override_beats_an_inner_one_of_the_same_field() {
+    let radius = |value| ("cornerRadius", K::Float(value));
+    let inner = vec![
+        radius(5.0),
+        ("styleIdForFill", style(91)),
+        ("blendMode", K::enum_named("MULTIPLY")),
+    ];
+    let outer = vec![radius(8.0), ("styleIdForFill", style(92))];
+    let doc = render_only(vec![
+        (12, 1, "SYMBOL", vec![]),
+        (13, 12, "INSTANCE", overriding(10, vec![(vec![11], inner)])),
+        (
+            20,
+            1,
+            "INSTANCE",
+            overriding(12, vec![(vec![13, 11], outer)]),
+        ),
+    ]);
+    let drawn = drawn(&doc);
+    assert_eq!(drawn.corner_radii, CornerRadii::uniform(8.0));
+    assert_eq!(drawn.style_refs["fill"], "1:92");
+    assert_eq!(drawn.blend_mode, BlendMode::Multiply);
+}
+
+#[test]
+fn a_bound_radius_replaces_the_binding_of_the_component() {
+    let (_, drawn) = master_and_drawn(vec![
+        ("cornerRadius", K::Float(6.0)),
+        ("variableConsumptionMap", bound("CORNER_RADIUS", 81)),
+    ]);
+    assert_eq!(drawn.corner_radii, CornerRadii::uniform(6.0));
+    let expected = kmap!("corner_radius" => "1:81".to_owned());
+    assert_eq!(drawn.variable_bindings.fields, expected);
 }

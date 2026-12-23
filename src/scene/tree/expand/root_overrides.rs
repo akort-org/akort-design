@@ -2,7 +2,9 @@
 
 use crate::ir::{NodeRecord, OverrideValue};
 
-use super::super::query::{OverrideFlags, ScopedOverride, apply_matching_overrides};
+use super::super::query::{
+    OverrideFlags, ScopedOverride, apply_matching_overrides, override_matches,
+};
 
 /// The names by which an override can address one node.
 #[derive(Clone, Copy)]
@@ -18,33 +20,8 @@ pub(super) fn apply_all_but_layers(
     at: OverrideTarget<'_>,
     overrides: &[ScopedOverride],
 ) -> OverrideFlags {
-    apply_runs(inst, at, overrides, false)
-}
-
-/// Second pass, once the instance has the strokes, layout and bindings of its component.
-pub(super) fn apply_layers_only(
-    inst: &mut NodeRecord,
-    at: OverrideTarget<'_>,
-    overrides: &[ScopedOverride],
-) {
-    apply_runs(inst, at, overrides, true);
-}
-
-fn is_layer(ov: &ScopedOverride) -> bool {
-    matches!(ov.value, OverrideValue::Layer(_))
-}
-
-fn apply_runs(
-    inst: &mut NodeRecord,
-    at: OverrideTarget<'_>,
-    overrides: &[ScopedOverride],
-    layers: bool,
-) -> OverrideFlags {
     let mut all = OverrideFlags::default();
-    for run in overrides.chunk_by(|a, b| is_layer(a) == is_layer(b)) {
-        if run.first().is_some_and(is_layer) != layers {
-            continue;
-        }
+    for run in overrides.split(is_layer) {
         let flags =
             apply_matching_overrides(inst, at.rel_path, at.source_rel_path, at.segment, run);
         all.fills_overridden |= flags.fills_overridden;
@@ -54,6 +31,25 @@ fn apply_runs(
         all.component_swapped |= flags.component_swapped;
     }
     all
+}
+
+/// Second pass, after inheritance: repeats all from the first `Layer` on, so a later paint still beats an earlier layer.
+pub(super) fn apply_from_first_layer(
+    inst: &mut NodeRecord,
+    at: OverrideTarget<'_>,
+    overrides: &[ScopedOverride],
+) {
+    let (path, source_path) = (at.rel_path, at.source_rel_path);
+    let first = overrides.iter().position(|ov| {
+        is_layer(ov) && override_matches(inst, &ov.target_path, path, source_path, at.segment)
+    });
+    if let Some(first) = first {
+        apply_matching_overrides(inst, path, source_path, at.segment, &overrides[first..]);
+    }
+}
+
+fn is_layer(ov: &ScopedOverride) -> bool {
+    matches!(ov.value, OverrideValue::Layer(_))
 }
 
 /// Applies the last fills aimed at one of the instance's own `components`; returns whether there were any.
@@ -78,5 +74,5 @@ pub(super) fn apply_root_fills(
         target_path: at.rel_path.to_owned(),
         value: found.value.clone(),
     };
-    apply_runs(inst, at, std::slice::from_ref(&root), false).fills_overridden
+    apply_all_but_layers(inst, at, std::slice::from_ref(&root)).fills_overridden
 }

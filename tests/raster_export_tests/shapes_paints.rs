@@ -28,8 +28,8 @@ fn deterministic_png_sha256_comprehensive_scene() {
         .render_node(&NodeId::new("card"), &opts)
         .expect("second render");
 
-    assert_eq!(out1.image.width, 240);
-    assert_eq!(out1.image.height, 180);
+    assert_eq!(out1.image.width, 254);
+    assert_eq!(out1.image.height, 194);
     assert_eq!(out1.png_bytes, out2.png_bytes);
     assert_eq!(out1.png_sha256, out2.png_sha256);
     assert!(out1.png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
@@ -528,7 +528,7 @@ fn f76_line_and_triangle_arrow_caps_render_in_png_and_svg() {
 
     let count_wing_pixels = |img: &RgbaImage| -> usize {
         let mut count = 0;
-        for y in 12..17 {
+        for y in 12..16 {
             for x in 105..125 {
                 let px = pixel_at(img, x, y);
                 if px[0] > 150 && px[3] > 50 {

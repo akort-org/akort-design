@@ -509,5 +509,5 @@ fn baked_vector_stroke_respects_alignment_only_when_closed() {
     let outside = render(&closed, StrokeAlign::Outside);
     check(&outside, "outside", &|baked, shape| baked && !shape);
     let open = render(OPEN, StrokeAlign::Inside);
-    check(&open, "open", &|baked, _| baked);
+    check(&open, "open", &|_, shape| shape);
 }

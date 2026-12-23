@@ -18,7 +18,7 @@ use super::record_boolean::record_boolean_operation;
 use super::record_ctx::RecordContext;
 use super::record_icons::record_icon_node;
 use super::record_pattern::try_record_pattern_fill;
-use super::record_strokes::{emit_node_strokes, prepare_node_strokes};
+use super::record_strokes::{PreparedNodeStrokes, emit_node_strokes, prepare_node_strokes};
 use super::record_text::record_text_node;
 use super::{
     BgBlurSpec, EffectSource, PaintCmd, PathData, PathFillRule, PathId,
@@ -407,7 +407,8 @@ fn record_node_content(
         record_drop_shadows(ctx, node, source)?;
     }
 
-    let mut deferred_strokes = None;
+    let mut pending_strokes = None;
+    let mut has_shape_body = false;
     match node.kind {
         NodeKind::Text | NodeKind::TextPath => {
             ctx.collect_node_paint_diagnostics(node, true, true)?;
@@ -421,30 +422,64 @@ fn record_node_content(
             let prepared = prepare_node_strokes(ctx, node, &occ.source_id, w, h)?;
             if shape.exists() {
                 record_shape_fills(ctx, node, frame, &mut shape)?;
-                if has_visible_effect(node, |k| matches!(k, EffectKind::InnerShadow { .. }))
-                    && let Some(source) = shape.effect_source(ctx, world_ts)?
-                {
-                    record_inner_shadows(ctx, node, source)?;
-                }
-                deferred_strokes = Some(prepared);
+                has_shape_body = true;
+                pending_strokes = Some(prepared);
             } else if prepared.has_geometry() {
                 ctx.collect_node_paint_diagnostics(node, true, false)?;
-                deferred_strokes = Some(prepared);
+                pending_strokes = Some(prepared);
             } else {
                 ctx.collect_node_paint_diagnostics(node, true, true)?;
             }
         }
     }
 
-    record_node_children(ctx, occ, frame, &mut shape)?;
-
-    if let Some(prepared) = deferred_strokes
-        && !node.strokes.is_empty()
-    {
-        let shape_ref = shape.recorded(ctx)?;
-        emit_node_strokes(ctx, node, world_ts, w, h, shape_ref, prepared)?;
+    if is_unclipped_frame(node) {
+        record_node_strokes(ctx, node, frame, &mut shape, pending_strokes.take())?;
     }
-    Ok(())
+    record_node_children(ctx, occ, frame, &mut shape)?;
+    if has_shape_body
+        && has_visible_effect(node, |k| matches!(k, EffectKind::InnerShadow { .. }))
+        && let Some(source) = shape.effect_source(ctx, world_ts)?
+    {
+        record_inner_shadows(ctx, node, source)?;
+    }
+    record_node_strokes(ctx, node, frame, &mut shape, pending_strokes)
+}
+
+fn record_node_strokes(
+    ctx: &mut RecordContext<'_>,
+    node: &NodeRecord,
+    frame: NodeFrame,
+    shape: &mut ShapePath,
+    prepared: Option<PreparedNodeStrokes>,
+) -> DesignResult<()> {
+    let Some(prepared) = prepared.filter(|_| !node.strokes.is_empty()) else {
+        return Ok(());
+    };
+    let shape_ref = shape.recorded(ctx)?;
+    let NodeFrame { world_ts, w, h, .. } = frame;
+    emit_node_strokes(ctx, node, world_ts, w, h, shape_ref, prepared)
+}
+
+fn is_unclipped_frame(node: &NodeRecord) -> bool {
+    !node.clips_content
+        && matches!(
+            node.kind,
+            NodeKind::Frame
+                | NodeKind::Component
+                | NodeKind::ComponentSet
+                | NodeKind::Instance
+                | NodeKind::Section
+        )
+}
+
+/// Layout bounds keep the full spread even where it is not painted.
+fn painted_spread(node: &NodeRecord, spread: f32) -> f32 {
+    if is_unclipped_frame(node) {
+        0.0
+    } else {
+        spread
+    }
 }
 
 fn record_node_children(
@@ -614,7 +649,7 @@ pub(super) fn record_drop_shadows(
                 color,
                 offset: [offset_x, offset_y],
                 radius,
-                spread,
+                spread: painted_spread(node, spread),
                 show_behind_node: show_shadow_behind_node,
                 blend_mode: effect.blend_mode,
             })?;
@@ -642,7 +677,7 @@ pub(super) fn record_inner_shadows(
                 color,
                 offset: [offset_x, offset_y],
                 radius,
-                spread,
+                spread: painted_spread(node, spread),
                 blend_mode: effect.blend_mode,
             })?;
         }

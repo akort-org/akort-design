@@ -1,4 +1,6 @@
 //! Reads one record in a single walk: what it is, and which nodes, blobs and resources it refers to.
+use std::ops::Range;
+
 use crate::error::{DesignError, DesignResult};
 use crate::ir::WireGuid;
 use crate::kiwi::convert::internal_components::MasterKind;
@@ -40,7 +42,22 @@ const STYLE_FIELDS: &[&str] = &[
     "inheritGridStyleID",
 ];
 
-/// What a field means for the GUIDs below it.
+/// The types that are drawn from size, radii and arc; their stored outlines serve only for dashes.
+///
+/// Every other type keeps its outlines, also one this list merely misses.
+const PLAIN_SHAPES: [&str; 9] = [
+    "FRAME",
+    "SECTION",
+    "GROUP",
+    "RECTANGLE",
+    "ROUNDED_RECTANGLE",
+    "ELLIPSE",
+    "LINE",
+    "SYMBOL",
+    "INSTANCE",
+];
+
+/// What a field means for the GUIDs and blobs below it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Role {
     Plain,
@@ -56,6 +73,10 @@ enum Role {
     Style,
     /// Followed, but its paints are not those of the node.
     Unbound,
+    /// `derivedSymbolData`: like [`Self::Unbound`], and no outline in it is ever drawn.
+    Derived,
+    FillGeometry,
+    StrokeGeometry,
 }
 
 impl Role {
@@ -67,7 +88,10 @@ impl Role {
             _ if def_name != "NodeChange" => Self::Plain,
             "fillPaints" | "strokePaints" => Self::Paints,
             "variableConsumptionMap" | "parameterConsumptionMap" => Self::VariableBindings,
-            "derivedSymbolData" | "vectorData" => Self::Unbound,
+            "vectorData" => Self::Unbound,
+            "derivedSymbolData" => Self::Derived,
+            "fillGeometry" => Self::FillGeometry,
+            "strokeGeometry" => Self::StrokeGeometry,
             name if STYLE_FIELDS.contains(&name) => Self::Style,
             _ => Self::Plain,
         }
@@ -86,6 +110,8 @@ struct Context {
     in_value: bool,
     /// Every GUID below is a variable or style that the node uses.
     binds: bool,
+    /// In `derivedSymbolData`.
+    derived: bool,
 }
 
 impl Context {
@@ -96,12 +122,13 @@ impl Context {
         in_paints: false,
         in_value: false,
         binds: false,
+        derived: false,
     };
 
     fn enter(self, role: Role) -> Self {
         let inner = Self { top: false, ..self };
         match role {
-            Role::Plain => inner,
+            Role::Plain | Role::FillGeometry | Role::StrokeGeometry => inner,
             Role::Unfollowed => Self {
                 follow: false,
                 unbound: true,
@@ -134,6 +161,11 @@ impl Context {
                 unbound: true,
                 ..inner
             },
+            Role::Derived => Self {
+                unbound: true,
+                derived: true,
+                ..inner
+            },
         }
     }
 }
@@ -163,6 +195,7 @@ enum HeadPart {
     InternalOnly,
     StateGroup,
     PluginData,
+    DashPattern,
 }
 
 /// What to do with every field of the schema, so that no name is compared while records are walked.
@@ -180,6 +213,7 @@ pub(super) struct RecordPlan {
     symbol: Option<u32>,
     frame: Option<u32>,
     styles: [Option<u32>; 4],
+    plain_shapes: [Option<u32>; PLAIN_SHAPES.len()],
     pub(super) removed: Option<u32>,
 }
 
@@ -255,6 +289,7 @@ impl RecordPlan {
             symbol: enum_id("type", "SYMBOL"),
             frame: enum_id("type", "FRAME"),
             styles: ["FILL", "TEXT", "EFFECT", "GRID"].map(|style| enum_id("styleType", style)),
+            plain_shapes: PLAIN_SHAPES.map(|shape| enum_id("type", shape)),
             removed: enum_id("phase", "REMOVED"),
         })
     }
@@ -312,6 +347,7 @@ impl HeadPart {
         let is_bool = matches!(field.field_type, Some(KiwiFieldType::Bool));
         match field.name.as_str() {
             "pluginData" => Self::PluginData,
+            "dashPattern" if field.is_array => Self::DashPattern,
             _ if field.is_array => Self::Content,
             "guid" if child_def(schema, field).is_some() => Self::Guid,
             "parentIndex" if child_def(schema, field).is_some() => Self::Parent,
@@ -335,6 +371,7 @@ pub(super) struct Head {
     internal_only: bool,
     state_group: bool,
     pub(super) has_plugin_data: bool,
+    has_dashes: bool,
 }
 
 type DefOf<'i, 's> = <&'i SchemaIndex<'s> as SchemaView<'s>>::Def;
@@ -401,6 +438,9 @@ struct RefWalker<'a, 'i, 's> {
     budget: &'a RequestMemoryBudget,
     reservation: &'a mut MemoryReservation,
     binds: bool,
+    /// Where `blob_refs` holds the record's own `fillGeometry` and `strokeGeometry`.
+    fill_outlines: Range<usize>,
+    stroke_outlines: Range<usize>,
 }
 
 impl<'i, 's> RefWalker<'_, 'i, 's> {
@@ -429,6 +469,11 @@ impl<'i, 's> RefWalker<'_, 'i, 's> {
         r: &mut ByteReader<'_>,
     ) -> DesignResult<()> {
         let index = self.index;
+        let (is_own, first_blob) = (context.top, self.blob_refs.len());
+        let is_outline = matches!(plan.role, Role::FillGeometry | Role::StrokeGeometry);
+        if is_outline && context.derived {
+            return skip_field(index, field, r, depth);
+        }
         let context = context.enter(plan.role);
         let needs_guids = context.follow || context.in_value || context.binds;
         if !plan.has_blobs && !(plan.has_guids && needs_guids) {
@@ -449,6 +494,14 @@ impl<'i, 's> RefWalker<'_, 'i, 's> {
             let def = target_of(index, field)?;
             for _ in 0..count {
                 self.walk(def, plan.child, context, depth + 1, r)?;
+            }
+        }
+        if is_own {
+            let blobs = first_blob..self.blob_refs.len();
+            match plan.role {
+                Role::FillGeometry => self.fill_outlines = blobs,
+                Role::StrokeGeometry => self.stroke_outlines = blobs,
+                _ => {}
             }
         }
         Ok(())
@@ -517,6 +570,8 @@ impl SkeletonBuilder<'_> {
             budget,
             reservation: &mut self.reservation,
             binds: false,
+            fill_outlines: 0..0,
+            stroke_outlines: 0..0,
         };
         let mut head = Head::default();
         let mut reader = ByteReader::new(bytes);
@@ -551,6 +606,12 @@ impl SkeletonBuilder<'_> {
                     head.has_plugin_data = true;
                     skip_field(index, field, r, 0)?;
                 }
+                HeadPart::DashPattern => {
+                    let before = r.remaining();
+                    skip_field(index, field, r, 0)?;
+                    // An empty array is a single length byte.
+                    head.has_dashes = before - r.remaining() > 1;
+                }
                 HeadPart::Content => {
                     let field_plan = plan.defs[plan.record][field.position];
                     walker.field(field, field_plan, Context::RECORD, 0, r)?;
@@ -565,6 +626,18 @@ impl SkeletonBuilder<'_> {
             )));
         }
         let binds = walker.binds;
+        let (fills, strokes) = (walker.fill_outlines, walker.stroke_outlines);
+        // The type may follow the outlines in the record, so they are taken out again only here.
+        if head.node_type.is_some() && plan.plain_shapes.contains(&head.node_type) {
+            let strokes = if head.has_dashes { 0..0 } else { strokes };
+            let (first, last) = if fills.start <= strokes.start {
+                (fills, strokes)
+            } else {
+                (strokes, fills)
+            };
+            self.blob_refs.drain(last);
+            self.blob_refs.drain(first);
+        }
         self.reservation.absorb(position_res);
         Ok((head, binds))
     }

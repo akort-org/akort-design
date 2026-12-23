@@ -700,7 +700,11 @@ mod tests {
                 line_height: Some(LineHeight::Pixels(v)),
                 letter_spacing: Some(LetterSpacing::Percent(v)),
             }),
-            visual: Some(visual(vec![VisualField::CornerRadii([v; 4])])),
+            visual: Some(visual(vec![VisualField::corner_radii(
+                Some(true),
+                None,
+                [Some(v); 4],
+            )])),
         }
     }
 

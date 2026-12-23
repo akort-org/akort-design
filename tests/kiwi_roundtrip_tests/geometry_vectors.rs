@@ -509,7 +509,7 @@ fn omitted_corner_is_square_only_when_corners_are_independent() {
             "linked",
             false,
             vec![("cornerRadius", 8.0), (&tr, 3.0)],
-            radii(8.0, 3.0, 8.0, 8.0),
+            CornerRadii::uniform(8.0),
         ),
     ];
 

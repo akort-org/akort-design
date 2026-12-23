@@ -1,5 +1,5 @@
 use crate::ir::{
-    ConstraintAxis, Constraints, EffectKind, NodeKind, NodeRecord, StrokeAlign, StrokeCap,
+    ConstraintAxis, Constraints, EffectKind, NodeKind, NodeRecord, Stroke, StrokeAlign, StrokeCap,
     StrokeJoin, Transform2D, normalize_f32,
 };
 
@@ -215,7 +215,6 @@ fn rotated_rect_around(
 
 fn is_open_stroked_path(node: &NodeRecord, width: f32, height: f32) -> bool {
     match node.kind {
-        NodeKind::Line => true,
         NodeKind::Vector => {
             width <= 0.0
                 || height <= 0.0
@@ -225,6 +224,24 @@ fn is_open_stroked_path(node: &NodeRecord, width: f32, height: f32) -> bool {
                 })
         }
         _ => false,
+    }
+}
+
+/// Ink of a `LINE` stroke outside its box as (top, right, bottom, left): the band lies on one side of the segment.
+fn line_stroke_expansion(stroke: &Stroke, w: f32, h: f32) -> (f32, f32, f32, f32) {
+    let weight = sanitize_non_neg(stroke.weight);
+    let len = w.hypot(h);
+    if weight <= 0.0 || len <= 1e-6 {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+    match stroke.cap {
+        StrokeCap::LineArrow | StrokeCap::TriangleArrow => {
+            let pad = weight.max(1.0) * 3.0;
+            (pad, pad, pad, pad)
+        }
+        StrokeCap::None | StrokeCap::Round | StrokeCap::Square => {
+            (weight * w / len, weight * h / len, 0.0, 0.0)
+        }
     }
 }
 
@@ -253,6 +270,14 @@ pub fn compute_transformed_render_bounds(
     let mut expand_left = 0.0_f32;
 
     for stroke in node.strokes.iter().filter(|s| s.paint.visible) {
+        if node.kind == NodeKind::Line {
+            let (top, right, bottom, left) = line_stroke_expansion(stroke, w, h);
+            expand_top = expand_top.max(top);
+            expand_right = expand_right.max(right);
+            expand_bottom = expand_bottom.max(bottom);
+            expand_left = expand_left.max(left);
+            continue;
+        }
         let effective_align = if stroke.align == StrokeAlign::Inside && is_open_path {
             StrokeAlign::Center
         } else {

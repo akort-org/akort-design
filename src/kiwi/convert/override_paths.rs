@@ -17,16 +17,18 @@ use crate::limits::{
 };
 
 use super::blob_table::{
-    DERIVED_SYMBOL_TEXT_ENTRY_BYTES, count_non_finite, push_budgeted_vec, rows_of,
+    DERIVED_SYMBOL_TEXT_ENTRY_BYTES, count_non_finite, finite_transform, is_finite_vector,
+    push_budgeted_vec, rows_of,
 };
 use super::compile_pass::WireCtx;
 use super::component_props::{parse_wire_guid_str, vguid};
-use super::utf::guid_from_kiwi;
+use super::utf::{guid_from_kiwi, matrix_from_kiwi, vector_from_kiwi};
 
 const NODE_ENTRY_BYTES: usize = std::mem::size_of::<(WireGuid, NodeFacts)>() + 48;
 const KEYED_ENTRY_BYTES: usize = std::mem::size_of::<KeyedNode>();
 const INSTANCE_ENTRY_BYTES: usize = std::mem::size_of::<(WireGuid, InstanceFacts)>() + 48;
 const GUID_SET_ENTRY_BYTES: usize = std::mem::size_of::<WireGuid>() + 16;
+const COUNTED_PATH_BYTES: usize = std::mem::size_of::<Vec<WireGuid>>() + 16;
 
 /// Override key, nearest enclosing symbol, and the node carrying the key.
 type KeyedNode = (WireGuid, Option<WireGuid>, WireGuid);
@@ -115,6 +117,51 @@ impl Tally {
             out.record(code, message, ids.next().as_ref().map(NodeId::as_str));
         }
     }
+}
+
+/// Raw paths whose findings are counted; the text, box and decorations of one layer share a path.
+struct CountedPaths<'a> {
+    paths: BTreeSet<Vec<WireGuid>>,
+    budget: &'a RequestMemoryBudget,
+    charge: MemoryReservation,
+}
+
+impl<'a> CountedPaths<'a> {
+    fn new(budget: &'a RequestMemoryBudget) -> DesignResult<Self> {
+        Ok(Self {
+            paths: BTreeSet::new(),
+            budget,
+            charge: budget.try_reserve(0)?,
+        })
+    }
+
+    /// Whether `path` is new.
+    fn insert(&mut self, path: &[WireGuid]) -> DesignResult<bool> {
+        if self.paths.contains(path) {
+            return Ok(false);
+        }
+        let bytes = COUNTED_PATH_BYTES + std::mem::size_of_val(path);
+        reserve_additional(self.budget, &mut self.charge, bytes)?;
+        Ok(self.paths.insert(path.to_vec()))
+    }
+}
+
+/// Sizes and transforms of `derivedSymbolData` that are ignored and that `count_non_finite` leaves out.
+fn count_non_finite_boxes(nc: &KiwiValue) -> usize {
+    let bad = |row: &KiwiValue| {
+        let text = row.field("derivedTextData");
+        let size = row.field("size").and_then(vector_from_kiwi);
+        // Without a layout size, the size of the row stands for the text and is counted there.
+        let size_counted = text.is_some_and(|text| text.field("layoutSize").is_none());
+        let bad_size = !size_counted && size.is_some_and(|size| !is_finite_vector(&size));
+        let transform = row.field("transform").and_then(matrix_from_kiwi);
+        let bad_transform = transform.is_some_and(|t| {
+            let offset_counted = text.is_some() && !is_finite_vector(&(t.m02, t.m12));
+            !offset_counted && finite_transform(t) != t
+        });
+        usize::from(bad_size) + usize::from(bad_transform)
+    };
+    rows_of(Some(nc), "derivedSymbolData").iter().map(bad).sum()
 }
 
 fn node_id_of(guid: WireGuid, guid_to_node_id: &BTreeMap<WireGuid, NodeId>) -> NodeId {
@@ -278,7 +325,7 @@ impl OverridePathIndex {
         if let Some(instance) = instance {
             self.instances.insert(guid, instance);
         }
-        for _ in 0..count_non_finite(nc) {
+        for _ in 0..count_non_finite(nc) + count_non_finite_boxes(nc) {
             self.non_finite.note(Some(guid));
         }
         Ok(())
@@ -394,8 +441,10 @@ impl OverridePathIndex {
         budget: &RequestMemoryBudget,
         reservation: &mut MemoryReservation,
     ) -> DesignResult<ImportDiagnostics> {
-        self.rekey_derived_text(preserved, guid_to_node_id, budget, reservation)?;
-        self.rekey_facts(facts, guid_to_node_id);
+        let mut counted = CountedPaths::new(budget)?;
+        self.rekey_derived_text(preserved, guid_to_node_id, &mut counted, reservation)?;
+        self.rekey_facts(facts, guid_to_node_id, &mut counted)?;
+        drop(counted);
         let mut out = ImportDiagnostics::default();
         for (tally, code, message) in [
             (
@@ -434,14 +483,16 @@ impl OverridePathIndex {
         &self,
         preserved: &mut PreservedFigData,
         guid_to_node_id: &BTreeMap<WireGuid, NodeId>,
-        budget: &RequestMemoryBudget,
+        counted: &mut CountedPaths<'_>,
         reservation: &mut MemoryReservation,
     ) -> DesignResult<()> {
+        let budget = counted.budget;
         let map = &mut preserved.derived_symbol_text;
         let mut scratch = budget.try_reserve(0)?;
         let mut renames: Vec<(String, WireGuid, String)> = Vec::new();
         for raw_key in map.keys() {
-            let Some((owner, key)) = self.resolved_text_key(raw_key, guid_to_node_id) else {
+            let resolved = self.resolved_text_key(raw_key, guid_to_node_id, counted)?;
+            let Some((owner, key)) = resolved else {
                 continue;
             };
             reserve_additional(budget, &mut scratch, raw_key.len() + key.capacity())?;
@@ -478,19 +529,26 @@ impl OverridePathIndex {
     }
 
     /// Moves stored boxes and decorations to the real node paths that lookups use, and sorts them.
-    fn rekey_facts(&self, facts: &mut RenderFacts, guid_to_node_id: &BTreeMap<WireGuid, NodeId>) {
-        facts.boxes.remap_paths(|path| {
-            let hits = self.rekey_path(path, guid_to_node_id);
-            self.tally(path.first().copied(), &hits);
-        });
-        // Decorations belong to derived texts, whose paths `rekey_derived_text` already tallied.
-        facts.decorations.remap_paths(|path| {
-            self.rekey_path(path, guid_to_node_id);
-        });
+    fn rekey_facts(
+        &self,
+        facts: &mut RenderFacts,
+        guid_to_node_id: &BTreeMap<WireGuid, NodeId>,
+        counted: &mut CountedPaths<'_>,
+    ) -> DesignResult<()> {
+        let mut result = Ok(());
+        let mut rekey = |path: &mut [WireGuid]| {
+            if result.is_ok() {
+                result = self.rekey_path(path, guid_to_node_id, counted);
+            }
+        };
+        facts.boxes.remap_paths(&mut rekey);
+        facts.decorations.remap_paths(&mut rekey);
+        result?;
         let boxes = facts.boxes.sort_and_dedup();
         for owner in boxes.into_iter().chain(facts.decorations.sort_and_dedup()) {
             self.duplicate_facts.note(Some(owner));
         }
+        Ok(())
     }
 
     /// Resolves `[instance, ..guidPath]` in place; the path of a node's own record has nothing to resolve.
@@ -498,15 +556,17 @@ impl OverridePathIndex {
         &self,
         path: &mut [WireGuid],
         guid_to_node_id: &BTreeMap<WireGuid, NodeId>,
-    ) -> Vec<Hit> {
-        let Some((&mut owner, segments)) = path.split_first_mut() else {
-            return Vec::new();
+        counted: &mut CountedPaths<'_>,
+    ) -> DesignResult<()> {
+        let Some((&owner, segments)) = path.split_first() else {
+            return Ok(());
         };
         let hits = self.walk_from(owner, segments, guid_to_node_id);
-        for (segment, hit) in segments.iter_mut().zip(&hits) {
+        self.tally_once(path, &hits, counted)?;
+        for (segment, hit) in path.iter_mut().skip(1).zip(&hits) {
             *segment = hit.guid;
         }
-        hits
+        Ok(())
     }
 
     /// The owning instance and the resolved key of a derived text, if the key has to change.
@@ -514,22 +574,37 @@ impl OverridePathIndex {
         &self,
         raw_key: &str,
         guid_to_node_id: &BTreeMap<WireGuid, NodeId>,
-    ) -> Option<(WireGuid, String)> {
+        counted: &mut CountedPaths<'_>,
+    ) -> DesignResult<Option<(WireGuid, String)>> {
         let guids: Option<Vec<WireGuid>> = raw_key.split('/').map(parse_wire_guid_str).collect();
-        let Some((&owner, path)) = guids.as_deref().and_then(<[WireGuid]>::split_first) else {
+        let guids = guids.unwrap_or_default();
+        let Some((&owner, path)) = guids.split_first() else {
             self.unresolved.note(None);
-            return None;
+            return Ok(None);
         };
         let hits = self.walk_from(owner, path, guid_to_node_id);
-        self.tally(Some(owner), &hits);
+        self.tally_once(&guids, &hits, counted)?;
         if hits.iter().map(|hit| hit.guid).eq(path.iter().copied()) {
-            return None;
+            return Ok(None);
         }
         let mut key = owner.to_string();
         for hit in &hits {
             let _ = write!(&mut key, "/{}", hit.guid);
         }
-        Some((owner, key))
+        Ok(Some((owner, key)))
+    }
+
+    /// Counts the findings of the raw path `[instance, ..guidPath]`, unless another value of the layer did.
+    fn tally_once(
+        &self,
+        path: &[WireGuid],
+        hits: &[Hit],
+        counted: &mut CountedPaths<'_>,
+    ) -> DesignResult<()> {
+        if hits.iter().any(|hit| hit.outcome != Outcome::Found) && counted.insert(path)? {
+            self.tally(path.first().copied(), hits);
+        }
+        Ok(())
     }
 
     fn tally(&self, owner: Option<WireGuid>, hits: &[Hit]) {

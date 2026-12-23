@@ -1,7 +1,6 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use crate::ir::binding::{BindingField, effective_binding};
 use crate::ir::{
     AkDesignDocument, ColorRgba, LayerOverride, NodeId, NodeKind, NodeRecord, OccurrenceId,
     OverrideValue, Paint, PaintKind, ResolvedStyleSnapshot, ResolvedView, SizingMode, SourceId,
@@ -9,7 +8,7 @@ use crate::ir::{
 };
 use crate::scene::tree::is_stroke_style_key;
 
-use super::apply_bindings::{self, PaintAlphaMode};
+use super::apply_bindings::{self, PaintAlphaMode, StyleAuthority};
 
 #[derive(Debug, Clone)]
 pub struct ResolvedOccurrence<'a> {
@@ -160,34 +159,43 @@ fn allow_style_slot(node: &NodeRecord, slot_key: &str, is_fallback: bool) -> boo
     !is_fallback || node.style_refs.contains_key(slot_key)
 }
 
-fn first_visible_solid_color(paints: &[Paint]) -> Option<ColorRgba> {
+fn first_visible_solid(paints: &[Paint]) -> Option<(ColorRgba, Option<&str>)> {
     for paint in paints {
         if !paint.visible {
             continue;
         }
-        if let PaintKind::Solid { color, .. } = paint.kind {
-            let mut c = color;
+        if let PaintKind::Solid { color, token_ref } = &paint.kind {
+            let mut c = *color;
             c.a = (c.a * paint.opacity).clamp(0.0, 1.0);
-            return Some(c);
+            return Some((c, token_ref.as_deref()));
         }
     }
     None
 }
 
-/// Shared styles must not replace a `color=` the author wrote on the node.
-fn has_explicit_text_color(node: &NodeRecord) -> bool {
-    node.text.as_ref().is_some_and(|text| {
-        text.default_style.color.is_some()
-            || text.default_style.color_token.is_some()
-            || effective_binding(&node.variable_bindings.fields, BindingField::TextColor).is_some()
-    })
+/// Gives the text of a wire node, and the runs that repeat its colour, the colour of the style paints now in `fills`.
+fn follow_style_fills(node: &mut NodeRecord, inherited_runs: &[usize]) {
+    let Some(text) = &mut node.text else {
+        return;
+    };
+    let solid = first_visible_solid(&node.fills);
+    let color = solid.map(|(color, _)| color);
+    let token = solid.and_then(|(_, token)| token).map(str::to_owned);
+    for &index in inherited_runs {
+        if let Some(run) = text.runs.get_mut(index) {
+            run.style.color = color;
+            run.style.color_token.clone_from(&token);
+        }
+    }
+    text.default_style.color = color;
+    text.default_style.color_token = token;
 }
 
 fn apply_resolved_style_to_node(
     node: &mut Cow<'_, NodeRecord>,
     styles: &BTreeMap<String, ResolvedStyleSnapshot>,
     is_fallback: bool,
-    keep_text_color: bool,
+    authority: &mut StyleAuthority,
     mode: PaintAlphaMode,
 ) {
     if styles.is_empty() {
@@ -215,9 +223,12 @@ fn apply_resolved_style_to_node(
         });
     if let Some(snapshot) = fill_snapshot {
         node.to_mut().fills = apply_bindings::materialized_style_paints(&snapshot.paints, mode);
-        if !keep_text_color
+        if authority.style_wins {
+            authority.owns_fills = true;
+            follow_style_fills(node.to_mut(), &authority.inherited_runs);
+        } else if !authority.keep_text_color
             && node.text.is_some()
-            && let Some(solid_color) = first_visible_solid_color(&node.fills)
+            && let Some((solid_color, _)) = first_visible_solid(&node.fills)
             && let Some(text) = &mut node.to_mut().text
         {
             text.default_style.color = Some(solid_color);
@@ -233,6 +244,7 @@ fn apply_resolved_style_to_node(
                 .filter(|s| !s.paints.is_empty())
         });
     if let Some(snapshot) = stroke_snapshot {
+        authority.owns_strokes = authority.style_wins;
         let existing = std::mem::take(&mut node.to_mut().strokes);
         let fallback = existing.last().cloned().unwrap_or_else(|| Stroke {
             weight: 1.0,
@@ -287,7 +299,10 @@ fn apply_resolved_style_to_node(
             }
             text.default_style.line_height = ts.line_height;
             text.default_style.letter_spacing = ts.letter_spacing;
-            if !keep_text_color && let Some(c) = ts.color {
+            if !authority.keep_text_color
+                && !authority.owns_fills
+                && let Some(c) = ts.color
+            {
                 text.default_style.color = Some(c);
             }
             text.default_style.text_case = ts.text_case;
@@ -304,14 +319,20 @@ fn apply_bindings_for_key(
     key: &OccurrenceId,
     resolved: &ResolvedView,
     is_fallback: bool,
-    keep_text_color: bool,
+    authority: &mut StyleAuthority,
     mode: PaintAlphaMode,
 ) {
     if let Some(styles) = resolved.bindings.resolved_styles.get(key) {
-        apply_resolved_style_to_node(node, styles, is_fallback, keep_text_color, mode);
+        apply_resolved_style_to_node(node, styles, is_fallback, authority, mode);
     }
     if let Some(props) = resolved.bindings.node_values.get(key) {
-        apply_bindings::apply_node_value_bindings_with_alpha(node, props, is_fallback, mode);
+        apply_bindings::apply_node_value_bindings_with_alpha(
+            node,
+            props,
+            is_fallback,
+            authority,
+            mode,
+        );
     }
 }
 
@@ -546,12 +567,12 @@ fn materialize_with_alpha<'a>(
     }
 
     // Read once from the source node: a colour written by a fallback pass is not an explicit one.
-    let keep_text_color = has_explicit_text_color(node);
+    let mut authority = StyleAuthority::of(node);
     let mut out = Cow::Borrowed(node);
     for key in &fallback_keys {
-        apply_bindings_for_key(&mut out, key, resolved, true, keep_text_color, mode);
+        apply_bindings_for_key(&mut out, key, resolved, true, &mut authority, mode);
     }
-    apply_bindings_for_key(&mut out, occ_id, resolved, false, keep_text_color, mode);
+    apply_bindings_for_key(&mut out, occ_id, resolved, false, &mut authority, mode);
     if out.text.is_some() {
         let layers = matching_font_layers(resolved, occ_id);
         if !layers.is_empty()

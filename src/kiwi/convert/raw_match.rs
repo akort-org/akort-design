@@ -219,15 +219,7 @@ pub(super) fn raw_nc_matches_non_vector_stroke_geometry(
     let raw_indep_weights = raw_nc
         .field("borderStrokeWeightsIndependent")
         .and_then(KiwiValue::as_bool)
-        == Some(true)
-        || [
-            "borderTopWeight",
-            "borderRightWeight",
-            "borderBottomWeight",
-            "borderLeftWeight",
-        ]
-        .iter()
-        .any(|k| raw_nc.field(k).is_some());
+        == Some(true);
     let weights_ok = match (raw_indep_weights, node.stroke_weights) {
         (false, None) => true,
         (true, Some(b)) => {

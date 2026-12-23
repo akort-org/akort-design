@@ -5,10 +5,19 @@ use svgtypes::{PathParser, PathSegment as SvgPathSegment};
 use tiny_skia::{Path, PathBuilder, PathSegment, Point, Rect, Transform};
 
 use crate::error::{DesignError, DesignResult};
-use crate::ir::{CornerRadii, EllipseArc, NodeKind, NodeRecord};
+use crate::ir::{CornerRadii, EllipseArc, NodeKind, NodeRecord, Stroke, StrokeAlign, StrokeCap};
 use crate::limits::MAX_POLYGON_SIDES;
 
 use super::svg_export;
+
+/// Inner radius ratio from which an ellipse arc counts as a bare outline.
+const THIN_ARC_INNER_RADIUS: f32 = 1.0 - 1e-3;
+
+/// Centreline and width that stroke a shape without fill area.
+pub(crate) struct ThinStroke {
+    pub(crate) path: Path,
+    pub(crate) weight: f32,
+}
 
 pub(crate) fn build_node_path(node: &NodeRecord, w: f32, h: f32) -> DesignResult<Option<Path>> {
     Ok(build_node_path_checked(node, w, h)?.0)
@@ -235,8 +244,121 @@ pub(crate) fn build_rounded_rect_path(
     pb.finish()
 }
 
-pub(crate) fn build_ellipse_path(w: f32, h: f32, arc: Option<EllipseArc>) -> Option<Path> {
+fn is_thin_arc(arc: Option<EllipseArc>) -> bool {
+    arc.is_some_and(|a| a.inner_radius >= THIN_ARC_INNER_RADIUS)
+}
+
+fn is_full_sweep(sweep: f32) -> bool {
+    sweep.abs() >= TAU - 1e-4 || sweep.abs() <= 1e-4
+}
+
+fn push_arc(pb: &mut PathBuilder, arc: kurbo::Arc, tolerance: f64) {
+    arc.to_cubic_beziers(tolerance, |p1, p2, p3| {
+        pb.cubic_to(
+            p1.x as f32,
+            p1.y as f32,
+            p2.x as f32,
+            p2.y as f32,
+            p3.x as f32,
+            p3.y as f32,
+        );
+    });
+}
+
+/// A `LINE`, or an ellipse whose inner radius equals the outer one.
+pub(crate) fn is_thin_shape(node: &NodeRecord) -> bool {
+    match node.kind {
+        NodeKind::Line => true,
+        NodeKind::Ellipse => is_thin_arc(node.ellipse_arc),
+        _ => false,
+    }
+}
+
+/// `None` if `node` is not thin, or has no size or stroke weight to draw. Always stroked centred, whatever `stroke.align` says.
+pub(crate) fn thin_shape_stroke(
+    node: &NodeRecord,
+    w: f32,
+    h: f32,
+    stroke: &Stroke,
+) -> Option<ThinStroke> {
+    if !is_thin_shape(node) || !stroke.weight.is_finite() || stroke.weight <= 0.0 {
+        return None;
+    }
+    if node.kind == NodeKind::Line {
+        let [start, end] = line_stroke_ends(w, h, stroke)?;
+        let mut pb = PathBuilder::new();
+        pb.move_to(start.x, start.y);
+        pb.line_to(end.x, end.y);
+        let path = pb.finish()?;
+        return Some(ThinStroke {
+            path,
+            weight: stroke.weight,
+        });
+    }
+    thin_arc_stroke(w, h, node.ellipse_arc?, stroke)
+}
+
+/// Centreline ends of a `LINE` stroke: the band lies on one side of the segment and its caps stay within the ends.
+pub(crate) fn line_stroke_ends(w: f32, h: f32, stroke: &Stroke) -> Option<[Point; 2]> {
+    let len = w.hypot(h);
+    if !len.is_finite() || len <= 1e-6 {
+        return None;
+    }
+    let (ux, uy) = (w / len, h / len);
+    let half = stroke.weight * 0.5;
+    let (nx, ny) = (uy * half, -ux * half);
+    let inset = match stroke.cap {
+        StrokeCap::Round | StrokeCap::Square => half.min(len * 0.5),
+        StrokeCap::None | StrokeCap::LineArrow | StrokeCap::TriangleArrow => 0.0,
+    };
+    let (ix, iy) = (ux * inset, uy * inset);
+    Some([
+        Point::from_xy(nx + ix, ny + iy),
+        Point::from_xy(w + nx - ix, h + ny - iy),
+    ])
+}
+
+fn thin_arc_stroke(w: f32, h: f32, arc: EllipseArc, stroke: &Stroke) -> Option<ThinStroke> {
     if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let (cx, cy) = (w * 0.5, h * 0.5);
+    let (weight, grow) = match stroke.align {
+        StrokeAlign::Inside => {
+            let weight = stroke.weight.min(cx).min(cy);
+            (weight, -weight * 0.5)
+        }
+        StrokeAlign::Center => (stroke.weight, 0.0),
+        StrokeAlign::Outside => (stroke.weight, stroke.weight * 0.5),
+    };
+    let (rx, ry) = (cx + grow, cy + grow);
+    let sweep = arc.end_angle - arc.start_angle;
+    let is_full = is_full_sweep(sweep);
+    let sweep = if is_full { TAU } else { sweep };
+
+    let mut pb = PathBuilder::new();
+    pb.move_to(
+        cx + rx * arc.start_angle.cos(),
+        cy + ry * arc.start_angle.sin(),
+    );
+    let centreline = kurbo::Arc::new(
+        (f64::from(cx), f64::from(cy)),
+        (f64::from(rx), f64::from(ry)),
+        f64::from(arc.start_angle),
+        f64::from(sweep),
+        0.0,
+    );
+    push_arc(&mut pb, centreline, 1e-3);
+    if is_full {
+        pb.close();
+    }
+    let path = pb.finish()?;
+    Some(ThinStroke { path, weight })
+}
+
+/// `None` for a thin arc, which has no fill area.
+pub(crate) fn build_ellipse_path(w: f32, h: f32, arc: Option<EllipseArc>) -> Option<Path> {
+    if w <= 0.0 || h <= 0.0 || is_thin_arc(arc) {
         return None;
     }
     let rx = w * 0.5;
@@ -248,8 +370,8 @@ pub(crate) fn build_ellipse_path(w: f32, h: f32, arc: Option<EllipseArc>) -> Opt
         return Rect::from_xywh(0.0, 0.0, w, h).and_then(PathBuilder::from_oval);
     };
     let sweep = arc.end_angle - arc.start_angle;
-    let inner_r = arc.inner_radius.clamp(0.0, 0.999);
-    let is_full = sweep.abs() >= TAU - 1e-4 || sweep.abs() <= 1e-4;
+    let inner_r = arc.inner_radius.clamp(0.0, 1.0);
+    let is_full = is_full_sweep(sweep);
 
     if is_full && inner_r <= 1e-4 {
         return Rect::from_xywh(0.0, 0.0, w, h).and_then(PathBuilder::from_oval);
@@ -270,16 +392,7 @@ pub(crate) fn build_ellipse_path(w: f32, h: f32, arc: Option<EllipseArc>) -> Opt
             0.0,
         );
         pb.move_to(cx + irx, cy);
-        inner_arc.to_cubic_beziers(0.1, |p1, p2, p3| {
-            pb.cubic_to(
-                p1.x as f32,
-                p1.y as f32,
-                p2.x as f32,
-                p2.y as f32,
-                p3.x as f32,
-                p3.y as f32,
-            );
-        });
+        push_arc(&mut pb, inner_arc, 0.1);
         pb.close();
         return pb.finish();
     }
@@ -302,16 +415,7 @@ pub(crate) fn build_ellipse_path(w: f32, h: f32, arc: Option<EllipseArc>) -> Opt
         let iry = ry * inner_r;
         let end_angle = arc.end_angle;
         pb.move_to(outer_start_x, outer_start_y);
-        outer_arc.to_cubic_beziers(0.1, |p1, p2, p3| {
-            pb.cubic_to(
-                p1.x as f32,
-                p1.y as f32,
-                p2.x as f32,
-                p2.y as f32,
-                p3.x as f32,
-                p3.y as f32,
-            );
-        });
+        push_arc(&mut pb, outer_arc, 0.1);
         pb.line_to(cx + irx * end_angle.cos(), cy + iry * end_angle.sin());
         let inner_arc = kurbo::Arc::new(
             (f64::from(cx), f64::from(cy)),
@@ -320,30 +424,12 @@ pub(crate) fn build_ellipse_path(w: f32, h: f32, arc: Option<EllipseArc>) -> Opt
             -sweep_f64,
             0.0,
         );
-        inner_arc.to_cubic_beziers(0.1, |p1, p2, p3| {
-            pb.cubic_to(
-                p1.x as f32,
-                p1.y as f32,
-                p2.x as f32,
-                p2.y as f32,
-                p3.x as f32,
-                p3.y as f32,
-            );
-        });
+        push_arc(&mut pb, inner_arc, 0.1);
         pb.close();
     } else {
         pb.move_to(cx, cy);
         pb.line_to(outer_start_x, outer_start_y);
-        outer_arc.to_cubic_beziers(0.1, |p1, p2, p3| {
-            pb.cubic_to(
-                p1.x as f32,
-                p1.y as f32,
-                p2.x as f32,
-                p2.y as f32,
-                p3.x as f32,
-                p3.y as f32,
-            );
-        });
+        push_arc(&mut pb, outer_arc, 0.1);
         pb.close();
     }
     pb.finish()
@@ -576,16 +662,7 @@ fn build_vector_path_inner(commands: &[String]) -> (Option<Path>, bool) {
                         sweep,
                     };
                     if let Some(arc) = kurbo::Arc::from_svg_arc(&svg_arc) {
-                        arc.to_cubic_beziers(0.1, |p1, p2, p3| {
-                            pb.cubic_to(
-                                p1.x as f32,
-                                p1.y as f32,
-                                p2.x as f32,
-                                p2.y as f32,
-                                p3.x as f32,
-                                p3.y as f32,
-                            );
-                        });
+                        push_arc(&mut pb, arc, 0.1);
                     } else {
                         pb.line_to(nx as f32, ny as f32);
                     }
@@ -802,5 +879,87 @@ pub(super) fn decode_glyph_blob_path(raw: &[u8]) -> DecodedGlyphBlob {
     match build_vector_path(&[svg_str.to_owned()]) {
         Some(path) => DecodedGlyphBlob::Path(path),
         None => DecodedGlyphBlob::Invalid,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(kind: NodeKind, arc: Option<(f32, f32, f32)>) -> NodeRecord {
+        NodeRecord {
+            kind,
+            ellipse_arc: arc.map(|(start_angle, end_angle, inner_radius)| EllipseArc {
+                start_angle,
+                end_angle,
+                inner_radius,
+            }),
+            ..NodeRecord::default()
+        }
+    }
+
+    fn stroke(weight: f32, align: StrokeAlign, cap: StrokeCap) -> Stroke {
+        Stroke {
+            weight,
+            align,
+            cap,
+            ..Stroke::default()
+        }
+    }
+
+    fn assert_box(thin: &ThinStroke, want: [f32; 4], case: &str) {
+        let b = thin.path.compute_tight_bounds().unwrap();
+        let got = [b.left(), b.top(), b.right(), b.bottom()];
+        let close = got.iter().zip(want).all(|(g, w)| (g - w).abs() < 0.01);
+        assert!(close, "{case}: {got:?} != {want:?}");
+    }
+
+    #[test]
+    fn line_centreline_is_shifted_and_its_caps_are_inset() {
+        let line = node(NodeKind::Line, None);
+        let cases = [
+            (160.0, 0.0, StrokeCap::None, [0.0, -2.0, 160.0, -2.0]),
+            (160.0, 0.0, StrokeCap::Round, [2.0, -2.0, 158.0, -2.0]),
+            (160.0, 0.0, StrokeCap::LineArrow, [0.0, -2.0, 160.0, -2.0]),
+            (0.0, 50.0, StrokeCap::Square, [2.0, 2.0, 2.0, 48.0]),
+            (3.0, 0.0, StrokeCap::Round, [1.5, -2.0, 1.5, -2.0]),
+        ];
+        for (w, h, cap, want) in cases {
+            for align in [StrokeAlign::Inside, StrokeAlign::Center] {
+                let thin = thin_shape_stroke(&line, w, h, &stroke(4.0, align, cap)).unwrap();
+                assert_box(&thin, want, &format!("{w}x{h} {cap:?}"));
+            }
+        }
+        let plain = stroke(4.0, StrokeAlign::Center, StrokeCap::None);
+        assert!(thin_shape_stroke(&line, 0.0, 0.0, &plain).is_none());
+        assert!(thin_shape_stroke(&line, f32::NAN, 0.0, &plain).is_none());
+    }
+
+    #[test]
+    fn thin_arc_has_no_fill_and_strokes_its_aligned_centreline() {
+        let full = node(NodeKind::Ellipse, Some((0.0, TAU, 1.0)));
+        assert!(build_node_path(&full, 40.0, 40.0).unwrap().is_none());
+        for (align, weight, want_weight, want) in [
+            (StrokeAlign::Inside, 4.0, 4.0, [2.0, 2.0, 38.0, 38.0]),
+            (StrokeAlign::Inside, 50.0, 20.0, [10.0, 10.0, 30.0, 30.0]),
+            (StrokeAlign::Center, 4.0, 4.0, [0.0, 0.0, 40.0, 40.0]),
+            (StrokeAlign::Outside, 4.0, 4.0, [-2.0, -2.0, 42.0, 42.0]),
+        ] {
+            let st = stroke(weight, align, StrokeCap::None);
+            let thin = thin_shape_stroke(&full, 40.0, 40.0, &st).unwrap();
+            assert_box(&thin, want, &format!("{align:?} {weight}"));
+            assert!((thin.weight - want_weight).abs() < 1e-4);
+            assert_eq!(thin.path.segments().last(), Some(PathSegment::Close));
+        }
+
+        let quarter = node(NodeKind::Ellipse, Some((0.0, FRAC_PI_2, 1.0)));
+        let st = stroke(4.0, StrokeAlign::Inside, StrokeCap::None);
+        let thin = thin_shape_stroke(&quarter, 40.0, 40.0, &st).unwrap();
+        assert_box(&thin, [20.0, 20.0, 38.0, 38.0], "quarter");
+        assert_ne!(thin.path.segments().last(), Some(PathSegment::Close));
+
+        let donut = node(NodeKind::Ellipse, Some((0.0, TAU, 0.5)));
+        assert!(!is_thin_shape(&donut));
+        assert!(thin_shape_stroke(&donut, 40.0, 40.0, &st).is_none());
     }
 }

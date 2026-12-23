@@ -33,6 +33,8 @@ struct TextDraw<'n> {
     w: f32,
     h: f32,
     world_ts: Transform2D,
+    /// The box came from the file, so the glyphs in the file belong to it.
+    uses_stored: bool,
 }
 
 enum NodeTextPaint {
@@ -58,8 +60,21 @@ pub(crate) fn record_text_node(
         w,
         h,
         world_ts,
+        uses_stored: ctx.resolved.stored_geometry.contains(occ_id),
     };
-    if saved_text_glyphs_valid(ctx, &draw)
+    if draw.uses_stored {
+        if record_preserved_glyphs(ctx, &draw)? {
+            return Ok(());
+        }
+        let text = node.text.as_ref();
+        if text.is_some_and(|text| !text.content.trim().is_empty()) {
+            ctx.emit_diag(
+                "StoredGlyphsNotUsed",
+                node.id.as_str(),
+                "the file has no usable glyphs for this text; it was shaped again".to_owned(),
+            )?;
+        }
+    } else if saved_text_glyphs_valid(ctx, &draw)
         && (record_preserved_glyphs(ctx, &draw)? || record_prepared_glyphs(ctx, &draw)?)
     {
         return Ok(());
@@ -339,6 +354,17 @@ fn text_shaping_style_matches(a: &TextStyle, b: &TextStyle) -> bool {
         && a.opentype_features == b.opentype_features
 }
 
+fn content_differs_from_source(
+    doc: &AkDesignDocument,
+    source_id: &NodeId,
+    node: &NodeRecord,
+) -> bool {
+    lookup_raw_text_node(doc, source_id, node).is_some_and(|raw| {
+        let (raw, shown) = (raw.text.as_ref(), node.text.as_ref());
+        raw.map(|text| &text.content) != shown.map(|text| &text.content)
+    })
+}
+
 fn preserved_text_matches_baseline(
     doc: &AkDesignDocument,
     source_id: &NodeId,
@@ -454,9 +480,14 @@ fn has_text_altering_binding(
 mod tests {
     use base64::Engine as _;
 
+    use super::super::DisplayList;
     use super::super::record_ctx::RecordInputs;
     use super::*;
-    use crate::ir::{DerivedTextData, PreservedFigData, RawBlobRef, WireGuid};
+    use crate::ir::wire_render_only::{RetainedMessage, RetainedMessageBuilder};
+    use crate::ir::{
+        DecorationRect, DerivedSymbolText, DerivedTextData, ExpandedInstance, PreservedFigData,
+        RawBlobRef, RenderFacts, SavedLayoutGeometry, TextRun, WireGuid,
+    };
     use crate::limits::{DesignLimits, RequestMemoryBudget};
     use crate::text_icons::{CosmicTextShaper, LucideIconResolver};
     use crate::traits::TextShaper;
@@ -464,6 +495,10 @@ mod tests {
     const GUID: WireGuid = WireGuid {
         session_id: 1,
         local_id: 2,
+    };
+    const INSTANCE: WireGuid = WireGuid {
+        session_id: 1,
+        local_id: 9,
     };
 
     fn triangle_blob() -> RawBlobRef {
@@ -505,17 +540,31 @@ mod tests {
             preserved: Some(preserved.into()),
             ..AkDesignDocument::default()
         };
-        let node = NodeRecord {
-            id: NodeId::new("t1"),
-            kind: NodeKind::Text,
-            wire_guid: Some(GUID),
-            text: Some(text.clone()),
-            ..NodeRecord::default()
+        let view = ResolvedView::default();
+        fills(&record_node(&doc, &view, &text_node(text), "t1"))
+    }
+
+    fn fills(list: &DisplayList) -> Vec<(PathId, Transform2D)> {
+        let fill = |cmd: &PaintCmd| match cmd {
+            PaintCmd::FillPath {
+                path, transform, ..
+            } => Some((*path, *transform)),
+            _ => None,
         };
-        let (shaper, resolved) = (CosmicTextShaper::new(), ResolvedView::default());
+        list.commands.iter().filter_map(fill).collect()
+    }
+
+    /// Records `node` as occurrence `occ` in a box of 80 by 60 at (10, 20).
+    fn record_node(
+        doc: &AkDesignDocument,
+        resolved: &ResolvedView,
+        node: &NodeRecord,
+        occ: &str,
+    ) -> DisplayList {
+        let shaper = CosmicTextShaper::new();
         let inputs = RecordInputs {
-            doc: &doc,
-            resolved: &resolved,
+            doc,
+            resolved,
             shaper: &shaper,
             icons: &LucideIconResolver,
             prepared: None,
@@ -529,15 +578,259 @@ mod tests {
             m12: 20.0,
             ..Transform2D::identity()
         };
-        let occ = OccurrenceId::new("t1");
-        record_text_node(&mut ctx, &occ, &node.id, &node, 80.0, 60.0, world_ts).unwrap();
-        let fill = |cmd: &PaintCmd| match cmd {
-            PaintCmd::FillPath {
-                path, transform, ..
-            } => Some((*path, *transform)),
-            _ => None,
+        let occ = OccurrenceId::new(occ);
+        record_text_node(&mut ctx, &occ, &node.id, node, 80.0, 60.0, world_ts).unwrap();
+        ctx.finish()
+    }
+
+    type StoredRects<'a> = (&'a [WireGuid], &'a [DecorationRect]);
+
+    /// A render-only document with text `t1` and an instance `i1` of its master.
+    fn stored_doc(
+        text: &TextData,
+        glyphs: Vec<DerivedTextGlyph>,
+        stored: &[StoredRects<'_>],
+    ) -> AkDesignDocument {
+        let budget = RequestMemoryBudget::default();
+        let mut charge = budget.try_reserve(0).unwrap();
+        let mut facts = RenderFacts::default();
+        for (path, rects) in stored {
+            let table = &mut facts.decorations;
+            table.push(path, rects, &budget, &mut charge).unwrap();
+        }
+        facts.decorations.sort_and_dedup();
+        let mut builder = RetainedMessageBuilder::new(&budget).unwrap();
+        builder.push_record(b"record").unwrap();
+        let RetainedMessage {
+            mut message,
+            mut reservation,
+            ..
+        } = builder.finish().unwrap();
+        message
+            .attach_render_facts(facts, charge, &mut reservation)
+            .unwrap();
+
+        let mut preserved = PreservedFigData::default();
+        preserved.wire_store.render_only = Some(message);
+        preserved.extra_blobs.insert(7, triangle_blob());
+        let derived = DerivedTextData {
+            glyphs,
+            ..DerivedTextData::default()
         };
-        ctx.finish().commands.iter().filter_map(fill).collect()
+        preserved.derived_text.insert(GUID, derived);
+        let instance = NodeRecord {
+            id: NodeId::new("i1"),
+            kind: NodeKind::Instance,
+            wire_guid: Some(INSTANCE),
+            ..NodeRecord::default()
+        };
+        let nodes = [text_node(text), instance];
+        AkDesignDocument {
+            nodes: nodes.map(|node| (node.id.clone(), node)).into(),
+            preserved: Some(preserved.into()),
+            ..AkDesignDocument::default()
+        }
+    }
+
+    fn text_node(text: &TextData) -> NodeRecord {
+        NodeRecord {
+            id: NodeId::new("t1"),
+            kind: NodeKind::Text,
+            wire_guid: Some(GUID),
+            text: Some(text.clone()),
+            ..NodeRecord::default()
+        }
+    }
+
+    fn stored_view(occ: &str) -> ResolvedView {
+        ResolvedView {
+            stored_geometry: [OccurrenceId::new(occ)].into(),
+            ..ResolvedView::default()
+        }
+    }
+
+    fn underlined(content: &str, font_size: f32) -> TextData {
+        let mut text = TextData {
+            content: content.to_owned(),
+            ..TextData::default()
+        };
+        text.default_style.font.family = "Inter".to_owned();
+        text.default_style.font_size = font_size;
+        text.default_style.decoration = TextDecoration::Underline;
+        text
+    }
+
+    fn two_glyphs() -> Vec<DerivedTextGlyph> {
+        vec![glyph(1.0, 15.4, 14.0, 0), glyph(9.0, 15.4, 14.0, 1)]
+    }
+
+    fn codes(list: &DisplayList) -> Vec<&str> {
+        list.diagnostics.iter().map(|d| d.code.as_str()).collect()
+    }
+
+    fn glyph_sizes(list: &DisplayList) -> Vec<f32> {
+        let scales = fills(list).into_iter().map(|(_, ts)| ts);
+        scales.filter(|ts| ts.m11 < 0.0).map(|ts| ts.m00).collect()
+    }
+
+    #[test]
+    fn stored_decorations_are_drawn_exactly_and_united() {
+        let rect = |x, w| DecorationRect {
+            style_id: 0,
+            rect: [x, 20.344, w, 0.7],
+        };
+        let text = underlined("ll", 14.0);
+        let rects = [rect(1.25, 9.0), rect(9.25, 6.5)];
+        let doc = stored_doc(&text, two_glyphs(), &[(&[GUID], &rects)]);
+        let list = record_node(&doc, &stored_view("t1"), &text_node(&text), "t1");
+        let fills = fills(&list);
+        assert_eq!(fills.len(), 3, "two glyphs and one line: {fills:?}");
+        let (path, transform) = fills[2];
+        assert_eq!((transform.m02, transform.m12), (10.0, 20.0));
+        let path = list.path(path).unwrap();
+        assert_eq!(path.points.len(), 4);
+        for (side, expected) in path.bounds.into_iter().zip([1.25, 20.344, 15.75, 21.044]) {
+            assert!((side - expected).abs() < 1e-4, "{:?}", path.bounds);
+        }
+        assert!(codes(&list).is_empty(), "{:?}", codes(&list));
+    }
+
+    #[test]
+    fn an_empty_entry_means_no_underline_and_a_missing_one_is_reported() {
+        let text = underlined("ll", 14.0);
+        let node = text_node(&text);
+        let known = stored_doc(&text, two_glyphs(), &[(&[GUID], &[])]);
+        let list = record_node(&known, &stored_view("t1"), &node, "t1");
+        assert_eq!(fills(&list).len(), 2);
+        assert!(codes(&list).is_empty(), "{:?}", codes(&list));
+
+        let unknown = stored_doc(&text, two_glyphs(), &[]);
+        let list = record_node(&unknown, &stored_view("t1"), &node, "t1");
+        assert_eq!(fills(&list).len(), 4);
+        assert_eq!(codes(&list), ["StoredDecorationsMissing"]);
+
+        // Without a stored box the authored decoration is computed as before.
+        let list = record_node(&known, &ResolvedView::default(), &node, "t1");
+        assert_eq!(fills(&list).len(), 4);
+        assert!(codes(&list).is_empty(), "{:?}", codes(&list));
+    }
+
+    #[test]
+    fn an_unusable_stored_rect_is_reported_and_left_out() {
+        let text = underlined("ll", 14.0);
+        let broken = DecorationRect {
+            style_id: 0,
+            rect: [1.0, f32::NAN, 5.0, 1.0],
+        };
+        let doc = stored_doc(&text, two_glyphs(), &[(&[GUID], &[broken])]);
+        let list = record_node(&doc, &stored_view("t1"), &text_node(&text), "t1");
+        assert_eq!(fills(&list).len(), 2);
+        assert_eq!(codes(&list), ["InvalidStoredDecoration"]);
+    }
+
+    #[test]
+    fn a_stored_box_keeps_its_glyphs_where_size_style_and_bindings_would_reshape() {
+        let text = underlined("ll", 20.0);
+        let mut doc = stored_doc(&text, two_glyphs(), &[(&[GUID], &[])]);
+        let saved = SavedLayoutGeometry {
+            size_x: 10.0,
+            size_y: 10.0,
+            ..SavedLayoutGeometry::default()
+        };
+        let preserved = doc.preserved.as_mut().unwrap();
+        preserved.saved_geometry.insert(GUID, saved);
+        let mut view = stored_view("t1");
+        let bound = ("text.font_size".to_owned(), VariableValue::Float(33.0));
+        view.bindings
+            .node_values
+            .insert(OccurrenceId::new("t1"), [bound].into());
+        let node = text_node(&text);
+        let list = record_node(&doc, &view, &node, "t1");
+        assert_eq!(glyph_sizes(&list), [14.0, 14.0]);
+
+        view.stored_geometry.clear();
+        let list = record_node(&doc, &view, &node, "t1");
+        assert_eq!(glyph_sizes(&list), [20.0, 20.0]);
+    }
+
+    fn view_of_instance(text: &NodeRecord, doc: &AkDesignDocument) -> ResolvedView {
+        let occurrence = |occ: &str, parent: Option<&str>, node: &NodeRecord| {
+            let id = OccurrenceId::new(occ);
+            let expanded = ExpandedInstance {
+                occurrence_id: id.clone(),
+                source_node_id: node.id.clone(),
+                component_id: None,
+                parent: parent.map(OccurrenceId::new),
+                children: Vec::new(),
+                effective_node: node.clone(),
+            };
+            (id, expanded)
+        };
+        let instance = &doc.nodes[&NodeId::new("i1")];
+        ResolvedView {
+            instances: [
+                occurrence("i1", None, instance),
+                occurrence("i1/t1", Some("i1"), text),
+            ]
+            .into(),
+            ..stored_view("i1/t1")
+        }
+    }
+
+    #[test]
+    fn a_sublayer_uses_the_glyphs_and_decorations_of_its_instance() {
+        let red = ColorRgba::new(1.0, 0.0, 0.0, 1.0);
+        let master = underlined("ll", 14.0);
+        let mut shown = underlined("other", 20.0);
+        shown.runs.push(TextRun {
+            start: 0,
+            end: 5,
+            style: TextStyle {
+                color: Some(red),
+                ..shown.default_style.clone()
+            },
+        });
+        let node = text_node(&shown);
+        let rect = |style_id| DecorationRect {
+            style_id,
+            rect: [30.0, 17.5, 4.0, 0.5],
+        };
+        let (own, inner) = ([rect(0), rect(0)], [rect(5)]);
+        let stored: [StoredRects<'_>; 2] = [(&[GUID], &own), (&[INSTANCE, GUID], &inner)];
+        let mut doc = stored_doc(&master, two_glyphs(), &stored);
+        let symbol = DerivedSymbolText {
+            glyphs: vec![glyph(30.0, 15.0, 18.0, 0)],
+            ..DerivedSymbolText::default()
+        };
+        let texts = &mut doc.preserved.as_mut().unwrap().derived_symbol_text;
+        texts.insert(format!("{INSTANCE}/{GUID}"), symbol);
+        let view = view_of_instance(&node, &doc);
+        let list = record_node(&doc, &view, &node, "i1/t1");
+        assert_eq!(glyph_sizes(&list), [18.0]);
+        assert_eq!(list.commands.len(), 2);
+        for cmd in &list.commands {
+            let PaintCmd::FillPath { paint, .. } = cmd else {
+                panic!("not a fill: {cmd:?}");
+            };
+            assert_eq!(*paint, ResolvedPaint::Solid(red));
+        }
+        assert!(codes(&list).is_empty(), "{:?}", codes(&list));
+    }
+
+    #[test]
+    fn a_sublayer_with_replaced_text_never_shows_the_glyphs_of_its_master() {
+        let master = underlined("ll", 14.0);
+        let doc = stored_doc(&master, two_glyphs(), &[(&[GUID], &[])]);
+        let same = text_node(&master);
+        let view = view_of_instance(&same, &doc);
+        let list = record_node(&doc, &view, &same, "i1/t1");
+        assert_eq!(glyph_sizes(&list), [14.0, 14.0]);
+
+        let node = text_node(&underlined("abc", 20.0));
+        let view = view_of_instance(&node, &doc);
+        let list = record_node(&doc, &view, &node, "i1/t1");
+        assert_eq!(glyph_sizes(&list), [20.0; 3]);
+        assert!(codes(&list).contains(&"StoredGlyphsNotUsed"));
     }
 
     #[test]

@@ -17,7 +17,9 @@ use super::paints::{
     extract_raw_override_non_solid_paints, paint_from_kiwi, paint_to_kiwi,
     remap_raw_paint_image_hash, solid_wire_alpha, text_color_paint, text_default_paints,
 };
-use super::utf::{color_to_kiwi, utf8_offset_to_utf16, utf16_offset_to_utf8};
+use super::utf::{
+    color_to_kiwi, guid_from_kiwi, is_unset_guid, utf8_offset_to_utf16, utf16_offset_to_utf8,
+};
 use super::variables::make_variable_alias_data;
 
 pub(super) fn infer_font_weight_and_italic(style: &str) -> (u16, bool) {
@@ -248,18 +250,8 @@ fn text_style_from_nc_with_mode(
             && converted.visible
             && (converted.opacity - 1.0).abs() <= 1e-6
             && converted.blend_mode == BlendMode::Normal;
-        if (!plain_solid_fill_only || plain_solid)
-            && let PaintKind::Solid {
-                mut color,
-                token_ref,
-            } = converted.kind
-        {
-            // `TextStyle` has no opacity, so its colour alpha carries the paint's.
-            if converted.opacity != 1.0 {
-                color.a = (color.a * converted.opacity).clamp(0.0, 1.0);
-            }
-            style.color = Some(color);
-            style.color_token = token_ref;
+        if !plain_solid_fill_only || plain_solid {
+            set_solid_text_paint(&mut style, &converted);
         }
     }
     if let Some(on) = nc
@@ -285,6 +277,37 @@ fn text_style_from_nc_with_mode(
     style
 }
 
+/// Colours `style` with a solid paint; `TextStyle` cannot hold any other kind.
+fn set_solid_text_paint(style: &mut TextStyle, paint: &Paint) {
+    if let PaintKind::Solid { color, token_ref } = &paint.kind {
+        let mut color = *color;
+        // `TextStyle` has no opacity, so its colour alpha carries the paint's.
+        if paint.opacity != 1.0 {
+            color.a = (color.a * paint.opacity).clamp(0.0, 1.0);
+        }
+        style.color = Some(color);
+        style.color_token.clone_from(token_ref);
+    }
+}
+
+/// The shared fill style paint of a `styleOverrideTable` row that states no paint itself.
+fn run_style_paint<'a>(
+    entry: &KiwiValue,
+    style_paints: &'a BTreeMap<WireGuid, Vec<Paint>>,
+) -> Option<&'a Paint> {
+    let inline = entry.field("fillPaints").and_then(KiwiValue::as_array);
+    if inline.is_some_and(|paints| !paints.is_empty()) {
+        return None;
+    }
+    let guid = entry
+        .field("styleIdForFill")
+        .and_then(|style| style.field("guid"))
+        .and_then(guid_from_kiwi)
+        .or_else(|| entry.field("inheritFillStyleID").and_then(guid_from_kiwi))
+        .filter(|guid| !is_unset_guid(*guid))?;
+    style_paints.get(&guid)?.first()
+}
+
 pub(super) fn text_data_from_nc(
     nc: &KiwiValue,
     schema: &KiwiSchema,
@@ -294,13 +317,13 @@ pub(super) fn text_data_from_nc(
     text_data_from_nc_with_styles(nc, schema, var_guid_to_token, wire_to_sha256, None)
 }
 
-/// Like `text_data_from_nc`, given the paints of shared styles, which do not affect the result yet.
+/// Like `text_data_from_nc`; runs that name a fill style but no paint take theirs from `style_paints`.
 pub(super) fn text_data_from_nc_with_styles(
     nc: &KiwiValue,
     schema: &KiwiSchema,
     var_guid_to_token: &BTreeMap<WireGuid, String>,
     wire_to_sha256: &BTreeMap<String, String>,
-    _style_paints: Option<&BTreeMap<WireGuid, Vec<Paint>>>,
+    style_paints: Option<&BTreeMap<WireGuid, Vec<Paint>>>,
 ) -> TextData {
     let default_style = text_style_from_nc_with_mode(
         nc,
@@ -330,16 +353,17 @@ pub(super) fn text_data_from_nc_with_styles(
             if sid == 0 {
                 continue;
             }
-            override_map.insert(
-                sid,
-                text_style_from_nc(
-                    entry,
-                    &default_style,
-                    schema,
-                    var_guid_to_token,
-                    wire_to_sha256,
-                ),
+            let mut style = text_style_from_nc(
+                entry,
+                &default_style,
+                schema,
+                var_guid_to_token,
+                wire_to_sha256,
             );
+            if let Some(paint) = style_paints.and_then(|paints| run_style_paint(entry, paints)) {
+                set_solid_text_paint(&mut style, paint);
+            }
+            override_map.insert(sid, style);
         }
     }
 

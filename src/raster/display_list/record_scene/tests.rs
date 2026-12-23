@@ -81,8 +81,8 @@ fn frame_orders_effects_fills_clipped_children_and_deferred_strokes() {
     assert_eq!(
         command_tags(&list),
         [
-            "begin", "bgblur", "drop", "fill", "inner", "clip", "begin", "fill", "end", "begin",
-            "fill", "end", "unclip", "stroke", "end"
+            "begin", "bgblur", "drop", "fill", "clip", "begin", "fill", "end", "begin", "fill",
+            "end", "unclip", "inner", "stroke", "end"
         ]
     );
     assert_eq!(fill_reds(&list), [0.25, 0.75, 0.5]);
@@ -91,13 +91,97 @@ fn frame_orders_effects_fills_clipped_children_and_deferred_strokes() {
         PaintCmd::BeginSubtree { end_index: 14, .. }
     ));
     assert!(matches!(
-        list.commands[6],
-        PaintCmd::BeginSubtree { end_index: 8, .. }
+        list.commands[5],
+        PaintCmd::BeginSubtree { end_index: 7, .. }
     ));
-    let PaintCmd::FillPath { transform, .. } = &list.commands[7] else {
+    let PaintCmd::FillPath { transform, .. } = &list.commands[6] else {
         panic!("expected child fill");
     };
     assert_eq!((transform.m02, transform.m12), (11.0, 22.0));
+}
+
+const FRAME_KINDS: [NodeKind; 5] = [
+    NodeKind::Frame,
+    NodeKind::Component,
+    NodeKind::ComponentSet,
+    NodeKind::Instance,
+    NodeKind::Section,
+];
+
+fn record_styled(kind: NodeKind, clips: bool, children: &[&str]) -> DisplayList {
+    let mut root = node("root", kind, BOX, children);
+    root.clips_content = clips;
+    root.fills = vec![solid(0.25)];
+    root.strokes = vec![Stroke {
+        paint: solid(1.0),
+        weight: 2.0,
+        align: StrokeAlign::Center,
+        ..Stroke::default()
+    }];
+    root.effects = vec![drop_shadow(), inner_shadow()];
+    for effect in &mut root.effects {
+        if let EffectKind::DropShadow { spread, .. } | EffectKind::InnerShadow { spread, .. } =
+            &mut effect.kind
+        {
+            *spread = 3.0;
+        }
+    }
+    record_root(
+        vec![root, filled("a", 0.5)],
+        &ResolvedView::default(),
+        "root",
+    )
+}
+
+fn shadow_spreads(list: &DisplayList) -> Vec<f32> {
+    list.commands
+        .iter()
+        .filter_map(|cmd| match cmd {
+            PaintCmd::DropShadow { spread, .. } | PaintCmd::InnerShadow { spread, .. } => {
+                Some(*spread)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn frame_strokes_and_spread_depend_on_clipping() {
+    for kind in FRAME_KINDS {
+        let clipped = record_styled(kind, true, &["a"]);
+        assert_eq!(
+            command_tags(&clipped),
+            [
+                "begin", "drop", "fill", "clip", "begin", "fill", "end", "unclip", "inner",
+                "stroke", "end"
+            ],
+            "{kind:?}"
+        );
+        assert_eq!(shadow_spreads(&clipped), [3.0, 3.0], "{kind:?}");
+
+        let open = record_styled(kind, false, &["a"]);
+        assert_eq!(
+            command_tags(&open),
+            [
+                "begin", "drop", "fill", "stroke", "begin", "fill", "end", "inner", "end"
+            ],
+            "{kind:?}"
+        );
+        assert_eq!(shadow_spreads(&open), [0.0, 0.0], "{kind:?}");
+    }
+}
+
+#[test]
+fn primitives_keep_spread_and_stroke_on_top_without_clipping() {
+    for kind in [NodeKind::Rectangle, NodeKind::Ellipse] {
+        let list = record_styled(kind, false, &[]);
+        assert_eq!(
+            command_tags(&list),
+            ["begin", "drop", "fill", "inner", "stroke", "end"],
+            "{kind:?}"
+        );
+        assert_eq!(shadow_spreads(&list), [3.0, 3.0], "{kind:?}");
+    }
 }
 
 #[test]

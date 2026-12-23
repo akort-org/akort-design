@@ -44,11 +44,17 @@ pub(super) fn inherit_component_properties(
         }
     }
     match change {
+        // The record is complete, so what looks unset here was cleared on purpose.
+        ComponentChange::None if flags.render_only => return,
         ComponentChange::None => {}
         ComponentChange::Swapped(old) => forget_swapped_out_component(inst, old, flags),
         ComponentChange::Variant(old) => {
             // A compiled instance already carries copies of `old`; completing it makes an authored one equal.
-            inherit_component_properties(inst, old, ComponentChange::None, flags);
+            let completing = OverrideFlags {
+                render_only: false,
+                ..flags
+            };
+            inherit_component_properties(inst, old, ComponentChange::None, completing);
             variant::rebase_on_variant(inst, old, comp, flags);
         }
     }
@@ -479,7 +485,13 @@ fn detach_first_solid_token<'a>(mut paints: impl Iterator<Item = &'a mut Paint>)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::{AkDesignDocument, InstanceOverride, NodeId, NodeKind, OverrideValue, Padding};
+    use crate::ir::wire_render_only::RetainedMessageBuilder;
+    use crate::ir::{
+        AkDesignDocument, CompactWireStore, Effect, EffectKind, InstanceOverride, LayerOverride,
+        LayerVisualOverride, NodeId, NodeKind, OverrideValue, Padding, PreservedFigData,
+        SharedPreservedFigData, SourceId, VisualField, WireGuid,
+    };
+    use crate::limits::RequestMemoryBudget;
     use crate::scene::expand_subtree;
 
     const SIZE: OverrideFlags = OverrideFlags {
@@ -488,6 +500,7 @@ mod tests {
         opacity_overridden: false,
         size_overridden: true,
         component_swapped: false,
+        render_only: false,
     };
 
     type Axis = (SizingMode, f32);
@@ -659,5 +672,148 @@ mod tests {
         let inner = doc.nodes.get_mut(&NodeId::new("inner")).expect("inner");
         inner.instance_overrides.clear();
         assert_eq!(width(&doc), 30.0, "30 differs from the default variant");
+    }
+
+    fn node(id: &str, kind: NodeKind, children: &[&str]) -> NodeRecord {
+        NodeRecord {
+            id: NodeId::new(id),
+            kind,
+            children: children.iter().map(|child| NodeId::new(*child)).collect(),
+            ..NodeRecord::default()
+        }
+    }
+
+    /// An instance of `component` that aims every value of `overrides` at `path`.
+    fn instance(
+        id: &str,
+        component: &str,
+        path: &str,
+        overrides: Vec<OverrideValue>,
+    ) -> NodeRecord {
+        let stated = |value| InstanceOverride {
+            target_path: path.to_owned(),
+            value,
+        };
+        NodeRecord {
+            component_id: Some(NodeId::new(component)),
+            instance_overrides: overrides.into_iter().map(stated).collect(),
+            ..node(id, NodeKind::Instance, &[])
+        }
+    }
+
+    fn document(nodes: impl IntoIterator<Item = NodeRecord>) -> AkDesignDocument {
+        AkDesignDocument {
+            nodes: nodes.into_iter().map(|n| (n.id.clone(), n)).collect(),
+            ..AkDesignDocument::default()
+        }
+    }
+
+    /// The effective record of the only occurrence of `id` below `top`.
+    fn effective(doc: &AkDesignDocument, id: &str) -> NodeRecord {
+        let view = expand_subtree(doc, &NodeId::new("top")).expect("expand");
+        let mut found = view
+            .into_values()
+            .filter(|occ| occ.source_node_id.as_str() == id);
+        found.next().expect("occurrence").effective_node
+    }
+
+    #[test]
+    fn the_outer_override_wins_whatever_kind_the_inner_one_has() {
+        // `top` holds `mid`, which holds `i`; both state something for `i`.
+        let stated = |inner: Vec<OverrideValue>, outer: Vec<OverrideValue>| {
+            let mut component = node("c", NodeKind::Component, &[]);
+            component.fills = vec![Paint::default()];
+            let doc = document([
+                component,
+                node("w", NodeKind::Component, &["i"]),
+                instance("i", "c", "", Vec::new()),
+                node("m", NodeKind::Component, &["mid"]),
+                instance("mid", "w", "i", inner),
+                instance("top", "m", "mid/i", outer),
+            ]);
+            effective(&doc, "i")
+        };
+        let layer = || {
+            let dim: (Box<str>, Option<Box<str>>) = ("opacity".into(), Some("t.dim".into()));
+            let fields = vec![
+                VisualField::FillStyle(Some("ink".into())),
+                VisualField::Bindings(Box::new([dim])),
+            ];
+            OverrideValue::Layer(Box::new(LayerOverride {
+                visual: Some(Box::new(LayerVisualOverride::new(fields))),
+                ..LayerOverride::default()
+            }))
+        };
+        let paint = Paint {
+            opacity: 0.25,
+            ..Paint::default()
+        };
+        let values = || {
+            vec![
+                OverrideValue::Fills(vec![paint.clone()]),
+                OverrideValue::Opacity(0.5),
+            ]
+        };
+
+        let literal = stated(vec![layer()], values());
+        assert_eq!(literal.fills, std::slice::from_ref(&paint));
+        assert_eq!(literal.opacity, 0.5);
+        assert!(literal.style_refs.is_empty(), "{:?}", literal.style_refs);
+        assert!(literal.variable_bindings.fields.is_empty());
+
+        let styled = stated(values(), vec![layer()]);
+        let style = styled.style_refs.get("fill").map(String::as_str);
+        assert_eq!(style, Some("ink"));
+        let token = styled.variable_bindings.fields.get("opacity");
+        assert_eq!(token.map(String::as_str), Some("t.dim"));
+    }
+
+    fn render_only_data() -> SharedPreservedFigData {
+        let budget = RequestMemoryBudget::default();
+        let builder = RetainedMessageBuilder::new(&budget).expect("builder");
+        SharedPreservedFigData::new(PreservedFigData {
+            wire_store: CompactWireStore {
+                render_only: Some(builder.finish().expect("message").message),
+                ..CompactWireStore::default()
+            },
+            ..PreservedFigData::default()
+        })
+    }
+
+    #[test]
+    fn a_complete_wire_instance_inherits_only_after_a_swap() {
+        let component = |id: &str| NodeRecord {
+            fills: vec![Paint::default()],
+            effects: vec![Effect {
+                visible: true,
+                blend_mode: Default::default(),
+                kind: EffectKind::LayerBlur { radius: 4.0 },
+            }],
+            corner_radii: CornerRadii::uniform(8.0),
+            ..node(id, NodeKind::Component, &[])
+        };
+        let values = |node: NodeRecord| (node.fills, node.effects, node.corner_radii);
+        let shown = |render_only: bool, source_id: Option<&str>, swap: Option<&str>| {
+            let mut inner = instance("i", "c", "", Vec::new());
+            inner.wire_guid = Some(WireGuid::new(1, 2));
+            inner.source_id = source_id.map(|id| SourceId::new(id).expect("source id"));
+            let swap = swap.map(|id| OverrideValue::ComponentSwap(NodeId::new(id)));
+            let mut doc = document([
+                component("c"),
+                component("d"),
+                node("w", NodeKind::Component, &["i"]),
+                inner,
+                instance("top", "w", "i", swap.into_iter().collect()),
+            ]);
+            doc.preserved = render_only.then(render_only_data);
+            values(effective(&doc, "i"))
+        };
+        let inherited = values(component("c"));
+        let cleared = values(NodeRecord::default());
+        assert_eq!(shown(true, None, None), cleared);
+        assert_eq!(shown(true, None, Some("d")), inherited);
+        assert_eq!(shown(true, None, Some("c")), cleared, "no other component");
+        assert_eq!(shown(true, Some("card.item"), None), inherited);
+        assert_eq!(shown(false, None, None), inherited);
     }
 }

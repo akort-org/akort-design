@@ -15,7 +15,7 @@ use crate::limits::{MemoryReservation, RequestMemoryBudget};
 pub(super) use super::path_encode::encode_commands_blob;
 use super::path_encode::{parse_svg_path_strict, push_path_segments};
 
-// With independent corners Figma omits a zero corner; `cornerRadius` then only holds the last uniform value.
+// Without the flag the per-corner fields are stale. With it Figma omits a zero corner, and `cornerRadius` is stale.
 pub(super) fn corner_radii_from_kiwi(nc: &KiwiValue) -> CornerRadii {
     let read = |key: &str| {
         nc.field(key)
@@ -26,16 +26,15 @@ pub(super) fn corner_radii_from_kiwi(nc: &KiwiValue) -> CornerRadii {
         .field("rectangleCornerRadiiIndependent")
         .and_then(KiwiValue::as_bool)
         .unwrap_or(false);
-    let unset = if independent {
-        0.0
-    } else {
-        read("cornerRadius").unwrap_or(0.0)
-    };
+    if !independent {
+        return CornerRadii::uniform(read("cornerRadius").unwrap_or(0.0));
+    }
+    let corner = |key: &str| read(key).unwrap_or(0.0);
     CornerRadii {
-        top_left: read("rectangleTopLeftCornerRadius").unwrap_or(unset),
-        top_right: read("rectangleTopRightCornerRadius").unwrap_or(unset),
-        bottom_right: read("rectangleBottomRightCornerRadius").unwrap_or(unset),
-        bottom_left: read("rectangleBottomLeftCornerRadius").unwrap_or(unset),
+        top_left: corner("rectangleTopLeftCornerRadius"),
+        top_right: corner("rectangleTopRightCornerRadius"),
+        bottom_right: corner("rectangleBottomRightCornerRadius"),
+        bottom_left: corner("rectangleBottomLeftCornerRadius"),
     }
 }
 

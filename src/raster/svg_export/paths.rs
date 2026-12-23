@@ -9,12 +9,13 @@ use crate::ir::{
 };
 use crate::layout::{ResolvedOccurrence, resolve_occurrence, transformed_rect_aabb};
 use crate::limits::MAX_AST_DEPTH;
+use crate::raster::geometry::{ThinStroke, line_stroke_ends};
 use crate::raster::{
     build_node_path, build_rounded_rect_path, path_to_svg_d, resolve_occurrence_box,
 };
 
 use super::SvgExportContext;
-use super::xml_util::{BudgetedStringBuf, fmt_f32, write_indent, write_tag};
+use super::xml_util::{BudgetedStringBuf, apply_stroke_attrs, fmt_f32, write_indent, write_tag};
 
 impl<'a> SvgExportContext<'a> {
     #[allow(clippy::too_many_arguments)]
@@ -448,13 +449,14 @@ fn extract_open_subpath_endpoints(path: &Path) -> Vec<OpenEndpoint> {
 pub(super) fn emit_arrow_caps_for_path(
     path: &Path,
     stroke: &Stroke,
+    weight: f32,
     paint_val: &str,
     stroke_opacity: Option<f32>,
     css_blend: Option<&'static str>,
     out: &mut BudgetedStringBuf<'_>,
     depth: usize,
 ) -> DesignResult<()> {
-    let w = stroke.weight.max(1.0);
+    let w = weight.max(1.0);
     let arrow_len = w * 3.0;
     let arrow_half_w = w * 1.5;
 
@@ -512,7 +514,7 @@ pub(super) fn emit_arrow_caps_for_path(
                 if let Some(op) = stroke_opacity {
                     attrs.insert("stroke-opacity", fmt_f32(op));
                 }
-                attrs.insert("stroke-width", fmt_f32(stroke.weight));
+                attrs.insert("stroke-width", fmt_f32(weight));
             }
             _ => continue,
         }
@@ -526,6 +528,45 @@ pub(super) fn emit_arrow_caps_for_path(
     Ok(())
 }
 
+fn emit_line_element(
+    [start, end]: [Point; 2],
+    mut attrs: BTreeMap<&str, String>,
+    out: &mut BudgetedStringBuf<'_>,
+    depth: usize,
+) -> DesignResult<()> {
+    attrs.insert("x1", fmt_f32(start.x));
+    attrs.insert("x2", fmt_f32(end.x));
+    attrs.insert("y1", fmt_f32(start.y));
+    attrs.insert("y2", fmt_f32(end.y));
+    write_indent(out, depth)?;
+    write_tag(out, "line", &attrs, true)?;
+    out.push('\n')
+}
+
+/// Strokes `thin` centred; `attrs` carries the paint.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_thin_stroke(
+    node: &NodeRecord,
+    w: f32,
+    h: f32,
+    stroke: &Stroke,
+    thin: &ThinStroke,
+    mut attrs: BTreeMap<&str, String>,
+    out: &mut BudgetedStringBuf<'_>,
+    depth: usize,
+) -> DesignResult<()> {
+    apply_stroke_attrs(&mut attrs, stroke, thin.weight);
+    if node.kind == NodeKind::Line
+        && let Some(ends) = line_stroke_ends(w, h, stroke)
+    {
+        return emit_line_element(ends, attrs, out, depth);
+    }
+    attrs.insert("d", path_to_svg_d(&thin.path));
+    write_indent(out, depth)?;
+    write_tag(out, "path", &attrs, true)?;
+    out.push('\n')
+}
+
 pub(super) fn emit_geometry_element(
     node: &NodeRecord,
     w: f32,
@@ -536,13 +577,8 @@ pub(super) fn emit_geometry_element(
 ) -> DesignResult<bool> {
     match node.kind {
         NodeKind::Line => {
-            attrs.insert("x1", "0".to_owned());
-            attrs.insert("x2", fmt_f32(w));
-            attrs.insert("y1", "0".to_owned());
-            attrs.insert("y2", fmt_f32(h));
-            write_indent(out, depth)?;
-            write_tag(out, "line", &attrs, true)?;
-            out.push('\n')?;
+            let ends = [Point::zero(), Point::from_xy(w, h)];
+            emit_line_element(ends, attrs, out, depth)?;
             Ok(true)
         }
         NodeKind::Ellipse if node.ellipse_arc.is_none() => {

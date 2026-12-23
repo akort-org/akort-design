@@ -3,8 +3,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::binding::{BindingField, binding_covers_field};
 use crate::ir::{
-    AkDesignDocument, CapabilityDiagnostic, InstanceOverride, LayerOverride, NodeId, NodeKind,
-    NodeRecord, OverrideValue, Paint, PropertyValue, TextData,
+    AkDesignDocument, CapabilityDiagnostic, InstanceOverride, LayerOverride, LayerVisualOverride,
+    NodeId, NodeKind, NodeRecord, OverrideValue, Paint, PaintKind, PropertyValue, SourceId, Stroke,
+    TextData, VisualField,
 };
 use crate::limits::DesignLimits;
 
@@ -268,6 +269,8 @@ pub(super) struct OverrideFlags {
     pub(super) opacity_overridden: bool,
     pub(super) size_overridden: bool,
     pub(super) component_swapped: bool,
+    /// The instance comes from a render-only `.fig` import, whose record already states every value.
+    pub(super) render_only: bool,
 }
 
 #[derive(Clone)]
@@ -358,21 +361,81 @@ fn replace_text_color_with_fills(node: &mut NodeRecord) {
     let Some(text) = &mut node.text else {
         return;
     };
-    text.default_style.color = None;
-    text.default_style.color_token = None;
+    // The importer copies the text's colour into runs without their own; an authored run means what it says.
+    let color = text.default_style.color.take();
+    let token = text.default_style.color_token.take();
+    for run in &mut text.runs {
+        if node.wire_guid.is_some() && run.style.color == color && run.style.color_token == token {
+            run.style.color = None;
+            run.style.color_token = None;
+        }
+    }
     node.variable_bindings
         .fields
         .retain(|k, _| !binding_covers_field(k, BindingField::TextColor));
     if node.fills.is_empty() {
         // Text without fills paints black by default; a hidden paint keeps "no fill" invisible.
-        node.fills.push(Paint {
-            visible: false,
-            ..Paint::default()
-        });
+        node.fills.push(hidden_paint());
     }
 }
 
-/// Unbinds the properties `layer` set on `node`; a shorthand keeps driving the sides that were not set.
+fn hidden_paint() -> Paint {
+    Paint {
+        visible: false,
+        ..Paint::default()
+    }
+}
+
+fn clear_paint_tokens(paint: &mut Paint) {
+    match &mut paint.kind {
+        PaintKind::Solid { token_ref, .. } => *token_ref = None,
+        PaintKind::GradientLinear { stops, .. }
+        | PaintKind::GradientRadial { stops, .. }
+        | PaintKind::GradientAngular { stops, .. }
+        | PaintKind::GradientDiamond { stops, .. } => {
+            for stop in stops {
+                stop.token_ref = None;
+            }
+        }
+        PaintKind::Image { .. }
+        | PaintKind::Pattern { .. }
+        | PaintKind::Video { .. }
+        | PaintKind::Custom { .. } => {}
+    }
+}
+
+/// Removes the tokens and colours that would outrank a paint style `visual` is about to set.
+fn prepare_visual(node: &mut NodeRecord, visual: &LayerVisualOverride) {
+    for field in visual.fields() {
+        match field {
+            VisualField::FillStyle(Some(_)) => {
+                node.variable_bindings
+                    .fields
+                    .retain(|k, _| !is_fill_binding_field(k));
+                node.fills.iter_mut().for_each(clear_paint_tokens);
+                replace_text_color_with_fills(node);
+            }
+            VisualField::StrokeStyle(Some(_)) => {
+                node.variable_bindings
+                    .fields
+                    .retain(|k, _| !is_stroke_binding_field(k));
+                for stroke in &mut node.strokes {
+                    clear_paint_tokens(&mut stroke.paint);
+                }
+                if node.strokes.is_empty() {
+                    // The stated weight, alignment and style need a stroke to land on.
+                    node.strokes.push(Stroke {
+                        paint: hidden_paint(),
+                        ..Stroke::default()
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Unbinds the properties `layer` will set on `node`; a shorthand keeps driving the sides that were not set.
 fn drop_layer_bindings(node: &mut NodeRecord, layer: &LayerOverride) {
     let has_layout = node.auto_layout.is_some();
     let padding = layer.padding.as_ref().filter(|_| has_layout);
@@ -402,8 +465,28 @@ fn drop_layer_bindings(node: &mut NodeRecord, layer: &LayerOverride) {
         BindingField::LetterSpacing => font.is_some_and(|f| f.letter_spacing.is_some()),
         _ => false,
     };
-    let kept = select_bindings(&node.variable_bindings.fields, |field| !is_set(field));
+    let replaced = |field: BindingField| {
+        let visual = layer.visual.as_ref();
+        is_set(field) || visual.is_some_and(|v| v.replaces_binding(field))
+    };
+    let kept = select_bindings(&node.variable_bindings.fields, |field| !replaced(field));
     node.variable_bindings.fields = kept.into_iter().collect();
+}
+
+/// Whether an override aimed at `target_path` addresses `node`.
+pub(super) fn override_matches(
+    node: &NodeRecord,
+    target_path: &str,
+    rel_path: &str,
+    source_rel_path: &str,
+    segment: &str,
+) -> bool {
+    target_path == rel_path
+        || target_path == source_rel_path
+        || (!target_path.contains('/')
+            && (target_path == segment
+                || target_path == node.id.as_str()
+                || node.source_id.as_ref().map(SourceId::as_str) == Some(target_path)))
 }
 
 pub(super) fn apply_matching_overrides(
@@ -413,8 +496,6 @@ pub(super) fn apply_matching_overrides(
     segment: &str,
     overrides: &[ScopedOverride],
 ) -> OverrideFlags {
-    let id_str = node.id.as_str().to_owned();
-    let source_str = node.source_id.as_ref().map(|s| s.as_str().to_owned());
     let mut flags = OverrideFlags::default();
     for ov in overrides {
         if let Some(def_id) = ov.target_path.strip_prefix("@prop:") {
@@ -448,13 +529,7 @@ pub(super) fn apply_matching_overrides(
             }
             continue;
         }
-        let matched = ov.target_path == rel_path
-            || ov.target_path == source_rel_path
-            || (!ov.target_path.contains('/')
-                && (ov.target_path == segment
-                    || ov.target_path == id_str
-                    || source_str.as_deref() == Some(ov.target_path.as_str())));
-        if !matched {
+        if !override_matches(node, &ov.target_path, rel_path, source_rel_path, segment) {
             continue;
         }
         match &ov.value {
@@ -520,8 +595,12 @@ pub(super) fn apply_matching_overrides(
                 flags.size_overridden = true;
             }
             OverrideValue::Layer(layer) => {
-                layer.apply_to(node);
+                // Unbinding comes first, because the layer can bring bindings of its own.
                 drop_layer_bindings(node, layer);
+                if let Some(visual) = &layer.visual {
+                    prepare_visual(node, visual);
+                }
+                layer.apply_to(node);
             }
             OverrideValue::Property(_) => {}
         }
@@ -662,7 +741,8 @@ pub(super) fn select_component_variant<'a>(
 mod tests {
     use super::*;
     use crate::ir::{
-        AutoLayout, LayerFontOverride, LayerPaddingOverride, LayerSpacingOverride, Stroke,
+        AutoLayout, ColorRgba, GradientStop, LayerFontOverride, LayerPaddingOverride,
+        LayerSpacingOverride, StrokeAlign, TextRun, Transform2D, WireGuid,
     };
 
     fn bound_node(keys: &[&str]) -> NodeRecord {
@@ -753,5 +833,146 @@ mod tests {
         let mut without_layout = bound_node(&["padding"]);
         let left = apply(&mut without_layout, layer);
         assert_eq!(left, pairs(&[("padding", "t.padding")]));
+    }
+
+    fn visual(fields: Vec<VisualField>) -> LayerOverride {
+        LayerOverride {
+            visual: Some(Box::new(LayerVisualOverride::new(fields))),
+            ..LayerOverride::default()
+        }
+    }
+
+    fn bindings(entries: &[(&str, Option<&str>)]) -> VisualField {
+        let boxed = |(key, token): &(&str, Option<&str>)| -> (Box<str>, Option<Box<str>>) {
+            ((*key).into(), token.map(Into::into))
+        };
+        VisualField::Bindings(entries.iter().map(boxed).collect())
+    }
+
+    #[test]
+    fn visual_bindings_replace_what_they_cover() {
+        let mut node = bound_node(&["corner_radius", "gap", "opacity"]);
+        let side = bindings(&[("top_left_radius", Some("t.new")), ("opacity", None)]);
+        let expected = [
+            ("bottom_left_radius", "t.corner_radius"),
+            ("bottom_right_radius", "t.corner_radius"),
+            ("gap", "t.gap"),
+            ("top_left_radius", "t.new"),
+            ("top_right_radius", "t.corner_radius"),
+        ];
+        assert_eq!(apply(&mut node, visual(vec![side])), pairs(&expected));
+
+        let all = bindings(&[("corner_radius", Some("t.all"))]);
+        let expected = [("corner_radius", "t.all"), ("gap", "t.gap")];
+        assert_eq!(apply(&mut node, visual(vec![all])), pairs(&expected));
+
+        let literal = VisualField::corner_radii(None, Some(4.0), [None; 4]);
+        let left = apply(&mut node, visual(vec![literal]));
+        assert_eq!(left, pairs(&[("gap", "t.gap")]));
+        assert_eq!(node.corner_radii.bottom_left, 4.0);
+    }
+
+    #[test]
+    fn a_binding_outlives_the_literal_stated_beside_it() {
+        let mut node = bound_node(&["stroke_weight"]);
+        let layer = LayerOverride {
+            stroke_weight: Some(3.0),
+            ..visual(vec![bindings(&[("stroke_weight", Some("t.new"))])])
+        };
+        assert_eq!(
+            apply(&mut node, layer),
+            pairs(&[("stroke_weight", "t.new")])
+        );
+        assert_eq!(node.strokes[0].weight, 3.0);
+    }
+
+    #[test]
+    fn fill_style_clears_text_colour_and_tokens() {
+        let solid = Paint {
+            kind: PaintKind::Solid {
+                color: ColorRgba::default(),
+                token_ref: Some("t.solid".to_owned()),
+            },
+            ..Paint::default()
+        };
+        let stop = GradientStop {
+            position: 0.0,
+            color: ColorRgba::default(),
+            token_ref: Some("t.stop".to_owned()),
+        };
+        let gradient = Paint {
+            kind: PaintKind::GradientLinear {
+                stops: vec![stop],
+                transform: Transform2D::default(),
+            },
+            ..Paint::default()
+        };
+        let mut text = TextData::default();
+        text.default_style.color = Some(ColorRgba::default());
+        text.default_style.color_token = Some("t.ink".to_owned());
+        let plain = TextRun {
+            start: 0,
+            end: 1,
+            style: text.default_style.clone(),
+        };
+        let mut accent = plain.clone();
+        accent.style.color_token = Some("t.accent".to_owned());
+        text.runs = vec![plain, accent.clone()];
+
+        let mut node = bound_node(&["fill", "fills[1].stops[0].color", "gap", "text.color"]);
+        node.wire_guid = Some(WireGuid::new(1, 2));
+        node.fills = vec![solid, gradient];
+        node.text = Some(text);
+        let style = VisualField::FillStyle(Some("ink".into()));
+        let left = apply(&mut node, visual(vec![style.clone()]));
+        assert_eq!(left, pairs(&[("gap", "t.gap")]));
+        assert_eq!(node.style_refs.get("fill").map(String::as_str), Some("ink"));
+        for paint in &node.fills {
+            let mut cleared = paint.clone();
+            clear_paint_tokens(&mut cleared);
+            assert_eq!(*paint, cleared);
+        }
+        let text = node.text.take().expect("text");
+        for style in [&text.default_style, &text.runs[0].style] {
+            assert_eq!((style.color, style.color_token.as_deref()), (None, None));
+        }
+        assert_eq!(text.runs[1], accent, "a run keeps a colour of its own");
+
+        let mut unfilled = bound_node(&[]);
+        unfilled.text = Some(text);
+        apply(&mut unfilled, visual(vec![style]));
+        assert_eq!(unfilled.fills, [hidden_paint()]);
+    }
+
+    #[test]
+    fn stroke_style_gives_a_strokeless_layer_a_stroke() {
+        let mut node = bound_node(&["gap", "stroke"]);
+        node.strokes.clear();
+        let fields = vec![
+            VisualField::StrokeStyle(Some("line".into())),
+            VisualField::StrokeAlign(StrokeAlign::Center),
+        ];
+        let layer = LayerOverride {
+            stroke_weight: Some(3.0),
+            ..visual(fields)
+        };
+        assert_eq!(apply(&mut node, layer), pairs(&[("gap", "t.gap")]));
+        let expected = Stroke {
+            paint: hidden_paint(),
+            weight: 3.0,
+            align: StrokeAlign::Center,
+            ..Stroke::default()
+        };
+        assert_eq!(node.strokes, [expected]);
+        let style = node.style_refs.get("stroke").map(String::as_str);
+        assert_eq!(style, Some("line"));
+
+        let detach = visual(vec![VisualField::StrokeStyle(None)]);
+        let mut plain = NodeRecord {
+            id: NodeId::new("n"),
+            ..NodeRecord::default()
+        };
+        apply(&mut plain, detach);
+        assert!(plain.strokes.is_empty());
     }
 }

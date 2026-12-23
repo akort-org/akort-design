@@ -27,7 +27,7 @@ fn deterministic_svg_export_is_valid_xml_with_sorted_attrs() {
 
     assert_eq!(svg1, svg2);
     assert!(svg1.starts_with(
-        r#"<svg height="180" viewBox="0 0 240 180" width="240" xmlns="http://www.w3.org/2000/svg">"#
+        r#"<svg height="194" viewBox="0 0 254 194" width="254" xmlns="http://www.w3.org/2000/svg">"#
     ));
     assert!(svg1.contains("<defs>"));
     assert!(svg1.contains("<linearGradient"));

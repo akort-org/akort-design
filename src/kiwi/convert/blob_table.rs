@@ -64,14 +64,21 @@ pub(super) fn push_budgeted_vec<T>(
 }
 
 /// Gives back the room that [`push_budgeted_vec`] left over in a list that is complete.
-fn shrink_budgeted<T>(vec: &mut Vec<T>, res: &mut MemoryReservation) -> DesignResult<()> {
+pub(super) fn shrink_budgeted<T>(
+    vec: &mut Vec<T>,
+    res: &mut MemoryReservation,
+) -> DesignResult<()> {
     let before = vec.capacity();
     vec.shrink_to_fit();
     let freed = (before - vec.capacity()).saturating_mul(std::mem::size_of::<T>());
     res.resize(res.bytes().saturating_sub(freed))
 }
 
-fn alloc_str(s: &str, b: &RequestMemoryBudget, r: &mut MemoryReservation) -> DesignResult<String> {
+pub(super) fn alloc_str(
+    s: &str,
+    b: &RequestMemoryBudget,
+    r: &mut MemoryReservation,
+) -> DesignResult<String> {
     reserve_additional(b, r, s.len())?;
     let mut out = String::with_capacity(s.len());
     out.push_str(s);
@@ -334,10 +341,10 @@ pub(super) fn capture_preserved_fields(
             extract_derived_text_data(schema, dt, budget)?
         } else {
             let mut dt_res = budget.try_reserve(0)?;
-            let (mut glyphs, mut glyph_blobs, truncation_start_index) =
-                extract_derived_glyphs_and_truncation(dt, true, budget, &mut dt_res)?;
+            // `glyph_blobs` only repeats the blob indices of `glyphs`.
+            let (mut glyphs, glyph_blobs, truncation_start_index) =
+                extract_derived_glyphs_and_truncation(dt, false, budget, &mut dt_res)?;
             shrink_budgeted(&mut glyphs, &mut dt_res)?;
-            shrink_budgeted(&mut glyph_blobs, &mut dt_res)?;
             let dt_data = DerivedTextData {
                 glyphs,
                 glyph_blobs,
@@ -904,6 +911,7 @@ mod tests {
         let derived = full.derived_text.values_mut().next().expect("derived text");
         assert_eq!((derived.glyphs.len(), derived.glyph_blobs.len()), (3, 2));
         assert!(!std::mem::take(&mut derived.raw_kiwi_bytes).is_empty());
+        derived.glyph_blobs.clear();
         assert_eq!(std::mem::take(&mut full.plugin_data).len(), 1);
         assert_eq!(render_only, full);
     }

@@ -9,8 +9,8 @@ use crate::ir::{
 };
 use crate::limits::DesignLimits;
 use crate::scene::tree::{
-    is_fill_binding_field, is_fill_style_key, is_opacity_binding_field, is_size_binding_field,
-    is_stroke_binding_field, is_stroke_style_key,
+    expand_subtree_with_limits, is_fill_binding_field, is_fill_style_key, is_opacity_binding_field,
+    is_size_binding_field, is_stroke_binding_field, is_stroke_style_key,
 };
 
 use super::overlay::{apply_mode_map, find_style, resolve_mode_id};
@@ -19,6 +19,8 @@ use super::{DiagSink, ResolveCtx, ResolvedSharedStyle, paint_opacity_ignored_dia
 
 #[cfg(test)]
 mod override_tests;
+#[cfg(test)]
+mod visual_tests;
 
 pub fn effective_modes_for_node(
     doc: &AkDesignDocument,
@@ -208,6 +210,16 @@ fn resolve_instance_subtree_bindings(
     Ok(())
 }
 
+fn is_render_only(doc: &AkDesignDocument) -> bool {
+    let preserved = doc.preserved.as_ref();
+    preserved.is_some_and(|p| p.wire_store.is_render_only())
+}
+
+/// Whether the modes pinned on `inst` beat its component's: Figma's do, Akort's (known by their `source_id`) draw as from source.
+fn own_pins_win(doc: &AkDesignDocument, inst: &NodeRecord) -> bool {
+    is_render_only(doc) && inst.wire_guid.is_some() && inst.source_id.is_none()
+}
+
 fn effective_modes_for_occurrence(
     doc: &AkDesignDocument,
     occ_id: &OccurrenceId,
@@ -243,20 +255,27 @@ fn effective_modes_for_occurrence(
 
     for chain_occ in occ_chain.into_iter().rev() {
         if let Some(inst) = instances.get(&chain_occ) {
-            if !inst.effective_node.pinned_modes.is_empty() {
-                let ctx = format!("occurrence `{chain_occ}` pinned_modes");
-                apply_mode_map(doc, &inst.effective_node.pinned_modes, &mut modes, &ctx)?;
-            }
-            if inst.effective_node.kind == NodeKind::Instance
-                && let Some(comp_id) = inst
-                    .component_id
-                    .as_ref()
-                    .or(inst.effective_node.component_id.as_ref())
-                && let Some(comp_node) = doc.nodes.get(comp_id)
-                && !comp_node.pinned_modes.is_empty()
-            {
-                let ctx = format!("node `{comp_id}` pinned_modes");
-                apply_mode_map(doc, &comp_node.pinned_modes, &mut modes, &ctx)?;
+            let node = &inst.effective_node;
+            let own = (!node.pinned_modes.is_empty()).then(|| {
+                let label = format!("occurrence `{chain_occ}` pinned_modes");
+                (label, &node.pinned_modes)
+            });
+            let comp_id = inst.component_id.as_ref().or(node.component_id.as_ref());
+            let component = comp_id
+                .filter(|_| node.kind == NodeKind::Instance)
+                .and_then(|id| doc.nodes.get(id))
+                .filter(|comp| !comp.pinned_modes.is_empty())
+                .map(|comp| {
+                    let label = format!("node `{}` pinned_modes", comp.id);
+                    (label, &comp.pinned_modes)
+                });
+            let in_order = if own_pins_win(doc, node) {
+                [component, own]
+            } else {
+                [own, component]
+            };
+            for (label, pins) in in_order.into_iter().flatten() {
+                apply_mode_map(doc, pins, &mut modes, &label)?;
             }
         }
     }
@@ -413,6 +432,7 @@ pub fn resolve_document_bindings_with_limits(
     let mut resolved_styles = BTreeMap::new();
     let mut used_tokens = BTreeSet::new();
     let mut used_styles = BTreeSet::new();
+    let render_only = is_render_only(doc);
     for (node_id, node) in &doc.nodes {
         let node_modes = effective_modes_with_parent_map(doc, node_id, overlay, &parent_map)?;
         let occ_id = OccurrenceId::new(node_id.as_str());
@@ -428,6 +448,18 @@ pub fn resolve_document_bindings_with_limits(
             && let Some(comp_id) = &node.component_id
             && doc.nodes.contains_key(comp_id)
         {
+            if render_only || has_visual_override(node) {
+                resolve_expanded_instance(
+                    &ctx,
+                    node_id,
+                    overlay,
+                    &parent_map,
+                    &limits,
+                    &mut node_values,
+                    &mut resolved_styles,
+                )?;
+                continue;
+            }
             let mut visiting = BTreeSet::new();
             let mut visited_count = 0usize;
             resolve_instance_subtree_bindings(
@@ -466,6 +498,48 @@ pub fn resolve_document_bindings_with_limits(
     };
     resolved_bindings.normalize();
     Ok((resolved_tokens, resolved_bindings))
+}
+
+fn has_visual_override(inst: &NodeRecord) -> bool {
+    let mut values = inst.instance_overrides.iter().map(|ov| &ov.value);
+    values.any(|value| matches!(value, OverrideValue::Layer(layer) if layer.visual.is_some()))
+}
+
+/// Resolves the instance `inst_id` as a view does, because patching cannot give a layer a new style, binding or mode.
+fn resolve_expanded_instance(
+    ctx: &ResolveCtx<'_>,
+    inst_id: &NodeId,
+    overlay: Option<&ThemeOverlay>,
+    parent_map: &BTreeMap<NodeId, NodeId>,
+    limits: &DesignLimits,
+    node_values: &mut BTreeMap<OccurrenceId, BTreeMap<String, VariableValue>>,
+    resolved_styles: &mut BTreeMap<OccurrenceId, BTreeMap<String, ResolvedStyleSnapshot>>,
+) -> DesignResult<()> {
+    let mut used_tokens = BTreeSet::new();
+    let mut used_styles = BTreeSet::new();
+    let instances = expand_subtree_with_limits(ctx.doc, inst_id, limits)?;
+    for (occ_id, inst) in &instances {
+        let modes =
+            effective_modes_for_occurrence(ctx.doc, occ_id, &instances, overlay, parent_map)?;
+        let node = &inst.effective_node;
+        let (props, styles) =
+            ctx.resolve_node_bindings(node, &modes, &mut used_tokens, &mut used_styles)?;
+        replace_entry(node_values, occ_id, props);
+        replace_entry(resolved_styles, occ_id, styles);
+    }
+    Ok(())
+}
+
+fn replace_entry<V>(
+    entries: &mut BTreeMap<OccurrenceId, BTreeMap<String, V>>,
+    occ_id: &OccurrenceId,
+    values: BTreeMap<String, V>,
+) {
+    if values.is_empty() {
+        entries.remove(occ_id);
+    } else {
+        entries.insert(occ_id.clone(), values);
+    }
 }
 
 /// Removes the bindings and style snapshots that `ov` replaces on a node of the instance `inst`, given with its component.
@@ -574,6 +648,8 @@ fn expands_to_auto_layout(doc: &AkDesignDocument, node: &NodeRecord) -> bool {
 }
 
 /// Unbinds what `layer` states on `target`, with the field mapping of `drop_layer_bindings` in `scene::tree::query`.
+///
+/// Visual overrides never get here: an instance that has one goes through `resolve_expanded_instance`.
 fn drop_layer_values(
     doc: &AkDesignDocument,
     props: &mut BTreeMap<String, VariableValue>,

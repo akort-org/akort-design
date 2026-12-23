@@ -635,7 +635,7 @@ pub(super) fn compute_crop_bounds_from_world_ts(
     h: f32,
 ) -> (f32, f32, f32, f32) {
     let node = occ.node.as_ref();
-    if (node.is_artboard && node.clips_content) || !node.visible || node.opacity <= 0.0 {
+    if !node.visible || node.opacity <= 0.0 {
         let (min_x, min_y, max_x, max_y) = transformed_rect_aabb(root_world_ts, 0.0, 0.0, w, h);
         return (
             min_x,

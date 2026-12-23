@@ -6,7 +6,7 @@ use tiny_skia::{
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     AkDesignDocument, CornerRadii, NodeId, NodeKind, NodeRecord, PreservedFigData, Stroke,
-    StrokeAlign, StrokeCap, StrokeJoin, StrokeWeights, Transform2D, WireGuid,
+    StrokeAlign, StrokeCap, StrokeJoin, StrokeWeights, Transform2D, VectorData, WireGuid,
 };
 use crate::kiwi::KiwiValue;
 use crate::kiwi::convert::{
@@ -16,7 +16,8 @@ use crate::kiwi::convert::{
 };
 use crate::limits::RequestMemoryBudget;
 use crate::raster::geometry::{
-    build_vector_path_checked, scale_vector_path_for_node, vector_scale_transform,
+    DecodedGlyphBlob, build_vector_path_checked, decode_glyph_blob_path, is_thin_shape,
+    scale_vector_path_for_node, thin_shape_stroke, vector_scale_transform,
 };
 use crate::raster::paint::{build_arrow_caps_path_budgeted, dash_and_stroke_budgeted};
 use crate::raster::{fill_rule_from_str, resolve_fill_rule};
@@ -53,12 +54,14 @@ impl ExpandedStroke {
 pub(crate) struct PreparedNodeStrokes {
     baked_paths: Option<Vec<(PathId, PathFillRule)>>,
     vector_stroke_path: Option<(PathId, bool)>,
-    closed_vector: bool,
+    /// A closed vector whose aligned baked stroke has no fill geometry to be clipped to.
+    closed_without_fill: bool,
+    thin_shape: bool,
 }
 
 impl PreparedNodeStrokes {
     pub(crate) fn has_geometry(&self) -> bool {
-        self.baked_paths.is_some() || self.vector_stroke_path.is_some()
+        self.baked_paths.is_some() || self.vector_stroke_path.is_some() || self.thin_shape
     }
 }
 
@@ -69,9 +72,22 @@ pub(crate) fn prepare_node_strokes(
     w: f32,
     h: f32,
 ) -> DesignResult<PreparedNodeStrokes> {
-    let Some(vd) = node.vector.as_ref() else {
-        return Ok(PreparedNodeStrokes::default());
+    let mut prepared = match node.vector.as_ref() {
+        Some(vd) => prepare_stored_strokes(ctx, node, vd, source_id, w, h)?,
+        None => PreparedNodeStrokes::default(),
     };
+    prepared.thin_shape = is_thin_shape(node);
+    Ok(prepared)
+}
+
+fn prepare_stored_strokes(
+    ctx: &mut RecordContext<'_>,
+    node: &NodeRecord,
+    vd: &VectorData,
+    source_id: &NodeId,
+    w: f32,
+    h: f32,
+) -> DesignResult<PreparedNodeStrokes> {
     let fill_rule = resolve_fill_rule(node);
     let is_vec = node.kind == NodeKind::Vector;
     let has_vis = |f: fn(&Stroke) -> bool| {
@@ -91,11 +107,30 @@ pub(crate) fn prepare_node_strokes(
     }
 
     let doc = ctx.doc;
-    let non_vec_baked_ok = if !is_vec
-        && !vd.baked_stroke_paths.is_empty()
+    let dashed_at_own_size = !is_vec
         && has_vis(|s| !s.dash_pattern.is_empty())
-        && (w - node.width).abs() <= 1e-3
-        && (h - node.height).abs() <= 1e-3
+        && near(w, node.width)
+        && near(h, node.height);
+
+    // Tier 2, render-only: a dashed shape keeps its outline as blobs, without path strings.
+    let blobs_fit = if vd.stroke_geometry_blobs.is_empty() {
+        false
+    } else if is_vec {
+        vd.baked_stroke_paths.is_empty() && has_vis(|_| true)
+    } else {
+        let stored = doc.nodes.get(source_id);
+        dashed_at_own_size && stored.is_some_and(|s| stored_outline_is_current(node, s))
+    };
+    if blobs_fit
+        && let Some(p) = doc.preserved.as_deref()
+        && p.wire_store.is_render_only()
+        && let Some(prep) = decode_stroke_blobs(ctx, p, node, vd, (w, h))?
+    {
+        return Ok(prep);
+    }
+
+    let non_vec_baked_ok = if dashed_at_own_size
+        && !vd.baked_stroke_paths.is_empty()
         && let Some(p) = doc.preserved.as_deref()
         && let Some(g) = resolve_wire_guid(p, node, None)
         && let (budget, limits) = (ctx.budget.clone(), ctx.limits)
@@ -173,7 +208,7 @@ pub(crate) fn emit_node_strokes(
     shape_path: Option<(PathId, PathFillRule)>,
     prepared: PreparedNodeStrokes,
 ) -> DesignResult<()> {
-    let closed_vector = prepared.closed_vector;
+    let thin_shape = prepared.thin_shape;
     if let Some(baked) = prepared.baked_paths {
         for stroke in &node.strokes {
             if !stroke.paint.visible || stroke.paint.opacity <= 0.0 {
@@ -182,15 +217,14 @@ pub(crate) fn emit_node_strokes(
             let Some(res) = ctx.resolve_paint(&stroke.paint, node.id.as_str())? else {
                 continue;
             };
+            // Stored outlines of aligned strokes straddle the edge at double width; a thin shape has no area to clip to.
             let inverted = match stroke.align {
-                StrokeAlign::Inside if closed_vector || node.kind != NodeKind::Vector => {
-                    Some(false)
-                }
-                StrokeAlign::Outside if closed_vector => Some(true),
+                StrokeAlign::Inside if !thin_shape => Some(false),
+                StrokeAlign::Outside if !thin_shape => Some(true),
                 _ => None,
             };
             let clip = inverted.zip(shape_path);
-            if closed_vector && inverted.is_some() && clip.is_none() {
+            if prepared.closed_without_fill && inverted.is_some() && clip.is_none() {
                 let msg = "closed vector has no fill path; aligned stroke drawn unclipped";
                 ctx.emit_diag("StrokeAlignClipFallback", node.id.as_str(), msg.to_owned())?;
             }
@@ -217,6 +251,8 @@ pub(crate) fn emit_node_strokes(
                 ctx.builder.push_cmd(PaintCmd::PopClip)?;
             }
         }
+    } else if thin_shape {
+        emit_thin_shape_strokes(ctx, node, world_ts, w, h)?;
     } else if let Some((path, rule, open)) = prepared
         .vector_stroke_path
         .map(|(pid, open)| (pid, PathFillRule::from_skia(resolve_fill_rule(node)), open))
@@ -228,6 +264,33 @@ pub(crate) fn emit_node_strokes(
         for stroke in &node.strokes {
             emit_single_stroke(ctx, node, stroke, path, rule, world_ts, w, h, open)?;
         }
+    }
+    Ok(())
+}
+
+fn emit_thin_shape_strokes(
+    ctx: &mut RecordContext<'_>,
+    node: &NodeRecord,
+    world_ts: Transform2D,
+    w: f32,
+    h: f32,
+) -> DesignResult<()> {
+    for stroke in &node.strokes {
+        if !stroke.paint.visible || stroke.paint.opacity <= 0.0 {
+            continue;
+        }
+        let Some(thin) = thin_shape_stroke(node, w, h, stroke) else {
+            ctx.emit_unsupported_paint_diagnostic(&stroke.paint, node.id.as_str(), false)?;
+            continue;
+        };
+        let path = ctx.push_skia_path(&thin.path)?;
+        let stroke = Stroke {
+            weight: thin.weight,
+            align: StrokeAlign::Center,
+            ..stroke.clone()
+        };
+        let rule = PathFillRule::NonZero;
+        emit_single_stroke(ctx, node, &stroke, path, rule, world_ts, w, h, true)?;
     }
     Ok(())
 }
@@ -458,9 +521,8 @@ fn push_vector_stroke(
     let open = !path.segments().any(|s| matches!(s, PathSegment::Close));
     let id = ctx.push_skia_path(path)?;
     Ok(PreparedNodeStrokes {
-        baked_paths: None,
         vector_stroke_path: Some((id, open)),
-        closed_vector: false,
+        ..PreparedNodeStrokes::default()
     })
 }
 
@@ -479,47 +541,144 @@ fn collect_baked_paths<'a>(
             paths.push((ctx.push_skia_path(&p)?, PathFillRule::from_skia(rule)));
         }
     }
+    baked_strokes(ctx, node, paths)
+}
+
+fn baked_strokes(
+    ctx: &mut RecordContext<'_>,
+    node: &NodeRecord,
+    paths: Vec<(PathId, PathFillRule)>,
+) -> DesignResult<Option<PreparedNodeStrokes>> {
     if paths.is_empty() {
         return Ok(None);
     }
     Ok(Some(PreparedNodeStrokes {
         baked_paths: Some(paths),
-        vector_stroke_path: None,
-        closed_vector: aligned_vector_is_closed(ctx, node)?,
+        closed_without_fill: aligned_vector_is_closed(ctx, node)?,
+        ..PreparedNodeStrokes::default()
     }))
 }
 
+fn decode_stroke_blobs(
+    ctx: &mut RecordContext<'_>,
+    preserved: &PreservedFigData,
+    node: &NodeRecord,
+    vd: &VectorData,
+    (w, h): (f32, f32),
+) -> DesignResult<Option<PreparedNodeStrokes>> {
+    let _ = ctx.ensure_wire_reader()?;
+    let rules = &vd.baked_stroke_windings;
+    let rule_per_blob = rules.len() == vd.stroke_geometry_blobs.len();
+    let (mut paths, mut decoded_count) = (Vec::new(), 0);
+    for (i, &blob_idx) in vd.stroke_geometry_blobs.iter().enumerate() {
+        let reader = ctx.wire_reader().map(|(r, _)| r);
+        let decoded = resolve_preserved_blob_payload(reader, preserved, blob_idx, &ctx.budget)?
+            .map(|(raw, _raw_res)| decode_glyph_blob_path(raw.as_ref()));
+        let path = match decoded {
+            Some(DecodedGlyphBlob::Path(path)) => path,
+            Some(DecodedGlyphBlob::Empty) => continue,
+            None | Some(DecodedGlyphBlob::Invalid) => {
+                let msg = format!(
+                    "stroke geometry blob {blob_idx} is missing or invalid; stored stroke outline ignored"
+                );
+                ctx.emit_diag("StrokeGeometryBlobFallback", node.id.as_str(), msg)?;
+                return Ok(None);
+            }
+        };
+        // Without one rule per blob, the import stored rules only for the blobs that decoded.
+        let rule = rules.get(if rule_per_blob { i } else { decoded_count });
+        decoded_count += 1;
+        let rule = rule.map_or_else(|| resolve_fill_rule(node), |s| fill_rule_from_str(s));
+        if let Some(p) = scale_vector_path_for_node(node, path, w, h) {
+            paths.push((ctx.push_skia_path(&p)?, PathFillRule::from_skia(rule)));
+        }
+    }
+    baked_strokes(ctx, node, paths)
+}
+
+fn near(a: f32, b: f32) -> bool {
+    (a - b).abs() <= 1e-3
+}
+
+fn all_near(a: &[f32], b: &[f32]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(&a, &b)| near(a, b))
+}
+
+/// Whether the outline in the file, made for `stored`, fits `node`; see `raw_nc_matches_non_vector_stroke_geometry`.
+fn stored_outline_is_current(node: &NodeRecord, stored: &NodeRecord) -> bool {
+    let sides = |n: &NodeRecord| n.stroke_weights.map(|s| [s.top, s.right, s.bottom, s.left]);
+    let sides_match = match (sides(node), sides(stored)) {
+        (Some(a), Some(b)) => all_near(&a, &b),
+        (a, b) => a.is_none() && b.is_none(),
+    };
+    let star_match = match (node.star_inner_radius, stored.star_inner_radius) {
+        (Some(a), Some(b)) => near(a, b),
+        (a, b) => a.is_none() && b.is_none(),
+    };
+    let arc = |n: &NodeRecord| {
+        n.ellipse_arc
+            .map_or([0.0, std::f32::consts::TAU, 0.0], |a| {
+                [a.start_angle, a.end_angle, a.inner_radius]
+            })
+    };
+    let scalars = |n: &NodeRecord| [n.width, n.height, n.corner_smoothing];
+    let blobs_match = match (&node.vector, &stored.vector) {
+        (Some(a), Some(b)) => a.stroke_geometry_blobs == b.stroke_geometry_blobs,
+        _ => false,
+    };
+    let same_stroke = |a: &Stroke, b: &Stroke| {
+        (a.align, a.cap, a.join) == (b.align, b.cap, b.join)
+            && near(a.weight, b.weight)
+            && near(a.miter_limit, b.miter_limit)
+            && all_near(&a.dash_pattern, &b.dash_pattern)
+    };
+    // The file has one stroke geometry per node, so an override may change the number of paints.
+    let strokes_match = stored
+        .strokes
+        .first()
+        .is_some_and(|b| node.strokes.iter().all(|a| same_stroke(a, b)));
+    node.kind == stored.kind
+        && strokes_match
+        && sides_match
+        && star_match
+        && node.polygon_sides == stored.polygon_sides
+        && all_near(&scalars(node), &scalars(stored))
+        && all_near(
+            &radii_arr(node.corner_radii),
+            &radii_arr(stored.corner_radii),
+        )
+        && all_near(&arc(node), &arc(stored))
+        && blobs_match
+}
+
+// Only for the diagnostic of a stroke that has no fill geometry to be clipped to.
 fn aligned_vector_is_closed(ctx: &mut RecordContext<'_>, node: &NodeRecord) -> DesignResult<bool> {
     let aligned = |s: &Stroke| s.paint.visible && s.weight > 0.0 && s.align != StrokeAlign::Center;
-    let Some(vd) = node
-        .vector
-        .as_ref()
-        .filter(|_| node.kind == NodeKind::Vector && node.strokes.iter().any(aligned))
-    else {
+    let without_fill = |vd: &&VectorData| {
+        node.kind == NodeKind::Vector
+            && vd.path_commands.is_empty()
+            && node.strokes.iter().any(aligned)
+    };
+    let vd = node.vector.as_ref().filter(without_fill);
+    let Some(idx) = vd.and_then(|vd| vd.network_blob_index) else {
         return Ok(false);
     };
     let id = node.id.as_str();
-    let mut network_cmds = None;
-    if let Some(idx) = vd.network_blob_index {
-        let reason = match preserved_with_blob(ctx.doc, idx) {
-            Ok(preserved) => match decode_preserved_network(ctx, preserved, idx, (1.0, 1.0)) {
-                Ok(net) => {
-                    network_cmds = net.map(network_centerline);
-                    format!("vector network blob {idx} is undecodable")
-                }
-                Err(e @ DesignError::LimitExceeded { .. }) => return Err(e),
-                Err(e) => format!("vector network blob {idx} failed to resolve: {e}"),
-            },
-            Err(reason) => reason,
-        };
-        if network_cmds.is_none() {
-            let msg = format!("{reason}; stroke alignment uses fill path closure");
-            ctx.emit_diag("StrokeAlignClosureFallback", id, msg)?;
-        }
-    }
-    let cmds = network_cmds.as_deref().unwrap_or(&vd.path_commands);
-    let path = ctx.build_vector_path_for_node(cmds, id)?;
-    Ok(path.is_some_and(|p| all_subpaths_closed(&p)))
+    let reason = match preserved_with_blob(ctx.doc, idx) {
+        Ok(preserved) => match decode_preserved_network(ctx, preserved, idx, (1.0, 1.0)) {
+            Ok(Some(net)) => {
+                let path = ctx.build_vector_path_for_node(&network_centerline(net), id)?;
+                return Ok(path.is_some_and(|p| all_subpaths_closed(&p)));
+            }
+            Ok(None) => format!("vector network blob {idx} is undecodable"),
+            Err(e @ DesignError::LimitExceeded { .. }) => return Err(e),
+            Err(e) => format!("vector network blob {idx} failed to resolve: {e}"),
+        },
+        Err(reason) => reason,
+    };
+    let msg = format!("{reason}; aligned stroke has no fill path and is drawn unclipped");
+    ctx.emit_diag("StrokeAlignClosureFallback", id, msg)?;
+    Ok(false)
 }
 
 // Uncovered segments land in stroke_paths, which never carry Z, so an open network stays open here.

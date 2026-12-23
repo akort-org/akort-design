@@ -19,7 +19,9 @@ mod root_overrides;
 #[cfg(test)]
 mod root_overrides_tests;
 
-use root_overrides::{OverrideTarget, apply_all_but_layers, apply_layers_only, apply_root_fills};
+use root_overrides::{
+    OverrideTarget, apply_all_but_layers, apply_from_first_layer, apply_root_fills,
+};
 
 #[derive(Clone)]
 struct ExpandScope {
@@ -333,6 +335,7 @@ fn deliver_child_occ(stack: &mut [ActiveFrame<'_>], child_occ: OccurrenceId) {
 struct ExpandCtx<'a> {
     doc: &'a AkDesignDocument,
     limits: DesignLimits,
+    render_only: bool,
     out: BTreeMap<OccurrenceId, ExpandedInstance>,
     diagnostics: Vec<CapabilityDiagnostic>,
     total_visits: usize,
@@ -346,6 +349,10 @@ impl<'a> ExpandCtx<'a> {
         Self {
             doc,
             limits: limits.clamped_to_hard_ceilings(),
+            render_only: doc
+                .preserved
+                .as_ref()
+                .is_some_and(|p| p.wire_store.is_render_only()),
             out: BTreeMap::new(),
             diagnostics: Vec::new(),
             total_visits: 0,
@@ -353,6 +360,11 @@ impl<'a> ExpandCtx<'a> {
             node_stack: BTreeSet::new(),
             consumed_slots_stack: vec![BTreeSet::new()],
         }
+    }
+
+    /// Figma's records are complete; Akort's exporter writes only what the source states, always with a `source_id`.
+    fn is_complete_record(&self, inst: &NodeRecord) -> bool {
+        self.render_only && inst.wire_guid.is_some() && inst.source_id.is_none()
     }
 
     fn reserve_occurrence(&mut self) -> DesignResult<()> {
@@ -436,8 +448,9 @@ impl<'a> ExpandCtx<'a> {
         if node.kind == NodeKind::Instance {
             let override_flags = apply_all_but_layers(&mut effective, at, &scope.overrides);
             if let Some(comp_ref) = effective.component_id.clone() {
-                let comp_swapped =
-                    override_flags.component_swapped || effective.component_id != node.component_id;
+                // Figma also writes swaps to the component the record already describes.
+                let comp_swapped = effective.component_id != node.component_id
+                    || (override_flags.component_swapped && !self.is_complete_record(node));
                 return self.start_instance_node(
                     InstanceExpandInput {
                         inst_node: node,
@@ -453,7 +466,7 @@ impl<'a> ExpandCtx<'a> {
                     stack,
                 );
             }
-            apply_layers_only(&mut effective, at, &scope.overrides);
+            apply_from_first_layer(&mut effective, at, &scope.overrides);
         } else {
             apply_matching_overrides(
                 &mut effective,
@@ -617,6 +630,7 @@ impl<'a> ExpandCtx<'a> {
 
         let mut effective_inst = input.effective_inst;
         let mut override_flags = input.override_flags;
+        override_flags.render_only = self.is_complete_record(input.inst_node);
         if override_flags.strokes_overridden
             && input.inst_node.strokes.is_empty()
             && !effective_inst.strokes.is_empty()
@@ -654,7 +668,7 @@ impl<'a> ExpandCtx<'a> {
             );
         }
         inherit_component_properties(&mut effective_inst, resolved_comp, change, override_flags);
-        apply_layers_only(&mut effective_inst, at, &scope.overrides);
+        apply_from_first_layer(&mut effective_inst, at, &scope.overrides);
 
         let mut inst_slot_fills: BTreeMap<String, Vec<NodeId>> = BTreeMap::new();
         for ov in combined_overrides.iter() {

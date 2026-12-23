@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use crate::ir::binding::{BindingField, BindingKeyTarget, binding_key, effective_binding};
 use crate::ir::{
     AutoLayout, BlendMode, ColorRgba, LayoutMode, NodeRecord, Paint, PaintKind, StrokeWeights,
-    VariableValue,
+    TextStyle, VariableValue,
 };
 use crate::scene::tree::{is_fill_binding_field, is_stroke_binding_field};
 use crate::variables::resolve::{BoundPaintSlot, bound_paint_slot};
@@ -16,6 +16,62 @@ use crate::variables::resolve::{BoundPaintSlot, bound_paint_slot};
 pub(super) enum PaintAlphaMode {
     PreserveOpacity,
     VariableAlphaWins,
+}
+
+/// Which colours of one node its shared styles own; on a wire node a style beats the cached paint and its variable.
+#[derive(Debug, Default)]
+pub(super) struct StyleAuthority {
+    pub(super) style_wins: bool,
+    /// The node states its own text colour, which no style replaces unless `style_wins`.
+    pub(super) keep_text_color: bool,
+    pub(super) owns_fills: bool,
+    pub(super) owns_strokes: bool,
+    /// Text runs that repeat the node's own colour, so they follow the style as well.
+    pub(super) inherited_runs: Vec<usize>,
+}
+
+impl StyleAuthority {
+    pub(super) fn of(node: &NodeRecord) -> Self {
+        let style_wins = node.wire_guid.is_some();
+        let Some(text) = &node.text else {
+            return Self {
+                style_wins,
+                ..Self::default()
+            };
+        };
+        let fields = &node.variable_bindings.fields;
+        let own = &text.default_style;
+        let inherits = |index: usize, run: &TextStyle| {
+            run.color == own.color
+                && run.color_token == own.color_token
+                && effective_binding(fields, BindingField::TextRunColor(index)).is_none()
+        };
+        let runs = text.runs.iter().enumerate().filter(|_| style_wins);
+        Self {
+            style_wins,
+            keep_text_color: own.color.is_some()
+                || own.color_token.is_some()
+                || effective_binding(fields, BindingField::TextColor).is_some(),
+            inherited_runs: runs
+                .filter(|(index, run)| inherits(*index, &run.style))
+                .map(|(index, _)| index)
+                .collect(),
+            ..Self::default()
+        }
+    }
+
+    /// Whether a style already supplied the colour that the binding `key` would write.
+    fn supersedes(&self, key: &str) -> bool {
+        let is_node_text = || match binding_key(key) {
+            Some(BindingKeyTarget::Field(BindingField::TextColor)) => true,
+            Some(BindingKeyTarget::Field(BindingField::TextRunColor(run))) => {
+                self.inherited_runs.contains(&run)
+            }
+            _ => false,
+        };
+        (self.owns_fills && (is_fill_binding_field(key) || is_node_text()))
+            || (self.owns_strokes && is_stroke_binding_field(key))
+    }
 }
 
 /// Copies resolved style paints; a snapshot only exists once its tokens resolved, so `token_ref` means variable-coloured.
@@ -39,10 +95,14 @@ pub(super) fn apply_node_value_bindings_with_alpha(
     node: &mut Cow<'_, NodeRecord>,
     props: &BTreeMap<String, VariableValue>,
     is_fallback: bool,
+    authority: &StyleAuthority,
     mode: PaintAlphaMode,
 ) {
     let mut floats: Vec<(BindingKeyTarget, f32)> = Vec::new();
     for (key, value) in props {
+        if authority.supersedes(key) {
+            continue;
+        }
         // Prefix checks also match gradient stops, which `BindingField::Fill` does not cover.
         if is_fallback
             && (is_fill_binding_field(key) || is_stroke_binding_field(key))
@@ -139,7 +199,11 @@ fn apply_float(node: &mut Cow<'_, NodeRecord>, field: BindingField, v: f32, is_f
         BindingField::CornerRadiusTopRight => node.to_mut().corner_radii.top_right = size,
         BindingField::CornerRadiusBottomRight => node.to_mut().corner_radii.bottom_right = size,
         BindingField::CornerRadiusBottomLeft => node.to_mut().corner_radii.bottom_left = size,
-        BindingField::Opacity => node.to_mut().opacity = v.clamp(0.0, 1.0),
+        // Figma stores opacity variables as percent (8 is 0.08); authored ones hold the fraction itself.
+        BindingField::Opacity => {
+            let scale = if node.wire_guid.is_some() { 100.0 } else { 1.0 };
+            node.to_mut().opacity = (v / scale).clamp(0.0, 1.0);
+        }
         BindingField::StrokeWeight => {
             if !node.strokes.is_empty() {
                 for stroke in &mut node.to_mut().strokes {

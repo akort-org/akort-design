@@ -251,9 +251,9 @@ pub fn encode_rgba_png_deterministic_budgeted(
     Ok((sink.buf, sink.res))
 }
 
-/// Figma rounds fractional export edges up; the slack absorbs `f32` noise such as `1440.0001`.
+/// Figma rounds export edges up; the `1e-2` slack absorbs `f32` noise such as `1100.00195`.
 pub(crate) fn ceil_surface_edge(size: f32) -> u32 {
-    (f64::from(size) - 1e-3).ceil().max(1.0) as u32
+    (f64::from(size) - 1e-2).ceil().max(1.0) as u32
 }
 
 impl RasterOptions {

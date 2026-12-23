@@ -268,7 +268,56 @@ fn unfollowed_fields_give_blobs_but_no_references() {
     records.extend((2..5).map(|id| Record::new(id, "SYMBOL")));
     let skeleton = scan(records, &budget);
     assert_eq!(refs(&skeleton, 0), [3, 4]);
-    assert_eq!(skeleton.blob_refs_of(0), [4, 5, 6]);
+    assert_eq!(skeleton.blob_refs_of(0), [5, 6]);
+}
+
+#[test]
+fn stored_outlines_are_kept_only_where_they_are_drawn() {
+    let budget = RequestMemoryBudget::default();
+    let outline = |blob| list([object([("commandsBlob", KiwiValue::Uint(blob))])]);
+    let shape = |node_type: &str| {
+        Record::new(1, node_type)
+            .with("fillGeometry", outline(1))
+            .with("strokeGeometry", outline(2))
+    };
+    let blobs = |record: Record| scan([record], &budget).blob_refs_of(0).to_vec();
+    let dashes = |record: Record| record.with("dashPattern", list([KiwiValue::Float(4.0)]));
+
+    for plain in [
+        "FRAME",
+        "SECTION",
+        "RECTANGLE",
+        "ROUNDED_RECTANGLE",
+        "ELLIPSE",
+        "LINE",
+        "SYMBOL",
+        "INSTANCE",
+    ] {
+        assert_eq!(blobs(shape(plain)), [0_u32; 0], "{plain}");
+        assert_eq!(blobs(dashes(shape(plain))), [2], "dashed {plain}");
+        let solid = shape(plain).with("dashPattern", list([]));
+        assert_eq!(blobs(solid), [0_u32; 0], "{plain} without dashes");
+    }
+    for kept in [
+        "VECTOR",
+        "BOOLEAN_OPERATION",
+        "STAR",
+        "REGULAR_POLYGON",
+        "TEXT",
+    ] {
+        assert_eq!(blobs(shape(kept)), [1, 2], "{kept}");
+    }
+
+    // A blob that something else in the record names too stays.
+    assert_eq!(blobs(shape("FRAME").drawn_with(2)), [2]);
+    let glyph = object([("commandsBlob", KiwiValue::Uint(6))]);
+    let derived = object([
+        ("fillGeometry", outline(3)),
+        ("strokeGeometry", outline(4)),
+        ("derivedTextData", object([("glyphs", list([glyph]))])),
+    ]);
+    let instance = Record::new(1, "INSTANCE").with("derivedSymbolData", list([derived]));
+    assert_eq!(blobs(instance), [6]);
 }
 
 #[test]

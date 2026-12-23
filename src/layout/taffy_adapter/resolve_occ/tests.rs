@@ -369,3 +369,83 @@ fn layer_font_overrides_win_over_shared_text_style() {
         );
     }
 }
+
+#[test]
+fn a_fill_style_recolours_wire_text_and_the_runs_that_repeat_its_colour() {
+    let styled = |color: ColorRgba, token: Option<&str>| TextStyle {
+        color: Some(color),
+        color_token: token.map(str::to_owned),
+        ..TextStyle::default()
+    };
+    let run = |start: usize, style: TextStyle| crate::ir::TextRun {
+        start,
+        end: start + 1,
+        style,
+    };
+    let red = ColorRgba::new(1.0, 0.0, 0.0, 1.0);
+    let green = ColorRgba::new(0.0, 1.0, 0.0, 1.0);
+    let blue = ColorRgba::new(0.0, 0.0, 1.0, 1.0);
+    let cached = styled(red, Some("t.stale"));
+    let own = styled(blue, None);
+    let node = |wire_guid| NodeRecord {
+        id: NodeId::new("t"),
+        kind: NodeKind::Text,
+        wire_guid,
+        fills: vec![solid_paint(1.0, 0.0, 0.0)],
+        text: Some(TextData {
+            content: "ab".to_owned(),
+            default_style: cached.clone(),
+            runs: vec![run(0, cached.clone()), run(1, own.clone())],
+            ..TextData::default()
+        }),
+        style_refs: BTreeMap::from([("fill".to_owned(), "ink".to_owned())]),
+        ..NodeRecord::default()
+    };
+    let color = crate::ir::VariableValue::Color(red);
+    let values = ["fills[0].color", "text.color", "text.runs[0].color"]
+        .map(|key| (key.to_owned(), color.clone()));
+    let paint_style = ResolvedStyleSnapshot {
+        style_kind: "paint".to_owned(),
+        paints: vec![solid_paint(0.0, 1.0, 0.0)],
+        ..ResolvedStyleSnapshot::default()
+    };
+    // Every text style has a default colour, which must not reach a node whose fill has a style.
+    let text_style = ResolvedStyleSnapshot {
+        style_kind: "text".to_owned(),
+        text_style: Some(styled(ColorRgba::default(), None)),
+        ..ResolvedStyleSnapshot::default()
+    };
+    let occ = OccurrenceId::new("t");
+    let mut view = ResolvedView::default();
+    view.bindings
+        .node_values
+        .insert(occ.clone(), BTreeMap::from(values));
+    view.bindings.resolved_styles.insert(
+        occ.clone(),
+        BTreeMap::from([
+            ("fill".to_owned(), paint_style),
+            ("text".to_owned(), text_style),
+        ]),
+    );
+
+    let wire = node(Some(crate::ir::WireGuid::new(1, 2)));
+    let out = materialize_node_bindings(&wire, &occ, None, &view);
+    let text = out.text.as_ref().expect("text");
+    assert_eq!(out.fills, [solid_paint(0.0, 1.0, 0.0)]);
+    for style in [&text.default_style, &text.runs[0].style] {
+        assert_eq!(
+            (style.color, style.color_token.as_deref()),
+            (Some(green), None)
+        );
+    }
+    assert_eq!(text.runs[1].style, own);
+
+    let authored = node(None);
+    let out = materialize_node_bindings(&authored, &occ, None, &view);
+    let text = out.text.as_ref().expect("text");
+    assert_eq!(out.fills, [solid_paint(1.0, 0.0, 0.0)]);
+    for style in [&text.default_style, &text.runs[0].style] {
+        assert_eq!(style.color, Some(red));
+        assert_eq!(style.color_token.as_deref(), Some("t.stale"));
+    }
+}

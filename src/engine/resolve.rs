@@ -3,8 +3,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::DesignResult;
 use crate::ir::{
-    AkDesignDocument, NodeId, ResolvedBindings, ResolvedView, ThemeOverlay, ViewportSpec,
+    AkDesignDocument, CapabilityDiagnostic, NodeId, RenderFacts, ResolvedBindings, ResolvedView,
+    ThemeOverlay, ViewportSpec,
 };
+use crate::layout::stored::{StoredLayoutInput, resolve_stored};
 use crate::layout::taffy_adapter::{compute_layout_of_roots, compute_world_transforms_of_roots};
 use crate::limits::DesignLimits;
 use crate::scene::tree::expand_page_roots;
@@ -91,17 +93,70 @@ pub(crate) fn resolve_scoped_view(
     };
 
     let stale = stale_stored_text_nodes(doc);
-    for &(page_id, roots) in &pages {
-        let layout =
-            compute_layout_of_roots(doc, page_id, roots, &resolved, shaper, &limits, &stale)?;
-        let transforms =
-            compute_world_transforms_of_roots(doc, page_id, roots, &resolved, &layout, &limits)?;
-        resolved.layout.extend(layout);
-        resolved.world_transforms.extend(transforms);
+    let facts = figma_render_facts(doc);
+    let computed_for = reason_to_compute(overlay, viewport);
+    if let (Some(facts), None) = (facts, computed_for) {
+        let input = StoredLayoutInput {
+            doc,
+            facts,
+            shaper,
+            stale: &stale,
+            limits: &limits,
+        };
+        let stored = resolve_stored(&input, &pages, &mut resolved)?;
+        resolved.layout = stored.layout;
+        resolved.world_transforms = stored.world_transforms;
+        resolved.stored_geometry = stored.stored_geometry;
+        extend_diagnostics_dedup(&mut resolved.diagnostics, stored.diagnostics);
+    } else {
+        if let (Some(_), Some(reason)) = (facts, computed_for) {
+            resolved.diagnostics.push(CapabilityDiagnostic {
+                code: "StoredLayoutNotUsed".to_owned(),
+                node_id: None,
+                message: format!(
+                    "{reason} can change every size, so the layout was computed instead of taken from the file"
+                ),
+            });
+        }
+        for &(page_id, roots) in &pages {
+            let layout =
+                compute_layout_of_roots(doc, page_id, roots, &resolved, shaper, &limits, &stale)?;
+            let transforms = compute_world_transforms_of_roots(
+                doc, page_id, roots, &resolved, &layout, &limits,
+            )?;
+            resolved.layout.extend(layout);
+            resolved.world_transforms.extend(transforms);
+        }
     }
 
     resolved.normalize();
     Ok(resolved)
+}
+
+/// The geometry a render-only import kept, unless Akort itself compiled the file.
+///
+/// Compiled nodes carry a source id. Their boxes come from the layout engine, and nothing is stored for the
+/// layers of an instance, so for such a file the engine is the only authority.
+fn figma_render_facts(doc: &AkDesignDocument) -> Option<&RenderFacts> {
+    let message = doc.preserved.as_deref()?.wire_store.render_only.as_ref()?;
+    let facts = message.render_facts();
+    let is_authored = || doc.nodes.values().any(|node| node.source_id.is_some());
+    (!facts.is_empty() && !(facts.boxes.is_empty() && is_authored())).then_some(facts)
+}
+
+/// What makes the sizes stored in a file unusable for this view.
+fn reason_to_compute(
+    overlay: Option<&ThemeOverlay>,
+    viewport: Option<&ViewportSpec>,
+) -> Option<&'static str> {
+    let has_overlay =
+        overlay.is_some_and(|o| !o.active_modes.is_empty() || !o.token_overrides.is_empty());
+    match (viewport, has_overlay) {
+        (Some(_), true) => Some("a viewport and a theme overlay"),
+        (Some(_), false) => Some("a viewport"),
+        (None, true) => Some("a theme overlay"),
+        (None, false) => None,
+    }
 }
 
 /// `None` when a target is not known to sit under a page root; only the whole view can answer for it.

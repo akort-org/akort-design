@@ -8,11 +8,12 @@ use crate::ir::{
     BlendMode, CapabilityDiagnostic, ImageScaleMode, NodeKind, NodeRecord, Paint, PaintKind,
     Stroke, StrokeAlign, StrokeCap, StrokeJoin, StrokeWeights,
 };
+use crate::raster::geometry::{is_thin_shape, thin_shape_stroke};
 use crate::raster::{build_node_path, resolve_fill_rule};
 
 use super::SvgExportContext;
 use super::paths::{
-    build_per_side_stroke_svg_d, emit_arrow_caps_for_path, emit_geometry_element,
+    build_per_side_stroke_svg_d, emit_arrow_caps_for_path, emit_geometry_element, emit_thin_stroke,
     path_has_closed_subpath,
 };
 use super::xml_util::{
@@ -289,7 +290,9 @@ impl<'a> SvgExportContext<'a> {
             let _ = build_node_path(node, w, h)?;
         }
 
-        for fill in &node.fills {
+        // Gradient fills are drawn unclipped if the shape has no path, so a thin arc must not reach them.
+        let is_thin_arc = node.kind == NodeKind::Ellipse && is_thin_shape(node);
+        for fill in node.fills.iter().filter(|_| !is_thin_arc) {
             self.emit_single_fill(node, w, h, fill, out, depth)?;
         }
 
@@ -337,12 +340,13 @@ impl<'a> SvgExportContext<'a> {
                 | NodeKind::Section
                 | NodeKind::Image
         );
-        let cached_path = if matches!(node.kind, NodeKind::Line | NodeKind::Vector) {
+        let cached_path = if node.kind == NodeKind::Vector {
             build_node_path(node, w, h)?
         } else {
             None
         };
 
+        let is_thin = is_thin_shape(node);
         for stroke in &node.strokes {
             if !stroke.paint.visible || stroke.paint.opacity <= 0.0 {
                 continue;
@@ -378,6 +382,10 @@ impl<'a> SvgExportContext<'a> {
             if stroke.weight <= 0.0 {
                 continue;
             }
+            let thin = thin_shape_stroke(node, w, h, stroke);
+            if is_thin && thin.is_none() {
+                continue;
+            }
 
             let Some((paint_val, stroke_opacity)) =
                 self.register_paint_server(&stroke.paint, w, h, node.id.as_str())?
@@ -386,13 +394,10 @@ impl<'a> SvgExportContext<'a> {
             };
             let css_blend = self.blend_mode_to_css_with_diag(stroke.paint.blend_mode, &node.id);
 
-            let is_open_only = match node.kind {
-                NodeKind::Line => true,
-                NodeKind::Vector => cached_path
+            let is_open_only = node.kind == NodeKind::Vector
+                && cached_path
                     .as_ref()
-                    .is_none_or(|p| !path_has_closed_subpath(p)),
-                _ => false,
-            };
+                    .is_none_or(|p| !path_has_closed_subpath(p));
             let effective_align = if is_open_only {
                 StrokeAlign::Center
             } else {
@@ -409,35 +414,48 @@ impl<'a> SvgExportContext<'a> {
                 attrs.insert("style", format!("mix-blend-mode:{cb}"));
             }
 
-            match effective_align {
-                StrokeAlign::Center => {
-                    apply_stroke_attrs(&mut attrs, stroke, stroke.weight);
-                    let _ = emit_geometry_element(node, w, h, attrs, out, depth)?;
-                }
-                StrokeAlign::Inside => {
-                    if let Some(clip_id) = self.register_clip_path(node, w, h)? {
-                        attrs.insert("clip-path", format!("url(#{clip_id})"));
-                        apply_stroke_attrs(&mut attrs, stroke, stroke.weight * 2.0);
+            if let Some(thin) = &thin {
+                emit_thin_stroke(node, w, h, stroke, thin, attrs, out, depth)?;
+            } else {
+                match effective_align {
+                    StrokeAlign::Center => {
+                        apply_stroke_attrs(&mut attrs, stroke, stroke.weight);
                         let _ = emit_geometry_element(node, w, h, attrs, out, depth)?;
                     }
-                }
-                StrokeAlign::Outside => {
-                    if let Some(mask_id) =
-                        self.register_outside_stroke_mask(node, w, h, stroke, cached_path.as_ref())?
-                    {
-                        attrs.insert("mask", format!("url(#{mask_id})"));
-                        apply_stroke_attrs(&mut attrs, stroke, stroke.weight * 2.0);
-                        let _ = emit_geometry_element(node, w, h, attrs, out, depth)?;
+                    StrokeAlign::Inside => {
+                        if let Some(clip_id) = self.register_clip_path(node, w, h)? {
+                            attrs.insert("clip-path", format!("url(#{clip_id})"));
+                            apply_stroke_attrs(&mut attrs, stroke, stroke.weight * 2.0);
+                            let _ = emit_geometry_element(node, w, h, attrs, out, depth)?;
+                        }
+                    }
+                    StrokeAlign::Outside => {
+                        if let Some(mask_id) = self.register_outside_stroke_mask(
+                            node,
+                            w,
+                            h,
+                            stroke,
+                            cached_path.as_ref(),
+                        )? {
+                            attrs.insert("mask", format!("url(#{mask_id})"));
+                            apply_stroke_attrs(&mut attrs, stroke, stroke.weight * 2.0);
+                            let _ = emit_geometry_element(node, w, h, attrs, out, depth)?;
+                        }
                     }
                 }
             }
 
+            let arrow_path = match &thin {
+                Some(thin) => Some((&thin.path, thin.weight)),
+                None => cached_path.as_ref().map(|p| (p, stroke.weight)),
+            };
             if matches!(stroke.cap, StrokeCap::LineArrow | StrokeCap::TriangleArrow)
-                && let Some(path) = &cached_path
+                && let Some((path, weight)) = arrow_path
             {
                 emit_arrow_caps_for_path(
                     path,
                     stroke,
+                    weight,
                     &paint_val,
                     stroke_opacity,
                     css_blend,

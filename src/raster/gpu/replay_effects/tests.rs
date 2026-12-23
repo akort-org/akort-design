@@ -9,7 +9,8 @@ use super::super::replay::{
     GpuReplayResources, GpuReplayTarget, render_display_list_to_rgba_blocking,
 };
 use super::super::replay_state::GpuReplayInputs;
-use super::passes::acquire_1x;
+use super::cells::{MAX_SAMPLE_CELLS, MAX_SAMPLE_LEAVES};
+use super::passes::{HoleSpread, acquire_1x, inner_shadow_region};
 use super::*;
 use crate::ir::{BooleanOp, CapabilityDiagnostic};
 use crate::limits::RequestMemoryBudget;

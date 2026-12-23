@@ -12,10 +12,8 @@ use super::super::pipelines::GpuPipelines;
 use super::super::readback::{ensure_healthy, gpu_or_skip, readback_texture_rgba_blocking};
 use super::super::replay_state::{GpuReplayInputs, GpuReplaySession, fan_cost};
 use super::blur::add_blurred_delta;
-use super::passes::{
-    Region, acquire_1x, composite_image, composite_pass, lerp_into_path, overwrite_region,
-    region_uniform, view_of,
-};
+use super::composite::{composite_image, lerp_into_path, overwrite_region};
+use super::passes::{Region, acquire_1x, composite_pass, region_uniform, view_of};
 use crate::error::DesignError;
 use crate::ir::{BlendMode, CapabilityDiagnostic, ColorRgba, Transform2D};
 use crate::limits::RequestMemoryBudget;

@@ -20,6 +20,8 @@
 mod args;
 #[path = "akort_design/cmd_author/mod.rs"]
 mod cmd_author;
+#[path = "akort_design/cmd_parity.rs"]
+mod cmd_parity;
 #[path = "akort_design/cmd_vcs_mcp.rs"]
 mod cmd_vcs_mcp;
 #[path = "akort_design/io_util.rs"]

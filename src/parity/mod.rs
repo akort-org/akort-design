@@ -1,4 +1,5 @@
 pub mod manifest;
+mod report;
 pub mod runner;
 mod session;
 

@@ -1,10 +1,13 @@
 use super::super::record_boolean::test_support::{command_tags, node, record_root, solid};
+use super::super::record_ctx::RecordInputs;
 use super::super::{BooleanExpr, DisplayList};
 use super::*;
 use crate::ir::{
-    BooleanOp, ColorRgba, CornerRadii, Effect, GradientStop, Stroke, StrokeAlign, TextData,
-    VectorData,
+    AkDesignDocument, BooleanOp, ColorRgba, CornerRadii, Effect, GradientStop, Stroke, StrokeAlign,
+    TextData, VectorData,
 };
+use crate::limits::{DesignLimits, RequestMemoryBudget};
+use crate::text_icons::{CosmicTextShaper, LucideIconResolver};
 
 const SIZE: [f32; 2] = [40.0, 30.0];
 const BOX: [f32; 4] = [10.0, 20.0, 40.0, 30.0];
@@ -802,4 +805,50 @@ fn a_stroke_without_a_fill_casts_a_ring_that_all_within_it_cuts_out() {
         assert!(inverted && shows_behind);
         assert_eq!(list.path(path).unwrap().bounds, [-4.0, -4.0, 44.0, 34.0]);
     }
+}
+
+#[test]
+fn letters_cast_the_shadow_of_a_text() {
+    let mut root = shadowed(NodeKind::Text, &[]);
+    let mut text = TextData {
+        content: "Ag".to_owned(),
+        ..TextData::default()
+    };
+    text.default_style.font.family = "Inter".to_owned();
+    text.default_style.font_size = 20.0;
+    root.text = Some(text);
+    root.effects = vec![drop_shadow(16.0, SPREAD)];
+    let shaper = CosmicTextShaper::new();
+    let doc = AkDesignDocument {
+        nodes: [(root.id.clone(), root)].into_iter().collect(),
+        ..AkDesignDocument::default()
+    };
+    let resolved = ResolvedView::default();
+    let inputs = RecordInputs {
+        doc: &doc,
+        resolved: &resolved,
+        shaper: &shaper,
+        icons: &LucideIconResolver,
+        prepared: None,
+        cosmic_shaper: Some(&shaper),
+        limits: DesignLimits::default(),
+        budget: RequestMemoryBudget::new(64 * 1024 * 1024),
+    };
+    let mut ctx = RecordContext::new(inputs, [0.0, 0.0, 200.0, 200.0], None).unwrap();
+    let (occ, id) = (OccurrenceId::new("root"), NodeId::new("root"));
+    let identity = Transform2D::identity();
+    record_node_subtree(&mut ctx, &occ, &id, identity, None, None).unwrap();
+    let list = ctx.finish();
+    let (source, spread) = sources(&list)[0];
+    let EffectSource::Path {
+        path, transform, ..
+    } = source
+    else {
+        panic!("expected the letters as one path, got {source:?}");
+    };
+    let letters = list.path(path).unwrap();
+    assert!(!letters.is_empty(), "{transform:?}");
+    let fills = |cmd: &&PaintCmd| matches!(cmd, PaintCmd::FillPath { .. });
+    assert_eq!(list.commands.iter().filter(fills).count(), 2);
+    assert_eq!((spread, gaussians(&list)), (0.0, 0));
 }

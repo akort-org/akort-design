@@ -26,12 +26,14 @@ pub(super) enum ShadowBody {
     Shape,
     /// Its geometry and whatever its children show beyond it.
     ShapeAndContent,
-    /// Its children and strokes alone.
+    /// Its children and strokes alone, or the letters of a text.
     Content,
 }
 
 pub(super) fn shadow_body(node: &NodeRecord, shape: &ShapePath) -> ShadowBody {
-    if !is_container(node) {
+    if matches!(node.kind, NodeKind::Text | NodeKind::TextPath) {
+        ShadowBody::Content
+    } else if !is_container(node) {
         ShadowBody::Shape
     } else if !has_visible_fill(node) || !shape.exists() {
         ShadowBody::Content

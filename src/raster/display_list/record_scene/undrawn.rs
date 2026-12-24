@@ -17,11 +17,13 @@ pub(super) fn effect_name(kind: &EffectKind) -> Option<&'static str> {
     }
 }
 
-/// Effects that need the outline of their node, which glyphs and icons have none of.
-fn needs_outline(effect: &Effect) -> bool {
+/// Effects that need an outline which the node has not; the shadows of a text come from its letters.
+fn lacks_outline(node: &NodeRecord, effect: &Effect) -> bool {
     effect.visible
         && match effect.kind {
-            EffectKind::DropShadow { .. } | EffectKind::InnerShadow { .. } => true,
+            EffectKind::DropShadow { .. } | EffectKind::InnerShadow { .. } => {
+                node.kind == NodeKind::Icon
+            }
             EffectKind::BackgroundBlur { radius } => radius > 0.0,
             EffectKind::LayerBlur { .. } | EffectKind::Exotic { .. } => false,
         }
@@ -43,7 +45,7 @@ pub(super) fn report_undrawn(ctx: &mut RecordContext<'_>, node: &NodeRecord) -> 
         }
     }
     for (at, effect) in node.effects.iter().enumerate() {
-        if let Some(name) = effect_name(&effect.kind).filter(|_| needs_outline(effect)) {
+        if let Some(name) = effect_name(&effect.kind).filter(|_| lacks_outline(node, effect)) {
             let message = format!("effect {} ({name}) of this {what} is not drawn", at + 1);
             ctx.emit_diag("UndrawnEffect", id, message)?;
         }
@@ -127,10 +129,10 @@ mod tests {
 
     #[test]
     fn strokes_and_effects_of_a_text_are_reported() {
-        let found = reported(vec![with_every_effect(NodeKind::Text)]);
         let effect = line("UndrawnEffect", "root");
         let stroke = line("UndrawnStroke", "root");
-        assert_eq!(found, [stroke, effect.clone(), effect.clone(), effect]);
+        let found = reported(vec![with_every_effect(NodeKind::Text)]);
+        assert_eq!(found, [stroke, effect], "its shadows are drawn");
     }
 
     #[test]

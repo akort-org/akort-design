@@ -3,6 +3,7 @@ use tiny_skia::{FilterQuality, Mask, Pixmap, PixmapPaint, PremultipliedColorU8, 
 use crate::error::DesignResult;
 use crate::ir::{BlendMode, CapabilityDiagnostic, ColorRgba, Transform2D};
 
+use super::display_list::DisplayList;
 use super::exact::tent::{TentCaster, TentKind, TentShadow};
 use super::paint;
 
@@ -111,6 +112,38 @@ pub(super) fn tent_fallback_diagnostic(reason: &str) -> CapabilityDiagnostic {
         message: format!(
             "a shadow recorded as a rounded rect is blurred from its path instead: {reason}"
         ),
+    }
+}
+
+/// What becomes of the pixels that a background blur sees nothing in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CanvasHoles {
+    None,
+    /// Closed with the colours around them, a guess until lane 8b: Figma may leave them out or repeat the edge.
+    Closed,
+    /// Closing them would make a glass over a translucent page opaque.
+    LeftOpen,
+}
+
+impl CanvasHoles {
+    pub(super) fn of(underlay: Option<&DisplayList>, is_cut: bool) -> Self {
+        let page = underlay.and_then(|page| page.background);
+        match page.map(|color| paint::background_bytes(Some(color))[3]) {
+            None => Self::Closed,
+            Some(255) if is_cut => Self::Closed,
+            Some(_) if is_cut => Self::LeftOpen,
+            Some(_) => Self::None,
+        }
+    }
+}
+
+pub(super) fn thin_glass_diagnostic() -> CapabilityDiagnostic {
+    CapabilityDiagnostic {
+        code: "BlurBackdropIncomplete".to_owned(),
+        node_id: None,
+        message:
+            "a clip cuts a background blur over a translucent page, so it fades out towards the cut"
+                .to_owned(),
     }
 }
 

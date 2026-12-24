@@ -81,6 +81,11 @@ impl FrameArea {
         [0, 1].map(|axis: usize| self.max[axis].saturating_sub(self.min[axis]))
     }
 
+    /// Whether the two have no pixel in common.
+    pub(in crate::raster::gpu) fn misses(self, other: Self) -> bool {
+        self.intersect(other).is_empty()
+    }
+
     fn intersect(self, other: Self) -> Self {
         Self {
             min: [0, 1].map(|axis: usize| self.min[axis].max(other.min[axis])),

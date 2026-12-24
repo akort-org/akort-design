@@ -99,9 +99,9 @@ impl<'a> HaloWalker<'a> {
                 let mask_reach_2x = if mask_kind == MaskKind::Vector {
                     0.0
                 } else {
-                    self.walk_node(child_occ, child_src, 0.0, depth)
+                    self.walk_node(child_occ, child_src, canvas_reach_2x, depth)
                 };
-                let mut group_canvas_reach_2x: f64 = 0.0;
+                let mut group_canvas_reach_2x = canvas_reach_2x;
                 let mut group_produced_2x: f64 = mask_reach_2x;
                 idx += 1;
                 while idx < ordered.len() {
@@ -225,11 +225,8 @@ impl<'a> HaloWalker<'a> {
             if reverse {
                 children.reverse();
             }
-            let child_canvas_in_2x = if is_isolated_layer {
-                own_shadow_2x
-            } else {
-                canvas_reach_2x.max(bg_dep_2x).max(own_shadow_2x)
-            };
+            // Background blurs see through isolated layers as well.
+            let child_canvas_in_2x = canvas_reach_2x.max(bg_dep_2x).max(own_shadow_2x);
             children_produced_2x = self.walk_children(&children, child_canvas_in_2x, depth + 1);
         }
 

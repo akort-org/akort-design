@@ -170,7 +170,7 @@ impl EffectSource {
     }
 }
 
-/// Blurs what lies behind the path, and reads no pixel outside its box or the clips of its frame.
+/// Blurs the canvas behind the path, and reads no pixel outside its box or the open clips of the list.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BgBlurSpec {
     pub path: PathId,

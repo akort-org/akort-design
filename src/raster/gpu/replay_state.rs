@@ -273,6 +273,12 @@ pub(super) fn internal(message: impl Into<String>) -> DesignError {
     DesignError::Internal(format!("GPU replay: {}", message.into()))
 }
 
+/// A clear value that every adapter stores as these premultiplied bytes.
+pub(super) fn clear_color(bytes: [u8; 4]) -> wgpu::Color {
+    let [r, g, b, a] = bytes.map(|byte| f64::from(byte) / 255.0);
+    wgpu::Color { r, g, b, a }
+}
+
 fn no_open_frame() -> DesignError {
     internal("no target frame is open")
 }
@@ -361,33 +367,24 @@ impl<'a> GpuReplaySession<'a> {
         self.target_stack.last_mut().ok_or_else(no_open_frame)
     }
 
-    /// Opens a frame cleared to the premultiplied `clear_color`, with no clips and zero stencil.
+    /// Opens a frame cleared to the premultiplied `clear`, with no clips and zero stencil.
     pub fn push_target_frame(
         &mut self,
         size: [u32; 2],
         origin: [i32; 2],
-        clear_color: wgpu::Color,
+        clear: wgpu::Color,
     ) -> DesignResult<()> {
         use wgpu::TextureUsages as Usage;
 
         self.charge(GpuCost::new(1, msaa_samples(size)))?;
-        let sampled = Usage::RENDER_ATTACHMENT | Usage::TEXTURE_BINDING | Usage::COPY_SRC;
-        let mut acquire = |format, sample_count, usage| {
-            self.acquire_texture(TextureKey {
-                width: size[0],
-                height: size[1],
-                format,
-                sample_count,
-                usage,
-            })
-        };
-        let rgba = PoolTextureFormat::Rgba8Unorm;
-        let color_msaa = acquire(rgba, MSAA_SAMPLES, sampled)?;
-        let depth_stencil = acquire(
-            PoolTextureFormat::Depth24PlusStencil8,
-            MSAA_SAMPLES,
-            Usage::RENDER_ATTACHMENT,
-        )?;
+        let color_msaa = self.acquire_frame_color(size)?;
+        let depth_stencil = self.acquire_texture(TextureKey {
+            width: size[0],
+            height: size[1],
+            format: PoolTextureFormat::Depth24PlusStencil8,
+            sample_count: MSAA_SAMPLES,
+            usage: Usage::RENDER_ATTACHMENT,
+        })?;
         let view = |target: &PooledTexture| target.texture().create_view(&Default::default());
         let frame = TargetFrame {
             color_view: view(&color_msaa),
@@ -400,7 +397,7 @@ impl<'a> GpuReplaySession<'a> {
             clip_stack: Vec::new(),
             marks: DepthMarks::cleared(size),
         };
-        let clear = wgpu::LoadOp::Clear(clear_color);
+        let clear = wgpu::LoadOp::Clear(clear);
         self.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("frame-clear"),
             color_attachments: &[Some(color_attachment(&frame.color_view, clear))],
@@ -411,6 +408,22 @@ impl<'a> GpuReplaySession<'a> {
         });
         self.target_stack.push(frame);
         Ok(())
+    }
+
+    /// The kind of texture that holds the samples of a frame, so that the pool can exchange them.
+    pub(super) fn acquire_frame_color(
+        &mut self,
+        [width, height]: [u32; 2],
+    ) -> DesignResult<PooledTexture> {
+        use wgpu::TextureUsages as Usage;
+
+        self.acquire_texture(TextureKey {
+            width,
+            height,
+            format: PoolTextureFormat::Rgba8Unorm,
+            sample_count: MSAA_SAMPLES,
+            usage: Usage::RENDER_ATTACHMENT | Usage::TEXTURE_BINDING | Usage::COPY_SRC,
+        })
     }
 
     /// Closes the current frame; its textures return to the pool once the caller drops it.

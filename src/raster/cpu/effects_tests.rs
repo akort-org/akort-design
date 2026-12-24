@@ -161,6 +161,75 @@ fn a_background_blur_closes_the_gaps_behind_it() {
     assert!(nothing.data().iter().all(|byte| *byte == 0));
 }
 
+/// A page of this colour, half of it under a dark section.
+fn page(color: Option<ColorRgba>) -> DisplayList {
+    let budget = RequestMemoryBudget::new(1024 * 1024);
+    let mut below = DisplayListBuilder::new([0.0, 0.0, 60.0, 40.0], color, budget).unwrap();
+    let grey = 30.0 / 255.0;
+    let section = ColorRgba::new(grey, grey, grey, 1.0);
+    fill(&mut below, [-9.0, -9.0, 39.0, 99.0], section);
+    below.finish()
+}
+
+#[test]
+fn a_background_blur_sees_the_page_and_every_open_surface() {
+    let white = ColorRgba::new(1.0, 1.0, 1.0, 1.0);
+    let tint = ColorRgba::new(0.0, 0.0, 0.0, 0.8);
+    let pane = [10.0, 5.0, 40.0, 30.0];
+    let isolated = |b: &mut DisplayListBuilder| {
+        b.push_cmd(PaintCmd::PushIsolatedLayer {
+            opacity: 1.0,
+            blend_mode: BlendMode::Normal,
+            layer_blur_radius: None,
+            bg_blurs: Vec::new(),
+            bounds_hint: None,
+        })
+        .unwrap();
+    };
+    for nested in [false, true] {
+        let image = render(&list(|b| {
+            b.set_underlay(page(Some(white)));
+            if nested {
+                isolated(b);
+                isolated(b);
+            }
+            glass(b, pane);
+            fill(b, pane, tint);
+            if nested {
+                b.push_cmd(PaintCmd::PopIsolatedLayer).unwrap();
+                b.push_cmd(PaintCmd::PopIsolatedLayer).unwrap();
+            }
+        }));
+        assert_eq!(rgba(&image, 11, 20), [6, 6, 6, 255], "nested {nested}");
+        assert_eq!(rgba(&image, 48, 20), [51, 51, 51, 255], "nested {nested}");
+        assert_eq!(rgba(&image, 5, 20), [0; 4]);
+        assert_eq!(rgba(&image, 55, 20), [0; 4]);
+    }
+
+    let covered = render(&list(|b| {
+        b.set_underlay(page(Some(white)));
+        fill(b, [0.0, 0.0, 60.0, 40.0], RED);
+        isolated(b);
+        glass(b, pane);
+        b.push_cmd(PaintCmd::PopIsolatedLayer).unwrap();
+    }));
+    assert_eq!(rgba(&covered, 11, 20), [255, 0, 0, 255]);
+
+    // Without a page colour what is known closes the hole beside the section, near its edge.
+    let bare = render(&list(|b| {
+        b.set_underlay(page(None));
+        glass(b, pane);
+    }));
+    assert_eq!(rgba(&bare, 11, 20), [30, 30, 30, 255]);
+    assert!(rgba(&bare, 33, 20)[3] > 200);
+    let veil = ColorRgba::new(1.0, 1.0, 1.0, 0.4);
+    let thin = render(&list(|b| {
+        b.set_underlay(page(Some(veil)));
+        glass(b, pane);
+    }));
+    assert_eq!(rgba(&thin, 48, 20), [102; 4]);
+}
+
 #[test]
 fn a_spread_outline_casts_the_shadow_and_the_shape_knocks_it_out() {
     let image = render(&list(|b| {

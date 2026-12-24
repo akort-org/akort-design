@@ -6,19 +6,22 @@ use tiny_skia::{
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{BlendMode, CapabilityDiagnostic, ColorRgba};
 use crate::limits::{MAX_RENDER_EDGE, MAX_RENDER_PIXELS, MemoryReservation};
+use crate::raster::display_list::DisplayList;
 use crate::raster::effects::{
     clamp_effect_sigma, composite_effect_pixmap, scaled_effect_i64, tint_alpha_mask_into_pixmap,
 };
-use crate::raster::halo::{BACKDROP_FILL_DOUBLINGS, BACKDROP_FILL_RADIUS};
 use crate::raster::masks::intersect_mask_in_place;
 use crate::raster::paint;
 use crate::raster::push_diagnostic_dedup_into;
 use crate::raster::surface::{lerp_premul_pixel, source_over_premul};
 
+use super::compositing::SurfaceStack;
 use super::{BooleanCoverage, CpuTinySkiaBackend};
 
+mod backdrop;
 mod tent;
 
+use backdrop::scale_premul;
 pub(super) use tent::{CanvasFrame, TentEffect};
 
 const MAX_EFFECT_COORD_I64: i64 = 1_000_000;
@@ -156,6 +159,15 @@ impl PixelRegion {
             min_y: self.min_y.min(other.min_y),
             max_x: self.max_x.max(other.max_x),
             max_y: self.max_y.max(other.max_y),
+        }
+    }
+
+    fn relative_to(self, outer: Self) -> Self {
+        Self {
+            min_x: self.min_x - outer.min_x,
+            min_y: self.min_y - outer.min_y,
+            max_x: self.max_x - outer.min_x,
+            max_y: self.max_y - outer.min_y,
         }
     }
 
@@ -350,58 +362,47 @@ impl CpuTinySkiaBackend<'_> {
         Ok(())
     }
 
+    /// Shows the blurred canvas behind the innermost surface inside the shape, under the active clip.
     pub(super) fn apply_background_blur(
         &mut self,
-        target: &mut Pixmap,
-        clip: Option<&Mask>,
+        dl: &DisplayList,
+        surfaces: &mut SurfaceStack<'_>,
         blur: &ResolvedBgBlur,
         opacity: f32,
     ) -> DesignResult<()> {
-        let own_clip = matching_clip(clip, target);
-        self.blur_behind(target, clip, (own_clip, (0, 0)), blur, opacity)
-    }
-
-    /// `reads` is the clip that bounds what the blur sees, and where `target` lies in it.
-    fn blur_behind(
-        &mut self,
-        target: &mut Pixmap,
-        clip: Option<&Mask>,
-        reads: (Option<&Mask>, (usize, usize)),
-        blur: &ResolvedBgBlur,
-        opacity: f32,
-    ) -> DesignResult<()> {
-        let (path, transform) = (&blur.path, blur.transform);
         let opacity = opacity.clamp(0.0, 1.0);
         if opacity <= 0.0 {
             return Ok(());
         }
-        let (cw, ch) = (target.width(), target.height());
-        let sigma = clamp_effect_sigma(blur.radius, self.eff_scale);
-        let Some(region) = background_blur_region(path, transform, sigma, cw, ch) else {
+        let Some(region) = self.background_blur_region(blur, surfaces.size()) else {
             return Ok(());
         };
-        let Some(rect) = region.int_rect() else {
-            return Ok(());
-        };
-        let _backdrop_res = self.try_reserve_evicting(region.rgba_bytes())?;
-        let Some(mut backdrop) = target.clone_rect(rect) else {
-            return Ok(());
-        };
-        self.fill_backdrop(target, reads, region, &mut backdrop)?;
-        self.run_with_eviction_retry(|budget| {
-            paint::gaussian_blur_pixmap(&mut backdrop, sigma, budget)
-        })?;
+        let (blurred, _res) = self.blurred_canvas(dl, surfaces, None, blur, region)?;
+        let (target, clip) = surfaces.target_and_clip();
+        self.lerp_into_shape(target, clip, blur, region, &blurred, opacity)
+    }
 
+    /// Moves the pixels of `region` that lie in the shape towards `blurred`.
+    fn lerp_into_shape(
+        &mut self,
+        target: &mut Pixmap,
+        clip: Option<&Mask>,
+        blur: &ResolvedBgBlur,
+        region: PixelRegion,
+        blurred: &Pixmap,
+        opacity: f32,
+    ) -> DesignResult<()> {
         let (mut shape_mask, _mask_res) = self.alloc_region_mask(region)?;
-        shape_mask.fill_path(path, blur.fill_rule, true, region.localize(transform));
+        let local_ts = region.localize(blur.transform);
+        shape_mask.fill_path(&blur.path, blur.fill_rule, true, local_ts);
 
-        let dst_stride = cw as usize;
+        let dst_stride = target.width() as usize;
         let src_stride = region.width() as usize;
         let min_x = region.min_x as usize;
         let min_y = region.min_y as usize;
         let mask_data = shape_mask.data();
         let clip_data = matching_clip(clip, target).map(Mask::data);
-        let src_pixels = backdrop.pixels();
+        let src_pixels = blurred.pixels();
         let dst_pixels = target.pixels_mut();
 
         for ly in 0..region.height() as usize {
@@ -438,99 +439,68 @@ impl CpuTinySkiaBackend<'_> {
         Ok(())
     }
 
-    /// Hides what the clip cuts off and closes the holes in the backdrop from its surroundings.
-    ///
-    /// A blur of transparent pixels would thin out the glass at every edge of what lies behind it.
-    /// The fill is a wider blur, laid over itself until it is opaque; the GPU runs the same steps.
-    fn fill_backdrop(
-        &mut self,
-        target: &Pixmap,
-        (clip, (left, top)): (Option<&Mask>, (usize, usize)),
-        region: PixelRegion,
-        backdrop: &mut Pixmap,
-    ) -> DesignResult<()> {
-        let width = region.width() as usize;
-        let (min_x, min_y) = (region.min_x as usize, region.min_y as usize);
-        let clip = clip.map(|mask| (mask.data(), mask.width() as usize));
-        let seen = |at: usize, px: PremultipliedColorU8| match clip {
-            Some((data, stride)) => {
-                let (x, y) = (left + min_x + at % width, top + min_y + at / width);
-                scale_premul(px, data[y * stride + x])
-            }
-            None => px,
-        };
-        let mut opaque = true;
-        for (at, px) in backdrop.pixels_mut().iter_mut().enumerate() {
-            *px = seen(at, *px);
-            opaque &= px.alpha() == 255;
-        }
-        if opaque {
-            return Ok(());
-        }
-        let sigma = clamp_effect_sigma(BACKDROP_FILL_RADIUS, self.eff_scale);
-        self.run_with_eviction_retry(|budget| {
-            paint::gaussian_blur_pixmap(&mut *backdrop, sigma, budget)
-        })?;
-        let stride = target.width() as usize;
-        let behind = target.pixels();
-        for (at, px) in backdrop.pixels_mut().iter_mut().enumerate() {
-            let mut fill = *px;
-            for _ in 0..BACKDROP_FILL_DOUBLINGS {
-                fill = source_over_premul(fill, fill);
-            }
-            let from = (min_y + at / width) * stride + min_x + at % width;
-            *px = source_over_premul(seen(at, behind[from]), fill);
-        }
-        Ok(())
-    }
-
+    /// The innermost surface with every blur applied, over the union of their regions; `None` without an effect.
     fn blurred_backdrop(
         &mut self,
-        target: &Pixmap,
-        clip: Option<&Mask>,
+        dl: &DisplayList,
+        surfaces: &mut SurfaceStack<'_>,
         blurs: &[ResolvedBgBlur],
     ) -> DesignResult<Option<(PixelRegion, Pixmap, MemoryReservation)>> {
-        let (cw, ch) = (target.width(), target.height());
-        let Some(region) = blurs
-            .iter()
-            .filter_map(|blur| {
-                let sigma = clamp_effect_sigma(blur.radius, self.eff_scale);
-                background_blur_region(&blur.path, blur.transform, sigma, cw, ch)
-            })
-            .reduce(PixelRegion::union)
-        else {
+        let size = surfaces.size();
+        let regions = blurs.iter().filter_map(|blur| {
+            let region = self.background_blur_region(blur, size)?;
+            Some((blur, region))
+        });
+        let regions: Vec<_> = regions.collect();
+        let whole = regions.iter().map(|(_, region)| *region);
+        let Some(whole) = whole.reduce(PixelRegion::union) else {
             return Ok(None);
         };
-        let Some(rect) = region.int_rect() else {
+        let Some(rect) = whole.int_rect() else {
             return Ok(None);
         };
-        let res = self.try_reserve_evicting(region.rgba_bytes())?;
-        let Some(mut pixmap) = target.clone_rect(rect) else {
+        let res = self.try_reserve_evicting(whole.rgba_bytes())?;
+        let Some(mut pixmap) = surfaces.target_and_clip().0.clone_rect(rect) else {
             return Ok(None);
         };
-        let reads = (clip, (region.min_x as usize, region.min_y as usize));
-        for blur in blurs {
+        for (blur, region) in regions {
+            let scratch = Some((&pixmap, whole));
+            let (blurred, _res) = self.blurred_canvas(dl, surfaces, scratch, blur, region)?;
             let local = ResolvedBgBlur {
                 path: blur.path.clone(),
-                transform: region.localize(blur.transform),
+                transform: whole.localize(blur.transform),
                 ..*blur
             };
-            self.blur_behind(&mut pixmap, None, reads, &local, 1.0)?;
+            let region = region.relative_to(whole);
+            self.lerp_into_shape(&mut pixmap, None, &local, region, &blurred, 1.0)?;
         }
-        Ok(Some((region, pixmap, res)))
+        Ok(Some((whole, pixmap, res)))
+    }
+
+    /// The box of the shape: Figma's glass shows nothing that lies beside it.
+    fn background_blur_region(
+        &self,
+        blur: &ResolvedBgBlur,
+        (cw, ch): (u32, u32),
+    ) -> Option<PixelRegion> {
+        if clamp_effect_sigma(blur.radius, self.eff_scale) <= 0.05 {
+            return None;
+        }
+        let bounds = canvas_path_bounds(&blur.path, blur.transform)?;
+        PixelRegion::around(bounds, (0.0, 0.0), 0, cw, ch)
     }
 
     pub(super) fn composite_isolated_normal_with_bg_blur(
         &mut self,
-        target: &mut Pixmap,
+        dl: &DisplayList,
+        surfaces: &mut SurfaceStack<'_>,
         layer: &Pixmap,
         blurs: &[ResolvedBgBlur],
         opacity: f32,
-        clip: Option<&Mask>,
     ) -> DesignResult<()> {
-        let own_clip = matching_clip(clip, target);
-        let Some((region, bg_sub, _bg_res)) = self.blurred_backdrop(target, own_clip, blurs)?
-        else {
+        let backdrop = self.blurred_backdrop(dl, surfaces, blurs)?;
+        let (target, clip) = surfaces.target_and_clip();
+        let Some((region, bg_sub, _bg_res)) = backdrop else {
             let pp = PixmapPaint {
                 opacity,
                 blend_mode: SkiaBlendMode::SourceOver,
@@ -612,30 +582,6 @@ fn matching_clip<'m>(clip: Option<&'m Mask>, target: &Pixmap) -> Option<&'m Mask
 fn canvas_path_bounds(path: &Path, transform: Transform) -> Option<[f64; 4]> {
     let b = path.clone().transform(transform)?.bounds();
     Some([b.left(), b.top(), b.right(), b.bottom()].map(f64::from))
-}
-
-/// The box of the shape: Figma's glass shows nothing that lies beside it.
-fn background_blur_region(
-    path: &Path,
-    transform: Transform,
-    sigma: f32,
-    cw: u32,
-    ch: u32,
-) -> Option<PixelRegion> {
-    if sigma <= 0.05 {
-        return None;
-    }
-    let bounds = canvas_path_bounds(path, transform)?;
-    PixelRegion::around(bounds, (0.0, 0.0), 0, cw, ch)
-}
-
-fn scale_premul(px: PremultipliedColorU8, cov: u8) -> PremultipliedColorU8 {
-    if cov == 255 {
-        return px;
-    }
-    let scaled = |v: u8| ((u16::from(v) * u16::from(cov) + 127) / 255) as u8;
-    let [r, g, b, a] = [px.red(), px.green(), px.blue(), px.alpha()].map(scaled);
-    PremultipliedColorU8::from_rgba(r, g, b, a).unwrap_or(PremultipliedColorU8::TRANSPARENT)
 }
 
 /// Where hole, spread and blur are computed so that the node's box `o` comes out exact.

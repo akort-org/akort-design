@@ -10,7 +10,7 @@ use wgpu::{CompareFunction as Compare, StencilOperation as StencilOp};
 
 use super::final_resolve::FinalResolvePipelines;
 use super::pack::{BlurUniform, CompositeUniform, MorphUniform, PaintUniform, PosVertex, Stop};
-use super::replay_effects::TentPipelines;
+use super::replay_effects::{CanvasPipelines, TentPipelines};
 use super::shaders;
 use crate::error::{DesignError, DesignResult};
 
@@ -235,6 +235,7 @@ pub struct GpuPipelines {
     pub present_rgba8_1x: wgpu::RenderPipeline,
     pub final_resolve: FinalResolvePipelines,
     pub tent: TentPipelines,
+    pub canvas: CanvasPipelines,
 
     composite_module: wgpu::ShaderModule,
     composite_layout: wgpu::PipelineLayout,
@@ -557,6 +558,7 @@ impl GpuPipelines {
             present_rgba8_1x: composite_1x("present_rgba8_1x", "fs_present", COLOR_FORMAT),
             final_resolve: FinalResolvePipelines::new(device),
             tent: TentPipelines::new(device),
+            canvas: CanvasPipelines::new(device),
 
             layouts,
             composite_module,

@@ -106,7 +106,7 @@ impl Region {
     }
 
     /// The same pixels as a scissor; the region must lie in the frame.
-    fn frame_area(self) -> FrameArea {
+    pub(super) fn frame_area(self) -> FrameArea {
         FrameArea {
             min: self.min.map(|v| v as u32),
             max: self.max.map(|v| v as u32),

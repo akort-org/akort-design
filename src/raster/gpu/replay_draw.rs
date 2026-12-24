@@ -55,8 +55,6 @@ pub struct DrawState {
 /// Recorded outline of an open clip, from which other frames can clip to it as well.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ClipSource {
-    /// Number of open frames, the clipped one included.
-    frame: usize,
     /// Without a path nothing is left visible.
     path: Option<(PathId, PathFillRule, Transform2D)>,
     pub(super) inverted: bool,
@@ -87,11 +85,7 @@ impl DrawState {
         path: Option<(PathId, PathFillRule, Transform2D)>,
         inverted: bool,
     ) -> DesignResult<()> {
-        let clip = ClipSource {
-            frame: session.target_stack.len(),
-            path,
-            inverted,
-        };
+        let clip = ClipSource { path, inverted };
         let flat = clip.flatten(session, dl)?;
         session.push_clip(Arc::new(flat), inverted)?;
         self.clips.push(clip);
@@ -104,10 +98,9 @@ impl DrawState {
         Ok(())
     }
 
-    /// Open clips of the frame that is the last of `frames` open ones.
-    pub(super) fn clips_of(&self, frames: usize) -> Vec<ClipSource> {
-        let own = self.clips.iter().filter(|clip| clip.frame == frames);
-        own.copied().collect()
+    /// Open clips of all frames, innermost last.
+    pub(super) fn open_clips(&self) -> &[ClipSource] {
+        &self.clips
     }
 }
 

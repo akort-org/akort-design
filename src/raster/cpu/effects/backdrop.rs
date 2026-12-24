@@ -1,0 +1,223 @@
+//! What a background blur sees: the page behind the export, then every open surface from the root inwards, all under the open clips.
+
+use tiny_skia::{Pixmap, PremultipliedColorU8};
+
+use super::{PixelRegion, ResolvedBgBlur};
+use crate::error::{DesignError, DesignResult};
+use crate::limits::MemoryReservation;
+use crate::raster::cpu::compositing::{SeenSurface, SurfaceStack};
+use crate::raster::cpu::{CpuTinySkiaBackend, ReplayView};
+use crate::raster::display_list::DisplayList;
+use crate::raster::effects::{CanvasHoles, clamp_effect_sigma, thin_glass_diagnostic};
+use crate::raster::exact::over;
+use crate::raster::halo::{BACKDROP_FILL_DOUBLINGS, BACKDROP_FILL_RADIUS};
+use crate::raster::paint;
+use crate::raster::push_diagnostic_dedup_into;
+use crate::raster::surface::source_over_premul;
+
+/// Pixels that stand in for a part of the innermost surface, and where they lie in it.
+pub(super) type Scratch<'p> = (&'p Pixmap, PixelRegion);
+
+impl CpuTinySkiaBackend<'_> {
+    /// The blurred canvas in `region` of the innermost surface.
+    pub(super) fn blurred_canvas(
+        &mut self,
+        dl: &DisplayList,
+        surfaces: &SurfaceStack<'_>,
+        scratch: Option<Scratch<'_>>,
+        blur: &ResolvedBgBlur,
+        region: PixelRegion,
+    ) -> DesignResult<(Pixmap, MemoryReservation)> {
+        let (mut canvas, res) = self.canvas_behind(dl, surfaces, scratch, region)?;
+        let sigma = clamp_effect_sigma(blur.radius, self.eff_scale);
+        self.run_with_eviction_retry(|budget| {
+            paint::gaussian_blur_pixmap(&mut canvas, sigma, budget)
+        })?;
+        Ok((canvas, res))
+    }
+
+    /// Opaque wherever the page has a colour or a surface is opaque.
+    fn canvas_behind(
+        &mut self,
+        dl: &DisplayList,
+        surfaces: &SurfaceStack<'_>,
+        scratch: Option<Scratch<'_>>,
+        region: PixelRegion,
+    ) -> DesignResult<(Pixmap, MemoryReservation)> {
+        let (left, top) = region.origin();
+        let view = surfaces.view().shifted(left, top);
+        let (x, y) = view.roi_offset;
+        let mut seen = surfaces.seen_surfaces();
+        if let (Some(innermost), Some((pixels, part))) = (seen.last_mut(), scratch) {
+            innermost.pixels = pixels;
+            innermost.origin[0] += part.min_x;
+            innermost.origin[1] += part.min_y;
+        }
+        let size = [region.width(), region.height()];
+        let layers = Layers::new(&seen, [x as i64, y as i64], size)?;
+        let underlay = dl.underlay.as_deref();
+        let holes = CanvasHoles::of(underlay, layers.are_cut(size));
+        if holes == CanvasHoles::LeftOpen {
+            push_diagnostic_dedup_into(&mut self.diagnostics, thin_glass_diagnostic());
+        }
+
+        let (mut canvas, res) = self.ground(underlay, view, size)?;
+        let width = size[0] as usize;
+        for (y, row) in rows(&mut canvas, width) {
+            layers.lay_over(row, y);
+        }
+        let is_opaque = canvas.pixels().iter().all(|px| px.alpha() == 255);
+        if holes != CanvasHoles::Closed || is_opaque {
+            return Ok((canvas, res));
+        }
+
+        // The fill is a wider blur, laid over itself until it is opaque; the GPU runs the same steps.
+        let sigma = clamp_effect_sigma(BACKDROP_FILL_RADIUS, self.eff_scale);
+        self.run_with_eviction_retry(|budget| {
+            paint::gaussian_blur_pixmap(&mut canvas, sigma, budget)
+        })?;
+        let ground = match underlay {
+            Some(_) => Some(self.ground(underlay, view, size)?),
+            None => None,
+        };
+        // Joined once more, because a copy of the canvas would take as much memory again.
+        let mut own = vec![PremultipliedColorU8::TRANSPARENT; width];
+        for (y, row) in rows(&mut canvas, width) {
+            match &ground {
+                Some((ground, _)) => own.copy_from_slice(&ground.pixels()[y * width..][..width]),
+                None => own.fill(PremultipliedColorU8::TRANSPARENT),
+            }
+            layers.lay_over(&mut own, y);
+            for (px, &own) in row.iter_mut().zip(&own) {
+                let mut fill = *px;
+                for _ in 0..BACKDROP_FILL_DOUBLINGS {
+                    fill = source_over_premul(fill, fill);
+                }
+                *px = source_over_premul(own, fill);
+            }
+        }
+        Ok((canvas, res))
+    }
+
+    /// A surface at `view` that shows the page behind the export and nothing else.
+    fn ground(
+        &mut self,
+        underlay: Option<&DisplayList>,
+        view: ReplayView,
+        [width, height]: [u32; 2],
+    ) -> DesignResult<(Pixmap, MemoryReservation)> {
+        let (mut ground, res) = self.alloc_pixmap_evicting(width, height)?;
+        if let Some(underlay) = underlay {
+            paint::fill_background(&mut ground, underlay.background);
+            self.replay_underlay(underlay, &mut ground, view)?;
+        }
+        Ok((ground, res))
+    }
+}
+
+fn rows(
+    canvas: &mut Pixmap,
+    width: usize,
+) -> impl Iterator<Item = (usize, &mut [PremultipliedColorU8])> {
+    canvas.pixels_mut().chunks_exact_mut(width).enumerate()
+}
+
+/// The open surfaces and clips where a canvas lies in them.
+struct Layers<'s> {
+    surfaces: Vec<(&'s [PremultipliedColorU8], Window)>,
+    clips: Vec<(&'s [u8], Window)>,
+}
+
+impl<'s> Layers<'s> {
+    /// `at` is the corner of the canvas on the root.
+    fn new(seen: &[SeenSurface<'s>], at: [i64; 2], size: [u32; 2]) -> DesignResult<Self> {
+        let (mut surfaces, mut clips) = (Vec::new(), Vec::new());
+        for surface in seen {
+            if !surface.is_repeated {
+                let pixels = surface.pixels;
+                let outer = [pixels.width(), pixels.height()];
+                let window = Window::new(outer, surface.origin, at, size)?;
+                surfaces.push((pixels.pixels(), window));
+            }
+            if let Some((mask, origin)) = surface.clip {
+                let window = Window::new([mask.width(), mask.height()], origin, at, size)?;
+                clips.push((mask.data(), window));
+            }
+        }
+        Ok(Self { surfaces, clips })
+    }
+
+    fn are_cut(&self, [width, height]: [u32; 2]) -> bool {
+        let is_cut = |(mask, window): &(&[u8], Window)| {
+            let mut rows = (0..height as usize).map(|y| &window.row(mask, y)[..width as usize]);
+            rows.any(|row| row.iter().any(|&cover| cover < 255))
+        };
+        self.clips.iter().any(is_cut)
+    }
+
+    /// Joins the surfaces with row `y` of the canvas and hides what the clips cut off.
+    fn lay_over(&self, row: &mut [PremultipliedColorU8], y: usize) {
+        for (pixels, window) in &self.surfaces {
+            for (px, above) in row.iter_mut().zip(window.row(pixels, y)) {
+                *px = joined(*above, *px);
+            }
+        }
+        for (mask, window) in &self.clips {
+            for (px, &cover) in row.iter_mut().zip(window.row(mask, y)) {
+                *px = scale_premul(*px, cover);
+            }
+        }
+    }
+}
+
+/// Where a canvas lies in a surface that holds all of it.
+#[derive(Debug, Clone, Copy)]
+struct Window {
+    first: usize,
+    stride: usize,
+}
+
+impl Window {
+    /// `at` and `origin` are the corners of the canvas and the surface on the root.
+    fn new(
+        [width, height]: [u32; 2],
+        origin: [i64; 2],
+        at: [i64; 2],
+        size: [u32; 2],
+    ) -> DesignResult<Self> {
+        let [x, y] = [at[0] - origin[0], at[1] - origin[1]];
+        let fits = x >= 0
+            && y >= 0
+            && x + i64::from(size[0]) <= i64::from(width)
+            && y + i64::from(size[1]) <= i64::from(height);
+        if !fits {
+            let message = "a layer lies outside of the one below it";
+            return Err(DesignError::Internal(message.to_owned()));
+        }
+        Ok(Self {
+            first: y as usize * width as usize + x as usize,
+            stride: width as usize,
+        })
+    }
+
+    /// Row `y` of the canvas and what follows it.
+    fn row<T>(self, data: &[T], y: usize) -> &[T] {
+        &data[self.first + y * self.stride..]
+    }
+}
+
+/// S2.
+fn joined(above: PremultipliedColorU8, below: PremultipliedColorU8) -> PremultipliedColorU8 {
+    let bytes = |px: PremultipliedColorU8| [px.red(), px.green(), px.blue(), px.alpha()];
+    let [r, g, b, a] = over(bytes(above), bytes(below));
+    PremultipliedColorU8::from_rgba(r, g, b, a).unwrap_or(PremultipliedColorU8::TRANSPARENT)
+}
+
+pub(super) fn scale_premul(px: PremultipliedColorU8, cov: u8) -> PremultipliedColorU8 {
+    if cov == 255 {
+        return px;
+    }
+    let scaled = |v: u8| ((u16::from(v) * u16::from(cov) + 127) / 255) as u8;
+    let [r, g, b, a] = [px.red(), px.green(), px.blue(), px.alpha()].map(scaled);
+    PremultipliedColorU8::from_rgba(r, g, b, a).unwrap_or(PremultipliedColorU8::TRANSPARENT)
+}

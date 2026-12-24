@@ -250,7 +250,7 @@ fn f183_chained_bg_blur_siblings_accumulate_and_respect_reverse_z_index() {
 }
 
 #[test]
-fn f183_isolation_boundaries_and_non_bg_siblings_preserve_banded_2x() {
+fn f183_blurs_add_up_through_isolated_groups_but_not_over_non_bg_siblings() {
     let resolved = ResolvedView::default();
     let budget = RequestMemoryBudget::default();
 
@@ -301,7 +301,7 @@ fn f183_isolation_boundaries_and_non_bg_siblings_preserve_banded_2x() {
         .blend_mode = BlendMode::Normal;
     assert_eq!(
         compute_supersample_halo_pad(&iso_doc, &resolved, None, 1.0),
-        128
+        256
     );
 
     let multi_roots = [

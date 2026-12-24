@@ -8,7 +8,7 @@ use super::super::readback::{ensure_healthy, gpu_or_skip, readback_texture_rgba_
 use super::super::replay::{
     GpuReplayResources, GpuReplayTarget, render_display_list_to_rgba_blocking,
 };
-use super::super::replay_state::GpuReplayInputs;
+use super::super::replay_state::{FrameArea, GpuReplayInputs};
 use super::cells::{MAX_SAMPLE_CELLS, MAX_SAMPLE_LEAVES};
 use super::passes::{HoleSpread, inner_shadow_region};
 use super::*;

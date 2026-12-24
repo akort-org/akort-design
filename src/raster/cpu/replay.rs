@@ -61,6 +61,39 @@ impl CpuTinySkiaBackend<'_> {
             viewport_ts: params.viewport_ts,
             roi_offset: (0.0, 0.0),
         };
+        self.replay_onto(dl, target, root_view, params)
+    }
+
+    /// Draws an underlay over `target`, which lies at `view`.
+    pub(super) fn replay_underlay(
+        &mut self,
+        underlay: &DisplayList,
+        target: &mut Pixmap,
+        view: ReplayView,
+    ) -> DesignResult<()> {
+        // Their keys are the indices of the commands and Booleans of one list.
+        let strokes = std::mem::take(&mut self.stroke_cache);
+        let stroke_bytes = std::mem::take(&mut self.stroke_cache_bytes);
+        let boolean = self.boolean_cache.take();
+        let params = CpuReplayParams {
+            viewport_ts: view.viewport_ts,
+            eff_scale: self.eff_scale,
+            band_cull_active: false,
+            band_cull_pad_px: 0.0,
+        };
+        let result = self.replay_onto(underlay, target, view, params);
+        (self.stroke_cache, self.stroke_cache_bytes) = (strokes, stroke_bytes);
+        self.boolean_cache = boolean;
+        result
+    }
+
+    fn replay_onto(
+        &mut self,
+        dl: &DisplayList,
+        target: &mut Pixmap,
+        root_view: ReplayView,
+        params: CpuReplayParams,
+    ) -> DesignResult<()> {
         let params = with_tent_reach(dl, params);
         let mut surfaces = SurfaceStack::new(target, root_view);
         let mut open_subtrees: Vec<usize> = Vec::new();
@@ -183,7 +216,7 @@ impl CpuTinySkiaBackend<'_> {
                         next = index_after_group(dl, idx)?;
                     }
                 }
-                PaintCmd::PopIsolatedLayer => self.pop_isolated_layer(&mut surfaces)?,
+                PaintCmd::PopIsolatedLayer => self.pop_isolated_layer(dl, &mut surfaces)?,
                 PaintCmd::PushPassThroughLayer {
                     opacity,
                     layer_blur_radius,
@@ -216,8 +249,7 @@ impl CpuTinySkiaBackend<'_> {
                 PaintCmd::PopMaskGroup => self.pop_mask_group(&mut surfaces)?,
                 PaintCmd::BackgroundBlur { spec, opacity } => {
                     if let Some(blur) = resolve_bg_blur(dl, view, spec)? {
-                        let (target, clip) = surfaces.target_and_clip();
-                        self.apply_background_blur(target, clip, &blur, *opacity)?;
+                        self.apply_background_blur(dl, &mut surfaces, &blur, *opacity)?;
                     }
                 }
                 PaintCmd::DropShadow {

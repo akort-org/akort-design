@@ -1,0 +1,288 @@
+//! What a background blur sees: the page behind the export, then every open frame from the root inwards, all under the open clips.
+
+use std::sync::Arc;
+
+use wgpu::BindingResource::TextureView as View;
+
+use super::super::device::PooledTexture;
+use super::super::pack::{COMPOSITE_MODE_BG_BLUR_LERP, COMPOSITE_MODE_PRESENT};
+use super::super::pipelines::{
+    COLOR_FORMAT, Program, Target, bind_group_layout, texture_type, uniform_type,
+};
+use super::super::replay::{path_data, replay_commands};
+use super::super::replay_draw::{ClipSource, DrawState};
+use super::super::replay_state::{FrameArea, GpuReplaySession, clear_color, fills_area, internal};
+use super::super::shaders::CANVAS_WGSL;
+use super::blur::run_exact_or_pyramid_blur;
+use super::passes::{
+    Region, begin_cleared_pass, bind_group, composite_groups, composite_pass, covers_cost,
+    duplicate, layer_over, region_uniform, upload_uniform, view_of,
+};
+use super::{LayerStack, RGBA8, pop_layer_frame, push_layer_frame};
+use crate::error::DesignResult;
+use crate::ir::{BlendMode, ColorRgba};
+use crate::raster::display_list::{DisplayList, PaintCmd, ResolvedPaint};
+use crate::raster::effects::{CanvasHoles, clamp_effect_sigma, thin_glass_diagnostic};
+use crate::raster::exact::over;
+use crate::raster::halo::{BACKDROP_FILL_DOUBLINGS, BACKDROP_FILL_RADIUS};
+use crate::raster::paint::background_bytes;
+use crate::raster::push_diagnostic_dedup_into;
+
+const UNIFORM_BYTES: usize = 32;
+
+#[derive(Debug)]
+pub struct CanvasPipelines {
+    layout: wgpu::BindGroupLayout,
+    over: wgpu::RenderPipeline,
+}
+
+impl CanvasPipelines {
+    pub(in crate::raster::gpu) fn new(device: &wgpu::Device) -> Self {
+        let msaa = texture_type(wgpu::TextureSampleType::Float { filterable: false }, true);
+        let types = [uniform_type(UNIFORM_BYTES, false), msaa, msaa];
+        let layout = bind_group_layout(device, "canvas", &types);
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("canvas.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(CANVAS_WGSL.into()),
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("canvas"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let program = Program::fullscreen(&module, &pipeline_layout, "vs_fullscreen");
+        let target = Target::msaa(COLOR_FORMAT);
+        let over = program.pipeline(device, "canvas_over_4x", "fs_canvas_over", target);
+        Self { layout, over }
+    }
+}
+
+/// What the frames of a canvas are laid on; its pixels are those of the canvas.
+enum Ground {
+    Flat([u8; 4]),
+    Samples(PooledTexture),
+}
+
+/// The canvas in `region` of the current frame, opaque wherever the page has a colour or a frame is opaque.
+///
+/// Frames and clips meet sample by sample, so that no colour beside a clip bleeds over its edge.
+pub(super) fn canvas_behind(
+    session: &mut GpuReplaySession<'_>,
+    draw: &DrawState,
+    layers: &LayerStack,
+    dl: &DisplayList,
+    region: Region,
+) -> DesignResult<PooledTexture> {
+    let underlay = dl.underlay.as_deref();
+    let ground = match underlay {
+        Some(underlay) => underlay_samples(session, underlay, region)?,
+        None => Ground::Flat([0; 4]),
+    };
+    let (root, frames) = (layers.root_frame(), session.target_stack.len());
+    // Another frame holds the pixels of the one below it already.
+    let own = (root..frames).filter(|&at| at + 1 == frames || !layers.continues_parent(at + 1));
+    let canvas = own
+        .collect::<Vec<_>>()
+        .into_iter()
+        .try_fold(ground, |below, at| {
+            frame_over(session, at, &below, region).map(Ground::Samples)
+        })?;
+    let Ground::Samples(canvas) = canvas else {
+        return Err(internal("a background blur outside of every frame"));
+    };
+    let clips = cutting_clips(session, draw, dl, region)?;
+    let holes = CanvasHoles::of(underlay, !clips.is_empty());
+    if holes == CanvasHoles::LeftOpen {
+        push_diagnostic_dedup_into(session.diagnostics, thin_glass_diagnostic());
+    }
+    let canvas = resolve_clipped(session, dl, &canvas, region, &clips)?;
+    match holes {
+        CanvasHoles::Closed => fill_holes(session, canvas),
+        CanvasHoles::None | CanvasHoles::LeftOpen => Ok(canvas),
+    }
+}
+
+/// S2 of the samples that the open frame `index` has in `region` of the current one over the canvas below it.
+fn frame_over(
+    session: &mut GpuReplaySession<'_>,
+    index: usize,
+    below: &Ground,
+    region: Region,
+) -> DesignResult<PooledTexture> {
+    let (pipes, size) = (session.pipes, region.size());
+    let inner = session.current_frame()?.origin;
+    let frame = session.target_stack.get(index);
+    let frame = frame.ok_or_else(|| internal("a frame of the canvas is closed"))?;
+    let corner = region.origin();
+    let shift = [0, 1].map(|axis: usize| corner[axis] + inner[axis] - frame.origin[axis]);
+    let fits = [0, 1].into_iter().all(|axis: usize| {
+        let end = i64::from(shift[axis]) + i64::from(size[axis]);
+        shift[axis] >= 0 && end <= i64::from(frame.size[axis])
+    });
+    if !fits {
+        return Err(internal("a layer lies outside of the frame below it"));
+    }
+    let above = frame.color_view.clone();
+    let (flat, samples) = match below {
+        Ground::Flat(bytes) => (*bytes, pipes.dummies.dummy_msaa_4x_rgba.clone()),
+        Ground::Samples(texture) => ([0; 4], view_of(texture)),
+    };
+    session.charge(covers_cost(1, 3, size))?;
+    let uniform = upload_uniform(session, UNIFORM_BYTES, |out| {
+        out.write_vec4_u32(flat.map(u32::from))?;
+        for value in shift.into_iter().chain([0; 2]) {
+            out.write_i32(value)?;
+        }
+        Ok(())
+    })?;
+    let inputs = [uniform.binding(), View(&above), View(&samples)];
+    let inputs = bind_group(session, &pipes.canvas.layout, &inputs);
+    let canvas = session.acquire_frame_color(size)?;
+    let target = view_of(&canvas);
+    let clear = wgpu::Color::TRANSPARENT;
+    let mut pass = begin_cleared_pass(&mut session.encoder, &target, clear);
+    pass.set_pipeline(&pipes.canvas.over);
+    pass.set_bind_group(0, &inputs, &[]);
+    pass.draw(0..3, 0..1);
+    drop(pass);
+    Ok(canvas)
+}
+
+/// The page and the ancestors of the export in `region` of the current frame.
+fn underlay_samples(
+    session: &mut GpuReplaySession<'_>,
+    underlay: &DisplayList,
+    region: Region,
+) -> DesignResult<Ground> {
+    if let Some(bytes) = flat_bytes(session, underlay, region)? {
+        return Ok(Ground::Flat(bytes));
+    }
+    let ([px, py], [x, y]) = (session.current_frame()?.origin, region.origin());
+    let page = clear_color(background_bytes(underlay.background));
+    session.push_target_frame(region.size(), [px + x, py + y], page)?;
+    // Its keys are the indices of the commands of one list.
+    let strokes = std::mem::take(&mut session.stroke_cache);
+    replay_commands(session, underlay)?;
+    session.stroke_cache = strokes;
+    let (samples, _) = session.pop_target_frame()?.into_color();
+    Ok(Ground::Samples(samples))
+}
+
+/// The one colour that `region` of the current frame has, if solid fills and clips cover all or nothing of it.
+fn flat_bytes(
+    session: &mut GpuReplaySession<'_>,
+    underlay: &DisplayList,
+    region: Region,
+) -> DesignResult<Option<[u8; 4]>> {
+    let area = region.frame_area();
+    let mut bytes = background_bytes(underlay.background);
+    for cmd in &underlay.commands {
+        let (path, rule, transform, ink) = match cmd {
+            PaintCmd::FillPath {
+                path,
+                fill_rule,
+                transform,
+                paint: ResolvedPaint::Solid(color),
+                blend_mode: BlendMode::Normal | BlendMode::PassThrough,
+                opacity,
+                ..
+            } => {
+                let a = color.a * opacity.clamp(0.0, 1.0);
+                (path, fill_rule, transform, Some(ColorRgba { a, ..*color }))
+            }
+            PaintCmd::PushClip {
+                path,
+                fill_rule,
+                transform,
+                inverted: false,
+            } => (path, fill_rule, transform, None),
+            PaintCmd::PopClip => continue,
+            _ => return Ok(None),
+        };
+        let canvas_ts = session.canvas_ts(*transform)?;
+        let flat = session.flatten(path_data(underlay, *path)?, *rule, &canvas_ts)?;
+        let misses = flat.is_empty() || FrameArea::touching(flat.cover_bbox).misses(area);
+        match ink {
+            Some(_) if misses => {}
+            Some(color) if fills_area(&flat, area) => {
+                bytes = over(background_bytes(Some(color)), bytes);
+            }
+            None if !misses && fills_area(&flat, area) => {}
+            _ => return Ok(None),
+        }
+    }
+    Ok(Some(bytes))
+}
+
+/// The open clips of the list, whichever frame they belong to, that may hide a part of `region` of the current one.
+fn cutting_clips(
+    session: &mut GpuReplaySession<'_>,
+    draw: &DrawState,
+    dl: &DisplayList,
+    region: Region,
+) -> DesignResult<Vec<ClipSource>> {
+    let mut cutting = Vec::new();
+    for &clip in draw.open_clips() {
+        let flat = clip.flatten(session, dl)?;
+        let area = region.frame_area();
+        let cuts = if clip.inverted {
+            !FrameArea::touching(flat.cover_bbox).misses(area)
+        } else {
+            !fills_area(&flat, area)
+        };
+        if cuts {
+            cutting.push(clip);
+        }
+    }
+    Ok(cutting)
+}
+
+/// The pixels of a canvas over `region` of the current frame, without what `clips` cut off.
+fn resolve_clipped(
+    session: &mut GpuReplaySession<'_>,
+    dl: &DisplayList,
+    canvas: &PooledTexture,
+    region: Region,
+    clips: &[ClipSource],
+) -> DesignResult<PooledTexture> {
+    let (pipes, size, samples) = (session.pipes, region.size(), view_of(canvas));
+    let textures = [None, None, Some(&samples)];
+    if clips.is_empty() {
+        let uniform = region_uniform(COMPOSITE_MODE_PRESENT, [0; 2], size, size);
+        let resolve = &pipes.resolve_msaa_rgba_1x;
+        return composite_pass(session, resolve, RGBA8, size, uniform, textures);
+    }
+    push_layer_frame(session, region)?;
+    for clip in clips {
+        let flat = clip.flatten(session, dl)?;
+        session.push_clip(Arc::new(flat), clip.inverted)?;
+    }
+    let whole = Region::full(size);
+    if let Some(visible) = session.visible_area(whole.min, whole.max)? {
+        session.charge(covers_cost(1, 1, visible.size()))?;
+        // Outside of its region, which is empty, the shader copies the samples.
+        let uniform = region_uniform(COMPOSITE_MODE_BG_BLUR_LERP, [0; 2], [0; 2], size);
+        let copy = composite_groups(session, uniform, textures)?;
+        let clipped = session.sync_clips(visible)?;
+        let pipeline = pipes.bg_blur_lerp_full_4x.select(clipped);
+        copy.draw(session.frame_pass(visible)?, pipeline);
+    }
+    for _ in clips {
+        session.pop_clip()?;
+    }
+    pop_layer_frame(session).map(|(pixels, _)| pixels)
+}
+
+/// Closes the holes in a canvas from their surroundings, in the same steps as the CPU.
+fn fill_holes(
+    session: &mut GpuReplaySession<'_>,
+    canvas: PooledTexture,
+) -> DesignResult<PooledTexture> {
+    let sigma = clamp_effect_sigma(BACKDROP_FILL_RADIUS, session.eff_scale);
+    let wide = duplicate(session, &canvas)?;
+    let mut fill = run_exact_or_pyramid_blur(session, wide, sigma)?;
+    for _ in 0..BACKDROP_FILL_DOUBLINGS {
+        fill = layer_over(session, &fill, &fill)?;
+    }
+    layer_over(session, &canvas, &fill)
+}

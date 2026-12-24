@@ -37,6 +37,8 @@ enum LayerKind {
     MaskContent {
         mask: Mask,
         _mask_res: MemoryReservation,
+        /// Such a mask is a clip of the surface below.
+        is_vector: bool,
         awaiting_begin: bool,
     },
 }
@@ -47,6 +49,16 @@ struct LayerFrame {
     _res: MemoryReservation,
     view: ReplayView,
     clip_base: usize,
+}
+
+/// What a background blur sees of one open surface; origins are pixels of the root.
+pub(super) struct SeenSurface<'s> {
+    pub(super) pixels: &'s Pixmap,
+    pub(super) origin: [i64; 2],
+    /// What the open clips leave of it, with an origin of its own.
+    pub(super) clip: Option<(&'s Mask, [i64; 2])>,
+    /// Whether the next one holds these pixels already.
+    pub(super) is_repeated: bool,
 }
 
 pub(super) struct SurfaceStack<'t> {
@@ -90,6 +102,40 @@ impl<'t> SurfaceStack<'t> {
             None => &mut *self.root,
         };
         (target, clip)
+    }
+
+    /// From the root inwards.
+    pub(super) fn seen_surfaces(&self) -> Vec<SeenSurface<'_>> {
+        let origin = |view: ReplayView| {
+            let (x, y) = view.roi_offset;
+            [x as i64, y as i64]
+        };
+        let root = (&*self.root, self.root_view, 0);
+        let frames = self.frames.iter().map(|f| (&f.pixmap, f.view, f.clip_base));
+        let surfaces = std::iter::once(root).chain(frames).enumerate();
+        let seen = surfaces.map(|(at, (pixels, view, clip_base))| {
+            let inner = self.frames.get(at).map(|f| (&f.kind, f.clip_base));
+            let clip = match inner {
+                // Holds the clips of this surface, too.
+                Some((
+                    LayerKind::MaskContent {
+                        mask,
+                        is_vector: true,
+                        ..
+                    },
+                    _,
+                )) => Some(mask),
+                Some((_, end)) => active_clip_above(&self.clips[..end], clip_base),
+                None => active_clip_above(&self.clips, clip_base),
+            };
+            SeenSurface {
+                pixels,
+                origin: origin(view),
+                clip: clip.map(|mask| (mask, origin(view))),
+                is_repeated: matches!(inner, Some((LayerKind::PassThrough { .. }, _))),
+            }
+        });
+        seen.collect()
     }
 
     pub(super) fn pop_clip(&mut self) -> DesignResult<()> {
@@ -209,7 +255,11 @@ impl CpuTinySkiaBackend<'_> {
         Ok(true)
     }
 
-    pub(super) fn pop_isolated_layer(&mut self, s: &mut SurfaceStack<'_>) -> DesignResult<()> {
+    pub(super) fn pop_isolated_layer(
+        &mut self,
+        dl: &DisplayList,
+        s: &mut SurfaceStack<'_>,
+    ) -> DesignResult<()> {
         let LayerFrame {
             kind,
             pixmap: mut layer,
@@ -234,19 +284,18 @@ impl CpuTinySkiaBackend<'_> {
             })?;
         }
 
-        let (target, clip) = s.target_and_clip();
         let has_bg_blur = bg_blurs
             .iter()
             .any(|b| b.radius.is_finite() && b.radius > 0.0);
         if has_bg_blur && blend_mode == BlendMode::Normal {
-            return self
-                .composite_isolated_normal_with_bg_blur(target, &layer, &bg_blurs, opacity, clip);
+            return self.composite_isolated_normal_with_bg_blur(dl, s, &layer, &bg_blurs, opacity);
         }
         if has_bg_blur {
             for blur in &bg_blurs {
-                self.apply_background_blur(target, clip, blur, opacity)?;
+                self.apply_background_blur(dl, s, blur, opacity)?;
             }
         }
+        let (target, clip) = s.target_and_clip();
 
         if paint::is_custom_blend_mode(blend_mode) {
             paint::composite_custom_blend(target, &layer, roi_x, roi_y, opacity, blend_mode, clip);
@@ -582,7 +631,7 @@ impl CpuTinySkiaBackend<'_> {
         s: &mut SurfaceStack<'_>,
         mut mask: Mask,
         mask_res: MemoryReservation,
-        awaiting_begin: bool,
+        is_vector: bool,
     ) -> DesignResult<()> {
         if let Some(parent_clip) = s.active_clip() {
             intersect_mask_in_place(&mut mask, parent_clip);
@@ -591,7 +640,8 @@ impl CpuTinySkiaBackend<'_> {
         let kind = LayerKind::MaskContent {
             mask,
             _mask_res: mask_res,
-            awaiting_begin,
+            is_vector,
+            awaiting_begin: is_vector,
         };
         s.push_frame(kind, group, s.view());
         Ok(())
@@ -608,6 +658,7 @@ impl CpuTinySkiaBackend<'_> {
             mask,
             _mask_res,
             awaiting_begin: false,
+            ..
         } = kind
         else {
             return Err(unbalanced("PopMaskGroup"));

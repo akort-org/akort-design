@@ -2,8 +2,8 @@
 
 use akort_design::error::DesignError;
 use akort_design::ir::{
-    BlendMode, BooleanOp, ColorRgba, CornerRadii, Effect, EffectKind, MaskKind, NodeKind,
-    NodeRecord, Stroke, StrokeAlign, Transform2D,
+    BlendMode, BooleanOp, ColorRgba, CornerRadii, Effect, EffectKind, GradientStop, MaskKind,
+    NodeId, NodeKind, NodeRecord, PageMeta, PaintKind, Stroke, StrokeAlign, Transform2D,
 };
 use akort_design::raster::display_list::{
     DisplayList, DisplayListBuilder, PaintCmd, PathData, PathFillRule, PathId, ResolvedPaint,
@@ -731,6 +731,73 @@ fn background_and_layer_blurs_match_the_cpu() {
         let glass = [1.0, 1.0, 1.0, 0.2];
         render("background", EffectKind::BackgroundBlur { radius }, glass);
         render("layer", EffectKind::LayerBlur { radius }, [1.0; 4]);
+    }
+}
+
+#[test]
+fn an_exported_glass_sees_its_page_and_sections_on_both_backends() {
+    if !require_gpu_or_skip("an_exported_glass_sees_its_page_and_sections") {
+        return;
+    }
+    let turn = Transform2D {
+        m00: 0.8,
+        m01: -0.6,
+        m02: 20.0,
+        m10: 0.6,
+        m11: 0.8,
+        m12: -10.0,
+    };
+    let ramp = PaintKind::GradientLinear {
+        stops: [(0.0, [0.9, 0.2, 0.1, 1.0]), (1.0, [0.1, 0.3, 0.9, 1.0])]
+            .map(|(position, rgba)| GradientStop {
+                position,
+                color: color(rgba),
+                token_ref: None,
+            })
+            .into(),
+        transform: Transform2D::identity(),
+    };
+    let page = Some(ColorRgba::new(0.9, 0.8, 0.7, 1.0));
+    let veil = Some(ColorRgba::new(0.9, 0.8, 0.7, 0.5));
+    for (name, page, transform, paint, clips) in [
+        ("solid", page, None, None, false),
+        ("clipping", page, None, None, true),
+        ("turned", page, Some(turn), None, false),
+        ("gradient", page, None, Some(ramp), false),
+        ("bare page", None, None, None, false),
+        ("translucent page", veil, None, None, false),
+    ] {
+        let mut pane = filled(
+            "pane",
+            NodeKind::Frame,
+            [6.0, 5.0, 30.0, 20.0],
+            [0.0, 0.0, 0.0, 0.4],
+        );
+        pane.effects = vec![effect(EffectKind::BackgroundBlur { radius: 5.0 })];
+        let holder = clip_frame(
+            "holder",
+            [30.0, 20.0, 44.0, 32.0],
+            8.0,
+            std::slice::from_ref(&pane),
+        );
+        let section = [0.0, 0.0, 52.0, 60.0];
+        let section = filled("section", NodeKind::Section, section, [0.1, 0.4, 0.3, 0.8]);
+        let mut section = parent(section, std::slice::from_ref(&holder));
+        section.clips_content = clips;
+        section.transform = transform.unwrap_or(section.transform);
+        if let Some(paint) = paint {
+            section.fills[0].kind = paint;
+        }
+        let mut scene = Scene::board(80.0, 60.0, vec![section]).with_nodes(vec![holder, pane]);
+        scene.doc.pages = vec![PageMeta {
+            id: NodeId::new("page"),
+            name: "page".to_owned(),
+            background: page,
+            root_children: vec![scene.root.clone()],
+        }];
+        (scene.root, scene.background) = (NodeId::new("holder"), None);
+        let (gpu, _) = assert_parity(&format!("glass on a {name}"), &scene, ANTIALIASED);
+        assert!(!has_diag(&gpu, "BlurBackdropIncomplete"), "{name}");
     }
 }
 

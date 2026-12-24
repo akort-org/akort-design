@@ -1,11 +1,9 @@
 //! Lookups and checks behind the command dispatch.
 
 use crate::error::{DesignError, DesignResult};
-use crate::ir::ColorRgba;
 use crate::raster::display_list::{
     BooleanExpr, BooleanId, DisplayList, EffectSource, PaintCmd, PathData, PathId,
 };
-use crate::raster::paint::background_bytes;
 
 pub(in crate::raster::gpu) fn path_data(dl: &DisplayList, id: PathId) -> DesignResult<&PathData> {
     dl.path(id)
@@ -76,19 +74,13 @@ pub(super) fn index_after_layer(dl: &DisplayList, push_idx: usize) -> DesignResu
     Err(malformed(push_idx, "layer push is never popped"))
 }
 
-/// The bytes that the CPU fills its canvas with, as a clear value.
-pub(super) fn clear_color(background: Option<ColorRgba>) -> wgpu::Color {
-    let [r, g, b, a] = background_bytes(background).map(|byte| f64::from(byte) / 255.0);
-    wgpu::Color { r, g, b, a }
-}
-
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use tiny_skia::{PathBuilder, Rect};
 
     use super::super::tests::{Rig, clip, cpu_render, fill, list};
     use super::*;
-    use crate::ir::{BlendMode, Transform2D};
+    use crate::ir::{BlendMode, ColorRgba, Transform2D};
     use crate::raster::display_list::{
         BgBlurSpec, DisplayListBuilder, PathFillRule, ResolvedPaint,
     };

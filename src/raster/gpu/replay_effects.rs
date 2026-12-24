@@ -3,6 +3,7 @@
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod accounting_tests;
 mod blur;
+mod canvas;
 mod cells;
 mod composite;
 mod passes;
@@ -11,15 +12,15 @@ mod tent;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
 
-use std::sync::Arc;
-
 pub(super) use blur::blur_reach;
 pub use blur::run_exact_or_pyramid_blur;
 use blur::{MIN_SIGMA, add_blurred_delta};
+pub(super) use canvas::CanvasPipelines;
+use canvas::canvas_behind;
 use composite::{composite_image, lerp_into_path, overwrite_region, seed_frame};
 use passes::{
-    Region, composite_pass, copy_region, copy_resolved, crop_to_visible, duplicate, layer_over,
-    layer_region, region_uniform, view_of,
+    Region, composite_pass, copy_region, copy_resolved, crop_to_visible, layer_region,
+    region_uniform, view_of,
 };
 pub use shadows::{draw_drop_shadow, draw_inner_shadow};
 pub(super) use tent::TentPipelines;
@@ -31,12 +32,11 @@ use super::pack::{
 };
 use super::replay::path_data;
 use super::replay_draw::{DrawState, source_canvas_bounds};
-use super::replay_state::{FrameArea, GpuReplaySession, fills_area, internal};
+use super::replay_state::{GpuReplaySession, internal};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{BlendMode, ColorRgba, MaskKind, Transform2D};
 use crate::raster::display_list::{BgBlurSpec, DisplayList, EffectSource, PathFillRule, PathId};
 use crate::raster::effects::clamp_effect_sigma;
-use crate::raster::halo::{BACKDROP_FILL_DOUBLINGS, BACKDROP_FILL_RADIUS};
 
 /// Flag of `fs_mask_extract`.
 const EXTRACT_LUMINANCE: u32 = 1;
@@ -67,12 +67,35 @@ enum Layer {
 }
 
 /// Open layers of one replay, innermost last; private state of the effects lane.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct LayerStack {
+    /// Open frames below these layers, the root frame of the display list included.
+    below: usize,
     open: Vec<Layer>,
 }
 
 impl LayerStack {
+    /// For a list that is replayed into the last of `frames` open frames.
+    pub fn above(frames: usize) -> Self {
+        Self {
+            below: frames,
+            open: Vec::new(),
+        }
+    }
+
+    /// Index of the root frame of the display list.
+    fn root_frame(&self) -> usize {
+        self.below.saturating_sub(1)
+    }
+
+    /// Whether the open frame `index` started as a copy of the one below it, as every frame without a layer did.
+    fn continues_parent(&self, index: usize) -> bool {
+        let layer = index
+            .checked_sub(self.below)
+            .and_then(|at| self.open.get(at));
+        matches!(layer, None | Some(Layer::PassThrough { .. }))
+    }
+
     /// Pops the innermost layer if all clips of its frame are closed.
     fn close(&mut self, session: &GpuReplaySession<'_>, command: &str) -> DesignResult<Layer> {
         let balanced = session.current_frame()?.clip_stack.is_empty();
@@ -218,12 +241,12 @@ pub fn pop_isolated_layer(
     }
     let layer = run_exact_or_pyramid_blur(session, layer, sigma)?;
     if blend_mode == BlendMode::Normal {
-        if let Some(backdrop) = blurred_backdrop(session, draw, dl, &bg_blurs)? {
+        if let Some(backdrop) = blurred_backdrop(session, draw, layers, dl, &bg_blurs)? {
             return lerp_layer_over_backdrop(session, &layer, backdrop, opacity);
         }
     } else {
         for spec in &bg_blurs {
-            apply_background_blur(session, draw, dl, spec, opacity)?;
+            apply_background_blur(session, draw, layers, dl, spec, opacity)?;
         }
     }
     composite_image(session, &layer, region.origin(), opacity, blend_mode)
@@ -233,6 +256,7 @@ pub fn pop_isolated_layer(
 fn blurred_backdrop(
     session: &mut GpuReplaySession<'_>,
     draw: &mut DrawState,
+    layers: &LayerStack,
     dl: &DisplayList,
     blurs: &[BgBlurSpec],
 ) -> DesignResult<Option<(PooledTexture, Region)>> {
@@ -245,14 +269,13 @@ fn blurred_backdrop(
     let Some(region) = covered else {
         return Ok(None);
     };
-    let frames = session.target_stack.len();
     // The caller lerps the whole frame from what is resolved here.
     session.resolve_current_frame()?;
     let snapshot = copy_resolved(session, region)?;
     push_snapshot_frame(session, region, &snapshot)?;
     drop(snapshot);
     for spec in blurs {
-        blur_behind(session, draw, dl, spec, 1.0, frames)?;
+        apply_background_blur(session, draw, layers, dl, spec, 1.0)?;
     }
     pop_layer_frame(session).map(Some)
 }
@@ -450,26 +473,14 @@ fn bg_blur_region(
     Ok(region.map(|region| (region, sigma)))
 }
 
-/// Blurs what the current frame shows inside the path, under the active clips.
+/// Shows the blurred canvas behind the current frame inside the path, under the active clips.
 pub fn apply_background_blur(
     session: &mut GpuReplaySession<'_>,
     draw: &mut DrawState,
+    layers: &LayerStack,
     dl: &DisplayList,
     spec: &BgBlurSpec,
     opacity: f32,
-) -> DesignResult<()> {
-    let frames = session.target_stack.len();
-    blur_behind(session, draw, dl, spec, opacity, frames)
-}
-
-/// [`apply_background_blur`] that sees only what the clips of the last of `frames` open frames leave.
-fn blur_behind(
-    session: &mut GpuReplaySession<'_>,
-    draw: &mut DrawState,
-    dl: &DisplayList,
-    spec: &BgBlurSpec,
-    opacity: f32,
-    frames: usize,
 ) -> DesignResult<()> {
     let opacity = opacity.clamp(0.0, 1.0);
     if opacity <= 0.0 {
@@ -483,58 +494,7 @@ fn blur_behind(
     if flat.is_empty() {
         return Ok(());
     }
-    let backdrop = copy_region(session, region)?;
-    let backdrop = clip_backdrop(session, draw, dl, backdrop, region, frames)?;
-    let backdrop = fill_backdrop(session, backdrop)?;
-    let blurred = run_exact_or_pyramid_blur(session, backdrop, sigma)?;
+    let canvas = canvas_behind(session, draw, layers, dl, region)?;
+    let blurred = run_exact_or_pyramid_blur(session, canvas, sigma)?;
     lerp_into_path(session, &flat, spec.fill_rule, region, &blurred, opacity)
-}
-
-/// Hides the pixels of `region` that the clips of the last of `frames` open frames cut off.
-fn clip_backdrop(
-    session: &mut GpuReplaySession<'_>,
-    draw: &DrawState,
-    dl: &DisplayList,
-    backdrop: PooledTexture,
-    region: Region,
-    frames: usize,
-) -> DesignResult<PooledTexture> {
-    let area = FrameArea {
-        min: region.min.map(|v| v as u32),
-        max: region.max.map(|v| v as u32),
-    };
-    let mut cutting = Vec::new();
-    for clip in draw.clips_of(frames) {
-        if clip.inverted || !fills_area(&clip.flatten(session, dl)?, area) {
-            cutting.push(clip);
-        }
-    }
-    if cutting.is_empty() {
-        return Ok(backdrop);
-    }
-    push_layer_frame(session, region)?;
-    for clip in &cutting {
-        let flat = clip.flatten(session, dl)?;
-        session.push_clip(Arc::new(flat), clip.inverted)?;
-    }
-    composite_image(session, &backdrop, [0; 2], 1.0, BlendMode::Normal)?;
-    for _ in &cutting {
-        session.pop_clip()?;
-    }
-    let (clipped, _) = pop_layer_frame(session)?;
-    Ok(clipped)
-}
-
-/// Closes the holes in the backdrop from its surroundings, in the same steps as the CPU.
-fn fill_backdrop(
-    session: &mut GpuReplaySession<'_>,
-    backdrop: PooledTexture,
-) -> DesignResult<PooledTexture> {
-    let sigma = clamp_effect_sigma(BACKDROP_FILL_RADIUS, session.eff_scale);
-    let wide = duplicate(session, &backdrop)?;
-    let mut fill = run_exact_or_pyramid_blur(session, wide, sigma)?;
-    for _ in 0..BACKDROP_FILL_DOUBLINGS {
-        fill = layer_over(session, &fill, &fill)?;
-    }
-    layer_over(session, &backdrop, &fill)
 }

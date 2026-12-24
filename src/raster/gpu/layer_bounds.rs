@@ -141,6 +141,8 @@ struct OpenLayer {
     blur_reach: u32,
     /// Pixels by which the background blurs under the layer add to the parent's `reach`.
     backdrop_reach: u32,
+    /// Whether the content reads what the frames below show, so that its reach adds to theirs.
+    sees_below: bool,
     clips: usize,
 }
 
@@ -155,8 +157,20 @@ impl OpenLayer {
             reach: 0,
             blur_reach: 0,
             backdrop_reach: 0,
+            // Such a layer starts as the pixels of its parent.
+            sees_below: kind == LayerKind::PassThrough,
             clips: 0,
         }
+    }
+}
+
+/// Hands the reach of a closed layer on to its parent.
+fn hand_on_reach(stack: &mut [OpenLayer], layer: &OpenLayer, entry_reach: u32) {
+    if let Some(parent) = stack.last_mut() {
+        let read_from = if layer.sees_below { parent.reach } else { 0 };
+        let behind = parent.reach.saturating_add(layer.backdrop_reach);
+        parent.reach = behind.max(read_from.saturating_add(entry_reach));
+        parent.sees_below |= layer.sees_below || layer.backdrop_reach > 0;
     }
 }
 
@@ -363,10 +377,7 @@ impl<'d> Scene<'d> {
                         entry.bounds = layer.inside.hint();
                     }
                     entry.reach = layer.reach.saturating_add(layer.blur_reach);
-                    if let Some(parent) = stack.last_mut() {
-                        let behind = parent.reach.saturating_add(layer.backdrop_reach);
-                        parent.reach = behind.max(entry.reach);
-                    }
+                    hand_on_reach(stack, &layer, entry.reach);
                     layer.inside.grown(layer.blur).union(layer.outside)
                 }
                 // The region only cuts the content; outside of the content the layer equals its snapshot.
@@ -384,10 +395,7 @@ impl<'d> Scene<'d> {
                     let layer = close(stack, LayerKind::PassThrough)?;
                     let entry = entries.get_mut(layer.entry)?;
                     entry.reach = layer.reach.saturating_add(layer.blur_reach);
-                    if let Some(parent) = stack.last_mut() {
-                        // The layer starts as the parent's pixels, so its effects read those once more.
-                        parent.reach = parent.reach.saturating_add(entry.reach);
-                    }
+                    hand_on_reach(stack, &layer, entry.reach);
                     layer.inside.grown(layer.blur)
                 }
                 // Sources count like content, because cropping their effects would change the mask.
@@ -411,9 +419,7 @@ impl<'d> Scene<'d> {
                 PaintCmd::PopMaskGroup => {
                     let layer = close(stack, LayerKind::MaskContent)?;
                     entries.get_mut(layer.entry)?.reach = layer.reach;
-                    if let Some(parent) = stack.last_mut() {
-                        parent.reach = parent.reach.max(layer.reach);
-                    }
+                    hand_on_reach(stack, &layer, layer.reach);
                     layer.inside
                 }
                 PaintCmd::FillPath {
@@ -467,6 +473,7 @@ impl<'d> Scene<'d> {
             if let Some(layer) = stack.last_mut() {
                 layer.inside = layer.inside.union(touched);
                 layer.reach = self.reach_after(cmd, layer.reach);
+                layer.sees_below |= matches!(cmd, PaintCmd::BackgroundBlur { .. });
             }
         }
         stack.is_empty().then_some(())
@@ -475,7 +482,7 @@ impl<'d> Scene<'d> {
     /// Reach of a frame's content once `cmd`, which opens and closes no layer, is drawn on content of reach `so_far`.
     fn reach_after(&self, cmd: &PaintCmd, so_far: u32) -> u32 {
         match cmd {
-            // The only commands that read what is already drawn.
+            // The only commands that read what is already drawn, here and in the frames below.
             PaintCmd::BackgroundBlur { spec, .. } => {
                 so_far.saturating_add(self.backdrop_support(spec.radius))
             }

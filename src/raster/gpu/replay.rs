@@ -8,7 +8,7 @@ use super::pipelines::GpuPipelines;
 use super::readback::{readback_texture_rgba_async, wait_for_submitted_work_async};
 use super::replay_draw::{self, BooleanStroke, DrawPaint, DrawState, PathStroke};
 use super::replay_effects::{self, IsolatedLayer, LayerStack, MaskGroup, PassThroughLayer, Shadow};
-use super::replay_state::{GpuReplayInputs, GpuReplaySession};
+use super::replay_state::{GpuReplayInputs, GpuReplaySession, clear_color};
 use super::replay_supersample::{
     ReplayAttempt, SupersamplePlan, out_of_memory_diagnostic, plan_supersample,
     step_down_diagnostic,
@@ -17,6 +17,7 @@ use crate::error::{DesignError, DesignResult};
 use crate::ir::{CapabilityDiagnostic, ColorRgba, FigmaRounding, Transform2D};
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
 use crate::raster::display_list::{DisplayList, PaintCmd};
+use crate::raster::paint::background_bytes;
 use crate::raster::push_diagnostic_dedup_into;
 use crate::traits::AssetLookup;
 
@@ -24,7 +25,7 @@ use crate::traits::AssetLookup;
 mod replay_helpers;
 
 pub(super) use replay_helpers::{boolean_expr, path_data};
-use replay_helpers::{check_source, clear_color, index_after_layer, malformed, subtree_end};
+use replay_helpers::{check_source, index_after_layer, malformed, subtree_end};
 
 /// What to render: `viewport_ts` maps scene units to target pixels and `eff_scale` scales effects.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -47,9 +48,9 @@ pub struct GpuReplayResources<'a> {
     pub budget: &'a RequestMemoryBudget,
 }
 
-/// One replay of one display list into its own root frame.
-pub struct GpuDisplayListReplayer<'a, 'd> {
-    session: GpuReplaySession<'a>,
+/// One replay of one display list into the current frame, which is its root.
+struct ListReplay<'s, 'a, 'd> {
+    session: &'s mut GpuReplaySession<'a>,
     draw: DrawState,
     layers: LayerStack,
     dl: &'d DisplayList,
@@ -57,55 +58,36 @@ pub struct GpuDisplayListReplayer<'a, 'd> {
     open_subtrees: Vec<usize>,
 }
 
-impl<'a, 'd> GpuDisplayListReplayer<'a, 'd> {
-    /// Opens the root frame, cleared to `background`.
-    pub fn new(
-        inputs: GpuReplayInputs<'a>,
-        dl: &'d DisplayList,
-        background: Option<ColorRgba>,
-    ) -> DesignResult<Self> {
-        let size = inputs.target_size;
-        let mut session = GpuReplaySession::new(inputs)?;
-        let (viewport_ts, eff_scale) = (session.viewport_ts, session.eff_scale);
-        let derived_bounds = LayerBounds::derive(dl, viewport_ts, eff_scale, size, session.budget)?;
-        session.push_target_frame(size, [0, 0], clear_color(background))?;
-        Ok(Self {
-            session,
-            draw: DrawState::default(),
-            layers: LayerStack::default(),
-            dl,
-            derived_bounds,
-            open_subtrees: Vec::new(),
-        })
+/// Replays the whole list on top of what the current frame holds.
+pub(super) fn replay_commands(
+    session: &mut GpuReplaySession<'_>,
+    dl: &DisplayList,
+) -> DesignResult<()> {
+    let (viewport_ts, eff_scale) = (session.viewport_ts, session.eff_scale);
+    let size = session.target_size;
+    let mut replay = ListReplay {
+        derived_bounds: LayerBounds::derive(dl, viewport_ts, eff_scale, size, session.budget)?,
+        layers: LayerStack::above(session.target_stack.len()),
+        session,
+        draw: DrawState::default(),
+        dl,
+        open_subtrees: Vec::new(),
+    };
+    let mut idx = 0_usize;
+    while let Some(cmd) = dl.commands.get(idx) {
+        idx = replay.dispatch(idx, cmd)?;
     }
-
-    /// Replays and submits the whole list; `output_size` is the root's size or half of it.
-    pub fn replay(
-        mut self,
-        output_size: [u32; 2],
-        rounding: FigmaRounding,
-    ) -> DesignResult<PooledTexture> {
-        let dl = self.dl;
-        let mut idx = 0_usize;
-        while let Some(cmd) = dl.commands.get(idx) {
-            idx = self.dispatch(idx, cmd)?;
-        }
-        if !self.open_subtrees.is_empty() {
-            return Err(malformed(idx, "subtree left open at the end of the list"));
-        }
-        let mut session = self.session;
-        // Before the root is closed, because an open layer would leave its own frame on top.
-        self.layers.finish()?;
-        let root = session.pop_target_frame()?;
-        let output = resolve_root(&mut session, root, output_size, rounding)?;
-        session.finish()?;
-        Ok(output)
+    if !replay.open_subtrees.is_empty() {
+        return Err(malformed(idx, "subtree left open at the end of the list"));
     }
+    replay.layers.finish()
+}
 
+impl ListReplay<'_, '_, '_> {
     /// Runs one command and returns the index of the next one.
     fn dispatch(&mut self, idx: usize, cmd: &PaintCmd) -> DesignResult<usize> {
         let dl = self.dl;
-        let (session, draw, layers) = (&mut self.session, &mut self.draw, &mut self.layers);
+        let (session, draw, layers) = (&mut *self.session, &mut self.draw, &mut self.layers);
         match cmd {
             PaintCmd::BeginSubtree { end_index, .. } => {
                 self.open_subtrees.push(subtree_end(dl, idx, *end_index)?);
@@ -231,7 +213,7 @@ impl<'a, 'd> GpuDisplayListReplayer<'a, 'd> {
             PaintCmd::PopMaskGroup => replay_effects::pop_mask_group(session, draw, layers)?,
             PaintCmd::BackgroundBlur { spec, opacity } => {
                 path_data(dl, spec.path)?;
-                replay_effects::apply_background_blur(session, draw, dl, spec, *opacity)?;
+                replay_effects::apply_background_blur(session, draw, layers, dl, spec, *opacity)?;
             }
             PaintCmd::DropShadow {
                 source,
@@ -375,10 +357,16 @@ fn replay_once(
         eff_scale: target.eff_scale * scale,
         target_size: target.target_size.map(|side| side * factor),
     };
-    let mut replayer = GpuDisplayListReplayer::new(inputs, dl, target.background)?;
-    replayer.session.samples_per_px = scale;
-    replayer.session.work.pyramid_large_blurs = attempt == ReplayAttempt::DoublePyramid;
-    replayer.replay(target.target_size, target.rounding)
+    let mut session = GpuReplaySession::new(inputs)?;
+    session.samples_per_px = scale;
+    session.work.pyramid_large_blurs = attempt == ReplayAttempt::DoublePyramid;
+    let background = clear_color(background_bytes(target.background));
+    session.push_target_frame(session.target_size, [0, 0], background)?;
+    replay_commands(&mut session, dl)?;
+    let root = session.pop_target_frame()?;
+    let output = resolve_root(&mut session, root, target.target_size, target.rounding)?;
+    session.finish()?;
+    Ok(output)
 }
 
 /// Renders into a premultiplied `Rgba8Unorm` texture of the target size, supersampled 2x where the

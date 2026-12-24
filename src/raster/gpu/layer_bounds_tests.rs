@@ -869,24 +869,43 @@ fn layers_cropped_to_a_clip_show_the_pixels_of_whole_ones() {
             let layer = wrap(blur, content);
             let whole = effect_scene([vec![below.clone()], layer.clone()].concat());
             let [x0, y0, x1, y1] = SHOWN.map(|v| v as f32 / PLAIN_SCALE);
-            let clipped = list(|b| {
-                for path in &whole.paths {
-                    b.push_path(path.clone()).unwrap();
-                }
-                for boolean in &whole.booleans {
-                    b.push_boolean(boolean.clone()).unwrap();
-                }
-                let window = PathId(whole.paths.len() as u32);
-                push_rect(b, [x0, y0, x1 - x0, y1 - y0]);
-                b.push_cmd(below).unwrap();
-                b.push_cmd(clip(window)).unwrap();
-                for cmd in layer {
-                    b.push_cmd(cmd).unwrap();
-                }
-                b.push_cmd(PaintCmd::PopClip).unwrap();
-            });
+            // Nothing is cropped to a clip that hides its outline instead of what lies outside.
+            let windowed = |is_inverted: bool| {
+                list(|b| {
+                    for path in &whole.paths {
+                        b.push_path(path.clone()).unwrap();
+                    }
+                    for boolean in &whole.booleans {
+                        b.push_boolean(boolean.clone()).unwrap();
+                    }
+                    let window = PathId(whole.paths.len() as u32);
+                    let mut window_clip = clip(window);
+                    if let PaintCmd::PushClip {
+                        fill_rule,
+                        inverted,
+                        ..
+                    } = &mut window_clip
+                        && is_inverted
+                    {
+                        let mut around = PathBuilder::new();
+                        around.push_rect(Rect::from_ltrb(-50.0, -50.0, 300.0, 300.0).unwrap());
+                        around.push_rect(Rect::from_ltrb(x0, y0, x1, y1).unwrap());
+                        b.push_tiny_skia_path(&around.finish().unwrap()).unwrap();
+                        (*fill_rule, *inverted) = (PathFillRule::EvenOdd, true);
+                    } else {
+                        push_rect(b, [x0, y0, x1 - x0, y1 - y0]);
+                    }
+                    b.push_cmd(below.clone()).unwrap();
+                    b.push_cmd(window_clip).unwrap();
+                    for cmd in &layer {
+                        b.push_cmd(cmd.clone()).unwrap();
+                    }
+                    b.push_cmd(PaintCmd::PopClip).unwrap();
+                })
+            };
+            let uncropped = render(&mut rig, &windowed(true), target);
             let expected = render(&mut rig, &whole, target);
-            let actual = render(&mut rig, &clipped, target);
+            let actual = render(&mut rig, &windowed(false), target);
             let pixels = |bytes: &[u8]| -> Vec<[u8; 4]> {
                 let row = SIZE[0] as usize;
                 let rows = SHOWN[1]..SHOWN[3];
@@ -894,7 +913,16 @@ fn layers_cropped_to_a_clip_show_the_pixels_of_whole_ones() {
                 shown.map(|at| bytes.as_chunks::<4>().0[at]).collect()
             };
             let (expected, actual) = (pixels(&expected), pixels(&actual));
-            assert!(actual == expected, "{name} in wrapper {kind} differs");
+            assert!(
+                actual == pixels(&uncropped),
+                "{name} in wrapper {kind} is cropped"
+            );
+            // A background blur reads only what the clip leaves.
+            let is_glass = name.contains("background blur");
+            assert!(
+                is_glass || actual == expected,
+                "{name} in wrapper {kind} differs"
+            );
             assert!(expected.iter().any(|pixel| *pixel != expected[0]), "{name}");
         }
     }

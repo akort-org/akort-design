@@ -472,8 +472,15 @@ fn f183_large_layer_blur_renders_at_2x_without_band_seam_at_row_288() {
     let icons = MockIcons;
     let resolved = ResolvedView::default();
 
+    // Halves go up in Plugin and up or down in Export, by their place in the half float grid, so two rows that
+    // both average to a half may lie one step further apart there; neither rule ever turns the order of two rows.
+    let roundings = [(FigmaRounding::Plugin, 2), (FigmaRounding::Export, 3)];
     // At 1920 px even the smallest band for this halo is larger than 6 MiB.
-    for (w, h) in [(1280_u32, 800_u32), (1920, 1080)] {
+    let sizes = [(1280_u32, 800_u32), (1920, 1080)];
+    let cases = sizes
+        .into_iter()
+        .flat_map(|size| roundings.map(|rule| (size, rule)));
+    for ((w, h), (rounding, largest_step)) in cases {
         let mut doc = AkDesignDocument::default();
         let mut root = make_node("blur-frame", NodeKind::Frame, 0.0, 0.0, w as f32, h as f32);
         root.is_artboard = true;
@@ -490,9 +497,8 @@ fn f183_large_layer_blur_renders_at_2x_without_band_seam_at_row_288() {
         doc.nodes.insert(root.id.clone(), root);
         doc.nodes.insert(rect.id.clone(), rect);
 
-        // Export rounding stores halves up or down by their place in the half float grid, which adds steps of 1.
         let opts = RasterOptions {
-            rounding: FigmaRounding::Plugin,
+            rounding,
             budget: memory_ceiling_budget(),
             ..RasterOptions::default()
         };
@@ -518,8 +524,8 @@ fn f183_large_layer_blur_renders_at_2x_without_band_seam_at_row_288() {
             let a0 = pixel_at(&out.image, w / 2, y)[3];
             let a1 = pixel_at(&out.image, w / 2, y + 1)[3];
             assert!(
-                a0 >= a1 && a0.abs_diff(a1) <= 2,
-                "detected blur seam at {w}x{h} between rows {y} ({a0}) and {} ({a1})",
+                a0 >= a1 && a0 - a1 <= largest_step,
+                "detected {rounding:?} blur seam at {w}x{h} between rows {y} ({a0}) and {} ({a1})",
                 y + 1
             );
         }

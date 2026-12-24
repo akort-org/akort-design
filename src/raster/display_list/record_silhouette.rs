@@ -895,8 +895,8 @@ mod tests {
         }];
         let list = record(vec![root]);
         assert!(matches!(shadows(&list)[0].0, EffectSource::Boolean(_)));
-        let mut diagnostics = list.diagnostics.iter();
-        assert!(diagnostics.all(|d| d.code == "BlurKernelApproximation"));
+        let codes: Vec<_> = list.diagnostics.iter().map(|d| d.code.as_str()).collect();
+        assert_eq!(codes, ["BlurKernelApproximation"; 2], "one per shadow");
     }
 
     #[test]

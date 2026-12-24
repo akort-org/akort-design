@@ -22,7 +22,7 @@ const INK: ColorRgba = ColorRgba {
     a: 0.8,
 };
 
-fn render(budget: RequestMemoryBudget) -> RasterOutput {
+fn render(budget: RequestMemoryBudget, rounding: FigmaRounding) -> RasterOutput {
     let [x, y, w, h] = CARD;
     let mut frame = make_node("frame", NodeKind::Frame, 0.0, 0.0, FRAME[0], FRAME[1]);
     frame.is_artboard = true;
@@ -49,7 +49,7 @@ fn render(budget: RequestMemoryBudget) -> RasterOutput {
     }
     let opts = RasterOptions {
         scale: 2.0,
-        rounding: FigmaRounding::Plugin,
+        rounding,
         budget,
         ..RasterOptions::default()
     };
@@ -67,7 +67,13 @@ fn has_fallback(out: &RasterOutput) -> bool {
 
 #[test]
 fn a_far_reaching_shadow_is_the_formula_in_every_band() {
-    let out = render(memory_ceiling_budget());
+    for rounding in [FigmaRounding::Export, FigmaRounding::Plugin] {
+        assert_formula_in_every_band(rounding);
+    }
+}
+
+fn assert_formula_in_every_band(rounding: FigmaRounding) {
+    let out = render(memory_ceiling_budget(), rounding);
     assert!(!has_fallback(&out), "{:?}", out.diagnostics);
     let (width, height) = (out.image.width, out.image.height);
     assert_eq!((width, height), (800, 1800));
@@ -100,9 +106,9 @@ fn a_far_reaching_shadow_is_the_formula_in_every_band() {
                 let (left, top) = (2 * px as i32, 2 * py as i32);
                 let texels = [(0, 0), (1, 0), (0, 1), (1, 1)];
                 let want = texels.map(|(dx, dy)| texel(left + dx, top + dy, channel));
-                let want = pass_store(want, FigmaRounding::Plugin);
+                let want = pass_store(want, rounding);
                 let got = out.image.pixels[at + channel];
-                assert_eq!(got, want, "channel {channel} at {px}, {py}");
+                assert_eq!(got, want, "{rounding:?}: channel {channel} at {px}, {py}");
                 darkest = darkest.min(got);
             }
         }
@@ -112,7 +118,10 @@ fn a_far_reaching_shadow_is_the_formula_in_every_band() {
 
 #[test]
 fn a_far_reaching_shadow_reports_when_no_band_fits() {
-    let out = render(RequestMemoryBudget::new(12 * 1024 * 1024));
+    let out = render(
+        RequestMemoryBudget::new(12 * 1024 * 1024),
+        FigmaRounding::Plugin,
+    );
     assert!(has_fallback(&out), "{:?}", out.diagnostics);
 }
 

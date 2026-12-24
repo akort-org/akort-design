@@ -53,6 +53,12 @@ pub(super) fn push_placed_glyph(
     run_color: Option<ColorRgba>,
     paint: &NodeTextPaint,
 ) -> DesignResult<()> {
+    if let Some(outline) = draw.outline {
+        outline.add(ctx, path, glyph_ts)?;
+    }
+    if !draw.is_painted {
+        return Ok(());
+    }
     match (run_color, paint) {
         (Some(color), _) | (None, &NodeTextPaint::Solid(color)) => {
             let world = transform2d_to_skia(draw.world_ts).pre_concat(glyph_ts);
@@ -65,6 +71,10 @@ pub(super) fn push_placed_glyph(
                 .and_then(|p| p.transform(glyph_ts));
             if let Some(baked) = baked {
                 let baked = ctx.dedup_or_push_glyph_path(PathData::from_tiny_skia_path(&baked))?;
+                let draw = &TextDraw {
+                    outline: None,
+                    ..*draw
+                };
                 push_node_space_path(ctx, draw, baked, None, paint)?;
             }
             Ok(())
@@ -263,13 +273,23 @@ fn push_emoji<'g>(
     let world = draw.world_ts;
     let scale = (world.m00 * world.m11 - world.m01 * world.m10).abs().sqrt();
     let target_px = w.max(h) * scale;
+    let sequence = || -> String {
+        let points = code_points.iter().map(|c| format!("U+{c:04X}"));
+        points.collect::<Vec<_>>().join(" ")
+    };
+    if draw.outline.is_some() {
+        let message = format!(
+            "emoji `{}` has no outline, so no stroke or Boolean shows it",
+            sequence()
+        );
+        ctx.emit_diag("EmojiOutlineUnavailable", draw.node.id.as_str(), message)?;
+    }
     let visible = opacity > 0.0 && scale > 0.0;
-    if !visible {
+    if !visible || !draw.is_painted {
         return Ok(());
     }
     let unavailable = |ctx: &mut RecordContext<'_>, reason: &str| {
-        let sequence: Vec<String> = code_points.iter().map(|c| format!("U+{c:04X}")).collect();
-        let message = format!("emoji `{}` was not drawn: {reason}", sequence.join(" "));
+        let message = format!("emoji `{}` was not drawn: {reason}", sequence());
         ctx.emit_diag("EmojiGlyphUnavailable", draw.node.id.as_str(), message)
     };
     if w <= 0.0 || h <= 0.0 || !target_px.is_finite() {
@@ -567,7 +587,7 @@ pub(super) fn record_preserved_glyphs(
             && node.kind == NodeKind::Text
             && is_em_normalized
             && snap_baselines
-            && !matches!(paint, NodeTextPaint::Hidden)
+            && (draw.outline.is_some() || !matches!(paint, NodeTextPaint::Hidden))
         {
             let deco = run_style
                 .or(default_style)

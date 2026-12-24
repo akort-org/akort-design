@@ -625,7 +625,7 @@ fn record_node_content(
     let mut has_shape_body = false;
     match node.kind {
         NodeKind::Text | NodeKind::TextPath => {
-            ctx.collect_node_paint_diagnostics(node, true, true)?;
+            ctx.collect_node_paint_diagnostics(node, true, false)?;
             record_text_node(ctx, &occ.occ_id, &occ.source_id, node, w, h, world_ts)?;
         }
         NodeKind::Icon => {

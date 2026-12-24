@@ -1,6 +1,7 @@
 mod decorations;
 pub(super) mod glyphs;
 pub(crate) mod ink_bounds;
+mod outline;
 mod runs;
 
 pub(crate) use decorations::{decoration_metrics, snap_baseline};
@@ -30,10 +31,12 @@ use glyphs::{
     glyph_path_data, outline_run_glyphs, push_placed_glyph, record_prepared_glyphs,
     record_preserved_glyphs,
 };
+use outline::{TextOutline, is_only_stroked, record_text_strokes, stroked_outline};
 
 /// Reported by the shaper for a run with characters its font lacks.
 const MISSING_GLYPH: &str = "MissingGlyphTofu";
 
+#[derive(Clone, Copy)]
 struct TextDraw<'n> {
     occ_id: &'n OccurrenceId,
     source_id: &'n NodeId,
@@ -45,6 +48,9 @@ struct TextDraw<'n> {
     first_command: usize,
     /// The box came from the file, so the glyphs in the file belong to it.
     uses_stored: bool,
+    /// Takes the outline of every letter and line.
+    outline: Option<&'n TextOutline>,
+    is_painted: bool,
 }
 
 enum NodeTextPaint {
@@ -63,6 +69,7 @@ pub(crate) fn record_text_node(
     h: f32,
     world_ts: Transform2D,
 ) -> DesignResult<()> {
+    let outline = stroked_outline(node);
     let draw = TextDraw {
         occ_id,
         source_id,
@@ -72,9 +79,12 @@ pub(crate) fn record_text_node(
         world_ts,
         first_command: ctx.builder.commands.len(),
         uses_stored: ctx.resolved.stored_geometry.contains(occ_id),
+        outline: outline.as_ref(),
+        is_painted: true,
     };
     record_text(ctx, &draw)?;
-    ctx.builder.close_fill_stack()
+    ctx.builder.close_fill_stack()?;
+    record_text_strokes(ctx, &draw)
 }
 
 fn record_text(ctx: &mut RecordContext<'_>, draw: &TextDraw<'_>) -> DesignResult<()> {
@@ -172,6 +182,12 @@ fn push_node_space_path(
     run_color: Option<ColorRgba>,
     paint: &NodeTextPaint,
 ) -> DesignResult<()> {
+    if let Some(outline) = draw.outline {
+        outline.add(ctx, path, Transform::identity())?;
+    }
+    if !draw.is_painted {
+        return Ok(());
+    }
     match (run_color, paint) {
         (Some(color), _) | (None, &NodeTextPaint::Solid(color)) => {
             push_solid_fill(ctx, draw, path, draw.world_ts, color)
@@ -303,6 +319,9 @@ fn resolve_node_text_paint(
     ctx: &mut RecordContext<'_>,
     node: &NodeRecord,
 ) -> DesignResult<NodeTextPaint> {
+    if is_only_stroked(node) {
+        return Ok(NodeTextPaint::Hidden);
+    }
     let (doc, resolved) = (ctx.doc, ctx.resolved);
     ctx.extend_diagnostics_dedup(&text_paint_diagnostics(doc, resolved, node), None)?;
     let layers = match plan_text_paint(doc, resolved, node) {
@@ -535,7 +554,7 @@ mod tests {
     use crate::text_icons::{CosmicTextShaper, LucideIconResolver};
     use crate::traits::TextShaper;
 
-    const GUID: WireGuid = WireGuid {
+    pub(super) const GUID: WireGuid = WireGuid {
         session_id: 1,
         local_id: 2,
     };

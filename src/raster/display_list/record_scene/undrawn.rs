@@ -37,7 +37,11 @@ pub(super) fn report_undrawn(ctx: &mut RecordContext<'_>, node: &NodeRecord) -> 
         _ => return Ok(()),
     };
     let is_drawn = |weight: f32| weight.is_finite() && weight > 0.0;
-    for (at, stroke) in node.strokes.iter().enumerate() {
+    let strokes = match node.kind {
+        NodeKind::Icon => node.strokes.as_slice(),
+        _ => &[],
+    };
+    for (at, stroke) in strokes.iter().enumerate() {
         if is_visible_paint(&stroke.paint) && is_drawn(stroke.weight) {
             let message = format!("stroke {} of this {what} is not drawn", at + 1);
             ctx.emit_diag("UndrawnStroke", id, message)?;
@@ -56,8 +60,8 @@ pub(super) fn report_undrawn(ctx: &mut RecordContext<'_>, node: &NodeRecord) -> 
 mod tests {
     use super::super::super::record_boolean::test_support::{node, record_root, solid};
     use crate::ir::{
-        BlendMode, ColorRgba, Effect, EffectKind, NodeKind, NodeRecord, ResolvedView,
-        Stroke, TextData,
+        BlendMode, ColorRgba, Effect, EffectKind, NodeKind, NodeRecord, ResolvedView, Stroke,
+        TextData,
     };
 
     const BOX: [f32; 4] = [0.0, 0.0, 40.0, 30.0];
@@ -112,11 +116,10 @@ mod tests {
     }
 
     #[test]
-    fn strokes_and_effects_of_a_text_are_reported() {
-        let effect = line("UndrawnEffect", "root");
-        let stroke = line("UndrawnStroke", "root");
+    fn effects_of_a_text_are_reported() {
         let found = reported(vec![with_every_effect(NodeKind::Text)]);
-        assert_eq!(found, [stroke, effect], "its shadows are drawn");
+        let effect = line("UndrawnEffect", "root");
+        assert_eq!(found, [effect], "its shadows are drawn");
     }
 
     #[test]

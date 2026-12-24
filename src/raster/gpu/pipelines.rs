@@ -572,7 +572,7 @@ impl GpuPipelines {
         }
     }
 
-    /// Present pipeline for a surface format; sRGB formats would encode the bytes twice.
+    /// Present pipeline for a surface format, which keeps rgb within alpha; sRGB formats would encode the bytes twice.
     pub fn create_present_pipeline(
         &self,
         device: &wgpu::Device,
@@ -586,7 +586,7 @@ impl GpuPipelines {
                     "vs_fullscreen",
                 );
                 let target = Target::single(surface_format);
-                Ok(program.pipeline(device, "present_surface", "fs_present", target))
+                Ok(program.pipeline(device, "present_surface", "fs_present_canvas", target))
             }
             other => Err(DesignError::UnsupportedFeature(format!(
                 "GPU surface format {other:?} cannot present 8-bit unorm pixels unchanged"

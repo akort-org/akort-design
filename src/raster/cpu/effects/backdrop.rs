@@ -206,10 +206,11 @@ impl Window {
     }
 }
 
-/// S2.
+/// S2, with rgb within alpha again, which dither exceeds and tiny-skia's type refuses.
 fn joined(above: PremultipliedColorU8, below: PremultipliedColorU8) -> PremultipliedColorU8 {
     let bytes = |px: PremultipliedColorU8| [px.red(), px.green(), px.blue(), px.alpha()];
     let [r, g, b, a] = over(bytes(above), bytes(below));
+    let [r, g, b] = [r, g, b].map(|channel| channel.min(a));
     PremultipliedColorU8::from_rgba(r, g, b, a).unwrap_or(PremultipliedColorU8::TRANSPARENT)
 }
 
@@ -219,5 +220,6 @@ pub(super) fn scale_premul(px: PremultipliedColorU8, cov: u8) -> PremultipliedCo
     }
     let scaled = |v: u8| ((u16::from(v) * u16::from(cov) + 127) / 255) as u8;
     let [r, g, b, a] = [px.red(), px.green(), px.blue(), px.alpha()].map(scaled);
+    let [r, g, b] = [r, g, b].map(|channel| channel.min(a));
     PremultipliedColorU8::from_rgba(r, g, b, a).unwrap_or(PremultipliedColorU8::TRANSPARENT)
 }

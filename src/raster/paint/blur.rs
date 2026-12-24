@@ -104,7 +104,7 @@ fn blur_plane<const C: usize>(
         blur_rows::<C>(&data[start..start + out.len()], out, stride, &kernel);
     });
     run_chunks(data, rows_per_worker * stride, |start, out| {
-        blur_cols::<C>(&tmp, out, start / stride, stride, h, &kernel);
+        blur_cols(&tmp, out, start / stride, stride, h, &kernel);
     });
     Ok(())
 }
@@ -185,7 +185,6 @@ fn blur_rows<const C: usize>(src: &[u8], out: &mut [u8], stride: usize, kernel: 
                 quantize(&sums, out_lanes);
             }
         }
-        clamp_to_alpha::<C>(dst);
     }
 }
 
@@ -222,7 +221,7 @@ struct Tile {
     last_change: [usize; TILE_PAD],
 }
 
-fn blur_cols<const C: usize>(
+fn blur_cols(
     src: &[u8],
     out: &mut [u8],
     first_row: usize,
@@ -267,9 +266,6 @@ fn blur_cols<const C: usize>(
                 let sums = accumulate(kernel, taps, |k| &tile.lanes[y + k]);
                 quantize(&sums, &mut out_tile[at..at + (x1 - x0)]);
             }
-        }
-        for row in out_tile.chunks_exact_mut(stride) {
-            clamp_to_alpha::<C>(row);
         }
     }
 }
@@ -338,15 +334,6 @@ fn quantize(sums: &[f32; LANES], out: &mut [u8]) {
         *dst = (whole + up).min(255) as u8;
     }
     out.copy_from_slice(&rounded[..out.len()]);
-}
-
-fn clamp_to_alpha<const C: usize>(row: &mut [u8]) {
-    if C == 4 {
-        for px in row.as_chunks_mut::<4>().0 {
-            let a = px[3];
-            *px = px.map(|c| c.min(a));
-        }
-    }
 }
 
 fn nonzero_extent(row: &[u8]) -> Option<Range<usize>> {

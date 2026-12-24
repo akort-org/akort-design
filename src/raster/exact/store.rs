@@ -15,6 +15,11 @@ pub fn store(value: f32) -> u8 {
     store_level(level.clamp(0.0, STORE_LEVELS as f32) as u32)
 }
 
+/// S9: a premultiplied channel under the dither offset `e` of its texel, which all four channels share; still to be stored.
+pub fn dithered(value: f32, offset: f32) -> f32 {
+    (value + offset).abs()
+}
+
 /// S2: a stored premultiplied source over a premultiplied destination.
 pub fn over(source: [u8; 4], destination: [u8; 4]) -> [u8; 4] {
     let transparency = 255 - u32::from(source[3]);

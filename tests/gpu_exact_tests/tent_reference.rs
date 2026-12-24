@@ -5,8 +5,9 @@ use akort_design::raster::RequestMemoryBudget;
 use akort_design::raster::display_list::{
     DisplayListBuilder, EffectSource, PaintCmd, PathFillRule, PathId,
 };
+use akort_design::raster::exact::noise::NoiseTile;
 use akort_design::raster::exact::tent::{TentCaster, TentKind, TentShadow, TentTables};
-use akort_design::raster::exact::{SAMPLE_OFFSETS_SIXTEENTHS, blend, store};
+use akort_design::raster::exact::{SAMPLE_OFFSETS_SIXTEENTHS, blend, dithered, store};
 use akort_design::raster::gpu::flatten::{FrameFlattenTracker, flatten_path};
 
 use super::effect_sources::outline;
@@ -260,7 +261,14 @@ impl ShadowSamples {
             Some(tables) => tables.evaluate(texel[0], texel[1], pass),
             None => f32::from(u8::from(self.inner)),
         };
-        self.color.map(|channel| store(channel * strength))
+        if strength <= 0.0 {
+            return [0; 4];
+        }
+        let offset = NoiseTile::get()
+            .unwrap()
+            .at(texel[0] as u32, texel[1] as u32);
+        self.color
+            .map(|channel| store(dithered(channel * strength, offset)))
     }
 
     pub fn over(&self, below: [u8; 4], texel: [i32; 2], pass: usize) -> [u8; 4] {

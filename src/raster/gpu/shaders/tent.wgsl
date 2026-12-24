@@ -27,6 +27,7 @@ const SAMPLES: u32 = 4u;
 @group(0) @binding(1) var<storage, read> lines: array<TentLine>;
 // A snapshot of the target.
 @group(0) @binding(2) var backdrop: texture_multisampled_2d<f32>;
+@group(0) @binding(3) var noise_tile: texture_2d<u32>;
 
 @vertex
 fn vs_fullscreen(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
@@ -76,7 +77,6 @@ fn fs_tent(
     if strength <= 0.0 {
         discard;
     }
-    let source = unfused(u.color * strength);
-    // The dither of `texel` (S9) belongs here, between the source and its store.
+    let source = dithered(unfused(u.color * strength), noise_at(noise_tile, texel));
     return blend_over_texel(u.blend_mode, source, textureLoad(backdrop, vec2<i32>(pos.xy), s));
 }

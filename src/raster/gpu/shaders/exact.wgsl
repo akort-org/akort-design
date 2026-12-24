@@ -18,6 +18,11 @@ fn store(value: vec4<f32>) -> vec4<u32> {
     return select(vec4<u32>(0u), bytes, bitcast<vec4<u32>>(value) <= vec4<u32>(0x7f800000u));
 }
 
+// S9: what `store` turns into the dithered bytes of a premultiplied colour; the caller leaves out sources of alpha 0.
+fn dithered(color: vec4<f32>, noise: Noise) -> vec4<f32> {
+    return abs(color + vec4<f32>(noise.offset));
+}
+
 // What an RGBA8 target has to receive so that it keeps these bytes.
 fn target_color(bytes: vec4<u32>) -> vec4<f32> {
     return vec4<f32>(bytes) * BYTE_TO_UNIT;

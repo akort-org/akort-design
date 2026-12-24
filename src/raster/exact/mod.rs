@@ -15,7 +15,7 @@ pub use resolve::{
     blend_pass, blend_passes, pass_store, pass_store_table, unpremultiply, unpremultiply_pixels,
     unpremultiply_table,
 };
-pub use store::{fade, over, store};
+pub use store::{dithered, fade, over, store};
 
 #[cfg(test)]
 mod tests;

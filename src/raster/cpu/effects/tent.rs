@@ -2,10 +2,11 @@
 
 use tiny_skia::{Mask, Pixmap, PremultipliedColorU8, Transform};
 
-use crate::error::DesignResult;
+use crate::error::{DesignError, DesignResult};
 use crate::raster::effects::{CanvasScale, RoundRectCaster, tent_shadow};
+use crate::raster::exact::noise::NoiseTile;
 use crate::raster::exact::tent::{TentKind, TentLine, TentShadow, TentTables};
-use crate::raster::exact::{PASS_COUNT, over, store};
+use crate::raster::exact::{PASS_COUNT, dithered, over, store};
 
 use super::{
     CpuTinySkiaBackend, PixelRegion, ShadowSource, ShadowSpec, fractional_effect_offset,
@@ -101,9 +102,10 @@ impl CpuTinySkiaBackend<'_> {
         spec: ShadowSpec,
         rows: Option<(u32, u32)>,
     ) -> DesignResult<()> {
-        let Some(shadow) = effect.shadow else {
+        let Some(shadow) = effect.shadow.filter(|_| spec.color.a > 0.0) else {
             return Ok(());
         };
+        let noise = NoiseTile::get().map_err(|error| DesignError::Render(error.to_string()))?;
         let (width, height) = (target.width(), target.height());
         let around = |bounds, pad| PixelRegion::around(bounds, (0.0, 0.0), pad, width, height);
         let own_bounds = own.and_then(ShadowSource::bounds);
@@ -135,7 +137,7 @@ impl CpuTinySkiaBackend<'_> {
             texels(region.min_y, region.max_y, top),
         );
         let own_mask = own_mask.as_ref().map(|(mask, region, _)| (mask, *region));
-        blend_tent(target, clip, own_mask, &tables, region, spec);
+        blend_tent(target, clip, own_mask, (&tables, noise), region, spec);
         Ok(())
     }
 }
@@ -169,10 +171,17 @@ impl Clearance {
     }
 }
 
+/// What a sample stores (S9), thinned by the coverage of its pixel.
+fn source(color: [f32; 4], strength: f32, offset: f32, cover: f32) -> [u8; 4] {
+    if strength <= 0.0 {
+        return [0; 4];
+    }
+    color.map(|channel| store(dithered(channel * strength, offset) * cover))
+}
+
 /// Blends each sample as the GPU does and keeps their mean, which this one antialiased pass stands for.
-fn blend_samples(strengths: [f32; PASS_COUNT], color: [f32; 4], below: [u8; 4]) -> [u8; 4] {
-    let blended =
-        strengths.map(|strength| over(color.map(|channel| store(channel * strength)), below));
+fn blend_samples(sources: [[u8; 4]; PASS_COUNT], below: [u8; 4]) -> [u8; 4] {
+    let blended = sources.map(|source| over(source, below));
     std::array::from_fn(|channel| {
         let sum: usize = blended.iter().map(|px| usize::from(px[channel])).sum();
         ((sum + PASS_COUNT / 2) / PASS_COUNT) as u8
@@ -183,7 +192,7 @@ fn blend_tent(
     target: &mut Pixmap,
     clip: Option<&Mask>,
     own: Option<(&Mask, PixelRegion)>,
-    tables: &TentTables,
+    (tables, noise): (&TentTables, &NoiseTile),
     region: PixelRegion,
     spec: ShadowSpec,
 ) {
@@ -221,8 +230,8 @@ fn blend_tent(
             }
             let column = tables.first_column + x as i32;
             let strengths: [f32; PASS_COUNT] =
-                std::array::from_fn(|pass| tables.evaluate(column, row, pass) * part(seen));
-            let mean = strengths.iter().sum::<f32>() / PASS_COUNT as f32;
+                std::array::from_fn(|pass| tables.evaluate(column, row, pass));
+            let mean = strengths.iter().sum::<f32>() / PASS_COUNT as f32 * part(seen);
             let [pr, pg, pb, pa] = pixels[to];
             if is_inner
                 && let Some(px) = PremultipliedColorU8::from_rgba(pr, pg, pb, pa)
@@ -231,8 +240,10 @@ fn blend_tent(
                 pixels[to] = [shaded.red(), shaded.green(), shaded.blue(), shaded.alpha()];
                 continue;
             }
-            let shown = part(shown);
-            pixels[to] = blend_samples(strengths.map(|v| v * shown), color, pixels[to]);
+            let offset = noise.at(column as u32, row as u32);
+            let cover = part(seen) * part(shown);
+            let sources = strengths.map(|strength| source(color, strength, offset, cover));
+            pixels[to] = blend_samples(sources, pixels[to]);
         }
     }
 }

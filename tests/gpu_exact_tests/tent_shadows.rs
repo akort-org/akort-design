@@ -248,14 +248,7 @@ fn stacked_shadows_blend_one_after_the_other() {
 /// Average of the samples of a texel, as a closing layer takes it today.
 fn averaged(samples: [[u8; 4]; 4]) -> [u8; 4] {
     let sum = |c: usize| samples.iter().map(|s| u32::from(s[c])).sum::<u32>();
-    let mean = |c| ((sum(c) + 2) / 4) as u8;
-    let alpha = mean(3);
-    [
-        mean(0).min(alpha),
-        mean(1).min(alpha),
-        mean(2).min(alpha),
-        alpha,
-    ]
+    std::array::from_fn(|c| ((sum(c) + 2) / 4) as u8)
 }
 
 /// The shadow in a layer over `bounds`, or over the bounds that the renderer derives.
@@ -366,4 +359,19 @@ fn an_opaque_shadow_is_exact_over_any_backdrop() {
         let actual = gpu.premultiplied(&scene(&[shadow]), view);
         assert_exact("an opaque shadow", view, &actual, &expected);
     }
+}
+
+/// The canvas crosses the end of the noise tile, and most of it lies in the shadow's faint tail.
+#[test]
+fn dither_repeats_on_the_canvas_and_leaves_colour_above_alpha() {
+    let Some(mut gpu) = Gpu::open("dither_repeats_on_the_canvas") else {
+        return;
+    };
+    const WIDE: [u32; 2] = [560, 48];
+    let node = ([250.0, 10.0, 262.0, 30.0], 4.0);
+    let shadow = Shadow::drop(node, 240.0, BLACK);
+    assert_sources(&mut gpu, WIDE, &[shadow]);
+    let pixels = gpu.premultiplied(&scene(&[shadow]), views(WIDE)[0]);
+    let above = pixels.iter().filter(|p| p[0] > 0 && p[3] == 0).count();
+    assert!(above > 100, "{above}");
 }

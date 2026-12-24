@@ -23,8 +23,8 @@ use crate::raster::{push_diagnostic_dedup_into, transform2d_to_skia};
 
 const UNIFORM_BYTES: usize = 48;
 const LINE_BYTES: usize = 48;
-/// Per sample: the head of a column and of a row, the weights and the reach of one of them, and the backdrop.
-pub(super) const SAMPLE_LOADS: u64 = 5;
+/// Per sample: the head of a column and of a row, the weights and the reach of one of them, the noise and the backdrop.
+pub(super) const SAMPLE_LOADS: u64 = 6;
 
 #[derive(Debug)]
 pub struct TentPipelines {
@@ -39,6 +39,7 @@ impl TentPipelines {
             uniform_type(UNIFORM_BYTES, false),
             storage_type(LINE_BYTES),
             texture_type(float, true),
+            texture_type(wgpu::TextureSampleType::Uint, false),
         ];
         let layout = bind_group_layout(device, "tent", &types);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -79,6 +80,9 @@ pub(super) fn draw_tent_shadow(
     else {
         return Ok(false);
     };
+    if shadow.color.a <= 0.0 {
+        return Ok(true);
+    }
     let viewport = transform2d_to_skia(session.viewport_ts);
     let scale = CanvasScale {
         viewport,
@@ -174,6 +178,7 @@ fn draw(
         uniform.binding(),
         lines.binding(),
         wgpu::BindingResource::TextureView(&backdrop),
+        session.ctx.noise.binding(),
     ];
     let inputs = bind_group(session, &pipes.layout, &inputs);
     let pass = session.frame_pass(visible)?;

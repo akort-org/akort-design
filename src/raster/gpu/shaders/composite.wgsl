@@ -74,11 +74,9 @@ fn opacity() -> f32 {
     return clamp(u.params.x, 0.0, 1.0);
 }
 
-// Rounded mean of four texels, given their sum, with rgb kept <= a.
+// Rounded mean of four texels, given their sum. Dither leaves rgb above alpha, and it stays there until S5.
 fn box_average(sum: vec4<u32>) -> vec4<u32> {
-    let avg = (sum + vec4<u32>(2u)) >> vec4<u32>(2u);
-    let a = min(avg.a, 255u);
-    return vec4<u32>(min(avg.rgb, vec3<u32>(a)), a);
+    return (sum + vec4<u32>(2u)) >> vec4<u32>(2u);
 }
 
 fn msaa_average(at: vec2<i32>) -> vec4<u32> {
@@ -91,16 +89,13 @@ fn msaa_average(at: vec2<i32>) -> vec4<u32> {
 // surface.rs lerp_premul_pixel; its alpha ~= 1 shortcut rounds to the same bytes.
 fn lerp_premul(d: vec4<u32>, s: vec4<u32>, t: f32) -> vec4<f32> {
     let mixed = unfused(vec4<f32>(d) * (1.0 - t)) + unfused(vec4<f32>(s) * t);
-    let q = round_half_away(mixed);
-    let a = clamp(q.a, 0.0, 255.0);
-    return vec4<f32>(clamp(q.rgb, vec3<f32>(0.0), vec3<f32>(a)), a) / 255.0;
+    return clamp(round_half_away(mixed), vec4<f32>(0.0), vec4<f32>(255.0)) / 255.0;
 }
 
-// surface.rs source_over_premul; b * (255 - fa) / 255 is never halfway, so integers give the same bytes.
+// S2 of 8-bit colours; b * (255 - fa) / 255 is never halfway, so integers give the same bytes.
 fn source_over(fg: vec4<u32>, bg: vec4<u32>) -> vec4<u32> {
     let sum = fg + (bg * (255u - fg.a) + vec4<u32>(127u)) / vec4<u32>(255u);
-    let a = min(sum.a, 255u);
-    return vec4<u32>(min(sum.rgb, vec3<u32>(a)), a);
+    return min(sum, vec4<u32>(255u));
 }
 
 // tex_a: blurred backdrop region; tex_c_msaa: original backdrop in target pixels, returned as is outside the region.
@@ -187,7 +182,7 @@ fn fs_mask_apply(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let content = to_bytes(textureLoad(tex_a, at, 0));
     let mask = to_bytes(textureLoad(tex_b, at, 0)).r;
     let masked = (content * mask + vec4<u32>(255u)) >> vec4<u32>(8u);
-    return from_bytes(vec4<u32>(min(masked.rgb, vec3<u32>(masked.a)), masked.a));
+    return from_bytes(masked);
 }
 
 // tex_a: accumulated R8 coverage; tex_b: next operand's R8 coverage.
@@ -233,7 +228,7 @@ fn fs_shadow_tint_knockout(@builtin(position) pos: vec4<f32>) -> @location(0) ve
     let eff_a = units(vec4<u32>(shadow)).x * tint.a;
     let a = clamp(round_half_away(vec4<f32>(eff_a * 255.0)).a, 0.0, 255.0);
     let rgb = round_half_away(vec4<f32>(tint.rgb * a, 0.0)).rgb;
-    return vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(a)), a) / 255.0;
+    return vec4<f32>(rgb, a) / 255.0;
 }
 
 // tex_c_msaa: 4x layer or coverage target; explicit rounded average per pixel.
@@ -243,11 +238,22 @@ fn fs_resolve_msaa_rgba(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<
 }
 
 // tex_a: finished premultiplied surface, copied unscaled; pixels outside the region are transparent.
-@fragment
-fn fs_present(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+fn presented(pos: vec4<f32>) -> vec4<f32> {
     let at = region_texel(pos);
     if !in_region(at) {
         return vec4<f32>(0.0);
     }
     return textureLoad(tex_a, at, 0);
+}
+
+@fragment
+fn fs_present(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    return presented(pos);
+}
+
+// For a canvas in premultiplied mode, where rgb above alpha has no defined look.
+@fragment
+fn fs_present_canvas(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let texel = presented(pos);
+    return vec4<f32>(min(texel.rgb, vec3<f32>(texel.a)), texel.a);
 }

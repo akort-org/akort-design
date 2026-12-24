@@ -267,7 +267,11 @@ fn every_texel_is_the_mean_of_the_formula_blended_per_sample() {
             }
             let samples: [[u8; 4]; PASS_COUNT] = std::array::from_fn(|pass| {
                 let strength = tables.evaluate(x as i32, y as i32, pass);
-                over(color.map(|c| store(c * strength)), *below)
+                if strength <= 0.0 {
+                    return *below;
+                }
+                let offset = NoiseTile::get().unwrap().at(x, y);
+                over(color.map(|c| store(dithered(c * strength, offset))), *below)
             });
             for channel in 0..4 {
                 let sum: u32 = samples.iter().map(|px| u32::from(px[channel])).sum();
@@ -337,11 +341,16 @@ fn a_spread_that_leaves_nothing_drops_no_shadow_and_fills_the_shape() {
     assert_eq!(texels(&render(&shaded(nothing, true))), texels(&empty));
 
     let full = render(&shaded(collapsed(TentKind::Inner, 20.0), true));
-    let color = [INK.r * INK.a, INK.g * INK.a, INK.b * INK.a, INK.a].map(store);
+    let color = [INK.r * INK.a, INK.g * INK.a, INK.b * INK.a, INK.a];
     for (at, covered) in node_mask(7.0).data().iter().enumerate() {
         match covered {
             0 => assert_eq!(texels(&full)[at], texels(&empty)[at]),
-            255 => assert_eq!(texels(&full)[at], over(color, texels(&empty)[at])),
+            255 => {
+                let (x, y) = (at as u32 % SIZE[0], at as u32 / SIZE[0]);
+                let offset = NoiseTile::get().unwrap().at(x, y);
+                let source = color.map(|c| store(dithered(c, offset)));
+                assert_eq!(texels(&full)[at], over(source, texels(&empty)[at]));
+            }
             _ => {}
         }
     }

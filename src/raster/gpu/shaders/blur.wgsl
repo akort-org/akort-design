@@ -63,16 +63,14 @@ fn convolve_src(at: vec2<i32>) -> vec4<f32> {
     return acc;
 }
 
-fn quantize_premul(v: vec4<f32>) -> vec4<f32> {
-    let q = round_half_away(v);
-    let a = clamp(q.a, 0.0, 255.0);
-    return vec4<f32>(clamp(q.rgb, vec3<f32>(0.0), vec3<f32>(a)), a);
+fn quantize(v: vec4<f32>) -> vec4<f32> {
+    return clamp(round_half_away(v), vec4<f32>(0.0), vec4<f32>(255.0));
 }
 
 // src_tex: Rgba8Unorm premultiplied; direction from u.params.xy.
 @fragment
 fn fs_blur_rgba(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-    return quantize_premul(convolve_src(vec2<i32>(pos.xy))) / 255.0;
+    return quantize(convolve_src(vec2<i32>(pos.xy))) / 255.0;
 }
 
 // src_tex: R8Unorm coverage; direction from u.params.xy.
@@ -109,7 +107,7 @@ fn fs_passthrough_delta_v(@builtin(position) pos: vec4<f32>) -> @location(0) vec
     }
     let eff_alpha = clamp(u.size.w, 0.0, 1.0);
     let d = acc * INV_Q_SCALE;
-    return quantize_premul(orig_bytes(at) + unfused(d * eff_alpha)) / 255.0;
+    return quantize(orig_bytes(at) + unfused(d * eff_alpha)) / 255.0;
 }
 
 // Cap-fallback pyramid only: u.size.xy is the larger source, the target is ceil(source / 2).
@@ -120,7 +118,7 @@ fn fs_downsample_blur_2x(@builtin(position) pos: vec4<f32>) -> @location(0) vec4
         + src_bytes(clamp_texel(base + vec2<i32>(1, 0)))
         + src_bytes(clamp_texel(base + vec2<i32>(0, 1)))
         + src_bytes(clamp_texel(base + vec2<i32>(1, 1)));
-    return quantize_premul(sum * 0.25) / 255.0;
+    return quantize(sum * 0.25) / 255.0;
 }
 
 // Cap-fallback pyramid only: u.size.xy is the smaller source, u.size.w is target size / source size (2.0 per level).
@@ -129,6 +127,5 @@ fn fs_upsample_linear(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f3
     let half_texel = vec2<f32>(0.5);
     let at = clamp(pos.xy / u.size.w, half_texel, u.size.xy - half_texel);
     let uv = at / vec2<f32>(textureDimensions(src_tex));
-    let c = textureSampleLevel(src_tex, lin_sampler, uv, 0.0);
-    return vec4<f32>(min(c.rgb, vec3<f32>(c.a)), c.a);
+    return textureSampleLevel(src_tex, lin_sampler, uv, 0.0);
 }

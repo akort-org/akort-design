@@ -153,6 +153,7 @@ mod tests {
         gradient.kind = PaintKind::GradientLinear {
             stops: vec![stop(0.0, 0.0), stop(1.0, 1.0)],
             transform: Transform2D::identity(),
+            interpolation: Default::default(),
         };
         for fill in [solid(0.5), gradient] {
             let (bounds, fills) = stroke_over_fills(&record(&stroked(Some(fill))));

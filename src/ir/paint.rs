@@ -118,6 +118,66 @@ impl GradientStop {
     }
 }
 
+/// The colour space in which a gradient mixes its stops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum InterpolationSpace {
+    /// The space of the document.
+    #[default]
+    Default,
+    Oklab,
+    Oklch,
+    Hsl,
+    SrgbLinear,
+}
+
+/// Which way around the circle the hue goes in a space that has one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum HueMethod {
+    #[default]
+    Shorter,
+    Longer,
+    Increasing,
+    Decreasing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub struct GradientInterpolation {
+    pub space: InterpolationSpace,
+    pub hue: HueMethod,
+}
+
+/// Each space with its name in a `.fig` and in the language.
+pub(crate) const INTERPOLATION_SPACES: [(InterpolationSpace, &str, &str); 5] = [
+    (InterpolationSpace::Default, "DEFAULT", "default"),
+    (InterpolationSpace::Oklab, "OKLAB", "oklab"),
+    (InterpolationSpace::Oklch, "OKLCH", "oklch"),
+    (InterpolationSpace::Hsl, "HSL", "hsl"),
+    (InterpolationSpace::SrgbLinear, "SRGB_LINEAR", "srgb-linear"),
+];
+
+/// Each way with its name in a `.fig` and in the language.
+pub(crate) const HUE_METHODS: [(HueMethod, &str, &str); 4] = [
+    (HueMethod::Shorter, "SHORTER", "shorter"),
+    (HueMethod::Longer, "LONGER", "longer"),
+    (HueMethod::Increasing, "INCREASING", "increasing"),
+    (HueMethod::Decreasing, "DECREASING", "decreasing"),
+];
+
+/// The names of `value` in a `.fig` and in the language.
+pub(crate) fn names_of<T: PartialEq + Copy>(
+    value: T,
+    table: &[(T, &'static str, &'static str)],
+) -> (&'static str, &'static str) {
+    let row = table.iter().find(|(known, ..)| *known == value);
+    row.map_or(("", ""), |(_, wire, word)| (wire, word))
+}
+
+impl GradientInterpolation {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum ImageScaleMode {
     #[default]
@@ -199,18 +259,26 @@ pub enum PaintKind {
     GradientLinear {
         stops: Vec<GradientStop>,
         transform: Transform2D,
+        #[serde(default, skip_serializing_if = "GradientInterpolation::is_default")]
+        interpolation: GradientInterpolation,
     },
     GradientRadial {
         stops: Vec<GradientStop>,
         transform: Transform2D,
+        #[serde(default, skip_serializing_if = "GradientInterpolation::is_default")]
+        interpolation: GradientInterpolation,
     },
     GradientAngular {
         stops: Vec<GradientStop>,
         transform: Transform2D,
+        #[serde(default, skip_serializing_if = "GradientInterpolation::is_default")]
+        interpolation: GradientInterpolation,
     },
     GradientDiamond {
         stops: Vec<GradientStop>,
         transform: Transform2D,
+        #[serde(default, skip_serializing_if = "GradientInterpolation::is_default")]
+        interpolation: GradientInterpolation,
     },
     Image {
         asset_hash: String,
@@ -245,13 +313,42 @@ impl Default for PaintKind {
 }
 
 impl PaintKind {
+    /// How a gradient mixes its stops; `None` for any other paint.
+    pub fn interpolation(&self) -> Option<GradientInterpolation> {
+        match self {
+            Self::GradientLinear { interpolation, .. }
+            | Self::GradientRadial { interpolation, .. }
+            | Self::GradientAngular { interpolation, .. }
+            | Self::GradientDiamond { interpolation, .. } => Some(*interpolation),
+            _ => None,
+        }
+    }
+
+    pub fn interpolation_mut(&mut self) -> Option<&mut GradientInterpolation> {
+        match self {
+            Self::GradientLinear { interpolation, .. }
+            | Self::GradientRadial { interpolation, .. }
+            | Self::GradientAngular { interpolation, .. }
+            | Self::GradientDiamond { interpolation, .. } => Some(interpolation),
+            _ => None,
+        }
+    }
+
     pub fn normalize(&mut self) {
         match self {
             Self::Solid { color, .. } => color.normalize(),
-            Self::GradientLinear { stops, transform }
-            | Self::GradientRadial { stops, transform }
-            | Self::GradientAngular { stops, transform }
-            | Self::GradientDiamond { stops, transform } => {
+            Self::GradientLinear {
+                stops, transform, ..
+            }
+            | Self::GradientRadial {
+                stops, transform, ..
+            }
+            | Self::GradientAngular {
+                stops, transform, ..
+            }
+            | Self::GradientDiamond {
+                stops, transform, ..
+            } => {
                 for stop in stops {
                     stop.normalize();
                 }

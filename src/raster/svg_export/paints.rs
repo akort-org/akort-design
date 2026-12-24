@@ -46,14 +46,18 @@ impl<'a> SvgExportContext<'a> {
                 };
                 Ok(Some((color_hex_rgb(*color), opt_a)))
             }
-            PaintKind::GradientLinear { stops, transform } => {
+            PaintKind::GradientLinear {
+                stops, transform, ..
+            } => {
                 let Some(id) = self.register_linear_gradient(stops, *transform, opacity, w, h)?
                 else {
                     return Ok(None);
                 };
                 Ok(Some((format!("url(#{id})"), None)))
             }
-            PaintKind::GradientRadial { stops, transform } => {
+            PaintKind::GradientRadial {
+                stops, transform, ..
+            } => {
                 let Some(id) = self.register_radial_gradient(stops, *transform, opacity, w, h)?
                 else {
                     return Ok(None);
@@ -520,7 +524,9 @@ impl<'a> SvgExportContext<'a> {
         self.report_approximation(fill, node.id.as_str());
         let opacity = fill.opacity.clamp(0.0, 1.0);
         match &fill.kind {
-            PaintKind::GradientAngular { stops, transform } => self.emit_angular_gradient(
+            PaintKind::GradientAngular {
+                stops, transform, ..
+            } => self.emit_angular_gradient(
                 node,
                 w,
                 h,
@@ -533,7 +539,9 @@ impl<'a> SvgExportContext<'a> {
                 out,
                 depth,
             ),
-            PaintKind::GradientDiamond { stops, transform } => self.emit_diamond_gradient(
+            PaintKind::GradientDiamond {
+                stops, transform, ..
+            } => self.emit_diamond_gradient(
                 node,
                 w,
                 h,

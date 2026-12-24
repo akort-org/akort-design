@@ -15,10 +15,26 @@ const INKS: [[f32; 4]; 2] = [
 ];
 
 const KINDS: [fn(Vec<GradientStop>, Transform2D) -> PaintKind; 4] = [
-    |stops, transform| PaintKind::GradientLinear { stops, transform },
-    |stops, transform| PaintKind::GradientRadial { stops, transform },
-    |stops, transform| PaintKind::GradientAngular { stops, transform },
-    |stops, transform| PaintKind::GradientDiamond { stops, transform },
+    |stops, transform| PaintKind::GradientLinear {
+        stops,
+        transform,
+        interpolation: Default::default(),
+    },
+    |stops, transform| PaintKind::GradientRadial {
+        stops,
+        transform,
+        interpolation: Default::default(),
+    },
+    |stops, transform| PaintKind::GradientAngular {
+        stops,
+        transform,
+        interpolation: Default::default(),
+    },
+    |stops, transform| PaintKind::GradientDiamond {
+        stops,
+        transform,
+        interpolation: Default::default(),
+    },
 ];
 
 fn scene(paint: &Paint) -> Scene {

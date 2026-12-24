@@ -27,6 +27,7 @@ fn ramp(colors: [ColorRgba; 2]) -> Paint {
         kind: PaintKind::GradientLinear {
             stops: vec![stop(0.0, first), stop(1.0, last)],
             transform: Transform2D::identity(),
+            interpolation: Default::default(),
         },
         ..solid(0.0)
     }

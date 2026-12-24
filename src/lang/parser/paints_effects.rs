@@ -3,9 +3,9 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 
 use crate::error::DesignResult;
 use crate::ir::{
-    BlendMode, ColorRgba, Effect, EffectKind, GradientStop, ImageFilters, ImageScaleMode, NodeKind,
-    NodeRecord, Paint, PaintKind, PropertyValue, Stroke, TextData, Transform2D, UnknownEffectRaw,
-    UnknownPaintRaw,
+    BlendMode, ColorRgba, Effect, EffectKind, GradientStop, HUE_METHODS, INTERPOLATION_SPACES,
+    ImageFilters, ImageScaleMode, NodeKind, NodeRecord, Paint, PaintKind, PropertyValue, Stroke,
+    TextData, Transform2D, UnknownEffectRaw, UnknownPaintRaw,
 };
 use crate::lang::lexer::{Token, TokenKind};
 
@@ -175,18 +175,22 @@ impl<'a> Parser<'a> {
                     "linear" => PaintKind::GradientLinear {
                         stops,
                         transform: Transform2D::identity(),
+                        interpolation: Default::default(),
                     },
                     "radial" => PaintKind::GradientRadial {
                         stops,
                         transform: Transform2D::identity(),
+                        interpolation: Default::default(),
                     },
                     "angular" => PaintKind::GradientAngular {
                         stops,
                         transform: Transform2D::identity(),
+                        interpolation: Default::default(),
                     },
                     _ => PaintKind::GradientDiamond {
                         stops,
                         transform: Transform2D::identity(),
+                        interpolation: Default::default(),
                     },
                 };
             }
@@ -390,6 +394,20 @@ impl<'a> Parser<'a> {
                         "`scaling-factor` is only valid on image paints",
                         None,
                     ));
+                }
+            }
+            "interpolation" | "hue" => {
+                let Some(mut own) = paint.kind.interpolation() else {
+                    let message = format!("`{key}` is only valid on gradients");
+                    return Err(self.error_at(key_tok, message, None));
+                };
+                if key == "hue" {
+                    own.hue = self.expect_word("hue", &HUE_METHODS)?;
+                } else {
+                    own.space = self.expect_word("interpolation", &INTERPOLATION_SPACES)?;
+                }
+                if let Some(interpolation) = paint.kind.interpolation_mut() {
+                    *interpolation = own;
                 }
             }
             "rotation" => {

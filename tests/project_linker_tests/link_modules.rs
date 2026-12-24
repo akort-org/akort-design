@@ -196,6 +196,7 @@ fn token_and_style_alias_resolution_and_errors() {
                     token_ref: Some("$t.brand.accent".to_owned()),
                 }],
                 transform: Transform2D::identity(),
+                interpolation: Default::default(),
             },
             ..Default::default()
         },
@@ -421,6 +422,7 @@ fn sigil_free_and_sigil_prefixed_token_and_style_alias_resolution() {
                     token_ref: Some("t.brand.accent".to_owned()),
                 }],
                 transform: Transform2D::identity(),
+                interpolation: Default::default(),
             },
             ..Default::default()
         },

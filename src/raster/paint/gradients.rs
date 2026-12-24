@@ -458,18 +458,18 @@ pub(crate) fn paint_fill(
             let shader = Shader::SolidColor(color_to_skia(*color, opacity));
             fill_path_with_shader(target, shader, paint.blend_mode)
         }
-        PaintKind::GradientLinear { stops, transform } => {
-            fill_gradient(target, GradientShape::Linear, stops, *transform)
-        }
-        PaintKind::GradientRadial { stops, transform } => {
-            fill_gradient(target, GradientShape::Radial, stops, *transform)
-        }
-        PaintKind::GradientAngular { stops, transform } => {
-            fill_gradient(target, GradientShape::Angular, stops, *transform)
-        }
-        PaintKind::GradientDiamond { stops, transform } => {
-            fill_gradient(target, GradientShape::Diamond, stops, *transform)
-        }
+        PaintKind::GradientLinear {
+            stops, transform, ..
+        } => fill_gradient(target, GradientShape::Linear, stops, *transform),
+        PaintKind::GradientRadial {
+            stops, transform, ..
+        } => fill_gradient(target, GradientShape::Radial, stops, *transform),
+        PaintKind::GradientAngular {
+            stops, transform, ..
+        } => fill_gradient(target, GradientShape::Angular, stops, *transform),
+        PaintKind::GradientDiamond {
+            stops, transform, ..
+        } => fill_gradient(target, GradientShape::Diamond, stops, *transform),
         PaintKind::Image { .. } => match image {
             Some(image) => fill_with_image(target, image, paint, opacity),
             None => Ok(()),

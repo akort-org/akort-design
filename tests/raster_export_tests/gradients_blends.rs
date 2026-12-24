@@ -76,18 +76,22 @@ fn all_four_gradient_types_produce_distinct_pixel_output() {
         PaintKind::GradientLinear {
             stops: stops.clone(),
             transform: Transform2D::identity(),
+            interpolation: Default::default(),
         },
         PaintKind::GradientRadial {
             stops: stops.clone(),
             transform: Transform2D::identity(),
+            interpolation: Default::default(),
         },
         PaintKind::GradientAngular {
             stops: stops.clone(),
             transform: Transform2D::identity(),
+            interpolation: Default::default(),
         },
         PaintKind::GradientDiamond {
             stops,
             transform: Transform2D::identity(),
+            interpolation: Default::default(),
         },
     ];
 
@@ -277,6 +281,7 @@ fn f75_mode_bindings_and_shared_styles_change_png_and_svg_colors() {
                 },
             ],
             transform: Transform2D::identity(),
+            interpolation: Default::default(),
         },
     });
 
@@ -542,6 +547,7 @@ fn f107_boolean_stroke_scaled_and_gradient_parity_png_vs_svg() {
                     },
                 ],
                 transform: Transform2D::identity(),
+                interpolation: Default::default(),
             },
         },
         weight: 8.0,

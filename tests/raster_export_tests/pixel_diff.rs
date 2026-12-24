@@ -385,6 +385,7 @@ fn f66_diff_output_allocation_budget_and_gradient_pixel_accuracy() {
     let lin = render_grad(PaintKind::GradientLinear {
         stops: stops.clone(),
         transform: Transform2D::identity(),
+        interpolation: Default::default(),
     });
     let lin_left = pixel_at(&lin.image, 2, 32);
     let lin_mid = pixel_at(&lin.image, 32, 32);
@@ -396,6 +397,7 @@ fn f66_diff_output_allocation_budget_and_gradient_pixel_accuracy() {
     let rad = render_grad(PaintKind::GradientRadial {
         stops: stops.clone(),
         transform: Transform2D::identity(),
+        interpolation: Default::default(),
     });
     let rad_center = pixel_at(&rad.image, 32, 32);
     let rad_mid = pixel_at(&rad.image, 48, 32);
@@ -407,6 +409,7 @@ fn f66_diff_output_allocation_budget_and_gradient_pixel_accuracy() {
     let ang = render_grad(PaintKind::GradientAngular {
         stops: stops.clone(),
         transform: Transform2D::identity(),
+        interpolation: Default::default(),
     });
     let ang_start = pixel_at(&ang.image, 60, 32);
     let ang_half = pixel_at(&ang.image, 4, 32);
@@ -418,6 +421,7 @@ fn f66_diff_output_allocation_budget_and_gradient_pixel_accuracy() {
     let dia = render_grad(PaintKind::GradientDiamond {
         stops,
         transform: Transform2D::identity(),
+        interpolation: Default::default(),
     });
     let dia_center = pixel_at(&dia.image, 32, 32);
     let dia_mid = pixel_at(&dia.image, 48, 32);

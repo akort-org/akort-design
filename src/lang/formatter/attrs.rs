@@ -6,10 +6,10 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 
 use crate::ir::{
     BlendMode, ColorRgba, ComponentPropDef, ComponentPropType, ConstraintAxis, Effect, EffectKind,
-    GradientStop, ImageScaleMode, InstanceOverride, LayerFontOverride, LayerOverride,
-    LetterSpacing, LineHeight, MaskKind, NodeRecord, OverrideValue, Paint, PaintKind,
-    PropertyValue, SizingMode, Stroke, StrokeAlign, StrokeCap, StrokeJoin, TextRun, Transform2D,
-    normalize_f32,
+    GradientStop, HUE_METHODS, HueMethod, INTERPOLATION_SPACES, ImageScaleMode, InstanceOverride,
+    LayerFontOverride, LayerOverride, LetterSpacing, LineHeight, MaskKind, NodeRecord,
+    OverrideValue, Paint, PaintKind, PropertyValue, SizingMode, Stroke, StrokeAlign, StrokeCap,
+    StrokeJoin, TextRun, Transform2D, names_of, normalize_f32,
 };
 
 use super::module::{format_auto_layout_attrs, format_size_attrs, format_transform_attrs};
@@ -257,17 +257,29 @@ fn format_paint_body(out: &mut String, paint: &Paint) {
                 out.push_str(&format_color(*color));
             }
         },
-        PaintKind::GradientLinear { stops, transform } => {
+        PaintKind::GradientLinear {
+            stops, transform, ..
+        } => {
             format_gradient_paint(out, "linear", stops, *transform);
+            format_interpolation(out, &paint.kind);
         }
-        PaintKind::GradientRadial { stops, transform } => {
+        PaintKind::GradientRadial {
+            stops, transform, ..
+        } => {
             format_gradient_paint(out, "radial", stops, *transform);
+            format_interpolation(out, &paint.kind);
         }
-        PaintKind::GradientAngular { stops, transform } => {
+        PaintKind::GradientAngular {
+            stops, transform, ..
+        } => {
             format_gradient_paint(out, "angular", stops, *transform);
+            format_interpolation(out, &paint.kind);
         }
-        PaintKind::GradientDiamond { stops, transform } => {
+        PaintKind::GradientDiamond {
+            stops, transform, ..
+        } => {
             format_gradient_paint(out, "diamond", stops, *transform);
+            format_interpolation(out, &paint.kind);
         }
         PaintKind::Image {
             asset_hash,
@@ -339,6 +351,17 @@ fn format_paint_body(out: &mut String, paint: &Paint) {
     }
     if paint.blend_mode != BlendMode::Normal {
         let _ = write!(out, " blend={}", fmt_blend_mode(paint.blend_mode));
+    }
+}
+
+fn format_interpolation(out: &mut String, kind: &PaintKind) {
+    let Some(own) = kind.interpolation().filter(|own| !own.is_default()) else {
+        return;
+    };
+    let (_, space) = names_of(own.space, &INTERPOLATION_SPACES);
+    let _ = write!(out, " interpolation={space}");
+    if own.hue != HueMethod::default() {
+        let _ = write!(out, " hue={}", names_of(own.hue, &HUE_METHODS).1);
     }
 }
 

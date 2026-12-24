@@ -205,6 +205,7 @@ fn materialize_node_bindings_applies_styles_and_visual_bindings() {
                         },
                     ],
                     transform: Transform2D::identity(),
+                    interpolation: Default::default(),
                 },
             },
             weight: 2.0,
@@ -254,6 +255,7 @@ fn materialize_node_bindings_applies_styles_and_visual_bindings() {
                     },
                 ],
                 transform: Transform2D::identity(),
+                interpolation: Default::default(),
             },
         },
     ];

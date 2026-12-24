@@ -330,6 +330,7 @@ pub(crate) fn build_comprehensive_card_doc() -> (AkDesignDocument, MockAssets) {
         kind: PaintKind::GradientLinear {
             stops: stops.clone(),
             transform: Transform2D::identity(),
+            interpolation: Default::default(),
         },
     });
     grad_linear.strokes.push(Stroke {
@@ -350,6 +351,7 @@ pub(crate) fn build_comprehensive_card_doc() -> (AkDesignDocument, MockAssets) {
         kind: PaintKind::GradientRadial {
             stops: stops.clone(),
             transform: Transform2D::identity(),
+            interpolation: Default::default(),
         },
     });
     grad_radial.strokes.push(Stroke {
@@ -367,6 +369,7 @@ pub(crate) fn build_comprehensive_card_doc() -> (AkDesignDocument, MockAssets) {
         kind: PaintKind::GradientAngular {
             stops: stops.clone(),
             transform: Transform2D::identity(),
+            interpolation: Default::default(),
         },
     });
     grad_angular.strokes.push(Stroke {
@@ -384,6 +387,7 @@ pub(crate) fn build_comprehensive_card_doc() -> (AkDesignDocument, MockAssets) {
         kind: PaintKind::GradientDiamond {
             stops: stops.clone(),
             transform: Transform2D::identity(),
+            interpolation: Default::default(),
         },
     });
     grad_diamond.stroke_weights = Some(StrokeWeights {

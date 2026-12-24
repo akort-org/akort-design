@@ -134,7 +134,9 @@ impl<'a> SvgExportContext<'a> {
         let opacity = paint.opacity.clamp(0.0, 1.0);
         let (rx, ry, rw, rh) = rect;
         match &paint.kind {
-            PaintKind::GradientAngular { stops, transform } => self.emit_angular_gradient(
+            PaintKind::GradientAngular {
+                stops, transform, ..
+            } => self.emit_angular_gradient(
                 node,
                 paint_w,
                 paint_h,
@@ -147,7 +149,9 @@ impl<'a> SvgExportContext<'a> {
                 out,
                 depth,
             ),
-            PaintKind::GradientDiamond { stops, transform } => self.emit_diamond_gradient(
+            PaintKind::GradientDiamond {
+                stops, transform, ..
+            } => self.emit_diamond_gradient(
                 node,
                 paint_w,
                 paint_h,

@@ -325,6 +325,7 @@ fn angular_gradient_text_is_clipped_to_glyphs_in_svg() {
         kind: PaintKind::GradientAngular {
             stops: gradient_stops(),
             transform: Transform2D::identity(),
+            interpolation: Default::default(),
         },
         ..Paint::default()
     };
@@ -357,6 +358,7 @@ fn conflicting_fill_and_color_fail_validation() {
         kind: PaintKind::GradientLinear {
             stops: gradient_stops(),
             transform: Transform2D::identity(),
+            interpolation: Default::default(),
         },
         ..Paint::default()
     };

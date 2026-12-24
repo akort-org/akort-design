@@ -375,10 +375,18 @@ fn check_paint(paint: &Paint, ctx: &str) -> DesignResult<()> {
     check_finite(paint.opacity, ctx)?;
     match &paint.kind {
         PaintKind::Solid { color, .. } => check_color(color, ctx)?,
-        PaintKind::GradientLinear { stops, transform }
-        | PaintKind::GradientRadial { stops, transform }
-        | PaintKind::GradientAngular { stops, transform }
-        | PaintKind::GradientDiamond { stops, transform } => {
+        PaintKind::GradientLinear {
+            stops, transform, ..
+        }
+        | PaintKind::GradientRadial {
+            stops, transform, ..
+        }
+        | PaintKind::GradientAngular {
+            stops, transform, ..
+        }
+        | PaintKind::GradientDiamond {
+            stops, transform, ..
+        } => {
             for stop in stops {
                 check_finite(stop.position, ctx)?;
                 check_color(&stop.color, ctx)?;

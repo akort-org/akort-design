@@ -376,6 +376,22 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// One of the words of a table of values with their names in a `.fig` and in the language.
+    pub(super) fn expect_word<T: Copy>(
+        &mut self,
+        label: &str,
+        table: &[(T, &str, &str)],
+    ) -> DesignResult<T> {
+        let tok = self.peek().clone();
+        let found = self.expect_ident(label)?;
+        if let Some((value, ..)) = table.iter().find(|(_, _, word)| *word == found) {
+            return Ok(*value);
+        }
+        let words: Vec<_> = table.iter().map(|(_, _, word)| *word).collect();
+        let hint = format!("expected {}", words.join(", "));
+        Err(self.error_at(&tok, format!("unknown {label} `{found}`"), Some(&hint)))
+    }
+
     pub(super) fn enter_depth(&mut self) -> DesignResult<()> {
         self.depth += 1;
         if self.depth > self.limits.max_ast_depth {

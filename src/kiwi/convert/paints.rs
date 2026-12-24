@@ -4,11 +4,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    AkDesignDocument, BindingField, BlendMode, ColorRgba, GradientStop, ImageFilters,
-    ImageScaleMode, NodeKind, NodeRecord, Paint, PaintKind, PatternAlignment, PatternPaint,
-    PatternTileType, PreservedFigData, PropertyValue, StrokeCap, TextPaintSource, ThemeOverlay,
-    Transform2D, UnknownPaintRaw, VariableType, VariableValue, WireGuid, effective_binding,
-    has_visible_stroke, text_paint_source,
+    AkDesignDocument, BindingField, BlendMode, ColorRgba, GradientInterpolation, GradientStop,
+    HUE_METHODS, HueMethod, INTERPOLATION_SPACES, ImageFilters, ImageScaleMode, InterpolationSpace,
+    NodeKind, NodeRecord, Paint, PaintKind, PatternAlignment, PatternPaint, PatternTileType,
+    PreservedFigData, PropertyValue, StrokeCap, TextPaintSource, ThemeOverlay, Transform2D,
+    UnknownPaintRaw, VariableType, VariableValue, WireGuid, effective_binding, has_visible_stroke,
+    names_of, text_paint_source,
 };
 use crate::kiwi::schema_table::{
     KiwiFieldType, KiwiSchema, KiwiValue, decode_message_exact, encode_message, kiwi_to_property,
@@ -230,7 +231,7 @@ pub(super) fn paint_from_kiwi(
             .unwrap_or_default()
     };
 
-    let kind = match paint_type {
+    let mut kind = match paint_type {
         "SOLID" => {
             let color = p
                 .field("color")
@@ -250,6 +251,7 @@ pub(super) fn paint_from_kiwi(
                 .field("transform")
                 .and_then(matrix_from_kiwi)
                 .unwrap_or_default(),
+            interpolation: Default::default(),
         },
         "GRADIENT_RADIAL" => PaintKind::GradientRadial {
             stops: parse_stops(),
@@ -257,6 +259,7 @@ pub(super) fn paint_from_kiwi(
                 .field("transform")
                 .and_then(matrix_from_kiwi)
                 .unwrap_or_default(),
+            interpolation: Default::default(),
         },
         "GRADIENT_ANGULAR" => PaintKind::GradientAngular {
             stops: parse_stops(),
@@ -264,6 +267,7 @@ pub(super) fn paint_from_kiwi(
                 .field("transform")
                 .and_then(matrix_from_kiwi)
                 .unwrap_or_default(),
+            interpolation: Default::default(),
         },
         "GRADIENT_DIAMOND" => PaintKind::GradientDiamond {
             stops: parse_stops(),
@@ -271,6 +275,7 @@ pub(super) fn paint_from_kiwi(
                 .field("transform")
                 .and_then(matrix_from_kiwi)
                 .unwrap_or_default(),
+            interpolation: Default::default(),
         },
         "IMAGE" => {
             let asset_hash = p
@@ -358,11 +363,34 @@ pub(super) fn paint_from_kiwi(
         },
     };
 
+    if let Some(interpolation) = kind.interpolation_mut() {
+        *interpolation = interpolation_from_kiwi(p);
+    }
+
     Paint {
         visible,
         opacity,
         blend_mode,
         kind,
+    }
+}
+
+/// Without a space of its own a gradient has no use for the way of its hue, which files state all the same.
+fn interpolation_from_kiwi(paint: &KiwiValue) -> GradientInterpolation {
+    let word = |field: &str| paint.field(field).and_then(KiwiValue::as_str);
+    let space = INTERPOLATION_SPACES
+        .iter()
+        .find(|(_, wire, _)| word("interpolationColorSpace") == Some(*wire));
+    match space {
+        None | Some((InterpolationSpace::Default, ..)) => GradientInterpolation::default(),
+        Some((space, ..)) => {
+            let mut hues = HUE_METHODS.iter();
+            let hue = hues.find(|(_, wire, _)| word("interpolationHueMethod") == Some(*wire));
+            GradientInterpolation {
+                space: *space,
+                hue: hue.map_or(HueMethod::default(), |(hue, ..)| *hue),
+            }
+        }
     }
 }
 
@@ -433,6 +461,24 @@ pub(super) fn paint_to_kiwi(
         map.insert("transform".to_owned(), matrix_to_kiwi(transform));
     };
 
+    if let Some(own) = paint.kind.interpolation().filter(|own| !own.is_default()) {
+        for (field, word) in [
+            (
+                "interpolationColorSpace",
+                names_of(own.space, &INTERPOLATION_SPACES).0,
+            ),
+            ("interpolationHueMethod", names_of(own.hue, &HUE_METHODS).0),
+        ] {
+            if schema.field_of("Paint", field).is_none() {
+                return Err(DesignError::Codec(format!(
+                    "the .fig version of this file has no gradients that mix in {}",
+                    names_of(own.space, &INTERPOLATION_SPACES).1
+                )));
+            }
+            map.insert(field.to_owned(), KiwiValue::enum_named(word));
+        }
+    }
+
     match &paint.kind {
         PaintKind::Solid { color, token_ref } => {
             map.insert("type".to_owned(), KiwiValue::enum_named("SOLID"));
@@ -445,16 +491,24 @@ pub(super) fn paint_to_kiwi(
                 map.insert("colorVar".to_owned(), make_variable_alias_data(vg, "COLOR"));
             }
         }
-        PaintKind::GradientLinear { stops, transform } => {
+        PaintKind::GradientLinear {
+            stops, transform, ..
+        } => {
             emit_gradient(&mut map, "GRADIENT_LINEAR", stops, *transform);
         }
-        PaintKind::GradientRadial { stops, transform } => {
+        PaintKind::GradientRadial {
+            stops, transform, ..
+        } => {
             emit_gradient(&mut map, "GRADIENT_RADIAL", stops, *transform);
         }
-        PaintKind::GradientAngular { stops, transform } => {
+        PaintKind::GradientAngular {
+            stops, transform, ..
+        } => {
             emit_gradient(&mut map, "GRADIENT_ANGULAR", stops, *transform);
         }
-        PaintKind::GradientDiamond { stops, transform } => {
+        PaintKind::GradientDiamond {
+            stops, transform, ..
+        } => {
             emit_gradient(&mut map, "GRADIENT_DIAMOND", stops, *transform);
         }
         PaintKind::Image {

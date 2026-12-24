@@ -161,3 +161,33 @@ fn an_image_is_turned() {
     let older = compile_fig(&doc, &assets, None).unwrap();
     assert_eq!(float(only_paint(&nodes(&older)["n"]), "rotation"), 90.0);
 }
+
+#[test]
+fn a_gradient_mixes_in_a_space_of_its_own() {
+    let none = AssetStore::new();
+    let row = "fill linear(#ff0000 0, #0000ff 1) interpolation=oklab";
+    let wire = round_trip(row, &none);
+    let word = |field: &str| only_paint(&wire).field(field).and_then(KiwiValue::as_str);
+    assert_eq!(word("interpolationColorSpace"), Some("OKLAB"));
+    assert_eq!(word("interpolationHueMethod"), Some("SHORTER"));
+    let message = "a gradient that mixes its colors in oklab is drawn in the space of the document";
+    let expected = ("PaintApproximated".to_owned(), message.to_owned());
+    assert_eq!(reported(row, &[]), [expected]);
+
+    for (space, hue) in [
+        ("oklch", "longer"),
+        ("hsl", "increasing"),
+        ("srgb-linear", "decreasing"),
+    ] {
+        for kind in ["radial", "angular", "diamond"] {
+            let row = format!("fill {kind}(#ff0000 0, #0000ff 1) interpolation={space} hue={hue}");
+            round_trip(&row, &none);
+        }
+    }
+    let plain = round_trip("fill linear(#ff0000 0, #0000ff 1)", &none);
+    assert!(
+        only_paint(&plain)
+            .field("interpolationColorSpace")
+            .is_none()
+    );
+}

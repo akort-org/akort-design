@@ -88,6 +88,7 @@ fn svg_export_renders_images_angular_diamond_and_booleans() {
         kind: PaintKind::GradientAngular {
             stops: stops.clone(),
             transform: Transform2D::identity(),
+            interpolation: Default::default(),
         },
     });
 
@@ -99,6 +100,7 @@ fn svg_export_renders_images_angular_diamond_and_booleans() {
         kind: PaintKind::GradientDiamond {
             stops,
             transform: Transform2D::identity(),
+            interpolation: Default::default(),
         },
     });
 
@@ -360,6 +362,7 @@ fn f60_svg_export_parity_and_explicit_capability_diagnostics() {
                 m11: 0.5,
                 m12: 0.1,
             },
+            interpolation: Default::default(),
         },
     });
 

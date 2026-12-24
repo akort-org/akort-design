@@ -411,7 +411,11 @@ const GRADIENTS: [Gradient; 4] = [
     Gradient {
         name: "linear",
         shape: GradientShape::Linear,
-        paint: |stops, transform| PaintKind::GradientLinear { stops, transform },
+        paint: |stops, transform| PaintKind::GradientLinear {
+            stops,
+            transform,
+            interpolation: Default::default(),
+        },
         parameter: |x, _| x + 0.5,
         wraps: false,
         period: 2,
@@ -419,7 +423,11 @@ const GRADIENTS: [Gradient; 4] = [
     Gradient {
         name: "radial",
         shape: GradientShape::Radial,
-        paint: |stops, transform| PaintKind::GradientRadial { stops, transform },
+        paint: |stops, transform| PaintKind::GradientRadial {
+            stops,
+            transform,
+            interpolation: Default::default(),
+        },
         parameter: |x, y| 2.0 * x.hypot(y),
         wraps: false,
         period: 2,
@@ -428,7 +436,11 @@ const GRADIENTS: [Gradient; 4] = [
     Gradient {
         name: "angular",
         shape: GradientShape::Angular,
-        paint: |stops, transform| PaintKind::GradientAngular { stops, transform },
+        paint: |stops, transform| PaintKind::GradientAngular {
+            stops,
+            transform,
+            interpolation: Default::default(),
+        },
         parameter: |x, y| (y.atan2(x) / TAU).rem_euclid(1.0),
         wraps: true,
         period: 64,
@@ -436,7 +448,11 @@ const GRADIENTS: [Gradient; 4] = [
     Gradient {
         name: "diamond",
         shape: GradientShape::Diamond,
-        paint: |stops, transform| PaintKind::GradientDiamond { stops, transform },
+        paint: |stops, transform| PaintKind::GradientDiamond {
+            stops,
+            transform,
+            interpolation: Default::default(),
+        },
         parameter: |x, y| 2.0 * (x.abs() + y.abs()),
         wraps: false,
         period: 2,

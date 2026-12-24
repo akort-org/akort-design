@@ -219,29 +219,41 @@ pub(super) fn feed_paint_structure(h: &mut Sha256, paint: &Paint, parameterize_s
                 feed_opt_str(h, token_ref.as_deref());
             }
         }
-        PaintKind::GradientLinear { stops, transform } => {
+        PaintKind::GradientLinear {
+            stops, transform, ..
+        } => {
             feed_str(h, "GradientLinear");
             feed_bool(h, paint.visible);
             feed_f32(h, paint.opacity);
             feed_gradient(h, stops, *transform);
+            feed_interpolation(h, &paint.kind);
         }
-        PaintKind::GradientRadial { stops, transform } => {
+        PaintKind::GradientRadial {
+            stops, transform, ..
+        } => {
             feed_str(h, "GradientRadial");
             feed_bool(h, paint.visible);
             feed_f32(h, paint.opacity);
             feed_gradient(h, stops, *transform);
+            feed_interpolation(h, &paint.kind);
         }
-        PaintKind::GradientAngular { stops, transform } => {
+        PaintKind::GradientAngular {
+            stops, transform, ..
+        } => {
             feed_str(h, "GradientAngular");
             feed_bool(h, paint.visible);
             feed_f32(h, paint.opacity);
             feed_gradient(h, stops, *transform);
+            feed_interpolation(h, &paint.kind);
         }
-        PaintKind::GradientDiamond { stops, transform } => {
+        PaintKind::GradientDiamond {
+            stops, transform, ..
+        } => {
             feed_str(h, "GradientDiamond");
             feed_bool(h, paint.visible);
             feed_f32(h, paint.opacity);
             feed_gradient(h, stops, *transform);
+            feed_interpolation(h, &paint.kind);
         }
         PaintKind::Image {
             asset_hash,
@@ -292,6 +304,12 @@ pub(super) fn feed_paint_structure(h: &mut Sha256, paint: &Paint, parameterize_s
             feed_str(h, kind);
             feed_unknown_raw(h, &raw.kiwi_bytes, raw.metadata.as_ref());
         }
+    }
+}
+
+fn feed_interpolation(h: &mut Sha256, kind: &PaintKind) {
+    if let Some(own) = kind.interpolation().filter(|own| !own.is_default()) {
+        feed_str(h, &format!("{own:?}"));
     }
 }
 

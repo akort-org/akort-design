@@ -36,6 +36,7 @@ fn shared_styles_and_get_variable_defs_subtree_and_mcp() {
                         },
                     ],
                     transform: Transform2D::identity(),
+                    interpolation: Default::default(),
                 },
                 ..Default::default()
             }],

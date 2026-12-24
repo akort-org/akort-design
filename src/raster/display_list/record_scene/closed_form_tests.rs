@@ -146,6 +146,7 @@ fn gradient(stops: usize) -> Paint {
         kind: PaintKind::GradientLinear {
             stops: vec![stop; stops],
             transform: Transform2D::identity(),
+            interpolation: Default::default(),
         },
         ..solid(0.0)
     }

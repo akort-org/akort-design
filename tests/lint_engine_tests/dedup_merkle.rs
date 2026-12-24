@@ -300,6 +300,7 @@ fn unrepresentable_differences_never_emit_error_or_invalid_extract() {
                 },
             ],
             transform: Transform2D::identity(),
+            interpolation: Default::default(),
         },
     }];
 

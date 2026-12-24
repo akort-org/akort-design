@@ -273,6 +273,7 @@ fn constant_gradient(ink: Rgb, opacity: f32) -> Paint {
         kind: PaintKind::GradientLinear {
             stops: vec![stop(0.0), stop(1.0)],
             transform: Transform2D::identity(),
+            interpolation: Default::default(),
         },
         opacity,
         ..solid([0.0; 4])

@@ -310,6 +310,7 @@ mod tests {
             kind: PaintKind::GradientLinear {
                 stops: vec![stop],
                 transform: Transform2D::default(),
+                interpolation: Default::default(),
             },
             ..Paint::default()
         };

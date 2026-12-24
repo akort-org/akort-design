@@ -424,6 +424,7 @@ pub(crate) fn build_comprehensive_doc_base() -> (AkDesignDocument, AssetStore) {
                     kind: PaintKind::GradientLinear {
                         stops: stops.clone(),
                         transform: Transform2D::identity(),
+                        interpolation: Default::default(),
                     },
                 },
                 Paint {
@@ -433,6 +434,7 @@ pub(crate) fn build_comprehensive_doc_base() -> (AkDesignDocument, AssetStore) {
                     kind: PaintKind::GradientRadial {
                         stops: stops.clone(),
                         transform: Transform2D::identity(),
+                        interpolation: Default::default(),
                     },
                 },
                 Paint {
@@ -442,6 +444,7 @@ pub(crate) fn build_comprehensive_doc_base() -> (AkDesignDocument, AssetStore) {
                     kind: PaintKind::GradientAngular {
                         stops: stops.clone(),
                         transform: Transform2D::identity(),
+                        interpolation: Default::default(),
                     },
                 },
                 Paint {
@@ -451,6 +454,7 @@ pub(crate) fn build_comprehensive_doc_base() -> (AkDesignDocument, AssetStore) {
                     kind: PaintKind::GradientDiamond {
                         stops,
                         transform: Transform2D::identity(),
+                        interpolation: Default::default(),
                     },
                 },
             ],

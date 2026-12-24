@@ -324,6 +324,7 @@ fn turned_ancestors_keep_their_place_and_their_paints() {
     nodes[0].fills[0].kind = PaintKind::GradientLinear {
         stops: vec![stop(0.0, GREY), stop(1.0, ColorRgba::default())],
         transform: Transform2D::identity(),
+        interpolation: Default::default(),
     };
     nodes[1].fills[0].blend_mode = BlendMode::Multiply;
     nodes[1].blend_mode = BlendMode::Normal;

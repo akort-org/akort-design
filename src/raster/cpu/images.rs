@@ -741,18 +741,22 @@ fn resolved_paint_kind(dl: &DisplayList, paint: &ResolvedPaint) -> DesignResult<
         ResolvedPaint::LinearGradient { stops, transform } => PaintKind::GradientLinear {
             stops: resolved_stops(dl, *stops)?,
             transform: *transform,
+            interpolation: Default::default(),
         },
         ResolvedPaint::RadialGradient { stops, transform } => PaintKind::GradientRadial {
             stops: resolved_stops(dl, *stops)?,
             transform: *transform,
+            interpolation: Default::default(),
         },
         ResolvedPaint::AngularGradient { stops, transform } => PaintKind::GradientAngular {
             stops: resolved_stops(dl, *stops)?,
             transform: *transform,
+            interpolation: Default::default(),
         },
         ResolvedPaint::DiamondGradient { stops, transform } => PaintKind::GradientDiamond {
             stops: resolved_stops(dl, *stops)?,
             transform: *transform,
+            interpolation: Default::default(),
         },
         ResolvedPaint::Image {
             asset_hash,

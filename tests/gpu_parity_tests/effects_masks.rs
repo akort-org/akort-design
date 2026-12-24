@@ -758,6 +758,7 @@ fn an_exported_glass_sees_its_page_and_sections_on_both_backends() {
             })
             .into(),
         transform: Transform2D::identity(),
+        interpolation: Default::default(),
     };
     let page = Some(ColorRgba::new(0.9, 0.8, 0.7, 1.0));
     let veil = Some(ColorRgba::new(0.9, 0.8, 0.7, 0.5));

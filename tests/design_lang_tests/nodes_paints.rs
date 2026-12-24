@@ -63,6 +63,7 @@ design "Precision Colors" version=1 {
                 },
             ],
             transform: Transform2D::identity(),
+            interpolation: Default::default(),
         },
         ..Paint::default()
     });

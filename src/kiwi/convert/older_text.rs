@@ -32,6 +32,13 @@ fn paints(node: &mut NodeRecord) -> impl Iterator<Item = &mut Paint> {
 
 /// A paint of the same place in the list, if it still is the same one.
 fn complete_paint(own: &mut Paint, stored: &Paint, level: u32) {
+    if level < 3
+        && let (Some(own), Some(stored)) =
+            (own.kind.interpolation_mut(), stored.kind.interpolation())
+        && own.is_default()
+    {
+        *own = stored;
+    }
     match (&mut own.kind, &stored.kind) {
         (
             PaintKind::Image {

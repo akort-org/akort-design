@@ -568,10 +568,18 @@ impl<'a> RecordContext<'a> {
         let opacity = paint.opacity.clamp(0.0, 1.0);
         let resolved_paint = match &paint.kind {
             PaintKind::Solid { color, .. } => ResolvedPaint::Solid(*color),
-            PaintKind::GradientLinear { stops, transform }
-            | PaintKind::GradientRadial { stops, transform }
-            | PaintKind::GradientAngular { stops, transform }
-            | PaintKind::GradientDiamond { stops, transform } => {
+            PaintKind::GradientLinear {
+                stops, transform, ..
+            }
+            | PaintKind::GradientRadial {
+                stops, transform, ..
+            }
+            | PaintKind::GradientAngular {
+                stops, transform, ..
+            }
+            | PaintKind::GradientDiamond {
+                stops, transform, ..
+            } => {
                 let colors = stops.iter().map(|stop| stop.color);
                 if let Some(color) = constant_color(colors) {
                     return Ok(Some(ResolvedPaintCmd {
@@ -830,6 +838,7 @@ mod tests {
             PaintKind::GradientLinear {
                 stops: Vec::new(),
                 transform: Transform2D::identity(),
+                interpolation: Default::default(),
             },
             1.0,
             BlendMode::Normal,
@@ -844,6 +853,7 @@ mod tests {
                     stop(0.5, ColorRgba::new(0.0, 0.0, 1.0, 1.0)),
                 ],
                 transform: Transform2D::identity(),
+                interpolation: Default::default(),
             },
             0.75,
             BlendMode::Normal,

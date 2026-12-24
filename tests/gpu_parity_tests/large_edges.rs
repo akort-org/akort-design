@@ -55,6 +55,7 @@ fn gradient(tall: bool) -> Paint {
         kind: PaintKind::GradientLinear {
             stops: vec![stop(0.0, 1.0, 0.0), stop(1.0, 0.0, 1.0)],
             transform,
+            interpolation: Default::default(),
         },
         ..Paint::default()
     }

@@ -333,6 +333,7 @@ fn multi_fill_stack_picks_topmost_visible_solid_fill() {
                 kind: PaintKind::GradientLinear {
                     stops: Vec::new(),
                     transform: Transform2D::identity(),
+                    interpolation: Default::default(),
                 },
                 ..Paint::default()
             },

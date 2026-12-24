@@ -2,7 +2,7 @@
 
 use akort_design::ir::{BlendMode, BooleanOp, MaskKind, Transform2D};
 use akort_design::raster::display_list::{
-    BooleanExpr, DisplayListBuilder, PaintCmd, PathFillRule, PathId, ResolvedPaint,
+    BooleanExpr, DisplayListBuilder, EffectSource, PaintCmd, PathFillRule, PathId, ResolvedPaint,
 };
 use akort_design::raster::exact::{blend, fade_seeded, masked, over, store};
 use tiny_skia::PathBuilder;
@@ -35,6 +35,10 @@ fn holds(corners: Corners, at: [u32; 2]) -> bool {
     sides.iter().all(|side| *side > 0) || sides.iter().all(|side| *side < 0)
 }
 
+fn moved(corners: Corners, [x, y]: [i32; 2]) -> Corners {
+    corners.map(|corner| [corner[0] + x, corner[1] + y])
+}
+
 fn triangle(b: &mut DisplayListBuilder, corners: Corners) -> PathId {
     let [a, second, third] = corners.map(|corner| corner.map(|v| v as f32 / 32.0));
     let mut path = PathBuilder::new();
@@ -50,6 +54,9 @@ enum Node {
     Fill(Corners, [u8; 4]),
     Boolean(BooleanOp, [Corners; 3], [u8; 4]),
     Clip(Corners, Vec<Node>),
+    /// What casts it, the node itself, and the offset in 1/32 px; the bool shows it behind the node.
+    Drop([Corners; 2], [i32; 2], [u8; 4], bool),
+    Inner([Corners; 2], [i32; 2], [u8; 4]),
     Group(f32, Vec<Node>),
     Layer(f32, BlendMode, Vec<Node>),
     /// Its source and its content.
@@ -63,6 +70,40 @@ fn record(b: &mut DisplayListBuilder, nodes: &[Node]) {
             Node::Fill(corners, ink) => {
                 let path = triangle(b, *corners);
                 b.push_cmd(fill(path, *ink)).unwrap();
+                continue;
+            }
+            Node::Drop(outlines, offset, ink, _) | Node::Inner(outlines, offset, ink) => {
+                let [spread_path, path] = outlines.map(|corners| triangle(b, corners));
+                let source = EffectSource::SpreadPath {
+                    path,
+                    spread_path,
+                    fill_rule: RULE,
+                    transform: Transform2D::identity(),
+                };
+                let (color, offset) = (unit(*ink), offset.map(|v| v as f32 / 32.0));
+                // The path that casts it already holds the spread.
+                let (radius, spread, blend_mode) = (0.0, 2.0, BlendMode::Normal);
+                let shadow = if let Node::Drop(.., show_behind_node) = node {
+                    PaintCmd::DropShadow {
+                        source,
+                        color,
+                        offset,
+                        radius,
+                        spread,
+                        show_behind_node: *show_behind_node,
+                        blend_mode,
+                    }
+                } else {
+                    PaintCmd::InnerShadow {
+                        source,
+                        color,
+                        offset,
+                        radius,
+                        spread,
+                        blend_mode,
+                    }
+                };
+                b.push_cmd(shadow).unwrap();
                 continue;
             }
             Node::Boolean(op, shapes, ink) => {
@@ -155,6 +196,21 @@ fn shown(nodes: &[Node], below: [u8; 4], at: [u32; 2]) -> [u8; 4] {
         Node::VectorMask(corners, inner) if holds(*corners, at) => {
             over(shown(inner, [0; 4], at), below)
         }
+        Node::Drop([cast, own], offset, ink, shows_behind) => {
+            let is_hidden = !shows_behind && holds(*own, at);
+            if holds(moved(*cast, *offset), at) && !is_hidden {
+                over(ink_of(*ink), below)
+            } else {
+                below
+            }
+        }
+        Node::Inner([cast, own], offset, ink) => {
+            if holds(*own, at) && !holds(moved(*cast, *offset), at) {
+                over(ink_of(*ink), below)
+            } else {
+                below
+            }
+        }
         Node::Boolean(op, shapes, ink) => {
             let [first, rest @ ..] = shapes.map(|corners| holds(corners, at));
             let covered = rest.into_iter().fold(first, |total, next| match op {
@@ -182,9 +238,13 @@ fn shown(nodes: &[Node], below: [u8; 4], at: [u32; 2]) -> [u8; 4] {
 }
 
 fn assert_scenes(gpu: &mut Gpu, scenes: Vec<(&str, Vec<Node>)>) {
+    assert_scenes_on(gpu, scenes, &[Canvas::Double, Canvas::Single]);
+}
+
+fn assert_scenes_on(gpu: &mut Gpu, scenes: Vec<(&str, Vec<Node>)>, canvases: &[Canvas]) {
     for (what, nodes) in scenes {
         let dl = list(|b| record(b, &nodes));
-        for canvas in [Canvas::Double, Canvas::Single] {
+        for &canvas in canvases {
             for background in [[0; 4], [250, 240, 230, 255]] {
                 let view = View {
                     size: SIZE,
@@ -291,4 +351,41 @@ fn booleans_combine_sample_by_sample() {
         }
     }
     assert_scenes(&mut gpu, scenes);
+}
+
+#[test]
+fn a_shadow_without_blur_covers_whole_samples() {
+    let Some(mut gpu) = Gpu::open("a_shadow_without_blur_covers_whole_samples") else {
+        return;
+    };
+    let below = || Node::Fill(FLAT, GREEN);
+    let pair = [LARGE, WINDOW];
+    let offset = [66, -38];
+    let scenes = vec![
+        (
+            "drop shadow",
+            vec![below(), Node::Drop(pair, offset, RED, false)],
+        ),
+        (
+            "drop shadow behind its node",
+            vec![below(), Node::Drop(pair, offset, RED, true)],
+        ),
+        (
+            "opaque drop shadow",
+            vec![below(), Node::Drop(pair, offset, BLUE, false)],
+        ),
+        (
+            "inner shadow",
+            vec![below(), Node::Inner([WINDOW, LARGE], offset, RED)],
+        ),
+        (
+            "clipped inner shadow",
+            vec![
+                below(),
+                Node::Clip(STEEP, vec![Node::Inner([WINDOW, LARGE], offset, RED)]),
+            ],
+        ),
+    ];
+    // On the other canvas the harness scales offsets, but no paths.
+    assert_scenes_on(&mut gpu, scenes, &[Canvas::Double]);
 }

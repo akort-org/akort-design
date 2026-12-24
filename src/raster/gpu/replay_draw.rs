@@ -13,6 +13,7 @@ use self::coverage::{
 };
 use self::encode::{Cover, CoverInputs, PixelRect, bind, msaa_texels, view, white_uniform};
 pub(super) use self::encode::{Fan, FanTarget};
+pub use self::hard_shadow::{HardShadow, ShadowOutline, draw_hard_shadow};
 use self::paint::{
     GRADIENT_READS, ReadyPaint, rect_path, report_unusable_image, resolve_paint, samples_nearest,
 };
@@ -47,6 +48,7 @@ mod direct_tests;
 mod encode;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod gradient_tests;
+mod hard_shadow;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod origin_tests;
 mod paint;

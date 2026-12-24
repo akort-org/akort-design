@@ -132,7 +132,7 @@ pub(crate) fn has_round_outline(node: &NodeRecord) -> bool {
 }
 
 /// Gives a round shape that is grown by `outset` (or shrunk, if negative) the outline Figma draws:
-/// each radius changes by the same amount and square corners stay square.
+/// each radius changes by the same amount, square corners stay square, and round ones are cubics and no circles.
 fn spread_source(
     ctx: &mut RecordContext<'_>,
     node: &NodeRecord,

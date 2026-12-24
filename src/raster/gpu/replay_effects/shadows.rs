@@ -1,16 +1,17 @@
 use super::super::device::PooledTexture;
 use super::super::pack::{COMPOSITE_MODE_SHADOW_TINT_KNOCKOUT, CompositeUniform};
 use super::super::replay_draw::{
-    DrawState, MaskRegion, rasterize_source_alpha_mask, source_canvas_bounds, source_opaque_core,
+    DrawState, HardShadow, MaskRegion, ShadowOutline, draw_hard_shadow,
+    rasterize_source_alpha_mask, source_canvas_bounds, source_opaque_core,
 };
-use super::super::replay_state::{FrameArea, GpuReplaySession};
+use super::super::replay_state::GpuReplaySession;
 use super::blur::{MIN_SIGMA, blur_reach, blur_seen, blur_support, is_large_blur};
 use super::cells::{composite_inside, sample_cells};
 use super::composite::composite_image;
 use super::lattice::draw_large_shadow;
 use super::passes::{
     HoleSpread, Region, composite_pass, inner_shadow_region, inverted_mask, region_uniform,
-    spread_mask, spread_mask_in, texel_count, view_of,
+    spread_mask, spread_mask_in, view_of,
 };
 use super::tent::draw_tent_shadow;
 use super::{RGBA8, Shadow};
@@ -46,6 +47,30 @@ fn shadow_pixels(session: &GpuReplaySession<'_>, shadow: &Shadow) -> (f32, i64, 
     (sigma, spread, offset)
 }
 
+/// The casting and the own outline of a shadow that is neither blurred nor spread by its coverage; `None` for Booleans, which have no outline.
+fn hard_outlines(source: EffectSource, sigma: f32, spread: i64) -> Option<[ShadowOutline; 2]> {
+    if sigma > MIN_SIGMA || spread != 0 {
+        return None;
+    }
+    let outline = |source| match source {
+        EffectSource::Path {
+            path,
+            fill_rule,
+            transform,
+        }
+        // Without spread its rectangle is its path.
+        | EffectSource::RoundRect {
+            path,
+            fill_rule,
+            transform,
+            ..
+        } => Some((path, fill_rule, transform)),
+        EffectSource::SpreadPath { .. } | EffectSource::Boolean(_) => None,
+    };
+    let (cast, own) = source.cast_and_own();
+    Some([outline(cast)?, outline(own)?])
+}
+
 fn source_mask(
     session: &mut GpuReplaySession<'_>,
     draw: &mut DrawState,
@@ -79,6 +104,13 @@ pub fn draw_drop_shadow(
         show_behind_node,
     )? {
         return Ok(());
+    }
+    if let Some(outlines) = hard_outlines(shadow.source, sigma, spread) {
+        let kind = HardShadow::Drop {
+            shows_behind: show_behind_node,
+        };
+        let ink = (shadow.color, shadow.blend_mode);
+        return draw_hard_shadow(session, dl, outlines, offset, kind, ink);
     }
     if draw_large_shadow(session, dl, &shadow, offset, show_behind_node)? {
         return Ok(());
@@ -142,6 +174,10 @@ pub fn draw_inner_shadow(
     if draw_tent_shadow(session, dl, &shadow, TentKind::Inner, kernel.2, false)? {
         return Ok(());
     }
+    if let Some(outlines) = hard_outlines(shadow.source, kernel.0, kernel.1) {
+        let ink = (shadow.color, shadow.blend_mode);
+        return draw_hard_shadow(session, dl, outlines, kernel.2, HardShadow::Inner, ink);
+    }
     let (cast, own) = shadow.source.cast_and_own();
     let Some(bounds) = source_canvas_bounds(session, dl, &own)? else {
         return Ok(());
@@ -155,29 +191,19 @@ pub fn draw_inner_shadow(
     };
     let region = Region::of(visible);
     let cells = sample_cells(session, dl, &own)?;
-    let (sigma, spread, offset) = kernel;
-    let parts = if sigma <= MIN_SIGMA && spread == 0 {
-        hard_inner_shadow_parts(session, dl, &cast, region, offset)?
-    } else {
-        vec![region]
-    };
-    for region in parts {
-        let shown = (region, whole);
-        let (coverage, work) = inner_shadow_coverage(session, draw, dl, &cast, shown, kernel)?;
-        let coverage = (&coverage, work);
-        if let Some(cells) = &cells {
-            let tinted = tint_shadow(session, shadow.color, region, coverage, None)?;
-            composite_inside(session, &tinted, region, shadow.blend_mode, cells)?;
-            continue;
-        }
-        let Some(shape) = source_mask(session, draw, dl, &own, work, [0.0; 2])? else {
-            continue;
-        };
-        let shape = Some((shape, SHADOW_KEEP_INSIDE_SHAPE));
-        let tinted = tint_shadow(session, shadow.color, region, coverage, shape)?;
-        composite_image(session, &tinted, region.origin(), 1.0, shadow.blend_mode)?;
+    let shown = (region, whole);
+    let (coverage, work) = inner_shadow_coverage(session, draw, dl, &cast, shown, kernel)?;
+    let coverage = (&coverage, work);
+    if let Some(cells) = &cells {
+        let tinted = tint_shadow(session, shadow.color, region, coverage, None)?;
+        return composite_inside(session, &tinted, region, shadow.blend_mode, cells);
     }
-    Ok(())
+    let Some(shape) = source_mask(session, draw, dl, &own, work, [0.0; 2])? else {
+        return Ok(());
+    };
+    let shape = Some((shape, SHADOW_KEEP_INSIDE_SHAPE));
+    let tinted = tint_shadow(session, shadow.color, region, coverage, shape)?;
+    composite_image(session, &tinted, region.origin(), 1.0, shadow.blend_mode)
 }
 
 /// Blurred coverage around the spread hole `cast`, right in `own`, and the region it lies over; `own` may still stick out of the shape and is all of `whole` if nothing is cropped.
@@ -257,30 +283,6 @@ fn cut_to_texture_limit(session: &mut GpuReplaySession<'_>, work: Region, own: R
         push_diagnostic_dedup_into(session.diagnostics, diagnostic);
     }
     cut
-}
-
-/// Disjoint parts of `region` outside of which an unblurred inner shadow has no ink, because the moved shape is opaque there.
-fn hard_inner_shadow_parts(
-    session: &mut GpuReplaySession<'_>,
-    dl: &DisplayList,
-    cast: &EffectSource,
-    region: Region,
-    offset: [f64; 2],
-) -> DesignResult<Vec<Region>> {
-    let area = MaskRegion {
-        origin: region.origin(),
-        size: region.size(),
-    };
-    let Some(core) = source_opaque_core(session, dl, cast, area, offset)? else {
-        return Ok(vec![region]);
-    };
-    let parts = FrameArea::full(region.size()).around(core);
-    let left: u64 = parts.iter().map(|part| texel_count(part.size())).sum();
-    // Each part takes draws of its own, which only a large saving pays for.
-    if left > texel_count(region.size()) / 2 {
-        return Ok(vec![region]);
-    }
-    Ok(parts.into_iter().map(|part| region.part(part)).collect())
 }
 
 /// Pixels of `region` tinted by the coverage over its `grid`, combined with the unmoved shape on the same grid as its flag says.

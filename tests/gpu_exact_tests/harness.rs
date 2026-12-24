@@ -1,4 +1,5 @@
 use std::io::Cursor;
+use std::sync::OnceLock;
 
 use akort_design::ir::{BlendMode, CapabilityDiagnostic, ColorRgba, FigmaRounding, Transform2D};
 use akort_design::raster::RequestMemoryBudget;
@@ -68,6 +69,45 @@ impl Sprite {
     }
 }
 
+/// Images with every alpha, whose neighbouring texels differ in every channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Picture {
+    /// Without a reduced level.
+    Small,
+    /// With three of them.
+    Large,
+}
+
+impl Picture {
+    pub const ALL: [Self; 2] = [Self::Small, Self::Large];
+
+    /// Its asset hash.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Small => "small",
+            Self::Large => "large",
+        }
+    }
+
+    pub fn size(self) -> [u32; 2] {
+        match self {
+            Self::Small => [160, 90],
+            Self::Large => [2500, 2300],
+        }
+    }
+
+    pub fn straight(self, [x, y]: [u32; 2]) -> [u8; 4] {
+        let channel = |a: u32, b: u32| ((x * a + y * b + x * y / 7) % 256) as u8;
+        // A third is opaque and some is clear, with a colour that must never show.
+        let alpha = match (x / 5 + y / 3) % 6 {
+            0 | 1 => 255,
+            2 => 0,
+            _ => channel(53, 97),
+        };
+        [channel(83, 131), channel(151, 59), channel(37, 197), alpha]
+    }
+}
+
 fn png(width: u32, height: u32, texel: impl Fn(u32, u32) -> [u8; 4]) -> Vec<u8> {
     let mut out = Cursor::new(Vec::new());
     image::RgbaImage::from_fn(width, height, |x, y| image::Rgba(texel(x, y)))
@@ -79,6 +119,8 @@ fn png(width: u32, height: u32, texel: impl Fn(u32, u32) -> [u8; 4]) -> Vec<u8> 
 struct Assets {
     photo: Vec<u8>,
     sprites: [Vec<u8>; 3],
+    /// Made when first asked for, because one of them is large.
+    pictures: [OnceLock<Vec<u8>>; 2],
 }
 
 impl Assets {
@@ -90,7 +132,11 @@ impl Assets {
         });
         let sprites =
             Sprite::ALL.map(|sprite| png(SPRITE_SIDE, SPRITE_SIDE, |x, y| sprite.straight([x, y])));
-        Self { photo, sprites }
+        Self {
+            photo,
+            sprites,
+            pictures: Default::default(),
+        }
     }
 }
 
@@ -98,6 +144,13 @@ impl AssetLookup for Assets {
     fn get_asset(&self, hash: &str) -> Option<&[u8]> {
         if hash == PHOTO {
             return Some(&self.photo);
+        }
+        let mut pictures = Picture::ALL.into_iter().zip(&self.pictures);
+        if let Some((picture, png_bytes)) = pictures.find(|(picture, _)| picture.name() == hash) {
+            let [width, height] = picture.size();
+            return Some(
+                png_bytes.get_or_init(|| png(width, height, |x, y| picture.straight([x, y]))),
+            );
         }
         let mut sprites = Sprite::ALL.iter().zip(&self.sprites);
         let (_, png) = sprites.find(|(sprite, _)| sprite.name() == hash)?;

@@ -12,7 +12,7 @@ use self::coverage::{
 };
 use self::encode::{Cover, CoverInputs, Fan, PixelRect, bind, msaa_texels, view, white_uniform};
 use self::paint::{
-    GRADIENT_READS, ReadyPaint, fetch_image, rect_path, resolve_paint, samples_nearest,
+    GRADIENT_READS, ReadyPaint, rect_path, report_unusable_image, resolve_paint, samples_nearest,
 };
 use self::runs::RunShape;
 use super::device::PooledTexture;
@@ -20,7 +20,7 @@ use super::flatten::{CanvasTransform, FlattenedPath, WindingRoute};
 use super::images::GpuImage;
 use super::pack::{
     PAINT_BLEND_SHIFT, PAINT_FLAG_BLANK_BACKDROP, PAINT_FLAG_MASK, PAINT_FLAG_NEAREST,
-    PAINT_KIND_IMAGE, PAINT_KIND_SOLID, PaintUniform, blend_mode_id,
+    PAINT_FLAG_TEXELS, PAINT_KIND_IMAGE, PAINT_KIND_SOLID, PaintUniform, blend_mode_id,
 };
 use super::replay::path_data;
 use super::replay_effects::Region;
@@ -202,13 +202,7 @@ fn paint_shape(
     if visible(session, area)?.is_none() {
         return Ok(());
     }
-    let Some(fit_area) = &paint.fit_area else {
-        return cover_shape(session, shape, area, paint, blend_mode);
-    };
-    let clip = session.flatten(fit_area, PathFillRule::NonZero, &paint.canvas_ts)?;
-    with_clip(session, clip, false, |s| {
-        cover_shape(s, shape, area, paint, blend_mode)
-    })
+    cover_shape(session, shape, area, paint, blend_mode)
 }
 
 /// Reads of a cover of `size`: gradient table and noise, image taps, backdrop and high-winding loads.
@@ -218,7 +212,8 @@ fn cover_read_cost(
     reads_backdrop: bool,
     high_winding: bool,
 ) -> GpuCost {
-    let per_sample = reads_backdrop || high_winding;
+    let reads_texels = uniform.flags & PAINT_FLAG_TEXELS != 0;
+    let per_sample = reads_backdrop || high_winding || reads_texels;
     let [width, height] = size.map(u64::from);
     let fragments = if per_sample {
         msaa_texels(size)
@@ -231,8 +226,8 @@ fn cover_read_cost(
         _ => fragments.saturating_mul(GRADIENT_READS),
     };
     let image_reads = if uniform.paint_kind == PAINT_KIND_IMAGE {
-        // Four taps are either the bilinear footprint or the nearest loads of `PAINT_FLAG_MINIFIED`.
-        let taps = if uniform.flags & PAINT_FLAG_NEAREST != 0 {
+        // Four texels are the bilinear footprint.
+        let taps = if reads_texels || uniform.flags & PAINT_FLAG_NEAREST != 0 {
             1
         } else {
             4
@@ -294,6 +289,7 @@ fn cover_shape(
     };
     let clipped = session.sync_clips(visible)?;
 
+    let reads_texels = uniform.flags & PAINT_FLAG_TEXELS != 0;
     let uniform = session.upload_paint_uniform(&uniform)?;
     let quad = PixelRect {
         min: visible.min.map(|v| v as i32),
@@ -329,6 +325,7 @@ fn cover_shape(
     let pipelines = match (is_direct, mask.is_some(), winding.is_some()) {
         (_, true, _) => &pipes.cover_blend_mask_4x,
         (true, false, true) => &pipes.cover_direct_hw_4x,
+        (true, false, false) if reads_texels => &pipes.cover_direct_texels_stencil_4x,
         (true, false, false) => &pipes.cover_direct_stencil_4x,
         (false, false, true) => &pipes.cover_blend_hw_4x,
         (false, false, false) => &pipes.cover_blend_stencil_4x,
@@ -443,14 +440,7 @@ pub fn draw_stroke_path(
         return Ok(());
     }
     // As on the CPU, a missing image is reported even when the stroke has no outline.
-    if let ResolvedPaint::Image {
-        asset_hash,
-        node_id,
-        ..
-    } = paint.paint
-    {
-        fetch_image(session, asset_hash, node_id)?;
-    }
+    report_unusable_image(session, paint.paint)?;
     let (spec, blend_mode) = (stroke.stroke, paint.blend_mode);
     let canvas_ts = session.canvas_ts(paint.transform)?;
     let shaded = matches!(
@@ -705,7 +695,6 @@ impl ImageQuad {
             canvas_ts: self.canvas_ts,
             gradient: None,
             image: Some(image),
-            fit_area: None,
         };
         let rule = PathFillRule::NonZero;
         fill_path(session, &self.path, rule, &ready, blend_mode)

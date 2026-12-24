@@ -6,11 +6,11 @@ mod replay;
 mod row_cull;
 mod svg_images;
 
-pub(crate) use images::DecodedAsset;
 #[cfg(all(test, feature = "gpu"))]
 pub(crate) use images::test_assets;
 #[cfg(feature = "gpu")]
-pub(crate) use images::tile_scaling_factor;
+pub(crate) use images::{DecodedAsset, PlacedImage};
+pub(crate) use images::{ImagePaint, ImageVariant};
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ops::Range;
@@ -88,11 +88,9 @@ pub(crate) struct CpuTinySkiaBackend<'a> {
     assets: &'a dyn AssetLookup,
     budget: RequestMemoryBudget,
     eff_scale: f32,
-    /// Canvas pixels per output pixel along each axis: 2 in the supersampled pass, else 1.
-    pub(super) samples_per_px: f32,
     visible_rows: Option<VisibleRows>,
-    decoded_images: BTreeMap<String, DecodedAsset>,
-    decoded_image_lru: VecDeque<String>,
+    decoded_images: BTreeMap<ImageVariant, images::DecodedAsset>,
+    decoded_image_lru: VecDeque<ImageVariant>,
     decoded_images_total_bytes: usize,
     stroke_cache: HashMap<(usize, u32), Option<Arc<CachedStroke>>>,
     stroke_cache_bytes: usize,
@@ -107,7 +105,6 @@ impl<'a> CpuTinySkiaBackend<'a> {
             assets,
             budget,
             eff_scale: 1.0,
-            samples_per_px: 1.0,
             visible_rows: None,
             decoded_images: BTreeMap::new(),
             decoded_image_lru: VecDeque::new(),

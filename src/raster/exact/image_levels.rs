@@ -25,12 +25,20 @@ const BYTE_TO_UNIT: f32 = 1.0 / 255.0;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImageLevels {
     size: [u32; 2],
+    /// The finest level that may be read.
+    first: u32,
 }
 
 impl ImageLevels {
     /// `None` for an image without pixels.
     pub fn new(size: [u32; 2]) -> Option<Self> {
-        (!size.contains(&0)).then_some(Self { size })
+        (!size.contains(&0)).then_some(Self { size, first: 0 })
+    }
+
+    /// The same levels without those before `first`, for an image that is too large to be read whole.
+    pub fn starting_at(self, first: u32) -> Self {
+        let first = first.min(self.last());
+        Self { first, ..self }
     }
 
     /// The last level there is.
@@ -52,7 +60,8 @@ impl ImageLevels {
         // Comparing instead of taking a logarithm keeps powers of two exact, and NaN gives 0.
         (1..=self.last())
             .take_while(|&level| texels_per_canvas_texel >= f64::from(1_u32 << level))
-            .count() as u32
+            .count()
+            .max(self.first as usize) as u32
     }
 }
 

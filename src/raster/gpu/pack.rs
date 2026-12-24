@@ -1,8 +1,9 @@
 //! Frozen CPU -> WGSL byte layouts. Every multi-byte value is little-endian.
 
 use crate::error::{DesignError, DesignResult};
-use crate::ir::{BlendMode, ImageFilters};
+use crate::ir::BlendMode;
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
+use crate::raster::exact::image_levels::AxisMap;
 use crate::raster::exact::paint_space::PaintSpace;
 
 const VEC4_SIZE: usize = 16;
@@ -18,14 +19,17 @@ pub const PAINT_FLAG_MASK: u32 = 1;
 pub const PAINT_FLAG_HIGH_WINDING: u32 = 2;
 pub const PAINT_FLAG_NEAREST: u32 = 4;
 pub const PAINT_FLAG_REPEAT: u32 = 8;
-pub const PAINT_FLAG_IMAGE_FILTERS: u32 = 16;
+/// Texels are found with [`PaintUniform::image_axes`] instead of [`PaintUniform::space`].
+pub const PAINT_FLAG_UPRIGHT: u32 = 16;
 pub const PAINT_FLAG_EVEN_ODD: u32 = 32;
-/// Averages four nearest taps per pixel; exclusive with [`PAINT_FLAG_NEAREST`].
-pub const PAINT_FLAG_MINIFIED: u32 = 64;
+/// Every sample reads the one texel at its own place; without it an image is read once per pixel.
+pub const PAINT_FLAG_TEXELS: u32 = 64;
 /// The backdrop is transparent wherever the draw covers it, and none is bound.
 pub const PAINT_FLAG_BLANK_BACKDROP: u32 = 128;
 /// Export mode: gradient colours pass through a half float.
 pub const PAINT_FLAG_HALF_FLOAT: u32 = 256;
+/// Samples beside the image paint nothing.
+pub const PAINT_FLAG_EMPTY_OUTSIDE: u32 = 512;
 /// Blend mode id occupies bits 16..24 of [`PaintUniform::flags`].
 pub const PAINT_BLEND_SHIFT: u32 = 16;
 
@@ -226,8 +230,10 @@ impl PosVertex {
 ///     paint_params: vec4<f32>,  // (opacity, origin_x, origin_y, 0)
 ///     kind_params: vec4<u32>,   // (paint_kind, 0, 0, flags)
 ///     size_params: vec4<f32>,   // (image_w, image_h, viewport_w, viewport_h)
-///     filters0: vec4<f32>,      // (exposure, contrast, saturation, temperature)
-///     filters1: vec4<f32>,      // (tint, highlights, shadows, 0)
+///     image_x: vec4<u32>,       // (step_lo, step_hi, start_lo, start_hi) of the x axis of an upright image
+///     image_y: vec4<u32>,
+///     image_from: vec4<i32>,    // (corner_x, corner_y, first_x, first_y) in 1/256 texel
+///     image_to: vec4<i32>,      // (end_x, end_y, is_mirrored_x, is_mirrored_y)
 /// }
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -243,11 +249,12 @@ pub struct PaintUniform {
     pub flags: u32,
     pub image_size: [f32; 2],
     pub viewport_size: [f32; 2],
-    pub filters: ImageFilters,
+    /// Its corners count from the first texel of the target.
+    pub image_axes: [AxisMap; 2],
 }
 
 impl PaintUniform {
-    pub const SIZE: usize = 128;
+    pub const SIZE: usize = 160;
 
     pub fn write(&self, out: &mut ByteWriter) -> DesignResult<()> {
         out.reserve(Self::SIZE)?;
@@ -262,9 +269,20 @@ impl PaintUniform {
         let [image_w, image_h] = self.image_size;
         let [viewport_w, viewport_h] = self.viewport_size;
         out.write_vec4_f32([image_w, image_h, viewport_w, viewport_h])?;
-        let f = &self.filters;
-        out.write_vec4_f32([f.exposure, f.contrast, f.saturation, f.temperature])?;
-        out.write_vec4_f32([f.tint, f.highlights, f.shadows, 0.0])
+        let axes = &self.image_axes;
+        for axis in axes {
+            let halves = [axis.step, axis.start].map(|v| [v as u32, (v >> 32) as u32]);
+            out.write_vec4_u32([halves[0][0], halves[0][1], halves[1][0], halves[1][1]])?;
+        }
+        let [x, y] = axes;
+        let mirrored = [x, y].map(|axis| i32::from(axis.is_mirrored));
+        [
+            [x.corner, y.corner, x.inside[0], y.inside[0]],
+            [x.inside[1], y.inside[1], mirrored[0], mirrored[1]],
+        ]
+        .into_iter()
+        .flatten()
+        .try_for_each(|value| out.write_i32(value))
     }
 }
 
@@ -457,27 +475,37 @@ mod tests {
             flags,
             image_size: [22.0, 23.0],
             viewport_size: [24.0, 25.0],
-            filters: ImageFilters {
-                exposure: 26.0,
-                contrast: 27.0,
-                saturation: 28.0,
-                temperature: 29.0,
-                tint: 30.0,
-                highlights: 31.0,
-                shadows: 32.0,
-            },
+            image_axes: [
+                AxisMap {
+                    corner: -26,
+                    step: (28 << 32) | 27,
+                    start: (30 << 32) | 29,
+                    inside: [31, 32],
+                    is_mirrored: false,
+                },
+                AxisMap {
+                    corner: 33,
+                    step: u64::MAX - 1,
+                    start: 34,
+                    inside: [-35, 36],
+                    is_mirrored: true,
+                },
+            ],
         };
         let bytes = packed(|out| uniform.write(out));
-        assert_eq!(PaintUniform::SIZE, 128);
-        assert_eq!(bytes.len(), 128);
+        assert_eq!(PaintUniform::SIZE, 160);
+        assert_eq!(bytes.len(), 160);
         assert_eq!(vec4_f32(&bytes, 0), [1.0, 2.0, 3.0, 4.0]);
         assert_eq!(vec4_f32(&bytes, 16), [5.0, 6.0, 7.0, -16_777_216.0]);
         assert_eq!(vec4_f32(&bytes, 32), [11.0, 12.0, 13.0, 10.0]);
         assert_eq!(vec4_f32(&bytes, 48), [19.0, -512.0, 18.0, 0.0]);
         assert_eq!(vec4_u32(&bytes, 64), [5, 0, 0, 0x0012_0008]);
         assert_eq!(vec4_f32(&bytes, 80), [22.0, 23.0, 24.0, 25.0]);
-        assert_eq!(vec4_f32(&bytes, 96), [26.0, 27.0, 28.0, 29.0]);
-        assert_eq!(vec4_f32(&bytes, 112), [30.0, 31.0, 32.0, 0.0]);
+        assert_eq!(vec4_u32(&bytes, 96), [27, 28, 29, 30]);
+        assert_eq!(vec4_u32(&bytes, 112), [u32::MAX - 1, u32::MAX, 34, 0]);
+        let vec4_i32 = |offset| vec4_u32(&bytes, offset).map(u32::cast_signed);
+        assert_eq!(vec4_i32(128), [-26, 33, 31, -35]);
+        assert_eq!(vec4_i32(144), [32, 36, 0, 1]);
     }
 
     #[test]

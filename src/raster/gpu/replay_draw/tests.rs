@@ -5,7 +5,7 @@ use std::io::Cursor;
 use tiny_skia::{PathBuilder, Pixmap};
 
 use super::coverage::{stroke_area, stroke_radii};
-use super::paint::{ImageFill, image_placement, samples_nearest};
+use super::paint::samples_nearest;
 use super::*;
 use crate::ir::{
     BooleanOp, ColorRgba, FigmaRounding, ImageFilters, ImageScaleMode, StrokeCap, StrokeJoin,
@@ -541,43 +541,7 @@ fn gradients_images_and_icons_match_the_cpu() {
 }
 
 #[test]
-fn image_placement_maps_the_node_box_onto_the_image() {
-    let placed = |scale_mode, scaling_factor| {
-        let fill = ImageFill {
-            scale_mode,
-            scaling_factor,
-            ..ImageFill::default()
-        };
-        let (uv, to_local) = image_placement(&fill, [16.0, 16.0], [4.0, 2.0]);
-        let [m00, _, _, m11, m02, m12] = uv.as_coeffs();
-        ([m00, m02, m11, m12], to_local.sx)
-    };
-    assert_eq!(
-        placed(ImageScaleMode::Fill, 1.0),
-        ([0.5, 0.25, 1.0, 0.0], 8.0)
-    );
-    assert_eq!(
-        placed(ImageScaleMode::Fit, 1.0),
-        ([1.0, 0.0, 2.0, -0.5], 4.0)
-    );
-    assert_eq!(
-        placed(ImageScaleMode::Tile, 2.0),
-        ([2.0, 0.0, 4.0, 0.0], 2.0)
-    );
-    assert_eq!(placed(ImageScaleMode::Tile, f32::NAN).1, 1.0);
-
-    // A singular crop falls back to the whole image, as on the CPU.
-    let mut singular = Transform2D::identity();
-    singular.m11 = 0.0;
-    let crop = ImageFill {
-        scale_mode: ImageScaleMode::Crop,
-        image_transform: Some(singular),
-        ..ImageFill::default()
-    };
-    let (uv, to_local) = image_placement(&crop, [16.0, 16.0], [4.0, 2.0]);
-    assert_eq!(uv, Affine::IDENTITY);
-    assert_eq!((to_local.sx, to_local.sy), (4.0, 8.0));
-
+fn inline_images_are_read_nearest_when_they_grow() {
     for (scale, nearest) in [
         ((1.0, 1.0), true),
         ((2.0, 3.0), true),

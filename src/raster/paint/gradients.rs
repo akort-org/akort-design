@@ -1,21 +1,21 @@
 use std::f32::consts::TAU;
 
 use tiny_skia::{
-    BlendMode as SkiaBlendMode, Color, FillRule, FilterQuality, GradientStop as SkiaGradientStop,
-    LinearGradient, Paint as SkiaPaint, Path, PathBuilder, Pixmap, PixmapPaint, Point,
-    RadialGradient, Rect, Shader, SpreadMode, Transform,
+    BlendMode as SkiaBlendMode, Color, FilterQuality, GradientStop as SkiaGradientStop,
+    LinearGradient, Paint as SkiaPaint, Path, Pixmap, PixmapPaint, Point, RadialGradient, Shader,
+    SpreadMode, Transform,
 };
 
-use super::filters::image_filters_are_identity;
 use super::{
-    FillTarget, apply_image_filters, color_to_premul_u8, color_to_skia, composite_custom_blend,
-    crop_to_rows, is_custom_blend_mode, map_blend_mode,
+    FillTarget, color_to_premul_u8, color_to_skia, composite_custom_blend, crop_to_rows,
+    is_custom_blend_mode, map_blend_mode,
 };
 use crate::error::DesignResult;
 use crate::ir::{
-    BlendMode, CapabilityDiagnostic, ColorRgba, GradientStop, ImageScaleMode, Paint, PaintKind,
-    Transform2D,
+    BlendMode, CapabilityDiagnostic, ColorRgba, GradientStop, Paint, PaintKind, Transform2D,
 };
+use crate::raster::exact::PASS_COUNT;
+use crate::raster::exact::image_levels::{ImageSpace, stored};
 use crate::raster::{alloc_budgeted_mask, alloc_budgeted_pixmap, transform2d_to_skia};
 
 pub fn sort_gradient_stops(stops: &[GradientStop]) -> Vec<(f32, ColorRgba)> {
@@ -180,212 +180,67 @@ fn singular_values(ts: Transform) -> [f32; 2] {
     [shortest, longest]
 }
 
-fn image_to_node(
-    scale_mode: ImageScaleMode,
-    image_transform: Option<Transform2D>,
-    scaling_factor: f32,
+/// Stretches `img` over the node.
+fn build_inline_shader(
+    img: &Pixmap,
     [node_w, node_h]: [f32; 2],
-    [image_w, image_h]: [f32; 2],
-) -> Transform {
-    let iw = image_w.max(1.0);
-    let ih = image_h.max(1.0);
-    let nw = node_w.max(1e-4);
-    let nh = node_h.max(1e-4);
-
-    match scale_mode {
-        ImageScaleMode::Fill => {
-            let s = (nw / iw).max(nh / ih);
-            let tx = (nw - iw * s) * 0.5;
-            let ty = (nh - ih * s) * 0.5;
-            Transform::from_row(s, 0.0, 0.0, s, tx, ty)
-        }
-        ImageScaleMode::Fit => {
-            let s = (nw / iw).min(nh / ih);
-            let tx = (nw - iw * s) * 0.5;
-            let ty = (nh - ih * s) * 0.5;
-            Transform::from_row(s, 0.0, 0.0, s, tx, ty)
-        }
-        ImageScaleMode::Crop => {
-            let base = if let Some(t) = image_transform {
-                let uv_to_img = transform2d_to_skia(t);
-                uv_to_img.invert().unwrap_or_else(Transform::identity)
-            } else {
-                Transform::identity()
-            };
-            let box_scale = Transform::from_scale(nw, nh);
-            let inv_img = Transform::from_scale(1.0 / iw, 1.0 / ih);
-            box_scale.pre_concat(base).pre_concat(inv_img)
-        }
-        ImageScaleMode::Tile => {
-            let s = if scaling_factor.is_finite() && scaling_factor > 0.0 {
-                scaling_factor
-            } else {
-                1.0
-            };
-            Transform::from_scale(s, s)
-        }
-    }
-}
-
-impl PaintKind {
-    /// Scale mode, transform and scaling factor of an image paint; a video poster fills its node.
-    fn image_placement(&self) -> Option<(ImageScaleMode, Option<Transform2D>, f32)> {
-        match self {
-            Self::Image {
-                scale_mode,
-                image_transform,
-                scaling_factor,
-                ..
-            } => Some((*scale_mode, *image_transform, *scaling_factor)),
-            Self::Video { .. } => Some((ImageScaleMode::Fill, None, 1.0)),
-            _ => None,
-        }
-    }
-
-    /// Image pixels to node-local units; `None` for paints without an image.
-    fn image_to_node(&self, node_size: [f32; 2], image_size: [f32; 2]) -> Option<Transform> {
-        let (scale_mode, transform, factor) = self.image_placement()?;
-        Some(image_to_node(
-            scale_mode, transform, factor, node_size, image_size,
-        ))
-    }
-
-    /// Image pixels to canvas pixels, where `canvas` maps node-local units; `None` for paints without an image.
-    pub(crate) fn image_to_canvas(
-        &self,
-        node_size: [f32; 2],
-        canvas: Transform,
-        image_size: [f32; 2],
-    ) -> Option<Transform> {
-        Some(canvas.pre_concat(self.image_to_node(node_size, image_size)?))
-    }
-
-    /// Whether an image of `image_size` is drawn below its own size, where a missing thumbnail is reported; does not affect sampling.
-    pub(crate) fn is_minified(
-        &self,
-        node_size: [f32; 2],
-        canvas: Transform,
-        image_size: [f32; 2],
-    ) -> bool {
-        self.image_to_canvas(node_size, canvas, image_size)
-            .is_some_and(|ts| singular_values(ts)[0] < ImageScaleMode::MINIFIED_BELOW)
-    }
-
-    /// Whether a thumbnail has enough pixels for the drawn size; tiles are sized in source pixels, so never for them.
-    pub(crate) fn thumbnail_covers(
-        &self,
-        node_size: [f32; 2],
-        canvas: Transform,
-        thumbnail_size: [f32; 2],
-    ) -> bool {
-        !self.repeats_image()
-            && self
-                .image_to_canvas(node_size, canvas, thumbnail_size)
-                .is_some_and(|ts| singular_values(ts)[1] <= ImageScaleMode::THUMBNAIL_COVERS_UP_TO)
-    }
-
-    /// Whether the image is repeated beyond its edges instead of extended by its edge pixels.
-    pub(crate) fn repeats_image(&self) -> bool {
-        matches!(
-            self,
-            Self::Image {
-                scale_mode: ImageScaleMode::Tile,
-                ..
-            }
-        )
-    }
-}
-
-fn pixmap_size(img: &Pixmap) -> [f32; 2] {
-    [img.width() as f32, img.height() as f32]
-}
-
-fn build_image_shader<'a>(
-    img: &'a Pixmap,
-    kind: &PaintKind,
-    node_size: [f32; 2],
     world_ts: Transform,
     opacity: f32,
-) -> Option<Shader<'a>> {
-    let ts = kind.image_to_node(node_size, pixmap_size(img))?;
-    let spread = if kind.repeats_image() {
-        SpreadMode::Repeat
-    } else {
-        SpreadMode::Pad
-    };
+) -> Shader<'_> {
+    let [across, down] = [(node_w, img.width()), (node_h, img.height())]
+        .map(|(side, texels)| side.max(1e-4) / texels as f32);
+    let ts = Transform::from_scale(across, down);
     let quality = if singular_values(world_ts.pre_concat(ts))[0] > 1.000_001 {
         FilterQuality::Nearest
     } else {
         FilterQuality::Bilinear
     };
-    Some(tiny_skia::Pattern::new(
-        img.as_ref(),
-        spread,
-        quality,
-        opacity,
-        ts,
-    ))
+    tiny_skia::Pattern::new(img.as_ref(), SpreadMode::Pad, quality, opacity, ts)
 }
 
-/// Where a paint image is read within each canvas pixel.
-const MINIFIED_TAPS: [(f64, f64); 4] = [
-    (0.375, 0.125),
-    (0.875, 0.375),
-    (0.125, 0.625),
-    (0.625, 0.875),
-];
-
-fn texel_index(position: f64, len: usize, is_repeated: bool) -> usize {
-    let (index, len) = (position.floor() as i64, len as i64);
-    let wrapped = if is_repeated {
-        index.rem_euclid(len)
-    } else {
-        index.clamp(0, len - 1)
-    };
-    wrapped as usize
+/// The pixels behind an image paint.
+#[derive(Clone, Copy)]
+pub(crate) enum PaintImage<'i> {
+    /// The premultiplied level of an image that `space` reads, with one texel per pass.
+    Placed(&'i Pixmap, &'i ImageSpace),
+    /// Pixels of the scene itself, which keep one filtered sample per canvas pixel.
+    Inline(&'i Pixmap),
 }
 
-/// Averages the four taps of each pixel of `out`, whose top left corner is canvas pixel `origin`.
-fn sample_minified(
+/// Averages what the four passes store in each pixel of `out`, whose top left corner is canvas pixel `origin`.
+fn sample_passes(
     out: &mut Pixmap,
-    origin: (u32, u32),
-    img: &Pixmap,
-    canvas_to_image: Transform,
-    is_repeated: bool,
+    origin: [i32; 2],
+    level: &Pixmap,
+    space: &ImageSpace,
+    opacity: f32,
 ) {
-    let (img_w, img_h) = (img.width() as usize, img.height() as usize);
-    let texels = img.data().as_chunks::<4>().0;
-    let out_w = out.width() as usize;
-    let ts = canvas_to_image;
-    let [sx, kx, tx, ky, sy, ty] = [ts.sx, ts.kx, ts.tx, ts.ky, ts.sy, ts.ty].map(f64::from);
-    for (index, px) in out.data_mut().as_chunks_mut::<4>().0.iter_mut().enumerate() {
-        let left = f64::from(origin.0) + (index % out_w) as f64;
-        let top = f64::from(origin.1) + (index / out_w) as f64;
+    let texels = level.data().as_chunks::<4>().0;
+    let (width, out_width) = (level.width() as usize, out.width() as usize);
+    for (index, pixel) in out.data_mut().as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let at = [
+            origin[0] + (index % out_width) as i32,
+            origin[1] + (index / out_width) as i32,
+        ];
         let mut sums = [2_u16; 4];
-        for (dx, dy) in MINIFIED_TAPS {
-            let (x, y) = (left + dx, top + dy);
-            let column = texel_index(sx * x + kx * y + tx, img_w, is_repeated);
-            let row = texel_index(ky * x + sy * y + ty, img_h, is_repeated);
-            for (sum, channel) in sums.iter_mut().zip(texels[row * img_w + column]) {
+        let read = (0..PASS_COUNT).filter_map(|pass| space.texel(at, pass));
+        for [x, y] in read {
+            let source = stored(texels[y as usize * width + x as usize], opacity);
+            for (sum, channel) in sums.iter_mut().zip(source) {
                 *sum += u16::from(channel);
             }
         }
-        *px = sums.map(|sum| (sum / 4) as u8);
+        *pixel = sums.map(|sum| (sum / 4) as u8);
     }
 }
 
-/// Fills with an image sampled as Figma does at every scale: nearest taps, averaged per canvas pixel.
-fn fill_with_minified_image(
+fn fill_with_placed_image(
     target: &mut FillTarget<'_>,
-    img: &Pixmap,
-    image_to_canvas: Transform,
-    is_repeated: bool,
+    level: &Pixmap,
+    space: &ImageSpace,
     opacity: f32,
     blend_mode: BlendMode,
 ) -> DesignResult<()> {
-    let Some(canvas_to_image) = image_to_canvas.invert().filter(|ts| ts.is_finite()) else {
-        return Ok(());
-    };
     let Some((rx, ry, rw, rh)) = transformed_path_clamped_rect(
         target.path,
         target.transform,
@@ -407,12 +262,13 @@ fn fill_with_minified_image(
         return Ok(());
     };
     let (mut scratch, _res) = alloc_budgeted_pixmap(target.budget, rw, bottom - top)?;
-    sample_minified(&mut scratch, (left, top), img, canvas_to_image, is_repeated);
+    let origin = [left, top].map(u32::cast_signed);
+    sample_passes(&mut scratch, origin, level, space, opacity);
     let shader = tiny_skia::Pattern::new(
         scratch.as_ref(),
         SpreadMode::Pad,
         FilterQuality::Nearest,
-        opacity,
+        1.0,
         Transform::from_translate(left as f32, top as f32),
     );
     let mut device_target = FillTarget {
@@ -431,27 +287,18 @@ fn fill_with_minified_image(
 
 fn fill_with_image(
     target: &mut FillTarget<'_>,
-    img: &Pixmap,
+    image: PaintImage<'_>,
     paint: &Paint,
     opacity: f32,
-    uses_four_taps: bool,
 ) -> DesignResult<()> {
-    let node_size = [target.node_w, target.node_h];
-    if uses_four_taps {
-        let size = pixmap_size(img);
-        let Some(ts) = paint
-            .kind
-            .image_to_canvas(node_size, target.transform, size)
-        else {
-            return Ok(());
-        };
-        let is_repeated = paint.kind.repeats_image();
-        return fill_with_minified_image(target, img, ts, is_repeated, opacity, paint.blend_mode);
-    }
-    let Some(shader) = build_image_shader(img, &paint.kind, node_size, target.transform, opacity)
-    else {
-        return Ok(());
+    let pixels = match image {
+        PaintImage::Placed(level, space) => {
+            return fill_with_placed_image(target, level, space, opacity, paint.blend_mode);
+        }
+        PaintImage::Inline(pixels) => pixels,
     };
+    let node_size = [target.node_w, target.node_h];
+    let shader = build_inline_shader(pixels, node_size, target.transform, opacity);
     fill_path_with_shader(target, shader, paint.blend_mode)
 }
 
@@ -605,13 +452,11 @@ fn paint_procedural_gradient(
     Ok(())
 }
 
-/// `uses_four_taps` reads the image with four taps per canvas pixel instead of one filtered sample.
 pub(crate) fn paint_fill(
     target: &mut FillTarget<'_>,
     paint: &Paint,
     node_id: &str,
-    decoded_image: Option<&Pixmap>,
-    uses_four_taps: bool,
+    image: Option<PaintImage<'_>>,
     diagnostics: &mut Vec<CapabilityDiagnostic>,
 ) -> DesignResult<()> {
     if !paint.visible || paint.opacity <= 0.0 {
@@ -653,70 +498,10 @@ pub(crate) fn paint_fill(
         PaintKind::GradientDiamond { stops, transform } => {
             paint_procedural_gradient(target, stops, *transform, false, opacity, paint.blend_mode)
         }
-        PaintKind::Image {
-            scale_mode,
-            filters,
-            ..
-        } => {
-            let Some(img) = decoded_image else {
-                return Ok(());
-            };
-            let filtered_owned = match filters {
-                Some(f) if !image_filters_are_identity(*f) => {
-                    Some(apply_image_filters(img, *f, target.budget)?)
-                }
-                _ => None,
-            };
-            let active_img = filtered_owned.as_ref().map_or(img, |(p, _)| p);
-            if *scale_mode == ImageScaleMode::Fit {
-                let iw = active_img.width().max(1) as f32;
-                let ih = active_img.height().max(1) as f32;
-                let nw = target.node_w.max(1e-4);
-                let nh = target.node_h.max(1e-4);
-                let s = (nw / iw).min(nh / ih);
-                let fit_w = iw * s;
-                let fit_h = ih * s;
-                let tx = (nw - fit_w) * 0.5;
-                let ty = (nh - fit_h) * 0.5;
-                let Some(fit_rect) = Rect::from_xywh(tx, ty, fit_w, fit_h) else {
-                    return Ok(());
-                };
-                let fit_path = PathBuilder::from_rect(fit_rect);
-                let (mut fit_mask, _fit_res) = alloc_budgeted_mask(
-                    target.budget,
-                    target.pixmap.width(),
-                    target.pixmap.height(),
-                )?;
-                fit_mask.fill_path(&fit_path, FillRule::Winding, true, target.transform);
-                if let Some(existing) = target.clip_mask
-                    && fit_mask.width() == existing.width()
-                    && fit_mask.height() == existing.height()
-                {
-                    for (a, &b) in fit_mask.data_mut().iter_mut().zip(existing.data().iter()) {
-                        *a = ((u16::from(*a) * u16::from(b) + 127) / 255) as u8;
-                    }
-                }
-                let mut sub_target = FillTarget {
-                    pixmap: target.pixmap,
-                    path: target.path,
-                    fill_rule: target.fill_rule,
-                    transform: target.transform,
-                    node_w: target.node_w,
-                    node_h: target.node_h,
-                    clip_mask: Some(&fit_mask),
-                    rows: target.rows,
-                    budget: target.budget,
-                };
-                return fill_with_image(
-                    &mut sub_target,
-                    active_img,
-                    paint,
-                    opacity,
-                    uses_four_taps,
-                );
-            }
-            fill_with_image(target, active_img, paint, opacity, uses_four_taps)
-        }
+        PaintKind::Image { .. } => match image {
+            Some(image) => fill_with_image(target, image, paint, opacity),
+            None => Ok(()),
+        },
         PaintKind::Pattern { .. } => {
             diagnostics.push(CapabilityDiagnostic {
                 code: "UnsupportedPaintDiagnostic".to_owned(),
@@ -732,9 +517,9 @@ pub(crate) fn paint_fill(
                 message: "video paint rendered via static poster fallback".to_owned(),
             });
             if poster_hash.is_some()
-                && let Some(poster) = decoded_image
+                && let Some(poster) = image
             {
-                fill_with_image(target, poster, paint, opacity, uses_four_taps)?;
+                fill_with_image(target, poster, paint, opacity)?;
             }
             Ok(())
         }

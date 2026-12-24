@@ -66,7 +66,7 @@ pub enum ImagePosition {
 /// `start + step * distance` in wrapping 64-bit integers is the fraction of the image, and its
 /// product with the size of the level has the texel in the bits above 64. A shader holds each
 /// 64-bit number as two u32.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AxisMap {
     pub corner: i32,
     pub step: u64,
@@ -119,6 +119,23 @@ impl ImageSpace {
             repeats: matches!(placement, ImagePlacement::Tile(_)),
             is_empty_outside: placement == ImagePlacement::Fit,
         })
+    }
+
+    /// The same space for texels that are counted from `origin`.
+    pub fn seen_from(self, origin: [i32; 2]) -> Self {
+        let position = match self.position {
+            ImagePosition::Upright(maps) => {
+                let moved = |axis: usize| AxisMap {
+                    corner: maps[axis]
+                        .corner
+                        .saturating_sub(origin[axis].saturating_mul(UNITS_PER_TEXEL)),
+                    ..maps[axis]
+                };
+                ImagePosition::Upright([moved(0), moved(1)])
+            }
+            ImagePosition::Turned(space) => ImagePosition::Turned(space.seen_from(origin)),
+        };
+        Self { position, ..self }
     }
 
     /// The texel of the level that a pass reads for a canvas texel; `None` paints nothing.

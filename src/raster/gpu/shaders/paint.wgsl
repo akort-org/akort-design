@@ -9,16 +9,25 @@ fn vs_cover(v: PosVertex) -> @invariant @builtin(position) vec4<f32> {
     return target_to_clip(v.pos, 0.0);
 }
 
-fn direct_paint(pos: vec2<f32>) -> vec4<f32> {
+fn direct_paint(pos: vec2<f32>, s: u32) -> vec4<f32> {
     if (u.kind_params.x == PAINT_KIND_IMAGE) {
-        return target_color(store(image_paint(pixel_center(pos))));
+        return target_color(store(image_paint(pos, s)));
     }
     return target_color(store(solid_paint()));
 }
 
 @fragment
 fn fs_paint_direct(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-    return direct_paint(pos.xy);
+    return direct_paint(pos.xy, 0u);
+}
+
+// Images with `PAINT_FLAG_TEXELS`, whose samples read different texels.
+@fragment
+fn fs_paint_direct_texels(
+    @builtin(position) pos: vec4<f32>,
+    @builtin(sample_index) s: u32,
+) -> @location(0) vec4<f32> {
+    return target_color(store(texel_paint(pos.xy, s)));
 }
 
 @fragment
@@ -29,5 +38,5 @@ fn fs_paint_direct_high_winding(
     if (abs(load_winding(pos.xy, s)) < 0.5) {
         discard;
     }
-    return direct_paint(pos.xy);
+    return direct_paint(pos.xy, s);
 }

@@ -41,11 +41,7 @@ const ALLOWED: [(&str, &str); 6] = [
 type Debts = &'static [(&'static str, &'static str)];
 
 const GRADIENT: Debts = &[("angular_param", "5c")];
-const IMAGE: Debts = &[
-    ("sample_image", "5d"),
-    ("apply_image_filters", "5d"),
-    ("quantize_unorm8", "5d"),
-];
+const IMAGE: Debts = &[("sample_image", "inline images and icons")];
 
 /// Entry points that may keep such operations for now; a clean function must leave the list.
 const TO_CLEAN: [(&str, &str, &[Debts]); 10] = [

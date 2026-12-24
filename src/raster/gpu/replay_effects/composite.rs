@@ -15,7 +15,7 @@ use super::passes::{
     size_of_texture, to_f32, view_of,
 };
 use crate::error::DesignResult;
-use crate::ir::{BlendMode, ImageFilters};
+use crate::ir::BlendMode;
 use crate::raster::display_list::PathFillRule;
 use crate::raster::exact::curve::UNITS_PER_TEXEL;
 use crate::raster::exact::paint_space::PaintSpace;
@@ -123,7 +123,7 @@ fn image_paint(
         flags: PAINT_FLAG_NEAREST | (blend_mode_id(blend_mode) << PAINT_BLEND_SHIFT),
         image_size: to_f32(size),
         viewport_size: to_f32(target),
-        filters: ImageFilters::default(),
+        image_axes: Default::default(),
     }
 }
 

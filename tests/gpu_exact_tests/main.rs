@@ -18,6 +18,8 @@ mod gradients;
 #[cfg(feature = "gpu")]
 mod harness;
 #[cfg(feature = "gpu")]
+mod image_texels;
+#[cfg(feature = "gpu")]
 mod layers;
 #[cfg(feature = "gpu")]
 mod opaque_edges;

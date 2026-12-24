@@ -14,8 +14,7 @@ use super::readback::{
 use super::replay_state::*;
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    CapabilityDiagnostic, ColorRgba, FigmaRounding, ImageFilters, StrokeAlign, StrokeCap,
-    StrokeJoin, Transform2D,
+    CapabilityDiagnostic, ColorRgba, FigmaRounding, StrokeAlign, StrokeCap, StrokeJoin, Transform2D,
 };
 use crate::limits::RequestMemoryBudget;
 use crate::raster::display_list::{
@@ -129,7 +128,7 @@ pub(super) fn paint(opacity: f32) -> PaintUniform {
         flags: 0,
         image_size: [1.0; 2],
         viewport_size: [1.0; 2],
-        filters: ImageFilters::default(),
+        image_axes: Default::default(),
     }
 }
 

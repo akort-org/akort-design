@@ -10,9 +10,10 @@ use tiny_skia::{
 };
 
 pub use blur::{gaussian_blur_alpha, gaussian_blur_pixmap};
-pub use filters::{apply_image_filters, composite_custom_blend, dilate_or_erode_alpha};
+pub(crate) use filters::{FilterKey, filter_texels};
+pub use filters::{composite_custom_blend, dilate_or_erode_alpha};
 pub(crate) use gradients::{
-    build_linear_gradient_shader, build_radial_gradient_shader, paint_fill,
+    PaintImage, build_linear_gradient_shader, build_radial_gradient_shader, paint_fill,
 };
 pub use gradients::{sample_gradient_stops, sample_sorted_gradient_stops, sort_gradient_stops};
 pub(crate) use row_crop::crop_to_rows;

@@ -17,6 +17,8 @@ pub use super::reduce::{
     IMAGE_DECODE_REDUCED_CODE, ImageReduction, StreamedPng, decode_png_stream, verify_png_stream,
 };
 
+pub(crate) use super::reduce::stream_png_rows;
+
 pub(super) const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const PNG_IHDR_CHUNK_LEN: u32 = 13;
 const PNG_MIN_HEADER_LEN: usize = 33;

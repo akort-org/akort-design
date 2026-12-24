@@ -11,11 +11,10 @@ use super::device::{GpuContext, GpuVramBudget, PoolTextureFormat, TextureKey, Vr
 #[cfg(not(target_arch = "wasm32"))]
 use super::readback::wait_for_submission;
 use super::readback::{RowLayout, StagingCharge, ensure_buffer_size, ensure_healthy};
-use crate::assets::png_budget::ImageReduction;
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{CapabilityDiagnostic, Transform2D};
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
-use crate::raster::cpu::{CpuReplayParams, CpuTinySkiaBackend, DecodedAsset, tile_scaling_factor};
+use crate::raster::cpu::{CpuReplayParams, CpuTinySkiaBackend, DecodedAsset, ImageVariant};
 use crate::raster::display_list::{DisplayListBuilder, InlineImage, PaintCmd};
 use crate::raster::{alloc_budgeted_pixmap, push_diagnostic_dedup_into};
 use crate::traits::AssetLookup;
@@ -24,7 +23,7 @@ pub(super) mod alpha;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum ImageKey {
-    Asset(String),
+    Asset(ImageVariant),
     Svg {
         digest: [u8; 32],
         width: u32,
@@ -62,7 +61,6 @@ pub struct GpuImage {
     view: wgpu::TextureView,
     alpha: ImageAlpha,
     diagnostics: Vec<CapabilityDiagnostic>,
-    reduction: Option<ImageReduction>,
     vram: Arc<VramReservation>,
 }
 
@@ -83,11 +81,6 @@ impl GpuImage {
     /// Size of the texture, which is smaller than the source of a reduced image.
     pub fn size(&self) -> (u32, u32) {
         (self.texture.width(), self.texture.height())
-    }
-
-    /// Scale from texels to node-local units that tiles the image at the size of its source.
-    pub fn tile_scale(&self, scaling_factor: f32) -> f32 {
-        tile_scaling_factor(scaling_factor, self.reduction)
     }
 }
 
@@ -212,45 +205,35 @@ impl GpuImageCache {
         Ok(self.pending_uploads())
     }
 
-    /// Returns `None` after a diagnostic when the asset is missing or not a supported image.
-    pub fn image(
+    /// Uploads one level of an asset; `None` after a diagnostic when it is missing or not a supported image.
+    pub(super) fn image(
         &mut self,
         ctx: &GpuContext,
         budget: &RequestMemoryBudget,
         assets: &dyn AssetLookup,
-        asset_hash: &str,
+        variant: &ImageVariant,
         node_id: &str,
         diagnostics: &mut Vec<CapabilityDiagnostic>,
     ) -> DesignResult<Option<Arc<GpuImage>>> {
-        let key = ImageKey::Asset(asset_hash.to_owned());
-        let image = match self.lru.get(&key) {
-            Some(cached) => cached,
-            None => {
-                let uploaded = self.retry_after_uploads(ctx, |cache| {
-                    let asset = match decode_asset(budget, assets, asset_hash, node_id)? {
-                        Ok(asset) => asset,
-                        Err(diagnostic) => return Ok(Err(diagnostic)),
-                    };
-                    let size = (asset.pixmap.width(), asset.pixmap.height());
-                    let mut image = cache.upload(ctx, budget, size, asset.pixmap.data())?;
-                    image.reduction = asset.reduction;
-                    Ok(Ok(image))
-                })?;
-                match uploaded {
-                    Ok(image) => self.lru.insert(key, image),
-                    Err(diagnostic) => {
-                        push_diagnostic_dedup_into(diagnostics, diagnostic);
-                        return Ok(None);
-                    }
-                }
-            }
-        };
-        // Every node that draws the image reports the reduction, also on a cache hit.
-        if let Some(reduction) = image.reduction {
-            let diagnostic = reduction.diagnostic(asset_hash, Some(node_id));
-            push_diagnostic_dedup_into(diagnostics, diagnostic);
+        let key = ImageKey::Asset(variant.clone());
+        if let Some(cached) = self.lru.get(&key) {
+            return Ok(Some(cached));
         }
-        Ok(Some(image))
+        let uploaded = self.retry_after_uploads(ctx, |cache| {
+            let asset = match decode_asset(budget, assets, variant, node_id)? {
+                Ok(asset) => asset,
+                Err(diagnostic) => return Ok(Err(diagnostic)),
+            };
+            let size = (asset.pixmap.width(), asset.pixmap.height());
+            cache.upload(ctx, budget, size, asset.pixmap.data()).map(Ok)
+        })?;
+        match uploaded {
+            Ok(image) => Ok(Some(self.lru.insert(key, image))),
+            Err(diagnostic) => {
+                push_diagnostic_dedup_into(diagnostics, diagnostic);
+                Ok(None)
+            }
+        }
     }
 
     /// Rasterizes an icon to exactly `px_size` pixels with the CPU backend's SVG renderer.
@@ -403,7 +386,6 @@ impl GpuImageCache {
             view,
             alpha: ImageAlpha::of(pixels),
             diagnostics: Vec::new(),
-            reduction: None,
             vram: texture_res,
         })
     }
@@ -421,14 +403,14 @@ fn padded_rows<'p>(
         .map(move |(row, bytes)| (row * pitch, bytes))
 }
 
-/// Decodes with the CPU backend, so both backends accept, reduce and reject the same assets.
+/// Decodes with the CPU backend, so both backends accept and reject the same assets.
 fn decode_asset(
     budget: &RequestMemoryBudget,
     assets: &dyn AssetLookup,
-    asset_hash: &str,
+    variant: &ImageVariant,
     node_id: &str,
 ) -> DesignResult<Result<DecodedAsset, CapabilityDiagnostic>> {
-    CpuTinySkiaBackend::new(assets, budget.clone()).decode_image_asset(asset_hash, node_id, false)
+    CpuTinySkiaBackend::new(assets, budget.clone()).decode_variant(variant, node_id)
 }
 
 struct NoAssets;
@@ -478,7 +460,7 @@ mod tests {
     use usvg::fontdb::{Family, Query};
 
     use super::*;
-    use crate::raster::cpu::test_assets::{self, Served, failing_assets, oversized_png};
+    use crate::raster::cpu::test_assets::failing_assets;
     use crate::raster::display_list::record_icons::icon_usvg_options;
     use crate::raster::gpu::readback::strip_row_pitch_premul;
 
@@ -501,7 +483,7 @@ mod tests {
     }
 
     fn key(name: &str) -> ImageKey {
-        ImageKey::Asset(name.to_owned())
+        ImageKey::Asset(ImageVariant::full(name))
     }
 
     struct Uploaded(Arc<VramReservation>);
@@ -598,14 +580,13 @@ mod tests {
     fn assets_decode_premultiplied_and_rejections_name_the_node() {
         let budget = RequestMemoryBudget::new(8 * MIB);
         let assets = OneAsset(png(3, 2, [255, 128, 0, 128]));
+        let decode = |assets: &OneAsset, hash| {
+            decode_asset(&budget, assets, &ImageVariant::full(hash), "n1").unwrap()
+        };
         let DecodedAsset {
             pixmap,
             reservation,
-            reduction,
-        } = decode_asset(&budget, &assets, "asset", "n1")
-            .unwrap()
-            .unwrap();
-        assert_eq!(reduction, None);
+        } = decode(&assets, "asset").unwrap();
         let expected = tiny_skia::ColorU8::from_rgba(255, 128, 0, 128).premultiply();
         assert_eq!((pixmap.width(), pixmap.height()), (3, 2));
         assert!(pixmap.pixels().iter().all(|&p| p == expected));
@@ -616,40 +597,17 @@ mod tests {
             (&assets, "absent", "MissingImageAsset"),
             (&garbage, "asset", "UnsupportedImageFormat"),
         ] {
-            let diagnostic = decode_asset(&budget, assets, hash, "n1")
-                .unwrap()
-                .unwrap_err();
+            let diagnostic = decode(assets, hash).unwrap_err();
             assert_eq!(diagnostic.code, code);
             assert_eq!(diagnostic.node_id.as_deref(), Some("n1"));
         }
     }
 
     #[test]
-    fn oversized_assets_decode_with_their_reduction() {
-        let assets = test_assets::OneAsset {
-            bytes: oversized_png(),
-            served: Served::Lazily,
-        };
-        let budget = RequestMemoryBudget::default();
-        let asset = decode_asset(&budget, &assets, "asset", "n1")
-            .unwrap()
-            .unwrap();
-        let expected = ImageReduction {
-            source: (8192, 4592),
-            reduced: (4096, 2296),
-            factor: 2,
-        };
-        assert_eq!(asset.reduction, Some(expected));
-        let size = (asset.pixmap.width(), asset.pixmap.height());
-        assert_eq!(size, expected.reduced);
-        assert_eq!(budget.current_bytes(), asset.reservation.bytes());
-    }
-
-    #[test]
     fn failing_reads_are_errors_and_release_their_memory() {
         let budget = RequestMemoryBudget::new(8 * MIB);
         for assets in failing_assets() {
-            let result = decode_asset(&budget, &assets, "asset", "n1");
+            let result = decode_asset(&budget, &assets, &ImageVariant::full("asset"), "n1");
             assert!(
                 matches!(result, Err(DesignError::Io(_))),
                 "{:?}: {result:?}",
@@ -744,14 +702,15 @@ mod tests {
         };
         let budget = RequestMemoryBudget::new(8 * MIB);
         let assets = OneAsset(png(37, 5, [200, 100, 50, 128]));
+        let variant = ImageVariant::full("asset");
         let mut cache = GpuImageCache::new(&ctx);
         let mut diagnostics = Vec::new();
         let image = cache
-            .image(&ctx, &budget, &assets, "asset", "n1", &mut diagnostics)
+            .image(&ctx, &budget, &assets, &variant, "n1", &mut diagnostics)
             .unwrap()
             .unwrap();
         let again = cache
-            .image(&ctx, &budget, &assets, "asset", "n1", &mut diagnostics)
+            .image(&ctx, &budget, &assets, &variant, "n1", &mut diagnostics)
             .unwrap()
             .unwrap();
         assert!(Arc::ptr_eq(&image, &again) && diagnostics.is_empty());
@@ -814,33 +773,5 @@ mod tests {
         )
         .unwrap();
         assert_eq!(bytes, pixels);
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn gpu_reduced_images_are_reported_for_every_node() {
-        use crate::raster::gpu::readback::gpu_or_skip;
-
-        let Some(ctx) = gpu_or_skip("gpu_reduced_images_are_reported") else {
-            return;
-        };
-        let assets = test_assets::OneAsset {
-            bytes: oversized_png(),
-            served: Served::InMemory,
-        };
-        let budget = RequestMemoryBudget::default();
-        let mut cache = GpuImageCache::new(&ctx);
-        let mut diagnostics = Vec::new();
-        for node_id in ["n1", "n2", "n1"] {
-            let image = cache
-                .image(&ctx, &budget, &assets, "asset", node_id, &mut diagnostics)
-                .unwrap()
-                .unwrap();
-            assert_eq!(image.size(), (4096, 2296));
-            assert_eq!(image.tile_scale(0.25), 0.5);
-        }
-        let nodes: Vec<_> = diagnostics.iter().map(|d| d.node_id.as_deref()).collect();
-        assert_eq!(nodes, [Some("n1"), Some("n2")]);
-        assert!(diagnostics.iter().all(|d| d.code == "ImageDecodeReduced"));
     }
 }

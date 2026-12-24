@@ -390,15 +390,8 @@ impl CpuTinySkiaBackend<'_> {
         if cmd.opacity <= 0.0 || base.is_empty() {
             return Ok(());
         }
-        // Legacy decodes before stroking, so decode diagnostics survive an empty stroke outline.
-        if let ResolvedPaint::Image {
-            asset_hash,
-            node_id,
-            ..
-        } = cmd.paint
-        {
-            self.ensure_image_decoded(asset_hash, node_id)?;
-        }
+        // An image that cannot be drawn is reported even when the stroke has no outline.
+        self.report_unusable_image(cmd.paint)?;
         let ts = surfaces.view().canvas_ts(cmd.transform);
         if stroke.svg_hairline_compat
             && is_tiny_skia_hairline(stroke.weight, ts)

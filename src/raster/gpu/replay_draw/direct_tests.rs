@@ -4,7 +4,7 @@ use super::tests::{Gpu, MIB};
 use super::*;
 use crate::raster::exact::store;
 use crate::raster::gpu::pack::{
-    PAINT_FLAG_MINIFIED, PAINT_KIND_ANGULAR, PAINT_KIND_DIAMOND, PAINT_KIND_LINEAR,
+    PAINT_FLAG_TEXELS, PAINT_KIND_ANGULAR, PAINT_KIND_DIAMOND, PAINT_KIND_LINEAR,
     PAINT_KIND_RADIAL, PAINT_KIND_SOLID,
 };
 
@@ -19,7 +19,6 @@ fn ready(paint_kind: u32, alpha: f32, opacity: f32) -> ReadyPaint {
         canvas_ts: Transform2D::identity().into(),
         gradient: None,
         image: None,
-        fit_area: None,
     }
 }
 
@@ -63,7 +62,7 @@ fn images_are_direct_when_no_fragment_can_be_translucent() {
         return;
     };
     let budget = RequestMemoryBudget::new(MIB);
-    for (alphas, [nearest, averaged]) in [
+    for (alphas, [single, bilinear]) in [
         ([255, 255], [true, true]),
         ([255, 0], [true, false]),
         ([255, 254], [false, false]),
@@ -77,11 +76,10 @@ fn images_are_direct_when_no_fragment_can_be_translucent() {
             paint.image = Some(Arc::clone(&image));
             paint.is_direct()
         };
-        assert_eq!(is_direct(PAINT_FLAG_NEAREST, 1.0), nearest, "{alphas:?}");
-        // Four texels, or a bilinear footprint.
-        for flags in [PAINT_FLAG_MINIFIED, 0] {
-            assert_eq!(is_direct(flags, 1.0), averaged, "{alphas:?}");
+        for flags in [PAINT_FLAG_NEAREST, PAINT_FLAG_TEXELS] {
+            assert_eq!(is_direct(flags, 1.0), single, "{alphas:?}");
+            assert!(!is_direct(flags, 0.999), "{alphas:?}");
         }
-        assert!(!is_direct(PAINT_FLAG_NEAREST, 0.999), "{alphas:?}");
+        assert_eq!(is_direct(0, 1.0), bilinear, "{alphas:?}");
     }
 }

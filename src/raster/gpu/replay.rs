@@ -462,7 +462,6 @@ fn replay_slice(
         rounding: target.rounding,
     };
     let mut session = GpuReplaySession::new(inputs)?;
-    session.samples_per_px = factor as f32;
     session.work = work.clone();
     session.pool_limit = pool_limit;
     if plan.slices.len() > 1 && output.is_none() {

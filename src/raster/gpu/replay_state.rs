@@ -335,8 +335,6 @@ pub struct GpuReplaySession<'a> {
     pub diagnostics: &'a mut Vec<CapabilityDiagnostic>,
     pub viewport_ts: Transform2D,
     pub eff_scale: f32,
-    /// Canvas pixels per output pixel along each axis: 2 in a supersampled replay, else 1.
-    pub(super) samples_per_px: f32,
     pub target_size: [u32; 2],
     /// Bytes above which idle textures leave the pool before it gets a new one.
     pub(super) pool_limit: u64,
@@ -371,7 +369,6 @@ impl<'a> GpuReplaySession<'a> {
             diagnostics: inputs.diagnostics,
             viewport_ts: inputs.viewport_ts,
             eff_scale: inputs.eff_scale,
-            samples_per_px: 1.0,
             target_size: inputs.target_size,
             pool_limit: inputs.vram.limit_bytes(),
             rounding: inputs.rounding,

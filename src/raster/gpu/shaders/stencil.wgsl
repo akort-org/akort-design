@@ -12,8 +12,10 @@ struct PaintUniform {
     paint_params: vec4<f32>,
     kind_params: vec4<u32>,
     size_params: vec4<f32>,
-    filters0: vec4<f32>,
-    filters1: vec4<f32>,
+    image_x: vec4<u32>,
+    image_y: vec4<u32>,
+    image_from: vec4<i32>,
+    image_to: vec4<i32>,
 }
 
 // Winding units carried by one count of the Rg16Float `y` channel.

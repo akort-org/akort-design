@@ -102,6 +102,40 @@ pub fn decode_png_stream(
     output.finish()
 }
 
+/// Hands every row of a non-interlaced PNG to `on_row` as straight RGBA8; the first error of `on_row` is returned.
+pub(crate) fn stream_png_rows(
+    stream: AssetStream<'_>,
+    limits: &DesignLimits,
+    budget: &RequestMemoryBudget,
+    on_row: &mut dyn FnMut(&[u8]) -> DesignResult<()>,
+) -> DesignResult<()> {
+    struct Rows {
+        rgba: Vec<u8>,
+        failure: Option<DesignError>,
+        _reservation: MemoryReservation,
+    }
+    let start = |plan: ImageReduction| {
+        let row_bytes = plan.source.0 as usize * 4;
+        Ok(Rows {
+            _reservation: budget.try_reserve(row_bytes)?,
+            rgba: Vec::with_capacity(row_bytes),
+            failure: None,
+        })
+    };
+    let push = |rows: &mut Rows, row: &[u8], layout: RowLayout| {
+        if rows.failure.is_some() {
+            return;
+        }
+        rows.rgba.clear();
+        let pixels = row.chunks_exact(layout.pixel_bytes());
+        rows.rgba
+            .extend(pixels.flat_map(|pixel| layout.rgba8(pixel)));
+        rows.failure = on_row(&rows.rgba).err();
+    };
+    let (_, rows) = stream_png(stream, limits, budget, "MAX_IMAGE_EDGE", start, push)?;
+    rows.failure.map_or(Ok(()), Err)
+}
+
 /// Checks every row and the SHA-256 of a PNG without holding its pixels.
 pub fn verify_png_stream(
     stream: AssetStream<'_>,

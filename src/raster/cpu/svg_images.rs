@@ -203,7 +203,7 @@ impl CpuTinySkiaBackend<'_> {
         if visible_bounds(image.bounding_box(), ts, target).is_none() {
             return Ok(());
         }
-        let decoded = match self.decode_image(encoded, false) {
+        let decoded = match self.decode_image(encoded) {
             Ok(Ok(decoded)) => Ok(decoded),
             Ok(Err(rejection)) => Err(rejection_reason(rejection)),
             Err(err) => Err(image_failure_reason(err)?),

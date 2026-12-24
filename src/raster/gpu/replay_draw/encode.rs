@@ -6,7 +6,6 @@ use wgpu::BindingResource as Binding;
 
 use super::MaskRegion;
 use crate::error::DesignResult;
-use crate::ir::ImageFilters;
 use crate::raster::display_list::PathFillRule;
 use crate::raster::exact::paint_space::PaintSpace;
 use crate::raster::gpu::device::{PoolTextureFormat, PooledTexture, TextureKey};
@@ -226,7 +225,7 @@ pub(super) fn white_uniform(size: [u32; 2]) -> PaintUniform {
         flags: 0,
         image_size: [1.0; 2],
         viewport_size: size.map(|side| side as f32),
-        filters: ImageFilters::default(),
+        image_axes: Default::default(),
     }
 }
 

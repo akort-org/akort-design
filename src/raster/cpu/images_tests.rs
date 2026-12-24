@@ -1,7 +1,8 @@
 use super::*;
 use crate::assets::png_budget::IMAGE_DECODE_REDUCED_CODE;
-use crate::ir::Transform2D;
+use crate::ir::{ImageScaleMode, Transform2D};
 use crate::raster::cpu::CpuReplayParams;
+use crate::raster::cpu::ImageVariant;
 use crate::raster::display_list::{DisplayListBuilder, PaintCmd, PathFillRule};
 use crate::traits::AssetLookup;
 
@@ -79,7 +80,7 @@ pub(crate) mod assets {
         encode(image, ImageFormat::Jpeg)
     }
 
-    /// 8192x4592 pixels with a black left half and a white right half; decodes at half size.
+    /// 8192x4592 pixels with a black left half and a white right half; only its reduced levels fit the limit.
     pub(crate) fn oversized_png() -> Vec<u8> {
         static PNG: OnceLock<Vec<u8>> = OnceLock::new();
         let encoded = PNG.get_or_init(|| {
@@ -183,29 +184,41 @@ fn reported(diagnostics: &[CapabilityDiagnostic]) -> Vec<(&str, Option<&str>)> {
 }
 
 #[test]
-fn oversized_png_is_reduced_reported_per_node_and_tiled_at_its_source_size() {
+fn an_oversized_png_is_reported_only_where_its_full_size_is_wanted() {
     let mut assets = OneAsset {
         bytes: oversized_png(),
         served: Served::InMemory,
     };
     for served in [Served::InMemory, Served::Lazily] {
         assets.served = served;
-        let (result, diagnostics) = render(&assets, (32, 8), |b| {
-            for node_id in ["n1", "n2", "n1"] {
-                let tile = (ImageScaleMode::Tile, 1.0 / 512.0);
-                image_fill(b, ["asset", node_id], [32.0, 8.0], tile);
-            }
-        });
-        // One tile is 16 px wide; it would be 8 px wide if it followed the reduced bitmap.
-        let out = result.unwrap();
-        let reds = [5, 13, 21, 29].map(|x| out.pixel(x, 3).unwrap().red());
-        assert_eq!(reds, [0, 255, 0, 255], "{served:?}");
-        let code = IMAGE_DECODE_REDUCED_CODE;
-        assert_eq!(
-            reported(&diagnostics),
-            [(code, Some("n1")), (code, Some("n2"))],
-            "{served:?}"
-        );
+        for (scale, codes) in [
+            (1.0 / 512.0, vec![]),
+            // One tile covers far more than the canvas, whose texels are those of the image.
+            (
+                1.0,
+                vec![
+                    (IMAGE_DECODE_REDUCED_CODE, Some("n1")),
+                    (IMAGE_DECODE_REDUCED_CODE, Some("n2")),
+                ],
+            ),
+        ] {
+            let (result, diagnostics) = render(&assets, (32, 8), |b| {
+                for node_id in ["n1", "n2", "n1"] {
+                    let tile = (ImageScaleMode::Tile, scale);
+                    image_fill(b, ["asset", node_id], [32.0, 8.0], tile);
+                }
+            });
+            // One small tile is 16 px wide, whatever level it reads.
+            let out = result.unwrap();
+            let reds = [5, 13, 21, 29].map(|x| out.pixel(x, 3).unwrap().red());
+            let expected = if scale < 1.0 {
+                [0, 255, 0, 255]
+            } else {
+                [0; 4]
+            };
+            assert_eq!(reds, expected, "{served:?}");
+            assert_eq!(reported(&diagnostics), codes, "{served:?}");
+        }
     }
 }
 
@@ -219,9 +232,14 @@ fn reduced_images_are_charged_exactly_and_evicted_under_budget_pressure() {
     let budget = RequestMemoryBudget::new(64 * 1024 * 1024);
     let mut backend = CpuTinySkiaBackend::new(&assets, budget.clone());
     for (hash, node_id) in [("asset-a", "n1"), ("asset-b", "n2")] {
-        backend.ensure_image_decoded(hash, node_id).unwrap();
+        let variant = ImageVariant {
+            level: 1,
+            ..ImageVariant::full(hash)
+        };
+        let decoded = backend.ensure_image_decoded(&variant, [4096, 2296], node_id);
+        assert!(decoded.unwrap());
         assert_eq!(backend.decoded_images.len(), 1);
-        let cached = &backend.decoded_images[hash];
+        let cached = &backend.decoded_images[&variant];
         assert_eq!(
             (cached.pixmap.width(), cached.pixmap.height()),
             (4096, 2296)
@@ -230,7 +248,6 @@ fn reduced_images_are_charged_exactly_and_evicted_under_budget_pressure() {
         assert_eq!(backend.decoded_images_total_bytes, 4096 * 2296 * 4);
         assert_eq!(budget.current_bytes(), 4096 * 2296 * 4);
     }
-    assert_eq!(backend.diagnostics.len(), 2);
     drop(backend);
     assert_eq!(budget.current_bytes(), 0);
 }
@@ -247,10 +264,14 @@ fn png_with_an_oversized_native_format_renders_at_full_size() {
         served: Served::InMemory,
     };
     let mut backend = CpuTinySkiaBackend::new(&assets, RequestMemoryBudget::default());
-    backend.ensure_image_decoded("asset", "n1").unwrap();
-    let cached = &backend.decoded_images["asset"];
-    let size = (cached.pixmap.width(), cached.pixmap.height());
-    assert_eq!((size, cached.reduction), ((SIDE, SIDE), None));
+    let variant = ImageVariant::full("asset");
+    let decoded = backend.ensure_image_decoded(&variant, [SIDE; 2], "n1");
+    assert!(decoded.unwrap());
+    let cached = &backend.decoded_images[&variant];
+    assert_eq!(
+        (cached.pixmap.width(), cached.pixmap.height()),
+        (SIDE, SIDE)
+    );
     drop(backend);
 
     let (result, diagnostics) = render(&assets, (4, 4), |b| {
@@ -359,20 +380,6 @@ fn lazy_images_that_cannot_be_reduced_keep_the_encoded_cap() {
             ..
         })
     ));
-}
-
-#[test]
-fn only_reduced_images_change_the_tile_scale() {
-    let reduction = Some(ImageReduction {
-        source: (4, 4),
-        reduced: (2, 2),
-        factor: 2,
-    });
-    assert_eq!(tile_scaling_factor(0.5, None), 0.5);
-    assert_eq!(tile_scaling_factor(0.5, reduction), 1.0);
-    for invalid in [f32::NAN, f32::INFINITY, 0.0, -1.0] {
-        assert_eq!(tile_scaling_factor(invalid, reduction), 2.0);
-    }
 }
 
 const RED: [u8; 4] = [255, 0, 0, 255];

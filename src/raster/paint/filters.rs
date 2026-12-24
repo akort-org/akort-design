@@ -1,10 +1,10 @@
 use std::collections::VecDeque;
 
-use tiny_skia::{ColorU8, Mask, Pixmap, PremultipliedColorU8};
+use tiny_skia::{Mask, Pixmap, PremultipliedColorU8};
 
 use crate::error::DesignResult;
 use crate::ir::{BlendMode, ImageFilters};
-use crate::raster::{MemoryReservation, RequestMemoryBudget, alloc_budgeted_pixmap};
+use crate::raster::RequestMemoryBudget;
 
 pub fn composite_custom_blend(
     dst: &mut Pixmap,
@@ -222,73 +222,65 @@ pub fn dilate_or_erode_alpha(
     Ok(())
 }
 
-pub(super) fn image_filters_are_identity(filters: ImageFilters) -> bool {
-    filters.exposure == 0.0
-        && filters.contrast == 0.0
-        && filters.saturation == 0.0
-        && filters.temperature == 0.0
-        && filters.tint == 0.0
-        && filters.highlights == 0.0
-        && filters.shadows == 0.0
+/// The settings of image filters that change something, as part of a cache key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct FilterKey([u32; 7]);
+
+impl FilterKey {
+    /// `None` for filters that leave every texel as it is.
+    pub(crate) fn new(filters: ImageFilters) -> Option<Self> {
+        let values = [
+            filters.exposure,
+            filters.contrast,
+            filters.saturation,
+            filters.temperature,
+            filters.tint,
+            filters.highlights,
+            filters.shadows,
+        ];
+        let changes = values.iter().any(|&value| value != 0.0);
+        changes.then(|| Self(values.map(f32::to_bits)))
+    }
 }
 
-pub fn apply_image_filters(
-    src: &Pixmap,
-    filters: ImageFilters,
-    budget: &RequestMemoryBudget,
-) -> DesignResult<(Pixmap, MemoryReservation)> {
-    let (mut out, res) = alloc_budgeted_pixmap(budget, src.width(), src.height())?;
-    let exposure_mul = 2.0_f32.powf(filters.exposure.clamp(-4.0, 4.0));
-    let contrast_mul = (1.0 + filters.contrast.clamp(-1.0, 1.0)).max(0.0);
-    let sat_mul = (1.0 + filters.saturation.clamp(-1.0, 1.0)).max(0.0);
-    let temp = filters.temperature.clamp(-1.0, 1.0) * 0.15;
-    let tint = filters.tint.clamp(-1.0, 1.0) * 0.15;
-    let highlights = filters.highlights.clamp(-1.0, 1.0) * 0.25;
-    let shadows = filters.shadows.clamp(-1.0, 1.0) * 0.25;
+/// Applies filters to straight texels; clear ones stay as they are.
+pub(crate) fn filter_texels(texels: &mut [[u8; 4]], filters: FilterKey) {
+    let [
+        exposure,
+        contrast,
+        saturation,
+        temperature,
+        tint,
+        highlights,
+        shadows,
+    ] = filters.0.map(f32::from_bits);
+    let exposure_mul = 2.0_f32.powf(exposure.clamp(-4.0, 4.0));
+    let contrast_mul = (1.0 + contrast.clamp(-1.0, 1.0)).max(0.0);
+    let sat_mul = (1.0 + saturation.clamp(-1.0, 1.0)).max(0.0);
+    let temp = temperature.clamp(-1.0, 1.0) * 0.15;
+    let tint = tint.clamp(-1.0, 1.0) * 0.15;
+    let highlights = highlights.clamp(-1.0, 1.0) * 0.25;
+    let shadows = shadows.clamp(-1.0, 1.0) * 0.25;
 
-    for (dst_px, src_px) in out.pixels_mut().iter_mut().zip(src.pixels().iter()) {
-        if src_px.alpha() == 0 {
-            *dst_px = PremultipliedColorU8::TRANSPARENT;
+    for [red, green, blue, alpha] in texels {
+        if *alpha == 0 {
             continue;
         }
-        let d = src_px.demultiply();
-        let mut r = f32::from(d.red()) / 255.0;
-        let mut g = f32::from(d.green()) / 255.0;
-        let mut b = f32::from(d.blue()) / 255.0;
-
-        r *= exposure_mul;
-        g *= exposure_mul;
-        b *= exposure_mul;
-
-        r = (r - 0.5) * contrast_mul + 0.5;
-        g = (g - 0.5) * contrast_mul + 0.5;
-        b = (b - 0.5) * contrast_mul + 0.5;
-
+        let exposed = |channel: u8| f32::from(channel) / 255.0 * exposure_mul;
+        let contrasted = |channel: u8| (exposed(channel) - 0.5) * contrast_mul + 0.5;
+        let [r, g, b] = [*red, *green, *blue].map(contrasted);
         let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-        r = luma + (r - luma) * sat_mul;
-        g = luma + (g - luma) * sat_mul;
-        b = luma + (b - luma) * sat_mul;
-
-        r += temp;
-        b -= temp;
-        g += tint;
-
-        if luma > 0.5 {
-            let w = (luma - 0.5) * 2.0;
-            r += highlights * w;
-            g += highlights * w;
-            b += highlights * w;
+        let light = if luma > 0.5 {
+            highlights * ((luma - 0.5) * 2.0)
         } else {
-            let w = (0.5 - luma) * 2.0;
-            r += shadows * w;
-            g += shadows * w;
-            b += shadows * w;
-        }
-
-        let nr = (r.clamp(0.0, 1.0) * 255.0).round() as u8;
-        let ng = (g.clamp(0.0, 1.0) * 255.0).round() as u8;
-        let nb = (b.clamp(0.0, 1.0) * 255.0).round() as u8;
-        *dst_px = ColorU8::from_rgba(nr, ng, nb, d.alpha()).premultiply();
+            shadows * ((0.5 - luma) * 2.0)
+        };
+        let finished = |value: f32, shift: f32| {
+            let value = luma + (value - luma) * sat_mul + shift + light;
+            (value.clamp(0.0, 1.0) * 255.0).round() as u8
+        };
+        *red = finished(r, temp);
+        *green = finished(g, tint);
+        *blue = finished(b, -temp);
     }
-    Ok((out, res))
 }

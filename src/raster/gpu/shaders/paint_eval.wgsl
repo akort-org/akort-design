@@ -8,8 +8,10 @@ struct PaintUniform {
     paint_params: vec4<f32>,
     kind_params: vec4<u32>,
     size_params: vec4<f32>,
-    filters0: vec4<f32>,
-    filters1: vec4<f32>,
+    image_x: vec4<u32>,
+    image_y: vec4<u32>,
+    image_from: vec4<i32>,
+    image_to: vec4<i32>,
 }
 
 const PAINT_KIND_SOLID: u32 = 0u;
@@ -21,9 +23,10 @@ const PAINT_KIND_IMAGE: u32 = 5u;
 
 const PAINT_FLAG_NEAREST: u32 = 4u;
 const PAINT_FLAG_REPEAT: u32 = 8u;
-const PAINT_FLAG_IMAGE_FILTERS: u32 = 16u;
-const PAINT_FLAG_MINIFIED: u32 = 64u;
+const PAINT_FLAG_UPRIGHT: u32 = 16u;
+const PAINT_FLAG_TEXELS: u32 = 64u;
 const PAINT_FLAG_HALF_FLOAT: u32 = 256u;
+const PAINT_FLAG_EMPTY_OUTSIDE: u32 = 512u;
 
 const TEXEL_TO_STEPS: f32 = 256.0;
 const STEP_TO_TEXELS: f32 = 0.00390625;
@@ -40,7 +43,7 @@ const WINDING_RADIX: f32 = 1024.0;
 @group(0) @binding(2) var noise_tile: texture_2d<u32>;
 
 @group(1) @binding(0) var img_tex: texture_2d<f32>;
-// Declared for the frozen layout only: images use textureLoad for CPU-exact weights and filters.
+// Declared for the frozen layout only: images use textureLoad for CPU-exact weights.
 @group(1) @binding(1) var img_sampler: sampler;
 @group(1) @binding(2) var cov_tex: texture_2d<f32>;
 @group(1) @binding(3) var winding_msaa: texture_multisampled_2d<f32>;
@@ -55,7 +58,7 @@ fn has_flag(flag: u32) -> bool {
     return (u.kind_params.w & flag) != 0u;
 }
 
-// All samples of a pixel evaluate an image at its center.
+// Inline images, icons and layers are evaluated once per pixel, at its center.
 fn pixel_center(pos: vec2<f32>) -> vec2<f32> {
     return floor(pos) + vec2<f32>(0.5);
 }
@@ -217,85 +220,35 @@ fn gradient_paint(pos: vec2<f32>, point: vec2<f32>) -> vec4<u32> {
     return store(abs(color + vec4<f32>(noise.offset)));
 }
 
-fn quantize_unorm8(v: vec3<f32>) -> vec3<f32> {
-    return floor(clamp(v, vec3<f32>(0.0), vec3<f32>(1.0)) * 255.0 + vec3<f32>(0.5)) / 255.0;
-}
-
-// `filters.rs::apply_image_filters` for one premultiplied texel, including its 8-bit rounding.
-fn apply_image_filters(texel: vec4<f32>) -> vec4<f32> {
-    if (texel.a <= 0.0) {
-        return vec4<f32>(0.0);
-    }
-    let lo = vec4<f32>(-1.0);
-    let hi = vec4<f32>(1.0);
-    let f0 = clamp(u.filters0, vec4<f32>(-4.0, lo.xyz), vec4<f32>(4.0, hi.xyz));
-    let f1 = clamp(u.filters1, lo, hi);
-    let temperature = f0.w * 0.15;
-    let tint = f1.x * 0.15;
-
-    var c = quantize_unorm8(texel.rgb / texel.a) * exp2(f0.x);
-    c = (c - vec3<f32>(0.5)) * (1.0 + f0.y) + vec3<f32>(0.5);
-    let luma = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
-    c = vec3<f32>(luma) + (c - vec3<f32>(luma)) * (1.0 + f0.z);
-    c = c + vec3<f32>(temperature, tint, -temperature);
-    if (luma > 0.5) {
-        c = c + vec3<f32>(f1.y * 0.25 * (luma - 0.5) * 2.0);
-    } else {
-        c = c + vec3<f32>(f1.z * 0.25 * (0.5 - luma) * 2.0);
-    }
-    return vec4<f32>(quantize_unorm8(quantize_unorm8(c) * texel.a), texel.a);
-}
-
-fn load_image_texel(coord: vec2<i32>, size: vec2<i32>, wrap: bool) -> vec4<f32> {
-    let clamped = clamp(coord, vec2<i32>(0), size - vec2<i32>(1));
-    let wrapped = ((coord % size) + size) % size;
-    let texel = textureLoad(img_tex, select(clamped, wrapped, wrap), 0);
-    if (has_flag(PAINT_FLAG_IMAGE_FILTERS)) {
-        return apply_image_filters(texel);
-    }
-    return texel;
+fn load_image_texel(coord: vec2<i32>, size: vec2<i32>) -> vec4<f32> {
+    return textureLoad(img_tex, clamp(coord, vec2<i32>(0), size - vec2<i32>(1)), 0);
 }
 
 fn image_size() -> vec2<f32> {
     return max(u.size_params.xy, vec2<f32>(1.0));
 }
 
-// Unit image UV -> texels with Pad or Repeat.
+// Unit image UV -> texels.
 fn image_position(uv: vec2<f32>) -> vec2<f32> {
     let size = image_size();
-    let tiled = select(uv, uv - floor(uv), has_flag(PAINT_FLAG_REPEAT));
     // One texel of slack keeps the i32 conversion in range without changing any padded result.
-    return clamp(tiled * size, vec2<f32>(-1.0), size + vec2<f32>(1.0));
+    return clamp(uv * size, vec2<f32>(-1.0), size + vec2<f32>(1.0));
 }
 
-fn sample_image_nearest(uv: vec2<f32>) -> vec4<f32> {
-    return load_image_texel(vec2<i32>(floor(image_position(uv))), vec2<i32>(image_size()), false);
-}
-
-// Figma's reduced images: 16 nearest taps per output pixel, which is 4 per pixel of the 2x canvas.
-fn sample_image_minified(center: vec2<f32>) -> vec4<f32> {
-    let t0 = sample_image_nearest(paint_point(center + vec2<f32>(-0.125, -0.375)));
-    let t1 = sample_image_nearest(paint_point(center + vec2<f32>(0.375, -0.125)));
-    let t2 = sample_image_nearest(paint_point(center + vec2<f32>(-0.375, 0.125)));
-    let t3 = sample_image_nearest(paint_point(center + vec2<f32>(0.125, 0.375)));
-    return (t0 + t1 + t2 + t3) * 0.25;
-}
-
-// tiny-skia nearest/bilinear sampling with Pad or Repeat; filters run before interpolation.
+// tiny-skia nearest/bilinear sampling with Pad, for layers, icons and inline images.
 fn sample_image(uv: vec2<f32>) -> vec4<f32> {
-    if (has_flag(PAINT_FLAG_NEAREST)) {
-        return sample_image_nearest(uv);
-    }
     let dims = vec2<i32>(image_size());
-    let wrap = has_flag(PAINT_FLAG_REPEAT);
     let xy = image_position(uv);
+    if (has_flag(PAINT_FLAG_NEAREST)) {
+        return load_image_texel(vec2<i32>(floor(xy)), dims);
+    }
     let base = floor(xy - vec2<f32>(0.5));
     let w = xy - vec2<f32>(0.5) - base;
     let ij = vec2<i32>(base);
-    let t00 = load_image_texel(ij, dims, wrap);
-    let t10 = load_image_texel(ij + vec2<i32>(1, 0), dims, wrap);
-    let t01 = load_image_texel(ij + vec2<i32>(0, 1), dims, wrap);
-    let t11 = load_image_texel(ij + vec2<i32>(1, 1), dims, wrap);
+    let t00 = load_image_texel(ij, dims);
+    let t10 = load_image_texel(ij + vec2<i32>(1, 0), dims);
+    let t01 = load_image_texel(ij + vec2<i32>(0, 1), dims);
+    let t11 = load_image_texel(ij + vec2<i32>(1, 1), dims);
     return mix(mix(t00, t10, w.x), mix(t01, t11, w.x), w.y);
 }
 
@@ -307,11 +260,73 @@ fn solid_paint() -> vec4<f32> {
     return premultiply(vec4<f32>(u.color.rgb, u.color.a * paint_opacity()));
 }
 
-fn image_paint(center: vec2<f32>) -> vec4<f32> {
-    if (has_flag(PAINT_FLAG_MINIFIED)) {
-        return sample_image_minified(center) * paint_opacity();
+// Low and high half of a 64-bit product.
+fn mul_wide(a: u32, b: u32) -> vec2<u32> {
+    let al = a & 0xffffu;
+    let ah = a >> 16u;
+    let bl = b & 0xffffu;
+    let bh = b >> 16u;
+    let low = al * bl;
+    let across = ah * bl + (low >> 16u);
+    let middle = al * bh + (across & 0xffffu);
+    return vec2<u32>((middle << 16u) | (low & 0xffffu), ah * bh + (across >> 16u) + (middle >> 16u));
+}
+
+// `AxisMap::texel`: the texel at a place in 1/256 of a texel of the target, and 1 if it lies on the image.
+fn upright_texel(map: vec4<u32>, place: i32, axis: u32, size: u32) -> vec2<u32> {
+    let distance = place - u.image_from[axis];
+    let is_before = distance < u.image_from[axis + 2u];
+    if (!has_flag(PAINT_FLAG_REPEAT) && (is_before || distance >= u.image_to[axis])) {
+        let is_low = is_before != (u.image_to[axis + 2u] != 0);
+        return vec2<u32>(select(size - 1u, 0u, is_low), 0u);
     }
-    return sample_image(paint_point(center)) * paint_opacity();
+    let steps = bitcast<u32>(distance);
+    let moved = mul_wide(map.x, steps);
+    // The high half of a negative distance is all ones.
+    let moved_high = moved.y + map.y * steps - select(0u, map.x, distance < 0);
+    let low = moved.x + map.z;
+    let high = moved_high + map.w + select(0u, 1u, low < moved.x);
+    let carried = mul_wide(low, size).y;
+    let texel = mul_wide(high, size);
+    return vec2<u32>(texel.y + select(0u, 1u, texel.x + carried < carried), 1u);
+}
+
+// `turned_texel` in raster/exact/image_levels/space.rs.
+fn turned_texel(place: f32, size: f32) -> vec2<u32> {
+    let repeats = has_flag(PAINT_FLAG_REPEAT);
+    let is_inside = repeats || (place >= 0.0 && place < 1.0);
+    let wrapped = select(place, place - floor(place), repeats);
+    let texel = clamp(wrapped * size, 0.0, size - 1.0);
+    return vec2<u32>(u32(texel), select(0u, 1u, is_inside));
+}
+
+// S12: the premultiplied texel under sample `s`, times the opacity of the paint.
+fn texel_paint(pos: vec2<f32>, s: u32) -> vec4<f32> {
+    let point = floor(pos) + sample_offset(s);
+    let size = image_size();
+    var x = vec2<u32>(0u);
+    var y = vec2<u32>(0u);
+    if (has_flag(PAINT_FLAG_UPRIGHT)) {
+        let place = vec2<i32>(point * TEXEL_TO_STEPS);
+        x = upright_texel(u.image_x, place.x, 0u, u32(size.x));
+        y = upright_texel(u.image_y, place.y, 1u, u32(size.y));
+    } else {
+        let place = paint_point(point);
+        x = turned_texel(place.x, size.x);
+        y = turned_texel(place.y, size.y);
+    }
+    if (has_flag(PAINT_FLAG_EMPTY_OUTSIDE) && x.y * y.y == 0u) {
+        return vec4<f32>(0.0);
+    }
+    let bytes = round(textureLoad(img_tex, vec2<i32>(vec2<u32>(x.x, y.x)), 0) * 255.0);
+    return bytes * BYTE_TO_UNIT * paint_opacity();
+}
+
+fn image_paint(pos: vec2<f32>, s: u32) -> vec4<f32> {
+    if (has_flag(PAINT_FLAG_TEXELS)) {
+        return texel_paint(pos, s);
+    }
+    return sample_image(paint_point(pixel_center(pos))) * paint_opacity();
 }
 
 // The paint of sample `s` of the fragment at `pos`.
@@ -321,7 +336,7 @@ fn eval_paint(pos: vec2<f32>, s: u32) -> vec4<f32> {
             return solid_paint();
         }
         case PAINT_KIND_IMAGE: {
-            return image_paint(pixel_center(pos));
+            return image_paint(pos, s);
         }
         default: {
             return target_color(gradient_paint(pos, floor(pos) + sample_offset(s)));

@@ -207,6 +207,8 @@ pub struct GpuPipelines {
 
     /// Direct covers take only solids and images whose stored alpha is 0 or 255 everywhere; stencil covers reset the stencil under the quad.
     pub cover_direct_stencil_4x: ClipPair<wgpu::RenderPipeline>,
+    /// Images that are read per sample.
+    pub cover_direct_texels_stencil_4x: ClipPair<wgpu::RenderPipeline>,
     pub cover_direct_hw_4x: ClipPair<wgpu::RenderPipeline>,
     /// Blend covers read the backdrop and replace it.
     pub cover_blend_stencil_4x: ClipPair<wgpu::RenderPipeline>,
@@ -405,6 +407,13 @@ impl GpuPipelines {
                 "cover_direct_stencil_4x",
                 &paint,
                 "fs_paint_direct",
+                src_over,
+                &covered,
+            ),
+            cover_direct_texels_stencil_4x: cover(
+                "cover_direct_texels_stencil_4x",
+                &paint,
+                "fs_paint_direct_texels",
                 src_over,
                 &covered,
             ),

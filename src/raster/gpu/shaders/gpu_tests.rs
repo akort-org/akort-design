@@ -15,7 +15,7 @@ use super::super::pipelines::{
 use super::super::readback::{gpu_or_skip, readback_texture_rgba_blocking};
 use super::*;
 use crate::error::DesignResult;
-use crate::ir::{BlendMode, ImageFilters};
+use crate::ir::BlendMode;
 use crate::limits::RequestMemoryBudget;
 use crate::raster::exact::gradient::GradientTable;
 use crate::raster::exact::paint_space::PaintSpace;
@@ -65,7 +65,7 @@ fn paints() -> [PaintUniform; 6] {
         flags,
         image_size: [1.0; 2],
         viewport_size: [SIZE as f32; 2],
-        filters: ImageFilters::default(),
+        image_axes: Default::default(),
     };
     let multiply = blend_mode_id(BlendMode::Multiply) << PAINT_BLEND_SHIFT;
     [
@@ -604,12 +604,13 @@ fn wgsl_struct_offsets_and_strides_match_the_packed_bytes() {
     let uniform = |bytes: &[u8]| buffer(&ctx, BufferUsages::UNIFORM, bytes);
     let storage = |bytes: &[u8]| buffer(&ctx, BufferUsages::STORAGE, bytes);
 
-    assert_eq!(PaintUniform::SIZE, 128);
+    assert_eq!(PaintUniform::SIZE, 160);
     let paint = pattern(PaintUniform::SIZE, 1);
     let table = pattern(GradientTable::STORAGE_BYTES, 1000);
     let (paint_buffer, table_buffer) = (uniform(&paint), storage(&table));
     let paint_fields = "u.color; u.paint_ts_row0; u.paint_ts_row1; \
-         u.paint_params; u.kind_params; u.size_params; u.filters0; u.filters1";
+         u.paint_params; u.kind_params; u.size_params; \
+         u.image_x; u.image_y; u.image_from; u.image_to";
     let table_fields = "vec4<u32>(gradient_table[0], gradient_table[1]); \
          vec4<u32>(gradient_table[1022], gradient_table[1023])";
     let bytes = probe_abi(&ctx, STENCIL_WGSL, paint_fields, &[&paint_buffer]);

@@ -5,7 +5,8 @@ use akort_design::raster::display_list::{
     BooleanExpr, DisplayList, DisplayListBuilder, InlineImage, PaintCmd, PathFillRule, PathId,
     ResolvedPaint,
 };
-use akort_design::raster::exact::{SAMPLE_OFFSETS_SIXTEENTHS, over, store};
+use akort_design::raster::exact::image_levels::stored;
+use akort_design::raster::exact::{over, store};
 use akort_design::raster::gpu::ForcedSlices;
 use tiny_skia::{PathBuilder, Rect};
 
@@ -284,24 +285,10 @@ fn striped([x, _]: [u32; 2]) -> [u8; 4] {
     source(STRIPES[index.count()], 1.0)
 }
 
-/// What the shader makes of an image: four texels around the middle of a canvas texel, averaged and stored.
-fn averaged(sprite: Sprite, view: View, at: [u32; 2], shift: u32, opacity: f32) -> [u8; 4] {
-    let texel = match view.canvas {
-        Canvas::Double => UNITS / 2,
-        Canvas::Single => UNITS,
-    };
-    let taps = SAMPLE_OFFSETS_SIXTEENTHS.map(|[dx, dy]| {
-        let tap = |axis: usize, sixteenths: u8| {
-            let at = at[axis] / texel * texel + u32::from(sixteenths) * texel / 16;
-            let shift = if axis == 0 { shift } else { 0 };
-            (at.saturating_sub(shift) / UNITS / ZOOM).min(SPRITE_SIDE - 1)
-        };
-        sprite.premultiplied([tap(0, dx), tap(1, dy)])
-    });
-    std::array::from_fn(|c| {
-        let [t0, t1, t2, t3] = taps.map(|texel| f32::from(texel[c]) / 255.0);
-        store((t0 + t1 + t2 + t3) * 0.25 * opacity)
-    })
+/// The one texel under a sample, times the opacity and stored.
+fn texel(sprite: Sprite, at: [u32; 2], shift: u32, opacity: f32) -> [u8; 4] {
+    let [x, y] = [at[0] - shift, at[1]].map(|v| (v / UNITS / ZOOM).min(SPRITE_SIDE - 1));
+    stored(sprite.premultiplied([x, y]), opacity)
 }
 
 #[test]
@@ -309,7 +296,7 @@ fn images_blend_exactly_whatever_their_alpha() {
     let Some(mut gpu) = Gpu::open("images_blend_exactly_whatever_their_alpha") else {
         return;
     };
-    // Half a canvas texel, so that some fragments average two texels of the image.
+    // Half a canvas texel, so that the samples of some fragments read two texels of the image.
     for shift in [0, UNITS / 4] {
         for (sprite, opacity) in Sprite::ALL
             .into_iter()
@@ -381,7 +368,7 @@ fn images_blend_exactly_whatever_their_alpha() {
                     if at[0] < shift {
                         return below;
                     }
-                    over(averaged(sprite, view, at, shift, opacity), below)
+                    over(texel(sprite, at, shift, opacity), below)
                 });
                 let what = format!("{sprite:?} as {way} at {opacity}, shift {shift}, {in_layer}");
                 assert_whole_and_sliced(&mut gpu, &what, &dl, view, &expected);

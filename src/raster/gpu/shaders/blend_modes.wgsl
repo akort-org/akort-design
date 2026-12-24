@@ -130,7 +130,8 @@ fn blend_term(mode: u32, s: vec3<f32>, d: vec3<f32>, sa: f32, da: f32) -> vec3<f
             return unfused3(s * d);
         }
         case BLEND_LINEAR_BURN: {
-            return max((sd + ds) - vec3<f32>(both), vec3<f32>(0.0));
+            // Below 0 where the mix of both sides is not: only the store ends the sum at 0.
+            return (sd + ds) - vec3<f32>(both);
         }
         case BLEND_COLOR_BURN: {
             return vec3<f32>(

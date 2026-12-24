@@ -35,7 +35,8 @@ fn separable(mode: BlendMode, cb: f64, cs: f64) -> Option<f64> {
     Some(match mode {
         BlendMode::Darken => cb.min(cs),
         BlendMode::Multiply => cb * cs,
-        BlendMode::LinearBurn => (cb + cs - 1.0).max(0.0),
+        // Not W3C's: the sum with both sides is clamped, not this term.
+        BlendMode::LinearBurn => cb + cs - 1.0,
         BlendMode::ColorBurn if cb >= 1.0 => 1.0,
         BlendMode::ColorBurn if cs <= 0.0 => 0.0,
         BlendMode::ColorBurn => 1.0 - ((1.0 - cb) / cs).min(1.0),
@@ -281,6 +282,34 @@ fn layers_give_the_bytes_of_figma_in_both_roundings() {
             }
         }
     }
+}
+
+/// Cells of the oracle's frame BL1 where the sum of a faint Linear burn falls below 0: colour, ground and what both exports show.
+#[test]
+fn a_faint_linear_burn_is_clamped_once() {
+    const DARK: [u8; 4] = [36, 48, 64, 255];
+    const RED: [u8; 4] = [255, 64, 32, 255];
+    const GREEN: [u8; 4] = [32, 192, 64, 255];
+    // Two solids that overlap in a group: the lower alone, both, and the upper alone at half strength.
+    const BOTH: [u8; 4] = [176, 181, 106, 255];
+    const UPPER: [u8; 4] = [127, 102, 0, 127];
+    for (layer, opacity, ground, expected) in [
+        (LAYER, 0.4, DARK, [0, 9, 46, 255]),
+        (LAYER, 0.6, RED, [160, 6, 6, 255]),
+        (LAYER, 0.6, GREEN, [0, 134, 38, 255]),
+        (BOTH, 0.6, RED, [208, 20, 0, 255]),
+        (BOTH, 0.6, GREEN, [0, 148, 0, 255]),
+        (UPPER, 0.6, GREEN, [32, 177, 0, 255]),
+    ] {
+        for rounding in [FigmaRounding::Plugin, FigmaRounding::Export] {
+            let found = blend_layer(BlendMode::LinearBurn, layer, opacity, ground, rounding);
+            assert_eq!(found, expected, "{layer:?} at {opacity} over {ground:?}");
+        }
+    }
+    // A fill of 50 %, whose source is stored.
+    let faint = LAYER.map(|v| store(f32::from(v) / 255.0 * 0.5));
+    let found = blend(BlendMode::LinearBurn, faint, DARK);
+    assert_eq!(found, [0, 0, 42, 255]);
 }
 
 /// Two solids in a frame of the mode Normal: colour and percent of both, the frame's opacity, and what both exports show.

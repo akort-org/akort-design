@@ -2,7 +2,7 @@
 //!
 //! Figma lets the card blend Normal, Screen, Linear dodge and Exclusion, on the stored source. A shader
 //! computes the other modes in f32, with one store. Measured on Figma's exports of 34 layers, at
-//! opacities of 100 % and 40 %; nothing is known of Linear dodge over a translucent backdrop.
+//! opacities of 100 % and 40 %; nothing is known of Linear dodge and Linear burn over a translucent backdrop.
 
 use super::FigmaRounding;
 use super::store::{over, saturate, store};
@@ -91,7 +91,8 @@ fn blend_term(mode: BlendMode, s: Rgb, d: Rgb, sa: f32, da: f32) -> Rgb {
         | BlendMode::Exclusion => sd,
         BlendMode::Darken => channels(|c| sd[c].min(ds[c])),
         BlendMode::Multiply => channels(|c| s[c] * d[c]),
-        BlendMode::LinearBurn => channels(|c| ((sd[c] + ds[c]) - both).max(0.0)),
+        // Below 0 where the mix of both sides is not: only the store ends the sum at 0.
+        BlendMode::LinearBurn => channels(|c| (sd[c] + ds[c]) - both),
         BlendMode::ColorBurn => channels(|c| color_burn(s[c], d[c], sa, da)),
         BlendMode::Lighten => channels(|c| sd[c].max(ds[c])),
         BlendMode::ColorDodge => channels(|c| color_dodge(s[c], d[c], sa, da)),

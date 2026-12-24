@@ -353,6 +353,13 @@ pub(super) fn settle_stroked_shadows(
         let Some(shadow) = node.effects.get(effect).and_then(ShadowShape::of) else {
             continue;
         };
+        if let Some((source, spread)) =
+            stroked_closed_form(ctx, node, caster, (size, transform), shadow)?
+        {
+            ctx.builder
+                .set_drop_shadow(command, source, spread, false)?;
+            continue;
+        }
         let spread = painted_spread(node, shadow.spread);
         let has_spread = spread.is_finite() && spread != 0.0;
         let grown = if has_spread {
@@ -381,6 +388,50 @@ pub(super) fn settle_stroked_shadows(
         }
     }
     Ok(())
+}
+
+/// The closed form of a filled rectangle that solid strokes make larger, and its spread.
+fn stroked_closed_form(
+    ctx: &mut RecordContext<'_>,
+    node: &NodeRecord,
+    caster: PaintedCaster,
+    ([w, h], transform): ([f32; 2], Transform2D),
+    shadow: ShadowShape,
+) -> DesignResult<Option<(EffectSource, f32)>> {
+    let PaintedCaster::ShapeAndStrokes(StrokeReach { out, .. }) = caster else {
+        return Ok(None);
+    };
+    if !has_plain_strokes(node) {
+        return Ok(None);
+    }
+    let radius = |r: f32| if r > 1e-4 { r + out } else { 0.0 };
+    let radii = node.corner_radii;
+    let grown = NodeRecord {
+        strokes: Vec::new(),
+        corner_radii: CornerRadii {
+            top_left: radius(radii.top_left),
+            top_right: radius(radii.top_right),
+            bottom_right: radius(radii.bottom_right),
+            bottom_left: radius(radii.bottom_left),
+        },
+        ..node.clone()
+    };
+    let size = [w + 2.0 * out, h + 2.0 * out];
+    let form = closed_form_rect(&grown, size, transform, Content::NoneShown, shadow);
+    let Some(form) = form else {
+        return Ok(None);
+    };
+    let Some(path) = grown_outline(ctx, node, [w, h], out)? else {
+        return Ok(None);
+    };
+    let source = EffectSource::RoundRect {
+        path,
+        rect: form.rect.map(|edge| edge - out),
+        radius: form.radius,
+        fill_rule: PathFillRule::NonZero,
+        transform,
+    };
+    Ok(Some((source, form.spread)))
 }
 
 /// Whether one weight holds for a whole solid stroke.

@@ -364,7 +364,7 @@ fn smooth_corners_do_not_unless_they_have_no_room() {
 }
 
 #[test]
-fn a_stroke_that_leaves_the_fill_does_not() {
+fn a_stroke_that_leaves_the_fill_takes_it_for_the_drop_shadow_alone() {
     for align in [StrokeAlign::Center, StrokeAlign::Outside] {
         let mut rect = shadowed(NodeKind::Rectangle, &[]);
         rect.strokes = vec![stroke(align)];
@@ -372,7 +372,13 @@ fn a_stroke_that_leaves_the_fill_does_not() {
         (frame.strokes, frame.clips_content) = (rect.strokes.clone(), true);
         for mut root in [rect, frame] {
             let inside = child([1.0, 2.0, 10.0, 12.0]);
-            assert_raster(vec![root.clone(), inside.clone()], SPREAD);
+            let list = record(vec![root.clone(), inside.clone()]);
+            assert!(
+                matches!(forms(&list)[..], [Some(_), None]),
+                "{:?}",
+                forms(&list)
+            );
+            assert_eq!(gaussians(&list), 1);
             root.strokes[0].paint.visible = false;
             assert_closed(vec![root, inside], SPREAD, 0.0);
         }
@@ -772,19 +778,31 @@ fn stroked(align: StrokeAlign, is_filled: bool, spread: f32) -> NodeRecord {
     root
 }
 
-/// The boxes measured on Figma's `SH7` cells `stroke-mid-s8` and `stroke-out-s8`.
+/// The boxes measured on Figma's `SH7` cells `stroke-mid` and `stroke-out`, with spread 8 and without.
 #[test]
-fn strokes_that_leave_the_outline_grow_the_shadow_with_the_spread() {
+fn strokes_that_leave_the_outline_grow_the_closed_form() {
     for (align, out) in [(StrokeAlign::Center, 2.0), (StrokeAlign::Outside, 4.0)] {
-        let list = record(vec![stroked(align, true, 8.0)]);
-        let boxes = [out + 8.0, out].map(|by| [-by, -by, 40.0 + by, 30.0 + by]);
-        assert_eq!(cast_and_own_boxes(&list), boxes, "{align:?}");
-        let list = record(vec![stroked(align, true, 0.0)]);
-        assert!(matches!(sources(&list)[0].0, EffectSource::Boolean(_)));
-        assert_eq!(gaussians(&list), 0);
+        for spread in [0.0, 8.0] {
+            let list = record(vec![stroked(align, true, spread)]);
+            let by = out + spread;
+            let rect = [-by, -by, 40.0 + by, 30.0 + by];
+            assert_eq!(forms(&list), [Some((rect, 0.0))], "{align:?}");
+            assert_eq!(gaussians(&list), 0);
+        }
     }
     let inside = record(vec![stroked(StrokeAlign::Inside, true, 8.0)]);
     assert!(forms(&inside)[0].is_some());
+}
+
+/// Four different corners have no closed form, so outlines of their own cast and hide the shadow.
+#[test]
+fn strokes_grow_the_outline_that_casts_on_the_raster_path() {
+    let mut root = stroked(StrokeAlign::Center, true, 8.0);
+    root.corner_radii.top_left = 5.0;
+    let list = record(vec![root]);
+    let boxes = [10.0, 2.0].map(|by| [-by, -by, 40.0 + by, 30.0 + by]);
+    assert_eq!(cast_and_own_boxes(&list), boxes);
+    assert_eq!(gaussians(&list), 0);
 }
 
 #[test]

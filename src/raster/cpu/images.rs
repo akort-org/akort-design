@@ -410,7 +410,7 @@ impl CpuTinySkiaBackend<'_> {
         let mut placed = None;
         if let Some(image) = &image_paint {
             let node_to_canvas = transform2d_to_affine(skia_to_transform2d(geom.transform));
-            placed = self.place_image(image, node_to_canvas, geom.node_size)?;
+            placed = self.place_image(image, node_to_canvas, geom.node_size, geom.origin)?;
         }
         if let Some(PlacedImage { variant, space }) = &placed
             && !self.ensure_image_decoded(variant, space.size, node_id)?

@@ -32,6 +32,7 @@ use crate::raster::display_list::{
     ExpandedStroke, PathData, PathFillRule, StrokeAlignClip, StrokeSpec,
     expand_stroke_path_for_scale,
 };
+use crate::raster::exact::image_levels::ImageSampling;
 use crate::traits::AssetLookup;
 
 mod backdrop;
@@ -338,6 +339,7 @@ pub struct GpuReplaySession<'a> {
     /// Bytes above which idle textures leave the pool before it gets a new one.
     pub(super) pool_limit: u64,
     pub(super) rounding: FigmaRounding,
+    pub(super) sampling: ImageSampling,
     /// Any allocating method may submit and replace it, so never cache it across calls.
     pub encoder: FrameEncoder,
     pub target_stack: Vec<TargetFrame>,
@@ -371,6 +373,7 @@ impl<'a> GpuReplaySession<'a> {
             target_size: inputs.target_size,
             pool_limit: inputs.vram.limit_bytes(),
             rounding: inputs.rounding,
+            sampling: ImageSampling::Nearest,
             target_stack: Vec::new(),
             retained_buffers: Vec::new(),
             retained_host_res: Vec::new(),

@@ -42,6 +42,7 @@ mod underlay;
 mod undrawn;
 
 use blurred_group::BlurredGroup;
+pub(super) use child_boxes::is_rect;
 use child_boxes::{least_gap, shows_children};
 use clip_reach::cuts_content;
 pub(super) use closed_form::blurred_rect_outline;

@@ -64,6 +64,7 @@ fn image_paint(
         image_size: to_f32(size),
         viewport_size: to_f32(target),
         image_axes: Default::default(),
+        cubic: None,
     }
 }
 

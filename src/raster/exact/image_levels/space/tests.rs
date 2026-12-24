@@ -245,3 +245,43 @@ fn nodes_and_placements_without_area_have_no_space() {
     let space = ImageSpace::new(collapsed, [10.0; 2], image([9; 2]), ImagePlacement::Fill);
     assert_eq!(space, None);
 }
+
+#[test]
+fn a_filtered_image_blends_its_texels_and_is_empty_beside_a_crop() {
+    let sampling = (ImageSampling::Cubic { texels_per_px: 2 }, [0; 2]);
+    // Two texels over 40 canvas texels, black and white.
+    let space = |placement| {
+        let levels = image([2, 1]);
+        ImageSpace::sampled(Affine::IDENTITY, [40.0, 20.0], levels, placement, sampling).unwrap()
+    };
+    let read = |space: &ImageSpace, x: i32| {
+        let kernel = space.cubic.unwrap();
+        let texel = |x: u32, _: u32| [if x == 0 { 0 } else { 255 }; 4];
+        space.filtered(&kernel, ([x, 10], 0), texel)
+    };
+    let fill = space(ImagePlacement::Fill);
+    let across: Vec<f32> = (0..40).map(|x| read(&fill, x).unwrap()[0]).collect();
+    assert!(across.is_sorted(), "{across:?}");
+    assert_eq!((across[0], across[39]), (0.0, 1.0));
+    assert!((0.3..0.5).contains(&across[19]), "{}", across[19]);
+    // Both canvas texels of a pixel take the same mean.
+    assert!(across.as_chunks::<2>().0.iter().all(|[a, b]| a == b));
+
+    let doubled = Affine::new([2.0, 0.0, 0.0, 1.0, -0.5, 0.0]);
+    let crop = space(ImagePlacement::Crop(doubled));
+    assert_eq!(read(&crop, 4), None);
+    assert!(read(&crop, 20).is_some());
+
+    // In a layer single texels are read, and beside a crop none as well.
+    let layer = (sampling.0.in_a_layer(), [0; 2]);
+    let nearest = ImageSpace::sampled(
+        Affine::IDENTITY,
+        [40.0, 20.0],
+        image([2, 1]),
+        ImagePlacement::Crop(doubled),
+        layer,
+    );
+    let nearest = nearest.unwrap();
+    assert_eq!((nearest.cubic, nearest.level), (None, 0));
+    assert_eq!(nearest.texel([4, 10], 0), None);
+}

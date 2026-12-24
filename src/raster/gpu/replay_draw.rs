@@ -231,7 +231,9 @@ fn cover_read_cost(
     };
     let image_reads = if uniform.paint_kind == PAINT_KIND_IMAGE {
         // Four texels are the bilinear footprint.
-        let taps = if reads_texels || uniform.flags & PAINT_FLAG_NEAREST != 0 {
+        let taps = if let Some(kernel) = &uniform.cubic {
+            4 * u64::from(kernel.reach.unsigned_abs()).pow(2)
+        } else if reads_texels || uniform.flags & PAINT_FLAG_NEAREST != 0 {
             1
         } else {
             4

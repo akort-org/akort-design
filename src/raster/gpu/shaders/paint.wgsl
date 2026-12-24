@@ -27,7 +27,7 @@ fn fs_paint_direct_texels(
     @builtin(position) pos: vec4<f32>,
     @builtin(sample_index) s: u32,
 ) -> @location(0) vec4<f32> {
-    return target_color(store(texel_paint(pos.xy, s)));
+    return target_color(store(placed_image(pos.xy, s)));
 }
 
 @fragment

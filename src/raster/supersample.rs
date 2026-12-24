@@ -9,6 +9,7 @@ use crate::limits::{MAX_RENDER_EDGE, MAX_RENDER_PIXELS, RequestMemoryBudget};
 
 use super::cpu::{CpuReplayParams, CpuTinySkiaBackend};
 use super::display_list::DisplayList;
+use super::exact::image_levels::ImageSampling;
 use super::exact::pass_store_table;
 use super::halo::compute_supersample_halo_pad;
 use super::paint::fill_background;
@@ -195,6 +196,10 @@ impl<'a> Rasterizer<'a> {
 
         let mut cpu_backend = CpuTinySkiaBackend::new(self.assets, opts.budget.clone());
         cpu_backend.rounding = opts.rounding;
+        let sampling = |texels_per_px| {
+            ImageSampling::of_export(display_list.is_bicubic, opts.rounding, texels_per_px)
+        };
+        cpu_backend.sampling = sampling(2);
         let mut replay_diagnostics: Vec<CapabilityDiagnostic> = Vec::new();
         let mut fallback_diag: Option<CapabilityDiagnostic> = None;
         let mut use_1x = false;
@@ -309,6 +314,7 @@ impl<'a> Rasterizer<'a> {
         }
 
         if use_1x {
+            cpu_backend.sampling = sampling(1);
             if background.is_some() {
                 fill_background(&mut canvas, background);
             }

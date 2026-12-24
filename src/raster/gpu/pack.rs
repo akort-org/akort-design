@@ -3,7 +3,7 @@
 use crate::error::{DesignError, DesignResult};
 use crate::ir::BlendMode;
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
-use crate::raster::exact::image_levels::AxisMap;
+use crate::raster::exact::image_levels::{AxisMap, CubicKernel};
 use crate::raster::exact::paint_space::PaintSpace;
 
 const VEC4_SIZE: usize = 16;
@@ -29,6 +29,8 @@ pub const PAINT_FLAG_BLANK_BACKDROP: u32 = 128;
 pub const PAINT_FLAG_HALF_FLOAT: u32 = 256;
 /// Samples beside the image paint nothing.
 pub const PAINT_FLAG_EMPTY_OUTSIDE: u32 = 512;
+/// The image is filtered as [`CubicKernel`] says.
+pub const PAINT_FLAG_CUBIC: u32 = 1024;
 /// The colour of a [`PAINT_KIND_SOLID`] is premultiplied.
 pub const PAINT_FLAG_PREMULTIPLIED: u32 = 1 << 15;
 /// Blend mode id occupies bits 16..24 of [`PaintUniform::flags`].
@@ -254,6 +256,8 @@ pub struct PaintUniform {
     pub viewport_size: [f32; 2],
     /// Its corners count from the first texel of the target.
     pub image_axes: [AxisMap; 2],
+    /// In the place of the axes, with [`PAINT_FLAG_CUBIC`].
+    pub cubic: Option<CubicKernel>,
 }
 
 impl PaintUniform {
@@ -273,6 +277,14 @@ impl PaintUniform {
         let [image_w, image_h] = self.image_size;
         let [viewport_w, viewport_h] = self.viewport_size;
         out.write_vec4_f32([image_w, image_h, viewport_w, viewport_h])?;
+        if let Some(kernel) = &self.cubic {
+            out.write_vec4_f32([kernel.width.recip(), kernel.parameter, 0.0, 0.0])?;
+            let [reach, texels_per_px] = [kernel.reach, kernel.texels_per_px];
+            for values in [[reach, texels_per_px, 0, 0], [0; 4], [0; 4]] {
+                out.write_vec4_u32(values.map(i32::cast_unsigned))?;
+            }
+            return Ok(());
+        }
         let axes = &self.image_axes;
         for axis in axes {
             let halves = [axis.step, axis.start].map(|v| [v as u32, (v >> 32) as u32]);
@@ -496,6 +508,7 @@ mod tests {
                     is_mirrored: true,
                 },
             ],
+            cubic: None,
         };
         let bytes = packed(|out| uniform.write(out));
         assert_eq!(PaintUniform::SIZE, 160);

@@ -26,6 +26,7 @@ use crate::ir::{
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
 use crate::raster::display_list::{DisplayList, PaintCmd};
 use crate::raster::effects::layer_blur_px;
+use crate::raster::exact::image_levels::ImageSampling;
 use crate::raster::paint::background_bytes;
 use crate::raster::push_diagnostic_dedup_into;
 use crate::traits::AssetLookup;
@@ -503,6 +504,7 @@ fn replay_slice(
     let mut session = GpuReplaySession::new(inputs)?;
     session.work = work.clone();
     session.pool_limit = pool_limit;
+    session.sampling = ImageSampling::of_export(dl.is_bicubic, target.rounding, factor as u8);
     if plan.slices.len() > 1 && output.is_none() {
         *output = Some(session.acquire_1x(PoolTextureFormat::Rgba8Unorm, target.target_size)?);
     }

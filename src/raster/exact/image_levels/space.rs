@@ -7,7 +7,7 @@
 
 use kurbo::Affine;
 
-use super::ImageLevels;
+use super::{CubicKernel, ImageLevels, ImageSampling};
 use crate::raster::exact::SAMPLE_OFFSETS_SIXTEENTHS;
 use crate::raster::exact::curve::UNITS_PER_TEXEL;
 use crate::raster::exact::paint_space::{NodeBox, PaintSpace};
@@ -52,6 +52,8 @@ pub struct ImageSpace {
     pub repeats: bool,
     /// Whether samples beside the image paint nothing instead of the nearest texel.
     pub is_empty_outside: bool,
+    /// Filters the image instead of reading single texels; its position is then [`ImagePosition::Turned`].
+    pub cubic: Option<CubicKernel>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -93,6 +95,55 @@ impl ImageSpace {
         image: ImageLevels,
         placement: ImagePlacement,
     ) -> Option<Self> {
+        let level = |reduction| image.level_for(reduction);
+        Self::nearest(node_to_canvas, node_size, image, placement, level)
+    }
+
+    /// As an export with `sampling` reads the image; `origin` is the root texel of the canvas texel 0.
+    pub fn sampled(
+        node_to_canvas: Affine,
+        node_size: [f32; 2],
+        image: ImageLevels,
+        placement: ImagePlacement,
+        (sampling, origin): (ImageSampling, [i32; 2]),
+    ) -> Option<Self> {
+        let texels_per_px = match sampling {
+            ImageSampling::Nearest => {
+                return Self::new(node_to_canvas, node_size, image, placement);
+            }
+            ImageSampling::NearestOfWhole => None,
+            ImageSampling::Cubic { texels_per_px } => Some(texels_per_px),
+        };
+        // Such exports never read a reduced image.
+        let level = image.finest();
+        let whole = Self::nearest(node_to_canvas, node_size, image, placement, |_| level)?;
+        let (node, size) = (
+            NodeBox::snapped(node_to_canvas, node_size),
+            image.size(level),
+        );
+        let space = node.paint_space(unit_placement(node_size, image.size(0), placement)?);
+        let [x, y] = canvas_steps(&space, size);
+        let is_empty_outside = matches!(placement, ImagePlacement::Fit | ImagePlacement::Crop(_));
+        let nearest = Self {
+            is_empty_outside,
+            ..whole
+        };
+        let kernel = texels_per_px.filter(|_| space.is_finite());
+        let kernel = kernel.and_then(|per_px| CubicKernel::new(per_px, x.min(y)));
+        Some(kernel.map_or(nearest, |kernel| Self {
+            position: ImagePosition::Turned(space),
+            cubic: Some(CubicKernel { origin, ..kernel }),
+            ..nearest
+        }))
+    }
+
+    fn nearest(
+        node_to_canvas: Affine,
+        node_size: [f32; 2],
+        image: ImageLevels,
+        placement: ImagePlacement,
+        level_for: impl Fn(f64) -> u32,
+    ) -> Option<Self> {
         let node = NodeBox::snapped(node_to_canvas, node_size);
         let full = image.size(0);
         let is_turned_crop = matches!(placement, ImagePlacement::Crop(crop) if is_turned(crop));
@@ -101,14 +152,14 @@ impl ImageSpace {
             Some(axes) => {
                 let lines = lines(axes.map(|[_, side]| side), node_size, full, placement)?;
                 let reduction = [0, 1].map(|axis: usize| lines[axis].texels_per_texel(full[axis]));
-                let level = image.level_for(reduction[0].max(reduction[1]));
+                let level = level_for(reduction[0].max(reduction[1]));
                 let size = image.size(level);
                 let map = |axis: usize| AxisMap::new(axes[axis][0], lines[axis], size[axis]);
                 (level, ImagePosition::Upright([map(0)?, map(1)?]))
             }
             None => {
                 let space = node.paint_space(unit_placement(node_size, full, placement)?);
-                let level = image.level_for(turned_reduction(&space, full)?);
+                let level = level_for(turned_reduction(&space, full)?);
                 (level, ImagePosition::Turned(space))
             }
         };
@@ -118,6 +169,7 @@ impl ImageSpace {
             size: image.size(level),
             repeats: matches!(placement, ImagePlacement::Tile(_)),
             is_empty_outside: placement == ImagePlacement::Fit,
+            cubic: None,
         })
     }
 
@@ -135,7 +187,48 @@ impl ImageSpace {
             }
             ImagePosition::Turned(space) => ImagePosition::Turned(space.seen_from(origin)),
         };
-        Self { position, ..self }
+        let cubic = self.cubic.map(|kernel| CubicKernel {
+            origin: [0, 1].map(|axis: usize| kernel.origin[axis].saturating_add(origin[axis])),
+            ..kernel
+        });
+        Self {
+            position,
+            cubic,
+            ..self
+        }
+    }
+
+    /// The filtered colour that a pass takes for a canvas texel, premultiplied and in units; `texel` gives the bytes of one. `None` paints nothing.
+    pub fn filtered(
+        &self,
+        kernel: &CubicKernel,
+        (canvas_texel, pass): ([i32; 2], usize),
+        texel: impl Fn(u32, u32) -> [u8; 4],
+    ) -> Option<[f32; 4]> {
+        let ImagePosition::Turned(space) = &self.position else {
+            return None;
+        };
+        let place = space.at(kernel.point(canvas_texel, pass));
+        if self.is_empty_outside && !place.iter().all(|at| (0.0..1.0).contains(at)) {
+            return None;
+        }
+        let [across, down] = [0, 1].map(|axis: usize| {
+            let at = if self.repeats {
+                place[axis] - place[axis].floor()
+            } else {
+                place[axis]
+            };
+            kernel.weights(at * self.size[axis] as f32, self.size[axis])
+        });
+        let mut sums = [0.0_f32; 4];
+        for (y, down) in down {
+            for (x, across) in across.clone() {
+                for (sum, byte) in sums.iter_mut().zip(texel(x, y)) {
+                    *sum += f32::from(byte) * (across * down);
+                }
+            }
+        }
+        Some(sums.map(|sum| (sum / 255.0).clamp(0.0, 1.0)))
     }
 
     /// The texel of the level that a pass reads for a canvas texel; `None` paints nothing.
@@ -378,13 +471,18 @@ fn is_turned(crop: Affine) -> bool {
 
 /// Image texels per canvas texel along the canvas axis that skips the most.
 fn turned_reduction(space: &PaintSpace, image: [u32; 2]) -> Option<f64> {
-    let [x, y] = [0, 1].map(|canvas_axis: usize| {
+    let [x, y] = canvas_steps(space, image);
+    let reduction = x.max(y);
+    (space.is_finite() && reduction > 0.0).then_some(reduction)
+}
+
+/// Image texels per canvas texel along each canvas axis.
+fn canvas_steps(space: &PaintSpace, image: [u32; 2]) -> [f64; 2] {
+    [0, 1].map(|canvas_axis: usize| {
         let steps = [0, 1]
             .map(|axis: usize| f64::from(space.rows[axis][canvas_axis]) * f64::from(image[axis]));
         steps[0].hypot(steps[1])
-    });
-    let reduction = x.max(y);
-    (space.is_finite() && reduction > 0.0).then_some(reduction)
+    })
 }
 
 fn turned_texel(place: f32, size: u32, repeats: bool) -> Found {

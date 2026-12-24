@@ -208,7 +208,8 @@ impl<'a> RecordContext<'a> {
         self.builder.finish()
     }
 
-    pub(crate) fn finish_with_diagnostics(self) -> (DisplayList, Vec<CapabilityDiagnostic>) {
+    pub(crate) fn finish_with_diagnostics(mut self) -> (DisplayList, Vec<CapabilityDiagnostic>) {
+        self.builder.mark_direct_images();
         let dl = self.builder.finish();
         let diags = dl.diagnostics.clone();
         (dl, diags)
@@ -629,6 +630,7 @@ impl<'a> RecordContext<'a> {
                 scaling_factor: *scaling_factor,
                 filters: *filters,
                 is_video_poster: false,
+                is_direct: false,
             },
             PaintKind::Video {
                 poster_hash: Some(hash),
@@ -641,6 +643,7 @@ impl<'a> RecordContext<'a> {
                 scaling_factor: 1.0,
                 filters: None,
                 is_video_poster: true,
+                is_direct: false,
             },
             PaintKind::Video {
                 poster_hash: None, ..
@@ -891,6 +894,7 @@ mod tests {
                 scaling_factor: 2.0,
                 filters: Some(ImageFilters::default()),
                 is_video_poster: false,
+                is_direct: false,
             }
         );
 
@@ -915,6 +919,7 @@ mod tests {
                 scaling_factor: 1.0,
                 filters: None,
                 is_video_poster: true,
+                is_direct: false,
             }
         );
 

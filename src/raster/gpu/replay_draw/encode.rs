@@ -228,6 +228,7 @@ pub(super) fn white_uniform(size: [u32; 2]) -> PaintUniform {
         image_size: [1.0; 2],
         viewport_size: size.map(|side| side as f32),
         image_axes: Default::default(),
+        cubic: None,
     }
 }
 

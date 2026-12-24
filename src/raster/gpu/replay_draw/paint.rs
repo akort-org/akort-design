@@ -17,10 +17,10 @@ use crate::raster::gpu::flatten::CanvasTransform;
 use crate::raster::gpu::images::GpuImage;
 use crate::raster::gpu::images::alpha::ImageAlpha;
 use crate::raster::gpu::pack::{
-    PAINT_FLAG_EMPTY_OUTSIDE, PAINT_FLAG_HALF_FLOAT, PAINT_FLAG_NEAREST, PAINT_FLAG_PREMULTIPLIED,
-    PAINT_FLAG_REPEAT, PAINT_FLAG_TEXELS, PAINT_FLAG_UPRIGHT, PAINT_KIND_ANGULAR,
-    PAINT_KIND_DIAMOND, PAINT_KIND_IMAGE, PAINT_KIND_LINEAR, PAINT_KIND_RADIAL, PAINT_KIND_SOLID,
-    PaintUniform,
+    PAINT_FLAG_CUBIC, PAINT_FLAG_EMPTY_OUTSIDE, PAINT_FLAG_HALF_FLOAT, PAINT_FLAG_NEAREST,
+    PAINT_FLAG_PREMULTIPLIED, PAINT_FLAG_REPEAT, PAINT_FLAG_TEXELS, PAINT_FLAG_UPRIGHT,
+    PAINT_KIND_ANGULAR, PAINT_KIND_DIAMOND, PAINT_KIND_IMAGE, PAINT_KIND_LINEAR, PAINT_KIND_RADIAL,
+    PAINT_KIND_SOLID, PaintUniform,
 };
 use crate::raster::gpu::replay_state::{GpuReplaySession, UploadSlice, internal};
 use crate::raster::paint::{has_no_gradient_space, unplaced_gradient_diagnostic};
@@ -176,7 +176,11 @@ fn resolve_image(
     mut paint: ReadyPaint,
 ) -> DesignResult<Option<ReadyPaint>> {
     let to_canvas = paint.canvas_ts.to_canvas();
-    let placed = with_cpu(session, |cpu| cpu.place_image(image, to_canvas, node_size))?;
+    let sampling = session.sampling;
+    let placed = with_cpu(session, |cpu| {
+        cpu.sampling = sampling;
+        cpu.place_image(image, to_canvas, node_size, [0; 2])
+    })?;
     let Some(PlacedImage { variant, space }) = placed else {
         return Ok(None);
     };
@@ -189,6 +193,7 @@ fn resolve_image(
     };
     session.retain_image(Arc::clone(&texels));
     let origin = session.current_frame()?.origin;
+    paint.uniform.origin = origin;
     set_image_space(&mut paint.uniform, space.seen_from(origin));
     paint.image = Some(texels);
     Ok(Some(paint))
@@ -210,6 +215,10 @@ fn set_image_space(uniform: &mut PaintUniform, space: ImageSpace) {
             uniform.image_axes = axes;
         }
         ImagePosition::Turned(space) => uniform.space = space,
+    }
+    if space.cubic.is_some() {
+        uniform.flags |= PAINT_FLAG_CUBIC;
+        uniform.cubic = space.cubic;
     }
 }
 

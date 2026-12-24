@@ -27,6 +27,7 @@ const PAINT_FLAG_UPRIGHT: u32 = 16u;
 const PAINT_FLAG_TEXELS: u32 = 64u;
 const PAINT_FLAG_HALF_FLOAT: u32 = 256u;
 const PAINT_FLAG_EMPTY_OUTSIDE: u32 = 512u;
+const PAINT_FLAG_CUBIC: u32 = 1024u;
 const PAINT_FLAG_PREMULTIPLIED: u32 = 32768u;
 
 const TEXEL_TO_STEPS: f32 = 256.0;
@@ -331,9 +332,81 @@ fn texel_paint(pos: vec2<f32>, s: u32) -> vec4<f32> {
     return bytes * BYTE_TO_UNIT * paint_opacity();
 }
 
+// The free cubic of `CubicKernel` at so many texels from its middle; `scale` is one over its width.
+fn cubic_weight(distance: f32, scale: f32, a: f32) -> f32 {
+    let t = abs(distance) * scale;
+    if (t >= 2.0) {
+        return 0.0;
+    }
+    if (t < 1.0) {
+        let inner = unfused1((a + 2.0) * t) - (a + 3.0);
+        return unfused1(unfused1(inner * t) * t) + 1.0;
+    }
+    let inner = unfused1((unfused1(a * t) - unfused1(5.0 * a)) * t) + unfused1(8.0 * a);
+    return unfused1(inner * t) - unfused1(4.0 * a);
+}
+
+// `CubicKernel` in raster/exact/image_levels/cubic.rs: one mean per output pixel and pass, times the opacity of the paint.
+fn cubic_paint(pos: vec2<f32>, s: u32) -> vec4<f32> {
+    let kernel = bitcast<vec4<f32>>(u.image_x);
+    let reach = bitcast<i32>(u.image_y.x);
+    let per_px = bitcast<i32>(u.image_y.y);
+    let half = f32(per_px) * 0.5;
+    // 1 or 2 texels, so the mask finds the first one of the pixel for negative texels as well.
+    let into_px = canvas_texel(pos) & vec2<i32>(per_px - 1);
+    let first = floor(pos) - vec2<f32>(into_px);
+    // Sixteenths of a texel, which f32 holds exactly.
+    let offset = min((sample_offset(s) - vec2<f32>(0.5)) * half, vec2<f32>(1.0));
+    var place = paint_point(first + vec2<f32>(half) + offset);
+    if (has_flag(PAINT_FLAG_EMPTY_OUTSIDE) && (any(place < vec2<f32>(0.0)) || any(place >= vec2<f32>(1.0)))) {
+        return vec4<f32>(0.0);
+    }
+    if (has_flag(PAINT_FLAG_REPEAT)) {
+        place -= floor(place);
+    }
+    let size = image_size();
+    let at = min(place * size, vec2<f32>(1e30));
+    let base = vec2<i32>(floor(at - vec2<f32>(0.5)));
+    var sum = vec4<f32>(0.0);
+    var weight = 0.0;
+    for (var row = 1 - reach; row <= reach; row++) {
+        let y = base.y + row;
+        if (y < 0 || y >= i32(size.y)) {
+            continue;
+        }
+        let down = cubic_weight(f32(y) + 0.5 - at.y, kernel.x, kernel.y);
+        for (var column = 1 - reach; column <= reach; column++) {
+            let x = base.x + column;
+            if (x < 0 || x >= i32(size.x)) {
+                continue;
+            }
+            let across = cubic_weight(f32(x) + 0.5 - at.x, kernel.x, kernel.y);
+            let both = unfused1(across * down);
+            sum += unfused(textureLoad(img_tex, vec2<i32>(x, y), 0) * both);
+            weight += both;
+        }
+    }
+    let part = clamp(sum, vec4<f32>(0.0), vec4<f32>(weight));
+    let mean = vec4<f32>(
+        div_exact(part.r, weight),
+        div_exact(part.g, weight),
+        div_exact(part.b, weight),
+        div_exact(part.a, weight),
+    );
+    return mean * paint_opacity();
+}
+
+// An image with `PAINT_FLAG_TEXELS`, filtered or not.
+fn placed_image(pos: vec2<f32>, s: u32) -> vec4<f32> {
+    if (has_flag(PAINT_FLAG_CUBIC)) {
+        return cubic_paint(pos, s);
+    }
+    return texel_paint(pos, s);
+}
+
 fn image_paint(pos: vec2<f32>, s: u32) -> vec4<f32> {
     if (has_flag(PAINT_FLAG_TEXELS)) {
-        return texel_paint(pos, s);
+        return placed_image(pos, s);
     }
     return sample_image(paint_point(pixel_center(pos))) * paint_opacity();
 }

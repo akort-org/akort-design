@@ -2,8 +2,9 @@ use super::super::origin_tests::record_export;
 use super::super::record_boolean::test_support::{node, record_root, record_with, solid};
 use super::*;
 use crate::ir::{
-    BooleanOp, ColorRgba, Effect, EffectKind, EllipseArc, ExpandedInstance, LayoutBox, MaskKind,
-    NodeId, NodeKind, OccurrenceId, ResolvedView, Stroke, StrokeAlign, Transform2D, VectorData,
+    BlendMode, BooleanOp, ColorRgba, Effect, EffectKind, EllipseArc, ExpandedInstance,
+    ExportPreset, ExportValue, ImageScaleMode, LayoutBox, MaskKind, NodeId, NodeKind, OccurrenceId,
+    PaintKind, ResolvedView, Stroke, StrokeAlign, Transform2D, VectorData,
 };
 use crate::limits::RequestMemoryBudget;
 use crate::raster::display_list::{BooleanExpr, EffectSource, PaintCmd};
@@ -548,4 +549,83 @@ fn every_entry_gives_the_path_it_belongs_to() {
         }
     }
     assert!(entries > 4_000 && smoothed > 500, "{entries}, {smoothed}");
+}
+
+fn with_image(mut n: NodeRecord) -> NodeRecord {
+    n.fills[0].kind = PaintKind::Image {
+        asset_hash: "photo".to_owned(),
+        scale_mode: ImageScaleMode::Fill,
+        image_transform: None,
+        scaling_factor: 1.0,
+        filters: None,
+        rotation: 0.0,
+    };
+    n
+}
+
+/// Whether each image of a list is drawn straight on the canvas.
+fn direct_images(nodes: Vec<NodeRecord>) -> Vec<bool> {
+    let list = record_export(nodes, &ResolvedView::default());
+    let is_direct = |cmd: &PaintCmd| match cmd {
+        PaintCmd::FillPath {
+            paint: ResolvedPaint::Image { is_direct, .. },
+            ..
+        } => Some(*is_direct),
+        _ => None,
+    };
+    list.commands.iter().filter_map(is_direct).collect()
+}
+
+#[test]
+fn an_image_is_direct_where_no_layer_blend_mode_or_clip_comes_between() {
+    let image = |xywh| with_image(round("a", NodeKind::Rectangle, xywh, [0.0; 4]));
+    let within = [5.0, 5.0, 20.0, 20.0];
+    let frame = |radii| NodeRecord {
+        children: vec![NodeId::new("a")],
+        clips_content: true,
+        ..round("root", NodeKind::Frame, BOX, radii)
+    };
+    let square = frame([0.0; 4]);
+    assert_eq!(
+        direct_images(vec![square.clone(), image(within)]),
+        [true],
+        "a clip that cuts nothing"
+    );
+    assert_eq!(
+        direct_images(vec![square.clone(), image(WHOLE)]),
+        [true],
+        "and one of the same size"
+    );
+    let cut = image([5.0, 5.0, 60.0, 20.0]);
+    assert_eq!(direct_images(vec![square.clone(), cut]), [false]);
+    assert_eq!(
+        direct_images(vec![frame([8.0; 4]), image(within)]),
+        [false],
+        "Figma draws round clips through a layer"
+    );
+    let mut blending = image(within);
+    blending.fills[0].blend_mode = BlendMode::Multiply;
+    assert_eq!(direct_images(vec![square.clone(), blending]), [false]);
+    let mut faded = square;
+    faded.opacity = 0.5;
+    assert_eq!(direct_images(vec![faded, image(within)]), [false]);
+}
+
+#[test]
+fn the_first_png_preset_of_the_root_decides_about_the_filter() {
+    let is_bicubic = |presets: Vec<ExportPreset>| {
+        let mut root = card([0.0; 4]);
+        root.export_presets = presets;
+        record_export(vec![root], &ResolvedView::default()).is_bicubic
+    };
+    let preset = |format: &str, bicubic: bool| {
+        let mut preset = ExportPreset::new(format);
+        let value = ExportValue::Bool(bicubic);
+        preset.options.insert("useBicubicSampler".to_owned(), value);
+        preset
+    };
+    assert!(is_bicubic(Vec::new()), "as in Figma");
+    assert!(is_bicubic(vec![ExportPreset::new("PNG")]));
+    assert!(!is_bicubic(vec![preset("PNG", false), preset("PNG", true)]));
+    assert!(is_bicubic(vec![preset("SVG", false), preset("PNG", true)]));
 }

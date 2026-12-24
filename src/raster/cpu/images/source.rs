@@ -52,6 +52,7 @@ pub(crate) struct ImagePaint<'p> {
     pub(crate) node_id: &'p str,
     pub(crate) placement: ImagePlacement,
     pub(crate) filters: Option<ImageFilters>,
+    pub(crate) is_direct: bool,
 }
 
 impl<'p> ImagePaint<'p> {
@@ -65,6 +66,7 @@ impl<'p> ImagePaint<'p> {
             scaling_factor,
             filters,
             is_video_poster,
+            is_direct,
         } = paint
         else {
             return None;
@@ -80,6 +82,7 @@ impl<'p> ImagePaint<'p> {
             node_id,
             placement,
             filters,
+            is_direct: *is_direct,
         })
     }
 }
@@ -173,18 +176,27 @@ impl Header {
 }
 
 impl CpuTinySkiaBackend<'_> {
-    /// Places an image paint of either backend; `None` when it paints nothing. Diagnostics are reported either way.
+    /// Places an image paint of either backend, on a canvas whose texel 0 is the root texel `origin`; `None` when it paints nothing. Diagnostics are reported either way.
     pub(crate) fn place_image(
         &mut self,
         paint: &ImagePaint<'_>,
         node_to_canvas: Affine,
         node_size: [f32; 2],
+        origin: [i32; 2],
     ) -> DesignResult<Option<PlacedImage>> {
         let Some((asset_hash, source)) = self.usable_image(paint)? else {
             return Ok(None);
         };
         let node_size = node_size.map(|side| side.max(MIN_NODE_SIDE));
-        let place = |levels| ImageSpace::new(node_to_canvas, node_size, levels, paint.placement);
+        let sampling = if paint.is_direct {
+            self.sampling
+        } else {
+            self.sampling.in_a_layer()
+        };
+        let sampling = (sampling, origin);
+        let place = |levels| {
+            ImageSpace::sampled(node_to_canvas, node_size, levels, paint.placement, sampling)
+        };
         let ImageSource {
             levels,
             first_level,

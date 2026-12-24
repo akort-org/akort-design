@@ -12,10 +12,10 @@ use crate::ir::{
     BlendMode, CapabilityDiagnostic, ColorRgba, FigmaRounding, GradientStop, Paint, PaintKind,
     Transform2D,
 };
-use crate::raster::exact::PASS_COUNT;
 use crate::raster::exact::gradient::{GradientShape, GradientSpace, GradientTable, dithered_texel};
 use crate::raster::exact::image_levels::{ImageSpace, stored};
 use crate::raster::exact::noise::NoiseTile;
+use crate::raster::exact::{PASS_COUNT, store};
 use crate::raster::transforms::{skia_to_transform2d, transform2d_to_affine};
 use crate::raster::{
     alloc_budgeted_mask, alloc_budgeted_pixmap, push_diagnostic_dedup_into, transform2d_to_skia,
@@ -213,6 +213,20 @@ fn sample_passes(
             origin[0] + (index % out_width) as i32,
             origin[1] + (index / out_width) as i32,
         ];
+        if let Some(kernel) = &space.cubic {
+            let load = |x: u32, y: u32| texels[y as usize * width + x as usize];
+            let mut sums = [2_u16; 4];
+            for pass in 0..PASS_COUNT {
+                let Some(color) = space.filtered(kernel, (at, pass), load) else {
+                    continue;
+                };
+                for (sum, channel) in sums.iter_mut().zip(color) {
+                    *sum += u16::from(store(channel * opacity));
+                }
+            }
+            *pixel = sums.map(|sum| (sum / 4) as u8);
+            continue;
+        }
         let mut sums = [2_u16; 4];
         let read = (0..PASS_COUNT).filter_map(|pass| space.texel(at, pass));
         for [x, y] in read {

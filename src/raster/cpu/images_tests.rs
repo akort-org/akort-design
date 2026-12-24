@@ -169,6 +169,7 @@ fn image_fill(
                 scaling_factor,
                 filters: None,
                 is_video_poster: false,
+                is_direct: false,
             },
             blend_mode: BlendMode::Normal,
             opacity: 1.0,

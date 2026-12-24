@@ -496,6 +496,7 @@ fn gradients_images_and_icons_match_the_cpu() {
         for is_video_poster in [false, true] {
             let name = format!("{scale_mode:?} image, video {is_video_poster}");
             paint_node(gpu, &name, &|_| ResolvedPaint::Image {
+                is_direct: false,
                 asset_hash: "asset".to_owned(),
                 node_id: "n1".to_owned(),
                 scale_mode,
@@ -522,6 +523,7 @@ fn gradients_images_and_icons_match_the_cpu() {
                 scaling_factor: 1.0,
                 filters: None,
                 is_video_poster: false,
+                is_direct: false,
             },
             blend_mode: BlendMode::Normal,
             opacity: 1.0,

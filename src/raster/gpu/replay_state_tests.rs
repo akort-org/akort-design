@@ -132,6 +132,7 @@ pub(super) fn paint(opacity: f32) -> PaintUniform {
         image_size: [1.0; 2],
         viewport_size: [1.0; 2],
         image_axes: Default::default(),
+        cubic: None,
     }
 }
 

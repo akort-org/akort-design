@@ -64,6 +64,7 @@ fn pair(thumbnail: Option<(Vec<u8>, Served)>) -> Pair {
 
 fn image_paint(scale_mode: ImageScaleMode, is_video_poster: bool) -> ResolvedPaint {
     ResolvedPaint::Image {
+        is_direct: false,
         asset_hash: "asset-image".to_owned(),
         node_id: "n1".to_owned(),
         scale_mode,

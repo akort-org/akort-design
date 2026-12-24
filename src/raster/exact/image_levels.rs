@@ -1,14 +1,16 @@
 //! S12: how Figma draws images, from the pixels of a file to the stored texel of one sample.
 //!
-//! Figma does not smooth images. Each of the four samples of a canvas texel reads the one texel of
+//! Figma's plugin does not smooth images, and its Export button does only as [`ImageSampling`] says. Each of the four samples of a canvas texel reads the one texel of
 //! the image that lies under it; [`ImageSpace`] finds that texel. An image drawn at half its size or
 //! less is halved first, as often as [`ImageLevels`] says, and [`LevelBuilder`] makes such a level row
 //! by row. [`premultiplied`] and [`stored`] turn a pixel of the level into what the canvas gets.
 //!
 //! Levels are measured in Figma's plugin exports only.
 
+mod cubic;
 mod space;
 
+pub use cubic::{CubicKernel, ImageSampling};
 pub use space::{AxisMap, ImagePlacement, ImagePosition, ImageSpace};
 
 use super::store::store;
@@ -39,6 +41,11 @@ impl ImageLevels {
     pub fn starting_at(self, first: u32) -> Self {
         let first = first.min(self.last());
         Self { first, ..self }
+    }
+
+    /// The finest level that may be read.
+    pub fn finest(&self) -> u32 {
+        self.first
     }
 
     /// The last level there is.

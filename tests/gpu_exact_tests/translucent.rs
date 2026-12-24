@@ -315,6 +315,7 @@ fn images_blend_exactly_whatever_their_alpha() {
                         scaling_factor: 1.0,
                         filters: None,
                         is_video_poster: false,
+                        is_direct: false,
                     },
                     opacity,
                 );

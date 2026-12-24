@@ -25,6 +25,7 @@ use crate::ir::{CapabilityDiagnostic, FigmaRounding, Transform2D, extend_diagnos
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
 use crate::raster::display_list::{BooleanId, DisplayList, StrokeAlignClip};
 use crate::raster::exact::gradient::GradientTable;
+use crate::raster::exact::image_levels::ImageSampling;
 use crate::raster::transform2d_to_skia;
 use crate::traits::AssetLookup;
 
@@ -92,6 +93,7 @@ pub(crate) struct CpuTinySkiaBackend<'a> {
     budget: RequestMemoryBudget,
     eff_scale: f32,
     pub(super) rounding: FigmaRounding,
+    pub(super) sampling: ImageSampling,
     gradient_tables: HashMap<[u8; 32], (Arc<GradientTable>, MemoryReservation)>,
     visible_rows: Option<VisibleRows>,
     decoded_images: BTreeMap<ImageVariant, images::DecodedAsset>,
@@ -111,6 +113,7 @@ impl<'a> CpuTinySkiaBackend<'a> {
             budget,
             eff_scale: 1.0,
             rounding: FigmaRounding::DEFAULT,
+            sampling: ImageSampling::Nearest,
             gradient_tables: HashMap::new(),
             visible_rows: None,
             decoded_images: BTreeMap::new(),

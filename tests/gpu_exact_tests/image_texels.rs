@@ -129,6 +129,7 @@ impl Case {
                     scaling_factor: self.scale,
                     filters: None,
                     is_video_poster: false,
+                    is_direct: false,
                 },
                 blend_mode: BlendMode::Normal,
                 opacity,

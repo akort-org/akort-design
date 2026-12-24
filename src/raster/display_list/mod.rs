@@ -40,8 +40,8 @@ use self::charge::{
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     BlendMode, BooleanOp, CapabilityDiagnostic, ColorRgba, CornerRadii, DiagnosticIndex,
-    ImageFilters, ImageScaleMode, MaskKind, NodeId, OccurrenceId, StrokeAlign, StrokeCap,
-    StrokeJoin, Transform2D,
+    ExportPreset, ExportValue, ImageFilters, ImageScaleMode, MaskKind, NodeId, OccurrenceId,
+    StrokeAlign, StrokeCap, StrokeJoin, Transform2D,
 };
 use crate::limits::{MemoryReservation, RequestMemoryBudget, ReservationHandle};
 use crate::raster::transforms::StandaloneTarget;
@@ -104,6 +104,8 @@ pub enum ResolvedPaint {
         scaling_factor: f32,
         filters: Option<ImageFilters>,
         is_video_poster: bool,
+        /// Whether nothing lies between the image and the canvas: no layer, mask or round clip, and no clip that cuts it; nor does it blend with it. Filled in once a list is complete.
+        is_direct: bool,
     },
 }
 
@@ -356,6 +358,8 @@ pub struct DisplayList {
     ///
     /// Its `background` is the colour of the page, `None` where the page shows none.
     pub underlay: Option<Box<DisplayList>>,
+    /// Whether the export presets of the root ask for `useBicubicSampler`, which only Figma's Export button follows.
+    pub is_bicubic: bool,
     pub paths: Vec<PathData>,
     pub gradient_stops: Vec<PackedGradientStop>,
     pub booleans: Vec<BooleanExpr>,
@@ -402,6 +406,7 @@ pub struct DisplayListBuilder {
     crop_bounds: [f32; 4],
     background: Option<ColorRgba>,
     underlay: Option<Box<DisplayList>>,
+    is_bicubic: bool,
     paths: Vec<PathData>,
     gradient_stops: Vec<PackedGradientStop>,
     booleans: Vec<BooleanExpr>,
@@ -429,6 +434,7 @@ impl DisplayListBuilder {
             crop_bounds,
             background,
             underlay: None,
+            is_bicubic: false,
             paths: Vec::new(),
             gradient_stops: Vec::new(),
             booleans: Vec::new(),
@@ -720,6 +726,7 @@ impl DisplayListBuilder {
             crop_bounds: self.crop_bounds,
             background: self.background,
             underlay: self.underlay,
+            is_bicubic: self.is_bicubic,
             paths: self.paths,
             gradient_stops: self.gradient_stops,
             booleans: self.booleans,
@@ -765,6 +772,13 @@ fn move_page_bounds(commands: &mut [PaintCmd], [x, y]: [f32; 2]) {
     }
 }
 
+/// Whether the first PNG preset samples images bicubically, which is also what Figma does without a preset.
+fn asks_for_bicubic(presets: &[ExportPreset]) -> bool {
+    let png = presets.iter().find(|preset| preset.format == "PNG");
+    let option = png.and_then(|preset| preset.options.get("useBicubicSampler"));
+    !matches!(option, Some(ExportValue::Bool(false)))
+}
+
 /// Records relative to the whole-pixel crop origin, because far out on a page `f32` cannot hold the exact
 /// position of a glyph. Replay with the `crop_bounds` of the list, not with those passed in.
 pub(crate) fn record_node_display_list(
@@ -781,6 +795,7 @@ pub(crate) fn record_node_display_list(
     root_world_ts.m12 -= origin[1];
     let mut ctx = RecordContext::new(inputs, crop_bounds, background)?;
     ctx.set_scene_origin(origin);
+    ctx.builder.is_bicubic = asks_for_bicubic(&target.occ.node.export_presets);
     record_scene::record_node_subtree(
         &mut ctx,
         &target.occ.occ_id,
@@ -804,6 +819,7 @@ pub(crate) fn record_page_display_list(
     background: Option<ColorRgba>,
 ) -> DesignResult<(DisplayList, Vec<CapabilityDiagnostic>)> {
     let mut ctx = RecordContext::new(inputs, crop_bounds, background)?;
+    ctx.builder.is_bicubic = true;
     record_scene::record_children_with_masks(&mut ctx, roots, Transform2D::identity(), None)?;
     Ok(ctx.finish_with_diagnostics())
 }

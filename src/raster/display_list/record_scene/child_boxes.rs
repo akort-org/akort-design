@@ -90,7 +90,7 @@ pub(super) fn least_gap(
 }
 
 /// Is the path one rectangle along its axes and nothing else?
-pub(super) fn is_rect(data: &PathData) -> bool {
+pub(in crate::raster::display_list) fn is_rect(data: &PathData) -> bool {
     let near = |a: f32, b: f32| (a - b).abs() <= 1e-3;
     let [x0, y0, x1, y1] = data.bounds;
     let corner = |[x, y]: [f32; 2]| (near(x, x0) || near(x, x1)) && (near(y, y0) || near(y, y1));

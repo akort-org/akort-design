@@ -353,6 +353,7 @@ impl CpuTinySkiaBackend<'_> {
         }
     }
 
+    #[cfg(any(test, feature = "gpu"))]
     pub(crate) fn take_diagnostics(&mut self) -> Vec<CapabilityDiagnostic> {
         std::mem::take(&mut self.diagnostics)
     }

@@ -6,11 +6,13 @@ mod replay;
 mod row_cull;
 mod svg_images;
 
+#[cfg(feature = "gpu")]
+pub(crate) use images::ImagePaint;
+pub(crate) use images::ImageVariant;
 #[cfg(all(test, feature = "gpu"))]
 pub(crate) use images::test_assets;
 #[cfg(feature = "gpu")]
 pub(crate) use images::{DecodedAsset, PlacedImage};
-pub(crate) use images::{ImagePaint, ImageVariant};
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ops::Range;

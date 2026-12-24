@@ -457,8 +457,6 @@ fn full_corner_radius_is_finite() {
         caster([0.0, 28.0], [0.0, 28.0], 14.0),
         caster([0.3, 90.3], [0.1, 28.1], 14.0),
         caster([5.0, 6.0], [0.0, 40.0], 0.5),
-        // One f32 ulp above half the side, as a clamp in f32 may leave it.
-        caster([0.0, 28.0], [0.0, 60.0], f64::from(14.0_f32.next_up())),
     ];
     for shape in shapes {
         for (kind, spread) in KINDS
@@ -500,18 +498,15 @@ fn lines_depend_on_the_position_alone() {
 fn invalid_input_is_refused() {
     let shape = caster([0.0, 28.0], [0.0, 60.0], 14.0);
     let refused = |shape: TentCaster, spread: f64, blur_radius: f64| {
-        KINDS.iter().all(|kind| {
-            matches!(
-                TentShadow::new(*kind, shape, spread, blur_radius),
-                Err(DesignError::Internal(_))
-            )
-        })
+        KINDS
+            .iter()
+            .all(|kind| TentShadow::new(*kind, shape, spread, blur_radius).is_err())
     };
     assert!(!refused(shape, 0.0, f64::MIN_POSITIVE));
     for blur_radius in [0.0, -1.0, f64::NAN, f64::INFINITY] {
         assert!(refused(shape, 0.0, blur_radius), "{blur_radius}");
     }
-    for corner_radius in [-1.0, 14.1, 999.0, f64::NAN] {
+    for corner_radius in [-1.0, 14_f64.next_up(), 999.0, f64::NAN] {
         let shape = TentCaster {
             corner_radius,
             ..shape

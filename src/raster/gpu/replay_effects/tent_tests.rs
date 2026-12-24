@@ -123,7 +123,7 @@ fn a_half_turn_that_f32_leaves_slightly_skewed_keeps_the_closed_form() {
     };
     let tent = |m01| {
         let kind = TentKind::Drop;
-        tent_shadow(kind, caster(m01), scale, [2.0, 3.0], 5.0, BlendMode::Normal).unwrap()
+        tent_shadow(kind, caster(m01), scale, [2.0, 3.0], 5.0, BlendMode::Normal)
     };
     let (_, reached) = tent(8.7e-8).unwrap();
     assert_eq!(reached, [7.0, 8.0, 35.0, 34.0]);

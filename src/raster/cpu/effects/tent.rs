@@ -69,25 +69,24 @@ pub(in crate::raster::cpu) struct TentEffect {
 }
 
 impl TentEffect {
-    /// The inner `Err` says why this shadow has no closed form.
+    /// The error says why this shadow has no closed form.
     pub(in crate::raster::cpu) fn new(
         kind: TentKind,
         caster: RoundRectCaster,
         spec: ShadowSpec,
         (view, frame, eff_scale): (ReplayView, CanvasFrame, f32),
-    ) -> DesignResult<Result<Self, &'static str>> {
+    ) -> Result<Self, &'static str> {
         let offset = spec.offset.map(|v| fractional_effect_offset(v, eff_scale));
         let scale = frame.scale(view, eff_scale);
-        let tent = tent_shadow(kind, caster, scale, offset, spec.radius, spec.blend_mode)?;
-        Ok(tent.map(|(shadow, [x0, y0, x1, y1])| {
-            let [left, top] = frame.origin.map(|texel| texel as f64);
-            Self {
-                shadow,
-                kind,
-                reach: [x0 - left, y0 - top, x1 - left, y1 - top],
-                frame,
-            }
-        }))
+        let (shadow, [x0, y0, x1, y1]) =
+            tent_shadow(kind, caster, scale, offset, spec.radius, spec.blend_mode)?;
+        let [left, top] = frame.origin.map(|texel| texel as f64);
+        Ok(Self {
+            shadow,
+            kind,
+            reach: [x0 - left, y0 - top, x1 - left, y1 - top],
+            frame,
+        })
     }
 }
 

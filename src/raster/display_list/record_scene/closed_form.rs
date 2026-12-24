@@ -4,7 +4,7 @@ use crate::error::DesignResult;
 use crate::ir::{
     BlendMode, ColorRgba, Effect, EffectKind, NodeKind, NodeRecord, Paint, PaintKind, Transform2D,
 };
-use crate::raster::corner_radii::clamp_corner_radii;
+use crate::raster::corner_radii::{clamp_corner_radii, radii_arr};
 
 use super::super::record_ctx::RecordContext;
 use super::super::{EffectSource, PaintCmd, PathFillRule, PathId};
@@ -150,11 +150,11 @@ fn is_upright(ts: Transform2D) -> bool {
 
 /// The radius of four equal corners as they are drawn; `None` if they differ.
 fn equal_radius(node: &NodeRecord, w: f32, h: f32) -> Option<f32> {
-    let radii = clamp_corner_radii(w, h, node.corner_radii);
-    let first = radii.top_left;
-    let others = [radii.top_right, radii.bottom_right, radii.bottom_left];
-    let are_equal = others.iter().all(|r| (r - first).abs() <= RADIUS_SLACK);
-    let radius = if first > SQUARE_RADIUS { first } else { 0.0 };
+    let radii = radii_arr(clamp_corner_radii(w, h, node.corner_radii));
+    // Two corners never exceed the side they share, so only the smallest surely fits in half of it.
+    let least = radii.into_iter().fold(f32::INFINITY, f32::min);
+    let are_equal = radii.iter().all(|r| r - least <= RADIUS_SLACK);
+    let radius = if least > SQUARE_RADIUS { least } else { 0.0 };
     are_equal.then_some(radius)
 }
 

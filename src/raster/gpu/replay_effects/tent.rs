@@ -87,7 +87,7 @@ pub(super) fn draw_tent_shadow(
         transform,
     };
     let (blur_radius, blend_mode) = (shadow.radius, shadow.blend_mode);
-    let (tent, reached) = match tent_shadow(kind, caster, scale, offset, blur_radius, blend_mode)? {
+    let (tent, reached) = match tent_shadow(kind, caster, scale, offset, blur_radius, blend_mode) {
         Ok(tent) => tent,
         Err(reason) => {
             push_diagnostic_dedup_into(session.diagnostics, tent_fallback_diagnostic(reason));

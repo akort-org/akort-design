@@ -682,7 +682,7 @@ impl CpuTinySkiaBackend<'_> {
             }
             ShadowKind::Inner => (TentKind::Inner, Some(own)),
         };
-        match TentEffect::new(tent_kind, caster, spec, (view, frame, self.eff_scale))? {
+        match TentEffect::new(tent_kind, caster, spec, (view, frame, self.eff_scale)) {
             Ok(effect) => {
                 let rows = self.surface_rows(view, surfaces.size().1);
                 let (target, clip) = surfaces.target_and_clip();

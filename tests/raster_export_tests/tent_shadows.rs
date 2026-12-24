@@ -2,7 +2,8 @@ use super::common::{
     MockAssets, MockIcons, MockTextShaper, make_node, memory_ceiling_budget, solid_paint,
 };
 use akort_design::ir::{
-    AkDesignDocument, BlendMode, ColorRgba, Effect, EffectKind, NodeId, NodeKind, ResolvedView,
+    AkDesignDocument, BlendMode, ColorRgba, CornerRadii, Effect, EffectKind, NodeId, NodeKind,
+    NodeRecord, ResolvedView,
 };
 use akort_design::limits::RequestMemoryBudget;
 use akort_design::raster::exact::tent::{TentCaster, TentKind, TentShadow};
@@ -113,4 +114,119 @@ fn a_far_reaching_shadow_is_the_formula_in_every_band() {
 fn a_far_reaching_shadow_reports_when_no_band_fits() {
     let out = render(RequestMemoryBudget::new(12 * 1024 * 1024));
     assert!(has_fallback(&out), "{:?}", out.diagnostics);
+}
+
+/// A node over a page of one colour, without any diagnostic.
+fn render_plain(node: NodeRecord, page: [f32; 4], scale: f32) -> RasterOutput {
+    let mut frame = make_node("frame", NodeKind::Frame, 0.0, 0.0, 100.0, 80.0);
+    frame.is_artboard = true;
+    frame.clips_content = true;
+    let [r, g, b, a] = page;
+    frame.fills.push(solid_paint(r, g, b, a));
+    frame.children = vec![node.id.clone()];
+    let mut doc = AkDesignDocument::default();
+    for node in [frame, node] {
+        doc.nodes.insert(node.id.clone(), node);
+    }
+    let opts = RasterOptions {
+        scale,
+        ..RasterOptions::default()
+    };
+    let (assets, shaper) = (MockAssets::new(), MockTextShaper::new());
+    Rasterizer::new(&doc, &ResolvedView::default(), &assets, &shaper, &MockIcons)
+        .render_node(&NodeId::new("frame"), &opts)
+        .unwrap()
+}
+
+fn effect(kind: EffectKind) -> Effect {
+    Effect {
+        visible: true,
+        blend_mode: BlendMode::Normal,
+        kind,
+    }
+}
+
+#[test]
+fn corners_that_hardly_exceed_half_the_side_render() {
+    let mut pill = make_node("pill", NodeKind::Rectangle, 20.0, 20.0, 60.0, 28.0);
+    pill.fills.push(solid_paint(0.0, 0.0, 1.0, 1.0));
+    pill.corner_radii = CornerRadii {
+        top_left: 14.0008,
+        ..CornerRadii::uniform(14.0)
+    };
+    pill.effects.push(effect(EffectKind::DropShadow {
+        color: INK,
+        offset_x: 0.0,
+        offset_y: 4.0,
+        radius: 4.0,
+        spread: 0.0,
+        show_shadow_behind_node: false,
+    }));
+    let mut circle = make_node(
+        "circle",
+        NodeKind::Rectangle,
+        -501.93753,
+        -503.01672,
+        1006.56,
+        1006.56,
+    );
+    circle.fills.push(solid_paint(0.0, 0.0, 1.0, 1.0));
+    circle.corner_radii = CornerRadii::uniform(503.28);
+    circle.effects.push(effect(EffectKind::InnerShadow {
+        color: INK,
+        offset_x: 0.0,
+        offset_y: 4.0,
+        radius: 4.0,
+        spread: 483.35,
+    }));
+    for node in [pill, circle] {
+        let out = render_plain(node, [1.0; 4], 2.0);
+        assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+    }
+}
+
+#[test]
+fn no_shadow_of_any_size_fails_a_render() {
+    let sizes = [0.01, 40.0, 1e6, f32::MAX];
+    let lengths = [
+        0.0,
+        1e-30,
+        -1e-3,
+        20.0,
+        -20.0,
+        1e7,
+        -1e7,
+        f32::MAX,
+        f32::MIN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+    ];
+    for (at, length) in lengths.into_iter().enumerate() {
+        for size in sizes {
+            let next = |by: usize| lengths[(at + by) % lengths.len()];
+            let mut node = make_node("node", NodeKind::Rectangle, 30.0, 20.0, size, 40.0);
+            node.fills.push(solid_paint(0.0, 0.0, 1.0, 1.0));
+            node.corner_radii = CornerRadii::uniform(next(1));
+            let (offset_x, offset_y, spread) = (next(2), next(3), next(5));
+            node.effects = vec![
+                effect(EffectKind::DropShadow {
+                    color: INK,
+                    offset_x,
+                    offset_y,
+                    radius: length,
+                    spread,
+                    show_shadow_behind_node: false,
+                }),
+                effect(EffectKind::InnerShadow {
+                    color: INK,
+                    offset_x,
+                    offset_y,
+                    radius: length,
+                    spread,
+                }),
+            ];
+            render_plain(node, [1.0; 4], 1.0);
+        }
+    }
 }

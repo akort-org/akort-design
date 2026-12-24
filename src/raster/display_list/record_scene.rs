@@ -784,6 +784,8 @@ pub(super) fn record_path_fill(
 }
 
 #[cfg(test)]
+mod closed_form_fit_tests;
+#[cfg(test)]
 mod closed_form_tests;
 #[cfg(test)]
 mod tests;

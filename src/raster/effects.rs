@@ -1,6 +1,5 @@
 use tiny_skia::{FilterQuality, Mask, Pixmap, PixmapPaint, PremultipliedColorU8, Transform};
 
-use crate::error::DesignResult;
 use crate::ir::{BlendMode, CapabilityDiagnostic, ColorRgba, Transform2D};
 
 use super::display_list::DisplayList;
@@ -147,7 +146,7 @@ pub(super) fn thin_glass_diagnostic() -> CapabilityDiagnostic {
     }
 }
 
-/// The inner `Err` says why this shadow has no closed form.
+/// The error says why this shadow has no closed form, so that its path is drawn instead.
 pub(super) fn tent_shadow(
     kind: TentKind,
     caster: RoundRectCaster,
@@ -155,13 +154,13 @@ pub(super) fn tent_shadow(
     offset_px: [f64; 2],
     blur_radius: f32,
     blend_mode: BlendMode,
-) -> DesignResult<Result<Tent, &'static str>> {
+) -> Result<Tent, &'static str> {
     let blur = f64::from(blur_radius) * f64::from(scale.eff_scale);
     if !blur.is_finite() || blur <= 0.0 {
-        return Ok(Err("its blur radius is not above 0"));
+        return Err("its blur radius is not above 0");
     }
     if blend_mode != BlendMode::Normal {
-        return Ok(Err("its blend mode is not Normal"));
+        return Err("its blend mode is not Normal");
     }
     let RoundRectCaster {
         rect,
@@ -181,13 +180,13 @@ pub(super) fn tent_shadow(
     let least_scale = scales[0].min(scales[1]);
     let slack = least_scale * UPRIGHT_SLACK;
     if !rect.iter().chain([&caster.radius]).all(|v| v.is_finite()) || !slack.is_finite() {
-        return Ok(Err("its rectangle is not finite"));
+        return Err("its rectangle is not finite");
     }
     if skew_x.abs().max(skew_y.abs()) > slack {
-        return Ok(Err("its transform turns or skews the shape"));
+        return Err("its transform turns or skews the shape");
     }
     if radius > 0.0 && scales[0].max(scales[1]) - least_scale > slack {
-        return Ok(Err("its transform stretches round corners"));
+        return Err("its transform stretches round corners");
     }
     let shift_x = through(vp.sx, ts.m02, vp.kx, ts.m12) + scale.shift[0] + offset_px[0];
     let shift_y = through(vp.ky, ts.m02, vp.sy, ts.m12) + scale.shift[1] + offset_px[1];
@@ -199,24 +198,20 @@ pub(super) fn tent_shadow(
         side(x0, x1, scale_x, shift_x),
         side(y0, y1, scale_y, shift_y),
     );
-    let mut corner_radius = radius * least_scale;
     let is_empty = x0 >= x1 || y0 >= y1;
     if is_empty {
         // The spread left nothing: no drop shadow, and an inner shadow without a hole.
         [x, y] = [x, y].map(|[low, high]| [f64::midpoint(low, high); 2]);
-        corner_radius = 0.0;
     }
-    let tent = TentShadow::new(
-        kind,
-        TentCaster {
-            x,
-            y,
-            corner_radius,
-        },
-        0.0,
-        blur,
-    )?;
+    let mut caster = TentCaster {
+        x,
+        y,
+        corner_radius: radius * least_scale,
+    };
+    // The recorder rounds the rect and the radius to f32 one by one, so a full radius may come out too large.
+    caster.corner_radius = caster.corner_radius.min(caster.half_short_side());
+    let tent = TentShadow::new(kind, caster, 0.0, blur)?;
     let is_visible = kind == TentKind::Inner || !is_empty;
     let reach = [x[0] - blur, y[0] - blur, x[1] + blur, y[1] + blur];
-    Ok(Ok((is_visible.then_some(tent), reach)))
+    Ok((is_visible.then_some(tent), reach))
 }

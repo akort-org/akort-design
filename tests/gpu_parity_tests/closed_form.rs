@@ -1,0 +1,98 @@
+//! Shadows and blurs around the borders of the closed form, on both backends.
+
+use akort_design::ir::{ColorRgba, CornerRadii, Effect, EffectKind, NodeKind, NodeRecord};
+use akort_design::raster::RenderBackend;
+
+use crate::{ANTIALIASED, Scene, assert_parity, effect, filled, require_gpu_or_skip};
+
+const BLUE: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
+
+fn shadow(inner: bool, length: f32, spread: f32) -> Effect {
+    let (color, offset_x, offset_y) = (ColorRgba::new(0.0, 0.0, 0.0, 0.5), 0.0, 4.0);
+    effect(if inner {
+        EffectKind::InnerShadow {
+            color,
+            offset_x,
+            offset_y,
+            radius: length,
+            spread,
+        }
+    } else {
+        EffectKind::DropShadow {
+            color,
+            offset_x,
+            offset_y,
+            radius: length,
+            spread,
+            show_shadow_behind_node: false,
+        }
+    })
+}
+
+/// A board that does not grow with its node.
+fn clipped_board([w, h]: [f32; 2], node: NodeRecord) -> Scene {
+    let mut scene = Scene::board(w, h, vec![node]);
+    let board = scene.doc.nodes.get_mut(&scene.root).unwrap();
+    board.clips_content = true;
+    scene
+}
+
+#[test]
+fn corners_that_hardly_exceed_half_the_side_render_on_both_backends() {
+    if !require_gpu_or_skip("corners_that_hardly_exceed_half_the_side") {
+        return;
+    }
+    let mut pill = filled("pill", NodeKind::Rectangle, [20.0, 20.0, 120.0, 28.0], BLUE);
+    pill.corner_radii = CornerRadii {
+        top_left: 14.0008,
+        ..CornerRadii::uniform(14.0)
+    };
+    pill.effects = vec![shadow(false, 4.0, 0.0)];
+    let bounds = [-501.93753, -503.01672, 1006.56, 1006.56];
+    let mut circle = filled("circle", NodeKind::Rectangle, bounds, BLUE);
+    circle.corner_radii = CornerRadii::uniform(503.28);
+    circle.effects = vec![shadow(true, 4.0, 483.35)];
+    for node in [pill, circle] {
+        let name = format!("nearly full corners of {}", node.id);
+        let mut scene = clipped_board([160.0, 100.0], node);
+        scene.scale = 2.0;
+        let (gpu, _) = assert_parity(&name, &scene, ANTIALIASED);
+        assert!(gpu.diagnostics.is_empty(), "{:?}", gpu.diagnostics);
+    }
+}
+
+#[test]
+fn no_shadow_of_any_size_fails_a_render() {
+    if !require_gpu_or_skip("no_shadow_of_any_size_fails_a_render") {
+        return;
+    }
+    let lengths = [
+        0.0,
+        1e-30,
+        20.0,
+        -20.0,
+        1e7,
+        -1e7,
+        f32::MAX,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+    ];
+    for (at, length) in lengths.into_iter().enumerate() {
+        for size in [0.01, 40.0, 1e6] {
+            let next = |by: usize| lengths[(at + by) % lengths.len()];
+            let mut node = filled("node", NodeKind::Rectangle, [30.0, 20.0, size, 40.0], BLUE);
+            node.corner_radii = CornerRadii::uniform(next(1));
+            node.effects = vec![
+                shadow(false, length, next(3)),
+                shadow(true, length, next(3)),
+            ];
+            let scene = clipped_board([100.0, 80.0], node);
+            for backend in [RenderBackend::Cpu, RenderBackend::Gpu] {
+                let rendered = scene.try_render(backend);
+                let what = format!("{backend}: size {size}, blur {length}, spread {}", next(3));
+                assert!(rendered.is_ok(), "{what}: {:?}", rendered.err());
+            }
+        }
+    }
+}

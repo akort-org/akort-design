@@ -1,7 +1,6 @@
 use std::ops::Range;
 
 use super::{PASS_COUNT, SAMPLE_OFFSETS_SIXTEENTHS};
-use crate::error::{DesignError, DesignResult};
 
 /// Points at which the kernel is sampled along one axis.
 pub const TENT_POINTS: usize = 4;
@@ -11,8 +10,15 @@ pub const TENT_POINTS: usize = 4;
 pub struct TentCaster {
     pub x: [f64; 2],
     pub y: [f64; 2],
-    /// Already limited by `clamp_corner_radii`.
+    /// At most half the short side.
     pub corner_radius: f64,
+}
+
+impl TentCaster {
+    pub fn half_short_side(&self) -> f64 {
+        let half = |[low, high]: [f64; 2]| Span { low, high }.half();
+        half(self.x).min(half(self.y))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,37 +122,26 @@ fn sample_position(index: i32, pass: usize, axis: usize) -> f64 {
 }
 
 impl TentShadow {
-    /// `spread` grows a drop shadow and shrinks the opening of an inner one; all lengths are in canvas texels.
+    /// `spread` grows a drop shadow and shrinks the opening of an inner one; all lengths are in canvas texels. The error says what is wrong.
     pub fn new(
         kind: TentKind,
         caster: TentCaster,
         spread: f64,
         blur_radius: f64,
-    ) -> DesignResult<Self> {
-        let invalid = |reason: &str| {
-            DesignError::Internal(format!(
-                "tent shadow: {reason} ({kind:?}, {caster:?}, spread {spread}, blur radius {blur_radius})"
-            ))
-        };
+    ) -> Result<Self, &'static str> {
         let [x, y] = [caster.x, caster.y].map(|[low, high]| Span { low, high });
         let edges = [x.low, x.high, y.low, y.high];
         if !edges.iter().all(|edge| edge.is_finite()) || !spread.is_finite() {
-            return Err(invalid("edges and spread must be finite"));
+            return Err("its edges or its spread are not finite");
         }
         if x.low > x.high || y.low > y.high {
-            return Err(invalid("edges are out of order"));
+            return Err("its edges are out of order");
         }
         if !blur_radius.is_finite() || blur_radius <= 0.0 {
-            return Err(invalid("blur radius must be above 0"));
+            return Err("its blur radius is not above 0");
         }
-        // Callers derive edges and radius in f32, so a full radius may exceed the half side by a few ulps.
-        let slack =
-            4.0 * f64::from(f32::EPSILON) * edges.iter().fold(0.0, |m: f64, e| m.max(e.abs()));
-        let limit = x.half().min(y.half());
-        if !(0.0..=limit + slack).contains(&caster.corner_radius) {
-            return Err(invalid(
-                "corner radius must be between 0 and half the short side",
-            ));
+        if !(0.0..=caster.half_short_side()).contains(&caster.corner_radius) {
+            return Err("its corner radius is not between 0 and half the short side");
         }
         let outset = match kind {
             TentKind::Drop => spread,
@@ -156,7 +151,7 @@ impl TentShadow {
             kind,
             x: x.grown(outset),
             y: y.grown(outset),
-            corner_radius: (caster.corner_radius.min(limit) + outset).max(0.0),
+            corner_radius: (caster.corner_radius + outset).max(0.0),
             blur_radius,
         })
     }

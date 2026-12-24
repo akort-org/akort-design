@@ -5,6 +5,8 @@ mod backend_contract;
 #[cfg(feature = "gpu")]
 mod blends_gradients;
 #[cfg(feature = "gpu")]
+mod closed_form;
+#[cfg(feature = "gpu")]
 mod effects_masks;
 #[cfg(feature = "gpu")]
 mod large_edges;
